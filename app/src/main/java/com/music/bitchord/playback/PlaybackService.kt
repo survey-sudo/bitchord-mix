@@ -2152,7 +2152,7 @@ class PlaybackService : MediaLibraryService() {
 
         // FORK-HOOK(service-wiring): initialize AutomixTelemetry + v2 controller wiring
         AutomixTelemetry.init(this)
-        // AE3 queue worker: TrackAnalyzer is the QueuePrepDelegate (ensureFullAnalysis).
+        // FORK-HOOK(djmix-queue-worker): TrackAnalyzer is the QueuePrepDelegate (ensureFullAnalysis).
         QueuePrepRegistry.delegate = trackAnalyzer.queuePrepDelegate
         val controller = createCrossfadeController()
         crossfade = controller

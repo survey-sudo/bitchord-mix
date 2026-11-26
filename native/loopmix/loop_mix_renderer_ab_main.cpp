@@ -4,7 +4,7 @@
 // into a host binary for blind/objective stem-duck comparison without Android.
 // Dependency-free except for the renderer itself (Signalsmith Stretch, header-only).
 //
-// Host build (run from the repo root, e.g. /home/hfzhkn/Bitchord/work/bitchord-mix):
+// Host build (run from the repository root):
 //   g++ -std=c++17 -O2 -I native -I native/third_party native/loopmix/loop_mix_renderer.cpp native/loopmix/loop_mix_renderer_ab_main.cpp -o /tmp/loopmix_ab
 //   /tmp/loopmix_ab --selftest
 //
