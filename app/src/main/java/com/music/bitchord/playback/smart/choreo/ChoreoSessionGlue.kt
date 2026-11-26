@@ -202,10 +202,19 @@ object ChoreoSessionGlue {
             excludedRecipes = prep.excludedRecipes,
         )
         val log = ArrayList<String>()
-        val script = (if (prep.forcedRecipe != null) Choreographer.chooseRecipe(inputs(true), prep.forcedRecipe, log) else null)
-            ?: Choreographer.choose(inputs(true), prep.forced, log)
-            ?: Choreographer.chooseRecipe(inputs(true), null, log)
+        // 1.10-mix+1: a forced recipe/move is authoritative. Falling through to an unforced
+        // choice would execute a different effect set than the one selected, so refuse instead.
+        val forced = prep.forcedRecipe != null || prep.forced != null
+        val chosen = if (prep.forcedRecipe != null) {
+            Choreographer.chooseRecipe(inputs(true), prep.forcedRecipe, log)
+        } else if (prep.forced != null) {
+            Choreographer.choose(inputs(true), prep.forced, log)
+        } else {
+            Choreographer.chooseRecipe(inputs(true), null, log)
+        }
+        val script = chosen
             ?: return null.also { Log.i(TAG, "no choreography: ${log.joinToString("; ")}") }
+        if (forced) Log.i(TAG, "forced choreography honoured: ${script.recipeId}/${script.move}")
         Log.i(TAG, Choreographer.describe(script) + (if (prep.note.isNotEmpty()) " · ${prep.note}" else ""))
         Result(script, if (script.outUsesStems) outStems else null, if (script.inUsesStems) inStems else null)
     }.onFailure { Log.w(TAG, "choreograph failed", it) }.getOrNull()

@@ -1,0 +1,536 @@
+package com.music.bitchord.djmix.core.machine
+
+import com.music.bitchord.djmix.core.contracts.AnalysisLevel
+import com.music.bitchord.djmix.core.contracts.DeckTarget
+import com.music.bitchord.djmix.core.contracts.DjLevel
+import com.music.bitchord.djmix.core.contracts.FailureKind
+import com.music.bitchord.djmix.core.contracts.RefusalReason
+import com.music.bitchord.djmix.core.contracts.TelemetryEventType
+import com.music.bitchord.djmix.core.contracts.ThermalLevel
+import com.music.bitchord.djmix.core.contracts.TransitionGeometry
+import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+/**
+ * Lane 1 (1.10-mix+1): every admitted preparation generation must reach a truthful terminal
+ * outcome or a real Ready/Armed promotion.
+ *
+ * These tests exercise the real reducer entry points (`MixMachine.reduce`) with the same
+ * events production emits, including the monotonic `elapsedMs` observations the adapter
+ * threads from its injected clock. No helper-only shims: each scenario is the incident shape.
+ */
+class MixPrepLifecycleTest {
+
+    private val pair = PairKey(outTrackId = "out-A", inTrackId = "in-A")
+    private val config = MixMachineConfig.DEFAULT
+
+    private fun plan(
+        generation: Long = 1L,
+        frozenExitMs: Long = 180_000L,
+        nextEligiblePhraseMs: Long? = null,
+        lastPhraseDownbeatMs: Long? = null,
+        planId: String = "plan-lane1",
+    ): TransitionPlanV1 = TransitionPlanV1(
+        planId = planId,
+        generation = generation,
+        outTrackId = pair.outTrackId,
+        inTrackId = pair.inTrackId,
+        djLevel = DjLevel.CLUB,
+        geometry = TransitionGeometry.BRIDGE,
+        frozenExitMs = frozenExitMs,
+        frozenEntryMs = frozenExitMs - 16_000L,
+        swapDownbeatMs = frozenExitMs,
+        overlapDurationMs = 16_000L,
+        barDurationMs = 2_000L,
+        recipeId = "C1",
+        recipeName = "Lane One",
+        placementReasons = listOf("phrase-aligned"),
+        nextEligiblePhraseMs = nextEligiblePhraseMs,
+        lastPhraseDownbeatMs = lastPhraseDownbeatMs,
+    )
+
+    /** `NextKnown` is what the coordinator dispatches for a freshly known pair. */
+    private fun admitPair(positionMs: Long = 10_000L, isPlaying: Boolean = true): MixState {
+        val (next, _) = MixMachine.reduce(
+            MixState.Idle(generation = 0L, djLevel = DjLevel.CLUB),
+            MixEvent.NextKnown(pair, positionMs, DjLevel.CLUB, isPlaying),
+            config,
+        )
+        assertIs<MixState.Preparing>(next)
+        assertEquals(1L, next.generation)
+        return next
+    }
+
+    private fun MixState.generationOf(): Long = generation
+
+    // ---- 1. Planless preparation reaches a terminal outcome on a frozen playhead ---------------
+
+
+    @Test
+    fun planlessPreparationTerminalizesOnElapsedBudgetWithFrozenPlayhead() {
+        var state = admitPair()
+        val gen = state.generationOf()
+        // The incident shape: the playhead does not move (paused-at-EOF / far cue) and the tick
+        // keeps arriving. Position alone must never be the budget.
+        var elapsed = 1_000L
+        var effects: List<MixEffect> = emptyList()
+        while (elapsed <= 1_000L + config.planlessPrepDeadlineMs) {
+            val (next, fx) = MixMachine.reduce(
+                state,
+                MixEvent.Tick(positionMs = 10_000L, isPlaying = true, elapsedMs = elapsed),
+                config,
+            )
+            state = next
+            effects = fx
+            if (state is MixState.Failed) break
+            elapsed += 1_000L
+        }
+        val failed = assertIs<MixState.Failed>(state, "planless prep must terminalize: $state")
+        assertEquals(gen, failed.generation, "terminal state keeps the admitted generation")
+        assertEquals(RefusalReason.WAITING_ON_ANALYSIS, failed.reason)
+        assertEquals(FailureKind.ANALYSIS_ERROR, failed.kind)
+        assertTrue(effects.any { it is MixEffect.CancelPrepare && it.generation == gen }, "cancels its own generation")
+        assertTrue(effects.any { it is MixEffect.Emit && it.telemetry.eventType == TelemetryEventType.MIX_FAILED })
+        // No audio: a prep abandonment never starts a transition.
+        assertFalse(effects.any { it is MixEffect.Start }, "prep abandonment must never fire audio")
+    }
+
+    @Test
+    fun planlessDeadlineIsNotExtendedByRetriesOrRepeatedTicks() {
+        var state = admitPair()
+        val firstTick = MixMachine.reduce(state, MixEvent.Tick(10_000L, true, elapsedMs = 5_000L), config).first
+        // A long stream of ticks past the budget must not reset the stamp.
+        var current = firstTick
+        var firedAt: Long? = null
+        for (elapsed in 6_000L..60_000L step 1_000L) {
+            val (next, _) = MixMachine.reduce(current, MixEvent.Tick(10_000L, true, elapsedMs = elapsed), config)
+            current = next
+            if (next is MixState.Failed) {
+                firedAt = elapsed
+                break
+            }
+        }
+        val at = assertNotNull(firedAt, "planless generation never terminalized")
+        assertTrue(
+            at >= 5_000L + config.planlessPrepDeadlineMs,
+            "budget must be measured from the first observation, got $at",
+        )
+        assertEquals(1L, current.generation)
+    }
+
+    // ---- 2. Renderer budget: hard, shortened by lead, never disabled by lead -------------------
+
+    @Test
+    fun rendererSilenceTerminalizesWithLargeRemainingLeadAndFrozenPosition() {
+        val frozenExit = 600_000L
+        val gen = 1L
+        var state: MixState = MixState.Preparing(
+            pair = pair,
+            generation = gen,
+            djLevel = DjLevel.CLUB,
+            plan = plan(generation = gen, frozenExitMs = frozenExit),
+            regionsReady = true,
+            lastPositionMs = 10_000L,
+            isPlaying = true,
+        )
+        // Plenty of lead left: the old gate (`stalledFor >= budget && remainingLead <= budget`)
+        // would have stayed inert here forever with a frozen playhead.
+        var elapsed = 1_000L
+        var terminal: MixState? = null
+        var effects: List<MixEffect> = emptyList()
+        while (elapsed < 1_000L + config.rendererPrepareDeadlineMs + 2_000L) {
+            val (next, fx) = MixMachine.reduce(
+                state,
+                MixEvent.Tick(positionMs = 10_000L, isPlaying = true, elapsedMs = elapsed),
+                config,
+            )
+            state = next
+            effects = fx
+            if (next is MixState.Failed) {
+                terminal = next
+                break
+            }
+            elapsed += 500L
+        }
+        val failed = assertIs<MixState.Failed>(terminal ?: state, "renderer silence must terminalize")
+        assertEquals(RefusalReason.RENDERER_UNAVAILABLE, failed.reason)
+        assertTrue(
+            effects.any { it is MixEffect.CancelPrepare && it.generation == gen },
+            "renderer deadline cancels its own generation",
+        )
+        assertFalse(effects.any { it is MixEffect.Start })
+    }
+
+    @Test
+    fun rendererBudgetShortensWhenCommitLeadIsSmaller() {
+        val frozenExit = 120_000L
+        val gen = 1L
+        // Commit point = 120_000 - commitLead(2_000ms bar) = 120_000 - 8_000 = 112_000.
+        var state: MixState = MixState.Preparing(
+            pair = pair,
+            generation = gen,
+            djLevel = DjLevel.CLUB,
+            plan = plan(generation = gen, frozenExitMs = frozenExit),
+            regionsReady = true,
+            lastPositionMs = 110_500L,
+            isPlaying = true,
+        )
+        // Remaining lead is 1_500ms, well under the 4s renderer budget.
+        var elapsed = 1_000L
+        var terminal = false
+        while (elapsed < 4_000L) {
+            val (next, _) = MixMachine.reduce(
+                state,
+                MixEvent.Tick(positionMs = 110_500L, isPlaying = true, elapsedMs = elapsed),
+                config,
+            )
+            state = next
+            if (next is MixState.Failed) {
+                terminal = true
+                break
+            }
+            elapsed += 100L
+        }
+        assertTrue(terminal, "a smaller remaining lead must shorten, not disable, the renderer budget")
+        assertEquals(RefusalReason.RENDERER_UNAVAILABLE, (state as MixState.Failed).reason)
+    }
+
+    @Test
+    fun frozenPlanWithoutRegionsIsBoundedByWallClockCap() {
+        val gen = 1L
+        var state: MixState = MixState.Preparing(
+            pair = pair,
+            generation = gen,
+            djLevel = DjLevel.CLUB,
+            plan = plan(generation = gen, frozenExitMs = 900_000L),
+            regionsReady = false,
+            lastPositionMs = 10_000L,
+            isPlaying = true,
+        )
+        var elapsed = 1_000L
+        while (elapsed < 1_000L + config.prepWallClockDeadlineMs + 2_000L) {
+            val (next, _) = MixMachine.reduce(
+                state,
+                MixEvent.Tick(positionMs = 10_000L, isPlaying = true, elapsedMs = elapsed),
+                config,
+            )
+            state = next
+            if (next is MixState.Failed) break
+            elapsed += 1_000L
+        }
+        val failed = assertIs<MixState.Failed>(state, "frozen plan with no regions must not stay PREPARING")
+        assertEquals(RefusalReason.COMMIT_DEADLINE_MISSED, failed.reason)
+        assertTrue(elapsed >= 1_000L + config.prepWallClockDeadlineMs)
+    }
+
+    // ---- 3. Paused: truthful status, no audio, no transport restart ----------------------------
+
+    @Test
+    fun expiredDeadlineWhilePausedClearsStatusWithoutFiringOrResuming() {
+        var state = admitPair()
+        val gen = state.generation
+        // One playing tick stamps the stage; the budget then keeps running off elapsed observations.
+        state = MixMachine.reduce(state, MixEvent.Tick(10_000L, true, elapsedMs = 1_000L), config).first
+        // User pauses immediately; the elapsed budget still runs out while paused.
+        state = MixMachine.reduce(state, MixEvent.UserPause, config).first
+        assertTrue(state.userPaused)
+        val (next, effects) = MixMachine.reduce(
+            state,
+            MixEvent.Tick(
+                positionMs = 10_000L,
+                isPlaying = false,
+                elapsedMs = 1_000L + config.planlessPrepDeadlineMs + 5_000L,
+            ),
+            config,
+        )
+        val failed = assertIs<MixState.Failed>(next, "a paused generation must still be cleared truthfully")
+        assertEquals(gen, failed.generation)
+        assertFalse(effects.any { it is MixEffect.Start }, "no audio while paused")
+        assertFalse(effects.any { it is MixEffect.Arm }, "no arming while paused")
+        assertFalse(effects.any { it is MixEffect.ResumeSync }, "never restarts transport")
+        assertFalse(effects.any { it is MixEffect.PauseSync && !it.byUser }, "no synthetic transport writes")
+        assertTrue(effects.any { it is MixEffect.CancelPrepare && it.generation == gen })
+        // The stale preparation chip is replaced by a terminal projection.
+        assertTrue(effects.any { it is MixEffect.ShowUi && it.uiState.phase != com.music.bitchord.djmix.core.contracts.MixUiPhase.PREPARING })
+    }
+
+    @Test
+    fun pausedPrepTickNeverCommitsEvenPastTheCommitPoint() {
+        val gen = 1L
+        val frozenExit = 120_000L
+        var state: MixState = MixState.Preparing(
+            pair = pair,
+            generation = gen,
+            djLevel = DjLevel.CLUB,
+            plan = plan(generation = gen, frozenExitMs = frozenExit),
+            regionsReady = true,
+            stemsReady = true,
+            rendererPrepared = true,
+            lastPositionMs = 118_000L,
+            isPlaying = false,
+            userPaused = true,
+        )
+        val (next, effects) = MixMachine.reduce(
+            state,
+            MixEvent.Tick(positionMs = 118_000L, isPlaying = false, elapsedMs = 2_000L),
+            config,
+        )
+        state = next
+        assertTrue(state is MixState.Preparing, "paused preparation must not promote/fire: $state")
+        assertFalse(effects.any { it is MixEffect.Start })
+        assertFalse(effects.any { it is MixEffect.Arm })
+    }
+
+    // ---- 4. Generation scoping: stale outcomes are inert --------------------------------------
+
+    @Test
+    fun staleGenerationRefusalDuringNewerGenerationRunningIsInert() {
+        val planN = plan(generation = 1L, frozenExitMs = 180_000L, planId = "plan-N")
+        // Generation N is Running; generation N+1 was admitted then superseded.
+        var running: MixState = MixState.Running(
+            pair = pair,
+            generation = 1L,
+            djLevel = DjLevel.CLUB,
+            plan = planN,
+            startedAtMs = 164_000L,
+            lastPositionMs = 170_000L,
+        )
+        val before = running
+        for (staleGen in listOf(0L, 2L, 3L, 99L)) {
+            val (next, effects) = MixMachine.reduce(
+                running,
+                MixEvent.PrepAbandoned(staleGen, RefusalReason.CHOREOGRAPHY_UNAVAILABLE, "late"),
+                config,
+            )
+            assertEquals(before, next, "stale prep refusal must not move a running blend")
+            assertTrue(effects.isEmpty(), "stale prep refusal must have no effects")
+        }
+        // Same for a stale renderer fault carrying an explicit generation.
+        val (next, effects) = MixMachine.reduce(
+            running,
+            MixEvent.RendererError(FailureKind.RENDERER_PREPARE_ERROR, "late", false, generation = 3L),
+            config,
+        )
+        assertEquals(before, next)
+        assertTrue(effects.isEmpty())
+        running = next
+    }
+
+    @Test
+    fun matchingGenerationRefusalTerminalizesThePreparingGeneration() {
+        val state = admitPair()
+        val gen = state.generation
+        val (next, effects) = MixMachine.reduce(
+            state,
+            MixEvent.PrepAbandoned(gen, RefusalReason.PCM_COVERAGE_INCOMPLETE, "coverage", FailureKind.DECODE_ERROR),
+            config,
+        )
+        val failed = assertIs<MixState.Failed>(next)
+        assertEquals(gen, failed.generation)
+        assertEquals(RefusalReason.PCM_COVERAGE_INCOMPLETE, failed.reason)
+        assertEquals(FailureKind.DECODE_ERROR, failed.kind)
+        assertTrue(effects.any { it is MixEffect.CancelPrepare && it.generation == gen })
+    }
+
+    @Test
+    fun activeMatchingRendererFaultIsStillHandled() {
+        val gen = 1L
+        val state = MixState.Preparing(
+            pair = pair,
+            generation = gen,
+            djLevel = DjLevel.CLUB,
+            plan = plan(generation = gen, frozenExitMs = 180_000L),
+            regionsReady = true,
+            lastPositionMs = 20_000L,
+        )
+        val (next, effects) = MixMachine.reduce(
+            state,
+            MixEvent.RendererError(FailureKind.RENDERER_PREPARE_ERROR, "renderer_unavailable", false, generation = gen),
+            config,
+        )
+        assertIs<MixState.Failed>(next, "a live renderer fault must still fail the generation")
+        assertEquals(RefusalReason.RENDERER_UNAVAILABLE, (next as MixState.Failed).reason)
+        assertTrue(effects.any { it is MixEffect.Emit && it.telemetry.eventType == TelemetryEventType.MIX_CLASSIC })
+    }
+
+    @Test
+    fun duplicateTerminalRefusalIsNotAppliedTwice() {
+        val state = admitPair()
+        val gen = state.generation
+        val (failed, first) = MixMachine.reduce(
+            state,
+            MixEvent.PrepAbandoned(gen, RefusalReason.CHOREOGRAPHY_UNAVAILABLE, "no-plan"),
+            config,
+        )
+        assertIs<MixState.Failed>(failed)
+        val (again, second) = MixMachine.reduce(
+            failed,
+            MixEvent.PrepAbandoned(gen, RefusalReason.CHOREOGRAPHY_UNAVAILABLE, "no-plan"),
+            config,
+        )
+        assertEquals(failed, again, "a duplicate terminal refusal is inert")
+        assertTrue(second.isEmpty(), "duplicate terminal refusal emits nothing")
+        assertEquals(1, first.count { it is MixEffect.Emit && it.telemetry.eventType == TelemetryEventType.MIX_FAILED })
+    }
+
+    @Test
+    fun abandonedPreparationBumpsGenerationSoTheSamePairIsNotReAdmittedForever() {
+        val state = admitPair()
+        val gen = state.generation
+        val (failed, _) = MixMachine.reduce(
+            state,
+            MixEvent.PrepAbandoned(gen, RefusalReason.CHOREOGRAPHY_UNAVAILABLE, "no-plan"),
+            config,
+        )
+        assertIs<MixState.Failed>(failed)
+        // TickEngine re-admits only when the pair differs, so the terminal state must persist and
+        // keep the same generation instead of silently re-entering Preparing for the same pair.
+        val (afterTick, tickEffects) = MixMachine.reduce(
+            failed,
+            MixEvent.Tick(positionMs = 12_000L, isPlaying = true, elapsedMs = 60_000L),
+            config,
+        )
+        assertEquals(failed, afterTick)
+        assertTrue(tickEffects.isEmpty())
+    }
+
+    // ---- 5. Generation must never rewind -----------------------------------------------------
+
+    @Test
+    fun generationNeverRewindsAcrossSupersedeAndRefusal() {
+        var state = admitPair()
+        assertEquals(1L, state.generation)
+        // A newer pair supersedes generation 1.
+        val (g2, effects2) = MixMachine.reduce(
+            state,
+            MixEvent.QueueEdited(nextTrackId = "in-B", positionMs = 10_000L),
+            config,
+        )
+        assertIs<MixState.Preparing>(g2)
+        assertEquals(2L, g2.generation, "a new pair must advance the generation")
+        assertTrue(effects2.any { it is MixEffect.CancelPrepare && it.generation == 1L })
+        // A late refusal for generation 1 must not terminate or rewind generation 2.
+        val (stillG2, lateEffects) = MixMachine.reduce(
+            g2,
+            MixEvent.PrepAbandoned(1L, RefusalReason.QUEUE_CHANGED, "stale"),
+            config,
+        )
+        assertEquals(g2, stillG2)
+        assertTrue(lateEffects.isEmpty())
+        state = stillG2
+        // The live generation's own refusal advances nothing and keeps its identity.
+        val (failed, _) = MixMachine.reduce(
+            state,
+            MixEvent.PrepAbandoned(2L, RefusalReason.WAITING_ON_ANALYSIS, "budget"),
+            config,
+        )
+        assertEquals(2L, failed.generation, "terminalization must not rewind the generation")
+    }
+
+    // ---- 6. Real promotion still works with elapsed ticks ------------------------------------
+
+    @Test
+    fun normalPreparationStillPromotesToReadyWithElapsedTicks() {
+        var state = admitPair()
+        val gen = state.generation
+        val plan = plan(generation = gen, frozenExitMs = 180_000L)
+        state = MixMachine.reduce(state, MixEvent.AnalysisReady(pair.outTrackId, AnalysisLevel.FULL, gen), config).first
+        state = MixMachine.reduce(state, MixEvent.AnalysisReady(pair.inTrackId, AnalysisLevel.FULL, gen), config).first
+        state = MixMachine.reduce(state, MixEvent.PlanFrozen(plan, gen), config).first
+        state = MixMachine.reduce(state, MixEvent.Tick(10_000L, true, elapsedMs = 1_000L), config).first
+        state = MixMachine.reduce(state, MixEvent.RegionsReady(plan.planId, gen), config).first
+        val (prepared, prepareEffects) = MixMachine.reduce(
+            state,
+            MixEvent.RendererPrepared(plan.planId, gen, usedNoStemVariant = true),
+            config,
+        )
+        assertEquals(MixStateKind.READY, prepared.stateKind, "a real preparation still reaches READY")
+        assertTrue(prepareEffects.any { it is MixEffect.Emit && it.telemetry.eventType == TelemetryEventType.MIX_READY })
+    }
+
+    @Test
+    fun elapsedIsOptionalSoReplayAndJsonContractsStayCompatible() {
+        val tick = MixEvent.Tick(10_000L, true)
+        assertNull(tick.elapsedMs, "elapsedMs stays optional for replay/JSON compatibility")
+        // A legacy tick (no elapsed observation) leaves every deadline inert instead of guessing.
+        var state = admitPair()
+        repeat(50) {
+            val (next, _) = MixMachine.reduce(state, MixEvent.Tick(10_000L, true), config)
+            state = next
+        }
+        assertIs<MixState.Preparing>(state, "no elapsed observation means no deadline can be evaluated")
+    }
+
+    @Test
+    fun lateRefusalForAnAlreadyReadyGenerationIsInert() {
+        // Preparation already succeeded: Ready is the truthful terminal outcome for the generation.
+        // A late producer refusal carrying that generation must not tear down the prepared deck.
+        val gen = 1L
+        val plan = plan(generation = gen, frozenExitMs = 180_000L)
+        val ready = MixState.Ready(
+            pair = pair,
+            generation = gen,
+            djLevel = DjLevel.CLUB,
+            plan = plan,
+            rendererPrepared = true,
+            lastPositionMs = 20_000L,
+        )
+        val (next, effects) = MixMachine.reduce(
+            ready,
+            MixEvent.PrepAbandoned(gen, RefusalReason.RENDERER_UNAVAILABLE, "renderer", FailureKind.RENDERER_PREPARE_ERROR),
+            config,
+        )
+        assertEquals(ready, next, "a late prep refusal must not fail an already-ready generation")
+        assertTrue(effects.isEmpty())
+    }
+
+    @Test
+    fun preparedIncomingDeckIsRetiredWithPreserveSurvivorWhenPrepFails() {
+        // Abandoning from LastResort (renderer already built the incoming deck) must retire the
+        // incoming deck without touching the audible one.
+        val gen = 1L
+        val plan = plan(generation = gen, frozenExitMs = 180_000L)
+        val lastResort = MixState.LastResort(
+            pair = pair,
+            generation = gen,
+            djLevel = DjLevel.CLUB,
+            plan = plan,
+            targetDownbeatMs = 176_000L,
+            rendererPrepared = true,
+            lastPositionMs = 20_000L,
+        )
+        val (next, effects) = MixMachine.reduce(
+            lastResort,
+            MixEvent.RendererError(FailureKind.RENDERER_PREPARE_ERROR, "renderer_unavailable", false, generation = gen),
+            config,
+        )
+        assertIs<MixState.Failed>(next)
+        val retire = effects.filterIsInstance<MixEffect.Retire>().singleOrNull()
+        assertNotNull(retire)
+        assertEquals(DeckTarget.IN, retire.deck)
+        assertTrue(retire.preserveSurvivor, "the audible deck must survive a prep refusal")
+    }
+
+    @Test
+    fun thermalAndBackgroundDoNotBypassTheDeadline() {
+        var state = admitPair()
+        val gen = state.generation
+        state = MixMachine.reduce(state, MixEvent.Tick(10_000L, true, elapsedMs = 1_000L), config).first
+        state = MixMachine.reduce(state, MixEvent.ThermalChanged(ThermalLevel.SEVERE), config).first
+        state = MixMachine.reduce(state, MixEvent.Backgrounded(true), config).first
+        val (next, effects) = MixMachine.reduce(
+            state,
+            MixEvent.Tick(10_000L, true, elapsedMs = 1_000L + config.planlessPrepDeadlineMs + 1_000L),
+            config,
+        )
+        assertIs<MixState.Failed>(next)
+        assertEquals(gen, next.generation)
+        assertFalse(effects.any { it is MixEffect.Start })
+    }
+}

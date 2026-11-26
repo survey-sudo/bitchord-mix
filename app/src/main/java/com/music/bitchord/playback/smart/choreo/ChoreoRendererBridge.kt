@@ -99,6 +99,14 @@ internal object ChoreoRendererBridge {
         outStemsAttached: Boolean,
         inStemsAttached: Boolean,
     ) {
+        // Fail closed before any renderer mutation: the legacy model has no
+        // CanonicalScript guard, so a forced/prepared ChoreoScript carrying the
+        // banned brake/spinback family must never reach native. Checked on
+        // actual effect producers only (BRAKE lane, DeckFx brake/spinback),
+        // independent of caps, so a capability miss cannot turn it into a
+        // silent skip-and-play. The exception closes the renderer via
+        // LoopMixSession's finally and is reported by the build caller.
+        rejectForbiddenLegacyFx(script)
         writeDeck(renderer, LoopMixRenderer.OUT, script.outLanes, caps, outStemsAttached)
         writeDeck(renderer, LoopMixRenderer.IN, script.inLanes, caps, inStemsAttached)
         writeFx(renderer, LoopMixRenderer.OUT, script.outFx, caps)
@@ -252,6 +260,38 @@ internal object ChoreoRendererBridge {
 
     /** Static normalisation reference for the loudness guard's bump cap (streaming-typical). */
     private const val LOUDNESS_TARGET_LUFS = -14f
+
+    /**
+     * Refuses legacy scripts carrying the banned brake / vinyl-stop / spinback
+     * family, matching the detail strings of
+     * `com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard`. Only actual
+     * effect producers are checked: a [EnvKind.BRAKE] lane (its sole purpose
+     * is brake progress) or an enabled [DeckFx.brake]/[DeckFx.brakeSpinback],
+     * any of which would otherwise reach `setEnvelope(KIND_BRAKE)` or
+     * `setBrake`. Recipe/move identifiers alone are deliberately not refused:
+     * a de-braked script (brake substituted upstream) produces no banned
+     * audio and must still play. No legitimate producer sets `brakeSpinback`
+     * without `brake` (MoveCatalog sets them together from FxType.BRAKE), so
+     * refusing the marker alone changes no allowed script.
+     */
+    private fun rejectForbiddenLegacyFx(script: ChoreoScript) {
+        if (EnvKind.BRAKE in script.outLanes) {
+            throw IllegalStateException("forbidden_effect_lane:brake:OUT")
+        }
+        if (EnvKind.BRAKE in script.inLanes) {
+            throw IllegalStateException("forbidden_effect_lane:brake:IN")
+        }
+        if (script.outFx.brake || script.outFx.brakeSpinback) {
+            throw IllegalStateException(
+                "forbidden_effect_family:${if (script.outFx.brakeSpinback) "spinback" else "brake"}:OUT",
+            )
+        }
+        if (script.inFx.brake || script.inFx.brakeSpinback) {
+            throw IllegalStateException(
+                "forbidden_effect_family:${if (script.inFx.brakeSpinback) "spinback" else "brake"}:IN",
+            )
+        }
+    }
 
     private fun writeDeck(renderer: LoopMixRenderer, index: Int, lanes: Map<EnvKind, Env>, caps: Int, stems: Boolean) {
         for ((kind, env) in lanes) {

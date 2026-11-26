@@ -9,6 +9,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
@@ -152,10 +153,20 @@ class RecipesTest {
     @Test
     fun all20RecipesBuildValidScriptsWithAndWithoutStems() {
         assertEquals(20, Recipes.ALL.size)
+        // 1.10-mix+1: the brake / vinyl-stop / spinback / slam family is banned, so these ids
+        // must be refused on every route instead of building a script.
+        val banned = setOf(RecipeId.F2, RecipeId.F7)
         for (id in RecipeId.values()) {
             for (withStems in listOf(true, false)) {
                 val inp = buildInputsForRecipe(id, withStems = withStems)
                 val log = ArrayList<String>()
+                if (id in banned) {
+                    assertNull(
+                        Choreographer.chooseRecipe(inp, forced = id, log = log),
+                        "${id.code} (${id.displayName}) must be refused as a forbidden effect",
+                    )
+                    continue
+                }
                 val script = assertNotNull(
                     Choreographer.chooseRecipe(inp, forced = id, log = log),
                     "Recipe ${id.code} (${id.displayName}) failed withStems=$withStems: ${log.joinToString("; ")}",
@@ -303,22 +314,23 @@ class RecipesTest {
         assertEquals(f1.swapAt, f1.dropExemptEndSec, 1e-6)
         assertTrue(f1.outFx.activeFxNames.containsAll(listOf("Echo", "Gate", "Riser")))
 
-        // Spinback (F7) exposes brakeSpinback and activeFxNames "Spinback"
+        // 1.10-mix+1: the spinback family is banned, so a forced F7 must be refused outright
+        // rather than materializing a brake/spinback script.
         val hipPlan = plan(92.0, bars = 4)
-        val f7 = assertNotNull(
-            Choreographer.chooseRecipe(
-                ChoreoInputs(
-                    plan = hipPlan, clock = LoopMix.Clock(hipPlan),
-                    out = track("h1", 92.0, vocal = 0.8),
-                    inn = track("h2", 92.0, vocal = 0.8),
-                    caps = ChoreoCaps.ALL, level = DjLevel.FESTIVAL,
-                ),
-                forced = RecipeId.F7,
+        val f7 = Choreographer.chooseRecipe(
+            ChoreoInputs(
+                plan = hipPlan, clock = LoopMix.Clock(hipPlan),
+                out = track("h1", 92.0, vocal = 0.8),
+                inn = track("h2", 92.0, vocal = 0.8),
+                caps = ChoreoCaps.ALL, level = DjLevel.FESTIVAL,
             ),
+            forced = RecipeId.F7,
         )
-        assertTrue(f7.outFx.brakeSpinback)
-        assertTrue("Spinback" in f7.outFx.activeFxNames)
-        assertTrue("Echo" in f7.outFx.activeFxNames)
+        assertNull(f7, "forced F7 must be refused: brake/spinback family is banned")
+
+        // ...and F7 never appears in the unforced Festival pool either.
+        assertTrue(Recipes.forLevel(DjLevel.FESTIVAL).none { it.id == RecipeId.F7 })
+        assertTrue(Recipes.forLevel(DjLevel.FESTIVAL).none { it.id == RecipeId.F2 })
 
         // Rock/Ballad pairs classify and boost reverb-heavy F2/F5 settings.
         val rockPlan = plan(110.0, bars = 8)

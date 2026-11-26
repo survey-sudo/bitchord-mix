@@ -21,6 +21,7 @@ import com.music.bitchord.djmix.core.contracts.RecipeFamily
 import com.music.bitchord.djmix.core.contracts.RecipeFxType
 import com.music.bitchord.djmix.core.contracts.RecipeV2
 import com.music.bitchord.djmix.core.contracts.RecipeStepV2
+import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.contracts.ScriptFxParams
 import com.music.bitchord.djmix.core.contracts.SectionType
 import com.music.bitchord.djmix.core.contracts.SongStructureV3
@@ -40,7 +41,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 /**
- * Lean M1 gate: 11x20 matrix (220 cells) + contract JSON round-trips + B1.2#5.
+ * Lean M1 gate: 11x21 matrix (231 cells) + contract JSON round-trips + B1.2#5.
  * Matrix fixtures keep playback far from the frozen exit so no cell fires
  * Start by accident; firing itself is covered by dedicated invariant steps.
  */
@@ -98,10 +99,11 @@ class MixCoreMatrixAndContractsTest {
         MixEventKind.HANDOVER_COMPLETE to MixEvent.HandoverComplete,
         MixEventKind.LEVEL_CHANGED to MixEvent.LevelChanged(DjLevel.FESTIVAL),
         MixEventKind.REMIX_REQUESTED to MixEvent.RemixRequested,
+        MixEventKind.PREP_ABANDONED to MixEvent.PrepAbandoned(1L, RefusalReason.CHOREOGRAPHY_UNAVAILABLE, "matrix"),
     )
 
     @Test
-    fun matrixAll220CellsReduceCleanly() {
+    fun matrixAll231CellsReduceCleanly() {
         val cfg = MixMachineConfig.DEFAULT
         val visited = mutableSetOf<Pair<MixStateKind, MixEventKind>>()
         for ((sk, st) in states()) for ((ek, ev) in events()) {
@@ -127,7 +129,7 @@ class MixCoreMatrixAndContractsTest {
             assertTrue(next.generation >= 0L, "$sk x $ek negative generation")
             assertTrue(MixMachine.uiStateFor(next, cfg).let { !it.countdownVisible || next.stateKind == MixStateKind.READY || next.stateKind == MixStateKind.ARMED }, "$sk x $ek projection countdown")
         }
-        assertEquals(220, visited.size)
+        assertEquals(231, visited.size)
     }
 
     @Test

@@ -33,6 +33,13 @@ class FrozenRecipeCompilerTest {
             for (noStem in listOf(false, true)) {
                 val result = RecipeInterpreter.compileFrozen(recipe, plan, f.geometry,
                     f.region(DeckTarget.OUT), f.region(DeckTarget.IN), stems, noStem)
+                if (id in ForbiddenFxGuard.bannedRecipeIds) {
+                    // 1.10-mix+1: the banned brake/spinback family is refused at compilation.
+                    val refused = assertIs<MixOutcome.Refused>(result, "$id/noStem=$noStem must refuse: $result")
+                    assertEquals(RefusalReason.CHOREOGRAPHY_UNAVAILABLE, refused.reason)
+                    assertTrue(refused.detail.startsWith("forbidden_effect_family"), refused.detail)
+                    continue
+                }
                 val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(result, "$id/noStem=$noStem: $result").value
                 assertEquals(id, plan.recipeId)
                 assertEquals("frozen-$id", script.planId)

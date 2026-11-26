@@ -75,14 +75,14 @@ object PairScorer {
             RecipeId.C6 -> 0.52
             RecipeId.C7 -> 1.15
             RecipeId.F1 -> 0.72 + (if (MoveCatalog.dropBeat(c) != null) 0.35 else 0.0)
-            // ADR 0010: F2 (Brake slam) is never boosted for low grid
-            // confidence; only a genuine tempo jump justifies it.
-            RecipeId.F2 -> if (c.tempoGap > 0.06) 0.78 else 0.42
+            // 1.10-mix+1: F2/F7 are the banned brake/spinback family. They are refused by
+            // MoveCatalog.reject before scoring; these values exist only to keep the mapping total.
+            RecipeId.F2 -> 0.0
             RecipeId.F3 -> 0.68
             RecipeId.F4 -> 0.66 + (if (c.harmony == Harmony.SAME) 0.1 else 0.0)
             RecipeId.F5 -> if (bad) 0.72 else 0.56
             RecipeId.F6 -> 0.66 + (if (c.overlapBars >= 8.0) 0.1 else 0.0)
-            RecipeId.F7 -> 0.66 + (if (c.tempoGap > 0.06) 0.12 else 0.0)
+            RecipeId.F7 -> 0.0
             RecipeId.F8 -> 1.25
         }
         return base + genreBias + stemBonus + (if (m == Move.EDM_BUILD_DROP && bad) -0.4 else 0.0)
@@ -121,7 +121,8 @@ object PairScorer {
 
     private fun show(m: Move): Double = when (m) {
         Move.EDM_BUILD_DROP, Move.PHASER_DISSOLVE, Move.FLANGER_DISSOLVE, Move.PUMP_BLEND -> 1.0
-        Move.BRAKE_CUT -> 1.5
+        // 1.10-mix+1: BRAKE_CUT carries no showmanship bonus; the move is refused outright.
+        Move.BRAKE_CUT -> 0.0
         Move.DRUM_SWAP -> 0.8
         Move.ACAPELLA_OVER_INSTRUMENTAL -> 0.6
         Move.MUFFLE_IN -> 0.3

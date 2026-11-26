@@ -5,7 +5,10 @@ name: Release
 # models.json and the release's quality HTML.
 #
 # Triggered manually (workflow_dispatch, optional `tag` and `draft` inputs)
-# or by pushing a release tag `ae3-*` (e.g. `ae3-1.10-djmix53`).
+# or by pushing a release tag `ae3-*` (e.g. `ae3-1.10-mix1`). The tag charset is
+# deliberately inert (`[A-Za-z0-9._-]`), so the literal `+` of the release name
+# `1.10-mix+1` stays in versionName, the APK filename and the quality report
+# name (`docs/quality/AE3-mix+1.html`), not in the git ref.
 #
 # The job is fail-closed. Signing is NOT optional: every publish-capable run,
 # draft included, needs all four secrets (KEYSTORE_BASE64 /
@@ -13,7 +16,8 @@ name: Release
 # work when one is missing or the key material is unusable. There is no
 # unsigned release path. The full tools/audit-apk.sh release audit is mandatory
 # before publishing, and the quality HTML for this build
-# (docs/quality/AE3-<build>.html) must exist and be non-empty before upload.
+# (docs/quality/AE3-<build>.html, where <build> is the `mix+N` release label or a
+# legacy `djmixNN`) must exist and be non-empty before upload.
 #
 # The quality report is transported, not re-judged: mixq/audition/perf/soak
 # gates stay on the devbox (docs/QUALITY.md), and a missing report blocks the
@@ -320,17 +324,33 @@ jobs:
           DRAFT: ${{ inputs.draft }}
           APK: ${{ steps.artifacts.outputs.apk }}
           APK_SHA256: ${{ steps.artifacts.outputs.apk_sha256 }}
+          VERSION_NAME: ${{ steps.artifacts.outputs.version_name }}
+          VERSION_CODE: ${{ steps.artifacts.outputs.version_code }}
           QUALITY_HTML: ${{ steps.artifacts.outputs.quality_html }}
           QUALITY_SHA256: ${{ steps.artifacts.outputs.quality_sha256 }}
           MODELS_JSON: app/src/main/assets/models.json
         run: |
           set -euo pipefail
           [ -n "$APK" ] || { echo "ERROR: no audited APK path from the audit step" >&2; exit 1; }
+          [ -n "$VERSION_NAME" ] || { echo "ERROR: no versionName from the audit step" >&2; exit 1; }
+          [ -n "$VERSION_CODE" ] || { echo "ERROR: no versionCode from the audit step" >&2; exit 1; }
           [ -n "$QUALITY_HTML" ] || { echo "ERROR: no audited quality report from the audit step" >&2; exit 1; }
           [ -f "$MODELS_JSON" ] || { echo "ERROR: $MODELS_JSON missing" >&2; exit 1; }
           bash tools/release/release-gates.sh verify-sha "$APK" "$APK_SHA256" "audited APK"
           bash tools/release/release-gates.sh verify-sha "$QUALITY_HTML" "$QUALITY_SHA256" "quality report"
-          FILES=("$APK" "$MODELS_JSON" "$QUALITY_HTML")
+          # Upload under the delivered artifact name, not Gradle's internal
+          # output name. The in-app updater only offers an asset whose name
+          # starts with BuildConfig.UPDATE_APK_PREFIX ("BitChord-"), so
+          # "app-prod-arm64-v8a-release.apk" is invisible to it and a published
+          # release would never prompt. The copy keeps the audited bytes exactly:
+          # the same sha256 is re-verified on the staged file before upload.
+          DELIVERY_NAME="bitchord-${VERSION_NAME}-vc${VERSION_CODE}-arm64-v8a.apk"
+          STAGE_DIR="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
+          mkdir -p -- "$STAGE_DIR"
+          DELIVERED="$STAGE_DIR/$DELIVERY_NAME"
+          cp -- "$APK" "$DELIVERED"
+          bash tools/release/release-gates.sh verify-sha "$DELIVERED" "$APK_SHA256" "delivered APK"
+          FILES=("$DELIVERED" "$MODELS_JSON" "$QUALITY_HTML")
           echo "Uploading: ${FILES[*]}"
           # Tag is validated (^ae3-[A-Za-z0-9][A-Za-z0-9._-]*$) before it reaches
           # here and is passed through env, so it is a plain ref argument.
@@ -350,9 +370,10 @@ jobs:
             echo ""
             echo "| field | value |"
             echo "|---|---|"
-            echo "| apk | \`$(basename "$APK")\` |"
-            echo "| apk sha256 | \`$(sha256sum "$APK" | cut -d' ' -f1)\` |"
-            echo "| apk size | $(stat -c %s "$APK") bytes |"
+            echo "| apk | \`$(basename "$DELIVERED")\` |"
+            echo "| apk sha256 | \`$(sha256sum "$DELIVERED" | cut -d' ' -f1)\` |"
+            echo "| apk size | $(stat -c %s "$DELIVERED") bytes |"
+            echo "| version | \`${VERSION_NAME}\` / ${VERSION_CODE} |"
             echo "| quality report | \`$(basename "$QUALITY_HTML")\` |"
             echo "| quality report sha256 | \`$(sha256sum "$QUALITY_HTML" | cut -d' ' -f1)\` |"
             echo "| models.json | \`$(sha256sum "$MODELS_JSON" | cut -d' ' -f1)\` |"

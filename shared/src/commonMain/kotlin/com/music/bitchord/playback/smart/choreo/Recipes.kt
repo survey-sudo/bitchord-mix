@@ -1339,7 +1339,17 @@ object Recipes {
 
     private val BY_ID: Map<RecipeId, Recipe> = ALL.associateBy { it.id }
     private val BY_LEVEL: Map<DjLevel, List<Recipe>> = DjLevel.values().associateWith { lvl ->
-        ALL.filter { it.minLevel == lvl }
+        ALL.filter { it.minLevel == lvl && !isBanned(it.id) }
+    }
+
+    /**
+     * 1.10-mix+1: the brake / vinyl-stop / spinback / slam family is banned for the whole
+     * product. These recipes stay resolvable by [byId] so a forced or frozen route can be
+     * refused with a truthful reason, but they never enter an unforced selection pool.
+     */
+    private fun isBanned(id: RecipeId): Boolean = when (id) {
+        RecipeId.F2, RecipeId.F7 -> true
+        else -> false
     }
 
     fun byId(id: RecipeId): Recipe = BY_ID.getValue(id)

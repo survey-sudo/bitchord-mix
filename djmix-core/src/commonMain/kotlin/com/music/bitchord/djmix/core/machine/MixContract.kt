@@ -35,7 +35,7 @@ enum class MixStateKind {
     FAILED,
 }
 
-/** Discriminator over the 20 [MixEvent] subclasses for table tests and diagnostics. */
+/** Discriminator over the 21 [MixEvent] subclasses for table tests and diagnostics. */
 @Serializable
 enum class MixEventKind {
     NEXT_KNOWN,
@@ -58,6 +58,7 @@ enum class MixEventKind {
     HANDOVER_COMPLETE,
     LEVEL_CHANGED,
     REMIX_REQUESTED,
+    PREP_ABANDONED,
 }
 
 /** Immutable state of [MixMachine] (exactly 11 subclasses per B2). */
@@ -131,6 +132,12 @@ sealed interface MixState {
         override val backgrounded: Boolean = false,
         override val userPaused: Boolean = false,
         val focusPaused: Boolean = false,
+        /** First monotonic observation of the planless stage for this generation (see [MixMachine]). */
+        val planlessSinceMs: Long? = null,
+        /** First monotonic observation where regions/stems were ready and a renderer was requested. */
+        val rendererSinceMs: Long? = null,
+        /** First monotonic observation of this generation's preparation (hard wall-clock cap). */
+        val prepSinceMs: Long? = null,
     ) : MixState {
         override val stateKind: MixStateKind get() = MixStateKind.PREPARING
     }
@@ -286,6 +293,12 @@ sealed interface MixState {
         override val backgrounded: Boolean = false,
         override val userPaused: Boolean = false,
         val focusPaused: Boolean = false,
+        /** First monotonic observation of the planless stage for this generation (see [MixMachine]). */
+        val planlessSinceMs: Long? = null,
+        /** First monotonic observation where regions/stems were ready and a renderer was requested. */
+        val rendererSinceMs: Long? = null,
+        /** First monotonic observation of this generation's preparation (hard wall-clock cap). */
+        val prepSinceMs: Long? = null,
     ) : MixState {
         override val stateKind: MixStateKind get() = MixStateKind.MOVED
     }
@@ -349,7 +362,7 @@ sealed interface MixState {
     }
 }
 
-/** Pure input event fed to [MixMachine.reduce] (exactly 20 subclasses per B2). */
+/** Pure input event fed to [MixMachine.reduce] (21 subclasses: 20 per B2 plus generation-scoped `PrepAbandoned`). */
 @Serializable
 sealed interface MixEvent {
     /** Exact event category discriminator. */
@@ -441,6 +454,13 @@ sealed interface MixEvent {
     data class Tick(
         val positionMs: Long,
         val isPlaying: Boolean = true,
+        /**
+         * Monotonic elapsed-time observation (ms) supplied by the adapter's injected clock.
+         * The reducer itself reads no clock; it only compares these observations, so a
+         * planless preparation or a silent renderer can be bounded without wall-clock calls
+         * inside common code. Null means "no observation" and leaves every deadline inert.
+         */
+        val elapsedMs: Long? = null,
     ) : MixEvent {
         override val eventKind: MixEventKind get() = MixEventKind.TICK
     }
@@ -518,6 +538,13 @@ sealed interface MixEvent {
         val code: FailureKind,
         val message: String = "",
         val recoverable: Boolean = true,
+        /**
+         * Generation this fault belongs to, when the producer knows it. Null keeps the historical
+         * "applies to whatever is active now" behaviour; a non-null value makes the fault
+         * generation-scoped so a late renderer/prepare failure from a superseded request cannot
+         * fail a newer generation or disturb a running blend.
+         */
+        val generation: Long? = null,
     ) : MixEvent {
         override val eventKind: MixEventKind get() = MixEventKind.RENDERER_ERROR
     }
@@ -543,6 +570,27 @@ sealed interface MixEvent {
     @SerialName("remix_requested")
     data object RemixRequested : MixEvent {
         override val eventKind: MixEventKind get() = MixEventKind.REMIX_REQUESTED
+    }
+
+    /**
+     * The preparation admitted for [generation] ended without a usable transition: the planner
+     * produced no viable plan, decoded PCM did not cover the geometry, a canonical recipe was
+     * missing/mismatched, analysis finished unusable, or the prep task failed outright.
+     *
+     * This is deliberately generation-scoped and is NOT a renderer fault: it must never be routed
+     * through the generationless [RendererError], which would fail whichever generation happens to
+     * be preparing or Running by the time a stale outcome arrives. The reducer ignores it unless
+     * [generation] is the active one, so late refusals from a superseded request are inert.
+     */
+    @Serializable
+    @SerialName("prep_abandoned")
+    data class PrepAbandoned(
+        val generation: Long,
+        val reason: RefusalReason = RefusalReason.CHOREOGRAPHY_UNAVAILABLE,
+        val detail: String = "",
+        val kind: FailureKind = FailureKind.RENDERER_PREPARE_ERROR,
+    ) : MixEvent {
+        override val eventKind: MixEventKind get() = MixEventKind.PREP_ABANDONED
     }
 }
 

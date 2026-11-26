@@ -1,8 +1,8 @@
 {
   "schema": 2,
   "id": "F2",
-  "name": "Brake slam",
-  "description": "Exponential turntable brake with LPF roll-off slamming on the 1",
+  "name": "Brake slam (disabled)",
+  "description": "Exponential turntable brake with LPF roll-off slamming on the 1. Disabled in 1.10-mix+1: the brake/vinyl-stop family is forbidden at selection and materialization.",
   "level": "FESTIVAL",
   "family": "CUT",
   "abruptness": "ABRUPT",
@@ -475,5 +475,5 @@
     }
   ],
   "energyDelta": 0.0,
-  "enabled": true
+  "enabled": false
 }

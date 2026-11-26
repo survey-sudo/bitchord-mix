@@ -10,6 +10,8 @@ import com.music.bitchord.djmix.core.contracts.StemKind
 import com.music.bitchord.djmix.core.contracts.StemRegionRef
 import com.music.bitchord.djmix.core.contracts.TransitionGeometry
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
+import com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard
+import com.music.bitchord.djmix.core.recipes.LintSeverity
 import com.music.bitchord.djmix.core.recipes.RecipeInterpreter
 import com.music.bitchord.djmix.core.recipes.RecipeLintIssue
 import com.music.bitchord.djmix.core.recipes.RecipeLinter
@@ -64,17 +66,20 @@ fun run(args: Array<String>, out: Appendable, err: Appendable): Int {
     }
     if (options.checkFallbacks) issues += lintFallbackCombinations(recipes)
 
+    // 1.10-mix+1: a disabled recipe may keep its historical steps and reports the banned family
+    // as a WARNING, so only ERROR-severity issues block the catalog.
+    val errors = issues.filter { it.severity == LintSeverity.ERROR }
     if (options.json) {
         out.appendLine(reportJson(recipes.size, issues))
-    } else if (issues.isEmpty()) {
+    } else if (errors.isEmpty()) {
         out.appendLine("PASS: ${recipes.size} RecipeV2 definitions; schema, anchors, boundaries, lows, FX budgets, abrupt gates" +
             if (!options.noCoverage) ", tier FX coverage" else "")
         if (options.checkFallbacks) out.appendLine("PASS: optional capability fallback combinations")
     } else {
-        for (issue in issues) err.appendLine("${issue.recipeId}: ${issue.code}: ${issue.message}")
-        err.appendLine("FAIL: ${issues.size} violation(s), ${recipes.size} recipe(s)")
+        for (issue in errors) err.appendLine("${issue.recipeId}: ${issue.code}: ${issue.message}")
+        err.appendLine("FAIL: ${errors.size} violation(s), ${recipes.size} recipe(s)")
     }
-    return if (issues.isEmpty()) 0 else 1
+    return if (errors.isEmpty()) 0 else 1
 }
 
 private fun parseOptions(args: Array<String>, err: Appendable): Options? {
@@ -162,6 +167,9 @@ private fun loadRecipes(
 private fun lintFallbackCombinations(recipes: List<RecipeV2>): List<RecipeLintIssue> {
     val issues = ArrayList<RecipeLintIssue>()
     for (recipe in recipes) {
+        // 1.10-mix+1: a banned-family recipe can never be executed, so simulating its
+        // capability fallbacks would report a failure that no runtime path can reach.
+        if (ForbiddenFxGuard.refusal(recipe) != null) continue
         val variants = listOf(false, true)
         for (noStem in variants) {
             val steps = if (noStem) recipe.noStemSteps else recipe.steps

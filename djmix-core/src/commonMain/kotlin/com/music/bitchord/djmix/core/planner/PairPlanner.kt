@@ -9,6 +9,7 @@ import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.contracts.TempoKnot
 import com.music.bitchord.djmix.core.contracts.TransitionGeometry
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
+import com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard
 import kotlin.math.min
 
 /**
@@ -91,6 +92,13 @@ object PairPlanner {
         val anyLevelRefusals = ArrayList<Pair<RefusalReason, String>>()
 
         for (recipe in catalog) {
+            // 1.10-mix+1: the brake/vinyl-stop/spinback family is refused at selection even if a
+            // catalog override re-enables it, so no planner route can hand it to materialization.
+            // Checked before the enabled filter so the refusal keeps its truthful reason.
+            ForbiddenFxGuard.refusal(recipe)?.let {
+                activeLevelRefusals += RefusalReason.CHOREOGRAPHY_UNAVAILABLE to it
+                continue
+            }
             if (!recipe.enabled || recipe.id in request.excludedRecipeIds) continue
 
             val recipeRefusal = checkRecipeEligibility(
@@ -386,10 +394,11 @@ object PairPlanner {
             else -> 0.0
         }
 
-        // Low-confidence Festival fallback preference: F5 Tunnel or C2 Filter wash + echo beat S4/S5.
+        // Low-confidence Festival fallback preference: keep the blend family available but do not
+        // let one recipe become the unconditional low-grid answer (vc95 selected F5 at 35% of the
+        // track). F5 keeps only its structural fit bonus below; C2 stays as the neutral wash.
         val lowConfFallbackBonus = if (!healthyGrid && request.djLevel == DjLevel.FESTIVAL) {
             when (recipe.id) {
-                "F5" -> 0.40
                 "C2" -> 0.32
                 else -> -0.25
             }

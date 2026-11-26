@@ -8,6 +8,7 @@ import com.music.bitchord.playback.smart.LoopMix
 import com.music.bitchord.djmix.core.contracts.FxCapability
 import com.music.bitchord.djmix.core.contracts.MixOutcome
 import com.music.bitchord.playback.smart.choreo.ChoreoSessionGlue
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import java.util.concurrent.ExecutorService
@@ -160,108 +161,143 @@ internal class PreparedSessionManager(private val host: PreparedSessionHost) {
         if (host.isReleased()) return
         runCatching {
             host.executor.execute {
-                if (!host.awaitPrepThermalBudget(targetGeneration)) return@execute
-                if (host.isReleased() || host.currentGeneration() != targetGeneration) return@execute
-                val cur = host.stateFlow.value ?: return@execute
-                if (cur.generation != targetGeneration || cur.plan == null || cur.v2Prep == null ||
-                    cur.outRegion == null || cur.inRegion == null
-                ) return@execute
-                var pair = cur
-                if (cur.script == null && useNoStemVariant) {
-                    val v2 = cur.v2Prep
-                    if (cur.transitionPlanV1 != null) {
-                        val recipe = cur.frozenRecipe
-                        if (recipe == null || recipe.id != cur.transitionPlanV1.recipeId) {
-                            host.mixExecutor()?.dispatch(MixEvent.RendererError(
-                                FailureKind.RENDERER_PREPARE_ERROR, "frozen_recipe_identity_mismatch", recoverable = false,
-                            ))
-                            return@execute
-                        }
-                        if (cur.canonicalScript != null && cur.renderGeometry != null) {
-                            when (val outcome = ChoreoSessionGlue.compileSameRecipeNoStem(
-                                recipe, cur.transitionPlanV1, cur.renderGeometry, cur.canonicalScript,
-                                FxCapability.fromMask(v2.caps),
-                            )) {
-                                is MixOutcome.Ok -> pair = cur.copy(
-                                    canonicalNoStemScript = outcome.value,
-                                    useNoStemVariant = useNoStemVariant,
-                                )
-                                is MixOutcome.Refused -> {
-                                    host.mixExecutor()?.dispatch(MixEvent.RendererError(
-                                        FailureKind.RENDERER_PREPARE_ERROR, "canonical_no_stem_${outcome.detail}", recoverable = false,
-                                    ))
-                                    return@execute
-                                }
-                                is MixOutcome.Failed -> {
-                                    host.mixExecutor()?.dispatch(MixEvent.RendererError(
-                                        FailureKind.RENDERER_PREPARE_ERROR, "canonical_no_stem_${outcome.message}", recoverable = false,
-                                    ))
-                                    return@execute
-                                }
-                            }
-                        }
-                    }
-                    if (pair !== cur) host.publishIfCurrent(targetGeneration) { pair }
-                }
-
-                if (pair.script == null && pair.canonicalScript == null && pair.canonicalNoStemScript == null &&
-                    !(pair.transitionPlanV1 != null && pair.frozenRecipe?.id == pair.transitionPlanV1.recipeId)) {
-                    host.mixExecutor()?.dispatch(MixEvent.RendererError(FailureKind.RENDERER_PREPARE_ERROR, "no_script_for_renderer", recoverable = true))
-                    return@execute
-                }
-                if (!LoopMixRenderer.available) {
-                    // Without native JNI, live MixExecutor enters Failed -> classic fallback;
-                    // standalone PairPreparer keeps PREPARED cleanly for JVM unit tests.
-                    host.mixExecutor()?.dispatch(MixEvent.RendererError(FailureKind.RENDERER_PREPARE_ERROR, "renderer_unavailable", recoverable = false))
-                    return@execute
-                }
-                if (!host.awaitPrepThermalBudget(targetGeneration)) return@execute
-                val buildStarted = host.nowMs()
-                var refusalReason: String? = null
-                var usedNoStem = useNoStemVariant
-                var session = prepareRenderer(pair, useNoStemVariant = usedNoStem) { refusalReason = it }
-                if (session == null && !usedNoStem && pair.transitionPlanV1?.hasNoStemVariant == true) {
-                    if (!host.awaitPrepThermalBudget(targetGeneration)) return@execute
-                    usedNoStem = true
-                    refusalReason = null
-                    session = prepareRenderer(pair.copy(useNoStemVariant = true), useNoStemVariant = true) { refusalReason = it }
-                }
-                if (host.isReleased() || host.currentGeneration() != targetGeneration) {
-                    closeSessionAsync(session)
-                    return@execute
-                }
-                if (session == null) {
+                // The build body runs asynchronously: an exception here escapes `execute`'s
+                // submission try/catch entirely and would otherwise silently strand the machine in
+                // PREPARING. Contain it at the actual runnable boundary and report it truthfully.
+                try {
+                    prepareRendererBody(planId, targetGeneration, useNoStemVariant)
+                } catch (cancelled: CancellationException) {
+                    // Obsolete/cancelled work: never report it as a current renderer failure.
+                    throw cancelled
+                } catch (error: Throwable) {
                     host.mixExecutor()?.dispatch(
                         MixEvent.RendererError(
                             FailureKind.RENDERER_PREPARE_ERROR,
-                            refusalReason ?: "renderer_prepare_failed",
-                            recoverable = pair.transitionPlanV1?.hasNoStemVariant == true,
-                        ),
-                    )
-                    return@execute
-                }
-                usedNoStem = usedNoStem || session.canonicalNoStemVariant
-                val buildMs = (host.nowMs() - buildStarted).coerceAtLeast(0L)
-                host.publishIfCurrent(targetGeneration) { s ->
-                    s.copy(
-                        state = if (s.state.ordinal < PrepState.PREPARED.ordinal) PrepState.PREPARED else s.state,
-                        useNoStemVariant = usedNoStem,
-                        preparedSession = session,
-                        preparedSessionNoStem = usedNoStem,
-                        canonicalScript = if (usedNoStem) s.canonicalScript else session.canonicalScript ?: s.canonicalScript,
-                     canonicalNoStemScript = if (session.canonicalNoStemVariant) session.canonicalScript ?: s.canonicalNoStemScript else s.canonicalNoStemScript,
-                         renderGeometry = session.canonicalGeometry ?: s.renderGeometry,
-                        timings = s.timings.copy(
-                            buildMs = buildMs,
-                            move = if (session.canonicalScript != null) session.choreoMove else s.timings.move,
-                            fxCount = if (session.canonicalScript != null) session.choreoFxCount else s.timings.fxCount,
-                            stems = if (session.canonicalScript != null) session.choreoStemsUsed else s.timings.stems,
+                            "renderer_prepare_threw:${error.message ?: error::class.java.simpleName}",
+                            recoverable = false,
+                            generation = targetGeneration,
                         ),
                     )
                 }
-                host.mixExecutor()?.dispatch(MixEvent.RendererPrepared(planId, targetGeneration, usedNoStem))
             }
         }
+    }
+
+    private fun prepareRendererBody(planId: String, targetGeneration: Long, useNoStemVariant: Boolean) {
+        if (!host.awaitPrepThermalBudget(targetGeneration)) return
+        if (host.isReleased() || host.currentGeneration() != targetGeneration) return
+        val cur = host.stateFlow.value ?: return
+        if (cur.generation != targetGeneration || cur.plan == null || cur.v2Prep == null ||
+            cur.outRegion == null || cur.inRegion == null
+        ) return
+        var pair = cur
+        if (cur.script == null && useNoStemVariant) {
+            val v2 = cur.v2Prep
+            if (cur.transitionPlanV1 != null) {
+                val recipe = cur.frozenRecipe
+                if (recipe == null || recipe.id != cur.transitionPlanV1.recipeId) {
+                    host.mixExecutor()?.dispatch(MixEvent.RendererError(
+                        FailureKind.RENDERER_PREPARE_ERROR, "frozen_recipe_identity_mismatch", recoverable = false,
+                        generation = targetGeneration,
+                    ))
+                    return
+                }
+                if (cur.canonicalScript != null && cur.renderGeometry != null) {
+                    when (val outcome = ChoreoSessionGlue.compileSameRecipeNoStem(
+                        recipe, cur.transitionPlanV1, cur.renderGeometry, cur.canonicalScript,
+                        FxCapability.fromMask(v2.caps),
+                    )) {
+                        is MixOutcome.Ok -> pair = cur.copy(
+                            canonicalNoStemScript = outcome.value,
+                            useNoStemVariant = useNoStemVariant,
+                        )
+                        is MixOutcome.Refused -> {
+                            host.mixExecutor()?.dispatch(MixEvent.RendererError(
+                                FailureKind.RENDERER_PREPARE_ERROR, "canonical_no_stem_${outcome.detail}",
+                                recoverable = false, generation = targetGeneration,
+                            ))
+                            return
+                        }
+                        is MixOutcome.Failed -> {
+                            host.mixExecutor()?.dispatch(MixEvent.RendererError(
+                                FailureKind.RENDERER_PREPARE_ERROR, "canonical_no_stem_${outcome.message}",
+                                recoverable = false, generation = targetGeneration,
+                            ))
+                            return
+                        }
+                    }
+                }
+            }
+            if (pair !== cur) host.publishIfCurrent(targetGeneration) { pair }
+        }
+
+        if (pair.script == null && pair.canonicalScript == null && pair.canonicalNoStemScript == null &&
+            !(pair.transitionPlanV1 != null && pair.frozenRecipe?.id == pair.transitionPlanV1.recipeId)) {
+            host.mixExecutor()?.dispatch(
+                MixEvent.RendererError(
+                    FailureKind.RENDERER_PREPARE_ERROR, "no_script_for_renderer", recoverable = true,
+                    generation = targetGeneration,
+                ),
+            )
+            return
+        }
+        if (!LoopMixRenderer.available) {
+            // Without native JNI, live MixExecutor enters Failed -> classic fallback;
+            // standalone PairPreparer keeps PREPARED cleanly for JVM unit tests.
+            host.mixExecutor()?.dispatch(
+                MixEvent.RendererError(
+                    FailureKind.RENDERER_PREPARE_ERROR, "renderer_unavailable", recoverable = false,
+                    generation = targetGeneration,
+                ),
+            )
+            return
+        }
+        if (!host.awaitPrepThermalBudget(targetGeneration)) return
+        val buildStarted = host.nowMs()
+        var refusalReason: String? = null
+        var usedNoStem = useNoStemVariant
+        var session = prepareRenderer(pair, useNoStemVariant = usedNoStem) { refusalReason = it }
+        if (session == null && !usedNoStem && pair.transitionPlanV1?.hasNoStemVariant == true) {
+            if (!host.awaitPrepThermalBudget(targetGeneration)) return
+            usedNoStem = true
+            refusalReason = null
+            session = prepareRenderer(pair.copy(useNoStemVariant = true), useNoStemVariant = true) { refusalReason = it }
+        }
+        if (host.isReleased() || host.currentGeneration() != targetGeneration) {
+            closeSessionAsync(session)
+            return
+        }
+        if (session == null) {
+            host.mixExecutor()?.dispatch(
+                MixEvent.RendererError(
+                    FailureKind.RENDERER_PREPARE_ERROR,
+                    refusalReason ?: "renderer_prepare_failed",
+                    recoverable = pair.transitionPlanV1?.hasNoStemVariant == true,
+                    generation = targetGeneration,
+                ),
+            )
+            return
+        }
+        usedNoStem = usedNoStem || session.canonicalNoStemVariant
+        val buildMs = (host.nowMs() - buildStarted).coerceAtLeast(0L)
+        host.publishIfCurrent(targetGeneration) { s ->
+            s.copy(
+                state = if (s.state.ordinal < PrepState.PREPARED.ordinal) PrepState.PREPARED else s.state,
+                useNoStemVariant = usedNoStem,
+                preparedSession = session,
+                preparedSessionNoStem = usedNoStem,
+                canonicalScript = if (usedNoStem) s.canonicalScript else session.canonicalScript ?: s.canonicalScript,
+                canonicalNoStemScript = if (session.canonicalNoStemVariant) session.canonicalScript ?: s.canonicalNoStemScript else s.canonicalNoStemScript,
+                renderGeometry = session.canonicalGeometry ?: s.renderGeometry,
+                timings = s.timings.copy(
+                    buildMs = buildMs,
+                    move = if (session.canonicalScript != null) session.choreoMove else s.timings.move,
+                    fxCount = if (session.canonicalScript != null) session.choreoFxCount else s.timings.fxCount,
+                    stems = if (session.canonicalScript != null) session.choreoStemsUsed else s.timings.stems,
+                ),
+            )
+        }
+        host.mixExecutor()?.dispatch(MixEvent.RendererPrepared(planId, targetGeneration, usedNoStem))
     }
 
     /** Closes any stale prepared session owned by a prior generation. */

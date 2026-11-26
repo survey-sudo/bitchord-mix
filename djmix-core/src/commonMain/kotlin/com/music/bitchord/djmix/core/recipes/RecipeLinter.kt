@@ -62,12 +62,16 @@ object RecipeLinter {
         RecipeFxType.ECHO,
     )
 
-    /** Required Festival tier FX additions per Part A §5. */
+    /**
+     * Required Festival tier FX additions per Part A §5.
+     *
+     * 1.10-mix+1: BRAKE and SPINBACK are removed from the required set because the whole
+     * brake / vinyl-stop / spinback / slam family is banned. Festival expression keeps
+     * RISER, IMPACT and GATE; [lintForbiddenFx] fails any recipe that reintroduces the family.
+     */
     val REQUIRED_FESTIVAL_EXTRA_FX: Set<RecipeFxType> = setOf(
         RecipeFxType.RISER,
         RecipeFxType.IMPACT,
-        RecipeFxType.BRAKE,
-        RecipeFxType.SPINBACK,
         RecipeFxType.GATE,
     )
 
@@ -85,6 +89,7 @@ object RecipeLinter {
     /** Lints a single [RecipeV2] statically and via [RecipeInterpreter] + [ChoreoGuard]. */
     fun lintRecipe(recipe: RecipeV2): RecipeLintReport {
         val issues = ArrayList<RecipeLintIssue>()
+        checkForbiddenFx(recipe, issues)
         checkStaticFields(recipe, issues)
         checkStepListStatic(recipe.id, "steps", recipe.steps, forbidStems = false, issues)
         checkStepListStatic(recipe.id, "noStemSteps", recipe.noStemSteps, forbidStems = true, issues)
@@ -108,8 +113,19 @@ object RecipeLinter {
         return RecipeLintReport(issues)
     }
 
-    /** Verifies Part A §5 FX coverage across Club and Festival recipe tiers. */
-    fun lintCoverage(recipes: List<RecipeV2>): List<RecipeLintIssue> {
+    /**
+     * 1.10-mix+1: the brake / vinyl-stop / spinback / slam family is banned. A recipe that
+     * still carries it must be disabled; an enabled one is a hard lint error, so re-enabling
+     * the family in JSON or an override cannot pass registration unnoticed.
+     */
+    private fun checkForbiddenFx(recipe: RecipeV2, issues: MutableList<RecipeLintIssue>) {
+        val refusal = ForbiddenFxGuard.refusal(recipe) ?: return
+        val code = if (recipe.enabled) "FORBIDDEN_FX_ENABLED" else "FORBIDDEN_FX_PRESENT"
+        val severity = if (recipe.enabled) LintSeverity.ERROR else LintSeverity.WARNING
+        issues += RecipeLintIssue(recipe.id, severity, code, refusal)
+    }
+
+    /** Verifies Part A §5 FX coverage across Club and Festival recipe tiers. */    fun lintCoverage(recipes: List<RecipeV2>): List<RecipeLintIssue> {
         val issues = ArrayList<RecipeLintIssue>()
         val clubFx = HashSet<RecipeFxType>()
         val festFx = HashSet<RecipeFxType>()

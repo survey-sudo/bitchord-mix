@@ -6,6 +6,7 @@ import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.DjLevel
 import com.music.bitchord.djmix.core.contracts.FailureKind
 import com.music.bitchord.djmix.core.contracts.MixUiPhase
+import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.contracts.StemKind
 import com.music.bitchord.djmix.core.contracts.TelemetryEventType
 import com.music.bitchord.djmix.core.contracts.ThermalLevel
@@ -269,20 +270,22 @@ class MixMachinePropertyTest {
             !hasPlan && roll < 55 -> makePlanFrozen(state, rnd, positionMs)
             !hasPlan && roll < 65 -> makeAnalysis(state, rnd)
             !hasPlan && roll < 80 -> makeTick(state, rnd, positionMs)
-            !hasPlan && roll < 85 -> makeStaleCompletion(state, rnd)
-            !hasPlan && roll < 88 -> MixEvent.UserPause
-            !hasPlan && roll < 90 -> MixEvent.UserResume
-            !hasPlan && roll < 92 -> MixEvent.ThermalChanged(status = randomThermal(rnd))
+            !hasPlan && roll < 84 -> makeStaleCompletion(state, rnd)
+            !hasPlan && roll < 86 -> makePrepAbandonedEvent(state, rnd)
+            !hasPlan && roll < 89 -> MixEvent.UserPause
+            !hasPlan && roll < 91 -> MixEvent.UserResume
+            !hasPlan && roll < 93 -> MixEvent.ThermalChanged(status = randomThermal(rnd))
             !hasPlan && roll < 94 -> MixEvent.Backgrounded(isBackgrounded = rnd.nextBoolean())
             !hasPlan && roll < 96 -> MixEvent.RouteChanged(btLatencyMs = randomLatency(rnd))
             !hasPlan && roll < 98 -> MixEvent.UserSeek(toMs = randomSeek(rnd, positionMs))
             !hasPlan -> makeNextKnown(rnd, positionMs)
-            roll < 20 -> makeRegions(state, rnd)
-            roll < 40 -> makeStems(state, rnd)
-            roll < 55 -> makeRenderer(state, rnd)
-            roll < 75 -> makeTick(state, rnd, positionMs)
-            roll < 80 -> makeAnalysis(state, rnd)
-            roll < 84 -> MixEvent.UserPause
+            roll < 18 -> makeRegions(state, rnd)
+            roll < 36 -> makeStems(state, rnd)
+            roll < 50 -> makeRenderer(state, rnd)
+            roll < 72 -> makeTick(state, rnd, positionMs)
+            roll < 77 -> makeAnalysis(state, rnd)
+            roll < 79 -> makePrepAbandonedEvent(state, rnd)
+            roll < 83 -> MixEvent.UserPause
             roll < 86 -> MixEvent.UserResume
             roll < 89 -> MixEvent.ThermalChanged(status = randomThermal(rnd))
             roll < 91 -> MixEvent.Backgrounded(isBackgrounded = rnd.nextBoolean())
@@ -293,6 +296,13 @@ class MixMachinePropertyTest {
             else -> makeQueueOrNext(state, rnd, positionMs)
         }
     }
+
+    private fun makePrepAbandonedEvent(state: MixState, rnd: Random): MixEvent =
+        MixEvent.PrepAbandoned(
+            generation = if (rnd.nextInt(100) < 60) state.generation else staleGen(state.generation, rnd),
+            reason = if (rnd.nextBoolean()) RefusalReason.CHOREOGRAPHY_UNAVAILABLE else RefusalReason.WAITING_ON_ANALYSIS,
+            detail = "generated",
+        )
 
     private fun readyEvent(state: MixState.Ready, rnd: Random, positionMs: Long): MixEvent {
         val roll = rnd.nextInt(100)
@@ -509,10 +519,15 @@ class MixMachinePropertyTest {
         val pair = state.pair ?: PairKey(outTrackId = "out-A", inTrackId = "in-A")
         val trackId = if (rnd.nextBoolean()) pair.outTrackId else pair.inTrackId
         val gen = if (rnd.nextInt(100) < 85) state.generation else state.generation + 1L + rnd.nextInt(5).toLong()
+        // Terminal analysis outcomes are generated, but only for the current generation, so the
+        // liveness drain still has a live path to Ready.
+        val terminal = gen == state.generation && rnd.nextInt(100) < 6
         return MixEvent.AnalysisReady(
             trackId = trackId,
-            level = randomAnalysisLevel(rnd),
+            level = if (terminal) AnalysisLevel.NONE else randomAnalysisLevel(rnd),
             generation = gen,
+            usable = !terminal,
+            refusalReason = if (terminal) RefusalReason.WAITING_ON_ANALYSIS else null,
         )
     }
 

@@ -226,15 +226,41 @@ internal object ChoreoScriptBuilder {
             it.level == level && RecipeId.fromCode(it.recipeId) !in v2Prep.excludedRecipes &&
                 (!it.outUsesStems || outStems != null) && (!it.inUsesStems || inStems != null)
         }
-        val script = planned
-            ?: (if (v2Prep.forcedRecipe != null) Choreographer.chooseRecipe(inputs, v2Prep.forcedRecipe) else null)
-            ?: Choreographer.choose(inputs, v2Prep.forced)
-            ?: Choreographer.chooseRecipe(inputs, null)
-            ?: ChoreoSessionGlue.withoutStems(
-                v2Prep, effectivePlan, LoopMix.Clock(effectivePlan), sampleRate,
-                outA, inA, sungOut, sungIn, plannedRecipe = v2Prep.forcedRecipe,
-            )
+        // 1.10-mix+1: a forced recipe/move is authoritative. If it cannot be built, refuse the
+        // choreography instead of silently substituting a different (unforced) recipe, which
+        // would execute an effect set nobody selected.
+        val forcedScript = when {
+            v2Prep.forcedRecipe != null -> Choreographer.chooseRecipe(inputs, v2Prep.forcedRecipe)
+            v2Prep.forced != null -> Choreographer.choose(inputs, v2Prep.forced)
+            else -> null
+        }
+        val script = if (v2Prep.forcedRecipe != null || v2Prep.forced != null) {
+            planned?.takeIf { it.matchesForced(v2Prep, level) } ?: forcedScript
+        } else {
+            planned
+                ?: Choreographer.chooseRecipe(inputs, null)
+                ?: ChoreoSessionGlue.withoutStems(
+                    v2Prep, effectivePlan, LoopMix.Clock(effectivePlan), sampleRate,
+                    outA, inA, sungOut, sungIn, plannedRecipe = null,
+                )
+        }
         return script to (script?.topCandidates ?: ranked)
+    }
+
+    /**
+     * True when [this] script is the exact forced recipe/move the session requested, so a
+     * prepared script can be reused without weakening the forced identity.
+     */
+    private fun ChoreoScript.matchesForced(
+        v2Prep: ChoreoSessionGlue.Prep,
+        level: DjLevel,
+    ): Boolean {
+        if (this.level != level) return false
+        val forcedRecipe = v2Prep.forcedRecipe
+        if (forcedRecipe != null) return recipeId.equals(forcedRecipe.code, ignoreCase = true)
+        val forcedMove = v2Prep.forced
+        if (forcedMove != null) return move == forcedMove
+        return true
     }
 
     /** Builds [ChoreoInputs] including mix-to-track clocks derived from the session deck knots. */

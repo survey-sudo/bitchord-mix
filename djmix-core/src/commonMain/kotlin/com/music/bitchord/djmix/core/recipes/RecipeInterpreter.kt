@@ -117,6 +117,9 @@ object RecipeInterpreter {
         availableCapabilities: Set<FxCapability>,
         geometry: RenderGeometryV1?,
     ): MixOutcome<TransitionScriptV1> {
+        ForbiddenFxGuard.refusal(recipe)?.let {
+            return MixOutcome.Refused(RefusalReason.CHOREOGRAPHY_UNAVAILABLE, it)
+        }
         if (!recipe.enabled) {
             return MixOutcome.Refused(
                 RefusalReason.CHOREOGRAPHY_UNAVAILABLE,

@@ -362,6 +362,9 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
     /** How many times each rendition has been thrown off disk for being undecodable. */
     private val discarded = ConcurrentHashMap<String, Int>()
 
+    /** `(trackId, model generation)` pairs already waiting on model readiness, bounded. */
+    private val modelResubmits = ConcurrentHashMap.newKeySet<Pair<String, Long>>()
+
     // Explicit types: headAnalyzer and wholeTrackPipeline call into each other's lambdas,
     // which otherwise makes Kotlin's property-type inference recursive (M9 T-1..T-5 extraction).
     private val headAnalyzer: HeadAnalyzer = HeadAnalyzer(
@@ -571,6 +574,50 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
     }
 
     /** Emits [trackId] on [analysisUpdates] (never blocks; buffer is 64). */
+    /**
+     * Bundled analysis models verify asynchronously after service start. A foreground request that
+     * arrives before readiness used to be dropped silently, which left the mix machine PREPARING
+     * until the near-EOF watchdog. Wait for the next availability generation and resubmit exactly
+     * once per `(trackId, generation)`; a model set that never becomes ready simply never resubmits.
+     */
+    private fun resubmitWhenModelsReady(
+        trackId: String,
+        uri: Uri,
+        durationSeconds: Double,
+        backgroundActive: (() -> Boolean)?,
+        lookahead: Boolean,
+    ) {
+        if (stopped || released) return
+        val key = trackId to AutomixModels.availabilityGeneration.value
+        if (!modelResubmits.add(key)) return
+        if (modelResubmits.size > MODEL_RESUBMIT_CAP) {
+            // Bounded memory: forget the oldest generation keys rather than growing forever.
+            modelResubmits.removeAll { it.second < key.second - 8L }
+            if (modelResubmits.size > MODEL_RESUBMIT_CAP) modelResubmits.clear()
+        }
+        sourceResolutionScope.launch {
+            val next = runCatching {
+                withTimeoutOrNull(MODEL_RESUBMIT_TIMEOUT_MS) {
+                    AutomixModels.availabilityGeneration.first { it > key.second }
+                }
+            }.getOrNull() ?: run {
+                // Never became ready: allow one later request to try again, but do not spin here.
+                modelResubmits.remove(key)
+                return@launch
+            }
+            if (stopped || released) return@launch
+            if (!AutomixModels.isReady()) {
+                // A newer generation can arrive without readiness (partial verification). Wait for
+                // the following generation instead of re-entering `request` in a loop.
+                modelResubmits.remove(key)
+                resubmitWhenModelsReady(trackId, uri, durationSeconds, backgroundActive, lookahead)
+                return@launch
+            }
+            if (next <= key.second) return@launch
+            request(trackId, uri, durationSeconds, backgroundActive, lookahead)
+        }
+    }
+
     private fun emitUpdate(trackId: String) {
         backgroundUpdates.update { it + 1 }
         _analysisUpdates.tryEmit(trackId)
@@ -796,7 +843,14 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         val analysisUri = analysisUriFor(trackId, uri) ?: return
         rememberAnalysisSource(trackId, analysisUri, durationSeconds)
         restoreOnce(trackId)
-        if (!AutomixModels.isReady()) return
+        if (!AutomixModels.isReady()) {
+            // Bundled models verify asynchronously at startup. Dropping a foreground request here
+            // used to leave the mix machine PREPARING until its near-EOF watchdog, because nothing
+            // ever asked again. Resubmit once per availability generation, deduplicated per track,
+            // so a failed/absent model cannot turn into a retry loop.
+            resubmitWhenModelsReady(trackId, uri, durationSeconds, backgroundActive, lookahead)
+            return
+        }
         val modelGeneration = AutomixModels.availabilityGeneration.value
 
         val local = LocalAudioSource.isLocal(analysisUri)
@@ -861,6 +915,9 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                 if (lookahead && (requestSeq.get() != seqAtQueue || running.any { it != trackId })) return@execute
                 if (!AutomixModels.isReady()) {
                     headRendition?.let { headAnalyzer.headAttempts.remove(it.key) }
+                    // The worker admitted this track and then found the models gone/not yet verified.
+                    // Resubmit once readiness returns instead of stranding the caller.
+                    resubmitWhenModelsReady(trackId, uri, durationSeconds, backgroundActive, lookahead)
                     return@execute
                 }
                 playbackFirst()
@@ -1320,5 +1377,11 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
 
         /** Attempts for one source resolution before staying provisional. */
         const val SOURCE_RESOLUTION_ATTEMPTS = 2
+
+        /** Bounded wait for the next model availability generation before resubmitting analysis. */
+        const val MODEL_RESUBMIT_TIMEOUT_MS = 30_000L
+
+        /** Upper bound on pending readiness resubmissions. */
+        const val MODEL_RESUBMIT_CAP = 64
     }
 }

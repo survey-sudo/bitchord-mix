@@ -124,7 +124,9 @@ class CanonicalCutoverR2Test {
     fun sixCanonicalIdsSelectStraightWithoutLegacyPreviewOrRecipeSubstitution() {
         var fallbackCalls = 0
         val selector = DefaultTransitionPlanSelector { fallbackCalls++; null }
-        for (id in listOf("S6", "C8", "C9", "F9", "F10", "F11")) {
+        // 1.10-mix+1: F9 is a banned spinback recipe, so it is excluded from the materializing
+        // set and asserted separately as refused (see below).
+        for (id in listOf("S6", "C8", "C9", "F10", "F11")) {
             assertNull("$id must remain outside the legacy enum", RecipeId.fromCode(id))
             val recipe = requireNotNull(RecipeRegistry.byId(id))
             val plan = fixturePlan().copy(
@@ -141,18 +143,71 @@ class CanonicalCutoverR2Test {
             assertEquals(plan.frozenExitMs, frozenPlan.frozenExitMs)
             assertEquals(plan.frozenEntryMs, frozenPlan.frozenEntryMs)
         }
+        // F9 (backspin into drop) is refused rather than substituted with another recipe.
+        val f9Recipe = requireNotNull(RecipeRegistry.byId("F9"))
+        val f9Plan = fixturePlan().copy(
+            recipeId = "F9", recipeName = f9Recipe.name, djLevel = DjLevel.FESTIVAL,
+            overlapDurationMs = 8_000L, barDurationMs = 2_000L,
+        )
+        val f9Selected = requireNotNull(selector.buildConcreteFromPlanV1(f9Plan, selectorInput(), 180.0, 180.0))
+        // The frozen timing plan may still exist (geometry is timing, not effects), but no
+        // executable script may be produced for a banned family, and the recipe identity must
+        // stay F9 rather than being silently substituted with a different recipe.
+        assertNull("F9 must not materialize an executable script", f9Selected.previewScript)
+        assertEquals("F9", requireNotNull(f9Selected.frozenRecipe).id)
         assertEquals(0, fallbackCalls)
+    }
+
+    @Test
+    fun frozenPlanCannotBeRerankedThroughPreparedScriptOrLegacyFallback() {
+        // 1.10-mix+1 authority: once a plan is frozen, the executable script must be exactly that
+        // recipe. With no prepared script for the frozen id, the builder must refuse rather than
+        // fall through to Choreographer ranking or a legacy/unforced script.
+        val plan = fixturePlan()
+        val recipe = requireNotNull(RecipeRegistry.byId(plan.recipeId))
+        val prep = ChoreoSessionGlue.Prep(
+            plan = runtimePlan(), forced = null, forcedRecipe = RecipeId.S1, caps = 0,
+            level = RuntimeDjLevel.SUBTLE,
+            outStructure = com.music.bitchord.playback.smart.choreo.StructureView.best(null, null),
+            inStructure = com.music.bitchord.playback.smart.choreo.StructureView.best(null, null),
+            pairKey = "out->in", albumOrder = false, note = "", sampleRate = SAMPLE_RATE,
+        )
+        val (frozenScript, frozenTop) = ChoreoScriptBuilder.chooseFinalScript(
+            effectivePlan = runtimePlan(), v2Prep = prep,
+            outA = TrackAnalysis(bpm = 120.0, duration = 180.0),
+            inA = TrackAnalysis(bpm = 120.0, duration = 180.0),
+            sungOut = null, sungIn = null, outStems = null, inStems = null,
+            sampleRate = SAMPLE_RATE, caps = 0, level = RuntimeDjLevel.SUBTLE,
+            outId = "out", inId = "in", albumOrder = false,
+            preferredScript = null, frozenRecipeOnly = true, frozenRecipeId = plan.recipeId,
+        )
+        assertNull("frozen plan with no prepared script must refuse, not rerank", frozenScript)
+        assertTrue(frozenTop.isEmpty())
+
+        // A frozen plan whose recipe does not match the frozen id is refused outright and never
+        // substituted with a different recipe (checked before any geometry/materialization work).
+        val compile = ChoreoScriptBuilder.compileCanonical(
+            planV1 = plan.copy(recipeId = "F9", recipeName = "Backspin into drop"),
+            frozenRecipe = recipe,
+            effectivePlan = runtimePlan(),
+            outRegion = LoopRegion(FloatArray(0), FloatArray(0), 0.0),
+            inRegion = LoopRegion(FloatArray(0), FloatArray(0), 0.0),
+            outStems = null, inStems = null, sampleRate = SAMPLE_RATE, caps = 0,
+        )
+        val refused = compile as MixOutcome.Refused
+        assertEquals(RefusalReason.CHOREOGRAPHY_UNAVAILABLE, refused.reason)
+        assertEquals("frozen_recipe_id_mismatch", refused.detail)
     }
 
     @Test
     fun canonicalStringExclusionsReachRealSelectorPlanningForAllSixRemixIds() {
         val selector = DefaultTransitionPlanSelector()
         val allIds = RecipeRegistry.all().map { it.id }.toSet()
-        for (id in listOf("S6", "C8", "C9", "F9", "F10", "F11")) {
+        for (id in listOf("S6", "C8", "C9", "F10", "F11")) {
             val input = selectorInput().copy(
                 outTrack = PrepTrack("remix-$id-out", 180.0), inTrack = PrepTrack("remix-$id-in", 180.0),
                 outAnalysis = usableAnalysis("remix-$id-out", 120.0),
-                inAnalysis = usableAnalysis("remix-$id-in", if (id == "F9") 138.0 else 120.0),
+                inAnalysis = usableAnalysis("remix-$id-in", 120.0),
                 preferStraight = true, caps = FxCapability.ALL_MASK,
                 excludedRecipeIds = allIds - id,
             )

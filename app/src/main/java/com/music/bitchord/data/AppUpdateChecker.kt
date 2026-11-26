@@ -42,7 +42,8 @@ object AppUpdateChecker {
 
     private const val CACHE_SUBDIR = "updates"
 
-    // FORK-HOOK(updater): point update checks at the fork repo and rank -djmixN builds
+    // FORK-HOOK(updater): point update checks at the fork repo and rank fork
+    // iterations (`mix+N`, and legacy `djmixN`) above clean upstream releases
     private const val LATEST_RELEASE_URL =
         "https://api.github.com/repos/survey-sudo/bitchord-mix/releases/latest"
 
@@ -77,14 +78,35 @@ object AppUpdateChecker {
                 if (!response.isSuccessful) null else response.body?.string()
             } ?: return@runCatching
             val release = json.parseToJsonElement(body) as? JsonObject ?: return@runCatching
-            val tag = release["tag_name"]?.jsonPrimitive?.contentOrNull ?: return@runCatching
-            val url = release["html_url"]?.jsonPrimitive?.contentOrNull ?: return@runCatching
-            val apkUrl = apkAssetUrl(release)
-            val notes = release["body"]?.jsonPrimitive?.contentOrNull
-            selectUpdate(tag, url, apkUrl, notes, BuildConfig.VERSION_NAME)?.let {
+            selectUpdateFromRelease(release, BuildConfig.VERSION_NAME)?.let {
                 _available.value = it
             }
         }
+    }
+
+    /**
+     * The whole feed decision for one parsed release, with no network: what
+     * [check] does once the body has arrived. Kept separate so the release
+     * payload the workflow actually produces can be tested directly.
+     */
+    internal fun selectUpdateFromRelease(
+        release: JsonObject,
+        currentVersion: String,
+        currentVersionCode: Int = BuildConfig.VERSION_CODE,
+    ): UpdateInfo? {
+        val tag = release["tag_name"]?.jsonPrimitive?.contentOrNull ?: return null
+        val url = release["html_url"]?.jsonPrimitive?.contentOrNull ?: return null
+        val asset = apkAsset(release)
+        val notes = release["body"]?.jsonPrimitive?.contentOrNull
+        return selectUpdate(
+            tag = tag,
+            releaseUrl = url,
+            apkUrl = asset?.second,
+            notes = notes,
+            currentVersion = currentVersion,
+            apkAssetName = asset?.first,
+            currentVersionCode = currentVersionCode,
+        )
     }
 
     internal fun selectUpdate(
@@ -93,11 +115,21 @@ object AppUpdateChecker {
         apkUrl: String?,
         notes: String?,
         currentVersion: String,
+        apkAssetName: String? = null,
+        currentVersionCode: Int = BuildConfig.VERSION_CODE,
     ): UpdateInfo? {
         if (apkUrl == null) return null
-        val latest = tag.removePrefix("v")
-        return if (isNewer(latest, currentVersion)) {
-            UpdateInfo(latest, releaseUrl, apkUrl, notes)
+        // The feed's version is not the raw git tag. Release tags live in an
+        // inert charset with no `+` (the workflow's tag gate forbids one), so
+        // `ae3-1.10-mix1` is the published tag of versionName `1.10-mix+1`.
+        // Comparing the raw tag would parse it as base "ae3" and no mix release
+        // could ever be offered, so selection resolves a canonical version
+        // first. See [canonicalFeedVersion].
+        val feed = canonicalFeedVersion(tag, apkAssetName) ?: return null
+        // A trustworthy audited code must be installable over this build.
+        feed.versionCode?.let { if (it <= currentVersionCode) return null }
+        return if (isNewer(feed.version, currentVersion)) {
+            UpdateInfo(feed.version, releaseUrl, apkUrl, notes)
         } else {
             null
         }
@@ -127,8 +159,14 @@ object AppUpdateChecker {
      * for this device's ABI. A release with neither leaves
      * [UpdateInfo.apkUrl] null and the UI falls back to opening the releases
      * page.
+     *
+     * Returns the chosen asset's base name (`.apk` stripped, ABI marker left on)
+     * together with its URL. The base name is the release's own version identity
+     * when the workflow names the artifact
+     * `bitchord-<versionName>-vc<code>-<abi>.apk`; [canonicalFeedVersion] reads
+     * the version and audited code from it.
      */
-    private fun apkAssetUrl(release: JsonObject): String? = runCatching {
+    private fun apkAsset(release: JsonObject): Pair<String, String>? = runCatching {
         val apks = release["assets"]?.jsonArray
             ?.mapNotNull { it as? JsonObject }
             ?.mapNotNull { asset ->
@@ -137,14 +175,165 @@ object AppUpdateChecker {
                 val ours = name.startsWith(BuildConfig.UPDATE_APK_PREFIX, ignoreCase = true) &&
                     name.endsWith(".apk", ignoreCase = true) &&
                     asset["state"]?.jsonPrimitive?.contentOrNull == "uploaded"
-                if (ours) name.removeSuffix(".apk").removeSuffix(".APK") to url else null
+                if (!ours) return@mapNotNull null
+                name.dropLast(4) to url
             }
             .orEmpty()
-        apks.firstOrNull { (name, _) -> '_' !in name }?.second
-            ?: Build.SUPPORTED_ABIS.firstNotNullOfOrNull { abi ->
-                apks.firstOrNull { (name, _) -> name.endsWith("_$abi") }?.second
-            }
+        if (apks.isEmpty()) return@runCatching null
+        // The universal build carries no ABI marker, so it installs anywhere.
+        apks.firstOrNull { (name, _) -> abiOf(name) == null }?.let { return@runCatching it }
+        // Otherwise take this device's split. [Build.SUPPORTED_ABIS] is null in
+        // plain JVM unit tests (the stub returns defaults), so fall back to the
+        // only ABI this fork ships rather than throwing.
+        val wanted = runCatching { Build.SUPPORTED_ABIS?.toList() }.getOrNull()
+            ?.takeIf { it.isNotEmpty() }
+            ?: listOf(DEFAULT_ABI)
+        wanted.firstNotNullOfOrNull { abi ->
+            apks.firstOrNull { (name, _) -> abiOf(name).equals(abi, ignoreCase = true) }
+        }
     }.getOrNull()
+
+    /** The ABI a split asset targets, or null when it is a universal build. */
+    private fun abiOf(assetBaseName: String): String? =
+        KNOWN_ABIS.firstOrNull { abi ->
+            assetBaseName.endsWith("_$abi", ignoreCase = true) ||
+                assetBaseName.endsWith("-$abi", ignoreCase = true)
+        }
+
+    private val KNOWN_ABIS = listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
+    private const val DEFAULT_ABI = "arm64-v8a"
+
+    /**
+     * What the feed says a release is: its version, plus the audited
+     * versionCode when the artifact name carries one.
+     */
+    internal data class FeedVersion(
+        val version: String,
+        val versionCode: Int?,
+    )
+
+    /**
+     * The version a release actually represents, resolved from the feed's own
+     * metadata rather than from the display name.
+     *
+     * Release tags are deliberately inert (`^ae3-[A-Za-z0-9][A-Za-z0-9._-]*$`):
+     * they are a git ref, a `gh` argument and a grep pattern, so the literal
+     * `+` of `1.10-mix+1` cannot appear in one. The workflow therefore publishes
+     * tag `ae3-1.10-mix1` for versionName `1.10-mix+1`. Parsing that raw tag
+     * would read base `ae3` — a different upstream — and no mix release could
+     * ever be offered.
+     *
+     * The tag is **not** assumed to be derived from the artifact: the workflow
+     * also allows a manual `ae3-manual-<run>` tag, which carries no version at
+     * all. So both sources are recognised independently and reconciled:
+     *
+     *  - `ae3-` tags: `ae3-<upstream>-mix<N>` becomes `<upstream>-mix+<N>`
+     *    (the `+` is restored because the tag charset cannot hold it);
+     *    `ae3-<upstream>-djmix<N>` and clean `ae3-<upstream>` pass through.
+     *  - historical feeds: a bare or `v`-prefixed version (`v1.10-djmix53`,
+     *    `v1.10-mix+2`, `1.11`), which keeps the literal `+` when present.
+     *  - the canonical audited artifact name
+     *    `bitchord-<version>-vc<code>-<abi>.apk`, which is the only source
+     *    that also carries the audited versionCode.
+     *
+     * Reconciliation: if both a tag and a canonical asset name are recognised
+     * they must agree, otherwise the feed is inconsistent and is refused
+     * rather than guessed. A recognised artifact name wins over the tag because
+     * it also carries the code. An audited code that is not greater than the
+     * running [BuildConfig.VERSION_CODE] refuses the update outright — an APK
+     * with a lower or equal code cannot be installed over this one. Older
+     * feeds whose names carry no code stay supported on versionName alone.
+     */
+    internal fun canonicalFeedVersion(tag: String, apkAssetName: String?): FeedVersion? {
+        val fromTag = versionFromTag(tag)
+        val fromAsset = apkAssetName?.let { feedFromAssetName(it) }
+
+        val chosen = when {
+            fromAsset != null && fromTag != null -> {
+                // Both recognised: they must describe the same release.
+                if (!fromAsset.version.equals(fromTag, ignoreCase = true)) return null
+                fromAsset
+            }
+            fromAsset != null -> fromAsset
+            fromTag != null -> FeedVersion(fromTag, versionCode = null)
+            else -> return null
+        }
+        return chosen
+    }
+
+    /** Version encoded in a release tag, or null when it carries none. */
+    private fun versionFromTag(tag: String): String? {
+        val raw = tag.trim()
+        if (raw.isEmpty()) return null
+        if (raw.startsWith(RELEASE_TAG_PREFIX, ignoreCase = true)) {
+            val rest = raw.substring(RELEASE_TAG_PREFIX.length)
+            if (rest.isEmpty()) return null
+            // `ae3-1.10-mix1` -> `1.10-mix+1`. The tag form drops the `+`
+            // because the tag charset has no room for it; the iteration is the
+            // trailing integer of the `-mixN` group.
+            MIX_TAG_FORM.matchEntire(rest)?.let { match ->
+                return match.groupValues[1] + "-mix+" + match.groupValues[2]
+            }
+            // `ae3-1.10-djmix53` and clean `ae3-1.11` are already literal.
+            if (DJMIX_TAG_FORM.matchEntire(rest) != null) return rest
+            if (CLEAN_TAG_FORM.matchEntire(rest) != null) return rest
+            // Anything else, including `ae3-manual-4711`, carries no version.
+            return null
+        }
+        // Historical non-`ae3` feeds: `v1.10-djmix53`, `v1.10-mix+2`, `1.11`.
+        // Deliberately conservative: the shape must start with a digit, so a
+        // model-only tag such as `models-v1` is never read as a version.
+        val bare = raw.removePrefix("v").removePrefix("V")
+        if (!CLEAN_TAG_FORM.matches(bare)) return null
+        return bare
+    }
+
+    /** Canonical audited artifact name -> version plus its versionCode. */
+    private fun feedFromAssetName(assetBaseName: String): FeedVersion? {
+        val prefix = BuildConfig.UPDATE_APK_PREFIX
+        if (!assetBaseName.startsWith(prefix, ignoreCase = true)) return null
+        // Drop the ABI tail: `-arm64-v8a` in the delivered name, `_arm64-v8a`
+        // in an older split. Neither the version nor the code contains one.
+        var stem = assetBaseName.substring(prefix.length).trim()
+        abiOf(stem)?.let { abi ->
+            stem = stem.removeSuffix(abi).trimEnd('_', '-')
+        }
+        if (stem.isEmpty()) return null
+
+        CANONICAL_ASSET_FORM.matchEntire(stem)?.let { match ->
+            val version = match.groupValues[1]
+            val code = match.groupValues[2].toIntOrNull() ?: return null
+            if (!looksLikeVersion(version)) return null
+            return FeedVersion(version, code)
+        }
+        // Older feeds name the artifact with the version only (no `-vcNN-`):
+        // `BitChord-1.10-djmix53`, `BitChord-v1.8`. Supported, without a code.
+        val legacy = stem.removePrefix("v").removePrefix("V")
+        if (!CLEAN_TAG_FORM.matches(legacy)) return null
+        return FeedVersion(legacy, versionCode = null)
+    }
+
+    private fun looksLikeVersion(candidate: String): Boolean =
+        VERSION_SHAPE.matches(candidate)
+
+    private const val RELEASE_TAG_PREFIX = "ae3-"
+    private const val PRERELEASE_WORD = "(?:alpha|beta|rc|pre|preview)\\.?\\d*"
+    // Tag-safe renderings of the two fork series and of a clean upstream name.
+    private val MIX_TAG_FORM = Regex("""^(\d+(?:\.\d+)*)-mix(\d+)$""", RegexOption.IGNORE_CASE)
+    private val DJMIX_TAG_FORM = Regex(
+        """^\d+(?:\.\d+)*-djmix\d+(?:-$PRERELEASE_WORD)?$""",
+        RegexOption.IGNORE_CASE,
+    )
+    // A bare/v-prefixed or `ae3-`-stripped version: literal `+` allowed, must
+    // start with a digit, and only a known prerelease word may trail it — so a
+    // model-only name such as `1.8-models` is never read as a version.
+    private val CLEAN_TAG_FORM = Regex(
+        """^\d+(?:\.\d+)*(?:-mix\+\d+|-djmix\d+)?(?:-$PRERELEASE_WORD)?$""",
+        RegexOption.IGNORE_CASE,
+    )
+    // `bitchord-<version>-vc<code>` after the ABI is stripped.
+    private val CANONICAL_ASSET_FORM = Regex("""^(.+)-vc(\d+)$""", RegexOption.IGNORE_CASE)
+    private val VERSION_SHAPE = Regex("""^\d+(?:\.\d+)*(?:-[A-Za-z0-9.+]+)*$""")
 
     /**
      * Streams the current update's APK into the app cache, reporting progress
@@ -248,19 +437,50 @@ object AppUpdateChecker {
     }
 
     /**
-     * A version split into its numeric dotted parts, optional fork `djmix<N>`
-     * build number (which outranks a clean upstream release of the same base),
-     * and whether it carries a pre-release suffix like `-beta2`.
+     * Which release line a version belongs to. The fork renamed its releases
+     * from `<upstream>-djmix<N>` to `<upstream>-mix+<N>`. The mix line
+     * supersedes the djmix line outright, so the two are never ranked against
+     * each other by a numeric display prefix alone: a legacy `2.3.0-djmix51`
+     * must not look newer than `1.10-mix+1` just because `2.3.0` > `1.10`.
+     */
+    internal enum class ReleaseLine(val rank: Int) {
+        /** Plain upstream BitChord, no fork suffix. */
+        CLEAN(0),
+
+        /** Legacy fork line: `<upstream>-djmix<N>`. No longer published. */
+        DJMIX(1),
+
+        /** Current fork line: `<upstream>-mix+<N>`. */
+        MIX(2),
+    }
+
+    /**
+     * A version split into its numeric dotted parts, the fork iteration of its
+     * release line, and whether it carries a pre-release suffix like `-beta2`.
+     *
+     * `<upstream>-mix+<N>` is a *stable* release even though it contains a
+     * hyphen: only an extra suffix (`-mix+1-beta1`) makes it a pre-release.
      */
     internal data class ParsedVersion(
         val parts: List<Int>,
-        val djmix: Int,
+        val line: ReleaseLine,
+        val forkIteration: Int,
         val isPreRelease: Boolean,
         val preReleaseNum: Int,
     )
 
+    // The `+` in `mix+1` is literal release identity, not SemVer build
+    // metadata: it is required, matched literally, and never stripped. A name
+    // whose `+` was mangled into a space (`1.10-mix 1`) is deliberately NOT
+    // accepted as this release: silently treating a corrupted name as the real
+    // one is how an unencoded `+` would go unnoticed. The iteration is a plain
+    // integer, so `mix+9` sorts below `mix+10`.
+    private val MIX_SUFFIX = Regex("""^mix\+(\d+)(?:-(.+))?$""", RegexOption.IGNORE_CASE)
     private val DJMIX_SUFFIX = Regex("""^djmix(\d+)(?:-(.+))?$""", RegexOption.IGNORE_CASE)
     private val TRAILING_INT = Regex("""(\d+)$""")
+
+    private fun trailingInt(text: String): Int =
+        TRAILING_INT.find(text)?.groupValues?.get(1)?.toIntOrNull() ?: 0
 
     internal fun parseVersion(raw: String): ParsedVersion {
         val trimmed = raw.trim().removePrefix("v")
@@ -269,33 +489,66 @@ object AppUpdateChecker {
         val suffix = if (dash >= 0) trimmed.substring(dash + 1) else null
         val parts = base.split(".").map { it.toIntOrNull() ?: 0 }
         if (suffix.isNullOrEmpty()) {
-            return ParsedVersion(parts, djmix = 0, isPreRelease = false, preReleaseNum = 0)
+            return ParsedVersion(parts, ReleaseLine.CLEAN, forkIteration = 0, isPreRelease = false, preReleaseNum = 0)
         }
-        val djmixMatch = DJMIX_SUFFIX.matchEntire(suffix)
-        if (djmixMatch != null) {
-            val djmixNum = djmixMatch.groupValues[1].toIntOrNull() ?: 0
-            val rest = djmixMatch.groupValues[2].takeIf { it.isNotEmpty() }
-            val preNum = rest?.let { TRAILING_INT.find(it)?.groupValues?.get(1)?.toIntOrNull() ?: 0 } ?: 0
-            return ParsedVersion(parts, djmix = djmixNum, isPreRelease = rest != null, preReleaseNum = preNum)
+        MIX_SUFFIX.matchEntire(suffix)?.let { match ->
+            val rest = match.groupValues[2].takeIf { it.isNotEmpty() }
+            return ParsedVersion(
+                parts,
+                ReleaseLine.MIX,
+                forkIteration = match.groupValues[1].toIntOrNull() ?: 0,
+                isPreRelease = rest != null,
+                preReleaseNum = rest?.let { trailingInt(it) } ?: 0,
+            )
         }
-        val preNum = TRAILING_INT.find(suffix)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-        return ParsedVersion(parts, djmix = 0, isPreRelease = true, preReleaseNum = preNum)
+        DJMIX_SUFFIX.matchEntire(suffix)?.let { match ->
+            val rest = match.groupValues[2].takeIf { it.isNotEmpty() }
+            return ParsedVersion(
+                parts,
+                ReleaseLine.DJMIX,
+                forkIteration = match.groupValues[1].toIntOrNull() ?: 0,
+                isPreRelease = rest != null,
+                preReleaseNum = rest?.let { trailingInt(it) } ?: 0,
+            )
+        }
+        return ParsedVersion(
+            parts,
+            ReleaseLine.CLEAN,
+            forkIteration = 0,
+            isPreRelease = true,
+            preReleaseNum = trailingInt(suffix),
+        )
     }
 
     /**
      * Numeric, dot-separated comparison — "1.10" outranks "1.9" — with fork
-     * ranking: `<upstream>-djmix<N>` outranks clean `<upstream>` (higher `N`
-     * wins), while clean releases still outrank `-betaN` pre-releases.
+     * ranking inside one upstream base:
+     *
+     *     mix+2 > mix+1 > mix+1-beta1 > legacy djmix53 > clean 1.10
+     *
+     * The mix line and the legacy djmix line are never ordered by their numeric
+     * prefix (see [ReleaseLine]); every other comparison keeps plain upstream
+     * ordering, so `1.11` still outranks `1.10-mix+1`, and clean releases still
+     * outrank `-betaN` pre-releases of the same base.
      */
     internal fun isNewer(latest: String, current: String): Boolean {
         val l = parseVersion(latest)
         val c = parseVersion(current)
+
+        // Explicit legacy -> mix migration. The mix line replaced the djmix
+        // line, so no djmix tag can ever be a genuine upgrade over a mix build,
+        // however large its display prefix looks; and a mix build is always an
+        // upgrade over a legacy one.
+        if (l.line == ReleaseLine.MIX && c.line == ReleaseLine.DJMIX) return true
+        if (l.line == ReleaseLine.DJMIX && c.line == ReleaseLine.MIX) return false
+
         for (i in 0 until maxOf(l.parts.size, c.parts.size)) {
             val a = l.parts.getOrElse(i) { 0 }
             val b = c.parts.getOrElse(i) { 0 }
             if (a != b) return a > b
         }
-        if (l.djmix != c.djmix) return l.djmix > c.djmix
+        if (l.line != c.line) return l.line.rank > c.line.rank
+        if (l.forkIteration != c.forkIteration) return l.forkIteration > c.forkIteration
         if (l.isPreRelease != c.isPreRelease) return c.isPreRelease && !l.isPreRelease
         return l.isPreRelease && c.isPreRelease && l.preReleaseNum > c.preReleaseNum
     }

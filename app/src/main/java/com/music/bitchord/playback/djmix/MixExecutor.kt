@@ -272,7 +272,10 @@ class MixExecutor(
             recordPostCompletionSkip(previous, event, changes)
             val (next, initialEffects) = MixMachine.reduce(previous, event, config)
             val policyRefusal = policyRefusal(previous, event)
-            val reduced = if (policyRefusal != null && event !is MixEvent.RendererError && next !is MixState.Failed) {
+            // `PrepAbandoned` is already a typed, generation-scoped prep outcome: rewriting it into
+            // the generationless `RendererError` would launder a stale refusal into the live pair.
+            val launderable = event !is MixEvent.RendererError && event !is MixEvent.PrepAbandoned
+            val reduced = if (policyRefusal != null && launderable && next !is MixState.Failed) {
                 val error = MixEvent.RendererError(
                     code = FailureKind.RENDERER_PREPARE_ERROR,
                     message = "policy_refused:$policyRefusal",
@@ -281,7 +284,7 @@ class MixExecutor(
                 failed to failureEffects
             } else next to initialEffects
             val finalNext = reduced.first
-            val effects = if (policyRefusal != null && event !is MixEvent.RendererError) reduced.second else initialEffects
+            val effects = if (policyRefusal != null && launderable) reduced.second else initialEffects
             state = finalNext
             onGenerationChanged(finalNext.generation)
             _stateFlow.value = finalNext
@@ -648,7 +651,13 @@ class MixExecutor(
         }
         if (pair != null) {
             val path = when (next) {
-                is MixState.Failed -> "CLASSIC_RENDERER_UNAVAILABLE"
+                // A prep-stage refusal is not a renderer fault; only the renderer's own
+                // unavailability may be recorded as the classic-renderer fallback path.
+                is MixState.Failed -> if (next.reason == RefusalReason.RENDERER_UNAVAILABLE) {
+                    "CLASSIC_RENDERER_UNAVAILABLE"
+                } else {
+                    "PREPARER_FROZEN"
+                }
                 else -> if (plan.isLastResort) "LAST_RESORT_MUSICAL_EXIT" else "PREPARER_FROZEN"
             }
             terminalRecords += TerminalWrite(plan, pair, terminalState.djLevel, plan.generation, terminal, path, clockMs())
@@ -750,7 +759,9 @@ class MixExecutor(
         val plan = next.plan
         val pair = next.pair
         val path = when {
-            next is MixState.Failed -> ExecutionPath.CLASSIC_RENDERER_UNAVAILABLE
+            next is MixState.Failed && next.reason == RefusalReason.RENDERER_UNAVAILABLE ->
+                ExecutionPath.CLASSIC_RENDERER_UNAVAILABLE
+            next is MixState.Failed -> ExecutionPath.PREPARER_FROZEN
             plan?.isLastResort == true -> ExecutionPath.LAST_RESORT_MUSICAL_EXIT
             else -> ExecutionPath.PREPARER_FROZEN
         }

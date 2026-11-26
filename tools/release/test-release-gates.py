@@ -95,11 +95,13 @@ def read_outputs(path):
 BUILD_GRADLE = textwrap.dedent(
     """\
     // fixture
-    extra["bitchordVersionCode"] = 95
-    extra["bitchordVersionName"] = "1.10-djmix53"
+    extra["bitchordVersionCode"] = 96
+    extra["bitchordVersionName"] = "1.10-mix+1"
     """
 )
 
+# The release label of the current series is `mix+N`, a literal plus sign:
+# never a space, never zero-padded, never `mix` alone.
 # The stub refuses to be asked for a structural-only run: if the workflow ever
 # regresses to `--structural-only` (or passes extra flags), the audit "fails"
 # and the publish path is unreachable. It also records what it was given.
@@ -141,7 +143,7 @@ def make_fixture(root, *, report=True, report_bytes=b"<html>ok</html>\n"):
     (fx / "app" / "src" / "main" / "assets" / "models.json").write_text('{"fixture":true}\n')
     (fx / "app" / "build" / "outputs" / "apk" / "prod" / "release" / "app-prod-release.apk").write_bytes(b"PK\x03\x04fixture-apk")
     if report:
-        (fx / "docs" / "quality" / "AE3-djmix53.html").write_bytes(report_bytes)
+        (fx / "docs" / "quality" / "AE3-mix+1.html").write_bytes(report_bytes)
     (fx / "tools" / "release").mkdir(parents=True)
     shutil.copy2(HELPER, fx / "tools" / "release" / "release-gates.sh")
     (fx / "tools" / "audit-apk.sh").write_text(AUDIT_STUB)
@@ -305,11 +307,11 @@ def main():
         # 4) quality report: absent / empty / ambiguous / symlink
         for label, mutator in (
             ("absent", lambda f: None),
-            ("empty", lambda f: (f / "docs/quality/AE3-djmix53.html").write_bytes(b"")),
-            ("ambiguous", lambda f: (f / "docs/quality/AE3-1.10-djmix53.html").write_text("<html>dup</html>")),
-            ("symlink", lambda f: ((f / "docs/quality/AE3-djmix53.html").unlink(),
+            ("empty", lambda f: (f / "docs/quality/AE3-mix+1.html").write_bytes(b"")),
+            ("ambiguous", lambda f: (f / "docs/quality/AE3-1.10-mix+1.html").write_text("<html>dup</html>")),
+            ("symlink", lambda f: ((f / "docs/quality/AE3-mix+1.html").unlink(),
                                    (f / "docs/quality/real.html").write_text("<html>x</html>"),
-                                   (f / "docs/quality/AE3-djmix53.html").symlink_to(f / "docs/quality/real.html"))),
+                                   (f / "docs/quality/AE3-mix+1.html").symlink_to(f / "docs/quality/real.html"))),
         ):
             fx_q = make_fixture(Path(tmp) / f"q-{label}", report=(label != "absent"))
             mutator(fx_q)
@@ -319,6 +321,9 @@ def main():
         # 5) select-artifacts: report selection is exact, decoys ignored
         fx_sel = make_fixture(Path(tmp) / "sel", report=True)
         (fx_sel / "docs/quality/AE3-djmix52.html").write_text("<html>old</html>")
+        # A report for a different iteration of the *same* series is still a
+        # decoy: `mix+9` must not be selected for `mix+1`.
+        (fx_sel / "docs/quality/AE3-mix+9.html").write_text("<html>other iteration</html>")
         (fx_sel / "docs/quality/notes.html").write_text("<html>unrelated</html>")
         outfile = Path(tmp) / "sel.out"
         proc = helper(fx_sel, "select-artifacts", env={"REPO_ROOT": str(fx_sel), "GITHUB_OUTPUT": str(outfile)})
@@ -326,16 +331,17 @@ def main():
         record("populated fixture selects exactly one APK and the build's report",
                proc.returncode == 0
                and outs.get("apk", "").endswith("app-prod-release.apk")
-               and outs.get("quality_html", "").endswith("docs/quality/AE3-djmix53.html")
-               and outs.get("version_name") == "1.10-djmix53"
-               and outs.get("version_code") == "95"
-               and outs.get("build_id") == "djmix53",
+               and outs.get("quality_html", "").endswith("docs/quality/AE3-mix+1.html")
+               and outs.get("version_name") == "1.10-mix+1"
+               and outs.get("version_code") == "96"
+               and outs.get("build_id") == "mix+1",
                f"rc={proc.returncode} outs={outs}")
         record("selected report hash matches the file on disk",
                outs.get("quality_sha256") == __import__("hashlib").sha256(
-                   (fx_sel / "docs/quality/AE3-djmix53.html").read_bytes()).hexdigest())
+                   (fx_sel / "docs/quality/AE3-mix+1.html").read_bytes()).hexdigest())
         record("decoy reports are not selected",
-               "AE3-djmix52" not in outs.get("quality_html", "") and "notes.html" not in outs.get("quality_html", ""))
+               "AE3-djmix52" not in outs.get("quality_html", "") and "notes.html" not in outs.get("quality_html", "")
+               and "mix+9" not in outs.get("quality_html", ""))
 
         # zero APKs / two APKs / unsigned name
         fx_zero = make_fixture(Path(tmp) / "zero", report=True)
@@ -355,7 +361,13 @@ def main():
         record("unsigned-only APK -> nonzero", proc.returncode != 0, f"rc={proc.returncode}")
 
         # 6) tag validation
-        for tag, expect_ok in (("ae3-1.10-djmix53", True), ("ae3-manual-4711", True),
+        # Tags stay in the deliberately inert `ae3-[A-Za-z0-9._-]*` charset, so
+        # the literal `+` lives in versionName / artifact / quality-report names
+        # rather than in a git ref. `ae3-1.10-mix+1` is therefore rejected by the
+        # tag gate on purpose: widening that charset would put a regex quantifier
+        # into a ref that is also a `gh` argument and a grep pattern.
+        for tag, expect_ok in (("ae3-1.10-mix1", True), ("ae3-manual-4711", True),
+                               ("ae3-1.10-mix+1", False),
                                ("v1.0", False), ("ae3-", False), ("ae3-x;rm -rf /", False),
                                ("ae3-x`id`", False), ("ae3-x/../y", False), ("", False),
                                ("ae3-" + "a" * 120, False)):
@@ -371,7 +383,11 @@ def main():
             env_common = {
                 "GH_STUB_LOG": str(gh_log), "AUDIT_STUB_RC": audit_rc,
                 "AUDIT_STUB_RECEIPT": str(receipt), "PATH": f"{f/'.bin'}:{os.environ['PATH']}",
+                # The publish step stages the delivered artifact here; keep it
+                # inside the fixture instead of the host /tmp.
+                "RUNNER_TEMP": str(Path(base) / "stage"),
             }
+            Path(env_common["RUNNER_TEMP"]).mkdir(parents=True, exist_ok=True)
             audit_out = Path(base) / "audit.out"
             audit_env = dict(env_common)
             audit_env["GITHUB_OUTPUT"] = str(audit_out)
@@ -380,7 +396,7 @@ def main():
 
             outs = read_outputs(audit_out)
             # Known outputs from steps that ran earlier in the real job.
-            prior = {"tag": {"tag": "ae3-1.10-djmix53"}}
+            prior = {"tag": {"tag": "ae3-1.10-mix1"}}
             prior.update({"artifacts": outs})
             pub_env = {"GITHUB_STEP_SUMMARY": str(Path(base) / "pub.summary")}
             pub_env.update(env_common)
@@ -409,19 +425,23 @@ def main():
         gh_calls = gh_log.read_text().splitlines() if gh_log.exists() else []
         creates = [c for c in gh_calls if c.startswith("release create ")]
         record("audit step passes a plain APK path and exports the build's version",
-               a.returncode == 0 and receipt.exists() and receipt.read_text().strip() == "1.10-djmix53 95",
+               a.returncode == 0 and receipt.exists() and receipt.read_text().strip() == "1.10-mix+1 96",
                f"rc={a.returncode}")
         record("happy path publishes exactly once with apk + models.json + selected report",
                p.returncode == 0 and len(creates) == 1
-               and "release create ae3-1.10-djmix53" in creates[0]
-               and "app-prod-release.apk" in creates[0]
+               and "release create ae3-1.10-mix1" in creates[0]
+               # Uploaded under the updater-visible delivered name, not Gradle's
+               # internal output name: the in-app updater only offers assets
+               # beginning with UPDATE_APK_PREFIX ("BitChord-").
+               and "bitchord-1.10-mix+1-vc96-arm64-v8a.apk" in creates[0]
+               and "app-prod-release.apk" not in creates[0]
                and "app/src/main/assets/models.json" in creates[0]
-               and "docs/quality/AE3-djmix53.html" in creates[0]
+               and "docs/quality/AE3-mix+1.html" in creates[0]
                and creates[0].count("docs/quality/") == 1,
                f"rc={p.returncode} calls={gh_calls}")
         summary = Path(tmp) / "pipe-ok" / "pub.summary"
         record("release summary records the exact report and APK hashes",
-               summary.exists() and "AE3-djmix53.html" in summary.read_text()
+               summary.exists() and "AE3-mix+1.html" in summary.read_text()
                and "quality report sha256" in summary.read_text())
 
         # audit failure -> publish never runs
@@ -445,7 +465,7 @@ def main():
 
         # report replaced between audit and publish -> publish refuses
         def tamper_report(f):
-            (f / "docs/quality/AE3-djmix53.html").write_text("<html>swapped</html>")
+            (f / "docs/quality/AE3-mix+1.html").write_text("<html>swapped</html>")
         f, a, p, gh_log, _, _ = run_pipeline(Path(tmp) / "pipe-tamper-report", tamper=tamper_report)
         record("quality report changed after audit -> publish fails, gh never called",
                a.returncode == 0 and p.returncode != 0 and not gh_log.exists(),
@@ -453,7 +473,7 @@ def main():
 
         # report missing at publish time -> publish fails before gh
         def remove_report(f):
-            (f / "docs/quality/AE3-djmix53.html").unlink()
+            (f / "docs/quality/AE3-mix+1.html").unlink()
         f, a, p, gh_log, _, _ = run_pipeline(Path(tmp) / "pipe-no-report", tamper=remove_report)
         record("quality report removed after audit -> publish fails, gh never called",
                p.returncode != 0 and not gh_log.exists(), f"pub_rc={p.returncode}")
@@ -467,6 +487,60 @@ def main():
         })
         record("missing report blocks before the audit/publish path",
                a.returncode != 0 and not (Path(tmp) / "mr.receipt").exists(), f"rc={a.returncode}")
+
+        # 8) release-label resolution across the naming schemes, on the real
+        # helper. The literal `+` must survive end to end (never a space), the
+        # legacy djmixNN name must keep working, and a bare upstream name must
+        # still be rejected. Each case gets its own fixture tree so the report
+        # filenames cannot collide.
+        for label, name, code, expect_build in (
+            ("mix+1", "1.10-mix+1", "96", "mix+1"),
+            ("mix+2", "1.10-mix+2", "97", "mix+2"),
+            ("mix+10", "1.10-mix+10", "105", "mix+10"),
+            ("mix+3 with 3-part base", "1.10.2-mix+3", "98", "mix+3"),
+            ("legacy djmix53", "1.10-djmix53", "95", "djmix53"),
+        ):
+            slug = re.sub(r"[^A-Za-z0-9]+", "-", label)
+            fx_l = Path(tmp) / f"label-{slug}"
+            fx_l.mkdir(parents=True, exist_ok=True)
+            (fx_l / "build.gradle.kts").write_text(
+                '// fixture\n'
+                f'extra["bitchordVersionCode"] = {code}\n'
+                f'extra["bitchordVersionName"] = "{name}"\n'
+            )
+            (fx_l / "docs" / "quality").mkdir(parents=True, exist_ok=True)
+            (fx_l / "docs" / "quality" / f"AE3-{expect_build}.html").write_text("<html>ok</html>\n")
+            (fx_l / "tools" / "release").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(HELPER, fx_l / "tools" / "release" / "release-gates.sh")
+            proc = helper(fx_l, "require-quality", env={"REPO_ROOT": str(fx_l)})
+            lines = dict(
+                line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line
+            )
+            record(f"release label {label!r} -> build_id {expect_build!r}, plus not mangled",
+                   proc.returncode == 0
+                   and lines.get("build_id") == expect_build
+                   and lines.get("version_name") == name
+                   and lines.get("version_code") == code
+                   and lines.get("quality_html", "").endswith(f"AE3-{expect_build}.html"),
+                   f"rc={proc.returncode} out={lines}")
+
+        for label, name in (("bare upstream", "1.10"), ("plus-less mix", "1.10-mix1"),
+                            ("prerelease marker", "1.10-mix+1-beta1")):
+            slug = re.sub(r"[^A-Za-z0-9]+", "-", label)
+            fx_n = Path(tmp) / f"nolabel-{slug}"
+            fx_n.mkdir(parents=True, exist_ok=True)
+            (fx_n / "build.gradle.kts").write_text(
+                '// fixture\n'
+                'extra["bitchordVersionCode"] = 96\n'
+                f'extra["bitchordVersionName"] = "{name}"\n'
+            )
+            (fx_n / "docs" / "quality").mkdir(parents=True, exist_ok=True)
+            (fx_n / "docs" / "quality" / "AE3-mix+1.html").write_text("<html>ok</html>\n")
+            (fx_n / "tools" / "release").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(HELPER, fx_n / "tools" / "release" / "release-gates.sh")
+            proc = helper(fx_n, "require-quality", env={"REPO_ROOT": str(fx_n)})
+            record(f"release label {label!r} -> rejected (no silent guess)",
+                   proc.returncode != 0, f"rc={proc.returncode}")
 
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

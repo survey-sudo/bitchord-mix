@@ -13,6 +13,7 @@ import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.DjLevel as CoreDjLevel
 import com.music.bitchord.djmix.core.contracts.FailureKind
+import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.machine.MixEvent
 import com.music.bitchord.djmix.core.machine.MixMachineConfig
 import com.music.bitchord.djmix.core.machine.MixState
@@ -192,10 +193,29 @@ internal class PrepCoordinator(
             excludedRecipeIds: Set<String>,
         ) {
             activeMachineGeneration = generation
-            val preparer = pairPreparer ?: return
-            val player = runCatching { active() }.getOrNull() ?: return
-            val baseReq = this@PrepCoordinator.prepRequestFor(player, djLevelOverride = this@PrepCoordinator.toChoreoLevel(djLevel)) ?: return
-            if (baseReq.outTrack.id != pair.outTrackId || baseReq.inTrack.id != pair.inTrackId) return
+            val preparer = pairPreparer
+            if (preparer == null) {
+                abandonUnserviceablePrepare(generation, RefusalReason.RENDERER_UNAVAILABLE, "preparer_missing")
+                return
+            }
+            val player = runCatching { active() }.getOrNull()
+            if (player == null) {
+                abandonUnserviceablePrepare(generation, RefusalReason.RENDERER_UNAVAILABLE, "player_missing")
+                return
+            }
+            val baseReq = this@PrepCoordinator.prepRequestFor(player, djLevelOverride = this@PrepCoordinator.toChoreoLevel(djLevel))
+            if (baseReq == null) {
+                // `prepRequestFor` refuses self-pairs, repeat-one, party, bit-perfect, video pairs and
+                // version swaps. The machine has already entered PREPARING for this generation, so a
+                // silent return here is exactly how a self-pair stayed "Preparing" for 89s until the
+                // near-EOF watchdog. Terminate it truthfully instead.
+                abandonUnserviceablePrepare(generation, RefusalReason.QUEUE_CHANGED, "prep_request_refused")
+                return
+            }
+            if (baseReq.outTrack.id != pair.outTrackId || baseReq.inTrack.id != pair.inTrackId) {
+                abandonUnserviceablePrepare(generation, RefusalReason.QUEUE_CHANGED, "prep_pair_mismatch")
+                return
+            }
             val excluded = excludedRecipeIds.mapNotNull {
                 com.music.bitchord.playback.smart.choreo.RecipeId.fromCode(it)
             }.toSet()
@@ -222,6 +242,14 @@ internal class PrepCoordinator(
             }
         }
 
+        /**
+         * Terminalizes a generation the adapter cannot service. `PrepAbandoned` is generation
+         * scoped, so it can only terminate the generation that actually failed to start.
+         */
+        private fun abandonUnserviceablePrepare(generation: Long, reason: RefusalReason, detail: String) {
+            mixExecutor.dispatch(MixEvent.PrepAbandoned(generation = generation, reason = reason, detail = detail))
+        }
+
         override fun prepareRendererOffThread(planId: String, generation: Long, useNoStemVariant: Boolean) {
             val preparer = pairPreparer ?: return
             val player = runCatching { active() }.getOrNull()
@@ -232,7 +260,14 @@ internal class PrepCoordinator(
                     "mix.classic.reason",
                     mapOf("reason" to reason, "planId" to planId, "generation" to generation, "stage" to "prepare"),
                 )
-                mixExecutor.dispatch(MixEvent.RendererError(FailureKind.RENDERER_PREPARE_ERROR, reason, recoverable = false))
+                mixExecutor.dispatch(
+                    MixEvent.RendererError(
+                        FailureKind.RENDERER_PREPARE_ERROR,
+                        reason,
+                        recoverable = false,
+                        generation = generation,
+                    ),
+                )
                 return
             }
             preparer.prepareRendererOffThread(planId, generation, useNoStemVariant)
@@ -1035,7 +1070,7 @@ internal class PrepCoordinator(
             val mState = mixExecutor.currentState()
             val matchingPair = mState.pair?.outTrackId == baseReq.outTrack.id &&
                 mState.pair?.inTrackId == baseReq.inTrack.id
-            val req = if (matchingPair && activeMachineGeneration > 0L) {
+            val req = if (matchingPair && activeMachineGeneration > 0L && activeMachineGeneration == mState.generation) {
                 baseReq.copy(machineGeneration = activeMachineGeneration)
             } else baseReq
             when {

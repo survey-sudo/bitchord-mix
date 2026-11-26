@@ -46,6 +46,7 @@ object MixMachine {
         is MixEvent.HandoverComplete -> onHandoverComplete(state, config)
         is MixEvent.LevelChanged -> onLevelChanged(state, event, config)
         is MixEvent.RemixRequested -> onRemixRequested(state, config)
+        is MixEvent.PrepAbandoned -> onPrepAbandoned(state, event, config)
     }
 
     /** Replays [events] starting from [initial], returning every transition step for diagnostics and tests. */
@@ -97,6 +98,20 @@ object MixMachine {
         val movedNewExitMs: Long?,
         val movedAtPositionMs: Long,
         val movedReason: RefusalReason,
+        /**
+         * First monotonic observation of the planless stage for this generation, or null before
+         * any elapsed-bearing tick and when a plan exists. Never refreshed afterwards, so retries
+         * and a frozen playhead cannot extend the planless budget.
+         */
+        val planlessSinceMs: Long? = null,
+        /** First monotonic observation of the renderer-eligible stage, or null before then. */
+        val rendererSinceMs: Long? = null,
+        /**
+         * First monotonic observation of this generation's preparation. Bounds the stages that are
+         * neither planless nor renderer-eligible, so a far cue or a frozen playhead cannot leave
+         * PREPARING unbounded.
+         */
+        val prepSinceMs: Long? = null,
     ) {
         fun toState(): MixState = if (movedNewExitMs != null && movedFromExitMs != null) {
             MixState.Moved(
@@ -104,6 +119,7 @@ object MixMachine {
                 outAnalysisLevel, inAnalysisLevel, plan, regionsReady, stemsReady, stemsRequired,
                 stemsCompleted, rendererPrepared, usingNoStemVariant, preferNoStemVariant, excludedRecipeIds,
                 lastPositionMs, isPlaying, btLatencyMs, thermalLevel, backgrounded, userPaused, focusPaused,
+                planlessSinceMs = planlessSinceMs, rendererSinceMs = rendererSinceMs, prepSinceMs = prepSinceMs,
             )
         } else {
             MixState.Preparing(
@@ -111,6 +127,7 @@ object MixMachine {
                 stemsReady, stemsRequired, stemsCompleted, rendererPrepared, usingNoStemVariant,
                 preferNoStemVariant, excludedRecipeIds, lastPositionMs, isPlaying, btLatencyMs,
                 thermalLevel, backgrounded, userPaused, focusPaused,
+                planlessSinceMs = planlessSinceMs, rendererSinceMs = rendererSinceMs, prepSinceMs = prepSinceMs,
             )
         }
     }
@@ -122,6 +139,7 @@ object MixMachine {
             state.rendererPrepared, state.usingNoStemVariant, state.preferNoStemVariant, state.excludedRecipeIds,
             state.lastPositionMs, state.isPlaying, state.btLatencyMs, state.thermalLevel, state.backgrounded,
             state.userPaused, state.focusPaused, null, null, 0L, RefusalReason.COMMIT_DEADLINE_MISSED,
+            state.planlessSinceMs, state.rendererSinceMs, state.prepSinceMs,
         )
         is MixState.Moved -> PrepFields(
             state.pair, state.generation, state.djLevel, state.outAnalysisLevel, state.inAnalysisLevel,
@@ -129,7 +147,7 @@ object MixMachine {
             state.rendererPrepared, state.usingNoStemVariant, state.preferNoStemVariant, state.excludedRecipeIds,
             state.lastPositionMs, state.isPlaying, state.btLatencyMs, state.thermalLevel, state.backgrounded,
             state.userPaused, state.focusPaused, state.fromExitMs, state.newExitMs, state.movedAtPositionMs,
-            state.reason,
+            state.reason, state.planlessSinceMs, state.rendererSinceMs, state.prepSinceMs,
         )
         else -> null
     }
@@ -177,6 +195,15 @@ object MixMachine {
         val isOut = event.trackId == p.pair.outTrackId
         val isIn = event.trackId == p.pair.inTrackId
         if (!isOut && !isIn) return state to emptyList()
+        // A producer that knows analysis ended unusable passes a refusal reason; that is a
+        // terminal preparation outcome, not a level update. Producers that merely report an
+        // intermediate unusable level leave the reason null and stay non-terminal.
+        if (!event.usable && event.refusalReason != null) {
+            return abandonPrep(
+                p, event.refusalReason, "analysis_unusable:${event.trackId}", "analysis-unusable",
+                config, FailureKind.ANALYSIS_ERROR,
+            )
+        }
         val next = p.copy(
             outAnalysisLevel = if (isOut && event.level.ordinal > p.outAnalysisLevel.ordinal) event.level else p.outAnalysisLevel,
             inAnalysisLevel = if (isIn && event.level.ordinal > p.inAnalysisLevel.ordinal) event.level else p.inAnalysisLevel,
@@ -194,6 +221,8 @@ object MixMachine {
             stemsRequired = if (useNoStem) 0 else event.plan.requiredStems.size,
             usingNoStemVariant = useNoStem,
             rendererPrepared = false,
+            // A new plan opens a fresh renderer budget; the previous request's stamp is stale.
+            rendererSinceMs = null,
         )
         return finalizePrepUpdate(updated, TelemetryEventType.MIX_PLAN_FROZEN, config)
     }
@@ -344,6 +373,7 @@ object MixMachine {
     }
 
     private fun onRendererError(state: MixState, event: MixEvent.RendererError, config: MixMachineConfig): Pair<MixState, List<MixEffect>> {
+        if (event.generation != null && event.generation != state.generation) return state to emptyList()
         if (state.stateKind !in ACTIVE_NON_TERMINAL) return state to emptyList()
         val detail = event.message.ifEmpty { event.code.name }
         val cleanup: List<MixEffect> = if (state is MixState.Running || state is MixState.HandingOver) {
@@ -471,12 +501,113 @@ object MixMachine {
     }
 
     private fun onPrepTick(prevState: MixState, p: PrepFields, event: MixEvent.Tick, config: MixMachineConfig): Pair<MixState, List<MixEffect>> {
-        val updated = p.copy(lastPositionMs = event.positionMs, isPlaying = event.isPlaying)
+        val elapsed = event.elapsedMs
+        // Stage-entry stamps are recorded once per generation and never refreshed by later ticks.
+        val prepSince = p.prepSinceMs ?: elapsed
+        val planlessSince = p.planlessSinceMs ?: elapsed?.takeIf { p.plan == null }
+        val rendererSince = p.rendererSinceMs ?: elapsed?.takeIf { p.plan != null && p.regionsReady && !p.rendererPrepared }
+        val updated = p.copy(
+            lastPositionMs = event.positionMs,
+            isPlaying = event.isPlaying,
+            prepSinceMs = prepSince,
+            planlessSinceMs = planlessSince,
+            rendererSinceMs = rendererSince,
+        )
         val nextState = updated.toState()
-        if (updated.userPaused || updated.focusPaused || !event.isPlaying) return emitUiIfChanged(prevState, nextState, config)
+        // Deadlines are monotonic elapsed budgets: they are evaluated on every elapsed observation,
+        // paused or not, so a frozen playhead can never hide an expired preparation. They only ever
+        // cancel/retire/telemetry/UI — [abandonPrep] never starts audio and never touches transport.
+        if (elapsed != null) {
+            val plan = updated.plan
+            if (plan == null) {
+                val since = planlessSince ?: prepSince
+                if (since != null && elapsed - since >= config.planlessPrepDeadlineMs) {
+                    return abandonPrep(
+                        updated, RefusalReason.WAITING_ON_ANALYSIS,
+                        "planless_prep_deadline_ms=${config.planlessPrepDeadlineMs}", "planless-deadline", config,
+                        FailureKind.ANALYSIS_ERROR,
+                    )
+                }
+            } else if (updated.regionsReady && !updated.rendererPrepared) {
+                // Renderer-eligible: the elapsed budget is hard, and remaining lead may only SHORTEN it.
+                val since = rendererSince ?: prepSince
+                if (since != null) {
+                    val commitAt = plan.frozenExitMs - config.commitLeadMs(plan.barDurationMs)
+                    val remainingLead = (commitAt - event.positionMs).coerceAtLeast(0L)
+                    if (remainingLead > 0L) {
+                        val budget = minOf(config.rendererPrepareDeadlineMs, remainingLead)
+                        if (elapsed - since >= budget) {
+                            return abandonPrep(
+                                updated, RefusalReason.RENDERER_UNAVAILABLE,
+                                "renderer_prepare_deadline_ms=${config.rendererPrepareDeadlineMs}|remaining_lead_ms=$remainingLead",
+                                "renderer-deadline", config,
+                            )
+                        }
+                    }
+                }
+            }
+            // Hard wall-clock cap for every other prep shape (notably a frozen plan with no regions).
+            if (prepSince != null && elapsed - prepSince >= config.prepWallClockDeadlineMs) {
+                return abandonPrep(
+                    updated, RefusalReason.COMMIT_DEADLINE_MISSED,
+                    "prep_wall_clock_deadline_ms=${config.prepWallClockDeadlineMs}", "prep-deadline", config,
+                )
+            }
+        }
+        if (updated.userPaused || updated.focusPaused || !event.isPlaying) {
+            // No commit handling, no arm, no fire while paused: only the truthful status.
+            return emitUiIfChanged(prevState, nextState, config)
+        }
         val plan = updated.plan ?: return emitUiIfChanged(prevState, nextState, config)
         val commitAtMs = plan.frozenExitMs - config.commitLeadMs(plan.barDurationMs)
         return if (event.positionMs < commitAtMs) emitUiIfChanged(prevState, nextState, config) else handleMissedCommit(updated, plan, config)
+    }
+
+    /**
+     * Terminates the active generation truthfully: cancels its preparation, retires a prepared
+     * incoming deck, and publishes a terminal `FAILED` record with the typed [reason].
+     *
+     * `FAILED` is deliberate over `IDLE`: it clears the stale preparation UI and stops the
+     * coordinator from re-admitting the same pair every tick (which an `IDLE` result would cause,
+     * since the queue entry has not changed). A different upcoming pair still re-admits normally.
+     * No audio starts and no playback is restarted; the surviving deck is preserved.
+     */
+    private fun abandonPrep(
+        p: PrepFields,
+        reason: RefusalReason,
+        detail: String,
+        telemetryDetail: String,
+        config: MixMachineConfig,
+        kind: FailureKind = FailureKind.RENDERER_PREPARE_ERROR,
+    ): Pair<MixState, List<MixEffect>> {
+        val prepState = p.toState()
+        val failed = MixState.Failed(
+            kind = kind, reason = reason, message = detail,
+            pair = p.pair, generation = p.generation, djLevel = p.djLevel, plan = p.plan,
+            btLatencyMs = p.btLatencyMs, thermalLevel = p.thermalLevel, backgrounded = p.backgrounded,
+            userPaused = p.userPaused,
+        )
+        val effects = buildList {
+            add(MixEffect.CancelPrepare(p.generation))
+            if (needsIncomingRetire(prepState)) add(MixEffect.Retire(DeckTarget.IN, p.generation, preserveSurvivor = true))
+            add(emitTelemetry(prepState, TelemetryEventType.MIX_FAILED, reason = reason, detail = "$telemetryDetail|$detail"))
+            add(MixEffect.ShowUi(uiStateFor(failed, config)))
+        }
+        return failed to effects
+    }
+
+    /**
+     * A preparation outcome that will never become a usable transition. Generation-scoped: a stale
+     * outcome from a superseded request is inert, so it can neither fail the current generation nor
+     * disturb a Running/HandingOver blend. It is not a renderer fault, so it never routes through
+     * the generationless [MixEvent.RendererError] path.
+     */
+    private fun onPrepAbandoned(state: MixState, event: MixEvent.PrepAbandoned, config: MixMachineConfig): Pair<MixState, List<MixEffect>> {
+        val p = asPrep(state) ?: return state to emptyList()
+        if (event.generation != p.generation) return state to emptyList()
+        return abandonPrep(
+            p, event.reason, event.detail.ifEmpty { event.reason.name }, "prep_abandoned", config, event.kind,
+        )
     }
 
     private fun handleMissedCommit(p: PrepFields, plan: TransitionPlanV1, config: MixMachineConfig): Pair<MixState, List<MixEffect>> {
@@ -487,7 +618,10 @@ object MixMachine {
             pos < plan.frozenExitMs - config.countdownToleranceMs
         ) {
             if (p.usingNoStemVariant) return p.toState() to emptyList()
-            val updated = p.copy(usingNoStemVariant = true, preferNoStemVariant = true, stemsRequired = 0).toState()
+            val updated = p.copy(
+                usingNoStemVariant = true, preferNoStemVariant = true, stemsRequired = 0,
+                rendererSinceMs = null,
+            ).toState()
             return updated to listOf(
                 MixEffect.PrepareRenderer(plan.planId, p.generation, useNoStemVariant = true),
                 MixEffect.ShowUi(uiStateFor(updated, config)),

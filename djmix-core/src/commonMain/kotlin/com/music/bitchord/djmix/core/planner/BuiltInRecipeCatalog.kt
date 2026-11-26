@@ -356,8 +356,9 @@ object BuiltInRecipeCatalog {
 
     val F2 = RecipeCatalogEntry(
         id = "F2",
-        displayName = "Brake slam",
-        description = "Exponential turntable brake with LPF roll-off slamming on the 1",
+        displayName = "Brake slam (disabled)",
+        description = "Exponential turntable brake with LPF roll-off slamming on the 1. " +
+            "Disabled in 1.10-mix+1: the brake/vinyl-stop family is forbidden at selection and materialization.",
         level = DjLevel.FESTIVAL,
         family = RecipeFamily.CUT,
         abruptness = AbruptnessClass.ABRUPT,
@@ -374,6 +375,7 @@ object BuiltInRecipeCatalog {
         isCut = true,
         minOverlapBars = 1,
         genreAffinity = mapOf("HIPHOP" to 0.24, "ROCK" to 0.26, "BALLAD" to 0.20, "UNKNOWN" to 0.12),
+        enabled = false,
     )
 
     val F3 = RecipeCatalogEntry(
@@ -458,8 +460,9 @@ object BuiltInRecipeCatalog {
 
     val F7 = RecipeCatalogEntry(
         id = "F7",
-        displayName = "Spinback cut",
-        description = "Reverse platter spinback and echo throw into the incoming 1",
+        displayName = "Spinback cut (disabled)",
+        description = "Reverse platter spinback and echo throw into the incoming 1. " +
+            "Disabled in 1.10-mix+1: the spinback family is forbidden at selection and materialization.",
         level = DjLevel.FESTIVAL,
         family = RecipeFamily.CUT,
         abruptness = AbruptnessClass.ABRUPT,
@@ -476,6 +479,7 @@ object BuiltInRecipeCatalog {
         isCut = true,
         minOverlapBars = 1,
         genreAffinity = mapOf("HIPHOP" to 0.32, "POP" to 0.12),
+        enabled = false,
     )
 
     val F8 = RecipeCatalogEntry(
@@ -502,8 +506,9 @@ object BuiltInRecipeCatalog {
 
     val F9 = RecipeCatalogEntry(
         id = "F9",
-        displayName = "Backspin into drop",
-        description = "Accelerating backspin releasing with impact onto the incoming groove",
+        displayName = "Backspin into drop (disabled)",
+        description = "Accelerating backspin releasing with impact onto the incoming groove. " +
+            "Disabled in 1.10-mix+1: the spinback family is forbidden at selection and materialization.",
         level = DjLevel.FESTIVAL,
         family = RecipeFamily.CUT,
         abruptness = AbruptnessClass.ABRUPT,
@@ -520,6 +525,7 @@ object BuiltInRecipeCatalog {
         isCut = true,
         minOverlapBars = 1,
         genreAffinity = mapOf("HIPHOP" to 0.28, "DANCE" to 0.16),
+        enabled = false,
     )
 
     val F10 = RecipeCatalogEntry(

@@ -804,18 +804,45 @@ bool canonicalBoolean(const JsonVal& obj, const char* key, std::string& err) {
   return false;
 }
 
+// Product-wide ban (Lane 2 ForbiddenFxGuard): the turntable brake / vinyl-stop
+// (tape-stop) / spinback family must never reach a render. Kept as a raw-JSON
+// admission check so it can run before geometry/audio work in the --render path.
+// --inspect-script returns before this and stays non-executing; --v2-probe is the
+// explicit diagnostic path and does not call it.
+bool canonicalForbiddenFx(const JsonVal& root, std::string& err) {
+  if (const JsonVal* fx = root.get("fxParams"); fx && fx->kind == JsonVal::J_OBJ) {
+    for (const char* banned : {"brake", "tapeStop", "spinback"}) {
+      const JsonVal* p = fx->get(banned);
+      if (p && p->kind == JsonVal::J_OBJ && p->boolField("enabled")) {
+        err = std::string("forbidden_effect_family:brake_spinback:") + banned;
+        return false;
+      }
+    }
+  }
+  if (const JsonVal* envs = root.get("envelopes"); envs && envs->kind == JsonVal::J_ARR) {
+    for (const auto& lane : envs->arr) {
+      const JsonVal* kind = lane.kind == JsonVal::J_OBJ ? lane.get("kind") : nullptr;
+      if (kind && kind->kind == JsonVal::J_STR && kind->str == "BRAKE") {
+        err = "forbidden_effect_family:brake_spinback:BRAKE_envelope";
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 bool validateCanonicalFx(const JsonVal& root, int sr, const CanonicalDeckSetup& out,
                          const CanonicalDeckSetup& in, std::string& err) {
   const JsonVal* fx = root.get("fxParams");
   if (!fx) return true;
   if (fx->kind != JsonVal::J_OBJ) { err = "fxParams must be an object"; return false; }
+  if (!canonicalForbiddenFx(root, err)) return false;
   if (!canonicalBoolean(*fx, "isolate", err)) return false;
   if (fx->get("svfQ")) { err = "use canonical outSvfQ/inSvfQ, not legacy svfQ"; return false; }
   for (const char* key : {"outSvfQ", "inSvfQ"}) {
     const JsonVal* q = fx->get(key);
     if (q && q->kind != JsonVal::J_NULL && !canonicalScalar(*fx, key, .707, .5, 1.92, err)) return false;
   }
-  int brakes = 0;
   for (const char* name : {"loop", "roll", "sweep", "incomingSweep", "echo", "reverb", "flanger",
                            "phaser", "riser", "impact", "gate", "pump", "brake", "tapeStop", "spinback"}) {
     const JsonVal* p = fx->get(name);
@@ -928,7 +955,6 @@ bool validateCanonicalFx(const JsonVal& root, int sr, const CanonicalDeckSetup& 
           !(std::isfinite(gapSecRaw) && gapSecRaw >= 0.0) ||
           (!missingCompiledGapSec && !(std::isfinite(gapSec) && gapSec >= 0.0 && gapSec <= 4.0)) ||
           !interval(p->numField("startMixSec"),p->numField("startMixSec")+p->numField("lengthSec",.25))) return false;
-      if (enabled) ++brakes;
     } else {
       const double length = p->numField("lengthSec",key == "brake" ? .5 : 1);
       if (!n("startMixSec",0,0,horizon) || !n("lengthSec",key == "brake" ? .5 : 1,.02,8) ||
@@ -937,10 +963,8 @@ bool validateCanonicalFx(const JsonVal& root, int sr, const CanonicalDeckSetup& 
           !interval(p->numField("startMixSec"),p->numField("startMixSec")+length)) return false;
       if (key == "brake" && !n("endRate",.05,.01,.45)) return false;
       if (key == "tapeStop" && (!n("wowDepth",.03,0,.12) || !n("wowRateHz",5,.5,15))) return false;
-      if (enabled) ++brakes;
     }
   }
-  if (brakes > 1) { err = "conflicting brake/tapeStop/spinback processors"; return false; }
   return true;
 }
 
@@ -1035,8 +1059,9 @@ bool validateCanonicalContent(const JsonVal& root, int sr, const CanonicalDeckSe
     const char* processor = k == 4 ? "echo" : k == 7 ? "flanger" : k == 8 ? "reverb" :
         k == 14 ? "phaser" : k == 15 ? "gate" : k == 16 ? "riser" : k == 17 ? "pump" : nullptr;
     if (processor && !configured(processor,deck)) { err = "canonical wet lane has no configured processor"; return false; }
-    if (k == 18 && !configured("brake",deck) && !configured("tapeStop",deck) && !configured("spinback",deck)) {
-      err = "canonical BRAKE lane has no configured processor"; return false;
+    if (k == 18) {
+      err = "forbidden_effect_family:brake_spinback:BRAKE_envelope";
+      return false;
     }
     if (deck == 0 && (k == 4 || k == 7 || k == 8 || (k >= 14 && k <= 17)) &&
         (e.at(out.stopAtMixSec) > .02 || e.values.back() > .02)) { err = "OUT wet lane is not retired by stop"; return false; }

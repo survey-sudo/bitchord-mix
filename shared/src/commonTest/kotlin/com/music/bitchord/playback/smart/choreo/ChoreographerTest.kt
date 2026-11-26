@@ -136,13 +136,15 @@ class ChoreographerTest {
             assertTrue(clubSkipped.any { it.startsWith(id.code) }, "$id skip reason missing")
         }
         assertFalse(Move.DRUM_SWAP in clubMoves)
-        // At FESTIVAL without stems or v2 caps: F3/F4/F6/F7 are skipped with reasons, while Festival never downgrades to Subtle/Club.
+        // At FESTIVAL without stems or v2 caps: F3/F4/F6 are skipped with reasons, while Festival never downgrades to Subtle/Club.
+        // F7 is no longer merely gated: the spinback family is banned and never enters the pool.
         val festSkipped = ArrayList<String>()
         val festNoStems = Choreographer.rankRecipes(inputs(blendPlan(124.0), out, inn, level = DjLevel.FESTIVAL), festSkipped)
-        for (id in listOf(RecipeId.F3, RecipeId.F4, RecipeId.F6, RecipeId.F7)) {
+        for (id in listOf(RecipeId.F3, RecipeId.F4, RecipeId.F6)) {
             assertFalse(festNoStems.any { it.recipeId == id }, "$id must be gated without stems/caps")
             assertTrue(festSkipped.any { it.startsWith(id.code) }, "$id skip reason missing")
         }
+        assertFalse(festNoStems.any { it.recipeId == RecipeId.F7 }, "F7 spinback is banned entirely")
         assertTrue(festNoStems.all { it.recipeId.minLevel == DjLevel.FESTIVAL })
         // At SUBTLE, the bass swap (S2) falls back to the EQ kill instead of disappearing.
         val subtleMoves = Choreographer.rank(inputs(blendPlan(124.0), out, inn, level = DjLevel.SUBTLE)).map { it.move }.toSet()
@@ -160,6 +162,11 @@ class ChoreographerTest {
         // ...and become available at CLUB.
         val club = Choreographer.rank(inputs(blendPlan(124.0), out, inn, level = DjLevel.CLUB, caps = ChoreoCaps.ALL, withStems = true)).map { it.move }
         assertTrue(Move.DRUM_SWAP in club)
+        // 1.10-mix+1: BRAKE_CUT is banned at every level, including Festival with every cap.
+        val festAllCaps = Choreographer.rank(
+            inputs(blendPlan(124.0), out, inn, level = DjLevel.FESTIVAL, caps = ChoreoCaps.ALL, withStems = true),
+        ).map { it.move }
+        assertFalse(Move.BRAKE_CUT in festAllCaps, "BRAKE_CUT must be refused at Festival too")
     }
 
     @Test

@@ -1,5 +1,6 @@
 package com.music.bitchord.playback.smart.choreo
 
+import com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard
 import com.music.bitchord.playback.smart.LoopMix
 import com.music.bitchord.playback.smart.SectionKind
 import kotlin.math.abs
@@ -70,6 +71,11 @@ object MoveCatalog {
      */
     fun reject(recipe: Recipe, c: PairContext, forcedMode: Boolean = false): String? {
         val inputs = c.inputs
+        // 1.10-mix+1: the brake / vinyl-stop / spinback / slam family is banned outright.
+        // Refused in forced mode too, so a forced recipe can never execute it.
+        ForbiddenFxGuard.recipeRefusal(recipe.id.code)?.let { return it }
+        if (recipe.steps.configuresBrake()) return "forbidden effect brake"
+        if (recipe.noStemSteps.configuresBrake()) return "forbidden effect brake (no-stem)"
         // ADR 0010: C2 (Filter wash + echo) is the one cross-level exception,
         // allowed only in forced/fallback mode at FESTIVAL so the musical
         // fallback ladder can actually build it. Normal ranking never sees
@@ -151,10 +157,17 @@ object MoveCatalog {
 
     /** Legacy [Move] wrapper for diagnostics. */
     fun reject(move: Move, c: PairContext): String? {
+        // 1.10-mix+1: brake / vinyl-stop / spinback / slam moves are banned at every level.
+        if (move == Move.BRAKE_CUT) return "forbidden effect family: brake/spinback"
         val matches = Recipes.forMove(c.inputs.level, move)
         if (matches.isEmpty()) return "level ${c.inputs.level} < ${move.minLevel}"
         val reasons = matches.mapNotNull { reject(it, c) }
         return if (reasons.size < matches.size) null else reasons.firstOrNull()
+    }
+
+    /** True when [this] step list configures the banned brake/spinback processor. */
+    private fun List<RecipeStep>.configuresBrake(): Boolean = any { step ->
+        step is RecipeStep.ConfigureFx && step.fx == FxType.BRAKE
     }
 
     private fun stemsOk(view: StemView?, need: Int, inputs: ChoreoInputs): Boolean {
@@ -274,9 +287,19 @@ object MoveCatalog {
         swapBeat: Int,
         forcedMove: Move? = null,
     ): Built {
+        // 1.10-mix+1: refuse to materialize the banned brake/spinback family. Selection already
+        // rejects it; this is the last pure gate before a script would carry the effect.
+        require(!isForbidden(recipe, forcedMove)) {
+            "forbidden effect family: brake/spinback (${recipe.id.code})"
+        }
         val compiler = StepCompiler(recipe, c, swapBeat, forcedMove)
         return compiler.compile()
     }
+
+    /** True when [recipe]/[forcedMove] would materialize the banned brake/spinback family. */
+    fun isForbidden(recipe: Recipe, forcedMove: Move? = null): Boolean =
+        forcedMove == Move.BRAKE_CUT || recipe.move == Move.BRAKE_CUT ||
+            recipe.steps.configuresBrake() || recipe.noStemSteps.configuresBrake()
 
     fun build(move: Move, c: PairContext, swapBeat: Int): Built {
         val recipe = Recipes.forMove(c.inputs.level, move).firstOrNull()

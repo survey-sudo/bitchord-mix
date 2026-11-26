@@ -3,9 +3,11 @@ package com.music.bitchord.playback.djmix
 import android.os.Process
 import android.os.PowerManager
 import android.os.SystemClock
+import android.util.Log
 import androidx.media3.common.MediaItem
 import com.music.bitchord.djmix.core.contracts.AnalysisLevel
 import com.music.bitchord.djmix.core.contracts.DjLevel as CoreDjLevel
+import com.music.bitchord.djmix.core.contracts.FailureKind
 import com.music.bitchord.djmix.core.contracts.MixOutcome
 import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.contracts.RecipeV2
@@ -491,6 +493,17 @@ class PairPreparer(
             if (cur != null) {
                 publishIfCurrent(cur.generation) { it.copy(state = PrepState.IDLE) }
             }
+            // If the machine admitted a generation for this exact pair, terminate it truthfully;
+            // the generation guard keeps this inert for anything else.
+            request.machineGeneration?.let { gen ->
+                mixExecutor?.dispatch(
+                    MixEvent.PrepAbandoned(
+                        generation = gen,
+                        reason = RefusalReason.QUEUE_CHANGED,
+                        detail = "same_track_pair",
+                    ),
+                )
+            }
             return
         }
 
@@ -499,7 +512,31 @@ class PairPreparer(
             return
         }
 
-        val gen = request.machineGeneration?.also { generation.set(it) } ?: generation.incrementAndGet()
+        // Generation is monotonic. A caller that reuses a stale machine generation (for example a
+        // cached `activeMachineGeneration` from a previous request) must never rewind it: rewinding
+        // would both desync this preparer's generation from the machine's and make the fresh prep
+        // look obsolete to `publishIfCurrent`. A request older than the admitted generation is
+        // dropped, leaving the newer preparation untouched.
+        val requestedGen = request.machineGeneration
+        if (requestedGen != null && requestedGen < generation.get()) {
+            // The caller is driving an older generation than the one already admitted here. Do not
+            // rewind; report the refusal so the machine can retire that stale generation instead of
+            // leaving it PREPARING until its wall-clock deadline.
+            mixExecutor?.dispatch(
+                MixEvent.PrepAbandoned(
+                    generation = requestedGen,
+                    reason = RefusalReason.QUEUE_CHANGED,
+                    detail = "stale_machine_generation:requested=$requestedGen admitted=${generation.get()}",
+                ),
+            )
+            return
+        }
+        val gen = if (requestedGen != null) {
+            generation.set(requestedGen)
+            requestedGen
+        } else {
+            generation.incrementAndGet()
+        }
         activeRequest = request
         activeGeneration = gen
 
@@ -946,6 +983,26 @@ class PairPreparer(
                 rawIn = rawIn,
                 reuseFrom = reuseFrom,
             )
+        }.onFailure { error ->
+            // The prep task itself failed (decode, planner, stems, or an unexpected throw). The
+            // generation was already admitted by the machine, so it must be terminated truthfully
+            // instead of being left in PREPARING with a stale progress chip.
+            if (released || generation.get() != gen) return@onFailure
+            Log.w("BitChordMix", "PairPreparer gen=$gen pipeline failed; reporting typed refusal", error)
+            publishIfCurrent(gen) { cur ->
+                cur.copy(
+                    state = PrepState.IDLE,
+                    timings = cur.timings.copy(fallbackReason = "prep_pipeline_threw"),
+                )
+            }
+            mixExecutor?.dispatch(
+                MixEvent.PrepAbandoned(
+                    generation = gen,
+                    reason = RefusalReason.WAITING_ON_ANALYSIS,
+                    detail = "prep_pipeline_threw:${error.message ?: error::class.java.simpleName}",
+                    kind = FailureKind.ANALYSIS_ERROR,
+                ),
+            )
         }
     }
 
@@ -994,6 +1051,17 @@ class PairPreparer(
                             timings = s.timings.copy(fallbackReason = "analysis-unavailable"),
                         )
                     }
+                    // `usable = false` plus a refusal reason is the reducer's terminal analysis
+                    // outcome for this generation; no second, duplicate prep event is needed.
+                    mixExecutor?.dispatch(
+                        MixEvent.AnalysisReady(
+                            trackId = if (outTermFail) request.outTrack.id else request.inTrack.id,
+                            level = AnalysisLevel.NONE,
+                            generation = targetGen,
+                            usable = false,
+                            refusalReason = RefusalReason.WAITING_ON_ANALYSIS,
+                        ),
+                    )
                 }
             }
             return
@@ -1302,7 +1370,13 @@ class PairPreparer(
     }
 
     companion object {
-        private const val DEFAULT_ANALYSIS_WAIT_MS = 15_000L
+        /**
+         * Analysis-stage budget for one admitted generation. The reducer's planless deadline
+         * (`MixMachineConfig.planlessPrepDeadlineMs`) is what actually terminalizes the generation
+         * on the real call path; this constant documents the same 8s bound for callers that build
+         * a preparer with an explicit wait.
+         */
+        private const val DEFAULT_ANALYSIS_WAIT_MS = 8_000L
         private const val DEFAULT_FULL_PREFERRED_WAIT_MS = 0L
         private const val RECIPE_HISTORY_CAP = 12
         private val ABRUPT_RECIPE_IDS = setOf("F2", "F7", "F9")

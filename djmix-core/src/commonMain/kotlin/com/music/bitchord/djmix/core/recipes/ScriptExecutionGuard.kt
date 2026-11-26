@@ -27,6 +27,7 @@ object ScriptExecutionGuard {
         availableCapabilities: Set<FxCapability> = FxCapability.entries.toSet(),
         beatSec: Double? = null,
     ): MixOutcome<TransitionScriptV1> {
+        ForbiddenFxGuard.refusal(script)?.let { return choreography(it) }
         geometryRefusal(script)?.let { return it }
         val normalized = normalizeSpinback(script, beatSec) ?: return choreography("spinback_missing_compiled_silence_gap_sec")
         contentRefusal(normalized, availableCapabilities, beatSec)?.let { return it }
@@ -467,6 +468,7 @@ object ScriptExecutionGuard {
         noStem: Boolean,
         caps: Set<FxCapability>,
     ): MixOutcome.Refused? {
+        ForbiddenFxGuard.refusal(recipe)?.let { return choreography(it) }
         if (recipe.id != plan.recipeId) return invalid("frozen_recipe_id_mismatch")
         if (!plan.djLevel.atLeast(recipe.level)) return choreography("recipe_level_ineligible")
         val release = plan.overlapDurationMs / 1000.0

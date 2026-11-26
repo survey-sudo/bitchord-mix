@@ -99,6 +99,9 @@ int runRenderMode(const std::string& scriptPath, const std::string& outWavPath, 
         geometry && geometry->kind == JsonVal::J_OBJ ? "present" : "missing");
     return 0;
   }
+  if (!canonicalForbiddenFx(root, err)) {
+    std::fprintf(stderr,"error: invalid canonical script: %s\n",err.c_str()); return 2;
+  }
   if (!geometry || geometry->kind != JsonVal::J_OBJ) {
     std::fprintf(stderr,"error: canonical render_geometry_missing; --render requires complete renderGeometry; use --inspect-script for draft inspection\n"); return 2;
   }

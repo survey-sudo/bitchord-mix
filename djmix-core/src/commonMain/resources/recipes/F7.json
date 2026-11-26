@@ -1,8 +1,8 @@
 {
   "schema": 2,
   "id": "F7",
-  "name": "Spinback cut",
-  "description": "Reverse platter spinback and echo throw into the incoming 1",
+  "name": "Spinback cut (disabled)",
+  "description": "Reverse platter spinback and echo throw into the incoming 1. Disabled in 1.10-mix+1: the spinback family is forbidden at selection and materialization.",
   "level": "FESTIVAL",
   "family": "CUT",
   "abruptness": "ABRUPT",
@@ -363,5 +363,5 @@
     }
   ],
   "energyDelta": 0.0,
-  "enabled": true
+  "enabled": false
 }

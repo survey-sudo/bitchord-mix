@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Full release audit for BitChord 1.10-djmix53 (vc95) / AE 3.0.0.
+# Full release audit for BitChord 1.10-mix+1 (vc96) / AE 3.0.0.
 #
 #   ./audit-apk.sh path/to/app.apk
 #
@@ -8,11 +8,20 @@
 # inspected without aapt2/apksigner/zipalign. `--structural-only` exists for early
 # smoke checks: there tool absence degrades to a warning, but every payload defect
 # (including ELF page alignment, which needs no SDK tool) still fails, and it never
-# prints AUDIT PASSED and never exits 0.
+# prints APK OK and never exits 0.
 #
 # Expected versionName/versionCode default to the current release
-# (1.10-djmix53 / 95) and can be overridden for the next cut:
-#   AUDIT_EXPECTED_VERSION_NAME=1.10-djmix54 AUDIT_EXPECTED_VERSION_CODE=96 ./audit-apk.sh app.apk
+# (1.10-mix+1 / 96) and can be overridden for the next cut. The `+` is literal
+# release identity: quote the value, and do not let a shell or a URL round trip
+# turn it into a space.
+#   AUDIT_EXPECTED_VERSION_NAME='1.10-mix+2' AUDIT_EXPECTED_VERSION_CODE=97 ./audit-apk.sh app.apk
+#
+# The DEX anomaly limits default to 6 files / 40,000,000 bytes. They can be
+# raised for a legitimate release that genuinely grew, but only as positive
+# integers, and raising them does not relax any other check:
+#   AUDIT_MAX_DEX_COUNT=7 AUDIT_MAX_DEX_BYTES=48000000 ./audit-apk.sh app.apk
+# Report any raised limit, the actual payload and the concrete reason in the
+# delivery notes.
 set -uo pipefail
 
 STRUCTURAL_ONLY=0
@@ -30,7 +39,7 @@ warn() { printf 'WARN  %s\n' "$*"; }
 # A missing SDK tool is a hard failure in a release audit: identity, signature and
 # alignment cannot be inspected some other way, and downgrading silently is exactly
 # how a wrong-signed build would ship. --structural-only is the explicit opt-in to
-# skip them, and it never prints AUDIT PASSED.
+# skip them, and it never prints APK OK.
 need_tool() {
   if [ "$STRUCTURAL_ONLY" -eq 1 ]; then
     warn "$1"
@@ -42,10 +51,29 @@ need_tool() {
 [ -f "$APK" ] || { echo "no such file: $APK"; exit 2; }
 
 # Release identity, pinned once. Defaults track the current release cut
-# (AE3 ships 1.10-djmix53 / 95, ADR 0004); override via env after bumpDjmix.
+# (1.10-mix+1 / 96, ADR 0004); override via env after bumpMix.
 EXPECTED_PACKAGE="com.music.bitchord.loopfix"
-EXPECTED_VERSION_CODE="${AUDIT_EXPECTED_VERSION_CODE:-95}"
-EXPECTED_VERSION_NAME="${AUDIT_EXPECTED_VERSION_NAME:-1.10-djmix53}"
+EXPECTED_VERSION_CODE="${AUDIT_EXPECTED_VERSION_CODE:-96}"
+EXPECTED_VERSION_NAME="${AUDIT_EXPECTED_VERSION_NAME:-1.10-mix+1}"
+# DEX anomaly limits. These are deliberately anomaly checks, not a size budget:
+# the previous release shipped 2 dex / ~21.4 MB. Overrides must be positive
+# integers; a malformed value is a hard failure rather than a silent fallback.
+MAX_DEX_COUNT=6
+MAX_DEX_BYTES=40000000
+if [ -n "${AUDIT_MAX_DEX_COUNT:-}" ]; then
+  case "$AUDIT_MAX_DEX_COUNT" in
+    ''|*[!0-9]*) echo "invalid AUDIT_MAX_DEX_COUNT: '$AUDIT_MAX_DEX_COUNT' (positive integer required)" >&2; exit 2 ;;
+  esac
+  [ "$AUDIT_MAX_DEX_COUNT" -gt 0 ] || { echo "invalid AUDIT_MAX_DEX_COUNT: must be > 0" >&2; exit 2; }
+  MAX_DEX_COUNT="$AUDIT_MAX_DEX_COUNT"
+fi
+if [ -n "${AUDIT_MAX_DEX_BYTES:-}" ]; then
+  case "$AUDIT_MAX_DEX_BYTES" in
+    ''|*[!0-9]*) echo "invalid AUDIT_MAX_DEX_BYTES: '$AUDIT_MAX_DEX_BYTES' (positive integer required)" >&2; exit 2 ;;
+  esac
+  [ "$AUDIT_MAX_DEX_BYTES" -gt 0 ] || { echo "invalid AUDIT_MAX_DEX_BYTES: must be > 0" >&2; exit 2; }
+  MAX_DEX_BYTES="$AUDIT_MAX_DEX_BYTES"
+fi
 # The published onnxruntime-android:1.31.0 AAR's arm64 core, after Gradle's
 # default release native stripping. The companion libonnxruntime4j_jni.so is
 # the Java bridge, NOT a second core.
@@ -93,7 +121,7 @@ listing=$(unzip -l "$APK") || { echo "unzip failed"; exit 2; }
 # of a debug build is now a hard release failure on its own.
 #
 # Structural-only runs skip this block: they exist for early smoke checks on
-# partial fixtures, they never print AUDIT PASSED, and their exit code is 3.
+# partial fixtures, they never print APK OK, and their exit code is 3.
 if [ "$STRUCTURAL_ONLY" -eq 0 ]; then
   if [ -n "${AAPT:-}" ] && [ -x "$AAPT" ]; then
     if "$AAPT" dump xmltree --file AndroidManifest.xml "$APK" 2>/dev/null \
@@ -108,13 +136,16 @@ if [ "$STRUCTURAL_ONLY" -eq 0 ]; then
 
   dex_count=$(printf '%s\n' "$listing" | grep -cE 'classes[0-9]*\.dex$')
   dex_bytes=$(printf '%s\n' "$listing" | awk '/classes[0-9]*\.dex$/{s+=$1} END{print s+0}')
-  echo "dex:         $dex_count file(s), $dex_bytes bytes"
-  [ "$dex_count" -ge 1 ] && [ "$dex_count" -le 6 ] \
-    && ok "dex file count $dex_count <= 6" \
-    || bad "dex file count $dex_count is not 1..6 (debug-shaped multidex)"
-  [ "$dex_bytes" -le 40000000 ] \
-    && ok "dex payload $dex_bytes bytes <= 40000000" \
-    || bad "dex payload $dex_bytes bytes exceeds 40000000"
+  echo "dex:         $dex_count file(s), $dex_bytes bytes (limits $MAX_DEX_COUNT / $MAX_DEX_BYTES)"
+  [ "$dex_count" -ge 1 ] && [ "$dex_count" -le "$MAX_DEX_COUNT" ] \
+    && ok "dex file count $dex_count <= $MAX_DEX_COUNT" \
+    || bad "dex file count $dex_count is not 1..$MAX_DEX_COUNT (debug-shaped multidex)"
+  [ "$dex_bytes" -le "$MAX_DEX_BYTES" ] \
+    && ok "dex payload $dex_bytes bytes <= $MAX_DEX_BYTES" \
+    || bad "dex payload $dex_bytes bytes exceeds $MAX_DEX_BYTES"
+  if [ "$MAX_DEX_COUNT" -ne 6 ] || [ "$MAX_DEX_BYTES" -ne 40000000 ]; then
+    warn "dex limits raised from the 6 / 40000000 defaults (AUDIT_MAX_DEX_COUNT=$MAX_DEX_COUNT AUDIT_MAX_DEX_BYTES=$MAX_DEX_BYTES); record the reason in the delivery notes"
+  fi
 fi
 
 # AE3 bundles its CPU models as APK assets (Part A section 3.1): Nirovi
@@ -238,15 +269,32 @@ if [ -n "${APKSIGNER:-}" ] && [ -x "$APKSIGNER" ]; then
     # build-tools 35/36 print "Signer #1 certificate DN: ..."; 37 prints
     # "V3.0 Signer: certificate DN: ...". Strip whatever precedes "certificate",
     # so the gate tests the certificate rather than the wording of the tool.
-    cert_dn=$(sed -n 's/^.*certificate DN: //p' /tmp/bitchord-apksig.txt | head -1)
-    cert_sha=$(sed -n 's/^.*certificate SHA-256 digest: //p' /tmp/bitchord-apksig.txt | head -1)
-    printf '%s\n' "$cert_dn" | sed 's/^/        cert: /'
-    if printf '%s\n' "$cert_dn" | grep -q 'CN=BitChord loop fix'; then
-      ok "certificate DN is $EXPECTED_CERT_DN"
+    # Read the whole file into a variable first: `sed | head -1` under pipefail
+    # can turn a match into a SIGPIPE failure (see the note further down).
+    cert_dn=$(sed -n 's/^.*certificate DN: //p' /tmp/bitchord-apksig.txt)
+    cert_dn="${cert_dn%%$'\n'*}"
+    cert_sha=$(sed -n 's/^.*certificate SHA-256 digest: //p' /tmp/bitchord-apksig.txt)
+    cert_sha="${cert_sha%%$'\n'*}"
+    signers=$(sed -n 's/^Number of signers: *//p' /tmp/bitchord-apksig.txt)
+    signers="${signers:-1}"
+    if [ -z "$cert_dn" ] || [ -z "$cert_sha" ]; then
+      # A parse failure is never a pass: report what the tool actually printed.
+      bad "could not parse the signing certificate from apksigner output (not assuming a prefix)"
+      sed -n '1,12p' /tmp/bitchord-apksig.txt
     else
-      bad "certificate DN is not $EXPECTED_CERT_DN (signed with the wrong key?)"
+      printf '%s\n' "$cert_dn" | sed 's/^/        cert: /'
+      if [ "$signers" = "1" ]; then
+        ok "exactly one signer"
+      else
+        bad "expected exactly one signer, apksigner reports $signers"
+      fi
+      if printf '%s\n' "$cert_dn" | grep -q 'CN=BitChord loop fix'; then
+        ok "certificate DN is $EXPECTED_CERT_DN"
+      else
+        bad "certificate DN is not $EXPECTED_CERT_DN (signed with the wrong key?)"
+      fi
+      [ "$cert_sha" = "$EXPECTED_CERT_SHA256" ] && ok "certificate SHA-256 matches the fork key" || bad "certificate SHA-256 ${cert_sha:-?}, expected $EXPECTED_CERT_SHA256"
     fi
-    [ "$cert_sha" = "$EXPECTED_CERT_SHA256" ] && ok "certificate SHA-256 matches the fork key" || bad "certificate SHA-256 ${cert_sha:-?}, expected $EXPECTED_CERT_SHA256"
     grep -qE 'Verified using v2 scheme \(APK Signature Scheme v2\): true' /tmp/bitchord-apksig.txt \
       && ok "v2 signature scheme verified" || bad "v2 signature scheme NOT verified"
     grep -qE 'Verified using v3 scheme \(APK Signature Scheme v3\): true' /tmp/bitchord-apksig.txt \
@@ -396,4 +444,4 @@ if [ "$STRUCTURAL_ONLY" -eq 1 ]; then
   echo "STRUCTURAL CHECKS PASSED — this is NOT a release audit (package identity and signature were not verified)."
   exit 3
 fi
-echo "AUDIT PASSED."
+echo "APK OK"

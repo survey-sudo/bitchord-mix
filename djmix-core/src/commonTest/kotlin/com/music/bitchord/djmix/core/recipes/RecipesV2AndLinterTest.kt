@@ -20,6 +20,7 @@ import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -115,6 +116,12 @@ class RecipesV2AndLinterTest {
                     useNoStemVariant = noStem,
                     dropWindowMs = if (id in setOf("F1", "F11")) TimeRangeMs(60_000L + swapOffsetMs, 60_000L + swapOffsetMs + 8_000L) else null,
                 )
+                if (id in ForbiddenFxGuard.bannedRecipeIds) {
+                    // 1.10-mix+1: the banned brake/spinback family never materializes.
+                    val refused = assertIs<MixOutcome.Refused>(res, "$id (noStem=$noStem) must refuse, got $res")
+                    assertEquals(RefusalReason.CHOREOGRAPHY_UNAVAILABLE, refused.reason)
+                    continue
+                }
                 assertTrue(res is MixOutcome.Ok, "Expected Ok for $id (noStem=$noStem), got $res")
                 val script: TransitionScriptV1 = (res as MixOutcome.Ok).value
                 assertNull(ChoreoGuard.check(script, plan, swapsBass = id !in setOf("F2", "F9"), requireStemsOnStemLanes = !noStem))
@@ -133,8 +140,10 @@ class RecipesV2AndLinterTest {
             frozenExitMs = 60_000L, frozenEntryMs = 0L, swapDownbeatMs = 68_000L,
             overlapDurationMs = 8_000L, barDurationMs = 2_000L, recipeId = "F2", recipeName = f2.name,
         )
+        // 1.10-mix+1: F2 is now refused as a forbidden effect before the abrupt gate is reached.
         val refused = RecipeInterpreter.interpret(f2, clubPlan, outReg, inReg, useNoStemVariant = true)
-        assertTrue(refused is MixOutcome.Refused && refused.reason == RefusalReason.ABRUPT_DISALLOWED)
+        assertTrue(refused is MixOutcome.Refused && refused.reason == RefusalReason.CHOREOGRAPHY_UNAVAILABLE)
+        assertTrue((refused as MixOutcome.Refused).detail.startsWith("forbidden_effect_family"))
 
         // Verify ChoreoGuard catches non-neutral FILTER_KNOB at handover
         val s6Plan = TransitionPlanV1(

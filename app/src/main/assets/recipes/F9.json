@@ -1,8 +1,8 @@
 {
   "schema": 2,
   "id": "F9",
-  "name": "Backspin into drop",
-  "description": "Accelerating backspin releasing with impact onto the incoming groove",
+  "name": "Backspin into drop (disabled)",
+  "description": "Accelerating backspin releasing with impact onto the incoming groove. Disabled in 1.10-mix+1: the spinback family is forbidden at selection and materialization.",
   "level": "FESTIVAL",
   "family": "CUT",
   "abruptness": "ABRUPT",
@@ -389,5 +389,5 @@
     }
   ],
   "energyDelta": 0.2,
-  "enabled": true
+  "enabled": false
 }

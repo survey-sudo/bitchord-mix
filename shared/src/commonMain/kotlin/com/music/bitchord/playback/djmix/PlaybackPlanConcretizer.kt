@@ -100,7 +100,8 @@ object PlaybackPlanConcretizer {
                 playableOutDurationSec = outDur,
             )
             if (crown != null && matchesFrozenSources(v1, crown, input)) {
-                val stamped = stamp(crown, outA, inA)
+                val stamped = carryFrozenHold(v1, stamp(crown, outA, inA))
+                    ?: return holdRefusal(v1, frozenRecipe)
                 val prep = runCatching { PlaybackChoreoPreparation.prepare(
                     plan = stamped,
                     script = null,
@@ -174,7 +175,8 @@ object PlaybackPlanConcretizer {
                     incomingId = input.inId,
                 )
                 if (matchesFrozenSources(v1, script.plan, input)) {
-                    val stamped = stamp(script.plan, outA, inA)
+                    val stamped = carryFrozenHold(v1, stamp(script.plan, outA, inA), script.incomingHoldSec)
+                        ?: return holdRefusal(v1, frozenRecipe)
                     val base = runCatching { PlaybackChoreoPreparation.prepare(
                         plan = stamped,
                         script = script,
@@ -232,7 +234,8 @@ object PlaybackPlanConcretizer {
                 playableOutDurationSec = outDur,
             )
             if (bridge != null && bridge.handoff == null && matchesFrozenSources(v1, bridge, input)) {
-                val stamped = stamp(bridge, outA, inA)
+                val stamped = carryFrozenHold(v1, stamp(bridge, outA, inA))
+                    ?: return holdRefusal(v1, frozenRecipe)
                 val base = runCatching { PlaybackChoreoPreparation.prepare(
                     plan = stamped,
                     script = null,
@@ -422,6 +425,44 @@ object PlaybackPlanConcretizer {
             abs(knots.inFrames.last() / input.sampleRate - clock.elementAt) <= 1e-9 &&
             matchesFrozenSources(v1, plan, input, rateMode)
     }.getOrDefault(false)
+
+    /**
+     * The frozen plan's `incomingHoldSec` is authoritative when it declares one. A non-straight
+     * runtime candidate derives its own hold from the ramp
+     * ([com.music.bitchord.playback.smart.TransitionMoves]); writing that value over a declared
+     * frozen hold would silently rewrite the frozen clock after freezing. So:
+     *  - declared hold valid and equal to the candidate's -> carry it unchanged;
+     *  - declared hold valid but different -> carry the declared one (never the runtime value);
+     *  - declared hold invalid (non-finite / negative / beyond release) -> refuse.
+     * When the plan declares no hold (the ordinary case: `PairPlanner` freezes none), the
+     * candidate's own geometry hold stands and is declared explicitly by
+     * [freezeRuntimeRecipeParams], which is what `ScriptExecutionGuard`'s
+     * `frozen_initial_hold_mismatch` check requires.
+     */
+    private fun carryFrozenHold(
+        v1: TransitionPlanV1,
+        plan: LoopMix.Plan,
+        compiledHold: Double? = null,
+    ): LoopMix.Plan? {
+        val declared = v1.recipeParams["incomingHoldSec"] ?: return plan
+        val release = v1.overlapDurationMs / 1000.0
+        if (!declared.isFinite() || declared < 0.0 || declared > release) return null
+        // A compiled phrase script bakes its ramp hold into the sheet, and
+        // PlaybackChoreoPreparation re-reads script.incomingHoldSec over the plan's value.
+        // Re-stamping the plan alone therefore cannot change what executes: a declared frozen
+        // hold that disagrees with the compiled one is a real conflict, so refuse rather than
+        // let the compiler's value silently replace the frozen one.
+        if (compiledHold != null && compiledHold != declared) return null
+        return if (plan.incomingHoldSec == declared) plan else plan.copy(incomingHoldSec = declared)
+    }
+
+    private fun holdRefusal(v1: TransitionPlanV1, frozenRecipe: RecipeV2?): ConcretePlan = ConcretePlan(
+        plan = null,
+        transitionPlanV1 = v1,
+        frozenRecipe = frozenRecipe,
+        fallbackReason = "canonical_frozen_hold_invalid:${v1.recipeId}",
+        refusalReason = RefusalReason.HANDOFF_HOLD_MISMATCH,
+    )
 
     fun stamp(plan: LoopMix.Plan, out: TrackAnalysis, inn: TrackAnalysis): LoopMix.Plan {
         val steps = regionalCamelotSteps(out, inn)

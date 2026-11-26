@@ -232,6 +232,8 @@ internal class TickEngine(private val host: TickEngineHost) {
                         MixEvent.Tick(
                             positionMs = tickPlayer.currentPosition.coerceAtLeast(0L),
                             isPlaying = tickPlayer.isPlaying,
+                            // Monotonic stage budget for the pure reducer: it reads no clock itself.
+                            elapsedMs = nowMs(),
                         ),
                     )
                 }
@@ -552,7 +554,9 @@ internal class TickEngine(private val host: TickEngineHost) {
                 if (mState.pair == pair && mState !is MixState.Failed &&
                     mState !is MixState.Suspended && mState !is MixState.Done
                 ) {
-                    mState = mixExecutor.dispatch(MixEvent.Tick(posMs, player.isPlaying)).first
+                    mState = mixExecutor.dispatch(
+                        MixEvent.Tick(posMs, player.isPlaying, elapsedMs = nowMs()),
+                    ).first
                 }
 
                 if (!isIdle()) return
@@ -606,7 +610,14 @@ internal class TickEngine(private val host: TickEngineHost) {
             } else if (!nativeAvailable && mState.pair != null && mState.stateKind in activePrepStates) {
                 val reason = nativeUnavailabilityReason(player)
                 classicFallbackReason = reason
-                mixExecutor.dispatch(MixEvent.RendererError(FailureKind.RENDERER_PREPARE_ERROR, reason, recoverable = false))
+                mixExecutor.dispatch(
+                    MixEvent.RendererError(
+                        FailureKind.RENDERER_PREPARE_ERROR,
+                        reason,
+                        recoverable = false,
+                        generation = mState.generation,
+                    ),
+                )
                 mState = mixExecutor.currentState()
             }
 

@@ -15,6 +15,11 @@
 #                                             prod release APK, with hashes
 #   verify-sha <file> <sha256> [label]        file still has the audited hash
 #
+# <build> is the release label from the version authority: `mix+N` for the
+# current series (`1.10-mix+1` -> `mix+1`) or legacy `djmixNN`. It contains a
+# literal `+`; quote it, and encode it as `%2B` if it ever goes into a query
+# parameter or form field.
+#
 # Any missing/empty input, malformed key material, or ambiguous/empty artifact
 # is a nonzero exit. Secrets are never echoed: errors name the variable only.
 #
@@ -126,10 +131,15 @@ cmd_require_signing() {
 # Sets VERSION_NAME, VERSION_CODE, BUILD_ID, QUALITY_HTML, QUALITY_BYTES,
 # QUALITY_SHA256.
 # Deterministic convention from docs/QUALITY.md: docs/quality/AE3-<build>.html,
-# where <build> is the djmixNN suffix of bitchordVersionName (e.g. djmix53), the
-# same build label used for the audition folder. The full versionName is
-# accepted as the one alternative, so `AE3-1.10-djmix53.html` also works; both
-# at once is ambiguous and fails rather than guessing.
+# where <build> is the release label of bitchordVersionName — the `mix+N`
+# iteration of the current series (`mix+1`, `mix+2`, ...) or, for an older base,
+# the legacy `djmixNN` suffix (`djmix53`). The full versionName is accepted as
+# the one alternative, so `AE3-1.10-mix+1.html` also works; both at once is
+# ambiguous and fails rather than guessing.
+#
+# The `+` is literal: it is matched and emitted as `+`, never as a space. A
+# consumer that puts build_id in a query string or form field must encode it as
+# `%2B`; this script only ever prints and compares it as-is.
 resolve_quality() {
   [ -f "$BUILD_GRADLE" ] || die "cannot find $BUILD_GRADLE"
   # No `sed | head` here: under `pipefail` head closing the pipe early can turn
@@ -141,8 +151,15 @@ resolve_quality() {
   raw=$(sed -n 's/.*extra\["bitchordVersionCode"\][[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$BUILD_GRADLE")
   VERSION_CODE="${raw%%$'\n'*}"
   [ -n "${VERSION_CODE:-}" ] || die "cannot read bitchordVersionCode from $BUILD_GRADLE"
-  BUILD_ID=$(grep -oE 'djmix[0-9]+$' <<< "$VERSION_NAME" || true)
-  [ -n "${BUILD_ID:-}" ] || die "bitchordVersionName '$VERSION_NAME' has no djmixNN suffix"
+  # The `+` is literal in the regex, so `mix+1` is matched as itself, never as
+  # "mix" plus a repetition quantifier or as SemVer build metadata.
+  BUILD_ID=""
+  if [[ "$VERSION_NAME" =~ ^.*-(mix\+[0-9]+)$ ]]; then
+    BUILD_ID="${BASH_REMATCH[1]}"
+  elif [[ "$VERSION_NAME" =~ ^.*-(djmix[0-9]+)$ ]]; then
+    BUILD_ID="${BASH_REMATCH[1]}"
+  fi
+  [ -n "${BUILD_ID:-}" ] || die "bitchordVersionName '$VERSION_NAME' has no mix+N (or legacy djmixNN) release label"
 
   local primary="$QUALITY_DIR/AE3-${BUILD_ID}.html"
   local alternate="$QUALITY_DIR/AE3-${VERSION_NAME}.html"

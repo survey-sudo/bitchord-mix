@@ -167,6 +167,16 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                     ),
                 )
             }
+            // The machine admitted this generation and is still PREPARING: a planner that produced
+            // nothing is a terminal outcome for it, not a silent IDLE. Generation-scoped, so a stale
+            // refusal can never fail a newer generation or a running blend.
+            host.mixExecutor()?.dispatch(
+                MixEvent.PrepAbandoned(
+                    generation = gen,
+                    reason = selected?.refusalReason ?: RefusalReason.CHOREOGRAPHY_UNAVAILABLE,
+                    detail = reason,
+                ),
+            )
             return
         }
 
@@ -294,6 +304,15 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                     timings = it.timings.copy(fallbackReason = coverageReason),
                 )
             }
+            // Decoded PCM cannot cover the frozen geometry: terminal for this generation.
+            host.mixExecutor()?.dispatch(
+                MixEvent.PrepAbandoned(
+                    generation = gen,
+                    reason = RefusalReason.PCM_COVERAGE_INCOMPLETE,
+                    detail = coverageReason,
+                    kind = com.music.bitchord.djmix.core.contracts.FailureKind.DECODE_ERROR,
+                ),
+            )
             return
         }
 
@@ -589,6 +608,13 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                     } else "same-level-choreography-unavailable"),
                 )
             }
+            host.mixExecutor()?.dispatch(
+                MixEvent.PrepAbandoned(
+                    generation = gen,
+                    reason = RefusalReason.CHOREOGRAPHY_UNAVAILABLE,
+                    detail = if (planV1 != null) "canonical_frozen_recipe_missing_or_mismatched" else "same-level-choreography-unavailable",
+                ),
+            )
             return
         }
 

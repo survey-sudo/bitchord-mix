@@ -35,6 +35,20 @@ internal object PlacementEvaluator {
     private const val SAMPLE_STEP_MS: Long = 50L
     private const val HANDOVER_MARGIN_MS: Long = 25L
 
+    /** Crown execution/renderer rate window (identical to ScriptExecutionGuard MIN_RATE/MAX_RATE). */
+    private const val MIN_STRETCH_RATE = 0.75
+    private const val MAX_STRETCH_RATE = 1.35
+
+    /**
+     * Retention cost for abandoning music before the final chorus/drop, scaled per phrase of
+     * discarded material and capped so a long remaining section cannot dominate the ranking.
+     */
+    private const val EARLY_EXIT_RETENTION_COST = 0.14
+    private const val EARLY_EXIT_RETENTION_CAP = 0.32
+
+    /** Reward for an early exit that a structural boundary or phrase end actually justifies. */
+    private const val EARLY_EXIT_EVIDENCE_BONUS = 0.10
+
     fun evaluate(
         request: PlannerRequest,
         candidate: TransitionCandidate,
@@ -87,6 +101,39 @@ internal object PlacementEvaluator {
             return PlacementVerdict.Rejected(
                 RefusalReason.ABRUPT_DISALLOWED,
                 "Abrupt exit ${candidate.exitMs}ms is not on a clean phrase/section boundary",
+            )
+        }
+
+        // 4b. A tempo gap no clean stretch can close must spend the outgoing track first.
+        // Leaving mid-track abandons music that could still play; the renderer cannot blend a
+        // 0.75..1.35 rate window across a larger gap, so the outgoing deck has to be finished.
+        val stretchLimitPct = request.djLevel.maxStretch * 100.0
+        val finishedFromMs = finishedMaterialFromMs(outTrack, barMs, phraseMs)
+        if (!recipe.requiresBeatMatch && tempoDeltaPct > stretchLimitPct) {
+            if (candidate.exitMs < finishedFromMs) {
+                return PlacementVerdict.Rejected(
+                    RefusalReason.TEMPO_GAP_EXCEEDED,
+                    "unstretchable tempo gap ${fmtPct(tempoDeltaPct)}% > ${fmtPct(stretchLimitPct)}% " +
+                        "requires finished outgoing material (exit ${candidate.exitMs}ms < ${finishedFromMs}ms)",
+                )
+            }
+        }
+
+        // 4c. Any exit before the outgoing track's finished material is an EARLY exit and needs
+        // positive, measured structural/phrase evidence. A clean tempo stretch does not license
+        // abandoning unfinished music, and synthetic periodic downbeats are not evidence: they
+        // exist for every track regardless of what the music does. Rejecting here (rather than
+        // merely scoring low) keeps the safe-late last-resort anchor reachable.
+        val earlyExitEvidence = if (candidate.exitMs < finishedFromMs) {
+            structuralExitEvidence(outTrack, candidate.exitMs, barMs, phraseMs)
+        } else {
+            null
+        }
+        if (candidate.exitMs < finishedFromMs && earlyExitEvidence == null) {
+            return PlacementVerdict.Rejected(
+                RefusalReason.NO_ELIGIBLE_BOUNDARY,
+                "early exit ${candidate.exitMs}ms < finished material ${finishedFromMs}ms lacks " +
+                    "measured structural/phrase evidence",
             )
         }
 
@@ -256,6 +303,7 @@ internal object PlacementEvaluator {
         val nextPhraseVocalFree = nextPhraseVocalMax != null && nextPhraseVocalMax < TrackSignalOps.VOCAL_SILENT_THRESHOLD
 
         var exitScore = 0.0
+        val structuralEvidence = structuralExitEvidence(outTrack, candidate.exitMs, barMs, phraseMs)
         if (inOutroAfterChorus && lastChorusOrDropEnd > 0L) {
             val offsetInsideOutro = (candidate.exitMs - max(outro!!.startMs, lastChorusOrDropEnd)).coerceAtLeast(0L)
             val earliestOutroBonus = if (offsetInsideOutro <= barMs) 0.12 else 0.04
@@ -272,11 +320,19 @@ internal object PlacementEvaluator {
             }
         }
 
-        // Penalty for cutting before the final chorus/drop when an outro exists later.
+        // Early exits are allowed only with positive structural/phrase evidence, and the
+        // retention preference is bounded by how much usable music the exit actually discards.
         if (lastChorusOrDropEnd > 0L && candidate.exitMs < lastChorusOrDropEnd &&
             lastChorusOrDropEnd < TrackSignalOps.safeOutEndMs(outTrack) - barMs
         ) {
-            exitScore -= 0.32
+            val retainedMs = (lastChorusOrDropEnd - candidate.exitMs).coerceAtLeast(0L)
+            val retentionCost = (EARLY_EXIT_RETENTION_COST * (retainedMs.toDouble() / phraseMs).coerceAtMost(4.0))
+                .coerceAtMost(EARLY_EXIT_RETENTION_CAP)
+            exitScore -= retentionCost
+            if (structuralEvidence != null) {
+                exitScore += EARLY_EXIT_EVIDENCE_BONUS
+                reasons += "earned early exit: $structuralEvidence"
+            }
         }
 
         // Prefer leaving >= 1 full phrase of outgoing music after swap (for non-cuts).
@@ -371,6 +427,90 @@ internal object PlacementEvaluator {
             vocalOverlapSec = rawVocalOverlapSec,
             reasons = reasons,
         )
+    }
+
+    private fun fmtPct(value: Double): String = ((value * 10.0).roundToInt() / 10.0).toString()
+
+    /**
+     * Positive evidence that leaving at [exitMs] respects the track's own structure.
+     * Returns a short human-readable reason, or null when the exit is merely convenient.
+     *
+     * Only *measured* structure counts: an analysed section boundary, a detected breakdown end,
+     * an explicit phrase marker, or a vocal-free phrase window. A bare downbeat grid is NOT
+     * evidence — [CandidateGenerator] can synthesise periodic phrase anchors for any track, so
+     * treating them as structure would make every early exit look earned.
+     */
+    private fun structuralExitEvidence(
+        outTrack: TrackAnalysisV3,
+        exitMs: Long,
+        barMs: Long,
+        phraseMs: Long,
+    ): String? {
+        val sec = TrackSignalOps.sectionAt(outTrack, exitMs)
+        if (sec != null) {
+            val atSectionEnd = abs(sec.endMs - exitMs) <= barMs / 2L
+            val atSectionStart = abs(sec.startMs - exitMs) <= barMs / 2L
+            when {
+                atSectionEnd -> return "section end (${sec.type.name.lowercase()})"
+                atSectionStart -> return "section start (${sec.type.name.lowercase()})"
+                sec.type == SectionType.BREAKDOWN || sec.type == SectionType.INSTRUMENTAL ->
+                    return "inside ${sec.type.name.lowercase()}"
+                sec.type == SectionType.OUTRO || sec.type == SectionType.FADE_OUT ->
+                    return "inside ${sec.type.name.lowercase()}"
+            }
+        }
+        if (outTrack.structure.breakdowns.any { abs(it.endMs - exitMs) <= barMs / 2L }) {
+            return "breakdown end"
+        }
+        // Explicit analysed phrase markers only; the synthetic grid is deliberately not consulted.
+        val tol = (TrackSignalOps.beatDurationMs(outTrack) / 3L).coerceAtLeast(150L)
+        if (outTrack.structure.phrases.any { abs(it.timeMs - exitMs) <= tol }) {
+            return "analysed phrase boundary"
+        }
+        // A phrase that stays vocal-free to its end is a legitimate place to hand over — but only
+        // when the track actually has measured vocal content somewhere. On a flat/uninformative
+        // curve every window looks silent, so "no vocals detected" would otherwise masquerade as
+        // structural evidence for any exit at all.
+        val vocalMax = TrackSignalOps.maxVocalInWindow(outTrack, exitMs, exitMs + phraseMs)
+        val trackHasVocals = TrackSignalOps.maxVocalInWindow(
+            outTrack, 0L, outTrack.durationMs,
+        )?.let { it >= TrackSignalOps.VOCAL_MID_LINE_THRESHOLD } == true
+        if (trackHasVocals && vocalMax != null && vocalMax < TrackSignalOps.VOCAL_SILENT_THRESHOLD) {
+            return "vocal-free phrase"
+        }
+        return null
+    }
+
+    /**
+     * Earliest exit that still spends the outgoing track's finished material: the last
+     * chorus/drop has ended and what follows is outro/fade or no further full section.
+     * This is the existing structural notion of "the track is done", not a new timer.
+     *
+     * With no usable peak/outro structure the fallback is "leave one full phrase", but that raw
+     * threshold can land between two real cue anchors (e.g. 162_940 ms when the phrase grid offers
+     * 160_000 and 176_000). A threshold no anchor can satisfy would make an otherwise ordinary
+     * pair refuse entirely, so the structureless fallback snaps DOWN to the phrase grid the
+     * candidate generator actually uses. This does not invent a new limit: it only moves the
+     * fallback onto an existing anchor, and only when there is no analysed structure at all.
+     */
+    private fun finishedMaterialFromMs(outTrack: TrackAnalysisV3, barMs: Long, phraseMs: Long): Long {
+        val safeEnd = TrackSignalOps.safeOutEndMs(outTrack)
+        val lastPeakEnd = outTrack.structure.sections
+            .filter {
+                it.type == SectionType.CHORUS || it.type == SectionType.POST_CHORUS ||
+                    it.type == SectionType.HOOK || it.type == SectionType.DROP
+            }
+            .maxOfOrNull { it.endMs } ?: 0L
+        if (lastPeakEnd > 0L) return lastPeakEnd.coerceAtMost(safeEnd)
+        val outro = outTrack.structure.sections.firstOrNull {
+            it.type == SectionType.OUTRO || it.type == SectionType.FADE_OUT
+        }
+        if (outro != null) return outro.startMs.coerceAtMost(safeEnd)
+        // No usable structure: leave at least one full phrase of outgoing music, snapped to the
+        // last phrase-grid anchor at or before that point so a candidate can actually land there.
+        val raw = (safeEnd - phraseMs).coerceAtLeast(barMs)
+        val anchors = CandidateGenerator.phraseDownbeats(outTrack, 0L, safeEnd, barMs)
+        return anchors.lastOrNull { it <= raw && it >= barMs } ?: raw
     }
 
     private fun measureVocalOverlapSec(
