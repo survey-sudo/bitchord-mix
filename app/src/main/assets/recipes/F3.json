@@ -34,17 +34,34 @@
       {
         "deck": "IN",
         "stem": "BASS"
+      },
+      {
+        "deck": "IN",
+        "stem": "VOCALS"
+      },
+      {
+        "deck": "IN",
+        "stem": "OTHER"
+      },
+      {
+        "deck": "OUT",
+        "stem": "VOCALS"
+      },
+      {
+        "deck": "OUT",
+        "stem": "OTHER"
       }
     ],
-    "minStemCount": 4,
+    "minStemCount": 8,
     "minGridConfidence": 0.5,
     "minOverlapBars": 4.0,
     "requiredCapabilities": [],
     "requiresTempoOrGenreJump": false
   },
   "lengthOptionsBars": [
-    24,
-    16
+    8,
+    16,
+    24
   ],
   "placementPrefs": {
     "swapRule": "BAR_9_OR_FIRST_THIRD",
@@ -264,7 +281,7 @@
       "at": {
         "anchor": "SWAP"
       },
-      "widthBeats": 0.25,
+      "widthBeats": 0.5,
       "inLowBeforeDb": -24.0,
       "outLowAfterDb": -24.0,
       "useBassStems": true
@@ -470,9 +487,9 @@
       "at": {
         "anchor": "SWAP"
       },
-      "widthBeats": 0.25,
-      "inLowBeforeDb": -24.0,
-      "outLowAfterDb": -24.0,
+      "widthBeats": 0.5,
+      "inLowBeforeDb": -10.0,
+      "outLowAfterDb": -10.0,
       "useBassStems": false
     },
     {

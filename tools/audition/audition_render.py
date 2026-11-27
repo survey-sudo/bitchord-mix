@@ -66,10 +66,16 @@ DEFAULT_REMOTE = "gdrive:djmix53-audition/"
 COMMAND_RUNNER = subprocess.run
 
 # Pinned production identities the exporter itself verifies (bytes + SHA-256)
-# before inference. A rendered-mix analysis that does not carry these exact
-# modelVersions strings is not accepted as Nirovi/Syvenu evidence.
+# before inference. Beat evidence must bind the vocal source actually executed,
+# without treating either the stem RMS or the Syvenu fallback as a probability claim.
 NIROVI_PIN = "nirovi_int8.ort:sha256=7454d98ab6a88c0b7fe5e91c556b4766ebfabfe3d31ebd61187a033fed489387"
 SYVENU_PIN = "syvenu.ort:sha256=1866a5955ed6b0e80f807cb49f56af530121064b8ea5322026566126eb3cd4f3"
+SCNET_VOCAL_PIN = "scnet-vocal-stem-rms:sha256=98228931494151762a1c4ab1ec7899a894b1f81fd4a509921a9d2f9bacc50845"
+VOCAL_MODEL_TAGS = {
+    SYVENU_PIN: "syvenu",  # Historical receipts.
+    SYVENU_PIN.replace("syvenu.ort:", "syvenu-fallback:", 1): "syvenu-fallback",
+    SCNET_VOCAL_PIN: "scnet-vocal-stem-rms",
+}
 STRUCTURE_PIN = "playback-StructureV2"
 # Longer exports use playback's partial head/tail inference policy.
 MAX_WHOLE_MIX_SECONDS = 480
@@ -298,9 +304,10 @@ def _beat_times_mix(wav_path: Path, analysis_path: Path, track_id: str, identity
             or not math.isfinite(grid_confidence) or not 0 <= grid_confidence <= 1:
         return unavailable("analysis-confidence-invalid", f"analysis gridConfidence is {grid_confidence!r}")
     versions = analysis.get("modelVersions")
-    if not isinstance(versions, dict) or versions.get("beat") != NIROVI_PIN or versions.get("vocal") != SYVENU_PIN \
-            or versions.get("structure") != STRUCTURE_PIN:
-        return unavailable("model-identity-mismatch", "analysis modelVersions are not the pinned Nirovi/Syvenu/StructureV2 identities")
+    vocal_version = versions.get("vocal") if isinstance(versions, dict) else None
+    if not isinstance(versions, dict) or versions.get("beat") != NIROVI_PIN or not isinstance(vocal_version, str) \
+            or vocal_version not in VOCAL_MODEL_TAGS or versions.get("structure") != STRUCTURE_PIN:
+        return unavailable("model-identity-mismatch", "analysis modelVersions are not pinned production identities")
     receipt_path = Path(str(analysis_path) + ".execution.json")
     record["executionReceipt"] = str(receipt_path)
     if not receipt_path.is_file():
@@ -335,9 +342,9 @@ def _beat_times_mix(wav_path: Path, analysis_path: Path, track_id: str, identity
         "channels": type(receipt.get("channels")) is int and receipt["channels"] == channels,
         "frameCount": type(receipt.get("frameCount")) is int and receipt["frameCount"] == frames,
         "beatModelTag": receipt.get("beatModelTag") == "nirovi",
-        "vocalModelTag": receipt.get("vocalModelTag") == "syvenu",
+        "vocalModelTag": receipt.get("vocalModelTag") == VOCAL_MODEL_TAGS[vocal_version],
         "beatModelSha256": receipt.get("beatModelSha256") == NIROVI_PIN.split("sha256=", 1)[1],
-        "vocalModelSha256": receipt.get("vocalModelSha256") == SYVENU_PIN.split("sha256=", 1)[1],
+        "vocalModelSha256": receipt.get("vocalModelSha256") == vocal_version.split("sha256=", 1)[1],
         "inference": receipt.get("inference") == "completed",
         "coverage": receipt.get("coverage") == "whole-file",
         "beatBackend": executed_backend(receipt.get("beatBackend")),
@@ -760,6 +767,8 @@ def build_jvm_export(
                              "--out", str(analysis_path)]
             if model_dir:
                 analysis_args += ["--model-dir", model_dir]
+            if scnet_model:
+                analysis_args += ["--scnet-model", scnet_model]
             command = _jvm_command(analysis_command, analysis_args)
             command_log.append(command)
             if not dry_run:

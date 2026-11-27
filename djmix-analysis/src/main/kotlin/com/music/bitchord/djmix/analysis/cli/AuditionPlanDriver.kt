@@ -7,6 +7,7 @@ import com.music.bitchord.djmix.core.planner.BuiltInRecipeCatalog
 import com.music.bitchord.djmix.core.planner.PairPlanner
 import com.music.bitchord.djmix.core.planner.PlannerRequest
 import com.music.bitchord.djmix.core.recipes.RecipeInterpreter
+import com.music.bitchord.djmix.core.recipes.ChoreoGuard
 import com.music.bitchord.djmix.core.recipes.RecipeRegistry
 import com.music.bitchord.djmix.core.recipes.ScriptExecutionGuard
 import com.music.bitchord.djmix.core.recipes.frozenCopy
@@ -31,13 +32,13 @@ object AuditionPlanDriver {
     @JvmStatic fun main(args: Array<String>) { exitProcess(run(args)) }
 
     fun run(args: Array<String>, output: PrintStream = System.out, errors: PrintStream = System.err): Int = try {
-        val options = cliOptions(args, setOf("help", "plan-only", "assume-stems"))
+        val options = cliOptions(args, setOf("help", "plan-only", "assume-stems", "require-stems", "no-cache"))
         if ("help" in options) {
             output.println("AuditionPlanDriver --out-analysis A.json --in-analysis B.json --out-pcm A.f32 --in-pcm B.f32 --out script.json " +
-                "[--plan-only --style SUBTLE|CLUB|FESTIVAL --recipe S1..F11|AUTO --seed N --position-ms N] " +
+                "[--plan-only --assume-stems] [--style SUBTLE|CLUB|FESTIVAL --recipe ID|AUTO --seed N --position-ms N] " +
                 "[--frozen-plan playback.plan.json --frozen-script playback.script.json --out-stems A.stems.json --in-stems B.stems.json]. " +
-                "[--model-dir DIR for fresh execution with complete production analysis/maps]. " +
-                "V3-only input supports planning or playback-frozen replay.")
+                "[--model-dir DIR for fresh analysis (also with --plan-only) --scnet-model MODEL.onnx --require-stems for verified stem execution]. " +
+                "[--cache-dir DIR] [--no-cache]. V3-only input supports planning or playback-frozen replay.")
         } else export(options, output)
         0
     } catch (failure: Exception) {
@@ -55,6 +56,24 @@ object AuditionPlanDriver {
         val outRegion: AudioRegionRef, val inRegion: AudioRegionRef,
     )
 
+    /** Live window preparation only creates stem sets for decks declared by the recipe. */
+    internal fun stemInventoryIssue(recipe: RecipeV2, available: Set<DeckStemRequirement>): String? {
+        val declared = recipe.requirements.requiredStems
+        if (declared.isEmpty()) return "recipe ${recipe.id} declares no stem deck"
+        val decks = declared.map { it.deck }.toSet()
+        val lanes = recipe.steps.filterIsInstance<RecipeStepV2.LaneCurve>().mapNotNull {
+            ChoreoGuard.stemKindFor(it.kind)?.let { kind -> DeckStemRequirement(it.deck, kind) }
+        }.toSet()
+        val impossible = lanes.filter { it.deck !in decks }
+        if (impossible.isNotEmpty()) return "recipe ${recipe.id} authored stem lane(s) $impossible on deck(s) not declared by requiredStems; live preparation cannot supply them"
+        val missing = (declared + lanes).filter { it !in available }
+        if (missing.isNotEmpty()) return "recipe ${recipe.id} missing verified deck/kind assets $missing"
+        if (recipe.requirements.minStemCount > available.count { it.deck in decks }) {
+            return "recipe ${recipe.id} lacks minStemCount ${recipe.requirements.minStemCount} on declared decks"
+        }
+        return null
+    }
+
     private fun <T> requireOk(result: MixOutcome<T>, operation: String): T = when (result) {
         is MixOutcome.Ok -> result.value
         is MixOutcome.Refused -> error("$operation refused ${result.reason}: ${result.detail}")
@@ -63,36 +82,66 @@ object AuditionPlanDriver {
 
     private fun export(options: Map<String, String>, output: PrintStream) {
         val known = setOf("out-analysis", "in-analysis", "out-pcm", "in-pcm", "out", "out-plan", "out-meta", "out-stems", "in-stems",
-            "sample-rate", "style", "recipe", "seed", "position-ms", "taste-weights", "frozen-plan", "frozen-script", "plan-only", "assume-stems", "model-dir")
+            "sample-rate", "style", "recipe", "seed", "position-ms", "taste-weights", "frozen-plan", "frozen-script", "plan-only", "assume-stems", "require-stems", "model-dir", "scnet-model",
+            "cache-dir", "no-cache")
         require(options.keys.all { it in known }) { "Unknown option: ${options.keys.first { it !in known }}" }
         require((options["sample-rate"] ?: "48000").toInt() == 48_000) { "Canonical audition requires 48000 Hz" }
         require("assume-stems" !in options || "plan-only" in options) { "--assume-stems is only valid with --plan-only" }
+        require("require-stems" !in options || ("plan-only" !in options && "frozen-plan" !in options && "frozen-script" !in options)) {
+            "--require-stems requires fresh execution, not planning or frozen replay"
+        }
         val needsProduction = "plan-only" !in options && "frozen-script" !in options
         val modelDirectory = options["model-dir"]?.let(::File)
         require(!needsProduction || modelDirectory != null) {
             "Fresh geometry requires full production analysis/maps: supply --model-dir, or use --plan-only or playback --frozen-plan/--frozen-script; V3 cannot reconstruct that evidence"
         }
-        val out = readDeck(options, "out", modelDirectory.takeIf { needsProduction })
-        val inn = readDeck(options, "in", modelDirectory.takeIf { needsProduction })
+        val freshModels = modelDirectory.takeIf { needsProduction || "plan-only" in options && "frozen-script" !in options }
+        val out = readDeck(options, "out", freshModels)
+        val inn = readDeck(options, "in", freshModels)
         val frozen = options["frozen-plan"]?.let { auditionJson.decodeFromString(TransitionPlanV1.serializer(), File(it).readText()) }
         val style = options["style"]?.let { DjLevel.valueOf(it.uppercase()) } ?: frozen?.djLevel ?: DjLevel.SUBTLE
         val requested = (options["recipe"] ?: frozen?.recipeId ?: "AUTO").uppercase()
         require(!requested.startsWith("AUTO-") || requested == "AUTO-${style.name}") { "$requested conflicts with --style ${style.name}" }
         val recipe = if (requested == "AUTO" || requested.startsWith("AUTO-")) null else
             checkNotNull(RecipeRegistry.byId(requested)) { "Unknown RecipeV2 id '$requested'" }
-        val catalog = BuiltInRecipeCatalog.mergeOverrides(RecipeRegistry.all()).filter { recipe == null || it.id == recipe.id }
-        require(catalog.isNotEmpty()) { "Requested recipe is disabled or absent" }
+        val requireStems = "require-stems" in options
+        // Verify the actual assets before advertising any stem capability to the planner.
+        val loaded = if (requireStems) mapOf(
+            DeckTarget.OUT to loadStems(options["out-stems"], out),
+            DeckTarget.IN to loadStems(options["in-stems"], inn),
+        ) else emptyMap()
+        val available = loaded.flatMap { (deck, stems) ->
+            stems?.files?.keys.orEmpty().map { DeckStemRequirement(deck, it) }
+        }.toSet()
+        val requestedCatalog = BuiltInRecipeCatalog.mergeOverrides(RecipeRegistry.all()).filter { recipe == null || it.id == recipe.id }
+        val catalog = requestedCatalog.filter { entry ->
+            val actual = RecipeRegistry.byId(entry.id)
+            !requireStems || (actual != null && entry.requiredStems.isNotEmpty() &&
+                entry.requiredStems == actual.requirements.requiredStems &&
+                stemInventoryIssue(actual, available) == null)
+        }
+        require(catalog.isNotEmpty()) {
+            if (requireStems) "No bindable stem recipe: " + requestedCatalog.joinToString("; ") {
+                val actual = RecipeRegistry.byId(it.id)
+                if (actual == null || it.requiredStems != actual.requirements.requiredStems) "${it.id}: catalog/recipe requirements differ"
+                else stemInventoryIssue(actual, available) ?: "${it.id}: no declared stem requirements"
+            }
+            else "Requested recipe is disabled or absent"
+        }
         var plan = frozen ?: requireOk(PairPlanner.plan(PlannerRequest(
             generation = (options["seed"] ?: "1").toLong(), outTrack = out.analysis, inTrack = inn.analysis,
             outTitle = out.analysis.trackId, inTitle = inn.analysis.trackId, djLevel = style,
-            positionMs = (options["position-ms"] ?: "0").toLong(), preferNoStemVariant = "assume-stems" !in options,
+            positionMs = (options["position-ms"] ?: "0").toLong(), preferNoStemVariant = "assume-stems" !in options && !requireStems,
             tasteWeights = options["taste-weights"]?.let { auditionJson.decodeFromString<Map<String, Double>>(File(it).readText()) } ?: emptyMap(),
-        ), catalog), "planner")
+        ), catalog), if (requireStems) "planner for ${recipe?.id ?: "AUTO"}" else "planner")
         require(plan.outTrackId == out.analysis.trackId && plan.inTrackId == inn.analysis.trackId && plan.djLevel == style &&
             (recipe == null || plan.recipeId == recipe.id)) { "Frozen plan track, level or requested recipe identity differs" }
         options["seed"]?.let { require(it.toLong() == plan.generation) { "Frozen generation differs from --seed" } }
         val frozenRecipe = checkNotNull(RecipeRegistry.byId(plan.recipeId)) { "Frozen recipe is unavailable" }.frozenCopy()
         require(plan.requiredStems.isEmpty() || plan.requiredStems == frozenRecipe.requirements.requiredStems) { "Frozen requiredStems differ from the recipe" }
+        require(!requireStems || (plan.requiredStems.isNotEmpty() && plan.requiredStems == frozenRecipe.requirements.requiredStems)) {
+            "Recipe ${plan.recipeId} did not freeze its real stem requirements"
+        }
         val scriptFile = File(options.required("out")).absoluteFile
         val planFile = File(options["out-plan"] ?: "${scriptFile.path}.plan.json")
         val metaFile = File(options["out-meta"] ?: "${scriptFile.path}.meta.json")
@@ -111,25 +160,49 @@ object AuditionPlanDriver {
         }
         val materialized = if (playback == null) materialize(plan, frozenRecipe, out, inn, options) else null
         if (materialized != null) plan = materialized.plan
+        require(!requireStems || (plan.recipeId == frozenRecipe.id &&
+            plan.requiredStems.isNotEmpty() && plan.requiredStems == frozenRecipe.requirements.requiredStems)) {
+            "Production concretization changed recipe ${frozenRecipe.id} stem requirements"
+        }
         val geometry = checkNotNull(playback?.renderGeometry ?: materialized?.geometry)
         val outRegion = bindRegion(checkNotNull(playback?.outRegion ?: materialized?.outRegion), geometry.out, out,
             File(scriptFile.parentFile, "${scriptFile.nameWithoutExtension}.out.f32"))
         val inRegion = bindRegion(checkNotNull(playback?.inRegion ?: materialized?.inRegion), geometry.inbound, inn,
             File(scriptFile.parentFile, "${scriptFile.nameWithoutExtension}.in.f32"))
-        val loaded = mapOf(DeckTarget.OUT to loadStems(options["out-stems"], out), DeckTarget.IN to loadStems(options["in-stems"], inn))
+        val executionStems = if (requireStems) loaded else mapOf(DeckTarget.OUT to loadStems(options["out-stems"], out), DeckTarget.IN to loadStems(options["in-stems"], inn))
+        val boundRequirements = if (requireStems) {
+            val declaredDecks = plan.requiredStems.map { it.deck }.toSet()
+            val issue = stemInventoryIssue(frozenRecipe, available)
+            require(issue == null) { issue!! }
+            available.filter { it.deck in declaredDecks }
+                .sortedWith(compareBy({ it.deck.ordinal }, { it.stem.ordinal }))
+        } else plan.requiredStems.toList()
+        if (requireStems) for (requirement in boundRequirements) {
+            val set = checkNotNull(executionStems[requirement.deck]) { "Recipe ${plan.recipeId}: ${requirement.deck}/${requirement.stem} manifest unavailable" }
+            require(requirement.stem in set.files) { "Recipe ${plan.recipeId}: ${requirement.deck}/${requirement.stem} asset unavailable" }
+            val setup = if (requirement.deck == DeckTarget.OUT) geometry.out else geometry.inbound
+            // The native player can read the entire prepared region, including preroll, loop seams,
+            // effects and release/run-on. Requiring all of it is conservative, not merely overlap.
+            val first = (setup.regionStartSec * 48_000).roundToLong()
+            val end = first + setup.frameCount
+            require(set.manifest.windowFirstFrame!! <= first && set.manifest.windowEndFrame!! >= end) {
+                "Recipe ${plan.recipeId}: ${requirement.deck}/${requirement.stem} requires prepared source frames [$first,$end) (${first / 48000.0}..${end / 48000.0}s), manifest covers [${set.manifest.windowFirstFrame},${set.manifest.windowEndFrame})"
+            }
+        }
         val complete = plan.requiredStems.all { requirement ->
-            val set = loaded[requirement.deck] ?: return@all false
+            val set = executionStems[requirement.deck] ?: return@all false
             val setup = if (requirement.deck == DeckTarget.OUT) geometry.out else geometry.inbound
             val bounds = FrozenCoordinates.sourceBounds(setup, plan.overlapDurationMs / 1000.0, 48_000)
             requirement.stem in set.files && set.manifest.windowFirstFrame!! <= bounds.first && set.manifest.windowEndFrame!! >= bounds.second
         }
         val noStem = plan.requiredStems.isEmpty() || !complete
+        require(!requireStems || !noStem) { "Recipe ${plan.recipeId}: verified stems do not cover frozen overlap" }
         require(!noStem || plan.requiredStems.isEmpty() || (plan.hasNoStemVariant && frozenRecipe.noStemSteps.isNotEmpty())) { "Frozen recipe has no no-stem variant" }
-        val stems = if (noStem) emptyList() else plan.requiredStems.map { requirement ->
+        val stems = if (noStem) emptyList() else boundRequirements.map { requirement ->
             val deck = if (requirement.deck == DeckTarget.OUT) out else inn
             val region = if (requirement.deck == DeckTarget.OUT) outRegion else inRegion
             val setup = if (requirement.deck == DeckTarget.OUT) geometry.out else geometry.inbound
-            val source = WavReader.readStereoPcm(loaded.getValue(requirement.deck)!!.files.getValue(requirement.stem), 48_000)
+            val source = WavReader.readStereoPcm(executionStems.getValue(requirement.deck)!!.files.getValue(requirement.stem), 48_000)
             val target = File(scriptFile.parentFile, "${scriptFile.nameWithoutExtension}.${requirement.deck}.${requirement.stem}.f32")
             writeSlice(source, setup, target)
             StemRegionRef(requirement.deck, requirement.stem, deck.analysis.trackId, region.startMs, region.endMs, target.absolutePath, 48_000)
@@ -159,13 +232,24 @@ object AuditionPlanDriver {
         require(analysis.schema == 3 && analysis.isUsable && analysis.trackId.isNotBlank()) { "$key analysis is not usable" }
         require(analysis.contentHash.matches(Regex("[0-9a-f]{64}")) && PcmIdentity.file(path) == analysis.contentHash) { "$key PCM SHA-256 differs from analysis contentHash" }
         require(abs(pcm.frames / 48.0 - analysis.durationMs) <= 1.0) { "$key PCM duration differs from analysis" }
-        val production = modelDirectory?.let { ProductionAnalysisLoader.analyze(pcm, analysis.trackId, it) }
+        val production = modelDirectory?.let {
+            ProductionAnalysisLoader.analyze(
+                pcm, analysis.trackId, it, options["scnet-model"]?.let(::File),
+                cacheDir = options["cache-dir"]?.let(::File) ?: VocalCurveCache.defaultDir(),
+                useCache = "no-cache" !in options,
+            )
+        }
         if (production != null) {
             require(production.exported.contentHash == analysis.contentHash && production.exported.durationMs == analysis.durationMs) {
                 "$key fresh production analysis has a different PCM identity"
             }
+            // Live-app parity: the production pipeline tolerates a coarse map. StructureAnalyzer
+            // reports coarse from its own PCM grid confidence (or section label confidence), and
+            // PhrasePlanner narrows its template set for coarse input rather than refusing the
+            // pair. Refusing coarse here made the host CLI stricter than the app it previews.
+            // `partial` is different: it means incomplete track coverage, so it stays refused.
             require(production.analysis.isUsable && production.analysis.quality == com.music.bitchord.playback.smart.TrackAnalysis.QUALITY_FULL &&
-                production.songMap != null && !production.songMap.partial && !production.songMap.coarse) {
+                production.songMap != null && !production.songMap.partial) {
                 "$key production evidence is incomplete; fresh geometry requires a complete analysis/map, otherwise use playback-frozen replay"
             }
         }
@@ -189,7 +273,7 @@ object AuditionPlanDriver {
             outSongMap = outProduction.songMap, inSongMap = inProduction.songMap,
             sungOut = null, sungIn = null, djLevel = level, sampleRate = 48_000,
             positionSec = (options["position-ms"] ?: "0").toLong() / 1000.0,
-            albumOrder = false, stemsExpected = false, preferNoStemVariant = true, caps = ChoreoCaps.ALL,
+            albumOrder = false, stemsExpected = "require-stems" in options, preferNoStemVariant = "require-stems" !in options, caps = ChoreoCaps.ALL,
         )
         val concrete = checkNotNull(PlaybackPlanConcretizer.buildConcreteFromPlanV1(
             frozen, input, outProduction.analysis.duration, inProduction.analysis.duration, configuration, history,

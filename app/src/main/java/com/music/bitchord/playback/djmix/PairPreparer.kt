@@ -55,6 +55,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharedFlow
@@ -158,6 +159,14 @@ data class PrepRequest(
     val excludedRecipeIds: Set<String> = emptySet(),
     /** Optional next+1 item captured with the pair on the player thread. */
     val lookaheadTrack: PrepTrack? = null,
+    /**
+     * True when `outTrack.id == inTrack.id` but the two sides are *different adjacent queue
+     * occurrences* of the same media (for example a queue holding `[A, A, B]`). A self-pair is
+     * then a legitimate transition: the outgoing occurrence's exit window and the incoming
+     * occurrence's entry window are different PCM regions of the same track, and analysis/stems
+     * are reused. When false, an equal-ID pair is the same occurrence and is refused.
+     */
+    val sameMediaDistinctOccurrence: Boolean = false,
 )
 
 data class PreparedPair(
@@ -429,7 +438,12 @@ class PairPreparer(
             override fun mixExecutor(): MixExecutor? = mixExecutor
             override fun onArtworkPrefetch(item: MediaItem) = this@PairPreparer.onArtworkPrefetch(item)
             override fun prepareRendererIfCurrent(gen: Long, useNoStemVariant: Boolean) {
-                if (!awaitThermalBudget(gen)) return
+                if (!awaitThermalBudget(gen)) {
+                    activeRequest?.let {
+                        abandonPreparation(gen, it, RefusalReason.THERMAL_THROTTLED, "renderer_thermal_throttled", allowPrepared = true)
+                    }
+                    return
+                }
                 _state.value?.takeIf { it.generation == gen }?.let { frozenPair ->
                     sessionManager.prepareRenderer(frozenPair, useNoStemVariant = useNoStemVariant)
                 }
@@ -484,8 +498,8 @@ class PairPreparer(
         val outId = request.outTrack.id
         val inId = request.inTrack.id
         if (outId.isBlank() || inId.isBlank()) return
-        if (outId == inId) {
-            // A same-track pair is not a mixable pair. Leaving the previous
+        if (outId == inId && !request.sameMediaDistinctOccurrence) {
+            // A same-occurrence pair is not a mixable pair. Leaving the previous
             // PreparedPair in place keeps the UI stuck at its stale progress
             // ("Preparing mix · 25%") forever, because nothing will ever
             // advance it. Release the pair so the machine can fall back.
@@ -568,6 +582,8 @@ class PairPreparer(
             executor.execute {
                 executePipeline(gen, request, initialTimings, reuseFrom = previous)
             }
+        }.onFailure {
+            abandonPreparation(gen, request, RefusalReason.WAITING_ON_ANALYSIS, "prep_executor_unavailable", FailureKind.ANALYSIS_ERROR)
         }
     }
 
@@ -639,9 +655,15 @@ class PairPreparer(
         val targetGen = current.generation
         runCatching {
             executor.execute {
-                requestLookaheadIfReady(targetGen, req)
-                if (_state.value?.state !in ACTIVE_EXECUTION_STATES) refineOnAnalysisUpdate(targetGen, req)
+                runCatching {
+                    requestLookaheadIfReady(targetGen, req)
+                    if (_state.value?.state !in ACTIVE_EXECUTION_STATES) refineOnAnalysisUpdate(targetGen, req)
+                }.onFailure {
+                    abandonPreparation(targetGen, req, RefusalReason.WAITING_ON_ANALYSIS, "prep_refinement_threw", FailureKind.ANALYSIS_ERROR)
+                }
             }
+        }.onFailure {
+            abandonPreparation(targetGen, req, RefusalReason.WAITING_ON_ANALYSIS, "prep_executor_unavailable", FailureKind.ANALYSIS_ERROR)
         }
     }
 
@@ -921,11 +943,17 @@ class PairPreparer(
         reuseFrom: PreparedPair? = null,
     ) {
         runCatching {
-            if (!awaitThermalBudget(gen)) return
+            if (!awaitThermalBudget(gen)) {
+                abandonPreparation(gen, request, RefusalReason.THERMAL_THROTTLED, "prep_thermal_throttled")
+                return
+            }
 
             // HEAD_TAIL is sufficient immediately; FULL only refines through analysis updates.
             requestAnalysis(request.outTrack)
-            if (!awaitThermalBudget(gen)) return
+            if (!awaitThermalBudget(gen)) {
+                abandonPreparation(gen, request, RefusalReason.THERMAL_THROTTLED, "prep_thermal_throttled")
+                return
+            }
             requestAnalysis(request.inTrack)
 
             val rawOut = analysisFor(request.outTrack.id)
@@ -946,21 +974,14 @@ class PairPreparer(
                             outAnalysis = rawOut,
                             inAnalysis = rawIn,
                             analysisSignature = sig,
+                            lastRefusalReason = RefusalReason.WAITING_ON_ANALYSIS,
                             timings = cur.timings.copy(
                                 analysisMs = analysisMs,
                                 fallbackReason = "analysis-unavailable",
                             ),
                         )
                     }
-                    mixExecutor?.dispatch(
-                        MixEvent.AnalysisReady(
-                            trackId = if (outTermFail) request.outTrack.id else request.inTrack.id,
-                            level = AnalysisLevel.NONE,
-                            generation = gen,
-                            usable = false,
-                            refusalReason = RefusalReason.WAITING_ON_ANALYSIS,
-                        ),
-                    )
+                    abandonPreparation(gen, request, RefusalReason.WAITING_ON_ANALYSIS, "analysis-unavailable", FailureKind.ANALYSIS_ERROR)
                 } else {
                     publishIfCurrent(gen) { cur ->
                         cur.copy(
@@ -968,6 +989,16 @@ class PairPreparer(
                             inAnalysis = rawIn,
                             analysisSignature = sig,
                             timings = cur.timings.copy(analysisMs = analysisMs),
+                        )
+                    }
+                    // Reactive analysis may finish later, but a missing update must not strand
+                    // either a machine-owned or standalone preparation at its last progress value.
+                    scope.launch(Dispatchers.Default) {
+                        delay(analysisWaitTimeoutMs.coerceAtLeast(1L))
+                        abandonPreparation(
+                            gen, request, RefusalReason.WAITING_ON_ANALYSIS,
+                            "analysis_wait_timeout", FailureKind.ANALYSIS_ERROR,
+                            onlyWhileAnalyzing = true,
                         )
                     }
                 }
@@ -992,17 +1023,38 @@ class PairPreparer(
             publishIfCurrent(gen) { cur ->
                 cur.copy(
                     state = PrepState.IDLE,
+                    lastRefusalReason = RefusalReason.WAITING_ON_ANALYSIS,
                     timings = cur.timings.copy(fallbackReason = "prep_pipeline_threw"),
                 )
             }
-            mixExecutor?.dispatch(
-                MixEvent.PrepAbandoned(
-                    generation = gen,
-                    reason = RefusalReason.WAITING_ON_ANALYSIS,
-                    detail = "prep_pipeline_threw:${error.message ?: error::class.java.simpleName}",
-                    kind = FailureKind.ANALYSIS_ERROR,
-                ),
+            abandonPreparation(
+                gen, request, RefusalReason.WAITING_ON_ANALYSIS,
+                "prep_pipeline_threw:${error.message ?: error::class.java.simpleName}", FailureKind.ANALYSIS_ERROR,
             )
+        }
+    }
+
+    private fun abandonPreparation(
+        gen: Long,
+        request: PrepRequest,
+        reason: RefusalReason,
+        detail: String,
+        kind: FailureKind = FailureKind.ANALYSIS_ERROR,
+        onlyWhileAnalyzing: Boolean = false,
+        allowPrepared: Boolean = false,
+    ) {
+        var abandoned = false
+        publishIfCurrent(gen) { cur ->
+            abandoned = cur.state !in ACTIVE_EXECUTION_STATES && cur.state != PrepState.DONE &&
+                (allowPrepared || cur.state != PrepState.PREPARED) && (!onlyWhileAnalyzing || cur.state == PrepState.ANALYZING)
+            if (!abandoned) cur else cur.copy(
+                state = PrepState.IDLE,
+                lastRefusalReason = reason,
+                timings = cur.timings.copy(fallbackReason = detail),
+            )
+        }
+        if (abandoned && request.machineGeneration != null) {
+            mixExecutor?.dispatch(MixEvent.PrepAbandoned(request.machineGeneration, reason, detail, kind))
         }
     }
 
@@ -1018,9 +1070,12 @@ class PairPreparer(
     }
 
     private fun refineOnAnalysisUpdate(targetGen: Long, request: PrepRequest) {
-        if (!awaitThermalBudget(targetGen)) return
+        if (!awaitThermalBudget(targetGen)) {
+            abandonPreparation(targetGen, request, RefusalReason.THERMAL_THROTTLED, "prep_thermal_throttled")
+            return
+        }
         val cur = _state.value ?: return
-        if (cur.generation != targetGen || cur.state in ACTIVE_EXECUTION_STATES) return
+        if (cur.generation != targetGen || cur.state == PrepState.IDLE || cur.state in ACTIVE_EXECUTION_STATES) return
         if (cur.outId != request.outTrack.id || cur.inId != request.inTrack.id) return
 
         val rawOut = analysisFor(request.outTrack.id)
@@ -1048,20 +1103,11 @@ class PairPreparer(
                             outAnalysis = rawOut,
                             inAnalysis = rawIn,
                             analysisSignature = analysisSignature(rawOut, rawIn),
+                            lastRefusalReason = RefusalReason.WAITING_ON_ANALYSIS,
                             timings = s.timings.copy(fallbackReason = "analysis-unavailable"),
                         )
                     }
-                    // `usable = false` plus a refusal reason is the reducer's terminal analysis
-                    // outcome for this generation; no second, duplicate prep event is needed.
-                    mixExecutor?.dispatch(
-                        MixEvent.AnalysisReady(
-                            trackId = if (outTermFail) request.outTrack.id else request.inTrack.id,
-                            level = AnalysisLevel.NONE,
-                            generation = targetGen,
-                            usable = false,
-                            refusalReason = RefusalReason.WAITING_ON_ANALYSIS,
-                        ),
-                    )
+                    abandonPreparation(targetGen, request, RefusalReason.WAITING_ON_ANALYSIS, "analysis-unavailable", FailureKind.ANALYSIS_ERROR)
                 }
             }
             return
@@ -1153,11 +1199,10 @@ class PairPreparer(
         )
     }
 
-    /** Wait only before new background work; thermal pressure never invalidates/closes a session. */
-    private fun awaitThermalBudget(gen: Long): Boolean = PrepThermalGate.awaitReadyBlocking(
-        status = thermalStatus,
-        isAborted = { released || generation.get() != gen },
-    )
+    /** Refuse new work promptly; waiting for cooling has no finite prep deadline. */
+    private fun awaitThermalBudget(gen: Long): Boolean =
+        !released && generation.get() == gen && !Thread.currentThread().isInterrupted &&
+            !PrepThermalGate.shouldPause(thermalStatus())
 
     private fun resolveTransitionPlanV1(
         selected: SelectedPlan,

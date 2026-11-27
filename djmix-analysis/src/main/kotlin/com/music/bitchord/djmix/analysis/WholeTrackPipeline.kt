@@ -19,6 +19,7 @@ class WholeTrackPipeline(
     private val thermalPolicy: ThermalPolicy = NoOpThermalPolicy,
     private val logSink: LogSink? = null,
     private val nowMs: () -> Long = { System.currentTimeMillis() },
+    private val stemVocal: (() -> VocalExecutionResult?)? = null,
 ) {
     data class WholeTrack(
         val analysis: TrackAnalysis?, val decodedShort: Boolean = false, val aborted: Boolean = false,
@@ -34,7 +35,6 @@ class WholeTrackPipeline(
         }
         if (!thermalPolicy.isCool()) return WholeTrack(null, aborted = true)
         val beat = checkNotNull(beatBackend) { "Nirovi backend is required for real audition" }
-        val vocal = checkNotNull(vocalBackend) { "Syvenu backend is required for real audition" }
         check(TrackFeatures.available && MelSpectrogram.available) { "Production native analyzer is unavailable; build the host JNI library" }
         val started = nowMs()
         val decoded = Pcm(pcm, sampleRate)
@@ -45,8 +45,9 @@ class WholeTrackPipeline(
         val headEnd = minOf(duration, 2 * span - AudioMath.WINDOW_OVERLAP_SECONDS)
         val tailStart = maxOf(0.0, duration - (3 * span - 2 * AudioMath.WINDOW_OVERLAP_SECONDS))
         var fullGrid: BeatTracker.Grid? = null
-        var presence: FloatArray? = null
-        var execution = AnalysisExecutionEvidence(coverage = "head-tail")
+        val measured = stemVocal?.invoke()
+        var presence = measured?.presence
+        var execution = AnalysisExecutionEvidence(coverage = "head-tail", vocal = measured?.execution)
         val vocalWindows: List<CurveWindow>
         val levelWindows: List<CurveWindow>
         val allBeats: SeamedBeats
@@ -59,24 +60,26 @@ class WholeTrackPipeline(
             val rawBeatTimes = rawGrid.beats.toList()
             fullGrid = rawGrid
                 .let { AudioMath.snapGrid(it, AudioMath.fluxOnsets(decoded, 0.0)) }
-            val vocalResult = vocal.trackWithExecution(spec)
-            presence = checkNotNull(vocalResult.presence) { "Syvenu returned no presence curve" }
-            require(presence.size == spec.frames && presence.all { it.isFinite() && it in 0f..1f }) { "Invalid Syvenu curve" }
+            val vocalResult = measured ?: checkNotNull(vocalBackend) { "No stem vocal curve or Syvenu fallback backend" }.trackWithExecution(spec)
+            presence = checkNotNull(vocalResult.presence) { "Vocal backend returned no curve" }
+            val vocalFrameCount = if (measured == null) spec.frames else
+                StemSeparatorJvm.vocalFrameCount(pcm.size, sampleRate.toInt())
+            require(presence.size == vocalFrameCount && presence.all { it.isFinite() && it in 0f..1f }) { "Invalid vocal curve" }
             execution = AnalysisExecutionEvidence(
                 coverage = if (beatResult.execution?.let { it.inputFrames == spec.frames && it.coveredFrames == spec.frames } == true &&
-                    vocalResult.execution?.let { it.inputFrames == spec.frames && it.coveredFrames == spec.frames } == true) "whole-file" else "incomplete",
+                    vocalResult.execution?.let { it.inputFrames == vocalFrameCount && it.coveredFrames == vocalFrameCount } == true) "whole-file" else "incomplete",
                 beat = beatResult.execution, vocal = vocalResult.execution, beatTimesSec = rawBeatTimes,
             )
             allBeats = SeamedBeats(fullGrid.beats, fullGrid.downbeats, fullGrid.beatConfidence)
             vocalWindows = listOf(VocalPresence.toCurveWindow(presence))
             levelWindows = listOfNotNull(AudioMath.levelCurve(decoded, 0.0))
         } else {
-            // Playback's >8 min policy measures head and tail, without pretending the middle was observed.
+            // Keep the >8 min Nirovi/Syvenu head-tail policy. SCNet is already bounded in windows.
             val regions = AudioMath.modelWindows(headEnd, tailStart, duration, span).map { (from, to) ->
-                checkNotNull(analyzeMonoWindow(pcm, sampleRate, from, to)) { "Head/tail window analysis failed" }
+                checkNotNull(analyzeMonoWindow(pcm, sampleRate, from, to, includeVocal = measured == null)) { "Head/tail window analysis failed" }
             }
             allBeats = AudioMath.seamBeats(regions)
-            vocalWindows = regions.mapNotNull { it.vocalWindow }
+            vocalWindows = presence?.let { listOf(VocalPresence.toCurveWindow(it)) } ?: regions.mapNotNull { it.vocalWindow }
             levelWindows = regions.mapNotNull { it.levelWindow }
         }
         val head = AudioMath.beatSide(allBeats, 0.0, headEnd)
@@ -98,22 +101,26 @@ class WholeTrackPipeline(
             vocalActivityMask = mask, vocalProbability = features.vocalProbability,
             headBeats = head, tailBeats = tail, vocalWindows = vocalWindows, levelWindows = levelWindows,
             vocalPresence50fps = presence?.toList().orEmpty(),
+            wholeTrackBeats = fullGrid?.beats.orEmpty(),
         )
         val cap = (TrackFeatures.sampleRate * AnalysisConfig.MAX_WHOLE_MODEL_SECONDS).toInt()
         val structurePcm = if (featurePcm.size > cap) featurePcm.copyOf(cap) else featurePcm
-        val syvenuMask = presence?.let { VocalPresence.toProportionalMask(it, structurePcm.size / TrackFeatures.sampleRate).takeIf { it.isNotEmpty() } }
+        val measuredVocalMask = presence?.let { VocalPresence.toProportionalMask(it, structurePcm.size / TrackFeatures.sampleRate).takeIf { it.isNotEmpty() } }
         // Export refuses a failed structure pass. Playback may degrade; evidence exports must say it failed.
         val map = StructureAnalyzer.fromPcm(
             trackKey = trackId, pcm = structurePcm, sampleRate = TrackFeatures.sampleRate.toInt(), bpm = leading.bpm.coerceAtLeast(1.0),
-            mask = syvenuMask, partial = featurePcm.size > cap, startedMs = nowMs(), now = nowMs,
+            mask = measuredVocalMask, partial = featurePcm.size > cap, startedMs = nowMs(), now = nowMs,
             fullTrackDurationSec = duration, downbeatsHint = downs.toDoubleArray().takeIf { it.isNotEmpty() },
-            v2Vocal = syvenuMask ?: features.vocalActivityMask.map { heuristicVocalOnModelScale(it).toFloat() }.toFloatArray(),
+            v2Vocal = measuredVocalMask ?: features.vocalActivityMask.map { heuristicVocalOnModelScale(it).toFloat() }.toFloatArray(),
         )
-        logSink?.info("analysis.ms=${nowMs() - started} model=nirovi vocals=syvenu track=$trackId")
+        val vocalSource = measured?.execution?.modelTag ?: "syvenu-fallback"
+        logSink?.info("analysis.ms=${nowMs() - started} model=nirovi vocals=$vocalSource vocalFrames=${presence?.size ?: 0} track=$trackId")
         return WholeTrack(analysis, songMap = SongMapEnrichment.enrich(map, analysis), execution = execution)
     }
 
-    internal fun analyzeMonoWindow(pcm: FloatArray, sampleRate: Double, startSeconds: Double, endSeconds: Double): AnalysisRegion? {
+    internal fun analyzeMonoWindow(
+        pcm: FloatArray, sampleRate: Double, startSeconds: Double, endSeconds: Double, includeVocal: Boolean = true,
+    ): AnalysisRegion? {
         if (!startSeconds.isFinite() || !endSeconds.isFinite() || endSeconds <= startSeconds || sampleRate <= 0) return null
         val from = (startSeconds * sampleRate).toInt().coerceIn(0, pcm.size)
         val to = (endSeconds * sampleRate).toInt().coerceIn(from, pcm.size)
@@ -122,8 +129,8 @@ class WholeTrackPipeline(
         val inputs = AudioMath.monoWindowInputs(Pcm(pcm.copyOfRange(from, to), sampleRate), startSeconds, seconds, false, true)
         val spec = inputs.forModel?.let { MelSpectrogram.compute(it) } ?: return null
         val grid = beatBackend?.track(spec, startSeconds) ?: return null
-        val presence = vocalBackend?.track(spec) ?: return null
+        val presence = if (includeVocal) vocalBackend?.track(spec) ?: return null else null
         return AnalysisRegion(AudioMath.snapGrid(grid, inputs.onsets), seconds, start = startSeconds,
-            vocalWindow = VocalPresence.toCurveWindow(presence, startTime = startSeconds), levelWindow = inputs.levelWindow)
+            vocalWindow = presence?.let { VocalPresence.toCurveWindow(it, startTime = startSeconds) }, levelWindow = inputs.levelWindow)
     }
 }

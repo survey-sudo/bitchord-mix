@@ -80,11 +80,11 @@ class TransitionPlannerCoreTest {
         assertEquals("C3", exitOk.recipeId)
         assertTrue(exitOk.placementReasons.isNotEmpty())
 
-        // Mid-vocal entry has no exception: hard-refused at SUBTLE and CLUB.
+        // Mid-vocal entry has no dry/no-stem exception: hard-refused at SUBTLE and CLUB.
         val outClean = makeTrack("out-c")
         val inVocal = makeTrack("in-v", vocalFrames = loudVocal)
-        assertEquals(RefusalReason.ENTRY_MID_VOCAL, requireRefused(PairPlanner.plan(PlannerRequest(2L, outClean, inVocal, djLevel = DjLevel.SUBTLE, positionMs = 0L))))
-        assertEquals(RefusalReason.ENTRY_MID_VOCAL, requireRefused(PairPlanner.plan(PlannerRequest(3L, outClean, inVocal, djLevel = DjLevel.CLUB, positionMs = 0L))))
+        assertEquals(RefusalReason.ENTRY_MID_VOCAL, requireRefused(PairPlanner.plan(PlannerRequest(2L, outClean, inVocal, djLevel = DjLevel.SUBTLE, positionMs = 0L, preferNoStemVariant = true))))
+        assertEquals(RefusalReason.ENTRY_MID_VOCAL, requireRefused(PairPlanner.plan(PlannerRequest(3L, outClean, inVocal, djLevel = DjLevel.CLUB, positionMs = 0L, preferNoStemVariant = true))))
     }
 
     @Test

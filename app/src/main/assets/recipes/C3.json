@@ -9,7 +9,7 @@
   "requirements": {
     "maxTempoGap": 0.06,
     "requiresBeatMatch": true,
-    "requiresHarmony": true,
+    "requiresHarmony": false,
     "genreAffinity": {
       "POP": 0.26,
       "DANCE": 0.16,
@@ -25,18 +25,34 @@
       },
       {
         "deck": "OUT",
+        "stem": "DRUMS"
+      },
+      {
+        "deck": "OUT",
+        "stem": "BASS"
+      },
+      {
+        "deck": "OUT",
+        "stem": "OTHER"
+      },
+      {
+        "deck": "IN",
+        "stem": "VOCALS"
+      },
+      {
+        "deck": "IN",
         "stem": "BASS"
       }
     ],
-    "minStemCount": 2,
+    "minStemCount": 6,
     "minGridConfidence": 0.5,
     "minOverlapBars": 4.0,
     "requiredCapabilities": [],
     "requiresTempoOrGenreJump": false
   },
   "lengthOptionsBars": [
-    16,
-    8
+    8,
+    16
   ],
   "placementPrefs": {
     "swapRule": "MID_PHRASE",
@@ -64,8 +80,8 @@
         },
         {
           "time": {
-            "anchor": "A_PLUS_CAPPED_S",
-            "param": 1.0
+            "anchor": "PRE_FRAC",
+            "param": 0.5
           },
           "value": 1.0
         }
@@ -73,20 +89,41 @@
     },
     {
       "type": "lane_curve",
+      "deck": "IN",
+      "kind": "LOW_PASS_HZ",
+      "shape": "EXPONENTIAL",
+      "points": [
+        {
+          "time": {
+            "anchor": "IN_AUDIBLE"
+          },
+          "value": 900.0
+        },
+        {
+          "time": {
+            "anchor": "SWAP"
+          },
+          "value": 20000.0
+        }
+      ],
+      "holdNeutralAtStart": false
+    },
+    {
+      "type": "lane_curve",
       "deck": "OUT",
-      "kind": "GAIN",
+      "kind": "STEM_DRUMS",
       "shape": "EQUAL_POWER_FALL",
       "points": [
         {
           "time": {
-            "anchor": "POST_FRAC",
-            "param": 0.5
+            "anchor": "IN_AUDIBLE"
           },
           "value": 1.0
         },
         {
           "time": {
-            "anchor": "RELEASE"
+            "anchor": "PRE_FRAC",
+            "param": 0.5
           },
           "value": 0.0
         }
@@ -113,25 +150,14 @@
       ]
     },
     {
-      "type": "lane_curve",
-      "deck": "OUT",
-      "kind": "STEM_DRUMS",
-      "shape": "LINEAR",
-      "points": [
-        {
-          "time": {
-            "anchor": "IN_AUDIBLE"
-          },
-          "value": 1.0
-        },
-        {
-          "time": {
-            "anchor": "A_PLUS_CAPPED_S",
-            "param": 0.25
-          },
-          "value": 0.0
-        }
-      ]
+      "type": "swap_lows",
+      "at": {
+        "anchor": "SWAP"
+      },
+      "widthBeats": 0.5,
+      "inLowBeforeDb": -24.0,
+      "outLowAfterDb": -24.0,
+      "useBassStems": true
     },
     {
       "type": "lane_curve",
@@ -141,15 +167,21 @@
       "points": [
         {
           "time": {
-            "anchor": "POST_FRAC",
-            "param": 0.5
+            "anchor": "ZERO"
           },
           "value": 0.0
         },
         {
           "time": {
             "anchor": "RELEASE",
-            "offsetSec": -0.01
+            "offsetBeats": -0.5,
+            "minAt": "SWAP"
+          },
+          "value": 0.0
+        },
+        {
+          "time": {
+            "anchor": "RELEASE"
           },
           "value": 1.0
         }
@@ -157,14 +189,47 @@
       "holdNeutralAtStart": false
     },
     {
-      "type": "swap_lows",
-      "at": {
-        "anchor": "SWAP"
-      },
-      "widthBeats": 0.25,
-      "inLowBeforeDb": -24.0,
-      "outLowAfterDb": -24.0,
-      "useBassStems": true
+      "type": "lane_curve",
+      "deck": "OUT",
+      "kind": "HIGH_PASS_HZ",
+      "shape": "EXPONENTIAL",
+      "points": [
+        {
+          "time": {
+            "anchor": "POST_FRAC",
+            "param": 0.5
+          },
+          "value": 20.0
+        },
+        {
+          "time": {
+            "anchor": "RELEASE"
+          },
+          "value": 320.0
+        }
+      ]
+    },
+    {
+      "type": "lane_curve",
+      "deck": "OUT",
+      "kind": "GAIN",
+      "shape": "EQUAL_POWER_FALL",
+      "points": [
+        {
+          "time": {
+            "anchor": "RELEASE",
+            "offsetBeats": -1.0,
+            "minAt": "SWAP"
+          },
+          "value": 1.0
+        },
+        {
+          "time": {
+            "anchor": "RELEASE"
+          },
+          "value": 0.0
+        }
+      ]
     },
     {
       "type": "configure_fx",
@@ -172,30 +237,29 @@
       "fx": "ECHO",
       "params": {
         "delayBeats": 0.5,
-        "feedback": 0.58,
-        "wet": 0.52,
-        "wetHpfHz": 250.0,
-        "wetLpfHz": 6000.0,
+        "feedback": 0.54,
+        "wet": 0.48,
+        "wetHpfHz": 300.0,
+        "wetLpfHz": 5500.0,
         "pingPong": 1.0
       },
       "flag": true,
       "wetCurve": [
         {
           "time": {
-            "anchor": "POST_FRAC",
-            "param": 0.5,
-            "offsetBeats": -1.5,
-            "minAt": "ZERO"
+            "anchor": "RELEASE",
+            "offsetBeats": -2.0,
+            "minAt": "SWAP"
           },
           "value": 0.0
         },
         {
           "time": {
             "anchor": "RELEASE",
-            "offsetBeats": -0.3,
+            "offsetBeats": -0.25,
             "minAt": "SWAP"
           },
-          "value": 0.8,
+          "value": 0.78,
           "scaleByFxDepth": true
         },
         {
@@ -225,10 +289,52 @@
         },
         {
           "time": {
-            "anchor": "A_PLUS_CAPPED_S",
-            "param": 1.0
+            "anchor": "PRE_FRAC",
+            "param": 0.5
           },
           "value": 1.0
+        }
+      ]
+    },
+    {
+      "type": "lane_curve",
+      "deck": "IN",
+      "kind": "LOW_PASS_HZ",
+      "shape": "EXPONENTIAL",
+      "points": [
+        {
+          "time": {
+            "anchor": "IN_AUDIBLE"
+          },
+          "value": 900.0
+        },
+        {
+          "time": {
+            "anchor": "SWAP"
+          },
+          "value": 20000.0
+        }
+      ],
+      "holdNeutralAtStart": false
+    },
+    {
+      "type": "lane_curve",
+      "deck": "OUT",
+      "kind": "HIGH_PASS_HZ",
+      "shape": "EXPONENTIAL",
+      "points": [
+        {
+          "time": {
+            "anchor": "POST_FRAC",
+            "param": 0.5
+          },
+          "value": 20.0
+        },
+        {
+          "time": {
+            "anchor": "RELEASE"
+          },
+          "value": 320.0
         }
       ]
     },
@@ -240,8 +346,9 @@
       "points": [
         {
           "time": {
-            "anchor": "POST_FRAC",
-            "param": 0.5
+            "anchor": "RELEASE",
+            "offsetBeats": -1.0,
+            "minAt": "SWAP"
           },
           "value": 1.0
         },
@@ -254,22 +361,41 @@
       ]
     },
     {
-      "type": "lane_curve",
+      "type": "configure_fx",
       "deck": "OUT",
-      "kind": "HIGH_PASS_HZ",
-      "shape": "EXPONENTIAL",
-      "points": [
+      "fx": "ECHO",
+      "params": {
+        "delayBeats": 0.5,
+        "feedback": 0.54,
+        "wet": 0.48,
+        "wetHpfHz": 300.0,
+        "wetLpfHz": 5500.0,
+        "pingPong": 1.0
+      },
+      "flag": true,
+      "wetCurve": [
         {
           "time": {
-            "anchor": "IN_AUDIBLE"
+            "anchor": "RELEASE",
+            "offsetBeats": -2.0,
+            "minAt": "SWAP"
           },
-          "value": 20.0
+          "value": 0.0
         },
         {
           "time": {
-            "anchor": "SWAP"
+            "anchor": "RELEASE",
+            "offsetBeats": -0.25,
+            "minAt": "SWAP"
           },
-          "value": 380.0
+          "value": 0.78,
+          "scaleByFxDepth": true
+        },
+        {
+          "time": {
+            "anchor": "RELEASE"
+          },
+          "value": 0.0
         }
       ]
     },
@@ -290,28 +416,7 @@
           "time": {
             "anchor": "RELEASE"
           },
-          "value": -12.0
-        }
-      ]
-    },
-    {
-      "type": "lane_curve",
-      "deck": "OUT",
-      "kind": "HIGH_DB",
-      "shape": "LINEAR",
-      "points": [
-        {
-          "time": {
-            "anchor": "POST_FRAC",
-            "param": 0.5
-          },
-          "value": 0.0
-        },
-        {
-          "time": {
-            "anchor": "RELEASE"
-          },
-          "value": -9.0
+          "value": -10.0
         }
       ]
     },
@@ -349,50 +454,10 @@
       "at": {
         "anchor": "SWAP"
       },
-      "widthBeats": 0.25,
-      "inLowBeforeDb": -24.0,
-      "outLowAfterDb": -24.0,
+      "widthBeats": 0.5,
+      "inLowBeforeDb": -10.0,
+      "outLowAfterDb": -10.0,
       "useBassStems": false
-    },
-    {
-      "type": "configure_fx",
-      "deck": "OUT",
-      "fx": "ECHO",
-      "params": {
-        "delayBeats": 0.5,
-        "feedback": 0.58,
-        "wet": 0.52,
-        "wetHpfHz": 250.0,
-        "wetLpfHz": 6000.0,
-        "pingPong": 1.0
-      },
-      "flag": true,
-      "wetCurve": [
-        {
-          "time": {
-            "anchor": "POST_FRAC",
-            "param": 0.5,
-            "offsetBeats": -1.5,
-            "minAt": "ZERO"
-          },
-          "value": 0.0
-        },
-        {
-          "time": {
-            "anchor": "RELEASE",
-            "offsetBeats": -0.3,
-            "minAt": "SWAP"
-          },
-          "value": 0.8,
-          "scaleByFxDepth": true
-        },
-        {
-          "time": {
-            "anchor": "RELEASE"
-          },
-          "value": 0.0
-        }
-      ]
     }
   ],
   "energyDelta": 0.0,

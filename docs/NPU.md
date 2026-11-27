@@ -1,9 +1,27 @@
 # AE3 NPU
 
-How AE3 runs inference fast: the `ModelRegistry` + `InferenceBackend` layer, the Orchard Hexagon V73
-add-on, the dlopen bridge, self-test parity rules, and measured numbers. Spec: Part A §6, Part B4,
-ADR 0003. Source of truth on device: Settings → Automix → **NPU status row** and the analysis log line
-`ep=QNN` (or why not).
+> **STATUS — WITHDRAWN FROM `1.10-mix+2` (read before anything below):**
+> QNN/NPU acceleration is **not** in this build. The app is **CPU-only**:
+> ONNX Runtime 1.31.0 with CPU execution provider only; **zero measured
+> `ep=QNN` device runs**; no QNN SDK or libraries bundled; no signed
+> `liborchard_qnn.so` add-on shipped. `NpuRuntime.RUNTIME_AVAILABLE = false`
+> and `NpuSupport.QNN_ENABLED = false`, so the `"Use the NPU"` Settings row
+> is hidden, `automixNpuEnabled` is forced to `false`, and Developer Settings
+> shows `Inference backend: CPU (QNN NPU add-on not bundled)`.
+>
+> Everything below this banner is **future/aspirational design material**:
+> it describes how a future signed QNN add-on *would* run inference fast
+> (the `ModelRegistry` + `InferenceBackend` layer, the Orchard Hexagon V73
+> add-on, the dlopen bridge, self-test parity rules, and measured numbers)
+> once a signed add-on is built and proven on device. Spec: Part A §6,
+> Part B4, ADR 0003. Do not read it as a current capability.
+
+> **How AE3 would run inference fast (future design, not current behavior):**
+> the `ModelRegistry` + `InferenceBackend` layer, the Orchard Hexagon V73
+> add-on, the dlopen bridge, self-test parity rules, and measured numbers.
+> Spec: Part A §6, Part B4, ADR 0003. When a signed add-on ships, the source
+> of truth on device will be Settings → Automix → **NPU status row** and the
+> analysis log line `ep=QNN` (or why not).
 
 ## `ModelRegistry` and `models.json`
 
@@ -75,8 +93,8 @@ and so on. CPU fallback on any failure, always.
   `.github/workflows/npu-addon.yml` builds it per arch (arm64; v69/v75/v79 when a device needs it) and
   publishes to the `npu-v73-N` release with an `npu-addons.json` manifest. The app prefers ours and
   accepts Orchard's if ours isn't installed.
-- First enable: a one-time **"Preparing NPU…"** notice; then the Settings row reads
-  **"NPU: Ready (Hexagon V73)"** and the analysis log shows `ep=QNN`.
+- First enable (future, once a signed add-on ships): a one-time **"Preparing NPU…"** notice; then the Settings row would read
+  **"NPU: Ready (Hexagon V73)"** and the analysis log would show `ep=QNN`.
 
 ## Self-test parity rules
 

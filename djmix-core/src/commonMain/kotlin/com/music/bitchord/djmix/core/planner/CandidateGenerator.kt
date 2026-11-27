@@ -42,6 +42,23 @@ private data class CueAnchor(
  */
 internal object CandidateGenerator {
 
+    /** Maximum number of exit anchors generated per recipe (unchanged budget). */
+    private const val ANCHOR_LIMIT = 24
+
+    /** Slots reserved inside [ANCHOR_LIMIT] for anchors at/after finished material. */
+    private const val ANCHOR_LATE_RESERVE = 8
+
+    /**
+     * The same finished-material boundary used by [PlacementEvaluator] to reserve late anchors.
+     */
+    private fun finishedMaterialAnchor(
+        outTrack: TrackAnalysisV3,
+        outBarMs: Long,
+        phraseMs: Long,
+    ): Long {
+        return PlacementEvaluator.finishedMaterialFromMs(outTrack, outBarMs, phraseMs)
+    }
+
     /**
      * Collects valid phrase-boundary downbeats on [track] at or after [earliestMs] and before
      * [safeEndMs]. Falls back to synthetic `phraseBars`-strided downbeats when explicit phrase
@@ -123,7 +140,6 @@ internal object CandidateGenerator {
         if (earliestExitMs >= outSafeEnd) return emptyList()
 
         val exitAnchors = collectExitAnchors(outTrack, earliestExitMs, outSafeEnd, outBarMs, recipe)
-        if (exitAnchors.isEmpty()) return emptyList()
 
         val entryAnchors = collectEntryAnchors(
             inTrack = inTrack,
@@ -137,29 +153,67 @@ internal object CandidateGenerator {
         val geometries = selectGeometries(request, recipe, tempoDeltaPct)
         val candidates = ArrayList<TransitionCandidate>(exitAnchors.size * entryAnchors.size * 2)
 
-        for (exit in exitAnchors) {
-            for (entry in entryAnchors) {
-                val barOptions = overlapBarOptions(recipe, entry.preRollBars, outSafeEnd - exit.timeMs, outBarMs)
-                for (bars in barOptions) {
-                    val overlapMs = bars * outBarMs
-                    val swapMs = computeSwapMs(recipe, exit.timeMs, bars, overlapMs, outBarMs, entry.preRollBars)
-                    for (geometry in geometries) {
-                        if (geometry == TransitionGeometry.LOOP && !isLoopEligible(outTrack, exit.timeMs, recipe)) {
-                            continue
-                        }
-                        candidates += TransitionCandidate(
-                            exitMs = exit.timeMs,
-                            entryMs = entry.timeMs,
-                            swapMs = swapMs,
-                            overlapBars = bars,
-                            overlapDurationMs = overlapMs,
-                            barDurationMs = outBarMs,
-                            geometry = geometry,
-                            exitReasonTag = exit.tag,
-                            entryReasonTag = entry.tag,
-                            isDropAligned = entry.dropMs != null,
-                        )
+        for (entry in entryAnchors) {
+            val exitOptions = buildList {
+                for (exit in exitAnchors) {
+                    for (bars in overlapBarOptions(recipe, entry.preRollBars, outSafeEnd - exit.timeMs, outBarMs)) {
+                        add(exit to bars)
                     }
+                }
+                // Section ends are release targets, not overlap-start anchors. Keep the exact
+                // measured time rather than snapping the release back onto the downbeat grid.
+                val bars = overlapBarOptions(recipe, entry.preRollBars, outSafeEnd - earliestExitMs, outBarMs)
+                for (section in outTrack.structure.sections) {
+                    if (section.type == SectionType.SILENCE || section.endMs > outSafeEnd) continue
+                    for (barCount in bars) {
+                        val start = section.endMs - barCount * outBarMs
+                        if (start in earliestExitMs until outSafeEnd &&
+                            barCount * outBarMs <= outSafeEnd - start
+                        ) {
+                            add(CueAnchor(start, "Release at section end") to barCount)
+                        }
+                    }
+                }
+            }.distinctBy { it.first.timeMs to it.second }
+            for ((exit, bars) in exitOptions) {
+                val overlapMs = bars * outBarMs
+                val swapMs = computeSwapMs(recipe, exit.timeMs, bars, overlapMs, outBarMs, entry.preRollBars)
+                for (geometry in geometries) {
+                    if (geometry == TransitionGeometry.LOOP && !isLoopEligible(outTrack, exit.timeMs, recipe)) {
+                        continue
+                    }
+                    // A native-rate smooth swap (no beat-match, so no stretch is applied) must
+                    // put the SWAP itself on an incoming downbeat, not merely start the incoming
+                    // deck on one. When both decks run at their own tempo the grids diverge, so
+                    // starting the incoming track exactly on a downbeat guarantees the swap
+                    // drifts off it by (swap - exit) worth of drift. Re-deriving the entry as
+                    // `incomingDownbeat - (swapMs - exitMs)` makes the incoming downbeat coincide
+                    // with the outgoing one at the swap, which is the audible groove event. This
+                    // is gated to native-rate swaps only; beat-matched recipes already align by
+                    // construction and are left untouched.
+                    val alignedEntryMs = if (!recipe.requiresBeatMatch && recipe.swapsBass && !recipe.isCut) {
+                        alignEntryToSwapDownbeat(
+                            inTrack = inTrack,
+                            requestedEntryMs = entry.timeMs,
+                            swapOffsetMs = swapMs - exit.timeMs,
+                            inBarMs = inBarMs,
+                            inSafeEnd = inSafeEnd,
+                        ) ?: entry.timeMs
+                    } else {
+                        entry.timeMs
+                    }
+                    candidates += TransitionCandidate(
+                        exitMs = exit.timeMs,
+                        entryMs = alignedEntryMs,
+                        swapMs = swapMs,
+                        overlapBars = bars,
+                        overlapDurationMs = overlapMs,
+                        barDurationMs = outBarMs,
+                        geometry = geometry,
+                        exitReasonTag = exit.tag,
+                        entryReasonTag = entry.tag,
+                        isDropAligned = entry.dropMs != null,
+                    )
                 }
             }
         }
@@ -174,8 +228,25 @@ internal object CandidateGenerator {
         recipe: RecipeCatalogEntry,
     ): List<CueAnchor> {
         val phrases = phraseDownbeats(outTrack, earliestExitMs, outSafeEnd, outBarMs)
-        val anchors = if (phrases.isNotEmpty()) phrases else {
+        val gridAnchors = if (phrases.isNotEmpty()) phrases else {
             TrackSignalOps.downbeatList(outTrack, outBarMs).filter { it in earliestExitMs until outSafeEnd }
+        }
+        // Recipes that refuse a mid-vocal exit need somewhere quiet to cut. On a track that is
+        // sung almost wall-to-wall the phrase grid can contain NO quiet point at all, so the
+        // recipe dies even though a measured quiet downbeat exists just off the grid (e.g. a
+        // downbeat with max vocal 0.44 inside a fully-sung final third). Add those measured
+        // downbeats as real anchors; they are measured vocal data, not synthetic structure.
+        val anchors = if (recipe.avoidVocalExit) {
+            val outBeatMs = TrackSignalOps.beatDurationMs(outTrack)
+            val quietDownbeats = TrackSignalOps.downbeatList(outTrack, outBarMs)
+                .filter { it in earliestExitMs until outSafeEnd }
+                .filter { t ->
+                    val v = TrackSignalOps.maxVocalInWindow(outTrack, t - outBeatMs, t + outBeatMs)
+                    v != null && v <= TrackSignalOps.VOCAL_MID_LINE_THRESHOLD
+                }
+            (gridAnchors + quietDownbeats).distinct().sorted()
+        } else {
+            gridAnchors
         }
         val lastChorusOrDropEnd = outTrack.structure.sections
             .filter {
@@ -187,7 +258,22 @@ internal object CandidateGenerator {
         val phraseBars = TrackSignalOps.phraseBars(outTrack)
         val phraseMs = phraseBars * outBarMs
 
-        return anchors.take(24).map { t ->
+        // 1.10-mix+1: keep the earliest anchors for ordinary early edits, but reserve slots for
+        // LATE anchors too. Taking only the first N anchors made every exit after that point
+        // invisible, so a track whose viable exit sits in its final third (e.g. oxy, 35 anchors
+        // where only the first 24 were ever generated) could not be planned at all even though a
+        // perfectly good safe-late cue existed. The reserve is anchored on the same
+        // finished-material boundary the evaluator uses, not a new timer.
+        val finishedFrom = finishedMaterialAnchor(outTrack, outBarMs, phraseMs)
+        val ordered = anchors.sorted()
+        val earlySlots = (ANCHOR_LIMIT - ANCHOR_LATE_RESERVE).coerceAtLeast(1)
+        val early = ordered.take(earlySlots)
+        val late = ordered.filter { it >= finishedFrom }
+        val selected = if (late.isEmpty()) ordered.take(ANCHOR_LIMIT) else {
+            (early + late.take(ANCHOR_LATE_RESERVE)).distinct().sorted()
+        }
+
+        return selected.map { t ->
             val sec = TrackSignalOps.sectionAt(outTrack, t)
             val inOutroAfterChorus = outro != null && t >= outro.startMs && t < outro.endMs && t >= lastChorusOrDropEnd
             val atDrop = recipe.requiresOutDrop && outTrack.structure.drops.any { abs(it.timeMs - t) <= outBarMs }
@@ -273,6 +359,35 @@ internal object CandidateGenerator {
         return anchors.distinctBy { it.timeMs to it.dropMs }
     }
 
+    /**
+     * Re-derives the incoming entry so that an incoming downbeat lands exactly on the swap for a
+     * native-rate (unstretched) swap. [requestedEntryMs] is an incoming downbeat; the swap happens
+     * `swapOffsetMs` after the exit, so the incoming source position at the swap is
+     * `entryMs + swapOffsetMs`. Shifting the entry back by the distance from that position to the
+     * nearest incoming downbeat puts a real incoming downbeat on the swap instead of merely
+     * starting the incoming deck on one.
+     *
+     * Returns null when the corrected entry would fall before the track's audible start or after
+     * [inSafeEnd]; the caller then keeps the unmodified anchor.
+     */
+    private fun alignEntryToSwapDownbeat(
+        inTrack: TrackAnalysisV3,
+        requestedEntryMs: Long,
+        swapOffsetMs: Long,
+        inBarMs: Long,
+        inSafeEnd: Long,
+    ): Long? {
+        val inPosAtSwap = requestedEntryMs + swapOffsetMs
+        val downs = TrackSignalOps.downbeatList(inTrack, inBarMs)
+        if (downs.isEmpty()) return null
+        val nearest = downs.minByOrNull { abs(it - inPosAtSwap) } ?: return null
+        // Only correct within half a bar; a larger correction would mean the anchor was wrong.
+        if (abs(nearest - inPosAtSwap) > inBarMs / 2L) return null
+        val corrected = nearest - swapOffsetMs
+        if (corrected < inTrack.silentIntroEndMs || corrected >= inSafeEnd) return null
+        return corrected
+    }
+
     private fun selectGeometries(
         request: PlannerRequest,
         recipe: RecipeCatalogEntry,
@@ -285,15 +400,23 @@ internal object CandidateGenerator {
         val tempoFitsRecipe = tempoDeltaPct <= recipe.maxTempoDeltaPct
         val canBeatMatch = recipe.requiresBeatMatch && healthyGrid && tempoFitsLevel && tempoFitsRecipe
 
-        if (recipe.requiresOutLoop) {
+        val needsLoop = recipe.requiresOutLoop || RecipeFxType.LOOP in recipe.fxTags ||
+            RecipeFxType.ROLL in recipe.fxTags || RecipeFxType.LOOP_ROLL in recipe.fxTags
+        if (needsLoop) {
             return if (canBeatMatch) listOf(TransitionGeometry.LOOP) else emptyList()
+        }
+        // These authored blends do not require a loop or phrase-script
+        // geometry. Freeze their exact cues as straight from the outset; the
+        // shared straight concretizer still enforces beat-match rate and clock
+        // admission. Do not reinterpret an already-frozen bridge.
+        if (canBeatMatch && ((request.preferNoStemVariant && recipe.id in setOf("S1", "S6")) ||
+                (!request.preferNoStemVariant && (recipe.verifiedS1VocalStemBlend || recipe.id in setOf("C1", "C3", "C4", "F3", "F4"))))
+        ) {
+            return listOf(TransitionGeometry.STRAIGHT)
         }
         return if (canBeatMatch) {
             if (recipe.isCut) {
-                buildList {
-                    add(TransitionGeometry.STRAIGHT)
-                    if (RecipeFxType.LOOP in recipe.fxTags) add(TransitionGeometry.LOOP)
-                }
+                listOf(TransitionGeometry.STRAIGHT)
             } else {
                 listOf(TransitionGeometry.BRIDGE, TransitionGeometry.LOOP)
             }
@@ -311,7 +434,7 @@ internal object CandidateGenerator {
             (recipe.requiresOutLoop || sec?.type == SectionType.OUTRO || sec?.type == SectionType.INSTRUMENTAL)
     }
 
-    private fun overlapBarOptions(
+    internal fun overlapBarOptions(
         recipe: RecipeCatalogEntry,
         dropPreRollBars: Int?,
         remainingOutMs: Long,
@@ -326,9 +449,18 @@ internal object CandidateGenerator {
                 if (recipe.defaultOverlapBars > 8) add(8)
                 if (recipe.minOverlapBars <= 4 && recipe.defaultOverlapBars > 4) add(4)
                 add(min(recipe.defaultOverlapBars, maxFittingBars))
+                // A recipe that declares a shorter minimum than its default must be allowed to
+                // actually use it. Without this the generator only ever proposed the default
+                // overlap, so a cut recipe (min 1 bar) could never express its real shape: on two
+                // fully-sung tracks with no stems the only honest handoff is a short echo-out cut
+                // rather than a long crossfade that leaves both lead vocals running together.
+                // The existing vocal-overlap scoring already prefers the shorter option; this only
+                // makes it reachable. No new threshold is introduced — it is the recipe's own
+                // declared minimum.
+                add(recipe.minOverlapBars)
             }
         }
-        return raw.distinct().filter { it >= 1 }
+        return raw.distinct().filter { it >= 1 && it.toLong() <= remainingOutMs / outBarMs }
     }
 
     private fun computeSwapMs(

@@ -518,6 +518,50 @@ class MixPrepLifecycleTest {
     }
 
     @Test
+    fun adjacentDistinctOccurrenceOfOneMediaReachesReadyAndRefusalTerminalizes() {
+        // Queue [A, A, B]: occurrence 1 -> occurrence 2 is a legitimate self-pair. The machine
+        // keys the pair by media id, so both sides carry the same id; it must still promote to
+        // READY on a real plan, and must terminate (never spin) if the planner refuses.
+        val selfPair = PairKey(outTrackId = "A", inTrackId = "A")
+        val gen = 1L
+        var state: MixState = MixState.Preparing(
+            pair = selfPair,
+            generation = gen,
+            djLevel = DjLevel.CLUB,
+            lastPositionMs = 10_000L,
+            isPlaying = true,
+        )
+        val plan = TransitionPlanV1(
+            planId = "plan-self", generation = gen, outTrackId = "A", inTrackId = "A",
+            djLevel = DjLevel.CLUB, geometry = TransitionGeometry.BRIDGE,
+            frozenExitMs = 180_000L, frozenEntryMs = 164_000L, swapDownbeatMs = 180_000L,
+            overlapDurationMs = 16_000L, barDurationMs = 2_000L, recipeId = "C1", recipeName = "Lane One",
+        )
+        state = MixMachine.reduce(state, MixEvent.AnalysisReady("A", AnalysisLevel.FULL, gen), config).first
+        state = MixMachine.reduce(state, MixEvent.PlanFrozen(plan, gen), config).first
+        state = MixMachine.reduce(state, MixEvent.RegionsReady(plan.planId, gen), config).first
+        val (ready, _) = MixMachine.reduce(state, MixEvent.RendererPrepared(plan.planId, gen, true), config)
+        assertEquals(MixStateKind.READY, ready.stateKind, "a distinct-occurrence self-pair must reach READY: $ready")
+
+        // A refused self-pair is terminal and the same pair is not re-admitted by the next tick.
+        val preparing = MixState.Preparing(selfPair, gen, DjLevel.CLUB, lastPositionMs = 10_000L, isPlaying = true)
+        val (failed, effects) = MixMachine.reduce(
+            preparing,
+            MixEvent.PrepAbandoned(gen, RefusalReason.CHOREOGRAPHY_UNAVAILABLE, "no-plan"),
+            config,
+        )
+        assertIs<MixState.Failed>(failed)
+        val (afterTick, tickEffects) = MixMachine.reduce(
+            failed,
+            MixEvent.Tick(positionMs = 12_000L, isPlaying = true, elapsedMs = 60_000L),
+            config,
+        )
+        assertEquals(failed, afterTick, "a terminal self-pair must not re-admit on every tick")
+        assertTrue(tickEffects.isEmpty())
+        assertTrue(effects.any { it is MixEffect.CancelPrepare && it.generation == gen })
+    }
+
+    @Test
     fun thermalAndBackgroundDoNotBypassTheDeadline() {
         var state = admitPair()
         val gen = state.generation

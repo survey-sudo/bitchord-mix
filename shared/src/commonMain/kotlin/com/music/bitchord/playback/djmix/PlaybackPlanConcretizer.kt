@@ -309,7 +309,13 @@ object PlaybackPlanConcretizer {
             ?: outA.bpm.takeIf { it.isFinite() && it > 1.0 } ?: 120.0
         val inBpm = inA.headBeats?.bpm?.takeIf { it.isFinite() && it > 1.0 }
             ?: inA.bpm.takeIf { it.isFinite() && it > 1.0 } ?: outBpm
-        val rateMode = StraightRatePolicy.rateMode(outA, inA, input.djLevel)
+        // F12's authored swap aligns its cue for two native-rate decks.
+        // Applying the generic beat-match policy here would move that swap.
+        val rateMode = if (v1.recipeId == "F12") StraightRateMode.RATE_ONE
+            else StraightRatePolicy.rateMode(outA, inA, input.djLevel)
+        // These straight candidates were selected as beat-matched blends, not
+        // permission to silently degrade to unrelated native-rate playback.
+        if (v1.recipeId in setOf("S1", "S6", "C1", "C3", "C4", "F3", "F4") && rateMode != StraightRateMode.BEAT_MATCH) return null
         val folded = alignTempoOctave(outBpm, inBpm)
         val fold = if (rateMode == StraightRateMode.BEAT_MATCH) inBpm / folded else 1.0
         val exitSec = (v1.frozenExitMs / 1000.0).coerceAtLeast(0.0)

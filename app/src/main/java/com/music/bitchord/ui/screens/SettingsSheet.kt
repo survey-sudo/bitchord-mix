@@ -169,6 +169,7 @@ import com.music.bitchord.playback.AudioOutputStatus
 import com.music.bitchord.playback.audio.bitperfect.BitPerfectOutput
 import com.music.bitchord.data.settings.AutomixPerformanceMode
 import com.music.bitchord.playback.smart.AutomixModels
+import com.music.bitchord.playback.smart.NpuRuntime
 import com.music.bitchord.djmix.core.contracts.DjLevel
 import com.music.bitchord.djmix.core.contracts.ENGINE_VERSION
 import com.music.bitchord.playback.djmix.diagnostics.DiagnosticsBundler
@@ -1101,23 +1102,27 @@ fun SettingsScreen(
                     )
                 }
             }
-            val automixNpuTitle = stringResource(R.string.automix_npu)
-            row(automixNpuTitle, "npu", "snapdragon", "hexagon", "ai") {
-                SettingsRow(
-                    icon = SfIcons.Performance,
-                    title = automixNpuTitle,
-                    // AE3 (M7): the measured/self-tested NPU line
-                    // ("NPU: Ready (Hexagon V73)" / CPU status / add-on
-                    // prompt) instead of the generic subtitle.
-                    subtitle = automixNpuStatus ?: stringResource(R.string.automix_npu_subtitle),
-                    trailing = {
-                        IosSwitch(
-                            checked = automixNpu,
-                            onCheckedChange = AppSettings::setAutomixNpuEnabled,
-                        )
-                    },
-                    onClick = { AppSettings.setAutomixNpuEnabled(!automixNpu) },
-                )
+            // QNN NPU is not bundled: hide the row entirely (and its search
+            // tags) so users never see an inert toggle.
+            if (NpuRuntime.RUNTIME_AVAILABLE) {
+                val automixNpuTitle = stringResource(R.string.automix_npu)
+                row(automixNpuTitle, "npu", "snapdragon", "hexagon", "ai") {
+                    SettingsRow(
+                        icon = SfIcons.Performance,
+                        title = automixNpuTitle,
+                        // AE3 (M7): the measured/self-tested NPU line
+                        // ("NPU: Ready (Hexagon V73)" / CPU status / add-on
+                        // prompt) instead of the generic subtitle.
+                        subtitle = automixNpuStatus ?: stringResource(R.string.automix_npu_subtitle),
+                        trailing = {
+                            IosSwitch(
+                                checked = automixNpu,
+                                onCheckedChange = AppSettings::setAutomixNpuEnabled,
+                            )
+                        },
+                        onClick = { AppSettings.setAutomixNpuEnabled(!automixNpu) },
+                    )
+                }
             }
             // AE3 (M7): learning gate, reset, history, inspector switch, and
             // safe mode (dev-unlocked only). Hardcoded labels — strings.xml

@@ -55,7 +55,7 @@ class FxCoverageAndInvariantsTest {
     @Test
     fun clubAndFestivalCatalogsCoverRequiredFxFamiliesInBothVariants() {
         val recipes = RecipeRegistry.all()
-        assertEquals(26, recipes.size)
+        assertEquals(27, recipes.size)
 
         fun directFx(recipe: com.music.bitchord.djmix.core.contracts.RecipeV2, noStem: Boolean): Set<RecipeFxType> {
             val steps = if (noStem) recipe.noStemSteps else recipe.steps

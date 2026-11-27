@@ -14,7 +14,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -78,7 +77,7 @@ class MixExecutorPolicyAndSafetyTest {
         fun weight(delayAfterDoneMs: Long): Double {
             val clock = AtomicLong(1_000L)
             val model = TasteModel()
-            val executor = MixExecutor(Adapter(), tasteModel = model, clockMs = clock::get)
+            val executor = MixExecutor(Adapter(), tasteModel = model, clockMs = clock::get, monotonicClockMs = clock::get)
             completeMix(executor)
             clock.addAndGet(delayAfterDoneMs)
             executor.dispatch(MixEvent.UserSkip)
@@ -108,7 +107,7 @@ class MixExecutorPolicyAndSafetyTest {
     fun skipWithinFifteenSecondsOfFrozenMixEndCountsOnce() {
         val model = TasteModel()
         val executor = MixExecutor(Adapter(), tasteModel = model)
-        startRunning(executor)
+        completeMix(executor)
         executor.dispatch(MixEvent.UserSkip)
         executor.dispatch(MixEvent.UserSkip)
         assertEquals(-0.05, model.adjustmentFor("S1"), 0.0)
@@ -155,15 +154,30 @@ class MixExecutorPolicyAndSafetyTest {
         val executor = MixExecutor(Adapter())
         try {
             val first = executor.dispatch(MixEvent.NextKnown(PairKey("out", "in"))).first as MixState.Preparing
-            val frozen = plan(first.generation, recipe = "S6")
+            val frozen = plan(first.generation, recipe = "S6", frozenExitMs = 28_000L)
             executor.dispatch(MixEvent.PlanFrozen(frozen, first.generation))
             executor.dispatch(MixEvent.RegionsReady(frozen.planId, first.generation))
             executor.dispatch(MixEvent.RendererPrepared(frozen.planId, first.generation))
             assertTrue(executor.currentState() is MixState.Ready)
             val remix = executor.dispatch(MixEvent.RemixRequested).first as MixState.Preparing
             assertTrue("canonical ID must remain an exact string", "S6" in remix.excludedRecipeIds)
-            executor.dispatch(MixEvent.PlanFrozen(plan(remix.generation, recipe = "S6"), remix.generation))
+            executor.dispatch(MixEvent.PlanFrozen(plan(remix.generation, recipe = "S6", frozenExitMs = 28_000L), remix.generation))
             assertTrue("a lossy legacy exclusion adapter must fail closed", executor.currentState() is MixState.Failed)
+        } finally { executor.close() }
+    }
+
+    @Test
+    fun tickWithoutElapsedTimeUsesMonotonicClockForPrepTimeout() {
+        val clock = AtomicLong(1_000L)
+        val executor = MixExecutor(Adapter(), monotonicClockMs = clock::get)
+        try {
+            executor.dispatch(MixEvent.NextKnown(PairKey("out", "in")))
+            executor.dispatch(MixEvent.Tick(positionMs = 0L, elapsedMs = null))
+            val preparing = executor.currentState() as MixState.Preparing
+            assertEquals(1_000L, preparing.planlessSinceMs ?: -1L)
+            clock.addAndGet(8_000L)
+            executor.dispatch(MixEvent.Tick(positionMs = 0L, elapsedMs = null))
+            assertTrue("A stationary playback clock must not pin prep", executor.currentState() is MixState.Failed)
         } finally { executor.close() }
     }
 
@@ -219,10 +233,11 @@ class MixExecutorPolicyAndSafetyTest {
         generation: Long,
         recipe: String = "S1",
         geometry: TransitionGeometry = TransitionGeometry.STRAIGHT,
+        frozenExitMs: Long = 10_000L,
     ) = TransitionPlanV1(
         planId = "plan-$generation", generation = generation, outTrackId = "out", inTrackId = "in",
-        djLevel = DjLevel.SUBTLE, geometry = geometry, frozenExitMs = 10_000L, frozenEntryMs = 2_000L,
-        swapDownbeatMs = 10_500L, overlapDurationMs = 1_000L, barDurationMs = 500L,
+        djLevel = DjLevel.SUBTLE, geometry = geometry, frozenExitMs = frozenExitMs, frozenEntryMs = 2_000L,
+        swapDownbeatMs = frozenExitMs + 500L, overlapDurationMs = 1_000L, barDurationMs = 500L,
         recipeId = recipe, recipeName = recipe,
     )
 

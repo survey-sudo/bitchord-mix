@@ -10,10 +10,14 @@ import com.music.bitchord.djmix.core.contracts.RecipeFxType
 import com.music.bitchord.djmix.core.contracts.RecipeStepV2
 import com.music.bitchord.djmix.core.contracts.RecipeV2
 import com.music.bitchord.djmix.core.contracts.StemKind
+import com.music.bitchord.djmix.core.contracts.RecipeAnchor
+import com.music.bitchord.djmix.core.contracts.StepTimeV2
+import com.music.bitchord.djmix.core.contracts.WaypointV2
+import com.music.bitchord.djmix.core.recipes.RecipeRegistry
 import kotlin.math.max
 
 /**
- * Built-in catalog of AE3 transition recipes (`S1..S6`, `C1..C9`, `F1..F11`) aligned with
+ * Built-in catalog of AE3 transition recipes (`S1..S6`, `C1..C9`, `F1..F12`) aligned with
  * Part A §5 and Part B5.5. External [RecipeV2] JSON documents in M4 override or extend
  * these descriptors via [mergeOverrides].
  */
@@ -151,7 +155,10 @@ object BuiltInRecipeCatalog {
         family = RecipeFamily.SWAP,
         abruptness = AbruptnessClass.SMOOTH,
         fxTags = setOf(RecipeFxType.ECHO),
-        requiredStems = setOf(outStem(StemKind.DRUMS), outStem(StemKind.BASS), inStem(StemKind.DRUMS), inStem(StemKind.BASS)),
+        requiredStems = setOf(
+            outStem(StemKind.DRUMS), outStem(StemKind.BASS), inStem(StemKind.DRUMS), inStem(StemKind.BASS),
+            inStem(StemKind.VOCALS), inStem(StemKind.OTHER),
+        ),
         hasNoStemVariant = true,
         minGridConfidence = 0.50f,
         maxTempoDeltaPct = 6.0,
@@ -191,12 +198,15 @@ object BuiltInRecipeCatalog {
         family = RecipeFamily.SWAP,
         abruptness = AbruptnessClass.SMOOTH,
         fxTags = setOf(RecipeFxType.ECHO),
-        requiredStems = setOf(outStem(StemKind.VOCALS), outStem(StemKind.BASS)),
+        requiredStems = setOf(
+            outStem(StemKind.VOCALS), outStem(StemKind.DRUMS), outStem(StemKind.BASS), outStem(StemKind.OTHER),
+            inStem(StemKind.VOCALS), inStem(StemKind.BASS),
+        ),
         hasNoStemVariant = true,
         minGridConfidence = 0.50f,
         maxTempoDeltaPct = 6.0,
-        requiresHarmony = true,
-        defaultOverlapBars = 16,
+        requiresHarmony = false,
+        defaultOverlapBars = 8,
         minPreRollBars = 8,
         maxPreRollBars = 16,
         minOverlapBars = 4,
@@ -212,7 +222,10 @@ object BuiltInRecipeCatalog {
         family = RecipeFamily.SWAP,
         abruptness = AbruptnessClass.SMOOTH,
         fxTags = setOf(RecipeFxType.SWEEP),
-        requiredStems = setOf(outStem(StemKind.VOCALS), outStem(StemKind.BASS)),
+        requiredStems = setOf(
+            outStem(StemKind.VOCALS), outStem(StemKind.BASS), outStem(StemKind.DRUMS), outStem(StemKind.OTHER),
+            inStem(StemKind.DRUMS),
+        ),
         hasNoStemVariant = true,
         minGridConfidence = 0.45f,
         maxTempoDeltaPct = 6.0,
@@ -323,7 +336,7 @@ object BuiltInRecipeCatalog {
         genreAffinity = mapOf("DANCE" to 0.20, "POP" to 0.16),
     )
 
-    // ---- Festival (F1..F11) --------------------------------------------------------------------
+    // ---- Festival (F1..F12) --------------------------------------------------------------------
 
     val F1 = RecipeCatalogEntry(
         id = "F1",
@@ -341,7 +354,7 @@ object BuiltInRecipeCatalog {
             RecipeFxType.SWEEP,
             RecipeFxType.IMPACT,
         ),
-        requiredStems = setOf(inStem(StemKind.DRUMS), inStem(StemKind.BASS), inStem(StemKind.VOCALS)),
+        requiredStems = setOf(inStem(StemKind.DRUMS), inStem(StemKind.BASS), inStem(StemKind.VOCALS), inStem(StemKind.OTHER)),
         hasNoStemVariant = true,
         minGridConfidence = 0.50f,
         maxTempoDeltaPct = 8.0,
@@ -386,11 +399,14 @@ object BuiltInRecipeCatalog {
         family = RecipeFamily.SWAP,
         abruptness = AbruptnessClass.SMOOTH,
         fxTags = setOf(RecipeFxType.ECHO, RecipeFxType.FLANGER, RecipeFxType.SWEEP),
-        requiredStems = setOf(outStem(StemKind.DRUMS), outStem(StemKind.BASS), inStem(StemKind.DRUMS), inStem(StemKind.BASS)),
+        requiredStems = setOf(
+            outStem(StemKind.DRUMS), outStem(StemKind.BASS), inStem(StemKind.DRUMS), inStem(StemKind.BASS),
+            inStem(StemKind.VOCALS), inStem(StemKind.OTHER), outStem(StemKind.VOCALS), outStem(StemKind.OTHER),
+        ),
         hasNoStemVariant = true,
         minGridConfidence = 0.50f,
         maxTempoDeltaPct = 8.0,
-        defaultOverlapBars = 24,
+        defaultOverlapBars = 8,
         minPreRollBars = 8,
         maxPreRollBars = 24,
         minOverlapBars = 4,
@@ -405,12 +421,15 @@ object BuiltInRecipeCatalog {
         family = RecipeFamily.SWAP,
         abruptness = AbruptnessClass.SMOOTH,
         fxTags = setOf(RecipeFxType.PUMP, RecipeFxType.REVERB, RecipeFxType.ECHO),
-        requiredStems = setOf(outStem(StemKind.VOCALS), outStem(StemKind.BASS)),
+        requiredStems = setOf(
+            outStem(StemKind.VOCALS), outStem(StemKind.BASS), outStem(StemKind.DRUMS), outStem(StemKind.OTHER),
+            inStem(StemKind.VOCALS),
+        ),
         hasNoStemVariant = true,
         minGridConfidence = 0.50f,
         maxTempoDeltaPct = 8.0,
         requiresHarmony = true,
-        defaultOverlapBars = 16,
+        defaultOverlapBars = 8,
         minPreRollBars = 8,
         maxPreRollBars = 32,
         minOverlapBars = 4,
@@ -451,7 +470,7 @@ object BuiltInRecipeCatalog {
         hasNoStemVariant = true,
         minGridConfidence = 0.50f,
         maxTempoDeltaPct = 8.0,
-        defaultOverlapBars = 16,
+        defaultOverlapBars = 8,
         minPreRollBars = 8,
         maxPreRollBars = 32,
         minOverlapBars = 4,
@@ -490,7 +509,10 @@ object BuiltInRecipeCatalog {
         family = RecipeFamily.DROP,
         abruptness = AbruptnessClass.PUNCHY,
         fxTags = setOf(RecipeFxType.RISER, RecipeFxType.GATE, RecipeFxType.ECHO, RecipeFxType.IMPACT),
-        requiredStems = setOf(outStem(StemKind.BASS), inStem(StemKind.DRUMS), inStem(StemKind.BASS)),
+        requiredStems = setOf(
+            outStem(StemKind.BASS), inStem(StemKind.DRUMS), inStem(StemKind.BASS),
+            outStem(StemKind.VOCALS), outStem(StemKind.OTHER),
+        ),
         hasNoStemVariant = true,
         minGridConfidence = 0.50f,
         maxTempoDeltaPct = 4.0,
@@ -569,12 +591,59 @@ object BuiltInRecipeCatalog {
         genreAffinity = mapOf("DANCE" to 0.28, "POP" to 0.18),
     )
 
-    /** Complete 26-recipe catalog (`S1..S6`, `C1..C9`, `F1..F11`). */
+    /**
+     * 1.10-mix+1 F12 "Bass trade": the smooth low-end transfer the owner asked for on pairs whose
+     * tempo gap is wider than any beat-matched recipe allows (e.g. 8.14% at FESTIVAL).
+     *
+     * Both decks run at their native rate — [requiresBeatMatch] is false, so
+     * [fromRecipeV2] maps the tempo cap to infinity and [CandidateGenerator.selectGeometries]
+     * yields STRAIGHT only. That means no time-stretch, no structural loop window (so the
+     * authored `configure_fx LOOP` family can never be involved) and no FX wash. Sol v2's
+     * dry variant enables the isolator and overlaps asymmetrically timed bass shelves,
+     * holding the outgoing fader through the downbeat before easing its mids/highs out.
+     *
+     * Overlap is deliberately short ([defaultOverlapBars] 2): at 8.14% the two grids drift
+     * ~129 ms per bar, so a 2-bar window is the longest that keeps the trade coherent.
+     */
+    val F12 = RecipeCatalogEntry(
+        id = "F12",
+        displayName = "Bass trade",
+        description = "Bass trade / sol-v2: hold the outgoing fader through the downbeat, " +
+            "overlap the dry bass shelves with unequal timing, then ease the outgoing mids and highs out.",
+        level = DjLevel.FESTIVAL,
+        family = RecipeFamily.SWAP,
+        abruptness = AbruptnessClass.SMOOTH,
+        fxTags = emptySet(),
+        requiredStems = emptySet(),
+        hasNoStemVariant = true,
+        minGridConfidence = 0.50f,
+        maxTempoDeltaPct = Double.POSITIVE_INFINITY,
+        requiresBeatMatch = false,
+        defaultOverlapBars = 2,
+        minPreRollBars = 2,
+        maxPreRollBars = 4,
+        minOverlapBars = 2,
+        swapsBass = true,
+        isCut = false,
+        avoidVocalExit = true,
+        avoidVocalEntry = true,
+        avoidBuildExit = true,
+        genreAffinity = mapOf("DANCE" to 0.24, "POP" to 0.20, "HIPHOP" to 0.18, "ROCK" to 0.16),
+    )
+
+    /** Complete 27-recipe catalog (`S1..S6`, `C1..C9`, `F1..F12`). */
     val entries: List<RecipeCatalogEntry> = listOf(
         S1, S2, S3, S4, S5, S6,
         C1, C2, C3, C4, C5, C6, C7, C8, C9,
-        F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11,
-    )
+        F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12,
+    ).map { entry ->
+        val recipe = RecipeRegistry.builtIn(entry.id)
+        entry.copy(
+            incomingVocalLane = recipe?.let(::incomingVocalLane),
+            outgoingGainLane = recipe?.steps?.let(::outgoingGainLane),
+            outgoingNoStemGainLane = recipe?.noStemSteps?.let(::outgoingGainLane),
+        )
+    }
 
     private val byIdMap: Map<String, RecipeCatalogEntry> = entries.associateBy { it.id }
 
@@ -600,7 +669,8 @@ object BuiltInRecipeCatalog {
         val req = recipe.requirements
         val prefs = recipe.placementPrefs
         val swapsBass = recipe.steps.any { it is RecipeStepV2.SwapLows } || recipe.family == RecipeFamily.SWAP
-        val isCut = recipe.family == RecipeFamily.CUT || recipe.abruptness == AbruptnessClass.ABRUPT
+        val isCut = recipe.family == RecipeFamily.CUT || recipe.abruptness == AbruptnessClass.ABRUPT ||
+            (byIdMap[recipe.id]?.isCut == true) || prefs.swapRule.startsWith("CUT")
         val minBars = recipe.lengthOptionsBars.minOrNull()?.coerceAtLeast(1) ?: 4
         val maxBars = prefs.maxEntrySkipBars.takeIf { it > 0 } ?: (recipe.lengthOptionsBars.maxOrNull() ?: 16)
         return RecipeCatalogEntry(
@@ -635,7 +705,38 @@ object BuiltInRecipeCatalog {
             preferPostSwapPhraseBars = prefs.preferPostSwapPhraseBars,
             genreAffinity = req.genreAffinity,
             enabled = recipe.enabled,
+            verifiedS1VocalStemBlend = isVerifiedS1VocalStemBlend(recipe),
+            incomingVocalLane = incomingVocalLane(recipe),
+            outgoingGainLane = outgoingGainLane(recipe.steps),
+            outgoingNoStemGainLane = outgoingGainLane(recipe.noStemSteps),
         )
+    }
+
+    private fun incomingVocalLane(recipe: RecipeV2): RecipeStepV2.LaneCurve? =
+        recipe.steps.filterIsInstance<RecipeStepV2.LaneCurve>()
+            .lastOrNull { it.deck == DeckTarget.IN && it.kind == EnvelopeKind.STEM_VOCALS }
+
+    private fun outgoingGainLane(steps: List<RecipeStepV2>): RecipeStepV2.LaneCurve? =
+        steps.filterIsInstance<RecipeStepV2.LaneCurve>()
+            .lastOrNull { it.deck == DeckTarget.OUT && it.kind == EnvelopeKind.GAIN }
+
+    private fun isVerifiedS1VocalStemBlend(recipe: RecipeV2): Boolean {
+        if (recipe.id != "S1") return false
+        val original = RecipeRegistry.builtIn("S1") ?: return false
+        val vocal = RecipeStepV2.LaneCurve(
+            deck = DeckTarget.IN,
+            kind = EnvelopeKind.STEM_VOCALS,
+            points = listOf(
+                WaypointV2(StepTimeV2(RecipeAnchor.ZERO), 0f),
+                WaypointV2(StepTimeV2(RecipeAnchor.SWAP), 0f),
+                WaypointV2(StepTimeV2(RecipeAnchor.RELEASE), 1f),
+            ),
+        )
+        return recipe.copy(steps = original.steps, requirements = original.requirements) == original &&
+            recipe.requirements == original.requirements.copy(
+                requiredStems = setOf(DeckStemRequirement(DeckTarget.IN, StemKind.VOCALS)),
+                minStemCount = 1,
+            ) && recipe.steps == original.noStemSteps + vocal
     }
 
     /** Merges external M4 [RecipeV2] definitions over [entries] by matching recipe `id`. */

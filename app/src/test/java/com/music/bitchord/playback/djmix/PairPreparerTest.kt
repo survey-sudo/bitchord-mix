@@ -1,16 +1,18 @@
 package com.music.bitchord.playback.djmix
 
 import androidx.media3.common.MediaItem
-import com.music.bitchord.djmix.core.contracts.DeckStemRequirement
-import com.music.bitchord.djmix.core.contracts.DeckTarget as CoreDeckTarget
 import com.music.bitchord.djmix.core.contracts.DjLevel as CoreDjLevel
-import com.music.bitchord.djmix.core.contracts.StemKind as CoreStemKind
+import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.contracts.TransitionGeometry
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
+import com.music.bitchord.djmix.core.recipes.RecipeRegistry
+import com.music.bitchord.playback.loopmix.LoopMixSession
 import com.music.bitchord.playback.loopmix.LoopRegion
 import com.music.bitchord.playback.smart.AutomixV2Stems
 import com.music.bitchord.playback.smart.BeatSide
 import com.music.bitchord.playback.smart.CurveWindow
+import com.music.bitchord.playback.smart.BoundaryVocalCurve
+import com.music.bitchord.playback.smart.EnergySample
 import com.music.bitchord.playback.smart.LegacyTwoStem
 import com.music.bitchord.playback.smart.LoopMix
 import com.music.bitchord.playback.smart.RawStems
@@ -38,6 +40,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -49,9 +52,127 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.ceil
+import kotlin.math.roundToLong
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class PairPreparerTest {
+
+    private val requiredPcm = ConcurrentHashMap<String, Pair<Double, Double>>()
+
+    private fun selectedPlan(input: PlanInput, plan: LoopMix.Plan, prep: ChoreoSessionGlue.Prep, recipeId: String): SelectedPlan {
+        val recipe = requireNotNull(RecipeRegistry.byId(recipeId))
+        val bounds = LoopMixSession.decodeRequirements(plan, input.sampleRate, input.outAnalysis, input.inAnalysis, level = input.djLevel)
+        requiredPcm[input.outTrack.id] = bounds.outFrom to bounds.outTo
+        requiredPcm[input.inTrack.id] = bounds.inFrom to bounds.inTo
+        val overlapMs = (LoopMix.Clock(plan).releaseAt * 1_000).roundToLong()
+        val exitMs = (plan.out.loopStart * 1_000).roundToLong()
+        val v1 = TransitionPlanV1(
+            planId = "${input.outTrack.id}-${input.inTrack.id}-${input.machineGeneration}-$recipeId",
+            generation = input.machineGeneration,
+            outTrackId = input.outTrack.id, inTrackId = input.inTrack.id,
+            djLevel = CoreDjLevel.valueOf(input.djLevel.name),
+            geometry = if (plan.outLoops || plan.inLoops) TransitionGeometry.LOOP else TransitionGeometry.BRIDGE,
+            frozenExitMs = exitMs, frozenEntryMs = (plan.inn.loopStart * 1_000).roundToLong(),
+            swapDownbeatMs = exitMs + overlapMs / 2, overlapDurationMs = overlapMs,
+            barDurationMs = (plan.out.beatSec * 4 * 1_000).roundToLong(),
+            recipeId = recipe.id, recipeName = recipe.name,
+            requiredStems = recipe.requirements.requiredStems,
+            hasNoStemVariant = recipe.noStemSteps.isNotEmpty(),
+        )
+        return SelectedPlan(plan = plan, v2Prep = prep, transitionPlanV1 = v1, frozenRecipe = recipe, pathHint = "v2-native")
+    }
+
+    /** Include exact handover/tail requirements, not just a truncated padded-window length. */
+    private fun decodedRegion(track: PrepTrack, from: Double, to: Double, rate: Int): LoopRegion {
+        val bounds = requireNotNull(requiredPcm[track.id])
+        val start = minOf(from, bounds.first)
+        val end = maxOf(to, bounds.second)
+        val frames = ceil((end - start) * rate).toInt() + 1
+        return LoopRegion(FloatArray(frames) { 0.01f }, FloatArray(frames) { 0.01f }, start)
+    }
+
+    @Test
+    fun boundaryScnetUsesStereoRmsAbsoluteScaleAndKeepsFallbackWhenUnavailable() {
+        val rate = 8_001
+        val mono = FloatArray(rate) { 0.01f } // -40 dBFS maps to 0.25, without a -3 dB penalty.
+        val stems = StemSet(rate, mono.size, 0.0, mapOf(StemKind.VOCALS to mono), mapOf(StemKind.VOCALS to mono), 4, 1f)
+        val measured = requireNotNull(BoundaryVocalCurve.measure(stems))
+        assertEquals(50, measured.values.size)
+        measured.values.forEach { assertEquals(0.25, it.toDouble(), 1e-6) }
+        val silence = FloatArray(rate)
+        val silentStems = StemSet(rate, rate, 0.0, mapOf(StemKind.VOCALS to silence), mapOf(StemKind.VOCALS to silence), 4, 1f)
+        assertTrue(requireNotNull(BoundaryVocalCurve.measure(silentStems)).values.all { it == 0f })
+        val baseline = usableAnalysis("A", duration = 60.0)
+        assertSame(baseline, BoundaryVocalCurve.refine(baseline, allowed = false) { _, _ -> error("Absent SCNet must not run") })
+        assertSame(baseline, BoundaryVocalCurve.refine(baseline, allowed = true) { _, _ -> error("SCNet unavailable") })
+    }
+
+    @Test
+    fun boundaryScnetOverlayUpdatesAllVocalViewsAndKeepsWindowsBounded() {
+        val baseline = usableAnalysis("A", duration = 60.0).copy(
+            vocalPresence50fps = List(3_000) { 0.8f },
+            energyCurve = listOf(EnergySample(10.0, 1.0), EnergySample(26.0, 1.0), EnergySample(40.0, 1.0)),
+        )
+        val refined = BoundaryVocalCurve.refine(baseline, allowed = true) { from, to ->
+            CurveWindow(from, 50.0, FloatArray(((to - from) * 50).toInt()) { if (from == 0.0) 0.25f else 0.75f })
+        }
+        assertEquals(0.25f, refined.vocalPresence50fps[500])
+        assertEquals(0.8f, refined.vocalPresence50fps[1_300])
+        assertEquals(0.75f, refined.vocalPresence50fps[2_000])
+        assertTrue(refined.vocalPresence50fps.subList(0, 1_200).all { it == 0.25f })
+        assertTrue(refined.vocalPresence50fps.subList(1_400, 3_000).all { it == 0.75f })
+        assertEquals(refined.vocalPresence50fps, refined.vocalWindows.single().values.toList())
+        assertEquals(
+            com.music.bitchord.playback.smart.VocalPresence.toVocalActivityMask(refined.vocalWindows, refined.energyCurve),
+            refined.vocalActivityMask,
+        )
+        for (duration in listOf(8.0, 32.0, 33.0, 44.0, 60.0, 600.0)) {
+            val windows = BoundaryVocalCurve.windows(duration)
+            assertTrue(windows.all { (from, to) -> from >= 0.0 && to <= duration && to - from <= 32.0 })
+            if (duration <= 44.0) {
+                assertEquals(0.0, windows.first().first, 0.0)
+                assertEquals(duration, windows.last().second, 0.0)
+                if (windows.size == 2) assertTrue(windows.first().second >= windows.last().first)
+            }
+        }
+    }
+
+    @Test
+    fun unusableAnalysisExceptionsAndThermalRefusalClearStandalonePreparation() {
+        for (failure in listOf("unusable", "throws", "thermal")) {
+            val dispatcher = StandardTestDispatcher(TestCoroutineScheduler())
+            val scope = CoroutineScope(SupervisorJob() + dispatcher)
+            val preparer = PairPreparer(
+                scope = scope,
+                analysisFor = { TrackAnalysis(trackId = it, status = TrackAnalysis.STATUS_READY) },
+                analysisUpdates = MutableSharedFlow(),
+                requestAnalysis = { if (failure == "throws") error("analysis failed") },
+                planSelector = TransitionPlanSelector { error("Refused analysis must never reach planning") },
+                decodeRegion = { _, _, _, _ -> error("Refused analysis must never decode") },
+                separateStems = { _, _, _, _, _, _ -> error("Refused analysis must never separate") },
+                songMapFor = { _, _ -> null },
+                thermalStatus = { if (failure == "thermal") android.os.PowerManager.THERMAL_STATUS_SEVERE else null },
+                mainDispatcher = dispatcher,
+            )
+            try {
+                preparer.trigger(PrepRequest(PrepTrack("A", 200.0), PrepTrack("B", 200.0), DjLevel.CLUB, 10.0, 8_000))
+                val terminal = requireNotNull(AtomicReferenceLatch().await {
+                    preparer.state.value?.takeIf { it.state == PrepState.IDLE }
+                })
+                assertEquals("$failure must clear standalone progress", PrepState.IDLE, terminal.state)
+                assertEquals(
+                    if (failure == "thermal") RefusalReason.THERMAL_THROTTLED else RefusalReason.WAITING_ON_ANALYSIS,
+                    terminal.lastRefusalReason,
+                )
+                assertTrue(terminal.timings.fallbackReason.isNotBlank())
+            } finally {
+                preparer.release()
+                scope.cancel()
+                PrepThermalGate.shouldPause(null)
+            }
+        }
+    }
 
     private fun usableAnalysis(id: String, bpm: Double = 124.0, duration: Double = 200.0): TrackAnalysis {
         val beat = 60.0 / bpm
@@ -139,13 +260,12 @@ class PairPreparerTest {
                     albumOrder = false,
                     note = "",
                 )
-                SelectedPlan(plan = plan, v2Prep = prep, pathHint = "v2-native")
+                selectedPlan(input, plan, prep, "C3")
             },
-            decodeRegion = { _, from, to, rate ->
+            decodeRegion = { track, from, to, rate ->
                 threadNames += Thread.currentThread().name
                 decodeCalls.incrementAndGet()
-                val frames = ((to - from).coerceAtLeast(1.0) * rate).toInt()
-                LoopRegion(FloatArray(frames), FloatArray(frames), from)
+                decodedRegion(track, from, to, rate)
             },
             separateStems = { _, left, _, rate, start, _ ->
                 threadNames += Thread.currentThread().name
@@ -195,8 +315,9 @@ class PairPreparerTest {
             assertTrue("Stems separated on CLUB", stemCalls.get() >= 1)
             assertNotNull(ready.outRegion)
             assertNotNull(ready.inRegion)
-            assertNotNull(ready.script)
-            assertTrue("Top candidates cached", ready.topCandidates.isNotEmpty())
+            assertEquals("C3", ready.frozenRecipe?.id)
+            assertEquals("C3 requires four OUT and two IN stems", 6, ready.transitionPlanV1!!.requiredStems.size)
+            assertFalse(ready.useNoStemVariant)
             assertTrue(ready.timings.preparedLeadSec >= 100.0)
 
             // Artwork prefetch fires on main dispatcher.
@@ -270,14 +391,11 @@ class PairPreparerTest {
                     com.music.bitchord.playback.smart.choreo.StructureView.best(input.inSongMap, input.inAnalysis),
                     "${input.outTrack.id}->${input.inTrack.id}", false, "",
                 )
-                SelectedPlan(plan = plan, v2Prep = prep)
+                selectedPlan(input, plan, prep, "C3")
             },
-            decodeRegion = { _, from, to, rate ->
-                val frames = ((to - from).coerceAtLeast(1.0) * rate).toInt()
-                LoopRegion(FloatArray(frames), FloatArray(frames), from)
-            },
+            decodeRegion = ::decodedRegion,
             separateStems = { trackId, left, _, rate, start, shouldAbort ->
-                if (trackId == "A") {
+                if (trackId == "A" && stemEntered.count > 0L) {
                     stemEntered.countDown()
                     val deadline = System.currentTimeMillis() + 3_000L
                     while (!shouldAbort() && System.currentTimeMillis() < deadline) {
@@ -333,12 +451,9 @@ class PairPreparerTest {
                     com.music.bitchord.playback.smart.choreo.StructureView.best(input.inSongMap, input.inAnalysis),
                     "A->B", false, "",
                 )
-                SelectedPlan(plan = plan, v2Prep = prep)
+                selectedPlan(input, plan, prep, "S2")
             },
-            decodeRegion = { _, from, to, rate ->
-                val frames = ((to - from).coerceAtLeast(1.0) * rate).toInt()
-                LoopRegion(FloatArray(frames), FloatArray(frames), from)
-            },
+            decodeRegion = ::decodedRegion,
             separateStems = { _, _, _, _, _, _ ->
                 stemCalls.incrementAndGet()
                 null
@@ -353,9 +468,9 @@ class PairPreparerTest {
         assertEquals(0, stemCalls.get())
         assertNull(snap!!.outStems)
         assertNull(snap.inStems)
-        assertNotNull(snap.script)
-        assertFalse(snap.script!!.outUsesStems)
-        assertFalse(snap.script!!.inUsesStems)
+        assertEquals("S2", snap.frozenRecipe?.id)
+        assertTrue(snap.frozenRecipe!!.noStemSteps.isNotEmpty())
+        assertTrue(snap.useNoStemVariant)
         assertEquals(0, snap.timings.stems)
 
         // Direct ChoreoSessionGlue.choreograph accepts preparedScript with zero ONNX inference.
@@ -534,29 +649,10 @@ class PairPreparerTest {
                     exitBars = 4,
                     totalBars = 16,
                 )
-                val v1 = TransitionPlanV1(
-                    planId = "plan-out-only",
-                    generation = 1L,
-                    outTrackId = input.outTrack.id,
-                    inTrackId = input.inTrack.id,
-                    djLevel = CoreDjLevel.CLUB,
-                    geometry = TransitionGeometry.BRIDGE,
-                    frozenExitMs = 160_000L,
-                    frozenEntryMs = 8_000L,
-                    swapDownbeatMs = 176_000L,
-                    overlapDurationMs = 32_000L,
-                    barDurationMs = 2_000L,
-                    recipeId = "C3",
-                    recipeName = "Acapella ride",
-                    requiredStems = setOf(
-                        DeckStemRequirement(CoreDeckTarget.OUT, CoreStemKind.VOCALS),
-                        DeckStemRequirement(CoreDeckTarget.OUT, CoreStemKind.BASS),
-                    ),
-                )
                 val prep = ChoreoSessionGlue.Prep(
                     plan = plan,
                     forced = null,
-                    forcedRecipe = com.music.bitchord.playback.smart.choreo.RecipeId.C3,
+                    forcedRecipe = com.music.bitchord.playback.smart.choreo.RecipeId.F1,
                     caps = ChoreoCaps.ALL,
                     level = input.djLevel,
                     outStructure = com.music.bitchord.playback.smart.choreo.StructureView.best(input.outSongMap, input.outAnalysis),
@@ -565,12 +661,10 @@ class PairPreparerTest {
                     albumOrder = false,
                     note = "",
                 )
-                SelectedPlan(plan = plan, v2Prep = prep, transitionPlanV1 = v1, pathHint = "v2-native")
+                selectedPlan(input, plan, prep, "F1")
             },
             decodeRegion = { track, from, to, rate ->
-                val frames = ((to - from).coerceAtLeast(1.0) * rate).toInt()
-                decodedSizes[track.id] = frames
-                LoopRegion(FloatArray(frames), FloatArray(frames), from)
+                decodedRegion(track, from, to, rate).also { decodedSizes[track.id] = it.left.size }
             },
             separateStems = { trackId, left, _, rate, start, _ ->
                 separatedCalls += Triple(trackId, left.size, start)
@@ -580,23 +674,24 @@ class PairPreparerTest {
             fullPreferredWaitMs = 0L,
         )
 
-        preparer.trigger(PrepRequest(PrepTrack("A", 200.0), PrepTrack("B", 200.0), DjLevel.CLUB, 10.0, 8_000))
+        preparer.trigger(PrepRequest(PrepTrack("A", 200.0), PrepTrack("B", 200.0), DjLevel.FESTIVAL, 10.0, 8_000))
         val snap = AtomicReferenceLatch().await { preparer.state.value?.takeIf { it.state == PrepState.PREPARED } }
         assertNotNull(snap)
         val outCalls = separatedCalls.filter { it.first == "A" }
         val inCalls = separatedCalls.filter { it.first == "B" }
-        assertEquals("Only OUT deck requires stems for C3", 1, outCalls.size)
-        assertEquals("IN deck has zero required stems and must skip SCNet separation", 0, inCalls.size)
-        val decodedOutFrames = decodedSizes.getValue("A")
+        assertEquals("F1 has no OUT requirements and must skip OUT separation", 0, outCalls.size)
+        assertEquals("F1 requires only IN stems", 1, inCalls.size)
+        val decodedInFrames = decodedSizes.getValue("B")
         assertTrue(
-            "SCNet must separate only overlap ± 1 bar (${outCalls.single().second}), strictly smaller than decoded region ($decodedOutFrames)",
-            outCalls.single().second < decodedOutFrames,
+            "SCNet must separate only overlap ± 1 bar (${inCalls.single().second}), strictly smaller than decoded region ($decodedInFrames)",
+            inCalls.single().second < decodedInFrames,
         )
-        assertNotNull(snap!!.outStems)
-        assertNull(snap.inStems)
+        assertNull(snap!!.outStems)
+        assertNotNull(snap.inStems)
+        assertFalse(snap.useNoStemVariant)
         assertTrue(
-            "Composited outStems must remain aligned to outRegion",
-            StemAdapter.matchesRegion(snap.outStems, snap.outRegion!!.left.size, 8_000),
+            "Composited inStems must remain aligned to inRegion",
+            StemAdapter.matchesRegion(snap.inStems, snap.inRegion!!.left.size, 8_000),
         )
 
         preparer.release()
@@ -621,22 +716,6 @@ class PairPreparerTest {
             canUseStems = { true },
             planSelector = TransitionPlanSelector { input ->
                 val plan = testPlan()
-                val v1 = TransitionPlanV1(
-                    planId = "plan-no-stems",
-                    generation = 1L,
-                    outTrackId = input.outTrack.id,
-                    inTrackId = input.inTrack.id,
-                    djLevel = CoreDjLevel.CLUB,
-                    geometry = TransitionGeometry.BRIDGE,
-                    frozenExitMs = 160_000L,
-                    frozenEntryMs = 8_000L,
-                    swapDownbeatMs = 172_000L,
-                    overlapDurationMs = 24_000L,
-                    barDurationMs = 2_000L,
-                    recipeId = "C2",
-                    recipeName = "Filter wash + echo",
-                    requiredStems = emptySet(),
-                )
                 val prep = ChoreoSessionGlue.Prep(
                     plan = plan,
                     forced = null,
@@ -649,12 +728,9 @@ class PairPreparerTest {
                     albumOrder = false,
                     note = "",
                 )
-                SelectedPlan(plan = plan, v2Prep = prep, transitionPlanV1 = v1, pathHint = "v2-native")
+                selectedPlan(input, plan, prep, "C2")
             },
-            decodeRegion = { _, from, to, rate ->
-                val frames = ((to - from).coerceAtLeast(1.0) * rate).toInt()
-                LoopRegion(FloatArray(frames), FloatArray(frames), from)
-            },
+            decodeRegion = ::decodedRegion,
             separateStems = { _, _, _, _, _, _ ->
                 stemCalls.incrementAndGet()
                 null

@@ -19,6 +19,7 @@ import com.music.bitchord.playback.AutoMixVisualFeed
 import com.music.bitchord.playback.EqLayout
 import com.music.bitchord.playback.smart.AutomixStatus
 import com.music.bitchord.playback.smart.MixInspectorFeed
+import com.music.bitchord.playback.smart.NpuRuntime
 import com.music.bitchord.playback.EqualizerPreset
 import com.music.bitchord.ui.player.AutoMixArtworkPreferences
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -308,8 +309,8 @@ object AppSettings {
     val automixDjLevel = MutableStateFlow(com.music.bitchord.playback.smart.choreo.DjLevel.SUBTLE)
     /** AUTOMIX-V2(orch): 4-stem automix (SCNet; ~13 MB model). */
     val automixStemsEnabled = MutableStateFlow(true)
-    /** AUTOMIX-V2(orch): Snapdragon NPU inference (falls back to CPU automatically). */
-    val automixNpuEnabled = MutableStateFlow(true)
+    /** AUTOMIX-V2(orch): Snapdragon NPU inference; not bundled in this build, always off. */
+    val automixNpuEnabled = MutableStateFlow(NpuRuntime.RUNTIME_AVAILABLE)
     // AE3 (M7): first-run explainer shown once; learning gate; dev unlock;
     // cached NPU status line for Settings; inspector visibility toggle.
     val automixFirstRunShown = MutableStateFlow(false)
@@ -1101,7 +1102,7 @@ object AppSettings {
         com.music.bitchord.playback.smart.choreo.AutomixV2Choreo.level = automixDjLevel.value
         automixStemsEnabled.value = prefs.getBoolean(KEY_AUTOMIX_STEMS, true)
         com.music.bitchord.playback.smart.AutomixV2Stems.enabled = automixStemsEnabled.value
-        automixNpuEnabled.value = prefs.getBoolean(KEY_AUTOMIX_NPU, true)
+        automixNpuEnabled.value = NpuRuntime.RUNTIME_AVAILABLE && prefs.getBoolean(KEY_AUTOMIX_NPU, true)
         automixFirstRunShown.value = prefs.getBoolean(KEY_AUTOMIX_FIRST_RUN_SHOWN, false)
         automixLearnFromReactions.value = prefs.getBoolean(KEY_AUTOMIX_LEARN_FROM_REACTIONS, true)
         automixDeveloperUnlocked.value = prefs.getBoolean(KEY_AUTOMIX_DEVELOPER_UNLOCKED, false)
@@ -1489,8 +1490,10 @@ object AppSettings {
     }
 
     fun setAutomixNpuEnabled(value: Boolean) {
-        automixNpuEnabled.value = value
-        prefs.edit().putBoolean(KEY_AUTOMIX_NPU, value).apply()
+        // QNN add-on not bundled: clamp to false when the runtime is unavailable.
+        val effective = value && NpuRuntime.RUNTIME_AVAILABLE
+        automixNpuEnabled.value = effective
+        prefs.edit().putBoolean(KEY_AUTOMIX_NPU, effective).apply()
     }
 
     // AE3 (M7): persisted Automix UI state for Settings / About / Inspector.

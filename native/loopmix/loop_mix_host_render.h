@@ -58,7 +58,7 @@ void installCanonicalFx(Renderer& r, const JsonVal& root) {
   if (const JsonVal* p = active("impact")) r.setImpact(deck(p,1),p->numField("triggerMixSec"),float(p->numField("peakDbfs",-6)),float(p->numField("lowThumpHz",55)),p->numField("noiseBurstMs",180));
   if (const JsonVal* p = active("gate")) {
     const float division=float(p->numField("divisionStepsPerBeat",4));
-    r.setGate(deck(p),p->numField("beatSec",.5),p->boolField("isStutter") ? -division : division,float(p->numField("swing")));
+    r.setGate(deck(p),p->numField("beatSec",.5),p->boolField("isStutter") ? -std::abs(division) : std::abs(division),float(p->numField("swing")));
   }
   if (const JsonVal* p = active("pump")) r.setPump(deck(p),p->numField("beatSec",.5),p->boolField("fullBand"));
   if (const JsonVal* p = active("brake")) r.setBrakeEx(deck(p),p->numField("startMixSec"),p->numField("lengthSec",.5),float(p->numField("endRate",.05)),float(p->numField("lpfStartHz",18000)),float(p->numField("lpfEndHz",800)),p->numField("endFadeMs",10));

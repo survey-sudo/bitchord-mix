@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Read-only Part D4 signal measurement for the automix surface.
 
-Reports the special-case counts tracked in ``docs/AE3_LEDGER.md`` Table 3 and
-the structural signals from ``docs/untangle/DECISION_LOG.md``: file sizes
+Reports the special-case counts tracked in ``archive/docs/AE3_LEDGER.md`` Table 3 and
+the structural signals from ``archive/docs/untangle/DECISION_LOG.md``: file sizes
 against the controller/helper budgets, layer and strongly-connected-component
 approximations of the import graph, duplicated top-level helper names, imports
 of ``CrossfadeController`` from the playback helpers, and the lexical signal
@@ -58,7 +58,7 @@ SCOPE_ROOTS = ("app/src/main/java/com/music/bitchord/playback", "shared/src",
 # The helper trees the D4 decision says must not import the controller.
 HELPER_AREAS = ("playback/djmix", "playback/loopmix", "playback/smart")
 # The automix surface the committed D4 targets were measured on: the 11 layers
-# of docs/untangle/deps_report.md section 1 plus the djmix-* modules. Files
+# of archive/docs/untangle/deps_report.md section 1 plus the djmix-* modules. Files
 # outside it (data/innertube, AudioCache, lyrics, ...) are still scanned and
 # reported, but a target scored on them would be a different, uncommitted
 # metric, so they are labelled informational instead.
@@ -71,9 +71,9 @@ AUTOMIX_AREAS = {
 }
 
 # Rank vocabulary. ``app/*`` ranks are the committed ones in
-# ``tools/untangle/deps.py`` / ``docs/untangle/deps_report.md`` §1; the
+# ``tools/untangle/deps.py`` / ``archive/docs/untangle/deps_report.md`` §1; the
 # ``djmix-*`` ranks follow the B1.1 module order documented in
-# ``docs/AE3_LEDGER.md`` (djmix-core -> analysis/render -> android -> app).
+# ``archive/docs/AE3_LEDGER.md`` (djmix-core -> analysis/render -> android -> app).
 LAYER_RANK = {
     "native/loopmix": 0, "native/analyzer": 0, "app/cpp": 1, "shared/smart": 1,
     "djmix-core": 0, "djmix-analysis": 1, "djmix-render": 1, "djmix-android": 2,
@@ -536,10 +536,11 @@ def components(graph: dict[str, set[str]]) -> list[list[str]]:
 
 DEFAULT_CONTROLLER_MAX = 2500
 DEFAULT_FILE_MAX = 1500
-# Committed D4 targets (docs/AE3_LEDGER.md Table 3 and docs/UNTANGLE_SKILL.md
-# "D4 -- Done criteria"). They are read from the docs when possible; these are
-# the documented fallbacks, quoted here so a moved or edited doc is visible.
-TARGET_DOCS = ("docs/AE3_LEDGER.md", "docs/UNTANGLE_SKILL.md")
+# Committed D4 targets (archive/docs/AE3_LEDGER.md Table 3 and
+# archive/docs/UNTANGLE_SKILL.md "D4 -- Done criteria"). They are read from the
+# docs when possible; these are the documented fallbacks, quoted here so a moved
+# or edited doc is visible.
+TARGET_DOCS = ("archive/docs/AE3_LEDGER.md", "archive/docs/UNTANGLE_SKILL.md")
 TARGETS = {
     "swallowed_exceptions": 10,
     "retry_sleep_timeout": 5,
@@ -689,7 +690,7 @@ def measure(root: Path, controller_max: int, file_max: int) -> dict:
         "scope": ("production Kotlin in playback/, shared/src, djmix-core, "
                   "djmix-analysis, djmix-render; tests, generated and build "
                   "output excluded"),
-        "scored_scope": ("automix surface of docs/untangle/deps_report.md "
+        "scored_scope": ("automix surface of archive/docs/untangle/deps_report.md "
                          "section 1 and the djmix-* modules; other scanned "
                          "files are reported separately and excluded from the "
                          "committed targets"),
@@ -882,7 +883,7 @@ def markdown(report: dict, details: bool) -> str:
                   "Size budgets are physical line counts, not complexity.",
               "",
               "**Comparability caveat.** The committed targets in "
-              "`docs/AE3_LEDGER.md` were written against *reasoned* counts (each "
+              "`archive/docs/AE3_LEDGER.md` were written against *reasoned* counts (each "
               "silent failure individually justified). The numbers here are "
               "*lexical supersets*: one chained `runCatching{}.getOrNull()` is "
               "two signals, and `.getOrDefault(...)` is counted whether or not "

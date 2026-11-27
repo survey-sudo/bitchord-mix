@@ -988,12 +988,16 @@ internal class PrepCoordinator(
             val nextIndex = player.nextMediaItemIndex
             if (nextIndex == C.INDEX_UNSET || nextIndex >= player.mediaItemCount) return null
             val nextItem = player.getMediaItemAt(nextIndex)
-            // A same-track "pair" can never be prepared: PairPreparer rejects it,
-            // but MixMachine has already entered Preparing and then waits forever
-            // (only the near-EOF watchdog would release it). Leave the classic
-            // crossfade to handle a duplicated queue entry instead of hanging
-            // "Preparing mix" at a stale percentage.
-            if (nextItem.mediaId == currentItem.mediaId) return null
+            // A same-media pair is only mixable when it is two different adjacent queue
+            // occurrences (e.g. [A, A, B]): the outgoing occurrence's exit window and the
+            // incoming occurrence's entry window are different PCM regions of the same track.
+            // `REPEAT_MODE_ONE` above already excludes the one case where "next" is the same
+            // occurrence looping. Same-ID pairs stay refused so a duplicated entry cannot leave
+            // MixMachine PREPARING on a pair that never becomes mixable.
+            val sameMediaDistinctOccurrence = nextItem.mediaId == currentItem.mediaId
+            if (sameMediaDistinctOccurrence &&
+                (nextIndex == player.currentMediaItemIndex || nextIndex == C.INDEX_UNSET)
+            ) return null
             if (currentItem.isVideoOrigin || nextItem.isVideoOrigin) return null
             val outDurMs = player.duration.takeIf { it != C.TIME_UNSET && it > 0L }
                 ?: queuedDurationMs(currentItem).takeIf { it > 0L }
@@ -1058,6 +1062,10 @@ internal class PrepCoordinator(
                             uri = item.localConfiguration?.uri,
                         )
                     },
+                // Derived from the actual queue: distinct adjacent occurrences of one media item
+                // share a mediaId but are different PCM windows, so the self-pair is mixable.
+                sameMediaDistinctOccurrence = sameMediaDistinctOccurrence &&
+                    nextIndex != player.currentMediaItemIndex,
             )
         }
     }

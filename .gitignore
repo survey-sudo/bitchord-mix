@@ -54,3 +54,9 @@ AGENTS.md
 
 # Claude Code session files (launch configs, worktrees)
 .claude/
+
+# Deepwork resume index (local, not committed)
+.slim/deepwork/
+
+# DVC local pipeline tracking artifacts
+.pipeline/

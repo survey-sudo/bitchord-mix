@@ -58,7 +58,8 @@ the parent verification run. Evidence:
 
 ## Release checklist (Part C3 — copy of record)
 
-1. Ledger: every `docs/AE3_LEDGER.md` item done or explicitly deferred with an ADR.
+1. Every numbered item is either done or explicitly deferred with an ADR. Status lives in the
+   archived ledger `archive/docs/AE3_LEDGER.md`; do not add new ceremony to it.
 2. CI green: core tests, native gates, synthetic renders, APK audit.
 3. Devbox quality: `mixq` corpus report, perf report, soak report.
 4. Audition page uploaded and rated by the owner; gate met (≥ 3.5 average on Festival and Club, no
@@ -100,6 +101,6 @@ reference (do **not** attempt to sideload an older one over a newer install; And
 ## Flags for the autopilot agent
 
 - Heavy devbox jobs (soak, real corpus, audition) never run inside CI.
-- Nothing is reported "done" without evidence in `docs/AE3_LEDGER.md` (`docs/DJMIX53_RESULTS.md` is
-  mandatory for the release, per A0.2).
+- Nothing is reported "done" without evidence. (`docs/DJMIX53_RESULTS.md` is
+  mandatory for the release, per A0.2.)
 - All phone interactions stay within C4: install taps, NPU add-on install, share-sheet sends.

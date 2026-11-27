@@ -93,7 +93,7 @@ jobs:
             echo
             echo '```bash'
             echo "cd ~/bitchord-mix && git fetch origin && git checkout ae3 && git pull --ff-only"
-            echo "bash tools/upstream-sync/sync.sh $TAG ae3   # resolve per docs/UPSTREAM_SYNC_PLAYBOOK.md §5"
+            echo "bash tools/upstream-sync/sync.sh $TAG ae3   # resolve per docs/SYNC.md"
             echo '```'
             echo
             cat CONFLICTS.txt

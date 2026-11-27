@@ -36,11 +36,11 @@ class RecipesV2AndLinterTest {
     @Test
     fun all26RecipesParseAndMatchBuiltInCatalogMetadata() {
         val recipes = RecipeRegistry.all()
-        assertEquals(26, recipes.size)
+        assertEquals(27, recipes.size)
         val expectedIds = listOf(
             "S1", "S2", "S3", "S4", "S5", "S6",
             "C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9",
-            "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11",
+            "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
         )
         assertEquals(expectedIds, recipes.map { it.id })
         for (recipe in recipes) {
@@ -53,7 +53,7 @@ class RecipesV2AndLinterTest {
             assertEquals(cat.abruptness, recipe.abruptness, "Abruptness mismatch on ${recipe.id}")
             assertEquals(cat.requiredStems, recipe.requirements.requiredStems, "Stems mismatch on ${recipe.id}")
         }
-        assertEquals(26, RecipeRegistry.toCatalogEntries().size)
+        assertEquals(27, RecipeRegistry.toCatalogEntries().size)
     }
 
     @Test

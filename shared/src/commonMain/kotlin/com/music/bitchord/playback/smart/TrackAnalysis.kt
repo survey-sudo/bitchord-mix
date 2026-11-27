@@ -148,6 +148,8 @@ data class TrackAnalysis(
      * runtime identity; see [TrackAnalysisProvenance].
      */
     val provenance: TrackAnalysisProvenance? = null,
+    /** Measured beat grid from a whole-file model pass; empty for window-only or unknown coverage. */
+    val wholeTrackBeats: List<Double> = emptyList(),
 ) {
     /**
      * Whether this analysis actually describes a track, as opposed to standing

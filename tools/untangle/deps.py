@@ -47,16 +47,16 @@ and volatility inversions:
   app/controller and app/service are glue and are NOT counted as sources.
 
 Emits, deterministically (stdlib only, no `dot` needed):
-  docs/untangle/deps.svg       layered SVG (columns = layers low->high,
+  archive/docs/untangle/deps.svg       layered SVG (columns = layers low->high,
                                aggregated arrows with counts; red dashed =
                                cycle, orange = volatility inversion)
-  docs/untangle/deps_report.md layer edge table, file fan-in/out top 20,
+  archive/docs/untangle/deps_report.md layer edge table, file fan-in/out top 20,
                                cycles, volatility inversions, externals,
                                full file-edge appendix
 
 Usage:
   python3 tools/untangle/deps.py [--repo DIR] [--out-dir DIR]
-Defaults: --repo inferred from script location, --out-dir = <repo>/docs/untangle
+Defaults: --repo inferred from script location, --out-dir = <repo>/archive/docs/untangle
 """
 
 import argparse
@@ -842,11 +842,11 @@ def main(argv=None):
     default_repo = here.parent.parent.parent
     ap.add_argument("--repo", default=str(default_repo))
     ap.add_argument("--out-dir", default=None,
-                    help="default: <repo>/docs/untangle")
+                    help="default: <repo>/archive/docs/untangle")
     args = ap.parse_args(argv)
     repo = Path(args.repo).resolve()
     out_dir = Path(args.out_dir).resolve() if args.out_dir else \
-        (repo / "docs" / "untangle")
+        (repo / "archive" / "docs" / "untangle")
     out_dir.mkdir(parents=True, exist_ok=True)
     res = analyze(repo)
 

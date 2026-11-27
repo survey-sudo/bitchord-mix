@@ -345,14 +345,24 @@ object PairPlanner {
             }
         }
 
-        if (recipe.requiresHarmony && !CamelotKey.areCompatible(
-                request.outTrack.keyCamelot,
-                request.inTrack.keyCamelot,
-                request.outTrack.keyConfidence,
-                request.inTrack.keyConfidence,
-            )
-        ) {
-            return RefusalReason.HARMONY_INCOMPATIBLE to "${recipe.id}: incompatible Camelot keys"
+        if (recipe.requiresHarmony) {
+            val outConf = request.outTrack.keyConfidence
+            val inConf = request.inTrack.keyConfidence
+            // 1.10-mix+1: harmony is only a hard gate when the analyser actually evidenced a key
+            // on both sides. With low key confidence we cannot prove compatibility OR
+            // incompatibility, and treating "unknown" as "incompatible" hard-refuses whole
+            // recipes on real tracks whose key estimate is simply weak. Fall through unevidenced
+            // (never asserting compatibility); the harmony score already contributes neutrally.
+            val evidenced = outConf >= CamelotKey.MIN_KEY_CONFIDENCE && inConf >= CamelotKey.MIN_KEY_CONFIDENCE
+            if (evidenced && !CamelotKey.areCompatible(
+                    request.outTrack.keyCamelot,
+                    request.inTrack.keyCamelot,
+                    outConf,
+                    inConf,
+                )
+            ) {
+                return RefusalReason.HARMONY_INCOMPATIBLE to "${recipe.id}: incompatible Camelot keys"
+            }
         }
 
         if (recipe.isDropRecipe && recipe.requiresInDrop && request.inTrack.structure.drops.isEmpty()) {

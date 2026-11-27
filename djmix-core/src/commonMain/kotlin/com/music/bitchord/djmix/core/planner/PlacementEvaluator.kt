@@ -2,6 +2,10 @@ package com.music.bitchord.djmix.core.planner
 
 import com.music.bitchord.djmix.core.contracts.AbruptnessClass
 import com.music.bitchord.djmix.core.contracts.DjLevel
+import com.music.bitchord.djmix.core.contracts.CurveShapeV2
+import com.music.bitchord.djmix.core.contracts.RecipeAnchor
+import com.music.bitchord.djmix.core.contracts.RecipeStepV2
+import com.music.bitchord.djmix.core.contracts.RecipeFamily
 import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.contracts.SectionType
 import com.music.bitchord.djmix.core.contracts.StemKind
@@ -11,6 +15,9 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
 
 /** Result of evaluating one `(candidate, recipe)` against Part A §4 and handoff PCM rules. */
 internal sealed interface PlacementVerdict {
@@ -18,6 +25,7 @@ internal sealed interface PlacementVerdict {
         val placementScore: Double,
         val vocalOverlapSec: Double,
         val reasons: List<String>,
+        val components: PlacementScoreComponents,
     ) : PlacementVerdict
 
     data class Rejected(
@@ -25,6 +33,11 @@ internal sealed interface PlacementVerdict {
         val detail: String,
     ) : PlacementVerdict
 }
+
+internal data class PlacementScoreComponents(
+    val exitScore: Double, val entryScore: Double, val tempoScore: Double, val harmScore: Double,
+    val energyScore: Double, val geometryBonus: Double, val vocalPenalty: Double, val bassPenalty: Double,
+)
 
 /**
  * Evaluates candidate placements against Part A §4 musical rules and vc91 handoff PCM
@@ -62,6 +75,7 @@ internal object PlacementEvaluator {
         val inBeatMs = TrackSignalOps.beatDurationMs(inTrack)
         val barMs = candidate.barDurationMs
         val phraseMs = TrackSignalOps.phraseBars(outTrack) * barMs
+        val finishedFromMs = finishedMaterialFromMs(outTrack, barMs, phraseMs)
 
         // 1. Overlap length gate.
         if (candidate.overlapBars < recipe.minOverlapBars) {
@@ -71,17 +85,33 @@ internal object PlacementEvaluator {
             )
         }
 
-        // 2. Exit mid-vocal hard reject (Syvenu > 0.5 within +-1 beat of exit).
-        if (recipe.avoidVocalExit) {
+        // S1's straight no-stem overlap starts with OUT at unity and IN at
+        // zero. With complete measured evidence, judge the audible release
+        // rather than treating that start as an immediate cut.
+        val carriedBlend = !recipe.isCut && !recipe.requiresOutLoop &&
+            candidate.exitMs + candidate.overlapDurationMs >= finishedFromMs
+        if (carriedBlend) {
+            carriedVocalRefusal(request, candidate, recipe, outBeatMs)?.let { detail ->
+                return PlacementVerdict.Rejected(RefusalReason.EXIT_MID_VOCAL, detail)
+            }
+        } else if (recipe.avoidVocalExit) {
             val maxOutVocal = TrackSignalOps.maxVocalInWindow(
                 outTrack,
                 candidate.exitMs - outBeatMs,
                 candidate.exitMs + outBeatMs,
             )
-            if (maxOutVocal != null && maxOutVocal > TrackSignalOps.VOCAL_MID_LINE_THRESHOLD) {
+            val continuousS1 = recipe.id == "S1" && (request.preferNoStemVariant || recipe.verifiedS1VocalStemBlend) &&
+                candidate.geometry == TransitionGeometry.STRAIGHT && !recipe.requiresOutLoop &&
+                recipe.family == RecipeFamily.BLEND && recipe.abruptness == AbruptnessClass.SMOOTH &&
+                recipe.fxTags.isEmpty() && !recipe.isCut && !recipe.isDropRecipe && recipe.requiresBeatMatch
+            val releaseVerdict = if (continuousS1) continuousS1VocalSafe(request, candidate, outBeatMs) else null
+            if (releaseVerdict == false ||
+                (releaseVerdict == null && maxOutVocal != null && maxOutVocal > TrackSignalOps.VOCAL_MID_LINE_THRESHOLD)
+            ) {
                 return PlacementVerdict.Rejected(
                     RefusalReason.EXIT_MID_VOCAL,
-                    "Outgoing vocal $maxOutVocal > 0.5 near exit ${candidate.exitMs}ms",
+                    if (releaseVerdict == false) "S1 measured vocal release or overlap unsafe at ${candidate.exitMs}ms"
+                    else "Outgoing vocal $maxOutVocal > 0.5 near exit ${candidate.exitMs}ms",
                 )
             }
         }
@@ -91,6 +121,19 @@ internal object PlacementEvaluator {
             return PlacementVerdict.Rejected(
                 RefusalReason.EXIT_INSIDE_BUILD,
                 "Exit ${candidate.exitMs}ms sits inside a BUILD section",
+            )
+        }
+
+        // 3b. A recipe whose musical identity IS stem separation (acapella mashup / acapella ride /
+        // instrumental bed) cannot deliver that identity without the vocal stem. Running it stem-free
+        // is not a degraded version of the move, it is a different and worse one: two full mixes with
+        // both lead vocals running together, which is the outcome the owner explicitly rejected.
+        // Refuse it rather than quietly relabelling it — a short echo/gate cut is a real handoff.
+        if (request.preferNoStemVariant && recipe.requiredStems.any { it.stem == StemKind.VOCALS }) {
+            return PlacementVerdict.Rejected(
+                RefusalReason.CHOREOGRAPHY_UNAVAILABLE,
+                "${recipe.id}: requires ${StemKind.VOCALS} stem to realise '${recipe.displayName}' " +
+                    "and no stem-free variant exists",
             )
         }
 
@@ -108,13 +151,16 @@ internal object PlacementEvaluator {
         // Leaving mid-track abandons music that could still play; the renderer cannot blend a
         // 0.75..1.35 rate window across a larger gap, so the outgoing deck has to be finished.
         val stretchLimitPct = request.djLevel.maxStretch * 100.0
-        val finishedFromMs = finishedMaterialFromMs(outTrack, barMs, phraseMs)
         if (!recipe.requiresBeatMatch && tempoDeltaPct > stretchLimitPct) {
-            if (candidate.exitMs < finishedFromMs) {
+            val nonStretchFloor = minOf(
+                finishedFromMs,
+                (TrackSignalOps.safeOutEndMs(outTrack) - phraseMs).coerceAtLeast(barMs),
+            )
+            if (candidate.exitMs < nonStretchFloor) {
                 return PlacementVerdict.Rejected(
                     RefusalReason.TEMPO_GAP_EXCEEDED,
                     "unstretchable tempo gap ${fmtPct(tempoDeltaPct)}% > ${fmtPct(stretchLimitPct)}% " +
-                        "requires finished outgoing material (exit ${candidate.exitMs}ms < ${finishedFromMs}ms)",
+                        "requires finished outgoing material (exit ${candidate.exitMs}ms < ${nonStretchFloor}ms)",
                 )
             }
         }
@@ -123,13 +169,16 @@ internal object PlacementEvaluator {
         // positive, measured structural/phrase evidence. A clean tempo stretch does not license
         // abandoning unfinished music, and synthetic periodic downbeats are not evidence: they
         // exist for every track regardless of what the music does. Rejecting here (rather than
-        // merely scoring low) keeps the safe-late last-resort anchor reachable.
+        // merely scoring low) keeps the safe-late last-resort anchor reachable. A blend that
+        // carries the outgoing material through its end does not abandon that material.
         val earlyExitEvidence = if (candidate.exitMs < finishedFromMs) {
             structuralExitEvidence(outTrack, candidate.exitMs, barMs, phraseMs)
         } else {
             null
         }
-        if (candidate.exitMs < finishedFromMs && earlyExitEvidence == null) {
+        if (candidate.exitMs < finishedFromMs &&
+            candidate.exitMs + candidate.overlapDurationMs < finishedFromMs && earlyExitEvidence == null
+        ) {
             return PlacementVerdict.Rejected(
                 RefusalReason.NO_ELIGIBLE_BOUNDARY,
                 "early exit ${candidate.exitMs}ms < finished material ${finishedFromMs}ms lacks " +
@@ -150,10 +199,23 @@ internal object PlacementEvaluator {
                 candidate.entryMs - inBeatMs,
                 candidate.entryMs + inBeatMs,
             )
-            if (maxInVocal != null && maxInVocal > TrackSignalOps.VOCAL_MID_LINE_THRESHOLD) {
+            // Mirror the outgoing-release rule: a stem recipe's authored IN/vocal lane is a real
+            // musical decision, so judge the audible incoming lead rather than the raw track.
+            // Without this, S1 (IN vocal held at zero through SWAP) was refused for a vocal that
+            // the same recipe never plays. Absent/unsupported lane keeps the raw measurement.
+            val inKnots = if (request.preferNoStemVariant) emptyList() else incomingVocalKnots(candidate, recipe)
+            val entryFraction = if (candidate.overlapDurationMs > 0L) {
+                (inBeatMs.toDouble() / candidate.overlapDurationMs).coerceIn(0.0, 1.0)
+            } else 0.0
+            val effectiveInVocal = maxInVocal?.let { raw ->
+                if (inKnots.isEmpty()) raw
+                else (raw * incomingVocalGainAt(inKnots, entryFraction)).toFloat()
+            }
+            if (effectiveInVocal != null && effectiveInVocal > TrackSignalOps.VOCAL_MID_LINE_THRESHOLD) {
                 return PlacementVerdict.Rejected(
                     RefusalReason.ENTRY_MID_VOCAL,
-                    "Incoming vocal $maxInVocal > 0.5 near entry ${candidate.entryMs}ms at ${request.djLevel}",
+                    "Incoming vocal $effectiveInVocal > 0.5 near entry ${candidate.entryMs}ms at ${request.djLevel}" +
+                        if (inKnots.isNotEmpty() && maxInVocal != null && maxInVocal != effectiveInVocal) " (authored IN vocal gain applied; raw $maxInVocal)" else "",
                 )
             }
         }
@@ -227,6 +289,178 @@ internal object PlacementEvaluator {
         )
     }
 
+    private fun carriedVocalRefusal(
+        request: PlannerRequest,
+        candidate: TransitionCandidate,
+        recipe: RecipeCatalogEntry,
+        beatMs: Long,
+    ): String? {
+        val out = request.outTrack
+        val inn = request.inTrack
+        val release = candidate.exitMs + candidate.overlapDurationMs
+        val frame = TrackSignalOps.VOCAL_FRAME_MS
+        val curveEnd = min(out.durationMs, out.vocalPresence50fps.size.toLong() * frame)
+        val end = min(release + beatMs, curveEnd)
+        // A 20 ms frame is shorter than a syllable and flips with boundary jitter;
+        // the preceding beat is song, not the ending. Average the post-release beat,
+        // clamped to the available curve, to judge whether the voice has finished.
+        // For the measured Key Beats boundary the 20 ms frame is 0.518; the
+        // 250 ms mean is 0.432 and the post-release beat mean is below 0.50.
+        if (release < 0L || end <= release) return "Missing measured vocal at release ${release}ms"
+        val first = (release / frame).toInt()
+        val last = ((end - 1L) / frame).toInt()
+        var sum = 0.0
+        for (i in first..last) {
+            val v = out.vocalPresence50fps[i]
+            if (!v.isFinite() || v !in 0f..1f) return "Missing measured vocal at release ${release}ms"
+            sum += v
+        }
+        val mean = sum / (last - first + 1)
+        val gate = TrackSignalOps.VOCAL_MID_LINE_THRESHOLD
+        if (mean > gate) return "Outgoing release vocal mean $mean > 0.5 at ${release}ms"
+
+        val vocalKnots = if (request.preferNoStemVariant) emptyList()
+            else incomingVocalKnots(candidate, recipe)
+        val outKnots = outgoingGainKnots(candidate, recipe, request.preferNoStemVariant)
+        val cap = request.djLevel.maxStretch
+        fun measuredMax(track: TrackAnalysisV3, from: Long, until: Long): Float? {
+            val available = min(track.durationMs, track.vocalPresence50fps.size.toLong() * frame)
+            if (from < 0L || until > available || until <= from) return null
+            var peak = 0f
+            for (i in (from / frame).toInt()..((until - 1L) / frame).toInt()) {
+                val value = track.vocalPresence50fps[i]
+                if (!value.isFinite() || value !in 0f..1f) return null
+                peak = max(peak, value)
+            }
+            return peak
+        }
+        var dt = 0L
+        while (dt < candidate.overlapDurationMs) {
+            val outFrom = candidate.exitMs + (dt * (1.0 - cap)).toLong()
+            val outUntil = candidate.exitMs + (dt * (1.0 + cap)).toLong() + frame
+            val outVocal = measuredMax(out, outFrom, outUntil)
+                ?: return "Missing outgoing vocal evidence during overlap at ${outFrom}ms"
+            val fraction = dt.toDouble() / candidate.overlapDurationMs
+            val next = min(1.0, (dt + frame).toDouble() / candidate.overlapDurationMs)
+            val outGain = maxOf(
+                incomingVocalGainAt(outKnots, fraction),
+                incomingVocalGainAt(outKnots, next),
+                outKnots.filter { it.first in fraction..next }.maxOfOrNull { it.second } ?: 0.0,
+            )
+            if (outVocal * outGain > gate) {
+                val inFrom = candidate.entryMs + (dt * (1.0 - cap)).toLong()
+                val inUntil = candidate.entryMs + (dt * (1.0 + cap)).toLong() + frame
+                val inVocal = measuredMax(inn, inFrom, inUntil)
+                    ?: return "Missing incoming vocal evidence during overlap at ${inFrom}ms"
+                val gain = maxOf(
+                    incomingVocalGainAt(vocalKnots, fraction),
+                    incomingVocalGainAt(vocalKnots, next),
+                    vocalKnots.filter { it.first in fraction..next }.maxOfOrNull { it.second } ?: 0.0,
+                )
+                if (inVocal * gain > gate) return "Two strong leads during overlap at ${candidate.exitMs + dt}ms"
+            }
+            dt += frame
+        }
+        return null
+    }
+
+    /** Resolve supported choreography against this candidate; unsupported lanes get no mitigation. */
+    internal fun incomingVocalKnots(candidate: TransitionCandidate, recipe: RecipeCatalogEntry): List<Pair<Double, Double>> {
+        val lane = recipe.incomingVocalLane ?: return emptyList()
+        return authoredGainKnots(candidate, lane, incoming = true)
+    }
+
+    internal fun outgoingGainKnots(
+        candidate: TransitionCandidate, recipe: RecipeCatalogEntry, noStem: Boolean,
+    ): List<Pair<Double, Double>> {
+        val lane = (if (noStem) recipe.outgoingNoStemGainLane else recipe.outgoingGainLane) ?: return emptyList()
+        return authoredGainKnots(candidate, lane, incoming = false)
+    }
+
+    private fun authoredGainKnots(
+        candidate: TransitionCandidate, lane: RecipeStepV2.LaneCurve, incoming: Boolean,
+    ): List<Pair<Double, Double>> {
+        if (lane.shape !in setOf(CurveShapeV2.LINEAR, CurveShapeV2.EQUAL_POWER_FALL, CurveShapeV2.EQUAL_POWER_RISE) ||
+            lane.points.isEmpty() || candidate.overlapDurationMs <= 0L
+        ) return emptyList()
+        val r = candidate.overlapDurationMs.toDouble()
+        val s = (candidate.swapMs - candidate.exitMs).toDouble().coerceIn(0.0, r)
+        val bar = candidate.barDurationMs.toDouble()
+        fun anchor(a: RecipeAnchor, p: Double): Double? = when (a) {
+            RecipeAnchor.ZERO, RecipeAnchor.IN_AUDIBLE -> 0.0
+            RecipeAnchor.SWAP -> s
+            RecipeAnchor.RELEASE -> r
+            RecipeAnchor.PRE_FRAC -> p.coerceIn(0.0, 1.0) * s
+            RecipeAnchor.POST_FRAC -> s + p.coerceIn(0.0, 1.0) * (r - s)
+            RecipeAnchor.OVERLAP_FRAC -> p.coerceIn(0.0, 1.0) * r
+            RecipeAnchor.A_PLUS_CAPPED_S -> min(s, p * bar)
+            RecipeAnchor.S_PLUS_CAPPED_R -> min(r, s + p * bar)
+            RecipeAnchor.SWAP_BACK_A, RecipeAnchor.SWAP_BACK_ZERO -> max(0.0, s - p * bar)
+            RecipeAnchor.RELEASE_BACK_S -> max(s, r - p * bar)
+            else -> null
+        }
+        val points = ArrayList<Pair<Double, Double>>()
+        for (wp in lane.points) {
+            if (!wp.value.isFinite() || wp.value !in 0f..1f || wp.scaleByFxDepth) return emptyList()
+            val t = wp.time
+            var ms = (anchor(t.anchor, t.param) ?: return emptyList()) +
+                t.offsetBars * bar + t.offsetBeats * bar / 4.0 + t.offsetSec * 1000.0
+            if (!ms.isFinite()) return emptyList()
+            t.minAt?.let { ms = max(ms, anchor(it, 0.0) ?: return emptyList()) }
+            t.maxAt?.let { ms = min(ms, anchor(it, 0.0) ?: return emptyList()) }
+            ms = ms.coerceIn(0.0, r)
+            val fraction = ms / r
+            if (points.isNotEmpty() && fraction < points.last().first) return emptyList()
+            // Clamped anchors and authored cuts can resolve to the same instant.
+            // Match the rendered envelope: the last authored value wins.
+            if (points.isNotEmpty() && fraction == points.last().first) {
+                points[points.lastIndex] = fraction to wp.value.toDouble()
+            } else {
+                points += fraction to wp.value.toDouble()
+            }
+        }
+        if (lane.holdNeutralAtStart && points.first().first * r > 2.0) points.add(0, 0.0 to 1.0)
+        if (!incoming && points.first().first * r <= 2.0 && points.first().second != 1.0) return emptyList()
+        if (incoming && lane.ensureNeutralAtReleaseForIn && points.last().second != 1.0) {
+            if (points.last().first >= 1.0) return emptyList()
+            points += 1.0 to 1.0
+        }
+        if (lane.shape == CurveShapeV2.LINEAR || points.size < 2) return points
+        // RecipeInterpreter expands equal-power curves into piecewise-linear
+        // envelope knots; reproduce its step count rather than approximating cosine.
+        val expanded = ArrayList<Pair<Double, Double>>()
+        expanded += points.first()
+        val steps = lane.steps.coerceIn(2, 32)
+        for (i in 1 until points.size) {
+            val (x0, y0) = points[i - 1]
+            val (x1, y1) = points[i]
+            if ((x1 - x0) * r <= 5.0 || abs(y1 - y0) <= 0.0001) {
+                expanded += points[i]
+                continue
+            }
+            for (k in 1..steps) {
+                val u = k.toDouble() / steps
+                val w = if (lane.shape == CurveShapeV2.EQUAL_POWER_RISE) sin(u * PI / 2.0)
+                    else 1.0 - cos(u * PI / 2.0)
+                expanded += (x0 + (x1 - x0) * u) to (y0 + (y1 - y0) * w.toFloat())
+            }
+        }
+        return expanded
+    }
+
+    internal fun incomingVocalGainAt(knots: List<Pair<Double, Double>>, fraction: Double): Double {
+        if (knots.isEmpty()) return 1.0
+        if (fraction <= knots.first().first) return knots.first().second
+        for (i in 1 until knots.size) {
+            val (x1, y1) = knots[i]
+            if (fraction <= x1) {
+                val (x0, y0) = knots[i - 1]
+                return y0 + (y1 - y0) * (fraction - x0) / (x1 - x0)
+            }
+        }
+        return knots.last().second
+    }
+
     /**
      * Validates that exit, entry, and the full overlap stay inside `audibleEndMs` (with 60 ms
      * container EOF safety) and inside supplied `outDecodeRangeMs` / `inDecodeRangeMs`.
@@ -272,6 +506,23 @@ internal object PlacementEvaluator {
             }
         }
         return null
+    }
+
+    /** Score diagnostics only; does not imply that a candidate passed the hard gates. */
+    internal fun scoreForDiagnostics(
+        request: PlannerRequest, candidate: TransitionCandidate, recipe: RecipeCatalogEntry,
+        tempoDeltaPct: Double, harmonyScore: Double,
+    ): PlacementVerdict.Accepted {
+        val out = request.outTrack
+        val inn = request.inTrack
+        val rate = if (recipe.requiresBeatMatch && out.bpm > 1.0 && inn.bpm > 1.0) {
+            ((inn.bpm / TrackSignalOps.alignedFold(out.bpm, inn.bpm)) / out.bpm).coerceIn(0.75, 1.35)
+        } else 1.0
+        return scoreAccepted(
+            request, candidate, recipe, tempoDeltaPct, harmonyScore, rate,
+            measureBassClashMs(out, inn, candidate.exitMs, candidate.entryMs, candidate.overlapDurationMs, rate),
+            TrackSignalOps.phraseBars(out) * candidate.barDurationMs, candidate.barDurationMs,
+        )
     }
 
     private fun scoreAccepted(
@@ -322,14 +573,29 @@ internal object PlacementEvaluator {
 
         // Early exits are allowed only with positive structural/phrase evidence, and the
         // retention preference is bounded by how much usable music the exit actually discards.
-        if (lastChorusOrDropEnd > 0L && candidate.exitMs < lastChorusOrDropEnd &&
+        // Use finishedMaterialFromMs (not only labelled CHORUS/DROP sections) so tracks whose
+        // final verse/ending lacks a CHORUS label still penalize abandoning remaining music.
+        val finishedEndMs = finishedMaterialFromMs(outTrack, barMs, phraseMs)
+        val releaseEndMs = candidate.exitMs + candidate.overlapDurationMs
+        val retentionTargetMs = maxOf(lastChorusOrDropEnd, finishedEndMs)
+        val abandonedMs = if (lastChorusOrDropEnd > 0L && candidate.exitMs < lastChorusOrDropEnd &&
             lastChorusOrDropEnd < TrackSignalOps.safeOutEndMs(outTrack) - barMs
         ) {
-            val retainedMs = (lastChorusOrDropEnd - candidate.exitMs).coerceAtLeast(0L)
-            val retentionCost = (EARLY_EXIT_RETENTION_COST * (retainedMs.toDouble() / phraseMs).coerceAtMost(4.0))
-                .coerceAtMost(EARLY_EXIT_RETENTION_CAP)
+            (lastChorusOrDropEnd - candidate.exitMs).coerceAtLeast(0L)
+        } else if (retentionTargetMs > 0L && releaseEndMs < retentionTargetMs - barMs) {
+            (retentionTargetMs - releaseEndMs).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        if (abandonedMs > 0L) {
+            val abandonedPhrases = abandonedMs.toDouble() / phraseMs
+            val retentionCost = (EARLY_EXIT_RETENTION_COST * abandonedPhrases.coerceAtMost(4.0))
+                .coerceAtMost(EARLY_EXIT_RETENTION_CAP) +
+                if (abandonedPhrases > 2.0) min(0.24, (abandonedPhrases - 2.0) * 0.12) else 0.0
             exitScore -= retentionCost
-            if (structuralEvidence != null) {
+            if (structuralEvidence != null && lastChorusOrDropEnd > 0L && candidate.exitMs < lastChorusOrDropEnd &&
+                abandonedPhrases <= 2.0
+            ) {
                 exitScore += EARLY_EXIT_EVIDENCE_BONUS
                 reasons += "earned early exit: $structuralEvidence"
             }
@@ -338,15 +604,21 @@ internal object PlacementEvaluator {
         // Prefer leaving >= 1 full phrase of outgoing music after swap (for non-cuts).
         val postSwapMusicMs = (outTrack.audibleEndMs - candidate.swapMs).coerceAtLeast(0L)
         if (!recipe.isCut) {
-            if (postSwapMusicMs >= phraseMs) {
+            val carriedBlend = !recipe.requiresOutLoop && releaseEndMs >= finishedEndMs
+            if (carriedBlend) {
                 exitScore += 0.14
             } else {
-                exitScore -= 0.22
+                if (postSwapMusicMs >= phraseMs) {
+                    exitScore += 0.14
+                } else {
+                    exitScore -= 0.22
+                }
             }
         }
 
-        // Prefer EDM/FX/DROP exit at breakdown end.
+        // Prefer EDM/FX/DROP exit at breakdown end — only near the actual ending, never mid-song.
         if ((recipe.preferBreakdownExit || recipe.id.startsWith("F")) &&
+            abandonedMs <= phraseMs &&
             outTrack.structure.breakdowns.any { abs(it.endMs - candidate.exitMs) <= barMs / 2L }
         ) {
             exitScore += 0.14
@@ -374,13 +646,34 @@ internal object PlacementEvaluator {
         val rawVocalOverlapSec = measureVocalOverlapSec(
             outTrack, inTrack, candidate.exitMs, candidate.entryMs, candidate.overlapDurationMs, stretchFactor,
         )
-        val stemVocalMitigation = if (!request.preferNoStemVariant && recipe.requiredStems.any { it.stem == StemKind.VOCALS }) {
-            0.35
-        } else {
-            1.0
-        }
-        val effectiveVocalOverlapSec = rawVocalOverlapSec * stemVocalMitigation
-        val vocalPenalty = 0.22 * min(effectiveVocalOverlapSec, 4.0)
+        val vocalKnots = if (request.preferNoStemVariant) emptyList() else incomingVocalKnots(candidate, recipe)
+        val outKnots = outgoingGainKnots(candidate, recipe, request.preferNoStemVariant)
+        val effectiveVocalOverlapSec = measureVocalOverlapSec(
+            outTrack, inTrack, candidate.exitMs, candidate.entryMs, candidate.overlapDurationMs,
+            stretchFactor, incomingVocalKnots = vocalKnots, outgoingGainKnots = outKnots,
+        )
+        // A longer smooth blend should not lose merely because it has more
+        // seconds of weak detector overlap. Rank its actual outgoing release
+        // as well, while still charging for simultaneous strong lead beds.
+        // Missing release evidence retains the original conservative score.
+        val smoothDryBlend = request.preferNoStemVariant && recipe.family == RecipeFamily.BLEND &&
+            recipe.abruptness == AbruptnessClass.SMOOTH && recipe.fxTags.isEmpty() &&
+            !recipe.requiresOutLoop && !recipe.isCut
+        val releaseMs = candidate.exitMs + candidate.overlapDurationMs
+        val releaseVocal = if (smoothDryBlend) meanVocalInWindow(
+            outTrack, releaseMs - 2L * TrackSignalOps.beatDurationMs(outTrack), releaseMs,
+        ) else null
+        val incomingMeasured = smoothDryBlend && meanVocalInWindow(
+            inTrack, candidate.entryMs, candidate.entryMs + (candidate.overlapDurationMs * stretchFactor).toLong(),
+        ) != null
+        val vocalPenalty = if (releaseVocal != null && incomingMeasured && candidate.overlapDurationMs > 0L) {
+            val strongOverlap = measureVocalOverlapSec(
+                outTrack, inTrack, candidate.exitMs, candidate.entryMs,
+                candidate.overlapDurationMs, stretchFactor, TrackSignalOps.VOCAL_MID_LINE_THRESHOLD, vocalKnots, outKnots,
+            )
+            0.22 * (effectiveVocalOverlapSec / (candidate.overlapDurationMs / 1000.0)).coerceIn(0.0, 1.0) +
+                0.22 * min(strongOverlap, 4.0) + releaseVocal
+        } else 0.22 * min(effectiveVocalOverlapSec, 4.0)
 
         val bassFraction = if (candidate.overlapDurationMs > 0L) {
             (bassClashingMs.toDouble() / candidate.overlapDurationMs).coerceIn(0.0, 1.0)
@@ -426,7 +719,57 @@ internal object PlacementEvaluator {
             placementScore = total,
             vocalOverlapSec = rawVocalOverlapSec,
             reasons = reasons,
+            components = PlacementScoreComponents(
+                exitScore, entryScore, tempoScore, harmScore, energyScore, geometryBonus, vocalPenalty, bassPenalty,
+            ),
         )
+    }
+
+    /**
+     * Null preserves the old exit-start gate when either curve is incomplete.
+     * Bound incoming source positions by the existing DJ-level rate cap:
+     * actual shared knots can differ from the planner's nominal stretch.
+     */
+    private fun continuousS1VocalSafe(
+        request: PlannerRequest,
+        candidate: TransitionCandidate,
+        beatMs: Long,
+    ): Boolean? {
+        val out = request.outTrack
+        val inn = request.inTrack
+        val release = candidate.exitMs + candidate.overlapDurationMs
+        val cap = request.djLevel.maxStretch
+        val outSpread = kotlin.math.ceil(candidate.overlapDurationMs * cap).toLong()
+        val maxInEnd = candidate.entryMs + (candidate.overlapDurationMs * (1.0 + cap)).toLong() + TrackSignalOps.VOCAL_FRAME_MS
+        fun covered(track: TrackAnalysisV3, from: Long, until: Long): Boolean {
+            if (from < 0L || until <= from || until > track.durationMs ||
+                until > track.vocalPresence50fps.size.toLong() * TrackSignalOps.VOCAL_FRAME_MS
+            ) return false
+            val first = (from / TrackSignalOps.VOCAL_FRAME_MS).toInt()
+            val last = ((until - 1) / TrackSignalOps.VOCAL_FRAME_MS).toInt()
+            return (first..last).all { track.vocalPresence50fps[it].let { v -> v.isFinite() && v in 0f..1f } }
+        }
+        if (!covered(out, candidate.exitMs, release + outSpread + beatMs) ||
+            !covered(inn, candidate.entryMs, maxInEnd)
+        ) return null
+        val gate = TrackSignalOps.VOCAL_MID_LINE_THRESHOLD
+        if ((TrackSignalOps.maxVocalInWindow(out, candidate.exitMs, candidate.exitMs + beatMs + (beatMs * cap).toLong()) ?: return null) > gate ||
+            (TrackSignalOps.maxVocalInWindow(out, release - beatMs - outSpread, release + beatMs + outSpread) ?: return null) > gate
+        ) return false
+        var dt = 0L
+        while (dt < candidate.overlapDurationMs) {
+            val outFrom = candidate.exitMs + (dt * (1.0 - cap)).toLong()
+            val outUntil = candidate.exitMs + (dt * (1.0 + cap)).toLong() + TrackSignalOps.VOCAL_FRAME_MS
+            val outVocal = TrackSignalOps.maxVocalInWindow(out, outFrom, outUntil) ?: return null
+            if (outVocal > gate) {
+                val inFrom = candidate.entryMs + (dt * (1.0 - cap)).toLong()
+                val inUntil = candidate.entryMs + (dt * (1.0 + cap)).toLong() + TrackSignalOps.VOCAL_FRAME_MS
+                val incoming = TrackSignalOps.maxVocalInWindow(inn, inFrom, inUntil) ?: return null
+                if (incoming > gate) return false
+            }
+            dt += TrackSignalOps.VOCAL_FRAME_MS
+        }
+        return true
     }
 
     private fun fmtPct(value: Double): String = ((value * 10.0).roundToInt() / 10.0).toString()
@@ -493,19 +836,29 @@ internal object PlacementEvaluator {
      * candidate generator actually uses. This does not invent a new limit: it only moves the
      * fallback onto an existing anchor, and only when there is no analysed structure at all.
      */
-    private fun finishedMaterialFromMs(outTrack: TrackAnalysisV3, barMs: Long, phraseMs: Long): Long {
+    internal fun finishedMaterialFromMs(outTrack: TrackAnalysisV3, barMs: Long, phraseMs: Long): Long {
         val safeEnd = TrackSignalOps.safeOutEndMs(outTrack)
-        val lastPeakEnd = outTrack.structure.sections
+        val lastPeakSectionEnd = outTrack.structure.sections
             .filter {
                 it.type == SectionType.CHORUS || it.type == SectionType.POST_CHORUS ||
                     it.type == SectionType.HOOK || it.type == SectionType.DROP
             }
             .maxOfOrNull { it.endMs } ?: 0L
-        if (lastPeakEnd > 0L) return lastPeakEnd.coerceAtMost(safeEnd)
+        val lastDropMs = outTrack.structure.drops.maxOfOrNull { it.timeMs } ?: 0L
+        // A drop marks the start of material, not its end. Preserve the historical
+        // peak-section behaviour when a labelled peak exists.
+        val dropEnd = if (lastPeakSectionEnd == 0L && lastDropMs > 0L) {
+            outTrack.structure.sections.firstOrNull {
+                lastDropMs >= it.startMs && lastDropMs < it.endMs && it.type != SectionType.SILENCE
+            }?.endMs ?: lastDropMs
+        } else lastDropMs
+        val lastPeakEnd = maxOf(lastPeakSectionEnd, dropEnd)
+        if (lastPeakEnd > 0L) return lastPeakEnd.coerceAtLeast(barMs)
+        val mixableFloor = (safeEnd - phraseMs).coerceAtLeast(barMs)
         val outro = outTrack.structure.sections.firstOrNull {
             it.type == SectionType.OUTRO || it.type == SectionType.FADE_OUT
         }
-        if (outro != null) return outro.startMs.coerceAtMost(safeEnd)
+        if (outro != null) return minOf(outro.startMs, mixableFloor).coerceAtLeast(barMs)
         // No usable structure: leave at least one full phrase of outgoing music, snapped to the
         // last phrase-grid anchor at or before that point so a candidate can actually land there.
         val raw = (safeEnd - phraseMs).coerceAtLeast(barMs)
@@ -520,6 +873,9 @@ internal object PlacementEvaluator {
         entryMs: Long,
         overlapMs: Long,
         inRate: Double,
+        threshold: Float = TrackSignalOps.VOCAL_SILENT_THRESHOLD,
+        incomingVocalKnots: List<Pair<Double, Double>> = emptyList(),
+        outgoingGainKnots: List<Pair<Double, Double>> = emptyList(),
     ): Double {
         if (outTrack.vocalPresence50fps.isEmpty() || inTrack.vocalPresence50fps.isEmpty() || overlapMs <= 0L) {
             return 0.0
@@ -532,7 +888,9 @@ internal object PlacementEvaluator {
             val inV = TrackSignalOps.vocalAtMs(inTrack, entryMs + (dt * inRate).toLong())
             if (outV != null && inV != null) {
                 totalSamples++
-                if (outV > TrackSignalOps.VOCAL_SILENT_THRESHOLD && inV > TrackSignalOps.VOCAL_SILENT_THRESHOLD) {
+                val gain = incomingVocalGainAt(incomingVocalKnots, dt.toDouble() / overlapMs)
+                val outGain = incomingVocalGainAt(outgoingGainKnots, dt.toDouble() / overlapMs)
+                if (outV * outGain > threshold && inV * gain > threshold) {
                     overlapCount++
                 }
             }
@@ -540,6 +898,21 @@ internal object PlacementEvaluator {
         }
         if (totalSamples == 0) return 0.0
         return (overlapCount * SAMPLE_STEP_MS) / 1000.0
+    }
+
+    private fun meanVocalInWindow(track: TrackAnalysisV3, fromMs: Long, toMs: Long): Double? {
+        if (fromMs < 0L || toMs <= fromMs || toMs > track.vocalPresence50fps.size * TrackSignalOps.VOCAL_FRAME_MS) return null
+        var sum = 0.0
+        var count = 0
+        var t = fromMs
+        while (t < toMs) {
+            val value = TrackSignalOps.vocalAtMs(track, t) ?: return null
+            if (!value.isFinite()) return null
+            sum += value
+            count++
+            t += SAMPLE_STEP_MS
+        }
+        return if (count > 0) sum / count else null
     }
 
     private fun measureBassClashMs(

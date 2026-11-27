@@ -20,7 +20,7 @@ class FrozenRecipeCompilerTest {
 
     @Test
     fun everyExactCatalogIdCompilesItsOwnRecipeAndBothVariantsOnACompleteFixture() {
-        val ids = (1..6).map { "S$it" } + (1..9).map { "C$it" } + (1..11).map { "F$it" }
+        val ids = (1..6).map { "S$it" } + (1..9).map { "C$it" } + (1..12).map { "F$it" }
         assertEquals(ids, RecipeRegistry.all().map { it.id })
         for (id in ids) {
             val recipe = requireNotNull(RecipeRegistry.builtIn(id))

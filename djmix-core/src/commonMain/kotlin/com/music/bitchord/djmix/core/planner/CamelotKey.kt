@@ -69,7 +69,8 @@ data class CamelotKey(
         const val CLASH_SCORE: Double = 0.25
         const val UNKNOWN_SCORE: Double = 0.60
         private const val ENERGY_BOOST_STEPS: Int = 7
-        private const val MIN_KEY_CONFIDENCE: Float = 0.35f
+        /** Minimum key confidence for a compatibility claim to be considered evidenced. */
+        const val MIN_KEY_CONFIDENCE: Float = 0.35f
 
         /** Parses Camelot notation `"1A".."12B"` (case-insensitive, trimmed), or returns null. */
         fun parse(notation: String?): CamelotKey? {

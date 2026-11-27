@@ -5,6 +5,7 @@ import com.music.bitchord.djmix.core.contracts.DeckStemRequirement
 import com.music.bitchord.djmix.core.contracts.DjLevel
 import com.music.bitchord.djmix.core.contracts.RecipeFamily
 import com.music.bitchord.djmix.core.contracts.RecipeFxType
+import com.music.bitchord.djmix.core.contracts.RecipeStepV2
 import com.music.bitchord.djmix.core.contracts.SectionType
 import com.music.bitchord.djmix.core.contracts.StructureSectionV3
 import com.music.bitchord.djmix.core.contracts.TimeRangeMs
@@ -89,6 +90,12 @@ data class RecipeCatalogEntry(
     val preferPostSwapPhraseBars: Int = 4,
     val genreAffinity: Map<String, Double> = emptyMap(),
     val enabled: Boolean = true,
+    /** Catalog-verified S1 shape: original dry controls plus an attenuating IN vocal stem. */
+    val verifiedS1VocalStemBlend: Boolean = false,
+    /** Authored stem lane; its anchors are resolved against each candidate's actual swap. */
+    val incomingVocalLane: RecipeStepV2.LaneCurve? = null,
+    val outgoingGainLane: RecipeStepV2.LaneCurve? = null,
+    val outgoingNoStemGainLane: RecipeStepV2.LaneCurve? = null,
 )
 
 /**

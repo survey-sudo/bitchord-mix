@@ -268,9 +268,12 @@ class MixExecutor(
                 return state to emptyList()
             }
             val previous = state
+            val timedEvent = if (event is MixEvent.Tick && event.elapsedMs == null) {
+                event.copy(elapsedMs = monotonicClockMs())
+            } else event
             // A skip names the audible track before reduction/effects can advance the pair.
             recordPostCompletionSkip(previous, event, changes)
-            val (next, initialEffects) = MixMachine.reduce(previous, event, config)
+            val (next, initialEffects) = MixMachine.reduce(previous, timedEvent, config)
             val policyRefusal = policyRefusal(previous, event)
             // `PrepAbandoned` is already a typed, generation-scoped prep outcome: rewriting it into
             // the generationless `RendererError` would launder a stale refusal into the live pair.

@@ -77,7 +77,7 @@ tools/audition/
 tools/soak/
 tools/untangle/
 docs/adr/
-docs/untangle/
+archive/docs/untangle/
 docs/quality/
 tools/audit-apk.sh
 tools/vc75-gate.sh

@@ -69,7 +69,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Executors
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -395,7 +397,14 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         isOverheated = { overheated },
         playbackFirst = ::playbackFirst,
         yieldOrStopped = ::yieldOrStopped,
-        canUseWindowedStems = { npuStemBridge.canUseWindowedStems() },
+        canUseWindowedStems = {
+            AutomixV2Stems.enabled && AutomixV2Stems.fourStemEnabled &&
+                npuStemBridge.canUseWindowedStems() && !released && !stopped && !overheated &&
+                !PrepThermalGate.shouldPause(PrepThermalGate.currentStatus(context)) && elapsedNow() >= yieldUntilElapsed
+        },
+        separateBoundaryStems = { trackId, mono, rate, start, abort ->
+            stemSeparator.forTrack(trackId, abort).separate(mono, mono, rate, start)
+        },
         elapsedNow = ::elapsedNow,
         copyToRead = { trackId, uri, durationSeconds -> headAnalyzer.copyToRead(trackId, uri, durationSeconds) },
     )
@@ -485,7 +494,34 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
     }
 
     private val executor = wholeTrackExecutor()
+    private val boundaryVocalExecutor = ThreadPoolExecutor(
+        1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue<Runnable>(1),
+        { runnable -> Thread(runnable, "djmix-boundary-vocals").apply { isDaemon = true; priority = Thread.MIN_PRIORITY } },
+    )
     private val lookaheadQueued = AtomicBoolean(false)
+
+    /** Publish/store baseline readiness first; optional SCNet must never own a prep deadline. */
+    private fun queueBoundaryVocalRefinement(trackId: String, uri: Uri, baseline: TrackAnalysis) {
+        if (!baseline.isUsable || backgroundRefused() || !npuStemBridge.canUseWindowedStems() ||
+            AutomixModels.verifiedPathOrNull(AutomixModels.SCNET) == null) return
+        runCatching {
+            boundaryVocalExecutor.execute {
+                runCatching {
+                    val abort = { released || stopped || trackId in cancelled || results[trackId] !== baseline }
+                    val refined = wholeTrackPipeline.refineBoundaryVocals(trackId, uri, baseline, abort)
+                    if (refined === baseline || abort() || !results.replace(trackId, baseline, refined)) return@runCatching
+                    PhraseMaps.get(trackId)?.let { map -> PhraseMaps.put(trackId, SongMapEnrichment.enrich(map, refined)) }
+                    if (trackId !in provisional && trackId !in sourcePending) {
+                        runCatching { store.save(trackId, refined) }
+                            .onFailure { AnalysisLog.warn("SCNet legacy analysis save failed for $trackId", it) }
+                        runCatching { storeBridge.persistToDjmixStore(trackId, refined) }
+                            .onFailure { AnalysisLog.warn("SCNet djmix analysis save failed for $trackId", it) }
+                    }
+                    emitUpdate(trackId)
+                }.onFailure { AnalysisLog.warn("Optional SCNet analysis failed for $trackId", it) }
+            }
+        }.onFailure { AnalysisLog.warn("Optional SCNet analysis deferred for $trackId", it) }
+    }
 
     /** One optional next+1 pass, admitted only after foreground analyses drain. */
     fun requestLookahead(trackId: String, uri: Uri, durationSeconds: Double): Boolean {
@@ -988,6 +1024,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                             }
                             restoreAttempted.add(trackId)
                             emitUpdate(trackId)
+                            queueBoundaryVocalRefinement(trackId, analysisUri, whole)
                         } else if (outcome.aborted) {
                             // Priority/cancellation abort: the grid-ready intermediate stays.
                         } else if (outcome.decodedShort &&
@@ -1323,6 +1360,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         } catch (_: Throwable) {
         }
         executor.shutdownNow()
+        boundaryVocalExecutor.shutdownNow()
         headExecutor.shutdownNow()
         ioExecutor.shutdownNow()
         sourceResolutionScope.cancel()

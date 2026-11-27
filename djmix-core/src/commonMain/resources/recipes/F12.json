@@ -1,0 +1,891 @@
+{
+  "schema": 2,
+  "id": "F12",
+  "name": "Bass trade",
+  "description": "Bass trade / sol-v2: hold the outgoing fader through the downbeat, overlap the dry bass shelves with unequal timing, then ease the outgoing mids and highs out.",
+  "level": "FESTIVAL",
+  "family": "SWAP",
+  "abruptness": "SMOOTH",
+  "requirements": {
+    "maxTempoGap": 1.0,
+    "requiresBeatMatch": false,
+    "requiresHarmony": false,
+    "genreAffinity": {
+      "DANCE": 0.24,
+      "POP": 0.2,
+      "HIPHOP": 0.18,
+      "ROCK": 0.16
+    },
+    "requiresDrops": false,
+    "requiresOutDrop": false,
+    "requiresOutLoop": false,
+    "requiredStems": [],
+    "minStemCount": 0,
+    "minGridConfidence": 0.5,
+    "minOverlapBars": 2.0,
+    "requiredCapabilities": [],
+    "requiresTempoOrGenreJump": false
+  },
+  "lengthOptionsBars": [
+    2,
+    4
+  ],
+  "placementPrefs": {
+    "swapRule": "BAR_9_OR_MID",
+    "preferOutroExit": true,
+    "preferIntroEntry": true,
+    "preferDropEntry": false,
+    "maxEntrySkipBars": 0,
+    "avoidVocalExit": true,
+    "avoidVocalEntry": true,
+    "avoidBuildExit": true,
+    "preferPostSwapPhraseBars": 4
+  },
+  "steps": [
+    {
+      "type": "lane_curve",
+      "deck": "IN",
+      "kind": "GAIN",
+      "shape": "EQUAL_POWER_RISE",
+      "points": [
+        {
+          "time": {
+            "anchor": "IN_AUDIBLE"
+          },
+          "value": 0.0
+        },
+        {
+          "time": {
+            "anchor": "SWAP_BACK_A",
+            "param": 0.5
+          },
+          "value": 0.0
+        },
+        {
+          "time": {
+            "anchor": "SWAP"
+          },
+          "value": 0.92
+        },
+        {
+          "time": {
+            "anchor": "S_PLUS_CAPPED_R",
+            "param": 0.5
+          },
+          "value": 1.0
+        }
+      ]
+    },
+    {
+      "type": "lane_curve",
+      "deck": "OUT",
+      "kind": "GAIN",
+      "shape": "EQUAL_POWER_FALL",
+      "points": [
+        {
+          "time": {
+            "anchor": "SWAP"
+          },
+          "value": 1.0
+        },
+        {
+          "time": {
+            "anchor": "S_PLUS_CAPPED_R",
+            "param": 1.5
+          },
+          "value": 0.0
+        }
+      ]
+    },
+    {
+      "type": "swap_lows",
+      "at": {
+        "anchor": "SWAP"
+      },
+      "widthBeats": 0.25,
+      "inLowBeforeDb": -24.0,
+      "outLowAfterDb": -24.0,
+      "useBassStems": true
+    }
+  ],
+  "noStemSteps": [
+    {
+      "type": "enable_isolator"
+    },
+    {
+      "type": "lane_curve",
+      "deck": "IN",
+      "kind": "GAIN",
+      "shape": "EQUAL_POWER_RISE",
+      "points": [
+        {
+          "time": {
+            "anchor": "IN_AUDIBLE"
+          },
+          "value": 0.0
+        },
+        {
+          "time": {
+            "anchor": "SWAP_BACK_A",
+            "param": 0.5
+          },
+          "value": 0.0
+        },
+        {
+          "time": {
+            "anchor": "SWAP"
+          },
+          "value": 0.92
+        },
+        {
+          "time": {
+            "anchor": "S_PLUS_CAPPED_R",
+            "param": 0.5
+          },
+          "value": 1.0
+        }
+      ]
+    },
+    {
+      "type": "lane_curve",
+      "deck": "OUT",
+      "kind": "GAIN",
+      "shape": "LINEAR",
+      "holdNeutralAtStart": true,
+      "points": [
+        {
+          "time": {
+            "anchor": "ZERO"
+          },
+          "value": 1.0
+        },
+        {
+          "time": {
+            "anchor": "POST_FRAC",
+            "param": 0.050632911
+          },
+          "value": 1.0
+        },
+        {
+          "time": {
+            "anchor": "POST_FRAC",
+            "param": 0.109968354
+          },
+          "value": 0.98877
+        },
+        {
+          "time": {
+            "anchor": "POST_FRAC",
+            "param": 0.169303797
+          },
+          "value": 0.957031
+        },
+        {
+          "time": {
+            "anchor": "POST_FRAC",
+            "param": 0.228639241
+          },
+          "value": 0.907715
+        },
+        {
+          "time": {
+            "anchor": "POST_FRAC",
+            "param": 0.287974684
+          },
+          "value": 0.84375
+        },
+        {
+          "time": {
+            "anchor": "POST_FRAC",
+            "param": 0.347310127
+          },
+          "value": 0.768066
+        },
+        {
+          "time": {
+            "anchor": "POST_FRAC",
+            "param": 0.40664557
+          },
+          "value": 0.683594
+        },
+        {
+          "time": {
+            "anchor": "POST_FRAC",
+            "param": 0.465981013
+          },
+          "value": 0.593262
+        },
+        {
+          "time": {
+            "anchor": "POST_FRAC",
+            "param": 0.525316456
+          },
+          "value": 0.5
+        },
+        {
+          "time": {
+            "anchor": "POST_FRAC",
+            "param": 0.584651899
+          },
+          "value": 0.406738
+        },
+        {
+          "time": {
+            "anchor": "POST_FRAC",
+            "param": 0.643987342
+          },
+          "value": 0.316406
+        },
+        {
+          "time": {
+            "anchor": "POST_FRAC",
+            "param": 0.703322785
+          },
+          "value": 0.231934
+        },
+        {
+          "time": {
+            "anchor": "POST_FRAC",
+            "param": 0.762658228
+          },
+          "value": 0.15625
+        },
+        {
+          "time": {
+            "anchor": "POST_FRAC",
+            "param": 0.821993671
+          },
+          "value": 0.092285
+        },
+        {
+          "time": {
+            "anchor": "POST_FRAC",
+            "param": 0.881329114
+          },
+          "value": 0.042969
+        },
+        {
+          "time": {
+            "anchor": "POST_FRAC",
+            "param": 0.940664557
+          },
+          "value": 0.01123
+        },
+        {
+          "time": {
+            "anchor": "RELEASE"
+          },
+          "value": 0.0
+        }
+      ]
+    },
+    {
+      "type": "lane_curve",
+      "deck": "OUT",
+      "kind": "LOW_DB",
+      "shape": "LINEAR",
+      "holdNeutralAtStart": true,
+      "points": [
+        {
+          "time": {
+            "anchor": "ZERO"
+          },
+          "value": 0
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": -0.055
+          },
+          "value": 0.0
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": -0.049375
+          },
+          "value": 0.150391
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": -0.04375
+          },
+          "value": 0.546875
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": -0.038125
+          },
+          "value": 1.107422
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": -0.0325
+          },
+          "value": 1.75
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": -0.026875
+          },
+          "value": 2.392578
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": -0.02125
+          },
+          "value": 2.953125
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": -0.015625
+          },
+          "value": 3.349609
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": -0.01
+          },
+          "value": 3.5
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": -0.00275
+          },
+          "value": 3.155671
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.0045
+          },
+          "value": 2.203704
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.01175
+          },
+          "value": 0.765625
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.019
+          },
+          "value": -1.037037
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.02625
+          },
+          "value": -3.082755
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.0335
+          },
+          "value": -5.25
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.04075
+          },
+          "value": -7.417245
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.048
+          },
+          "value": -9.462963
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.05525
+          },
+          "value": -11.265625
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.0625
+          },
+          "value": -12.703704
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.06975
+          },
+          "value": -13.655671
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.077
+          },
+          "value": -14.0
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.0933
+          },
+          "value": -14.28
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.1096
+          },
+          "value": -15.04
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.1259
+          },
+          "value": -16.16
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.1422
+          },
+          "value": -17.52
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.1585
+          },
+          "value": -19.0
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.1748
+          },
+          "value": -20.48
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.1911
+          },
+          "value": -21.84
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.2074
+          },
+          "value": -22.96
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.2237
+          },
+          "value": -23.72
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.24
+          },
+          "value": -24.0
+        }
+      ]
+    },
+    {
+      "type": "lane_curve",
+      "deck": "IN",
+      "kind": "LOW_DB",
+      "shape": "LINEAR",
+      "holdNeutralAtStart": false,
+      "points": [
+        {
+          "time": {
+            "anchor": "ZERO"
+          },
+          "value": -24
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": -0.12
+          },
+          "value": -24.0
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": -0.11
+          },
+          "value": -23.645833
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": -0.1
+          },
+          "value": -22.666667
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": -0.09
+          },
+          "value": -21.1875
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": -0.08
+          },
+          "value": -19.333333
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": -0.07
+          },
+          "value": -17.229167
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": -0.06
+          },
+          "value": -15.0
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": -0.05
+          },
+          "value": -12.770833
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": -0.04
+          },
+          "value": -10.666667
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": -0.03
+          },
+          "value": -8.8125
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": -0.02
+          },
+          "value": -7.333333
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": -0.01
+          },
+          "value": -6.354167
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.0
+          },
+          "value": -6.0
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.004375
+          },
+          "value": -5.742188
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.00875
+          },
+          "value": -5.0625
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.013125
+          },
+          "value": -4.101562
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.0175
+          },
+          "value": -3.0
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.021875
+          },
+          "value": -1.898438
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.02625
+          },
+          "value": -0.9375
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.030625
+          },
+          "value": -0.257812
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.035
+          },
+          "value": 0.0
+        }
+      ]
+    },
+    {
+      "type": "lane_curve",
+      "deck": "OUT",
+      "kind": "MID_DB",
+      "shape": "LINEAR",
+      "holdNeutralAtStart": true,
+      "points": [
+        {
+          "time": {
+            "anchor": "ZERO"
+          },
+          "value": 0
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.06
+          },
+          "value": 0.0
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.125833333
+          },
+          "value": -0.236111
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.191666667
+          },
+          "value": -0.888889
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.2575
+          },
+          "value": -1.875
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.323333333
+          },
+          "value": -3.111111
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.389166667
+          },
+          "value": -4.513889
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.455
+          },
+          "value": -6.0
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.520833333
+          },
+          "value": -7.486111
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.586666667
+          },
+          "value": -8.888889
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.6525
+          },
+          "value": -10.125
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.718333333
+          },
+          "value": -11.111111
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.784166667
+          },
+          "value": -11.763889
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.85
+          },
+          "value": -12.0
+        }
+      ]
+    },
+    {
+      "type": "lane_curve",
+      "deck": "OUT",
+      "kind": "HIGH_DB",
+      "shape": "LINEAR",
+      "holdNeutralAtStart": true,
+      "points": [
+        {
+          "time": {
+            "anchor": "ZERO"
+          },
+          "value": 0
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.04
+          },
+          "value": 0.0
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.103333333
+          },
+          "value": -0.275463
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.166666667
+          },
+          "value": -1.037037
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.23
+          },
+          "value": -2.1875
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.293333333
+          },
+          "value": -3.62963
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.356666667
+          },
+          "value": -5.266204
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.42
+          },
+          "value": -7.0
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.483333333
+          },
+          "value": -8.733796
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.546666667
+          },
+          "value": -10.37037
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.61
+          },
+          "value": -11.8125
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.673333333
+          },
+          "value": -12.962963
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.736666667
+          },
+          "value": -13.724537
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetSec": 0.8
+          },
+          "value": -14.0
+        }
+      ]
+    }
+  ],
+  "energyDelta": 0.0,
+  "enabled": true
+}

@@ -1,8 +1,9 @@
 # AE3 Upstream Sync
 
-This is the AE3 (Part B10) upstream-sync playbook, updated from
-[UPSTREAM_SYNC_PLAYBOOK.md](UPSTREAM_SYNC_PLAYBOOK.md) (kept until its content is fully absorbed, then
-archived under `docs/archive/`). Goal: keeping the fork current with upstream
+This is the AE3 (Part B10) upstream-sync playbook. The historical bootstrap
+playbook is archived at
+[archive/docs/UPSTREAM_SYNC_PLAYBOOK.md](../archive/docs/UPSTREAM_SYNC_PLAYBOOK.md);
+do not rerun its first-sync sections. Goal: keeping the fork current with upstream
 `kushagrasinghx/BitChord` releases must stay cheap — a sync is minutes of machine time plus at most an
 hour of agent/porting effort plus the soak test.
 
@@ -68,9 +69,14 @@ bash tools/upstream-sync/sync.sh v1.11
 2. checks out `sync/upstream-<tag>` from the main branch;
 3. keeps fork-owned paths (ours) while recording upstream commits inside them into `PORT_LIST.md`;
 4. merges upstream; enables `git rerere` for repeated resolutions;
-5. **exit 0** = merged clean; **exit 2** = conflicts left, listed in `CONFLICTS.txt` — resolve per
-   §5 of `UPSTREAM_SYNC_PLAYBOOK.md` (resolve on the sync branch, preserving every
-   `FORK-HOOK(id)` line), then `hooks-check.sh` must pass before the PR;
+5. **exit 0** = merged clean; **exit 2** = conflicts left, listed in `CONFLICTS.txt` — resolve on the
+   sync branch by file class (fork-owned: `git checkout HEAD -- <path>`; hotspot: start from
+   `--theirs`, re-insert every `FORK-HOOK(id)` at the equivalent place in upstream's new code;
+   root `build.gradle.kts`: take upstream then restore the fork's three `extra[...]` version lines;
+   `app/build.gradle.kts`: keep only `FORK-HOOK(gradle-djmix)`, fork build config lives in
+   `app/djmix.gradle.kts`; strings: take upstream, fork strings live in `strings_djmix.xml`;
+   anything else: take upstream and fix the fork side if it breaks compilation). `hooks-check.sh`
+   must pass before the PR;
 6. after merge, sync.sh updates `extra["bitchordUpstreamBase"]` so the version string stays
    `<upstream>-djmix<N>`;
 

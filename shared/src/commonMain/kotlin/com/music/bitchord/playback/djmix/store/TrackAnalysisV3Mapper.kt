@@ -329,12 +329,14 @@ object TrackAnalysisV3Mapper {
         seconds.map { (it * 1000.0).roundToLong().coerceAtLeast(0L) }.distinct().sorted()
 
     /**
-     * Legacy analysis keeps real beats only on the head/tail sides; the flat
-     * list is their union. With no sides, expand each downbeat into its four
+     * Prefer measured whole-file beats. Legacy analysis keeps real beats only
+     * on the head/tail sides; the flat list is their union. With no sides, expand each downbeat into its four
      * beats at the measured tempo so [TrackAnalysisV3.isUsable] can hold;
      * with no tempo either, fall back to the downbeats themselves.
      */
     private fun beatsMsOf(analysis: TrackAnalysis, downbeatsMs: List<Long>, bpm: Double): List<Long> {
+        val wholeBeats = analysis.wholeTrackBeats.filter { it.isFinite() && it >= 0.0 }
+        if (wholeBeats.isNotEmpty()) return toMsList(wholeBeats)
         val sideBeats = (analysis.headBeats?.beats.orEmpty() + analysis.tailBeats?.beats.orEmpty())
             .filter { it.isFinite() && it >= 0.0 }
         if (sideBeats.isNotEmpty()) return toMsList(sideBeats)

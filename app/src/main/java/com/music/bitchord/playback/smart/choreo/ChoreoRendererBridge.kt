@@ -220,7 +220,8 @@ internal object ChoreoRendererBridge {
         fx.gate?.takeIf { it.enabled }?.let {
             val required = if (it.isStutter) ChoreoCaps.STUTTER else ChoreoCaps.GATE
             require(ChoreoCaps.has(caps, required))
-            renderer.setGate(deck(it.deck), it.beatSec, if (it.isStutter) -it.divisionStepsPerBeat else it.divisionStepsPerBeat, it.swing)
+            renderer.setGate(deck(it.deck), it.beatSec,
+                if (it.isStutter) -kotlin.math.abs(it.divisionStepsPerBeat) else kotlin.math.abs(it.divisionStepsPerBeat), it.swing)
         }
         fx.pump?.takeIf { it.enabled }?.let {
             require(ChoreoCaps.has(caps, ChoreoCaps.PUMP))

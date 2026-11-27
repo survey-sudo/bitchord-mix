@@ -40,6 +40,7 @@ import androidx.compose.ui.unit.dp
 import com.music.bitchord.djmix.core.contracts.DjLevel
 import com.music.bitchord.djmix.core.planner.BuiltInRecipeCatalog
 import com.music.bitchord.playback.djmix.diagnostics.FlagsSnapshot
+import com.music.bitchord.playback.smart.NpuRuntime
 
 /**
  * Dev Settings sheet for Automix (Part B7 / B11.5 / M8): 7-tap developer
@@ -180,13 +181,19 @@ fun DjmixDeveloperSettingsSheet(
                     Icon(Icons.Rounded.PlayArrow, contentDescription = null)
                     Text("Recipe Lab · 30 s")
                 }
-                OutlinedButton(onClick = onNpuSelfTest) {
-                    Icon(Icons.Rounded.Science, contentDescription = null)
-                    Text("NPU self-test")
+                if (NpuRuntime.RUNTIME_AVAILABLE) {
+                    OutlinedButton(onClick = onNpuSelfTest) {
+                        Icon(Icons.Rounded.Science, contentDescription = null)
+                        Text("NPU self-test")
+                    }
                 }
             }
             Text(
-                text = npuStatusText ?: "NPU backend: unknown",
+                text = if (NpuRuntime.RUNTIME_AVAILABLE) {
+                    npuStatusText ?: "NPU backend: unknown"
+                } else {
+                    "Inference backend: CPU (QNN NPU add-on not bundled)"
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

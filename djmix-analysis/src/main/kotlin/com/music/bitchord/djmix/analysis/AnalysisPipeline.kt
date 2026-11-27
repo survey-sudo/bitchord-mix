@@ -42,9 +42,10 @@ object AnalysisPipeline {
         nowMs: () -> Long = { System.currentTimeMillis() },
         modelVersions: Map<String, String> = emptyMap(),
         contentHash: String = PcmIdentity.mono(pcm, sampleRate),
+        stemVocal: (() -> VocalExecutionResult?)? = null,
     ): ProductionAnalysis {
         require(trackId.isNotBlank() && contentHash.matches(Regex("[0-9a-f]{64}"))) { "A track id and SHA-256 content identity are required" }
-        val result = WholeTrackPipeline(beatBackend, vocalBackend, thermalPolicy, logSink, nowMs)
+        val result = WholeTrackPipeline(beatBackend, vocalBackend, thermalPolicy, logSink, nowMs, stemVocal)
             .analyze(trackId, pcm, sampleRate.toDouble(), durationSeconds)
         check(!result.aborted) { "Analysis deferred by thermal policy" }
         val analysis = checkNotNull(result.analysis) { "Production analysis did not complete" }

@@ -116,11 +116,12 @@ internal fun calculateStemWindow(
 /** Testable CLI entry; absent optional models never manufacture separated audio. */
 object TrackAnalysisExporter {
     fun run(args: Array<String>, output: PrintStream = System.out, errors: PrintStream = System.err): Int = try {
-        val options = cliOptions(args, setOf("stems", "stems-only", "help"))
+        val options = cliOptions(args, setOf("stems", "stems-only", "help", "no-cache"))
         if ("help" in options) {
             output.println("TrackAnalysisExporter --input WAV|PCM --out ANALYSIS.json [--input-format wav|pcm_f32 --sample-rate HZ --channels 1|2] " +
-                "[--track-id ID --duration SEC --out-pcm MONO.f32 --model-dir DIR] " +
-                "[--stems --scnet-model MODEL.onnx --out-stems MANIFEST.json --window-start-ms MS --window-end-ms MS " +
+                "[--track-id ID --duration SEC --out-pcm MONO.f32 --model-dir DIR --scnet-model MODEL.onnx] " +
+                "[--cache-dir DIR] [--no-cache] " +
+                "[--stems --out-stems MANIFEST.json --window-start-ms MS --window-end-ms MS " +
                 "--window-padding-ms MS --required-stems VOCALS,DRUMS]; " +
                 "invoke the canonical plan driver with --audition-plan-driver followed by its options")
             0
@@ -152,7 +153,7 @@ object TrackAnalysisExporter {
 
     private fun exportAttempt(options: Map<String, String>, out: File, receipt: File, output: PrintStream, errors: PrintStream) {
         val known = setOf("input", "out", "input-format", "sample-rate", "channels", "track-id", "duration", "out-pcm", "model-dir",
-            "stems", "stems-only", "scnet-model", "out-stems", "stem-start-sec", "stem-end-sec",
+            "stems", "stems-only", "scnet-model", "cache-dir", "no-cache", "out-stems", "stem-start-sec", "stem-end-sec",
             "window-start-ms", "window-end-ms", "window-padding-ms", "required-stems")
         require(options.keys.all { it in known }) { "Unknown option: ${options.keys.first { it !in known }}" }
         val input = File(options.required("input"))
@@ -177,7 +178,11 @@ object TrackAnalysisExporter {
             output.println("wrote stems for ${input.absolutePath}")
             return
         }
-        val production = ProductionAnalysisLoader.analyze(audio, trackId, File(options.required("model-dir")))
+        val production = ProductionAnalysisLoader.analyze(
+            audio, trackId, File(options.required("model-dir")), options["scnet-model"]?.let(::File),
+            cacheDir = options["cache-dir"]?.let(::File) ?: VocalCurveCache.defaultDir(),
+            useCache = "no-cache" !in options,
+        )
         val analysisJson = FixtureWriter.toJson(production.exported)
         val analysisSha256 = MessageDigest.getInstance("SHA-256").digest(analysisJson.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it.toInt() and 255) }
@@ -209,6 +214,8 @@ object TrackAnalysisExporter {
         val evidence = production.execution
         val beat = evidence?.beat
         val vocal = evidence?.vocal
+        val selectedVocalFrames = if (vocal?.modelTag == StemSeparatorJvm.VOCAL_MODEL_TAG)
+            StemSeparatorJvm.vocalFrameCount(audio.frames, audio.sampleRate) else beat?.inputFrames
         val beats = evidence?.beatTimesSec.orEmpty()
         val duration = audio.frames.toDouble() / audio.sampleRate
         val inputSha256 = PcmIdentity.stereo(audio)
@@ -223,11 +230,14 @@ object TrackAnalysisExporter {
             evidence == null -> "No request-local inference evidence"
             evidence.coverage != "whole-file" -> "Inference coverage is ${evidence.coverage}"
             beat == null || vocal == null -> "Missing successful verified production-model call"
-            beat.modelTag != "nirovi" || vocal.modelTag != "syvenu" -> "Fallback or non-production model executed"
+            beat.modelTag != "nirovi" || vocal.modelTag !in setOf(StemSeparatorJvm.VOCAL_MODEL_TAG, ProductionAnalysisLoader.SYVENU_FALLBACK_TAG) ->
+                "Non-production model executed"
             beat.modelSha256?.matches(Regex("[0-9a-f]{64}")) != true ||
                 vocal.modelSha256?.matches(Regex("[0-9a-f]{64}")) != true -> "Executed model file was not verified by the production loader"
             beat.inputFrames <= 0 || beat.coveredFrames != beat.inputFrames ||
-                vocal.inputFrames != beat.inputFrames || vocal.coveredFrames != vocal.inputFrames -> "Incomplete model-frame coverage"
+                vocal.inputFrames != selectedVocalFrames || vocal.coveredFrames != vocal.inputFrames ||
+                production.exported.vocalPresence50fps.size != vocal.coveredFrames -> "Incomplete model-frame coverage"
+            production.exported.modelVersions["vocal"] != "${vocal.modelTag}:sha256=${vocal.modelSha256}" -> "Vocal curve provenance differs from execution"
             !executed(beat.backend) || !executed(vocal.backend) -> "Executed session backend is unavailable"
             beats.size < 8 || beats.any { !it.isFinite() || it < 0.0 || it > duration } ||
                 beats.zipWithNext().any { (earlier, later) -> later <= earlier } -> "Raw full-file Nirovi beat return is not usable"

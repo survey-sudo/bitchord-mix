@@ -10,8 +10,15 @@ import com.music.bitchord.playback.AudioCache
 import com.music.bitchord.playback.smart.AudioMath.toGrid
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.log10
 import kotlin.math.max
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 /**
  * Outcome of a whole-track Pass-1 + Pass-2 analysis attempt.
@@ -39,6 +46,74 @@ internal class WholeTrackAudio(
     val onsets: List<Double> = emptyList(),
     val decodeMs: Long = 0L,
 )
+
+/** Source-clock 50 fps vocal power on the same absolute scale as the JVM SCNet adapter. */
+internal object BoundaryVocalCurve {
+    const val FPS = 50
+
+    fun windows(duration: Double): List<Pair<Double, Double>> = when {
+        !duration.isFinite() || duration <= 0.0 -> emptyList()
+        duration <= 32.0 -> listOf(0.0 to duration)
+        // For 32..44 s these overlap and cover the whole track, without exceeding 32 s.
+        else -> listOf(0.0 to minOf(24.0, duration), maxOf(0.0, duration - 32.0) to duration)
+    }
+
+    fun measure(stems: StemSet): CurveWindow? {
+        val left = stems.left[StemKind.VOCALS] ?: return null
+        val right = stems.right[StemKind.VOCALS] ?: return null
+        val rate = stems.sampleRate
+        if (rate < FPS || stems.frames <= 0 || left.size != stems.frames || right.size != stems.frames) return null
+        val count = ((stems.frames - 1L) * FPS / rate + 1).toInt()
+        fun sourceFrame(bin: Int) = ((bin.toLong() * rate + FPS - 1) / FPS).coerceAtMost(stems.frames.toLong()).toInt()
+        val curve = FloatArray(count)
+        for (bin in curve.indices) {
+            val first = sourceFrame(bin)
+            val end = sourceFrame(bin + 1)
+            var power = 0.0
+            for (i in first until end) {
+                val l = left[i].toDouble()
+                val r = right[i].toDouble()
+                if (!l.isFinite() || !r.isFinite()) return null
+                power += l * l + r * r
+            }
+            val rms = sqrt(power / (2.0 * (end - first)))
+            curve[bin] = if (rms == 0.0) 0f else ((20 * log10(rms) + 50) / 40).coerceIn(0.0, 1.0).toFloat()
+        }
+        return CurveWindow(stems.regionStartSec, FPS.toDouble(), curve)
+    }
+
+    fun refine(analysis: TrackAnalysis, allowed: Boolean, separate: (Double, Double) -> CurveWindow?): TrackAnalysis {
+        if (!allowed) return analysis
+        val measured = windows(analysis.duration).mapNotNull { (from, to) -> runCatching { separate(from, to) }.getOrNull() }
+        if (measured.isEmpty()) return analysis
+        val count = ceil(analysis.duration * FPS).toInt()
+        val old = analysis.vocalPresence50fps
+        val curve = FloatArray(count) { frame ->
+            old.getOrNull(frame) ?: run {
+                val time = frame.toDouble() / FPS
+                val window = analysis.vocalWindows.firstOrNull { time >= it.startTime && time < it.endTime }
+                window?.let { it.values.getOrNull(((time - it.startTime) * it.frameRate).toInt()) }
+                    ?: analysis.vocalActivityMask.getOrNull(
+                        (time / analysis.duration * analysis.vocalActivityMask.size).toInt(),
+                    )?.toFloat() ?: 0.2f
+            }
+        }
+        for (window in measured) {
+            for (bin in window.values.indices) {
+                val frame = ((window.startTime + bin.toDouble() / window.frameRate) * FPS).roundToInt()
+                if (frame in curve.indices) curve[frame] = window.values[bin]
+            }
+        }
+        val merged = CurveWindow(0.0, FPS.toDouble(), curve)
+        return analysis.copy(
+            vocalPresence50fps = curve.toList(),
+            vocalWindows = listOf(merged),
+            vocalActivityMask = VocalPresence.toVocalActivityMask(
+                windows = listOf(merged), energyCurve = analysis.energyCurve, neutralValue = 0.2,
+            ),
+        )
+    }
+}
 
 /** Per-pass wall timings, including opening/windowed work; never shared between passes. */
 internal class AnalysisStageTimings {
@@ -77,9 +152,53 @@ internal class WholeTrackPipeline(
     private val playbackFirst: () -> Unit,
     private val yieldOrStopped: () -> Boolean,
     private val canUseWindowedStems: () -> Boolean,
+    private val separateBoundaryStems: (String, FloatArray, Int, Double, () -> Boolean) -> StemSet?,
     private val elapsedNow: () -> Long,
     private val copyToRead: (String, Uri, Double) -> AudioCopy?,
 ) {
+    /** Optional enrichment runs only after the baseline FULL analysis has been published. */
+    fun refineBoundaryVocals(trackId: String, uri: Uri, analysis: TrackAnalysis, shouldAbort: () -> Boolean): TrackAnalysis = runCatching {
+        val allowed = !isStopped() && !isOverheated() && !shouldAbort() && canUseWindowedStems() &&
+            AutomixModels.verifiedPathOrNull(AutomixModels.SCNET) != null
+        if (!allowed) return@runCatching analysis
+        val copy = copyToRead(trackId, uri, analysis.duration) ?: return@runCatching analysis
+        BoundaryVocalCurve.refine(analysis, allowed = true) { from, to ->
+            if (isStopped() || isOverheated() || shouldAbort() || !canUseWindowedStems()) return@refine null
+            val deadlineNs = System.nanoTime() + BOUNDARY_STEM_TIMEOUT_MS * 1_000_000L
+            val abort = {
+                Thread.currentThread().isInterrupted || System.nanoTime() >= deadlineNs ||
+                    isStopped() || isOverheated() || shouldAbort() || !canUseWindowedStems()
+            }
+            val task = runCatching {
+                boundaryStemExecutor.submit<CurveWindow?> {
+                    if (abort()) return@submit null
+                    val decoded = copy.open()?.use { AudioDecoder.decodeRegion(it, from, to, abort) } ?: return@submit null
+                    val (pcm, actualStart) = decoded
+                    val rate = pcm.sampleRate.toInt()
+                    if (abort() || rate < BoundaryVocalCurve.FPS || actualStart < from - 1.0 / rate ||
+                        pcm.samples.size > 32L * rate || pcm.samples.size / pcm.sampleRate < to - actualStart - 1.0 / rate
+                    ) return@submit null
+                    // Symmetric stereo is essential: a silent right channel loses 3 dB of power.
+                    val stems = separateBoundaryStems(trackId, pcm.samples, rate, actualStart, abort)
+                        ?.takeIf { it.stemCount == 4 && it.sampleRate == rate && it.frames == pcm.samples.size }
+                        ?: return@submit null
+                    if (abort()) null else BoundaryVocalCurve.measure(stems)
+                }
+            }.getOrNull() ?: return@refine null
+            try {
+                task.get(BOUNDARY_STEM_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            } catch (interrupted: InterruptedException) {
+                Thread.currentThread().interrupt()
+                null
+            } catch (_: Exception) {
+                null
+            } finally {
+                // Cancellation does not wait for an uncooperative native kernel to return.
+                task.cancel(true)
+            }
+        }
+    }.getOrElse { analysis }
+
     /**
      * Decodes the whole track mono once, verifies completeness against container
      * duration, and produces resampled feature/model buffers plus level & flux onsets.
@@ -449,6 +568,7 @@ internal class WholeTrackPipeline(
             instrumentalWindows = instrumentalWindows,
             vocalPresence50fps = vocalPresence50fps,
             provenance = copy.provenance,
+            wholeTrackBeats = fullGrid?.beats.orEmpty(),
         )
         if (structureMap != null) {
             val enriched = SongMapEnrichment.enrich(structureMap, analysis)
@@ -552,6 +672,12 @@ internal class WholeTrackPipeline(
     )
 
     private companion object {
+        const val BOUNDARY_STEM_TIMEOUT_MS = 12_000L
+        // No queue: a timed-out native run cannot accumulate more PCM or delay the next baseline.
+        val boundaryStemExecutor = ThreadPoolExecutor(
+            1, 1, 0L, TimeUnit.MILLISECONDS, SynchronousQueue(),
+            { runnable -> Thread(runnable, "djmix-boundary-stems").apply { isDaemon = true; priority = Thread.MIN_PRIORITY } },
+        )
         const val TAG = "BitChordTrackAnalyzer"
         const val NEUTRAL_VOCAL = 0.2
         const val MAX_WHOLE_MODEL_SECONDS = 480.0

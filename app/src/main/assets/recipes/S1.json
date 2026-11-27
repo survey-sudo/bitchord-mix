@@ -89,7 +89,7 @@
       "at": {
         "anchor": "SWAP"
       },
-      "widthBeats": 0.25,
+      "widthBeats": 0.5,
       "inLowBeforeDb": -24.0,
       "outLowAfterDb": -24.0,
       "useBassStems": true
@@ -143,9 +143,9 @@
       "at": {
         "anchor": "SWAP"
       },
-      "widthBeats": 0.25,
-      "inLowBeforeDb": -24.0,
-      "outLowAfterDb": -24.0,
+      "widthBeats": 1.0,
+      "inLowBeforeDb": -6.0,
+      "outLowAfterDb": -6.0,
       "useBassStems": false
     }
   ],

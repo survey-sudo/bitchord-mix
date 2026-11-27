@@ -133,33 +133,43 @@ class DefaultTransitionPlanSelector(
             inDecodeRangeMs = input.inDecodeRangeMs,
         )
 
-        var outcome = PairPlanner.plan(plannerReq)
-        if (outcome is MixOutcome.Refused && outcome.reason == RefusalReason.NO_ELIGIBLE_BOUNDARY) {
-            val lastResort = PairPlanner.planLastResortMusicalExit(plannerReq)
-            if (lastResort is MixOutcome.Ok) {
-                outcome = lastResort
+        var excluded = excludedRecipeIds
+        var lastRefusal: SelectedPlan? = null
+        repeat(3) {
+            val req = plannerReq.copy(excludedRecipeIds = excluded)
+            var outcome = PairPlanner.plan(req)
+            if (outcome is MixOutcome.Refused && outcome.reason == RefusalReason.NO_ELIGIBLE_BOUNDARY) {
+                val lastResort = PairPlanner.planLastResortMusicalExit(req)
+                if (lastResort is MixOutcome.Ok) {
+                    outcome = lastResort
+                }
             }
-        }
-        if (outcome !is MixOutcome.Ok) {
-            val refused = outcome as? MixOutcome.Refused
-            return SelectedPlan(
-                plan = null,
-                fallbackReason = refused?.detail ?: "no-v2-plan",
-                refusalReason = refused?.reason ?: RefusalReason.NO_ELIGIBLE_BOUNDARY,
+            if (outcome !is MixOutcome.Ok) {
+                val refused = outcome as? MixOutcome.Refused
+                return SelectedPlan(
+                    plan = null,
+                    fallbackReason = refused?.detail ?: "no-v2-plan",
+                    refusalReason = refused?.reason ?: RefusalReason.NO_ELIGIBLE_BOUNDARY,
+                )
+            }
+
+            // Also enforce exclusions on the last-resort result: it must not revive
+            // a recipe excluded by the current remix request or an earlier attempt.
+            val recipeId = outcome.value.recipeId
+            if (recipeId in req.excludedRecipeIds) return SelectedPlan(
+                plan = null, fallbackReason = "canonical_recipe_excluded:$recipeId",
+                refusalReason = RefusalReason.CHOREOGRAPHY_UNAVAILABLE,
             )
+
+            val concrete = buildConcreteFromPlanV1(outcome.value, input, outDur, inDur)?.copy(
+                plannerOutAnalysis = outV3,
+                plannerInAnalysis = inV3,
+            )
+            if (concrete?.plan != null) return concrete
+            lastRefusal = concrete
+            excluded = excluded + recipeId
         }
-
-        // Also enforce exclusions on the last-resort result: it must not revive
-        // a recipe excluded by the current remix request.
-        if (outcome.value.recipeId in plannerReq.excludedRecipeIds) return SelectedPlan(
-            plan = null, fallbackReason = "canonical_recipe_excluded:${outcome.value.recipeId}",
-            refusalReason = RefusalReason.CHOREOGRAPHY_UNAVAILABLE,
-        )
-
-        return buildConcreteFromPlanV1(outcome.value, input, outDur, inDur)?.copy(
-            plannerOutAnalysis = outV3,
-            plannerInAnalysis = inV3,
-        )
+        return lastRefusal
     }
 
     internal fun buildConcreteFromPlanV1(

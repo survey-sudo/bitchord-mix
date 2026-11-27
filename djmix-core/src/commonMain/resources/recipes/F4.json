@@ -26,15 +26,28 @@
       {
         "deck": "OUT",
         "stem": "BASS"
+      },
+      {
+        "deck": "OUT",
+        "stem": "DRUMS"
+      },
+      {
+        "deck": "OUT",
+        "stem": "OTHER"
+      },
+      {
+        "deck": "IN",
+        "stem": "VOCALS"
       }
     ],
-    "minStemCount": 2,
+    "minStemCount": 5,
     "minGridConfidence": 0.5,
     "minOverlapBars": 4.0,
     "requiredCapabilities": [],
     "requiresTempoOrGenreJump": false
   },
   "lengthOptionsBars": [
+    8,
     16,
     32
   ],
@@ -161,7 +174,7 @@
       "at": {
         "anchor": "SWAP"
       },
-      "widthBeats": 0.25,
+      "widthBeats": 0.5,
       "inLowBeforeDb": -24.0,
       "outLowAfterDb": -24.0,
       "useBassStems": true
@@ -386,9 +399,9 @@
       "at": {
         "anchor": "SWAP"
       },
-      "widthBeats": 0.25,
-      "inLowBeforeDb": -24.0,
-      "outLowAfterDb": -24.0,
+      "widthBeats": 0.5,
+      "inLowBeforeDb": -10.0,
+      "outLowAfterDb": -10.0,
       "useBassStems": false
     },
     {

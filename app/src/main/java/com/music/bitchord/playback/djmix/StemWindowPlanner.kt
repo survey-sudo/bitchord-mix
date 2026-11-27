@@ -3,6 +3,7 @@ package com.music.bitchord.playback.djmix
 import androidx.media3.common.MediaItem
 import com.music.bitchord.djmix.core.contracts.DeckTarget as CoreDeckTarget
 import com.music.bitchord.djmix.core.contracts.RefusalReason
+import com.music.bitchord.djmix.core.contracts.FailureKind
 import com.music.bitchord.djmix.core.contracts.StemKind as CoreStemKind
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.machine.MixEvent
@@ -27,8 +28,14 @@ import com.music.bitchord.playback.smart.choreo.Recipes
 import com.music.bitchord.playback.smart.choreo.StemAdapter
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ExecutorService
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
 import kotlin.math.abs
 import kotlin.math.roundToLong
 
@@ -97,7 +104,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
         reuseFrom: PreparedPair?,
     ) {
         fun isAborted(): Boolean = host.isAborted(gen)
-        if (!host.awaitPrepThermalBudget(gen)) return
+        if (!admitDecode(gen, request)) return
 
         val outMap = if (rawOut.isUsable) host.songMapFor(request.outTrack.id, rawOut) else null
         val inMap = if (rawIn.isUsable) host.songMapFor(request.inTrack.id, rawIn) else null
@@ -158,7 +165,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                     sungOut = sungOut,
                     sungIn = sungIn,
                     analysisSignature = sig,
-                    lastRefusalReason = selected?.refusalReason,
+                    lastRefusalReason = selected?.refusalReason ?: RefusalReason.CHOREOGRAPHY_UNAVAILABLE,
                     timings = cur.timings.copy(
                         analysisMs = analysisMs,
                         planMs = planMs,
@@ -273,7 +280,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
         }
         val outRegion = sliceLoopRegion(reusableSamePair?.outRegion, request.sampleRate, outBounds.first, outBounds.second)
             ?: run {
-                if (!host.awaitPrepThermalBudget(gen)) return
+                if (!admitDecode(gen, request)) return
                 host.decodeRegion(request.outTrack, outBounds.first, outBounds.second, request.sampleRate)
             }
         if (isAborted()) return
@@ -281,7 +288,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
 
         val inRegion = sliceLoopRegion(reusableSamePair?.inRegion, request.sampleRate, inBounds.first, inBounds.second)
             ?: run {
-                if (!host.awaitPrepThermalBudget(gen)) return
+                if (!admitDecode(gen, request)) return
                 host.decodeRegion(request.inTrack, inBounds.first, inBounds.second, request.sampleRate)
             }
         if (isAborted()) return
@@ -450,55 +457,35 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
         }
 
         // Run slow SCNet inference on dedicated single-thread `djmix-stems` so `djmix-prep` stays free.
-        runCatching {
-            host.stemExecutor.execute {
-                if (isAborted()) return@execute
+        host.scope.launch(Dispatchers.Default) {
+            try {
+                if (isAborted()) return@launch
                 var outStems = slicedOutStems
                 var inStems = slicedInStems
                 var stemMsOut = 0L
                 var stemMsIn = 0L
 
                 if (needSepOut && outRegion != null && outStemInput != null) {
-                    if (!host.awaitPrepThermalBudget(gen)) return@execute
                     val t0 = host.nowMs()
-                    val rawOutStems = synchronized(host.stemLock) {
-                        if (isAborted()) null
-                        else host.separateStems(
-                            request.outTrack.id,
-                            outStemInput.left,
-                            outStemInput.right,
-                            request.sampleRate,
-                            outStemInput.start,
-                            ::isAborted,
-                        )
-                    }?.takeIf { StemAdapter.matchesRegion(it, outStemInput.left.size, request.sampleRate) }
+                    val rawOutStems = separateBounded(gen, request.outTrack.id, outStemInput, request.sampleRate)
+                        ?.takeIf { StemAdapter.matchesRegion(it, outStemInput.left.size, request.sampleRate) }
                     outStems = rawOutStems
                         ?.let { compositeStemSetForRegion(outRegion, it, request.sampleRate) }
                         ?.takeIf { StemAdapter.matchesRegion(it, outRegion.left.size, request.sampleRate) }
                     stemMsOut = (host.nowMs() - t0).coerceAtLeast(0L)
                 }
-                if (isAborted()) return@execute
+                if (isAborted()) return@launch
 
                 if (needSepIn && inRegion != null && inStemInput != null) {
-                    if (!host.awaitPrepThermalBudget(gen)) return@execute
                     val t0 = host.nowMs()
-                    val rawInStems = synchronized(host.stemLock) {
-                        if (isAborted()) null
-                        else host.separateStems(
-                            request.inTrack.id,
-                            inStemInput.left,
-                            inStemInput.right,
-                            request.sampleRate,
-                            inStemInput.start,
-                            ::isAborted,
-                        )
-                    }?.takeIf { StemAdapter.matchesRegion(it, inStemInput.left.size, request.sampleRate) }
+                    val rawInStems = separateBounded(gen, request.inTrack.id, inStemInput, request.sampleRate)
+                        ?.takeIf { StemAdapter.matchesRegion(it, inStemInput.left.size, request.sampleRate) }
                     inStems = rawInStems
                         ?.let { compositeStemSetForRegion(inRegion, it, request.sampleRate) }
                         ?.takeIf { StemAdapter.matchesRegion(it, inRegion.left.size, request.sampleRate) }
                     stemMsIn = (host.nowMs() - t0).coerceAtLeast(0L)
                 }
-                if (isAborted()) return@execute
+                if (isAborted()) return@launch
 
                 val (completed, required) = countCompletedAndRequiredStems(
                     authoritativeV1 = authoritativeV1,
@@ -535,8 +522,66 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                     planMs = planMs,
                     windowStartSec = windowStartSec,
                 )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                abandon(gen, request, RefusalReason.NO_STEM_RECIPE_UNAVAILABLE, "stem_preparation_threw", FailureKind.STEM_ERROR)
             }
         }
+    }
+
+    /** Await the dedicated worker without making an uncooperative native call own the deadline. */
+    private suspend fun separateBounded(gen: Long, trackId: String, region: LoopRegion, sampleRate: Int): StemSet? =
+        withTimeoutOrNull(STEM_TIMEOUT_MS) {
+            suspendCancellableCoroutine { continuation ->
+                val cancelled = AtomicBoolean(false)
+                val deadlineNs = System.nanoTime() + STEM_TIMEOUT_MS * 1_000_000L
+                val shouldAbort = {
+                    cancelled.get() || host.isAborted(gen) || System.nanoTime() >= deadlineNs ||
+                        !host.canUseStems() || !host.awaitPrepThermalBudget(gen)
+                }
+                val task = runCatching {
+                    host.stemExecutor.submit {
+                        val stems = runCatching {
+                            if (shouldAbort() || !host.awaitPrepThermalBudget(gen)) null else synchronized(host.stemLock) {
+                                if (shouldAbort()) null else host.separateStems(
+                                    trackId, region.left, region.right, sampleRate, region.start, shouldAbort,
+                                )
+                            }
+                        }.getOrNull()
+                        if (continuation.isActive) continuation.resume(stems.takeUnless { shouldAbort() })
+                    }
+                }.getOrNull()
+                if (task == null) {
+                    continuation.resume(null)
+                } else {
+                    continuation.invokeOnCancellation {
+                        cancelled.set(true)
+                        task.cancel(true)
+                    }
+                }
+            }
+        }
+
+    private fun admitDecode(gen: Long, request: PrepRequest): Boolean {
+        if (host.isAborted(gen)) return false
+        if (host.awaitPrepThermalBudget(gen)) return true
+        abandon(gen, request, RefusalReason.THERMAL_THROTTLED, "prep_thermal_throttled")
+        return false
+    }
+
+    private fun abandon(
+        gen: Long,
+        request: PrepRequest,
+        reason: RefusalReason,
+        detail: String,
+        kind: FailureKind = FailureKind.STEM_ERROR,
+    ) {
+        if (host.isAborted(gen)) return
+        host.publishIfCurrent(gen) {
+            it.copy(state = PrepState.IDLE, lastRefusalReason = reason, timings = it.timings.copy(fallbackReason = detail))
+        }
+        request.machineGeneration?.let { host.mixExecutor()?.dispatch(MixEvent.PrepAbandoned(it, reason, detail, kind)) }
     }
 
     private fun finalizePreparedPair(
@@ -622,6 +667,10 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             request.preferNoStemVariant || stemsCompleted < stemsRequired ||
                 (planV1.requiredStems.isEmpty() && canonicalRecipe!!.requirements.requiredStems.isNotEmpty())
         } else request.preferNoStemVariant || (script?.outUsesStems != true && script?.inUsesStems != true && stemsRequired > 0)
+        if (usedNoStemVariant && (planV1?.hasNoStemVariant == false || canonicalRecipe?.noStemSteps?.isEmpty() == true)) {
+            abandon(gen, request, RefusalReason.NO_STEM_RECIPE_UNAVAILABLE, "required_stems_unavailable_no_dry_variant")
+            return
+        }
         val usedOutStems = if (planV1 != null) {
             outStems.takeIf { !usedNoStemVariant && planV1.requiredStems.any { it.deck == CoreDeckTarget.OUT } }
         } else outStems.takeIf { script?.outUsesStems == true }
@@ -658,7 +707,9 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                     move = canonicalRecipe?.family?.name ?: script?.move?.name.orEmpty(),
                     fxCount = if (planV1 != null) 0 else script?.fxCount ?: 0,
                     stems = stemsCount,
-                    fallbackReason = selected.fallbackReason,
+                    fallbackReason = selected.fallbackReason.ifBlank {
+                        if (usedNoStemVariant && stemsCompleted < stemsRequired) "stems_unavailable_using_no_stem_steps" else ""
+                    },
                 ),
             )
         }
@@ -689,6 +740,8 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
     }
 
     companion object {
+        private const val STEM_TIMEOUT_MS = 12_000L
+
         /** Computes the OUT/IN `[fromSec, toSec]` PCM decode windows padded around the planned transition. */
         internal fun computeDecodeWindows(
             effectivePlan: LoopMix.Plan?,
@@ -1007,7 +1060,8 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                         CoreStemKind.BASS -> StemKind.BASS
                         CoreStemKind.OTHER -> StemKind.OTHER
                     }
-                    deckStems?.left?.containsKey(sharedKind) == true
+                    deckStems != null && deckStems.left[sharedKind]?.size == deckStems.frames &&
+                        deckStems.right[sharedKind]?.size == deckStems.frames
                 }
                 return completed to required
             }
