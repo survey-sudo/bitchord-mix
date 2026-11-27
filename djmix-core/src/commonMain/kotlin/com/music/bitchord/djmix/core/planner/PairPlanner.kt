@@ -127,6 +127,7 @@ object PairPlanner {
                 outBarMs = outBarMs,
                 inBarMs = inBarMs,
                 tempoDeltaPct = tempoDeltaPct,
+                harmonyScore = harmonyScore,
             )
             if (candidates.isEmpty()) {
                 activeLevelRefusals += RefusalReason.NO_ELIGIBLE_BOUNDARY to "${recipe.id}: no candidate boundary"

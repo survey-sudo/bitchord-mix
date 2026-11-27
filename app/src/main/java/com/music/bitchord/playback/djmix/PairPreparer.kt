@@ -17,6 +17,7 @@ import com.music.bitchord.djmix.core.contracts.TransitionGeometry
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.contracts.TransitionScriptV1
 import com.music.bitchord.djmix.core.machine.MixEvent
+import com.music.bitchord.djmix.core.machine.MixMachine
 import com.music.bitchord.djmix.core.machine.MixState
 import com.music.bitchord.djmix.core.planner.BuiltInRecipeCatalog
 import com.music.bitchord.djmix.core.planner.PairPlanner
@@ -334,6 +335,7 @@ class PairPreparer(
     private val plannerWeightsProvider: (genreClass: String) -> Map<String, Double> = { emptyMap() },
     private val thermalStatus: () -> Int? = { null },
     private val requestLookaheadAnalysis: (PrepTrack) -> Boolean = { false },
+    private val fullStructureWaitMs: Long = 12_000L,
 ) {
     private val _state = MutableStateFlow<PreparedPair?>(null)
     val state: StateFlow<PreparedPair?> = _state.asStateFlow()
@@ -342,6 +344,10 @@ class PairPreparer(
     private val maxMachineGeneration = AtomicLong(0L)
     private val activeIsMachine = AtomicBoolean(false)
     private val standaloneSeq = AtomicLong(1L shl 50)
+    private val fullStructureWaitTimedOutGen = AtomicLong(-1L)
+    private val analysisWaitLock = Any()
+    private var analysisWaitJob: Job? = null
+    private var analysisWaitStage: AnalysisWaitStage? = null
     private val historyLock = Any()
     private val recentRecipeIds = ArrayDeque<String>()
     private var transitionsSinceLastAbrupt: Int = 999
@@ -394,66 +400,65 @@ class PairPreparer(
         },
     )
 
-    private val stemWindowPlanner = StemWindowPlanner(
-        object : StemWindowHost {
-            override val scope: CoroutineScope get() = this@PairPreparer.scope
-            override val mainDispatcher: CoroutineDispatcher get() = this@PairPreparer.mainDispatcher
-            override val stemExecutor: ExecutorService get() = this@PairPreparer.stemExecutor
-            override val stemLock: Any get() = this@PairPreparer.stemLock
-            override fun isAborted(gen: Long): Boolean = released || generation.get() != gen
-            override fun awaitPrepThermalBudget(gen: Long): Boolean = this@PairPreparer.awaitThermalBudget(gen)
-            override fun nowMs(): Long = this@PairPreparer.nowMs()
-            override fun positionSec(): Double = positionSecProvider()
-            override fun songMapFor(trackId: String, analysis: TrackAnalysis): SongMap? =
-                this@PairPreparer.songMapFor(trackId, analysis)
-            override fun sungFor(trackId: String): List<LoopMix.Span>? = this@PairPreparer.sungFor(trackId)
-            override fun canUseStems(): Boolean = this@PairPreparer.canUseStems()
-            override fun capabilities(): Int = this@PairPreparer.capabilities()
-            override fun recentRecipeIdsSnapshot(): List<String> = this@PairPreparer.recentRecipeIdsSnapshot()
-            override fun currentTransitionsSinceLastAbrupt(): Int = this@PairPreparer.currentTransitionsSinceLastAbrupt()
-            override fun tasteWeights(
-                outTrackId: String,
-                outAnalysis: TrackAnalysis,
-                inTrackId: String,
-                inAnalysis: TrackAnalysis,
-            ): Map<String, Double> = this@PairPreparer.plannerWeightsFor(outTrackId, outAnalysis, inTrackId, inAnalysis)
-            override fun selectPlan(input: PlanInput): SelectedPlan? = planSelector.select(input)
-            override fun resolveTransitionPlanV1(
-                selected: SelectedPlan,
-                request: PrepRequest,
-                gen: Long,
-                outA: TrackAnalysis,
-                inA: TrackAnalysis,
-                script: ChoreoScript?,
-            ): TransitionPlanV1? = this@PairPreparer.resolveTransitionPlanV1(selected, request, gen, outA, inA, script)
-            override fun decodeRegion(track: PrepTrack, fromSec: Double, toSec: Double, sampleRate: Int): LoopRegion? =
-                this@PairPreparer.decodeRegion(track, fromSec, toSec, sampleRate)
-            override fun separateStems(
-                trackId: String,
-                left: FloatArray,
-                right: FloatArray,
-                sampleRate: Int,
-                regionStartSec: Double,
-                shouldAbort: () -> Boolean,
-            ): StemSet? = this@PairPreparer.separateStems(trackId, left, right, sampleRate, regionStartSec, shouldAbort)
-            override fun publishIfCurrent(gen: Long, transform: (PreparedPair) -> PreparedPair) {
-                this@PairPreparer.publishIfCurrent(gen, transform)
-            }
-            override fun mixExecutor(): MixExecutor? = mixExecutor
-            override fun onArtworkPrefetch(item: MediaItem) = this@PairPreparer.onArtworkPrefetch(item)
-            override fun prepareRendererIfCurrent(gen: Long, useNoStemVariant: Boolean) {
-                if (!awaitThermalBudget(gen)) {
-                    activeRequest?.let {
-                        abandonPreparation(gen, it, RefusalReason.THERMAL_THROTTLED, "renderer_thermal_throttled", allowPrepared = true)
-                    }
-                    return
+    private val stemWindowHost = object : StemWindowHost {
+        override val scope: CoroutineScope get() = this@PairPreparer.scope
+        override val mainDispatcher: CoroutineDispatcher get() = this@PairPreparer.mainDispatcher
+        override val stemExecutor: ExecutorService get() = this@PairPreparer.stemExecutor
+        override val stemLock: Any get() = this@PairPreparer.stemLock
+        override fun isAborted(gen: Long): Boolean = released || generation.get() != gen
+        override fun awaitPrepThermalBudget(gen: Long): Boolean = this@PairPreparer.awaitThermalBudget(gen)
+        override fun nowMs(): Long = this@PairPreparer.nowMs()
+        override fun positionSec(): Double = positionSecProvider()
+        override fun songMapFor(trackId: String, analysis: TrackAnalysis): SongMap? =
+            this@PairPreparer.songMapFor(trackId, analysis)
+        override fun sungFor(trackId: String): List<LoopMix.Span>? = this@PairPreparer.sungFor(trackId)
+        override fun canUseStems(): Boolean = this@PairPreparer.canUseStems()
+        override fun capabilities(): Int = this@PairPreparer.capabilities()
+        override fun recentRecipeIdsSnapshot(): List<String> = this@PairPreparer.recentRecipeIdsSnapshot()
+        override fun currentTransitionsSinceLastAbrupt(): Int = this@PairPreparer.currentTransitionsSinceLastAbrupt()
+        override fun tasteWeights(
+            outTrackId: String,
+            outAnalysis: TrackAnalysis,
+            inTrackId: String,
+            inAnalysis: TrackAnalysis,
+        ): Map<String, Double> = this@PairPreparer.plannerWeightsFor(outTrackId, outAnalysis, inTrackId, inAnalysis)
+        override fun selectPlan(input: PlanInput): SelectedPlan? = planSelector.select(input)
+        override fun resolveTransitionPlanV1(
+            selected: SelectedPlan,
+            request: PrepRequest,
+            gen: Long,
+            outA: TrackAnalysis,
+            inA: TrackAnalysis,
+            script: ChoreoScript?,
+        ): TransitionPlanV1? = this@PairPreparer.resolveTransitionPlanV1(selected, request, gen, outA, inA, script)
+        override fun decodeRegion(track: PrepTrack, fromSec: Double, toSec: Double, sampleRate: Int): LoopRegion? =
+            this@PairPreparer.decodeRegion(track, fromSec, toSec, sampleRate)
+        override fun separateStems(
+            trackId: String,
+            left: FloatArray,
+            right: FloatArray,
+            sampleRate: Int,
+            regionStartSec: Double,
+            shouldAbort: () -> Boolean,
+        ): StemSet? = this@PairPreparer.separateStems(trackId, left, right, sampleRate, regionStartSec, shouldAbort)
+        override fun publishIfCurrent(gen: Long, transform: (PreparedPair) -> PreparedPair) {
+            this@PairPreparer.publishIfCurrent(gen, transform)
+        }
+        override fun mixExecutor(): MixExecutor? = mixExecutor
+        override fun onArtworkPrefetch(item: MediaItem) = this@PairPreparer.onArtworkPrefetch(item)
+        override fun prepareRendererIfCurrent(gen: Long, useNoStemVariant: Boolean) {
+            if (!awaitThermalBudget(gen)) {
+                activeRequest?.let {
+                    abandonPreparation(gen, it, RefusalReason.THERMAL_THROTTLED, "renderer_thermal_throttled", allowPrepared = true)
                 }
-                _state.value?.takeIf { it.generation == gen }?.let { frozenPair ->
-                    sessionManager.prepareRenderer(frozenPair, useNoStemVariant = useNoStemVariant)
-                }
+                return
             }
-        },
-    )
+            _state.value?.takeIf { it.generation == gen }?.let { frozenPair ->
+                sessionManager.prepareRenderer(frozenPair, useNoStemVariant = useNoStemVariant)
+            }
+        }
+    }
+    private val stemWindowPlanner = StemWindowPlanner(stemWindowHost)
 
     fun attachExecutionBridge(
         executor: MixExecutor?,
@@ -525,6 +530,7 @@ class PairPreparer(
             // advance it. Release the pair so the machine can fall back.
             val cur = _state.value
             if (cur != null) {
+                cancelAnalysisWait(cur.generation)
                 publishIfCurrent(cur.generation) { it.copy(state = PrepState.IDLE) }
                 if (generation.get() == cur.generation) activeIsMachine.set(false)
             }
@@ -558,6 +564,7 @@ class PairPreparer(
         }
 
         val gen = generation.get()
+        cancelAnalysisWait(gen)
         activeRequest = request
         activeGeneration = gen
 
@@ -662,15 +669,19 @@ class PairPreparer(
         val targetGen = current.generation
         runCatching {
             executor.execute {
-                runCatching {
-                    requestLookaheadIfReady(targetGen, req)
-                    if (_state.value?.state !in ACTIVE_EXECUTION_STATES) refineOnAnalysisUpdate(targetGen, req)
-                }.onFailure {
-                    abandonPreparation(targetGen, req, RefusalReason.WAITING_ON_ANALYSIS, "prep_refinement_threw", FailureKind.ANALYSIS_ERROR)
-                }
+                refineSafely(targetGen, req)
             }
         }.onFailure {
             abandonPreparation(targetGen, req, RefusalReason.WAITING_ON_ANALYSIS, "prep_executor_unavailable", FailureKind.ANALYSIS_ERROR)
+        }
+    }
+
+    private fun refineSafely(gen: Long, request: PrepRequest) {
+        runCatching {
+            requestLookaheadIfReady(gen, request)
+            if (_state.value?.state !in ACTIVE_EXECUTION_STATES) refineOnAnalysisUpdate(gen, request)
+        }.onFailure {
+            abandonPreparation(gen, request, RefusalReason.WAITING_ON_ANALYSIS, "prep_refinement_threw", FailureKind.ANALYSIS_ERROR)
         }
     }
 
@@ -811,6 +822,7 @@ class PairPreparer(
 
     fun invalidate(reason: String = "") {
         generation.set(-1L)
+        cancelAnalysisWait(-1L)
         activeIsMachine.set(false)
         activeRequest = null
         val cur = _state.value
@@ -832,6 +844,7 @@ class PairPreparer(
         released = true
         retainedMixOwner = null
         generation.set(-1L)
+        cancelAnalysisWait(-1L)
         activeIsMachine.set(false)
         activeRequest = null
         val cur = _state.value
@@ -958,7 +971,6 @@ class PairPreparer(
                 return
             }
 
-            // HEAD_TAIL is sufficient immediately; FULL only refines through analysis updates.
             requestAnalysis(request.outTrack)
             if (!awaitThermalBudget(gen)) {
                 abandonPreparation(gen, request, RefusalReason.THERMAL_THROTTLED, "prep_thermal_throttled")
@@ -1001,21 +1013,17 @@ class PairPreparer(
                             timings = cur.timings.copy(analysisMs = analysisMs),
                         )
                     }
-                    // Reactive analysis may finish later, but a missing update must not strand
-                    // either a machine-owned or standalone preparation at its last progress value.
-                    scope.launch(Dispatchers.Default) {
-                        delay(analysisWaitTimeoutMs.coerceAtLeast(1L))
-                        abandonPreparation(
-                            gen, request, RefusalReason.WAITING_ON_ANALYSIS,
-                            "analysis_wait_timeout", FailureKind.ANALYSIS_ERROR,
-                            onlyWhileAnalyzing = true,
-                        )
-                    }
+                    scheduleAnalysisWait(gen, request, AnalysisWaitStage.USABLE)
                 }
                 return
             }
 
             requestLookaheadIfReady(gen, request)
+            if (shouldWaitForFullStructure(rawOut, rawIn, request, gen)) {
+                scheduleAnalysisWait(gen, request, AnalysisWaitStage.FULL_STRUCTURE)
+                return
+            }
+            cancelAnalysisWait(gen)
             stemWindowPlanner.planDecodeAndLaunchStems(
                 gen = gen,
                 request = request,
@@ -1064,7 +1072,10 @@ class PairPreparer(
             )
         }
         val idleForGeneration = _state.value?.let { it.generation == gen && it.state == PrepState.IDLE } == true
-        if ((abandoned || idleForGeneration) && generation.get() == gen) activeIsMachine.set(false)
+        if ((abandoned || idleForGeneration) && generation.get() == gen) {
+            cancelAnalysisWait(gen)
+            activeIsMachine.set(false)
+        }
         if (abandoned && request.machineGeneration != null) {
             mixExecutor?.dispatch(MixEvent.PrepAbandoned(request.machineGeneration, reason, detail, kind))
         }
@@ -1079,6 +1090,62 @@ class PairPreparer(
         if (!analysisFor(request.outTrack.id).isUsable || !analysisFor(request.inTrack.id).isUsable ||
             analysisRunningFor(request.outTrack.id) || analysisRunningFor(request.inTrack.id)) return
         if (requestLookaheadAnalysis(track)) lookaheadGeneration = gen
+    }
+
+    private enum class AnalysisWaitStage { USABLE, FULL_STRUCTURE }
+
+    private fun shouldWaitForFullStructure(rawOut: TrackAnalysis, rawIn: TrackAnalysis, request: PrepRequest, gen: Long): Boolean {
+        val outDur = request.outTrack.durationSec.takeIf { it.isFinite() && it > 1.0 } ?: rawOut.duration
+        val livePosSec = positionSecProvider().coerceAtLeast(request.positionSec)
+        return !request.preferStraight && fullStructureWaitTimedOutGen.get() != gen && fullStructureWaitMs > 0L &&
+            outDur - livePosSec > 35.0 &&
+            ((analysisLevelOf(rawOut) != AnalysisLevel.FULL && analysisRunningFor(request.outTrack.id)) ||
+                (analysisLevelOf(rawIn) != AnalysisLevel.FULL && analysisRunningFor(request.inTrack.id)))
+    }
+
+    private fun cancelAnalysisWait(gen: Long) = synchronized(analysisWaitLock) {
+        if (generation.get() != gen) return@synchronized
+        analysisWaitJob?.cancel()
+        analysisWaitJob = null
+        analysisWaitStage = null
+    }
+
+    private fun scheduleAnalysisWait(gen: Long, request: PrepRequest, stage: AnalysisWaitStage) {
+        synchronized(analysisWaitLock) {
+            if (released || generation.get() != gen || analysisWaitStage == stage) return
+            analysisWaitJob?.cancel()
+            analysisWaitStage = stage
+            val waitForFull = stage == AnalysisWaitStage.FULL_STRUCTURE
+            val waitMs = if (waitForFull) fullStructureWaitMs else analysisWaitTimeoutMs.coerceAtLeast(1L)
+            analysisWaitJob = scope.launch(if (waitForFull) mainDispatcher else Dispatchers.Default) {
+                delay(waitMs)
+                val timer = coroutineContext[Job]
+                runCatching {
+                    executor.execute {
+                        synchronized(analysisWaitLock) {
+                            val cur = _state.value
+                            if (released || generation.get() != gen || analysisWaitJob !== timer ||
+                                cur?.generation != gen || cur.state != PrepState.ANALYZING || cur.plan != null
+                            ) return@execute
+                            analysisWaitJob = null
+                            analysisWaitStage = null
+                            if (waitForFull) fullStructureWaitTimedOutGen.set(gen)
+                        }
+                        if (waitForFull) {
+                            refineSafely(gen, request)
+                        } else {
+                            abandonPreparation(
+                                gen, request, RefusalReason.WAITING_ON_ANALYSIS,
+                                "analysis_wait_timeout", FailureKind.ANALYSIS_ERROR,
+                                onlyWhileAnalyzing = true,
+                            )
+                        }
+                    }
+                }.onFailure {
+                    abandonPreparation(gen, request, RefusalReason.WAITING_ON_ANALYSIS, "prep_executor_unavailable", FailureKind.ANALYSIS_ERROR)
+                }
+            }
+        }
     }
 
     private fun refineOnAnalysisUpdate(targetGen: Long, request: PrepRequest) {
@@ -1097,9 +1164,14 @@ class PairPreparer(
 
         if (cur.state == PrepState.ANALYZING && cur.plan == null) {
             if ((rawOut.isUsable && rawIn.isUsable) || request.preferStraight) {
+                if (shouldWaitForFullStructure(rawOut, rawIn, request, targetGen)) {
+                    scheduleAnalysisWait(targetGen, request, AnalysisWaitStage.FULL_STRUCTURE)
+                    return
+                }
+                cancelAnalysisWait(targetGen)
                 stemWindowPlanner.planDecodeAndLaunchStems(
                     gen = targetGen,
-                    request = request.copy(positionSec = positionSecProvider()),
+                    request = request.copy(positionSec = positionSecProvider().coerceAtLeast(request.positionSec)),
                     initialTimings = cur.timings,
                     rawOut = rawOut,
                     rawIn = rawIn,
@@ -1120,6 +1192,8 @@ class PairPreparer(
                         )
                     }
                     abandonPreparation(targetGen, request, RefusalReason.WAITING_ON_ANALYSIS, "analysis-unavailable", FailureKind.ANALYSIS_ERROR)
+                } else {
+                    scheduleAnalysisWait(targetGen, request, AnalysisWaitStage.USABLE)
                 }
             }
             return
@@ -1134,11 +1208,15 @@ class PairPreparer(
         ) return
         if (!rawOut.isUsable || !rawIn.isUsable) return
 
+        val upgradedToFull =
+            (cur.outAnalysis?.quality != TrackAnalysis.QUALITY_FULL && rawOut.quality == TrackAnalysis.QUALITY_FULL) ||
+                (cur.inAnalysis?.quality != TrackAnalysis.QUALITY_FULL && rawIn.quality == TrackAnalysis.QUALITY_FULL)
         val outA = rawOut.copy(duration = request.outTrack.durationSec.takeIf { it.isFinite() && it > 1.0 } ?: rawOut.duration)
         val inA = rawIn.copy(duration = request.inTrack.durationSec.takeIf { it.isFinite() && it > 1.0 } ?: rawIn.duration)
         val outDur = request.outTrack.durationSec.takeIf { it.isFinite() && it > 1.0 } ?: outA.duration
         val inDur = request.inTrack.durationSec.takeIf { it.isFinite() && it > 1.0 } ?: inA.duration
         val liveReq = request.copy(positionSec = positionSecProvider().coerceAtLeast(request.positionSec))
+        val livePosMs = (liveReq.positionSec * 1000.0).roundToLong().coerceAtLeast(0L)
 
         val outV3 = toV3ForPlanner(liveReq.outTrack.id, outA, PhraseMaps.get(liveReq.outTrack.id), outMap, outDur)
         val inV3 = toV3ForPlanner(liveReq.inTrack.id, inA, PhraseMaps.get(liveReq.inTrack.id), inMap, inDur)
@@ -1150,7 +1228,7 @@ class PairPreparer(
                 outTitle = liveReq.outTrack.title,
                 inTitle = liveReq.inTrack.title,
                 djLevel = toCoreDjLevel(liveReq.djLevel),
-                positionMs = (liveReq.positionSec * 1000.0).roundToLong().coerceAtLeast(0L),
+                positionMs = livePosMs,
                 minExitMs = liveReq.minExitMs,
                 recentRecipeIds = recentRecipeIdsSnapshot(),
                 transitionsSinceLastAbrupt = currentTransitionsSinceLastAbrupt(),
@@ -1172,10 +1250,9 @@ class PairPreparer(
                 ((cur.script?.outUsesStems == true && cur.outStems == null) ||
                     (cur.script?.inUsesStems == true && cur.inStems == null)))
 
-        if (!shiftedGeBar && !reqInvalidated) {
-            // < 1 bar shift and requirements intact: keep the frozen plan and any decoded/stem work.
+        fun refreshAnalysis() {
             publishIfCurrent(targetGen) { s ->
-                s.copy(
+                if (s.transitionPlanV1?.planId != oldV1?.planId || s.state in ACTIVE_EXECUTION_STATES) s else s.copy(
                     outAnalysis = outA,
                     inAnalysis = inA,
                     outSongMap = outMap,
@@ -1183,32 +1260,105 @@ class PairPreparer(
                     analysisSignature = sig,
                 )
             }
+        }
+
+        val recipeUpgraded = upgradedToFull && refinedV1 != null && oldV1 != null && refinedV1.recipeId != oldV1.recipeId
+        if (!shiftedGeBar && !reqInvalidated && !recipeUpgraded) {
+            refreshAnalysis()
             return
         }
 
-        // Only re-freeze if MixMachine has not yet promoted past Preparing/Moved (or when standalone).
-        val machineState = mixExecutor?.currentState()
-        if (machineState != null && machineState !is MixState.Preparing && machineState !is MixState.Moved) {
-            publishIfCurrent(targetGen) { s ->
-                s.copy(
-                    outAnalysis = outA,
-                    inAnalysis = inA,
-                    outSongMap = outMap,
-                    inSongMap = inMap,
-                    analysisSignature = sig,
+        val execution = mixExecutor
+        when (val machineState = execution?.currentState()) {
+            is MixState.Ready -> {
+                if (upgradedToFull && machineState.plan.planId == oldV1?.planId &&
+                    livePosMs < MixMachine.fullUpgradeDeadlineMs(machineState.plan, refinedV1)
+                ) {
+                    reprepareReadyPair(execution, machineState, cur, liveReq, livePosMs, rawOut, rawIn)
+                }
+                refreshAnalysis()
+            }
+            null, is MixState.Preparing, is MixState.Moved -> {
+                stemWindowPlanner.planDecodeAndLaunchStems(
+                    gen = targetGen,
+                    request = liveReq,
+                    initialTimings = cur.timings,
+                    rawOut = rawOut,
+                    rawIn = rawIn,
+                    reuseFrom = cur,
                 )
             }
-            return
+            else -> refreshAnalysis()
         }
+    }
 
-        stemWindowPlanner.planDecodeAndLaunchStems(
-            gen = targetGen,
-            request = liveReq,
-            initialTimings = cur.timings,
-            rawOut = rawOut,
-            rawIn = rawIn,
-            reuseFrom = cur,
-        )
+    private fun reprepareReadyPair(
+        execution: MixExecutor,
+        ready: MixState.Ready,
+        current: PreparedPair,
+        request: PrepRequest,
+        livePosMs: Long,
+        rawOut: TrackAnalysis,
+        rawIn: TrackAnalysis,
+    ) {
+        // The selector can refuse the probe or concretize a different plan. The prep snapshot
+        // stays usable until the reducer has accepted the actual replacement.
+        val replacementHost = object : StemWindowHost by stemWindowHost {
+            private var selectionRejected = false
+            private var freezingPlanId: String? = null
+
+            override fun mixExecutor(): MixExecutor = execution
+
+            override fun selectPlan(input: PlanInput): SelectedPlan? {
+                val selected = stemWindowHost.selectPlan(input)
+                val candidate = selected?.transitionPlanV1
+                val recipe = selected?.frozenRecipe
+                val flags = retainedMixOwner?.flagsSnapshot() ?: DjmixServices.processFlagsSnapshot()
+                if (selected?.plan == null || candidate == null || recipe?.id != candidate.recipeId ||
+                    candidate.planId == ready.plan.planId || candidate.recipeId in ready.excludedRecipeIds ||
+                    livePosMs >= MixMachine.fullUpgradeDeadlineMs(ready.plan, candidate) ||
+                    flags.executionRefusal(candidate, recipe) != null
+                ) {
+                    selectionRejected = true
+                    return null
+                }
+                return selected
+            }
+
+            override fun resolveTransitionPlanV1(
+                selected: SelectedPlan,
+                request: PrepRequest,
+                gen: Long,
+                outA: TrackAnalysis,
+                inA: TrackAnalysis,
+                script: ChoreoScript?,
+            ): TransitionPlanV1 = requireNotNull(selected.transitionPlanV1).also { freezingPlanId = it.planId }
+
+            override fun isAborted(gen: Long): Boolean {
+                if (stemWindowHost.isAborted(gen) || selectionRejected) return true
+                val state = execution.currentState()
+                val replacementId = freezingPlanId
+                return if (replacementId == null) {
+                    state !is MixState.Ready || state.generation != gen || state.plan.planId != ready.plan.planId
+                } else {
+                    state.generation != gen || state.plan?.planId != replacementId
+                }
+            }
+        }
+        try {
+            StemWindowPlanner(replacementHost).planDecodeAndLaunchStems(
+                gen = current.generation,
+                request = request,
+                initialTimings = current.timings,
+                rawOut = rawOut,
+                rawIn = rawIn,
+                reuseFrom = current,
+            )
+        } finally {
+            if (_state.value?.transitionPlanV1?.planId != ready.plan.planId) {
+                sessionManager.closeSessionAsync(current.preparedSession)
+            }
+        }
     }
 
     /** Refuse new work promptly; waiting for cooling has no finite prep deadline. */

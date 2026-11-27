@@ -123,7 +123,7 @@ object PlaybackPlanConcretizer {
                     configuration = configuration, history = history,
                 ) }.onFailure(onPreparationFailure).getOrNull()?.let { base ->
                     PlaybackChoreoPreparation.Prep(
-                        plan = base.plan,
+                        plan = applyAdoptionAtOverride(base.plan, v1),
                         forced = base.forced,
                         forcedRecipe = requestedRecipe,
                         caps = base.caps,
@@ -203,7 +203,7 @@ object PlaybackPlanConcretizer {
                     ) }.onFailure(onPreparationFailure).getOrNull()
                     if (base != null && base.plan.handoff == null && matchesFrozenSources(v1, base.plan, input)) {
                         val prep = PlaybackChoreoPreparation.Prep(
-                            plan = base.plan,
+                            plan = applyAdoptionAtOverride(base.plan, v1),
                             forced = base.forced,
                             forcedRecipe = requestedRecipe,
                             caps = base.caps,
@@ -262,7 +262,7 @@ object PlaybackPlanConcretizer {
                 ) }.onFailure(onPreparationFailure).getOrNull()
                 if (base != null && matchesFrozenSources(v1, base.plan, input)) {
                     val prep = PlaybackChoreoPreparation.Prep(
-                        plan = base.plan,
+                        plan = applyAdoptionAtOverride(base.plan, v1),
                         forced = base.forced,
                         forcedRecipe = requestedRecipe,
                         caps = base.caps,
@@ -304,6 +304,16 @@ object PlaybackPlanConcretizer {
             fallbackReason = "canonical_frozen_geometry_unavailable:${v1.recipeId}",
             refusalReason = RefusalReason.HANDOFF_INVALID_GEOMETRY,
         )
+    }
+
+    private fun applyAdoptionAtOverride(plan: LoopMix.Plan, v1: TransitionPlanV1): LoopMix.Plan {
+        val swapOffsetSec = (v1.swapDownbeatMs - v1.frozenExitMs).coerceIn(0L, v1.overlapDurationMs) / 1000.0
+        val defaultClock = LoopMix.Clock(plan)
+        return if (swapOffsetSec > defaultClock.handoffAt + 0.5) {
+            plan.copy(adoptionAtOverrideSec = swapOffsetSec.coerceIn(defaultClock.handoffAt, defaultClock.releaseAt))
+        } else {
+            plan
+        }
     }
 
     private fun buildStraightFromV1(
@@ -448,7 +458,7 @@ object PlaybackPlanConcretizer {
             PlaybackGeometryQualification.decodeRequirements(placed, input.sampleRate, outA, inA, straightRateMode = null, input.djLevel)
         }.getOrNull() ?: return null
         if (abs(LoopMix.Clock(placed).releaseAt - v1.overlapDurationMs / 1000.0) > 1e-6) return null
-        val stamped = stamp(placed, outA, inA)
+        val stamped = applyAdoptionAtOverride(stamp(placed, outA, inA), v1)
         if (!matchesFrozenSources(v1, stamped, input, rateMode = null)) return null
         val outStruct = StructureView.best(input.outSongMap, outA)
         val inStruct = StructureView.best(input.inSongMap, inA)
@@ -531,7 +541,7 @@ object PlaybackPlanConcretizer {
             PlaybackGeometryQualification.decodeRequirements(placed, input.sampleRate, outA, inA, straightRateMode = null, input.djLevel)
         }.getOrNull() ?: return null
         if (abs(LoopMix.Clock(placed).releaseAt - v1.overlapDurationMs / 1000.0) > 1e-6) return null
-        val stamped = stamp(placed, outA, inA)
+        val stamped = applyAdoptionAtOverride(stamp(placed, outA, inA), v1)
         if (!matchesFrozenSources(v1, stamped, input, rateMode = null)) return null
         val outStruct = StructureView.best(input.outSongMap, outA)
         val inStruct = StructureView.best(input.inSongMap, inA)

@@ -1,10 +1,17 @@
 package com.music.bitchord.playback.djmix
 
 import androidx.media3.common.MediaItem
+import com.music.bitchord.djmix.core.contracts.AnalysisLevel
+import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.DjLevel as CoreDjLevel
 import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.contracts.TransitionGeometry
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
+import com.music.bitchord.djmix.core.machine.MixEffect
+import com.music.bitchord.djmix.core.machine.MixEvent
+import com.music.bitchord.djmix.core.machine.MixMachine
+import com.music.bitchord.djmix.core.machine.MixState
+import com.music.bitchord.djmix.core.machine.PairKey
 import com.music.bitchord.djmix.core.recipes.RecipeRegistry
 import com.music.bitchord.playback.loopmix.LoopMixSession
 import com.music.bitchord.playback.loopmix.LoopRegion
@@ -49,6 +56,7 @@ import java.nio.file.Files
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -223,6 +231,227 @@ class PairPreparerTest {
         inn = LoopMix.Pick(inStart, inStart + 8.0, 4, 0.5, 120.0, 0.0, LoopMix.Check.MASK),
         fold = 1.0, enterBars = 4, rampBars = 4, exitBars = 4, totalBars = 12,
     )
+
+    @Test
+    fun waitsForFullThenPlansWhenAnalysisArrivesStopsOrTimesOut() {
+        for (completion in listOf("full", "stopped", "timeout")) {
+            val scheduler = TestCoroutineScheduler()
+            val dispatcher = StandardTestDispatcher(scheduler)
+            val scope = CoroutineScope(SupervisorJob() + dispatcher)
+            val worker = Executors.newSingleThreadExecutor()
+            val fullOut = usableAnalysis("A", bpm = 120.0)
+            val headOut = fullOut.copy(quality = TrackAnalysis.QUALITY_HEAD)
+            val analyses = ConcurrentHashMap(mapOf(
+                "A" to if (completion == "timeout") TrackAnalysis(trackId = "A") else headOut,
+                "B" to usableAnalysis("B", bpm = 120.0),
+            ))
+            val running = AtomicBoolean(true)
+            val plannedQualities = CopyOnWriteArrayList<String>()
+            val preparer = PairPreparer(
+                scope = scope,
+                analysisFor = { analyses.getValue(it) },
+                analysisUpdates = MutableSharedFlow(),
+                analysisRunningFor = { it == "A" && running.get() },
+                canUseStems = { false },
+                capabilities = { 0 },
+                songMapFor = { id, a -> SongMaps.fromAnalysis(id, a) },
+                planSelector = TransitionPlanSelector { input ->
+                    plannedQualities += input.outAnalysis.quality
+                    selectedTestPlan(input, testPlan(), "S5")
+                },
+                decodeRegion = ::decodedRegion,
+                separateStems = { _, _, _, _, _, _ -> error("No-stem plan") },
+                mainDispatcher = dispatcher,
+                executor = worker,
+                fullStructureWaitMs = 100L,
+            )
+            try {
+                preparer.trigger(PrepRequest(PrepTrack("A", 200.0), PrepTrack("B", 200.0), DjLevel.CLUB, 10.0, 8_000))
+                worker.submit {}.get(4, TimeUnit.SECONDS)
+                if (completion == "timeout") {
+                    analyses["A"] = headOut
+                    preparer.onAnalysisUpdated("A")
+                    worker.submit {}.get(4, TimeUnit.SECONDS)
+                }
+                scheduler.runCurrent()
+                assertEquals(PrepState.ANALYZING, preparer.state.value?.state)
+                assertTrue(plannedQualities.isEmpty())
+                scheduler.advanceTimeBy(90L)
+                preparer.onAnalysisUpdated("A")
+                worker.submit {}.get(4, TimeUnit.SECONDS)
+                assertTrue(plannedQualities.isEmpty())
+
+                when (completion) {
+                    "full" -> {
+                        analyses["A"] = fullOut
+                        preparer.onAnalysisUpdated("A")
+                    }
+                    "stopped" -> {
+                        running.set(false)
+                        preparer.onAnalysisUpdated("A")
+                    }
+                    "timeout" -> {
+                        scheduler.advanceTimeBy(10L)
+                        scheduler.runCurrent()
+                    }
+                }
+                worker.submit {}.get(4, TimeUnit.SECONDS)
+                assertEquals(listOf(if (completion == "full") TrackAnalysis.QUALITY_FULL else TrackAnalysis.QUALITY_HEAD), plannedQualities)
+                assertEquals(PrepState.PREPARED, preparer.state.value?.state)
+
+                scheduler.advanceTimeBy(100L)
+                scheduler.runCurrent()
+                worker.submit {}.get(4, TimeUnit.SECONDS)
+                assertEquals(1, plannedQualities.size)
+            } finally {
+                preparer.release()
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun fullAnalysisReplacesAReadyPlanOnlyWithEnoughLeadAndAConcreteReplacement() {
+        for (scenario in listOf("upgrade", "near_exit", "refusal")) {
+            val dispatcher = StandardTestDispatcher(TestCoroutineScheduler())
+            val scope = CoroutineScope(SupervisorJob() + dispatcher)
+            val worker = Executors.newSingleThreadExecutor()
+            val fullOut = usableAnalysis("A", bpm = 120.0, duration = 240.0)
+            val analyses = ConcurrentHashMap(mapOf(
+                "A" to fullOut.copy(quality = TrackAnalysis.QUALITY_HEAD),
+                "B" to usableAnalysis("B", bpm = 120.0, duration = 240.0),
+            ))
+            val plannedQualities = CopyOnWriteArrayList<String>()
+            val adapter = PrepOnlyDeckAdapter()
+            val execution = MixExecutor(adapter)
+            val positionSec = if (scenario == "near_exit") 140.0 else 10.0
+            val preparer = PairPreparer(
+                scope = scope,
+                analysisFor = { analyses.getValue(it) },
+                analysisUpdates = MutableSharedFlow(),
+                canUseStems = { false },
+                capabilities = { 0 },
+                songMapFor = { id, a -> SongMaps.fromAnalysis(id, a) },
+                positionSecProvider = { positionSec },
+                planSelector = TransitionPlanSelector { input ->
+                    val quality = input.outAnalysis.quality
+                    plannedQualities += quality
+                    when {
+                        quality != TrackAnalysis.QUALITY_FULL -> selectedTestPlan(input, testPlan(), "S5")
+                        scenario == "refusal" -> null
+                        else -> selectedTestPlan(input, testPlan(outStart = 190.0), "S3")
+                    }
+                },
+                decodeRegion = ::decodedRegion,
+                separateStems = { _, _, _, _, _, _ -> error("No-stem plan") },
+                mainDispatcher = dispatcher,
+                executor = worker,
+                fullStructureWaitMs = 0L,
+            )
+            try {
+                preparer.attachExecutionBridge(execution)
+                val pair = PairKey("A", "B")
+                val positionMs = (positionSec * 1000).roundToLong()
+                val gen = execution.dispatch(MixEvent.NextKnown(pair, positionMs, CoreDjLevel.CLUB)).first.generation
+                preparer.trigger(PrepRequest(
+                    PrepTrack("A", 240.0), PrepTrack("B", 240.0), DjLevel.CLUB, positionSec,
+                    sampleRate = 8_000, machineGeneration = gen,
+                ))
+                worker.submit {}.get(4, TimeUnit.SECONDS)
+                val old = requireNotNull(preparer.state.value?.transitionPlanV1)
+                assertEquals(PrepState.PREPARED, preparer.state.value?.state)
+                val ready = execution.dispatch(MixEvent.RendererPrepared(old.planId, gen)).first as MixState.Ready
+
+                analyses["A"] = fullOut
+                preparer.onAnalysisUpdated("A")
+                worker.submit {}.get(4, TimeUnit.SECONDS)
+
+                val snapshot = requireNotNull(preparer.state.value)
+                assertEquals(PrepState.PREPARED, snapshot.state)
+                assertEquals(TrackAnalysis.QUALITY_FULL, snapshot.outAnalysis?.quality)
+                if (scenario == "upgrade") {
+                    val updated = execution.currentState() as MixState.Preparing
+                    val replacement = requireNotNull(updated.plan)
+                    assertEquals("S3", replacement.recipeId)
+                    assertEquals(190_000L, replacement.frozenExitMs)
+                    assertEquals(gen, updated.generation)
+                    assertEquals(replacement, snapshot.transitionPlanV1)
+                    assertEquals(listOf(old.planId, replacement.planId), adapter.rendererRequests)
+                    assertEquals(0, adapter.cancellations)
+                    assertEquals(updated, execution.dispatch(MixEvent.RendererPrepared(old.planId, gen)).first)
+                    val readyAgain = execution.dispatch(MixEvent.RendererPrepared(replacement.planId, gen)).first as MixState.Ready
+                    assertEquals(replacement, readyAgain.plan)
+                } else {
+                    assertSame(ready, execution.currentState())
+                    assertEquals(old, snapshot.transitionPlanV1)
+                    assertEquals(listOf(old.planId), adapter.rendererRequests)
+                }
+                val expectedCalls = if (scenario == "near_exit") listOf(TrackAnalysis.QUALITY_HEAD)
+                    else listOf(TrackAnalysis.QUALITY_HEAD, TrackAnalysis.QUALITY_FULL)
+                assertEquals(scenario, expectedCalls, plannedQualities)
+            } finally {
+                preparer.release()
+                execution.close()
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun readyReplacementUsesTheEarlierExitAndKeepsReadinessUntilAPlanIsFrozen() {
+        val generation = 1L
+        val pair = PairKey("A", "B")
+        val old = TransitionPlanV1(
+            planId = "head", generation = generation, outTrackId = pair.outTrackId, inTrackId = pair.inTrackId,
+            djLevel = CoreDjLevel.CLUB, geometry = TransitionGeometry.BRIDGE,
+            frozenExitMs = 172_000L, frozenEntryMs = 0L, swapDownbeatMs = 180_000L,
+            overlapDurationMs = 16_000L, barDurationMs = 2_000L, recipeId = "S5", recipeName = "Simple fade",
+        )
+        val replacement = old.copy(planId = "full", frozenExitMs = 160_000L, swapDownbeatMs = 168_000L, barDurationMs = 2_500L)
+        val deadline = 135_000L // 160 seconds minus four 2.5-second bars and the 15-second margin.
+        val ready = MixState.Ready(
+            pair, generation, CoreDjLevel.CLUB, old, lastPositionMs = deadline - 1,
+            excludedRecipeIds = setOf("S2"), isPlaying = false, userPaused = true, focusPaused = true,
+        )
+        assertSame(ready, MixMachine.reduce(ready, MixEvent.AnalysisReady("A", AnalysisLevel.FULL, generation)).first)
+        val event = MixEvent.PlanFrozen(replacement, generation)
+        val tooClose = ready.copy(lastPositionMs = deadline)
+        assertSame(tooClose, MixMachine.reduce(tooClose, event).first)
+
+        val (state, effects) = MixMachine.reduce(ready, event)
+        val updated = state as MixState.Preparing
+        assertEquals(replacement, updated.plan)
+        assertEquals(ready.excludedRecipeIds, updated.excludedRecipeIds)
+        assertEquals(ready.lastPositionMs, updated.lastPositionMs)
+        assertTrue(updated.userPaused && updated.focusPaused)
+        assertFalse(updated.regionsReady || updated.rendererPrepared || updated.stemsReady || updated.isPlaying)
+        assertTrue(effects.none { it is MixEffect.CancelPrepare || it is MixEffect.PrepareRenderer })
+    }
+
+    private fun selectedTestPlan(input: PlanInput, plan: LoopMix.Plan, recipeId: String): SelectedPlan {
+        val prep = ChoreoSessionGlue.Prep(
+            plan, null, null, input.caps, input.djLevel,
+            com.music.bitchord.playback.smart.choreo.StructureView.best(input.outSongMap, input.outAnalysis),
+            com.music.bitchord.playback.smart.choreo.StructureView.best(input.inSongMap, input.inAnalysis),
+            "${input.outTrack.id}->${input.inTrack.id}", false, "",
+        )
+        return selectedPlan(input, plan, prep, recipeId)
+    }
+
+    private class PrepOnlyDeckAdapter : MixDeckAdapter {
+        val rendererRequests = CopyOnWriteArrayList<String>()
+        var cancellations = 0
+
+        override fun startPrepare(pair: PairKey, generation: Long, djLevel: CoreDjLevel, positionMs: Long, minExitMs: Long?, preferNoStemVariant: Boolean, excludedRecipeIds: Set<String>) = Unit
+        override fun cancelPrepare(generation: Long) { cancellations++ }
+        override fun prepareRendererOffThread(planId: String, generation: Long, useNoStemVariant: Boolean) { rendererRequests += planId }
+        override fun armTransition(planId: String, generation: Long, atMs: Long, btLatencyOffsetMs: Long) = Unit
+        override fun startTransition(planId: String, generation: Long) = Unit
+        override fun pauseBothInSync(generation: Long, byUser: Boolean) = Unit
+        override fun resumeBothInSync(generation: Long) = Unit
+        override fun retireDeck(deck: DeckTarget, generation: Long, preserveSurvivor: Boolean) = Unit
+        override fun completeHandover(planId: String, generation: Long) = Unit
+    }
 
     @Test
     fun fullLifecycleTransitionsDedupSeekGenerationAndTelemetryWork() {

@@ -29,8 +29,10 @@ import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.roundToLong
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class PlaybackPlanConcretizerDropAndLoopTest {
@@ -41,6 +43,7 @@ class PlaybackPlanConcretizerDropAndLoopTest {
         val barMs = (240_000.0 / bpm).roundToLong().coerceAtLeast(1000L)
         val beatMs = barMs / 4L
         val totalBars = (durationMs / barMs).toInt()
+        val dropBar = if (id == "out") 32 else 24
         fun sec(startBar: Int, endBar: Int, type: SectionType, energy: Float) = StructureSectionV3(
             startMs = startBar * barMs, endMs = endBar * barMs,
             startBar = startBar, endBar = endBar, type = type, energy = energy,
@@ -55,12 +58,12 @@ class PlaybackPlanConcretizerDropAndLoopTest {
             structure = SongStructureV3(
                 sections = listOf(
                     sec(0, 16, SectionType.INTRO, 0.5f),
-                    sec(16, 32, SectionType.CHORUS, 0.8f),
-                    sec(32, 40, SectionType.DROP, 0.9f),
-                    sec(40, if (id == "out") 72 else totalBars, SectionType.OUTRO, 0.5f),
+                    sec(16, dropBar, SectionType.CHORUS, 0.8f),
+                    sec(dropBar, 40, SectionType.DROP, 0.9f),
+                    sec(40, if (id == "out") 96 else totalBars, SectionType.OUTRO, 0.5f),
                 ) + if (id == "out") listOf(
-                    sec(72, 80, SectionType.DROP, 0.9f),
-                    sec(80, totalBars, SectionType.OUTRO, 0.5f),
+                    sec(96, 100, SectionType.DROP, 0.9f),
+                    sec(100, totalBars, SectionType.OUTRO, 0.5f),
                 ) else emptyList(),
                 phrases = (0L until durationMs step barMs * 8L).mapIndexed { i, t -> PhraseBoundaryV3(t, i * 8) },
                 drops = emptyList(),
@@ -118,6 +121,48 @@ class PlaybackPlanConcretizerDropAndLoopTest {
     }
 
     @Test
+    fun lateRiserSwapDelaysAdoptionAndKeepsTheMusicalHandoff() {
+        for ((recipeId, level, overlapMs) in listOf(
+            Triple("F1", CoreDjLevel.FESTIVAL, 32_000L),
+            Triple("C7", CoreDjLevel.CLUB, 16_000L),
+        )) {
+            val input = PlaybackPlanConcretizer.Input(
+                outId = "out", inId = "in",
+                outAnalysis = legacyTrack("out", 120.0), inAnalysis = legacyTrack("in", 120.0),
+                outSongMap = null, inSongMap = null, sungOut = null, sungIn = null,
+                djLevel = sharedLevel(level), sampleRate = sampleRate, positionSec = 0.0,
+                albumOrder = false, stemsExpected = false,
+            )
+            val config = PlaybackChoreoPreparation.Configuration(
+                enabled = false, overridePhraseScripts = true, retimeEntry = true, seed = 1L, geometryLevel = input.djLevel,
+            )
+            val history = PlaybackChoreoPreparation.History(moves = emptyList(), recipes = emptyList())
+            val exitMs = 160_000L
+            val v1 = TransitionPlanV1(
+                planId = recipeId, generation = 1L, outTrackId = "out", inTrackId = "in",
+                djLevel = level, geometry = TransitionGeometry.LOOP,
+                frozenExitMs = exitMs, frozenEntryMs = 16_000L,
+                swapDownbeatMs = exitMs + overlapMs - 2_000L, overlapDurationMs = overlapMs, barDurationMs = 2_000L,
+                recipeId = recipeId, recipeName = requireNotNull(RecipeRegistry.byId(recipeId)).name,
+            )
+            fun concretize(plan: TransitionPlanV1): PlaybackPlanConcretizer.ConcretePlan =
+                assertNotNull(PlaybackPlanConcretizer.buildConcreteFromPlanV1(plan, input, 240.0, 240.0, config, history))
+            val baseline = assertNotNull(concretize(v1.copy(swapDownbeatMs = exitMs)).plan)
+            val concrete = concretize(v1)
+            val plan = assertNotNull(concrete.plan)
+            val clock = LoopMix.Clock(plan)
+            val swapOffset = (v1.swapDownbeatMs - v1.frozenExitMs) / 1000.0
+
+            assertNull(baseline.adoptionAtOverrideSec)
+            assertEquals(baseline.copy(adoptionAtOverrideSec = swapOffset), plan)
+            assertEquals(plan, concrete.v2Prep?.plan)
+            assertEquals(LoopMix.Clock(baseline).handoffAt, clock.handoffAt)
+            assertEquals(swapOffset, clock.adoptionAt)
+            assertTrue(clock.adoptionAt > clock.handoffAt + 0.5)
+        }
+    }
+
+    @Test
     fun dropRecipesConcretizeDeterministicallyOnBothBpmPairs() {
         val cases = listOf(
             Triple("F1", TransitionGeometry.LOOP, CoreDjLevel.FESTIVAL),
@@ -134,9 +179,8 @@ class PlaybackPlanConcretizerDropAndLoopTest {
                 val request = PlannerRequest(
                     1L, outV3, inV3, djLevel = level, positionMs = 0L, preferNoStemVariant = true,
                 )
-                val v1 = assertIs<MixOutcome.Ok<TransitionPlanV1>>(
-                    PairPlanner.plan(request, listOf(entry)), "$recipeId ${outBpm}->$inBpm plan",
-                ).value
+                val outcome = PairPlanner.plan(request, listOf(entry))
+                val v1 = assertIs<MixOutcome.Ok<TransitionPlanV1>>(outcome, "$recipeId ${outBpm}->$inBpm plan: $outcome").value
                 assertTrue(v1.recipeId == recipeId, "$recipeId ${outBpm}->$inBpm got ${v1.recipeId}")
                 assertTrue(v1.geometry == expectedGeometry, "$recipeId ${outBpm}->$inBpm geometry ${v1.geometry}")
 

@@ -271,9 +271,9 @@ class DjRecipeCatalogPolishTest {
         val base = dropSectionTrack("out", 120.0)
         // The file is 240s long and its audible tail ends at 210s.
         val out = base.copy(audibleEndMs = 210_000L, structure = SongStructureV3(sections = listOf(
-            StructureSectionV3(0L, 132_000L, type = SectionType.VERSE, energy = 0.80f),
-            StructureSectionV3(132_000L, 136_000L, type = SectionType.BUILD, energy = 0.85f),
-            StructureSectionV3(136_000L, 152_000L, type = SectionType.DROP, energy = 0.90f),
+            StructureSectionV3(0L, 140_000L, type = SectionType.VERSE, energy = 0.80f),
+            StructureSectionV3(140_000L, 144_000L, type = SectionType.BUILD, energy = 0.85f),
+            StructureSectionV3(144_000L, 152_000L, type = SectionType.DROP, energy = 0.90f),
             StructureSectionV3(152_000L, 180_000L, type = SectionType.VERSE, energy = 0.80f),
             StructureSectionV3(180_000L, 194_000L, type = SectionType.CHORUS, energy = 0.85f),
             StructureSectionV3(194_000L, 210_000L, type = SectionType.OUTRO, energy = 0.80f),
@@ -296,7 +296,7 @@ class DjRecipeCatalogPolishTest {
             PairPlanner.plan(request, listOf(BuiltInRecipeCatalog.C7)),
         ).value
         assertTrue(highlight.frozenExitMs < highlightFloor)
-        assertEquals(136_000L, highlight.swapDownbeatMs)
+        assertEquals(144_000L, highlight.swapDownbeatMs)
         assertTrue(highlight.swapDownbeatMs in highlightFloor until routineFloor)
         assertTrue(highlight.placementReasons.any { CandidateGenerator.BUILD_RIDE_EXIT_TAG in it })
     }
@@ -326,9 +326,9 @@ class DjRecipeCatalogPolishTest {
             startBar * barMs, endBar * barMs, startBar, endBar, type, energy = energy,
         )
         val out = base.copy(structure = base.structure.copy(sections = listOf(
-            section(0, 64, SectionType.VERSE, 0.75f),
-            section(64, 72, SectionType.PRE_CHORUS, 0.75f),
-            section(72, 80, SectionType.VERSE, 0.75f),
+            section(0, 68, SectionType.VERSE, 0.75f),
+            section(68, 76, SectionType.PRE_CHORUS, 0.75f),
+            section(76, 80, SectionType.VERSE, 0.75f),
             section(80, 88, SectionType.CHORUS, 0.75f),
             section(88, 98, SectionType.OUTRO, 0.75f),
         )))
@@ -345,7 +345,7 @@ class DjRecipeCatalogPolishTest {
 
         val candidates = CandidateGenerator.generateForRecipe(request, recipe, barMs, barMs, 0.0)
         val preChorusHandoff = candidates.first {
-            it.exitMs == 64L * barMs && it.overlapBars == 8 && it.entryMs == 16L * barMs && it.isClimaxHandoff
+            it.exitMs == 68L * barMs && it.overlapBars == 8 && it.entryMs == 16L * barMs && it.isClimaxHandoff
         }
         val routineFloor = PlacementEvaluator.routineExitFloorMs(out, barMs, TrackSignalOps.phraseBars(out) * barMs)
         assertTrue(preChorusHandoff.exitMs < routineFloor)
@@ -469,4 +469,69 @@ class DjRecipeCatalogPolishTest {
             assertEquals(0.0, PlacementEvaluator.incomingVocalGainAt(knots, 0.75))
         }
     }
+    @Test
+    fun neverSkipsVerse1ToJumpToChorus1() {
+        val base = dropSectionTrack("in", 120.0)
+        val incoming = base.copy(durationMs = 200_000L, audibleEndMs = 200_000L,
+            structure = SongStructureV3(sections = listOf(
+                StructureSectionV3(0L, 16_000L, type = SectionType.INTRO),
+                StructureSectionV3(16_000L, 48_000L, type = SectionType.VERSE, vocal = 0.8f),
+                StructureSectionV3(48_000L, 80_000L, type = SectionType.CHORUS),
+            )))
+        for (level in DjLevel.entries) {
+            val plan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.plan(
+                PlannerRequest(1L, dropSectionTrack("out", 120.0), incoming, djLevel = level,
+                    positionMs = 0L, preferNoStemVariant = true),
+            ), level.toString()).value
+            assertTrue(plan.frozenEntryMs in 0L..16_000L, "$level entry ${plan.frozenEntryMs}")
+        }
+    }
+
+    @Test
+    fun neverCutsOffVerse2AndFinalChorusOnTwoChorusSong() {
+        val base = dropSectionTrack("out", 120.0)
+        val out = base.copy(durationMs = 210_000L, audibleEndMs = 210_000L,
+            structure = SongStructureV3(sections = listOf(
+                StructureSectionV3(0L, 20_000L, type = SectionType.INTRO),
+                StructureSectionV3(20_000L, 100_000L, type = SectionType.VERSE),
+                StructureSectionV3(100_000L, 116_000L, type = SectionType.CHORUS),
+                StructureSectionV3(116_000L, 146_000L, type = SectionType.VERSE),
+                StructureSectionV3(146_000L, 162_000L, type = SectionType.CHORUS),
+                StructureSectionV3(162_000L, 176_000L, type = SectionType.BRIDGE),
+                StructureSectionV3(176_000L, 194_000L, type = SectionType.CHORUS),
+                StructureSectionV3(194_000L, 210_000L, type = SectionType.OUTRO),
+            )))
+        val plan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.plan(
+            PlannerRequest(1L, out, dropSectionTrack("in", 120.0), djLevel = DjLevel.CLUB,
+                positionMs = 0L, preferNoStemVariant = true),
+        )).value
+        assertTrue(plan.frozenExitMs >= 146_000L, "exit ${plan.frozenExitMs}")
+    }
+
+    @Test
+    fun differentSongStructuresExitAtTheirOwnLandmarks() {
+        val base = dropSectionTrack("out", 120.0).copy(durationMs = 200_000L, audibleEndMs = 200_000L)
+        fun song(end: Long) = base.copy(structure = SongStructureV3(sections = listOf(
+            StructureSectionV3(0L, end - 16_000L, type = SectionType.VERSE),
+            StructureSectionV3(end - 16_000L, end, type = SectionType.CHORUS),
+            StructureSectionV3(end, 200_000L, type = SectionType.OUTRO),
+        )))
+        fun plan(out: TrackAnalysisV3, recipe: RecipeCatalogEntry, level: DjLevel): TransitionPlanV1 =
+            assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.plan(
+                PlannerRequest(1L, out, dropSectionTrack("in", 120.0), djLevel = level,
+                    positionMs = 0L, preferNoStemVariant = true), listOf(recipe),
+            )).value
+        val a = plan(song(144_000L), BuiltInRecipeCatalog.S1, DjLevel.CLUB)
+        val build = base.copy(structure = SongStructureV3(sections = listOf(
+            StructureSectionV3(0L, 160_000L, type = SectionType.VERSE),
+            StructureSectionV3(160_000L, 168_000L, type = SectionType.BUILD),
+            StructureSectionV3(168_000L, 176_000L, type = SectionType.DROP),
+            StructureSectionV3(176_000L, 200_000L, type = SectionType.OUTRO),
+        )))
+        val b = plan(build, BuiltInRecipeCatalog.C7, DjLevel.CLUB)
+        val c = plan(song(176_000L), BuiltInRecipeCatalog.S1, DjLevel.CLUB)
+        assertTrue(a.frozenExitMs < b.frozenExitMs && b.frozenExitMs < c.frozenExitMs,
+            "exits ${a.frozenExitMs}, ${b.frozenExitMs}, ${c.frozenExitMs}")
+    }
+
 }

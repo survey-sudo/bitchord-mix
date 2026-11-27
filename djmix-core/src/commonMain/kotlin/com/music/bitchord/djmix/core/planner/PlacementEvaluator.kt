@@ -82,16 +82,9 @@ internal object PlacementEvaluator {
         val finishedFromMs = finishedMaterialFromMs(outTrack, barMs, phraseMs)
 
         val climaxHandoff = isClimaxHandoffAtBoundary(request, candidate)
-        val isHighlightMove = candidate.isBuildToDropRide || (recipe.requiresOutDrop && candidate.isDropAligned) || climaxHandoff ||
-            (!request.preferNoStemVariant && recipe.id in ACAPELLA_ONLY_RECIPE_IDS && harmonyScore >= 0.70)
-        val floor = maxOf(
-            request.minExitMs ?: 0L,
-            if (isHighlightMove) minMusicalExitMs(outTrack, barMs, phraseMs) else routineExitFloorMs(outTrack, barMs, phraseMs),
-        )
-        val anchorCheckMs = if (candidate.isBuildToDropRide) candidate.swapMs else candidate.exitMs
-        if ((request.minExitMs != null && candidate.exitMs < request.minExitMs) ||
-            (request.positionMs < floor && anchorCheckMs < floor)
-        ) {
+        val floor = maxOf(request.minExitMs ?: 0L, candidateFloorMs(request, candidate, recipe, harmonyScore))
+        val anchorCheckMs = floorCheckMs(candidate)
+        if ((request.minExitMs != null && candidate.exitMs < request.minExitMs) || anchorCheckMs < floor) {
             return PlacementVerdict.Rejected(
                 RefusalReason.NO_ELIGIBLE_BOUNDARY,
                 "exit ${candidate.exitMs}ms / swap ${candidate.swapMs}ms is too early in track (min ${floor}ms)",
@@ -250,7 +243,7 @@ internal object PlacementEvaluator {
                 return PlacementVerdict.Rejected(
                     RefusalReason.ENTRY_MID_VOCAL,
                     "Incoming vocal $effectiveInVocal > 0.5 near entry ${candidate.entryMs}ms at ${request.djLevel}" +
-                        if (inKnots.isNotEmpty() && maxInVocal != null && maxInVocal != effectiveInVocal) " (authored IN vocal gain applied; raw $maxInVocal)" else "",
+                        if (inKnots.isNotEmpty() && maxInVocal != effectiveInVocal) " (authored IN vocal gain applied; raw $maxInVocal)" else "",
                 )
             }
         }
@@ -265,13 +258,10 @@ internal object PlacementEvaluator {
         if (candidate.isDropAligned) {
             val inBarMs = TrackSignalOps.barDurationMs(inTrack)
             val firstIntro = TrackSignalOps.firstDownbeatAtOrAfter(inTrack, inTrack.silentIntroEndMs, inBarMs)
-            val maxCap = when (request.djLevel) {
-                DjLevel.SUBTLE -> 0
-                DjLevel.CLUB -> 32
-                DjLevel.FESTIVAL -> 64
-            }
             val mappedDropMs = candidate.entryMs + ((candidate.swapMs - candidate.exitMs) * stretchFactor).roundToLong()
             val dropMs = candidate.entryDropMs ?: mappedDropMs
+            val verse = TrackSignalOps.songArc(inTrack).firstVerseStartMs
+            val maxCap = if (request.djLevel == DjLevel.SUBTLE) 0 else if (verse == null || verse >= dropMs) 32 else 24
             if (abs(mappedDropMs - dropMs) > inBarMs) {
                 return PlacementVerdict.Rejected(
                     RefusalReason.NO_INCOMING_DROP,
@@ -299,6 +289,10 @@ internal object PlacementEvaluator {
                 RefusalReason.HANDOFF_PCM_BEFORE_PROTECTED_EVENT,
                 refusal,
             )
+        }
+
+        if (!TrackSignalOps.entryAllowed(inTrack, candidate.entryMs, recipe.isDropRecipe)) {
+            return PlacementVerdict.Rejected(RefusalReason.NO_ELIGIBLE_BOUNDARY, "Entry skips the opening or first verse")
         }
 
         // 8. Bass clash check (> -6 dB overlap for > 1 beat unless recipe swaps/cuts bass).
@@ -621,8 +615,14 @@ internal object PlacementEvaluator {
                 else -> 0.0
             }
         }
+        val arc = TrackSignalOps.songArc(outTrack)
+        val landmarks = listOfNotNull(arc.outroStartMs, arc.finalChorusEndMs.takeIf { it > 0L }) +
+            arc.lateBridges.map { it.endMs } + listOfNotNull(arc.finalChorus?.let {
+                (it.endMs - 8L * barMs).takeIf { _ -> it.endMs - it.startMs >= 8L * barMs }
+            })
+        if (landmarks.any { abs(it - candidate.exitMs) <= barMs / 2L }) exitScore += 0.20
         if (candidate.isBuildToDropRide && candidate.isDropAligned && !mellowIncoming) {
-            exitScore += 0.34
+            exitScore += 0.52
             reasons += "outgoing build rides into incoming drop"
         }
 
@@ -783,7 +783,7 @@ internal object PlacementEvaluator {
                 val calmerSection = outTrack.structure.sections.any {
                     it.startMs >= afterMs && it.startMs <= lastMs &&
                         it.type in setOf(SectionType.OUTRO, SectionType.FADE_OUT, SectionType.BREAKDOWN, SectionType.INSTRUMENTAL) &&
-                        it.energy <= outEnergy * 0.72
+                        (if (it.energy > 0f) it.energy.toDouble() else TrackSignalOps.meanEnergyInWindow(outTrack, it.startMs, it.endMs) ?: 1.0) <= outEnergy * 0.72
                 }
                 var calmerWindow = false
                 var sampleMs = afterMs
@@ -835,7 +835,7 @@ internal object PlacementEvaluator {
         ) return false
         val releaseEndMs = candidate.exitMs + candidate.overlapDurationMs
         return request.outTrack.structure.sections.any {
-            it.type in CandidateGenerator.climaxSectionTypes &&
+            isLateClimaxSection(request.outTrack, it, minMusicalExitMs(request.outTrack, candidate.barDurationMs, TrackSignalOps.phraseBars(request.outTrack) * candidate.barDurationMs)) &&
                 (abs(it.endMs - candidate.exitMs) <= candidate.barDurationMs / 2L || it.endMs == releaseEndMs)
         }
     }
@@ -993,24 +993,61 @@ internal object PlacementEvaluator {
      * candidate generator actually uses. This does not invent a new limit: it only moves the
      * fallback onto an existing anchor, and only when there is no analysed structure at all.
      */
+    internal fun floorCheckMs(candidate: TransitionCandidate): Long =
+        if (candidate.isBuildToDropRide || candidate.isDropAligned) candidate.swapMs else candidate.exitMs
+
+    internal fun isLateClimaxSection(track: TrackAnalysisV3, section: com.music.bitchord.djmix.core.contracts.StructureSectionV3, floor: Long): Boolean {
+        val arc = TrackSignalOps.songArc(track)
+        return section.endMs >= floor && when (section.type) {
+            SectionType.CHORUS -> section == arc.finalChorus
+            SectionType.POST_CHORUS, SectionType.HOOK, SectionType.DROP -> section == arc.finalChorus || section.startMs >= floor
+            SectionType.BRIDGE -> section in arc.lateBridges
+            SectionType.PRE_CHORUS, SectionType.BUILD -> section.startMs >= floor
+            else -> false
+        }
+    }
+
+    internal fun candidateFloorMs(request: PlannerRequest, candidate: TransitionCandidate, recipe: RecipeCatalogEntry, harmonyScore: Double): Long {
+        val track = request.outTrack
+        val bar = candidate.barDurationMs
+        val phrase = TrackSignalOps.phraseBars(track) * bar
+        val highlightFloor = minMusicalExitMs(track, bar, phrase)
+        val arc = TrackSignalOps.songArc(track)
+        val hookLoop = recipe.id in setOf("C5", "F4") &&
+            arc.choruses.any { it.startMs >= highlightFloor && kotlin.math.abs(candidate.exitMs - it.startMs) <= bar / 2L } &&
+            TrackSignalOps.isRepeatableHookPhrase(track, candidate.exitMs, bar)
+        val highlight = candidate.isBuildToDropRide || (recipe.id == "F8" && candidate.isDropAligned) ||
+            isClimaxHandoffAtBoundary(request, candidate) || hookLoop ||
+            (!request.preferNoStemVariant && recipe.requiredStems.isNotEmpty() && harmonyScore >= 0.70)
+        return if (highlight) highlightFloor else routineExitFloorMs(track, bar, phrase)
+    }
+
     internal fun minMusicalExitMs(outTrack: TrackAnalysisV3, barMs: Long, phraseMs: Long): Long {
         val safeEnd = TrackSignalOps.safeOutEndMs(outTrack)
         val finished = finishedMaterialFromMs(outTrack, barMs, phraseMs)
-        val hardHalf = (safeEnd * 0.50).toLong()
-        val bodyFloor = when {
-            safeEnd >= 60_000L -> maxOf((safeEnd * 0.60).toLong(), safeEnd - 75_000L)
-            safeEnd >= 24_000L -> hardHalf
-            else -> (safeEnd * 0.40).toLong()
+        return when {
+            safeEnd >= 90_000L -> {
+                val base = (safeEnd * 0.65).toLong()
+                val secondChorus = TrackSignalOps.songArc(outTrack).choruses.getOrNull(1)?.startMs ?: 0L
+                maxOf(base, secondChorus).coerceAtMost((safeEnd - 4L * barMs).coerceAtLeast(base))
+            }
+            safeEnd >= 60_000L -> (safeEnd * 0.60).toLong()
+            else -> {
+                val floor = (safeEnd * if (safeEnd >= 24_000L) 0.50 else 0.40).toLong()
+                minOf(floor, finished).coerceAtLeast(floor)
+            }
         }
-        return minOf(bodyFloor, finished).coerceAtLeast(if (safeEnd >= 24_000L) hardHalf else (safeEnd * 0.40).toLong())
     }
 
     internal fun routineExitFloorMs(outTrack: TrackAnalysisV3, barMs: Long, phraseMs: Long): Long {
         val safeEnd = TrackSignalOps.safeOutEndMs(outTrack)
-        if (safeEnd < 90_000L) return minMusicalExitMs(outTrack, barMs, phraseMs)
-        val finished = finishedMaterialFromMs(outTrack, barMs, phraseMs)
-        return minOf(maxOf((safeEnd * 0.68).toLong(), safeEnd - 60_000L), finished)
-            .coerceAtLeast((safeEnd * 0.55).toLong())
+        val highlight = minMusicalExitMs(outTrack, barMs, phraseMs)
+        if (safeEnd < 90_000L) return highlight
+        val standard = (safeEnd * 0.75).toLong()
+        val arc = TrackSignalOps.songArc(outTrack)
+        val outro = arc.outroStartMs
+        return if (outro != null && arc.finalChorusEndMs > 0L && outro >= arc.finalChorusEndMs)
+            minOf(standard, maxOf(outro, highlight)) else standard
     }
 
     internal fun finishedMaterialFromMs(outTrack: TrackAnalysisV3, barMs: Long, phraseMs: Long): Long {

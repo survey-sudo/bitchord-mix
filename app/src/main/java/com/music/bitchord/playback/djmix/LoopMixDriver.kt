@@ -31,6 +31,14 @@ import kotlin.coroutines.coroutineContext
 import kotlin.math.abs
 import kotlin.math.roundToLong
 
+internal fun LoopMixSession.canAdoptIncomingPlayer(
+    into: Player,
+    incomingStarted: Boolean,
+    nowNanos: Long,
+): Boolean =
+    canAdoptSessionPlayer(incomingStarted) && into.playbackState == Player.STATE_READY &&
+        inPort?.takeUnless { it.interrupted }?.presentedSeconds(nowNanos, into.isPlaying) != null
+
 /**
  * Owns live loop mix clock tracking, tempo alignment, beat publishing,
  * handoff execution, and clean/abnormal session teardown (M9 slice C-5 part 2).
@@ -61,7 +69,7 @@ internal class LoopMixDriver(
         val out = host.outgoing ?: return loopBail("no outgoing player")
         val into = host.incoming ?: return loopBail("no incoming player")
         val sessionPlayer = if (host.handedOff) into else out
-        if (session.outPort?.interrupted == true || (state.loopIncomingStarted && session.inPort?.interrupted == true)) {
+        if (session.outPort?.interrupted == true) {
             return loopBail("a sink was flushed", settle = false)
         }
         val mStateMix = host.mixExecutor.currentState()
@@ -96,6 +104,17 @@ internal class LoopMixDriver(
         if (state.loopCleanupContendedSession === session) return finishLoop()
         val now = System.nanoTime()
         val m = session.mixSeconds(now, out.isPlaying) ?: return
+        if (state.loopIncomingStarted && session.inPort?.interrupted == true) {
+            if (host.handedOff || m >= session.clock.releaseAt) return loopBail("a sink was flushed", settle = false)
+            AutomixTelemetry.event(
+                "mix.inport.interrupted.pre_release",
+                mapOf(
+                    "mMs" to (m * 1000).roundToLong(),
+                    "releaseAtMs" to (session.clock.releaseAt * 1000).roundToLong(),
+                ),
+            )
+            session.inPort?.interrupted = false
+        }
         if (m >= session.clock.releaseAt) host.mixExecutor.requestCaptureFreeze(session.renderer, "release_at")
         if (!state.loopIncomingStarted && m >= session.inStartAt) {
             into.playWhenReady = true
@@ -109,8 +128,8 @@ internal class LoopMixDriver(
         }
         val visualEnd = session.clock.releaseAt
         if (m >= 0.0) AutoMixVisualFeed.start(host.visualGeneration, m.coerceAtMost(visualEnd))
-        if (!host.handedOff && m >= session.clock.handoffAt) {
-            if (canAdoptSessionPlayer(state.loopIncomingStarted)) {
+        if (!host.handedOff && m >= session.clock.adoptionAt) {
+            if (session.canAdoptIncomingPlayer(into, state.loopIncomingStarted, now)) {
                 host.handOff(out, into, m, visualEnd)
             } else if (!state.deferredHandoffLogged) {
                 state.deferredHandoffLogged = true
@@ -119,7 +138,7 @@ internal class LoopMixDriver(
                     mapOf(
                         "mMs" to (m * 1000).roundToLong(),
                         "inStartAtMs" to (session.inStartAt * 1000).roundToLong(),
-                        "handoffAtMs" to (session.clock.handoffAt * 1000).roundToLong(),
+                        "adoptionAtMs" to (session.clock.adoptionAt * 1000).roundToLong(),
                     ),
                 )
             }

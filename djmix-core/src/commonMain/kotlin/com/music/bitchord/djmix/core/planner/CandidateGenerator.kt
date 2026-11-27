@@ -145,6 +145,7 @@ internal object CandidateGenerator {
         outBarMs: Long,
         inBarMs: Long,
         tempoDeltaPct: Double,
+        harmonyScore: Double = 1.0,
     ): List<TransitionCandidate> {
         val outTrack = request.outTrack
         val inTrack = request.inTrack
@@ -156,13 +157,8 @@ internal object CandidateGenerator {
 
         val phraseMs = TrackSignalOps.phraseBars(outTrack) * outBarMs
         val highlightFloor = maxOf(earliestExitMs, PlacementEvaluator.minMusicalExitMs(outTrack, outBarMs, phraseMs))
-        val routineFloor = maxOf(earliestExitMs, PlacementEvaluator.routineExitFloorMs(outTrack, outBarMs, phraseMs))
-        val anchorFloor = if (recipe.requiresOutDrop || (!request.preferNoStemVariant && recipe.id in setOf("C3", "F4"))) {
-            highlightFloor
-        } else {
-            routineFloor
-        }
-        val exitAnchors = collectExitAnchors(outTrack, anchorFloor, outSafeEnd, outBarMs, recipe)
+        val anchorFloor = highlightFloor
+        val exitAnchors = collectExitAnchors(outTrack, earliestExitMs, anchorFloor, outSafeEnd, outBarMs, recipe)
 
         val entryAnchors = collectEntryAnchors(
             inTrack = inTrack,
@@ -182,7 +178,7 @@ internal object CandidateGenerator {
             ((recipe.requiresBeatMatch && !recipe.isCut) || recipe.id in setOf("C8", "F10"))
         val climaxEnds = if (allowsClimax) {
             outTrack.structure.sections.asSequence()
-                .filter { it.type in climaxSectionTypes && it.endMs in highlightFloor..outSafeEnd }
+                .filter { PlacementEvaluator.isLateClimaxSection(outTrack, it, highlightFloor) && it.endMs <= outSafeEnd }
                 .map { it.endMs }.toSet()
         } else emptySet()
         val climaxExitTimes = climaxEnds.map { TrackSignalOps.snapToDownbeat(outTrack, it, outBarMs) }
@@ -210,7 +206,7 @@ internal object CandidateGenerator {
                     overlapBarOptions(recipe, entry.preRollBars, outSafeEnd - highlightFloor, outBarMs)
                 } else routineBars
                 for (section in outTrack.structure.sections) {
-                    val climaxRelease = climaxEntry && section.type in climaxSectionTypes && section.endMs in climaxEnds
+                    val climaxRelease = climaxEntry && section.endMs in climaxEnds
                     if (section.endMs > outSafeEnd || section.type in setOf(SectionType.SILENCE, SectionType.INTRO, SectionType.BUILD) ||
                         (section.type == SectionType.PRE_CHORUS && !climaxRelease)
                     ) continue
@@ -258,6 +254,7 @@ internal object CandidateGenerator {
                     } else {
                         entry.timeMs
                     }
+                    if (!TrackSignalOps.entryAllowed(inTrack, alignedEntryMs, recipe.isDropRecipe)) continue
                     candidates += TransitionCandidate(
                         exitMs = exit.timeMs,
                         entryMs = alignedEntryMs,
@@ -283,7 +280,10 @@ internal object CandidateGenerator {
                 outTrack, recipe, entryAnchors, outBarMs, outSafeEnd, earliestExitMs, highlightFloor,
             )
         }
-        return candidates
+        return candidates.filter {
+            TrackSignalOps.entryAllowed(inTrack, it.entryMs, recipe.isDropRecipe) &&
+                PlacementEvaluator.floorCheckMs(it) >= maxOf(earliestExitMs, PlacementEvaluator.candidateFloorMs(request, it, recipe, harmonyScore))
+        }
     }
 
     private fun buildRideCandidates(
@@ -341,6 +341,7 @@ internal object CandidateGenerator {
 
     private fun collectExitAnchors(
         outTrack: TrackAnalysisV3,
+        earliestExitMs: Long,
         anchorFloor: Long,
         outSafeEnd: Long,
         outBarMs: Long,
@@ -383,13 +384,45 @@ internal object CandidateGenerator {
         val finishedFrom = finishedMaterialAnchor(outTrack, outBarMs, phraseMs)
         val ordered = anchors.sorted()
         val earlySlots = (ANCHOR_LIMIT - ANCHOR_LATE_RESERVE).coerceAtLeast(1)
-        val early = ordered.take(earlySlots)
-        val late = ordered.filter { it >= finishedFrom }
+        val gridSet = gridAnchors.toSet()
+        val early = (gridAnchors.take(earlySlots) + ordered.filter { it !in gridSet })
+            .distinct()
+            .take(earlySlots)
+        val earlySet = early.toSet()
+        val late = ordered.filter { it >= finishedFrom && it !in earlySet }
         val selected = if (late.isEmpty()) ordered.take(ANCHOR_LIMIT) else {
-            (early + late.take(ANCHOR_LATE_RESERVE)).distinct().sorted()
+            val lateGrid = late.filter { it in gridSet }
+            val lateExtra = late.filter { it !in gridSet }
+            (early + (lateGrid + lateExtra).take(ANCHOR_LATE_RESERVE)).distinct().sorted()
         }
 
-        return selected.map { t ->
+        val arc = TrackSignalOps.songArc(outTrack)
+        val landmarks = buildList {
+            arc.outroStartMs?.let { add(it to "Exit after final chorus") }
+            if (arc.finalChorusEndMs > 0L) add(arc.finalChorusEndMs to "Exit at final chorus end")
+            arc.finalChorus?.let { if (it.endMs - it.startMs >= 8L * outBarMs) add((it.endMs - 8L * outBarMs) to "Ride final chorus tail") }
+            arc.lateBridges.forEach { add(it.endMs to "Exit at bridge climax") }
+            outTrack.structure.sections.filter { it.type == SectionType.BREAKDOWN && it.endMs >= anchorFloor }
+                .forEach { add(it.endMs to "Exit at breakdown end") }
+            outTrack.structure.breakdowns.filter { it.endMs >= anchorFloor }.forEach { add(it.endMs to "Exit at breakdown end") }
+        }.map { (time, tag) -> CueAnchor(TrackSignalOps.snapToDownbeat(outTrack, time, outBarMs), tag) }
+            .filter { it.timeMs in anchorFloor until outSafeEnd }
+        val dropPreRollAnchors = if (recipe.requiresOutDrop) {
+            buildList {
+                for (drop in TrackSignalOps.effectiveDrops(outTrack)) {
+                    if (drop.timeMs !in anchorFloor until outSafeEnd) continue
+                    for (preBars in listOf(4L, 8L)) {
+                        val preExit = TrackSignalOps.snapToDownbeat(outTrack, drop.timeMs - preBars * outBarMs, outBarMs)
+                        if (preExit in earliestExitMs until outSafeEnd) {
+                            add(CueAnchor(preExit, "Exit on outgoing drop"))
+                        }
+                    }
+                }
+            }
+        } else {
+            emptyList()
+        }
+        return (dropPreRollAnchors + landmarks + selected.map { t ->
             val sec = TrackSignalOps.sectionAt(outTrack, t)
             val inOutroAfterChorus = outro != null && t >= outro.startMs && t < outro.endMs && t >= lastChorusOrDropEnd
             val atDrop = recipe.requiresOutDrop && TrackSignalOps.effectiveDrops(outTrack).any { abs(it.timeMs - t) <= outBarMs }
@@ -405,7 +438,7 @@ internal object CandidateGenerator {
                 else -> "Exit on phrase downbeat"
             }
             CueAnchor(t, tag)
-        }
+        }).distinctBy { it.timeMs }
     }
 
     private fun collectEntryAnchors(
@@ -439,9 +472,10 @@ internal object CandidateGenerator {
         }
 
         if (recipe.isDropRecipe && djLevel != DjLevel.SUBTLE) {
-            val maxCapBars = if (djLevel == DjLevel.CLUB) 32 else 64
-            val levelCapBars = min(maxCapBars, recipe.maxPreRollBars)
             for (drop in TrackSignalOps.effectiveDrops(inTrack).sortedBy { it.timeMs }) {
+                val verse = TrackSignalOps.songArc(inTrack).firstVerseStartMs
+                val maxCapBars = if (verse == null || verse >= drop.timeMs) 32 else 24
+                val levelCapBars = min(maxCapBars, recipe.maxPreRollBars)
                 if (drop.timeMs < firstIntroDownbeat || drop.timeMs >= inSafeEnd) continue
                 val introToDropBars = ((drop.timeMs - firstIntroDownbeat).toDouble() / inBarMs).roundToInt()
                 if (introToDropBars > maxCapBars) continue
@@ -463,7 +497,7 @@ internal object CandidateGenerator {
                     }
                 }
             }
-            if (recipe.requiresInDrop) return anchors.distinctBy { it.timeMs to it.dropMs }
+            if (recipe.requiresInDrop) return anchors.filter { TrackSignalOps.entryAllowed(inTrack, it.timeMs, true) }.distinctBy { it.timeMs to it.dropMs }
         }
 
         if (firstIntroDownbeat < inSafeEnd) {
@@ -475,7 +509,7 @@ internal object CandidateGenerator {
             val firstGroove = inTrack.structure.sections
                 .filter {
                     it.type in setOf(SectionType.DROP, SectionType.CHORUS, SectionType.HOOK) &&
-                        it.energy >= 0.60f && it.startMs > firstIntroDownbeat && it.startMs < inSafeEnd
+                        (if (it.energy > 0f) it.energy.toDouble() else TrackSignalOps.meanEnergyInWindow(inTrack, it.startMs, it.endMs) ?: 0.0) >= 0.60 && it.startMs > firstIntroDownbeat && it.startMs < inSafeEnd
                 }
                 .minByOrNull { it.startMs }
             if (firstGroove != null && firstGroove.startMs > firstIntroDownbeat + 16L * inBarMs) {
@@ -529,7 +563,7 @@ internal object CandidateGenerator {
             }
         }
 
-        return anchors.distinctBy { it.timeMs to it.dropMs }
+        return anchors.filter { TrackSignalOps.entryAllowed(inTrack, it.timeMs, recipe.isDropRecipe) }.distinctBy { it.timeMs to it.dropMs }
     }
 
     /**

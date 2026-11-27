@@ -336,8 +336,11 @@ internal class PrepCoordinator(
             if (out != null && into != null && !handedOff) {
                 if (isLoopRunning()) {
                     val session = loopSession
-                    val m = session?.mixSeconds(System.nanoTime(), out.isPlaying)
-                    if (session != null && canAdoptSessionPlayer(loopIncomingStarted)) {
+                    val now = System.nanoTime()
+                    val m = session?.mixSeconds(now, out.isPlaying)
+                    if (session != null && m != null && m >= session.clock.adoptionAt &&
+                        session.outPort?.interrupted != true && session.canAdoptIncomingPlayer(into, loopIncomingStarted, now)
+                    ) {
                         handOff(out, into, m, session.clock.releaseAt)
                     }
                 } else if (isFading()) {

@@ -174,12 +174,51 @@ internal object TrackSignalOps {
         return merged.sortedBy { it.startMs }
     }
 
+    data class SongArc(
+        val choruses: List<StructureSectionV3>,
+        val finalChorus: StructureSectionV3?,
+        val finalChorusEndMs: Long,
+        val lateBridges: List<StructureSectionV3>,
+        val outroStartMs: Long?,
+        val firstVerseStartMs: Long?,
+        val introEndMs: Long?,
+    )
+
+    fun songArc(track: TrackAnalysisV3): SongArc {
+        val sections = track.structure.sections.sortedBy { it.startMs }
+        val choruses = sections.filter { it.type in setOf(SectionType.CHORUS, SectionType.HOOK) }
+        val finalChorus = sections.lastOrNull {
+            it.type in setOf(SectionType.CHORUS, SectionType.POST_CHORUS, SectionType.HOOK, SectionType.DROP)
+        }
+        val finalEnd = finalChorus?.endMs ?: 0L
+        val bridgeFloor = choruses.firstOrNull()?.endMs ?: (safeOutEndMs(track) * 0.45).toLong()
+        return SongArc(
+            choruses, finalChorus, finalEnd,
+            sections.filter { it.type == SectionType.BRIDGE && it.startMs >= bridgeFloor },
+            sections.firstOrNull { it.type in setOf(SectionType.OUTRO, SectionType.FADE_OUT) && it.startMs >= finalEnd }?.startMs,
+            sections.firstOrNull { it.type == SectionType.VERSE }?.startMs,
+            sections.firstOrNull { it.type == SectionType.INTRO }?.endMs,
+        )
+    }
+
+    fun firstIntroDownbeatMs(track: TrackAnalysisV3): Long =
+        firstDownbeatAtOrAfter(track, track.silentIntroEndMs.coerceAtLeast(0L), barDurationMs(track))
+
+    fun entryAllowed(track: TrackAnalysisV3, entryMs: Long, isDrop: Boolean): Boolean {
+        val intro = firstIntroDownbeatMs(track)
+        val verse = songArc(track).firstVerseStartMs
+        if (verse != null && entryMs > maxOf(intro, verse)) return false
+        return isDrop || entryMs <= intro + minOf(20L * barDurationMs(track), 36_000L)
+    }
+
     fun headBuildup(track: TrackAnalysisV3): TimeRangeMs? {
         val barMs = barDurationMs(track)
         val safeEnd = safeInEndMs(track)
-        val headLimitMs = 64L * barMs
+        val introStart = firstIntroDownbeatMs(track)
+        val headLimitMs = introStart + minOf(20L * barMs, 36_000L)
+        val verseStart = songArc(track).firstVerseStartMs
         fun fitsHead(startMs: Long, endMs: Long): Boolean =
-            startMs < headLimitMs && endMs <= safeEnd && endMs - startMs >= 2L * barMs
+            startMs <= headLimitMs && (verseStart == null || startMs < verseStart) && endMs <= safeEnd && endMs - startMs >= 2L * barMs
 
         effectiveBuilds(track).firstOrNull { fitsHead(it.startMs, it.endMs) }?.let { return it }
         val sections = track.structure.sections.sortedBy { it.startMs }
@@ -187,7 +226,7 @@ internal object TrackSignalOps {
             return TimeRangeMs(it.startMs, it.endMs)
         }
         for ((intro, next) in sections.zipWithNext()) {
-            if (intro.type != SectionType.INTRO || intro.startMs >= 8L * barMs ||
+            if (intro.type != SectionType.INTRO || !fitsHead(intro.startMs, intro.endMs) || intro.startMs >= 8L * barMs ||
                 intro.endMs > min(headLimitMs, safeEnd) || intro.endMs <= intro.startMs ||
                 next.type !in setOf(SectionType.CHORUS, SectionType.DROP, SectionType.HOOK)
             ) continue

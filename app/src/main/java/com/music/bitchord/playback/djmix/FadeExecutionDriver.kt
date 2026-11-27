@@ -767,7 +767,7 @@ internal class FadeExecutionDriver(private val host: FadeExecutionDriverHost) {
             // playing. So an unheld player keeps its queue: it runs on into the
             // incoming song at the very end of its fade, where [ranOn] has it
             // silenced, and [finish] retires it a tick or two later.
-            if (heldAtEnd === out && out.mediaItemCount > out.currentMediaItemIndex + 1) {
+            if (!isLoopRunning() && heldAtEnd === out && out.mediaItemCount > out.currentMediaItemIndex + 1) {
                 out.removeMediaItems(out.currentMediaItemIndex + 1, out.mediaItemCount)
             }
         }

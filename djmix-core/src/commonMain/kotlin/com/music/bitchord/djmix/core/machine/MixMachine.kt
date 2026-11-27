@@ -19,6 +19,15 @@ import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
  * thermal status, route latency, and async preparation completions arrive solely as [MixEvent]s.
  */
 object MixMachine {
+    private const val FULL_UPGRADE_SAFETY_MARGIN_MS = 15_000L
+
+    /** Latest position (exclusive) at which a FULL analysis plan can replace a ready plan. */
+    fun fullUpgradeDeadlineMs(
+        currentPlan: TransitionPlanV1,
+        replacement: TransitionPlanV1,
+        config: MixMachineConfig = MixMachineConfig.DEFAULT,
+    ): Long = minOf(currentPlan.frozenExitMs, replacement.frozenExitMs) -
+        (config.commitLeadMs(replacement.barDurationMs) + FULL_UPGRADE_SAFETY_MARGIN_MS)
 
     /** Reduces [state] and [event] under [config] into the next [MixState] and ordered [MixEffect] list. */
     fun reduce(
@@ -217,9 +226,29 @@ object MixMachine {
 
     private fun onPlanFrozen(state: MixState, event: MixEvent.PlanFrozen, config: MixMachineConfig): Pair<MixState, List<MixEffect>> {
         if (event.generation != state.generation || event.plan.generation != state.generation) return state to emptyList()
-        val p = asPrep(state) ?: return state to emptyList()
-        if (event.plan.outTrackId != p.pair.outTrackId || event.plan.inTrackId != p.pair.inTrackId) return state to emptyList()
-        if (event.plan.planId == p.plan?.planId) return state to emptyList()
+        val pair = state.pair ?: return state to emptyList()
+        if (event.plan.outTrackId != pair.outTrackId || event.plan.inTrackId != pair.inTrackId) return state to emptyList()
+        if (event.plan.planId == state.plan?.planId) return state to emptyList()
+        val p = if (state is MixState.Ready) {
+            if (state.lastPositionMs >= fullUpgradeDeadlineMs(state.plan, event.plan, config)) return state to emptyList()
+            asPrep(MixState.Preparing(
+                pair = pair,
+                generation = state.generation,
+                djLevel = state.djLevel,
+                outAnalysisLevel = AnalysisLevel.FULL,
+                inAnalysisLevel = AnalysisLevel.FULL,
+                excludedRecipeIds = state.excludedRecipeIds,
+                lastPositionMs = state.lastPositionMs,
+                isPlaying = state.isPlaying,
+                btLatencyMs = state.btLatencyMs,
+                thermalLevel = state.thermalLevel,
+                backgrounded = state.backgrounded,
+                userPaused = state.userPaused,
+                focusPaused = state.focusPaused,
+            ))
+        } else {
+            asPrep(state)
+        } ?: return state to emptyList()
         val useNoStem = (p.preferNoStemVariant || shouldDegradeStems(state)) && event.plan.hasNoStemVariant
         val updated = p.copy(
             plan = event.plan,

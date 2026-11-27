@@ -288,6 +288,8 @@ object LoopMix {
         val faderSwapBeats: Double = 1.0,
         /** Explicit source/mix events for opted-in Echo handoffs. */
         val handoff: MusicalHandoff? = null,
+        /** Mix time for adopting the incoming player into the app session. */
+        val adoptionAtOverrideSec: Double? = null,
     ) {
         /** The tempo the ramp arrives at, in outgoing beats per minute. */
         val targetBpm: Double get() = targetBpmOverride ?: (inn.bpm / fold)
@@ -773,6 +775,8 @@ object LoopMix {
 
         /** The incoming loop lets go; the outgoing one is silent. */
         val releaseAt: Double get() = beatTimes[beats]
+
+        val adoptionAt: Double get() = plan.adoptionAtOverrideSec?.coerceIn(handoffAt, releaseAt) ?: handoffAt
 
         /** The incoming player takes over here, at this track position. */
         val elementAt: Double get() = beatTimes[beats + settleBeats]

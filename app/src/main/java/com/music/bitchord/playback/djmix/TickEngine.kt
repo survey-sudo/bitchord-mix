@@ -16,6 +16,7 @@ import com.music.bitchord.djmix.core.machine.MixStateKind
 import com.music.bitchord.djmix.core.machine.PairKey
 import com.music.bitchord.playback.audio.bitperfect.BitPerfectOutput
 import com.music.bitchord.data.settings.TransitionWindow
+import com.music.bitchord.playback.loopmix.LoopMixSession
 import com.music.bitchord.playback.smart.LoopMix
 import com.music.bitchord.playback.smart.TrackAnalysis
 import com.music.bitchord.playback.smart.TransitionPlan
@@ -50,6 +51,7 @@ internal interface TickEngineHost : CoordinatorCallbacks {
     var loopIncomingStarted: Boolean
     var loopPlanKey: String?
     var loopPlanned: LoopMix.Plan?
+    val loopSession: LoopMixSession?
     var loopTargetStartMs: Long
     val loudnessGain: (String) -> Float
     val mixExecutor: MixExecutor
@@ -74,6 +76,7 @@ internal class TickEngine(private val host: TickEngineHost) {
     private var lastAnalysisRecoveryPair: PairKey? = null
     private var lastAnalysisRecoveryPositionMs: Long = Long.MIN_VALUE
     private var lastAnalysisRecoveryScrubSettledAtMs = 0L
+    private var lastLoopTickPosMs = -1L
 
     private var lastTickStateAtMs = 0L
 
@@ -225,16 +228,32 @@ internal class TickEngine(private val host: TickEngineHost) {
             publishAutomixDetail()
             expireMixPreview()
             this@TickEngine.checkHandoffPauseWatch()
+            val loopRunning = isLoopRunning()
+            if (!loopRunning) lastLoopTickPosMs = -1L
             if (!isIdle() && AppSettings.smartFadeEnabled.value &&
                 !ListenTogether.state.value.inParty && !BitPerfectOutput.status.value.active &&
                 !versionSwapActive()
             ) {
                 val mState = mixExecutor.currentState()
                 if (mState.pair != null && mState !is MixState.Done && mState !is MixState.Failed && mState !is MixState.Suspended) {
-                    val tickPlayer = active()
+                    val outPlayer = outgoing.takeIf { loopRunning }
+                    val tickPlayer = outPlayer ?: active()
+                    val session = loopSession.takeIf { loopRunning }
+                    val m = if (session != null && outPlayer != null) {
+                        session.mixSeconds(System.nanoTime(), outPlayer.isPlaying)
+                    } else {
+                        null
+                    }
+                    val tickPosMs = when {
+                        m != null && session != null ->
+                            ((session.plan.out.loopStart + m) * 1000.0).roundToLong().coerceAtLeast(0L)
+                                .also { lastLoopTickPosMs = it }
+                        lastLoopTickPosMs >= 0L -> lastLoopTickPosMs
+                        else -> tickPlayer.currentPosition.coerceAtLeast(0L)
+                    }
                     mixExecutor.dispatch(
                         MixEvent.Tick(
-                            positionMs = tickPlayer.currentPosition.coerceAtLeast(0L),
+                            positionMs = tickPosMs,
                             isPlaying = tickPlayer.isPlaying,
                             // Monotonic stage budget for the pure reducer: it reads no clock itself.
                             elapsedMs = nowMs(),
