@@ -1090,7 +1090,9 @@ internal class PrepCoordinator(
                     }
                 }
                 fromSeek -> preparer.onSeek(req)
-                else -> if (!matchingPair || mState is MixState.Idle || mState is MixState.Failed) {
+                else -> if ((!matchingPair || mState is MixState.Idle || mState is MixState.Failed) &&
+                    (!isNativeRendererAvailable(player) || (mState !is MixState.Idle && mState !is MixState.Failed))
+                ) {
                     preparer.onTrackStart(req)
                 }
             }

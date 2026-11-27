@@ -365,11 +365,11 @@ object PairPlanner {
             }
         }
 
-        if (recipe.isDropRecipe && recipe.requiresInDrop && request.inTrack.structure.drops.isEmpty()) {
+        if (recipe.isDropRecipe && recipe.requiresInDrop && TrackSignalOps.effectiveDrops(request.inTrack).isEmpty()) {
             return RefusalReason.NO_INCOMING_DROP to "${recipe.id}: no incoming drop event"
         }
 
-        if (recipe.requiresOutDrop && request.outTrack.structure.drops.isEmpty()) {
+        if (recipe.requiresOutDrop && TrackSignalOps.effectiveDrops(request.outTrack).isEmpty()) {
             return RefusalReason.NO_INCOMING_DROP to "${recipe.id}: requires outgoing drop event"
         }
 

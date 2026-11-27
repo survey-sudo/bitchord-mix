@@ -1,5 +1,8 @@
 package com.music.bitchord.playback.djmix
 
+import com.music.bitchord.djmix.core.contracts.DeckTarget
+import com.music.bitchord.djmix.core.contracts.RecipeFxType
+import com.music.bitchord.djmix.core.contracts.RecipeStepV2
 import com.music.bitchord.djmix.core.contracts.RecipeV2
 import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.contracts.TransitionGeometry
@@ -148,6 +151,10 @@ object PlaybackPlanConcretizer {
                     )
                 }
             }
+            // Deterministic direct fallback: build the frozen LOOP plan from
+            // TransitionPlanV1 itself instead of hoping legacy LoopMix.plan
+            // picks the same millisecond.
+            buildLoopFromV1(v1, input, outDur, inDur, overlapBars, requestedRecipe)?.let { return it }
         }
 
         // Try matching BRIDGE geometry via PhrasePlanner / LoopMix.bridge only when aligned to PairPlanner's window.
@@ -281,6 +288,10 @@ object PlaybackPlanConcretizer {
                     )
                 }
             }
+            // Deterministic direct fallback: build the frozen BRIDGE plan from
+            // TransitionPlanV1 itself (no recipe allowlist) instead of hoping
+            // legacy PhrasePlanner/LoopMix.bridge picks the same millisecond.
+            buildBridgeFromV1(v1, input, outDur, inDur, overlapBars, requestedRecipe)?.let { return it }
         }
 
         // A frozen loop/bridge cannot be replaced by a straight plan or a different recipe.
@@ -389,6 +400,198 @@ object PlaybackPlanConcretizer {
             transitionPlanV1 = freezeRuntimeRecipeParams(v1, stamped),
             frozenRecipe = RecipeRegistry.byId(v1.recipeId),
         )
+    }
+
+    private fun buildBridgeFromV1(
+        v1: TransitionPlanV1,
+        input: Input,
+        outDur: Double,
+        inDur: Double,
+        overlapBars: Int,
+        requestedRecipe: RecipeId?,
+    ): ConcretePlan? {
+        val outA = input.outAnalysis
+        val inA = input.inAnalysis
+        if (v1.barDurationMs <= 0L) return null
+        val outBpm = outA.tailBeats?.bpm?.takeIf { it.isFinite() && it > 1.0 }
+            ?: outA.bpm.takeIf { it.isFinite() && it > 1.0 } ?: 120.0
+        val inBpm = inA.headBeats?.bpm?.takeIf { it.isFinite() && it > 1.0 }
+            ?: inA.bpm.takeIf { it.isFinite() && it > 1.0 } ?: outBpm
+        val exitSec = (v1.frozenExitMs / 1000.0).coerceAtLeast(0.0)
+        val entrySec = (v1.frozenEntryMs / 1000.0).coerceAtLeast(0.0)
+        val clockBpm = 240_000.0 / v1.barDurationMs
+        val outBeatSec = 60.0 / clockBpm
+        val bars = overlapBars
+        if (bars !in 1..16) return null
+        val enter = if (bars >= 4) 1 else 0
+        val exit = if (bars >= 2) 1 else 0
+        val availableOutTailSec = (outDur - (exitSec + v1.overlapDurationMs / 1000.0) - 0.5).coerceAtLeast(0.0)
+        val echoTailSec = outEchoTailSeconds(v1, input, outBeatSec, availableOutTailSec, looping = false)
+        val placed = LoopMix.Plan(
+            out = LoopMix.Pick(exitSec, exitSec, 0, outBeatSec, clockBpm, 0.0, LoopMix.Check.MASK),
+            inn = LoopMix.Pick(entrySec, entrySec, 0, 60.0 / inBpm, inBpm, 0.0, LoopMix.Check.MASK),
+            fold = inBpm / alignTempoOctave(outBpm, inBpm),
+            enterBars = enter,
+            rampBars = bars - enter - exit,
+            exitBars = exit,
+            totalBars = bars,
+            outLoops = false,
+            inLoops = false,
+            nativeIncoming = false,
+            targetBpmOverride = clockBpm,
+            incomingHoldSec = v1.recipeParams["incomingHoldSec"] ?: 0.0,
+            exitTailSeconds = echoTailSec,
+            rung = v1.recipeName.ifBlank { "Bridge" },
+            alternativeKind = "v2-bridge",
+        )
+        runCatching {
+            PlaybackGeometryQualification.decodeRequirements(placed, input.sampleRate, outA, inA, straightRateMode = null, input.djLevel)
+        }.getOrNull() ?: return null
+        if (abs(LoopMix.Clock(placed).releaseAt - v1.overlapDurationMs / 1000.0) > 1e-6) return null
+        val stamped = stamp(placed, outA, inA)
+        if (!matchesFrozenSources(v1, stamped, input, rateMode = null)) return null
+        val outStruct = StructureView.best(input.outSongMap, outA)
+        val inStruct = StructureView.best(input.inSongMap, inA)
+        // Direct Prep: never PlaybackChoreoPreparation.prepare (drop-retime shift).
+        val prep = PlaybackChoreoPreparation.Prep(
+            plan = stamped,
+            forced = null,
+            forcedRecipe = requestedRecipe,
+            caps = input.caps,
+            level = input.djLevel,
+            outStructure = outStruct,
+            inStructure = inStruct,
+            pairKey = "${input.outId}->${input.inId}",
+            albumOrder = input.albumOrder,
+            note = "core-planner:${v1.recipeId}:bridge",
+            sampleRate = input.sampleRate,
+            straightRateMode = null,
+            excludedRecipes = input.excludedRecipes,
+        )
+        val span = LoopMix.Clock(stamped).releaseAt
+        return ConcretePlan(
+            plan = stamped,
+            v2Prep = prep,
+            entryCueSec = stamped.inn.loopStart,
+            exitWindowSec = stamped.out.loopStart..(stamped.out.loopStart + span),
+            pathHint = "v2-bridge",
+            straightRateMode = null,
+            fallbackReason = if (v1.isLastResort) "last-resort-musical-exit" else "",
+            previewRecipe = requestedRecipe,
+            transitionPlanV1 = freezeRuntimeRecipeParams(v1, stamped),
+            frozenRecipe = RecipeRegistry.byId(v1.recipeId),
+        )
+    }
+
+    private fun buildLoopFromV1(
+        v1: TransitionPlanV1,
+        input: Input,
+        outDur: Double,
+        inDur: Double,
+        overlapBars: Int,
+        requestedRecipe: RecipeId?,
+    ): ConcretePlan? {
+        val outA = input.outAnalysis
+        val inA = input.inAnalysis
+        if (v1.barDurationMs <= 0L) return null
+        val outBpm = outA.tailBeats?.bpm?.takeIf { it.isFinite() && it > 1.0 }
+            ?: outA.bpm.takeIf { it.isFinite() && it > 1.0 } ?: 120.0
+        val inBpm = inA.headBeats?.bpm?.takeIf { it.isFinite() && it > 1.0 }
+            ?: inA.bpm.takeIf { it.isFinite() && it > 1.0 } ?: outBpm
+        val exitSec = (v1.frozenExitMs / 1000.0).coerceAtLeast(0.0)
+        val entrySec = (v1.frozenEntryMs / 1000.0).coerceAtLeast(0.0)
+        val clockBpm = 240_000.0 / v1.barDurationMs
+        val outBeatSec = 60.0 / clockBpm
+        val barSec = 4.0 * outBeatSec
+        val bars = overlapBars
+        if (bars !in 1..16) return null
+        val loopBars = listOf(4, 2, 1).firstOrNull { it <= overlapBars && exitSec + it * barSec <= outDur + 0.05 } ?: return null
+        val enter = if (bars >= 4) 1 else 0
+        val exit = if (bars >= 2) 1 else 0
+        val availableOutTailSec = (outDur - (exitSec + loopBars * barSec) - 0.5).coerceAtLeast(0.0)
+        val echoTailSec = outEchoTailSeconds(v1, input, outBeatSec, availableOutTailSec, looping = true)
+        val placed = LoopMix.Plan(
+            out = LoopMix.Pick(exitSec, exitSec + loopBars * barSec, loopBars * 4, outBeatSec, clockBpm, 0.0, LoopMix.Check.MASK),
+            inn = LoopMix.Pick(entrySec, entrySec, 0, 60.0 / inBpm, inBpm, 0.0, LoopMix.Check.MASK),
+            fold = inBpm / alignTempoOctave(outBpm, inBpm),
+            enterBars = enter,
+            rampBars = bars - enter - exit,
+            exitBars = exit,
+            totalBars = bars,
+            outLoops = true,
+            inLoops = false,
+            nativeIncoming = false,
+            targetBpmOverride = clockBpm,
+            incomingHoldSec = v1.recipeParams["incomingHoldSec"] ?: 0.0,
+            exitTailSeconds = echoTailSec,
+            rung = v1.recipeName.ifBlank { "Loop" },
+            alternativeKind = "v2-loop",
+        )
+        runCatching {
+            PlaybackGeometryQualification.decodeRequirements(placed, input.sampleRate, outA, inA, straightRateMode = null, input.djLevel)
+        }.getOrNull() ?: return null
+        if (abs(LoopMix.Clock(placed).releaseAt - v1.overlapDurationMs / 1000.0) > 1e-6) return null
+        val stamped = stamp(placed, outA, inA)
+        if (!matchesFrozenSources(v1, stamped, input, rateMode = null)) return null
+        val outStruct = StructureView.best(input.outSongMap, outA)
+        val inStruct = StructureView.best(input.inSongMap, inA)
+        // Direct Prep: never PlaybackChoreoPreparation.prepare (drop-retime shift).
+        val prep = PlaybackChoreoPreparation.Prep(
+            plan = stamped,
+            forced = null,
+            forcedRecipe = requestedRecipe,
+            caps = input.caps,
+            level = input.djLevel,
+            outStructure = outStruct,
+            inStructure = inStruct,
+            pairKey = "${input.outId}->${input.inId}",
+            albumOrder = input.albumOrder,
+            note = "core-planner:${v1.recipeId}:loop",
+            sampleRate = input.sampleRate,
+            straightRateMode = null,
+            excludedRecipes = input.excludedRecipes,
+        )
+        val span = LoopMix.Clock(stamped).releaseAt
+        return ConcretePlan(
+            plan = stamped,
+            v2Prep = prep,
+            entryCueSec = stamped.inn.loopStart,
+            exitWindowSec = stamped.out.loopStart..(stamped.out.loopStart + span),
+            pathHint = "v2-loop",
+            straightRateMode = null,
+            fallbackReason = if (v1.isLastResort) "last-resort-musical-exit" else "",
+            previewRecipe = requestedRecipe,
+            transitionPlanV1 = freezeRuntimeRecipeParams(v1, stamped),
+            frozenRecipe = RecipeRegistry.byId(v1.recipeId),
+        )
+    }
+
+    /**
+     * Grants post-release tail runway when the frozen recipe schedules an outgoing
+     * ECHO/REVERB throw (so `compileFrozen` covers `sSec + 0.20` and echo tails ring
+     * out audibly), bounded by available outgoing PCM runway.
+     */
+    private fun outEchoTailSeconds(
+        v1: TransitionPlanV1,
+        input: Input,
+        outBeatSec: Double,
+        availableOutTailSec: Double,
+        looping: Boolean,
+    ): Double {
+        val recipe = RecipeRegistry.byId(v1.recipeId) ?: return 0.0
+        val noStem = input.preferNoStemVariant || !input.stemsExpected || v1.requiredStems.isEmpty()
+        val steps = if (noStem && recipe.noStemSteps.isNotEmpty()) recipe.noStemSteps else recipe.steps
+        val hasOutTailFx = steps.any { step ->
+            step is RecipeStepV2.ConfigureFx && step.deck == DeckTarget.OUT &&
+                (step.fx == RecipeFxType.ECHO || step.fx == RecipeFxType.REVERB || step.fallbackFx == RecipeFxType.ECHO)
+        }
+        if (!hasOutTailFx) return 0.0
+        val desired = minOf(2.0 * outBeatSec, 1.5).coerceAtLeast(0.25)
+        return if (looping) {
+            minOf(desired, availableOutTailSec.coerceAtLeast(0.25))
+        } else {
+            minOf(desired, availableOutTailSec)
+        }
     }
 
     /** Same source-to-millisecond projection as ScriptExecutionGuard, including tracked knots. */

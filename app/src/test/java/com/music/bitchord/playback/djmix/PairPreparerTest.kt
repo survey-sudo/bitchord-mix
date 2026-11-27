@@ -28,6 +28,7 @@ import com.music.bitchord.playback.smart.choreo.ChoreoCaps
 import com.music.bitchord.playback.smart.choreo.ChoreoSessionGlue
 import com.music.bitchord.playback.smart.choreo.DjLevel
 import com.music.bitchord.playback.smart.choreo.StemAdapter
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -361,6 +362,64 @@ class PairPreparerTest {
         @Suppress("UNUSED_VARIABLE") val unused = statesSeen to collectJob
         preparer.release()
         scope.cancel()
+    }
+
+    @Test
+    fun machineGenerationSurvivesInvalidateAndRejectsStaleAdmission() {
+        val dispatcher = StandardTestDispatcher(TestCoroutineScheduler())
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        val preparer = generationIsolationPreparer(scope, dispatcher)
+        val request = PrepRequest(PrepTrack("A", 200.0), PrepTrack("B", 200.0), DjLevel.SUBTLE, 10.0, 8_000)
+        try {
+            preparer.trigger(request.copy(machineGeneration = 1L))
+            preparer.invalidate("cancelled:1")
+            preparer.trigger(request.copy(machineGeneration = 2L))
+
+            val ready = AtomicReferenceLatch().await {
+                preparer.state.value?.takeIf { it.state == PrepState.PREPARED }
+            }
+            assertNotNull(ready)
+            assertEquals(2L, ready!!.generation)
+
+            // A stale machine event must not rewind or replace the newer prepared pair.
+            preparer.trigger(request.copy(machineGeneration = 1L))
+            assertEquals(PrepState.PREPARED, preparer.state.value?.state)
+            assertEquals(2L, preparer.state.value?.generation)
+        } finally {
+            preparer.release()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun standaloneTriggerCannotPreemptMachineOrPoisonNextMachineGeneration() {
+        val dispatcher = StandardTestDispatcher(TestCoroutineScheduler())
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        val preparer = generationIsolationPreparer(scope, dispatcher)
+        val request = PrepRequest(PrepTrack("A", 200.0), PrepTrack("B", 200.0), DjLevel.SUBTLE, 10.0, 8_000)
+        try {
+            preparer.trigger(request.copy(machineGeneration = 1L))
+            assertEquals(1L, preparer.state.value?.generation)
+
+            // A renderer callback without a machine generation must not preempt live machine prep.
+            preparer.trigger(request)
+            assertEquals(1L, preparer.state.value?.generation)
+
+            preparer.invalidate("cancelled:1")
+            preparer.trigger(request)
+            val standaloneGeneration = requireNotNull(preparer.state.value).generation
+            assertTrue(standaloneGeneration >= (1L shl 50))
+
+            preparer.trigger(request.copy(machineGeneration = 2L))
+            val ready = AtomicReferenceLatch().await {
+                preparer.state.value?.takeIf { it.state == PrepState.PREPARED }
+            }
+            assertNotNull(ready)
+            assertEquals(2L, ready!!.generation)
+        } finally {
+            preparer.release()
+            scope.cancel()
+        }
     }
 
     @Test
@@ -748,6 +807,32 @@ class PairPreparerTest {
 
         preparer.release()
         scope.cancel()
+    }
+
+    private fun generationIsolationPreparer(scope: CoroutineScope, dispatcher: CoroutineDispatcher): PairPreparer {
+        val analyses = mapOf("A" to usableAnalysis("A"), "B" to usableAnalysis("B"))
+        return PairPreparer(
+            scope = scope,
+            analysisFor = { analyses.getValue(it) },
+            analysisUpdates = MutableSharedFlow(),
+            songMapFor = { id, analysis -> SongMaps.fromAnalysis(id, analysis) },
+            canUseStems = { false },
+            planSelector = TransitionPlanSelector { input ->
+                val plan = testPlan()
+                val prep = ChoreoSessionGlue.Prep(
+                    plan, null, null, ChoreoCaps.ALL and ChoreoCaps.STEMS.inv(), input.djLevel,
+                    com.music.bitchord.playback.smart.choreo.StructureView.best(input.outSongMap, input.outAnalysis),
+                    com.music.bitchord.playback.smart.choreo.StructureView.best(input.inSongMap, input.inAnalysis),
+                    "${input.outTrack.id}->${input.inTrack.id}", false, "",
+                )
+                selectedPlan(input, plan, prep, "S2")
+            },
+            decodeRegion = ::decodedRegion,
+            separateStems = { _, _, _, _, _, _ -> error("Generation tests must not separate stems") },
+            capabilities = { ChoreoCaps.ALL and ChoreoCaps.STEMS.inv() },
+            mainDispatcher = dispatcher,
+            fullPreferredWaitMs = 0L,
+        )
     }
 
     private class AtomicReferenceLatch {

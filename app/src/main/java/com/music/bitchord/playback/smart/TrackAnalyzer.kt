@@ -303,9 +303,10 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
     /** Ids [cancel] was called for; checked between Pass-2 regions. */
     private val cancelled = ConcurrentHashMap.newKeySet<String>()
 
-    /** Most recently queued track and the request sequence it was queued with. */
+    /** The two foreground tracks whose whole-track passes must not evict each other. */
     private val requestSeq = AtomicLong(0L)
-    @Volatile private var lastRequestedTrackId: String? = null
+    @Volatile private var foregroundTrackA: String? = null
+    @Volatile private var foregroundTrackB: String? = null
 
     /** True on the Pass-1 (head) thread: bounded DEFAULT-priority boost, restored in finally. */
     private val urgentPass1Thread = ThreadLocal<Boolean>()
@@ -865,6 +866,10 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
     ) {
         val requireFull = backgroundActive != null
         if (trackId.isBlank()) return
+        if (!lookahead && trackId != foregroundTrackB) {
+            foregroundTrackA = foregroundTrackB
+            foregroundTrackB = trackId
+        }
         if (requireFull && backgroundActive?.invoke() != true) return
         if (stopped) return
         storeBridge.triggerDjmixMigrationOnce()
@@ -932,7 +937,6 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         if (!running.add(trackId)) return
         renditionModelGenerations[trackId] = modelGeneration
         val seqAtQueue = requestSeq.incrementAndGet()
-        lastRequestedTrackId = trackId
         cancelModelReaper()
 
         val pool = if (usableComplete) executor else headExecutor
@@ -989,7 +993,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                             shouldAbort = {
                                 stopped || trackId in cancelled || (requireFull && backgroundActive?.invoke() != true) ||
                                     (lookahead && requestSeq.get() != seqAtQueue) ||
-                                    (requestSeq.get() != seqAtQueue && lastRequestedTrackId != trackId && results[trackId]?.isUsable == true) ||
+                                    (requestSeq.get() != seqAtQueue && trackId != foregroundTrackA && trackId != foregroundTrackB && results[trackId]?.isUsable == true) ||
                                     (elapsedNow() - startedAtElapsed > WHOLE_TRACK_DEADLINE_MS)
                             },
                         )

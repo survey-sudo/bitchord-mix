@@ -52,6 +52,9 @@ internal object PlacementEvaluator {
     private const val MIN_STRETCH_RATE = 0.75
     private const val MAX_STRETCH_RATE = 1.35
 
+    /** True acapella-identity recipes: stem-free is a different move, not a degraded one. */
+    private val ACAPELLA_ONLY_RECIPE_IDS = setOf("C3", "F4")
+
     /**
      * Retention cost for abandoning music before the final chorus/drop, scaled per phrase of
      * discarded material and capped so a long remaining section cannot dominate the ranking.
@@ -129,7 +132,9 @@ internal object PlacementEvaluator {
         // is not a degraded version of the move, it is a different and worse one: two full mixes with
         // both lead vocals running together, which is the outcome the owner explicitly rejected.
         // Refuse it rather than quietly relabelling it — a short echo/gate cut is a real handoff.
-        if (request.preferNoStemVariant && recipe.requiredStems.any { it.stem == StemKind.VOCALS }) {
+        if (request.preferNoStemVariant && recipe.id in ACAPELLA_ONLY_RECIPE_IDS &&
+            recipe.requiredStems.any { it.stem == StemKind.VOCALS }
+        ) {
             return PlacementVerdict.Rejected(
                 RefusalReason.CHOREOGRAPHY_UNAVAILABLE,
                 "${recipe.id}: requires ${StemKind.VOCALS} stem to realise '${recipe.displayName}' " +
@@ -238,7 +243,7 @@ internal object PlacementEvaluator {
                 )
             }
         }
-        if (recipe.requiresOutDrop && outTrack.structure.drops.none { abs(it.timeMs - candidate.swapMs) <= barMs }) {
+        if (recipe.requiresOutDrop && TrackSignalOps.effectiveDrops(outTrack).none { abs(it.timeMs - candidate.swapMs) <= barMs }) {
             return PlacementVerdict.Rejected(
                 RefusalReason.NO_INCOMING_DROP,
                 "Double drop swap ${candidate.swapMs}ms does not align with an outgoing drop",
@@ -844,7 +849,7 @@ internal object PlacementEvaluator {
                     it.type == SectionType.HOOK || it.type == SectionType.DROP
             }
             .maxOfOrNull { it.endMs } ?: 0L
-        val lastDropMs = outTrack.structure.drops.maxOfOrNull { it.timeMs } ?: 0L
+        val lastDropMs = TrackSignalOps.effectiveDrops(outTrack).maxOfOrNull { it.timeMs } ?: 0L
         // A drop marks the start of material, not its end. Preserve the historical
         // peak-section behaviour when a labelled peak exists.
         val dropEnd = if (lastPeakSectionEnd == 0L && lastDropMs > 0L) {

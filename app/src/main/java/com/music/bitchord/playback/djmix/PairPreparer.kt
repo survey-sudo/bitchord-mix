@@ -65,6 +65,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.roundToLong
@@ -338,6 +339,9 @@ class PairPreparer(
     val state: StateFlow<PreparedPair?> = _state.asStateFlow()
 
     private val generation = AtomicLong(0L)
+    private val maxMachineGeneration = AtomicLong(0L)
+    private val activeIsMachine = AtomicBoolean(false)
+    private val standaloneSeq = AtomicLong(1L shl 50)
     private val historyLock = Any()
     private val recentRecipeIds = ArrayDeque<String>()
     private var transitionsSinceLastAbrupt: Int = 999
@@ -498,6 +502,22 @@ class PairPreparer(
         val outId = request.outTrack.id
         val inId = request.inTrack.id
         if (outId.isBlank() || inId.isBlank()) return
+        val current = _state.value
+        val requestedGen = request.machineGeneration
+        val admitted = maxMachineGeneration.get()
+        if (requestedGen != null && requestedGen < admitted) {
+            mixExecutor?.dispatch(
+                MixEvent.PrepAbandoned(
+                    generation = requestedGen,
+                    reason = RefusalReason.QUEUE_CHANGED,
+                    detail = "stale_machine_generation:requested=$requestedGen admitted=$admitted",
+                ),
+            )
+            return
+        }
+        if (requestedGen == null && activeIsMachine.get() &&
+            current?.state !in setOf(null, PrepState.IDLE, PrepState.DONE)
+        ) return
         if (outId == inId && !request.sameMediaDistinctOccurrence) {
             // A same-occurrence pair is not a mixable pair. Leaving the previous
             // PreparedPair in place keeps the UI stuck at its stale progress
@@ -506,6 +526,7 @@ class PairPreparer(
             val cur = _state.value
             if (cur != null) {
                 publishIfCurrent(cur.generation) { it.copy(state = PrepState.IDLE) }
+                if (generation.get() == cur.generation) activeIsMachine.set(false)
             }
             // If the machine admitted a generation for this exact pair, terminate it truthfully;
             // the generation guard keeps this inert for anything else.
@@ -521,36 +542,22 @@ class PairPreparer(
             return
         }
 
-        val current = _state.value
-        if (!force && shouldDeduplicate(current, activeRequest, request)) {
-            return
+        // Deduplicate only within the same owner's generation; a new machine generation must
+        // replace a standalone snapshot even when the track IDs and analyses are identical.
+        if (!force && activeRequest?.machineGeneration == requestedGen &&
+            shouldDeduplicate(current, activeRequest, request)
+        ) return
+
+        if (requestedGen != null) {
+            maxMachineGeneration.set(requestedGen)
+            generation.set(requestedGen)
+            activeIsMachine.set(true)
+        } else {
+            generation.set(standaloneSeq.incrementAndGet())
+            activeIsMachine.set(false)
         }
 
-        // Generation is monotonic. A caller that reuses a stale machine generation (for example a
-        // cached `activeMachineGeneration` from a previous request) must never rewind it: rewinding
-        // would both desync this preparer's generation from the machine's and make the fresh prep
-        // look obsolete to `publishIfCurrent`. A request older than the admitted generation is
-        // dropped, leaving the newer preparation untouched.
-        val requestedGen = request.machineGeneration
-        if (requestedGen != null && requestedGen < generation.get()) {
-            // The caller is driving an older generation than the one already admitted here. Do not
-            // rewind; report the refusal so the machine can retire that stale generation instead of
-            // leaving it PREPARING until its wall-clock deadline.
-            mixExecutor?.dispatch(
-                MixEvent.PrepAbandoned(
-                    generation = requestedGen,
-                    reason = RefusalReason.QUEUE_CHANGED,
-                    detail = "stale_machine_generation:requested=$requestedGen admitted=${generation.get()}",
-                ),
-            )
-            return
-        }
-        val gen = if (requestedGen != null) {
-            generation.set(requestedGen)
-            requestedGen
-        } else {
-            generation.incrementAndGet()
-        }
+        val gen = generation.get()
         activeRequest = request
         activeGeneration = gen
 
@@ -803,10 +810,11 @@ class PairPreparer(
     }
 
     fun invalidate(reason: String = "") {
-        generation.incrementAndGet()
+        generation.set(-1L)
+        activeIsMachine.set(false)
         activeRequest = null
         val cur = _state.value
-        sessionManager.closeSupersededSession(cur, generation.get())
+        sessionManager.closeSupersededSession(cur, -1L)
         if (cur != null && cur.state != PrepState.IDLE) {
             _state.value = cur.copy(
                 state = PrepState.IDLE,
@@ -823,11 +831,13 @@ class PairPreparer(
     fun release() {
         released = true
         retainedMixOwner = null
-        generation.incrementAndGet()
+        generation.set(-1L)
+        activeIsMachine.set(false)
         activeRequest = null
+        val cur = _state.value
         collectorJob?.cancel()
         collectorJob = null
-        sessionManager.closeSupersededSession(_state.value, generation.get())
+        sessionManager.closeSupersededSession(cur, -1L)
         _state.value = null
         publishInspectorSnapshot(null)
         inspectorCollectorJob?.cancel()
@@ -1053,6 +1063,8 @@ class PairPreparer(
                 timings = cur.timings.copy(fallbackReason = detail),
             )
         }
+        val idleForGeneration = _state.value?.let { it.generation == gen && it.state == PrepState.IDLE } == true
+        if ((abandoned || idleForGeneration) && generation.get() == gen) activeIsMachine.set(false)
         if (abandoned && request.machineGeneration != null) {
             mixExecutor?.dispatch(MixEvent.PrepAbandoned(request.machineGeneration, reason, detail, kind))
         }
@@ -1418,10 +1430,10 @@ class PairPreparer(
         /**
          * Analysis-stage budget for one admitted generation. The reducer's planless deadline
          * (`MixMachineConfig.planlessPrepDeadlineMs`) is what actually terminalizes the generation
-         * on the real call path; this constant documents the same 8s bound for callers that build
+         * on the real call path; this constant documents the same 35s bound for callers that build
          * a preparer with an explicit wait.
          */
-        private const val DEFAULT_ANALYSIS_WAIT_MS = 8_000L
+        private const val DEFAULT_ANALYSIS_WAIT_MS = 35_000L
         private const val DEFAULT_FULL_PREFERRED_WAIT_MS = 0L
         private const val RECIPE_HISTORY_CAP = 12
         private val ABRUPT_RECIPE_IDS = setOf("F2", "F7", "F9")

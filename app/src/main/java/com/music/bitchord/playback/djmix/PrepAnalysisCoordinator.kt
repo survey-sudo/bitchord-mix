@@ -150,14 +150,8 @@ internal class PrepAnalysisCoordinator(private val host: PrepAnalysisCoordinator
             val nextItem = player.getMediaItemAt(nextIndex)
             if (currentItem.isVideoOrigin || nextItem.isVideoOrigin) return
             requestAnalysis(currentItem, duration)
-            // djmix20 analyse-ahead (P0-1): next AND next+1 are queued
-            // immediately (the architecture already supports next+1 lookahead).
-            // The old 12 s post-mix settle gate starved the incoming entry half
-            // (phrase-null tried=0 / before-smart fallback) whenever a skip or
-            // quick mix followed a handover. TrackAnalyzer.request is a cheap
-            // no-op when already analysed/in-flight, and head work runs on its
-            // own single-thread executor, so eager queueing costs nothing when
-            // warm and wins the whole lead when cold.
+            // Admit both halves of the playing pair immediately. The next+1 track waits until
+            // these whole-track passes drain so it cannot evict either foreground slot.
             requestAnalysis(nextItem, this@PrepAnalysisCoordinator.nextItemDurationMs(nextIndex, nextItem))
             this@PrepAnalysisCoordinator.askLyrics(currentItem, duration)
             this@PrepAnalysisCoordinator.askLyrics(nextItem, this@PrepAnalysisCoordinator.nextItemDurationMs(nextIndex, nextItem))
@@ -167,7 +161,11 @@ internal class PrepAnalysisCoordinator(private val host: PrepAnalysisCoordinator
                 if (!later.isVideoOrigin) {
                     val laterDuration = this@PrepAnalysisCoordinator.nextItemDurationMs(after, later)
                     this@PrepAnalysisCoordinator.askLyrics(later, laterDuration)
-                    requestAnalysis(later, laterDuration)
+                    if (analysisFor(currentItem).isUsable && analysisFor(nextItem).isUsable &&
+                        !analysisRunningFor(currentItem) && !analysisRunningFor(nextItem)
+                    ) {
+                        requestAnalysis(later, laterDuration)
+                    }
                 }
             }
         }

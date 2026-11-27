@@ -23,12 +23,12 @@ data class MixMachineConfig(
      * Measured from the first elapsed observation of the planless stage, never refreshed by later
      * ticks, so retries and a frozen playhead cannot extend it. One adapter tick of slack.
      *
-     * 8s is the spec's initial upper bound for the analysis wait on the real call path
+     * Cold tracks have 35s for the analysis wait on the real call path
      * (`PairPreparer.executePipeline` requests analysis and returns; this deadline is what
      * terminalizes the generation if analysis never produces a usable plan). Tune from phone
      * measurements, not from synthetic runs.
      */
-    val planlessPrepDeadlineMs: Long = 8_000L,
+    val planlessPrepDeadlineMs: Long = 35_000L,
     /**
      * Monotonic budget (ms) for an already-requested renderer build, from the first tick where the
      * generation became renderer-eligible. The remaining commit lead may only SHORTEN it.
@@ -40,7 +40,7 @@ data class MixMachineConfig(
      * frozen plan whose regions never arrive), where a far cue or a frozen playhead would otherwise
      * leave PREPARING unbounded.
      */
-    val prepWallClockDeadlineMs: Long = 40_000L,
+    val prepWallClockDeadlineMs: Long = 75_000L,
 ) {
     init {
         require(commitPointBars >= 1) { "commitPointBars must be >= 1, got $commitPointBars" }

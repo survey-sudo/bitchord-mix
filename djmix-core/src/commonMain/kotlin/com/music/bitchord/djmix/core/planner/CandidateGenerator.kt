@@ -276,7 +276,7 @@ internal object CandidateGenerator {
         return selected.map { t ->
             val sec = TrackSignalOps.sectionAt(outTrack, t)
             val inOutroAfterChorus = outro != null && t >= outro.startMs && t < outro.endMs && t >= lastChorusOrDropEnd
-            val atDrop = recipe.requiresOutDrop && outTrack.structure.drops.any { abs(it.timeMs - t) <= outBarMs }
+            val atDrop = recipe.requiresOutDrop && TrackSignalOps.effectiveDrops(outTrack).any { abs(it.timeMs - t) <= outBarMs }
             val atBreakdownEnd = outTrack.structure.breakdowns.any { abs(it.endMs - t) <= outBarMs / 2L }
             val nextPhraseMaxVocal = TrackSignalOps.maxVocalInWindow(outTrack, t, t + phraseMs)
             val tag = when {
@@ -306,7 +306,7 @@ internal object CandidateGenerator {
         if (recipe.isDropRecipe && djLevel != DjLevel.SUBTLE) {
             val maxCapBars = if (djLevel == DjLevel.CLUB) 32 else 64
             val levelCapBars = min(maxCapBars, recipe.maxPreRollBars)
-            for (drop in inTrack.structure.drops.sortedBy { it.timeMs }) {
+            for (drop in TrackSignalOps.effectiveDrops(inTrack).sortedBy { it.timeMs }) {
                 if (drop.timeMs < firstIntroDownbeat || drop.timeMs >= inSafeEnd) continue
                 val introToDropBars = ((drop.timeMs - firstIntroDownbeat).toDouble() / inBarMs).roundToInt()
                 if (introToDropBars > maxCapBars) continue
@@ -427,6 +427,12 @@ internal object CandidateGenerator {
 
     private fun isLoopEligible(track: TrackAnalysisV3, exitMs: Long, recipe: RecipeCatalogEntry): Boolean {
         if (track.gridConfidence < TrackSignalOps.LOW_GRID_CONFIDENCE_THRESHOLD) return false
+        // Roll-drop recipes (F1/C7/F10) only need a healthy grid: the roll
+        // itself supplies the loop, so no sustained loopable/outro section is
+        // required. Sustained requiresOutLoop holds keep the strict check.
+        if (!recipe.requiresOutLoop && (RecipeFxType.ROLL in recipe.fxTags || RecipeFxType.LOOP_ROLL in recipe.fxTags)) {
+            return true
+        }
         val sec = TrackSignalOps.sectionAt(track, exitMs)
         if (sec?.loopable == true) return true
         val vocal = TrackSignalOps.maxVocalInWindow(track, exitMs, exitMs + 2_000L)

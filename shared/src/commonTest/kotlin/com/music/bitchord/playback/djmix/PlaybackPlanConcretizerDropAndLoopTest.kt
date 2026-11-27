@@ -1,0 +1,218 @@
+package com.music.bitchord.playback.djmix
+
+import com.music.bitchord.djmix.core.contracts.AnalysisLevel
+import com.music.bitchord.djmix.core.contracts.DjLevel as CoreDjLevel
+import com.music.bitchord.djmix.core.contracts.MixOutcome
+import com.music.bitchord.djmix.core.contracts.PhraseBoundaryV3
+import com.music.bitchord.djmix.core.contracts.SectionType
+import com.music.bitchord.djmix.core.contracts.SongStructureV3
+import com.music.bitchord.djmix.core.contracts.StructureSectionV3
+import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
+import com.music.bitchord.djmix.core.contracts.TransitionGeometry
+import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
+import com.music.bitchord.djmix.core.contracts.TransitionScriptV1
+import com.music.bitchord.djmix.core.planner.BuiltInRecipeCatalog
+import com.music.bitchord.djmix.core.planner.PairPlanner
+import com.music.bitchord.djmix.core.planner.PlannerRequest
+import com.music.bitchord.djmix.core.recipes.RecipeInterpreter
+import com.music.bitchord.djmix.core.recipes.RecipeRegistry
+import com.music.bitchord.djmix.core.recipes.ScriptExecutionGuard
+import com.music.bitchord.playback.loopmix.LoopRegion
+import com.music.bitchord.playback.loopmix.PlaybackDeckGeometry
+import com.music.bitchord.playback.loopmix.PlaybackGeometryQualification
+import com.music.bitchord.playback.smart.EnergySample
+import com.music.bitchord.playback.smart.LoopMix
+import com.music.bitchord.playback.smart.TrackAnalysis
+import com.music.bitchord.playback.smart.choreo.DjLevel as SharedDjLevel
+import com.music.bitchord.playback.smart.choreo.PlaybackChoreoPreparation
+import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.roundToLong
+import kotlin.test.Test
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
+
+class PlaybackPlanConcretizerDropAndLoopTest {
+    private val sampleRate = 48_000
+
+    private fun dropSectionTrack(id: String, bpm: Double): TrackAnalysisV3 {
+        val durationMs = 240_000L
+        val barMs = (240_000.0 / bpm).roundToLong().coerceAtLeast(1000L)
+        val beatMs = barMs / 4L
+        val totalBars = (durationMs / barMs).toInt()
+        fun sec(startBar: Int, endBar: Int, type: SectionType, energy: Float) = StructureSectionV3(
+            startMs = startBar * barMs, endMs = endBar * barMs,
+            startBar = startBar, endBar = endBar, type = type, energy = energy,
+        )
+        return TrackAnalysisV3(
+            trackId = id, durationMs = durationMs, analysisLevel = AnalysisLevel.FULL,
+            bpm = bpm, gridConfidence = 0.9f,
+            beatsMs = (0L until durationMs step beatMs).toList(),
+            downbeatsMs = (0L until durationMs step barMs).toList(),
+            keyCamelot = "8A", keyConfidence = 0.85f,
+            vocalPresence50fps = List((durationMs / 20L).toInt()) { 0.05f },
+            structure = SongStructureV3(
+                sections = listOf(
+                    sec(0, 16, SectionType.INTRO, 0.5f),
+                    sec(16, 32, SectionType.CHORUS, 0.8f),
+                    sec(32, 40, SectionType.DROP, 0.9f),
+                    sec(40, totalBars, SectionType.OUTRO, 0.5f),
+                ),
+                phrases = (0L until durationMs step barMs * 8L).mapIndexed { i, t -> PhraseBoundaryV3(t, i * 8) },
+                drops = emptyList(),
+            ),
+            silentIntroEndMs = 0L, audibleEndMs = durationMs,
+        )
+    }
+
+    private fun legacyTrack(id: String, bpm: Double): TrackAnalysis {
+        val duration = 240.0
+        val beat = 60.0 / bpm
+        val barSec = 4.0 * beat
+        val downbeats = buildList {
+            var t = 0.0
+            while (t <= duration) {
+                add(t)
+                t += barSec
+            }
+        }
+        val energy = (0..duration.toInt()).map { EnergySample(it.toDouble(), 0.8) }
+        val mask = energy.map { 0.05 }
+        return TrackAnalysis(
+            status = TrackAnalysis.STATUS_READY,
+            trackId = id,
+            duration = duration,
+            bpm = bpm,
+            beatInterval = beat,
+            beatConfidence = 0.9,
+            downbeats = downbeats,
+            phraseBoundaries = (0L until 240_000L step (barSec * 8 * 1000).toLong())
+                .map { it / 1000.0 },
+            firstBeat = 0.0,
+            key = "8A",
+            keyConfidence = 0.85,
+            contentEndTime = duration,
+            energyCurve = energy,
+            vocalActivityMask = mask,
+            vocalProbability = 0.05,
+            lowEnergyCurve = energy,
+            quality = TrackAnalysis.QUALITY_FULL,
+        )
+    }
+
+    private fun sharedLevel(core: CoreDjLevel): SharedDjLevel = when (core) {
+        CoreDjLevel.SUBTLE -> SharedDjLevel.SUBTLE
+        CoreDjLevel.CLUB -> SharedDjLevel.CLUB
+        CoreDjLevel.FESTIVAL -> SharedDjLevel.FESTIVAL
+    }
+
+    private fun region(fromSec: Double, toSec: Double): LoopRegion {
+        val startFrame = (fromSec * sampleRate).toLong().coerceAtLeast(0L)
+        val endFrame = ceil(toSec * sampleRate).toLong().coerceAtLeast(startFrame + 1L)
+        val frames = (endFrame - startFrame).toInt()
+        return LoopRegion(FloatArray(frames), FloatArray(frames), startFrame.toDouble() / sampleRate)
+    }
+
+    @Test
+    fun dropRecipesConcretizeDeterministicallyOnBothBpmPairs() {
+        val cases = listOf(
+            Triple("F1", TransitionGeometry.LOOP, CoreDjLevel.FESTIVAL),
+            Triple("F8", TransitionGeometry.BRIDGE, CoreDjLevel.FESTIVAL),
+            Triple("C7", TransitionGeometry.LOOP, CoreDjLevel.CLUB),
+        )
+        for ((outBpm, inBpm) in listOf(124.0 to 124.0, 126.0 to 124.0)) {
+            val outV3 = dropSectionTrack("out", outBpm)
+            val inV3 = dropSectionTrack("in", inBpm)
+            val outLegacy = legacyTrack("out", outBpm)
+            val inLegacy = legacyTrack("in", inBpm)
+            for ((recipeId, expectedGeometry, level) in cases) {
+                val entry = requireNotNull(BuiltInRecipeCatalog.byId(recipeId))
+                val request = PlannerRequest(
+                    1L, outV3, inV3, djLevel = level, positionMs = 0L, preferNoStemVariant = true,
+                )
+                val v1 = assertIs<MixOutcome.Ok<TransitionPlanV1>>(
+                    PairPlanner.plan(request, listOf(entry)), "$recipeId ${outBpm}->$inBpm plan",
+                ).value
+                assertTrue(v1.recipeId == recipeId, "$recipeId ${outBpm}->$inBpm got ${v1.recipeId}")
+                assertTrue(v1.geometry == expectedGeometry, "$recipeId ${outBpm}->$inBpm geometry ${v1.geometry}")
+
+                val shared = sharedLevel(level)
+                val input = PlaybackPlanConcretizer.Input(
+                    outId = "out", inId = "in",
+                    outAnalysis = outLegacy, inAnalysis = inLegacy,
+                    outSongMap = null, inSongMap = null,
+                    sungOut = null, sungIn = null, djLevel = shared,
+                    sampleRate = sampleRate, positionSec = 0.0,
+                    albumOrder = false, stemsExpected = false,
+                    preferStraight = false, preferNoStemVariant = true, caps = 0,
+                )
+                val configuration = PlaybackChoreoPreparation.Configuration(
+                    enabled = true, overridePhraseScripts = true, retimeEntry = true,
+                    seed = 1L, geometryLevel = shared,
+                )
+                val history = PlaybackChoreoPreparation.History(moves = emptyList(), recipes = emptyList())
+                val concrete = assertNotNull(
+                    PlaybackPlanConcretizer.buildConcreteFromPlanV1(
+                        v1, input, 240.0, 240.0, configuration, history,
+                    ),
+                    "$recipeId ${outBpm}->$inBpm concretize null: ${v1}",
+                )
+                val plan = assertNotNull(concrete.plan, "$recipeId ${outBpm}->$inBpm plan null ${concrete.fallbackReason}")
+                val runtimePlan = assertNotNull(concrete.transitionPlanV1)
+                val clock = LoopMix.Clock(plan)
+                assertTrue(
+                    abs(clock.releaseAt - runtimePlan.overlapDurationMs / 1000.0) <= 1e-6,
+                    "$recipeId ${outBpm}->$inBpm release ${clock.releaseAt} vs ${runtimePlan.overlapDurationMs / 1000.0}",
+                )
+
+                // Mirror the production glue: real deck knots, then canonical
+                // geometry with loopStartFrame/loopEndFrame derived from them.
+                val outStop = PlaybackChoreoPreparation.outgoingStopAt(plan, clock)
+                val tailRate = if (clock.beats >= 1) {
+                    (plan.out.beatSec / (clock.beatTimes[clock.beats] - clock.beatTimes[clock.beats - 1])
+                        .coerceAtLeast(1e-6)).coerceIn(0.85, 1.15)
+                } else 1.0
+                val outHasTail = !plan.outLoops && outStop > clock.releaseAt + 1e-6
+                val knots = PlaybackDeckGeometry.buildDeckKnots(
+                    plan, clock, sampleRate, outLegacy, inLegacy,
+                    outHasTail, outStop, tailRate, straightRateMode = null, level = shared,
+                )
+                val bounds = PlaybackGeometryQualification.decodeRequirements(
+                    plan, sampleRate, outLegacy, inLegacy, straightRateMode = null, level = shared,
+                )
+                val outRegion = region(bounds.outFrom, bounds.outTo)
+                val inRegion = region(bounds.inFrom, bounds.inTo)
+                val inLevel = PlaybackGeometryQualification.regionalIncomingLevel(
+                    plan, outRegion, inRegion, sampleRate, 1f,
+                )
+                val geometry = CanonicalGeometryBuilder.canonicalGeometry(
+                    plan, clock, knots, outRegion, inRegion, sampleRate, inLevel,
+                    highQuality = true, outStopAtSec = outStop,
+                )
+                if (expectedGeometry == TransitionGeometry.LOOP) {
+                    assertTrue(
+                        geometry.out.loopEndFrame > geometry.out.loopStartFrame,
+                        "$recipeId ${outBpm}->$inBpm LOOP needs out loop frames",
+                    )
+                }
+                val (outRef, inRef) = CanonicalGeometryBuilder.canonicalRegionRefs(
+                    runtimePlan.outTrackId, runtimePlan.inTrackId, outRegion, inRegion, sampleRate, geometry,
+                )
+                val recipe = concrete.frozenRecipe ?: requireNotNull(RecipeRegistry.builtIn(recipeId))
+                val compileOutcome = RecipeInterpreter.compileFrozen(
+                    recipe, runtimePlan, geometry, outRef, inRef, useNoStemVariant = true,
+                )
+                val compiled = assertIs<MixOutcome.Ok<TransitionScriptV1>>(
+                    compileOutcome,
+                    "$recipeId ${outBpm}->$inBpm compileFrozen failed: $compileOutcome",
+                ).value
+                val guardOutcome = ScriptExecutionGuard.validate(compiled)
+                assertIs<MixOutcome.Ok<TransitionScriptV1>>(
+                    guardOutcome,
+                    "$recipeId ${outBpm}->$inBpm ScriptExecutionGuard.validate failed: $guardOutcome",
+                )
+            }
+        }
+    }
+}

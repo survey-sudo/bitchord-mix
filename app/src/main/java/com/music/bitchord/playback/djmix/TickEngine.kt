@@ -9,6 +9,7 @@ import com.music.bitchord.data.listentogether.ListenTogether
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.settings.AutomixPerformanceMode
 import com.music.bitchord.djmix.core.contracts.FailureKind
+import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.machine.MixEvent
 import com.music.bitchord.djmix.core.machine.MixState
 import com.music.bitchord.djmix.core.machine.MixStateKind
@@ -70,6 +71,9 @@ internal interface TickEngineHost : CoordinatorCallbacks {
 @OptIn(UnstableApi::class)
 internal class TickEngine(private val host: TickEngineHost) {
     private var lastTickState: Map<String, Any?>? = null
+    private var lastAnalysisRecoveryPair: PairKey? = null
+    private var lastAnalysisRecoveryPositionMs: Long = Long.MIN_VALUE
+    private var lastAnalysisRecoveryScrubSettledAtMs = 0L
 
     private var lastTickStateAtMs = 0L
 
@@ -501,6 +505,13 @@ internal class TickEngine(private val host: TickEngineHost) {
             }
             val nextDuration = nextItemDurationMs(nextIndex, nextItem)
             val posMs = player.currentPosition.coerceAtLeast(0L)
+            if (scrubSettledAtMs != lastAnalysisRecoveryScrubSettledAtMs ||
+                (lastAnalysisRecoveryPositionMs != Long.MIN_VALUE && posMs < lastAnalysisRecoveryPositionMs - 1_000L)
+            ) {
+                lastAnalysisRecoveryPair = null
+            }
+            lastAnalysisRecoveryPositionMs = posMs
+            lastAnalysisRecoveryScrubSettledAtMs = scrubSettledAtMs
 
             requestAnalysisAround(player, duration)
             askLyrics(currentItem, duration)
@@ -521,10 +532,26 @@ internal class TickEngine(private val host: TickEngineHost) {
             if (mState.djLevel != coreLevel) {
                 mState = mixExecutor.dispatch(MixEvent.LevelChanged(coreLevel)).first
             }
+            if (mState.pair != pair || mState !is MixState.Failed) {
+                lastAnalysisRecoveryPair = null
+            }
 
             val nativeAvailable = isNativeRendererAvailable(player)
             if (pairPreparer != null && nativeAvailable) {
                 val inActivePrep = mState.stateKind in activePrepStates
+                if (mState is MixState.Failed && mState.pair == pair &&
+                    mState.reason == RefusalReason.WAITING_ON_ANALYSIS &&
+                    lastAnalysisRecoveryPair != pair &&
+                    analysisFor(currentItem).isUsable && analysisFor(nextItem).isUsable &&
+                    duration - posMs >= 18_000L
+                ) {
+                    lastAnalysisRecoveryPair = pair
+                    classicFallbackReason = ""
+                    classicHandledGeneration = -1L
+                    mState = mixExecutor.dispatch(
+                        MixEvent.NextKnown(pair, posMs, coreLevel, player.isPlaying),
+                    ).first
+                }
                 when {
                     mState is MixState.Idle ||
                         (mState is MixState.Done && mState.pair != pair) ||

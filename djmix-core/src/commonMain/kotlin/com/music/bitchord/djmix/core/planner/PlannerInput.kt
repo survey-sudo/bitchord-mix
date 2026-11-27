@@ -3,6 +3,7 @@ package com.music.bitchord.djmix.core.planner
 import com.music.bitchord.djmix.core.contracts.AbruptnessClass
 import com.music.bitchord.djmix.core.contracts.DeckStemRequirement
 import com.music.bitchord.djmix.core.contracts.DjLevel
+import com.music.bitchord.djmix.core.contracts.DropEventV3
 import com.music.bitchord.djmix.core.contracts.RecipeFamily
 import com.music.bitchord.djmix.core.contracts.RecipeFxType
 import com.music.bitchord.djmix.core.contracts.RecipeStepV2
@@ -132,6 +133,29 @@ internal object TrackSignalOps {
     fun phraseBars(track: TrackAnalysisV3): Int = when (track.structure.phraseLenBars) {
         4, 8, 16 -> track.structure.phraseLenBars
         else -> 8
+    }
+
+    /**
+     * Drops merged from explicit [TrackAnalysisV3] drop events plus
+     * [SectionType.DROP] section starts not within one bar of an existing
+     * drop, sorted by [DropEventV3.timeMs]. Already-cached `djmix.db` rows
+     * whose `structure.drops` is empty but whose sections contain a DROP
+     * therefore still expose drops to every planner reader.
+     */
+    fun effectiveDrops(track: TrackAnalysisV3): List<DropEventV3> {
+        val barMs = barDurationMs(track)
+        val merged = ArrayList<DropEventV3>(track.structure.drops)
+        for (section in track.structure.sections) {
+            if (section.type != SectionType.DROP) continue
+            if (merged.none { abs(it.timeMs - section.startMs) <= barMs }) {
+                merged += DropEventV3(
+                    timeMs = section.startMs,
+                    barIndex = section.startBar,
+                    strength = section.energy.takeIf { it > 0f }?.coerceIn(0.6f, 1f) ?: 0.85f,
+                )
+            }
+        }
+        return merged.distinctBy { it.timeMs }.sortedBy { it.timeMs }
     }
 
     fun commitLeadMs(barDurationMs: Long): Long = max(COMMIT_LEAD_BARS * barDurationMs, MIN_COMMIT_LEAD_MS)

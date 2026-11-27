@@ -175,7 +175,7 @@ class MixExecutorPolicyAndSafetyTest {
             executor.dispatch(MixEvent.Tick(positionMs = 0L, elapsedMs = null))
             val preparing = executor.currentState() as MixState.Preparing
             assertEquals(1_000L, preparing.planlessSinceMs ?: -1L)
-            clock.addAndGet(8_000L)
+            clock.addAndGet(com.music.bitchord.djmix.core.machine.MixMachineConfig.DEFAULT.planlessPrepDeadlineMs)
             executor.dispatch(MixEvent.Tick(positionMs = 0L, elapsedMs = null))
             assertTrue("A stationary playback clock must not pin prep", executor.currentState() is MixState.Failed)
         } finally { executor.close() }

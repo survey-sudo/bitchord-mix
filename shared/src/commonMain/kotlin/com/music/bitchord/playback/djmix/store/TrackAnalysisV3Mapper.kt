@@ -19,6 +19,7 @@ import com.music.bitchord.playback.smart.SongMap
 import com.music.bitchord.playback.smart.TrackAnalysis
 import com.music.bitchord.playback.smart.TrackAnalysisProvenance
 import com.music.bitchord.playback.smart.structure.StructureResult
+import kotlin.math.abs
 import kotlin.math.roundToLong
 
 /**
@@ -371,7 +372,7 @@ object TrackAnalysisV3Mapper {
         val phrases = phrasesOf(analysis, map, v2, downbeatsMs, bpm)
         val builds = rangesOf(map?.builds, v2?.builds?.map { barSpanToRange(it, v2) })
         val breakdowns = rangesOf(map?.breakdowns, v2?.breakdowns?.map { barSpanToRange(it, v2) })
-        val drops = dropsOf(map, v2, downbeatsMs)
+        val drops = dropsOf(map, v2, downbeatsMs, sections, bpm)
         val chorusFamilies = chorusFamiliesOf(map, v2)
         return SongStructureV3(
             sections = sections,
@@ -498,7 +499,13 @@ object TrackAnalysisV3Mapper {
         return merged
     }
 
-    private fun dropsOf(map: SongMap?, v2: StructureResult?, downbeatsMs: List<Long>): List<DropEventV3> {
+    private fun dropsOf(
+        map: SongMap?,
+        v2: StructureResult?,
+        downbeatsMs: List<Long>,
+        sections: List<StructureSectionV3>,
+        bpm: Double,
+    ): List<DropEventV3> {
         val out = ArrayList<DropEventV3>()
         for (sec in map?.drops.orEmpty()) {
             if (!sec.isFinite() || sec < 0.0) continue
@@ -510,6 +517,17 @@ object TrackAnalysisV3Mapper {
             for (drop in v2.drops) {
                 val timeMs = (v2.barTime(drop.bar) * 1000.0).roundToLong().coerceAtLeast(0L)
                 out += DropEventV3(timeMs = timeMs, barIndex = drop.bar, strength = drop.strength)
+            }
+        }
+        val barMs = if (bpm > 1.0) (240_000.0 / bpm).roundToLong().coerceAtLeast(500L) else 2_000L
+        for (section in sections) {
+            if (section.type != SectionType.DROP) continue
+            if (out.none { abs(it.timeMs - section.startMs) <= barMs }) {
+                out += DropEventV3(
+                    timeMs = section.startMs,
+                    barIndex = section.startBar,
+                    strength = section.energy.takeIf { it > 0f }?.coerceIn(0.6f, 1f) ?: 0.85f,
+                )
             }
         }
         return out.distinctBy { it.timeMs }.sortedBy { it.timeMs }

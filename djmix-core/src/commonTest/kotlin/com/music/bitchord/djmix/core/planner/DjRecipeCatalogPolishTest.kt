@@ -6,6 +6,7 @@ import com.music.bitchord.djmix.core.recipes.ChoreoGuard
 import com.music.bitchord.djmix.core.recipes.RecipeInterpreter
 import com.music.bitchord.djmix.core.recipes.RecipeLinter
 import com.music.bitchord.djmix.core.recipes.RecipeRegistry
+import kotlin.math.roundToLong
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -79,6 +80,86 @@ class DjRecipeCatalogPolishTest {
         val s2 = requireNotNull(RecipeRegistry.builtIn("S2")).noStemSteps.filterIsInstance<RecipeStepV2.SwapLows>().single()
         assertEquals(0.5, s2.widthBeats)
         assertEquals(-10f, s2.inLowBeforeDb)
+    }
+
+    private fun dropSectionTrack(id: String, bpm: Double): TrackAnalysisV3 {
+        val durationMs = 240_000L
+        val barMs = (240_000.0 / bpm).roundToLong().coerceAtLeast(1000L)
+        val beatMs = barMs / 4L
+        val totalBars = (durationMs / barMs).toInt()
+        fun sec(startBar: Int, endBar: Int, type: SectionType, energy: Float) = StructureSectionV3(
+            startMs = startBar * barMs, endMs = endBar * barMs,
+            startBar = startBar, endBar = endBar, type = type, energy = energy,
+        )
+        return TrackAnalysisV3(
+            trackId = id, durationMs = durationMs, analysisLevel = AnalysisLevel.FULL,
+            bpm = bpm, gridConfidence = 0.9f,
+            beatsMs = (0L until durationMs step beatMs).toList(),
+            downbeatsMs = (0L until durationMs step barMs).toList(),
+            keyCamelot = "8A", keyConfidence = 0.85f,
+            vocalPresence50fps = List((durationMs / 20L).toInt()) { 0.05f },
+            structure = SongStructureV3(
+                sections = listOf(
+                    sec(0, 16, SectionType.INTRO, 0.5f),
+                    sec(16, 32, SectionType.CHORUS, 0.8f),
+                    sec(32, 40, SectionType.DROP, 0.9f),
+                    sec(40, totalBars, SectionType.OUTRO, 0.5f),
+                ),
+                phrases = (0L until durationMs step barMs * 8L).mapIndexed { i, t -> PhraseBoundaryV3(t, i * 8) },
+                drops = emptyList(),
+            ),
+            silentIntroEndMs = 0L, audibleEndMs = durationMs,
+        )
+    }
+
+    @Test
+    fun dropSectionsWithEmptyExplicitDropsUnlockDropRecipesNoStem() {
+        for ((outBpm, inBpm) in listOf(124.0 to 124.0, 126.0 to 124.0)) {
+            val out = dropSectionTrack("out", outBpm)
+            val inn = dropSectionTrack("in", inBpm)
+            assertTrue(out.structure.drops.isEmpty() && inn.structure.drops.isEmpty())
+            for (id in listOf("F8", "F1", "C7")) {
+                val entry = requireNotNull(BuiltInRecipeCatalog.byId(id))
+                val request = PlannerRequest(
+                    1L, out, inn, djLevel = entry.level, positionMs = 0L, preferNoStemVariant = true,
+                )
+                val plan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(
+                    PairPlanner.plan(request, listOf(entry)), "$id ${outBpm}->$inBpm no-stem",
+                ).value
+                assertEquals(id, plan.recipeId)
+                val recipe = requireNotNull(RecipeRegistry.builtIn(id))
+                val loop = recipe.requirements.requiresOutLoop || recipe.steps.any {
+                    it is RecipeStepV2.ConfigureFx &&
+                        it.fx in setOf(RecipeFxType.LOOP, RecipeFxType.ROLL, RecipeFxType.LOOP_ROLL)
+                }
+                val fixture = CanonicalFixture(release = recipe.lengthOptionsBars.first() * 2.0, outLoop = loop)
+                assertIs<MixOutcome.Ok<TransitionScriptV1>>(
+                    RecipeInterpreter.compileFrozen(
+                        recipe, fixture.plan(recipe), fixture.geometry,
+                        fixture.region(DeckTarget.OUT), fixture.region(DeckTarget.IN),
+                        useNoStemVariant = true,
+                    ),
+                    "$id compileFrozen no-stem ${outBpm}->$inBpm",
+                )
+            }
+        }
+    }
+
+    @Test
+    fun acapellaOnlyRecipesRemainRefusedNoStem() {
+        for ((outBpm, inBpm) in listOf(124.0 to 124.0, 126.0 to 124.0)) {
+            val out = dropSectionTrack("out", outBpm)
+            val inn = dropSectionTrack("in", inBpm)
+            for (id in listOf("C3", "F4")) {
+                val entry = requireNotNull(BuiltInRecipeCatalog.byId(id))
+                val request = PlannerRequest(
+                    1L, out, inn, djLevel = entry.level, positionMs = 0L, preferNoStemVariant = true,
+                )
+                assertIs<MixOutcome.Refused>(
+                    PairPlanner.plan(request, listOf(entry)), "$id ${outBpm}->$inBpm must refuse no-stem",
+                )
+            }
+        }
     }
 
     @Test

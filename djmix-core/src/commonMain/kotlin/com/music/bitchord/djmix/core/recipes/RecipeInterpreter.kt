@@ -301,14 +301,29 @@ object RecipeInterpreter {
             val vocalEntrySec = (plan.recipeParams["vocalEntrySec"] ?: sSec).coerceIn(0.0, rSec)
             val fadeSec = (plan.recipeParams["fadeSec"] ?: (2.0 * barSec)).coerceIn(min(0.5, rSec), rSec)
             val fadeStartSec = (rSec - fadeSec).coerceIn(0.0, max(0.0, rSec - 0.2))
-            val hasPostReleaseTail = stepList.any { step ->
+            val hasSwapTail = stepList.any { step ->
                 step is RecipeStepV2.ConfigureFx && step.deck == DeckTarget.OUT &&
                     (step.fx == RecipeFxType.ECHO || step.fx == RecipeFxType.REVERB || step.fallbackFx == RecipeFxType.ECHO)
             } && sSec + 0.15 > rSec
+            // Actually-selected curve: when the required capability is missing
+            // the fallback curve is what will render, so judge the tail on it.
+            val hasActiveOutTail = stepList.any { step ->
+                step is RecipeStepV2.ConfigureFx && step.deck == DeckTarget.OUT && run {
+                    val capMissing = step.requiredCap != null && step.requiredCap !in availableCapabilities
+                    val activeFx = if (capMissing) step.fallbackFx else step.fx
+                    val activeCurve = if (capMissing && !step.fallbackWetCurve.isNullOrEmpty()) {
+                        step.fallbackWetCurve
+                    } else {
+                        step.wetCurve
+                    }
+                    (activeFx == RecipeFxType.ECHO || activeFx == RecipeFxType.REVERB) &&
+                        !activeCurve.isNullOrEmpty()
+                }
+            }
             val baseOutStop = max(rSec, (outRegion.stopAtMixMs ?: plan.overlapDurationMs) / 1000.0)
-            val requiredStopSec = if (hasPostReleaseTail) max(rSec, sSec + 0.20) else rSec
+            val requiredStopSec = if (hasSwapTail) max(rSec, sSec + 0.20) else rSec
             val outStopSec = geometry?.out?.stopAtMixSec
-                ?: if (hasPostReleaseTail) max(baseOutStop, sSec + 0.20) else baseOutStop
+                ?: if (hasActiveOutTail) max(baseOutStop, rSec + min(2.0 * beatSec, 1.5)) else baseOutStop
             if (geometry != null && outStopSec < requiredStopSec - 1e-9) {
                 refusal = MixOutcome.Refused(RefusalReason.HANDOFF_RENDER_BUDGET, "frozen_out_stop_cannot_cover_recipe_tail")
             }
