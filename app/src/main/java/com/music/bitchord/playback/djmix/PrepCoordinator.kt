@@ -193,6 +193,10 @@ internal class PrepCoordinator(
             excludedRecipeIds: Set<String>,
         ) {
             activeMachineGeneration = generation
+            classicFallbackReason = ""
+            lastSmartPlan = null
+            lastSmartPlanStartMs = 0L
+            AppSettings.smartTransitionWindow.value = null
             val preparer = pairPreparer
             if (preparer == null) {
                 abandonUnserviceablePrepare(generation, RefusalReason.RENDERER_UNAVAILABLE, "preparer_missing")
@@ -531,6 +535,26 @@ internal class PrepCoordinator(
                     )
                     return
                 }
+                val mState = mixExecutor.currentState()
+                val nativePlayer = if (sameMediaItem) {
+                    active().takeIf { this@PrepCoordinator.isNativeRendererAvailable(it) }
+                } else null
+                val matchingPair = nativePlayer?.let { player ->
+                    val curId = player.currentMediaItem?.mediaId
+                    val nextIdx = player.nextMediaItemIndex
+                    val nextId = if (nextIdx != C.INDEX_UNSET) player.getMediaItemAt(nextIdx).mediaId else null
+                    curId != null && nextId != null &&
+                        mState.pair?.outTrackId == curId && mState.pair?.inTrackId == nextId
+                } == true
+                val canPreservePrep = mState is MixState.Ready || mState is MixState.Preparing
+                val commitAt = mState.plan?.let { it.frozenExitMs - MixMachineConfig.DEFAULT.commitLeadMs(it.barDurationMs) }
+                val seek = MixEvent.UserSeek(newPosition.positionMs)
+                if (matchingPair && isIdle() && canPreservePrep &&
+                    (commitAt == null || newPosition.positionMs < commitAt)
+                ) {
+                    mixExecutor.dispatch(seek)
+                    return
+                }
                 val action = SeekAction.decide(
                     seekPhase,
                     appSettingsMarkerShown() || shownCountdownKey != null,
@@ -582,8 +606,17 @@ internal class PrepCoordinator(
                     }
                 }
                 if (sameMediaItem) {
-                    mixExecutor.dispatch(MixEvent.UserSeek(newPosition.positionMs))
-                    this@PrepCoordinator.notifyPairPreparer(fromSeek = true)
+                    val nativeSeek = nativePlayer != null
+                    val machineOwnsPrep = canPreservePrep || mState is MixState.Armed ||
+                        mState is MixState.Moved || mState is MixState.LastResort || mState is MixState.Failed
+                    when {
+                        nativeSeek && !matchingPair && machineOwnsPrep ->
+                            mixExecutor.dispatch(MixEvent.QueueEdited(null, newPosition.positionMs))
+                        nativeSeek || mState !is MixState.Failed -> mixExecutor.dispatch(seek)
+                    }
+                    if (!nativeSeek || mState is MixState.Idle || mState is MixState.Done) {
+                        this@PrepCoordinator.notifyPairPreparer(fromSeek = true)
+                    }
                 }
             }
         }

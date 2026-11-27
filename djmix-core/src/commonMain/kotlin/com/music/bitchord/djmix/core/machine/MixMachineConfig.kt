@@ -33,7 +33,7 @@ data class MixMachineConfig(
      * Monotonic budget (ms) for an already-requested renderer build, from the first tick where the
      * generation became renderer-eligible. The remaining commit lead may only SHORTEN it.
      */
-    val rendererPrepareDeadlineMs: Long = 4_000L,
+    val rendererPrepareDeadlineMs: Long = 15_000L,
     /**
      * Hard monotonic cap (ms) on one admitted preparation generation, from its first elapsed
      * observation. Bounds stages that are neither planless nor renderer-eligible (for example a

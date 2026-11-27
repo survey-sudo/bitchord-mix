@@ -7,7 +7,7 @@ import com.music.bitchord.djmix.core.contracts.MixUiState
 internal fun chipTextFor(state: MixUiState, showMoved: Boolean): String {
     val recipe = state.recipeName?.trim().orEmpty()
     return when (state.phase) {
-        MixUiPhase.PREPARING -> "Preparing mix · ${state.progressPct}%"
+        MixUiPhase.PREPARING -> state.chipText.trim().ifBlank { "Preparing mix · ${state.progressPct}%" }
         MixUiPhase.READY, MixUiPhase.ARMED -> {
             val countdownSec = state.countdownSec
             if (recipe.isNotEmpty() && countdownSec != null) {

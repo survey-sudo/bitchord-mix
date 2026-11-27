@@ -139,6 +139,7 @@ internal object CandidateGenerator {
         val earliestExitMs = max(request.positionMs + commitLeadMs + 1L, request.minExitMs ?: 0L)
         if (earliestExitMs >= outSafeEnd) return emptyList()
 
+        val effectiveFloor = maxOf(earliestExitMs, PlacementEvaluator.minMusicalExitMs(outTrack, outBarMs, TrackSignalOps.phraseBars(outTrack) * outBarMs))
         val exitAnchors = collectExitAnchors(outTrack, earliestExitMs, outSafeEnd, outBarMs, recipe)
 
         val entryAnchors = collectEntryAnchors(
@@ -164,10 +165,10 @@ internal object CandidateGenerator {
                 // measured time rather than snapping the release back onto the downbeat grid.
                 val bars = overlapBarOptions(recipe, entry.preRollBars, outSafeEnd - earliestExitMs, outBarMs)
                 for (section in outTrack.structure.sections) {
-                    if (section.type == SectionType.SILENCE || section.endMs > outSafeEnd) continue
+                    if (section.type in setOf(SectionType.SILENCE, SectionType.INTRO, SectionType.PRE_CHORUS, SectionType.BUILD) || section.endMs > outSafeEnd) continue
                     for (barCount in bars) {
                         val start = section.endMs - barCount * outBarMs
-                        if (start in earliestExitMs until outSafeEnd &&
+                        if (start in effectiveFloor until outSafeEnd &&
                             barCount * outBarMs <= outSafeEnd - start
                         ) {
                             add(CueAnchor(start, "Release at section end") to barCount)
@@ -227,9 +228,10 @@ internal object CandidateGenerator {
         outBarMs: Long,
         recipe: RecipeCatalogEntry,
     ): List<CueAnchor> {
-        val phrases = phraseDownbeats(outTrack, earliestExitMs, outSafeEnd, outBarMs)
+        val effectiveFloor = maxOf(earliestExitMs, PlacementEvaluator.minMusicalExitMs(outTrack, outBarMs, TrackSignalOps.phraseBars(outTrack) * outBarMs))
+        val phrases = phraseDownbeats(outTrack, effectiveFloor, outSafeEnd, outBarMs).filter { it >= effectiveFloor }
         val gridAnchors = if (phrases.isNotEmpty()) phrases else {
-            TrackSignalOps.downbeatList(outTrack, outBarMs).filter { it in earliestExitMs until outSafeEnd }
+            TrackSignalOps.downbeatList(outTrack, outBarMs).filter { it in effectiveFloor until outSafeEnd }
         }
         // Recipes that refuse a mid-vocal exit need somewhere quiet to cut. On a track that is
         // sung almost wall-to-wall the phrase grid can contain NO quiet point at all, so the
@@ -239,7 +241,7 @@ internal object CandidateGenerator {
         val anchors = if (recipe.avoidVocalExit) {
             val outBeatMs = TrackSignalOps.beatDurationMs(outTrack)
             val quietDownbeats = TrackSignalOps.downbeatList(outTrack, outBarMs)
-                .filter { it in earliestExitMs until outSafeEnd }
+                .filter { it in effectiveFloor until outSafeEnd }
                 .filter { t ->
                     val v = TrackSignalOps.maxVocalInWindow(outTrack, t - outBeatMs, t + outBeatMs)
                     v != null && v <= TrackSignalOps.VOCAL_MID_LINE_THRESHOLD

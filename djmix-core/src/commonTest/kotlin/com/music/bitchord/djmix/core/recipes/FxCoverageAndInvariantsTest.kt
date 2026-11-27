@@ -90,7 +90,7 @@ class FxCoverageAndInvariantsTest {
 
         assertEquals(
             setOf(
-                RecipeFxType.RISER, RecipeFxType.GATE, RecipeFxType.ECHO, RecipeFxType.ROLL,
+                RecipeFxType.RISER, RecipeFxType.ECHO, RecipeFxType.ROLL,
                 RecipeFxType.LOOP_ROLL, RecipeFxType.SWEEP, RecipeFxType.IMPACT,
             ),
             BuiltInRecipeCatalog.F1.fxTags,
@@ -100,6 +100,10 @@ class FxCoverageAndInvariantsTest {
             BuiltInRecipeCatalog.F5.fxTags,
             "F5 tags advertise primary FX, not the optional flanger fallback",
         )
+        for (id in listOf("F1", "F8")) {
+            assertEquals(8.0, requireNotNull(RecipeRegistry.builtIn(id)).requirements.minOverlapBars)
+            assertEquals(8, requireNotNull(BuiltInRecipeCatalog.byId(id)).minOverlapBars)
+        }
         for (id in listOf("F1", "F5")) {
             val recipe = requireNotNull(RecipeRegistry.builtIn(id))
             assertEquals(BuiltInRecipeCatalog.byId(id)!!.fxTags, RecipeLinter.directFxTags(recipe))

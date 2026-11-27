@@ -103,12 +103,15 @@ class DjRecipeCatalogPolishTest {
                     sec(0, 16, SectionType.INTRO, 0.5f),
                     sec(16, 32, SectionType.CHORUS, 0.8f),
                     sec(32, 40, SectionType.DROP, 0.9f),
-                    sec(40, totalBars, SectionType.OUTRO, 0.5f),
-                ),
+                    sec(40, if (id == "out") 72 else totalBars, SectionType.OUTRO, 0.5f),
+                ) + if (id == "out") listOf(
+                    sec(72, 80, SectionType.DROP, 0.9f),
+                    sec(80, totalBars, SectionType.OUTRO, 0.5f),
+                ) else emptyList(),
                 phrases = (0L until durationMs step barMs * 8L).mapIndexed { i, t -> PhraseBoundaryV3(t, i * 8) },
                 drops = emptyList(),
             ),
-            silentIntroEndMs = 0L, audibleEndMs = durationMs,
+            silentIntroEndMs = 0L, audibleEndMs = if (id == "out") 196_000L else durationMs,
         )
     }
 
@@ -159,6 +162,53 @@ class DjRecipeCatalogPolishTest {
                     PairPlanner.plan(request, listOf(entry)), "$id ${outBpm}->$inBpm must refuse no-stem",
                 )
             }
+        }
+    }
+
+    @Test
+    fun earlyOnlyOutgoingDropCannotUnlockDoubleDrop() {
+        val out = dropSectionTrack("in", 124.0).copy(trackId = "out")
+        val inn = dropSectionTrack("in", 124.0)
+        val result = PairPlanner.plan(
+            PlannerRequest(1L, out, inn, djLevel = DjLevel.FESTIVAL, positionMs = 0L, preferNoStemVariant = true),
+            listOf(BuiltInRecipeCatalog.F8),
+        )
+        assertIs<MixOutcome.Refused>(result)
+    }
+
+    @Test
+    fun mellowIncomingPrefersOutgoingMellowOutro() {
+        val base = dropSectionTrack("in", 120.0)
+        val out = base.copy(
+            trackId = "upbeat", durationMs = 200_000L, audibleEndMs = 196_000L,
+            energyCurve = List(200) { if (it < 130) 0.85f else 0.25f },
+            structure = SongStructureV3(sections = listOf(
+                StructureSectionV3(0L, 130_000L, type = SectionType.CHORUS, energy = 0.85f),
+                StructureSectionV3(130_000L, 196_000L, type = SectionType.OUTRO, energy = 0.25f),
+            )),
+        )
+        val inn = base.copy(trackId = "mellow", energyCurve = List(240) { 0.25f })
+        val result = PairPlanner.plan(PlannerRequest(
+            1L, out, inn, djLevel = DjLevel.FESTIVAL, positionMs = 0L,
+            preferNoStemVariant = true, transitionsSinceLastAbrupt = 20,
+        ))
+        val plan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(result).value
+        val selected = requireNotNull(BuiltInRecipeCatalog.byId(plan.recipeId))
+        assertTrue(plan.frozenExitMs >= 130_000L, "exit ${plan.frozenExitMs}")
+        assertTrue(selected.abruptness == AbruptnessClass.SMOOTH || selected.id in setOf("C2", "C6", "F5", "F6"), plan.recipeId)
+        assertFalse(selected.isCut || selected.isDropRecipe, plan.recipeId)
+    }
+
+    @Test
+    fun incompatibleCamelotDoesNotMaskOtherRefusals() {
+        val out = dropSectionTrack("out", 87.0).copy(keyCamelot = "1A")
+        val inn = dropSectionTrack("in", 87.0).copy(keyCamelot = "7B")
+        val request = PlannerRequest(1L, out, inn, djLevel = DjLevel.FESTIVAL, positionMs = 0L, preferNoStemVariant = true)
+        val outcome = PairPlanner.plan(request, listOf(BuiltInRecipeCatalog.F4, BuiltInRecipeCatalog.F8))
+        if (outcome is MixOutcome.Refused) {
+            assertTrue(outcome.reason != RefusalReason.HARMONY_INCOMPATIBLE, outcome.detail)
+            assertFalse(outcome.detail.startsWith("F4: incompatible Camelot keys"))
+            assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.planLastResortMusicalExit(request))
         }
     }
 

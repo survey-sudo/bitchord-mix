@@ -350,6 +350,11 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         restoreAttempted = restoreAttempted,
         onAnalysisUpdated = ::emitUpdate,
         contentHashForTrack = ::contentHashForTrack,
+        isRemoteTrack = { trackId ->
+            val uri = analysisUris[trackId] ?: sourceAnalysisUris[trackId]
+            uri != null && !LocalAudioSource.isLocal(uri)
+        },
+        expectedDurationSec = { analysisDurations[it] },
     )
 
     private val queuePrepLock = Any()
@@ -593,7 +598,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         ioExecutor.execute {
             try {
                 // AE3 djmix.db first: a fresh HEAD_TAIL/FULL row restores without ORT.
-                if (storeBridge.restoreFromDjmixStore(trackId)) return@execute
+                if (storeBridge.restoreFromDjmixStore(trackId) || results.containsKey(trackId)) return@execute
                 val stored = store.load(trackId)?.let {
                     it.copy(provenance = it.provenance?.detached() ?: TrackAnalysisProvenance.UNKNOWN)
                 } ?: return@execute
@@ -966,6 +971,8 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                     Log.w(TAG, "Analysis of $trackId stalled past its deadline")
                     return@execute
                 }
+                // A fresh djmix.db row takes precedence over the legacy cache before decode/ORT.
+                if (storeBridge.restoreFromDjmixStore(trackId) && (!requireFull || hasUsableFull(trackId))) return@execute
                 if (!usableComplete && trackId !in provisional && !results.containsKey(trackId)) {
                     loadFromDisk(trackId)?.let {
                         if (results.putIfAbsent(trackId, it) == null) {
@@ -974,12 +981,12 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                         }
                     }
                 }
-                // AE3: a fresh djmix.db HEAD_TAIL/FULL row restores here before decode/ORT.
-                if (storeBridge.restoreFromDjmixStore(trackId) && (!requireFull || hasUsableFull(trackId))) return@execute
                 try {
                     val landed = results[trackId]
-                    if (landed != null && landed.isUsable && trackId !in provisional &&
-                        (!requireFull || hasUsableFull(trackId))) return@execute
+                    if (landed?.isUsable == true &&
+                        ((!requireFull && !usableComplete) ||
+                            (trackId !in provisional && (!requireFull || hasUsableFull(trackId))))
+                    ) return@execute
                     if (requireFull && backgroundActive?.invoke() != true) return@execute
                     if (stopped || trackId in cancelled) return@execute
                     if (usableComplete) {
@@ -1175,7 +1182,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
     }
 
     private fun contentHashForTrack(trackId: String): String? {
-        val uri = sourceAnalysisUris[trackId] ?: analysisUris[trackId] ?: return null
+        val uri = analysisUris[trackId] ?: sourceAnalysisUris[trackId] ?: return null
         if (LocalAudioSource.isLocal(uri)) return contentHashForUri(trackId, uri)
         // Restore compares against the same eligible copy selection as a new whole-track pass.
         // With no exact complete local rendition, compatibility remains unknown.

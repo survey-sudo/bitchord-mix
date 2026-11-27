@@ -138,7 +138,7 @@ class DefaultTransitionPlanSelector(
         repeat(3) {
             val req = plannerReq.copy(excludedRecipeIds = excluded)
             var outcome = PairPlanner.plan(req)
-            if (outcome is MixOutcome.Refused && outcome.reason == RefusalReason.NO_ELIGIBLE_BOUNDARY) {
+            if (outcome is MixOutcome.Refused && outcome.reason !in setOf(RefusalReason.WAITING_ON_ANALYSIS, RefusalReason.TRACK_TOO_SHORT, RefusalReason.ALBUM_ORDER_EXCLUDED, RefusalReason.HANDOFF_PCM_BEFORE_PROTECTED_EVENT)) {
                 val lastResort = PairPlanner.planLastResortMusicalExit(req)
                 if (lastResort is MixOutcome.Ok) {
                     outcome = lastResort

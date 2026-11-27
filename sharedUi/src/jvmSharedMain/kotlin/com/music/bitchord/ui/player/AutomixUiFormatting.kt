@@ -51,11 +51,12 @@ fun automixChipLabel(
             val countdown = COUNTDOWN.find(headline)
             if (recipe != null && countdown != null) "$recipe in ${countdown.groupValues[1]}" else null
         }
-        "preparing" -> if (status.style == "moved" && showMoved) {
-            MOVED_TARGET.find(headline)?.let { "Moved to ${it.groupValues[1]} · stems ready soon" }
-                ?: preparationLabel(status.progress)
-        } else {
-            preparationLabel(status.progress)
+        "preparing" -> when {
+            status.style == "moved" && showMoved ->
+                MOVED_TARGET.find(headline)?.let { "Moved to ${it.groupValues[1]} · stems ready soon" }
+                    ?: preparationLabel(status.progress)
+            PREPARATION_STAGE_PREFIXES.any { headline.startsWith(it) } -> headline
+            else -> preparationLabel(status.progress)
         }
         else -> null
     }
@@ -124,3 +125,6 @@ private val RENDERER_READY_PHASES = setOf(
 )
 private val COUNTDOWN = Regex("\\bin\\s+(\\d+:\\d{2})(?=\\s|[·.]|$)")
 private val MOVED_TARGET = Regex("^Moved to (\\d+:\\d{2})(?=\\s|[·.]|$)")
+private val PREPARATION_STAGE_PREFIXES = listOf(
+    "Analyzing tracks · ", "Planning mix · ", "Decoding overlap · ", "Separating stems (", "Building mix · ",
+)

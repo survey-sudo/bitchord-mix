@@ -12,6 +12,15 @@ class AutomixStatusChipTest {
     }
 
     @Test
+    fun preparationUsesTheProjectedStageLabel() {
+        for (stage in listOf("Analyzing tracks", "Planning mix", "Decoding overlap", "Separating stems (1/2)", "Building mix")) {
+            val label = "$stage · 66%"
+            val state = MixUiState(MixUiPhase.PREPARING, chipText = "  $label  ", progressPct = 66)
+            assertEquals(label, chipTextFor(state, true))
+        }
+    }
+
+    @Test
     fun readyAndArmedUseRecipeAndCountdownWithoutDiagnosticTags() {
         for (phase in listOf(MixUiPhase.READY, MixUiPhase.ARMED)) {
             val state = MixUiState(

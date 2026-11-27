@@ -80,6 +80,14 @@ internal object PlacementEvaluator {
         val phraseMs = TrackSignalOps.phraseBars(outTrack) * barMs
         val finishedFromMs = finishedMaterialFromMs(outTrack, barMs, phraseMs)
 
+        val floor = maxOf(request.minExitMs ?: 0L, minMusicalExitMs(outTrack, barMs, phraseMs))
+        if (request.positionMs < floor && candidate.exitMs < floor) {
+            return PlacementVerdict.Rejected(
+                RefusalReason.NO_ELIGIBLE_BOUNDARY,
+                "exit ${candidate.exitMs}ms is too early in track (min ${floor}ms)",
+            )
+        }
+
         // 1. Overlap length gate.
         if (candidate.overlapBars < recipe.minOverlapBars) {
             return PlacementVerdict.Rejected(
@@ -91,7 +99,7 @@ internal object PlacementEvaluator {
         // S1's straight no-stem overlap starts with OUT at unity and IN at
         // zero. With complete measured evidence, judge the audible release
         // rather than treating that start as an immediate cut.
-        val carriedBlend = !recipe.isCut && !recipe.requiresOutLoop &&
+        val carriedBlend = recipe.avoidVocalExit && !recipe.isCut && !recipe.requiresOutLoop &&
             candidate.exitMs + candidate.overlapDurationMs >= finishedFromMs
         if (carriedBlend) {
             carriedVocalRefusal(request, candidate, recipe, outBeatMs)?.let { detail ->
@@ -703,7 +711,33 @@ internal object PlacementEvaluator {
         )
         val energyScore = if (outEnergy != null && inEnergy != null && outEnergy > 0.05) {
             val ratio = (inEnergy / outEnergy).coerceIn(0.2, 2.0)
-            if (ratio < 0.6) -0.15 * ((0.6 - ratio) / 0.4) else 0.08 * min(1.0, (ratio - 0.9).coerceAtLeast(0.0) / 0.5)
+            val mellowIncoming = inEnergy < 0.42
+            var score = if (ratio < 0.65) {
+                val afterMs = candidate.exitMs + candidate.overlapDurationMs
+                val lastMs = TrackSignalOps.safeOutEndMs(outTrack) - 2 * barMs
+                val calmerSection = outTrack.structure.sections.any {
+                    it.startMs >= afterMs && it.startMs <= lastMs &&
+                        it.type in setOf(SectionType.OUTRO, SectionType.FADE_OUT, SectionType.BREAKDOWN, SectionType.INSTRUMENTAL) &&
+                        it.energy <= outEnergy * 0.72
+                }
+                var calmerWindow = false
+                var sampleMs = afterMs
+                while (!calmerWindow && sampleMs + 4 * barMs <= lastMs) {
+                    val energy = TrackSignalOps.meanEnergyInWindow(outTrack, sampleMs, sampleMs + 4 * barMs)
+                    calmerWindow = energy != null && energy <= outEnergy * 0.72 && abs(energy - inEnergy) < abs(outEnergy - inEnergy)
+                    sampleMs += 4 * barMs
+                }
+                var cliff = -0.45 * ((0.65 - ratio) / 0.45).coerceIn(0.0, 1.0)
+                if (calmerSection || calmerWindow) cliff -= 0.35
+                cliff
+            } else if (ratio in 0.75..1.35 || abs(outEnergy - inEnergy) <= 0.16) {
+                0.18
+            } else 0.0
+            if (ratio < 0.65 || mellowIncoming) {
+                if (recipe.isDropRecipe || recipe.isCut || recipe.abruptness != AbruptnessClass.SMOOTH) score -= 0.45
+                if (recipe.abruptness == AbruptnessClass.SMOOTH || recipe.id in setOf("C2", "C6", "F5", "F6")) score += 0.22
+            }
+            score
         } else 0.0
 
         val vocalTag = when {
@@ -795,6 +829,7 @@ internal object PlacementEvaluator {
         phraseMs: Long,
     ): String? {
         val sec = TrackSignalOps.sectionAt(outTrack, exitMs)
+        if (sec?.type in setOf(SectionType.INTRO, SectionType.PRE_CHORUS, SectionType.BUILD)) return null
         if (sec != null) {
             val atSectionEnd = abs(sec.endMs - exitMs) <= barMs / 2L
             val atSectionStart = abs(sec.startMs - exitMs) <= barMs / 2L
@@ -841,6 +876,18 @@ internal object PlacementEvaluator {
      * candidate generator actually uses. This does not invent a new limit: it only moves the
      * fallback onto an existing anchor, and only when there is no analysed structure at all.
      */
+    internal fun minMusicalExitMs(outTrack: TrackAnalysisV3, barMs: Long, phraseMs: Long): Long {
+        val safeEnd = TrackSignalOps.safeOutEndMs(outTrack)
+        val finished = finishedMaterialFromMs(outTrack, barMs, phraseMs)
+        val hardHalf = (safeEnd * 0.50).toLong()
+        val bodyFloor = when {
+            safeEnd >= 60_000L -> maxOf((safeEnd * 0.60).toLong(), safeEnd - 75_000L)
+            safeEnd >= 24_000L -> hardHalf
+            else -> (safeEnd * 0.40).toLong()
+        }
+        return minOf(bodyFloor, finished).coerceAtLeast(if (safeEnd >= 24_000L) hardHalf else (safeEnd * 0.40).toLong())
+    }
+
     internal fun finishedMaterialFromMs(outTrack: TrackAnalysisV3, barMs: Long, phraseMs: Long): Long {
         val safeEnd = TrackSignalOps.safeOutEndMs(outTrack)
         val lastPeakSectionEnd = outTrack.structure.sections

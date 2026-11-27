@@ -117,10 +117,14 @@ internal object MixUiProjection {
             stemsReady, stemsCompleted, stemsRequired, rendererPrepared,
         )
         val movedReason = if (movedTargetSec != null) "stems ready soon" else null
-        val chipText = if (movedTargetSec != null) {
-            "Moved to ${formatMmSs(movedTargetSec)} · $movedReason"
-        } else {
-            "Preparing mix · $pct%"
+        val chipText = when {
+            movedTargetSec != null -> "Moved to ${formatMmSs(movedTargetSec)} · $movedReason"
+            outAnalysis == AnalysisLevel.NONE || inAnalysis == AnalysisLevel.NONE -> "Analyzing tracks · $pct%"
+            plan == null -> "Planning mix · $pct%"
+            !regionsReady -> "Decoding overlap · $pct%"
+            !stemsReady && stemsRequired > 0 -> "Separating stems ($stemsCompleted/$stemsRequired) · $pct%"
+            !rendererPrepared -> "Building mix · $pct%"
+            else -> "Preparing mix · $pct%"
         }
         return MixUiState(
             phase = phase,

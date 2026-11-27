@@ -45,13 +45,13 @@ class RecipeCoverageAndVarietyTest {
     }
 
     @Test
-    fun bundled26RecipesAndBuiltInDescriptorsCoverEachRequiredFxFamily() {
+    fun bundled27RecipesAndBuiltInDescriptorsCoverEachRequiredFxFamily() {
         val descriptors = BuiltInRecipeCatalog.entries
         assertEquals(expectedIds, descriptors.map { it.id })
         assertCoverage(descriptors, "built-in descriptors")
 
         val recipes = bundledRecipes()
-        assertEquals(26, recipes.size)
+        assertEquals(27, recipes.size)
         assertTrue("Every bundled recipe must remain enabled", recipes.all { it.enabled })
         assertTrue("Every recipe needs a no-stem variant", recipes.all { it.noStemSteps.isNotEmpty() })
         assertCoverage(recipes.map(BuiltInRecipeCatalog::fromRecipeV2), "bundled JSON steps")
@@ -73,6 +73,10 @@ class RecipeCoverageAndVarietyTest {
 
     @Test
     fun f1AndF5DescriptorsMatchPrimaryFxInBothBundledVariants() {
+        for (id in listOf("F1", "F8")) {
+            assertEquals(8.0, requireNotNull(RecipeRegistry.builtIn(id)).requirements.minOverlapBars, 0.0)
+            assertEquals(8, requireNotNull(BuiltInRecipeCatalog.byId(id)).minOverlapBars)
+        }
         for (id in listOf("F1", "F5")) {
             val recipe = requireNotNull(RecipeRegistry.builtIn(id))
             val descriptor = requireNotNull(BuiltInRecipeCatalog.byId(id))
@@ -118,7 +122,7 @@ class RecipeCoverageAndVarietyTest {
                         assertEquals(riserAvailable, fx.riser?.enabled == true)
                         assertEquals(riserAvailable, fx.impact?.enabled == true)
                         assertEquals(!riserAvailable, fx.flanger?.enabled == true)
-                        assertEquals(gateAvailable, fx.gate?.enabled == true)
+                        assertTrue(fx.gate?.enabled != true)
                         assertTrue("F1 must retain its roll and echo", fx.roll?.enabled == true && fx.echo?.enabled == true)
                     }
                 }
@@ -227,5 +231,5 @@ class RecipeCoverageAndVarietyTest {
         )
     }
 
-    private val expectedIds = (1..6).map { "S$it" } + (1..9).map { "C$it" } + (1..11).map { "F$it" }
+    private val expectedIds = (1..6).map { "S$it" } + (1..9).map { "C$it" } + (1..12).map { "F$it" }
 }

@@ -227,12 +227,16 @@ object PairPlanner {
         val outSafeEnd = TrackSignalOps.safeOutEndMs(outTrack)
         val inSafeEnd = TrackSignalOps.safeInEndMs(inTrack)
 
+        val fallbackFloor = maxOf(request.positionMs + 1L, request.minExitMs ?: 0L)
+        val phraseMs = TrackSignalOps.phraseBars(outTrack) * outBarMs
+        val lowerBound = maxOf(fallbackFloor, PlacementEvaluator.minMusicalExitMs(outTrack, outBarMs, phraseMs))
         val lastDownbeatMs = CandidateGenerator.lastPhraseDownbeatAfter(
             track = outTrack,
-            afterMs = request.positionMs,
+            afterMs = lowerBound - 1L,
             safeEndMs = outSafeEnd,
             barMs = outBarMs,
-        ) ?: return MixOutcome.Refused(
+        ) ?: CandidateGenerator.lastPhraseDownbeatAfter(outTrack, fallbackFloor - 1L, outSafeEnd, outBarMs)
+        ?: return MixOutcome.Refused(
             RefusalReason.NO_ELIGIBLE_BOUNDARY,
             "No downbeat remains past position ${request.positionMs}ms before safe end ${outSafeEnd}ms",
         )
@@ -247,7 +251,7 @@ object PairPlanner {
             inTrack.silentIntroEndMs.coerceAtLeast(0L),
             inBarMs,
         )
-        if (entryMs >= inSafeEnd) {
+        if (entryMs < inTrack.silentIntroEndMs || entryMs >= inSafeEnd) {
             return MixOutcome.Refused(
                 RefusalReason.HANDOFF_PCM_BEFORE_PROTECTED_EVENT,
                 "Incoming intro downbeat ${entryMs}ms exceeds safe end ${inSafeEnd}ms",
@@ -594,7 +598,7 @@ object PairPlanner {
         if (refusals.isEmpty()) {
             return RefusalReason.NO_ELIGIBLE_BOUNDARY to "No eligible transition candidate found"
         }
-        return refusals.minBy { priorityOf(it.first) }
+        return refusals.filter { it.first != RefusalReason.HARMONY_INCOMPATIBLE }.ifEmpty { refusals }.minBy { priorityOf(it.first) }
     }
 
     private fun priorityOf(reason: RefusalReason): Int {

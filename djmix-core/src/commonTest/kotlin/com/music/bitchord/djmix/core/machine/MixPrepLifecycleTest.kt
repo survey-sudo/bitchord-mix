@@ -2,9 +2,11 @@ package com.music.bitchord.djmix.core.machine
 
 import com.music.bitchord.djmix.core.contracts.AnalysisLevel
 import com.music.bitchord.djmix.core.contracts.DeckTarget
+import com.music.bitchord.djmix.core.contracts.DeckStemRequirement
 import com.music.bitchord.djmix.core.contracts.DjLevel
 import com.music.bitchord.djmix.core.contracts.FailureKind
 import com.music.bitchord.djmix.core.contracts.RefusalReason
+import com.music.bitchord.djmix.core.contracts.StemKind
 import com.music.bitchord.djmix.core.contracts.TelemetryEventType
 import com.music.bitchord.djmix.core.contracts.ThermalLevel
 import com.music.bitchord.djmix.core.contracts.TransitionGeometry
@@ -181,7 +183,7 @@ class MixPrepLifecycleTest {
             lastPositionMs = 110_500L,
             isPlaying = true,
         )
-        // Remaining lead is 1_500ms, well under the 4s renderer budget.
+        // Remaining lead is 1_500ms, well under the renderer budget.
         var elapsed = 1_000L
         var terminal = false
         while (elapsed < 4_000L) {
@@ -452,6 +454,116 @@ class MixPrepLifecycleTest {
         )
         assertEquals(MixStateKind.READY, prepared.stateKind, "a real preparation still reaches READY")
         assertTrue(prepareEffects.any { it is MixEffect.Emit && it.telemetry.eventType == TelemetryEventType.MIX_READY })
+    }
+
+    @Test
+    fun rendererBudgetStartsOnlyAfterRequiredStemsAreReady() {
+        val plan = plan().copy(requiredStems = setOf(DeckStemRequirement(DeckTarget.OUT, StemKind.VOCALS)))
+        val generation = plan.generation
+        var state = admitPair()
+        state = MixMachine.reduce(state, MixEvent.PlanFrozen(plan, generation), config).first
+        val (decodingDone, regionEffects) = MixMachine.reduce(
+            state, MixEvent.RegionsReady(plan.planId, generation), config,
+        )
+        assertFalse(regionEffects.any { it is MixEffect.PrepareRenderer })
+        val started = MixMachine.reduce(decodingDone, MixEvent.Tick(10_000L, true, elapsedMs = 1_000L), config).first
+        val stemsDoneAt = 1_000L + config.rendererPrepareDeadlineMs + 1L
+        val stillWaiting = MixMachine.reduce(started, MixEvent.Tick(10_000L, true, elapsedMs = stemsDoneAt), config).first
+        assertNull(assertIs<MixState.Preparing>(stillWaiting).rendererSinceMs)
+
+        val (building, stemEffects) = MixMachine.reduce(
+            stillWaiting, MixEvent.StemsReady(plan.planId, generation, 1, 1), config,
+        )
+        assertEquals(
+            listOf(MixEffect.PrepareRenderer(plan.planId, generation, useNoStemVariant = false)),
+            stemEffects.filterIsInstance<MixEffect.PrepareRenderer>(),
+        )
+        val buildingTick = MixMachine.reduce(building, MixEvent.Tick(10_000L, true, elapsedMs = stemsDoneAt), config).first
+        assertEquals(stemsDoneAt, assertIs<MixState.Preparing>(buildingTick).rendererSinceMs)
+        val prepared = MixMachine.reduce(
+            buildingTick, MixEvent.RendererPrepared(plan.planId, generation, usedNoStemVariant = false), config,
+        ).first
+        assertIs<MixState.Ready>(prepared)
+    }
+
+    @Test
+    fun lateStemsAndDuplicateRegionsDoNotRestartNoStemCommitBuild() {
+        val plan = plan().copy(requiredStems = setOf(DeckStemRequirement(DeckTarget.OUT, StemKind.VOCALS)))
+        val generation = plan.generation
+        val frozen = MixMachine.reduce(admitPair(), MixEvent.PlanFrozen(plan, generation), config).first
+        val regionsReady = MixMachine.reduce(frozen, MixEvent.RegionsReady(plan.planId, generation), config).first
+        val commitAt = plan.frozenExitMs - config.commitLeadMs(plan.barDurationMs)
+        val commit = MixEvent.Tick(commitAt, true, elapsedMs = 1_000L)
+        val (building, effects) = MixMachine.reduce(regionsReady, commit, config)
+        assertEquals(
+            listOf(MixEffect.PrepareRenderer(plan.planId, generation, useNoStemVariant = true)),
+            effects.filterIsInstance<MixEffect.PrepareRenderer>(),
+        )
+        var state = building
+        for (event in listOf(
+            MixEvent.StemsReady(plan.planId, generation, 1, 1),
+            MixEvent.RegionsReady(plan.planId, generation),
+            MixEvent.PlanFrozen(plan, generation),
+            commit.copy(elapsedMs = 2_000L),
+        )) {
+            val (next, followUpEffects) = MixMachine.reduce(state, event, config)
+            assertTrue(assertIs<MixState.Preparing>(next).usingNoStemVariant)
+            assertFalse(followUpEffects.any { it is MixEffect.PrepareRenderer })
+            state = next
+        }
+        val armed = MixMachine.reduce(
+            state, MixEvent.RendererPrepared(plan.planId, generation, usedNoStemVariant = true), config,
+        ).first
+        assertTrue(assertIs<MixState.Armed>(armed).usingNoStemVariant)
+    }
+
+    @Test
+    fun seekFromFailedStartsFreshPreparationAndPreservesPause() {
+        for (paused in listOf(false, true)) {
+            val admitted = admitPair()
+            val previous = if (paused) MixMachine.reduce(admitted, MixEvent.UserPause, config).first else admitted
+            val failed = MixMachine.reduce(
+                previous,
+                MixEvent.PrepAbandoned(admitted.generation, RefusalReason.WAITING_ON_ANALYSIS, "no analysis"),
+                config,
+            ).first
+            assertIs<MixState.Failed>(failed)
+            val (next, effects) = MixMachine.reduce(failed, MixEvent.UserSeek(35_000L), config)
+            val preparing = assertIs<MixState.Preparing>(next)
+            val generation = failed.generation + 1
+            assertEquals(generation, preparing.generation)
+            assertEquals(35_000L, preparing.lastPositionMs)
+            assertEquals(paused, preparing.userPaused)
+            assertEquals(!paused, preparing.isPlaying)
+            assertEquals(
+                listOf(MixEffect.StartPrepare(pair, generation, failed.djLevel, positionMs = 35_000L)),
+                effects.filterIsInstance<MixEffect.StartPrepare>(),
+            )
+            assertFalse(effects.any { it is MixEffect.CancelPrepare || it is MixEffect.Retire })
+        }
+    }
+
+    @Test
+    fun preparationProjectionNamesTheActiveStage() {
+        val prep = assertIs<MixState.Preparing>(admitPair())
+        val plan = plan().copy(requiredStems = setOf(
+            DeckStemRequirement(DeckTarget.OUT, StemKind.VOCALS),
+            DeckStemRequirement(DeckTarget.IN, StemKind.BASS),
+        ))
+        val analyzed = prep.copy(outAnalysisLevel = AnalysisLevel.FULL, inAnalysisLevel = AnalysisLevel.FULL)
+        val planned = analyzed.copy(plan = plan, stemsRequired = plan.requiredStems.size)
+        val decodingDone = planned.copy(regionsReady = true, stemsCompleted = 1)
+        val stages = listOf(
+            prep to "Analyzing tracks",
+            analyzed to "Planning mix",
+            planned to "Decoding overlap",
+            decodingDone to "Separating stems (1/2)",
+            decodingDone.copy(stemsReady = true, stemsCompleted = 2) to "Building mix",
+        )
+        for ((state, stage) in stages) {
+            val ui = MixMachine.uiStateFor(state)
+            assertEquals("$stage · ${ui.progressPct}%", ui.chipText)
+        }
     }
 
     @Test

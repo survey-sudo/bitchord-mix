@@ -341,13 +341,12 @@ object BuiltInRecipeCatalog {
     val F1 = RecipeCatalogEntry(
         id = "F1",
         displayName = "Riser drop",
-        description = "Multi-layer riser, beat gate, and loop roll launching into the drop",
+        description = "Multi-layer riser and tightening loop roll launching cleanly into the drop",
         level = DjLevel.FESTIVAL,
         family = RecipeFamily.DROP,
         abruptness = AbruptnessClass.PUNCHY,
         fxTags = setOf(
             RecipeFxType.RISER,
-            RecipeFxType.GATE,
             RecipeFxType.ECHO,
             RecipeFxType.ROLL,
             RecipeFxType.LOOP_ROLL,
@@ -363,7 +362,7 @@ object BuiltInRecipeCatalog {
         minPreRollBars = 4,
         maxPreRollBars = 64,
         isCut = true,
-        minOverlapBars = 4,
+        minOverlapBars = 8,
         genreAffinity = mapOf("DANCE" to 0.34, "POP" to 0.12, "UNKNOWN" to 0.16),
     )
 
@@ -522,7 +521,7 @@ object BuiltInRecipeCatalog {
         defaultOverlapBars = 16,
         minPreRollBars = 4,
         maxPreRollBars = 64,
-        minOverlapBars = 4,
+        minOverlapBars = 8,
         genreAffinity = mapOf("DANCE" to 0.36),
     )
 

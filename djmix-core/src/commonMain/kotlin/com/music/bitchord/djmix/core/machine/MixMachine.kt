@@ -178,6 +178,10 @@ object MixMachine {
 
     private fun onQueueEdited(state: MixState, event: MixEvent.QueueEdited, config: MixMachineConfig): Pair<MixState, List<MixEffect>> {
         if (state is MixState.Running || state is MixState.HandingOver) return state to emptyList()
+        if (state is MixState.Failed && event.nextTrackId == null) {
+            val idle = toIdle(state, bumpGeneration = false)
+            return idle to listOf(MixEffect.ShowUi(uiStateFor(idle, config)))
+        }
         val pair = state.pair ?: return state to emptyList()
         if (state.stateKind !in ACTIVE_PREP_OR_ARMED || event.nextTrackId == pair.inTrackId) return state to emptyList()
         if (event.nextTrackId == null) return cancelToIdle(state, RefusalReason.QUEUE_CHANGED, "Queue cleared", config)
@@ -215,6 +219,7 @@ object MixMachine {
         if (event.generation != state.generation || event.plan.generation != state.generation) return state to emptyList()
         val p = asPrep(state) ?: return state to emptyList()
         if (event.plan.outTrackId != p.pair.outTrackId || event.plan.inTrackId != p.pair.inTrackId) return state to emptyList()
+        if (event.plan.planId == p.plan?.planId) return state to emptyList()
         val useNoStem = (p.preferNoStemVariant || shouldDegradeStems(state)) && event.plan.hasNoStemVariant
         val updated = p.copy(
             plan = event.plan,
@@ -224,23 +229,23 @@ object MixMachine {
             // A new plan opens a fresh renderer budget; the previous request's stamp is stale.
             rendererSinceMs = null,
         )
-        return finalizePrepUpdate(updated, TelemetryEventType.MIX_PLAN_FROZEN, config)
+        return finalizePrepUpdate(p, updated, TelemetryEventType.MIX_PLAN_FROZEN, config)
     }
 
     private fun onRegionsReady(state: MixState, event: MixEvent.RegionsReady, config: MixMachineConfig): Pair<MixState, List<MixEffect>> {
         val p = matchingPrepPlan(state, event.planId, event.generation) ?: return state to emptyList()
-        return finalizePrepUpdate(p.copy(regionsReady = true), null, config)
+        return finalizePrepUpdate(p, p.copy(regionsReady = true), null, config)
     }
 
     private fun onStemsReady(state: MixState, event: MixEvent.StemsReady, config: MixMachineConfig): Pair<MixState, List<MixEffect>> {
         val p = matchingPrepPlan(state, event.planId, event.generation) ?: return state to emptyList()
-        val done = event.stemsCompleted >= event.stemsRequired
+        val done = p.stemsReady || event.stemsCompleted >= event.stemsRequired
         val updated = p.copy(
-            stemsCompleted = event.stemsCompleted.coerceAtLeast(0),
+            stemsCompleted = maxOf(p.stemsCompleted, event.stemsCompleted),
             stemsRequired = if (p.usingNoStemVariant) 0 else event.stemsRequired.coerceAtLeast(0),
             stemsReady = done,
         )
-        return finalizePrepUpdate(updated, null, config)
+        return finalizePrepUpdate(p, updated, null, config)
     }
 
     private fun onRendererPrepared(state: MixState, event: MixEvent.RendererPrepared, config: MixMachineConfig): Pair<MixState, List<MixEffect>> {
@@ -295,6 +300,15 @@ object MixMachine {
             if (event.toMs >= state.newExitMs - commitLead || event.toMs < state.fromExitMs - commitLead) {
                 startPrep(state, state.pair, state.djLevel, event.toMs, state.isPlaying, state.excludedRecipeIds, cancelExisting = true, retireIncoming = state.rendererPrepared, TelemetryEventType.MIX_PREP_STARTED, config)
             } else emitUiIfChanged(state, state.copy(lastPositionMs = event.toMs), config)
+        }
+        is MixState.Failed -> {
+            val pair = state.pair
+            if (pair == null) state to emptyList()
+            else startPrep(
+                state, pair, state.djLevel, event.toMs, isPlaying = !state.userPaused,
+                emptySet(), cancelExisting = false, retireIncoming = false,
+                TelemetryEventType.MIX_PREP_STARTED, config,
+            )
         }
         else -> state to emptyList()
     }
@@ -444,7 +458,19 @@ object MixMachine {
         return p
     }
 
-    private fun finalizePrepUpdate(p: PrepFields, telemetryType: TelemetryEventType?, config: MixMachineConfig): Pair<MixState, List<MixEffect>> {
+    private fun isRendererEligible(p: PrepFields): Boolean {
+        val plan = p.plan ?: return false
+        return p.regionsReady && !p.rendererPrepared &&
+            (p.stemsReady || p.usingNoStemVariant || plan.requiredStems.isEmpty() ||
+                (p.preferNoStemVariant && plan.hasNoStemVariant))
+    }
+
+    private fun finalizePrepUpdate(
+        previous: PrepFields,
+        p: PrepFields,
+        telemetryType: TelemetryEventType?,
+        config: MixMachineConfig,
+    ): Pair<MixState, List<MixEffect>> {
         val preState = p.toState()
         val prefix = if (telemetryType != null) listOf(emitTelemetry(preState, telemetryType)) else emptyList()
         val plan = p.plan
@@ -452,8 +478,10 @@ object MixMachine {
             val (promoted, promoFx) = promoteIfPrepared(p, config)
             return promoted to (prefix + promoFx)
         }
-        if (plan != null && p.regionsReady && !p.rendererPrepared &&
-            (p.stemsReady || p.usingNoStemVariant || plan.requiredStems.isEmpty() || (p.preferNoStemVariant && plan.hasNoStemVariant))
+        // Each plan requests its renderer on entry to eligibility. A no-stem
+        // build requested at commit or during degradation already made it eligible.
+        if (plan != null && isRendererEligible(p) &&
+            (previous.plan?.planId != plan.planId || !isRendererEligible(previous))
         ) {
             val useNoStem = p.usingNoStemVariant || (p.preferNoStemVariant && plan.hasNoStemVariant)
             val next = p.copy(usingNoStemVariant = useNoStem, stemsRequired = if (useNoStem) 0 else p.stemsRequired).toState()
@@ -505,7 +533,7 @@ object MixMachine {
         // Stage-entry stamps are recorded once per generation and never refreshed by later ticks.
         val prepSince = p.prepSinceMs ?: elapsed
         val planlessSince = p.planlessSinceMs ?: elapsed?.takeIf { p.plan == null }
-        val rendererSince = p.rendererSinceMs ?: elapsed?.takeIf { p.plan != null && p.regionsReady && !p.rendererPrepared }
+        val rendererSince = p.rendererSinceMs ?: elapsed?.takeIf { isRendererEligible(p) }
         val updated = p.copy(
             lastPositionMs = event.positionMs,
             isPlaying = event.isPlaying,
@@ -528,7 +556,7 @@ object MixMachine {
                         FailureKind.ANALYSIS_ERROR,
                     )
                 }
-            } else if (updated.regionsReady && !updated.rendererPrepared) {
+            } else if (isRendererEligible(updated)) {
                 // Renderer-eligible: the elapsed budget is hard, and remaining lead may only SHORTEN it.
                 val since = rendererSince ?: prepSince
                 if (since != null) {
@@ -614,7 +642,7 @@ object MixMachine {
         val pos = p.lastPositionMs
         val commitLead = config.commitLeadMs(plan.barDurationMs)
         // 1) Regions decoded, stems lagging, no-stem variant available before exit: build no-stem in place.
-        if (p.regionsReady && !p.stemsReady && plan.hasNoStemVariant && !p.rendererPrepared &&
+        if (p.regionsReady && (p.usingNoStemVariant || !p.stemsReady) && plan.hasNoStemVariant && !p.rendererPrepared &&
             pos < plan.frozenExitMs - config.countdownToleranceMs
         ) {
             if (p.usingNoStemVariant) return p.toState() to emptyList()
@@ -650,15 +678,16 @@ object MixMachine {
         val lastDownbeat = plan.lastPhraseDownbeatMs
         if (lastDownbeat != null && lastDownbeat > pos) {
             val lrPlan = plan.copy(isLastResort = true)
+            val reuseNoStemBuild = p.regionsReady && p.usingNoStemVariant
             val lr = MixState.LastResort(
-                p.pair, p.generation, p.djLevel, lrPlan, lastDownbeat, false, pos, p.isPlaying,
+                p.pair, p.generation, p.djLevel, lrPlan, lastDownbeat, reuseNoStemBuild && p.rendererPrepared, pos, p.isPlaying,
                 p.btLatencyMs, p.thermalLevel, p.backgrounded, p.userPaused, p.focusPaused,
             )
-            return lr to listOf(
-                MixEffect.PrepareRenderer(lrPlan.planId, p.generation, useNoStemVariant = true),
-                emitTelemetry(lr, TelemetryEventType.MIX_LAST_RESORT, timestampMs = pos, path = ExecutionPath.LAST_RESORT_MUSICAL_EXIT, reason = RefusalReason.COMMIT_DEADLINE_MISSED),
-                MixEffect.ShowUi(uiStateFor(lr, config)),
-            )
+            return lr to buildList {
+                if (!reuseNoStemBuild) add(MixEffect.PrepareRenderer(lrPlan.planId, p.generation, useNoStemVariant = true))
+                add(emitTelemetry(lr, TelemetryEventType.MIX_LAST_RESORT, timestampMs = pos, path = ExecutionPath.LAST_RESORT_MUSICAL_EXIT, reason = RefusalReason.COMMIT_DEADLINE_MISSED))
+                add(MixEffect.ShowUi(uiStateFor(lr, config)))
+            }
         }
         // 4) Past audible end or no eligible boundary left.
         val failed = MixState.Failed(
@@ -871,7 +900,7 @@ object MixMachine {
             if (plan != null && degraded.regionsReady && !degraded.stemsReady &&
                 !degraded.rendererPrepared && plan.hasNoStemVariant && !degraded.usingNoStemVariant
             ) {
-                val noStem = degraded.copy(usingNoStemVariant = true, stemsRequired = 0).toState()
+                val noStem = degraded.copy(usingNoStemVariant = true, stemsRequired = 0, rendererSinceMs = null).toState()
                 return noStem to listOf(
                     MixEffect.PrepareRenderer(plan.planId, p.generation, useNoStemVariant = true),
                     emitTelemetry(noStem, TelemetryEventType.MIX_THERMAL_DEGRADED, detail = detail),

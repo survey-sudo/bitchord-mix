@@ -57,12 +57,15 @@ class PlaybackPlanConcretizerDropAndLoopTest {
                     sec(0, 16, SectionType.INTRO, 0.5f),
                     sec(16, 32, SectionType.CHORUS, 0.8f),
                     sec(32, 40, SectionType.DROP, 0.9f),
-                    sec(40, totalBars, SectionType.OUTRO, 0.5f),
-                ),
+                    sec(40, if (id == "out") 72 else totalBars, SectionType.OUTRO, 0.5f),
+                ) + if (id == "out") listOf(
+                    sec(72, 80, SectionType.DROP, 0.9f),
+                    sec(80, totalBars, SectionType.OUTRO, 0.5f),
+                ) else emptyList(),
                 phrases = (0L until durationMs step barMs * 8L).mapIndexed { i, t -> PhraseBoundaryV3(t, i * 8) },
                 drops = emptyList(),
             ),
-            silentIntroEndMs = 0L, audibleEndMs = durationMs,
+            silentIntroEndMs = 0L, audibleEndMs = if (id == "out") 196_000L else durationMs,
         )
     }
 

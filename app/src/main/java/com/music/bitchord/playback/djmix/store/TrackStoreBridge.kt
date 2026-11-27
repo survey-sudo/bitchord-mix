@@ -20,14 +20,17 @@ package com.music.bitchord.playback.djmix.store
 import android.content.Context
 import android.util.Log
 import com.music.bitchord.BitChordApplication
+import com.music.bitchord.playback.smart.AnalysisSourceHashRole
 import com.music.bitchord.playback.smart.AutomixModels
 import com.music.bitchord.playback.smart.PhraseMaps
 import com.music.bitchord.playback.smart.TrackAnalysis
 import com.music.bitchord.playback.smart.TrackAnalysisProvenance
 import com.music.bitchord.playback.smart.structure.AutomixV2Structure
+import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
-import java.security.MessageDigest
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /**
  * Bridge between smart analysis runtime memory state and the persisted
@@ -49,6 +52,8 @@ class TrackStoreBridge(
     private val storeProvider: () -> DjmixAnalysisStore? = {
         (context.applicationContext as? BitChordApplication)?.djmixServicesOrNull()?.store
     },
+    private val isRemoteTrack: (String) -> Boolean = { false },
+    private val expectedDurationSec: (String) -> Double? = { null },
 ) {
 
     // ---- AE3 djmix.db store wiring (Wave 3C-1) ------------------------------
@@ -125,39 +130,47 @@ class TrackStoreBridge(
                 val stale = DjmixAnalysisStore.staleReason(row.schema, declared, current)
                 return if (stale == null) result else AnalysisLookupResult.Stale(reason = stale)
             }
-            val exact = expectedHash?.let {
-                read(it)
+            val exact = expectedHash?.let { read(it) } as? AnalysisLookupResult.Fresh
+            if (exact != null && exact.analysis.contentHash == expectedHash && exact.analysis.isUsable) {
+                return@runCatching exact.analysis to false
             }
-            val result = exact?.takeIf { it is AnalysisLookupResult.Fresh }
-                ?: read(null)
-            result to expectedHash
+            val row = (read(null) as? AnalysisLookupResult.Fresh)?.analysis ?: return@runCatching null
+            if (isRemoteTrack(trackId)) {
+                val durationSec = expectedDurationSec(trackId)?.takeIf { it.isFinite() && it > 0.0 }
+                if (durationSec != null && abs(row.durationMs / 1000.0 - durationSec) > REMOTE_DURATION_TOLERANCE_SEC) {
+                    return@runCatching null
+                }
+                row to true
+            } else {
+                if (!isContentHashCompatible(row.contentHash, expectedHash)) return@runCatching null
+                row to (expectedHash == null || row.contentHash.isBlank())
+            }
         }.onFailure { Log.w(TAG, "djmix store lookup failed for $trackId", it) }.getOrNull()
             ?: return false
-        val fresh = (lookup.first as? AnalysisLookupResult.Fresh)?.analysis ?: return false
-        if (!isContentHashCompatible(fresh.contentHash, expectedHash)) return false
+        val (fresh, legacyCompatible) = lookup
         if (!fresh.isUsable) return false
-        // Keep the source row's blank hash blank. Today's compatible fingerprint
-        // cannot establish the source of a historical, unkeyed analysis.
         val projected = TrackAnalysisV3Mapper.fromV3(fresh)
         val provenance = projected.provenance ?: TrackAnalysisProvenance.UNKNOWN
-        val legacyCompatible = expectedHash == null || fresh.contentHash.isBlank()
         val restored = projected.copy(provenance = provenance.copy(
             status = if (legacyCompatible) "legacy_compatible_unverified" else provenance.status,
             hashCompatibility = if (legacyCompatible) "legacy_compatible_unverified" else "matching_declared_hash_unverified",
         ))
         if (!restored.isUsable) return false
-        // A stored FULL supersedes a provisional HEAD in memory; anything
-        // else only lands when nothing is known yet (putIfAbsent).
-        val supersedesProvisional = fresh.analysisLevel.name == "FULL" &&
-            trackId in provisional && results[trackId]?.quality != TrackAnalysis.QUALITY_FULL
-        if (supersedesProvisional) {
-            results[trackId] = restored
-            provisional.remove(trackId)
-            TrackAnalysisV3Mapper.toPhraseMap(fresh)?.let { PhraseMaps.put(trackId, it) }
-            restoreAttempted.add(trackId)
-            Log.d(TAG, "Restored djmix FULL analysis for $trackId: bpm=${restored.bpm} conf=${restored.beatConfidence} level=${fresh.analysisLevel}")
-            onAnalysisUpdated(trackId)
-        } else if (results.putIfAbsent(trackId, restored) == null) {
+        // A stored FULL supersedes a provisional HEAD in memory. Publish
+        // a restored head as provisional before it becomes visible in results.
+        val isFull = fresh.analysisLevel.name == "FULL"
+        val landed = results.compute(trackId) { _, existing ->
+            when {
+                existing == null -> {
+                    if (!isFull) provisional.add(trackId)
+                    restored
+                }
+                isFull && trackId in provisional && existing.quality != TrackAnalysis.QUALITY_FULL -> restored
+                else -> existing
+            }
+        }
+        if (landed === restored) {
+            if (isFull) provisional.remove(trackId)
             TrackAnalysisV3Mapper.toPhraseMap(fresh)?.let { PhraseMaps.put(trackId, it) }
             restoreAttempted.add(trackId)
             Log.d(TAG, "Restored djmix analysis for $trackId: bpm=${restored.bpm} conf=${restored.beatConfidence} level=${fresh.analysisLevel}")
@@ -177,19 +190,26 @@ class TrackStoreBridge(
             results[trackId]?.quality == TrackAnalysis.QUALITY_FULL
         ) return
         val activeStore = djmixStore ?: return
-        val provenance = analysis.provenance ?: return
-        val contentHash = provenance.sourceHash?.takeIf { it.isNotBlank() }
-            ?: return // Never replace a previously keyed row with an empty hash.
+        val provenance = analysis.provenance ?: TrackAnalysisProvenance.UNKNOWN
         runCatching {
+            val sourceHash = provenance.sourceHash?.takeIf { it.isNotBlank() }
+            val contentHash = sourceHash ?: if (analysis.quality == TrackAnalysis.QUALITY_FULL && isRemoteTrack(trackId)) {
+                contentHashFromFingerprint(trackId, "remote_full:${analysis.duration.roundToInt()}")
+            } else null
+            if (contentHash == null) return@runCatching
+            // The synthetic hash is a store key. Keep its source provenance unverified.
+            val storedAnalysis = if (sourceHash == null) {
+                analysis.copy(provenance = provenance.copy(sourceHash = null, sourceHashRole = AnalysisSourceHashRole.UNKNOWN))
+            } else analysis
             val map = PhraseMaps.get(trackId)
             val v3 = TrackAnalysisV3Mapper.toV3(
                 trackId = trackId,
                 contentHash = contentHash,
-                analysis = analysis,
+                analysis = storedAnalysis,
                 phraseMap = map,
                 songMap = map,
                 modelVersions = provenance.declaredModelVersions.orEmpty(),
-            )
+            ).copy(contentHash = contentHash)
             if (v3.analysisLevel.name == "NONE") return@runCatching
             activeStore.putAnalysis(v3, System.currentTimeMillis())
         }.onFailure { Log.w(TAG, "djmix store persist failed for $trackId", it) }
@@ -197,6 +217,7 @@ class TrackStoreBridge(
 
     companion object {
         private const val TAG = "BitChordTrackStoreBridge"
+        private const val REMOTE_DURATION_TOLERANCE_SEC = 5.0
 
         /** Stable SHA-256 key for a source/rendition metadata fingerprint. */
         fun contentHashFromFingerprint(trackId: String, fingerprint: String?): String? {

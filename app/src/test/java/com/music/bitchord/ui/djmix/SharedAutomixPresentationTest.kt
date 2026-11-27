@@ -59,6 +59,17 @@ class SharedAutomixPresentationTest {
     }
 
     @Test
+    fun preparationKeepsStageHeadlinesAndHidesOtherHeadlines() {
+        for (stage in listOf("Analyzing tracks", "Planning mix", "Decoding overlap", "Separating stems (1/2)", "Building mix")) {
+            val label = "$stage · 66%"
+            val preparing = status("preparing", "  $label  ").copy(progress = 0.66f)
+            assertEquals(label, automixChipLabel(preparing, null))
+        }
+        val diagnostic = status("preparing", "Renderer initialization refused").copy(progress = 0.42f)
+        assertEquals("Preparing mix · 42%", automixChipLabel(diagnostic, null))
+    }
+
+    @Test
     fun cancelledAndBuildingStatesDoNotPretendTheRendererIsReady() {
         assertEquals("Analysis ✗ · Plan ✗ · Stems — · Renderer ✗", inspectorReadinessText(inspector(MixInspectorPhase.CANCELLED)))
         assertEquals(
