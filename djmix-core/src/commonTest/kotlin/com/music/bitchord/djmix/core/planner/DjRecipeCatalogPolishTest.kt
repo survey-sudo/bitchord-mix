@@ -195,8 +195,246 @@ class DjRecipeCatalogPolishTest {
         val plan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(result).value
         val selected = requireNotNull(BuiltInRecipeCatalog.byId(plan.recipeId))
         assertTrue(plan.frozenExitMs >= 130_000L, "exit ${plan.frozenExitMs}")
-        assertTrue(selected.abruptness == AbruptnessClass.SMOOTH || selected.id in setOf("C2", "C6", "F5", "F6"), plan.recipeId)
+        assertTrue(selected.abruptness == AbruptnessClass.SMOOTH || selected.id in setOf("C2", "C6", "F6"), plan.recipeId)
         assertFalse(selected.isCut || selected.isDropRecipe, plan.recipeId)
+    }
+
+    @Test
+    fun beatMatchedFestivalPairDoesNotPickF5Tunnel() {
+        val request = festivalDanceRequest(124.0)
+        val catalog = listOf(BuiltInRecipeCatalog.S1, BuiltInRecipeCatalog.F5)
+        val plan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.plan(request, catalog)).value
+        assertEquals("S1", plan.recipeId)
+        assertTrue(plan.topScores.any { it.recipeId == "F5" })
+    }
+
+    @Test
+    fun tempoGapFestivalPairCanSelectF5Tunnel() {
+        val request = festivalDanceRequest(100.0)
+        val catalog = listOf(BuiltInRecipeCatalog.S1, BuiltInRecipeCatalog.F5)
+        val plan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.plan(request, catalog)).value
+        assertEquals("F5", plan.recipeId)
+    }
+
+    private fun festivalDanceRequest(outBpm: Double) = PlannerRequest(
+        1L, dropSectionTrack("in", outBpm).copy(trackId = "dance-out"), dropSectionTrack("in", 124.0),
+        djLevel = DjLevel.FESTIVAL, positionMs = 0L, outGenus = "DANCE", inGenus = "DANCE",
+        preferNoStemVariant = true,
+    )
+
+    @Test
+    fun lateOutgoingBuildRidesIntoIncomingDropOnContinuousBridge() {
+        val base = dropSectionTrack("out", 124.0)
+        val barMs = TrackSignalOps.barDurationMs(base)
+        fun section(startBar: Int, endBar: Int, type: SectionType, energy: Float) = StructureSectionV3(
+            startBar * barMs, endBar * barMs, startBar, endBar, type, energy = energy,
+        )
+        val endBar = (base.durationMs / barMs).toInt()
+        val out = base.copy(structure = base.structure.copy(sections = listOf(
+            section(0, 64, SectionType.VERSE, 0.75f),
+            section(64, 72, SectionType.BUILD, 0.85f),
+            section(72, 80, SectionType.DROP, 0.90f),
+            section(80, endBar, SectionType.OUTRO, 0.85f),
+        )))
+        val inn = dropSectionTrack("in", 124.0).copy(structure = SongStructureV3(sections = listOf(
+            section(0, 16, SectionType.INTRO, 0.80f),
+            section(16, 24, SectionType.DROP, 0.90f),
+            section(24, endBar, SectionType.OUTRO, 0.85f),
+        )))
+        val request = PlannerRequest(
+            1L, out, inn, djLevel = DjLevel.FESTIVAL, positionMs = 0L, preferNoStemVariant = true,
+        )
+        for (recipe in listOf(BuiltInRecipeCatalog.F1, BuiltInRecipeCatalog.F8)) {
+            val plan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.plan(request, listOf(recipe)), recipe.id).value
+            assertEquals(TransitionGeometry.BRIDGE, plan.geometry, recipe.id)
+            assertEquals(64L * barMs, plan.frozenExitMs, recipe.id)
+            assertEquals(72L * barMs, plan.swapDownbeatMs, recipe.id)
+            assertEquals(8L * barMs, plan.frozenEntryMs, recipe.id)
+            assertTrue(plan.placementReasons.any { CandidateGenerator.BUILD_RIDE_EXIT_TAG in it }, recipe.id)
+            val expectedKnotBars = if (recipe.isCut) listOf(0L, 8L) else listOf(0L, 8L, 16L)
+            assertEquals(expectedKnotBars.map { it * barMs }, plan.tempoKnots.map { it.mixTimeMs }, recipe.id)
+
+            val ride = CandidateGenerator.generateForRecipe(request, recipe, barMs, barMs, 0.0).single {
+                it.isBuildToDropRide && it.exitMs == plan.frozenExitMs && it.entryMs == plan.frozenEntryMs
+            }
+            assertEquals(16L * barMs, ride.entryDropMs, recipe.id)
+            val misaligned = ride.copy(entryDropMs = 18L * barMs)
+            val refusal = assertIs<PlacementVerdict.Rejected>(
+                PlacementEvaluator.evaluate(request, misaligned, recipe, tempoDeltaPct = 0.0, harmonyScore = 1.0),
+            )
+            assertEquals(RefusalReason.NO_INCOMING_DROP, refusal.reason)
+        }
+    }
+
+    @Test
+    fun routineBlendWaitsForLateBodyWhileBuildToDropUnlocksEarlierClimax() {
+        val base = dropSectionTrack("out", 120.0)
+        // The file is 240s long and its audible tail ends at 210s.
+        val out = base.copy(audibleEndMs = 210_000L, structure = SongStructureV3(sections = listOf(
+            StructureSectionV3(0L, 132_000L, type = SectionType.VERSE, energy = 0.80f),
+            StructureSectionV3(132_000L, 136_000L, type = SectionType.BUILD, energy = 0.85f),
+            StructureSectionV3(136_000L, 152_000L, type = SectionType.DROP, energy = 0.90f),
+            StructureSectionV3(152_000L, 180_000L, type = SectionType.VERSE, energy = 0.80f),
+            StructureSectionV3(180_000L, 194_000L, type = SectionType.CHORUS, energy = 0.85f),
+            StructureSectionV3(194_000L, 210_000L, type = SectionType.OUTRO, energy = 0.80f),
+        )))
+        val inn = dropSectionTrack("in", 120.0)
+        val request = PlannerRequest(
+            1L, out, inn, djLevel = DjLevel.CLUB, positionMs = 0L, preferNoStemVariant = true,
+        )
+        val barMs = TrackSignalOps.barDurationMs(out)
+        val phraseMs = TrackSignalOps.phraseBars(out) * barMs
+        val routineFloor = PlacementEvaluator.routineExitFloorMs(out, barMs, phraseMs)
+        val highlightFloor = PlacementEvaluator.minMusicalExitMs(out, barMs, phraseMs)
+        val s1 = BuiltInRecipeCatalog.S1
+        assertTrue(CandidateGenerator.generateForRecipe(request, s1, barMs, barMs, 0.0).all { it.exitMs >= routineFloor })
+        val routine = assertIs<MixOutcome.Ok<TransitionPlanV1>>(
+            PairPlanner.plan(request, listOf(s1)),
+        ).value
+        assertTrue(routine.frozenExitMs >= routineFloor)
+        val highlight = assertIs<MixOutcome.Ok<TransitionPlanV1>>(
+            PairPlanner.plan(request, listOf(BuiltInRecipeCatalog.C7)),
+        ).value
+        assertTrue(highlight.frozenExitMs < highlightFloor)
+        assertEquals(136_000L, highlight.swapDownbeatMs)
+        assertTrue(highlight.swapDownbeatMs in highlightFloor until routineFloor)
+        assertTrue(highlight.placementReasons.any { CandidateGenerator.BUILD_RIDE_EXIT_TAG in it })
+    }
+
+    @Test
+    fun upbeatToUpbeatSkipsLongAmbientIntroToGroove() {
+        val base = dropSectionTrack("in", 120.0)
+        val barMs = TrackSignalOps.barDurationMs(base)
+        val out = base.copy(trackId = "upbeat", energyCurve = listOf(0.85f))
+        val inn = base.copy(trackId = "ambient-intro", structure = SongStructureV3(sections = listOf(
+            StructureSectionV3(0L, 24L * barMs, type = SectionType.INTRO, energy = 0.20f),
+            StructureSectionV3(24L * barMs, base.durationMs, type = SectionType.CHORUS, energy = 0.85f),
+        )))
+        val plan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.plan(
+            PlannerRequest(1L, out, inn, djLevel = DjLevel.CLUB, positionMs = 0L, preferNoStemVariant = true),
+            listOf(BuiltInRecipeCatalog.S1),
+        )).value
+        assertEquals(16L * barMs, plan.frozenEntryMs)
+        assertTrue(plan.placementReasons.any { CandidateGenerator.ENTRY_GROOVE_TAG in it })
+    }
+
+    @Test
+    fun buildupToBuildupMatchesIncomingHeadBuildup() {
+        val base = dropSectionTrack("out", 120.0)
+        val barMs = TrackSignalOps.barDurationMs(base)
+        fun section(startBar: Int, endBar: Int, type: SectionType, energy: Float) = StructureSectionV3(
+            startBar * barMs, endBar * barMs, startBar, endBar, type, energy = energy,
+        )
+        val out = base.copy(structure = base.structure.copy(sections = listOf(
+            section(0, 64, SectionType.VERSE, 0.75f),
+            section(64, 72, SectionType.PRE_CHORUS, 0.75f),
+            section(72, 80, SectionType.VERSE, 0.75f),
+            section(80, 88, SectionType.CHORUS, 0.75f),
+            section(88, 98, SectionType.OUTRO, 0.75f),
+        )))
+        val inn = dropSectionTrack("in", 120.0).copy(structure = SongStructureV3(sections = listOf(
+            section(0, 16, SectionType.INTRO, 0.20f),
+            section(16, 24, SectionType.BUILD, 0.75f),
+            section(24, 120, SectionType.CHORUS, 0.90f),
+        )))
+        val request = PlannerRequest(1L, out, inn, djLevel = DjLevel.FESTIVAL, positionMs = 0L, preferNoStemVariant = true)
+        val recipe = BuiltInRecipeCatalog.F6
+        val plan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.plan(request, listOf(recipe))).value
+        assertEquals(16L * barMs, plan.frozenEntryMs)
+        assertTrue(plan.placementReasons.any { CandidateGenerator.ENTRY_BUILDUP_TAG in it })
+
+        val candidates = CandidateGenerator.generateForRecipe(request, recipe, barMs, barMs, 0.0)
+        val preChorusHandoff = candidates.first {
+            it.exitMs == 64L * barMs && it.overlapBars == 8 && it.entryMs == 16L * barMs && it.isClimaxHandoff
+        }
+        val routineFloor = PlacementEvaluator.routineExitFloorMs(out, barMs, TrackSignalOps.phraseBars(out) * barMs)
+        assertTrue(preChorusHandoff.exitMs < routineFloor)
+        assertIs<PlacementVerdict.Accepted>(PlacementEvaluator.evaluate(request, preChorusHandoff, recipe, 0.0, 1.0))
+        assertTrue(candidates.filter { it.entryMs == 0L }.all { !it.isClimaxHandoff && it.exitMs >= routineFloor })
+    }
+
+    @Test
+    fun repeatableHookPhraseUnlocksLoopExtend() {
+        val base = dropSectionTrack("out", 120.0)
+        val out = base.copy(
+            vocalPresence50fps = base.vocalPresence50fps.map { 0.44f },
+            structure = SongStructureV3(sections = listOf(
+                StructureSectionV3(0L, 32_000L, type = SectionType.VERSE, energy = 0.55f),
+                StructureSectionV3(32_000L, 48_000L, type = SectionType.HOOK, energy = 0.78f),
+                StructureSectionV3(48_000L, 144_000L, type = SectionType.VERSE, energy = 0.55f),
+                StructureSectionV3(144_000L, 196_000L, type = SectionType.HOOK, energy = 0.78f),
+            )),
+        )
+        val request = PlannerRequest(
+            1L, out, dropSectionTrack("in", 120.0), djLevel = DjLevel.CLUB, positionMs = 0L, preferNoStemVariant = true,
+        )
+        val recipe = BuiltInRecipeCatalog.C5
+        val plan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.plan(request, listOf(recipe))).value
+        assertEquals("C5", plan.recipeId)
+        assertEquals(TransitionGeometry.LOOP, plan.geometry)
+        assertTrue(plan.frozenExitMs in 144_000L until 196_000L)
+        val barMs = TrackSignalOps.barDurationMs(out)
+        assertTrue(TrackSignalOps.isRepeatableHookPhrase(out, plan.frozenExitMs, barMs))
+        val unmeasured = out.copy(
+            vocalPresence50fps = emptyList(),
+            structure = out.structure.copy(sections = out.structure.sections.map { it.copy(energy = 0f) }),
+        )
+        assertFalse(TrackSignalOps.isRepeatableHookPhrase(unmeasured, plan.frozenExitMs, barMs))
+
+        val loudOut = out.copy(vocalPresence50fps = out.vocalPresence50fps.map { 0.75f })
+        val loudRequest = request.copy(outTrack = loudOut)
+        val loop = CandidateGenerator.generateForRecipe(loudRequest, recipe, barMs, barMs, 0.0).first {
+            it.exitMs == 144_000L && it.geometry == TransitionGeometry.LOOP
+        }
+        val refusal = assertIs<PlacementVerdict.Rejected>(PlacementEvaluator.evaluate(loudRequest, loop, recipe, 0.0, 1.0))
+        assertEquals(RefusalReason.EXIT_MID_VOCAL, refusal.reason)
+    }
+
+    @Test
+    fun tightVocalSeamBeatsDeadIntroGap() {
+        val base = dropSectionTrack("in", 120.0)
+        val barMs = TrackSignalOps.barDurationMs(base)
+        val exitMs = 80L * barMs
+        val chorusMs = 16L * barMs
+        val out = base.copy(
+            trackId = "vocal-out", energyCurve = listOf(0.75f),
+            vocalPresence50fps = base.vocalPresence50fps.mapIndexed { i, _ ->
+                if (i * TrackSignalOps.VOCAL_FRAME_MS in (exitMs + barMs) until (exitMs + 6L * barMs)) 0.75f else 0f
+            },
+        )
+        val inn = base.copy(
+            energyCurve = List(240) { if (it * 1_000L < chorusMs) 0.30f else 0.78f },
+            vocalPresence50fps = base.vocalPresence50fps.mapIndexed { i, _ ->
+                if (i * TrackSignalOps.VOCAL_FRAME_MS >= chorusMs) 0.78f else 0f
+            },
+            structure = SongStructureV3(sections = listOf(
+                StructureSectionV3(0L, chorusMs, type = SectionType.INTRO, energy = 0.30f),
+                StructureSectionV3(chorusMs, base.durationMs, type = SectionType.CHORUS, energy = 0.78f),
+            )),
+        )
+        val request = PlannerRequest(1L, out, inn, djLevel = DjLevel.FESTIVAL, positionMs = 0L, preferNoStemVariant = true)
+        val recipe = BuiltInRecipeCatalog.F6
+        val candidates = CandidateGenerator.generateForRecipe(request, recipe, barMs, barMs, 0.0).filter {
+            it.exitMs == exitMs && it.overlapBars == 8 && it.geometry == TransitionGeometry.BRIDGE
+        }
+        val spotlight = candidates.single { it.entryMs == 8L * barMs && it.entryReasonTag == CandidateGenerator.ENTRY_SPOTLIGHT_TAG }
+        val intro = candidates.single { it.entryMs == 0L }
+        val tight = assertIs<PlacementVerdict.Accepted>(PlacementEvaluator.evaluate(request, spotlight, recipe, 0.0, 1.0))
+        val gap = assertIs<PlacementVerdict.Accepted>(PlacementEvaluator.evaluate(request, intro, recipe, 0.0, 1.0))
+        assertTrue("tight vocal seam" in tight.reasons)
+        assertEquals(0.36, tight.components.exitScore - gap.components.exitScore, absoluteTolerance = 0.000001)
+        assertTrue(tight.placementScore > gap.placementScore)
+    }
+
+    @Test
+    fun upbeatFestivalPairPrefersExpressiveCraftOverDryFade() {
+        val base = festivalDanceRequest(124.0)
+        val request = base.copy(
+            outTrack = base.outTrack.copy(energyCurve = listOf(0.76f)),
+            inTrack = base.inTrack.copy(energyCurve = listOf(0.78f)),
+        )
+        val plan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.plan(request)).value
+        assertTrue(plan.recipeId in setOf("F1", "F3", "F4", "F6", "F8", "F10", "F11", "C5", "C7", "C8", "C9"), plan.recipeId)
     }
 
     @Test

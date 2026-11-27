@@ -77,8 +77,8 @@ class FrozenRecipeCompilerTest {
         val selected = f.plan(s4, DjLevel.CLUB)
         val elevated = assertIs<MixOutcome.Ok<TransitionScriptV1>>(RecipeInterpreter.compileFrozen(s4, selected, f.geometry,
             f.region(DeckTarget.OUT), f.region(DeckTarget.IN), useNoStemVariant = true)).value
-        assertEquals((0.55 * DjLevel.CLUB.fxDepth).toFloat(), elevated.fxParams.echo?.wet)
-        assertNotEquals((0.55 * DjLevel.SUBTLE.fxDepth).toFloat(), elevated.fxParams.echo?.wet)
+        assertEquals((0.50 * DjLevel.CLUB.fxDepth).toFloat(), elevated.fxParams.echo?.wet)
+        assertNotEquals((0.50 * DjLevel.SUBTLE.fxDepth).toFloat(), elevated.fxParams.echo?.wet)
     }
 
     @Test
@@ -147,9 +147,9 @@ class FrozenRecipeCompilerTest {
         assertEquals(listOf(0.0, 0.001, 8.0) + (1..12).map { 8.0 + 0.5 * it / 12.0 }, incoming.timesSec)
         val expectedIn = listOf(0f, 0.9f, 0.9f) + (1..12).map { 0.9f + 0.1f * sin(it / 12.0 * PI * 0.5).toFloat() }
         expectedIn.zip(incoming.values).forEach { (expected, actual) -> assertEquals(expected, actual, 1e-6f) }
-        for ((deck, values) in listOf(DeckTarget.OUT to listOf(0f, 0f, -24f), DeckTarget.IN to listOf(-12f, -12f, 0f))) {
+        for ((deck, values) in listOf(DeckTarget.OUT to listOf(0f, 0f, -10f), DeckTarget.IN to listOf(-10f, -10f, 0f))) {
             val low = lane(deck, EnvelopeKind.LOW_DB)
-            assertEquals(listOf(0.0, 7.9375, 8.0625), low.timesSec)
+            assertEquals(listOf(0.0, 7.875, 8.125), low.timesSec)
             assertEquals(values, low.values)
         }
     }

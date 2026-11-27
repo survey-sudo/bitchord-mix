@@ -18,6 +18,7 @@ import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
+import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
 /**
@@ -158,6 +159,70 @@ internal object TrackSignalOps {
         return merged.distinctBy { it.timeMs }.sortedBy { it.timeMs }
     }
 
+    fun effectiveBuilds(track: TrackAnalysisV3): List<TimeRangeMs> {
+        val barMs = barDurationMs(track)
+        val sectionBuilds = track.structure.sections
+            .filter { it.type == SectionType.BUILD && it.endMs > it.startMs }
+            .map { TimeRangeMs(it.startMs, it.endMs) }
+        val merged = ArrayList<TimeRangeMs>()
+        for (build in track.structure.builds + sectionBuilds) {
+            if (build.endMs <= build.startMs) continue
+            if (merged.none { abs(it.startMs - build.startMs) <= barMs && abs(it.endMs - build.endMs) <= barMs }) {
+                merged += build
+            }
+        }
+        return merged.sortedBy { it.startMs }
+    }
+
+    fun headBuildup(track: TrackAnalysisV3): TimeRangeMs? {
+        val barMs = barDurationMs(track)
+        val safeEnd = safeInEndMs(track)
+        val headLimitMs = 64L * barMs
+        fun fitsHead(startMs: Long, endMs: Long): Boolean =
+            startMs < headLimitMs && endMs <= safeEnd && endMs - startMs >= 2L * barMs
+
+        effectiveBuilds(track).firstOrNull { fitsHead(it.startMs, it.endMs) }?.let { return it }
+        val sections = track.structure.sections.sortedBy { it.startMs }
+        sections.firstOrNull { it.type == SectionType.PRE_CHORUS && fitsHead(it.startMs, it.endMs) }?.let {
+            return TimeRangeMs(it.startMs, it.endMs)
+        }
+        for ((intro, next) in sections.zipWithNext()) {
+            if (intro.type != SectionType.INTRO || intro.startMs >= 8L * barMs ||
+                intro.endMs > min(headLimitMs, safeEnd) || intro.endMs <= intro.startMs ||
+                next.type !in setOf(SectionType.CHORUS, SectionType.DROP, SectionType.HOOK)
+            ) continue
+            val midpoint = intro.startMs + (intro.endMs - intro.startMs) / 2L
+            val firstHalf = meanEnergyInWindow(track, intro.startMs, midpoint) ?: continue
+            val secondHalf = meanEnergyInWindow(track, midpoint, intro.endMs) ?: continue
+            if (secondHalf >= firstHalf + 0.12) return TimeRangeMs(intro.startMs, intro.endMs)
+        }
+        return null
+    }
+
+    fun isRepeatableHookPhrase(track: TrackAnalysisV3, exitMs: Long, barMs: Long): Boolean {
+        val section = sectionAt(track, exitMs) ?: return false
+        if (section.type !in setOf(
+                SectionType.CHORUS, SectionType.POST_CHORUS, SectionType.HOOK, SectionType.DROP,
+                SectionType.OUTRO, SectionType.INSTRUMENTAL, SectionType.BREAKDOWN,
+            )
+        ) return false
+        if (section.loopable) return true
+
+        val downs = downbeatList(track, barMs)
+        val exitBar = downs.indices.minByOrNull { abs(downs[it] - exitMs) } ?: return false
+        fun fingerprint(index: Int): Int? {
+            val start = downs[index]
+            if (start >= track.durationMs) return null
+            val energy = meanEnergyInWindow(track, start, start + barMs) ?: return null
+            val energyQ = (energy.coerceIn(0.0, 1.0) * 10.0).roundToInt()
+            val sung = (maxVocalInWindow(track, start, start + barMs) ?: 0f) > 0.35f
+            return energyQ * 2 + if (sung) 1 else 0
+        }
+
+        val exitFingerprint = fingerprint(exitBar) ?: return false
+        return downs.indices.any { abs(it - exitBar) >= 4 && fingerprint(it) == exitFingerprint }
+    }
+
     fun commitLeadMs(barDurationMs: Long): Long = max(COMMIT_LEAD_BARS * barDurationMs, MIN_COMMIT_LEAD_MS)
 
     /** Octave-folded tempo ratio and percentage delta between [outBpm] and [inBpm]. */
@@ -272,12 +337,8 @@ internal object TrackSignalOps {
     fun sectionAt(track: TrackAnalysisV3, timeMs: Long): StructureSectionV3? =
         track.structure.sections.firstOrNull { timeMs >= it.startMs && timeMs < it.endMs }
 
-    fun isInsideBuild(track: TrackAnalysisV3, timeMs: Long): Boolean {
-        if (track.structure.builds.any { timeMs >= it.startMs && timeMs < it.endMs }) return true
-        return track.structure.sections.any {
-            it.type == SectionType.BUILD && timeMs >= it.startMs && timeMs < it.endMs
-        }
-    }
+    fun isInsideBuild(track: TrackAnalysisV3, timeMs: Long): Boolean =
+        effectiveBuilds(track).any { timeMs >= it.startMs && timeMs < it.endMs }
 
     fun isCleanPhraseOrSectionBoundary(track: TrackAnalysisV3, timeMs: Long, barMs: Long): Boolean {
         val tol = (beatDurationMs(track) / 3L).coerceAtLeast(150L)

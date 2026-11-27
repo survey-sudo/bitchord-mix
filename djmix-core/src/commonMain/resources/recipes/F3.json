@@ -293,7 +293,7 @@
       "params": {
         "delayBeats": 0.5,
         "feedback": 0.58,
-        "wet": 0.52,
+        "wet": 0.45,
         "wetHpfHz": 250.0,
         "wetLpfHz": 6000.0,
         "pingPong": 1.0
@@ -312,7 +312,7 @@
             "offsetBeats": -0.5,
             "minAt": "SWAP"
           },
-          "value": 0.85
+          "value": 0.58
         },
         {
           "time": {
@@ -327,10 +327,10 @@
       "deck": "OUT",
       "fx": "FLANGER",
       "params": {
-        "lfoCyclesPerBars": 2.0,
-        "depthSec": 0.003,
-        "feedback": 0.64,
-        "wetPeak": 0.6,
+        "lfoCyclesPerBars": 1.0,
+        "depthSec": 0.0018,
+        "feedback": 0.35,
+        "wetPeak": 0.32,
         "stereoOffsetDeg": 90.0
       },
       "wetCurve": [
@@ -347,7 +347,7 @@
             "offsetBeats": -0.25,
             "minAt": "SWAP"
           },
-          "value": 1.0
+          "value": 0.35
         },
         {
           "time": {
@@ -499,7 +499,7 @@
       "params": {
         "delayBeats": 0.5,
         "feedback": 0.58,
-        "wet": 0.52,
+        "wet": 0.45,
         "wetHpfHz": 250.0,
         "wetLpfHz": 6000.0,
         "pingPong": 1.0
@@ -518,7 +518,7 @@
             "offsetBeats": -0.5,
             "minAt": "SWAP"
           },
-          "value": 0.85
+          "value": 0.58
         },
         {
           "time": {
@@ -533,10 +533,10 @@
       "deck": "OUT",
       "fx": "FLANGER",
       "params": {
-        "lfoCyclesPerBars": 2.0,
-        "depthSec": 0.003,
-        "feedback": 0.64,
-        "wetPeak": 0.6,
+        "lfoCyclesPerBars": 1.0,
+        "depthSec": 0.0018,
+        "feedback": 0.35,
+        "wetPeak": 0.32,
         "stereoOffsetDeg": 90.0
       },
       "wetCurve": [
@@ -553,7 +553,7 @@
             "offsetBeats": -0.25,
             "minAt": "SWAP"
           },
-          "value": 1.0
+          "value": 0.35
         },
         {
           "time": {

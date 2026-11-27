@@ -21,7 +21,7 @@
     "requiredStems": [],
     "minStemCount": 0,
     "minGridConfidence": 0.5,
-    "minOverlapBars": 2.0,
+    "minOverlapBars": 4.0,
     "requiredCapabilities": [
       "STUTTER"
     ],
@@ -133,7 +133,7 @@
         "divisionStepsPerBeat": -4.0,
         "swing": 0.0,
         "isStutter": 1.0,
-        "depthPeak": 1.0,
+        "depthPeak": 0.5,
         "rampBars": 1.0
       },
       "flag": true,
@@ -152,7 +152,7 @@
             "offsetBeats": -1.0,
             "minAt": "ZERO"
           },
-          "value": 1.0
+          "value": 0.5
         },
         {
           "time": {
@@ -160,7 +160,7 @@
             "offsetSec": -0.02,
             "minAt": "ZERO"
           },
-          "value": 1.0
+          "value": 0.5
         },
         {
           "time": {
@@ -177,7 +177,7 @@
       "params": {
         "delayBeats": 0.5,
         "feedback": 0.65,
-        "wet": 0.6,
+        "wet": 0.5,
         "wetHpfHz": 250.0,
         "wetLpfHz": 6000.0,
         "pingPong": 1.0
@@ -197,7 +197,7 @@
             "offsetSec": -0.02,
             "minAt": "ZERO"
           },
-          "value": 0.9
+          "value": 0.65
         },
         {
           "time": {
@@ -342,7 +342,7 @@
         "divisionStepsPerBeat": -4.0,
         "swing": 0.0,
         "isStutter": 1.0,
-        "depthPeak": 1.0,
+        "depthPeak": 0.5,
         "rampBars": 1.0
       },
       "flag": true,
@@ -361,7 +361,7 @@
             "offsetBeats": -1.0,
             "minAt": "ZERO"
           },
-          "value": 1.0
+          "value": 0.5
         },
         {
           "time": {
@@ -369,7 +369,7 @@
             "offsetSec": -0.02,
             "minAt": "ZERO"
           },
-          "value": 1.0
+          "value": 0.5
         },
         {
           "time": {
@@ -386,7 +386,7 @@
       "params": {
         "delayBeats": 0.5,
         "feedback": 0.65,
-        "wet": 0.6,
+        "wet": 0.5,
         "wetHpfHz": 250.0,
         "wetLpfHz": 6000.0,
         "pingPong": 1.0
@@ -406,7 +406,7 @@
             "offsetSec": -0.02,
             "minAt": "ZERO"
           },
-          "value": 0.9
+          "value": 0.65
         },
         {
           "time": {

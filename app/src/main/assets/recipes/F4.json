@@ -213,9 +213,9 @@
       "deck": "OUT",
       "fx": "REVERB",
       "params": {
-        "roomSize": 2.5,
+        "roomSize": 2.2,
         "damping": 0.5,
-        "wet": 0.45
+        "wet": 0.35
       },
       "wetCurve": [
         {
@@ -231,7 +231,7 @@
             "offsetBeats": -0.4,
             "minAt": "SWAP"
           },
-          "value": 0.55
+          "value": 0.35
         },
         {
           "time": {
@@ -248,7 +248,7 @@
       "params": {
         "delayBeats": 0.5,
         "feedback": 0.6,
-        "wet": 0.52,
+        "wet": 0.48,
         "wetHpfHz": 250.0,
         "wetLpfHz": 6000.0,
         "pingPong": 1.0
@@ -267,7 +267,7 @@
             "offsetBeats": -0.3,
             "minAt": "SWAP"
           },
-          "value": 0.85
+          "value": 0.62
         },
         {
           "time": {
@@ -438,9 +438,9 @@
       "deck": "OUT",
       "fx": "REVERB",
       "params": {
-        "roomSize": 2.5,
+        "roomSize": 2.2,
         "damping": 0.5,
-        "wet": 0.45
+        "wet": 0.35
       },
       "wetCurve": [
         {
@@ -456,7 +456,7 @@
             "offsetBeats": -0.4,
             "minAt": "SWAP"
           },
-          "value": 0.55
+          "value": 0.35
         },
         {
           "time": {
@@ -473,7 +473,7 @@
       "params": {
         "delayBeats": 0.5,
         "feedback": 0.6,
-        "wet": 0.52,
+        "wet": 0.48,
         "wetHpfHz": 250.0,
         "wetLpfHz": 6000.0,
         "pingPong": 1.0
@@ -492,7 +492,7 @@
             "offsetBeats": -0.3,
             "minAt": "SWAP"
           },
-          "value": 0.85
+          "value": 0.62
         },
         {
           "time": {

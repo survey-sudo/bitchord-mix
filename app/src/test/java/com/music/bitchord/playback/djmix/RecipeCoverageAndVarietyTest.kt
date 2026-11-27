@@ -35,7 +35,7 @@ class RecipeCoverageAndVarietyTest {
         RecipeFxType.FLANGER, RecipeFxType.PHASER, RecipeFxType.ECHO,
     )
     private val festivalFx = clubFx + setOf(
-        RecipeFxType.RISER, RecipeFxType.BRAKE, RecipeFxType.SPINBACK, RecipeFxType.GATE,
+        RecipeFxType.RISER, RecipeFxType.IMPACT, RecipeFxType.GATE,
     )
 
     // Read immutable originals; another test's installed overrides cannot change
@@ -52,7 +52,8 @@ class RecipeCoverageAndVarietyTest {
 
         val recipes = bundledRecipes()
         assertEquals(27, recipes.size)
-        assertTrue("Every bundled recipe must remain enabled", recipes.all { it.enabled })
+        assertEquals(setOf("F2", "F7", "F9"), recipes.filterNot { it.enabled }.map { it.id }.toSet())
+        assertEquals(setOf("F2", "F7", "F9"), descriptors.filterNot { it.enabled }.map { it.id }.toSet())
         assertTrue("Every recipe needs a no-stem variant", recipes.all { it.noStemSteps.isNotEmpty() })
         assertCoverage(recipes.map(BuiltInRecipeCatalog::fromRecipeV2), "bundled JSON steps")
         assertCoverage(
@@ -136,33 +137,14 @@ class RecipeCoverageAndVarietyTest {
         assertEquals(setOf("F2", "F7", "F9"), abrupt.map { it.id }.toSet())
         for (recipe in abrupt) {
             assertEquals(DjLevel.FESTIVAL, recipe.level)
+            assertTrue("${recipe.id} must be disabled", !recipe.enabled)
             assertTrue("${recipe.id} must declare a jump requirement", recipe.requirements.requiresTempoOrGenreJump)
             val catalog = listOf(BuiltInRecipeCatalog.fromRecipeV2(recipe))
             val base = PlannerRequest(
                 generation = 1L, outTrack = track("out", bpm = 100.0), inTrack = track("in", bpm = 115.0),
                 djLevel = DjLevel.FESTIVAL, positionMs = 0L, transitionsSinceLastAbrupt = 8,
             )
-            for (request in listOf(
-                base.copy(djLevel = DjLevel.CLUB),
-                base.copy(inTrack = track("same-tempo", bpm = 100.0)),
-                base.copy(inTrack = track("nine-percent", bpm = 109.0)),
-                base.copy(transitionsSinceLastAbrupt = 7),
-            )) {
-                val result = PairPlanner.plan(request, catalog)
-                assertTrue(
-                    "${recipe.id} should refuse level=${request.djLevel}, bpm=${request.inTrack.bpm}, " +
-                        "cooldown=${request.transitionsSinceLastAbrupt}; got $result",
-                    result is MixOutcome.Refused,
-                )
-                assertEquals(RefusalReason.ABRUPT_DISALLOWED, (result as MixOutcome.Refused).reason)
-            }
-            assertEquals(recipe.id, requirePlan(PairPlanner.plan(base, catalog)).recipeId)
-            assertEquals(
-                recipe.id,
-                requirePlan(PairPlanner.plan(base.copy(
-                    inTrack = track("genre-jump", bpm = 109.0), outGenus = "HIPHOP", inGenus = "DANCE",
-                ), catalog)).recipeId,
-            )
+            assertTrue("${recipe.id} must be refused", PairPlanner.plan(base, catalog) is MixOutcome.Refused)
         }
     }
 

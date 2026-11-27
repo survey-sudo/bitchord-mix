@@ -136,13 +136,13 @@
             "anchor": "A_PLUS_CAPPED_S",
             "param": 1.0
           },
-          "value": 0.8
+          "value": 0.62
         },
         {
           "time": {
             "anchor": "SWAP"
           },
-          "value": 0.8
+          "value": 0.62
         },
         {
           "time": {
@@ -157,10 +157,10 @@
       "deck": "OUT",
       "fx": "FLANGER",
       "params": {
-        "lfoCyclesPerBars": 2.0,
-        "depthSec": 0.0035,
-        "feedback": 0.64,
-        "wetPeak": 0.6,
+        "lfoCyclesPerBars": 1.0,
+        "depthSec": 0.0018,
+        "feedback": 0.35,
+        "wetPeak": 0.32,
         "stereoOffsetDeg": 90.0
       },
       "wetCurve": [
@@ -177,7 +177,7 @@
             "offsetBeats": -0.5,
             "minAt": "SWAP"
           },
-          "value": 1.0
+          "value": 0.35
         },
         {
           "time": {
@@ -292,13 +292,13 @@
             "anchor": "A_PLUS_CAPPED_S",
             "param": 1.0
           },
-          "value": 0.8
+          "value": 0.62
         },
         {
           "time": {
             "anchor": "SWAP"
           },
-          "value": 0.8
+          "value": 0.62
         },
         {
           "time": {
@@ -313,10 +313,10 @@
       "deck": "OUT",
       "fx": "FLANGER",
       "params": {
-        "lfoCyclesPerBars": 2.0,
-        "depthSec": 0.0035,
-        "feedback": 0.64,
-        "wetPeak": 0.6,
+        "lfoCyclesPerBars": 1.0,
+        "depthSec": 0.0018,
+        "feedback": 0.35,
+        "wetPeak": 0.32,
         "stereoOffsetDeg": 90.0
       },
       "wetCurve": [
@@ -333,7 +333,7 @@
             "offsetBeats": -0.5,
             "minAt": "SWAP"
           },
-          "value": 1.0
+          "value": 0.35
         },
         {
           "time": {

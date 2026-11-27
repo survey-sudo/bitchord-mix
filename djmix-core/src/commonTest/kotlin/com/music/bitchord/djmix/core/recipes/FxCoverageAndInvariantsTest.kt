@@ -14,6 +14,8 @@ import com.music.bitchord.djmix.core.contracts.ThermalLevel
 import com.music.bitchord.djmix.core.contracts.TransitionGeometry
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.contracts.TransitionScriptV1
+import com.music.bitchord.djmix.core.contracts.RecipeStepV2
+import com.music.bitchord.djmix.core.contracts.FxCapability
 import com.music.bitchord.djmix.core.machine.MixEffect
 import com.music.bitchord.djmix.core.machine.MixEvent
 import com.music.bitchord.djmix.core.machine.MixMachine
@@ -96,7 +98,7 @@ class FxCoverageAndInvariantsTest {
             BuiltInRecipeCatalog.F1.fxTags,
         )
         assertEquals(
-            setOf(RecipeFxType.PHASER, RecipeFxType.REVERB, RecipeFxType.GATE, RecipeFxType.SWEEP),
+            setOf(RecipeFxType.PHASER, RecipeFxType.REVERB, RecipeFxType.SWEEP),
             BuiltInRecipeCatalog.F5.fxTags,
             "F5 tags advertise primary FX, not the optional flanger fallback",
         )
@@ -107,6 +109,62 @@ class FxCoverageAndInvariantsTest {
         for (id in listOf("F1", "F5")) {
             val recipe = requireNotNull(RecipeRegistry.builtIn(id))
             assertEquals(BuiltInRecipeCatalog.byId(id)!!.fxTags, RecipeLinter.directFxTags(recipe))
+        }
+    }
+
+    @Test
+    fun allEnabledRecipesRespectDspTasteCeilings() {
+        for (recipe in RecipeRegistry.all().filter { it.enabled }) {
+            for ((dry, steps) in listOf(false to recipe.steps, true to recipe.noStemSteps)) {
+                for (step in steps) {
+                    val label = "${recipe.id} dry=$dry $step"
+                    when (step) {
+                        is RecipeStepV2.LaneCurve -> if (step.kind == EnvelopeKind.FILTER_RES)
+                            assertTrue(step.points.all { it.value <= 1.25f }, label)
+                        is RecipeStepV2.SwapLows -> if (dry && !step.useBassStems) {
+                            assertTrue(step.widthBeats >= 0.5 && step.inLowBeforeDb >= -10f && step.outLowAfterDb >= -10f, label)
+                        }
+                        is RecipeStepV2.ConfigureFx -> {
+                            fun maxParam(key: String, max: Double) = assertTrue((step.params[key] ?: Double.POSITIVE_INFINITY) <= max, "$label $key")
+                            fun flanger() { maxParam("lfoCyclesPerBars", 1.0); maxParam("depthSec", 0.002); maxParam("feedback", 0.40); maxParam("wetPeak", 0.38) }
+                            val peak = when (step.fx) {
+                                RecipeFxType.FLANGER -> { flanger(); 0.40f }
+                                RecipeFxType.PHASER -> {
+                                    assertTrue((step.params["rateBeats"] ?: 0.0) >= 8.0, label)
+                                    maxParam("depth", 0.50); maxParam("feedback", 0.40); maxParam("wetPeak", 0.42); 0.42f
+                                }
+                                RecipeFxType.REVERB -> { maxParam("roomSize", 2.2); maxParam("wet", 0.35); 0.35f }
+                                RecipeFxType.ECHO -> { maxParam("wet", 0.50); 0.65f }
+                                RecipeFxType.RISER -> { maxParam("noiseLevelPeak", 0.35); 0.52f }
+                                RecipeFxType.GATE -> { maxParam("depthPeak", 0.55); 0.55f }
+                                RecipeFxType.PUMP -> 0.65f
+                                else -> 1.0f
+                            }
+                            if (step.fallbackFx == RecipeFxType.FLANGER) flanger()
+                            assertTrue(step.wetCurve.orEmpty().all { it.value <= peak }, label)
+                            assertTrue(step.fallbackWetCurve.orEmpty().all { it.value <= 0.40f }, label)
+                        }
+                        else -> Unit
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun tunnelLegacyPhaserFallbackUsesBoundedFlanger() {
+        val recipe = requireNotNull(RecipeRegistry.builtIn("F5"))
+        for (dry in listOf(false, true)) {
+            val outcome = RecipeInterpreter.interpret(
+                recipe, plan(DjLevel.FESTIVAL, "F5"),
+                AudioRegionRef(DeckTarget.OUT, pair.outTrackId, 0L, 180_000L),
+                AudioRegionRef(DeckTarget.IN, pair.inTrackId, 0L, 180_000L),
+                useNoStemVariant = dry, availableCapabilities = FxCapability.entries.toSet() - FxCapability.PHASER,
+            )
+            assertTrue(outcome is MixOutcome.Ok, "$outcome")
+            val flanger = requireNotNull((outcome as MixOutcome.Ok).value.fxParams.flanger)
+            assertTrue(flanger.enabled && flanger.lfoCyclesPerBars <= 1.0 && flanger.depthSec <= 0.002 &&
+                flanger.feedback <= 0.40f && flanger.wetPeak <= 0.38f)
         }
     }
 

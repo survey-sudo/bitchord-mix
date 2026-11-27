@@ -26,6 +26,7 @@ object PairPlanner {
     private const val VARIETY_RECENT_WINDOW: Int = 3
     private const val FX_HISTORY_WINDOW: Int = 6
     private const val TASTE_WEIGHT_CAP: Double = 0.30
+    private val EXPRESSIVE_FESTIVAL_IDS = setOf("F1", "F3", "F4", "F6", "F8", "F10", "F11", "C5", "C7", "C8", "C9")
 
     private val REFUSAL_PRIORITY: List<RefusalReason> = listOf(
         RefusalReason.HANDOFF_PCM_BEFORE_PROTECTED_EVENT,
@@ -423,11 +424,13 @@ object PairPlanner {
         // Keep S5 simple fade for low confidence, incompatible tempo, or ballads.
         val balladOrIncompatible = !healthyGrid || tempoDeltaPct > request.djLevel.maxStretch * 100.0 ||
             outGenre == "BALLAD"
+        val f5BridgeContext = !healthyGrid || tempoDeltaPct > 6.0 || (tempoDeltaPct > 4.0 && genreChanged)
         val recipeFitBonus = when {
             recipe.id == "S5" && !balladOrIncompatible -> -0.35
             recipe.id == "S5" && balladOrIncompatible -> 0.30
             recipe.id == "S4" && !balladOrIncompatible -> -0.10
-            recipe.id == "F5" && healthyGrid && tempoDeltaPct <= request.djLevel.maxStretch * 100.0 -> 0.08
+            recipe.id == "F5" && !f5BridgeContext -> -0.38
+            recipe.id == "F5" && f5BridgeContext -> 0.18
             else -> 0.14
         }
 
@@ -451,10 +454,34 @@ object PairPlanner {
         val rawTaste = request.tasteWeights[recipe.id] ?: 0.0
         val tasteAdjustment = if (rawTaste.isFinite()) rawTaste.coerceIn(-TASTE_WEIGHT_CAP, TASTE_WEIGHT_CAP) else 0.0
 
-        val dropBoost = if (candidate.isDropAligned && recipe.isDropRecipe) 0.18 else 0.0
+        val dropBoost = when {
+            candidate.isBuildToDropRide && candidate.isDropAligned && recipe.isDropRecipe -> 0.26
+            candidate.isDropAligned && recipe.isDropRecipe -> 0.18
+            else -> 0.0
+        }
+
+        var festivalCraftBonus = 0.0
+        var buildupLandingBonus = 0.0
+        if (request.djLevel == DjLevel.FESTIVAL && healthyGrid && tempoDeltaPct <= 8.0) {
+            val barMs = candidate.barDurationMs
+            val inBarMs = TrackSignalOps.barDurationMs(request.inTrack)
+            val outEnergy = TrackSignalOps.meanEnergyInWindow(request.outTrack, candidate.swapMs - 4L * barMs, candidate.swapMs)
+            val inEnergy = TrackSignalOps.meanEnergyInWindow(request.inTrack, candidate.entryMs, candidate.entryMs + 8L * inBarMs)
+            if ((outEnergy == null || outEnergy >= 0.48) && (inEnergy == null || inEnergy >= 0.48)) {
+                festivalCraftBonus = when {
+                    recipe.requiresBeatMatch && recipe.id in EXPRESSIVE_FESTIVAL_IDS -> 0.16
+                    recipe.id == "S1" || recipe.id == "S5" -> -0.15
+                    else -> 0.0
+                }
+                if (recipe.requiresBeatMatch && candidate.entryReasonTag == CandidateGenerator.ENTRY_BUILDUP_TAG) {
+                    buildupLandingBonus = 0.14
+                }
+            }
+        }
 
         val total = placementScore + levelMatchBonus + musicalityBonus + lowConfFallbackBonus +
-            recipeFitBonus + genreBonus + fxDiversityBoost + dropBoost + tasteAdjustment - repeatPenalty
+            recipeFitBonus + genreBonus + fxDiversityBoost + dropBoost + festivalCraftBonus + buildupLandingBonus +
+            tasteAdjustment - repeatPenalty
 
         val fxSummary = if (recipe.fxTags.isEmpty()) "dry" else recipe.fxTags.joinToString("+") { it.name.lowercase() }
         return EvaluatedRecipeCandidate(
@@ -537,7 +564,8 @@ object PairPlanner {
             outTrack.bpm
         }
         val swapOffsetMs = (cand.swapMs - cand.exitMs).coerceIn(0L, cand.overlapDurationMs)
-        val knots = listOf(
+        val releaseMs = cand.exitMs + cand.overlapDurationMs
+        val knots = listOfNotNull(
             TempoKnot(
                 mixTimeMs = 0L,
                 trackPosMs = cand.exitMs,
@@ -545,19 +573,21 @@ object PairPlanner {
                 exactMixSec = 0.0,
                 exactTrackPosSec = cand.exitMs / 1000.0,
             ),
-            TempoKnot(
-                mixTimeMs = swapOffsetMs,
-                trackPosMs = cand.swapMs,
-                bpm = (outTrack.bpm + targetBpm) * 0.5,
-                exactMixSec = swapOffsetMs / 1000.0,
-                exactTrackPosSec = cand.swapMs / 1000.0,
-            ),
+            if (swapOffsetMs > 0L && swapOffsetMs < cand.overlapDurationMs) {
+                TempoKnot(
+                    mixTimeMs = swapOffsetMs,
+                    trackPosMs = cand.swapMs,
+                    bpm = (outTrack.bpm + targetBpm) * 0.5,
+                    exactMixSec = swapOffsetMs / 1000.0,
+                    exactTrackPosSec = cand.swapMs / 1000.0,
+                )
+            } else null,
             TempoKnot(
                 mixTimeMs = cand.overlapDurationMs,
-                trackPosMs = cand.exitMs + cand.overlapDurationMs,
+                trackPosMs = releaseMs,
                 bpm = targetBpm,
                 exactMixSec = cand.overlapDurationMs / 1000.0,
-                exactTrackPosSec = (cand.exitMs + cand.overlapDurationMs) / 1000.0,
+                exactTrackPosSec = releaseMs / 1000.0,
             ),
         )
         val stems = if (request.preferNoStemVariant) emptySet() else recipe.requiredStems

@@ -221,7 +221,7 @@
       "params": {
         "delayBeats": 0.5,
         "feedback": 0.56,
-        "wet": 0.52,
+        "wet": 0.48,
         "wetHpfHz": 250.0,
         "wetLpfHz": 6000.0,
         "pingPong": 1.0
@@ -240,7 +240,7 @@
             "offsetBeats": -0.25,
             "minAt": "SWAP"
           },
-          "value": 0.75,
+          "value": 0.62,
           "scaleByFxDepth": true
         },
         {
@@ -393,7 +393,7 @@
       "params": {
         "delayBeats": 0.5,
         "feedback": 0.56,
-        "wet": 0.52,
+        "wet": 0.48,
         "wetHpfHz": 250.0,
         "wetLpfHz": 6000.0,
         "pingPong": 1.0
@@ -412,7 +412,7 @@
             "offsetBeats": -0.25,
             "minAt": "SWAP"
           },
-          "value": 0.75,
+          "value": 0.62,
           "scaleByFxDepth": true
         },
         {

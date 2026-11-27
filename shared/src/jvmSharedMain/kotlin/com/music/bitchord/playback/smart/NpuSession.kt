@@ -3,25 +3,39 @@ package com.music.bitchord.playback.smart
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
+import ai.onnxruntime.providers.NNAPIFlags
 import java.io.File
 import java.lang.ref.ReferenceQueue
 import java.lang.ref.WeakReference
 import java.util.Collections
+import java.util.EnumSet
 import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 
 /**
- * CPU session factory using the official ONNX Runtime Java interfaces:
+ * Session factory using the official ONNX Runtime Java interfaces:
  * https://onnxruntime.ai/docs/api/java/ai/onnxruntime/OrtSession.SessionOptions.html
  *
- * djmix52 links the standard ORT 1.31.0 AAR. No backend loading, vendor path setup,
- * provider registration or EP-context engine is included here. The dormant QNN
+ * Android analysis models can use the NNAPI delegate with CPU fallback. The dormant QNN
  * signatures remain for compatibility, not as an alternative way around the release gate.
  * Session creation belongs on the analysis/preparation worker, never on the audio thread.
  */
 object NpuSession {
+    internal fun isAndroidRuntime(
+        vmName: String? = System.getProperty("java.vm.name"),
+        vendor: String? = System.getProperty("java.vendor"),
+    ): Boolean = vmName?.contains("dalvik", ignoreCase = true) == true ||
+        vmName?.contains("art", ignoreCase = true) == true ||
+        vendor?.contains("android", ignoreCase = true) == true
+
+    internal fun isNnapiEligible(modelPath: String, androidRuntime: Boolean = isAndroidRuntime()): Boolean {
+        if (!androidRuntime) return false
+        val fileName = File(modelPath).name
+        return fileName.isNotBlank() && !NpuRuntime.isCpuOnlyModel(fileName)
+    }
+
     private val sessionEp: MutableMap<OrtSession, String> =
         Collections.synchronizedMap(WeakHashMap())
     private val lastByModel = ConcurrentHashMap<String, String>()
@@ -45,23 +59,57 @@ object NpuSession {
         socModel: String? = null,
         acceptsFixedShape: Boolean = false,
     ): OrtSession {
-        val session = try {
-            openCpu(modelPath, threads)
-        } catch (failure: Throwable) {
-            warnSafely("ORT CPU open failed; model unavailable", failure)
-            throw failure
+        val fileName = File(modelPath).name
+        val (session, description) = if (isNnapiEligible(modelPath)) {
+            try {
+                openNnapi(modelPath, threads) to "NNAPI (Android NPU/DSP delegate; FP16)"
+            } catch (failure: Throwable) {
+                if (failure is CancellationException) throw failure
+                warnSafely("BitChordNPU NNAPI open failed for $fileName; falling back to CPU", failure)
+                openCpu(modelPath, threads) to "CPU (NNAPI fallback: ${failure.javaClass.simpleName})"
+            }
+        } else {
+            val cpuDescription = if (NpuRuntime.isCpuOnlyModel(fileName)) {
+                "CPU (recurrent/LSTM model)"
+            } else {
+                "CPU (non-Android JVM)"
+            }
+            openCpu(modelPath, threads) to cpuDescription
         }
-        val description = "CPU (djmix52; NPU runtime unavailable)"
         sessionEp[session] = description
-        lastByModel[File(modelPath).name] = description
+        lastByModel[fileName] = description
         // Best-effort success diagnostic only. The session above is already created and is
         // about to be handed to the caller as its owned session, so a throwing AnalysisLog
         // sink must not turn a successful open into a failure: direct callers such as
         // VocalTracker/OrtStemEngine would catch it, discard the session and never close it.
         // Deliberately contained at this one call site; the global sink policy is not changed
         // here and remains D4's accounting item.
-        warnSafely("BitChordNPU session ${File(modelPath).name} ep=$description")
+        warnSafely("BitChordNPU session $fileName ep=$description")
         return session
+    }
+
+    fun openNnapi(modelPath: String, threads: Int): OrtSession {
+        val options = OrtSession.SessionOptions()
+        try {
+            options.setIntraOpNumThreads(threads.coerceIn(1, 4))
+            options.setInterOpNumThreads(1)
+            options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            options.setCPUArenaAllocator(true)
+            options.setMemoryPatternOptimization(true)
+            try {
+                options.addNnapi(EnumSet.of(NNAPIFlags.USE_FP16))
+            } catch (unsupported: UnsupportedOperationException) {
+                options.addNnapi()
+            } catch (missing: NoSuchFieldError) {
+                options.addNnapi()
+            }
+            val session = OrtEnvironment.getEnvironment().createSession(modelPath, options)
+            retainOptions(session, options)
+            return session
+        } catch (failure: Throwable) {
+            runCatching { options.close() }
+            throw failure
+        }
     }
 
     /** One CPU EP, up to four intra-op workers, one inter-op worker, no NNAPI/delegate. */

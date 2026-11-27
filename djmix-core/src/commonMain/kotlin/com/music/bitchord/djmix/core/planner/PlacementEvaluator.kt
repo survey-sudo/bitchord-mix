@@ -15,6 +15,7 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -80,11 +81,27 @@ internal object PlacementEvaluator {
         val phraseMs = TrackSignalOps.phraseBars(outTrack) * barMs
         val finishedFromMs = finishedMaterialFromMs(outTrack, barMs, phraseMs)
 
-        val floor = maxOf(request.minExitMs ?: 0L, minMusicalExitMs(outTrack, barMs, phraseMs))
-        if (request.positionMs < floor && candidate.exitMs < floor) {
+        val climaxHandoff = isClimaxHandoffAtBoundary(request, candidate)
+        val isHighlightMove = candidate.isBuildToDropRide || (recipe.requiresOutDrop && candidate.isDropAligned) || climaxHandoff ||
+            (!request.preferNoStemVariant && recipe.id in ACAPELLA_ONLY_RECIPE_IDS && harmonyScore >= 0.70)
+        val floor = maxOf(
+            request.minExitMs ?: 0L,
+            if (isHighlightMove) minMusicalExitMs(outTrack, barMs, phraseMs) else routineExitFloorMs(outTrack, barMs, phraseMs),
+        )
+        val anchorCheckMs = if (candidate.isBuildToDropRide) candidate.swapMs else candidate.exitMs
+        if ((request.minExitMs != null && candidate.exitMs < request.minExitMs) ||
+            (request.positionMs < floor && anchorCheckMs < floor)
+        ) {
             return PlacementVerdict.Rejected(
                 RefusalReason.NO_ELIGIBLE_BOUNDARY,
-                "exit ${candidate.exitMs}ms is too early in track (min ${floor}ms)",
+                "exit ${candidate.exitMs}ms / swap ${candidate.swapMs}ms is too early in track (min ${floor}ms)",
+            )
+        }
+
+        if (candidate.isBuildToDropRide && (candidate.overlapBars > 16 || candidate.geometry == TransitionGeometry.LOOP)) {
+            return PlacementVerdict.Rejected(
+                RefusalReason.NO_INCOMING_DROP,
+                "Build ride needs continuous geometry and at most 16 bars of overlap",
             )
         }
 
@@ -128,7 +145,8 @@ internal object PlacementEvaluator {
         }
 
         // 3. Exit inside a BUILD section hard reject.
-        if (recipe.avoidBuildExit && TrackSignalOps.isInsideBuild(outTrack, candidate.exitMs)) {
+        val ridesBuild = candidate.isBuildToDropRide && recipe.isDropRecipe && candidate.geometry != TransitionGeometry.LOOP
+        if (recipe.avoidBuildExit && !ridesBuild && TrackSignalOps.isInsideBuild(outTrack, candidate.exitMs)) {
             return PlacementVerdict.Rejected(
                 RefusalReason.EXIT_INSIDE_BUILD,
                 "Exit ${candidate.exitMs}ms sits inside a BUILD section",
@@ -184,14 +202,18 @@ internal object PlacementEvaluator {
         // exist for every track regardless of what the music does. Rejecting here (rather than
         // merely scoring low) keeps the safe-late last-resort anchor reachable. A blend that
         // carries the outgoing material through its end does not abandon that material.
-        val earlyExitEvidence = if (candidate.exitMs < finishedFromMs) {
-            structuralExitEvidence(outTrack, candidate.exitMs, barMs, phraseMs)
-        } else {
-            null
+        val earlyExitEvidence = when {
+            candidate.isBuildToDropRide -> "outgoing build climax into drop"
+            climaxHandoff -> "climax handoff to incoming buildup/spotlight"
+            candidate.exitMs < finishedFromMs -> structuralExitEvidence(outTrack, candidate.exitMs, barMs, phraseMs)
+            else -> null
         }
-        if (candidate.exitMs < finishedFromMs &&
-            candidate.exitMs + candidate.overlapDurationMs < finishedFromMs && earlyExitEvidence == null
-        ) {
+        val hasMeasuredOutStructure = outTrack.structure.sections.any { it.type != SectionType.SILENCE } ||
+            outTrack.structure.phrases.isNotEmpty() || outTrack.structure.drops.isNotEmpty() ||
+            outTrack.structure.breakdowns.isNotEmpty()
+        val carriesMeasuredFinish = hasMeasuredOutStructure &&
+            candidate.exitMs + candidate.overlapDurationMs >= finishedFromMs
+        if (candidate.exitMs < finishedFromMs && !carriesMeasuredFinish && earlyExitEvidence == null) {
             return PlacementVerdict.Rejected(
                 RefusalReason.NO_ELIGIBLE_BOUNDARY,
                 "early exit ${candidate.exitMs}ms < finished material ${finishedFromMs}ms lacks " +
@@ -234,6 +256,12 @@ internal object PlacementEvaluator {
         }
 
         // 6. Drop pre-roll cap (<= 32 bars at CLUB, <= 64 bars at FESTIVAL) & double-drop check.
+        val stretchFactor = if (recipe.requiresBeatMatch && outTrack.bpm > 1.0 && inTrack.bpm > 1.0) {
+            val foldedIn = inTrack.bpm / TrackSignalOps.alignedFold(outTrack.bpm, inTrack.bpm)
+            (foldedIn / outTrack.bpm).coerceIn(0.75, 1.35)
+        } else {
+            1.0
+        }
         if (candidate.isDropAligned) {
             val inBarMs = TrackSignalOps.barDurationMs(inTrack)
             val firstIntro = TrackSignalOps.firstDownbeatAtOrAfter(inTrack, inTrack.silentIntroEndMs, inBarMs)
@@ -242,7 +270,14 @@ internal object PlacementEvaluator {
                 DjLevel.CLUB -> 32
                 DjLevel.FESTIVAL -> 64
             }
-            val dropMs = candidate.entryMs + (candidate.swapMs - candidate.exitMs)
+            val mappedDropMs = candidate.entryMs + ((candidate.swapMs - candidate.exitMs) * stretchFactor).roundToLong()
+            val dropMs = candidate.entryDropMs ?: mappedDropMs
+            if (abs(mappedDropMs - dropMs) > inBarMs) {
+                return PlacementVerdict.Rejected(
+                    RefusalReason.NO_INCOMING_DROP,
+                    "Incoming position ${mappedDropMs}ms at swap misses drop ${dropMs}ms",
+                )
+            }
             val introToDropBars = ((dropMs - firstIntro).toDouble() / inBarMs).roundToInt()
             if (introToDropBars > maxCap || candidate.overlapBars > maxCap) {
                 return PlacementVerdict.Rejected(
@@ -259,12 +294,6 @@ internal object PlacementEvaluator {
         }
 
         // 7. Handoff PCM bounds check BEFORE freezing (audibleEndMs + 60ms EOF + decode ranges).
-        val stretchFactor = if (recipe.requiresBeatMatch && outTrack.bpm > 1.0 && inTrack.bpm > 1.0) {
-            val foldedIn = inTrack.bpm / TrackSignalOps.alignedFold(outTrack.bpm, inTrack.bpm)
-            (foldedIn / outTrack.bpm).coerceIn(0.75, 1.35)
-        } else {
-            1.0
-        }
         qualifyHandoff(request, candidate, recipe, stretchFactor)?.let { refusal ->
             return PlacementVerdict.Rejected(
                 RefusalReason.HANDOFF_PCM_BEFORE_PROTECTED_EVENT,
@@ -552,6 +581,11 @@ internal object PlacementEvaluator {
         val outTrack = request.outTrack
         val inTrack = request.inTrack
         val reasons = ArrayList<String>(4)
+        val entryTag = candidate.entryReasonTag
+        val clubOrFestival = request.djLevel != DjLevel.SUBTLE
+        val inBarMs = TrackSignalOps.barDurationMs(inTrack)
+        val inEnergy = TrackSignalOps.meanEnergyInWindow(inTrack, candidate.entryMs, candidate.entryMs + 8L * inBarMs)
+        val mellowIncoming = inEnergy != null && inEnergy < 0.42
 
         // Exit quality: prefer first phrase in OUTRO after last chorus/drop, or vocal-free phrase.
         val lastChorusOrDropEnd = outTrack.structure.sections
@@ -567,9 +601,13 @@ internal object PlacementEvaluator {
         val nextPhraseVocalFree = nextPhraseVocalMax != null && nextPhraseVocalMax < TrackSignalOps.VOCAL_SILENT_THRESHOLD
 
         var exitScore = 0.0
-        val structuralEvidence = structuralExitEvidence(outTrack, candidate.exitMs, barMs, phraseMs)
+        val structuralEvidence = if (!mellowIncoming && isClimaxHandoffAtBoundary(request, candidate)) {
+            "climax handoff to incoming buildup/spotlight"
+        } else {
+            structuralExitEvidence(outTrack, candidate.exitMs, barMs, phraseMs)
+        }
         if (inOutroAfterChorus && lastChorusOrDropEnd > 0L) {
-            val offsetInsideOutro = (candidate.exitMs - max(outro!!.startMs, lastChorusOrDropEnd)).coerceAtLeast(0L)
+            val offsetInsideOutro = (candidate.exitMs - max(outro.startMs, lastChorusOrDropEnd)).coerceAtLeast(0L)
             val earliestOutroBonus = if (offsetInsideOutro <= barMs) 0.12 else 0.04
             exitScore += 0.40 + earliestOutroBonus
         } else if (nextPhraseVocalFree) {
@@ -582,6 +620,10 @@ internal object PlacementEvaluator {
                 SectionType.CHORUS, SectionType.DROP -> 0.08
                 else -> 0.0
             }
+        }
+        if (candidate.isBuildToDropRide && candidate.isDropAligned && !mellowIncoming) {
+            exitScore += 0.34
+            reasons += "outgoing build rides into incoming drop"
         }
 
         // Early exits are allowed only with positive structural/phrase evidence, and the
@@ -605,7 +647,9 @@ internal object PlacementEvaluator {
             val retentionCost = (EARLY_EXIT_RETENTION_COST * abandonedPhrases.coerceAtMost(4.0))
                 .coerceAtMost(EARLY_EXIT_RETENTION_CAP) +
                 if (abandonedPhrases > 2.0) min(0.24, (abandonedPhrases - 2.0) * 0.12) else 0.0
-            exitScore -= retentionCost
+            if (!candidate.isBuildToDropRide) {
+                exitScore -= if (recipe.requiresOutDrop && candidate.isDropAligned) retentionCost * 0.5 else retentionCost
+            }
             if (structuralEvidence != null && lastChorusOrDropEnd > 0L && candidate.exitMs < lastChorusOrDropEnd &&
                 abandonedPhrases <= 2.0
             ) {
@@ -638,21 +682,40 @@ internal object PlacementEvaluator {
         }
 
         // Entry quality: intro bar 1, pre-vocal phrase, or drop downbeat.
-        val inBarMs = TrackSignalOps.barDurationMs(inTrack)
         val firstIntro = TrackSignalOps.firstDownbeatAtOrAfter(inTrack, inTrack.silentIntroEndMs, inBarMs)
+        val outEnergy = TrackSignalOps.meanEnergyInWindow(
+            outTrack, (candidate.swapMs - 4 * barMs).coerceAtLeast(0L), candidate.swapMs,
+        )
+        val inIntroEnergy = if (entryTag == CandidateGenerator.ENTRY_GROOVE_TAG) {
+            TrackSignalOps.meanEnergyInWindow(inTrack, firstIntro, firstIntro + 8L * inBarMs)
+        } else {
+            null
+        }
+        val skipsAmbientIntro = outEnergy != null && outEnergy >= 0.60 && inIntroEnergy != null && inIntroEnergy < 0.45
         var entryScore = 0.0
         if (candidate.isDropAligned) {
             entryScore += 0.34
         } else if (abs(candidate.entryMs - firstIntro) <= inBarMs / 2L) {
             entryScore += 0.28
-        } else if (candidate.entryReasonTag.contains("before vocal")) {
+        } else if (entryTag.contains("before vocal") || skipsAmbientIntro) {
             entryScore += 0.26
         } else {
             entryScore += 0.14
         }
         val skipSec = (candidate.entryMs - firstIntro).coerceAtLeast(0L) / 1000.0
-        if (!candidate.isDropAligned && skipSec > 16.0) {
+        if (skipsAmbientIntro) {
+            entryScore += 0.22
+        } else if (!candidate.isDropAligned && skipSec > 16.0 &&
+            !(clubOrFestival && entryTag in CandidateGenerator.structuredEntryTags)
+        ) {
             entryScore -= min(0.20, (skipSec - 16.0) / 160.0)
+        }
+        if (clubOrFestival && !mellowIncoming) {
+            entryScore += when (entryTag) {
+                CandidateGenerator.ENTRY_BUILDUP_TAG -> 0.30
+                CandidateGenerator.ENTRY_SPOTLIGHT_TAG -> 0.26
+                else -> 0.0
+            }
         }
 
         // Vocal-overlap seconds (target 0) and bass overlap.
@@ -665,6 +728,11 @@ internal object PlacementEvaluator {
             outTrack, inTrack, candidate.exitMs, candidate.entryMs, candidate.overlapDurationMs,
             stretchFactor, incomingVocalKnots = vocalKnots, outgoingGainKnots = outKnots,
         )
+        if (clubOrFestival) {
+            val (seamBonus, seamReason) = vocalSeamScore(request, candidate, stretchFactor, effectiveVocalOverlapSec)
+            exitScore += seamBonus
+            if (seamReason != null) reasons += seamReason
+        }
         // A longer smooth blend should not lose merely because it has more
         // seconds of weak detector overlap. Rank its actual outgoing release
         // as well, while still charging for simultaneous strong lead beds.
@@ -703,15 +771,12 @@ internal object PlacementEvaluator {
         val harmWeight = if (recipe.requiresHarmony) 0.38 else 0.22
         val harmScore = harmWeight * (harmonyScore - 0.5)
 
-        val outEnergy = TrackSignalOps.meanEnergyInWindow(
-            outTrack, (candidate.swapMs - 4 * barMs).coerceAtLeast(0L), candidate.swapMs,
-        )
-        val inEnergy = TrackSignalOps.meanEnergyInWindow(
-            inTrack, candidate.entryMs, candidate.entryMs + 8 * inBarMs,
-        )
-        val energyScore = if (outEnergy != null && inEnergy != null && outEnergy > 0.05) {
-            val ratio = (inEnergy / outEnergy).coerceIn(0.2, 2.0)
-            val mellowIncoming = inEnergy < 0.42
+        // A measured groove cue can include the last eight bars of its quiet lead-in.
+        val landingEnergy = if (skipsAmbientIntro) {
+            TrackSignalOps.meanEnergyInWindow(inTrack, candidate.entryMs, candidate.entryMs + 16L * inBarMs) ?: inEnergy
+        } else inEnergy
+        val energyScore = if (outEnergy != null && landingEnergy != null && outEnergy > 0.05) {
+            val ratio = (landingEnergy / outEnergy).coerceIn(0.2, 2.0)
             var score = if (ratio < 0.65) {
                 val afterMs = candidate.exitMs + candidate.overlapDurationMs
                 val lastMs = TrackSignalOps.safeOutEndMs(outTrack) - 2 * barMs
@@ -724,18 +789,18 @@ internal object PlacementEvaluator {
                 var sampleMs = afterMs
                 while (!calmerWindow && sampleMs + 4 * barMs <= lastMs) {
                     val energy = TrackSignalOps.meanEnergyInWindow(outTrack, sampleMs, sampleMs + 4 * barMs)
-                    calmerWindow = energy != null && energy <= outEnergy * 0.72 && abs(energy - inEnergy) < abs(outEnergy - inEnergy)
+                    calmerWindow = energy != null && energy <= outEnergy * 0.72 && abs(energy - landingEnergy) < abs(outEnergy - landingEnergy)
                     sampleMs += 4 * barMs
                 }
                 var cliff = -0.45 * ((0.65 - ratio) / 0.45).coerceIn(0.0, 1.0)
                 if (calmerSection || calmerWindow) cliff -= 0.35
                 cliff
-            } else if (ratio in 0.75..1.35 || abs(outEnergy - inEnergy) <= 0.16) {
+            } else if (ratio in 0.75..1.35 || abs(outEnergy - landingEnergy) <= 0.16) {
                 0.18
             } else 0.0
-            if (ratio < 0.65 || mellowIncoming) {
+            if (ratio < 0.65 || landingEnergy < 0.42) {
                 if (recipe.isDropRecipe || recipe.isCut || recipe.abruptness != AbruptnessClass.SMOOTH) score -= 0.45
-                if (recipe.abruptness == AbruptnessClass.SMOOTH || recipe.id in setOf("C2", "C6", "F5", "F6")) score += 0.22
+                if (recipe.abruptness == AbruptnessClass.SMOOTH || recipe.id in setOf("C2", "C6", "F6")) score += 0.22
             }
             score
         } else 0.0
@@ -762,6 +827,58 @@ internal object PlacementEvaluator {
                 exitScore, entryScore, tempoScore, harmScore, energyScore, geometryBonus, vocalPenalty, bassPenalty,
             ),
         )
+    }
+
+    private fun isClimaxHandoffAtBoundary(request: PlannerRequest, candidate: TransitionCandidate): Boolean {
+        if (!candidate.isClimaxHandoff || request.djLevel == DjLevel.SUBTLE ||
+            candidate.entryReasonTag !in CandidateGenerator.structuredEntryTags
+        ) return false
+        val releaseEndMs = candidate.exitMs + candidate.overlapDurationMs
+        return request.outTrack.structure.sections.any {
+            it.type in CandidateGenerator.climaxSectionTypes &&
+                (abs(it.endMs - candidate.exitMs) <= candidate.barDurationMs / 2L || it.endMs == releaseEndMs)
+        }
+    }
+
+    private fun vocalSeamScore(
+        request: PlannerRequest,
+        candidate: TransitionCandidate,
+        stretchFactor: Double,
+        effectiveVocalOverlapSec: Double,
+    ): Pair<Double, String?> {
+        val outTrack = request.outTrack
+        val inTrack = request.inTrack
+        if (outTrack.vocalPresence50fps.isEmpty() || inTrack.vocalPresence50fps.isEmpty()) return 0.0 to null
+
+        val barMs = candidate.barDurationMs
+        val threshold = TrackSignalOps.VOCAL_SILENT_THRESHOLD
+        val releaseEndMs = candidate.exitMs + candidate.overlapDurationMs
+        val outLookbackMs = (candidate.exitMs - 4L * barMs).coerceAtLeast(0L)
+        val lastOutVocalMs = (releaseEndMs downTo outLookbackMs step SAMPLE_STEP_MS).firstOrNull {
+            (TrackSignalOps.vocalAtMs(outTrack, it) ?: 0f) > threshold
+        } ?: return 0.0 to null
+        val inScanEndMs = min(
+            TrackSignalOps.safeInEndMs(inTrack),
+            candidate.entryMs + ((candidate.overlapDurationMs + 8L * barMs) * stretchFactor).toLong(),
+        )
+        val firstInVocalMs = (candidate.entryMs..inScanEndMs step SAMPLE_STEP_MS).firstOrNull {
+            (TrackSignalOps.vocalAtMs(inTrack, it) ?: 0f) > threshold
+        } ?: return 0.0 to null
+        val leadThreshold = TrackSignalOps.VOCAL_MID_LINE_THRESHOLD
+        if (outTrack.vocalPresence50fps.none { it in leadThreshold..1f } ||
+            inTrack.vocalPresence50fps.none { it in leadThreshold..1f }
+        ) return 0.0 to null
+
+        val outVocalMixMs = lastOutVocalMs - candidate.exitMs
+        val inVocalMixMs = (firstInVocalMs - candidate.entryMs) / stretchFactor
+        val seamGapBars = (inVocalMixMs - outVocalMixMs) / barMs
+        if (effectiveVocalOverlapSec <= 1.0 && seamGapBars in 0.0..2.5) return 0.18 to "tight vocal seam"
+        if (seamGapBars >= 8.0) {
+            val gapStartMs = candidate.entryMs + (outVocalMixMs.coerceAtLeast(0L) * stretchFactor).toLong()
+            val gapEnergy = TrackSignalOps.meanEnergyInWindow(inTrack, gapStartMs, firstInVocalMs)
+            if (gapEnergy != null && gapEnergy < 0.45) return -0.18 to null
+        }
+        return 0.0 to null
     }
 
     /**
@@ -886,6 +1003,14 @@ internal object PlacementEvaluator {
             else -> (safeEnd * 0.40).toLong()
         }
         return minOf(bodyFloor, finished).coerceAtLeast(if (safeEnd >= 24_000L) hardHalf else (safeEnd * 0.40).toLong())
+    }
+
+    internal fun routineExitFloorMs(outTrack: TrackAnalysisV3, barMs: Long, phraseMs: Long): Long {
+        val safeEnd = TrackSignalOps.safeOutEndMs(outTrack)
+        if (safeEnd < 90_000L) return minMusicalExitMs(outTrack, barMs, phraseMs)
+        val finished = finishedMaterialFromMs(outTrack, barMs, phraseMs)
+        return minOf(maxOf((safeEnd * 0.68).toLong(), safeEnd - 60_000L), finished)
+            .coerceAtLeast((safeEnd * 0.55).toLong())
     }
 
     internal fun finishedMaterialFromMs(outTrack: TrackAnalysisV3, barMs: Long, phraseMs: Long): Long {

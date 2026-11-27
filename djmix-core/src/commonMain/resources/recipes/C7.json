@@ -20,7 +20,7 @@
     "requiredStems": [],
     "minStemCount": 0,
     "minGridConfidence": 0.5,
-    "minOverlapBars": 2.0,
+    "minOverlapBars": 4.0,
     "requiredCapabilities": [],
     "requiresTempoOrGenreJump": false
   },
@@ -133,7 +133,7 @@
             "offsetSec": -0.01,
             "minAt": "ZERO"
           },
-          "value": 1.6
+          "value": 1.2
         },
         {
           "time": {
@@ -190,7 +190,7 @@
         "lengthBeats": 16.0,
         "noiseSweepStartHz": 300.0,
         "noiseSweepEndHz": 8000.0,
-        "noiseLevelPeak": 0.55,
+        "noiseLevelPeak": 0.3,
         "uplifterOctaves": 1.0,
         "includeSnareRoll": 1.0,
         "reverseReverbTailBeats": 1.0
@@ -209,7 +209,7 @@
             "offsetSec": -0.02,
             "minAt": "ZERO"
           },
-          "value": 0.55,
+          "value": 0.48,
           "scaleByFxDepth": true
         },
         {
@@ -346,7 +346,7 @@
             "offsetSec": -0.01,
             "minAt": "ZERO"
           },
-          "value": 1.6
+          "value": 1.2
         },
         {
           "time": {
@@ -403,7 +403,7 @@
         "lengthBeats": 16.0,
         "noiseSweepStartHz": 300.0,
         "noiseSweepEndHz": 8000.0,
-        "noiseLevelPeak": 0.55,
+        "noiseLevelPeak": 0.3,
         "uplifterOctaves": 1.0,
         "includeSnareRoll": 1.0,
         "reverseReverbTailBeats": 1.0
@@ -422,7 +422,7 @@
             "offsetSec": -0.02,
             "minAt": "ZERO"
           },
-          "value": 0.55,
+          "value": 0.48,
           "scaleByFxDepth": true
         },
         {

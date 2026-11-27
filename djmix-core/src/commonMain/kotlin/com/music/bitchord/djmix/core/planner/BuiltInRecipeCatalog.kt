@@ -258,11 +258,11 @@ object BuiltInRecipeCatalog {
     val C6 = RecipeCatalogEntry(
         id = "C6",
         displayName = "Phaser dissolve",
-        description = "Tempo-synced phaser and stereo flanger dissolve into the mix",
+        description = "Tempo-synced phaser dissolve with gentle high-pass sweep",
         level = DjLevel.CLUB,
         family = RecipeFamily.FX,
         abruptness = AbruptnessClass.SMOOTH,
-        fxTags = setOf(RecipeFxType.PHASER, RecipeFxType.FLANGER, RecipeFxType.SWEEP),
+        fxTags = setOf(RecipeFxType.PHASER, RecipeFxType.SWEEP),
         requiredStems = emptySet(),
         hasNoStemVariant = true,
         minGridConfidence = 0.50f,
@@ -293,6 +293,7 @@ object BuiltInRecipeCatalog {
         maxPreRollBars = 32,
         swapsBass = false,
         isCut = true,
+        minOverlapBars = 4,
         genreAffinity = mapOf("DANCE" to 0.34, "POP" to 0.14),
     )
 
@@ -439,11 +440,11 @@ object BuiltInRecipeCatalog {
     val F5 = RecipeCatalogEntry(
         id = "F5",
         displayName = "Tunnel",
-        description = "Phaser, reverb, and opposing filter tunnel bridging tempo or grid gaps",
+        description = "Smooth phaser, reverb, and opposing filter tunnel bridging tempo or grid gaps",
         level = DjLevel.FESTIVAL,
         family = RecipeFamily.FX,
         abruptness = AbruptnessClass.PUNCHY,
-        fxTags = setOf(RecipeFxType.PHASER, RecipeFxType.REVERB, RecipeFxType.GATE, RecipeFxType.SWEEP),
+        fxTags = setOf(RecipeFxType.PHASER, RecipeFxType.REVERB, RecipeFxType.SWEEP),
         requiredStems = emptySet(),
         hasNoStemVariant = true,
         minGridConfidence = 0.0f,
@@ -453,8 +454,8 @@ object BuiltInRecipeCatalog {
         minPreRollBars = 4,
         maxPreRollBars = 16,
         isCut = true,
-        minOverlapBars = 2,
-        genreAffinity = mapOf("DANCE" to 0.26, "POP" to 0.26, "ROCK" to 0.30, "BALLAD" to 0.28, "UNKNOWN" to 0.18),
+        minOverlapBars = 4,
+        genreAffinity = mapOf("DANCE" to 0.12, "POP" to 0.12, "ROCK" to 0.22, "BALLAD" to 0.10, "UNKNOWN" to 0.14),
     )
 
     val F6 = RecipeCatalogEntry(
@@ -565,7 +566,7 @@ object BuiltInRecipeCatalog {
         minPreRollBars = 4,
         maxPreRollBars = 16,
         isCut = true,
-        minOverlapBars = 2,
+        minOverlapBars = 4,
         genreAffinity = mapOf("DANCE" to 0.24, "POP" to 0.20, "HIPHOP" to 0.18),
     )
 
@@ -586,7 +587,7 @@ object BuiltInRecipeCatalog {
         minPreRollBars = 4,
         maxPreRollBars = 64,
         isCut = true,
-        minOverlapBars = 2,
+        minOverlapBars = 8,
         genreAffinity = mapOf("DANCE" to 0.28, "POP" to 0.18),
     )
 

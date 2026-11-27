@@ -2,7 +2,7 @@
   "schema": 2,
   "id": "C6",
   "name": "Phaser dissolve",
-  "description": "Tempo-synced phaser and stereo flanger dissolve into the mix",
+  "description": "Tempo-synced phaser dissolve with gentle high-pass sweep",
   "level": "CLUB",
   "family": "FX",
   "abruptness": "SMOOTH",
@@ -123,10 +123,10 @@
       "requiredCap": "PHASER",
       "params": {
         "stages": 6.0,
-        "rateBeats": 4.0,
-        "depth": 0.7,
-        "feedback": 0.6,
-        "wetPeak": 0.7,
+        "rateBeats": 8.0,
+        "depth": 0.45,
+        "feedback": 0.35,
+        "wetPeak": 0.4,
         "stereoOffsetDeg": 90.0
       },
       "wetCurve": [
@@ -141,43 +141,8 @@
           "time": {
             "anchor": "SWAP"
           },
-          "value": 0.7,
+          "value": 0.4,
           "scaleByFxDepth": true
-        },
-        {
-          "time": {
-            "anchor": "RELEASE"
-          },
-          "value": 0.0
-        }
-      ]
-    },
-    {
-      "type": "configure_fx",
-      "deck": "OUT",
-      "fx": "FLANGER",
-      "params": {
-        "lfoCyclesPerBars": 2.0,
-        "depthSec": 0.003,
-        "feedback": 0.64,
-        "wetPeak": 0.6,
-        "stereoOffsetDeg": 90.0
-      },
-      "wetCurve": [
-        {
-          "time": {
-            "anchor": "RELEASE_BACK_S",
-            "param": 4.0
-          },
-          "value": 0.0
-        },
-        {
-          "time": {
-            "anchor": "RELEASE",
-            "offsetBeats": -0.5,
-            "minAt": "SWAP"
-          },
-          "value": 1.0
         },
         {
           "time": {
@@ -281,10 +246,10 @@
       "requiredCap": "PHASER",
       "params": {
         "stages": 6.0,
-        "rateBeats": 4.0,
-        "depth": 0.7,
-        "feedback": 0.6,
-        "wetPeak": 0.7,
+        "rateBeats": 8.0,
+        "depth": 0.45,
+        "feedback": 0.35,
+        "wetPeak": 0.4,
         "stereoOffsetDeg": 90.0
       },
       "wetCurve": [
@@ -299,43 +264,8 @@
           "time": {
             "anchor": "SWAP"
           },
-          "value": 0.7,
+          "value": 0.4,
           "scaleByFxDepth": true
-        },
-        {
-          "time": {
-            "anchor": "RELEASE"
-          },
-          "value": 0.0
-        }
-      ]
-    },
-    {
-      "type": "configure_fx",
-      "deck": "OUT",
-      "fx": "FLANGER",
-      "params": {
-        "lfoCyclesPerBars": 2.0,
-        "depthSec": 0.003,
-        "feedback": 0.64,
-        "wetPeak": 0.6,
-        "stereoOffsetDeg": 90.0
-      },
-      "wetCurve": [
-        {
-          "time": {
-            "anchor": "RELEASE_BACK_S",
-            "param": 4.0
-          },
-          "value": 0.0
-        },
-        {
-          "time": {
-            "anchor": "RELEASE",
-            "offsetBeats": -0.5,
-            "minAt": "SWAP"
-          },
-          "value": 1.0
         },
         {
           "time": {

@@ -20,7 +20,7 @@
     "requiredStems": [],
     "minStemCount": 0,
     "minGridConfidence": 0.5,
-    "minOverlapBars": 2.0,
+    "minOverlapBars": 8.0,
     "requiredCapabilities": [
       "RISER"
     ],
@@ -113,7 +113,7 @@
             "offsetSec": -0.015,
             "minAt": "ZERO"
           },
-          "value": 1.6
+          "value": 1.2
         },
         {
           "time": {
@@ -152,10 +152,14 @@
         "lengthBeats": 32.0,
         "noiseSweepStartHz": 300.0,
         "noiseSweepEndHz": 8000.0,
-        "noiseLevelPeak": 0.7,
+        "noiseLevelPeak": 0.32,
         "uplifterOctaves": 1.0,
         "includeSnareRoll": 1.0,
-        "reverseReverbTailBeats": 1.0
+        "reverseReverbTailBeats": 1.0,
+        "lfoCyclesPerBars": 1.0,
+        "depthSec": 0.0018,
+        "feedback": 0.35,
+        "wetPeak": 0.35
       },
       "wetCurve": [
         {
@@ -171,7 +175,7 @@
             "offsetSec": -0.02,
             "minAt": "ZERO"
           },
-          "value": 0.7
+          "value": 0.5
         },
         {
           "time": {
@@ -194,7 +198,7 @@
             "offsetSec": -0.02,
             "minAt": "ZERO"
           },
-          "value": 1.0
+          "value": 0.38
         },
         {
           "time": {
@@ -331,7 +335,7 @@
             "offsetSec": -0.015,
             "minAt": "ZERO"
           },
-          "value": 1.6
+          "value": 1.2
         },
         {
           "time": {
@@ -370,10 +374,14 @@
         "lengthBeats": 32.0,
         "noiseSweepStartHz": 300.0,
         "noiseSweepEndHz": 8000.0,
-        "noiseLevelPeak": 0.7,
+        "noiseLevelPeak": 0.32,
         "uplifterOctaves": 1.0,
         "includeSnareRoll": 1.0,
-        "reverseReverbTailBeats": 1.0
+        "reverseReverbTailBeats": 1.0,
+        "lfoCyclesPerBars": 1.0,
+        "depthSec": 0.0018,
+        "feedback": 0.35,
+        "wetPeak": 0.35
       },
       "wetCurve": [
         {
@@ -389,7 +397,7 @@
             "offsetSec": -0.02,
             "minAt": "ZERO"
           },
-          "value": 0.7
+          "value": 0.5
         },
         {
           "time": {
@@ -412,7 +420,7 @@
             "offsetSec": -0.02,
             "minAt": "ZERO"
           },
-          "value": 1.0
+          "value": 0.38
         },
         {
           "time": {

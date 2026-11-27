@@ -2,7 +2,7 @@
   "schema": 2,
   "id": "F5",
   "name": "Tunnel",
-  "description": "Phaser, reverb, and opposing filter tunnel bridging tempo or grid gaps",
+  "description": "Smooth phaser, reverb, and opposing filter tunnel bridging tempo or grid gaps",
   "level": "FESTIVAL",
   "family": "FX",
   "abruptness": "PUNCHY",
@@ -11,11 +11,11 @@
     "requiresBeatMatch": false,
     "requiresHarmony": false,
     "genreAffinity": {
-      "DANCE": 0.26,
-      "POP": 0.26,
-      "ROCK": 0.3,
-      "BALLAD": 0.28,
-      "UNKNOWN": 0.18
+      "DANCE": 0.12,
+      "POP": 0.12,
+      "ROCK": 0.22,
+      "BALLAD": 0.1,
+      "UNKNOWN": 0.14
     },
     "requiresDrops": false,
     "requiresOutDrop": false,
@@ -23,7 +23,7 @@
     "requiredStems": [],
     "minStemCount": 0,
     "minGridConfidence": 0.0,
-    "minOverlapBars": 2.0,
+    "minOverlapBars": 4.0,
     "requiredCapabilities": [],
     "requiresTempoOrGenreJump": false
   },
@@ -47,24 +47,25 @@
       "type": "lane_curve",
       "deck": "OUT",
       "kind": "GAIN",
-      "shape": "LINEAR",
+      "shape": "EQUAL_POWER_FALL",
       "points": [
         {
           "time": {
             "anchor": "SWAP",
-            "offsetSec": -0.04,
+            "offsetBeats": -1.0,
             "minAt": "ZERO"
           },
           "value": 1.0
         },
         {
           "time": {
-            "anchor": "SWAP"
+            "anchor": "SWAP",
+            "offsetBeats": 0.5,
+            "maxAt": "RELEASE"
           },
           "value": 0.0
         }
-      ],
-      "steps": 2
+      ]
     },
     {
       "type": "lane_curve",
@@ -81,23 +82,15 @@
         {
           "time": {
             "anchor": "SWAP",
-            "offsetSec": -0.01,
+            "offsetSec": -0.02,
             "minAt": "IN_AUDIBLE"
           },
-          "value": 0.9
+          "value": 0.45
         },
         {
           "time": {
             "anchor": "SWAP",
-            "offsetSec": -0.01,
-            "minAt": "IN_AUDIBLE"
-          },
-          "value": 0.9
-        },
-        {
-          "time": {
-            "anchor": "SWAP",
-            "offsetSec": 0.01,
+            "offsetSec": 0.02,
             "minAt": "IN_AUDIBLE",
             "maxAt": "RELEASE"
           },
@@ -143,7 +136,7 @@
             "offsetSec": -0.02,
             "minAt": "ZERO"
           },
-          "value": 1.6
+          "value": 1.15
         },
         {
           "time": {
@@ -182,11 +175,13 @@
       "fallbackFx": "FLANGER",
       "params": {
         "stages": 6.0,
-        "rateBeats": 4.0,
-        "depth": 0.8,
-        "feedback": 0.6,
-        "wetPeak": 0.7,
-        "stereoOffsetDeg": 90.0
+        "rateBeats": 8.0,
+        "depth": 0.45,
+        "feedback": 0.35,
+        "wetPeak": 0.38,
+        "stereoOffsetDeg": 90.0,
+        "lfoCyclesPerBars": 1.0,
+        "depthSec": 0.0018
       },
       "wetCurve": [
         {
@@ -201,7 +196,7 @@
             "offsetSec": -0.02,
             "minAt": "ZERO"
           },
-          "value": 0.7
+          "value": 0.38
         },
         {
           "time": {
@@ -223,7 +218,7 @@
             "offsetSec": -0.02,
             "minAt": "ZERO"
           },
-          "value": 1.0
+          "value": 0.38
         },
         {
           "time": {
@@ -238,9 +233,9 @@
       "deck": "OUT",
       "fx": "REVERB",
       "params": {
-        "roomSize": 2.8,
-        "damping": 0.45,
-        "wet": 0.5
+        "roomSize": 2.2,
+        "damping": 0.5,
+        "wet": 0.35
       },
       "wetCurve": [
         {
@@ -255,7 +250,7 @@
             "offsetSec": -0.02,
             "minAt": "ZERO"
           },
-          "value": 0.5
+          "value": 0.35
         },
         {
           "time": {
@@ -266,47 +261,11 @@
       ]
     },
     {
-      "type": "configure_fx",
-      "deck": "OUT",
-      "fx": "GATE",
-      "requiredCap": "STUTTER",
-      "params": {
-        "divisionStepsPerBeat": -4.0,
-        "swing": 0.05,
-        "isStutter": 1.0,
-        "depthPeak": 0.92,
-        "rampBars": 1.0
-      },
-      "wetCurve": [
-        {
-          "time": {
-            "anchor": "SWAP_BACK_A",
-            "param": 1.0
-          },
-          "value": 0.0
-        },
-        {
-          "time": {
-            "anchor": "SWAP",
-            "offsetSec": -0.02,
-            "minAt": "ZERO"
-          },
-          "value": 0.92
-        },
-        {
-          "time": {
-            "anchor": "SWAP"
-          },
-          "value": 0.0
-        }
-      ]
-    },
-    {
       "type": "swap_lows",
       "at": {
         "anchor": "SWAP"
       },
-      "widthBeats": 0.25,
+      "widthBeats": 0.5,
       "inLowBeforeDb": -12.0,
       "outLowAfterDb": -24.0,
       "useBassStems": true
@@ -317,24 +276,25 @@
       "type": "lane_curve",
       "deck": "OUT",
       "kind": "GAIN",
-      "shape": "LINEAR",
+      "shape": "EQUAL_POWER_FALL",
       "points": [
         {
           "time": {
             "anchor": "SWAP",
-            "offsetSec": -0.04,
+            "offsetBeats": -1.0,
             "minAt": "ZERO"
           },
           "value": 1.0
         },
         {
           "time": {
-            "anchor": "SWAP"
+            "anchor": "SWAP",
+            "offsetBeats": 0.5,
+            "maxAt": "RELEASE"
           },
           "value": 0.0
         }
-      ],
-      "steps": 2
+      ]
     },
     {
       "type": "lane_curve",
@@ -351,23 +311,15 @@
         {
           "time": {
             "anchor": "SWAP",
-            "offsetSec": -0.01,
+            "offsetSec": -0.02,
             "minAt": "IN_AUDIBLE"
           },
-          "value": 0.9
+          "value": 0.45
         },
         {
           "time": {
             "anchor": "SWAP",
-            "offsetSec": -0.01,
-            "minAt": "IN_AUDIBLE"
-          },
-          "value": 0.9
-        },
-        {
-          "time": {
-            "anchor": "SWAP",
-            "offsetSec": 0.01,
+            "offsetSec": 0.02,
             "minAt": "IN_AUDIBLE",
             "maxAt": "RELEASE"
           },
@@ -413,7 +365,7 @@
             "offsetSec": -0.02,
             "minAt": "ZERO"
           },
-          "value": 1.6
+          "value": 1.15
         },
         {
           "time": {
@@ -452,11 +404,13 @@
       "fallbackFx": "FLANGER",
       "params": {
         "stages": 6.0,
-        "rateBeats": 4.0,
-        "depth": 0.8,
-        "feedback": 0.6,
-        "wetPeak": 0.7,
-        "stereoOffsetDeg": 90.0
+        "rateBeats": 8.0,
+        "depth": 0.45,
+        "feedback": 0.35,
+        "wetPeak": 0.38,
+        "stereoOffsetDeg": 90.0,
+        "lfoCyclesPerBars": 1.0,
+        "depthSec": 0.0018
       },
       "wetCurve": [
         {
@@ -471,7 +425,7 @@
             "offsetSec": -0.02,
             "minAt": "ZERO"
           },
-          "value": 0.7
+          "value": 0.38
         },
         {
           "time": {
@@ -493,7 +447,7 @@
             "offsetSec": -0.02,
             "minAt": "ZERO"
           },
-          "value": 1.0
+          "value": 0.38
         },
         {
           "time": {
@@ -508,9 +462,9 @@
       "deck": "OUT",
       "fx": "REVERB",
       "params": {
-        "roomSize": 2.8,
-        "damping": 0.45,
-        "wet": 0.5
+        "roomSize": 2.2,
+        "damping": 0.5,
+        "wet": 0.35
       },
       "wetCurve": [
         {
@@ -525,7 +479,7 @@
             "offsetSec": -0.02,
             "minAt": "ZERO"
           },
-          "value": 0.5
+          "value": 0.35
         },
         {
           "time": {
@@ -536,49 +490,13 @@
       ]
     },
     {
-      "type": "configure_fx",
-      "deck": "OUT",
-      "fx": "GATE",
-      "requiredCap": "STUTTER",
-      "params": {
-        "divisionStepsPerBeat": -4.0,
-        "swing": 0.05,
-        "isStutter": 1.0,
-        "depthPeak": 0.92,
-        "rampBars": 1.0
-      },
-      "wetCurve": [
-        {
-          "time": {
-            "anchor": "SWAP_BACK_A",
-            "param": 1.0
-          },
-          "value": 0.0
-        },
-        {
-          "time": {
-            "anchor": "SWAP",
-            "offsetSec": -0.02,
-            "minAt": "ZERO"
-          },
-          "value": 0.92
-        },
-        {
-          "time": {
-            "anchor": "SWAP"
-          },
-          "value": 0.0
-        }
-      ]
-    },
-    {
       "type": "swap_lows",
       "at": {
         "anchor": "SWAP"
       },
-      "widthBeats": 0.25,
-      "inLowBeforeDb": -12.0,
-      "outLowAfterDb": -24.0,
+      "widthBeats": 0.5,
+      "inLowBeforeDb": -10.0,
+      "outLowAfterDb": -10.0,
       "useBassStems": false
     }
   ],
