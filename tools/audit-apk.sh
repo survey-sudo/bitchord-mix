@@ -203,7 +203,7 @@ else
   bad "model registry assets/models.json MISSING"
 fi
 recipe_count=$(printf '%s\n' "$listing" | grep -cE '^[[:space:]]*[0-9]+[[:space:]].*assets/recipes/[^[:space:]]*\.json$' || true)
-[ "$recipe_count" -eq 26 ] && ok "26 recipe JSONs under assets/recipes/" || bad "$recipe_count recipe JSONs under assets/recipes/ (expected 26)"
+[ "$recipe_count" -eq 27 ] && ok "27 recipe JSONs under assets/recipes/" || bad "$recipe_count recipe JSONs under assets/recipes/ (expected 27)"
 
 # Exactly one ORT core, arm64 only. A second copy means a stale ABI or a duplicated
 # dependency; a wrong size/hash means the pinned 1.31.0 artifact was not the one used.
