@@ -200,8 +200,11 @@ internal object CandidateGenerator {
                         }
                     }
                 }
-                // Section ends are release targets, not overlap-start anchors. Keep the exact
-                // measured time rather than snapping the release back onto the downbeat grid.
+                // Section ends are release targets, not overlap-start anchors. Beat-matched
+                // recipes must still leave on a downbeat: a measured section end a few dozen
+                // milliseconds off the grid (very common on real audio) otherwise produces a
+                // release that is audibly off the beat and fails the phase-lock gate. Native-rate
+                // recipes keep the exact measured time.
                 val routineBars = overlapBarOptions(recipe, entry.preRollBars, outSafeEnd - anchorFloor, outBarMs)
                 val climaxBars = if (climaxEntry && highlightFloor != anchorFloor) {
                     overlapBarOptions(recipe, entry.preRollBars, outSafeEnd - highlightFloor, outBarMs)
@@ -214,7 +217,12 @@ internal object CandidateGenerator {
                     val releaseFloor = if (climaxRelease) highlightFloor else anchorFloor
                     val bars = if (climaxRelease) climaxBars else routineBars
                     for (barCount in bars) {
-                        val start = section.endMs - barCount * outBarMs
+                        val rawStart = section.endMs - barCount * outBarMs
+                        val start = if (recipe.requiresBeatMatch) {
+                            TrackSignalOps.snapToDownbeat(outTrack, rawStart, outBarMs)
+                        } else {
+                            rawStart
+                        }
                         if (start in releaseFloor until outSafeEnd &&
                             barCount * outBarMs <= outSafeEnd - start
                         ) {
@@ -457,20 +465,48 @@ internal object CandidateGenerator {
         val introFloor = inTrack.silentIntroEndMs.coerceAtLeast(0L)
         val firstIntroDownbeat = TrackSignalOps.firstDownbeatAtOrAfter(inTrack, introFloor, inBarMs)
 
+        // vc103 Gate 3: a spotlight/drop downbeat can still be halfway up a mellow
+        // fade-in (bar 5 at ec 0.261). When a verified higher-energy arrival exists,
+        // require the opening bar of any spotlight entry to already carry music.
+        fun entryAnchorAllowed(anchor: CueAnchor): Boolean {
+            if (!TrackSignalOps.entryAllowed(inTrack, anchor.timeMs, recipe.isDropRecipe, djLevel)) return false
+            if (djLevel == DjLevel.SUBTLE || anchor.tag != ENTRY_SPOTLIGHT_TAG) return true
+            val maxSkipMs = (djLevel.maxEntrySkipSec * 1000.0).toLong()
+            if (!TrackSignalOps.hasHigherEnergyBuildupOrGroove(inTrack, inBarMs, maxSkipMs)) return true
+            val opening = TrackSignalOps.meanEnergyInWindow(
+                inTrack, anchor.timeMs, min(inSafeEnd, anchor.timeMs + inBarMs),
+            ) ?: return false
+            return opening >= 0.45
+        }
+
         if (djLevel != DjLevel.SUBTLE && recipe.requiresBeatMatch) {
             val headBuild = TrackSignalOps.headBuildup(inTrack)
-            if (headBuild != null && headBuild.startMs >= firstIntroDownbeat && headBuild.endMs <= inSafeEnd) {
+            if (headBuild != null && headBuild.startMs >= (firstIntroDownbeat - inBarMs / 2L).coerceAtLeast(0L) && headBuild.endMs <= inSafeEnd) {
                 val buildStart = TrackSignalOps.snapToDownbeat(inTrack, headBuild.startMs, inBarMs)
                     .coerceAtLeast(firstIntroDownbeat)
                 val buildEnd = TrackSignalOps.snapToDownbeat(inTrack, headBuild.endMs, inBarMs)
                 val buildBars = ((buildEnd - buildStart).toDouble() / inBarMs).roundToInt()
                 if (buildStart < inSafeEnd && buildBars in 2..16) {
-                    if (!recipe.isDropRecipe) {
-                        anchors += CueAnchor(buildStart, ENTRY_BUILDUP_TAG)
-                    } else if (buildEnd < inSafeEnd && buildBars in recipe.minOverlapBars..min(16, recipe.maxPreRollBars) &&
-                        (!recipe.requiresInDrop || TrackSignalOps.effectiveDrops(inTrack).any { abs(it.timeMs - buildEnd) <= inBarMs })
-                    ) {
-                        anchors += CueAnchor(buildStart, ENTRY_BUILDUP_TAG, dropMs = buildEnd, preRollBars = buildBars)
+                    // vc103: a verified buildup must not be entered from inside the quiet
+                    // mellow opening. F1 in particular can otherwise pre-roll its drop from a
+                    // low-energy bar and drag a high-energy outgoing deck into silence.
+                    val liftAtBuild = TrackSignalOps.hasHigherEnergyBuildupOrGroove(
+                        inTrack, inBarMs, (djLevel.maxEntrySkipSec * 1000.0).toLong(),
+                    )
+                    val buildEntryEnergy = TrackSignalOps.meanEnergyInWindow(
+                        inTrack, buildStart, min(inSafeEnd, buildStart + 4L * inBarMs),
+                    )
+                    val quietBuildStart = liftAtBuild && (buildEntryEnergy == null || buildEntryEnergy < 0.52)
+                    if (!quietBuildStart) {
+                        if (!recipe.isDropRecipe) {
+                            anchors += CueAnchor(buildStart, ENTRY_BUILDUP_TAG)
+                        } else if (buildEnd < inSafeEnd && buildBars in recipe.minOverlapBars..min(16, recipe.maxPreRollBars) &&
+                            (!recipe.requiresInDrop ||
+                                TrackSignalOps.effectiveDrops(inTrack).any { abs(it.timeMs - buildEnd) <= inBarMs } ||
+                                (recipe.id == "F1" && TrackSignalOps.hasVerifiedF1BuildupArrival(inTrack)))
+                        ) {
+                            anchors += CueAnchor(buildStart, ENTRY_BUILDUP_TAG, dropMs = buildEnd, preRollBars = buildBars)
+                        }
                     }
                 }
             }
@@ -480,6 +516,7 @@ internal object CandidateGenerator {
             val firstDropMs = TrackSignalOps.effectiveDrops(inTrack).minOfOrNull { it.timeMs }
             val maxSkipMs = (djLevel.maxEntrySkipSec * 1000.0).toLong()
             val verse = TrackSignalOps.songArc(inTrack).firstVerseStartMs
+            val hasVerifiedLift = TrackSignalOps.hasHigherEnergyBuildupOrGroove(inTrack, inBarMs, maxSkipMs)
             for (drop in TrackSignalOps.effectiveDrops(inTrack).sortedBy { it.timeMs }) {
                 if (firstDropMs != null && drop.timeMs > firstDropMs + inBarMs / 2L) continue
                 val maxCapBars = if (verse == null || verse >= drop.timeMs) 32 else 24
@@ -496,8 +533,12 @@ internal object CandidateGenerator {
                         .coerceAtLeast(firstIntroDownbeat)
                     val actualPreRollBars = ((drop.timeMs - entryMs).toDouble() / inBarMs).roundToInt()
                     val pastVerse = verse != null && entryMs > maxOf(firstIntroDownbeat, verse)
+                    val entryEnergy = TrackSignalOps.meanEnergyInWindow(
+                        inTrack, entryMs, min(inSafeEnd, entryMs + 4L * inBarMs),
+                    )
+                    val quietMellowOpening = hasVerifiedLift && (entryEnergy == null || entryEnergy < 0.52)
                     if (entryMs < drop.timeMs && actualPreRollBars in 1..maxCapBars &&
-                        (!pastVerse || (entryMs - firstIntroDownbeat) <= maxSkipMs)
+                        (!pastVerse || (entryMs - firstIntroDownbeat) <= maxSkipMs) && !quietMellowOpening
                     ) {
                         anchors += CueAnchor(
                             timeMs = entryMs,
@@ -509,7 +550,7 @@ internal object CandidateGenerator {
                 }
             }
             if (recipe.requiresInDrop) {
-                return anchors.filter { TrackSignalOps.entryAllowed(inTrack, it.timeMs, true, djLevel) }
+                return anchors.filter(::entryAnchorAllowed)
                     .distinctBy { it.timeMs to it.dropMs }
             }
         }
@@ -517,6 +558,63 @@ internal object CandidateGenerator {
         if (firstIntroDownbeat < inSafeEnd) {
             val tag = if (introFloor > 0L) "Entry at intro bar 1 (post-silence)" else "Entry at intro bar 1"
             anchors += CueAnchor(firstIntroDownbeat, tag)
+        }
+
+        if (djLevel != DjLevel.SUBTLE && recipe.requiresBeatMatch) {
+            val maxSkipMs = (djLevel.maxEntrySkipSec * 1000.0).toLong()
+            val grooveArrivalMs = TrackSignalOps.firstGrooveArrivalMs(inTrack, inBarMs, maxSkipMs)
+            if (grooveArrivalMs != null) {
+                val hasLift = TrackSignalOps.hasHigherEnergyBuildupOrGroove(inTrack, inBarMs, maxSkipMs)
+                // vc103: when the track really does lift out of a mellow opening, the groove
+                // arrival itself is the entry to beat. Emitting only its 4/8-bar lead-ins let a
+                // quiet lead-in win and put the overlap back inside the muffled intro.
+                if (hasLift) {
+                    val direct = TrackSignalOps.snapToDownbeat(inTrack, grooveArrivalMs, inBarMs)
+                        .coerceAtLeast(firstIntroDownbeat)
+                    if (direct < inSafeEnd && direct > firstIntroDownbeat && direct - firstIntroDownbeat <= maxSkipMs) {
+                        anchors += CueAnchor(direct, ENTRY_GROOVE_TAG)
+                        val directOpening = TrackSignalOps.meanEnergyInWindow(
+                            inTrack, direct, min(inSafeEnd, direct + inBarMs),
+                        ) ?: 0.0
+                        // vc103: a groove arrival can sit on the tail of a ramp. Add the
+                        // first full-energy peak bar too so the planner can choose the
+                        // rock-steady, vocal-free downbeat instead of the quieter ramp bar.
+                        if (directOpening < 0.75) {
+                            val peak = TrackSignalOps.downbeatList(inTrack, inBarMs).firstOrNull { d ->
+                                d in (direct + inBarMs)..min(inSafeEnd, direct + 4L * inBarMs) &&
+                                    (TrackSignalOps.meanEnergyInWindow(inTrack, d, min(inSafeEnd, d + inBarMs)) ?: 0.0) >= 0.75
+                            }
+                            if (peak != null && peak < inSafeEnd && peak - firstIntroDownbeat <= maxSkipMs) {
+                                anchors += CueAnchor(peak, ENTRY_GROOVE_TAG)
+                            }
+                        }
+                    }
+                }
+                val precedingBuild = TrackSignalOps.effectiveBuilds(inTrack).firstOrNull {
+                    abs(it.endMs - grooveArrivalMs) <= inBarMs &&
+                        it.startMs in (grooveArrivalMs - 16L * inBarMs) until grooveArrivalMs
+                }
+                if (precedingBuild != null) {
+                    val bAnchor = TrackSignalOps.snapToDownbeat(inTrack, precedingBuild.startMs, inBarMs)
+                        .coerceAtLeast(firstIntroDownbeat)
+                    if (bAnchor < inSafeEnd && bAnchor > firstIntroDownbeat) {
+                        anchors += CueAnchor(bAnchor, ENTRY_BUILDUP_TAG)
+                    }
+                }
+                for (leadBars in intArrayOf(8, 4)) {
+                    val anchorMs = TrackSignalOps.snapToDownbeat(inTrack, grooveArrivalMs - leadBars * inBarMs, inBarMs)
+                        .coerceAtLeast(firstIntroDownbeat)
+                    val entryEnergy = TrackSignalOps.meanEnergyInWindow(
+                        inTrack, anchorMs, min(inSafeEnd, anchorMs + 4L * inBarMs),
+                    )
+                    val quietLeadIn = hasLift && (entryEnergy == null || entryEnergy < 0.52)
+                    if (!quietLeadIn && anchorMs < inSafeEnd && anchorMs > firstIntroDownbeat &&
+                        anchorMs - firstIntroDownbeat <= maxSkipMs
+                    ) {
+                        anchors += CueAnchor(anchorMs, ENTRY_GROOVE_TAG)
+                    }
+                }
+            }
         }
 
         if (djLevel != DjLevel.SUBTLE && !recipe.isDropRecipe && recipe.requiresBeatMatch) {
@@ -627,7 +725,7 @@ internal object CandidateGenerator {
             }
         }
 
-        return anchors.filter { TrackSignalOps.entryAllowed(inTrack, it.timeMs, recipe.isDropRecipe, djLevel) }
+        return anchors.filter(::entryAnchorAllowed)
             .distinctBy { it.timeMs to it.dropMs }
     }
 
@@ -744,7 +842,10 @@ internal object CandidateGenerator {
                 add(recipe.minOverlapBars)
             }
         }
-        return raw.distinct().filter { it >= 1 && it.toLong() <= remainingOutMs / outBarMs }
+        // The native renderer / PlaybackPlanConcretizer materializes at most 16 overlap bars.
+        // Never propose a longer overlap (drop pre-roll anchors may request up to 32) or the
+        // planner would freeze a plan that cannot be concretized at runtime.
+        return raw.distinct().filter { it in 1..16 && it.toLong() <= remainingOutMs / outBarMs }
     }
 
     private fun computeSwapMs(

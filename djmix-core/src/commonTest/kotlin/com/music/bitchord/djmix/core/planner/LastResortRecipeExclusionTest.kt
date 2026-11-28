@@ -70,8 +70,9 @@ class LastResortRecipeExclusionTest {
 
     @Test
     fun allPreferredExcludedReturnsTypedRefusalAndNeverRevivesS4_subtle() {
+        // vc103: last-resort preference is now S2/S1/S4/S5 on beatmatchable pairs.
         val outcome = PairPlanner.planLastResortMusicalExit(
-            lastResortRequest(DjLevel.SUBTLE, excludedRecipeIds = setOf("S4", "S5")),
+            lastResortRequest(DjLevel.SUBTLE, excludedRecipeIds = setOf("S2", "S1", "S4", "S5")),
         )
         val refused = requireRefused(outcome)
         assertEquals(RefusalReason.CHOREOGRAPHY_UNAVAILABLE, refused.reason)
@@ -82,7 +83,7 @@ class LastResortRecipeExclusionTest {
     @Test
     fun allPreferredExcludedReturnsTypedRefusalAndNeverRevivesS4_club() {
         val outcome = PairPlanner.planLastResortMusicalExit(
-            lastResortRequest(DjLevel.CLUB, excludedRecipeIds = setOf("C2", "S4", "S5")),
+            lastResortRequest(DjLevel.CLUB, excludedRecipeIds = setOf("S2", "S1", "C2", "S4", "S5")),
         )
         val refused = requireRefused(outcome)
         assertEquals(RefusalReason.CHOREOGRAPHY_UNAVAILABLE, refused.reason)
@@ -93,7 +94,7 @@ class LastResortRecipeExclusionTest {
     @Test
     fun allPreferredExcludedReturnsTypedRefusalAndNeverRevivesS4_festival() {
         val outcome = PairPlanner.planLastResortMusicalExit(
-            lastResortRequest(DjLevel.FESTIVAL, excludedRecipeIds = setOf("C2", "S4", "S5")),
+            lastResortRequest(DjLevel.FESTIVAL, excludedRecipeIds = setOf("S2", "S1", "C2", "S4", "S5")),
         )
         val refused = requireRefused(outcome)
         assertEquals(RefusalReason.CHOREOGRAPHY_UNAVAILABLE, refused.reason)
@@ -102,65 +103,65 @@ class LastResortRecipeExclusionTest {
     }
 
     @Test
-    fun excludedC2WhileS4AllowedKeepsS4_club() {
+    fun excludedC2StillPicksBeatmatchedS2_club() {
         val plan = requireOk(
             PairPlanner.planLastResortMusicalExit(
                 lastResortRequest(DjLevel.CLUB, excludedRecipeIds = setOf("C2")),
             ),
         )
-        assertEquals("S4", plan.recipeId)
+        assertEquals("S2", plan.recipeId)
         assertTrue(plan.isLastResort)
     }
 
     @Test
-    fun excludedC2WhileS4AllowedKeepsS4_festival() {
+    fun excludedC2StillPicksBeatmatchedS2_festival() {
         val plan = requireOk(
             PairPlanner.planLastResortMusicalExit(
                 lastResortRequest(DjLevel.FESTIVAL, excludedRecipeIds = setOf("C2")),
             ),
         )
-        assertEquals("S4", plan.recipeId)
+        assertEquals("S2", plan.recipeId)
         assertTrue(plan.isLastResort)
     }
 
     @Test
-    fun excludedS4ChoosesRemainingAllowedS5_subtle() {
+    fun excludedS4ChoosesRemainingAllowedS2_subtle() {
         val plan = requireOk(
             PairPlanner.planLastResortMusicalExit(
                 lastResortRequest(DjLevel.SUBTLE, excludedRecipeIds = setOf("S4")),
             ),
         )
-        assertEquals("S5", plan.recipeId)
+        assertEquals("S2", plan.recipeId)
         assertTrue(plan.isLastResort)
     }
 
     @Test
-    fun excludedS4ChoosesRemainingAllowedC2_clubAndFestival() {
+    fun excludedS4ChoosesBeatmatchedS2_clubAndFestival() {
         val club = requireOk(
             PairPlanner.planLastResortMusicalExit(
                 lastResortRequest(DjLevel.CLUB, excludedRecipeIds = setOf("S4")),
             ),
         )
-        assertEquals("C2", club.recipeId)
+        assertEquals("S2", club.recipeId)
 
         val festival = requireOk(
             PairPlanner.planLastResortMusicalExit(
                 lastResortRequest(DjLevel.FESTIVAL, excludedRecipeIds = setOf("S4")),
             ),
         )
-        assertEquals("C2", festival.recipeId)
+        assertEquals("S2", festival.recipeId)
     }
 
     @Test
-    fun emptyExclusionsPreservesOriginalFirstChoice() {
+    fun emptyExclusionsPreservesBeatmatchedFirstChoice() {
         val subtle = requireOk(PairPlanner.planLastResortMusicalExit(lastResortRequest(DjLevel.SUBTLE, emptySet())))
-        assertEquals("S4", subtle.recipeId)
+        assertEquals("S2", subtle.recipeId)
 
         val club = requireOk(PairPlanner.planLastResortMusicalExit(lastResortRequest(DjLevel.CLUB, emptySet())))
-        assertEquals("C2", club.recipeId)
+        assertEquals("S2", club.recipeId)
 
         val festival = requireOk(PairPlanner.planLastResortMusicalExit(lastResortRequest(DjLevel.FESTIVAL, emptySet())))
-        assertEquals("C2", festival.recipeId)
+        assertEquals("S2", festival.recipeId)
     }
 
     @Test
@@ -173,13 +174,13 @@ class LastResortRecipeExclusionTest {
                 ),
             ),
         )
-        assertEquals("C2", planWithArbitrary.recipeId)
+        assertEquals("S2", planWithArbitrary.recipeId)
 
         val exactExcluded = requireOk(
             PairPlanner.planLastResortMusicalExit(
                 lastResortRequest(
                     DjLevel.CLUB,
-                    excludedRecipeIds = setOf("C2", "random", "s4"),
+                    excludedRecipeIds = setOf("S2", "S1", "C2", "random", "s4"),
                 ),
             ),
         )
@@ -187,19 +188,19 @@ class LastResortRecipeExclusionTest {
     }
 
     @Test
-    fun excludedS4WithS5AllowedPicksS5WhenC2AlsoExcluded_clubFestival() {
+    fun excludedS4WithC2AlsoExcludedStillPicksBeatmatchedS2_clubFestival() {
         val club = requireOk(
             PairPlanner.planLastResortMusicalExit(
                 lastResortRequest(DjLevel.CLUB, excludedRecipeIds = setOf("C2", "S4")),
             ),
         )
-        assertEquals("S5", club.recipeId)
+        assertEquals("S2", club.recipeId)
 
         val festival = requireOk(
             PairPlanner.planLastResortMusicalExit(
                 lastResortRequest(DjLevel.FESTIVAL, excludedRecipeIds = setOf("C2", "S4")),
             ),
         )
-        assertEquals("S5", festival.recipeId)
+        assertEquals("S2", festival.recipeId)
     }
 }

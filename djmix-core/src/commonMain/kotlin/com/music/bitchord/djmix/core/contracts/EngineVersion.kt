@@ -28,9 +28,9 @@ enum class DjLevel(
     /** Maximum tempo-stretch ratio allowed for beat-matched recipes (e.g. 0.08 = 8%). */
     val maxStretch: Double,
 ) {
-    SUBTLE(0.6f, 1, 0.0, -0.10, 0.03),
-    CLUB(0.85f, 2, 32.0, 0.0, 0.06),
-    FESTIVAL(1.0f, 3, 64.0, 0.10, 0.08),
+    SUBTLE(0.6f, 1, 0.0, -0.10, 0.04),
+    CLUB(0.85f, 2, 32.0, 0.0, 0.09),
+    FESTIVAL(1.0f, 3, 64.0, 0.10, 0.12),
     ;
 
     /** True when this level is at least as permissive as [other]. */

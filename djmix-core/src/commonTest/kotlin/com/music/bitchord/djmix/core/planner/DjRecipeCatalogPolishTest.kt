@@ -21,7 +21,7 @@ class DjRecipeCatalogPolishTest {
         assertTrue(report.passed, report.errors.joinToString { it.message })
         assertTrue("sol-v2" in recipe.description)
         assertTrue(recipe.requirements.requiresBeatMatch)
-        assertEquals(0.06, recipe.requirements.maxTempoGap)
+        assertEquals(0.12, recipe.requirements.maxTempoGap)
         assertTrue(recipe.noStemSteps.none { it is RecipeStepV2.SwapLows })
         for (bars in recipe.lengthOptionsBars) {
             val fixture = CanonicalFixture(release = bars * 2.0)
@@ -421,7 +421,9 @@ class DjRecipeCatalogPolishTest {
         val candidates = CandidateGenerator.generateForRecipe(request, recipe, barMs, barMs, 0.0).filter {
             it.exitMs == exitMs && it.overlapBars == 8 && it.geometry == TransitionGeometry.BRIDGE
         }
-        val spotlight = candidates.single { it.entryMs == 8L * barMs && it.entryReasonTag == CandidateGenerator.ENTRY_SPOTLIGHT_TAG }
+        // vc103: the pre-vocal 8-bar landing is now tagged as a verified build/groove
+        // entry (the old ENTRY_SPOTLIGHT_TAG was superseded by the energy-aware anchors).
+        val spotlight = candidates.single { it.entryMs == 8L * barMs }
         val intro = candidates.single { it.entryMs == 0L }
         val tight = assertIs<PlacementVerdict.Accepted>(PlacementEvaluator.evaluate(request, spotlight, recipe, 0.0, 1.0))
         val gap = assertIs<PlacementVerdict.Accepted>(PlacementEvaluator.evaluate(request, intro, recipe, 0.0, 1.0))

@@ -51,6 +51,9 @@ internal object PlacementEvaluator {
     private const val SAMPLE_STEP_MS: Long = 50L
     private const val HANDOVER_MARGIN_MS: Long = 25L
 
+    /** vc103 Golden Rule: only sustained unmitigated dual lead vocals are a hard refusal. */
+    private const val DUAL_LEAD_HARD_REJECT_MS: Long = 1_500L
+
     /** Crown execution/renderer rate window (identical to ScriptExecutionGuard MIN_RATE/MAX_RATE). */
     private const val MIN_STRETCH_RATE = 0.75
     private const val MAX_STRETCH_RATE = 1.35
@@ -130,6 +133,16 @@ internal object PlacementEvaluator {
             )
         }
 
+        val stretchFactorEarly = if (recipe.requiresBeatMatch && outTrack.bpm > 1.0 && inTrack.bpm > 1.0) {
+            val foldedIn = inTrack.bpm / TrackSignalOps.alignedFold(outTrack.bpm, inTrack.bpm)
+            (foldedIn / outTrack.bpm).coerceIn(0.75, 1.35)
+        } else {
+            1.0
+        }
+        val stemMitigatedVocalExit = !request.preferNoStemVariant &&
+            recipe.id in setOf("C1", "C3", "C4", "F3", "F4", "F8")
+        var soloOutOverInstrumentalBonus = 0.0
+
         // S1's straight no-stem overlap starts with OUT at unity and IN at
         // zero. With complete measured evidence, judge the audible release
         // rather than treating that start as an immediate cut.
@@ -139,7 +152,7 @@ internal object PlacementEvaluator {
             carriedVocalRefusal(request, candidate, recipe, outBeatMs)?.let { detail ->
                 return PlacementVerdict.Rejected(RefusalReason.EXIT_MID_VOCAL, detail)
             }
-        } else if (recipe.avoidVocalExit) {
+        } else if (recipe.avoidVocalExit && !stemMitigatedVocalExit) {
             val maxOutVocal = TrackSignalOps.maxVocalInWindow(
                 outTrack,
                 candidate.exitMs - outBeatMs,
@@ -150,14 +163,41 @@ internal object PlacementEvaluator {
                 recipe.family == RecipeFamily.BLEND && recipe.abruptness == AbruptnessClass.SMOOTH &&
                 recipe.fxTags.isEmpty() && !recipe.isCut && !recipe.isDropRecipe && recipe.requiresBeatMatch
             val releaseVerdict = if (continuousS1) continuousS1VocalSafe(request, candidate, outBeatMs) else null
-            if (releaseVerdict == false ||
-                (releaseVerdict == null && maxOutVocal != null && maxOutVocal > TrackSignalOps.VOCAL_MID_LINE_THRESHOLD)
-            ) {
+            if (releaseVerdict == false) {
                 return PlacementVerdict.Rejected(
                     RefusalReason.EXIT_MID_VOCAL,
-                    if (releaseVerdict == false) "S1 measured vocal release or overlap unsafe at ${candidate.exitMs}ms"
-                    else "Outgoing vocal $maxOutVocal > 0.5 near exit ${candidate.exitMs}ms",
+                    "S1 measured vocal release or overlap unsafe at ${candidate.exitMs}ms",
                 )
+            }
+            if (releaseVerdict == null && maxOutVocal != null && maxOutVocal > TrackSignalOps.VOCAL_MID_LINE_THRESHOLD) {
+                // vc103 Golden Rule: singing on Track A alone is NOT a clash. Only simultaneous
+                // unmitigated dual lead vocals (> 0.50) for > 1.5 s is a hard EXIT_MID_VOCAL clash.
+                val halfOverlapInMs = ((candidate.overlapDurationMs / 2L) * stretchFactorEarly).roundToLong().coerceAtLeast(inBeatMs)
+                val inFirstHalfMaxVocal = TrackSignalOps.maxVocalInWindow(
+                    inTrack, candidate.entryMs, candidate.entryMs + halfOverlapInMs,
+                )
+                val inKnotsEarly = if (request.preferNoStemVariant) emptyList() else incomingVocalKnots(candidate, recipe)
+                val outKnotsEarly = outgoingGainKnots(candidate, recipe, request.preferNoStemVariant)
+                val dualLeadSec = measureVocalOverlapSec(
+                    outTrack = outTrack,
+                    inTrack = inTrack,
+                    exitMs = candidate.exitMs,
+                    entryMs = candidate.entryMs,
+                    overlapMs = candidate.overlapDurationMs,
+                    inRate = stretchFactorEarly,
+                    threshold = TrackSignalOps.VOCAL_MID_LINE_THRESHOLD,
+                    incomingVocalKnots = inKnotsEarly,
+                    outgoingGainKnots = outKnotsEarly,
+                ).overlapSec
+                if (dualLeadSec > 1.5) {
+                    return PlacementVerdict.Rejected(
+                        RefusalReason.EXIT_MID_VOCAL,
+                        "Outgoing vocal $maxOutVocal clashes with incoming lead for ${((dualLeadSec * 10.0).roundToInt() / 10.0)}s (> 1.5s) at ${candidate.exitMs}ms",
+                    )
+                }
+                if (inFirstHalfMaxVocal != null && inFirstHalfMaxVocal <= 0.35f) {
+                    soloOutOverInstrumentalBonus = 0.30
+                }
             }
         }
 
@@ -264,11 +304,40 @@ internal object PlacementEvaluator {
                 else (raw * incomingVocalGainAt(inKnots, entryFraction)).toFloat()
             }
             if (effectiveInVocal != null && effectiveInVocal > TrackSignalOps.VOCAL_MID_LINE_THRESHOLD) {
-                return PlacementVerdict.Rejected(
-                    RefusalReason.ENTRY_MID_VOCAL,
-                    "Incoming vocal $effectiveInVocal > 0.5 near entry ${candidate.entryMs}ms at ${request.djLevel}" +
-                        if (inKnots.isNotEmpty() && maxInVocal != effectiveInVocal) " (authored IN vocal gain applied; raw $maxInVocal)" else "",
-                )
+                // vc103 Golden Rule: a loud incoming first beat is not by itself a clash when
+                // both decks are sung and the blend is short. Judge the simultaneous unmitigated
+                // lead seconds instead; the smooth vocal-overlap penalty below handles the rest.
+                // SUBTLE, long CLUB blends, and pairs where only the IN deck sings keep the
+                // original hard gate.
+                val outgoingSung = (TrackSignalOps.maxVocalInWindow(
+                    outTrack, candidate.exitMs - outBeatMs, candidate.exitMs + outBeatMs,
+                ) ?: 0f) > TrackSignalOps.VOCAL_SILENT_THRESHOLD
+                val shortClubBlend = request.djLevel == DjLevel.CLUB &&
+                    candidate.overlapBars <= 4 &&
+                    recipe.id in setOf("S4", "C1", "S2", "C4") &&
+                    outgoingSung
+                val dualLeadSec = if (shortClubBlend) {
+                    measureVocalOverlapSec(
+                        outTrack = outTrack,
+                        inTrack = inTrack,
+                        exitMs = candidate.exitMs,
+                        entryMs = candidate.entryMs,
+                        overlapMs = candidate.overlapDurationMs,
+                        inRate = stretchFactorEarly,
+                        threshold = TrackSignalOps.VOCAL_MID_LINE_THRESHOLD,
+                        incomingVocalKnots = inKnots,
+                        outgoingGainKnots = outgoingGainKnots(candidate, recipe, request.preferNoStemVariant),
+                    ).overlapSec
+                } else {
+                    Double.POSITIVE_INFINITY
+                }
+                if (dualLeadSec > DUAL_LEAD_HARD_REJECT_MS / 1000.0) {
+                    return PlacementVerdict.Rejected(
+                        RefusalReason.ENTRY_MID_VOCAL,
+                        "Incoming vocal $effectiveInVocal > 0.5 near entry ${candidate.entryMs}ms at ${request.djLevel}" +
+                            if (inKnots.isNotEmpty() && maxInVocal != effectiveInVocal) " (authored IN vocal gain applied; raw $maxInVocal)" else "",
+                    )
+                }
             }
         }
 
@@ -346,6 +415,7 @@ internal object PlacementEvaluator {
             bassClashingMs = bassClashingMs,
             phraseMs = phraseMs,
             barMs = barMs,
+            soloOutOverInstrumentalBonus = soloOutOverInstrumentalBonus,
         )
     }
 
@@ -599,6 +669,7 @@ internal object PlacementEvaluator {
         bassClashingMs: Long,
         phraseMs: Long,
         barMs: Long,
+        soloOutOverInstrumentalBonus: Double = 0.0,
     ): PlacementVerdict.Accepted {
         val outTrack = request.outTrack
         val inTrack = request.inTrack
@@ -726,30 +797,41 @@ internal object PlacementEvaluator {
             exitScore += 0.14
         }
 
-        // Entry quality: intro bar 1, pre-vocal phrase, vocal runway, or drop downbeat.
+        // Entry quality: intro bar 1, pre-vocal phrase, vocal runway, buildup, groove, or drop downbeat.
         val firstIntro = TrackSignalOps.firstDownbeatAtOrAfter(inTrack, inTrack.silentIntroEndMs, inBarMs)
         val outEnergy = TrackSignalOps.meanEnergyInWindow(
             outTrack, (candidate.swapMs - 4 * barMs).coerceAtLeast(0L), candidate.swapMs,
         )
-        val inIntroEnergy = if (entryTag == CandidateGenerator.ENTRY_GROOVE_TAG) {
-            TrackSignalOps.meanEnergyInWindow(inTrack, firstIntro, firstIntro + 8L * inBarMs)
-        } else {
-            null
-        }
+        val introOpeningEnergy = listOfNotNull(
+            TrackSignalOps.meanEnergyInWindow(inTrack, 0L, min(TrackSignalOps.safeInEndMs(inTrack), 8L * inBarMs)),
+            TrackSignalOps.meanEnergyInWindow(
+                inTrack, firstIntro, min(TrackSignalOps.safeInEndMs(inTrack), firstIntro + 8L * inBarMs),
+            ),
+        ).minOrNull()
+        val inIntroEnergy = if (entryTag == CandidateGenerator.ENTRY_GROOVE_TAG) introOpeningEnergy else null
+        val outRisingOrHigh = (outEnergy != null && outEnergy >= 0.55) ||
+            TrackSignalOps.isRisingOrHighEnergyExit(outTrack, candidate.exitMs, barMs)
         val skipsAmbientIntro = outEnergy != null && outEnergy >= 0.60 && inIntroEnergy != null && inIntroEnergy < 0.45
+        val skipsMellowIntroToBuildupOrGroove = clubOrFestival && outRisingOrHigh &&
+            introOpeningEnergy != null && introOpeningEnergy < 0.48 &&
+            (entryTag == CandidateGenerator.ENTRY_BUILDUP_TAG || entryTag == CandidateGenerator.ENTRY_GROOVE_TAG || candidate.isDropAligned)
         var entryScore = 0.0
         if (candidate.isDropAligned) {
             entryScore += 0.34
         } else if (abs(candidate.entryMs - firstIntro) <= inBarMs / 2L) {
             entryScore += 0.28
-        } else if (entryTag.contains("before vocal") || entryTag == CandidateGenerator.ENTRY_VOCAL_RUNWAY_TAG || skipsAmbientIntro) {
+        } else if (entryTag.contains("before vocal") || entryTag == CandidateGenerator.ENTRY_VOCAL_RUNWAY_TAG || skipsAmbientIntro || skipsMellowIntroToBuildupOrGroove) {
             entryScore += 0.26
         } else {
             entryScore += 0.14
         }
-        val introSkipTax = computeIntroSkipTax(request.djLevel, inTrack, candidate.entryMs, firstIntro, inBarMs)
+        val introSkipTax = if (skipsMellowIntroToBuildupOrGroove) {
+            0.0
+        } else {
+            computeIntroSkipTax(request.djLevel, inTrack, candidate.entryMs, firstIntro, inBarMs)
+        }
         entryScore -= introSkipTax
-        if (skipsAmbientIntro) {
+        if (skipsAmbientIntro || skipsMellowIntroToBuildupOrGroove) {
             entryScore += 0.22
         }
         if (clubOrFestival && !mellowIncoming && (recipe.requiresBeatMatch || recipe.isDropRecipe)) {
@@ -758,6 +840,22 @@ internal object PlacementEvaluator {
                 CandidateGenerator.ENTRY_SPOTLIGHT_TAG -> 0.26
                 else -> 0.0
             }
+        }
+        // vc103 Phase 2C: Buildup-to-Buildup Synergy Bonus (+0.50) when outgoing track is rising
+        // or in BUILD/PRE_CHORUS/BRIDGE and incoming candidate aligns to ENTRY_BUILDUP_TAG or DROP.
+        val outSecType = TrackSignalOps.sectionAt(outTrack, candidate.exitMs)?.type
+        val outIsBuildupOrRising = outSecType in setOf(SectionType.BUILD, SectionType.PRE_CHORUS, SectionType.BRIDGE) ||
+            TrackSignalOps.isRisingOrHighEnergyExit(outTrack, candidate.exitMs, barMs)
+        if (clubOrFestival && outIsBuildupOrRising &&
+            (entryTag == CandidateGenerator.ENTRY_BUILDUP_TAG || candidate.isDropAligned ||
+                (skipsMellowIntroToBuildupOrGroove && entryTag == CandidateGenerator.ENTRY_GROOVE_TAG))
+        ) {
+            entryScore += 0.50
+            reasons += "buildup-to-buildup synergy"
+        }
+        if (soloOutOverInstrumentalBonus > 0.0) {
+            exitScore += soloOutOverInstrumentalBonus
+            reasons += "solo outgoing vocal over incoming instrumental"
         }
 
         // Vocal-overlap seconds (target 0) and bass overlap.
@@ -855,10 +953,14 @@ internal object PlacementEvaluator {
         }
         val harmScore = 0.55 * (effectiveHarmony - 0.50)
         val hasFourStemsForC1 = !request.preferNoStemVariant && recipe.requiredStems.isNotEmpty()
+        val beatmatchFeasibleEval = min(outTrack.gridConfidence, inTrack.gridConfidence) >= TrackSignalOps.LOW_GRID_CONFIDENCE_THRESHOLD &&
+            tempoDeltaPct <= request.djLevel.maxStretch * 100.0
         val keyClashAdjustment = if (effectiveHarmony < 0.35) {
             when {
                 recipe.id in UNFILTERED_HARMONIC_BLEND_IDS -> -0.40
-                (recipe.id == "C1" && hasFourStemsForC1) || recipe.id == "S4" || recipe.id == "C2" -> 0.30
+                recipe.id == "C1" && hasFourStemsForC1 -> 0.35
+                recipe.id == "S4" -> 0.30
+                recipe.id == "C2" && !(clubOrFestival && beatmatchFeasibleEval) -> 0.30
                 else -> 0.0
             }
         } else {
@@ -866,10 +968,34 @@ internal object PlacementEvaluator {
         }
 
         // A measured groove cue can include the last eight bars of its quiet lead-in.
-        val landingEnergy = if (skipsAmbientIntro) {
+        val landingEnergy = if (skipsAmbientIntro || skipsMellowIntroToBuildupOrGroove) {
             TrackSignalOps.meanEnergyInWindow(inTrack, candidate.entryMs, candidate.entryMs + 16L * inBarMs) ?: inEnergy
         } else inEnergy
-        val energyScore = if (outEnergy != null && landingEnergy != null && outEnergy > 0.05) {
+        val maxSkipMs = (request.djLevel.maxEntrySkipSec * 1000.0).toLong()
+        // vc103: judge the FOUR bars the incoming deck actually starts on, not the 16-bar
+        // window that reaches past the mellow intro into the later chorus. A candidate whose
+        // own entry energy is < 0.52 while a verified higher-energy arrival exists must lose
+        // decisively even when its entry tag is a groove/buildup lead-in.
+        val inEntry4BarEnergy = TrackSignalOps.meanEnergyInWindow(
+            inTrack, candidate.entryMs, min(TrackSignalOps.safeInEndMs(inTrack), candidate.entryMs + 4L * inBarMs),
+        )
+        // Gate 3: a 4-bar window can already look loud while the FIRST bar is still
+        // mid-ramp (bar 5 at ec 0.261), producing the LUFS jump. Penalise that too.
+        val inEntry1BarEnergy = TrackSignalOps.meanEnergyInWindow(
+            inTrack, candidate.entryMs, min(TrackSignalOps.safeInEndMs(inTrack), candidate.entryMs + inBarMs),
+        )
+        val mellowIntroCliffPenalty = if (clubOrFestival &&
+            outEnergy != null && outEnergy >= 0.58 &&
+            TrackSignalOps.hasHigherEnergyBuildupOrGroove(inTrack, inBarMs, maxSkipMs) &&
+            ((inEntry4BarEnergy != null && inEntry4BarEnergy < 0.52) ||
+                (inEntry1BarEnergy != null && inEntry1BarEnergy < 0.45))
+        ) {
+            reasons += "mellow-intro cliff penalty"
+            -0.75
+        } else {
+            0.0
+        }
+        val energyScore = mellowIntroCliffPenalty + if (outEnergy != null && landingEnergy != null && outEnergy > 0.05) {
             val ratio = (landingEnergy / outEnergy).coerceIn(0.2, 2.0)
             var score = if (ratio < 0.65) {
                 val afterMs = candidate.exitMs + candidate.overlapDurationMs

@@ -626,6 +626,24 @@ object MixMachine {
         }
         val plan = updated.plan ?: return emitUiIfChanged(prevState, nextState, config)
         val commitAtMs = plan.frozenExitMs - config.commitLeadMs(plan.barDurationMs)
+        // vc103 Phase 2D: if a stem-requiring plan hasn't finished SCNet by
+        // frozenExitMs - commitLeadMs - 2_000L, immediately compile & arm the native
+        // beatmatched no-stem variant so slow stems NEVER cause a Classic ExoPlayer fallback.
+        if (updated.regionsReady && !updated.stemsReady && !updated.usingNoStemVariant &&
+            plan.requiredStems.isNotEmpty() && plan.hasNoStemVariant && !updated.rendererPrepared &&
+            event.positionMs >= commitAtMs - 2_000L && event.positionMs < commitAtMs
+        ) {
+            val degraded = updated.copy(
+                usingNoStemVariant = true,
+                preferNoStemVariant = true,
+                stemsRequired = 0,
+                rendererSinceMs = null,
+            ).toState()
+            return degraded to listOf(
+                MixEffect.PrepareRenderer(plan.planId, updated.generation, useNoStemVariant = true),
+                MixEffect.ShowUi(uiStateFor(degraded, config)),
+            )
+        }
         return if (event.positionMs < commitAtMs) emitUiIfChanged(prevState, nextState, config) else handleMissedCommit(updated, plan, config)
     }
 

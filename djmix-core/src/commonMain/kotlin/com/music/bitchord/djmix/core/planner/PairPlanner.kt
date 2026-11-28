@@ -24,6 +24,7 @@ object PairPlanner {
 
     private const val ABRUPT_COOLDOWN_TRANSITIONS: Int = 8
     private const val VARIETY_RECENT_WINDOW: Int = 3
+    private const val VARIETY_RECENT5_WINDOW: Int = 5
     private const val FX_HISTORY_WINDOW: Int = 6
     private const val TASTE_WEIGHT_CAP: Double = 0.30
     private val EXPRESSIVE_FESTIVAL_IDS = setOf("F1", "F3", "F4", "F6", "F8", "F10", "F11", "C5", "C7", "C8", "C9")
@@ -82,6 +83,9 @@ object PairPlanner {
         val outGenre = TrackSignalOps.resolveGenre(request.outGenus, request.outTrack)
         val inGenre = TrackSignalOps.resolveGenre(request.inGenus, request.inTrack)
         val genreChanged = outGenre != null && inGenre != null && outGenre != inGenre
+        val beatmatchFeasible = gridConf >= TrackSignalOps.LOW_GRID_CONFIDENCE_THRESHOLD &&
+            tempoDeltaPct <= request.djLevel.maxStretch * 100.0 &&
+            outGenre != "BALLAD"
         val harmonyScore = CamelotKey.compatibilityScore(
             request.outTrack.keyCamelot,
             request.inTrack.keyCamelot,
@@ -111,6 +115,7 @@ object PairPlanner {
                 tempoDeltaPct = tempoDeltaPct,
                 gridConf = gridConf,
                 genreChanged = genreChanged,
+                beatmatchFeasible = beatmatchFeasible,
             )
             if (recipeRefusal != null) {
                 anyLevelRefusals += recipeRefusal
@@ -167,7 +172,10 @@ object PairPlanner {
                         if (bestAnyForRecipe == null || recipeScore.totalScore > bestAnyForRecipe.totalScore + 1e-9) {
                             bestAnyForRecipe = recipeScore
                         }
-                        if (verdict.effectiveVocalOverlapSec <= 2.0 &&
+                        val cleanEligible = verdict.effectiveVocalOverlapSec <= 2.0 &&
+                            "mellow-intro cliff penalty" !in verdict.reasons &&
+                            (!(request.djLevel != DjLevel.SUBTLE && beatmatchFeasible) || recipe.requiresBeatMatch || tempoDeltaPct <= 4.0)
+                        if (cleanEligible &&
                             (bestCleanForRecipe == null || recipeScore.totalScore > bestCleanForRecipe.totalScore + 1e-9)
                         ) {
                             bestCleanForRecipe = recipeScore
@@ -258,16 +266,44 @@ object PairPlanner {
             "No downbeat remains past position ${request.positionMs}ms before safe end ${outSafeEnd}ms",
         )
 
-        val remainingOutMs = outSafeEnd - lastDownbeatMs
-        val overlapBars = min(4, (remainingOutMs / outBarMs).toInt()).coerceAtLeast(1)
-        val overlapMs = min(overlapBars * outBarMs, remainingOutMs).coerceAtLeast(1L)
-        val swapMs = (lastDownbeatMs + min(outBarMs, overlapMs)).coerceAtMost(lastDownbeatMs + overlapMs)
+        val tempoDeltaPct = TrackSignalOps.tempoDeltaPct(outTrack.bpm, inTrack.bpm)
+        val gridConf = min(outTrack.gridConfidence, inTrack.gridConfidence)
+        val outGenre = TrackSignalOps.resolveGenre(request.outGenus, outTrack)
+        val beatmatchFeasible = gridConf >= TrackSignalOps.LOW_GRID_CONFIDENCE_THRESHOLD &&
+            tempoDeltaPct <= request.djLevel.maxStretch * 100.0 &&
+            outGenre != "BALLAD"
 
-        val entryMs = TrackSignalOps.firstDownbeatAtOrAfter(
+        val remainingOutMs = outSafeEnd - lastDownbeatMs
+        val overlapBars = min(if (beatmatchFeasible) 8 else 4, (remainingOutMs / outBarMs).toInt()).coerceAtLeast(1)
+        val overlapMs = min(overlapBars * outBarMs, remainingOutMs).coerceAtLeast(1L)
+        val swapMs = (lastDownbeatMs + min(if (beatmatchFeasible) overlapMs / 2L else outBarMs, overlapMs))
+            .coerceAtMost(lastDownbeatMs + overlapMs)
+
+        val firstIntroMs = TrackSignalOps.firstDownbeatAtOrAfter(
             inTrack,
             inTrack.silentIntroEndMs.coerceAtLeast(0L),
             inBarMs,
         )
+        // vc103: never hardcode mellow intro bar 1 when Track A exits high-energy and Track B
+        // has a verified buildup/groove after a mellow intro.
+        val maxSkipMs = (request.djLevel.maxEntrySkipSec * 1000.0).toLong()
+        val (entryMs, entryTag) = if (request.djLevel != DjLevel.SUBTLE &&
+            TrackSignalOps.isRisingOrHighEnergyExit(outTrack, lastDownbeatMs, outBarMs) &&
+            TrackSignalOps.hasHigherEnergyBuildupOrGroove(inTrack, inBarMs, maxSkipMs)
+        ) {
+            val hb = TrackSignalOps.headBuildup(inTrack)?.startMs
+                ?.let { TrackSignalOps.snapToDownbeat(inTrack, it, inBarMs).coerceAtLeast(firstIntroMs) }
+            val grooveLead = TrackSignalOps.firstGrooveArrivalMs(inTrack, inBarMs, maxSkipMs)
+                ?.let { TrackSignalOps.snapToDownbeat(inTrack, it - 4L * inBarMs, inBarMs).coerceAtLeast(firstIntroMs) }
+            val target = hb ?: grooveLead ?: firstIntroMs
+            if (target in firstIntroMs until inSafeEnd && target - firstIntroMs <= maxSkipMs) {
+                target to (if (hb != null) CandidateGenerator.ENTRY_BUILDUP_TAG else CandidateGenerator.ENTRY_GROOVE_TAG)
+            } else {
+                firstIntroMs to "Entry at intro bar 1"
+            }
+        } else {
+            firstIntroMs to "Entry at intro bar 1"
+        }
         if (entryMs < inTrack.silentIntroEndMs || entryMs >= inSafeEnd) {
             return MixOutcome.Refused(
                 RefusalReason.HANDOFF_PCM_BEFORE_PROTECTED_EVENT,
@@ -275,7 +311,7 @@ object PairPlanner {
             )
         }
 
-        val recipe = selectLastResortRecipe(request)
+        val recipe = selectLastResortRecipe(request, beatmatchFeasible)
             ?: return MixOutcome.Refused(
                 RefusalReason.CHOREOGRAPHY_UNAVAILABLE,
                 "No allowed last-resort recipe for ${request.djLevel} (excluded=${request.excludedRecipeIds.sorted().joinToString(",")})",
@@ -287,12 +323,18 @@ object PairPlanner {
             overlapBars = overlapBars,
             overlapDurationMs = overlapMs,
             barDurationMs = outBarMs,
-            geometry = TransitionGeometry.STRAIGHT,
+            geometry = if (recipe.requiresBeatMatch) TransitionGeometry.BRIDGE else TransitionGeometry.STRAIGHT,
             exitReasonTag = "Last phrase downbeat",
-            entryReasonTag = "Entry at intro bar 1",
+            entryReasonTag = entryTag,
         )
 
-        PlacementEvaluator.qualifyHandoff(request, candidate, recipe, inRate = 1.0)?.let { refusal ->
+        val stretchFactor = if (recipe.requiresBeatMatch && outTrack.bpm > 1.0 && inTrack.bpm > 1.0) {
+            val foldedIn = inTrack.bpm / TrackSignalOps.alignedFold(outTrack.bpm, inTrack.bpm)
+            (foldedIn / outTrack.bpm).coerceIn(0.75, 1.35)
+        } else {
+            1.0
+        }
+        PlacementEvaluator.qualifyHandoff(request, candidate, recipe, inRate = stretchFactor)?.let { refusal ->
             return MixOutcome.Refused(RefusalReason.HANDOFF_PCM_BEFORE_PROTECTED_EVENT, refusal)
         }
 
@@ -307,7 +349,7 @@ object PairPlanner {
             candidate = candidate,
             totalScore = 0.5,
             tasteAdjustment = 0.0,
-            placementReasons = listOf("Last-resort musical exit on final phrase downbeat · Entry at intro bar 1"),
+            placementReasons = listOf("Last-resort musical exit on final phrase downbeat · $entryTag"),
             summaryReason = summary.reason,
         )
 
@@ -315,7 +357,7 @@ object PairPlanner {
             buildPlan(
                 request = request,
                 winner = evaluated,
-                tempoDeltaPct = TrackSignalOps.tempoDeltaPct(outTrack.bpm, inTrack.bpm),
+                tempoDeltaPct = tempoDeltaPct,
                 topScores = listOf(summary),
                 isLastResort = true,
                 nextEligiblePhraseMs = null,
@@ -330,7 +372,21 @@ object PairPlanner {
         tempoDeltaPct: Double,
         gridConf: Float,
         genreChanged: Boolean,
+        beatmatchFeasible: Boolean,
     ): Pair<RefusalReason, String>? {
+        // vc103 Phase 2A: hard-forbid S5 (Simple Fade) and unbeatmatched C2 on beatmatchable
+        // CLUB / FESTIVAL pairs so the planner cannot chicken out of beatmatching.
+        if (request.djLevel != DjLevel.SUBTLE && beatmatchFeasible) {
+            if (recipe.id == "S5") {
+                return RefusalReason.NO_ELIGIBLE_BOUNDARY to
+                    "S5: simple fade disallowed on beatmatchable ${request.djLevel} pair"
+            }
+            if (!recipe.requiresBeatMatch && recipe.id == "C2") {
+                return RefusalReason.NO_ELIGIBLE_BOUNDARY to
+                    "C2: unbeatmatched filter wash disallowed on beatmatchable ${request.djLevel} pair"
+            }
+        }
+
         if (recipe.abruptness == AbruptnessClass.ABRUPT) {
             if (request.djLevel != DjLevel.FESTIVAL) {
                 return RefusalReason.ABRUPT_DISALLOWED to "${recipe.id}: abrupt moves are Festival-only"
@@ -387,7 +443,11 @@ object PairPlanner {
         }
 
         if (recipe.isDropRecipe && recipe.requiresInDrop && TrackSignalOps.effectiveDrops(request.inTrack).isEmpty()) {
-            return RefusalReason.NO_INCOMING_DROP to "${recipe.id}: no incoming drop event"
+            // vc103 Phase 2C: allow F1 when Track B has a verified headBuildup into >= 0.68 arrival.
+            val f1BuildupUnlocked = recipe.id == "F1" && TrackSignalOps.hasVerifiedF1BuildupArrival(request.inTrack)
+            if (!f1BuildupUnlocked) {
+                return RefusalReason.NO_INCOMING_DROP to "${recipe.id}: no incoming drop event"
+            }
         }
 
         if (recipe.requiresOutDrop && TrackSignalOps.effectiveDrops(request.outTrack).isEmpty()) {
@@ -412,7 +472,6 @@ object PairPlanner {
     ): EvaluatedRecipeCandidate {
         val levelMatchBonus = when {
             recipe.level == request.djLevel -> 0.12
-            request.djLevel == DjLevel.FESTIVAL && recipe.id == "C2" -> 0.08
             request.djLevel == DjLevel.CLUB && recipe.level == DjLevel.SUBTLE -> 0.04
             else -> 0.0
         }
@@ -454,11 +513,15 @@ object PairPlanner {
 
         val genreBonus = outGenre?.let { recipe.genreAffinity[it] } ?: (recipe.genreAffinity["UNKNOWN"] ?: 0.0)
 
-        // Variety: penalize last 3 recipes and boost underrepresented fxTags.
+        // Variety: penalize recent recipes and boost underrepresented fxTags. F1/F11 carry
+        // drop/level/festival craft bonuses large enough to beat a weak repeat tax, so the
+        // immediately-previous, last-3 and last-5 tiers are weighted progressively.
         val recent3 = request.recentRecipeIds.takeLast(VARIETY_RECENT_WINDOW)
+        val recent5 = request.recentRecipeIds.takeLast(VARIETY_RECENT5_WINDOW)
         val repeatPenalty = when {
-            request.recentRecipeIds.lastOrNull() == recipe.id -> 0.38
-            recipe.id in recent3 -> 0.22
+            request.recentRecipeIds.lastOrNull() == recipe.id -> 1.15
+            recipe.id in recent3 -> 0.90
+            recipe.id in recent5 -> 0.55
             else -> 0.0
         }
         val unseenFxCount = recipe.fxTags.count { (recentFxCounts[it] ?: 0) == 0 }
@@ -473,23 +536,33 @@ object PairPlanner {
         val tasteAdjustment = if (rawTaste.isFinite()) rawTaste.coerceIn(-TASTE_WEIGHT_CAP, TASTE_WEIGHT_CAP) else 0.0
 
         val dropBoost = when {
-            candidate.isBuildToDropRide && candidate.isDropAligned && recipe.isDropRecipe -> 0.26
+            // vc103 Energy-Arc Landing: a verified build ride into the incoming drop is the
+            // premier craft and must outrank a plain 16-bar drop-to-drop overlap.
+            candidate.isBuildToDropRide && candidate.isDropAligned && recipe.isDropRecipe -> 0.34
             candidate.isDropAligned && recipe.isDropRecipe -> 0.18
             else -> 0.0
         }
 
         var festivalCraftBonus = 0.0
         var buildupLandingBonus = 0.0
-        if (request.djLevel == DjLevel.FESTIVAL && healthyGrid && tempoDeltaPct <= 8.0) {
+        if (request.djLevel == DjLevel.FESTIVAL && healthyGrid && tempoDeltaPct <= request.djLevel.maxStretch * 100.0) {
             val barMs = candidate.barDurationMs
             val inBarMs = TrackSignalOps.barDurationMs(request.inTrack)
             val outEnergy = TrackSignalOps.meanEnergyInWindow(request.outTrack, candidate.swapMs - 4L * barMs, candidate.swapMs)
             val inEnergy = TrackSignalOps.meanEnergyInWindow(request.inTrack, candidate.entryMs, candidate.entryMs + 8L * inBarMs)
             if ((outEnergy == null || outEnergy >= 0.48) && (inEnergy == null || inEnergy >= 0.48)) {
-                if (effectiveHarmony >= 0.60 && effectiveVocalOverlapSec <= 0.05 &&
+                if (effectiveHarmony >= 0.50 && effectiveVocalOverlapSec <= 0.05 &&
                     recipe.requiresBeatMatch && recipe.id in EXPRESSIVE_FESTIVAL_IDS
                 ) {
                     festivalCraftBonus = 0.10
+                }
+                // vc103: reward 16-bar craft on normal overlaps, but never let it outrank a
+                // verified outgoing-build ride into the incoming drop (that ride has its own
+                // dropBoost and is the higher form of buildup-to-buildup craft).
+                if (effectiveHarmony >= 0.50 && candidate.overlapBars >= 16 && !candidate.isBuildToDropRide &&
+                    recipe.id in setOf("S2", "C1", "C3", "C4", "F1", "F3", "F4", "F8")
+                ) {
+                    festivalCraftBonus += 0.16
                 }
                 if (recipe.requiresBeatMatch && candidate.entryReasonTag == CandidateGenerator.ENTRY_BUILDUP_TAG) {
                     buildupLandingBonus = 0.14
@@ -552,10 +625,16 @@ object PairPlanner {
         }
     }
 
-    private fun selectLastResortRecipe(request: PlannerRequest): RecipeCatalogEntry? {
-        val preferredIds = when (request.djLevel) {
-            DjLevel.SUBTLE -> listOf("S4", "S5")
-            DjLevel.CLUB, DjLevel.FESTIVAL -> listOf("C2", "S4", "S5")
+    private fun selectLastResortRecipe(request: PlannerRequest, beatmatchFeasible: Boolean): RecipeCatalogEntry? {
+        val preferredIds = if (beatmatchFeasible && request.djLevel != DjLevel.SUBTLE) {
+            listOf("S2", "S1", "S4")
+        } else if (beatmatchFeasible) {
+            listOf("S2", "S1", "S4", "S5")
+        } else {
+            when (request.djLevel) {
+                DjLevel.SUBTLE -> listOf("S4", "S5")
+                DjLevel.CLUB, DjLevel.FESTIVAL -> listOf("S4", "C2", "S5")
+            }
         }
         for (id in preferredIds) {
             if (id !in request.excludedRecipeIds) {

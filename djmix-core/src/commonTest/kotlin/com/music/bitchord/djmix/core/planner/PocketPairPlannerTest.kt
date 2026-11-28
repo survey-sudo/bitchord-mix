@@ -130,9 +130,11 @@ class PocketPairPlannerTest {
                 ),
             ),
         ).value
+        // vc103: unbeatmatched C2 is hard-banned on beatmatchable CLUB pairs; the
+        // beat-locked C1 echo no-stem variant (or S4 echo-out) handles the clash.
         assertTrue(
-            noStemClub.recipeId in setOf("S4", "C2"),
-            "Expected S4 or C2 without stems at CLUB on local tritone clash, got ${noStemClub.recipeId}",
+            noStemClub.recipeId in setOf("S4", "C1"),
+            "Expected beatlocked S4 or C1 without stems at CLUB on local tritone clash, got ${noStemClub.recipeId}",
         )
     }
 
@@ -277,14 +279,29 @@ class PocketPairPlannerTest {
             ),
         )
 
-        // Plain fade (S5) at CLUB must NOT skip Verse 1 — stays at intro bar 1.
+        // vc103: plain fade (S5) is hard-banned on a beatmatchable CLUB pair — the planner
+        // must never chicken out into an unbeatmatched fade.
+        val plainFadeClub = PairPlanner.plan(
+            PlannerRequest(
+                generation = 10L,
+                outTrack = outTrack,
+                inTrack = inTrack,
+                djLevel = DjLevel.CLUB,
+                positionMs = 0L,
+                preferNoStemVariant = true,
+            ),
+            listOf(BuiltInRecipeCatalog.S5),
+        )
+        assertIs<MixOutcome.Refused>(plainFadeClub, "S5 must be refused on beatmatchable CLUB pairs")
+
+        // SUBTLE still allows S5, and it must NOT skip Verse 1 — stays at intro bar 1.
         val plainFadePlan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(
             PairPlanner.plan(
                 PlannerRequest(
                     generation = 10L,
                     outTrack = outTrack,
                     inTrack = inTrack,
-                    djLevel = DjLevel.CLUB,
+                    djLevel = DjLevel.SUBTLE,
                     positionMs = 0L,
                     preferNoStemVariant = true,
                 ),

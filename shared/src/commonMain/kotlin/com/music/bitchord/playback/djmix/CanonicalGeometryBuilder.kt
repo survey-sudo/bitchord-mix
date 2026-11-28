@@ -6,6 +6,7 @@ import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.RenderGeometryV1
 import com.music.bitchord.djmix.core.contracts.StemKind as CoreStemKind
 import com.music.bitchord.djmix.core.contracts.StemRegionRef
+import com.music.bitchord.playback.loopmix.AudioKickPhaseAligner
 import com.music.bitchord.playback.loopmix.DeckKnots
 import com.music.bitchord.playback.loopmix.LoopRegion
 import com.music.bitchord.playback.loopmix.PlaybackGeometryQualification
@@ -71,9 +72,25 @@ object CanonicalGeometryBuilder {
         require(sampleRate > 0)
         val sr = sampleRate.toDouble()
         fun frames(region: LoopRegion, trackSec: Double) = (trackSec - region.start) * sr
-        val incoming = PlaybackGeometryQualification.incomingGeometry(plan, clock, knots)
+        val phaseShiftSec = AudioKickPhaseAligner.alignIncomingKnots(plan, clock, knots, out, inn, sampleRate)
+        val alignedKnots = if (phaseShiftSec == 0.0) knots else {
+            val inPositions = knots.inPositionsSec.copyOf()
+            // ScriptExecutionGuard pins the first inbound knot to plan.frozenEntryMs (half-sample
+            // tolerance) and pins the declared initial hold. Keep knot 0 and the hold anchored;
+            // advance only from the first moving knot so every later read is phase-corrected.
+            val firstAdvancing = (1 until inPositions.size).firstOrNull { inPositions[it] > inPositions[0] + 1e-9 }
+            if (firstAdvancing != null) {
+                for (i in firstAdvancing until inPositions.size) inPositions[i] += phaseShiftSec
+            }
+            DeckKnots(
+                knots.outFrames, knots.outPositionsSec, knots.inFrames, inPositions,
+                knots.outGridSource, knots.inGridSource, knots.sampleRate,
+            )
+        }
+        val incoming = PlaybackGeometryQualification.incomingGeometry(plan, clock, alignedKnots)
         val outLoopEnd = if (plan.outLoops) plan.out.loopEnd else plan.out.loopStart
-        val inLoopEnd = if (incoming.loops) plan.inn.loopEnd else plan.inn.loopStart
+        val inLoopStart = plan.inn.loopStart + phaseShiftSec
+        val inLoopEnd = (if (incoming.loops) plan.inn.loopEnd else plan.inn.loopStart) + phaseShiftSec
         val (incomingStartMix, incomingStartTrack) = PlaybackIncomingStart.incomingStartFor(clock, incoming.handoverTrack)
         return RenderGeometryV1(
             out = DeckRenderSetupV1(
@@ -86,10 +103,10 @@ object CanonicalGeometryBuilder {
             ),
             inbound = DeckRenderSetupV1(
                 regionStartSec = inn.start, frameCount = minOf(inn.left.size, inn.right.size),
-                loopStartFrame = frames(inn, plan.inn.loopStart).roundToLong(),
+                loopStartFrame = frames(inn, inLoopStart).roundToLong(),
                 loopEndFrame = frames(inn, inLoopEnd).roundToLong(),
                 releaseAtFrame = if (incoming.loops) frames(inn, incoming.releaseTrack) else null,
-                knotFrames = knots.inFrames.toList(), knotPositions = knots.inPositionsSec.map { frames(inn, it) },
+                knotFrames = knots.inFrames.toList(), knotPositions = alignedKnots.inPositionsSec.map { frames(inn, it) },
                 runOn = true, stopAtMixSec = clock.elementAt + 2.0, prerollSec = 0.4,
                 levelGain = inLevel, fadeOutTrackSec = incoming.handoverTrack,
             ),

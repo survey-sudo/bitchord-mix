@@ -7,7 +7,7 @@
   "family": "BLEND",
   "abruptness": "SMOOTH",
   "requirements": {
-    "maxTempoGap": 0.06,
+    "maxTempoGap": 0.09,
     "requiresBeatMatch": true,
     "requiresHarmony": false,
     "genreAffinity": {

@@ -234,6 +234,24 @@ internal object TrackSignalOps {
             if (entryMs >= hb.startMs - barMs / 2L && entryMs < hb.endMs) return true
         }
 
+        val intro = firstIntroDownbeatMs(track)
+        val grooveMs = firstGrooveArrivalMs(track, barMs, 64_000L)
+        if (grooveMs != null) {
+            val lead8 = snapToDownbeat(track, grooveMs - 8L * barMs, barMs).coerceAtLeast(intro)
+            val lead4 = snapToDownbeat(track, grooveMs - 4L * barMs, barMs).coerceAtLeast(intro)
+            if (abs(entryMs - lead8) <= barMs / 2L || abs(entryMs - lead4) <= barMs / 2L || abs(entryMs - grooveMs) <= barMs / 2L) {
+                return true
+            }
+            // vc103: the groove can be a 2-bar ramp; unlock the first rock-steady peak
+            // inside the following four bars too (e.g. bar 5 at 0.378 -> bar 8 at 0.919).
+            val safeEnd = safeInEndMs(track)
+            val peakGroove = downbeatList(track, barMs).firstOrNull { d ->
+                d >= grooveMs && d <= min(safeEnd, grooveMs + 4L * barMs) &&
+                    (meanEnergyInWindow(track, d, min(safeEnd, d + barMs)) ?: 0.0) >= 0.72
+            }
+            if (peakGroove != null && abs(entryMs - peakGroove) <= barMs / 2L) return true
+        }
+
         val drops = effectiveDrops(track)
         if (drops.any { it.strength >= 0.65f && abs(it.timeMs - entryMs) <= barMs / 2L }) return true
 
@@ -254,7 +272,11 @@ internal object TrackSignalOps {
         val verse = songArc(track).firstVerseStartMs
         val skipSec = (entryMs - intro).coerceAtLeast(0L) / 1000.0
         val firstPeakMs = firstChorusOrDropMs(track, forDrop = isDrop)
-        val pastFirstPeak = firstPeakMs != null && entryMs > firstPeakMs + barMs / 2L
+        // vc103: an early drop marker sitting halfway up a mellow fade-in (< 0.45 1-bar energy)
+        // is not the real peak yet and must not veto the verified groove arrival right after it.
+        val firstPeakQuiet = firstPeakMs != null && track.energyCurve.isNotEmpty() &&
+            (meanEnergyInWindow(track, firstPeakMs, min(safeInEndMs(track), firstPeakMs + barMs)) ?: 1.0) < 0.45
+        val pastFirstPeak = firstPeakMs != null && !firstPeakQuiet && entryMs > firstPeakMs + barMs / 2L
         val verifiedUnlock = djLevel != DjLevel.SUBTLE &&
             skipSec <= djLevel.maxEntrySkipSec &&
             !pastFirstPeak &&
@@ -270,8 +292,9 @@ internal object TrackSignalOps {
         val headLimitMs = introStart + minOf(32L * barMs, 55_000L)
         // vc103: never veto headBuildup on `startMs < verseStart` — real commercial pop/EDM tracks
         // frequently have an opening verse leading into Pre-Chorus / Build 1 within 16-32 bars.
+        val minStart = (introStart - barMs / 2L).coerceAtLeast(0L)
         fun fitsHead(startMs: Long, endMs: Long): Boolean =
-            startMs >= introStart && startMs <= headLimitMs && endMs <= safeEnd && endMs - startMs >= 2L * barMs
+            startMs >= minStart && startMs <= headLimitMs && endMs <= safeEnd && endMs - startMs >= 2L * barMs
 
         effectiveBuilds(track).firstOrNull { fitsHead(it.startMs, it.endMs) }?.let { return it }
         val sections = track.structure.sections.sortedBy { it.startMs }
@@ -293,6 +316,12 @@ internal object TrackSignalOps {
         if (track.energyCurve.isNotEmpty() && barMs > 0L) {
             val downs = downbeatList(track, barMs).filter { it in introStart..min(headLimitMs, safeEnd) }
             if (downs.size >= 5) {
+                // vc103 Gate 3: check the true opening as well — `introStart` can already be
+                // past the mellow bars (silentIntroEndMs skips into the fade-in ramp).
+                val hasMellowIntro = listOfNotNull(
+                    meanEnergyInWindow(track, introStart, min(safeEnd, introStart + 8L * barMs)),
+                    meanEnergyInWindow(track, 0L, min(safeEnd, 8L * barMs)),
+                ).any { it < 0.45 }
                 var earliest: TimeRangeMs? = null
                 for (bars in intArrayOf(8, 4)) {
                     for (idx in 0 until downs.size) {
@@ -304,6 +333,21 @@ internal object TrackSignalOps {
                         if (landEnd <= e) continue
                         val landingEnergy = meanEnergyInWindow(track, e, landEnd) ?: continue
                         if (landingEnergy < 0.62) continue
+                        // vc103: a rising energy curve alone is not enough — the two bars the
+                        // incoming deck actually starts on must already carry music. A muffled
+                        // mellow intro can otherwise look like a "buildup" and be chosen as the
+                        // entry anchor (the S1 overlap then lands entirely inside the quiet
+                        // intro and fails both the entry-energy and stability gates).
+                        val openingEnergy = meanEnergyInWindow(track, s, min(e, s + 2L * barMs)) ?: continue
+                        if (openingEnergy < 0.30) continue
+                        if (hasMellowIntro) {
+                            // The FIRST bar must already carry music: a half-way-up fade-in
+                            // bar (e.g. ec 0.261) produces a loud LUFS jump on a 2-bar blend.
+                            val openingBarEnergy = meanEnergyInWindow(track, s, min(e, s + barMs)) ?: continue
+                            if (openingBarEnergy < 0.42) continue
+                            val anchorEnergy = meanEnergyInWindow(track, s, min(safeEnd, s + 4L * barMs)) ?: continue
+                            if (anchorEnergy < 0.55) continue
+                        }
                         val mid = s + (e - s) / 2L
                         val firstHalf = meanEnergyInWindow(track, s, mid) ?: continue
                         val secondHalf = meanEnergyInWindow(track, mid, e) ?: continue
@@ -335,6 +379,88 @@ internal object TrackSignalOps {
         if (after != null && after >= 0.58) return true
         val before = meanEnergyInWindow(outTrack, (exitMs - 4L * barMs).coerceAtLeast(0L), exitMs)
         return before != null && after != null && after >= before + 0.08
+    }
+
+    /**
+     * Earliest high-energy groove/chorus/drop arrival (>= 0.60) following a mellow opening
+     * (< 0.48) within [maxSkipMs] of intro start, detected from sections or energy curve.
+     */
+    fun firstGrooveArrivalMs(track: TrackAnalysisV3, barMs: Long, maxSkipMs: Long): Long? {
+        if (maxSkipMs <= 0L || barMs <= 0L) return null
+        val introStart = firstIntroDownbeatMs(track)
+        val safeEnd = safeInEndMs(track)
+        // vc103 Gate 3: `introStart` can sit past the mellow opening (silentIntroEndMs
+        // skips into the fade-in), so also measure the true 0..8-bar opening.
+        val introEnergy = listOfNotNull(
+            meanEnergyInWindow(track, 0L, min(safeEnd, 8L * barMs)),
+            meanEnergyInWindow(track, introStart, min(safeEnd, introStart + 8L * barMs)),
+        ).minOrNull() ?: return null
+        if (introEnergy >= 0.48) return null
+        val limitMs = min(safeEnd, introStart + maxSkipMs)
+
+        val grooveFloor = maxOf(introStart, 4L * barMs)
+        val secGroove = track.structure.sections
+            .filter { sec ->
+                sec.type in setOf(SectionType.DROP, SectionType.CHORUS, SectionType.HOOK, SectionType.VERSE) &&
+                    sec.startMs > grooveFloor && sec.startMs <= limitMs &&
+                    (if (sec.energy > 0f) sec.energy.toDouble() else meanEnergyInWindow(track, sec.startMs, min(safeEnd, sec.startMs + 4L * barMs)) ?: 0.0) >= 0.60 &&
+                    // vc103: a quantised `section.energy` (often a rounded 1.0 on the first VERSE)
+                    // is not evidence that the groove has actually arrived. When the measured
+                    // energy curve is available, require both the 4-bar mean and the opening
+                    // bar to already carry music, otherwise a mid-ramp bar can be selected.
+                    (track.energyCurve.isEmpty() ||
+                        ((meanEnergyInWindow(track, sec.startMs, min(safeEnd, sec.startMs + 4L * barMs)) ?: 0.0) >= 0.60 &&
+                            (meanEnergyInWindow(track, sec.startMs, min(safeEnd, sec.startMs + barMs)) ?: 0.0) >= 0.45))
+            }
+            .minOfOrNull { it.startMs }
+            ?.let { snapToDownbeat(track, it, barMs) }
+
+        fun isCurveGroove(d: Long): Boolean {
+            val four = meanEnergyInWindow(track, d, min(safeEnd, d + 4L * barMs)) ?: return false
+            if (four < 0.60) return false
+            if (track.energyCurve.isEmpty()) return true
+            val openingBar = meanEnergyInWindow(track, d, min(safeEnd, d + barMs)) ?: return false
+            return openingBar >= 0.45
+        }
+        val curveGroove = downbeatList(track, barMs)
+            .filter { it > introStart && it in grooveFloor..limitMs }
+            .firstOrNull(::isCurveGroove)
+
+        // Never let a later labelled VERSE jump past the earlier measured groove arrival.
+        return listOfNotNull(secGroove, curveGroove).minOrNull()
+    }
+
+    /** True when Track B has a mellow intro (< 0.45) followed by a verified buildup or groove (>= 0.58). */
+    fun hasHigherEnergyBuildupOrGroove(track: TrackAnalysisV3, barMs: Long, maxSkipMs: Long): Boolean {
+        if (maxSkipMs <= 0L || barMs <= 0L) return false
+        val introStart = firstIntroDownbeatMs(track)
+        val safeEnd = safeInEndMs(track)
+        // Match headBuildup / firstGrooveArrivalMs: the true opening may be quieter than
+        // the window starting at `introStart`, which can already be inside the fade-in.
+        val introEnergy = listOfNotNull(
+            meanEnergyInWindow(track, 0L, min(safeEnd, 8L * barMs)),
+            meanEnergyInWindow(track, introStart, min(safeEnd, introStart + 8L * barMs)),
+        ).minOrNull() ?: return false
+        if (introEnergy >= 0.45) return false
+        val limitMs = min(safeEnd, introStart + maxSkipMs)
+        headBuildup(track)?.let { hb ->
+            val landing = meanEnergyInWindow(track, hb.endMs, min(safeEnd, hb.endMs + 4L * barMs))
+            if (hb.startMs > introStart + 2L * barMs && hb.startMs <= limitMs && (landing == null || landing >= 0.58)) {
+                return true
+            }
+        }
+        return firstGrooveArrivalMs(track, barMs, maxSkipMs) != null
+    }
+
+    /** True when F1 can launch cleanly into a verified headBuildup with >= 0.68 arrival energy. */
+    fun hasVerifiedF1BuildupArrival(track: TrackAnalysisV3): Boolean {
+        val barMs = barDurationMs(track)
+        val safeEnd = safeInEndMs(track)
+        val hb = headBuildup(track) ?: return false
+        val landEnd = min(safeEnd, hb.endMs + 4L * barMs)
+        if (landEnd <= hb.endMs) return false
+        val landingEnergy = meanEnergyInWindow(track, hb.endMs, landEnd) ?: return false
+        return landingEnergy >= 0.68
     }
 
     fun isRepeatableHookPhrase(track: TrackAnalysisV3, exitMs: Long, barMs: Long): Boolean {
