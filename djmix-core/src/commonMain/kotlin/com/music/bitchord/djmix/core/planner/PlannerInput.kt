@@ -230,6 +230,10 @@ internal object TrackSignalOps {
             effectiveBuilds(track).any { entryMs >= it.startMs - barMs / 2L && entryMs < it.endMs }
         if (atBuild) return true
 
+        headBuildup(track)?.let { hb ->
+            if (entryMs >= hb.startMs - barMs / 2L && entryMs < hb.endMs) return true
+        }
+
         val drops = effectiveDrops(track)
         if (drops.any { it.strength >= 0.65f && abs(it.timeMs - entryMs) <= barMs / 2L }) return true
 
@@ -263,10 +267,11 @@ internal object TrackSignalOps {
         val barMs = barDurationMs(track)
         val safeEnd = safeInEndMs(track)
         val introStart = firstIntroDownbeatMs(track)
-        val headLimitMs = introStart + minOf(20L * barMs, 36_000L)
-        val verseStart = songArc(track).firstVerseStartMs
+        val headLimitMs = introStart + minOf(32L * barMs, 55_000L)
+        // vc103: never veto headBuildup on `startMs < verseStart` — real commercial pop/EDM tracks
+        // frequently have an opening verse leading into Pre-Chorus / Build 1 within 16-32 bars.
         fun fitsHead(startMs: Long, endMs: Long): Boolean =
-            startMs <= headLimitMs && (verseStart == null || startMs < verseStart) && endMs <= safeEnd && endMs - startMs >= 2L * barMs
+            startMs >= introStart && startMs <= headLimitMs && endMs <= safeEnd && endMs - startMs >= 2L * barMs
 
         effectiveBuilds(track).firstOrNull { fitsHead(it.startMs, it.endMs) }?.let { return it }
         val sections = track.structure.sections.sortedBy { it.startMs }
@@ -283,7 +288,53 @@ internal object TrackSignalOps {
             val secondHalf = meanEnergyInWindow(track, midpoint, intro.endMs) ?: continue
             if (secondHalf >= firstHalf + 0.12) return TimeRangeMs(intro.startMs, intro.endMs)
         }
+        // Direct energy-curve buildup fallback: scan 4-bar and 8-bar downbeat-snapped windows
+        // inside [introStart, headLimitMs] rising into a strong >= 0.62 groove/chorus landing.
+        if (track.energyCurve.isNotEmpty() && barMs > 0L) {
+            val downs = downbeatList(track, barMs).filter { it in introStart..min(headLimitMs, safeEnd) }
+            if (downs.size >= 5) {
+                var earliest: TimeRangeMs? = null
+                for (bars in intArrayOf(8, 4)) {
+                    for (idx in 0 until downs.size) {
+                        val s = downs[idx]
+                        val eIdx = idx + bars
+                        val e = downs.getOrNull(eIdx) ?: (s + bars * barMs)
+                        if (e > min(headLimitMs + 4L * barMs, safeEnd) || e - s < 2L * barMs) continue
+                        val landEnd = min(safeEnd, e + 4L * barMs)
+                        if (landEnd <= e) continue
+                        val landingEnergy = meanEnergyInWindow(track, e, landEnd) ?: continue
+                        if (landingEnergy < 0.62) continue
+                        val mid = s + (e - s) / 2L
+                        val firstHalf = meanEnergyInWindow(track, s, mid) ?: continue
+                        val secondHalf = meanEnergyInWindow(track, mid, e) ?: continue
+                        val wholeMean = meanEnergyInWindow(track, s, e) ?: continue
+                        if (secondHalf >= firstHalf + 0.08 && wholeMean >= 0.32) {
+                            if (earliest == null || s < earliest.startMs) {
+                                earliest = TimeRangeMs(s, e)
+                            }
+                            break
+                        }
+                    }
+                }
+                if (earliest != null) return earliest
+            }
+        }
         return null
+    }
+
+    /** True when the outgoing deck exits on a rising or high-energy musical section. */
+    fun isRisingOrHighEnergyExit(outTrack: TrackAnalysisV3, exitMs: Long, barMs: Long): Boolean {
+        val secType = sectionAt(outTrack, exitMs)?.type
+        if (secType in setOf(
+                SectionType.BUILD, SectionType.PRE_CHORUS, SectionType.BRIDGE,
+                SectionType.CHORUS, SectionType.DROP, SectionType.HOOK,
+            )
+        ) return true
+        val safeEnd = safeOutEndMs(outTrack)
+        val after = meanEnergyInWindow(outTrack, exitMs, min(safeEnd, exitMs + 4L * barMs))
+        if (after != null && after >= 0.58) return true
+        val before = meanEnergyInWindow(outTrack, (exitMs - 4L * barMs).coerceAtLeast(0L), exitMs)
+        return before != null && after != null && after >= before + 0.08
     }
 
     fun isRepeatableHookPhrase(track: TrackAnalysisV3, exitMs: Long, barMs: Long): Boolean {

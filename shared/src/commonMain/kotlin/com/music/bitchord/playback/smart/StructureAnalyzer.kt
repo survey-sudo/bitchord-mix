@@ -149,7 +149,32 @@ object StructureAnalyzer {
             v2.phraseConfidence >= AutomixV2Structure.minPhraseConfidence &&
             (v2.hasChorusFamily || v2.drops.isNotEmpty()) && v2.sections.isNotEmpty()
         if (!apply) {
+            // vc103: even when full v2 relabeling stays below the confidence gate, adopt
+            // verified v2 leading INTRO / BUILD / PRE_CHORUS labels into base.sections so real
+            // commercial tracks are never left with bar-0 VERSE and invisible buildups.
+            val enrichedSections = if (v2.sections.isNotEmpty() && base.sections.isNotEmpty()) {
+                val v2IntroEnd = v2.sections.takeWhile { it.kind == SectionKind.INTRO }.lastOrNull()?.endBar ?: 0
+                base.sections.map { sec ->
+                    val matchingBuild = v2.builds.firstOrNull { sec.startBar >= it.startBar && sec.endBar <= it.endBar }
+                    val matchingPre = v2.sections.firstOrNull {
+                        it.kind == SectionKind.PRE_CHORUS && sec.startBar >= it.startBar && sec.endBar <= it.endBar
+                    }
+                    when {
+                        matchingBuild != null && sec.fn in setOf(SectionFn.VERSE, SectionFn.INSTRUMENTAL, SectionFn.INTRO) ->
+                            sec.copy(fn = SectionFn.BUILD)
+                        matchingPre != null && sec.fn in setOf(SectionFn.VERSE, SectionFn.INSTRUMENTAL) ->
+                            sec.copy(fn = SectionFn.PRE_CHORUS)
+                        v2IntroEnd > 0 && sec.startBar < v2IntroEnd && sec.endBar <= v2IntroEnd &&
+                            sec.fn in setOf(SectionFn.VERSE, SectionFn.INSTRUMENTAL) ->
+                            sec.copy(fn = SectionFn.INTRO)
+                        else -> sec
+                    }
+                }
+            } else {
+                base.sections
+            }
             return base.copy(
+                sections = enrichedSections,
                 drops = drops, builds = builds, breakdowns = breakdowns, chorusRepeats = repeats,
                 phraseConfidence = v2.phraseConfidence, structureVersion = AutomixV2Structure.VERSION,
                 structure = v2.withApplied(false), chorusCount = base.chorusCount,

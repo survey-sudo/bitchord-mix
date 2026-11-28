@@ -145,8 +145,9 @@ object StructureV2 {
 
         // ---- 5. events
         val drops = findDrops(e, l, n)
+        val grooveArrivals = findGrooveArrivals(e, l, bounds, drops, n)
         val tension = DoubleArray(n) { onset[it] / 1.5 + h[it] / 6.0 }
-        val builds = findBuilds(drops, tension, l, n)
+        val builds = findBuilds(drops, grooveArrivals, bounds, e, l, onset, tension, vm, vv, n)
         val inBuild = BooleanArray(n)
         for (span in builds) for (i in span.startBar until span.endBar) inBuild[i] = true
         val breakdownsRaw = findBreakdowns(e, l, inBuild, n)
@@ -193,6 +194,7 @@ object StructureV2 {
         }
         val size = IntArray(m) { clusters[cid[it]].size }
         val sE = DoubleArray(m) { mean(e, segStart[it], segEnd[it]) }
+        val sL = DoubleArray(m) { mean(l, segStart[it], segEnd[it]) }
         val sV = DoubleArray(m) { mean(vv, segStart[it], segEnd[it]) }
         val sLy = DoubleArray(m) { mean(lyric, segStart[it], segEnd[it]) }
 
@@ -329,15 +331,36 @@ object StructureV2 {
                 break
             }
         }
+        val maxIntroEndBar = min(max(8, n / 3), 24)
         for (i in 0 until m) {
-            if (i >= firstEvent) break
-            if (mode == StructureMode.DANCE && kind[i] == null && firstEvent < m) {
+            val k = kind[i]
+            // vc103: do not abandon bar-0 INTRO labeling just because firstEvent == 0 when bar 0
+            // itself is not yet sustained full energy (energy >= -3 dB && lowBand >= -4 dB).
+            val sustainedFullEnergy = sE[i] >= -3.0 && sL[i] >= -4.0
+            if (i >= firstEvent) {
+                if (i == 0 && k != SectionKind.BUILD && k != SectionKind.DROP && k != SectionKind.CHORUS &&
+                    !sustainedFullEnergy && segEnd[i] <= maxIntroEndBar &&
+                    ((!vm || sV[i] < 0.30) || sL[i] < -5.0 || sE[i] < -4.0)
+                ) {
+                    kind[i] = SectionKind.INTRO
+                    conf[i] = 0.65
+                }
+                break
+            }
+            if (mode == StructureMode.DANCE && k == null && firstEvent < m) {
                 kind[i] = SectionKind.INTRO
                 conf[i] = 0.7
                 continue
             }
             val quiet = !chorusE.isNaN() && sE[i] <= chorusE - 3.0
-            if (i == 0 || (vm && sV[i] < 0.25) ||
+            val repeatedNonIntro = !vm && size[i] >= 2 && cid[i] != cid[0]
+            val leadingIntroEnergy = segEnd[i] <= maxIntroEndBar && !sustainedFullEnergy &&
+                if (i == 0) {
+                    (!vm || sV[i] < 0.30) || sL[i] < -5.0 || sE[i] < -4.0
+                } else {
+                    !repeatedNonIntro && (!vm || sV[i] < 0.30) && (sL[i] < -5.0 || sE[i] < -4.0)
+                }
+            if (i == 0 || leadingIntroEnergy || (vm && sV[i] < 0.25) ||
                 (!vm && quiet && (size[i] == 1 || cid[i] == cid[0] || cid[i] == cid[m - 1]))
             ) {
                 kind[i] = SectionKind.INTRO
@@ -368,8 +391,9 @@ object StructureV2 {
                 break
             }
         }
-        // pre-chorus
-        for (j in famSet.sorted()) {
+        // pre-chorus (preceding any CHORUS or DROP)
+        val peakTargets = (0 until m).filter { it in famSet || kind[it] == SectionKind.CHORUS || kind[it] == SectionKind.DROP }
+        for (j in peakTargets) {
             val p = j - 1
             if (p < 0 || kind[p] != null) continue
             val len = segEnd[p] - segStart[p]
@@ -377,7 +401,9 @@ object StructureV2 {
             // A short bass-cut gap that ends on a drop is the pop "pre-chorus drop-out".
             val preDropGap = len <= 4 && segEnd[p] in dropBars
             val rise = mean(e, segStart[p] + len / 2, segEnd[p]) - mean(e, segStart[p], segStart[p] + len / 2)
-            if (len <= 8 && (rise >= StructureTuning.PRE_RISE_DB || (p > 0 && sE[p] >= sE[p - 1] + 1.0) || preDropGap || repeatsBefore)) {
+            val belowPeakDb = sE[j] - sE[p]
+            val sitsBelowPeak = len in 4..8 && belowPeakDb in 1.5..5.0
+            if (len <= 8 && (rise >= StructureTuning.PRE_RISE_DB || (p > 0 && sE[p] >= sE[p - 1] + 1.0) || preDropGap || repeatsBefore || sitsBelowPeak)) {
                 val targets: List<Int> = if (size[p] >= 2) clusters[cid[p]] else listOf(p)
                 for (q in targets) if (kind[q] == null) {
                     kind[q] = SectionKind.PRE_CHORUS
@@ -758,11 +784,57 @@ object StructureV2 {
     }
 
     /**
-     * Longest of 16/8/4 bars ending on a drop where tension (onset density + highs)
-     * rises steadily through both halves while the low end stays held back.
+     * Multi-cue pop/house/K-pop groove arrival detector: phrase boundaries (DP boundaries or
+     * 4-bar multiples) where sustained full energy arrives with a >= 4.0 dB bass jump or
+     * >= 3.0 dB overall energy jump (catching pop/house chorus arrivals below the 7 dB EDM drop gate).
      */
-    private fun findBuilds(drops: List<BarEvent>, ten: DoubleArray, l: DoubleArray, n: Int): List<BarSpan> {
+    private fun findGrooveArrivals(
+        e: DoubleArray,
+        l: DoubleArray,
+        bounds: IntArray,
+        drops: List<BarEvent>,
+        n: Int,
+    ): List<Int> {
+        val candidates = HashSet<Int>()
+        for (b in bounds) if (b in 4 until (n - 3)) candidates.add(b)
+        var gridBar = 4
+        while (gridBar < n - 3) {
+            candidates.add(gridBar)
+            gridBar += 4
+        }
+        val out = ArrayList<Int>()
+        for (b in candidates.sorted()) {
+            if (drops.any { abs(it.bar - b) <= 2 }) continue
+            val eAfter4 = mean(e, b, min(n, b + 4))
+            if (eAfter4 < -3.5) continue
+            val lowJump = mean(l, b, min(n, b + 2)) - mean(l, max(0, b - 2), b)
+            val energyJump = mean(e, b, min(n, b + 2)) - mean(e, max(0, b - 2), b)
+            if (lowJump >= 4.0 || energyJump >= 3.0) {
+                if (out.isEmpty() || b - out.last() >= 4) out.add(b)
+            }
+        }
+        return out
+    }
+
+    /**
+     * Longest of 16/8/4 bars ending on a drop or groove arrival where tension/energy rises
+     * or the low end stays held back before a full release.
+     */
+    private fun findBuilds(
+        drops: List<BarEvent>,
+        arrivals: List<Int>,
+        bounds: IntArray,
+        e: DoubleArray,
+        l: DoubleArray,
+        onset: DoubleArray,
+        ten: DoubleArray,
+        vm: Boolean,
+        vv: DoubleArray,
+        n: Int,
+    ): List<BarSpan> {
         val out = ArrayList<BarSpan>()
+        val dropBarSet = drops.map { it.bar }.toHashSet()
+        val boundSet = bounds.toHashSet()
         for (d in drops) {
             val db = d.bar
             for (len in intArrayOf(16, 8, 4)) {
@@ -787,7 +859,42 @@ object StructureV2 {
                 }
             }
         }
-        return out
+        // vc103 multi-cue buildup detector for real commercial pop/house/EDM tracks whose
+        // risers have rising energy (>= 1.5 dB), rising onset density (>= 1.15x), or low-end
+        // held back (<= -4.5 dB) before a >= 2.5 dB full release.
+        val allArrivals = (drops.map { it.bar } + arrivals).distinct().sorted()
+        for (b in allArrivals) {
+            if (out.any { abs(it.endBar - b) <= 1 }) continue
+            val isHardDrop = b in dropBarSet
+            for (len in intArrayOf(8, 4)) {
+                val st = b - len
+                if (st < 0) continue
+                if (out.any { st < it.endBar && b > it.startBar }) continue
+                val mid = st + len / 2
+                // Do not straddle a DP section boundary inside an 8-bar window (e.g. merging
+                // VERSE + PRE_CHORUS into a fake 8-bar BUILD).
+                if (len == 8 && mid in boundSet) continue
+                val eRise = mean(e, mid, b) - mean(e, st, mid)
+                val onsetFirst = mean(onset, st, mid)
+                val onsetSecond = mean(onset, mid, b)
+                val onsetRising = onsetFirst > 0.15 && onsetSecond >= 1.15 * onsetFirst && onsetSecond >= 0.5
+                val lowHeld = mean(l, st, b) <= -4.5
+                val releaseJump = mean(e, b, min(n, b + 4)) - mean(e, st, b)
+                val mildBuildMotion = eRise >= 0.5 || (onsetFirst > 0.15 && onsetSecond >= 1.05 * onsetFirst)
+                val notDeepFlatBridge = mean(e, st, b) > StructureTuning.BREAK_E_DB || mildBuildMotion
+                val heldBackRelease = lowHeld && releaseJump >= 2.5 && notDeepFlatBridge
+                // Flat sung bridges/pre-choruses stay BRIDGE/PRE_CHORUS unless energy or onset
+                // actually rises into the arrival; instrumental low-end holdbacks qualify as BUILD.
+                val sungWindow = vm && mean(vv, st, b) >= 0.45
+                val qualifies = (eRise >= 1.5) || onsetRising || (heldBackRelease && !sungWindow)
+                if (qualifies) {
+                    val conf = (0.55 + (max(eRise, releaseJump) / 10.0)).coerceIn(0.55, 0.90).toFloat()
+                    out.add(BarSpan(st, b, conf))
+                    break
+                }
+            }
+        }
+        return out.sortedBy { it.startBar }
     }
 
     private fun findBreakdowns(e: DoubleArray, l: DoubleArray, inBuild: BooleanArray, n: Int): List<BarSpan> {
