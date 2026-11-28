@@ -1,15 +1,24 @@
 #!/usr/bin/env python3
-"""Offline objective audio scorecard for BitChord Mix vc102 (PR-7).
+"""Offline objective audio scorecard for BitChord Mix vc103 (Phase 3A).
 
 Evaluates rendered transition pairs (or a single captured WAV / extracted
-djmix-reports bundle) against the 6 vc102 release gates:
+djmix-reports bundle) against the vc103 release gates:
 
   1. True Peak (8x oversampled)         <= -0.90 dBTP
   2. Step-Click / Discontinuity Count   == 0 unmusical clicks
   3. Short-Term LUFS Stability (1.0 s)  <  1.8 LU std-dev vs A->B line
   4. Dual Sub-Bass Clash (< 120 Hz)     <  2.5 dB surge vs solo tracks
   5. Song-Arc Respect (exit ratio)      Median >= 0.72 and Min >= 0.62
-  6. No-Stutter / Contract Hygiene      0 ROLL/stutter, 0 unbeatmatched F12,
+
+  7. Anti-Cowardice (suite)             >= 90% beatmatched on beatmatchable
+                                         CLUB/FESTIVAL pairs, 0 S5, 0 unbeat-
+                                         matched C2, <= 1 last-resort exit
+  8. Anti-Mellow-Intro Cliff (suite)    100% of high-energy-out pairs land on
+                                         the incoming buildup/groove (0 cliffs)
+  9. Audio-Domain Beat Phase Lock       median |lag_ms| <= 12.0 ms across all
+                                         beatmatched pairs with deck audio
+  6. No-Stutter / Contract Hygiene      0 ROLL/LOOP_ROLL/GATE/snareRoll,
+                                         0 unbeatmatched F12,
                                         0 drop-free F1, 0 forbidden FX
 
 Exit code:
@@ -36,7 +45,7 @@ from typing import Any
 import numpy as np
 from scipy import signal
 
-TOOL_VERSION = "1.0.0"
+TOOL_VERSION = "1.1.0"
 
 TRUE_PEAK_LIMIT_DBTP = -0.90
 CLICK_OUTLIER_RATIO = 12.0
@@ -45,7 +54,10 @@ LUFS_STABILITY_LIMIT_LU = 1.8
 SUB_SURGE_LIMIT_DB = 2.5
 SONG_ARC_MEDIAN_MIN = 0.72
 SONG_ARC_MIN_FLOOR = 0.62
-F12_MAX_TEMPO_DELTA_PCT = 6.0
+# vc103: FESTIVAL maxStretch = 0.12 and F12.json maxTempoGap = 0.12.
+# A genuinely beatmatched F12 with stretched knots at 6.52% delta is legal;
+# only > 12% tempo gap (or unbeatmatched knots/flags) is a violation.
+F12_MAX_TEMPO_DELTA_PCT = 12.0
 GATE_EPS = 1e-9
 
 FORBIDDEN_RECIPES = frozenset({"F2", "F7", "F9"})
@@ -55,6 +67,53 @@ FORBIDDEN_FX_NAMES = frozenset(
 STUTTER_FX_NAMES = frozenset({"roll", "loop_roll", "loop-roll", "stutter"})
 DROP_RECIPES = frozenset({"F1", "F11"})
 _RECIPE_SUFFIX_RE = re.compile(r"^(?:S\d+|C\d+|F\d+|AUTO(?:-(?:SUBTLE|CLUB|FESTIVAL))?)$", re.IGNORECASE)
+
+# --- vc103 Phase 3A gate constants -------------------------------------------------
+# Per-DJ-level tempo reach (percent) from EngineVersion.maxStretch.
+LEVEL_MAX_STRETCH_PCT: dict[str, float] = {
+    "SUBTLE": 4.0,
+    "CLUB": 9.0,
+    "FESTIVAL": 12.0,
+}
+# Maximum distance (seconds) from the track head in which an incoming
+# buildup/groove still counts as a legal entry skip.
+MAX_ENTRY_SKIP_SEC: dict[str, float] = {
+    "SUBTLE": 8.0,
+    "CLUB": 16.0,
+    "FESTIVAL": 16.0,
+}
+VALID_LEVELS = frozenset(LEVEL_MAX_STRETCH_PCT)
+BEATMATCHABLE_LEVELS = frozenset({"CLUB", "FESTIVAL"})
+
+# Recipes that are *not* beatmatched by construction (vc103 anti-cowardice).
+NON_BEATMATCH_RECIPES = frozenset({"S4", "S5", "C2"})
+SIMPLE_FADE_RECIPE = "S5"
+FILTER_WASH_RECIPE = "C2"
+BALLAD_GENRES = frozenset({"BALLAD", "BALLADS", "SLOW", "SLOWJAM"})
+GRID_CONF_MIN = 0.40
+
+# Gate 7 hard thresholds.
+BEATMATCH_MIN_RATE = 0.90
+MAX_LAST_RESORT_COUNT = 1
+
+# Gate 8 energy thresholds.
+HIGH_OUT_ENERGY = 0.58
+MELLOW_INTRO_ENERGY = 0.45
+BUILDUP_ENERGY = 0.60
+LANDED_ENTRY_ENERGY = 0.48
+INTRO_LOOKAHEAD_BARS = 8
+
+# Gate 9 audio-domain beat phase lock thresholds.
+BEAT_LAG_MAX_MS = 12.0
+BEAT_PHASE_LOWPASS_HZ = 150.0
+BEAT_PHASE_SEARCH_MS = 50.0
+
+# Key names that indicate a stutter/roll FX payload anywhere in plan or script.
+_SNARE_ROLL_KEYS = frozenset(
+    {"includesnareroll", "snareroll", "snare_roll", "snare-roll", "snarerollamount", "snare-roll-amount"}
+)
+_GATE_NAME_KEYS = frozenset({"fx", "name", "type", "kind", "effect", "fxtype", "fxname"})
+_GATE_LIST_KEYS = frozenset({"activefxnames", "fxtags", "fxnames", "activefx", "enabledfx"})
 
 
 # ---------------------------------------------------------------------------
@@ -164,6 +223,8 @@ class PairSpec:
     meta_path: Path | None = None
     solo_out_path: Path | None = None
     solo_in_path: Path | None = None
+    deck_a_overlap_path: Path | None = None
+    deck_b_overlap_path: Path | None = None
 
 
 def _read_json_optional(path: Path | None) -> dict[str, Any]:
@@ -216,6 +277,8 @@ def _build_pair_spec_for_wav(
     meta_path: Path | None = None,
     solo_out_path: Path | None = None,
     solo_in_path: Path | None = None,
+    deck_a_overlap_path: Path | None = None,
+    deck_b_overlap_path: Path | None = None,
 ) -> PairSpec:
     parent = wav_path.parent
     stem = wav_path.stem
@@ -263,6 +326,18 @@ def _build_pair_spec_for_wav(
         parent / f"{stem}.solo_in.wav",
         parent / "solo_in.wav",
     )
+    # vc103 Gate 9: stretched deck overlap clips used for audio-domain beat
+    # phase lock. These are already-locked overlap windows (0-based).
+    deck_a = deck_a_overlap_path or _first_existing(
+        parent / "deck_a_overlap.wav",
+        parent / f"{stem}.deck_a_overlap.wav",
+        jvm_dir / "deck_a_overlap.wav" if jvm_dir.is_dir() else None,
+    )
+    deck_b = deck_b_overlap_path or _first_existing(
+        parent / "deck_b_overlap.wav",
+        parent / f"{stem}.deck_b_overlap.wav",
+        jvm_dir / "deck_b_overlap.wav" if jvm_dir.is_dir() else None,
+    )
     return PairSpec(
         pair_id=pair_id or (parent.name if wav_path.name == "mix_capture.wav" else stem),
         wav_path=wav_path,
@@ -274,6 +349,8 @@ def _build_pair_spec_for_wav(
         meta_path=meta,
         solo_out_path=solo_out,
         solo_in_path=solo_in,
+        deck_a_overlap_path=deck_a,
+        deck_b_overlap_path=deck_b,
     )
 
 
@@ -282,6 +359,10 @@ def _is_ignored_wav(p: Path) -> bool:
     if name in {"solo_out.wav", "solo_in.wav"}:
         return True
     if name.endswith((".solo_out.wav", ".solo_in.wav")):
+        return True
+    if name in {"deck_a_overlap.wav", "deck_b_overlap.wav"}:
+        return True
+    if name.endswith((".deck_a_overlap.wav", ".deck_b_overlap.wav")):
         return True
     return False
 
@@ -936,6 +1017,38 @@ def _aligned_fold(out_bpm: float, in_bpm: float) -> float:
     return min((1.0, 2.0, 0.5), key=lambda f: abs(math.log((in_bpm / f) / out_bpm)))
 
 
+def _scan_stutter_and_gate_fx(obj: Any, violations: list[str], path: str = "") -> None:
+    """Recursively flag ANY GATE FX or positive snare-roll amount in plan/script.
+
+    vc103 hardens Gate 6: a rendered transition must contain zero GATE FX and
+    zero ``includeSnareRoll > 0`` (the 1/16th gate chopper and 1/32nd snare
+    stutter that still stuttered in vc102), regardless of where they appear in
+    the rendered script or plan.
+    """
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            key_l = str(key).lower()
+            sub = f"{path}.{key}" if path else str(key)
+            if key_l in _SNARE_ROLL_KEYS and isinstance(value, (int, float)) and not isinstance(value, bool):
+                if float(value) > 0.0:
+                    violations.append(f"snare_roll_positive:{sub}={float(value):g}")
+            if key_l == "gate" and isinstance(value, dict):
+                if value.get("enabled") is True or value.get("active") is True:
+                    violations.append(f"gate_fx_enabled:{sub}")
+            if key_l in _GATE_LIST_KEYS and isinstance(value, (list, tuple)):
+                for idx, entry in enumerate(value):
+                    if str(entry).strip().lower() == "gate":
+                        violations.append(f"gate_fx_tag:{sub}[{idx}]")
+            if key_l in _GATE_NAME_KEYS and isinstance(value, str) and value.strip().lower() == "gate":
+                violations.append(f"gate_fx_tag:{sub}")
+            _scan_stutter_and_gate_fx(value, violations, sub)
+    elif isinstance(obj, (list, tuple)):
+        for idx, entry in enumerate(obj):
+            if isinstance(entry, str) and entry.strip().lower() == "gate":
+                violations.append(f"gate_fx_tag:{path}[{idx}]")
+            _scan_stutter_and_gate_fx(entry, violations, f"{path}[{idx}]")
+
+
 def evaluate_contract_hygiene(
     plan: dict[str, Any],
     script: dict[str, Any],
@@ -953,9 +1066,10 @@ def evaluate_contract_hygiene(
     fx_params = script.get("fxParams") if isinstance(script.get("fxParams"), dict) else {}
 
     # 1. ROLL / LOOP_ROLL / Gate stutter checks
-    roll = fx_params.get("roll")
-    if isinstance(roll, dict) and roll.get("enabled") is True:
-        violations.append("roll_enabled")
+    for roll_key in ("roll", "loopRoll", "loop_roll", "loop-roll"):
+        roll = fx_params.get(roll_key)
+        if isinstance(roll, dict) and roll.get("enabled") is True:
+            violations.append(f"{roll_key}_enabled")
 
     gate = fx_params.get("gate")
     if isinstance(gate, dict) and gate.get("enabled") is True:
@@ -1064,6 +1178,11 @@ def evaluate_contract_hygiene(
         if not (has_drops or has_drop_window or has_meta_drop):
             violations.append(f"drop_free_{recipe_id.lower()}")
 
+    # 5. vc103 hardening: ANY GATE FX or includeSnareRoll > 0 in the rendered
+    #    transition script or plan (0 ROLL, 0 LOOP_ROLL, 0 GATE, 0 snareRoll).
+    _scan_stutter_and_gate_fx(plan, violations, "plan")
+    _scan_stutter_and_gate_fx(script, violations, "script")
+
     deduped = list(dict.fromkeys(violations))
     return {
         "recipeId": recipe_id or None,
@@ -1074,12 +1193,446 @@ def evaluate_contract_hygiene(
 
 
 # ---------------------------------------------------------------------------
+# vc103 Gate 7/8/9 support: metadata extraction & gate evaluators
+# ---------------------------------------------------------------------------
+
+
+def _as_number(*values: Any) -> float | None:
+    for value in values:
+        if value is None or isinstance(value, bool):
+            continue
+        if isinstance(value, (int, float)) and math.isfinite(float(value)):
+            return float(value)
+    return None
+
+
+def _as_bool(*values: Any) -> bool | None:
+    for value in values:
+        if isinstance(value, bool):
+            return value
+    return None
+
+
+def _as_text(*values: Any) -> str | None:
+    for value in values:
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def _script_has_beatmatch_lock(
+    script: dict[str, Any],
+    plan: dict[str, Any],
+    meta: dict[str, Any],
+    out_bpm: float | None,
+    in_bpm: float | None,
+) -> bool:
+    """True when the render script/plan declares an active beatmatch rate/grid lock."""
+    for source in (script, plan, meta):
+        for key in (
+            "beatmatchActive", "beatmatchEnabled", "beatmatchLock", "beatmatchRateActive",
+            "gridLock", "gridLockActive", "rateLock", "timeStretchActive", "beatGridLocked",
+        ):
+            if _as_bool(source.get(key)) is True:
+                return True
+
+    fx = script.get("fxParams") if isinstance(script.get("fxParams"), dict) else {}
+    for key in ("beatmatch", "gridLock", "timeStretch", "beatmatchRate"):
+        payload = fx.get(key)
+        if isinstance(payload, dict) and payload.get("enabled") is True:
+            return True
+
+    geom = script.get("renderGeometry") if isinstance(script.get("renderGeometry"), dict) else {}
+    inbound = geom.get("inbound") if isinstance(geom.get("inbound"), dict) else {}
+    frames, positions = inbound.get("knotFrames"), inbound.get("knotPositions")
+    if isinstance(frames, list) and isinstance(positions, list) and len(frames) >= 2 and len(frames) == len(positions):
+        try:
+            df = float(frames[-1]) - float(frames[0])
+            dp = float(positions[-1]) - float(positions[0])
+            if df > 0.0 and abs(dp / df - 1.0) >= 0.002:
+                return True
+        except (TypeError, ValueError, ZeroDivisionError):
+            pass
+    return False
+
+
+def collect_pair_context(
+    plan: dict[str, Any],
+    script: dict[str, Any],
+    meta: dict[str, Any],
+    analysis_out: dict[str, Any],
+    analysis_in: dict[str, Any],
+    analysis_summary: dict[str, Any],
+    recipe_id: str | None,
+) -> dict[str, Any]:
+    """Extract all vc103 STOP-RULE fields from a pair's sidecar metadata."""
+    summary_out = analysis_summary.get("out") if isinstance(analysis_summary.get("out"), dict) else {}
+    summary_in = analysis_summary.get("in") if isinstance(analysis_summary.get("in"), dict) else {}
+    recipe_params = plan.get("recipeParams") if isinstance(plan.get("recipeParams"), dict) else {}
+
+    level = (_as_text(plan.get("djLevel"), script.get("djLevel"), meta.get("djLevel"), plan.get("level"), meta.get("level")) or "").upper()
+    if level not in VALID_LEVELS:
+        level = ""
+
+    out_bpm = _as_number(analysis_out.get("bpm"), meta.get("bpmOut"), meta.get("outBpm"))
+    in_bpm = _as_number(analysis_in.get("bpm"), meta.get("bpmIn"), meta.get("inBpm"))
+    delta_pct = _as_number(
+        plan.get("tempoDeltaPct"), meta.get("tempoDeltaPct"), recipe_params.get("tempoDeltaPct")
+    )
+    if delta_pct is None and out_bpm is not None and in_bpm is not None:
+        delta_pct = _tempo_delta_pct(out_bpm, in_bpm)
+
+    grid_conf = _as_number(
+        plan.get("gridConfidence"), plan.get("gridConf"), meta.get("gridConfidence"),
+        meta.get("gridConf"), analysis_out.get("gridConfidence"),
+    )
+    genre = (_as_text(meta.get("genre"), meta.get("outGenre"), plan.get("outGenre"), analysis_out.get("genre")) or "").upper()
+    musical_key = _as_text(
+        meta.get("musicalKey"), meta.get("key"), meta.get("keyCompat"),
+        analysis_out.get("key"), summary_out.get("key"),
+    )
+
+    explicit_bm = _as_bool(
+        plan.get("beatmatched"), plan.get("beatMatched"), meta.get("beatmatched"),
+        meta.get("beatMatched"), script.get("beatmatched"), script.get("beatMatched"),
+    )
+    requires_bm = _as_bool(plan.get("requiresBeatMatch"), meta.get("requiresBeatMatch")) is True
+    rate_lock = _script_has_beatmatch_lock(script, plan, meta, out_bpm, in_bpm)
+    if explicit_bm is not None:
+        beatmatched = explicit_bm
+    elif recipe_id in NON_BEATMATCH_RECIPES:
+        beatmatched = False
+    else:
+        beatmatched = bool(requires_bm or rate_lock)
+
+    last_resort = _as_bool(
+        plan.get("isLastResort"), plan.get("lastResort"), meta.get("isLastResort"),
+        meta.get("lastResort"), script.get("isLastResort"),
+    ) is True
+
+    max_stretch = LEVEL_MAX_STRETCH_PCT.get(level)
+    beatmatchable = bool(
+        level in BEATMATCHABLE_LEVELS
+        and genre not in BALLAD_GENRES
+        and grid_conf is not None and grid_conf >= GRID_CONF_MIN - GATE_EPS
+        and delta_pct is not None and max_stretch is not None
+        and delta_pct <= max_stretch + GATE_EPS
+    )
+
+    entry_ms = _as_number(plan.get("frozenEntryMs"), meta.get("entryMs"), meta.get("entryAnchorMs"))
+    entry_sec = _as_number(meta.get("entrySec"), plan.get("entrySec"))
+    if entry_sec is None and entry_ms is not None:
+        entry_sec = entry_ms / 1000.0
+
+    bar_ms = _as_number(plan.get("barDurationMs"), meta.get("barMs"), meta.get("barDurationMs"))
+    intro_start_sec = _as_number(meta.get("introStartSec"), analysis_in.get("introStartSec"))
+    intro_start_ms = _as_number(meta.get("introStartMs"), analysis_in.get("introStartMs"))
+    if intro_start_sec is None and intro_start_ms is not None:
+        intro_start_sec = intro_start_ms / 1000.0
+    if intro_start_sec is None:
+        intro_start_sec = 0.0
+
+    buildup_start_sec = _as_number(meta.get("buildupStartSec"), analysis_in.get("buildupStartSec"))
+    buildup_start_ms = _as_number(meta.get("buildupStartMs"), analysis_in.get("buildupStartMs"))
+    if buildup_start_sec is None and buildup_start_ms is not None:
+        buildup_start_sec = buildup_start_ms / 1000.0
+
+    max_entry_skip_sec = _as_number(meta.get("maxEntrySkipSec"), plan.get("maxEntrySkipSec"))
+    if max_entry_skip_sec is None:
+        max_entry_skip_sec = MAX_ENTRY_SKIP_SEC.get(level, 16.0)
+
+    out_energy = _as_number(
+        meta.get("outEnergy"), meta.get("exitEnergy"), analysis_out.get("exitEnergy"),
+        analysis_out.get("meanEnergyExit"), summary_out.get("meanEnergy"),
+    )
+    intro_energy = _as_number(
+        analysis_in.get("introEnergy"), meta.get("introEnergy"), meta.get("introMeanEnergy"),
+        summary_in.get("introEnergy"),
+    )
+    buildup_energy = _as_number(
+        analysis_in.get("buildupEnergy"), analysis_in.get("grooveEnergy"),
+        meta.get("buildupEnergy"), meta.get("grooveEnergy"), meta.get("nextHighEnergy"),
+    )
+    entry_energy = _as_number(
+        meta.get("entryEnergy"), plan.get("entryEnergy"), analysis_in.get("entryEnergy"),
+        meta.get("landingEnergy"),
+    )
+    landed_explicit = _as_bool(
+        meta.get("landedOnBuildup"), plan.get("landedOnBuildup"),
+        meta.get("entryIsBuildup"), script.get("landedOnBuildup"),
+    )
+
+    return {
+        "mode": level or None,
+        "deltaBpmPct": round(delta_pct, 3) if delta_pct is not None else None,
+        "key": musical_key,
+        "gridConf": grid_conf,
+        "genre": genre or None,
+        "recipeId": recipe_id,
+        "beatmatched": beatmatched,
+        "lastResort": last_resort,
+        "beatmatchable": beatmatchable,
+        "rateLock": rate_lock,
+        "entrySec": round(entry_sec, 3) if entry_sec is not None else None,
+        "outEnergy": out_energy,
+        "inEnergy": entry_energy,
+        "introEnergy": intro_energy,
+        "buildupEnergy": buildup_energy,
+        "introStartSec": intro_start_sec,
+        "barMs": bar_ms,
+        "buildupStartSec": buildup_start_sec,
+        "maxEntrySkipSec": max_entry_skip_sec,
+        "landedExplicit": landed_explicit,
+    }
+
+
+def evaluate_mellow_intro_cliff(ctx: dict[str, Any]) -> dict[str, Any]:
+    """Gate 8 per-pair evaluation of the anti-mellow-intro cliff rule."""
+    result: dict[str, Any] = {
+        "applicable": False, "cliff": False, "landedOnBuildup": None,
+        "outEnergy": ctx["outEnergy"], "introEnergy": ctx["introEnergy"],
+        "buildupEnergy": ctx["buildupEnergy"], "entryEnergy": ctx["inEnergy"],
+    }
+    out_energy, intro_energy, buildup_energy = ctx["outEnergy"], ctx["introEnergy"], ctx["buildupEnergy"]
+    if out_energy is None or intro_energy is None or buildup_energy is None:
+        return result
+
+    within_skip = True
+    buildup_start = ctx["buildupStartSec"]
+    if buildup_start is not None:
+        within_skip = (buildup_start - ctx["introStartSec"]) <= ctx["maxEntrySkipSec"] + GATE_EPS
+    needs_landing = bool(
+        out_energy >= HIGH_OUT_ENERGY - GATE_EPS
+        and intro_energy < MELLOW_INTRO_ENERGY - GATE_EPS
+        and buildup_energy >= BUILDUP_ENERGY - GATE_EPS
+        and within_skip
+    )
+    if not needs_landing:
+        return result
+
+    landed = False
+    explicit = ctx["landedExplicit"]
+    if explicit is not None:
+        landed = explicit
+    else:
+        entry_energy = ctx["inEnergy"]
+        if entry_energy is not None and entry_energy >= LANDED_ENTRY_ENERGY - GATE_EPS:
+            landed = True
+        entry_sec = ctx["entrySec"]
+        if not landed and entry_sec is not None:
+            if buildup_start is not None and entry_sec >= buildup_start - 0.05:
+                landed = True
+            else:
+                intro_end_sec = ctx["introStartSec"] + INTRO_LOOKAHEAD_BARS * (ctx["barMs"] or 2000.0) / 1000.0
+                if entry_sec > intro_end_sec + GATE_EPS:
+                    landed = True
+
+    result.update({"applicable": True, "cliff": not landed, "landedOnBuildup": landed})
+    return result
+
+
+def _phase_envelope(mono: np.ndarray, sr: int, lowpass_hz: float) -> np.ndarray | None:
+    """<150 Hz percussive onset envelope with slow trend removed."""
+    nyq = sr / 2.0
+    low_cut = min(lowpass_hz, 0.45 * nyq)
+    sos_lp = signal.butter(4, low_cut / nyq, btype="lowpass", output="sos")
+    low = signal.sosfilt(sos_lp, mono)
+    try:
+        analytic = np.abs(signal.hilbert(low))
+    except (ValueError, np.linalg.LinAlgError):
+        analytic = np.abs(low)
+    hp_cut = min(0.8, 0.2 * low_cut)
+    sos_hp = signal.butter(2, hp_cut / nyq, btype="highpass", output="sos")
+    env = signal.sosfilt(sos_hp, analytic)
+    return np.maximum(env, 0.0)
+
+
+def compute_beat_phase_lag_ms(
+    deck_a: np.ndarray,
+    deck_a_sr: int,
+    deck_b: np.ndarray,
+    deck_b_sr: int,
+    *,
+    window_start_sec: float | None = None,
+    window_end_sec: float | None = None,
+    bpm: float | None = None,
+    lowpass_hz: float = BEAT_PHASE_LOWPASS_HZ,
+    search_ms: float = BEAT_PHASE_SEARCH_MS,
+) -> float | None:
+    """Cross-correlate <150 Hz percussive onset envelopes of two decks.
+
+    Returns the lag of Deck B relative to Deck A in milliseconds (positive =
+    B's kicks arrive later). Aligned kicks return ~0.0 ms.
+    """
+    a = np.asarray(deck_a, dtype=np.float64)
+    b = np.asarray(deck_b, dtype=np.float64)
+    if a.ndim == 1:
+        a = np.stack([a, a], axis=1)
+    if b.ndim == 1:
+        b = np.stack([b, b], axis=1)
+    sr = int(deck_a_sr)
+    if sr <= 16_000 or b.shape[0] < 32 or a.shape[0] < 32:
+        return None
+
+    if int(deck_b_sr) != sr:
+        try:
+            from fractions import Fraction
+
+            ratio = Fraction(int(deck_b_sr), sr).limit_denominator(10_000)
+            resampled = signal.resample_poly(b, ratio.numerator, ratio.denominator, axis=0)
+            b = resampled[: int(round(a.shape[0] * ratio.numerator / ratio.denominator))]
+        except (ValueError, ZeroDivisionError):
+            resampled = signal.resample(b, a.shape[0], axis=0)
+            b = np.asarray(resampled, dtype=np.float64)
+    if b.shape[0] < 32:
+        return None
+
+    mono_a = 0.5 * (a[:, 0] + a[:, 1])
+    mono_b = 0.5 * (b[:, 0] + b[:, 1])
+    common = min(mono_a.size, mono_b.size)
+    start, end = 0, common
+    if window_start_sec is not None and window_end_sec is not None and window_end_sec > window_start_sec:
+        ws = int(round(float(window_start_sec) * sr))
+        we = int(round(float(window_end_sec) * sr))
+        if we > 0 and ws < common:
+            cand_s, cand_e = max(0, ws), min(common, we)
+            if cand_e - cand_s >= int(0.5 * sr):
+                start, end = cand_s, cand_e
+    mono_a, mono_b = mono_a[start:end], mono_b[start:end]
+    n = min(mono_a.size, mono_b.size)
+    if n < int(0.5 * sr):
+        return None
+    mono_a, mono_b = mono_a[:n], mono_b[:n]
+
+    env_a = _phase_envelope(mono_a, sr, lowpass_hz)
+    env_b = _phase_envelope(mono_b, sr, lowpass_hz)
+    if env_a is None or env_b is None:
+        return None
+    a0 = env_a - float(np.mean(env_a))
+    b0 = env_b - float(np.mean(env_b))
+    norm_a, norm_b = float(np.linalg.norm(a0)), float(np.linalg.norm(b0))
+    if norm_a < 1e-12 or norm_b < 1e-12:
+        return None
+
+    half_beat_ms = 60000.0 / (2.0 * float(bpm)) if bpm is not None and float(bpm) > 0.0 else float(search_ms)
+    limit_ms = min(float(search_ms), half_beat_ms)
+    max_lag = int(round(limit_ms * sr / 1000.0))
+    max_lag = max(1, min(max_lag, n // 4))
+
+    # conv[m] == sum_k a0[k] * b0[k + (n - 1 - m)]
+    conv = signal.fftconvolve(a0, b0[::-1], mode="full")
+
+    def prefix(x: np.ndarray) -> np.ndarray:
+        return np.concatenate(([0.0], np.cumsum(x, dtype=np.float64)))
+
+    sa, sb = prefix(a0), prefix(b0)
+    sa2, sb2 = prefix(a0 * a0), prefix(b0 * b0)
+    best_lag, best_corr = 0, -float("inf")
+    for lag in range(-max_lag, max_lag + 1):
+        if lag >= 0:
+            i0, i1, j0, j1 = 0, n - lag, lag, n
+        else:
+            i0, i1, j0, j1 = -lag, n, 0, n + lag
+        count = i1 - i0
+        if count < int(0.25 * sr):
+            continue
+        sum_a = sa[i1] - sa[i0]
+        sum_b = sb[j1] - sb[j0]
+        sum_a2 = sa2[i1] - sa2[i0]
+        sum_b2 = sb2[j1] - sb2[j0]
+        var_a = sum_a2 - sum_a * sum_a / count
+        var_b = sum_b2 - sum_b * sum_b / count
+        if var_a <= 0.0 or var_b <= 0.0:
+            continue
+        cov = conv[(n - 1) - lag] - sum_a * sum_b / count
+        corr = cov / math.sqrt(var_a * var_b)
+        if corr > best_corr:
+            best_corr, best_lag = corr, lag
+
+    if best_corr == -float("inf"):
+        return None
+    return round(float(best_lag) / sr * 1000.0, 3)
+
+
+def evaluate_anti_cowardice(results: list[dict[str, Any]]) -> dict[str, Any]:
+    """Suite-level Gate 7: no S5 / unbeatmatched C2 / last-resort cowardice."""
+    candidates = [r for r in results if r["pairContext"]["beatmatchable"]]
+    if not candidates:
+        return {
+            "pass": True, "applicable": False, "gate": ">= 90% beatmatched; 0 S5; 0 unbeatmatched C2; <= 1 lastResort",
+            "pairCount": 0, "beatmatchedRate": None, "s5Count": 0, "unbeatmatchedC2Count": 0, "lastResortCount": 0,
+        }
+    matched = sum(1 for r in candidates if r["pairContext"]["beatmatched"])
+    rate = matched / len(candidates)
+    s5 = [r["pairId"] for r in candidates if r["recipeId"] == SIMPLE_FADE_RECIPE]
+    unbeat_c2 = [
+        r["pairId"] for r in candidates
+        if r["recipeId"] == FILTER_WASH_RECIPE and not r["pairContext"]["beatmatched"]
+    ]
+    last_resort = [r["pairId"] for r in candidates if r["pairContext"]["lastResort"]]
+    passed = bool(
+        rate >= BEATMATCH_MIN_RATE - GATE_EPS
+        and not s5
+        and not unbeat_c2
+        and len(last_resort) <= MAX_LAST_RESORT_COUNT
+    )
+    return {
+        "pass": passed, "applicable": True,
+        "gate": ">= 90% beatmatched; 0 S5; 0 unbeatmatched C2; <= 1 lastResort",
+        "pairCount": len(candidates), "beatmatchedRate": round(rate, 4),
+        "s5Count": len(s5), "unbeatmatchedC2Count": len(unbeat_c2), "lastResortCount": len(last_resort),
+        "s5Pairs": s5, "unbeatmatchedC2Pairs": unbeat_c2, "lastResortPairs": last_resort,
+    }
+
+
+def evaluate_anti_mellow_intro_cliff(results: list[dict[str, Any]]) -> dict[str, Any]:
+    """Suite-level Gate 8: 100% buildup/groove landings, zero mellow-intro cliffs."""
+    candidates = [r for r in results if r["mellowIntroCliff"]["applicable"]]
+    if not candidates:
+        return {
+            "pass": True, "applicable": False,
+            "gate": "100% buildup/groove landing (0 mellow-intro cliffs)",
+            "pairCount": 0, "cliffCount": 0, "landedCount": 0,
+        }
+    cliffs = [r["pairId"] for r in candidates if r["mellowIntroCliff"]["cliff"]]
+    landed = sum(1 for r in candidates if r["mellowIntroCliff"]["landedOnBuildup"])
+    return {
+        "pass": len(cliffs) == 0, "applicable": True,
+        "gate": "100% buildup/groove landing (0 mellow-intro cliffs)",
+        "pairCount": len(candidates), "cliffCount": len(cliffs), "landedCount": landed,
+        "cliffPairs": cliffs,
+    }
+
+
+def evaluate_beat_phase_lock(results: list[dict[str, Any]]) -> dict[str, Any]:
+    """Suite-level Gate 9: median |beat_lag_ms| <= 12.0 ms on beatmatched renders."""
+    lags = [
+        (r["pairId"], float(r["metrics"]["beatLagMs"]))
+        for r in results
+        if r["pairContext"]["beatmatched"] and r["metrics"]["beatLagMs"] is not None
+    ]
+    if not lags:
+        return {
+            "pass": True, "applicable": False, "gate": "median |lag| <= 12.0 ms",
+            "pairCount": 0, "medianAbsLagMs": None,
+        }
+    abs_lags = [abs(v) for _, v in lags]
+    median_abs = float(np.median(abs_lags))
+    return {
+        "pass": bool(median_abs <= BEAT_LAG_MAX_MS + GATE_EPS), "applicable": True,
+        "gate": "median |lag| <= 12.0 ms", "pairCount": len(lags),
+        "medianAbsLagMs": round(median_abs, 3),
+        "perPairLagMs": {pair_id: lag for pair_id, lag in lags},
+    }
+
+
+# ---------------------------------------------------------------------------
 # Pair Evaluation & Aggregation
 # ---------------------------------------------------------------------------
 
 
 def evaluate_pair(pair: PairSpec) -> dict[str, Any]:
-    """Load audio + sidecar metadata and compute all 6 vc102 metrics for one pair."""
+    """Load audio + sidecar metadata and compute all vc103 metrics for one pair."""
     sr, audio = read_wav(pair.wav_path)
     duration_sec = audio.shape[0] / sr
 
@@ -1090,6 +1643,12 @@ def evaluate_pair(pair: PairSpec) -> dict[str, Any]:
     analysis_summary = _read_json_optional(pair.analysis_summary_path)
     raw_meta = _read_json_optional(pair.meta_path)
     meta = _resolve_meta_entry(pair.wav_path.name, raw_meta)
+
+    recipe_id = str(
+        plan.get("recipeId") or script.get("recipeId") or meta.get("recipeId") or ""
+    ).strip().upper() or None
+    ctx = collect_pair_context(plan, script, meta, analysis_out, analysis_in, analysis_summary, recipe_id)
+    cliff_res = evaluate_mellow_intro_cliff(ctx)
 
     solo_out_sr, solo_out_audio = (None, None)
     if pair.solo_out_path is not None and pair.solo_out_path.is_file():
@@ -1110,6 +1669,35 @@ def evaluate_pair(pair: PairSpec) -> dict[str, Any]:
     )
     o_start_opt = overlap_start if has_explicit_overlap else None
     o_end_opt = overlap_end if has_explicit_overlap else None
+
+    # 9. Audio-domain beat phase lock (only on beatmatched renders that ship
+    #    stretched deck audio). Prefer explicit overlap clips, then solos.
+    beat_lag_ms: float | None = None
+    if ctx["beatmatched"]:
+        phase_a_path = pair.deck_a_overlap_path
+        phase_b_path = pair.deck_b_overlap_path
+        phase_a_sr = phase_b_sr = None
+        phase_a_audio = phase_b_audio = None
+        if phase_a_path is not None and phase_a_path.is_file():
+            phase_a_sr, phase_a_audio = read_wav(phase_a_path)
+        if phase_b_path is not None and phase_b_path.is_file():
+            phase_b_sr, phase_b_audio = read_wav(phase_b_path)
+        if phase_a_audio is None and solo_out_audio is not None:
+            phase_a_sr, phase_a_audio = solo_out_sr, solo_out_audio
+        if phase_b_audio is None and solo_in_audio is not None:
+            phase_b_sr, phase_b_audio = solo_in_sr, solo_in_audio
+        if phase_a_audio is not None and phase_b_audio is not None:
+            use_window = not (pair.deck_a_overlap_path is not None and pair.deck_b_overlap_path is not None)
+            bpm_hint = _as_number(analysis_out.get("bpm"), meta.get("bpmOut"))
+            try:
+                beat_lag_ms = compute_beat_phase_lag_ms(
+                    phase_a_audio, int(phase_a_sr), phase_b_audio, int(phase_b_sr),
+                    window_start_sec=o_start_opt if use_window else None,
+                    window_end_sec=o_end_opt if use_window else None,
+                    bpm=bpm_hint,
+                )
+            except (ValueError, OverflowError, np.linalg.LinAlgError):
+                beat_lag_ms = None
 
     # 1. True Peak (8x oversampled)
     try:
@@ -1163,6 +1751,10 @@ def evaluate_pair(pair: PairSpec) -> dict[str, Any]:
         "subBassClash": sub_pass,
         "songArc": (arc_res["exitRatio"] >= SONG_ARC_MIN_FLOOR - GATE_EPS) if arc_res["applicable"] else None,
         "contractHygiene": hygiene_pass,
+        # Gates 7-9 are suite-level and aggregated in evaluate_pairs().
+        "antiCowardice": None,
+        "antiMellowIntroCliff": None,
+        "beatPhaseLock": None,
     }
     pair_pass = all(v is not False for v in gates.values())
 
@@ -1195,8 +1787,23 @@ def evaluate_pair(pair: PairSpec) -> dict[str, Any]:
             "frozenExitMs": arc_res["frozenExitMs"],
             "audibleEndMs": arc_res["audibleEndMs"],
             "hygieneViolations": hygiene_res["violations"],
+            # vc103 STOP-RULE columns
+            "mode": ctx["mode"],
+            "deltaBpmPct": ctx["deltaBpmPct"],
+            "musicalKey": ctx["key"],
+            "gridConf": ctx["gridConf"],
+            "genre": ctx["genre"],
+            "beatmatched": ctx["beatmatched"],
+            "lastResort": ctx["lastResort"],
+            "beatmatchable": ctx["beatmatchable"],
+            "entrySec": ctx["entrySec"],
+            "outEnergy": ctx["outEnergy"],
+            "inEnergy": ctx["inEnergy"],
+            "beatLagMs": beat_lag_ms,
         },
         "gates": gates,
+        "pairContext": ctx,
+        "mellowIntroCliff": cliff_res,
         "context": {
             "overlapStartSec": round(overlap_start, 3),
             "overlapEndSec": round(overlap_end, 3),
@@ -1207,7 +1814,7 @@ def evaluate_pair(pair: PairSpec) -> dict[str, Any]:
 
 
 def evaluate_pairs(pairs: list[PairSpec]) -> dict[str, Any]:
-    """Evaluate all pairs and compute aggregate vc102 scorecard gates."""
+    """Evaluate all pairs and compute aggregate vc103 scorecard gates."""
     results = [evaluate_pair(p) for p in pairs]
 
     tp_vals = [r["metrics"]["truePeakDb"] for r in results if r["metrics"]["truePeakDb"] is not None]
@@ -1243,6 +1850,10 @@ def evaluate_pairs(pairs: list[PairSpec]) -> dict[str, Any]:
     total_violations = sum(len(r["metrics"]["hygieneViolations"]) for r in results)
     gate_hygiene = total_violations == 0
 
+    gate_cowardice = evaluate_anti_cowardice(results)
+    gate_cliff = evaluate_anti_mellow_intro_cliff(results)
+    gate_phase = evaluate_beat_phase_lock(results)
+
     pass_overall = bool(
         results
         and gate_tp
@@ -1251,6 +1862,9 @@ def evaluate_pairs(pairs: list[PairSpec]) -> dict[str, Any]:
         and gate_sub
         and gate_arc
         and gate_hygiene
+        and gate_cowardice["pass"]
+        and gate_cliff["pass"]
+        and gate_phase["pass"]
     )
 
     return {
@@ -1289,9 +1903,12 @@ def evaluate_pairs(pairs: list[PairSpec]) -> dict[str, Any]:
             },
             "contractHygiene": {
                 "pass": gate_hygiene,
-                "gate": "0 ROLL/stutter, 0 unbeatmatched F12, 0 drop-free F1, 0 forbidden FX",
+                "gate": "0 ROLL/LOOP_ROLL/GATE/snareRoll, 0 unbeatmatched F12, 0 drop-free F1, 0 forbidden FX",
                 "totalViolations": total_violations,
             },
+            "antiCowardice": gate_cowardice,
+            "antiMellowIntroCliff": gate_cliff,
+            "beatPhaseLock": gate_phase,
         },
         "pairs": results,
     }
@@ -1309,11 +1926,17 @@ def _fmt_opt(val: float | int | None, fmt: str, suffix: str = "") -> str:
 
 
 def render_markdown(report: dict[str, Any]) -> str:
-    """Render an acceptance scorecard Markdown report."""
+    """Render an acceptance scorecard Markdown report (vc103 STOP-RULE table)."""
+
+    def gate_status(gate: dict[str, Any]) -> str:
+        if not gate.get("applicable", True):
+            return "N/A"
+        return "PASS" if gate["pass"] else "FAIL"
+
     g = report["gates"]
     overall = "PASS" if report["passOverall"] else "FAIL"
     lines = [
-        f"# BitChord Mix vc102 Automix Scorecard — **{overall}**",
+        f"# BitChord Mix vc103 Automix Scorecard — **{overall}**",
         "",
         f"Evaluated pairs: **{report['pairCount']}**",
         "",
@@ -1331,22 +1954,48 @@ def render_markdown(report: dict[str, Any]) -> str:
             else f"| **5. Song-Arc Respect** | N/A | {g['songArc']['gate']} | N/A |"
         ),
         f"| **6. No-Stutter / Contract Hygiene** | {g['contractHygiene']['totalViolations']} violations | {g['contractHygiene']['gate']} | {'PASS' if g['contractHygiene']['pass'] else 'FAIL'} |",
+        (
+            f"| **7. Anti-Cowardice** | rate={_fmt_opt(g['antiCowardice']['beatmatchedRate'], '.1%')}, "
+            f"S5={g['antiCowardice']['s5Count']}, C2={g['antiCowardice']['unbeatmatchedC2Count']}, "
+            f"lastResort={g['antiCowardice']['lastResortCount']} | {g['antiCowardice']['gate']} | "
+            f"{gate_status(g['antiCowardice'])} |"
+        ),
+        (
+            f"| **8. Anti-Mellow-Intro Cliff** | {g['antiMellowIntroCliff']['landedCount']}/"
+            f"{g['antiMellowIntroCliff']['pairCount']} landed, "
+            f"{g['antiMellowIntroCliff']['cliffCount']} cliffs | {g['antiMellowIntroCliff']['gate']} | "
+            f"{gate_status(g['antiMellowIntroCliff'])} |"
+        ),
+        (
+            f"| **9. Audio-Domain Beat Phase Lock** | median abs(lag)="
+            f"{_fmt_opt(g['beatPhaseLock']['medianAbsLagMs'], '.2f', ' ms')} | "
+            f"{g['beatPhaseLock']['gate'].replace('|lag|', 'abs(lag)')} | "
+            f"{gate_status(g['beatPhaseLock'])} |"
+        ),
         "",
-        "## Per-Pair Results",
+        "## Per-Pair Results (vc103 STOP RULE)",
         "",
-        "| Pair | Recipe | True Peak | Clicks | LUFS Std | Sub Surge | Exit Ratio | Hygiene | Overall |",
-        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- | :--- |",
+        "| Pair | Mode | ΔBPM | Key | Recipe | Beatmatched? | LastResort? | ExitRatio | EntrySec | OutEnergy->InEnergy | BeatLagMs | TruePeak | Clicks | SubSurge | Hygiene | Overall |",
+        "| :--- | :--- | ---: | :--- | :--- | :---: | :---: | ---: | ---: | :--- | ---: | ---: | ---: | ---: | :--- | :--- |",
     ]
     for p in report["pairs"]:
         m = p["metrics"]
         hyg = "OK" if not m["hygieneViolations"] else ", ".join(m["hygieneViolations"])
+        energy_arc = f"{_fmt_opt(m['outEnergy'], '.2f')}->{_fmt_opt(m['inEnergy'], '.2f')}"
         lines.append(
-            f"| {p['pairId']} | {p.get('recipeId') or '—'} | "
+            f"| {p['pairId']} | {m['mode'] or '—'} | "
+            f"{_fmt_opt(m['deltaBpmPct'], '.1f', '%')} | "
+            f"{m['musicalKey'] or '—'} | "
+            f"{p.get('recipeId') or '—'} | "
+            f"{'Y' if m['beatmatched'] else 'N'} | "
+            f"{'Y' if m['lastResort'] else 'N'} | "
+            f"{_fmt_opt(m['exitRatio'], '.3f')} | "
+            f"{_fmt_opt(m['entrySec'], '.2f')} | "
+            f"{energy_arc} | "
+            f"{_fmt_opt(m['beatLagMs'], '.1f', ' ms')} | "
             f"{_fmt_opt(m['truePeakDb'], '.2f', ' dBTP')} | "
             f"{m['stepClickCount']} | "
-            f"{_fmt_opt(m['lufsStabilityStdLu'], '.2f', ' LU')} | "
             f"{_fmt_opt(m['subSurgeDb'], '+.2f', ' dB')} | "
-            f"{_fmt_opt(m['exitRatio'], '.3f')} | "
             f"{hyg} | "
             f"{'PASS' if p['passOverall'] else 'FAIL'} |"
         )
@@ -1361,7 +2010,7 @@ def render_markdown(report: dict[str, Any]) -> str:
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        description="Offline objective audio scorecard for BitChord Mix vc102 (PR-7)."
+        description="Offline objective audio scorecard for BitChord Mix vc103 (Phase 3A)."
     )
     ap.add_argument(
         "target",
@@ -1376,6 +2025,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--meta", help="Optional meta.json path for single --wav mode")
     ap.add_argument("--solo-out", help="Optional solo_out.wav path for single --wav mode")
     ap.add_argument("--solo-in", help="Optional solo_in.wav path for single --wav mode")
+    ap.add_argument("--deck-a", help="Optional stretched deck A overlap WAV for beat phase lock")
+    ap.add_argument("--deck-b", help="Optional stretched deck B overlap WAV for beat phase lock")
     ap.add_argument("--json-out", help="Write full scorecard JSON to this path")
     ap.add_argument("--markdown-out", help="Write Markdown scorecard table to this path")
     return ap
@@ -1405,6 +2056,8 @@ def main(argv: list[str] | None = None) -> int:
                     meta_path=Path(args.meta) if args.meta else None,
                     solo_out_path=Path(args.solo_out) if args.solo_out else None,
                     solo_in_path=Path(args.solo_in) if args.solo_in else None,
+                    deck_a_overlap_path=Path(args.deck_a) if args.deck_a else None,
+                    deck_b_overlap_path=Path(args.deck_b) if args.deck_b else None,
                 )
             ]
             input_label = str(wav_path)

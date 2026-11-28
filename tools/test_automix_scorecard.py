@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for tools/automix_scorecard.py (BitChord Mix vc102 PR-7)."""
+"""Unit tests for tools/automix_scorecard.py (BitChord Mix vc103 Phase 3A)."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import unittest
 import zipfile
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from scipy import signal
@@ -116,6 +117,24 @@ def _write_clean_metadata(
     inbound_rate: float | None = None,
     extra_fx: dict | None = None,
     flat: bool = True,
+    dj_level: str | None = None,
+    grid_conf: float | None = None,
+    genre: str | None = None,
+    musical_key: str | None = "8A",
+    beatmatched: bool | None = None,
+    is_last_resort: bool = False,
+    out_energy: float | None = None,
+    intro_energy: float | None = None,
+    buildup_energy: float | None = None,
+    entry_energy: float | None = None,
+    entry_sec: float | None = None,
+    intro_start_sec: float = 0.0,
+    bar_ms: float = 2000.0,
+    buildup_start_sec: float | None = None,
+    max_entry_skip_sec: float | None = None,
+    landed_on_buildup: bool | None = None,
+    snare_roll: float | None = None,
+    gate_fx: bool = False,
 ) -> dict[str, Path]:
     swap_sec = 0.5 * (o_start + o_end)
     plan = {
@@ -124,7 +143,7 @@ def _write_clean_metadata(
         "generation": 1,
         "outTrackId": "track-out",
         "inTrackId": "track-in",
-        "djLevel": "FESTIVAL" if recipe_id.startswith("F") else "CLUB",
+        "djLevel": dj_level or ("FESTIVAL" if recipe_id.startswith("F") else "CLUB"),
         "geometry": "STRAIGHT",
         "frozenExitMs": frozen_exit_ms,
         "frozenEntryMs": 16_000,
@@ -140,6 +159,10 @@ def _write_clean_metadata(
         fx_params["roll"] = {"enabled": True, "deck": "OUT"}
     if gate_stutter:
         fx_params["gate"] = {"enabled": True, "deck": "OUT", "isStutter": True}
+    if gate_fx and "gate" not in fx_params:
+        fx_params["gate"] = {"enabled": True, "deck": "OUT"}
+    if snare_roll is not None:
+        fx_params["includeSnareRoll"] = snare_roll
     if extra_fx:
         fx_params.update(extra_fx)
 
@@ -219,6 +242,47 @@ def _write_clean_metadata(
         "bpmIn": bpm_in,
     }
 
+    # --- vc103 Phase 3A gate metadata -------------------------------------
+    plan["isLastResort"] = is_last_resort
+    meta["isLastResort"] = is_last_resort
+    plan["barDurationMs"] = bar_ms
+    meta["barMs"] = bar_ms
+    meta["introStartSec"] = intro_start_sec
+    if grid_conf is not None:
+        plan["gridConfidence"] = grid_conf
+        meta["gridConf"] = grid_conf
+    if genre is not None:
+        meta["genre"] = genre
+    if musical_key is not None:
+        meta["musicalKey"] = musical_key
+        analysis_out["key"] = musical_key
+    if beatmatched is not None:
+        plan["beatmatched"] = beatmatched
+        meta["beatmatched"] = beatmatched
+        script["beatmatched"] = beatmatched
+    if out_energy is not None:
+        meta["outEnergy"] = out_energy
+        meta["exitEnergy"] = out_energy
+        analysis_out["exitEnergy"] = out_energy
+    if intro_energy is not None:
+        analysis_in["introEnergy"] = intro_energy
+        meta["introEnergy"] = intro_energy
+    if buildup_energy is not None:
+        analysis_in["buildupEnergy"] = buildup_energy
+        meta["buildupEnergy"] = buildup_energy
+    if entry_energy is not None:
+        meta["entryEnergy"] = entry_energy
+        plan["entryEnergy"] = entry_energy
+    if entry_sec is not None:
+        plan["frozenEntryMs"] = int(round(entry_sec * 1000.0))
+        meta["entrySec"] = entry_sec
+    if buildup_start_sec is not None:
+        meta["buildupStartSec"] = buildup_start_sec
+    if max_entry_skip_sec is not None:
+        meta["maxEntrySkipSec"] = max_entry_skip_sec
+    if landed_on_buildup is not None:
+        meta["landedOnBuildup"] = landed_on_buildup
+
     if flat:
         paths = {
             "plan": root / f"{prefix}.plan.json",
@@ -280,7 +344,7 @@ class AutomixScorecardTests(unittest.TestCase):
         self.assertLess(report["gates"]["subBassClash"]["maxSurgeDb"], 2.5)
         self.assertGreaterEqual(report["gates"]["songArc"]["medianExitRatio"], 0.72)
         self.assertGreaterEqual(report["gates"]["songArc"]["minExitRatio"], 0.62)
-        self.assertIn("BitChord Mix vc102 Automix Scorecard", md_out.read_text(encoding="utf-8"))
+        self.assertIn("BitChord Mix vc103 Automix Scorecard", md_out.read_text(encoding="utf-8"))
 
     def test_2_clipped_and_intersample_peak_fail_gate_1(self) -> None:
         # 1) Direct peak above -0.90 dBTP (e.g. 0.94 -> -0.54 dBTP)
@@ -405,7 +469,7 @@ class AutomixScorecardTests(unittest.TestCase):
         cases = [
             ("roll_enabled", {"roll_enabled": True}),
             ("gate_stutter", {"gate_stutter": True}),
-            ("unbeatmatched_f12_bpm", {"recipe_id": "F12", "bpm_out": 128.0, "bpm_in": 138.88}),  # 8.5% delta
+            ("unbeatmatched_f12_bpm", {"recipe_id": "F12", "bpm_out": 128.0, "bpm_in": 147.2}),  # 15% delta > 12%
             ("unbeatmatched_f12_native_knots", {"recipe_id": "F12", "bpm_out": 128.0, "bpm_in": 124.0, "inbound_rate": 1.0}),
             ("drop_free_f1", {"recipe_id": "F1", "drops": [], "drop_window_ms": None}),
             ("forbidden_brake", {"extra_fx": {"brake": {"enabled": True, "deck": "OUT"}}}),
@@ -425,9 +489,13 @@ class AutomixScorecardTests(unittest.TestCase):
                 self.assertFalse(rep["gates"]["contractHygiene"]["pass"], label)
                 self.assertGreaterEqual(rep["gates"]["contractHygiene"]["totalViolations"], 1, label)
 
-        # Positive F12 (<= 6% with beatmatched knots) and F1 (with drops) must PASS
+        # Positive F12 (beatmatched, delta <= 12% with stretched knots) and F1
+        # (with drops) must PASS. The 6.52% case reproduces the vc103 golden-run
+        # false positive that the old 6% limit produced.
         for label, kwargs in [
             ("valid_f12", {"recipe_id": "F12", "bpm_out": 128.0, "bpm_in": 124.0}),
+            ("valid_f12_6p52", {"recipe_id": "F12", "bpm_out": 128.0, "bpm_in": 136.3456}),
+            ("valid_f12_near_12pct", {"recipe_id": "F12", "bpm_out": 128.0, "bpm_in": 143.35}),
             ("valid_f1", {"recipe_id": "F1", "drops": [{"timeMs": 64_000, "barIndex": 32, "strength": 1.0}]}),
         ]:
             with self.subTest(case=label):
@@ -482,6 +550,248 @@ class AutomixScorecardTests(unittest.TestCase):
                 zf.write(item, arcname=item.name)
         code_zip, _, _ = self._run_cli([str(zip_path)])
         self.assertEqual(0, code_zip)
+
+
+    # --- vc103 Phase 3A gates -------------------------------------------------
+
+    @staticmethod
+    def _kick_train(shift_ms: float = 0.0, sr: int = SR, dur_sec: float = 8.0, beat_sec: float = 0.5) -> np.ndarray:
+        """Synthesize a <150 Hz kick-on-every-beat deck clip, optionally delayed."""
+        n = int(round(dur_sec * sr))
+        mono = np.zeros(n, dtype=np.float64)
+        for kick_t in np.arange(0.05, dur_sec - 0.15, beat_sec) + shift_ms / 1000.0:
+            i0 = int(round(float(kick_t) * sr))
+            length = min(int(0.30 * sr), n - i0)
+            if length <= 0:
+                continue
+            idx = np.arange(length, dtype=np.float64)
+            env = np.exp(-idx / (0.035 * sr))
+            mono[i0 : i0 + length] += 0.55 * env * np.sin(2.0 * math.pi * 60.0 * idx / sr)
+        peak = float(np.max(np.abs(mono))) or 1.0
+        mono *= 0.85 / peak
+        return np.stack([mono, mono], axis=1)
+
+    def _write_vc103_pair(
+        self,
+        pdir: Path,
+        prefix: str,
+        stereo: np.ndarray,
+        o_start: float,
+        o_end: float,
+        **opts: Any,
+    ) -> Path:
+        pdir.mkdir(parents=True, exist_ok=True)
+        wav = pdir / f"{prefix}.wav"
+        sc.write_wav_pcm16(wav, stereo, SR)
+        defaults: dict[str, Any] = dict(recipe_id="C1", beatmatched=True)
+        defaults.update(opts)
+        _write_clean_metadata(pdir, prefix, o_start=o_start, o_end=o_end, **defaults)
+        return wav
+
+    def _run_suite(self, suite: Path, label: str) -> tuple[int, dict[str, Any], str]:
+        json_out = self.root / f"{label}.json"
+        code, _, stderr = self._run_cli([str(suite), "--json-out", str(json_out)])
+        rep = json.loads(json_out.read_text(encoding="utf-8"))
+        return code, rep, stderr
+
+    def test_9_gate6_flags_gate_fx_and_positive_snare_roll(self) -> None:
+        stereo, o_start, o_end = _make_clean_transition(pre_sec=1.0, overlap_sec=4.0, post_sec=1.0)
+        cases = [
+            ("gate_fx", {"gate_fx": True}, "gate_fx_enabled"),
+            ("snare_roll", {"snare_roll": 1.0}, "snare_roll_positive"),
+            ("loop_roll", {"extra_fx": {"loopRoll": {"enabled": True}}}, "loopRoll_enabled"),
+        ]
+        for label, kwargs, marker in cases:
+            with self.subTest(case=label):
+                case_dir = self.root / label
+                case_dir.mkdir()
+                wav = self._write_vc103_pair(case_dir, label, stereo, o_start, o_end, **kwargs)
+                json_out = case_dir / "out.json"
+                code, _, _ = self._run_cli(["--wav", str(wav), "--json-out", str(json_out)])
+                rep = json.loads(json_out.read_text(encoding="utf-8"))
+                self.assertEqual(1, code, label)
+                self.assertFalse(rep["gates"]["contractHygiene"]["pass"], label)
+                violations = rep["pairs"][0]["metrics"]["hygieneViolations"]
+                self.assertTrue(any(marker in v for v in violations), f"{label}: {violations}")
+
+        # Zero snare roll / no GATE FX must remain clean.
+        case_dir = self.root / "gate_clean"
+        wav = self._write_vc103_pair(case_dir, "gate_clean", stereo, o_start, o_end, snare_roll=0.0)
+        code, _, _ = self._run_cli(["--wav", str(wav)])
+        self.assertEqual(0, code)
+
+    def test_10_gate7_anti_cowardice(self) -> None:
+        stereo, o_start, o_end = _make_clean_transition(pre_sec=1.0, overlap_sec=4.0, post_sec=1.0)
+        beatmatchable = dict(dj_level="CLUB", grid_conf=0.85, genre="HOUSE", beatmatched=True)
+
+        def build(name: str, specs: list[dict[str, Any]]) -> Path:
+            suite = self.root / name
+            for i, spec in enumerate(specs):
+                opts = dict(beatmatchable)
+                opts.update(spec)
+                self._write_vc103_pair(suite / f"p{i:02d}", f"p{i:02d}", stereo, o_start, o_end, **opts)
+            return suite
+
+        # Reject: S5 Simple Fade on a beatmatchable CLUB pair.
+        code, rep, _ = self._run_suite(build("g7_s5", [{"recipe_id": "S5", "beatmatched": False}]), "g7_s5")
+        g7 = rep["gates"]["antiCowardice"]
+        self.assertEqual(1, code)
+        self.assertFalse(g7["pass"])
+        self.assertEqual(1, g7["s5Count"])
+
+        # Reject: unbeatmatched C2 Filter Wash.
+        code, rep, _ = self._run_suite(build("g7_c2", [{"recipe_id": "C2", "beatmatched": False}]), "g7_c2")
+        g7 = rep["gates"]["antiCowardice"]
+        self.assertEqual(1, code)
+        self.assertFalse(g7["pass"])
+        self.assertEqual(1, g7["unbeatmatchedC2Count"])
+
+        # Reject: more than one last-resort exit.
+        code, rep, _ = self._run_suite(
+            build("g7_last", [{"is_last_resort": True}, {"is_last_resort": True}, {}]), "g7_last"
+        )
+        g7 = rep["gates"]["antiCowardice"]
+        self.assertEqual(1, code)
+        self.assertFalse(g7["pass"])
+        self.assertEqual(2, g7["lastResortCount"])
+
+        # Reject: < 90% beatmatched rate (1/10 = 10%).
+        specs = [{}] + [{"beatmatched": False, "recipe_id": "C3"} for _ in range(9)]
+        code, rep, _ = self._run_suite(build("g7_rate", specs), "g7_rate")
+        g7 = rep["gates"]["antiCowardice"]
+        self.assertEqual(1, code)
+        self.assertFalse(g7["pass"])
+        self.assertAlmostEqual(0.10, g7["beatmatchedRate"], places=3)
+
+        # Pass: 10/10 beatmatched, no S5/C2, exactly one last-resort exit.
+        specs = [{"is_last_resort": True}] + [{} for _ in range(9)]
+        code, rep, _ = self._run_suite(build("g7_pass", specs), "g7_pass")
+        g7 = rep["gates"]["antiCowardice"]
+        self.assertEqual(0, code)
+        self.assertTrue(g7["pass"])
+        self.assertEqual(1.0, g7["beatmatchedRate"])
+        self.assertEqual(0, g7["s5Count"])
+        self.assertEqual(0, g7["unbeatmatchedC2Count"])
+        self.assertEqual(1, g7["lastResortCount"])
+
+    def test_11_gate8_mellow_intro_cliff(self) -> None:
+        stereo, o_start, o_end = _make_clean_transition(pre_sec=1.0, overlap_sec=4.0, post_sec=1.0)
+        base = dict(
+            dj_level="CLUB", grid_conf=0.85, genre="HOUSE", beatmatched=True,
+            out_energy=0.72, intro_energy=0.30, buildup_energy=0.75,
+            intro_start_sec=0.0, bar_ms=2000.0, buildup_start_sec=8.0, max_entry_skip_sec=16.0,
+        )
+
+        def build(name: str, extras: list[dict[str, Any]]) -> Path:
+            suite = self.root / name
+            for i, extra in enumerate(extras):
+                opts = dict(base)
+                opts.update(extra)
+                self._write_vc103_pair(suite / f"p{i}", f"p{i}", stereo, o_start, o_end, **opts)
+            return suite
+
+        # Reject: high-energy exit lands on the mellow intro (cliff).
+        code, rep, _ = self._run_suite(
+            build("g8_cliff", [{"entry_energy": 0.30, "entry_sec": 4.0}]), "g8_cliff"
+        )
+        g8 = rep["gates"]["antiMellowIntroCliff"]
+        self.assertEqual(1, code)
+        self.assertFalse(g8["pass"])
+        self.assertEqual(1, g8["cliffCount"])
+        self.assertTrue(rep["pairs"][0]["mellowIntroCliff"]["cliff"])
+
+        # Pass: entry energy on the buildup/groove (>= 0.48).
+        code, rep, _ = self._run_suite(
+            build("g8_energy", [{"entry_energy": 0.62, "entry_sec": 4.0}]), "g8_energy"
+        )
+        g8 = rep["gates"]["antiMellowIntroCliff"]
+        self.assertEqual(0, code)
+        self.assertTrue(g8["pass"])
+        self.assertEqual(1, g8["landedCount"])
+        self.assertEqual(0, g8["cliffCount"])
+
+        # Pass: entryMs skips past the mellow intro onto the buildup.
+        code, rep, _ = self._run_suite(build("g8_skip", [{"entry_sec": 9.0}]), "g8_skip")
+        g8 = rep["gates"]["antiMellowIntroCliff"]
+        self.assertEqual(0, code)
+        self.assertTrue(g8["pass"])
+        self.assertEqual(1, g8["landedCount"])
+
+    def test_12_gate9_beat_phase_lock(self) -> None:
+        kick_a = self._kick_train(0.0)
+        kick_aligned = self._kick_train(0.0)
+        kick_shifted = self._kick_train(25.0)
+
+        aligned_lag = sc.compute_beat_phase_lag_ms(kick_a, SR, kick_aligned, SR, bpm=120)
+        shifted_lag = sc.compute_beat_phase_lag_ms(kick_a, SR, kick_shifted, SR, bpm=120)
+        self.assertIsNotNone(aligned_lag)
+        self.assertIsNotNone(shifted_lag)
+        self.assertLessEqual(abs(aligned_lag), 3.0)
+        self.assertAlmostEqual(25.0, shifted_lag, delta=3.0)
+
+        stereo, o_start, o_end = _make_clean_transition(pre_sec=1.0, overlap_sec=4.0, post_sec=1.0)
+
+        def build(name: str, shifts: list[float]) -> Path:
+            suite = self.root / name
+            for i, shift in enumerate(shifts):
+                pdir = suite / f"p{i}"
+                self._write_vc103_pair(
+                    pdir, f"p{i}", stereo, o_start, o_end,
+                    recipe_id="C1", beatmatched=True, bpm_out=120.0, bpm_in=120.0,
+                )
+                sc.write_wav_pcm16(pdir / "deck_a_overlap.wav", kick_a, SR)
+                sc.write_wav_pcm16(pdir / "deck_b_overlap.wav", self._kick_train(shift), SR)
+            return suite
+
+        # Two aligned beatmatched pairs -> median |lag| ~0 -> PASS.
+        code, rep, _ = self._run_suite(build("g9_pass", [0.0, 0.0]), "g9_pass")
+        g9 = rep["gates"]["beatPhaseLock"]
+        self.assertEqual(0, code)
+        self.assertTrue(g9["pass"])
+        self.assertLessEqual(g9["medianAbsLagMs"], sc.BEAT_LAG_MAX_MS)
+        for pair in rep["pairs"]:
+            self.assertIn("beatLagMs", pair["metrics"])
+            self.assertLessEqual(abs(pair["metrics"]["beatLagMs"]), 3.0)
+
+        # One aligned + one 25 ms shifted -> median 12.5 ms > 12 -> FAIL.
+        code, rep, _ = self._run_suite(build("g9_fail", [0.0, 25.0]), "g9_fail")
+        g9 = rep["gates"]["beatPhaseLock"]
+        self.assertEqual(1, code)
+        self.assertFalse(g9["pass"])
+        self.assertGreater(g9["medianAbsLagMs"], sc.BEAT_LAG_MAX_MS)
+        lags = [pair["metrics"]["beatLagMs"] for pair in rep["pairs"]]
+        self.assertLessEqual(abs(min(lags, key=abs)), 3.0)
+        self.assertAlmostEqual(25.0, max(lags, key=abs), delta=3.0)
+
+    def test_13_report_exposes_all_vc103_stop_rule_columns(self) -> None:
+        stereo, o_start, o_end = _make_clean_transition(pre_sec=1.0, overlap_sec=4.0, post_sec=1.0)
+        case_dir = self.root / "columns"
+        wav = self._write_vc103_pair(
+            case_dir, "columns", stereo, o_start, o_end,
+            dj_level="FESTIVAL", grid_conf=0.9, genre="EDM", musical_key="5A",
+            beatmatched=True, is_last_resort=False, out_energy=0.71,
+            intro_energy=0.30, buildup_energy=0.74, entry_energy=0.66,
+            entry_sec=9.0, buildup_start_sec=8.0,
+        )
+        json_out = case_dir / "out.json"
+        md_out = case_dir / "out.md"
+        code, _, _ = self._run_cli(["--wav", str(wav), "--json-out", str(json_out), "--markdown-out", str(md_out)])
+        self.assertEqual(0, code)
+        rep = json.loads(json_out.read_text(encoding="utf-8"))
+        metrics = rep["pairs"][0]["metrics"]
+        for key in (
+            "mode", "deltaBpmPct", "musicalKey", "beatmatched", "lastResort",
+            "entrySec", "outEnergy", "inEnergy", "beatLagMs",
+            "truePeakDb", "stepClickCount", "subSurgeDb", "exitRatio",
+        ):
+            self.assertIn(key, metrics, key)
+        md = md_out.read_text(encoding="utf-8")
+        for column in (
+            "Pair", "Mode", "ΔBPM", "Key", "Recipe", "Beatmatched?", "LastResort?",
+            "ExitRatio", "EntrySec", "OutEnergy->InEnergy", "BeatLagMs",
+            "TruePeak", "Clicks", "SubSurge",
+        ):
+            self.assertIn(column, md, column)
 
 
 if __name__ == "__main__":
