@@ -510,29 +510,43 @@ internal object TrackSignalOps {
 
     internal fun barConsonance(cA: List<Float>, cB: List<Float>): Double? {
         if (cA.size < 12 || cB.size < 12) return null
-        var normSqA = 0.0
-        var normSqB = 0.0
+        var sumRawA = 0.0
+        var sumRawB = 0.0
         for (i in 0 until 12) {
             val a = cA[i].toDouble()
             val b = cB[i].toDouble()
             if (!a.isFinite() || !b.isFinite()) return null
-            normSqA += a * a
-            normSqB += b * b
+            sumRawA += a
+            sumRawB += b
         }
-        val normA = sqrt(normSqA)
-        val normB = sqrt(normSqB)
-        if (normA < 1e-6 || normB < 1e-6) return null
+        val meanA = sumRawA / 12.0
+        val meanB = sumRawB / 12.0
+        val pA = DoubleArray(12)
+        val pB = DoubleArray(12)
+        var normA = 0.0
+        var normB = 0.0
+        for (i in 0 until 12) {
+            val da = (cA[i].toDouble() - meanA).coerceAtLeast(0.0)
+            val db = (cB[i].toDouble() - meanB).coerceAtLeast(0.0)
+            val va = da * da
+            val vb = db * db
+            pA[i] = va
+            pB[i] = vb
+            normA += va
+            normB += vb
+        }
+        if (normA < 1e-9 || normB < 1e-9) return null
         var sum = 0.0
         for (i in 0 until 12) {
-            val a = cA[i].toDouble()
+            val a = pA[i]
             if (a == 0.0) continue
             for (j in 0 until 12) {
-                val b = cB[j].toDouble()
+                val b = pB[j]
                 if (b == 0.0) continue
                 sum += a * CONSONANCE_WEIGHTS[(j - i + 12) % 12] * b
             }
         }
-        return sum / (normA * normB + 1e-6)
+        return sum / (normA * normB + 1e-12)
     }
 
     fun localOverlapHarmony(

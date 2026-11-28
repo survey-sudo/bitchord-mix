@@ -72,21 +72,61 @@ data class CamelotKey(
         /** Minimum key confidence for a compatibility claim to be considered evidenced. */
         const val MIN_KEY_CONFIDENCE: Float = 0.35f
 
-        /** Parses Camelot notation `"1A".."12B"` (case-insensitive, trimmed), or returns null. */
+        /**
+         * Parses Camelot notation (`"1A".."12B"`) or standard musical key names emitted by
+         * native analysis (e.g. `"A minor"`, `"B major"`, `"Bb major"`, `"F# minor"`, `"C#m"`),
+         * case-insensitive, or returns null.
+         */
         fun parse(notation: String?): CamelotKey? {
             if (notation.isNullOrBlank()) return null
             val trimmed = notation.trim().uppercase()
-            if (trimmed.length !in 2..3) return null
-            val mode = when (trimmed.last()) {
-                'A' -> CamelotMode.A
-                'B' -> CamelotMode.B
+            if (trimmed.length in 2..3) {
+                val mode = when (trimmed.last()) {
+                    'A' -> CamelotMode.A
+                    'B' -> CamelotMode.B
+                    else -> null
+                }
+                if (mode != null) {
+                    val digits = trimmed.dropLast(1)
+                    if (digits.isNotEmpty() && digits.all { it.isDigit() }) {
+                        val num = digits.toIntOrNull()
+                        if (num != null && num in 1..12) return CamelotKey(num, mode)
+                    }
+                }
+            }
+            return parseMusicalKey(trimmed)
+        }
+
+        private fun parseMusicalKey(upper: String): CamelotKey? {
+            val normalized = upper.replace("♭", "B").replace("♯", "#").replace(Regex("\\s+"), " ")
+            val parts = normalized.split(" ")
+            val (tonicRaw, isMinor) = when {
+                parts.size == 2 && (parts[1] == "MINOR" || parts[1] == "MIN" || parts[1] == "M") -> parts[0] to true
+                parts.size == 2 && (parts[1] == "MAJOR" || parts[1] == "MAJ") -> parts[0] to false
+                parts.size == 1 && normalized.endsWith("MIN") -> normalized.removeSuffix("MIN") to true
+                parts.size == 1 && normalized.endsWith("MAJ") -> normalized.removeSuffix("MAJ") to false
+                parts.size == 1 && normalized.endsWith("M") && normalized.length in 2..3 -> normalized.dropLast(1) to true
                 else -> return null
             }
-            val digits = trimmed.dropLast(1)
-            if (digits.isEmpty() || !digits.all { it.isDigit() }) return null
-            val num = digits.toIntOrNull() ?: return null
-            if (num !in 1..12) return null
-            return CamelotKey(num, mode)
+            val pc = when (tonicRaw) {
+                "C", "B#" -> 0
+                "C#", "DB" -> 1
+                "D" -> 2
+                "D#", "EB" -> 3
+                "E", "FB" -> 4
+                "F", "E#" -> 5
+                "F#", "GB" -> 6
+                "G" -> 7
+                "G#", "AB" -> 8
+                "A" -> 9
+                "A#", "BB" -> 10
+                "B", "CB" -> 11
+                else -> return null
+            }
+            // Camelot mapping: C major = 8B, A minor = 8A; each +7 semitones = +1 on wheel.
+            val majorWheel = intArrayOf(8, 3, 10, 5, 12, 7, 2, 9, 4, 11, 6, 1)
+            val minorWheel = intArrayOf(5, 12, 7, 2, 9, 4, 11, 6, 1, 8, 3, 10)
+            return if (isMinor) CamelotKey(minorWheel[pc], CamelotMode.A) else CamelotKey(majorWheel[pc], CamelotMode.B)
         }
 
         /**

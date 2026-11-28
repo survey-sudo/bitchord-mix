@@ -2235,7 +2235,10 @@ void Renderer::limitTruePeak(int frames) {
   const int D = tpDelayLen_;
   const int dequeCapacity = D + 1;
   const float kCeiling = truePeakCeiling_;
-  const float kKnee = kCeiling * 0.89088f;
+  // Keep a -0.10 dB guard band below the hard ceiling so residual 3 ms attack
+  // tail and 4x->8x polyphase intersample reconstruction stay <= -0.90 dBTP.
+  const float kLimitCeiling = kCeiling * 0.988f;
+  const float kKnee = kLimitCeiling * 0.89088f;
   const float attackCoeff = 1.f - std::exp(-4.6f / float(D));
   const float releaseCoeff = 1.f - std::exp(-1.f / (0.08f * float(sampleRate_)));
 
@@ -2272,10 +2275,10 @@ void Renderer::limitTruePeak(int frames) {
     const float windowMax = tpDequeVal_[tpDequeHead_];
 
     float target = 1.f;
-    if (windowMax > kCeiling) {
-      target = kCeiling / windowMax;
+    if (windowMax > kLimitCeiling) {
+      target = kLimitCeiling / windowMax;
     } else if (windowMax > kKnee) {
-      const float over = (windowMax - kKnee) / (kCeiling - kKnee);
+      const float over = (windowMax - kKnee) / (kLimitCeiling - kKnee);
       target = 1.f - over * over * 0.08f;
     }
     if (target < limitGain_) limitGain_ += (target - limitGain_) * attackCoeff;

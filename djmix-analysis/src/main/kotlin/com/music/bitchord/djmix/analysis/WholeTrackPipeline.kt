@@ -80,6 +80,22 @@ class WholeTrackPipeline(
             }
             allBeats = AudioMath.seamBeats(regions)
             vocalWindows = presence?.let { listOf(VocalPresence.toCurveWindow(it)) } ?: regions.mapNotNull { it.vocalWindow }
+            if (presence == null && vocalWindows.any { it.frameRate >= 49.0 && it.values.isNotEmpty() }) {
+                val totalFrames = kotlin.math.ceil(duration * 50.0).toInt().coerceAtLeast(0)
+                val reconstructed = FloatArray(totalFrames)
+                for (w in vocalWindows) {
+                    if (w.frameRate < 49.0 || w.values.isEmpty()) continue
+                    val startIdx = kotlin.math.round(w.startTime * 50.0).toInt().coerceAtLeast(0)
+                    for (i in w.values.indices) {
+                        val idx = startIdx + i
+                        if (idx in reconstructed.indices) {
+                            val v = w.values[i]
+                            reconstructed[idx] = if (v.isFinite()) v.coerceIn(0f, 1f) else 0f
+                        }
+                    }
+                }
+                presence = reconstructed
+            }
             levelWindows = regions.mapNotNull { it.levelWindow }
         }
         val head = AudioMath.beatSide(allBeats, 0.0, headEnd)

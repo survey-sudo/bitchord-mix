@@ -875,7 +875,7 @@ bool validateCanonicalFx(const JsonVal& root, int sr, const CanonicalDeckSetup& 
     if (key == "loop") {
       if (!n("bars", 4, 1, std::numeric_limits<int>::max(), true) ||
           !n("holdPhrases", 0, 0, std::numeric_limits<int>::max(), true) ||
-          !n("seamCrossfadeMs", 8, .5, 8)) return false;
+          !n("seamCrossfadeMs", 12, .5, 32)) return false;
       if (enabled && out.loopEndFrame <= out.loopStartFrame) { err = "enabled loop has no OUT loop geometry"; return false; }
     } else if (key == "sweep" || key == "incomingSweep") {
       if (deck != (key == "sweep" ? 0 : 1)) { err = "sweep deck does not match typed slot"; return false; }
@@ -1078,9 +1078,15 @@ bool validateCanonicalContent(const JsonVal& root, int sr, const CanonicalDeckSe
   for (size_t i = 0; i < lanes[0][0].times.size(); ++i) {
     if (lanes[0][0].values[i] > .001 || (i > 0 && lanes[0][0].values[i-1] > .001)) dryEnd = lanes[0][0].times[i];
   }
+  double loopSeamSec = .012;
+  if (const JsonVal* fx = root.get("fxParams"); fx && fx->kind == JsonVal::J_OBJ) {
+    if (const JsonVal* lp = fx->get("loop"); lp && lp->kind == JsonVal::J_OBJ && lp->hasNum("seamCrossfadeMs")) {
+      loopSeamSec = std::clamp(lp->numField("seamCrossfadeMs", 12), 12.0, 32.0) * .001;
+    }
+  }
   auto covered = [&](const CanonicalDeckSetup& d, double endPosition, bool incoming) {
     double required = std::max(canonicalPhysicalPosition(d,d.knotPositions.front()),canonicalPhysicalPosition(d,endPosition));
-    if (d.loopEndFrame > d.loopStartFrame) required = std::max(required,d.loopEndFrame + .008*sr);
+    if (d.loopEndFrame > d.loopStartFrame) required = std::max(required,d.loopEndFrame + loopSeamSec*sr);
     if (incoming) required = std::max(required,(in.fadeOutTrackSec+.025-d.regionStartSec)*sr);
     return std::isfinite(required) && required <= d.frameCount+1.0;
   };

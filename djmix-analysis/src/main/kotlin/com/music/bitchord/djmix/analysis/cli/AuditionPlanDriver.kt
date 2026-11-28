@@ -128,12 +128,20 @@ object AuditionPlanDriver {
             }
             else "Requested recipe is disabled or absent"
         }
-        var plan = frozen ?: requireOk(PairPlanner.plan(PlannerRequest(
+        val planRequest = PlannerRequest(
             generation = (options["seed"] ?: "1").toLong(), outTrack = out.analysis, inTrack = inn.analysis,
             outTitle = out.analysis.trackId, inTitle = inn.analysis.trackId, djLevel = style,
             positionMs = (options["position-ms"] ?: "0").toLong(), preferNoStemVariant = "assume-stems" !in options && !requireStems,
             tasteWeights = options["taste-weights"]?.let { auditionJson.decodeFromString<Map<String, Double>>(File(it).readText()) } ?: emptyMap(),
-        ), catalog), if (requireStems) "planner for ${recipe?.id ?: "AUTO"}" else "planner")
+        )
+        var plan = frozen ?: run {
+            val primary = PairPlanner.plan(planRequest, catalog)
+            if (primary is MixOutcome.Refused && recipe == null && !requireStems) {
+                requireOk(PairPlanner.planLastResortMusicalExit(planRequest), "planner last-resort")
+            } else {
+                requireOk(primary, if (requireStems) "planner for ${recipe?.id ?: "AUTO"}" else "planner")
+            }
+        }
         require(plan.outTrackId == out.analysis.trackId && plan.inTrackId == inn.analysis.trackId && plan.djLevel == style &&
             (recipe == null || plan.recipeId == recipe.id)) { "Frozen plan track, level or requested recipe identity differs" }
         options["seed"]?.let { require(it.toLong() == plan.generation) { "Frozen generation differs from --seed" } }
@@ -248,8 +256,12 @@ object AuditionPlanDriver {
             // PhrasePlanner narrows its template set for coarse input rather than refusing the
             // pair. Refusing coarse here made the host CLI stricter than the app it previews.
             // `partial` is different: it means incomplete track coverage, so it stays refused.
+            // Long tracks (> 480 s) use the documented head/tail model window policy with explicit
+            // vocalCoverageMs and partial structure map; allow them through fresh geometry.
+            val allowedLongTrackPartial = production.songMap?.partial == true &&
+                production.analysis.duration > com.music.bitchord.djmix.analysis.AnalysisConfig.MAX_WHOLE_MODEL_SECONDS
             require(production.analysis.isUsable && production.analysis.quality == com.music.bitchord.playback.smart.TrackAnalysis.QUALITY_FULL &&
-                production.songMap != null && !production.songMap.partial) {
+                production.songMap != null && (!production.songMap.partial || allowedLongTrackPartial)) {
                 "$key production evidence is incomplete; fresh geometry requires a complete analysis/map, otherwise use playback-frozen replay"
             }
         }
