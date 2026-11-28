@@ -2056,15 +2056,22 @@ void Renderer::prepareV2() {
   guardDbOut_.store(0.f, std::memory_order_relaxed);
   for (auto& v : stLufs_) v.store(-120.0, std::memory_order_relaxed);
   tpFir_.setup();
-  {
-    constexpr int kMaxFrames = 32768;
-    if (int(tpPeak_.size()) < kMaxFrames) {
-      tpPeak_.assign(kMaxFrames, 0.f);
-      tpBufL_.assign(kMaxFrames + 4 * v2::TruePeakFir::kHistory, 0.f);
-      tpBufR_.assign(kMaxFrames + 4 * v2::TruePeakFir::kHistory, 0.f);
-    }
-    for (int k = 0; k < v2::TruePeakFir::kHistory; ++k) tpHistL_[k] = tpHistR_[k] = 0.f;
-  }
+  constexpr int H = v2::TruePeakFir::kHistory;
+  tpBufL_.resize(mixLeft_.size() + 2 * H);
+  tpBufR_.resize(mixRight_.size() + 2 * H);
+  std::fill_n(tpHistL_, 2 * H, 0.f);
+  std::fill_n(tpHistR_, 2 * H, 0.f);
+  tpDelayLen_ = truePeakDelayFrames();
+  tpDelayL_.assign(tpDelayLen_, 0.f);
+  tpDelayR_.assign(tpDelayLen_, 0.f);
+  tpPeakRing_.assign(tpDelayLen_, 0.f);
+  tpDelayHead_ = 0;
+  tpDequeIdx_.resize(tpDelayLen_ + 1);
+  tpDequeVal_.resize(tpDelayLen_ + 1);
+  tpDequeHead_ = 0;
+  tpDequeTail_ = 0;
+  tpSampleCount_ = 0;
+  limitGain_ = 1.f;
 }
 
 void Renderer::fillStemInput(Deck& deck, int64_t from, int count, int64_t mixFrameBase, double refFrame,
@@ -2197,61 +2204,74 @@ void Renderer::loudnessGuard(int64_t frame, int frames) {
   stLufs_[2].store(outMeter_.shortTermLufs(), std::memory_order_relaxed);
 }
 
+int Renderer::truePeakDelayFrames() const {
+  return std::max(v2::TruePeakFir::kHistory, int(std::lround(0.003 * sampleRate_)));
+}
+
+int Renderer::limiterLatencyFrames() const {
+  return (truePeakExplicit_ || loudnessOn_) ? truePeakDelayFrames() : 0;
+}
+
 void Renderer::limitTruePeak(int frames) {
-  // limit() with BS.1770-4-style 4x oversampled true-peak detection. The
-  // interpolator reads 5 samples back (kept across blocks) and 6 ahead; the
-  // last 6 of a block see the final sample held (a slight under-read there,
-  // still caught by the next block's history).
   constexpr int H = v2::TruePeakFir::kHistory;
-  if (int(tpPeak_.size()) < frames || int(tpBufL_.size()) < frames + 2 * H || int(tpBufR_.size()) < frames + 2 * H) {
-    limit(frames);
-    return;
-  }
+  const int D = tpDelayLen_;
+  const int dequeCapacity = D + 1;
   const float kCeiling = truePeakCeiling_;
   const float kKnee = kCeiling * 0.89088f;
-  const int look = std::max(1, int(std::lround(0.0015 * sampleRate_)));
-  const float release = 1.f - std::exp(-1.f / (0.08f * float(sampleRate_)));
-  for (int k = 0; k < H; ++k) {
-    tpBufL_[k] = tpHistL_[k];
-    tpBufR_[k] = tpHistR_[k];
-  }
+  const float attackCoeff = 1.f - std::exp(-4.6f / float(D));
+  const float releaseCoeff = 1.f - std::exp(-1.f / (0.08f * float(sampleRate_)));
+
+  // Center the FIR H samples behind the input so it can read 5 past and 6
+  // future samples even when a callback contains only one frame.
+  std::copy_n(tpHistL_, 2 * H, tpBufL_.data());
+  std::copy_n(tpHistR_, 2 * H, tpBufR_.data());
   for (int i = 0; i < frames; ++i) {
-    tpBufL_[H + i] = mixLeft_[i];
-    tpBufR_[H + i] = mixRight_[i];
+    tpBufL_[2 * H + i] = std::isfinite(mixLeft_[i]) ? mixLeft_[i] : 0.f;
+    tpBufR_[2 * H + i] = std::isfinite(mixRight_[i]) ? mixRight_[i] : 0.f;
   }
-  const float lastL = frames > 0 ? mixLeft_[frames - 1] : tpHistL_[H - 1];
-  const float lastR = frames > 0 ? mixRight_[frames - 1] : tpHistR_[H - 1];
-  for (int k = 0; k < H; ++k) {
-    tpBufL_[H + frames + k] = lastL;
-    tpBufR_[H + frames + k] = lastR;
-  }
+  std::copy_n(tpBufL_.data() + frames, 2 * H, tpHistL_);
+  std::copy_n(tpBufR_.data() + frames, 2 * H, tpHistR_);
+
   for (int i = 0; i < frames; ++i) {
-    tpPeak_[i] = std::max(tpFir_.peakAt(&tpBufL_[H + i]), tpFir_.peakAt(&tpBufR_[H + i]));
-  }
-  for (int k = 0; k < H; ++k) {
-    tpHistL_[k] = tpBufL_[frames + k];
-    tpHistR_[k] = tpBufR_[frames + k];
-  }
-  for (int i = 0; i < frames; ++i) {
-    float peak = 0.f;
-    const int end = std::min(frames, i + look);
-    for (int j = i; j < end; ++j) peak = std::max(peak, tpPeak_[j]);
-    if (!(peak < 1e6f)) peak = 1e6f;  // NaN/inf: clamp hard rather than pass it on
+    float pk = std::max(tpFir_.peakAt(&tpBufL_[H + i]), tpFir_.peakAt(&tpBufR_[H + i]));
+    if (!(pk < 1e6f)) pk = 1e6f;
+    if (!(pk >= 0.f)) pk = 0.f;
+    tpPeakRing_[tpDelayHead_] = pk;
+
+    // Expire the oldest candidate before inserting, so the circular deque
+    // always has a spare slot to distinguish full from empty.
+    while (tpDequeHead_ != tpDequeTail_ && tpDequeIdx_[tpDequeHead_] <= tpSampleCount_ - D) {
+      tpDequeHead_ = (tpDequeHead_ + 1) % dequeCapacity;
+    }
+    while (tpDequeHead_ != tpDequeTail_) {
+      const int back = (tpDequeTail_ == 0) ? D : tpDequeTail_ - 1;
+      if (tpDequeVal_[back] > pk) break;
+      tpDequeTail_ = back;
+    }
+    tpDequeIdx_[tpDequeTail_] = tpSampleCount_++;
+    tpDequeVal_[tpDequeTail_] = tpPeakRing_[tpDelayHead_];
+    tpDequeTail_ = (tpDequeTail_ + 1) % dequeCapacity;
+    const float windowMax = tpDequeVal_[tpDequeHead_];
+
     float target = 1.f;
-    if (peak > kCeiling) {
-      target = kCeiling / peak;
-    } else if (peak > kKnee) {
-      const float over = (peak - kKnee) / (kCeiling - kKnee);
+    if (windowMax > kCeiling) {
+      target = kCeiling / windowMax;
+    } else if (windowMax > kKnee) {
+      const float over = (windowMax - kKnee) / (kCeiling - kKnee);
       target = 1.f - over * over * 0.08f;
     }
-    if (target < limitGain_) limitGain_ = target;
-    else limitGain_ += (target - limitGain_) * release;
-    float gl = mixLeft_[i] * limitGain_;
-    float gr = mixRight_[i] * limitGain_;
-    if (!(std::fabs(gl) < 1.f)) gl = (gl > 0.f) ? kCeiling : (gl < 0.f ? -kCeiling : 0.f);
-    if (!(std::fabs(gr) < 1.f)) gr = (gr > 0.f) ? kCeiling : (gr < 0.f ? -kCeiling : 0.f);
-    mixLeft_[i] = std::abs(gl) < 1e-20f ? 0.f : gl;
-    mixRight_[i] = std::abs(gr) < 1e-20f ? 0.f : gr;
+    if (target < limitGain_) limitGain_ += (target - limitGain_) * attackCoeff;
+    else limitGain_ += (target - limitGain_) * releaseCoeff;
+
+    const float dL = tpDelayL_[tpDelayHead_];
+    const float dR = tpDelayR_[tpDelayHead_];
+    tpDelayL_[tpDelayHead_] = tpBufL_[2 * H + i];
+    tpDelayR_[tpDelayHead_] = tpBufR_[2 * H + i];
+    tpDelayHead_ = (tpDelayHead_ + 1) % D;
+    const float gl = std::clamp(dL * limitGain_, -kCeiling, kCeiling);
+    const float gr = std::clamp(dR * limitGain_, -kCeiling, kCeiling);
+    mixLeft_[i] = std::fabs(gl) < 1e-20f ? 0.f : gl;
+    mixRight_[i] = std::fabs(gr) < 1e-20f ? 0.f : gr;
   }
 }
 

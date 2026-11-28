@@ -301,6 +301,11 @@ Java_com_music_bitchord_playback_loopmix_LoopMixRenderer_nativeSetTruePeak(JNIEn
   if (handle != 0) From(handle)->setTruePeak(on == JNI_TRUE);
 }
 
+JNIEXPORT jint JNICALL
+Java_com_music_bitchord_playback_loopmix_LoopMixRenderer_nativeLimiterLatencyFrames(JNIEnv*, jclass, jlong handle) {
+  return handle != 0 ? From(handle)->limiterLatencyFrames() : 0;
+}
+
 JNIEXPORT jdouble JNICALL
 Java_com_music_bitchord_playback_loopmix_LoopMixRenderer_nativeShortTermLufs(JNIEnv*, jclass, jlong handle,
                                                                            jint which) {

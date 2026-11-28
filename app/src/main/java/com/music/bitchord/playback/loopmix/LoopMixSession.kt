@@ -96,6 +96,8 @@ class LoopMixSession private constructor(
     /** Track microseconds of the outgoing loop start: where the sink splices. */
     val takeoverUs: Long = (plan.out.loopStart * 1_000_000).roundToLong()
 
+    val limiterLatencySec: Double get() = if (sampleRate > 0) renderer.limiterLatencyFrames().toDouble() / sampleRate else 0.0
+
     /** Where the incoming player starts (silent), and the mix second it starts at. */
     var inStartTrack: Double = 0.0
         private set
@@ -211,7 +213,7 @@ class LoopMixSession private constructor(
 
     /** The decoder's rate-1 timeline, anchored to the actual renderer knot. */
     fun incomingTrackNow(nowNanos: Long, outgoingPlaying: Boolean): Double? =
-        mixSeconds(nowNanos, outgoingPlaying)?.let { handoverTrack + (it - clock.elementAt) }
+        mixSeconds(nowNanos, outgoingPlaying)?.let { handoverTrack + (it - clock.elementAt) - limiterLatencySec }
 
     /** Asks the incoming sink to cancel [offsetSeconds] (player ahead: silence inserted; behind: frames dropped). */
     fun correct(offsetSeconds: Double) {

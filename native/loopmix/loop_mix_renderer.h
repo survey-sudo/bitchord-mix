@@ -497,8 +497,10 @@ class Renderer {
    * +[dropBumpLu] LU above the ceiling and A->B line. Inactive by default.
    */
   void setLoudnessDropWindow(double exemptStartSec, double exemptEndSec, float dropBumpLu);
-  /** 4x oversampled true-peak detection in the limiter (-1 dBTP). */
+  /** 4x oversampled true-peak detection with 3 ms of lookahead. */
   void setTruePeak(bool on) { truePeakExplicit_ = on; }
+  int limiterLatencyFrames() const;
+  float currentLimitGain() const { return limitGain_; }
   /** EBU R128 short-term (3 s) loudness: 0/1 = deck programme, 2 = output bus. -120 when unknown. */
   double shortTermLufs(int which) const {
     return which >= 0 && which < 3 ? stLufs_[which].load(std::memory_order_relaxed) : -120.0;
@@ -527,6 +529,7 @@ class Renderer {
                      double rate, int available);
   void loudnessPreBlock(int64_t frame, int frames);
   void loudnessGuard(int64_t frame, int frames);
+  int truePeakDelayFrames() const;
   void limitTruePeak(int frames);
   void sampleDeckVarispeed(Deck& deck, double unwrapped, int seam, double mixSec, float& outL, float& outR) const;
 
@@ -578,9 +581,17 @@ class Renderer {
   std::atomic<float> guardDbOut_{0.f};
   std::atomic<double> stLufs_[3];
   v2::TruePeakFir tpFir_;
-  std::vector<float> tpBufL_, tpBufR_, tpPeak_;
-  float tpHistL_[v2::TruePeakFir::kHistory] = {};
-  float tpHistR_[v2::TruePeakFir::kHistory] = {};
+  std::vector<float> tpBufL_, tpBufR_;
+  float tpHistL_[2 * v2::TruePeakFir::kHistory] = {};
+  float tpHistR_[2 * v2::TruePeakFir::kHistory] = {};
+  std::vector<float> tpDelayL_, tpDelayR_, tpPeakRing_;
+  int tpDelayHead_ = 0;
+  int tpDelayLen_ = 0;
+  std::vector<int64_t> tpDequeIdx_;
+  std::vector<float> tpDequeVal_;
+  int tpDequeHead_ = 0;
+  int tpDequeTail_ = 0;
+  int64_t tpSampleCount_ = 0;
   std::vector<double> gridTimes_;
   double gridOffset_ = 0.0;
   double fxBeatSec_ = 0.5;

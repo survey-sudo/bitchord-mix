@@ -109,6 +109,7 @@ class LoopMixRenderer internal constructor(
         fun firstFrame(): Long
         fun heard(index: Int): Double
         fun exitGateViolations(): Int
+        fun limiterLatencyFrames(): Int = 0
         fun setEnvelope(index: Int, kind: Int, times: DoubleArray, values: FloatArray, exponential: Boolean) = Unit
         fun setLoudnessMatch(enabled: Boolean, targetLufs: Float) = Unit
         fun setTruePeakLimiter(enabled: Boolean) = Unit
@@ -368,11 +369,13 @@ class LoopMixRenderer internal constructor(
         }
     }
 
-    /** 4x oversampled true-peak detection in the -1 dBTP limiter. Off = vc80 sample-peak limiter. */
+    /** Enables the true-peak limiter with 4x oversampling and 3 ms of lookahead. */
     fun setTruePeakLimiter(enabled: Boolean) = withHandle { handle ->
         if (readout != null) readout.setTruePeakLimiter(enabled)
         else nativeSetTruePeak(handle, enabled)
     }
+
+    fun limiterLatencyFrames(): Int = withHandle(0) { handle -> readout?.limiterLatencyFrames() ?: nativeLimiterLatencyFrames(handle) }
 
     /** EBU R128 short-term (3 s) loudness: [OUT], [IN] (programme, pre-fader) or [BUS] (output). -120 when unknown or off. */
     fun shortTermLufs(which: Int): Double = withHandle(-120.0) { handle -> nativeShortTermLufs(handle, which) }
@@ -700,6 +703,7 @@ class LoopMixRenderer internal constructor(
             handle: Long, exemptStartSec: Double, exemptEndSec: Double, dropBumpLu: Float,
         )
         @JvmStatic private external fun nativeSetTruePeak(handle: Long, on: Boolean)
+        @JvmStatic private external fun nativeLimiterLatencyFrames(handle: Long): Int
         @JvmStatic private external fun nativeShortTermLufs(handle: Long, which: Int): Double
         @JvmStatic private external fun nativeLoudnessGuardDb(handle: Long): Float
         @JvmStatic private external fun nativeCreate(sampleRate: Int): Long
