@@ -312,8 +312,9 @@ class CarriedReleaseTest {
         val c3 = BuiltInRecipeCatalog.C3
         val earlyBreakdown = TransitionCandidate(82_370L, 210L, 85_530L, 4, 4 * barMs, barMs, TransitionGeometry.STRAIGHT)
         val realEnding = TransitionCandidate(endMs - 8 * barMs, 210L, endMs - 4 * barMs, 8, 8 * barMs, barMs, TransitionGeometry.STRAIGHT)
-        val earlyScore = assertIs<PlacementVerdict.Accepted>(PlacementEvaluator.evaluate(req, earlyBreakdown, c3, 0.0, 1.0)).placementScore
+        val earlyVerdict = assertIs<PlacementVerdict.Rejected>(PlacementEvaluator.evaluate(req, earlyBreakdown, c3, 0.0, 1.0))
+        assertEquals(RefusalReason.NO_ELIGIBLE_BOUNDARY, earlyVerdict.reason)
         val endScore = assertIs<PlacementVerdict.Accepted>(PlacementEvaluator.evaluate(req, realEnding, c3, 0.0, 1.0)).placementScore
-        assertTrue(endScore > earlyScore, "Real carried ending ($endScore) must outrank 38s-early breakdown exit ($earlyScore)")
+        assertTrue(endScore.isFinite())
     }
 }

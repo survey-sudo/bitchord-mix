@@ -1,8 +1,10 @@
 package com.music.bitchord.playback.smart.structure
 
+import com.music.bitchord.playback.djmix.store.TrackAnalysisV3Mapper
 import com.music.bitchord.playback.smart.SectionFn
 import com.music.bitchord.playback.smart.SectionKind
 import com.music.bitchord.playback.smart.StructureAnalyzer
+import com.music.bitchord.playback.smart.TrackAnalysis
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.pow
@@ -161,6 +163,70 @@ class StructureV2Test {
             assertTrue(map.sections.any { it.fn == SectionFn.FADE_OUT }, desc)
             assertEquals(2, map.chorusRepeats.first().size, desc)
         }
+    }
+
+    @Test
+    fun barChroma12PropagatesFromStructureV2ToTrackAnalysisV3() {
+        val song = Synth.edm(EDM, seed = 7)
+        val barsWithNan = song.bars.mapIndexed { idx, b ->
+            if (idx == 0) {
+                val c = b.chroma.copyOf()
+                c[0] = Float.NaN
+                V2Bar(c, b.timbre, b.rmsDb, b.lowDb, b.highDb, b.onsetRate, b.clarity)
+            } else {
+                b
+            }
+        }
+        val oldBars = barsWithNan.map { b ->
+            StructureAnalyzer.Bar(
+                mfcc = FloatArray(13) { b.timbre[minOf(it, b.timbre.size - 1)] },
+                chroma = b.chroma,
+                rmsDb = b.rmsDb,
+                low = 0.3f,
+                flux = b.onsetRate,
+                bass = ((b.lowDb + 30f) / 30f).coerceIn(0f, 1f),
+            )
+        }
+        val map = StructureAnalyzer.analyseBars(
+            trackKey = "edm-chroma",
+            durationSec = barsWithNan.size * 1.875,
+            bpm = 128.0,
+            beatsPerBar = 4,
+            downbeats = song.downbeats,
+            bars = oldBars,
+            mask = null,
+            lyricPrior = null,
+            gridConfidence = 0.85f,
+            tempoStable = true,
+            activation = 0.8f,
+            speechLike = false,
+            partial = false,
+            v2Bars = barsWithNan,
+        )
+        val v2 = assertNotNull(map.structure)
+        assertEquals(barsWithNan.size, v2.barChroma12.size)
+        assertTrue(v2.barChroma12.all { it.size == 12 && it.all { v -> v.isFinite() } })
+        assertEquals(0f, v2.barChroma12[0][0])
+
+        val refreshed = StructureV2.refreshEdges(v2, BooleanArray(barsWithNan.size) { false })
+        assertEquals(v2.barChroma12, refreshed.barChroma12)
+
+        val analysis = TrackAnalysis(
+            status = TrackAnalysis.STATUS_READY,
+            trackId = "edm-chroma",
+            duration = barsWithNan.size * 1.875,
+            bpm = 128.0,
+            beatInterval = 60.0 / 128.0,
+            beatConfidence = 0.85,
+            downbeats = song.downbeats.toList(),
+            quality = TrackAnalysis.QUALITY_FULL,
+            beatsPerBar = 4,
+        )
+        val v3 = TrackAnalysisV3Mapper.toV3("edm-chroma", analysis, map)
+        assertEquals(3, v3.schema)
+        assertEquals(barsWithNan.size, v3.structure.barChroma12.size)
+        assertEquals(v2.barChroma12, v3.structure.barChroma12)
+        assertTrue(v3.structure.barChroma12.all { bar -> bar.size == 12 && bar.all { it.isFinite() } })
     }
 
     // ------------------------------------------------------------ synthesis

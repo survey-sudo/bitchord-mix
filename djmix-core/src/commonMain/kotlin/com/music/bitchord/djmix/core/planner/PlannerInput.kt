@@ -20,6 +20,7 @@ import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
+import kotlin.math.sqrt
 
 /**
  * Pure input request for [PairPlanner.plan] and [PairPlanner.planLastResortMusicalExit].
@@ -205,11 +206,57 @@ internal object TrackSignalOps {
     fun firstIntroDownbeatMs(track: TrackAnalysisV3): Long =
         firstDownbeatAtOrAfter(track, track.silentIntroEndMs.coerceAtLeast(0L), barDurationMs(track))
 
-    fun entryAllowed(track: TrackAnalysisV3, entryMs: Long, isDrop: Boolean): Boolean {
+    fun firstChorusOrDropMs(track: TrackAnalysisV3, forDrop: Boolean = false): Long? {
+        val firstDropMs = effectiveDrops(track).minOfOrNull { it.timeMs }
+        if (forDrop && firstDropMs != null) return firstDropMs
+        val firstSectionMs = track.structure.sections
+            .filter { it.type in setOf(SectionType.CHORUS, SectionType.HOOK) }
+            .minOfOrNull { it.startMs }
+        return listOfNotNull(firstSectionMs, firstDropMs).minOfOrNull { it }
+    }
+
+    private fun isVerifiedEntryUnlockAnchor(
+        track: TrackAnalysisV3,
+        entryMs: Long,
+        barMs: Long,
+        isDrop: Boolean,
+        firstPeakMs: Long?,
+    ): Boolean {
+        val atPreChorus = sectionAt(track, entryMs)?.type == SectionType.PRE_CHORUS ||
+            track.structure.sections.any { it.type == SectionType.PRE_CHORUS && abs(it.startMs - entryMs) <= barMs / 2L }
+        if (atPreChorus) return true
+
+        val atBuild = sectionAt(track, entryMs)?.type == SectionType.BUILD ||
+            effectiveBuilds(track).any { entryMs >= it.startMs - barMs / 2L && entryMs < it.endMs }
+        if (atBuild) return true
+
+        val drops = effectiveDrops(track)
+        if (drops.any { it.strength >= 0.65f && abs(it.timeMs - entryMs) <= barMs / 2L }) return true
+
+        return isDrop && drops.any {
+            it.strength >= 0.65f &&
+                it.timeMs >= entryMs &&
+                it.timeMs - entryMs <= 16L * barMs &&
+                (firstPeakMs == null || it.timeMs <= firstPeakMs + barMs / 2L)
+        }
+    }
+
+    fun entryAllowed(track: TrackAnalysisV3, entryMs: Long, isDrop: Boolean): Boolean =
+        entryAllowed(track, entryMs, isDrop, DjLevel.SUBTLE)
+
+    fun entryAllowed(track: TrackAnalysisV3, entryMs: Long, isDrop: Boolean, djLevel: DjLevel): Boolean {
         val intro = firstIntroDownbeatMs(track)
+        val barMs = barDurationMs(track)
         val verse = songArc(track).firstVerseStartMs
-        if (verse != null && entryMs > maxOf(intro, verse)) return false
-        return isDrop || entryMs <= intro + minOf(20L * barDurationMs(track), 36_000L)
+        val skipSec = (entryMs - intro).coerceAtLeast(0L) / 1000.0
+        val firstPeakMs = firstChorusOrDropMs(track, forDrop = isDrop)
+        val pastFirstPeak = firstPeakMs != null && entryMs > firstPeakMs + barMs / 2L
+        val verifiedUnlock = djLevel != DjLevel.SUBTLE &&
+            skipSec <= djLevel.maxEntrySkipSec &&
+            !pastFirstPeak &&
+            isVerifiedEntryUnlockAnchor(track, entryMs, barMs, isDrop, firstPeakMs)
+        if (verse != null && entryMs > maxOf(intro, verse)) return verifiedUnlock
+        return isDrop || verifiedUnlock || entryMs <= intro + minOf(20L * barMs, 36_000L)
     }
 
     fun headBuildup(track: TrackAnalysisV3): TimeRangeMs? {
@@ -380,6 +427,139 @@ internal object TrackSignalOps {
             .filter { it.endMs > fromMs && it.vocal > 0.35f }
             .minByOrNull { it.startMs }
         return vocalSection?.startMs?.coerceAtLeast(fromMs)
+    }
+
+    /**
+     * First timestamp within `[0L, min(45_000L, track.durationMs)]` where the 1-bar rolling mean
+     * of `vocalPresence50fps` (respecting `vocalCoverageMs`) exceeds `0.50f` and instantaneous vocal
+     * at `t` is `>= 0.50f`.
+     */
+    fun firstLeadVocalMs(track: TrackAnalysisV3): Long? {
+        val curve = track.vocalPresence50fps
+        if (curve.isEmpty() || track.durationMs <= 0L) return null
+        val limitMs = min(45_000L, track.durationMs)
+        val barMs = barDurationMs(track)
+        val barFrames = (barMs / VOCAL_FRAME_MS).toInt().coerceAtLeast(1)
+        val maxStartIdx = min(curve.lastIndex, (limitMs / VOCAL_FRAME_MS).toInt())
+        if (maxStartIdx < 0) return null
+        val scanFrames = min(curve.size, maxStartIdx + barFrames + 1)
+        val prefixSum = DoubleArray(scanFrames + 1)
+        val prefixCount = IntArray(scanFrames + 1)
+        for (i in 0 until scanFrames) {
+            val tMs = i * VOCAL_FRAME_MS
+            val v = curve[i]
+            val valid = isVocalFrameCovered(track, tMs) && v.isFinite() && v in 0f..1f
+            prefixSum[i + 1] = prefixSum[i] + if (valid) v.toDouble() else 0.0
+            prefixCount[i + 1] = prefixCount[i] + if (valid) 1 else 0
+        }
+        val minCovered = (barFrames / 2).coerceAtLeast(1)
+        for (i in 0..maxStartIdx) {
+            val tMs = i * VOCAL_FRAME_MS
+            val v = curve[i]
+            if (!isVocalFrameCovered(track, tMs) || !v.isFinite() || v !in 0.50f..1f) continue
+            val endIdx = min(scanFrames, i + barFrames)
+            val count = prefixCount[endIdx] - prefixCount[i]
+            if (count < minCovered) continue
+            val mean = (prefixSum[endIdx] - prefixSum[i]) / count
+            if (mean > 0.50) return tMs
+        }
+        return null
+    }
+
+    /**
+     * Downbeats/beats in `[fromMs, toMs]` where outgoing vocal finishes cleanly:
+     * `meanVocalInWindow(track, t - 2*beatMs, t) > 0.45f` and
+     * `meanVocalInWindow(track, t, t + 2*beatMs) < 0.20f`.
+     */
+    fun vocalPhraseEndAnchors(track: TrackAnalysisV3, fromMs: Long, toMs: Long): List<Long> {
+        if (track.vocalPresence50fps.isEmpty() || toMs < fromMs) return emptyList()
+        val barMs = barDurationMs(track)
+        val beatMs = beatDurationMs(track)
+        val grid = (track.beatsMs + downbeatList(track, barMs))
+            .distinct()
+            .sorted()
+            .filter { it in fromMs..toMs }
+        return grid.filter { t ->
+            val pre = meanVocalInWindow(track, t - 2L * beatMs, t)
+            val post = meanVocalInWindow(track, t, t + 2L * beatMs)
+            pre != null && pre > 0.45f && post != null && post < 0.20f
+        }
+    }
+
+    private val CONSONANCE_WEIGHTS = doubleArrayOf(
+        1.00, -0.60, 0.15, 0.75, 0.75, 1.00,
+        -0.60, 1.00, 0.75, 0.75, 0.15, -0.60,
+    )
+
+    internal fun barIndexAtMs(track: TrackAnalysisV3, timeMs: Long, barMs: Long): Int {
+        val downs = track.downbeatsMs
+        if (downs.isNotEmpty()) {
+            val tol = min(100L, (barMs / 8L).coerceAtLeast(1L))
+            var idx = -1
+            for (i in downs.indices) {
+                if (downs[i] <= timeMs + tol) idx = i else break
+            }
+            if (idx < 0) return 0
+            if (idx == downs.lastIndex && barMs > 0L && timeMs >= downs[idx] + barMs) {
+                return idx + ((timeMs - downs[idx]) / barMs).toInt()
+            }
+            return idx
+        }
+        return if (barMs > 0L) (timeMs.coerceAtLeast(0L) / barMs).toInt() else 0
+    }
+
+    internal fun barConsonance(cA: List<Float>, cB: List<Float>): Double? {
+        if (cA.size < 12 || cB.size < 12) return null
+        var normSqA = 0.0
+        var normSqB = 0.0
+        for (i in 0 until 12) {
+            val a = cA[i].toDouble()
+            val b = cB[i].toDouble()
+            if (!a.isFinite() || !b.isFinite()) return null
+            normSqA += a * a
+            normSqB += b * b
+        }
+        val normA = sqrt(normSqA)
+        val normB = sqrt(normSqB)
+        if (normA < 1e-6 || normB < 1e-6) return null
+        var sum = 0.0
+        for (i in 0 until 12) {
+            val a = cA[i].toDouble()
+            if (a == 0.0) continue
+            for (j in 0 until 12) {
+                val b = cB[j].toDouble()
+                if (b == 0.0) continue
+                sum += a * CONSONANCE_WEIGHTS[(j - i + 12) % 12] * b
+            }
+        }
+        return sum / (normA * normB + 1e-6)
+    }
+
+    fun localOverlapHarmony(
+        outTrack: TrackAnalysisV3,
+        inTrack: TrackAnalysisV3,
+        exitMs: Long,
+        entryMs: Long,
+        overlapBars: Int,
+        outBarMs: Long,
+        inBarMs: Long,
+    ): Double? {
+        val chromaA = outTrack.structure.barChroma12
+        val chromaB = inTrack.structure.barChroma12
+        if (chromaA.isEmpty() || chromaB.isEmpty() || overlapBars <= 0) return null
+        var sumCons = 0.0
+        var count = 0
+        for (k in 0 until overlapBars) {
+            val outIdx = barIndexAtMs(outTrack, exitMs + k * outBarMs, outBarMs)
+            val inIdx = barIndexAtMs(inTrack, entryMs + k * inBarMs, inBarMs)
+            if (outIdx !in chromaA.indices || inIdx !in chromaB.indices) continue
+            val cons = barConsonance(chromaA[outIdx], chromaB[inIdx]) ?: continue
+            sumCons += cons
+            count++
+        }
+        if (count == 0) return null
+        val meanCons = sumCons / count
+        return ((meanCons + 0.60) / 1.60).coerceIn(0.0, 1.0)
     }
 
     fun sectionAt(track: TrackAnalysisV3, timeMs: Long): StructureSectionV3? =

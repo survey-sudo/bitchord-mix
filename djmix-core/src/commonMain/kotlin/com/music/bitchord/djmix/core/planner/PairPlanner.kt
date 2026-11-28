@@ -50,6 +50,8 @@ object PairPlanner {
         val tasteAdjustment: Double,
         val placementReasons: List<String>,
         val summaryReason: String,
+        val effectiveVocalOverlapSec: Double = 0.0,
+        val effectiveHarmony: Double = 0.5,
     )
 
     /**
@@ -88,7 +90,8 @@ object PairPlanner {
         )
         val recentFxCounts = countRecentFx(request.recentRecipeIds, catalog)
 
-        val bestPerRecipe = ArrayList<EvaluatedRecipeCandidate>()
+        val bestCleanPerRecipe = ArrayList<EvaluatedRecipeCandidate>()
+        val bestAnyPerRecipe = ArrayList<EvaluatedRecipeCandidate>()
         val activeLevelRefusals = ArrayList<Pair<RefusalReason, String>>()
         val anyLevelRefusals = ArrayList<Pair<RefusalReason, String>>()
 
@@ -134,7 +137,8 @@ object PairPlanner {
                 continue
             }
 
-            var bestForRecipe: EvaluatedRecipeCandidate? = null
+            var bestCleanForRecipe: EvaluatedRecipeCandidate? = null
+            var bestAnyForRecipe: EvaluatedRecipeCandidate? = null
             var bestCandidateRefusal: Pair<RefusalReason, String>? = null
 
             for (candidate in candidates) {
@@ -152,26 +156,37 @@ object PairPlanner {
                             recipe = recipe,
                             candidate = candidate,
                             placementScore = verdict.placementScore,
+                            effectiveVocalOverlapSec = verdict.effectiveVocalOverlapSec,
+                            effectiveHarmony = verdict.effectiveHarmony,
                             tempoDeltaPct = tempoDeltaPct,
                             gridConf = gridConf,
                             genreChanged = genreChanged,
                             outGenre = outGenre,
                             recentFxCounts = recentFxCounts,
-                        )
-                        if (bestForRecipe == null || recipeScore.totalScore > bestForRecipe.totalScore + 1e-9) {
-                            bestForRecipe = recipeScore.copy(placementReasons = verdict.reasons)
+                        ).copy(placementReasons = verdict.reasons)
+                        if (bestAnyForRecipe == null || recipeScore.totalScore > bestAnyForRecipe.totalScore + 1e-9) {
+                            bestAnyForRecipe = recipeScore
+                        }
+                        if (verdict.effectiveVocalOverlapSec <= 2.0 &&
+                            (bestCleanForRecipe == null || recipeScore.totalScore > bestCleanForRecipe.totalScore + 1e-9)
+                        ) {
+                            bestCleanForRecipe = recipeScore
                         }
                     }
                 }
             }
 
-            if (bestForRecipe != null) {
-                bestPerRecipe += bestForRecipe
+            if (bestCleanForRecipe != null) {
+                bestCleanPerRecipe += bestCleanForRecipe
+            }
+            if (bestAnyForRecipe != null) {
+                bestAnyPerRecipe += bestAnyForRecipe
             } else if (bestCandidateRefusal != null) {
                 activeLevelRefusals += bestCandidateRefusal
             }
         }
 
+        val bestPerRecipe = bestCleanPerRecipe.ifEmpty { bestAnyPerRecipe }
         if (bestPerRecipe.isEmpty()) {
             val chosen = pickPrimaryRefusal(activeLevelRefusals.ifEmpty { anyLevelRefusals })
             return MixOutcome.Refused(chosen.first, chosen.second)
@@ -387,6 +402,8 @@ object PairPlanner {
         recipe: RecipeCatalogEntry,
         candidate: TransitionCandidate,
         placementScore: Double,
+        effectiveVocalOverlapSec: Double,
+        effectiveHarmony: Double,
         tempoDeltaPct: Double,
         gridConf: Float,
         genreChanged: Boolean,
@@ -394,9 +411,9 @@ object PairPlanner {
         recentFxCounts: Map<RecipeFxType, Int>,
     ): EvaluatedRecipeCandidate {
         val levelMatchBonus = when {
-            recipe.level == request.djLevel -> 0.35
-            request.djLevel == DjLevel.FESTIVAL && recipe.id == "C2" -> 0.25
-            request.djLevel == DjLevel.CLUB && recipe.level == DjLevel.SUBTLE -> 0.05
+            recipe.level == request.djLevel -> 0.12
+            request.djLevel == DjLevel.FESTIVAL && recipe.id == "C2" -> 0.08
+            request.djLevel == DjLevel.CLUB && recipe.level == DjLevel.SUBTLE -> 0.04
             else -> 0.0
         }
 
@@ -469,10 +486,10 @@ object PairPlanner {
             val outEnergy = TrackSignalOps.meanEnergyInWindow(request.outTrack, candidate.swapMs - 4L * barMs, candidate.swapMs)
             val inEnergy = TrackSignalOps.meanEnergyInWindow(request.inTrack, candidate.entryMs, candidate.entryMs + 8L * inBarMs)
             if ((outEnergy == null || outEnergy >= 0.48) && (inEnergy == null || inEnergy >= 0.48)) {
-                festivalCraftBonus = when {
-                    recipe.requiresBeatMatch && recipe.id in EXPRESSIVE_FESTIVAL_IDS -> 0.16
-                    recipe.id == "S1" || recipe.id == "S5" -> -0.15
-                    else -> 0.0
+                if (effectiveHarmony >= 0.60 && effectiveVocalOverlapSec <= 0.05 &&
+                    recipe.requiresBeatMatch && recipe.id in EXPRESSIVE_FESTIVAL_IDS
+                ) {
+                    festivalCraftBonus = 0.10
                 }
                 if (recipe.requiresBeatMatch && candidate.entryReasonTag == CandidateGenerator.ENTRY_BUILDUP_TAG) {
                     buildupLandingBonus = 0.14
@@ -492,6 +509,8 @@ object PairPlanner {
             tasteAdjustment = tasteAdjustment,
             placementReasons = emptyList(),
             summaryReason = "${recipe.id} ${recipe.displayName} ($fxSummary)",
+            effectiveVocalOverlapSec = effectiveVocalOverlapSec,
+            effectiveHarmony = effectiveHarmony,
         )
     }
 

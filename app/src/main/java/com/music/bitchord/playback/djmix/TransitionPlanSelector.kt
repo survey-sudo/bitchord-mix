@@ -295,5 +295,6 @@ private fun TrackAnalysisV3.snapshotForPlanner(): TrackAnalysisV3 = copy(
         drops = structure.drops.toList(),
         breakdowns = structure.breakdowns.toList(),
         chorusFamilies = structure.chorusFamilies.map { it.copy(occurrenceStartMs = it.occurrenceStartMs.toList()) },
+        barChroma12 = structure.barChroma12.map { it.toList() },
     ),
 )

@@ -119,6 +119,8 @@ class StructureResult(
     val hasChorusFamily: Boolean,
     /** True when [com.music.bitchord.playback.smart.SongMap.sections] were built from [sections]. */
     val applied: Boolean = false,
+    /** Per-bar 12-bin L2-normalized chroma vectors from [V2Bar.chroma], finite floats only. */
+    val barChroma12: List<List<Float>> = emptyList(),
 ) {
     val bars: Int get() = novelty.size - 1
 
@@ -132,13 +134,13 @@ class StructureResult(
     fun withApplied(value: Boolean): StructureResult = StructureResult(
         version, downbeats, barSec, sections, boundaries, boundaryConfidence, novelty, drops, builds,
         breakdowns, families, reanchors, phraseConfidence, labelConfidence, mode, mood, intro, outro,
-        vocalMeasured, hasChorusFamily, value,
+        vocalMeasured, hasChorusFamily, value, barChroma12,
     )
 
     fun withEdges(intro: EdgeInfo, outro: EdgeInfo): StructureResult = StructureResult(
         version, downbeats, barSec, sections, boundaries, boundaryConfidence, novelty, drops, builds,
         breakdowns, families, reanchors, phraseConfidence, labelConfidence, mode, mood, intro, outro,
-        vocalMeasured, hasChorusFamily, applied,
+        vocalMeasured, hasChorusFamily, applied, barChroma12,
     )
 }
 

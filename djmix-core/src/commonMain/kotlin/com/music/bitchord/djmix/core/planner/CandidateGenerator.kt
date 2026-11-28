@@ -49,7 +49,8 @@ internal object CandidateGenerator {
     internal const val ENTRY_GROOVE_TAG = "Entry aligned to incoming build/groove"
     internal const val ENTRY_BUILDUP_TAG = "Entry on incoming buildup"
     internal const val ENTRY_SPOTLIGHT_TAG = "Entry aligned to incoming spotlight"
-    internal val structuredEntryTags = setOf(ENTRY_BUILDUP_TAG, ENTRY_SPOTLIGHT_TAG, ENTRY_GROOVE_TAG)
+    internal const val ENTRY_VOCAL_RUNWAY_TAG = "entry_vocal_runway"
+    internal val structuredEntryTags = setOf(ENTRY_BUILDUP_TAG, ENTRY_SPOTLIGHT_TAG, ENTRY_GROOVE_TAG, ENTRY_VOCAL_RUNWAY_TAG)
     internal val climaxSectionTypes = setOf(
         SectionType.CHORUS, SectionType.POST_CHORUS, SectionType.HOOK, SectionType.DROP, SectionType.PRE_CHORUS,
     )
@@ -254,7 +255,7 @@ internal object CandidateGenerator {
                     } else {
                         entry.timeMs
                     }
-                    if (!TrackSignalOps.entryAllowed(inTrack, alignedEntryMs, recipe.isDropRecipe)) continue
+                    if (!TrackSignalOps.entryAllowed(inTrack, alignedEntryMs, recipe.isDropRecipe, request.djLevel)) continue
                     candidates += TransitionCandidate(
                         exitMs = exit.timeMs,
                         entryMs = alignedEntryMs,
@@ -280,8 +281,10 @@ internal object CandidateGenerator {
                 outTrack, recipe, entryAnchors, outBarMs, outSafeEnd, earliestExitMs, highlightFloor,
             )
         }
+        val hardExitFloor = PlacementEvaluator.hardExitSafetyFloorMs(outTrack, earliestExitMs)
         return candidates.filter {
-            TrackSignalOps.entryAllowed(inTrack, it.entryMs, recipe.isDropRecipe) &&
+            TrackSignalOps.entryAllowed(inTrack, it.entryMs, recipe.isDropRecipe, request.djLevel) &&
+                it.exitMs >= hardExitFloor &&
                 PlacementEvaluator.floorCheckMs(it) >= maxOf(earliestExitMs, PlacementEvaluator.candidateFloorMs(request, it, recipe, harmonyScore))
         }
     }
@@ -422,6 +425,8 @@ internal object CandidateGenerator {
         } else {
             emptyList()
         }
+        val vocalPhraseEndAnchors = TrackSignalOps.vocalPhraseEndAnchors(outTrack, anchorFloor, outSafeEnd)
+            .map { CueAnchor(it, "Exit at vocal phrase end") }
         return (dropPreRollAnchors + landmarks + selected.map { t ->
             val sec = TrackSignalOps.sectionAt(outTrack, t)
             val inOutroAfterChorus = outro != null && t >= outro.startMs && t < outro.endMs && t >= lastChorusOrDropEnd
@@ -438,7 +443,7 @@ internal object CandidateGenerator {
                 else -> "Exit on phrase downbeat"
             }
             CueAnchor(t, tag)
-        }).distinctBy { it.timeMs }
+        } + vocalPhraseEndAnchors).distinctBy { it.timeMs }
     }
 
     private fun collectEntryAnchors(
@@ -472,8 +477,11 @@ internal object CandidateGenerator {
         }
 
         if (recipe.isDropRecipe && djLevel != DjLevel.SUBTLE) {
+            val firstDropMs = TrackSignalOps.effectiveDrops(inTrack).minOfOrNull { it.timeMs }
+            val maxSkipMs = (djLevel.maxEntrySkipSec * 1000.0).toLong()
+            val verse = TrackSignalOps.songArc(inTrack).firstVerseStartMs
             for (drop in TrackSignalOps.effectiveDrops(inTrack).sortedBy { it.timeMs }) {
-                val verse = TrackSignalOps.songArc(inTrack).firstVerseStartMs
+                if (firstDropMs != null && drop.timeMs > firstDropMs + inBarMs / 2L) continue
                 val maxCapBars = if (verse == null || verse >= drop.timeMs) 32 else 24
                 val levelCapBars = min(maxCapBars, recipe.maxPreRollBars)
                 if (drop.timeMs < firstIntroDownbeat || drop.timeMs >= inSafeEnd) continue
@@ -487,7 +495,10 @@ internal object CandidateGenerator {
                     val entryMs = TrackSignalOps.snapToDownbeat(inTrack, rawEntry, inBarMs)
                         .coerceAtLeast(firstIntroDownbeat)
                     val actualPreRollBars = ((drop.timeMs - entryMs).toDouble() / inBarMs).roundToInt()
-                    if (entryMs < drop.timeMs && actualPreRollBars in 1..maxCapBars) {
+                    val pastVerse = verse != null && entryMs > maxOf(firstIntroDownbeat, verse)
+                    if (entryMs < drop.timeMs && actualPreRollBars in 1..maxCapBars &&
+                        (!pastVerse || (entryMs - firstIntroDownbeat) <= maxSkipMs)
+                    ) {
                         anchors += CueAnchor(
                             timeMs = entryMs,
                             tag = "Entry aligned to drop",
@@ -497,7 +508,10 @@ internal object CandidateGenerator {
                     }
                 }
             }
-            if (recipe.requiresInDrop) return anchors.filter { TrackSignalOps.entryAllowed(inTrack, it.timeMs, true) }.distinctBy { it.timeMs to it.dropMs }
+            if (recipe.requiresInDrop) {
+                return anchors.filter { TrackSignalOps.entryAllowed(inTrack, it.timeMs, true, djLevel) }
+                    .distinctBy { it.timeMs to it.dropMs }
+            }
         }
 
         if (firstIntroDownbeat < inSafeEnd) {
@@ -541,6 +555,56 @@ internal object CandidateGenerator {
                     if (entryMs < inSafeEnd) anchors += CueAnchor(entryMs, ENTRY_SPOTLIGHT_TAG)
                 }
             }
+
+            // Unlock verified PRE_CHORUS, BUILD, and DROP (strength >= 0.65) anchors within
+            // maxEntrySkipSec (never past Drop 1 / Chorus 1).
+            val firstPeakMs = TrackSignalOps.firstChorusOrDropMs(inTrack)
+            val maxSkipMs = (djLevel.maxEntrySkipSec * 1000.0).toLong()
+            val peakLimit = firstPeakMs?.plus(inBarMs / 2L) ?: inSafeEnd
+            for (sec in inTrack.structure.sections) {
+                if (sec.type != SectionType.PRE_CHORUS && sec.type != SectionType.BUILD) continue
+                val anchorMs = TrackSignalOps.snapToDownbeat(inTrack, sec.startMs, inBarMs)
+                    .coerceAtLeast(firstIntroDownbeat)
+                if (anchorMs > firstIntroDownbeat && anchorMs < inSafeEnd && anchorMs <= peakLimit &&
+                    anchorMs - firstIntroDownbeat <= maxSkipMs
+                ) {
+                    val tag = if (sec.type == SectionType.BUILD) ENTRY_BUILDUP_TAG else ENTRY_SPOTLIGHT_TAG
+                    anchors += CueAnchor(anchorMs, tag)
+                }
+            }
+            for (build in TrackSignalOps.effectiveBuilds(inTrack)) {
+                val anchorMs = TrackSignalOps.snapToDownbeat(inTrack, build.startMs, inBarMs)
+                    .coerceAtLeast(firstIntroDownbeat)
+                if (anchorMs > firstIntroDownbeat && anchorMs < inSafeEnd && anchorMs <= peakLimit &&
+                    anchorMs - firstIntroDownbeat <= maxSkipMs
+                ) {
+                    anchors += CueAnchor(anchorMs, ENTRY_BUILDUP_TAG)
+                }
+            }
+            for (drop in TrackSignalOps.effectiveDrops(inTrack)) {
+                if (drop.strength < 0.65f) continue
+                val anchorMs = TrackSignalOps.snapToDownbeat(inTrack, drop.timeMs, inBarMs)
+                    .coerceAtLeast(firstIntroDownbeat)
+                if (anchorMs > firstIntroDownbeat && anchorMs < inSafeEnd && anchorMs <= peakLimit &&
+                    anchorMs - firstIntroDownbeat <= maxSkipMs
+                ) {
+                    anchors += CueAnchor(anchorMs, ENTRY_SPOTLIGHT_TAG)
+                }
+            }
+        }
+
+        val firstLeadVocalMs = TrackSignalOps.firstLeadVocalMs(inTrack)
+        if (firstLeadVocalMs != null) {
+            for (runwayBars in listOf(4, 8, 16)) {
+                val runwayEntry = TrackSignalOps.snapToDownbeat(
+                    inTrack,
+                    firstLeadVocalMs - runwayBars * inBarMs,
+                    inBarMs,
+                )
+                if (runwayEntry >= firstIntroDownbeat && runwayEntry < inSafeEnd) {
+                    anchors += CueAnchor(runwayEntry, ENTRY_VOCAL_RUNWAY_TAG)
+                }
+            }
         }
 
         val firstVocalMs = TrackSignalOps.firstVocalEntryMs(inTrack, firstIntroDownbeat)
@@ -563,7 +627,8 @@ internal object CandidateGenerator {
             }
         }
 
-        return anchors.filter { TrackSignalOps.entryAllowed(inTrack, it.timeMs, recipe.isDropRecipe) }.distinctBy { it.timeMs to it.dropMs }
+        return anchors.filter { TrackSignalOps.entryAllowed(inTrack, it.timeMs, recipe.isDropRecipe, djLevel) }
+            .distinctBy { it.timeMs to it.dropMs }
     }
 
     /**

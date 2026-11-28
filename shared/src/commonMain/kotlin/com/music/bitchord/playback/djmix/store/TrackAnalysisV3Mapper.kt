@@ -459,6 +459,9 @@ object TrackAnalysisV3Mapper {
         val breakdowns = rangesOf(map?.breakdowns, v2?.breakdowns?.map { barSpanToRange(it, v2) })
         val drops = dropsOf(map, v2, downbeatsMs, sections, bpm, beatsPerBar)
         val chorusFamilies = chorusFamiliesOf(map, v2)
+        val barChroma12 = v2?.barChroma12
+            ?.map { bar -> List(12) { idx -> bar.getOrNull(idx)?.takeIf { it.isFinite() } ?: 0f } }
+            .orEmpty()
         return SongStructureV3(
             sections = sections,
             phrases = phrases,
@@ -480,6 +483,7 @@ object TrackAnalysisV3Mapper {
             }.coerceIn(0f, 1f),
             mode = v2?.mode?.name.orEmpty(),
             mood = v2?.mood?.name.orEmpty(),
+            barChroma12 = barChroma12,
         )
     }
 

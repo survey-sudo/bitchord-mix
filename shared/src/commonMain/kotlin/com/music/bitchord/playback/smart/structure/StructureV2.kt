@@ -481,6 +481,12 @@ object StructureV2 {
         val mood = moodOf(mode, bpm, onset, l)
         val intro = edgeInfo(sections, true, n, vm, vv, onset, l, e, bars, stems)
         val outro = edgeInfo(sections, false, n, vm, vv, onset, l, e, bars, stems)
+        val barChroma12 = bars.map { bar ->
+            List(12) { idx ->
+                val v = bar.chroma.getOrNull(idx) ?: 0f
+                if (v.isFinite()) v else 0f
+            }
+        }
         return StructureResult(
             version = AutomixV2Structure.VERSION,
             downbeats = downbeats,
@@ -502,6 +508,7 @@ object StructureV2 {
             outro = outro,
             vocalMeasured = vm,
             hasChorusFamily = famSet.isNotEmpty(),
+            barChroma12 = barChroma12,
         )
     }
 

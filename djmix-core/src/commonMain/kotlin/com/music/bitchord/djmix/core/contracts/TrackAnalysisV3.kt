@@ -85,6 +85,7 @@ data class SongStructureV3(
     val labelConfidence: Float = 0f,
     val mode: String = "",
     val mood: String = "",
+    val barChroma12: List<List<Float>> = emptyList(),
 )
 
 /**
