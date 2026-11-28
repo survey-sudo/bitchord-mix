@@ -62,13 +62,32 @@ internal class PreparedSessionManager(private val host: PreparedSessionHost) {
         useNoStemVariant: Boolean = frozen.useNoStemVariant,
         onRefusal: ((String) -> Unit)? = null,
     ): LoopMixSession? {
-        val plan = frozen.plan ?: return null.also { onRefusal?.invoke("prepared_plan_missing") }
-        val sampleRate = frozen.sampleRate
-        if (sampleRate <= 0) return null.also { onRefusal?.invoke("invalid_sample_rate") }
+        if (frozen.plan == null) return null.also { onRefusal?.invoke("prepared_plan_missing") }
+        if (frozen.sampleRate <= 0) return null.also { onRefusal?.invoke("invalid_sample_rate") }
         frozen.preparedSession?.let { existing ->
             if (frozen.preparedSessionNoStem == useNoStemVariant) return existing
             closeSessionAsync(existing)
         }
+        val session = buildShadowSession(frozen, useNoStemVariant, onRefusal) ?: return null
+        host.publishIfCurrent(frozen.generation) { cur ->
+            if (cur.outId != frozen.outId || cur.inId != frozen.inId) cur
+            else {
+                if (cur.preparedSession !== session) closeSessionAsync(cur.preparedSession)
+                cur.withPreparedSession(session, useNoStemVariant)
+            }
+        }
+        return session
+    }
+
+    /** Builds a distinct renderer without publishing it or retiring any existing session. */
+    fun buildShadowSession(
+        frozen: PreparedPair,
+        useNoStemVariant: Boolean,
+        onRefusal: ((String) -> Unit)? = null,
+    ): LoopMixSession? {
+        val plan = frozen.plan ?: return null.also { onRefusal?.invoke("prepared_plan_missing") }
+        val sampleRate = frozen.sampleRate
+        if (sampleRate <= 0) return null.also { onRefusal?.invoke("invalid_sample_rate") }
         val inLevel = runCatching { host.inLevel(frozen.outId, frozen.inId) }
             .getOrDefault(1f).takeIf { it.isFinite() && it > 0f } ?: 1f
         val highQuality = runCatching { host.highQuality() }.getOrDefault(true)
@@ -122,36 +141,18 @@ internal class PreparedSessionManager(private val host: PreparedSessionHost) {
                 preparationGeneration = frozen.generation,
                 useNoStemVariant = useNoStemVariant,
                 planId = planId,
-                 preparedGeneration = frozen.generation,
-                 preparedPlanId = planId,
-                 canonicalPlan = frozen.transitionPlanV1,
-                  canonicalRecipe = frozen.frozenRecipe,
-                  captureEnabled = captureEnabled,
-                  capturePlayerEpoch = capturePlayerEpoch,
-                  decode = { _, _, _ -> null },
+                preparedGeneration = frozen.generation,
+                preparedPlanId = planId,
+                canonicalPlan = frozen.transitionPlanV1,
+                canonicalRecipe = frozen.frozenRecipe,
+                captureEnabled = captureEnabled,
+                capturePlayerEpoch = capturePlayerEpoch,
+                decode = { _, _, _ -> null },
             )
         }
         if (session == null) {
             onRefusal?.invoke(refusal ?: "session_build_failed")
             return null
-        }
-        host.publishIfCurrent(frozen.generation) { cur ->
-            if (cur.outId != frozen.outId || cur.inId != frozen.inId) cur
-            else {
-                if (cur.preparedSession != null && cur.preparedSession !== session) {
-                    closeSessionAsync(cur.preparedSession)
-                }
-                cur.copy(
-                    preparedSession = session,
-                    preparedSessionNoStem = useNoStemVariant || session.canonicalNoStemVariant,
-                    canonicalScript = if (useNoStemVariant || session.canonicalNoStemVariant) cur.canonicalScript else session.canonicalScript ?: cur.canonicalScript,
-                 canonicalNoStemScript = if (session.canonicalNoStemVariant) session.canonicalScript ?: cur.canonicalNoStemScript else cur.canonicalNoStemScript,
-                     renderGeometry = session.canonicalGeometry ?: cur.renderGeometry,
-                    timings = if (session.canonicalScript != null) cur.timings.copy(
-                        move = session.choreoMove, fxCount = session.choreoFxCount, stems = session.choreoStemsUsed,
-                    ) else cur.timings,
-                )
-            }
         }
         return session
     }
@@ -310,4 +311,20 @@ internal class PreparedSessionManager(private val host: PreparedSessionHost) {
     fun closeSessionAsync(session: LoopMixSession?) {
         session?.closeIfStillPrepared()
     }
+}
+
+internal fun PreparedPair.withPreparedSession(session: LoopMixSession, useNoStemVariant: Boolean): PreparedPair {
+    val useNoStem = useNoStemVariant || session.canonicalNoStemVariant
+    return copy(
+        preparedSession = session,
+        preparedSessionNoStem = useNoStem,
+        canonicalScript = if (useNoStem) canonicalScript else session.canonicalScript ?: canonicalScript,
+        canonicalNoStemScript = if (session.canonicalNoStemVariant) {
+            session.canonicalScript ?: canonicalNoStemScript
+        } else canonicalNoStemScript,
+        renderGeometry = session.canonicalGeometry ?: renderGeometry,
+        timings = if (session.canonicalScript != null) timings.copy(
+            move = session.choreoMove, fxCount = session.choreoFxCount, stems = session.choreoStemsUsed,
+        ) else timings,
+    )
 }

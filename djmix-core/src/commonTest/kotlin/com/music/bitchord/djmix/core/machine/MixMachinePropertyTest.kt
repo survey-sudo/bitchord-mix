@@ -307,7 +307,11 @@ class MixMachinePropertyTest {
     private fun readyEvent(state: MixState.Ready, rnd: Random, positionMs: Long): MixEvent {
         val roll = rnd.nextInt(100)
         return when {
-            roll < 50 -> makeTick(state, rnd, positionMs)
+            roll < 45 -> makeTick(state, rnd, positionMs)
+            roll < 50 -> MixEvent.PlanUpgradeReady(
+                state.plan.planId, state.plan.copy(planId = "upgrade-${rnd.nextInt(100_000)}"),
+                usedNoStemVariant = state.usingNoStemVariant,
+            )
             roll < 60 -> MixEvent.RemixRequested
             roll < 70 -> MixEvent.LevelChanged(level = randomLevel(rnd))
             roll < 80 -> MixEvent.UserSeek(toMs = randomSeek(rnd, positionMs))
@@ -674,6 +678,11 @@ private class PropertyTracker {
             if (prepLike && next.generation == event.generation && next.plan?.planId == event.planId) {
                 prepared += event.planId to event.generation
             }
+        }
+        if (event is MixEvent.PlanUpgradeReady && next is MixState.Ready &&
+            next.generation == event.generation && next.plan.planId == event.plan.planId
+        ) {
+            prepared += event.plan.planId to event.generation
         }
 
         for (fx in effects) {

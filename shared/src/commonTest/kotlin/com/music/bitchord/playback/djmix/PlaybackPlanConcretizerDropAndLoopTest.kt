@@ -121,6 +121,31 @@ class PlaybackPlanConcretizerDropAndLoopTest {
     }
 
     @Test
+    fun adoptionAtMapsThroughRampedMixClockNotRawSourceSeconds() {
+        val out = LoopMix.Pick(160.0, 168.0, 4, 0.5, 120.0, 0.0, LoopMix.Check.MASK)
+        val inBeatSec = 60.0 / 129.6
+        val inn = out.copy(loopStart = 16.0, loopEnd = 16.0 + 16 * inBeatSec, beatSec = inBeatSec, bpm = 129.6)
+        val plan = LoopMix.Plan(out, inn, 1.0, 4, 8, 4, 16, targetBpmOverride = null)
+        val clock = LoopMix.Clock(plan)
+        val v1 = TransitionPlanV1(
+            planId = "ramped-f1", generation = 1L, outTrackId = "out", inTrackId = "in",
+            djLevel = CoreDjLevel.FESTIVAL, geometry = TransitionGeometry.LOOP,
+            frozenExitMs = 160_000L, frozenEntryMs = 16_000L, swapDownbeatMs = 190_000L,
+            overlapDurationMs = 32_000L, barDurationMs = 2_000L,
+            recipeId = "F1", recipeName = requireNotNull(RecipeRegistry.byId("F1")).name,
+        )
+
+        val late = LoopMix.Clock(PlaybackPlanConcretizer.applyAdoptionAtOverride(plan, v1))
+        val expectedLate = clock.beatTimes[60].takeIf { it < clock.releaseAt - 2.0 } ?: clock.releaseAt
+        assertEquals(expectedLate, late.adoptionAt)
+        assertTrue(kotlin.math.abs(late.adoptionAt - 30.0) > 0.01)
+
+        val earlier = LoopMix.Clock(PlaybackPlanConcretizer.applyAdoptionAtOverride(plan, v1.copy(swapDownbeatMs = 184_000L)))
+        assertEquals(clock.beatTimes[48], earlier.adoptionAt)
+        assertTrue(kotlin.math.abs(earlier.adoptionAt - 24.0) > 0.01)
+    }
+
+    @Test
     fun lateRiserSwapDelaysAdoptionAndKeepsTheMusicalHandoff() {
         for ((recipeId, level, overlapMs) in listOf(
             Triple("F1", CoreDjLevel.FESTIVAL, 32_000L),
@@ -151,13 +176,12 @@ class PlaybackPlanConcretizerDropAndLoopTest {
             val concrete = concretize(v1)
             val plan = assertNotNull(concrete.plan)
             val clock = LoopMix.Clock(plan)
-            val swapOffset = (v1.swapDownbeatMs - v1.frozenExitMs) / 1000.0
 
             assertNull(baseline.adoptionAtOverrideSec)
-            assertEquals(baseline.copy(adoptionAtOverrideSec = swapOffset), plan)
+            assertEquals(baseline.copy(adoptionAtOverrideSec = clock.releaseAt), plan)
             assertEquals(plan, concrete.v2Prep?.plan)
             assertEquals(LoopMix.Clock(baseline).handoffAt, clock.handoffAt)
-            assertEquals(swapOffset, clock.adoptionAt)
+            assertEquals(clock.releaseAt, clock.adoptionAt)
             assertTrue(clock.adoptionAt > clock.handoffAt + 0.5)
         }
     }

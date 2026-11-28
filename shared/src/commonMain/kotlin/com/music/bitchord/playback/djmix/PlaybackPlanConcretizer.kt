@@ -306,13 +306,20 @@ object PlaybackPlanConcretizer {
         )
     }
 
-    private fun applyAdoptionAtOverride(plan: LoopMix.Plan, v1: TransitionPlanV1): LoopMix.Plan {
-        val swapOffsetSec = (v1.swapDownbeatMs - v1.frozenExitMs).coerceIn(0L, v1.overlapDurationMs) / 1000.0
+    internal fun applyAdoptionAtOverride(plan: LoopMix.Plan, v1: TransitionPlanV1): LoopMix.Plan {
         val defaultClock = LoopMix.Clock(plan)
-        return if (swapOffsetSec > defaultClock.handoffAt + 0.5) {
-            plan.copy(adoptionAtOverrideSec = swapOffsetSec.coerceIn(defaultClock.handoffAt, defaultClock.releaseAt))
-        } else {
-            plan
+        if (defaultClock.beats <= 0 || plan.out.beatSec <= 0.0) return plan
+        val swapBeats = ((v1.swapDownbeatMs - v1.frozenExitMs).toDouble() / (plan.out.beatSec * 1000.0))
+            .coerceIn(0.0, defaultClock.beats.toDouble())
+        val k = swapBeats.toInt().coerceIn(0, defaultClock.beats - 1)
+        val frac = swapBeats - k
+        val swapMixSec = defaultClock.beatTimes[k] + frac * (defaultClock.beatTimes[k + 1] - defaultClock.beatTimes[k])
+        return when {
+            swapMixSec >= defaultClock.releaseAt - 2.0 ->
+                plan.copy(adoptionAtOverrideSec = defaultClock.releaseAt)
+            swapMixSec > defaultClock.handoffAt + 0.5 ->
+                plan.copy(adoptionAtOverrideSec = swapMixSec.coerceIn(defaultClock.handoffAt, defaultClock.releaseAt))
+            else -> plan
         }
     }
 

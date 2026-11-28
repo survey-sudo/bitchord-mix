@@ -18,6 +18,7 @@ import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.contracts.TransitionScriptV1
 import com.music.bitchord.djmix.core.machine.MixEvent
 import com.music.bitchord.djmix.core.machine.MixMachine
+import com.music.bitchord.djmix.core.machine.MixMachineConfig
 import com.music.bitchord.djmix.core.machine.MixState
 import com.music.bitchord.djmix.core.planner.BuiltInRecipeCatalog
 import com.music.bitchord.djmix.core.planner.PairPlanner
@@ -29,6 +30,7 @@ import com.music.bitchord.djmix.core.learning.TasteSnapshot
 import java.security.MessageDigest
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import com.music.bitchord.playback.loopmix.LoopMixRenderer
 import com.music.bitchord.playback.loopmix.LoopMixSession
 import com.music.bitchord.playback.loopmix.LoopRegion
 import com.music.bitchord.playback.smart.LoopMix
@@ -64,10 +66,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.roundToLong
 
@@ -336,6 +341,8 @@ class PairPreparer(
     private val thermalStatus: () -> Int? = { null },
     private val requestLookaheadAnalysis: (PrepTrack) -> Boolean = { false },
     private val fullStructureWaitMs: Long = 12_000L,
+    private val planlessPrepDeadlineMs: Long = MixMachineConfig.DEFAULT.planlessPrepDeadlineMs,
+    private val customShadowSessionBuilder: ((PreparedPair, Boolean) -> LoopMixSession?)? = null,
 ) {
     private val _state = MutableStateFlow<PreparedPair?>(null)
     val state: StateFlow<PreparedPair?> = _state.asStateFlow()
@@ -361,6 +368,7 @@ class PairPreparer(
     @Volatile private var inspectorCollectorJob: Job? = null
     @Volatile private var activeRequest: PrepRequest? = null
     @Volatile private var activeGeneration: Long = 0L
+    @Volatile private var generationStartedElapsedMs: Long = 0L
     @Volatile private var released = false
     private var lookaheadGeneration: Long = Long.MIN_VALUE
     @Volatile private var retainedMixOwner: DjmixServices? = null
@@ -564,6 +572,8 @@ class PairPreparer(
         }
 
         val gen = generation.get()
+        val startedElapsedMs = nowMs()
+        generationStartedElapsedMs = startedElapsedMs
         cancelAnalysisWait(gen)
         activeRequest = request
         activeGeneration = gen
@@ -571,7 +581,7 @@ class PairPreparer(
         val initialTimings = PairTimings(
             outId = outId,
             inId = inId,
-            prepStartMs = nowMs(),
+            prepStartMs = startedElapsedMs,
             level = request.djLevel.name,
         )
         val previous = _state.value
@@ -1094,10 +1104,17 @@ class PairPreparer(
 
     private enum class AnalysisWaitStage { USABLE, FULL_STRUCTURE }
 
+    internal fun clampedFullStructureWaitMs(): Long {
+        val elapsedMs = (nowMs() - generationStartedElapsedMs).coerceAtLeast(0L)
+        val remainingPlanlessMs = (planlessPrepDeadlineMs - elapsedMs).coerceAtLeast(0L)
+        val maxWaitMs = (remainingPlanlessMs - 8_000L).coerceAtLeast(0L)
+        return minOf(fullStructureWaitMs, maxWaitMs)
+    }
+
     private fun shouldWaitForFullStructure(rawOut: TrackAnalysis, rawIn: TrackAnalysis, request: PrepRequest, gen: Long): Boolean {
         val outDur = request.outTrack.durationSec.takeIf { it.isFinite() && it > 1.0 } ?: rawOut.duration
         val livePosSec = positionSecProvider().coerceAtLeast(request.positionSec)
-        return !request.preferStraight && fullStructureWaitTimedOutGen.get() != gen && fullStructureWaitMs > 0L &&
+        return !request.preferStraight && fullStructureWaitTimedOutGen.get() != gen && clampedFullStructureWaitMs() > 0L &&
             outDur - livePosSec > 35.0 &&
             ((analysisLevelOf(rawOut) != AnalysisLevel.FULL && analysisRunningFor(request.outTrack.id)) ||
                 (analysisLevelOf(rawIn) != AnalysisLevel.FULL && analysisRunningFor(request.inTrack.id)))
@@ -1116,7 +1133,7 @@ class PairPreparer(
             analysisWaitJob?.cancel()
             analysisWaitStage = stage
             val waitForFull = stage == AnalysisWaitStage.FULL_STRUCTURE
-            val waitMs = if (waitForFull) fullStructureWaitMs else analysisWaitTimeoutMs.coerceAtLeast(1L)
+            val waitMs = if (waitForFull) clampedFullStructureWaitMs() else analysisWaitTimeoutMs.coerceAtLeast(1L)
             analysisWaitJob = scope.launch(if (waitForFull) mainDispatcher else Dispatchers.Default) {
                 delay(waitMs)
                 val timer = coroutineContext[Job]
@@ -1274,9 +1291,10 @@ class PairPreparer(
                 if (upgradedToFull && machineState.plan.planId == oldV1?.planId &&
                     livePosMs < MixMachine.fullUpgradeDeadlineMs(machineState.plan, refinedV1)
                 ) {
-                    reprepareReadyPair(execution, machineState, cur, liveReq, livePosMs, rawOut, rawIn)
+                    reprepareReadyPair(execution, machineState, cur, liveReq, rawOut, rawIn)
+                } else {
+                    refreshAnalysis()
                 }
-                refreshAnalysis()
             }
             null, is MixState.Preparing, is MixState.Moved -> {
                 stemWindowPlanner.planDecodeAndLaunchStems(
@@ -1297,31 +1315,44 @@ class PairPreparer(
         ready: MixState.Ready,
         current: PreparedPair,
         request: PrepRequest,
-        livePosMs: Long,
         rawOut: TrackAnalysis,
         rawIn: TrackAnalysis,
     ) {
-        // The selector can refuse the probe or concretize a different plan. The prep snapshot
-        // stays usable until the reducer has accepted the actual replacement.
-        val replacementHost = object : StemWindowHost by stemWindowHost {
-            private var selectionRejected = false
-            private var freezingPlanId: String? = null
+        val gen = current.generation
+        val shadow = AtomicReference(current)
+        val shadowJob = Job(scope.coroutineContext[Job])
+        val shadowScope = CoroutineScope(scope.coroutineContext + shadowJob)
+        val finished = CountDownLatch(1)
+        shadowJob.invokeOnCompletion { finished.countDown() }
+        val timeoutNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(SHADOW_PREP_TIMEOUT_MS)
+        var upgradeDeadlineMs = Long.MAX_VALUE
+        fun livePositionMs(): Long = (positionSecProvider().coerceAtLeast(request.positionSec) * 1000.0).roundToLong()
+        fun shouldSkipStems(): Boolean = (thermalStatus() ?: 0) >= PowerManager.THERMAL_STATUS_MODERATE
 
-            override fun mixExecutor(): MixExecutor = execution
+        val replacementHost = object : StemWindowHost by stemWindowHost {
+            override val scope: CoroutineScope = shadowScope
+            override fun mixExecutor(): MixExecutor? = null
+            override fun canUseStems(): Boolean = !shouldSkipStems() && stemWindowHost.canUseStems()
+            override fun onArtworkPrefetch(item: MediaItem) = Unit
+            override fun prepareRendererIfCurrent(gen: Long, useNoStemVariant: Boolean) = Unit
+
+            override fun publishIfCurrent(gen: Long, transform: (PreparedPair) -> PreparedPair) {
+                if (isAborted(gen)) return
+                val pair = shadow.updateAndGet(transform)
+                if (pair.state == PrepState.IDLE || pair.state == PrepState.PREPARED) finished.countDown()
+            }
 
             override fun selectPlan(input: PlanInput): SelectedPlan? {
                 val selected = stemWindowHost.selectPlan(input)
-                val candidate = selected?.transitionPlanV1
-                val recipe = selected?.frozenRecipe
+                val candidate = selected?.transitionPlanV1 ?: return null
+                val recipe = selected.frozenRecipe
                 val flags = retainedMixOwner?.flagsSnapshot() ?: DjmixServices.processFlagsSnapshot()
-                if (selected?.plan == null || candidate == null || recipe?.id != candidate.recipeId ||
+                if (selected.plan == null || recipe?.id != candidate.recipeId || candidate.generation != gen ||
+                    candidate.outTrackId != current.outId || candidate.inTrackId != current.inId ||
                     candidate.planId == ready.plan.planId || candidate.recipeId in ready.excludedRecipeIds ||
-                    livePosMs >= MixMachine.fullUpgradeDeadlineMs(ready.plan, candidate) ||
                     flags.executionRefusal(candidate, recipe) != null
-                ) {
-                    selectionRejected = true
-                    return null
-                }
+                ) return null
+                upgradeDeadlineMs = MixMachine.fullUpgradeDeadlineMs(ready.plan, candidate)
                 return selected
             }
 
@@ -1332,31 +1363,84 @@ class PairPreparer(
                 outA: TrackAnalysis,
                 inA: TrackAnalysis,
                 script: ChoreoScript?,
-            ): TransitionPlanV1 = requireNotNull(selected.transitionPlanV1).also { freezingPlanId = it.planId }
+            ): TransitionPlanV1? = selected.transitionPlanV1
 
             override fun isAborted(gen: Long): Boolean {
-                if (stemWindowHost.isAborted(gen) || selectionRejected) return true
+                if (stemWindowHost.isAborted(gen) || shadowJob.isCancelled || _state.value !== current ||
+                    System.nanoTime() >= timeoutNanos || livePositionMs() >= upgradeDeadlineMs
+                ) return true
                 val state = execution.currentState()
-                val replacementId = freezingPlanId
-                return if (replacementId == null) {
-                    state !is MixState.Ready || state.generation != gen || state.plan.planId != ready.plan.planId
-                } else {
-                    state.generation != gen || state.plan?.planId != replacementId
-                }
+                return state !is MixState.Ready || state.generation != gen || state.plan.planId != ready.plan.planId
             }
         }
+
+        var shadowSession: LoopMixSession? = null
+        var staged: PreparedPair? = null
+        var accepted = false
         try {
             StemWindowPlanner(replacementHost).planDecodeAndLaunchStems(
-                gen = current.generation,
-                request = request,
+                gen = gen,
+                request = request.copy(preferNoStemVariant = request.preferNoStemVariant || shouldSkipStems()),
                 initialTimings = current.timings,
                 rawOut = rawOut,
                 rawIn = rawIn,
                 reuseFrom = current,
             )
+            // A child finishing without a terminal publication also releases the wait.
+            shadowJob.complete()
+            val remainingMs = minOf(
+                upgradeDeadlineMs - livePositionMs(),
+                TimeUnit.NANOSECONDS.toMillis(timeoutNanos - System.nanoTime()),
+            ).coerceAtLeast(0L)
+            if (!finished.await(remainingMs, TimeUnit.MILLISECONDS) || replacementHost.isAborted(gen)) return
+            val built = shadow.get().takeIf { it.state == PrepState.PREPARED && it !== current } ?: return
+            val shadowPlan = built.transitionPlanV1 ?: return
+
+            val builder = customShadowSessionBuilder
+            val buildStartedMs = nowMs()
+            val session = when {
+                builder != null -> builder(built, built.useNoStemVariant) ?: return
+                LoopMixRenderer.available || current.preparedSession != null ->
+                    sessionManager.buildShadowSession(built, built.useNoStemVariant) ?: return
+                else -> null
+            }
+            shadowSession = session
+            if (session != null && (session === current.preparedSession || session.planId != shadowPlan.planId ||
+                    session.preparationGeneration != gen || session.outId != built.outId || session.inId != built.inId ||
+                    session.sampleRate != built.sampleRate)
+            ) return
+            val usedNoStem = built.useNoStemVariant || session?.canonicalNoStemVariant == true
+            if (usedNoStem && !shadowPlan.hasNoStemVariant) return
+            val upgraded = if (session == null) built else {
+                val prepared = built.withPreparedSession(session, usedNoStem)
+                prepared.copy(
+                    useNoStemVariant = usedNoStem,
+                    timings = prepared.timings.copy(buildMs = (nowMs() - buildStartedMs).coerceAtLeast(0L)),
+                )
+            }
+            if (replacementHost.isAborted(gen) || !_state.compareAndSet(current, upgraded)) return
+            staged = upgraded
+
+            try {
+                val event = MixEvent.PlanUpgradeReady(ready.plan.planId, shadowPlan, gen, usedNoStem)
+                val (reduced, _) = execution.dispatch(event)
+                accepted = reduced.plan?.planId == shadowPlan.planId
+            } finally {
+                val livePlanId = execution.currentState().plan?.planId
+                accepted = accepted || livePlanId == shadowPlan.planId
+            }
+            if (accepted) retainAcceptedPair(upgraded)
+        } catch (error: InterruptedException) {
+            Thread.currentThread().interrupt()
+        } catch (error: Exception) {
+            Log.w("BitChordMix", "Ready upgrade preparation failed", error)
         } finally {
-            if (_state.value?.transitionPlanV1?.planId != ready.plan.planId) {
+            shadowJob.cancel()
+            if (accepted) {
                 sessionManager.closeSessionAsync(current.preparedSession)
+            } else {
+                staged?.let { _state.compareAndSet(it, current) }
+                if (shadowSession !== current.preparedSession) sessionManager.closeSessionAsync(shadowSession)
             }
         }
     }
@@ -1585,6 +1669,7 @@ class PairPreparer(
          */
         private const val DEFAULT_ANALYSIS_WAIT_MS = 35_000L
         private const val DEFAULT_FULL_PREFERRED_WAIT_MS = 0L
+        private const val SHADOW_PREP_TIMEOUT_MS = 12_000L
         private const val RECIPE_HISTORY_CAP = 12
         private val ABRUPT_RECIPE_IDS = setOf("F2", "F7", "F9")
         private val ACTIVE_EXECUTION_STATES = setOf(

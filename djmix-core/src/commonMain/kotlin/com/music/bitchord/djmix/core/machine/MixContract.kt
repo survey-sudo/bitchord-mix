@@ -35,7 +35,7 @@ enum class MixStateKind {
     FAILED,
 }
 
-/** Discriminator over the 21 [MixEvent] subclasses for table tests and diagnostics. */
+/** Discriminator for [MixEvent] in table tests and diagnostics. */
 @Serializable
 enum class MixEventKind {
     NEXT_KNOWN,
@@ -59,6 +59,7 @@ enum class MixEventKind {
     LEVEL_CHANGED,
     REMIX_REQUESTED,
     PREP_ABANDONED,
+    PLAN_UPGRADE_READY,
 }
 
 /** Immutable state of [MixMachine] (exactly 11 subclasses per B2). */
@@ -362,7 +363,7 @@ sealed interface MixState {
     }
 }
 
-/** Pure input event fed to [MixMachine.reduce] (21 subclasses: 20 per B2 plus generation-scoped `PrepAbandoned`). */
+/** Pure input event fed to [MixMachine.reduce]. */
 @Serializable
 sealed interface MixEvent {
     /** Exact event category discriminator. */
@@ -411,6 +412,18 @@ sealed interface MixEvent {
         val generation: Long = plan.generation,
     ) : MixEvent {
         override val eventKind: MixEventKind get() = MixEventKind.PLAN_FROZEN
+    }
+
+    /** A replacement plan has completed preparation while the previous plan is still ready. */
+    @Serializable
+    @SerialName("plan_upgrade_ready")
+    data class PlanUpgradeReady(
+        val previousPlanId: String,
+        val plan: TransitionPlanV1,
+        val generation: Long = plan.generation,
+        val usedNoStemVariant: Boolean = false,
+    ) : MixEvent {
+        override val eventKind: MixEventKind get() = MixEventKind.PLAN_UPGRADE_READY
     }
 
     /** Both deck PCM regions finished decoding for `(planId, generation)`. */

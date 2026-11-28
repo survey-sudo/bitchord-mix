@@ -60,7 +60,10 @@ internal class LoopMixDriver(
         const val LOOP_ANNOUNCE_MS = 2_000L
         const val LOOP_RENDERER_CLOSE_DELAY_MS = 1_500L
         const val LOOP_SUPPRESSION_MS = 90_000L
+        private const val IN_PORT_POST_RELEASE_GRACE_MS = 250L
     }
+
+    private var inPortPostReleaseInterruptSinceMs = -1L
 
     /** The mix is running: starts the incoming player, aligns it, hands the session over, and ends. */
     fun driveLoopMix() {
@@ -69,6 +72,7 @@ internal class LoopMixDriver(
         val out = host.outgoing ?: return loopBail("no outgoing player")
         val into = host.incoming ?: return loopBail("no incoming player")
         val sessionPlayer = if (host.handedOff) into else out
+        if (session.inPort?.interrupted != true) inPortPostReleaseInterruptSinceMs = -1L
         if (session.outPort?.interrupted == true) {
             return loopBail("a sink was flushed", settle = false)
         }
@@ -101,21 +105,38 @@ internal class LoopMixDriver(
             )
             return loopBail("paused", settle = true)
         }
-        if (state.loopCleanupContendedSession === session) return finishLoop()
+        if (state.loopCleanupContendedSession === session && session.inPort?.interrupted != true) return finishLoop()
         val now = System.nanoTime()
         val m = session.mixSeconds(now, out.isPlaying) ?: return
-        if (state.loopIncomingStarted && session.inPort?.interrupted == true) {
-            if (host.handedOff || m >= session.clock.releaseAt) return loopBail("a sink was flushed", settle = false)
-            AutomixTelemetry.event(
-                "mix.inport.interrupted.pre_release",
-                mapOf(
-                    "mMs" to (m * 1000).roundToLong(),
-                    "releaseAtMs" to (session.clock.releaseAt * 1000).roundToLong(),
-                ),
-            )
-            session.inPort?.interrupted = false
-        }
         if (m >= session.clock.releaseAt) host.mixExecutor.requestCaptureFreeze(session.renderer, "release_at")
+        val inPort = session.inPort
+        if (inPort?.interrupted == true) {
+            if (m < session.clock.releaseAt) {
+                AutomixTelemetry.event(
+                    "mix.inport.interrupted.pre_release",
+                    mapOf(
+                        "mMs" to (m * 1000).roundToLong(),
+                        "releaseAtMs" to (session.clock.releaseAt * 1000).roundToLong(),
+                        "handedOff" to host.handedOff,
+                    ),
+                )
+                inPort.interrupted = false
+                inPortPostReleaseInterruptSinceMs = -1L
+                state.loopAlignJob?.cancel()
+                state.loopAlignJob = null
+                startLoopAlignment(session)
+            } else if (into.playbackState == Player.STATE_READY) {
+                inPort.interrupted = false
+                inPortPostReleaseInterruptSinceMs = -1L
+            } else {
+                val nowMs = host.nowMs()
+                if (inPortPostReleaseInterruptSinceMs < 0L) inPortPostReleaseInterruptSinceMs = nowMs
+                if (nowMs - inPortPostReleaseInterruptSinceMs >= IN_PORT_POST_RELEASE_GRACE_MS) {
+                    return loopBail("a sink was flushed", settle = false)
+                }
+                return
+            }
+        }
         if (!state.loopIncomingStarted && m >= session.inStartAt) {
             into.playWhenReady = true
             state.loopIncomingStarted = true
@@ -261,6 +282,7 @@ internal class LoopMixDriver(
 
     /** The mix played out: the incoming player is the song, the outgoing one is retired. */
     fun finishLoop() {
+        inPortPostReleaseInterruptSinceMs = -1L
         val session = state.loopSession ?: return host.finish()
         host.mixExecutor.requestCaptureFreeze(session.renderer, "finish")
         captureLoopExitObservation(session)
@@ -403,6 +425,7 @@ internal class LoopMixDriver(
         deferDisarm: Boolean = false,
         force: Boolean,
     ) {
+        inPortPostReleaseInterruptSinceMs = -1L
         val currentSession = state.loopSession
         if (!force && (host.isLoopRunning() || currentSession?.outPort?.tookOver == true || host.handedOff)) {
             val freezeKey = freezeDedupKey(

@@ -41,7 +41,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 /**
- * Lean M1 gate: 11x21 matrix (231 cells) + contract JSON round-trips + B1.2#5.
+ * Lean M1 gate: 11x22 matrix (242 cells) + contract JSON round-trips + B1.2#5.
  * Matrix fixtures keep playback far from the frozen exit so no cell fires
  * Start by accident; firing itself is covered by dedicated invariant steps.
  */
@@ -83,6 +83,7 @@ class MixCoreMatrixAndContractsTest {
         MixEventKind.QUEUE_EDITED to MixEvent.QueueEdited("in-B", 10_000L),
         MixEventKind.ANALYSIS_READY to MixEvent.AnalysisReady("out-A", AnalysisLevel.FULL, 1L),
         MixEventKind.PLAN_FROZEN to MixEvent.PlanFrozen(plan(1L), 1L),
+        MixEventKind.PLAN_UPGRADE_READY to MixEvent.PlanUpgradeReady("plan-m", plan(1L).copy(planId = "plan-full")),
         MixEventKind.REGIONS_READY to MixEvent.RegionsReady("plan-m", 1L),
         MixEventKind.STEMS_READY to MixEvent.StemsReady("plan-m", 1L, 0, 0),
         MixEventKind.RENDERER_PREPARED to MixEvent.RendererPrepared("plan-m", 1L, false),
@@ -103,12 +104,23 @@ class MixCoreMatrixAndContractsTest {
     )
 
     @Test
-    fun matrixAll231CellsReduceCleanly() {
+    fun matrixAll242CellsReduceCleanly() {
         val cfg = MixMachineConfig.DEFAULT
         val visited = mutableSetOf<Pair<MixStateKind, MixEventKind>>()
         for ((sk, st) in states()) for ((ek, ev) in events()) {
             val (next, fx) = MixMachine.reduce(st, ev, cfg)
             visited += sk to ek
+            if (ev is MixEvent.PlanUpgradeReady) {
+                if (st is MixState.Ready) {
+                    assertEquals(st.copy(plan = ev.plan), next)
+                    assertEquals(listOf(TelemetryEventType.MIX_PLAN_FROZEN, TelemetryEventType.MIX_READY),
+                        fx.filterIsInstance<MixEffect.Emit>().map { it.telemetry.eventType })
+                    assertEquals(3, fx.size)
+                } else {
+                    assertEquals(st, next)
+                    assertTrue(fx.isEmpty())
+                }
+            }
             for (show in fx.filterIsInstance<MixEffect.ShowUi>()) {
                 assertTrue(
                     !show.uiState.countdownVisible || next.stateKind in setOf(MixStateKind.READY, MixStateKind.ARMED),
@@ -129,7 +141,7 @@ class MixCoreMatrixAndContractsTest {
             assertTrue(next.generation >= 0L, "$sk x $ek negative generation")
             assertTrue(MixMachine.uiStateFor(next, cfg).let { !it.countdownVisible || next.stateKind == MixStateKind.READY || next.stateKind == MixStateKind.ARMED }, "$sk x $ek projection countdown")
         }
-        assertEquals(231, visited.size)
+        assertEquals(MixStateKind.entries.size * MixEventKind.entries.size, visited.size)
     }
 
     @Test
