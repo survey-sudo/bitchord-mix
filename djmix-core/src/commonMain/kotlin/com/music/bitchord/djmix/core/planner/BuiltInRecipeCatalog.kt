@@ -197,7 +197,7 @@ object BuiltInRecipeCatalog {
         level = DjLevel.CLUB,
         family = RecipeFamily.SWAP,
         abruptness = AbruptnessClass.SMOOTH,
-        fxTags = setOf(RecipeFxType.ECHO),
+        fxTags = setOf(RecipeFxType.ECHO, RecipeFxType.SWEEP),
         requiredStems = setOf(
             outStem(StemKind.VOCALS), outStem(StemKind.DRUMS), outStem(StemKind.BASS), outStem(StemKind.OTHER),
             inStem(StemKind.VOCALS), inStem(StemKind.BASS),
@@ -272,16 +272,17 @@ object BuiltInRecipeCatalog {
         maxPreRollBars = 16,
         minOverlapBars = 4,
         genreAffinity = mapOf("DANCE" to 0.18, "POP" to 0.14, "ROCK" to 0.14),
+        enabled = false,
     )
 
     val C7 = RecipeCatalogEntry(
         id = "C7",
         displayName = "Drop on the beat",
-        description = "Tightening snare roll and sweep landing right on the incoming drop",
+        description = "Phrase-locked high-pass sweep and bass handover landing right on the incoming drop",
         level = DjLevel.CLUB,
         family = RecipeFamily.DROP,
         abruptness = AbruptnessClass.PUNCHY,
-        fxTags = setOf(RecipeFxType.ROLL, RecipeFxType.LOOP_ROLL, RecipeFxType.RISER, RecipeFxType.SWEEP),
+        fxTags = setOf(RecipeFxType.SWEEP),
         requiredStems = emptySet(),
         hasNoStemVariant = true,
         minGridConfidence = 0.50f,
@@ -316,6 +317,7 @@ object BuiltInRecipeCatalog {
         isCut = true,
         minOverlapBars = 4,
         genreAffinity = mapOf("DANCE" to 0.22, "HIPHOP" to 0.14),
+        enabled = false,
     )
 
     val C9 = RecipeCatalogEntry(
@@ -335,6 +337,7 @@ object BuiltInRecipeCatalog {
         maxPreRollBars = 16,
         minOverlapBars = 4,
         genreAffinity = mapOf("DANCE" to 0.20, "POP" to 0.16),
+        enabled = false,
     )
 
     // ---- Festival (F1..F12) --------------------------------------------------------------------
@@ -342,16 +345,13 @@ object BuiltInRecipeCatalog {
     val F1 = RecipeCatalogEntry(
         id = "F1",
         displayName = "Riser drop",
-        description = "Multi-layer riser and tightening loop roll launching cleanly into the drop",
+        description = "Clean high-pass sweep and subtle reverb swell launching cleanly into the drop",
         level = DjLevel.FESTIVAL,
         family = RecipeFamily.DROP,
         abruptness = AbruptnessClass.PUNCHY,
         fxTags = setOf(
-            RecipeFxType.RISER,
-            RecipeFxType.ECHO,
-            RecipeFxType.ROLL,
-            RecipeFxType.LOOP_ROLL,
             RecipeFxType.SWEEP,
+            RecipeFxType.REVERB,
             RecipeFxType.IMPACT,
         ),
         requiredStems = setOf(inStem(StemKind.DRUMS), inStem(StemKind.BASS), inStem(StemKind.VOCALS), inStem(StemKind.OTHER)),
@@ -359,6 +359,7 @@ object BuiltInRecipeCatalog {
         minGridConfidence = 0.50f,
         maxTempoDeltaPct = 8.0,
         isDropRecipe = true,
+        requiresInDrop = true,
         defaultOverlapBars = 16,
         minPreRollBars = 4,
         maxPreRollBars = 64,
@@ -456,6 +457,7 @@ object BuiltInRecipeCatalog {
         isCut = true,
         minOverlapBars = 4,
         genreAffinity = mapOf("DANCE" to 0.12, "POP" to 0.12, "ROCK" to 0.22, "BALLAD" to 0.10, "UNKNOWN" to 0.14),
+        enabled = false,
     )
 
     val F6 = RecipeCatalogEntry(
@@ -475,6 +477,7 @@ object BuiltInRecipeCatalog {
         maxPreRollBars = 32,
         minOverlapBars = 4,
         genreAffinity = mapOf("DANCE" to 0.30, "POP" to 0.14),
+        enabled = false,
     )
 
     val F7 = RecipeCatalogEntry(
@@ -568,21 +571,23 @@ object BuiltInRecipeCatalog {
         isCut = true,
         minOverlapBars = 4,
         genreAffinity = mapOf("DANCE" to 0.24, "POP" to 0.20, "HIPHOP" to 0.18),
+        enabled = false,
     )
 
     val F11 = RecipeCatalogEntry(
         id = "F11",
         displayName = "Riser + impact cut",
-        description = "Tempo-synced riser build cutting cleanly into an impact hit on the drop",
+        description = "Clean high-pass sweep and subtle reverb swell cutting into an impact hit on the drop",
         level = DjLevel.FESTIVAL,
         family = RecipeFamily.DROP,
         abruptness = AbruptnessClass.PUNCHY,
-        fxTags = setOf(RecipeFxType.RISER, RecipeFxType.IMPACT, RecipeFxType.ROLL, RecipeFxType.SWEEP),
+        fxTags = setOf(RecipeFxType.SWEEP, RecipeFxType.REVERB, RecipeFxType.IMPACT),
         requiredStems = emptySet(),
         hasNoStemVariant = true,
         minGridConfidence = 0.50f,
         maxTempoDeltaPct = 8.0,
         isDropRecipe = true,
+        requiresInDrop = true,
         defaultOverlapBars = 8,
         minPreRollBars = 4,
         maxPreRollBars = 64,
@@ -592,18 +597,10 @@ object BuiltInRecipeCatalog {
     )
 
     /**
-     * 1.10-mix+1 F12 "Bass trade": the smooth low-end transfer the owner asked for on pairs whose
-     * tempo gap is wider than any beat-matched recipe allows (e.g. 8.14% at FESTIVAL).
-     *
-     * Both decks run at their native rate — [requiresBeatMatch] is false, so
-     * [fromRecipeV2] maps the tempo cap to infinity and [CandidateGenerator.selectGeometries]
-     * yields STRAIGHT only. That means no time-stretch, no structural loop window (so the
-     * authored `configure_fx LOOP` family can never be involved) and no FX wash. Sol v2's
-     * dry variant enables the isolator and overlaps asymmetrically timed bass shelves,
-     * holding the outgoing fader through the downbeat before easing its mids/highs out.
-     *
-     * Overlap is deliberately short ([defaultOverlapBars] 2): at 8.14% the two grids drift
-     * ~129 ms per bar, so a 2-bar window is the longest that keeps the trade coherent.
+     * 1.10-mix+1 F12 "Bass trade": beat-matched (`maxTempoDeltaPct = 6.0`, `requiresBeatMatch = true`)
+     * smooth low-end transfer. Sol v2's dry variant enables the isolator and overlaps asymmetrically
+     * timed bass shelves, holding the outgoing fader through the downbeat before easing its
+     * mids/highs out.
      */
     val F12 = RecipeCatalogEntry(
         id = "F12",
@@ -617,8 +614,8 @@ object BuiltInRecipeCatalog {
         requiredStems = emptySet(),
         hasNoStemVariant = true,
         minGridConfidence = 0.50f,
-        maxTempoDeltaPct = Double.POSITIVE_INFINITY,
-        requiresBeatMatch = false,
+        maxTempoDeltaPct = 6.0,
+        requiresBeatMatch = true,
         defaultOverlapBars = 2,
         minPreRollBars = 2,
         maxPreRollBars = 4,

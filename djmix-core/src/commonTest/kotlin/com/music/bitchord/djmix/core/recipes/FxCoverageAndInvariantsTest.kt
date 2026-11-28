@@ -76,24 +76,18 @@ class FxCoverageAndInvariantsTest {
             }
         }
 
-        val clubRequired = setOf(
-            RecipeFxType.LOOP, RecipeFxType.ROLL, RecipeFxType.SWEEP,
-            RecipeFxType.FLANGER, RecipeFxType.PHASER, RecipeFxType.ECHO,
-        )
-        val festivalExtra = setOf(
-            RecipeFxType.RISER, RecipeFxType.BRAKE, RecipeFxType.SPINBACK, RecipeFxType.GATE,
-        )
+        val clubRequired = RecipeLinter.REQUIRED_CLUB_FX
+        val festivalExtra = RecipeLinter.REQUIRED_FESTIVAL_EXTRA_FX
         for (noStem in listOf(false, true)) {
-            val clubFx = recipes.filter { it.level == DjLevel.CLUB }.flatMap { directFx(it, noStem) }.toSet()
-            val festivalFx = recipes.filter { it.level == DjLevel.FESTIVAL }.flatMap { directFx(it, noStem) }.toSet()
+            val clubFx = recipes.filter { it.enabled && it.level == DjLevel.CLUB }.flatMap { directFx(it, noStem) }.toSet()
+            val festivalFx = recipes.filter { it.enabled && DjLevel.FESTIVAL.atLeast(it.level) }.flatMap { directFx(it, noStem) }.toSet()
             assertTrue(clubFx.containsAll(clubRequired), "Club noStem=$noStem missing ${clubRequired - clubFx}")
             assertTrue(festivalFx.containsAll(clubRequired + festivalExtra), "Festival noStem=$noStem missing ${(clubRequired + festivalExtra) - festivalFx}")
         }
 
         assertEquals(
             setOf(
-                RecipeFxType.RISER, RecipeFxType.ECHO, RecipeFxType.ROLL,
-                RecipeFxType.LOOP_ROLL, RecipeFxType.SWEEP, RecipeFxType.IMPACT,
+                RecipeFxType.SWEEP, RecipeFxType.REVERB, RecipeFxType.IMPACT,
             ),
             BuiltInRecipeCatalog.F1.fxTags,
         )
@@ -152,8 +146,59 @@ class FxCoverageAndInvariantsTest {
     }
 
     @Test
+    fun noActiveRecipeUses16thRollStutter() {
+        val allRecipes = RecipeRegistry.all()
+        val enabledRecipes = allRecipes.filter { it.enabled }
+        assertEquals(18, enabledRecipes.size)
+        for (recipe in enabledRecipes) {
+            val steps = recipe.steps + recipe.noStemSteps
+            assertFalse(
+                steps.any {
+                    it is RecipeStepV2.ConfigureFx && (
+                        it.fx == RecipeFxType.ROLL || it.fx == RecipeFxType.LOOP_ROLL ||
+                            it.fallbackFx == RecipeFxType.ROLL || it.fallbackFx == RecipeFxType.LOOP_ROLL
+                        )
+                },
+                "Enabled recipe ${recipe.id} must not use ROLL/LOOP_ROLL",
+            )
+            val entry = requireNotNull(BuiltInRecipeCatalog.byId(recipe.id))
+            assertTrue(entry.enabled, "${recipe.id} catalog entry must be enabled")
+            assertFalse(RecipeFxType.ROLL in entry.fxTags || RecipeFxType.LOOP_ROLL in entry.fxTags, recipe.id)
+        }
+        for (entry in BuiltInRecipeCatalog.entries.filter { it.enabled }) {
+            assertFalse(RecipeFxType.ROLL in entry.fxTags || RecipeFxType.LOOP_ROLL in entry.fxTags, entry.id)
+        }
+
+        val f1 = requireNotNull(RecipeRegistry.builtIn("F1"))
+        val f1Steps = f1.steps + f1.noStemSteps
+        assertFalse(f1Steps.any { it is RecipeStepV2.ConfigureFx && it.fx == RecipeFxType.RISER })
+        val f1Plan = plan(DjLevel.FESTIVAL, "F1")
+        val f1Stems = f1.requirements.requiredStems.map {
+            StemRegionRef(it.deck, it.stem, if (it.deck == DeckTarget.OUT) pair.outTrackId else pair.inTrackId, 0L, 180_000L)
+        }
+        for (noStem in listOf(false, true)) {
+            val outcome = RecipeInterpreter.interpret(
+                f1, f1Plan,
+                AudioRegionRef(DeckTarget.OUT, pair.outTrackId, 0L, 180_000L),
+                AudioRegionRef(DeckTarget.IN, pair.inTrackId, 0L, 180_000L),
+                stems = if (noStem) emptyList() else f1Stems,
+                useNoStemVariant = noStem,
+            )
+            val script = assertTrue(outcome is MixOutcome.Ok, "$outcome").let { (outcome as MixOutcome.Ok).value }
+            assertTrue(ChoreoGuard.activeFxCount(script.fxParams) <= 2, "F1 active FX > 2")
+        }
+
+        // Linter must fail if any enabled recipe tries to use ROLL or LOOP_ROLL.
+        val rollStep = RecipeStepV2.ConfigureFx(DeckTarget.OUT, RecipeFxType.ROLL)
+        val polluted = f1.copy(steps = f1.steps + rollStep)
+        val lint = RecipeLinter.lintRecipe(polluted)
+        assertFalse(lint.passed)
+        assertTrue(lint.errors.any { it.code == "ROLL_STUTTER_ENABLED" })
+    }
+
+    @Test
     fun tunnelLegacyPhaserFallbackUsesBoundedFlanger() {
-        val recipe = requireNotNull(RecipeRegistry.builtIn("F5"))
+        val recipe = requireNotNull(RecipeRegistry.builtIn("F5")).copy(enabled = true)
         for (dry in listOf(false, true)) {
             val outcome = RecipeInterpreter.interpret(
                 recipe, plan(DjLevel.FESTIVAL, "F5"),

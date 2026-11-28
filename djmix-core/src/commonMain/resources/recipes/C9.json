@@ -606,5 +606,5 @@
     }
   ],
   "energyDelta": 0.1,
-  "enabled": true
+  "enabled": false
 }

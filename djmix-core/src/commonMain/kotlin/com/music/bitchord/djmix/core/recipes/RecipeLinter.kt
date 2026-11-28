@@ -52,27 +52,25 @@ object RecipeLinter {
 
     private val FESTIVAL_ONLY_ABRUPT_IDS: Set<String> = setOf("F2", "F7", "F9")
 
-    /** Required Club tier FX types per Part A §5. */
+    /** Required Club tier FX types across the pruned active catalog. */
     val REQUIRED_CLUB_FX: Set<RecipeFxType> = setOf(
         RecipeFxType.LOOP,
-        RecipeFxType.ROLL,
         RecipeFxType.SWEEP,
-        RecipeFxType.FLANGER,
-        RecipeFxType.PHASER,
         RecipeFxType.ECHO,
     )
 
     /**
-     * Required Festival tier FX additions per Part A §5.
+     * Required Festival tier FX additions across the pruned active catalog.
      *
-     * 1.10-mix+1: BRAKE and SPINBACK are removed from the required set because the whole
-     * brake / vinyl-stop / spinback / slam family is banned. Festival expression keeps
-     * RISER, IMPACT and GATE; [lintForbiddenFx] fails any recipe that reintroduces the family.
+     * 1.10-mix+1 / PR-5: BRAKE and SPINBACK are removed (banned family), and 1/16th ROLL/LOOP_ROLL
+     * stutter plus PHASER (C6) are disabled/removed. Festival expression keeps RISER, IMPACT,
+     * GATE, and FLANGER.
      */
     val REQUIRED_FESTIVAL_EXTRA_FX: Set<RecipeFxType> = setOf(
         RecipeFxType.RISER,
         RecipeFxType.IMPACT,
         RecipeFxType.GATE,
+        RecipeFxType.FLANGER,
     )
 
     /** Decodes and lints a single raw JSON string. */
@@ -90,6 +88,7 @@ object RecipeLinter {
     fun lintRecipe(recipe: RecipeV2): RecipeLintReport {
         val issues = ArrayList<RecipeLintIssue>()
         checkForbiddenFx(recipe, issues)
+        checkForbiddenRollStutter(recipe, issues)
         checkStaticFields(recipe, issues)
         checkStepListStatic(recipe.id, "steps", recipe.steps, forbidStems = false, issues)
         checkStepListStatic(recipe.id, "noStemSteps", recipe.noStemSteps, forbidStems = true, issues)
@@ -125,7 +124,27 @@ object RecipeLinter {
         issues += RecipeLintIssue(recipe.id, severity, code, refusal)
     }
 
-    /** Verifies Part A §5 FX coverage across Club and Festival recipe tiers. */    fun lintCoverage(recipes: List<RecipeV2>): List<RecipeLintIssue> {
+    /** PR-5: 1/16th ROLL / LOOP_ROLL beat-repeat stutters are forbidden in enabled default recipes. */
+    private fun checkForbiddenRollStutter(recipe: RecipeV2, issues: MutableList<RecipeLintIssue>) {
+        val hasRoll = (recipe.steps + recipe.noStemSteps).any { step ->
+            step is RecipeStepV2.ConfigureFx && (
+                step.fx == RecipeFxType.ROLL || step.fx == RecipeFxType.LOOP_ROLL ||
+                    step.fallbackFx == RecipeFxType.ROLL || step.fallbackFx == RecipeFxType.LOOP_ROLL
+                )
+        }
+        if (!hasRoll) return
+        val code = if (recipe.enabled) "ROLL_STUTTER_ENABLED" else "ROLL_STUTTER_PRESENT"
+        val severity = if (recipe.enabled) LintSeverity.ERROR else LintSeverity.WARNING
+        issues += RecipeLintIssue(
+            recipe.id,
+            severity,
+            code,
+            "Recipe '${recipe.id}' uses 1/16th ROLL/LOOP_ROLL beat-repeat stutter",
+        )
+    }
+
+    /** Verifies pruned active FX coverage across Club and Festival recipe tiers. */
+    fun lintCoverage(recipes: List<RecipeV2>): List<RecipeLintIssue> {
         val issues = ArrayList<RecipeLintIssue>()
         val clubFx = HashSet<RecipeFxType>()
         val festFx = HashSet<RecipeFxType>()
@@ -133,7 +152,7 @@ object RecipeLinter {
             if (!recipe.enabled) continue
             val tags = directFxTags(recipe)
             if (recipe.level == DjLevel.CLUB) clubFx += tags
-            if (recipe.level == DjLevel.FESTIVAL) festFx += tags
+            if (DjLevel.FESTIVAL.atLeast(recipe.level)) festFx += tags
         }
         val missingClub = REQUIRED_CLUB_FX - clubFx
         if (missingClub.isNotEmpty()) {

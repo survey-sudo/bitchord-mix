@@ -20,7 +20,7 @@ void installCanonicalFx(Renderer& r, const JsonVal& root) {
     return p && p->kind == JsonVal::J_OBJ && p->boolField("enabled") ? p : nullptr;
   };
   auto deck = [](const JsonVal* p,int def=0) { return canonicalDeckIndex(p->get("deck"),def); };
-  if (const JsonVal* p = active("loop")) r.setLoopSeamMs(0,p->numField("seamCrossfadeMs",8));
+  if (const JsonVal* p = active("loop")) r.setLoopSeamMs(0,p->numField("seamCrossfadeMs",12));
   if (const JsonVal* p = active("roll")) {
     std::vector<double> schedule{4,2,1,.5,.25};
     if (const JsonVal* v = p->get("scheduleBeats")) {

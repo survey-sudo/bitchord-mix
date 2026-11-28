@@ -153,9 +153,20 @@ struct Biquad64 {
   double z2[2] = {0, 0};
   inline double tick(int ch, double x) {
     const double y = b0 * x + z1[ch];
-    z1[ch] = b1 * x - a1 * y + z2[ch];
-    z2[ch] = b2 * x - a2 * y;
+    z1[ch] = flushTiny(b1 * x - a1 * y + z2[ch]);
+    z2[ch] = flushTiny(b2 * x - a2 * y);
     return y;
+  }
+  void highPass(double sampleRate, double frequency, double q) {
+    const double w0 = 2.0 * kPi * frequency / sampleRate;
+    const double cosw = std::cos(w0), sinw = std::sin(w0);
+    const double alpha = sinw / (2.0 * q);
+    const double a0 = 1.0 + alpha;
+    b0 = (1.0 + cosw) / 2.0 / a0;
+    b1 = -(1.0 + cosw) / a0;
+    b2 = b0;
+    a1 = -2.0 * cosw / a0;
+    a2 = (1.0 - alpha) / a0;
   }
   void reset() { z1[0] = z1[1] = z2[0] = z2[1] = 0.0; }
   void flush() {
@@ -267,6 +278,8 @@ struct Phaser {
   float zR[kMaxStages] = {};
   float lastL = 0, lastR = 0;
   float aL0 = 0, aL1 = 0, aR0 = 0, aR1 = 0;
+  Biquad64 wetHpf;
+  double wetHpfSampleRate = 0.0;
 
   void setup(double rateBeatsIn, float depthIn, float feedbackIn, int stagesIn = 6, float stereoOffsetDeg = 90.f) {
     enabled = std::isfinite(rateBeatsIn) && rateBeatsIn > 0.0 && depthIn > 0.f;
@@ -282,6 +295,7 @@ struct Phaser {
     for (int s = 0; s < kMaxStages; ++s) zL[s] = zR[s] = 0.f;
     lastL = lastR = 0.f;
     aL0 = aL1 = aR0 = aR1 = 0.f;
+    wetHpf.reset();
   }
   static float coefFor(double phase, float depth, double sr) {
     const double lfo = 0.5 - 0.5 * std::cos(2.0 * kPi * phase);
@@ -292,18 +306,26 @@ struct Phaser {
   }
   /** Block-rate: coefficient endpoints from the beat positions at the block's ends. */
   void control(double beatPos0, double beatPos1, double sr) {
+    if (wetHpfSampleRate != sr && sr > 0.0) {
+      wetHpf.highPass(sr, 250.0, 0.7071067811865476);
+      wetHpf.reset();
+      wetHpfSampleRate = sr;
+    }
     const double p0 = beatPos0 / rateBeats, p1 = beatPos1 / rateBeats;
     aL0 = coefFor(p0, depth, sr);
     aL1 = coefFor(p1, depth, sr);
     aR0 = coefFor(p0 + stereoOffsetCycles, depth, sr);
     aR1 = coefFor(p1 + stereoOffsetCycles, depth, sr);
   }
-  /** Always runs the all-pass chain (state continuity); mixes only when [wet] > 0. */
-  inline void process(float& l, float& r, float frac, float wet) {
+  /** Process the high-passed wet path and return only its wet contribution. */
+  inline void processWet(float inL, float inR, float frac, float wet,
+                         float& wetOutL, float& wetOutR) {
     const float aL = aL0 + (aL1 - aL0) * frac;
     const float aR = aR0 + (aR1 - aR0) * frac;
-    float xl = l + feedback * lastL;
-    float xr = r + feedback * lastR;
+    const float hpInL = flushTiny(float(wetHpf.tick(0, double(inL))));
+    const float hpInR = flushTiny(float(wetHpf.tick(1, double(inR))));
+    float xl = hpInL + feedback * lastL;
+    float xr = hpInR + feedback * lastR;
     for (int s = 0; s < stages; ++s) {
       const float yl = aL * xl + zL[s];
       zL[s] = xl - aL * yl;
@@ -314,12 +336,20 @@ struct Phaser {
     }
     lastL = flushTiny(std::clamp(xl, -4.f, 4.f));
     lastR = flushTiny(std::clamp(xr, -4.f, 4.f));
+    wetOutL = 0.f;
+    wetOutR = 0.f;
     if (wet > 0.f) {
       const float w = std::min(wet, 1.f);
-      const float comp = 1.f + 0.15f * w;  // notches remove ~1.2 dB on average at full depth
-      l = flushTiny((l + w * 0.5f * (xl - l)) * comp);
-      r = flushTiny((r + w * 0.5f * (xr - r)) * comp);
+      wetOutL = flushTiny(w * 0.5f * (xl - hpInL));
+      wetOutR = flushTiny(w * 0.5f * (xr - hpInR));
     }
+  }
+  /** Always runs the all-pass chain (state continuity); mixes only when [wet] > 0. */
+  inline void process(float& l, float& r, float frac, float wet) {
+    float wetL = 0.f, wetR = 0.f;
+    processWet(l, r, frac, wet, wetL, wetR);
+    l = flushTiny(l + wetL);
+    r = flushTiny(r + wetR);
   }
   void flush() {
     for (int s = 0; s < kMaxStages; ++s) { zL[s] = flushTiny(zL[s]); zR[s] = flushTiny(zR[s]); }

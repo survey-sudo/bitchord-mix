@@ -16,11 +16,20 @@ namespace {
 constexpr int kControlFrames = 64;
 /** The incoming deck's last fade, to its own player: identical audio crossed this fast is heard as one. */
 constexpr double kFadeSeconds = 0.025;
-constexpr double kLoopSeamSeconds = 0.008;  // djmix24 clickless 8 ms Hann / equal-power (sin/cos)
+constexpr double kLoopSeamSeconds = 0.012;  // PR-5 minimum/default clickless seam
+constexpr double kMaxLoopSeamSeconds = 0.032;
+constexpr double kWetHpfQ = 0.7071067811865476;
 constexpr double kPi = 3.14159265358979323846;
 /** Bounded fallback wet-retirement window when no send/gain geometry exists. Ends at stopAt, so it adds no handoff delay. */
 constexpr double kWetRetireFallbackSeconds = 1.0;
 constexpr double kNoRetire = 1e18;
+
+inline int loopSeamSamples(double sampleRate, double seamMs) {
+  const double safeMs = std::isfinite(seamMs)
+      ? std::clamp(seamMs, kLoopSeamSeconds * 1000.0, kMaxLoopSeamSeconds * 1000.0)
+      : kLoopSeamSeconds * 1000.0;
+  return std::max(1, int(std::lround(std::max(kLoopSeamSeconds, safeMs * 0.001) * sampleRate)));
+}
 
 /** Start (mix seconds) for Echo's final positive-to-zero send release. */
 double echoWetRetireStart(const Envelope& sendEnv, const Envelope& gainEnv, double stopAt, bool runOn) {
@@ -220,7 +229,7 @@ void ReverbWash::setup(double sampleRate, float roomSize, float dampingIn, float
   combL0.clear(); combL1.clear(); combL2.clear(); combL3.clear();
   combR0.clear(); combR1.clear(); combR2.clear(); combR3.clear();
   apL0.clear(); apL1.clear(); apR0.clear(); apR1.clear();
-  hpL = hpR = 0.f;
+  wetHpf.reset();
   if (!(sampleRate > 0) || !(wetIn > 0.f)) return;
   if (!(roomSize >= 0.5f && roomSize <= 6.f)) return;
   const float sz = roomSize / 2.2f;
@@ -237,6 +246,8 @@ void ReverbWash::setup(double sampleRate, float roomSize, float dampingIn, float
   for (int& i : apIdxR) i = 0;
   damping = dampingIn;
   wet = wetIn;
+  wetHpf.highPass(sampleRate, 250.0, kWetHpfQ);
+  wetHpf.reset();
   enabled = true;
 }
 
@@ -250,12 +261,9 @@ void ReverbWash::apply(float inL, float inR, float send, float& wetL, float& wet
     return;
   }
   const float g = std::clamp(send, 0.f, 1.f);
-  // 300 Hz input HPF (1-pole) so the wash stays out of the bass mud.
-  const float hpA = float(1.0 - std::exp(-2.0 * kPi * 300.0 / sampleRate));
-  hpL += hpA * (inL - hpL);
-  hpR += hpA * (inR - hpR);
-  const float hpInL = inL - hpL;
-  const float hpInR = inR - hpR;
+  // PR-5: 2nd-order Butterworth 250 Hz HPF on the wet send input.
+  const float hpInL = wetHpf.tick(0, inL);
+  const float hpInR = wetHpf.tick(1, inR);
   // Comb filters with damping (low-pass in feedback). Per-buffer cursors
   // (pre-allocated, zero allocations, zero wrap clicks).
   auto combTick = [](std::vector<float>& buf, int& idx, float x, float damp) -> float {
@@ -307,17 +315,19 @@ void PingPong::setupEx(double sampleRate, double delaySeconds, float feedbackGai
   left.clear();
   right.clear();
   pos = 0;
-  hpL = hpR = lpL = lpR = 0;
+  lpL = lpR = 0;
+  wetHpf.reset();
   if (!(sampleRate > 0) || !(delaySeconds > 0.01) || wetGain <= 0.f) return;
   delay = std::clamp(int(std::lround(delaySeconds * sampleRate)), 1, int(sampleRate * 2.0));
   left.assign(delay, 0.f);
   right.assign(delay, 0.f);
   feedback = std::isfinite(feedbackGain) ? std::clamp(feedbackGain, 0.f, 0.85f) : 0.f;
   wet = std::isfinite(wetGain) ? std::clamp(wetGain, 0.f, 2.f) : 0.f;
-  wetHpfHz = std::clamp(std::isfinite(hpfHz) ? hpfHz : 250.f, 40.f, 4000.f);
+  wetHpfHz = std::clamp(std::isfinite(hpfHz) ? hpfHz : 250.f, 250.f, 4000.f);
   wetLpfHz = std::clamp(std::isfinite(lpfHz) ? lpfHz : 6000.f, 500.f, float(sampleRate * 0.45));
   pingPong = pingPongIn;
-  hpA = float(1.0 - std::exp(-2.0 * kPi * double(wetHpfHz) / sampleRate));
+  wetHpf.highPass(sampleRate, wetHpfHz, kWetHpfQ);
+  wetHpf.reset();
   lpA = float(1.0 - std::exp(-2.0 * kPi * double(wetLpfHz) / sampleRate));
   enabled = true;
 }
@@ -328,22 +338,20 @@ void PingPong::tap(float inL, float inR, float send, float& wetL, float& wetR, d
   if (!enabled || delay <= 0 || !(sampleRate > 0)) return;
   const float delayedL = left[pos];
   const float delayedR = right[pos];
-  // Inside the feedback loop: 250 Hz HPF and 6 kHz LPF by default (Part A §5.9).
-  const float aHp = hpA > 0.f ? hpA : float(1.0 - std::exp(-2.0 * kPi * double(wetHpfHz) / sampleRate));
+  // The wet send is high-passed before entering the delay. Keep the existing
+  // LPF damping in the feedback loop so echoes still darken naturally.
   const float aLp = lpA > 0.f ? lpA : float(1.0 - std::exp(-2.0 * kPi * double(wetLpfHz) / sampleRate));
-  hpL = v2::flushTiny(hpL + aHp * (delayedL - hpL));
-  hpR = v2::flushTiny(hpR + aHp * (delayedR - hpR));
-  const float hpOutL = delayedL - hpL;
-  const float hpOutR = delayedR - hpR;
-  lpL = v2::flushTiny(lpL + aLp * (hpOutL - lpL));
-  lpR = v2::flushTiny(lpR + aLp * (hpOutR - lpR));
   const float gated = std::clamp(send, 0.f, 1.f);
+  const float hpInL = wetHpf.tick(0, inL * gated);
+  const float hpInR = wetHpf.tick(1, inR * gated);
+  lpL = v2::flushTiny(lpL + aLp * (delayedL - lpL));
+  lpR = v2::flushTiny(lpR + aLp * (delayedR - lpR));
   if (pingPong) {
-    left[pos] = inL * gated + std::tanh(lpR * feedback);
-    right[pos] = inR * gated + std::tanh(lpL * feedback);
+    left[pos] = hpInL + std::tanh(lpR * feedback);
+    right[pos] = hpInR + std::tanh(lpL * feedback);
   } else {
-    left[pos] = inL * gated + std::tanh(lpL * feedback);
-    right[pos] = inR * gated + std::tanh(lpR * feedback);
+    left[pos] = hpInL + std::tanh(lpL * feedback);
+    right[pos] = hpInR + std::tanh(lpR * feedback);
   }
   pos++;
   if (pos >= delay) pos = 0;
@@ -363,6 +371,7 @@ void Flanger::setupEx(double sampleRate, double lfoHzIn, double depthSecondsIn, 
   right.clear();
   pos = 0;
   dampL = dampR = 0.f;
+  wetHpf.reset();
   if (!(sampleRate > 0) || !(lfoHzIn > 0) || !(depthSecondsIn >= 0.0002) || !(wetGain > 0.f)) return;
   centerDelaySec = 0.0025;
   depthSeconds = float(std::clamp(depthSecondsIn, 0.0002, 0.0045));
@@ -370,8 +379,10 @@ void Flanger::setupEx(double sampleRate, double lfoHzIn, double depthSecondsIn, 
   const int size = std::max(need, std::clamp(int(std::lround(sampleRate * 0.012)), 16, int(sampleRate * 0.05)));
   left.assign(size, 0.f);
   right.assign(size, 0.f);
-  feedback = std::isfinite(feedbackGain) ? std::clamp(feedbackGain, -0.78f, 0.78f) : 0.f;
-  wet = std::isfinite(wetGain) ? std::clamp(wetGain, 0.f, 1.f) : 0.f;
+  wetHpf.highPass(sampleRate, 250.0, kWetHpfQ);
+  wetHpf.reset();
+  feedback = std::isfinite(feedbackGain) ? std::clamp(feedbackGain, -0.35f, 0.35f) : 0.f;
+  wet = std::isfinite(wetGain) ? std::clamp(wetGain, 0.f, 0.38f) : 0.f;
   lfoHz = lfoHzIn;
   stereoOffsetDeg = std::isfinite(stereoOffsetDegIn) ? stereoOffsetDegIn : 90.f;
   throughZero = throughZeroIn;
@@ -408,20 +419,23 @@ void Flanger::applyEnv(float inL, float inR, float wetMul, float& wetL, float& w
   const float a = dampA > 0.f ? dampA : float(1.0 - std::exp(-2.0 * kPi * 10000.0 / sampleRate));
   dampL = v2::flushTiny(dampL + a * (rawL - dampL));
   dampR = v2::flushTiny(dampR + a * (rawR - dampR));
-  const float fbL = std::clamp(v2::flushTiny(dampL * feedback), -0.78f, 0.78f);
-  const float fbR = std::clamp(v2::flushTiny(dampR * feedback), -0.78f, 0.78f);
-  left[pos] = inL + fbL;
-  right[pos] = inR + fbR;
+  const float feedbackGain = std::clamp(feedback, -0.35f, 0.35f);
+  const float fbL = std::clamp(v2::flushTiny(dampL * feedbackGain), -0.35f, 0.35f);
+  const float fbR = std::clamp(v2::flushTiny(dampR * feedbackGain), -0.35f, 0.35f);
+  const float hpInL = wetHpf.tick(0, inL);
+  const float hpInR = wetHpf.tick(1, inR);
+  left[pos] = hpInL + fbL;
+  right[pos] = hpInR + fbR;
   pos++;
   if (pos >= size) pos = 0;
-  const float mul = std::clamp(wetMul, 0.f, 1.f) * wet;
+  const float mul = std::clamp(wetMul, 0.f, 1.f) * std::clamp(wet, 0.f, 0.38f);
   if (throughZero) {
     // Crossing refTap == sweptTap nulls cleanly through zero (jet notch sweep),
     // mixed against dry via (l + flangeL) == (1 - mul)*l + mul*tzL.
     const float tzL = 0.7071f * (refL - rawL);
     const float tzR = 0.7071f * (refR - rawR);
-    wetL = v2::flushTiny(mul * (tzL - inL));
-    wetR = v2::flushTiny(mul * (tzR - inR));
+    wetL = v2::flushTiny(mul * (tzL - hpInL));
+    wetR = v2::flushTiny(mul * (tzR - hpInR));
   } else {
     wetL = v2::flushTiny(rawL * mul);
     wetR = v2::flushTiny(rawR * mul);
@@ -477,7 +491,7 @@ void Deck::readEffective(int64_t unwrapped, int seamSamples, double mixSec, floa
   const int64_t effEnd = (loopRoll && effectiveLoopEnd > loopStart) ? effectiveLoopEnd : loopEnd;
   const int64_t useLen = effEnd - loopStart;
   if (useLen <= 2 || seamSamples <= 1) return;
-  const int seamEff = std::min(seamSamples, std::max(1, int(useLen / 4)));
+  const int seamEff = std::min(seamSamples, std::max(1, int(useLen / 2)));
   if (seamEff <= 1) return;
   if (unwrapped < effEnd || unwrapped >= static_cast<int64_t>(releaseAt)) return;
   const int64_t pos = (unwrapped - loopStart) % useLen;
@@ -527,7 +541,7 @@ void Deck::read(int64_t unwrapped, int seamSamples, float& leftOut, float& right
   rightOut = right[index];
   const int64_t length = loopEnd - loopStart;
   if (length <= 2 || seamSamples <= 1) return;
-  const int seamEff = std::min(seamSamples, std::max(1, int(length / 4)));
+  const int seamEff = std::min(seamSamples, std::max(1, int(length / 2)));
   if (seamEff <= 1) return;
   if (unwrapped < loopEnd || unwrapped >= static_cast<int64_t>(releaseAt)) return;
   const int64_t pos = (unwrapped - loopStart) % length;
@@ -616,7 +630,9 @@ void Renderer::setIsolate(int index, bool on) {
 
 void Renderer::setLoopSeamMs(int index, double seamMs) {
   if (index < 0 || index > 1) return;
-  decks_[index].loopSeamMs = std::isfinite(seamMs) ? std::clamp(seamMs, 0.5, 8.0) : 8.0;
+  decks_[index].loopSeamMs = std::isfinite(seamMs)
+      ? std::clamp(seamMs, kLoopSeamSeconds * 1000.0, kMaxLoopSeamSeconds * 1000.0)
+      : kLoopSeamSeconds * 1000.0;
 }
 
 void Renderer::setFlanger(int index, double lfoHz, double depthSeconds, float feedback, float wet) {
@@ -746,6 +762,9 @@ void Renderer::prepare() {
     std::fill(deck.flanger.right.begin(), deck.flanger.right.end(), 0.f);
     deck.flanger.pos = 0;
     deck.flanger.dampL = deck.flanger.dampR = 0.f;
+    deck.flanger.wetHpf.reset();
+    deck.echo.wetHpf.reset();
+    deck.reverb.wetHpf.reset();
     // Reverb tails die at the session boundary (buffers keep their size).
     if (!deck.reverb.combL0.empty()) {
       std::fill(deck.reverb.combL0.begin(), deck.reverb.combL0.end(), 0.f);
@@ -764,7 +783,6 @@ void Renderer::prepare() {
       for (int& i : deck.reverb.combIdxR) i = 0;
       for (int& i : deck.reverb.apIdxL) i = 0;
       for (int& i : deck.reverb.apIdxR) i = 0;
-      deck.reverb.hpL = deck.reverb.hpR = 0.f;
     }
     deck.shelf.bypass();
     deck.tptHighPass.bypass();
@@ -848,7 +866,7 @@ void Renderer::prepare() {
           const int seekLength = deck.stretch.outputSeekLength(rate);
           if (seekLength > 0 && seekLength <= int(inLeft_.size()) &&
               seekLength <= int(inRight_.size())) {
-            const int seam = std::max(1, int(std::lround(kLoopSeamSeconds * sampleRate_)));
+            const int seam = loopSeamSamples(sampleRate_, deck.loopSeamMs);
             const int64_t first = int64_t(std::llround(readPos)) - seekLength;
             if (deck.v2.stemsOn) {
               // AUTOMIX-V2(C): same read/loop/seam taps, stem-weighted.
@@ -987,7 +1005,7 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
       : 0;
   const int activeFrames = frames - silentFrames;
   const double activeFrameStart = frameStart + double(silentFrames);
-  const int deckSeam = std::clamp(int(std::lround((deck.loopSeamMs * 0.001) * sr)), 1, std::max(1, int(kLoopSeamSeconds * sr)));
+  const int deckSeam = loopSeamSamples(sr, deck.loopSeamMs);
   if (!deck.started) {
     if (deck.heldStartup && (!std::isfinite(deck.activeStartFrame) ||
         !std::isfinite(activeFrameStart))) {
@@ -1575,7 +1593,7 @@ bool Deck::tapsPlain(int64_t unwrapped, int seamSamples, int64_t& index, int64_t
   if (index < 0) return false;
   const int64_t length = loopEnd - loopStart;
   if (length <= 2 || seamSamples <= 1) return true;
-  const int seamEff = std::min(seamSamples, std::max(1, int(length / 4)));
+  const int seamEff = std::min(seamSamples, std::max(1, int(length / 2)));
   if (seamEff <= 1) return true;
   if (unwrapped < loopEnd || unwrapped >= static_cast<int64_t>(releaseAt)) return true;
   const int64_t pos = (unwrapped - loopStart) % length;
@@ -1600,7 +1618,7 @@ bool Deck::tapsEffective(int64_t unwrapped, int seamSamples, double mixSec, int6
   const int64_t effEnd = (loopRoll && effectiveLoopEnd > loopStart) ? effectiveLoopEnd : loopEnd;
   const int64_t useLen = effEnd - loopStart;
   if (useLen <= 2 || seamSamples <= 1) return true;
-  const int seamEff = std::min(seamSamples, std::max(1, int(useLen / 4)));
+  const int seamEff = std::min(seamSamples, std::max(1, int(useLen / 2)));
   if (seamEff <= 1) return true;
   if (unwrapped < effEnd || unwrapped >= static_cast<int64_t>(releaseAt)) return true;
   const int64_t pos = (unwrapped - loopStart) % useLen;
@@ -2077,7 +2095,7 @@ void Renderer::prepareV2() {
 void Renderer::fillStemInput(Deck& deck, int64_t from, int count, int64_t mixFrameBase, double refFrame,
                              double refHeard, double rate, int available) {
   const double sr = sampleRate_;
-  const int seam = std::clamp(int(std::lround((deck.loopSeamMs * 0.001) * sr)), 1, std::max(1, int(kLoopSeamSeconds * sr)));
+  const int seam = loopSeamSamples(sr, deck.loopSeamMs);
   const double invRate = 1.0 / std::clamp(rate, 0.5, 2.0);
   const DeckV2& v = deck.v2;
   // Input sample u is heard at mix frame refFrame + (u - refHeard) / rate (the

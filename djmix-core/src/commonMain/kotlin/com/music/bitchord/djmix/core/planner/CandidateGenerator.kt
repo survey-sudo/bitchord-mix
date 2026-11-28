@@ -616,7 +616,7 @@ internal object CandidateGenerator {
         // geometry. Freeze their exact cues as straight from the outset; the
         // shared straight concretizer still enforces beat-match rate and clock
         // admission. Do not reinterpret an already-frozen bridge.
-        if (canBeatMatch && ((request.preferNoStemVariant && recipe.id in setOf("S1", "S6")) ||
+        if (canBeatMatch && (recipe.id == "F12" || (request.preferNoStemVariant && recipe.id in setOf("S1", "S6")) ||
                 (!request.preferNoStemVariant && (recipe.verifiedS1VocalStemBlend || recipe.id in setOf("C1", "C3", "C4", "F3", "F4"))))
         ) {
             return listOf(TransitionGeometry.STRAIGHT)

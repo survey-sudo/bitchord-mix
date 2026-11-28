@@ -2,7 +2,7 @@
   "schema": 2,
   "id": "F1",
   "name": "Riser drop",
-  "description": "Multi-layer riser and tightening loop roll launching cleanly into the drop",
+  "description": "Clean high-pass sweep and subtle reverb swell launching cleanly into the drop",
   "level": "FESTIVAL",
   "family": "DROP",
   "abruptness": "PUNCHY",
@@ -15,7 +15,7 @@
       "POP": 0.12,
       "UNKNOWN": 0.16
     },
-    "requiresDrops": false,
+    "requiresDrops": true,
     "requiresOutDrop": false,
     "requiresOutLoop": false,
     "requiredStems": [
@@ -98,7 +98,7 @@
             "anchor": "SWAP_BACK_ZERO",
             "param": 2.0
           },
-          "value": 200.0
+          "value": 180.0
         },
         {
           "time": {
@@ -106,7 +106,7 @@
             "offsetSec": -0.015,
             "minAt": "ZERO"
           },
-          "value": 2000.0
+          "value": 1800.0
         }
       ]
     },
@@ -129,7 +129,7 @@
             "offsetSec": -0.015,
             "minAt": "ZERO"
           },
-          "value": 1.2
+          "value": 0.95
         },
         {
           "time": {
@@ -142,21 +142,11 @@
     {
       "type": "configure_fx",
       "deck": "OUT",
-      "fx": "RISER",
-      "requiredCap": "RISER",
-      "fallbackFx": "FLANGER",
+      "fx": "REVERB",
       "params": {
-        "lengthBeats": 32.0,
-        "noiseSweepStartHz": 300.0,
-        "noiseSweepEndHz": 8000.0,
-        "noiseLevelPeak": 0.32,
-        "uplifterOctaves": 1.0,
-        "includeSnareRoll": 1.0,
-        "reverseReverbTailBeats": 1.0,
-        "lfoCyclesPerBars": 1.0,
-        "depthSec": 0.0018,
-        "feedback": 0.35,
-        "wetPeak": 0.35
+        "roomSize": 2.2,
+        "damping": 0.55,
+        "wet": 0.35
       },
       "wetCurve": [
         {
@@ -172,111 +162,11 @@
             "offsetSec": -0.02,
             "minAt": "ZERO"
           },
-          "value": 0.5
+          "value": 0.35
         },
         {
           "time": {
             "anchor": "SWAP"
-          },
-          "value": 0.0
-        }
-      ],
-      "fallbackWetCurve": [
-        {
-          "time": {
-            "anchor": "PRE_FRAC",
-            "param": 0.5
-          },
-          "value": 0.0
-        },
-        {
-          "time": {
-            "anchor": "SWAP",
-            "offsetSec": -0.02,
-            "minAt": "ZERO"
-          },
-          "value": 0.38
-        },
-        {
-          "time": {
-            "anchor": "SWAP"
-          },
-          "value": 0.0
-        }
-      ]
-    },
-    {
-      "type": "configure_fx",
-      "deck": "OUT",
-      "fx": "ROLL",
-      "params": {
-        "totalBeats": 8.0,
-        "hpfStartHz": 200.0,
-        "hpfEndHz": 2000.0,
-        "boostDb": 2.0,
-        "stopOnDownbeat": 1.0
-      },
-      "startTime": {
-        "anchor": "SWAP_BACK_ZERO",
-        "param": 2.0
-      },
-      "endTime": {
-        "anchor": "SWAP"
-      }
-    },
-    {
-      "type": "configure_fx",
-      "deck": "OUT",
-      "fx": "LOOP_ROLL",
-      "params": {
-        "totalBeats": 8.0,
-        "hpfStartHz": 200.0,
-        "hpfEndHz": 2000.0,
-        "boostDb": 2.0,
-        "stopOnDownbeat": 1.0
-      },
-      "startTime": {
-        "anchor": "SWAP_BACK_ZERO",
-        "param": 2.0
-      },
-      "endTime": {
-        "anchor": "SWAP"
-      }
-    },
-    {
-      "type": "configure_fx",
-      "deck": "OUT",
-      "fx": "ECHO",
-      "params": {
-        "delayBeats": 0.5,
-        "feedback": 0.65,
-        "wet": 0.48,
-        "wetHpfHz": 250.0,
-        "wetLpfHz": 6000.0,
-        "pingPong": 1.0
-      },
-      "wetCurve": [
-        {
-          "time": {
-            "anchor": "SWAP",
-            "offsetBeats": -1.0,
-            "minAt": "ZERO"
-          },
-          "value": 0.0
-        },
-        {
-          "time": {
-            "anchor": "SWAP",
-            "offsetSec": -0.02,
-            "minAt": "ZERO"
-          },
-          "value": 0.62
-        },
-        {
-          "time": {
-            "anchor": "SWAP",
-            "offsetSec": 0.12,
-            "maxAt": "OUT_STOP"
           },
           "value": 0.0
         }
@@ -447,7 +337,7 @@
             "anchor": "SWAP_BACK_ZERO",
             "param": 2.0
           },
-          "value": 200.0
+          "value": 180.0
         },
         {
           "time": {
@@ -455,7 +345,7 @@
             "offsetSec": -0.015,
             "minAt": "ZERO"
           },
-          "value": 2000.0
+          "value": 1800.0
         }
       ]
     },
@@ -478,7 +368,7 @@
             "offsetSec": -0.015,
             "minAt": "ZERO"
           },
-          "value": 1.2
+          "value": 0.95
         },
         {
           "time": {
@@ -491,21 +381,11 @@
     {
       "type": "configure_fx",
       "deck": "OUT",
-      "fx": "RISER",
-      "requiredCap": "RISER",
-      "fallbackFx": "FLANGER",
+      "fx": "REVERB",
       "params": {
-        "lengthBeats": 32.0,
-        "noiseSweepStartHz": 300.0,
-        "noiseSweepEndHz": 8000.0,
-        "noiseLevelPeak": 0.32,
-        "uplifterOctaves": 1.0,
-        "includeSnareRoll": 1.0,
-        "reverseReverbTailBeats": 1.0,
-        "lfoCyclesPerBars": 1.0,
-        "depthSec": 0.0018,
-        "feedback": 0.35,
-        "wetPeak": 0.35
+        "roomSize": 2.2,
+        "damping": 0.55,
+        "wet": 0.35
       },
       "wetCurve": [
         {
@@ -521,111 +401,11 @@
             "offsetSec": -0.02,
             "minAt": "ZERO"
           },
-          "value": 0.5
+          "value": 0.35
         },
         {
           "time": {
             "anchor": "SWAP"
-          },
-          "value": 0.0
-        }
-      ],
-      "fallbackWetCurve": [
-        {
-          "time": {
-            "anchor": "PRE_FRAC",
-            "param": 0.5
-          },
-          "value": 0.0
-        },
-        {
-          "time": {
-            "anchor": "SWAP",
-            "offsetSec": -0.02,
-            "minAt": "ZERO"
-          },
-          "value": 0.38
-        },
-        {
-          "time": {
-            "anchor": "SWAP"
-          },
-          "value": 0.0
-        }
-      ]
-    },
-    {
-      "type": "configure_fx",
-      "deck": "OUT",
-      "fx": "ROLL",
-      "params": {
-        "totalBeats": 8.0,
-        "hpfStartHz": 200.0,
-        "hpfEndHz": 2000.0,
-        "boostDb": 2.0,
-        "stopOnDownbeat": 1.0
-      },
-      "startTime": {
-        "anchor": "SWAP_BACK_ZERO",
-        "param": 2.0
-      },
-      "endTime": {
-        "anchor": "SWAP"
-      }
-    },
-    {
-      "type": "configure_fx",
-      "deck": "OUT",
-      "fx": "LOOP_ROLL",
-      "params": {
-        "totalBeats": 8.0,
-        "hpfStartHz": 200.0,
-        "hpfEndHz": 2000.0,
-        "boostDb": 2.0,
-        "stopOnDownbeat": 1.0
-      },
-      "startTime": {
-        "anchor": "SWAP_BACK_ZERO",
-        "param": 2.0
-      },
-      "endTime": {
-        "anchor": "SWAP"
-      }
-    },
-    {
-      "type": "configure_fx",
-      "deck": "OUT",
-      "fx": "ECHO",
-      "params": {
-        "delayBeats": 0.5,
-        "feedback": 0.65,
-        "wet": 0.48,
-        "wetHpfHz": 250.0,
-        "wetLpfHz": 6000.0,
-        "pingPong": 1.0
-      },
-      "wetCurve": [
-        {
-          "time": {
-            "anchor": "SWAP",
-            "offsetBeats": -1.0,
-            "minAt": "ZERO"
-          },
-          "value": 0.0
-        },
-        {
-          "time": {
-            "anchor": "SWAP",
-            "offsetSec": -0.02,
-            "minAt": "ZERO"
-          },
-          "value": 0.62
-        },
-        {
-          "time": {
-            "anchor": "SWAP",
-            "offsetSec": 0.12,
-            "maxAt": "OUT_STOP"
           },
           "value": 0.0
         }

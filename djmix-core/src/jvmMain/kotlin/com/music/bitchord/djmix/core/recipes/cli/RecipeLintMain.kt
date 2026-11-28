@@ -167,9 +167,9 @@ private fun loadRecipes(
 private fun lintFallbackCombinations(recipes: List<RecipeV2>): List<RecipeLintIssue> {
     val issues = ArrayList<RecipeLintIssue>()
     for (recipe in recipes) {
-        // 1.10-mix+1: a banned-family recipe can never be executed, so simulating its
-        // capability fallbacks would report a failure that no runtime path can reach.
-        if (ForbiddenFxGuard.refusal(recipe) != null) continue
+        // 1.10-mix+1 / PR-5: a disabled or banned-family recipe can never be executed, so simulating
+        // its capability fallbacks would report a failure that no runtime path can reach.
+        if (!recipe.enabled || ForbiddenFxGuard.refusal(recipe) != null) continue
         val variants = listOf(false, true)
         for (noStem in variants) {
             val steps = if (noStem) recipe.noStemSteps else recipe.steps

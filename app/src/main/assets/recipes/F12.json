@@ -7,8 +7,8 @@
   "family": "SWAP",
   "abruptness": "SMOOTH",
   "requirements": {
-    "maxTempoGap": 1.0,
-    "requiresBeatMatch": false,
+    "maxTempoGap": 0.06,
+    "requiresBeatMatch": true,
     "requiresHarmony": false,
     "genreAffinity": {
       "DANCE": 0.24,

@@ -2,7 +2,7 @@
   "schema": 2,
   "id": "C7",
   "name": "Drop on the beat",
-  "description": "Tightening snare roll and sweep landing right on the incoming drop",
+  "description": "Phrase-locked high-pass sweep and bass handover landing right on the incoming drop",
   "level": "CLUB",
   "family": "DROP",
   "abruptness": "PUNCHY",
@@ -102,7 +102,7 @@
             "anchor": "SWAP_BACK_ZERO",
             "param": 2.0
           },
-          "value": 200.0
+          "value": 180.0
         },
         {
           "time": {
@@ -110,7 +110,7 @@
             "offsetSec": -0.01,
             "minAt": "ZERO"
           },
-          "value": 2000.0
+          "value": 1800.0
         }
       ]
     },
@@ -133,90 +133,13 @@
             "offsetSec": -0.01,
             "minAt": "ZERO"
           },
-          "value": 1.2
+          "value": 0.95
         },
         {
           "time": {
             "anchor": "SWAP"
           },
           "value": 1.0
-        }
-      ]
-    },
-    {
-      "type": "configure_fx",
-      "deck": "OUT",
-      "fx": "ROLL",
-      "params": {
-        "totalBeats": 8.0,
-        "hpfStartHz": 200.0,
-        "hpfEndHz": 2000.0,
-        "boostDb": 2.0,
-        "stopOnDownbeat": 1.0
-      },
-      "startTime": {
-        "anchor": "SWAP_BACK_ZERO",
-        "param": 2.0
-      },
-      "endTime": {
-        "anchor": "SWAP"
-      }
-    },
-    {
-      "type": "configure_fx",
-      "deck": "OUT",
-      "fx": "LOOP_ROLL",
-      "params": {
-        "totalBeats": 8.0,
-        "hpfStartHz": 200.0,
-        "hpfEndHz": 2000.0,
-        "boostDb": 2.0,
-        "stopOnDownbeat": 1.0
-      },
-      "startTime": {
-        "anchor": "SWAP_BACK_ZERO",
-        "param": 2.0
-      },
-      "endTime": {
-        "anchor": "SWAP"
-      }
-    },
-    {
-      "type": "configure_fx",
-      "deck": "OUT",
-      "fx": "RISER",
-      "requiredCap": "RISER",
-      "params": {
-        "lengthBeats": 16.0,
-        "noiseSweepStartHz": 300.0,
-        "noiseSweepEndHz": 8000.0,
-        "noiseLevelPeak": 0.3,
-        "uplifterOctaves": 1.0,
-        "includeSnareRoll": 1.0,
-        "reverseReverbTailBeats": 1.0
-      },
-      "wetCurve": [
-        {
-          "time": {
-            "anchor": "SWAP_BACK_ZERO",
-            "param": 4.0
-          },
-          "value": 0.0
-        },
-        {
-          "time": {
-            "anchor": "SWAP",
-            "offsetSec": -0.02,
-            "minAt": "ZERO"
-          },
-          "value": 0.48,
-          "scaleByFxDepth": true
-        },
-        {
-          "time": {
-            "anchor": "SWAP"
-          },
-          "value": 0.0
         }
       ]
     },
@@ -315,7 +238,7 @@
             "anchor": "SWAP_BACK_ZERO",
             "param": 2.0
           },
-          "value": 200.0
+          "value": 180.0
         },
         {
           "time": {
@@ -323,7 +246,7 @@
             "offsetSec": -0.01,
             "minAt": "ZERO"
           },
-          "value": 2000.0
+          "value": 1800.0
         }
       ]
     },
@@ -346,90 +269,13 @@
             "offsetSec": -0.01,
             "minAt": "ZERO"
           },
-          "value": 1.2
+          "value": 0.95
         },
         {
           "time": {
             "anchor": "SWAP"
           },
           "value": 1.0
-        }
-      ]
-    },
-    {
-      "type": "configure_fx",
-      "deck": "OUT",
-      "fx": "ROLL",
-      "params": {
-        "totalBeats": 8.0,
-        "hpfStartHz": 200.0,
-        "hpfEndHz": 2000.0,
-        "boostDb": 2.0,
-        "stopOnDownbeat": 1.0
-      },
-      "startTime": {
-        "anchor": "SWAP_BACK_ZERO",
-        "param": 2.0
-      },
-      "endTime": {
-        "anchor": "SWAP"
-      }
-    },
-    {
-      "type": "configure_fx",
-      "deck": "OUT",
-      "fx": "LOOP_ROLL",
-      "params": {
-        "totalBeats": 8.0,
-        "hpfStartHz": 200.0,
-        "hpfEndHz": 2000.0,
-        "boostDb": 2.0,
-        "stopOnDownbeat": 1.0
-      },
-      "startTime": {
-        "anchor": "SWAP_BACK_ZERO",
-        "param": 2.0
-      },
-      "endTime": {
-        "anchor": "SWAP"
-      }
-    },
-    {
-      "type": "configure_fx",
-      "deck": "OUT",
-      "fx": "RISER",
-      "requiredCap": "RISER",
-      "params": {
-        "lengthBeats": 16.0,
-        "noiseSweepStartHz": 300.0,
-        "noiseSweepEndHz": 8000.0,
-        "noiseLevelPeak": 0.3,
-        "uplifterOctaves": 1.0,
-        "includeSnareRoll": 1.0,
-        "reverseReverbTailBeats": 1.0
-      },
-      "wetCurve": [
-        {
-          "time": {
-            "anchor": "SWAP_BACK_ZERO",
-            "param": 4.0
-          },
-          "value": 0.0
-        },
-        {
-          "time": {
-            "anchor": "SWAP",
-            "offsetSec": -0.02,
-            "minAt": "ZERO"
-          },
-          "value": 0.48,
-          "scaleByFxDepth": true
-        },
-        {
-          "time": {
-            "anchor": "SWAP"
-          },
-          "value": 0.0
         }
       ]
     },

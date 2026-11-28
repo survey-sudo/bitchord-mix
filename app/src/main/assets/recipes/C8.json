@@ -326,5 +326,5 @@
     }
   ],
   "energyDelta": 0.15,
-  "enabled": true
+  "enabled": false
 }

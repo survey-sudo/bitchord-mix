@@ -33,11 +33,13 @@ class FrozenRecipeCompilerTest {
             for (noStem in listOf(false, true)) {
                 val result = RecipeInterpreter.compileFrozen(recipe, plan, f.geometry,
                     f.region(DeckTarget.OUT), f.region(DeckTarget.IN), stems, noStem)
-                if (id in ForbiddenFxGuard.bannedRecipeIds) {
-                    // 1.10-mix+1: the banned brake/spinback family is refused at compilation.
+                if (id in ForbiddenFxGuard.bannedRecipeIds || !recipe.enabled) {
+                    // 1.10-mix+1 / PR-5: banned or disabled recipes are refused at compilation.
                     val refused = assertIs<MixOutcome.Refused>(result, "$id/noStem=$noStem must refuse: $result")
                     assertEquals(RefusalReason.CHOREOGRAPHY_UNAVAILABLE, refused.reason)
-                    assertTrue(refused.detail.startsWith("forbidden_effect_family"), refused.detail)
+                    if (id in ForbiddenFxGuard.bannedRecipeIds) {
+                        assertTrue(refused.detail.startsWith("forbidden_effect_family"), refused.detail)
+                    }
                     continue
                 }
                 val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(result, "$id/noStem=$noStem: $result").value
@@ -92,14 +94,13 @@ class FrozenRecipeCompilerTest {
                 useNoStemVariant = true, availableCapabilities = caps)
         assertEquals("frozen_recipe_id_mismatch", assertIs<MixOutcome.Refused>(attempt(p = plan.copy(recipeId = "s3"))).detail)
         assertIs<MixOutcome.Refused>(attempt(recipe = s3.copy(enabled = false)))
-        val c6 = requireNotNull(RecipeRegistry.builtIn("C6"))
+        val c6 = requireNotNull(RecipeRegistry.builtIn("C6")).copy(enabled = true)
         assertEquals("recipe_level_ineligible", assertIs<MixOutcome.Refused>(attempt(c6, f.plan(c6, DjLevel.SUBTLE))).detail)
         assertIs<MixOutcome.Refused>(attempt(out = f.region(DeckTarget.OUT).copy(trackId = "not-out")))
         assertIs<MixOutcome.Refused>(attempt(out = f.region(DeckTarget.OUT).copy(sampleRateHz = 44_100)))
         val f1 = requireNotNull(RecipeRegistry.builtIn("F1"))
         val missing = attempt(f1, f.plan(f1), FxCapability.entries.toSet() - FxCapability.RISER)
         assertEquals("capability_missing:RISER", assertIs<MixOutcome.Refused>(missing).detail)
-        // F1 declares FLANGER as its legacy RISER fallback. Frozen compilation refuses it.
         val missingStem = RecipeInterpreter.compileFrozen(requireNotNull(RecipeRegistry.builtIn("S2")),
             f.plan(requireNotNull(RecipeRegistry.builtIn("S2"))), f.geometry, f.region(DeckTarget.OUT), f.region(DeckTarget.IN))
         assertEquals(RefusalReason.STEM_DUCK_UNAVAILABLE, assertIs<MixOutcome.Refused>(missingStem).reason)

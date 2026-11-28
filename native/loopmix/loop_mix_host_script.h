@@ -905,7 +905,7 @@ bool validateCanonicalFx(const JsonVal& root, int sr, const CanonicalDeckSetup& 
     } else if (key == "echo") {
       if (!n("delayBeats", .5, 1e-9, 1e6) || !n("delaySec", 0, .010000001, 2) ||
           !n("feedback", .6, 0, .85) || !n("wet", .55, 1e-9, 1.2) ||
-          !n("wetHpfHz", 250, 40, 4000) || !n("wetLpfHz", 6000, 500, sr*.45)) return false;
+          !n("wetHpfHz", 250, 250, 4000) || !n("wetLpfHz", 6000, 500, sr*.45)) return false;
     } else if (key == "reverb") {
       if (!n("roomSize", 2.2, .5, 6) || !n("damping", .55, 0, 1) || !n("wet", .35, 1e-9, 1.2)) return false;
     } else if (key == "flanger") {

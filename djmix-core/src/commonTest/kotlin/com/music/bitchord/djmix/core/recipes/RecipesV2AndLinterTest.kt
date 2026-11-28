@@ -52,8 +52,13 @@ class RecipesV2AndLinterTest {
             assertEquals(cat.family, recipe.family, "Family mismatch on ${recipe.id}")
             assertEquals(cat.abruptness, recipe.abruptness, "Abruptness mismatch on ${recipe.id}")
             assertEquals(cat.requiredStems, recipe.requirements.requiredStems, "Stems mismatch on ${recipe.id}")
+            assertEquals(cat.enabled, recipe.enabled, "Enabled mismatch on ${recipe.id}")
+            assertEquals(cat.fxTags, RecipeLinter.directFxTags(recipe), "fxTags mismatch on ${recipe.id}")
+            assertEquals(cat.requiresBeatMatch, recipe.requirements.requiresBeatMatch, "BeatMatch mismatch on ${recipe.id}")
+            assertEquals(cat.requiresInDrop, recipe.requirements.requiresDrops, "RequiresDrops mismatch on ${recipe.id}")
         }
         assertEquals(27, RecipeRegistry.toCatalogEntries().size)
+        assertEquals(18, recipes.count { it.enabled })
     }
 
     @Test
@@ -62,9 +67,9 @@ class RecipesV2AndLinterTest {
         val report = RecipeLinter.lintAll(all)
         assertTrue(report.passed, "Linter errors: ${report.errors.joinToString { "${it.recipeId}:${it.message}" }}")
 
-        val clubFx = all.filter { it.level == DjLevel.CLUB }.flatMap { RecipeLinter.directFxTags(it) }.toSet()
-        val festFx = all.filter { it.level == DjLevel.FESTIVAL }.flatMap { RecipeLinter.directFxTags(it) }.toSet()
-        assertTrue(clubFx.containsAll(setOf(RecipeFxType.LOOP, RecipeFxType.ROLL, RecipeFxType.SWEEP, RecipeFxType.FLANGER, RecipeFxType.PHASER, RecipeFxType.ECHO)))
+        val clubFx = all.filter { it.enabled && it.level == DjLevel.CLUB }.flatMap { RecipeLinter.directFxTags(it) }.toSet()
+        val festFx = all.filter { it.enabled && DjLevel.FESTIVAL.atLeast(it.level) }.flatMap { RecipeLinter.directFxTags(it) }.toSet()
+        assertTrue(clubFx.containsAll(RecipeLinter.REQUIRED_CLUB_FX))
         assertTrue(festFx.containsAll(RecipeLinter.REQUIRED_CLUB_FX + RecipeLinter.REQUIRED_FESTIVAL_EXTRA_FX))
 
         for (id in listOf("F2", "F7", "F9")) {
@@ -116,8 +121,8 @@ class RecipesV2AndLinterTest {
                     useNoStemVariant = noStem,
                     dropWindowMs = if (id in setOf("F1", "F11")) TimeRangeMs(60_000L + swapOffsetMs, 60_000L + swapOffsetMs + 8_000L) else null,
                 )
-                if (id in ForbiddenFxGuard.bannedRecipeIds) {
-                    // 1.10-mix+1: the banned brake/spinback family never materializes.
+                if (id in ForbiddenFxGuard.bannedRecipeIds || !recipe.enabled) {
+                    // 1.10-mix+1 / PR-5: banned or disabled recipes never materialize.
                     val refused = assertIs<MixOutcome.Refused>(res, "$id (noStem=$noStem) must refuse, got $res")
                     assertEquals(RefusalReason.CHOREOGRAPHY_UNAVAILABLE, refused.reason)
                     continue

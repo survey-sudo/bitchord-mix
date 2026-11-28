@@ -22,6 +22,7 @@ import com.music.bitchord.djmix.core.planner.BuiltInRecipeCatalog
 import com.music.bitchord.djmix.core.planner.PairPlanner
 import com.music.bitchord.djmix.core.planner.PlannerRequest
 import com.music.bitchord.djmix.core.planner.RecipeCatalogEntry
+import com.music.bitchord.djmix.core.recipes.RecipeLinter
 import com.music.bitchord.djmix.core.recipes.RecipeRegistry
 import com.music.bitchord.djmix.core.recipes.RecipeInterpreter
 import org.junit.Assert.assertEquals
@@ -30,13 +31,8 @@ import org.junit.Test
 
 /** AE3 A§5.11–5.12: bundled FX coverage and history-driven Festival variety. */
 class RecipeCoverageAndVarietyTest {
-    private val clubFx = setOf(
-        RecipeFxType.LOOP, RecipeFxType.ROLL, RecipeFxType.SWEEP,
-        RecipeFxType.FLANGER, RecipeFxType.PHASER, RecipeFxType.ECHO,
-    )
-    private val festivalFx = clubFx + setOf(
-        RecipeFxType.RISER, RecipeFxType.IMPACT, RecipeFxType.GATE,
-    )
+    private val clubFx = RecipeLinter.REQUIRED_CLUB_FX
+    private val festivalFx = clubFx + RecipeLinter.REQUIRED_FESTIVAL_EXTRA_FX
 
     // Read immutable originals; another test's installed overrides cannot change
     // bundled coverage and this test does not mutate global registry state.
@@ -52,8 +48,9 @@ class RecipeCoverageAndVarietyTest {
 
         val recipes = bundledRecipes()
         assertEquals(27, recipes.size)
-        assertEquals(setOf("F2", "F7", "F9"), recipes.filterNot { it.enabled }.map { it.id }.toSet())
-        assertEquals(setOf("F2", "F7", "F9"), descriptors.filterNot { it.enabled }.map { it.id }.toSet())
+        val expectedDisabled = setOf("C6", "C8", "C9", "F2", "F5", "F6", "F7", "F9", "F10")
+        assertEquals(expectedDisabled, recipes.filterNot { it.enabled }.map { it.id }.toSet())
+        assertEquals(expectedDisabled, descriptors.filterNot { it.enabled }.map { it.id }.toSet())
         assertTrue("Every recipe needs a no-stem variant", recipes.all { it.noStemSteps.isNotEmpty() })
         assertCoverage(recipes.map(BuiltInRecipeCatalog::fromRecipeV2), "bundled JSON steps")
         assertCoverage(
@@ -120,11 +117,12 @@ class RecipeCoverageAndVarietyTest {
                         )
                         assertTrue("bars=$bars noStem=$noStem riser=$riserAvailable gate=$gateAvailable: $outcome", outcome is MixOutcome.Ok)
                         val fx = (outcome as MixOutcome.Ok).value.fxParams
-                        assertEquals(riserAvailable, fx.riser?.enabled == true)
+                        assertTrue(fx.riser?.enabled != true)
                         assertEquals(riserAvailable, fx.impact?.enabled == true)
-                        assertEquals(!riserAvailable, fx.flanger?.enabled == true)
+                        assertTrue(fx.flanger?.enabled != true)
                         assertTrue(fx.gate?.enabled != true)
-                        assertTrue("F1 must retain its roll and echo", fx.roll?.enabled == true && fx.echo?.enabled == true)
+                        assertTrue(fx.roll?.enabled != true)
+                        assertTrue("F1 must retain its subtle reverb swell", fx.reverb?.enabled == true)
                     }
                 }
             }
@@ -149,10 +147,10 @@ class RecipeCoverageAndVarietyTest {
     }
 
     private fun assertCoverage(catalog: List<RecipeCatalogEntry>, label: String) {
-        for ((level, required) in listOf(DjLevel.CLUB to clubFx, DjLevel.FESTIVAL to festivalFx)) {
-            val actual = catalog.filter { it.enabled && it.level == level }.flatMap { it.fxTags }.toSet()
-            assertTrue("$label $level missing FX ${required - actual}; actual=$actual", actual.containsAll(required))
-        }
+        val clubActual = catalog.filter { it.enabled && it.level == DjLevel.CLUB }.flatMap { it.fxTags }.toSet()
+        assertTrue("$label CLUB missing FX ${clubFx - clubActual}; actual=$clubActual", clubActual.containsAll(clubFx))
+        val festActual = catalog.filter { it.enabled && DjLevel.FESTIVAL.atLeast(it.level) }.flatMap { it.fxTags }.toSet()
+        assertTrue("$label FESTIVAL missing FX ${festivalFx - festActual}; actual=$festActual", festActual.containsAll(festivalFx))
     }
 
     private fun assertFestivalVariety(catalog: List<RecipeCatalogEntry>, label: String) {
@@ -202,8 +200,10 @@ class RecipeCoverageAndVarietyTest {
             energyCurve = List(24) { 0.7f },
             structure = SongStructureV3(
                 sections = listOf(
-                    StructureSectionV3(0L, 64_000L, type = SectionType.INTRO),
-                    StructureSectionV3(64_000L, 160_000L, type = SectionType.CHORUS),
+                    StructureSectionV3(0L, 32_000L, type = SectionType.INTRO),
+                    StructureSectionV3(32_000L, 48_000L, type = SectionType.DROP),
+                    StructureSectionV3(48_000L, 144_000L, type = SectionType.CHORUS),
+                    StructureSectionV3(144_000L, 160_000L, type = SectionType.DROP),
                     StructureSectionV3(160_000L, durationMs, type = SectionType.OUTRO),
                 ),
                 phrases = (0L until durationMs step 8 * barMs).mapIndexed { index, time ->

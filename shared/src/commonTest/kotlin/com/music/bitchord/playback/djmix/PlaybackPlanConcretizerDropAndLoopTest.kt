@@ -189,9 +189,9 @@ class PlaybackPlanConcretizerDropAndLoopTest {
     @Test
     fun dropRecipesConcretizeDeterministicallyOnBothBpmPairs() {
         val cases = listOf(
-            Triple("F1", TransitionGeometry.LOOP, CoreDjLevel.FESTIVAL),
+            Triple("F1", TransitionGeometry.STRAIGHT, CoreDjLevel.FESTIVAL),
             Triple("F8", TransitionGeometry.BRIDGE, CoreDjLevel.FESTIVAL),
-            Triple("C7", TransitionGeometry.LOOP, CoreDjLevel.CLUB),
+            Triple("C7", TransitionGeometry.STRAIGHT, CoreDjLevel.CLUB),
         )
         for ((outBpm, inBpm) in listOf(124.0 to 124.0, 126.0 to 124.0)) {
             val outV3 = dropSectionTrack("out", outBpm)

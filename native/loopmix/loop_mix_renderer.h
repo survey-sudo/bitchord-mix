@@ -42,11 +42,12 @@ struct Biquad {
 
   void lowShelf(double sampleRate, double frequency, double gainDb);
   void highPass(double sampleRate, double frequency, double q);
+  void reset() { z1[0] = z1[1] = z2[0] = z2[1] = 0.f; }
   void bypass() { b0 = 1; b1 = b2 = a1 = a2 = 0; }
   inline float tick(int channel, float x) {
     const float y = b0 * x + z1[channel];
-    z1[channel] = b1 * x - a1 * y + z2[channel];
-    z2[channel] = b2 * x - a2 * y;
+    z1[channel] = v2::flushTiny(b1 * x - a1 * y + z2[channel]);
+    z2[channel] = v2::flushTiny(b2 * x - a2 * y);
     return y;
   }
 };
@@ -111,7 +112,7 @@ struct ReverbWash {
   int combIdxL[4]{}; int combIdxR[4]{}; int apIdxL[2]{}; int apIdxR[2]{};
   float damping = 0.55f;
   float wet = 0.f;
-  float hpL = 0.f, hpR = 0.f;
+  Biquad wetHpf;
   bool enabled = false;
   void setup(double sampleRate, float roomSize, float dampingIn, float wetIn);
   void apply(float inL, float inR, float send, float& wetL, float& wetR, double sampleRate);
@@ -128,9 +129,9 @@ struct PingPong {
   float wetHpfHz = 250.f;
   float wetLpfHz = 6000.f;
   bool pingPong = true;
-  float hpA = 0.f;
   float lpA = 0.f;
-  float hpL = 0, hpR = 0, lpL = 0, lpR = 0;
+  float lpL = 0, lpR = 0;
+  Biquad wetHpf;
   bool enabled = false;
 
   void setup(double sampleRate, double delaySeconds, float feedbackGain, float wetGain);
@@ -148,7 +149,7 @@ struct PingPong {
  * Tempo-synced through-zero-style stereo jet flanger:
  * fixed center reference delay crossed twice per LFO cycle by the swept tap,
  * stereo quadrature offset (default 90 deg), damped resonant feedback,
- * denormal-flushed and clamped [-0.78, 0.78].
+ * denormal-flushed and clamped [-0.35, 0.35] feedback / [0, 0.38] wet.
  */
 struct Flanger {
   std::vector<float> left;
@@ -161,6 +162,7 @@ struct Flanger {
   float stereoOffsetDeg = 90.f;
   double centerDelaySec = 0.0025;
   float dampA = 0.f;
+  Biquad wetHpf;
   bool throughZero = true;
   bool enabled = false;
   float dampL = 0.f, dampR = 0.f;
@@ -273,7 +275,7 @@ struct Deck {
   double rollBeatSec = 0.5;
   double rollReleaseMixSec = 0.0;
   double rollTotalBeats = 16.0;
-  double loopSeamMs = 8.0;
+  double loopSeamMs = 12.0;
   bool rollFxActive = false;
   float rollHpfStartHz = 200.f;
   float rollHpfEndHz = 2000.f;
@@ -332,7 +334,7 @@ struct Deck {
   /** End of available input in the monotonic, unwrapped source coordinate. */
   double inputEnd() const;
   /**
-   * Reads [unwrapped], crossfading the first 8 ms of a loop with the audio
+   * Reads [unwrapped], crossfading the first 12 ms (or configured seam) of a loop with the audio
    * just past the loop end so the seam isn't a click.
    */
   void read(int64_t unwrapped, int seamSamples, float& leftOut, float& rightOut) const;
@@ -385,7 +387,7 @@ class Renderer {
   void setEchoEx(int index, double delaySeconds, float feedback, float wet,
                  float wetHpfHz, float wetLpfHz, bool pingPong);
   void setIsolate(int index, bool on);
-  /** Loop seam crossfade duration in milliseconds (clamped [0.5, 8.0] ms). */
+  /** Loop seam crossfade duration in milliseconds (clamped [12.0, 32.0] ms). */
   void setLoopSeamMs(int index, double seamMs);
   /** djmix24 beat-quantized tightening loop roll. */
   void setLoopRoll(int index, bool enabled, double rollStartSec, double beatSec, double releaseSec, double totalRollBeats);

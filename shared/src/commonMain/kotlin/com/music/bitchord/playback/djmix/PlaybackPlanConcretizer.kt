@@ -337,13 +337,10 @@ object PlaybackPlanConcretizer {
             ?: outA.bpm.takeIf { it.isFinite() && it > 1.0 } ?: 120.0
         val inBpm = inA.headBeats?.bpm?.takeIf { it.isFinite() && it > 1.0 }
             ?: inA.bpm.takeIf { it.isFinite() && it > 1.0 } ?: outBpm
-        // F12's authored swap aligns its cue for two native-rate decks.
-        // Applying the generic beat-match policy here would move that swap.
-        val rateMode = if (v1.recipeId == "F12") StraightRateMode.RATE_ONE
-            else StraightRatePolicy.rateMode(outA, inA, input.djLevel)
+        val rateMode = StraightRatePolicy.rateMode(outA, inA, input.djLevel)
         // These straight candidates were selected as beat-matched blends, not
         // permission to silently degrade to unrelated native-rate playback.
-        if (v1.recipeId in setOf("S1", "S6", "C1", "C3", "C4", "F3", "F4") && rateMode != StraightRateMode.BEAT_MATCH) return null
+        if (v1.recipeId in setOf("S1", "S6", "C1", "C3", "C4", "F3", "F4", "F12") && rateMode != StraightRateMode.BEAT_MATCH) return null
         val folded = alignTempoOctave(outBpm, inBpm)
         val fold = if (rateMode == StraightRateMode.BEAT_MATCH) inBpm / folded else 1.0
         val exitSec = (v1.frozenExitMs / 1000.0).coerceAtLeast(0.0)
@@ -362,6 +359,9 @@ object PlaybackPlanConcretizer {
         // throughout the overlap; beat-match IN to it, then the existing IN settle
         // knots return to rate one. A tempo ramp would change the frozen release.
         val clockBpm = 240_000.0 / v1.barDurationMs
+        val outBeatSec = 60.0 / clockBpm
+        val availableOutTailSec = (outDur - (exitSec + v1.overlapDurationMs / 1000.0) - 0.5).coerceAtLeast(0.0)
+        val echoTailSec = outEchoTailSeconds(v1, input, outBeatSec, availableOutTailSec, looping = false)
         val enter = if (bars >= 4) 1 else 0
         val exit = if (bars >= 2) 1 else 0
         val placed = LoopMix.Plan(
@@ -377,6 +377,7 @@ object PlaybackPlanConcretizer {
             nativeIncoming = rateMode == StraightRateMode.RATE_ONE,
             targetBpmOverride = clockBpm,
             incomingHoldSec = v1.recipeParams["incomingHoldSec"] ?: 0.0,
+            exitTailSeconds = echoTailSec,
             rung = v1.recipeName.ifBlank { "Straight" },
             alternativeKind = "v2-straight",
         )

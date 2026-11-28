@@ -88,7 +88,8 @@ static void test_flanger() {
   lm::Flanger f;
   f.setupEx(48000.0, 1.0 / (2.0 * 0.5), 0.003, 0.64f, 0.6f, 90.f); // LFO 1 cycle/2bars approx
   CHECK(f.enabled, "flanger enabled");
-  CHECK(f.feedback >= 0.55f - 1e-6f && f.feedback <= 0.7f + 1e-6f, "flanger feedback range");
+  CHECK(std::fabs(f.feedback - 0.35f) < 1e-6f, "flanger feedback clamp 0.35");
+  CHECK(std::fabs(f.wet - 0.38f) < 1e-6f, "flanger wet clamp 0.38");
   CHECK(std::fabs(f.stereoOffsetDeg - 90.f) < 1e-6f, "flanger stereo 90");
   CHECK(f.depthSeconds >= 0.0005f && f.depthSeconds <= 0.004f + 1e-6f, "flanger depth 0.5-4ms");
   // finite output
@@ -380,12 +381,14 @@ static void test_roll_pump() {
 static void test_loop() {
   lm::Renderer r(48000);
   r.setLoopSeamMs(0, 0.1);
-  CHECK(r.deck(0).loopSeamMs == 0.5, "loop seam min clamp 0.5ms");
+  CHECK(r.deck(0).loopSeamMs == 12.0, "loop seam min clamp 12ms");
   r.setLoopSeamMs(0, 100.0);
-  CHECK(r.deck(0).loopSeamMs == 8.0, "loop seam max clamp 8ms");
+  CHECK(r.deck(0).loopSeamMs == 32.0, "loop seam max clamp 32ms");
   r.setLoopSeamMs(0, 4.0);
-  CHECK(r.deck(0).loopSeamMs == 4.0, "loop seam 4ms");
-  // seam samples for 8ms = 384
+  CHECK(r.deck(0).loopSeamMs == 12.0, "loop seam 4ms floors at 12ms");
+  r.setLoopSeamMs(0, 16.0);
+  CHECK(r.deck(0).loopSeamMs == 16.0, "loop seam 16ms");
+  // minimum seam samples for 12ms = 576 at 48 kHz
   // Envelope at()
   lm::Envelope env;
   env.times = {0.0, 1.0, 2.0};
