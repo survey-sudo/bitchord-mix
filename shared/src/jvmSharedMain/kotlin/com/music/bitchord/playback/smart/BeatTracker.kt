@@ -61,6 +61,8 @@ class BeatTracker(
     private val npuCacheDir: () -> File? = { null },
     /** Optional fallback model path (e.g. downloaded `beat_this_final0_q8.onnx` from `models-v1`). */
     private val fallbackModelPath: () -> String? = { null },
+    /** Explicit output-domain contract per model; replaces numeric range sniffing. */
+    private val outputDomainForModel: (String) -> String = { defaultOutputDomainFor(it) },
 ) {
 
     /** A tracked grid on the analysed audio's own timeline, in seconds. */
@@ -96,6 +98,7 @@ class BeatTracker(
         val isFallback: Boolean,
         val tag: String,
         val modelPath: String,
+        val outputDomain: String,
     )
 
     /** Parsing the graph is far too expensive to repeat per track, so one session is kept. */
@@ -133,7 +136,9 @@ class BeatTracker(
                 }
                 if (opened != null) {
                     val tag = modelTagFor(file, isFallback)
-                    val openedSession = OpenedSession(opened, isFallback, tag, file.absolutePath)
+                    val openedSession = OpenedSession(
+                        opened, isFallback, tag, file.absolutePath, outputDomainForModel(file.name),
+                    )
                     session = openedSession
                     sessionThreads = threads
                     lastModelTag = tag
@@ -208,8 +213,8 @@ class BeatTracker(
         val inferMs = System.currentTimeMillis() - inferStarted
         warnSafely("analysis.ms=$inferMs model=${active.tag} mel=${melMs}ms (${spectrogram.frames} frames)")
 
-        convertProbabilitiesToLogitsIfNeeded(beatLogits)
-        convertProbabilitiesToLogitsIfNeeded(downbeatLogits)
+        applyOutputDomain(beatLogits, active.outputDomain)
+        applyOutputDomain(downbeatLogits, active.outputDomain)
 
         val fps = MelSpectrogram.frameRate
         val beatFrames = pickPeaks(beatLogits)
@@ -400,6 +405,10 @@ class BeatTracker(
         const val MODEL_TAG_NIROVI = "nirovi"
         const val MODEL_TAG_BEAT_THIS = "beat_this"
 
+        /** Declared model output contract. Logits are the verified default for beat models. */
+        const val OUTPUT_DOMAIN_LOGITS = "logits"
+        const val OUTPUT_DOMAIN_PROBABILITIES = "probabilities"
+
         /** Bundled CPU Nirovi model (AE3 M2-A). */
         const val NIROVI_MODEL_ASSET = "nirovi_int8.ort"
 
@@ -465,25 +474,30 @@ class BeatTracker(
         }
 
         /**
-         * Nirovi and Beat This! emit raw logits (non-beat frames are negative). If a graph ever
-         * emits sigmoid probabilities in `[0, 1]` instead, convert them to logits so [pickPeaks]
-         * and [gridConfidence] stay calibrated.
+         * Applies the model's declared output domain in place. Logits pass through untouched;
+         * probabilities are clamped away from 0/1 and converted to logits so [pickPeaks] and
+         * [gridConfidence] stay calibrated. No numeric range sniffing: a logit window that
+         * happens to sit inside [0, 1] must never be transformed twice.
          */
-        internal fun convertProbabilitiesToLogitsIfNeeded(values: FloatArray) {
-            if (values.isEmpty()) return
-            var minVal = Float.POSITIVE_INFINITY
-            var maxVal = Float.NEGATIVE_INFINITY
-            for (v in values) {
-                if (!v.isFinite()) continue
-                if (v < minVal) minVal = v
-                if (v > maxVal) maxVal = v
-            }
-            if (minVal >= 0f && maxVal <= 1f && maxVal > 0f) {
-                for (i in values.indices) {
-                    val p = values[i].coerceIn(1e-6f, 1f - 1e-6f)
-                    values[i] = ln(p / (1f - p))
+        internal fun applyOutputDomain(values: FloatArray, outputDomain: String) {
+            when (outputDomain.trim().lowercase()) {
+                OUTPUT_DOMAIN_LOGITS -> return
+                OUTPUT_DOMAIN_PROBABILITIES -> {
+                    for (i in values.indices) {
+                        val p = values[i].coerceIn(1e-6f, 1f - 1e-6f)
+                        values[i] = ln(p / (1f - p))
+                    }
                 }
+                else -> throw IllegalArgumentException("Unsupported beat model outputDomain: $outputDomain")
             }
+        }
+
+        /** The verified beat models all emit raw logits; probabilities require an explicit opt-in. */
+        internal fun defaultOutputDomainFor(fileName: String): String = when {
+            fileName.equals(NIROVI_MODEL_ASSET, ignoreCase = true) -> OUTPUT_DOMAIN_LOGITS
+            fileName.equals("nirovi_qnn.onnx", ignoreCase = true) -> OUTPUT_DOMAIN_LOGITS
+            fileName.equals(BEAT_THIS_MODEL_ASSET, ignoreCase = true) -> OUTPUT_DOMAIN_LOGITS
+            else -> OUTPUT_DOMAIN_LOGITS
         }
 
         private fun median(values: List<Double>): Double {

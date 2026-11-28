@@ -19,6 +19,7 @@
       },
       "backends": ["cpu-ort"],
       "role": "beat",
+      "outputDomain": "logits",
       "minEngine": "3.0.0"
     },
     {
@@ -39,6 +40,7 @@
       },
       "backends": ["qnn-v73"],
       "role": "beat",
+      "outputDomain": "logits",
       "minEngine": "3.0.0"
     },
     {
@@ -125,6 +127,7 @@
       "io": null,
       "backends": ["cpu-ort"],
       "role": "beat",
+      "outputDomain": "logits",
       "minEngine": "3.0.0"
     }
   ]

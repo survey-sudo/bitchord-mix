@@ -30,11 +30,65 @@ object NpuSession {
         vmName?.contains("art", ignoreCase = true) == true ||
         vendor?.contains("android", ignoreCase = true) == true
 
-    internal fun isNnapiEligible(modelPath: String, androidRuntime: Boolean = isAndroidRuntime()): Boolean {
+    /**
+     * NNAPI is dormant by default: models.json pins the verified beat/vocal models to
+     * `"backends": ["cpu-ort"]`. Only an explicit opt-in re-enables the legacy eligibility
+     * check, and even then it is limited to non-recurrent models on an Android runtime.
+     */
+    internal fun isNnapiEligible(
+        modelPath: String,
+        androidRuntime: Boolean = isAndroidRuntime(),
+        allowUnverifiedNnapi: Boolean = false,
+    ): Boolean {
+        if (!allowUnverifiedNnapi) return false
         if (!androidRuntime) return false
         val fileName = File(modelPath).name
         return fileName.isNotBlank() && !NpuRuntime.isCpuOnlyModel(fileName)
     }
+
+    /** The EP and threading a given model resolves to, before any session is opened. */
+    internal data class ExecutionPlan(
+        val useNnapi: Boolean,
+        val threads: Int,
+        val description: String,
+    )
+
+    /** Single source of truth for execution-plan selection, so open() and diagnostics agree. */
+    internal fun resolveExecutionPlan(
+        modelPath: String,
+        requestedThreads: Int,
+        androidRuntime: Boolean = isAndroidRuntime(),
+        allowUnverifiedNnapi: Boolean = false,
+    ): ExecutionPlan {
+        if (isNnapiEligible(modelPath, androidRuntime, allowUnverifiedNnapi)) {
+            return ExecutionPlan(
+                useNnapi = true,
+                threads = requestedThreads.coerceIn(1, 4),
+                description = "NNAPI (Android NPU/DSP delegate; FP16)",
+            )
+        }
+        val fileName = File(modelPath).name
+        val threads = requestedThreads.coerceIn(1, 4)
+        // Gate A verified these two models at 4 intra-op threads on CPU; never let a lower
+        // caller-supplied thread count silently change a measured-fast, verified plan.
+        if (VERIFIED_CPU_MODELS.any { it.equals(fileName, ignoreCase = true) }) {
+            return ExecutionPlan(false, 4, "CPU (ORT 4T; verified)")
+        }
+        if (NpuRuntime.isCpuOnlyModel(fileName)) {
+            return ExecutionPlan(false, threads, "CPU (recurrent/LSTM model)")
+        }
+        if (androidRuntime) {
+            val description = if (threads == 4) {
+                "CPU (ORT 4T; verified)"
+            } else {
+                "CPU (ORT ${threads}T; verified)"
+            }
+            return ExecutionPlan(false, threads, description)
+        }
+        return ExecutionPlan(false, threads, "CPU (non-Android JVM)")
+    }
+
+    private val VERIFIED_CPU_MODELS = listOf("nirovi_int8.ort", "syvenu.ort")
 
     private val sessionEp: MutableMap<OrtSession, String> =
         Collections.synchronizedMap(WeakHashMap())
@@ -58,23 +112,20 @@ object NpuSession {
         cacheDir: File?,
         socModel: String? = null,
         acceptsFixedShape: Boolean = false,
+        allowUnverifiedNnapi: Boolean = false,
     ): OrtSession {
         val fileName = File(modelPath).name
-        val (session, description) = if (isNnapiEligible(modelPath)) {
+        val plan = resolveExecutionPlan(modelPath, threads, allowUnverifiedNnapi = allowUnverifiedNnapi)
+        val (session, description) = if (plan.useNnapi) {
             try {
-                openNnapi(modelPath, threads) to "NNAPI (Android NPU/DSP delegate; FP16)"
+                openNnapi(modelPath, plan.threads) to plan.description
             } catch (failure: Throwable) {
                 if (failure is CancellationException) throw failure
                 warnSafely("BitChordNPU NNAPI open failed for $fileName; falling back to CPU", failure)
-                openCpu(modelPath, threads) to "CPU (NNAPI fallback: ${failure.javaClass.simpleName})"
+                openCpu(modelPath, plan.threads) to "CPU (NNAPI fallback: ${failure.javaClass.simpleName})"
             }
         } else {
-            val cpuDescription = if (NpuRuntime.isCpuOnlyModel(fileName)) {
-                "CPU (recurrent/LSTM model)"
-            } else {
-                "CPU (non-Android JVM)"
-            }
-            openCpu(modelPath, threads) to cpuDescription
+            openCpu(modelPath, plan.threads) to plan.description
         }
         sessionEp[session] = description
         lastByModel[fileName] = description
