@@ -13,8 +13,8 @@ import kotlin.math.roundToInt
  * Thread-safe: [put]/[get] synchronize on one lock; slicing copies.
  */
 class LoopRegionCache(
-    maxEntries: Int = 4,
-    maxBytes: Long = 24L * 1024L * 1024L,
+    maxEntries: Int = 3,
+    maxBytes: Long = 16L * 1024L * 1024L,
 ) {
     private val maxEntries = maxEntries.coerceAtLeast(1)
     private val maxBytes = maxBytes.coerceAtLeast(1L)

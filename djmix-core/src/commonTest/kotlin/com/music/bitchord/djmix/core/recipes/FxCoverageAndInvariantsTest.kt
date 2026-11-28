@@ -146,6 +146,28 @@ class FxCoverageAndInvariantsTest {
     }
 
     @Test
+    fun zeroStutterFxAcrossEntireEnabledCatalog() {
+        val allRecipes = RecipeRegistry.all()
+        val enabledRecipes = allRecipes.filter { it.enabled }
+        assertEquals(18, enabledRecipes.size)
+        for (recipe in enabledRecipes) {
+            val steps = recipe.steps + recipe.noStemSteps
+            assertFalse(
+                steps.any {
+                    it is RecipeStepV2.ConfigureFx && (
+                        it.fx == RecipeFxType.ROLL || it.fx == RecipeFxType.LOOP_ROLL ||
+                            it.fx == RecipeFxType.GATE ||
+                            it.fallbackFx == RecipeFxType.ROLL || it.fallbackFx == RecipeFxType.LOOP_ROLL ||
+                            it.fallbackFx == RecipeFxType.GATE ||
+                            (it.params["includeSnareRoll"] ?: 0.0) > 0.0
+                        )
+                },
+                "Enabled recipe ${recipe.id} must not use ROLL/LOOP_ROLL/GATE/includeSnareRoll stutter FX",
+            )
+        }
+    }
+
+    @Test
     fun noActiveRecipeUses16thRollStutter() {
         val allRecipes = RecipeRegistry.all()
         val enabledRecipes = allRecipes.filter { it.enabled }

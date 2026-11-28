@@ -96,26 +96,29 @@ class OrtStemEngine(
 
     private val lock = Any()
     @Volatile private var sessions: List<OrtSession>? = null
+    private var inFlight = 0
+    @Volatile private var releasePending = false
 
     override fun separate(left: FloatArray, right: FloatArray, shouldStop: () -> Boolean): RawStems? {
         if (!dsp.available || left.isEmpty() || left.size != right.size) return null
-        val active = sessions() ?: return null
+        val active = acquireSessions() ?: return null
         val post = when (spec.layout) {
             StemLayout.SCNET_CAC -> if (AutomixV2Stems.scnetWiener) StemDsp.POST_WIENER_EM1 else StemDsp.POST_DIRECT
             StemLayout.UMX_MAGNITUDE -> if (AutomixV2Stems.umxWiener) StemDsp.POST_WIENER_EM1 else StemDsp.POST_DIRECT
         }
         val started = System.currentTimeMillis()
-        val job = dsp.createJob(
-            left, right, spec.layout.native, spec.frames, spec.segmentSamples,
-            AutomixV2Stems.minChunkOverlap, post, spec.normalize,
-        )
-        if (job == 0L) {
-            AnalysisLog.warn("stem job refused (${spec.id}, ${left.size} frames)")
-            return null
-        }
+        var job = 0L
         var input: ByteBuffer? = null
         val outputs = arrayOfNulls<ByteBuffer>(4)
         try {
+            job = dsp.createJob(
+                left, right, spec.layout.native, spec.frames, spec.segmentSamples,
+                AutomixV2Stems.minChunkOverlap, post, spec.normalize,
+            )
+            if (job == 0L) {
+                AnalysisLog.warn("stem job refused (${spec.id}, ${left.size} frames)")
+                return null
+            }
             val chunks = dsp.chunkCount(job)
             if (chunks < 0) return null
             if (chunks > 0) {
@@ -133,13 +136,14 @@ class OrtStemEngine(
                 }
                 val environment = OrtEnvironment.getEnvironment()
                 for (index in 0 until chunks) {
-                    if (shouldStop()) return null
+                    if (shouldStop() || releasePending) return null
                     val chunkStarted = System.currentTimeMillis()
                     if (!dsp.prepareChunk(job, index, inBuffer)) return null
                     // A fresh FloatBuffer view per tensor (see VocalTracker on Android's
                     // missing covariant Buffer overrides): never rewind/position a view.
                     OnnxTensor.createTensor(environment, inBuffer.asFloatBuffer(), inShape).use { tensor ->
                         for (b in 0 until buffers) {
+                            if (shouldStop() || releasePending) return null
                             if (!runInto(environment, active[b], tensor, outputs[b]!!, outShape, outFloats)) return null
                         }
                     }
@@ -163,10 +167,10 @@ class OrtStemEngine(
             AnalysisLog.warn("stem inference failed (${spec.id})", failure)
             return null
         } finally {
-            dsp.destroyJob(job)
+            if (job != 0L) dsp.destroyJob(job)
             input?.let { dsp.free(it) }
             for (buffer in outputs) buffer?.let { dsp.free(it) }
-            if (AutomixV2Stems.releaseSessionsAfterUse) release()
+            releaseInFlight(closeAfterUse = AutomixV2Stems.releaseSessionsAfterUse)
         }
     }
 
@@ -204,10 +208,12 @@ class OrtStemEngine(
         return true
     }
 
-    private fun sessions(): List<OrtSession>? {
-        sessions?.let { return it }
+    private fun acquireSessions(): List<OrtSession>? {
         synchronized(lock) {
-            sessions?.let { return it }
+            sessions?.let { existing ->
+                inFlight++
+                return existing
+            }
             val opened = ArrayList<OrtSession>(files.size)
             try {
                 for ((index, file) in files.withIndex()) {
@@ -224,12 +230,29 @@ class OrtStemEngine(
                 }
             } catch (failure: Throwable) {
                 AnalysisLog.warn("stem model unavailable (${spec.id})", failure)
-                for (session in opened) runCatching { session.close() }
+                for (session in opened) runCatching { NpuSession.close(session) }
                 return null
             }
             sessions = opened
+            releasePending = false
+            inFlight++
             return opened
         }
+    }
+
+    private fun releaseInFlight(closeAfterUse: Boolean) {
+        val toClose: List<OrtSession>? = synchronized(lock) {
+            if (inFlight > 0) inFlight--
+            if (inFlight == 0 && (releasePending || closeAfterUse)) {
+                val active = sessions
+                sessions = null
+                releasePending = false
+                active
+            } else {
+                null
+            }
+        }
+        toClose?.forEach { runCatching { NpuSession.close(it) } }
     }
 
     /** The graph must have this spec's static [1, *, 2049, frames] input. */
@@ -240,10 +263,20 @@ class OrtStemEngine(
     }
 
     override fun release() {
-        synchronized(lock) {
-            sessions?.forEach { runCatching { it.close() } }
-            sessions = null
+        val toClose: List<OrtSession>? = synchronized(lock) {
+            if (inFlight > 0) {
+                // Defer native OrtSession.close() until active OrtSession.run() finishes;
+                // closing mid-run triggers FORTIFY pthread_mutex_lock on a destroyed mutex (SIGABRT).
+                releasePending = true
+                null
+            } else {
+                val active = sessions
+                sessions = null
+                releasePending = false
+                active
+            }
         }
+        toClose?.forEach { runCatching { NpuSession.close(it) } }
     }
 
     companion object {

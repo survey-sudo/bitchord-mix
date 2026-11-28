@@ -62,14 +62,13 @@ object RecipeLinter {
     /**
      * Required Festival tier FX additions across the pruned active catalog.
      *
-     * 1.10-mix+1 / PR-5: BRAKE and SPINBACK are removed (banned family), and 1/16th ROLL/LOOP_ROLL
-     * stutter plus PHASER (C6) are disabled/removed. Festival expression keeps RISER, IMPACT,
-     * GATE, and FLANGER.
+     * 1.10-mix+1 / PR-5 / vc103: BRAKE, SPINBACK, 1/16th ROLL/LOOP_ROLL, GATE stutter,
+     * snare-roll risers, and PHASER (C6) are disabled/removed. Festival expression keeps
+     * clean RISER, IMPACT, and FLANGER.
      */
     val REQUIRED_FESTIVAL_EXTRA_FX: Set<RecipeFxType> = setOf(
         RecipeFxType.RISER,
         RecipeFxType.IMPACT,
-        RecipeFxType.GATE,
         RecipeFxType.FLANGER,
     )
 
@@ -124,23 +123,41 @@ object RecipeLinter {
         issues += RecipeLintIssue(recipe.id, severity, code, refusal)
     }
 
-    /** PR-5: 1/16th ROLL / LOOP_ROLL beat-repeat stutters are forbidden in enabled default recipes. */
+    /** PR-5 / vc103: ROLL, LOOP_ROLL, GATE choppers, and snare-roll risers are forbidden in enabled recipes. */
     private fun checkForbiddenRollStutter(recipe: RecipeV2, issues: MutableList<RecipeLintIssue>) {
-        val hasRoll = (recipe.steps + recipe.noStemSteps).any { step ->
+        val allSteps = recipe.steps + recipe.noStemSteps
+        val hasRoll = allSteps.any { step ->
             step is RecipeStepV2.ConfigureFx && (
                 step.fx == RecipeFxType.ROLL || step.fx == RecipeFxType.LOOP_ROLL ||
                     step.fallbackFx == RecipeFxType.ROLL || step.fallbackFx == RecipeFxType.LOOP_ROLL
                 )
         }
-        if (!hasRoll) return
-        val code = if (recipe.enabled) "ROLL_STUTTER_ENABLED" else "ROLL_STUTTER_PRESENT"
-        val severity = if (recipe.enabled) LintSeverity.ERROR else LintSeverity.WARNING
-        issues += RecipeLintIssue(
-            recipe.id,
-            severity,
-            code,
-            "Recipe '${recipe.id}' uses 1/16th ROLL/LOOP_ROLL beat-repeat stutter",
-        )
+        if (hasRoll) {
+            val code = if (recipe.enabled) "ROLL_STUTTER_ENABLED" else "ROLL_STUTTER_PRESENT"
+            val severity = if (recipe.enabled) LintSeverity.ERROR else LintSeverity.WARNING
+            issues += RecipeLintIssue(
+                recipe.id,
+                severity,
+                code,
+                "Recipe '${recipe.id}' uses 1/16th ROLL/LOOP_ROLL beat-repeat stutter",
+            )
+        }
+        val hasGateOrSnareRoll = allSteps.any { step ->
+            step is RecipeStepV2.ConfigureFx && (
+                step.fx == RecipeFxType.GATE || step.fallbackFx == RecipeFxType.GATE ||
+                    (step.params["includeSnareRoll"] ?: 0.0) > 0.0
+                )
+        }
+        if (hasGateOrSnareRoll) {
+            val code = if (recipe.enabled) "STUTTER_FX_ENABLED" else "STUTTER_FX_PRESENT"
+            val severity = if (recipe.enabled) LintSeverity.ERROR else LintSeverity.WARNING
+            issues += RecipeLintIssue(
+                recipe.id,
+                severity,
+                code,
+                "Recipe '${recipe.id}' uses GATE chopper or includeSnareRoll stutter FX",
+            )
+        }
     }
 
     /** Verifies pruned active FX coverage across Club and Festival recipe tiers. */

@@ -836,11 +836,8 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
 
     private fun playbackFirst() {
         if (elapsedNow() >= yieldUntilElapsed) return
-        val urgent = runCatching { urgentPass1Thread.get() == true }.getOrDefault(false)
         runCatching {
-            Process.setThreadPriority(
-                if (urgent) Process.THREAD_PRIORITY_DEFAULT else Process.THREAD_PRIORITY_BACKGROUND,
-            )
+            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
         }
         while (!stopped && elapsedNow() < yieldUntilElapsed) {
             val left = yieldUntilElapsed - elapsedNow()
@@ -949,13 +946,8 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         val urgentPass1 = !usableComplete
         val startedAtElapsed = SystemClock.elapsedRealtime()
         pool.execute {
-            if (urgentPass1) {
-                urgentPass1Thread.set(true)
-                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT) }
-            } else {
-                urgentPass1Thread.set(false)
-                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
-            }
+            urgentPass1Thread.set(urgentPass1)
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
             try {
                 // A newly requested current pair always supersedes queued lookahead.
                 if (lookahead && (requestSeq.get() != seqAtQueue || running.any { it != trackId })) return@execute
@@ -1399,6 +1391,12 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         vocalPresence.release()
         vocals.release()
         runCatching { stemSeparator.trim() } // AUTOMIX-V2(orch)
+    }
+
+    /** Releases in-memory PCM/stem caches and idle ORT sessions on Android memory pressure. */
+    fun trimMemory() {
+        runCatching { loopCache.clear() }
+        runCatching { stemSeparator.trim() }
     }
 
     private companion object {

@@ -257,6 +257,13 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
         backgroundInit.join()
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_RUNNING_LOW || level >= TRIM_MEMORY_UI_HIDDEN) {
+            runCatching { SingletonImageLoader.get(this).memoryCache?.clear() }
+        }
+    }
+
     private fun installAutomixCrashLoopGuard() {
         // Share the flag store: one snapshot and one asynchronous preference edit.
         // The real Safe flag is read when DjmixServices is created below.
@@ -369,7 +376,7 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
             }
             .memoryCache {
                 MemoryCache.Builder()
-                    .maxSizePercent(context, 0.20)
+                    .maxSizePercent(context, 0.12)
                     .build()
             }
             .diskCache {

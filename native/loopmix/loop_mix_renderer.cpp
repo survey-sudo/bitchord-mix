@@ -2231,8 +2231,23 @@ int Renderer::limiterLatencyFrames() const {
 }
 
 void Renderer::limitTruePeak(int frames) {
+  if (frames <= 0) return;
   constexpr int H = v2::TruePeakFir::kHistory;
   const int D = tpDelayLen_;
+  // Proactive guard: if render() is invoked before prepare() initializes the
+  // lookahead ring or if a host callback exceeds pre-allocated scratch buffers,
+  // fall back cleanly to the allocation-free safety limiter (never % 0 or OOB).
+  if (D <= 0 ||
+      int(tpBufL_.size()) < 2 * H + frames ||
+      int(tpBufR_.size()) < 2 * H + frames ||
+      int(tpDelayL_.size()) < D ||
+      int(tpDelayR_.size()) < D ||
+      int(tpPeakRing_.size()) < D ||
+      int(tpDequeIdx_.size()) < D + 1 ||
+      int(tpDequeVal_.size()) < D + 1) {
+    limit(frames);
+    return;
+  }
   const int dequeCapacity = D + 1;
   const float kCeiling = truePeakCeiling_;
   // Keep a -0.10 dB guard band below the hard ceiling so residual 3 ms attack

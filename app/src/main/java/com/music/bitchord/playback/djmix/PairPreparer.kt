@@ -45,6 +45,7 @@ import com.music.bitchord.playback.smart.PhraseScript
 import com.music.bitchord.playback.smart.SongMap
 import com.music.bitchord.playback.smart.SongMaps
 import com.music.bitchord.playback.smart.StemSet
+import com.music.bitchord.playback.smart.byteSize
 import com.music.bitchord.playback.smart.TrackAnalysis
 import com.music.bitchord.playback.smart.choreo.AutomixV2Choreo
 import com.music.bitchord.playback.smart.choreo.Candidate
@@ -343,6 +344,7 @@ class PairPreparer(
     private val fullStructureWaitMs: Long = 12_000L,
     private val planlessPrepDeadlineMs: Long = MixMachineConfig.DEFAULT.planlessPrepDeadlineMs,
     private val customShadowSessionBuilder: ((PreparedPair, Boolean) -> LoopMixSession?)? = null,
+    private val memorySufficientForShadowUpgrade: () -> Boolean = ::defaultShadowMemorySufficient,
 ) {
     private val _state = MutableStateFlow<PreparedPair?>(null)
     val state: StateFlow<PreparedPair?> = _state.asStateFlow()
@@ -757,7 +759,15 @@ class PairPreparer(
 
     fun markDone(outId: String, inId: String) {
         val updated = updateIfPair(outId, inId) { cur ->
-            cur.copy(state = PrepState.DONE)
+            // vc103: immediately release Java-heap PCM/stem FloatArrays (~100-150 MB) once the
+            // transition finishes so Dalvik heap never accumulates across consecutive mixes.
+            cur.copy(
+                state = PrepState.DONE,
+                outStems = null,
+                inStems = null,
+                outRegion = null,
+                inRegion = null,
+            )
         } ?: return
         if (updated.generation != lastRecordedDoneGen) {
             lastRecordedDoneGen = updated.generation
@@ -1319,6 +1329,7 @@ class PairPreparer(
         rawIn: TrackAnalysis,
     ) {
         val gen = current.generation
+        if (!memorySufficientForShadowUpgrade()) return
         val shadow = AtomicReference(current)
         val shadowJob = Job(scope.coroutineContext[Job])
         val shadowScope = CoroutineScope(scope.coroutineContext + shadowJob)
@@ -1327,7 +1338,17 @@ class PairPreparer(
         val timeoutNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(SHADOW_PREP_TIMEOUT_MS)
         var upgradeDeadlineMs = Long.MAX_VALUE
         fun livePositionMs(): Long = (positionSecProvider().coerceAtLeast(request.positionSec) * 1000.0).roundToLong()
-        fun shouldSkipStems(): Boolean = (thermalStatus() ?: 0) >= PowerManager.THERMAL_STATUS_MODERATE
+        val currentHoldsStems =
+            current.outStems != null || current.inStems != null ||
+                (current.preparedSession != null && !current.preparedSessionNoStem &&
+                    (current.transitionPlanV1?.requiredStems?.isNotEmpty() == true || current.timings.stems > 0))
+        val currentStemBytes =
+            (current.outStems?.byteSize ?: 0L) + (current.inStems?.byteSize ?: 0L)
+        fun shouldSkipStems(): Boolean =
+            (thermalStatus() ?: 0) >= PowerManager.THERMAL_STATUS_MODERATE ||
+                currentHoldsStems ||
+                currentStemBytes >= MAX_CONCURRENT_SHADOW_STEM_BYTES / 2L ||
+                !memorySufficientForShadowUpgrade()
 
         val replacementHost = object : StemWindowHost by stemWindowHost {
             override val scope: CoroutineScope = shadowScope
@@ -1670,6 +1691,8 @@ class PairPreparer(
         private const val DEFAULT_ANALYSIS_WAIT_MS = 35_000L
         private const val DEFAULT_FULL_PREFERRED_WAIT_MS = 0L
         private const val SHADOW_PREP_TIMEOUT_MS = 12_000L
+        private const val MAX_CONCURRENT_SHADOW_STEM_BYTES = 80L * 1024L * 1024L
+        private const val MIN_SHADOW_JAVA_HEAP_HEADROOM_BYTES = 64L * 1024L * 1024L
         private const val RECIPE_HISTORY_CAP = 12
         private val ABRUPT_RECIPE_IDS = setOf("F2", "F7", "F9")
         private val ACTIVE_EXECUTION_STATES = setOf(
@@ -1678,10 +1701,17 @@ class PairPreparer(
             PrepState.RUNNING,
         )
 
+        internal fun defaultShadowMemorySufficient(): Boolean {
+            val runtime = Runtime.getRuntime()
+            val used = (runtime.totalMemory() - runtime.freeMemory()).coerceAtLeast(0L)
+            val headroom = runtime.maxMemory() - used
+            return headroom >= MIN_SHADOW_JAVA_HEAP_HEADROOM_BYTES
+        }
+
         internal fun newPrepExecutor(): ExecutorService = Executors.newSingleThreadExecutor { runnable ->
             Thread({
                 runCatching {
-                    Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND + Process.THREAD_PRIORITY_MORE_FAVORABLE)
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
                 }
                 // The engine must never kill playback. A Throwable escaping a
                 // prep task used to reach the process's uncaught-exception
@@ -1697,7 +1727,7 @@ class PairPreparer(
         internal fun newStemExecutor(): ExecutorService = Executors.newSingleThreadExecutor { runnable ->
             Thread({
                 runCatching {
-                    Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND + Process.THREAD_PRIORITY_MORE_FAVORABLE)
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
                 }
                 // Stems are optional; a stem failure falls back to the plain
                 // crossfade path. It must not take the process with it either.

@@ -918,18 +918,11 @@ class LoopMixSession private constructor(
                     )
                 }
                 if (effectivePlan.buildupRoll) {
+                    // vc103: loop-roll stutter is disabled everywhere; retain only the smooth HPF sweep.
                     val beatSec = effectivePlan.out.beatSec.coerceAtLeast(0.1)
                     val totalBeats = clock.beats.toDouble()
                     val rollBeats = if (totalBeats >= 16.0) 16.0 else 8.0
                     val rollStartSec = (clock.releaseAt - rollBeats * beatSec).coerceAtLeast(0.0)
-                    renderer.setLoopRoll(
-                        LoopMixRenderer.OUT,
-                        enabled = true,
-                        rollStartSec = rollStartSec,
-                        beatSec = beatSec,
-                        releaseSec = clock.releaseAt,
-                        totalRollBeats = rollBeats,
-                    )
                     val hpEnd = effectivePlan.hpSweepEndHz.takeIf { it > 0f } ?: LoopMix.BUILDUP_HP_END_HZ
                     renderer.setEnvelope(
                         LoopMixRenderer.OUT, LoopMixRenderer.KIND_HIGH_PASS_HZ,

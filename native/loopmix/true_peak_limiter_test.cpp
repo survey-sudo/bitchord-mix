@@ -265,6 +265,53 @@ void checkLatency() {
   check(enabled == kLatency && loudness == kLatency, "true-peak limiter must introduce 144 frames at 48 kHz");
 }
 
+void checkUnpreparedAndCallbackJump() {
+  // 1) Calling render() with truePeak enabled BEFORE prepare() must never SIGFPE (% 0) or OOB.
+  {
+    Renderer unprepared(kSampleRate);
+    unprepared.setTruePeak(true);
+    unprepared.setTruePeakCeilingDb(-1.0f);
+    std::vector<float> out(2 * 512, 1.0f);
+    unprepared.render(0, out.data(), 512);
+    bool allZeroFinite = true;
+    for (float v : out) {
+      allZeroFinite &= std::isfinite(v) && v == 0.0f;
+    }
+    check(allZeroFinite, "unprepared render with truePeakEnabled must produce finite silence without crashing");
+  }
+
+  // 2) Sudden callback size jump 256 -> 4096 after prepare() must stay bounded and crash-free.
+  {
+    Renderer renderer(kSampleRate);
+    const auto hot = [](int n) {
+      const double t = double(n) / double(kSampleRate);
+      const float s = 1.6f * float(std::sin(2.0 * kPi * 997.0 * t));
+      return std::array<float, 2>{s, s};
+    };
+    configureDeck(renderer, 0, hot);
+    configureDeck(renderer, 1, hot);
+    prepare(renderer);
+
+    std::vector<float> smallBuf(2 * 256);
+    std::vector<float> largeBuf(2 * 4096);
+    renderer.render(0, smallBuf.data(), 256);
+    renderer.render(256, largeBuf.data(), 4096);
+    float maxAbs = 0.0f;
+    bool allFinite = true;
+    for (float v : smallBuf) {
+      allFinite &= std::isfinite(v);
+      maxAbs = std::max(maxAbs, std::fabs(v));
+    }
+    for (float v : largeBuf) {
+      allFinite &= std::isfinite(v);
+      maxAbs = std::max(maxAbs, std::fabs(v));
+    }
+    std::cout << "callback_jump_max_abs=" << maxAbs << '\n';
+    check(allFinite && maxAbs <= kCeiling + 1e-6f,
+          "callback size jump 256->4096 must stay finite and within ceiling");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -273,5 +320,6 @@ int main() {
   checkGainStep();
   checkMonotonicClamp();
   checkLatency();
+  checkUnpreparedAndCallbackJump();
   return failures == 0 ? 0 : 1;
 }

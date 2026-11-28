@@ -741,7 +741,12 @@ internal class WholeTrackPipeline(
         // No queue: a timed-out native run cannot accumulate more PCM or delay the next baseline.
         val boundaryStemExecutor = ThreadPoolExecutor(
             1, 1, 0L, TimeUnit.MILLISECONDS, SynchronousQueue(),
-            { runnable -> Thread(runnable, "djmix-boundary-stems").apply { isDaemon = true; priority = Thread.MIN_PRIORITY } },
+            { runnable ->
+                Thread({
+                    runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND) }
+                    runnable.run()
+                }, "djmix-boundary-stems").apply { isDaemon = true; priority = Thread.MIN_PRIORITY }
+            },
         )
         const val TAG = "BitChordTrackAnalyzer"
         const val NEUTRAL_VOCAL = 0.2

@@ -30,18 +30,19 @@ class NpuSessionNnapiTest {
     }
 
     @Test
-    fun verifiedCpuModelsResolveToFourThreadCpuOnAndroid() {
+    fun verifiedCpuModelsResolveToTwoThreadCpuOnAndroid() {
         for (model in listOf("nirovi_int8.ort", "syvenu.ort")) {
             assertFalse(NpuSession.isNnapiEligible("/models/$model", androidRuntime = true), model)
-            // A caller asking for 2 threads must still get the Gate A verified 4-thread plan.
+            // vc103: background analysis models stay capped to 2 intra-op CPU threads to avoid
+            // starving real-time audio callbacks on big cores.
             val plan = NpuSession.resolveExecutionPlan(
                 modelPath = "/models/$model",
-                requestedThreads = 2,
+                requestedThreads = 4,
                 androidRuntime = true,
             )
             assertFalse(plan.useNnapi, model)
-            assertEquals(4, plan.threads, model)
-            assertEquals("CPU (ORT 4T; verified)", plan.description, model)
+            assertEquals(2, plan.threads, model)
+            assertEquals("CPU (ORT 2T; verified)", plan.description, model)
         }
     }
 

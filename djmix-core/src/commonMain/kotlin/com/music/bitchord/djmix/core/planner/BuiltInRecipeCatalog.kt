@@ -507,11 +507,11 @@ object BuiltInRecipeCatalog {
     val F8 = RecipeCatalogEntry(
         id = "F8",
         displayName = "Double drop",
-        description = "Aligned drops collide on bar 1 with riser, gate, and echo",
+        description = "Aligned drops collide on bar 1 with clean riser, impact, and echo",
         level = DjLevel.FESTIVAL,
         family = RecipeFamily.DROP,
         abruptness = AbruptnessClass.PUNCHY,
-        fxTags = setOf(RecipeFxType.RISER, RecipeFxType.GATE, RecipeFxType.ECHO, RecipeFxType.IMPACT),
+        fxTags = setOf(RecipeFxType.RISER, RecipeFxType.ECHO, RecipeFxType.IMPACT),
         requiredStems = setOf(
             outStem(StemKind.BASS), inStem(StemKind.DRUMS), inStem(StemKind.BASS),
             outStem(StemKind.VOCALS), outStem(StemKind.OTHER),

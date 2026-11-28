@@ -69,10 +69,10 @@ object NpuSession {
         }
         val fileName = File(modelPath).name
         val threads = requestedThreads.coerceIn(1, 4)
-        // Gate A verified these two models at 4 intra-op threads on CPU; never let a lower
-        // caller-supplied thread count silently change a measured-fast, verified plan.
+        // vc103: cap verified background analysis models to 2 intra-op threads on CPU (~50 ms,
+        // still >600x real-time) so background ML never starves big cores during audio callbacks.
         if (VERIFIED_CPU_MODELS.any { it.equals(fileName, ignoreCase = true) }) {
-            return ExecutionPlan(false, 4, "CPU (ORT 4T; verified)")
+            return ExecutionPlan(false, 2, "CPU (ORT 2T; verified)")
         }
         if (NpuRuntime.isCpuOnlyModel(fileName)) {
             return ExecutionPlan(false, threads, "CPU (recurrent/LSTM model)")

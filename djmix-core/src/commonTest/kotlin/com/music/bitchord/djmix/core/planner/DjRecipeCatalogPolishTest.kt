@@ -357,8 +357,10 @@ class DjRecipeCatalogPolishTest {
     @Test
     fun repeatableHookPhraseUnlocksLoopExtend() {
         val base = dropSectionTrack("out", 120.0)
+        // vc103: C5 (Loop extend) unlocks on vocal-free repeatable hooks (vocal <= 0.20)
+        // and forbids looping sung bars (vocal > 0.20).
         val out = base.copy(
-            vocalPresence50fps = base.vocalPresence50fps.map { 0.44f },
+            vocalPresence50fps = base.vocalPresence50fps.map { 0.15f },
             structure = SongStructureV3(sections = listOf(
                 StructureSectionV3(0L, 32_000L, type = SectionType.VERSE, energy = 0.55f),
                 StructureSectionV3(32_000L, 48_000L, type = SectionType.HOOK, energy = 0.78f),
@@ -382,13 +384,14 @@ class DjRecipeCatalogPolishTest {
         )
         assertFalse(TrackSignalOps.isRepeatableHookPhrase(unmeasured, plan.frozenExitMs, barMs))
 
-        val loudOut = out.copy(vocalPresence50fps = out.vocalPresence50fps.map { 0.75f })
-        val loudRequest = request.copy(outTrack = loudOut)
-        val loop = CandidateGenerator.generateForRecipe(loudRequest, recipe, barMs, barMs, 0.0).first {
-            it.exitMs == 144_000L && it.geometry == TransitionGeometry.LOOP
-        }
-        val refusal = assertIs<PlacementVerdict.Rejected>(PlacementEvaluator.evaluate(loudRequest, loop, recipe, 0.0, 1.0))
-        assertEquals(RefusalReason.EXIT_MID_VOCAL, refusal.reason)
+        val sungOut = out.copy(vocalPresence50fps = out.vocalPresence50fps.map { 0.35f })
+        val sungRequest = request.copy(outTrack = sungOut)
+        assertTrue(
+            CandidateGenerator.generateForRecipe(sungRequest, recipe, barMs, barMs, 0.0)
+                .none { it.geometry == TransitionGeometry.LOOP },
+            "C5 must not generate LOOP candidates on sung bars (vocal > 0.20)",
+        )
+        assertIs<MixOutcome.Refused>(PairPlanner.plan(sungRequest, listOf(recipe)))
     }
 
     @Test

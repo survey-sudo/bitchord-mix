@@ -2347,7 +2347,27 @@ class PlaybackService : MediaLibraryService() {
             plannerWeightsProvider = { genreClass ->
                 processDjmixServices?.plannerWeights(genreClass.trim().takeIf { it.isNotEmpty() }).orEmpty()
             },
+            memorySufficientForShadowUpgrade = {
+                val am = getSystemService(android.content.Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+                val sysOk = if (am != null) {
+                    val info = android.app.ActivityManager.MemoryInfo()
+                    am.getMemoryInfo(info)
+                    !info.lowMemory && info.availMem > 512L * 1024L * 1024L
+                } else {
+                    true
+                }
+                sysOk && com.music.bitchord.playback.djmix.PairPreparer.defaultShadowMemorySufficient()
+            },
         )
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+            level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
+        ) {
+            runCatching { trackAnalyzer.trimMemory() }
+        }
     }
 
     private fun createCrossfadeController() = CrossfadeController(

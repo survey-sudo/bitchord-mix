@@ -96,8 +96,8 @@ object AutomixV2Stems {
     /** Regions longer than this are refused (null), bounding native memory (~4 MB per second). */
     @Volatile var maxRegionSeconds: Double = 48.0
 
-    /** Memory LRU budget for separated regions. */
-    @Volatile var memoryCacheBytes: Long = 64L * 1024 * 1024
+    /** Memory LRU budget for separated regions (bounded to prevent ART heap OOM alongside PreparedPair). */
+    @Volatile var memoryCacheBytes: Long = 32L * 1024 * 1024
 
     /** Disk cache budget (16-bit VOCALS/DRUMS/BASS; OTHER rebuilt from the dry on load). */
     @Volatile var diskCacheBytes: Long = 160L * 1024 * 1024

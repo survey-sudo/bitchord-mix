@@ -2,7 +2,7 @@
   "schema": 2,
   "id": "F8",
   "name": "Double drop",
-  "description": "Aligned drops collide on bar 1 with riser, gate, and echo",
+  "description": "Aligned drops collide on bar 1 with clean riser, impact, and echo",
   "level": "FESTIVAL",
   "family": "DROP",
   "abruptness": "PUNCHY",
@@ -131,7 +131,7 @@
         "noiseSweepEndHz": 8000.0,
         "noiseLevelPeak": 0.32,
         "uplifterOctaves": 1.0,
-        "includeSnareRoll": 1.0,
+        "includeSnareRoll": 0.0,
         "reverseReverbTailBeats": 1.0
       },
       "wetCurve": [
@@ -153,41 +153,6 @@
         {
           "time": {
             "anchor": "SWAP"
-          },
-          "value": 0.0
-        }
-      ]
-    },
-    {
-      "type": "configure_fx",
-      "deck": "OUT",
-      "fx": "GATE",
-      "requiredCap": "GATE",
-      "params": {
-        "divisionStepsPerBeat": 4.0,
-        "swing": 0.05,
-        "depthPeak": 0.48,
-        "rampBars": 2.0
-      },
-      "wetCurve": [
-        {
-          "time": {
-            "anchor": "OVERLAP_FRAC",
-            "param": 0.6
-          },
-          "value": 0.0
-        },
-        {
-          "time": {
-            "anchor": "RELEASE",
-            "offsetBeats": -0.5,
-            "minAt": "SWAP"
-          },
-          "value": 0.48
-        },
-        {
-          "time": {
-            "anchor": "RELEASE"
           },
           "value": 0.0
         }
@@ -383,7 +348,7 @@
         "noiseSweepEndHz": 8000.0,
         "noiseLevelPeak": 0.32,
         "uplifterOctaves": 1.0,
-        "includeSnareRoll": 1.0,
+        "includeSnareRoll": 0.0,
         "reverseReverbTailBeats": 1.0
       },
       "wetCurve": [
@@ -405,41 +370,6 @@
         {
           "time": {
             "anchor": "SWAP"
-          },
-          "value": 0.0
-        }
-      ]
-    },
-    {
-      "type": "configure_fx",
-      "deck": "OUT",
-      "fx": "GATE",
-      "requiredCap": "GATE",
-      "params": {
-        "divisionStepsPerBeat": 4.0,
-        "swing": 0.05,
-        "depthPeak": 0.48,
-        "rampBars": 2.0
-      },
-      "wetCurve": [
-        {
-          "time": {
-            "anchor": "OVERLAP_FRAC",
-            "param": 0.6
-          },
-          "value": 0.0
-        },
-        {
-          "time": {
-            "anchor": "RELEASE",
-            "offsetBeats": -0.5,
-            "minAt": "SWAP"
-          },
-          "value": 0.48
-        },
-        {
-          "time": {
-            "anchor": "RELEASE"
           },
           "value": 0.0
         }

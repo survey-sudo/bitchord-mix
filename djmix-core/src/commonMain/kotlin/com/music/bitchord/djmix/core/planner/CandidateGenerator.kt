@@ -699,6 +699,10 @@ internal object CandidateGenerator {
 
     private fun isLoopEligible(track: TrackAnalysisV3, exitMs: Long, recipe: RecipeCatalogEntry): Boolean {
         if (track.gridConfidence < TrackSignalOps.LOW_GRID_CONFIDENCE_THRESHOLD) return false
+        val barMs = TrackSignalOps.barDurationMs(track)
+        val vocal = TrackSignalOps.maxVocalInWindow(track, exitMs, exitMs + maxOf(2_000L, barMs * 2L))
+        // vc103: C5 (Loop extend) must never loop a sung bar (vocal > 0.20 sounds like a broken record).
+        if (recipe.id == "C5" && (vocal ?: 0f) > 0.20f) return false
         // Roll-drop recipes (F1/C7/F10) only need a healthy grid: the roll
         // itself supplies the loop, so no sustained loopable/outro section is
         // required. Sustained requiresOutLoop holds keep the strict check.
@@ -707,9 +711,8 @@ internal object CandidateGenerator {
         }
         val sec = TrackSignalOps.sectionAt(track, exitMs)
         if (sec?.loopable == true) return true
-        val vocal = TrackSignalOps.maxVocalInWindow(track, exitMs, exitMs + 2_000L)
-        if ((!recipe.avoidVocalExit || (vocal ?: 0f) <= TrackSignalOps.VOCAL_MID_LINE_THRESHOLD || recipe.id in setOf("C5", "C8")) &&
-            TrackSignalOps.isRepeatableHookPhrase(track, exitMs, TrackSignalOps.barDurationMs(track))
+        if ((!recipe.avoidVocalExit || (vocal ?: 0f) <= TrackSignalOps.VOCAL_MID_LINE_THRESHOLD || recipe.id == "C8") &&
+            TrackSignalOps.isRepeatableHookPhrase(track, exitMs, barMs)
         ) return true
         return (vocal == null || vocal <= TrackSignalOps.VOCAL_SILENT_THRESHOLD) &&
             (recipe.requiresOutLoop || sec?.type == SectionType.OUTRO || sec?.type == SectionType.INSTRUMENTAL)
