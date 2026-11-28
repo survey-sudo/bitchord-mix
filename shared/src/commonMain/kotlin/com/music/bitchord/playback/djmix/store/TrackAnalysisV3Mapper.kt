@@ -20,6 +20,8 @@ import com.music.bitchord.playback.smart.TrackAnalysis
 import com.music.bitchord.playback.smart.TrackAnalysisProvenance
 import com.music.bitchord.playback.smart.structure.StructureResult
 import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
 /**
@@ -99,8 +101,28 @@ object TrackAnalysisV3Mapper {
             else -> 0f
         }.coerceIn(0f, 1f)
 
+        val beatsPerBar = analysis.beatsPerBar.takeIf { it in 2..12 }
+            ?: map?.beatsPerBar?.takeIf { it in 2..12 }
+            ?: 4
         val downbeatsMs = toMsList(firstNonEmptySec(analysis.downbeats, map?.downbeats?.toList(), analysis.headBeats?.downbeats, analysis.tailBeats?.downbeats))
-        val beatsMs = beatsMsOf(analysis, downbeatsMs, bpm)
+        val beatsMs = beatsMsOf(analysis, downbeatsMs, bpm, beatsPerBar)
+
+        val vocalPresence = if (analysis.vocalPresence50fps.isNotEmpty()) {
+            analysis.vocalPresence50fps.map { if (it.isFinite()) it.coerceIn(0f, 1f) else 0f }
+        } else {
+            vocalPresenceFromWindows(analysis.vocalWindows, durationMs)
+        }
+        val vocalCoverageMs = when {
+            vocalPresence.isEmpty() -> emptyList()
+            analysis.vocalWindows.any { it.frameRate >= 49.0 && it.values.isNotEmpty() } ->
+                mergeCoverageRanges(analysis.vocalWindows.filter { it.frameRate >= 49.0 }, durationMs)
+            analysis.vocalWindows.isNotEmpty() && analysis.vocalPresence50fps.isNotEmpty() ->
+                mergeCoverageRanges(analysis.vocalWindows, durationMs)
+            else -> {
+                val coveredEndMs = (vocalPresence.size.toLong() * 20L).coerceIn(0L, durationMs)
+                if (coveredEndMs > 0L) listOf(TimeRangeMs(0L, coveredEndMs)) else emptyList()
+            }
+        }
 
         return TrackAnalysisV3(
             schema = provenance.declaredSchemaVersion?.takeIf { it == 3 } ?: 3,
@@ -117,12 +139,14 @@ object TrackAnalysisV3Mapper {
             integratedLufs = integratedLufsOf(map),
             shortTermLufsCurve = emptyList(),
             energyCurve = analysis.energyCurve.map { it.energy.toFloat() },
-            vocalPresence50fps = analysis.vocalPresence50fps,
-            structure = structureOf(analysis, map, downbeatsMs, bpm),
+            vocalPresence50fps = vocalPresence,
+            structure = structureOf(analysis, map, downbeatsMs, bpm, beatsPerBar),
             silentIntroEndMs = analysis.audibleStartTime?.let { (it * 1000.0).roundToLong().coerceAtLeast(0L) } ?: 0L,
             audibleEndMs = ((analysis.contentEndTime.takeIf { it > 0.0 } ?: durationSec) * 1000.0).roundToLong()
                 .coerceIn(0L, durationMs),
             modelVersions = provenance.toModelVersions(),
+            vocalCoverageMs = vocalCoverageMs,
+            beatsPerBar = beatsPerBar,
         )
     }
 
@@ -170,6 +194,23 @@ object TrackAnalysisV3Mapper {
             ?: 0.0
         val (headBeats, tailBeats) = beatSidesOf(v3)
 
+        val vocalWindows = when {
+            v3.vocalPresence50fps.isEmpty() -> emptyList()
+            v3.vocalCoverageMs.isNotEmpty() -> v3.vocalCoverageMs.mapNotNull { range ->
+                val startFrame = (range.startMs / 20L).toInt().coerceIn(0, v3.vocalPresence50fps.size)
+                val endFrame = ((range.endMs + 19L) / 20L).toInt().coerceIn(startFrame, v3.vocalPresence50fps.size)
+                if (endFrame > startFrame) {
+                    CurveWindow(
+                        startTime = startFrame / 50.0,
+                        frameRate = 50.0,
+                        values = v3.vocalPresence50fps.subList(startFrame, endFrame).toFloatArray(),
+                    )
+                } else null
+            }
+            else -> listOf(CurveWindow(startTime = 0.0, frameRate = 50.0, values = v3.vocalPresence50fps.toFloatArray()))
+        }
+        val bpb = v3.beatsPerBar.coerceIn(2, 12)
+
         return TrackAnalysis(
             status = if (usable) TrackAnalysis.STATUS_READY else "",
             trackId = v3.trackId,
@@ -197,11 +238,7 @@ object TrackAnalysisV3Mapper {
             vocalProbability = vocalProbability,
             headBeats = headBeats,
             tailBeats = tailBeats,
-            vocalWindows = if (v3.vocalPresence50fps.isNotEmpty()) {
-                listOf(CurveWindow(startTime = 0.0, frameRate = 50.0, values = v3.vocalPresence50fps.toFloatArray()))
-            } else {
-                emptyList()
-            },
+            vocalWindows = vocalWindows,
             levelWindows = emptyList(),
             quality = when (v3.analysisLevel) {
                 AnalysisLevel.FULL -> TrackAnalysis.QUALITY_FULL
@@ -219,6 +256,7 @@ object TrackAnalysisV3Mapper {
                 modelVersions = v3.modelVersions,
                 schemaVersion = v3.schema,
             ),
+            beatsPerBar = bpb,
         )
     }
 
@@ -229,7 +267,8 @@ object TrackAnalysisV3Mapper {
     fun toPhraseMap(v3: TrackAnalysisV3): SongMap? {
         if (v3.durationMs <= 0L && v3.structure.sections.isEmpty()) return null
         val durationSec = v3.durationMs / 1000.0
-        val barSec = if (v3.bpm > 1.0) 4.0 * 60.0 / v3.bpm else 0.0
+        val bpb = v3.beatsPerBar.coerceIn(2, 12)
+        val barSec = if (v3.bpm > 1.0) bpb * 60.0 / v3.bpm else 0.0
         val barCount = if (barSec > 0.0) {
             (durationSec / barSec).toInt().coerceIn(0, 512)
         } else {
@@ -261,7 +300,7 @@ object TrackAnalysisV3Mapper {
             trackKey = v3.trackId,
             durationSec = durationSec,
             bpm = v3.bpm,
-            beatsPerBar = 4,
+            beatsPerBar = bpb,
             downbeats = v3.downbeatsMs.map { it / 1000.0 }.toDoubleArray(),
             gridConfidence = v3.gridConfidence,
             tempoStable = v3.gridConfidence >= 0.45f,
@@ -329,13 +368,58 @@ object TrackAnalysisV3Mapper {
     private fun toMsList(seconds: List<Double>): List<Long> =
         seconds.map { (it * 1000.0).roundToLong().coerceAtLeast(0L) }.distinct().sorted()
 
+    private fun mergeCoverageRanges(windows: List<CurveWindow>, durationMs: Long): List<TimeRangeMs> {
+        if (windows.isEmpty() || durationMs <= 0L) return emptyList()
+        val raw = windows.mapNotNull { window ->
+            if (window.values.isEmpty() || !window.startTime.isFinite() || !window.frameRate.isFinite() || window.frameRate <= 0.0) {
+                return@mapNotNull null
+            }
+            val startMs = (window.startTime * 1000.0).roundToLong().coerceIn(0L, durationMs)
+            val endMs = (window.endTime * 1000.0).roundToLong().coerceIn(startMs, durationMs)
+            if (endMs > startMs) TimeRangeMs(startMs, endMs) else null
+        }.sortedBy { it.startMs }
+        if (raw.isEmpty()) return emptyList()
+        val merged = ArrayList<TimeRangeMs>(raw.size)
+        var current = raw[0]
+        for (i in 1 until raw.size) {
+            val next = raw[i]
+            if (next.startMs <= current.endMs + 25L) {
+                current = TimeRangeMs(current.startMs, maxOf(current.endMs, next.endMs))
+            } else {
+                merged += current
+                current = next
+            }
+        }
+        merged += current
+        return merged
+    }
+
+    private fun vocalPresenceFromWindows(windows: List<CurveWindow>, durationMs: Long): List<Float> {
+        val fiftyFps = windows.filter { it.frameRate >= 49.0 && it.values.isNotEmpty() && it.startTime.isFinite() }
+        if (fiftyFps.isEmpty()) return emptyList()
+        val maxEndSec = maxOf(durationMs / 1000.0, fiftyFps.maxOf { it.endTime })
+        val count = ceil(maxEndSec * 50.0).toInt().coerceAtLeast(0)
+        if (count == 0) return emptyList()
+        val curve = FloatArray(count)
+        for (window in fiftyFps) {
+            for (bin in window.values.indices) {
+                val frame = ((window.startTime + bin.toDouble() / window.frameRate) * 50.0).roundToInt()
+                if (frame in curve.indices) {
+                    val v = window.values[bin]
+                    if (v.isFinite()) curve[frame] = v.coerceIn(0f, 1f)
+                }
+            }
+        }
+        return curve.toList()
+    }
+
     /**
      * Prefer measured whole-file beats. Legacy analysis keeps real beats only
-     * on the head/tail sides; the flat list is their union. With no sides, expand each downbeat into its four
-     * beats at the measured tempo so [TrackAnalysisV3.isUsable] can hold;
+     * on the head/tail sides; the flat list is their union. With no sides, expand each downbeat into its
+     * bar beats at the measured tempo so [TrackAnalysisV3.isUsable] can hold;
      * with no tempo either, fall back to the downbeats themselves.
      */
-    private fun beatsMsOf(analysis: TrackAnalysis, downbeatsMs: List<Long>, bpm: Double): List<Long> {
+    private fun beatsMsOf(analysis: TrackAnalysis, downbeatsMs: List<Long>, bpm: Double, beatsPerBar: Int): List<Long> {
         val wholeBeats = analysis.wholeTrackBeats.filter { it.isFinite() && it >= 0.0 }
         if (wholeBeats.isNotEmpty()) return toMsList(wholeBeats)
         val sideBeats = (analysis.headBeats?.beats.orEmpty() + analysis.tailBeats?.beats.orEmpty())
@@ -347,7 +431,7 @@ object TrackAnalysisV3Mapper {
         val out = ArrayList<Long>()
         for ((index, downbeat) in downbeatsMs.withIndex()) {
             val next = downbeatsMs.getOrNull(index + 1)
-            for (step in 0..3) {
+            for (step in 0 until beatsPerBar.coerceIn(2, 12)) {
                 val at = downbeat + step * beatMs
                 if (next == null || at < next) out += at
             }
@@ -366,13 +450,14 @@ object TrackAnalysisV3Mapper {
         map: SongMap?,
         downbeatsMs: List<Long>,
         bpm: Double,
+        beatsPerBar: Int,
     ): SongStructureV3 {
         val v2: StructureResult? = map?.structure
         val sections = sectionsOf(map, v2)
-        val phrases = phrasesOf(analysis, map, v2, downbeatsMs, bpm)
+        val phrases = phrasesOf(analysis, map, v2, downbeatsMs, bpm, beatsPerBar)
         val builds = rangesOf(map?.builds, v2?.builds?.map { barSpanToRange(it, v2) })
         val breakdowns = rangesOf(map?.breakdowns, v2?.breakdowns?.map { barSpanToRange(it, v2) })
-        val drops = dropsOf(map, v2, downbeatsMs, sections, bpm)
+        val drops = dropsOf(map, v2, downbeatsMs, sections, bpm, beatsPerBar)
         val chorusFamilies = chorusFamiliesOf(map, v2)
         return SongStructureV3(
             sections = sections,
@@ -448,6 +533,7 @@ object TrackAnalysisV3Mapper {
         v2: StructureResult?,
         downbeatsMs: List<Long>,
         bpm: Double,
+        beatsPerBar: Int,
     ): List<PhraseBoundaryV3> {
         val out = ArrayList<PhraseBoundaryV3>()
         if (v2 != null && v2.boundaries.isNotEmpty()) {
@@ -474,7 +560,7 @@ object TrackAnalysisV3Mapper {
             }
         }
         if (analysis.phraseBoundaries.isNotEmpty()) {
-            val barMs = if (bpm > 1.0) (240_000.0 / bpm).roundToLong() else 0L
+            val barMs = if (bpm > 1.0) (60_000.0 * beatsPerBar.coerceIn(2, 12) / bpm).roundToLong() else 0L
             for (sec in analysis.phraseBoundaries) {
                 if (!sec.isFinite() || sec < 0.0) continue
                 val timeMs = (sec * 1000.0).roundToLong()
@@ -505,6 +591,7 @@ object TrackAnalysisV3Mapper {
         downbeatsMs: List<Long>,
         sections: List<StructureSectionV3>,
         bpm: Double,
+        beatsPerBar: Int,
     ): List<DropEventV3> {
         val out = ArrayList<DropEventV3>()
         for (sec in map?.drops.orEmpty()) {
@@ -519,7 +606,7 @@ object TrackAnalysisV3Mapper {
                 out += DropEventV3(timeMs = timeMs, barIndex = drop.bar, strength = drop.strength)
             }
         }
-        val barMs = if (bpm > 1.0) (240_000.0 / bpm).roundToLong().coerceAtLeast(500L) else 2_000L
+        val barMs = if (bpm > 1.0) (60_000.0 * beatsPerBar.coerceIn(2, 12) / bpm).roundToLong().coerceAtLeast(500L) else 2_000L
         for (section in sections) {
             if (section.type != SectionType.DROP) continue
             if (out.none { abs(it.timeMs - section.startMs) <= barMs }) {

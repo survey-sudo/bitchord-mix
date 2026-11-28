@@ -57,6 +57,119 @@ double ToDb(double value) {
   return value > 1e-9 ? 20.0 * std::log10(value) : -70.0;
 }
 
+struct Biquad {
+  double b0 = 1.0;
+  double b1 = 0.0;
+  double b2 = 0.0;
+  double a1 = 0.0;
+  double a2 = 0.0;
+  double z1 = 0.0;
+  double z2 = 0.0;
+
+  double Process(double input) {
+    const double output = b0 * input + z1;
+    z1 = b1 * input - a1 * output + z2;
+    z2 = b2 * input - a2 * output;
+    return output;
+  }
+};
+
+Biquad MakeKWeightingPreFilter(double sample_rate) {
+  constexpr double f0 = 1681.974450955533;
+  constexpr double gain_db = 3.999843853973347;
+  constexpr double q = 0.7071752369554196;
+  const double vh = std::pow(10.0, gain_db / 20.0);
+  const double vb = std::pow(vh, 0.4996667741545416);
+  const double k = std::tan(kPi * f0 / sample_rate);
+  const double a0 = 1.0 + k / q + k * k;
+  Biquad filter;
+  filter.b0 = (vh + vb * k / q + k * k) / a0;
+  filter.b1 = 2.0 * (k * k - vh) / a0;
+  filter.b2 = (vh - vb * k / q + k * k) / a0;
+  filter.a1 = 2.0 * (k * k - 1.0) / a0;
+  filter.a2 = (1.0 - k / q + k * k) / a0;
+  return filter;
+}
+
+Biquad MakeKWeightingRlbFilter(double sample_rate) {
+  constexpr double f0 = 38.13547087602444;
+  constexpr double q = 0.5003270373238773;
+  const double k = std::tan(kPi * f0 / sample_rate);
+  const double a0 = 1.0 + k / q + k * k;
+  Biquad filter;
+  filter.b0 = 1.0 / a0;
+  filter.b1 = -2.0 / a0;
+  filter.b2 = 1.0 / a0;
+  filter.a1 = 2.0 * (k * k - 1.0) / a0;
+  filter.a2 = (1.0 - k / q + k * k) / a0;
+  return filter;
+}
+
+double IntegratedLufs(const std::vector<float>& samples, double sample_rate) {
+  if (samples.empty() || !std::isfinite(sample_rate) || sample_rate <= 0.0) return -70.0;
+
+  Biquad pre_filter = MakeKWeightingPreFilter(sample_rate);
+  Biquad rlb_filter = MakeKWeightingRlbFilter(sample_rate);
+  std::vector<double> weighted(samples.size());
+  for (size_t index = 0; index < samples.size(); ++index) {
+    const double input = std::isfinite(samples[index])
+      ? static_cast<double>(samples[index])
+      : 0.0;
+    weighted[index] = rlb_filter.Process(pre_filter.Process(input));
+  }
+
+  const size_t block_size = std::max<size_t>(
+    1,
+    static_cast<size_t>(std::llround(0.400 * sample_rate)));
+  const size_t hop = std::max<size_t>(
+    1,
+    static_cast<size_t>(std::llround(0.100 * sample_rate)));
+  std::vector<double> mean_squares;
+  const auto add_block = [&weighted, &mean_squares](size_t start, size_t end) {
+    double square_sum = 0.0;
+    for (size_t index = start; index < end; ++index) {
+      square_sum += weighted[index] * weighted[index];
+    }
+    const double mean_square = square_sum / std::max<size_t>(1, end - start);
+    if (mean_square > 0.0 && std::isfinite(mean_square)) {
+      mean_squares.push_back(mean_square);
+    }
+  };
+  if (samples.size() < block_size) {
+    add_block(0, samples.size());
+  } else {
+    for (size_t start = 0; start + block_size <= samples.size(); start += hop) {
+      add_block(start, start + block_size);
+    }
+  }
+
+  std::vector<double> absolute_gated;
+  for (const double mean_square : mean_squares) {
+    const double loudness = -0.691 + 10.0 * std::log10(mean_square);
+    if (loudness > -70.0) absolute_gated.push_back(mean_square);
+  }
+  if (absolute_gated.empty()) return -70.0;
+
+  const double mean_absolute = std::accumulate(
+    absolute_gated.begin(), absolute_gated.end(), 0.0) / absolute_gated.size();
+  const double relative_threshold =
+    -0.691 + 10.0 * std::log10(mean_absolute) - 10.0;
+  double gated_sum = 0.0;
+  size_t gated_count = 0;
+  for (const double mean_square : absolute_gated) {
+    const double loudness = -0.691 + 10.0 * std::log10(mean_square);
+    if (loudness > relative_threshold) {
+      gated_sum += mean_square;
+      ++gated_count;
+    }
+  }
+  if (gated_count == 0) return -70.0;
+
+  const double integrated_lufs =
+    -0.691 + 10.0 * std::log10(gated_sum / gated_count);
+  return Clamp(integrated_lufs, -70.0, 0.0);
+}
+
 double Percentile(std::vector<double> values, double ratio) {
   if (values.empty()) return 0;
   const size_t index = static_cast<size_t>(Clamp(ratio, 0, 1) * (values.size() - 1));
@@ -722,19 +835,13 @@ AnalysisResult AnalyzeAudio(
   result.beats = tempo.beats;
   result.downbeats = tempo.downbeats;
 
-  // This level estimate is RMS dBFS minus the conventional 0.691 offset. It is
-  // intentionally not advertised as a gated, K-weighted loudness measurement;
-  // the envelope percentile spread supplies the companion dynamics estimate.
-  double square_sum = 0;
   double peak = 0;
   const size_t content_start = std::min(samples.size(), static_cast<size_t>(envelope.audible_start * sample_rate));
   const size_t content_end = std::min(samples.size(), static_cast<size_t>(envelope.content_end * sample_rate));
   for (size_t index = content_start; index < content_end; ++index) {
-    square_sum += samples[index] * samples[index];
     peak = std::max(peak, std::abs(static_cast<double>(samples[index])));
   }
-  const double rms = std::sqrt(square_sum / std::max<size_t>(1, content_end - content_start));
-  result.loudness_lufs = std::max(-70.0, ToDb(rms) - 0.691);
+  result.loudness_lufs = IntegratedLufs(samples, sample_rate);
   result.peak_dbfs = ToDb(peak);
   result.dynamic_range_db = Clamp(
     ToDb(Percentile(envelope.levels, 0.95)) - ToDb(Percentile(envelope.levels, 0.2)),

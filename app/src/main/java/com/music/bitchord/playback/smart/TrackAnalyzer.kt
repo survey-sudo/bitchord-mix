@@ -408,8 +408,8 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                 npuStemBridge.canUseWindowedStems() && !released && !stopped && !overheated &&
                 !PrepThermalGate.shouldPause(PrepThermalGate.currentStatus(context)) && elapsedNow() >= yieldUntilElapsed
         },
-        separateBoundaryStems = { trackId, mono, rate, start, abort ->
-            stemSeparator.forTrack(trackId, abort).separate(mono, mono, rate, start)
+        separateBoundaryStems = { trackId, left, right, rate, start, abort ->
+            stemSeparator.forTrack(trackId, abort).separate(left, right, rate, start)
         },
         elapsedNow = ::elapsedNow,
         copyToRead = { trackId, uri, durationSeconds -> headAnalyzer.copyToRead(trackId, uri, durationSeconds) },
@@ -790,9 +790,10 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             introEndTime = feats?.introEndTime ?: 0.0,
             mixInTime = feats?.mixInTime ?: 0.0,
             mixInCandidates = feats?.mixInCandidates.orEmpty(),
-            headBeats = grid?.let { BeatSide(it.beats, it.downbeats, it.bpm, it.beatConfidence) },
+            headBeats = grid?.let { BeatSide(it.beats, it.downbeats, it.bpm, it.beatConfidence, it.beatsPerBar) },
             levelWindows = listOfNotNull(level),
             provenance = provenance,
+            beatsPerBar = grid?.beatsPerBar ?: 4,
         )
         provisional.add(trackId)
         results[trackId] = intermediate

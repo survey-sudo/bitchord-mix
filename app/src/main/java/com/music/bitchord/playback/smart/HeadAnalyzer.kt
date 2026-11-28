@@ -259,9 +259,10 @@ internal class HeadAnalyzer(
             introEndTime = entry?.introEndTime ?: 0.0,
             mixInTime = entry?.mixInTime ?: 0.0,
             mixInCandidates = entry?.mixInCandidates.orEmpty(),
-            headBeats = grid?.let { BeatSide(it.beats, it.downbeats, it.bpm, it.beatConfidence) },
+            headBeats = grid?.let { BeatSide(it.beats, it.downbeats, it.bpm, it.beatConfidence, it.beatsPerBar) },
             levelWindows = listOfNotNull(head.levelWindow),
             provenance = provenance,
+            beatsPerBar = grid?.beatsPerBar ?: 4,
         )
         timings.log(trackId, "HEAD_TAIL", totalMs = SystemClock.elapsedRealtime() - started)
         return analysis

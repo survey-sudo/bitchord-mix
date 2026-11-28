@@ -73,6 +73,7 @@ class BeatTracker(
         val beatInterval: Double,
         val firstBeat: Double,
         val beatConfidence: Double,
+        val beatsPerBar: Int = 4,
     )
 
     /** A witness owned by one successful track call, never by a previously opened session. */
@@ -224,15 +225,10 @@ class BeatTracker(
         val bpm = tempoFromBeats(beats)
         if (bpm <= 0) return null
 
-        // Every downbeat is a beat. The two heads are predicted independently, so their peaks can
-        // land a frame apart; snapping each downbeat onto the nearest beat keeps the bar grid a
-        // strict subset of the beat grid, which is what the planner assumes when it snaps a
-        // transition to a downbeat.
-        val downbeats = pickPeaks(downbeatLogits)
-            .map { it / fps + offsetSeconds }
-            .map { time -> beats.minByOrNull { abs(it - time) } ?: beats.first() }
-            .distinct()
-            .sorted()
+        // Track bar-phase jointly across the beat sequence with Viterbi/DP (4/4 vs 3/4) so isolated
+        // missed or false downbeat logits cannot break bar spacing, while real phrase resets remain possible.
+        val (downbeatIndices, beatsPerBar) = trackDownbeatsDp(beatFrames, downbeatLogits)
+        val downbeats = downbeatIndices.map { beats[it] }
 
         val grid = Grid(
             beats = beats,
@@ -244,6 +240,7 @@ class BeatTracker(
                 beats,
                 beatFrames.map { frame -> beatLogits.getOrElse(frame.roundToInt()) { 0f }.toDouble() },
             ),
+            beatsPerBar = beatsPerBar,
         )
         if (!grid.bpm.isFinite() || !grid.beatInterval.isFinite() || !grid.firstBeat.isFinite() ||
             !grid.beatConfidence.isFinite() || grid.beats.any { !it.isFinite() } ||
@@ -556,6 +553,78 @@ class BeatTracker(
                 if (abs(denominator) <= 1e-9) return@map frame.toDouble()
                 frame + (0.5 * (left - right) / denominator).coerceIn(-0.5, 0.5)
             }
+        }
+
+        /**
+         * Joint Viterbi / DP bar-phase tracker testing meter `m in {4, 3}` across [beatFrames].
+         * Returns `(downbeatBeatIndices, winningBeatsPerBar)`.
+         */
+        internal fun trackDownbeatsDp(beatFrames: List<Double>, downbeatLogits: FloatArray): Pair<List<Int>, Int> {
+            val n = beatFrames.size
+            if (n == 0 || downbeatLogits.isEmpty()) return emptyList<Int>() to 4
+
+            val logits = DoubleArray(n) { i ->
+                val idx = beatFrames[i].roundToInt().coerceIn(0, downbeatLogits.lastIndex)
+                val v = downbeatLogits[idx].toDouble()
+                if (v.isFinite()) v else 0.0
+            }
+
+            fun emission(beatIdx: Int, phase: Int): Double {
+                val logit = logits[beatIdx]
+                return if (phase == 0) logit else -0.5 * max(0.0, logit)
+            }
+
+            data class MeterResult(val downbeatIndices: List<Int>, val normScore: Double)
+
+            fun solveMeter(m: Int): MeterResult {
+                val dpPrev = DoubleArray(m) { p -> emission(0, p) }
+                val dpCurr = DoubleArray(m)
+                val back = Array(n) { IntArray(m) }
+                for (i in 1 until n) {
+                    for (p in 0 until m) {
+                        val em = emission(i, p)
+                        var bestVal = Double.NEGATIVE_INFINITY
+                        var bestPrev = 0
+                        for (prev in 0 until m) {
+                            val trans = if ((prev + 1) % m == p) 0.0 else -6.0
+                            val candidate = dpPrev[prev] + trans + em
+                            if (candidate > bestVal) {
+                                bestVal = candidate
+                                bestPrev = prev
+                            }
+                        }
+                        dpCurr[p] = bestVal
+                        back[i][p] = bestPrev
+                    }
+                    dpCurr.copyInto(dpPrev)
+                }
+                var bestEnd = 0
+                var bestScore = dpPrev[0]
+                for (p in 1 until m) {
+                    if (dpPrev[p] > bestScore) {
+                        bestScore = dpPrev[p]
+                        bestEnd = p
+                    }
+                }
+                val states = IntArray(n)
+                var cur = bestEnd
+                for (i in n - 1 downTo 0) {
+                    states[i] = cur
+                    if (i > 0) cur = back[i][cur]
+                }
+                val indices = ArrayList<Int>()
+                for (i in 0 until n) {
+                    if (states[i] == 0) indices += i
+                }
+                return MeterResult(indices, bestScore / n.toDouble())
+            }
+
+            val res4 = solveMeter(4)
+            val res3 = solveMeter(3)
+            val s4 = res4.normScore
+            val s3 = res3.normScore
+            val chooseThree = s3 > s4 && if (s4 == 0.0) s3 > 0.15 else s3 > s4 + 0.15 * abs(s4)
+            return if (chooseThree) res3.downbeatIndices to 3 else res4.downbeatIndices to 4
         }
 
         /** Median inter-beat interval as a tempo, or 0 when it is not a plausible one. */

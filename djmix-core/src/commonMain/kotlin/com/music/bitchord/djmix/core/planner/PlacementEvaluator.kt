@@ -347,8 +347,7 @@ internal object PlacementEvaluator {
         val last = ((end - 1L) / frame).toInt()
         var sum = 0.0
         for (i in first..last) {
-            val v = out.vocalPresence50fps[i]
-            if (!v.isFinite() || v !in 0f..1f) return "Missing measured vocal at release ${release}ms"
+            val v = TrackSignalOps.vocalAtMs(out, i * frame) ?: return "Missing measured vocal at release ${release}ms"
             sum += v
         }
         val mean = sum / (last - first + 1)
@@ -364,8 +363,7 @@ internal object PlacementEvaluator {
             if (from < 0L || until > available || until <= from) return null
             var peak = 0f
             for (i in (from / frame).toInt()..((until - 1L) / frame).toInt()) {
-                val value = track.vocalPresence50fps[i]
-                if (!value.isFinite() || value !in 0f..1f) return null
+                val value = TrackSignalOps.vocalAtMs(track, i * frame) ?: return null
                 peak = max(peak, value)
             }
             return peak
@@ -719,15 +717,18 @@ internal object PlacementEvaluator {
         }
 
         // Vocal-overlap seconds (target 0) and bass overlap.
-        val rawVocalOverlapSec = measureVocalOverlapSec(
+        val rawVocalMeasurement = measureVocalOverlapSec(
             outTrack, inTrack, candidate.exitMs, candidate.entryMs, candidate.overlapDurationMs, stretchFactor,
         )
+        val rawVocalOverlapSec = rawVocalMeasurement.overlapSec
         val vocalKnots = if (request.preferNoStemVariant) emptyList() else incomingVocalKnots(candidate, recipe)
         val outKnots = outgoingGainKnots(candidate, recipe, request.preferNoStemVariant)
-        val effectiveVocalOverlapSec = measureVocalOverlapSec(
+        val effectiveVocalMeasurement = measureVocalOverlapSec(
             outTrack, inTrack, candidate.exitMs, candidate.entryMs, candidate.overlapDurationMs,
             stretchFactor, incomingVocalKnots = vocalKnots, outgoingGainKnots = outKnots,
         )
+        val effectiveVocalOverlapSec = effectiveVocalMeasurement.overlapSec
+        val measuredFraction = min(rawVocalMeasurement.measuredFraction, effectiveVocalMeasurement.measuredFraction)
         if (clubOrFestival) {
             val (seamBonus, seamReason) = vocalSeamScore(request, candidate, stretchFactor, effectiveVocalOverlapSec)
             exitScore += seamBonus
@@ -747,14 +748,15 @@ internal object PlacementEvaluator {
         val incomingMeasured = smoothDryBlend && meanVocalInWindow(
             inTrack, candidate.entryMs, candidate.entryMs + (candidate.overlapDurationMs * stretchFactor).toLong(),
         ) != null
-        val vocalPenalty = if (releaseVocal != null && incomingMeasured && candidate.overlapDurationMs > 0L) {
+        val baseVocalPenalty = if (releaseVocal != null && incomingMeasured && candidate.overlapDurationMs > 0L) {
             val strongOverlap = measureVocalOverlapSec(
                 outTrack, inTrack, candidate.exitMs, candidate.entryMs,
                 candidate.overlapDurationMs, stretchFactor, TrackSignalOps.VOCAL_MID_LINE_THRESHOLD, vocalKnots, outKnots,
-            )
+            ).overlapSec
             0.22 * (effectiveVocalOverlapSec / (candidate.overlapDurationMs / 1000.0)).coerceIn(0.0, 1.0) +
                 0.22 * min(strongOverlap, 4.0) + releaseVocal
         } else 0.22 * min(effectiveVocalOverlapSec, 4.0)
+        val vocalPenalty = if (measuredFraction < 0.5) baseVocalPenalty + 0.25 else baseVocalPenalty
 
         val bassFraction = if (candidate.overlapDurationMs > 0L) {
             (bassClashingMs.toDouble() / candidate.overlapDurationMs).coerceIn(0.0, 1.0)
@@ -806,6 +808,7 @@ internal object PlacementEvaluator {
         } else 0.0
 
         val vocalTag = when {
+            measuredFraction < 0.5 -> "vocal unmeasured"
             rawVocalOverlapSec <= 0.25 -> "no vocal overlap"
             effectiveVocalOverlapSec <= 1.0 -> "minimal vocal overlap"
             else -> "vocal overlap ${(rawVocalOverlapSec * 10.0).toInt() / 10.0}s"
@@ -903,7 +906,7 @@ internal object PlacementEvaluator {
             ) return false
             val first = (from / TrackSignalOps.VOCAL_FRAME_MS).toInt()
             val last = ((until - 1) / TrackSignalOps.VOCAL_FRAME_MS).toInt()
-            return (first..last).all { track.vocalPresence50fps[it].let { v -> v.isFinite() && v in 0f..1f } }
+            return (first..last).all { TrackSignalOps.vocalAtMs(track, it * TrackSignalOps.VOCAL_FRAME_MS) != null }
         }
         if (!covered(out, candidate.exitMs, release + outSpread + beatMs) ||
             !covered(inn, candidate.entryMs, maxInEnd)
@@ -1080,6 +1083,11 @@ internal object PlacementEvaluator {
         return anchors.lastOrNull { it <= raw && it >= barMs } ?: raw
     }
 
+    internal data class VocalOverlapMeasurement(
+        val overlapSec: Double,
+        val measuredFraction: Double,
+    )
+
     private fun measureVocalOverlapSec(
         outTrack: TrackAnalysisV3,
         inTrack: TrackAnalysisV3,
@@ -1090,18 +1098,20 @@ internal object PlacementEvaluator {
         threshold: Float = TrackSignalOps.VOCAL_SILENT_THRESHOLD,
         incomingVocalKnots: List<Pair<Double, Double>> = emptyList(),
         outgoingGainKnots: List<Pair<Double, Double>> = emptyList(),
-    ): Double {
-        if (outTrack.vocalPresence50fps.isEmpty() || inTrack.vocalPresence50fps.isEmpty() || overlapMs <= 0L) {
-            return 0.0
+    ): VocalOverlapMeasurement {
+        if (overlapMs <= 0L || outTrack.vocalPresence50fps.isEmpty() || inTrack.vocalPresence50fps.isEmpty()) {
+            return VocalOverlapMeasurement(overlapSec = 0.0, measuredFraction = 0.0)
         }
         var dt = 0L
         var overlapCount = 0
-        var totalSamples = 0
+        var measuredSamples = 0
+        var expectedSamples = 0
         while (dt < overlapMs) {
+            expectedSamples++
             val outV = TrackSignalOps.vocalAtMs(outTrack, exitMs + dt)
             val inV = TrackSignalOps.vocalAtMs(inTrack, entryMs + (dt * inRate).toLong())
             if (outV != null && inV != null) {
-                totalSamples++
+                measuredSamples++
                 val gain = incomingVocalGainAt(incomingVocalKnots, dt.toDouble() / overlapMs)
                 val outGain = incomingVocalGainAt(outgoingGainKnots, dt.toDouble() / overlapMs)
                 if (outV * outGain > threshold && inV * gain > threshold) {
@@ -1110,8 +1120,9 @@ internal object PlacementEvaluator {
             }
             dt += SAMPLE_STEP_MS
         }
-        if (totalSamples == 0) return 0.0
-        return (overlapCount * SAMPLE_STEP_MS) / 1000.0
+        val measuredFraction = if (expectedSamples > 0) measuredSamples.toDouble() / expectedSamples else 0.0
+        val overlapSec = if (measuredSamples == 0) 0.0 else (overlapCount * SAMPLE_STEP_MS) / 1000.0
+        return VocalOverlapMeasurement(overlapSec = overlapSec, measuredFraction = measuredFraction)
     }
 
     private fun meanVocalInWindow(track: TrackAnalysisV3, fromMs: Long, toMs: Long): Double? {

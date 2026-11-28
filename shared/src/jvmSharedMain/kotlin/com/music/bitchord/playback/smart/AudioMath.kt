@@ -25,6 +25,7 @@ class SeamedBeats(
     val beats: List<Double>,
     val downbeats: List<Double>,
     val confidence: Double,
+    val beatsPerBar: Int = 4,
 )
 
 /** A window's 22.05 kHz model audio, flux onsets, level curve, and optional DSP features. */
@@ -75,18 +76,24 @@ object AudioMath {
         if (graded.isEmpty()) return SeamedBeats(emptyList(), emptyList(), 0.0)
         var weighted = 0.0
         var count = 0
+        val barVotes = HashMap<Int, Double>()
         for (region in graded) {
             val grid = region.grid!!
             weighted += grid.beatConfidence * grid.beats.size
             count += grid.beats.size
+            val bpb = grid.beatsPerBar.coerceIn(2, 12)
+            barVotes[bpb] = (barVotes[bpb] ?: 0.0) + grid.beats.size * grid.beatConfidence.coerceAtLeast(0.1)
         }
+        val beatsPerBar = barVotes.entries.maxWithOrNull(
+            compareBy<Map.Entry<Int, Double>> { it.value }.thenBy { if (it.key == 4) 1 else 0 },
+        )?.key ?: 4
         val joined = GridRepair.reconcile(
             graded.map { region ->
                 val grid = region.grid!!
                 GridRepair.Window(grid.beats, grid.downbeats, grid.bpm, grid.beatConfidence)
             },
         )
-        return SeamedBeats(joined.beats, joined.downbeats, if (count > 0) weighted / count else 0.0)
+        return SeamedBeats(joined.beats, joined.downbeats, if (count > 0) weighted / count else 0.0, beatsPerBar)
     }
 
     /** The model's grid over [from]..[to], or null where it found too few beats there. */
@@ -99,6 +106,7 @@ object AudioMath {
             downbeats = all.downbeats.filter { it >= from && it <= to },
             bpm = bpm,
             confidence = all.confidence,
+            beatsPerBar = all.beatsPerBar,
         )
     }
 
@@ -110,6 +118,7 @@ object AudioMath {
         beatInterval = 60 / bpm,
         firstBeat = beats.first(),
         beatConfidence = confidence,
+        beatsPerBar = beatsPerBar,
     )
 
     /**

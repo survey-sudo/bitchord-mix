@@ -103,16 +103,17 @@ class PairPreparerTest {
     }
 
     @Test
-    fun boundaryScnetUsesStereoRmsAbsoluteScaleAndKeepsFallbackWhenUnavailable() {
+    fun boundaryScnetUsesMixtureRelativeSnrAndKeepsFallbackWhenUnavailable() {
         val rate = 8_001
-        val mono = FloatArray(rate) { 0.01f } // -40 dBFS maps to 0.25, without a -3 dB penalty.
-        val stems = StemSet(rate, mono.size, 0.0, mapOf(StemKind.VOCALS to mono), mapOf(StemKind.VOCALS to mono), 4, 1f)
-        val measured = requireNotNull(BoundaryVocalCurve.measure(stems))
+        val vocal = FloatArray(rate) { 0.01f } // -40 dBFS vocal
+        val dry = FloatArray(rate) { 0.05f } // -26 dBFS mix -> -14 dB SNR -> ~0.50
+        val stems = StemSet(rate, vocal.size, 0.0, mapOf(StemKind.VOCALS to vocal), mapOf(StemKind.VOCALS to vocal), 4, 1f)
+        val measured = requireNotNull(BoundaryVocalCurve.measure(stems, dry, dry))
         assertEquals(50, measured.values.size)
-        measured.values.forEach { assertEquals(0.25, it.toDouble(), 1e-6) }
+        measured.values.forEach { assertEquals(0.50, it.toDouble(), 0.02) }
         val silence = FloatArray(rate)
         val silentStems = StemSet(rate, rate, 0.0, mapOf(StemKind.VOCALS to silence), mapOf(StemKind.VOCALS to silence), 4, 1f)
-        assertTrue(requireNotNull(BoundaryVocalCurve.measure(silentStems)).values.all { it == 0f })
+        assertTrue(requireNotNull(BoundaryVocalCurve.measure(silentStems, dry, dry)).values.all { it == 0f })
         val baseline = usableAnalysis("A", duration = 60.0)
         assertSame(baseline, BoundaryVocalCurve.refine(baseline, allowed = false) { _, _ -> error("Absent SCNet must not run") })
         assertSame(baseline, BoundaryVocalCurve.refine(baseline, allowed = true) { _, _ -> error("SCNet unavailable") })

@@ -15,6 +15,7 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.ceil
+import kotlin.math.exp
 import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -58,26 +59,41 @@ internal object BoundaryVocalCurve {
         else -> listOf(0.0 to minOf(24.0, duration), maxOf(0.0, duration - 32.0) to duration)
     }
 
-    fun measure(stems: StemSet): CurveWindow? {
+    fun measure(stems: StemSet, dryL: FloatArray, dryR: FloatArray): CurveWindow? {
         val left = stems.left[StemKind.VOCALS] ?: return null
         val right = stems.right[StemKind.VOCALS] ?: return null
         val rate = stems.sampleRate
-        if (rate < FPS || stems.frames <= 0 || left.size != stems.frames || right.size != stems.frames) return null
+        if (rate < FPS || stems.frames <= 0 ||
+            left.size != stems.frames || right.size != stems.frames ||
+            dryL.size != stems.frames || dryR.size != stems.frames
+        ) return null
         val count = ((stems.frames - 1L) * FPS / rate + 1).toInt()
         fun sourceFrame(bin: Int) = ((bin.toLong() * rate + FPS - 1) / FPS).coerceAtMost(stems.frames.toLong()).toInt()
         val curve = FloatArray(count)
         for (bin in curve.indices) {
             val first = sourceFrame(bin)
             val end = sourceFrame(bin + 1)
-            var power = 0.0
+            val span = end - first
+            if (span <= 0) continue
+            var powerVocal = 0.0
+            var powerMix = 0.0
             for (i in first until end) {
-                val l = left[i].toDouble()
-                val r = right[i].toDouble()
-                if (!l.isFinite() || !r.isFinite()) return null
-                power += l * l + r * r
+                val vl = left[i].toDouble()
+                val vr = right[i].toDouble()
+                val dl = dryL[i].toDouble()
+                val dr = dryR[i].toDouble()
+                if (!vl.isFinite() || !vr.isFinite() || !dl.isFinite() || !dr.isFinite()) return null
+                powerVocal += vl * vl + vr * vr
+                powerMix += dl * dl + dr * dr
             }
-            val rms = sqrt(power / (2.0 * (end - first)))
-            curve[bin] = if (rms == 0.0) 0f else ((20 * log10(rms) + 50) / 40).coerceIn(0.0, 1.0).toFloat()
+            val rmsVocal = sqrt(powerVocal / (2.0 * span))
+            val rmsMix = sqrt(powerMix / (2.0 * span))
+            curve[bin] = if (rmsVocal < 0.005) {
+                0f
+            } else {
+                val snrDb = 20.0 * log10(rmsVocal / (rmsMix + 1e-4))
+                (1.0 / (1.0 + exp(-0.35 * (snrDb + 14.0)))).toFloat()
+            }
         }
         return CurveWindow(stems.regionStartSec, FPS.toDouble(), curve)
     }
@@ -104,12 +120,44 @@ internal object BoundaryVocalCurve {
                 if (frame in curve.indices) curve[frame] = window.values[bin]
             }
         }
-        val merged = CurveWindow(0.0, FPS.toDouble(), curve)
+        val mergedSpans = ArrayList<Pair<Double, Double>>()
+        val candidateSpans = buildList {
+            for (w in analysis.vocalWindows) {
+                if (w.values.isNotEmpty() && w.frameRate > 0.0) add(w.startTime to w.endTime)
+            }
+            for (w in measured) {
+                if (w.values.isNotEmpty() && w.frameRate > 0.0) add(w.startTime to w.endTime)
+            }
+        }.sortedBy { it.first }
+        for ((s, e) in candidateSpans) {
+            val start = s.coerceIn(0.0, analysis.duration)
+            val end = e.coerceIn(start, analysis.duration)
+            if (end <= start) continue
+            val last = mergedSpans.lastOrNull()
+            if (last != null && start <= last.second + 0.05) {
+                mergedSpans[mergedSpans.lastIndex] = last.first to maxOf(last.second, end)
+            } else {
+                mergedSpans += start to end
+            }
+        }
+        val windowsOut = if (mergedSpans.size <= 1) {
+            listOf(CurveWindow(0.0, FPS.toDouble(), curve))
+        } else {
+            mergedSpans.mapNotNull { (s, e) ->
+                val startFrame = (s * FPS).toInt().coerceIn(0, curve.size)
+                val endFrame = ceil(e * FPS).toInt().coerceIn(startFrame, curve.size)
+                if (endFrame > startFrame) {
+                    CurveWindow(startFrame.toDouble() / FPS, FPS.toDouble(), curve.copyOfRange(startFrame, endFrame))
+                } else {
+                    null
+                }
+            }
+        }
         return analysis.copy(
             vocalPresence50fps = curve.toList(),
-            vocalWindows = listOf(merged),
+            vocalWindows = windowsOut,
             vocalActivityMask = VocalPresence.toVocalActivityMask(
-                windows = listOf(merged), energyCurve = analysis.energyCurve, neutralValue = 0.2,
+                windows = windowsOut, energyCurve = analysis.energyCurve, neutralValue = 0.2,
             ),
         )
     }
@@ -152,7 +200,7 @@ internal class WholeTrackPipeline(
     private val playbackFirst: () -> Unit,
     private val yieldOrStopped: () -> Boolean,
     private val canUseWindowedStems: () -> Boolean,
-    private val separateBoundaryStems: (String, FloatArray, Int, Double, () -> Boolean) -> StemSet?,
+    private val separateBoundaryStems: (String, FloatArray, FloatArray, Int, Double, () -> Boolean) -> StemSet?,
     private val elapsedNow: () -> Long,
     private val copyToRead: (String, Uri, Double) -> AudioCopy?,
 ) {
@@ -172,17 +220,17 @@ internal class WholeTrackPipeline(
             val task = runCatching {
                 boundaryStemExecutor.submit<CurveWindow?> {
                     if (abort()) return@submit null
-                    val decoded = copy.open()?.use { AudioDecoder.decodeRegion(it, from, to, abort) } ?: return@submit null
+                    val decoded = copy.open()?.use { AudioDecoder.decodeRegionStereo(it, from, to, abort) } ?: return@submit null
                     val (pcm, actualStart) = decoded
                     val rate = pcm.sampleRate.toInt()
                     if (abort() || rate < BoundaryVocalCurve.FPS || actualStart < from - 1.0 / rate ||
-                        pcm.samples.size > 32L * rate || pcm.samples.size / pcm.sampleRate < to - actualStart - 1.0 / rate
+                        pcm.left.size != pcm.right.size ||
+                        pcm.left.size > 32L * rate || pcm.left.size / pcm.sampleRate < to - actualStart - 1.0 / rate
                     ) return@submit null
-                    // Symmetric stereo is essential: a silent right channel loses 3 dB of power.
-                    val stems = separateBoundaryStems(trackId, pcm.samples, rate, actualStart, abort)
-                        ?.takeIf { it.stemCount == 4 && it.sampleRate == rate && it.frames == pcm.samples.size }
+                    val stems = separateBoundaryStems(trackId, pcm.left, pcm.right, rate, actualStart, abort)
+                        ?.takeIf { it.stemCount == 4 && it.sampleRate == rate && it.frames == pcm.left.size }
                         ?: return@submit null
-                    if (abort()) null else BoundaryVocalCurve.measure(stems)
+                    if (abort()) null else BoundaryVocalCurve.measure(stems, pcm.left, pcm.right)
                 }
             }.getOrNull() ?: return@refine null
             try {
@@ -448,7 +496,7 @@ internal class WholeTrackPipeline(
             if (isStopped()) return WholeTrack(null)
             if (shouldAbort()) return WholeTrack(null, aborted = true)
 
-            allBeats = fullGrid?.let { SeamedBeats(it.beats, it.downbeats, it.beatConfidence) }
+            allBeats = fullGrid?.let { SeamedBeats(it.beats, it.downbeats, it.beatConfidence, it.beatsPerBar) }
                 ?: SeamedBeats(emptyList(), emptyList(), 0.0)
             vocalWindows = listOfNotNull(
                 presence50fps?.let { VocalPresence.toCurveWindow(it, startTime = 0.0) },
@@ -494,7 +542,23 @@ internal class WholeTrackPipeline(
                 neutralValue = NEUTRAL_VOCAL,
             ).takeIf { vocalWindows.isNotEmpty() }
                 ?: features.vocalActivityMask.map(::heuristicVocalOnModelScale)
-            vocalPresence50fps = emptyList()
+            vocalPresence50fps = if (vocalWindows.isEmpty()) {
+                emptyList()
+            } else {
+                val maxEnd = maxOf(effectiveDuration, vocalWindows.maxOf { it.endTime })
+                val count = ceil(maxEnd * MelSpectrogram.frameRate).toInt().coerceAtLeast(0)
+                val curve = FloatArray(count)
+                for (window in vocalWindows) {
+                    for (bin in window.values.indices) {
+                        val frame = ((window.startTime + bin.toDouble() / window.frameRate) * MelSpectrogram.frameRate).roundToInt()
+                        if (frame in curve.indices) {
+                            val v = window.values[bin]
+                            if (v.isFinite()) curve[frame] = v.coerceIn(0f, 1f)
+                        }
+                    }
+                }
+                curve.toList()
+            }
         }
 
         val headSide = AudioMath.beatSide(allBeats, 0.0, headEnd)
@@ -569,6 +633,7 @@ internal class WholeTrackPipeline(
             vocalPresence50fps = vocalPresence50fps,
             provenance = copy.provenance,
             wholeTrackBeats = fullGrid?.beats.orEmpty(),
+            beatsPerBar = leading?.beatsPerBar ?: 4,
         )
         if (structureMap != null) {
             val enriched = SongMapEnrichment.enrich(structureMap, analysis)

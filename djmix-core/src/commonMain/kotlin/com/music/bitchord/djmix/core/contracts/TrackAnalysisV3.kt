@@ -112,6 +112,8 @@ data class TrackAnalysisV3(
     val silentIntroEndMs: Long = 0L,
     val audibleEndMs: Long = durationMs,
     val modelVersions: Map<String, String> = emptyMap(),
+    val vocalCoverageMs: List<TimeRangeMs> = emptyList(),
+    val beatsPerBar: Int = 4,
 ) {
     init {
         require(schema == 3) { "TrackAnalysisV3 requires schema == 3, got $schema" }

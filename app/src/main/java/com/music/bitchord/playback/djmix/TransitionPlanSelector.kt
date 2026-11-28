@@ -257,6 +257,7 @@ internal fun toV3ForPlanner(
     ).snapshotForPlanner()
     if (normalizedAnalysis.isUsable && v3.beatsMs.isEmpty() && v3.bpm > 1.0 && v3.durationMs > 0L) {
         val beatMs = (60_000.0 / v3.bpm).roundToLong().coerceAtLeast(250L)
+        val bpb = v3.beatsPerBar.coerceIn(2, 12)
         val firstMs = (normalizedAnalysis.firstBeat.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0)
             .let { (it * 1000.0).roundToLong().coerceIn(0L, v3.durationMs) }
         val beats = ArrayList<Long>()
@@ -265,7 +266,7 @@ internal fun toV3ForPlanner(
         var idx = 0
         while (t <= v3.durationMs && beats.size < 2048) {
             beats += t
-            if (idx % 4 == 0) downs += t
+            if (idx % bpb == 0) downs += t
             t += beatMs
             idx++
         }
@@ -285,6 +286,7 @@ private fun TrackAnalysisV3.snapshotForPlanner(): TrackAnalysisV3 = copy(
     shortTermLufsCurve = shortTermLufsCurve.toList(),
     energyCurve = energyCurve.toList(),
     vocalPresence50fps = vocalPresence50fps.toList(),
+    vocalCoverageMs = vocalCoverageMs.toList(),
     modelVersions = modelVersions.toMap(),
     structure = structure.copy(
         sections = structure.sections.toList(),

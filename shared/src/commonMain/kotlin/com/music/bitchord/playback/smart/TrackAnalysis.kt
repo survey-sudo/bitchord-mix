@@ -150,6 +150,8 @@ data class TrackAnalysis(
     val provenance: TrackAnalysisProvenance? = null,
     /** Measured beat grid from a whole-file model pass; empty for window-only or unknown coverage. */
     val wholeTrackBeats: List<Double> = emptyList(),
+    /** Detected beats per bar (4 for 4/4, 3 for 3/4 waltz). */
+    val beatsPerBar: Int = 4,
 ) {
     /**
      * Whether this analysis actually describes a track, as opposed to standing
@@ -236,6 +238,7 @@ data class BeatSide(
     val downbeats: List<Double>,
     val bpm: Double,
     val confidence: Double,
+    val beatsPerBar: Int = 4,
 )
 
 /** Frames per second of [TrackAnalysis.levelWindows]. */

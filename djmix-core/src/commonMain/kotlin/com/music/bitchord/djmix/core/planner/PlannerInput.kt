@@ -123,7 +123,8 @@ internal object TrackSignalOps {
         if (track.bpm > 1.0) (60_000.0 / track.bpm).roundToLong().coerceAtLeast(250L) else 500L
 
     fun barDurationMs(track: TrackAnalysisV3): Long {
-        if (track.bpm > 1.0) return (240_000.0 / track.bpm).roundToLong().coerceAtLeast(1_000L)
+        val bpb = track.beatsPerBar.coerceIn(2, 12)
+        if (track.bpm > 1.0) return (60_000.0 * bpb / track.bpm).roundToLong().coerceAtLeast(1_000L)
         if (track.downbeatsMs.size >= 2) {
             val diffs = track.downbeatsMs.zipWithNext { a, b -> b - a }.filter { it in 800L..6_000L }.sorted()
             if (diffs.isNotEmpty()) return diffs[diffs.size / 2]
@@ -287,8 +288,9 @@ internal object TrackSignalOps {
         val raw = track.downbeatsMs.filter { it in 0L..track.durationMs }.distinct().sorted()
         if (raw.isNotEmpty()) return raw
         val beats = track.beatsMs.filter { it in 0L..track.durationMs }.distinct().sorted()
-        if (beats.size >= 4) {
-            return beats.filterIndexed { idx, _ -> idx % 4 == 0 }
+        val bpb = track.beatsPerBar.coerceIn(2, 12)
+        if (beats.size >= bpb) {
+            return beats.filterIndexed { idx, _ -> idx % bpb == 0 }
         }
         if (track.durationMs <= 0L || barMs <= 0L) return emptyList()
         val count = ((track.durationMs / barMs) + 1L).toInt().coerceAtMost(512)
@@ -310,6 +312,9 @@ internal object TrackSignalOps {
         return ceil(floorMs.toDouble() / barMs).toLong() * barMs
     }
 
+    private fun isVocalFrameCovered(track: TrackAnalysisV3, timeMs: Long): Boolean =
+        track.vocalCoverageMs.isEmpty() || track.vocalCoverageMs.any { timeMs >= it.startMs && timeMs < it.endMs }
+
     /** Max Syvenu vocal presence in `[fromMs, toMs]`, or null if uncovered. */
     fun maxVocalInWindow(track: TrackAnalysisV3, fromMs: Long, toMs: Long): Float? {
         val curve = track.vocalPresence50fps
@@ -322,6 +327,7 @@ internal object TrackSignalOps {
         if (startIdx >= curve.size || endIdx < 0) return null
         var peak = -1f
         for (i in startIdx.coerceAtLeast(0)..endIdx.coerceAtMost(curve.lastIndex)) {
+            if (!isVocalFrameCovered(track, i * VOCAL_FRAME_MS)) continue
             val v = curve[i]
             if (v.isFinite() && v in 0f..1f && v > peak) peak = v
         }
@@ -340,6 +346,7 @@ internal object TrackSignalOps {
         var sum = 0.0
         var count = 0
         for (i in startIdx.coerceAtLeast(0)..endIdx.coerceAtMost(curve.lastIndex)) {
+            if (!isVocalFrameCovered(track, i * VOCAL_FRAME_MS)) continue
             val v = curve[i]
             if (v.isFinite() && v in 0f..1f) {
                 sum += v
@@ -352,6 +359,7 @@ internal object TrackSignalOps {
     fun vocalAtMs(track: TrackAnalysisV3, timeMs: Long): Float? {
         val curve = track.vocalPresence50fps
         if (curve.isEmpty() || timeMs < 0L) return null
+        if (!isVocalFrameCovered(track, timeMs)) return null
         val idx = (timeMs / VOCAL_FRAME_MS).toInt()
         if (idx !in curve.indices) return null
         val v = curve[idx]
@@ -363,6 +371,7 @@ internal object TrackSignalOps {
         if (curve.isNotEmpty()) {
             val startIdx = (fromMs.coerceAtLeast(0L) / VOCAL_FRAME_MS).toInt()
             for (i in startIdx until curve.size) {
+                if (!isVocalFrameCovered(track, i * VOCAL_FRAME_MS)) continue
                 val v = curve[i]
                 if (v.isFinite() && v > 0.35f) return i * VOCAL_FRAME_MS
             }
