@@ -112,11 +112,14 @@ int runRenderMode(const std::string& scriptPath, const std::string& outWavPath, 
   const int sr=int(rate);
   CanonicalDeckSetup out,in;
   bitchord::loopmix::vc105::RackConfig rackConfig;
+  bitchord::loopmix::Vc108RackSettings club;
   if (!validateCanonicalGeometry(root,sr,out,in,err) || !parseVc105Rack(root,rackConfig,err) ||
-      !validateCanonicalContent(root,sr,out,in,err,rackConfig)) {
+      !parseVc108Rack(root,club,err) || !canonicalBoolean(root,"acousticProbeOnly",err) ||
+      !validateCanonicalContent(root,sr,out,in,err,rackConfig,club)) {
     std::fprintf(stderr,"error: invalid canonical script: %s\n",err.c_str()); return 2;
   }
   double duration=std::max(out.stopAtMixSec,in.stopAtMixSec);
+  if (club.vocalReleaseEndFrame >= 0) duration=std::max(duration,double(club.vocalReleaseEndFrame)/sr+.450);
   duration=std::max(duration,std::max(out.knotFrames.back(),in.knotFrames.back())/sr);
   for (const char* key : {"durationSec","totalFrames"}) if (const JsonVal* v = root.get(key)) {
     double value=0;
@@ -132,6 +135,9 @@ int runRenderMode(const std::string& scriptPath, const std::string& outWavPath, 
   Renderer r(sr);
   r.setHighQuality(geometry->boolField("highQuality"));
   r.setVc105Rack(rackConfig);
+  if (!r.setVc108Rack(club)) {
+    std::fprintf(stderr,"error: vc105Rack and vc108Rack cannot both be active\n"); return 2;
+  }
   for (int index=0;index<2;++index) {
     const auto& setup=index==0?out:in;
     auto& d=r.deck(index);
@@ -161,6 +167,11 @@ int runRenderMode(const std::string& scriptPath, const std::string& outWavPath, 
   }
   installCanonicalFx(r,root);
   r.prepare();
+  for (int index=0; index<2; ++index) {
+    if (club.decks[index].tempoRamp.enabled() && !r.deck(index).approachRamp.enabled()) {
+      std::fprintf(stderr,"error: vc108 tempo ramp must fit inside active deck knots\n"); return 2;
+    }
+  }
   if (const JsonVal* stems=root.get("stems")) for (const auto& s:stems->arr) {
     if (!r.deck(canonicalDeckIndex(s.get("deck"))).v2.stemsOn) {
       std::fprintf(stderr,"error: canonical stems did not activate (OTHER is a native residual and needs a separated base stem)\n");
@@ -173,9 +184,32 @@ int runRenderMode(const std::string& scriptPath, const std::string& outWavPath, 
     if (setup.fadeOutTrackSec>=0) r.deck(index).fadeOutAt.store(
         r.deck(index).releasedPositionOf(setup.fadeOutTrackSec,sr),std::memory_order_relaxed);
   }
+  if (root.boolField("acousticProbeOnly")) {
+    const auto windows = r.renderAcousticProbe(0,totalFrames);
+    if (windows.empty()) { std::fprintf(stderr,"error: acoustic probe produced no metrics\n"); return 2; }
+    std::ofstream output(outWavPath);
+    output.precision(12);
+    output << "{\"sampleRateHz\":" << sr << ",\"windows\":[";
+    const auto paired = [&](const char* key,const std::array<double,2>& lane) {
+      output << ",\"" << key << "\":[" << lane[0] << ',' << lane[1] << ']';
+    };
+    for (size_t index=0;index<windows.size();++index) {
+      const auto& window=windows[index];
+      if (index>0) output << ',';
+      output << "\n{\"startFrame\":" << window.startFrame << ",\"frameCount\":" << window.frameCount;
+      paired("dryRms",window.dryRms);
+      paired("vocalRms",window.vocalRms);
+      paired("subBassRms",window.subBassRms);
+      paired("kickOnsetPeak",window.kickOnsetPeak);
+      output << ",\"summedLufs\":" << window.summedLufs << ",\"truePeakDbtp\":" << window.truePeakDbtp << '}';
+    }
+    output << "\n]}\n";
+    if (!output) { std::fprintf(stderr,"error: could not write acoustic probe\n"); return 1; }
+    return 0;
+  }
   std::vector<float> samples(size_t(totalFrames)*2,0.f),scratch(2048,0.f);
   const bool rackActive = rackConfig.profile != bitchord::loopmix::vc105::Profile::off;
-  const auto delay = rackActive ? r.limiterLatencyFrames() : 0;
+  const auto delay = rackActive || club.truePeakLimiter ? r.limiterLatencyFrames() : 0;
   const auto evidenceStart = int64_t(std::llround(.050 * sr));
   const auto evidenceFrames = int64_t(std::llround((rackConfig.endSec - .100) * sr));
   std::array<std::vector<float>, 2> evidence;

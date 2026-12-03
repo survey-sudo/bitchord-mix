@@ -20,11 +20,68 @@
 #include "loopmix/dj_fx.h"
 #include "loopmix/phrase_isolator.h"
 #include "loopmix/vc105_fx_rack.h"
+#include "loopmix/vc108_fx_rack.h"
 #include "signalsmith-stretch/signalsmith-stretch.h"
 
 namespace bitchord::loopmix {
 
 using Vc105RackSettings = vc105::RackConfig;
+
+struct ApproachTempoRamp {
+  /** Absolute mix frames; author neighboring knot slopes to match the respective endpoint rates. */
+  int64_t rampStartFrame = 0;
+  int64_t rampEndFrame = 0;
+  double startRate = 1;
+  double endRate = 1;
+  bool sCurve = true;
+
+  bool enabled() const { return rampEndFrame > rampStartFrame; }
+  double rateAt(double frame) const;
+  double advanceTo(double frame) const;
+};
+
+struct Vc108DeckSettings {
+  ApproachTempoRamp tempoRamp;
+  float pitchSemitones = 0;
+  bool isolatorEnabled = false;
+  /** Linear gains: <150 Hz, 150–650 Hz, 650–3500 Hz, and >3500 Hz. */
+  std::array<float, 4> bandGains{1, 1, 1, 1};
+  vc108::FilterMode filterMode = vc108::FilterMode::BYPASS;
+  float filterStartHz = 1000;
+  float filterEndHz = 1000;
+  int64_t filterStartFrame = 0;
+  int64_t filterEndFrame = 0;
+  float filterResonance = .70710678f;
+  /** Pre-fader send levels multiply the existing deck send envelopes when those lanes are present. */
+  float echoSend = 0;
+  float echoReturn = 0;
+  float echoBeats = .5f;
+  float echoFeedback = .55f;
+  float hallSend = 0;
+  float hallReturn = 0;
+  int64_t hallFreezeFrame = -1;
+};
+
+struct Vc108RackSettings {
+  std::array<Vc108DeckSettings, 2> decks;
+  /** A zero override follows the renderer beat grid. */
+  double beatSec = 0;
+  float vocalUnmaskAmount = 0;
+  bool truePeakLimiter = false;
+  /** Outgoing deck only. Absolute mix frame where the natural vocal starts its 450 ms fade. -1 disables. */
+  int64_t vocalReleaseEndFrame = -1;
+
+  bool enabled() const;
+  bool valid() const;
+};
+
+struct AcousticProbeWindow {
+  int64_t startFrame = 0;
+  int frameCount = 0;
+  std::array<double, 2> dryRms{}, vocalRms{}, subBassRms{}, kickOnsetPeak{};
+  double summedLufs = -120;
+  double truePeakDbtp = -120;
+};
 
 /** A piecewise-linear automation curve over mix time (seconds since t0). */
 struct Envelope {
@@ -306,7 +363,16 @@ struct Deck {
   // Stretch state is configured/held-start primed in prepare(), then advanced
   // by render(); all mutable playback state is otherwise render-thread only.
   signalsmith::stretch::SignalsmithStretch<float> stretch;
+  std::unique_ptr<signalsmith::stretch::SignalsmithStretch<float>> probeStretch;
   std::unique_ptr<signalsmith::stretch::SignalsmithStretch<float>> tonalStretch;
+  auto& activeStretch() { return probeStretch ? *probeStretch : stretch; }
+  const auto& activeStretch() const { return probeStretch ? *probeStretch : stretch; }
+  ApproachTempoRamp approachRamp;
+  double rampStartPosition = 0;
+  double rampLeadOffset = 0;
+  bool separateStemBuses = false;
+  bool separateBass = false;
+  bool gracefulVocal = false;
   bool started = false;
   bool finished = false;
   bool heldStartup = false;
@@ -346,6 +412,9 @@ struct Deck {
   double knotHeard(double t) const;
   /** Input samples per output sample around mix frame [t]. */
   double knotRate(double t) const;
+  double playbackPosition(double frame) const;
+  double playbackRate(double frame) const;
+  double playbackReadLead(double frame, double outputLatency) const;
 
   // AUTOMIX-V2(C)
   DeckV2 v2;
@@ -506,6 +575,18 @@ class Renderer {
   /** 4x oversampled true-peak detection with 3 ms of lookahead. */
   void setTruePeak(bool on) { truePeakExplicit_ = on; }
   void setVc105Rack(const vc105::RackConfig& config);
+  /** Setup only, before prepare(). vc105 and vc108 are alternative racks. */
+  bool setVc108Rack(const Vc108RackSettings& config);
+  const Vc108RackSettings& vc108RackSettings() const { return vc108Config_; }
+  /**
+   * Offline only: re-prepares and consumes a dedicated configured renderer; do not call on a live renderer.
+   * Returns consecutive 100 ms windows over [startFrame, startFrame + frameCount), including a partial end.
+   * Dry and vocal levels are post-fader, pre-wet/pre-master; sub RMS is dry low-passed at 120 Hz.
+   * Kick onset is the positive difference between fast and slow 150 Hz envelope followers (linear).
+   * Master LUFS is ungated K-weighted window power; true peak is 8x FIR (dBTP), latency compensated.
+   * The vocal measurement is zero where no vocal stem was supplied (no separation is performed).
+   */
+  std::vector<AcousticProbeWindow> renderAcousticProbe(int64_t startFrame, int64_t frameCount);
   const vc105::DeckSample* vc105DeckEvidence(int index) const { return rackDeck_[index].data(); }
   const vc105::GraceTrace* vc105PhraseEvidence() const { return rackTrace_.data(); }
   int limiterLatencyFrames() const;
@@ -531,6 +612,8 @@ class Renderer {
 
  private:
   void renderDeck(Deck& deck, int64_t frame, int frames);
+  void prepareVc108();
+  void mixVc108Returns(int64_t frame, int frames);
   void seekStretch(Deck& deck, int length, double rate, double clock, bool held);
   void limit(int frames);
   // AUTOMIX-V2(C)
@@ -555,7 +638,28 @@ class Renderer {
   std::array<std::vector<vc105::DeckSample>, 2> rackDeck_;
   std::vector<vc105::GraceTrace> rackTrace_;
   std::array<std::vector<float>, 4> tonalInput_, tonalOutput_;
+  std::array<std::vector<float>, 2> bassInput_, bassOutput_;
   std::array<vc105::PhaseNudge, 2> phaseNudge_;
+  struct Vc108DeckSample {
+    vc108::Stereo dry, vocal, echoSend, hallSend;
+  };
+  struct Vc108DeckFx {
+    vc108::LR4Isolator isolator;
+    vc108::ClubSvfFilter filter;
+    vc108::DubEchoUnit echo;
+    vc108::HallFreezeReverb hall;
+    double logFilterStart = 0, logFilterEnd = 0;
+  };
+  Vc108RackSettings vc108Config_;
+  bool vc108Active_ = false;
+  bool probeActive_ = false;
+  bool rampActive_ = false;
+  double vc108BeatSec_ = .5;
+  std::array<Vc108DeckFx, 2> vc108Fx_;
+  std::array<std::vector<Vc108DeckSample>, 2> vc108Deck_;
+  vc108::Biquad vc108Kick_, vc108Presence_;
+  vc108::VocalUnmaskEq vc108Unmask_;
+  vc108::LookaheadTruePeakLimiter vc108Limiter_;
   // Legacy input history; limit() detects sample peaks within each callback.
   std::vector<float> limitRingL_, limitRingR_;
   int limitRingPos_ = 0;

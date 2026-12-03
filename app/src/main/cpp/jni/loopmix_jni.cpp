@@ -570,4 +570,83 @@ Java_com_music_bitchord_playback_loopmix_LoopMixRenderer_nativeSetVc105Rack(
   From(handle)->setVc105Rack(config);
 }
 
+JNIEXPORT jboolean JNICALL
+Java_com_music_bitchord_playback_loopmix_LoopMixRenderer_nativeSetVc108Rack(
+    JNIEnv*, jclass, jlong handle, jdouble beatSec, jfloat vocalUnmaskAmount,
+    jboolean truePeakLimiter, jlong vocalReleaseEndFrame) {
+  if (handle == 0) return JNI_FALSE;
+  auto* renderer = From(handle);
+  auto config = renderer->vc108RackSettings();
+  config.beatSec = beatSec;
+  config.vocalUnmaskAmount = vocalUnmaskAmount;
+  config.truePeakLimiter = truePeakLimiter == JNI_TRUE;
+  config.vocalReleaseEndFrame = vocalReleaseEndFrame;
+  return renderer->setVc108Rack(config) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_music_bitchord_playback_loopmix_LoopMixRenderer_nativeSetVc108Deck(
+    JNIEnv* env, jclass, jlong handle, jint index, jfloatArray bandGains, jint filterMode,
+    jfloat filterStartHz, jfloat filterEndHz, jlong filterStartFrame, jlong filterEndFrame, jfloat filterResonance,
+    jfloat echoSend, jfloat echoReturn, jfloat echoBeats, jfloat echoFeedback,
+    jfloat hallSend, jfloat hallReturn, jlong hallFreezeFrame,
+    jlong rampStartFrame, jlong rampEndFrame, jdouble startRate, jdouble endRate,
+    jboolean sCurve, jfloat pitchSemitones) {
+  if (env->ExceptionCheck() || handle == 0 || index < 0 || index > 1 || filterMode < 0 || filterMode > 3) return JNI_FALSE;
+  auto* renderer = From(handle);
+  auto config = renderer->vc108RackSettings();
+  auto& deck = config.decks[index];
+  deck = {};
+  if (bandGains) {
+    if (env->GetArrayLength(bandGains) != 4 || env->ExceptionCheck()) return JNI_FALSE;
+    env->GetFloatArrayRegion(bandGains, 0, 4, deck.bandGains.data());
+    if (env->ExceptionCheck()) return JNI_FALSE;
+    deck.isolatorEnabled = true;
+  }
+  deck.filterMode = static_cast<bitchord::loopmix::vc108::FilterMode>(filterMode);
+  deck.filterStartHz = filterStartHz;
+  deck.filterEndHz = filterEndHz;
+  deck.filterStartFrame = filterStartFrame;
+  deck.filterEndFrame = filterEndFrame;
+  deck.filterResonance = filterResonance;
+  deck.echoSend = echoSend;
+  deck.echoReturn = echoReturn;
+  deck.echoBeats = echoBeats;
+  deck.echoFeedback = echoFeedback;
+  deck.hallSend = hallSend;
+  deck.hallReturn = hallReturn;
+  deck.hallFreezeFrame = hallFreezeFrame;
+  deck.tempoRamp = {rampStartFrame, rampEndFrame, startRate, endRate, sCurve == JNI_TRUE};
+  deck.pitchSemitones = pitchSemitones;
+  return renderer->setVc108Rack(config) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jdoubleArray JNICALL
+Java_com_music_bitchord_playback_loopmix_LoopMixRenderer_nativeRenderAcousticProbe(
+    JNIEnv* env, jclass, jlong handle, jlong startFrame, jlong frameCount) {
+  if (env->ExceptionCheck() || handle == 0) return nullptr;
+  try {
+    const auto windows = From(handle)->renderAcousticProbe(startFrame, frameCount);
+    if (windows.empty()) return nullptr;
+    constexpr size_t stride = 12;
+    std::vector<jdouble> packed;
+    packed.reserve(stride * windows.size());
+    for (const auto& window : windows) {
+      packed.push_back(jdouble(window.startFrame));
+      packed.push_back(window.frameCount);
+      for (const auto* lane : {&window.dryRms, &window.vocalRms, &window.subBassRms, &window.kickOnsetPeak})
+        packed.insert(packed.end(), lane->begin(), lane->end());
+      packed.push_back(window.summedLufs);
+      packed.push_back(window.truePeakDbtp);
+    }
+    const auto count = static_cast<jsize>(packed.size());
+    auto result = env->NewDoubleArray(count);
+    if (result == nullptr || env->ExceptionCheck()) return nullptr;
+    env->SetDoubleArrayRegion(result, 0, count, packed.data());
+    return env->ExceptionCheck() ? nullptr : result;
+  } catch (const std::bad_alloc&) {
+    return nullptr;
+  }
+}
+
 }  // extern "C"

@@ -300,7 +300,7 @@ int parseStemKind(const JsonVal* v) {
   if (u == "VOCALS") return 0;
   if (u == "DRUMS") return 1;
   if (u == "BASS") return 2;
-  if (u == "OTHER") return 3;
+  if (u == "OTHER" || u == "RESIDUAL") return 3;
   return -1;
 }
 
@@ -804,6 +804,89 @@ bool canonicalBoolean(const JsonVal& obj, const char* key, std::string& err) {
   return false;
 }
 
+bool parseVc108Rack(const JsonVal& root, bitchord::loopmix::Vc108RackSettings& config, std::string& err) {
+  using bitchord::loopmix::vc108::FilterMode;
+  const auto* node = root.get("vc108Rack");
+  if (!node) return true;
+  if (node->kind != JsonVal::J_OBJ) { err = "vc108Rack must be an object"; return false; }
+  auto number = [&](const JsonVal& obj, const char* key, auto& output) {
+    const auto* value = obj.get(key);
+    if (!value) return true;
+    double parsed = 0;
+    if (!canonicalNumber(value, parsed) || std::abs(parsed) > std::numeric_limits<float>::max()) {
+      err = std::string("invalid vc108Rack number: ") + key;
+      return false;
+    }
+    output = parsed;
+    return true;
+  };
+  auto frame = [&](const JsonVal& obj, const char* key, int64_t& output) {
+    if (!obj.get(key) || canonicalInteger(obj.get(key), output)) return true;
+    err = std::string("invalid vc108Rack frame: ") + key;
+    return false;
+  };
+  auto boolean = [&](const JsonVal& obj, const char* key, bool& output) {
+    if (!canonicalBoolean(obj, key, err)) return false;
+    output = obj.boolField(key, output);
+    return true;
+  };
+  if (!number(*node,"beatSec",config.beatSec) || !number(*node,"vocalUnmaskAmount",config.vocalUnmaskAmount) ||
+      !boolean(*node,"truePeakLimiter",config.truePeakLimiter) ||
+      !frame(*node,"vocalReleaseEndFrame",config.vocalReleaseEndFrame)) return false;
+  if (const auto* decks = node->get("decks")) {
+    if (decks->kind != JsonVal::J_ARR || decks->arr.size() != 2) {
+      err = "vc108Rack.decks must contain [OUT, IN]"; return false;
+    }
+    for (size_t index = 0; index < 2; ++index) {
+      const auto& obj = decks->arr[index];
+      auto& deck = config.decks[index];
+      if (obj.kind != JsonVal::J_OBJ) { err = "vc108Rack deck must be an object"; return false; }
+      if (const auto* ramp = obj.get("tempoRamp")) {
+        if (ramp->kind != JsonVal::J_OBJ) { err = "vc108Rack tempoRamp must be an object"; return false; }
+        auto& geometry = deck.tempoRamp;
+        if (!ramp->get("rampStartFrame") || !ramp->get("rampEndFrame") ||
+            !ramp->get("startRate") || !ramp->get("endRate")) {
+          err = "vc108Rack tempoRamp requires both frame and rate endpoints"; return false;
+        }
+        if (!frame(*ramp,"rampStartFrame",geometry.rampStartFrame) || !frame(*ramp,"rampEndFrame",geometry.rampEndFrame) ||
+            !number(*ramp,"startRate",geometry.startRate) || !number(*ramp,"endRate",geometry.endRate) ||
+            !boolean(*ramp,"sCurve",geometry.sCurve)) return false;
+        if (!geometry.enabled()) { err = "vc108Rack tempoRamp needs positive duration"; return false; }
+      }
+      if (const auto* bands = obj.get("bandGains")) {
+        if (bands->kind != JsonVal::J_ARR || bands->arr.size() != 4) {
+          err = "vc108Rack bandGains must contain four linear gains"; return false;
+        }
+        for (size_t band = 0; band < 4; ++band) {
+          double value = 0;
+          if (!canonicalNumber(&bands->arr[band],value) || value < 0 || value > 4) {
+            err = "vc108Rack bandGains outside [0, 4]"; return false;
+          }
+          deck.bandGains[band] = float(value);
+        }
+        deck.isolatorEnabled = true;
+      }
+      if (const auto* mode = obj.get("filterMode")) {
+        if (mode->str == "HPF") deck.filterMode = FilterMode::HPF;
+        else if (mode->str == "LPF") deck.filterMode = FilterMode::LPF;
+        else if (mode->str == "SPLIT_MID") deck.filterMode = FilterMode::SPLIT_MID;
+        else if (mode->str != "BYPASS") { err = "invalid vc108Rack filterMode"; return false; }
+      }
+      if (!number(obj,"filterStartHz",deck.filterStartHz)) return false;
+      deck.filterEndHz = deck.filterStartHz;
+      if (!boolean(obj,"isolatorEnabled",deck.isolatorEnabled) || !number(obj,"pitchSemitones",deck.pitchSemitones) ||
+          !number(obj,"filterEndHz",deck.filterEndHz) || !number(obj,"filterResonance",deck.filterResonance) ||
+          !frame(obj,"filterStartFrame",deck.filterStartFrame) || !frame(obj,"filterEndFrame",deck.filterEndFrame) ||
+          !number(obj,"echoSend",deck.echoSend) || !number(obj,"echoReturn",deck.echoReturn) ||
+          !number(obj,"echoBeats",deck.echoBeats) || !number(obj,"echoFeedback",deck.echoFeedback) ||
+          !number(obj,"hallSend",deck.hallSend) || !number(obj,"hallReturn",deck.hallReturn) ||
+          !frame(obj,"hallFreezeFrame",deck.hallFreezeFrame)) return false;
+    }
+  }
+  if (!config.valid()) { err = "vc108Rack setting outside supported range"; return false; }
+  return true;
+}
+
 bool parseVc105Rack(const JsonVal& root, bitchord::loopmix::vc105::RackConfig& config, std::string& err) {
   using bitchord::loopmix::vc105::Profile;
   const auto* node = root.get("vc105Rack");
@@ -1074,7 +1157,8 @@ bool validateCanonicalFx(const JsonVal& root, int sr, const CanonicalDeckSetup& 
 
 bool validateCanonicalContent(const JsonVal& root, int sr, const CanonicalDeckSetup& out,
                               const CanonicalDeckSetup& in, std::string& err,
-                              const bitchord::loopmix::vc105::RackConfig& rack = {}) {
+                              const bitchord::loopmix::vc105::RackConfig& rack = {},
+                              const bitchord::loopmix::Vc108RackSettings& club = {}) {
   bool stems[2][4] = {};
   const JsonVal* stemList = root.get("stems");
   if (stemList && stemList->kind != JsonVal::J_ARR) { err = "stems must be an array"; return false; }
@@ -1137,6 +1221,9 @@ bool validateCanonicalContent(const JsonVal& root, int sr, const CanonicalDeckSe
     if (kind >= 9 && kind <= 12 && !stems[deck][kind-9]) { err = "canonical stem lane has no aligned stem asset"; return false; }
   }
   if (!seen[0][0] || !seen[1][0]) { err = "canonical script requires both OUT/IN GAIN lanes"; return false; }
+  if (club.vocalReleaseEndFrame >= 0 && !stems[0][0]) {
+    err = "vc108 vocal release requires an outgoing VOCALS stem"; return false;
+  }
   if (rack.grace.enabled()) {
     if (out.loopEndFrame > out.loopStartFrame ||
         !std::all_of(stems[0], stems[0] + 4, [](bool present) { return present; }) ||
@@ -1183,7 +1270,8 @@ bool validateCanonicalContent(const JsonVal& root, int sr, const CanonicalDeckSe
     }
     const char* processor = k == 4 ? "echo" : k == 7 ? "flanger" : k == 8 ? "reverb" :
         k == 14 ? "phaser" : k == 15 ? "gate" : k == 16 ? "riser" : k == 17 ? "pump" : nullptr;
-    if (processor && !configured(processor,deck)) { err = "canonical wet lane has no configured processor"; return false; }
+    const bool clubWet = (k == 4 && club.decks[deck].echoReturn > 0) || (k == 8 && club.decks[deck].hallReturn > 0);
+    if (processor && !clubWet && !configured(processor,deck)) { err = "canonical wet lane has no configured processor"; return false; }
     if (k == 18) {
       err = "forbidden_effect_family:brake_spinback:BRAKE_envelope";
       return false;
