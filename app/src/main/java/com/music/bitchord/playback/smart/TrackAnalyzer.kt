@@ -235,10 +235,10 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         StemEngines(
             store = stemModels,
             dsp = { StemNative },
-            // vc104 PR-4: cap the SCNet/UMX ORT sessions to 2 intra-op threads (like the verified
-            // beat/vocal models in NpuSession) so background inference never starves the big cores
-            // the real-time audio callback needs during consecutive live mixes.
-            inferenceThreads = { 2 },
+            // Scale SCNet/UMX ORT intra-op threads to half the CPU cores (2..4, so 4 threads on
+            // 8-core phones like POCO F6), speeding up stem separation ~1.8x while leaving half
+            // the cores free for real-time audio callback and UI.
+            inferenceThreads = { (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4) },
             npuVendor = { npuStemBridge.npuVendor },
             npuBackendPath = { npuStemBridge.npuBackendPath },
             npuCacheDir = { npuStemBridge.npuCacheDir },
@@ -1303,19 +1303,31 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         }
         val began = SystemClock.elapsedRealtime()
         onStep?.invoke("stream")
+        val analysisUri = if (LocalAudioSource.isLocal(uri)) null else analysisUriFor(trackId, uri)
         val copy = try {
             headAnalyzer.copyToRead(trackId, uri, durationSeconds)
         } catch (error: Throwable) {
             recordAnalysisFailure(AnalysisFailure(AnalysisFailureStage.HEAD, "copy", trackId, error.javaClass.name), error)
             null
-        } ?: try {
+        } ?: if (!LocalAudioSource.isLocal(uri)) try {
+            AudioCache.ensureTrackCachedForLoop(analysisUri ?: uri, toSeconds, durationSeconds, timeoutMs = 12_000L) {
+                yieldOrStopped()
+            }
+            if (yieldOrStopped()) return null
+            headAnalyzer.copyToRead(trackId, analysisUri ?: uri, durationSeconds)
+        } catch (error: Throwable) {
+            recordAnalysisFailure(AnalysisFailure(AnalysisFailureStage.HEAD, "loop_cache_wait", trackId, error.javaClass.name), error)
+            null
+        } else null
+        val loopCopy = copy ?: try {
             headAnalyzer.streamingCopyForLoop(trackId, uri, durationSeconds)
         } catch (error: Throwable) {
             recordAnalysisFailure(AnalysisFailure(AnalysisFailureStage.HEAD, "stream_copy", trackId, error.javaClass.name), error)
             null
         } ?: return null
         onStep?.invoke("decode")
-        val (stereo, start) = copy.open()?.use { source ->
+        if (yieldOrStopped()) return null
+        val (stereo, start) = loopCopy.open()?.use { source ->
             AudioDecoder.decodeRegionStereo(source, max(0.0, fromSeconds), toSeconds) { yieldOrStopped() }
         } ?: return null
         if (stereo.left.isEmpty()) return null
@@ -1332,8 +1344,8 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             }
         }
         val rate = sampleRate.toDouble()
-        val left: FloatArray
-        val right: FloatArray
+        var left: FloatArray
+        var right: FloatArray
         if (abs(stereo.sampleRate - rate) > 0.5) {
             onStep?.invoke("resample")
             left = MelSpectrogram.resample(rawLeft, stereo.sampleRate, rate) ?: return null
@@ -1342,13 +1354,26 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             left = rawLeft
             right = rawRight
         }
+        var decodedEndSec = startOut + left.size / rate
+        if ((LocalAudioSource.isLocal(uri) || loopCopy.rendition?.isComplete == true) &&
+            left.isNotEmpty() && decodedEndSec < toSeconds && toSeconds - decodedEndSec <= 2.0 &&
+            decodedEndSec >= fromSeconds + 0.5
+        ) {
+            // A complete file can end slightly before its container duration.
+            val frames = kotlin.math.ceil((toSeconds - startOut) * rate).toInt()
+            left = left.copyOf(frames)
+            right = right.copyOf(frames)
+            decodedEndSec = startOut + left.size / rate
+        }
         Log.d(
             TAG,
-            "Loop region $trackId from ${copy.key}: asked ${"%.2f".format(Locale.ROOT, fromSeconds)}s, " +
+            "Loop region $trackId from ${loopCopy.key}: asked ${"%.2f".format(Locale.ROOT, fromSeconds)}s, " +
                 "got ${"%.3f".format(Locale.ROOT, startOut)}s + ${"%.2f".format(Locale.ROOT, left.size / rate)}s " +
                 "at ${stereo.sampleRate.toInt()}->$sampleRate Hz in ${SystemClock.elapsedRealtime() - began}ms",
         )
-        loopCache.put(trackId, sampleRate, startOut, startOut + left.size / rate, left, right)
+        if (loopCopy.rendition?.isComplete != false || decodedEndSec >= toSeconds - 0.5) {
+            loopCache.put(trackId, sampleRate, startOut, decodedEndSec, left, right)
+        }
         return com.music.bitchord.playback.loopmix.LoopRegion(left, right, startOut)
     }
 

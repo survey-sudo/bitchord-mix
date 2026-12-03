@@ -64,8 +64,9 @@ class CpuOrtBackend : InferenceBackend {
     override fun open(model: ModelSpec): Session {
         require(model.file.isFile && model.file.length() > 0L) { "model missing: ${model.fileName}" }
         val env = OrtEnvironment.getEnvironment()
+        val threads = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
         val options = OrtSession.SessionOptions().apply {
-            setIntraOpNumThreads(2)
+            setIntraOpNumThreads(threads)
         }
         try {
             val session = env.createSession(model.file.absolutePath, options)

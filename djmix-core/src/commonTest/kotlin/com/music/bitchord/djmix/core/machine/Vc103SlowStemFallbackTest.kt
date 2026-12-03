@@ -13,8 +13,8 @@ import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 /**
- * vc103 Phase 2D: slow SCNet stems must never fall back to Classic ExoPlayer. Two seconds
- * before the commit deadline the machine arms the native beat-matched no-stem variant.
+ * Slow SCNet stems must not fall back to Classic ExoPlayer. Six seconds before the commit
+ * deadline the machine arms the native beat-matched no-stem variant.
  */
 class Vc103SlowStemFallbackTest {
 
@@ -23,7 +23,7 @@ class Vc103SlowStemFallbackTest {
     private val frozenExitMs = 180_000L
     private val barMs = 2_000L
     private val commitAtMs = frozenExitMs - config.commitLeadMs(barMs) // 172_000L
-    private val triggerAtMs = commitAtMs - 2_000L // 170_000L
+    private val triggerAtMs = commitAtMs - 6_000L // 166_000L
 
     private fun stemPlan(): TransitionPlanV1 = TransitionPlanV1(
         planId = "plan-vc103-slow-stems",
@@ -59,13 +59,13 @@ class Vc103SlowStemFallbackTest {
     )
 
     @Test
-    fun slowStemsArmNoStemVariantTwoSecondsBeforeCommit() {
+    fun slowStemsArmNoStemVariantSixSecondsBeforeCommit() {
         // One millisecond early: still waiting for SCNet, no renderer request yet.
         val early = MixMachine.reduce(preparing(), MixEvent.Tick(triggerAtMs - 1L, true, elapsedMs = 1_000L), config)
         assertFalse(assertIs<MixState.Preparing>(early.first).usingNoStemVariant)
         assertTrue(early.second.none { it is MixEffect.PrepareRenderer })
 
-        // Exactly frozenExitMs - commitLeadMs - 2_000L: arm the native no-stem renderer.
+        // Exactly frozenExitMs - commitLeadMs - 6_000L: arm the native no-stem renderer.
         val (degraded, effects) = MixMachine.reduce(
             preparing(), MixEvent.Tick(triggerAtMs, true, elapsedMs = 1_001L), config,
         )

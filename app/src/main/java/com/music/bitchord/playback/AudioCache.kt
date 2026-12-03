@@ -9,6 +9,7 @@ import android.os.SystemClock
 import com.music.bitchord.R
 import com.music.bitchord.data.TrackLog
 import com.music.bitchord.playback.smart.AutomixAnalysisSource
+import com.music.bitchord.playback.smart.LocalAudioSource
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
@@ -1332,6 +1333,7 @@ object AudioCache {
         .setCacheKeyFactory(keyFactory)
 
     /** Set once the player exists; read-ahead resolves streams the same way. */
+    @Volatile
     private var upstreamFactory: DataSource.Factory? = null
 
     fun setUpstream(factory: DataSource.Factory) {
@@ -1886,6 +1888,68 @@ object AudioCache {
             cachedPrefixBytes(watch),
             renditions.maxOfOrNull { it.cachedPrefix } ?: 0L,
         )
+    }
+
+    /** Waits off the main thread for the cached bytes a loop decode will need. */
+    fun ensureTrackCachedForLoop(
+        uri: Uri,
+        needEndSec: Double,
+        durationSec: Double,
+        timeoutMs: Long = 12_000L,
+        abort: () -> Boolean = { false },
+    ): Boolean {
+        if (!::cache.isInitialized || LocalAudioSource.isLocal(uri)) return true
+        val videoId = uri.getQueryParameter("v") ?: return false
+        val opus = Uri.parse(AutomixAnalysisSource.opusUri(videoId))
+        val watch = Uri.parse("bitchord://watch?v=$videoId")
+        // A new Opus key must be visible even while the rendition-key memo is warm.
+        fun snapshot(): List<Rendition> {
+            val listed = renditionsOf(uri) + renditionsOf(opus) + renditionsOf(watch)
+            val pinned = renditionFor(videoId)
+            if (pinned != null && listed.none { it.key == videoId }) renditionKeys.remove(videoId)
+            return (listed + listOfNotNull(pinned)).distinctBy { it.key }
+        }
+        fun covered(renditions: List<Rendition>): Boolean = renditions.any { rendition ->
+            val expectedBytes = if (rendition.contentLength > 0L && durationSec > 1.0) {
+                rendition.contentLength * (needEndSec / durationSec)
+            } else {
+                (needEndSec * 24_000.0).toLong().toDouble()
+            }
+            rendition.isComplete || rendition.cachedPrefix >= expectedBytes * 1.35
+        }
+        var held = snapshot()
+        if (covered(held)) return true
+        if (abort() || Thread.currentThread().isInterrupted) return false
+        val began = SystemClock.elapsedRealtime()
+        if (videoId !in analysisHeadsInFlight && upstreamFactory != null && held.none { it.isComplete }) {
+            analysisHeads.remove(videoId)
+            requestAnalysisHead(opus)
+        }
+        var lastBytes = held.sumOf { it.cachedPrefix }
+        var settledAt = began
+        var wasInFlight = videoId in analysisHeadsInFlight
+        while (SystemClock.elapsedRealtime() - began < timeoutMs) {
+            if (abort() || Thread.currentThread().isInterrupted) return false
+            held = snapshot()
+            if (covered(held)) return true
+            val now = SystemClock.elapsedRealtime()
+            val bytes = held.sumOf { it.cachedPrefix }
+            val inFlight = videoId in analysisHeadsInFlight
+            if (bytes != lastBytes || inFlight || wasInFlight) {
+                lastBytes = bytes
+                settledAt = now
+            } else if (now - settledAt >= 600L) {
+                break
+            }
+            wasInFlight = inFlight
+            try {
+                Thread.sleep(minOf(100L, (timeoutMs - (now - began)).coerceAtLeast(1L)))
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+            }
+        }
+        return !abort() && !Thread.currentThread().isInterrupted && covered(snapshot())
     }
 
     fun requestAnalysisHead(uri: Uri) {

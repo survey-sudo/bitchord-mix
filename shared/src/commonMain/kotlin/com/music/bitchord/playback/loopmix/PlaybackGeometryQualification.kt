@@ -227,11 +227,21 @@ object PlaybackGeometryQualification {
         return IncomingGeometry(loops, release, handover, required)
     }
 
-    /** True when decoded stereo PCM [region] covers `[requiredStart, requiredEnd]` within 1 sample. */
-    fun coversPhysical(region: LoopRegion, sampleRate: Int, requiredStart: Double, requiredEnd: Double): Boolean =
-        sampleRate > 0 && region.start.isFinite() && requiredStart.isFinite() && requiredEnd.isFinite() &&
-            region.left.isNotEmpty() && region.left.size == region.right.size && region.start <= requiredStart &&
-            region.start + region.left.size.toDouble() / sampleRate + 1.0 / sampleRate >= requiredEnd
+    /**
+     * True when decoded stereo PCM [region] covers `[requiredStart, requiredEnd]` within 1 sample.
+     * Both edges allow `1 / sampleRate` so a rounded region start or an exclusive end at EOF
+     * still counts as covering the requested geometry.
+     */
+    fun coversPhysical(region: LoopRegion, sampleRate: Int, requiredStart: Double, requiredEnd: Double): Boolean {
+        if (sampleRate <= 0 || !region.start.isFinite() || !requiredStart.isFinite() || !requiredEnd.isFinite() ||
+            region.left.isEmpty() || region.left.size != region.right.size
+        ) {
+            return false
+        }
+        val sampleSec = 1.0 / sampleRate
+        val decodedEnd = region.start + region.left.size.toDouble() / sampleRate
+        return region.start <= requiredStart + sampleSec && decodedEnd + sampleSec >= requiredEnd
+    }
 
     /** OUT loop completeness only; straight OUT may reach real EOF during FX drain. */
     fun coversOutgoingStartAndLoop(region: LoopRegion, sampleRate: Int, plan: LoopMix.Plan): Boolean =

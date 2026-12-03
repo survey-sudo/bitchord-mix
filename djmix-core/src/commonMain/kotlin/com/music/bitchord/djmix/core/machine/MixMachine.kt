@@ -650,10 +650,29 @@ object MixMachine {
             }
             // Hard wall-clock cap for every other prep shape (notably a frozen plan with no regions).
             if (prepSince != null && elapsed - prepSince >= config.prepWallClockDeadlineMs) {
-                return abandonPrep(
-                    updated, RefusalReason.COMMIT_DEADLINE_MISSED,
-                    "prep_wall_clock_deadline_ms=${config.prepWallClockDeadlineMs}", "prep-deadline", config,
-                )
+                if (updated.regionsReady && !updated.stemsReady && !updated.usingNoStemVariant &&
+                    plan != null && plan.requiredStems.isNotEmpty() && plan.hasNoStemVariant &&
+                    !updated.rendererPrepared
+                ) {
+                    val degraded = updated.copy(
+                        usingNoStemVariant = true,
+                        preferNoStemVariant = true,
+                        stemsRequired = 0,
+                        rendererSinceMs = null,
+                    ).toState()
+                    return degraded to listOf(
+                        MixEffect.PrepareRenderer(plan.planId, updated.generation, useNoStemVariant = true),
+                        MixEffect.ShowUi(uiStateFor(degraded, config)),
+                    )
+                }
+                // Renderer-eligible work has its own bounded budget. Once a decoded stem plan
+                // selects its no-stem variant, give that renderer its configured build window.
+                if (!isRendererEligible(updated)) {
+                    return abandonPrep(
+                        updated, RefusalReason.COMMIT_DEADLINE_MISSED,
+                        "prep_wall_clock_deadline_ms=${config.prepWallClockDeadlineMs}", "prep-deadline", config,
+                    )
+                }
             }
         }
         if (updated.userPaused || updated.focusPaused || !event.isPlaying) {
@@ -663,9 +682,8 @@ object MixMachine {
         val plan = updated.plan ?: return emitUiIfChanged(prevState, nextState, config)
         val commitAtMs = if (updated.seekInsideArmWindow) plan.frozenExitMs - SCRUB_EXIT_GUARD_MS
             else plan.frozenExitMs - config.commitLeadMs(plan.barDurationMs)
-        // vc103 Phase 2D: if a stem-requiring plan hasn't finished SCNet by
-        // frozenExitMs - commitLeadMs - 2_000L, immediately compile & arm the native
-        // beatmatched no-stem variant so slow stems NEVER cause a Classic ExoPlayer fallback.
+        // If a stem-requiring plan hasn't finished SCNet six seconds before commit,
+        // compile and arm the native beatmatched no-stem variant instead of falling back.
         if (!updated.seekInsideArmWindow && updated.regionsReady && !updated.stemsReady && !updated.usingNoStemVariant &&
             plan.requiredStems.isNotEmpty() && plan.hasNoStemVariant && !updated.rendererPrepared &&
             event.positionMs >= commitAtMs - STEM_DEGRADE_LEAD_MS && event.positionMs < commitAtMs
@@ -1130,7 +1148,7 @@ object MixMachine {
     }
 
     private const val SCRUB_EXIT_GUARD_MS = 1_500L
-    private const val STEM_DEGRADE_LEAD_MS = 2_000L
+    private const val STEM_DEGRADE_LEAD_MS = 6_000L
 
     private val ACTIVE_PREP_OR_ARMED = setOf(
         MixStateKind.PREPARING, MixStateKind.READY, MixStateKind.ARMED, MixStateKind.MOVED, MixStateKind.LAST_RESORT,

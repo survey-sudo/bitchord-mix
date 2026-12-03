@@ -314,7 +314,9 @@ class PairPreparerTest {
 
     @Test
     fun fullWaitNeverExceedsPlanlessDeadline() {
-        for (arrivalMs in listOf(26_000L, 27_000L)) {
+        val planlessDeadlineMs = com.music.bitchord.djmix.core.machine.MixMachineConfig.DEFAULT.planlessPrepDeadlineMs
+        val maxWaitBoundaryMs = planlessDeadlineMs - 8_000L
+        for (arrivalMs in listOf(maxWaitBoundaryMs - 1_000L, maxWaitBoundaryMs)) {
             val scheduler = TestCoroutineScheduler()
             val dispatcher = StandardTestDispatcher(scheduler)
             val scope = CoroutineScope(SupervisorJob() + dispatcher)
@@ -350,8 +352,8 @@ class PairPreparerTest {
                 analysis["A"] = usableAnalysis("A").copy(quality = TrackAnalysis.QUALITY_HEAD)
                 preparer.onAnalysisUpdated("A")
                 worker.submit {}.get(4, TimeUnit.SECONDS)
-                assertEquals(27_000L - arrivalMs, preparer.clampedFullStructureWaitMs())
-                if (arrivalMs == 26_000L) {
+                assertEquals(maxWaitBoundaryMs - arrivalMs, preparer.clampedFullStructureWaitMs())
+                if (arrivalMs == maxWaitBoundaryMs - 1_000L) {
                     scheduler.runCurrent()
                     scheduler.advanceTimeBy(999L)
                     worker.submit {}.get(4, TimeUnit.SECONDS)
@@ -1461,6 +1463,179 @@ class PairPreparerTest {
             fullPreferredWaitMs = 0L,
         )
     }
+
+    @Test
+    fun transientIncompletePcmRetriesAndRecoversWithoutClassicFallback() {
+        val scheduler = TestCoroutineScheduler()
+        val dispatcher = StandardTestDispatcher(scheduler)
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        val worker = Executors.newSingleThreadExecutor()
+        val execution = MixExecutor(PrepOnlyDeckAdapter())
+        val analyses = mapOf("A" to usableAnalysis("A"), "B" to usableAnalysis("B"))
+        val plans = AtomicInteger(0)
+        val outDecodes = AtomicInteger(0)
+        val inDecodes = AtomicInteger(0)
+        val preparer = pcmRetryPreparer(
+            scope, dispatcher, worker, analyses, plans,
+            decodeRegion = { track, from, to, rate ->
+                if (track.id == "A") {
+                    outDecodes.incrementAndGet()
+                    decodedRegion(track, from, to, rate)
+                } else if (inDecodes.incrementAndGet() == 1) {
+                    null
+                } else {
+                    decodedRegion(track, from, to, rate)
+                }
+            },
+        )
+        try {
+            preparer.attachExecutionBridge(execution)
+            val gen = execution.dispatch(MixEvent.NextKnown(PairKey("A", "B"), 10_000L, CoreDjLevel.CLUB)).first.generation
+            preparer.trigger(pcmRetryRequest(gen))
+            worker.submit {}.get(4, TimeUnit.SECONDS)
+            assertEquals(PrepState.PLANNED, preparer.state.value?.state)
+            assertNull(preparer.state.value?.lastRefusalReason)
+            assertNotNull(preparer.state.value?.outRegion)
+            assertTrue(execution.currentState() !is MixState.Failed)
+            val frozenPlanId = requireNotNull(execution.currentState().plan).planId
+
+            scheduler.runCurrent()
+            scheduler.advanceTimeBy(2_500L)
+            scheduler.runCurrent()
+            worker.submit {}.get(4, TimeUnit.SECONDS)
+
+            assertEquals(PrepState.PREPARED, preparer.state.value?.state)
+            assertTrue(execution.currentState() !is MixState.Failed)
+            assertEquals(frozenPlanId, execution.currentState().plan?.planId)
+            assertEquals(1, plans.get())
+            assertEquals(1, outDecodes.get())
+            assertEquals(2, inDecodes.get())
+        } finally {
+            preparer.release()
+            execution.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun exhaustedIncompletePcmEventuallyAbandonsWithPcmCoverageIncomplete() {
+        val scheduler = TestCoroutineScheduler()
+        val dispatcher = StandardTestDispatcher(scheduler)
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        val worker = Executors.newSingleThreadExecutor()
+        val execution = MixExecutor(PrepOnlyDeckAdapter())
+        val analyses = mapOf("A" to usableAnalysis("A"), "B" to usableAnalysis("B"))
+        val plans = AtomicInteger(0)
+        val preparer = pcmRetryPreparer(
+            scope, dispatcher, worker, analyses, plans,
+            decodeRegion = { _, _, _, _ -> null },
+        )
+        try {
+            preparer.attachExecutionBridge(execution)
+            val gen = execution.dispatch(MixEvent.NextKnown(PairKey("A", "B"), 10_000L, CoreDjLevel.CLUB)).first.generation
+            preparer.trigger(pcmRetryRequest(gen))
+            worker.submit {}.get(4, TimeUnit.SECONDS)
+            assertEquals(PrepState.PLANNED, preparer.state.value?.state)
+            assertTrue(execution.currentState() !is MixState.Failed)
+
+            for (delayMs in longArrayOf(2_500L, 4_000L, 6_000L)) {
+                scheduler.runCurrent()
+                scheduler.advanceTimeBy(delayMs)
+                scheduler.runCurrent()
+                worker.submit {}.get(4, TimeUnit.SECONDS)
+                assertEquals(PrepState.PLANNED, preparer.state.value?.state)
+                assertTrue(execution.currentState() !is MixState.Failed)
+            }
+            scheduler.runCurrent()
+            scheduler.advanceTimeBy(8_000L)
+            scheduler.runCurrent()
+            worker.submit {}.get(4, TimeUnit.SECONDS)
+
+            assertEquals(PrepState.IDLE, preparer.state.value?.state)
+            assertEquals(RefusalReason.PCM_COVERAGE_INCOMPLETE, preparer.state.value?.lastRefusalReason)
+            val failed = execution.currentState() as MixState.Failed
+            assertEquals(RefusalReason.PCM_COVERAGE_INCOMPLETE, failed.reason)
+            assertEquals(1, plans.get())
+        } finally {
+            preparer.release()
+            execution.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun computeDecodeWindowsKeepsSeekPaddingWhenCoreSpanExceeds40Seconds() {
+        val beat = 0.5
+        val outStart = 80.0
+        val plan = LoopMix.Plan(
+            out = LoopMix.Pick(outStart, outStart + 8.0, 4, beat, 120.0, 0.0, LoopMix.Check.MASK),
+            inn = LoopMix.Pick(8.0, 16.0, 4, beat, 120.0, 0.0, LoopMix.Check.MASK),
+            fold = 1.0,
+            enterBars = 4,
+            rampBars = 4,
+            exitBars = 4,
+            totalBars = 24,
+            outLoops = false,
+            inLoops = false,
+        )
+        val outA = usableAnalysis("A", bpm = 120.0, duration = 400.0)
+        val inA = usableAnalysis("B", bpm = 120.0, duration = 400.0)
+        val bounds = LoopMixSession.decodeRequirements(plan, 8_000, outA, inA, level = DjLevel.CLUB)
+        assertTrue(bounds.outTo - bounds.outFrom > AutomixV2Choreo.MAX_STEM_REGION_SEC)
+        val capped = StemWindowPlanner.paddedWindow(bounds.outFrom, bounds.outTo, 4.0, 400.0)
+        assertEquals(bounds.outTo - bounds.outFrom, capped.second - capped.first, 1e-6)
+        val (outWin, inWin) = StemWindowPlanner.computeDecodeWindows(
+            effectivePlan = plan,
+            exitWindowSec = null,
+            entryCueSec = plan.inn.loopStart,
+            outDurationSec = 400.0,
+            inDurationSec = 400.0,
+            outAnalysis = outA,
+            inAnalysis = inA,
+            sampleRate = 8_000,
+            level = DjLevel.CLUB,
+        )
+        assertTrue(outWin.first < bounds.outFrom - 0.5)
+        assertTrue(outWin.second > bounds.outTo + 0.5)
+        assertTrue(outWin.second - outWin.first > capped.second - capped.first + 1.0)
+        assertTrue(inWin.first < bounds.inFrom - 0.5)
+        assertTrue(inWin.second > bounds.inTo)
+    }
+
+    private fun pcmRetryRequest(gen: Long) = PrepRequest(
+        PrepTrack("A", 200.0),
+        PrepTrack("B", 200.0),
+        DjLevel.CLUB,
+        positionSec = 10.0,
+        sampleRate = 8_000,
+        machineGeneration = gen,
+    )
+
+    private fun pcmRetryPreparer(
+        scope: CoroutineScope,
+        dispatcher: CoroutineDispatcher,
+        worker: java.util.concurrent.ExecutorService,
+        analyses: Map<String, TrackAnalysis>,
+        plans: AtomicInteger,
+        decodeRegion: (PrepTrack, Double, Double, Int) -> LoopRegion?,
+    ): PairPreparer = PairPreparer(
+        scope = scope,
+        analysisFor = { analyses.getValue(it) },
+        analysisUpdates = MutableSharedFlow(),
+        canUseStems = { false },
+        capabilities = { 0 },
+        songMapFor = { id, analysis -> SongMaps.fromAnalysis(id, analysis) },
+        positionSecProvider = { 10.0 },
+        planSelector = TransitionPlanSelector { input ->
+            plans.incrementAndGet()
+            selectedTestPlan(input, testPlan(), "S5")
+        },
+        decodeRegion = decodeRegion,
+        separateStems = { _, _, _, _, _, _ -> error("PCM retry tests must not separate stems") },
+        mainDispatcher = dispatcher,
+        executor = worker,
+        fullStructureWaitMs = 0L,
+    )
 
     private class AtomicReferenceLatch {
         fun <T> await(timeoutMs: Long = 4_000L, predicate: () -> T?): T? {

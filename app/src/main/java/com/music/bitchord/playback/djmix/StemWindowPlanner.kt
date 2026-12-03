@@ -1,5 +1,6 @@
 package com.music.bitchord.playback.djmix
 
+import android.util.Log
 import androidx.media3.common.MediaItem
 import com.music.bitchord.djmix.core.contracts.DeckTarget as CoreDeckTarget
 import com.music.bitchord.djmix.core.contracts.MixOutcome
@@ -91,6 +92,18 @@ internal interface StemWindowHost {
     fun mixExecutor(): MixExecutor?
     fun onArtworkPrefetch(item: MediaItem)
     fun prepareRendererIfCurrent(gen: Long, useNoStemVariant: Boolean)
+
+    /**
+     * Queues another PCM decode for the same generation after a transient coverage miss.
+     * Returns false unless the host actually queued one, so fakes keep the terminal refusal.
+     */
+    fun schedulePcmRetry(
+        gen: Long,
+        request: PrepRequest,
+        reason: String,
+        nextAttempt: Int,
+        delayMs: Long,
+    ): Boolean = false
 }
 
 /**
@@ -107,6 +120,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
         rawOut: TrackAnalysis,
         rawIn: TrackAnalysis,
         reuseFrom: PreparedPair?,
+        pcmRetryAttempt: Int = 0,
     ) {
         fun isAborted(): Boolean = host.isAborted(gen)
         if (!admitDecode(gen, request)) return
@@ -123,6 +137,16 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
 
         // --- Stage 2: PLANNED ---
         val planStartMs = host.nowMs()
+        // A PCM retry must reuse the plan already frozen for this generation. Selecting again
+        // would mint a new plan id and MixMachine.onPlanFrozen would replace the admitted plan.
+        // Same-planId PlanFrozen is a no-op, but skipping the dispatch keeps the retry on decode.
+        val resumedFrom = reuseFrom?.takeIf {
+            pcmRetryAttempt > 0 &&
+                it.generation == gen &&
+                it.outId == request.outTrack.id &&
+                it.inId == request.inTrack.id &&
+                it.plan != null
+        }
         val caps = host.capabilities()
         val stemsAllowed = host.canUseStems() && AutomixV2Choreo.useStems &&
             ChoreoCaps.has(caps, ChoreoCaps.STEMS) && !request.preferNoStemVariant
@@ -154,8 +178,27 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             machineGeneration = gen,
             excludedRecipeIds = request.excludedRecipeIds,
         )
-        val selected = host.selectPlan(input)
-        val planMs = (host.nowMs() - planStartMs).coerceAtLeast(0L)
+        val selected = if (resumedFrom != null) {
+            SelectedPlan(
+                plan = resumedFrom.plan,
+                phraseScript = resumedFrom.phraseScript,
+                v2Prep = resumedFrom.v2Prep,
+                entryCueSec = resumedFrom.entryCueSec,
+                pathHint = resumedFrom.timings.path.ifBlank { "v2-native" },
+                straightRateMode = resumedFrom.straightRateMode,
+                transitionPlanV1 = resumedFrom.transitionPlanV1,
+                frozenRecipe = resumedFrom.frozenRecipe,
+                plannerOutAnalysis = resumedFrom.frozenOutAnalysisV3,
+                plannerInAnalysis = resumedFrom.frozenInAnalysisV3,
+            )
+        } else {
+            host.selectPlan(input)
+        }
+        val planMs = if (resumedFrom != null) {
+            resumedFrom.timings.planMs
+        } else {
+            (host.nowMs() - planStartMs).coerceAtLeast(0L)
+        }
         if (isAborted()) return
 
         if (selected == null || (selected.plan == null && selected.exitWindowSec == null)) {
@@ -221,8 +264,12 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
         } ?: selected.exitWindowSec?.endInclusive ?: (windowStartSec + 8.0)
         val entryCueSec = effectivePlan?.inn?.loopStart ?: selected.entryCueSec ?: 0.0
 
-        val planV1 = host.resolveTransitionPlanV1(selected, request, gen, outA, inA, selected.previewScript)
-        if (planV1 != null) {
+        val planV1 = if (resumedFrom != null) {
+            resumedFrom.transitionPlanV1
+        } else {
+            host.resolveTransitionPlanV1(selected, request, gen, outA, inA, selected.previewScript)
+        }
+        if (planV1 != null && resumedFrom == null) {
             host.mixExecutor()?.dispatch(MixEvent.PlanFrozen(planV1, gen))
             if (isAborted()) return
         }
@@ -264,7 +311,9 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             frozenInAnalysisV3 = selected.plannerInAnalysis,
             useNoStemVariant = request.preferNoStemVariant,
         )
-        host.publishIfCurrent(gen) { plannedPair }
+        if (resumedFrom == null) {
+            host.publishIfCurrent(gen) { plannedPair }
+        }
 
         val (outBounds, inBounds) = computeDecodeWindows(
             effectivePlan = effectivePlan,
@@ -307,6 +356,21 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             )
         }
         if (coverageReason != null) {
+            if (scheduleIncompletePcmRetry(
+                    gen = gen,
+                    request = request,
+                    planV1 = planV1,
+                    windowStartSec = windowStartSec,
+                    outBounds = outBounds,
+                    inBounds = inBounds,
+                    outRegion = outRegion,
+                    inRegion = inRegion,
+                    coverageReason = coverageReason,
+                    pcmRetryAttempt = pcmRetryAttempt,
+                )
+            ) {
+                return
+            }
             host.publishIfCurrent(gen) {
                 it.copy(
                     state = PrepState.IDLE,
@@ -596,6 +660,60 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             }
         }
 
+    /**
+     * Keeps the generation in [PrepState.PLANNED] and asks the host to decode again.
+     * Returns true only when a retry was queued. Otherwise the caller emits the terminal refusal.
+     */
+    private fun scheduleIncompletePcmRetry(
+        gen: Long,
+        request: PrepRequest,
+        planV1: TransitionPlanV1?,
+        windowStartSec: Double,
+        outBounds: Pair<Double, Double>,
+        inBounds: Pair<Double, Double>,
+        outRegion: LoopRegion?,
+        inRegion: LoopRegion?,
+        coverageReason: String,
+        pcmRetryAttempt: Int,
+    ): Boolean {
+        val rate = request.sampleRate.coerceAtLeast(1)
+        fun span(region: LoopRegion?): String {
+            if (region == null) return "null"
+            val end = region.start + region.left.size.toDouble() / rate
+            return "[${region.start}..$end]"
+        }
+        Log.w(
+            "BitChordMix",
+            "PCM coverage incomplete gen=$gen attempt=$pcmRetryAttempt reason=$coverageReason " +
+                "outNull=${outRegion == null} inNull=${inRegion == null} " +
+                "outDecoded=${span(outRegion)} outRequested=[${outBounds.first}..${outBounds.second}] " +
+                "inDecoded=${span(inRegion)} inRequested=[${inBounds.first}..${inBounds.second}]",
+        )
+        val livePosMs = (host.positionSec().coerceAtLeast(request.positionSec) * 1000.0).toLong()
+        val exitMs = planV1?.frozenExitMs ?: (windowStartSec * 1000.0).toLong()
+        val remainingBeforeCommitMs = exitMs - livePosMs - 16_000L
+        val delays = longArrayOf(2_500L, 4_000L, 6_000L, 8_000L)
+        if (pcmRetryAttempt < delays.size && remainingBeforeCommitMs > 12_000L) {
+            val delayMs = minOf(
+                delays[pcmRetryAttempt],
+                (remainingBeforeCommitMs - 10_000L).coerceAtLeast(1_500L),
+            )
+            // Stay PLANNED. IDLE plus PrepAbandoned is what locks the rest of the song into classic.
+            host.publishIfCurrent(gen) { cur ->
+                cur.copy(
+                    state = PrepState.PLANNED,
+                    outRegion = outRegion ?: cur.outRegion,
+                    inRegion = inRegion ?: cur.inRegion,
+                    timings = cur.timings.copy(fallbackReason = coverageReason),
+                )
+            }
+            if (host.schedulePcmRetry(gen, request, coverageReason, pcmRetryAttempt + 1, delayMs)) {
+                return true
+            }
+        }
+        return false
+    }
+
     private fun admitDecode(gen: Long, request: PrepRequest): Boolean {
         if (host.isAborted(gen)) return false
         if (host.awaitPrepThermalBudget(gen)) return true
@@ -837,8 +955,30 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                     maxOf(bounds.inTo, geom.requiredEnd)
                 }.getOrDefault(bounds.inTo)
 
-                val outWin = paddedWindow(bounds.outFrom, bounds.outTo, 2.0 * outBarSec, outDurationSec)
-                val inWin = paddedWindow(bounds.inFrom, actualInTo, 2.0 * inBarSec, inDurationSec)
+                // PCM decode keeps seek/resample margin even when the core is already at the
+                // 40s stem cap. Stem separation below still uses the default cap.
+                val outMaxRegion = maxOf(
+                    AutomixV2Choreo.MAX_STEM_REGION_SEC,
+                    (bounds.outTo - bounds.outFrom) + 4.0,
+                )
+                val inMaxRegion = maxOf(
+                    AutomixV2Choreo.MAX_STEM_REGION_SEC,
+                    (actualInTo - bounds.inFrom) + 4.0,
+                )
+                val outWin = paddedWindow(
+                    coreFrom = bounds.outFrom,
+                    coreTo = bounds.outTo,
+                    padSec = 2.0 * outBarSec,
+                    trackDurationSec = outDurationSec,
+                    maxRegionSec = outMaxRegion,
+                )
+                val inWin = paddedWindow(
+                    coreFrom = bounds.inFrom,
+                    coreTo = actualInTo,
+                    padSec = 2.0 * inBarSec,
+                    trackDurationSec = inDurationSec,
+                    maxRegionSec = inMaxRegion,
+                )
                 return outWin to inWin
             }
             val window = requireNotNull(exitWindowSec)
@@ -976,6 +1116,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
         internal fun barSeconds(bpm: Double, fallbackBeatSec: Double): Double =
             if (bpm.isFinite() && bpm > 1.0) (240.0 / bpm) else (fallbackBeatSec.takeIf { it > 0.05 } ?: 0.5) * 4.0
 
+        /** Overlap sent to SCNet. [paddedWindow] keeps [AutomixV2Choreo.MAX_STEM_REGION_SEC] here. */
         private fun overlapStemBounds(
             region: LoopRegion,
             regionEnd: Double,

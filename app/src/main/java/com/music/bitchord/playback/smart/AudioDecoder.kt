@@ -124,7 +124,10 @@ object AudioDecoder {
     ): Pair<StereoPcm, Double>? {
         val left = ArrayList<FloatArray>()
         val right = ArrayList<FloatArray>()
-        val decoded = decodeRaw(source, startSeconds, endSeconds, abort) { buffer, info, channels, _ ->
+        if (endSeconds <= startSeconds) return null
+        val seekStart = max(0.0, startSeconds - 0.25)
+        val decodeEnd = endSeconds + 0.25
+        val decoded = decodeRaw(source, seekStart, decodeEnd, abort) { buffer, info, channels, _ ->
             toStereo(buffer, info, channels, left, right)
         } ?: return null
         // handoff_pcm_before_protected_event: a decoder that starts up to 80 ms
@@ -140,6 +143,15 @@ object AudioDecoder {
                 stereoLeft = FloatArray(pad) + stereoLeft
                 stereoRight = FloatArray(pad) + stereoRight
                 startOut = 0.0
+            }
+        }
+        // Mid-track codec priming can still skip the requested opening samples.
+        if (startOut > startSeconds && startOut - startSeconds <= 0.15 && decoded.first > 0.0) {
+            val pad = kotlin.math.ceil((startOut - startSeconds) * decoded.first).toInt()
+            if (pad > 0) {
+                stereoLeft = FloatArray(pad) + stereoLeft
+                stereoRight = FloatArray(pad) + stereoRight
+                startOut -= pad / decoded.first
             }
         }
         return StereoPcm(stereoLeft, stereoRight, decoded.first) to startOut

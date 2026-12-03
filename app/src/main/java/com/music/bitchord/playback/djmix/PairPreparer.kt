@@ -357,6 +357,8 @@ class PairPreparer(
     private val analysisWaitLock = Any()
     private var analysisWaitJob: Job? = null
     private var analysisWaitStage: AnalysisWaitStage? = null
+    private val pcmRetryLock = Any()
+    private var pcmRetryJob: Job? = null
     private val historyLock = Any()
     private val recentRecipeIds = ArrayDeque<String>()
     private var transitionsSinceLastAbrupt: Int = 999
@@ -467,6 +469,14 @@ class PairPreparer(
                 sessionManager.prepareRenderer(frozenPair, useNoStemVariant = useNoStemVariant)
             }
         }
+
+        override fun schedulePcmRetry(
+            gen: Long,
+            request: PrepRequest,
+            reason: String,
+            nextAttempt: Int,
+            delayMs: Long,
+        ): Boolean = this@PairPreparer.schedulePcmRetry(gen, request, reason, nextAttempt, delayMs)
     }
     private val stemWindowPlanner = StemWindowPlanner(stemWindowHost)
 
@@ -1135,6 +1145,71 @@ class PairPreparer(
         analysisWaitJob?.cancel()
         analysisWaitJob = null
         analysisWaitStage = null
+        cancelPcmRetry(gen)
+    }
+
+    private fun cancelPcmRetry(gen: Long) = synchronized(pcmRetryLock) {
+        if (generation.get() != gen) return@synchronized
+        pcmRetryJob?.cancel()
+        pcmRetryJob = null
+    }
+
+    /**
+     * Re-enters decode for the same generation after a transient PCM miss.
+     * Does not bump [generation], so [MixEvent.PlanFrozen] is not issued again.
+     * Retries resume from the stored plan inside [StemWindowPlanner].
+     */
+    private fun schedulePcmRetry(
+        gen: Long,
+        request: PrepRequest,
+        reason: String,
+        nextAttempt: Int,
+        delayMs: Long,
+    ): Boolean {
+        if (released || delayMs <= 0L || generation.get() != gen) return false
+        synchronized(pcmRetryLock) {
+            if (released || generation.get() != gen) return false
+            pcmRetryJob?.cancel()
+            val job = scope.launch {
+                delay(delayMs)
+                val timer = coroutineContext[Job]
+                val resume = synchronized(pcmRetryLock) {
+                    val cur = _state.value
+                    val accept = !released && generation.get() == gen && pcmRetryJob === timer &&
+                        cur != null && cur.generation == gen && cur.state !in ACTIVE_EXECUTION_STATES
+                    if (pcmRetryJob === timer) pcmRetryJob = null
+                    if (accept) cur else null
+                } ?: return@launch
+                runCatching {
+                    executor.execute {
+                        if (released || generation.get() != gen) return@execute
+                        val live = _state.value
+                        if (live == null || live.generation != gen || live.state in ACTIVE_EXECUTION_STATES) return@execute
+                        stemWindowPlanner.planDecodeAndLaunchStems(
+                            gen = gen,
+                            request = request,
+                            initialTimings = live.timings,
+                            rawOut = live.outAnalysis ?: resume.outAnalysis ?: analysisFor(request.outTrack.id),
+                            rawIn = live.inAnalysis ?: resume.inAnalysis ?: analysisFor(request.inTrack.id),
+                            reuseFrom = resume,
+                            pcmRetryAttempt = nextAttempt,
+                        )
+                    }
+                }.onFailure { error ->
+                    if (released || generation.get() != gen) return@onFailure
+                    Log.w("BitChordMix", "PCM coverage retry could not run gen=$gen attempt=$nextAttempt", error)
+                    abandonPreparation(
+                        gen,
+                        request,
+                        RefusalReason.PCM_COVERAGE_INCOMPLETE,
+                        reason,
+                        FailureKind.DECODE_ERROR,
+                    )
+                }
+            }
+            pcmRetryJob = job
+            return true
+        }
     }
 
     private fun scheduleAnalysisWait(gen: Long, request: PrepRequest, stage: AnalysisWaitStage) {
@@ -1307,6 +1382,7 @@ class PairPreparer(
                 }
             }
             null, is MixState.Preparing, is MixState.Moved -> {
+                cancelPcmRetry(targetGen)
                 stemWindowPlanner.planDecodeAndLaunchStems(
                     gen = targetGen,
                     request = liveReq,
@@ -1365,6 +1441,14 @@ class PairPreparer(
             )
             override fun onArtworkPrefetch(item: MediaItem) = Unit
             override fun prepareRendererIfCurrent(gen: Long, useNoStemVariant: Boolean) = Unit
+
+            override fun schedulePcmRetry(
+                gen: Long,
+                request: PrepRequest,
+                reason: String,
+                nextAttempt: Int,
+                delayMs: Long,
+            ): Boolean = false
 
             override fun publishIfCurrent(gen: Long, transform: (PreparedPair) -> PreparedPair) {
                 if (isAborted(gen)) return

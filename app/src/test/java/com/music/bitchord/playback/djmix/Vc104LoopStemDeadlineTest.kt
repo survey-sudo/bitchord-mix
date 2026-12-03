@@ -38,7 +38,7 @@ class Vc104LoopStemDeadlineTest {
     private val frozenExitMs = 200_000L
     private val barMs = 2_000L
     private val commitAtMs = frozenExitMs - config.commitLeadMs(barMs)
-    private val deadlineMs = commitAtMs - 2_000L
+    private val deadlineMs = commitAtMs - 6_000L
 
     private fun loopPlan(): TransitionPlanV1 = TransitionPlanV1(
         planId = "plan-vc104-loop-carry",

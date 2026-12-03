@@ -23,24 +23,22 @@ data class MixMachineConfig(
      * Measured from the first elapsed observation of the planless stage, never refreshed by later
      * ticks, so retries and a frozen playhead cannot extend it. One adapter tick of slack.
      *
-     * Cold tracks have 35s for the analysis wait on the real call path
-     * (`PairPreparer.executePipeline` requests analysis and returns; this deadline is what
-     * terminalizes the generation if analysis never produces a usable plan). Tune from phone
-     * measurements, not from synthetic runs.
+     * Allows cold streamed tracks time for download and analysis before terminalizing a
+     * generation that never produces a usable plan.
      */
-    val planlessPrepDeadlineMs: Long = 35_000L,
+    val planlessPrepDeadlineMs: Long = 90_000L,
     /**
      * Monotonic budget (ms) for an already-requested renderer build, from the first tick where the
      * generation became renderer-eligible. The remaining commit lead may only SHORTEN it.
      */
-    val rendererPrepareDeadlineMs: Long = 15_000L,
+    val rendererPrepareDeadlineMs: Long = 45_000L,
     /**
-     * Hard monotonic cap (ms) on one admitted preparation generation, from its first elapsed
-     * observation. Bounds stages that are neither planless nor renderer-eligible (for example a
-     * frozen plan whose regions never arrive), where a far cue or a frozen playhead would otherwise
-     * leave PREPARING unbounded.
+     * Hard monotonic cap (ms) on preparation stages that are not renderer-eligible, from the first
+     * elapsed observation. Bounds stages such as a frozen plan whose regions never arrive. Once a
+     * renderer is eligible, [rendererPrepareDeadlineMs] governs its build; decoded stem plans with
+     * a no-stem variant degrade to that bounded renderer path instead of being abandoned here.
      */
-    val prepWallClockDeadlineMs: Long = 75_000L,
+    val prepWallClockDeadlineMs: Long = 180_000L,
 ) {
     init {
         require(commitPointBars >= 1) { "commitPointBars must be >= 1, got $commitPointBars" }

@@ -1,5 +1,6 @@
 package com.music.bitchord.playback.djmix
 
+import android.util.Log
 import com.music.bitchord.djmix.core.contracts.FailureKind
 import com.music.bitchord.djmix.core.machine.MixEvent
 import com.music.bitchord.playback.loopmix.LoopMixRenderer
@@ -95,9 +96,14 @@ internal class PreparedSessionManager(private val host: PreparedSessionHost) {
         val capturePlayerEpoch = host.mixExecutor()?.capturePreparationEpoch()
         val captureEnabled = capturePlayerEpoch != null
         var refusal: String? = null
+        val lockWaitStartedMs = host.nowMs()
         // vc104 PR-4: LoopMixSession.build() constructs the renderer and calls nativePrepare();
         // that is the third heavy job and must never overlap analysis or SCNet separation.
         val session = DjmixHeavyJobLock.withHeavyJobLock {
+            val lockWaitMs = (host.nowMs() - lockWaitStartedMs).coerceAtLeast(0L)
+            if (lockWaitMs > 500L) {
+                Log.w("BitChordMix", "renderer heavy-job lock waited ${lockWaitMs}ms gen=${frozen.generation} plan=$planId")
+            }
             if (frozen.straightRateMode != null) {
                 LoopMixSession.buildStraight(
                     prepared = frozen,

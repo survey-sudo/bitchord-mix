@@ -71,6 +71,13 @@ class MixPrepLifecycleTest {
 
     private fun MixState.generationOf(): Long = generation
 
+    @Test
+    fun defaultPreparationBudgetsAllowColdAnalysisAndRendererBuilds() {
+        assertEquals(90_000L, MixMachineConfig.DEFAULT.planlessPrepDeadlineMs)
+        assertEquals(45_000L, MixMachineConfig.DEFAULT.rendererPrepareDeadlineMs)
+        assertEquals(180_000L, MixMachineConfig.DEFAULT.prepWallClockDeadlineMs)
+    }
+
     // ---- 1. Planless preparation reaches a terminal outcome on a frozen playhead ---------------
 
 
@@ -110,7 +117,7 @@ class MixPrepLifecycleTest {
         // A long stream of ticks past the budget must not reset the stamp.
         var current = firstTick
         var firedAt: Long? = null
-        for (elapsed in 6_000L..60_000L step 1_000L) {
+        for (elapsed in 6_000L..120_000L step 1_000L) {
             val (next, _) = MixMachine.reduce(current, MixEvent.Tick(10_000L, true, elapsedMs = elapsed), config)
             current = next
             if (next is MixState.Failed) {
@@ -229,6 +236,64 @@ class MixPrepLifecycleTest {
         val failed = assertIs<MixState.Failed>(state, "frozen plan with no regions must not stay PREPARING")
         assertEquals(RefusalReason.COMMIT_DEADLINE_MISSED, failed.reason)
         assertTrue(elapsed >= 1_000L + config.prepWallClockDeadlineMs)
+    }
+
+    @Test
+    fun wallClockCapDegradesDecodedStemPlanInsteadOfAbandoningIt() {
+        val shortBudget = MixMachineConfig(
+            planlessPrepDeadlineMs = 1_000L,
+            rendererPrepareDeadlineMs = 2_000L,
+            prepWallClockDeadlineMs = 3_000L,
+        )
+        val gen = 1L
+        val stemPlan = plan(generation = gen).copy(
+            requiredStems = setOf(DeckStemRequirement(DeckTarget.OUT, StemKind.VOCALS)),
+            hasNoStemVariant = true,
+        )
+        var state: MixState = MixState.Preparing(
+            pair = pair,
+            generation = gen,
+            djLevel = DjLevel.CLUB,
+            plan = stemPlan,
+            regionsReady = true,
+            stemsReady = false,
+            stemsRequired = 1,
+            lastPositionMs = 10_000L,
+            isPlaying = true,
+        )
+        state = MixMachine.reduce(state, MixEvent.Tick(10_000L, true, elapsedMs = 1_000L), shortBudget).first
+
+        val (degradedState, effects) = MixMachine.reduce(
+            state,
+            MixEvent.Tick(10_000L, true, elapsedMs = 4_000L),
+            shortBudget,
+        )
+
+        val degraded = assertIs<MixState.Preparing>(degradedState)
+        assertTrue(degraded.regionsReady, "decoded regions must remain available")
+        assertTrue(degraded.usingNoStemVariant, "use the declared no-stem variant")
+        assertEquals(0, degraded.stemsRequired)
+        assertEquals(
+            listOf(MixEffect.PrepareRenderer(stemPlan.planId, gen, useNoStemVariant = true)),
+            effects.filterIsInstance<MixEffect.PrepareRenderer>(),
+        )
+        assertFalse(effects.any { it is MixEffect.CancelPrepare })
+        assertFalse(effects.any { it is MixEffect.Emit && it.telemetry.eventType == TelemetryEventType.MIX_FAILED })
+
+        val stillBuilding = MixMachine.reduce(
+            degraded,
+            MixEvent.Tick(10_000L, true, elapsedMs = 5_000L),
+            shortBudget,
+        )
+        assertIs<MixState.Preparing>(stillBuilding.first, "the renderer gets its configured build budget")
+        assertTrue(stillBuilding.second.none { it is MixEffect.CancelPrepare })
+
+        val rendererTimedOut = MixMachine.reduce(
+            stillBuilding.first,
+            MixEvent.Tick(10_000L, true, elapsedMs = 7_000L),
+            shortBudget,
+        )
+        assertEquals(RefusalReason.RENDERER_UNAVAILABLE, assertIs<MixState.Failed>(rendererTimedOut.first).reason)
     }
 
     // ---- 3. Paused: truthful status, no audio, no transport restart ----------------------------
