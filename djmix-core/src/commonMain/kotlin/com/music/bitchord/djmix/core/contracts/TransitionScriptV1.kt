@@ -514,6 +514,8 @@ data class TransitionScriptV1(
     val dropWindowMs: TimeRangeMs? = null,
     val renderGeometry: RenderGeometryV1? = null,
     val vc105Rack: Vc105RackConfig? = null,
+    val vc108Rack: Vc108RackConfig? = null,
+    val archetypeTechnique: DjTechnique? = null,
 ) {
     init {
         require(schema == 1) { "TransitionScriptV1 requires schema == 1, got $schema" }
@@ -521,5 +523,6 @@ data class TransitionScriptV1(
         require(sampleRateHz > 0) { "sampleRateHz must be positive, got $sampleRateHz" }
         require(outRegion.deck == DeckTarget.OUT) { "outRegion must target DeckTarget.OUT" }
         require(inRegion.deck == DeckTarget.IN) { "inRegion must target DeckTarget.IN" }
+        require(vc105Rack == null || vc108Rack == null) { "vc105 and vc108 racks are mutually exclusive" }
     }
 }

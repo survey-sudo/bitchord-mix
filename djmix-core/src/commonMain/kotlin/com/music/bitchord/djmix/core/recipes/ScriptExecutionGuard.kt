@@ -52,7 +52,8 @@ object ScriptExecutionGuard {
             is MixOutcome.Refused -> return result
             is MixOutcome.Failed -> return result
         }
-        return ChoreoGuard.validate(normalized, plan)
+        return ChoreoGuard.validate(normalized, plan,
+            swapsBass = plan.choreography?.bassSwap ?: !plan.recipeId.equals("S5", ignoreCase = true))
     }
 
     internal fun geometryRefusal(script: TransitionScriptV1, plan: TransitionPlanV1? = null): MixOutcome.Refused? {
@@ -226,6 +227,37 @@ object ScriptExecutionGuard {
         return null
     }
 
+    private fun vc108RackRefusal(script: TransitionScriptV1, geometry: RenderGeometryV1): MixOutcome.Refused? {
+        val rack = script.vc108Rack ?: return null
+        val sampleRate = script.sampleRateHz
+        val maxFrame = 1L shl 48
+        if (rack.beatSec !in .1..4.0 || rack.vocalUnmaskAmount !in 0f..1f || script.vc105Rack != null) {
+            return choreography("vc108_rack_values")
+        }
+        rack.vocalReleaseEndFrame?.let { frame ->
+            if (frame < 0 || frame / sampleRate.toDouble() + .45 > geometry.handoverMixSec + .001 ||
+                script.stems.none { it.deck == DeckTarget.OUT && it.stem == StemKind.VOCALS }
+            ) return choreography("vc108_vocal_release")
+        }
+        for ((config, deck) in listOf(rack.outgoing to geometry.out, rack.incoming to geometry.inbound)) {
+            if (config.bandGains?.let { it.size != 4 || it.any { gain -> gain !in 0f..4f } } == true ||
+                config.pitchSemitones !in -2f..2f || config.filterStartHz !in 20f..18_000f ||
+                config.filterEndHz !in 20f..18_000f || config.filterResonance !in .5f..3f ||
+                config.filterStartFrame !in -maxFrame..maxFrame || config.filterEndFrame !in config.filterStartFrame..maxFrame ||
+                config.echoSend !in 0f..1f || config.echoReturn !in 0f..1f || config.echoBeats !in .125f..2f ||
+                config.echoFeedback !in 0f..0.94f || config.hallSend !in 0f..1f || config.hallReturn !in 0f..1f ||
+                config.hallFreezeFrame?.let { it !in 0..maxFrame } == true
+            ) return choreography("vc108_deck_values")
+            config.tempoRamp?.let { ramp ->
+                if (ramp.startFrame < (-deck.prerollSec * sampleRate).roundToLong() - 1 ||
+                    ramp.endFrame > deck.knotFrames.last() || ramp.endFrame <= ramp.startFrame ||
+                    ramp.startRate !in MIN_RATE..MAX_RATE || ramp.endRate !in MIN_RATE..MAX_RATE
+                ) return choreography("vc108_tempo_ramp")
+            }
+        }
+        return null
+    }
+
     private fun contentRefusal(
         script: TransitionScriptV1,
         caps: Set<FxCapability>,
@@ -234,9 +266,10 @@ object ScriptExecutionGuard {
         val g = script.renderGeometry ?: return invalid("render_geometry_missing")
         val fx = script.fxParams
         val required = mutableSetOf<FxCapability>()
+        vc108RackRefusal(script, g)?.let { return it }
         if (script.stems.isNotEmpty()) required += FxCapability.STEMS
         if (script.loudness.enabled || script.dropWindowMs != null || script.loudness.dropBumpLu != 0f) required += FxCapability.LOUDNESS
-        if (script.loudness.truePeakLimiter) required += FxCapability.TRUE_PEAK
+        if (script.loudness.truePeakLimiter || script.vc108Rack?.truePeakLimiter == true) required += FxCapability.TRUE_PEAK
         if (!script.loudness.targetLufs.isFinite() || script.loudness.targetLufs <= -60f || script.loudness.targetLufs >= -3f ||
             !script.loudness.truePeakCeilingDbtp.isFinite() || script.loudness.truePeakCeilingDbtp !in -12f..-0.1f ||
             !script.loudness.dropBumpLu.isFinite() || script.loudness.dropBumpLu !in 0f..6f
@@ -270,9 +303,12 @@ object ScriptExecutionGuard {
             fx.pump?.let { it.enabled && !lane(it.deck, EnvelopeKind.PUMP_DEPTH) } == true
         ) return choreography("enabled_fx_missing_automation")
         for (envelope in script.envelopes) {
+            val clubDeck = script.vc108Rack?.let { if (envelope.deck == DeckTarget.OUT) it.outgoing else it.incoming }
             val present = when (envelope.kind) {
-                EnvelopeKind.ECHO_SEND -> fx.echo?.let { it.enabled && it.deck == envelope.deck } == true
-                EnvelopeKind.REVERB_SEND -> fx.reverb?.let { it.enabled && it.deck == envelope.deck } == true
+                EnvelopeKind.ECHO_SEND -> clubDeck?.let { it.echoReturn > 0f } == true ||
+                    fx.echo?.let { it.enabled && it.deck == envelope.deck } == true
+                EnvelopeKind.REVERB_SEND -> clubDeck?.let { it.hallReturn > 0f } == true ||
+                    fx.reverb?.let { it.enabled && it.deck == envelope.deck } == true
                 EnvelopeKind.FLANGER_WET -> fx.flanger?.let { it.enabled && it.deck == envelope.deck } == true
                 EnvelopeKind.PHASER_WET -> fx.phaser?.let { it.enabled && it.deck == envelope.deck } == true
                 EnvelopeKind.GATE_DEPTH -> fx.gate?.let { it.enabled && it.deck == envelope.deck } == true

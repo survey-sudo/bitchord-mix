@@ -7,6 +7,7 @@ import com.music.bitchord.djmix.core.contracts.RecipeV2
 import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.contracts.TransitionGeometry
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
+import com.music.bitchord.djmix.core.contracts.DjArchetypeFamily
 import com.music.bitchord.djmix.core.recipes.RecipeRegistry
 import com.music.bitchord.playback.loopmix.PlaybackDeckGeometry
 import com.music.bitchord.playback.loopmix.PlaybackGeometryQualification
@@ -337,7 +338,10 @@ object PlaybackPlanConcretizer {
             ?: outA.bpm.takeIf { it.isFinite() && it > 1.0 } ?: 120.0
         val inBpm = inA.headBeats?.bpm?.takeIf { it.isFinite() && it > 1.0 }
             ?: inA.bpm.takeIf { it.isFinite() && it > 1.0 } ?: outBpm
-        val rateMode = StraightRatePolicy.rateMode(outA, inA, input.djLevel)
+        val vc108Timing = v1.choreography?.takeIf { move ->
+            move.family == DjArchetypeFamily.TEMPO_BRIDGE || move.family == DjArchetypeFamily.CLEAN_PHRASE_HANDOVER
+        }?.let { LoopMix.Vc108Timing(v1.overlapDurationMs / 1000.0, it.outgoingRate, it.approachSeconds) }
+        val rateMode = if (vc108Timing != null) StraightRateMode.RATE_ONE else StraightRatePolicy.rateMode(outA, inA, input.djLevel)
         // These straight candidates were selected as beat-matched blends, not
         // permission to silently degrade to unrelated native-rate playback.
         if (v1.recipeId in setOf("S1", "S6", "C1", "C3", "C4", "F3", "F4", "F12") && rateMode != StraightRateMode.BEAT_MATCH) return null
@@ -353,7 +357,7 @@ object PlaybackPlanConcretizer {
 
         val bars = requestedBars
         if (bars !in 1..16 || v1.barDurationMs <= 0L ||
-            v1.overlapDurationMs != bars * v1.barDurationMs
+            (vc108Timing == null && v1.overlapDurationMs != bars * v1.barDurationMs)
         ) return null
         // PairPlanner freezes wall-clock bars at OUT tempo. Keep that master clock
         // throughout the overlap; beat-match IN to it, then the existing IN settle
@@ -380,6 +384,7 @@ object PlaybackPlanConcretizer {
             exitTailSeconds = echoTailSec,
             rung = v1.recipeName.ifBlank { "Straight" },
             alternativeKind = "v2-straight",
+            vc108Timing = vc108Timing,
         )
         val req = runCatching {
             PlaybackGeometryQualification.decodeRequirements(placed, input.sampleRate, outA, inA, rateMode, input.djLevel)

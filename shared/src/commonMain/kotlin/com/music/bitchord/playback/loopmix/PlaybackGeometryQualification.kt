@@ -262,9 +262,17 @@ object PlaybackGeometryQualification {
         val knots = PlaybackDeckGeometry.buildDeckKnots(plan, clock, sampleRate, outAnalysis, inAnalysis,
             !plan.outLoops && stop > clock.releaseAt + 1e-6, stop, tailRate, straightRateMode, level)
         val geometry = incomingGeometry(plan, clock, knots)
+        val timing = plan.vc108Timing
+        val regionTo = when {
+            timing != null -> maxOf(knots.outPositionsSec.maxOrNull()!!,
+                plan.out.loopStart + timing.approachSeconds * (1.0 + timing.outgoingRate) / 2 +
+                    (stop - timing.approachSeconds).coerceAtLeast(0.0) * timing.outgoingRate) + .5
+            straightRateMode != null -> knots.outPositionsSec.maxOrNull()!! + .5
+            else -> nominal.outTo
+        }
         return LoopMix.RegionBounds(
             maxOf(0.0, nominal.outFrom),
-            if (straightRateMode != null) knots.outPositionsSec.maxOrNull()!! + 0.5 else nominal.outTo,
+            regionTo,
             maxOf(0.0, nominal.inFrom),
             maxOf(nominal.inTo, geometry.handoverTrack + nominal.inTo - clock.elementTrackTime, geometry.requiredEnd),
         )

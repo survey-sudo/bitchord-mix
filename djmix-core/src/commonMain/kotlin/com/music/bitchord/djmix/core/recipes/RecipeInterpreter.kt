@@ -40,6 +40,13 @@ import com.music.bitchord.djmix.core.contracts.TransitionGeometry
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.contracts.TransitionScriptV1
 import com.music.bitchord.djmix.core.contracts.Vc105GracefulReleaseConfig
+import com.music.bitchord.djmix.core.contracts.DjArchetypeFamily
+import com.music.bitchord.djmix.core.contracts.DjTechnique
+import com.music.bitchord.djmix.core.contracts.Vc108Choreography
+import com.music.bitchord.djmix.core.contracts.Vc108DeckConfig
+import com.music.bitchord.djmix.core.contracts.Vc108FilterMode
+import com.music.bitchord.djmix.core.contracts.Vc108RackConfig
+import com.music.bitchord.djmix.core.contracts.Vc108TempoRamp
 import com.music.bitchord.djmix.core.contracts.Vc105RackConfig
 import com.music.bitchord.djmix.core.contracts.WaypointV2
 import com.music.bitchord.djmix.core.planner.CamelotKey
@@ -59,6 +66,33 @@ import kotlin.math.sin
  * compatibility/metadata/linter path and cannot execute until exact geometry is supplied.
  */
 object RecipeInterpreter {
+    fun freezeVc108DeckRates(plan: TransitionPlanV1, geometry: RenderGeometryV1, sampleRate: Int): RenderGeometryV1 {
+        val move = plan.choreography ?: return geometry
+        if (move.family != DjArchetypeFamily.TEMPO_BRIDGE) return geometry
+        if (geometry.out.loopEndFrame > geometry.out.loopStartFrame ||
+            geometry.inbound.loopEndFrame > geometry.inbound.loopStartFrame ||
+            geometry.out.knotFrames.size < 2 || geometry.inbound.knotFrames.size < 2 ||
+            geometry.out.knotPositions.isEmpty() || geometry.inbound.knotPositions.isEmpty()) return geometry
+        val outStart = geometry.out.knotPositions.first()
+        val inStart = geometry.inbound.knotPositions.first()
+        val hold = (plan.recipeParams["incomingHoldSec"] ?: 0.0) * sampleRate
+        val rampEnd = (move.approachSeconds * sampleRate).roundToLong().toDouble()
+        val outFrames = if (rampEnd > 0 && rampEnd < geometry.out.knotFrames.last())
+            (geometry.out.knotFrames + rampEnd).distinct().sorted() else geometry.out.knotFrames
+        val meanRate = (1 + move.outgoingRate) / 2
+        val outPositions = outFrames.map { frame ->
+            outStart + minOf(frame, rampEnd) * meanRate + (frame - rampEnd).coerceAtLeast(0.0) * move.outgoingRate
+        }
+        val inPositions = geometry.inbound.knotFrames.map { inStart + (it - hold).coerceAtLeast(0.0) }
+        val handoverTrackSec = geometry.inbound.regionStartSec + inPositions.last() / sampleRate
+        return geometry.copy(
+            out = geometry.out.copy(knotFrames = outFrames, knotPositions = outPositions),
+            inbound = geometry.inbound.copy(knotPositions = inPositions, fadeOutTrackSec = handoverTrackSec),
+            handoverTrackSec = handoverTrackSec,
+            incomingStartTrackSec = (handoverTrackSec - (geometry.handoverMixSec - geometry.incomingStartMixSec)).coerceAtLeast(0.0),
+        )
+    }
+
 
     private const val PREROLL_SEC: Double = 0.025
 
@@ -183,7 +217,11 @@ object RecipeInterpreter {
             recipe.id.equals("C4", ignoreCase = true) &&
             effectiveStems.any { it.deck == DeckTarget.OUT && it.stem == StemKind.VOCALS } &&
             effectiveStems.any { it.deck == DeckTarget.OUT && it.stem == StemKind.OTHER }
-        if (!useNoStemVariant && !isC4OutSplitTier) {
+        val hasOutgoingVocalSplit = effectiveStems.any { it.deck == DeckTarget.OUT && it.stem == StemKind.VOCALS }
+        val vc108ReleaseRequested = plan.choreography?.vocalFinishOffsetMs != null || plan.recipeParams["outVocalReleaseSec"] != null
+        val canUseVocalResidual = hasOutgoingVocalSplit && vc108ReleaseRequested &&
+            effectiveStems.any { it.deck == DeckTarget.OUT && it.stem == StemKind.OTHER }
+        if (!useNoStemVariant && !isC4OutSplitTier && !canUseVocalResidual) {
             if (geometry != null && effectiveStems.map { it.deck to it.stem }.toSet().size < recipe.requirements.minStemCount) {
                 return MixOutcome.Refused(RefusalReason.STEM_DUCK_UNAVAILABLE, "recipe_min_stem_count_unavailable")
             }
@@ -197,19 +235,27 @@ object RecipeInterpreter {
             }
         }
 
+        val legacyOutVocalRelease = plan.recipeParams["outVocalReleaseSec"]?.takeIf { it.isFinite() && it > 0.0 }
+        val vc108Move = plan.choreography?.let { move ->
+            if (move.vocalFinishOffsetMs == null && legacyOutVocalRelease != null && hasOutgoingVocalSplit) {
+                move.copy(vocalFinishOffsetMs = (legacyOutVocalRelease * 1000).roundToLong())
+            } else move
+        }
+        val actualMove = if (vc108Move?.requiresVocalStem == true && !hasOutgoingVocalSplit) {
+            vc108Move.copy(technique = DjTechnique.GROOVE_TRADE, requiresVocalStem = false, vocalFinishOffsetMs = null)
+        } else vc108Move
+        val synthesizeFaders = actualMove?.family in setOf(DjArchetypeFamily.TEMPO_BRIDGE, DjArchetypeFamily.CLEAN_PHRASE_HANDOVER)
         val compiler = Compiler(
             plan = plan,
             outRegion = outRegion,
             stems = effectiveStems,
             useNoStemVariant = useNoStemVariant,
-            isC4OutSplitTier = isC4OutSplitTier,
+            allowPartialStemLanes = isC4OutSplitTier || canUseVocalResidual,
             availableCapabilities = availableCapabilities,
-            stepList = stepList,
+            stepList = if (synthesizeFaders) emptyList() else stepList,
             geometry = geometry,
         )
-        for (step in stepList) {
-            compiler.apply(step)
-        }
+        if (!synthesizeFaders) for (step in stepList) compiler.apply(step)
         compiler.refusal?.let { return it }
 
         val outVocalReleaseSec = plan.recipeParams["outVocalReleaseSec"]
@@ -217,7 +263,11 @@ object RecipeInterpreter {
             ?.coerceIn(0.0, compiler.ctx.rSec)
 
         val safeOutEndSec = if (geometry != null) compiler.maxCoveredOutGainSec() else compiler.ctx.rSec
-        val rackConfig = if (geometry != null) {
+        val vc108Rack = if (geometry != null && actualMove != null) {
+            val result = buildVc108Rack(plan, geometry, actualMove, outRegion.sampleRateHz, hasOutgoingVocalSplit)
+            result ?: return MixOutcome.Refused(RefusalReason.HANDOFF_RENDER_BUDGET, "vc108_preroll_or_vocal_pcm_unavailable")
+        } else null
+        val rackConfig = if (geometry != null && vc108Rack == null) {
             buildVc105RackConfig(
                 recipe = recipe,
                 plan = plan,
@@ -232,14 +282,26 @@ object RecipeInterpreter {
             null
         }
         val graceful = rackConfig?.gracefulRelease
-        if (graceful != null) {
+        if (vc108Rack != null && actualMove != null) {
+            compiler.applyVc108Lanes(actualMove, vc108Rack, synthesizeFaders)
+        } else if (graceful != null) {
             compiler.applyNativeGracefulReleaseLanes(graceful, safeOutEndSec)
         } else if (outVocalReleaseSec != null) {
             compiler.applyGracefulOutgoingVocalRelease(outVocalReleaseSec, hasRack = rackConfig != null)
         }
 
         val preserveS3ProbeFilter = recipe.id.equals("S3", ignoreCase = true)
-        val finalFxParams = if (rackConfig != null) {
+        val finalFxParams = if (vc108Rack != null) {
+            val filtersInRack = vc108Rack.outgoing.filterMode != Vc108FilterMode.BYPASS ||
+                vc108Rack.incoming.filterMode != Vc108FilterMode.BYPASS
+            compiler.fxParams.copy(
+                echo = null, reverb = null, isolate = false,
+                sweep = compiler.fxParams.sweep.takeUnless { filtersInRack },
+                incomingSweep = compiler.fxParams.incomingSweep.takeUnless { filtersInRack },
+                outSvfQ = compiler.fxParams.outSvfQ.takeUnless { filtersInRack },
+                inSvfQ = compiler.fxParams.inSvfQ.takeUnless { filtersInRack },
+            )
+        } else if (rackConfig != null) {
             compiler.fxParams.copy(
                 echo = null,
                 reverb = null,
@@ -254,7 +316,17 @@ object RecipeInterpreter {
         } else {
             compiler.fxParams
         }
-        val finalEnvelopes = if (rackConfig != null) {
+        val finalEnvelopes = if (vc108Rack != null) {
+            compiler.orderedLanes().filter { lane ->
+                val deck = if (lane.deck == DeckTarget.OUT) vc108Rack.outgoing else vc108Rack.incoming
+                when (lane.kind) {
+                    EnvelopeKind.ECHO_SEND -> deck.echoReturn > 0f
+                    EnvelopeKind.REVERB_SEND -> deck.hallReturn > 0f
+                    else -> !lane.kind.isStem || effectiveStems.any { it.deck == lane.deck &&
+                        "STEM_${it.stem.name}" == lane.kind.name }
+                }
+            }
+        } else if (rackConfig != null) {
             val rawLanes = compiler.orderedLanes()
             val decksWithBassStem = rawLanes
                 .filter { it.kind == EnvelopeKind.STEM_BASS && !(graceful != null && it.deck == DeckTarget.OUT) }
@@ -304,6 +376,8 @@ object RecipeInterpreter {
             dropWindowMs = dropWindowMs,
             renderGeometry = geometry,
             vc105Rack = rackConfig,
+            vc108Rack = vc108Rack,
+            archetypeTechnique = actualMove?.technique?.takeIf { vc108Rack != null },
         )
 
         if (geometry != null) return ScriptExecutionGuard.validateFrozen(script, plan, availableCapabilities)
@@ -355,12 +429,67 @@ object RecipeInterpreter {
         }
     }
 
+    private fun buildVc108Rack(
+        plan: TransitionPlanV1,
+        geometry: RenderGeometryV1,
+        move: Vc108Choreography,
+        sampleRate: Int,
+        hasOutgoingVocalSplit: Boolean,
+    ): Vc108RackConfig? {
+        val out = geometry.out
+        val releaseSec = plan.overlapDurationMs / 1000.0
+        val swapSec = (plan.swapDownbeatMs - plan.frozenExitMs) / 1000.0
+        val beatSec = plan.barDurationMs / (4000.0 * move.outgoingRate)
+        fun frame(sec: Double) = (sec * sampleRate).roundToLong()
+        val approach = if (move.approachSeconds > 0 && kotlin.math.abs(move.outgoingRate - 1.0) > 1e-6) {
+            val rampEnd = frame(move.approachSeconds)
+            if (frame(ctxHold(plan)) != rampEnd || rampEnd >= frame(releaseSec) ||
+                out.knotFrames.none { it == rampEnd.toDouble() }) return null
+            Vc108TempoRamp(0, rampEnd, endRate = move.outgoingRate)
+        } else null
+        val vocalFinish = move.vocalFinishOffsetMs?.takeIf { hasOutgoingVocalSplit }?.let { millis ->
+            val endSec = millis / 1000.0 + .450
+            val required = out.knotPositions.first() + endSec * sampleRate * move.outgoingRate
+            if (millis < 0 || endSec > geometry.handoverMixSec + .001 || required >= out.frameCount) return null
+            frame(millis / 1000.0)
+        }
+        val soft = plan.djLevel == DjLevel.SUBTLE
+        val wash = move.harmonicWash
+        val split = move.technique == DjTechnique.SPLIT_MID_SWEEP
+        val echo = wash || vocalFinish != null || move.technique == DjTechnique.LOOP_TEASE
+        val hall = wash && (!soft || move.technique == DjTechnique.DUB_ECHO_FREEZE)
+        val flatLr4 = List(4) { 1f }.takeIf { move.bassSwap || move.technique == DjTechnique.VELVET_BLEND }
+        return Vc108RackConfig(
+            beatSec = beatSec.coerceIn(.1, 4.0),
+            vocalUnmaskAmount = if (vocalFinish != null) .45f else 0f,
+            vocalReleaseEndFrame = vocalFinish,
+            outgoing = Vc108DeckConfig(
+                bandGains = flatLr4,
+                filterMode = when { wash -> Vc108FilterMode.HPF; split -> Vc108FilterMode.SPLIT_MID; else -> Vc108FilterMode.BYPASS },
+                filterStartHz = if (wash) 20f else 420f,
+                filterEndHz = if (wash) 680f else 1_250f,
+                filterStartFrame = if (wash) frame((swapSec - .10).coerceAtLeast(-out.prerollSec)) else 0,
+                filterEndFrame = if (wash) frame((swapSec + .06).coerceAtMost(releaseSec)) else frame(releaseSec),
+                filterResonance = if (split) .95f else .707f,
+                echoSend = if (echo) .7f else 0f, echoReturn = if (echo) (if (soft) .24f else .42f) else 0f,
+                echoBeats = move.echoBeats, echoFeedback = if (soft) .34f else .46f,
+                hallSend = if (hall) .45f else 0f, hallReturn = if (hall) (if (soft) .16f else .31f) else 0f,
+                hallFreezeFrame = if (hall) frame((swapSec + .09).coerceAtMost(releaseSec)) else null,
+                tempoRamp = approach, pitchSemitones = plan.outgoingPitchSemitones.coerceIn(-2, 2).toFloat(),
+            ),
+            incoming = Vc108DeckConfig(bandGains = flatLr4,
+                pitchSemitones = if (move.family == DjArchetypeFamily.TEMPO_BRIDGE) 0f else plan.incomingPitchSemitones.coerceIn(-2, 2).toFloat()),
+        )
+    }
+
+    private fun ctxHold(plan: TransitionPlanV1): Double = plan.recipeParams["incomingHoldSec"] ?: 0.0
+
     private class Compiler(
         private val plan: TransitionPlanV1,
         private val outRegion: AudioRegionRef,
         private val stems: List<StemRegionRef>,
         private val useNoStemVariant: Boolean,
-        private val isC4OutSplitTier: Boolean,
+        private val allowPartialStemLanes: Boolean,
         private val availableCapabilities: Set<FxCapability>,
         stepList: List<RecipeStepV2>,
         private val geometry: RenderGeometryV1?,
@@ -422,6 +551,63 @@ object RecipeInterpreter {
 
         fun orderedLanes(): List<EnvelopeLane> = lanes.values.toList()
 
+        fun applyVc108Lanes(move: Vc108Choreography, rack: Vc108RackConfig, synthesizeFaders: Boolean) {
+            val release = ctx.rSec
+            if (synthesizeFaders || move.technique == DjTechnique.VELVET_BLEND || move.energyCompensationDb != 0.0) {
+                val fadeStart = if (synthesizeFaders) ctx.aSec else 0.0
+                for (deck in DeckTarget.entries) {
+                    val times = (listOf(0.0) + (0..16).map { fadeStart + (release - fadeStart) * it / 16.0 }).distinct()
+                    val values = times.map { time ->
+                        val phase = ((time - fadeStart) / (release - fadeStart).coerceAtLeast(1e-6)).coerceIn(0.0, 1.0) * PI / 2
+                        val gain = if (deck == DeckTarget.OUT) cos(phase) else sin(phase)
+                        val lift = 10.0.pow(move.energyCompensationDb * sin(phase * 2) / 20.0)
+                        (gain * lift).toFloat()
+                    }
+                    lanes[deck to EnvelopeKind.GAIN] = EnvelopeLane(deck, EnvelopeKind.GAIN, times, values)
+                }
+            }
+            for (deck in DeckTarget.entries) {
+                lanes.remove(deck to EnvelopeKind.STEM_BASS)
+                lanes.remove(deck to EnvelopeKind.LOW_DB)
+                if (move.bassSwap && release > .004) {
+                    val center = ctx.sSec.coerceIn(.001, release - .001)
+                    val edge = minOf(.025, center / 2, (release - center) / 2)
+                    val times = listOf(0.0, center - edge, center + edge, release)
+                    val db = if (deck == DeckTarget.OUT) listOf(0f, 0f, -32f, -32f) else listOf(-32f, -32f, 0f, 0f)
+                    lanes[deck to EnvelopeKind.LOW_DB] = EnvelopeLane(deck, EnvelopeKind.LOW_DB, times, db)
+                }
+            }
+            if (rack.outgoing.filterMode != Vc108FilterMode.BYPASS) {
+                for (deck in DeckTarget.entries) for (kind in listOf(EnvelopeKind.HIGH_PASS_HZ, EnvelopeKind.LOW_PASS_HZ,
+                    EnvelopeKind.FILTER_KNOB, EnvelopeKind.FILTER_RES)) lanes.remove(deck to kind)
+            }
+            if (rack.vocalReleaseEndFrame != null) lanes.remove(DeckTarget.OUT to EnvelopeKind.STEM_VOCALS)
+            if (rack.vocalReleaseEndFrame == null && move.outgoingVocalMuteMs != null &&
+                stems.any { it.deck == DeckTarget.OUT && it.stem == StemKind.VOCALS }
+            ) {
+                val end = (move.outgoingVocalMuteMs / 1000.0).coerceIn(.025, release)
+                lanes[DeckTarget.OUT to EnvelopeKind.STEM_VOCALS] = EnvelopeLane(DeckTarget.OUT, EnvelopeKind.STEM_VOCALS,
+                    listOf(0.0, end - .020, end), listOf(1f, 1f, 0f))
+            }
+            if (move.incomingVocalDelayMs > 0 && stems.any { it.deck == DeckTarget.IN && it.stem == StemKind.VOCALS }) {
+                val end = (move.incomingVocalDelayMs / 1000.0).coerceIn(.025, release)
+                lanes[DeckTarget.IN to EnvelopeKind.STEM_VOCALS] = EnvelopeLane(DeckTarget.IN, EnvelopeKind.STEM_VOCALS,
+                    listOf(0.0, end - .020, end), listOf(0f, 0f, 1f))
+            }
+            if (rack.outgoing.echoReturn > 0 || rack.outgoing.hallReturn > 0) {
+                val stop = minOf(ctx.outStopSec, maxOf(release,
+                    rack.vocalReleaseEndFrame?.let { it.toDouble() / outRegion.sampleRateHz + .450 } ?: 0.0))
+                for (kind in listOf(EnvelopeKind.ECHO_SEND, EnvelopeKind.REVERB_SEND)) {
+                    val enabled = if (kind == EnvelopeKind.ECHO_SEND) rack.outgoing.echoReturn > 0 else rack.outgoing.hallReturn > 0
+                    if (!enabled) continue
+                    val start = if (synthesizeFaders) (ctx.sSec - ctx.beatSec * .5).coerceIn(0.0, stop * .7) else 0.0
+                    lanes[DeckTarget.OUT to kind] = EnvelopeLane(DeckTarget.OUT, kind,
+                        (listOf(0.0) + listOf(start, minOf(start + .025, stop * .75), stop * .8, stop)).distinct(),
+                        if (start > 0.0) listOf(0f, 0f, 1f, 1f, 0f) else listOf(0f, 1f, 1f, 0f))
+                }
+            }
+        }
+
         fun apply(step: RecipeStepV2) {
             if (refusal != null) return
             when (step) {
@@ -438,7 +624,7 @@ object RecipeInterpreter {
             if (step.kind.isStem) {
                 val stemKind = ChoreoGuard.stemKindFor(step.kind) ?: return
                 if (useNoStemVariant || stems.none { it.deck == step.deck && it.stem == stemKind }) {
-                    if (isC4OutSplitTier && !useNoStemVariant) {
+                    if (allowPartialStemLanes && !useNoStemVariant) {
                         return
                     }
                     if (geometry != null) refusal = MixOutcome.Refused(

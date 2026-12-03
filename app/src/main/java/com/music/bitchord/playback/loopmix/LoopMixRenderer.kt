@@ -1,6 +1,13 @@
 package com.music.bitchord.playback.loopmix
 
 import android.util.Log
+import com.music.bitchord.djmix.core.contracts.AcousticProbeSource
+import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
+import com.music.bitchord.djmix.core.contracts.Vc108RackConfig
+import com.music.bitchord.djmix.core.planner.AcousticProbe
+import com.music.bitchord.djmix.core.planner.AcousticProbeProvider
+import com.music.bitchord.djmix.core.planner.AcousticProbeWindow
+import com.music.bitchord.djmix.core.planner.PlannerRequest
 import com.music.bitchord.playback.djmix.AudioThread
 import com.music.bitchord.playback.djmix.MainThread
 import com.music.bitchord.playback.djmix.PrepThread
@@ -113,6 +120,7 @@ class LoopMixRenderer internal constructor(
         fun setEnvelope(index: Int, kind: Int, times: DoubleArray, values: FloatArray, exponential: Boolean) = Unit
         fun setLoudnessMatch(enabled: Boolean, targetLufs: Float) = Unit
         fun setTruePeakLimiter(enabled: Boolean) = Unit
+        fun setVc108Rack(rack: Vc108RackConfig): Boolean = true
         fun setTruePeakCeilingDb(ceilingDbtp: Float) = Unit
         fun setPhaserEx(index: Int, rateBeats: Double, depth: Float, feedback: Float, stages: Int, stereoOffsetDeg: Float) = Unit
         fun setPhaser(index: Int, rateBeats: Double, depth: Float, feedback: Float) = Unit
@@ -516,6 +524,34 @@ class LoopMixRenderer internal constructor(
         else nativeSetTruePeakCeilingDb(handle, ceilingDbtp)
     }
 
+    @PrepThread
+    fun setVc108Rack(rack: Vc108RackConfig): Boolean = withHandle(false) { handle ->
+        synchronized(captureSetupLock) {
+            if (captureConfigurationFrozen) return@synchronized false
+            if (readout != null) return@synchronized readout.setVc108Rack(rack)
+            if (!nativeSetVc108Rack(handle, rack.beatSec, rack.vocalUnmaskAmount, rack.truePeakLimiter,
+                    rack.vocalReleaseEndFrame ?: -1L)) return@synchronized false
+            listOf(rack.outgoing, rack.incoming).withIndex().all { (index, config) ->
+                val ramp = config.tempoRamp
+                nativeSetVc108Deck(handle, index, config.bandGains?.toFloatArray(), config.filterMode.nativeId,
+                    config.filterStartHz, config.filterEndHz, config.filterStartFrame, config.filterEndFrame,
+                    config.filterResonance, config.echoSend, config.echoReturn, config.echoBeats, config.echoFeedback,
+                    config.hallSend, config.hallReturn, config.hallFreezeFrame ?: -1L,
+                    ramp?.startFrame ?: 0L, ramp?.endFrame ?: 0L, ramp?.startRate ?: 1.0,
+                    ramp?.endRate ?: 1.0, ramp?.sCurve ?: true, config.pitchSemitones)
+            }
+        }
+    }
+
+    @PrepThread
+    fun renderAcousticProbe(startFrame: Long, frameCount: Long): AcousticProbe? = withHandle(null) { handle ->
+        synchronized(captureSetupLock) {
+            if (captureConfigurationFrozen || readout != null || frameCount <= 0) return@synchronized null
+            nativeRenderAcousticProbe(handle, startFrame, frameCount)?.let(AcousticProbeWindow::decodeNative)
+                ?.takeIf { it.isNotEmpty() }?.let { AcousticProbe(sampleRate, it, AcousticProbeSource.NATIVE_PCM) }
+        }
+    }
+
     /** Configures the vc105 DJ FX rack (profile, timing, pitch morph, wet levels, unmasking, 4-band isolator, optional graceful phrase release). */
     @PrepThread
     fun setVc105Rack(
@@ -859,6 +895,27 @@ class LoopMixRenderer internal constructor(
         @JvmStatic private external fun nativeReadFrozenCapture(
             handle: Long, outInterleaved: FloatArray, maxFrames: Int,
         ): Int
+        fun acousticProbeProvider(
+            openCandidate: (PlannerRequest, TransitionPlanV1) -> LoopMixRenderer?,
+        ): AcousticProbeProvider = AcousticProbeProvider { request, plan ->
+            openCandidate(request, plan)?.use { renderer ->
+                val frames = (plan.overlapDurationMs + 2_000) * renderer.sampleRate / 1_000
+                renderer.renderAcousticProbe(-renderer.sampleRate.toLong(), frames)
+            }
+        }
+
+        @JvmStatic private external fun nativeSetVc108Rack(
+            handle: Long, beatSec: Double, vocalUnmaskAmount: Float, truePeakLimiter: Boolean, vocalReleaseEndFrame: Long,
+        ): Boolean
+        @JvmStatic private external fun nativeSetVc108Deck(
+            handle: Long, index: Int, bandGains: FloatArray?, filterMode: Int,
+            filterStartHz: Float, filterEndHz: Float, filterStartFrame: Long, filterEndFrame: Long, filterResonance: Float,
+            echoSend: Float, echoReturn: Float, echoBeats: Float, echoFeedback: Float,
+            hallSend: Float, hallReturn: Float, hallFreezeFrame: Long,
+            rampStartFrame: Long, rampEndFrame: Long, startRate: Double, endRate: Double, sCurve: Boolean, pitchSemitones: Float,
+        ): Boolean
+        @JvmStatic private external fun nativeRenderAcousticProbe(handle: Long, startFrame: Long, frameCount: Long): DoubleArray?
+
         @JvmStatic private external fun nativeSetVc105Rack(
             handle: Long, profile: String, beatSec: Double, swapSec: Double, endSec: Double,
             rootHz: Double, outPitchSemi: Double, inPitchSemi: Double,

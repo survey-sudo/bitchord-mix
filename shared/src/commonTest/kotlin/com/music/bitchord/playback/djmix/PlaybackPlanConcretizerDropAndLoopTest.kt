@@ -2,6 +2,7 @@ package com.music.bitchord.playback.djmix
 
 import com.music.bitchord.djmix.core.contracts.AnalysisLevel
 import com.music.bitchord.djmix.core.contracts.DjLevel as CoreDjLevel
+import com.music.bitchord.djmix.core.contracts.DjTechnique
 import com.music.bitchord.djmix.core.contracts.MixOutcome
 import com.music.bitchord.djmix.core.contracts.PhraseBoundaryV3
 import com.music.bitchord.djmix.core.contracts.SectionType
@@ -38,7 +39,64 @@ import kotlin.test.assertTrue
 class PlaybackPlanConcretizerDropAndLoopTest {
     private val sampleRate = 48_000
 
-    private fun dropSectionTrack(id: String, bpm: Double): TrackAnalysisV3 {
+    @Test
+    fun vc108ShortBridgePreservesExactClockAndDecodesTheApproachLead() {
+        fun exactGrid(id: String, bpm: Double): TrackAnalysisV3 {
+            val track = dropSectionTrack(id, bpm, lateDrop = false)
+            val beats = track.beatsMs.indices.map { (it * 60_000.0 / bpm).roundToLong() }
+                .takeWhile { it < track.durationMs }
+            return track.copy(beatsMs = beats, downbeatsMs = beats.filterIndexed { index, _ -> index % 4 == 0 })
+        }
+        val outgoing = exactGrid("out", 86.0)
+        val incoming = exactGrid("in", 126.0)
+        val choice = assertNotNull(PairPlanner.planPortfolio(PlannerRequest(
+            1, outgoing, incoming, djLevel = CoreDjLevel.CLUB, positionMs = 40_000, preferNoStemVariant = true,
+        )).winner)
+        assertEquals(DjTechnique.POLYRHYTHMIC_ECHO_LOCK, choice.choreography?.technique)
+        val outLegacy = legacyTrack("out", 86.0)
+        val inLegacy = legacyTrack("in", 126.0)
+        val input = PlaybackPlanConcretizer.Input(
+            outAnalysis = outLegacy, inAnalysis = inLegacy, outId = "out", inId = "in",
+            sampleRate = sampleRate, djLevel = SharedDjLevel.CLUB, preferStraight = true,
+            outSongMap = null, inSongMap = null, sungOut = null, sungIn = null, positionSec = 40.0,
+            albumOrder = false, stemsExpected = false,
+        )
+        val config = PlaybackChoreoPreparation.Configuration(
+            enabled = true, overridePhraseScripts = true, retimeEntry = true, seed = 1L, geometryLevel = input.djLevel,
+        )
+        val history = PlaybackChoreoPreparation.History(moves = emptyList(), recipes = emptyList())
+        val concrete = assertNotNull(PlaybackPlanConcretizer.buildConcreteFromPlanV1(choice, input, 240.0, 240.0, config, history))
+        val plan = assertNotNull(concrete.plan, concrete.fallbackReason)
+        val clock = LoopMix.Clock(plan)
+        assertEquals(12.300, clock.releaseAt, 1e-9)
+        assertTrue(plan.nativeIncoming)
+        val runtime = assertNotNull(concrete.transitionPlanV1)
+        assertEquals(12.0, runtime.recipeParams["incomingHoldSec"])
+        val rateMode = concrete.straightRateMode
+        val stop = PlaybackChoreoPreparation.outgoingStopAt(plan, clock)
+        val bounds = PlaybackGeometryQualification.decodeRequirements(plan, sampleRate, outLegacy, inLegacy,
+            rateMode, SharedDjLevel.CLUB)
+        assertTrue(bounds.outTo > plan.out.loopStart + 12 * (1 + 84.0 / 86.0) / 2)
+        val knots = PlaybackDeckGeometry.buildDeckKnots(plan, clock, sampleRate, outLegacy, inLegacy,
+            stop > clock.releaseAt, stop, 1.0, rateMode, SharedDjLevel.CLUB)
+        assertTrue(bounds.outTo >= knots.outPositionsSec.max() + .5)
+        val outRegion = region(bounds.outFrom, bounds.outTo)
+        val inRegion = region(bounds.inFrom, bounds.inTo)
+        val rawGeometry = CanonicalGeometryBuilder.canonicalGeometry(plan, clock, knots, outRegion, inRegion,
+            sampleRate, 1f, highQuality = true, outStopAtSec = stop)
+        val geometry = RecipeInterpreter.freezeVc108DeckRates(runtime, rawGeometry, sampleRate)
+        val (outRef, inRef) = CanonicalGeometryBuilder.canonicalRegionRefs(
+            runtime.outTrackId, runtime.inTrackId, outRegion, inRegion, sampleRate, geometry,
+        )
+        val recipe = assertNotNull(concrete.frozenRecipe)
+        val result = RecipeInterpreter.compileFrozen(recipe, runtime, geometry, outRef, inRef, useNoStemVariant = true)
+        val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(result, "$result").value
+        val ramp = assertNotNull(script.vc108Rack?.outgoing?.tempoRamp)
+        assertEquals(0L, ramp.startFrame)
+        assertEquals(12L * sampleRate, ramp.endFrame)
+    }
+
+    private fun dropSectionTrack(id: String, bpm: Double, lateDrop: Boolean = id == "out"): TrackAnalysisV3 {
         val durationMs = 240_000L
         val barMs = (240_000.0 / bpm).roundToLong().coerceAtLeast(1000L)
         val beatMs = barMs / 4L
@@ -60,8 +118,8 @@ class PlaybackPlanConcretizerDropAndLoopTest {
                     sec(0, 16, SectionType.INTRO, 0.5f),
                     sec(16, dropBar, SectionType.CHORUS, 0.8f),
                     sec(dropBar, 40, SectionType.DROP, 0.9f),
-                    sec(40, if (id == "out") 96 else totalBars, SectionType.OUTRO, 0.5f),
-                ) + if (id == "out") listOf(
+                    sec(40, if (lateDrop) 96 else totalBars, SectionType.OUTRO, 0.5f),
+                ) + if (lateDrop) listOf(
                     sec(96, 100, SectionType.DROP, 0.9f),
                     sec(100, totalBars, SectionType.OUTRO, 0.5f),
                 ) else emptyList(),

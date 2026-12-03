@@ -9,6 +9,7 @@ import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.contracts.TempoKnot
 import com.music.bitchord.djmix.core.contracts.TransitionGeometry
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
+import com.music.bitchord.djmix.core.contracts.TransitionPortfolio
 import com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard
 import kotlin.math.abs
 import kotlin.math.min
@@ -69,6 +70,30 @@ object PairPlanner {
     fun plan(
         request: PlannerRequest,
         catalog: List<RecipeCatalogEntry> = BuiltInRecipeCatalog.entries,
+    ): MixOutcome<TransitionPlanV1> {
+        if (!ArchetypeChoreographer.isEnabled(request)) return rank(request, catalog)
+        val portfolio = planPortfolio(request, catalog, maxCandidates = 1)
+        return portfolio.winner?.let { MixOutcome.Ok(it) } ?: MixOutcome.Refused(
+            portfolio.refusalReason ?: RefusalReason.CHOREOGRAPHY_UNAVAILABLE,
+            portfolio.refusalDetail ?: "No verified choreography",
+        )
+    }
+
+    fun planPortfolio(
+        request: PlannerRequest,
+        catalog: List<RecipeCatalogEntry> = BuiltInRecipeCatalog.entries,
+        maxCandidates: Int = 3,
+    ): TransitionPortfolio {
+        val ranked = ArrayList<TransitionPlanV1>()
+        val result = rank(request, catalog, ranked)
+        return ArchetypeChoreographer.portfolio(request, catalog, ranked, maxCandidates.coerceIn(0, 3),
+            (result as? MixOutcome.Refused)?.let { it.reason to it.detail })
+    }
+
+    private fun rank(
+        request: PlannerRequest,
+        catalog: List<RecipeCatalogEntry>,
+        portfolio: MutableList<TransitionPlanV1>? = null,
     ): MixOutcome<TransitionPlanV1> {
         if (!request.outTrack.isUsable || !request.inTrack.isUsable) {
             return MixOutcome.Refused(
@@ -158,6 +183,8 @@ object PairPlanner {
             var bestCandidateRefusal: Pair<RefusalReason, String>? = null
 
             for (candidate in candidates) {
+                if (portfolio != null && (candidate.exitMs < request.outTrack.minSafeExitMs ||
+                        candidate.entryMs < request.inTrack.recommendedCueInMs)) continue
                 when (val verdict = PlacementEvaluator.evaluate(request, candidate, recipe, tempoDeltaPct, harmonyScore)) {
                     is PlacementVerdict.Rejected -> {
                         if (bestCandidateRefusal == null ||
@@ -266,6 +293,17 @@ object PairPlanner {
             safeEndMs = outSafeEnd,
             barMs = outBarMs,
         )
+
+        if (portfolio != null) {
+            val alternateRank = (listOf(winner) + ranked + rawBestPerRecipe.sortedByDescending { it.totalScore } +
+                bestAnyPerRecipe.sortedByDescending { it.totalScore }).distinctBy {
+                Triple(it.recipe.id, it.candidate.exitMs, it.candidate.entryMs)
+            }
+            for (alternate in alternateRank) {
+                portfolio += buildPlan(request, alternate, tempoDeltaPct, topScores, false,
+                    findNextEligiblePhraseMs(request, alternate.candidate.exitMs, outBarMs), lastPhraseDownbeatMs)
+            }
+        }
 
         return MixOutcome.Ok(
             buildPlan(

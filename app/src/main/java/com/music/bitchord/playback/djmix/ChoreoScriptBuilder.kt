@@ -29,6 +29,7 @@ import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.RenderGeometryV1
 import com.music.bitchord.djmix.core.contracts.StemRegionRef
 import com.music.bitchord.djmix.core.contracts.Vc105RackConfig
+import com.music.bitchord.djmix.core.contracts.Vc108FilterMode
 import com.music.bitchord.djmix.core.recipes.RecipeInterpreter
 import com.music.bitchord.djmix.core.recipes.ScriptExecutionGuard
 
@@ -83,7 +84,18 @@ internal object ChoreoScriptBuilder {
 
     /** Execution telemetry comes from installed canonical FX, never a legacy preview. */
     internal fun canonicalFxNames(script: TransitionScriptV1): List<String> {
-        val rackFx = rackFxNames(script.vc105Rack)
+        val rackFx = script.vc108Rack?.let { rack ->
+            val decks = listOf(rack.outgoing, rack.incoming)
+            listOfNotNull(
+                "4-Band LR4 Isolator".takeIf { decks.any { it.bandGains != null } },
+                "Club Filter".takeIf { decks.any { it.filterMode != Vc108FilterMode.BYPASS } },
+                "Dub Echo".takeIf { decks.any { it.echoReturn > 0f } },
+                "Kick-Sidechained Hall".takeIf { decks.any { it.hallReturn > 0f } },
+                "Approach Tempo Ramp".takeIf { decks.any { it.tempoRamp != null } },
+                "Graceful Release v2".takeIf { rack.vocalReleaseEndFrame != null },
+                "Vocal Unmask EQ".takeIf { rack.vocalUnmaskAmount > 0f },
+            )
+        } ?: rackFxNames(script.vc105Rack)
         val legacyFx = with(script.fxParams) {
             listOfNotNull(
                 "Loop".takeIf { loop?.enabled == true }, "Roll".takeIf { roll?.enabled == true },
@@ -145,10 +157,11 @@ internal object ChoreoScriptBuilder {
             !effectivePlan.outLoops && outStop > clock.releaseAt + 1e-6,
             outStop, tailRate, straightRateMode, level,
         )
-        val geometry = canonicalGeometry(
+        val originalGeometry = canonicalGeometry(
             effectivePlan, clock, knots, outRegion, inRegion, sampleRate,
             inLevel, highQuality, outStop,
         )
+        val geometry = RecipeInterpreter.freezeVc108DeckRates(planV1, originalGeometry, sampleRate)
         val (outRef, inRef) = canonicalRegionRefs(
             planV1.outTrackId, planV1.inTrackId, outRegion, inRegion, sampleRate, geometry,
         )

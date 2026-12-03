@@ -60,6 +60,8 @@ data class TransitionPlanV1(
     val incomingKeyCamelot: String? = null,
     val outgoingPitchSemitones: Int = 0,
     val incomingPitchSemitones: Int = 0,
+    val choreography: Vc108Choreography? = null,
+    val acousticVerification: AcousticVerificationReport? = null,
 ) {
     init {
         require(schema == 1) { "TransitionPlanV1 requires schema == 1, got $schema" }

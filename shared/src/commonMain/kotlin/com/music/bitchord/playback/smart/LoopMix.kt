@@ -216,6 +216,8 @@ object LoopMix {
         val beats: Int get() = bars * 4
     }
 
+    data class Vc108Timing(val overlapSeconds: Double, val outgoingRate: Double, val approachSeconds: Double)
+
     data class Plan(
         val out: Pick,
         val inn: Pick,
@@ -290,6 +292,7 @@ object LoopMix {
         val handoff: MusicalHandoff? = null,
         /** Mix time for adopting the incoming player into the app session. */
         val adoptionAtOverrideSec: Double? = null,
+        val vc108Timing: Vc108Timing? = null,
     ) {
         /** The tempo the ramp arrives at, in outgoing beats per minute. */
         val targetBpm: Double get() = targetBpmOverride ?: (inn.bpm / fold)
@@ -756,7 +759,13 @@ object LoopMix {
 
         /** Beat k of the mix, for k in 0..beats + settleBeats. */
         val beatTimes: DoubleArray = DoubleArray(beats + settleBeats + 1).also { times ->
-            for (k in 0 until beats + settleBeats) times[k + 1] = times[k] + 60 / tempo(k)
+            val timing = plan.vc108Timing
+            if (timing == null || beats == 0) {
+                for (k in 0 until beats + settleBeats) times[k + 1] = times[k] + 60 / tempo(k)
+            } else {
+                for (k in 1..beats) times[k] = timing.overlapSeconds * k / beats
+                for (k in 1..settleBeats) times[beats + k] = timing.overlapSeconds + k * plan.inn.beatSec
+            }
         }
 
         val enterEnd: Double get() = beatTimes[rampFrom]
@@ -764,6 +773,7 @@ object LoopMix {
 
         /** Middle of the ramp: the app moves to the incoming song. */
         val handoffAt: Double get() = plan.handoff?.let { maxOf(it.outDryEnd.mixSec, it.inFullLevelMixSec) }
+            ?: plan.vc108Timing?.let { it.approachSeconds + (it.overlapSeconds - it.approachSeconds) / 2 }
             ?: beatTimes[(rampFrom + rampTo) / 2]
 
         /**

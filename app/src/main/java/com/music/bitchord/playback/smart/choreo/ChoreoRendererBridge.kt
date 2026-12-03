@@ -245,6 +245,9 @@ internal object ChoreoRendererBridge {
             renderer.setIsolate(LoopMixRenderer.OUT, true)
             renderer.setIsolate(LoopMixRenderer.IN, true)
         }
+        script.vc108Rack?.let { rack ->
+            check(renderer.setVc108Rack(rack)) { "Native renderer rejected vc108 rack settings" }
+        }
         script.vc105Rack?.let { rack ->
             val grace = rack.gracefulRelease
             renderer.setVc105Rack(

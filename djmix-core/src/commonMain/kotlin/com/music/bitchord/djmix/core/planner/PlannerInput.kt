@@ -61,6 +61,8 @@ data class PlannerRequest(
     val inDecodeRangeMs: TimeRangeMs? = null,
     val lyricsOut: List<LyricSpanMs> = emptyList(),
     val lyricsIn: List<LyricSpanMs> = emptyList(),
+    val upcomingTracks: List<UpcomingTrackSummary> = emptyList(),
+    @kotlinx.serialization.Transient val acousticProbeProvider: AcousticProbeProvider? = null,
 ) {
     init {
         require(generation >= 0L) { "generation must be non-negative, got $generation" }
