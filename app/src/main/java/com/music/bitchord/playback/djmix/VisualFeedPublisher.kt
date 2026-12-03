@@ -22,7 +22,10 @@ import com.music.bitchord.djmix.core.machine.MixMachineConfig
 import com.music.bitchord.djmix.core.machine.MixState
 import com.music.bitchord.djmix.core.machine.PairKey
 import com.music.bitchord.playback.loopmix.LoopMixSession
+import com.music.bitchord.playback.smart.CommittedExecutionFacts
+import com.music.bitchord.playback.smart.CommittedPhase
 import com.music.bitchord.playback.smart.MixInspectorFeed
+import com.music.bitchord.playback.smart.describeCommitted
 import com.music.bitchord.playback.smart.MixInspectorPhase
 import com.music.bitchord.playback.smart.MixInspectorState
 import com.music.bitchord.playback.smart.choreo.ChoreoScript
@@ -184,15 +187,22 @@ internal class VisualFeedPublisher(private val host: VisualFeedPublisherHost) {
                 val plan = mState.plan
                 val recipeId = liveSession?.choreoRecipeId?.takeIf { it.isNotBlank() } ?: plan?.recipeId ?: cur.recipeId
                 val resolvedEffects = fxLabels.ifEmpty { cur.effects }
+                val described = describeCommitted(committedFactsFor(mState, phase, usingNoStem, ui.inspectorReason))
                 cur.copy(
                     phase = mappedPhase,
                     recipeId = recipeId,
-                    recipeName = vc105MoveProfile(
-                        recipeId,
-                        liveSession?.choreoRecipeName?.takeIf { it.isNotBlank() } ?: plan?.recipeName ?: ui.recipeName ?: cur.recipeName,
-                        overlapBars = liveSession?.plan?.totalBars ?: 0,
-                        fxNames = resolvedEffects,
-                    ),
+                    recipeName = described.honestMoveName.ifBlank { cur.recipeName },
+                    honestMoveName = described.honestMoveName,
+                    archetypeFamily = described.archetypeFamily,
+                    tempoKeyStrategy = described.tempoKeyStrategy,
+                    engineTierLabel = described.engineTierLabel,
+                    acousticPassed = described.passedStamps,
+                    acousticUnavailable = described.unavailableLabels,
+                    technicalDiagnostics = described.technicalDiagnostics,
+                    actualDeckOverlapMs = described.facts.overlapMs,
+                    cleanHandover = described.overlapCopy == "Clean Handover",
+                    heroUpgradeOpen = described.facts.heroUpgradeOpen,
+                    portfolioRecipeIds = pairSnap?.portfolioCandidates?.map { it.recipeId } ?: cur.portfolioRecipeIds,
                     effects = resolvedEffects,
                     fxCount = if (resolvedEffects.isNotEmpty()) resolvedEffects.size else cur.fxCount,
                     reason = ui.inspectorReason.takeIf { it.isNotBlank() } ?: cur.reason,
@@ -254,12 +264,15 @@ internal class VisualFeedPublisher(private val host: VisualFeedPublisherHost) {
         val rack = canonicalScript?.vc105Rack?.takeIf {
             it.profile.isNotBlank() && !it.profile.equals("off", ignoreCase = true)
         }
-        val moveProfile = vc105MoveProfile(
-            recipeId = liveSession?.choreoRecipeId?.takeIf { it.isNotBlank() } ?: mPlan?.recipeId ?: inspector?.recipeId,
-            recipeName = liveSession?.choreoRecipeName?.takeIf { it.isNotBlank() } ?: mPlan?.recipeName ?: ui.recipeName ?: inspector?.recipeName,
-            overlapBars = liveSession?.plan?.totalBars ?: planBars,
-            fxNames = fxLabels,
-        )
+        val describedMove = describeCommitted(committedFactsFor(mState, ui.phase, usingNoStem, ui.inspectorReason)).honestMoveName
+        val moveProfile = describedMove.ifBlank {
+            vc105MoveProfile(
+                recipeId = liveSession?.choreoRecipeId?.takeIf { it.isNotBlank() } ?: mPlan?.recipeId ?: inspector?.recipeId,
+                recipeName = liveSession?.choreoRecipeName?.takeIf { it.isNotBlank() } ?: mPlan?.recipeName ?: ui.recipeName ?: inspector?.recipeName,
+                overlapBars = liveSession?.plan?.totalBars ?: planBars,
+                fxNames = fxLabels,
+            )
+        }
         // A rack profile groups several recipes (for example F3 and C1 both use
         // grooveTrade). Keep the recipe-specific move name on user-facing views.
         val rackProfile = moveProfile ?: rack?.let(::formatVc105RackProfile)
@@ -361,6 +374,50 @@ internal class VisualFeedPublisher(private val host: VisualFeedPublisherHost) {
                 mixNowTargetMs = mixNowTargetMs,
             )
         }
+    }
+
+    private fun committedFactsFor(
+        mState: MixState,
+        phase: MixUiPhase,
+        usingNoStem: Boolean,
+        diagnostics: String,
+    ): CommittedExecutionFacts {
+        val plan = mState.plan
+        val tier = when (mState) {
+            is MixState.Ready -> mState.rendererTier
+            is MixState.Armed -> mState.rendererTier
+            else -> null
+        }
+        val heroOpen = when (mState) {
+            is MixState.Ready -> mState.heroUpgradeOpen
+            is MixState.Armed -> mState.heroUpgradeOpen
+            else -> false
+        }
+        val committedPhase = when (phase) {
+            MixUiPhase.READY -> CommittedPhase.READY
+            MixUiPhase.ARMED -> CommittedPhase.ARMED
+            MixUiPhase.RUNNING -> CommittedPhase.RUNNING
+            MixUiPhase.HANDING_OVER -> CommittedPhase.HANDING_OVER
+            else -> CommittedPhase.OTHER
+        }
+        return CommittedExecutionFacts(
+            phase = committedPhase,
+            usingNoStemVariant = usingNoStem,
+            rendererTier = tier,
+            heroUpgradeOpen = heroOpen,
+            requiredStemKinds = plan?.requiredStems?.map { it.stem.name }?.toSet().orEmpty(),
+            overlapMs = plan?.overlapDurationMs ?: -1L,
+            overlapBars = plan?.let { (it.overlapDurationMs / it.barDurationMs.coerceAtLeast(1L)).toInt() } ?: 0,
+            placementCleanHandover = plan?.recipeName?.contains("Clean Handover", ignoreCase = true) == true ||
+                plan?.placementReasons?.any { it.contains("clean_handover") } == true,
+            recipeId = plan?.recipeId,
+            recipeName = plan?.recipeName,
+            technique = plan?.choreography?.technique,
+            bassSwap = plan?.choreography?.bassSwap == true,
+            gates = plan?.acousticVerification?.gates.orEmpty(),
+            unavailableGates = plan?.acousticVerification?.unavailableEvidence.orEmpty(),
+            rawDiagnostics = diagnostics,
+        )
     }
 
     private fun lastPositionMsOf(state: MixState): Long = when (state) {

@@ -2161,7 +2161,22 @@ class CrossfadeController(
 
     fun triggerRemixPrep() = prepCoordinator.triggerRemixPrep()
 
-    fun remixCurrentTransition(): Boolean = prepCoordinator.remixCurrentTransition()
+    fun remixCurrentTransition(): Boolean {
+        val blocked = phase == Phase.ARMING || phase == Phase.FADING || phase == Phase.LOOP_ARMING ||
+            phase == Phase.LOOP_RUNNING || phase == Phase.TAIL || phase == Phase.BAILING
+        val player = runCatching { active() }.getOrNull()
+        val preparer = pairPreparer
+        if (preparer != null && player != null) {
+            when (val decision = preparer.tryAnotherMove(player.currentPosition, blocked)) {
+                is com.music.bitchord.playback.smart.TryAnotherMoveDecision.Cycled -> return true
+                is com.music.bitchord.playback.smart.TryAnotherMoveDecision.Refused -> return false
+                com.music.bitchord.playback.smart.TryAnotherMoveDecision.Unavailable -> Unit
+            }
+        } else if (blocked) {
+            return false
+        }
+        return prepCoordinator.remixCurrentTransition()
+    }
 
     private fun twoBarsMsFor(bpm: Double, beatSecondsFallback: Double): Long = bailFallbackHandler.twoBarsMsFor(bpm, beatSecondsFallback)
 

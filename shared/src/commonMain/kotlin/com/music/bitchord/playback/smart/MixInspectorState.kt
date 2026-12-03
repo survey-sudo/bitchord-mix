@@ -92,6 +92,27 @@ data class MixInspectorState(
     val tasteAdjustment: Double = 0.0,
     /** Effective playback-owned policy; an unwired publisher fails closed. */
     val learningEnabled: Boolean = false,
+    /** Armed-session move. Empty until the execution snapshot is published. */
+    val honestMoveName: String = "",
+    /** Archetype family of the armed choreography, blank when it would overclaim stems. */
+    val archetypeFamily: String = "",
+    /** Tempo and key strategy of the armed plan, for example "124 → 126 BPM · Approach Ramp". */
+    val tempoKeyStrategy: String = "",
+    /** Native 4-Stem, Native Vocal-Stem, Native LR4 EQ, or Clean Handover. */
+    val engineTierLabel: String = "",
+    /** Acoustic gates that passed. A missing or failed gate is never listed here. */
+    val acousticPassed: List<String> = emptyList(),
+    /** Gates with no measurement. Shown in the technical inspector, never as a check. */
+    val acousticUnavailable: List<String> = emptyList(),
+    /** Raw diagnostics kept off the primary banner. */
+    val technicalDiagnostics: String = "",
+    /** Armed deck overlap in ms. Negative means unmeasured. */
+    val actualDeckOverlapMs: Long = -1L,
+    val cleanHandover: Boolean = false,
+    /** True while a Tier-1 stem session may still replace a ready Tier-0 session. */
+    val heroUpgradeOpen: Boolean = false,
+    /** Distinct portfolio recipe ids, winner first, for Try Another Move. */
+    val portfolioRecipeIds: List<String> = emptyList(),
 ) {
     val key: MixInspectorKey get() = MixInspectorKey(generation, current.mediaId, next.mediaId)
     val mixActive: Boolean get() = phase == MixInspectorPhase.RUNNING
@@ -125,6 +146,9 @@ object MixInspectorFeed {
         mutableState.value = value?.copy(
             topCandidates = value.topCandidates.take(3).toList(),
             effects = value.effects.toList(),
+            acousticPassed = value.acousticPassed.toList(),
+            acousticUnavailable = value.acousticUnavailable.toList(),
+            portfolioRecipeIds = value.portfolioRecipeIds.toList(),
         )
     }
 

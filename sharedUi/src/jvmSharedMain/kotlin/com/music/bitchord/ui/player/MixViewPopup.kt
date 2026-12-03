@@ -177,13 +177,7 @@ private val InspectorText = Color.White.copy(alpha = 0.88f)
 private const val UnknownMeasurement = "—"
 
 /** Short "why this rung" line shared by the player status and the mix popup. */
-internal fun automixReasonLine(status: AutomixStatus?): String {
-    if (status == null || status.rung.isBlank()) return ""
-    val overlap = if (status.overlapBars > 0) "${status.overlapBars} bars" else "no overlap"
-    val reason = status.reason
-    // A bare rung reads as a list item; adding the reason reads as an excuse.
-    return if (reason.isBlank()) "${status.rung}, $overlap" else "${status.rung} — $overlap ($reason)"
-}
+internal fun automixReasonLine(status: AutomixStatus?): String = com.music.bitchord.playback.smart.automixStatusLine(status)
 
 /**
  * AE3 (M7): bridge for platform-owned inspector actions (thumbs / flag).
@@ -457,12 +451,32 @@ private fun InspectorHeader(state: MixInspectorState, held: Boolean, view: MixTr
         InspectorSectionTitle(stringResource(Res.string.mix_inspector_recipe))
         Spacer(Modifier.height(6.dp))
         Text(
-            text = preferredAutomixMove(view?.vc105RackProfile, state.recipeName, view?.activeFxLabel)
+            text = state.honestMoveName.takeIf { it.isNotBlank() }
+                ?: preferredAutomixMove(view?.vc105RackProfile, state.recipeName, view?.activeFxLabel)
                 ?: stringResource(Res.string.mix_inspector_recipe_pending),
             style = MaterialTheme.typography.titleLarge,
             fontWeight = FontWeight.SemiBold,
             color = Color.White,
         )
+        if (state.tempoKeyStrategy.isNotBlank() || state.archetypeFamily.isNotBlank()) {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = listOf(state.tempoKeyStrategy, state.archetypeFamily).filter { it.isNotBlank() }.joinToString(" · "),
+                style = MaterialTheme.typography.bodyMedium,
+                color = InspectorText,
+            )
+        }
+        if (state.engineTierLabel.isNotBlank() || state.acousticPassed.isNotEmpty()) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = buildList {
+                    if (state.engineTierLabel.isNotBlank()) add(state.engineTierLabel)
+                    state.acousticPassed.forEach { add("$it ✓") }
+                }.joinToString("   "),
+                style = MaterialTheme.typography.labelLarge,
+                color = HighColor,
+            )
+        }
         // One-line description for the chosen recipe (Part A §7 header);
         // the placement "Why" itself lives further down.
         val oneLiner = state.topCandidates.firstOrNull { it.recipeId == state.recipeId }?.reason
@@ -491,6 +505,7 @@ private fun MixInspectorDetailsContent(
     onFlag: (() -> Unit)?,
 ) {
     var detailsExpanded by remember(state.key) { mutableStateOf(false) }
+    val technicalStatus by PlayerSettings.automixStatus.collectAsStateWithLifecycle()
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
         // Readiness bar (Part A §7): stage completion at a glance.
         Text(
@@ -503,8 +518,10 @@ private fun MixInspectorDetailsContent(
         )
         Spacer(Modifier.height(6.dp))
         // The reason and frozen delta stay separate until presentation.
-        val why = state.reason?.takeIf { it.isNotBlank() }
-            ?: stringResource(Res.string.mix_inspector_reason_pending)
+        val why = com.music.bitchord.playback.smart.splitUserFacingCopy(
+            state.reason?.takeIf { it.isNotBlank() }
+                ?: stringResource(Res.string.mix_inspector_reason_pending),
+        ).first.ifBlank { stringResource(Res.string.mix_inspector_reason_pending) }
         Text(
             text = inspectorWhyText(why, state.tasteAdjustment, state.learningEnabled),
             style = MaterialTheme.typography.bodyMedium,
@@ -527,7 +544,7 @@ private fun MixInspectorDetailsContent(
                     TextButton(
                         onClick = { if (!onRemix()) PlayerPlatform.host.showMessage(remixRejected) },
                         modifier = Modifier.semantics { contentDescription = "Try another mix" },
-                    ) { Text("Try another mix") }
+                    ) { Text("Try Another Move") }
                 }
                 if (onMixNow != null && !live && state.phase < MixInspectorPhase.ARMED) {
                     MixNowActionButton(
@@ -599,6 +616,16 @@ private fun MixInspectorDetailsContent(
                     .background(PanelColor.copy(alpha = 0.65f))
                     .padding(horizontal = 12.dp, vertical = 4.dp),
             ) {
+                val technical = listOf(state.technicalDiagnostics, technicalStatus?.technicalDetail.orEmpty())
+                    .filter { it.isNotBlank() }
+                    .distinct()
+                    .joinToString(" | ")
+                if (technical.isNotBlank()) {
+                    InspectorDetailRow("Technical", technical)
+                }
+                if (state.acousticUnavailable.isNotEmpty()) {
+                    InspectorDetailRow("Unmeasured", state.acousticUnavailable.joinToString(", "))
+                }
                 // The recipe id stays behind Details (raw debug value).
                 if (!state.recipeId.isNullOrBlank() && state.recipeId != state.recipeName) {
                     InspectorDetailRow(

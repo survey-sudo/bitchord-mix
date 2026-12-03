@@ -31,6 +31,16 @@ data class AutomixStatus(
     val rung: String = "",
     /** Planner reason for that rung, e.g. "natural-end:before-smart-analysis-fallback-window". */
     val reason: String = "",
-    /** Overlap length in bars; 0 means no overlap (a natural handoff). */
+    /** Overlap length in bars. Zero is not proof that the decks are silent together. */
     val overlapBars: Int = 0,
+    /** Deck overlap of the armed session, in ms. Negative means it was not measured. */
+    val actualDeckOverlapMs: Long = -1L,
+    /** True only when the armed session itself is a clean handover. */
+    val cleanHandover: Boolean = false,
+    /** Raw renderer and clock diagnostics. The primary line does not show these. */
+    val technicalDetail: String = "",
+    /** Move name taken from the armed session, after stem-mode honesty. */
+    val honestMove: String = "",
+    /** Native 4-Stem, Native Vocal-Stem, Native LR4 EQ, or Clean Handover. */
+    val engineTierLabel: String = "",
 )

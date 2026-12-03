@@ -1,0 +1,327 @@
+package com.music.bitchord.playback.smart
+
+import com.music.bitchord.djmix.core.contracts.AcousticGate
+import com.music.bitchord.djmix.core.contracts.DjTechnique
+import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
+import com.music.bitchord.djmix.core.machine.RendererTier
+
+/** Wave 1 clean handover never claims a real deck overlap above this. */
+const val CLEAN_HANDOVER_MAX_OVERLAP_MS: Long = 350L
+
+/** Safe lead required before Try Another Move may swap the committed plan. */
+const val TRY_ANOTHER_MOVE_MIN_LEAD_MS: Long = 20_000L
+
+enum class CommittedPhase { READY, ARMED, RUNNING, HANDING_OVER, OTHER }
+
+enum class ActualStemMode { NONE, VOCAL, FOUR }
+
+/**
+ * Facts taken from the armed or running session.
+ * A planner guess that is not on this session must not be copied in here.
+ */
+data class CommittedExecutionFacts(
+    val phase: CommittedPhase,
+    val usingNoStemVariant: Boolean = false,
+    val rendererTier: RendererTier? = null,
+    val heroUpgradeOpen: Boolean = false,
+    val stemCount: Int? = null,
+    val requiredStemKinds: Set<String> = emptySet(),
+    val overlapMs: Long = -1L,
+    val overlapBars: Int = 0,
+    val placementCleanHandover: Boolean = false,
+    val recipeId: String? = null,
+    val recipeName: String? = null,
+    val technique: DjTechnique? = null,
+    val bassSwap: Boolean = false,
+    val outgoingBpm: Int = 0,
+    val incomingBpm: Int = 0,
+    val secondsLeft: Int? = null,
+    val gates: Map<AcousticGate, Boolean> = emptyMap(),
+    val unavailableGates: Set<AcousticGate> = emptySet(),
+    val rawDiagnostics: String = "",
+)
+
+data class CommittedExecutionDescriptor(
+    val facts: CommittedExecutionFacts,
+    val actualStemMode: ActualStemMode,
+    val honestMoveName: String,
+    val engineTierLabel: String,
+    val archetypeFamily: String,
+    val tempoKeyStrategy: String,
+    val headline: String,
+    val overlapCopy: String,
+    val passedStamps: List<String>,
+    val unavailableLabels: List<String>,
+    val technicalDiagnostics: String,
+)
+
+private val stemOnlyBadges = listOf("Acapella Ride", "Stem Shuffle", "Vocal Release")
+
+private val diagnosticToken = Regex(
+    """renderer_prepare_deadline_ms\s*=\s*\d+|remaining_lead_ms\s*=\s*\d+|(?:·\s*)?\bu\d+\s+g\d+(?:\s+l\d+|\s+\d+)?""",
+    RegexOption.IGNORE_CASE,
+)
+
+/** Pulls raw renderer and underrun codes out of a line the player would show. */
+fun splitUserFacingCopy(text: String): Pair<String, String> {
+    val hits = diagnosticToken.findAll(text).map { it.value.trim(' ', '·', '|') }.filter { it.isNotEmpty() }.toList()
+    if (hits.isEmpty()) return text.trim() to ""
+    var clean = diagnosticToken.replace(text, " ")
+    clean = clean.replace(Regex("""\s*\|\s*"""), " ")
+    clean = clean.replace(Regex("""(?:\s*·\s*){2,}"""), " · ")
+    clean = clean.replace(Regex("""\s{2,}"""), " ")
+    clean = clean.trim().trim('·', '|', '-', '—', ',', ';').trim()
+    return clean to hits.joinToString(" | ")
+}
+
+fun formatMixClock(seconds: Int): String {
+    val s = seconds.coerceAtLeast(0)
+    return "${s / 60}:${(s % 60).toString().padStart(2, '0')}"
+}
+
+fun overlapUserCopy(overlapMs: Long, overlapBars: Int, cleanHandover: Boolean): String = when {
+    cleanHandover || overlapMs in 0..CLEAN_HANDOVER_MAX_OVERLAP_MS -> "Clean Handover"
+    overlapBars > 0 -> "$overlapBars bars"
+    overlapMs > CLEAN_HANDOVER_MAX_OVERLAP_MS -> overlapSecondsLabel(overlapMs)
+    else -> ""
+}
+
+/**
+ * Player "why" line. "no overlap" is never invented from a zero bar count.
+ * Short overlaps say Clean Handover. A real overlap names its length.
+ */
+fun automixStatusLine(status: AutomixStatus?): String {
+    if (status == null) return ""
+    val rung = splitUserFacingCopy(status.honestMove.ifBlank { status.rung }).first
+    if (rung.isBlank()) return ""
+    val overlap = overlapUserCopy(status.actualDeckOverlapMs, status.overlapBars, status.cleanHandover)
+    val reason = splitUserFacingCopy(status.reason).first
+    return when {
+        overlap.isBlank() && reason.isBlank() -> rung
+        overlap.isBlank() -> "$rung — $reason"
+        reason.isBlank() -> "$rung, $overlap"
+        else -> "$rung — $overlap ($reason)"
+    }
+}
+
+fun describeCommitted(facts: CommittedExecutionFacts): CommittedExecutionDescriptor {
+    val stemMode = resolveStemMode(facts)
+    val shortOverlap = facts.overlapMs in 0..CLEAN_HANDOVER_MAX_OVERLAP_MS
+    val familyHandover = facts.technique?.family?.name == "CLEAN_PHRASE_HANDOVER" &&
+        facts.overlapBars == 0 && shortOverlap
+    val clean = shortOverlap || familyHandover || (facts.placementCleanHandover && shortOverlap)
+    val move = honestMoveName(facts, stemMode, clean)
+    val tier = when {
+        clean -> "Clean Handover"
+        stemMode == ActualStemMode.FOUR -> "Native 4-Stem"
+        stemMode == ActualStemMode.VOCAL -> "Native Vocal-Stem"
+        else -> "Native LR4 EQ"
+    }
+    val family = familyLabel(facts, stemMode)
+    val strategy = tempoKeyStrategy(facts)
+    val overlap = overlapUserCopy(facts.overlapMs, facts.overlapBars, clean)
+    val headline = committedHeadline(facts, move)
+    val technical = splitUserFacingCopy(facts.rawDiagnostics).second
+    return CommittedExecutionDescriptor(
+        facts = facts,
+        actualStemMode = stemMode,
+        honestMoveName = move,
+        engineTierLabel = tier,
+        archetypeFamily = family,
+        tempoKeyStrategy = strategy,
+        headline = splitUserFacingCopy(headline).first,
+        overlapCopy = overlap,
+        passedStamps = passedAcousticStamps(facts.gates, facts.unavailableGates),
+        unavailableLabels = facts.unavailableGates.map { acousticGateLabel(it) }.distinct(),
+        technicalDiagnostics = technical,
+    )
+}
+
+fun passedAcousticStamps(
+    gates: Map<AcousticGate, Boolean>,
+    unavailable: Set<AcousticGate>,
+): List<String> {
+    fun passed(gate: AcousticGate): Boolean = gates[gate] == true && gate !in unavailable
+    return buildList {
+        if (passed(AcousticGate.G1_PHRASE) && passed(AcousticGate.G2_DUAL_VOCAL)) add("Phrase Safe")
+        if (passed(AcousticGate.G3_SUB_BASS)) add("Single Bass")
+        if (passed(AcousticGate.G5_KICK_LOCK)) add("Beat Locked")
+        if (passed(AcousticGate.G6_HARMONY)) add("Harmonic")
+    }
+}
+
+data class PortfolioCandidateRef(val planId: String, val recipeId: String, val technique: String = "")
+
+sealed class TryAnotherMoveDecision {
+    data class Cycled(val index: Int, val planId: String, val recipeId: String) : TryAnotherMoveDecision()
+    data class Refused(val reason: String) : TryAnotherMoveDecision()
+    data object Unavailable : TryAnotherMoveDecision()
+}
+
+fun portfolioKey(recipeId: String, technique: String): String = "$recipeId|$technique"
+
+fun distinctPortfolio(current: TransitionPlanV1?, ranked: List<TransitionPlanV1>, limit: Int = 3): List<TransitionPlanV1> {
+    val ordered = ArrayList<TransitionPlanV1>(limit)
+    val seen = HashSet<String>()
+    for (plan in listOfNotNull(current) + ranked) {
+        val key = portfolioKey(plan.recipeId, plan.choreography?.technique?.name.orEmpty())
+        if (seen.add(key)) ordered += plan
+        if (ordered.size == limit) break
+    }
+    return ordered
+}
+
+fun decideTryAnotherMove(
+    candidates: List<PortfolioCandidateRef>,
+    currentPlanId: String?,
+    currentRecipeId: String?,
+    currentTechnique: String?,
+    remainingLeadMs: Long,
+    executionBlocked: Boolean,
+): TryAnotherMoveDecision {
+    if (executionBlocked) return TryAnotherMoveDecision.Refused("This transition is already armed.")
+    if (remainingLeadMs < TRY_ANOTHER_MOVE_MIN_LEAD_MS) return TryAnotherMoveDecision.Refused("Too close to commit.")
+    if (candidates.size < 2) return TryAnotherMoveDecision.Unavailable
+    val currentKey = portfolioKey(currentRecipeId.orEmpty(), currentTechnique.orEmpty())
+    val start = candidates.indexOfFirst { it.planId == currentPlanId }.let { if (it < 0) 0 else it }
+    for (step in 1 until candidates.size) {
+        val candidate = candidates[(start + step) % candidates.size]
+        if (portfolioKey(candidate.recipeId, candidate.technique) != currentKey) {
+            return TryAnotherMoveDecision.Cycled(candidates.indexOf(candidate), candidate.planId, candidate.recipeId)
+        }
+    }
+    return TryAnotherMoveDecision.Unavailable
+}
+
+private fun resolveStemMode(facts: CommittedExecutionFacts): ActualStemMode {
+    if (facts.usingNoStemVariant || facts.rendererTier == RendererTier.SAFE_TIER0) return ActualStemMode.NONE
+    val counted = facts.stemCount
+    if (counted != null) {
+        return when {
+            counted <= 0 -> ActualStemMode.NONE
+            counted <= 2 -> ActualStemMode.VOCAL
+            else -> ActualStemMode.FOUR
+        }
+    }
+    if (facts.rendererTier != RendererTier.HERO_TIER1 && facts.requiredStemKinds.isEmpty()) return ActualStemMode.NONE
+    val kinds = facts.requiredStemKinds
+    val vocalOnly = kinds.isNotEmpty() && kinds.all { it == "VOCALS" || it == "OTHER" }
+    return when {
+        vocalOnly && kinds.size <= 2 -> ActualStemMode.VOCAL
+        facts.rendererTier == RendererTier.HERO_TIER1 || kinds.any { it == "DRUMS" || it == "BASS" } -> ActualStemMode.FOUR
+        else -> ActualStemMode.NONE
+    }
+}
+
+private fun honestMoveName(facts: CommittedExecutionFacts, stemMode: ActualStemMode, clean: Boolean): String {
+    if (clean) return "Clean Handover"
+    val id = facts.recipeId?.trim()?.uppercase().orEmpty()
+    val technique = facts.technique
+    val techniqueName = technique?.name.orEmpty()
+    if (stemMode == ActualStemMode.NONE) {
+        val dry = when {
+            id == "S2" || facts.bassSwap || technique == DjTechnique.LR4_BASS_SWAP || technique == DjTechnique.BASS_TRADE ->
+                "Bass Swap · EQ"
+            technique == DjTechnique.DUB_ECHO_FREEZE || technique == DjTechnique.POLYRHYTHMIC_ECHO_LOCK ||
+                techniqueName.contains("ECHO") || id == "F10" ->
+                "Dub-Echo Bridge · Native"
+            id == "S1" || technique == DjTechnique.VELVET_BLEND -> "Velvet Blend · EQ"
+            id == "F3" || technique == DjTechnique.STEM_SHUFFLE -> "Peak Shuffle · EQ"
+            id == "C3" || technique == DjTechnique.ACAPELLA_RIDE || id == "F4" -> "Phrase Ride · EQ"
+            technique == DjTechnique.GRACEFUL_RELEASE_V2 || techniqueName.contains("RELEASE") || techniqueName.contains("VOCAL") ->
+                "Graceful Release · EQ"
+            else -> null
+        }
+        if (dry != null) return dry
+        val raw = facts.recipeName?.trim().orEmpty()
+        if (raw.isEmpty() || raw.equals("crossfade", true) || stemOnlyBadges.any { raw.contains(it) }) {
+            return if (facts.overlapBars > 0) "" else "Native Blend · EQ"
+        }
+        return if (raw.endsWith("· EQ") || raw.endsWith("· Native")) raw else "$raw · EQ"
+    }
+    return when {
+        id == "F3" || technique == DjTechnique.STEM_SHUFFLE -> "Stem Shuffle"
+        id == "C3" || technique == DjTechnique.ACAPELLA_RIDE -> "Acapella Ride"
+        technique == DjTechnique.GRACEFUL_RELEASE_V2 -> "Vocal Release"
+        id == "S2" || facts.bassSwap || technique == DjTechnique.LR4_BASS_SWAP -> "Bass Swap"
+        id == "S1" || technique == DjTechnique.VELVET_BLEND -> "Velvet Blend"
+        technique == DjTechnique.DUB_ECHO_FREEZE || technique == DjTechnique.POLYRHYTHMIC_ECHO_LOCK -> "Dub-Echo Bridge"
+        else -> facts.recipeName?.trim()?.takeIf { it.isNotEmpty() } ?: technique?.displayName ?: "Mix"
+    }
+}
+
+private fun committedHeadline(facts: CommittedExecutionFacts, move: String): String {
+    val clock = formatMixClock(facts.secondsLeft ?: 0)
+    val barsTail = facts.overlapBars.takeIf { it > 0 }?.let { "$it bars" }
+    val moveTail = move.takeIf { it.isNotBlank() && it != "Native Blend · EQ" }
+    return when (facts.phase) {
+        CommittedPhase.READY -> {
+            val tail = when {
+                moveTail == "Clean Handover" -> moveTail
+                moveTail != null -> moveTail
+                barsTail != null -> barsTail
+                else -> ""
+            }
+            listOf("Mix in $clock", tail).filter { it.isNotBlank() }.joinToString(" · ")
+        }
+        CommittedPhase.ARMED -> listOf("Approaching", move).filter { it.isNotBlank() }.joinToString(" · ")
+        CommittedPhase.RUNNING -> listOf("Mixing", move).filter { it.isNotBlank() }.joinToString(" · ")
+        CommittedPhase.HANDING_OVER -> "Handover"
+        CommittedPhase.OTHER -> move
+    }
+}
+
+private fun familyLabel(facts: CommittedExecutionFacts, stemMode: ActualStemMode): String {
+    val family = facts.technique?.family?.name ?: return ""
+    val label = when (family) {
+        "VELVET_ORGANIC_FLOW" -> "Velvet Organic Flow"
+        "GROOVE_ISOLATOR_SCULPTING" -> "Groove Isolator"
+        "VOCAL_STEM_MASTERY" -> "Vocal Stem Mastery"
+        "SUSTAINED_LOOP_TENSION" -> "Sustained Loop"
+        "FESTIVAL_PEAK_DROP" -> "Festival Peak"
+        "TEMPO_BRIDGE" -> "Tempo Bridge"
+        "CLEAN_PHRASE_HANDOVER" -> "Clean Phrase Handover"
+        else -> family
+    }
+    if (stemMode == ActualStemMode.NONE && (label.contains("Stem") || label.contains("Vocal Stem"))) return ""
+    return label
+}
+
+private fun tempoKeyStrategy(facts: CommittedExecutionFacts): String {
+    val bpm = if (facts.outgoingBpm > 0 && facts.incomingBpm > 0) {
+        "${facts.outgoingBpm} → ${facts.incomingBpm} BPM"
+    } else {
+        ""
+    }
+    val strategy = when (facts.technique) {
+        DjTechnique.POLYRHYTHMIC_ECHO_LOCK -> "3:2 Polyrhythmic Dub-Echo Bridge"
+        DjTechnique.APPROACH_TEMPO_RAMP ->
+            if (facts.recipeId.equals("F8", true) || facts.recipeName?.contains("Double", true) == true) {
+                "Approach Ramp + Double Drop"
+            } else {
+                "Approach Ramp"
+            }
+        DjTechnique.DOUBLE_DROP -> "Double Drop"
+        DjTechnique.DUB_ECHO_FREEZE -> "Dub-Echo Bridge"
+        DjTechnique.LR4_BASS_SWAP, DjTechnique.BASS_TRADE -> "Bass Swap"
+        DjTechnique.VELVET_BLEND -> "Velvet Blend"
+        DjTechnique.BREATH_CROSSFADE -> "Clean Phrase Handover"
+        null -> null
+        else -> facts.technique.displayName
+    }
+    return listOf(bpm, strategy).filter { !it.isNullOrBlank() }.joinToString(" · ")
+}
+
+private fun acousticGateLabel(gate: AcousticGate): String = when (gate) {
+    AcousticGate.G1_PHRASE -> "Phrase"
+    AcousticGate.G2_DUAL_VOCAL -> "Dual vocal"
+    AcousticGate.G3_SUB_BASS -> "Single bass"
+    AcousticGate.G4_ENERGY -> "Energy"
+    AcousticGate.G5_KICK_LOCK -> "Beat lock"
+    AcousticGate.G6_HARMONY -> "Harmony"
+}
+
+private fun overlapSecondsLabel(overlapMs: Long): String {
+    val tenths = ((overlapMs + 50) / 100).coerceAtLeast(0)
+    return "${tenths / 10}.${tenths % 10} s"
+}

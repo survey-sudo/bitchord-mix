@@ -15,6 +15,7 @@ import com.music.bitchord.djmix.core.contracts.RenderGeometryV1
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.djmix.core.contracts.TransitionGeometry
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
+import com.music.bitchord.djmix.core.contracts.TransitionPortfolio
 import com.music.bitchord.djmix.core.contracts.TransitionScriptV1
 import com.music.bitchord.djmix.core.machine.MixEvent
 import com.music.bitchord.djmix.core.machine.MixMachine
@@ -34,6 +35,13 @@ import java.nio.ByteOrder
 import com.music.bitchord.playback.loopmix.LoopMixRenderer
 import com.music.bitchord.playback.loopmix.LoopMixSession
 import com.music.bitchord.playback.loopmix.LoopRegion
+import com.music.bitchord.playback.smart.PortfolioCandidateRef
+import com.music.bitchord.playback.smart.TryAnotherMoveDecision
+import com.music.bitchord.playback.smart.decideTryAnotherMove
+import com.music.bitchord.playback.smart.describeCommitted
+import com.music.bitchord.playback.smart.distinctPortfolio
+import com.music.bitchord.playback.smart.CommittedExecutionFacts
+import com.music.bitchord.playback.smart.CommittedPhase
 import com.music.bitchord.playback.smart.LoopMix
 import com.music.bitchord.playback.smart.LyricCue
 import com.music.bitchord.playback.smart.MixInspectorFeed
@@ -178,6 +186,38 @@ data class PrepRequest(
     val sameMediaDistinctOccurrence: Boolean = false,
 )
 
+private fun executionDescriptor(pair: PreparedPair, plan: TransitionPlanV1?) = describeCommitted(
+    CommittedExecutionFacts(
+        phase = when (pair.state) {
+            PrepState.ARMED -> CommittedPhase.ARMED
+            PrepState.RUNNING -> CommittedPhase.RUNNING
+            PrepState.PREPARED, PrepState.BUILDING -> CommittedPhase.READY
+            else -> CommittedPhase.OTHER
+        },
+        usingNoStemVariant = pair.useNoStemVariant || pair.preparedSessionNoStem,
+        rendererTier = pair.rendererTier,
+        stemCount = when {
+            pair.rendererTier == RendererTier.SAFE_TIER0 || pair.useNoStemVariant || pair.preparedSessionNoStem -> 0
+            pair.timings.stems > 0 -> pair.timings.stems
+            else -> null
+        },
+        requiredStemKinds = plan?.requiredStems?.map { it.stem.name }?.toSet().orEmpty(),
+        overlapMs = plan?.overlapDurationMs ?: -1L,
+        overlapBars = plan?.let { (it.overlapDurationMs / it.barDurationMs.coerceAtLeast(1L)).toInt() } ?: 0,
+        placementCleanHandover = plan?.recipeName?.contains("Clean Handover", ignoreCase = true) == true ||
+            plan?.placementReasons?.any { it.contains("clean_handover") } == true,
+        recipeId = plan?.recipeId,
+        recipeName = plan?.recipeName,
+        technique = plan?.choreography?.technique,
+        bassSwap = plan?.choreography?.bassSwap == true,
+        outgoingBpm = pair.outAnalysis?.bpm?.takeIf { it.isFinite() && it > 0.0 }?.toInt() ?: 0,
+        incomingBpm = pair.inAnalysis?.bpm?.takeIf { it.isFinite() && it > 0.0 }?.toInt() ?: 0,
+        gates = plan?.acousticVerification?.gates.orEmpty(),
+        unavailableGates = plan?.acousticVerification?.unavailableEvidence.orEmpty(),
+        rawDiagnostics = pair.timings.fallbackReason,
+    ),
+)
+
 data class PreparedPair(
     val outId: String,
     val inId: String,
@@ -235,6 +275,10 @@ data class PreparedPair(
     /** Planner V3 inputs frozen with transitionPlanV1, independent of later refinement fields. */
     val frozenOutAnalysisV3: TrackAnalysisV3? = null,
     val frozenInAnalysisV3: TrackAnalysisV3? = null,
+    /** Top distinct plans from [com.music.bitchord.djmix.core.planner.PairPlanner.planPortfolio], winner first. */
+    val portfolioCandidates: List<TransitionPlanV1> = emptyList(),
+    /** Index of the candidate currently committed on this pair. */
+    val portfolioCursor: Int = 0,
 )
 
 internal fun inspectorTasteAdjustment(value: Double?): Double = when {
@@ -375,6 +419,9 @@ class PairPreparer(
     @Volatile private var collectorJob: Job? = null
     @Volatile private var inspectorCollectorJob: Job? = null
     @Volatile private var activeRequest: PrepRequest? = null
+    private val retainedPortfolio = AtomicReference<List<TransitionPlanV1>>(emptyList())
+    private val retainedCursor = AtomicReference(0)
+    private val pinnedRecipeId = AtomicReference("")
     @Volatile private var activeGeneration: Long = 0L
     @Volatile private var generationStartedElapsedMs: Long = 0L
     @Volatile private var released = false
@@ -438,7 +485,16 @@ class PairPreparer(
             inTrackId: String,
             inAnalysis: TrackAnalysis,
         ): Map<String, Double> = this@PairPreparer.plannerWeightsFor(outTrackId, outAnalysis, inTrackId, inAnalysis)
-        override fun selectPlan(input: PlanInput): SelectedPlan? = planSelector.select(input)
+        override fun selectPlan(input: PlanInput): SelectedPlan? {
+            val selected = planSelector.select(input) ?: return null
+            val pin = pinnedRecipeId.getAndSet("")
+            if (pin.isBlank()) return selected
+            val pinned = retainedPortfolio.get().firstOrNull {
+                it.recipeId == pin && it.outTrackId == input.outTrack.id && it.inTrackId == input.inTrack.id &&
+                    pin !in input.excludedRecipeIds && input.excludedRecipes.none { recipe -> recipe.code == pin }
+            } ?: return selected
+            return selected.copy(transitionPlanV1 = pinned)
+        }
         override fun resolveTransitionPlanV1(
             selected: SelectedPlan,
             request: PrepRequest,
@@ -608,6 +664,8 @@ class PairPreparer(
         )
         val previous = _state.value
         sessionManager.closeSupersededSession(previous, gen)
+        val retained = retainedPortfolio.get().filter { it.outTrackId == outId && it.inTrackId == inId }
+        val pinned = retained.firstOrNull { it.recipeId == pinnedRecipeId.get() }
         _state.value = PreparedPair(
             outId = outId,
             inId = inId,
@@ -622,6 +680,11 @@ class PairPreparer(
             timings = initialTimings,
             generation = gen,
             useNoStemVariant = request.preferNoStemVariant,
+            transitionPlanV1 = pinned,
+            portfolioCandidates = retained,
+            portfolioCursor = retainedCursor.get().let { cursor ->
+                if (retained.isEmpty()) 0 else cursor.coerceIn(0, retained.lastIndex)
+            },
         )
 
         runCatching {
@@ -685,6 +748,86 @@ class PairPreparer(
         val nextExcluded = if (excluded != null) request.excludedRecipes + excluded else request.excludedRecipes
         trigger(request.copy(excludedRecipes = nextExcluded, excludedRecipeIds = excludedCodes), force = true)
         return true
+    }
+
+    /**
+     * Cycles the cached Top-3 portfolio. A short lead or an armed session is refused
+     * without re-rolling. An empty portfolio leaves the older remix path available.
+     */
+    fun tryAnotherMove(positionMs: Long, executionBlocked: Boolean): TryAnotherMoveDecision {
+        val current = _state.value ?: return TryAnotherMoveDecision.Unavailable
+        if (released || current.outId.isBlank() || current.inId.isBlank()) return TryAnotherMoveDecision.Unavailable
+        val plan = current.transitionPlanV1
+        val remaining = (plan?.frozenExitMs ?: Long.MAX_VALUE) - positionMs
+        val candidates = ensurePortfolio(current)
+        val decision = decideTryAnotherMove(
+            candidates = candidates.map {
+                PortfolioCandidateRef(it.planId, it.recipeId, it.choreography?.technique?.name.orEmpty())
+            },
+            currentPlanId = plan?.planId,
+            currentRecipeId = plan?.recipeId,
+            currentTechnique = plan?.choreography?.technique?.name,
+            remainingLeadMs = if (plan == null) Long.MAX_VALUE else remaining,
+            executionBlocked = executionBlocked || current.state in ACTIVE_EXECUTION_STATES,
+        )
+        val cycled = decision as? TryAnotherMoveDecision.Cycled ?: return decision
+        val next = candidates.firstOrNull { it.planId == cycled.planId } ?: return TryAnotherMoveDecision.Unavailable
+        retainedPortfolio.set(candidates)
+        retainedCursor.set(cycled.index)
+        pinnedRecipeId.set(next.recipeId)
+        publishIfCurrent(current.generation) { pair ->
+            pair.copy(transitionPlanV1 = next, portfolioCandidates = candidates, portfolioCursor = cycled.index)
+        }
+        val request = activeRequest
+        if (request != null && request.outTrack.id == current.outId && request.inTrack.id == current.inId) {
+            val exclude = candidates.map { it.recipeId }.filter { it != next.recipeId }.toSet()
+            trigger(
+                request.copy(
+                    excludedRecipeIds = (request.excludedRecipeIds + exclude) - next.recipeId,
+                    excludedRecipes = request.excludedRecipes.filterNot { it.code == next.recipeId }.toSet(),
+                ),
+                force = true,
+            )
+        }
+        return decision
+    }
+
+    private fun ensurePortfolio(pair: PreparedPair): List<TransitionPlanV1> {
+        if (pair.portfolioCandidates.size >= 2) return distinctPortfolio(pair.transitionPlanV1, pair.portfolioCandidates)
+        val cached = retainedPortfolio.get().filter { it.outTrackId == pair.outId && it.inTrackId == pair.inId }
+        if (cached.size >= 2) return distinctPortfolio(pair.transitionPlanV1, cached)
+        val outA = pair.outAnalysis
+        val inA = pair.inAnalysis
+        val request = activeRequest
+        if (outA == null || inA == null || !outA.isUsable || !inA.isUsable || request == null) {
+            return distinctPortfolio(pair.transitionPlanV1, emptyList())
+        }
+        val ranked = runCatching {
+            val outV3 = pair.frozenOutAnalysisV3 ?: toV3ForPlanner(
+                request.outTrack.id, outA, PhraseMaps.get(request.outTrack.id), pair.outSongMap, request.outTrack.durationSec,
+            )
+            val inV3 = pair.frozenInAnalysisV3 ?: toV3ForPlanner(
+                request.inTrack.id, inA, PhraseMaps.get(request.inTrack.id), pair.inSongMap, request.inTrack.durationSec,
+            )
+            val portfolio: TransitionPortfolio = PairPlanner.planPortfolio(
+                PlannerRequest(
+                    generation = pair.generation,
+                    outTrack = outV3,
+                    inTrack = inV3,
+                    outTitle = request.outTrack.title,
+                    inTitle = request.inTrack.title,
+                    djLevel = toCoreDjLevel(request.djLevel),
+                    positionMs = (request.positionSec * 1000.0).roundToLong().coerceAtLeast(0L),
+                    minExitMs = request.minExitMs,
+                    recentRecipeIds = recentRecipeIdsSnapshot(),
+                    transitionsSinceLastAbrupt = currentTransitionsSinceLastAbrupt(),
+                    preferNoStemVariant = request.preferNoStemVariant,
+                    tasteWeights = plannerWeightsFor(request.outTrack.id, outA, request.inTrack.id, inA),
+                ),
+            )
+            portfolio.candidates
+        }.getOrDefault(emptyList())
+        return distinctPortfolio(pair.transitionPlanV1, ranked)
     }
 
     /**
@@ -1640,12 +1783,25 @@ class PairPreparer(
         )
     }
 
+    private fun withRetainedPortfolio(pair: PreparedPair): PreparedPair {
+        if (pair.state == PrepState.IDLE || pair.state == PrepState.DONE) return pair
+        val retained = retainedPortfolio.get().filter { it.outTrackId == pair.outId && it.inTrackId == pair.inId }
+        if (retained.isEmpty() || pair.portfolioCandidates.size >= retained.size) return pair
+        val cursor = retainedCursor.get().let { if (retained.isEmpty()) 0 else it.coerceIn(0, retained.lastIndex) }
+        val pinned = retained.firstOrNull { it.recipeId == pinnedRecipeId.get() }
+        return pair.copy(
+            portfolioCandidates = retained,
+            portfolioCursor = cursor,
+            transitionPlanV1 = pair.transitionPlanV1 ?: pinned,
+        )
+    }
+
     private fun publishIfCurrent(gen: Long, transform: (PreparedPair) -> PreparedPair) {
         while (true) {
             if (released || generation.get() != gen) return
             val cur = _state.value ?: return
             if (cur.generation != gen) return
-            val next = transform(cur)
+            val next = withRetainedPortfolio(transform(cur))
             if (_state.compareAndSet(cur, next)) {
                 retainAcceptedPair(next)
                 return
@@ -1710,6 +1866,7 @@ class PairPreparer(
             else -> null
         }
         val hasPreparedRecipe = if (hasCanonical) canonicalIdentityValid else script != null
+        val described = executionDescriptor(pair, planV1)
         val remixReady = pair.state == PrepState.PREPARED && hasPreparedRecipe
         val remixUnavailableReason = when {
             remixReady -> null
@@ -1773,6 +1930,16 @@ class PairPreparer(
                 remixUnavailableReason = remixUnavailableReason,
                 tasteAdjustment = inspectorTasteAdjustment(planV1?.tasteAdjustment),
                 learningEnabled = effectiveLearningEnabled,
+                honestMoveName = described.honestMoveName,
+                archetypeFamily = described.archetypeFamily,
+                tempoKeyStrategy = described.tempoKeyStrategy,
+                engineTierLabel = described.engineTierLabel,
+                acousticPassed = described.passedStamps,
+                acousticUnavailable = described.unavailableLabels,
+                technicalDiagnostics = described.technicalDiagnostics,
+                actualDeckOverlapMs = described.facts.overlapMs,
+                cleanHandover = described.overlapCopy == "Clean Handover",
+                portfolioRecipeIds = pair.portfolioCandidates.map { it.recipeId },
             )
     }
 

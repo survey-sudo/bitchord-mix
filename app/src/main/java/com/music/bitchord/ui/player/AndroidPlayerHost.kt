@@ -82,6 +82,24 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
+ * Tier-0 Safe Native already ready must not wait out an open hero stem upgrade.
+ * An armed or running transition still refuses the jump.
+ */
+internal fun mixNowPermitted(
+    canMixNow: Boolean,
+    phase: MixInspectorPhase?,
+    heroUpgradeOpen: Boolean,
+    safeTierReady: Boolean,
+): Boolean {
+    if (phase == MixInspectorPhase.ARMED || phase == MixInspectorPhase.RUNNING || phase == MixInspectorPhase.DONE) {
+        return false
+    }
+    if (canMixNow) return true
+    return safeTierReady && (heroUpgradeOpen || phase == MixInspectorPhase.PREPARED ||
+        phase == MixInspectorPhase.STEMMING || phase == MixInspectorPhase.BUILDING)
+}
+
+/**
  * The phone's answers to [PlayerHost]: AppSettings, the Media3 Canvas decoder,
  * AudioRouting and the music stream's volume, the party, and the lyric
  * translation endpoint — each exactly what the player read directly before it
@@ -148,7 +166,15 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
      * at the next 4-bar commit boundary.
      */
     fun triggerMixNow(view: MixTransitionView?): Boolean {
-        if (view == null || !view.canMixNow) return false
+        val inspector = MixInspectorFeed.state.value
+        val safeTierReady = inspector?.engineTierLabel == "Native LR4 EQ"
+        if (view == null || !mixNowPermitted(
+                canMixNow = view.canMixNow,
+                phase = inspector?.phase,
+                heroUpgradeOpen = inspector?.heroUpgradeOpen == true,
+                safeTierReady = safeTierReady,
+            )
+        ) return false
         val targetMs = view.mixNowTargetMs ?: return false
         if (ListenTogether.state.value.inParty) {
             showMessage("Mix Now unavailable during Listen Together")

@@ -5,8 +5,13 @@ import androidx.media3.common.MediaItem
 import androidx.media3.exoplayer.ExoPlayer
 import com.music.bitchord.data.listentogether.ListenTogether
 import com.music.bitchord.data.settings.AppSettings
+import com.music.bitchord.djmix.core.machine.RendererTier
 import com.music.bitchord.playback.smart.AutomixStatus
+import com.music.bitchord.playback.smart.CommittedExecutionFacts
+import com.music.bitchord.playback.smart.CommittedPhase
+import com.music.bitchord.playback.smart.describeCommitted
 import com.music.bitchord.playback.smart.DjEffect
+import com.music.bitchord.playback.smart.splitUserFacingCopy
 import com.music.bitchord.playback.MixDebug
 import com.music.bitchord.data.settings.TrackAnalysisState
 import com.music.bitchord.playback.smart.RetireGuard
@@ -22,6 +27,7 @@ import com.music.bitchord.playback.smart.TransitionStyle
 import java.util.Locale
 import kotlin.math.ceil
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 internal fun formatCountdownMmSs(seconds: Int): String {
     val s = seconds.coerceAtLeast(0)
@@ -137,10 +143,30 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
         rung: String = "",
         reason: String = "",
         overlapBars: Int = 0,
-    ): AutomixStatus {
-        val (head, body) = MixDebug.decorate(headline, detail)
-        return AutomixStatus(head, body, style, progress, state, planType, bars, tempoPct, locked, rung, reason, overlapBars)
-    }
+        actualDeckOverlapMs: Long = -1L,
+        cleanHandover: Boolean = false,
+        technicalDetail: String = "",
+        honestMove: String = "",
+        engineTierLabel: String = "",
+    ): AutomixStatus = truthfulAutomixStatus(
+        headline = headline,
+        detail = detail,
+        style = style,
+        progress = progress,
+        state = state,
+        planType = planType,
+        bars = bars,
+        tempoPct = tempoPct,
+        locked = locked,
+        rung = rung,
+        reason = reason,
+        overlapBars = overlapBars,
+        actualDeckOverlapMs = actualDeckOverlapMs,
+        cleanHandover = cleanHandover,
+        technicalDetail = technicalDetail,
+        honestMove = honestMove,
+        engineTierLabel = engineTierLabel,
+    )
 
     /** Seconds until [startMs] on the player clock, never negative. */
     fun shownSeconds(player: ExoPlayer, startMs: Long): Double =
@@ -156,8 +182,6 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
         val outBpm = host.analysisFor(item).bpm
         val inBpm = next?.let { host.analysisFor(it).bpm } ?: 0.0
         val tempoMatchPct = tempoPct(outBpm, inBpm)
-        val late = host.classicFallbackReason.takeIf { it.isNotBlank() }?.let { " Classic: $it." }.orEmpty()
-
         val liveSession = host.loopSession?.takeIf { it.outPort?.tookOver == true }
         val session = liveSession ?: host.loopSession?.takeIf { it.preparationGeneration == mState.generation }
         val sessionFx = session?.choreoFxNames.orEmpty()
@@ -168,89 +192,115 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
             fxNames = sessionFx,
         )
         val phase = if (liveSession != null && ui.phase != MixUiPhase.HANDING_OVER) MixUiPhase.RUNNING else ui.phase
+        val diagnostics = listOf(ui.inspectorReason, host.classicFallbackReason)
+            .filter { it.isNotBlank() }
+            .joinToString(" | ")
 
-        // Drive headline & countdown from MixExecutor.uiState; populate vc94 live countdown & move labels.
+        // Countdown and move names come from the armed session, not the planner badge.
         when (phase) {
             MixUiPhase.READY, MixUiPhase.ARMED -> {
                 val sec = ui.countdownSec
                     ?: mPlan?.let { ceil(shownSeconds(player, it.frozenExitMs)).toInt().coerceAtLeast(1) }
                     ?: 0
-                val countdownMmSs = formatCountdownMmSs(sec)
-                val lockTag = " · locked"
-                val headline = buildString {
-                    append("Mixing in ")
-                    append(countdownMmSs)
-                    if (!moveBadge.isNullOrBlank()) {
-                        append(" · ")
-                        append(moveBadge)
-                    }
-                    append(lockTag)
-                }
-                val detailPrefix = moveBadge?.let { "Mixing in $countdownMmSs · $it" } ?: "Mixing in $countdownMmSs"
+                val committedPhase = if (phase == MixUiPhase.ARMED) CommittedPhase.ARMED else CommittedPhase.READY
+                val described = describeCommitted(
+                    committedFacts(mState, committedPhase, planBars, sec, outBpm, inBpm, diagnostics),
+                )
                 return status(
-                    headline = headline,
-                    detail = "$detailPrefix. ${ui.inspectorReason}".trim(),
+                    headline = described.headline,
+                    detail = described.tempoKeyStrategy.ifBlank { described.honestMoveName },
                     style = (mPlan?.geometry?.name ?: "mix").lowercase(),
                     progress = countdownProgress(sec.toDouble()),
-                    state = if (ui.phase == MixUiPhase.ARMED) "arming" else "ready",
-                    planType = moveBadge.orEmpty(),
+                    state = if (phase == MixUiPhase.ARMED) "arming" else "ready",
+                    planType = described.honestMoveName,
                     bars = planBars,
                     tempoPct = tempoMatchPct,
-                    locked = true,
-                    rung = moveBadge.orEmpty(),
+                    locked = phase == MixUiPhase.ARMED,
+                    rung = described.honestMoveName,
                     reason = ui.inspectorReason,
                     overlapBars = planBars,
+                    actualDeckOverlapMs = described.facts.overlapMs,
+                    cleanHandover = described.overlapCopy == "Clean Handover",
+                    technicalDetail = described.technicalDiagnostics,
+                    honestMove = described.honestMoveName,
+                    engineTierLabel = described.engineTierLabel,
                 )
             }
             MixUiPhase.PREPARING, MixUiPhase.MOVED -> {
+                val preparingFacts = committedFacts(mState, CommittedPhase.OTHER, planBars, null, outBpm, inBpm, diagnostics)
+                val described = describeCommitted(preparingFacts)
                 val countdownNote = if (ui.phase == MixUiPhase.PREPARING && mPlan != null && mPlan.frozenExitMs > player.currentPosition) {
                     val sec = ceil(shownSeconds(player, mPlan.frozenExitMs)).toInt().coerceAtLeast(1)
-                    "Mixing in ${formatCountdownMmSs(sec)}"
+                    describeCommitted(preparingFacts.copy(phase = CommittedPhase.READY, secondsLeft = sec)).headline
                 } else {
                     null
                 }
-                return status(
-                    headline = ui.chipText,
-                    detail = listOfNotNull(
-                        countdownNote,
-                        moveBadge,
-                        ui.movedReason?.takeIf { it.isNotBlank() },
-                        ui.inspectorReason.takeIf { it.isNotBlank() },
-                    ).joinToString(" · ").ifBlank { ui.chipText },
-                    style = if (ui.phase == MixUiPhase.MOVED) "moved" else "preparing",
-                    progress = (ui.progressPct / 100f).coerceIn(0f, 1f),
-                    state = "preparing",
-                    planType = moveBadge.orEmpty(),
-                    bars = planBars,
-                    tempoPct = tempoMatchPct,
-                    locked = false,
-                    rung = moveBadge.orEmpty(),
-                    reason = ui.inspectorReason,
-                    overlapBars = planBars,
-                )
-            }
-            MixUiPhase.RUNNING, MixUiPhase.HANDING_OVER, MixUiPhase.LAST_RESORT -> {
-                val aligned = session?.alignedErrorMs?.takeIf { it.isFinite() }
-                    ?.let { " Handover ${"%+.1f".format(Locale.ROOT, it)} ms." }.orEmpty()
-                val fxNote = sessionFx.takeIf { it.isNotEmpty() }?.joinToString(" · ")?.let { " FX: $it." }.orEmpty()
-                val headline = if (phase == MixUiPhase.LAST_RESORT) {
-                    ui.chipText
-                } else {
-                    moveBadge?.let { "Mixing · $it" } ?: "Mixing"
+                val tier0Holding = preparingFacts.rendererTier == RendererTier.SAFE_TIER0 && preparingFacts.heroUpgradeOpen
+                val headline = when {
+                    tier0Holding && !countdownNote.isNullOrBlank() -> countdownNote
+                    else -> splitUserFacingCopy(ui.chipText).first.ifBlank { countdownNote ?: described.honestMoveName }
                 }
                 return status(
                     headline = headline,
-                    detail = "$headline. ${ui.inspectorReason}$fxNote$aligned".trim(),
+                    detail = listOfNotNull(
+                        countdownNote,
+                        described.honestMoveName.takeIf { it.isNotBlank() },
+                        ui.movedReason?.takeIf { it.isNotBlank() },
+                        splitUserFacingCopy(ui.inspectorReason).first.takeIf { it.isNotBlank() },
+                    ).joinToString(" · ").ifBlank { headline },
+                    style = if (ui.phase == MixUiPhase.MOVED) "moved" else "preparing",
+                    progress = (ui.progressPct / 100f).coerceIn(0f, 1f),
+                    state = "preparing",
+                    planType = described.honestMoveName,
+                    bars = planBars,
+                    tempoPct = tempoMatchPct,
+                    locked = false,
+                    rung = described.honestMoveName,
+                    reason = ui.inspectorReason,
+                    overlapBars = planBars,
+                    actualDeckOverlapMs = described.facts.overlapMs,
+                    cleanHandover = described.overlapCopy == "Clean Handover",
+                    technicalDetail = described.technicalDiagnostics,
+                    honestMove = described.honestMoveName,
+                    engineTierLabel = described.engineTierLabel,
+                )
+            }
+            MixUiPhase.RUNNING, MixUiPhase.HANDING_OVER, MixUiPhase.LAST_RESORT -> {
+                val committedPhase = when (phase) {
+                    MixUiPhase.HANDING_OVER -> CommittedPhase.HANDING_OVER
+                    MixUiPhase.LAST_RESORT -> CommittedPhase.OTHER
+                    else -> CommittedPhase.RUNNING
+                }
+                val described = describeCommitted(
+                    committedFacts(mState, committedPhase, planBars, null, outBpm, inBpm, diagnostics),
+                )
+                val aligned = session?.alignedErrorMs?.takeIf { it.isFinite() }
+                    ?.let { " Handover ${"%+.1f".format(Locale.ROOT, it)} ms." }.orEmpty()
+                val headline = if (phase == MixUiPhase.LAST_RESORT) {
+                    splitUserFacingCopy(ui.chipText).first.ifBlank { "Ending with echo-out" }
+                } else {
+                    described.headline
+                }
+                return status(
+                    headline = headline,
+                    detail = listOf(described.tempoKeyStrategy, splitUserFacingCopy(ui.inspectorReason).first, aligned.trim())
+                        .filter { it.isNotBlank() }
+                        .joinToString(" · "),
                     style = (mPlan?.geometry?.name ?: "mix").lowercase(),
                     progress = (ui.progressPct / 100f).coerceIn(0f, 1f),
                     state = if (phase == MixUiPhase.LAST_RESORT) "echo" else "mixing",
-                    planType = moveBadge.orEmpty(),
+                    planType = described.honestMoveName.ifBlank { moveBadge.orEmpty() },
                     bars = planBars,
                     tempoPct = tempoMatchPct,
                     locked = true,
-                    rung = moveBadge.orEmpty(),
+                    rung = described.honestMoveName,
                     reason = ui.inspectorReason,
                     overlapBars = planBars,
+                    actualDeckOverlapMs = described.facts.overlapMs,
+                    cleanHandover = described.overlapCopy == "Clean Handover",
+                    technicalDetail = described.technicalDiagnostics,
+                    honestMove = described.honestMoveName,
+                    engineTierLabel = described.engineTierLabel,
                 )
             }
             MixUiPhase.SUSPENDED -> {
@@ -289,19 +339,26 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
             } else {
                 listOf("Mixing · $styleTitle", bridge).filter { it.isNotBlank() }.joinToString(" · ")
             }
+            val overlapMs = (plan.fadeSeconds * 1000.0).roundToLong()
+            val clean = plan.mixSummary.contains("Clean Handover", ignoreCase = true) ||
+                plan.policyReasons.any { it.contains("clean_handover") } ||
+                overlapMs in 0..com.music.bitchord.playback.smart.CLEAN_HANDOVER_MAX_OVERLAP_MS
             return status(
                 headline = headline,
-                detail = "${plan.mixSummary.ifBlank { "$styleTitle, $length" }}$late".trim(),
+                detail = plan.mixSummary.ifBlank { "$styleTitle, $length" }.trim(),
                 style = style,
                 progress = if (inSeconds > 0) countdownProgress(inSeconds) else 1f,
                 state = if (inSeconds > 0) "ready" else "mixing",
-                planType = styleTitle,
-                bars = bars,
+                planType = if (clean) "Clean Handover" else styleTitle,
+                bars = if (clean) 0 else bars,
                 tempoPct = tempoMatchPct,
                 locked = false,
-                rung = styleTitle,
+                rung = if (clean) "Clean Handover" else styleTitle,
                 reason = host.classicFallbackReason.ifBlank { plan.reason },
-                overlapBars = bars,
+                overlapBars = if (clean) 0 else bars,
+                actualDeckOverlapMs = overlapMs,
+                cleanHandover = clean,
+                technicalDetail = host.classicFallbackReason,
             )
         }
         fun label(target: MediaItem?, outgoing: Boolean): String {
@@ -321,14 +378,71 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
         }
         val detail = "This song: ${label(item, true)}. Next: ${label(next, false)}."
         val nextLabel = label(next, false)
+        val overlapMs = mPlan?.overlapDurationMs ?: -1L
+        val clean = overlapMs in 0..com.music.bitchord.playback.smart.CLEAN_HANDOVER_MAX_OVERLAP_MS
         return status(
             headline = "Next $nextLabel".take(42),
             detail = detail,
             style = "wait",
             progress = -1f,
-            rung = if (host.classicFallbackReason.isNotBlank()) "Classic fallback" else "",
+            rung = if (clean) "Clean Handover" else "",
             reason = ui.inspectorReason.ifBlank { host.classicFallbackReason },
-            overlapBars = 0,
+            overlapBars = if (clean) 0 else planBars,
+            actualDeckOverlapMs = overlapMs,
+            cleanHandover = clean,
+            technicalDetail = host.classicFallbackReason,
+        )
+    }
+
+    private fun committedFacts(
+        mState: MixState,
+        phase: CommittedPhase,
+        overlapBars: Int,
+        secondsLeft: Int?,
+        outBpm: Double,
+        inBpm: Double,
+        diagnostics: String,
+    ): CommittedExecutionFacts {
+        val plan = mState.plan
+        val usingNoStem = when (mState) {
+            is MixState.Preparing -> mState.usingNoStemVariant
+            is MixState.Moved -> mState.usingNoStemVariant
+            is MixState.Ready -> mState.usingNoStemVariant
+            is MixState.Armed -> mState.usingNoStemVariant
+            is MixState.Running -> mState.usingNoStemVariant
+            else -> false
+        }
+        val tier = when (mState) {
+            is MixState.Ready -> mState.rendererTier
+            is MixState.Armed -> mState.rendererTier
+            else -> null
+        }
+        val heroOpen = when (mState) {
+            is MixState.Ready -> mState.heroUpgradeOpen
+            is MixState.Armed -> mState.heroUpgradeOpen
+            else -> false
+        }
+        val placementClean = plan?.recipeName?.contains("Clean Handover", ignoreCase = true) == true ||
+            plan?.placementReasons?.any { it.contains("clean_handover") } == true
+        return CommittedExecutionFacts(
+            phase = phase,
+            usingNoStemVariant = usingNoStem,
+            rendererTier = tier,
+            heroUpgradeOpen = heroOpen,
+            requiredStemKinds = plan?.requiredStems?.map { it.stem.name }?.toSet().orEmpty(),
+            overlapMs = plan?.overlapDurationMs ?: -1L,
+            overlapBars = overlapBars,
+            placementCleanHandover = placementClean,
+            recipeId = plan?.recipeId,
+            recipeName = plan?.recipeName,
+            technique = plan?.choreography?.technique,
+            bassSwap = plan?.choreography?.bassSwap == true,
+            outgoingBpm = outBpm.roundToInt(),
+            incomingBpm = inBpm.roundToInt(),
+            secondsLeft = secondsLeft,
+            gates = plan?.acousticVerification?.gates.orEmpty(),
+            unavailableGates = plan?.acousticVerification?.unavailableEvidence.orEmpty(),
+            rawDiagnostics = diagnostics,
         )
     }
 
@@ -419,4 +533,52 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
             host.tracks.outgoingMidDb(0f)
         }
     }
+}
+
+internal fun truthfulAutomixStatus(
+    headline: String,
+    detail: String,
+    style: String,
+    progress: Float,
+    state: String = "",
+    planType: String = "",
+    bars: Int = 0,
+    tempoPct: Float = 0f,
+    locked: Boolean = false,
+    rung: String = "",
+    reason: String = "",
+    overlapBars: Int = 0,
+    actualDeckOverlapMs: Long = -1L,
+    cleanHandover: Boolean = false,
+    technicalDetail: String = "",
+    honestMove: String = "",
+    engineTierLabel: String = "",
+): AutomixStatus {
+    val (rawHead, rawBody) = MixDebug.decorate(headline, detail)
+    val (head, headTech) = splitUserFacingCopy(rawHead)
+    val (body, bodyTech) = splitUserFacingCopy(rawBody)
+    val (cleanReason, reasonTech) = splitUserFacingCopy(reason)
+    val (cleanRung, rungTech) = splitUserFacingCopy(honestMove.ifBlank { rung })
+    val technical = listOf(technicalDetail, headTech, bodyTech, reasonTech, rungTech)
+        .filter { it.isNotBlank() }
+        .joinToString(" | ")
+    return AutomixStatus(
+        headline = head,
+        detail = body,
+        style = style,
+        progress = progress,
+        state = state,
+        planType = planType,
+        bars = bars,
+        tempoPct = tempoPct,
+        locked = locked,
+        rung = cleanRung,
+        reason = cleanReason,
+        overlapBars = overlapBars,
+        actualDeckOverlapMs = actualDeckOverlapMs,
+        cleanHandover = cleanHandover,
+        technicalDetail = technical,
+        honestMove = cleanRung,
+        engineTierLabel = engineTierLabel,
+    )
 }
