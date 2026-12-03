@@ -84,6 +84,8 @@ interface MixDeckAdapter {
 
     fun armTransition(planId: String, generation: Long, atMs: Long, btLatencyOffsetMs: Long)
 
+    fun disarmTransition(planId: String, generation: Long)
+
     fun startTransition(planId: String, generation: Long)
 
     fun pauseBothInSync(generation: Long, byUser: Boolean)
@@ -472,6 +474,7 @@ class MixExecutor(
                 atMs = effect.atMs,
                 btLatencyOffsetMs = effect.btLatencyOffsetMs,
             )
+            is MixEffect.Disarm -> deckAdapter.disarmTransition(effect.planId, effect.generation)
             is MixEffect.Start -> deckAdapter.startTransition(
                 planId = effect.planId,
                 generation = effect.generation,

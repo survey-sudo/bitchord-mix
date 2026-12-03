@@ -29,6 +29,14 @@ class SharedAutomixPresentationTest {
     }
 
     @Test
+    fun genericCrossfadeLabelNeverMasksTheRecipeOrBecomesTheMoveName() {
+        val generic = status("mixing").copy(planType = "Crossfade")
+        val active = inspector(MixInspectorPhase.RUNNING).copy(recipeName = "Acapella Ride")
+        assertEquals("Mixing · Acapella Ride", automixChipLabel(generic, active))
+        assertEquals("Mixing", automixChipLabel(generic, null))
+    }
+
+    @Test
     fun movedBannerExpiresToPreparationUntilTheActualReadyFeedArrives() {
         val moved = status("preparing", "Moved to 3:05 · stems ready soon").copy(style = "moved", progress = 0.85f)
         assertEquals("Moved to 3:05 · stems ready soon", automixChipLabel(moved, null, showMoved = true))

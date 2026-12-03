@@ -122,6 +122,7 @@ object MixMachine {
          * PREPARING unbounded.
          */
         val prepSinceMs: Long? = null,
+        val seekInsideArmWindow: Boolean = false,
     ) {
         fun toState(): MixState = if (movedNewExitMs != null && movedFromExitMs != null) {
             MixState.Moved(
@@ -130,6 +131,7 @@ object MixMachine {
                 stemsCompleted, rendererPrepared, usingNoStemVariant, preferNoStemVariant, excludedRecipeIds,
                 lastPositionMs, isPlaying, btLatencyMs, thermalLevel, backgrounded, userPaused, focusPaused,
                 planlessSinceMs = planlessSinceMs, rendererSinceMs = rendererSinceMs, prepSinceMs = prepSinceMs,
+                seekInsideArmWindow = seekInsideArmWindow,
             )
         } else {
             MixState.Preparing(
@@ -138,6 +140,7 @@ object MixMachine {
                 preferNoStemVariant, excludedRecipeIds, lastPositionMs, isPlaying, btLatencyMs,
                 thermalLevel, backgrounded, userPaused, focusPaused,
                 planlessSinceMs = planlessSinceMs, rendererSinceMs = rendererSinceMs, prepSinceMs = prepSinceMs,
+                seekInsideArmWindow = seekInsideArmWindow,
             )
         }
     }
@@ -149,7 +152,7 @@ object MixMachine {
             state.rendererPrepared, state.usingNoStemVariant, state.preferNoStemVariant, state.excludedRecipeIds,
             state.lastPositionMs, state.isPlaying, state.btLatencyMs, state.thermalLevel, state.backgrounded,
             state.userPaused, state.focusPaused, null, null, 0L, RefusalReason.COMMIT_DEADLINE_MISSED,
-            state.planlessSinceMs, state.rendererSinceMs, state.prepSinceMs,
+            state.planlessSinceMs, state.rendererSinceMs, state.prepSinceMs, state.seekInsideArmWindow,
         )
         is MixState.Moved -> PrepFields(
             state.pair, state.generation, state.djLevel, state.outAnalysisLevel, state.inAnalysisLevel,
@@ -157,7 +160,7 @@ object MixMachine {
             state.rendererPrepared, state.usingNoStemVariant, state.preferNoStemVariant, state.excludedRecipeIds,
             state.lastPositionMs, state.isPlaying, state.btLatencyMs, state.thermalLevel, state.backgrounded,
             state.userPaused, state.focusPaused, state.fromExitMs, state.newExitMs, state.movedAtPositionMs,
-            state.reason, state.planlessSinceMs, state.rendererSinceMs, state.prepSinceMs,
+            state.reason, state.planlessSinceMs, state.rendererSinceMs, state.prepSinceMs, state.seekInsideArmWindow,
         )
         else -> null
     }
@@ -239,6 +242,7 @@ object MixMachine {
             rendererPrepared = false,
             // A new plan opens a fresh renderer budget; the previous request's stamp is stale.
             rendererSinceMs = null,
+            seekInsideArmWindow = false,
         )
         return finalizePrepUpdate(p, updated, TelemetryEventType.MIX_PLAN_FROZEN, config)
     }
@@ -254,6 +258,11 @@ object MixMachine {
             plan.outTrackId != state.pair.outTrackId || plan.inTrackId != state.pair.inTrackId ||
             state.lastPositionMs >= fullUpgradeDeadlineMs(state.plan, plan, config)
         ) return state to emptyList()
+        val currentHasStems = !state.usingNoStemVariant &&
+            (state.stemsCompleted > 0 || state.plan.requiredStems.isNotEmpty())
+        if (currentHasStems && (event.usedNoStemVariant || plan.requiredStems.isEmpty())) {
+            return state to emptyList()
+        }
 
         val stems = if (event.usedNoStemVariant) 0 else plan.requiredStems.size
         val upgraded = state.copy(
@@ -311,13 +320,37 @@ object MixMachine {
         }
     }
 
+    fun preservesPreparationOnSeek(state: MixState, event: MixEvent.UserSeek): Boolean {
+        if (event.transitionAudible) return false
+        val exitMs = when (state) {
+            is MixState.Preparing -> state.plan?.frozenExitMs
+            is MixState.Moved -> state.plan?.frozenExitMs ?: state.newExitMs
+            is MixState.Ready -> state.plan.frozenExitMs
+            is MixState.Armed -> state.plan.frozenExitMs
+            else -> return false
+        }
+        return exitMs == null || event.toMs < exitMs - SCRUB_EXIT_GUARD_MS
+    }
+
+    private fun seekInsideArmWindow(plan: TransitionPlanV1?, positionMs: Long, config: MixMachineConfig): Boolean =
+        plan != null && positionMs >= plan.frozenExitMs - config.commitLeadMs(plan.barDurationMs) - STEM_DEGRADE_LEAD_MS
+
     private fun onUserSeek(state: MixState, event: MixEvent.UserSeek, config: MixMachineConfig): Pair<MixState, List<MixEffect>> = when (state) {
         is MixState.Running -> retireOutToDone(state, state.pair, state.generation, state.djLevel, state.pendingNextLevel, state.plan, event.toMs, config)
         is MixState.HandingOver -> retireOutToDone(state, state.pair, state.generation, state.djLevel, state.pendingNextLevel, state.plan, event.toMs, config)
-        is MixState.Armed -> startPrep(state, state.pair, state.djLevel, event.toMs, state.isPlaying, emptySet(), cancelExisting = true, retireIncoming = true, TelemetryEventType.MIX_PREP_STARTED, config)
+        is MixState.Armed -> if (preservesPreparationOnSeek(state, event)) {
+            val ready = MixState.Ready(
+                pair = state.pair, generation = state.generation, djLevel = state.djLevel, plan = state.plan,
+                rendererPrepared = state.rendererPrepared, usingNoStemVariant = state.usingNoStemVariant,
+                stemsRequired = state.stemsRequired, stemsCompleted = state.stemsCompleted,
+                excludedRecipeIds = state.excludedRecipeIds, lastPositionMs = event.toMs, isPlaying = state.isPlaying,
+                btLatencyMs = state.btLatencyMs, thermalLevel = state.thermalLevel, backgrounded = state.backgrounded,
+                userPaused = state.userPaused, focusPaused = state.focusPaused,
+            )
+            ready to listOf(MixEffect.Disarm(state.plan.planId, state.generation), MixEffect.ShowUi(uiStateFor(ready, config)))
+        } else startPrep(state, state.pair, state.djLevel, event.toMs, state.isPlaying, state.excludedRecipeIds, cancelExisting = true, retireIncoming = true, TelemetryEventType.MIX_PREP_STARTED, config)
         is MixState.Ready -> {
-            val commitAtMs = state.plan.frozenExitMs - config.commitLeadMs(state.plan.barDurationMs)
-            if (event.toMs >= commitAtMs) {
+            if (!preservesPreparationOnSeek(state, event)) {
                 startPrep(state, state.pair, state.djLevel, event.toMs, state.isPlaying, state.excludedRecipeIds, cancelExisting = true, retireIncoming = true, TelemetryEventType.MIX_PREP_STARTED, config)
             } else emitUiIfChanged(state, state.copy(lastPositionMs = event.toMs), config)
         }
@@ -328,16 +361,18 @@ object MixMachine {
             } else state.copy(lastPositionMs = event.toMs) to emptyList()
         }
         is MixState.Preparing -> {
-            val commitAtMs = state.plan?.let { it.frozenExitMs - config.commitLeadMs(it.barDurationMs) }
-            if (commitAtMs != null && event.toMs >= commitAtMs) {
+            if (!preservesPreparationOnSeek(state, event)) {
                 startPrep(state, state.pair, state.djLevel, event.toMs, state.isPlaying, state.excludedRecipeIds, cancelExisting = true, retireIncoming = state.rendererPrepared, TelemetryEventType.MIX_PREP_STARTED, config)
-            } else emitUiIfChanged(state, state.copy(lastPositionMs = event.toMs), config)
+            } else emitUiIfChanged(state, state.copy(
+                lastPositionMs = event.toMs, seekInsideArmWindow = seekInsideArmWindow(state.plan, event.toMs, config),
+            ), config)
         }
         is MixState.Moved -> {
-            val commitLead = state.plan?.let { config.commitLeadMs(it.barDurationMs) } ?: config.minCommitLeadMs
-            if (event.toMs >= state.newExitMs - commitLead || event.toMs < state.fromExitMs - commitLead) {
+            if (!preservesPreparationOnSeek(state, event)) {
                 startPrep(state, state.pair, state.djLevel, event.toMs, state.isPlaying, state.excludedRecipeIds, cancelExisting = true, retireIncoming = state.rendererPrepared, TelemetryEventType.MIX_PREP_STARTED, config)
-            } else emitUiIfChanged(state, state.copy(lastPositionMs = event.toMs), config)
+            } else emitUiIfChanged(state, state.copy(
+                lastPositionMs = event.toMs, seekInsideArmWindow = seekInsideArmWindow(state.plan, event.toMs, config),
+            ), config)
         }
         is MixState.Failed -> {
             val pair = state.pair
@@ -547,6 +582,7 @@ object MixMachine {
             val armed = MixState.Armed(
                 p.pair, p.generation, p.djLevel, plan, plan.frozenExitMs, true, p.usingNoStemVariant,
                 p.lastPositionMs, p.isPlaying, p.btLatencyMs, p.thermalLevel, p.backgrounded, p.userPaused, p.focusPaused,
+                stemsRequired = p.stemsRequired, stemsCompleted = p.stemsCompleted, excludedRecipeIds = p.excludedRecipeIds,
             )
             return armed to listOf(
                 MixEffect.Arm(plan.planId, armed.generation, armed.armAtMs, armed.btLatencyMs),
@@ -625,13 +661,14 @@ object MixMachine {
             return emitUiIfChanged(prevState, nextState, config)
         }
         val plan = updated.plan ?: return emitUiIfChanged(prevState, nextState, config)
-        val commitAtMs = plan.frozenExitMs - config.commitLeadMs(plan.barDurationMs)
+        val commitAtMs = if (updated.seekInsideArmWindow) plan.frozenExitMs - SCRUB_EXIT_GUARD_MS
+            else plan.frozenExitMs - config.commitLeadMs(plan.barDurationMs)
         // vc103 Phase 2D: if a stem-requiring plan hasn't finished SCNet by
         // frozenExitMs - commitLeadMs - 2_000L, immediately compile & arm the native
         // beatmatched no-stem variant so slow stems NEVER cause a Classic ExoPlayer fallback.
-        if (updated.regionsReady && !updated.stemsReady && !updated.usingNoStemVariant &&
+        if (!updated.seekInsideArmWindow && updated.regionsReady && !updated.stemsReady && !updated.usingNoStemVariant &&
             plan.requiredStems.isNotEmpty() && plan.hasNoStemVariant && !updated.rendererPrepared &&
-            event.positionMs >= commitAtMs - 2_000L && event.positionMs < commitAtMs
+            event.positionMs >= commitAtMs - STEM_DEGRADE_LEAD_MS && event.positionMs < commitAtMs
         ) {
             val degraded = updated.copy(
                 usingNoStemVariant = true,
@@ -771,6 +808,8 @@ object MixMachine {
                 updated.pair, updated.generation, updated.djLevel, updated.plan, updated.plan.frozenExitMs, true,
                 updated.usingNoStemVariant, event.positionMs, event.isPlaying, updated.btLatencyMs,
                 updated.thermalLevel, updated.backgrounded, updated.userPaused, updated.focusPaused,
+                stemsRequired = updated.stemsRequired, stemsCompleted = updated.stemsCompleted,
+                excludedRecipeIds = updated.excludedRecipeIds,
             )
             return armed to listOf(
                 MixEffect.Arm(armed.plan.planId, armed.generation, armed.armAtMs, armed.btLatencyMs),
@@ -1089,6 +1128,9 @@ object MixMachine {
         is MixState.LastResort -> state.focusPaused
         else -> false
     }
+
+    private const val SCRUB_EXIT_GUARD_MS = 1_500L
+    private const val STEM_DEGRADE_LEAD_MS = 2_000L
 
     private val ACTIVE_PREP_OR_ARMED = setOf(
         MixStateKind.PREPARING, MixStateKind.READY, MixStateKind.ARMED, MixStateKind.MOVED, MixStateKind.LAST_RESORT,

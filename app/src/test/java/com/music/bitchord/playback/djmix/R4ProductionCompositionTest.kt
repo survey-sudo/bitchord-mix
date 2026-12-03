@@ -408,6 +408,7 @@ class R4ProductionCompositionTest {
         override fun cancelPrepare(generation: Long) = Unit
         override fun prepareRendererOffThread(planId: String, generation: Long, useNoStemVariant: Boolean) = Unit
         override fun armTransition(planId: String, generation: Long, atMs: Long, btLatencyOffsetMs: Long) { actions += "arm" }
+        override fun disarmTransition(planId: String, generation: Long) { actions += "disarm" }
         override fun startTransition(planId: String, generation: Long) { actions += "start" }
         override fun pauseBothInSync(generation: Long, byUser: Boolean) { actions += "pause" }
         override fun resumeBothInSync(generation: Long) { actions += "resume" }

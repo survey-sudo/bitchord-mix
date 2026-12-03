@@ -33,6 +33,14 @@ fun inspectorHeldSnapshot(held: MixInspectorState, live: MixInspectorState?): Mi
 
 private val TASTE_SUFFIX = Regex("(?:\\s*·\\s*)?your taste: [+-]\\d+\\.\\d{2}\\s*$")
 
+internal fun preferredAutomixMove(vararg labels: String?): String? {
+    val candidates = labels.mapNotNull { it?.trim()?.takeIf(String::isNotEmpty) }
+    return candidates.firstOrNull {
+        !it.equals("crossfade", true) && !it.startsWith("classic crossfade", true) &&
+            !it.startsWith("recovery crossfade", true)
+    }
+}
+
 /** The single player label. Diagnostic headlines never escape into the chip. */
 fun automixChipLabel(
     status: AutomixStatus?,
@@ -41,8 +49,7 @@ fun automixChipLabel(
 ): String? {
     if (status == null) return null
     if (inspector != null && inspector.phase in INACTIVE_INSPECTOR_PHASES) return null
-    val recipe = status.planType.trim().takeIf { it.isNotEmpty() }
-        ?: inspector?.recipeName?.trim()?.takeIf { it.isNotEmpty() }
+    val recipe = preferredAutomixMove(status.planType, inspector?.recipeName)
     val headline = status.headline.trim().trimEnd('.').removeSuffix(" · locked").trim()
     return when (status.state) {
         "echo" -> "Ending with echo-out"

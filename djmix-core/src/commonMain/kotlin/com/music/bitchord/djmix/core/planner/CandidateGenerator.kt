@@ -886,8 +886,9 @@ internal object CandidateGenerator {
         if (track.gridConfidence < TrackSignalOps.LOW_GRID_CONFIDENCE_THRESHOLD) return false
         val barMs = TrackSignalOps.barDurationMs(track)
         val vocal = TrackSignalOps.maxVocalInWindow(track, exitMs, exitMs + maxOf(2_000L, barMs * 2L))
-        // vc103: C5 (Loop extend) must never loop a sung bar (vocal > 0.20 sounds like a broken record).
-        if (recipe.id == "C5" && (vocal ?: 0f) > 0.20f) return false
+        // vc103: C5 (Loop extend) dry variant must never loop a sung bar (vocal > 0.20 sounds like a broken record).
+        // With stems available (stemLoopAvailable), C5 strips OUT STEM_VOCALS and can loop a clean groove bar.
+        if (recipe.id == "C5" && !stemLoopAvailable && (vocal ?: 0f) > 0.20f) return false
         // Roll-drop recipes (F1/C7/F10) only need a healthy grid: the roll
         // itself supplies the loop, so no sustained loopable/outro section is
         // required. Sustained requiresOutLoop holds keep the strict check.

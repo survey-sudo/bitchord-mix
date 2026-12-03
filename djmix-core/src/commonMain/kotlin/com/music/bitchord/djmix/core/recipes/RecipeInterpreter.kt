@@ -39,6 +39,7 @@ import com.music.bitchord.djmix.core.contracts.TimeRangeMs
 import com.music.bitchord.djmix.core.contracts.TransitionGeometry
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.contracts.TransitionScriptV1
+import com.music.bitchord.djmix.core.contracts.Vc105GracefulReleaseConfig
 import com.music.bitchord.djmix.core.contracts.Vc105RackConfig
 import com.music.bitchord.djmix.core.contracts.WaypointV2
 import com.music.bitchord.djmix.core.planner.CamelotKey
@@ -214,21 +215,30 @@ object RecipeInterpreter {
         val outVocalReleaseSec = plan.recipeParams["outVocalReleaseSec"]
             ?.takeIf { it.isFinite() && it > 0.0 }
             ?.coerceIn(0.0, compiler.ctx.rSec)
-        if (outVocalReleaseSec != null) {
-            compiler.applyGracefulOutgoingVocalRelease(outVocalReleaseSec)
-        }
 
+        val safeOutEndSec = if (geometry != null) compiler.maxCoveredOutGainSec() else compiler.ctx.rSec
         val rackConfig = if (geometry != null) {
             buildVc105RackConfig(
                 recipe = recipe,
                 plan = plan,
                 geometry = geometry,
                 fxParams = compiler.fxParams,
+                stems = effectiveStems,
+                useNoStemVariant = useNoStemVariant,
                 outVocalReleaseSec = outVocalReleaseSec,
+                safeOutEndSec = safeOutEndSec,
             )
         } else {
             null
         }
+        val graceful = rackConfig?.gracefulRelease
+        if (graceful != null) {
+            compiler.applyNativeGracefulReleaseLanes(graceful, safeOutEndSec)
+        } else if (outVocalReleaseSec != null) {
+            compiler.applyGracefulOutgoingVocalRelease(outVocalReleaseSec, hasRack = rackConfig != null)
+        }
+
+        val preserveS3ProbeFilter = recipe.id.equals("S3", ignoreCase = true)
         val finalFxParams = if (rackConfig != null) {
             compiler.fxParams.copy(
                 echo = null,
@@ -236,16 +246,37 @@ object RecipeInterpreter {
                 riser = null,
                 impact = null,
                 pump = null,
+                isolate = false,
+                outSvfQ = if (preserveS3ProbeFilter) compiler.fxParams.outSvfQ else null,
+                inSvfQ = if (preserveS3ProbeFilter) compiler.fxParams.inSvfQ else null,
+                flanger = if (graceful != null) null else compiler.fxParams.flanger,
             )
         } else {
             compiler.fxParams
         }
         val finalEnvelopes = if (rackConfig != null) {
-            compiler.orderedLanes().filterNot {
+            val rawLanes = compiler.orderedLanes()
+            val decksWithBassStem = rawLanes
+                .filter { it.kind == EnvelopeKind.STEM_BASS && !(graceful != null && it.deck == DeckTarget.OUT) }
+                .map { it.deck }
+                .toSet()
+            rawLanes.filterNot {
                 it.kind == EnvelopeKind.ECHO_SEND ||
                     it.kind == EnvelopeKind.REVERB_SEND ||
                     it.kind == EnvelopeKind.RISER_LEVEL ||
-                    it.kind == EnvelopeKind.PUMP_DEPTH
+                    it.kind == EnvelopeKind.PUMP_DEPTH ||
+                    it.kind == EnvelopeKind.MID_DB ||
+                    it.kind == EnvelopeKind.HIGH_DB ||
+                    it.kind == EnvelopeKind.FILTER_KNOB ||
+                    it.kind == EnvelopeKind.FILTER_RES ||
+                    (it.kind == EnvelopeKind.LOW_DB && it.deck in decksWithBassStem) ||
+                    (graceful != null && (
+                        it.kind == EnvelopeKind.FLANGER_WET ||
+                            (it.deck == DeckTarget.OUT && it.kind.isStem) ||
+                            (it.deck == DeckTarget.IN && it.kind == EnvelopeKind.STEM_VOCALS)
+                        )) ||
+                    ((graceful != null || !preserveS3ProbeFilter) &&
+                        (it.kind == EnvelopeKind.HIGH_PASS_HZ || it.kind == EnvelopeKind.LOW_PASS_HZ))
             }
         } else {
             compiler.orderedLanes()
@@ -1030,7 +1061,62 @@ object RecipeInterpreter {
         private fun dbToLinear(db: Float): Float =
             if (!db.isFinite() || db <= -48f) 0f else 10.0.pow(db / 20.0).toFloat()
 
-        fun applyGracefulOutgoingVocalRelease(outVocalReleaseSec: Double) {
+        fun applyNativeGracefulReleaseLanes(grace: Vc105GracefulReleaseConfig, safeOutEndSec: Double) {
+            val dryEnd = max(grace.vocalStartSec + grace.vocalDurationSec, grace.backingEndSec)
+            val preroll = geometry?.out?.prerollSec ?: PREROLL_SEC
+            val tailEnd = min(ctx.rSec, safeOutEndSec)
+            val pts = ArrayList<Pair<Double, Float>>(12)
+            if (preroll > 0.0) pts += (-preroll to 0f)
+            pts += (0.0 to 1f)
+            pts += (dryEnd to 1f)
+            val steps = 6
+            for (k in 1..steps) {
+                val u = k.toDouble() / steps.toDouble()
+                val t = dryEnd + (tailEnd - dryEnd) * u
+                val v = (0.5 * (1.0 + cos(PI * u))).toFloat().coerceIn(0f, 1f)
+                pts += (t to if (k == steps) 0f else v)
+            }
+            val strictGain = normalizeStrictTimes(
+                pts,
+                minTime = if (preroll > 0.0) -preroll else 0.0,
+                maxTime = tailEnd,
+            )
+            if (strictGain.isNotEmpty()) {
+                lanes[DeckTarget.OUT to EnvelopeKind.GAIN] = EnvelopeLane(
+                    deck = DeckTarget.OUT,
+                    kind = EnvelopeKind.GAIN,
+                    timesSec = strictGain.map { it.first },
+                    values = strictGain.map { it.second },
+                    exponential = false,
+                )
+            }
+            // OUT STEM_BASS is stripped for native GracefulRelease; ensure OUT LOW_DB swaps bass cleanly at swapSec.
+            val halfW = (0.25 * ctx.beatSec).coerceAtLeast(0.005)
+            var tEnd = min(ctx.rSec, ctx.sSec + halfW)
+            var tStart = max(0.001, tEnd - 2.0 * halfW)
+            if (tEnd <= tStart) tEnd = min(ctx.rSec, tStart + 0.005)
+            if ((DeckTarget.OUT to EnvelopeKind.LOW_DB) !in lanes && tEnd > tStart) {
+                lanes[DeckTarget.OUT to EnvelopeKind.LOW_DB] = EnvelopeLane(
+                    deck = DeckTarget.OUT,
+                    kind = EnvelopeKind.LOW_DB,
+                    timesSec = listOf(0.0, tStart, tEnd),
+                    values = listOf(0f, 0f, -14f),
+                )
+            }
+            if ((DeckTarget.IN to EnvelopeKind.STEM_BASS) !in lanes &&
+                (DeckTarget.IN to EnvelopeKind.LOW_DB) !in lanes &&
+                tEnd > tStart
+            ) {
+                lanes[DeckTarget.IN to EnvelopeKind.LOW_DB] = EnvelopeLane(
+                    deck = DeckTarget.IN,
+                    kind = EnvelopeKind.LOW_DB,
+                    timesSec = listOf(0.0, tStart, tEnd),
+                    values = listOf(-14f, -14f, 0f),
+                )
+            }
+        }
+
+        fun applyGracefulOutgoingVocalRelease(outVocalReleaseSec: Double, hasRack: Boolean = false) {
             val outVocKey = DeckTarget.OUT to EnvelopeKind.STEM_VOCALS
             val vocLane = lanes[outVocKey]
             val hasOutVocStem = vocLane != null && stems.any { it.deck == DeckTarget.OUT && it.stem == StemKind.VOCALS }
@@ -1078,7 +1164,7 @@ object RecipeInterpreter {
             val preroll = geometry?.out?.prerollSec ?: PREROLL_SEC
             val duckStart = min(earlyGainDropT, ctx.sSec).coerceIn(0.04, max(0.04, targetReleaseSec - 0.30))
             val vocalHoldEnd = min(outVocalReleaseSec, targetReleaseSec - 0.25).coerceAtLeast(duckStart + 0.04)
-            val kneeGain = if (hasOutVocStem) 0.88f else 0.78f
+            val kneeGain = if (hasRack) 1.0f else if (hasOutVocStem) 0.88f else 0.78f
             val pts = ArrayList<Pair<Double, Float>>(16)
             if (preroll > 0.0) pts += (-preroll to 0f)
             pts += (0.0 to 1f)
@@ -1129,7 +1215,7 @@ object RecipeInterpreter {
                     }
                 }
             }
-            if ((DeckTarget.OUT to EnvelopeKind.HIGH_PASS_HZ) !in lanes && duckStart < targetReleaseSec - 0.2) {
+            if (!hasRack && (DeckTarget.OUT to EnvelopeKind.HIGH_PASS_HZ) !in lanes && duckStart < targetReleaseSec - 0.2) {
                 val hpPts = normalizeStrictTimes(
                     listOf(0.0 to 20f, duckStart to 20f, targetReleaseSec to 220f),
                     minTime = 0.0,
@@ -1147,7 +1233,7 @@ object RecipeInterpreter {
             }
         }
 
-        private fun maxCoveredOutGainSec(): Double {
+        fun maxCoveredOutGainSec(): Double {
             val gOut = geometry?.out ?: return ctx.rSec
             if (gOut.loopEndFrame > gOut.loopStartFrame) return ctx.rSec
             val sr = outRegion.sampleRateHz.toDouble()
@@ -1179,7 +1265,10 @@ object RecipeInterpreter {
         plan: TransitionPlanV1,
         geometry: RenderGeometryV1,
         fxParams: ScriptFxParams,
+        stems: List<StemRegionRef>,
+        useNoStemVariant: Boolean,
         outVocalReleaseSec: Double?,
+        safeOutEndSec: Double,
     ): Vc105RackConfig? {
         if (!recipe.enabled) return null
         // Preserve custom/test-injected legacy sweep/phaser/gate/roll/brake effects without conflict.
@@ -1216,38 +1305,51 @@ object RecipeInterpreter {
         val inPitch = if (beatmatched) plan.incomingPitchSemitones.toDouble().coerceIn(-2.0, 2.0) else 0.0
         val rootHz = camelotToRootHz(plan.incomingKeyCamelot, inPitch).coerceIn(55.0, 440.0)
 
+        val gracefulRelease = buildGracefulReleaseConfig(
+            profile = profile,
+            geometry = geometry,
+            plan = plan,
+            stems = stems,
+            useNoStemVariant = useNoStemVariant,
+            outVocalReleaseSec = outVocalReleaseSec,
+            beatSec = beatSec,
+            swapSec = swapSec,
+            endSec = endSec,
+            safeOutEndSec = safeOutEndSec,
+        )
+
         val (hallWet, echoWet, washWet, unmaskSub, unmaskVoc) = when (profile) {
             "freezeExit" -> RackTuning(hall = 0.38, echo = 0.54, wash = 0.0, sub = 0.65, voc = 0.65)
             "vocalRide" -> RackTuning(
-                hall = if (id == "F4") 0.34 else 0.28,
-                echo = if (id == "C4") 0.42 else 0.48,
+                hall = if (gracefulRelease != null || id == "F4") 0.34 else 0.30,
+                echo = if (gracefulRelease != null) 0.54 else if (id == "C4") 0.44 else 0.50,
                 wash = 0.0,
-                sub = 0.70,
-                voc = 0.80,
+                sub = 0.72,
+                voc = 0.82,
             )
             "buildup" -> RackTuning(
-                hall = 0.34,
-                echo = if (id == "F11" || id == "C7") 0.28 else 0.48,
-                wash = if (id == "C7") 0.14 else 0.22,
-                sub = 0.78,
+                hall = 0.36,
+                echo = if (id == "F11" || id == "C7") 0.34 else 0.50,
+                wash = if (id == "C7") 0.18 else 0.26,
+                sub = 0.80,
                 voc = 0.68,
             )
             "loopCarry" -> RackTuning(
-                hall = 0.24,
-                echo = if (id == "F_LOOP_CARRY") 0.36 else 0.18,
+                hall = 0.28,
+                echo = if (id == "F_LOOP_CARRY") 0.42 else 0.26,
                 wash = 0.0,
-                sub = 0.45,
+                sub = 0.68,
                 voc = 0.65,
             )
             "grooveTrade" -> RackTuning(
-                hall = if (id == "S2") 0.18 else 0.26,
-                echo = if (id in setOf("C1", "C2", "F3")) 0.38 else 0.14,
+                hall = if (id == "S2") 0.22 else 0.28,
+                echo = if (id in setOf("C1", "C2", "F3")) 0.44 else 0.20,
                 wash = 0.0,
-                sub = 0.76,
-                voc = 0.64,
+                sub = 0.78,
+                voc = 0.66,
             )
             else -> RackTuning(
-                hall = if (id == "S1" || id == "S5") 0.16 else 0.22,
+                hall = if (id == "S1" || id == "S5") 0.18 else 0.24,
                 echo = 0.0,
                 wash = 0.0,
                 sub = 0.65,
@@ -1268,7 +1370,70 @@ object RecipeInterpreter {
             washWet = washWet,
             unmaskSub = unmaskSub,
             unmaskVoc = unmaskVoc,
-            isolator4Band = profile != "loopCarry",
+            isolator4Band = true,
+            gracefulRelease = gracefulRelease,
+        )
+    }
+
+    private fun buildGracefulReleaseConfig(
+        profile: String,
+        geometry: RenderGeometryV1,
+        plan: TransitionPlanV1,
+        stems: List<StemRegionRef>,
+        useNoStemVariant: Boolean,
+        outVocalReleaseSec: Double?,
+        beatSec: Double,
+        swapSec: Double,
+        endSec: Double,
+        safeOutEndSec: Double,
+    ): Vc105GracefulReleaseConfig? {
+        if (useNoStemVariant || outVocalReleaseSec == null) return null
+        if (profile !in setOf("vocalRide", "grooveTrade", "buildup")) return null
+        if (geometry.out.loopEndFrame > geometry.out.loopStartFrame) return null
+        val hasAllOutStems = StemKind.entries.all { kind ->
+            stems.any { it.deck == DeckTarget.OUT && it.stem == kind }
+        }
+        val hasAllInStems = StemKind.entries.all { kind ->
+            stems.any { it.deck == DeckTarget.IN && it.stem == kind }
+        }
+        if (!hasAllOutStems || !hasAllInStems) return null
+
+        val maxDryEnd = minOf(endSec - 0.06, safeOutEndSec - 0.06, geometry.out.stopAtMixSec - 0.06)
+        val handover = geometry.handoverMixSec
+        val maxVocalEnd = min(maxDryEnd, handover - 0.38)
+        if (maxVocalEnd < 0.45) return null
+
+        val vocalDur = 0.4
+        val vocalEnd = outVocalReleaseSec.coerceIn(0.45, maxVocalEnd)
+        val vocalStart = (vocalEnd - vocalDur).coerceAtLeast(0.05)
+        val actualVocalEnd = vocalStart + vocalDur
+
+        val barSec = 4.0 * beatSec
+        val backingBars = min(3.0, max(2.0, (maxDryEnd / barSec) * 0.45))
+        val backingDur = backingBars * barSec
+        if (maxDryEnd < backingDur + 0.02) return null
+
+        val targetBackingEnd = if (profile == "buildup") {
+            min(maxDryEnd, max(actualVocalEnd, swapSec))
+        } else {
+            min(maxDryEnd, max(actualVocalEnd, min(swapSec + 1.5 * barSec, maxDryEnd)))
+        }
+        val backingEnd = max(backingDur, targetBackingEnd)
+        if (backingEnd > maxDryEnd) return null
+        val backingStart = (backingEnd - backingDur).coerceAtLeast(0.0)
+
+        val inVocalStart = max(actualVocalEnd + 0.04, plan.recipeParams["vocalEntrySec"] ?: (actualVocalEnd + 0.05))
+        val inVocalDur = min(0.7, handover - inVocalStart - 0.02)
+        if (inVocalDur < 0.30) return null
+        if (max(actualVocalEnd, backingEnd) > endSec) return null
+
+        return Vc105GracefulReleaseConfig(
+            vocalStartSec = vocalStart,
+            vocalDurationSec = vocalDur,
+            backingStartSec = backingStart,
+            backingEndSec = backingEnd,
+            incomingVocalStartSec = inVocalStart,
+            incomingVocalDurationSec = inVocalDur,
         )
     }
 

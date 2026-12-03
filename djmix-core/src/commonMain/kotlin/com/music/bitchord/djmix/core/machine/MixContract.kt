@@ -139,6 +139,7 @@ sealed interface MixState {
         val rendererSinceMs: Long? = null,
         /** First monotonic observation of this generation's preparation (hard wall-clock cap). */
         val prepSinceMs: Long? = null,
+        val seekInsideArmWindow: Boolean = false,
     ) : MixState {
         override val stateKind: MixStateKind get() = MixStateKind.PREPARING
     }
@@ -189,6 +190,9 @@ sealed interface MixState {
         override val backgrounded: Boolean = false,
         override val userPaused: Boolean = false,
         val focusPaused: Boolean = false,
+        val stemsRequired: Int = 0,
+        val stemsCompleted: Int = 0,
+        val excludedRecipeIds: Set<String> = emptySet(),
     ) : MixState {
         init {
             require(rendererPrepared) { "Armed state requires rendererPrepared == true" }
@@ -300,6 +304,7 @@ sealed interface MixState {
         val rendererSinceMs: Long? = null,
         /** First monotonic observation of this generation's preparation (hard wall-clock cap). */
         val prepSinceMs: Long? = null,
+        val seekInsideArmWindow: Boolean = false,
     ) : MixState {
         override val stateKind: MixStateKind get() = MixStateKind.MOVED
     }
@@ -483,6 +488,7 @@ sealed interface MixEvent {
     @SerialName("user_seek")
     data class UserSeek(
         val toMs: Long,
+        val transitionAudible: Boolean = false,
     ) : MixEvent {
         override val eventKind: MixEventKind get() = MixEventKind.USER_SEEK
     }
@@ -647,6 +653,13 @@ sealed interface MixEffect {
         val generation: Long,
         val atMs: Long,
         val btLatencyOffsetMs: Long = 0L,
+    ) : MixEffect
+
+    @Serializable
+    @SerialName("disarm")
+    data class Disarm(
+        val planId: String,
+        val generation: Long,
     ) : MixEffect
 
     /** Starts audio rendering of the prepared `(planId, generation)`. */

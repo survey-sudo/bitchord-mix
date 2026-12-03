@@ -846,7 +846,9 @@ class PrecisionAudioSink(
             pendingTakeoverSpliceGeneration = -1
         }
         port.invalidatePosition()
-        if ((port.outArm != null && loopRendering) || (port.inArm != null && loopInStarted)) {
+        if (loopGeneration == port.generation &&
+            ((port.outArm != null && loopRendering) || (port.inArm != null && loopInStarted))
+        ) {
             port.interrupted = true
         }
         loopGenerating = false

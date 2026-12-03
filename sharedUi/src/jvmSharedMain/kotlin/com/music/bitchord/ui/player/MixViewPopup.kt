@@ -348,7 +348,7 @@ internal fun MixViewPopup(
                 ) {
                     // AE3 (M7) order (Part A §7 / B9.2): header → dual-waveform
                     // timeline → readiness → why → actions → Details.
-                    if (inspector != null) InspectorHeader(inspector, inspectorHeld)
+                    if (inspector != null) InspectorHeader(inspector, inspectorHeld, view)
                     if (view != null || inspector == null) {
                         if (inspector != null) {
                             Spacer(Modifier.height(12.dp))
@@ -408,7 +408,7 @@ internal fun MixViewPopup(
 // FORK-HOOK(mix-inspector): stage-edge snapshots only; the audio-clock progress
 // stays in MixViewContent's Canvas rather than recomposing these measurements.
 @Composable
-private fun InspectorHeader(state: MixInspectorState, held: Boolean) {
+private fun InspectorHeader(state: MixInspectorState, held: Boolean, view: MixTransitionView?) {
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
         Column(
             modifier = Modifier
@@ -457,8 +457,7 @@ private fun InspectorHeader(state: MixInspectorState, held: Boolean) {
         InspectorSectionTitle(stringResource(Res.string.mix_inspector_recipe))
         Spacer(Modifier.height(6.dp))
         Text(
-            text = state.recipeName?.takeIf { it.isNotBlank() }
-                ?: state.recipeId?.takeIf { it.isNotBlank() }
+            text = preferredAutomixMove(view?.vc105RackProfile, state.recipeName, view?.activeFxLabel)
                 ?: stringResource(Res.string.mix_inspector_recipe_pending),
             style = MaterialTheme.typography.titleLarge,
             fontWeight = FontWeight.SemiBold,
@@ -1053,7 +1052,8 @@ private fun LiveTransitionDeckHud(
     val showPitchMorph = abs(view.pitchMorphSemi) >= 0.05f
     val countdownSec = view.countdownSec
     val showCountdown = countdownSec != null && countdownSec > 0 && !live
-    val showMove = !view.vc105RackProfile.isNullOrBlank()
+    val move = preferredAutomixMove(view.vc105RackProfile, view.activeFxLabel)
+    val showMove = move != null
     val showFx = !view.activeFxLabel.isNullOrBlank()
 
     Spacer(Modifier.height(12.dp))
@@ -1086,7 +1086,7 @@ private fun LiveTransitionDeckHud(
             }
             if (showMove) {
                 DeckHudBadge(
-                    text = view.vc105RackProfile.orEmpty(),
+                    text = move.orEmpty(),
                     tint = Color(0xFFFFB020),
                 )
             }

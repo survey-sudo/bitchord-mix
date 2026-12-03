@@ -2,6 +2,7 @@ package com.music.bitchord.playback.djmix
 
 import androidx.media3.common.MediaItem
 import com.music.bitchord.djmix.core.contracts.DeckTarget as CoreDeckTarget
+import com.music.bitchord.djmix.core.contracts.MixOutcome
 import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.contracts.FailureKind
 import com.music.bitchord.djmix.core.contracts.StemKind as CoreStemKind
@@ -30,11 +31,15 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ExecutorService
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 import kotlin.math.abs
 import kotlin.math.roundToLong
@@ -412,10 +417,8 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                 ?.takeIf { StemAdapter.matchesRegion(it, inRegion.left.size, request.sampleRate) }
         } else null
 
-        val needSepOut = needOutStems && slicedOutStems == null && outRegion != null && outStemInput != null &&
-            outStemInput.left.size / request.sampleRate.toDouble() <= AutomixV2Choreo.MAX_STEM_REGION_SEC
-        val needSepIn = needInStems && slicedInStems == null && inRegion != null && inStemInput != null &&
-            inStemInput.left.size / request.sampleRate.toDouble() <= AutomixV2Choreo.MAX_STEM_REGION_SEC
+        val needSepOut = needOutStems && slicedOutStems == null && outRegion != null && outStemInput != null
+        val needSepIn = needInStems && slicedInStems == null && inRegion != null && inStemInput != null
 
         if (!needSepOut && !needSepIn) {
             val (initialCompleted, totalRequired) = countCompletedAndRequiredStems(
@@ -530,40 +533,65 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
         }
     }
 
-    /** Await the dedicated worker without making an uncooperative native call own the deadline. */
+    /** Await the dedicated worker without charging heavy-lock queueing against compute budget. */
     private suspend fun separateBounded(gen: Long, trackId: String, region: LoopRegion, sampleRate: Int): StemSet? =
-        withTimeoutOrNull(STEM_TIMEOUT_MS) {
-            suspendCancellableCoroutine { continuation ->
-                val cancelled = AtomicBoolean(false)
-                val deadlineNs = System.nanoTime() + STEM_TIMEOUT_MS * 1_000_000L
-                val shouldAbort = {
-                    cancelled.get() || host.isAborted(gen) || System.nanoTime() >= deadlineNs ||
-                        !host.canUseStems() || !host.awaitPrepThermalBudget(gen)
+        suspendCancellableCoroutine { continuation ->
+            val cancelled = AtomicBoolean(false)
+            val resumed = AtomicBoolean(false)
+            val computeDeadlineNs = AtomicLong(Long.MAX_VALUE)
+            val preLockAbort = {
+                cancelled.get() || host.isAborted(gen) ||
+                    !host.canUseStems() || !host.awaitPrepThermalBudget(gen)
+            }
+            val shouldAbort = {
+                preLockAbort() || System.nanoTime() >= computeDeadlineNs.get()
+            }
+            val timeoutJob = AtomicReference<Job?>(null)
+            fun resumeOnce(result: StemSet?) {
+                if (resumed.compareAndSet(false, true) && continuation.isActive) {
+                    continuation.resume(result)
                 }
-                val task = runCatching {
-                    host.stemExecutor.submit {
-                        val stems = runCatching {
+            }
+            val task = runCatching {
+                host.stemExecutor.submit {
+                    val stems = try {
+                        runCatching {
                             // vc104 PR-4: SCNet separation is a heavy job. Take the process-wide
                             // slot *outside* stemLock so the lock order is always heavy -> stem.
-                            if (shouldAbort() || !host.awaitPrepThermalBudget(gen)) null else
-                                DjmixHeavyJobLock.withHeavyJobLock {
-                                    if (shouldAbort()) null else synchronized(host.stemLock) {
-                                        if (shouldAbort()) null else host.separateStems(
+                            if (preLockAbort()) null else DjmixHeavyJobLock.withHeavyJobLock {
+                                if (preLockAbort()) null else synchronized(host.stemLock) {
+                                    if (preLockAbort()) null else {
+                                        // Measure compute deadline strictly AFTER acquiring heavy + stem locks.
+                                        computeDeadlineNs.set(
+                                            System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(STEM_COMPUTE_TIMEOUT_MS),
+                                        )
+                                        timeoutJob.set(
+                                            host.scope.launch(Dispatchers.Default) {
+                                                delay(STEM_COMPUTE_TIMEOUT_MS)
+                                                cancelled.set(true)
+                                                resumeOnce(null)
+                                            },
+                                        )
+                                        host.separateStems(
                                             trackId, region.left, region.right, sampleRate, region.start, shouldAbort,
                                         )
                                     }
                                 }
+                            }
                         }.getOrNull()
-                        if (continuation.isActive) continuation.resume(stems.takeUnless { shouldAbort() })
+                    } finally {
+                        timeoutJob.getAndSet(null)?.cancel()
                     }
-                }.getOrNull()
-                if (task == null) {
-                    continuation.resume(null)
-                } else {
-                    continuation.invokeOnCancellation {
-                        cancelled.set(true)
-                        task.cancel(true)
-                    }
+                    resumeOnce(stems.takeUnless { shouldAbort() })
+                }
+            }.getOrNull()
+            if (task == null) {
+                resumeOnce(null)
+            } else {
+                continuation.invokeOnCancellation {
+                    cancelled.set(true)
+                    timeoutJob.getAndSet(null)?.cancel()
+                    task.cancel(true)
                 }
             }
         }
@@ -668,21 +696,40 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             return
         }
 
-        val usedNoStemVariant = if (planV1 != null) {
-            request.preferNoStemVariant || stemsCompleted < stemsRequired ||
+        val rawPartialStemMissing = planV1 != null && (
+            stemsCompleted < stemsRequired ||
                 (planV1.requiredStems.isEmpty() && canonicalRecipe!!.requirements.requiredStems.isNotEmpty())
+            )
+        val partialStemsCanCompile = rawPartialStemMissing &&
+            !request.preferNoStemVariant &&
+            (outStems != null || inStems != null) &&
+            effectivePlan != null && outRegion != null && inRegion != null &&
+            ChoreoScriptBuilder.compileCanonical(
+                planV1 = planV1!!,
+                frozenRecipe = canonicalRecipe!!,
+                effectivePlan = effectivePlan,
+                outRegion = outRegion,
+                inRegion = inRegion,
+                outStems = outStems,
+                inStems = inStems,
+                sampleRate = request.sampleRate,
+                caps = effectiveCaps,
+                outAnalysis = outA,
+                inAnalysis = inA,
+                straightRateMode = selected.straightRateMode,
+                level = request.djLevel,
+                useNoStemVariant = false,
+            ) is MixOutcome.Ok
+        val usedNoStemVariant = if (planV1 != null) {
+            request.preferNoStemVariant || (rawPartialStemMissing && !partialStemsCanCompile)
         } else request.preferNoStemVariant || (script?.outUsesStems != true && script?.inUsesStems != true && stemsRequired > 0)
         if (usedNoStemVariant && (planV1?.hasNoStemVariant == false || canonicalRecipe?.noStemSteps?.isEmpty() == true)) {
             abandon(gen, request, RefusalReason.NO_STEM_RECIPE_UNAVAILABLE, "required_stems_unavailable_no_dry_variant")
             return
         }
-        val usedOutStems = if (planV1 != null) {
-            outStems.takeIf { !usedNoStemVariant && planV1.requiredStems.any { it.deck == CoreDeckTarget.OUT } }
-        } else outStems.takeIf { script?.outUsesStems == true }
-        val usedInStems = if (planV1 != null) {
-            inStems.takeIf { !usedNoStemVariant && planV1.requiredStems.any { it.deck == CoreDeckTarget.IN } }
-        } else inStems.takeIf { script?.inUsesStems == true }
-        val stemsCount = maxOf(usedOutStems?.stemCount ?: 0, usedInStems?.stemCount ?: 0)
+        val usedOutStems = if (request.preferNoStemVariant) null else outStems
+        val usedInStems = if (request.preferNoStemVariant) null else inStems
+        val stemsCount = if (usedNoStemVariant) 0 else maxOf(usedOutStems?.stemCount ?: 0, usedInStems?.stemCount ?: 0)
         val leadSec = (windowStartSec - host.positionSec()).coerceAtLeast(0.0)
         val readyAtMs = host.nowMs()
 
@@ -728,12 +775,18 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
         if (planV1 != null) {
             val activeExecutor = host.mixExecutor()
             if (activeExecutor != null) {
+                val dispatchedCompleted = if (partialStemsCanCompile) stemsCompleted.coerceAtLeast(1) else stemsCompleted
+                val dispatchedRequired = when {
+                    usedNoStemVariant -> 0
+                    partialStemsCanCompile -> dispatchedCompleted
+                    else -> stemsRequired
+                }
                 activeExecutor.dispatch(
                     MixEvent.StemsReady(
                         planId = planV1.planId,
                         generation = gen,
-                        stemsCompleted = stemsCompleted,
-                        stemsRequired = if (usedNoStemVariant) 0 else stemsRequired,
+                        stemsCompleted = dispatchedCompleted,
+                        stemsRequired = dispatchedRequired,
                         stemLatencyOutMs = stemMsOut.takeIf { it > 0L },
                         stemLatencyInMs = stemMsIn.takeIf { it > 0L },
                     ),
@@ -745,7 +798,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
     }
 
     companion object {
-        private const val STEM_TIMEOUT_MS = 12_000L
+        private const val STEM_COMPUTE_TIMEOUT_MS = 18_000L
 
         /** Computes the OUT/IN `[fromSec, toSec]` PCM decode windows padded around the planned transition. */
         internal fun computeDecodeWindows(
@@ -923,6 +976,24 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
         internal fun barSeconds(bpm: Double, fallbackBeatSec: Double): Double =
             if (bpm.isFinite() && bpm > 1.0) (240.0 / bpm) else (fallbackBeatSec.takeIf { it > 0.05 } ?: 0.5) * 4.0
 
+        private fun overlapStemBounds(
+            region: LoopRegion,
+            regionEnd: Double,
+            coreFrom: Double,
+            coreTo: Double,
+            padSec: Double,
+        ): Pair<Double, Double> {
+            val (rawFrom, rawTo) = paddedWindow(
+                coreFrom = (coreFrom - region.start).coerceAtLeast(0.0),
+                coreTo = (coreTo - region.start).coerceAtLeast(0.0),
+                padSec = padSec,
+                trackDurationSec = (regionEnd - region.start).coerceAtLeast(0.0),
+            )
+            val from = (region.start + rawFrom).coerceIn(region.start, regionEnd)
+            val to = (region.start + rawTo).coerceIn(from, regionEnd)
+            return if (to > from + 0.05) from to to else region.start to regionEnd
+        }
+
         /** Narrows SCNet stem separation bounds to the overlap window +/- 1 bar on each deck. */
         internal fun computeStemOverlapWindows(
             effectivePlan: LoopMix.Plan?,
@@ -946,14 +1017,10 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             if (effectivePlan == null) {
                 val span = (windowEndSec - windowStartSec).coerceAtLeast(4.0)
                 val outBounds = outRegion?.let {
-                    val from = (windowStartSec - outBarSec).coerceIn(it.start, outRegionEnd)
-                    val to = (windowEndSec + outBarSec).coerceIn(from, outRegionEnd)
-                    if (to > from + 0.05) from to to else it.start to outRegionEnd
+                    overlapStemBounds(it, outRegionEnd, windowStartSec, windowEndSec, outBarSec)
                 }
                 val inBounds = inRegion?.let {
-                    val from = (entryCueSec - inBarSec).coerceIn(it.start, inRegionEnd)
-                    val to = (entryCueSec + span + inBarSec).coerceIn(from, inRegionEnd)
-                    if (to > from + 0.05) from to to else it.start to inRegionEnd
+                    overlapStemBounds(it, inRegionEnd, entryCueSec, entryCueSec + span, inBarSec)
                 }
                 return outBounds to inBounds
             }
@@ -995,14 +1062,10 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             }
 
             val outBounds = outRegion?.let {
-                val from = (outOverlapStart - outBarSec).coerceIn(it.start, outRegionEnd)
-                val to = (outOverlapEnd + outBarSec).coerceIn(from, outRegionEnd)
-                if (to > from + 0.05) from to to else it.start to outRegionEnd
+                overlapStemBounds(it, outRegionEnd, outOverlapStart, outOverlapEnd, outBarSec)
             }
             val inBounds = inRegion?.let {
-                val from = (inOverlapStart - inBarSec).coerceIn(it.start, inRegionEnd)
-                val to = (inOverlapEnd + inBarSec).coerceIn(from, inRegionEnd)
-                if (to > from + 0.05) from to to else it.start to inRegionEnd
+                overlapStemBounds(it, inRegionEnd, inOverlapStart, inOverlapEnd, inBarSec)
             }
             return outBounds to inBounds
         }

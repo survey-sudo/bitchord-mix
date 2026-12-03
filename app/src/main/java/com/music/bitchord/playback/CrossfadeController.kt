@@ -39,7 +39,9 @@ import com.music.bitchord.djmix.core.contracts.DjLevel as CoreDjLevel
 import com.music.bitchord.djmix.core.contracts.MixUiState
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.machine.MixEvent
+import com.music.bitchord.djmix.core.machine.MixMachine
 import com.music.bitchord.djmix.core.machine.MixMachineConfig
+import com.music.bitchord.djmix.core.machine.MixState
 import com.music.bitchord.djmix.core.machine.PairKey
 import com.music.bitchord.playback.audio.bitperfect.BitPerfectOutput
 import com.music.bitchord.data.settings.SmartAnalysis
@@ -2083,6 +2085,10 @@ class CrossfadeController(
 
     private fun driveLoopArming() {
         loopArmDriver.driveLoopArming()
+        if (phase == Phase.LOOP_RUNNING) {
+            syncInspectorWithUiState(mixExecutor.uiState.value)
+            publishAutomixDetail()
+        }
     }
 
     /** Called from the decode thread at the start of each stream/decode/resample slice. */
@@ -2202,6 +2208,20 @@ class CrossfadeController(
             )
             return
         }
+
+        // A seek into the arm window deliberately keeps the frozen preparation alive until
+        // the exit guard. Do not let this older T-minus-two-bars watchdog replace that same
+        // generation with a classic fallback while its stems/renderer finish. The stuck-build
+        // guard above and the reducer's wall-clock deadlines remain authoritative.
+        val machineState = mixExecutor.currentState()
+        val awaitingScrubbedPreparation = when (machineState) {
+            is MixState.Preparing -> machineState.seekInsideArmWindow
+            is MixState.Moved -> machineState.seekInsideArmWindow
+            else -> false
+        }
+        if (awaitingScrubbedPreparation && machineState.pair == PairKey(currentItem.mediaId, nextItem.mediaId) &&
+            MixMachine.preservesPreparationOnSeek(machineState, MixEvent.UserSeek(player.currentPosition))
+        ) return
 
         val alreadyArmedOrActive = phase == Phase.ARMING ||
             phase == Phase.FADING ||

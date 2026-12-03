@@ -15,6 +15,7 @@ import com.music.bitchord.djmix.core.contracts.DjLevel as CoreDjLevel
 import com.music.bitchord.djmix.core.contracts.FailureKind
 import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.machine.MixEvent
+import com.music.bitchord.djmix.core.machine.MixMachine
 import com.music.bitchord.djmix.core.machine.MixMachineConfig
 import com.music.bitchord.djmix.core.machine.MixState
 import com.music.bitchord.djmix.core.machine.PairKey
@@ -281,6 +282,17 @@ internal class PrepCoordinator(
             this@PrepCoordinator.armFromExecutor(planId, generation, atMs)
         }
 
+        override fun disarmTransition(planId: String, generation: Long) = onControllerThread {
+            val current = mixExecutor.currentState()
+            val session = loopSession
+            if (current is MixState.Ready && current.plan.planId == planId && current.generation == generation &&
+                isLoopArming() && session?.preparationGeneration == generation && session.planId == planId
+            ) {
+                session.outPort?.disarm()
+                session.inPort?.disarm()
+            }
+        }
+
         override fun startTransition(planId: String, generation: Long) {
             this@PrepCoordinator.startFromExecutor(planId, generation)
         }
@@ -372,8 +384,17 @@ internal class PrepCoordinator(
             if (!AppSettings.smartFadeEnabled.value || ListenTogether.state.value.inParty ||
                 BitPerfectOutput.status.value.active || versionSwapActive()
             ) return@onControllerThread
-            if (isLoopArming() && loopSession?.preparationGeneration == generation) {
+            val retainedSession = loopSession?.takeIf { it.preparationGeneration == generation && it.planId == planId }
+            if (isLoopArming() && retainedSession != null) {
                 loopTargetStartMs = atMs.coerceAtLeast(0L)
+                val outPort = retainedSession.outPort
+                val inPort = retainedSession.inPort
+                if (outPort != null && inPort != null && outPort.outArm == null) {
+                    val player = active()
+                    deckTiming.deadlineMs = DeckBudget.deadlineMs(nowMs(), player.isPlaying, loopTargetStartMs, player.currentPosition)
+                    inPort.armIncoming(LoopMixPort.InArm((retainedSession.handoverTrack * 1_000_000).roundToLong()))
+                    retainedSession.attach(outPort, inPort)
+                }
                 return@onControllerThread
             }
             if (!isIdle() && !isLoopArming()) return@onControllerThread
@@ -525,7 +546,26 @@ internal class PrepCoordinator(
                 val tookOver = loopSession?.outPort?.tookOver == true
                 val seekPhase = seekPhase(tookOver)
                 val sameMediaItem = oldPosition.mediaItemIndex == newPosition.mediaItemIndex
-                if (SeekAction.shouldIgnoreSeek(seekPhase, oldPosition.positionMs, newPosition.positionMs, sameMediaItem)) {
+                val mState = mixExecutor.currentState()
+                val sameItemPlayer = if (sameMediaItem) active() else null
+                val matchingPair = sameItemPlayer?.let { player ->
+                    val curId = player.currentMediaItem?.mediaId
+                    val nextIdx = player.nextMediaItemIndex
+                    val nextId = if (nextIdx in 0 until player.mediaItemCount) player.getMediaItemAt(nextIdx).mediaId else null
+                    curId != null && nextId != null &&
+                        mState.pair?.outTrackId == curId && mState.pair?.inTrackId == nextId
+                } == true
+                val preAudible = seekPhase == SeekAction.Phase.IDLE || seekPhase == SeekAction.Phase.LOOP_ARMING
+                val seek = MixEvent.UserSeek(newPosition.positionMs, transitionAudible = !preAudible)
+                if (matchingPair && preAudible && oldPosition.positionMs != newPosition.positionMs &&
+                    MixMachine.preservesPreparationOnSeek(mState, seek)
+                ) {
+                    mixExecutor.dispatch(seek)
+                    return
+                }
+                val crossedExitGuard = matchingPair && preAudible && oldPosition.positionMs != newPosition.positionMs &&
+                    MixMachine.preservesPreparationOnSeek(mState, MixEvent.UserSeek(oldPosition.positionMs))
+                if (!crossedExitGuard && SeekAction.shouldIgnoreSeek(seekPhase, oldPosition.positionMs, newPosition.positionMs, sameMediaItem)) {
                     AutomixTelemetry.event(
                         "mix.seek",
                         mapOf(
@@ -536,26 +576,6 @@ internal class PrepCoordinator(
                             "planAgeMs" to planAgeMs(now),
                         ),
                     )
-                    return
-                }
-                val mState = mixExecutor.currentState()
-                val nativePlayer = if (sameMediaItem) {
-                    active().takeIf { this@PrepCoordinator.isNativeRendererAvailable(it) }
-                } else null
-                val matchingPair = nativePlayer?.let { player ->
-                    val curId = player.currentMediaItem?.mediaId
-                    val nextIdx = player.nextMediaItemIndex
-                    val nextId = if (nextIdx != C.INDEX_UNSET) player.getMediaItemAt(nextIdx).mediaId else null
-                    curId != null && nextId != null &&
-                        mState.pair?.outTrackId == curId && mState.pair?.inTrackId == nextId
-                } == true
-                val canPreservePrep = mState is MixState.Ready || mState is MixState.Preparing
-                val commitAt = mState.plan?.let { it.frozenExitMs - MixMachineConfig.DEFAULT.commitLeadMs(it.barDurationMs) }
-                val seek = MixEvent.UserSeek(newPosition.positionMs)
-                if (matchingPair && isIdle() && canPreservePrep &&
-                    (commitAt == null || newPosition.positionMs < commitAt)
-                ) {
-                    mixExecutor.dispatch(seek)
                     return
                 }
                 val action = SeekAction.decide(
@@ -609,9 +629,10 @@ internal class PrepCoordinator(
                     }
                 }
                 if (sameMediaItem) {
-                    val nativeSeek = nativePlayer != null
-                    val machineOwnsPrep = canPreservePrep || mState is MixState.Armed ||
-                        mState is MixState.Moved || mState is MixState.LastResort || mState is MixState.Failed
+                    val nativeSeek = sameItemPlayer?.let(this@PrepCoordinator::isNativeRendererAvailable) == true
+                    val machineOwnsPrep = mState is MixState.Ready || mState is MixState.Preparing ||
+                        mState is MixState.Armed || mState is MixState.Moved ||
+                        mState is MixState.LastResort || mState is MixState.Failed
                     when {
                         nativeSeek && !matchingPair && machineOwnsPrep ->
                             mixExecutor.dispatch(MixEvent.QueueEdited(null, newPosition.positionMs))

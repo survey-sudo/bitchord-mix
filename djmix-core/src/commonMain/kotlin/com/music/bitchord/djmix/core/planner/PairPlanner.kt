@@ -222,10 +222,20 @@ object PairPlanner {
             }
         }
 
-        val bestPerRecipe = bestCleanPerRecipe.ifEmpty { bestAnyPerRecipe }
-        if (bestPerRecipe.isEmpty()) {
+        val rawBestPerRecipe = bestCleanPerRecipe.ifEmpty { bestAnyPerRecipe }
+        if (rawBestPerRecipe.isEmpty()) {
             val chosen = pickPrimaryRefusal(activeLevelRefusals.ifEmpty { anyLevelRefusals })
             return MixOutcome.Refused(chosen.first, chosen.second)
+        }
+        val healthyGridPlan = gridConf >= TrackSignalOps.LOW_GRID_CONFIDENCE_THRESHOLD
+        val f5BridgeContextPlan = !healthyGridPlan || tempoDeltaPct > 6.0 || (tempoDeltaPct > 4.0 && genreChanged)
+        val bestPerRecipe = if (request.djLevel == DjLevel.FESTIVAL) {
+            val nonSubtle = rawBestPerRecipe.filter {
+                it.recipe.level != DjLevel.SUBTLE && !(it.recipe.id == "F5" && !f5BridgeContextPlan)
+            }
+            nonSubtle.ifEmpty { rawBestPerRecipe }
+        } else {
+            rawBestPerRecipe
         }
 
         val ranked = bestPerRecipe.sortedWith(
@@ -233,7 +243,13 @@ object PairPlanner {
                 .thenByDescending { if (it.recipe.level == request.djLevel) 1 else 0 }
                 .thenBy { it.recipe.id },
         )
-        val winner = ranked.first()
+        // F5 is a tempo/grid tunnel. On a beat-matched pair it stays in the score list,
+        // but it must not beat a real blend just because Subtle recipes were condemned.
+        val winner = if (request.djLevel == DjLevel.FESTIVAL && !f5BridgeContextPlan) {
+            ranked.firstOrNull { it.recipe.id != "F5" } ?: ranked.first()
+        } else {
+            ranked.first()
+        }
         val topScores = ranked.take(3).map {
             CandidateScoreSummary(
                 recipeId = it.recipe.id,
@@ -558,6 +574,7 @@ object PairPlanner {
     ): EvaluatedRecipeCandidate {
         val levelMatchBonus = when {
             recipe.level == request.djLevel -> 0.12
+            request.djLevel == DjLevel.FESTIVAL && recipe.level == DjLevel.SUBTLE -> -2.50
             request.djLevel == DjLevel.CLUB && recipe.level == DjLevel.SUBTLE -> 0.04
             else -> 0.0
         }
@@ -592,7 +609,7 @@ object PairPlanner {
             recipe.id == "S5" && !balladOrIncompatible -> -0.35
             recipe.id == "S5" && balladOrIncompatible -> 0.30
             recipe.id == "S4" && !balladOrIncompatible -> -0.10
-            recipe.id == "F5" && !f5BridgeContext -> -0.38
+            recipe.id == "F5" && !f5BridgeContext -> -3.00
             recipe.id == "F5" && f5BridgeContext -> 0.18
             else -> 0.14
         }
@@ -647,7 +664,7 @@ object PairPlanner {
                 // verified outgoing-build ride into the incoming drop (that ride has its own
                 // dropBoost and is the higher form of buildup-to-buildup craft).
                 if (effectiveHarmony >= 0.50 && candidate.overlapBars >= 16 && !candidate.isBuildToDropRide &&
-                    recipe.id in setOf("S2", "C1", "C3", "C4", "F1", "F3", "F4", "F8", "F_LOOP_CARRY")
+                    recipe.id in setOf("C1", "C3", "C4", "F1", "F3", "F4", "F8", "F_LOOP_CARRY")
                 ) {
                     festivalCraftBonus += 0.16
                 }
@@ -662,8 +679,8 @@ object PairPlanner {
             // all (regardless of its bar count) and keeps its premier standing.
             val boldMove = candidate.isBuildToDropRide ||
                 (candidate.overlapBars >= 16 &&
-                    recipe.id in setOf("F_LOOP_CARRY", "F1", "S2", "C1")) ||
-                recipe.id in setOf("F3", "F4", "C3", "F8")
+                    recipe.id in setOf("F_LOOP_CARRY", "F1", "C1")) ||
+                recipe.id in setOf("F3", "F4", "F8")
             if (recipe.requiresBeatMatch && boldMove &&
                 outEnergy != null && outEnergy >= 0.52 && inEnergy != null && inEnergy >= 0.52
             ) {
@@ -676,9 +693,75 @@ object PairPlanner {
             }
         }
 
+        // Trait-driven DJ craft diversification: match each recipe to actual musical traits
+        // (vocal density on A & B, groove energy, drop/buildup structure, short-outro runway)
+        // so pairs genuinely diversify across C1/C3/C4/C5/C7 and F1/F3/F4/F8/F_LOOP_CARRY.
+        val barMs = candidate.barDurationMs
+        val inBarMs = TrackSignalOps.barDurationMs(request.inTrack)
+        val outSafeEnd = TrackSignalOps.safeOutEndMs(request.outTrack)
+        val inSafeEnd = TrackSignalOps.safeInEndMs(request.inTrack)
+        val outSwapVocal = TrackSignalOps.maxVocalInWindow(
+            request.outTrack,
+            candidate.exitMs,
+            min(outSafeEnd, candidate.exitMs + candidate.overlapDurationMs),
+        ) ?: 0f
+        val inOpeningVocal = TrackSignalOps.maxVocalInWindow(
+            request.inTrack,
+            candidate.entryMs,
+            min(inSafeEnd, candidate.entryMs + 4L * inBarMs),
+        ) ?: 0f
+        val inHasLeadVocal = TrackSignalOps.firstLeadVocalMsWithLyrics(request.inTrack, request.lyricsIn) != null
+        val outTraitEnergy = TrackSignalOps.meanEnergyInWindow(
+            request.outTrack, (candidate.swapMs - 4L * barMs).coerceAtLeast(0L), candidate.swapMs,
+        ) ?: 0.6
+        val inTraitEnergy = TrackSignalOps.meanEnergyInWindow(
+            request.inTrack, candidate.entryMs, min(inSafeEnd, candidate.entryMs + 4L * inBarMs),
+        ) ?: 0.6
+        val shortOutroRunway = outSafeEnd < 110_000L || (outSafeEnd - candidate.exitMs) < candidate.overlapDurationMs
+
+        val craftFitBonus = when (recipe.id) {
+            "C3", "F4" -> when {
+                // A sung outgoing phrase over an instrumental arrival is the acapella ride,
+                // and it has to outrank a loop that would mute that vocal.
+                outSwapVocal >= 0.45f && inOpeningVocal <= 0.35f -> 0.70
+                inOpeningVocal > 0.45f -> -0.45
+                outSwapVocal < 0.30f -> -0.35
+                else -> -0.10
+            }
+            "C4" -> if (!request.preferNoStemVariant && outSwapVocal >= 0.40f && inHasLeadVocal) {
+                0.55 + if (inOpeningVocal > 0.35f) 0.15 else 0.0
+            } else 0.0
+            "C1" -> if (!request.preferNoStemVariant && outTraitEnergy >= 0.65 && inTraitEnergy >= 0.65) {
+                0.55 + if (effectiveHarmony < 0.55) 0.35 else 0.0
+            } else 0.0
+            "F3" -> if (!request.preferNoStemVariant && outTraitEnergy >= 0.65 && inTraitEnergy >= 0.65 && !candidate.isDropAligned) {
+                0.55
+            } else 0.0
+            "F12" -> if (outTraitEnergy >= 0.60 && inTraitEnergy >= 0.60 && tempoDeltaPct <= 8.0 && effectiveVocalOverlapSec <= 0.5) {
+                0.30
+            } else 0.0
+            "C7" -> if (candidate.isDropAligned && outTraitEnergy >= 0.60) {
+                if (candidate.entryReasonTag == CandidateGenerator.ENTRY_BUILDUP_TAG || TrackSignalOps.headBuildup(request.inTrack) != null) 0.85 else 0.70
+            } else 0.0
+            "F1" -> if (candidate.isDropAligned && (candidate.entryReasonTag == CandidateGenerator.ENTRY_BUILDUP_TAG || TrackSignalOps.headBuildup(request.inTrack) != null)) {
+                0.30
+            } else 0.0
+            "F8" -> if (candidate.isDropAligned && recipe.requiresOutDrop) 0.80 else 0.0
+            "C5" -> if (
+                !request.preferNoStemVariant &&
+                candidate.geometry == TransitionGeometry.LOOP &&
+                outTraitEnergy >= 0.65 &&
+                outSwapVocal < 0.45f
+            ) {
+                0.40 + if (shortOutroRunway || TrackSignalOps.isRepeatableHookPhrase(request.outTrack, candidate.exitMs, barMs)) 0.20 else 0.0
+            } else 0.0
+            "F_LOOP_CARRY" -> if (shortOutroRunway) 0.35 else if (outSafeEnd >= 120_000L) -0.30 else 0.0
+            else -> 0.0
+        }
+
         val total = placementScore + levelMatchBonus + musicalityBonus + lowConfFallbackBonus +
             recipeFitBonus + genreBonus + fxDiversityBoost + dropBoost + festivalCraftBonus +
-            buildupLandingBonus + festivalAudacityBonus +
+            buildupLandingBonus + festivalAudacityBonus + craftFitBonus +
             tasteAdjustment - repeatPenalty
 
         val fxSummary = if (recipe.fxTags.isEmpty()) "dry" else recipe.fxTags.joinToString("+") { it.name.lowercase() }
@@ -877,7 +960,30 @@ object PairPlanner {
             pointMs = cand.exitMs + (cand.overlapDurationMs * 0.60).toLong(),
             maxExtendMs = 4_000L,
         )
-        val outVocalReleaseSec = outPhraseEndMs?.let { endMs ->
+        val outVocalPresentAtSwap = TrackSignalOps.maxVocalInWindow(
+            outTrack,
+            (cand.swapMs - cand.barDurationMs / 2L).coerceAtLeast(0L),
+            minOf(TrackSignalOps.safeOutEndMs(outTrack), cand.swapMs + cand.barDurationMs / 2L),
+        )?.let { it >= TrackSignalOps.VOCAL_MID_LINE_THRESHOLD } == true
+        val fallbackPhraseEndMs = if (outPhraseEndMs == null && outVocalPresentAtSwap && !recipe.isCut && cand.overlapBars >= 4) {
+            val scanEnd = minOf(releaseMs - 500L, cand.swapMs + minOf(4_000L, cand.barDurationMs))
+            val dipMs = if (scanEnd > cand.swapMs + 200L && outTrack.vocalPresence50fps.isNotEmpty()) {
+                var bestMs = cand.swapMs + minOf(1_500L, scanEnd - cand.swapMs)
+                var bestVal = Float.MAX_VALUE
+                var t = cand.swapMs + 200L
+                while (t <= scanEnd) {
+                    val v = TrackSignalOps.vocalAtMs(outTrack, t)
+                    if (v != null && v < bestVal) {
+                        bestVal = v
+                        bestMs = t
+                    }
+                    t += 40L
+                }
+                bestMs
+            } else null
+            dipMs ?: minOf(releaseMs - 500L, cand.swapMs + 1_200L).takeIf { it > cand.swapMs }
+        } else null
+        val outVocalReleaseSec = (outPhraseEndMs ?: fallbackPhraseEndMs)?.let { endMs ->
             ((endMs - cand.exitMs) / 1000.0).coerceIn(swapSec, releaseSec)
         }
         val inLeadMs = TrackSignalOps.firstLeadVocalMsWithLyrics(inTrack, request.lyricsIn)

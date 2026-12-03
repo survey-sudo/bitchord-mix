@@ -381,11 +381,15 @@ private fun UpcomingTransitionChip(mixing: Boolean) {
         status?.state == "mixing" ||
         status?.state == "echo" ||
         inspector?.phase == MixInspectorPhase.RUNNING
-    val inactiveInspector = !mixing && inspector != null && inspector?.phase in INACTIVE_CHIP_PHASES
+    val inactiveInspector = !isMixing && inspector != null && inspector?.phase in INACTIVE_CHIP_PHASES
     val activeView = mixView ?: mixPreview
-    val moveName = activeView?.vc105RackProfile?.takeIf { it.isNotBlank() }
-        ?: status?.planType?.trim()?.takeIf { it.isNotEmpty() }
-        ?: inspector?.recipeName?.trim()?.takeIf { it.isNotEmpty() }
+    val moveName = preferredAutomixMove(
+        mixView?.vc105RackProfile,
+        status?.planType,
+        activeView?.vc105RackProfile,
+        inspector?.takeUnless { it.phase in INACTIVE_CHIP_PHASES }?.recipeName,
+        activeView?.activeFxLabel,
+    )
 
     val fallbackChip = rememberAutomixChipLabel(status, inspector)
     val label = when {

@@ -584,6 +584,7 @@ class PairPreparerTest {
         override fun cancelPrepare(generation: Long) { cancellations++ }
         override fun prepareRendererOffThread(planId: String, generation: Long, useNoStemVariant: Boolean) { rendererRequests += planId }
         override fun armTransition(planId: String, generation: Long, atMs: Long, btLatencyOffsetMs: Long) = Unit
+        override fun disarmTransition(planId: String, generation: Long) = Unit
         override fun startTransition(planId: String, generation: Long) = Unit
         override fun pauseBothInSync(generation: Long, byUser: Boolean) = Unit
         override fun resumeBothInSync(generation: Long) = Unit
@@ -1174,6 +1175,265 @@ class PairPreparerTest {
 
         preparer.release()
         scope.cancel()
+    }
+
+    @Test
+    fun fullAnalysisUpgradeNeverDowngradesStemReadyPairToDry() {
+        val dispatcher = StandardTestDispatcher(TestCoroutineScheduler())
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        val worker = Executors.newSingleThreadExecutor()
+        val fullOut = usableAnalysis("A", bpm = 120.0, duration = 240.0)
+        val analyses = ConcurrentHashMap(mapOf(
+            "A" to fullOut.copy(quality = TrackAnalysis.QUALITY_HEAD),
+            "B" to usableAnalysis("B", bpm = 120.0, duration = 240.0),
+        ))
+        val adapter = PrepOnlyDeckAdapter()
+        val execution = MixExecutor(adapter)
+        var oldSession: LoopMixSession? = null
+        var shadowSession: LoopMixSession? = null
+        val preparer = PairPreparer(
+            scope = scope,
+            analysisFor = { analyses.getValue(it) },
+            analysisUpdates = MutableSharedFlow(),
+            canUseStems = { true },
+            capabilities = { ChoreoCaps.ALL },
+            songMapFor = { id, a -> SongMaps.fromAnalysis(id, a) },
+            positionSecProvider = { 10.0 },
+            planSelector = TransitionPlanSelector { input ->
+                if (input.outAnalysis.quality != TrackAnalysis.QUALITY_FULL) {
+                    selectedTestPlan(input, testPlan(), "C3")
+                } else {
+                    selectedTestPlan(input, testPlan(outStart = 190.0), "S3")
+                }
+            },
+            decodeRegion = ::decodedRegion,
+            separateStems = { _, left, _, rate, start, _ -> dummyStems(left.size, rate, start, count = 4) },
+            mainDispatcher = dispatcher,
+            executor = worker,
+            fullStructureWaitMs = 0L,
+            customShadowSessionBuilder = { shadow, _ ->
+                val plan = requireNotNull(shadow.transitionPlanV1)
+                testPreparedLoopSession(
+                    requireNotNull(shadow.plan), shadow.outId, shadow.inId, shadow.sampleRate,
+                    shadow.generation, plan.planId,
+                ).also { shadowSession = it }
+            },
+        )
+        try {
+            preparer.attachExecutionBridge(execution)
+            val pair = PairKey("A", "B")
+            val gen = execution.dispatch(MixEvent.NextKnown(pair, 10_000L, CoreDjLevel.CLUB)).first.generation
+            preparer.trigger(PrepRequest(
+                PrepTrack("A", 240.0), PrepTrack("B", 240.0), DjLevel.CLUB, 10.0,
+                sampleRate = 8_000, machineGeneration = gen,
+            ))
+            val prepared = AtomicReferenceLatch().await { preparer.state.value?.takeIf { it.state == PrepState.PREPARED } }
+            assertNotNull(prepared)
+            val old = requireNotNull(prepared!!.transitionPlanV1)
+            assertNotNull(prepared.outStems)
+            val session = testPreparedLoopSession(
+                requireNotNull(prepared.plan), prepared.outId, prepared.inId, prepared.sampleRate, gen, old.planId,
+            ).also { oldSession = it }
+            val working = prepared.copy(preparedSession = session)
+            val field = PairPreparer::class.java.getDeclaredField("_state").apply { isAccessible = true }
+            @Suppress("UNCHECKED_CAST")
+            (field.get(preparer) as MutableStateFlow<PreparedPair?>).value = working
+            val ready = execution.dispatch(MixEvent.RendererPrepared(old.planId, gen)).first as MixState.Ready
+
+            analyses["A"] = fullOut
+            preparer.onAnalysisUpdated("A")
+            worker.submit {}.get(4, TimeUnit.SECONDS)
+
+            val snapshot = requireNotNull(preparer.state.value)
+            assertSame(ready, execution.currentState())
+            assertEquals(old, snapshot.transitionPlanV1)
+            assertFalse(snapshot.useNoStemVariant)
+            assertNotNull(snapshot.outStems)
+            assertSame(session, snapshot.preparedSession)
+            assertTrue(session.claimPreparedOwnership())
+        } finally {
+            preparer.release()
+            oldSession?.close()
+            shadowSession?.close()
+            execution.close()
+            worker.shutdownNow()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun partialStemSurvivalPreservesOutVocalsAndOtherWhenInSeparationFails() {
+        val dispatcher = StandardTestDispatcher(TestCoroutineScheduler())
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        val worker = Executors.newSingleThreadExecutor()
+        val analyses = mapOf(
+            "A" to usableAnalysis("A", bpm = 120.0, duration = 200.0),
+            "B" to usableAnalysis("B", bpm = 120.0, duration = 200.0),
+        )
+        val adapter = PrepOnlyDeckAdapter()
+        val execution = MixExecutor(adapter)
+        val preparer = PairPreparer(
+            scope = scope,
+            analysisFor = { analyses.getValue(it) },
+            analysisUpdates = MutableSharedFlow(),
+            canUseStems = { true },
+            capabilities = { ChoreoCaps.ALL },
+            songMapFor = { id, a -> SongMaps.fromAnalysis(id, a) },
+            planSelector = TransitionPlanSelector { input ->
+                selectedTestPlan(input, testPlan(), "C4")
+            },
+            decodeRegion = ::decodedRegion,
+            separateStems = { trackId, left, _, rate, start, _ ->
+                if (trackId == "A") dummyStems(left.size, rate, start, count = 2) else null
+            },
+            mainDispatcher = dispatcher,
+            executor = worker,
+            fullPreferredWaitMs = 0L,
+        )
+        try {
+            preparer.attachExecutionBridge(execution)
+            val gen = execution.dispatch(MixEvent.NextKnown(PairKey("A", "B"), 10_000L, CoreDjLevel.CLUB)).first.generation
+            preparer.trigger(PrepRequest(
+                PrepTrack("A", 200.0), PrepTrack("B", 200.0), DjLevel.CLUB, 10.0,
+                sampleRate = 8_000, machineGeneration = gen,
+            ))
+            val snap = AtomicReferenceLatch().await { preparer.state.value?.takeIf { it.state == PrepState.PREPARED } }
+            assertNotNull(snap)
+            assertNotNull(snap!!.outStems)
+            assertNull(snap.inStems)
+            assertFalse("C4 with OUT VOCALS+OTHER must stay stem-enabled", snap.useNoStemVariant)
+            assertEquals(2, snap.timings.stems)
+
+            assertNotNull(AtomicReferenceLatch().await { if (adapter.rendererRequests.isNotEmpty()) true else null })
+            val preparing = execution.currentState() as MixState.Preparing
+            assertTrue(preparing.stemsReady)
+            assertFalse(preparing.usingNoStemVariant)
+            assertEquals(listOf(snap.transitionPlanV1!!.planId), adapter.rendererRequests)
+        } finally {
+            preparer.release()
+            execution.close()
+            worker.shutdownNow()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun slowTempoOverlapWindowsUsePaddedWindowAndDoNotSkipSeparation() {
+        val sampleRate = 8_000
+        val outA = usableAnalysis("A", bpm = 75.0, duration = 240.0)
+        val inA = usableAnalysis("B", bpm = 75.0, duration = 240.0)
+        val plan = LoopMix.Plan(
+            out = LoopMix.Pick(140.0, 149.6, 3, 0.8, 75.0, 0.0, LoopMix.Check.MASK),
+            inn = LoopMix.Pick(8.0, 17.6, 3, 0.8, 75.0, 0.0, LoopMix.Check.MASK),
+            fold = 1.0,
+            enterBars = 4,
+            rampBars = 8,
+            exitBars = 4,
+            totalBars = 16,
+            outLoops = false,
+            inLoops = false,
+        )
+        val longFrames = 65 * sampleRate
+        val outReg = LoopRegion(FloatArray(longFrames), FloatArray(longFrames), 130.0)
+        val inReg = LoopRegion(FloatArray(longFrames), FloatArray(longFrames), 0.0)
+        val (outBounds, inBounds) = StemWindowPlanner.computeStemOverlapWindows(
+            effectivePlan = plan,
+            outRegion = outReg,
+            inRegion = inReg,
+            outA = outA,
+            inA = inA,
+            sampleRate = sampleRate,
+            straightRateMode = null,
+            level = DjLevel.CLUB,
+            windowStartSec = 140.0,
+            windowEndSec = 191.2,
+            entryCueSec = 8.0,
+        )
+        assertNotNull(outBounds)
+        assertNotNull(inBounds)
+        assertTrue(outBounds!!.first >= outReg.start)
+        assertTrue(inBounds!!.first >= inReg.start)
+
+        // Even with >40s core overlap (51.2s at 75 BPM 16 bars), PairPreparer must still invoke separateStems.
+        val dispatcher = StandardTestDispatcher(TestCoroutineScheduler())
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        val separatedIds = CopyOnWriteArrayList<String>()
+        val preparer = PairPreparer(
+            scope = scope,
+            analysisFor = { if (it == "A") outA else inA },
+            analysisUpdates = MutableSharedFlow(),
+            canUseStems = { true },
+            capabilities = { ChoreoCaps.ALL },
+            songMapFor = { id, a -> SongMaps.fromAnalysis(id, a) },
+            planSelector = TransitionPlanSelector { input -> selectedTestPlan(input, plan, "C3") },
+            decodeRegion = ::decodedRegion,
+            separateStems = { trackId, left, _, rate, start, _ ->
+                separatedIds += trackId
+                dummyStems(left.size, rate, start, count = 4)
+            },
+            mainDispatcher = dispatcher,
+            fullPreferredWaitMs = 0L,
+        )
+        try {
+            preparer.trigger(PrepRequest(PrepTrack("A", 240.0), PrepTrack("B", 240.0), DjLevel.CLUB, 10.0, sampleRate))
+            val snap = AtomicReferenceLatch().await { preparer.state.value?.takeIf { it.state == PrepState.PREPARED } }
+            assertNotNull(snap)
+            assertTrue("Slow-tempo >40s overlap must still run separation", "A" in separatedIds)
+            assertNotNull(snap!!.outStems)
+        } finally {
+            preparer.release()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun separateBoundedDoesNotExpireWhileWaitingOnHeavyLock() {
+        val dispatcher = StandardTestDispatcher(TestCoroutineScheduler())
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        val analyses = mapOf(
+            "A" to usableAnalysis("A", bpm = 120.0, duration = 200.0),
+            "B" to usableAnalysis("B", bpm = 120.0, duration = 200.0),
+        )
+        val lockAcquired = CountDownLatch(1)
+        val releaseLock = CountDownLatch(1)
+        val holder = Thread {
+            DjmixHeavyJobLock.withHeavyJobLock {
+                lockAcquired.countDown()
+                releaseLock.await(4, TimeUnit.SECONDS)
+            }
+        }
+        holder.start()
+        assertTrue(lockAcquired.await(2, TimeUnit.SECONDS))
+        val preparer = PairPreparer(
+            scope = scope,
+            analysisFor = { analyses.getValue(it) },
+            analysisUpdates = MutableSharedFlow(),
+            canUseStems = { true },
+            capabilities = { ChoreoCaps.ALL },
+            songMapFor = { id, a -> SongMaps.fromAnalysis(id, a) },
+            planSelector = TransitionPlanSelector { input -> selectedTestPlan(input, testPlan(), "C3") },
+            decodeRegion = ::decodedRegion,
+            separateStems = { _, left, _, rate, start, shouldAbort ->
+                if (shouldAbort()) null else dummyStems(left.size, rate, start, count = 4)
+            },
+            mainDispatcher = dispatcher,
+            fullPreferredWaitMs = 0L,
+        )
+        try {
+            preparer.trigger(PrepRequest(PrepTrack("A", 200.0), PrepTrack("B", 200.0), DjLevel.CLUB, 10.0, 8_000))
+            Thread.sleep(150)
+            releaseLock.countDown()
+            holder.join(2_000)
+            val snap = AtomicReferenceLatch().await { preparer.state.value?.takeIf { it.state == PrepState.PREPARED } }
+            assertNotNull(snap)
+            assertNotNull(snap!!.outStems)
+            assertFalse(snap.useNoStemVariant)
+        } finally {
+            releaseLock.countDown()
+            holder.join(2_000)
+            preparer.release()
+            scope.cancel()
+        }
     }
 
     private fun generationIsolationPreparer(scope: CoroutineScope, dispatcher: CoroutineDispatcher): PairPreparer {

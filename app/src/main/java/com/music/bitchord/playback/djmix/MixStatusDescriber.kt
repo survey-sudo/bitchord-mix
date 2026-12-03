@@ -6,6 +6,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import com.music.bitchord.data.listentogether.ListenTogether
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.playback.smart.AutomixStatus
+import com.music.bitchord.playback.smart.DjEffect
 import com.music.bitchord.playback.MixDebug
 import com.music.bitchord.data.settings.TrackAnalysisState
 import com.music.bitchord.playback.smart.RetireGuard
@@ -39,25 +40,34 @@ internal fun vc105MoveProfile(
         fxNames.any { it.contains("echo", ignoreCase = true) }
     return when (id) {
         "F_LOOP_CARRY" -> if (overlapBars > 0) "$overlapBars-Bar Loop Carry" else "Loop Carry"
-        "F1" -> "Buildup → Drop"
+        "F1" -> "Buildup to Drop"
         "F3" -> "Stem Shuffle"
         "F4" -> "Acapella Mashup"
         "F5" -> "Tunnel Wash"
         "F6" -> "Pump Rider"
         "F8" -> "Double Drop"
+        "F10" -> "Echo Freeze"
+        "F11" -> "Riser + Impact Cut"
+        "F12" -> "Bass Trade"
         "C1" -> "Club Drum Swap"
         "C2" -> if (hasReverbAndEcho) "FDN Freeze Exit" else "Filter Wash · Echo"
-        "C3" -> "Vocal Ride"
+        "C3" -> "Acapella Ride"
         "C4" -> "Instrumental Bed"
         "C5" -> if (overlapBars > 0) "$overlapBars-Bar Loop Extend" else "Loop Extend"
         "C6" -> "Phaser Dissolve"
         "C7" -> "Drop on the Beat"
-        "S1" -> "Smooth Blend"
-        "S2" -> "Club Bass Trade"
+        "C8" -> "Loop Roll Out"
+        "C9" -> "Filter Ping-Pong"
+        "S1" -> "Velvet Blend"
+        "S2" -> "Bass Swap"
         "S3" -> "Muffle-In"
         "S4" -> "FDN Freeze Exit"
         "S5" -> "Simple Fade"
-        else -> recipeName?.trim()?.takeIf { it.isNotEmpty() }
+        "S6" -> "Breakdown Blend"
+        else -> recipeName?.trim()?.takeIf {
+            it.isNotEmpty() && !it.equals("crossfade", true) && !it.startsWith("classic crossfade", true) &&
+                !it.startsWith("recovery crossfade", true)
+        } ?: fxNames.takeIf { it.isNotEmpty() }?.joinToString(" · ") ?: id.takeIf { it.isNotEmpty() }
     }
 }
 
@@ -148,16 +158,19 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
         val tempoMatchPct = tempoPct(outBpm, inBpm)
         val late = host.classicFallbackReason.takeIf { it.isNotBlank() }?.let { " Classic: $it." }.orEmpty()
 
-        val sessionFx = host.loopSession?.choreoFxNames.orEmpty()
+        val liveSession = host.loopSession?.takeIf { it.outPort?.tookOver == true }
+        val session = liveSession ?: host.loopSession?.takeIf { it.preparationGeneration == mState.generation }
+        val sessionFx = session?.choreoFxNames.orEmpty()
         val moveBadge = vc105MoveProfile(
-            recipeId = mPlan?.recipeId ?: host.loopSession?.choreoRecipeId,
-            recipeName = ui.recipeName ?: host.loopSession?.choreoRecipeName,
-            overlapBars = planBars,
+            recipeId = session?.choreoRecipeId?.takeIf { it.isNotBlank() } ?: mPlan?.recipeId,
+            recipeName = session?.choreoRecipeName?.takeIf { it.isNotBlank() } ?: mPlan?.recipeName ?: ui.recipeName,
+            overlapBars = liveSession?.plan?.totalBars ?: planBars,
             fxNames = sessionFx,
         )
+        val phase = if (liveSession != null && ui.phase != MixUiPhase.HANDING_OVER) MixUiPhase.RUNNING else ui.phase
 
         // Drive headline & countdown from MixExecutor.uiState; populate vc94 live countdown & move labels.
-        when (ui.phase) {
+        when (phase) {
             MixUiPhase.READY, MixUiPhase.ARMED -> {
                 val sec = ui.countdownSec
                     ?: mPlan?.let { ceil(shownSeconds(player, it.frozenExitMs)).toInt().coerceAtLeast(1) }
@@ -180,11 +193,11 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
                     style = (mPlan?.geometry?.name ?: "mix").lowercase(),
                     progress = countdownProgress(sec.toDouble()),
                     state = if (ui.phase == MixUiPhase.ARMED) "arming" else "ready",
-                    planType = moveBadge ?: ui.recipeName.orEmpty(),
+                    planType = moveBadge.orEmpty(),
                     bars = planBars,
                     tempoPct = tempoMatchPct,
                     locked = true,
-                    rung = moveBadge ?: ui.recipeName.orEmpty(),
+                    rung = moveBadge.orEmpty(),
                     reason = ui.inspectorReason,
                     overlapBars = planBars,
                 )
@@ -207,36 +220,35 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
                     style = if (ui.phase == MixUiPhase.MOVED) "moved" else "preparing",
                     progress = (ui.progressPct / 100f).coerceIn(0f, 1f),
                     state = "preparing",
-                    planType = moveBadge ?: ui.recipeName.orEmpty(),
+                    planType = moveBadge.orEmpty(),
                     bars = planBars,
                     tempoPct = tempoMatchPct,
                     locked = false,
-                    rung = moveBadge ?: ui.recipeName.orEmpty(),
+                    rung = moveBadge.orEmpty(),
                     reason = ui.inspectorReason,
                     overlapBars = planBars,
                 )
             }
             MixUiPhase.RUNNING, MixUiPhase.HANDING_OVER, MixUiPhase.LAST_RESORT -> {
-                val session = host.loopSession
                 val aligned = session?.alignedErrorMs?.takeIf { it.isFinite() }
                     ?.let { " Handover ${"%+.1f".format(Locale.ROOT, it)} ms." }.orEmpty()
                 val fxNote = sessionFx.takeIf { it.isNotEmpty() }?.joinToString(" · ")?.let { " FX: $it." }.orEmpty()
-                val headline = if (ui.phase == MixUiPhase.LAST_RESORT) {
+                val headline = if (phase == MixUiPhase.LAST_RESORT) {
                     ui.chipText
                 } else {
-                    moveBadge?.let { "Mixing · $it" } ?: ui.chipText
+                    moveBadge?.let { "Mixing · $it" } ?: "Mixing"
                 }
                 return status(
                     headline = headline,
                     detail = "$headline. ${ui.inspectorReason}$fxNote$aligned".trim(),
                     style = (mPlan?.geometry?.name ?: "mix").lowercase(),
                     progress = (ui.progressPct / 100f).coerceIn(0f, 1f),
-                    state = if (ui.phase == MixUiPhase.LAST_RESORT) "echo" else "mixing",
-                    planType = moveBadge ?: ui.recipeName.orEmpty(),
+                    state = if (phase == MixUiPhase.LAST_RESORT) "echo" else "mixing",
+                    planType = moveBadge.orEmpty(),
                     bars = planBars,
                     tempoPct = tempoMatchPct,
                     locked = true,
-                    rung = moveBadge ?: ui.recipeName.orEmpty(),
+                    rung = moveBadge.orEmpty(),
                     reason = ui.inspectorReason,
                     overlapBars = planBars,
                 )
@@ -265,7 +277,11 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
             val bars = if (plan.beatSeconds > 0) (plan.fadeSeconds / (4 * plan.beatSeconds)).roundToInt() else 0
             val length = if (bars > 0) "$bars bars" else "${"%.1f".format(Locale.ROOT, plan.fadeSeconds)} s"
             val style = mixStyle(plan)
-            val styleTitle = style.replaceFirstChar { it.uppercase() }
+            val styleTitle = when {
+                plan.transitionStyle == TransitionStyle.DJ_FILTER -> "Filter Sweep"
+                plan.bassSwap && plan.djEffect == DjEffect.NONE -> "Bass Swap"
+                else -> style.replaceFirstChar { it.uppercase() }
+            }
             val bridge = if (outBpm > 0 && inBpm > 0) "${outBpm.roundToInt()}→${inBpm.roundToInt()}" else ""
             val headline = if (inSeconds > 0) {
                 val mmSs = formatCountdownMmSs(ceil(inSeconds).toInt().coerceAtLeast(1))
@@ -275,7 +291,7 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
             }
             return status(
                 headline = headline,
-                detail = "${plan.mixSummary.ifBlank { "$style, $length" }}$late".trim(),
+                detail = "${plan.mixSummary.ifBlank { "$styleTitle, $length" }}$late".trim(),
                 style = style,
                 progress = if (inSeconds > 0) countdownProgress(inSeconds) else 1f,
                 state = if (inSeconds > 0) "ready" else "mixing",
@@ -310,7 +326,7 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
             detail = detail,
             style = "wait",
             progress = -1f,
-            rung = if (ui.phase == MixUiPhase.FAILED) "Classic fallback" else "",
+            rung = if (host.classicFallbackReason.isNotBlank()) "Classic fallback" else "",
             reason = ui.inspectorReason.ifBlank { host.classicFallbackReason },
             overlapBars = 0,
         )
@@ -332,17 +348,17 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
     }
 
     fun mixStyle(plan: TransitionPlan): String = when (plan.djEffect) {
-        com.music.bitchord.playback.smart.DjEffect.ECHO -> "echo"
-        com.music.bitchord.playback.smart.DjEffect.LOOP_ROLL -> "roll"
-        com.music.bitchord.playback.smart.DjEffect.REVERB -> "reverb"
-        com.music.bitchord.playback.smart.DjEffect.FLANGER -> "blend"
-        com.music.bitchord.playback.smart.DjEffect.NONE -> when (plan.transitionStyle) {
+        DjEffect.ECHO -> "echo"
+        DjEffect.LOOP_ROLL -> "roll"
+        DjEffect.REVERB -> "reverb"
+        DjEffect.FLANGER -> "blend"
+        DjEffect.NONE -> when (plan.transitionStyle) {
             TransitionStyle.DJ_FILTER -> "filter"
             TransitionStyle.DJ_BLEND -> "blend"
             TransitionStyle.MUFFLE -> "muffle"
             TransitionStyle.DROP_IN -> "drop"
             TransitionStyle.BEATLESS_BRIDGE -> "bridge"
-            TransitionStyle.EQUAL_POWER -> "crossfade"
+            TransitionStyle.EQUAL_POWER -> if (plan.bassSwap) "blend" else "crossfade"
             TransitionStyle.GAPLESS -> "gapless"
             TransitionStyle.NATURAL -> "natural handoff"
             else -> "mix"
