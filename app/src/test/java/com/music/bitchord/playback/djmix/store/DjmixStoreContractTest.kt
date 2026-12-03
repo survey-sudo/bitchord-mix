@@ -44,18 +44,18 @@ class DjmixStoreContractTest {
     @Test
     fun migrationPlanIsAdditiveAndNonDestructive() {
         val plan = DjmixDatabase.migrationPlan(1, DjmixDatabase.SCHEMA_VERSION)
-        assertTrue(plan.isNotEmpty(), "schema 1 -> 2 must have a migration step")
+        assertTrue("schema 1 -> 2 must have a migration step", plan.isNotEmpty())
         for (statement in plan) {
             val upper = statement.uppercase()
-            assertTrue(upper.startsWith("ALTER TABLE"), "unexpected statement: $statement")
-            assertTrue(upper.contains("ADD COLUMN"), "unexpected statement: $statement")
-            assertTrue(!upper.contains("DROP"), "destructive statement: $statement")
-            assertTrue(!upper.contains("DELETE"), "destructive statement: $statement")
+            assertTrue("unexpected statement: $statement", upper.startsWith("ALTER TABLE"))
+            assertTrue("unexpected statement: $statement", upper.contains("ADD COLUMN"))
+            assertTrue("destructive statement: $statement", !upper.contains("DROP"))
+            assertTrue("destructive statement: $statement", !upper.contains("DELETE"))
         }
         // The vc107 -> vc108 step adds the perception marker with a safe default.
         assertTrue(
-            plan.any { it.contains("track_analysis ADD COLUMN ${DjmixDatabase.COL_PERCEPTION_VERSION} INTEGER NOT NULL DEFAULT 0") },
             plan.joinToString("\n"),
+            plan.any { it.contains("track_analysis ADD COLUMN ${DjmixDatabase.COL_PERCEPTION_VERSION} INTEGER NOT NULL DEFAULT 0") },
         )
         // An up-to-date database plans nothing; a replay is a no-op.
         assertTrue(DjmixDatabase.migrationPlan(2, 2).isEmpty())
