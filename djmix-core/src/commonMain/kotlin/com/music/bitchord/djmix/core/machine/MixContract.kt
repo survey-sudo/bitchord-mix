@@ -19,6 +19,19 @@ data class PairKey(
     val inTrackId: String,
 )
 
+/**
+ * Which native session is armed.
+ *
+ * Null on [MixState] means the historical single session: existing callers and tests
+ * that never name a tier keep that path. [SAFE_TIER0] is the zero-stem session armed
+ * as soon as PCM exists. [HERO_TIER1] replaces it when selective stems finish in time.
+ */
+@Serializable
+enum class RendererTier {
+    SAFE_TIER0,
+    HERO_TIER1,
+}
+
 /** Discriminator over the 11 [MixState] subclasses for table tests and diagnostics. */
 @Serializable
 enum class MixStateKind {
@@ -174,6 +187,10 @@ sealed interface MixState {
         override val backgrounded: Boolean = false,
         override val userPaused: Boolean = false,
         val focusPaused: Boolean = false,
+        /** Null keeps the pre-tier session. [RendererTier.SAFE_TIER0] may still upgrade. */
+        val rendererTier: RendererTier? = null,
+        /** True while a Tier-1 stem session may still replace [RendererTier.SAFE_TIER0]. */
+        val heroUpgradeOpen: Boolean = false,
     ) : MixState {
         init {
             require(rendererPrepared) { "Ready state requires rendererPrepared == true" }
@@ -203,6 +220,8 @@ sealed interface MixState {
         val stemsRequired: Int = 0,
         val stemsCompleted: Int = 0,
         val excludedRecipeIds: Set<String> = emptySet(),
+        val rendererTier: RendererTier? = null,
+        val heroUpgradeOpen: Boolean = false,
     ) : MixState {
         init {
             require(rendererPrepared) { "Armed state requires rendererPrepared == true" }
@@ -477,6 +496,13 @@ sealed interface MixEvent {
         val planId: String,
         val generation: Long,
         val usedNoStemVariant: Boolean = false,
+        /**
+         * Null preserves the historical promotion rule (stems or an explicit no-stem
+         * variant must already be satisfied). [RendererTier.SAFE_TIER0] promotes as soon
+         * as PCM and the dry native session exist. [RendererTier.HERO_TIER1] hot-swaps
+         * that session when stems land before the commit lead.
+         */
+        val tier: RendererTier? = null,
     ) : MixEvent {
         override val eventKind: MixEventKind get() = MixEventKind.RENDERER_PREPARED
     }
@@ -679,6 +705,16 @@ sealed interface MixEffect {
         val generation: Long,
     ) : MixEffect
 
+    /**
+     * Stops Lane 2 stem compute for [generation] without tearing down a Tier-0 session
+     * that is already armed. Used when the commit lead arrives before SCNet finishes.
+     */
+    @Serializable
+    @SerialName("cancel_stem_compute")
+    data class CancelStemCompute(
+        val generation: Long,
+    ) : MixEffect
+
     /** Builds the script and runs `nativePrepare` off the audio thread for `(planId, generation)`. */
     @Serializable
     @SerialName("prepare_renderer")
@@ -686,6 +722,8 @@ sealed interface MixEffect {
         val planId: String,
         val generation: Long,
         val useNoStemVariant: Boolean = false,
+        /** Null is the historical build. A named tier asks the host for that session only. */
+        val tier: RendererTier? = null,
     ) : MixEffect
 
     /** Arms the already-prepared renderer to start at [atMs] compensated by [btLatencyOffsetMs]. */

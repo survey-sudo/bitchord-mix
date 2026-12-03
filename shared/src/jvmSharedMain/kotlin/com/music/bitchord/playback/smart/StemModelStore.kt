@@ -27,6 +27,9 @@ import java.util.concurrent.ConcurrentHashMap
 /** Matches the native `bitchord::stems::Layout` values. */
 enum class StemLayout(val native: Int) { SCNET_CAC(0), UMX_MAGNITUDE(1) }
 
+/** Quality SCNet stays the default. Turbo-Stem is an optional lighter 4-stem download. */
+enum class StemModelTier { QUALITY_SCNET, TURBO_LIGHT }
+
 /**
  * One weight file. [sha256] empty = not pinned yet (only usable with
  * [AutomixV2Stems.allowUnpinnedModels]). [bundledAsset] is an optional embedded-file
@@ -133,7 +136,55 @@ object StemModels {
         ),
     )
 
-    val candidates: List<StemModelSpec> = listOf(SCNET_INT8, SCNET_DYN_INT8, UMXHQ4_INT8)
+    /**
+     * Optional downloadable lightweight 4-stem model (band_scnet / moises_light).
+     * The SHA-256 slot is empty until a release pin is filled in; an installed file is
+     * accepted only when its hash matches the slot. Missing or rejected files fall back
+     * to [SCNET_INT8].
+     */
+    val TURBO_LIGHT = StemModelSpec(
+        id = "turbo-stem-4",
+        cacheTag = "turbo1",
+        layout = StemLayout.SCNET_CAC,
+        frames = 256,
+        segmentSamples = 261_120,
+        normalize = true,
+        baseConfidence = 0.75f,
+        files = listOf(
+            StemModelFile(
+                fileName = "turbo_stem.int8.onnx",
+                sha256 = "",
+                bytes = 0L,
+                url = null,
+                licence = "optional lightweight 4-stem (band_scnet / moises_light); fallback scnet.int8.onnx",
+            ),
+        ),
+    )
+
+    val candidates: List<StemModelSpec> = listOf(SCNET_INT8, SCNET_DYN_INT8, UMXHQ4_INT8, TURBO_LIGHT)
+}
+
+/** Same catalogue entry with a filled SHA-256 verification slot (and optional byte length). */
+fun StemModelSpec.withVerification(sha256: String, bytes: Long = this.files.firstOrNull()?.bytes ?: 0L): StemModelSpec {
+    val first = files.firstOrNull() ?: return this
+    val pinned = StemModelFile(
+        fileName = first.fileName,
+        sha256 = sha256,
+        bytes = bytes,
+        url = first.url,
+        bundledAsset = first.bundledAsset,
+        licence = first.licence,
+    )
+    return StemModelSpec(
+        id = id,
+        cacheTag = cacheTag,
+        layout = layout,
+        frames = frames,
+        segmentSamples = segmentSamples,
+        normalize = normalize,
+        baseConfidence = baseConfidence,
+        files = listOf(pinned) + files.drop(1),
+    )
 }
 
 /** Fetches [url] into [destination]; the store verifies the hash. Orchestrator-provided (HTTP stack, Wi-Fi policy). */
@@ -173,6 +224,20 @@ class StemModelStore(
 ) {
     /** path -> "length:lastModified:sha" of files already hashed this process. */
     private val verified = ConcurrentHashMap<String, String>()
+
+    /**
+     * Resolves [tier]. [StemModelTier.QUALITY_SCNET] is the pinned default.
+     * [StemModelTier.TURBO_LIGHT] is used only when its SHA-256 slot verifies; otherwise
+     * the store returns [StemModels.SCNET_INT8] when that file is installed.
+     */
+    fun resolveTier(
+        tier: StemModelTier,
+        turbo: StemModelSpec = StemModels.TURBO_LIGHT,
+        quality: StemModelSpec = StemModels.SCNET_INT8,
+    ): Pair<StemModelSpec, List<File>>? = when (tier) {
+        StemModelTier.TURBO_LIGHT -> resolve(turbo)?.let { turbo to it } ?: resolve(quality)?.let { quality to it }
+        StemModelTier.QUALITY_SCNET -> resolve(quality)?.let { quality to it }
+    }
 
     /** The first spec whose files are all present and verified, with its files in open order. */
     fun firstReady(candidates: List<StemModelSpec> = StemModels.candidates): Pair<StemModelSpec, List<File>>? {
@@ -252,6 +317,11 @@ class StemModelStore(
         if (rootCopy != null && matches(rootCopy, model)) return rootCopy
         val file = File(dir, model.fileName)
         if (!file.isFile) return null
+        if (model.sha256.isEmpty()) {
+            // Unpinned slot: do not treat a present download as corrupt, and do not use it
+            // until a SHA-256 pin is supplied (or unpinned models are explicitly allowed).
+            return if (AutomixV2Stems.allowUnpinnedModels && file.length() > 0L) file else null
+        }
         if (matches(file, model)) return file
         // A corrupt or stale download must not be retried as-is forever.
         AnalysisLog.warn("stem model ${model.fileName} failed verification; deleting")

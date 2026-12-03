@@ -20,6 +20,7 @@ import com.music.bitchord.djmix.core.machine.MixEvent
 import com.music.bitchord.djmix.core.machine.MixMachine
 import com.music.bitchord.djmix.core.machine.MixMachineConfig
 import com.music.bitchord.djmix.core.machine.MixState
+import com.music.bitchord.djmix.core.machine.RendererTier
 import com.music.bitchord.djmix.core.planner.BuiltInRecipeCatalog
 import com.music.bitchord.djmix.core.planner.PairPlanner
 import com.music.bitchord.djmix.core.planner.PlannerRequest
@@ -223,6 +224,9 @@ data class PreparedPair(
     val useNoStemVariant: Boolean = false,
     val preparedSession: LoopMixSession? = null,
     val preparedSessionNoStem: Boolean = false,
+    /** Tier-0 session retained so a Tier-1 build can swap without copying PCM. */
+    val safeSession: LoopMixSession? = null,
+    val rendererTier: RendererTier? = null,
     val lastRefusalReason: RefusalReason? = null,
     internal val outStemWindowStartSec: Double? = null,
     internal val outStemWindowEndSec: Double? = null,
@@ -458,6 +462,12 @@ class PairPreparer(
         }
         override fun mixExecutor(): MixExecutor? = mixExecutor
         override fun onArtworkPrefetch(item: MediaItem) = this@PairPreparer.onArtworkPrefetch(item)
+        override fun scheduleSafeTierBuild(gen: Long, planId: String) {
+            if (!com.music.bitchord.playback.loopmix.LoopMixRenderer.available) return
+            if (released || generation.get() != gen) return
+            prepareRendererOffThread(planId, gen, useNoStemVariant = true, tier = RendererTier.SAFE_TIER0)
+        }
+
         override fun prepareRendererIfCurrent(gen: Long, useNoStemVariant: Boolean) {
             if (!awaitThermalBudget(gen)) {
                 activeRequest?.let {
@@ -905,9 +915,18 @@ class PairPreparer(
         onRefusal: ((String) -> Unit)? = null,
     ): LoopMixSession? = sessionManager.prepareRenderer(frozen, useNoStemVariant, onRefusal)
 
-    /** Executes `MixEffect.PrepareRenderer` off-thread on `djmix-prep`. */
-    fun prepareRendererOffThread(planId: String, targetGeneration: Long, useNoStemVariant: Boolean) =
-        sessionManager.prepareRendererOffThread(planId, targetGeneration, useNoStemVariant)
+    /** Executes `MixEffect.PrepareRenderer` on Lane 0 (`djmix-render-build`). */
+    fun prepareRendererOffThread(
+        planId: String,
+        targetGeneration: Long,
+        useNoStemVariant: Boolean,
+        tier: RendererTier? = null,
+    ) = sessionManager.prepareRendererOffThread(planId, targetGeneration, useNoStemVariant, tier)
+
+    /** Lane 2 cooperative cancel. The Tier-0 session, if already built, stays armed. */
+    fun cancelStemCompute() {
+        DjmixHeavyJobLock.cancelActiveStems()
+    }
 
     private fun shouldDeduplicate(
         current: PreparedPair?,
@@ -1784,6 +1803,16 @@ class PairPreparer(
          */
         private const val DEFAULT_ANALYSIS_WAIT_MS = 35_000L
         private const val DEFAULT_FULL_PREFERRED_WAIT_MS = 0L
+        internal const val PCM_RETRY_DECODE_MARGIN_MS = 250L
+
+        /**
+         * Lead still available before the machine's commit point, minus vc107's 250 ms decode margin.
+         * Uses [MixMachineConfig.commitLeadMs] for [barDurationMs] rather than a fixed 16 s guess.
+         */
+        internal fun retryLeadBudgetMs(exitMs: Long, livePosMs: Long, barDurationMs: Long): Long {
+            val commitLead = MixMachineConfig.DEFAULT.commitLeadMs(barDurationMs)
+            return exitMs - livePosMs - commitLead - PCM_RETRY_DECODE_MARGIN_MS
+        }
         private const val SHADOW_PREP_TIMEOUT_MS = 12_000L
         private const val MAX_CONCURRENT_SHADOW_STEM_BYTES = 80L * 1024L * 1024L
         private const val MIN_SHADOW_JAVA_HEAP_HEADROOM_BYTES = 64L * 1024L * 1024L

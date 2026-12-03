@@ -18,6 +18,7 @@ import com.music.bitchord.djmix.core.learning.TasteModel
 import com.music.bitchord.djmix.core.learning.TasteSignal
 import com.music.bitchord.djmix.core.recipes.RecipeRegistry
 import com.music.bitchord.djmix.core.machine.MixEffect
+import com.music.bitchord.djmix.core.machine.RendererTier
 import com.music.bitchord.djmix.core.machine.MixEvent
 import com.music.bitchord.djmix.core.machine.MixMachine
 import com.music.bitchord.djmix.core.machine.MixMachineConfig
@@ -81,6 +82,22 @@ interface MixDeckAdapter {
     fun cancelPrepare(generation: Long)
 
     fun prepareRendererOffThread(planId: String, generation: Long, useNoStemVariant: Boolean)
+
+    /**
+     * Lane 0 build that names a tier. Default keeps adapters that only implement
+     * [prepareRendererOffThread] working, including tests.
+     */
+    fun prepareTieredRenderer(
+        planId: String,
+        generation: Long,
+        useNoStemVariant: Boolean,
+        tier: RendererTier?,
+    ) {
+        prepareRendererOffThread(planId, generation, useNoStemVariant)
+    }
+
+    /** Stops Lane 2 without retiring a Tier-0 session that is already armed. */
+    fun cancelStemCompute(generation: Long) {}
 
     fun armTransition(planId: String, generation: Long, atMs: Long, btLatencyOffsetMs: Long)
 
@@ -463,10 +480,15 @@ class MixExecutor(
                 excludedRecipeIds = effect.excludedRecipeIds,
             )
             is MixEffect.CancelPrepare -> deckAdapter.cancelPrepare(effect.generation)
-            is MixEffect.PrepareRenderer -> deckAdapter.prepareRendererOffThread(
+            is MixEffect.CancelStemCompute -> {
+                DjmixHeavyJobLock.cancelActiveStems()
+                deckAdapter.cancelStemCompute(effect.generation)
+            }
+            is MixEffect.PrepareRenderer -> deckAdapter.prepareTieredRenderer(
                 planId = effect.planId,
                 generation = effect.generation,
                 useNoStemVariant = effect.useNoStemVariant,
+                tier = effect.tier,
             )
             is MixEffect.Arm -> deckAdapter.armTransition(
                 planId = effect.planId,

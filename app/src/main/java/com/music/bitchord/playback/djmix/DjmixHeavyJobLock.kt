@@ -1,58 +1,188 @@
 package com.music.bitchord.playback.djmix
 
+import android.os.Process
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
 
 /**
- * Process-wide single-permit heavy-job lock (vc104 PR-4 / ClubCraft resilience doctrine).
+ * Three decoupled heavy-work lanes plus a small memory budget.
  *
- * Whole-track analysis (decode + ORT structure inference), SCNet stem separation and native
- * `LoopMixSession.prepare()` each raise peak RSS by tens of megabytes for one or two seconds.
- * Running any two at once is what pushes a 8 GB POCO F6 past its LMK kill threshold and
- * force-closes the app mid-mix. This lock serialises them so only one heavy job holds the
- * working set at a time; light work (planner, UI, telemetry, PCM slices) is never gated.
+ * Lane 0 (`djmix-render-build`) builds and verifies a native `LoopMixSession`. It holds a
+ * reserved permit and never waits on stem separation or whole-track analysis.
+ * Lane 1 (`djmix-fast-prep`) is two threads: cache/decode I/O, and light perception.
+ * Lane 2 (`djmix-stems`) runs interruptible SCNet. It shares one memory permit with
+ * legacy [withHeavyJobLock] callers (analysis) so those two working sets still do not
+ * stack, while Lane 0 stays free.
  *
- * Lock ordering: a holder of this lock may acquire the model/stem locks inside it, but a job that
- * already holds a lower-level lock must never wait for this one while another thread can hold this
- * lock and wait for that lower-level lock. Callers therefore take this lock *around* the whole
- * heavy body, never while blocking on another heavy job's completion.
- *
- * Fairness: `ReentrantLock(true)` keeps the stem/prep jobs from starving behind repeated analysis
- * passes. Reentrancy is supported because the native session build runs on the prep thread.
+ * [withHeavyJobLock] and [tryWithHeavyJobLock] keep the historical exclusive, reentrant,
+ * fair slot so callers outside this wave (whole-track analysis) compile and stay safe.
  */
 object DjmixHeavyJobLock {
 
-    @PublishedApi
-    internal val lock = ReentrantLock(true)
+    const val RENDER_THREAD = "djmix-render-build"
+    const val FAST_IO_THREAD = "djmix-fast-prep-io"
+    const val FAST_MIR_THREAD = "djmix-fast-prep-mir"
+    const val STEM_THREAD = "djmix-stems"
 
-    /** True while any heavy job holds the lock (diagnostics / tests). */
-    val held: Boolean get() = lock.isLocked
+    /** Target for a cooperative stem cancel once the user skips or the commit lead arrives. */
+    const val STEM_CANCEL_TARGET_MS = 250L
 
-    /** True when the current thread already holds the lock (diagnostics / tests). */
-    val heldByCurrentThread: Boolean get() = lock.isHeldByCurrentThread
-
-    /** True when another job is waiting to acquire the lock (diagnostics / tests). */
-    val hasQueuedJobs: Boolean get() = lock.hasQueuedThreads()
+    enum class Lane { RENDER_BUILD, FAST_IO, FAST_MIR, STEMS }
 
     /**
-     * Runs [block] with exclusive ownership of the heavy-job slot. Inline so callers may use
-     * labelled non-local returns (e.g. `return@submit`) inside a heavy-job body.
+     * Polled by Lane 2 before and between stem chunks. Cancel is sticky until the token
+     * is replaced by the next stem job.
+     */
+    class StemCancellationToken {
+        private val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        @Volatile
+        var cancelledAtNs: Long = 0L
+            private set
+
+        val isCancelled: Boolean get() = cancelled.get()
+
+        fun cancel() {
+            if (cancelled.compareAndSet(false, true)) cancelledAtNs = System.nanoTime()
+        }
+
+        /** Returns false once cancellation has been requested. Safe to call between chunks. */
+        fun beforeChunk(): Boolean = !isCancelled
+    }
+
+    @PublishedApi
+    internal val sharedLock = ReentrantLock(true)
+
+    /** Reserved for Lane 0. Stem and analysis jobs never acquire it. */
+    @PublishedApi
+    internal val renderPermit = ReentrantLock(false)
+
+    private val fastIoSubmissionsCounter = AtomicInteger(0)
+    private val activeStemToken = AtomicReference<StemCancellationToken?>(null)
+
+    val fastIoSubmissions: Int get() = fastIoSubmissionsCounter.get()
+
+    private val renderExecutor: ExecutorService = newLane(RENDER_THREAD, androidPriority = Process.THREAD_PRIORITY_URGENT_DISPLAY, slots = 1)
+    private val fastIoExecutor: ExecutorService = newLane(FAST_IO_THREAD, androidPriority = Process.THREAD_PRIORITY_BACKGROUND, slots = 1)
+    private val fastMirExecutor: ExecutorService = newLane(FAST_MIR_THREAD, androidPriority = Process.THREAD_PRIORITY_BACKGROUND, slots = 1)
+    private val stemExecutor: ExecutorService = newLane(STEM_THREAD, androidPriority = Process.THREAD_PRIORITY_BACKGROUND, slots = 1)
+
+    /** True while a legacy or Lane 2 job holds the shared memory permit. */
+    val held: Boolean get() = sharedLock.isLocked
+
+    /** True when the current thread holds the shared memory permit. */
+    val heldByCurrentThread: Boolean get() = sharedLock.isHeldByCurrentThread
+
+    /** True when another job is waiting on the shared memory permit. */
+    val hasQueuedJobs: Boolean get() = sharedLock.hasQueuedThreads()
+
+    fun callingFromRenderLane(): Boolean = Thread.currentThread().name == RENDER_THREAD
+
+    fun activeStemToken(): StemCancellationToken? = activeStemToken.get()
+
+    /** Opens the token Lane 2 will poll. Replaces any previous token. */
+    fun openStemWork(): StemCancellationToken {
+        val token = StemCancellationToken()
+        activeStemToken.set(token)
+        return token
+    }
+
+    /** Signals the active Lane 2 job to stop between chunks. Does not take the render permit. */
+    fun cancelActiveStems() {
+        activeStemToken.get()?.cancel()
+    }
+
+    /**
+     * Runs [block] on the shared memory permit. Reentrant and fair. This is the
+     * backwards-compatible slot used by whole-track analysis and by Lane 2.
      */
     inline fun <T> withHeavyJobLock(block: () -> T): T {
-        lock.lock()
+        sharedLock.lock()
         try {
             return block()
         } finally {
-            lock.unlock()
+            sharedLock.unlock()
         }
     }
 
-    /** Runs [block] only when no other heavy job owns the slot; null when it is busy. */
+    /** Runs [block] only when the shared permit is free; null when analysis or stems hold it. */
     inline fun <T> tryWithHeavyJobLock(block: () -> T): T? {
-        if (!lock.tryLock()) return null
+        if (!sharedLock.tryLock()) return null
         try {
             return block()
         } finally {
-            lock.unlock()
+            sharedLock.unlock()
         }
+    }
+
+    /**
+     * Lane 0 budget. Never acquires [sharedLock], so a stuck SCNet job cannot delay a
+     * Tier-0 session build.
+     */
+    inline fun <T> withRenderLane(block: () -> T): T {
+        renderPermit.lock()
+        try {
+            return block()
+        } finally {
+            renderPermit.unlock()
+        }
+    }
+
+    fun submit(lane: Lane, block: () -> Unit): Future<*> = when (lane) {
+        Lane.RENDER_BUILD -> submitRender(block)
+        Lane.FAST_IO -> submitFastIo(block)
+        Lane.FAST_MIR -> submitFastMir(block)
+        Lane.STEMS -> submitStems(block)
+    }
+
+    fun submitRender(block: () -> Unit): Future<*> = renderExecutor.submit { withRenderLane(block) }
+
+    fun submitFastIo(block: () -> Unit): Future<*> {
+        fastIoSubmissionsCounter.incrementAndGet()
+        return fastIoExecutor.submit(block)
+    }
+
+    fun submitFastMir(block: () -> Unit): Future<*> = fastMirExecutor.submit(block)
+
+    fun submitStems(block: () -> Unit): Future<*> = stemExecutor.submit {
+        val token = openStemWork()
+        try {
+            if (token.beforeChunk()) withHeavyJobLock { block() }
+        } finally {
+            if (activeStemToken.get() === token) activeStemToken.compareAndSet(token, null)
+        }
+    }
+
+    /**
+     * Runs [chunks] of [block], returning on the first chunk that observes cancellation.
+     * The check sits before every chunk so a skip lands inside [STEM_CANCEL_TARGET_MS]
+     * when each chunk itself stays under that budget.
+     */
+    fun runStemChunks(token: StemCancellationToken, chunks: Int, block: (Int) -> Unit): Int {
+        var finished = 0
+        for (index in 0 until chunks) {
+            if (!token.beforeChunk()) break
+            block(index)
+            finished += 1
+            if (!token.beforeChunk()) break
+        }
+        return finished
+    }
+
+    private fun newLane(name: String, androidPriority: Int, slots: Int): ExecutorService {
+        val factory = { runnable: Runnable ->
+            Thread({
+                Thread.currentThread().priority = if (name == RENDER_THREAD) Thread.MAX_PRIORITY else Thread.NORM_PRIORITY
+                runCatching { Process.setThreadPriority(androidPriority) }
+                runCatching { runnable.run() }.onFailure { error ->
+                    android.util.Log.w("BitChordMix", "$name task failed", error)
+                }
+            }, name).apply { isDaemon = true }
+        }
+        return if (slots == 1) Executors.newSingleThreadExecutor(factory) else Executors.newFixedThreadPool(slots, factory)
     }
 }

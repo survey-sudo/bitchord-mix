@@ -292,7 +292,7 @@ object MixMachine {
     }
 
     private fun onStemsReady(state: MixState, event: MixEvent.StemsReady, config: MixMachineConfig): Pair<MixState, List<MixEffect>> {
-        val p = matchingPrepPlan(state, event.planId, event.generation) ?: return state to emptyList()
+        val p = matchingPrepPlan(state, event.planId, event.generation) ?: return onTieredStemsReady(state, event, config)
         val done = p.stemsReady || event.stemsCompleted >= event.stemsRequired
         val updated = p.copy(
             stemsCompleted = maxOf(p.stemsCompleted, event.stemsCompleted),
@@ -312,7 +312,23 @@ object MixMachine {
                 updated to listOf(MixEffect.ShowUi(uiStateFor(updated, config)))
             }
         }
-        val p = matchingPrepPlan(state, event.planId, event.generation) ?: return state to emptyList()
+        val p = matchingPrepPlan(state, event.planId, event.generation) ?: return upgradeTierInPlace(state, event, config)
+        if (event.tier == RendererTier.SAFE_TIER0) {
+            val heroStillOpen = p.plan?.requiredStems?.isNotEmpty() == true && !p.stemsReady
+            val seeded = p.copy(rendererPrepared = true, usingNoStemVariant = true)
+            val (promoted, effects) = promoteIfPrepared(seeded, config)
+            return stampRendererTier(promoted, RendererTier.SAFE_TIER0, heroStillOpen) to effects
+        }
+        if (event.tier == RendererTier.HERO_TIER1) {
+            val seeded = p.copy(
+                rendererPrepared = true,
+                usingNoStemVariant = false,
+                stemsReady = true,
+                stemsCompleted = maxOf(p.stemsCompleted, p.stemsRequired),
+            )
+            val (promoted, effects) = promoteIfPrepared(seeded, config)
+            return stampRendererTier(promoted, RendererTier.HERO_TIER1, heroUpgradeOpen = false) to effects
+        }
         return promoteIfPrepared(p.copy(rendererPrepared = true, usingNoStemVariant = p.usingNoStemVariant || event.usedNoStemVariant), config)
     }
 
@@ -353,6 +369,7 @@ object MixMachine {
                 excludedRecipeIds = state.excludedRecipeIds, lastPositionMs = event.toMs, isPlaying = state.isPlaying,
                 btLatencyMs = state.btLatencyMs, thermalLevel = state.thermalLevel, backgrounded = state.backgrounded,
                 userPaused = state.userPaused, focusPaused = state.focusPaused,
+                rendererTier = state.rendererTier, heroUpgradeOpen = state.heroUpgradeOpen,
             )
             ready to listOf(MixEffect.Disarm(state.plan.planId, state.generation), MixEffect.ShowUi(uiStateFor(ready, config)))
         } else startPrep(state, state.pair, state.djLevel, event.toMs, state.isPlaying, state.excludedRecipeIds, cancelExisting = true, retireIncoming = true, TelemetryEventType.MIX_PREP_STARTED, config)
@@ -607,6 +624,84 @@ object MixMachine {
             emitTelemetry(ready, TelemetryEventType.MIX_READY, timestampMs = p.lastPositionMs, path = path),
             MixEffect.ShowUi(uiStateFor(ready, config)),
         )
+    }
+
+    /**
+     * Tier-1 stems finished after a Tier-0 session was already promoted. Ask the host to
+     * build the hero session on Lane 0 when the commit lead has not arrived yet.
+     */
+    private fun onTieredStemsReady(
+        state: MixState,
+        event: MixEvent.StemsReady,
+        config: MixMachineConfig,
+    ): Pair<MixState, List<MixEffect>> {
+        val ready = state as? MixState.Ready ?: return state to emptyList()
+        if (!ready.heroUpgradeOpen || event.generation != ready.generation || event.planId != ready.plan.planId) {
+            return state to emptyList()
+        }
+        val done = event.stemsRequired > 0 && event.stemsCompleted >= event.stemsRequired
+        if (!done) {
+            val progressed = ready.copy(stemsCompleted = maxOf(ready.stemsCompleted, event.stemsCompleted))
+            return emitUiIfChanged(ready, progressed, config)
+        }
+        val commitAtMs = ready.plan.frozenExitMs - config.commitLeadMs(ready.plan.barDurationMs)
+        if (ready.lastPositionMs >= commitAtMs) {
+            val closed = ready.copy(heroUpgradeOpen = false)
+            return closed to listOf(
+                MixEffect.CancelStemCompute(ready.generation),
+                MixEffect.ShowUi(uiStateFor(closed, config)),
+            )
+        }
+        val waiting = ready.copy(
+            stemsCompleted = maxOf(ready.stemsCompleted, event.stemsCompleted),
+            stemsRequired = event.stemsRequired,
+        )
+        return waiting to listOf(
+            MixEffect.PrepareRenderer(
+                planId = ready.plan.planId,
+                generation = ready.generation,
+                useNoStemVariant = false,
+                tier = RendererTier.HERO_TIER1,
+            ),
+            MixEffect.ShowUi(uiStateFor(waiting, config)),
+        )
+    }
+
+    /** Hot-swap READY_SAFE -> READY_HERO, or ignore a tier event that does not match. */
+    private fun upgradeTierInPlace(
+        state: MixState,
+        event: MixEvent.RendererPrepared,
+        config: MixMachineConfig,
+    ): Pair<MixState, List<MixEffect>> {
+        if (event.tier != RendererTier.HERO_TIER1) return state to emptyList()
+        val ready = state as? MixState.Ready ?: return state to emptyList()
+        if (!ready.heroUpgradeOpen || event.generation != ready.generation || event.planId != ready.plan.planId) {
+            return state to emptyList()
+        }
+        val commitAtMs = ready.plan.frozenExitMs - config.commitLeadMs(ready.plan.barDurationMs)
+        if (ready.lastPositionMs >= commitAtMs) {
+            val closed = ready.copy(heroUpgradeOpen = false)
+            return closed to listOf(
+                MixEffect.CancelStemCompute(ready.generation),
+                MixEffect.ShowUi(uiStateFor(closed, config)),
+            )
+        }
+        val upgraded = ready.copy(
+            rendererTier = RendererTier.HERO_TIER1,
+            heroUpgradeOpen = false,
+            usingNoStemVariant = false,
+            stemsCompleted = maxOf(ready.stemsCompleted, ready.stemsRequired),
+        )
+        return upgraded to listOf(
+            emitTelemetry(upgraded, TelemetryEventType.MIX_READY, timestampMs = ready.lastPositionMs, path = ExecutionPath.PREPARER_FROZEN),
+            MixEffect.ShowUi(uiStateFor(upgraded, config)),
+        )
+    }
+
+    private fun stampRendererTier(state: MixState, tier: RendererTier, heroUpgradeOpen: Boolean): MixState = when (state) {
+        is MixState.Ready -> state.copy(rendererTier = tier, heroUpgradeOpen = heroUpgradeOpen)
+        is MixState.Armed -> state.copy(rendererTier = tier, heroUpgradeOpen = false)
+        else -> state
     }
 
     private fun onPrepTick(prevState: MixState, p: PrepFields, event: MixEvent.Tick, config: MixMachineConfig): Pair<MixState, List<MixEffect>> {
@@ -912,18 +1007,22 @@ object MixMachine {
         }
         val commitAtMs = updated.plan.frozenExitMs - config.commitLeadMs(updated.plan.barDurationMs)
         if (event.positionMs >= commitAtMs) {
+            val cancelHero = updated.heroUpgradeOpen
             val armed = MixState.Armed(
                 updated.pair, updated.generation, updated.djLevel, updated.plan, updated.plan.frozenExitMs, true,
                 updated.usingNoStemVariant, event.positionMs, event.isPlaying, updated.btLatencyMs,
                 updated.thermalLevel, updated.backgrounded, updated.userPaused, updated.focusPaused,
                 stemsRequired = updated.stemsRequired, stemsCompleted = updated.stemsCompleted,
                 excludedRecipeIds = updated.excludedRecipeIds,
+                rendererTier = updated.rendererTier,
+                heroUpgradeOpen = false,
             )
-            return armed to listOf(
-                MixEffect.Arm(armed.plan.planId, armed.generation, armed.armAtMs, armed.btLatencyMs),
-                emitTelemetry(armed, TelemetryEventType.MIX_ARMED, timestampMs = event.positionMs),
-                MixEffect.ShowUi(uiStateFor(armed, config)),
-            )
+            return armed to buildList {
+                if (cancelHero) add(MixEffect.CancelStemCompute(updated.generation))
+                add(MixEffect.Arm(armed.plan.planId, armed.generation, armed.armAtMs, armed.btLatencyMs))
+                add(emitTelemetry(armed, TelemetryEventType.MIX_ARMED, timestampMs = event.positionMs))
+                add(MixEffect.ShowUi(uiStateFor(armed, config)))
+            }
         }
         return emitUiIfChanged(state, updated, config)
     }

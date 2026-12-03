@@ -93,6 +93,9 @@ internal interface StemWindowHost {
     fun onArtworkPrefetch(item: MediaItem)
     fun prepareRendererIfCurrent(gen: Long, useNoStemVariant: Boolean)
 
+    /** Builds the Tier-0 dry session on Lane 0 as soon as PCM exists. Default no-op for fakes. */
+    fun scheduleSafeTierBuild(gen: Long, planId: String) = Unit
+
     /**
      * Queues another PCM decode for the same generation after a transient coverage miss.
      * Returns false unless the host actually queued one, so fakes keep the terminal refusal.
@@ -406,7 +409,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
         }
 
         val authoritativeV1 = selected.transitionPlanV1 != null && planV1 != null
-        val (needOutStems, needInStems) = if (stemsAllowed && (outRegion != null || inRegion != null)) {
+        val (rawOutStems, rawInStems) = if (stemsAllowed && (outRegion != null || inRegion != null)) {
             if (authoritativeV1) {
                 val outReq = planV1!!.requiredStems.any { it.deck == CoreDeckTarget.OUT }
                 val inReq = planV1.requiredStems.any { it.deck == CoreDeckTarget.IN }
@@ -430,8 +433,22 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
         } else {
             false to false
         }
+        val recipeLabel = selected.frozenRecipe?.name ?: selected.frozenRecipe?.id
+        val incomingIntroVocalFree = com.music.bitchord.playback.smart.vocalActivityBetween(
+            inA, entryCueSec, entryCueSec + 8.0,
+        )?.let { it <= 0.02 } == true
+        val outVocalOnly = planV1?.requiredStems?.takeIf { it.isNotEmpty() }?.all {
+            it.deck == CoreDeckTarget.OUT && it.stem == CoreStemKind.VOCALS
+        } == true
+        val (needOutStems, needInStems) = selectiveStemSides(
+            separateOut = rawOutStems,
+            separateIn = rawInStems,
+            outVocalOnly = outVocalOnly,
+            incomingIntroVocalFree = incomingIntroVocalFree,
+            dryMove = isDryStemMove(recipeLabel),
+        )
 
-        // M5 §3.3.2: separate only the overlap window (± 1 bar) per required deck, not the full padded decode region.
+        // Separate the exact overlap (±1.5 s), not a blind 40 s window.
         val (outStemBounds, inStemBounds) = computeStemOverlapWindows(
             effectivePlan = effectivePlan,
             outRegion = outRegion,
@@ -444,6 +461,9 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             windowStartSec = windowStartSec,
             windowEndSec = windowEndSec,
             entryCueSec = entryCueSec,
+            outExtraSec = songAGracefulExtensionSec(
+                gracefulReleaseExtendsVocal = recipeLabel?.contains("Graceful", ignoreCase = true) == true && rawOutStems,
+            ),
         )
         val outStemInput = if (needOutStems && outRegion != null && outStemBounds != null) {
             sliceLoopRegion(outRegion, request.sampleRate, outStemBounds.first, outStemBounds.second) ?: outRegion
@@ -483,6 +503,10 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
 
         val needSepOut = needOutStems && slicedOutStems == null && outRegion != null && outStemInput != null
         val needSepIn = needInStems && slicedInStems == null && inRegion != null && inStemInput != null
+
+        if (planV1 != null && (needSepOut || needSepIn)) {
+            host.scheduleSafeTierBuild(gen, planV1.planId)
+        }
 
         if (!needSepOut && !needSepIn) {
             val (initialCompleted, totalRequired) = countCompletedAndRequiredStems(
@@ -603,12 +627,13 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             val cancelled = AtomicBoolean(false)
             val resumed = AtomicBoolean(false)
             val computeDeadlineNs = AtomicLong(Long.MAX_VALUE)
+            val stemToken = DjmixHeavyJobLock.openStemWork()
             val preLockAbort = {
-                cancelled.get() || host.isAborted(gen) ||
+                cancelled.get() || stemToken.isCancelled || host.isAborted(gen) ||
                     !host.canUseStems() || !host.awaitPrepThermalBudget(gen)
             }
             val shouldAbort = {
-                preLockAbort() || System.nanoTime() >= computeDeadlineNs.get()
+                !stemToken.beforeChunk() || preLockAbort() || System.nanoTime() >= computeDeadlineNs.get()
             }
             val timeoutJob = AtomicReference<Job?>(null)
             fun resumeOnce(result: StemSet?) {
@@ -691,7 +716,8 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
         )
         val livePosMs = (host.positionSec().coerceAtLeast(request.positionSec) * 1000.0).toLong()
         val exitMs = planV1?.frozenExitMs ?: (windowStartSec * 1000.0).toLong()
-        val remainingBeforeCommitMs = exitMs - livePosMs - 16_000L
+        val barDurationMs = planV1?.barDurationMs?.takeIf { it > 0L } ?: 2_000L
+        val remainingBeforeCommitMs = PairPreparer.retryLeadBudgetMs(exitMs, livePosMs, barDurationMs)
         val delays = longArrayOf(2_500L, 4_000L, 6_000L, 8_000L)
         if (pcmRetryAttempt < delays.size && remainingBeforeCommitMs > 12_000L) {
             val delayMs = minOf(
@@ -1135,7 +1161,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             return if (to > from + 0.05) from to to else region.start to regionEnd
         }
 
-        /** Narrows SCNet stem separation bounds to the overlap window +/- 1 bar on each deck. */
+        /** Narrows SCNet to the exact overlap, padded by [STEM_OVERLAP_PAD_SEC] (Song A may add Graceful Release). */
         internal fun computeStemOverlapWindows(
             effectivePlan: LoopMix.Plan?,
             outRegion: LoopRegion?,
@@ -1148,20 +1174,19 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             windowStartSec: Double,
             windowEndSec: Double,
             entryCueSec: Double,
+            outExtraSec: Double = 0.0,
         ): Pair<Pair<Double, Double>?, Pair<Double, Double>?> {
             val sr = sampleRate.coerceAtLeast(1).toDouble()
-            val outBarSec = barSeconds(outA.bpm, effectivePlan?.out?.beatSec ?: 0.5)
-            val inBarSec = barSeconds(inA.bpm, effectivePlan?.inn?.beatSec ?: 0.5)
             val outRegionEnd = outRegion?.let { it.start + it.left.size.toDouble() / sr } ?: 0.0
             val inRegionEnd = inRegion?.let { it.start + it.left.size.toDouble() / sr } ?: 0.0
 
             if (effectivePlan == null) {
                 val span = (windowEndSec - windowStartSec).coerceAtLeast(4.0)
                 val outBounds = outRegion?.let {
-                    overlapStemBounds(it, outRegionEnd, windowStartSec, windowEndSec, outBarSec)
+                    exactStemWindow(it.start, outRegionEnd, windowStartSec, windowEndSec, outExtraSec)
                 }
                 val inBounds = inRegion?.let {
-                    overlapStemBounds(it, inRegionEnd, entryCueSec, entryCueSec + span, inBarSec)
+                    exactStemWindow(it.start, inRegionEnd, entryCueSec, entryCueSec + span, 0.0)
                 }
                 return outBounds to inBounds
             }
@@ -1203,12 +1228,62 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             }
 
             val outBounds = outRegion?.let {
-                overlapStemBounds(it, outRegionEnd, outOverlapStart, outOverlapEnd, outBarSec)
+                exactStemWindow(it.start, outRegionEnd, outOverlapStart, outOverlapEnd, outExtraSec)
             }
             val inBounds = inRegion?.let {
-                overlapStemBounds(it, inRegionEnd, inOverlapStart, inOverlapEnd, inBarSec)
+                exactStemWindow(it.start, inRegionEnd, inOverlapStart, inOverlapEnd, 0.0)
             }
             return outBounds to inBounds
+        }
+
+        /**
+         * Stem inference window is the overlap plus 1.5 s on each side, clipped to the decoded
+         * region. [extraEndSec] is the Song A Graceful Release extension (up to 4 s) and is never
+         * applied to Song B.
+         */
+        internal fun exactStemWindow(
+            regionStart: Double,
+            regionEnd: Double,
+            overlapStart: Double,
+            overlapEnd: Double,
+            extraEndSec: Double = 0.0,
+        ): Pair<Double, Double> {
+            val pad = STEM_OVERLAP_PAD_SEC
+            val from = (overlapStart - pad).coerceIn(regionStart, regionEnd)
+            val to = (overlapEnd + pad + extraEndSec.coerceIn(0.0, GRACEFUL_RELEASE_EXTRA_SEC)).coerceIn(from, regionEnd)
+            return if (to > from + 0.05) from to to else regionStart to regionEnd
+        }
+
+        internal const val STEM_OVERLAP_PAD_SEC = 1.5
+        internal const val GRACEFUL_RELEASE_EXTRA_SEC = 4.0
+
+        /** Extra Song A audio when Graceful Release is holding a vocal phrase past the overlap. */
+        internal fun songAGracefulExtensionSec(gracefulReleaseExtendsVocal: Boolean): Double =
+            if (gracefulReleaseExtendsVocal) GRACEFUL_RELEASE_EXTRA_SEC else 0.0
+
+        /**
+         * Which decks actually need SCNet.
+         * A vocal-only Song A move over a vocal-free Song B intro separates Song A only.
+         * Dry EQ, Dub Echo, and Clean Handover separate nothing.
+         */
+        internal fun selectiveStemSides(
+            separateOut: Boolean,
+            separateIn: Boolean,
+            outVocalOnly: Boolean,
+            incomingIntroVocalFree: Boolean,
+            dryMove: Boolean,
+        ): Pair<Boolean, Boolean> {
+            if (dryMove || (!separateOut && !separateIn)) return false to false
+            if (outVocalOnly && incomingIntroVocalFree) return true to false
+            return separateOut to separateIn
+        }
+
+        internal fun isDryStemMove(recipeName: String?): Boolean {
+            val name = recipeName?.trim().orEmpty()
+            return name.equals("Dub Echo", true) ||
+                name.equals("Clean Handover", true) ||
+                name.equals("dry EQ", true) ||
+                name.equals("Dry EQ blend", true)
         }
 
         /** Composites overlap-window [overlapStems] back onto full-region [region] geometry. */

@@ -40,6 +40,7 @@ import kotlinx.coroutines.launch
 import kotlin.math.roundToLong
 import androidx.annotation.MainThread
 import androidx.annotation.OptIn
+import com.music.bitchord.playback.AudioCache
 import com.music.bitchord.playback.AutomixTelemetry
 import com.music.bitchord.playback.isSelfTransition
 import com.music.bitchord.playback.shouldBailOnTransition
@@ -239,6 +240,24 @@ internal class PrepCoordinator(
             )
         }
 
+        override fun cancelStemCompute(generation: Long) {
+            DjmixHeavyJobLock.cancelActiveStems()
+            pairPreparer?.cancelStemCompute()
+        }
+
+        @Volatile
+        private var pendingRendererTier: com.music.bitchord.djmix.core.machine.RendererTier? = null
+
+        override fun prepareTieredRenderer(
+            planId: String,
+            generation: Long,
+            useNoStemVariant: Boolean,
+            tier: com.music.bitchord.djmix.core.machine.RendererTier?,
+        ) {
+            pendingRendererTier = tier
+            prepareRendererOffThread(planId, generation, useNoStemVariant)
+        }
+
         override fun cancelPrepare(generation: Long) {
             val cur = pairPreparer?.state?.value
             if (cur != null && cur.generation == generation) {
@@ -277,7 +296,9 @@ internal class PrepCoordinator(
                 )
                 return
             }
-            preparer.prepareRendererOffThread(planId, generation, useNoStemVariant)
+            val tier = pendingRendererTier
+            pendingRendererTier = null
+            preparer.prepareRendererOffThread(planId, generation, useNoStemVariant, tier)
         }
 
         override fun armTransition(planId: String, generation: Long, atMs: Long, btLatencyOffsetMs: Long) {
@@ -953,6 +974,18 @@ internal class PrepCoordinator(
 
     fun onTrackChanged() {
         with(host) {
+            runCatching {
+                val player = active()
+                val current = player.currentMediaItem
+                val nextIndex = player.nextMediaItemIndex
+                val next = if (nextIndex in 0 until player.mediaItemCount) player.getMediaItemAt(nextIndex) else null
+                val outUri = current?.localConfiguration?.uri
+                    ?: current?.mediaId?.takeIf { it.isNotBlank() }?.let { android.net.Uri.parse("bitchord://watch?v=$it") }
+                val inUri = next?.localConfiguration?.uri
+                    ?: next?.mediaId?.takeIf { it.isNotBlank() }?.let { android.net.Uri.parse("bitchord://watch?v=$it") }
+                val durationSec = player.duration.takeIf { it > 0L }?.div(1000.0) ?: 0.0
+                AudioCache.scheduleEarlyTransitionWarm(outUri, inUri, durationSec)
+            }
             loopSuppressedPair = null
             loopSuppressedUntil = 0L
             countdownStabilizer.reset()

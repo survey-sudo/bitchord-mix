@@ -51,6 +51,12 @@ object NpuSession {
         val useNnapi: Boolean,
         val threads: Int,
         val description: String,
+        /** Value the caller asked for, before any cap or verified-model override. */
+        val requestedThreads: Int = threads,
+        /** Value actually applied to the session. May be lower than [requestedThreads]. */
+        val effectiveThreads: Int = threads,
+        /** CPU, NNAPI, or a runtime-verified GPU execution provider. */
+        val executionProvider: String = if (useNnapi) "NNAPI" else "CPU",
     )
 
     /** Single source of truth for execution-plan selection, so open() and diagnostics agree. */
@@ -60,33 +66,116 @@ object NpuSession {
         androidRuntime: Boolean = isAndroidRuntime(),
         allowUnverifiedNnapi: Boolean = false,
     ): ExecutionPlan {
+        val asked = requestedThreads
         if (isNnapiEligible(modelPath, androidRuntime, allowUnverifiedNnapi)) {
+            val effective = requestedThreads.coerceIn(1, 4)
             return ExecutionPlan(
                 useNnapi = true,
-                threads = requestedThreads.coerceIn(1, 4),
+                threads = effective,
                 description = "NNAPI (Android NPU/DSP delegate; FP16)",
+                requestedThreads = asked,
+                effectiveThreads = effective,
+                executionProvider = "NNAPI",
             )
         }
         val fileName = File(modelPath).name
-        val threads = requestedThreads.coerceIn(1, 4)
+        val capped = requestedThreads.coerceIn(1, 4)
         // vc103: cap verified background analysis models to 2 intra-op threads on CPU (~50 ms,
         // still >600x real-time) so background ML never starves big cores during audio callbacks.
+        // The cap is reported: requestedThreads stays the caller's value, effectiveThreads is 2.
         if (VERIFIED_CPU_MODELS.any { it.equals(fileName, ignoreCase = true) }) {
-            return ExecutionPlan(false, 2, "CPU (ORT 2T; verified)")
+            return ExecutionPlan(
+                useNnapi = false,
+                threads = 2,
+                description = "CPU (ORT 2T; verified)",
+                requestedThreads = asked,
+                effectiveThreads = 2,
+                executionProvider = "CPU",
+            )
         }
         if (NpuRuntime.isCpuOnlyModel(fileName)) {
-            return ExecutionPlan(false, threads, "CPU (recurrent/LSTM model)")
+            return ExecutionPlan(
+                useNnapi = false,
+                threads = capped,
+                description = "CPU (recurrent/LSTM model)",
+                requestedThreads = asked,
+                effectiveThreads = capped,
+                executionProvider = "CPU",
+            )
         }
         if (androidRuntime) {
-            val description = if (threads == 4) {
+            val description = if (capped == 4) {
                 "CPU (ORT 4T; verified)"
             } else {
-                "CPU (ORT ${threads}T; verified)"
+                "CPU (ORT ${capped}T; verified)"
             }
-            return ExecutionPlan(false, threads, description)
+            return ExecutionPlan(
+                useNnapi = false,
+                threads = capped,
+                description = description,
+                requestedThreads = asked,
+                effectiveThreads = capped,
+                executionProvider = "CPU",
+            )
         }
-        return ExecutionPlan(false, threads, "CPU (non-Android JVM)")
+        return ExecutionPlan(
+            useNnapi = false,
+            threads = capped,
+            description = "CPU (non-Android JVM)",
+            requestedThreads = asked,
+            effectiveThreads = capped,
+            executionProvider = "CPU",
+        )
     }
+
+    /** Providers a device may expose. A failed or slower probe is blacklisted and never reused. */
+    internal enum class GpuExecutionProvider { XNNPACK, QNN_GPU, VULKAN, OPENCL, FP16 }
+
+    internal data class GpuProbeSample(
+        val provider: GpuExecutionProvider,
+        val rmsError: Double,
+        val elapsedMs: Long,
+        val cpuElapsedMs: Long,
+    )
+
+    /** In-memory device-fingerprint blacklist. Process-lived; a failing EP stays on CPU. */
+    internal object GpuEpBlacklist {
+        private val blocked = ConcurrentHashMap.newKeySet<String>()
+
+        fun key(fingerprint: String, provider: GpuExecutionProvider): String = "$fingerprint|${provider.name}"
+
+        fun isBlocked(fingerprint: String, provider: GpuExecutionProvider): Boolean = key(fingerprint, provider) in blocked
+
+        fun block(fingerprint: String, provider: GpuExecutionProvider) {
+            blocked.add(key(fingerprint, provider))
+        }
+
+        fun clear() {
+            blocked.clear()
+        }
+    }
+
+    /**
+     * One-second warmup gate. Accept the GPU provider only when numerical error stays under
+     * 1e-2 versus the CPU reference and the probe is strictly faster than CPU. Anything else
+     * is blacklisted for [fingerprint] and the caller stays on CPU.
+     */
+    internal fun verifyGpuProbe(
+        sample: GpuProbeSample,
+        fingerprint: String,
+        blacklist: GpuEpBlacklist = GpuEpBlacklist,
+    ): String {
+        if (blacklist.isBlocked(fingerprint, sample.provider)) return "CPU"
+        val withinWarmup = sample.elapsedMs in 0..1_000L
+        val accurate = sample.rmsError.isFinite() && sample.rmsError < 1e-2
+        val faster = sample.elapsedMs < sample.cpuElapsedMs
+        if (withinWarmup && accurate && faster) return sample.provider.name
+        blacklist.block(fingerprint, sample.provider)
+        return "CPU"
+    }
+
+    internal fun describePlan(plan: ExecutionPlan): String =
+        "provider=${plan.executionProvider} requestedThreads=${plan.requestedThreads} effectiveThreads=${plan.effectiveThreads} ${plan.description}"
 
     private val VERIFIED_CPU_MODELS = listOf("nirovi_int8.ort", "syvenu.ort")
 
@@ -128,7 +217,9 @@ object NpuSession {
             openCpu(modelPath, plan.threads) to plan.description
         }
         sessionEp[session] = description
-        lastByModel[fileName] = description
+        lastByModel[fileName] = describePlan(plan).let { honest ->
+            if (plan.requestedThreads == plan.effectiveThreads) description else "$description; $honest"
+        }
         // Best-effort success diagnostic only. The session above is already created and is
         // about to be handed to the caller as its owned session, so a throwing AnalysisLog
         // sink must not turn a successful open into a failure: direct callers such as

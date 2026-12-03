@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.SystemClock
 import com.music.bitchord.R
 import com.music.bitchord.data.TrackLog
+import com.music.bitchord.playback.djmix.DjmixHeavyJobLock
 import com.music.bitchord.playback.smart.AutomixAnalysisSource
 import com.music.bitchord.playback.smart.LocalAudioSource
 import androidx.media3.common.C
@@ -1890,8 +1891,76 @@ object AudioCache {
         )
     }
 
+    /** Song B's opening and Song A's ending warmed on Lane 1 as soon as the pair is known. */
+    const val EARLY_INCOMING_HEAD_SEC = 45.0
+    const val EARLY_OUTGOING_TAIL_SEC = 60.0
+
+    data class EarlyWarmWindow(
+        val incomingHeadSec: Double,
+        val outgoingTailSec: Double,
+        val outgoingTailStartSec: Double,
+    )
+
+    fun earlyWarmWindow(outgoingDurationSec: Double): EarlyWarmWindow {
+        val duration = outgoingDurationSec.takeIf { it.isFinite() && it > 0.0 } ?: 0.0
+        val tail = EARLY_OUTGOING_TAIL_SEC
+        return EarlyWarmWindow(
+            incomingHeadSec = EARLY_INCOMING_HEAD_SEC,
+            outgoingTailSec = tail,
+            outgoingTailStartSec = (duration - tail).coerceAtLeast(0.0),
+        )
+    }
+
+    /**
+     * Low-priority Lane 1 I/O warm: Song B's first 45 seconds and Song A's final 60 seconds.
+     * Returns immediately. The render lane is never the caller of the blocking fetch.
+     */
+    fun scheduleEarlyTransitionWarm(outgoing: Uri?, incoming: Uri?, outgoingDurationSec: Double) {
+        val window = earlyWarmWindow(outgoingDurationSec)
+        DjmixHeavyJobLock.submitFastIo {
+            incoming?.let { uri ->
+                runCatching { requestAnalysisHead(uri) }
+            }
+            outgoing?.let { uri ->
+                runCatching {
+                    val videoId = uri.getQueryParameter("v") ?: return@runCatching
+                    val total = contentLengthOf(uri).takeIf { it > 0L } ?: return@runCatching
+                    val duration = outgoingDurationSec.takeIf { it > 1.0 } ?: return@runCatching
+                    val startSec = window.outgoingTailStartSec
+                    val position = (total * (startSec / duration)).toLong().coerceIn(0L, total)
+                    val length = (total - position).coerceAtLeast(1L)
+                    kotlinx.coroutines.runBlocking { warmRange(Uri.parse("bitchord://watch?v=$videoId"), position, length) }
+                }
+            }
+        }
+    }
+
     /** Waits off the main thread for the cached bytes a loop decode will need. */
     fun ensureTrackCachedForLoop(
+        uri: Uri,
+        needEndSec: Double,
+        durationSec: Double,
+        timeoutMs: Long = 12_000L,
+        abort: () -> Boolean = { false },
+    ): Boolean {
+        if (DjmixHeavyJobLock.callingFromRenderLane()) {
+            val ready = !loopCacheNeedsBlockingWait(uri)
+            if (!ready) {
+                DjmixHeavyJobLock.submitFastIo {
+                    runCatching { ensureTrackCachedForLoopBlocking(uri, needEndSec, durationSec, timeoutMs, abort) }
+                }
+            }
+            return ready
+        }
+        return ensureTrackCachedForLoopBlocking(uri, needEndSec, durationSec, timeoutMs, abort)
+    }
+
+    private fun loopCacheNeedsBlockingWait(uri: Uri): Boolean {
+        if (!::cache.isInitialized || LocalAudioSource.isLocal(uri)) return false
+        return true
+    }
+
+    private fun ensureTrackCachedForLoopBlocking(
         uri: Uri,
         needEndSec: Double,
         durationSec: Double,

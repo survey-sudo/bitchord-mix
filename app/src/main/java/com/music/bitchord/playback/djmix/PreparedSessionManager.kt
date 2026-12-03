@@ -2,6 +2,7 @@ package com.music.bitchord.playback.djmix
 
 import android.util.Log
 import com.music.bitchord.djmix.core.machine.MixEvent
+import com.music.bitchord.djmix.core.machine.RendererTier
 import com.music.bitchord.playback.loopmix.LoopMixRenderer
 import com.music.bitchord.playback.loopmix.LoopMixSession
 import com.music.bitchord.playback.smart.LoopMix
@@ -96,12 +97,13 @@ internal class PreparedSessionManager(private val host: PreparedSessionHost) {
         val captureEnabled = capturePlayerEpoch != null
         var refusal: String? = null
         val lockWaitStartedMs = host.nowMs()
-        // vc104 PR-4: LoopMixSession.build() constructs the renderer and calls nativePrepare();
-        // that is the third heavy job and must never overlap analysis or SCNet separation.
-        val session = DjmixHeavyJobLock.withHeavyJobLock {
+        // Lane 0 holds the reserved render permit only. A Lane 2 SCNet job on the shared
+        // budget must not delay Tier-0 assembly. The decoded LoopRegion buffers on [frozen]
+        // are passed through by reference, so a later Tier-1 build does not copy PCM.
+        val session = DjmixHeavyJobLock.withRenderLane {
             val lockWaitMs = (host.nowMs() - lockWaitStartedMs).coerceAtLeast(0L)
             if (lockWaitMs > 500L) {
-                Log.w("BitChordMix", "renderer heavy-job lock waited ${lockWaitMs}ms gen=${frozen.generation} plan=$planId")
+                Log.w("BitChordMix", "renderer lane waited ${lockWaitMs}ms gen=${frozen.generation} plan=$planId")
             }
             if (frozen.straightRateMode != null) {
                 LoopMixSession.buildStraight(
@@ -167,15 +169,20 @@ internal class PreparedSessionManager(private val host: PreparedSessionHost) {
     }
 
     /** Executes `MixEffect.PrepareRenderer` off-thread on `djmix-prep`. */
-    fun prepareRendererOffThread(planId: String, targetGeneration: Long, useNoStemVariant: Boolean) {
+    fun prepareRendererOffThread(
+        planId: String,
+        targetGeneration: Long,
+        useNoStemVariant: Boolean,
+        tier: RendererTier? = null,
+    ) {
         if (host.isReleased()) return
         val submitted = runCatching {
-            host.executor.execute {
+            DjmixHeavyJobLock.submitRender {
                 // The build body runs asynchronously: an exception here escapes `execute`'s
                 // submission try/catch entirely and would otherwise silently strand the machine in
                 // PREPARING. Contain it at the actual runnable boundary and report it truthfully.
                 try {
-                    prepareRendererBody(planId, targetGeneration, useNoStemVariant)
+                    prepareRendererBody(planId, targetGeneration, useNoStemVariant, tier)
                 } catch (cancelled: CancellationException) {
                     // Obsolete/cancelled work: never report it as a current renderer failure.
                     throw cancelled
@@ -195,7 +202,12 @@ internal class PreparedSessionManager(private val host: PreparedSessionHost) {
         )
     }
 
-    private fun prepareRendererBody(planId: String, targetGeneration: Long, useNoStemVariant: Boolean) {
+    private fun prepareRendererBody(
+        planId: String,
+        targetGeneration: Long,
+        useNoStemVariant: Boolean,
+        requestedTier: RendererTier? = null,
+    ) {
         if (!host.awaitPrepThermalBudget(targetGeneration)) {
             refuseLive(targetGeneration, "thermal_budget_refused")
             return
@@ -286,12 +298,28 @@ internal class PreparedSessionManager(private val host: PreparedSessionHost) {
         }
         usedNoStem = usedNoStem || session.canonicalNoStemVariant
         val buildMs = (host.nowMs() - buildStarted).coerceAtLeast(0L)
+        val tier = requestedTier ?: when {
+            usedNoStem && pair.transitionPlanV1?.requiredStems?.isNotEmpty() == true &&
+                pair.outStems == null && pair.inStems == null -> RendererTier.SAFE_TIER0
+            !usedNoStem && pair.rendererTier == RendererTier.SAFE_TIER0 -> RendererTier.HERO_TIER1
+            else -> null
+        }
         host.publishIfCurrent(targetGeneration) { s ->
+            val previousSafe = s.safeSession ?: s.preparedSession?.takeIf {
+                tier == RendererTier.HERO_TIER1 && s.rendererTier == RendererTier.SAFE_TIER0
+            }
+            if (tier == RendererTier.HERO_TIER1 && s.preparedSession != null && s.preparedSession !== session &&
+                s.rendererTier == RendererTier.SAFE_TIER0
+            ) {
+                closeSessionAsync(s.preparedSession)
+            }
             s.copy(
                 state = if (s.state.ordinal < PrepState.PREPARED.ordinal) PrepState.PREPARED else s.state,
-                useNoStemVariant = usedNoStem,
+                useNoStemVariant = if (tier == RendererTier.HERO_TIER1) false else usedNoStem,
                 preparedSession = session,
-                preparedSessionNoStem = usedNoStem,
+                preparedSessionNoStem = if (tier == RendererTier.HERO_TIER1) false else usedNoStem,
+                safeSession = if (tier == RendererTier.SAFE_TIER0) session else previousSafe,
+                rendererTier = tier ?: s.rendererTier,
                 canonicalScript = if (usedNoStem) s.canonicalScript else session.canonicalScript ?: s.canonicalScript,
                 canonicalNoStemScript = if (session.canonicalNoStemVariant) session.canonicalScript ?: s.canonicalNoStemScript else s.canonicalNoStemScript,
                 renderGeometry = session.canonicalGeometry ?: s.renderGeometry,
@@ -303,7 +331,7 @@ internal class PreparedSessionManager(private val host: PreparedSessionHost) {
                 ),
             )
         }
-        host.mixExecutor()?.dispatch(MixEvent.RendererPrepared(planId, targetGeneration, usedNoStem))
+        host.mixExecutor()?.dispatch(MixEvent.RendererPrepared(planId, targetGeneration, usedNoStem, tier))
     }
 
     /** Live-generation failures wake [com.music.bitchord.djmix.core.machine.MixMachine] immediately. Stale or released work stays silent. */
