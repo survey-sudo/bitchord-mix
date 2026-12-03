@@ -1,5 +1,9 @@
 # AE3 Recipes
 
+> Documentation status: AE3-era recipe reference. The catalog count, enabled
+> effects, and examples below can differ from current assets and guards. Start at
+> [the knowledge entrypoint](knowledge/START_HERE.md); inspect the actual executed variant.
+
 Recipes are data: each recipe is a JSON document with `schema = 2`, bundled in the APK from
 `djmix-core/src/commonMain/resources/recipes/*.json`, loaded by `RecipeRegistry` and interpreted by
 `RecipeInterpreter` into a `TransitionScriptV1` for a given pair context (Part B5, ADR 0007).

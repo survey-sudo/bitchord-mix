@@ -1,5 +1,9 @@
 # AE3 Architecture
 
+> Documentation status: AE3-era reference with known stale version, module, and
+> implementation details. Start at [the knowledge entrypoint](knowledge/START_HERE.md)
+> and verify relevant source. This document is not current capability or release proof.
+
 BitChord Automix Engine 3 (AE 3.0.0), release `1.10-djmix53` / versionCode 95.
 This document is the B12 architecture reference: modules, data flow, thread model, dependency rules
 (Part B1.1), the one architecture diagram, and the ADR index.

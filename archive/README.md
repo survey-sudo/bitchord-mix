@@ -1,5 +1,10 @@
 # Archive material
 
+Historical reference only. Start with
+[the current knowledge entrypoint](../docs/knowledge/START_HERE.md).
+Old approvals, active task labels, paths, and release claims apply to their
+original run; they do not resume current work or override the owner.
+
 This folder holds the supporting material from the original `~/Bitchord` unified archive, kept here so one repo is enough to work from. It is separate from the Gradle source tree at the repo root to avoid name collisions with the source's own `docs/` and `tools/`.
 
 | Folder | Contents |

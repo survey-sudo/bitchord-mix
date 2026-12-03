@@ -1,5 +1,9 @@
 # AE3 MixMachine
 
+> Documentation status: AE3-era state-machine reference. Event/state counts and
+> lifecycle descriptions may lag current source. Use
+> [the knowledge entrypoint](knowledge/START_HERE.md) before treating this as current behaviour.
+
 `MixMachine` is the transition state machine as a **pure reducer** in `djmix-core`
 (`djmix-core/src/commonMain/kotlin/com/music/bitchord/djmix/core/machine/MixMachine.kt`),
 per Part B2 and ADR 0005:

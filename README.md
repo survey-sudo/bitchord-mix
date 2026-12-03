@@ -30,6 +30,11 @@
 **Canonical source:** `survey-sudo/bitchord-mix`, development branch `ae3`.
 See [REPOSITORY.md](REPOSITORY.md) for local/cloud paths and the repository consolidation.
 
+**For agents and maintainers:** start with the
+[knowledge entrypoint](docs/knowledge/START_HERE.md) and
+[scoped current-state record](docs/knowledge/CURRENT_STATE.md). Historical handoffs,
+version-specific work orders, and feature claims are not current release proof.
+
 > [!IMPORTANT]
 > BitChord is not affiliated with, endorsed by, or connected to YouTube or Google in any way. Use it at your own discretion.
 

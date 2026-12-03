@@ -1,5 +1,9 @@
 # AE3 Release Engineering
 
+> Documentation status: historical release reference. Its vc94/vc95 versioning
+> examples and old checklist do not authorize a new release. Check current
+> `build.gradle.kts` and [the knowledge entrypoint](knowledge/START_HERE.md).
+
 Release pipeline, versioning, signing, and rollback. Spec: Part B11, checklist C3, ADR 0004.
 
 ## Versioning

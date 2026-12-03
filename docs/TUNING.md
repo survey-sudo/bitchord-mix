@@ -1,5 +1,9 @@
 # AE3 Tuning — symptom → knob
 
+> Documentation status: historical tuning reference. A symptom-to-knob entry is
+> not an approved fix for a new report. Establish the failure class and check
+> protected behaviours using [the current entrypoint](knowledge/START_HERE.md).
+
 Find the symptom, turn the named knob. After any tuning change, re-run the `djmix-core` tests and the
 audition (`tools/audition/audition_render.py`) — tuning is verified by [QUALITY.md](QUALITY.md) gates,
 not by eye. Engine version this table targets: **`AE 3.0.0`** (`djmix-core` `EngineVersion.kt`).

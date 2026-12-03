@@ -1,5 +1,8 @@
 # ADR 0004: Version scheme — upstream base + djmix + engine
 
+> Historical version decision: the observed checkout uses the later mix+N scheme.
+> Consult [ADR scope](README.md) and [current state](../knowledge/CURRENT_STATE.md).
+
 ## Context
 The fork tracks upstream BitChord 1.10 while automix iterates faster than
 upstream. Releases must stay installable (`adb install -r`, versionCode
@@ -17,4 +20,3 @@ and refuses on a dirty tree.
 Rollback cannot go to a lower versionCode, so Safe mode plus flags plus a
 fix-forward build is the rollback path (B11.4). Old APKs are kept for
 reference.
-
