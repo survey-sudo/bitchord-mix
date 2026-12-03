@@ -17,8 +17,11 @@ import com.music.bitchord.djmix.core.contracts.MixUiPhase
 import com.music.bitchord.djmix.core.contracts.MixUiState
 import com.music.bitchord.djmix.core.contracts.StemKind
 import com.music.bitchord.djmix.core.contracts.TransitionScriptV1
+import com.music.bitchord.djmix.core.contracts.Vc105RackConfig
 import com.music.bitchord.djmix.core.machine.MixMachineConfig
 import com.music.bitchord.djmix.core.machine.MixState
+import com.music.bitchord.djmix.core.machine.PairKey
+import com.music.bitchord.playback.loopmix.LoopMixSession
 import com.music.bitchord.playback.smart.MixInspectorFeed
 import com.music.bitchord.playback.smart.MixInspectorPhase
 import com.music.bitchord.playback.smart.MixInspectorState
@@ -30,6 +33,7 @@ import com.music.bitchord.playback.AutoMixVisualFeed
 import com.music.bitchord.playback.AutoMixVisualTrack
 import com.music.bitchord.playback.queueEntryId
 import com.music.bitchord.playback.queueTier
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.exp
 import kotlin.math.ln
@@ -41,6 +45,7 @@ internal interface VisualFeedPublisherHost : CoordinatorCallbacks {
     var handedOff: Boolean
     var incoming: ExoPlayer?
     val mixExecutor: MixExecutor
+    val loopSession: LoopMixSession?
     var outgoing: ExoPlayer?
     val pairPreparer: com.music.bitchord.playback.djmix.PairPreparer?
     var visualCurrentIndex: Int
@@ -131,22 +136,41 @@ internal class VisualFeedPublisher(private val host: VisualFeedPublisherHost) {
     fun syncInspectorWithUiState(ui: MixUiState) {
         with(host) {
             val mState = mixExecutor.currentState()
-            val pair = mState.pair
-            if (ui.phase == MixUiPhase.IDLE || pair == null) {
+            val liveSession = loopSession?.takeIf { it.outPort?.tookOver == true }
+            val pair = liveSession?.let { PairKey(it.outId, it.inId) } ?: mState.pair
+            val phase = if (liveSession != null && ui.phase != MixUiPhase.HANDING_OVER) MixUiPhase.RUNNING else ui.phase
+            if (phase == MixUiPhase.IDLE || pair == null) {
                 if (mState is MixState.Idle && (pairPreparer == null || MixInspectorFeed.state.value != null)) {
                     MixInspectorFeed.publish(null)
                 }
                 return
             }
             // Keep "Mixing" lit cleanly through the post-artwork-switch tail (visualSwitchAt -> elementAt).
-            if (ui.phase == MixUiPhase.RUNNING || ui.phase == MixUiPhase.HANDING_OVER) {
+            if (phase == MixUiPhase.RUNNING || phase == MixUiPhase.HANDING_OVER) {
                 if (!AppSettings.smartMixInProgress.value) {
                     AppSettings.smartMixInProgress.value = true
                 }
             }
+            val choreoDjLevel = com.music.bitchord.playback.smart.choreo.DjLevel.entries.firstOrNull {
+                it.name == mState.djLevel.name
+            }
+            val pairSnap = pairPreparer?.snapshotFor(pair.outTrackId, pair.inTrackId, choreoDjLevel)
+            val usingNoStem = when (mState) {
+                is MixState.Preparing -> mState.usingNoStemVariant
+                is MixState.Moved -> mState.usingNoStemVariant
+                is MixState.Ready -> mState.usingNoStemVariant
+                is MixState.Armed -> mState.usingNoStemVariant
+                is MixState.Running -> mState.usingNoStemVariant
+                else -> false
+            } || pairSnap?.preparedSessionNoStem == true || pairSnap?.useNoStemVariant == true
+            val canonicalScript = liveSession?.canonicalScript ?: pairSnap?.let {
+                if (usingNoStem) it.canonicalNoStemScript else it.canonicalScript
+            } ?: pairSnap?.canonicalScript
+            val legacyScript = pairSnap?.script?.takeIf { canonicalScript == null }
             val cur = MixInspectorFeed.state.value
+            val fxLabels = resolveFxLabels(canonicalScript, legacyScript, liveSession?.choreoFxNames ?: cur?.effects.orEmpty())
             val updatedInspector = if (cur != null && cur.current.mediaId == pair.outTrackId && cur.next.mediaId == pair.inTrackId) {
-                val mappedPhase = when (ui.phase) {
+                val mappedPhase = when (phase) {
                     MixUiPhase.IDLE -> MixInspectorPhase.IDLE
                     MixUiPhase.PREPARING -> if (cur.phase.ordinal < MixInspectorPhase.PREPARED.ordinal) cur.phase else MixInspectorPhase.PREPARED
                     MixUiPhase.MOVED -> MixInspectorPhase.PLANNED
@@ -157,9 +181,20 @@ internal class VisualFeedPublisher(private val host: VisualFeedPublisherHost) {
                     MixUiPhase.LAST_RESORT -> MixInspectorPhase.BUILDING
                     MixUiPhase.SUSPENDED, MixUiPhase.FAILED -> MixInspectorPhase.CANCELLED
                 }
+                val plan = mState.plan
+                val recipeId = liveSession?.choreoRecipeId?.takeIf { it.isNotBlank() } ?: plan?.recipeId ?: cur.recipeId
+                val resolvedEffects = fxLabels.ifEmpty { cur.effects }
                 cur.copy(
                     phase = mappedPhase,
-                    recipeName = ui.recipeName ?: cur.recipeName,
+                    recipeId = recipeId,
+                    recipeName = vc105MoveProfile(
+                        recipeId,
+                        liveSession?.choreoRecipeName?.takeIf { it.isNotBlank() } ?: plan?.recipeName ?: ui.recipeName ?: cur.recipeName,
+                        overlapBars = liveSession?.plan?.totalBars ?: 0,
+                        fxNames = resolvedEffects,
+                    ),
+                    effects = resolvedEffects,
+                    fxCount = if (resolvedEffects.isNotEmpty()) resolvedEffects.size else cur.fxCount,
                     reason = ui.inspectorReason.takeIf { it.isNotBlank() } ?: cur.reason,
                     stemsReady = if (ui.readiness.stemsRequired == 0) true else (ui.readiness.stemsReady >= ui.readiness.stemsRequired),
                     remixAvailable = ui.canRemix && cur.phase < MixInspectorPhase.ARMED,
@@ -172,20 +207,35 @@ internal class VisualFeedPublisher(private val host: VisualFeedPublisherHost) {
             } else {
                 cur
             }
-            enrichTransitionViews(ui, mState, updatedInspector)
+            enrichTransitionViews(
+                ui = ui,
+                mState = mState,
+                liveSession = liveSession,
+                pairSnap = pairSnap,
+                usingNoStem = usingNoStem,
+                canonicalScript = canonicalScript,
+                legacyScript = legacyScript,
+                fxLabels = fxLabels,
+                inspector = updatedInspector,
+            )
         }
     }
 
     private fun VisualFeedPublisherHost.enrichTransitionViews(
         ui: MixUiState,
         mState: MixState,
+        liveSession: LoopMixSession?,
+        pairSnap: PreparedPair?,
+        usingNoStem: Boolean,
+        canonicalScript: TransitionScriptV1?,
+        legacyScript: ChoreoScript?,
+        fxLabels: List<String>,
         inspector: MixInspectorState?,
     ) {
         val liveView = AppSettings.smartMixView.value
         val previewView = AppSettings.smartMixPreview.value
         if (liveView == null && previewView == null) return
 
-        val pair = mState.pair ?: return
         val mPlan = mState.plan
         val posMs = lastPositionMsOf(mState)
         val countdownSec = when (ui.phase) {
@@ -199,39 +249,31 @@ internal class VisualFeedPublisher(private val host: VisualFeedPublisherHost) {
             else -> null
         }
 
-        val choreoDjLevel = com.music.bitchord.playback.smart.choreo.DjLevel.entries.firstOrNull {
-            it.name == mState.djLevel.name
-        }
-        val pairSnap = pairPreparer?.snapshotFor(pair.outTrackId, pair.inTrackId, choreoDjLevel)
-        val usingNoStem = when (mState) {
-            is MixState.Preparing -> mState.usingNoStemVariant
-            is MixState.Moved -> mState.usingNoStemVariant
-            is MixState.Ready -> mState.usingNoStemVariant
-            is MixState.Armed -> mState.usingNoStemVariant
-            is MixState.Running -> mState.usingNoStemVariant
-            else -> false
-        } || pairSnap?.preparedSessionNoStem == true || pairSnap?.useNoStemVariant == true
-
-        val canonicalScript = pairSnap?.let {
-            if (usingNoStem) it.canonicalNoStemScript else it.canonicalScript
-        } ?: pairSnap?.canonicalScript
-        val legacyScript = pairSnap?.script?.takeIf { canonicalScript == null }
-
-        val fxLabels = resolveFxLabels(canonicalScript, legacyScript, inspector?.effects.orEmpty())
         val activeFxLabel = fxLabels.takeIf { it.isNotEmpty() }?.joinToString(" · ")
         val planBars = mPlan?.let { (it.overlapDurationMs / it.barDurationMs.coerceAtLeast(1L)).toInt() } ?: 0
-        val rackProfile = vc105MoveProfile(
-            recipeId = mPlan?.recipeId,
-            recipeName = ui.recipeName ?: inspector?.recipeName,
-            overlapBars = planBars,
+        val rack = canonicalScript?.vc105Rack?.takeIf {
+            it.profile.isNotBlank() && !it.profile.equals("off", ignoreCase = true)
+        }
+        val moveProfile = vc105MoveProfile(
+            recipeId = liveSession?.choreoRecipeId?.takeIf { it.isNotBlank() } ?: mPlan?.recipeId ?: inspector?.recipeId,
+            recipeName = liveSession?.choreoRecipeName?.takeIf { it.isNotBlank() } ?: mPlan?.recipeName ?: ui.recipeName ?: inspector?.recipeName,
+            overlapBars = liveSession?.plan?.totalBars ?: planBars,
             fxNames = fxLabels,
         )
-        val pitchMorphSemi = (
-            mPlan?.recipeParams?.get("pitchMorphSemi")
-                ?: mPlan?.recipeParams?.get("pitchShiftSemi")
-                ?: mPlan?.recipeParams?.get("outgoingSemitones")
-                ?: 0.0
-            ).toFloat()
+        // A rack profile groups several recipes (for example F3 and C1 both use
+        // grooveTrade). Keep the recipe-specific move name on user-facing views.
+        val rackProfile = moveProfile ?: rack?.let(::formatVc105RackProfile)
+        val pitchMorphSemi = if (rack != null) {
+            if (abs(rack.inPitchSemi) >= abs(rack.outPitchSemi)) {
+                rack.inPitchSemi.toFloat()
+            } else {
+                rack.outPitchSemi.toFloat()
+            }
+        } else {
+            val outSemi = mPlan?.outgoingPitchSemitones ?: 0
+            val inSemi = mPlan?.incomingPitchSemitones ?: 0
+            (if (abs(inSemi) >= abs(outSemi)) inSemi else outSemi).toFloat()
+        }
 
         val stemsReadyInSnapshot = pairSnap != null && !usingNoStem && (
             pairSnap.outStems != null ||
@@ -332,12 +374,23 @@ internal class VisualFeedPublisher(private val host: VisualFeedPublisherHost) {
         else -> 0L
     }
 
+    private fun formatVc105RackProfile(rack: Vc105RackConfig): String = when (rack.profile) {
+        "loopCarry" -> "Loop Carry"
+        "buildup" -> "Buildup"
+        "vocalRide" -> "Vocal Ride"
+        "freezeExit" -> "Freeze Exit"
+        "grooveTrade" -> "Groove Trade"
+        "velvetBlend" -> "Velvet Blend"
+        else -> rack.profile
+    }
+
     private fun resolveFxLabels(
         script: TransitionScriptV1?,
         legacyScript: ChoreoScript?,
         inspectorEffects: List<String>,
     ): List<String> {
         if (script != null) {
+            val rackLabels = ChoreoScriptBuilder.rackFxNames(script.vc105Rack)
             val fx = script.fxParams
             val hasDjmFilter = fx.sweep?.enabled == true || fx.incomingSweep?.enabled == true ||
                 script.envelopes.any {
@@ -347,10 +400,12 @@ internal class VisualFeedPublisher(private val host: VisualFeedPublisherHost) {
                 }
             val hasVocalEcho = fx.echo?.enabled == true &&
                 script.stems.any { it.stem == StemKind.VOCALS }
-            val labels = listOfNotNull(
-                "DJM Filter".takeIf { hasDjmFilter },
-                "FDN Hall".takeIf { fx.reverb?.enabled == true },
-                (if (hasVocalEcho) "Vocal Echo" else "Echo").takeIf { fx.echo?.enabled == true },
+            val paramLabels = listOfNotNull(
+                "DJM Filter".takeIf { hasDjmFilter && rackLabels.isEmpty() },
+                "FDN Hall".takeIf { fx.reverb?.enabled == true && "FDN Hall" !in rackLabels },
+                (if (hasVocalEcho) "Vocal Echo" else "Echo").takeIf {
+                    fx.echo?.enabled == true && "Dub Echo" !in rackLabels
+                },
                 "Flanger".takeIf { fx.flanger?.enabled == true },
                 "Phaser".takeIf { fx.phaser?.enabled == true },
                 "Loop Roll".takeIf { fx.roll?.enabled == true },
@@ -360,6 +415,7 @@ internal class VisualFeedPublisher(private val host: VisualFeedPublisherHost) {
                 "Beat Gate".takeIf { fx.gate?.enabled == true },
                 "Sidechain Pump".takeIf { fx.pump?.enabled == true },
             )
+            val labels = (rackLabels + paramLabels).distinct()
             if (labels.isNotEmpty()) return labels
         }
         if (legacyScript != null) {

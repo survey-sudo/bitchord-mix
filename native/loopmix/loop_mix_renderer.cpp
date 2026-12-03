@@ -1309,89 +1309,91 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
     const int count = std::min(kControlFrames, frames - at);
     const double t0 = (frame + at) / sr;
     const double t1 = (frame + at + count) / sr;
-    if (!deck.lowDb.empty()) {
-      const float db = deck.lowDb.at((t0 + t1) / 2);
-      if (std::abs(db - deck.shelfDb) > 0.01f) {
-        deck.shelfDb = db;
-        if (std::abs(db) < 0.01f) {
-          deck.shelf.bypass();
-        } else {
-          deck.shelf.lowShelf(sr, 200, db);
+    if (!rack_) {
+      if (!deck.lowDb.empty()) {
+        const float db = deck.lowDb.at((t0 + t1) / 2);
+        if (std::abs(db - deck.shelfDb) > 0.01f) {
+          deck.shelfDb = db;
+          if (std::abs(db) < 0.01f) {
+            deck.shelf.bypass();
+          } else {
+            deck.shelf.lowShelf(sr, 200, db);
+          }
         }
       }
-    }
-    if (!deck.v2.filterV2 && !deck.highPassHz.empty()) {
-      const float hz = deck.highPassHz.at((t0 + t1) / 2);
-      if (std::abs(hz - deck.highPassFreq) > 0.5f) {
-        deck.highPassFreq = hz;
-        if (hz <= 20.5f) {
-          deck.tptHighPass.bypass();
-        } else {
-          deck.tptHighPass.set(sr, hz, deck.svfQ);
+      if (!deck.v2.filterV2 && !deck.highPassHz.empty()) {
+        const float hz = deck.highPassHz.at((t0 + t1) / 2);
+        if (std::abs(hz - deck.highPassFreq) > 0.5f) {
+          deck.highPassFreq = hz;
+          if (hz <= 20.5f) {
+            deck.tptHighPass.bypass();
+          } else {
+            deck.tptHighPass.set(sr, hz, deck.svfQ);
+          }
         }
       }
-    }
-    if (!deck.v2.filterV2 && !deck.lowPassHz.empty()) {
-      const float hz = deck.lowPassHz.at((t0 + t1) / 2);
-      if (std::abs(hz - deck.lowPassFreq) > 1.f) {
-        deck.lowPassFreq = hz;
-        const float lpBypass = std::min(19800.f, float(sr) * 0.44f);
-        if (hz >= lpBypass) deck.lowPass.bypass();
-        else deck.lowPass.set(sr, hz, 0.707);
-      }
-    }
-    // AUTOMIX-V2(C) + Part A §5.3: resonant sweep, DJM single knob, roll HPF (Q clamped <= 1.92).
-    if (deck.v2.filterV2) {
-      const double tm = (t0 + t1) / 2;
-      float res = deck.v2.filterRes.empty() ? 1.f : deck.v2.filterRes.at(tm);
-      if (!(res > 0.25f)) res = 0.25f;
-      if (res > 8.f) res = 8.f;
-      float hpHz = deck.highPassHz.empty() ? 0.f : deck.highPassHz.at(tm);
-      float lpHz = deck.lowPassHz.empty() ? 20000.f : deck.lowPassHz.at(tm);
-      float qBoost = 1.f;
-      if (!deck.v2.filterKnob.empty()) {
-        float knobHp = 0.f, knobLp = 20000.f;
-        v2::djmKnob(deck.v2.filterKnob.at(tm), knobHp, knobLp, qBoost);
-        hpHz = std::max(hpHz, knobHp);
-        lpHz = std::min(lpHz, knobLp);
-      }
-      float sweepHpQ = 0.f, sweepLpQ = 0.f;
-      if (deck.v2.sweep.enabled && tm >= deck.v2.sweep.startSec) {
-        const SweepConfig& sw = deck.v2.sweep;
-        const double span = sw.endSec - sw.startSec;
-        const double u = span > 1e-6 ? std::clamp((tm - sw.startSec) / span, 0.0, 1.0) : 1.0;
-        const double hz = sw.exponential && sw.startHz > 0.f && sw.endHz > 0.f
-            ? double(sw.startHz) * std::pow(double(sw.endHz) / double(sw.startHz), u)
-            : double(sw.startHz) + (double(sw.endHz) - double(sw.startHz)) * u;
-        const float qVal = std::clamp(sw.qStart + (sw.qEnd - sw.qStart) * float(u), 0.5f, v2::kMaxResonanceQ);
-        if (sw.isHighPass) {
-          hpHz = std::max(hpHz, float(hz));
-          sweepHpQ = qVal;
-        } else {
-          lpHz = std::min(lpHz, float(hz));
-          sweepLpQ = qVal;
+      if (!deck.v2.filterV2 && !deck.lowPassHz.empty()) {
+        const float hz = deck.lowPassHz.at((t0 + t1) / 2);
+        if (std::abs(hz - deck.lowPassFreq) > 1.f) {
+          deck.lowPassFreq = hz;
+          const float lpBypass = std::min(19800.f, float(sr) * 0.44f);
+          if (hz >= lpBypass) deck.lowPass.bypass();
+          else deck.lowPass.set(sr, hz, 0.707);
         }
       }
-      if (deck.rollFxActive && deck.loopRoll && tm >= deck.rollStartMixSec && tm < deck.rollReleaseMixSec) {
-        const float uRoll = float(std::clamp((tm - deck.rollStartMixSec) /
-            std::max(1e-6, deck.rollReleaseMixSec - deck.rollStartMixSec), 0.0, 1.0));
-        const float rollHp = deck.rollHpfStartHz *
-            std::pow(deck.rollHpfEndHz / std::max(20.f, deck.rollHpfStartHz), uRoll);
-        hpHz = std::max(hpHz, rollHp);
-      }
-      const float hpQ = std::clamp(std::max(deck.svfQ * res * qBoost, sweepHpQ), 0.5f, v2::kMaxResonanceQ);
-      const float lpQ = std::clamp(std::max(0.707f * res * qBoost, sweepLpQ), 0.5f, v2::kMaxResonanceQ);
-      if (std::abs(hpHz - deck.highPassFreq) > 0.5f || std::abs(hpQ - deck.v2.hpQLast) > 0.005f) {
-        deck.highPassFreq = hpHz;
-        deck.v2.hpQLast = hpQ;
-        if (!(hpHz > 20.5f)) deck.tptHighPass.bypass();
-        else deck.tptHighPass.set(sr, hpHz, hpQ);
-      }
-      if (std::abs(lpHz - deck.lowPassFreq) > 1.f || std::abs(lpQ - deck.v2.lpQLast) > 0.005f) {
-        deck.lowPassFreq = lpHz;
-        deck.v2.lpQLast = lpQ;
-        if (!(lpHz < 18000.f)) deck.lowPass.bypass();
-        else deck.lowPass.set(sr, lpHz, lpQ);
+      // AUTOMIX-V2(C) + Part A §5.3: resonant sweep, DJM single knob, roll HPF (Q clamped <= 1.92).
+      if (deck.v2.filterV2) {
+        const double tm = (t0 + t1) / 2;
+        float res = deck.v2.filterRes.empty() ? 1.f : deck.v2.filterRes.at(tm);
+        if (!(res > 0.25f)) res = 0.25f;
+        if (res > 8.f) res = 8.f;
+        float hpHz = deck.highPassHz.empty() ? 0.f : deck.highPassHz.at(tm);
+        float lpHz = deck.lowPassHz.empty() ? 20000.f : deck.lowPassHz.at(tm);
+        float qBoost = 1.f;
+        if (!deck.v2.filterKnob.empty()) {
+          float knobHp = 0.f, knobLp = 20000.f;
+          v2::djmKnob(deck.v2.filterKnob.at(tm), knobHp, knobLp, qBoost);
+          hpHz = std::max(hpHz, knobHp);
+          lpHz = std::min(lpHz, knobLp);
+        }
+        float sweepHpQ = 0.f, sweepLpQ = 0.f;
+        if (deck.v2.sweep.enabled && tm >= deck.v2.sweep.startSec) {
+          const SweepConfig& sw = deck.v2.sweep;
+          const double span = sw.endSec - sw.startSec;
+          const double u = span > 1e-6 ? std::clamp((tm - sw.startSec) / span, 0.0, 1.0) : 1.0;
+          const double hz = sw.exponential && sw.startHz > 0.f && sw.endHz > 0.f
+              ? double(sw.startHz) * std::pow(double(sw.endHz) / double(sw.startHz), u)
+              : double(sw.startHz) + (double(sw.endHz) - double(sw.startHz)) * u;
+          const float qVal = std::clamp(sw.qStart + (sw.qEnd - sw.qStart) * float(u), 0.5f, v2::kMaxResonanceQ);
+          if (sw.isHighPass) {
+            hpHz = std::max(hpHz, float(hz));
+            sweepHpQ = qVal;
+          } else {
+            lpHz = std::min(lpHz, float(hz));
+            sweepLpQ = qVal;
+          }
+        }
+        if (deck.rollFxActive && deck.loopRoll && tm >= deck.rollStartMixSec && tm < deck.rollReleaseMixSec) {
+          const float uRoll = float(std::clamp((tm - deck.rollStartMixSec) /
+              std::max(1e-6, deck.rollReleaseMixSec - deck.rollStartMixSec), 0.0, 1.0));
+          const float rollHp = deck.rollHpfStartHz *
+              std::pow(deck.rollHpfEndHz / std::max(20.f, deck.rollHpfStartHz), uRoll);
+          hpHz = std::max(hpHz, rollHp);
+        }
+        const float hpQ = std::clamp(std::max(deck.svfQ * res * qBoost, sweepHpQ), 0.5f, v2::kMaxResonanceQ);
+        const float lpQ = std::clamp(std::max(0.707f * res * qBoost, sweepLpQ), 0.5f, v2::kMaxResonanceQ);
+        if (std::abs(hpHz - deck.highPassFreq) > 0.5f || std::abs(hpQ - deck.v2.hpQLast) > 0.005f) {
+          deck.highPassFreq = hpHz;
+          deck.v2.hpQLast = hpQ;
+          if (!(hpHz > 20.5f)) deck.tptHighPass.bypass();
+          else deck.tptHighPass.set(sr, hpHz, hpQ);
+        }
+        if (std::abs(lpHz - deck.lowPassFreq) > 1.f || std::abs(lpQ - deck.v2.lpQLast) > 0.005f) {
+          deck.lowPassFreq = lpHz;
+          deck.v2.lpQLast = lpQ;
+          if (!(lpHz < 18000.f)) deck.lowPass.bypass();
+          else deck.lowPass.set(sr, lpHz, lpQ);
+        }
       }
     }
     const float g0 = deck.gain.empty() ? 1.f : deck.gain.at(t0);
@@ -1510,23 +1512,27 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
         }
         v2s.meter.push(referenceLeft * deck.level, referenceRight * deck.level);
       }
-      float l = deck.shelf.tick(0, srcL);
-      float r = deck.shelf.tick(1, srcR);
-      l = deck.tptHighPass.tick(0, l);
-      r = deck.tptHighPass.tick(1, r);
-      l = deck.lowPass.tick(0, l);
-      r = deck.lowPass.tick(1, r);
-      if (deck.isolate && deck.isolator.ready) {
-        float loL, midL, hiL, loR, midR, hiR;
-        deck.isolator.process(0, l, loL, midL, hiL);
-        deck.isolator.process(1, r, loR, midR, hiR);
-        float midDb = 0.f, highDb = 0.f;
-        if (!deck.midDb.empty()) midDb = deck.midDb.at(tMix);
-        if (!deck.highDb.empty()) highDb = deck.highDb.at(tMix);
-        const float midLin = std::pow(10.f, midDb / 20.f);
-        const float highLin = std::pow(10.f, highDb / 20.f);
-        l = loL + midL * midLin + hiL * highLin;
-        r = loR + midR * midLin + hiR * highLin;
+      float l = srcL;
+      float r = srcR;
+      if (!rack_) {
+        l = deck.shelf.tick(0, l);
+        r = deck.shelf.tick(1, r);
+        l = deck.tptHighPass.tick(0, l);
+        r = deck.tptHighPass.tick(1, r);
+        l = deck.lowPass.tick(0, l);
+        r = deck.lowPass.tick(1, r);
+        if (deck.isolate && deck.isolator.ready) {
+          float loL, midL, hiL, loR, midR, hiR;
+          deck.isolator.process(0, l, loL, midL, hiL);
+          deck.isolator.process(1, r, loR, midR, hiR);
+          float midDb = 0.f, highDb = 0.f;
+          if (!deck.midDb.empty()) midDb = deck.midDb.at(tMix);
+          if (!deck.highDb.empty()) highDb = deck.highDb.at(tMix);
+          const float midLin = std::pow(10.f, midDb / 20.f);
+          const float highLin = std::pow(10.f, highDb / 20.f);
+          l = loL + midL * midLin + hiL * highLin;
+          r = loR + midR * midLin + hiR * highLin;
+        }
       }
       if (v2fx && v2s.riser.enabled && !v2s.riser.snareLocked) {
         v2s.riser.captureDeck(l, r, tMix);

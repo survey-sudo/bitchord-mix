@@ -9675,7 +9675,7 @@ class PlaybackService : MediaLibraryService() {
         // reconcile anyway.
         override fun seekTo(positionMs: Long) {
             if (locked()) return
-            onAutoMixInterruptingIntent()
+            onUserIntent()
             if (cast.active) {
                 cast.seekTo(positionMs)
                 return
@@ -9685,7 +9685,7 @@ class PlaybackService : MediaLibraryService() {
 
         override fun seekBack() {
             if (locked()) return
-            onAutoMixInterruptingIntent()
+            onUserIntent()
             if (cast.active) {
                 cast.seekTo(cast.positionMs - seekBackIncrement)
                 return
@@ -9695,7 +9695,7 @@ class PlaybackService : MediaLibraryService() {
 
         override fun seekForward() {
             if (locked()) return
-            onAutoMixInterruptingIntent()
+            onUserIntent()
             if (cast.active) {
                 cast.seekTo(cast.positionMs + seekForwardIncrement)
                 return
@@ -9715,7 +9715,7 @@ class PlaybackService : MediaLibraryService() {
 
         override fun seekToDefaultPosition() {
             if (locked()) return
-            onAutoMixInterruptingIntent()
+            onUserIntent()
             if (cast.active) {
                 cast.seekTo(0L)
                 return
@@ -9725,6 +9725,10 @@ class PlaybackService : MediaLibraryService() {
 
         override fun seekToDefaultPosition(mediaItemIndex: Int) {
             if (locked()) return
+            if (mediaItemIndex == wrappedPlayer.currentMediaItemIndex) {
+                seekToDefaultPosition()
+                return
+            }
             onAutoMixInterruptingIntent()
             super.seekToDefaultPosition(mediaItemIndex)
         }
@@ -9816,16 +9820,14 @@ class PlaybackService : MediaLibraryService() {
 
         override fun seekTo(mediaItemIndex: Int, positionMs: Long) {
             if (locked()) return
-            onUserIntent()
-            crossfade.onSkipRequested()
             if (mediaItemIndex !in 0 until wrappedPlayer.mediaItemCount) return
-            // The track already on the receiver: a position in it is the
-            // receiver's to seek, not the paused phone's.
-            if (cast.active && mediaItemIndex == wrappedPlayer.currentMediaItemIndex) {
-                cast.seekTo(positionMs)
+            if (mediaItemIndex == wrappedPlayer.currentMediaItemIndex) {
+                seekTo(positionMs)
                 return
             }
-            if (mediaItemIndex <= wrappedPlayer.currentMediaItemIndex) {
+            onUserIntent()
+            crossfade.onSkipRequested()
+            if (mediaItemIndex < wrappedPlayer.currentMediaItemIndex) {
                 wrappedPlayer.seekTo(mediaItemIndex, positionMs)
                 return
             }

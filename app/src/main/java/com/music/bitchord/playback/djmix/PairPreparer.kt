@@ -1346,14 +1346,23 @@ class PairPreparer(
             (current.outStems?.byteSize ?: 0L) + (current.inStems?.byteSize ?: 0L)
         fun shouldSkipStems(): Boolean =
             (thermalStatus() ?: 0) >= PowerManager.THERMAL_STATUS_MODERATE ||
-                currentHoldsStems ||
                 currentStemBytes >= MAX_CONCURRENT_SHADOW_STEM_BYTES / 2L ||
                 !memorySufficientForShadowUpgrade()
 
         val replacementHost = object : StemWindowHost by stemWindowHost {
             override val scope: CoroutineScope = shadowScope
             override fun mixExecutor(): MixExecutor? = null
-            override fun canUseStems(): Boolean = !shouldSkipStems() && stemWindowHost.canUseStems()
+            override fun canUseStems(): Boolean = (currentHoldsStems || !shouldSkipStems()) && stemWindowHost.canUseStems()
+            override fun separateStems(
+                trackId: String,
+                left: FloatArray,
+                right: FloatArray,
+                sampleRate: Int,
+                regionStartSec: Double,
+                shouldAbort: () -> Boolean,
+            ): StemSet? = if (shouldSkipStems()) null else stemWindowHost.separateStems(
+                trackId, left, right, sampleRate, regionStartSec, shouldAbort,
+            )
             override fun onArtworkPrefetch(item: MediaItem) = Unit
             override fun prepareRendererIfCurrent(gen: Long, useNoStemVariant: Boolean) = Unit
 
@@ -1401,7 +1410,7 @@ class PairPreparer(
         try {
             StemWindowPlanner(replacementHost).planDecodeAndLaunchStems(
                 gen = gen,
-                request = request.copy(preferNoStemVariant = request.preferNoStemVariant || shouldSkipStems()),
+                request = request.copy(preferNoStemVariant = request.preferNoStemVariant || (!currentHoldsStems && shouldSkipStems())),
                 initialTimings = current.timings,
                 rawOut = rawOut,
                 rawIn = rawIn,
@@ -1432,6 +1441,7 @@ class PairPreparer(
             ) return
             val usedNoStem = built.useNoStemVariant || session?.canonicalNoStemVariant == true
             if (usedNoStem && !shadowPlan.hasNoStemVariant) return
+            if (currentHoldsStems && (usedNoStem || shadowPlan.requiredStems.isEmpty())) return
             val upgraded = if (session == null) built else {
                 val prepared = built.withPreparedSession(session, usedNoStem)
                 prepared.copy(

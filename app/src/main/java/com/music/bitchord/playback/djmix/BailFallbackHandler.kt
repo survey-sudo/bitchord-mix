@@ -27,9 +27,15 @@ import com.music.bitchord.playback.smart.RetireGuard
 import com.music.bitchord.playback.smart.TrackAnalysis
 import com.music.bitchord.playback.smart.TransitionPlan
 import com.music.bitchord.playback.smart.TransitionStyle
+import com.music.bitchord.playback.smart.AUDIBLE_MAX_RATE
+import com.music.bitchord.playback.smart.AUDIBLE_MIN_RATE
 import com.music.bitchord.playback.smart.BUILDUP_RISE
+import com.music.bitchord.playback.smart.TransitionTier
+import com.music.bitchord.playback.smart.assessTransitionTier
+import com.music.bitchord.playback.smart.audibleTempoRate
 import com.music.bitchord.playback.smart.deckPlayedRate
 import com.music.bitchord.playback.smart.deckSpeed
+import com.music.bitchord.playback.smart.incomingRateBetween
 import kotlin.math.roundToLong
 import androidx.annotation.MainThread
 import androidx.annotation.OptIn
@@ -204,56 +210,19 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost) {
             val inCueMs = failedPlan?.frozenEntryMs
                 ?: (nextAnalysis.mixInTime.takeIf { it.isFinite() && it >= 0.0 }?.times(1000.0))?.roundToLong()
                 ?: 0L
-            val classicPlan = if (failedPlan == null && recoveryRequired) {
-                // vc104: only an analysed, compatible pair recovered from a failed committed
-                // native route keeps the ordinary DJ_BLEND (bass trade). An unanalysed
-                // near-deadline recovery and a pair the decline predicate rejects both take the
-                // conservative DJ_FILTER ride. Style, sweep and variant now agree.
-                TransitionPlan(
-                    shouldStart = true,
-                    markerVisible = true,
-                    blocked = false,
-                    reason = if (coarseDecline) "classic:decline-recovery:$reason" else "classic:native-recovery:$reason",
-                    transitionStart = startMs / 1000.0,
-                    transitionEnd = outEndMs / 1000.0,
-                    fadeSeconds = fadeMs / 1000.0,
-                    transitionStyle = if (!bothAnalyzed || coarseDecline) TransitionStyle.DJ_FILTER else TransitionStyle.DJ_BLEND,
-                    incomingCueTime = inCueMs / 1000.0,
-                    incomingPlaybackRate = 1.0,
-                    outgoingPlaybackRate = 1.0,
-                    bassSwap = !coarseDecline,
-                    filterSweep = if (!bothAnalyzed || coarseDecline) 1.0 else 0.0,
-                    filterVariant = if (coarseDecline) FilterTransitionVariant.DECLINE else FilterTransitionVariant.SWEEP,
-                    beatSeconds = beatSec,
-                    phaseLock = false,
-                    echoSeconds = 0.0,
-                    djEffect = com.music.bitchord.playback.smart.DjEffect.NONE,
-                    mixSummary = if (coarseDecline) "Filter decline ($reason)" else "Recovery crossfade ($reason)",
-                )
-            } else {
-                val classicStyle = if (failedPlan == null && bothAnalyzed && !coarseDecline) {
-                    TransitionStyle.DJ_BLEND
-                } else {
-                    TransitionStyle.EQUAL_POWER
-                }
-                TransitionPlan(
-                    shouldStart = true,
-                    markerVisible = true,
-                    blocked = false,
-                    reason = "classic:$reason",
-                    transitionStart = startMs / 1000.0,
-                    transitionEnd = outEndMs / 1000.0,
-                    fadeSeconds = fadeMs / 1000.0,
-                    transitionStyle = classicStyle,
-                    incomingCueTime = inCueMs / 1000.0,
-                    incomingPlaybackRate = 1.0,
-                    outgoingPlaybackRate = 1.0,
-                    bassSwap = classicStyle == TransitionStyle.DJ_BLEND,
-                    beatSeconds = beatSec,
-                    phaseLock = false,
-                    mixSummary = "Classic crossfade ($reason)",
-                )
-            }
+            val classicPlan = selectClassicRecoveryPlan(
+                currentAnalysis = currentAnalysis,
+                nextAnalysis = nextAnalysis,
+                bothAnalyzed = bothAnalyzed,
+                coarseDecline = coarseDecline,
+                recoveryRequired = recoveryRequired,
+                startMs = startMs,
+                outEndMs = outEndMs,
+                fadeMs = fadeMs,
+                inCueMs = inCueMs,
+                beatSec = beatSec,
+                reason = reason,
+            )
             lastSmartPlan = classicPlan
             lastSmartPlanStartMs = startMs
             planGeneratedAtMs = nowMs()
@@ -279,8 +248,8 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost) {
                 endMs = outEndMs,
                 smart = true,
                 cueTimeMs = inCueMs,
-                playbackRate = 1.0,
-                outgoingRate = 1.0,
+                playbackRate = classicPlan.incomingPlaybackRate,
+                outgoingRate = classicPlan.outgoingPlaybackRate,
                 beatMs = (beatSec * 1000.0).roundToLong(),
                 renderStyle = renderFor(classicPlan, true),
                 plan = classicPlan,
@@ -961,6 +930,92 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost) {
             player.setPlaybackSpeed(deckSpeed(AppSettings.playbackSpeed.value, 1.0))
             tracks.incomingTempo(1f)
             tracks.outgoingTempo(1f)
+        }
+    }
+
+    companion object {
+        /**
+         * Selects a beatmatched [TransitionStyle.DJ_BLEND] bass-swap fallback whenever analysis
+         * and beat/tempo tolerances allow it, even after a frozen native plan failure.
+         */
+        internal fun selectClassicRecoveryPlan(
+            currentAnalysis: TrackAnalysis,
+            nextAnalysis: TrackAnalysis,
+            bothAnalyzed: Boolean,
+            coarseDecline: Boolean,
+            recoveryRequired: Boolean,
+            startMs: Long,
+            outEndMs: Long,
+            fadeMs: Long,
+            inCueMs: Long,
+            beatSec: Double,
+            reason: String,
+        ): TransitionPlan {
+            val rawRate = if (bothAnalyzed) incomingRateBetween(currentAnalysis.bpm, nextAnalysis.bpm) else Double.NaN
+            val tierVerdict = if (bothAnalyzed) assessTransitionTier(currentAnalysis, nextAnalysis, advanced = true) else null
+            val beatmatchable = bothAnalyzed && !coarseDecline &&
+                tierVerdict?.tier == TransitionTier.BEATMATCHED &&
+                rawRate.isFinite() && rawRate in AUDIBLE_MIN_RATE..AUDIBLE_MAX_RATE
+            val matchedInRate = if (beatmatchable) audibleTempoRate(rawRate) else 1.0
+            return when {
+                beatmatchable -> TransitionPlan(
+                    shouldStart = true,
+                    markerVisible = true,
+                    blocked = false,
+                    reason = if (recoveryRequired) "classic:native-recovery:$reason" else "classic:$reason",
+                    transitionStart = startMs / 1000.0,
+                    transitionEnd = outEndMs / 1000.0,
+                    fadeSeconds = fadeMs / 1000.0,
+                    transitionStyle = TransitionStyle.DJ_BLEND,
+                    incomingCueTime = inCueMs / 1000.0,
+                    incomingPlaybackRate = matchedInRate,
+                    outgoingPlaybackRate = 1.0,
+                    bassSwap = true,
+                    outgoingBpm = currentAnalysis.bpm,
+                    incomingBpm = currentAnalysis.bpm,
+                    beatSeconds = beatSec,
+                    phaseLock = false,
+                    mixSummary = "Bass swap ($reason)",
+                )
+                recoveryRequired -> TransitionPlan(
+                    shouldStart = true,
+                    markerVisible = true,
+                    blocked = false,
+                    reason = if (coarseDecline) "classic:decline-recovery:$reason" else "classic:native-recovery:$reason",
+                    transitionStart = startMs / 1000.0,
+                    transitionEnd = outEndMs / 1000.0,
+                    fadeSeconds = fadeMs / 1000.0,
+                    transitionStyle = TransitionStyle.DJ_FILTER,
+                    incomingCueTime = inCueMs / 1000.0,
+                    incomingPlaybackRate = 1.0,
+                    outgoingPlaybackRate = 1.0,
+                    bassSwap = !coarseDecline,
+                    filterSweep = 1.0,
+                    filterVariant = if (coarseDecline) FilterTransitionVariant.DECLINE else FilterTransitionVariant.SWEEP,
+                    beatSeconds = beatSec,
+                    phaseLock = false,
+                    echoSeconds = 0.0,
+                    djEffect = com.music.bitchord.playback.smart.DjEffect.NONE,
+                    mixSummary = if (coarseDecline) "Filter decline ($reason)" else "Filter sweep ($reason)",
+                )
+                else -> TransitionPlan(
+                    shouldStart = true,
+                    markerVisible = true,
+                    blocked = false,
+                    reason = "classic:$reason",
+                    transitionStart = startMs / 1000.0,
+                    transitionEnd = outEndMs / 1000.0,
+                    fadeSeconds = fadeMs / 1000.0,
+                    transitionStyle = TransitionStyle.EQUAL_POWER,
+                    incomingCueTime = inCueMs / 1000.0,
+                    incomingPlaybackRate = 1.0,
+                    outgoingPlaybackRate = 1.0,
+                    bassSwap = false,
+                    beatSeconds = beatSec,
+                    phaseLock = false,
+                    mixSummary = "Classic crossfade ($reason)",
+                )
+            }
         }
     }
 }

@@ -28,6 +28,7 @@ import com.music.bitchord.djmix.core.contracts.AudioRegionRef
 import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.RenderGeometryV1
 import com.music.bitchord.djmix.core.contracts.StemRegionRef
+import com.music.bitchord.djmix.core.contracts.Vc105RackConfig
 import com.music.bitchord.djmix.core.recipes.RecipeInterpreter
 import com.music.bitchord.djmix.core.recipes.ScriptExecutionGuard
 
@@ -65,18 +66,37 @@ internal object ChoreoScriptBuilder {
         ChoreoRendererBridge.apply(renderer, script)
     }
 
-    /** Execution telemetry comes from installed canonical FX, never a legacy preview. */
-    internal fun canonicalFxNames(script: TransitionScriptV1): List<String> = with(script.fxParams) {
-        listOfNotNull(
-            "Loop".takeIf { loop?.enabled == true }, "Roll".takeIf { roll?.enabled == true },
-            "Sweep".takeIf { sweep?.enabled == true || incomingSweep?.enabled == true },
-            "Echo".takeIf { echo?.enabled == true }, "Reverb".takeIf { reverb?.enabled == true },
-            "Flanger".takeIf { flanger?.enabled == true }, "Phaser".takeIf { phaser?.enabled == true },
-            "Riser".takeIf { riser?.enabled == true }, "Impact".takeIf { impact?.enabled == true },
-            "Gate".takeIf { gate?.enabled == true }, "Pump".takeIf { pump?.enabled == true },
-            "Brake".takeIf { brake?.enabled == true }, "TapeStop".takeIf { tapeStop?.enabled == true },
-            "Spinback".takeIf { spinback?.enabled == true },
+    internal fun rackFxNames(rack: Vc105RackConfig?): List<String> {
+        val active = rack?.takeIf {
+            it.profile.isNotBlank() && !it.profile.equals("off", ignoreCase = true)
+        } ?: return emptyList()
+        return listOfNotNull(
+            "DJM Filter",
+            "4-Band Isolator".takeIf { active.isolator4Band },
+            "FDN Hall".takeIf { active.hallWet > 0.001 },
+            "Dub Echo".takeIf { active.echoWet > 0.001 && (active.gracefulRelease != null || active.profile != "velvetBlend") },
+            "Harmonic Wash".takeIf { active.washWet > 0.001 && active.profile == "buildup" },
+            "Spectral Unmask".takeIf { active.unmaskSub > 0.001 || active.unmaskVoc > 0.001 },
+            "Graceful Release".takeIf { active.gracefulRelease != null },
         )
+    }
+
+    /** Execution telemetry comes from installed canonical FX, never a legacy preview. */
+    internal fun canonicalFxNames(script: TransitionScriptV1): List<String> {
+        val rackFx = rackFxNames(script.vc105Rack)
+        val legacyFx = with(script.fxParams) {
+            listOfNotNull(
+                "Loop".takeIf { loop?.enabled == true }, "Roll".takeIf { roll?.enabled == true },
+                "Sweep".takeIf { sweep?.enabled == true || incomingSweep?.enabled == true },
+                "Echo".takeIf { echo?.enabled == true }, "Reverb".takeIf { reverb?.enabled == true },
+                "Flanger".takeIf { flanger?.enabled == true }, "Phaser".takeIf { phaser?.enabled == true },
+                "Riser".takeIf { riser?.enabled == true }, "Impact".takeIf { impact?.enabled == true },
+                "Gate".takeIf { gate?.enabled == true }, "Pump".takeIf { pump?.enabled == true },
+                "Brake".takeIf { brake?.enabled == true }, "TapeStop".takeIf { tapeStop?.enabled == true },
+                "Spinback".takeIf { spinback?.enabled == true },
+            )
+        }
+        return (rackFx + legacyFx).distinct()
     }
 
     /**

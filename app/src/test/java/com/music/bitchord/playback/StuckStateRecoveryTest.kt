@@ -7,10 +7,21 @@ import androidx.media3.common.Player
 import androidx.media3.common.Timeline
 import androidx.media3.exoplayer.ExoPlayer
 import com.music.bitchord.data.settings.AppSettings
+import com.music.bitchord.djmix.core.contracts.TransitionGeometry
+import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
+import com.music.bitchord.djmix.core.machine.MixEvent
+import com.music.bitchord.djmix.core.machine.MixMachine
+import com.music.bitchord.djmix.core.machine.MixState
+import com.music.bitchord.djmix.core.machine.PairKey
 import com.music.bitchord.playback.djmix.PairPreparer
+import com.music.bitchord.playback.djmix.PrepCoordinator
+import com.music.bitchord.playback.loopmix.LoopMixPort
+import com.music.bitchord.playback.loopmix.LoopMixRenderer
+import com.music.bitchord.playback.loopmix.LoopMixSession
 import com.music.bitchord.playback.smart.BeatSide
 import com.music.bitchord.playback.smart.CountdownStabilizer
 import com.music.bitchord.playback.smart.CurveWindow
+import com.music.bitchord.playback.smart.LoopMix
 import com.music.bitchord.playback.smart.TrackAnalysis
 import com.music.bitchord.playback.smart.choreo.DjLevel
 import kotlinx.coroutines.CoroutineScope
@@ -28,6 +39,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -213,6 +225,105 @@ class StuckStateRecoveryTest {
         override fun close() {
             controller.release()
             scope.cancel()
+        }
+    }
+
+    @Test
+    fun armedScrubListenerDisarmsAndRearmsTheSameNativeSessionWithoutBailing() = withRig { r ->
+        val plan = TransitionPlanV1(
+            planId = "retained-scrub", generation = 7L, outTrackId = "A", inTrackId = "B",
+            djLevel = com.music.bitchord.djmix.core.contracts.DjLevel.CLUB,
+            geometry = TransitionGeometry.STRAIGHT, frozenExitMs = 180_000L, frozenEntryMs = 2_000L,
+            swapDownbeatMs = 184_000L, overlapDurationMs = 8_000L, barDurationMs = 2_000L,
+            recipeId = "F3", recipeName = "Stem Shuffle",
+        )
+        val nativePlan = LoopMix.Plan(
+            out = LoopMix.Pick(180.0, 188.0, 4, 0.5, 120.0, 0.0, LoopMix.Check.MASK),
+            inn = LoopMix.Pick(2.0, 10.0, 4, 0.5, 120.0, 0.0, LoopMix.Check.MASK),
+            fold = 1.0, enterBars = 4, rampBars = 4, exitBars = 4, totalBars = 12,
+        )
+        // Readout-only renderer: verifies native-session ownership/ports, not JNI audio output.
+        val renderer = LoopMixRenderer(48_000, object : LoopMixRenderer.Readout {
+            override fun firstFrame() = 0L
+            override fun heard(index: Int) = 0.0
+            override fun exitGateViolations() = 0
+        })
+        val clock = LoopMix.Clock(nativePlan)
+        val session = LoopMixSession::class.java.getDeclaredConstructor(
+            LoopMix.Plan::class.java, LoopMix.Clock::class.java, String::class.java, String::class.java,
+            LoopMixRenderer::class.java, Int::class.javaPrimitiveType, Double::class.javaPrimitiveType,
+        ).apply { isAccessible = true }.newInstance(nativePlan, clock, "A", "B", renderer, 48_000, clock.elementTrackTime)
+        for ((name, value) in listOf("preparationGeneration" to plan.generation, "planId" to plan.planId)) {
+            session.javaClass.getDeclaredField(name).apply { isAccessible = true }.set(session, value)
+        }
+        val outPort = LoopMixPort()
+        val inPort = LoopMixPort()
+        session.attach(outPort, inPort)
+        r.set("loopSession", session)
+        r.set("outgoing", r.first.player)
+        r.set("incoming", r.second.player)
+        val phaseClass = Class.forName("com.music.bitchord.playback.CrossfadeController\$Phase")
+        r.set("phase", phaseClass.enumConstants.first { it.toString() == "LOOP_ARMING" })
+        val executor = r.controller.mixExecutor
+        executor.javaClass.getDeclaredField("state").apply { isAccessible = true }.set(executor,
+            MixState.Armed(pair = PairKey("A", "B"), generation = plan.generation, plan = plan,
+                armAtMs = plan.frozenExitMs, rendererPrepared = true, stemsRequired = 4, stemsCompleted = 4))
+        val coordinator = (r.get("prepCoordinator\$delegate") as Lazy<*>).value as PrepCoordinator
+        val epoch = r.get("scrubEpoch")
+        val item = r.first.player.currentMediaItem
+        fun positionInfo(position: Long) = Player.PositionInfo(
+            "A", 0, item, "A", 0, position, position, C.INDEX_UNSET, C.INDEX_UNSET,
+        )
+        var previousPosition = 175_000L
+        for (position in listOf(20_000L, 175_000L, 8_000L, 176_000L)) {
+            r.first.position = position
+            coordinator.listener.onPositionDiscontinuity(positionInfo(previousPosition), positionInfo(position), Player.DISCONTINUITY_REASON_SEEK)
+            val ready = executor.currentState() as MixState.Ready
+            assertSame(plan, ready.plan)
+            assertEquals(4, ready.stemsCompleted)
+            assertTrue(ready.rendererPrepared)
+            assertNull(outPort.outArm)
+            assertNull(inPort.inArm)
+            assertSame(session, r.get("loopSession"))
+            assertSame(renderer, session.renderer)
+            assertEquals(epoch, r.get("scrubEpoch"))
+            assertNull(r.get("loopSuppressedPair"))
+            executor.dispatch(MixEvent.Tick(175_000L))
+            assertTrue(executor.currentState() is MixState.Armed)
+            assertSame(renderer, outPort.outArm?.renderer)
+            assertNotNull(inPort.inArm)
+            previousPosition = position
+        }
+    }
+
+    @Test
+    fun hardWatchdogDoesNotReplacePreparationPreservedByScrubbingInsideArmWindow() {
+        for (moved in listOf(false, true)) withRig { r ->
+            val plan = TransitionPlanV1(
+                planId = "scrub-watchdog", generation = 7L, outTrackId = "A", inTrackId = "B",
+                djLevel = com.music.bitchord.djmix.core.contracts.DjLevel.CLUB,
+                geometry = TransitionGeometry.STRAIGHT, frozenExitMs = 180_000L, frozenEntryMs = 2_000L,
+                swapDownbeatMs = 184_000L, overlapDurationMs = 8_000L, barDurationMs = 2_000L,
+                recipeId = "F3", recipeName = "Stem Shuffle",
+            )
+            val initial: MixState = if (moved) MixState.Moved(
+                pair = PairKey("A", "B"), generation = plan.generation, plan = plan,
+                fromExitMs = 160_000L, newExitMs = plan.frozenExitMs,
+            ) else MixState.Preparing(pair = PairKey("A", "B"), generation = plan.generation, plan = plan)
+            val preserved = MixMachine.reduce(initial, MixEvent.UserSeek(175_000L)).first
+            val executor = r.controller.mixExecutor
+            // Seed only the reducer state; exercise the actual controller watchdog, not a policy copy.
+            executor.javaClass.getDeclaredField("state").apply { isAccessible = true }.set(executor, preserved)
+            for (position in listOf(175_000L, 176_000L, 178_499L)) {
+                r.first.position = position
+                r.call("checkHardWatchdog")
+                assertTrue("safe scrub must not fire the legacy watchdog", r.events("mix.watchdog").isEmpty())
+                assertEquals("IDLE", r.get("phase").toString())
+                assertEquals(preserved, executor.currentState())
+            }
+            r.first.position = 178_500L
+            r.call("checkHardWatchdog")
+            assertTrue("watchdog remains available at the exit guard", r.events("mix.watchdog").isNotEmpty())
         }
     }
 

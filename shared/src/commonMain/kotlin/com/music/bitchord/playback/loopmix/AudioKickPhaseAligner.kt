@@ -34,7 +34,7 @@ import kotlin.math.sqrt
  */
 object AudioKickPhaseAligner {
     private const val ANALYSIS_RATE = 6000.0
-    private const val LOWPASS_HZ = 150.0
+    private const val LOWPASS_HZ = 105.0
     /** The deck-solo evidence clips mix seconds [0.05, overlap-0.05]; measure the same window. */
     private const val WINDOW_MARGIN_SEC = 0.05
     private const val SOLO_IN_FADE_SEC = 0.020
@@ -47,7 +47,7 @@ object AudioKickPhaseAligner {
     private const val SCORECARD_LAG_SEC = 0.050
     private const val INITIAL_LAG_SEC = 0.095
     private const val MAX_INITIAL_LAG_SEC = 0.115
-    private const val WINDOW_SEC = 2.0
+    private const val WINDOW_SEC = 3.2
     private const val MIN_CONSENSUS_SPLIT_SEC = 3.2
     private const val CONSENSUS_TOL_SEC = 0.008
     /** Correlation lag grid: 1 ms steps at the analysis rate, parabolically refined. */
@@ -58,7 +58,7 @@ object AudioKickPhaseAligner {
     private const val TARGET_RESIDUAL_SEC = 0.003
     private const val MIN_PEAK_CORR = 0.012
     private const val PEAK_TO_MEAN_RATIO = 1.45
-    private const val MIN_LOW_BAND_POWER_RATIO = 0.015
+    private const val MIN_LOW_BAND_POWER_RATIO = 0.008
     private const val MIN_ONSET_L2 = 1e-6
     private const val MIN_ONSET_RMS = 1e-4
     /** The renderer's incoming fade is 25 ms; never let a shifted handover eat into it. */
@@ -250,16 +250,18 @@ object AudioKickPhaseAligner {
         var bestCluster: List<WindowVote> = emptyList()
         var bestScore = Double.NEGATIVE_INFINITY
         var bestCenterLag = 0.0
+        var bestPeakSum = 0.0
         for (anchor in candidates) {
             val members = candidates.filter { abs(it.lagSec - anchor.lagSec) <= CONSENSUS_TOL_SEC }
             val sumPeak = members.sumOf { it.peakVal }
-            // Consensus size dominates, then total normalized correlation, then smaller abs lag
-            // (half/full-beat phase-fold disambiguation prefers the smallest consistent shift).
-            val score = members.size * 100.0 + sumPeak - 0.01 * abs(anchor.lagSec)
+            // Consensus size and total normalized correlation jointly rank clusters, with a tiny
+            // tie-breaker toward smaller abs lag for half/full-beat phase-fold disambiguation.
+            val score = members.size * 0.25 + sumPeak - 0.01 * abs(anchor.lagSec)
             if (score > bestScore) {
                 bestScore = score
                 bestCluster = members
                 bestCenterLag = members.sumOf { it.lagSec } / members.size
+                bestPeakSum = sumPeak
             }
         }
         if (bestCluster.isEmpty()) return null
@@ -268,11 +270,17 @@ object AudioKickPhaseAligner {
             val competitors = candidates.filter { abs(it.lagSec - bestCenterLag) > SCORECARD_LAG_SEC }
             if (competitors.isNotEmpty()) {
                 var maxCompSize = 0
+                var maxCompPeakSum = 0.0
                 for (c in competitors) {
-                    val cSize = competitors.count { abs(it.lagSec - c.lagSec) <= CONSENSUS_TOL_SEC }
-                    if (cSize > maxCompSize) maxCompSize = cSize
+                    val compMembers = competitors.filter { abs(it.lagSec - c.lagSec) <= CONSENSUS_TOL_SEC }
+                    val cSize = compMembers.size
+                    val cPeakSum = compMembers.sumOf { it.peakVal }
+                    if (cSize > maxCompSize || (cSize == maxCompSize && cPeakSum > maxCompPeakSum)) {
+                        maxCompSize = cSize
+                        maxCompPeakSum = cPeakSum
+                    }
                 }
-                if (maxCompSize >= bestCluster.size) return null
+                if (maxCompSize >= bestCluster.size && maxCompPeakSum >= 0.85 * bestPeakSum) return null
             }
         }
 

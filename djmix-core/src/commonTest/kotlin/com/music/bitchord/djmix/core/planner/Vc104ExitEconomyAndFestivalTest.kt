@@ -14,6 +14,7 @@ import com.music.bitchord.djmix.core.contracts.TransitionGeometry
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
@@ -483,5 +484,69 @@ class Vc104ExitEconomyAndFestivalTest {
             lockedVerdict.components.entryScore >= plainVerdict.components.entryScore + 1.0,
             "locked=${lockedVerdict.components.entryScore} plain=${plainVerdict.components.entryScore}",
         )
+    }
+
+    @Test
+    fun festivalCondemnsSubtleRecipesEvenUnderHeavyRepeatPenalties() {
+        val out = track("condemn-out", bpm = 124.0, energyCurve = List(180) { 0.80f })
+        val inn = track("condemn-in", bpm = 126.0, energyCurve = List(180) { 0.80f })
+        val heavyHistory = listOf("F1", "F3", "F4", "F8", "F11", "F12", "F_LOOP_CARRY", "C1", "C3", "C4", "C5", "C7")
+        for (noStem in listOf(false, true)) {
+            val chosen = plan(
+                PairPlanner.plan(
+                    request(out, inn, DjLevel.FESTIVAL, noStem = noStem).copy(
+                        recentRecipeIds = heavyHistory,
+                    ),
+                ),
+            )
+            assertFalse(
+                chosen.recipeId.startsWith("S"),
+                "FESTIVAL (noStem=$noStem) must never pick Subtle ${chosen.recipeId} when any F*/C* recipe is feasible",
+            )
+        }
+    }
+
+    @Test
+    fun festivalDiversifiesAcrossIdealArchetypesWithNoSingleRecipeMonopoly() {
+        val outBase = track("div-out", bpm = 124.0, durationMs = 180_000L, energyCurve = List(180) { 0.80f })
+        val inBase = track("div-in", bpm = 124.0, durationMs = 180_000L, energyCurve = List(180) { 0.80f })
+        // Pair 1: Vocal out over instrumental intro -> C3 / F4 / C4 vocal ride
+        val vocOut = outBase.copy(vocalPresence50fps = List(9_000) { i -> if (i * 20L in 120_000L..162_000L) 0.85f else 0.05f })
+        val instIn = inBase.copy(vocalPresence50fps = List(9_000) { 0.05f })
+        val p1 = plan(PairPlanner.plan(request(vocOut, instIn, DjLevel.FESTIVAL)))
+
+        // Pair 2: Key clash high-energy groove -> C1 / F3 / F12
+        val clashIn = inBase.copy(keyCamelot = "3B")
+        val p2 = plan(PairPlanner.plan(request(outBase, clashIn, DjLevel.FESTIVAL)))
+
+        // Pair 3: Buildup-to-drop -> F1 / C7 / F8
+        val buildOut = track(
+            "div-build-out",
+            bpm = 124.0,
+            durationMs = 180_000L,
+            energyCurve = List(180) { 0.80f },
+            sections = listOf(
+                StructureSectionV3(0L, 136_000L, type = SectionType.VERSE, energy = 0.7f),
+                StructureSectionV3(136_000L, 144_000L, type = SectionType.BUILD, energy = 0.85f),
+                StructureSectionV3(144_000L, 180_000L, type = SectionType.OUTRO, energy = 0.7f),
+            ),
+        )
+        val dropIn = track(
+            "div-drop-in",
+            bpm = 124.0,
+            durationMs = 180_000L,
+            energyCurve = List(180) { 0.80f },
+            sections = listOf(
+                StructureSectionV3(0L, 16_000L, type = SectionType.INTRO, energy = 0.5f),
+                StructureSectionV3(16_000L, 24_000L, type = SectionType.BUILD, energy = 0.78f),
+                StructureSectionV3(24_000L, 120_000L, type = SectionType.DROP, energy = 0.92f),
+            ),
+            drops = listOf(DropEventV3(timeMs = 24_000L, strength = 0.9f)),
+        )
+        val p3 = plan(PairPlanner.plan(request(buildOut, dropIn, DjLevel.FESTIVAL)))
+
+        val winners = setOf(p1.recipeId, p2.recipeId, p3.recipeId)
+        assertTrue(winners.none { it.startsWith("S") }, "No Subtle winner allowed in FESTIVAL: $winners")
+        assertTrue(winners.size >= 2, "Expected diverse recipes across distinct musical archetypes, got $winners")
     }
 }

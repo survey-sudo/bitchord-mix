@@ -18,6 +18,7 @@ import kotlinx.serialization.json.Json
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 /**
@@ -454,32 +455,71 @@ class MixMachineReplayTest {
     }
 
     @Test
+    fun repeatedSeeksIntoArmWindowKeepFrozenPlanAndStemRenderer() {
+        val plan = testPlan("scrub", 4L, requiredStems = twoStems())
+        val initial = MixState.Ready(pairA, plan.generation, plan = plan, stemsRequired = 2, stemsCompleted = 2)
+        var state: MixState = initial
+        for (positionMs in listOf(175_000L, 150_000L, 176_000L, 178_499L)) {
+            val (next, effects) = MixMachine.reduce(state, MixEvent.UserSeek(positionMs))
+            assertEquals(initial.copy(lastPositionMs = positionMs), next)
+            assertTrue(effects.all { it is MixEffect.ShowUi })
+            state = next
+        }
+        val (armed, effects) = MixMachine.reduce(state, MixEvent.Tick(178_499L))
+        assertEquals(plan, assertIs<MixState.Armed>(armed).plan)
+        assertTrue(effects.any { it is MixEffect.Arm })
+        val (replanned, _) = MixMachine.reduce(armed, MixEvent.UserSeek(178_500L))
+        assertEquals(plan.generation + 1, assertIs<MixState.Preparing>(replanned).generation)
+    }
+
+    @Test
+    fun scrubDoesNotImmediatelyExpirePreparationInsideArmWindow() {
+        val plan = testPlan("scrub-awaiting-stems", 4L, requiredStems = twoStems())
+        val preparing = MixState.Preparing(pairA, plan.generation, plan = plan, regionsReady = true, stemsRequired = 2, stemsCompleted = 1)
+        val moved = MixState.Moved(pairA, plan.generation, fromExitMs = 160_000L, newExitMs = plan.frozenExitMs,
+            plan = plan, regionsReady = true, stemsRequired = 2, stemsCompleted = 1)
+        for (initial in listOf(preparing, moved)) {
+            var state = initial
+            for (positionMs in listOf(120_000L, 175_000L, 176_000L)) {
+                val (seeked, seekEffects) = MixMachine.reduce(state, MixEvent.UserSeek(positionMs))
+                val (ticked, tickEffects) = MixMachine.reduce(seeked, MixEvent.Tick(positionMs))
+                assertEquals(initial.stateKind, ticked.stateKind)
+                assertEquals(plan, ticked.plan)
+                assertEquals(initial.generation, ticked.generation)
+                assertTrue((seekEffects + tickEffects).all { it is MixEffect.ShowUi })
+                state = ticked
+            }
+        }
+    }
+
+    @Test
     fun scenario6SeekAndSkipPreserveTheSurvivingDeck() {
         val armedBuilder = ReplayLogBuilder()
         armedBuilder.emit(MixEvent.NextKnown(pair = pairA, positionMs = 10_000L, isPlaying = true))
         armedBuilder.emit(MixEvent.AnalysisReady(trackId = "out-A", level = AnalysisLevel.FULL, generation = armedBuilder.generation()))
         armedBuilder.emit(MixEvent.AnalysisReady(trackId = "in-A", level = AnalysisLevel.FULL, generation = armedBuilder.generation()))
-        val armedPlan = testPlan(planId = "plan-s6a", generation = armedBuilder.generation(), requiredStems = emptySet(), hasNoStemVariant = true)
+        val armedPlan = testPlan(planId = "plan-s6a", generation = armedBuilder.generation(), requiredStems = twoStems(), hasNoStemVariant = true)
         armedBuilder.emit(MixEvent.PlanFrozen(plan = armedPlan, generation = armedBuilder.generation()))
         armedBuilder.emit(MixEvent.RegionsReady(planId = armedPlan.planId, generation = armedBuilder.generation()))
+        armedBuilder.emit(MixEvent.StemsReady(armedPlan.planId, armedBuilder.generation(), stemsCompleted = 2, stemsRequired = 2))
         armedBuilder.emit(MixEvent.RendererPrepared(planId = armedPlan.planId, generation = armedBuilder.generation(), usedNoStemVariant = false))
         armedBuilder.emit(MixEvent.Tick(positionMs = 174_000L, isPlaying = true))
         armedBuilder.emit(MixEvent.UserSeek(toMs = 20_000L))
-        val armedPlan2 = testPlan(planId = "plan-s6a2", generation = armedBuilder.generation(), requiredStems = emptySet(), hasNoStemVariant = true)
-        armedBuilder.emit(MixEvent.PlanFrozen(plan = armedPlan2, generation = armedBuilder.generation()))
-        armedBuilder.emit(MixEvent.RegionsReady(planId = armedPlan2.planId, generation = armedBuilder.generation()))
-        armedBuilder.emit(MixEvent.RendererPrepared(planId = armedPlan2.planId, generation = armedBuilder.generation(), usedNoStemVariant = false))
         armedBuilder.emit(MixEvent.Tick(positionMs = 174_000L, isPlaying = true))
         armedBuilder.emit(MixEvent.UserSkip)
         val armedSteps = MixMachine.replay(MixState.Idle(generation = 0L, djLevel = DjLevel.SUBTLE), armedBuilder.events)
-        assertEquals(MixStateKind.ARMED, armedSteps[6].nextState.stateKind)
-        assertEquals(MixStateKind.PREPARING, armedSteps[7].nextState.stateKind)
-        assertEquals(listOf(DeckTarget.IN), retireDecks(armedSteps[7]))
-        assertTrue(hasStartPrepare(armedSteps[7]), "seek in Armed must re-prepare")
-        assertEquals(MixStateKind.ARMED, armedSteps[11].nextState.stateKind)
-        assertEquals(MixStateKind.IDLE, armedSteps[12].nextState.stateKind)
-        assertEquals(listOf(DeckTarget.IN), retireDecks(armedSteps[12]))
-        assertTrue(hasEmit(armedSteps[12], TelemetryEventType.MIX_REFUSED), "skip in Armed must emit MIX_REFUSED")
+        assertEquals(MixStateKind.ARMED, armedSteps[7].nextState.stateKind)
+        val ready = assertIs<MixState.Ready>(armedSteps[8].nextState)
+        assertEquals(armedPlan, ready.plan)
+        assertEquals(armedPlan.generation, ready.generation)
+        assertTrue(ready.rendererPrepared)
+        assertEquals(2, ready.stemsCompleted)
+        assertEquals(emptyList(), retireDecks(armedSteps[8]))
+        assertFalse(hasStartPrepare(armedSteps[8]))
+        assertEquals(MixStateKind.ARMED, armedSteps[9].nextState.stateKind)
+        assertEquals(MixStateKind.IDLE, armedSteps[10].nextState.stateKind)
+        assertEquals(listOf(DeckTarget.IN), retireDecks(armedSteps[10]))
+        assertTrue(hasEmit(armedSteps[10], TelemetryEventType.MIX_REFUSED), "skip in Armed must emit MIX_REFUSED")
 
         val runningBuilder = ReplayLogBuilder()
         runningBuilder.emit(MixEvent.NextKnown(pair = pairA, positionMs = 10_000L, isPlaying = true))
@@ -665,6 +705,48 @@ class MixMachineReplayTest {
         assertEquals(MixStateKind.HANDING_OVER, runningSteps[9].nextState.stateKind)
         assertEquals(MixStateKind.DONE, runningSteps[10].nextState.stateKind)
         assertEquals(DjLevel.CLUB, (runningSteps[10].nextState as MixState.Done).djLevel)
+    }
+
+    @Test
+    fun planUpgradeReadyNeverDowngradesStemReadyPairToDry() {
+        val stemPlan = testPlan(
+            planId = "plan-stem",
+            generation = 1L,
+            requiredStems = twoStems(),
+            hasNoStemVariant = true,
+            recipeId = "C3",
+            recipeName = "Acapella Ride",
+        )
+        val ready = MixState.Ready(
+            pair = pairA,
+            generation = 1L,
+            djLevel = DjLevel.CLUB,
+            plan = stemPlan,
+            rendererPrepared = true,
+            usingNoStemVariant = false,
+            stemsRequired = 2,
+            stemsCompleted = 2,
+            lastPositionMs = 10_000L,
+        )
+        val dryUpgrade = MixEvent.PlanUpgradeReady(
+            previousPlanId = stemPlan.planId,
+            plan = stemPlan.copy(planId = "plan-dry", recipeId = "S3", recipeName = "Muffle-In"),
+            generation = 1L,
+            usedNoStemVariant = true,
+        )
+        val (afterDry, dryFx) = MixMachine.reduce(ready, dryUpgrade)
+        assertEquals(ready, afterDry)
+        assertTrue(dryFx.isEmpty())
+
+        val stemlessRecipeUpgrade = MixEvent.PlanUpgradeReady(
+            previousPlanId = stemPlan.planId,
+            plan = stemPlan.copy(planId = "plan-stemless", requiredStems = emptySet(), recipeId = "S2", recipeName = "Bass Swap"),
+            generation = 1L,
+            usedNoStemVariant = false,
+        )
+        val (afterStemless, stemlessFx) = MixMachine.reduce(ready, stemlessRecipeUpgrade)
+        assertEquals(ready, afterStemless)
+        assertTrue(stemlessFx.isEmpty())
     }
 }
 

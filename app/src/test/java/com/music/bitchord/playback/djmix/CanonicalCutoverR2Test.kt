@@ -16,6 +16,8 @@ import com.music.bitchord.djmix.core.contracts.ScriptFxParams
 import com.music.bitchord.djmix.core.contracts.TransitionGeometry
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.contracts.TransitionScriptV1
+import com.music.bitchord.djmix.core.contracts.Vc105GracefulReleaseConfig
+import com.music.bitchord.djmix.core.contracts.Vc105RackConfig
 import com.music.bitchord.djmix.core.recipes.RecipeRegistry
 import com.music.bitchord.djmix.core.recipes.RecipeInterpreter
 import com.music.bitchord.djmix.core.recipes.ScriptExecutionGuard
@@ -422,6 +424,36 @@ class CanonicalCutoverR2Test {
         assertTrue(ChoreoScriptBuilder.canonicalFxNames(fixtureScript()).isEmpty())
         val script = fixtureScript().copy(fxParams = ScriptFxParams(phaser = PhaserFxParams(enabled = true)))
         assertEquals(listOf("Phaser"), ChoreoScriptBuilder.canonicalFxNames(script))
+
+        val rackScript = fixtureScript().copy(
+            vc105Rack = Vc105RackConfig(
+                profile = "buildup",
+                hallWet = 0.36,
+                echoWet = 0.50,
+                washWet = 0.26,
+                unmaskSub = 0.80,
+                unmaskVoc = 0.68,
+                isolator4Band = true,
+                gracefulRelease = Vc105GracefulReleaseConfig(
+                    vocalStartSec = 6.0,
+                    backingStartSec = 6.5,
+                    backingEndSec = 8.0,
+                    incomingVocalStartSec = 8.0,
+                ),
+            ),
+        )
+        assertEquals(
+            listOf(
+                "DJM Filter",
+                "4-Band Isolator",
+                "FDN Hall",
+                "Dub Echo",
+                "Harmonic Wash",
+                "Spectral Unmask",
+                "Graceful Release",
+            ),
+            ChoreoScriptBuilder.canonicalFxNames(rackScript),
+        )
     }
 
     @Test

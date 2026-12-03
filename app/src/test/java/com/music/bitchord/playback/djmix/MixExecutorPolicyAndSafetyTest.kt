@@ -10,6 +10,8 @@ import com.music.bitchord.djmix.core.machine.MixState
 import com.music.bitchord.djmix.core.machine.PairKey
 import com.music.bitchord.playback.djmix.diagnostics.FlagsSnapshot
 import com.music.bitchord.playback.djmix.diagnostics.TelemetryV3Writer
+import com.music.bitchord.playback.smart.TrackAnalysis
+import com.music.bitchord.playback.smart.TransitionStyle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -88,6 +90,89 @@ class MixExecutorPolicyAndSafetyTest {
         assertEquals(-0.05, weight(15_000L), 0.0)
         assertEquals(0.0, weight(15_001L), 0.0)
         assertEquals(0.0, weight(-1L), 0.0)
+    }
+
+    @Test
+    fun repeatedPreExitSeeksRearmTheSameRendererWithoutCancellingPreparation() {
+        val adapter = Adapter()
+        val executor = MixExecutor(adapter)
+        try {
+            val preparing = executor.dispatch(MixEvent.NextKnown(PairKey("out", "in"))).first as MixState.Preparing
+            val frozen = plan(preparing.generation, recipe = "F3", frozenExitMs = 28_000L)
+            executor.dispatch(MixEvent.PlanFrozen(frozen, frozen.generation))
+            executor.dispatch(MixEvent.RegionsReady(frozen.planId, frozen.generation))
+            executor.dispatch(MixEvent.RendererPrepared(frozen.planId, frozen.generation))
+            val preparedActions = adapter.preparationActions.toList()
+
+            repeat(3) {
+                assertEquals(frozen, (executor.dispatch(MixEvent.UserSeek(23_000L)).first as MixState.Ready).plan)
+                assertEquals(frozen, (executor.dispatch(MixEvent.Tick(23_000L)).first as MixState.Armed).plan)
+                val rewound = executor.dispatch(MixEvent.UserSeek(8_000L)).first as MixState.Ready
+                assertEquals(frozen, rewound.plan)
+                assertEquals(frozen.generation, rewound.generation)
+                assertTrue(rewound.rendererPrepared)
+                assertTrue(executor.dispatch(MixEvent.Tick(8_000L)).first is MixState.Ready)
+            }
+            assertEquals(preparedActions, adapter.preparationActions)
+            assertEquals(List(3) { frozen.planId to frozen.generation }, adapter.arms)
+            assertEquals(adapter.arms, adapter.disarms)
+        } finally {
+            executor.close()
+        }
+    }
+
+    @Test
+    fun recipeIdentityOverridesGenericCrossfadeEvenWhenNameIsMissingOrStale() {
+        assertEquals("Stem Shuffle", vc105MoveProfile("F3", "Crossfade"))
+        assertEquals("Acapella Ride", vc105MoveProfile("C3", "Classic crossfade"))
+        assertEquals("Bass Swap", vc105MoveProfile("S2", null))
+        assertEquals("Breakdown Blend", vc105MoveProfile("S6", "Crossfade"))
+        assertEquals("4-Bar Loop Carry", vc105MoveProfile("F_LOOP_CARRY", null, overlapBars = 4))
+        assertEquals("Pitch Morph", vc105MoveProfile("NEW_DJ_MOVE", "Crossfade", fxNames = listOf("Pitch Morph")))
+    }
+
+    @Test
+    fun classicRecoveryPrefersBeatmatchedDjBlendWhenFrozenPlanFails() {
+        val outA = TrackAnalysis(
+            trackId = "out",
+            status = TrackAnalysis.STATUS_READY,
+            quality = TrackAnalysis.QUALITY_FULL,
+            duration = 200.0,
+            bpm = 120.0,
+            beatInterval = 0.5,
+            beatConfidence = 0.9,
+            key = "8A",
+            keyConfidence = 0.9,
+        )
+        val inA = TrackAnalysis(
+            trackId = "in",
+            status = TrackAnalysis.STATUS_READY,
+            quality = TrackAnalysis.QUALITY_FULL,
+            duration = 200.0,
+            bpm = 126.0,
+            beatInterval = 60.0 / 126.0,
+            beatConfidence = 0.9,
+            key = "8A",
+            keyConfidence = 0.9,
+        )
+        val recovered = BailFallbackHandler.selectClassicRecoveryPlan(
+            currentAnalysis = outA,
+            nextAnalysis = inA,
+            bothAnalyzed = true,
+            coarseDecline = false,
+            recoveryRequired = true,
+            startMs = 170_000L,
+            outEndMs = 186_000L,
+            fadeMs = 16_000L,
+            inCueMs = 8_000L,
+            beatSec = 0.5,
+            reason = "renderer_unavailable",
+        )
+        assertEquals(TransitionStyle.DJ_BLEND, recovered.transitionStyle)
+        assertTrue(recovered.bassSwap)
+        assertEquals(120.0 / 126.0, recovered.incomingPlaybackRate, 1e-4)
+        assertEquals(1.0, recovered.outgoingPlaybackRate, 1e-6)
+        assertTrue(recovered.mixSummary.startsWith("Bass swap"))
     }
 
     @Test
@@ -244,18 +329,24 @@ class MixExecutorPolicyAndSafetyTest {
     private enum class AdapterFailure { NONE, ARM, START, HANDOVER }
 
     private class Adapter(private val failure: AdapterFailure = AdapterFailure.NONE) : MixDeckAdapter {
-        override fun startPrepare(pair: PairKey, generation: Long, djLevel: DjLevel, positionMs: Long, minExitMs: Long?, preferNoStemVariant: Boolean, excludedRecipeIds: Set<String>) = Unit
-        override fun cancelPrepare(generation: Long) = Unit
-        override fun prepareRendererOffThread(planId: String, generation: Long, useNoStemVariant: Boolean) = Unit
+        val preparationActions = mutableListOf<String>()
+        val arms = mutableListOf<Pair<String, Long>>()
+        val disarms = mutableListOf<Pair<String, Long>>()
+
+        override fun startPrepare(pair: PairKey, generation: Long, djLevel: DjLevel, positionMs: Long, minExitMs: Long?, preferNoStemVariant: Boolean, excludedRecipeIds: Set<String>) { preparationActions += "start:$generation" }
+        override fun cancelPrepare(generation: Long) { preparationActions += "cancel:$generation" }
+        override fun prepareRendererOffThread(planId: String, generation: Long, useNoStemVariant: Boolean) { preparationActions += "prepare:$planId:$generation" }
         override fun armTransition(planId: String, generation: Long, atMs: Long, btLatencyOffsetMs: Long) {
             if (failure == AdapterFailure.ARM) error("arm device rejected")
+            arms += planId to generation
         }
+        override fun disarmTransition(planId: String, generation: Long) { disarms += planId to generation }
         override fun startTransition(planId: String, generation: Long) {
             if (failure == AdapterFailure.START) error("start device rejected")
         }
         override fun pauseBothInSync(generation: Long, byUser: Boolean) = Unit
         override fun resumeBothInSync(generation: Long) = Unit
-        override fun retireDeck(deck: DeckTarget, generation: Long, preserveSurvivor: Boolean) = Unit
+        override fun retireDeck(deck: DeckTarget, generation: Long, preserveSurvivor: Boolean) { preparationActions += "retire:$deck:$generation" }
         override fun completeHandover(planId: String, generation: Long) {
             if (failure == AdapterFailure.HANDOVER) error("handover device rejected")
         }

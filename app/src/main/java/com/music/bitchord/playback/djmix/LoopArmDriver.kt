@@ -1008,9 +1008,13 @@ internal class LoopArmDriver(
 
     /** Waits for the outgoing sink to splice over to the renderer. */
     fun driveLoopArming() {
+        val mStateArm = host.mixExecutor.currentState()
+        if (mStateArm is MixState.Ready && state.loopSession?.let {
+                it.preparationGeneration == mStateArm.generation && it.outPort?.outArm == null
+            } == true
+        ) return
         if (mixDriver?.rejectLiveCrown() == true) return
         val out = host.outgoing ?: return run { mixDriver?.loopBail("no outgoing player") ?: Unit }
-        val mStateArm = host.mixExecutor.currentState()
         val syncPausedArm = mStateArm.userPaused || (mStateArm as? MixState.Armed)?.focusPaused == true
         if (syncPausedArm) {
             out.playWhenReady = false

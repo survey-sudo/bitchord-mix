@@ -75,7 +75,7 @@ internal object PlacementEvaluator {
      * loop-native identity (a repeatable-hook/loopable-outro exit), which
      * [CandidateGenerator.isLoopEligible] already requires of every LOOP candidate.
      */
-    private val EARNED_PAYOFF_SHOWPIECE_IDS = setOf("F_LOOP_CARRY", "F1", "F8", "F3", "F4", "C3", "C5")
+    private val EARNED_PAYOFF_SHOWPIECE_IDS = setOf("F_LOOP_CARRY", "F1", "F8", "F3", "F4", "C1", "C3", "C4", "C5", "C7")
 
     /** Law 2 Tier-1: default exit floor at 80% of the safe outgoing end (late outro). */
     private const val TIER1_EXIT_FLOOR_RATIO = 0.80
@@ -170,7 +170,15 @@ internal object PlacementEvaluator {
         // S1's straight no-stem overlap starts with OUT at unity and IN at
         // zero. With complete measured evidence, judge the audible release
         // rather than treating that start as an immediate cut.
+        // Stem recipes that explicitly mute OUT STEM_VOCALS by release (C4, F3, F8) are exempt
+        // from the raw post-release vocal check when Track B also carries lead vocals; when Track B
+        // is instrumental, C3/F4 acapella ride remains the intended move.
+        val inHasLeadVocals = (TrackSignalOps.maxVocalInWindow(inTrack, 0L, inTrack.durationMs) ?: 0f) >=
+            TrackSignalOps.VOCAL_MID_LINE_THRESHOLD
+        val stemVocalMutedByRelease = !request.preferNoStemVariant &&
+            recipe.id in setOf("C4", "F3", "F8") && inHasLeadVocals
         val carriedBlend = recipe.avoidVocalExit && !recipe.isCut && !recipe.requiresOutLoop &&
+            !stemVocalMutedByRelease &&
             candidate.exitMs + candidate.overlapDurationMs >= finishedFromMs
         if (carriedBlend) {
             carriedVocalRefusal(request, candidate, recipe, outBeatMs)?.let { detail ->
@@ -1171,8 +1179,16 @@ internal object PlacementEvaluator {
             else -> 0.0
         }
 
+        val festivalSubtleCondemnation = if (request.djLevel == DjLevel.FESTIVAL && recipe.level == DjLevel.SUBTLE) {
+            reasons += "festival condemns subtle recipe"
+            -1.50
+        } else {
+            0.0
+        }
+
         val total = exitScore + entryScore + tempoScore + harmScore + keyClashAdjustment +
-            energyScore + geometryBonus + lyricPhraseAdjustment - vocalPenalty - bassPenalty
+            energyScore + geometryBonus + lyricPhraseAdjustment + festivalSubtleCondemnation -
+            vocalPenalty - bassPenalty
         return PlacementVerdict.Accepted(
             placementScore = total,
             vocalOverlapSec = rawVocalOverlapSec,

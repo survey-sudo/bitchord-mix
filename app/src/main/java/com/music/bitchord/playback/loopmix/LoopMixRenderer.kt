@@ -132,6 +132,15 @@ class LoopMixRenderer internal constructor(
             unmaskSub: Double,
             unmaskVoc: Double,
             isolator4Band: Boolean,
+            outPhaseDelayMs: Double = 0.0,
+            inPhaseDelayMs: Double = 0.0,
+            quarter: Boolean = false,
+            graceVocalStartSec: Double = -1.0,
+            graceVocalDurationSec: Double = 0.4,
+            graceBackingStartSec: Double = 0.0,
+            graceBackingEndSec: Double = 1.0,
+            graceIncomingVocalStartSec: Double = 0.0,
+            graceIncomingVocalDurationSec: Double = 0.7,
         ) = Unit
         fun render(frame: Long, interleaved: FloatArray, offset: Int, frames: Int) {
             error("This readout does not substitute rendering")
@@ -523,6 +532,9 @@ class LoopMixRenderer internal constructor(
         unmaskSub: Double,
         unmaskVoc: Double,
         isolator4Band: Boolean,
+        outPhaseDelayMs: Double = 0.0,
+        inPhaseDelayMs: Double = 0.0,
+        quarter: Boolean = false,
         graceVocalStartSec: Double = -1.0,
         graceVocalDurationSec: Double = 0.4,
         graceBackingStartSec: Double = 0.0,
@@ -534,11 +546,15 @@ class LoopMixRenderer internal constructor(
             readout.setVc105Rack(
                 profile, beatSec, swapSec, endSec, rootHz, outPitchSemi, inPitchSemi,
                 hallWet, echoWet, washWet, unmaskSub, unmaskVoc, isolator4Band,
+                outPhaseDelayMs, inPhaseDelayMs, quarter,
+                graceVocalStartSec, graceVocalDurationSec, graceBackingStartSec,
+                graceBackingEndSec, graceIncomingVocalStartSec, graceIncomingVocalDurationSec,
             )
         } else {
             nativeSetVc105Rack(
                 handle, profile, beatSec, swapSec, endSec, rootHz, outPitchSemi, inPitchSemi,
                 hallWet, echoWet, washWet, unmaskSub, unmaskVoc, isolator4Band,
+                outPhaseDelayMs, inPhaseDelayMs, quarter,
                 graceVocalStartSec, graceVocalDurationSec, graceBackingStartSec,
                 graceBackingEndSec, graceIncomingVocalStartSec, graceIncomingVocalDurationSec,
             )
@@ -848,6 +864,7 @@ class LoopMixRenderer internal constructor(
             rootHz: Double, outPitchSemi: Double, inPitchSemi: Double,
             hallWet: Double, echoWet: Double, washWet: Double,
             unmaskSub: Double, unmaskVoc: Double, isolator4Band: Boolean,
+            outPhaseDelayMs: Double, inPhaseDelayMs: Double, quarter: Boolean,
             graceVocalStartSec: Double, graceVocalDurationSec: Double,
             graceBackingStartSec: Double, graceBackingEndSec: Double,
             graceIncomingVocalStartSec: Double, graceIncomingVocalDurationSec: Double,

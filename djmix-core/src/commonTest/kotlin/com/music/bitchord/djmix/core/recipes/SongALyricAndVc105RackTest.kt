@@ -71,6 +71,7 @@ class SongALyricAndVc105RackTest {
                 assertTrue(rack.rootHz in 55.0..440.0, id)
                 // Mirror native parseVc105Rack: no legacy echo/reverb/riser/impact/pump/phaser/gate/brake enabled alongside rack
                 val fx = script.fxParams
+                assertFalse(fx.isolate, "$id must not emit legacy isolate alongside vc105Rack")
                 assertTrue(
                     listOfNotNull(
                         fx.echo?.enabled, fx.reverb?.enabled, fx.riser?.enabled, fx.impact?.enabled,
@@ -80,6 +81,31 @@ class SongALyricAndVc105RackTest {
                     ).none { it },
                     "$id has conflicting legacy enabled FX alongside vc105Rack",
                 )
+                assertTrue(
+                    script.envelopes.none {
+                        it.kind in setOf(
+                            EnvelopeKind.MID_DB, EnvelopeKind.HIGH_DB,
+                            EnvelopeKind.FILTER_KNOB, EnvelopeKind.FILTER_RES,
+                        )
+                    },
+                    "$id must not emit conflicting legacy EQ/filter envelopes alongside vc105Rack",
+                )
+                if (!id.equals("S3", ignoreCase = true)) {
+                    assertTrue(
+                        script.envelopes.none {
+                            it.kind == EnvelopeKind.HIGH_PASS_HZ || it.kind == EnvelopeKind.LOW_PASS_HZ
+                        },
+                        "$id must not emit legacy HPF/LPF alongside vc105Rack",
+                    )
+                }
+                for (deck in DeckTarget.entries) {
+                    if (script.envelopes.any { it.deck == deck && it.kind == EnvelopeKind.STEM_BASS }) {
+                        assertTrue(
+                            script.envelopes.none { it.deck == deck && it.kind == EnvelopeKind.LOW_DB },
+                            "$id/$deck must not emit redundant LOW_DB when STEM_BASS is present",
+                        )
+                    }
+                }
             }
         }
     }
@@ -208,5 +234,36 @@ class SongALyricAndVc105RackTest {
         val planned = assertIs<MixOutcome.Ok<TransitionPlanV1>>(outcome).value
         assertEquals("8B", planned.incomingKeyCamelot)
         assertFalse(planned.planId.isBlank())
+
+        // Full 8-stem vocalRide (C3) with outVocalReleaseSec wires native gracefulRelease & clean lanes
+        val c3 = requireNotNull(RecipeRegistry.builtIn("C3"))
+        val c3Base = fixture.plan(c3, DjLevel.CLUB)
+        val c3Plan = c3Base.copy(
+            recipeParams = c3Base.recipeParams + mapOf("outVocalReleaseSec" to 10.2, "vocalEntrySec" to 10.4),
+        )
+        val allStems = DeckTarget.entries.flatMap { deck ->
+            val reg = fixture.region(deck)
+            StemKind.entries.map { StemRegionRef(deck, it, reg.trackId, reg.startMs, reg.endMs, sampleRateHz = fixture.sr) }
+        }
+        val c3Script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(
+            RecipeInterpreter.compileFrozen(
+                recipe = c3,
+                plan = c3Plan,
+                geometry = fixture.geometry,
+                outRegion = fixture.region(DeckTarget.OUT),
+                inRegion = fixture.region(DeckTarget.IN),
+                stems = allStems,
+                useNoStemVariant = false,
+            ),
+        ).value
+        val rack = assertNotNull(c3Script.vc105Rack)
+        val grace = assertNotNull(rack.gracefulRelease, "Full 8-stem vocalRide must activate native gracefulRelease")
+        val dryEnd = maxOf(grace.vocalStartSec + grace.vocalDurationSec, grace.backingEndSec)
+        val c3OutGain = c3Script.envelopes.first { it.deck == DeckTarget.OUT && it.kind == EnvelopeKind.GAIN }
+        assertEquals(1f, ChoreoGuard.evaluateLaneAt(c3OutGain, dryEnd), 1e-5f)
+        assertEquals(0f, ChoreoGuard.evaluateLaneAt(c3OutGain, 16.0), 1e-4f)
+        assertTrue(c3Script.envelopes.none { it.deck == DeckTarget.OUT && it.kind.isStem })
+        assertTrue(c3Script.envelopes.none { it.deck == DeckTarget.IN && it.kind == EnvelopeKind.STEM_VOCALS })
+        assertTrue(c3Script.envelopes.any { it.deck == DeckTarget.OUT && it.kind == EnvelopeKind.LOW_DB })
     }
 }

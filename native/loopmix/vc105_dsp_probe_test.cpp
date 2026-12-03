@@ -243,4 +243,92 @@ int main() {
     std::cout << "GracefulRelease DSP verified: 0 allocs, 0 dry vocal overlap, persistent wet tail="
               << tailEnergyAfterVoiceEnd << "\n";
   }
+
+  // Verify no-stem fallback (hasVocal=false) extracts 500Hz-4.2kHz mid-band for dub echo + hall tails.
+  {
+    Rack noStemRack;
+    noStemRack.config.profile = Profile::grooveTrade;
+    noStemRack.config.beatSec = 0.5;
+    noStemRack.config.swapSec = 2.0;
+    noStemRack.config.endSec = 3.0;
+    noStemRack.config.echoLevel = 0.45f;
+    noStemRack.config.hallLevel = 0.30f;
+    noStemRack.prepare(rate);
+    const std::size_t beforeNoStem = allocations;
+    allocationGuard = true;
+    float postDryEchoTail = 0.f;
+    for (int sample = 0; sample < int(rate * 3.5); ++sample) {
+      const double t = double(sample) / rate;
+      const float env = t < 2.95 ? 1.f : 0.f;
+      const float tone = env * (0.25f * std::sin(float(2 * pi * 1200 * t)) +
+                                0.35f * std::sin(float(2 * pi * 60 * t)));
+      DeckSample outSample;
+      outSample.hasVocal = false;
+      outSample.dry = {tone, tone};
+      DeckSample inSample;
+      inSample.hasVocal = false;
+      inSample.dry = {0.f, 0.f};
+      const auto mixed = noStemRack.tick(outSample, inSample, t);
+      assert(std::isfinite(mixed.left) && std::isfinite(mixed.right));
+      if (t > 3.02 && t < 3.45) postDryEchoTail += mixed.peak();
+    }
+    allocationGuard = false;
+    assert(allocations == beforeNoStem);
+    assert(postDryEchoTail > 1.f);
+    std::cout << "No-stem mid-band echo/hall tail verified: 0 allocs, tail=" << postDryEchoTail << "\n";
+  }
+
+  // Verify Killer #7 fix: when rack_ is active, legacy deck shelf/HP/LP/isolator are skipped
+  // so dry and vocal stay in the exact same linear pre-rack domain (identical output with or without
+  // legacy EQ/filter lanes).
+  {
+    auto renderWithLegacyFilters = [&](bool withLegacyFilters) {
+      Renderer r(rate);
+      RackConfig cfg;
+      cfg.profile = Profile::vocalRide;
+      cfg.beatSec = 0.5;
+      cfg.swapSec = 1.0;
+      cfg.endSec = 2.0;
+      cfg.echoLevel = 0.40f;
+      cfg.hallLevel = 0.25f;
+      cfg.isolator4Band = true;
+      r.setVc105Rack(cfg);
+      for (int index = 0; index < 2; ++index) {
+        auto& deck = r.deck(index);
+        deck.left.resize(drum.size());
+        for (std::size_t s = 0; s < drum.size(); ++s) deck.left[s] = drum[s] + vocals[s];
+        deck.right = deck.left;
+        deck.knotTimes = {0, rate * 1.0, rate * 2.0};
+        deck.knotPositions = {rate * 0.5, rate * 1.5, rate * 2.5};
+        assert(r.setDeckStem(index, 0, vocals.data(), vocals.data(), int(vocals.size())));
+        assert(r.setDeckStem(index, 1, drum.data(), drum.data(), int(drum.size())));
+        assert(r.setDeckStem(index, 2, bass.data(), bass.data(), int(bass.size())));
+        if (withLegacyFilters) {
+          deck.lowDb.times = {0.0, 2.0};
+          deck.lowDb.values = {-24.f, -24.f};
+          deck.highPassHz.times = {0.0, 2.0};
+          deck.highPassHz.values = {800.f, 800.f};
+          deck.lowPassHz.times = {0.0, 2.0};
+          deck.lowPassHz.values = {1200.f, 1200.f};
+          deck.midDb.times = {0.0, 2.0};
+          deck.midDb.values = {-24.f, -24.f};
+          deck.highDb.times = {0.0, 2.0};
+          deck.highDb.values = {-24.f, -24.f};
+          deck.isolate = true;
+        }
+      }
+      r.prepare();
+      std::vector<float> out(2 * rate * 2);
+      r.render(0, out.data(), rate * 2);
+      return out;
+    };
+    const auto cleanOut = renderWithLegacyFilters(false);
+    const auto legacyInjectedOut = renderWithLegacyFilters(true);
+    float maxDiff = 0.f;
+    for (std::size_t i = 0; i < cleanOut.size(); ++i) {
+      maxDiff = std::max(maxDiff, std::abs(cleanOut[i] - legacyInjectedOut[i]));
+    }
+    assert(maxDiff < 1e-6f);
+    std::cout << "Killer #7 verified: rack owns filtering exclusively, maxDiff=" << maxDiff << "\n";
+  }
 }

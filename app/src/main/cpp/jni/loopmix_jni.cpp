@@ -532,7 +532,8 @@ Java_com_music_bitchord_playback_loopmix_LoopMixRenderer_nativeSetVc105Rack(
     JNIEnv* env, jclass, jlong handle, jstring profile, jdouble beatSec, jdouble swapSec,
     jdouble endSec, jdouble rootHz, jdouble outPitchSemi, jdouble inPitchSemi,
     jdouble hallWet, jdouble echoWet, jdouble washWet, jdouble unmaskSub, jdouble unmaskVoc,
-    jboolean isolator4Band, jdouble graceVocalStartSec, jdouble graceVocalDurationSec,
+    jboolean isolator4Band, jdouble outPhaseDelayMs, jdouble inPhaseDelayMs, jboolean quarter,
+    jdouble graceVocalStartSec, jdouble graceVocalDurationSec,
     jdouble graceBackingStartSec, jdouble graceBackingEndSec,
     jdouble graceIncomingVocalStartSec, jdouble graceIncomingVocalDurationSec) {
   if (env->ExceptionCheck() || handle == 0) return;
@@ -549,12 +550,15 @@ Java_com_music_bitchord_playback_loopmix_LoopMixRenderer_nativeSetVc105Rack(
   config.rootHz = (std::isfinite(rootHz) && rootHz > 0.0) ? std::clamp(rootHz, 20.0, 2000.0) : 220.0;
   config.pitch[0] = std::isfinite(outPitchSemi) ? std::clamp(static_cast<float>(outPitchSemi), -2.0f, 2.0f) : 0.0f;
   config.pitch[1] = std::isfinite(inPitchSemi) ? std::clamp(static_cast<float>(inPitchSemi), -2.0f, 2.0f) : 0.0f;
+  config.phaseDelayMs[0] = std::isfinite(outPhaseDelayMs) ? std::clamp(static_cast<float>(outPhaseDelayMs), 0.0f, 100.0f) : 0.0f;
+  config.phaseDelayMs[1] = std::isfinite(inPhaseDelayMs) ? std::clamp(static_cast<float>(inPhaseDelayMs), 0.0f, 100.0f) : 0.0f;
   config.hallLevel = std::isfinite(hallWet) ? std::clamp(static_cast<float>(hallWet), 0.0f, 1.0f) : 0.26f;
   config.echoLevel = std::isfinite(echoWet) ? std::clamp(static_cast<float>(echoWet), 0.0f, 1.0f) : 0.46f;
   config.washLevel = std::isfinite(washWet) ? std::clamp(static_cast<float>(washWet), 0.0f, 0.5f) : 0.18f;
   config.unmaskSub = std::isfinite(unmaskSub) ? std::clamp(static_cast<float>(unmaskSub), 0.0f, 1.0f) : 1.0f;
   config.unmaskVoc = std::isfinite(unmaskVoc) ? std::clamp(static_cast<float>(unmaskVoc), 0.0f, 1.0f) : 1.0f;
   config.isolator4Band = (isolator4Band == JNI_TRUE);
+  config.quarter = (quarter == JNI_TRUE);
   if (std::isfinite(graceVocalStartSec) && graceVocalStartSec >= 0.0) {
     config.grace.vocalStart = std::clamp(graceVocalStartSec, 0.0, 120.0);
     config.grace.vocalDuration = std::isfinite(graceVocalDurationSec) ? std::clamp(graceVocalDurationSec, 0.2, 1.5) : 0.4;

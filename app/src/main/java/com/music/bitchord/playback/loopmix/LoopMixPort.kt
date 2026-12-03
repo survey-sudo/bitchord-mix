@@ -80,6 +80,7 @@ class LoopMixPort {
 
     fun armOutgoing(arm: OutArm) {
         inArm = null
+        interrupted = false
         outArm = arm
         generation++
         resetTakeoverSpliceBufferStatus()
