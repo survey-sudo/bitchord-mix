@@ -34,10 +34,14 @@ renders are reproducible.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
+import re
+import subprocess
 import sys
+import wave
 
 try:
     import numpy as np
@@ -54,7 +58,10 @@ SR = 48000
 VOCAL_FPS = 50.0
 
 # Load every descriptor from the same 26 RecipeV2 JSONs as the app.
-from recipe_catalog import CATALOG, RECIPE_IDS, requested_recipes, resolve_recipe  # noqa: E402
+if __package__:
+    from .recipe_catalog import CATALOG, RECIPE_IDS, requested_recipes, resolve_recipe
+else:
+    from recipe_catalog import CATALOG, RECIPE_IDS, requested_recipes, resolve_recipe
 
 RECIPES = {rid: dict(recipe, desc=recipe["description"]) for rid, recipe in CATALOG.items()}
 # Deterministic fixture controls only. Real AUTO selections come from the JVM planner.
@@ -87,6 +94,192 @@ PAIR_SPECS = [
     {"name": "House 118 -> 120 (drop)", "genreOut": "House", "bpmOut": 118.0, "genreIn": "House", "bpmIn": 120.0,
      "rootOut": 43, "rootIn": 45, "energy": 0.9, "kind": "dance", "dropPair": True},
 ]
+
+VC108_OWNER_PAIR = "pair_86_emaj_to_126_csmaj"
+VC108_PAIR_SPECS = {
+    VC108_OWNER_PAIR: ((86, "12B", 40, "POP", .62, .76, True), (126, "3B", 37, "EDM", .91, 1., False)),
+    "edm_peak_128_to_128": ((128, "8A", 45, "EDM", .93, 1., False), (128, "8A", 45, "EDM", .96, 1., False)),
+    "house_groove_124_to_126": ((124, "9A", 40, "HOUSE", .75, 1., False), (126, "10A", 35, "HOUSE", .79, 1., False)),
+    "dubstep_futurebass_140_to_150": ((140, "6A", 43, "DUBSTEP", .87, 1., False), (150, "7A", 38, "DUBSTEP", .90, .91, False)),
+    "pop_vocal_118_to_120": ((118, "11B", 45, "POP", .69, .66, True), (120, "11B", 45, "POP", .72, .72, True)),
+    "rnb_smooth_92_to_94": ((92, "4A", 41, "RNB", .49, .88, True), (94, "5A", 36, "RNB", .52, .13, True)),
+    "acoustic_ballad_78_to_80": ((78, "2B", 42, "BALLAD", .35, .30, True), (80, "2B", 42, "BALLAD", .38, .25, True)),
+}
+
+
+def _vc108_structure(genre, vocal, incoming):
+    intro = (0, 4, "INTRO_PERCUSSIVE" if genre in {"EDM", "HOUSE", "DUBSTEP"} else "INTRO_SPARSE")
+    body = "CHORUS_VOCAL" if vocal else "DROP_PEAK" if genre in {"EDM", "DUBSTEP"} else "OUTRO_GROOVE"
+    if genre == "EDM" and not incoming:
+        return [intro, (4, 12, body), (12, 20, "BREAKDOWN_BEATLESS"), (20, 28, "BUILDUP_RISING"), (28, 32, "OUTRO_GROOVE")]
+    tail = "OUTRO_FADING" if genre == "BALLAD" else "OUTRO_GROOVE"
+    return [intro, (4, 16, body), (16, 24, "VERSE_VOCAL" if vocal else body), (24, 32, tail)]
+
+
+def vc108_sub_bass_dbfs(pcm, rate):
+    """Hann-windowed RMS below 120 Hz, without DC, from stereo PCM16."""
+    samples = pcm.astype(np.float64) / 32768
+    taper = np.hanning(len(samples))
+    weighted = (samples - np.mean(samples, axis=0)) * taper[:, None]
+    spectrum = np.fft.rfft(weighted, axis=0)
+    sub = spectrum[1:math.ceil(120 * len(samples) / rate)]
+    power = 2 * np.mean(np.sum(np.abs(sub) ** 2, axis=0)) / (len(samples) * np.sum(taper ** 2))
+    return 10 * math.log10(max(power, 1e-12))
+
+
+def _vc108_track(directory, track_id, spec, incoming, seed):
+    bpm, key, root, genre, energy, bass_scale, vocal = spec
+    light_rnb = genre == "RNB" and bass_scale < .2
+    keys_gain = 1.55 if light_rnb else 1.
+    keys_decay = .60 if light_rnb else 1.
+    beat_seconds = 60 / bpm
+    frame_at = lambda beat: round(beat * beat_seconds * SR)
+    ms_at = lambda beat: round(frame_at(beat) * 1000 / SR)
+    duration = ms_at(128)
+    sections = _vc108_structure(genre, vocal, incoming)
+    lyrics = [(4, 7), (9, 12), (14, 17), (20, 22)] if vocal else []
+    if vocal and not incoming and genre == "POP":
+        lyrics += [(24, 26.5), (27, 29.5)]
+    lyric_spans = [{"startMs": ms_at(first * 4), "endMs": ms_at(last * 4)} for first, last in lyrics]
+    wav_path = directory / f"{track_id}.wav"
+    digest = hashlib.sha256()
+    energy_curve, bass_curve, chroma = [], [], []
+    rng = np.random.default_rng(seed)
+    minor = key.endswith("A")
+    progression = (0, 8, 3, 10) if minor else (0, 7, 9, 5)
+    thirds = (3, 4, 4, 4) if minor else (4, 4, 3, 4)
+    with wave.open(str(wav_path), "wb") as wav:
+        wav.setparams((2, 2, SR, 0, "NONE", "not compressed"))
+        for beat in range(128):
+            bar = beat / 4
+            role = next(role for first, end, role in sections if first <= bar < end)
+            t = np.arange(frame_at(beat + 1) - frame_at(beat)) / SR
+            on = np.minimum(1., t / .007)
+            off = np.minimum(1., (beat_seconds - t) / .014).clip(0.)
+            envelope = on * off
+            chord_index = int(bar) // 2 % 4
+            chord_root = root + progression[chord_index]
+            bass_note = chord_root - 12 if chord_root > 47 else chord_root
+            pitched = role != "INTRO_PERCUSSIVE"
+            bed = role != "BREAKDOWN_BEATLESS"
+            swell = .70 + .30 * (bar - 20) / 8 if role == "BUILDUP_RISING" else 1.
+            if role == "OUTRO_FADING":
+                swell *= max(.12, 1. - .102 * (bar - 24))
+            noise = rng.standard_normal(t.size)
+            kick = np.zeros(t.size)
+            if bed and genre != "BALLAD" and (genre not in {"RNB", "DUBSTEP"} or beat % 4 in (0, 2)):
+                kick = .38 * (0.55 + .45 * energy) * np.sin(2 * np.pi * (52 * t + 2 * (1 - np.exp(-t / .021)))) * np.exp(-t / .035) * on
+                if light_rnb:
+                    kick *= .2
+            snare = .055 * noise * np.exp(-t / .031) * on if bed and beat % 4 in ((2,) if genre == "DUBSTEP" else (1, 3)) else 0.
+            hat_time = np.mod(t, beat_seconds / (4 if role == "BUILDUP_RISING" else 2))
+            hat = .016 * noise * np.exp(-hat_time / .014) * np.minimum(1., hat_time / .0015) if bed and genre != "BALLAD" else 0.
+            sub = np.zeros(t.size)
+            if pitched and bed:
+                sub = (.13 * bass_scale * np.sin(2 * np.pi * midi_to_freq(bass_note) * t) * envelope
+                       * (.68 + .32 * np.sin(2 * np.pi * t / beat_seconds) ** 2))
+                if genre == "DUBSTEP":
+                    sub *= .65 + .35 * np.sin(2 * np.pi * t * (3 if beat % 4 < 2 else 6))
+            left = swell * (kick + sub + snare + hat)
+            right = swell * (kick + sub + snare - .55 * hat)
+            bins = np.zeros(12)
+            if pitched:
+                for voice, interval in enumerate((0, thirds[chord_index], 7)):
+                    note = chord_root + 12 + interval
+                    hz = midi_to_freq(note)
+                    pluck = np.exp(-t * (3.5 + voice) * keys_decay) if genre in {"BALLAD", "RNB"} else .70 + .30 * np.sin(np.pi * t / beat_seconds) ** 2
+                    tone = (.077 * keys_gain / (1 + voice * .28) * (np.sin(2 * np.pi * hz * t)
+                            + .23 * np.sin(4 * np.pi * hz * t)) * pluck * envelope * swell)
+                    left += tone * (1. - .17 * voice)
+                    right += tone * (.63 + .16 * voice)
+                    bins[note % 12] += 1. / (1 + .4 * voice)
+            if any(first <= bar < end for first, end in lyrics):
+                lead = chord_root + (24 if beat % 4 < 2 else 24 + thirds[chord_index])
+                phase = 2 * np.pi * (midi_to_freq(lead) * t + .20 * np.sin(2 * np.pi * 5 * t))
+                voice = (.104 * np.sin(phase) + .056 * np.sin(3 * phase) + .026 * np.sin(5 * phase)) * envelope
+                voice *= swell * (.55 + .45 * np.sin(np.pi * t / beat_seconds) ** 2)
+                left += voice
+                right += voice * .92
+                bins[lead % 12] += .6
+            pcm16 = np.rint(np.column_stack((left, right)) * 32768).clip(-32768, 32767).astype("<i2")
+            wav.writeframesraw(pcm16.tobytes())
+            digest.update((pcm16.astype("<f4") / np.float32(32768)).tobytes())
+            bass_curve.append(round(vc108_sub_bass_dbfs(pcm16, SR), 3))
+            energy_curve.append(round(float(np.sqrt(np.mean((left * left + right * right) / 2))), 5))
+            chroma.append(np.round(bins / max(1e-9, np.linalg.norm(bins)), 5).tolist())
+
+    interval = lambda first, end: {"startMs": ms_at(first * 4), "endMs": ms_at(end * 4)}
+    types = {"INTRO_PERCUSSIVE": "INTRO", "INTRO_SPARSE": "INTRO", "CHORUS_VOCAL": "CHORUS",
+             "VERSE_VOCAL": "VERSE", "DROP_PEAK": "DROP", "BUILDUP_RISING": "BUILD",
+             "BREAKDOWN_BEATLESS": "BREAKDOWN", "OUTRO_GROOVE": "OUTRO", "OUTRO_FADING": "FADE_OUT"}
+    spans = [dict(interval(first, end), startBar=first, endBar=end, role=role, confidence=.98)
+             for first, end, role in sections]
+    labels = [dict(interval(first, end), startBar=first, endBar=end, type=types[role], confidence=.98,
+                   energy=float(np.mean(energy_curve[first * 4:end * 4])) * 6, bass=bass_scale if role != "INTRO_PERCUSSIVE" else 0.,
+                   vocal=.8 if "VOCAL" in role else 0., loopable=role in {"INTRO_PERCUSSIVE", "OUTRO_GROOVE", "DROP_PEAK"})
+              for first, end, role in sections]
+    integrated_lufs, _ = vc108_wav_loudness(wav_path)
+    analysis = {
+        "trackId": track_id, "contentHash": digest.hexdigest(), "durationMs": duration, "analysisLevel": "FULL",
+        "bpm": bpm, "gridConfidence": .98, "beatsMs": [ms_at(beat) for beat in range(128)],
+        "downbeatsMs": [ms_at(beat) for beat in range(0, 128, 4)], "keyCamelot": key, "keyConfidence": .98,
+        "integratedLufs": integrated_lufs, "energyCurve": [min(1., value * 6) for value in energy_curve],
+        "vocalPresence50fps": [.94 if any(span["startMs"] <= tick * 20 < span["endMs"] for span in lyric_spans) else .02
+                               for tick in range(math.ceil(duration / 20))],
+        "vocalCoverageMs": [{"startMs": 0, "endMs": duration}],
+        "perBeatSubBassRmsDb": bass_curve, "perBeatChroma": chroma, "phraseSpans": spans, "lyricSpans": lyric_spans,
+        "minSafeExitMs": ms_at(24 * 4), "recommendedCueInMs": 0, "beatsPerBar": 4,
+        "modelVersions": {"source": "vc108-golden-synth-v1"},
+        "structure": {"sections": labels, "phrases": [{"timeMs": ms_at(bar * 4), "barIndex": bar} for bar in range(0, 32, 4)],
+                      "phraseLenBars": 4, "phraseConfidence": .98, "labelConfidence": .98,
+                      "drops": [{"timeMs": ms_at(first * 4), "barIndex": first} for first, _, role in sections if role == "DROP_PEAK"],
+                      "builds": [interval(first, end) for first, end, role in sections if role == "BUILDUP_RISING"],
+                      "breakdowns": [interval(first, end) for first, end, role in sections if role == "BREAKDOWN_BEATLESS"],
+                      "mode": "minor" if minor else "major"},
+    }
+    analysis_path = wav_path.with_suffix(".analysis.json")
+    analysis_path.write_text(json.dumps(analysis, allow_nan=False) + "\n")
+    if lyric_spans:
+        def stamp(ms):
+            return f"{ms // 60000:02d}:{ms // 1000 % 60:02d}.{ms % 1000:03d}"
+
+        wav_path.with_suffix(".lrc").write_text("".join(
+            f"[{stamp(span['startMs'])}]Synthetic vocal phrase {index}\n[{stamp(span['endMs'])}]\n"
+            for index, span in enumerate(lyric_spans, 1)))
+    return {"wav": wav_path, "analysis": analysis_path, "genre": genre}
+
+
+def vc108_wav_loudness(path):
+    result = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-i", str(path),
+                             "-af", "ebur128=peak=true:framelog=verbose", "-f", "null", "-"],
+                            capture_output=True, text=True, check=True)
+    summary = result.stderr.rsplit("Summary:", 1)[-1]
+    integrated = re.search(r"\bI:\s+(-?\d+(?:\.\d+)?)\s+LUFS", summary)
+    peak = re.search(r"\bPeak:\s+(-?\d+(?:\.\d+)?)\s+dBFS", summary)
+    if not integrated or not peak:
+        raise ValueError(f"No finite EBU R128 integrated loudness/true peak for {path}")
+    return float(integrated[1]), float(peak[1])
+
+
+def vc108_wav_sub_bass(path, overlap_ms):
+    with wave.open(str(path), "rb") as wav:
+        rate = wav.getframerate()
+        if wav.getsampwidth() != 2 or wav.getnchannels() != 2:
+            raise ValueError(f"Expected stereo PCM16: {path}")
+        block = rate // 10
+        count = min(wav.getnframes(), round(overlap_ms * rate / 1000)) // block
+        if count == 0:
+            raise ValueError(f"No full sub-bass window in overlap of {path}")
+        windows = [vc108_sub_bass_dbfs(np.frombuffer(wav.readframes(block), dtype="<i2").reshape(-1, 2), rate)
+                   for _ in range(count)]
+    return max(windows), min(windows)
+
+
+def generate_vc108_pair(directory, pair_id):
+    directory.mkdir(parents=True, exist_ok=True)
+    seed = int.from_bytes(hashlib.sha256(pair_id.encode()).digest()[:8], "big")
+    return tuple(_vc108_track(directory, side, spec, index == 1, seed + index)
+                 for index, (side, spec) in enumerate(zip(("a", "b"), VC108_PAIR_SPECS[pair_id])))
 
 
 def midi_to_freq(m: float) -> float:

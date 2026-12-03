@@ -16,6 +16,8 @@ import com.music.bitchord.playback.djmix.PlaybackPlanConcretizer
 import com.music.bitchord.playback.loopmix.LoopRegion
 import com.music.bitchord.playback.loopmix.PlaybackGeometryQualification
 import com.music.bitchord.playback.smart.LoopMix
+import com.music.bitchord.playback.smart.SongMap
+import com.music.bitchord.playback.smart.TrackAnalysis
 import com.music.bitchord.playback.smart.choreo.ChoreoCaps
 import com.music.bitchord.playback.smart.choreo.PlaybackChoreoPreparation
 import com.music.bitchord.playback.smart.choreo.DjLevel as PlaybackDjLevel
@@ -31,7 +33,11 @@ import kotlin.system.exitProcess
 object AuditionPlanDriver {
     @JvmStatic fun main(args: Array<String>) { exitProcess(run(args)) }
 
-    fun run(args: Array<String>, output: PrintStream = System.out, errors: PrintStream = System.err): Int = try {
+    fun run(args: Array<String>, output: PrintStream = System.out, errors: PrintStream = System.err): Int =
+        if (args.firstOrNull() == "--vc108") Vc108AuditionCli.run(args.drop(1).toTypedArray(), output, errors)
+        else runLegacy(args, output, errors)
+
+    private fun runLegacy(args: Array<String>, output: PrintStream, errors: PrintStream): Int = try {
         val options = cliOptions(args, setOf("help", "plan-only", "assume-stems", "require-stems", "no-cache"))
         if ("help" in options) {
             output.println("AuditionPlanDriver --out-analysis A.json --in-analysis B.json --out-pcm A.f32 --in-pcm B.f32 --out script.json " +
@@ -51,7 +57,7 @@ object AuditionPlanDriver {
         val production: AnalysisPipeline.ProductionAnalysis? = null,
     )
     private data class LoadedStems(val manifest: StemManifest, val files: Map<StemKind, File>)
-    private data class Materialization(
+    internal data class Materialization(
         val plan: TransitionPlanV1, val geometry: RenderGeometryV1,
         val outRegion: AudioRegionRef, val inRegion: AudioRegionRef,
     )
@@ -74,7 +80,7 @@ object AuditionPlanDriver {
         return null
     }
 
-    private fun <T> requireOk(result: MixOutcome<T>, operation: String): T = when (result) {
+    internal fun <T> requireOk(result: MixOutcome<T>, operation: String): T = when (result) {
         is MixOutcome.Ok -> result.value
         is MixOutcome.Refused -> error("$operation refused ${result.reason}: ${result.detail}")
         is MixOutcome.Failed -> error("$operation failed ${result.kind}: ${result.message}")
@@ -273,6 +279,15 @@ object AuditionPlanDriver {
     ): Materialization {
         val outProduction = checkNotNull(out.production) { "Full OUT production analysis/maps are required; V3 is insufficient" }
         val inProduction = checkNotNull(inn.production) { "Full IN production analysis/maps are required; V3 is insufficient" }
+        return materialize(frozen, recipe, outProduction.analysis, inProduction.analysis, outProduction.songMap,
+            inProduction.songMap, out.pcm, inn.pcm, (options["position-ms"] ?: "0").toLong(), "require-stems" in options)
+    }
+
+    internal fun materialize(
+        frozen: TransitionPlanV1, recipe: RecipeV2, outAnalysis: TrackAnalysis, inAnalysis: TrackAnalysis,
+        outMap: SongMap?, inMap: SongMap?, outAudio: WavReader.Stereo, inAudio: WavReader.Stereo,
+        positionMs: Long, stemsExpected: Boolean, freezeVc108Rates: Boolean = false,
+    ): Materialization {
         val level = PlaybackDjLevel.valueOf(frozen.djLevel.name)
         val configuration = PlaybackChoreoPreparation.Configuration(
             enabled = true, overridePhraseScripts = true, retimeEntry = true,
@@ -281,14 +296,14 @@ object AuditionPlanDriver {
         val history = PlaybackChoreoPreparation.History(moves = emptyList(), recipes = emptyList())
         val input = PlaybackPlanConcretizer.Input(
             outId = frozen.outTrackId, inId = frozen.inTrackId,
-            outAnalysis = outProduction.analysis, inAnalysis = inProduction.analysis,
-            outSongMap = outProduction.songMap, inSongMap = inProduction.songMap,
+            outAnalysis = outAnalysis, inAnalysis = inAnalysis,
+            outSongMap = outMap, inSongMap = inMap,
             sungOut = null, sungIn = null, djLevel = level, sampleRate = 48_000,
-            positionSec = (options["position-ms"] ?: "0").toLong() / 1000.0,
-            albumOrder = false, stemsExpected = "require-stems" in options, preferNoStemVariant = "require-stems" !in options, caps = ChoreoCaps.ALL,
+            positionSec = positionMs / 1000.0,
+            albumOrder = false, stemsExpected = stemsExpected, preferNoStemVariant = !stemsExpected, caps = ChoreoCaps.ALL,
         )
         val concrete = checkNotNull(PlaybackPlanConcretizer.buildConcreteFromPlanV1(
-            frozen, input, outProduction.analysis.duration, inProduction.analysis.duration, configuration, history,
+            frozen, input, outAnalysis.duration, inAnalysis.duration, configuration, history,
         )) { "Production concretization returned no plan" }
         val plan = checkNotNull(concrete.plan) {
             "Production concretization refused ${concrete.refusalReason}: ${concrete.fallbackReason}"
@@ -305,28 +320,30 @@ object AuditionPlanDriver {
         }
         val clock = LoopMix.Clock(plan)
         val knots = PlaybackChoreoPreparation.knotsFor(
-            plan, clock, 48_000, outProduction.analysis, inProduction.analysis, concrete.straightRateMode, level,
+            plan, clock, 48_000, outAnalysis, inAnalysis, concrete.straightRateMode, level,
         )
         val handoffRefusal = PlaybackGeometryQualification.qualifyHandoffKnots(plan, clock, 48_000, knots)
         require(handoffRefusal == null) { "Production handoff geometry refused: $handoffRefusal" }
         val crown = PlaybackGeometryQualification.qualifyCrownKnots(plan, clock, 48_000, knots)
         require(crown.accepted) { "Production crown geometry refused: ${crown.refusal}" }
         val bounds = PlaybackGeometryQualification.decodeRequirements(
-            plan, 48_000, outProduction.analysis, inProduction.analysis, concrete.straightRateMode, level,
+            plan, 48_000, outAnalysis, inAnalysis, concrete.straightRateMode, level,
         )
-        val outPcm = decodeRegion(out.pcm, bounds.outFrom, bounds.outTo)
-        val inPcm = decodeRegion(inn.pcm, bounds.inFrom, bounds.inTo)
+        val outPcm = decodeRegion(outAudio, bounds.outFrom, bounds.outTo)
+        val inPcm = decodeRegion(inAudio, bounds.inFrom, bounds.inTo)
         val coverage = PlaybackGeometryQualification.preparedCoverageRefusal(
-            plan, 48_000, outPcm, inPcm, outProduction.analysis, bounds,
+            plan, 48_000, outPcm, inPcm, outAnalysis, bounds,
         )
         require(coverage == null && PlaybackGeometryQualification.coversHandoffPcm(plan, 48_000, knots, outPcm, inPcm)) {
             "Production prepared PCM refused: ${coverage ?: "handoff coverage"}"
         }
         val inLevel = PlaybackGeometryQualification.regionalIncomingLevel(plan, outPcm, inPcm, 48_000, 1f)
-        val geometry = CanonicalGeometryBuilder.canonicalGeometry(
+        val rawGeometry = CanonicalGeometryBuilder.canonicalGeometry(
             plan, clock, knots, outPcm, inPcm, 48_000, inLevel,
             highQuality = true, outStopAtSec = PlaybackChoreoPreparation.outgoingStopAt(plan, clock),
         )
+        val geometry = if (freezeVc108Rates) RecipeInterpreter.freezeVc108DeckRates(runtimeFrozen, rawGeometry, 48_000)
+            else rawGeometry
         val (outRef, inRef) = CanonicalGeometryBuilder.canonicalRegionRefs(
             runtimeFrozen.outTrackId, runtimeFrozen.inTrackId, outPcm, inPcm, 48_000, geometry,
         )
@@ -347,7 +364,7 @@ object AuditionPlanDriver {
         return region.copy(pcmPath = writeSlice(deck.pcm, setup, target).absolutePath)
     }
 
-    private fun writeSlice(audio: WavReader.Stereo, setup: DeckRenderSetupV1, file: File): File {
+    internal fun writeSlice(audio: WavReader.Stereo, setup: DeckRenderSetupV1, file: File): File {
         val first = (setup.regionStartSec * audio.sampleRate).roundToLong()
         require(abs(first - setup.regionStartSec * audio.sampleRate) <= 0.5 && first >= 0 && first + setup.frameCount <= audio.frames) { "Decoded PCM does not cover frozen region" }
         WavReader.writeStereoPcm(file, WavReader.Stereo(audio.left.copyOfRange(first.toInt(), first.toInt() + setup.frameCount),
