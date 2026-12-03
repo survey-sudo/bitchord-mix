@@ -150,19 +150,22 @@ internal interface LoopDriverHost {
     val routingEvidenceKeys: MutableSet<String>
     fun nativeRouteFields(plan: LoopMix.Plan, coarseDecline: Boolean? = null): Map<String, Any?>
     fun nativeSessionRouteFields(session: LoopMixSession, coarseDecline: Boolean? = null): Map<String, Any?>
+    // Defaults mirror MixEventRouter's contract: an omitted context means the current
+    // opportunity. Defaulting to null silently dropped every loop arm/fallback event
+    // because the router suppresses refusals whose context is not the live opportunity.
     fun routeRefusal(
         name: String,
         reason: String,
         stage: String,
         technique: String,
         destination: String? = null,
-        context: Opportunity? = null,
-        revision: Int = 0,
+        context: Opportunity? = opportunity,
+        revision: Int = planRevision,
         generation: Int? = null,
         coarseDecline: Boolean? = null,
     )
-    fun preparedRoute(route: Map<String, Any?>, context: Opportunity? = null, revision: Int = 0, generation: Int? = null)
-    fun mixEvent(name: String, fields: Map<String, Any?>, context: Opportunity? = null)
+    fun preparedRoute(route: Map<String, Any?>, context: Opportunity? = opportunity, revision: Int = planRevision, generation: Int? = null)
+    fun mixEvent(name: String, fields: Map<String, Any?>, context: Opportunity? = opportunity)
 }
 
 /**

@@ -14,7 +14,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 RECIPE_DIR = ROOT / "djmix-core/src/commonMain/resources/recipes"
-RECIPE_IDS = tuple(f"{prefix}{i}" for prefix, count in (("S", 6), ("C", 9), ("F", 11)) for i in range(1, count + 1))
+# vc104: canonical catalog is F1..F12 plus the F_LOOP_CARRY signature move (28 ids).
+RECIPE_IDS = (
+    *(f"{prefix}{i}" for prefix, count in (("S", 6), ("C", 9), ("F", 12)) for i in range(1, count + 1)),
+    "F_LOOP_CARRY",
+)
 LEVELS = ("SUBTLE", "CLUB", "FESTIVAL")
 AUTO_IDS = tuple(f"AUTO-{level}" for level in LEVELS)
 
@@ -42,7 +46,7 @@ def requested_recipes(value: str | list[str] | tuple[str, ...]) -> list[str]:
         expanded = RECIPE_IDS if rid == "ALL" else AUTO_IDS if rid == "AUTO" else (rid,)
         for selected in expanded:
             if selected not in CATALOG and selected not in AUTO_IDS:
-                raise ValueError(f"Unknown recipe ID {selected!r}; use ALL or S1..S6, C1..C9, F1..F11")
+                raise ValueError(f"Unknown recipe ID {selected!r}; use ALL or S1..S6, C1..C9, F1..F12, F_LOOP_CARRY")
             if selected not in result:
                 result.append(selected)
     if not result:

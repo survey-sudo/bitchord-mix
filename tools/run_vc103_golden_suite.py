@@ -470,7 +470,8 @@ def compute_beat_lag_ms(deck_a: np.ndarray, deck_b: np.ndarray, sr: int, out_bpm
 
 
 def render_overlap_solos(
-    pdir: Path, script: dict[str, Any], renderer: Path, plan: dict[str, Any] | None = None
+    pdir: Path, script: dict[str, Any], renderer: Path, plan: dict[str, Any] | None = None,
+    *, preserve_loop_seam: bool = False,
 ) -> dict[str, Any]:
     """Render stretched Deck A / Deck B alone across the TRUE overlap window.
 
@@ -541,7 +542,8 @@ def render_overlap_solos(
                 geom_deck["levelGain"] = gain
         # No LOW_DB / HIGH_PASS_HZ / LOW_PASS_HZ / MID_DB masking.
         s["envelopes"] = json.loads(json.dumps(flat_envelopes))
-        s["fxParams"] = {}
+        loop = s.get("fxParams", {}).get("loop") if preserve_loop_seam else None
+        s["fxParams"] = {"loop": loop} if loop else {}
         s["stems"] = []
         return s
 

@@ -523,13 +523,16 @@ object PlaybackPlanConcretizer {
         val barSec = 4.0 * outBeatSec
         val bars = overlapBars
         if (bars !in 1..16) return null
-        val loopBars = listOf(4, 2, 1).firstOrNull { it <= overlapBars && exitSec + it * barSec <= outDur + 0.05 } ?: return null
+        // vc104: only clean 2- or 4-bar loops. A 1-bar loop is too short to read as a musical
+        // hold and tends to flam the seam; the native renderer's 12 ms default seam
+        // (loop_mix_renderer.cpp kLoopSeamSeconds, clamped [12,32] ms) provides the crossfade.
+        val loopBars = listOf(4, 2).firstOrNull { it <= overlapBars && exitSec + it * barSec <= outDur + 0.05 } ?: return null
         val enter = if (bars >= 4) 1 else 0
         val exit = if (bars >= 2) 1 else 0
         val availableOutTailSec = (outDur - (exitSec + loopBars * barSec) - 0.5).coerceAtLeast(0.0)
         val echoTailSec = outEchoTailSeconds(v1, input, outBeatSec, availableOutTailSec, looping = true)
         val placed = LoopMix.Plan(
-            out = LoopMix.Pick(exitSec, exitSec + loopBars * barSec, loopBars * 4, outBeatSec, clockBpm, 0.0, LoopMix.Check.MASK),
+            out = LoopMix.Pick(exitSec, exitSec + loopBars * barSec, loopBars, outBeatSec, clockBpm, 0.0, LoopMix.Check.MASK),
             inn = LoopMix.Pick(entrySec, entrySec, 0, 60.0 / inBpm, inBpm, 0.0, LoopMix.Check.MASK),
             fold = inBpm / alignTempoOctave(outBpm, inBpm),
             enterBars = enter,

@@ -41,13 +41,13 @@ class RecipeCoverageAndVarietyTest {
     }
 
     @Test
-    fun bundled27RecipesAndBuiltInDescriptorsCoverEachRequiredFxFamily() {
+    fun bundled28RecipesAndBuiltInDescriptorsCoverEachRequiredFxFamily() {
         val descriptors = BuiltInRecipeCatalog.entries
         assertEquals(expectedIds, descriptors.map { it.id })
         assertCoverage(descriptors, "built-in descriptors")
 
         val recipes = bundledRecipes()
-        assertEquals(27, recipes.size)
+        assertEquals(28, recipes.size)
         val expectedDisabled = setOf("C6", "C8", "C9", "F2", "F5", "F6", "F7", "F9", "F10")
         assertEquals(expectedDisabled, recipes.filterNot { it.enabled }.map { it.id }.toSet())
         assertEquals(expectedDisabled, descriptors.filterNot { it.enabled }.map { it.id }.toSet())
@@ -213,5 +213,5 @@ class RecipeCoverageAndVarietyTest {
         )
     }
 
-    private val expectedIds = (1..6).map { "S$it" } + (1..9).map { "C$it" } + (1..12).map { "F$it" }
+    private val expectedIds = (1..6).map { "S$it" } + (1..9).map { "C$it" } + (1..12).map { "F$it" } + listOf("F_LOOP_CARRY")
 }

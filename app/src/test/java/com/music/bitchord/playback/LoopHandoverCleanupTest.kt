@@ -144,9 +144,25 @@ class LoopHandoverCleanupTest {
             inPort.publishPosition(inn.position * 1000, now, inPort.generation, inPort.clockEpoch)
         }
 
-        private fun field(name: String) = CrossfadeController::class.java.getDeclaredField(name).apply { isAccessible = true }
-        fun set(name: String, value: Any) { field(name).set(controller, value) }
-        fun get(name: String): Any? = field(name).get(controller)
+        // vc103 One-Brain cutover: executedRoute (and other routing state) is a forwarding
+        // property backed by MixEventRouter, with no backing field on CrossfadeController.
+        private val eventRouter: Any by lazy {
+            CrossfadeController::class.java.getDeclaredField("mixEventRouter")
+                .apply { isAccessible = true }.get(controller)
+        }
+        private fun field(name: String): java.lang.reflect.Field =
+            runCatching { CrossfadeController::class.java.getDeclaredField(name).apply { isAccessible = true } }.getOrNull()
+                ?: runCatching { eventRouter.javaClass.getDeclaredField(name).apply { isAccessible = true } }.getOrNull()
+                ?: error("no field '$name' on CrossfadeController or MixEventRouter")
+        private fun fieldOwner(name: String): Pair<Any, java.lang.reflect.Field> {
+            declaredField(CrossfadeController::class.java, name)?.let { return controller to it }
+            declaredField(eventRouter.javaClass, name)?.let { return eventRouter to it }
+            error("no field '$name' on CrossfadeController or MixEventRouter")
+        }
+        private fun declaredField(type: Class<*>, name: String) =
+            runCatching { type.getDeclaredField(name).apply { isAccessible = true } }.getOrNull()
+        fun set(name: String, value: Any) = fieldOwner(name).let { (owner, field) -> field.set(owner, value) }
+        fun get(name: String): Any? = fieldOwner(name).let { (owner, field) -> field.get(owner) }
         fun invoke(name: String = "finishLoop") {
             invocationStart = System.nanoTime()
             CrossfadeController::class.java.getDeclaredMethod(name).apply { isAccessible = true }.invoke(controller)

@@ -1,0 +1,83 @@
+package com.music.bitchord.playback.djmix
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * vc104 PR-4 objective 2: the process-wide [DjmixHeavyJobLock] must serialise whole-track
+ * analysis, SCNet stem separation and native session preparation so their peak RSS never
+ * overlaps (the POCO F6 LMK force-close failure mode).
+ */
+class DjmixHeavyJobLockTest {
+
+    @Test
+    fun analysisStemAndPrepJobsNeverOverlap() {
+        val active = AtomicInteger(0)
+        val maxActive = AtomicInteger(0)
+        val overlaps = AtomicInteger(0)
+        // Simulated job kinds exactly as wired in production: analysis pass, SCNet separation,
+        // and native renderer/session preparation.
+        val kinds = listOf("analysis", "scnet", "prep")
+        val iterations = 60
+        val start = CountDownLatch(1)
+        val threads = kinds.map { kind ->
+            Thread({
+                start.await()
+                repeat(iterations) {
+                    DjmixHeavyJobLock.withHeavyJobLock {
+                        val now = active.incrementAndGet()
+                        if (now > 1) overlaps.incrementAndGet()
+                        maxActive.updateAndGet { previous -> maxOf(previous, now) }
+                        // Hold long enough that a missing lock would overlap on any scheduler.
+                        Thread.sleep(1L)
+                        active.decrementAndGet()
+                    }
+                }
+            }, "heavy-$kind")
+        }
+        threads.forEach { it.start() }
+        start.countDown()
+        threads.forEach { it.join(30_000L) }
+
+        assertEquals("three heavy-job kinds overlapped", 0, overlaps.get())
+        assertEquals("exactly one heavy job may run at a time", 1, maxActive.get())
+        assertEquals(0, active.get())
+    }
+
+    @Test
+    fun tryLockRefusesWhileAnotherHeavyJobRuns() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val holder = Thread({
+            DjmixHeavyJobLock.withHeavyJobLock {
+                entered.countDown()
+                release.await(5, TimeUnit.SECONDS)
+            }
+        }, "heavy-holder")
+        holder.start()
+        try {
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            assertTrue(DjmixHeavyJobLock.held)
+            assertNull("a busy heavy slot must not be entered", DjmixHeavyJobLock.tryWithHeavyJobLock { "ran" })
+        } finally {
+            release.countDown()
+            holder.join(5_000L)
+        }
+        assertEquals("ran", DjmixHeavyJobLock.tryWithHeavyJobLock { "ran" })
+        assertTrue(!DjmixHeavyJobLock.held)
+    }
+
+    @Test
+    fun lockIsReentrantOnTheOwningThread() {
+        val result = DjmixHeavyJobLock.withHeavyJobLock {
+            assertTrue(DjmixHeavyJobLock.heldByCurrentThread)
+            DjmixHeavyJobLock.withHeavyJobLock { 42 }
+        }
+        assertEquals(42, result)
+    }
+}

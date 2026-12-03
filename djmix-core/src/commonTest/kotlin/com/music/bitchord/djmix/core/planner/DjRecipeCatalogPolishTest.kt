@@ -440,7 +440,8 @@ class DjRecipeCatalogPolishTest {
             inTrack = base.inTrack.copy(energyCurve = listOf(0.78f)),
         )
         val plan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.plan(request)).value
-        assertTrue(plan.recipeId in setOf("F1", "F3", "F4", "F8", "F11", "C5", "C7"), plan.recipeId)
+        // vc104: F_LOOP_CARRY (loop-stem carry) is a legitimate expressive-craft festival move.
+        assertTrue(plan.recipeId in setOf("F1", "F3", "F4", "F8", "F11", "C5", "C7", "F_LOOP_CARRY"), plan.recipeId)
     }
 
     @Test

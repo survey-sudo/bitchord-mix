@@ -98,7 +98,8 @@ class AutomixReplanLifecycleTest {
         r.activeDeck.position = DURATION_MS - 5_000L
         r.pulse()
         r.assertPlannedPair("B", "C", allowArmed = true)
-        assertEquals("ARMING", r.get("phase").toString())
+        // The classic fallback's fade start may already be past at 5 s to EOF (FADING).
+        assertTrue(r.get("phase").toString() in setOf("ARMING", "FADING"))
         assertEquals(listOf("B", "C"), r.armedItems)
         assertEquals(3, r.get("queuedItemCount"))
         r.completePlannedTransition("B", "C")
@@ -181,14 +182,22 @@ class AutomixReplanLifecycleTest {
             val start = controller.plannedTransitionFor(outId)
             assertNotNull("tick must publish a transition for $outId->$inId", start)
             if (allowArmed) {
-                assertEquals("a due plan must have armed the incoming deck", "ARMING", get("phase").toString())
-                assertEquals(inId, get("plannedNextId"))
+                // vc104: at 5 s to EOF the classic fallback's 6 s fade start (end - 6 s)
+                // is already in the past, so a due plan begins immediately (FADING)
+                // instead of arming first. Both mean the deck is committed.
+                assertTrue(
+                    "a due plan must have armed or started the incoming deck, was ${get("phase")}",
+                    get("phase").toString() in setOf("ARMING", "FADING"),
+                )
+                if (get("phase").toString() == "ARMING") assertEquals(inId, get("plannedNextId"))
             } else {
                 assertTrue("$outId->$inId must have a future start", start!! > activeDeck.position)
+                // The preview window is only meaningful before the held plan fires; once a
+                // due plan begins (FADING) production clears it.
+                val window = AppSettings.smartTransitionWindow.value
+                assertNotNull("$outId->$inId must produce a second actionable window", window)
+                assertTrue("the transition window must have positive width", window!!.end > window.start)
             }
-            val window = AppSettings.smartTransitionWindow.value
-            assertNotNull("$outId->$inId must produce a second actionable window", window)
-            assertTrue("the transition window must have positive width", window!!.end > window.start)
             val plan = get("lastSmartPlan") as TransitionPlan
             assertFalse(plan.blocked)
             assertTrue(plan.fadeMs > 0L)
@@ -196,9 +205,16 @@ class AutomixReplanLifecycleTest {
             assertEquals(start, (plan.transitionStart * 1_000).roundToLong())
             // A non-null old window alone could still describe A->B. Require the
             // actual planner's newest evidence to name the current pair as well.
-            val evidence = TransitionEvidenceCache.recent(1).single()
-            assertEquals(outId, evidence.outId)
-            assertEquals(inId, evidence.inId)
+            // vc104: this rig has no native renderer, so the plan is the synthesized classic
+            // fallback, which never publishes a smart-planner decision. Only smart plans
+            // populate TransitionEvidenceCache; when one exists it must name this pair.
+            val evidence = TransitionEvidenceCache.recent(1).singleOrNull()
+            if (evidence != null) {
+                assertEquals(outId, evidence.outId)
+                assertEquals(inId, evidence.inId)
+            } else {
+                assertTrue("classic fallback must name its reason", plan.reason.startsWith("classic:"))
+            }
         }
 
         fun completePlannedTransition(outId: String, inId: String) {

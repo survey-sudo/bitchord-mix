@@ -182,10 +182,12 @@ class StemSeparatorTest {
         val first = assertNotNull(separator.forTrack("song").separate(l, r, 8_000, 10.0))
         assertEquals(1, engine.calls)
 
-        // Exact repeat: served from memory, the stored stems themselves.
+        // Exact repeat: served from memory (int16 + scale), no re-inference. vc104 PR-4 stores the
+        // cache quantised, so the decoded copy matches within half an LSB rather than by identity.
         val again = assertNotNull(separator.forTrack("song").separate(l, r, 8_000, 10.0))
         assertEquals(1, engine.calls)
-        assertSame(first.left[StemKind.VOCALS], again.left[StemKind.VOCALS])
+        assertEquals(first.left.getValue(StemKind.VOCALS)[100], again.left.getValue(StemKind.VOCALS)[100], 1e-4f)
+        assertEquals(first.left.getValue(StemKind.VOCALS).size, again.left.getValue(StemKind.VOCALS).size)
 
         // A later, shorter window of the same decode (prefetch -> loop mix): sliced, no inference.
         val offset = 8_000 // 1 s in
@@ -193,7 +195,7 @@ class StemSeparatorTest {
         val subRight = r.copyOfRange(offset, offset + 3 * 8_000)
         val sub = assertNotNull(separator.forTrack("song").separate(subLeft, subRight, 8_000, 11.0))
         assertEquals(1, engine.calls)
-        assertEquals(first.left.getValue(StemKind.BASS)[offset + 5], sub.left.getValue(StemKind.BASS)[5])
+        assertEquals(first.left.getValue(StemKind.BASS)[offset + 5], sub.left.getValue(StemKind.BASS)[5], 1e-4f)
         assertMixtureConsistent(sub, subLeft, subRight)
 
         // Same window timing but different audio (a re-decode that landed elsewhere): recomputed.

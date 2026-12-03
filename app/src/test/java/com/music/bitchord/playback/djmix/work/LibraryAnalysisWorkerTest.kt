@@ -154,10 +154,35 @@ class LibraryAnalysisWorkerTest {
 
     @Test
     fun constraintsRequireChargingIdleAndBatteryNotLow() {
-        val constraints: Constraints = LibraryAnalysisWorker.constraints()
-        assertTrue("library job must require charging", constraints.requiresCharging())
-        assertTrue("library job must require device idle", constraints.requiresDeviceIdle())
-        assertTrue("library job must require battery not low", constraints.requiresBatteryNotLow())
+        // WorkManager 2.10.1's Constraints.Builder.build() drops requiresDeviceIdle when
+        // Build.VERSION.SDK_INT < 23. The JVM unit-test stub reports 0, so emulate a real
+        // device SDK (API 34) for this assertion; production devices are always >= 23.
+        withSdkInt(34) {
+            val constraints: Constraints = LibraryAnalysisWorker.constraints()
+            assertTrue("library job must require charging", constraints.requiresCharging())
+            assertTrue("library job must require device idle", constraints.requiresDeviceIdle())
+            assertTrue("library job must require battery not low", constraints.requiresBatteryNotLow())
+        }
+    }
+
+    /** Runs [block] with android.os.Build.VERSION.SDK_INT temporarily set to [sdk]. */
+    private fun withSdkInt(sdk: Int, block: () -> Unit) {
+        val unsafe = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe")
+            .apply { isAccessible = true }.get(null)
+        val unsafeClass = Class.forName("sun.misc.Unsafe")
+        val field = android.os.Build.VERSION::class.java.getDeclaredField("SDK_INT")
+        val offset = unsafeClass.getMethod("staticFieldOffset", java.lang.reflect.Field::class.java)
+            .invoke(unsafe, field) as Long
+        val getInt = unsafeClass.getMethod("getInt", Any::class.java, Long::class.javaPrimitiveType)
+        val putInt = unsafeClass.getMethod("putInt", Any::class.java, Long::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+        val owner = android.os.Build.VERSION::class.java
+        val original = getInt.invoke(unsafe, owner, offset) as Int
+        putInt.invoke(unsafe, owner, offset, sdk)
+        try {
+            block()
+        } finally {
+            putInt.invoke(unsafe, owner, offset, original)
+        }
     }
 
     @Test

@@ -72,8 +72,8 @@ class AuditionTest(unittest.TestCase):
             result[kind] = str(path)
         return {requested or rid: result}
 
-    def test_all_26_names_descriptions_and_defaults_match_recipev2_json(self):
-        self.assertEqual(26, len(gen.RECIPES))
+    def test_all_28_names_descriptions_and_defaults_match_recipev2_json(self):
+        self.assertEqual(28, len(gen.RECIPES))
         self.assertEqual(list(catalog.RECIPE_IDS), gen.DEFAULT_RECIPES)
         self.assertLessEqual({"C8", "C9", "F9", "F10", "F11", "S6"}, gen.RECIPES.keys())
         for rid, recipe in gen.RECIPES.items():
@@ -82,7 +82,7 @@ class AuditionTest(unittest.TestCase):
             self.assertEqual(source["description"], recipe["desc"])
             self.assertEqual(source["level"], recipe["level"])
 
-    def test_all_26_synthetic_fixtures_include_authored_lanes_and_fx(self):
+    def test_all_28_synthetic_fixtures_include_authored_lanes_and_fx(self):
         aliases = {name: value[0] for name, value in __import__("synthetic_script").FX.items()}
         aliases.update(LOOP_ROLL="roll")
         for rid, recipe in catalog.CATALOG.items():
@@ -100,11 +100,15 @@ class AuditionTest(unittest.TestCase):
                         self.assertTrue(script["fxParams"][aliases[step["fx"]]]["enabled"])
                 json.dumps(script, allow_nan=False)
 
-    def test_f1_fallback_keeps_roll_echo_gate_without_impact(self):
+    def test_f1_without_riser_capability_keeps_reverb_and_echo_tail(self):
+        # vc104: F1 is a clean reverb swell + 250 Hz dub-echo tail; the vc94 roll/gate
+        # stutter family is banned, and IMPACT requires the RISER capability.
         script = gen.build_script(dict(self.pair, missingCapabilities=["RISER"]), "F1")
-        self.assertLessEqual({"flanger", "gate", "echo", "roll"}, script["fxParams"].keys())
+        self.assertLessEqual({"reverb", "echo"}, script["fxParams"].keys())
         self.assertNotIn("impact", script["fxParams"])
         self.assertNotIn("riser", script["fxParams"])
+        for banned in ("flanger", "gate", "roll"):
+            self.assertNotIn(banned, script["fxParams"])
 
     def test_f5_flanger_only_appears_when_phaser_is_unavailable(self):
         full = gen.build_script(self.pair, "F5")
@@ -124,16 +128,14 @@ class AuditionTest(unittest.TestCase):
             catalog.resolve_recipe("AUTO-SUBTLE", {"SUBTLE": "F1"})
 
     def test_unknown_empty_and_real_audio_python_compilation_fail(self):
-        for selection in ("F12", "S0", "NOPE", "", "S1,", []):
+        for selection in ("S0", "NOPE", "", "S1,", []):
             with self.subTest(selection=selection), self.assertRaises(ValueError):
                 catalog.requested_recipes(selection)
-        with self.assertRaises(ValueError):
-            gen.build_script(self.pair, "F12")
         with self.assertRaisesRegex(ValueError, "synthetic=true"):
             gen.build_script(dict(self.pair, synthetic=False), "F1")
         self.assertEqual(list(catalog.RECIPE_IDS) + list(catalog.AUTO_IDS), catalog.requested_recipes("ALL,AUTO,S1"))
 
-    def test_all_26_canonical_exports_preserve_exact_script_values(self):
+    def test_all_28_canonical_exports_preserve_exact_script_values(self):
         for rid in catalog.RECIPE_IDS:
             with self.subTest(recipe=rid):
                 pair = self.canonical_pair(rid)
@@ -151,7 +153,7 @@ class AuditionTest(unittest.TestCase):
         self.assertEqual("C9", plan["recipeId"])
         self.assertTrue(script["planId"].endswith("-C9"))
 
-    def test_canonical_cli_consumes_all_26_exports_without_recompilation(self):
+    def test_canonical_cli_consumes_all_28_exports_without_recompilation(self):
         pair = dict(self.pair, synthetic=False, exports={})
         for rid in catalog.RECIPE_IDS:
             record = self.canonical_pair(rid)["exports"][rid]
@@ -167,7 +169,7 @@ class AuditionTest(unittest.TestCase):
                    "--recipes", "ALL,AUTO", "--scripts-only"]
         result = subprocess.run(command, capture_output=True, text=True)
         self.assertEqual(0, result.returncode, result.stderr)
-        self.assertIn("exported 29 scripts", result.stdout)
+        self.assertIn("exported 31 scripts", result.stdout)
         summary = json.loads((self.root / "canonical/scripts.json").read_text())
         for record in summary["scripts"]:
             self.assertEqual("canonical-jvm-export", record["provenance"])
@@ -227,20 +229,20 @@ class AuditionTest(unittest.TestCase):
                                       analysis_command="analysis", driver_command="driver", binary="renderer",
                                       command_runner=lambda *_a, **_k: self.fail("No process should launch before frozen geometry is supplied"))
 
-    def test_all_26_cli_scripts_only_exports_and_list_mode(self):
+    def test_all_28_cli_scripts_only_exports_and_list_mode(self):
         path = self.root / "pairs.json"
         path.write_text(json.dumps({"pairs": [self.pair]}))
         script = Path(audition.__file__)
         result = subprocess.run([sys.executable, str(script), "--pairs", str(path), "--out", str(self.root / "export"),
                                  "--recipes", "ALL,AUTO", "--scripts-only"], capture_output=True, text=True)
         self.assertEqual(0, result.returncode, result.stderr)
-        self.assertIn("exported 29 scripts", result.stdout)
+        self.assertIn("exported 31 scripts", result.stdout)
         summary = json.loads((self.root / "export/scripts.json").read_text())
         self.assertEqual(set(catalog.RECIPE_IDS), {entry["recipeId"] for entry in summary["scripts"]})
         self.assertFalse((self.root / "export/index.html").exists())
         listing = subprocess.run([sys.executable, str(script), "--list-recipes"], capture_output=True, text=True)
         self.assertEqual(0, listing.returncode, listing.stderr)
-        self.assertEqual(26, len(listing.stdout.splitlines()))
+        self.assertEqual(28, len(listing.stdout.splitlines()))
 
     def test_skipped_checks_never_claim_a_quality_pass(self):
         item = dict(pairName="test", recipeId="F1", wav="fixture.wav", pairId="test", mixqStatus="skipped")
@@ -315,9 +317,21 @@ class AuditionTest(unittest.TestCase):
         self.assertIn("--out-analysis", events[6])
         self.assertEqual(1, events[6].index("--out-analysis"))
         self.assertEqual(_option_values(events[6])["out"], events[7][2])
-        self.assertEqual(_option_values(events[6])["out-meta"], events[8][events[8].index("--meta") + 1])
+        planner_meta = _option_values(events[6])["out-meta"]
+        self.assertTrue(Path(planner_meta).is_file(), "planner metadata must stay published")
+        self.assertNotEqual(planner_meta, events[8][events[8].index("--meta") + 1],
+                            "mixq must consume the fresh WAV-sibling mix metadata, not the planner metadata")
+        self.assertEqual(str((self.root / "jvm-out/pair1_S1.wav").with_suffix(".meta.json")),
+                         events[8][events[8].index("--meta") + 1])
         self.assertTrue((self.root / "jvm-out/pair1_S1.wav").is_file())
-        self.assertIn("| PASS |", (self.root / "jvm-out/index.md").read_text())
+        # mixq ran and recorded its gate result, but without measured rendered-mix
+        # inference the report must stay UNVERIFIED instead of claiming a quality pass.
+        mixq_results = json.loads((self.root / "jvm-out/mixq-results.json").read_text())
+        self.assertEqual("pair1_S1.wav", mixq_results["results"][0]["basename"])
+        self.assertTrue(mixq_results["results"][0]["passOverall"])
+        report = (self.root / "jvm-out/index.md").read_text()
+        self.assertIn("UNVERIFIED rendered-mix inference unavailable", report)
+        self.assertNotIn("| PASS |", report)
 
     def test_jvm_stems_are_separated_after_plan_only_for_required_deck_window(self):
         request = self.root / "stem-pairs.json"
@@ -373,7 +387,7 @@ class AuditionTest(unittest.TestCase):
         self.assertEqual("0", stem_args["window-start-ms"])
         self.assertEqual("12000", stem_args["window-end-ms"])
         self.assertEqual("2000", stem_args["window-padding-ms"])
-        self.assertEqual("DRUMS,BASS,VOCALS", stem_args["required-stems"])
+        self.assertEqual("DRUMS,BASS,VOCALS,OTHER", stem_args["required-stems"])
         self.assertFalse(any("--out-stems" in command for command in events if "AuditionPlanDriver" in command[0]))
         final_driver = [command for command in events if "AuditionPlanDriver" in command[0]][-1]
         self.assertIn("--in-stems", final_driver)

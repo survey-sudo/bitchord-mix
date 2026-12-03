@@ -8,6 +8,7 @@ import com.music.bitchord.djmix.core.contracts.FailureKind
 import com.music.bitchord.djmix.core.contracts.RenderGeometryV1
 import com.music.bitchord.djmix.core.contracts.TransitionGeometry
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
+import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.djmix.core.contracts.TransitionScriptV1
 import com.music.bitchord.djmix.core.machine.MixEvent
 import com.music.bitchord.djmix.core.machine.MixState
@@ -375,6 +376,10 @@ class R4ProductionCompositionTest {
             frozenRecipe = requireNotNull(RecipeRegistry.byId("S1")), canonicalScript = script, renderGeometry = geometry,
             outAnalysis = TrackAnalysis(trackId = "out", duration = 120.0, bpm = 120.0),
             inAnalysis = TrackAnalysis(trackId = "in", duration = 120.0, bpm = 120.0),
+            // vc104: retainedContextFor() projects the *frozen* planner inputs, so the
+            // fixture must freeze the V3 analyses the real PairPreparer stores.
+            frozenOutAnalysisV3 = TrackAnalysisV3(trackId = "out", durationMs = 120_000L, bpm = 120.0),
+            frozenInAnalysisV3 = TrackAnalysisV3(trackId = "in", durationMs = 120_000L, bpm = 120.0),
             outRegion = LoopRegion(floatArrayOf(0.25f), floatArrayOf(-0.25f), 0.0),
             inRegion = LoopRegion(floatArrayOf(0.5f), floatArrayOf(-0.5f), 2.0))
     }

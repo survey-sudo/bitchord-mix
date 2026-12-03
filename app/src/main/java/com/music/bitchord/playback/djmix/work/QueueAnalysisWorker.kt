@@ -75,8 +75,8 @@ class QueueAnalysisWorker(appContext: Context, params: WorkerParameters) :
         const val UNIQUE_WORK_NAME = "djmix_queue_analysis"
         const val KEY_TRACK_IDS = "track_ids"
 
-        /** How many upcoming tracks one run lifts to FULL analysis. */
-        const val QUEUE_ANALYSIS_BUDGET = 1
+        /** How many upcoming tracks one run lifts to FULL analysis (5, so the next 2 pairs get planned). */
+        const val QUEUE_ANALYSIS_BUDGET = 5
 
         /** How many upcoming pairs one run plans and stem-preps. */
         const val PAIR_PREP_BUDGET = 2
@@ -85,9 +85,15 @@ class QueueAnalysisWorker(appContext: Context, params: WorkerParameters) :
         fun analysisTargets(queueTrackIds: List<String>): List<String> =
             queueTrackIds.filter { it.isNotBlank() }.take(QUEUE_ANALYSIS_BUDGET)
 
-        /** Upcoming pairs one run plans and stem-preps, in queue order. Pure; unit-tested. */
+        /**
+         * Upcoming pairs one run plans and stem-preps, in queue order: disjoint consecutive
+         * pairs (t1->t2, t3->t4), never overlapping neighbours. Pure; unit-tested.
+         */
         fun pairTargets(queueTrackIds: List<String>): List<Pair<String, String>> =
-            analysisTargets(queueTrackIds).zipWithNext().take(PAIR_PREP_BUDGET)
+            analysisTargets(queueTrackIds).chunked(2)
+                .filter { it.size == 2 }
+                .map { it[0] to it[1] }
+                .take(PAIR_PREP_BUDGET)
 
         /**
          * Enqueues a queue-scan run, replacing any still-waiting one so the

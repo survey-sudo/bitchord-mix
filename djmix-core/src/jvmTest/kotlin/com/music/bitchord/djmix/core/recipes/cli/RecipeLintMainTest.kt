@@ -14,7 +14,7 @@ class RecipeLintMainTest {
         val (status, stdout, stderr) = invoke("--all")
 
         assertEquals(0, status, stderr)
-        assertTrue(stdout.contains("PASS: 27 RecipeV2"), stdout)
+        assertTrue(stdout.contains("PASS: 28 RecipeV2"), stdout)
     }
 
     @Test

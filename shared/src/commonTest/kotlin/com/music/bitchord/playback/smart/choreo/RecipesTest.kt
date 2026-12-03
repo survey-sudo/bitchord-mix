@@ -351,17 +351,17 @@ class RecipesTest {
 
     @Test
     fun djLevelPropertiesAndCapabilitiesMatchSpec() {
-        assertEquals(0.03, DjLevel.SUBTLE.maxStretch, 1e-9)
+        assertEquals(0.04, DjLevel.SUBTLE.maxStretch, 1e-9)
         assertEquals(1, DjLevel.SUBTLE.maxFx)
         assertEquals(0.6f, DjLevel.SUBTLE.fxDepth, 1e-6f)
         assertEquals(0.0, DjLevel.SUBTLE.maxEntrySkipSec, 1e-9)
 
-        assertEquals(0.06, DjLevel.CLUB.maxStretch, 1e-9)
+        assertEquals(0.09, DjLevel.CLUB.maxStretch, 1e-9)
         assertEquals(2, DjLevel.CLUB.maxFx)
         assertEquals(0.85f, DjLevel.CLUB.fxDepth, 1e-6f)
         assertEquals(32.0, DjLevel.CLUB.maxEntrySkipSec, 1e-9)
 
-        assertEquals(0.08, DjLevel.FESTIVAL.maxStretch, 1e-9)
+        assertEquals(0.12, DjLevel.FESTIVAL.maxStretch, 1e-9)
         assertEquals(3, DjLevel.FESTIVAL.maxFx)
         assertEquals(1.0f, DjLevel.FESTIVAL.fxDepth, 1e-6f)
         assertEquals(64.0, DjLevel.FESTIVAL.maxEntrySkipSec, 1e-9)

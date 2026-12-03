@@ -57,7 +57,7 @@ class FxCoverageAndInvariantsTest {
     @Test
     fun clubAndFestivalCatalogsCoverRequiredFxFamiliesInBothVariants() {
         val recipes = RecipeRegistry.all()
-        assertEquals(27, recipes.size)
+        assertEquals(28, recipes.size)
 
         fun directFx(recipe: com.music.bitchord.djmix.core.contracts.RecipeV2, noStem: Boolean): Set<RecipeFxType> {
             val steps = if (noStem) recipe.noStemSteps else recipe.steps
@@ -87,7 +87,8 @@ class FxCoverageAndInvariantsTest {
 
         assertEquals(
             setOf(
-                RecipeFxType.SWEEP, RecipeFxType.REVERB, RecipeFxType.IMPACT,
+                RecipeFxType.SWEEP, RecipeFxType.REVERB, RecipeFxType.ECHO, RecipeFxType.IMPACT,
+                RecipeFxType.SVF_Q,
             ),
             BuiltInRecipeCatalog.F1.fxTags,
         )
@@ -149,7 +150,7 @@ class FxCoverageAndInvariantsTest {
     fun zeroStutterFxAcrossEntireEnabledCatalog() {
         val allRecipes = RecipeRegistry.all()
         val enabledRecipes = allRecipes.filter { it.enabled }
-        assertEquals(18, enabledRecipes.size)
+        assertEquals(19, enabledRecipes.size)
         for (recipe in enabledRecipes) {
             val steps = recipe.steps + recipe.noStemSteps
             assertFalse(
@@ -171,7 +172,7 @@ class FxCoverageAndInvariantsTest {
     fun noActiveRecipeUses16thRollStutter() {
         val allRecipes = RecipeRegistry.all()
         val enabledRecipes = allRecipes.filter { it.enabled }
-        assertEquals(18, enabledRecipes.size)
+        assertEquals(19, enabledRecipes.size)
         for (recipe in enabledRecipes) {
             val steps = recipe.steps + recipe.noStemSteps
             assertFalse(
@@ -207,7 +208,7 @@ class FxCoverageAndInvariantsTest {
                 useNoStemVariant = noStem,
             )
             val script = assertTrue(outcome is MixOutcome.Ok, "$outcome").let { (outcome as MixOutcome.Ok).value }
-            assertTrue(ChoreoGuard.activeFxCount(script.fxParams) <= 2, "F1 active FX > 2")
+            assertTrue(ChoreoGuard.activeFxCount(script.fxParams) <= DjLevel.FESTIVAL.maxFx, "F1 active FX > FESTIVAL maxFx")
         }
 
         // Linter must fail if any enabled recipe tries to use ROLL or LOOP_ROLL.

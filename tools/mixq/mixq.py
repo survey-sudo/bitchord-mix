@@ -1089,17 +1089,24 @@ def analyze_file(path: str, meta: dict | None) -> dict:
     return entry
 
 
-_RECIPE_RE = re.compile(r"^(?:S[1-6]|C[1-9]|F(?:[1-9]|1[01]))$", re.IGNORECASE)
+_RECIPE_RE = re.compile(r"^(?:S[1-6]|C[1-9]|F(?:1[0-2]|[1-9])|F_LOOP_CARRY)$", re.IGNORECASE)
 _AUTO_RE = re.compile(r"^AUTO", re.IGNORECASE)
+# vc104: recipe ids may themselves contain underscores (F_LOOP_CARRY), so the pair/recipe
+# split matches the whole underscore-separated recipe token against the canonical set
+# instead of only looking at the last underscore segment.
+_PAIR_RECIPE_RE = re.compile(
+    r"^(?P<pair>.+)_(?P<recipe>S[1-6]|C[1-9]|F(?:1[0-2]|[1-9])|F_LOOP_CARRY)$", re.IGNORECASE
+)
 
 
 def split_pair_recipe(basename: str) -> tuple[str, str]:
     stem = os.path.splitext(basename)[0]
+    match = _PAIR_RECIPE_RE.match(stem)
+    if match:
+        return match.group("pair") or stem, match.group("recipe").upper()
     parts = stem.split("_")
-    if len(parts) >= 2:
-        last = parts[-1]
-        if _RECIPE_RE.match(last) or _AUTO_RE.match(last):
-            return "_".join(parts[:-1]) or stem, last.upper()
+    if len(parts) >= 2 and _AUTO_RE.match(parts[-1]):
+        return "_".join(parts[:-1]) or stem, parts[-1].upper()
     return stem, ""
 
 

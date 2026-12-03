@@ -60,7 +60,9 @@ class LoopCrownKnotQualificationTest {
      * the source grid, and Pick.anchorBeats describes planner evidence only.
      */
     @Test fun plannerAnchorsCannotClaimTrackedCrownKnotsWithoutAnActualTrackedBranch() {
-        assertEquals(listOf("unknown", "tracked", "clock", "native-clock"),
+        // vc103/vc104 added the explicit RATE_ONE native grid source; this pins the
+        // full telemetry vocabulary so an accidental rename is still caught.
+        assertEquals(listOf("unknown", "tracked", "clock", "native-clock", "rate-one"),
             GridSource.values().map { it.telemetryValue })
         val base = LoopCrownFixtures.plan().copy(incomingHoldSec = 8.0)
         fun anchors(pick: LoopMix.Pick) = (0..pick.beats).map { pick.loopStart + it * pick.beatSec }

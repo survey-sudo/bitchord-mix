@@ -41,6 +41,7 @@ import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.sources.SourceResolver
 import com.music.bitchord.data.sources.TrackMatcher
 import com.music.bitchord.playback.AudioCache
+import com.music.bitchord.playback.djmix.DjmixHeavyJobLock
 import com.music.bitchord.playback.djmix.PrepThermalGate
 import com.music.bitchord.playback.djmix.npu.InferenceBackend
 import com.music.bitchord.playback.djmix.npu.NpuAddon
@@ -95,9 +96,13 @@ import kotlin.math.roundToInt
  * size is unit-testable in Djmix32AppTest. */
 internal fun wholeTrackExecutor(): java.util.concurrent.ExecutorService =
     Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "bitchord-smart-analysis").apply {
+        Thread({
+            // vc104 PR-4: the whole-track worker is a heavy job; it runs at background priority
+            // from its first task so it can never contend with the URGENT_AUDIO sink thread.
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
+            runnable.run()
+        }, "bitchord-smart-analysis").apply {
             isDaemon = true
-            priority = Thread.NORM_PRIORITY
         }
     }
 
@@ -220,7 +225,10 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         StemEngines(
             store = stemModels,
             dsp = { StemNative },
-            inferenceThreads = { 4 },
+            // vc104 PR-4: cap the SCNet/UMX ORT sessions to 2 intra-op threads (like the verified
+            // beat/vocal models in NpuSession) so background inference never starves the big cores
+            // the real-time audio callback needs during consecutive live mixes.
+            inferenceThreads = { 2 },
             npuVendor = { npuStemBridge.npuVendor },
             npuBackendPath = { npuStemBridge.npuBackendPath },
             npuCacheDir = { npuStemBridge.npuCacheDir },
@@ -565,9 +573,12 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
      * Inference still takes [modelLock], so the two passes never share a session.
      */
     private val headExecutor = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "bitchord-smart-analysis-head").apply {
+        Thread({
+            // vc104 PR-4: pin the head-analysis worker to background priority from creation.
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
+            runnable.run()
+        }, "bitchord-smart-analysis-head").apply {
             isDaemon = true
-            priority = Thread.NORM_PRIORITY
         }
     }
 
@@ -983,20 +994,24 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                     if (requireFull && backgroundActive?.invoke() != true) return@execute
                     if (stopped || trackId in cancelled) return@execute
                     if (usableComplete) {
-                        val outcome = wholeTrackPipeline.analyze(
-                            trackId,
-                            analysisUri,
-                            durationSeconds,
-                            onGridReady = { effective, grid, feats, level, provenance ->
-                                publishIntermediate(trackId, effective, grid, feats, level, provenance)
-                            },
-                            shouldAbort = {
-                                stopped || trackId in cancelled || (requireFull && backgroundActive?.invoke() != true) ||
-                                    (lookahead && requestSeq.get() != seqAtQueue) ||
-                                    (requestSeq.get() != seqAtQueue && trackId != foregroundTrackA && trackId != foregroundTrackB && results[trackId]?.isUsable == true) ||
-                                    (elapsedNow() - startedAtElapsed > WHOLE_TRACK_DEADLINE_MS)
-                            },
-                        )
+                        // vc104 PR-4: whole-track analysis is one of the three heavy jobs that
+                        // must never overlap SCNet separation or native session prep (LMK safety).
+                        val outcome = DjmixHeavyJobLock.withHeavyJobLock {
+                            wholeTrackPipeline.analyze(
+                                trackId,
+                                analysisUri,
+                                durationSeconds,
+                                onGridReady = { effective, grid, feats, level, provenance ->
+                                    publishIntermediate(trackId, effective, grid, feats, level, provenance)
+                                },
+                                shouldAbort = {
+                                    stopped || trackId in cancelled || (requireFull && backgroundActive?.invoke() != true) ||
+                                        (lookahead && requestSeq.get() != seqAtQueue) ||
+                                        (requestSeq.get() != seqAtQueue && trackId != foregroundTrackA && trackId != foregroundTrackB && results[trackId]?.isUsable == true) ||
+                                        (elapsedNow() - startedAtElapsed > WHOLE_TRACK_DEADLINE_MS)
+                                },
+                            )
+                        }
                         val whole = outcome.analysis
                         if (whole != null) {
                             val wasSource = trackId in sourcePending
@@ -1051,7 +1066,10 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                             rememberTerminal(stalled, trackId)
                             return@execute
                         }
-                        headAnalyzer.analyzeHead(trackId, analysisUri, durationSeconds, headRendition!!)?.let { head ->
+                        val head = DjmixHeavyJobLock.withHeavyJobLock {
+                            headAnalyzer.analyzeHead(trackId, analysisUri, durationSeconds, headRendition!!)
+                        }
+                        if (head != null) {
                             provisional.add(trackId)
                             results[trackId] = head
                             try {

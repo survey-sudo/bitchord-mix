@@ -27,12 +27,14 @@ enum class DjLevel(
     val maxEntrySkipSec: Double,
     /** Small score bias toward "showier" moves; negative at SUBTLE keeps it quiet. */
     val showBias: Double,
-    /** Tempo-stretch cap for beat-matched recipes at this level (0.03 = 3%, 0.06 = 6%, 0.08 = 8%). */
+    /** Tempo-stretch cap for beat-matched recipes at this level. Must match the core planner
+     * `DjLevel.maxStretch` so a plan the planner froze as beat-matched is never rejected by the
+     * runtime as unbeatmatched (that mismatch produced `canonical_frozen_geometry_unavailable`). */
     val maxStretch: Double,
 ) {
-    SUBTLE(0.6f, 1, 0.0, -0.10, 0.03),
-    CLUB(0.85f, 2, 32.0, 0.0, 0.06),
-    FESTIVAL(1.0f, 3, 64.0, 0.10, 0.08),
+    SUBTLE(0.6f, 1, 0.0, -0.10, 0.04),
+    CLUB(0.85f, 2, 32.0, 0.0, 0.09),
+    FESTIVAL(1.0f, 3, 64.0, 0.10, 0.12),
     ;
 
     fun atLeast(other: DjLevel): Boolean = ordinal >= other.ordinal

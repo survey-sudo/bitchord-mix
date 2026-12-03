@@ -121,7 +121,7 @@ object RecipeRegistry {
         }
     }
 
-    /** Removes all runtime overrides, restoring all 26 bundled built-in definitions. */
+    /** Removes all runtime overrides, restoring all 28 bundled built-in definitions. */
     fun resetOverrides() {
         overridesById = emptyMap()
     }

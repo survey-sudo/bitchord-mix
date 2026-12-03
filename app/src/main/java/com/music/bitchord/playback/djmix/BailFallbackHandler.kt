@@ -205,6 +205,10 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost) {
                 ?: (nextAnalysis.mixInTime.takeIf { it.isFinite() && it >= 0.0 }?.times(1000.0))?.roundToLong()
                 ?: 0L
             val classicPlan = if (failedPlan == null && recoveryRequired) {
+                // vc104: only an analysed, compatible pair recovered from a failed committed
+                // native route keeps the ordinary DJ_BLEND (bass trade). An unanalysed
+                // near-deadline recovery and a pair the decline predicate rejects both take the
+                // conservative DJ_FILTER ride. Style, sweep and variant now agree.
                 TransitionPlan(
                     shouldStart = true,
                     markerVisible = true,
@@ -213,12 +217,12 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost) {
                     transitionStart = startMs / 1000.0,
                     transitionEnd = outEndMs / 1000.0,
                     fadeSeconds = fadeMs / 1000.0,
-                    transitionStyle = TransitionStyle.DJ_FILTER,
+                    transitionStyle = if (!bothAnalyzed || coarseDecline) TransitionStyle.DJ_FILTER else TransitionStyle.DJ_BLEND,
                     incomingCueTime = inCueMs / 1000.0,
                     incomingPlaybackRate = 1.0,
                     outgoingPlaybackRate = 1.0,
                     bassSwap = !coarseDecline,
-                    filterSweep = 1.0,
+                    filterSweep = if (!bothAnalyzed || coarseDecline) 1.0 else 0.0,
                     filterVariant = if (coarseDecline) FilterTransitionVariant.DECLINE else FilterTransitionVariant.SWEEP,
                     beatSeconds = beatSec,
                     phaseLock = false,

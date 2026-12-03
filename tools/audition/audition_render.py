@@ -909,7 +909,7 @@ def main(argv: list[str] | None = None, command_runner=None) -> int:
     ap.add_argument("--out", help="Output directory for scripts, WAVs and index.html")
     ap.add_argument("--binary", default=None, help="Host renderer binary (required for recipe audio)")
     ap.add_argument("--recipes", default=None, help="ALL, AUTO or comma-separated canonical recipe IDs (default: manifest recipes)")
-    ap.add_argument("--list-recipes", action="store_true", help="List all 26 canonical recipe names and descriptions")
+    ap.add_argument("--list-recipes", action="store_true", help="List all 28 canonical recipe names and descriptions")
     ap.add_argument("--scripts-only", action="store_true", help="Export/validate scripts without rendering audio or writing a listening rater")
     ap.add_argument("--exporter", help="JVM exporter command; receives --pairs REQUEST --out DIR --recipes IDS and writes DIR/pairs.json")
     ap.add_argument("--jvm-command", help="Common JVM launcher (for example './gradlew :djmix-analysis:run')")

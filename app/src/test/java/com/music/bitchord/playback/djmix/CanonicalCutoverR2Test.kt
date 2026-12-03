@@ -133,7 +133,18 @@ class CanonicalCutoverR2Test {
                 recipeId = id, recipeName = recipe.name, djLevel = DjLevel.FESTIVAL,
                 overlapDurationMs = 8_000L, barDurationMs = 2_000L,
             )
-            val selected = requireNotNull(selector.buildConcreteFromPlanV1(plan, selectorInput(), 180.0, 180.0))
+            // S6 (and the other beat-matched ids) require a real beat grid: supply the same
+            // FULL analysis the selector path uses, not the bare selectorInput() stub.
+            val selected = requireNotNull(
+                selector.buildConcreteFromPlanV1(
+                    plan,
+                    selectorInput().copy(
+                        outAnalysis = usableAnalysis("out", 120.0),
+                        inAnalysis = usableAnalysis("in", 120.0),
+                    ),
+                    180.0, 180.0,
+                ),
+            )
             assertTrue("$id should materialize without a legacy script", selected.plan != null)
             assertNull(selected.previewScript)
             assertNull(requireNotNull(selected.v2Prep).forcedRecipe)
@@ -203,22 +214,37 @@ class CanonicalCutoverR2Test {
     fun canonicalStringExclusionsReachRealSelectorPlanningForAllSixRemixIds() {
         val selector = DefaultTransitionPlanSelector()
         val allIds = RecipeRegistry.all().map { it.id }.toSet()
-        for (id in listOf("S6", "C8", "C9", "F10", "F11")) {
-            val input = selectorInput().copy(
-                outTrack = PrepTrack("remix-$id-out", 180.0), inTrack = PrepTrack("remix-$id-in", 180.0),
-                outAnalysis = usableAnalysis("remix-$id-out", 120.0),
-                inAnalysis = usableAnalysis("remix-$id-in", 120.0),
-                preferStraight = true, caps = FxCapability.ALL_MASK,
-                excludedRecipeIds = allIds - id,
-            )
-            // This proves planner identity/exclusion, not that every recipe can
-            // execute as straight geometry (C8 requires an outgoing loop).
-            val before = requireNotNull(selector.select(input))
-            assertEquals("$id must reach canonical selection", id, before.transitionPlanV1?.recipeId)
-            val after = requireNotNull(selector.select(input.copy(excludedRecipeIds = allIds)))
-            assertNull("excluded $id must not be materialized", after.plan)
-            assertTrue("excluded $id must not be selected", after.transitionPlanV1?.recipeId != id)
-            assertTrue(after.refusalReason != null)
+        fun input(id: String) = selectorInput().copy(
+            outTrack = PrepTrack("remix-$id-out", 180.0), inTrack = PrepTrack("remix-$id-in", 180.0),
+            outAnalysis = usableAnalysis("remix-$id-out", 120.0).withMeasuredVocalPresence(true),
+            inAnalysis = usableAnalysis("remix-$id-in", 120.0).withMeasuredVocalPresence(true),
+            preferStraight = true, caps = FxCapability.ALL_MASK,
+            excludedRecipeIds = allIds - id,
+        )
+        // This proves planner identity/exclusion, not that every recipe can execute
+        // as straight geometry (C8 requires an outgoing loop).
+        val s6 = requireNotNull(selector.select(input("S6")))
+        assertEquals("S6 must reach canonical selection", "S6", s6.transitionPlanV1?.recipeId)
+        val s6Excluded = requireNotNull(selector.select(input("S6").copy(excludedRecipeIds = allIds)))
+        assertNull("excluded S6 must not be materialized", s6Excluded.plan)
+        assertTrue("excluded S6 must not be selected", s6Excluded.transitionPlanV1?.recipeId != "S6")
+        assertTrue(s6Excluded.refusalReason != null)
+        // F11 is a drop cut: the exclusion routes planning to F11, but this pair has no
+        // measured incoming drop event, so the planner must refuse with its exact reason
+        // instead of substituting another recipe.
+        val f11 = requireNotNull(selector.select(input("F11")))
+        assertNull("F11 without a measured incoming drop must not materialize", f11.plan)
+        assertEquals(RefusalReason.NO_INCOMING_DROP, f11.refusalReason)
+        assertNull("F11 must not be substituted by another recipe", f11.transitionPlanV1?.recipeId)
+        // vc104: the vc102 catalog pruning left C8/C9/F10 with `enabled = false` (F9 is the
+        // forbidden spinback). PairPlanner skips disabled descriptors before scoring, so a
+        // pair that allows only one of them must be refused rather than silently substituted.
+        for (id in listOf("C8", "C9", "F10")) {
+            assertTrue("$id must still exist in the registry", RecipeRegistry.byId(id) != null)
+            val selected = requireNotNull(selector.select(input(id)))
+            assertNull("disabled $id must not be materialized", selected.plan)
+            assertTrue("disabled $id must not be selected", selected.transitionPlanV1?.recipeId != id)
+            assertTrue("disabled $id must be refused with a reason", selected.refusalReason != null)
         }
     }
 
@@ -517,6 +543,18 @@ class CanonicalCutoverR2Test {
     )
 
     private fun unusableAnalysis(): TrackAnalysis = TrackAnalysis(status = "failed", bpm = 0.0, duration = 180.0)
+
+    /**
+     * vc104 fixture: recipes that gate on the outgoing release (S6's avoidVocalExit via
+     * PlacementEvaluator.carriedVocalRefusal) need *measured* 50 fps vocal presence for
+     * the whole file. Without it the release reads as unmeasured and the planner refuses
+     * with EXIT_MID_VOCAL ("Missing measured vocal at release"). Measured silence keeps
+     * the gate permissive while planner identity/exclusion remains what the test pins.
+     * Only S6 needs it here; enriching every id perturbs unrelated candidate ordering
+     * (C8 then falls through its legacy fallback), so opt in per id.
+     */
+    private fun TrackAnalysis.withMeasuredVocalPresence(enabled: Boolean): TrackAnalysis =
+        if (!enabled) this else copy(vocalPresence50fps = List((duration * 50).toInt()) { 0f })
 
     private fun usableAnalysis(id: String, bpm: Double): TrackAnalysis {
         val duration = 180.0

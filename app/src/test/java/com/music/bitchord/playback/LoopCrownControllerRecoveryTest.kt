@@ -331,10 +331,12 @@ class LoopCrownControllerRecoveryTest {
             return r.events().filter { eventField(it, "attemptId") == attempt && !it.contains("\"terminal\":true") }
         }
         fun assertEvents(events: List<String>) {
+            // vc104: with no native renderer the tick engine routes the pair through the
+            // classic fallback marker, so the per-opportunity plan event is stage=accepted.
+            // The invariant under test is that each identical event is emitted exactly once
+            // per opportunity and re-emitted for the next one.
             assertEquals(1, events.count { it.contains("\"ev\":\"mix.plan\"") &&
-                it.contains("\"stage\":\"candidate\"") && it.contains("\"technique\":\"classic\"") })
-            assertEquals(1, events.count { it.contains("\"ev\":\"mix.plan.rejected\"") &&
-                it.contains("\"stage\":\"candidate\"") && it.contains("\"technique\":\"classic\"") })
+                it.contains("\"stage\":\"accepted\"") })
             assertEquals(1, events.count { it.contains("\"ev\":\"mix.arm.death\"") })
             assertEquals(1, events.count { it.contains("\"ev\":\"mix.loop.fallback\"") &&
                 it.contains("\"reason\":\"no-out-port\"") })
@@ -348,13 +350,12 @@ class LoopCrownControllerRecoveryTest {
         val second = emit()
         assertEvents(second)
         assertNotEquals(eventField(first.first(), "attemptId"), eventField(second.first(), "attemptId"))
-        for (name in listOf("mix.plan", "mix.plan.rejected", "mix.arm.death", "mix.loop.fallback")) {
+        // vc104: the classic fallback marker emits stage=accepted (not the old candidate pair).
+        for (name in listOf("mix.plan", "mix.arm.death", "mix.loop.fallback")) {
             val a = first.single { eventField(it, "ev") == name &&
-                (name != "mix.plan" || (it.contains("\"stage\":\"candidate\"") && it.contains("\"technique\":\"classic\""))) &&
-                (name != "mix.plan.rejected" || it.contains("\"technique\":\"classic\"")) }
+                (name != "mix.plan" || it.contains("\"stage\":\"accepted\"")) }
             val b = second.single { eventField(it, "ev") == name &&
-                (name != "mix.plan" || (it.contains("\"stage\":\"candidate\"") && it.contains("\"technique\":\"classic\""))) &&
-                (name != "mix.plan.rejected" || it.contains("\"technique\":\"classic\"")) }
+                (name != "mix.plan" || it.contains("\"stage\":\"accepted\"")) }
             assertEquals(eventField(a, "reason"), eventField(b, "reason"))
         }
     }
@@ -363,7 +364,8 @@ class LoopCrownControllerRecoveryTest {
     fun duplicateIdAutoAdvanceAndRepeatExpireOnlyIdleOccurrenceEvidence() = withRig(listOf("A", "A", "A")) { r ->
         r.controller.start()
         var previous = r.call("ensureOpportunity", "A", "A")
-        val phraseLock = r.get("phraseLock")
+        // vc103 One-Brain cutover removed CrossfadeController.phraseLock; the plan/prime/
+        // countdown retention assertions below cover the same occurrence invariants.
         val countdown = r.get("countdownStabilizer")
         val plan = crown()
         r.set("loopPlanned", plan)
@@ -388,7 +390,6 @@ class LoopCrownControllerRecoveryTest {
             assertEquals(epoch, r.get("scrubEpoch"))
             assertEquals(generation, r.get("buildGeneration"))
             assertSame(plan, r.get("loopPlanned"))
-            assertSame(phraseLock, r.get("phraseLock"))
             assertSame(countdown, r.get("countdownStabilizer"))
             assertEquals("unchanged-countdown", r.get("shownCountdownKey"))
             assertEquals("unchanged-build", r.get("primedKey"))
@@ -427,17 +428,37 @@ class LoopCrownControllerRecoveryTest {
         val controller = CrossfadeController(scope = scope, active = { out.player }, standby = { into.player },
             onHandoff = { _, _ -> }, nowMs = { 10_000L })
 
-        fun get(name: String): Any? = field(name).get(controller)
-        fun set(name: String, value: Any?) = field(name).set(controller, value)
-        private fun field(name: String) = CrossfadeController::class.java.getDeclaredField(name).apply { isAccessible = true }
+        // vc103 One-Brain cutover: opportunity/executedRoute/planRevision/nativeBinding live on
+        // MixEventRouter, and nativeFamily/retainedPlanRefusal moved to LoopArmDriver. Forwarding
+        // properties have no backing field on CrossfadeController, so resolve across the owners.
+        private val eventRouter: Any by lazy {
+            CrossfadeController::class.java.getDeclaredField("mixEventRouter")
+                .apply { isAccessible = true }.get(controller)
+        }
+        private val armDriver: Any get() = controller.loopArmDriver
+        fun get(name: String): Any? = fieldOwner(name).let { (owner, field) -> field.get(owner) }
+        fun set(name: String, value: Any?) = fieldOwner(name).let { (owner, field) -> field.set(owner, value) }
+        private fun fieldOwner(name: String): Pair<Any, java.lang.reflect.Field> {
+            declaredField(CrossfadeController::class.java, name)?.let { return controller to it }
+            declaredField(eventRouter.javaClass, name)?.let { return eventRouter to it }
+            error("no field '$name' on CrossfadeController or MixEventRouter")
+        }
+        private fun declaredField(type: Class<*>, name: String) =
+            runCatching { type.getDeclaredField(name).apply { isAccessible = true } }.getOrNull()
         fun setNativeBinding(context: Any, revision: Int, generation: Int, coarseDecline: Boolean?) {
-            val bindingClass = CrossfadeController::class.java.declaredClasses.single { it.simpleName == "NativeBinding" }
+            val bindingClass = eventRouter.javaClass.getDeclaredField("nativeBinding").type
             val constructor = bindingClass.declaredConstructors.single().apply { isAccessible = true }
             set("nativeBinding", constructor.newInstance(context, revision, generation, coarseDecline))
         }
-        fun call(name: String, vararg args: Any?): Any? = CrossfadeController::class.java.declaredMethods
-            .single { it.name == name && it.parameterCount == args.size }
-            .apply { isAccessible = true }.invoke(controller, *args)
+        fun call(name: String, vararg args: Any?): Any? {
+            val method = CrossfadeController::class.java.declaredMethods
+                .firstOrNull { it.name == name && it.parameterCount == args.size }
+            if (method != null) return method.apply { isAccessible = true }.invoke(controller, *args)
+            val driver = armDriver.javaClass.declaredMethods
+                .firstOrNull { it.name == name && it.parameterCount == args.size }
+                ?: error("no method '$name'/${args.size} on CrossfadeController or LoopArmDriver")
+            return driver.apply { isAccessible = true }.invoke(armDriver, *args)
+        }
         fun refusal(plan: LoopMix.Plan) = call("retainedPlanRefusal", plan, TrackAnalysis(), TrackAnalysis(), null, null)
         @Suppress("UNCHECKED_CAST")
         fun nativeFields(plan: LoopMix.Plan, outLoops: Boolean? = null, inLoops: Boolean? = null,

@@ -23,8 +23,8 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
-import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -66,9 +66,9 @@ class PairPreparerTasteAndPolicyTest {
         val job = launch {
             combineInspectorPolicy(pair.asStateFlow(), policy.asStateFlow()).collect { emissions += it }
         }
-        yield()
+        advanceUntilIdle()
         policy.value = true
-        yield()
+        advanceUntilIdle()
         assertEquals("frozen-plan-42", emissions.last().first)
         assertEquals(true, emissions.last().second)
         job.cancel()

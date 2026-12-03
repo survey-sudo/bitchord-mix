@@ -1,6 +1,7 @@
 package com.music.bitchord.djmix.core.planner
 
 import com.music.bitchord.djmix.core.contracts.AbruptnessClass
+import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.DjLevel
 import com.music.bitchord.djmix.core.contracts.CurveShapeV2
 import com.music.bitchord.djmix.core.contracts.RecipeAnchor
@@ -64,10 +65,30 @@ internal object PlacementEvaluator {
     /** Unfiltered harmonic blend recipes penalized on local/global key clash (`effectiveHarmony < 0.35`). */
     private val UNFILTERED_HARMONIC_BLEND_IDS = setOf("S1", "S2", "S3", "S6", "C3", "C4", "C5", "F1", "F4", "F8")
 
+    /** Law 2 (vc104): routine blends that must spend the outgoing track (Tier-1 exits). */
+    private val ROUTINE_EXIT_RECIPE_IDS = setOf("S1", "S2", "S3", "S4", "S5", "C2")
+
+    /**
+     * Law 2 (vc104) Tier-2 high-payoff showpieces admitted into the earned-payoff band:
+     * the loop carry/extend signature moves, the mature 16-bar F1 riser drop, the double
+     * drop, the stem craft, and the acapella ride. C5 earns the band only through its
+     * loop-native identity (a repeatable-hook/loopable-outro exit), which
+     * [CandidateGenerator.isLoopEligible] already requires of every LOOP candidate.
+     */
+    private val EARNED_PAYOFF_SHOWPIECE_IDS = setOf("F_LOOP_CARRY", "F1", "F8", "F3", "F4", "C3", "C5")
+
+    /** Law 2 Tier-1: default exit floor at 80% of the safe outgoing end (late outro). */
+    private const val TIER1_EXIT_FLOOR_RATIO = 0.80
+
+    /** Law 2: the earned-payoff band [0.65, Tier-1 floor) of the safe outgoing end. */
+    internal const val EARNED_PAYOFF_BAND_RATIO = 0.65
+
+    /** Law 2 Tier-2 condition 3: S-tier overlap synergy floor for effective harmony. */
+    private const val S_TIER_HARMONY_FLOOR = 0.65
+
     private const val LONG_TRACK_HARD_FLOOR_MS = 90_000L
     private const val HARD_EXIT_FLOOR_RATIO = 0.62
     private const val LANDMARK_EXIT_FLOOR_RATIO = 0.75
-    private const val FULL_VALUE_EXIT_RATIO = 0.78
     private const val EARLY_EXIT_LANDMARK_TAX = 0.28
 
     /**
@@ -139,8 +160,11 @@ internal object PlacementEvaluator {
         } else {
             1.0
         }
-        val stemMitigatedVocalExit = !request.preferNoStemVariant &&
-            recipe.id in setOf("C1", "C3", "C4", "F3", "F4", "F8")
+        val stemMitigatedVocalExit = !request.preferNoStemVariant && (
+            recipe.id in setOf("C1", "C3", "C4", "F3", "F4", "F8") ||
+                (stemStripsOutgoingVocal(recipe) &&
+                    recipe.id in setOf("F_LOOP_CARRY", "F1", "C5"))
+            )
         var soloOutOverInstrumentalBonus = 0.0
 
         // S1's straight no-stem overlap starts with OUT at unity and IN at
@@ -150,7 +174,15 @@ internal object PlacementEvaluator {
             candidate.exitMs + candidate.overlapDurationMs >= finishedFromMs
         if (carriedBlend) {
             carriedVocalRefusal(request, candidate, recipe, outBeatMs)?.let { detail ->
-                return PlacementVerdict.Rejected(RefusalReason.EXIT_MID_VOCAL, detail)
+                // vc104: when no stems are available, an outgoing vocal still singing at the
+                // release is not a clash if Track B's overlap is essentially instrumental — the
+                // outgoing voice rides solo over the bed. With stems the dedicated acapella ride
+                // (C3/F4) is the correct craft, so the plain blend still hard-refuses.
+                val noStemInstrumentalPocket = request.preferNoStemVariant &&
+                    incomingOverlapInstrumental(inTrack, candidate, stretchFactorEarly)
+                if (!noStemInstrumentalPocket) {
+                    return PlacementVerdict.Rejected(RefusalReason.EXIT_MID_VOCAL, detail)
+                }
             }
         } else if (recipe.avoidVocalExit && !stemMitigatedVocalExit) {
             val maxOutVocal = TrackSignalOps.maxVocalInWindow(
@@ -190,10 +222,17 @@ internal object PlacementEvaluator {
                     outgoingGainKnots = outKnotsEarly,
                 ).overlapSec
                 if (dualLeadSec > 1.5) {
-                    return PlacementVerdict.Rejected(
-                        RefusalReason.EXIT_MID_VOCAL,
-                        "Outgoing vocal $maxOutVocal clashes with incoming lead for ${((dualLeadSec * 10.0).roundToInt() / 10.0)}s (> 1.5s) at ${candidate.exitMs}ms",
-                    )
+                    // vc104 Law 2 fix: never hard-reject when Track B's opening overlap is
+                    // vocal-free (inVocal <= 0.35) — that is a vocal-over-instrumental
+                    // pocket, not a dual-lead clash, even if a later incoming phrase sings
+                    // over the outgoing tail.
+                    val inOpeningVocalFree = inFirstHalfMaxVocal != null && inFirstHalfMaxVocal <= 0.35f
+                    if (!inOpeningVocalFree) {
+                        return PlacementVerdict.Rejected(
+                            RefusalReason.EXIT_MID_VOCAL,
+                            "Outgoing vocal $maxOutVocal clashes with incoming lead for ${((dualLeadSec * 10.0).roundToInt() / 10.0)}s (> 1.5s) at ${candidate.exitMs}ms",
+                        )
+                    }
                 }
                 if (inFirstHalfMaxVocal != null && inFirstHalfMaxVocal <= 0.35f) {
                     soloOutOverInstrumentalBonus = 0.30
@@ -278,6 +317,33 @@ internal object PlacementEvaluator {
             )
         }
 
+        // 4d. Law 2 (vc104) — the earned-payoff exit economy. The [0.65, 0.80) window of a
+        // long track is the Tier-2 band: routine blends (S1..S5, C2) are structurally
+        // forbidden from it, and every other recipe must EARN it as a high-payoff
+        // showpiece on a verified climax/hook landmark with S-tier synergy. The final
+        // Tier-2 gate (score_early >= score_late + 0.30) is enforced by PairPlanner's
+        // ranking. Short tracks (< 90 s of audible material) keep the softer existing
+        // floors: a blanket 0.80 floor would reject everything when no outro reaches it.
+        val tier1Floor = routineTier1FloorMs(outTrack)
+        // Law 2 is a CLUB/FESTIVAL performance economy; SUBTLE keeps its discreet early-exit
+        // behaviour. A track whose natural Tier-1 exit cannot fit this recipe's minimum
+        // overlap has no reachable Tier-1 boundary at all — the latest reachable exit is then
+        // the best Tier-1 exit, so the band must not strand the whole track.
+        val latestFeasibleExit = outSafeEnd - recipe.minOverlapBars * barMs
+        if (tier1Floor > 0L && request.djLevel != DjLevel.SUBTLE && tier1Floor <= latestFeasibleExit) {
+            val bandStart = (EARNED_PAYOFF_BAND_RATIO * outSafeEnd).toLong()
+            val bandEnd = minOf(tier1Floor, latestFeasibleExit).coerceAtLeast(bandStart)
+            if (candidate.exitMs >= bandStart && candidate.exitMs < bandEnd &&
+                !earnedPayoffBandUnlocked(request, candidate, recipe, arc, harmonyScore, stretchFactorEarly)
+            ) {
+                return PlacementVerdict.Rejected(
+                    RefusalReason.NO_ELIGIBLE_BOUNDARY,
+                    "${recipe.id} exit ${candidate.exitMs}ms sits in the earned-payoff band " +
+                        "[$bandStart, $bandEnd)ms without an earned Tier-2 showpiece payoff",
+                )
+            }
+        }
+
         // 5. Entry silent intro + mid-vocal hard reject at SUBTLE / CLUB.
         if (candidate.entryMs < inTrack.silentIntroEndMs) {
             return PlacementVerdict.Rejected(
@@ -351,11 +417,15 @@ internal object PlacementEvaluator {
         if (candidate.isDropAligned) {
             val inBarMs = TrackSignalOps.barDurationMs(inTrack)
             val firstIntro = TrackSignalOps.firstDownbeatAtOrAfter(inTrack, inTrack.silentIntroEndMs, inBarMs)
-            val mappedDropMs = candidate.entryMs + ((candidate.swapMs - candidate.exitMs) * stretchFactor).roundToLong()
+            val mappedDropMs = candidate.entryMs + if (stretchFactor > 1e-6) {
+                ((candidate.swapMs - candidate.exitMs) / stretchFactor).roundToLong()
+            } else {
+                candidate.swapMs - candidate.exitMs
+            }
             val dropMs = candidate.entryDropMs ?: mappedDropMs
             val verse = TrackSignalOps.songArc(inTrack).firstVerseStartMs
             val maxCap = if (request.djLevel == DjLevel.SUBTLE) 0 else if (verse == null || verse >= dropMs) 32 else 24
-            if (abs(mappedDropMs - dropMs) > inBarMs) {
+            if (abs(mappedDropMs - dropMs) > TrackSignalOps.beatDurationMs(inTrack) / 2L) {
                 return PlacementVerdict.Rejected(
                     RefusalReason.NO_INCOMING_DROP,
                     "Incoming position ${mappedDropMs}ms at swap misses drop ${dropMs}ms",
@@ -417,6 +487,22 @@ internal object PlacementEvaluator {
             barMs = barMs,
             soloOutOverInstrumentalBonus = soloOutOverInstrumentalBonus,
         )
+    }
+
+    /**
+     * True when Track B's actual overlap window carries no sustained lead vocal, so the outgoing
+     * voice rides solo over an instrumental bed (vc104 vocal-over-instrumental pocket).
+     */
+    private fun incomingOverlapInstrumental(
+        inTrack: TrackAnalysisV3,
+        candidate: TransitionCandidate,
+        stretchFactor: Double,
+    ): Boolean {
+        val from = candidate.entryMs.coerceAtLeast(0L)
+        val overlapInMs = (candidate.overlapDurationMs * stretchFactor).roundToLong()
+            .coerceAtLeast(TrackSignalOps.beatDurationMs(inTrack))
+        val mean = meanVocalInWindow(inTrack, from, from + overlapInMs) ?: return false
+        return mean <= TrackSignalOps.VOCAL_SILENT_THRESHOLD
     }
 
     private fun carriedVocalRefusal(
@@ -744,10 +830,12 @@ internal object PlacementEvaluator {
         }
         if (outSafeEnd >= LONG_TRACK_HARD_FLOOR_MS) {
             val isVerifiedLandmark = isVerifiedExitLandmark(request, candidate, recipe, outTrack, arc, barMs)
+            // Law 2 Tier 1: an exit at/after the natural late-outro floor (final chorus
+            // complete, or 0.80 of the track, or the real outro start) pays no early tax.
             val earlyExitTax = when {
                 candidate.isBuildToDropRide -> 0.0
                 (arc.finalChorusEndMs > 0L && candidate.exitMs >= arc.finalChorusEndMs) ||
-                    candidate.exitMs >= (FULL_VALUE_EXIT_RATIO * outSafeEnd).toLong() -> 0.0
+                    candidate.exitMs >= routineTier1FloorMs(outTrack) -> 0.0
                 candidate.exitMs >= (HARD_EXIT_FLOOR_RATIO * outSafeEnd).toLong() && isVerifiedLandmark ->
                     EARLY_EXIT_LANDMARK_TAX
                 else -> EARLY_EXIT_LANDMARK_TAX
@@ -843,14 +931,17 @@ internal object PlacementEvaluator {
         }
         // vc103 Phase 2C: Buildup-to-Buildup Synergy Bonus (+0.50) when outgoing track is rising
         // or in BUILD/PRE_CHORUS/BRIDGE and incoming candidate aligns to ENTRY_BUILDUP_TAG or DROP.
+        // vc104 Law 4: a verified buildup-to-buildup lock pays zero intro-skip tax — the entry is
+        // the musical point of the transition, not a convenience skip.
         val outSecType = TrackSignalOps.sectionAt(outTrack, candidate.exitMs)?.type
         val outIsBuildupOrRising = outSecType in setOf(SectionType.BUILD, SectionType.PRE_CHORUS, SectionType.BRIDGE) ||
             TrackSignalOps.isRisingOrHighEnergyExit(outTrack, candidate.exitMs, barMs)
-        if (clubOrFestival && outIsBuildupOrRising &&
+        val buildupToBuildupLock = clubOrFestival && outIsBuildupOrRising &&
             (entryTag == CandidateGenerator.ENTRY_BUILDUP_TAG || candidate.isDropAligned ||
                 (skipsMellowIntroToBuildupOrGroove && entryTag == CandidateGenerator.ENTRY_GROOVE_TAG))
-        ) {
+        if (buildupToBuildupLock) {
             entryScore += 0.50
+            if (introSkipTax > 0.0) entryScore += introSkipTax
             reasons += "buildup-to-buildup synergy"
         }
         if (soloOutOverInstrumentalBonus > 0.0) {
@@ -1034,7 +1125,26 @@ internal object PlacementEvaluator {
         reasons += "${candidate.exitReasonTag} · ${candidate.entryReasonTag} · $vocalTag"
 
         val geometryBonus = when (candidate.geometry) {
-            TransitionGeometry.LOOP -> if (recipe.requiresOutLoop || TrackSignalOps.sectionAt(outTrack, candidate.exitMs)?.loopable == true) 0.04 else -0.02
+            TransitionGeometry.LOOP -> {
+                // vc104: a LOOP candidate is only generated for eligible exits, so the historical
+                // -0.02 "unproven loop" tax is removed. A loop is rewarded when the outgoing track
+                // has no room left to ride a straight blend (short outro runway) or the recipe is
+                // loop-native; an ordinary clean loop still beats STRAIGHT and matches BRIDGE.
+                val stemLoopAvailable = !request.preferNoStemVariant && (
+                    recipe.requiredStems.any { it.deck == DeckTarget.OUT && it.stem == StemKind.VOCALS } ||
+                        recipe.verifiedS1VocalStemBlend
+                    )
+                val loopEligible = CandidateGenerator.isLoopEligible(
+                    outTrack, candidate.exitMs, recipe, stemLoopAvailable,
+                )
+                val shortOutroRunway = TrackSignalOps.safeOutEndMs(outTrack) - candidate.exitMs <
+                    candidate.overlapDurationMs
+                when {
+                    !loopEligible -> -0.02
+                    recipe.requiresOutLoop || shortOutroRunway -> 0.12
+                    else -> 0.04
+                }
+            }
             TransitionGeometry.BRIDGE -> 0.03
             TransitionGeometry.STRAIGHT -> 0.0
         }
@@ -1124,6 +1234,118 @@ internal object PlacementEvaluator {
         if (arc.lateBridges.any { abs(it.endMs - candidate.exitMs) <= tol }) return true
         return TrackSignalOps.isRepeatableHookPhrase(outTrack, candidate.exitMs, barMs)
     }
+
+    /**
+     * Law 2 (vc104) Tier 1: the natural late-outro exit floor for a long track.
+     * Returns 0 when the existing softer floors must govern (short tracks).
+     */
+    internal fun routineTier1FloorMs(outTrack: TrackAnalysisV3): Long {
+        val safeEnd = TrackSignalOps.safeOutEndMs(outTrack)
+        if (safeEnd < LONG_TRACK_HARD_FLOOR_MS) return 0L
+        val arc = TrackSignalOps.songArc(outTrack)
+        val standard = maxOf(arc.finalChorusEndMs, (TIER1_EXIT_FLOOR_RATIO * safeEnd).toLong())
+        // Grace: a real outro that starts before 0.80 * safe end is a natural Tier-1 exit
+        // once the final chorus/drop is complete before it. The grace only applies when a
+        // completed peak section actually precedes the outro (`finalChorusEndMs > 0`); with
+        // no chorus/hook/drop the 0.80 ratio is the floor and the outro start is still Tier-2.
+        return arc.outroStartMs?.takeIf {
+            arc.finalChorusEndMs > 0L && it in 1L until standard && it >= arc.finalChorusEndMs
+        } ?: standard
+    }
+
+    /**
+     * Law 2 Tier-2 band membership, used by PairPlanner's score-margin ranking: the exit
+     * sits inside [0.65, Tier-1 floor) of a long track.
+     */
+    internal fun isEarnedPayoffBandExit(request: PlannerRequest, candidate: TransitionCandidate): Boolean {
+        // SUBTLE keeps its discreet early-exit behaviour; Law 2 is a CLUB/FESTIVAL economy.
+        if (request.djLevel == DjLevel.SUBTLE) return false
+        val safeEnd = TrackSignalOps.safeOutEndMs(request.outTrack)
+        if (safeEnd < LONG_TRACK_HARD_FLOOR_MS) return false
+        val floor = routineTier1FloorMs(request.outTrack)
+        // A natural floor that cannot fit even one bar of overlap has no reachable Tier-1 exit.
+        if (floor > safeEnd - TrackSignalOps.barDurationMs(request.outTrack)) return false
+        val bandStart = (EARNED_PAYOFF_BAND_RATIO * safeEnd).toLong()
+        return candidate.exitMs >= bandStart && candidate.exitMs < floor
+    }
+
+    /**
+     * Law 2 Tier-2 gates 1-3. Gate 4 (the 0.30 margin over the same recipe's best
+     * late-outro candidate) is enforced by PairPlanner's ranking.
+     */
+    private fun earnedPayoffBandUnlocked(
+        request: PlannerRequest,
+        candidate: TransitionCandidate,
+        recipe: RecipeCatalogEntry,
+        arc: TrackSignalOps.SongArc,
+        harmonyScore: Double,
+        stretchFactor: Double,
+    ): Boolean {
+        // Gate 1: a high-payoff showpiece move. Routine blends never unlock the band.
+        if (recipe.id in ROUTINE_EXIT_RECIPE_IDS) return false
+        val showpiece = when {
+            recipe.id == "F1" -> candidate.overlapBars >= 16
+            recipe.id in EARNED_PAYOFF_SHOWPIECE_IDS -> true
+            else -> isVerifiedBuildToBuildInterlock(request, candidate)
+        }
+        if (!showpiece) return false
+        // Gate 2: the exit itself must sit on a verified climax/hook/phrase landmark.
+        if (!isVerifiedExitLandmark(request, candidate, recipe, request.outTrack, arc, candidate.barDurationMs)) {
+            return false
+        }
+        // Gate 3: S-tier synergy — a real beat-phase lock, >= 0.65 effective harmony, and
+        // zero unmitigated dual-lead vocals across the overlap.
+        val outTrack = request.outTrack
+        val inTrack = request.inTrack
+        if (!recipe.requiresBeatMatch) return false
+        if (min(outTrack.gridConfidence, inTrack.gridConfidence) < TrackSignalOps.LOW_GRID_CONFIDENCE_THRESHOLD) {
+            return false
+        }
+        val localHarm = TrackSignalOps.localOverlapHarmony(
+            outTrack = outTrack,
+            inTrack = inTrack,
+            exitMs = candidate.exitMs,
+            entryMs = candidate.entryMs,
+            overlapBars = candidate.overlapBars,
+            outBarMs = candidate.barDurationMs,
+            inBarMs = TrackSignalOps.barDurationMs(inTrack),
+        )
+        val effectiveHarmony = if (localHarm != null) 0.65 * localHarm + 0.35 * harmonyScore else harmonyScore
+        if (effectiveHarmony < S_TIER_HARMONY_FLOOR) return false
+        val dualLeadSec = measureVocalOverlapSec(
+            outTrack = outTrack,
+            inTrack = inTrack,
+            exitMs = candidate.exitMs,
+            entryMs = candidate.entryMs,
+            overlapMs = candidate.overlapDurationMs,
+            inRate = stretchFactor,
+            threshold = TrackSignalOps.VOCAL_MID_LINE_THRESHOLD,
+            incomingVocalKnots = if (request.preferNoStemVariant) emptyList() else incomingVocalKnots(candidate, recipe),
+            outgoingGainKnots = outgoingGainKnots(candidate, recipe, request.preferNoStemVariant),
+        ).overlapSec
+        return dualLeadSec <= 0.0
+    }
+
+    /** A verified buildup-to-buildup interlock: Track A exits its own build into Track B's buildup/drop. */
+    private fun isVerifiedBuildToBuildInterlock(request: PlannerRequest, candidate: TransitionCandidate): Boolean {
+        if (request.djLevel == DjLevel.SUBTLE) return false
+        if (candidate.isBuildToDropRide) return true
+        val outTrack = request.outTrack
+        val outSecType = TrackSignalOps.sectionAt(outTrack, candidate.exitMs)?.type
+        val outRising = outSecType in setOf(SectionType.BUILD, SectionType.PRE_CHORUS, SectionType.BRIDGE) ||
+            TrackSignalOps.isRisingOrHighEnergyExit(outTrack, candidate.exitMs, candidate.barDurationMs)
+        return outRising &&
+            (candidate.entryReasonTag == CandidateGenerator.ENTRY_BUILDUP_TAG || candidate.isDropAligned)
+    }
+
+    /**
+     * True when a recipe's stem variant strips the outgoing vocal bed. F1 carries the same
+     * protection through its authored lanes: the incoming lead vocal is muted until SWAP
+     * while the outgoing gain cuts on the swap beat.
+     */
+    private fun stemStripsOutgoingVocal(recipe: RecipeCatalogEntry): Boolean =
+        recipe.requiredStems.any { it.deck == DeckTarget.OUT && it.stem == StemKind.VOCALS } ||
+            (recipe.id == "F1" && recipe.incomingVocalLane != null)
 
     internal fun hardExitSafetyFloorMs(outTrack: TrackAnalysisV3, earliestExitMs: Long = 0L): Long {
         val safeEnd = TrackSignalOps.safeOutEndMs(outTrack)

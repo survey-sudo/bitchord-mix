@@ -72,7 +72,7 @@ object CanonicalGeometryBuilder {
         require(sampleRate > 0)
         val sr = sampleRate.toDouble()
         fun frames(region: LoopRegion, trackSec: Double) = (trackSec - region.start) * sr
-        val phaseShiftSec = AudioKickPhaseAligner.alignIncomingKnots(plan, clock, knots, out, inn, sampleRate)
+        val phaseShiftSec = AudioKickPhaseAligner.alignIncomingKnots(plan, clock, knots, out, inn, sampleRate, outStopAtSec)
         val alignedKnots = if (phaseShiftSec == 0.0) knots else {
             val inPositions = knots.inPositionsSec.copyOf()
             // ScriptExecutionGuard pins the first inbound knot to plan.frozenEntryMs (half-sample

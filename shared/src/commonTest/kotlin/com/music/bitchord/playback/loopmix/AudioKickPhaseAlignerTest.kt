@@ -98,6 +98,33 @@ class AudioKickPhaseAlignerTest {
     }
 
     @Test
+    fun measuresRepeatingOutgoingPcmBeyondThePreparedSourceRegion() {
+        val outgoing = kickTrain(0.5, 0.0, 0.0, 2.1)
+        val incoming = kickTrain(0.5, 0.025, 0.0, 8.5)
+        val knots = beatKnots(0.5, 8.0)
+        val later = DeckKnots(
+            knots.outFrames, knots.outPositionsSec.map { it + 4.0 }.toDoubleArray(),
+            knots.inFrames, knots.inPositionsSec, knots.outGridSource, knots.inGridSource, sampleRate,
+        )
+        val loop = LoopMix.Pick(0.0, 2.0, 1, 0.5, 120.0, 0.0, LoopMix.Check.MASK)
+        val measured = AudioKickPhaseAligner.measureOffsetSec(outgoing, incoming, later, 8.0, sampleRate, loop)
+        assertEquals(0.025, measured, 0.003)
+    }
+
+    @Test
+    fun rejectsOppositePhaseDriftInTheTwoHalves() {
+        val output = kickTrain(0.5, 0.0, 0.0, 8.5)
+        val late = kickTrain(0.5, 0.028, 0.0, 8.5)
+        val early = kickTrain(0.5, -0.026, 0.0, 8.5)
+        val incoming = LoopRegion(
+            late.left.copyOf().also { early.left.copyInto(it, 4 * sampleRate, 4 * sampleRate) },
+            late.right.copyOf().also { early.right.copyInto(it, 4 * sampleRate, 4 * sampleRate) },
+            0.0,
+        )
+        assertEquals(0.0, AudioKickPhaseAligner.measureOffsetSec(output, incoming, beatKnots(0.5, 8.0), 8.0, sampleRate))
+    }
+
+    @Test
     fun detectsIncomingKickLateBy28MsAt120Bpm() {
         val beatSec = 0.5
         val delay = 0.028
@@ -138,6 +165,92 @@ class AudioKickPhaseAlignerTest {
     }
 
     @Test
+    fun measuresKickLagDespiteFoldingHighFrequencyContentIntoTheKickBand() {
+        // Regression (vc104 G11): the analysis used to point-sample the 48 kHz source at 6 kHz,
+        // folding 5.9/6.1 kHz energy straight into the <150 Hz kick band and turning the onset
+        // envelope into noise. A loud 5.93 kHz tone (aliased to 102 Hz under point sampling) must
+        // not disturb the measured 25 ms kick lag.
+        val beatSec = 0.5
+        val delay = 0.025
+        val out = kickTrain(beatSec, 0.0, 0.0, 8.5)
+        val inn = kickTrain(beatSec, delay, 0.0, 8.5)
+        val frames = inn.left.size
+        val tone = FloatArray(frames) { i ->
+            (0.6 * sin(2.0 * PI * 5930.0 * i / sampleRate)).toFloat()
+        }
+        val noisy = LoopRegion(
+            FloatArray(frames) { inn.left[it] + tone[it] },
+            FloatArray(frames) { inn.right[it] + tone[it] },
+            0.0,
+        )
+        val knots = beatKnots(beatSec, 8.2)
+        val measured = AudioKickPhaseAligner.measureOffsetSec(out, noisy, knots, 8.0, sampleRate)
+        assertEquals(delay, measured, 0.003, "anti-aliased analysis must reject folded treble")
+    }
+
+    @Test
+    fun measuresAKickLagAtTheSearchBoundaryEdge() {
+        // Regression (vc104 G11): the search used to stop at +/-44 ms, so 45-48 ms beat-tracker
+        // phase offsets were clamped or rejected. The scorecard-equivalent +/-50 ms window must
+        // measure a 45 ms late incoming kick.
+        val beatSec = 0.5
+        val delay = 0.045
+        val out = kickTrain(beatSec, 0.0, 0.0, 8.5)
+        val inn = kickTrain(beatSec, delay, 0.0, 8.5)
+        val measured = AudioKickPhaseAligner.measureOffsetSec(out, inn, beatKnots(beatSec, 8.2), 8.0, sampleRate)
+        assertEquals(delay, measured, 0.003, "a 45 ms lag is inside the scorecard's +/-50 ms search")
+    }
+
+    @Test
+    fun correctsInitialLagBeyondTheScorecardClamp() {
+        val (plan, clock) = straightPlan()
+        val out = kickTrain(0.5, 0.0, 0.0, 8.5)
+        val inn = kickTrain(0.5, 0.055, 0.0, 8.5)
+        val knots = beatKnots(0.5, 8.0)
+
+        val shift = AudioKickPhaseAligner.alignIncomingKnots(plan, clock, knots, out, inn, sampleRate)
+
+        assertEquals(0.055, shift, 0.003)
+        val aligned = beatKnots(0.5, 8.0, inShiftSec = shift, anchorFirstIn = true)
+        assertTrue(abs(AudioKickPhaseAligner.measureOffsetSec(out, inn, aligned, 8.0, sampleRate)) <= 0.003)
+    }
+
+    @Test
+    fun ignoresIncomingBeforeEntryAndOutgoingAfterStop() {
+        fun louderOutside(region: LoopRegion, from: Int, to: Int): LoopRegion {
+            val samples = region.left.copyOf()
+            for (frame in from until to) samples[frame] *= 8f
+            return LoopRegion(samples, samples, region.start)
+        }
+        val out = kickTrain(0.5, 0.0, 0.0, 8.5)
+        val inn = kickTrain(0.5, 0.028, 0.0, 8.5)
+        val knots = beatKnots(0.5, 8.0)
+        fun measure(outgoing: LoopRegion, incoming: LoopRegion) = AudioKickPhaseAligner.measureOffsetSec(
+            outgoing, incoming, knots, 8.0, sampleRate,
+            incomingStartMixSec = 1.52, outStopAtSec = 6.75,
+        )
+
+        val measured = measure(out, inn)
+        assertEquals(0.028, measured, 0.003)
+        assertEquals(measured, measure(louderOutside(out, (6.75 * sampleRate).toInt(), out.left.size),
+            louderOutside(inn, 0, (1.54 * sampleRate).toInt())), 1e-9)
+    }
+
+    @Test
+    fun clampedHalfPeakDoesNotVetoTheWholeWindow() {
+        val out = kickTrain(0.5, 0.0, 0.0, 8.5)
+        val beyondSearch = kickTrain(0.5, 0.074, 0.0, 8.5)
+        val early = kickTrain(0.5, -0.020, 0.0, 8.5)
+        val samples = early.left.copyOf()
+        for (frame in 0 until 4 * sampleRate) samples[frame] = 0.6f * beyondSearch.left[frame]
+        val incoming = LoopRegion(samples, samples, 0.0)
+
+        val measured = AudioKickPhaseAligner.measureOffsetSec(out, incoming, beatKnots(0.5, 8.0), 8.0, sampleRate)
+
+        assertEquals(-0.020, measured, 0.003)
+    }
+
+    @Test
     fun silentAndUncorrelatedIncomingAudioAreNotShifted() {
         val beatSec = 0.5
         val out = kickTrain(beatSec, 0.0, 0.0, 8.5)
@@ -154,6 +267,47 @@ class AudioKickPhaseAlignerTest {
         val noise = FloatArray((8.5 * sampleRate).toInt()) { next().toFloat() }
         val uncorrelated = LoopRegion(noise, noise.copyOf(), 0.0)
         assertEquals(0.0, AudioKickPhaseAligner.measureOffsetSec(out, uncorrelated, knots, 8.0, sampleRate))
+    }
+
+    @Test
+    fun foldedHalfTimePairAppliesMixLagInSourceSpace() {
+        // Incoming deck is folded to half-time: source advances 0.5 s per mix second. Its kick
+        // train has a 0.2 s source period (0.4 s in the mix) and is 20 ms LATE in the mix.
+        val mixBeatSec = 0.4
+        val out = kickTrain(mixBeatSec, 0.0, 0.0, 8.5)
+        val entrySec = 16.0
+        val inn = kickTrain(0.2, 0.01, entrySec, 8.5)
+
+        val frames = ArrayList<Double>()
+        val outPositions = ArrayList<Double>()
+        val inPositions = ArrayList<Double>()
+        var t = 0.0
+        while (t <= 8.2) {
+            frames.add(t * sampleRate)
+            outPositions.add(t)
+            inPositions.add(entrySec + 0.5 * t)
+            t += 0.1
+        }
+        val knots = DeckKnots(
+            frames.toDoubleArray(), outPositions.toDoubleArray(),
+            frames.toDoubleArray(), inPositions.toDoubleArray(),
+            GridSource.CLOCK, GridSource.TRACKED, sampleRate,
+        )
+        val (plan, _) = straightPlan()
+        val shiftedPlan = plan.copy(fold = 0.5, inn = plan.inn.copy(
+            loopStart = entrySec, loopEnd = entrySec, bpm = 75.0, beatSec = 0.8,
+        ))
+        val shift = AudioKickPhaseAligner.alignIncomingKnots(shiftedPlan, LoopMix.Clock(shiftedPlan), knots, out, inn, sampleRate)
+        // 20 ms of mix lag on a 0.5x source rate is a 10 ms source-space shift, never 20 ms.
+        assertEquals(0.010, shift, 0.004, "folded pair must convert mix lag into source space")
+
+        val aligned = DeckKnots(
+            knots.outFrames, knots.outPositionsSec,
+            knots.inFrames, knots.inPositionsSec.map { it + shift }.toDoubleArray(),
+            knots.outGridSource, knots.inGridSource, knots.sampleRate,
+        )
+        val residualMix = AudioKickPhaseAligner.measureOffsetSec(out, inn, aligned, 8.0, sampleRate)
+        assertTrue(abs(residualMix) < 0.010, "residual mix lag after folded correction was ${residualMix * 1000.0} ms")
     }
 
     @Test

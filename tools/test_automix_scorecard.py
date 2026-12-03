@@ -717,6 +717,15 @@ class AutomixScorecardTests(unittest.TestCase):
         self.assertTrue(g8["pass"])
         self.assertEqual(1, g8["landedCount"])
 
+    def test_phase_envelope_measures_attack_not_sustained_bass(self) -> None:
+        time = np.arange(SR) / SR
+        tone = np.sin(2 * np.pi * 75 * time) * (time >= 0.2)
+        envelope = sc._phase_envelope(tone, SR, 150)
+        attack = max(envelope[int(0.18 * SR):int(0.24 * SR)])
+        sustain = max(envelope[int(0.26 * SR):int(0.32 * SR)])
+        self.assertGreater(attack, 0)
+        self.assertLess(sustain, attack * 0.1)
+
     def test_12_gate9_beat_phase_lock(self) -> None:
         kick_a = self._kick_train(0.0)
         kick_aligned = self._kick_train(0.0)

@@ -44,9 +44,11 @@ import kotlin.math.roundToInt
  * loop mix finally decodes. Containment is checked against probe samples of the cached dry, so a
  * re-decode that landed even one sample elsewhere is a miss, never misaligned stems.
  *
- * Memory: an LRU bounded by [memoryBudget] bytes. Disk: one file per region in [directory],
- * oldest evicted past [diskBudget] bytes. All methods are thread-safe; disk I/O happens on the
- * caller's (worker) thread.
+ * Memory: an LRU bounded by [memoryBudget] bytes. Stems are held in RAM as `int16` plus one
+ * `float` scale per channel (the same representation the native renderer and the disk cache use),
+ * so a cached region costs 2 bytes per sample instead of 4 — half the previous footprint. Disk:
+ * one file per region in [directory], oldest evicted past [diskBudget] bytes. All methods are
+ * thread-safe; disk I/O happens on the caller's (worker) thread.
  */
 class StemCache(
     private val directory: () -> File?,
@@ -65,14 +67,21 @@ class StemCache(
         val key: Key,
         val stemCount: Int,
         val confidence: Float,
-        /** VOCALS, DRUMS, BASS (or VOCALS only when stemCount == 2), planar. */
-        val left: List<FloatArray>,
-        val right: List<FloatArray>,
+        /** VOCALS, DRUMS, BASS (or VOCALS only when stemCount == 2), planar `int16`. */
+        val left: List<ShortArray>,
+        val right: List<ShortArray>,
+        /** Per-channel dequantisation scale matching [left]/[right] by stored-kind index. */
+        val scaleLeft: FloatArray,
+        val scaleRight: FloatArray,
         val probeStride: Int,
         val probe: FloatArray,
     ) {
-        val bytes: Long get() = (left.sumOf { it.size.toLong() } + right.sumOf { it.size.toLong() } + probe.size) * 4L
+        val bytes: Long
+            get() = (left.sumOf { it.size.toLong() } + right.sumOf { it.size.toLong() }) * 2L +
+                (scaleLeft.size + scaleRight.size) * 4L + probe.size * 4L
     }
+
+    private class Quantized(val samples: ShortArray, val scale: Float)
 
     private val memory = LinkedHashMap<Key, Entry>(16, 0.75f, true)
     private var memoryBytes = 0L
@@ -80,6 +89,9 @@ class StemCache(
 
     /** Memory entries currently held (tests / telemetry). */
     val memoryEntries: Int get() = synchronized(memory) { memory.size }
+
+    /** Exact bytes the in-RAM entries occupy (tests / telemetry). */
+    val memoryBytesHeld: Long get() = synchronized(memory) { memoryBytes }
 
     fun clearMemory() {
         synchronized(memory) {
@@ -129,9 +141,40 @@ class StemCache(
         val key = Key(trackId, tag, stems.sampleRate, StemMath.samplesAt(stems.regionStartSec, stems.sampleRate), stems.frames)
         val stride = probeStride(stems.frames)
         val probe = FloatArray((stems.frames - 1) / stride + 1) { left[it * stride] }
-        val entry = Entry(key, if (stems.stemCount >= 4) 4 else 2, stems.confidence, l, r, stride, probe)
+        val quantizedLeft = l.map(::quantize)
+        val quantizedRight = r.map(::quantize)
+        val entry = Entry(
+            key,
+            if (stems.stemCount >= 4) 4 else 2,
+            stems.confidence,
+            quantizedLeft.map { it.samples },
+            quantizedRight.map { it.samples },
+            FloatArray(quantizedLeft.size) { quantizedLeft[it].scale },
+            FloatArray(quantizedRight.size) { quantizedRight[it].scale },
+            stride,
+            probe,
+        )
         remember(entry)
         runCatching { writeToDisk(entry) }.onFailure { AnalysisLog.warn("stem disk cache write failed", it) }
+    }
+
+    /**
+     * Quantises one planar channel to `int16` with a single float scale, exactly like
+     * `v2::quantizeStem` in `native/loopmix/dj_fx.h`: peak-normalised, half-LSB error, NaN-safe.
+     */
+    private fun quantize(source: FloatArray): Quantized {
+        var peak = 0f
+        for (value in source) {
+            val magnitude = abs(value)
+            if (magnitude.isFinite() && magnitude > peak) peak = magnitude
+        }
+        val scale = if (peak > 0f) peak / 32767f else 1f
+        val samples = ShortArray(source.size)
+        for (i in source.indices) {
+            val v = source[i] / scale
+            samples[i] = if (!v.isFinite()) 0 else v.roundToInt().coerceIn(-32767, 32767).toShort()
+        }
+        return Quantized(samples, scale)
     }
 
     // --- memory -----------------------------------------------------------------------------
@@ -183,13 +226,17 @@ class StemCache(
     ): StemSet {
         val frames = left.size
         val exact = offset == 0 && frames == entry.key.frames
-        fun slice(array: FloatArray): FloatArray = if (exact) array else array.copyOfRange(offset, offset + frames)
+        fun slice(array: ShortArray, scale: Float): FloatArray {
+            val start = if (exact) 0 else offset
+            val size = if (exact) array.size else frames
+            return FloatArray(size) { array[start + it] * scale }
+        }
         val kinds = if (entry.stemCount >= 4) STORED_FOUR else STORED_TWO
         val outLeft = HashMap<StemKind, FloatArray>(8)
         val outRight = HashMap<StemKind, FloatArray>(8)
         kinds.forEachIndexed { i, kind ->
-            outLeft[kind] = slice(entry.left[i])
-            outRight[kind] = slice(entry.right[i])
+            outLeft[kind] = slice(entry.left[i], entry.scaleLeft[i])
+            outRight[kind] = slice(entry.right[i], entry.scaleRight[i])
         }
         val otherLeft = FloatArray(frames)
         val otherRight = FloatArray(frames)
@@ -234,19 +281,18 @@ class StemCache(
                         out.writeInt(entry.probeStride)
                         out.writeInt(entry.probe.size)
                         for (value in entry.probe) out.writeFloat(value)
+                        // The in-RAM entry is already the exact int16 + per-channel scale form
+                        // the disk cache wants: write it straight through, no re-quantisation.
                         val bytes = ByteArray(CHUNK * 2)
                         for (i in entry.left.indices) {
-                            for (channel in listOf(entry.left[i], entry.right[i])) {
-                                var peak = 0f
-                                for (value in channel) peak = max(peak, abs(value))
-                                val scale = if (peak > 0f) peak / 32767f else 1f
-                                out.writeFloat(scale)
+                            for (channel in 0 until 2) {
+                                val samples = if (channel == 0) entry.left[i] else entry.right[i]
+                                out.writeFloat(if (channel == 0) entry.scaleLeft[i] else entry.scaleRight[i])
                                 var position = 0
-                                while (position < channel.size) {
-                                    val count = min(CHUNK, channel.size - position)
+                                while (position < samples.size) {
+                                    val count = min(CHUNK, samples.size - position)
                                     for (j in 0 until count) {
-                                        val v = channel[position + j] / scale
-                                        val q = if (v.isNaN()) 0 else v.roundToInt().coerceIn(-32767, 32767)
+                                        val q = samples[position + j].toInt()
                                         bytes[2 * j] = (q shr 8).toByte()
                                         bytes[2 * j + 1] = q.toByte()
                                     }
@@ -334,26 +380,34 @@ class StemCache(
                 if (size != diskBytes(frames, stored, probeCount)) return null
                 val probe = FloatArray(probeCount) { input.readFloat() }
                 val bytes = ByteArray(CHUNK * 2)
-                val l = ArrayList<FloatArray>(stored)
-                val r = ArrayList<FloatArray>(stored)
-                repeat(stored) {
+                val l = ArrayList<ShortArray>(stored)
+                val r = ArrayList<ShortArray>(stored)
+                val scaleL = FloatArray(stored)
+                val scaleR = FloatArray(stored)
+                repeat(stored) { kindIndex ->
                     for (channel in 0 until 2) {
                         val scale = input.readFloat()
-                        val samples = FloatArray(frames)
+                        val samples = ShortArray(frames)
                         var position = 0
                         while (position < frames) {
                             val count = min(CHUNK, frames - position)
                             input.readFully(bytes, 0, count * 2)
                             for (j in 0 until count) {
-                                val q = ((bytes[2 * j].toInt() shl 8) or (bytes[2 * j + 1].toInt() and 0xff)).toShort()
-                                samples[position + j] = q * scale
+                                samples[position + j] =
+                                    ((bytes[2 * j].toInt() shl 8) or (bytes[2 * j + 1].toInt() and 0xff)).toShort()
                             }
                             position += count
                         }
-                        if (channel == 0) l += samples else r += samples
+                        if (channel == 0) {
+                            l += samples
+                            scaleL[kindIndex] = scale
+                        } else {
+                            r += samples
+                            scaleR[kindIndex] = scale
+                        }
                     }
                 }
-                return Entry(key, if (stemCount >= 4) 4 else 2, confidence, l, r, stride, probe)
+                return Entry(key, if (stemCount >= 4) 4 else 2, confidence, l, r, scaleL, scaleR, stride, probe)
             }
         }
     }

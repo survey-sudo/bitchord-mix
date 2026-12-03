@@ -95,60 +95,64 @@ internal class PreparedSessionManager(private val host: PreparedSessionHost) {
         val capturePlayerEpoch = host.mixExecutor()?.capturePreparationEpoch()
         val captureEnabled = capturePlayerEpoch != null
         var refusal: String? = null
-        val session = if (frozen.straightRateMode != null) {
-            LoopMixSession.buildStraight(
-                prepared = frozen,
-                outId = frozen.outId,
-                inId = frozen.inId,
-                sampleRate = sampleRate,
-                inLevel = inLevel,
-                highQuality = highQuality,
-                onRefusal = { refusal = it },
-                useNoStemVariant = useNoStemVariant,
-                planId = planId,
-                captureEnabled = captureEnabled,
-                capturePlayerEpoch = capturePlayerEpoch,
-            )
-        } else {
-            LoopMixSession.build(
-                plan = plan,
-                outId = frozen.outId,
-                inId = frozen.inId,
-                sampleRate = sampleRate,
-                inLevel = inLevel,
-                highQuality = highQuality,
-                script = frozen.phraseScript,
-                outAnalysis = frozen.outAnalysis,
-                inAnalysis = frozen.inAnalysis,
-                sungOut = frozen.sungOut,
-                sungIn = frozen.sungIn,
-                onRefusal = { refusal = it },
-                outSongMap = frozen.outSongMap,
-                inSongMap = frozen.inSongMap,
-                djLevel = frozen.djLevel,
-                albumOrder = frozen.albumOrder,
-                preparedPrep = frozen.v2Prep,
-                preparedOutStems = if (useNoStemVariant) null else frozen.outStems,
-                preparedInStems = if (useNoStemVariant) null else frozen.inStems,
-                preparedScript = frozen.script,
-                preparedCanonicalScript = if (useNoStemVariant) frozen.canonicalNoStemScript else frozen.canonicalScript,
-                preparedCanonicalGeometry = frozen.renderGeometry,
-                preparedOutRegion = frozen.outRegion,
-                preparedInRegion = frozen.inRegion,
-                preparedOnly = true,
-                preparedSampleRate = sampleRate,
-                straightRateMode = null,
-                preparationGeneration = frozen.generation,
-                useNoStemVariant = useNoStemVariant,
-                planId = planId,
-                preparedGeneration = frozen.generation,
-                preparedPlanId = planId,
-                canonicalPlan = frozen.transitionPlanV1,
-                canonicalRecipe = frozen.frozenRecipe,
-                captureEnabled = captureEnabled,
-                capturePlayerEpoch = capturePlayerEpoch,
-                decode = { _, _, _ -> null },
-            )
+        // vc104 PR-4: LoopMixSession.build() constructs the renderer and calls nativePrepare();
+        // that is the third heavy job and must never overlap analysis or SCNet separation.
+        val session = DjmixHeavyJobLock.withHeavyJobLock {
+            if (frozen.straightRateMode != null) {
+                LoopMixSession.buildStraight(
+                    prepared = frozen,
+                    outId = frozen.outId,
+                    inId = frozen.inId,
+                    sampleRate = sampleRate,
+                    inLevel = inLevel,
+                    highQuality = highQuality,
+                    onRefusal = { refusal = it },
+                    useNoStemVariant = useNoStemVariant,
+                    planId = planId,
+                    captureEnabled = captureEnabled,
+                    capturePlayerEpoch = capturePlayerEpoch,
+                )
+            } else {
+                LoopMixSession.build(
+                    plan = plan,
+                    outId = frozen.outId,
+                    inId = frozen.inId,
+                    sampleRate = sampleRate,
+                    inLevel = inLevel,
+                    highQuality = highQuality,
+                    script = frozen.phraseScript,
+                    outAnalysis = frozen.outAnalysis,
+                    inAnalysis = frozen.inAnalysis,
+                    sungOut = frozen.sungOut,
+                    sungIn = frozen.sungIn,
+                    onRefusal = { refusal = it },
+                    outSongMap = frozen.outSongMap,
+                    inSongMap = frozen.inSongMap,
+                    djLevel = frozen.djLevel,
+                    albumOrder = frozen.albumOrder,
+                    preparedPrep = frozen.v2Prep,
+                    preparedOutStems = if (useNoStemVariant) null else frozen.outStems,
+                    preparedInStems = if (useNoStemVariant) null else frozen.inStems,
+                    preparedScript = frozen.script,
+                    preparedCanonicalScript = if (useNoStemVariant) frozen.canonicalNoStemScript else frozen.canonicalScript,
+                    preparedCanonicalGeometry = frozen.renderGeometry,
+                    preparedOutRegion = frozen.outRegion,
+                    preparedInRegion = frozen.inRegion,
+                    preparedOnly = true,
+                    preparedSampleRate = sampleRate,
+                    straightRateMode = null,
+                    preparationGeneration = frozen.generation,
+                    useNoStemVariant = useNoStemVariant,
+                    planId = planId,
+                    preparedGeneration = frozen.generation,
+                    preparedPlanId = planId,
+                    canonicalPlan = frozen.transitionPlanV1,
+                    canonicalRecipe = frozen.frozenRecipe,
+                    captureEnabled = captureEnabled,
+                    capturePlayerEpoch = capturePlayerEpoch,
+                    decode = { _, _, _ -> null },
+                )
+            }
         }
         if (session == null) {
             onRefusal?.invoke(refusal ?: "session_build_failed")

@@ -2,7 +2,7 @@
   "schema": 2,
   "id": "C5",
   "name": "Loop extend",
-  "description": "Beat-locked outgoing outro loop holds under the incoming intro",
+  "description": "Beat-locked outgoing outro loop carries the instrumental groove with a warm flanger under the incoming intro",
   "level": "CLUB",
   "family": "BLEND",
   "abruptness": "SMOOTH",
@@ -18,8 +18,13 @@
     "requiresDrops": false,
     "requiresOutDrop": false,
     "requiresOutLoop": true,
-    "requiredStems": [],
-    "minStemCount": 0,
+    "requiredStems": [
+      {
+        "deck": "OUT",
+        "stem": "VOCALS"
+      }
+    ],
+    "minStemCount": 1,
     "minGridConfidence": 0.5,
     "minOverlapBars": 4.0,
     "requiredCapabilities": [],
@@ -47,9 +52,63 @@
       "fx": "LOOP",
       "params": {
         "bars": 4.0,
-        "seamCrossfadeMs": 8.0,
+        "seamCrossfadeMs": 12.0,
         "holdPhrases": 1.0
       }
+    },
+    {
+      "type": "configure_fx",
+      "deck": "OUT",
+      "fx": "FLANGER",
+      "params": {
+        "lfoCyclesPerBars": 1.0,
+        "depthSec": 0.0018,
+        "feedback": 0.35,
+        "wetPeak": 0.35,
+        "stereoOffsetDeg": 90.0
+      },
+      "wetCurve": [
+        {
+          "time": {
+            "anchor": "IN_AUDIBLE"
+          },
+          "value": 0.0
+        },
+        {
+          "time": {
+            "anchor": "SWAP"
+          },
+          "value": 0.35
+        },
+        {
+          "time": {
+            "anchor": "RELEASE"
+          },
+          "value": 0.0
+        }
+      ]
+    },
+    {
+      "type": "lane_curve",
+      "deck": "OUT",
+      "kind": "STEM_VOCALS",
+      "shape": "EQUAL_POWER_FALL",
+      "points": [
+        {
+          "time": {
+            "anchor": "ZERO"
+          },
+          "value": 1.0
+        },
+        {
+          "time": {
+            "anchor": "PRE_FRAC",
+            "param": 0.5
+          },
+          "value": 0.0
+        }
+      ],
+      "steps": 16
     },
     {
       "type": "lane_curve",
@@ -172,9 +231,41 @@
       "fx": "LOOP",
       "params": {
         "bars": 4.0,
-        "seamCrossfadeMs": 8.0,
+        "seamCrossfadeMs": 12.0,
         "holdPhrases": 1.0
       }
+    },
+    {
+      "type": "configure_fx",
+      "deck": "OUT",
+      "fx": "FLANGER",
+      "params": {
+        "lfoCyclesPerBars": 1.0,
+        "depthSec": 0.0018,
+        "feedback": 0.35,
+        "wetPeak": 0.35,
+        "stereoOffsetDeg": 90.0
+      },
+      "wetCurve": [
+        {
+          "time": {
+            "anchor": "IN_AUDIBLE"
+          },
+          "value": 0.0
+        },
+        {
+          "time": {
+            "anchor": "SWAP"
+          },
+          "value": 0.35
+        },
+        {
+          "time": {
+            "anchor": "RELEASE"
+          },
+          "value": 0.0
+        }
+      ]
     },
     {
       "type": "lane_curve",

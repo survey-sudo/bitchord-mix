@@ -134,20 +134,25 @@ class MixqGateTest(unittest.TestCase):
         self.assertGreater(entry["metrics"]["vocalOverlapSec"], 2.0)
         self.assertEqual(1, entry["metrics"]["placementViolations"])
 
-    def test_canonical_26_recipe_filenames_round_trip_through_pair_parser(self):
+    def test_canonical_28_recipe_filenames_round_trip_through_pair_parser(self):
         root = Path(__file__).resolve().parents[2]
         recipe_dir = root / "djmix-core/src/commonMain/resources/recipes"
-        ids = tuple(
-            f"{prefix}{number}"
-            for prefix, count in (("S", 6), ("C", 9), ("F", 11))
-            for number in range(1, count + 1)
+        ids = (
+            *(f"{prefix}{number}"
+              for prefix, count in (("S", 6), ("C", 9), ("F", 12))
+              for number in range(1, count + 1)),
+            "F_LOOP_CARRY",
         )
 
         self.assertEqual(set(ids), {path.stem for path in recipe_dir.glob("*.json")})
-        self.assertEqual(26, len(ids))
+        self.assertEqual(28, len(ids))
         for recipe_id in ids:
             with self.subTest(recipe=recipe_id):
                 self.assertEqual(("pair-01", recipe_id), mixq.split_pair_recipe(f"pair-01_{recipe_id}.wav"))
+        # Underscore-containing recipe ids must not be split into the pair name.
+        pair, recipe = mixq.split_pair_recipe("pair-01_F_LOOP_CARRY.wav")
+        self.assertEqual(("pair-01", "F_LOOP_CARRY"), (pair, recipe))
+        self.assertEqual(("pair-01_F_LOOP", ""), mixq.split_pair_recipe("pair-01_F_LOOP.wav"))
 
     def test_source_placement_uses_source_seconds_while_overlap_uses_mix_seconds(self):
         source_out = [0.0] * (40 * 50)

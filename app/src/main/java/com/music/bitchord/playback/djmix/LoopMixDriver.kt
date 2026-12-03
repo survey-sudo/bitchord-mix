@@ -549,7 +549,10 @@ internal class LoopMixDriver(
         val previousFallback = host.routingFallback
         host.routingFallback = true
         try {
-            loopBail(reason, settle = false, preserveSeek = false, deferDisarm = false, force = false)
+            // An explicit native->classic fallback is a real teardown, not a user interruption:
+            // it must bail even while LOOP_RUNNING. The pre-extraction controller called the
+            // 4-arg loopBail (force = true); passing force = false here froze the mixer instead.
+            loopBail(reason, settle = false, preserveSeek = false, deferDisarm = false, force = true)
         } finally {
             if (!host.isTail()) host.routingFallback = previousFallback
         }

@@ -55,11 +55,14 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
      * while it waits, then the planned mix and why a pair isn't beatmatched.
      */
     fun publishAutomixDetail() {
-        val player = host.active()
-        val item = player.currentMediaItem
+        // Best-effort UI detail: this runs from the uiState collector on every emission, and
+        // a transient player-getter failure (ticker recovery probe, re-buffer) must not kill
+        // that collector child. The ticker owns error reporting and recovery.
+        val player = runCatching { host.active() }.getOrNull() ?: return
+        val item = runCatching { player.currentMediaItem }.getOrNull()
         val status = when {
             !AppSettings.smartFadeEnabled.value || item == null || ListenTogether.state.value.inParty -> null
-            else -> describeAutomix(player, item)
+            else -> runCatching { describeAutomix(player, item) }.getOrNull()
         }
         if (AppSettings.automixStatus.value != status) AppSettings.automixStatus.value = status
         val detail = status?.detail

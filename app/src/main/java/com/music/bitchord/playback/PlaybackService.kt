@@ -2316,7 +2316,9 @@ class PlaybackService : MediaLibraryService() {
                 uri?.let { trackAnalyzer.loopRegion(track.id, it, track.durationSec, from, to, rate) }
             },
             separateStems = { trackId, left, right, rate, start, shouldAbort ->
-                if (trackAnalyzer.canUseStems()) {
+                // vc104 PR-4: SCNet separation is only started with the same system-memory guard
+                // as shadow upgrades (POCO F6 LMK force-close protection).
+                if (trackAnalyzer.canUseStems() && systemMemorySufficientForHeavyJobs()) {
                     trackAnalyzer.stemSeparator.separateFor(trackId, left, right, rate, start, shouldAbort)
                 } else null
             },
@@ -2348,17 +2350,23 @@ class PlaybackService : MediaLibraryService() {
                 processDjmixServices?.plannerWeights(genreClass.trim().takeIf { it.isNotEmpty() }).orEmpty()
             },
             memorySufficientForShadowUpgrade = {
-                val am = getSystemService(android.content.Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
-                val sysOk = if (am != null) {
-                    val info = android.app.ActivityManager.MemoryInfo()
-                    am.getMemoryInfo(info)
-                    !info.lowMemory && info.availMem > 512L * 1024L * 1024L
-                } else {
-                    true
-                }
-                sysOk && com.music.bitchord.playback.djmix.PairPreparer.defaultShadowMemorySufficient()
+                systemMemorySufficientForHeavyJobs() &&
+                    com.music.bitchord.playback.djmix.PairPreparer.defaultShadowMemorySufficient()
             },
         )
+    }
+
+    /**
+     * Shared guard for every heavy SCNet/native job (vc104 PR-4): refuse when the system is
+     * already low on memory — `lowMemory` or less than 512 MB available — so separation and
+     * shadow upgrades never push a constrained phone past its LMK threshold.
+     */
+    private fun systemMemorySufficientForHeavyJobs(): Boolean {
+        val am = getSystemService(android.content.Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+        if (am == null) return true
+        val info = android.app.ActivityManager.MemoryInfo()
+        am.getMemoryInfo(info)
+        return !info.lowMemory && info.availMem > 512L * 1024L * 1024L
     }
 
     override fun onTrimMemory(level: Int) {

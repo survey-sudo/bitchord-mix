@@ -93,13 +93,9 @@ internal class TickEngine(private val host: TickEngineHost) {
             )
             listenTo(active())
             startAnalysisCollector()
-            uiStateJob?.cancel()
-            uiStateJob = scope.launch {
-                mixExecutor.uiState.collect { ui ->
-                    syncInspectorWithUiState(ui)
-                    publishAutomixDetail()
-                }
-            }
+            // The ticker launches first: it owns the first player observation of the
+            // scope (and its failure probe + recovery). The UI-detail collector shares
+            // the same player getters and must not consume a transient failure ahead of it.
             tickerJob?.cancel()
             tickerJob = scope.launch {
                 var failedTicks = 0L
@@ -130,6 +126,17 @@ internal class TickEngine(private val host: TickEngineHost) {
                     }
                     // Also yield on failure, including deterministic player getter failures.
                     delay(nextDelayMs)
+                }
+            }
+            // Launch the UI-detail collector after the ticker: the ticker owns the first
+            // player observation of the scope (its failure probe + recovery), and this
+            // collector shares the same player getters. It must not consume a transient
+            // failure ahead of the tick.
+            uiStateJob?.cancel()
+            uiStateJob = scope.launch {
+                mixExecutor.uiState.collect { ui ->
+                    syncInspectorWithUiState(ui)
+                    publishAutomixDetail()
                 }
             }
         }

@@ -2,7 +2,7 @@
 """Dependency-free AE3 B5.3 recipe checks.
 
 Run from any directory: python3 tools/recipes/lint_recipes.py
-The default checks all 26 core JSONs, Android mirrors, and embedded registry JSON.
+The default checks all 28 core JSONs, Android mirrors, and embedded registry JSON.
 Pass files/directories to lint another catalog; --no-coverage allows a subset.
 
 The simulation follows RecipeInterpreter anchor resolution, lane normalization,
@@ -32,10 +32,19 @@ CORE_RECIPES = Path("djmix-core/src/commonMain/resources/recipes")
 APP_RECIPES = Path("app/src/main/assets/recipes")
 EMBEDDED = Path("djmix-core/src/commonMain/kotlin/com/music/bitchord/djmix/core/recipes/BundledRecipesJson.kt")
 DESCRIPTORS = Path("djmix-core/src/commonMain/kotlin/com/music/bitchord/djmix/core/planner/BuiltInRecipeCatalog.kt")
-EXPECTED_IDS = tuple(f"{prefix}{n}" for prefix, count in (("S", 6), ("C", 9), ("F", 11)) for n in range(1, count + 1))
-CLUB_FX = frozenset({"LOOP", "ROLL", "SWEEP", "FLANGER", "PHASER", "ECHO"})
-FESTIVAL_FX = CLUB_FX | {"RISER", "BRAKE", "SPINBACK", "GATE"}
-FX_TYPES = FESTIVAL_FX | {"IMPACT", "TAPE_STOP", "REVERB", "PUMP", "LOOP_ROLL", "SVF_Q"}
+EXPECTED_IDS = (
+    *(f"{prefix}{n}" for prefix, count in (("S", 6), ("C", 9), ("F", 12)) for n in range(1, count + 1)),
+    "F_LOOP_CARRY",
+)
+# Mirrors djmix-core RecipeLinter.REQUIRED_CLUB_FX / REQUIRED_FESTIVAL_EXTRA_FX after the
+# 1.10-mix+1 / vc103 purge: BRAKE, SPINBACK, ROLL/LOOP_ROLL, GATE stutter and snare-roll
+# risers are banned, so they can never be part of required tier coverage again.
+CLUB_FX = frozenset({"LOOP", "SWEEP", "ECHO"})
+FESTIVAL_FX = CLUB_FX | {"RISER", "IMPACT", "FLANGER"}
+# Full Kotlin RecipeFxType enum: every authored FX type stays parseable even when the
+# stutter/platter families are banned from enabled recipes and tier coverage.
+FX_TYPES = CLUB_FX | {"ROLL", "FLANGER", "PHASER", "RISER", "BRAKE", "SPINBACK", "GATE"} | \
+    {"IMPACT", "TAPE_STOP", "REVERB", "PUMP", "LOOP_ROLL", "SVF_Q"}
 CAPABILITIES = {"STEMS", "FILTER_RES", "FILTER_KNOB", "PHASER", "GATE", "STUTTER", "RISER", "PUMP", "BRAKE", "SPINBACK", "LOUDNESS", "TRUE_PEAK"}
 ANCHORS = {"ZERO", "IN_AUDIBLE", "SWAP", "RELEASE", "OUT_STOP", "PRE_FRAC", "POST_FRAC", "OVERLAP_FRAC", "A_PLUS_CAPPED_S", "S_PLUS_CAPPED_R", "SWAP_BACK_A", "SWAP_BACK_ZERO", "RELEASE_BACK_S", "VOCAL_ENTRY", "FADE_START"}
 DEPTH = {"SUBTLE": 0.6, "CLUB": 0.85, "FESTIVAL": 1.0}
@@ -516,7 +525,7 @@ def lint_repository(root: Path = ROOT, check_fallbacks: bool = False) -> tuple[l
     for label, documents in (("core", recipes), ("assets", assets)):
         ids = {r.get("id") for r in documents if isinstance(r, dict) and isinstance(r.get("id"), str)}
         if ids != set(EXPECTED_IDS) or len(documents) != len(EXPECTED_IDS):
-            issues.append(Issue(label, "BUNDLED_IDS", f"Expected 26 recipes; missing={sorted(set(EXPECTED_IDS) - ids)}, extra={sorted(ids - set(EXPECTED_IDS))}, count={len(documents)}"))
+            issues.append(Issue(label, "BUNDLED_IDS", f"Expected {len(EXPECTED_IDS)} recipes; missing={sorted(set(EXPECTED_IDS) - ids)}, extra={sorted(ids - set(EXPECTED_IDS))}, count={len(documents)}"))
     core_by_id = {r["id"]: r for r in recipes if isinstance(r, dict) and isinstance(r.get("id"), str)}
     for asset in assets:
         if not isinstance(asset, dict) or not isinstance(asset.get("id"), str):
@@ -530,9 +539,9 @@ def lint_repository(root: Path = ROOT, check_fallbacks: bool = False) -> tuple[l
         for rid, payload in payloads:
             require(rid not in embedded, f"Duplicate embedded id {rid}")
             embedded[rid] = json.loads(payload, object_pairs_hook=reject_duplicate_keys)
-        require(set(embedded) == set(EXPECTED_IDS), "Embedded registry must contain exactly the canonical 26 ids")
+        require(set(embedded) == set(EXPECTED_IDS), f"Embedded registry must contain exactly the canonical {len(EXPECTED_IDS)} ids")
         order = re.search(r"val orderedIds.*?listOf\((.*?)\)", source, flags=re.DOTALL)
-        require(order is not None and tuple(re.findall(r'"([SCF]\d+)"', order.group(1))) == EXPECTED_IDS, "Embedded registry orderedIds differs from canonical order")
+        require(order is not None and tuple(re.findall(r'"([SCF]\d+|F_LOOP_CARRY)"', order.group(1))) == EXPECTED_IDS, "Embedded registry orderedIds differs from canonical order")
         for rid, recipe in embedded.items():
             if core_by_id.get(rid) != recipe:
                 issues.append(Issue(rid, "EMBEDDED_MISMATCH", "Embedded registry JSON differs from core recipe"))
@@ -565,7 +574,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     print(f"PASS: {len(recipes)} RecipeV2 definitions; schema, anchors, boundaries, lows, FX budgets, abrupt gates" + (", tier FX coverage" if not args.no_coverage else ""))
     if not args.paths:
-        print("PASS: Android assets and embedded RecipeRegistry payloads match all 26 core JSONs")
+        print("PASS: Android assets and embedded RecipeRegistry payloads match all 28 core JSONs")
         print("PASS: F1/F5 descriptor tags match primary FX in both stem variants (fallbacks excluded)")
         print("NOTE: S5 retains ChoreoGuard's simple-fade one-beat bass-overlap exemption; rendered-audio checks remain in mixq")
         if args.check_fallbacks:

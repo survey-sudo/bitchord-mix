@@ -99,9 +99,10 @@ class DjmixStoreLruAndStaleTest {
             stem("old", lastUsed = 1L, bytes = 2_000L),
             stem("new", lastUsed = 2L, bytes = 2_000L),
         )
-        // A 2 KB custom cap evicts both; the default 500 MB cap would evict
-        // neither — the cap is a parameter, not a hard-wired constant.
-        assertEquals(2, DjmixAnalysisStore.selectLruEvictions(rows, maxBytes = 2_048L).size)
+        // 4 KB total vs a 2 KB cap: evicting the single oldest 2 KB row already
+        // brings the total to 2 KB <= cap, so exactly one row is evicted — the cap
+        // is a parameter, not a hard-wired constant (the 500 MB default evicts none).
+        assertEquals(1, DjmixAnalysisStore.selectLruEvictions(rows, maxBytes = 2_048L).size)
         assertTrue(DjmixAnalysisStore.selectLruEvictions(rows, maxBytes = 4_000L).isEmpty())
     }
 

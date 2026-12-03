@@ -2,7 +2,7 @@
   "schema": 2,
   "id": "F1",
   "name": "Riser drop",
-  "description": "Clean high-pass sweep and subtle reverb swell launching cleanly into the drop",
+  "description": "16-bar groove-locked riser drop: warm reverb swell and gentle SVF sweep into a 1-beat bass swap with a 250 Hz dub-echo tail",
   "level": "FESTIVAL",
   "family": "DROP",
   "abruptness": "PUNCHY",
@@ -67,7 +67,7 @@
         {
           "time": {
             "anchor": "SWAP",
-            "offsetSec": -0.03,
+            "offsetBeats": -0.25,
             "minAt": "ZERO"
           },
           "value": 1.0
@@ -96,9 +96,9 @@
         {
           "time": {
             "anchor": "SWAP_BACK_ZERO",
-            "param": 2.0
+            "param": 7.0
           },
-          "value": 180.0
+          "value": 20.0
         },
         {
           "time": {
@@ -106,7 +106,7 @@
             "offsetSec": -0.015,
             "minAt": "ZERO"
           },
-          "value": 1800.0
+          "value": 1200.0
         }
       ]
     },
@@ -118,8 +118,8 @@
       "points": [
         {
           "time": {
-            "anchor": "PRE_FRAC",
-            "param": 0.5
+            "anchor": "SWAP_BACK_ZERO",
+            "param": 7.0
           },
           "value": 1.0
         },
@@ -129,7 +129,7 @@
             "offsetSec": -0.015,
             "minAt": "ZERO"
           },
-          "value": 0.95
+          "value": 1.18
         },
         {
           "time": {
@@ -138,6 +138,14 @@
           "value": 1.0
         }
       ]
+    },
+    {
+      "type": "configure_fx",
+      "deck": "OUT",
+      "fx": "SVF_Q",
+      "params": {
+        "q": 0.9
+      }
     },
     {
       "type": "configure_fx",
@@ -167,6 +175,42 @@
         {
           "time": {
             "anchor": "SWAP"
+          },
+          "value": 0.0
+        }
+      ]
+    },
+    {
+      "type": "configure_fx",
+      "deck": "OUT",
+      "fx": "ECHO",
+      "params": {
+        "delayBeats": 0.5,
+        "feedback": 0.55,
+        "wet": 0.35,
+        "wetHpfHz": 250.0,
+        "wetLpfHz": 6000.0,
+        "pingPong": 1.0
+      },
+      "wetCurve": [
+        {
+          "time": {
+            "anchor": "PRE_FRAC",
+            "param": 0.95
+          },
+          "value": 0.0
+        },
+        {
+          "time": {
+            "anchor": "SWAP"
+          },
+          "value": 0.35
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetBeats": 2.0,
+            "maxAt": "OUT_STOP"
           },
           "value": 0.0
         }
@@ -290,7 +334,7 @@
       "at": {
         "anchor": "SWAP"
       },
-      "widthBeats": 0.5,
+      "widthBeats": 1.0,
       "inLowBeforeDb": -24.0,
       "outLowAfterDb": -24.0,
       "useBassStems": true
@@ -306,7 +350,7 @@
         {
           "time": {
             "anchor": "SWAP",
-            "offsetSec": -0.03,
+            "offsetBeats": -0.25,
             "minAt": "ZERO"
           },
           "value": 1.0
@@ -335,9 +379,9 @@
         {
           "time": {
             "anchor": "SWAP_BACK_ZERO",
-            "param": 2.0
+            "param": 7.0
           },
-          "value": 180.0
+          "value": 20.0
         },
         {
           "time": {
@@ -345,7 +389,7 @@
             "offsetSec": -0.015,
             "minAt": "ZERO"
           },
-          "value": 1800.0
+          "value": 1200.0
         }
       ]
     },
@@ -357,8 +401,8 @@
       "points": [
         {
           "time": {
-            "anchor": "PRE_FRAC",
-            "param": 0.5
+            "anchor": "SWAP_BACK_ZERO",
+            "param": 7.0
           },
           "value": 1.0
         },
@@ -368,7 +412,7 @@
             "offsetSec": -0.015,
             "minAt": "ZERO"
           },
-          "value": 0.95
+          "value": 1.18
         },
         {
           "time": {
@@ -377,6 +421,14 @@
           "value": 1.0
         }
       ]
+    },
+    {
+      "type": "configure_fx",
+      "deck": "OUT",
+      "fx": "SVF_Q",
+      "params": {
+        "q": 0.9
+      }
     },
     {
       "type": "configure_fx",
@@ -406,6 +458,42 @@
         {
           "time": {
             "anchor": "SWAP"
+          },
+          "value": 0.0
+        }
+      ]
+    },
+    {
+      "type": "configure_fx",
+      "deck": "OUT",
+      "fx": "ECHO",
+      "params": {
+        "delayBeats": 0.5,
+        "feedback": 0.55,
+        "wet": 0.35,
+        "wetHpfHz": 250.0,
+        "wetLpfHz": 6000.0,
+        "pingPong": 1.0
+      },
+      "wetCurve": [
+        {
+          "time": {
+            "anchor": "PRE_FRAC",
+            "param": 0.95
+          },
+          "value": 0.0
+        },
+        {
+          "time": {
+            "anchor": "SWAP"
+          },
+          "value": 0.35
+        },
+        {
+          "time": {
+            "anchor": "SWAP",
+            "offsetBeats": 2.0,
+            "maxAt": "OUT_STOP"
           },
           "value": 0.0
         }
@@ -486,7 +574,7 @@
       "at": {
         "anchor": "SWAP"
       },
-      "widthBeats": 0.5,
+      "widthBeats": 1.0,
       "inLowBeforeDb": -10.0,
       "outLowAfterDb": -10.0,
       "useBassStems": false

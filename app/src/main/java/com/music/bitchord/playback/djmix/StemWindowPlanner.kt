@@ -543,11 +543,16 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                 val task = runCatching {
                     host.stemExecutor.submit {
                         val stems = runCatching {
-                            if (shouldAbort() || !host.awaitPrepThermalBudget(gen)) null else synchronized(host.stemLock) {
-                                if (shouldAbort()) null else host.separateStems(
-                                    trackId, region.left, region.right, sampleRate, region.start, shouldAbort,
-                                )
-                            }
+                            // vc104 PR-4: SCNet separation is a heavy job. Take the process-wide
+                            // slot *outside* stemLock so the lock order is always heavy -> stem.
+                            if (shouldAbort() || !host.awaitPrepThermalBudget(gen)) null else
+                                DjmixHeavyJobLock.withHeavyJobLock {
+                                    if (shouldAbort()) null else synchronized(host.stemLock) {
+                                        if (shouldAbort()) null else host.separateStems(
+                                            trackId, region.left, region.right, sampleRate, region.start, shouldAbort,
+                                        )
+                                    }
+                                }
                         }.getOrNull()
                         if (continuation.isActive) continuation.resume(stems.takeUnless { shouldAbort() })
                     }

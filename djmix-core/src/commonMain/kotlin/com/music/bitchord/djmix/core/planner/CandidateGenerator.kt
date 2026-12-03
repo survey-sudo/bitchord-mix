@@ -1,14 +1,18 @@
 package com.music.bitchord.djmix.core.planner
 
+import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.DjLevel
 import com.music.bitchord.djmix.core.contracts.RecipeFxType
 import com.music.bitchord.djmix.core.contracts.SectionType
+import com.music.bitchord.djmix.core.contracts.StemKind
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.djmix.core.contracts.TransitionGeometry
 import kotlin.math.abs
+import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 /**
  * Concrete geometric candidate generated across `LOOP`, `BRIDGE`, and `STRAIGHT`
@@ -57,6 +61,15 @@ internal object CandidateGenerator {
     private val spotlightSectionTypes = setOf(
         SectionType.CHORUS, SectionType.DROP, SectionType.HOOK, SectionType.PRE_CHORUS, SectionType.BUILD,
     )
+
+    /**
+     * vc104: recipes that may legitimately ride a [TransitionGeometry.LOOP] on a beatmatchable
+     * `F_LOOP_CARRY` is the planned loop-carry recipe (Stage 1B); including its id here keeps
+     * the planner ready without requiring the JSON to exist yet. C3/F4 acapella identities and
+     * F12 stay straight-frozen for the vc103 stem craft. F1 keeps its straight drop-cut candidate
+     * alongside LOOP; drop landing remains a hard acceptance gate for either geometry.
+     */
+    private val LOOP_CAPABLE_RECIPE_IDS = setOf("S1", "S2", "C4", "C5", "F1", "F3", "F_LOOP_CARRY")
 
     /** Maximum number of exit anchors generated per recipe (unchanged budget). */
     private const val ANCHOR_LIMIT = 24
@@ -173,6 +186,13 @@ internal object CandidateGenerator {
         val geometries = selectGeometries(request, recipe, tempoDeltaPct)
         val candidates = ArrayList<TransitionCandidate>(exitAnchors.size * entryAnchors.size * 2)
         val loopEligibility = mutableMapOf<Long, Boolean>()
+        // vc104 Path B: stem-stripped instrumental loops are only safe when the outgoing deck can
+        // actually mute its VOCALS stem. A no-stem variant, or a recipe without an OUT vocal lane,
+        // cannot hide Track A's voice, so only the dry Path A applies.
+        val stemLoopAvailable = !request.preferNoStemVariant && (
+            recipe.requiredStems.any { it.deck == DeckTarget.OUT && it.stem == StemKind.VOCALS } ||
+                recipe.verifiedS1VocalStemBlend
+            )
         // Dry S1 stays on its routine release floor even when a later entry trims the intro.
         val dryS1 = request.preferNoStemVariant && recipe.id == "S1"
         val allowsClimax = request.djLevel != DjLevel.SUBTLE && !dryS1 &&
@@ -238,7 +258,7 @@ internal object CandidateGenerator {
                 val swapMs = computeSwapMs(recipe, exit.timeMs, bars, overlapMs, outBarMs, entry.preRollBars)
                 for (geometry in geometries) {
                     if (geometry == TransitionGeometry.LOOP && !loopEligibility.getOrPut(exit.timeMs) {
-                            isLoopEligible(outTrack, exit.timeMs, recipe)
+                            isLoopEligible(outTrack, exit.timeMs, recipe, stemLoopAvailable)
                         }
                     ) {
                         continue
@@ -252,7 +272,18 @@ internal object CandidateGenerator {
                     // with the outgoing one at the swap, which is the audible groove event. This
                     // is gated to native-rate swaps only; beat-matched recipes already align by
                     // construction and are left untouched.
-                    val alignedEntryMs = if (!recipe.requiresBeatMatch && recipe.swapsBass && !recipe.isCut) {
+                    val alignedEntryMs = if (entry.dropMs != null) {
+                        alignEntryToDropAtSwap(
+                            inTrack = inTrack,
+                            dropMs = entry.dropMs,
+                            exitMs = exit.timeMs,
+                            swapMs = swapMs,
+                            inBarMs = inBarMs,
+                            inSafeEnd = inSafeEnd,
+                            outTrack = outTrack,
+                            beatMatched = recipe.requiresBeatMatch,
+                        ) ?: continue
+                    } else if (!recipe.requiresBeatMatch && recipe.swapsBass && !recipe.isCut) {
                         alignEntryToSwapDownbeat(
                             inTrack = inTrack,
                             requestedEntryMs = entry.timeMs,
@@ -758,6 +789,38 @@ internal object CandidateGenerator {
         return corrected
     }
 
+    /**
+     * Choose an incoming grid cue whose source position at the frozen swap lands on the detected
+     * drop. Beat-matched input advances at outgoing/foldedIncoming source seconds per mix second;
+     * snapping the resulting entry to the incoming downbeat keeps the correction musical. Refuse
+     * the anchor when that grid snap cannot land within half an incoming beat.
+     */
+    private fun alignEntryToDropAtSwap(
+        inTrack: TrackAnalysisV3,
+        dropMs: Long,
+        exitMs: Long,
+        swapMs: Long,
+        inBarMs: Long,
+        inSafeEnd: Long,
+        outTrack: TrackAnalysisV3,
+        beatMatched: Boolean,
+    ): Long? {
+        val swapOffsetMs = swapMs - exitMs
+        if (swapOffsetMs < 0L) return null
+        val sourceRate = if (beatMatched && outTrack.bpm > 1.0 && inTrack.bpm > 1.0) {
+            1.0 / ((inTrack.bpm / TrackSignalOps.alignedFold(outTrack.bpm, inTrack.bpm)) / outTrack.bpm)
+                .coerceIn(0.75, 1.35)
+        } else {
+            1.0
+        }
+        val requested = (dropMs - (swapOffsetMs * sourceRate).roundToLong()).coerceAtLeast(0L)
+        val snapped = TrackSignalOps.snapToDownbeat(inTrack, requested, inBarMs)
+        if (snapped < inTrack.silentIntroEndMs || snapped >= inSafeEnd) return null
+        val mappedDropMs = snapped + (swapOffsetMs * sourceRate).roundToLong()
+        if (abs(mappedDropMs - dropMs) > TrackSignalOps.beatDurationMs(inTrack) / 2L) return null
+        return snapped
+    }
+
     private fun selectGeometries(
         request: PlannerRequest,
         recipe: RecipeCatalogEntry,
@@ -775,27 +838,51 @@ internal object CandidateGenerator {
         if (needsLoop) {
             return if (canBeatMatch) listOf(TransitionGeometry.LOOP) else emptyList()
         }
-        // These authored blends do not require a loop or phrase-script
-        // geometry. Freeze their exact cues as straight from the outset; the
-        // shared straight concretizer still enforces beat-match rate and clock
-        // admission. Do not reinterpret an already-frozen bridge.
-        if (canBeatMatch && (recipe.id == "F12" || (request.preferNoStemVariant && recipe.id in setOf("S1", "S6")) ||
-                (!request.preferNoStemVariant && (recipe.verifiedS1VocalStemBlend || recipe.id in setOf("C1", "C3", "C4", "F3", "F4"))))
-        ) {
+        // Authored acapella identities and the bass-trade straight cue do not require a loop or
+        // phrase-script geometry. Freeze their exact cues as straight from the outset; the shared
+        // straight concretizer still enforces beat-match rate and clock admission. Do not
+        // reinterpret an already-frozen bridge. (C3/F4 acapella craft and F12 are must-preserve.)
+        val frozenStraight = recipe.id == "F12" ||
+            (request.preferNoStemVariant && recipe.id in setOf("S6")) ||
+            (!request.preferNoStemVariant && recipe.id in setOf("C1", "C3", "F4"))
+        if (canBeatMatch && frozenStraight) {
             return listOf(TransitionGeometry.STRAIGHT)
         }
-        return if (canBeatMatch) {
-            if (recipe.isCut) {
-                listOf(TransitionGeometry.STRAIGHT)
-            } else {
-                listOf(TransitionGeometry.BRIDGE, TransitionGeometry.LOOP)
-            }
+        if (!canBeatMatch) return listOf(TransitionGeometry.STRAIGHT)
+
+        // vc104: LOOP is a first-class primary candidate on every beatmatchable pair whose recipe
+        // can legitimately ride a loop (dry tail/hook loop or a stem-stripped instrumental loop).
+        // It is offered *alongside* the recipe's primary geometry instead of being frozen out;
+        // `isLoopEligible` still gates each concrete exit, so no loop is invented where none exists.
+        val primary = when {
+            // The vc103 dry/stem S1 blend keeps its straight cue and gains LOOP as an option.
+            recipe.id == "S1" && request.preferNoStemVariant -> TransitionGeometry.STRAIGHT
+            recipe.isCut -> TransitionGeometry.STRAIGHT
+            else -> TransitionGeometry.BRIDGE
+        }
+        val loopCapable = recipe.id in LOOP_CAPABLE_RECIPE_IDS || !recipe.isCut
+        return if (loopCapable && primary != TransitionGeometry.LOOP) {
+            listOf(primary, TransitionGeometry.LOOP)
         } else {
-            listOf(TransitionGeometry.STRAIGHT)
+            listOf(primary)
         }
     }
 
-    private fun isLoopEligible(track: TrackAnalysisV3, exitMs: Long, recipe: RecipeCatalogEntry): Boolean {
+    /**
+     * vc104 loop eligibility. Two independent paths:
+     *  - Path A (dry / no-stem): a clean 2- or 4-bar phrase in the outgoing tail, a loopable
+     *    section, or a repeatable hook phrase, with low vocal energy and bar-boundary energy
+     *    continuity.
+     *  - Path B (stem-stripped instrumental): when the outgoing deck can mute its VOCALS stem the
+     *    loop only carries DRUMS (+BASS/OTHER), so any clean groove bar qualifies even on a sung
+     *    Track A.
+     */
+    internal fun isLoopEligible(
+        track: TrackAnalysisV3,
+        exitMs: Long,
+        recipe: RecipeCatalogEntry,
+        stemLoopAvailable: Boolean = false,
+    ): Boolean {
         if (track.gridConfidence < TrackSignalOps.LOW_GRID_CONFIDENCE_THRESHOLD) return false
         val barMs = TrackSignalOps.barDurationMs(track)
         val vocal = TrackSignalOps.maxVocalInWindow(track, exitMs, exitMs + maxOf(2_000L, barMs * 2L))
@@ -807,14 +894,53 @@ internal object CandidateGenerator {
         if (!recipe.requiresOutLoop && (RecipeFxType.ROLL in recipe.fxTags || RecipeFxType.LOOP_ROLL in recipe.fxTags)) {
             return true
         }
+        // Path B: stem-stripped instrumental loop (vocals muted by the OUT stem lane).
+        if (stemLoopAvailable && hasCleanLoopBar(track, exitMs)) return true
+
+        // Path A: dry / no-stem loop.
         val sec = TrackSignalOps.sectionAt(track, exitMs)
         if (sec?.loopable == true) return true
         if ((!recipe.avoidVocalExit || (vocal ?: 0f) <= TrackSignalOps.VOCAL_MID_LINE_THRESHOLD || recipe.id == "C8") &&
             TrackSignalOps.isRepeatableHookPhrase(track, exitMs, barMs)
         ) return true
+        if (isCleanTailLoop(track, exitMs)) return true
         return (vocal == null || vocal <= TrackSignalOps.VOCAL_SILENT_THRESHOLD) &&
             (recipe.requiresOutLoop || sec?.type == SectionType.OUTRO || sec?.type == SectionType.INSTRUMENTAL)
     }
+
+    /**
+     * A clean 2-bar loop at [exitMs]: on a downbeat, inside the safe tail, with real groove energy
+     * and bar-boundary continuity within 3 dB so the loop seam does not click.
+     */
+    private fun hasCleanLoopBar(track: TrackAnalysisV3, exitMs: Long): Boolean {
+        val barMs = TrackSignalOps.barDurationMs(track)
+        if (barMs <= 0L) return false
+        if (abs(exitMs - TrackSignalOps.snapToDownbeat(track, exitMs, barMs)) > barMs / 8L) return false
+        val loopEndMs = exitMs + 2L * barMs
+        if (loopEndMs > TrackSignalOps.safeOutEndMs(track)) return false
+        val firstBar = TrackSignalOps.meanEnergyInWindow(track, exitMs, exitMs + barMs)
+        val secondBar = TrackSignalOps.meanEnergyInWindow(track, exitMs + barMs, loopEndMs)
+        if (firstBar == null || secondBar == null) return true
+        if (firstBar <= 0.02 && secondBar <= 0.02) return false
+        return energyContinuityDb(firstBar, secondBar) < 3.0
+    }
+
+    /** Path A dry tail loop: a silent, downbeat-aligned 2-bar phrase inside the last 32 bars. */
+    private fun isCleanTailLoop(track: TrackAnalysisV3, exitMs: Long): Boolean {
+        val barMs = TrackSignalOps.barDurationMs(track)
+        if (barMs <= 0L) return false
+        val safeEnd = TrackSignalOps.safeOutEndMs(track)
+        if (exitMs < safeEnd - 32L * barMs) return false
+        val sec = TrackSignalOps.sectionAt(track, exitMs)
+        val inTail = sec?.type in setOf(SectionType.OUTRO, SectionType.FADE_OUT, SectionType.INSTRUMENTAL)
+        if (!inTail) return false
+        val vocal = TrackSignalOps.maxVocalInWindow(track, exitMs, exitMs + maxOf(2_000L, 2L * barMs))
+        if ((vocal ?: 0f) >= TrackSignalOps.VOCAL_SILENT_THRESHOLD) return false
+        return hasCleanLoopBar(track, exitMs)
+    }
+
+    private fun energyContinuityDb(a: Double, b: Double): Double =
+        abs(20.0 * ln(a.coerceAtLeast(1e-3)) / ln(10.0) - 20.0 * ln(b.coerceAtLeast(1e-3)) / ln(10.0))
 
     internal fun overlapBarOptions(
         recipe: RecipeCatalogEntry,
@@ -826,6 +952,10 @@ internal object CandidateGenerator {
         val raw = buildList {
             if (dropPreRollBars != null) {
                 add(dropPreRollBars)
+                // vc104: a drop-anchored entry must still be able to express the recipe's
+                // authored length (e.g. F1's 16-bar riser). The swap stays pinned to the drop
+                // via computeSwapMs(dropPreRollBars); only the outgoing ride length grows.
+                if (recipe.defaultOverlapBars != dropPreRollBars) add(recipe.defaultOverlapBars)
             } else {
                 add(recipe.defaultOverlapBars)
                 if (recipe.defaultOverlapBars > 8) add(8)

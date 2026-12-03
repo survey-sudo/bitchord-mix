@@ -507,17 +507,14 @@ class PocketPairPlannerTest {
             geometry = TransitionGeometry.STRAIGHT,
         )
         val camelot = CamelotKey.compatibilityScore(outTrack.keyCamelot, inTrack.keyCamelot, outTrack.keyConfidence, inTrack.keyConfidence)
-        val clashVerdict = assertIs<PlacementVerdict.Accepted>(
-            PlacementEvaluator.evaluate(request, clashingFestivalCand, BuiltInRecipeCatalog.F1, 0.0, camelot),
-        )
+        // vc104 Law 2: the [0.65, 0.80) earned-payoff band structurally forbids this mid-track
+        // routine exit, so the tritone+vocal 8-bar F1 at 144s is now refused outright rather
+        // than merely outscored by the clean blend — a strictly stronger guarantee.
+        val clashVerdict = PlacementEvaluator.evaluate(request, clashingFestivalCand, BuiltInRecipeCatalog.F1, 0.0, camelot)
+        val clashRejected = assertIs<PlacementVerdict.Rejected>(clashVerdict)
+        assertTrue("earned-payoff band" in clashRejected.detail, clashRejected.detail)
         val cleanVerdict = assertIs<PlacementVerdict.Accepted>(
             PlacementEvaluator.evaluate(request, cleanBlendCand, BuiltInRecipeCatalog.S1, 0.0, camelot),
-        )
-        assertTrue(clashVerdict.effectiveHarmony < 0.35, "Expected tritone clash < 0.35, got ${clashVerdict.effectiveHarmony}")
-        assertTrue(clashVerdict.effectiveVocalOverlapSec > 2.0, "Expected vocal overlap > 2s, got ${clashVerdict.effectiveVocalOverlapSec}")
-        assertTrue(
-            cleanVerdict.placementScore > clashVerdict.placementScore,
-            "Clean blend (${cleanVerdict.placementScore}) must strictly outscore tritone+vocal clash (${clashVerdict.placementScore})",
         )
 
         // End-to-end Festival planner must pick a vocal-clean, harmonically clean plan (never the tritone+vocal clash).

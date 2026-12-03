@@ -44,13 +44,14 @@ class DjRecipeUnblockTest {
 
         assertEquals(setOf(TransitionGeometry.STRAIGHT), geometries("C3"))
         assertEquals(setOf(TransitionGeometry.BRIDGE, TransitionGeometry.LOOP), geometries("C3", noStem = true))
-        for (id in listOf("C7", "F1", "F11")) {
+        for (id in listOf("C7", "F11")) {
             assertEquals(setOf(TransitionGeometry.STRAIGHT), geometries(id), id)
         }
+        assertEquals(setOf(TransitionGeometry.STRAIGHT, TransitionGeometry.LOOP), geometries("F1"))
         assertEquals(setOf(TransitionGeometry.LOOP), geometries("F10"))
         assertTrue(geometries("F10", tempoDeltaPct = 50.0).isEmpty(), "F10 cannot loop without beat matching")
         assertEquals(setOf(TransitionGeometry.BRIDGE, TransitionGeometry.LOOP), geometries("S1"))
-        assertEquals(setOf(TransitionGeometry.STRAIGHT), geometries("S1", noStem = true))
+        assertEquals(setOf(TransitionGeometry.STRAIGHT, TransitionGeometry.LOOP), geometries("S1", noStem = true))
         assertEquals(setOf(TransitionGeometry.STRAIGHT), geometries("F12"))
     }
 

@@ -589,6 +589,8 @@ class Renderer {
   std::vector<float> tpDelayL_, tpDelayR_, tpPeakRing_;
   int tpDelayHead_ = 0;
   int tpDelayLen_ = 0;
+  /** Frames of mix buffer prepare() allocated for the true-peak scratch (tpBufL_/tpBufR_). */
+  int tpBufCap_ = 0;
   std::vector<int64_t> tpDequeIdx_;
   std::vector<float> tpDequeVal_;
   int tpDequeHead_ = 0;

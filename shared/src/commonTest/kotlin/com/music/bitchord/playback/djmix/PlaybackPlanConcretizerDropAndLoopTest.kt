@@ -206,7 +206,12 @@ class PlaybackPlanConcretizerDropAndLoopTest {
                 val outcome = PairPlanner.plan(request, listOf(entry))
                 val v1 = assertIs<MixOutcome.Ok<TransitionPlanV1>>(outcome, "$recipeId ${outBpm}->$inBpm plan: $outcome").value
                 assertTrue(v1.recipeId == recipeId, "$recipeId ${outBpm}->$inBpm got ${v1.recipeId}")
-                assertTrue(v1.geometry == expectedGeometry, "$recipeId ${outBpm}->$inBpm geometry ${v1.geometry}")
+                val allowedGeometries = if (recipeId == "F1") {
+                    setOf(TransitionGeometry.STRAIGHT, TransitionGeometry.LOOP)
+                } else if (recipeId == "F8") {
+                    setOf(TransitionGeometry.BRIDGE, TransitionGeometry.LOOP)
+                } else setOf(expectedGeometry)
+                assertTrue(v1.geometry in allowedGeometries, "$recipeId ${outBpm}->$inBpm geometry ${v1.geometry}")
 
                 val shared = sharedLevel(level)
                 val input = PlaybackPlanConcretizer.Input(
@@ -261,7 +266,10 @@ class PlaybackPlanConcretizerDropAndLoopTest {
                     plan, clock, knots, outRegion, inRegion, sampleRate, inLevel,
                     highQuality = true, outStopAtSec = outStop,
                 )
-                if (expectedGeometry == TransitionGeometry.LOOP) {
+                if (v1.geometry == TransitionGeometry.LOOP) {
+                    assertTrue(plan.out.bars == 2 || plan.out.bars == 4, "outgoing loop must be 2 or 4 bars")
+                    assertEquals(plan.out.bars * 4.0 * plan.out.beatSec,
+                        plan.out.loopEnd - plan.out.loopStart, 1e-6, "loop marker span must match its beat count")
                     assertTrue(
                         geometry.out.loopEndFrame > geometry.out.loopStartFrame,
                         "$recipeId ${outBpm}->$inBpm LOOP needs out loop frames",
@@ -284,6 +292,73 @@ class PlaybackPlanConcretizerDropAndLoopTest {
                     "$recipeId ${outBpm}->$inBpm ScriptExecutionGuard.validate failed: $guardOutcome",
                 )
             }
+        }
+    }
+
+    /**
+     * vc104 Stage 1A: a plan the core planner froze as beat-matched within the FESTIVAL stretch
+     * budget (9.3%) must concretize. Before the fix the shared StraightRatePolicy used a stricter
+     * 8% cap, forced RATE_ONE, and returned `canonical_frozen_geometry_unavailable:F3/F12` on
+     * oxy->burningup (anchor2) and burningup->oxy (g09).
+     */
+    @Test
+    fun ninePercentBeatmatchedStraightRecipesConcretizeInsteadOfFailingGeometry() {
+        val outBpm = 153.8461538461536
+        val inBpm = 139.53488372093264
+        val outV3 = dropSectionTrack("out", outBpm)
+        val inV3 = dropSectionTrack("in", inBpm)
+        val outLegacy = legacyTrack("out", outBpm)
+        val inLegacy = legacyTrack("in", inBpm)
+        for ((recipeId, preferNoStem) in listOf("F3" to false, "F12" to true)) {
+            val entry = requireNotNull(BuiltInRecipeCatalog.byId(recipeId))
+            val request = PlannerRequest(
+                1L, outV3, inV3, djLevel = CoreDjLevel.FESTIVAL, positionMs = 0L,
+                preferNoStemVariant = preferNoStem,
+            )
+            val v1 = assertIs<MixOutcome.Ok<TransitionPlanV1>>(
+                PairPlanner.plan(request, listOf(entry)), "$recipeId plan",
+            ).value
+            assertTrue(v1.recipeId == recipeId, "$recipeId got ${v1.recipeId}")
+            if (recipeId == "F12") {
+                assertEquals(TransitionGeometry.STRAIGHT, v1.geometry, "F12 must stay STRAIGHT")
+            } else {
+                assertTrue(
+                    v1.geometry == TransitionGeometry.BRIDGE || v1.geometry == TransitionGeometry.LOOP,
+                    "F3 is loop-capable in vc104 and must not be frozen to STRAIGHT, got ${v1.geometry}",
+                )
+            }
+            assertTrue(
+                kotlin.math.abs(
+                    (inBpm / com.music.bitchord.playback.smart.alignTempoOctave(outBpm, inBpm)) / outBpm - 1.0,
+                ) > 0.08,
+                "fixture must exercise a gap the old 8% cap rejected",
+            )
+
+            val shared = SharedDjLevel.FESTIVAL
+            val input = PlaybackPlanConcretizer.Input(
+                outId = "out", inId = "in",
+                outAnalysis = outLegacy, inAnalysis = inLegacy,
+                outSongMap = null, inSongMap = null, sungOut = null, sungIn = null,
+                djLevel = shared, sampleRate = sampleRate, positionSec = 0.0,
+                albumOrder = false, stemsExpected = !preferNoStem, preferStraight = false,
+                preferNoStemVariant = preferNoStem, caps = 0,
+            )
+            val configuration = PlaybackChoreoPreparation.Configuration(
+                enabled = true, overridePhraseScripts = true, retimeEntry = true,
+                seed = 1L, geometryLevel = shared,
+            )
+            val history = PlaybackChoreoPreparation.History(moves = emptyList(), recipes = emptyList())
+            val concrete = assertNotNull(
+                PlaybackPlanConcretizer.buildConcreteFromPlanV1(v1, input, 240.0, 240.0, configuration, history),
+            )
+            assertNotNull(
+                concrete.plan,
+                "$recipeId concretization must succeed, not '${concrete.fallbackReason}'",
+            )
+            assertTrue(
+                concrete.fallbackReason != "canonical_frozen_geometry_unavailable:$recipeId",
+                "$recipeId must not fail with canonical_frozen_geometry_unavailable",
+            )
         }
     }
 }

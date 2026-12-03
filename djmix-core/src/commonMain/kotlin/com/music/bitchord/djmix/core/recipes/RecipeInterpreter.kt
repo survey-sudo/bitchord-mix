@@ -666,7 +666,7 @@ object RecipeInterpreter {
                     noiseSweepEndHz = (p["noiseSweepEndHz"] ?: 8000.0).toFloat(),
                     noiseLevelPeak = legacyClamp(((p["noiseLevelPeak"] ?: 0.70) * depth).toFloat(), 0f, 1.4f),
                     uplifterOctaves = (p["uplifterOctaves"] ?: 1.0).toFloat(),
-                    includeSnareRoll = (p["includeSnareRoll"] ?: 1.0) >= 0.5,
+                    includeSnareRoll = (p["includeSnareRoll"] ?: 0.0) >= 0.5,
                     reverseReverbTailBeats = p["reverseReverbTailBeats"] ?: 1.0,
                 ),
             )

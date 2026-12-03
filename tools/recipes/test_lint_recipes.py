@@ -36,12 +36,12 @@ class RecipeLintTest(unittest.TestCase):
         self.assertTrue(issues, "Mutation should fail lint")
         self.assertIn(fragment, "\n".join(str(issue) for issue in issues))
 
-    def test_all_26_bundled_recipes_mirrors_and_embedded_payloads_pass(self):
+    def test_all_28_bundled_recipes_mirrors_and_embedded_payloads_pass(self):
         for check_fallbacks in (False, True):
             with self.subTest(check_fallbacks=check_fallbacks):
                 recipes, issues = lint.lint_repository(check_fallbacks=check_fallbacks)
                 self.assertEqual(set(lint.EXPECTED_IDS), {recipe["id"] for recipe in recipes})
-                self.assertEqual(26, len(recipes))
+                self.assertEqual(28, len(recipes))
                 self.assertEqual([], issues, "\n".join(map(str, issues)))
 
     def test_required_families_are_present_at_each_exact_level_and_variant(self):
@@ -223,25 +223,29 @@ class RecipeLintTest(unittest.TestCase):
         recipe["steps"].append({"type": "configure_fx", "deck": "OUT", "fx": "PUMP"})
         self.assertViolation(recipe, "FX budget exceeded")
 
-    def test_f1_riser_and_impact_share_capability_and_fallback_budget(self):
+    def test_f1_impact_shares_the_build_slot_and_has_no_riser_stutter(self):
+        # vc104 F1: clean 250 Hz dub-echo tail + reverb swell; RISER/GATE/ROLL stutters are gone.
         recipe = self.recipe("F1")
         for variant in ("steps", "noStemSteps"):
             steps = recipe[variant]
-            self.assertEqual("FLANGER", next(s for s in steps if s.get("fx") == "RISER")["fallbackFx"])
+            self.assertFalse(any(s.get("fx") in {"RISER", "GATE", "ROLL", "LOOP_ROLL"} for s in steps))
             self.assertEqual("RISER", next(s for s in steps if s.get("fx") == "IMPACT")["requiredCap"])
             for bars in recipe["lengthOptionsBars"]:
                 ctx = lint.Context(bars * 2.0, bars * 2.0, 0, bars * 2.0 + 0.2)
-                for missing, expected in ((frozenset(), {"BUILD", "GATE", "ECHO"}),
-                                          (frozenset({"RISER"}), {"FLANGER", "GATE", "ECHO"}),
-                                          (frozenset({"RISER", "GATE"}), {"FLANGER", "ECHO"})):
+                for missing, expected in ((frozenset(), {"BUILD", "ECHO", "REVERB"}),
+                                          (frozenset({"RISER"}), {"ECHO", "REVERB"})):
                     with self.subTest(variant=variant, bars=bars, missing=missing):
                         _, slots = lint.compile_lanes(recipe, variant, ctx, missing)
                         self.assertEqual(expected, slots)
         self.assertEqual([], lint.lint_recipe(recipe, check_fallbacks=True))
 
-    def test_strict_fallback_audit_rejects_ungated_f1_impact_regression(self):
+    def test_strict_fallback_audit_catches_an_ungated_build_regression(self):
         recipe = self.recipe("F1")
         next(s for s in recipe["steps"] if s.get("fx") == "IMPACT").pop("requiredCap", None)
+        recipe["steps"].append({"type": "configure_fx", "deck": "OUT", "fx": "RISER",
+                                "requiredCap": "RISER", "fallbackFx": "FLANGER"})
+        # 3 slots on the plain path, 4 when RISER falls back to FLANGER.
+        self.assertEqual([], lint.lint_recipe(recipe))
         self.assertViolation(recipe, "missing=['RISER']", check_fallbacks=True)
         self.assertEqual([], lint.lint_recipe(self.recipe("F2"), check_fallbacks=True))
 
@@ -250,7 +254,7 @@ class RecipeLintTest(unittest.TestCase):
         for variant in ("steps", "noStemSteps"):
             phaser = next(s for s in recipe[variant] if s.get("fx") == "PHASER")
             self.assertEqual(("PHASER", "FLANGER"), (phaser["requiredCap"], phaser["fallbackFx"]))
-            self.assertEqual({"PHASER", "REVERB", "GATE", "SWEEP"}, lint.direct_fx(recipe, variant))
+            self.assertEqual({"PHASER", "REVERB", "SWEEP"}, lint.direct_fx(recipe, variant))
         self.assertEqual([], lint.lint_recipe(recipe, check_fallbacks=True))
         source = (lint.ROOT / lint.DESCRIPTORS).read_text()
         self.assertEqual([], lint.lint_descriptors(source, self.by_id))
@@ -282,10 +286,11 @@ class RecipeLintTest(unittest.TestCase):
 
     def test_coverage_does_not_count_fallbacks_disabled_or_other_levels(self):
         recipes = deepcopy(self.recipes)
-        club = next(r for r in recipes if r["id"] == "C6")
+        # C5 is the only enabled Club provider of LOOP: disabling it must fail coverage.
+        club = next(r for r in recipes if r["id"] == "C5")
         club["enabled"] = False
         issues = lint.lint_catalog(recipes)
-        self.assertTrue(any(i.code == "FX_COVERAGE" and "CLUB steps missing PHASER" in i.message for i in issues))
+        self.assertTrue(any(i.code == "FX_COVERAGE" and "CLUB steps missing LOOP" in i.message for i in issues))
         # Festival PHASER cannot satisfy Club, and a fallback tag is not coverage.
         recipe = self.recipe("C5")
         recipe["steps"][0]["fallbackFx"] = "PHASER"
@@ -373,6 +378,8 @@ class RecipeLintTest(unittest.TestCase):
             with tempfile.TemporaryDirectory(prefix="recipe-lint-") as directory:
                 recipe = self.recipe("F1")
                 next(s for s in recipe["steps"] if s.get("fx") == "IMPACT").pop("requiredCap", None)
+                recipe["steps"].append({"type": "configure_fx", "deck": "OUT", "fx": "RISER",
+                                        "requiredCap": "RISER", "fallbackFx": "FLANGER"})
                 path = Path(directory) / "F1.json"
                 path.write_text(json.dumps(recipe))
                 self.assertEqual(0, lint.main(["--no-coverage", str(path)]))

@@ -347,7 +347,10 @@ object ScriptExecutionGuard {
         fun interval(start: Double, end: Double, deck: DeckTarget) = nonnegative(start) && positive(end) && end > start && end <= horizon(deck)
         fun finite(vararg xs: Double) = xs.all { it.isFinite() }
         fx.loop?.let {
-            if (it.bars <= 0 || it.holdPhrases < 0 || !it.seamCrossfadeMs.isFinite() || it.seamCrossfadeMs !in 0.5..8.0 ||
+            // vc103 PR-5: native kLoopSeamSeconds is 12 ms and setLoopSeamMs clamps to [12, 32] ms;
+            // loop_mix_host_script.h accepts authored seamCrossfadeMs in [0.5, 32]. The old 8 ms
+            // ceiling predates that hardening and would refuse valid 12-14 ms clickless seams.
+            if (it.bars <= 0 || it.holdPhrases < 0 || !it.seamCrossfadeMs.isFinite() || it.seamCrossfadeMs !in 0.5..32.0 ||
                 (it.enabled && g.out.loopEndFrame <= g.out.loopStartFrame)
             ) return choreography("loop_parameters")
         }

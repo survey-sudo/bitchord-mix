@@ -1428,7 +1428,16 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
       const float srcL = outLeft_[n];
       const float srcR = outRight_[n];
       const float frac = float(i) / float(count);
-      if (loudnessOn_ && n >= silentFrames) v2s.meter.push(srcL * deck.level, srcR * deck.level);
+      if (loudnessOn_ && n >= silentFrames) {
+        float referenceLeft = srcL;
+        float referenceRight = srcR;
+        if (v2s.stemsOn) {
+          const double heard = heardStart + (heardEnd - heardStart) *
+              (double(n - silentFrames) / double(std::max(1, activeFrames)));
+          deck.read(int64_t(std::floor(heard)), deckSeam, referenceLeft, referenceRight);
+        }
+        v2s.meter.push(referenceLeft * deck.level, referenceRight * deck.level);
+      }
       float l = deck.shelf.tick(0, srcL);
       float r = deck.shelf.tick(1, srcR);
       l = deck.tptHighPass.tick(0, l);
@@ -2077,6 +2086,7 @@ void Renderer::prepareV2() {
   constexpr int H = v2::TruePeakFir::kHistory;
   tpBufL_.resize(mixLeft_.size() + 2 * H);
   tpBufR_.resize(mixRight_.size() + 2 * H);
+  tpBufCap_ = int(tpBufL_.size());
   std::fill_n(tpHistL_, 2 * H, 0.f);
   std::fill_n(tpHistR_, 2 * H, 0.f);
   tpDelayLen_ = truePeakDelayFrames();
@@ -2234,10 +2244,12 @@ void Renderer::limitTruePeak(int frames) {
   if (frames <= 0) return;
   constexpr int H = v2::TruePeakFir::kHistory;
   const int D = tpDelayLen_;
-  // Proactive guard: if render() is invoked before prepare() initializes the
-  // lookahead ring or if a host callback exceeds pre-allocated scratch buffers,
-  // fall back cleanly to the allocation-free safety limiter (never % 0 or OOB).
-  if (D <= 0 ||
+  // Proactive guard: if render() is invoked before prepare() initializes the lookahead ring
+  // (tpDelayLen_ <= 0 / tpBufCap_ == 0) or a host callback exceeds the pre-allocated scratch
+  // capacity (frames + 2 * H > tpBufCap_), fall back cleanly to the allocation-free safety
+  // limiter. The explicit capacity check documents the same bound as the vector-size checks
+  // below, which stay as belt-and-braces against any unexpected reallocation.
+  if (D <= 0 || tpBufCap_ < 2 * H + frames ||
       int(tpBufL_.size()) < 2 * H + frames ||
       int(tpBufR_.size()) < 2 * H + frames ||
       int(tpDelayL_.size()) < D ||

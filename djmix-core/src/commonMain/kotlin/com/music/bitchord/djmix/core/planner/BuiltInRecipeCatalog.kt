@@ -17,7 +17,8 @@ import com.music.bitchord.djmix.core.recipes.RecipeRegistry
 import kotlin.math.max
 
 /**
- * Built-in catalog of AE3 transition recipes (`S1..S6`, `C1..C9`, `F1..F12`) aligned with
+ * Built-in catalog of AE3 transition recipes (`S1..S6`, `C1..C9`, `F1..F12`, plus the
+ * vc104 `F_LOOP_CARRY` signature move) aligned with
  * Part A §5 and Part B5.5. External [RecipeV2] JSON documents in M4 override or extend
  * these descriptors via [mergeOverrides].
  */
@@ -238,12 +239,12 @@ object BuiltInRecipeCatalog {
     val C5 = RecipeCatalogEntry(
         id = "C5",
         displayName = "Loop extend",
-        description = "Beat-locked outgoing outro loop holds under the incoming intro",
+        description = "Beat-locked outgoing outro loop carries the instrumental groove with a warm flanger under the incoming intro",
         level = DjLevel.CLUB,
         family = RecipeFamily.BLEND,
         abruptness = AbruptnessClass.SMOOTH,
-        fxTags = setOf(RecipeFxType.LOOP, RecipeFxType.SWEEP),
-        requiredStems = emptySet(),
+        fxTags = setOf(RecipeFxType.LOOP, RecipeFxType.FLANGER, RecipeFxType.SWEEP),
+        requiredStems = setOf(outStem(StemKind.VOCALS)),
         hasNoStemVariant = true,
         requiresOutLoop = true,
         minGridConfidence = 0.50f,
@@ -340,19 +341,21 @@ object BuiltInRecipeCatalog {
         enabled = false,
     )
 
-    // ---- Festival (F1..F12) --------------------------------------------------------------------
+    // ---- Festival (F1..F12, F_LOOP_CARRY) ------------------------------------------------------
 
     val F1 = RecipeCatalogEntry(
         id = "F1",
         displayName = "Riser drop",
-        description = "Clean high-pass sweep and subtle reverb swell launching cleanly into the drop",
+        description = "16-bar groove-locked riser drop: warm reverb swell and gentle SVF sweep into a 1-beat bass swap with a 250 Hz dub-echo tail",
         level = DjLevel.FESTIVAL,
         family = RecipeFamily.DROP,
         abruptness = AbruptnessClass.PUNCHY,
         fxTags = setOf(
             RecipeFxType.SWEEP,
             RecipeFxType.REVERB,
+            RecipeFxType.ECHO,
             RecipeFxType.IMPACT,
+            RecipeFxType.SVF_Q,
         ),
         requiredStems = setOf(inStem(StemKind.DRUMS), inStem(StemKind.BASS), inStem(StemKind.VOCALS), inStem(StemKind.OTHER)),
         hasNoStemVariant = true,
@@ -518,7 +521,7 @@ object BuiltInRecipeCatalog {
         ),
         hasNoStemVariant = true,
         minGridConfidence = 0.50f,
-        maxTempoDeltaPct = 6.0,
+        maxTempoDeltaPct = 12.0,
         isDropRecipe = true,
         requiresInDrop = true,
         requiresOutDrop = true,
@@ -628,11 +631,46 @@ object BuiltInRecipeCatalog {
         genreAffinity = mapOf("DANCE" to 0.24, "POP" to 0.20, "HIPHOP" to 0.18, "ROCK" to 0.16),
     )
 
-    /** Complete 27-recipe catalog (`S1..S6`, `C1..C9`, `F1..F12`). */
+    /**
+     * vc104 Signature Move A `F_LOOP_CARRY` "Festival loop-stem carry into drop":
+     * beat-matched (`maxTempoDeltaPct = 12.0`) LOOP-geometry (`requiresOutLoop = true`) recipe.
+     * A 4-bar instrumental loop of the outgoing track (vocals stripped via stem mute) holds
+     * rock-steady under the incoming buildup; the drop downbeat lands a 1-beat bass swap and
+     * the loop releases through a 250 Hz-HPF ping-pong dub-echo tail. The dry variant
+     * imitates the same carry with the isolator, an LR4 low swap and a gentle mid dip, so a
+     * missing SCNet stem deadline degrades to EQ imitation instead of S5/S4.
+     */
+    val F_LOOP_CARRY = RecipeCatalogEntry(
+        id = "F_LOOP_CARRY",
+        displayName = "Loop-stem carry",
+        description = "Festival loop-stem carry: the outgoing instrumental loop holds under the " +
+            "incoming buildup, then hands off with a 1-beat bass swap and a 250 Hz dub-echo tail into the drop",
+        level = DjLevel.FESTIVAL,
+        family = RecipeFamily.DROP,
+        abruptness = AbruptnessClass.PUNCHY,
+        fxTags = setOf(RecipeFxType.LOOP, RecipeFxType.ECHO, RecipeFxType.SWEEP),
+        requiredStems = setOf(
+            outStem(StemKind.VOCALS), outStem(StemKind.BASS),
+            inStem(StemKind.BASS), inStem(StemKind.VOCALS), inStem(StemKind.OTHER),
+        ),
+        hasNoStemVariant = true,
+        requiresOutLoop = true,
+        minGridConfidence = 0.45f,
+        maxTempoDeltaPct = 12.0,
+        isDropRecipe = true,
+        requiresInDrop = false,
+        defaultOverlapBars = 16,
+        minPreRollBars = 8,
+        maxPreRollBars = 16,
+        minOverlapBars = 8,
+        genreAffinity = mapOf("DANCE" to 0.30, "POP" to 0.16, "UNKNOWN" to 0.14),
+    )
+
+    /** Complete 28-recipe catalog (`S1..S6`, `C1..C9`, `F1..F12`, plus `F_LOOP_CARRY`). */
     val entries: List<RecipeCatalogEntry> = listOf(
         S1, S2, S3, S4, S5, S6,
         C1, C2, C3, C4, C5, C6, C7, C8, C9,
-        F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12,
+        F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12, F_LOOP_CARRY,
     ).map { entry ->
         val recipe = RecipeRegistry.builtIn(entry.id)
         entry.copy(

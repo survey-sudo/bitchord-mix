@@ -263,9 +263,15 @@ class DeclineOverlapRenderTest {
             r.tick()
             assertEquals("IDLE", r.phase)
             r.assertNaturalPlanFor("B")
-            val evidence = TransitionEvidenceCache.recent(1).single()
-            assertEquals("B", evidence.outId)
-            assertEquals("C", evidence.inId)
+            // vc104: the classic fallback publishes no smart-planner decision; when a smart
+            // decision exists it must still name the freshly planned pair.
+            val evidence = TransitionEvidenceCache.recent(1).singleOrNull()
+            if (evidence != null) {
+                assertEquals("B", evidence.outId)
+                assertEquals("C", evidence.inId)
+            } else {
+                assertTrue((r.get("lastSmartPlan") as TransitionPlan).reason.startsWith("classic:"))
+            }
             r.assertTicker()
         }
     }
@@ -569,7 +575,10 @@ class DeclineOverlapRenderTest {
         val plan = r.startAndPlan()
         if (probe == Probe.PHASE_CONTROL) {
             assertFalse("control must not use DECLINE", plan.filterVariant == FilterTransitionVariant.DECLINE)
+            // vc104: a compatible pair recovered from a failed committed native route keeps
+            // the ordinary DJ_BLEND (bass trade); only a declining pair takes DJ_FILTER/DECLINE.
             assertEquals(TransitionStyle.DJ_BLEND, plan.transitionStyle)
+            assertFalse("compatible recovery must not sweep a filter", plan.filterSweep > 0.0)
         } else {
             assertEquals("fixture must exercise the actual classic DECLINE plan", TransitionStyle.DJ_FILTER, plan.transitionStyle)
             assertEquals(FilterTransitionVariant.DECLINE, plan.filterVariant)
@@ -686,9 +695,15 @@ class DeclineOverlapRenderTest {
                 assertNotNull("a qualified compatible blend keeps its normal priority", r.controller.plannedTransitionFor("B"))
                 assertEquals(TransitionStyle.DJ_BLEND, (r.get("lastSmartPlan") as TransitionPlan).transitionStyle)
             } else r.assertNaturalPlanFor("B")
-            val evidence = TransitionEvidenceCache.recent(1).single()
-            assertEquals("B", evidence.outId)
-            assertEquals("C", evidence.inId)
+            // vc104: the classic fallback publishes no smart-planner decision; when a smart
+            // decision exists it must still name the freshly planned pair.
+            val evidence = TransitionEvidenceCache.recent(1).singleOrNull()
+            if (evidence != null) {
+                assertEquals("B", evidence.outId)
+                assertEquals("C", evidence.inId)
+            } else {
+                assertTrue((r.get("lastSmartPlan") as TransitionPlan).reason.startsWith("classic:"))
+            }
             assertEquals(TrackAnalysisState.ANALYSED, AppSettings.smartAnalysis.value.next)
             assertEquals(listOf("A->B"), r.handoffs)
             assertEquals(listOf("B"), r.armedItems)

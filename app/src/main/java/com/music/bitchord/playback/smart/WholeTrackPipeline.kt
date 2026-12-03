@@ -7,6 +7,7 @@ import android.os.PowerManager
 import android.util.Log
 import androidx.media3.common.util.UnstableApi
 import com.music.bitchord.playback.AudioCache
+import com.music.bitchord.playback.djmix.DjmixHeavyJobLock
 import com.music.bitchord.playback.smart.AudioMath.toGrid
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -219,18 +220,23 @@ internal class WholeTrackPipeline(
             }
             val task = runCatching {
                 boundaryStemExecutor.submit<CurveWindow?> {
-                    if (abort()) return@submit null
-                    val decoded = copy.open()?.use { AudioDecoder.decodeRegionStereo(it, from, to, abort) } ?: return@submit null
-                    val (pcm, actualStart) = decoded
-                    val rate = pcm.sampleRate.toInt()
-                    if (abort() || rate < BoundaryVocalCurve.FPS || actualStart < from - 1.0 / rate ||
-                        pcm.left.size != pcm.right.size ||
-                        pcm.left.size > 32L * rate || pcm.left.size / pcm.sampleRate < to - actualStart - 1.0 / rate
-                    ) return@submit null
-                    val stems = separateBoundaryStems(trackId, pcm.left, pcm.right, rate, actualStart, abort)
-                        ?.takeIf { it.stemCount == 4 && it.sampleRate == rate && it.frames == pcm.left.size }
-                        ?: return@submit null
-                    if (abort()) null else BoundaryVocalCurve.measure(stems, pcm.left, pcm.right)
+                    // vc104 PR-4: boundary SCNet separation is a heavy job; the waiting caller
+                    // (djmix-boundary-vocals) does NOT hold the heavy-job lock, so this can never
+                    // deadlock, it only serialises against analysis/prep/stem separation.
+                    DjmixHeavyJobLock.withHeavyJobLock {
+                        if (abort()) return@submit null
+                        val decoded = copy.open()?.use { AudioDecoder.decodeRegionStereo(it, from, to, abort) } ?: return@submit null
+                        val (pcm, actualStart) = decoded
+                        val rate = pcm.sampleRate.toInt()
+                        if (abort() || rate < BoundaryVocalCurve.FPS || actualStart < from - 1.0 / rate ||
+                            pcm.left.size != pcm.right.size ||
+                            pcm.left.size > 32L * rate || pcm.left.size / pcm.sampleRate < to - actualStart - 1.0 / rate
+                        ) return@submit null
+                        val stems = separateBoundaryStems(trackId, pcm.left, pcm.right, rate, actualStart, abort)
+                            ?.takeIf { it.stemCount == 4 && it.sampleRate == rate && it.frames == pcm.left.size }
+                            ?: return@submit null
+                        if (abort()) null else BoundaryVocalCurve.measure(stems, pcm.left, pcm.right)
+                    }
                 }
             }.getOrNull() ?: return@refine null
             try {

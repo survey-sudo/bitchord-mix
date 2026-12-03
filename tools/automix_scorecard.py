@@ -43,7 +43,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from scipy import signal
+from scipy import ndimage, signal
 
 TOOL_VERSION = "1.1.0"
 
@@ -1436,15 +1436,11 @@ def _phase_envelope(mono: np.ndarray, sr: int, lowpass_hz: float) -> np.ndarray 
     nyq = sr / 2.0
     low_cut = min(lowpass_hz, 0.45 * nyq)
     sos_lp = signal.butter(4, low_cut / nyq, btype="lowpass", output="sos")
-    low = signal.sosfilt(sos_lp, mono)
-    try:
-        analytic = np.abs(signal.hilbert(low))
-    except (ValueError, np.linalg.LinAlgError):
-        analytic = np.abs(low)
-    hp_cut = min(0.8, 0.2 * low_cut)
-    sos_hp = signal.butter(2, hp_cut / nyq, btype="highpass", output="sos")
-    env = signal.sosfilt(sos_hp, analytic)
-    return np.maximum(env, 0.0)
+    low = signal.sosfiltfilt(sos_lp, mono)
+    envelope = ndimage.uniform_filter1d(np.abs(signal.hilbert(low)), size=max(1, round(0.005 * sr)))
+    attack = np.maximum(np.diff(envelope, prepend=envelope[0]), 0.0)
+    local_floor = ndimage.uniform_filter1d(attack, size=max(1, round(0.25 * sr)))
+    return np.maximum(attack - local_floor, 0.0)
 
 
 def compute_beat_phase_lag_ms(
