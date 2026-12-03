@@ -1,7 +1,6 @@
 package com.music.bitchord.playback.djmix
 
 import android.util.Log
-import com.music.bitchord.djmix.core.contracts.FailureKind
 import com.music.bitchord.djmix.core.machine.MixEvent
 import com.music.bitchord.playback.loopmix.LoopMixRenderer
 import com.music.bitchord.playback.loopmix.LoopMixSession
@@ -170,7 +169,7 @@ internal class PreparedSessionManager(private val host: PreparedSessionHost) {
     /** Executes `MixEffect.PrepareRenderer` off-thread on `djmix-prep`. */
     fun prepareRendererOffThread(planId: String, targetGeneration: Long, useNoStemVariant: Boolean) {
         if (host.isReleased()) return
-        runCatching {
+        val submitted = runCatching {
             host.executor.execute {
                 // The build body runs asynchronously: an exception here escapes `execute`'s
                 // submission try/catch entirely and would otherwise silently strand the machine in
@@ -181,36 +180,48 @@ internal class PreparedSessionManager(private val host: PreparedSessionHost) {
                     // Obsolete/cancelled work: never report it as a current renderer failure.
                     throw cancelled
                 } catch (error: Throwable) {
-                    host.mixExecutor()?.dispatch(
-                        MixEvent.RendererError(
-                            FailureKind.RENDERER_PREPARE_ERROR,
-                            "renderer_prepare_threw:${error.message ?: error::class.java.simpleName}",
-                            recoverable = false,
-                            generation = targetGeneration,
-                        ),
+                    refuseLive(
+                        targetGeneration,
+                        "renderer_prepare_threw:${error.message ?: error::class.java.simpleName}",
                     )
                 }
             }
         }
+        val rejection = submitted.exceptionOrNull() ?: return
+        if (rejection is CancellationException) return
+        refuseLive(
+            targetGeneration,
+            "executor_rejected:${rejection.message ?: rejection::class.java.simpleName}",
+        )
     }
 
     private fun prepareRendererBody(planId: String, targetGeneration: Long, useNoStemVariant: Boolean) {
-        if (!host.awaitPrepThermalBudget(targetGeneration)) return
+        if (!host.awaitPrepThermalBudget(targetGeneration)) {
+            refuseLive(targetGeneration, "thermal_budget_refused")
+            return
+        }
         if (host.isReleased() || host.currentGeneration() != targetGeneration) return
-        val cur = host.stateFlow.value ?: return
-        if (cur.generation != targetGeneration || cur.plan == null || cur.v2Prep == null ||
-            cur.outRegion == null || cur.inRegion == null
-        ) return
+        val cur = host.stateFlow.value
+        if (cur == null) {
+            refuseLive(targetGeneration, "prepared_session_missing")
+            return
+        }
+        if (cur.generation != targetGeneration) return
+        if (cur.plan == null) {
+            refuseLive(targetGeneration, "prepared_plan_missing")
+            return
+        }
+        if (cur.v2Prep == null || cur.outRegion == null || cur.inRegion == null) {
+            refuseLive(targetGeneration, "pcm_missing")
+            return
+        }
         var pair = cur
         if (cur.script == null && useNoStemVariant) {
             val v2 = cur.v2Prep
             if (cur.transitionPlanV1 != null) {
                 val recipe = cur.frozenRecipe
                 if (recipe == null || recipe.id != cur.transitionPlanV1.recipeId) {
-                    host.mixExecutor()?.dispatch(MixEvent.RendererError(
-                        FailureKind.RENDERER_PREPARE_ERROR, "frozen_recipe_identity_mismatch", recoverable = false,
-                        generation = targetGeneration,
-                    ))
+                    refuseLive(targetGeneration, "frozen_recipe_identity_mismatch")
                     return
                 }
                 if (cur.canonicalScript != null && cur.renderGeometry != null) {
@@ -223,17 +234,11 @@ internal class PreparedSessionManager(private val host: PreparedSessionHost) {
                             useNoStemVariant = useNoStemVariant,
                         )
                         is MixOutcome.Refused -> {
-                            host.mixExecutor()?.dispatch(MixEvent.RendererError(
-                                FailureKind.RENDERER_PREPARE_ERROR, "canonical_no_stem_${outcome.detail}",
-                                recoverable = false, generation = targetGeneration,
-                            ))
+                            refuseLive(targetGeneration, "canonical_no_stem_${outcome.detail}")
                             return
                         }
                         is MixOutcome.Failed -> {
-                            host.mixExecutor()?.dispatch(MixEvent.RendererError(
-                                FailureKind.RENDERER_PREPARE_ERROR, "canonical_no_stem_${outcome.message}",
-                                recoverable = false, generation = targetGeneration,
-                            ))
+                            refuseLive(targetGeneration, "canonical_no_stem_${outcome.message}")
                             return
                         }
                     }
@@ -244,32 +249,29 @@ internal class PreparedSessionManager(private val host: PreparedSessionHost) {
 
         if (pair.script == null && pair.canonicalScript == null && pair.canonicalNoStemScript == null &&
             !(pair.transitionPlanV1 != null && pair.frozenRecipe?.id == pair.transitionPlanV1.recipeId)) {
-            host.mixExecutor()?.dispatch(
-                MixEvent.RendererError(
-                    FailureKind.RENDERER_PREPARE_ERROR, "no_script_for_renderer", recoverable = true,
-                    generation = targetGeneration,
-                ),
-            )
+            refuseLive(targetGeneration, "no_script_for_renderer")
             return
         }
         if (!LoopMixRenderer.available) {
             // Without native JNI, live MixExecutor enters Failed -> classic fallback;
-            // standalone PairPreparer keeps PREPARED cleanly for JVM unit tests.
-            host.mixExecutor()?.dispatch(
-                MixEvent.RendererError(
-                    FailureKind.RENDERER_PREPARE_ERROR, "renderer_unavailable", recoverable = false,
-                    generation = targetGeneration,
-                ),
-            )
+            // standalone PairPreparer keeps PREPARED cleanly for JVM unit tests (no executor).
+            refuseLive(targetGeneration, "renderer_unavailable")
             return
         }
-        if (!host.awaitPrepThermalBudget(targetGeneration)) return
+        if (!host.awaitPrepThermalBudget(targetGeneration)) {
+            refuseLive(targetGeneration, "thermal_budget_refused")
+            return
+        }
+        noteBuildStarted(targetGeneration)
         val buildStarted = host.nowMs()
         var refusalReason: String? = null
         var usedNoStem = useNoStemVariant
         var session = prepareRenderer(pair, useNoStemVariant = usedNoStem) { refusalReason = it }
         if (session == null && !usedNoStem && pair.transitionPlanV1?.hasNoStemVariant == true) {
-            if (!host.awaitPrepThermalBudget(targetGeneration)) return
+            if (!host.awaitPrepThermalBudget(targetGeneration)) {
+                refuseLive(targetGeneration, "thermal_budget_refused")
+                return
+            }
             usedNoStem = true
             refusalReason = null
             session = prepareRenderer(pair.copy(useNoStemVariant = true), useNoStemVariant = true) { refusalReason = it }
@@ -279,14 +281,7 @@ internal class PreparedSessionManager(private val host: PreparedSessionHost) {
             return
         }
         if (session == null) {
-            host.mixExecutor()?.dispatch(
-                MixEvent.RendererError(
-                    FailureKind.RENDERER_PREPARE_ERROR,
-                    refusalReason ?: "renderer_prepare_failed",
-                    recoverable = pair.transitionPlanV1?.hasNoStemVariant == true,
-                    generation = targetGeneration,
-                ),
-            )
+            refuseLive(targetGeneration, refusalReason ?: "renderer_prepare_failed")
             return
         }
         usedNoStem = usedNoStem || session.canonicalNoStemVariant
@@ -309,6 +304,19 @@ internal class PreparedSessionManager(private val host: PreparedSessionHost) {
             )
         }
         host.mixExecutor()?.dispatch(MixEvent.RendererPrepared(planId, targetGeneration, usedNoStem))
+    }
+
+    /** Live-generation failures wake [com.music.bitchord.djmix.core.machine.MixMachine] immediately. Stale or released work stays silent. */
+    private fun refuseLive(generation: Long, reason: String) {
+        if (host.isReleased() || host.currentGeneration() != generation) return
+        Log.w("BitChordMix", "renderer build refused gen=$generation reason=$reason")
+        host.mixExecutor()?.dispatch(MixEvent.RendererBuildRefused(generation, reason))
+    }
+
+    /** Stamps the compute clock only once native assembly is about to run on this thread. */
+    private fun noteBuildStarted(generation: Long) {
+        if (host.isReleased() || host.currentGeneration() != generation) return
+        host.mixExecutor()?.dispatch(MixEvent.RendererBuildStarted(generation, host.nowMs()))
     }
 
     /** Closes any stale prepared session owned by a prior generation. */

@@ -223,14 +223,16 @@ class MixMachinePropertyTest {
 
     private fun generateEvent(state: MixState, rnd: Random, positionMs: Long): MixEvent {
         if (rnd.nextInt(100) < 4) {
-            return when (rnd.nextInt(3)) {
+            return when (rnd.nextInt(5)) {
                 0 -> MixEvent.AudioFocusLost(transient = rnd.nextBoolean())
                 1 -> MixEvent.RendererError(
                     code = randomFailure(rnd),
                     message = "forced-error",
                     recoverable = rnd.nextBoolean(),
                 )
-                else -> MixEvent.HandoverComplete
+                2 -> MixEvent.HandoverComplete
+                3 -> MixEvent.RendererBuildStarted(state.generation, elapsedMs = positionMs.coerceAtLeast(0L))
+                else -> MixEvent.RendererBuildRefused(state.generation, "generated")
             }
         }
         return when {

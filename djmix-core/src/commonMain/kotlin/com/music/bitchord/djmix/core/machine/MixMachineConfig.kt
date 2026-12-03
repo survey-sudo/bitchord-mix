@@ -28,10 +28,23 @@ data class MixMachineConfig(
      */
     val planlessPrepDeadlineMs: Long = 90_000L,
     /**
-     * Monotonic budget (ms) for an already-requested renderer build, from the first tick where the
-     * generation became renderer-eligible. The remaining commit lead may only SHORTEN it.
+     * Overall wall-clock cap (ms) on a queued renderer build, measured from the queue stamp
+     * (`queuedSinceMs`, stored as `rendererSinceMs`). Independent of remaining commit lead.
+     * Lead must never shrink this budget: comparing elapsed queue time against a falling lead
+     * fires at half the original window.
      */
     val rendererPrepareDeadlineMs: Long = 45_000L,
+    /**
+     * Arming cutoff (ms). A renderer that is still unbuilt is abandoned only once remaining
+     * commit lead is at or below this floor, and only while some lead remains. Never abandon
+     * because elapsed queue time has caught the falling lead.
+     */
+    val minArmFloorMs: Long = 1_500L,
+    /**
+     * Hard cap (ms) on native build compute, measured from the moment the build thread actually
+     * starts ([MixEvent.RendererBuildStarted]). Does not apply before that stamp.
+     */
+    val rendererBuildComputeCapMs: Long = 10_000L,
     /**
      * Hard monotonic cap (ms) on preparation stages that are not renderer-eligible, from the first
      * elapsed observation. Bounds stages such as a frozen plan whose regions never arrive. Once a
@@ -48,6 +61,8 @@ data class MixMachineConfig(
         require(remixMinLeadMs >= 0L) { "remixMinLeadMs must be >= 0, got $remixMinLeadMs" }
         require(planlessPrepDeadlineMs > 0L) { "planlessPrepDeadlineMs must be > 0, got $planlessPrepDeadlineMs" }
         require(rendererPrepareDeadlineMs > 0L) { "rendererPrepareDeadlineMs must be > 0, got $rendererPrepareDeadlineMs" }
+        require(minArmFloorMs >= 0L) { "minArmFloorMs must be >= 0, got $minArmFloorMs" }
+        require(rendererBuildComputeCapMs > 0L) { "rendererBuildComputeCapMs must be > 0, got $rendererBuildComputeCapMs" }
         require(prepWallClockDeadlineMs >= planlessPrepDeadlineMs) {
             "prepWallClockDeadlineMs ($prepWallClockDeadlineMs) must be >= planlessPrepDeadlineMs ($planlessPrepDeadlineMs)"
         }

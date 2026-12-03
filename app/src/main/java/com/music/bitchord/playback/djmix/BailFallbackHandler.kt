@@ -164,95 +164,78 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost) {
                 )
             }
             val pairKey = "${currentItem.mediaId}->${nextItem.mediaId}"
-            val currentAnalysis = analysisFor(currentItem)
-            val nextAnalysis = analysisFor(nextItem)
+            val currentAnalysis = analysisFor(currentItem).also { outgoingAnalysis = it }
+            val nextAnalysis = analysisFor(nextItem).also { incomingAnalysis = it }
             val analysisState = AppSettings.smartAnalysis.value
             val recoveryRequired = countdownStabilizer.hasFailedCommittedNative(pairKey, scrubEpoch)
             val bothAnalyzed = currentAnalysis.isUsable && nextAnalysis.isUsable
             val coarseDecline = bothAnalyzed && shouldDeclineToMix(currentAnalysis, nextAnalysis)
-
-            if (failedPlan == null && !recoveryRequired && (!bothAnalyzed || coarseDecline)) {
-                val naturalPlan = TransitionPlan(
-                    shouldStart = false,
-                    markerVisible = false,
-                    blocked = true,
-                    reason = if (!bothAnalyzed) "classic:analysis-pending" else "classic:declined",
-                    transitionStart = duration / 1000.0,
-                    transitionEnd = duration / 1000.0,
-                    fadeSeconds = 0.0,
-                    transitionStyle = TransitionStyle.NATURAL,
-                    beatSeconds = 0.0,
-                    mixSummary = "Natural handoff ($reason)",
-                )
-                lastSmartPlan = naturalPlan
-                lastSmartPlanStartMs = 0L
-                planGeneratedAtMs = nowMs()
-                plannedTransition = null
-                AppSettings.smartTransitionWindow.value = null
-                acceptRoute(naturalPlan, classicRouteFields(naturalPlan) + ("technique" to "natural"))
-                publishMixPreview(currentItem, nextItem, duration, nextDuration, currentAnalysis, nextAnalysis, analysisState, naturalPlan, true)
-                return
-            }
-
-            val fallbackSec = configuredFadeMs().takeIf { it > 0L }?.div(1000.0) ?: DEFAULT_SMART_FALLBACK_SECONDS
-            val outEndMs = failedPlan?.let { (it.frozenExitMs + it.overlapDurationMs).coerceIn(1_500L, duration) }
-                ?: (currentAnalysis.contentEndTime.takeIf { it.isFinite() && it > 1.0 }?.times(1000.0))
-                    ?.roundToLong()?.coerceIn(1_500L, duration)
-                ?: duration
-            val rawFadeMs = failedPlan?.overlapDurationMs?.takeIf { it >= 1_200L }
-                ?: (fallbackSec * 1000.0).roundToLong()
-            val maxFadeForMode = if (failedPlan == null && recoveryRequired && coarseDecline) 4_000L else rawFadeMs
-            val fadeMs = minOf(rawFadeMs, maxFadeForMode, (outEndMs - 500L).coerceAtLeast(1_200L)).coerceAtLeast(1_200L)
-            val startMs = (outEndMs - fadeMs).coerceAtLeast(0L)
-            val beatSec = currentAnalysis.beatInterval.takeIf { it.isFinite() && it in 0.25..1.5 }
-                ?: currentAnalysis.bpm.takeIf { it.isFinite() && it > 40.0 }?.let { 60.0 / it }
-                ?: 0.5
-            val inCueMs = failedPlan?.frozenEntryMs
-                ?: (nextAnalysis.mixInTime.takeIf { it.isFinite() && it >= 0.0 }?.times(1000.0))?.roundToLong()
-                ?: 0L
-            val classicPlan = selectClassicRecoveryPlan(
-                currentAnalysis = currentAnalysis,
-                nextAnalysis = nextAnalysis,
+            val decision = resolveNonNativeFallback(
+                outgoing = currentAnalysis,
+                incoming = nextAnalysis,
                 bothAnalyzed = bothAnalyzed,
                 coarseDecline = coarseDecline,
                 recoveryRequired = recoveryRequired,
-                startMs = startMs,
-                outEndMs = outEndMs,
-                fadeMs = fadeMs,
-                inCueMs = inCueMs,
-                beatSec = beatSec,
+                durationMs = duration,
+                nextDurationMs = nextDuration,
+                failedPlan = failedPlan,
+                configuredFadeMs = configuredFadeMs(),
                 reason = reason,
             )
-            lastSmartPlan = classicPlan
-            lastSmartPlanStartMs = startMs
+            if (decision.cleanHandover) {
+                check(decision.overlapMs <= EmergencyCleanHandover.MAX_OVERLAP_MS)
+                check(decision.plan.transitionStyle != TransitionStyle.EQUAL_POWER)
+                classicFallbackReason = "clean-handover:${decision.overlapMs}ms:$reason"
+            }
+            lastSmartPlan = decision.plan
+            lastSmartPlanStartMs = decision.startMs
             planGeneratedAtMs = nowMs()
-            acceptRoute(classicPlan, classicRouteFields(classicPlan))
-            publishMixPreview(currentItem, nextItem, duration, nextDuration, currentAnalysis, nextAnalysis, analysisState, classicPlan, true)
+            acceptRoute(
+                decision.plan,
+                classicRouteFields(decision.plan) + mapOf(
+                    "technique" to if (decision.cleanHandover) "clean-handover" else "classic",
+                    "overlapMs" to decision.overlapMs,
+                    "mode" to decision.mode,
+                    "cleanHandover" to decision.cleanHandover,
+                    "simultaneousBeatOverlapMs" to decision.simultaneousBeatOverlapMs,
+                ),
+            )
+            publishMixPreview(
+                currentItem, nextItem, duration, nextDuration, currentAnalysis, nextAnalysis,
+                analysisState, decision.plan, true,
+            )
 
-            val readyToMark = (failedPlan != null ||
+            val readyToMark = (failedPlan != null || decision.cleanHandover ||
                 (analysisState.current == TrackAnalysisState.ANALYSED && analysisState.next in MEASURED_ENOUGH_TO_ENTER_ON)) &&
                 (nowMs() >= scrubSettledAtMs || duration - posMs <= 5_000L)
-            AppSettings.smartTransitionWindow.value = if (readyToMark && startMs < duration) {
+            AppSettings.smartTransitionWindow.value = if (readyToMark && decision.startMs < duration && duration > 0L) {
                 TransitionWindow(
-                    start = (startMs.toDouble() / duration).toFloat().coerceIn(0f, 1f),
-                    end = (outEndMs.toDouble() / duration).toFloat().coerceIn(0f, 1f),
+                    start = (decision.startMs.toDouble() / duration).toFloat().coerceIn(0f, 1f),
+                    end = (decision.outEndMs.toDouble() / duration).toFloat().coerceIn(0f, 1f),
                 )
             } else null
-            if (markerOnly) return
-            plannedTransition = currentItem.mediaId to startMs
+            if (markerOnly || !decision.plan.shouldStart) {
+                if (!decision.plan.shouldStart) plannedTransition = null
+                return
+            }
+            plannedTransition = currentItem.mediaId to decision.startMs
             holdAhead(player, duration)
             val effectiveLeadMs = maxOf(blendArmLeadMs, if (!nextStreamReady(nextItem)) 25_000L else 0L)
-            if (startMs - posMs > effectiveLeadMs) return
+            if (decision.startMs - posMs > effectiveLeadMs) return
             begin(
-                fade = fadeMs,
-                endMs = outEndMs,
+                fade = decision.overlapMs,
+                endMs = decision.outEndMs,
                 smart = true,
-                cueTimeMs = inCueMs,
-                playbackRate = classicPlan.incomingPlaybackRate,
-                outgoingRate = classicPlan.outgoingPlaybackRate,
-                beatMs = (beatSec * 1000.0).roundToLong(),
-                renderStyle = renderFor(classicPlan, true),
-                plan = classicPlan,
+                cueTimeMs = decision.inCueMs,
+                playbackRate = decision.plan.incomingPlaybackRate,
+                outgoingRate = decision.plan.outgoingPlaybackRate,
+                beatMs = (decision.beatSec * 1000.0).roundToLong(),
+                renderStyle = if (decision.cleanHandover) {
+                    RideSpec(style = TransitionStyle.NATURAL, bassSwap = false, advanced = false, beats = 0.0)
+                } else {
+                    renderFor(decision.plan, true)
+                },
+                plan = decision.plan,
             )
         }
     }
@@ -440,8 +423,43 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost) {
                 ),
             )
             val level = AppSettings.automixDjLevel.value
-            val outAnalysis = analysisFor(outItem)
-            val inAnalysis = analysisFor(inItem)
+            val outAnalysis = analysisFor(outItem).also { outgoingAnalysis = it }
+            val inAnalysis = analysisFor(inItem).also { incomingAnalysis = it }
+            val bothAnalyzed = outAnalysis.isUsable && inAnalysis.isUsable
+            val nextIdx = player.nextMediaItemIndex
+            val inDurationMs = if (nextIdx != C.INDEX_UNSET) nextItemDurationMs(nextIdx, inItem) else 0L
+            val decision = resolveNonNativeFallback(
+                outgoing = outAnalysis,
+                incoming = inAnalysis,
+                bothAnalyzed = bothAnalyzed,
+                coarseDecline = bothAnalyzed && shouldDeclineToMix(outAnalysis, inAnalysis),
+                recoveryRequired = true,
+                durationMs = durationMs,
+                nextDurationMs = inDurationMs,
+                failedPlan = (mixExecutor.currentState() as? MixState.Failed)?.plan,
+                configuredFadeMs = configuredFadeMs(),
+                reason = reason,
+            )
+            if (decision.cleanHandover) {
+                classicFallbackReason = "clean-handover:${decision.overlapMs}ms:$reason"
+                lastFireFallbackReason = reason
+                lastSmartPlan = decision.plan
+                lastSmartPlanStartMs = player.currentPosition
+                pairPreparer?.recordWatchdog(outItem.mediaId, inItem.mediaId, reason, path = "clean-handover")
+                val began = begin(
+                    fade = decision.overlapMs,
+                    endMs = decision.outEndMs,
+                    smart = true,
+                    cueTimeMs = decision.inCueMs,
+                    playbackRate = 1.0,
+                    outgoingRate = 1.0,
+                    beatMs = 0L,
+                    renderStyle = RideSpec(style = TransitionStyle.NATURAL, bassSwap = false, advanced = false, beats = 0.0),
+                    plan = decision.plan,
+                )
+                if (began && standby().playbackState == Player.STATE_READY) driveArming()
+                return began
+            }
             val remMs = (durationMs - player.currentPosition).coerceAtLeast(1_200L)
             val targetFadeMs = when (level) {
                 com.music.bitchord.playback.smart.choreo.DjLevel.SUBTLE -> 5_000L

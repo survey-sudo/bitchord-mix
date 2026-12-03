@@ -101,6 +101,8 @@ class MixCoreMatrixAndContractsTest {
         MixEventKind.LEVEL_CHANGED to MixEvent.LevelChanged(DjLevel.FESTIVAL),
         MixEventKind.REMIX_REQUESTED to MixEvent.RemixRequested,
         MixEventKind.PREP_ABANDONED to MixEvent.PrepAbandoned(1L, RefusalReason.CHOREOGRAPHY_UNAVAILABLE, "matrix"),
+        MixEventKind.RENDERER_BUILD_STARTED to MixEvent.RendererBuildStarted(1L, 1_000L),
+        MixEventKind.RENDERER_BUILD_REFUSED to MixEvent.RendererBuildRefused(1L, "matrix"),
     )
 
     @Test

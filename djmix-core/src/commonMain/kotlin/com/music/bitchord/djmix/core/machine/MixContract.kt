@@ -60,6 +60,8 @@ enum class MixEventKind {
     REMIX_REQUESTED,
     PREP_ABANDONED,
     PLAN_UPGRADE_READY,
+    RENDERER_BUILD_STARTED,
+    RENDERER_BUILD_REFUSED,
 }
 
 /** Immutable state of [MixMachine] (exactly 11 subclasses per B2). */
@@ -140,8 +142,16 @@ sealed interface MixState {
         /** First monotonic observation of this generation's preparation (hard wall-clock cap). */
         val prepSinceMs: Long? = null,
         val seekInsideArmWindow: Boolean = false,
+        /**
+         * Monotonic stamp of the moment native renderer assembly actually started executing.
+         * Null until [MixEvent.RendererBuildStarted]. Distinct from the queue stamp [queuedSinceMs].
+         */
+        val buildStartMs: Long? = null,
     ) : MixState {
         override val stateKind: MixStateKind get() = MixStateKind.PREPARING
+
+        /** When renderer prep was requested. The native build stamp is [buildStartMs]. */
+        val queuedSinceMs: Long? get() = rendererSinceMs
     }
 
     /** Regions, required stems (or no-stem variant), script, and renderer are all prepared. */
@@ -305,8 +315,13 @@ sealed interface MixState {
         /** First monotonic observation of this generation's preparation (hard wall-clock cap). */
         val prepSinceMs: Long? = null,
         val seekInsideArmWindow: Boolean = false,
+        /** See [Preparing.buildStartMs]. Null until [MixEvent.RendererBuildStarted]. */
+        val buildStartMs: Long? = null,
     ) : MixState {
         override val stateKind: MixStateKind get() = MixStateKind.MOVED
+
+        /** When renderer prep was requested. The native build stamp is [buildStartMs]. */
+        val queuedSinceMs: Long? get() = rendererSinceMs
     }
 
     /** No later phrase boundary existed; executing a musical exit on the last phrase downbeat. */
@@ -610,6 +625,34 @@ sealed interface MixEvent {
         val kind: FailureKind = FailureKind.RENDERER_PREPARE_ERROR,
     ) : MixEvent {
         override val eventKind: MixEventKind get() = MixEventKind.PREP_ABANDONED
+    }
+
+    /**
+     * Native renderer assembly for [generation] has begun executing on the build thread.
+     * Stamps [MixState.Preparing.buildStartMs]. Callers that never emit this leave the compute
+     * cap inert; the arming floor and the wall-clock cap still apply.
+     */
+    @Serializable
+    @SerialName("renderer_build_started")
+    data class RendererBuildStarted(
+        val generation: Long,
+        val elapsedMs: Long,
+    ) : MixEvent {
+        override val eventKind: MixEventKind get() = MixEventKind.RENDERER_BUILD_STARTED
+    }
+
+    /**
+     * A live generation's renderer build was refused or failed (executor rejection, missing PCM,
+     * thermal refusal, OOM, null session). The reducer terminalizes that generation immediately.
+     * A mismatched [generation] is inert.
+     */
+    @Serializable
+    @SerialName("renderer_build_refused")
+    data class RendererBuildRefused(
+        val generation: Long,
+        val reason: String,
+    ) : MixEvent {
+        override val eventKind: MixEventKind get() = MixEventKind.RENDERER_BUILD_REFUSED
     }
 }
 

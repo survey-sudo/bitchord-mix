@@ -57,6 +57,8 @@ object MixMachine {
         is MixEvent.LevelChanged -> onLevelChanged(state, event, config)
         is MixEvent.RemixRequested -> onRemixRequested(state, config)
         is MixEvent.PrepAbandoned -> onPrepAbandoned(state, event, config)
+        is MixEvent.RendererBuildStarted -> onRendererBuildStarted(state, event, config)
+        is MixEvent.RendererBuildRefused -> onRendererBuildRefused(state, event, config)
     }
 
     /** Replays [events] starting from [initial], returning every transition step for diagnostics and tests. */
@@ -123,6 +125,8 @@ object MixMachine {
          */
         val prepSinceMs: Long? = null,
         val seekInsideArmWindow: Boolean = false,
+        /** Native build start. Null until [MixEvent.RendererBuildStarted]. */
+        val buildStartMs: Long? = null,
     ) {
         fun toState(): MixState = if (movedNewExitMs != null && movedFromExitMs != null) {
             MixState.Moved(
@@ -131,7 +135,7 @@ object MixMachine {
                 stemsCompleted, rendererPrepared, usingNoStemVariant, preferNoStemVariant, excludedRecipeIds,
                 lastPositionMs, isPlaying, btLatencyMs, thermalLevel, backgrounded, userPaused, focusPaused,
                 planlessSinceMs = planlessSinceMs, rendererSinceMs = rendererSinceMs, prepSinceMs = prepSinceMs,
-                seekInsideArmWindow = seekInsideArmWindow,
+                seekInsideArmWindow = seekInsideArmWindow, buildStartMs = buildStartMs,
             )
         } else {
             MixState.Preparing(
@@ -140,7 +144,7 @@ object MixMachine {
                 preferNoStemVariant, excludedRecipeIds, lastPositionMs, isPlaying, btLatencyMs,
                 thermalLevel, backgrounded, userPaused, focusPaused,
                 planlessSinceMs = planlessSinceMs, rendererSinceMs = rendererSinceMs, prepSinceMs = prepSinceMs,
-                seekInsideArmWindow = seekInsideArmWindow,
+                seekInsideArmWindow = seekInsideArmWindow, buildStartMs = buildStartMs,
             )
         }
     }
@@ -153,6 +157,7 @@ object MixMachine {
             state.lastPositionMs, state.isPlaying, state.btLatencyMs, state.thermalLevel, state.backgrounded,
             state.userPaused, state.focusPaused, null, null, 0L, RefusalReason.COMMIT_DEADLINE_MISSED,
             state.planlessSinceMs, state.rendererSinceMs, state.prepSinceMs, state.seekInsideArmWindow,
+            state.buildStartMs,
         )
         is MixState.Moved -> PrepFields(
             state.pair, state.generation, state.djLevel, state.outAnalysisLevel, state.inAnalysisLevel,
@@ -161,6 +166,7 @@ object MixMachine {
             state.lastPositionMs, state.isPlaying, state.btLatencyMs, state.thermalLevel, state.backgrounded,
             state.userPaused, state.focusPaused, state.fromExitMs, state.newExitMs, state.movedAtPositionMs,
             state.reason, state.planlessSinceMs, state.rendererSinceMs, state.prepSinceMs, state.seekInsideArmWindow,
+            state.buildStartMs,
         )
         else -> null
     }
@@ -242,6 +248,7 @@ object MixMachine {
             rendererPrepared = false,
             // A new plan opens a fresh renderer budget; the previous request's stamp is stale.
             rendererSinceMs = null,
+            buildStartMs = null,
             seekInsideArmWindow = false,
         )
         return finalizePrepUpdate(p, updated, TelemetryEventType.MIX_PLAN_FROZEN, config)
@@ -631,21 +638,12 @@ object MixMachine {
                     )
                 }
             } else if (isRendererEligible(updated)) {
-                // Renderer-eligible: the elapsed budget is hard, and remaining lead may only SHORTEN it.
-                val since = rendererSince ?: prepSince
-                if (since != null) {
-                    val commitAt = plan.frozenExitMs - config.commitLeadMs(plan.barDurationMs)
-                    val remainingLead = (commitAt - event.positionMs).coerceAtLeast(0L)
-                    if (remainingLead > 0L) {
-                        val budget = minOf(config.rendererPrepareDeadlineMs, remainingLead)
-                        if (elapsed - since >= budget) {
-                            return abandonPrep(
-                                updated, RefusalReason.RENDERER_UNAVAILABLE,
-                                "renderer_prepare_deadline_ms=${config.rendererPrepareDeadlineMs}|remaining_lead_ms=$remainingLead",
-                                "renderer-deadline", config,
-                            )
-                        }
-                    }
+                val refusal = rendererBudgetRefusal(updated, plan, event.positionMs, elapsed, config)
+                if (refusal != null) {
+                    return abandonPrep(
+                        updated, RefusalReason.RENDERER_UNAVAILABLE,
+                        refusal.detail, refusal.telemetry, config,
+                    )
                 }
             }
             // Hard wall-clock cap for every other prep shape (notably a frozen plan with no regions).
@@ -659,6 +657,7 @@ object MixMachine {
                         preferNoStemVariant = true,
                         stemsRequired = 0,
                         rendererSinceMs = null,
+                        buildStartMs = null,
                     ).toState()
                     return degraded to listOf(
                         MixEffect.PrepareRenderer(plan.planId, updated.generation, useNoStemVariant = true),
@@ -693,6 +692,7 @@ object MixMachine {
                 preferNoStemVariant = true,
                 stemsRequired = 0,
                 rendererSinceMs = null,
+                buildStartMs = null,
             ).toState()
             return degraded to listOf(
                 MixEffect.PrepareRenderer(plan.planId, updated.generation, useNoStemVariant = true),
@@ -700,6 +700,96 @@ object MixMachine {
             )
         }
         return if (event.positionMs < commitAtMs) emitUiIfChanged(prevState, nextState, config) else handleMissedCommit(updated, plan, config)
+    }
+
+    private data class RendererRefusal(val detail: String, val telemetry: String)
+
+    /**
+     * Three independent clocks. None of them is `elapsed >= remainingLead` (that identity fires
+     * at half the lead, because elapsed rises while lead falls).
+     *
+     * 1. Compute cap: only after [MixEvent.RendererBuildStarted], measured from [PrepFields.buildStartMs].
+     * 2. Wall clock: [MixMachineConfig.rendererPrepareDeadlineMs] from the queue stamp, never shortened by lead.
+     * 3. Arming floor: a still-unbuilt session is abandoned only when remaining lead is inside
+     *    [MixMachineConfig.minArmFloorMs] and still positive. Lead of zero belongs to commit handling.
+     */
+    private fun rendererBudgetRefusal(
+        updated: PrepFields,
+        plan: TransitionPlanV1,
+        positionMs: Long,
+        elapsed: Long,
+        config: MixMachineConfig,
+    ): RendererRefusal? {
+        val commitAt = plan.frozenExitMs - config.commitLeadMs(plan.barDurationMs)
+        val remainingLead = (commitAt - positionMs).coerceAtLeast(0L)
+        val buildElapsed = updated.buildStartMs?.let { (elapsed - it).coerceAtLeast(0L) }
+        val queuedSince = updated.rendererSinceMs
+        val queuedElapsed = queuedSince?.let { (elapsed - it).coerceAtLeast(0L) }
+        val buildText = buildElapsed?.toString() ?: "na"
+        val common = "remaining_lead_ms=$remainingLead|min_arm_floor_ms=${config.minArmFloorMs}|build_elapsed_ms=$buildText|compute_cap_ms=${config.rendererBuildComputeCapMs}"
+        if (updated.buildStartMs != null && buildElapsed != null && buildElapsed >= config.rendererBuildComputeCapMs) {
+            return RendererRefusal(common, "renderer-compute-cap")
+        }
+        if (queuedSince != null && queuedElapsed != null && queuedElapsed >= config.rendererPrepareDeadlineMs) {
+            return RendererRefusal(
+                "renderer_prepare_deadline_ms=${config.rendererPrepareDeadlineMs}|queued_elapsed_ms=$queuedElapsed|$common",
+                "renderer-deadline",
+            )
+        }
+        if (remainingLead > 0L && remainingLead <= config.minArmFloorMs) {
+            return RendererRefusal(common, "renderer-arm-floor")
+        }
+        return null
+    }
+
+    private fun onRendererBuildStarted(
+        state: MixState,
+        event: MixEvent.RendererBuildStarted,
+        config: MixMachineConfig,
+    ): Pair<MixState, List<MixEffect>> {
+        if (event.generation != state.generation) return state to emptyList()
+        val prep = asPrep(state) ?: return state to emptyList()
+        if (prep.rendererPrepared || prep.buildStartMs != null) return state to emptyList()
+        val next = prep.copy(buildStartMs = event.elapsedMs).toState()
+        return next to listOf(MixEffect.ShowUi(uiStateFor(next, config)))
+    }
+
+    private fun onRendererBuildRefused(
+        state: MixState,
+        event: MixEvent.RendererBuildRefused,
+        config: MixMachineConfig,
+    ): Pair<MixState, List<MixEffect>> {
+        if (event.generation != state.generation) return state to emptyList()
+        val prep = asPrep(state)
+        if (prep != null) {
+            val reason = event.reason.ifBlank { "renderer_build_refused" }
+            return abandonPrep(prep, RefusalReason.RENDERER_UNAVAILABLE, reason, "renderer-build-refused", config)
+        }
+        if (state is MixState.LastResort && !state.rendererPrepared) {
+            val failed = MixState.Failed(
+                kind = FailureKind.RENDERER_PREPARE_ERROR,
+                reason = RefusalReason.RENDERER_UNAVAILABLE,
+                message = event.reason,
+                pair = state.pair,
+                generation = state.generation,
+                djLevel = state.djLevel,
+                plan = state.plan,
+                btLatencyMs = state.btLatencyMs,
+                thermalLevel = state.thermalLevel,
+                backgrounded = state.backgrounded,
+                userPaused = state.userPaused,
+            )
+            return failed to listOf(
+                MixEffect.CancelPrepare(state.generation),
+                emitTelemetry(
+                    state, TelemetryEventType.MIX_FAILED,
+                    reason = RefusalReason.RENDERER_UNAVAILABLE,
+                    detail = "renderer-build-refused|${event.reason}",
+                ),
+                MixEffect.ShowUi(uiStateFor(failed, config)),
+            )
+        }
+        return state to emptyList()
     }
 
     /**
@@ -759,7 +849,7 @@ object MixMachine {
             if (p.usingNoStemVariant) return p.toState() to emptyList()
             val updated = p.copy(
                 usingNoStemVariant = true, preferNoStemVariant = true, stemsRequired = 0,
-                rendererSinceMs = null,
+                rendererSinceMs = null, buildStartMs = null,
             ).toState()
             return updated to listOf(
                 MixEffect.PrepareRenderer(plan.planId, p.generation, useNoStemVariant = true),
@@ -1013,7 +1103,9 @@ object MixMachine {
             if (plan != null && degraded.regionsReady && !degraded.stemsReady &&
                 !degraded.rendererPrepared && plan.hasNoStemVariant && !degraded.usingNoStemVariant
             ) {
-                val noStem = degraded.copy(usingNoStemVariant = true, stemsRequired = 0, rendererSinceMs = null).toState()
+                val noStem = degraded.copy(
+                    usingNoStemVariant = true, stemsRequired = 0, rendererSinceMs = null, buildStartMs = null,
+                ).toState()
                 return noStem to listOf(
                     MixEffect.PrepareRenderer(plan.planId, p.generation, useNoStemVariant = true),
                     emitTelemetry(noStem, TelemetryEventType.MIX_THERMAL_DEGRADED, detail = detail),

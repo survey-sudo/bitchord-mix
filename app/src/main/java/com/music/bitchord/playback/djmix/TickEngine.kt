@@ -43,6 +43,8 @@ internal interface TickEngineHost : CoordinatorCallbacks {
     val analysisFor: (MediaItem) -> TrackAnalysis
     var classicFallbackReason: String
     var classicHandledGeneration: Long
+    var outgoingAnalysis: TrackAnalysis
+    var incomingAnalysis: TrackAnalysis
     var handedOff: Boolean
     var holdWanted: Boolean
     var incoming: ExoPlayer?
@@ -683,6 +685,10 @@ internal class TickEngine(private val host: TickEngineHost) {
                 else -> "preparer-unavailable"
             }
             classicFallbackReason = reason
+            // Full pair analysis is what the safety predicate reads. A failed native plan must
+            // not skip that and fall through into a dual-tempo EQUAL_POWER overlap.
+            outgoingAnalysis = analysisFor(currentItem)
+            incomingAnalysis = analysisFor(nextItem)
             classicFallbackOnRendererUnavailable(
                 player = player,
                 currentItem = currentItem,
