@@ -152,6 +152,25 @@ data class TrackAnalysis(
     val wholeTrackBeats: List<Double> = emptyList(),
     /** Detected beats per bar (4 for 4/4, 3 for 3/4 waltz). */
     val beatsPerBar: Int = 4,
+    // ---- vc108 Wave 1-C (Phase 3): deep musical perception ---------------
+    // All default-valued so existing constructor call sites (positional and
+    // named) across app / djmix-core / shared keep compiling unchanged.
+    /**
+     * Per-beat `< 120 Hz` RMS in dBFS, one entry per beat of the (snapped)
+     * beat grid, index-aligned with it. Empty when the perception pass did
+     * not run; drives the 12 dB dual-bass swap rule.
+     */
+    val perBeatSubBassRmsDb: List<Float> = emptyList(),
+    /** Per-beat L2-normalised 12-bin chroma, one 12-float vector per beat. */
+    val perBeatChroma: List<List<Float>> = emptyList(),
+    /** Phrase spans classified in the [com.music.bitchord.djmix.core.contracts.DjPhraseRole] vocabulary. */
+    val phraseSpans: List<com.music.bitchord.djmix.core.contracts.DjPhraseSpan> = emptyList(),
+    /** Synced lyric line intervals (LRC), when a lyric source is wired. */
+    val lyricSpans: List<com.music.bitchord.djmix.core.contracts.LyricPhraseSpan> = emptyList(),
+    /** Anti-butchering exit floor in track ms (0 = unknown); see TrackStructureAnalyzer. */
+    val minSafeExitMs: Long = 0L,
+    /** Recommended mix-in ms for this track as Song B (0 = unknown). */
+    val recommendedCueInMs: Long = 0L,
 ) {
     /**
      * Whether this analysis actually describes a track, as opposed to standing

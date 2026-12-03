@@ -40,6 +40,12 @@ import com.music.bitchord.data.model.SearchResult
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.sources.SourceResolver
 import com.music.bitchord.data.sources.TrackMatcher
+import com.music.bitchord.djmix.core.analysis.BeatGridSnap
+import com.music.bitchord.djmix.core.analysis.BeatGridVerifier
+import com.music.bitchord.djmix.core.analysis.BeatVerificationRequest
+import com.music.bitchord.djmix.core.analysis.PerBeatFeatures
+import com.music.bitchord.djmix.core.analysis.VocalPhraseTracker
+import com.music.bitchord.djmix.core.contracts.LyricPhraseSpan
 import com.music.bitchord.playback.AudioCache
 import com.music.bitchord.playback.djmix.DjmixHeavyJobLock
 import com.music.bitchord.playback.djmix.PrepThermalGate
@@ -51,6 +57,8 @@ import com.music.bitchord.playback.djmix.work.QueuePrepDelegate
 import com.music.bitchord.playback.djmix.work.QueuePrepRegistry
 import com.music.bitchord.playback.smart.structure.AutomixV2Structure
 import com.music.bitchord.playback.smart.structure.OrtStructureModel
+import com.music.bitchord.playback.smart.structure.TrackStructureAnalyzer
+import com.music.bitchord.playback.smart.structure.TrackStructureRequest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -81,6 +89,7 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 /**
  * Produces [TrackAnalysis] for tracks that are about to be mixed, and hands it
@@ -1013,7 +1022,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                         // vc104 PR-4: whole-track analysis is one of the three heavy jobs that
                         // must never overlap SCNet separation or native session prep (LMK safety).
                         val outcome = DjmixHeavyJobLock.withHeavyJobLock {
-                            wholeTrackPipeline.analyze(
+                            val pass = wholeTrackPipeline.analyze(
                                 trackId,
                                 analysisUri,
                                 durationSeconds,
@@ -1027,6 +1036,10 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                                         (elapsedNow() - startedAtElapsed > WHOLE_TRACK_DEADLINE_MS)
                                 },
                             )
+                            // vc108 Wave 1-C: calibrated vocals, kick micro-snap, per-beat
+                            // bass/chroma, phrase roles and the integrity window, computed
+                            // under the same heavy-job lock as the analysis itself.
+                            enrichPassWithPerception(trackId, analysisUri, pass)
                         }
                         val whole = outcome.analysis
                         if (whole != null) {
@@ -1128,6 +1141,215 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                 if (running.isEmpty()) scheduleModelReaper()
             }
         }
+    }
+
+    // ---- vc108 Wave 1-C: deep musical perception ---------------------------
+
+    /**
+     * Pluggable beat-grid verifier (optional `beat_this_small0.onnx` slot).
+     * Null — or a verifier whose [BeatGridVerifier.isAvailable] is false —
+     * means the analyzer keeps the already-verified nirovi grid: the optional
+     * model is never required and its absence changes nothing.
+     */
+    @Volatile var beatGridVerifier: BeatGridVerifier? = null
+
+    /**
+     * Optional synced-lyric span source for hard vocal phrase protection.
+     * Given (trackId, durationMs) returns LRC-derived lyric line spans, or an
+     * empty list when none apply. Wave 2 wires the app's lyric providers here.
+     */
+    @Volatile var lyricPhraseSpansSource: ((trackId: String, durationMs: Long) -> List<LyricPhraseSpan>)? = null
+
+    /** The optional verifier model's path when it is installed on disk, else null. */
+    fun beatVerifierModelPath(): String? = runCatching {
+        File(
+            runCatching { context.applicationContext.filesDir }.getOrNull(),
+            BeatGridVerifier.DEFAULT_MODEL_FILE,
+        )
+    }.getOrNull()?.takeIf { it.isFile }?.absolutePath
+
+    /**
+     * Enriches one whole-track pass in place under the same heavy-job lock.
+     * Any failure degrades to the unenriched baseline: perception adds
+     * evidence, it never gates the analysis.
+     */
+    private fun enrichPassWithPerception(trackId: String, analysisUri: Uri, pass: WholeTrack): WholeTrack {
+        val baseline = pass.analysis ?: return pass
+        if (pass.aborted || baseline.quality != TrackAnalysis.QUALITY_FULL || !baseline.isUsable) return pass
+        val enriched = runCatching { computePerception(trackId, analysisUri, baseline) }
+            .onFailure { AnalysisLog.warn("Perception enrichment skipped for $trackId", it) }
+            .getOrDefault(baseline)
+        return if (enriched === baseline) pass else WholeTrack(enriched, pass.decodedShort, pass.aborted)
+    }
+
+    /**
+     * The perception pass over one FULL analysis: signal-gated calibrated
+     * Syvenu vocals, kick-transient micro-snap, per-beat sub-bass RMS and
+     * 12-bin chroma, DJ phrase roles, and the anti-butchering integrity
+     * window — all over a fresh mono decode of the same copy the pipeline
+     * analysed (the pipeline's own buffer is released before this runs).
+     */
+    private fun computePerception(trackId: String, analysisUri: Uri, baseline: TrackAnalysis): TrackAnalysis {
+        if (stopped || released || overheated) return baseline
+        val durationMs = (baseline.duration * 1000.0).roundToLong()
+        if (durationMs <= 0L || durationMs > MAX_PERCEPTION_TRACK_MS) return baseline
+        val beatsPerBar = baseline.beatsPerBar.coerceIn(2, 12)
+        val beatsSec = baseline.wholeTrackBeats.ifEmpty {
+            (baseline.headBeats?.beats.orEmpty() + baseline.tailBeats?.beats.orEmpty())
+                .filter { it.isFinite() && it >= 0.0 }
+        }.ifEmpty {
+            if (baseline.bpm > 1.0 && baseline.downbeats.isNotEmpty()) {
+                // Expand each downbeat into its bar beats, as the V3 mapper does.
+                val beatSec = 60.0 / baseline.bpm
+                baseline.downbeats.flatMapIndexed { index, down ->
+                    val next = baseline.downbeats.getOrNull(index + 1) ?: (down + beatSec * beatsPerBar)
+                    (0 until beatsPerBar).map { step -> down + step * beatSec }.filter { it < next }
+                }
+            } else {
+                emptyList()
+            }
+        }.filter { it.isFinite() && it >= 0.0 }.distinct().sorted()
+        if (beatsSec.isEmpty()) return baseline
+
+        val copy = headAnalyzer.copyToRead(trackId, analysisUri, baseline.duration) ?: return baseline
+        val decoded = runCatching {
+            copy.open()?.use { AudioDecoder.decodeRegion(it, 0.0, baseline.duration) { yieldOrStopped() } }
+        }.getOrNull() ?: return baseline
+        val (pcm, _) = decoded
+        val rate = pcm.sampleRate.toInt()
+        if (rate < 8_000 || pcm.samples.size < rate) return baseline
+        val samples = pcm.samples
+        if (stopped || released || overheated) return baseline
+
+        val beatsMs = beatsSec.map { (it * 1000.0).roundToLong() }.distinct().sorted()
+        val downbeatsMs = baseline.downbeats.filter { it.isFinite() && it >= 0.0 }
+            .map { (it * 1000.0).roundToLong() }.distinct().sorted()
+
+        // 1. Signal-gated, baseline-calibrated Syvenu vocal presence: digital
+        //    silence can never read as vocal (0.27-0.29 floor bug fixed).
+        var calibrated: FloatArray? = null
+        if (baseline.vocalPresence50fps.isNotEmpty()) {
+            val raw = baseline.vocalPresence50fps.toFloatArray()
+            val midBandDb = VocalPhraseTracker.midBandRmsDb(samples, rate)
+            val curve = VocalPhraseTracker.calibrateVocalPresence(raw, midBandDb)
+            if (curve.isNotEmpty()) calibrated = curve
+        }
+
+        // 2. Kick-transient micro-snap (bounded ±25 ms; the grid can never
+        //    jump a beat), then the optional beat_this verifier consultation.
+        val snappedBeatsMs = BeatGridSnap.snapBeatsToKickOnsets(beatsMs, samples, rate)
+        val snappedDownbeatsMs = BeatGridSnap.snapBeatsToKickOnsets(downbeatsMs, samples, rate)
+        consultBeatGridVerifier(trackId, baseline, snappedBeatsMs, snappedDownbeatsMs)
+
+        // 3. Per-beat sub-bass (<120 Hz) RMS and 12-bin chroma.
+        val perBeatSubBass = PerBeatFeatures.perBeatSubBassRmsDb(samples, rate, snappedBeatsMs)
+        val perBeatChroma = PerBeatFeatures.perBeatChroma(samples, rate, snappedBeatsMs)
+
+        // 4. Phrase roles + the anti-butchering integrity window. The neural
+        //    structure model is consulted through its existing StructureModel
+        //    slot only when it is already available.
+        val structure = TrackStructureAnalyzer(
+            neural = { runCatching { structureModel }.getOrNull()?.takeIf { it.isModelAvailable() } },
+        ).analyze(
+            TrackStructureRequest(
+                pcm = samples,
+                sampleRate = rate,
+                durationMs = durationMs,
+                bpm = baseline.bpm,
+                beatsMs = snappedBeatsMs,
+                downbeatsMs = snappedDownbeatsMs,
+                beatsPerBar = beatsPerBar,
+                vocalPresence50fps = calibrated ?: baseline.vocalPresence50fps.toFloatArray(),
+                audibleEndMs = (baseline.contentEndTime.takeIf { it > 0.0 } ?: baseline.duration)
+                    .let { (it * 1000.0).roundToLong() },
+            ),
+        )
+
+        // 5. Synced LRC lyric spans, when a source is wired.
+        val lyricSpans = lyricPhraseSpansSource?.let { source ->
+            runCatching { source(trackId, durationMs) }.getOrNull()
+        }.orEmpty().filter { it.endMs > it.startMs }
+
+        // Rebuild the derived vocal evidence from the calibrated curve so every
+        // reader of the enriched analysis sees the same fixed floor.
+        var vocalWindows = baseline.vocalWindows
+        var vocalActivityMask = baseline.vocalActivityMask
+        calibrated?.let { curve ->
+            if (curve.isNotEmpty()) {
+                vocalWindows = listOf(CurveWindow(0.0, MelSpectrogram.frameRate, curve))
+                vocalActivityMask = VocalPresence.toVocalActivityMask(
+                    windows = vocalWindows,
+                    energyCurve = baseline.energyCurve,
+                    neutralValue = 0.2,
+                )
+            }
+        }
+
+        val snappedBeatsSec = snappedBeatsMs.map { it / 1000.0 }
+        val seamed = SeamedBeats(
+            snappedBeatsSec,
+            snappedDownbeatsMs.map { it / 1000.0 },
+            baseline.beatConfidence,
+            beatsPerBar,
+        )
+        val midSec = baseline.duration / 2.0
+        val headSide = AudioMath.beatSide(seamed, 0.0, midSec)
+        val tailSide = AudioMath.beatSide(seamed, midSec, baseline.duration)
+
+        return baseline.copy(
+            vocalPresence50fps = (calibrated ?: baseline.vocalPresence50fps.toFloatArray()).toList(),
+            vocalWindows = vocalWindows,
+            vocalActivityMask = vocalActivityMask,
+            wholeTrackBeats = snappedBeatsSec,
+            downbeats = seamed.downbeats,
+            headBeats = headSide ?: baseline.headBeats,
+            tailBeats = tailSide ?: baseline.tailBeats,
+            perBeatSubBassRmsDb = perBeatSubBass,
+            perBeatChroma = perBeatChroma.map { it.toList() },
+            phraseSpans = structure.phraseSpans,
+            lyricSpans = lyricSpans,
+            minSafeExitMs = structure.minSafeExitMs,
+            recommendedCueInMs = structure.recommendedCueInMs,
+        )
+    }
+
+    /**
+     * Consults the optional [BeatGridVerifier] when the grid is weak
+     * (`< 0.85`) or tempo-ambiguous. Without a verifier — or without the
+     * optional model installed — the nirovi grid stands unchanged.
+     */
+    private fun consultBeatGridVerifier(
+        trackId: String,
+        baseline: TrackAnalysis,
+        beatsMs: List<Long>,
+        downbeatsMs: List<Long>,
+    ) {
+        if (!BeatGridSnap.shouldConsultVerifier(baseline.beatConfidence, baseline.bpm, baseline.beatsPerBar)) return
+        val verifier = beatGridVerifier
+        if (verifier == null || !runCatching { verifier.isAvailable() }.getOrDefault(false)) {
+            Log.d(
+                TAG,
+                "Beat grid for $trackId weak (conf=${baseline.beatConfidence} bpm=${baseline.bpm}); " +
+                    "keeping nirovi grid, no verifier installed",
+            )
+            return
+        }
+        val result = runCatching {
+            verifier.verify(
+                BeatVerificationRequest(
+                    beatsMs = beatsMs,
+                    downbeatsMs = downbeatsMs,
+                    bpm = baseline.bpm,
+                    beatsPerBar = baseline.beatsPerBar,
+                    gridConfidence = baseline.beatConfidence.toFloat(),
+                ),
+            )
+        }.getOrNull() ?: return
+        Log.d(
+            TAG,
+            "Beat grid for $trackId verified by ${verifier.id}: trusted=${result.trusted} " +
+                "conf=${result.confidence} ${result.note}",
+        )
     }
 
     private fun rememberAnalysisSource(trackId: String, uri: Uri, durationSeconds: Double) {
@@ -1491,5 +1713,8 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
 
         /** Upper bound on pending readiness resubmissions. */
         const val MODEL_RESUBMIT_CAP = 64
+
+        /** vc108 Wave 1-C: perception runs only on normal-length tracks; longer ones keep the plain analysis. */
+        const val MAX_PERCEPTION_TRACK_MS = 600_000L
     }
 }

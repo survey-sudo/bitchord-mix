@@ -49,21 +49,36 @@ class DjmixDatabase(context: Context) :
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // This database is a disposable cache; incompatible schemas are rebuilt.
-        db.execSQL("DROP TABLE IF EXISTS $TABLE_TRACK_ANALYSIS")
-        db.execSQL("DROP TABLE IF EXISTS $TABLE_STEM_INDEX")
-        db.execSQL("DROP TABLE IF EXISTS $TABLE_TRANSITION_HISTORY")
-        db.execSQL("DROP TABLE IF EXISTS $TABLE_PREFERENCE")
+        // vc108 Wave 1-C: strictly non-destructive. Every step is additive
+        // (ALTER TABLE ... ADD COLUMN / new tables); vc107 rows are never
+        // dropped and stay readable through the JSON payload's defaults.
+        // Idempotent: each statement is executed only when its column/table is
+        // actually missing, so a partially-applied upgrade or a replay is safe.
+        val existingColumns = columnsOf(db, TABLE_TRACK_ANALYSIS)
+        for (statement in migrationPlan(oldVersion, newVersion)) {
+            runCatching {
+                if (statement.startsWith(ALTER_COLUMN_PREFIX.format(TABLE_TRACK_ANALYSIS))) {
+                    val column = statement.substringAfter("ADD COLUMN ").substringBefore(" ").trim()
+                    if (column in existingColumns) return@runCatching // already applied: replay-safe
+                }
+                db.execSQL(statement)
+            }.onFailure { AnalysisLog.warn("djmix.db migration step skipped: $statement", it) }
+        }
+        // Creates any still-missing tables and indexes (every CREATE uses IF
+        // NOT EXISTS), without touching existing rows.
         onCreate(db)
     }
 
     override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        onUpgrade(db, oldVersion, newVersion)
+        // Rows written by a newer schema stay: the extra column defaults
+        // safely and this version's SQL uses explicit column lists, while the
+        // payload JSON decodes with ignoreUnknownKeys.
+        onCreate(db)
     }
 
     companion object {
         const val DB_NAME = "djmix.db"
-        const val SCHEMA_VERSION = 1
+        const val SCHEMA_VERSION = 2
 
         /** Blocking: call on an I/O worker before publishing the analysis store. */
         fun openOrNull(context: Context): DjmixDatabase? {
@@ -129,6 +144,45 @@ class DjmixDatabase(context: Context) :
         const val COL_SAMPLE_COUNT = "sample_count"
         const val COL_UPDATED_AT = "updated_at"
 
+        /**
+         * vc108 Wave 1-C: perception pass marker on analysis rows. Rows written
+         * before schema 2 (vc107 caches) carry the default 0 and remain fully
+         * readable; Wave 2 stamps rows enriched by the perception pass.
+         */
+        const val COL_PERCEPTION_VERSION = "perception_version"
+
+        /** Shared prefix for the additive column migrations this schema applies. */
+        private const val ALTER_COLUMN_PREFIX = "ALTER TABLE %s ADD COLUMN "
+
+        /**
+         * The ordered, additive statements that take a `track_analysis` table
+         * from [oldVersion] to [newVersion]. Steps for versions at or above
+         * [newVersion] are skipped; an up-to-date database gets an empty plan.
+         * Pure (no I/O), so the JVM contract test pins the exact upgrade path.
+         */
+        fun migrationPlan(oldVersion: Int, newVersion: Int): List<String> {
+            if (oldVersion >= newVersion) return emptyList()
+            val plan = ArrayList<String>()
+            for (from in oldVersion until newVersion) {
+                when (from) {
+                    1 -> plan += "ALTER TABLE $TABLE_TRACK_ANALYSIS ADD COLUMN " +
+                        "$COL_PERCEPTION_VERSION INTEGER NOT NULL DEFAULT 0"
+                    // Future steps append here; never a DROP TABLE.
+                }
+            }
+            return plan
+        }
+
+        /** Column names of [table] as it exists right now (PRAGMA table_info). */
+        private fun columnsOf(db: SQLiteDatabase, table: String): Set<String> = runCatching {
+            db.rawQuery("PRAGMA table_info($table)", null).use { cursor ->
+                val nameIndex = cursor.getColumnIndex("name")
+                val names = HashSet<String>(cursor.count)
+                while (cursor.moveToNext()) names += cursor.getString(nameIndex)
+                names
+            }
+        }.getOrDefault(emptySet())
+
         val CREATE_TRACK_ANALYSIS = """
             CREATE TABLE IF NOT EXISTS track_analysis(
               track_id TEXT NOT NULL,
@@ -138,6 +192,7 @@ class DjmixDatabase(context: Context) :
               model_versions TEXT NOT NULL,
               level TEXT NOT NULL,
               created_at INTEGER NOT NULL,
+              perception_version INTEGER NOT NULL DEFAULT 0,
               PRIMARY KEY (track_id, content_hash))
         """.trimIndent()
 

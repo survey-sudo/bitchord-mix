@@ -127,6 +127,36 @@ data class TrackAnalysisV3(
     val modelVersions: Map<String, String> = emptyMap(),
     val vocalCoverageMs: List<TimeRangeMs> = emptyList(),
     val beatsPerBar: Int = 4,
+    // ---- vc108 Wave 1-C (Phase 3): deep musical perception ---------------
+    // All default-valued so vc107 rows (and every existing caller) keep
+    // decoding and compiling unchanged; the schema stays 3.
+    /**
+     * Per-beat `< 120 Hz` RMS in dBFS, one entry per [beatsMs] beat, aligned
+     * index-for-index with it. Empty when the perception pass did not run;
+     * drives the 12 dB dual-bass swap rule.
+     */
+    val perBeatSubBassRmsDb: List<Float> = emptyList(),
+    /**
+     * Per-beat L2-normalised 12-bin chroma vectors, one entry (12 floats) per
+     * [beatsMs] beat. Empty when the perception pass did not run.
+     */
+    val perBeatChroma: List<List<Float>> = emptyList(),
+    /** Phrase spans classified in the [DjPhraseRole] vocabulary. */
+    val phraseSpans: List<DjPhraseSpan> = emptyList(),
+    /** Synced lyric line intervals parsed from LRC, when available. */
+    val lyricSpans: List<LyricPhraseSpan> = emptyList(),
+    /**
+     * Anti-butchering floor: the outgoing track must not be exited before this
+     * ms (final chorus/drop completion, never earlier than 65% of a normal
+     * 3-4 min song) unless an earned drop-swap override applies. 0 = unknown.
+     */
+    val minSafeExitMs: Long = 0L,
+    /**
+     * Preferred mix-in point for the incoming track: its beat-1 musical onset
+     * / sparse or percussive intro, never skipping its opening verse or hook
+     * unless the intro is > 24 s of bare DJ beat-loop. 0 = unknown.
+     */
+    val recommendedCueInMs: Long = 0L,
 ) {
     init {
         require(schema == 3) { "TrackAnalysisV3 requires schema == 3, got $schema" }

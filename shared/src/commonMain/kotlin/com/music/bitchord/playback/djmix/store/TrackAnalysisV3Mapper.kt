@@ -147,6 +147,16 @@ object TrackAnalysisV3Mapper {
             modelVersions = provenance.toModelVersions(),
             vocalCoverageMs = vocalCoverageMs,
             beatsPerBar = beatsPerBar,
+            perBeatSubBassRmsDb = analysis.perBeatSubBassRmsDb.map {
+                if (it.isFinite()) it else -120f
+            },
+            perBeatChroma = analysis.perBeatChroma.map { vector ->
+                List(12) { index -> vector.getOrNull(index)?.takeIf { it.isFinite() } ?: 0f }
+            },
+            phraseSpans = analysis.phraseSpans,
+            lyricSpans = analysis.lyricSpans,
+            minSafeExitMs = analysis.minSafeExitMs.coerceIn(0L, durationMs),
+            recommendedCueInMs = analysis.recommendedCueInMs.coerceIn(0L, durationMs),
         )
     }
 
@@ -257,6 +267,14 @@ object TrackAnalysisV3Mapper {
                 schemaVersion = v3.schema,
             ),
             beatsPerBar = bpb,
+            perBeatSubBassRmsDb = v3.perBeatSubBassRmsDb,
+            perBeatChroma = v3.perBeatChroma.map { vector ->
+                List(12) { index -> vector.getOrNull(index)?.takeIf { it.isFinite() } ?: 0f }
+            },
+            phraseSpans = v3.phraseSpans,
+            lyricSpans = v3.lyricSpans,
+            minSafeExitMs = v3.minSafeExitMs,
+            recommendedCueInMs = v3.recommendedCueInMs,
         )
     }
 

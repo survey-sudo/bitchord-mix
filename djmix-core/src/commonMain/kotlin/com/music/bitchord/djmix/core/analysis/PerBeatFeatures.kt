@@ -1,0 +1,311 @@
+package com.music.bitchord.djmix.core.analysis
+
+import kotlin.math.ln
+import kotlin.math.pow
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
+
+/** vc108 Wave 1-C: a frequency band in Hz, used by the per-bar 4-band split. */
+data class HzBand(val loHz: Double, val hiHz: Double)
+
+/**
+ * vc108 Wave 1-C: cosine similarity and a Plomp-Levelt-style minor-2nd clash
+ * score between two 12-bin chroma vectors, both in `[0, 1]`.
+ *
+ * [roughness] weights every cross pitch-class pair by the product of its two
+ * chroma energies and the semitone-interval dissonance curve, so a genuine
+ * minor-2nd adjacency (E vs F/E#) dominates, while same-key material and the
+ * consonant Camelot-neighbour intervals (P4/P5) stay low.
+ */
+data class HarmonicConsonance(
+    val cosineSimilarity: Float,
+    val roughness: Float,
+)
+
+/**
+ * vc108 Wave 1-C: per-beat `< 120 Hz` RMS and per-beat 12-bin chroma, computed
+ * over already-decoded mono PCM with a lightweight FFT filterbank.
+ *
+ * Everything here runs on the analysis worker, on the same mono buffer the
+ * beat/vocal models were fed, and allocates only per-frame scratch.
+ */
+object PerBeatFeatures {
+
+    /** The dual-bass swap rule's band: everything below this drives the 12 dB rule. */
+    const val SUB_BASS_HZ = 120.0
+
+    /** Chroma pitch-class count. */
+    const val CHROMA_BINS = 12
+
+    /** Chroma analysis range: below this nothing is reliably tonal, above it mostly harmonics/noise. */
+    const val CHROMA_LOW_HZ = 60.0
+    const val CHROMA_HIGH_HZ = 2200.0
+
+    /** Mid-band used by the vocal calibration gate (same band as [VocalPhraseTracker]). */
+    const val MID_BAND_LOW_HZ = 250.0
+    const val MID_BAND_HIGH_HZ = 4000.0
+
+    /** Frame sizes chosen for frequency resolution vs. cost on a phone CPU. */
+    const val BAND_FRAME_SIZE = 2048
+    const val CHROMA_FRAME_SIZE = 4096
+
+    private val silenceFloorDb = -120.0
+
+    /**
+     * Per-beat sub-bass RMS in dBFS, one value per beat in [beatsMs].
+     *
+     * A beat's window is `[beatsMs[i], beatsMs[i+1])` (the last one lasts a
+     * nominal beat). Each frame's band RMS is `rms(frame) * sqrt(bandPower /
+     * totalPower)` from the FFT, so levels stay absolute dBFS while the split
+     * stays window-independent.
+     */
+    fun perBeatSubBassRmsDb(pcm: FloatArray, sampleRate: Int, beatsMs: List<Long>): List<Float> =
+        perBeatBandRmsDb(pcm, sampleRate, beatsMs, SUB_BASS_HZ)
+
+    /** Per-beat low-band RMS in dBFS for an arbitrary band (used by the kick micro-snap / structure pass). */
+    fun perBeatBandRmsDb(pcm: FloatArray, sampleRate: Int, beatsMs: List<Long>, hiHz: Double): List<Float> {
+        if (pcm.isEmpty() || sampleRate <= 0 || beatsMs.isEmpty()) return emptyList()
+        val frames = bandRmsDbByFrame(
+            pcm, sampleRate, BAND_FRAME_SIZE, BAND_FRAME_SIZE / 2, listOf(HzBand(20.0, hiHz)),
+        )[0]
+        val hop = BAND_FRAME_SIZE / 2
+        return beatWindows(beatsMs, pcm.size, sampleRate).map { (from, until) ->
+            framesInWindow(frames, from, until, hop, BAND_FRAME_SIZE).let { range ->
+                if (range == null) {
+                    lowBandRmsDbTimeDomain(pcm, from, until, sampleRate, hiHz)
+                } else {
+                    aggregateFrameEnergyDb(frames, range)
+                }
+            }
+        }
+    }
+
+    /**
+     * Per-beat L2-normalised 12-bin chroma. A silent beat returns all zeros;
+     * callers must treat that as "no harmonic evidence", not as a key.
+     */
+    fun perBeatChroma(pcm: FloatArray, sampleRate: Int, beatsMs: List<Long>): List<FloatArray> {
+        if (pcm.isEmpty() || sampleRate <= 0 || beatsMs.isEmpty()) return emptyList()
+        val windows = beatWindows(beatsMs, pcm.size, sampleRate)
+        val out = ArrayList<FloatArray>(beatsMs.size)
+        val window = Dsp.hann(CHROMA_FRAME_SIZE)
+        val re = DoubleArray(CHROMA_FRAME_SIZE)
+        val im = DoubleArray(CHROMA_FRAME_SIZE)
+        val hop = CHROMA_FRAME_SIZE / 2
+        val nyquist = sampleRate / 2.0
+        val binHz = sampleRate.toDouble() / CHROMA_FRAME_SIZE
+        // Semitone range covering [CHROMA_LOW_HZ, CHROMA_HIGH_HZ].
+        val loNote = (69.0 + 12.0 * ln(CHROMA_LOW_HZ / 440.0) / ln(2.0)).roundToInt()
+        val hiNote = (69.0 + 12.0 * ln(kotlin.math.min(CHROMA_HIGH_HZ, nyquist) / 440.0) / ln(2.0)).roundToInt()
+        for ((from, until) in windows) {
+            val chroma = FloatArray(CHROMA_BINS)
+            var start = from
+            var any = false
+            while (start < until) {
+                if (!Dsp.windowedFrame(pcm, start, CHROMA_FRAME_SIZE, window, re, im)) break
+                // Average within each semitone before folding onto pitch
+                // classes: summing raw bins would over-weight the upper
+                // octaves (constant bin width, growing semitone width) and
+                // make broadband noise read as a tonal peak.
+                for (note in loNote..hiNote) {
+                    val noteLoHz = 440.0 * 2.0.pow((note - 0.5 - 69.0) / 12.0)
+                    val noteHiHz = 440.0 * 2.0.pow((note + 0.5 - 69.0) / 12.0)
+                    val loBin = (noteLoHz / binHz).roundToInt().coerceIn(1, CHROMA_FRAME_SIZE / 2 - 1)
+                    val hiBin = (noteHiHz / binHz).roundToInt().coerceIn(loBin, CHROMA_FRAME_SIZE / 2 - 1)
+                    var energy = 0.0
+                    for (bin in loBin..hiBin) energy += re[bin] * re[bin] + im[bin] * im[bin]
+                    val mean = energy / (hiBin - loBin + 1)
+                    if (mean <= 0.0) continue
+                    val pc = ((note % CHROMA_BINS) + CHROMA_BINS) % CHROMA_BINS
+                    chroma[pc] += mean.toFloat()
+                    any = true
+                }
+                start += hop
+            }
+            if (any) normalizeChromaInPlace(chroma)
+            out += chroma
+        }
+        return out
+    }
+
+    /**
+     * RMS dBFS per frame for several bands at once. Frame `i` starts at
+     * `i * hopSamples`; the trailing partial frame is dropped.
+     */
+    fun bandRmsDbByFrame(
+        pcm: FloatArray,
+        sampleRate: Int,
+        frameSize: Int,
+        hopSamples: Int,
+        bands: List<HzBand>,
+    ): Array<FloatArray> {
+        if (pcm.isEmpty() || sampleRate <= 0 || hopSamples <= 0 || bands.isEmpty()) {
+            return Array(bands.size) { FloatArray(0) }
+        }
+        val frameCount = if (pcm.size < frameSize) 0 else (pcm.size - frameSize) / hopSamples + 1
+        val out = Array(bands.size) { FloatArray(frameCount) }
+        if (frameCount == 0) return out
+        val window = Dsp.hann(frameSize)
+        val re = DoubleArray(frameSize)
+        val im = DoubleArray(frameSize)
+        val nyquist = sampleRate / 2.0
+        val binHz = sampleRate.toDouble() / frameSize
+        val maxBin = frameSize / 2 - 1
+        val bandBins = bands.map { band ->
+            val lo = (band.loHz / binHz).roundToInt().coerceIn(1, maxBin)
+            val hi = (kotlin.math.min(band.hiHz, nyquist) / binHz).roundToInt().coerceIn(lo, maxBin)
+            lo..hi
+        }
+        for (frame in 0 until frameCount) {
+            val start = frame * hopSamples
+            if (!Dsp.windowedFrame(pcm, start, frameSize, window, re, im)) break
+            var total = 0.0
+            for (bin in 1..maxBin) total += re[bin] * re[bin] + im[bin] * im[bin]
+            val fullRms = Dsp.rms(pcm, start, start + frameSize)
+            for ((index, range) in bandBins.withIndex()) {
+                var bandPower = 0.0
+                for (bin in range) bandPower += re[bin] * re[bin] + im[bin] * im[bin]
+                val fraction = if (total > 0.0) (bandPower / total).coerceIn(0.0, 1.0) else 0.0
+                out[index][frame] = Dsp.dbFromRms(fullRms * sqrt(fraction)).toFloat()
+            }
+        }
+        return out
+    }
+
+    /** L2-normalises [chroma] in place; leaves an all-zero vector untouched. */
+    fun normalizeChromaInPlace(chroma: FloatArray) {
+        var energy = 0.0
+        for (v in chroma) energy += v.toDouble() * v
+        if (energy <= 1e-12) return
+        val norm = sqrt(energy).toFloat()
+        for (i in chroma.indices) chroma[i] /= norm
+    }
+
+    /**
+     * Cosine similarity plus Plomp-Levelt-style roughness between two chroma
+     * vectors (any length up to 12; shorter vectors are zero-padded).
+     *
+     * A silence vector on either side is "no evidence": both values 0.
+     */
+    fun computeWindowHarmonicConsonance(chromaA: FloatArray, chromaB: FloatArray): HarmonicConsonance {
+        val a = normalizedCopy(chromaA)
+        val b = normalizedCopy(chromaB)
+        var dot = 0.0
+        for (i in 0 until CHROMA_BINS) dot += a[i].toDouble() * b[i]
+        var weighted = 0.0
+        var weight = 0.0
+        for (i in 0 until CHROMA_BINS) {
+            if (a[i] <= 0f) continue
+            for (j in 0 until CHROMA_BINS) {
+                if (b[j] <= 0f) continue
+                val pair = a[i].toDouble() * b[j].toDouble()
+                val interval = kotlin.math.abs(i - j).let { if (it > CHROMA_BINS / 2) CHROMA_BINS - it else it }
+                weighted += pair * INTERVAL_DISSONANCE[interval]
+                weight += pair
+            }
+        }
+        val roughness = if (weight > 0.0) (weighted / weight).toFloat().coerceIn(0f, 1f) else 0f
+        val hasEvidence = a.any { it > 0f } && b.any { it > 0f }
+        return HarmonicConsonance(
+            cosineSimilarity = if (hasEvidence) dot.toFloat().coerceIn(0f, 1f) else 0f,
+            roughness = if (hasEvidence) roughness else 0f,
+        )
+    }
+
+    private fun normalizedCopy(chroma: FloatArray): FloatArray {
+        val out = FloatArray(CHROMA_BINS)
+        for (i in 0 until kotlin.math.min(CHROMA_BINS, chroma.size)) {
+            val v = chroma[i]
+            out[i] = if (v.isFinite() && v > 0f) v else 0f
+        }
+        normalizeChromaInPlace(out)
+        return out
+    }
+
+    /** Beat windows in sample indices; the final beat lasts one median beat interval. */
+    private fun beatWindows(beatsMs: List<Long>, sampleCount: Int, sampleRate: Int): List<Pair<Int, Int>> {
+        val windows = ArrayList<Pair<Int, Int>>(beatsMs.size)
+        val defaultSpan = if (beatsMs.size >= 2) {
+            val median = beatsMs.zipWithNext { a, b -> (b - a) }.sorted()[beatsMs.size / 2 - 1]
+            kotlin.math.max(250L, median)
+        } else {
+            500L
+        }
+        for ((index, beatMs) in beatsMs.withIndex()) {
+            val nextMs = beatsMs.getOrNull(index + 1) ?: (beatMs + defaultSpan)
+            val from = ((beatMs.coerceAtLeast(0L) * sampleRate) / 1000L).toInt().coerceIn(0, sampleCount)
+            val until = ((nextMs.coerceAtLeast(beatMs) * sampleRate) / 1000L).toInt().coerceIn(from, sampleCount)
+            windows += from to until
+        }
+        return windows
+    }
+
+    /**
+     * Frame indices whose centre lies in sample range `[from, until)`, or null
+     * when the range is shorter than one frame.
+     */
+    private fun framesInWindow(frames: FloatArray, from: Int, until: Int, hop: Int, frameSize: Int): IntRange? {
+        if (frames.isEmpty() || until <= from || hop <= 0) return null
+        val centreOffset = frameSize / 2
+        val firstCentre = from - centreOffset
+        val lastCentre = until - centreOffset - 1
+        if (lastCentre < 0) return null
+        val first = if (firstCentre <= 0) 0 else (firstCentre + hop - 1) / hop
+        val last = lastCentre / hop
+        if (last < first) return null
+        val firstClamped = first.coerceIn(0, frames.lastIndex)
+        val lastClamped = last.coerceIn(firstClamped, frames.lastIndex)
+        return firstClamped..lastClamped
+    }
+
+    /** Energy-mean of frame levels in [range] back as dBFS. */
+    private fun aggregateFrameEnergyDb(frames: FloatArray, range: IntRange): Float {
+        if (range.isEmpty()) return silenceFloorDb.toFloat()
+        var energy = 0.0
+        var count = 0
+        for (frame in range) {
+            if (frame !in frames.indices) continue
+            energy += 10.0.pow(frames[frame] / 10.0)
+            count++
+        }
+        return if (count == 0) silenceFloorDb.toFloat() else (10.0 * kotlin.math.log10(energy / count)).toFloat()
+    }
+
+    private fun lowBandRmsDbTimeDomain(
+        pcm: FloatArray,
+        from: Int,
+        until: Int,
+        sampleRate: Int,
+        hiHz: Double,
+    ): Float {
+        if (until <= from) return silenceFloorDb.toFloat()
+        val alpha = Dsp.lowPassCoefficient(hiHz, sampleRate.toDouble())
+        var y = 0.0
+        var acc = 0.0
+        for (i in from until until) {
+            y += alpha * (pcm[i] - y)
+            acc += y * y
+        }
+        return Dsp.dbFromRms(sqrt(acc / (until - from))).toFloat()
+    }
+
+    /**
+     * Semitone-interval dissonance, Plomp-Levelt shaped: peak at the minor 2nd
+     * (the critical-band clash), low at unison/octave and the perfect fourth
+     * and fifth, moderate through the tritone and sevenths.
+     */
+    private val INTERVAL_DISSONANCE = doubleArrayOf(
+        0.00, // unison / octave
+        1.00, // minor 2nd
+        0.45, // major 2nd
+        0.30, // minor 3rd
+        0.25, // major 3rd
+        0.15, // perfect 4th
+        0.50, // tritone
+        0.15, // perfect 5th
+        0.25, // minor 6th
+        0.30, // major 6th
+        0.45, // minor 7th
+        0.55, // major 7th (a minor 2nd inverted, damped)
+    )
+}

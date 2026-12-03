@@ -22,15 +22,46 @@ class DjmixStoreContractTest {
     @Test
     fun schemaConstantsDeclareFourTablesAndPrimaryKeys() {
         assertEquals("djmix.db", DjmixDatabase.DB_NAME)
-        assertEquals(1, DjmixDatabase.SCHEMA_VERSION)
+        // vc108 Wave 1-C: schema 2 adds the perception marker column additively.
+        assertEquals(2, DjmixDatabase.SCHEMA_VERSION)
         assertTrue(DjmixDatabase.CREATE_TRACK_ANALYSIS.contains("CREATE TABLE IF NOT EXISTS track_analysis"))
         assertTrue(DjmixDatabase.CREATE_TRACK_ANALYSIS.contains("PRIMARY KEY (track_id, content_hash)"))
         assertTrue(DjmixDatabase.CREATE_TRACK_ANALYSIS.contains("payload BLOB NOT NULL"))
+        assertTrue(DjmixDatabase.CREATE_TRACK_ANALYSIS.contains("perception_version INTEGER NOT NULL DEFAULT 0"))
         assertTrue(DjmixDatabase.CREATE_STEM_INDEX.contains("PRIMARY KEY (track_id, window_start_ms, window_end_ms, model_id)"))
         assertTrue(DjmixDatabase.CREATE_TRANSITION_HISTORY.contains("id INTEGER PRIMARY KEY AUTOINCREMENT"))
         assertTrue(DjmixDatabase.CREATE_TRANSITION_HISTORY.contains("rating INTEGER NOT NULL DEFAULT 0"))
         assertTrue(DjmixDatabase.CREATE_PREFERENCE.contains("pref_key TEXT PRIMARY KEY"))
         assertTrue(DjmixDatabase.INDEX_STEM_LAST_USED.contains("idx_stem_last_used"))
+    }
+
+    /**
+     * vc108 Wave 1-C: the schema upgrade is strictly non-destructive — additive
+     * ALTER TABLE statements only, never a DROP TABLE or wipe — so every vc107
+     * cached row survives the 1 -> 2 upgrade and keeps reading through the JSON
+     * payload's defaults.
+     */
+    @Test
+    fun migrationPlanIsAdditiveAndNonDestructive() {
+        val plan = DjmixDatabase.migrationPlan(1, DjmixDatabase.SCHEMA_VERSION)
+        assertTrue(plan.isNotEmpty(), "schema 1 -> 2 must have a migration step")
+        for (statement in plan) {
+            val upper = statement.uppercase()
+            assertTrue(upper.startsWith("ALTER TABLE"), "unexpected statement: $statement")
+            assertTrue(upper.contains("ADD COLUMN"), "unexpected statement: $statement")
+            assertTrue(!upper.contains("DROP"), "destructive statement: $statement")
+            assertTrue(!upper.contains("DELETE"), "destructive statement: $statement")
+        }
+        // The vc107 -> vc108 step adds the perception marker with a safe default.
+        assertTrue(
+            plan.any { it.contains("track_analysis ADD COLUMN ${DjmixDatabase.COL_PERCEPTION_VERSION} INTEGER NOT NULL DEFAULT 0") },
+            plan.joinToString("\n"),
+        )
+        // An up-to-date database plans nothing; a replay is a no-op.
+        assertTrue(DjmixDatabase.migrationPlan(2, 2).isEmpty())
+        assertTrue(DjmixDatabase.migrationPlan(DjmixDatabase.SCHEMA_VERSION, DjmixDatabase.SCHEMA_VERSION).isEmpty())
+        // Downgrades never plan destructive work either.
+        assertTrue(DjmixDatabase.migrationPlan(3, 2).isEmpty())
     }
 
     @Test
