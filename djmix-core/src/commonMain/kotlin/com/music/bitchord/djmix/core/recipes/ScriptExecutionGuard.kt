@@ -477,6 +477,7 @@ object ScriptExecutionGuard {
         val release = plan.overlapDurationMs / 1000.0
         if (plan.recipeParams["incomingHoldSec"]?.let { !nonnegative(it) || it > release } == true ||
             plan.recipeParams["vocalEntrySec"]?.let { !nonnegative(it) || it > release } == true ||
+            plan.recipeParams["outVocalReleaseSec"]?.let { !nonnegative(it) || it > release } == true ||
             plan.recipeParams["fadeSec"]?.let { !it.isFinite() || it < minOf(0.5, release) || it > release } == true
         ) return invalid("recipe_plan_parameter_would_be_coerced")
         if (!recipe.energyDelta.isFinite() || recipe.requirements.genreAffinity.values.any { !it.isFinite() } ||

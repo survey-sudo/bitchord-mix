@@ -118,6 +118,21 @@ class LoopMixRenderer internal constructor(
         fun setPhaser(index: Int, rateBeats: Double, depth: Float, feedback: Float) = Unit
         fun setLoudnessDropWindow(exemptStartSec: Double, exemptEndSec: Double, dropBumpLu: Float) = Unit
         fun setCaptureEnabled(enabled: Boolean) = Unit
+        fun setVc105Rack(
+            profile: String,
+            beatSec: Double,
+            swapSec: Double,
+            endSec: Double,
+            rootHz: Double,
+            outPitchSemi: Double,
+            inPitchSemi: Double,
+            hallWet: Double,
+            echoWet: Double,
+            washWet: Double,
+            unmaskSub: Double,
+            unmaskVoc: Double,
+            isolator4Band: Boolean,
+        ) = Unit
         fun render(frame: Long, interleaved: FloatArray, offset: Int, frames: Int) {
             error("This readout does not substitute rendering")
         }
@@ -492,6 +507,44 @@ class LoopMixRenderer internal constructor(
         else nativeSetTruePeakCeilingDb(handle, ceilingDbtp)
     }
 
+    /** Configures the vc105 DJ FX rack (profile, timing, pitch morph, wet levels, unmasking, 4-band isolator, optional graceful phrase release). */
+    @PrepThread
+    fun setVc105Rack(
+        profile: String,
+        beatSec: Double,
+        swapSec: Double,
+        endSec: Double,
+        rootHz: Double,
+        outPitchSemi: Double,
+        inPitchSemi: Double,
+        hallWet: Double,
+        echoWet: Double,
+        washWet: Double,
+        unmaskSub: Double,
+        unmaskVoc: Double,
+        isolator4Band: Boolean,
+        graceVocalStartSec: Double = -1.0,
+        graceVocalDurationSec: Double = 0.4,
+        graceBackingStartSec: Double = 0.0,
+        graceBackingEndSec: Double = 1.0,
+        graceIncomingVocalStartSec: Double = 0.0,
+        graceIncomingVocalDurationSec: Double = 0.7,
+    ) = withHandle { handle ->
+        if (readout != null) {
+            readout.setVc105Rack(
+                profile, beatSec, swapSec, endSec, rootHz, outPitchSemi, inPitchSemi,
+                hallWet, echoWet, washWet, unmaskSub, unmaskVoc, isolator4Band,
+            )
+        } else {
+            nativeSetVc105Rack(
+                handle, profile, beatSec, swapSec, endSec, rootHz, outPitchSemi, inPitchSemi,
+                hallWet, echoWet, washWet, unmaskSub, unmaskVoc, isolator4Band,
+                graceVocalStartSec, graceVocalDurationSec, graceBackingStartSec,
+                graceBackingEndSec, graceIncomingVocalStartSec, graceIncomingVocalDurationSec,
+            )
+        }
+    }
+
     /**
      * Arms or disarms capture before [prepare]. Calls after preparation are ignored:
      * capture configuration must not race audio-thread writes to the native ring buffer.
@@ -790,6 +843,15 @@ class LoopMixRenderer internal constructor(
         @JvmStatic private external fun nativeReadFrozenCapture(
             handle: Long, outInterleaved: FloatArray, maxFrames: Int,
         ): Int
+        @JvmStatic private external fun nativeSetVc105Rack(
+            handle: Long, profile: String, beatSec: Double, swapSec: Double, endSec: Double,
+            rootHz: Double, outPitchSemi: Double, inPitchSemi: Double,
+            hallWet: Double, echoWet: Double, washWet: Double,
+            unmaskSub: Double, unmaskVoc: Double, isolator4Band: Boolean,
+            graceVocalStartSec: Double, graceVocalDurationSec: Double,
+            graceBackingStartSec: Double, graceBackingEndSec: Double,
+            graceIncomingVocalStartSec: Double, graceIncomingVocalDurationSec: Double,
+        )
     }
 }
 

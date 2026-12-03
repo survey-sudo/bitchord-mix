@@ -864,6 +864,79 @@ object PairPlanner {
                 exactTrackPosSec = releaseMs / 1000.0,
             ),
         )
+        val releaseSec = cand.overlapDurationMs / 1000.0
+        val swapSec = swapOffsetMs / 1000.0
+        val outPhraseEndMs = TrackSignalOps.straddledVocalPhraseEndMs(
+            track = outTrack,
+            lyrics = request.lyricsOut,
+            pointMs = cand.swapMs,
+            maxExtendMs = 4_000L,
+        ) ?: TrackSignalOps.straddledVocalPhraseEndMs(
+            track = outTrack,
+            lyrics = request.lyricsOut,
+            pointMs = cand.exitMs + (cand.overlapDurationMs * 0.60).toLong(),
+            maxExtendMs = 4_000L,
+        )
+        val outVocalReleaseSec = outPhraseEndMs?.let { endMs ->
+            ((endMs - cand.exitMs) / 1000.0).coerceIn(swapSec, releaseSec)
+        }
+        val inLeadMs = TrackSignalOps.firstLeadVocalMsWithLyrics(inTrack, request.lyricsIn)
+        val stretchFactor = if (recipe.requiresBeatMatch && outTrack.bpm > 1.0 && targetBpm > 1.0) {
+            (targetBpm / outTrack.bpm).coerceIn(0.75, 1.35)
+        } else {
+            1.0
+        }
+        val baseVocalEntrySec = if (inLeadMs != null && inLeadMs >= cand.entryMs) {
+            (((inLeadMs - cand.entryMs) / 1000.0) / stretchFactor).coerceIn(0.0, releaseSec)
+        } else {
+            swapSec
+        }
+        val heldVocalEntrySec = if (outVocalReleaseSec != null && outVocalReleaseSec > baseVocalEntrySec &&
+            outVocalReleaseSec < releaseSec - 0.12
+        ) {
+            minOf(releaseSec, maxOf(baseVocalEntrySec, outVocalReleaseSec + 0.08))
+        } else {
+            baseVocalEntrySec
+        }
+
+        val outBarMs = cand.barDurationMs
+        val inBarMs = TrackSignalOps.barDurationMs(inTrack)
+        val stemFit = if (recipe.requiresBeatMatch && request.djLevel != DjLevel.SUBTLE) {
+            TrackSignalOps.localOverlapStemFit(
+                outTrack = outTrack,
+                inTrack = inTrack,
+                exitMs = cand.exitMs,
+                entryMs = cand.entryMs,
+                overlapBars = cand.overlapBars,
+                outBarMs = outBarMs,
+                inBarMs = inBarMs,
+                allowPitchMorph = true,
+            )
+        } else {
+            null
+        }
+        val usePitchMorph = stemFit != null &&
+            (stemFit.outgoingSemitones != 0 || stemFit.incomingSemitones != 0) &&
+            stemFit.unshiftedScore < 0.45 &&
+            stemFit.score >= stemFit.unshiftedScore + 0.25 &&
+            stemFit.score >= 0.65
+        val outPitchSemi = if (usePitchMorph) stemFit.outgoingSemitones else 0
+        val inPitchSemi = if (usePitchMorph) stemFit.incomingSemitones else 0
+
+        val recipeParams = buildMap<String, Double> {
+            put("overlapBars", cand.overlapBars.toDouble())
+            put("tempoDeltaPct", round3(tempoDeltaPct))
+            if (outVocalReleaseSec != null) {
+                put("outVocalReleaseSec", round3(outVocalReleaseSec))
+                if (heldVocalEntrySec > baseVocalEntrySec + 1e-3) {
+                    put("vocalEntrySec", round3(heldVocalEntrySec))
+                }
+            }
+            if (outPitchSemi != 0) {
+                put("outgoingSemitones", outPitchSemi.toDouble())
+            }
+        }
+
         val stems = if (request.preferNoStemVariant) emptySet() else recipe.requiredStems
         return TransitionPlanV1(
             planId = "plan-${request.generation}-${recipe.id}-${cand.exitMs}",
@@ -883,10 +956,7 @@ object PairPlanner {
             recipeId = recipe.id,
             recipeName = recipe.displayName,
             recipeDescription = recipe.description,
-            recipeParams = mapOf(
-                "overlapBars" to cand.overlapBars.toDouble(),
-                "tempoDeltaPct" to round3(tempoDeltaPct),
-            ),
+            recipeParams = recipeParams,
             requiredStems = stems,
             hasNoStemVariant = recipe.hasNoStemVariant,
             placementReasons = winner.placementReasons,
@@ -895,6 +965,9 @@ object PairPlanner {
             isLastResort = isLastResort,
             nextEligiblePhraseMs = nextEligiblePhraseMs,
             lastPhraseDownbeatMs = lastPhraseDownbeatMs,
+            incomingKeyCamelot = inTrack.keyCamelot,
+            outgoingPitchSemitones = outPitchSemi,
+            incomingPitchSemitones = inPitchSemi,
         )
     }
 

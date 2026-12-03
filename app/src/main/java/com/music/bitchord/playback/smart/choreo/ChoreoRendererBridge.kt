@@ -245,6 +245,30 @@ internal object ChoreoRendererBridge {
             renderer.setIsolate(LoopMixRenderer.OUT, true)
             renderer.setIsolate(LoopMixRenderer.IN, true)
         }
+        script.vc105Rack?.let { rack ->
+            val grace = rack.gracefulRelease
+            renderer.setVc105Rack(
+                profile = rack.profile,
+                beatSec = rack.beatSec,
+                swapSec = rack.swapSec,
+                endSec = rack.endSec,
+                rootHz = rack.rootHz,
+                outPitchSemi = rack.outPitchSemi,
+                inPitchSemi = rack.inPitchSemi,
+                hallWet = rack.hallWet,
+                echoWet = rack.echoWet,
+                washWet = rack.washWet,
+                unmaskSub = rack.unmaskSub,
+                unmaskVoc = rack.unmaskVoc,
+                isolator4Band = rack.isolator4Band,
+                graceVocalStartSec = grace?.vocalStartSec ?: -1.0,
+                graceVocalDurationSec = grace?.vocalDurationSec ?: 0.4,
+                graceBackingStartSec = grace?.backingStartSec ?: 0.0,
+                graceBackingEndSec = grace?.backingEndSec ?: 1.0,
+                graceIncomingVocalStartSec = grace?.incomingVocalStartSec ?: 0.0,
+                graceIncomingVocalDurationSec = grace?.incomingVocalDurationSec ?: 0.7,
+            )
+        }
         if (script.loudness.enabled || script.dropWindowMs != null || script.loudness.dropBumpLu != 0f) {
             require(ChoreoCaps.has(caps, ChoreoCaps.LOUDNESS)) { "canonical loudness capability unavailable" }
         }

@@ -111,7 +111,9 @@ int runRenderMode(const std::string& scriptPath, const std::string& outWavPath, 
   }
   const int sr=int(rate);
   CanonicalDeckSetup out,in;
-  if (!validateCanonicalGeometry(root,sr,out,in,err) || !validateCanonicalContent(root,sr,out,in,err)) {
+  bitchord::loopmix::vc105::RackConfig rackConfig;
+  if (!validateCanonicalGeometry(root,sr,out,in,err) || !parseVc105Rack(root,rackConfig,err) ||
+      !validateCanonicalContent(root,sr,out,in,err,rackConfig)) {
     std::fprintf(stderr,"error: invalid canonical script: %s\n",err.c_str()); return 2;
   }
   double duration=std::max(out.stopAtMixSec,in.stopAtMixSec);
@@ -129,6 +131,7 @@ int runRenderMode(const std::string& scriptPath, const std::string& outWavPath, 
   const int64_t totalFrames=int64_t(std::llround(duration*sr));
   Renderer r(sr);
   r.setHighQuality(geometry->boolField("highQuality"));
+  r.setVc105Rack(rackConfig);
   for (int index=0;index<2;++index) {
     const auto& setup=index==0?out:in;
     auto& d=r.deck(index);
@@ -171,19 +174,76 @@ int runRenderMode(const std::string& scriptPath, const std::string& outWavPath, 
         r.deck(index).releasedPositionOf(setup.fadeOutTrackSec,sr),std::memory_order_relaxed);
   }
   std::vector<float> samples(size_t(totalFrames)*2,0.f),scratch(2048,0.f);
-  for (int64_t frame=r.firstFrame();frame<totalFrames;) {
-    const int chunk=int(std::min<int64_t>(1024,totalFrames-frame));
+  const bool rackActive = rackConfig.profile != bitchord::loopmix::vc105::Profile::off;
+  const auto delay = rackActive ? r.limiterLatencyFrames() : 0;
+  const auto evidenceStart = int64_t(std::llround(.050 * sr));
+  const auto evidenceFrames = int64_t(std::llround((rackConfig.endSec - .100) * sr));
+  std::array<std::vector<float>, 2> evidence;
+  if (rackConfig.deckEvidence) for (auto& deck : evidence) deck.resize(size_t(evidenceFrames) * 2);
+  constexpr std::array<const char*, 10> phraseNames{
+      "a_guide", "b_guide", "a_voice", "b_voice", "a_backing", "b_backing", "echo", "hall", "a_control", "b_control"};
+  std::array<std::vector<bitchord::loopmix::vc105::Stereo>, phraseNames.size()> phrase;
+  const bool graceful = rackConfig.grace.enabled();
+  if (rackConfig.phraseEvidence) for (size_t index = 0; index < (graceful ? phrase.size() : 3); ++index)
+    phrase[index].resize(size_t(totalFrames));
+  for (int64_t frame=r.firstFrame();frame<totalFrames+delay;) {
+    const int chunk=int(std::min<int64_t>(1024,totalFrames+delay-frame));
     r.render(frame,scratch.data(),chunk);
     for (int i=0;i<chunk;++i) {
       const float l=scratch[size_t(i)*2],rr=scratch[size_t(i)*2+1];
       if (!std::isfinite(l)||!std::isfinite(rr)) { std::fprintf(stderr,"error: canonical renderer produced non-finite audio\n"); return 2; }
-      const int64_t dest=frame+i;
+      const int64_t dest=frame+i-delay;
       if (dest>=0) { samples[size_t(dest)*2]=l; samples[size_t(dest)*2+1]=rr; }
+      if (rackConfig.phraseEvidence && frame + i >= 0 && frame + i < totalFrames) {
+        const auto now = size_t(frame + i);
+        const auto& deckA = r.vc105DeckEvidence(0)[i];
+        const auto& deckB = r.vc105DeckEvidence(1)[i];
+        phrase[0][now] = deckA.voiceGuide;
+        phrase[1][now] = deckB.voiceGuide;
+        phrase[2][now] = deckA.vocal;
+        if (graceful) {
+          const auto& trace = r.vc105PhraseEvidence()[i];
+          phrase[2][now] = trace.aVoice;
+          phrase[3][now] = trace.bVoice;
+          phrase[4][now] = trace.aBacking;
+          phrase[5][now] = trace.bBacking;
+          phrase[6][now] = trace.echo;
+          phrase[7][now] = trace.hall;
+          phrase[8][now] = trace.aControl;
+          const float voice = rackConfig.grace.inVoice(double(now) / sr);
+          phrase[9][now] = {voice, voice};
+        }
+      }
+      const auto phaseFrame = frame + i - evidenceStart;
+      if (rackConfig.deckEvidence && phaseFrame >= 0 && phaseFrame < evidenceFrames) {
+        for (int index = 0; index < 2; ++index) {
+          const auto phase = r.vc105DeckEvidence(index)[i].phase;
+          evidence[index][size_t(phaseFrame) * 2] = phase.left;
+          evidence[index][size_t(phaseFrame) * 2 + 1] = phase.right;
+        }
+      }
     }
     frame+=chunk;
   }
   if (!writeWavStereo16(outWavPath,samples,size_t(totalFrames),sr,err)) {
     std::fprintf(stderr,"error: %s\n",err.c_str()); return 1;
+  }
+  if (rackConfig.deckEvidence) for (int index = 0; index < 2; ++index) {
+    const auto path = outWavPath + (index == 0 ? ".deck_a.wav" : ".deck_b.wav");
+    if (!writeWavStereo16(path,evidence[index],size_t(evidenceFrames),sr,err)) {
+      std::fprintf(stderr,"error: %s\n",err.c_str()); return 1;
+    }
+  }
+  if (rackConfig.phraseEvidence) {
+    static_assert(sizeof(bitchord::loopmix::vc105::Stereo) == 2 * sizeof(float));
+    for (size_t index = 0; index < (graceful ? phrase.size() : 3); ++index) {
+      const auto path = outWavPath + "." + phraseNames[index] + ".f32";
+      std::ofstream file(path, std::ios::binary);
+      if (!file.write(reinterpret_cast<const char*>(phrase[index].data()),
+                      std::streamsize(phrase[index].size() * sizeof(phrase[index][0])))) {
+        std::fprintf(stderr,"error: could not write phrase tap %s\n",path.c_str()); return 1;
+      }
+    }
   }
   std::printf("rendered %s frames=%lld sr=%d violations=%d\n",outWavPath.c_str(),
       static_cast<long long>(totalFrames),sr,r.exitGateViolations());

@@ -950,7 +950,7 @@ internal object PlacementEvaluator {
         }
 
         // Vocal-overlap seconds (target 0) and bass overlap.
-        val inLeadVocalMs = TrackSignalOps.firstLeadVocalMs(inTrack)
+        val inLeadVocalMs = TrackSignalOps.firstLeadVocalMsWithLyrics(inTrack, request.lyricsIn)
         val c4ActiveStems = !request.preferNoStemVariant && recipe.id == "C4" &&
             recipe.requiredStems.any { it.deck == com.music.bitchord.djmix.core.contracts.DeckTarget.OUT && it.stem == StemKind.VOCALS } &&
             recipe.requiredStems.any { it.deck == com.music.bitchord.djmix.core.contracts.DeckTarget.OUT && it.stem == StemKind.DRUMS } &&
@@ -1149,8 +1149,30 @@ internal object PlacementEvaluator {
             TransitionGeometry.STRAIGHT -> 0.0
         }
 
+        val releaseLyricCut = request.lyricsOut.isNotEmpty() &&
+            TrackSignalOps.isMidVocalPhraseCut(outTrack, request.lyricsOut, releaseEndMs)
+        val swapStraddledEndMs = TrackSignalOps.straddledVocalPhraseEndMs(
+            outTrack, request.lyricsOut, candidate.swapMs, maxExtendMs = 4_000L,
+        )
+        val lyricPhraseAdjustment = when {
+            releaseLyricCut -> {
+                reasons += "mid-lyric cut at release"
+                -0.42
+            }
+            swapStraddledEndMs != null && swapStraddledEndMs > releaseEndMs - 200L -> {
+                reasons += "vocal phrase outlasts release"
+                -0.28
+            }
+            request.lyricsOut.isNotEmpty() &&
+                request.lyricsOut.any { releaseEndMs >= it.endMs && releaseEndMs <= it.endMs + 2L * barMs } -> {
+                reasons += "lyric phrase complete"
+                0.22
+            }
+            else -> 0.0
+        }
+
         val total = exitScore + entryScore + tempoScore + harmScore + keyClashAdjustment +
-            energyScore + geometryBonus - vocalPenalty - bassPenalty
+            energyScore + geometryBonus + lyricPhraseAdjustment - vocalPenalty - bassPenalty
         return PlacementVerdict.Accepted(
             placementScore = total,
             vocalOverlapSec = rawVocalOverlapSec,

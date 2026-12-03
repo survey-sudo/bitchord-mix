@@ -7,6 +7,7 @@ import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.contracts.TimeRangeMs
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
+import com.music.bitchord.djmix.core.planner.LyricSpanMs
 import com.music.bitchord.djmix.core.planner.PairPlanner
 import com.music.bitchord.djmix.core.planner.PlannerRequest
 import com.music.bitchord.djmix.core.contracts.RecipeV2
@@ -131,6 +132,8 @@ class DefaultTransitionPlanSelector(
             tasteWeights = input.tasteWeights,
             outDecodeRangeMs = input.outDecodeRangeMs,
             inDecodeRangeMs = input.inDecodeRangeMs,
+            lyricsOut = input.lyricsOut.toCoreLyricSpans(),
+            lyricsIn = input.lyricsIn.toCoreLyricSpans(),
         )
 
         var excluded = excludedRecipeIds
@@ -296,5 +299,16 @@ private fun TrackAnalysisV3.snapshotForPlanner(): TrackAnalysisV3 = copy(
         breakdowns = structure.breakdowns.toList(),
         chorusFamilies = structure.chorusFamilies.map { it.copy(occurrenceStartMs = it.occurrenceStartMs.toList()) },
         barChroma12 = structure.barChroma12.map { it.toList() },
+        stemBarChroma = structure.stemBarChroma.map {
+            it.copy(vocal = it.vocal.toList(), bass = it.bass.toList(), other = it.other.toList())
+        },
     ),
 )
+
+private fun List<LyricCue>.toCoreLyricSpans(): List<LyricSpanMs> =
+    filter { it.startSec.isFinite() && it.endSec.isFinite() && it.startSec >= 0.0 && it.endSec >= it.startSec }
+        .map { cue ->
+            val start = (cue.startSec * 1000.0).roundToLong().coerceAtLeast(0L)
+            val end = (cue.endSec * 1000.0).roundToLong().coerceAtLeast(start)
+            LyricSpanMs(startMs = start, endMs = end)
+        }

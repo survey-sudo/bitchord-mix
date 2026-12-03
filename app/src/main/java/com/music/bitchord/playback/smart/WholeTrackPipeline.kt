@@ -9,6 +9,14 @@ import androidx.media3.common.util.UnstableApi
 import com.music.bitchord.playback.AudioCache
 import com.music.bitchord.playback.djmix.DjmixHeavyJobLock
 import com.music.bitchord.playback.smart.AudioMath.toGrid
+import com.music.bitchord.playback.smart.structure.AutomixV2Structure
+import com.music.bitchord.playback.smart.structure.FalseEndingRange
+import com.music.bitchord.playback.smart.structure.IntroSalience
+import com.music.bitchord.playback.smart.structure.IntroSalienceKind
+import com.music.bitchord.playback.smart.structure.OrtStructureModel
+import com.music.bitchord.playback.smart.structure.StructureTuning
+import com.music.bitchord.playback.smart.structure.StructureV2
+import com.music.bitchord.playback.smart.structure.V2Section
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.SynchronousQueue
@@ -19,6 +27,7 @@ import kotlin.math.ceil
 import kotlin.math.exp
 import kotlin.math.log10
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
@@ -204,6 +213,7 @@ internal class WholeTrackPipeline(
     private val separateBoundaryStems: (String, FloatArray, FloatArray, Int, Double, () -> Boolean) -> StemSet?,
     private val elapsedNow: () -> Long,
     private val copyToRead: (String, Uri, Double) -> AudioCopy?,
+    private val structureModel: () -> OrtStructureModel? = { null },
 ) {
     /** Optional enrichment runs only after the baseline FULL analysis has been published. */
     fun refineBoundaryVocals(trackId: String, uri: Uri, analysis: TrackAnalysis, shouldAbort: () -> Boolean): TrackAnalysis = runCatching {
@@ -326,19 +336,24 @@ internal class WholeTrackPipeline(
         )
     }
 
-    /** Builds and stores [SongMap] with Syvenu vocal evidence and Nirovi bar grid. */
+    /** Builds and stores [SongMap] with Syvenu vocal evidence, Nirovi bar grid, and neural structure when staged. */
     private fun buildPhraseMap(
         trackId: String,
         featureSamples: FloatArray,
         structRate: Double,
         bpm: Double,
         effectiveDuration: Double,
+        audibleEndSec: Double,
         downbeatsHint: DoubleArray?,
         presence50fps: FloatArray?,
         dspMask: List<Double>,
     ): Pair<SongMap?, Long> {
         if (skipPhraseStructure()) return null to 0L
         val started = elapsedNow()
+        val neuralModel = structureModel()?.takeIf { it.isModelAvailable() }
+        if (neuralModel != null && AutomixV2Structure.model == null) {
+            AutomixV2Structure.model = neuralModel
+        }
         val fullCap = (structRate * MAX_WHOLE_MODEL_SECONDS).toInt().coerceAtLeast(1)
         val fullPcm = if (featureSamples.size > fullCap) featureSamples.copyOf(fullCap) else featureSamples
         val fullPcmDuration = if (structRate > 0.0) fullPcm.size / structRate else 0.0
@@ -368,20 +383,138 @@ internal class WholeTrackPipeline(
                 v2Vocal = syvenuMask ?: dspV2Vocal,
             )
         }.onFailure { Log.i("BitChordPhrase", "structure skipped: ${it.message}") }.getOrNull()
-        val correctedMap = if (map != null && !map.partial && effectiveDuration > (fullPcm.size / structRate) + 1.0) {
+        val baseMap = if (map != null && !map.partial && effectiveDuration > (fullPcm.size / structRate) + 1.0) {
             map.copy(partial = true)
         } else map
+        val correctedMap = baseMap?.let { applyPcmFalseEndingsAndIntroSalience(it, fullPcm, structRate, audibleEndSec) }
         val structWallMs = elapsedNow() - started
         if (correctedMap != null) {
             PhraseMaps.put(trackId, correctedMap)
+            val v2 = correctedMap.structure
             Log.i(
                 "BitChordPhrase",
                 "structMs=${correctedMap.structMs} structWallMs=$structWallMs " +
                     "bars=${correctedMap.sections.lastOrNull()?.endBar ?: 0} partial=${correctedMap.partial} " +
-                    "duration=${correctedMap.durationSec} contentEnd=${correctedMap.contentEndSec}",
+                    "duration=${correctedMap.durationSec} contentEnd=${correctedMap.contentEndSec} " +
+                    "falseEndings=${v2?.falseEndingRangesMs?.size ?: 0} introSalience=${v2?.introSalience?.kind}",
             )
         }
         return correctedMap to structWallMs
+    }
+
+    private fun applyPcmFalseEndingsAndIntroSalience(
+        map: SongMap,
+        samples: FloatArray,
+        sampleRate: Double,
+        audibleEndSec: Double,
+    ): SongMap {
+        val v2 = map.structure ?: return map
+        val halfSec = measureHalfSecDbFs(samples, sampleRate) ?: return map
+        val (dbs, starts, ends) = halfSec
+        val falseEndings = StructureV2.detectFalseEndings(dbs, starts, ends, audibleEndSec)
+        val refinedIntro = refineIntroSalienceFromPcm(v2.introSalience, dbs, starts, ends)
+
+        val updatedV2Sections: List<V2Section>
+        val updatedMapSections: List<PhraseSection>
+        if (falseEndings.isNotEmpty()) {
+            val latestProtectedSec = falseEndings.maxOf { it.endMs / 1000.0 + StructureTuning.FALSE_ENDING_REBOUND_MIN_SEC }
+            updatedV2Sections = v2.sections.map { sec ->
+                if (sec.kind == SectionKind.OUTRO && v2.barTime(sec.startBar) < latestProtectedSec) {
+                    V2Section(
+                        startBar = sec.startBar,
+                        endBar = sec.endBar,
+                        kind = SectionKind.BREAKDOWN,
+                        conf = minOf(sec.conf, 0.55f),
+                        family = sec.family,
+                        repeatIndex = sec.repeatIndex,
+                        tag = StructureV2.tagOf(SectionKind.BREAKDOWN, v2.mode),
+                        startConfidence = sec.startConfidence,
+                    )
+                } else {
+                    sec
+                }
+            }
+            updatedMapSections = map.sections.map { sec ->
+                if (sec.fn == SectionFn.OUTRO && map.barTime(sec.startBar) < latestProtectedSec) {
+                    sec.copy(fn = SectionFn.BREAK, role = SectionRole.AMBIENT)
+                } else {
+                    sec
+                }
+            }
+        } else {
+            updatedV2Sections = v2.sections
+            updatedMapSections = map.sections
+        }
+
+        val updatedV2 = v2.withPostAnalysis(
+            falseEndingRangesMs = falseEndings,
+            introSalience = refinedIntro,
+            sections = updatedV2Sections,
+        )
+        return map.copy(sections = updatedMapSections, structure = updatedV2)
+    }
+
+    private fun measureHalfSecDbFs(samples: FloatArray, sampleRate: Double): Triple<DoubleArray, DoubleArray, DoubleArray>? {
+        if (sampleRate <= 0.0 || samples.isEmpty()) return null
+        val hop = (sampleRate * 0.5).roundToInt().coerceAtLeast(1)
+        val count = samples.size / hop
+        if (count < 4) return null
+        val dbs = DoubleArray(count)
+        val starts = DoubleArray(count)
+        val ends = DoubleArray(count)
+        for (i in 0 until count) {
+            val from = i * hop
+            val until = min(samples.size, from + hop)
+            var acc = 0.0
+            for (k in from until until) {
+                val v = samples[k].toDouble()
+                acc += v * v
+            }
+            val rms = sqrt(acc / (until - from).coerceAtLeast(1))
+            dbs[i] = 20.0 * log10(rms + 1e-9)
+            starts[i] = from / sampleRate
+            ends[i] = until / sampleRate
+        }
+        return Triple(dbs, starts, ends)
+    }
+
+    private fun refineIntroSalienceFromPcm(
+        base: IntroSalience?,
+        dbs: DoubleArray,
+        starts: DoubleArray,
+        ends: DoubleArray,
+    ): IntroSalience? {
+        if (base == null || dbs.isEmpty()) return base
+        val introEndSec = (base.introEndMs / 1000.0).takeIf { it > 0.5 } ?: min(8.0, ends.last())
+        var sumDb = 0.0
+        var maxDb = Double.NEGATIVE_INFINITY
+        var count = 0
+        for (i in dbs.indices) {
+            if (starts[i] >= introEndSec) break
+            sumDb += dbs[i]
+            if (dbs[i] > maxDb) maxDb = dbs[i]
+            count++
+        }
+        if (count == 0) return base
+        val meanDb = (sumDb / count).toFloat()
+        if (maxDb < StructureTuning.DEAD_SILENCE_DBFS || meanDb < StructureTuning.DEAD_SILENCE_DBFS) {
+            return base.copy(
+                kind = IntroSalienceKind.DEAD_SILENCE,
+                rmsDbFs = meanDb,
+                skippable = true,
+            )
+        }
+        val sorted = dbs.sorted()
+        val p90 = sorted[((sorted.size - 1) * 0.9).roundToInt().coerceIn(0, sorted.lastIndex)]
+        val downgradedMellow = base.kind == IntroSalienceKind.SALIENT_RIFF &&
+            meanDb < -26.0f &&
+            meanDb < p90 - 12.0 &&
+            base.vocalShare < 0.25f
+        return if (downgradedMellow) {
+            base.copy(kind = IntroSalienceKind.MELLOW_SKIPPABLE, rmsDbFs = meanDb, skippable = true)
+        } else {
+            base.copy(rmsDbFs = meanDb)
+        }
     }
 
     /** Severe heat or battery saver: keep the scalar map and skip the PCM structure pass. */
@@ -572,16 +705,42 @@ internal class WholeTrackPipeline(
         val leading = fullGrid ?: tailSide?.toGrid() ?: headSide?.toGrid()
         val downbeats = allBeats.downbeats.ifEmpty { features.downbeats }.sorted()
 
+        val audibleEndSec = features.contentEndTime.takeIf { it > 0.0 && it <= effectiveDuration } ?: effectiveDuration
         val (structureMap, structWallMs) = buildPhraseMap(
             trackId = trackId,
             featureSamples = featureSamples,
             structRate = audio.structRate,
             bpm = leading?.bpm ?: features.bpm,
             effectiveDuration = effectiveDuration,
+            audibleEndSec = audibleEndSec,
             downbeatsHint = downbeats.toDoubleArray().takeIf { it.isNotEmpty() },
             presence50fps = presence50fps,
             dspMask = features.vocalActivityMask,
         )
+
+        val falseEndings = structureMap?.structure?.falseEndingRangesMs.orEmpty()
+        val latestReboundEndSec = falseEndings.maxOfOrNull {
+            it.endMs / 1000.0 + StructureTuning.FALSE_ENDING_REBOUND_MIN_SEC
+        }
+        val filteredMixOutCandidates = if (latestReboundEndSec != null) {
+            val safe = features.mixOutCandidates.filter { cand ->
+                cand.time >= latestReboundEndSec &&
+                    falseEndings.none { cand.time * 1000.0 in it.startMs.toDouble()..it.endMs.toDouble() }
+            }
+            safe.ifEmpty { features.mixOutCandidates }
+        } else {
+            features.mixOutCandidates
+        }
+        val safeOutroStartTime = if (latestReboundEndSec != null && features.outroStartTime < latestReboundEndSec && audibleEndSec > latestReboundEndSec) {
+            latestReboundEndSec
+        } else {
+            features.outroStartTime
+        }
+        val safeMixOutTime = if (latestReboundEndSec != null && features.mixOutTime < latestReboundEndSec) {
+            filteredMixOutCandidates.lastOrNull()?.time ?: max(features.mixOutTime, latestReboundEndSec)
+        } else {
+            features.mixOutTime
+        }
 
         val vocalMode = when {
             presence50fps != null -> "syvenu-whole"
@@ -593,7 +752,7 @@ internal class WholeTrackPipeline(
             "Analysed $trackId: bpm=${leading?.bpm ?: features.bpm} " +
                 "conf=${leading?.beatConfidence ?: features.beatConfidence} " +
                 "key=${features.key} contentEnd=${features.contentEndTime} " +
-                "mixOutCandidates=${features.mixOutCandidates.size} " +
+                "mixOutCandidates=${filteredMixOutCandidates.size} " +
                 "grid=${if (leading != null) tracker.lastModelTag else "dsp"} " +
                 "beats=${headSide?.beats?.size ?: 0}+${tailSide?.beats?.size ?: 0} " +
                 "downbeats=${headSide?.downbeats?.size ?: 0}+${tailSide?.downbeats?.size ?: 0} " +
@@ -622,11 +781,11 @@ internal class WholeTrackPipeline(
             audibleStartTime = features.audibleStartTime,
             pickupTime = features.pickupTime,
             introEndTime = features.introEndTime,
-            outroStartTime = features.outroStartTime,
+            outroStartTime = safeOutroStartTime,
             mixInTime = features.mixInTime,
-            mixOutTime = features.mixOutTime,
+            mixOutTime = safeMixOutTime,
             mixInCandidates = features.mixInCandidates,
-            mixOutCandidates = features.mixOutCandidates,
+            mixOutCandidates = filteredMixOutCandidates,
             energyCurve = features.energyCurve,
             lowEnergyCurve = features.lowEnergyCurve,
             vocalActivityMask = vocalActivityMask,

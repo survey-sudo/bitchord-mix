@@ -15,8 +15,10 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -47,6 +49,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -65,11 +68,13 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -93,7 +98,10 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
 import com.music.bitchord.ui.components.longPressMenuClickable
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.Dp
@@ -335,6 +343,29 @@ private fun upcomingStartIndex(tracks: QueueTracks): Int {
     return contextHeading + 1
 }
 
+/**
+ * Result of a deterministic Smart Harmonic & Energy Flow Sort over USER-queue items.
+ * [sortedIndices] is a permutation of `0 until totalCount` describing the new order.
+ */
+data class FlowSortResult(
+    val sortedIndices: List<Int>,
+    val analyzedCount: Int,
+    val totalCount: Int,
+)
+
+/**
+ * Bridge for platform-owned Smart Harmonic & Energy Flow Sort over the USER queue.
+ * `:sharedUi` cannot import `app/` classes, so `AndroidPlayerHost` installs its handler here.
+ */
+object QueueFlowSortActions {
+    var sortUserQueue: (suspend (anchorSong: Song?, userSongs: List<Song>) -> FlowSortResult?)? = null
+}
+
+private data class FlowSortUndoSnapshot(
+    val previousSongs: List<Song>,
+    val sortedSongs: List<Song>,
+)
+
 /** The live queue, in the player itself. */
 @Composable
 internal fun InlineQueue(
@@ -371,6 +402,9 @@ internal fun InlineQueue(
     onRevealPlayer: () -> Unit = {},
     onHidePlayer: () -> Unit = {},
     modifier: Modifier = Modifier,
+    /** Optional Flow Sort override; defaults to the platform-installed bridge. */
+    onFlowSortUserQueue: (suspend (anchorSong: Song?, userSongs: List<Song>) -> FlowSortResult?)? =
+        QueueFlowSortActions.sortUserQueue,
 ) {
     val listState = rememberLazyListState()
     val density = LocalDensity.current
@@ -389,15 +423,115 @@ internal fun InlineQueue(
     val reduceAnimation by PlayerSettings.reduceAnimation.collectAsStateWithLifecycle()
     val swipeToPlayNext by AppUi.host.swipeToPlayNext.collectAsStateWithLifecycle()
     val tracks = remember(queue, currentIndex, showHistory) { splitQueue(queue, currentIndex, showHistory) }
+    val coroutineScope = rememberCoroutineScope()
+    var flowSorting by remember { mutableStateOf(false) }
+    var flowSortUndo by remember { mutableStateOf<FlowSortUndoSnapshot?>(null) }
     // A host that hands in no selection gets no Select button; this one just stays inactive.
     val selectionState = selection ?: remember { QueueSelectionState() }
     val canAddAll = onAddAllToPlaylist != null
     val allTracks = remember(tracks) { tracks.rows }
     val latestTracks by rememberUpdatedState(tracks)
+    val latestControlsLocked by rememberUpdatedState(controlsLocked)
     val drag = rememberQueueDrag(listState, tracks, onMove, onDragActiveChange)
     LaunchedEffect(tracks, selectionState.active) {
         selectionState.retain(allTracks)
         if (selectionState.active) drag.held?.let { drag.end(it.key) }
+        val undo = flowSortUndo
+        if (undo != null && !userSongsMatchSnapshot(tracks.user, undo.sortedSongs)) {
+            flowSortUndo = null
+        }
+    }
+    fun applyUserQueuePermutation(current: List<QueueTrack>, targetOrder: List<QueueTrack>): Boolean {
+        if (current.size < 2 || current.size != targetOrder.size) return false
+        val slots = current.map { it.timelineIndex }
+        // Only mutate contiguous USER_QUEUE timeline slots so CONTEXT/AUTOPLAY/nowPlaying stay untouched.
+        if (!slots.zipWithNext().all { (a, b) -> b == a + 1 }) return false
+        val working = current.toMutableList()
+        var movedAny = false
+        onDragActiveChange(true)
+        try {
+            for (targetIdx in targetOrder.indices) {
+                val wantedKey = targetOrder[targetIdx].key
+                val liveIdx = (targetIdx until working.size).firstOrNull { working[it].key == wantedKey }
+                    ?: return false
+                if (liveIdx != targetIdx) {
+                    onMove(slots[liveIdx], slots[targetIdx])
+                    val item = working.removeAt(liveIdx)
+                    working.add(targetIdx, item)
+                    movedAny = true
+                }
+            }
+        } finally {
+            onDragActiveChange(false)
+        }
+        return movedAny
+    }
+    fun triggerFlowSort() {
+        val sorter = onFlowSortUserQueue ?: return
+        if (flowSorting || controlsLocked || selectionState.active || drag.held != null) return
+        val snapshot = tracks.user
+        if (snapshot.size < 2) return
+        val slots = snapshot.map { it.timelineIndex }
+        if (!slots.zipWithNext().all { (a, b) -> b == a + 1 }) {
+            PlayerPlatform.host.showMessage("Cannot flow-sort non-contiguous queue")
+            return
+        }
+        val anchorSong = tracks.nowPlaying?.song
+        val snapshotKeys = snapshot.map { it.key }
+        val snapshotSongs = snapshot.map { it.song }
+        flowSorting = true
+        coroutineScope.launch {
+            try {
+                val result = runCatching { sorter(anchorSong, snapshotSongs) }.getOrNull()
+                if (result == null) {
+                    PlayerPlatform.host.showMessage("Need at least 2 analysed tracks for Flow Sort")
+                    return@launch
+                }
+                val indices = result.sortedIndices
+                val validPermutation = indices.size == snapshot.size &&
+                    indices.toSet().size == snapshot.size &&
+                    indices.all { it in snapshot.indices }
+                if (!validPermutation) return@launch
+
+                val live = latestTracks.user
+                if (latestControlsLocked || selectionState.active || drag.held != null ||
+                    live.map { it.key } != snapshotKeys
+                ) {
+                    return@launch
+                }
+                val desiredTracks = indices.map { live[it] }
+                if (desiredTracks.map { it.key } == snapshotKeys) {
+                    PlayerPlatform.host.showMessage("Queue already in harmonic flow")
+                    return@launch
+                }
+                if (applyUserQueuePermutation(live, desiredTracks)) {
+                    flowSortUndo = FlowSortUndoSnapshot(
+                        previousSongs = snapshotSongs,
+                        sortedSongs = desiredTracks.map { it.song },
+                    )
+                    PlayerPlatform.host.showMessage(
+                        "Flow-sorted ${result.analyzedCount}/${result.totalCount} tracks",
+                    )
+                }
+            } finally {
+                flowSorting = false
+            }
+        }
+    }
+    fun undoFlowSort() {
+        val undo = flowSortUndo ?: return
+        if (flowSorting || controlsLocked || selectionState.active || drag.held != null) return
+        val live = tracks.user
+        val restoredOrder = matchSongsToQueueTracks(live, undo.previousSongs)
+        if (restoredOrder == null) {
+            flowSortUndo = null
+            PlayerPlatform.host.showMessage("Queue changed since Flow Sort")
+            return
+        }
+        if (applyUserQueuePermutation(live, restoredOrder)) {
+            flowSortUndo = null
+            PlayerPlatform.host.showMessage("Restored queue order")
+        }
     }
     val swipesEnabled = !controlsLocked && !selectionState.active && gesturesEnabled && drag.held == null
     fun addAll(rows: List<QueueTrack>) {
@@ -598,10 +732,32 @@ internal fun InlineQueue(
                         hasClearAction = true,
                     ) {
                         if (!selectionState.active) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                if (flowSortUndo != null) {
+                                    QueueFlowChipButton(
+                                        label = "Undo",
+                                        enabled = !controlsLocked && !flowSorting && drag.held == null,
+                                        loading = false,
+                                        accented = true,
+                                        contentDescription = "Undo Flow Sort",
+                                        onClick = ::undoFlowSort,
+                                    )
+                                }
+                                if (onFlowSortUserQueue != null && tracks.user.size >= 2) {
+                                    QueueFlowChipButton(
+                                        label = "Flow Sort",
+                                        enabled = !controlsLocked && !flowSorting && drag.held == null,
+                                        loading = flowSorting,
+                                        accented = false,
+                                        contentDescription = "Flow Sort user queue by harmonic key and energy",
+                                        onClick = ::triggerFlowSort,
+                                    )
+                                }
                                 if (canAddAll) {
                                     QueueAddAllButton(controlsLocked) { addAll(tracks.user) }
-                                    Spacer(Modifier.width(4.dp))
                                 }
                                 QueueClearButton(MaterialTheme.typography.labelLarge, controlsLocked, onClear)
                             }
@@ -866,6 +1022,81 @@ private fun QueueClearButton(style: TextStyle, locked: Boolean, onClear: () -> U
             .clickable(enabled = !locked, onClick = onClear)
             .padding(horizontal = 8.dp, vertical = 4.dp),
     )
+}
+
+@Composable
+private fun QueueFlowChipButton(
+    label: String,
+    enabled: Boolean,
+    loading: Boolean,
+    accented: Boolean,
+    contentDescription: String,
+    onClick: () -> Unit,
+) {
+    val bg = when {
+        accented -> Color(0xFF3A9BDC).copy(alpha = if (enabled) 0.24f else 0.10f)
+        else -> Color.White.copy(alpha = if (enabled) 0.12f else 0.05f)
+    }
+    val border = when {
+        accented -> Color(0xFF3A9BDC).copy(alpha = if (enabled) 0.55f else 0.20f)
+        else -> Color.White.copy(alpha = if (enabled) 0.22f else 0.08f)
+    }
+    val textColor = when {
+        !enabled -> Color.White.copy(alpha = 0.28f)
+        accented -> Color(0xFF8CD3FF)
+        else -> Color.White.copy(alpha = 0.90f)
+    }
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        modifier = Modifier
+            .clip(RoundedCornerShape(percent = 50))
+            .background(bg)
+            .border(0.75.dp, border, RoundedCornerShape(percent = 50))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 4.dp)
+            .semantics { this.contentDescription = contentDescription },
+    ) {
+        if (loading) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(11.dp),
+                strokeWidth = 1.5.dp,
+                color = textColor,
+            )
+        }
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = textColor,
+            maxLines = 1,
+        )
+    }
+}
+
+private fun userSongsMatchSnapshot(live: List<QueueTrack>, expected: List<Song>): Boolean =
+    matchSongsToQueueTracks(live, expected) != null
+
+private fun matchSongsToQueueTracks(live: List<QueueTrack>, targetSongs: List<Song>): List<QueueTrack>? {
+    if (live.size != targetSongs.size) return null
+    val used = BooleanArray(live.size)
+    val matched = ArrayList<QueueTrack>(targetSongs.size)
+    for (song in targetSongs) {
+        var idx = -1
+        if (song.queueEntryId != null) {
+            idx = live.indices.firstOrNull { !used[it] && live[it].song.queueEntryId == song.queueEntryId && live[it].song.videoId == song.videoId } ?: -1
+        }
+        if (idx < 0) {
+            idx = live.indices.firstOrNull { !used[it] && live[it].song === song } ?: -1
+        }
+        if (idx < 0) {
+            idx = live.indices.firstOrNull { !used[it] && live[it].song.videoId == song.videoId } ?: -1
+        }
+        if (idx < 0) return null
+        used[idx] = true
+        matched += live[idx]
+    }
+    return matched
 }
 
 @Composable

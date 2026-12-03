@@ -54,6 +54,7 @@ class TrackStoreBridge(
     },
     private val isRemoteTrack: (String) -> Boolean = { false },
     private val expectedDurationSec: (String) -> Double? = { null },
+    private val structureNeuralVersion: () -> String = { AutomixV2Structure.NEURAL_VERSION },
 ) {
 
     // ---- AE3 djmix.db store wiring (Wave 3C-1) ------------------------------
@@ -102,6 +103,7 @@ class TrackStoreBridge(
         "nirovi" to AutomixModels.NIROVI.sha256,
         "syvenu" to AutomixModels.SYVENU.sha256,
         "structure_v2" to AutomixV2Structure.VERSION.toString(),
+        "structure_neural" to structureNeuralVersion(),
     )
 
     /**
@@ -121,12 +123,14 @@ class TrackStoreBridge(
                 val result = activeStore.getAnalysis(trackId, hash, emptyMap())
                 val row = (result as? AnalysisLookupResult.Fresh)?.analysis ?: return result
                 val declared = TrackAnalysisProvenance.declaredModels(row.modelVersions)
-                // Beat This! and Nirovi grids remain valid across model upgrades.
-                // Keep their original declarations; schema/grid validation still applies.
+                val currentAll = currentModelVersions()
+                // Beat This! and Nirovi grids remain valid across model upgrades, unless
+                // structure_neural changed (so old vc104 entries refresh cleanly).
                 val compatibleBeatModel = declared["beat"] == AutomixModels.BEAT.sha256 ||
                     declared["beat_this"] == AutomixModels.BEAT.sha256 ||
                     declared["nirovi"] == AutomixModels.NIROVI.sha256
-                val current = if (compatibleBeatModel) emptyMap() else currentModelVersions()
+                val structureFresh = declared["structure_neural"] == currentAll["structure_neural"]
+                val current = if (compatibleBeatModel && structureFresh) emptyMap() else currentAll
                 val stale = DjmixAnalysisStore.staleReason(row.schema, declared, current)
                 return if (stale == null) result else AnalysisLookupResult.Stale(reason = stale)
             }

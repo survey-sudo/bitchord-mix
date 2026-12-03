@@ -804,6 +804,110 @@ bool canonicalBoolean(const JsonVal& obj, const char* key, std::string& err) {
   return false;
 }
 
+bool parseVc105Rack(const JsonVal& root, bitchord::loopmix::vc105::RackConfig& config, std::string& err) {
+  using bitchord::loopmix::vc105::Profile;
+  const auto* node = root.get("vc105Rack");
+  if (!node || node->kind == JsonVal::J_NULL) return true;
+  if (node->kind != JsonVal::J_OBJ || !node->get("profile") || !node->get("swapSec") ||
+      !node->get("endSec") || !node->get("beatSec")) { err = "incomplete vc105Rack"; return false; }
+  config.profile = bitchord::loopmix::vc105::parseProfile(node->strField("profile"));
+  if (config.profile == Profile::off) { err = "unknown vc105 rack profile"; return false; }
+  auto readAliasedScalar = [&](const char* primary, const char* alias, double def, double low,
+                               double high, double& out) {
+    if (!canonicalScalar(*node, primary, def, low, high, err) ||
+        !canonicalScalar(*node, alias, def, low, high, err)) return false;
+    if (node->hasNum(primary) && node->hasNum(alias) &&
+        node->numField(primary) != node->numField(alias)) {
+      err = std::string("conflicting vc105Rack fields: ") + primary + " vs " + alias;
+      return false;
+    }
+    out = node->hasNum(primary) ? node->numField(primary) : node->numField(alias, def);
+    return true;
+  };
+  double outPitch = 0, inPitch = 0, hall = .26, echo = .46, wash = .18;
+  if (!canonicalScalar(*node,"beatSec",.5,.2,1.5,err) ||
+      !canonicalScalar(*node,"swapSec",0,.04,120,err) ||
+      !canonicalScalar(*node,"endSec",0,.1,120,err) ||
+      !canonicalScalar(*node,"rootHz",220,55,440,err) ||
+      !readAliasedScalar("outPitch","outPitchSemi",0,-2,2,outPitch) ||
+      !readAliasedScalar("inPitch","inPitchSemi",0,-2,2,inPitch) ||
+      !canonicalScalar(*node,"outPhaseDelayMs",0,0,100,err) ||
+      !canonicalScalar(*node,"inPhaseDelayMs",0,0,100,err) ||
+      !canonicalScalar(*node,"phaseHoldSec",0,0,120,err) ||
+      !canonicalScalar(*node,"phaseReleaseSec",1,.25,6,err) ||
+      !readAliasedScalar("hall","hallWet",.26,0,1,hall) ||
+      !readAliasedScalar("echo","echoWet",.46,0,1,echo) ||
+      !readAliasedScalar("wash","washWet",.18,0,.5,wash) ||
+      !canonicalScalar(*node,"unmaskSub",1,0,1,err) ||
+      !canonicalScalar(*node,"unmaskVoc",1,0,1,err) ||
+      !canonicalBoolean(*node,"isolator4Band",err) ||
+      !canonicalBoolean(*node,"quarter",err) || !canonicalBoolean(*node,"deckEvidence",err) ||
+      !canonicalBoolean(*node,"phraseEvidence",err)) return false;
+  config.beatSec = node->numField("beatSec");
+  config.swapSec = node->numField("swapSec");
+  config.endSec = node->numField("endSec");
+  const auto* geometry = root.get("renderGeometry");
+  const double handover = geometry ? geometry->numField("handoverMixSec") : 0.0;
+  if (config.swapSec > config.endSec || !geometry || config.endSec > handover + 1e-6) {
+    err = "vc105 rack must finish before retained handover"; return false;
+  }
+  config.endSec = std::min(config.endSec, handover);
+  config.rootHz = node->numField("rootHz",220);
+  config.pitch = {float(outPitch), float(inPitch)};
+  config.phaseDelayMs = {float(node->numField("outPhaseDelayMs")),float(node->numField("inPhaseDelayMs"))};
+  config.phaseHoldSec = node->numField("phaseHoldSec",-1.);
+  config.phaseReleaseSec = node->numField("phaseReleaseSec",1.);
+  if (config.phaseHoldSec >= 0. && config.phaseDelayMs[1] > 0 &&
+      config.phaseHoldSec + config.phaseReleaseSec > handover) {
+    err = "incoming phase delay must return to zero before handover"; return false;
+  }
+  config.hallLevel = float(hall);
+  config.echoLevel = float(echo);
+  config.washLevel = float(wash);
+  config.unmaskSub = float(node->numField("unmaskSub",1));
+  config.unmaskVoc = float(node->numField("unmaskVoc",1));
+  config.isolator4Band = node->boolField("isolator4Band",true);
+  config.quarter = node->boolField("quarter");
+  config.deckEvidence = node->boolField("deckEvidence");
+  config.phraseEvidence = node->boolField("phraseEvidence");
+  if (const auto* grace = node->get("gracefulRelease")) {
+    if (grace->kind != JsonVal::J_NULL) {
+      if (grace->kind != JsonVal::J_OBJ) { err = "gracefulRelease must be an object"; return false; }
+      for (const auto* key : {"vocalStartSec", "vocalDurationSec", "backingStartSec", "backingEndSec",
+                              "incomingVocalStartSec", "incomingVocalDurationSec"}) {
+        double value = 0.;
+        if (!canonicalNumber(grace->get(key),value) || value < 0. || value > 120.) {
+          err = std::string("invalid gracefulRelease.") + key; return false;
+        }
+      }
+      config.grace = {grace->numField("vocalStartSec"), grace->numField("vocalDurationSec"),
+                      grace->numField("backingStartSec"), grace->numField("backingEndSec"),
+                      grace->numField("incomingVocalStartSec"), grace->numField("incomingVocalDurationSec")};
+      const auto& release = config.grace;
+      const double bars = (release.backingEnd - release.backingStart) / (4 * config.beatSec);
+      const auto* outgoing = geometry->get("out");
+      if (release.vocalDuration < .3 || release.vocalDuration > .5 || bars < 2. - 1e-8 || bars > 4. + 1e-8 ||
+          release.incomingVocalStart < release.vocalEnd() - 1e-8 || release.incomingVocalDuration < .3 ||
+          release.incomingVocalDuration > 1.2 || release.dryEnd() > config.endSec ||
+          release.incomingVocalStart + release.incomingVocalDuration > handover ||
+          !outgoing || outgoing->numField("stopAtMixSec") < release.dryEnd() + .050) {
+        err = "invalid phrase release, backing glide, deck stop or handover timing"; return false;
+      }
+    }
+  }
+  const auto recipe = root.strField("recipeId");
+  if (recipe == "F5" || recipe == "F6" || recipe == "C6") { err = "forbidden vc105 recipe"; return false; }
+  if (const auto* fx = root.get("fxParams")) {
+    for (const auto& entry : fx->obj) {
+      const auto& effect = entry.first;
+      if (effect != "loop" && (effect != "flanger" || config.grace.enabled()) && entry.second.boolField("enabled")) {
+        err = "legacy effect cannot be combined with vc105 rack: " + effect; return false;
+      }
+    }
+  }
+  return true;
+}
+
 // Product-wide ban (Lane 2 ForbiddenFxGuard): the turntable brake / vinyl-stop
 // (tape-stop) / spinback family must never reach a render. Kept as a raw-JSON
 // admission check so it can run before geometry/audio work in the --render path.
@@ -969,7 +1073,8 @@ bool validateCanonicalFx(const JsonVal& root, int sr, const CanonicalDeckSetup& 
 }
 
 bool validateCanonicalContent(const JsonVal& root, int sr, const CanonicalDeckSetup& out,
-                              const CanonicalDeckSetup& in, std::string& err) {
+                              const CanonicalDeckSetup& in, std::string& err,
+                              const bitchord::loopmix::vc105::RackConfig& rack = {}) {
   bool stems[2][4] = {};
   const JsonVal* stemList = root.get("stems");
   if (stemList && stemList->kind != JsonVal::J_ARR) { err = "stems must be an array"; return false; }
@@ -1032,6 +1137,26 @@ bool validateCanonicalContent(const JsonVal& root, int sr, const CanonicalDeckSe
     if (kind >= 9 && kind <= 12 && !stems[deck][kind-9]) { err = "canonical stem lane has no aligned stem asset"; return false; }
   }
   if (!seen[0][0] || !seen[1][0]) { err = "canonical script requires both OUT/IN GAIN lanes"; return false; }
+  if (rack.grace.enabled()) {
+    if (out.loopEndFrame > out.loopStartFrame ||
+        !std::all_of(stems[0], stems[0] + 4, [](bool present) { return present; }) ||
+        !std::all_of(stems[1], stems[1] + 4, [](bool present) { return present; })) {
+      err = "graceful release requires both four-stem sets and continuous outgoing source"; return false;
+    }
+    const auto& aFader = lanes[0][0];
+    const double dryEnd = rack.grace.dryEnd();
+    if (std::abs(aFader.at(dryEnd) - 1.f) > 1e-6f) {
+      err = "OUT gain must preserve the graceful stem curves through their endpoints"; return false;
+    }
+    for (size_t i = 0; i < aFader.times.size(); ++i) {
+      if (aFader.times[i] >= 0. && aFader.times[i] <= dryEnd && std::abs(aFader.values[i] - 1.f) > 1e-6f) {
+        err = "OUT gain cannot preempt graceful release"; return false;
+      }
+    }
+    if (seen[0][9] || seen[0][10] || seen[0][11] || seen[0][12] || seen[1][9]) {
+      err = "graceful release cannot inherit outgoing stem cuts or an incoming vocal envelope"; return false;
+    }
+  }
   // ChoreoGuard.isNeutral tolerances; do not invent tighter host-only gates.
   auto neutral = [](int kind,float v) {
     if (!std::isfinite(v)) return false;

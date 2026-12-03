@@ -125,6 +125,19 @@ class AudioKickPhaseAlignerTest {
     }
 
     @Test
+    fun aSingleLoudWindowCannotOverrideThreeMatchingWindows() {
+        val outgoing = kickTrain(0.5, 0.0, 0.0, 8.5)
+        val consistent = kickTrain(0.5, -0.026, 0.0, 8.5)
+        val outlier = kickTrain(0.5, 0.043, 0.0, 8.5)
+        val samples = consistent.left.copyOf()
+        for (frame in 2 * sampleRate until 4 * sampleRate) samples[frame] = 8f * outlier.left[frame]
+        val incoming = LoopRegion(samples, samples, 0.0)
+        assertEquals(-0.026, AudioKickPhaseAligner.measureOffsetSec(
+            outgoing, incoming, beatKnots(0.5, 8.0), 8.0, sampleRate,
+        ), 0.003)
+    }
+
+    @Test
     fun detectsIncomingKickLateBy28MsAt120Bpm() {
         val beatSec = 0.5
         val delay = 0.028
@@ -213,6 +226,40 @@ class AudioKickPhaseAlignerTest {
         assertEquals(0.055, shift, 0.003)
         val aligned = beatKnots(0.5, 8.0, inShiftSec = shift, anchorFirstIn = true)
         assertTrue(abs(AudioKickPhaseAligner.measureOffsetSec(out, inn, aligned, 8.0, sampleRate)) <= 0.003)
+    }
+
+    @Test
+    fun recoversMinus85MsOutlierOffsetWithTightResidualWithinTenMs() {
+        val (basePlan, _) = straightPlan()
+        val pick = LoopMix.Pick(1.0, 1.0, 0, 0.5, 120.0, 0.0, LoopMix.Check.MASK)
+        val plan = basePlan.copy(inn = pick)
+        val clock = LoopMix.Clock(plan)
+        val out = kickTrain(0.5, 0.0, 0.0, 8.5)
+        val inn = kickTrain(0.5, -0.085, 0.0, 9.5)
+        val rawKnots = beatKnots(0.5, 8.0)
+        val knots = DeckKnots(
+            rawKnots.outFrames,
+            rawKnots.outPositionsSec,
+            rawKnots.inFrames,
+            rawKnots.inPositionsSec.map { it + 1.0 }.toDoubleArray(),
+            rawKnots.outGridSource,
+            rawKnots.inGridSource,
+            sampleRate,
+        )
+
+        val shift = AudioKickPhaseAligner.alignIncomingKnots(plan, clock, knots, out, inn, sampleRate)
+        assertEquals(-0.085, shift, 0.005)
+        val aligned = DeckKnots(
+            knots.outFrames,
+            knots.outPositionsSec,
+            knots.inFrames,
+            knots.inPositionsSec.mapIndexed { idx, p -> if (idx == 0) p else p + shift }.toDoubleArray(),
+            knots.outGridSource,
+            knots.inGridSource,
+            sampleRate,
+        )
+        val residual = AudioKickPhaseAligner.measureOffsetSec(out, inn, fromBeatOne(aligned), 8.0, sampleRate)
+        assertTrue(abs(residual) <= 0.010, "residual lag was ${residual * 1000.0} ms")
     }
 
     @Test

@@ -19,9 +19,12 @@
 
 #include "loopmix/dj_fx.h"
 #include "loopmix/phrase_isolator.h"
+#include "loopmix/vc105_fx_rack.h"
 #include "signalsmith-stretch/signalsmith-stretch.h"
 
 namespace bitchord::loopmix {
+
+using Vc105RackSettings = vc105::RackConfig;
 
 /** A piecewise-linear automation curve over mix time (seconds since t0). */
 struct Envelope {
@@ -195,13 +198,13 @@ struct SweepConfig {
  */
 struct DeckV2 {
   // Stems: VOCALS, DRUMS, BASS stored as int16 + per-channel scale, aligned to
-  // the region. OTHER is never stored: it is dry - (V + D + B), so the deck
+  // the region. The legacy path derives OTHER as dry - (V + D + B), so the deck
   // renders gO*dry + sum_k (g_k - gO)*stem_k, which is the dry region exactly
   // when every stem gain is 1 (the terms vanish), and needs 25 % less memory.
-  bool stemHas[3] = {false, false, false};
-  std::vector<int16_t> stemQL[3], stemQR[3];
-  float stemScaleL[3] = {0, 0, 0};
-  float stemScaleR[3] = {0, 0, 0};
+  bool stemHas[4] = {};
+  std::vector<int16_t> stemQL[4], stemQR[4];
+  float stemScaleL[4] = {};
+  float stemScaleR[4] = {};
   /** Linear stem gains (KIND_STEM_VOCALS..OTHER), evaluated at the time the input is heard. */
   Envelope stemGain[4];
   bool stemsOn = false;  // validated in prepare()
@@ -303,6 +306,7 @@ struct Deck {
   // Stretch state is configured/held-start primed in prepare(), then advanced
   // by render(); all mutable playback state is otherwise render-thread only.
   signalsmith::stretch::SignalsmithStretch<float> stretch;
+  std::unique_ptr<signalsmith::stretch::SignalsmithStretch<float>> tonalStretch;
   bool started = false;
   bool finished = false;
   bool heldStartup = false;
@@ -501,6 +505,9 @@ class Renderer {
   void setLoudnessDropWindow(double exemptStartSec, double exemptEndSec, float dropBumpLu);
   /** 4x oversampled true-peak detection with 3 ms of lookahead. */
   void setTruePeak(bool on) { truePeakExplicit_ = on; }
+  void setVc105Rack(const vc105::RackConfig& config);
+  const vc105::DeckSample* vc105DeckEvidence(int index) const { return rackDeck_[index].data(); }
+  const vc105::GraceTrace* vc105PhraseEvidence() const { return rackTrace_.data(); }
   int limiterLatencyFrames() const;
   float currentLimitGain() const { return limitGain_; }
   /** EBU R128 short-term (3 s) loudness: 0/1 = deck programme, 2 = output bus. -120 when unknown. */
@@ -524,6 +531,7 @@ class Renderer {
 
  private:
   void renderDeck(Deck& deck, int64_t frame, int frames);
+  void seekStretch(Deck& deck, int length, double rate, double clock, bool held);
   void limit(int frames);
   // AUTOMIX-V2(C)
   void prepareV2();
@@ -543,6 +551,11 @@ class Renderer {
   std::atomic<int> exitGateViolations_{0};
   std::vector<float> inLeft_, inRight_, outLeft_, outRight_;
   std::vector<float> mixLeft_, mixRight_;
+  std::unique_ptr<vc105::Rack> rack_;
+  std::array<std::vector<vc105::DeckSample>, 2> rackDeck_;
+  std::vector<vc105::GraceTrace> rackTrace_;
+  std::array<std::vector<float>, 4> tonalInput_, tonalOutput_;
+  std::array<vc105::PhaseNudge, 2> phaseNudge_;
   // Legacy input history; limit() detects sample peaks within each callback.
   std::vector<float> limitRingL_, limitRingR_;
   int limitRingPos_ = 0;

@@ -1,6 +1,7 @@
 package com.music.bitchord.ui.player
 
 import com.music.bitchord.wear.WearBridge
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.database.ContentObserver
@@ -16,6 +17,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
 import com.music.bitchord.BitChordApplication
 import com.music.bitchord.data.canvas.CanvasArtwork
 import com.music.bitchord.data.canvas.CanvasRepository
@@ -25,19 +28,25 @@ import com.music.bitchord.data.lyrics.LyricsTranslation
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.settings.LastPlayerScreen
+import com.music.bitchord.data.settings.MixTransitionView
+import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
+import com.music.bitchord.djmix.core.planner.CamelotKey
 import com.music.bitchord.playback.MusicOnlyPlayback
 import com.music.bitchord.playback.AudioOutputStatus
 import com.music.bitchord.playback.AudioRouting
 import com.music.bitchord.playback.AutoMixVisualFeed
+import com.music.bitchord.playback.PlaybackService
 import com.music.bitchord.playback.djmix.DjmixServices
 import com.music.bitchord.playback.djmix.ExplicitRatingIdentity
 import com.music.bitchord.playback.djmix.RetainedMixContext
 import com.music.bitchord.playback.djmix.diagnostics.DiagnosticsBundler
 import com.music.bitchord.playback.djmix.diagnostics.DjmixFlags
+import com.music.bitchord.playback.djmix.store.AnalysisLookupResult
 import com.music.bitchord.playback.djmix.store.DjmixAnalysisStore
 import com.music.bitchord.playback.djmix.store.TransitionRecord
 import com.music.bitchord.playback.smart.MixInspectorFeed
 import com.music.bitchord.playback.smart.MixInspectorKey
+import com.music.bitchord.playback.smart.MixInspectorPhase
 import com.music.bitchord.playback.smart.MixInspectorState
 import java.io.File
 import com.music.bitchord.playback.audio.bitperfect.BitPerfectOutput
@@ -59,6 +68,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -67,6 +77,8 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.longOrNull
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
@@ -104,12 +116,218 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
     /** Null only when djmix.db could not be opened; history reads then return empty. */
     val djmixStore: DjmixAnalysisStore? get() = djmixServices.store
 
+    @Volatile
+    private var controllerRef: MediaController? = null
+
     init {
-        // :sharedUi cannot import app/ and PlayerHost has no rating/flag
-        // hooks, so the Mix Inspector popup reads these handlers from
-        // [MixInspectorActions] (simple same-package bridge, KMP-safe).
+        // :sharedUi cannot import app/ and PlayerHost has no rating/flag/mixNow/flowSort
+        // hooks, so the Mix Inspector & Queue read these handlers from
+        // [MixInspectorActions] / [QueueFlowSortActions] (simple same-package bridges, KMP-safe).
         MixInspectorActions.thumbs = { state, rating -> rateTransition(state, rating) }
         MixInspectorActions.flag = { state -> flagTransition(state) }
+        MixInspectorActions.mixNow = { view -> triggerMixNow(view) }
+        QueueFlowSortActions.sortUserQueue = { anchor, userSongs -> sortUserQueueByHarmonicFlow(anchor, userSongs) }
+    }
+
+    private fun warmControllerOnMain() {
+        if (controllerRef?.isConnected == true) return
+        main.post {
+            if (controllerRef?.isConnected == true) return@post
+            scope.launch(Dispatchers.Main) {
+                runCatching {
+                    val token = SessionToken(app, ComponentName(app, PlaybackService::class.java))
+                    controllerRef = MediaController.Builder(app, token).buildAsync().await()
+                }
+            }
+        }
+    }
+
+    /**
+     * Jumps cleanly to ~4 bars before the prepared frozen transition exit so
+     * `MixMachine` preserves the prepared `LoopMixSession`/stems and fires cleanly
+     * at the next 4-bar commit boundary.
+     */
+    fun triggerMixNow(view: MixTransitionView?): Boolean {
+        if (view == null || !view.canMixNow) return false
+        val targetMs = view.mixNowTargetMs ?: return false
+        if (ListenTogether.state.value.inParty) {
+            showMessage("Mix Now unavailable during Listen Together")
+            return false
+        }
+        val phase = MixInspectorFeed.state.value?.phase
+        if (phase != null && phase >= MixInspectorPhase.ARMED) {
+            showMessage("Transition is already starting")
+            return false
+        }
+        scope.launch(Dispatchers.Main) {
+            val controller = controllerRef?.takeIf { it.isConnected } ?: runCatching {
+                val token = SessionToken(app, ComponentName(app, PlaybackService::class.java))
+                MediaController.Builder(app, token).buildAsync().await().also { controllerRef = it }
+            }.getOrNull()
+            if (controller == null) {
+                showMessage("Could not connect to playback service")
+                return@launch
+            }
+            val latestPhase = MixInspectorFeed.state.value?.phase
+            if (latestPhase != null && latestPhase >= MixInspectorPhase.ARMED) {
+                showMessage("Transition is already starting")
+                return@launch
+            }
+            if (controller.currentPosition >= targetMs) {
+                showMessage("Transition is already within 4 bars")
+                return@launch
+            }
+            controller.seekTo(targetMs)
+            showMessage("Mixing in next 4 bars")
+        }
+        return true
+    }
+
+    /**
+     * Deterministic greedy + 2-opt Smart Harmonic & Energy Flow Sort over analyzed
+     * USER-queue items, anchored to [anchorSong] (currently playing) when analyzed.
+     * Unanalyzed items remain in their original relative order after the sorted flow.
+     */
+    suspend fun sortUserQueueByHarmonicFlow(
+        anchorSong: Song?,
+        userSongs: List<Song>,
+    ): FlowSortResult? = withContext(Dispatchers.IO) {
+        val store = djmixStore ?: return@withContext null
+        if (userSongs.size < 2) return@withContext null
+
+        val cache = HashMap<String, TrackAnalysisV3?>()
+        fun lookup(song: Song?): TrackAnalysisV3? {
+            val id = song?.videoId?.takeIf { it.isNotBlank() } ?: return null
+            return cache.getOrPut(id) {
+                (store.getAnalysis(id, null, emptyMap()) as? AnalysisLookupResult.Fresh)
+                    ?.analysis
+                    ?.takeIf { it.isUsable }
+            }
+        }
+
+        val anchorFeat = toFlowFeature(lookup(anchorSong))
+        val features = userSongs.map { toFlowFeature(lookup(it)) }
+        val analyzedIndices = userSongs.indices.filter { features[it] != null }
+        val unanalyzedIndices = userSongs.indices.filter { features[it] == null }
+        if (analyzedIndices.size < 2) return@withContext null
+
+        fun cost(from: FlowTrackFeature, to: FlowTrackFeature): Double {
+            val harmony = CamelotKey.compatibilityScore(
+                outKey = from.keyCamelot,
+                inKey = to.keyCamelot,
+                outConfidence = from.keyConfidence,
+                inConfidence = to.keyConfidence,
+            )
+            val harmonicCost = (1.0 - harmony) * 3.0
+            val tempoCost = minTempoFoldDelta(from.bpm, to.bpm) * 12.0
+            val energyDiff = to.energy - from.energy
+            val energyCost = abs(energyDiff) * 1.2 + if (energyDiff < -0.15) 0.25 else 0.0
+            return harmonicCost + tempoCost + energyCost
+        }
+
+        val remaining = analyzedIndices.toMutableList()
+        val startIdx = if (anchorFeat != null) {
+            remaining.minWithOrNull(
+                compareBy<Int> { cost(anchorFeat, features[it]!!) }.thenBy { it },
+            )!!
+        } else {
+            remaining.minWithOrNull(
+                compareBy<Int> { candidate ->
+                    val feat = features[candidate]!!
+                    remaining.filter { it != candidate }.sumOf { other -> cost(feat, features[other]!!) }
+                }.thenBy { it },
+            )!!
+        }
+        remaining.remove(startIdx)
+        val route = ArrayList<Int>(analyzedIndices.size).apply { add(startIdx) }
+        while (remaining.isNotEmpty()) {
+            val currentFeat = features[route.last()]!!
+            val nextIdx = remaining.minWithOrNull(
+                compareBy<Int> { cost(currentFeat, features[it]!!) }.thenBy { it },
+            )!!
+            remaining.remove(nextIdx)
+            route.add(nextIdx)
+        }
+
+        fun routeCost(seq: List<Int>): Double {
+            var total = if (anchorFeat != null) cost(anchorFeat, features[seq.first()]!!) else 0.0
+            for (k in 0 until seq.lastIndex) {
+                total += cost(features[seq[k]]!!, features[seq[k + 1]]!!)
+            }
+            return total
+        }
+
+        // Bounded deterministic 2-opt refinement over the open flow path.
+        var bestCost = routeCost(route)
+        val n = route.size
+        if (n >= 3) {
+            for (pass in 0 until 64) {
+                var improved = false
+                for (i in 0 until n - 1) {
+                    for (j in i + 1 until n) {
+                        reverseSublist(route, i, j)
+                        val candidateCost = routeCost(route)
+                        if (candidateCost + 1e-9 < bestCost) {
+                            bestCost = candidateCost
+                            improved = true
+                        } else {
+                            reverseSublist(route, i, j)
+                        }
+                    }
+                }
+                if (!improved) break
+            }
+        }
+
+        val sortedIndices = route + unanalyzedIndices
+        FlowSortResult(
+            sortedIndices = sortedIndices,
+            analyzedCount = analyzedIndices.size,
+            totalCount = userSongs.size,
+        )
+    }
+
+    private data class FlowTrackFeature(
+        val bpm: Double,
+        val keyCamelot: String?,
+        val keyConfidence: Float,
+        val energy: Double,
+    )
+
+    private fun toFlowFeature(analysis: TrackAnalysisV3?): FlowTrackFeature? {
+        if (analysis == null || !analysis.isUsable || analysis.bpm <= 0.0) return null
+        val energy = if (analysis.energyCurve.isNotEmpty()) {
+            analysis.energyCurve.average().coerceIn(0.0, 1.0)
+        } else {
+            ((analysis.integratedLufs + 28.0) / 20.0).coerceIn(0.0, 1.0)
+        }
+        return FlowTrackFeature(
+            bpm = analysis.bpm,
+            keyCamelot = analysis.keyCamelot,
+            keyConfidence = analysis.keyConfidence,
+            energy = energy,
+        )
+    }
+
+    private fun minTempoFoldDelta(fromBpm: Double, toBpm: Double): Double {
+        if (fromBpm <= 0.0 || toBpm <= 0.0) return 0.5
+        val raw = fromBpm / toBpm
+        val foldedHalf = abs(1.0 - (raw * 0.5))
+        val foldedOne = abs(1.0 - raw)
+        val foldedDouble = abs(1.0 - (raw * 2.0))
+        return min(foldedOne, min(foldedHalf, foldedDouble))
+    }
+
+    private fun reverseSublist(list: MutableList<Int>, from: Int, to: Int) {
+        var lo = from
+        var hi = to
+        while (lo < hi) {
+            val tmp = list[lo]
+            list[lo] = list[hi]
+            list[hi] = tmp
+            lo++
+            hi--
+        }
     }
 
     /** Rate only the archived frozen generation currently shown by the inspector. */
@@ -248,6 +466,7 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
         override fun setLyricsOffsetMs(value: Int) = AppSettings.setLyricsOffsetMs(value)
         override fun setMixViewOpen(open: Boolean) {
             AppSettings.mixViewOpen.value = open
+            if (open) warmControllerOnMain()
         }
     }
 

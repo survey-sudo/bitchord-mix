@@ -18,9 +18,9 @@ object StructureTuning {
     const val TAU_MADS = 4.0
     const val LEN_W = 0.6
     const val NON_PEAK_PENALTY = 0.15
-    const val CLUSTER_SIM = 0.80
-    const val CLUSTER_MIN_SLACK = 0.06
-    const val CLUSTER_MAX_DE_DB = 3.5
+    const val CLUSTER_SIM = 0.70
+    const val CLUSTER_MIN_SLACK = 0.08
+    const val CLUSTER_MAX_DE_DB = 4.0
     const val PRE_RISE_DB = 1.5
     const val STRENGTH_SPAN = 0.35
     const val DROP_LOW_JUMP_DB = 7.0
@@ -32,6 +32,13 @@ object StructureTuning {
     const val VOCAL_BAR = 0.22
     const val CLARITY_ATONAL = 2.2f
     const val GRID_MARGIN = 1.15
+    const val MODEL_LABEL_MIN_CONF = 0.45
+    const val FALSE_ENDING_VALLEY_DBFS = -42.0
+    const val FALSE_ENDING_MIN_SEC = 0.5
+    const val FALSE_ENDING_MAX_SEC = 6.0
+    const val FALSE_ENDING_REBOUND_DBFS = -24.0
+    const val FALSE_ENDING_REBOUND_MIN_SEC = 3.0
+    const val DEAD_SILENCE_DBFS = -52.0
 }
 
 /**
@@ -295,6 +302,41 @@ object StructureV2 {
             }
             chorusE = acc / fam.size
             families.add(fam)
+        } else if (m >= 3) {
+            // Fallback for real-world pop/K-pop tracks whose choruses vary in arrangement:
+            // find the strongest non-leading loud segment pair with >= 0.62 similarity.
+            var bestPairScore = Double.NEGATIVE_INFINITY
+            var bestA = -1
+            var bestB = -1
+            for (a in 1 until m) {
+                if (kind[a] == SectionKind.BUILD || kind[a] == SectionKind.BREAKDOWN || sE[a] < eMed - 0.5) continue
+                for (b in a + 1 until m) {
+                    if (kind[b] == SectionKind.BUILD || kind[b] == SectionKind.BREAKDOWN || sE[b] < eMed - 0.5) continue
+                    if (abs(sE[a] - sE[b]) > StructureTuning.CLUSTER_MAX_DE_DB) continue
+                    if (vm && sV[a] < 0.25 && sV[b] < 0.25 && kind[a] != SectionKind.DROP && kind[b] != SectionKind.DROP) continue
+                    val sim = segSim(s, n, segStart[a], segEnd[a], segStart[b], segEnd[b])
+                    if (sim < 0.62) continue
+                    val cover = (segEnd[a] - segStart[a]) + (segEnd[b] - segStart[b])
+                    if (cover.toDouble() / n > 0.65) continue
+                    val pairScore = sim + 0.15 * (((sE[a] + sE[b]) * 0.5 + 12.0) / 12.0).coerceIn(0.0, 1.0)
+                    if (pairScore > bestPairScore) {
+                        bestPairScore = pairScore
+                        bestA = a
+                        bestB = b
+                    }
+                }
+            }
+            if (bestA >= 0 && bestB >= 0) {
+                val fam = arrayListOf(bestA, bestB)
+                val fconf = 0.55
+                for (j in fam) {
+                    if (kind[j] != SectionKind.DROP || mode == StructureMode.POP) kind[j] = SectionKind.CHORUS
+                    conf[j] = max(conf[j], fconf)
+                    famSet.add(j)
+                }
+                chorusE = 0.5 * (sE[bestA] + sE[bestB])
+                families.add(fam)
+            }
         }
         // hook: short repeated loud block right after a chorus
         if (!chorusE.isNaN()) {
@@ -338,7 +380,8 @@ object StructureV2 {
             // itself is not yet sustained full energy (energy >= -3 dB && lowBand >= -4 dB).
             val sustainedFullEnergy = sE[i] >= -3.0 && sL[i] >= -4.0
             if (i >= firstEvent) {
-                if (i == 0 && k != SectionKind.BUILD && k != SectionKind.DROP && k != SectionKind.CHORUS &&
+                val shortLeadingFalseBuild = k == SectionKind.BUILD && segEnd[i] <= 4
+                if (i == 0 && (k != SectionKind.BUILD || shortLeadingFalseBuild) && k != SectionKind.DROP &&
                     !sustainedFullEnergy && segEnd[i] <= maxIntroEndBar &&
                     ((!vm || sV[i] < 0.30) || sL[i] < -5.0 || sE[i] < -4.0)
                 ) {
@@ -431,12 +474,46 @@ object StructureV2 {
                 conf[i] = 0.4
             }
         }
-        // learned labels override weak DSP labels (never the energy events)
-        if (modelOut != null) applyModelLabels(modelOut, kind, conf, segStart, segEnd, n)
+        // learned labels override DSP heuristic labels (never energy DROP/BREAKDOWN)
+        if (modelOut != null) {
+            applyModelLabels(modelOut, kind, conf, segStart, segEnd, n)
+            syncChorusFamilyAfterModel(kind, famSet, families)
+        }
+
+        // ---- 7b. False-Ending Blacklister & outro/exit exclusion
+        val barStartsSec = DoubleArray(n) { barTimeAt(downbeats, barSec, it) }
+        val barEndsSec = DoubleArray(n) { barTimeAt(downbeats, barSec, it + 1) }
+        val rawDbFs = calibratedDbFs(bars)
+        val falseEndings = detectFalseEndings(rawDbFs, barStartsSec, barEndsSec, audibleEndSec = barEndsSec.lastOrNull() ?: 0.0)
+        if (falseEndings.isNotEmpty()) {
+            val latestProtectedSec = falseEndings.maxOf { it.endMs / 1000.0 + StructureTuning.FALSE_ENDING_REBOUND_MIN_SEC }
+            for (idx in 0 until m) {
+                if (kind[idx] != SectionKind.OUTRO) continue
+                val segStartSec = barStartsSec[segStart[idx].coerceIn(0, n - 1)]
+                val overlapsFalseEnding = falseEndings.any { fe ->
+                    val segEndSec = barEndsSec[(segEnd[idx] - 1).coerceIn(0, n - 1)]
+                    segStartSec < fe.endMs / 1000.0 && segEndSec > fe.startMs / 1000.0
+                }
+                if (overlapsFalseEnding || segStartSec < latestProtectedSec) {
+                    kind[idx] = when {
+                        sL[idx] <= StructureTuning.BREAK_LOW_DB || sE[idx] <= StructureTuning.BREAK_E_DB -> SectionKind.BREAKDOWN
+                        vm && sV[idx] >= 0.3 -> SectionKind.VERSE
+                        else -> SectionKind.INST
+                    }
+                    conf[idx] = min(conf[idx], 0.55)
+                }
+            }
+        }
 
         // ---- 8. boundary confidence, sections, confidences
+        val peakNov = (1 until n).maxOfOrNull { nov[it] } ?: 0.0
+        val strengthSpan = if (peakNov >= 0.15) {
+            min(StructureTuning.STRENGTH_SPAN, max(0.16, (peakNov - tau * 0.5) * 0.95))
+        } else {
+            StructureTuning.STRENGTH_SPAN
+        }
         val bconfAt = DoubleArray(n + 1)
-        for (b in 1 until n) bconfAt[b] = ((nov[b] - tau * 0.5) / StructureTuning.STRENGTH_SPAN).coerceIn(0.0, 1.0)
+        for (b in 1 until n) bconfAt[b] = ((nov[b] - tau * 0.5) / strengthSpan).coerceIn(0.0, 1.0)
         for (d in drops) bconfAt[d.bar] = max(bconfAt[d.bar], d.strength.toDouble())
         bconfAt[0] = 1.0
         bconfAt[n] = 1.0
@@ -507,6 +584,8 @@ object StructureV2 {
         val mood = moodOf(mode, bpm, onset, l)
         val intro = edgeInfo(sections, true, n, vm, vv, onset, l, e, bars, stems)
         val outro = edgeInfo(sections, false, n, vm, vv, onset, l, e, bars, stems)
+        val introEndBar = edgeBars(sections, true, n)
+        val introSalience = detectIntroSalience(bars, downbeats, barSec, if (vm) vv else null, introEndBar, rawDbFs)
         val barChroma12 = bars.map { bar ->
             List(12) { idx ->
                 val v = bar.chroma.getOrNull(idx) ?: 0f
@@ -535,6 +614,8 @@ object StructureV2 {
             vocalMeasured = vm,
             hasChorusFamily = famSet.isNotEmpty(),
             barChroma12 = barChroma12,
+            falseEndingRangesMs = falseEndings,
+            introSalience = introSalience,
         )
     }
 
@@ -748,7 +829,9 @@ object StructureV2 {
     /** Bass and energy re-entry on a downbeat after at least two bass-light bars. */
     private fun findDrops(e: DoubleArray, l: DoubleArray, n: Int): List<BarEvent> {
         val cand = ArrayList<Int>()
-        for (b in 2 until n - 1) {
+        for (b in 4 until n - 1) {
+            // Do not treat an intro's initial beat entry out of silence as a mid-track drop.
+            if (b < 8 && mean(e, 0, b - 2) < -14.0) continue
             val before = mean(l, b - 2, b)
             val jump = mean(l, b, min(n, b + 2)) - before
             if (jump < StructureTuning.DROP_LOW_JUMP_DB) continue
@@ -775,7 +858,7 @@ object StructureV2 {
                 }
             }
             val jump = mean(l, bestB, min(n, bestB + 2)) - mean(l, bestB - 2, bestB)
-            if (drops.isEmpty() || bestB - drops.last().bar > 2) {
+            if (drops.isEmpty() || bestB - drops.last().bar >= 4) {
                 drops.add(BarEvent(bestB, (jump / 12.0).coerceIn(0.0, 1.0).toFloat()))
             }
             i = j + 1
@@ -869,6 +952,8 @@ object StructureV2 {
             for (len in intArrayOf(8, 4)) {
                 val st = b - len
                 if (st < 0) continue
+                // A 4-bar rising start from bar 0 is an intro build-in, not an EDM BUILD section.
+                if (st == 0 && b < 8) continue
                 if (out.any { st < it.endBar && b > it.startBar }) continue
                 val mid = st + len / 2
                 // Do not straddle a DP section boundary inside an 8-bar window (e.g. merging
@@ -1010,25 +1095,212 @@ object StructureV2 {
     ) {
         for (i in kind.indices) {
             val k = kind[i]
-            if (k == SectionKind.DROP || k == SectionKind.BUILD || k == SectionKind.BREAKDOWN) continue
-            if (conf[i] >= 0.6) continue
+            if (k == SectionKind.DROP || k == SectionKind.BREAKDOWN) continue
             var bestKind: SectionKind? = null
-            var bestP = 0.6
+            var bestP = StructureTuning.MODEL_LABEL_MIN_CONF
             for ((label, probs) in out.labels) {
                 if (probs.size < n) continue
                 var acc = 0.0
                 for (b in segStart[i] until segEnd[i]) acc += probs[b]
                 val p = acc / (segEnd[i] - segStart[i]).coerceAtLeast(1)
-                if (p > bestP) {
+                if (p >= bestP && (bestKind == null || p > bestP)) {
                     bestP = p
                     bestKind = label
                 }
             }
             if (bestKind != null) {
                 kind[i] = bestKind
-                conf[i] = bestP.coerceIn(0.0, 0.9)
+                conf[i] = bestP.coerceIn(StructureTuning.MODEL_LABEL_MIN_CONF, 0.95)
             }
         }
+    }
+
+    private fun syncChorusFamilyAfterModel(
+        kind: Array<SectionKind?>,
+        famSet: HashSet<Int>,
+        families: ArrayList<ArrayList<Int>>,
+    ) {
+        famSet.removeAll { kind[it] != SectionKind.CHORUS && kind[it] != SectionKind.DROP }
+        for (f in families) f.removeAll { it !in famSet }
+        families.removeAll { it.isEmpty() }
+        val modelChoruses = kind.indices.filter { kind[it] == SectionKind.CHORUS }
+        if (famSet.isEmpty() && modelChoruses.isNotEmpty()) {
+            val fam = ArrayList(modelChoruses)
+            families.add(0, fam)
+            famSet.addAll(fam)
+        } else if (modelChoruses.isNotEmpty() && families.isNotEmpty()) {
+            for (idx in modelChoruses) {
+                if (idx !in famSet) {
+                    famSet.add(idx)
+                    families[0].add(idx)
+                }
+            }
+            families[0].sort()
+        }
+    }
+
+    private fun barTimeAt(downbeats: DoubleArray, barSec: Double, bar: Int): Double {
+        if (bar <= 0) return downbeats.firstOrNull() ?: 0.0
+        if (bar < downbeats.size) return downbeats[bar]
+        val last = downbeats.lastOrNull() ?: 0.0
+        return last + (bar - (downbeats.size - 1).coerceAtLeast(0)) * barSec
+    }
+
+    private fun calibratedDbFs(bars: List<V2Bar>): DoubleArray {
+        val raw = DoubleArray(bars.size) { bars[it].rmsDb.toDouble() }
+        val p90 = percentile(raw, 0.9)
+        // BarFeatureExtractor emits unnormalized Hann-DFT power (~+23 dB above dBFS, so p90 > 0).
+        // Shift positive scales onto a nominal -12 dBFS peak; true dBFS inputs (p90 <= 0) stay exact.
+        val shift = if (p90 > 0.0) -12.0 - p90 else 0.0
+        return DoubleArray(bars.size) { raw[it] + shift }
+    }
+
+    /**
+     * False-Ending Blacklister: back-scans within `[firstAudible, audibleEndSec)` for any
+     * `< -42 dBFS` valley of `0.5–6.0 s` followed by a `>= -24 dBFS` rebound of `>= 3.0 s`.
+     */
+    fun detectFalseEndings(
+        samplesDbFs: DoubleArray,
+        startTimesSec: DoubleArray,
+        endTimesSec: DoubleArray,
+        audibleEndSec: Double,
+    ): List<FalseEndingRange> {
+        val n = minOf(samplesDbFs.size, startTimesSec.size, endTimesSec.size)
+        if (n < 3) return emptyList()
+        var lastAudibleIdx = n - 1
+        while (lastAudibleIdx > 0 &&
+            (startTimesSec[lastAudibleIdx] >= audibleEndSec || samplesDbFs[lastAudibleIdx] < StructureTuning.DEAD_SILENCE_DBFS)
+        ) {
+            lastAudibleIdx--
+        }
+        val firstEstablished = (0..lastAudibleIdx).firstOrNull {
+            samplesDbFs[it] >= StructureTuning.FALSE_ENDING_REBOUND_DBFS
+        } ?: return emptyList()
+
+        val out = ArrayList<FalseEndingRange>()
+        var idx = lastAudibleIdx
+        while (idx > firstEstablished) {
+            if (samplesDbFs[idx] < StructureTuning.FALSE_ENDING_VALLEY_DBFS) {
+                var vStart = idx
+                val vEnd = idx
+                var minDb = samplesDbFs[idx]
+                while (vStart - 1 > firstEstablished && samplesDbFs[vStart - 1] < StructureTuning.FALSE_ENDING_VALLEY_DBFS) {
+                    vStart--
+                    if (samplesDbFs[vStart] < minDb) minDb = samplesDbFs[vStart]
+                }
+                val tStart = startTimesSec[vStart]
+                val tEnd = endTimesSec[vEnd]
+                val durSec = tEnd - tStart
+                if (durSec >= StructureTuning.FALSE_ENDING_MIN_SEC - 1e-6 &&
+                    durSec <= StructureTuning.FALSE_ENDING_MAX_SEC + 1e-6
+                ) {
+                    var reboundStart = vEnd
+                    // Allow up to one short (< 0.75s) ramp frame between valley and full rebound.
+                    if (reboundStart + 1 <= lastAudibleIdx &&
+                        samplesDbFs[reboundStart + 1] in StructureTuning.FALSE_ENDING_VALLEY_DBFS..StructureTuning.FALSE_ENDING_REBOUND_DBFS &&
+                        (endTimesSec[reboundStart + 1] - startTimesSec[reboundStart + 1]) <= 0.75 &&
+                        reboundStart + 2 <= lastAudibleIdx &&
+                        samplesDbFs[reboundStart + 2] >= StructureTuning.FALSE_ENDING_REBOUND_DBFS
+                    ) {
+                        reboundStart++
+                    }
+                    var reboundEnd = reboundStart
+                    var reboundMax = Double.NEGATIVE_INFINITY
+                    while (reboundEnd + 1 <= lastAudibleIdx &&
+                        samplesDbFs[reboundEnd + 1] >= StructureTuning.FALSE_ENDING_REBOUND_DBFS
+                    ) {
+                        reboundEnd++
+                        if (samplesDbFs[reboundEnd] > reboundMax) reboundMax = samplesDbFs[reboundEnd]
+                    }
+                    val reboundDur = if (reboundEnd > reboundStart) endTimesSec[reboundEnd] - endTimesSec[reboundStart] else 0.0
+                    if (reboundDur >= StructureTuning.FALSE_ENDING_REBOUND_MIN_SEC - 1e-6) {
+                        out.add(
+                            FalseEndingRange(
+                                startMs = kotlin.math.round(tStart * 1000.0).toLong().coerceAtLeast(0L),
+                                endMs = kotlin.math.round(tEnd * 1000.0).toLong().coerceAtLeast(0L),
+                                minDbFs = minDb.toFloat(),
+                                reboundDbFs = reboundMax.toFloat(),
+                            ),
+                        )
+                    }
+                }
+                idx = vStart - 1
+            } else {
+                idx--
+            }
+        }
+        return out.sortedBy { it.startMs }
+    }
+
+    /**
+     * Intro Salience Detection: distinguishes leading dead silence (`< -52 dBFS`),
+     * mellow skippable intros, and salient melodic riffs that should not be skipped.
+     */
+    fun detectIntroSalience(
+        bars: List<V2Bar>,
+        downbeats: DoubleArray,
+        barSec: Double,
+        voc: DoubleArray?,
+        introEndBar: Int,
+        calibratedDbFs: DoubleArray? = null,
+    ): IntroSalience {
+        val n = bars.size
+        if (n == 0) return IntroSalience.UNKNOWN
+        val dbFs = calibratedDbFs ?: calibratedDbFs(bars)
+        val spanBars = (if (introEndBar > 0) introEndBar else min(4, n)).coerceIn(1, n)
+        var maxDb = Double.NEGATIVE_INFINITY
+        var sumDb = 0.0
+        var sumClarity = 0.0
+        var sumOnset = 0.0
+        var sumVocal = 0.0
+        for (b in 0 until spanBars) {
+            val d = dbFs[b]
+            if (d > maxDb) maxDb = d
+            sumDb += d
+            sumClarity += bars[b].clarity.toDouble()
+            sumOnset += bars[b].onsetRate.toDouble()
+            sumVocal += voc?.getOrNull(b) ?: 0.0
+        }
+        val meanDb = sumDb / spanBars
+        val meanClarity = sumClarity / spanBars
+        val meanOnset = sumOnset / spanBars
+        val meanVocal = sumVocal / spanBars
+        val introEndMs = kotlin.math.round(barTimeAt(downbeats, barSec, spanBars) * 1000.0).toLong().coerceAtLeast(0L)
+        if (maxDb < StructureTuning.DEAD_SILENCE_DBFS || meanDb < StructureTuning.DEAD_SILENCE_DBFS) {
+            return IntroSalience(
+                kind = IntroSalienceKind.DEAD_SILENCE,
+                rmsDbFs = meanDb.toFloat(),
+                clarity = meanClarity.toFloat(),
+                vocalShare = meanVocal.toFloat(),
+                introEndMs = introEndMs,
+                skippable = true,
+            )
+        }
+        val p90 = percentile(dbFs, 0.9)
+        val relDb = meanDb - p90
+        var chromaDiffSum = 0.0
+        if (spanBars >= 2) {
+            val cPrev = centredChroma(bars[0].chroma)
+            var prev = cPrev
+            for (b in 1 until spanBars) {
+                val cur = centredChroma(bars[b].chroma)
+                chromaDiffSum += 1.0 - chromaCorr(prev, cur)
+                prev = cur
+            }
+            chromaDiffSum /= (spanBars - 1)
+        }
+        val melodicMotion = meanClarity >= 2.4 && (meanOnset >= 1.0 || meanVocal >= 0.25 || chromaDiffSum >= 0.08)
+        val isSalientRiff = (melodicMotion && (relDb >= -10.0 || meanDb >= -22.0)) ||
+            (meanVocal >= 0.40 && relDb >= -8.0)
+        val kind = if (isSalientRiff) IntroSalienceKind.SALIENT_RIFF else IntroSalienceKind.MELLOW_SKIPPABLE
+        return IntroSalience(
+            kind = kind,
+            rmsDbFs = meanDb.toFloat(),
+            clarity = meanClarity.toFloat(),
+            vocalShare = meanVocal.toFloat(),
+            introEndMs = introEndMs,
+            skippable = kind != IntroSalienceKind.SALIENT_RIFF,
+        )
     }
 
     private fun mergeable(k: SectionKind): Boolean =

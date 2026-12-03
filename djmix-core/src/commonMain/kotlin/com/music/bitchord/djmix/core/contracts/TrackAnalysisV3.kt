@@ -66,6 +66,17 @@ data class ChorusFamilyV3(
     val occurrenceStartMs: List<Long>,
 )
 
+/** Per-bar 12-bin chroma features per separated stem (ClubCraft consonance format). */
+@Serializable
+data class StemBarChroma(
+    val vocal: List<Float> = emptyList(),
+    val bass: List<Float> = emptyList(),
+    val other: List<Float> = emptyList(),
+    val vocalDb: Float = -90f,
+    val bassDb: Float = -90f,
+    val otherDb: Float = -90f,
+)
+
 /**
  * Persisted song structure, phrase grid, builds, drops, breakdowns, and chorus repetition
  * families for a track. Folds the ephemeral `PhraseMaps` and `SongMaps` caches directly
@@ -86,6 +97,7 @@ data class SongStructureV3(
     val mode: String = "",
     val mood: String = "",
     val barChroma12: List<List<Float>> = emptyList(),
+    val stemBarChroma: List<StemBarChroma> = emptyList(),
 )
 
 /**

@@ -125,6 +125,7 @@ import coil3.compose.LocalPlatformContext
 import coil3.SingletonImageLoader
 import com.music.bitchord.data.settings.MixDeck
 import com.music.bitchord.data.settings.MixTransitionView
+import com.music.bitchord.data.settings.StemLaneView
 import com.music.bitchord.playback.smart.AutomixStatus
 import com.music.bitchord.playback.smart.MixInspectorPhase
 import com.music.bitchord.playback.smart.MixInspectorState
@@ -197,6 +198,9 @@ object MixInspectorActions {
 
     /** Flag the inspected transition for diagnostics. */
     var flag: ((state: MixInspectorState) -> Unit)? = null
+
+    /** Jump cleanly to ~4 bars before the inspected transition when ready. */
+    var mixNow: ((view: MixTransitionView?) -> Boolean)? = null
 }
 
 /**
@@ -240,6 +244,7 @@ internal fun MixViewPopup(
     onThumbsUp: (() -> Unit)? = null,
     onThumbsDown: (() -> Unit)? = null,
     onFlag: (() -> Unit)? = null,
+    onMixNow: (() -> Boolean)? = null,
 ) {
     val progress = PlayerSettings.smartMixProgress.collectAsStateWithLifecycle()
     var shown by remember { mutableStateOf(false) }
@@ -369,12 +374,23 @@ internal fun MixViewPopup(
                         Spacer(Modifier.height(16.dp))
                         MixInspectorDetailsContent(
                             inspector,
+                            view = view,
+                            live = live,
                             onRemix = onRemix,
+                            onMixNow = onMixNow,
                             onThumbsUp = onThumbsUp,
                             onThumbsDown = onThumbsDown,
                             onFlag = onFlag,
                         )
                     } else {
+                        if (onMixNow != null && !live && view != null) {
+                            Spacer(Modifier.height(12.dp))
+                            MixNowActionButton(
+                                canMixNow = view.canMixNow,
+                                onMixNow = onMixNow,
+                                modifier = Modifier.padding(horizontal = 16.dp),
+                            )
+                        }
                         Spacer(Modifier.height(12.dp))
                         Text(
                             text = stringResource(Res.string.mix_inspector_details_unavailable),
@@ -463,10 +479,14 @@ private fun InspectorHeader(state: MixInspectorState, held: Boolean) {
         }
     }
 }
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MixInspectorDetailsContent(
     state: MixInspectorState,
+    view: MixTransitionView? = null,
+    live: Boolean = false,
     onRemix: (() -> Boolean)?,
+    onMixNow: (() -> Boolean)? = null,
     onThumbsUp: (() -> Unit)?,
     onThumbsDown: (() -> Unit)?,
     onFlag: (() -> Unit)?,
@@ -491,22 +511,32 @@ private fun MixInspectorDetailsContent(
             style = MaterialTheme.typography.bodyMedium,
             color = InspectorText,
         )
-        Spacer(Modifier.height(6.dp))
-        // Actions: "Try another mix" (engine-gated; no recipe check here),
-        // thumbs, flag. Hidden entirely where a platform has no handler.
+        Spacer(Modifier.height(8.dp))
+        // Director actions: "Try another mix", "Mix Now (Next 4 Bars)", thumbs, flag.
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(0.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (state.remixAvailable && onRemix != null) {
-                val remixRejected = stringResource(Res.string.mix_inspector_remix_rejected)
-                TextButton(
-                    onClick = { if (!onRemix()) PlayerPlatform.host.showMessage(remixRejected) },
-                    modifier = Modifier.semantics { contentDescription = "Try another mix" },
-                ) { Text("Try another mix") }
+            FlowRow(
+                modifier = Modifier.weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (state.remixAvailable && onRemix != null) {
+                    val remixRejected = stringResource(Res.string.mix_inspector_remix_rejected)
+                    TextButton(
+                        onClick = { if (!onRemix()) PlayerPlatform.host.showMessage(remixRejected) },
+                        modifier = Modifier.semantics { contentDescription = "Try another mix" },
+                    ) { Text("Try another mix") }
+                }
+                if (onMixNow != null && !live && state.phase < MixInspectorPhase.ARMED) {
+                    MixNowActionButton(
+                        canMixNow = view?.canMixNow == true,
+                        onMixNow = onMixNow,
+                    )
+                }
             }
-            Spacer(Modifier.weight(1f))
             if (onThumbsUp != null) {
                 IconButton(onClick = onThumbsUp) {
                     Icon(Icons.Rounded.ThumbUp, contentDescription = "This mix worked")
@@ -522,6 +552,14 @@ private fun MixInspectorDetailsContent(
                     Icon(Icons.Rounded.Flag, contentDescription = "Flag this mix")
                 }
             }
+        }
+        if (onMixNow != null && !live && state.phase < MixInspectorPhase.ARMED && view?.canMixNow != true) {
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "Mix Now unlocks once preparation is ready with >4 bars remaining.",
+                style = MaterialTheme.typography.bodySmall,
+                color = SecondaryText,
+            )
         }
         if (!state.remixAvailable && !state.remixUnavailableReason.isNullOrBlank()) {
             Text(
@@ -929,7 +967,7 @@ private val PlaceholderView = MixTransitionView(
     fadeIn = FloatArray(0),
 )
 
-/** The popup's body: the outgoing track, both decks, the incoming track. */
+/** The popup's body: the outgoing track, both decks, the incoming track, and Live 4-Stem HUD. */
 @Composable
 internal fun MixViewContent(
     view: MixTransitionView,
@@ -948,6 +986,7 @@ internal fun MixViewContent(
         MixDecks(view, progress, live, sweep, reduceMotion)
         Spacer(Modifier.height(12.dp))
         DeckHeader(view.incoming, sweep, Modifier.padding(horizontal = 14.dp))
+        LiveTransitionDeckHud(view = view, progress = progress, live = live)
         // FORK-HOOK(player-status): one-line "why" footer matching player status
         val status by PlayerSettings.automixStatus.collectAsStateWithLifecycle()
         val why = automixReasonLine(status)
@@ -962,6 +1001,286 @@ internal fun MixViewContent(
             )
         }
     }
+}
+
+@Composable
+private fun MixNowActionButton(
+    canMixNow: Boolean,
+    onMixNow: () -> Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val containerColor = if (canMixNow) FrameColor.copy(alpha = 0.22f) else ChipColor.copy(alpha = 0.55f)
+    val contentColor = if (canMixNow) Color.White else SecondaryText
+    val borderColor = if (canMixNow) FrameColor.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.14f)
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(containerColor)
+            .border(1.dp, borderColor, RoundedCornerShape(10.dp))
+            .clickable {
+                if (!canMixNow || !onMixNow()) {
+                    PlayerPlatform.host.showMessage("Mix Now unavailable until transition prep is ready")
+                }
+            }
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+            .semantics {
+                contentDescription = if (canMixNow) {
+                    "Mix Now in next 4 bars"
+                } else {
+                    "Mix Now unavailable until transition prep is ready"
+                }
+            },
+    ) {
+        Text(
+            text = "Mix Now (Next 4 Bars)",
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.SemiBold,
+            color = contentColor,
+            maxLines = 1,
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun LiveTransitionDeckHud(
+    view: MixTransitionView,
+    progress: State<Float>,
+    live: Boolean,
+) {
+    val showBpmGlide = !view.outgoing.analysing && !view.incoming.analysing &&
+        view.outgoing.bpm > 0.0 && view.incoming.bpm > 0.0
+    val showPitchMorph = abs(view.pitchMorphSemi) >= 0.05f
+    val countdownSec = view.countdownSec
+    val showCountdown = countdownSec != null && countdownSec > 0 && !live
+    val showMove = !view.vc105RackProfile.isNullOrBlank()
+    val showFx = !view.activeFxLabel.isNullOrBlank()
+
+    Spacer(Modifier.height(12.dp))
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(PanelColor.copy(alpha = 0.78f))
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            if (showCountdown) {
+                val s = view.countdownSec ?: 0
+                val mmSs = "${s / 60}:${(s % 60).toString().padStart(2, '0')}"
+                DeckHudBadge(
+                    text = "Mix in $mmSs",
+                    tint = FrameColor,
+                    tabular = true,
+                )
+            } else if (live) {
+                DeckHudBadge(
+                    text = "Live Mix",
+                    tint = Color(0xFF00C853),
+                )
+            }
+            if (showMove) {
+                DeckHudBadge(
+                    text = view.vc105RackProfile.orEmpty(),
+                    tint = Color(0xFFFFB020),
+                )
+            }
+            if (showBpmGlide) {
+                val outStr = formatHudBpm(view.outgoing.bpm)
+                val inStr = formatHudBpm(view.incoming.bpm)
+                val glideText = if (live && abs(view.outgoing.bpm - view.incoming.bpm) >= 0.1) {
+                    val p = progress.value.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
+                    val curBpm = view.outgoing.bpm + (view.incoming.bpm - view.outgoing.bpm) * p
+                    "$outStr → $inStr BPM (${formatHudBpm(curBpm)})"
+                } else {
+                    "$outStr → $inStr BPM"
+                }
+                DeckHudBadge(
+                    text = glideText,
+                    tint = Color.White,
+                    tabular = true,
+                )
+            }
+            if (showPitchMorph) {
+                val semi = view.pitchMorphSemi
+                val sign = if (semi > 0f) "+" else ""
+                val rounded = semi.roundToInt()
+                val semiStr = if (abs(semi - rounded) < 0.05f) {
+                    "$sign$rounded"
+                } else {
+                    String.format(Locale.ROOT, "%+.1f", semi)
+                }
+                DeckHudBadge(
+                    text = "$semiStr st Formant-Locked",
+                    tint = Color(0xFFE040FB),
+                    tabular = true,
+                )
+            }
+            if (!view.stemActivityAvailable) {
+                DeckHudBadge(
+                    text = "EQ / Filter Mode (No Stems)",
+                    tint = SecondaryText,
+                )
+            }
+        }
+
+        if (showFx) {
+            Text(
+                text = "FX · ${view.activeFxLabel}",
+                style = MaterialTheme.typography.labelMedium,
+                color = InspectorText,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        if (view.stemActivityAvailable && (view.outStemLanes.isNotEmpty() || view.inStemLanes.isNotEmpty())) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "4-Stem Activity",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color.White,
+                    modifier = Modifier.semantics { heading() },
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    StemDeckColumn(
+                        title = "Outgoing",
+                        lanes = view.outStemLanes,
+                        modifier = Modifier.weight(1f),
+                    )
+                    StemDeckColumn(
+                        title = "Incoming",
+                        lanes = view.inStemLanes,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeckHudBadge(
+    text: String,
+    tint: Color,
+    tabular: Boolean = false,
+) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.labelSmall.let { base ->
+            if (tabular) base.copy(fontFeatureSettings = "tnum") else base
+        },
+        fontWeight = FontWeight.SemiBold,
+        color = tint,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(tint.copy(alpha = 0.14f))
+            .border(0.5.dp, tint.copy(alpha = 0.35f), RoundedCornerShape(6.dp))
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+    )
+}
+
+@Composable
+private fun StemDeckColumn(
+    title: String,
+    lanes: List<StemLaneView>,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(ChipColor.copy(alpha = 0.6f))
+            .padding(8.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = SecondaryText,
+        )
+        if (lanes.isEmpty()) {
+            Text(
+                text = "Full Mix (Dry)",
+                style = MaterialTheme.typography.labelSmall,
+                color = SecondaryText,
+            )
+        } else {
+            lanes.forEach { lane ->
+                StemLaneRow(lane)
+            }
+        }
+    }
+}
+
+@Composable
+private fun StemLaneRow(lane: StemLaneView) {
+    val color = when (lane.name.lowercase(Locale.ROOT)) {
+        "vocals" -> Color(0xFFE040FB)
+        "drums" -> Color(0xFF00B0FF)
+        "bass" -> Color(0xFF5C6BC0)
+        else -> Color(0xFF00C853)
+    }
+    val pct = (lane.level.coerceIn(0f, 1f) * 100f).roundToInt()
+    val stateLabel = if (lane.muted) "MUTED" else "$pct%"
+    Column(
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+        modifier = Modifier.semantics(mergeDescendants = true) {
+            contentDescription = "${lane.name} stem $stateLabel"
+        },
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = lane.name,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Medium,
+                color = if (lane.muted) SecondaryText else Color.White,
+                maxLines = 1,
+            )
+            Text(
+                text = stateLabel,
+                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                color = if (lane.muted) SecondaryText else color,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+            )
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(4.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(Color.White.copy(alpha = 0.10f)),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(lane.level.coerceIn(0f, 1f))
+                    .fillMaxHeight()
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(if (lane.muted) SecondaryText.copy(alpha = 0.4f) else color),
+            )
+        }
+    }
+}
+
+private fun formatHudBpm(bpm: Double): String {
+    val rounded = bpm.roundToInt()
+    return if (abs(bpm - rounded) < 0.05) rounded.toString() else String.format(Locale.ROOT, "%.1f", bpm)
 }
 
 /** The skeletons' sweep, 0..1, running only while something on the card is still coming. */
@@ -1696,6 +2015,12 @@ internal fun MixViewOverlay(hazeState: HazeState) {
                         handler(latest)
                     }
                 }
+            }
+        },
+        onMixNow = MixInspectorActions.mixNow?.let { handler ->
+            {
+                val latestView = held ?: PlayerSettings.smartMixView.value ?: PlayerSettings.smartMixPreview.value
+                MixViewRequest.open && handler(latestView)
             }
         },
     )

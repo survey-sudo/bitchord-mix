@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <new>
+#include <string_view>
 #include <vector>
 
 #include "loopmix/loop_mix_renderer.h"
@@ -516,6 +517,45 @@ Java_com_music_bitchord_playback_loopmix_LoopMixRenderer_nativeReadFrozenCapture
     env->SetFloatArrayRegion(outInterleaved, 0, copied * 2, tmp.data());
   }
   return copied;
+}
+
+JNIEXPORT void JNICALL
+Java_com_music_bitchord_playback_loopmix_LoopMixRenderer_nativeSetVc105Rack(
+    JNIEnv* env, jclass, jlong handle, jstring profile, jdouble beatSec, jdouble swapSec,
+    jdouble endSec, jdouble rootHz, jdouble outPitchSemi, jdouble inPitchSemi,
+    jdouble hallWet, jdouble echoWet, jdouble washWet, jdouble unmaskSub, jdouble unmaskVoc,
+    jboolean isolator4Band, jdouble graceVocalStartSec, jdouble graceVocalDurationSec,
+    jdouble graceBackingStartSec, jdouble graceBackingEndSec,
+    jdouble graceIncomingVocalStartSec, jdouble graceIncomingVocalDurationSec) {
+  if (env->ExceptionCheck() || handle == 0) return;
+  bitchord::loopmix::Vc105RackSettings config;
+  if (profile != nullptr) {
+    const char* profileUtf = env->GetStringUTFChars(profile, nullptr);
+    if (env->ExceptionCheck() || profileUtf == nullptr) return;
+    config.profile = bitchord::loopmix::vc105::parseProfile(std::string_view(profileUtf));
+    env->ReleaseStringUTFChars(profile, profileUtf);
+  }
+  config.beatSec = (std::isfinite(beatSec) && beatSec > 0.0) ? std::clamp(beatSec, 0.1, 4.0) : 0.5;
+  config.swapSec = (std::isfinite(swapSec) && swapSec >= 0.0) ? swapSec : 0.0;
+  config.endSec = (std::isfinite(endSec) && endSec >= config.swapSec) ? endSec : config.swapSec;
+  config.rootHz = (std::isfinite(rootHz) && rootHz > 0.0) ? std::clamp(rootHz, 20.0, 2000.0) : 220.0;
+  config.pitch[0] = std::isfinite(outPitchSemi) ? std::clamp(static_cast<float>(outPitchSemi), -2.0f, 2.0f) : 0.0f;
+  config.pitch[1] = std::isfinite(inPitchSemi) ? std::clamp(static_cast<float>(inPitchSemi), -2.0f, 2.0f) : 0.0f;
+  config.hallLevel = std::isfinite(hallWet) ? std::clamp(static_cast<float>(hallWet), 0.0f, 1.0f) : 0.26f;
+  config.echoLevel = std::isfinite(echoWet) ? std::clamp(static_cast<float>(echoWet), 0.0f, 1.0f) : 0.46f;
+  config.washLevel = std::isfinite(washWet) ? std::clamp(static_cast<float>(washWet), 0.0f, 0.5f) : 0.18f;
+  config.unmaskSub = std::isfinite(unmaskSub) ? std::clamp(static_cast<float>(unmaskSub), 0.0f, 1.0f) : 1.0f;
+  config.unmaskVoc = std::isfinite(unmaskVoc) ? std::clamp(static_cast<float>(unmaskVoc), 0.0f, 1.0f) : 1.0f;
+  config.isolator4Band = (isolator4Band == JNI_TRUE);
+  if (std::isfinite(graceVocalStartSec) && graceVocalStartSec >= 0.0) {
+    config.grace.vocalStart = std::clamp(graceVocalStartSec, 0.0, 120.0);
+    config.grace.vocalDuration = std::isfinite(graceVocalDurationSec) ? std::clamp(graceVocalDurationSec, 0.2, 1.5) : 0.4;
+    config.grace.backingStart = std::isfinite(graceBackingStartSec) ? std::clamp(graceBackingStartSec, 0.0, 120.0) : 0.0;
+    config.grace.backingEnd = std::isfinite(graceBackingEndSec) ? std::clamp(graceBackingEndSec, config.grace.backingStart + 0.1, 120.0) : config.endSec;
+    config.grace.incomingVocalStart = std::isfinite(graceIncomingVocalStartSec) ? std::clamp(graceIncomingVocalStartSec, config.grace.vocalEnd(), 120.0) : config.grace.vocalEnd();
+    config.grace.incomingVocalDuration = std::isfinite(graceIncomingVocalDurationSec) ? std::clamp(graceIncomingVocalDurationSec, 0.2, 1.5) : 0.7;
+  }
+  From(handle)->setVc105Rack(config);
 }
 
 }  // extern "C"

@@ -49,6 +49,8 @@ import com.music.bitchord.playback.djmix.npu.SelfTestRecord
 import com.music.bitchord.playback.djmix.store.TrackStoreBridge
 import com.music.bitchord.playback.djmix.work.QueuePrepDelegate
 import com.music.bitchord.playback.djmix.work.QueuePrepRegistry
+import com.music.bitchord.playback.smart.structure.AutomixV2Structure
+import com.music.bitchord.playback.smart.structure.OrtStructureModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -211,6 +213,14 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         npuBackendPath = { npuStemBridge.npuBackendPath },
         npuCacheDir = { npuStemBridge.npuCacheDir },
     )
+    private val structureModelDelegate = lazy {
+        OrtStructureModel.fromDirectory(
+            filesDir = { runCatching { context.applicationContext.filesDir }.getOrNull() },
+            threads = OrtStructureModel.DEFAULT_INTRA_OP_THREADS,
+            onEnterInference = { runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) } },
+        )
+    }
+    private val structureModel: OrtStructureModel by structureModelDelegate
 
     // 4-stem separation uses the coordinator's verified SCNet copy, with the umxhq 2-stem fallback.
     // All lazy: modelLock/executor are declared later in the class, and nothing may touch
@@ -363,6 +373,10 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             uri != null && !LocalAudioSource.isLocal(uri)
         },
         expectedDurationSec = { analysisDurations[it] },
+        structureNeuralVersion = {
+            val tag = structureModel.activeModelVersionTag()
+            if (tag != null) "${AutomixV2Structure.NEURAL_VERSION}:$tag" else AutomixV2Structure.NEURAL_VERSION
+        },
     )
 
     private val queuePrepLock = Any()
@@ -421,6 +435,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         },
         elapsedNow = ::elapsedNow,
         copyToRead = { trackId, uri, durationSeconds -> headAnalyzer.copyToRead(trackId, uri, durationSeconds) },
+        structureModel = { structureModel },
     )
 
     /** ID-only workers resolve disk-backed sources on IO and await real FULL/terminal updates. */
@@ -741,6 +756,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                                 tracker.release()
                                 vocalPresence.release()
                                 vocals.release()
+                                if (structureModelDelegate.isInitialized()) structureModel.release()
                             } catch (error: Throwable) {
                                 recordAnalysisFailure(
                                     AnalysisFailure(AnalysisFailureStage.MODEL, "reaper_release", "", error.javaClass.name), error,
@@ -1408,6 +1424,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         tracker.release()
         vocalPresence.release()
         vocals.release()
+        if (structureModelDelegate.isInitialized()) structureModel.release()
         runCatching { stemSeparator.trim() } // AUTOMIX-V2(orch)
     }
 

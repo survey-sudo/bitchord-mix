@@ -97,6 +97,17 @@ class MixDeck(
 }
 
 /**
+ * Real per-stem gain/activity for one deck in the Live 4-Stem Transition Deck HUD.
+ * Only published when separated stems are genuinely attached (never derived from 3-band EQ).
+ */
+data class StemLaneView(
+    val name: String,
+    val level: Float = 0f,
+    val active: Boolean = level > 0.05f,
+    val muted: Boolean = !active,
+)
+
+/**
  * An Automix blend laid out for the mix popup. Times are in each track's own
  * seconds; the blend runs [outStart]..[outEnd] on the outgoing track while the
  * incoming one covers [inStart]..[inEnd].
@@ -117,8 +128,78 @@ class MixTransitionView(
     val fadeIn: FloatArray,
     /** Where in the blend, 0..1, the low end changes hands; negative when it does not. */
     val bassSwapAt: Float = -1f,
+    /** Live seconds remaining until transition starts, or null outside countdown phases. */
+    val countdownSec: Int? = null,
+    /** Human-readable DJ move badge, e.g. "16-Bar Loop Carry" or "Buildup → Drop". */
+    val vc105RackProfile: String? = null,
+    /** Active harmonic pitch shift in semitones; UI displays only when != 0f. */
+    val pitchMorphSemi: Float = 0f,
+    /** True only when real separated stems are attached (never faked from EQ bands). */
+    val stemActivityAvailable: Boolean = false,
+    /** Real per-stem levels (`Vocals`, `Drums`, `Bass`, `Other`) for the outgoing deck. */
+    val outStemLanes: List<StemLaneView> = emptyList(),
+    /** Real per-stem levels (`Vocals`, `Drums`, `Bass`, `Other`) for the incoming deck. */
+    val inStemLanes: List<StemLaneView> = emptyList(),
+    /** Active real-DJ FX label, e.g. "DJM Filter · FDN Hall · Vocal Echo". */
+    val activeFxLabel: String? = null,
+    /** True when the engine is ready to jump cleanly to ~4 bars before the transition. */
+    val canMixNow: Boolean = false,
+    /** Exact target position in ms on the outgoing track for "Mix Now (Next 4 Bars)". */
+    val mixNowTargetMs: Long? = null,
 ) {
     fun withDecks(outgoing: MixDeck, incoming: MixDeck) = MixTransitionView(
-        outgoing, incoming, outStart, outEnd, inStart, inEnd, beats, beatMarks, fadeOut, fadeIn, bassSwapAt,
+        outgoing = outgoing,
+        incoming = incoming,
+        outStart = outStart,
+        outEnd = outEnd,
+        inStart = inStart,
+        inEnd = inEnd,
+        beats = beats,
+        beatMarks = beatMarks,
+        fadeOut = fadeOut,
+        fadeIn = fadeIn,
+        bassSwapAt = bassSwapAt,
+        countdownSec = countdownSec,
+        vc105RackProfile = vc105RackProfile,
+        pitchMorphSemi = pitchMorphSemi,
+        stemActivityAvailable = stemActivityAvailable,
+        outStemLanes = outStemLanes,
+        inStemLanes = inStemLanes,
+        activeFxLabel = activeFxLabel,
+        canMixNow = canMixNow,
+        mixNowTargetMs = mixNowTargetMs,
+    )
+
+    fun withLiveHud(
+        countdownSec: Int?,
+        vc105RackProfile: String?,
+        pitchMorphSemi: Float,
+        stemActivityAvailable: Boolean,
+        outStemLanes: List<StemLaneView>,
+        inStemLanes: List<StemLaneView>,
+        activeFxLabel: String?,
+        canMixNow: Boolean,
+        mixNowTargetMs: Long?,
+    ) = MixTransitionView(
+        outgoing = outgoing,
+        incoming = incoming,
+        outStart = outStart,
+        outEnd = outEnd,
+        inStart = inStart,
+        inEnd = inEnd,
+        beats = beats,
+        beatMarks = beatMarks,
+        fadeOut = fadeOut,
+        fadeIn = fadeIn,
+        bassSwapAt = bassSwapAt,
+        countdownSec = countdownSec,
+        vc105RackProfile = vc105RackProfile,
+        pitchMorphSemi = pitchMorphSemi,
+        stemActivityAvailable = stemActivityAvailable,
+        outStemLanes = outStemLanes,
+        inStemLanes = inStemLanes,
+        activeFxLabel = activeFxLabel,
+        canMixNow = canMixNow,
+        mixNowTargetMs = mixNowTargetMs,
     )
 }

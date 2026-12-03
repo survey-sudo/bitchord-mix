@@ -79,8 +79,50 @@ class FrozenRecipeCompilerTest {
         val selected = f.plan(s4, DjLevel.CLUB)
         val elevated = assertIs<MixOutcome.Ok<TransitionScriptV1>>(RecipeInterpreter.compileFrozen(s4, selected, f.geometry,
             f.region(DeckTarget.OUT), f.region(DeckTarget.IN), useNoStemVariant = true)).value
-        assertEquals((0.50 * DjLevel.CLUB.fxDepth).toFloat(), elevated.fxParams.echo?.wet)
-        assertNotEquals((0.50 * DjLevel.SUBTLE.fxDepth).toFloat(), elevated.fxParams.echo?.wet)
+        assertNull(elevated.fxParams.echo)
+        assertTrue(elevated.envelopes.none { it.kind == EnvelopeKind.ECHO_SEND })
+        assertEquals("freezeExit", elevated.vc105Rack?.profile)
+        assertEquals(0.54, elevated.vc105Rack?.echoWet)
+    }
+
+    @Test
+    fun frozenRackUsesHostKeysAndActualTimingWhileLegacyScriptsNeedNoRack() {
+        val fixture = CanonicalFixture()
+        val recipe = requireNotNull(RecipeRegistry.builtIn("S4"))
+        val plan = fixture.plan(recipe, DjLevel.CLUB).copy(
+            incomingKeyCamelot = "8B", outgoingPitchSemitones = -2,
+        )
+        val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(RecipeInterpreter.compileFrozen(
+            recipe, plan, fixture.geometry, fixture.region(DeckTarget.OUT), fixture.region(DeckTarget.IN),
+            useNoStemVariant = true,
+        )).value
+        val rack = requireNotNull(script.vc105Rack)
+        assertEquals(plan.barDurationMs / 4000.0, rack.beatSec)
+        assertEquals((plan.swapDownbeatMs - plan.frozenExitMs) / 1000.0, rack.swapSec)
+        assertEquals(plan.overlapDurationMs / 1000.0, rack.endSec)
+        assertEquals(261.625565, rack.rootHz, 1e-5)
+        assertEquals(0.0, rack.outPitchSemi, "Unbeatmatched exits must not shift pitch")
+        val encoded = kotlinx.serialization.json.Json.encodeToString(TransitionScriptV1.serializer(), script)
+        assertTrue("\"echo\":0.54" in encoded)
+        assertTrue("\"beatSec\":" in encoded)
+        assertTrue("echoWet" !in encoded)
+        val legacy = script.copy(vc105Rack = null)
+        val legacyJson = kotlinx.serialization.json.Json.encodeToString(TransitionScriptV1.serializer(), legacy)
+        assertNull(kotlinx.serialization.json.Json.decodeFromString(TransitionScriptV1.serializer(), legacyJson).vc105Rack)
+    }
+
+    @Test
+    fun c4ExecutesWithOnlyTwoOutgoingStems() {
+        val fixture = CanonicalFixture()
+        val recipe = requireNotNull(RecipeRegistry.builtIn("C4"))
+        val stems = fullStems(fixture).filter { it.deck == DeckTarget.OUT && it.stem in setOf(StemKind.VOCALS, StemKind.OTHER) }
+        val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(RecipeInterpreter.compileFrozen(
+            recipe, fixture.plan(recipe), fixture.geometry, fixture.region(DeckTarget.OUT), fixture.region(DeckTarget.IN), stems,
+        )).value
+        assertEquals(stems, script.stems)
+        assertEquals("vocalRide", script.vc105Rack?.profile)
+        assertTrue(script.envelopes.any { it.kind == EnvelopeKind.STEM_VOCALS })
+        assertTrue(script.envelopes.none { it.kind == EnvelopeKind.STEM_DRUMS })
     }
 
     @Test

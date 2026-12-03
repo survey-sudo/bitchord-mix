@@ -37,6 +37,7 @@ for f in "$SRC_MAIN" "$SRC_RENDERER" \
          "$NATIVE/loopmix/loop_mix_host_probes.h" \
          "$NATIVE/loopmix/dj_fx.h" \
          "$NATIVE/loopmix/phrase_isolator.h" \
+         "$NATIVE/loopmix/vc105_fx_rack.h" \
          "$NATIVE/third_party/signalsmith-stretch/signalsmith-stretch.h"; do
   [ -f "$f" ] || { echo "missing required source: $f" >&2; exit 1; }
 done
@@ -48,7 +49,7 @@ echo "REPO     = $REPO_ROOT"
 echo "OUT      = $OUT"
 
 set -x
-"$CXX" -std=c++17 -O3 -fno-fast-math -ffp-contract=off -Wall -Wextra \
+"$CXX" -std=c++20 -O3 -fno-fast-math -ffp-contract=off -Wall -Wextra \
   -I "$NATIVE" -I "$NATIVE/third_party" \
   "$SRC_MAIN" "$SRC_RENDERER" \
   -o "$OUT" -lpthread

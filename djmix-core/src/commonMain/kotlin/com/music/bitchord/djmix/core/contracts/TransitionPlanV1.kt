@@ -57,6 +57,9 @@ data class TransitionPlanV1(
     val isLastResort: Boolean = false,
     val nextEligiblePhraseMs: Long? = null,
     val lastPhraseDownbeatMs: Long? = null,
+    val incomingKeyCamelot: String? = null,
+    val outgoingPitchSemitones: Int = 0,
+    val incomingPitchSemitones: Int = 0,
 ) {
     init {
         require(schema == 1) { "TransitionPlanV1 requires schema == 1, got $schema" }

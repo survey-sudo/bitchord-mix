@@ -1,5 +1,8 @@
 package com.music.bitchord.djmix.core.contracts
 
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 /**
@@ -450,6 +453,46 @@ data class ScriptFxParams(
 )
 
 /**
+ * Real-DJ DSP rack configuration (`vc105Rack`) matching `native/loopmix/loop_mix_host_script.h`
+ * (`parseVc105Rack`) and `native/loopmix/vc105_fx_rack.h` (`RackConfig`) 1:1.
+ *
+ * `@EncodeDefault` on [beatSec], [swapSec], and [endSec] guarantees the C++ parser's required
+ * scalar keys are always emitted even when `Json { encodeDefaults = false }` is used.
+ */
+@Serializable
+data class Vc105GracefulReleaseConfig(
+    val vocalStartSec: Double,
+    val vocalDurationSec: Double = 0.4,
+    val backingStartSec: Double,
+    val backingEndSec: Double,
+    val incomingVocalStartSec: Double,
+    val incomingVocalDurationSec: Double = 0.7,
+)
+
+@OptIn(ExperimentalSerializationApi::class)
+@Serializable
+data class Vc105RackConfig(
+    val profile: String,
+    @EncodeDefault val beatSec: Double = 0.5,
+    @EncodeDefault val swapSec: Double = 0.0,
+    @EncodeDefault val endSec: Double = 0.0,
+    @EncodeDefault val rootHz: Double = 220.0,
+    @EncodeDefault @SerialName("outPitch") val outPitchSemi: Double = 0.0,
+    @EncodeDefault @SerialName("inPitch") val inPitchSemi: Double = 0.0,
+    @EncodeDefault @SerialName("hall") val hallWet: Double = 0.35,
+    @EncodeDefault @SerialName("echo") val echoWet: Double = 0.0,
+    @EncodeDefault @SerialName("wash") val washWet: Double = 0.0,
+    @EncodeDefault val unmaskSub: Double = 0.70,
+    @EncodeDefault val unmaskVoc: Double = 0.60,
+    @EncodeDefault val isolator4Band: Boolean = true,
+    val outPhaseDelayMs: Double = 0.0,
+    val inPhaseDelayMs: Double = 0.0,
+    val quarter: Boolean = false,
+    val deckEvidence: Boolean = false,
+    val gracefulRelease: Vc105GracefulReleaseConfig? = null,
+)
+
+/**
  * Transition script (`schema = 1`). Legacy scripts without [renderGeometry] remain inspectable,
  * but complete execution must pass ScriptExecutionGuard before preparation/export/render/replay.
  * Shared contract between the device renderer, host CLI `--render`, replay, and audition.
@@ -470,6 +513,7 @@ data class TransitionScriptV1(
     val loudness: LoudnessSettings = LoudnessSettings(),
     val dropWindowMs: TimeRangeMs? = null,
     val renderGeometry: RenderGeometryV1? = null,
+    val vc105Rack: Vc105RackConfig? = null,
 ) {
     init {
         require(schema == 1) { "TransitionScriptV1 requires schema == 1, got $schema" }

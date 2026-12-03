@@ -19,7 +19,47 @@ import com.music.bitchord.playback.smart.TrackAnalysis
 import com.music.bitchord.playback.smart.TransitionPlan
 import com.music.bitchord.playback.smart.TransitionStyle
 import java.util.Locale
+import kotlin.math.ceil
 import kotlin.math.roundToInt
+
+internal fun formatCountdownMmSs(seconds: Int): String {
+    val s = seconds.coerceAtLeast(0)
+    return "${s / 60}:${(s % 60).toString().padStart(2, '0')}"
+}
+
+/** Human-readable vc105 DJ move badge derived from real recipe/FX metadata. */
+internal fun vc105MoveProfile(
+    recipeId: String?,
+    recipeName: String?,
+    overlapBars: Int = 0,
+    fxNames: List<String> = emptyList(),
+): String? {
+    val id = recipeId?.trim()?.uppercase(Locale.ROOT).orEmpty()
+    val hasReverbAndEcho = fxNames.any { it.contains("reverb", ignoreCase = true) || it.contains("hall", ignoreCase = true) } &&
+        fxNames.any { it.contains("echo", ignoreCase = true) }
+    return when (id) {
+        "F_LOOP_CARRY" -> if (overlapBars > 0) "$overlapBars-Bar Loop Carry" else "Loop Carry"
+        "F1" -> "Buildup → Drop"
+        "F3" -> "Stem Shuffle"
+        "F4" -> "Acapella Mashup"
+        "F5" -> "Tunnel Wash"
+        "F6" -> "Pump Rider"
+        "F8" -> "Double Drop"
+        "C1" -> "Club Drum Swap"
+        "C2" -> if (hasReverbAndEcho) "FDN Freeze Exit" else "Filter Wash · Echo"
+        "C3" -> "Vocal Ride"
+        "C4" -> "Instrumental Bed"
+        "C5" -> if (overlapBars > 0) "$overlapBars-Bar Loop Extend" else "Loop Extend"
+        "C6" -> "Phaser Dissolve"
+        "C7" -> "Drop on the Beat"
+        "S1" -> "Smooth Blend"
+        "S2" -> "Club Bass Trade"
+        "S3" -> "Muffle-In"
+        "S4" -> "FDN Freeze Exit"
+        "S5" -> "Simple Fade"
+        else -> recipeName?.trim()?.takeIf { it.isNotEmpty() }
+    }
+}
 
 /**
  * Narrow host seam supplying playback state, analysis, and filters
@@ -108,42 +148,70 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
         val tempoMatchPct = tempoPct(outBpm, inBpm)
         val late = host.classicFallbackReason.takeIf { it.isNotBlank() }?.let { " Classic: $it." }.orEmpty()
 
-        // Drive headline & countdown from MixExecutor.uiState; countdown shown ONLY in READY/ARMED.
+        val sessionFx = host.loopSession?.choreoFxNames.orEmpty()
+        val moveBadge = vc105MoveProfile(
+            recipeId = mPlan?.recipeId ?: host.loopSession?.choreoRecipeId,
+            recipeName = ui.recipeName ?: host.loopSession?.choreoRecipeName,
+            overlapBars = planBars,
+            fxNames = sessionFx,
+        )
+
+        // Drive headline & countdown from MixExecutor.uiState; populate vc94 live countdown & move labels.
         when (ui.phase) {
             MixUiPhase.READY, MixUiPhase.ARMED -> {
-                val sec = ui.countdownSec ?: 0
+                val sec = ui.countdownSec
+                    ?: mPlan?.let { ceil(shownSeconds(player, it.frozenExitMs)).toInt().coerceAtLeast(1) }
+                    ?: 0
+                val countdownMmSs = formatCountdownMmSs(sec)
                 val lockTag = " · locked"
+                val headline = buildString {
+                    append("Mixing in ")
+                    append(countdownMmSs)
+                    if (!moveBadge.isNullOrBlank()) {
+                        append(" · ")
+                        append(moveBadge)
+                    }
+                    append(lockTag)
+                }
+                val detailPrefix = moveBadge?.let { "Mixing in $countdownMmSs · $it" } ?: "Mixing in $countdownMmSs"
                 return status(
-                    headline = ui.chipText + lockTag,
-                    detail = "${ui.chipText}. ${ui.inspectorReason}".trim(),
+                    headline = headline,
+                    detail = "$detailPrefix. ${ui.inspectorReason}".trim(),
                     style = (mPlan?.geometry?.name ?: "mix").lowercase(),
                     progress = countdownProgress(sec.toDouble()),
                     state = if (ui.phase == MixUiPhase.ARMED) "arming" else "ready",
-                    planType = ui.recipeName.orEmpty(),
+                    planType = moveBadge ?: ui.recipeName.orEmpty(),
                     bars = planBars,
                     tempoPct = tempoMatchPct,
                     locked = true,
-                    rung = ui.recipeName.orEmpty(),
+                    rung = moveBadge ?: ui.recipeName.orEmpty(),
                     reason = ui.inspectorReason,
                     overlapBars = planBars,
                 )
             }
             MixUiPhase.PREPARING, MixUiPhase.MOVED -> {
+                val countdownNote = if (ui.phase == MixUiPhase.PREPARING && mPlan != null && mPlan.frozenExitMs > player.currentPosition) {
+                    val sec = ceil(shownSeconds(player, mPlan.frozenExitMs)).toInt().coerceAtLeast(1)
+                    "Mixing in ${formatCountdownMmSs(sec)}"
+                } else {
+                    null
+                }
                 return status(
                     headline = ui.chipText,
                     detail = listOfNotNull(
-                        ui.recipeName?.takeIf { it.isNotBlank() },
+                        countdownNote,
+                        moveBadge,
                         ui.movedReason?.takeIf { it.isNotBlank() },
                         ui.inspectorReason.takeIf { it.isNotBlank() },
                     ).joinToString(" · ").ifBlank { ui.chipText },
                     style = if (ui.phase == MixUiPhase.MOVED) "moved" else "preparing",
                     progress = (ui.progressPct / 100f).coerceIn(0f, 1f),
                     state = "preparing",
-                    planType = ui.recipeName.orEmpty(),
+                    planType = moveBadge ?: ui.recipeName.orEmpty(),
                     bars = planBars,
                     tempoPct = tempoMatchPct,
                     locked = false,
-                    rung = ui.recipeName.orEmpty(),
+                    rung = moveBadge ?: ui.recipeName.orEmpty(),
                     reason = ui.inspectorReason,
                     overlapBars = planBars,
                 )
@@ -152,17 +220,23 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
                 val session = host.loopSession
                 val aligned = session?.alignedErrorMs?.takeIf { it.isFinite() }
                     ?.let { " Handover ${"%+.1f".format(Locale.ROOT, it)} ms." }.orEmpty()
+                val fxNote = sessionFx.takeIf { it.isNotEmpty() }?.joinToString(" · ")?.let { " FX: $it." }.orEmpty()
+                val headline = if (ui.phase == MixUiPhase.LAST_RESORT) {
+                    ui.chipText
+                } else {
+                    moveBadge?.let { "Mixing · $it" } ?: ui.chipText
+                }
                 return status(
-                    headline = ui.chipText,
-                    detail = "${ui.chipText}. ${ui.inspectorReason}$aligned".trim(),
+                    headline = headline,
+                    detail = "$headline. ${ui.inspectorReason}$fxNote$aligned".trim(),
                     style = (mPlan?.geometry?.name ?: "mix").lowercase(),
                     progress = (ui.progressPct / 100f).coerceIn(0f, 1f),
                     state = if (ui.phase == MixUiPhase.LAST_RESORT) "echo" else "mixing",
-                    planType = ui.recipeName.orEmpty(),
+                    planType = moveBadge ?: ui.recipeName.orEmpty(),
                     bars = planBars,
                     tempoPct = tempoMatchPct,
                     locked = true,
-                    rung = ui.recipeName.orEmpty(),
+                    rung = moveBadge ?: ui.recipeName.orEmpty(),
                     reason = ui.inspectorReason,
                     overlapBars = planBars,
                 )
@@ -191,21 +265,25 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
             val bars = if (plan.beatSeconds > 0) (plan.fadeSeconds / (4 * plan.beatSeconds)).roundToInt() else 0
             val length = if (bars > 0) "$bars bars" else "${"%.1f".format(Locale.ROOT, plan.fadeSeconds)} s"
             val style = mixStyle(plan)
+            val styleTitle = style.replaceFirstChar { it.uppercase() }
             val bridge = if (outBpm > 0 && inBpm > 0) "${outBpm.roundToInt()}→${inBpm.roundToInt()}" else ""
-            val headline = listOf(style.replaceFirstChar { it.uppercase() }, "classic", bridge)
-                .filter { it.isNotBlank() }
-                .joinToString(" · ")
+            val headline = if (inSeconds > 0) {
+                val mmSs = formatCountdownMmSs(ceil(inSeconds).toInt().coerceAtLeast(1))
+                listOf("Mixing in $mmSs", styleTitle, bridge).filter { it.isNotBlank() }.joinToString(" · ")
+            } else {
+                listOf("Mixing · $styleTitle", bridge).filter { it.isNotBlank() }.joinToString(" · ")
+            }
             return status(
                 headline = headline,
                 detail = "${plan.mixSummary.ifBlank { "$style, $length" }}$late".trim(),
                 style = style,
                 progress = if (inSeconds > 0) countdownProgress(inSeconds) else 1f,
-                state = if (inSeconds > 0) "preparing" else "mixing",
-                planType = style.replaceFirstChar { it.uppercase() },
+                state = if (inSeconds > 0) "ready" else "mixing",
+                planType = styleTitle,
                 bars = bars,
                 tempoPct = tempoMatchPct,
                 locked = false,
-                rung = style.replaceFirstChar { it.uppercase() },
+                rung = styleTitle,
                 reason = host.classicFallbackReason.ifBlank { plan.reason },
                 overlapBars = bars,
             )

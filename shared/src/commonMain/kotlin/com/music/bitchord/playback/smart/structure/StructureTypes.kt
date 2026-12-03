@@ -90,6 +90,51 @@ class EdgeInfo(
     }
 }
 
+/**
+ * A false-ending valley (silence/near-silence drop `< -42 dBFS` of 0.5-6.0 s followed by a
+ * `>= -24 dBFS` rebound of >= 3.0 s before `audibleEndMs`). Outro/exit candidates overlapping
+ * or preceding the rebound are excluded.
+ */
+data class FalseEndingRange(
+    val startMs: Long,
+    val endMs: Long,
+    val minDbFs: Float = -90f,
+    val reboundDbFs: Float = 0f,
+) {
+    fun toLongRange(): LongRange = startMs..endMs
+}
+
+/** Classification of a track's leading intro bars for mix-in skip/keep decisions. */
+enum class IntroSalienceKind {
+    DEAD_SILENCE,
+    MELLOW_SKIPPABLE,
+    SALIENT_RIFF,
+}
+
+/**
+ * Intro salience summary distinguishing dead silence (`< -52 dBFS`), a mellow skippable intro,
+ * and a salient melodic riff that should not be skipped.
+ */
+data class IntroSalience(
+    val kind: IntroSalienceKind,
+    val rmsDbFs: Float,
+    val clarity: Float,
+    val vocalShare: Float,
+    val introEndMs: Long,
+    val skippable: Boolean,
+) {
+    companion object {
+        val UNKNOWN = IntroSalience(
+            kind = IntroSalienceKind.MELLOW_SKIPPABLE,
+            rmsDbFs = -30f,
+            clarity = 0f,
+            vocalShare = 0f,
+            introEndMs = 0L,
+            skippable = true,
+        )
+    }
+}
+
 /** Everything structure v2 found for one track. Bar indices are on [downbeats]. */
 class StructureResult(
     val version: Int,
@@ -121,6 +166,10 @@ class StructureResult(
     val applied: Boolean = false,
     /** Per-bar 12-bin L2-normalized chroma vectors from [V2Bar.chroma], finite floats only. */
     val barChroma12: List<List<Float>> = emptyList(),
+    /** Detected false-ending valleys (ms) excluded from outro/exit candidacy. */
+    val falseEndingRangesMs: List<FalseEndingRange> = emptyList(),
+    /** Intro salience classification (dead silence vs mellow skippable vs salient melodic riff). */
+    val introSalience: IntroSalience? = null,
 ) {
     val bars: Int get() = novelty.size - 1
 
@@ -134,13 +183,24 @@ class StructureResult(
     fun withApplied(value: Boolean): StructureResult = StructureResult(
         version, downbeats, barSec, sections, boundaries, boundaryConfidence, novelty, drops, builds,
         breakdowns, families, reanchors, phraseConfidence, labelConfidence, mode, mood, intro, outro,
-        vocalMeasured, hasChorusFamily, value, barChroma12,
+        vocalMeasured, hasChorusFamily, value, barChroma12, falseEndingRangesMs, introSalience,
     )
 
     fun withEdges(intro: EdgeInfo, outro: EdgeInfo): StructureResult = StructureResult(
         version, downbeats, barSec, sections, boundaries, boundaryConfidence, novelty, drops, builds,
         breakdowns, families, reanchors, phraseConfidence, labelConfidence, mode, mood, intro, outro,
-        vocalMeasured, hasChorusFamily, applied, barChroma12,
+        vocalMeasured, hasChorusFamily, applied, barChroma12, falseEndingRangesMs, introSalience,
+    )
+
+    fun withPostAnalysis(
+        falseEndingRangesMs: List<FalseEndingRange> = this.falseEndingRangesMs,
+        introSalience: IntroSalience? = this.introSalience,
+        sections: List<V2Section> = this.sections,
+        outro: EdgeInfo = this.outro,
+    ): StructureResult = StructureResult(
+        version, downbeats, barSec, sections, boundaries, boundaryConfidence, novelty, drops, builds,
+        breakdowns, families, reanchors, phraseConfidence, labelConfidence, mode, mood, intro, outro,
+        vocalMeasured, hasChorusFamily, applied, barChroma12, falseEndingRangesMs, introSalience,
     )
 }
 

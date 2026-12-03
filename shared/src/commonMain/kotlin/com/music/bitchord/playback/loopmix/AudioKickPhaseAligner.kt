@@ -45,12 +45,16 @@ object AudioKickPhaseAligner {
     private const val MAX_ANALYSIS_SEC = 32.0
     /** Scorecard parity: the gate searches +/-50 ms (clamped by half a beat, which is always longer). */
     private const val SCORECARD_LAG_SEC = 0.050
-    private const val INITIAL_LAG_SEC = 0.070
+    private const val INITIAL_LAG_SEC = 0.095
+    private const val MAX_INITIAL_LAG_SEC = 0.115
+    private const val WINDOW_SEC = 2.0
+    private const val MIN_CONSENSUS_SPLIT_SEC = 3.2
+    private const val CONSENSUS_TOL_SEC = 0.008
     /** Correlation lag grid: 1 ms steps at the analysis rate, parabolically refined. */
     private const val LAG_HOP = 6
     private const val HOP_TO_SEC = LAG_HOP / ANALYSIS_RATE
     private const val MIN_LAG_SEC = 0.002
-    private const val REFINEMENT_STEPS = 3
+    private const val REFINEMENT_STEPS = 5
     private const val TARGET_RESIDUAL_SEC = 0.003
     private const val MIN_PEAK_CORR = 0.012
     private const val PEAK_TO_MEAN_RATIO = 1.45
@@ -198,23 +202,101 @@ object AudioKickPhaseAligner {
         val outOnset = onsetEnvelope(outSignal, sr, requireConfidence) ?: return null
         val inOnset = onsetEnvelope(inSignal, sr, requireConfidence) ?: return null
 
-        val norms = correlations(outOnset, inOnset, 0, outOnset.size, maxLagSec)
-        val peakIdx = norms.indices.maxBy { norms[it] }
-        if (norms[peakIdx] <= 0.0) return null
-        if (requireConfidence) {
-            if (!hasDistinctPeak(norms, peakIdx)) return null
-            val midpoint = outOnset.size / 2
-            val earlyNorms = correlations(outOnset, inOnset, 0, midpoint, maxLagSec)
-            val lateNorms = correlations(outOnset, inOnset, midpoint, outOnset.size, maxLagSec)
-            val early = earlyNorms.indices.maxBy { earlyNorms[it] }
-            val late = lateNorms.indices.maxBy { lateNorms[it] }
-            if (early in 1 until earlyNorms.lastIndex && late in 1 until lateNorms.lastIndex &&
-                abs(early - late) * HOP_TO_SEC > SCORECARD_LAG_SEC &&
-                hasDistinctPeak(earlyNorms, early) && hasDistinctPeak(lateNorms, late)
-            ) return null
+        val activeStartHop = if (incomingStartMixSec.isFinite() && inAudibleAt > windowStart) {
+            ((inAudibleAt - windowStart) * ANALYSIS_RATE).roundToInt().coerceIn(0, outOnset.size)
+        } else {
+            0
         }
+        val activeEndHop = if (outStopAtSec.isFinite() && outStopAtSec < windowEnd) {
+            ((outStopAtSec - windowStart) * ANALYSIS_RATE).roundToInt().coerceIn(activeStartHop, outOnset.size)
+        } else {
+            outOnset.size
+        }
+        val activeSpan = activeEndHop - activeStartHop
+        val rangeStart = if (activeSpan >= ANALYSIS_RATE) activeStartHop else 0
+        val rangeEnd = if (activeSpan >= ANALYSIS_RATE) activeEndHop else outOnset.size
+        val span = rangeEnd - rangeStart
+        if (span < ANALYSIS_RATE) return null
+
+        val numWindows = if (span >= (MIN_CONSENSUS_SPLIT_SEC * ANALYSIS_RATE).roundToInt()) {
+            max(2, (span / (WINDOW_SEC * ANALYSIS_RATE)).roundToInt())
+        } else {
+            1
+        }
+        val candidates = ArrayList<WindowVote>(numWindows)
+        for (w in 0 until numWindows) {
+            val wStart = rangeStart + (span.toLong() * w / numWindows).toInt()
+            val wEnd = rangeStart + (span.toLong() * (w + 1) / numWindows).toInt()
+            val wNorms = correlations(outOnset, inOnset, wStart, wEnd, maxLagSec)
+            val wPeak = wNorms.indices.maxBy { wNorms[it] }
+            if (wNorms[wPeak] <= 0.0) continue
+            val isInterior = wPeak in 1 until wNorms.lastIndex
+            val distinct = if (requireConfidence) {
+                isInterior && hasDistinctPeak(wNorms, wPeak)
+            } else {
+                isInterior || wNorms[wPeak] >= MIN_PEAK_CORR
+            }
+            if (distinct) {
+                candidates += WindowVote(
+                    norms = wNorms,
+                    peakIdx = wPeak,
+                    peakVal = wNorms[wPeak],
+                    lagSec = refinedLagSec(wNorms, wPeak),
+                )
+            }
+        }
+        if (candidates.isEmpty()) return null
+
+        var bestCluster: List<WindowVote> = emptyList()
+        var bestScore = Double.NEGATIVE_INFINITY
+        var bestCenterLag = 0.0
+        for (anchor in candidates) {
+            val members = candidates.filter { abs(it.lagSec - anchor.lagSec) <= CONSENSUS_TOL_SEC }
+            val sumPeak = members.sumOf { it.peakVal }
+            // Consensus size dominates, then total normalized correlation, then smaller abs lag
+            // (half/full-beat phase-fold disambiguation prefers the smallest consistent shift).
+            val score = members.size * 100.0 + sumPeak - 0.01 * abs(anchor.lagSec)
+            if (score > bestScore) {
+                bestScore = score
+                bestCluster = members
+                bestCenterLag = members.sumOf { it.lagSec } / members.size
+            }
+        }
+        if (bestCluster.isEmpty()) return null
+
+        if (requireConfidence && candidates.size >= 2) {
+            val competitors = candidates.filter { abs(it.lagSec - bestCenterLag) > SCORECARD_LAG_SEC }
+            if (competitors.isNotEmpty()) {
+                var maxCompSize = 0
+                for (c in competitors) {
+                    val cSize = competitors.count { abs(it.lagSec - c.lagSec) <= CONSENSUS_TOL_SEC }
+                    if (cSize > maxCompSize) maxCompSize = cSize
+                }
+                if (maxCompSize >= bestCluster.size) return null
+            }
+        }
+
+        val consensusNorms = DoubleArray(bestCluster.first().norms.size)
+        for (m in bestCluster) {
+            for (i in consensusNorms.indices) consensusNorms[i] += m.norms[i]
+        }
+        for (i in consensusNorms.indices) consensusNorms[i] /= bestCluster.size.toDouble()
+        val peakIdx = consensusNorms.indices.maxBy { consensusNorms[it] }
+        if (consensusNorms[peakIdx] <= 0.0) return null
+        if (requireConfidence && !hasDistinctPeak(consensusNorms, peakIdx)) return null
+        return refinedLagSec(consensusNorms, peakIdx)
+    }
+
+    private data class WindowVote(
+        val norms: DoubleArray,
+        val peakIdx: Int,
+        val peakVal: Double,
+        val lagSec: Double,
+    )
+
+    private fun refinedLagSec(norms: DoubleArray, peakIdx: Int): Double {
         val bestLag = (peakIdx - norms.size / 2) * HOP_TO_SEC
-        if (peakIdx == 0 || peakIdx == norms.lastIndex) return bestLag
+        if (peakIdx <= 0 || peakIdx >= norms.lastIndex) return bestLag
         val left = norms[peakIdx - 1]
         val right = norms[peakIdx + 1]
         val denom = left - 2.0 * norms[peakIdx] + right
@@ -270,11 +352,12 @@ object AudioKickPhaseAligner {
         if (sampleRate <= 0) return 0.0
         val overlapSec = minOf(clock.releaseAt, clock.elementAt)
         val outLoop = plan.out.takeIf { plan.outLoops }
+        val initialMaxLagSec = min(MAX_INITIAL_LAG_SEC, max(INITIAL_LAG_SEC, outBeat * 0.35))
         fun lagFor(candidate: DeckKnots, initial: Boolean): Double? {
             val handoverTrack = candidate.inPositionsSec.lastOrNull() ?: return null
             val incomingStartMixSec = PlaybackIncomingStart.incomingStartFor(clock, handoverTrack).first
             return usableLagSec(out, inn, candidate, overlapSec, sampleRate, outLoop, incomingStartMixSec,
-                outStopAtSec, if (initial) INITIAL_LAG_SEC else SCORECARD_LAG_SEC, requireConfidence = initial)
+                outStopAtSec, if (initial) initialMaxLagSec else SCORECARD_LAG_SEC, requireConfidence = initial)
         }
         val measuredMixLagSec = lagFor(knots, initial = true) ?: return 0.0
         if (abs(measuredMixLagSec) < MIN_LAG_SEC) return 0.0
@@ -314,7 +397,7 @@ object AudioKickPhaseAligner {
                 shiftMax = min(shiftMax, MAX_KNOT_RATE * bendSpan - bendBase - 1e-9)
             }
         }
-        val shiftCap = INITIAL_LAG_SEC * sourceRate
+        val shiftCap = initialMaxLagSec * sourceRate
         shiftMin = max(shiftMin, -shiftCap)
         shiftMax = min(shiftMax, shiftCap)
         if (shiftMin > shiftMax) return 0.0

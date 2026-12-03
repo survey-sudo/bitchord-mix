@@ -9,6 +9,7 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.unit.isSpecified
 import com.music.bitchord.playback.smart.AutomixStatus
+import com.music.bitchord.playback.smart.MixInspectorPhase
 import com.music.bitchord.data.model.ArtistCredit
 import com.music.bitchord.data.model.CreditSegment
 import com.music.bitchord.data.model.creditSegments
@@ -358,10 +359,13 @@ private fun MixingLabel(pulse: MixPulse, modifier: Modifier = Modifier) {
 }
 
 /**
- * An entry point before the waveform preview exists.
- * Its lightweight feed is available even while the popup is closed. The slot
- * stays through a running transition so the artwork/controls do not jump when
- * the chip gives way to the existing "Mixing" label.
+ * Restored `vc94` live countdown pill ("Mix in 0:12 · Loop Carry") before overlap,
+ * transitioning into a pulsing Apple-style "Mixing · [Move Name]" pill during overlap
+ * (kept cleanly lit through the post-artwork-switch tail). Tapping opens the Live
+ * Transition Deck ([MixViewOverlay]).
+ *
+ * The 48.dp minimum height slot stays constant across states so controls above and
+ * below never jump when the countdown becomes the active Mixing pill.
  */
 @Composable
 private fun UpcomingTransitionChip(mixing: Boolean) {
@@ -369,18 +373,71 @@ private fun UpcomingTransitionChip(mixing: Boolean) {
     if (!enabled) return
     val inspector by PlayerSettings.mixInspector.collectAsStateWithLifecycle()
     val status by PlayerSettings.automixStatus.collectAsStateWithLifecycle()
-    // The one clean Automix chip text (AE3 M7 / Part A §7): null outside the
-    // active arc, so no chip renders before a mix exists or after it ends.
-    val label = rememberAutomixChipLabel(status, inspector)
+    val mixView by PlayerSettings.smartMixView.collectAsStateWithLifecycle()
+    val mixPreview by PlayerSettings.smartMixPreview.collectAsStateWithLifecycle()
+    val reduceAnimation = rememberAutomixReducedMotion()
+
+    val isMixing = mixing ||
+        status?.state == "mixing" ||
+        status?.state == "echo" ||
+        inspector?.phase == MixInspectorPhase.RUNNING
+    val inactiveInspector = !mixing && inspector != null && inspector?.phase in INACTIVE_CHIP_PHASES
+    val activeView = mixView ?: mixPreview
+    val moveName = activeView?.vc105RackProfile?.takeIf { it.isNotBlank() }
+        ?: status?.planType?.trim()?.takeIf { it.isNotEmpty() }
+        ?: inspector?.recipeName?.trim()?.takeIf { it.isNotEmpty() }
+
+    val fallbackChip = rememberAutomixChipLabel(status, inspector)
+    val label = when {
+        inactiveInspector -> null
+        isMixing -> when {
+            status?.state == "echo" -> "Ending with echo-out"
+            moveName != null -> "Mixing · $moveName"
+            else -> stringResource(Res.string.mixing)
+        }
+        else -> {
+            val sec = activeView?.countdownSec
+            val mmSs = when {
+                sec != null && sec > 0 -> "${sec / 60}:${(sec % 60).toString().padStart(2, '0')}"
+                status?.state in COUNTDOWN_CHIP_STATES -> status?.headline?.let { CHIP_COUNTDOWN_REGEX.find(it)?.groupValues?.get(1) }
+                else -> null
+            }
+            if (mmSs != null) {
+                moveName?.let { "Mix in $mmSs · $it" } ?: "Mix in $mmSs"
+            } else {
+                fallbackChip
+            }
+        }
+    }
+
+    val mixingPulseAlpha = if (isMixing && !reduceAnimation) {
+        rememberInfiniteTransition(label = "mixingPillPulse").animateFloat(
+            initialValue = 1f,
+            targetValue = 0.62f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = UPGRADING_PULSE_MS, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "mixingPillPulseAlpha",
+        )
+    } else {
+        null
+    }
+
     Box(
         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
         contentAlignment = Alignment.Center,
     ) {
-        if (label == null || mixing) return@Box
-        val openLabel = stringResource(Res.string.mix_inspector_upcoming_open)
+        if (label == null) return@Box
+        val openLabel = stringResource(
+            if (isMixing) Res.string.mix_inspector_open else Res.string.mix_inspector_upcoming_open,
+        )
+        val dotColor = if (isMixing) automixStyleColor(status?.style) else Color.White.copy(alpha = 0.7f)
+        val borderColor = if (isMixing) dotColor.copy(alpha = 0.55f) else Color.White.copy(alpha = 0.18f)
+        val pillBg = if (isMixing) Color.Black.copy(alpha = 0.44f) else Color.Black.copy(alpha = 0.30f)
         Box(
             modifier = Modifier
-                .widthIn(max = 300.dp)
+                .widthIn(max = 320.dp)
                 .heightIn(min = 48.dp)
                 .semantics { contentDescription = "Automix: $label" }
                 .clickable(
@@ -391,21 +448,49 @@ private fun UpcomingTransitionChip(mixing: Boolean) {
                 ) { MixViewRequest.open = true },
             contentAlignment = Alignment.Center,
         ) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelMedium,
-                color = Color.White.copy(alpha = 0.88f),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier
+                    .graphicsLayer {
+                        alpha = mixingPulseAlpha?.value ?: 1f
+                        compositingStrategy = CompositingStrategy.ModulateAlpha
+                    }
                     .clip(RoundedCornerShape(percent = 50))
-                    .background(Color.Black.copy(alpha = 0.30f))
-                    .border(0.5.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(percent = 50))
+                    .background(pillBg)
+                    .border(0.75.dp, borderColor, RoundedCornerShape(percent = 50))
                     .padding(horizontal = 12.dp, vertical = 5.dp),
-            )
+            ) {
+                if (isMixing) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(dotColor),
+                    )
+                }
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontWeight = if (isMixing) FontWeight.SemiBold else FontWeight.Medium,
+                        fontFeatureSettings = "tnum",
+                    ),
+                    color = Color.White.copy(alpha = if (isMixing) 0.96f else 0.88f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
     }
 }
+
+private val INACTIVE_CHIP_PHASES = setOf(
+    MixInspectorPhase.IDLE,
+    MixInspectorPhase.DONE,
+    MixInspectorPhase.CANCELLED,
+)
+private val COUNTDOWN_CHIP_STATES = setOf("ready", "arming", "preparing")
+private val CHIP_COUNTDOWN_REGEX = Regex("\\bin\\s+(\\d+:\\d{2})(?=\\s|[·.]|$)")
 
 /** How far "Upgrading quality" fades between breaths, and how long each half takes. */
 private const val UPGRADING_PULSE_LOW = 0.4f

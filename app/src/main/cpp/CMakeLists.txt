@@ -66,6 +66,8 @@ add_library(bitchord_loopmix SHARED
     ${BITCHORD_NATIVE_DIR}/loopmix/loop_mix_renderer.cpp
     jni/loopmix_jni.cpp
 )
+set_property(TARGET bitchord_loopmix PROPERTY CXX_STANDARD 20)
+set_property(TARGET bitchord_loopmix PROPERTY CXX_STANDARD_REQUIRED ON)
 target_include_directories(bitchord_loopmix PRIVATE
     ${BITCHORD_NATIVE_DIR}
     ${BITCHORD_NATIVE_DIR}/third_party

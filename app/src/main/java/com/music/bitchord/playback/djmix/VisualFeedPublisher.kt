@@ -6,18 +6,33 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import com.music.bitchord.data.model.QueueEntryIdentity
+import com.music.bitchord.data.settings.AppSettings
+import com.music.bitchord.data.settings.MixTransitionView
+import com.music.bitchord.data.settings.StemLaneView
+import com.music.bitchord.djmix.core.contracts.DeckTarget
+import com.music.bitchord.djmix.core.contracts.EnvelopeKind
+import com.music.bitchord.djmix.core.contracts.EnvelopeLane
 import com.music.bitchord.djmix.core.contracts.MixUiPhase
 import com.music.bitchord.djmix.core.contracts.MixUiState
+import com.music.bitchord.djmix.core.contracts.StemKind
+import com.music.bitchord.djmix.core.contracts.TransitionScriptV1
+import com.music.bitchord.djmix.core.machine.MixMachineConfig
 import com.music.bitchord.djmix.core.machine.MixState
-import com.music.bitchord.data.model.QueueEntryIdentity
 import com.music.bitchord.playback.smart.MixInspectorFeed
 import com.music.bitchord.playback.smart.MixInspectorPhase
+import com.music.bitchord.playback.smart.MixInspectorState
+import com.music.bitchord.playback.smart.choreo.ChoreoScript
+import com.music.bitchord.playback.smart.choreo.EnvKind
 import androidx.annotation.MainThread
 import androidx.annotation.OptIn
 import com.music.bitchord.playback.AutoMixVisualFeed
 import com.music.bitchord.playback.AutoMixVisualTrack
 import com.music.bitchord.playback.queueEntryId
 import com.music.bitchord.playback.queueTier
+import kotlin.math.ceil
+import kotlin.math.exp
+import kotlin.math.ln
 
 
 /** State observed or updated by [VisualFeedPublisher]; all access stays on the controller thread. */
@@ -123,30 +138,313 @@ internal class VisualFeedPublisher(private val host: VisualFeedPublisherHost) {
                 }
                 return
             }
-            val cur = MixInspectorFeed.state.value ?: return
-            if (cur.current.mediaId != pair.outTrackId || cur.next.mediaId != pair.inTrackId) return
-            val mappedPhase = when (ui.phase) {
-                MixUiPhase.IDLE -> MixInspectorPhase.IDLE
-                MixUiPhase.PREPARING -> if (cur.phase.ordinal < MixInspectorPhase.PREPARED.ordinal) cur.phase else MixInspectorPhase.PREPARED
-                MixUiPhase.MOVED -> MixInspectorPhase.PLANNED
-                MixUiPhase.READY -> MixInspectorPhase.PREPARED
-                MixUiPhase.ARMED -> MixInspectorPhase.ARMED
-                MixUiPhase.RUNNING, MixUiPhase.HANDING_OVER -> MixInspectorPhase.RUNNING
-                MixUiPhase.DONE -> MixInspectorPhase.DONE
-                MixUiPhase.LAST_RESORT -> MixInspectorPhase.BUILDING
-                MixUiPhase.SUSPENDED, MixUiPhase.FAILED -> MixInspectorPhase.CANCELLED
+            // Keep "Mixing" lit cleanly through the post-artwork-switch tail (visualSwitchAt -> elementAt).
+            if (ui.phase == MixUiPhase.RUNNING || ui.phase == MixUiPhase.HANDING_OVER) {
+                if (!AppSettings.smartMixInProgress.value) {
+                    AppSettings.smartMixInProgress.value = true
+                }
             }
-            val updated = cur.copy(
-                phase = mappedPhase,
-                recipeName = ui.recipeName ?: cur.recipeName,
-                reason = ui.inspectorReason.takeIf { it.isNotBlank() } ?: cur.reason,
-                stemsReady = if (ui.readiness.stemsRequired == 0) true else (ui.readiness.stemsReady >= ui.readiness.stemsRequired),
-                remixAvailable = ui.canRemix && cur.phase < MixInspectorPhase.ARMED,
-                remixUnavailableReason = if (ui.canRemix) null else (cur.remixUnavailableReason ?: "Remix unavailable in ${ui.phase.name.lowercase()}."),
+            val cur = MixInspectorFeed.state.value
+            val updatedInspector = if (cur != null && cur.current.mediaId == pair.outTrackId && cur.next.mediaId == pair.inTrackId) {
+                val mappedPhase = when (ui.phase) {
+                    MixUiPhase.IDLE -> MixInspectorPhase.IDLE
+                    MixUiPhase.PREPARING -> if (cur.phase.ordinal < MixInspectorPhase.PREPARED.ordinal) cur.phase else MixInspectorPhase.PREPARED
+                    MixUiPhase.MOVED -> MixInspectorPhase.PLANNED
+                    MixUiPhase.READY -> MixInspectorPhase.PREPARED
+                    MixUiPhase.ARMED -> MixInspectorPhase.ARMED
+                    MixUiPhase.RUNNING, MixUiPhase.HANDING_OVER -> MixInspectorPhase.RUNNING
+                    MixUiPhase.DONE -> MixInspectorPhase.DONE
+                    MixUiPhase.LAST_RESORT -> MixInspectorPhase.BUILDING
+                    MixUiPhase.SUSPENDED, MixUiPhase.FAILED -> MixInspectorPhase.CANCELLED
+                }
+                cur.copy(
+                    phase = mappedPhase,
+                    recipeName = ui.recipeName ?: cur.recipeName,
+                    reason = ui.inspectorReason.takeIf { it.isNotBlank() } ?: cur.reason,
+                    stemsReady = if (ui.readiness.stemsRequired == 0) true else (ui.readiness.stemsReady >= ui.readiness.stemsRequired),
+                    remixAvailable = ui.canRemix && cur.phase < MixInspectorPhase.ARMED,
+                    remixUnavailableReason = if (ui.canRemix) null else (cur.remixUnavailableReason ?: "Remix unavailable in ${ui.phase.name.lowercase()}."),
+                ).also { updated ->
+                    if (updated != cur) {
+                        MixInspectorFeed.publish(updated)
+                    }
+                }
+            } else {
+                cur
+            }
+            enrichTransitionViews(ui, mState, updatedInspector)
+        }
+    }
+
+    private fun VisualFeedPublisherHost.enrichTransitionViews(
+        ui: MixUiState,
+        mState: MixState,
+        inspector: MixInspectorState?,
+    ) {
+        val liveView = AppSettings.smartMixView.value
+        val previewView = AppSettings.smartMixPreview.value
+        if (liveView == null && previewView == null) return
+
+        val pair = mState.pair ?: return
+        val mPlan = mState.plan
+        val posMs = lastPositionMsOf(mState)
+        val countdownSec = when (ui.phase) {
+            MixUiPhase.READY, MixUiPhase.ARMED -> ui.countdownSec
+                ?: mPlan?.let { ceil(((it.frozenExitMs - posMs) / 1000.0).coerceAtLeast(1.0)).toInt() }
+            MixUiPhase.PREPARING, MixUiPhase.MOVED -> if (mPlan != null && mPlan.frozenExitMs > posMs) {
+                ceil(((mPlan.frozenExitMs - posMs) / 1000.0).coerceAtLeast(1.0)).toInt()
+            } else {
+                null
+            }
+            else -> null
+        }
+
+        val choreoDjLevel = com.music.bitchord.playback.smart.choreo.DjLevel.entries.firstOrNull {
+            it.name == mState.djLevel.name
+        }
+        val pairSnap = pairPreparer?.snapshotFor(pair.outTrackId, pair.inTrackId, choreoDjLevel)
+        val usingNoStem = when (mState) {
+            is MixState.Preparing -> mState.usingNoStemVariant
+            is MixState.Moved -> mState.usingNoStemVariant
+            is MixState.Ready -> mState.usingNoStemVariant
+            is MixState.Armed -> mState.usingNoStemVariant
+            is MixState.Running -> mState.usingNoStemVariant
+            else -> false
+        } || pairSnap?.preparedSessionNoStem == true || pairSnap?.useNoStemVariant == true
+
+        val canonicalScript = pairSnap?.let {
+            if (usingNoStem) it.canonicalNoStemScript else it.canonicalScript
+        } ?: pairSnap?.canonicalScript
+        val legacyScript = pairSnap?.script?.takeIf { canonicalScript == null }
+
+        val fxLabels = resolveFxLabels(canonicalScript, legacyScript, inspector?.effects.orEmpty())
+        val activeFxLabel = fxLabels.takeIf { it.isNotEmpty() }?.joinToString(" · ")
+        val planBars = mPlan?.let { (it.overlapDurationMs / it.barDurationMs.coerceAtLeast(1L)).toInt() } ?: 0
+        val rackProfile = vc105MoveProfile(
+            recipeId = mPlan?.recipeId,
+            recipeName = ui.recipeName ?: inspector?.recipeName,
+            overlapBars = planBars,
+            fxNames = fxLabels,
+        )
+        val pitchMorphSemi = (
+            mPlan?.recipeParams?.get("pitchMorphSemi")
+                ?: mPlan?.recipeParams?.get("pitchShiftSemi")
+                ?: mPlan?.recipeParams?.get("outgoingSemitones")
+                ?: 0.0
+            ).toFloat()
+
+        val stemsReadyInSnapshot = pairSnap != null && !usingNoStem && (
+            pairSnap.outStems != null ||
+                pairSnap.inStems != null ||
+                pairSnap.timings.stems > 0 ||
+                (ui.readiness.stemsRequired > 0 && ui.readiness.stemsReady >= ui.readiness.stemsRequired)
             )
-            if (updated != cur) {
-                MixInspectorFeed.publish(updated)
+        val outStemsAttached = stemsReadyInSnapshot && (
+            pairSnap!!.outStems != null ||
+                canonicalScript?.stems?.any { it.deck == DeckTarget.OUT } == true ||
+                mPlan?.requiredStems?.any { it.deck == DeckTarget.OUT } == true ||
+                legacyScript?.outUsesStems == true
+            )
+        val inStemsAttached = stemsReadyInSnapshot && (
+            pairSnap!!.inStems != null ||
+                canonicalScript?.stems?.any { it.deck == DeckTarget.IN } == true ||
+                mPlan?.requiredStems?.any { it.deck == DeckTarget.IN } == true ||
+                legacyScript?.inUsesStems == true
+            )
+        val stemActivityAvailable = outStemsAttached || inStemsAttached
+
+        val overlapSec = (mPlan?.overlapDurationMs ?: 0L) / 1000.0
+        val mixProgress = when (ui.phase) {
+            MixUiPhase.RUNNING -> AppSettings.smartMixProgress.value.takeIf { it.isFinite() }?.coerceIn(0f, 1f)
+                ?: (ui.progressPct / 100f).coerceIn(0f, 1f)
+            MixUiPhase.HANDING_OVER -> 1f
+            else -> 0f
+        }
+        val mixSec = if (overlapSec > 0.0) mixProgress * overlapSec else 0.0
+
+        val outStemLanes = if (outStemsAttached) {
+            buildStemLanes(
+                deckTarget = DeckTarget.OUT,
+                script = canonicalScript,
+                legacyScript = legacyScript,
+                stemCount = pairSnap?.outStems?.stemCount ?: 4,
+                mixSec = mixSec,
+            )
+        } else {
+            emptyList()
+        }
+        val inStemLanes = if (inStemsAttached) {
+            buildStemLanes(
+                deckTarget = DeckTarget.IN,
+                script = canonicalScript,
+                legacyScript = legacyScript,
+                stemCount = pairSnap?.inStems?.stemCount ?: 4,
+                mixSec = mixSec,
+            )
+        } else {
+            emptyList()
+        }
+
+        val commitLeadMs = mPlan?.let { MixMachineConfig.DEFAULT.commitLeadMs(it.barDurationMs) } ?: 0L
+        val commitAtMs = mPlan?.let { it.frozenExitMs - commitLeadMs } ?: 0L
+        val canMixNow = mState is MixState.Ready && mPlan != null && commitAtMs > 0L && posMs < commitAtMs - 1_500L
+        val mixNowTargetMs = if (canMixNow) (commitAtMs - 500L).coerceAtLeast(0L) else null
+
+        fun MixTransitionView.matchesPair(): Boolean =
+            inspector == null || (outgoing.title == inspector.current.title && incoming.title == inspector.next.title)
+
+        if (liveView != null && liveView.matchesPair()) {
+            AppSettings.smartMixView.value = liveView.withLiveHud(
+                countdownSec = null,
+                vc105RackProfile = rackProfile,
+                pitchMorphSemi = pitchMorphSemi,
+                stemActivityAvailable = stemActivityAvailable,
+                outStemLanes = outStemLanes,
+                inStemLanes = inStemLanes,
+                activeFxLabel = activeFxLabel,
+                canMixNow = false,
+                mixNowTargetMs = null,
+            )
+        }
+        if (previewView != null && previewView.matchesPair()) {
+            AppSettings.smartMixPreview.value = previewView.withLiveHud(
+                countdownSec = countdownSec,
+                vc105RackProfile = rackProfile,
+                pitchMorphSemi = pitchMorphSemi,
+                stemActivityAvailable = stemActivityAvailable,
+                outStemLanes = outStemLanes,
+                inStemLanes = inStemLanes,
+                activeFxLabel = activeFxLabel,
+                canMixNow = canMixNow,
+                mixNowTargetMs = mixNowTargetMs,
+            )
+        }
+    }
+
+    private fun lastPositionMsOf(state: MixState): Long = when (state) {
+        is MixState.Preparing -> state.lastPositionMs
+        is MixState.Moved -> state.lastPositionMs
+        is MixState.Ready -> state.lastPositionMs
+        is MixState.Armed -> state.lastPositionMs
+        is MixState.Running -> state.lastPositionMs
+        is MixState.HandingOver -> state.lastPositionMs
+        is MixState.LastResort -> state.lastPositionMs
+        else -> 0L
+    }
+
+    private fun resolveFxLabels(
+        script: TransitionScriptV1?,
+        legacyScript: ChoreoScript?,
+        inspectorEffects: List<String>,
+    ): List<String> {
+        if (script != null) {
+            val fx = script.fxParams
+            val hasDjmFilter = fx.sweep?.enabled == true || fx.incomingSweep?.enabled == true ||
+                script.envelopes.any {
+                    it.kind == EnvelopeKind.FILTER_KNOB ||
+                        it.kind == EnvelopeKind.HIGH_PASS_HZ ||
+                        it.kind == EnvelopeKind.LOW_PASS_HZ
+                }
+            val hasVocalEcho = fx.echo?.enabled == true &&
+                script.stems.any { it.stem == StemKind.VOCALS }
+            val labels = listOfNotNull(
+                "DJM Filter".takeIf { hasDjmFilter },
+                "FDN Hall".takeIf { fx.reverb?.enabled == true },
+                (if (hasVocalEcho) "Vocal Echo" else "Echo").takeIf { fx.echo?.enabled == true },
+                "Flanger".takeIf { fx.flanger?.enabled == true },
+                "Phaser".takeIf { fx.phaser?.enabled == true },
+                "Loop Roll".takeIf { fx.roll?.enabled == true },
+                "Beat Loop".takeIf { fx.loop?.enabled == true },
+                "Build Riser".takeIf { fx.riser?.enabled == true },
+                "Drop Impact".takeIf { fx.impact?.enabled == true },
+                "Beat Gate".takeIf { fx.gate?.enabled == true },
+                "Sidechain Pump".takeIf { fx.pump?.enabled == true },
+            )
+            if (labels.isNotEmpty()) return labels
+        }
+        if (legacyScript != null) {
+            val raw = (legacyScript.outFx.activeFxNames + legacyScript.inFx.activeFxNames).distinct()
+            if (raw.isNotEmpty()) return raw
+        }
+        return inspectorEffects
+    }
+
+    private fun buildStemLanes(
+        deckTarget: DeckTarget,
+        script: TransitionScriptV1?,
+        legacyScript: ChoreoScript?,
+        stemCount: Int,
+        mixSec: Double,
+    ): List<StemLaneView> {
+        val kinds = if (stemCount == 2) {
+            listOf(
+                Triple("Vocals", EnvelopeKind.STEM_VOCALS, EnvKind.STEM_VOCALS),
+                Triple("Other", EnvelopeKind.STEM_OTHER, EnvKind.STEM_OTHER),
+            )
+        } else {
+            listOf(
+                Triple("Vocals", EnvelopeKind.STEM_VOCALS, EnvKind.STEM_VOCALS),
+                Triple("Drums", EnvelopeKind.STEM_DRUMS, EnvKind.STEM_DRUMS),
+                Triple("Bass", EnvelopeKind.STEM_BASS, EnvKind.STEM_BASS),
+                Triple("Other", EnvelopeKind.STEM_OTHER, EnvKind.STEM_OTHER),
+            )
+        }
+        val deckGain = when {
+            script != null -> script.envelopes.firstOrNull {
+                it.deck == deckTarget && it.kind == EnvelopeKind.GAIN
+            }?.let { evalEnvelope(it, mixSec) } ?: (if (deckTarget == DeckTarget.OUT) 1f else 0f)
+            legacyScript != null -> {
+                val lanes = if (deckTarget == DeckTarget.OUT) legacyScript.outLanes else legacyScript.inLanes
+                lanes[EnvKind.GAIN]?.at(mixSec) ?: (if (deckTarget == DeckTarget.OUT) 1f else 0f)
             }
+            else -> if (deckTarget == DeckTarget.OUT) 1f else 0f
+        }.coerceIn(0f, 1f)
+
+        return kinds.map { (label, canonKind, legacyKind) ->
+            val stemGain = when {
+                script != null -> script.envelopes.firstOrNull {
+                    it.deck == deckTarget && it.kind == canonKind
+                }?.let { evalEnvelope(it, mixSec) } ?: 1f
+                legacyScript != null -> {
+                    val lanes = if (deckTarget == DeckTarget.OUT) legacyScript.outLanes else legacyScript.inLanes
+                    lanes[legacyKind]?.at(mixSec) ?: 1f
+                }
+                else -> 1f
+            }.coerceIn(0f, 1f)
+            val level = (stemGain * deckGain).coerceIn(0f, 1f)
+            val active = stemGain > 0.05f && deckGain > 0.05f
+            StemLaneView(
+                name = label,
+                level = level,
+                active = active,
+                muted = stemGain <= 0.05f,
+            )
+        }
+    }
+
+    private fun evalEnvelope(lane: EnvelopeLane, tSec: Double): Float {
+        val times = lane.timesSec
+        val values = lane.values
+        if (times.isEmpty() || values.isEmpty()) return lane.kind.neutralValue
+        if (tSec <= times.first()) return values.first()
+        val last = times.lastIndex
+        if (tSec >= times[last]) return values[last]
+        var lo = 0
+        var hi = last
+        while (hi - lo > 1) {
+            val mid = (lo + hi) ushr 1
+            if (times[mid] <= tSec) lo = mid else hi = mid
+        }
+        val t0 = times[lo]
+        val t1 = times[hi]
+        if (t1 <= t0) return values[hi]
+        val frac = ((tSec - t0) / (t1 - t0)).coerceIn(0.0, 1.0)
+        val v0 = values[lo]
+        val v1 = values[hi]
+        return if (lane.exponential && v0 > 0f && v1 > 0f) {
+            exp(ln(v0.toDouble()) + (ln(v1.toDouble()) - ln(v0.toDouble())) * frac).toFloat()
+        } else {
+            (v0 + (v1 - v0) * frac).toFloat()
         }
     }
 }

@@ -1,0 +1,212 @@
+package com.music.bitchord.djmix.core.recipes
+
+import com.music.bitchord.djmix.core.contracts.*
+import com.music.bitchord.djmix.core.planner.LyricSpanMs
+import com.music.bitchord.djmix.core.planner.PairPlanner
+import com.music.bitchord.djmix.core.planner.PlannerRequest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
+
+class SongALyricAndVc105RackTest {
+
+    @Test
+    fun allEnabledRecipesEmitCleanVc105RackWithZeroLegacyFxConflicts() {
+        val expectedProfiles = mapOf(
+            "F_LOOP_CARRY" to "loopCarry",
+            "C5" to "loopCarry",
+            "F1" to "buildup",
+            "F8" to "buildup",
+            "C7" to "buildup",
+            "F11" to "buildup",
+            "C3" to "vocalRide",
+            "F4" to "vocalRide",
+            "C4" to "vocalRide",
+            "S4" to "freezeExit",
+            "C2" to "grooveTrade",
+            "C1" to "grooveTrade",
+            "F3" to "grooveTrade",
+            "F12" to "grooveTrade",
+            "S2" to "grooveTrade",
+            "S1" to "velvetBlend",
+            "S3" to "velvetBlend",
+            "S6" to "velvetBlend",
+            "S5" to "velvetBlend",
+        )
+        val disabledIds = setOf("F5", "C6", "F6", "F2", "F7", "F9", "C8", "C9", "F10")
+        assertEquals(expectedProfiles.keys, RecipeRegistry.all().filter { it.enabled }.map { it.id }.toSet())
+        assertTrue(disabledIds.all { RecipeRegistry.builtIn(it)?.enabled == false })
+
+        for ((id, profile) in expectedProfiles) {
+            val recipe = requireNotNull(RecipeRegistry.builtIn(id))
+            val loop = recipe.requirements.requiresOutLoop || recipe.steps.any {
+                it is RecipeStepV2.ConfigureFx && it.fx == RecipeFxType.LOOP
+            }
+            val f = CanonicalFixture(release = recipe.lengthOptionsBars.first() * 2.0, outLoop = loop)
+            val plan = f.plan(recipe).copy(incomingKeyCamelot = "8B")
+            val stems = DeckTarget.entries.flatMap { deck ->
+                val region = f.region(deck)
+                StemKind.entries.map { StemRegionRef(deck, it, region.trackId, region.startMs, region.endMs, sampleRateHz = f.sr) }
+            }
+            for (noStem in listOf(false, true)) {
+                val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(
+                    RecipeInterpreter.compileFrozen(
+                        recipe = recipe,
+                        plan = plan,
+                        geometry = f.geometry,
+                        outRegion = f.region(DeckTarget.OUT),
+                        inRegion = f.region(DeckTarget.IN),
+                        stems = stems,
+                        useNoStemVariant = noStem,
+                    ),
+                ).value
+                val rack = assertNotNull(script.vc105Rack, "$id (noStem=$noStem) must emit vc105Rack")
+                assertEquals(profile, rack.profile, id)
+                assertTrue(rack.beatSec in 0.2..1.5, id)
+                assertTrue(rack.swapSec >= 0.04 && rack.swapSec <= rack.endSec, id)
+                assertTrue(rack.endSec <= f.geometry.handoverMixSec + 1e-6, id)
+                assertTrue(rack.rootHz in 55.0..440.0, id)
+                // Mirror native parseVc105Rack: no legacy echo/reverb/riser/impact/pump/phaser/gate/brake enabled alongside rack
+                val fx = script.fxParams
+                assertTrue(
+                    listOfNotNull(
+                        fx.echo?.enabled, fx.reverb?.enabled, fx.riser?.enabled, fx.impact?.enabled,
+                        fx.pump?.enabled, fx.phaser?.enabled, fx.gate?.enabled, fx.roll?.enabled,
+                        fx.sweep?.enabled, fx.incomingSweep?.enabled, fx.brake?.enabled,
+                        fx.tapeStop?.enabled, fx.spinback?.enabled,
+                    ).none { it },
+                    "$id has conflicting legacy enabled FX alongside vc105Rack",
+                )
+            }
+        }
+    }
+
+    @Test
+    fun syncedLyricsProtectSongAVocalPhraseFromMidWordKillAndHoldGracefulRelease() {
+        val barMs = 2_000L
+        val barsOut = 90
+        val barsIn = 64
+        val outDur = barsOut * barMs
+        val inDur = barsIn * barMs
+        val outTrack = TrackAnalysisV3(
+            trackId = "songA",
+            durationMs = outDur,
+            audibleEndMs = outDur,
+            analysisLevel = AnalysisLevel.FULL,
+            bpm = 120.0,
+            gridConfidence = 0.9f,
+            beatsMs = (0L until outDur step 500L).toList(),
+            downbeatsMs = (0L until outDur step barMs).toList(),
+            energyCurve = List((outDur / 1_000L).toInt()) { 0.78f },
+            vocalPresence50fps = FloatArray((outDur / 20L).toInt()) { f ->
+                val ms = f * 20L
+                if (ms in 128_000L..154_200L) 0.85f else 0.05f
+            }.toList(),
+            keyCamelot = "8B",
+            keyConfidence = 0.9f,
+            structure = SongStructureV3(
+                sections = listOf(
+                    StructureSectionV3(startMs = 0L, endMs = 16_000L, type = SectionType.INTRO, energy = 0.60f, bass = 0.6f),
+                    StructureSectionV3(startMs = 16_000L, endMs = 152_000L, type = SectionType.CHORUS, energy = 0.85f, bass = 0.8f),
+                    StructureSectionV3(startMs = 152_000L, endMs = outDur, type = SectionType.OUTRO, energy = 0.55f, bass = 0.4f),
+                ),
+                phrases = (0L until outDur step barMs * 8L).mapIndexed { i, t -> PhraseBoundaryV3(t, i * 8) },
+            ),
+        )
+        val inTrack = TrackAnalysisV3(
+            trackId = "songB",
+            durationMs = inDur,
+            audibleEndMs = inDur,
+            analysisLevel = AnalysisLevel.FULL,
+            bpm = 120.0,
+            gridConfidence = 0.9f,
+            beatsMs = (0L until inDur step 500L).toList(),
+            downbeatsMs = (0L until inDur step barMs).toList(),
+            energyCurve = List((inDur / 1_000L).toInt()) { 0.75f },
+            vocalPresence50fps = FloatArray((inDur / 20L).toInt()) { f ->
+                if (f * 20L >= 16_000L) 0.8f else 0.05f
+            }.toList(),
+            keyCamelot = "8B",
+            keyConfidence = 0.9f,
+            structure = SongStructureV3(
+                sections = listOf(
+                    StructureSectionV3(startMs = 0L, endMs = 16_000L, type = SectionType.INTRO, energy = 0.60f, bass = 0.6f),
+                    StructureSectionV3(startMs = 16_000L, endMs = inDur, type = SectionType.CHORUS, energy = 0.85f, bass = 0.8f),
+                ),
+                phrases = (0L until inDur step barMs * 8L).mapIndexed { i, t -> PhraseBoundaryV3(t, i * 8) },
+            ),
+        )
+
+        val f1 = requireNotNull(RecipeRegistry.builtIn("F1"))
+        val fixture = CanonicalFixture(release = 16.0)
+        val basePlan = fixture.plan(f1, DjLevel.FESTIVAL)
+        val f1Plan = basePlan.copy(
+            recipeParams = basePlan.recipeParams + mapOf("outVocalReleaseSec" to 10.2, "vocalEntrySec" to 10.3),
+        )
+        val f1Stems = f1.requirements.requiredStems.map { req ->
+            val reg = fixture.region(req.deck)
+            StemRegionRef(req.deck, req.stem, reg.trackId, reg.startMs, reg.endMs, sampleRateHz = fixture.sr)
+        }
+        val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(
+            RecipeInterpreter.compileFrozen(
+                recipe = f1,
+                plan = f1Plan,
+                geometry = fixture.geometry,
+                outRegion = fixture.region(DeckTarget.OUT),
+                inRegion = fixture.region(DeckTarget.IN),
+                stems = f1Stems,
+                useNoStemVariant = false,
+            ),
+        ).value
+
+        val outGain = script.envelopes.first { it.deck == DeckTarget.OUT && it.kind == EnvelopeKind.GAIN }
+        val gainAt85 = ChoreoGuard.evaluateLaneAt(outGain, 8.5)
+        assertTrue(gainAt85 > 0.5f, "Song A must not slam dead at t=8.0s swap while completing vocal phrase (got $gainAt85)")
+        assertEquals(0f, ChoreoGuard.evaluateLaneAt(outGain, 16.0), 1e-3f)
+        assertEquals(10.2, assertNotNull(script.vc105Rack).swapSec, 1e-6)
+
+        // Stem recipe (C4): OUT STEM_VOCALS stays open cleanly through outVocalReleaseSec then cosine fades
+        val c4 = requireNotNull(RecipeRegistry.builtIn("C4"))
+        val c4Base = fixture.plan(c4, DjLevel.CLUB)
+        val c4Plan = c4Base.copy(
+            recipeParams = c4Base.recipeParams + mapOf("outVocalReleaseSec" to 10.2, "vocalEntrySec" to 10.3),
+        )
+        val c4Stems = listOf(StemKind.VOCALS, StemKind.OTHER).map { stem ->
+            val reg = fixture.region(DeckTarget.OUT)
+            StemRegionRef(DeckTarget.OUT, stem, reg.trackId, reg.startMs, reg.endMs, sampleRateHz = fixture.sr)
+        }
+        val c4Script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(
+            RecipeInterpreter.compileFrozen(
+                recipe = c4,
+                plan = c4Plan,
+                geometry = fixture.geometry,
+                outRegion = fixture.region(DeckTarget.OUT),
+                inRegion = fixture.region(DeckTarget.IN),
+                stems = c4Stems,
+                useNoStemVariant = false,
+            ),
+        ).value
+        val outVoc = c4Script.envelopes.first { it.deck == DeckTarget.OUT && it.kind == EnvelopeKind.STEM_VOCALS }
+        val vocAt95 = ChoreoGuard.evaluateLaneAt(outVoc, 9.5)
+        assertTrue(vocAt95 > 0.9f, "Song A vocal stem must stay open until outVocalReleaseSec, got $vocAt95")
+        val vocAtRelease = ChoreoGuard.evaluateLaneAt(outVoc, 10.8)
+        assertEquals(0f, vocAtRelease, 1e-4f)
+
+        // PairPlanner also populates outVocalReleaseSec from lyricsOut
+        val req = PlannerRequest(
+            generation = 1L,
+            outTrack = outTrack,
+            inTrack = inTrack,
+            djLevel = DjLevel.CLUB,
+            positionMs = 120_000L,
+            lyricsOut = listOf(LyricSpanMs(startMs = 148_000L, endMs = 154_200L)),
+        )
+        val outcome = PairPlanner.plan(req)
+        val planned = assertIs<MixOutcome.Ok<TransitionPlanV1>>(outcome).value
+        assertEquals("8B", planned.incomingKeyCamelot)
+        assertFalse(planned.planId.isBlank())
+    }
+}

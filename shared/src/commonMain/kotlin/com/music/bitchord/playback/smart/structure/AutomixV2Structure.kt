@@ -24,7 +24,14 @@ object AutomixV2Structure {
     var minPhraseConfidence: Double = 0.35
 
     /** Optional learned model (All-In-One-style head on stems). Null = DSP only. */
+    @Volatile
     var model: StructureModel? = null
 
     const val VERSION: Int = 2
+
+    /**
+     * Cache-invalidation tag for vc105 StructureV2 upgrades (neural label override,
+     * self-similarity chorus clustering, false-ending blacklister, intro salience).
+     */
+    const val NEURAL_VERSION: String = "vc105-v1"
 }

@@ -19,7 +19,12 @@ class AuditionPlanDriverTest {
         assertFalse(fixture.script.exists(), "Planning-only success must not write an empty fake script")
         assertTrue(fixture.planOutput.exists())
         val refused = fixture.run("S1")
-        assertEquals(1, refused.first); assertTrue(refused.second.contains("Live geometry parity unavailable"))
+        assertEquals(1, refused.first)
+        assertTrue(
+            refused.second.contains("Fresh geometry requires full production analysis/maps") ||
+                refused.second.contains("Live geometry parity unavailable"),
+            refused.second,
+        )
         assertFalse(fixture.script.exists())
     }
 

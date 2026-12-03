@@ -6,7 +6,9 @@ import com.music.bitchord.djmix.core.contracts.TransitionScriptV1
 import com.music.bitchord.djmix.core.contracts.RecipeV2
 import com.music.bitchord.djmix.core.contracts.RenderGeometryV1
 import com.music.bitchord.djmix.core.contracts.FxCapability
+import com.music.bitchord.djmix.core.contracts.MixOutcome
 import com.music.bitchord.djmix.core.contracts.DeckTarget as CoreDeckTarget
+import com.music.bitchord.djmix.core.recipes.RecipeInterpreter
 import com.music.bitchord.djmix.core.recipes.ScriptExecutionGuard
 import com.music.bitchord.playback.djmix.PreparedPair
 import com.music.bitchord.playback.djmix.ChoreoScriptBuilder
@@ -797,27 +799,81 @@ class LoopMixSession private constructor(
                 if (needsOut) v2OutStems = ChoreoRendererBridge.attachStems(renderer, LoopMixRenderer.OUT, preparedOutStems)
                 if (needsIn) v2InStems = ChoreoRendererBridge.attachStems(renderer, LoopMixRenderer.IN, preparedInStems)
                 if ((needsOut && !v2OutStems) || (needsIn && !v2InStems)) {
-                    if (v2OutStems) ChoreoRendererBridge.detachStems(renderer, LoopMixRenderer.OUT)
-                    if (v2InStems) ChoreoRendererBridge.detachStems(renderer, LoopMixRenderer.IN)
-                    v2OutStems = false
-                    v2InStems = false
-                    val noStemScript = canonicalNoStemBackup
-                        ?: return refuse("canonical_no_stem_${canonicalNoStemBackupRefusal ?: "variant_unavailable"}")
-                    canonical = canonical.copy(script = noStemScript)
-                    canonicalNoStemFallback = true
+                    if (!v2OutStems) ChoreoRendererBridge.detachStems(renderer, LoopMixRenderer.OUT)
+                    if (!v2InStems) ChoreoRendererBridge.detachStems(renderer, LoopMixRenderer.IN)
+                    val survivingStems = canonical.script.stems.filter {
+                        (it.deck == CoreDeckTarget.OUT && v2OutStems) || (it.deck == CoreDeckTarget.IN && v2InStems)
+                    }
+                    val partialOutcome = if (survivingStems.isNotEmpty() && canonicalRecipe != null && canonicalPlan != null) {
+                        RecipeInterpreter.compileFrozen(
+                            recipe = canonicalRecipe,
+                            plan = canonicalPlan,
+                            geometry = canonical.geometry,
+                            outRegion = canonical.script.outRegion,
+                            inRegion = canonical.script.inRegion,
+                            stems = survivingStems,
+                            useNoStemVariant = false,
+                            availableCapabilities = FxCapability.fromMask(ChoreoRendererBridge.capabilities()),
+                            dropWindowMs = canonical.script.dropWindowMs,
+                        )
+                    } else null
+                    if (partialOutcome is MixOutcome.Ok) {
+                        canonical = canonical.copy(script = partialOutcome.value)
+                    } else {
+                        if (v2OutStems) ChoreoRendererBridge.detachStems(renderer, LoopMixRenderer.OUT)
+                        if (v2InStems) ChoreoRendererBridge.detachStems(renderer, LoopMixRenderer.IN)
+                        v2OutStems = false
+                        v2InStems = false
+                        val noStemScript = canonicalNoStemBackup
+                            ?: return refuse("canonical_no_stem_${canonicalNoStemBackupRefusal ?: "variant_unavailable"}")
+                        canonical = canonical.copy(script = noStemScript)
+                        canonicalNoStemFallback = true
+                    }
                 }
             } else if (allowStems && v2Chosen != null && v2 != null && v2Prep != null) {
                 if (v2Chosen.outUsesStems) v2OutStems = ChoreoRendererBridge.attachStems(renderer, LoopMixRenderer.OUT, v2.outStems)
                 if (v2Chosen.inUsesStems) v2InStems = ChoreoRendererBridge.attachStems(renderer, LoopMixRenderer.IN, v2.inStems)
                 if ((v2Chosen.outUsesStems && !v2OutStems) || (v2Chosen.inUsesStems && !v2InStems)) {
-                    if (v2OutStems) ChoreoRendererBridge.detachStems(renderer, LoopMixRenderer.OUT)
-                    if (v2InStems) ChoreoRendererBridge.detachStems(renderer, LoopMixRenderer.IN)
-                    v2OutStems = false
-                    v2InStems = false
-                    v2Script = ChoreoSessionGlue.withoutStems(
-                        v2Prep, effectivePlan, clock, sampleRate, outAnalysis, inAnalysis, sungOut, sungIn,
-                        plannedRecipe = RecipeId.fromCode(v2Chosen.recipeId),
-                    )
+                    val partialResult = if (v2OutStems || v2InStems) {
+                        ChoreoSessionGlue.choreograph(
+                            prep = v2Prep,
+                            plan = effectivePlan,
+                            clock = clock,
+                            sampleRate = sampleRate,
+                            outRegion = outRegion,
+                            inRegion = inRegion,
+                            outAnalysis = outAnalysis,
+                            inAnalysis = inAnalysis,
+                            sungOut = sungOut,
+                            sungIn = sungIn,
+                            preparedOutStems = if (v2OutStems) v2.outStems else null,
+                            preparedInStems = if (v2InStems) v2.inStems else null,
+                        )
+                    } else null
+                    val partialScript = partialResult?.script
+                    if (partialScript != null &&
+                        (!partialScript.outUsesStems || v2OutStems) &&
+                        (!partialScript.inUsesStems || v2InStems)
+                    ) {
+                        if (!partialScript.outUsesStems && v2OutStems) {
+                            ChoreoRendererBridge.detachStems(renderer, LoopMixRenderer.OUT)
+                            v2OutStems = false
+                        }
+                        if (!partialScript.inUsesStems && v2InStems) {
+                            ChoreoRendererBridge.detachStems(renderer, LoopMixRenderer.IN)
+                            v2InStems = false
+                        }
+                        v2Script = partialScript
+                    } else {
+                        if (v2OutStems) ChoreoRendererBridge.detachStems(renderer, LoopMixRenderer.OUT)
+                        if (v2InStems) ChoreoRendererBridge.detachStems(renderer, LoopMixRenderer.IN)
+                        v2OutStems = false
+                        v2InStems = false
+                        v2Script = ChoreoSessionGlue.withoutStems(
+                            v2Prep, effectivePlan, clock, sampleRate, outAnalysis, inAnalysis, sungOut, sungIn,
+                            plannedRecipe = RecipeId.fromCode(v2Chosen.recipeId),
+                        )
+                    }
                 }
             }
             if (preparedOnly && canonical == null && v2Script == null) {

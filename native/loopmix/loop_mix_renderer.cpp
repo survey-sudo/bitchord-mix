@@ -689,7 +689,14 @@ void Renderer::setSvfQ(int index, float q) {
   decks_[index].svfQ = q;
 }
 
+void Renderer::setVc105Rack(const vc105::RackConfig& config) {
+  if (config.profile == vc105::Profile::off) { rack_.reset(); return; }
+  if (!rack_) rack_ = std::make_unique<vc105::Rack>();
+  rack_->config = config;
+}
+
 void Renderer::prepare() {
+  if (rack_) setTruePeakCeilingDb(-1.f);
   limitGain_ = 1.f;
   // Preallocated sample-peak history ring; this is not a true-peak detector.
   {
@@ -797,6 +804,25 @@ void Renderer::prepare() {
   // AUTOMIX-V2(C): stems validation, FX/loudness state, beat grid (worker thread).
   // Must run before heldStartup pre-priming so deck.v2.stemsOn is already known.
   prepareV2();
+  rackTrace_.clear();
+  if (rack_) {
+    rack_->prepare(sampleRate_);
+    if (rack_->config.phraseEvidence && rack_->config.grace.enabled()) rackTrace_.resize(mixLeft_.size());
+    for (auto& deck : rackDeck_) deck.resize(mixLeft_.size());
+    for (auto& lane : tonalInput_) lane.resize(inLeft_.size());
+    for (auto& lane : tonalOutput_) lane.resize(outLeft_.size());
+    for (int index = 0; index < 2; ++index)
+      phaseNudge_[index].prepare(sampleRate_, rack_->config.phaseDelayMs[index]);
+  }
+  for (Deck& deck : decks_) {
+    deck.tonalStretch.reset();
+    if (rack_ && deck.v2.stemsOn) {
+      deck.tonalStretch = std::make_unique<signalsmith::stretch::SignalsmithStretch<float>>();
+      if (highQuality_) deck.tonalStretch->presetDefault(4, float(sampleRate_), true);
+      else deck.tonalStretch->presetCheaper(4, float(sampleRate_), true);
+      deck.tonalStretch->setFormantFactor(1.f, true);
+    }
+  }
 
   // Capture configuration is frozen by prepare(); post-prepare setCaptureEnabled is refused.
   // Allocation/clearing happens here (worker/setup thread), never on audio thread.
@@ -876,8 +902,7 @@ void Renderer::prepare() {
                 deck.read(first + i, seam, inLeft_[i], inRight_[i]);
               }
             }
-            float* seekInput[2] = {inLeft_.data(), inRight_.data()};
-            deck.stretch.outputSeek(seekInput, seekLength);
+            seekStretch(deck, seekLength, rate, activeFrame / sampleRate_, true);
             deck.readPos = double(first + seekLength);
             deck.heardPos = heardPos;
             deck.heard.store(deck.trackSecondsAt(heardPos, sampleRate_), std::memory_order_relaxed);
@@ -915,10 +940,21 @@ void Renderer::render(int64_t frame, float* interleaved, int frames) {
     std::fill(mixRight_.begin(), mixRight_.begin() + chunk, 0.f);
     // AUTOMIX-V2(C): per-deck overlap matching gains for this block (loudness only).
     if (loudnessOn_) loudnessPreBlock(frame + offset, chunk);
+    if (rack_) {
+      for (auto& deck : rackDeck_) std::fill_n(deck.data(), chunk, vc105::DeckSample{});
+    }
     for (Deck& deck : decks_) renderDeck(deck, frame + offset, chunk);
+    if (rack_) {
+      for (int i = 0; i < chunk; ++i) {
+        const auto sample = rack_->tick(rackDeck_[0][i], rackDeck_[1][i], double(frame + offset + i) / sampleRate_);
+        if (!rackTrace_.empty()) rackTrace_[i] = rack_->graceTrace;
+        mixLeft_[i] = sample.left;
+        mixRight_[i] = sample.right;
+      }
+    }
     // AUTOMIX-V2(C): summed-bus no-dip/no-bump guard, then the true-peak limiter.
     if (loudnessOn_) loudnessGuard(frame + offset, chunk);
-    if (truePeakExplicit_ || loudnessOn_) limitTruePeak(chunk);
+    if (rack_ || truePeakExplicit_ || loudnessOn_) limitTruePeak(chunk);
     else limit(chunk);
     for (int i = 0; i < chunk; ++i) {
       interleaved[2 * (offset + i)] = mixLeft_[i];
@@ -962,6 +998,23 @@ void Renderer::render(int64_t frame, float* interleaved, int frames) {
   }
 }
 
+void Renderer::seekStretch(Deck& deck, int length, double rate, double clock, bool held) {
+  float* drums[] = {inLeft_.data(), inRight_.data()};
+  auto seek = [&](auto& processor, float** input) {
+    if (held) processor.outputSeek(input, length);
+    else {
+      processor.reset();
+      processor.seek(input, length, rate);
+    }
+  };
+  seek(deck.stretch, drums);
+  if (deck.tonalStretch) {
+    float* tonal[] = {tonalInput_[0].data(), tonalInput_[1].data(), tonalInput_[2].data(), tonalInput_[3].data()};
+    deck.tonalStretch->setTransposeSemitones(rack_->config.pitchAt(int(&deck - decks_), clock));
+    seek(*deck.tonalStretch, tonal);
+  }
+}
+
 void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
   if (deck.finished || frames <= 0) return;
   const double sr = sampleRate_;
@@ -976,7 +1029,9 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
       const double fadeAt = deck.fadeOutAt.load(std::memory_order_relaxed);
       const bool fadeComplete = fadeAt >= 0.0 && deck.heardPos >= fadeAt + kFadeSeconds * sr;
       // Completed physical fade, vinyl brake / tape-stop / spinback, or beat-1 loop-roll stop.
-      if (!(deck.v2.brake.enabled && deck.v2.brake.done) &&
+      const bool gracefulComplete = rack_ && &deck == decks_ && rack_->config.grace.enabled() &&
+          blockStart >= rack_->config.grace.dryEnd();
+      if (!gracefulComplete && !(deck.v2.brake.enabled && deck.v2.brake.done) &&
           !fadeComplete &&
           !(deck.rollFxActive && deck.rollStopOnDownbeat && blockStart >= deck.rollReleaseMixSec)) {
         exitGateViolations_.fetch_add(1, std::memory_order_relaxed);
@@ -1051,13 +1106,7 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
           else deck.read(first + i, deckSeam, inLeft_[i], inRight_[i]);
         }
       }
-      float* seekInput[2] = {inLeft_.data(), inRight_.data()};
-      if (deck.heldStartup) {
-        deck.stretch.outputSeek(seekInput, seekLength);
-      } else {
-        deck.stretch.reset();
-        deck.stretch.seek(seekInput, seekLength, rate);
-      }
+      seekStretch(deck, seekLength, rate, activeFrameStart / sr, deck.heldStartup);
       deck.readPos = double(first + seekLength);
     }
     deck.started = true;
@@ -1067,6 +1116,9 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
   for (int i = 0; i < silentFrames; ++i) {
     outLeft_[i] = 0.f;
     outRight_[i] = 0.f;
+  }
+  if (deck.tonalStretch) {
+    for (auto& lane : tonalOutput_) std::fill_n(lane.data(), frames, 0.f);
   }
 
   // Where the block must end, heard: on the knots, or (past the last one) at
@@ -1188,6 +1240,13 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
     float* input[2] = {inLeft_.data(), inRight_.data()};
     float* output[2] = {outLeft_.data() + silentFrames, outRight_.data() + silentFrames};
     deck.stretch.process(input, inputSamples, output, activeFrames);
+    if (deck.tonalStretch) {
+      float* tonalIn[] = {tonalInput_[0].data(), tonalInput_[1].data(), tonalInput_[2].data(), tonalInput_[3].data()};
+      float* tonalOut[] = {tonalOutput_[0].data() + silentFrames, tonalOutput_[1].data() + silentFrames,
+                          tonalOutput_[2].data() + silentFrames, tonalOutput_[3].data() + silentFrames};
+      deck.tonalStretch->setTransposeSemitones(rack_->config.pitchAt(int(&deck - decks_), (frame + .5 * frames) / sr));
+      deck.tonalStretch->process(tonalIn, inputSamples, tonalOut, activeFrames);
+    }
   }
 
   // Pre-stretch Brake / Tape-Stop / Spinback: read pointer driven directly without time-stretch.
@@ -1396,6 +1455,16 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
     for (int i = 0; i < count; ++i) {
       const int n = at + i;
       const double tMix = double(frame + n) / sr;
+      if (rack_ && deck.tonalStretch) {
+        const auto index = &deck - decks_;
+        const auto& config = rack_->config;
+        if (config.phaseDelayMs[index] > 0) {
+          const double hold = config.phaseHoldSec >= 0. ? config.phaseHoldSec : config.endSec;
+          const float release = 1 - vc105::smooth(tMix, hold, std::min(deck.stopAt, hold + config.phaseReleaseSec));
+          const float ramp = index == 0 ? vc105::smooth(tMix, .03, .85) : 1;
+          phaseNudge_[index].tick(outLeft_[n], outRight_[n], tonalOutput_, n, ramp * release);
+        }
+      }
       float cancel = 1.f;
       if (fadeAt >= 0) {
         const double heard = silentFrames > 0
@@ -1425,8 +1494,11 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
           g = 0.f;
         }
       }
-      const float srcL = outLeft_[n];
-      const float srcR = outRight_[n];
+      const vc105::Stereo voice = deck.tonalStretch ? vc105::Stereo{tonalOutput_[2][n], tonalOutput_[3][n]} : vc105::Stereo{};
+      const float drumGain = deck.tonalStretch && !v2s.stemGain[1].empty() ?
+          std::clamp(v2s.stemGain[1].at(tMix), 0.f, 4.f) : 1.f;
+      const float srcL = outLeft_[n] * drumGain + (deck.tonalStretch ? tonalOutput_[0][n] + voice.left : 0.f);
+      const float srcR = outRight_[n] * drumGain + (deck.tonalStretch ? tonalOutput_[1][n] + voice.right : 0.f);
       const float frac = float(i) / float(count);
       if (loudnessOn_ && n >= silentFrames) {
         float referenceLeft = srcL;
@@ -1498,6 +1570,17 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
         float wetMul = 1.f;
         if (!deck.flangerWet.empty()) wetMul = deck.flangerWet.at(tMix);
         deck.flanger.applyEnv(l, r, wetMul, flangeL, flangeR, tMix, sr);
+      }
+      if (rack_) {
+        auto& sample = rackDeck_[&deck - decks_][n];
+        sample.dry = {(l + flangeL) * g, (r + flangeR) * g};
+        sample.hasVocal = deck.tonalStretch && v2s.stemHas[0];
+        sample.hasKick = deck.tonalStretch && v2s.stemHas[1];
+        sample.vocal = voice * g;
+        if (rack_->config.phraseEvidence) sample.voiceGuide = voice;
+        sample.kick = {outLeft_[n] * (drumGain * g), outRight_[n] * (drumGain * g)};
+        sample.phase = sample.hasKick ? vc105::Stereo{outLeft_[n], outRight_[n]} : vc105::Stereo{srcL, srcR};
+        continue;
       }
       float wetL = 0, wetR = 0;
       float send = 0.f;
@@ -1727,8 +1810,8 @@ void Deck::readStems(int64_t unwrapped, int seamSamples, double mixSec, const fl
 
 bool Renderer::setDeckStem(int index, int kind, const float* left, const float* right, int frames) {
   if (index < 0 || index > 1 || left == nullptr || right == nullptr || frames <= 0) return false;
-  if (kind == 3) return true;  // OTHER is derived from the dry region.
-  if (kind < 0 || kind > 2) return false;
+  if (kind == 3 && !rack_) return true;
+  if (kind < 0 || kind > 3) return false;
   DeckV2& v = decks_[index].v2;
   v.stemQL[kind].assign(size_t(frames), int16_t(0));
   v.stemQR[kind].assign(size_t(frames), int16_t(0));
@@ -1741,7 +1824,7 @@ bool Renderer::setDeckStem(int index, int kind, const float* left, const float* 
 void Renderer::clearDeckStems(int index) {
   if (index < 0 || index > 1) return;
   DeckV2& v = decks_[index].v2;
-  for (int k = 0; k < 3; ++k) {
+  for (int k = 0; k < 4; ++k) {
     v.stemQL[k].clear();
     v.stemQL[k].shrink_to_fit();
     v.stemQR[k].clear();
@@ -1968,7 +2051,7 @@ void Renderer::prepareV2() {
   for (Deck& deck : decks_) {
     DeckV2& v = deck.v2;
     bool any = false, sizesOk = true;
-    for (int k = 0; k < 3; ++k) {
+    for (int k = 0; k < (rack_ ? 4 : 3); ++k) {
       if (!v.stemHas[k]) continue;
       any = true;
       if (v.stemQL[k].size() != deck.left.size() || v.stemQR[k].size() != deck.left.size()) sizesOk = false;
@@ -2131,12 +2214,49 @@ void Renderer::fillStemInput(Deck& deck, int64_t from, int count, int64_t mixFra
       if (n >= available) {
         inLeft_[n] = 0.f;
         inRight_[n] = 0.f;
+        if (deck.tonalStretch) for (auto& lane : tonalInput_) lane[n] = 0.f;
         continue;
       }
       const float f = float(i) / float(m);
       for (int k = 0; k < 4; ++k) g[k] = ga[k] + (gb[k] - ga[k]) * f;
       const double mixSec = double(mixFrameBase + n) / sr;
-      deck.readStems(from + n, seam, mixSec, g, inLeft_[n], inRight_[n]);
+      if (!deck.tonalStretch) {
+        deck.readStems(from + n, seam, mixSec, g, inLeft_[n], inRight_[n]);
+        continue;
+      }
+      int64_t head = -1, tail = -1;
+      float headGain = 1, tailGain = 0;
+      const bool valid = deck.tapsPlain(from + n, seam, head, tail, headGain, tailGain);
+      std::array<vc105::Stereo, 4> stems{};
+      vc105::Stereo dry;
+      auto add = [&](int64_t index, float weight) {
+        const auto sample = size_t(index);
+        dry = dry + vc105::Stereo{deck.left[sample], deck.right[sample]} * weight;
+        for (int kind = 0; kind < 4; ++kind) if (v.stemHas[kind]) {
+          stems[kind] = stems[kind] + vc105::Stereo{v.stemScaleL[kind] * v.stemQL[kind][sample],
+                                                   v.stemScaleR[kind] * v.stemQR[kind][sample]} * weight;
+        }
+      };
+      if (valid) {
+        add(head, headGain);
+        if (tail >= 0) add(tail, tailGain);
+      }
+      const auto vocals = stems[0] * g[0];
+      const auto drums = stems[1];
+      const auto baseResidual = dry - stems[0] - stems[1] - stems[2];
+      const bool fullSet = v.stemHas[0] && v.stemHas[1] && v.stemHas[2] && v.stemHas[3];
+      float residualGain = *std::min_element(g, g + 4);
+      if (rack_ && rack_->config.grace.enabled()) {
+        const auto& grace = rack_->config.grace;
+        const double heardAt = (refFrame + (double(from + n) - refHeard) * invRate) / sr;
+        residualGain *= &deck == decks_ ? grace.outVoice(heardAt) : grace.inVoice(heardAt);
+      }
+      const auto other = fullSet ? stems[3] * g[3] + (baseResidual - stems[3]) * residualGain :
+          baseResidual * g[3];
+      const auto tonal = stems[2] * g[2] + other;
+      inLeft_[n] = drums.left; inRight_[n] = drums.right;
+      tonalInput_[0][n] = tonal.left; tonalInput_[1][n] = tonal.right;
+      tonalInput_[2][n] = vocals.left; tonalInput_[3][n] = vocals.right;
     }
   }
 }
@@ -2237,7 +2357,7 @@ int Renderer::truePeakDelayFrames() const {
 }
 
 int Renderer::limiterLatencyFrames() const {
-  return (truePeakExplicit_ || loudnessOn_) ? truePeakDelayFrames() : 0;
+  return (rack_ || truePeakExplicit_ || loudnessOn_) ? truePeakDelayFrames() : 0;
 }
 
 void Renderer::limitTruePeak(int frames) {

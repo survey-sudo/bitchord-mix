@@ -23,6 +23,20 @@ import kotlin.math.roundToLong
 import kotlin.math.sqrt
 
 /**
+ * Synced vocal lyric phrase span in track milliseconds (`startMs <= endMs`).
+ */
+@Serializable
+data class LyricSpanMs(
+    val startMs: Long,
+    val endMs: Long,
+) {
+    init {
+        require(startMs >= 0L) { "LyricSpanMs startMs must be >= 0, got $startMs" }
+        require(endMs >= startMs) { "LyricSpanMs endMs ($endMs) must be >= startMs ($startMs)" }
+    }
+}
+
+/**
  * Pure input request for [PairPlanner.plan] and [PairPlanner.planLastResortMusicalExit].
  * Contains no Android types, I/O handles, or system clock references.
  */
@@ -45,6 +59,8 @@ data class PlannerRequest(
     val tasteWeights: Map<String, Double> = emptyMap(),
     val outDecodeRangeMs: TimeRangeMs? = null,
     val inDecodeRangeMs: TimeRangeMs? = null,
+    val lyricsOut: List<LyricSpanMs> = emptyList(),
+    val lyricsIn: List<LyricSpanMs> = emptyList(),
 ) {
     init {
         require(generation >= 0L) { "generation must be non-negative, got $generation" }
@@ -726,6 +742,30 @@ internal object TrackSignalOps {
         return sum / (normA * normB + 1e-12)
     }
 
+    fun localOverlapStemFit(
+        outTrack: TrackAnalysisV3,
+        inTrack: TrackAnalysisV3,
+        exitMs: Long,
+        entryMs: Long,
+        overlapBars: Int,
+        outBarMs: Long,
+        inBarMs: Long,
+        allowPitchMorph: Boolean = false,
+    ): VocalChordConsonance.OverlapFit? {
+        val stemA = outTrack.structure.stemBarChroma
+        val stemB = inTrack.structure.stemBarChroma
+        if (stemA.isEmpty() || stemB.isEmpty() || overlapBars <= 0) return null
+        val pairs = ArrayList<Pair<com.music.bitchord.djmix.core.contracts.StemBarChroma, com.music.bitchord.djmix.core.contracts.StemBarChroma>>(overlapBars)
+        for (k in 0 until overlapBars) {
+            val outIdx = barIndexAtMs(outTrack, exitMs + k * outBarMs, outBarMs)
+            val inIdx = barIndexAtMs(inTrack, entryMs + k * inBarMs, inBarMs)
+            if (outIdx in stemA.indices && inIdx in stemB.indices) {
+                pairs += (stemA[outIdx] to stemB[inIdx])
+            }
+        }
+        return VocalChordConsonance.overlap(pairs, allowPitchMorph = allowPitchMorph)
+    }
+
     fun localOverlapHarmony(
         outTrack: TrackAnalysisV3,
         inTrack: TrackAnalysisV3,
@@ -735,6 +775,17 @@ internal object TrackSignalOps {
         outBarMs: Long,
         inBarMs: Long,
     ): Double? {
+        localOverlapStemFit(
+            outTrack = outTrack,
+            inTrack = inTrack,
+            exitMs = exitMs,
+            entryMs = entryMs,
+            overlapBars = overlapBars,
+            outBarMs = outBarMs,
+            inBarMs = inBarMs,
+            allowPitchMorph = false,
+        )?.let { return it.score }
+
         val chromaA = outTrack.structure.barChroma12
         val chromaB = inTrack.structure.barChroma12
         if (chromaA.isEmpty() || chromaB.isEmpty() || overlapBars <= 0) return null
@@ -751,6 +802,78 @@ internal object TrackSignalOps {
         if (count == 0) return null
         val meanCons = sumCons / count
         return ((meanCons + 0.60) / 1.60).coerceIn(0.0, 1.0)
+    }
+
+    /**
+     * Detects whether an outgoing vocal phrase straddles [pointMs] — using synced [lyrics] first
+     * when available, falling back universally to `syvenu` / [vocalPhraseEndAnchors] — and returns
+     * the phrase-complete end timestamp clamped within `[pointMs + 1, min(safeOutEndMs, pointMs + maxExtendMs)]`.
+     * Returns `null` when [pointMs] does not interrupt an active vocal phrase.
+     */
+    fun straddledVocalPhraseEndMs(
+        track: TrackAnalysisV3,
+        lyrics: List<LyricSpanMs>,
+        pointMs: Long,
+        maxExtendMs: Long = 4_000L,
+    ): Long? {
+        val safeEnd = safeOutEndMs(track)
+        if (pointMs < 0L || pointMs >= safeEnd || maxExtendMs <= 0L) return null
+        val ceiling = min(safeEnd, pointMs + maxExtendMs)
+
+        if (lyrics.isNotEmpty()) {
+            val sorted = lyrics.filter { it.endMs > it.startMs }.sortedBy { it.startMs }
+            val hitIdx = sorted.indexOfFirst { pointMs > it.startMs + 220L && pointMs < it.endMs - 160L }
+            if (hitIdx >= 0) {
+                var phraseEnd = sorted[hitIdx].endMs
+                var i = hitIdx + 1
+                while (i < sorted.size && sorted[i].startMs - phraseEnd <= 280L && sorted[i].endMs <= ceiling) {
+                    phraseEnd = sorted[i].endMs
+                    i++
+                }
+                return min(ceiling, phraseEnd + 80L).takeIf { it > pointMs }
+            }
+        }
+
+        val presence = track.vocalPresence50fps
+        if (presence.isNotEmpty()) {
+            val beforeMax = maxVocalInWindow(track, max(0L, pointMs - 240L), pointMs + 40L) ?: 0f
+            val afterMax = maxVocalInWindow(track, pointMs, min(safeEnd, pointMs + 240L)) ?: 0f
+            val atPoint = maxVocalInWindow(track, max(0L, pointMs - 80L), min(safeEnd, pointMs + 160L)) ?: 0f
+            if (beforeMax >= VOCAL_SILENT_THRESHOLD && afterMax >= VOCAL_SILENT_THRESHOLD && atPoint >= VOCAL_MID_LINE_THRESHOLD) {
+                val anchorEnd = vocalPhraseEndAnchors(track, pointMs, ceiling).firstOrNull { it > pointMs + 120L }
+                if (anchorEnd != null) {
+                    return min(ceiling, anchorEnd + 80L).takeIf { it > pointMs }
+                }
+                val startFrame = (pointMs / VOCAL_FRAME_MS).toInt().coerceIn(0, presence.lastIndex)
+                val endFrame = (ceiling / VOCAL_FRAME_MS).toInt().coerceIn(startFrame, presence.lastIndex)
+                var silentRun = 0
+                for (f in startFrame..endFrame) {
+                    if (presence[f] < VOCAL_SILENT_THRESHOLD) {
+                        silentRun++
+                        if (silentRun >= 6) {
+                            val clearMs = (f - 5L) * VOCAL_FRAME_MS
+                            if (clearMs > pointMs + 120L) return min(ceiling, clearMs + 40L)
+                            break
+                        }
+                    } else {
+                        silentRun = 0
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    fun isMidVocalPhraseCut(track: TrackAnalysisV3, lyrics: List<LyricSpanMs>, pointMs: Long): Boolean =
+        straddledVocalPhraseEndMs(track, lyrics, pointMs, maxExtendMs = 4_000L) != null
+
+    fun firstLeadVocalMsWithLyrics(track: TrackAnalysisV3, lyrics: List<LyricSpanMs>): Long? {
+        val stemLead = firstLeadVocalMs(track)
+        val lyricLead = lyrics.firstOrNull { it.endMs > it.startMs + 200L }?.startMs
+        return when {
+            stemLead != null && lyricLead != null -> min(stemLead, lyricLead)
+            else -> stemLead ?: lyricLead
+        }
     }
 
     fun sectionAt(track: TrackAnalysisV3, timeMs: Long): StructureSectionV3? =
