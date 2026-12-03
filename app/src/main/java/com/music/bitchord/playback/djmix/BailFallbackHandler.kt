@@ -954,7 +954,6 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost) {
                 AutomixTelemetry.event("mix.exit.violated", mapOf("site" to "retire", "gainDb" to RetireGuard.gainDb(player.volume)))
             }
             player.stop()
-            player.clearMediaItems()
             // This is the next transition's incoming player, and from its handoff
             // the session: a hold left on it would pause every track at its end.
             player.pauseAtEndOfMediaItems = false

@@ -99,8 +99,11 @@ import com.music.bitchord.playback.smart.TransitionTrackInfo
 import com.music.bitchord.playback.smart.deckSpeed
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.launch
 import kotlin.math.max
 import kotlin.math.roundToLong
 
@@ -1532,7 +1535,8 @@ class CrossfadeController(
         level: com.music.bitchord.playback.smart.choreo.DjLevel = AppSettings.automixDjLevel.value,
     ): PreparedPair? = prepCoordinator.frozenPreparedFor(outItem, inItem, generation, sampleRate, level)
 
-    private fun listenTo(target: ExoPlayer) = prepCoordinator.listenTo(target)
+    @JvmName("listenTo")
+    internal fun listenTo(target: ExoPlayer) = prepCoordinator.listenTo(target)
 
     private fun startAnalysisCollector() = prepAnalysisCoordinator.startAnalysisCollector()
 
@@ -2174,7 +2178,7 @@ class CrossfadeController(
         if (!player.isPlaying || !player.playWhenReady) return
         if (player.repeatMode == Player.REPEAT_MODE_ONE) return
         val nextIndex = player.nextMediaItemIndex
-        if (nextIndex == C.INDEX_UNSET || nextIndex >= player.mediaItemCount) return
+        if (nextIndex !in 0 until player.mediaItemCount || isSelfTransition(player.currentMediaItemIndex, nextIndex)) return
         val currentItem = player.currentMediaItem ?: return
         val nextItem = player.getMediaItemAt(nextIndex)
         if (currentItem.isVideoOrigin || nextItem.isVideoOrigin) return
@@ -2400,4 +2404,25 @@ class CrossfadeController(
 
 
 
+}
+
+internal fun isSelfTransition(currentIndex: Int, nextIndex: Int): Boolean =
+    currentIndex != C.INDEX_UNSET && currentIndex == nextIndex
+
+internal fun shouldBailOnTransition(reason: Int): Boolean =
+    reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED ||
+        reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK
+
+internal fun crossfadeHeadroom(incomingGain: Float, outgoingGain: Float): Float {
+    val sum = incomingGain.coerceAtLeast(0f) + outgoingGain.coerceAtLeast(0f)
+    return if (sum <= 1f) 1f else 1f / sum
+}
+
+internal fun shouldPrefetchMixWaves(viewOpen: Boolean): Boolean = viewOpen
+
+internal fun closeLoopRendererLater(scope: CoroutineScope, delayMs: Long, renderer: AutoCloseable) {
+    CoroutineScope(scope.coroutineContext + NonCancellable).launch {
+        delay(delayMs)
+        renderer.close()
+    }
 }

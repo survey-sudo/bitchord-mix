@@ -22,6 +22,8 @@ import com.music.bitchord.playback.TransitionFilters
 import kotlin.math.roundToInt
 import com.music.bitchord.playback.SleepTimer
 import com.music.bitchord.playback.TransitionFilterProcessor
+import com.music.bitchord.playback.StandbyQueueTransfer
+import com.music.bitchord.playback.isSelfTransition
 import com.music.bitchord.playback.loopmix.LoopMixRenderer
 import com.music.bitchord.playback.loopmix.LoopMixSession
 import com.music.bitchord.playback.loopmix.LoopRegion
@@ -501,7 +503,8 @@ internal class LoopArmDriver(
         }
         if (out === into) return refuse("same-player")
         val nextIndex = out.nextMediaItemIndex
-        if (nextIndex == C.INDEX_UNSET) return refuse("no-next-index")
+        if (nextIndex !in 0 until out.mediaItemCount) return refuse("no-next-index")
+        if (isSelfTransition(out.currentMediaItemIndex, nextIndex)) return refuse("self-transition")
         val outPort = host.loopPortOf(out) ?: return refuse("no-out-port")
         val inPort = host.loopPortOf(into) ?: return refuse("no-in-port")
         host.tempoEngine.endEase(clickless = false)
@@ -930,6 +933,11 @@ internal class LoopArmDriver(
         outPort: LoopMixPort,
         inPort: LoopMixPort,
     ) {
+        if (nextIndex !in 0 until out.mediaItemCount || isSelfTransition(out.currentMediaItemIndex, nextIndex)) {
+            closeSessionOffThread(session)
+            mixDriver?.loopFallBack("invalid-next-index")
+            return
+        }
         if (!session.claimForAttachment()) {
             mixDriver?.loopFallBack("prepared_session_retired")
             return
@@ -962,7 +970,7 @@ internal class LoopArmDriver(
         into.volume = 1f
         out.volume = 1f
         host.onBlendHeadroom(1f)
-        into.setMediaItems(items, nextIndex, (session.inStartTrack * 1000).roundToLong())
+        StandbyQueueTransfer.prepare(out, into, nextIndex, (session.inStartTrack * 1000).roundToLong(), items)
         items.getOrNull(nextIndex)?.let { item ->
             val after = into.nextMediaItemIndex
             val afterId = if (after == C.INDEX_UNSET) null else items.getOrNull(after)?.mediaId

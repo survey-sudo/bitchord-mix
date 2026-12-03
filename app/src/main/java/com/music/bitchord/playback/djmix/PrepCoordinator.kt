@@ -40,6 +40,8 @@ import kotlin.math.roundToLong
 import androidx.annotation.MainThread
 import androidx.annotation.OptIn
 import com.music.bitchord.playback.AutomixTelemetry
+import com.music.bitchord.playback.isSelfTransition
+import com.music.bitchord.playback.shouldBailOnTransition
 import com.music.bitchord.playback.MixDebug
 import com.music.bitchord.playback.isVideoOrigin
 
@@ -634,15 +636,14 @@ internal class PrepCoordinator(
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             if (!callbackAdmission()) return
             tempoEngine.cancelPendingSpeedChange()
-            when (reason) {
-                Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED -> bail()
-                Player.MEDIA_ITEM_TRANSITION_REASON_SEEK -> bail()
-                Player.MEDIA_ITEM_TRANSITION_REASON_AUTO -> {
+            when {
+                shouldBailOnTransition(reason) -> bail(force = true)
+                reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO -> {
                     if (!handedOff) cancelAutoMixVisual()
                     expireIdleOpportunity("natural-auto-advance")
                     this@PrepCoordinator.ranOutBeforeHandoff()
                 }
-                Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT -> {
+                reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT -> {
                     cancelAutoMixVisual()
                     expireIdleOpportunity("natural-repeat")
                 }
@@ -1022,18 +1023,9 @@ internal class PrepCoordinator(
             if (player.repeatMode == Player.REPEAT_MODE_ONE) return null
             val currentItem = player.currentMediaItem ?: return null
             val nextIndex = player.nextMediaItemIndex
-            if (nextIndex == C.INDEX_UNSET || nextIndex >= player.mediaItemCount) return null
+            if (nextIndex !in 0 until player.mediaItemCount || isSelfTransition(player.currentMediaItemIndex, nextIndex)) return null
             val nextItem = player.getMediaItemAt(nextIndex)
-            // A same-media pair is only mixable when it is two different adjacent queue
-            // occurrences (e.g. [A, A, B]): the outgoing occurrence's exit window and the
-            // incoming occurrence's entry window are different PCM regions of the same track.
-            // `REPEAT_MODE_ONE` above already excludes the one case where "next" is the same
-            // occurrence looping. Same-ID pairs stay refused so a duplicated entry cannot leave
-            // MixMachine PREPARING on a pair that never becomes mixable.
             val sameMediaDistinctOccurrence = nextItem.mediaId == currentItem.mediaId
-            if (sameMediaDistinctOccurrence &&
-                (nextIndex == player.currentMediaItemIndex || nextIndex == C.INDEX_UNSET)
-            ) return null
             if (currentItem.isVideoOrigin || nextItem.isVideoOrigin) return null
             val outDurMs = player.duration.takeIf { it != C.TIME_UNSET && it > 0L }
                 ?: queuedDurationMs(currentItem).takeIf { it > 0L }

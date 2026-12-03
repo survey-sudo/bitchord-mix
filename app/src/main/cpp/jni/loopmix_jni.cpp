@@ -107,6 +107,7 @@ JNIEXPORT void JNICALL
 Java_com_music_bitchord_playback_loopmix_LoopMixRenderer_nativeSetEnvelope(
     JNIEnv* env, jclass, jlong handle, jint index, jint kind, jdoubleArray times, jfloatArray values,
     jboolean exponential) {
+  if (env->ExceptionCheck() || times == nullptr || values == nullptr) return;
   Deck* deck = DeckOf(handle, index);
   if (deck == nullptr) return;
   Envelope* envelope = kind == 0 ? &deck->gain
@@ -122,10 +123,17 @@ Java_com_music_bitchord_playback_loopmix_LoopMixRenderer_nativeSetEnvelope(
                                      : bitchord::loopmix::v2Envelope(*deck, kind);
   if (envelope == nullptr) return;
   const jsize points = std::min(env->GetArrayLength(times), env->GetArrayLength(values));
-  envelope->times.resize(points);
-  envelope->values.resize(points);
-  env->GetDoubleArrayRegion(times, 0, points, envelope->times.data());
-  env->GetFloatArrayRegion(values, 0, points, envelope->values.data());
+  if (env->ExceptionCheck()) return;
+  std::vector<double> curveTimes(points);
+  std::vector<float> curveValues(points);
+  if (points > 0) {
+    env->GetDoubleArrayRegion(times, 0, points, curveTimes.data());
+    if (env->ExceptionCheck()) return;
+    env->GetFloatArrayRegion(values, 0, points, curveValues.data());
+    if (env->ExceptionCheck()) return;
+  }
+  envelope->times.swap(curveTimes);
+  envelope->values.swap(curveValues);
   envelope->exponential = exponential;
 }
 

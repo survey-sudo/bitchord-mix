@@ -13,6 +13,7 @@ import com.music.bitchord.djmix.core.machine.MixState
 import com.music.bitchord.djmix.core.machine.MixStateKind
 import com.music.bitchord.playback.AutoMixVisualFeed
 import com.music.bitchord.playback.AutomixTelemetry
+import com.music.bitchord.playback.closeLoopRendererLater
 import com.music.bitchord.playback.smart.RetireGuard
 import com.music.bitchord.playback.loopmix.LoopMixPort
 import com.music.bitchord.playback.MixDebug
@@ -588,8 +589,7 @@ internal class LoopMixDriver(
     fun closeLater(renderer: LoopMixRenderer) {
         // Raw retirement must never revisit session ports: they may already serve a newer session.
         if (host.mixExecutor.retireCaptureRenderer(renderer, LOOP_RENDERER_CLOSE_DELAY_MS)) return
-        // Never admitted: no process capture can be using this renderer. No cancelled-scope leak.
-        renderer.close()
+        closeLoopRendererLater(host.scope, LOOP_RENDERER_CLOSE_DELAY_MS, renderer)
     }
 
     fun closeSessionOffThread(session: LoopMixSession?) {

@@ -237,7 +237,8 @@ class AutomixReplanLifecycleTest {
             assertEquals("IDLE", get("phase").toString())
             assertSame(into, activeDeck)
             assertEquals(inId, activeDeck.player.currentMediaItem?.mediaId)
-            assertTrue("finish must retire the outgoing queue", out.items.isEmpty())
+            assertTrue("finish must stop the retired outgoing deck", out.stops >= 1)
+            assertEquals(Player.STATE_IDLE, out.player.playbackState)
         }
 
         override fun close() {
@@ -265,6 +266,8 @@ class AutomixReplanLifecycleTest {
         private val listeners = mutableSetOf<Player.Listener>()
         private val timeline = QueueTimeline { items }
         var seekCallbacks = 0
+            private set
+        var stops = 0
             private set
         private fun nextIndex() = (index + 1).takeIf { index >= 0 && it in items.indices } ?: C.INDEX_UNSET
         private fun positionInfo() = Player.PositionInfo(
@@ -325,7 +328,7 @@ class AutomixReplanLifecycleTest {
                     items.addAll(appended)
                     null
                 }
-                "stop" -> { state = Player.STATE_IDLE; null }
+                "stop" -> { stops++; state = Player.STATE_IDLE; null }
                 "clearMediaItems" -> { items.clear(); index = C.INDEX_UNSET; position = 0L; null }
                 "seekTo" -> {
                     val before = positionInfo()

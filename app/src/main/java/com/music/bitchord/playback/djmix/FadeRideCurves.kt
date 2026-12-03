@@ -5,6 +5,7 @@ import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
 import com.music.bitchord.playback.TransitionFilterProcessor
 import com.music.bitchord.playback.TransitionFilters
+import com.music.bitchord.playback.crossfadeHeadroom
 import com.music.bitchord.playback.smart.DjEffect
 import com.music.bitchord.playback.smart.FILTER_ECHO_AT
 import com.music.bitchord.playback.smart.FilterTransitionVariant
@@ -699,9 +700,9 @@ internal class FadeRideCurves(
 
         fun fallGain(progress: Float): Float = MixGain.fall(progress)
 
-        /** Floored blend headroom trim — a true-peak limiter handles overs, not a -3 dB dip. */
+        /** Shared trim for two independently rendered player outputs. */
         fun headroomFor(incomingGain: Float, outgoingGain: Float): Float =
-            MixGain.headroomTrim(incomingGain, outgoingGain)
+            crossfadeHeadroom(incomingGain, outgoingGain)
 
         /** Where the outgoing low-pass sits the instant a filter ride begins. */
         const val FILTER_ENTRY_HZ = 9_500.0

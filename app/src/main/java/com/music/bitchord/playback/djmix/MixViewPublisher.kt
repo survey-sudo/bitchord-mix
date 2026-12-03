@@ -13,6 +13,7 @@ import com.music.bitchord.data.settings.MixDeck
 import com.music.bitchord.data.settings.MixTransitionView
 import com.music.bitchord.data.settings.SmartAnalysis
 import com.music.bitchord.data.settings.TrackAnalysisState
+import com.music.bitchord.playback.shouldPrefetchMixWaves
 import com.music.bitchord.playback.smart.FilterTransitionVariant
 import com.music.bitchord.playback.smart.MixWaveform
 import com.music.bitchord.playback.smart.TrackAnalysis
@@ -223,6 +224,7 @@ internal class MixViewPublisher(private val host: MixViewHost) {
         wantOut: Boolean = true,
         wantIn: Boolean = true,
     ) {
+        if (!shouldPrefetchMixWaves(AppSettings.mixViewOpen.value)) return
         val span = (outEnd - outStart).coerceAtLeast(0.5)
         val pad = span * MIX_VIEW_CONTEXT + MIX_PREFETCH_PAD_SECONDS
         val outFrom = (outStart - pad).coerceAtLeast(0.0)

@@ -169,6 +169,8 @@ class TransitionFilterProcessor : BaseAudioProcessor() {
         targetMidGainDb = 0f
     }
 
+    val isEchoing: Boolean get() = echoEngaged
+
     val isFiltering: Boolean
         get() = targetLowPassHz < OPEN_HZ || targetHighPassHz > OFF_HZ ||
             currentLowPassHz < OPEN_HZ - SETTLED_HZ || currentHighPassHz > OFF_HZ + SETTLED_HZ ||

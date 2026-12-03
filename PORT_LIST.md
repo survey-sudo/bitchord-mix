@@ -1,4 +1,31 @@
-# Port list: upstream v1.9.1..v1.10 inside fork-owned paths
+# Port list: upstream v1.10..v1.10.1 inside fork-owned paths
+
+Upstream release: `f4170ce2e101b8550592bd301bc367dc74984a9a`. Fork baseline: `a1cde961`.
+Unlisted paths merge normally. The previous ledger is retained below for audit history.
+
+| Commit | Disposition |
+| --- | --- |
+| `d47d08ce` (SEC-14) | **Ported / already covered.** Added null checks to `TrackFeatures.nativeAnalyze`, `MelSpectrogram.nativeCompute`, and both vocal JNI array paths. `LoopMixRenderer.nativeSetEnvelope` checks both arrays and copies only their common length. The fork already guards `nativeSetDeck`'s sample and knot arrays and the stereo destination in `nativeRender`; retained those checks and the vc105 rack. |
+| `1d6915a0` (AUD-09/10) | **Ported.** `PrecisionAudioSink` requests dither only for non-PCM16 input encoded as PCM16. `TransitionFilterProcessor.isEchoing` lets merged `DspChain` engage the limiter for wet output; `PcmBoundary`, negotiation and precision tests merge normally. |
+| `20f878ae` (AUD-18) | **Ported.** `usb_transport.cpp` uses the ISO packet policy for frame-aligned transfer accounting, including short packets and DoP behavior. Kept the shared policy and tests and added the opt-in CMake target. |
+| `ff55aac2` (AUD-17) | **Ported.** `BCHORD_BUILD_NATIVE_TESTS` also exposes `usb_stream_test` without changing the default APK build. |
+| `4c36abdf` (AUD-18) | **Ported.** The USB transport qualifies the shared ISO packet policy names as in the tag. |
+| `78975c67` (AUD-17) | **Ported.** USB JNI rejects null buffers before reading Java array lengths. |
+| `f500ee90` (AUD-15) | **Ported.** `TrackFeatures.nativeResample` and `MelSpectrogram.nativeResample` reject null PCM before accessing it. |
+| `f838cd4a` (PBK-04) | **Ported.** Reject the same queue occurrence in conventional and smart scheduling, preparation, and native/classic arm guards. Distinct queue entries with the same media ID remain eligible. |
+| `3007a78e` (PBK-03) | **Ported / already covered.** Keep the fork's process-owned capture retirement for admitted renderers. Schedule delayed, cancellation-independent destruction for the unadmitted fallback. |
+| `612b9cf2` (PBK-09) | **Ported.** `MixViewPublisher` checks the actual popup-open state before scheduling waveform decoding. Opening during a classic blend can request missing waveforms. |
+| `af7fede9` (PBK-10) | **Ported.** The merged version-swap path calls the fork controller's exposed `listenTo`, which delegates to `PrepCoordinator` for idempotent detach/attach. |
+| `62dadccb` (PBK-02) | **Ported.** Classic overlap trim uses the reciprocal of the actual fader gain sum when that sum exceeds one. Native LoopMix retains the vc105 DSP rack and peak control. |
+| `f5946d88` (PBK-R1) | **Ported.** Invalidate stale standby on playlist replacement or a seek to a different queue item, including armed blends. Natural advance and append keep their existing paths. |
+| `43adba30` (PBK-06) | **Ported.** Added the advanced-planner regression for phase lock off, unrequested echo off, and outgoing tempo unchanged, without changing fork effect behavior. |
+| `64ee9afd` (PBK-07) | **Ported.** Retain the stopped deck timeline. Classic and native arm reuse a fully identical ordered queue; different entries or replacements force a full transfer. Smart visuals retain their immutable arm snapshot. |
+| `55f1b71b` | **Ported.** Removed the obsolete Musixmatch and PaxSenix entries from the fork README. LRCLIB and other remaining lyric providers stay available. |
+| `f0f704d6` | **Ported.** ISO accounting counts only accepted music, not padding; retained the strengthened native tests. Upstream-owned PCM grid, Bluetooth, DAC volume and exclusive-device fixes merge normally. |
+
+## Previous sync
+
+### Port list: upstream v1.9.1..v1.10 inside fork-owned paths
 
 Each commit below changed a file the fork owns. The merge KEPT the fork's version. For every row,
 read the upstream diff and re-implement its intent in the fork code (or tick 'not applicable' with a reason).

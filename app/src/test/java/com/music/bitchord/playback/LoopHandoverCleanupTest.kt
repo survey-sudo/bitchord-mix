@@ -1,6 +1,8 @@
 package com.music.bitchord.playback
 
+import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.exoplayer.ExoPlayer
 import com.music.bitchord.playback.loopmix.LoopMixPort
 import com.music.bitchord.playback.loopmix.LoopMixRenderer
@@ -33,12 +35,22 @@ class LoopHandoverCleanupTest {
         var onSeek: (() -> Unit)? = null
         val listeners = mutableListOf<Player.Listener>()
         var discontinuities = 0
+        val items = mutableListOf(
+            MediaItem.Builder().setMediaId("out").build(),
+            MediaItem.Builder().setMediaId("in").build(),
+        )
         val player: ExoPlayer = Proxy.newProxyInstance(
             ExoPlayer::class.java.classLoader, arrayOf(ExoPlayer::class.java),
         ) { proxy, method, args ->
             when (method.name) {
                 "equals" -> proxy === args?.get(0)
                 "hashCode" -> System.identityHashCode(proxy)
+                "getCurrentMediaItem" -> items.firstOrNull()
+                "getCurrentMediaItemIndex", "getCurrentPeriodIndex" -> 0
+                "getMediaItemCount" -> items.size
+                "getMediaItemAt" -> items[args!![0] as Int]
+                "getNextMediaItemIndex" -> if (items.size > 1) 1 else -1
+                "getCurrentTimeline" -> Timeline.EMPTY
                 "getPlaybackState" -> state
                 "getPlayWhenReady" -> ready
                 "setPlayWhenReady" -> { ready = args!![0] as Boolean; events.add("$name:play=$ready"); null }
@@ -211,7 +223,7 @@ class LoopHandoverCleanupTest {
             assertTrue(r.inn.seeks.isEmpty())
             assertTrue(r.out.seeks.isEmpty())
             assertTrue(r.inn.destructive.isEmpty())
-            assertEquals(listOf("stop", "clearMediaItems"), r.out.destructive)
+            assertEquals(listOf("stop"), r.out.destructive)
             assertTrue(mutedArmed)
             assertTrue(retiredDisarmed)
             assertEquals("IDLE", r.get("phase").toString())
@@ -233,7 +245,7 @@ class LoopHandoverCleanupTest {
             assertTrue(r.inn.destructive.isEmpty())
             assertEquals("IDLE", r.get("phase").toString())
             assertNull(r.get("tailLoopSession"))
-            assertEquals(listOf("stop", "clearMediaItems"), r.out.destructive)
+            assertEquals(listOf("stop"), r.out.destructive)
         }
     }
 
@@ -301,7 +313,7 @@ class LoopHandoverCleanupTest {
             assertTrue(r.inn.seeks.isEmpty())
             assertTrue(r.out.seeks.isEmpty())
             assertTrue(r.inn.destructive.isEmpty())
-            assertEquals(listOf("stop", "clearMediaItems"), r.out.destructive)
+            assertEquals(listOf("stop"), r.out.destructive)
             assertEquals("IDLE", r.get("phase").toString())
             assertEquals("loop-complete", r.completionReason)
             assertNull(r.get("loopRefusal"))

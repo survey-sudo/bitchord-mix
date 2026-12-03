@@ -32,6 +32,7 @@ import androidx.annotation.MainThread
 import androidx.annotation.OptIn
 import com.music.bitchord.playback.AutomixTelemetry
 import com.music.bitchord.playback.SleepTimer
+import com.music.bitchord.playback.isSelfTransition
 import com.music.bitchord.playback.isVideoOrigin
 
 
@@ -475,6 +476,7 @@ internal class TickEngine(private val host: TickEngineHost) {
                 beginSleepFadeOut(fade)
                 return
             }
+            if (isSelfTransition(player.currentMediaItemIndex, player.nextMediaItemIndex)) return
             holdAhead(player, duration)
             // Arm early: the standby has to open the incoming track and buffer to
             // its cue point, and that work has to be finished by the time the fade
@@ -510,7 +512,7 @@ internal class TickEngine(private val host: TickEngineHost) {
                 MixStateKind.PREPARING, MixStateKind.MOVED, MixStateKind.READY,
                 MixStateKind.ARMED, MixStateKind.LAST_RESORT,
             )
-            if (nextIndex == C.INDEX_UNSET || nextIndex >= player.mediaItemCount) {
+            if (nextIndex !in 0 until player.mediaItemCount || isSelfTransition(player.currentMediaItemIndex, nextIndex)) {
                 val mState = mixExecutor.currentState()
                 if (mState.pair != null && mState.stateKind in activePrepStates) {
                     mixExecutor.dispatch(MixEvent.QueueEdited(null, player.currentPosition.coerceAtLeast(0L)))
