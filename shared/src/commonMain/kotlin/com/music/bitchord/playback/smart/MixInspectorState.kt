@@ -113,6 +113,8 @@ data class MixInspectorState(
     val heroUpgradeOpen: Boolean = false,
     /** Distinct portfolio recipe ids, winner first, for Try Another Move. */
     val portfolioRecipeIds: List<String> = emptyList(),
+    /** Execution-owned readiness, independent of human-readable engine labels. */
+    val nativeSessionReady: Boolean = false,
 ) {
     val key: MixInspectorKey get() = MixInspectorKey(generation, current.mediaId, next.mediaId)
     val mixActive: Boolean get() = phase == MixInspectorPhase.RUNNING
@@ -139,6 +141,12 @@ object MixInspectorFeed {
 
     @Volatile
     private var remixAction: MixInspectorRemixAction? = null
+    @Volatile private var mixNowAction: MixInspectorRemixAction? = null
+
+    fun setMixNowAction(action: MixInspectorRemixAction?) { mixNowAction = action }
+
+    fun requestMixNow(key: MixInspectorKey): Boolean =
+        key == mutableState.value?.key && mixNowAction?.remixCurrentTransition(key) == true
 
     fun publish(value: MixInspectorState?) {
         // Snapshot the small lists: retaining an engine-owned mutable ranking

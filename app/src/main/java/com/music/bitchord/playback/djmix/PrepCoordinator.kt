@@ -19,6 +19,8 @@ import com.music.bitchord.djmix.core.machine.MixMachine
 import com.music.bitchord.djmix.core.machine.MixMachineConfig
 import com.music.bitchord.djmix.core.machine.MixState
 import com.music.bitchord.djmix.core.machine.PairKey
+import com.music.bitchord.djmix.core.planner.UpcomingTrackSummary
+import com.music.bitchord.playback.smart.AudioCriticalWindow
 import com.music.bitchord.playback.audio.bitperfect.BitPerfectOutput
 import com.music.bitchord.playback.loopmix.LoopMixPort
 import com.music.bitchord.playback.loopmix.LoopMixRenderer
@@ -1125,6 +1127,7 @@ internal class PrepCoordinator(
                 fallbackSeconds = fallbackSeconds,
                 lyricsOut = lyricSpans[currentItem.mediaId]?.cues.orEmpty().toList(),
                 lyricsIn = lyricSpans[nextItem.mediaId]?.cues.orEmpty().toList(),
+                upcomingTracks = upcomingAfter(player, nextIndex),
                 // The one extra track the warm-up is allowed to analyse: next+1,
                 // captured here on the player thread. PairPreparer admits it only
                 // after the current pair drains and below MODERATE heat.
@@ -1178,6 +1181,33 @@ internal class PrepCoordinator(
                     preparer.onTrackStart(req)
                 }
             }
+            val durationMs = player.duration
+            if (durationMs > 0L && player.currentPosition.toDouble() / durationMs >= PairPreparer.EARLY_STEM_PROGRESS &&
+                !AudioCriticalWindow.isActive()
+            ) {
+                preparer.onEarlyStemProgress(player.currentPosition / 1000.0, durationMs / 1000.0)
+            }
+        }
+    }
+
+    /** The three queued tracks after Song B. */
+    private fun upcomingAfter(player: Player, nextIndex: Int): List<UpcomingTrackSummary> {
+        with(host) {
+            val out = ArrayList<UpcomingTrackSummary>(3)
+            for (step in 1..3) {
+                val index = nextIndex + step
+                if (index !in 0 until player.mediaItemCount) break
+                val item = player.getMediaItemAt(index)
+                if (item.isVideoOrigin) continue
+                val analysis = analysisFor(item)
+                val energy = analysis.energyCurve.maxOfOrNull { it.energy.toFloat() }
+                out += UpcomingTrackSummary(
+                    trackId = item.mediaId,
+                    bpm = analysis.bpm,
+                    energy = energy,
+                )
+            }
+            return out
         }
     }
 }

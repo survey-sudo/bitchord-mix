@@ -54,6 +54,8 @@ data class PlanInput(
     val outDecodeRangeMs: TimeRangeMs? = null,
     val inDecodeRangeMs: TimeRangeMs? = null,
     val excludedRecipeIds: Set<String> = emptySet(),
+    /** Up to three tracks after this pair, for the set-arc look-ahead. */
+    val upcomingTracks: List<com.music.bitchord.djmix.core.planner.UpcomingTrackSummary> = emptyList(),
 )
 
 /** Selected transition geometry, concrete `LoopMix.Plan`, and frozen V1 contract for [PairPreparer]. */
@@ -104,12 +106,16 @@ class DefaultTransitionPlanSelector(
         val inDur = input.inTrack.durationSec.takeIf { it.isFinite() && it > 1.0 } ?: inA.duration
         val excludedRecipeIds = input.excludedRecipeIds + input.excludedRecipes.map { it.code }
         if (input.preferStraight && (!outA.isUsable || !inA.isUsable)) {
+            if (input.djLevel == DjLevel.FESTIVAL) return SelectedPlan(plan = null, fallbackReason = "mode_requires_analysis",
+                refusalReason = RefusalReason.WAITING_ON_ANALYSIS)
             val fallback = straightFallback(input) ?: return null
             val recipeId = fallback.transitionPlanV1?.recipeId ?: fallback.previewScript?.recipeId
             if (recipeId != null && recipeId in excludedRecipeIds) return SelectedPlan(
                 plan = null, fallbackReason = "straight_recipe_excluded:$recipeId",
                 refusalReason = RefusalReason.CHOREOGRAPHY_UNAVAILABLE,
             )
+            if (input.djLevel == DjLevel.CLUB && recipeId == "S5") return SelectedPlan(plan = null,
+                fallbackReason = "forbidden_mode_move:CLUB:S5", refusalReason = RefusalReason.CHOREOGRAPHY_UNAVAILABLE)
             return fallback
         }
 
@@ -134,6 +140,8 @@ class DefaultTransitionPlanSelector(
             inDecodeRangeMs = input.inDecodeRangeMs,
             lyricsOut = input.lyricsOut.toCoreLyricSpans(),
             lyricsIn = input.lyricsIn.toCoreLyricSpans(),
+            upcomingTracks = input.upcomingTracks,
+            deferAcousticVerification = true,
         )
 
         var excluded = excludedRecipeIds
@@ -305,7 +313,7 @@ private fun TrackAnalysisV3.snapshotForPlanner(): TrackAnalysisV3 = copy(
     ),
 )
 
-private fun List<LyricCue>.toCoreLyricSpans(): List<LyricSpanMs> =
+internal fun List<LyricCue>.toCoreLyricSpans(): List<LyricSpanMs> =
     filter { it.startSec.isFinite() && it.endSec.isFinite() && it.startSec >= 0.0 && it.endSec >= it.startSec }
         .map { cue ->
             val start = (cue.startSec * 1000.0).roundToLong().coerceAtLeast(0L)

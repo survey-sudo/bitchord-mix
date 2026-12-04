@@ -87,6 +87,14 @@ class TransitionPlannerCoreTest {
         assertEquals(RefusalReason.ENTRY_MID_VOCAL, requireRefused(PairPlanner.plan(PlannerRequest(3L, outClean, inVocal, djLevel = DjLevel.CLUB, positionMs = 0L, preferNoStemVariant = true))))
     }
 
+    @Test fun documentedFirstWordIsAValidDryEntryRatherThanAMidPhraseCut() {
+        val incoming = makeTrack("in-first-word", vocalFrames = List(6_000) { .8f }).copy(
+            lyricSpans = listOf(com.music.bitchord.djmix.core.contracts.LyricPhraseSpan(0, 2_000)))
+        val plan = requireOk(PairPlanner.plan(PlannerRequest(3, makeTrack("out-clean"), incoming,
+            djLevel = DjLevel.CLUB, positionMs = 0, preferNoStemVariant = true)))
+        assertEquals(0L, plan.frozenEntryMs)
+    }
+
     @Test
     fun blendableFestivalPairPicksMusicalRecipeNeverAbrupt() {
         val plan = requireOk(
@@ -99,7 +107,7 @@ class TransitionPlannerCoreTest {
             ),
         )
         assertTrue(plan.recipeId !in setOf("F2", "F7", "F9"), "Expected musical blend, got ${plan.recipeId}")
-        assertTrue(plan.topScores.size in 1..3)
+        assertTrue(plan.choreography?.technique?.festivalRecipeId == plan.recipeId)
         assertTrue(plan.placementReasons.isNotEmpty())
         assertEquals(1.0, CamelotKey.parse("8A")!!.compatibilityScore(CamelotKey.parse("8A")!!))
         assertEquals(0.88, CamelotKey.parse("8A")!!.compatibilityScore(CamelotKey.parse("9A")!!))
@@ -170,7 +178,7 @@ class TransitionPlannerCoreTest {
     }
 
     @Test
-    fun lowConfidenceFestivalSelectsTunnelOrFilterWashNeverBrake() {
+    fun lowConfidenceFestivalSelectsBoldLoopSlamNeverFilterWash() {
         val plan = requireOk(
             PairPlanner.plan(
                 PlannerRequest(
@@ -181,7 +189,7 @@ class TransitionPlannerCoreTest {
                 ),
             ),
         )
-        assertTrue(plan.recipeId == "F5" || plan.recipeId == "C2", "Expected F5 or C2, got ${plan.recipeId}")
+        assertEquals("F11", plan.recipeId)
     }
 
     @Test

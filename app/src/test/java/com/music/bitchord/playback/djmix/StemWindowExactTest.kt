@@ -20,8 +20,9 @@ class StemWindowExactTest {
             overlapStart = overlapStart,
             overlapEnd = overlapEnd,
         )
-        assertEquals(overlapStart - 1.5, plain.first, 1e-6)
-        assertEquals(overlapEnd + 1.5, plain.second, 1e-6)
+        assertEquals(overlapStart - StemWindowPlanner.STEM_OVERLAP_PAD_SEC, plain.first, 1e-6)
+        assertEquals(overlapEnd + StemWindowPlanner.STEM_OVERLAP_PAD_SEC, plain.second, 1e-6)
+        assertTrue(plain.second - plain.first in 16.0..24.0)
 
         val extended = StemWindowPlanner.exactStemWindow(
             regionStart = 80.0,
@@ -30,8 +31,8 @@ class StemWindowExactTest {
             overlapEnd = overlapEnd,
             extraEndSec = StemWindowPlanner.songAGracefulExtensionSec(true),
         )
-        assertEquals(overlapStart - 1.5, extended.first, 1e-6)
-        assertEquals(overlapEnd + 1.5 + 4.0, extended.second, 1e-6)
+        assertEquals(overlapStart - StemWindowPlanner.STEM_OVERLAP_PAD_SEC, extended.first, 1e-6)
+        assertEquals(overlapEnd + StemWindowPlanner.STEM_OVERLAP_PAD_SEC + 4.0, extended.second, 1e-6)
         assertEquals(0.0, StemWindowPlanner.songAGracefulExtensionSec(false), 0.0)
 
         val sampleRate = 8_000
@@ -53,10 +54,10 @@ class StemWindowExactTest {
             entryCueSec = 8.0,
             outExtraSec = 4.0,
         )
-        assertEquals(overlapStart - 1.5, outBounds!!.first, 1e-6)
-        assertEquals(overlapEnd + 1.5 + 4.0, outBounds.second, 1e-6)
-        assertEquals(8.0 - 1.5, inBounds!!.first, 1e-6)
-        val songBEnd = 8.0 + (overlapEnd - overlapStart) + 1.5
+        assertEquals(overlapStart - StemWindowPlanner.STEM_OVERLAP_PAD_SEC, outBounds!!.first, 1e-6)
+        assertEquals(overlapEnd + StemWindowPlanner.STEM_OVERLAP_PAD_SEC + 4.0, outBounds.second, 1e-6)
+        assertEquals(8.0 - StemWindowPlanner.STEM_OVERLAP_PAD_SEC, inBounds!!.first, 1e-6)
+        val songBEnd = 8.0 + (overlapEnd - overlapStart) + StemWindowPlanner.STEM_OVERLAP_PAD_SEC
         assertEquals(songBEnd, inBounds.second, 1e-6)
         assertTrue(inBounds.second - inBounds.first < outBounds.second - outBounds.first)
     }

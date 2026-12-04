@@ -461,6 +461,8 @@ sealed interface MixEvent {
         val plan: TransitionPlanV1,
         val generation: Long = plan.generation,
         val usedNoStemVariant: Boolean = false,
+        val userRequested: Boolean = false,
+        val mixNow: Boolean = false,
     ) : MixEvent {
         override val eventKind: MixEventKind get() = MixEventKind.PLAN_UPGRADE_READY
     }
@@ -503,6 +505,8 @@ sealed interface MixEvent {
          * that session when stems land before the commit lead.
          */
         val tier: RendererTier? = null,
+        /** Exact repaired plan measured by the prepared native session. */
+        val verifiedPlan: TransitionPlanV1? = null,
     ) : MixEvent {
         override val eventKind: MixEventKind get() = MixEventKind.RENDERER_PREPARED
     }

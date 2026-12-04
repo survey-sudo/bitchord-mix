@@ -27,19 +27,35 @@ object VocalChordConsonance {
      * Directional consonance for interval `d = (p - q + 12) % 12` where `p` is the vocal pitch
      * class and `q` is the instrumental pitch class.
      */
+    /**
+     * 12-semitone interval table. Major 7th and 9th stay musical color.
+     * Minor 2nd and tritone are clashes. All values sit in `(0, 1]`.
+     */
     val CONSONANCE: DoubleArray = doubleArrayOf(
-        1.0,   // 0: unison / octave
-        -1.0,  // 1: minor 2nd / b9
-        0.15,  // 2: major 2nd / 9th
-        0.5,   // 3: minor 3rd
-        0.8,   // 4: major 3rd
-        0.25,  // 5: perfect 4th
-        -0.6,  // 6: tritone
-        0.8,   // 7: perfect 5th
-        0.0,   // 8: minor 6th
-        0.45,  // 9: major 6th
-        0.25,  // 10: minor 7th
-        0.0,   // 11: major 7th
+        1.00, // 0: unison / octave
+        0.10, // 1: minor 2nd
+        0.74, // 2: major 2nd / 9th
+        0.82, // 3: minor 3rd
+        0.82, // 4: major 3rd
+        0.85, // 5: perfect 4th
+        0.22, // 6: tritone
+        0.92, // 7: perfect 5th
+        0.82, // 8: minor 6th
+        0.82, // 9: major 6th
+        0.68, // 10: minor 7th
+        0.72, // 11: major 7th
+    )
+
+    /** Below this best score the overlap still clashes inside the formant-safe shift range. */
+    const val MELODY_SWAP_SCORE: Double = 0.50
+
+    /** Unshifted color at or above this is left alone (a maj7/9th is not "fixed" into a unison). */
+    const val MUSICAL_COLOR_SCORE: Double = 0.68
+
+    data class HarmonyOption(
+        val bestShiftSemitones: Int,
+        val bestScore: Double,
+        val recommendMelodySwap: Boolean,
     )
 
     data class OverlapFit(
@@ -80,6 +96,40 @@ object VocalChordConsonance {
             }
         }
         return c
+    }
+
+    /**
+     * Scores outgoing vocal/melody chroma against incoming bass+chord chroma.
+     * Tries `0, ±1, ±2` formant-safe shifts. A maj7 or 9th that is already color
+     * stays unshifted. [HarmonyOption.recommendMelodySwap] is set when every
+     * shift still leaves a minor-2nd or tritone partial, or the best score
+     * stays under [MELODY_SWAP_SCORE].
+     */
+    fun evaluateHarmonyOptions(outChroma: List<Float>, inChroma: List<Float>): HarmonyOption {
+        val unshifted = chromaScore(outChroma, inChroma)
+        var bestShift = 0
+        var best = unshifted
+        var bestWorst = worstPartial(outChroma, inChroma)
+        if (unshifted.score < MUSICAL_COLOR_SCORE) {
+            for (shift in intArrayOf(1, -1, 2, -2)) {
+                val shifted = rotate(outChroma, shift)
+                val candidate = chromaScore(shifted, inChroma)
+                val worst = worstPartial(shifted, inChroma)
+                val betterScore = candidate.score > best.score + 1e-6
+                val sameScoreClearer = abs(candidate.score - best.score) <= 1e-6 && worst > bestWorst + 1e-6
+                if (betterScore || sameScoreClearer) {
+                    best = candidate
+                    bestShift = shift
+                    bestWorst = worst
+                }
+            }
+        }
+        val clashRemains = bestWorst <= CONSONANCE[6] + 1e-9 || best.score < MELODY_SWAP_SCORE
+        return HarmonyOption(
+            bestShiftSemitones = bestShift,
+            bestScore = best.score,
+            recommendMelodySwap = clashRemains,
+        )
     }
 
     /** Maps raw consonance `c` into a calibrated `0..1` harmony score (`mashup.rs::harmony01`). */
@@ -196,6 +246,39 @@ object VocalChordConsonance {
         val incTotal = abs(incumbent.outgoingSemitones) + incInAbs
         if (candTotal != incTotal) return candTotal < incTotal
         return abs(candidate.outgoingSemitones) < abs(incumbent.outgoingSemitones)
+    }
+
+    private data class ChromaScore(val score: Double)
+
+    /** Energy-weighted interval score of [vocal] over [accompaniment] chroma. Silent input scores 0. */
+    private fun chromaScore(vocal: List<Float>, accompaniment: List<Float>): ChromaScore {
+        val v = normalize12(vocal) ?: return ChromaScore(0.0)
+        val u = normalize12(accompaniment) ?: return ChromaScore(0.0)
+        var sum = 0.0
+        for (q in 0 until 12) {
+            if (u[q] <= 0.0) continue
+            for (p in 0 until 12) {
+                if (v[p] <= 0.0) continue
+                sum += v[p] * u[q] * CONSONANCE[(p + 12 - q) % 12]
+            }
+        }
+        return ChromaScore(sum)
+    }
+
+    /** Lowest interval that still carries energy on both sides. 1.0 when either side is empty. */
+    private fun worstPartial(vocal: List<Float>, accompaniment: List<Float>): Double {
+        val v = normalize12(vocal) ?: return 1.0
+        val u = normalize12(accompaniment) ?: return 1.0
+        var worst = 1.0
+        for (q in 0 until 12) {
+            if (u[q] < 0.05) continue
+            for (p in 0 until 12) {
+                if (v[p] < 0.05) continue
+                val interval = CONSONANCE[(p + 12 - q) % 12]
+                if (interval < worst) worst = interval
+            }
+        }
+        return worst
     }
 
     private fun normalize12(chroma: List<Float>): DoubleArray? {

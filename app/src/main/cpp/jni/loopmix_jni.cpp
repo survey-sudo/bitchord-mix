@@ -89,6 +89,7 @@ Java_com_music_bitchord_playback_loopmix_LoopMixRenderer_nativeSetDeck(
   if (!std::all_of(knotTimes.begin(), knotTimes.end(), [](double v) { return std::isfinite(v); }) ||
       !std::all_of(knotValues.begin(), knotValues.end(), [](double v) { return std::isfinite(v); })) return;
 
+  From(handle)->reset();
   deck->left = std::move(leftCopy);
   deck->right = std::move(rightCopy);
   deck->regionStart = regionStart;
@@ -119,7 +120,6 @@ Java_com_music_bitchord_playback_loopmix_LoopMixRenderer_nativeSetEnvelope(
       : kind == 6                    ? &deck->highDb
       : kind == 7                    ? &deck->flangerWet
       : kind == 8                    ? &deck->reverbSend
-                                     // AUTOMIX-V2(C): kinds 9..19 (stems, FX, brake, knob).
                                      : bitchord::loopmix::v2Envelope(*deck, kind);
   if (envelope == nullptr) return;
   const jsize points = std::min(env->GetArrayLength(times), env->GetArrayLength(values));
@@ -131,6 +131,13 @@ Java_com_music_bitchord_playback_loopmix_LoopMixRenderer_nativeSetEnvelope(
     if (env->ExceptionCheck()) return;
     env->GetFloatArrayRegion(values, 0, points, curveValues.data());
     if (env->ExceptionCheck()) return;
+  }
+  if (kind >= bitchord::loopmix::LR4_LOW_GAIN && kind <= bitchord::loopmix::ENERGY_GAIN) {
+    const float maximum = kind == bitchord::loopmix::HARMONIC_RISER_LEVEL ? 1.f : 4.f;
+    if (env->GetArrayLength(times) != env->GetArrayLength(values) ||
+        !std::is_sorted(curveTimes.begin(), curveTimes.end()) ||
+        !std::all_of(curveTimes.begin(), curveTimes.end(), [](double value) { return std::isfinite(value); }) ||
+        !std::all_of(curveValues.begin(), curveValues.end(), [maximum](float value) { return value >= 0.f && value <= maximum; })) return;
   }
   envelope->times.swap(curveTimes);
   envelope->values.swap(curveValues);
@@ -573,7 +580,8 @@ Java_com_music_bitchord_playback_loopmix_LoopMixRenderer_nativeSetVc105Rack(
 JNIEXPORT jboolean JNICALL
 Java_com_music_bitchord_playback_loopmix_LoopMixRenderer_nativeSetVc108Rack(
     JNIEnv*, jclass, jlong handle, jdouble beatSec, jfloat vocalUnmaskAmount,
-    jboolean truePeakLimiter, jlong vocalReleaseEndFrame) {
+    jboolean truePeakLimiter, jlong vocalReleaseEndFrame, jboolean unified, jfloat deckBAutoTrimDb,
+    jdouble postHandoverTrimGlideSec, jlong handoverFrame) {
   if (handle == 0) return JNI_FALSE;
   auto* renderer = From(handle);
   auto config = renderer->vc108RackSettings();
@@ -581,6 +589,10 @@ Java_com_music_bitchord_playback_loopmix_LoopMixRenderer_nativeSetVc108Rack(
   config.vocalUnmaskAmount = vocalUnmaskAmount;
   config.truePeakLimiter = truePeakLimiter == JNI_TRUE;
   config.vocalReleaseEndFrame = vocalReleaseEndFrame;
+  config.unified = unified == JNI_TRUE;
+  config.deckBAutoTrimDb = deckBAutoTrimDb;
+  config.postHandoverTrimGlideSec = postHandoverTrimGlideSec;
+  config.handoverFrame = handoverFrame;
   return renderer->setVc108Rack(config) ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -591,7 +603,8 @@ Java_com_music_bitchord_playback_loopmix_LoopMixRenderer_nativeSetVc108Deck(
     jfloat echoSend, jfloat echoReturn, jfloat echoBeats, jfloat echoFeedback,
     jfloat hallSend, jfloat hallReturn, jlong hallFreezeFrame,
     jlong rampStartFrame, jlong rampEndFrame, jdouble startRate, jdouble endRate,
-    jboolean sCurve, jfloat pitchSemitones) {
+    jboolean sCurve, jfloat pitchSemitones, jfloat vocalMatchDb, jfloat riserLevel,
+    jint riserPitchClass, jlong riserStartFrame, jlong riserEndFrame, jboolean splitTimelineLoopCarry) {
   if (env->ExceptionCheck() || handle == 0 || index < 0 || index > 1 || filterMode < 0 || filterMode > 3) return JNI_FALSE;
   auto* renderer = From(handle);
   auto config = renderer->vc108RackSettings();
@@ -618,6 +631,12 @@ Java_com_music_bitchord_playback_loopmix_LoopMixRenderer_nativeSetVc108Deck(
   deck.hallFreezeFrame = hallFreezeFrame;
   deck.tempoRamp = {rampStartFrame, rampEndFrame, startRate, endRate, sCurve == JNI_TRUE};
   deck.pitchSemitones = pitchSemitones;
+  deck.vocalMatchDb = vocalMatchDb;
+  deck.riserLevel = riserLevel;
+  deck.riserPitchClass = riserPitchClass;
+  deck.riserStartFrame = riserStartFrame;
+  deck.riserEndFrame = riserEndFrame;
+  deck.splitTimelineLoopCarry = splitTimelineLoopCarry == JNI_TRUE;
   return renderer->setVc108Rack(config) ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -628,16 +647,11 @@ Java_com_music_bitchord_playback_loopmix_LoopMixRenderer_nativeRenderAcousticPro
   try {
     const auto windows = From(handle)->renderAcousticProbe(startFrame, frameCount);
     if (windows.empty()) return nullptr;
-    constexpr size_t stride = 12;
     std::vector<jdouble> packed;
-    packed.reserve(stride * windows.size());
+    packed.reserve(bitchord::loopmix::AcousticProbeWindow::kStride * windows.size());
     for (const auto& window : windows) {
-      packed.push_back(jdouble(window.startFrame));
-      packed.push_back(window.frameCount);
-      for (const auto* lane : {&window.dryRms, &window.vocalRms, &window.subBassRms, &window.kickOnsetPeak})
-        packed.insert(packed.end(), lane->begin(), lane->end());
-      packed.push_back(window.summedLufs);
-      packed.push_back(window.truePeakDbtp);
+      const auto fields = window.pack();
+      packed.insert(packed.end(), fields.begin(), fields.end());
     }
     const auto count = static_cast<jsize>(packed.size());
     auto result = env->NewDoubleArray(count);

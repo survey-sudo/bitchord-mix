@@ -396,6 +396,9 @@ class AutomixReplanLifecycleTest {
             AppSettings.smartMixView.value = null
             AppSettings.smartMixPreview.value = null
             SleepTimer.afterTrack.value = false
+            // Process-global evidence cache: reset so a previous test's pair cannot
+            // bleed into this rig's "evidence must name the current pair" checks.
+            TransitionEvidenceCache.clear()
             Rig(scheduler).use(test)
         } finally {
             restore.forEach { it() }

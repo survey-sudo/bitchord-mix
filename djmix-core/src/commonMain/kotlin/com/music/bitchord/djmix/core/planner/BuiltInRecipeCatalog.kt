@@ -558,12 +558,12 @@ object BuiltInRecipeCatalog {
 
     val F10 = RecipeCatalogEntry(
         id = "F10",
-        displayName = "Echo freeze",
-        description = "Stutter-freeze echo on the final beat launching cleanly into the drop",
+        displayName = "Polyrhythmic Drop Bridge",
+        description = "3:2 or half/double lock with a tempo-locked echo into the drop",
         level = DjLevel.FESTIVAL,
         family = RecipeFamily.FX,
         abruptness = AbruptnessClass.PUNCHY,
-        fxTags = setOf(RecipeFxType.ECHO, RecipeFxType.GATE, RecipeFxType.LOOP, RecipeFxType.ROLL, RecipeFxType.SWEEP),
+        fxTags = setOf(RecipeFxType.ECHO),
         requiredStems = emptySet(),
         hasNoStemVariant = true,
         minGridConfidence = 0.50f,
@@ -574,7 +574,6 @@ object BuiltInRecipeCatalog {
         isCut = true,
         minOverlapBars = 4,
         genreAffinity = mapOf("DANCE" to 0.24, "POP" to 0.20, "HIPHOP" to 0.18),
-        enabled = false,
     )
 
     val F11 = RecipeCatalogEntry(

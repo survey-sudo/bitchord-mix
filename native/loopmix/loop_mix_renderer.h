@@ -14,13 +14,14 @@
 
 #include <atomic>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <vector>
 
 #include "loopmix/dj_fx.h"
 #include "loopmix/phrase_isolator.h"
 #include "loopmix/vc105_fx_rack.h"
-#include "loopmix/vc108_fx_rack.h"
+#include "loopmix/club_dsp_rack.h"
 #include "signalsmith-stretch/signalsmith-stretch.h"
 
 namespace bitchord::loopmix {
@@ -60,6 +61,11 @@ struct Vc108DeckSettings {
   float hallSend = 0;
   float hallReturn = 0;
   int64_t hallFreezeFrame = -1;
+  float vocalMatchDb = 0;
+  float riserLevel = 0;
+  int riserPitchClass = 0;
+  int64_t riserStartFrame = 0, riserEndFrame = 0;
+  bool splitTimelineLoopCarry = false;
 };
 
 struct Vc108RackSettings {
@@ -70,17 +76,27 @@ struct Vc108RackSettings {
   bool truePeakLimiter = false;
   /** Outgoing deck only. Absolute mix frame where the natural vocal starts its 450 ms fade. -1 disables. */
   int64_t vocalReleaseEndFrame = -1;
+  bool unified = false;
+  float deckBAutoTrimDb = 0;
+  double postHandoverTrimGlideSec = 0;
+  int64_t handoverFrame = -1;
 
   bool enabled() const;
   bool valid() const;
 };
 
 struct AcousticProbeWindow {
+  static constexpr int kStride = 16;
   int64_t startFrame = 0;
   int frameCount = 0;
   std::array<double, 2> dryRms{}, vocalRms{}, subBassRms{}, kickOnsetPeak{};
+  double summedSubBassRms = 0;
+  double kickLagMs = std::numeric_limits<double>::quiet_NaN();
+  double harmonicRoughness = 0;
   double summedLufs = -120;
   double truePeakDbtp = -120;
+  double contextFlag = 0;
+  std::array<double, kStride> pack() const;
 };
 
 /** A piecewise-linear automation curve over mix time (seconds since t0). */
@@ -254,14 +270,13 @@ struct SweepConfig {
  * envelope is used, so a vc80 script renders bit-identically.
  */
 struct DeckV2 {
-  // Stems: VOCALS, DRUMS, BASS stored as int16 + per-channel scale, aligned to
+  // Stems: VOCALS, DRUMS, BASS stored as int16 + scale per stereo stem, aligned to
   // the region. The legacy path derives OTHER as dry - (V + D + B), so the deck
   // renders gO*dry + sum_k (g_k - gO)*stem_k, which is the dry region exactly
   // when every stem gain is 1 (the terms vanish), and needs 25 % less memory.
   bool stemHas[4] = {};
   std::vector<int16_t> stemQL[4], stemQR[4];
-  float stemScaleL[4] = {};
-  float stemScaleR[4] = {};
+  float stemScale[4] = {};
   /** Linear stem gains (KIND_STEM_VOCALS..OTHER), evaluated at the time the input is heard. */
   Envelope stemGain[4];
   bool stemsOn = false;  // validated in prepare()
@@ -294,6 +309,12 @@ struct DeckV2 {
 };
 
 struct Deck {
+  enum class TransportMode : uint8_t {
+    kStretch,
+    kUnity,
+    kHermite,
+  };
+
   // The decoded region, planar, at the renderer's rate.
   std::vector<float> left;
   std::vector<float> right;
@@ -329,6 +350,13 @@ struct Deck {
   Envelope flangerWet;
   /** djmix24 0..1 send into the reverb wash. */
   Envelope reverbSend;
+  std::array<Envelope, 4> lr4Gain;
+  Envelope harmonicRiserLevel;
+  Envelope energyGain;
+  bool dynamicLr4 = false;
+  bool clubRoll = false;
+  int64_t clubRollSource = 0, clubRollLimit = 0;
+  double clubRollBeatSamples = 0;
   /** djmix24 beat-quantized tightening EDM buildup loop roll. */
   bool loopRoll = false;
   double rollStartMixSec = 0.0;
@@ -363,21 +391,20 @@ struct Deck {
   // Stretch state is configured/held-start primed in prepare(), then advanced
   // by render(); all mutable playback state is otherwise render-thread only.
   signalsmith::stretch::SignalsmithStretch<float> stretch;
-  std::unique_ptr<signalsmith::stretch::SignalsmithStretch<float>> probeStretch;
-  std::unique_ptr<signalsmith::stretch::SignalsmithStretch<float>> tonalStretch;
-  auto& activeStretch() { return probeStretch ? *probeStretch : stretch; }
-  const auto& activeStretch() const { return probeStretch ? *probeStretch : stretch; }
+  auto& activeStretch() { return stretch; }
+  const auto& activeStretch() const { return stretch; }
   ApproachTempoRamp approachRamp;
   double rampStartPosition = 0;
   double rampLeadOffset = 0;
-  bool separateStemBuses = false;
-  bool separateBass = false;
+  bool splitTimeline = false;
   bool gracefulVocal = false;
   bool started = false;
   bool finished = false;
   bool heldStartup = false;
   bool heldPrimed = false;
   int64_t heldPreparedFrame = 0;
+  /** Prepared transport path: zero-latency direct read for unity/small tempo moves. */
+  TransportMode transportMode = TransportMode::kStretch;
   double readPos = 0;      // unwrapped region samples, the next input sample to feed
   double heardPos = 0;     // unwrapped region samples heard at the end of the last block
   double lastKnotHeard = 0;
@@ -426,11 +453,22 @@ struct Deck {
   /** Stem-weighted read; [gains] = V, D, B, O. All-unity gains take the plain dry read (bit-identical). */
   void readStems(int64_t unwrapped, int seamSamples, double mixSec, const float* gains, float& leftOut,
                  float& rightOut) const;
+  vc108::Stereo stemAt(int kind, int64_t position) const;
+  vc108::Stereo stemGuide(int kind, int64_t position, int seam, double mixSec) const;
+  int64_t loopEndAt(double mixSec) const;
 };
 
 /** AUTOMIX-V2(C): the v2 envelope for [kind] (9..19), or nullptr. */
+enum ClubLaneKind {
+  LR4_LOW_GAIN = 20, LR4_LOW_MID_GAIN = 21, LR4_HIGH_MID_GAIN = 22, LR4_AIR_GAIN = 23, HARMONIC_RISER_LEVEL = 24, ENERGY_GAIN = 25,
+};
+
 inline Envelope* v2Envelope(Deck& d, int kind) {
   switch (kind) {
+    case LR4_LOW_GAIN: case LR4_LOW_MID_GAIN: case LR4_HIGH_MID_GAIN: case LR4_AIR_GAIN:
+      return &d.lr4Gain[kind - LR4_LOW_GAIN];
+    case HARMONIC_RISER_LEVEL: return &d.harmonicRiserLevel;
+    case ENERGY_GAIN: return &d.energyGain;
     case v2::KIND_STEM_VOCALS: return &d.v2.stemGain[0];
     case v2::KIND_STEM_DRUMS: return &d.v2.stemGain[1];
     case v2::KIND_STEM_BASS: return &d.v2.stemGain[2];
@@ -449,6 +487,8 @@ inline Envelope* v2Envelope(Deck& d, int kind) {
 class Renderer {
  public:
   Renderer(int sampleRate);
+  ~Renderer();
+  void reset();
 
   Deck& deck(int index) { return decks_[index]; }
   int sampleRate() const { return sampleRate_; }
@@ -612,14 +652,19 @@ class Renderer {
 
  private:
   void renderDeck(Deck& deck, int64_t frame, int frames);
+  bool clubConfigured() const;
   void prepareVc108();
+  void prepareTransportModes();
   void mixVc108Returns(int64_t frame, int frames);
   void seekStretch(Deck& deck, int length, double rate, double clock, bool held);
   void limit(int frames);
   // AUTOMIX-V2(C)
   void prepareV2();
   void fillStemInput(Deck& deck, int64_t from, int count, int64_t mixFrameBase, double refFrame, double refHeard,
-                     double rate, int available);
+                     double rate, int available, bool useHeardClock = false);
+  float clubInputGain(int index, double mixSec) const;
+  double clubHandoverSec() const;
+  void lockAudioBuffers();
   void loudnessPreBlock(int64_t frame, int frames);
   void loudnessGuard(int64_t frame, int frames);
   int truePeakDelayFrames() const;
@@ -637,18 +682,19 @@ class Renderer {
   std::unique_ptr<vc105::Rack> rack_;
   std::array<std::vector<vc105::DeckSample>, 2> rackDeck_;
   std::vector<vc105::GraceTrace> rackTrace_;
-  std::array<std::vector<float>, 4> tonalInput_, tonalOutput_;
-  std::array<std::vector<float>, 2> bassInput_, bassOutput_;
   std::array<vc105::PhaseNudge, 2> phaseNudge_;
   struct Vc108DeckSample {
-    vc108::Stereo dry, vocal, echoSend, hallSend;
+    vc108::Stereo dry, vocal, echoSend, hallSend, auxWet, rollReference;
+    float sendPower = 0;
   };
   struct Vc108DeckFx {
     vc108::LR4Isolator isolator;
     vc108::ClubSvfFilter filter;
     vc108::DubEchoUnit echo;
     vc108::HallFreezeReverb hall;
-    double logFilterStart = 0, logFilterEnd = 0;
+    vc108::HarmonicNoiseRiser riser;
+    float logFilterStart = 0, logFilterEnd = 0;
+    float rollSourcePower = 0, rollDryPower = 0, rollRiserPower = 0;
   };
   Vc108RackSettings vc108Config_;
   bool vc108Active_ = false;
@@ -657,9 +703,14 @@ class Renderer {
   double vc108BeatSec_ = .5;
   std::array<Vc108DeckFx, 2> vc108Fx_;
   std::array<std::vector<Vc108DeckSample>, 2> vc108Deck_;
+  std::array<std::vector<vc108::Stereo>, 2> probeDrums_;
   vc108::Biquad vc108Kick_, vc108Presence_;
   vc108::VocalUnmaskEq vc108Unmask_;
   vc108::LookaheadTruePeakLimiter vc108Limiter_;
+  float wetDryPower_ = 0, wetPower_ = 0, wetCrossPower_ = 0, wetFollow_ = 0, wetRelease_ = 0;
+  float wetKick_ = 0, wetKickRelease_ = 0;
+  std::array<std::pair<const void*, size_t>, 16> lockedAudio_{};
+  size_t lockedCount_ = 0;
   // Legacy input history; limit() detects sample peaks within each callback.
   std::vector<float> limitRingL_, limitRingR_;
   int limitRingPos_ = 0;

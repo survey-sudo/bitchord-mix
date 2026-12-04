@@ -1,6 +1,7 @@
 package com.music.bitchord.djmix.core.recipes
 
 import com.music.bitchord.djmix.core.contracts.DeckTarget
+import com.music.bitchord.djmix.core.contracts.DjLevel
 import com.music.bitchord.djmix.core.contracts.DjTechnique
 import com.music.bitchord.djmix.core.contracts.EnvelopeKind
 import com.music.bitchord.djmix.core.contracts.MixOutcome
@@ -8,6 +9,8 @@ import com.music.bitchord.djmix.core.contracts.StemKind
 import com.music.bitchord.djmix.core.contracts.StemRegionRef
 import com.music.bitchord.djmix.core.contracts.TransitionScriptV1
 import com.music.bitchord.djmix.core.contracts.Vc108Choreography
+import com.music.bitchord.djmix.core.contracts.Vc109LaneKind
+import com.music.bitchord.djmix.core.contracts.InstrumentalBedCarry
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
@@ -16,6 +19,59 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class Vc108RackCompilerTest {
+    @Test fun measuredIncomingCorrectionsLargerThanTwentyMsKeepAdvancingKnots() {
+        val fixture = CanonicalFixture(release = 32.0, hold = 12.0)
+        val recipe = assertNotNull(RecipeRegistry.builtIn("C2"))
+        for (nudge in listOf(-75.0, 35.0, 75.0)) {
+            val plan = fixture.plan(recipe).copy(recipeParams = mapOf("clubEngine" to 1.0, "incomingHoldSec" to 12.0),
+                choreography = Vc108Choreography(DjTechnique.HALF_DOUBLE_TIME_LOCK,
+                    approachSeconds = 12.0, incomingSourceNudgeMs = nudge))
+            val geometry = RecipeInterpreter.freezeVc108DeckRates(plan, fixture.geometry, fixture.sr)
+            val advancing = geometry.inbound.knotFrames.zip(geometry.inbound.knotPositions).filter { it.first >= 12.0 * fixture.sr }
+            assertTrue(advancing.zipWithNext().all { (a, b) -> b.first > a.first && b.second > a.second })
+            val compiled = RecipeInterpreter.compileFrozen(recipe, plan, geometry,
+                fixture.region(DeckTarget.OUT, geometry), fixture.region(DeckTarget.IN, geometry))
+            assertIs<MixOutcome.Ok<TransitionScriptV1>>(compiled, "$nudge: $compiled")
+        }
+    }
+
+    @Test fun realStemShuffleRetainsTheBedUntilDistinctAudibleLayerExchanges() {
+        val fixture = CanonicalFixture()
+        val technique = DjTechnique.STAGGERED_STEM_SHUFFLE
+        val recipe = assertNotNull(RecipeRegistry.builtIn(assertNotNull(technique.festivalRecipeId)))
+        val plan = fixture.plan(recipe, DjLevel.FESTIVAL).copy(recipeParams = mapOf("clubEngine" to 1.0),
+            choreography = Vc108Choreography(technique, melodySwap = true, bassSwap = true))
+        val geometry = RecipeInterpreter.freezeVc108DeckRates(plan, fixture.geometry, fixture.sr)
+        val stems = DeckTarget.entries.flatMap { deck ->
+            val region = fixture.region(deck, geometry)
+            StemKind.entries.map { kind -> StemRegionRef(deck, kind, region.trackId, region.startMs, region.endMs, sampleRateHz = fixture.sr) }
+        }
+        val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(RecipeInterpreter.compileFrozen(recipe, plan, geometry,
+            fixture.region(DeckTarget.OUT, geometry), fixture.region(DeckTarget.IN, geometry), stems)).value
+        val outgoing = script.envelopes.filter { it.deck == DeckTarget.OUT }
+        val drums = outgoing.single { it.kind == EnvelopeKind.STEM_DRUMS }
+        val other = outgoing.single { it.kind == EnvelopeKind.STEM_OTHER }
+        assertEquals(1f, other.values.first())
+        assertTrue(other.timesSec[1] > plan.overlapDurationMs / 2_000.0,
+            "Muting OTHER at 20ms erased the only accompaniment in a beatless source")
+        assertTrue(drums.timesSec[1] < other.timesSec[1], "Stems must exchange at different musical stages")
+    }
+
+    @Test fun repairedBassOwnershipAndZeroStrikeKeepCanonicalSpliceNeutral() {
+        val fixture = CanonicalFixture()
+        val recipe = assertNotNull(RecipeRegistry.builtIn("S4"))
+        for (owner in DeckTarget.entries) {
+            val move = Vc108Choreography(DjTechnique.BREATH_CROSSFADE, soleBassOwner = owner)
+            val plan = fixture.plan(recipe).copy(swapDownbeatMs = fixture.plan(recipe).frozenExitMs,
+                choreography = move, recipeParams = mapOf("clubEngine" to 1.0))
+            val curves = ClubEngineCurves(plan, move)
+            assertTrue(curves.rackLanes(DeckTarget.OUT).all { it.values.first() == 1f },
+                "Repair must not cut the outgoing spectrum at the frozen splice")
+            assertTrue(curves.rackLanes(DeckTarget.IN).all { it.values.last() == 1f },
+                "Temporary sole-bass ownership must release before player handover")
+        }
+    }
+
     @Test
     fun gracefulVocalReleaseCompilesWithTwoStemAndSplitTimeline() {
         for (loop in listOf(false, true)) {
@@ -26,9 +82,11 @@ class Vc108RackCompilerTest {
                 StemRegionRef(out.deck, kind, out.trackId, out.startMs, out.endMs, sampleRateHz = fixture.sr)
             }
             val finish = 7_100L
-            val move = if (loop) DjTechnique.SPLIT_TIMELINE_LOOP_CARRY else DjTechnique.GRACEFUL_RELEASE_V2
+            val move = if (loop) DjTechnique.SPLIT_TIMELINE_LOOP_CARRY_V2 else DjTechnique.GRACEFUL_RELEASE_V2
             val plan = fixture.plan(recipe).copy(choreography = Vc108Choreography(move,
-                vocalFinishOffsetMs = finish, requiresVocalStem = true))
+                vocalFinishOffsetMs = finish, requiresVocalStem = true,
+                bedCarry = InstrumentalBedCarry(0, 16).takeIf { loop }),
+                recipeParams = if (loop) mapOf("clubEngine" to 1.0) else emptyMap())
             val result = RecipeInterpreter.compileFrozen(recipe, plan, fixture.geometry, out,
                 fixture.region(DeckTarget.IN), stems)
             val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(result, "$move: $result").value
@@ -39,6 +97,61 @@ class Vc108RackCompilerTest {
             assertTrue(rack.outgoing.echoReturn > 0f)
             assertEquals(loop, script.renderGeometry!!.out.loopEndFrame > script.renderGeometry.out.loopStartFrame)
             assertTrue(script.envelopes.none { it.deck == DeckTarget.OUT && it.kind == EnvelopeKind.STEM_VOCALS })
+        }
+    }
+
+    @Test
+    fun allEightFlagshipMovesCompileWithoutStemsAndDriveTheNativeRack() {
+        val moves = DjTechnique.entries.filter { it.festivalRecipeId != null }
+        assertEquals(8, moves.size)
+        val signatures = mutableSetOf<String>()
+        for (move in moves) {
+            val fixture = CanonicalFixture()
+            val recipe = assertNotNull(RecipeRegistry.builtIn(assertNotNull(move.festivalRecipeId)))
+            val plan = fixture.plan(recipe, DjLevel.FESTIVAL).copy(recipeParams = mapOf("clubEngine" to 1.0),
+                choreography = Vc108Choreography(move, bassSwap = true, deckBAutoTrimDb = -7f,
+                    echoBeats = if (move == DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE) .75f else 1f,
+                    bedCarry = InstrumentalBedCarry(0, 16).takeIf { move == DjTechnique.SPLIT_TIMELINE_LOOP_CARRY_V2 }))
+            val geometry = RecipeInterpreter.freezeVc108DeckRates(plan, fixture.geometry, fixture.sr)
+            val outcome = RecipeInterpreter.compileFrozen(recipe, plan, geometry, fixture.region(DeckTarget.OUT, geometry),
+                fixture.region(DeckTarget.IN, geometry), useNoStemVariant = true)
+            val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(outcome, "$move: $outcome").value
+            val rack = assertNotNull(script.vc108Rack)
+            assertEquals(move, script.archetypeTechnique)
+            assertTrue(rack.unified)
+            assertEquals(-7f, rack.deckBAutoTrimDb)
+            assertEquals(16.0, rack.postHandoverTrimGlideSec)
+            assertNull(rack.outgoing.bandGains)
+            assertTrue(script.envelopes.none { it.kind == EnvelopeKind.LOW_DB })
+            for (deck in listOf(rack.outgoing, rack.incoming)) {
+                assertTrue(deck.lanes.map { it.kind.nativeId }.containsAll(listOf(20, 21, 22, 23)))
+                assertTrue(deck.lanes.filter { it.kind != Vc109LaneKind.HARMONIC_RISER_LEVEL }.all { it.values.toSet().size > 1 })
+            }
+            assertTrue(rack.outgoing.lanes.any { it.kind == Vc109LaneKind.HARMONIC_RISER_LEVEL && it.values.any { gain -> gain > 0 } })
+            signatures += listOf(script.envelopes, rack.outgoing.lanes, script.fxParams.roll,
+                rack.outgoing.splitTimelineLoopCarry, rack.outgoing.echoBeats).toString()
+            val flat = script.copy(vc108Rack = rack.copy(
+                outgoing = rack.outgoing.copy(lanes = rack.outgoing.lanes.map { it.copy(values = it.values.map { 1f }) }),
+                incoming = rack.incoming.copy(lanes = rack.incoming.lanes.map { it.copy(values = it.values.map { 1f }) }),
+            ))
+            assertIs<MixOutcome.Refused>(ScriptExecutionGuard.validate(flat), "$move must reject a unity stub")
+            assertEquals(if (move == DjTechnique.LOOP_ROLL_DROP_SLAM) listOf(4.0, 2.0, .25, .125) else
+                if (move == DjTechnique.SPLIT_TIMELINE_LOOP_CARRY_V2) listOf(16.0) else null, script.fxParams.roll?.scheduleBeats)
+        }
+        assertEquals(8, signatures.size, "Every flagship needs distinct executable automation")
+    }
+
+    @Test
+    fun modeFirewallRejectsBannedIdsAndPassiveFestivalTechniques() {
+        for (level in DjLevel.entries) for (id in listOf("F2", "F7", "F9")) {
+            assertNotNull(ForbiddenFxGuard.modeRefusal(level, id, null))
+        }
+        for ((id, move) in listOf("S1" to DjTechnique.VELVET_BLEND, "S5" to DjTechnique.BREATH_CROSSFADE,
+            "S4" to DjTechnique.DUB_ECHO_FREEZE, "C2" to DjTechnique.DUB_ECHO_FREEZE,
+            "C2" to DjTechnique.SPLIT_MID_SWEEP, "classic" to DjTechnique.CLEAN_PHRASE_HANDOVER)) {
+            assertNotNull(ForbiddenFxGuard.modeRefusal(DjLevel.FESTIVAL, id, move))
+            val script = CanonicalFixture().script().copy(djLevel = DjLevel.FESTIVAL, recipeId = id, archetypeTechnique = move)
+            assertIs<MixOutcome.Refused>(ScriptExecutionGuard.validate(script))
         }
     }
 

@@ -58,7 +58,7 @@ class RecipesV2AndLinterTest {
             assertEquals(cat.requiresInDrop, recipe.requirements.requiresDrops, "RequiresDrops mismatch on ${recipe.id}")
         }
         assertEquals(28, RecipeRegistry.toCatalogEntries().size)
-        assertEquals(19, recipes.count { it.enabled })
+        assertEquals(20, recipes.count { it.enabled })
     }
 
     @Test

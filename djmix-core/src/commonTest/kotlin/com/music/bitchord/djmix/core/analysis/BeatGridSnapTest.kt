@@ -95,4 +95,89 @@ class BeatGridSnapTest {
         assertTrue(BeatGridSnap.hasTempoAmbiguity(90.0, beatsPerBar = 1))
         assertTrue(!BeatGridSnap.hasTempoAmbiguity(174.0, beatsPerBar = 4))
     }
+
+    @Test
+    fun combFitSnapsToOneMillisecondAndIndexesDownbeatsOnBeats() {
+        val kickTimes = (1_000L until 9_000L step 500L).toList()
+        val pcm = FloatArray(sampleRate * 10)
+        kickTimes.forEachIndexed { index, time ->
+            val kick = kickAt(time, seconds = 0.08, amplitude = if (index % 4 == 0) 1.0 else 0.35)
+            for (i in kick.indices) if (i < pcm.size) pcm[i] += kick[i]
+        }
+        val tracked = kickTimes.map { it + 10L }
+        val fit = BeatGridSnap.snapBeatsWithCombFit(tracked, pcm, sampleRate, beatsPerBar = 4)
+        assertEquals(tracked.size, fit.beatsMs.size)
+        for (index in fit.beatsMs.indices) {
+            val error = kotlin.math.abs(fit.beatsMs[index] - kickTimes[index])
+            assertTrue(error <= BeatGridSnap.SNAP_TOLERANCE_MS, "beat $index error ${error}ms")
+        }
+        assertEquals(
+            fit.beatsMs.filterIndexed { index, _ -> index % 4 == fit.downbeatPhase },
+            fit.downbeatsMs,
+        )
+        assertTrue(fit.downbeatsMs.all { down -> fit.beatsMs.any { it == down } })
+        assertEquals(0, fit.downbeatPhase)
+    }
+
+    @Test
+    fun combFitTracksADrummerWhoBreathesTwoPercentPerBar() {
+        val intervals = listOf(506L, 494L, 510L, 490L)
+        val trueBeats = ArrayList<Long>()
+        var cursor = 1_000L
+        for (interval in intervals) {
+            repeat(4) {
+                trueBeats += cursor
+                cursor += interval
+            }
+        }
+        val pcm = FloatArray(sampleRate * 12)
+        for (time in trueBeats) {
+            val kick = kickAt(time, seconds = 0.07, amplitude = 0.9)
+            for (i in kick.indices) if (i < pcm.size) pcm[i] += kick[i]
+        }
+        val rigid = trueBeats.indices.map { 1_000L + it * 500L }
+        val fit = BeatGridSnap.snapBeatsWithCombFit(rigid, pcm, sampleRate, beatsPerBar = 4)
+        assertEquals(4, fit.barBeatIntervalsMs.size)
+        fit.barBeatIntervalsMs.forEachIndexed { bar, interval ->
+            assertTrue(
+                kotlin.math.abs(interval - intervals[bar]) <= 3.0,
+                "bar $bar interval $interval vs ${intervals[bar]}",
+            )
+        }
+        for (index in fit.beatsMs.indices) {
+            assertTrue(kotlin.math.abs(fit.beatsMs[index] - trueBeats[index]) <= 2L)
+        }
+        assertEquals(
+            fit.downbeatsMs,
+            fit.beatsMs.filterIndexed { index, _ -> index % 4 == fit.downbeatPhase },
+        )
+    }
+
+    @Test
+    fun refineBeatsOnDrumsBassIgnoresATonalBedAndKeepsDownbeatIndices() {
+        val kickTimes = (800L until 4_800L step 500L).toList()
+        val drums = FloatArray(sampleRate * 6)
+        for (time in kickTimes) {
+            val kick = kickAt(time, seconds = 0.08, amplitude = 0.85)
+            for (i in kick.indices) if (i < drums.size) drums[i] += kick[i]
+        }
+        val bass = FloatArray(drums.size) { i ->
+            (0.2 * sin(2.0 * PI * 55.0 * i / sampleRate)).toFloat()
+        }
+        val late = kickTimes.map { (it + 12L) / 1000.0 }
+        val fit = BeatGridSnap.refineBeatsOnDrumsBass(
+            beatsSec = late,
+            downbeatsSec = listOf(0.2, 9.0),
+            drumsMono = drums,
+            bassMono = bass,
+            sampleRate = sampleRate,
+        )
+        for (index in fit.beatsMs.indices) {
+            assertTrue(kotlin.math.abs(fit.beatsMs[index] - kickTimes[index]) <= 2L)
+        }
+        assertEquals(
+            fit.downbeatsMs,
+            fit.beatsMs.filterIndexed { index, _ -> index % 4 == fit.downbeatPhase },
+        )
+    }
 }

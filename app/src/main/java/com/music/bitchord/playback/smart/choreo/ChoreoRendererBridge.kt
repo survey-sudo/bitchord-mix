@@ -246,7 +246,7 @@ internal object ChoreoRendererBridge {
             renderer.setIsolate(LoopMixRenderer.IN, true)
         }
         script.vc108Rack?.let { rack ->
-            check(renderer.setVc108Rack(rack)) { "Native renderer rejected vc108 rack settings" }
+            check(renderer.setVc108Rack(rack.copy(unified = true))) { "Native renderer rejected ClubEngine rack or lanes" }
         }
         script.vc105Rack?.let { rack ->
             val grace = rack.gracefulRelease
@@ -275,6 +275,7 @@ internal object ChoreoRendererBridge {
                 graceIncomingVocalDurationSec = grace?.incomingVocalDurationSec ?: 0.7,
             )
         }
+        if (script.vc108Rack != null) return
         if (script.loudness.enabled || script.dropWindowMs != null || script.loudness.dropBumpLu != 0f) {
             require(ChoreoCaps.has(caps, ChoreoCaps.LOUDNESS)) { "canonical loudness capability unavailable" }
         }

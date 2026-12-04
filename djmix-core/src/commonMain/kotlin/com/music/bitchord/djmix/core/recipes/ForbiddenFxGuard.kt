@@ -1,12 +1,15 @@
 package com.music.bitchord.djmix.core.recipes
 
 import com.music.bitchord.djmix.core.contracts.EnvelopeKind
+import com.music.bitchord.djmix.core.contracts.DjLevel
+import com.music.bitchord.djmix.core.contracts.DjTechnique
 import com.music.bitchord.djmix.core.contracts.FxCapability
 import com.music.bitchord.djmix.core.contracts.RecipeFxType
 import com.music.bitchord.djmix.core.contracts.RecipeStepV2
 import com.music.bitchord.djmix.core.contracts.RecipeV2
 import com.music.bitchord.djmix.core.contracts.ScriptFxParams
 import com.music.bitchord.djmix.core.contracts.TransitionScriptV1
+import com.music.bitchord.djmix.core.contracts.Vc109LaneKind
 import com.music.bitchord.djmix.core.planner.RecipeCatalogEntry
 
 /**
@@ -45,6 +48,19 @@ object ForbiddenFxGuard {
     fun recipeRefusal(recipeId: String?): String? =
         if (banned(recipeId)) "forbidden_effect_family:brake_spinback:$recipeId" else null
 
+    fun modeRefusal(level: DjLevel, recipeId: String?, move: DjTechnique?): String? {
+        recipeRefusal(recipeId)?.let { return it }
+        val id = recipeId?.trim()?.uppercase()
+        val allowed = when (level) {
+            DjLevel.FESTIVAL -> id != null && move?.festivalRecipeId == id
+            DjLevel.CLUB -> id != "S5" && move?.festivalRecipeId == null
+            DjLevel.SUBTLE -> move?.festivalRecipeId == null && move !in setOf(
+                DjTechnique.HARMONIC_RISER, DjTechnique.LOOP_TEASE, DjTechnique.TENSION_SWAP,
+            )
+        }
+        return if (allowed) null else "forbidden_mode_move:$level:$id:$move"
+    }
+
     /** First banned [RecipeFxType] in [types], if any. */
     fun bannedType(types: Iterable<RecipeFxType>): RecipeFxType? = types.firstOrNull { it in bannedTypes }
 
@@ -82,6 +98,30 @@ object ForbiddenFxGuard {
 
     /** Refuses a materialized script carrying the banned family in processors or automation lanes. */
     fun refusal(script: TransitionScriptV1): String? {
+        recipeRefusal(script.recipeId)?.let { return it }
+        script.djLevel?.let { level ->
+            modeRefusal(level, script.recipeId, script.archetypeTechnique)?.let { return it }
+            if (level == DjLevel.SUBTLE && (script.fxParams.roll?.let { it.enabled && !it.instrumentalBed } == true ||
+                    script.fxParams.riser?.enabled == true || script.envelopes.any { it.kind == EnvelopeKind.RISER_LEVEL } ||
+                    listOfNotNull(script.vc108Rack?.outgoing, script.vc108Rack?.incoming).any { deck -> deck.riserLevel > 0f ||
+                        deck.lanes.any { it.kind == Vc109LaneKind.HARMONIC_RISER_LEVEL && it.values.any { gain -> gain > 0f } } })
+            ) return "forbidden_mode_effect:SUBTLE"
+            if (level == DjLevel.FESTIVAL) {
+                val rack = script.vc108Rack
+                val lowBands = Vc109LaneKind.entries.filter { it.nativeId in 20..23 }.toSet()
+                if (script.renderGeometry == null || rack?.unified != true || listOf(rack.outgoing, rack.incoming).any { deck ->
+                        !deck.lanes.map { it.kind }.containsAll(lowBands) ||
+                            deck.lanes.count { it.kind in lowBands && it.values.toSet().size > 1 } < 2
+                    }) return "forbidden_mode_fallback:FESTIVAL"
+                if (rack.outgoing.lanes.none { it.kind == Vc109LaneKind.HARMONIC_RISER_LEVEL &&
+                        it.values.any { value -> value > 0f } }) return "forbidden_mode_flat_rack:FESTIVAL"
+                val fx = script.fxParams
+                if (fx.sweep?.enabled == true || fx.incomingSweep?.enabled == true || fx.isolate ||
+                    script.envelopes.any { it.kind in setOf(EnvelopeKind.LOW_DB, EnvelopeKind.HIGH_PASS_HZ,
+                        EnvelopeKind.LOW_PASS_HZ, EnvelopeKind.FILTER_KNOB) }
+                ) return "forbidden_mode_legacy_filter:FESTIVAL"
+            }
+        }
         refusal(script.fxParams)?.let { return it }
         script.envelopes.firstOrNull { it.kind in bannedEnvelopeKinds }?.let {
             return "forbidden_effect_lane:brake:${it.deck}"

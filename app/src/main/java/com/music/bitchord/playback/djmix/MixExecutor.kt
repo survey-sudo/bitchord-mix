@@ -44,6 +44,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.CompletableJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -174,6 +176,8 @@ class MixExecutor(
     private var state: MixState = MixState.Idle(generation = initialGeneration)
     private var closed = false
     private var shownCountdown: ShownCountdown? = null
+    private var criticalToken: Any? = null
+    private var criticalRelease: Job? = null
 
     internal fun capturePreparationEpoch(): Long? = synchronized(lock) {
         playerEpoch?.takeIf { !closed && callbackAdmission() && captureIntentProvider() }
@@ -274,6 +278,15 @@ class MixExecutor(
      * the remaining effects still run.
      */
     fun dispatch(event: MixEvent): Pair<MixState, List<MixEffect>> {
+        // Android promotion must describe the very session that was probed.
+        // JNI-less JVM tests retain their deterministic machine-only adapter.
+        if (event is MixEvent.RendererPrepared && LoopMixRenderer.available) {
+            val report = event.verifiedPlan?.acousticVerification
+            if (report?.source != com.music.bitchord.djmix.core.contracts.AcousticProbeSource.NATIVE_PCM ||
+                !report.passed || report.unavailableEvidence.isNotEmpty()) {
+                return dispatch(MixEvent.RendererBuildRefused(event.generation, "native_acoustic_report_missing_or_failed"))
+            }
+        }
         val changes = ArrayList<TastePersistenceSnapshot>(1)
         val terminalRecords = ArrayList<TerminalWrite>(1)
         val result = synchronized(lock) {
@@ -308,6 +321,7 @@ class MixExecutor(
             val finalNext = reduced.first
             val effects = if (policyRefusal != null && launderable) reduced.second else initialEffects
             state = finalNext
+            updateCriticalWindow(previous, event, finalNext)
             onGenerationChanged(finalNext.generation)
             _stateFlow.value = finalNext
             // Recompute rather than trusting only ShowUi payloads: the
@@ -373,11 +387,51 @@ class MixExecutor(
         return result
     }
 
+    // Dispatch runs on the control lane, never the audio callback.
+    private fun updateCriticalWindow(previous: MixState, event: MixEvent, next: MixState) {
+        if (event is MixEvent.UserSeek || event is MixEvent.UserSkip || event is MixEvent.QueueEdited ||
+            next is MixState.Failed || next is MixState.Idle || next is MixState.Suspended) {
+            releaseCriticalWindow()
+            return
+        }
+        if (event is MixEvent.HandoverComplete && previous is MixState.HandingOver && next is MixState.Done) {
+            if (criticalToken != null) {
+                criticalRelease?.cancel()
+                criticalRelease = tasteScope.launch {
+                    delay(2_000L)
+                    synchronized(lock) { releaseCriticalWindow() }
+                }
+            }
+            return
+        }
+        val approaching = when (next) {
+            is MixState.Ready -> next.isPlaying && next.plan.frozenExitMs - next.lastPositionMs <= 8_000L
+            is MixState.Armed -> next.isPlaying && next.armAtMs - next.lastPositionMs <= 8_000L
+            else -> false
+        }
+        if (approaching || next is MixState.Running || next is MixState.HandingOver) {
+            criticalRelease?.cancel()
+            criticalRelease = null
+            if (criticalToken == null) criticalToken = DjmixHeavyJobLock.audioCriticalWindow.enter("mix transition")
+        } else if ((previous is MixState.Armed || previous is MixState.Ready) ||
+            next is MixState.Armed || next is MixState.Ready) {
+            releaseCriticalWindow()
+        }
+    }
+
+    private fun releaseCriticalWindow() {
+        criticalRelease?.cancel()
+        criticalRelease = null
+        criticalToken?.let { DjmixHeavyJobLock.audioCriticalWindow.exit(it) }
+        criticalToken = null
+    }
+
     /** Stops callback work when the epoch owner is disposed. */
     fun close() {
         synchronized(lock) {
             if (closed) return
             closed = true
+            releaseCriticalWindow()
             implicitTasteTracker.invalidate()
             tasteChanges.close()
             terminalWrites.close()

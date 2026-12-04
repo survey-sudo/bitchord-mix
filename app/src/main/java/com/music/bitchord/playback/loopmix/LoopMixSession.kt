@@ -100,6 +100,10 @@ class LoopMixSession private constructor(
 
     val limiterLatencySec: Double get() = if (sampleRate > 0) renderer.limiterLatencyFrames().toDouble() / sampleRate else 0.0
 
+    /** Native probe and repairs for this exact prepared execution; set before publication. */
+    var acousticVerifiedPlan: TransitionPlanV1? = null
+        internal set
+
     /** Where the incoming player starts (silent), and the mix second it starts at. */
     var inStartTrack: Double = 0.0
         private set
@@ -666,7 +670,8 @@ class LoopMixSession private constructor(
                 else -> v2?.script
             }
             if (preparedOnly && canonicalPlan == null && v2Script == null) return refuse("choreography_unavailable")
-            val level = LoopQualification.regionalIncomingLevel(plan, outRegion, inRegion, sampleRate, inLevel)
+        val level = if (canonicalPlan?.recipeParams?.get("clubEngine") == 1.0) 1f else
+                LoopQualification.regionalIncomingLevel(plan, outRegion, inRegion, sampleRate, inLevel)
             // R2 canonical path: compile the detached registry recipe against the
             // exact regions/knots that will be installed. Legacy choreography is
             // not allowed to repair or replace a frozen canonical script.

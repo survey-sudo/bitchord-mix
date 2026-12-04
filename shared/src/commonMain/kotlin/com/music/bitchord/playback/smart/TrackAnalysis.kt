@@ -171,6 +171,16 @@ data class TrackAnalysis(
     val minSafeExitMs: Long = 0L,
     /** Recommended mix-in ms for this track as Song B (0 = unknown). */
     val recommendedCueInMs: Long = 0L,
+    /**
+     * Breath pockets (`>= 40 ms`, `>= 15 dB` under the local vocal peak).
+     * Empty on analyses written before the breath map ran.
+     */
+    val breathPocketsMs: List<com.music.bitchord.djmix.core.contracts.TimeRangeMs> = emptyList(),
+    /**
+     * 90th-percentile 3-second K-weighted loudness of the loud section.
+     * Null on older rows: callers fall back to integrated loudness.
+     */
+    val loudSectionP90Lufs: Float? = null,
 ) {
     /**
      * Whether this analysis actually describes a track, as opposed to standing

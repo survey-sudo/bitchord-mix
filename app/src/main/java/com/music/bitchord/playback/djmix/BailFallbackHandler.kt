@@ -148,6 +148,13 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost) {
         failedPlan: TransitionPlanV1?,
     ) {
         with(host) {
+            if (AppSettings.automixDjLevel.value == com.music.bitchord.playback.smart.choreo.DjLevel.FESTIVAL) {
+                classicFallbackReason = "festival_requires_native:$reason"
+                plannedTransition = null
+                AppSettings.smartTransitionWindow.value = null
+                player.pauseAtEndOfMediaItems = false
+                return
+            }
             val posMs = player.currentPosition.coerceAtLeast(0L)
             val reasonKey = "${currentItem.mediaId}->${nextItem.mediaId}|$scrubEpoch|$reason"
             if (reasonKey != lastFallbackLogKey) {
@@ -182,6 +189,13 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost) {
                 configuredFadeMs = configuredFadeMs(),
                 reason = reason,
             )
+            if (forbiddenClubGapless(currentAnalysis, nextAnalysis, decision.overlapMs)) {
+                classicFallbackReason = "club_rejects_gapless:$reason"
+                plannedTransition = null
+                AppSettings.smartTransitionWindow.value = null
+                player.pauseAtEndOfMediaItems = false
+                return
+            }
             if (decision.cleanHandover) {
                 check(decision.overlapMs <= EmergencyCleanHandover.MAX_OVERLAP_MS)
                 check(decision.plan.transitionStyle != TransitionStyle.EQUAL_POWER)
@@ -412,6 +426,13 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost) {
         reason: String,
     ): Boolean {
         with(host) {
+            if (AppSettings.automixDjLevel.value == com.music.bitchord.playback.smart.choreo.DjLevel.FESTIVAL) {
+                classicFallbackReason = "festival_requires_native:$reason"
+                plannedTransition = null
+                AppSettings.smartTransitionWindow.value = null
+                player.pauseAtEndOfMediaItems = false
+                return false
+            }
             classicFallbackReason = reason
             AutomixTelemetry.event(
                 "mix.classic.reason",
@@ -440,6 +461,13 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost) {
                 configuredFadeMs = configuredFadeMs(),
                 reason = reason,
             )
+            if (forbiddenClubGapless(outAnalysis, inAnalysis, decision.overlapMs)) {
+                classicFallbackReason = "club_rejects_gapless:$reason"
+                plannedTransition = null
+                AppSettings.smartTransitionWindow.value = null
+                player.pauseAtEndOfMediaItems = false
+                return false
+            }
             if (decision.cleanHandover) {
                 classicFallbackReason = "clean-handover:${decision.overlapMs}ms:$reason"
                 lastFireFallbackReason = reason
@@ -535,6 +563,10 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost) {
             return began
         }
     }
+
+    private fun forbiddenClubGapless(outgoing: TrackAnalysis, incoming: TrackAnalysis, overlapMs: Long): Boolean =
+        AppSettings.automixDjLevel.value == com.music.bitchord.playback.smart.choreo.DjLevel.CLUB && overlapMs <= 300 &&
+            minOf(outgoing.beatConfidence, incoming.beatConfidence) >= .30
 
     fun bail(force: Boolean = false) {
         with(host) {

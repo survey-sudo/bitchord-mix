@@ -278,39 +278,37 @@ class Vc104ExitEconomyAndFestivalTest {
         for (id in listOf("S5", "S4", "C2")) {
             val outcome = PairPlanner.plan(request(out, inn, DjLevel.FESTIVAL), listOf(recipe(id)))
             val refused = assertIs<MixOutcome.Refused>(outcome, "$id must be refused on a beatmatchable FESTIVAL pair")
-            assertEquals(RefusalReason.NO_ELIGIBLE_BOUNDARY, refused.reason)
+            assertEquals(RefusalReason.CHOREOGRAPHY_UNAVAILABLE, refused.reason)
         }
 
-        val chosen = plan(PairPlanner.plan(request(out, inn, DjLevel.FESTIVAL), listOf(recipe("S2"))))
-        assertEquals("S2", chosen.recipeId)
-        assertTrue(recipe(chosen.recipeId).requiresBeatMatch)
+        assertIs<MixOutcome.Refused>(PairPlanner.plan(request(out, inn, DjLevel.FESTIVAL), listOf(recipe("S2"))))
 
-        // Pure ambient/rubato grids (< 0.30) keep S5 as a legitimate Festival fallback.
+        // Low grid confidence cannot unlock a passive Festival fallback.
         val ambient = PairPlanner.plan(
             request(track("amb-out", gridConf = 0.25f), track("amb-in", gridConf = 0.25f), DjLevel.FESTIVAL),
             listOf(recipe("S5")),
         )
-        assertEquals("S5", plan(ambient).recipeId)
+        assertIs<MixOutcome.Refused>(ambient)
     }
 
     @Test
-    fun festivalUnstretchablePairUsesEchoOrWashNeverAFade() {
+    fun festivalUnstretchablePairUsesBoldLoopSlam() {
         val out = track("gap-out", bpm = 117.647, durationMs = 240_000L)
         val inn = track("gap-in", bpm = 153.846, durationMs = 240_000L)
         val chosen = plan(
             PairPlanner.plan(
                 request(out, inn, DjLevel.FESTIVAL),
-                listOf(recipe("S5"), recipe("S4"), recipe("C2"), recipe("S2"), recipe("S1")),
+                listOf(recipe("S5"), recipe("S4"), recipe("C2"), recipe("F11")),
             ),
         )
-        assertTrue(chosen.recipeId in setOf("S4", "C2"), "got ${chosen.recipeId}")
+        assertEquals("F11", chosen.recipeId)
     }
 
     @Test
     fun balladWithinSixPercentKeepsANaturalBlendNeverAFade() {
         val out = track("ballad-out", bpm = 120.0)
         val inn = track("ballad-in", bpm = 123.0)
-        val req = request(out, inn, DjLevel.FESTIVAL, outGenus = "BALLAD", inGenus = "POP")
+        val req = request(out, inn, DjLevel.CLUB, outGenus = "BALLAD", inGenus = "POP")
         val chosen = plan(
             PairPlanner.plan(req, listOf(recipe("S5"), recipe("S4"), recipe("C2"), recipe("S2"), recipe("S1"))),
         )

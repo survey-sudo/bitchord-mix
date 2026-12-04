@@ -1,6 +1,7 @@
 package com.music.bitchord.djmix.core.analysis
 
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.sin
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -93,5 +94,23 @@ class PerBeatFeaturesTest {
         val result = PerBeatFeatures.computeWindowHarmonicConsonance(silent, chord)
         assertEquals(0f, result.cosineSimilarity)
         assertEquals(0f, result.roughness)
+    }
+
+    @Test
+    fun quietIntroDoesNotDragDownChorusP90Lufs() {
+        val rate = 16_000
+        val quiet = FloatArray(rate * 60) { i ->
+            (0.001 * sin(2.0 * PI * 440.0 * i / rate)).toFloat()
+        }
+        val loud = FloatArray(rate * 15) { i ->
+            (0.45 * sin(2.0 * PI * 1_000.0 * i / rate)).toFloat()
+        }
+        val whole = quiet + loud
+        val p90 = PerBeatFeatures.computeLoudSectionP90Lufs(whole, rate)
+        val chorus = PerBeatFeatures.computeLoudSectionP90Lufs(loud, rate)
+        assertTrue(p90.isFinite() && chorus.isFinite(), "p90=$p90 chorus=$chorus")
+        assertTrue(abs(p90 - chorus) < 3f, "p90 $p90 vs chorus $chorus")
+        val intro = PerBeatFeatures.computeLoudSectionP90Lufs(quiet, rate)
+        assertTrue(p90 > intro + 10f, "p90 $p90 should sit far above the intro $intro")
     }
 }

@@ -1,6 +1,7 @@
 package com.music.bitchord.djmix.core.analysis
 
 import com.music.bitchord.djmix.core.contracts.LyricPhraseSpan
+import com.music.bitchord.djmix.core.contracts.TimeRangeMs
 import kotlin.math.PI
 import kotlin.math.sin
 import kotlin.test.Test
@@ -171,5 +172,34 @@ class VocalPhraseTrackerTest {
         )
         assertTrue(resolution.exitBlocked)
         assertEquals(PhraseExitAdvice.GRACEFUL_RELEASE_V2, resolution.advice)
+    }
+
+    @Test
+    fun breathPocketsCatchFortyMillisecondGapsAndWordSpansDoNotCutMidWord() {
+        val n = sampleRate
+        val vocal = FloatArray(n) { i ->
+            val ms = i * 1000L / sampleRate
+            val singing = ms < 400L || ms >= 480L
+            if (singing) (0.4 * sin(2.0 * PI * 1_000.0 * i / sampleRate)).toFloat() else 0f
+        }
+        val pockets = VocalPhraseTracker.detectBreathPockets(vocal, sampleRate)
+        assertTrue(pockets.any { it.durationMs >= 40L && it.startMs in 360L..460L }, pockets.toString())
+
+        val words = VocalPhraseTracker.phraseSpansFromWords(listOf(1_000L to 1_400L, 1_400L to 1_900L))
+        val breath = listOf(TimeRangeMs(1_900L, 2_000L))
+        val cut = VocalPhraseTracker.resolveVocalPhraseFinishMs(
+            exitMs = 1_600L,
+            lyricSpans = words,
+            breathPocketsMs = breath,
+        )
+        assertTrue(cut.exitBlocked)
+        assertEquals(1_900L, cut.phraseFinishMs)
+        assertTrue(words.none { span -> cut.phraseFinishMs!! > span.startMs && cut.phraseFinishMs!! < span.endMs })
+
+        val lrc = "[00:01.00]one two\n[00:01.40]three"
+        val lines = VocalPhraseTracker.parseLrcPhraseSpans(lrc, trackDurationMs = 3_000L)
+        assertEquals(1_000L, lines[0].startMs)
+        assertEquals(1_400L, lines[0].endMs)
+        assertTrue(!lines[0].contains(1_400L))
     }
 }

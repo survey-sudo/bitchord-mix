@@ -53,6 +53,8 @@ class DjmixAnalysisStore(private val db: DjmixDatabase) {
                 )
                 put(DjmixDatabase.COL_LEVEL, analysis.analysisLevel.name)
                 put(DjmixDatabase.COL_CREATED_AT, createdAtMs)
+                // perception_version = 2: loud-section LUFS, breath pockets, replaced beat grids.
+                put(DjmixDatabase.COL_PERCEPTION_VERSION, PERCEPTION_VERSION)
             }
             db.writableDatabase
                 .insertWithOnConflict(
@@ -66,7 +68,7 @@ class DjmixAnalysisStore(private val db: DjmixDatabase) {
     /**
      * Reads the newest analysis row for [trackId] (optionally pinned to
      * [expectedContentHash]). Returns [AnalysisLookupResult.Fresh] only when
-     * the stored schema is 3, every current model version matches, and the
+     * the schema, perception version and current model versions match and the
      * payload decodes; anything else is [AnalysisLookupResult.Stale] with the
      * reason, or [AnalysisLookupResult.Missing] when no row exists.
      */
@@ -90,7 +92,7 @@ class DjmixAnalysisStore(private val db: DjmixDatabase) {
             json.decodeFromString(StringMapSerializer, row.modelVersionsJson)
         }.onFailure { AnalysisLog.warn("djmix store: model_versions unreadable for $trackId", it) }
             .getOrDefault(emptyMap())
-        staleReason(row.schemaVersion, storedModels, currentModelVersions)
+        staleReason(row.schemaVersion, storedModels, currentModelVersions, row.perceptionVersion)
             ?.let { return AnalysisLookupResult.Stale(reason = it) }
         val analysis = runCatching {
             json.decodeFromString(TrackAnalysisV3.serializer(), row.payload.toString(Charsets.UTF_8))
@@ -99,6 +101,8 @@ class DjmixAnalysisStore(private val db: DjmixDatabase) {
         if (analysis.trackId != trackId) {
             return AnalysisLookupResult.Stale(reason = "track mismatch")
         }
+        // A version stamp cannot manufacture beat/breath/loudness evidence. Stale
+        // rows stay intact until the analyzer recomputes and putAnalysis replaces them.
         return AnalysisLookupResult.Fresh(analysis = analysis)
     }
 
@@ -116,16 +120,26 @@ class DjmixAnalysisStore(private val db: DjmixDatabase) {
             DjmixDatabase.COL_SCHEMA_VERSION,
             DjmixDatabase.COL_PAYLOAD,
             DjmixDatabase.COL_MODEL_VERSIONS,
+            DjmixDatabase.COL_PERCEPTION_VERSION,
+            DjmixDatabase.COL_CONTENT_HASH,
         )
         db.readableDatabase.query(
             DjmixDatabase.TABLE_TRACK_ANALYSIS, columns, selection, args, null, null,
             "${DjmixDatabase.COL_CREATED_AT} DESC", "1",
         ).use { cursor ->
             if (!cursor.moveToFirst()) return null
+            val perceptionIndex = cursor.getColumnIndex(DjmixDatabase.COL_PERCEPTION_VERSION)
+            val perception = if (perceptionIndex >= 0 && !cursor.isNull(perceptionIndex)) {
+                cursor.getInt(perceptionIndex)
+            } else {
+                0
+            }
             return AnalysisRow(
                 schemaVersion = cursor.getInt(0),
                 payload = cursor.getBlob(1),
                 modelVersionsJson = cursor.getString(2),
+                perceptionVersion = perception,
+                contentHash = cursor.getString(4) ?: "",
             )
         }
     }
@@ -483,6 +497,8 @@ class DjmixAnalysisStore(private val db: DjmixDatabase) {
         val schemaVersion: Int,
         val payload: ByteArray,
         val modelVersionsJson: String,
+        val perceptionVersion: Int = 0,
+        val contentHash: String = "",
     )
 
     companion object {
@@ -495,6 +511,9 @@ class DjmixAnalysisStore(private val db: DjmixDatabase) {
         const val PREF_WEIGHT_MAX = 0.3
 
         const val EXPECTED_SCHEMA_VERSION = 3
+
+        /** Perception producer version stamped by [putAnalysis] after analysis. */
+        const val PERCEPTION_VERSION = 2
 
         internal const val STEMS_DIR = "stems"
         internal const val LEGACY_ANALYSIS_DIR = "smart_analysis"
@@ -518,16 +537,20 @@ class DjmixAnalysisStore(private val db: DjmixDatabase) {
 
         /**
          * Staleness check for a stored row, or null when fresh. A schema other
-         * than 3 is stale; with a non-empty [currentModelVersions], any key in
+         * than 3 or a different perception version is stale; with non-empty [currentModelVersions], any key in
          * the union whose stored/current values differ is stale.
          */
         fun staleReason(
             storedSchemaVersion: Int,
             storedModelVersions: Map<String, String>,
             currentModelVersions: Map<String, String>,
+            storedPerceptionVersion: Int = PERCEPTION_VERSION,
         ): String? {
             if (storedSchemaVersion != EXPECTED_SCHEMA_VERSION) {
                 return "schema $storedSchemaVersion != $EXPECTED_SCHEMA_VERSION"
+            }
+            if (storedPerceptionVersion != PERCEPTION_VERSION) {
+                return "perception $storedPerceptionVersion != $PERCEPTION_VERSION"
             }
             if (currentModelVersions.isEmpty()) return null
             for (key in (storedModelVersions.keys + currentModelVersions.keys).sorted()) {

@@ -53,8 +53,8 @@ class MixStatusDescriberTruthfulnessTest {
         assertFalse(status.headline.contains("renderer_prepare_deadline_ms"))
         assertFalse(status.headline.contains("u0 g0"))
         assertFalse(status.headline.contains("fallback"))
-        assertTrue(status.headline.contains("Phrase Ride · EQ"))
-        assertEquals("Native LR4 EQ", status.engineTierLabel)
+        assertTrue(status.headline.contains("Phrase Ride"))
+        assertEquals("LR4 EQ", status.engineTierLabel)
         assertTrue(status.technicalDetail.contains("renderer_prepare_deadline_ms=45000"))
         assertTrue(status.technicalDetail.contains("u0 g0 10"))
         val why = automixStatusLine(status)
@@ -98,9 +98,9 @@ class MixStatusDescriberTruthfulnessTest {
             CommittedExecutionFacts(phase = CommittedPhase.READY, overlapMs = 16_000L, overlapBars = 8, secondsLeft = 14),
         )
         assertEquals("Mix in 0:14 · 8 bars", countdown.headline)
-        assertTrue(mixNowPermitted(canMixNow = true, phase = MixInspectorPhase.PREPARED, heroUpgradeOpen = true, safeTierReady = true))
-        assertTrue(mixNowPermitted(canMixNow = false, phase = MixInspectorPhase.STEMMING, heroUpgradeOpen = true, safeTierReady = true))
-        assertFalse(mixNowPermitted(canMixNow = true, phase = MixInspectorPhase.ARMED, heroUpgradeOpen = true, safeTierReady = true))
+        assertTrue(mixNowPermitted(canMixNow = true, phase = MixInspectorPhase.PREPARED, nativeSessionReady = true))
+        assertTrue(mixNowPermitted(canMixNow = false, phase = MixInspectorPhase.STEMMING, nativeSessionReady = true))
+        assertFalse(mixNowPermitted(canMixNow = true, phase = MixInspectorPhase.ARMED, nativeSessionReady = true))
         val stamps = describeCommitted(
             CommittedExecutionFacts(
                 phase = CommittedPhase.READY,

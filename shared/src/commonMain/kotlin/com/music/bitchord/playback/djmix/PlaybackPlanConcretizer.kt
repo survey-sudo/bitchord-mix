@@ -339,12 +339,18 @@ object PlaybackPlanConcretizer {
         val inBpm = inA.headBeats?.bpm?.takeIf { it.isFinite() && it > 1.0 }
             ?: inA.bpm.takeIf { it.isFinite() && it > 1.0 } ?: outBpm
         val vc108Timing = v1.choreography?.takeIf { move ->
-            move.family == DjArchetypeFamily.TEMPO_BRIDGE || move.family == DjArchetypeFamily.CLEAN_PHRASE_HANDOVER
-        }?.let { LoopMix.Vc108Timing(v1.overlapDurationMs / 1000.0, it.outgoingRate, it.approachSeconds) }
+            v1.recipeParams["clubEngine"] == 1.0 || move.family == DjArchetypeFamily.TEMPO_BRIDGE ||
+                move.family == DjArchetypeFamily.CLEAN_PHRASE_HANDOVER
+        }?.let { move ->
+            val trimRunway = if (move.deckBAutoTrimDb != 0f) 32 * (v1.recipeParams["incomingBeatSec"] ?: 60 / inBpm) else 0.0
+            LoopMix.Vc108Timing(v1.overlapDurationMs / 1000.0, move.outgoingRate, move.approachSeconds,
+                maxOf(move.tempoGlide?.settleSeconds ?: 0.0, trimRunway))
+        }
         val rateMode = if (vc108Timing != null) StraightRateMode.RATE_ONE else StraightRatePolicy.rateMode(outA, inA, input.djLevel)
         // These straight candidates were selected as beat-matched blends, not
         // permission to silently degrade to unrelated native-rate playback.
-        if (v1.recipeId in setOf("S1", "S6", "C1", "C3", "C4", "F3", "F4", "F12") && rateMode != StraightRateMode.BEAT_MATCH) return null
+        if (v1.recipeParams["clubEngine"] != 1.0 && v1.recipeId in setOf("S1", "S6", "C1", "C3", "C4", "F3", "F4", "F12") &&
+            rateMode != StraightRateMode.BEAT_MATCH) return null
         val folded = alignTempoOctave(outBpm, inBpm)
         val fold = if (rateMode == StraightRateMode.BEAT_MATCH) inBpm / folded else 1.0
         val exitSec = (v1.frozenExitMs / 1000.0).coerceAtLeast(0.0)

@@ -337,7 +337,10 @@ object AuditionPlanDriver {
         require(coverage == null && PlaybackGeometryQualification.coversHandoffPcm(plan, 48_000, knots, outPcm, inPcm)) {
             "Production prepared PCM refused: ${coverage ?: "handoff coverage"}"
         }
-        val inLevel = PlaybackGeometryQualification.regionalIncomingLevel(plan, outPcm, inPcm, 48_000, 1f)
+        // The unified rack owns p90 matching and its 32-beat recovery. Regional
+        // intro RMS matching would apply a second, unrelated gain to that deck.
+        val inLevel = if (frozen.recipeParams["clubEngine"] == 1.0) 1f else
+            PlaybackGeometryQualification.regionalIncomingLevel(plan, outPcm, inPcm, 48_000, 1f)
         val rawGeometry = CanonicalGeometryBuilder.canonicalGeometry(
             plan, clock, knots, outPcm, inPcm, 48_000, inLevel,
             highQuality = true, outStopAtSec = PlaybackChoreoPreparation.outgoingStopAt(plan, clock),

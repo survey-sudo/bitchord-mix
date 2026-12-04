@@ -14,6 +14,7 @@ import com.music.bitchord.djmix.core.machine.MixMachine
 import com.music.bitchord.djmix.core.machine.MixState
 import com.music.bitchord.djmix.core.machine.PairKey
 import com.music.bitchord.playback.djmix.PairPreparer
+import com.music.bitchord.playback.djmix.EmergencyCleanHandover
 import com.music.bitchord.playback.djmix.PrepCoordinator
 import com.music.bitchord.playback.loopmix.LoopMixPort
 import com.music.bitchord.playback.loopmix.LoopMixRenderer
@@ -23,6 +24,8 @@ import com.music.bitchord.playback.smart.CountdownStabilizer
 import com.music.bitchord.playback.smart.CurveWindow
 import com.music.bitchord.playback.smart.LoopMix
 import com.music.bitchord.playback.smart.TrackAnalysis
+import com.music.bitchord.playback.smart.TransitionPlan
+import com.music.bitchord.playback.smart.TransitionStyle
 import com.music.bitchord.playback.smart.choreo.DjLevel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -158,6 +161,9 @@ class StuckStateRecoveryTest {
             AppSettings.playbackSpeed.value = 1f
             AppSettings.crossfadeSeconds.value = 4
             AppSettings.automixDjLevel.value = DjLevel.CLUB
+            // Process-global evidence cache: reset so a previous test's pair cannot
+            // bleed into this rig's plan/evidence checks.
+            com.music.bitchord.playback.smart.TransitionEvidenceCache.clear()
             Rig(dir, scheduler, mapOf(a.trackId to a, b.trackId to b, c.trackId to c)).use(test)
         } finally {
             telemetryDir.set(AutomixTelemetry, savedDir)
@@ -390,36 +396,36 @@ class StuckStateRecoveryTest {
     }
 
     @Test
-    fun hardWatchdogNeverAllowsDeclinedOrUnanalyzedTrackToReachEofDryWithoutMix() = withRig(
+    fun unanalyzedTrackReachesEofThroughBoundedCleanHandoverWithoutForcedFxOverlap() = withRig(
         a = TrackAnalysis(trackId = "unknown-out", duration = 180.0),
         b = TrackAnalysis(trackId = "unknown-in", duration = 180.0),
     ) { r ->
-        // Advance past max(2 bars, 4.5s) = 4.5s before EOF (176.0s of 180.0s).
+        // Missing analysis must never authorize a long dual-tempo watchdog overlap.
         r.first.position = 176_000L
         r.call("tick")
 
-        assertTrue("Watchdog must fire near EOF", r.events("mix.watchdog").isNotEmpty())
+        val plan = r.get("lastSmartPlan") as TransitionPlan
+        assertEquals(TransitionStyle.NATURAL, plan.transitionStyle)
+        assertTrue(EmergencyCleanHandover.MODE_FLAG in plan.policyReasons)
+        assertTrue(plan.fadeMs in 1L..EmergencyCleanHandover.MAX_OVERLAP_MS)
+        assertEquals("ARMING", r.get("phase").toString())
+        assertTrue(r.events("mix.fire").isEmpty())
+        r.first.position = (plan.transitionStart * 1000).toLong()
+        r.call("tick")
         val fired = r.events("mix.fire").singleOrNull()
-        assertNotNull("Must fire an overlap mix with FX rather than skipping to EOF dry", fired)
+        assertNotNull("Clean handover must fire at the musical end", fired)
         assertTrue(fired!!.contains("\"path\":\"classic\""))
-        assertTrue(fired.contains("\"fx\":") && fired.contains("Echo") && fired.contains("Filter"))
-        assertTrue("Filter cutoffs must engage immediately", r.filters.outgoingCutoffs.isNotEmpty())
+        assertFalse(fired.contains("Echo") || fired.contains("Filter"))
 
-        // Advance past midpoint (handoff) and echo send window before EOF.
-        r.second.position = 2_200L
-        r.first.position = 178_200L
-        r.wallMs += 2_200L
+        r.second.position = (plan.incomingCueTime * 1000).toLong() + plan.fadeMs
+        r.first.position = (plan.transitionEnd * 1000).toLong()
+        r.wallMs += plan.fadeMs
         r.call("tick")
-        r.second.position = 3_400L
-        r.first.position = 179_400L
-        r.wallMs += 1_200L
-        r.call("tick")
-        assertTrue("Outgoing echo FX must be engaged", r.filters.outgoingEchoCalls > 0)
+        assertSame(r.second, r.active)
 
         settleTransition(r)
         assertEquals("IDLE", r.get("phase").toString())
-        val timing = r.events("mix.timing").single()
-        assertTrue(timing.contains("\"watchdog\":true"))
+        assertTrue(r.events("mix.watchdog").isEmpty())
     }
 
     @Test

@@ -217,6 +217,7 @@ class CanonicalCutoverR2Test {
         val selector = DefaultTransitionPlanSelector()
         val allIds = RecipeRegistry.all().map { it.id }.toSet()
         fun input(id: String) = selectorInput().copy(
+            djLevel = if (id == "S6") RuntimeDjLevel.SUBTLE else RuntimeDjLevel.FESTIVAL,
             outTrack = PrepTrack("remix-$id-out", 180.0), inTrack = PrepTrack("remix-$id-in", 180.0),
             outAnalysis = usableAnalysis("remix-$id-out", 120.0).withMeasuredVocalPresence(true),
             inAnalysis = usableAnalysis("remix-$id-in", 120.0).withMeasuredVocalPresence(true),
@@ -231,17 +232,14 @@ class CanonicalCutoverR2Test {
         assertNull("excluded S6 must not be materialized", s6Excluded.plan)
         assertTrue("excluded S6 must not be selected", s6Excluded.transitionPlanV1?.recipeId != "S6")
         assertTrue(s6Excluded.refusalReason != null)
-        // F11 is a drop cut: the exclusion routes planning to F11, but this pair has no
-        // measured incoming drop event, so the planner must refuse with its exact reason
-        // instead of substituting another recipe.
+        // vc109 creates a loop-roll/downbeat slam even without annotated drop events.
         val f11 = requireNotNull(selector.select(input("F11")))
-        assertNull("F11 without a measured incoming drop must not materialize", f11.plan)
-        assertEquals(RefusalReason.NO_INCOMING_DROP, f11.refusalReason)
-        assertNull("F11 must not be substituted by another recipe", f11.transitionPlanV1?.recipeId)
+        assertEquals("F11", f11.transitionPlanV1?.recipeId)
+        requireNotNull(f11.plan)
         // vc104: the vc102 catalog pruning left C8/C9/F10 with `enabled = false` (F9 is the
         // forbidden spinback). PairPlanner skips disabled descriptors before scoring, so a
         // pair that allows only one of them must be refused rather than silently substituted.
-        for (id in listOf("C8", "C9", "F10")) {
+        for (id in listOf("C8", "C9")) {
             assertTrue("$id must still exist in the registry", RecipeRegistry.byId(id) != null)
             val selected = requireNotNull(selector.select(input(id)))
             assertNull("disabled $id must not be materialized", selected.plan)
@@ -469,9 +467,26 @@ class CanonicalCutoverR2Test {
     }
 
     @Test
+    fun festivalMissingAnalysisRefusesBeforeClassicFallbackCanRun() {
+        for (outMissing in listOf(false, true)) {
+            var called = false
+            val selector = DefaultTransitionPlanSelector { called = true; null }
+            val selected = requireNotNull(selector.select(selectorInput().copy(
+                outAnalysis = if (outMissing) unusableAnalysis() else usableAnalysis("out", 120.0),
+                inAnalysis = if (outMissing) usableAnalysis("in", 120.0) else unusableAnalysis(),
+                preferStraight = true,
+            )))
+            assertNull(selected.plan)
+            assertEquals(RefusalReason.WAITING_ON_ANALYSIS, selected.refusalReason)
+            assertTrue(!called)
+        }
+    }
+
+    @Test
     fun straightEarlyFallbackUnusableOutAnalysisExcludedRecipeIdCannotReturn() {
         val input = selectorInput().copy(
             outAnalysis = unusableAnalysis(),
+            djLevel = RuntimeDjLevel.SUBTLE,
             inAnalysis = usableAnalysis("in", 120.0),
             preferStraight = true,
             stemsExpected = false,
@@ -493,6 +508,7 @@ class CanonicalCutoverR2Test {
         val input = selectorInput().copy(
             outAnalysis = usableAnalysis("out", 120.0),
             inAnalysis = unusableAnalysis(),
+            djLevel = RuntimeDjLevel.SUBTLE,
             preferStraight = true,
             stemsExpected = false,
         )
@@ -512,6 +528,7 @@ class CanonicalCutoverR2Test {
     fun straightEarlyFallbackMixedEnumAndStringExclusionsBothRespected() {
         val base = selectorInput().copy(
             outAnalysis = unusableAnalysis(),
+            djLevel = RuntimeDjLevel.SUBTLE,
             inAnalysis = usableAnalysis("in", 120.0),
             preferStraight = true,
             stemsExpected = false,
@@ -539,6 +556,7 @@ class CanonicalCutoverR2Test {
     fun straightEarlyFallbackInjectedGuardTypedRefusalIsNotRealFallbackSubstitute() {
         val input = selectorInput().copy(
             outAnalysis = unusableAnalysis(),
+            djLevel = RuntimeDjLevel.SUBTLE,
             inAnalysis = usableAnalysis("in", 120.0),
             preferStraight = true,
             stemsExpected = false,

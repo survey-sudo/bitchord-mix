@@ -45,6 +45,11 @@ object ScriptExecutionGuard {
         plan: TransitionPlanV1,
         availableCapabilities: Set<FxCapability> = FxCapability.entries.toSet(),
     ): MixOutcome<TransitionScriptV1> {
+        ForbiddenFxGuard.modeRefusal(plan.djLevel, plan.recipeId, plan.choreography?.technique)?.let { return choreography(it) }
+        if (script.djLevel?.let { it != plan.djLevel } == true || script.recipeId?.let { it != plan.recipeId } == true ||
+            (plan.djLevel == DjLevel.FESTIVAL && (script.djLevel != plan.djLevel ||
+                script.archetypeTechnique != plan.choreography?.technique))
+        ) return choreography("frozen_mode_identity_mismatch")
         geometryRefusal(script, plan)?.let { return it }
         val beatSec = (plan.barDurationMs / 4.0) / 1000.0
         val normalized = when (val result = validate(script, availableCapabilities, beatSec)) {
@@ -234,6 +239,9 @@ object ScriptExecutionGuard {
         if (rack.beatSec !in .1..4.0 || rack.vocalUnmaskAmount !in 0f..1f || script.vc105Rack != null) {
             return choreography("vc108_rack_values")
         }
+        if (rack.deckBAutoTrimDb !in -9f..9f || !nonnegative(rack.postHandoverTrimGlideSec) ||
+            rack.handoverFrame?.let { it < 0 || it > geometry.handoverMixSec * sampleRate + 1 } == true
+        ) return choreography("clubengine_gain_values")
         rack.vocalReleaseEndFrame?.let { frame ->
             if (frame < 0 || frame / sampleRate.toDouble() + .45 > geometry.handoverMixSec + .001 ||
                 script.stems.none { it.deck == DeckTarget.OUT && it.stem == StemKind.VOCALS }
@@ -248,6 +256,18 @@ object ScriptExecutionGuard {
                 config.echoFeedback !in 0f..0.94f || config.hallSend !in 0f..1f || config.hallReturn !in 0f..1f ||
                 config.hallFreezeFrame?.let { it !in 0..maxFrame } == true
             ) return choreography("vc108_deck_values")
+            if (config.vocalMatchDb !in -8f..0f || config.riserLevel !in 0f..1f || config.riserPitchClass !in 0..11 ||
+                config.riserStartFrame !in 0..config.riserEndFrame || config.riserEndFrame > deck.stopAtMixSec * sampleRate + 1 ||
+                config.lanes.map { it.kind }.distinct().size != config.lanes.size || config.lanes.any { lane ->
+                    lane.timesSec.isEmpty() || lane.timesSec.size != lane.values.size ||
+                        (lane.kind == com.music.bitchord.djmix.core.contracts.Vc109LaneKind.ENERGY_GAIN &&
+                            (config !== rack.outgoing || lane.values.any { it < .125f })) ||
+                        lane.timesSec.any { it !in 0.0..if (lane.kind == com.music.bitchord.djmix.core.contracts.Vc109LaneKind.ENERGY_GAIN)
+                            maxOf(geometry.out.stopAtMixSec, geometry.inbound.stopAtMixSec) else deck.stopAtMixSec } ||
+                        lane.timesSec.zipWithNext().any { (first, second) -> first >= second } ||
+                        lane.values.any { it !in 0f..4f }
+                }
+            ) return choreography("clubengine_automation_values")
             config.tempoRamp?.let { ramp ->
                 if (ramp.startFrame < (-deck.prerollSec * sampleRate).roundToLong() - 1 ||
                     ramp.endFrame > deck.knotFrames.last() || ramp.endFrame <= ramp.startFrame ||
@@ -289,13 +309,18 @@ object ScriptExecutionGuard {
         }
         if (fx.sweep?.enabled == true || fx.incomingSweep?.enabled == true) required += FxCapability.FILTER_RES
         if (fx.phaser?.enabled == true) required += FxCapability.PHASER
-        if (fx.riser?.enabled == true || fx.impact?.enabled == true) required += FxCapability.RISER
+        if (fx.riser?.enabled == true || fx.impact?.enabled == true ||
+            listOfNotNull(script.vc108Rack?.outgoing, script.vc108Rack?.incoming).any { deck ->
+                deck.riserLevel > 0f || deck.lanes.any { lane ->
+                    lane.kind == com.music.bitchord.djmix.core.contracts.Vc109LaneKind.HARMONIC_RISER_LEVEL && lane.values.any { it > 0f }
+                }
+            }) required += FxCapability.RISER
         if (fx.gate?.enabled == true) required += if (fx.gate.isStutter) FxCapability.STUTTER else FxCapability.GATE
         if (fx.pump?.enabled == true) required += FxCapability.PUMP
         if (fx.brake?.enabled == true || fx.tapeStop?.enabled == true) required += FxCapability.BRAKE
         if (fx.spinback?.enabled == true) required += FxCapability.SPINBACK
         (required - caps).firstOrNull()?.let { return choreography("capability_missing:$it") }
-        fxRefusal(fx, script.sampleRateHz, g, beatSec)?.let { return it }
+        fxRefusal(fx, script.sampleRateHz, g, beatSec, script.vc108Rack?.unified == true)?.let { return it }
         fun lane(deck: DeckTarget, kind: EnvelopeKind) = script.envelopes.any { it.deck == deck && it.kind == kind }
         if (fx.phaser?.let { it.enabled && !lane(it.deck, EnvelopeKind.PHASER_WET) } == true ||
             fx.gate?.let { it.enabled && !lane(it.deck, EnvelopeKind.GATE_DEPTH) } == true ||
@@ -377,7 +402,8 @@ object ScriptExecutionGuard {
         fx: ScriptFxParams,
         sr: Int,
         g: RenderGeometryV1,
-        beatSec: Double? = null,
+        beatSec: Double?,
+        clubRoll: Boolean,
     ): MixOutcome.Refused? {
         fun horizon(deck: DeckTarget) = if (deck == DeckTarget.OUT) g.out.stopAtMixSec else g.handoverMixSec
         fun interval(start: Double, end: Double, deck: DeckTarget) = nonnegative(start) && positive(end) && end > start && end <= horizon(deck)
@@ -403,7 +429,8 @@ object ScriptExecutionGuard {
         fx.roll?.let { r ->
             val deck = if (r.deck == DeckTarget.OUT) g.out else g.inbound
             if (!interval(r.startMixSec, r.releaseMixSec, r.deck) || !positive(r.beatSec) || !positive(r.totalBeats) ||
-                deck.loopEndFrame <= deck.loopStartFrame ||
+                (deck.loopEndFrame <= deck.loopStartFrame && !(clubRoll && r.deck == DeckTarget.OUT)) ||
+                (r.instrumentalBed && (!clubRoll || r.scheduleBeats.singleOrNull() !in listOf(8.0, 16.0))) ||
                 r.scheduleBeats.isEmpty() || r.scheduleBeats.any { !it.isFinite() || it !in 0.0625..32.0 } ||
                 !finite(r.hpfStartHz.toDouble(), r.hpfEndHz.toDouble(), r.boostDb.toDouble()) ||
                 r.hpfStartHz !in 20f..8000f || r.hpfEndHz !in r.hpfStartHz..16000f || r.boostDb !in -6f..6f
@@ -509,6 +536,7 @@ object ScriptExecutionGuard {
     ): MixOutcome.Refused? {
         ForbiddenFxGuard.refusal(recipe)?.let { return choreography(it) }
         if (recipe.id != plan.recipeId) return invalid("frozen_recipe_id_mismatch")
+        ForbiddenFxGuard.modeRefusal(plan.djLevel, recipe.id, plan.choreography?.technique)?.let { return choreography(it) }
         if (!plan.djLevel.atLeast(recipe.level)) return choreography("recipe_level_ineligible")
         val release = plan.overlapDurationMs / 1000.0
         if (plan.recipeParams["incomingHoldSec"]?.let { !nonnegative(it) || it > release } == true ||
@@ -516,6 +544,7 @@ object ScriptExecutionGuard {
             plan.recipeParams["outVocalReleaseSec"]?.let { !nonnegative(it) || it > release } == true ||
             plan.recipeParams["fadeSec"]?.let { !it.isFinite() || it < minOf(0.5, release) || it > release } == true
         ) return invalid("recipe_plan_parameter_would_be_coerced")
+        if (plan.recipeParams["clubEngine"] == 1.0 && plan.choreography != null && steps.isEmpty()) return null
         if (!recipe.energyDelta.isFinite() || recipe.requirements.genreAffinity.values.any { !it.isFinite() } ||
             !recipe.requirements.maxTempoGap.isFinite() || !recipe.requirements.minOverlapBars.isFinite() ||
             !recipe.requirements.minGridConfidence.isFinite() || recipe.requirements.maxTempoGap < 0.0 ||

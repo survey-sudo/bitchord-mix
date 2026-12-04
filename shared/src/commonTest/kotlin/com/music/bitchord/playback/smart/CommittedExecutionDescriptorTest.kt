@@ -1,6 +1,9 @@
 package com.music.bitchord.playback.smart
 
 import com.music.bitchord.djmix.core.contracts.AcousticGate
+import com.music.bitchord.djmix.core.contracts.AcousticVerificationReport
+import com.music.bitchord.djmix.core.contracts.AcousticProbeSource
+import com.music.bitchord.djmix.core.contracts.AcousticVerdict
 import com.music.bitchord.djmix.core.contracts.DjLevel
 import com.music.bitchord.djmix.core.contracts.DjTechnique
 import com.music.bitchord.djmix.core.contracts.TransitionGeometry
@@ -19,7 +22,7 @@ class CommittedExecutionDescriptorTest {
         for (recipe in listOf("C3" to "Acapella Ride", "F3" to "Stem Shuffle")) {
             val described = describeCommitted(dryFacts(recipe.first, recipe.second))
             assertEquals(ActualStemMode.NONE, described.actualStemMode)
-            assertEquals("Native LR4 EQ", described.engineTierLabel)
+            assertEquals("LR4 EQ", described.engineTierLabel)
             assertFalse(described.headline.contains("Acapella Ride"))
             assertFalse(described.headline.contains("Stem Shuffle"))
             assertFalse(described.headline.contains("Vocal Release"))
@@ -27,14 +30,14 @@ class CommittedExecutionDescriptorTest {
             assertFalse(described.honestMoveName.contains("Stem Shuffle"))
             assertFalse(described.honestMoveName.contains("Vocal Release"))
         }
-        assertEquals("Bass Swap · EQ", describeCommitted(dryFacts("S2", "Bass Swap", bassSwap = true)).honestMoveName)
+        assertEquals("Bass Swap · LR4 EQ", describeCommitted(dryFacts("S2", "Bass Swap", bassSwap = true)).honestMoveName)
         assertEquals(
             "Dub-Echo Bridge · Native",
             describeCommitted(dryFacts("F10", "Echo Freeze", technique = DjTechnique.DUB_ECHO_FREEZE)).honestMoveName,
         )
-        assertEquals("Velvet Blend · EQ", describeCommitted(dryFacts("S1", "Velvet Blend", technique = DjTechnique.VELVET_BLEND)).honestMoveName)
+        assertEquals("Velvet Blend · Organic", describeCommitted(dryFacts("S1", "Velvet Blend", technique = DjTechnique.VELVET_BLEND)).honestMoveName)
         val release = describeCommitted(dryFacts("C4", "Vocal Release", technique = DjTechnique.GRACEFUL_RELEASE_V2))
-        assertEquals("Graceful Release · EQ", release.honestMoveName)
+        assertEquals("Graceful Release · LR4 EQ", release.honestMoveName)
         assertFalse(release.honestMoveName.contains("Vocal Release"))
     }
 
@@ -48,8 +51,8 @@ class CommittedExecutionDescriptorTest {
             ),
         )
         assertEquals(ActualStemMode.FOUR, described.actualStemMode)
-        assertEquals("Stem Shuffle", described.honestMoveName)
-        assertEquals("Native 4-Stem", described.engineTierLabel)
+        assertEquals("Stem Shuffle · 4-Stem", described.honestMoveName)
+        assertEquals("4-Stem", described.engineTierLabel)
         val vocal = describeCommitted(
             dryFacts("C3", "Acapella Ride", technique = DjTechnique.ACAPELLA_RIDE).copy(
                 usingNoStemVariant = false,
@@ -58,8 +61,8 @@ class CommittedExecutionDescriptorTest {
             ),
         )
         assertEquals(ActualStemMode.VOCAL, vocal.actualStemMode)
-        assertEquals("Native Vocal-Stem", vocal.engineTierLabel)
-        assertEquals("Acapella Ride", vocal.honestMoveName)
+        assertEquals("Vocal-Stem", vocal.engineTierLabel)
+        assertEquals("Acapella Ride · Vocal-Stem", vocal.honestMoveName)
     }
 
     @Test
@@ -118,11 +121,13 @@ class CommittedExecutionDescriptorTest {
             AcousticGate.G5_KICK_LOCK to false,
             AcousticGate.G6_HARMONY to true,
         )
-        val stamps = passedAcousticStamps(passed, setOf(AcousticGate.G6_HARMONY))
+        val report = AcousticVerificationReport(passed, emptyMap(), AcousticProbeSource.NATIVE_PCM,
+            unavailableEvidence = setOf(AcousticGate.G6_HARMONY), verdict = AcousticVerdict.PASSED)
+        val stamps = passedAcousticStamps(report)
         assertEquals(listOf("Phrase Safe", "Single Bass"), stamps)
         assertFalse(stamps.any { it == "Beat Locked" || it == "Harmonic" })
         val described = describeCommitted(
-            dryFacts("S1", "Velvet Blend").copy(gates = passed, unavailableGates = setOf(AcousticGate.G6_HARMONY)),
+            dryFacts("S1", "Velvet Blend").copy(acousticReport = report),
         )
         assertEquals(listOf("Phrase Safe", "Single Bass"), described.passedStamps)
         assertTrue(described.unavailableLabels.contains("Harmony"))
@@ -141,9 +146,9 @@ class CommittedExecutionDescriptorTest {
         )
         assertEquals("Mix in 0:14 · 8 bars", countdown.headline)
         val armed = describeCommitted(dryFacts("S2", "Bass Swap", bassSwap = true).copy(phase = CommittedPhase.ARMED, secondsLeft = 4))
-        assertEquals("Approaching · Bass Swap · EQ", armed.headline)
+        assertEquals("Approaching", armed.headline)
         val running = describeCommitted(armed.facts.copy(phase = CommittedPhase.RUNNING))
-        assertEquals("Mixing · Bass Swap · EQ", running.headline)
+        assertEquals("Mixing · Bass Swap", running.headline)
         assertEquals("Handover", describeCommitted(armed.facts.copy(phase = CommittedPhase.HANDING_OVER)).headline)
         val holding = describeCommitted(
             dryFacts("S2", "Bass Swap", bassSwap = true).copy(heroUpgradeOpen = true, secondsLeft = 14, overlapBars = 4),

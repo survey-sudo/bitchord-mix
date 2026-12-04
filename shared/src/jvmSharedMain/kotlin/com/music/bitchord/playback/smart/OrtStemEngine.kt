@@ -136,15 +136,17 @@ class OrtStemEngine(
                 }
                 val environment = OrtEnvironment.getEnvironment()
                 for (index in 0 until chunks) {
-                    if (shouldStop() || releasePending) return null
+                    AudioCriticalWindow.awaitIfCritical { shouldStop() || releasePending }
+                    if (shouldStop() || releasePending || Thread.currentThread().isInterrupted) return null
                     val chunkStarted = System.currentTimeMillis()
                     if (!dsp.prepareChunk(job, index, inBuffer)) return null
                     // A fresh FloatBuffer view per tensor (see VocalTracker on Android's
                     // missing covariant Buffer overrides): never rewind/position a view.
                     OnnxTensor.createTensor(environment, inBuffer.asFloatBuffer(), inShape).use { tensor ->
                         for (b in 0 until buffers) {
-                            if (shouldStop() || releasePending) return null
-                            if (!runInto(environment, active[b], tensor, outputs[b]!!, outShape, outFloats)) return null
+                            AudioCriticalWindow.awaitIfCritical { shouldStop() || releasePending }
+                            if (shouldStop() || releasePending || Thread.currentThread().isInterrupted) return null
+                            if (!runInto(environment, active[b], tensor, outputs[b]!!, outShape, outFloats) { shouldStop() || releasePending }) return null
                         }
                     }
                     if (!dsp.consumeChunk(job, index, inBuffer, outputs[0], outputs[1], outputs[2], outputs[3])) return null
@@ -185,6 +187,7 @@ class OrtStemEngine(
         output: ByteBuffer,
         shape: LongArray,
         floats: Int,
+        isCancelled: () -> Boolean,
     ): Boolean {
         val inName = session.inputNames.first()
         val outName = session.outputNames.first()
@@ -198,6 +201,8 @@ class OrtStemEngine(
             return false
         }
         AnalysisLog.warn("pinned stem output failed; copying output", pinnedFailure)
+        AudioCriticalWindow.awaitIfCritical(isCancelled)
+        if (isCancelled() || Thread.currentThread().isInterrupted) return false
         session.run(mapOf(inName to input)).use { result ->
             val tensor = result.get(0) as? OnnxTensor ?: return false
             val source = tensor.floatBuffer
@@ -221,7 +226,7 @@ class OrtStemEngine(
                     // NpuSession caches its QNN context as <cacheDir>/ctx.onnx: one dir per graph.
                     val cache = npuCacheDir()?.let { File(it, "stems_${spec.cacheTag}_$index").apply { mkdirs() } }
                     val session = NpuSession.open(
-                        file.absolutePath, inferenceThreads(), npuConfig(), vendor, npuBackendPath(), cache,
+                        file.absolutePath, inferenceThreads().coerceIn(1, 2), npuConfig(), vendor, npuBackendPath(), cache,
                     )
                     opened += session
                     if (!shapeMatches(session)) {

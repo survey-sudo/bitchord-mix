@@ -10,6 +10,7 @@ import com.music.bitchord.playback.smart.SeamedBeats
 import com.music.bitchord.playback.smart.TrackFeatures
 import com.music.bitchord.playback.smart.VocalPresence
 import com.music.bitchord.playback.smart.heuristicVocalOnModelScale
+import com.music.bitchord.djmix.core.analysis.PerBeatFeatures
 import kotlin.math.abs
 
 /** Host decode adapter around the exact playback feature, grid, vocal and structure algorithms. */
@@ -118,6 +119,9 @@ class WholeTrackPipeline(
             headBeats = head, tailBeats = tail, vocalWindows = vocalWindows, levelWindows = levelWindows,
             vocalPresence50fps = presence?.toList().orEmpty(),
             wholeTrackBeats = fullGrid?.beats.orEmpty(),
+            // Match TrackAnalyzer's production PCM measurement. Section-model
+            // scores are not loudness and must not become Deck B's p90 trim.
+            loudSectionP90Lufs = PerBeatFeatures.computeLoudSectionP90Lufs(pcm, sampleRate.toInt()),
         )
         val cap = (TrackFeatures.sampleRate * AnalysisConfig.MAX_WHOLE_MODEL_SECONDS).toInt()
         val structurePcm = if (featurePcm.size > cap) featurePcm.copyOf(cap) else featurePcm

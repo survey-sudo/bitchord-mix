@@ -22,9 +22,13 @@ import com.music.bitchord.djmix.core.machine.MixMachine
 import com.music.bitchord.djmix.core.machine.MixMachineConfig
 import com.music.bitchord.djmix.core.machine.MixState
 import com.music.bitchord.djmix.core.machine.RendererTier
+import com.music.bitchord.djmix.core.analysis.BeatGridSnap
+import com.music.bitchord.djmix.core.analysis.VocalPhraseTracker
+import com.music.bitchord.djmix.core.contracts.TimeRangeMs
 import com.music.bitchord.djmix.core.planner.BuiltInRecipeCatalog
 import com.music.bitchord.djmix.core.planner.PairPlanner
 import com.music.bitchord.djmix.core.planner.PlannerRequest
+import com.music.bitchord.djmix.core.planner.UpcomingTrackSummary
 import com.music.bitchord.playback.AutomixTelemetry
 import com.music.bitchord.playback.djmix.store.DjmixAnalysisStore
 import com.music.bitchord.playback.djmix.diagnostics.FlagsSnapshot
@@ -37,6 +41,7 @@ import com.music.bitchord.playback.loopmix.LoopMixSession
 import com.music.bitchord.playback.loopmix.LoopRegion
 import com.music.bitchord.playback.smart.PortfolioCandidateRef
 import com.music.bitchord.playback.smart.TryAnotherMoveDecision
+import com.music.bitchord.playback.smart.TRY_ANOTHER_MOVE_MIN_LEAD_MS
 import com.music.bitchord.playback.smart.decideTryAnotherMove
 import com.music.bitchord.playback.smart.describeCommitted
 import com.music.bitchord.playback.smart.distinctPortfolio
@@ -53,6 +58,8 @@ import com.music.bitchord.playback.smart.PhraseMaps
 import com.music.bitchord.playback.smart.PhraseScript
 import com.music.bitchord.playback.smart.SongMap
 import com.music.bitchord.playback.smart.SongMaps
+import com.music.bitchord.playback.smart.AudioCriticalWindow
+import com.music.bitchord.playback.smart.StemKind
 import com.music.bitchord.playback.smart.StemSet
 import com.music.bitchord.playback.smart.byteSize
 import com.music.bitchord.playback.smart.TrackAnalysis
@@ -184,6 +191,8 @@ data class PrepRequest(
      * are reused. When false, an equal-ID pair is the same occurrence and is refused.
      */
     val sameMediaDistinctOccurrence: Boolean = false,
+    /** Tracks after Song B, at most three, for set-arc planning. */
+    val upcomingTracks: List<UpcomingTrackSummary> = emptyList(),
 )
 
 private fun executionDescriptor(pair: PreparedPair, plan: TransitionPlanV1?) = describeCommitted(
@@ -214,6 +223,8 @@ private fun executionDescriptor(pair: PreparedPair, plan: TransitionPlanV1?) = d
         incomingBpm = pair.inAnalysis?.bpm?.takeIf { it.isFinite() && it > 0.0 }?.toInt() ?: 0,
         gates = plan?.acousticVerification?.gates.orEmpty(),
         unavailableGates = plan?.acousticVerification?.unavailableEvidence.orEmpty(),
+        acousticReport = plan?.acousticVerification,
+        djLevel = plan?.djLevel ?: toCoreDjLevel(pair.djLevel),
         rawDiagnostics = pair.timings.fallbackReason,
     ),
 )
@@ -421,6 +432,9 @@ class PairPreparer(
     @Volatile private var activeRequest: PrepRequest? = null
     private val retainedPortfolio = AtomicReference<List<TransitionPlanV1>>(emptyList())
     private val retainedCursor = AtomicReference(0)
+    private val verifiedPortfolio = java.util.concurrent.ConcurrentHashMap<String, PreparedPair>()
+    private val verifiedInstantSessions = java.util.concurrent.ConcurrentHashMap<String, PreparedPair>()
+    private val portfolioBuildKey = AtomicReference("")
     private val pinnedRecipeId = AtomicReference("")
     @Volatile private var activeGeneration: Long = 0L
     @Volatile private var generationStartedElapsedMs: Long = 0L
@@ -445,6 +459,8 @@ class PairPreparer(
         retainedMixOwner?.retainPreparedPairAsync(pair, retainedPlayerEpoch)
     }
 
+    // Lane 0 session assembly owns LoopMixRenderer.acousticProbeProvider and
+    // the three-pass native repair gate before READY_SAFE / READY_HERO.
     private val sessionManager = PreparedSessionManager(
         object : PreparedSessionHost {
             override val stateFlow: MutableStateFlow<PreparedPair?> get() = _state
@@ -543,6 +559,12 @@ class PairPreparer(
             nextAttempt: Int,
             delayMs: Long,
         ): Boolean = this@PairPreparer.schedulePcmRetry(gen, request, reason, nextAttempt, delayMs)
+
+        override fun applyStemPerception(
+            analysis: TrackAnalysis,
+            stems: StemSet?,
+            region: LoopRegion?,
+        ): TrackAnalysis = this@PairPreparer.applyStemPerception(analysis, stems, region)
     }
     private val stemWindowPlanner = StemWindowPlanner(stemWindowHost)
 
@@ -663,6 +685,7 @@ class PairPreparer(
             level = request.djLevel.name,
         )
         val previous = _state.value
+        clearVerifiedPortfolio()
         sessionManager.closeSupersededSession(previous, gen)
         val retained = retainedPortfolio.get().filter { it.outTrackId == outId && it.inTrackId == inId }
         val pinned = retained.firstOrNull { it.recipeId == pinnedRecipeId.get() }
@@ -697,6 +720,117 @@ class PairPreparer(
     }
 
     fun onTrackStart(request: PrepRequest) = trigger(request, force = false)
+
+    /** Song A has passed 20% and the next track is stable: start stem prep if it is not already running. */
+    fun onEarlyStemProgress(positionSec: Double, durationSec: Double) {
+        if (durationSec < 1.0 || positionSec / durationSec < EARLY_STEM_PROGRESS) return
+        if (AudioCriticalWindow.isActive()) return
+        val request = activeRequest ?: return
+        if (request.inTrack.id.isBlank()) return
+        val current = _state.value
+        val alreadyRunning = current != null &&
+            current.outId == request.outTrack.id &&
+            current.inId == request.inTrack.id &&
+            current.state != PrepState.IDLE &&
+            current.state != PrepState.DONE
+        if (alreadyRunning) return
+        trigger(request.copy(positionSec = positionSec), force = false)
+    }
+
+    /**
+     * Vocal stem (Stage A or Stage B) replaces Syvenu with stem VMR and a 40 ms
+     * breath map. A 4-stem set also re-locks beats onto drums+bass.
+     */
+    /** Stage A/B callback: refresh the live pair's vocal envelope before the other stage returns. */
+    fun noteSeparatedStem(
+        trackId: String,
+        stems: StemSet,
+        mixLeft: FloatArray,
+        mixRight: FloatArray,
+        sampleRate: Int,
+        regionStartSec: Double,
+    ) {
+        if (sampleRate <= 0) return
+        val current = _state.value ?: return
+        if (current.outId != trackId && current.inId != trackId) return
+        val region = LoopRegion(mixLeft, mixRight, regionStartSec)
+        publishIfCurrent(current.generation) { pair ->
+            when (trackId) {
+                pair.outId -> pair.copy(
+                    outAnalysis = pair.outAnalysis?.let { applyStemPerception(it, stems, region) } ?: pair.outAnalysis,
+                )
+                pair.inId -> pair.copy(
+                    inAnalysis = pair.inAnalysis?.let { applyStemPerception(it, stems, region) } ?: pair.inAnalysis,
+                )
+                else -> pair
+            }
+        }
+    }
+
+    fun applyStemPerception(analysis: TrackAnalysis, stems: StemSet?, mix: LoopRegion?): TrackAnalysis {
+        if (stems == null || mix == null || stems.frames <= 0) return analysis
+        val vocal = stemMono(stems, StemKind.VOCALS) ?: return analysis
+        val mixMono = mixMono(mix)
+        val vmr = VocalPhraseTracker.computeStemVmrEnvelope(vocal, mixMono, stems.sampleRate)
+        val offsetMs = (stems.regionStartSec * 1000.0).roundToLong()
+        val breaths = VocalPhraseTracker.detectBreathPockets(vocal, stems.sampleRate).map { pocket ->
+            TimeRangeMs(pocket.startMs + offsetMs, pocket.endMs + offsetMs)
+        }
+        var updated = analysis.copy(
+            breathPocketsMs = breaths,
+            vocalPresence50fps = if (vmr.activation.isNotEmpty()) vmr.activation.toList() else analysis.vocalPresence50fps,
+        )
+        val drums = stemMono(stems, StemKind.DRUMS)
+        val bass = stemMono(stems, StemKind.BASS)
+        if (stems.stemCount >= 4 && drums != null && bass != null && analysis.wholeTrackBeats.size >= 4) {
+            val start = stems.regionStartSec
+            val end = start + stems.frames.toDouble() / stems.sampleRate.coerceAtLeast(1)
+            val windowBeats = analysis.wholeTrackBeats.filter { it in start..end }.map { it - start }
+            if (windowBeats.size >= 4) {
+                val fit = BeatGridSnap.refineBeatsOnDrumsBass(
+                    beatsSec = windowBeats,
+                    downbeatsSec = emptyList(),
+                    drumsMono = drums,
+                    bassMono = bass,
+                    sampleRate = stems.sampleRate,
+                    beatsPerBar = analysis.beatsPerBar,
+                )
+                val snapped = fit.beatsMs.map { start + it / 1000.0 }
+                val merged = mergeWindowBeats(analysis.wholeTrackBeats, start, end, snapped)
+                val meter = analysis.beatsPerBar.coerceIn(2, 12)
+                val phase = fit.downbeatPhase.coerceIn(0, meter - 1)
+                updated = updated.copy(
+                    wholeTrackBeats = merged,
+                    downbeats = merged.filterIndexed { index, _ -> index % meter == phase },
+                )
+            }
+        }
+        return updated
+    }
+
+    private fun stemMono(stems: StemSet, kind: StemKind): FloatArray? {
+        val left = stems.left[kind] ?: return null
+        val right = stems.right[kind]
+        return FloatArray(left.size) { index ->
+            if (right == null || index !in right.indices) left[index] else 0.5f * (left[index] + right[index])
+        }
+    }
+
+    private fun mixMono(region: LoopRegion): FloatArray {
+        val n = minOf(region.left.size, region.right.size)
+        return FloatArray(n) { index -> 0.5f * (region.left[index] + region.right[index]) }
+    }
+
+    private fun mergeWindowBeats(
+        original: List<Double>,
+        startSec: Double,
+        endSec: Double,
+        snappedAbs: List<Double>,
+    ): List<Double> {
+        if (snappedAbs.isEmpty()) return original
+        val kept = original.filter { it < startSec - 0.02 || it > endSec + 0.02 }
+        return (kept + snappedAbs).distinct().sorted()
+    }
 
     fun onQueueChange(request: PrepRequest) = trigger(request, force = false)
 
@@ -739,6 +873,10 @@ class PairPreparer(
                     excludedRecipeIds = excludedCodes,
                     preferNoStemVariant = request.preferNoStemVariant,
                     tasteWeights = plannerWeightsFor(request.outTrack.id, outA, request.inTrack.id, inA),
+                    deferAcousticVerification = true,
+                    lyricsOut = request.lyricsOut.toCoreLyricSpans(),
+                    lyricsIn = request.lyricsIn.toCoreLyricSpans(),
+                    upcomingTracks = request.upcomingTracks,
                 ),
             )
             if (probe !is MixOutcome.Ok) return false
@@ -759,7 +897,12 @@ class PairPreparer(
         if (released || current.outId.isBlank() || current.inId.isBlank()) return TryAnotherMoveDecision.Unavailable
         val plan = current.transitionPlanV1
         val remaining = (plan?.frozenExitMs ?: Long.MAX_VALUE) - positionMs
-        val candidates = ensurePortfolio(current)
+        val candidates = distinctPortfolio(null, current.portfolioCandidates.ifEmpty { retainedPortfolio.get() }.filter {
+            it.generation == current.generation && it.outTrackId == current.outId && it.inTrackId == current.inId &&
+                it.djLevel == toCoreDjLevel(current.djLevel)
+        })
+        if (candidates.size < 2 && current.preparedSession != null && !executionBlocked && remaining >= TRY_ANOTHER_MOVE_MIN_LEAD_MS)
+            return TryAnotherMoveDecision.Refused("Another verified move is still preparing.")
         val decision = decideTryAnotherMove(
             candidates = candidates.map {
                 PortfolioCandidateRef(it.planId, it.recipeId, it.choreography?.technique?.name.orEmpty())
@@ -772,30 +915,139 @@ class PairPreparer(
         )
         val cycled = decision as? TryAnotherMoveDecision.Cycled ?: return decision
         val next = candidates.firstOrNull { it.planId == cycled.planId } ?: return TryAnotherMoveDecision.Unavailable
-        retainedPortfolio.set(candidates)
-        retainedCursor.set(cycled.index)
-        pinnedRecipeId.set(next.recipeId)
-        publishIfCurrent(current.generation) { pair ->
-            pair.copy(transitionPlanV1 = next, portfolioCandidates = candidates, portfolioCursor = cycled.index)
-        }
-        val request = activeRequest
-        if (request != null && request.outTrack.id == current.outId && request.inTrack.id == current.inId) {
-            val exclude = candidates.map { it.recipeId }.filter { it != next.recipeId }.toSet()
-            trigger(
-                request.copy(
-                    excludedRecipeIds = (request.excludedRecipeIds + exclude) - next.recipeId,
-                    excludedRecipes = request.excludedRecipes.filterNot { it.code == next.recipeId }.toSet(),
-                ),
-                force = true,
-            )
+        val cached = verifiedPortfolio[next.planId]
+        if (cached != null) {
+            if (!promotePortfolioCandidate(current, cached, cycled.index))
+                return TryAnotherMoveDecision.Refused("This transition is already starting.")
+        } else {
+            DjmixHeavyJobLock.submitRender {
+                val built = buildPortfolioCandidate(current, next) ?: return@submitRender
+                if (!promotePortfolioCandidate(current, built, cycled.index))
+                    sessionManager.closeSessionAsync(built.preparedSession)
+            }
         }
         return decision
     }
 
+    private fun promotePortfolioCandidate(current: PreparedPair, candidate: PreparedPair, cursor: Int, mixNow: Boolean = false): Boolean {
+        val next = candidate.transitionPlanV1 ?: return false
+        if (released || generation.get() != current.generation || _state.value?.state in ACTIVE_EXECUTION_STATES) return false
+        val promoted = candidate.copy(portfolioCandidates = retainedPortfolio.get(), portfolioCursor = cursor)
+        val live = _state.value ?: return false
+        if (live.generation != current.generation || live.transitionPlanV1?.planId != current.transitionPlanV1?.planId ||
+            !_state.compareAndSet(live, promoted)) return false
+        val execution = mixExecutor
+        val accepted = if (execution == null) true else {
+            execution.dispatch(MixEvent.PlanUpgradeReady(current.transitionPlanV1?.planId.orEmpty(), next,
+                current.generation, candidate.preparedSessionNoStem, userRequested = true, mixNow = mixNow)).first.plan?.planId == next.planId
+        }
+        if (!accepted) { _state.compareAndSet(promoted, live); return false }
+        verifiedPortfolio[next.planId] = promoted
+        current.transitionPlanV1?.let { if (current.preparedSession != null) verifiedPortfolio[it.planId] = current }
+        retainedCursor.set(cursor)
+        retainAcceptedPair(promoted)
+        return true
+    }
+
+    private fun buildPortfolioCandidate(base: PreparedPair, candidate: TransitionPlanV1): PreparedPair? {
+        if (released || generation.get() != base.generation || _state.value?.state in ACTIVE_EXECUTION_STATES) return null
+        val noStem = base.preparedSessionNoStem || base.useNoStemVariant
+        val materialized = sessionManager.materializeCandidate(
+            base.copy(transitionPlanV1 = candidate, preparedSession = null, safeSession = null), candidate, noStem, recompile = true,
+        ) ?: return null
+        val session = sessionManager.buildShadowSession(materialized, noStem) ?: return null
+        val report = session.acousticVerifiedPlan?.acousticVerification
+        if (report?.source != com.music.bitchord.djmix.core.contracts.AcousticProbeSource.NATIVE_PCM ||
+            !report.passed || report.unavailableEvidence.isNotEmpty() ||
+            com.music.bitchord.djmix.core.contracts.AcousticGate.entries.any { report.gates[it] != true }) {
+            sessionManager.closeSessionAsync(session)
+            return null
+        }
+        return materialized.withPreparedSession(session, noStem).copy(state = PrepState.PREPARED,
+            rendererTier = if (noStem) RendererTier.SAFE_TIER0 else RendererTier.HERO_TIER1)
+    }
+
+    private fun warmVerifiedPortfolio(pair: PreparedPair) {
+        val plan = pair.transitionPlanV1 ?: return
+        if (pair.preparedSession == null || plan.acousticVerification?.source !=
+            com.music.bitchord.djmix.core.contracts.AcousticProbeSource.NATIVE_PCM || pair.state != PrepState.PREPARED || pair.rendererTier == null) return
+        val key = "${pair.generation}:${pair.rendererTier}"
+        if (portfolioBuildKey.getAndSet(key) == key) return
+        DjmixHeavyJobLock.submitRender {
+            val ranked = ensurePortfolio(pair)
+            val verified = mutableListOf(plan)
+            cacheVerifiedPair(pair)
+            warmInstantSession(pair)
+            for (candidate in ranked) {
+                if (candidate.planId == plan.planId) continue
+                val built = buildPortfolioCandidate(pair, candidate) ?: continue
+                if (released || generation.get() != pair.generation || _state.value?.state in ACTIVE_EXECUTION_STATES) {
+                    sessionManager.closeSessionAsync(built.preparedSession)
+                    break
+                }
+                val builtPlan = built.transitionPlanV1!!
+                if (verified.any { it.choreography?.technique == builtPlan.choreography?.technique }) {
+                    sessionManager.closeSessionAsync(built.preparedSession)
+                    continue
+                }
+                cacheVerifiedPair(built)
+                verified += builtPlan
+                warmInstantSession(built)
+            }
+            if (generation.get() == pair.generation && !released) {
+                retainedPortfolio.set(verified)
+                publishIfCurrent(pair.generation) { it.copy(portfolioCandidates = verified) }
+            }
+        }
+    }
+
+    private fun clearVerifiedPortfolio() {
+        val old = verifiedPortfolio.values.toList() + verifiedInstantSessions.values.toList()
+        verifiedPortfolio.clear()
+        verifiedInstantSessions.clear()
+        portfolioBuildKey.set("")
+        old.forEach { sessionManager.closeSessionAsync(it.preparedSession) }
+    }
+
+    private fun cacheVerifiedPair(pair: PreparedPair) {
+        val plan = pair.transitionPlanV1 ?: return
+        verifiedPortfolio.put(plan.planId, pair)?.let { old ->
+            if (old.preparedSession !== pair.preparedSession && old.preparedSession !== _state.value?.preparedSession)
+                sessionManager.closeSessionAsync(old.preparedSession)
+        }
+    }
+
+    private fun warmInstantSession(pair: PreparedPair) {
+        val plan = pair.transitionPlanV1 ?: return
+        val compressed = com.music.bitchord.playback.smart.compressedFourBarPlan(plan)
+        if (compressed === plan) return
+        val built = buildPortfolioCandidate(pair, compressed) ?: return
+        if (released || generation.get() != pair.generation || _state.value?.state in ACTIVE_EXECUTION_STATES) {
+            sessionManager.closeSessionAsync(built.preparedSession)
+            return
+        }
+        verifiedInstantSessions.put(plan.planId, built)?.let { old ->
+            if (old.preparedSession !== _state.value?.preparedSession) sessionManager.closeSessionAsync(old.preparedSession)
+        }
+    }
+
+    /** Only swaps a precompiled, native-verified renderer; never renders or decodes on the UI thread. */
+    fun mixNow(positionMs: Long): Boolean {
+        val current = _state.value ?: return false
+        val plan = current.transitionPlanV1 ?: return false
+        if (current.preparedSession == null || current.state in ACTIVE_EXECUTION_STATES ||
+            plan.frozenExitMs <= positionMs) return false
+        if (plan.overlapDurationMs <= 4 * plan.barDurationMs) return true
+        val compressed = verifiedInstantSessions[plan.planId] ?: return false
+        return promotePortfolioCandidate(current, compressed, current.portfolioCursor, mixNow = true)
+    }
+
     private fun ensurePortfolio(pair: PreparedPair): List<TransitionPlanV1> {
-        if (pair.portfolioCandidates.size >= 2) return distinctPortfolio(pair.transitionPlanV1, pair.portfolioCandidates)
-        val cached = retainedPortfolio.get().filter { it.outTrackId == pair.outId && it.inTrackId == pair.inId }
-        if (cached.size >= 2) return distinctPortfolio(pair.transitionPlanV1, cached)
+        val cached = distinctPortfolio(null, (pair.portfolioCandidates + retainedPortfolio.get()).filter {
+            it.outTrackId == pair.outId && it.inTrackId == pair.inId && it.generation == pair.generation &&
+                it.djLevel == toCoreDjLevel(pair.djLevel)
+        })
+        if (cached.size >= 3) return cached
         val outA = pair.outAnalysis
         val inA = pair.inAnalysis
         val request = activeRequest
@@ -823,6 +1075,10 @@ class PairPreparer(
                     transitionsSinceLastAbrupt = currentTransitionsSinceLastAbrupt(),
                     preferNoStemVariant = request.preferNoStemVariant,
                     tasteWeights = plannerWeightsFor(request.outTrack.id, outA, request.inTrack.id, inA),
+                    deferAcousticVerification = true,
+                    lyricsOut = request.lyricsOut.toCoreLyricSpans(),
+                    lyricsIn = request.lyricsIn.toCoreLyricSpans(),
+                    upcomingTracks = request.upcomingTracks,
                 ),
             )
             portfolio.candidates
@@ -921,6 +1177,7 @@ class PairPreparer(
     }
 
     fun markDone(outId: String, inId: String) {
+        clearVerifiedPortfolio()
         val updated = updateIfPair(outId, inId) { cur ->
             // vc103: immediately release Java-heap PCM/stem FloatArrays (~100-150 MB) once the
             // transition finishes so Dalvik heap never accumulates across consecutive mixes.
@@ -1024,6 +1281,7 @@ class PairPreparer(
     }
 
     fun release() {
+        clearVerifiedPortfolio()
         released = true
         retainedMixOwner = null
         generation.set(-1L)
@@ -1128,6 +1386,7 @@ class PairPreparer(
             fallbackSeconds = request.fallbackSeconds,
             lyricsOut = request.lyricsOut,
             lyricsIn = request.lyricsIn,
+            upcomingTracks = request.upcomingTracks,
             caps = capabilities(),
             recentRecipeIds = recentRecipeIdsSnapshot(),
             transitionsSinceLastAbrupt = currentTransitionsSinceLastAbrupt(),
@@ -1499,6 +1758,10 @@ class PairPreparer(
                 excludedRecipeIds = liveReq.excludedRecipeIds + liveReq.excludedRecipes.map { it.code },
                 preferNoStemVariant = liveReq.preferNoStemVariant,
                 tasteWeights = plannerWeightsFor(liveReq.outTrack.id, outA, liveReq.inTrack.id, inA),
+                deferAcousticVerification = true,
+                lyricsOut = liveReq.lyricsOut.toCoreLyricSpans(),
+                lyricsIn = liveReq.lyricsIn.toCoreLyricSpans(),
+                upcomingTracks = liveReq.upcomingTracks,
             ),
         )
         val oldV1 = cur.transitionPlanV1
@@ -1670,7 +1933,7 @@ class PairPreparer(
             ).coerceAtLeast(0L)
             if (!finished.await(remainingMs, TimeUnit.MILLISECONDS) || replacementHost.isAborted(gen)) return
             val built = shadow.get().takeIf { it.state == PrepState.PREPARED && it !== current } ?: return
-            val shadowPlan = built.transitionPlanV1 ?: return
+            var shadowPlan = built.transitionPlanV1 ?: return
 
             val builder = customShadowSessionBuilder
             val buildStartedMs = nowMs()
@@ -1681,6 +1944,7 @@ class PairPreparer(
                 else -> null
             }
             shadowSession = session
+            shadowPlan = session?.acousticVerifiedPlan ?: shadowPlan
             if (session != null && (session === current.preparedSession || session.planId != shadowPlan.planId ||
                     session.preparationGeneration != gen || session.outId != built.outId || session.inId != built.inId ||
                     session.sampleRate != built.sampleRate)
@@ -1804,6 +2068,7 @@ class PairPreparer(
             val next = withRetainedPortfolio(transform(cur))
             if (_state.compareAndSet(cur, next)) {
                 retainAcceptedPair(next)
+                warmVerifiedPortfolio(next)
                 return
             }
         }
@@ -1940,6 +2205,9 @@ class PairPreparer(
                 actualDeckOverlapMs = described.facts.overlapMs,
                 cleanHandover = described.overlapCopy == "Clean Handover",
                 portfolioRecipeIds = pair.portfolioCandidates.map { it.recipeId },
+                nativeSessionReady = pair.preparedSession != null && pair.state !in ACTIVE_EXECUTION_STATES &&
+                     planV1?.acousticVerification?.source == com.music.bitchord.djmix.core.contracts.AcousticProbeSource.NATIVE_PCM &&
+                     planV1.acousticVerification?.passed == true,
             )
     }
 
@@ -1968,6 +2236,8 @@ class PairPreparer(
          * on the real call path; this constant documents the same 35s bound for callers that build
          * a preparer with an explicit wait.
          */
+        /** Background stems start once Song A has played this fraction and the next track is stable. */
+        const val EARLY_STEM_PROGRESS = 0.20
         private const val DEFAULT_ANALYSIS_WAIT_MS = 35_000L
         private const val DEFAULT_FULL_PREFERRED_WAIT_MS = 0L
         internal const val PCM_RETRY_DECODE_MARGIN_MS = 250L

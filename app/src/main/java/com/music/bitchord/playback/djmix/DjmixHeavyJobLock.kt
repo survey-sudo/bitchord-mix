@@ -1,6 +1,7 @@
 package com.music.bitchord.playback.djmix
 
 import android.os.Process
+import com.music.bitchord.playback.smart.AudioCriticalWindow
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
@@ -22,6 +23,8 @@ import java.util.concurrent.locks.ReentrantLock
  * fair slot so callers outside this wave (whole-track analysis) compile and stay safe.
  */
 object DjmixHeavyJobLock {
+
+    val audioCriticalWindow get() = AudioCriticalWindow
 
     const val RENDER_THREAD = "djmix-render-build"
     const val FAST_IO_THREAD = "djmix-fast-prep-io"
@@ -47,7 +50,10 @@ object DjmixHeavyJobLock {
         val isCancelled: Boolean get() = cancelled.get()
 
         fun cancel() {
-            if (cancelled.compareAndSet(false, true)) cancelledAtNs = System.nanoTime()
+            if (cancelled.compareAndSet(false, true)) {
+                cancelledAtNs = System.nanoTime()
+                AudioCriticalWindow.wakeWaiters()
+            }
         }
 
         /** Returns false once cancellation has been requested. Safe to call between chunks. */

@@ -260,14 +260,24 @@ object MixMachine {
         config: MixMachineConfig,
     ): Pair<MixState, List<MixEffect>> {
         val plan = event.plan
+        val report = plan.acousticVerification
+        if (event.userRequested && (report?.source != com.music.bitchord.djmix.core.contracts.AcousticProbeSource.NATIVE_PCM ||
+            !report.passed || report.unavailableEvidence.isNotEmpty() ||
+            com.music.bitchord.djmix.core.contracts.AcousticGate.entries.any { report.gates[it] != true })) return state to emptyList()
+        if (event.mixNow && (!event.userRequested || plan.overlapDurationMs > 4 * plan.barDurationMs ||
+            plan.choreography?.technique != state.plan?.choreography?.technique)) return state to emptyList()
+        val deadline = if (event.userRequested && state is MixState.Ready)
+            minOf(state.plan.frozenExitMs, plan.frozenExitMs) -
+                (if (event.mixNow) config.commitLeadMs(plan.barDurationMs) else maxOf(20_000L, config.commitLeadMs(plan.barDurationMs)))
+            else if (state is MixState.Ready) fullUpgradeDeadlineMs(state.plan, plan, config) else Long.MIN_VALUE
         if (state !is MixState.Ready || event.generation != state.generation || plan.generation != state.generation ||
             state.plan.planId != event.previousPlanId || plan.planId == state.plan.planId ||
             plan.outTrackId != state.pair.outTrackId || plan.inTrackId != state.pair.inTrackId ||
-            state.lastPositionMs >= fullUpgradeDeadlineMs(state.plan, plan, config)
+            plan.djLevel != state.plan.djLevel || state.lastPositionMs >= deadline
         ) return state to emptyList()
         val currentHasStems = !state.usingNoStemVariant &&
             (state.stemsCompleted > 0 || state.plan.requiredStems.isNotEmpty())
-        if (currentHasStems && (event.usedNoStemVariant || plan.requiredStems.isEmpty())) {
+        if (!event.userRequested && currentHasStems && (event.usedNoStemVariant || plan.requiredStems.isEmpty())) {
             return state to emptyList()
         }
 
@@ -277,6 +287,9 @@ object MixMachine {
             usingNoStemVariant = event.usedNoStemVariant,
             stemsRequired = stems,
             stemsCompleted = stems,
+            rendererTier = if (event.userRequested) {
+                if (event.usedNoStemVariant) RendererTier.SAFE_TIER0 else RendererTier.HERO_TIER1
+            } else state.rendererTier,
         )
         val path = if (event.usedNoStemVariant) ExecutionPath.PREPARER_NO_STEM_FALLBACK else ExecutionPath.PREPARER_FROZEN
         return upgraded to listOf(
@@ -312,7 +325,14 @@ object MixMachine {
                 updated to listOf(MixEffect.ShowUi(uiStateFor(updated, config)))
             }
         }
-        val p = matchingPrepPlan(state, event.planId, event.generation) ?: return upgradeTierInPlace(state, event, config)
+        val original = matchingPrepPlan(state, event.planId, event.generation) ?: return upgradeTierInPlace(state, event, config)
+        val verified = event.verifiedPlan
+        if (verified != null && (verified.planId != event.planId || verified.generation != event.generation ||
+                verified.outTrackId != original.plan?.outTrackId || verified.inTrackId != original.plan?.inTrackId ||
+                verified.acousticVerification?.source != com.music.bitchord.djmix.core.contracts.AcousticProbeSource.NATIVE_PCM ||
+                verified.acousticVerification?.passed != true || verified.acousticVerification.unavailableEvidence.isNotEmpty()))
+            return state to emptyList()
+        val p = if (verified == null) original else original.copy(plan = verified)
         if (event.tier == RendererTier.SAFE_TIER0) {
             val heroStillOpen = p.plan?.requiredStems?.isNotEmpty() == true && !p.stemsReady
             val seeded = p.copy(rendererPrepared = true, usingNoStemVariant = true)
@@ -678,6 +698,12 @@ object MixMachine {
         if (!ready.heroUpgradeOpen || event.generation != ready.generation || event.planId != ready.plan.planId) {
             return state to emptyList()
         }
+        val verified = event.verifiedPlan
+        if (verified != null && (verified.planId != ready.plan.planId || verified.generation != ready.generation ||
+                verified.outTrackId != ready.plan.outTrackId || verified.inTrackId != ready.plan.inTrackId ||
+                verified.acousticVerification?.source != com.music.bitchord.djmix.core.contracts.AcousticProbeSource.NATIVE_PCM ||
+                verified.acousticVerification?.passed != true || verified.acousticVerification.unavailableEvidence.isNotEmpty()))
+            return state to emptyList()
         val commitAtMs = ready.plan.frozenExitMs - config.commitLeadMs(ready.plan.barDurationMs)
         if (ready.lastPositionMs >= commitAtMs) {
             val closed = ready.copy(heroUpgradeOpen = false)
@@ -687,6 +713,7 @@ object MixMachine {
             )
         }
         val upgraded = ready.copy(
+            plan = verified ?: ready.plan,
             rendererTier = RendererTier.HERO_TIER1,
             heroUpgradeOpen = false,
             usingNoStemVariant = false,

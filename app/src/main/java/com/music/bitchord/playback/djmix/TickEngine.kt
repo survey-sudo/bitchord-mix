@@ -80,6 +80,8 @@ internal class TickEngine(private val host: TickEngineHost) {
     private var lastAnalysisRecoveryPositionMs: Long = Long.MIN_VALUE
     private var lastAnalysisRecoveryScrubSettledAtMs = 0L
     private var lastLoopTickPosMs = -1L
+    private var earlyStemNextId: String? = null
+    private var earlyStemConfirmed = false
 
     private var lastTickStateAtMs = 0L
 
@@ -535,6 +537,18 @@ internal class TickEngine(private val host: TickEngineHost) {
             }
             val nextDuration = nextItemDurationMs(nextIndex, nextItem)
             val posMs = player.currentPosition.coerceAtLeast(0L)
+            if (earlyStemNextId != nextItem.mediaId) {
+                earlyStemNextId = nextItem.mediaId
+                earlyStemConfirmed = false
+            } else {
+                earlyStemConfirmed = true
+            }
+            if (earlyStemConfirmed && pairPreparer != null && duration > 0L &&
+                posMs.toDouble() / duration >= PairPreparer.EARLY_STEM_PROGRESS &&
+                !com.music.bitchord.playback.smart.AudioCriticalWindow.isActive()
+            ) {
+                pairPreparer.onEarlyStemProgress(posMs / 1000.0, duration / 1000.0)
+            }
             if (scrubSettledAtMs != lastAnalysisRecoveryScrubSettledAtMs ||
                 (lastAnalysisRecoveryPositionMs != Long.MIN_VALUE && posMs < lastAnalysisRecoveryPositionMs - 1_000L)
             ) {

@@ -115,6 +115,7 @@ int runRenderMode(const std::string& scriptPath, const std::string& outWavPath, 
   bitchord::loopmix::Vc108RackSettings club;
   if (!validateCanonicalGeometry(root,sr,out,in,err) || !parseVc105Rack(root,rackConfig,err) ||
       !parseVc108Rack(root,club,err) || !canonicalBoolean(root,"acousticProbeOnly",err) ||
+      !canonicalBoolean(root,"standaloneAudition",err) ||
       !validateCanonicalContent(root,sr,out,in,err,rackConfig,club)) {
     std::fprintf(stderr,"error: invalid canonical script: %s\n",err.c_str()); return 2;
   }
@@ -165,6 +166,15 @@ int runRenderMode(const std::string& scriptPath, const std::string& outWavPath, 
     const int kind=parseEnvelopeKind(lane.get("kind"));
     slot->exponential=lane.boolField("exponential",kind==2||kind==3);
   }
+  if (const auto* rackNode = root.get("vc108Rack")) if (const auto* decks = rackNode->get("decks")) {
+    for (int deck = 0; deck < 2; ++deck) if (const auto* lanes = decks->arr[deck].get("lanes")) {
+      for (const auto& lane : lanes->arr) {
+        auto* slot = envelopeSlot(r.deck(deck), parseEnvelopeKind(lane.get("kind")));
+        for (const auto& time : lane.get("timesSec")->arr) slot->times.push_back(time.num);
+        for (const auto& value : lane.get("values")->arr) slot->values.push_back(float(value.num));
+      }
+    }
+  }
   installCanonicalFx(r,root);
   r.prepare();
   for (int index=0; index<2; ++index) {
@@ -181,15 +191,32 @@ int runRenderMode(const std::string& scriptPath, const std::string& outWavPath, 
   // prepare resets fade state. Retain the exact physical track fade afterwards.
   for (int index=0;index<2;++index) {
     const auto& setup=index==0?out:in;
-    if (setup.fadeOutTrackSec>=0) r.deck(index).fadeOutAt.store(
+    // Live playback cancels the native inbound deck while its player takes over
+    // the same source. The standalone host has no external player, so continue
+    // that neutral run-on deck to render the audible master after handover.
+    const bool playerContinuation = root.boolField("standaloneAudition") && index == 1 && setup.runOn;
+    if (setup.fadeOutTrackSec>=0 && !playerContinuation) r.deck(index).fadeOutAt.store(
         r.deck(index).releasedPositionOf(setup.fadeOutTrackSec,sr),std::memory_order_relaxed);
   }
   if (root.boolField("acousticProbeOnly")) {
-    const auto windows = r.renderAcousticProbe(0,totalFrames);
+    int64_t probeStart = 0, probeFrames = totalFrames;
+    if (const auto* start = root.get("acousticProbeStartFrame"); start && !canonicalInteger(start, probeStart)) {
+      std::fprintf(stderr,"error: acousticProbeStartFrame must be an integer\n"); return 2;
+    }
+    if (probeStart < 0 || probeStart >= totalFrames) {
+      std::fprintf(stderr,"error: acousticProbeStartFrame is outside canonical duration\n"); return 2;
+    }
+    probeFrames -= probeStart;
+    if (const auto* count = root.get("acousticProbeFrameCount"); count &&
+        (!canonicalInteger(count, probeFrames) || probeFrames <= 0 || probeFrames > totalFrames - probeStart)) {
+      std::fprintf(stderr,"error: acousticProbeFrameCount is outside canonical duration\n"); return 2;
+    }
+    const auto windows = r.renderAcousticProbe(probeStart, probeFrames);
     if (windows.empty()) { std::fprintf(stderr,"error: acoustic probe produced no metrics\n"); return 2; }
     std::ofstream output(outWavPath);
     output.precision(12);
-    output << "{\"sampleRateHz\":" << sr << ",\"windows\":[";
+    output << "{\"sampleRateHz\":" << sr << ",\"probeStride\":"
+        << bitchord::loopmix::AcousticProbeWindow::kStride << ",\"windows\":[";
     const auto paired = [&](const char* key,const std::array<double,2>& lane) {
       output << ",\"" << key << "\":[" << lane[0] << ',' << lane[1] << ']';
     };
@@ -201,15 +228,24 @@ int runRenderMode(const std::string& scriptPath, const std::string& outWavPath, 
       paired("vocalRms",window.vocalRms);
       paired("subBassRms",window.subBassRms);
       paired("kickOnsetPeak",window.kickOnsetPeak);
-      output << ",\"summedLufs\":" << window.summedLufs << ",\"truePeakDbtp\":" << window.truePeakDbtp << '}';
+      output << ",\"summedSubBassRms\":" << window.summedSubBassRms << ",\"kickLagMs\":";
+      if (std::isfinite(window.kickLagMs)) output << window.kickLagMs;
+      else output << "null";
+      output << ",\"harmonicRoughness\":" << window.harmonicRoughness
+          << ",\"masterShortTermLufs\":" << window.summedLufs << ",\"masterTruePeakDbtp\":" << window.truePeakDbtp
+          << ",\"contextFlag\":" << window.contextFlag << '}';
     }
     output << "\n]}\n";
     if (!output) { std::fprintf(stderr,"error: could not write acoustic probe\n"); return 1; }
     return 0;
   }
   std::vector<float> samples(size_t(totalFrames)*2,0.f),scratch(2048,0.f);
-  const bool rackActive = rackConfig.profile != bitchord::loopmix::vc105::Profile::off;
-  const auto delay = rackActive || club.truePeakLimiter ? r.limiterLatencyFrames() : 0;
+  const auto delay = r.limiterLatencyFrames();
+  // This host owns the inbound player continuation. Its recording boundary is
+  // not a deck retirement: keep it alive while flushing delayed master samples.
+  // The outgoing stop/fade remains the canonical production exit gate.
+  if (root.boolField("standaloneAudition") && in.runOn)
+    r.deck(1).stopAt = std::max(in.stopAtMixSec, double(totalFrames + delay) / sr);
   const auto evidenceStart = int64_t(std::llround(.050 * sr));
   const auto evidenceFrames = int64_t(std::llround((rackConfig.endSec - .100) * sr));
   std::array<std::vector<float>, 2> evidence;

@@ -39,25 +39,48 @@ import kotlin.test.assertTrue
 class PlaybackPlanConcretizerDropAndLoopTest {
     private val sampleRate = 48_000
 
+    @Test fun millisecondAnalysisEofDoesNotDemandNonexistentSamples() {
+        val pick = LoopMix.Pick(160.0, 168.0, 4, .5, 120.0, 0.0, LoopMix.Check.MASK)
+        val plan = LoopMix.Plan(pick, pick.copy(loopStart = 16.0, loopEnd = 24.0),
+            1.0, 4, 8, 4, 16, outLoops = false, inLoops = false)
+        val bounds = LoopMix.RegionBounds(160.0, 170.0, 16.0, 24.0)
+        val analysis = legacyTrack("out", 120.0).copy(duration = 168.0004)
+        assertNull(PlaybackGeometryQualification.preparedCoverageRefusal(plan, sampleRate,
+            region(160.0, 168.0), region(16.0, 24.0), analysis, bounds))
+        assertEquals("prepared_out_pcm_incomplete", PlaybackGeometryQualification.preparedCoverageRefusal(plan, sampleRate,
+            region(160.0, 167.99), region(16.0, 24.0), analysis, bounds))
+    }
+
     @Test
-    fun vc108ShortBridgePreservesExactClockAndDecodesTheApproachLead() {
+    fun clubBridgePreservesTheSustainedClockAndDecodesTheApproachLead() {
+        assertClubEngineClock(86.0, 126.0, CoreDjLevel.CLUB, SharedDjLevel.CLUB, DjTechnique.POLYRHYTHMIC_ECHO_LOCK)
+    }
+
+    @Test
+    fun festivalMidpointSurvivesConcretizationAndFrozenCompilation() {
+        assertClubEngineClock(140.0, 150.0, CoreDjLevel.FESTIVAL, SharedDjLevel.FESTIVAL, DjTechnique.DROP_SWAP)
+    }
+
+    private fun assertClubEngineClock(outBpm: Double, inBpm: Double, coreLevel: CoreDjLevel,
+        sharedLevel: SharedDjLevel, technique: DjTechnique) {
         fun exactGrid(id: String, bpm: Double): TrackAnalysisV3 {
             val track = dropSectionTrack(id, bpm, lateDrop = false)
             val beats = track.beatsMs.indices.map { (it * 60_000.0 / bpm).roundToLong() }
                 .takeWhile { it < track.durationMs }
             return track.copy(beatsMs = beats, downbeatsMs = beats.filterIndexed { index, _ -> index % 4 == 0 })
         }
-        val outgoing = exactGrid("out", 86.0)
-        val incoming = exactGrid("in", 126.0)
+        val outgoing = exactGrid("out", outBpm).copy(loudSectionP90Lufs = -8f)
+        val incoming = exactGrid("in", inBpm).copy(loudSectionP90Lufs = -18f)
         val choice = assertNotNull(PairPlanner.planPortfolio(PlannerRequest(
-            1, outgoing, incoming, djLevel = CoreDjLevel.CLUB, positionMs = 40_000, preferNoStemVariant = true,
+            1, outgoing, incoming, djLevel = coreLevel, positionMs = 40_000, preferNoStemVariant = true,
         )).winner)
-        assertEquals(DjTechnique.POLYRHYTHMIC_ECHO_LOCK, choice.choreography?.technique)
-        val outLegacy = legacyTrack("out", 86.0)
-        val inLegacy = legacyTrack("in", 126.0)
+        val move = assertNotNull(choice.choreography)
+        assertEquals(technique, move.technique)
+        val outLegacy = legacyTrack("out", outBpm)
+        val inLegacy = legacyTrack("in", inBpm)
         val input = PlaybackPlanConcretizer.Input(
             outAnalysis = outLegacy, inAnalysis = inLegacy, outId = "out", inId = "in",
-            sampleRate = sampleRate, djLevel = SharedDjLevel.CLUB, preferStraight = true,
+            sampleRate = sampleRate, djLevel = sharedLevel, preferStraight = true,
             outSongMap = null, inSongMap = null, sungOut = null, sungIn = null, positionSec = 40.0,
             albumOrder = false, stemsExpected = false,
         )
@@ -68,17 +91,18 @@ class PlaybackPlanConcretizerDropAndLoopTest {
         val concrete = assertNotNull(PlaybackPlanConcretizer.buildConcreteFromPlanV1(choice, input, 240.0, 240.0, config, history))
         val plan = assertNotNull(concrete.plan, concrete.fallbackReason)
         val clock = LoopMix.Clock(plan)
-        assertEquals(12.300, clock.releaseAt, 1e-9)
+        assertEquals(choice.overlapDurationMs / 1000.0, clock.releaseAt, 1e-9)
+        assertTrue(clock.releaseAt > move.approachSeconds + choice.barDurationMs * 7 / 1000.0)
         assertTrue(plan.nativeIncoming)
         val runtime = assertNotNull(concrete.transitionPlanV1)
-        assertEquals(12.0, runtime.recipeParams["incomingHoldSec"])
+        assertEquals(choice.recipeParams["incomingHoldSec"], runtime.recipeParams["incomingHoldSec"])
         val rateMode = concrete.straightRateMode
         val stop = PlaybackChoreoPreparation.outgoingStopAt(plan, clock)
         val bounds = PlaybackGeometryQualification.decodeRequirements(plan, sampleRate, outLegacy, inLegacy,
-            rateMode, SharedDjLevel.CLUB)
-        assertTrue(bounds.outTo > plan.out.loopStart + 12 * (1 + 84.0 / 86.0) / 2)
+            rateMode, sharedLevel)
+        assertTrue(bounds.outTo > plan.out.loopStart + move.approachSeconds * (1 + move.outgoingRate) / 2)
         val knots = PlaybackDeckGeometry.buildDeckKnots(plan, clock, sampleRate, outLegacy, inLegacy,
-            stop > clock.releaseAt, stop, 1.0, rateMode, SharedDjLevel.CLUB)
+            stop > clock.releaseAt, stop, 1.0, rateMode, sharedLevel)
         assertTrue(bounds.outTo >= knots.outPositionsSec.max() + .5)
         val outRegion = region(bounds.outFrom, bounds.outTo)
         val inRegion = region(bounds.inFrom, bounds.inTo)
@@ -91,9 +115,20 @@ class PlaybackPlanConcretizerDropAndLoopTest {
         val recipe = assertNotNull(concrete.frozenRecipe)
         val result = RecipeInterpreter.compileFrozen(recipe, runtime, geometry, outRef, inRef, useNoStemVariant = true)
         val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(result, "$result").value
-        val ramp = assertNotNull(script.vc108Rack?.outgoing?.tempoRamp)
+        val rack = assertNotNull(script.vc108Rack)
+        assertEquals(9f, rack.deckBAutoTrimDb)
+        assertEquals(32 * 60.0 / inBpm, rack.postHandoverTrimGlideSec, 1e-9)
+        assertTrue(geometry.handoverMixSec - clock.releaseAt + 1e-9 >= rack.postHandoverTrimGlideSec)
+        val ramp = assertNotNull(rack.outgoing.tempoRamp)
         assertEquals(0L, ramp.startFrame)
-        assertEquals(12L * sampleRate, ramp.endFrame)
+        assertEquals((move.approachSeconds * sampleRate).roundToLong(), ramp.endFrame)
+        move.tempoGlide?.let { glide ->
+            val settle = assertNotNull(rack.incoming.tempoRamp)
+            assertEquals((clock.releaseAt * sampleRate).roundToLong(), settle.startFrame)
+            assertTrue(kotlin.math.abs((glide.settleSeconds * sampleRate).roundToLong() -
+                (settle.endFrame - settle.startFrame)) <= 1)
+            assertEquals(1.0, settle.endRate)
+        }
     }
 
     private fun dropSectionTrack(id: String, bpm: Double, lateDrop: Boolean = id == "out"): TrackAnalysisV3 {
@@ -126,7 +161,7 @@ class PlaybackPlanConcretizerDropAndLoopTest {
                 phrases = (0L until durationMs step barMs * 8L).mapIndexed { i, t -> PhraseBoundaryV3(t, i * 8) },
                 drops = emptyList(),
             ),
-            silentIntroEndMs = 0L, audibleEndMs = if (id == "out") 196_000L else durationMs,
+            silentIntroEndMs = 0L, audibleEndMs = durationMs,
         )
     }
 
@@ -267,7 +302,7 @@ class PlaybackPlanConcretizerDropAndLoopTest {
                 val allowedGeometries = if (recipeId == "F1") {
                     setOf(TransitionGeometry.STRAIGHT, TransitionGeometry.LOOP)
                 } else if (recipeId == "F8") {
-                    setOf(TransitionGeometry.BRIDGE, TransitionGeometry.LOOP)
+                    setOf(TransitionGeometry.STRAIGHT)
                 } else setOf(expectedGeometry)
                 assertTrue(v1.geometry in allowedGeometries, "$recipeId ${outBpm}->$inBpm geometry ${v1.geometry}")
 
@@ -377,14 +412,8 @@ class PlaybackPlanConcretizerDropAndLoopTest {
                 PairPlanner.plan(request, listOf(entry)), "$recipeId plan",
             ).value
             assertTrue(v1.recipeId == recipeId, "$recipeId got ${v1.recipeId}")
-            if (recipeId == "F12") {
-                assertEquals(TransitionGeometry.STRAIGHT, v1.geometry, "F12 must stay STRAIGHT")
-            } else {
-                assertTrue(
-                    v1.geometry == TransitionGeometry.BRIDGE || v1.geometry == TransitionGeometry.LOOP,
-                    "F3 is loop-capable in vc104 and must not be frozen to STRAIGHT, got ${v1.geometry}",
-                )
-            }
+            assertEquals(TransitionGeometry.STRAIGHT, v1.geometry)
+            assertNotNull(v1.choreography?.tempoGlide)
             assertTrue(
                 kotlin.math.abs(
                     (inBpm / com.music.bitchord.playback.smart.alignTempoOctave(outBpm, inBpm)) / outBpm - 1.0,

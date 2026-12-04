@@ -4,6 +4,7 @@ import android.util.Log
 import com.music.bitchord.djmix.core.contracts.AcousticProbeSource
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.contracts.Vc108RackConfig
+import com.music.bitchord.djmix.core.contracts.Vc109LaneKind
 import com.music.bitchord.djmix.core.planner.AcousticProbe
 import com.music.bitchord.djmix.core.planner.AcousticProbeProvider
 import com.music.bitchord.djmix.core.planner.AcousticProbeWindow
@@ -528,18 +529,39 @@ class LoopMixRenderer internal constructor(
     fun setVc108Rack(rack: Vc108RackConfig): Boolean = withHandle(false) { handle ->
         synchronized(captureSetupLock) {
             if (captureConfigurationFrozen) return@synchronized false
+            val decks = listOf(rack.outgoing, rack.incoming)
+            if (decks.any { deck ->
+                    deck.lanes.map { it.kind }.distinct().size != deck.lanes.size || deck.lanes.any { lane ->
+                        val maximum = if (lane.kind == Vc109LaneKind.HARMONIC_RISER_LEVEL) 1f else 4f
+                        lane.timesSec.isEmpty() || lane.timesSec.size != lane.values.size ||
+                            lane.timesSec.any { !it.isFinite() } ||
+                            lane.timesSec.zipWithNext().any { (left, right) -> left > right } ||
+                            lane.values.any { it !in 0f..maximum }
+                    }
+                }) return@synchronized false
             if (readout != null) return@synchronized readout.setVc108Rack(rack)
             if (!nativeSetVc108Rack(handle, rack.beatSec, rack.vocalUnmaskAmount, rack.truePeakLimiter,
-                    rack.vocalReleaseEndFrame ?: -1L)) return@synchronized false
-            listOf(rack.outgoing, rack.incoming).withIndex().all { (index, config) ->
+                    rack.vocalReleaseEndFrame ?: -1L, rack.unified, rack.deckBAutoTrimDb,
+                    rack.postHandoverTrimGlideSec, rack.handoverFrame ?: -1L)) return@synchronized false
+            val accepted = decks.withIndex().all { (index, config) ->
                 val ramp = config.tempoRamp
                 nativeSetVc108Deck(handle, index, config.bandGains?.toFloatArray(), config.filterMode.nativeId,
                     config.filterStartHz, config.filterEndHz, config.filterStartFrame, config.filterEndFrame,
                     config.filterResonance, config.echoSend, config.echoReturn, config.echoBeats, config.echoFeedback,
                     config.hallSend, config.hallReturn, config.hallFreezeFrame ?: -1L,
                     ramp?.startFrame ?: 0L, ramp?.endFrame ?: 0L, ramp?.startRate ?: 1.0,
-                    ramp?.endRate ?: 1.0, ramp?.sCurve ?: true, config.pitchSemitones)
+                    ramp?.endRate ?: 1.0, ramp?.sCurve ?: true, config.pitchSemitones, config.vocalMatchDb,
+                    config.riserLevel, config.riserPitchClass, config.riserStartFrame, config.riserEndFrame,
+                    config.splitTimelineLoopCarry)
             }
+            if (accepted) decks.forEachIndexed { index, config ->
+                Vc109LaneKind.entries.forEach { kind ->
+                    val lane = config.lanes.firstOrNull { it.kind == kind }
+                    nativeSetEnvelope(handle, index, kind.nativeId, lane?.timesSec?.toDoubleArray() ?: doubleArrayOf(),
+                        lane?.values?.toFloatArray() ?: floatArrayOf(), false)
+                }
+            }
+            accepted
         }
     }
 
@@ -745,6 +767,11 @@ class LoopMixRenderer internal constructor(
         const val KIND_BRAKE = 18
         /** DJM single filter knob -1 (LPF, muffle) .. 0 (flat) .. +1 (HPF); combines with the HP/LP envelopes. */
         const val KIND_FILTER_KNOB = 19
+        const val KIND_LR4_LOW_GAIN = 20
+        const val KIND_LR4_LOW_MID_GAIN = 21
+        const val KIND_LR4_HIGH_MID_GAIN = 22
+        const val KIND_LR4_AIR_GAIN = 23
+        const val KIND_HARMONIC_RISER_LEVEL = 24
 
         // Capability bits (native v2::Capability).
         const val CAP_STEMS = 1 shl 0
@@ -899,13 +926,14 @@ class LoopMixRenderer internal constructor(
             openCandidate: (PlannerRequest, TransitionPlanV1) -> LoopMixRenderer?,
         ): AcousticProbeProvider = AcousticProbeProvider { request, plan ->
             openCandidate(request, plan)?.use { renderer ->
-                val frames = (plan.overlapDurationMs + 2_000) * renderer.sampleRate / 1_000
-                renderer.renderAcousticProbe(-renderer.sampleRate.toLong(), frames)
+                val frames = plan.overlapDurationMs * renderer.sampleRate / 1_000
+                renderer.renderAcousticProbe(0, frames)
             }
         }
 
         @JvmStatic private external fun nativeSetVc108Rack(
             handle: Long, beatSec: Double, vocalUnmaskAmount: Float, truePeakLimiter: Boolean, vocalReleaseEndFrame: Long,
+            unified: Boolean, deckBAutoTrimDb: Float, postHandoverTrimGlideSec: Double, handoverFrame: Long,
         ): Boolean
         @JvmStatic private external fun nativeSetVc108Deck(
             handle: Long, index: Int, bandGains: FloatArray?, filterMode: Int,
@@ -913,6 +941,8 @@ class LoopMixRenderer internal constructor(
             echoSend: Float, echoReturn: Float, echoBeats: Float, echoFeedback: Float,
             hallSend: Float, hallReturn: Float, hallFreezeFrame: Long,
             rampStartFrame: Long, rampEndFrame: Long, startRate: Double, endRate: Double, sCurve: Boolean, pitchSemitones: Float,
+            vocalMatchDb: Float, riserLevel: Float, riserPitchClass: Int, riserStartFrame: Long, riserEndFrame: Long,
+            splitTimelineLoopCarry: Boolean,
         ): Boolean
         @JvmStatic private external fun nativeRenderAcousticProbe(handle: Long, startFrame: Long, frameCount: Long): DoubleArray?
 

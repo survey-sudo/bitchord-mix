@@ -290,6 +290,12 @@ int parseEnvelopeKind(const JsonVal* v) {
   if (u == "PUMP_DEPTH") return 17;
   if (u == "BRAKE") return 18;
   if (u == "FILTER_KNOB") return 19;
+  if (u == "LR4_LOW_GAIN") return 20;
+  if (u == "LR4_LOW_MID_GAIN") return 21;
+  if (u == "LR4_HIGH_MID_GAIN") return 22;
+  if (u == "LR4_AIR_GAIN") return 23;
+  if (u == "ENERGY_GAIN") return 25;
+  if (u == "HARMONIC_RISER_LEVEL") return 24;
   return -1;
 }
 
@@ -809,6 +815,7 @@ bool parseVc108Rack(const JsonVal& root, bitchord::loopmix::Vc108RackSettings& c
   const auto* node = root.get("vc108Rack");
   if (!node) return true;
   if (node->kind != JsonVal::J_OBJ) { err = "vc108Rack must be an object"; return false; }
+  config.unified = true;
   auto number = [&](const JsonVal& obj, const char* key, auto& output) {
     const auto* value = obj.get(key);
     if (!value) return true;
@@ -832,6 +839,9 @@ bool parseVc108Rack(const JsonVal& root, bitchord::loopmix::Vc108RackSettings& c
   };
   if (!number(*node,"beatSec",config.beatSec) || !number(*node,"vocalUnmaskAmount",config.vocalUnmaskAmount) ||
       !boolean(*node,"truePeakLimiter",config.truePeakLimiter) ||
+      !boolean(*node,"unified",config.unified) || !number(*node,"deckBAutoTrimDb",config.deckBAutoTrimDb) ||
+      !number(*node,"postHandoverTrimGlideSec",config.postHandoverTrimGlideSec) ||
+      !frame(*node,"handoverFrame",config.handoverFrame) ||
       !frame(*node,"vocalReleaseEndFrame",config.vocalReleaseEndFrame)) return false;
   if (const auto* decks = node->get("decks")) {
     if (decks->kind != JsonVal::J_ARR || decks->arr.size() != 2) {
@@ -841,6 +851,11 @@ bool parseVc108Rack(const JsonVal& root, bitchord::loopmix::Vc108RackSettings& c
       const auto& obj = decks->arr[index];
       auto& deck = config.decks[index];
       if (obj.kind != JsonVal::J_OBJ) { err = "vc108Rack deck must be an object"; return false; }
+      int64_t pitchClass = 0;
+      if (!frame(obj,"riserPitchClass",pitchClass) || pitchClass < 0 || pitchClass > 11) {
+        err = "vc108Rack riserPitchClass outside [0, 11]"; return false;
+      }
+      deck.riserPitchClass = int(pitchClass);
       if (const auto* ramp = obj.get("tempoRamp")) {
         if (ramp->kind != JsonVal::J_OBJ) { err = "vc108Rack tempoRamp must be an object"; return false; }
         auto& geometry = deck.tempoRamp;
@@ -880,6 +895,9 @@ bool parseVc108Rack(const JsonVal& root, bitchord::loopmix::Vc108RackSettings& c
           !number(obj,"echoSend",deck.echoSend) || !number(obj,"echoReturn",deck.echoReturn) ||
           !number(obj,"echoBeats",deck.echoBeats) || !number(obj,"echoFeedback",deck.echoFeedback) ||
           !number(obj,"hallSend",deck.hallSend) || !number(obj,"hallReturn",deck.hallReturn) ||
+          !number(obj,"vocalMatchDb",deck.vocalMatchDb) || !number(obj,"riserLevel",deck.riserLevel) ||
+          !frame(obj,"riserStartFrame",deck.riserStartFrame) || !frame(obj,"riserEndFrame",deck.riserEndFrame) ||
+          !boolean(obj,"splitTimelineLoopCarry",deck.splitTimelineLoopCarry) ||
           !frame(obj,"hallFreezeFrame",deck.hallFreezeFrame)) return false;
     }
   }
@@ -1078,11 +1096,13 @@ bool validateCanonicalFx(const JsonVal& root, int sr, const CanonicalDeckSetup& 
         err = "enabled sweep requires resolved startMixSec/endMixSec"; return false;
       }
     } else if (key == "roll") {
+      const JsonVal* club = root.get("vc108Rack");
+      const bool clubRoll = deck == 0 && club && club->kind == JsonVal::J_OBJ && club->boolField("unified");
       if (!n("startMixSec", 0, 0, horizon) || !n("releaseMixSec", 0, 0, horizon) ||
           !n("beatSec", .5, 1e-9, 1e6) || !n("totalBeats", 8, 1e-9, 1e6) ||
           !n("hpfStartHz", 200, 20, 8000) || !n("hpfEndHz", 2000, p->numField("hpfStartHz",200), 16000) ||
           !n("boostDb", 2, -6, 6) || !interval(p->numField("startMixSec"), p->numField("releaseMixSec")) ||
-          setup.loopEndFrame <= setup.loopStartFrame) { if (err.empty()) err = "roll requires loop geometry"; return false; }
+          (!clubRoll && setup.loopEndFrame <= setup.loopStartFrame)) { if (err.empty()) err = "roll requires loop geometry"; return false; }
       if (const JsonVal* schedule = p->get("scheduleBeats")) {
         if (schedule->kind != JsonVal::J_ARR || schedule->arr.empty()) { err = "roll scheduleBeats must be a nonempty array"; return false; }
         for (const auto& v : schedule->arr) {
@@ -1180,8 +1200,9 @@ bool validateCanonicalContent(const JsonVal& root, int sr, const CanonicalDeckSe
       err = "canonical stem track, region, sample rate or PCM path is misaligned"; return false;
     }
   }
-  bitchord::loopmix::Envelope lanes[2][20];
-  bool seen[2][20] = {};
+  constexpr int laneCount = bitchord::loopmix::ENERGY_GAIN + 1;
+  bitchord::loopmix::Envelope lanes[2][laneCount];
+  bool seen[2][laneCount] = {};
   const JsonVal* envs = root.get("envelopes");
   if (!envs || envs->kind != JsonVal::J_ARR) { err = "canonical envelopes must be an array with both GAIN lanes"; return false; }
   const double handover = root.get("renderGeometry")->numField("handoverMixSec");
@@ -1214,11 +1235,42 @@ bool validateCanonicalContent(const JsonVal& root, int sr, const CanonicalDeckSe
       else if (kind == 13) valid = v >= .25 && v <= 6;
       else if (kind == 16) valid = v >= 0 && v <= 2;
       else if (kind == 19) valid = v >= -1 && v <= 1;
+      else if (kind >= 20 && kind <= 23) valid = v >= 0 && v <= 4;
+      else if (kind == 24) valid = v >= 0 && v <= 1;
+      else if (kind == 25) valid = v >= .125 && v <= 4;
       else if (kind == 4 || kind == 7 || kind == 8 || (kind >= 14 && kind <= 18)) valid = v >= 0 && v <= 1;
       if (!valid) { err = "canonical envelope value is outside lane bounds"; return false; }
       e.times.push_back(t); e.values.push_back(static_cast<float>(v));
     }
     if (kind >= 9 && kind <= 12 && !stems[deck][kind-9]) { err = "canonical stem lane has no aligned stem asset"; return false; }
+  }
+  if (const auto* rackNode = root.get("vc108Rack")) if (const auto* decks = rackNode->get("decks")) {
+    for (int deck = 0; deck < 2; ++deck) if (const auto* automation = decks->arr[deck].get("lanes")) {
+      if (automation->kind != JsonVal::J_ARR) { err = "vc108Rack deck lanes must be an array"; return false; }
+      for (const auto& lane : automation->arr) {
+        const int kind = parseEnvelopeKind(lane.get("kind"));
+        const auto* times = lane.get("timesSec");
+        const auto* values = lane.get("values");
+        if (kind < 20 || seen[deck][kind] || !times || !values || times->kind != JsonVal::J_ARR ||
+            values->kind != JsonVal::J_ARR || times->arr.empty() || times->arr.size() != values->arr.size()) {
+          err = "invalid or duplicate ClubEngine deck lane"; return false;
+        }
+        auto& envelope = lanes[deck][kind];
+        seen[deck][kind] = true;
+        for (size_t point = 0; point < times->arr.size(); ++point) {
+          double time = 0, value = 0;
+          if (!canonicalNumber(&times->arr[point], time) || !canonicalNumber(&values->arr[point], value) ||
+              value < 0 || value > (kind == 24 ? 1 : 4) || (point && time < envelope.times.back())) {
+            err = "ClubEngine deck lane has invalid time or gain"; return false;
+          }
+          if (kind == 25 && (deck != 0 || time < 0 || time > in.stopAtMixSec || value < .125)) {
+            err = "invalid master energy gain lane"; return false;
+          }
+          envelope.times.push_back(time);
+          envelope.values.push_back(float(value));
+        }
+      }
+    }
   }
   if (!seen[0][0] || !seen[1][0]) { err = "canonical script requires both OUT/IN GAIN lanes"; return false; }
   if (club.vocalReleaseEndFrame >= 0 && !stems[0][0]) {
@@ -1247,7 +1299,7 @@ bool validateCanonicalContent(const JsonVal& root, int sr, const CanonicalDeckSe
   // ChoreoGuard.isNeutral tolerances; do not invent tighter host-only gates.
   auto neutral = [](int kind,float v) {
     if (!std::isfinite(v)) return false;
-    if (kind == 0 || (kind >= 9 && kind <= 12)) return std::abs(v-1.f) <= .02f;
+    if (kind == 0 || kind == 25 || (kind >= 9 && kind <= 12) || (kind >= 20 && kind <= 23)) return std::abs(v-1.f) <= .02f;
     if (kind == 1 || kind == 5 || kind == 6) return std::abs(v) <= .25f;
     if (kind == 2) return v <= 25.f;
     if (kind == 3) return v >= 19000.f;
@@ -1261,7 +1313,7 @@ bool validateCanonicalContent(const JsonVal& root, int sr, const CanonicalDeckSe
     return p && p->kind == JsonVal::J_OBJ && p->boolField("enabled") &&
         canonicalDeckIndex(p->get("deck"),std::strcmp(key,"impact") == 0 ? 1 : 0) == deck;
   };
-  for (int deck = 0; deck < 2; ++deck) for (int k = 0; k < 20; ++k) if (seen[deck][k]) {
+  for (int deck = 0; deck < 2; ++deck) for (int k = 0; k < laneCount; ++k) if (seen[deck][k]) {
     const auto& e = lanes[deck][k];
     if (deck == 0 && !neutral(k,e.at(0))) { err = "OUT lane is not neutral at splice"; return false; }
     if (deck == 1 && (!neutral(k,e.at(handover)) ||

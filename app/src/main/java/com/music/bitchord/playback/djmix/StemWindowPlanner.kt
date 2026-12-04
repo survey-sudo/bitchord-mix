@@ -107,6 +107,9 @@ internal interface StemWindowHost {
         nextAttempt: Int,
         delayMs: Long,
     ): Boolean = false
+
+    /** Stem VMR, breath pockets, and drums+bass beat refine. Default keeps the analysis. */
+    fun applyStemPerception(analysis: TrackAnalysis, stems: StemSet?, region: LoopRegion?): TrackAnalysis = analysis
 }
 
 /**
@@ -172,6 +175,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             fallbackSeconds = request.fallbackSeconds,
             lyricsOut = request.lyricsOut,
             lyricsIn = request.lyricsIn,
+            upcomingTracks = request.upcomingTracks,
             caps = caps,
             recentRecipeIds = host.recentRecipeIdsSnapshot(),
             transitionsSinceLastAbrupt = host.currentTransitionsSinceLastAbrupt(),
@@ -448,7 +452,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             dryMove = isDryStemMove(recipeLabel),
         )
 
-        // Separate the exact overlap (±1.5 s), not a blind 40 s window.
+        // Separate the exact overlap (±2 s), clamped to 16–24 s, not a blind 40 s window.
         val (outStemBounds, inStemBounds) = computeStemOverlapWindows(
             effectivePlan = effectivePlan,
             outRegion = outRegion,
@@ -524,8 +528,8 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                 effectivePlan = effectivePlan,
                 planV1 = planV1,
                 v2Prep = v2Prep,
-                outA = outA,
-                inA = inA,
+                outA = host.applyStemPerception(outA, slicedOutStems, outRegion),
+                inA = host.applyStemPerception(inA, slicedInStems, inRegion),
                 sungOut = sungOut,
                 sungIn = sungIn,
                 outRegion = outRegion,
@@ -593,8 +597,8 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                     effectivePlan = effectivePlan,
                     planV1 = planV1,
                     v2Prep = v2Prep,
-                    outA = outA,
-                    inA = inA,
+                    outA = host.applyStemPerception(outA, outStems, outRegion),
+                    inA = host.applyStemPerception(inA, inStems, inRegion),
                     sungOut = sungOut,
                     sungIn = sungIn,
                     outRegion = outRegion,
@@ -1237,9 +1241,8 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
         }
 
         /**
-         * Stem inference window is the overlap plus 1.5 s on each side, clipped to the decoded
-         * region. [extraEndSec] is the Song A Graceful Release extension (up to 4 s) and is never
-         * applied to Song B.
+         * Stem inference window is `[mixStart - 2s, mixEnd + 2s]`, held to 16–24 s.
+         * [extraEndSec] is Song A's vocal-phrase tail and may extend slightly past 24 s.
          */
         internal fun exactStemWindow(
             regionStart: Double,
@@ -1249,12 +1252,28 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             extraEndSec: Double = 0.0,
         ): Pair<Double, Double> {
             val pad = STEM_OVERLAP_PAD_SEC
-            val from = (overlapStart - pad).coerceIn(regionStart, regionEnd)
-            val to = (overlapEnd + pad + extraEndSec.coerceIn(0.0, GRACEFUL_RELEASE_EXTRA_SEC)).coerceIn(from, regionEnd)
+            val slack = extraEndSec.coerceIn(0.0, GRACEFUL_RELEASE_EXTRA_SEC)
+            var from = (overlapStart - pad).coerceIn(regionStart, regionEnd)
+            var to = (overlapEnd + pad + slack).coerceIn(from, regionEnd)
+            val maxSpan = STEM_WINDOW_MAX_SEC + slack
+            val span = to - from
+            if (span > maxSpan) {
+                val center = ((overlapStart + overlapEnd) / 2.0).coerceIn(regionStart, regionEnd)
+                from = (center - STEM_WINDOW_MAX_SEC / 2.0).coerceAtLeast(regionStart)
+                to = (from + maxSpan).coerceAtMost(regionEnd)
+                from = (to - maxSpan).coerceAtLeast(regionStart)
+            } else if (span + 1e-6 < STEM_WINDOW_MIN_SEC && regionEnd - regionStart >= STEM_WINDOW_MIN_SEC) {
+                val deficit = STEM_WINDOW_MIN_SEC - span
+                from = (from - deficit / 2.0).coerceAtLeast(regionStart)
+                to = (from + STEM_WINDOW_MIN_SEC).coerceAtMost(regionEnd)
+                from = (to - STEM_WINDOW_MIN_SEC).coerceAtLeast(regionStart)
+            }
             return if (to > from + 0.05) from to to else regionStart to regionEnd
         }
 
-        internal const val STEM_OVERLAP_PAD_SEC = 1.5
+        internal const val STEM_OVERLAP_PAD_SEC = 2.0
+        internal const val STEM_WINDOW_MIN_SEC = 16.0
+        internal const val STEM_WINDOW_MAX_SEC = 24.0
         internal const val GRACEFUL_RELEASE_EXTRA_SEC = 4.0
 
         /** Extra Song A audio when Graceful Release is holding a vocal phrase past the overlap. */

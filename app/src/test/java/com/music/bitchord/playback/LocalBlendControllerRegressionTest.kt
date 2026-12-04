@@ -7,6 +7,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.Timeline
 import androidx.media3.exoplayer.ExoPlayer
 import com.music.bitchord.data.settings.AppSettings
+import com.music.bitchord.playback.djmix.EmergencyCleanHandover
 import com.music.bitchord.playback.smart.BeatSide
 import com.music.bitchord.playback.smart.CrossfadeMode
 import com.music.bitchord.playback.smart.CurveWindow
@@ -66,7 +67,7 @@ class LocalBlendControllerRegressionTest {
     )
 
     @Test
-    fun fullPlannerDjMixAndControllerPathFiresQualifiedClassicAtItsActualRate() = withRig { r ->
+    fun qualifiedPlannerBlendStillObeysControllerPairSafety() = withRig { r ->
         val candidate = plan(r.a, r.b) // Includes the real DjMix annotation and depth filter.
         assertTrue(LocalBlendAdmission.MARKER in candidate.policyReasons)
         assertEquals(TransitionStyle.DJ_BLEND, candidate.transitionStyle)
@@ -81,15 +82,12 @@ class LocalBlendControllerRegressionTest {
 
         r.out.position = (candidate.transitionStart * 1000).roundToLong() - 1_500L
         r.call("considerSmartTransition", 185_021L, false)
-        // vc104 routine early exit: this dual-vocal pair with a 9.5% folded tempo gap is
-        // declined by the controller (classic:declined) before any qualified-classic arm.
-        // The planner above still produces the executable DJ_BLEND on demand, so the
-        // musical plan and its actual-rate admission remain covered.
+        // The controller's pair safety gate substitutes a bounded clean handover
+        // for the coarse-declined pair, without arming a long classic overlap.
         val considered = r.get("lastSmartPlan") as TransitionPlan
-        assertTrue(considered.toString(), considered.blocked)
-        assertTrue(considered.toString(), considered.reason.startsWith("classic:"))
-        assertEquals("IDLE", r.get("phase").toString())
-        assertNull(r.get("planInFlight"))
+        assertCleanHandover(considered)
+        assertEquals("ARMING", r.get("phase").toString())
+        assertCleanHandover(r.get("planInFlight") as TransitionPlan)
         assertFalse(r.get("localBlendInFlight") as Boolean)
         assertFalse(r.events().any { it.contains("\"ev\":\"mix.fire\"") })
     }
@@ -117,12 +115,10 @@ class LocalBlendControllerRegressionTest {
         assertFalse(planned.toString(), LocalBlendAdmission.MARKER in planned.policyReasons)
         assertTrue(planned.toString(), "local-blend-refused:listener-speed-cap" in planned.policyReasons)
         assertTrue(planned.toString(), planned.policyReasons.any { it.startsWith("decline-to-mix") })
-        // vc104 routine early exit runs before the admission pass in the controller, so
-        // its own evaluation refuses the pair outright instead of marker-arming it.
+        // Pair safety still prevents a long overlap at the live listener speed.
         r.call("considerSmartTransition", 185_021L, false)
         val considered = r.get("lastSmartPlan") as TransitionPlan
-        assertTrue(considered.toString(), considered.blocked)
-        assertTrue(considered.toString(), considered.reason.startsWith("classic:"))
+        assertCleanHandover(considered)
         assertEquals("IDLE", r.get("phase").toString())
     }
 
@@ -203,7 +199,7 @@ class LocalBlendControllerRegressionTest {
     }
 
     @Test
-    fun missingEvidenceLeavesQueueAndSongsUntouchedWithoutArmingACrossfade() = withRig(
+    fun missingEvidenceArmsOnlyABoundedCleanHandoverWithoutChangingOutgoingPlayback() = withRig(
         TrackAnalysis(trackId = "unknown-out", duration = 185.021),
         TrackAnalysis(trackId = "unknown-in", duration = 188.021),
     ) { r ->
@@ -211,23 +207,23 @@ class LocalBlendControllerRegressionTest {
         r.out.player.volume = 1f
         r.call("considerSmartTransition", 185_021L, false)
         val considered = r.get("lastSmartPlan") as TransitionPlan
-        assertEquals(TransitionStyle.NATURAL, considered.transitionStyle)
-        assertEquals("IDLE", r.get("phase").toString())
-        assertNull(r.get("plannedTransition"))
+        assertCleanHandover(considered)
+        assertEquals("ARMING", r.get("phase").toString())
+        assertNotNull(r.get("plannedTransition"))
         assertNull(r.get("heldAtEnd"))
-        assertFalse(r.get("holdWanted") as Boolean)
-        assertEquals(0, r.into.player.mediaItemCount)
+        assertTrue("hold the outgoing queue at EOF until the clean handover", r.get("holdWanted") as Boolean)
+        assertEquals(r.b.trackId, r.into.player.currentMediaItem?.mediaId)
         assertEquals(2, r.out.player.mediaItemCount)
         assertEquals(180_000L, r.out.player.currentPosition)
         assertEquals(1f, r.out.player.volume)
         assertTrue(r.out.player.playWhenReady)
         assertEquals(PlaybackParameters.DEFAULT, r.out.parameters)
         assertFalse(r.events().any { it.contains("\"ev\":\"mix.fire\"") })
-        assertTrue(r.events().any { it.contains("\"technique\":\"natural\"") })
+        assertTrue(r.events().any { it.contains("\"technique\":\"clean-handover\"") })
     }
 
     @Test
-    fun explicitNativeFailureStillPermitsLastResortRecoveryCrossfade() = withRig(
+    fun explicitNativeFailureStillCannotAuthorizeAnUnanalyzedLongOverlap() = withRig(
         TrackAnalysis(trackId = "recovery-out", duration = 185.021),
         TrackAnalysis(trackId = "recovery-in", duration = 188.021),
     ) { r ->
@@ -243,15 +239,14 @@ class LocalBlendControllerRegressionTest {
         r.out.position = 178_000L
         r.call("considerSmartTransition", 185_021L, false)
         val considered = r.get("lastSmartPlan") as TransitionPlan
-        assertEquals(TransitionStyle.DJ_FILTER, considered.transitionStyle) // bounded near-deadline recovery
-        assertTrue(considered.fadeSeconds > 0.0)
+        assertCleanHandover(considered)
         assertEquals(DjEffect.NONE, considered.djEffect)
         assertEquals(0.0, considered.echoSeconds, 0.0)
         assertEquals("ARMING", r.get("phase").toString())
     }
 
     @Test
-    fun aColdRejectedNativeCandidateDoesNotAuthorizeAFallbackCrossfade() = withRig(
+    fun aColdRejectedNativeCandidateArmsOnlyACleanHandover() = withRig(
         TrackAnalysis(trackId = "cold-out", duration = 185.021),
         TrackAnalysis(trackId = "cold-in", duration = 188.021),
     ) { r ->
@@ -259,9 +254,20 @@ class LocalBlendControllerRegressionTest {
         r.set("loopSuppressedUntil", 100_000L)
         r.out.position = 178_000L
         r.call("considerSmartTransition", 185_021L, false)
-        assertEquals(TransitionStyle.NATURAL, (r.get("lastSmartPlan") as TransitionPlan).transitionStyle)
-        assertEquals("IDLE", r.get("phase").toString())
-        assertEquals(0, r.into.player.mediaItemCount)
+        assertCleanHandover(r.get("lastSmartPlan") as TransitionPlan)
+        assertEquals("ARMING", r.get("phase").toString())
+        assertEquals(r.b.trackId, r.into.player.currentMediaItem?.mediaId)
+    }
+
+    private fun assertCleanHandover(plan: TransitionPlan) {
+        assertFalse(plan.blocked)
+        assertEquals(TransitionStyle.NATURAL, plan.transitionStyle)
+        assertTrue(EmergencyCleanHandover.MODE_FLAG in plan.policyReasons)
+        assertTrue(plan.fadeMs in 1L..EmergencyCleanHandover.MAX_OVERLAP_MS)
+        assertEquals(1.0, plan.incomingPlaybackRate, 0.0)
+        assertEquals(1.0, plan.outgoingPlaybackRate, 0.0)
+        assertEquals(DjEffect.NONE, plan.djEffect)
+        assertEquals(0.0, plan.echoSeconds, 0.0)
     }
 
     private class Rig(val dir: File, val a: TrackAnalysis, val b: TrackAnalysis) : AutoCloseable {
@@ -365,6 +371,9 @@ class LocalBlendControllerRegressionTest {
             AppSettings.smartFadeEnabled.value = true
             AppSettings.playbackSpeed.value = 1f
             AppSettings.crossfadeSeconds.value = 4
+            // Process-global evidence cache: reset so a previous test's pair cannot
+            // bleed into this rig's plan/evidence checks.
+            com.music.bitchord.playback.smart.TransitionEvidenceCache.clear()
             Rig(dir, a, b).use(test)
         } finally {
             telemetryDir.set(AutomixTelemetry, savedDir)

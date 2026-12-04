@@ -3,6 +3,10 @@ package com.music.bitchord.djmix.analysis.cli
 import com.music.bitchord.djmix.core.contracts.Vc108DeckConfig
 import com.music.bitchord.djmix.core.contracts.Vc108RackConfig
 import com.music.bitchord.djmix.core.contracts.Vc108TempoRamp
+import com.music.bitchord.djmix.core.contracts.AcousticGate
+import com.music.bitchord.djmix.core.contracts.AcousticProbeSource
+import com.music.bitchord.djmix.core.contracts.AcousticVerdict
+import com.music.bitchord.djmix.core.contracts.AcousticVerificationReport
 import kotlinx.serialization.json.*
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -11,6 +15,22 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class Vc108AuditionCliTest {
+    @Test fun nativeScoreExposesAllSixMeasuredGatesAndRepairPasses() {
+        val report = AcousticVerificationReport(AcousticGate.entries.associateWith { true }, emptyMap(),
+            AcousticProbeSource.NATIVE_PCM, repairsApplied = listOf("G5: exact -17 ms sample offset"),
+            repairPasses = 3, verdict = AcousticVerdict.REPAIRED)
+        val score = Vc108AuditionCli.acousticScore(report, report)
+        assertEquals("REPAIRED", score.getValue("verdict").jsonPrimitive.content)
+        assertEquals(3, score.getValue("repairPasses").jsonPrimitive.int)
+        assertTrue(score.getValue("unavailableEvidence").jsonArray.isEmpty())
+        assertEquals(6, score.getValue("gates").jsonObject.size)
+        assertTrue(score.getValue("gates").jsonObject.values.all { it.jsonPrimitive.boolean })
+        val failed = report.copy(gates = report.gates + (AcousticGate.G6_HARMONY to false), verdict = AcousticVerdict.FAILED)
+        val rejected = Vc108AuditionCli.acousticScore(failed, failed)
+        assertEquals("FAILED", rejected.getValue("verdict").jsonPrimitive.content)
+        assertEquals(false, rejected.getValue("gates").jsonObject.getValue("G6_HARMONY").jsonPrimitive.boolean)
+    }
+
     @Test fun decodesNativeTapOrderWithoutInventingUnavailableMeasurements() {
         val probe = Vc108AuditionCli.decodeProbe(NATIVE)
         val window = probe.windows.single()
@@ -23,9 +43,9 @@ class Vc108AuditionCliTest {
         assertEquals(.41, window.outgoingKickOnsetPeak)
         assertEquals(-14.0, window.summedLufs)
         assertEquals(-1.2, window.truePeakDbtp)
-        assertNull(window.summedSubBassRms)
+        assertEquals(.35, window.summedSubBassRms)
         assertNull(window.kickLagMs)
-        assertNull(window.harmonicRoughness)
+        assertEquals(.07, window.harmonicRoughness)
     }
 
     @Test fun rejectsMalformedNativeEvidence() {
@@ -34,6 +54,9 @@ class Vc108AuditionCliTest {
         }
         assertFailsWith<IllegalArgumentException> {
             Vc108AuditionCli.decodeProbe(NATIVE.replace("4800,\"dryRms", "0,\"dryRms"))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            Vc108AuditionCli.decodeProbe(NATIVE.replace("\"probeStride\":16", "\"probeStride\":12"))
         }
     }
 
@@ -61,6 +84,6 @@ class Vc108AuditionCliTest {
     }
 
     private companion object {
-        const val NATIVE = """{"sampleRateHz":48000,"windows":[{"startFrame":-4800,"frameCount":4800,"dryRms":[0.11,0.12],"vocalRms":[0.21,0.22],"subBassRms":[0.31,0.32],"kickOnsetPeak":[0.41,0.42],"summedLufs":-14,"truePeakDbtp":-1.2}]}"""
+        const val NATIVE = """{"sampleRateHz":48000,"probeStride":16,"windows":[{"startFrame":-4800,"frameCount":4800,"dryRms":[0.11,0.12],"vocalRms":[0.21,0.22],"subBassRms":[0.31,0.32],"kickOnsetPeak":[0.41,0.42],"summedSubBassRms":0.35,"kickLagMs":null,"harmonicRoughness":0.07,"masterShortTermLufs":-14,"masterTruePeakDbtp":-1.2,"contextFlag":0}]}"""
     }
 }

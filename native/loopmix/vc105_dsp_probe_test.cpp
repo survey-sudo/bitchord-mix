@@ -117,9 +117,7 @@ int main() {
   renderer.prepare();
   for (int index = 0; index < 2; ++index) {
     const auto& deck = renderer.deck(index);
-    assert(deck.tonalStretch && deck.stretch.inputLatency() == deck.tonalStretch->inputLatency());
-    assert(deck.stretch.outputLatency() == deck.tonalStretch->outputLatency());
-    assert(deck.stretch.outputSeekLength(1.17f) == deck.tonalStretch->outputSeekLength(1.17f));
+    assert(deck.v2.stemsOn && &deck.activeStretch() == &deck.stretch);
   }
   std::vector<float> output(2 * 40000);
   auto frame = renderer.firstFrame();
@@ -131,7 +129,7 @@ int main() {
   }
   allocationGuard = false;
   assert(allocations == 0);
-  std::cout << "Dual-stretcher latency: " << renderer.deck(0).stretch.inputLatency() << " in / "
+  std::cout << "Stereo deck stretcher latency: " << renderer.deck(0).stretch.inputLatency() << " in / "
             << renderer.deck(0).stretch.outputLatency() << " out; render heap allocations=" << allocations << '\n';
 
   signalsmith::stretch::SignalsmithStretch<float> drums, tonal;

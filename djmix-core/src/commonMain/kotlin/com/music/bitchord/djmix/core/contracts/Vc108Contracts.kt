@@ -36,6 +36,27 @@ enum class DjTechnique(val family: DjArchetypeFamily, val displayName: String) {
     HALF_DOUBLE_TIME_LOCK(DjArchetypeFamily.TEMPO_BRIDGE, "Half/Double-Time Lock"),
     DUB_ECHO_FREEZE(DjArchetypeFamily.TEMPO_BRIDGE, "Post-Fader Dub Echo / Freeze Bridge"),
     BREATH_CROSSFADE(DjArchetypeFamily.CLEAN_PHRASE_HANDOVER, "Clean Phrase Handover"),
+    CLEAN_PHRASE_HANDOVER(DjArchetypeFamily.CLEAN_PHRASE_HANDOVER, "Clean Phrase Handover"),
+    DROP_SWAP(DjArchetypeFamily.FESTIVAL_PEAK_DROP, "Drop Swap"),
+    STEM_MASHUP_VOCAL_OVER(DjArchetypeFamily.VOCAL_STEM_MASTERY, "Vocal-Over Stem Mashup"),
+    LOOP_ROLL_DROP_SLAM(DjArchetypeFamily.SUSTAINED_LOOP_TENSION, "Loop Roll Drop Slam"),
+    CALL_RESPONSE_BASS_DRUM_TRADE(DjArchetypeFamily.GROOVE_ISOLATOR_SCULPTING, "Call-and-Response Bass and Drums"),
+    SPLIT_TIMELINE_LOOP_CARRY_V2(DjArchetypeFamily.SUSTAINED_LOOP_TENSION, "Split-Timeline Loop Carry v2"),
+    STAGGERED_STEM_SHUFFLE(DjArchetypeFamily.FESTIVAL_PEAK_DROP, "Staggered Stem Shuffle"),
+    POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE(DjArchetypeFamily.TEMPO_BRIDGE, "Polyrhythmic Drop Bridge"),
+    ;
+
+    val festivalRecipeId: String? get() = when (this) {
+        DROP_SWAP -> "F1"
+        DOUBLE_DROP -> "F8"
+        STEM_MASHUP_VOCAL_OVER -> "F4"
+        LOOP_ROLL_DROP_SLAM -> "F11"
+        CALL_RESPONSE_BASS_DRUM_TRADE -> "F12"
+        SPLIT_TIMELINE_LOOP_CARRY_V2 -> "F_LOOP_CARRY"
+        STAGGERED_STEM_SHUFFLE -> "F3"
+        POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE -> "F10"
+        else -> null
+    }
 }
 
 @Serializable
@@ -54,9 +75,42 @@ data class Vc108Choreography(
     val energyCompensationDb: Double = 0.0,
     val harmonicWash: Boolean = false,
     val requiresVocalStem: Boolean = false,
+    val tempoGlide: SharedTempoGlide? = null,
+    val incomingRate: Double = 1.0,
+    val bedCarry: InstrumentalBedCarry? = null,
+    val melodySwap: Boolean = false,
+    val deckBAutoTrimDb: Float = 0f,
+    val outgoingVocalMatchDb: Float = 0f,
+    val incomingVocalMatchDb: Float = 0f,
+    val nativeDrop: Boolean = false,
+    val bassEdges: List<LinkedBassEdge>? = null,
+    /** Sample-accurate source-position correction, retained as milliseconds across sample rates. */
+    val incomingSourceNudgeMs: Double = 0.0,
+    val wetReturnDb: Float = 0f,
+    val soleBassOwner: DeckTarget? = null,
+    val energyGain: List<EnergyGainPoint> = emptyList(),
 ) {
     val family: DjArchetypeFamily get() = technique.family
 }
+
+@Serializable
+data class SharedTempoGlide(
+    val overlapBpm: Double,
+    val outgoingRate: Double,
+    val incomingRate: Double,
+    val approachSeconds: Double,
+    val settleSeconds: Double,
+)
+
+@Serializable
+data class InstrumentalBedCarry(val startMixMs: Long, val beats: Int)
+
+@Serializable
+data class LinkedBassEdge(val mixMs: Long, val owner: DeckTarget)
+
+/** Measured broadband gain correction, independent of deck ownership/faders. */
+@Serializable
+data class EnergyGainPoint(val mixMs: Long, val gainDb: Double)
 
 @Serializable
 enum class AcousticGate { G1_PHRASE, G2_DUAL_VOCAL, G3_SUB_BASS, G4_ENERGY, G5_KICK_LOCK, G6_HARMONY }
@@ -76,6 +130,7 @@ data class AcousticVerificationReport(
     val repairsApplied: List<String> = emptyList(),
     val repairPasses: Int = 0,
     val verdict: AcousticVerdict,
+    val energyCorrection: List<EnergyGainPoint> = emptyList(),
 ) {
     val passed: Boolean get() = verdict == AcousticVerdict.PASSED || verdict == AcousticVerdict.REPAIRED
 }
@@ -91,6 +146,18 @@ data class TransitionPortfolio(
 
 @Serializable
 enum class Vc108FilterMode(val nativeId: Int) { BYPASS(0), HPF(1), LPF(2), SPLIT_MID(3) }
+
+@Serializable
+enum class Vc109LaneKind(val nativeId: Int) {
+    LR4_LOW_GAIN(20), LR4_LOW_MID_GAIN(21), LR4_HIGH_MID_GAIN(22), LR4_AIR_GAIN(23), HARMONIC_RISER_LEVEL(24), ENERGY_GAIN(25),
+}
+
+@Serializable
+data class Vc109AutomationLane(
+    val kind: Vc109LaneKind,
+    val timesSec: List<Double>,
+    val values: List<Float>,
+)
 
 @Serializable
 data class Vc108TempoRamp(
@@ -119,6 +186,13 @@ data class Vc108DeckConfig(
     val hallFreezeFrame: Long? = null,
     val tempoRamp: Vc108TempoRamp? = null,
     val pitchSemitones: Float = 0f,
+    val vocalMatchDb: Float = 0f,
+    val riserLevel: Float = 0f,
+    val riserPitchClass: Int = 0,
+    val riserStartFrame: Long = 0,
+    val riserEndFrame: Long = 0,
+    val splitTimelineLoopCarry: Boolean = false,
+    val lanes: List<Vc109AutomationLane> = emptyList(),
 )
 
 @Serializable
@@ -129,4 +203,8 @@ data class Vc108RackConfig(
     val vocalUnmaskAmount: Float = 0f,
     val truePeakLimiter: Boolean = true,
     val vocalReleaseEndFrame: Long? = null,
+    val unified: Boolean = false,
+    val deckBAutoTrimDb: Float = 0f,
+    val postHandoverTrimGlideSec: Double = 0.0,
+    val handoverFrame: Long? = null,
 )

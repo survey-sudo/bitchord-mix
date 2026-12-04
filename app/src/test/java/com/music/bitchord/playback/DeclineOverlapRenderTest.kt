@@ -10,6 +10,8 @@ import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.settings.TrackAnalysisState
 import com.music.bitchord.playback.audio.AudioBlock
 import com.music.bitchord.playback.loopmix.LoopMixRenderer
+import com.music.bitchord.playback.djmix.BailFallbackHandler
+import com.music.bitchord.playback.djmix.EmergencyCleanHandover
 import com.music.bitchord.playback.smart.DjEffect
 import com.music.bitchord.playback.smart.EnergySample
 import com.music.bitchord.playback.smart.FilterTransitionVariant
@@ -59,9 +61,10 @@ import kotlin.math.sin
  * No source normalization, LoudnessProcessor smoothing, limiter, buffering, or native Echo.
  * Synthetic inputs are mechanism probes, not songs, voices, or a reported bad pair.
  *
- * Real start/tick -> planner -> prepare -> startFade -> incremental FADING -> one role swap
- * -> finish -> B/C planning. The classic Echo cases substitute a deterministic
- * render plan at arm time, then use the same production tick and PCM path.
+ * Real start/tick -> prepare -> startFade -> incremental FADING -> one role swap
+ * -> finish -> B/C planning. Incompatible DSP cases explicitly arm a legacy DECLINE
+ * plan; production policy correctly chooses a bounded clean handover for these pairs.
+ * The classic Echo cases substitute a deterministic render plan at arm time.
  * PCM uses zero sink lead: filter.process(AudioBlock), callback trim, then player.volume.
  * Unequal nonzero leads have a separate command/routing test; future targets are not
  * represented as already-heard PCM. Both physical processors persist across handoff;
@@ -262,7 +265,7 @@ class DeclineOverlapRenderTest {
             r.second.position = maxOf(r.second.position, 36_000L)
             r.tick()
             assertEquals("IDLE", r.phase)
-            r.assertNaturalPlanFor("B")
+            r.assertCleanPlanFor("B")
             // vc104: the classic fallback publishes no smart-planner decision; when a smart
             // decision exists it must still name the freshly planned pair.
             val evidence = TransitionEvidenceCache.recent(1).singleOrNull()
@@ -270,7 +273,7 @@ class DeclineOverlapRenderTest {
                 assertEquals("B", evidence.outId)
                 assertEquals("C", evidence.inId)
             } else {
-                assertTrue((r.get("lastSmartPlan") as TransitionPlan).reason.startsWith("classic:"))
+                assertTrue((r.get("lastSmartPlan") as TransitionPlan).reason.startsWith("clean-handover:"))
             }
             r.assertTicker()
         }
@@ -328,7 +331,7 @@ class DeclineOverlapRenderTest {
             r.second.exactClock = false
             r.second.position = maxOf(r.second.position, 36_000L)
             r.tick()
-            r.assertNaturalPlanFor("B")
+            r.assertCleanPlanFor("B")
             r.assertTicker()
         }
     }
@@ -371,7 +374,7 @@ class DeclineOverlapRenderTest {
 
             AppSettings.smartFadeEnabled.value = true
             r.tick()
-            r.assertNaturalPlanFor("A") // manual disable/re-enable is a new, non-recovery choice
+            r.assertCleanPlanFor("A", "ARMING") // re-enable may arm only the bounded safe plan
             r.assertTicker()
         }
 
@@ -412,7 +415,7 @@ class DeclineOverlapRenderTest {
 
             r.first.player.play()
             r.tick()
-            r.assertNaturalPlanFor("A") // a cancelled arming does not force a new overlap on resume
+            r.assertCleanPlanFor("A", "ARMING") // resume may arm only the bounded safe plan
             r.assertTicker()
         }
     }
@@ -560,7 +563,7 @@ class DeclineOverlapRenderTest {
             r.wallMs += 400L
             r.tick()
             assertEquals("IDLE", r.phase)
-            r.assertNaturalPlanFor("A") // a user seek does not inherit failed-native recovery
+            r.assertCleanPlanFor("A") // a user seek does not inherit failed-native recovery
             assertFalse(AppSettings.automixStatus.value?.headline?.contains("Replanning") == true)
             r.assertTicker()
         }
@@ -583,7 +586,7 @@ class DeclineOverlapRenderTest {
             assertEquals(TransitionStyle.DJ_BLEND, plan.transitionStyle)
             assertFalse("compatible recovery must not sweep a filter", plan.filterSweep > 0.0)
         } else {
-            assertEquals("fixture must exercise the actual classic DECLINE plan", TransitionStyle.DJ_FILTER, plan.transitionStyle)
+            assertEquals("fixture must exercise the explicit classic DECLINE render", TransitionStyle.DJ_FILTER, plan.transitionStyle)
             assertEquals(FilterTransitionVariant.DECLINE, plan.filterVariant)
             assertEquals(4_000L, plan.fadeMs)
             assertEquals(196.0, plan.transitionEnd, 1e-9)
@@ -697,7 +700,7 @@ class DeclineOverlapRenderTest {
             if (probe == Probe.PHASE_CONTROL) {
                 assertNotNull("a qualified compatible blend keeps its normal priority", r.controller.plannedTransitionFor("B"))
                 assertEquals(TransitionStyle.DJ_BLEND, (r.get("lastSmartPlan") as TransitionPlan).transitionStyle)
-            } else r.assertNaturalPlanFor("B")
+            } else r.assertCleanPlanFor("B")
             // vc104: the classic fallback publishes no smart-planner decision; when a smart
             // decision exists it must still name the freshly planned pair.
             val evidence = TransitionEvidenceCache.recent(1).singleOrNull()
@@ -705,7 +708,8 @@ class DeclineOverlapRenderTest {
                 assertEquals("B", evidence.outId)
                 assertEquals("C", evidence.inId)
             } else {
-                assertTrue((r.get("lastSmartPlan") as TransitionPlan).reason.startsWith("classic:"))
+                val reason = (r.get("lastSmartPlan") as TransitionPlan).reason
+                assertTrue(reason, reason.startsWith(if (probe == Probe.PHASE_CONTROL) "classic:" else "clean-handover:"))
             }
             assertEquals(TrackAnalysisState.ANALYSED, AppSettings.smartAnalysis.value.next)
             assertEquals(listOf("A->B"), r.handoffs)
@@ -716,7 +720,7 @@ class DeclineOverlapRenderTest {
 
     private class Rig(
         val scheduler: TestCoroutineScheduler,
-        compatible: Boolean,
+        private val compatible: Boolean,
         leads: Pair<Long, Long>,
         captureTelemetry: Boolean = false,
     ) : AutoCloseable {
@@ -758,6 +762,7 @@ class DeclineOverlapRenderTest {
             private set
         private var ticker: Job? = null
         private val tickMethod = CrossfadeController::class.java.getDeclaredMethod("tick").apply { isAccessible = true }
+        private var pendingDspPlan: TransitionPlan? = null
         val phase get() = get("phase").toString()
         private fun cutoffs(deck: Deck, low: Float, high: Float) {
             cutoffWrites.add((get("handedOff") as Boolean) to deck)
@@ -828,14 +833,20 @@ class DeclineOverlapRenderTest {
         fun get(name: String): Any? = CrossfadeController::class.java.getDeclaredField(name)
             .apply { isAccessible = true }.get(controller)
 
-        fun assertNaturalPlanFor(id: String) {
-            assertNull("a completed recovery must not authorize the next overlap", controller.plannedTransitionFor(id))
+        fun assertCleanPlanFor(id: String, expectedPhase: String = "IDLE") {
+            assertNotNull("the next pair keeps a bounded clean handover", controller.plannedTransitionFor(id))
             val next = get("lastSmartPlan") as TransitionPlan
             assertEquals(TransitionStyle.NATURAL, next.transitionStyle)
-            assertEquals(0.0, next.fadeSeconds, 0.0)
+            assertTrue(EmergencyCleanHandover.MODE_FLAG in next.policyReasons)
+            assertTrue(next.fadeMs in 0L..EmergencyCleanHandover.MAX_OVERLAP_MS)
             assertEquals(0.0, next.echoSeconds, 0.0)
             assertEquals(DjEffect.NONE, next.djEffect)
-            assertEquals("IDLE", phase)
+            assertEquals(expectedPhase, phase)
+            if (expectedPhase == "ARMING") {
+                val armed = get("planInFlight") as TransitionPlan
+                assertTrue(EmergencyCleanHandover.MODE_FLAG in armed.policyReasons)
+                assertTrue(armed.fadeMs <= EmergencyCleanHandover.MAX_OVERLAP_MS)
+            }
         }
 
         fun useClassicEchoRender(plan: TransitionPlan, beatSeconds: Double) {
@@ -874,10 +885,32 @@ class DeclineOverlapRenderTest {
             val plan = get("lastSmartPlan") as TransitionPlan
             assertFalse(plan.blocked)
             assertTrue(plan.fadeMs > 0L)
-            return plan
+            if (compatible) return plan
+            assertTrue("production must forbid the legacy dual-tempo overlap",
+                EmergencyCleanHandover.MODE_FLAG in plan.policyReasons)
+            return BailFallbackHandler.selectClassicRecoveryPlan(
+                analyses.getValue("A"), analyses.getValue("B"),
+                bothAnalyzed = true, coarseDecline = true, recoveryRequired = true,
+                startMs = 192_000L, outEndMs = 196_000L, fadeMs = 4_000L,
+                inCueMs = 0L, beatSec = 0.5, reason = "synthetic-dsp-probe",
+            ).also { pendingDspPlan = it }
         }
 
         fun tick() {
+            pendingDspPlan?.takeIf { first.position >= (it.transitionStart * 1000).roundToLong() - 3_000L }?.let { plan ->
+                pendingDspPlan = null
+                val render = CrossfadeController::class.java.declaredMethods.single {
+                    it.name == "renderFor" && it.parameterCount == 2
+                }.apply { isAccessible = true }.invoke(controller, plan, true)
+                val began = CrossfadeController::class.java.declaredMethods.single {
+                    it.name == "begin" && it.parameterCount == 9
+                }.apply { isAccessible = true }.invoke(
+                    controller, plan.fadeMs, (plan.transitionEnd * 1000).roundToLong(), true,
+                    (plan.incomingCueTime * 1000).roundToLong(), plan.incomingPlaybackRate,
+                    plan.outgoingPlaybackRate, (plan.beatSeconds * 1000).roundToLong(), render, plan,
+                ) as Boolean
+                assertTrue("explicit DSP fixture must arm", began)
+            }
             try { tickMethod.invoke(controller) } catch (failure: InvocationTargetException) {
                 throw AssertionError("production tick failed", failure.targetException)
             }
@@ -1180,6 +1213,9 @@ class DeclineOverlapRenderTest {
             AppSettings.smartMixView.value = null
             AppSettings.smartMixPreview.value = null
             SleepTimer.afterTrack.value = false
+            // The evidence cache is a process-global; without a reset a previous test's
+            // pair bleeds into the "must name the freshly planned pair" checks below.
+            TransitionEvidenceCache.clear()
             Rig(scheduler, compatible, leads, captureTelemetry).use(test)
         } finally { restore.forEach { it() }; Dispatchers.resetMain() }
     }

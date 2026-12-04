@@ -48,7 +48,7 @@ class RecipeCoverageAndVarietyTest {
 
         val recipes = bundledRecipes()
         assertEquals(28, recipes.size)
-        val expectedDisabled = setOf("C6", "C8", "C9", "F2", "F5", "F6", "F7", "F9", "F10")
+        val expectedDisabled = setOf("C6", "C8", "C9", "F2", "F5", "F6", "F7", "F9")
         assertEquals(expectedDisabled, recipes.filterNot { it.enabled }.map { it.id }.toSet())
         assertEquals(expectedDisabled, descriptors.filterNot { it.enabled }.map { it.id }.toSet())
         assertTrue("Every recipe needs a no-stem variant", recipes.all { it.noStemSteps.isNotEmpty() })

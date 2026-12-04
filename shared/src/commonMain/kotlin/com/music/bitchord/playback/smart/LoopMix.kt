@@ -216,7 +216,8 @@ object LoopMix {
         val beats: Int get() = bars * 4
     }
 
-    data class Vc108Timing(val overlapSeconds: Double, val outgoingRate: Double, val approachSeconds: Double)
+    data class Vc108Timing(val overlapSeconds: Double, val outgoingRate: Double, val approachSeconds: Double,
+        val incomingSettleSeconds: Double = 0.0)
 
     data class Plan(
         val out: Pick,
@@ -764,7 +765,8 @@ object LoopMix {
                 for (k in 0 until beats + settleBeats) times[k + 1] = times[k] + 60 / tempo(k)
             } else {
                 for (k in 1..beats) times[k] = timing.overlapSeconds * k / beats
-                for (k in 1..settleBeats) times[beats + k] = timing.overlapSeconds + k * plan.inn.beatSec
+                val settle = maxOf(settleBeats * plan.inn.beatSec, timing.incomingSettleSeconds)
+                for (k in 1..settleBeats) times[beats + k] = timing.overlapSeconds + k * settle / settleBeats
             }
         }
 

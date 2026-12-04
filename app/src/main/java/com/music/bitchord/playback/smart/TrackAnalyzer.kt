@@ -534,7 +534,10 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
     private val executor = wholeTrackExecutor()
     private val boundaryVocalExecutor = ThreadPoolExecutor(
         1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue<Runnable>(1),
-        { runnable -> Thread(runnable, "djmix-boundary-vocals").apply { isDaemon = true; priority = Thread.MIN_PRIORITY } },
+        { runnable -> Thread({
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
+            runnable.run()
+        }, "djmix-boundary-vocals").apply { isDaemon = true; priority = Thread.MIN_PRIORITY } },
     )
     private val lookaheadQueued = AtomicBoolean(false)
 
@@ -866,6 +869,9 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
 
     /** [playbackFirst], then the party's stop flag. Safe to poll from a decode loop. */
     private fun yieldOrStopped(): Boolean {
+        if (Thread.currentThread().name.startsWith("bitchord-smart-analysis")) {
+            AudioCriticalWindow.awaitIfCritical { stopped || released || Thread.currentThread().isInterrupted }
+        }
         playbackFirst()
         return stopped
     }
@@ -1030,7 +1036,8 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                                     publishIntermediate(trackId, effective, grid, feats, level, provenance)
                                 },
                                 shouldAbort = {
-                                    stopped || trackId in cancelled || (requireFull && backgroundActive?.invoke() != true) ||
+                                    AudioCriticalWindow.awaitIfCritical { released || stopped || trackId in cancelled || Thread.currentThread().isInterrupted }
+                                    released || Thread.currentThread().isInterrupted || stopped || trackId in cancelled || (requireFull && backgroundActive?.invoke() != true) ||
                                         (lookahead && requestSeq.get() != seqAtQueue) ||
                                         (requestSeq.get() != seqAtQueue && trackId != foregroundTrackA && trackId != foregroundTrackB && results[trackId]?.isUsable == true) ||
                                         (elapsedNow() - startedAtElapsed > WHOLE_TRACK_DEADLINE_MS)
@@ -1146,12 +1153,33 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
     // ---- vc108 Wave 1-C: deep musical perception ---------------------------
 
     /**
-     * Pluggable beat-grid verifier (optional `beat_this_small0.onnx` slot).
-     * Null — or a verifier whose [BeatGridVerifier.isAvailable] is false —
-     * means the analyzer keeps the already-verified nirovi grid: the optional
-     * model is never required and its absence changes nothing.
+     * Production Beat This! verifier. Assigned below from the pinned
+     * `beat_this_final0_q8.onnx` path. Null only in tests that clear it.
      */
     @Volatile var beatGridVerifier: BeatGridVerifier? = null
+
+    /**
+     * Fires when Stage A (vocal/residual) or Stage B (4-stem) finishes a window,
+     * so breath pockets and stem VMR can replace Syvenu before the 4-stem upgrade returns.
+     */
+    @Volatile var onSeparatedStem: (
+        (
+            trackId: String,
+            stems: StemSet,
+            mixLeft: FloatArray,
+            mixRight: FloatArray,
+            sampleRate: Int,
+            regionStartSec: Double,
+        ) -> Unit
+    )? = null
+
+    init {
+        beatGridVerifier = BeatThisGridVerifier(
+            modelPath = {
+                AutomixModels.verifiedPathOrNull(AutomixModels.BEAT) ?: beatVerifierModelPath()
+            },
+        )
+    }
 
     /**
      * Optional synced-lyric span source for hard vocal phrase protection.
@@ -1211,6 +1239,8 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         }.filter { it.isFinite() && it >= 0.0 }.distinct().sorted()
         if (beatsSec.isEmpty()) return baseline
 
+        AudioCriticalWindow.awaitIfCritical { released || stopped || trackId in cancelled }
+        if (released || stopped || trackId in cancelled) return baseline
         val copy = headAnalyzer.copyToRead(trackId, analysisUri, baseline.duration) ?: return baseline
         val decoded = runCatching {
             copy.open()?.use { AudioDecoder.decodeRegion(it, 0.0, baseline.duration) { yieldOrStopped() } }
@@ -1225,6 +1255,8 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         val downbeatsMs = baseline.downbeats.filter { it.isFinite() && it >= 0.0 }
             .map { (it * 1000.0).roundToLong() }.distinct().sorted()
 
+        AudioCriticalWindow.awaitIfCritical { released || stopped || trackId in cancelled }
+        if (released || stopped || trackId in cancelled) return baseline
         // 1. Signal-gated, baseline-calibrated Syvenu vocal presence: digital
         //    silence can never read as vocal (0.27-0.29 floor bug fixed).
         var calibrated: FloatArray? = null
@@ -1235,16 +1267,24 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             if (curve.isNotEmpty()) calibrated = curve
         }
 
-        // 2. Kick-transient micro-snap (bounded ±25 ms; the grid can never
-        //    jump a beat), then the optional beat_this verifier consultation.
-        val snappedBeatsMs = BeatGridSnap.snapBeatsToKickOnsets(beatsMs, samples, rate)
-        val snappedDownbeatsMs = BeatGridSnap.snapBeatsToKickOnsets(downbeatsMs, samples, rate)
-        consultBeatGridVerifier(trackId, baseline, snappedBeatsMs, snappedDownbeatsMs)
+        AudioCriticalWindow.awaitIfCritical { released || stopped || trackId in cancelled }
+        if (released || stopped || trackId in cancelled) return baseline
+        // 2. Beat This! replaces a weak or 2:3-ambiguous grid, then a 1 ms comb
+        //    fit locks beats to kick onsets. Downbeats are indices of that beat array.
+        val verified = consultBeatGridVerifier(trackId, baseline, beatsMs, downbeatsMs, samples, rate)
+        var gridBeatsMs = verified?.beatsMs ?: beatsMs
+        var gridBpm = verified?.bpm ?: baseline.bpm
+        var gridConfidence = verified?.confidence ?: baseline.beatConfidence
+        val fit = BeatGridSnap.snapBeatsWithCombFit(gridBeatsMs, samples, rate, beatsPerBar)
+        val snappedBeatsMs = fit.beatsMs
+        val snappedDownbeatsMs = fit.downbeatsMs
 
         // 3. Per-beat sub-bass (<120 Hz) RMS and 12-bin chroma.
         val perBeatSubBass = PerBeatFeatures.perBeatSubBassRmsDb(samples, rate, snappedBeatsMs)
         val perBeatChroma = PerBeatFeatures.perBeatChroma(samples, rate, snappedBeatsMs)
 
+        AudioCriticalWindow.awaitIfCritical { released || stopped || trackId in cancelled }
+        if (released || stopped || trackId in cancelled) return baseline
         // 4. Phrase roles + the anti-butchering integrity window. The neural
         //    structure model is consulted through its existing StructureModel
         //    slot only when it is already available.
@@ -1265,10 +1305,28 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             ),
         )
 
-        // 5. Synced LRC lyric spans, when a source is wired.
-        val lyricSpans = lyricPhraseSpansSource?.let { source ->
+        // 5. Synced LRC / word spans, then snap each edge onto a real breath pocket.
+        val rawLyricSpans = lyricPhraseSpansSource?.let { source ->
             runCatching { source(trackId, durationMs) }.getOrNull()
         }.orEmpty().filter { it.endMs > it.startMs }
+        val breathPockets = VocalPhraseTracker.detectBreathPockets(samples, rate)
+        val loudP90 = PerBeatFeatures.computeLoudSectionP90Lufs(samples, rate)
+        val lyricSpans = rawLyricSpans.map { span ->
+            val resolution = VocalPhraseTracker.resolveVocalPhraseFinishMs(
+                exitMs = (span.endMs - 1L).coerceAtLeast(span.startMs),
+                lyricSpans = listOf(span),
+                breathPocketsMs = breathPockets,
+                barMs = if (gridBpm > 1.0) (60_000.0 / gridBpm * beatsPerBar).roundToLong() else 2_000L,
+            )
+            val entryPocket = VocalPhraseTracker.nearestBreathPocket(span.startMs, breathPockets)
+            val finishPocket = VocalPhraseTracker.nearestBreathPocket(span.endMs, breathPockets)
+            val entry = (if (entryPocket != null) resolution.snappedEntryMs else null) ?: span.startMs
+            val finish = (if (finishPocket != null) resolution.phraseFinishMs else null) ?: span.endMs
+            com.music.bitchord.djmix.core.contracts.LyricPhraseSpan(
+                entry.coerceAtLeast(0L),
+                finish.coerceAtLeast(entry),
+            )
+        }
 
         // Rebuild the derived vocal evidence from the calibrated curve so every
         // reader of the enriched analysis sees the same fixed floor.
@@ -1289,7 +1347,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         val seamed = SeamedBeats(
             snappedBeatsSec,
             snappedDownbeatsMs.map { it / 1000.0 },
-            baseline.beatConfidence,
+            gridConfidence,
             beatsPerBar,
         )
         val midSec = baseline.duration / 2.0
@@ -1297,6 +1355,9 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         val tailSide = AudioMath.beatSide(seamed, midSec, baseline.duration)
 
         return baseline.copy(
+            bpm = if (gridBpm.isFinite() && gridBpm > 0.0) gridBpm else baseline.bpm,
+            beatInterval = if (gridBpm.isFinite() && gridBpm > 1.0) 60.0 / gridBpm else baseline.beatInterval,
+            beatConfidence = gridConfidence.coerceIn(0.0, 1.0),
             vocalPresence50fps = (calibrated ?: baseline.vocalPresence50fps.toFloatArray()).toList(),
             vocalWindows = vocalWindows,
             vocalActivityMask = vocalActivityMask,
@@ -1310,21 +1371,32 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             lyricSpans = lyricSpans,
             minSafeExitMs = structure.minSafeExitMs,
             recommendedCueInMs = structure.recommendedCueInMs,
+            breathPocketsMs = breathPockets,
+            loudSectionP90Lufs = loudP90.takeIf { it.isFinite() },
         )
     }
 
+    private data class ReplacedGrid(
+        val beatsMs: List<Long>,
+        val downbeatsMs: List<Long>,
+        val bpm: Double?,
+        val confidence: Double,
+    )
+
     /**
-     * Consults the optional [BeatGridVerifier] when the grid is weak
-     * (`< 0.85`) or tempo-ambiguous. Without a verifier — or without the
-     * optional model installed — the nirovi grid stands unchanged.
+     * When confidence is under 0.85, BPM is outside 70–180, or the meter is
+     * ambiguous, a successful Beat This! grid replaces [beatsMs] and the downbeats.
+     * A missing model leaves the nirovi grid unchanged.
      */
     private fun consultBeatGridVerifier(
         trackId: String,
         baseline: TrackAnalysis,
         beatsMs: List<Long>,
         downbeatsMs: List<Long>,
-    ) {
-        if (!BeatGridSnap.shouldConsultVerifier(baseline.beatConfidence, baseline.bpm, baseline.beatsPerBar)) return
+        pcmMono: FloatArray,
+        sampleRate: Int,
+    ): ReplacedGrid? {
+        if (!BeatGridSnap.shouldConsultVerifier(baseline.beatConfidence, baseline.bpm, baseline.beatsPerBar)) return null
         val verifier = beatGridVerifier
         if (verifier == null || !runCatching { verifier.isAvailable() }.getOrDefault(false)) {
             Log.d(
@@ -1332,7 +1404,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                 "Beat grid for $trackId weak (conf=${baseline.beatConfidence} bpm=${baseline.bpm}); " +
                     "keeping nirovi grid, no verifier installed",
             )
-            return
+            return null
         }
         val result = runCatching {
             verifier.verify(
@@ -1342,13 +1414,28 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                     bpm = baseline.bpm,
                     beatsPerBar = baseline.beatsPerBar,
                     gridConfidence = baseline.beatConfidence.toFloat(),
+                    pcmMono = pcmMono,
+                    sampleRate = sampleRate,
                 ),
             )
-        }.getOrNull() ?: return
+        }.getOrNull() ?: return null
+        if (!result.trusted || result.adjustedBeatsMs.size < 4) {
+            Log.d(
+                TAG,
+                "Beat grid for $trackId kept nirovi grid after ${verifier.id}: trusted=${result.trusted} ${result.note}",
+            )
+            return null
+        }
         Log.d(
             TAG,
-            "Beat grid for $trackId verified by ${verifier.id}: trusted=${result.trusted} " +
-                "conf=${result.confidence} ${result.note}",
+            "Beat grid for $trackId replaced by ${verifier.id}: beats=${result.adjustedBeatsMs.size} " +
+                "bpm=${result.adjustedBpm} conf=${result.confidence} ${result.note}",
+        )
+        return ReplacedGrid(
+            beatsMs = result.adjustedBeatsMs,
+            downbeatsMs = result.adjustedDownbeatsMs.ifEmpty { result.adjustedBeatsMs },
+            bpm = result.adjustedBpm,
+            confidence = result.confidence.toDouble().coerceIn(0.0, 1.0),
         )
     }
 
@@ -1504,6 +1591,94 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         return synchronized(vocalLock) {
             if (yieldOrStopped()) null else vocals.separateBothWindows(left, right, sampleRate.toDouble())
         }
+    }
+
+    /**
+     * Stage A (`vocals_umxhq_int8.onnx`) publishes a vocal/residual split immediately.
+     * Stage B (`scnet.int8.onnx`) then upgrades to vocals+drums+bass+residual when that
+     * pin is installed. [AudioCriticalWindow] is polled between the two stages.
+     */
+    fun separateTwoStage(
+        trackId: String,
+        left: FloatArray,
+        right: FloatArray,
+        sampleRate: Int,
+        regionStartSec: Double,
+        shouldAbort: () -> Boolean = { false },
+    ): StemSet? {
+        if (!canUseStems() || left.isEmpty() || left.size != right.size || sampleRate <= 0) return null
+        AudioCriticalWindow.awaitIfCritical { stopped || released || shouldAbort() }
+        if (stopped || released || shouldAbort()) return null
+        val stageAReady = stemModels.resolveTwoStage().stageA != null ||
+            runCatching { AutomixModels.verifiedPathOrNull(AutomixModels.VOCALS) != null }.getOrDefault(false)
+        val stageA = if (stageAReady) {
+            separateVocalResidual(left, right, sampleRate, regionStartSec, shouldAbort)
+        } else {
+            null
+        }
+        if (stageA != null) {
+            runCatching { onSeparatedStem?.invoke(trackId, stageA, left, right, sampleRate, regionStartSec) }
+        }
+        AudioCriticalWindow.awaitIfCritical { stopped || released || shouldAbort() }
+        if (shouldAbort() || stopped || released) return stageA
+        val stageBReady = stemModels.resolveTwoStage().stageB != null
+        val stageB = if (stageBReady) {
+            runCatching {
+                stemSeparator.separateFor(trackId, left, right, sampleRate, regionStartSec, shouldAbort)
+            }.getOrNull()
+        } else {
+            null
+        }
+        if (stageB != null && stageB.stemCount >= (stageA?.stemCount ?: 0)) {
+            runCatching { onSeparatedStem?.invoke(trackId, stageB, left, right, sampleRate, regionStartSec) }
+            return stageB
+        }
+        return stageB ?: stageA
+    }
+
+    /** Stage A vocal/residual split. OTHER is `mix - vocals` so the pair stays bit-exact. */
+    private fun separateVocalResidual(
+        left: FloatArray,
+        right: FloatArray,
+        sampleRate: Int,
+        regionStartSec: Double,
+        shouldAbort: () -> Boolean,
+    ): StemSet? {
+        val n = left.size
+        val window = (21.5 * sampleRate).toInt().coerceAtLeast(1)
+        val vocalLeft = FloatArray(n)
+        val vocalRight = FloatArray(n)
+        var from = 0
+        while (from < n) {
+            AudioCriticalWindow.awaitIfCritical { stopped || released || shouldAbort() }
+            if (shouldAbort() || stopped || released) return null
+            val length = minOf(window, n - from)
+            val pieceL = left.copyOfRange(from, from + length)
+            val pieceR = right.copyOfRange(from, from + length)
+            val pair = synchronized(vocalLock) {
+                if (shouldAbort() || yieldOrStopped()) null else vocals.separateBothWindows(pieceL, pieceR, sampleRate.toDouble())
+            } ?: return null
+            val vocalsLr = pair.first
+            if (vocalsLr.first.size != length || vocalsLr.second.size != length) return null
+            for (index in 0 until length) {
+                vocalLeft[from + index] = vocalsLr.first[index]
+                vocalRight[from + index] = vocalsLr.second[index]
+            }
+            from += length
+        }
+        val otherLeft = FloatArray(n)
+        val otherRight = FloatArray(n)
+        StemMath.foldResidualIntoOther(left, vocalLeft, null, null, otherLeft)
+        StemMath.foldResidualIntoOther(right, vocalRight, null, null, otherRight)
+        return StemSet(
+            sampleRate = sampleRate,
+            frames = n,
+            regionStartSec = regionStartSec,
+            left = mapOf(StemKind.VOCALS to vocalLeft, StemKind.OTHER to otherLeft),
+            right = mapOf(StemKind.VOCALS to vocalRight, StemKind.OTHER to otherRight),
+            stemCount = 2,
+            confidence = 0.72f,
+        )
     }
 
     /**

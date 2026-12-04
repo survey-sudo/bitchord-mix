@@ -3,10 +3,38 @@ package com.music.bitchord.djmix.core.planner
 import com.music.bitchord.djmix.core.contracts.DjLevel
 import com.music.bitchord.djmix.core.contracts.DjTechnique
 import com.music.bitchord.djmix.core.contracts.Vc108Choreography
+import com.music.bitchord.djmix.core.contracts.SharedTempoGlide
 import kotlin.math.abs
 import kotlin.math.roundToLong
 
 object TempoBridgePlanner {
+    const val RATE_PER_BAR = .005
+
+    fun sharedGlide(out: Double, incoming: Double, level: DjLevel): SharedTempoGlide? {
+        if (!out.isFinite() || !incoming.isFinite() || minOf(out, incoming) <= 1.0) return null
+        val gap = abs(incoming / out - 1)
+        val direct = if (level == DjLevel.SUBTLE) .04 else .03
+        val shared = when (level) { DjLevel.SUBTLE -> direct; DjLevel.CLUB -> .10; DjLevel.FESTIVAL -> .12 }
+        if (gap > shared + 1e-9) return null
+        val bpm = if (gap <= direct + 1e-9) out else (out + incoming) / 2
+        val outRate = bpm / out
+        val inRate = bpm / incoming
+        return SharedTempoGlide(bpm, outRate, inRate,
+            abs(outRate - 1) / RATE_PER_BAR * 240 / out,
+            abs(inRate - 1) / RATE_PER_BAR * 240 / incoming)
+    }
+
+    internal fun ratioBridge(out: Double, incoming: Double): Vc108Choreography? {
+        if (minOf(out, incoming) <= 1) return null
+        val ratio = incoming / out
+        val octave = if (ratio >= 1) ratio / 2 else 2 * ratio
+        val triplet = tripletRate(out, incoming)
+        val rate = triplet ?: octave.takeIf { abs(it - 1) <= .045 } ?: return null
+        return Vc108Choreography(DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE, rate,
+            approachSeconds = abs(rate - 1) / RATE_PER_BAR * 240 / out,
+            echoBeats = if (triplet != null) .75f else 1f, beatMatched = triplet == null)
+    }
+
     fun tripletRate(outgoingBpm: Double, incomingBpm: Double): Double? {
         if (outgoingBpm <= 1.0 || incomingBpm <= 1.0) return null
         val direct = incomingBpm / outgoingBpm
@@ -18,6 +46,11 @@ object TempoBridgePlanner {
         val out = request.outTrack.bpm
         val incoming = request.inTrack.bpm
         if (out <= 1.0 || incoming <= 1.0) return emptyList()
+        if (request.djLevel == DjLevel.FESTIVAL) {
+            val gap = abs(incoming / out - 1)
+            if (gap <= .18) return emptyList()
+            return listOfNotNull(ratioBridge(out, incoming), Vc108Choreography(DjTechnique.LOOP_ROLL_DROP_SLAM, nativeDrop = true))
+        }
         val direct = incoming / out
         val grid = minOf(request.outTrack.gridConfidence, request.inTrack.gridConfidence) >=
             TrackSignalOps.LOW_GRID_CONFIDENCE_THRESHOLD
@@ -28,7 +61,7 @@ object TempoBridgePlanner {
                 val tripletRate = tripletRate(out, incoming)
                 if (tripletRate != null && abs(tripletRate - 1) <= stretch) {
                     add(Vc108Choreography(DjTechnique.POLYRHYTHMIC_ECHO_LOCK, tripletRate,
-                        approachSeconds = 12.0, echoBeats = .75f, beatMatched = true, harmonicWash = true))
+                        approachSeconds = 12.0, echoBeats = .75f, beatMatched = false, harmonicWash = true))
                 }
                 val octaveRate = if (incoming >= out) direct / 2.0 else direct * 2.0
                 if (abs(octaveRate - 1) <= stretch) {
@@ -42,7 +75,9 @@ object TempoBridgePlanner {
                         approachSeconds = millis.coerceIn(12_000, 24_000) / 1_000.0, beatMatched = true))
                 }
             }
-            add(Vc108Choreography(DjTechnique.DUB_ECHO_FREEZE, harmonicWash = true))
+            if (request.djLevel != DjLevel.FESTIVAL) {
+                add(Vc108Choreography(DjTechnique.DUB_ECHO_FREEZE, harmonicWash = true))
+            }
         }
     }
 }

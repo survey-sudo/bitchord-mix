@@ -179,6 +179,9 @@ private const val UnknownMeasurement = "—"
 /** Short "why this rung" line shared by the player status and the mix popup. */
 internal fun automixReasonLine(status: AutomixStatus?): String = com.music.bitchord.playback.smart.automixStatusLine(status)
 
+internal fun mixNowActionReady(canMixNow: Boolean, state: MixInspectorState): Boolean =
+    state.phase < MixInspectorPhase.ARMED && (canMixNow || state.nativeSessionReady)
+
 /**
  * AE3 (M7): bridge for platform-owned inspector actions (thumbs / flag).
  * `:sharedUi` cannot import `app/` classes, and [PlayerHost] has no
@@ -485,7 +488,7 @@ private fun InspectorHeader(state: MixInspectorState, held: Boolean, view: MixTr
         if (oneLiner != null) {
             Spacer(Modifier.height(6.dp))
             Text(
-                text = oneLiner,
+                text = com.music.bitchord.playback.smart.splitUserFacingCopy(oneLiner).first,
                 style = MaterialTheme.typography.bodyMedium,
                 color = InspectorText,
             )
@@ -543,12 +546,12 @@ private fun MixInspectorDetailsContent(
                     val remixRejected = stringResource(Res.string.mix_inspector_remix_rejected)
                     TextButton(
                         onClick = { if (!onRemix()) PlayerPlatform.host.showMessage(remixRejected) },
-                        modifier = Modifier.semantics { contentDescription = "Try another mix" },
+                        modifier = Modifier.semantics { contentDescription = "Try Another Move" },
                     ) { Text("Try Another Move") }
                 }
                 if (onMixNow != null && !live && state.phase < MixInspectorPhase.ARMED) {
                     MixNowActionButton(
-                        canMixNow = view?.canMixNow == true,
+                        canMixNow = mixNowActionReady(view?.canMixNow == true, state),
                         onMixNow = onMixNow,
                     )
                 }
@@ -569,7 +572,7 @@ private fun MixInspectorDetailsContent(
                 }
             }
         }
-        if (onMixNow != null && !live && state.phase < MixInspectorPhase.ARMED && view?.canMixNow != true) {
+        if (onMixNow != null && !live && state.phase < MixInspectorPhase.ARMED && !mixNowActionReady(view?.canMixNow == true, state)) {
             Spacer(Modifier.height(4.dp))
             Text(
                 text = "Mix Now unlocks once preparation is ready with >4 bars remaining.",
@@ -592,7 +595,7 @@ private fun MixInspectorDetailsContent(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "Details",
+                text = "DJ Technical Inspector",
                 style = MaterialTheme.typography.titleSmall,
                 modifier = Modifier.weight(1f).semantics { heading() },
             )

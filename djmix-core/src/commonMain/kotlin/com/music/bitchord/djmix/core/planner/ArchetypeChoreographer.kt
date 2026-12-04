@@ -13,6 +13,9 @@ import com.music.bitchord.djmix.core.contracts.TransitionGeometry
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.contracts.TransitionPortfolio
 import com.music.bitchord.djmix.core.contracts.Vc108Choreography
+import com.music.bitchord.djmix.core.contracts.InstrumentalBedCarry
+import com.music.bitchord.djmix.core.contracts.LinkedBassEdge
+import com.music.bitchord.djmix.core.contracts.EnergyGainPoint
 import com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard
 import kotlin.math.abs
 import kotlin.math.roundToLong
@@ -60,6 +63,9 @@ object ArchetypeChoreographer {
         limit: Int,
         refusal: Pair<RefusalReason, String>?,
     ): TransitionPortfolio {
+        if (request.djLevel == DjLevel.FESTIVAL) {
+            return requireNotNull(ClubEnginePlanner.portfolio(request, catalog, limit))
+        }
         if (limit == 0) return TransitionPortfolio(emptyList())
         if (!request.outTrack.isUsable || !request.inTrack.isUsable || TrackSignalOps.safeOutEndMs(request.outTrack) < 4_000 ||
             TrackSignalOps.safeInEndMs(request.inTrack) - request.inTrack.silentIntroEndMs < 4_000
@@ -69,7 +75,7 @@ object ArchetypeChoreographer {
             .associateBy { it.id }
         val preferredBridge = (if (request.djLevel == DjLevel.SUBTLE) listOf("S4") else listOf("C2", "S4"))
             .firstNotNullOfOrNull { recipes[it] }
-        val fallback = recipes["S5"]
+        val fallback = recipes["S5"].takeIf { request.djLevel == DjLevel.SUBTLE }
         val assessed = ranked.mapNotNull { plan -> recipes[plan.recipeId]?.let { decorate(request, plan, it) } }
         val bridges = TempoBridgePlanner.candidates(request)
         val delta = TrackSignalOps.tempoDeltaPct(request.outTrack.bpm, request.inTrack.bpm)
@@ -79,9 +85,13 @@ object ArchetypeChoreographer {
         }
         val bridgePlans = preferredBridge?.let { recipe -> bridges.mapNotNull { synthesize(request, recipe, it) } }.orEmpty()
         val softFloor = fallback?.let { synthesize(request, it, Vc108Choreography(DjTechnique.BREATH_CROSSFADE)) }
-        val recent = request.recentRecipeIds.takeLast(5).mapNotNull { id ->
-            DjTechnique.entries.firstOrNull { it.name == id } ?: recipeTechniques[id]
-        }
+        // Preserve the short breath first. A quiet real intro may need more
+        // outgoing support, still below the 1.5s unmitigated vocal-clash limit.
+        val supportedBreaths = if (request.djLevel == DjLevel.SUBTLE) listOf(1_000L, 1_400L).flatMap { support ->
+            listOfNotNull(fallback?.let { synthesize(request, it, Vc108Choreography(DjTechnique.BREATH_CROSSFADE), support) },
+                preferredBridge?.let { synthesize(request, it, Vc108Choreography(DjTechnique.DUB_ECHO_FREEZE,
+                    harmonicWash = true, nativeDrop = true), support) })
+        } else emptyList()
         val breather = request.upcomingTracks.take(5).mapIndexed { index, track ->
             val chill = track.genre?.uppercase() in setOf("BALLAD", "AMBIENT", "ACOUSTIC") || (track.energy ?: 1f) < .35f
             if (chill) 1.0 / (index + 1) else 0.0
@@ -91,10 +101,9 @@ object ArchetypeChoreographer {
             request.djLevel == DjLevel.SUBTLE -> assessed + listOfNotNull(softFloor) + bridgePlans
             else -> assessed + bridgePlans + listOfNotNull(softFloor)
         }
-        val candidates = ordered
+        val candidates = (ordered + supportedBreaths)
             .sortedBy { plan ->
                 val technique = plan.choreography?.technique
-                val repeats = if (request.djLevel == DjLevel.FESTIVAL && technique in recent) recent.count { it == technique } else 0
                 val arcPenalty = if (breather && technique?.family == DjArchetypeFamily.FESTIVAL_PEAK_DROP) 2 else 0
                 val personality = when (request.djLevel) {
                     DjLevel.SUBTLE -> if (!bridgeFirst && technique != DjTechnique.VELVET_BLEND &&
@@ -102,26 +111,20 @@ object ArchetypeChoreographer {
                     DjLevel.CLUB -> if (!bridgeFirst && technique == DjTechnique.VELVET_BLEND) 1 else 0
                     DjLevel.FESTIVAL -> 0
                 }
-                repeats + arcPenalty + personality
+                arcPenalty + personality
             }
         val seen = mutableSetOf<Triple<DjTechnique?, Long, Long>>()
         val creative = mutableListOf<TransitionPlanV1>()
-        val simple = mutableListOf<TransitionPlanV1>()
-        fun TransitionPlanV1.simpleMove() = recipeId == "S1" || recipeId == "S5" ||
-            choreography?.family in setOf(DjArchetypeFamily.VELVET_ORGANIC_FLOW, DjArchetypeFamily.CLEAN_PHRASE_HANDOVER)
         for (candidate in candidates) {
-            val technique = candidate.choreography?.technique
-            if (request.djLevel == DjLevel.FESTIVAL && recent.lastOrNull() == technique && technique != null &&
-                !candidate.simpleMove()
-            ) continue
-            if (candidate.simpleMove() && request.djLevel == DjLevel.FESTIVAL && creative.isNotEmpty()) continue
-            val verified = AcousticMixVerifier.verifyWithRepair(request, candidate)
-            if (verified.acousticVerification?.passed != true) continue
+            if (ForbiddenFxGuard.modeRefusal(request.djLevel, candidate.recipeId, candidate.choreography?.technique) != null) continue
+            val verified = if (request.deferAcousticVerification && request.acousticProbeProvider == null) candidate
+                else AcousticMixVerifier.verifyWithRepair(request, candidate)
+            if (!request.deferAcousticVerification && verified.acousticVerification?.passed != true) continue
             if (!seen.add(Triple(verified.choreography?.technique, verified.frozenExitMs, verified.frozenEntryMs))) continue
-            if (verified.simpleMove() && request.djLevel == DjLevel.FESTIVAL) simple += verified else creative += verified
+            creative += verified
             if (creative.size >= limit) break
         }
-        val winners = creative.ifEmpty { simple }.take(limit)
+        val winners = creative.take(limit)
         return if (winners.isNotEmpty()) TransitionPortfolio(winners) else TransitionPortfolio(emptyList(),
             refusal?.first ?: RefusalReason.CHOREOGRAPHY_UNAVAILABLE,
             refusal?.second ?: "No vc108 candidate passed the acoustic gates")
@@ -160,13 +163,15 @@ object ArchetypeChoreographer {
                 shouldSwapBass(request, decorated)))
     }
 
-    private fun synthesize(request: PlannerRequest, recipe: RecipeCatalogEntry, move: Vc108Choreography): TransitionPlanV1? {
+    private fun synthesize(request: PlannerRequest, recipe: RecipeCatalogEntry, move: Vc108Choreography,
+        minimumOverlapMs: Long = 600): TransitionPlanV1? {
         val out = request.outTrack
         val incoming = request.inTrack
         val bar = TrackSignalOps.barDurationMs(out)
         val overlap = if (move.technique == DjTechnique.APPROACH_TEMPO_RAMP) {
             TrackSignalOps.barDurationMs(incoming) * 2
-        } else if (move.technique == DjTechnique.BREATH_CROSSFADE) 250L else 300L
+        } else if (request.djLevel == DjLevel.CLUB) TrackSignalOps.barDurationMs(incoming) * 8
+        else maxOf(minimumOverlapMs, TrackSignalOps.beatDurationMs(incoming))
         val approach = (move.approachSeconds * 1000).roundToLong()
         val leadSourceMs = (approach * (1.0 + move.outgoingRate) / 2).roundToLong()
         val span = approach + overlap
@@ -188,7 +193,7 @@ object ArchetypeChoreographer {
         val cueFloor = maxOf(incoming.silentIntroEndMs, incoming.recommendedCueInMs, request.inDecodeRangeMs?.startMs ?: 0L)
         val cue = if (move.beatMatched) incoming.downbeatsMs.firstOrNull { it >= cueFloor } ?: cueFloor else cueFloor
         if (cue + overlap > minOf(TrackSignalOps.safeInEndMs(incoming), request.inDecodeRangeMs?.endMs ?: Long.MAX_VALUE)) return null
-        val swap = approach + if (move.technique == DjTechnique.APPROACH_TEMPO_RAMP) overlap / 2 else 0L
+        val swap = approach + overlap / 2
         val targetBpm = (out.bpm * move.outgoingRate).coerceAtLeast(1.0)
         val plan = TransitionPlanV1(
             planId = "plan-${request.generation}-${recipe.id}-${move.technique}-$exit-$cue",
@@ -203,10 +208,10 @@ object ArchetypeChoreographer {
             recipeParams = mapOf("overlapBars" to if (breath) 0.0 else overlap.toDouble() / bar,
                 "incomingHoldSec" to approach / 1000.0),
             incomingKeyCamelot = incoming.keyCamelot, lastPhraseDownbeatMs = landing,
-            choreography = move, placementReasons = listOf(move.technique.displayName),
+            choreography = move.copy(approachSeconds = approach / 1000.0), placementReasons = listOf(move.technique.displayName),
         )
         val pitch = if (move.technique == DjTechnique.APPROACH_TEMPO_RAMP) bestPitch(request, plan) else 0
-        return plan.copy(outgoingPitchSemitones = pitch, choreography = move.copy(
+        return plan.copy(outgoingPitchSemitones = pitch, choreography = plan.choreography!!.copy(
             bassSwap = !move.harmonicWash && shouldSwapBass(request, plan)))
     }
 
@@ -232,10 +237,15 @@ object ArchetypeChoreographer {
         val beat = TrackSignalOps.beatDurationMs(request.inTrack)
         val vocalStem = !request.preferNoStemVariant && plan.requiredStems.any { it.deck == DeckTarget.OUT && it.stem == StemKind.VOCALS }
         if (report.gates[AcousticGate.G1_PHRASE] == false) {
-            val current = move.outgoingVocalMuteMs ?: plan.overlapDurationMs
+            val current = move.outgoingVocalMuteMs ?: move.vocalFinishOffsetMs ?: plan.overlapDurationMs
             val phrase = request.outgoingPhraseAt(plan.outgoingAt(current.toDouble()))
             val maxOut = minOf(TrackSignalOps.safeOutEndMs(request.outTrack), request.outDecodeRangeMs?.endMs ?: Long.MAX_VALUE)
-            val shift = (1L..4L).map { it * plan.barDurationMs }.firstOrNull { offset ->
+            val cutAt = plan.outgoingAt(current.toDouble())
+            val safeEnds = request.outTrack.breathPocketsMs.filter { it.endMs - it.startMs >= 40 }.map { it.startMs } +
+                request.outTrack.lyricSpans.map { it.endMs } + request.lyricsOut.map { it.endMs }
+            val offsets = safeEnds.filter { it > cutAt && it <= cutAt + 4 * plan.barDurationMs }.map { it - cutAt }.sorted()
+            val shift = (offsets + if (report.source != com.music.bitchord.djmix.core.contracts.AcousticProbeSource.NATIVE_PCM)
+                (1L..4L).map { it * plan.barDurationMs } else emptyList()).firstOrNull { offset ->
                 plan.outgoingAt(plan.overlapDurationMs.toDouble()) + offset <= maxOut &&
                     !request.outgoingPhraseAt(plan.outgoingAt(current.toDouble()) + offset).exitBlocked
             }
@@ -244,7 +254,7 @@ object ArchetypeChoreographer {
                     swapDownbeatMs = candidate.swapDownbeatMs + shift,
                     tempoKnots = candidate.tempoKnots.map { knot -> knot.copy(trackPosMs = knot.trackPosMs + shift,
                         exactTrackPosSec = knot.exactTrackPosSec?.plus(shift / 1000.0)) })
-                actions += "G1: moved exit by $shift ms"
+                actions += "G1: moved exit by $shift ms to breath pocket / lyric phrase end"
             } else if (vocalStem && phrase.phraseFinishMs != null) {
                 val finish = ((phrase.phraseFinishMs - plan.frozenExitMs) / move.outgoingRate).roundToLong()
                 if (plan.outgoingAt(finish + 450.0) <= maxOut && finish != move.vocalFinishOffsetMs) {
@@ -253,41 +263,76 @@ object ArchetypeChoreographer {
                 }
             }
         }
-        if (report.gates[AcousticGate.G2_DUAL_VOCAL] == false && vocalStem && move.incomingVocalDelayMs == 0L &&
-            plan.requiredStems.any { it.deck == DeckTarget.IN && it.stem == StemKind.VOCALS }
-        ) {
+        if (report.gates[AcousticGate.G2_DUAL_VOCAL] == false) {
             val clean = (minOf(plan.overlapDurationMs - beat, move.vocalFinishOffsetMs ?: plan.overlapDurationMs / 2))
                 .coerceAtLeast(0)
-            move = move.copy(incomingVocalDelayMs = (clean + maxOf(450, beat)).coerceAtMost(plan.overlapDurationMs),
+            val delay = maxOf(move.incomingVocalDelayMs + beat, clean + beat).coerceAtMost(plan.overlapDurationMs)
+            move = move.copy(incomingVocalDelayMs = delay,
                 outgoingVocalMuteMs = clean.takeUnless { request.outgoingPhraseAt(plan.outgoingAt(it.toDouble())).exitBlocked })
-            actions += "G2: separated vocal lanes"
+            if (!vocalStem || plan.requiredStems.none { it.deck == DeckTarget.IN && it.stem == StemKind.VOCALS }) {
+                candidate = candidate.copy(recipeParams = candidate.recipeParams + ("incomingHoldSec" to delay / 1000.0))
+            }
+            actions += "G2: Mosaikbox vocal relay; delayed incoming vocal until $delay ms"
         }
         if (report.gates[AcousticGate.G3_SUB_BASS] == false) {
-            val swap = shouldSwapBass(request, candidate)
-            if (move.bassSwap != swap) {
-                move = move.copy(bassSwap = swap)
-                actions += "G3: ${if (swap) "aligned the LR4 low-band swap" else "left the sole bass uncut"}"
-            }
+            val a = report.metrics["outSubBassDbfs"] ?: request.outTrack.bassAt(candidate.swapDownbeatMs) ?: -120.0
+            val b = report.metrics["inSubBassDbfs"] ?: request.inTrack.bassAt(candidate.frozenEntryMs) ?: -120.0
+            val single = abs(a - b) > 12
+            val swapMs = (candidate.swapDownbeatMs - candidate.frozenExitMs).coerceIn(20, candidate.overlapDurationMs - 20)
+            move = move.copy(bassSwap = !single, bassEdges = if (single) emptyList() else listOf(LinkedBassEdge(swapMs, DeckTarget.IN)),
+                soleBassOwner = if (single) if (a > b) DeckTarget.OUT else DeckTarget.IN else null)
+            candidate = candidate.copy(recipeParams = candidate.recipeParams + ("clubEngine" to 1.0))
+            actions += if (single) "G3: kept the sole bass owner open" else "G3: linked LR4 lane 20 bass swap, 20 ms cross-edge"
         }
-        if (report.gates[AcousticGate.G4_ENERGY] == false) {
-            val dip = report.metrics["energyDipLu"] ?: 0.0
-            val spike = report.metrics["energySpikeLu"] ?: 0.0
-            val compensation = (move.energyCompensationDb + if (dip > 4.5) (dip - 2) else (2 - spike)).coerceIn(-6.0, 6.0)
-            if (compensation != move.energyCompensationDb) {
-                move = move.copy(energyCompensationDb = compensation)
-                actions += "G4: compensated the overlap gain"
+        if (report.gates[AcousticGate.G4_ENERGY] == false || report.energyCorrection.isNotEmpty()) {
+            if (report.energyCorrection.isNotEmpty()) {
+                val previous = move.energyGain
+                fun previousAt(time: Long): Double {
+                    if (previous.isEmpty()) return 0.0
+                    val right = previous.indexOfFirst { it.mixMs >= time }
+                    if (right < 0) return previous.last().gainDb
+                    if (right == 0) return previous.first().gainDb
+                    val a = previous[right - 1]; val b = previous[right]
+                    return a.gainDb + (b.gainDb - a.gainDb) * (time - a.mixMs).toDouble() / (b.mixMs - a.mixMs)
+                }
+                move = move.copy(energyGain = report.energyCorrection.map { point ->
+                    EnergyGainPoint(point.mixMs, (previousAt(point.mixMs) + point.gainDb).coerceIn(-18.0, 12.0))
+                })
+                actions += "G4: measured local energy compensation; retained phrase geometry and source clock"
+            } else {
+                val dip = report.metrics["energyDipLu"] ?: 0.0
+                val spike = report.metrics["energySpikeLu"] ?: 0.0
+                val trim = (request.outTrack.loudSectionP90Lufs - request.inTrack.loudSectionP90Lufs)
+                    .takeIf { it.isFinite() }?.coerceIn(-9f, 9f) ?: 0f
+                move = move.copy(deckBAutoTrimDb = trim)
+                if (dip > 3.0) {
+                    val start = (candidate.approachMs.roundToLong() + 16 * beat).coerceAtMost(candidate.overlapDurationMs - beat)
+                    move = move.copy(bedCarry = InstrumentalBedCarry(start.coerceAtLeast(0), 16))
+                    candidate = candidate.copy(recipeParams = candidate.recipeParams + ("clubEngine" to 1.0))
+                    actions += "G4: Auto-Loop-Bed Rescue, last full-energy 4 bars; rechecked Deck B loud-section trim"
+                }
+                if (spike > 2.5 || (report.metrics["truePeakDbtp"] ?: -1.0) > -.95) {
+                    move = move.copy(wetReturnDb = move.wetReturnDb - 3f,
+                        energyCompensationDb = (move.energyCompensationDb - 1.5).coerceAtLeast(-6.0))
+                    actions += "G4: wet FX return -3 dB; tightened equal-power overlap; rechecked Deck B trim"
+                }
             }
         }
         if (report.gates[AcousticGate.G5_KICK_LOCK] == false && (report.metrics["kickLagSpreadMs"] ?: 0.0) <= 12) {
-            val lag = (report.metrics["kickLagMs"] ?: 0.0).roundToLong().coerceIn(-100, 100)
-            val cue = candidate.frozenEntryMs + lag
-            if (cue >= maxOf(request.inTrack.silentIntroEndMs, request.inTrack.recommendedCueInMs, request.inDecodeRangeMs?.startMs ?: 0L) &&
-                cue + candidate.overlapDurationMs - candidate.approachMs <= minOf(TrackSignalOps.safeInEndMs(request.inTrack),
-                    request.inDecodeRangeMs?.endMs ?: Long.MAX_VALUE) && abs(move.incomingCueOffsetMs + lag) <= 100
-            ) {
-                candidate = candidate.copy(frozenEntryMs = cue)
-                move = move.copy(incomingCueOffsetMs = move.incomingCueOffsetMs + lag)
-                actions += "G5: advanced the incoming source by $lag ms"
+            val lag = report.metrics["kickLagMs"] ?: 0.0
+            move = move.copy(incomingSourceNudgeMs = move.incomingSourceNudgeMs - lag)
+            candidate = candidate.copy(recipeParams = candidate.recipeParams + ("clubEngine" to 1.0))
+            actions += "G5: exact ${-lag} ms sample offset on incoming advancing knot"
+        } else if (report.gates[AcousticGate.G5_KICK_LOCK] == false) {
+            val technique = when (request.djLevel) {
+                DjLevel.FESTIVAL -> DjTechnique.LOOP_ROLL_DROP_SLAM
+                DjLevel.CLUB -> DjTechnique.DUB_ECHO_FREEZE
+                DjLevel.SUBTLE -> DjTechnique.CLEAN_PHRASE_HANDOVER
+            }
+            ClubEnginePlanner.pivot(request, candidate, technique)?.let {
+                candidate = it
+                move = requireNotNull(it.choreography)
+                actions += "G5: non-constant drift; sideways pivot to $technique"
             }
         }
         if (report.gates[AcousticGate.G6_HARMONY] == false) {
@@ -295,9 +340,10 @@ object ArchetypeChoreographer {
             if (shift != 0 && shift != candidate.outgoingPitchSemitones) {
                 candidate = candidate.copy(outgoingPitchSemitones = shift)
                 actions += "G6: nudged outgoing pitch by $shift semitones"
-            } else if (!move.harmonicWash && move.technique.family == DjArchetypeFamily.TEMPO_BRIDGE) {
-                move = move.copy(harmonicWash = true)
-                actions += "G6: washed out the outgoing harmonic bed"
+            } else {
+                move = move.copy(melodySwap = true)
+                candidate = candidate.copy(recipeParams = candidate.recipeParams + ("clubEngine" to 1.0))
+                actions += "G6: Melody Swap; carved outgoing other and LR4 high-mid above 650 Hz"
             }
         }
         return candidate.copy(choreography = move).takeIf { it != plan }

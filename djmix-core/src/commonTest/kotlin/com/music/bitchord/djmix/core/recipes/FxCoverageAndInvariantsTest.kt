@@ -150,7 +150,7 @@ class FxCoverageAndInvariantsTest {
     fun zeroStutterFxAcrossEntireEnabledCatalog() {
         val allRecipes = RecipeRegistry.all()
         val enabledRecipes = allRecipes.filter { it.enabled }
-        assertEquals(19, enabledRecipes.size)
+        assertEquals(20, enabledRecipes.size)
         for (recipe in enabledRecipes) {
             val steps = recipe.steps + recipe.noStemSteps
             assertFalse(
@@ -172,7 +172,7 @@ class FxCoverageAndInvariantsTest {
     fun noActiveRecipeUses16thRollStutter() {
         val allRecipes = RecipeRegistry.all()
         val enabledRecipes = allRecipes.filter { it.enabled }
-        assertEquals(19, enabledRecipes.size)
+        assertEquals(20, enabledRecipes.size)
         for (recipe in enabledRecipes) {
             val steps = recipe.steps + recipe.noStemSteps
             assertFalse(

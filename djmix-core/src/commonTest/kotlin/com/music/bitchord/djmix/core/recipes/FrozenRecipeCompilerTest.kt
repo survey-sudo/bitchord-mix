@@ -62,7 +62,7 @@ class FrozenRecipeCompilerTest {
     fun sameRecipeNoStemRetainsFrozenIdentitySelectedLevelAndGeometry() {
         val recipe = requireNotNull(RecipeRegistry.builtIn("S2"))
         val f = CanonicalFixture()
-        val plan = f.plan(recipe, DjLevel.FESTIVAL)
+        val plan = f.plan(recipe, DjLevel.CLUB)
         val normal = assertIs<MixOutcome.Ok<TransitionScriptV1>>(RecipeInterpreter.compileFrozen(recipe, plan, f.geometry,
             f.region(DeckTarget.OUT), f.region(DeckTarget.IN), fullStems(f))).value
         val noStem = assertIs<MixOutcome.Ok<TransitionScriptV1>>(RecipeInterpreter.compileFrozen(recipe, plan, f.geometry,
@@ -71,7 +71,7 @@ class FrozenRecipeCompilerTest {
         assertEquals(normal.generation, noStem.generation)
         assertEquals(normal.renderGeometry, noStem.renderGeometry)
         assertEquals("S2", plan.recipeId)
-        assertEquals(DjLevel.FESTIVAL, plan.djLevel)
+        assertEquals(DjLevel.CLUB, plan.djLevel)
         assertTrue(normal.envelopes.any { it.kind == EnvelopeKind.STEM_BASS })
         assertTrue(noStem.envelopes.any { it.kind == EnvelopeKind.LOW_DB })
 

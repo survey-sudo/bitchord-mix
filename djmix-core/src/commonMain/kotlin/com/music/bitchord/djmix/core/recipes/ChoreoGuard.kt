@@ -156,15 +156,16 @@ object ChoreoGuard {
         checkLoopBounds(script)?.let { return it }
         checkFxParams(script.fxParams, plan)?.let { return it }
 
-        val releaseSec = plan.overlapDurationMs / 1000.0
+        val releaseSec = (if (script.vc108Rack?.incoming?.tempoRamp != null) script.renderGeometry?.handoverMixSec else null)
+            ?: plan.overlapDurationMs / 1000.0
         val outStopSec = script.renderGeometry?.out?.stopAtMixSec
             ?: (script.outRegion.stopAtMixMs ?: plan.overlapDurationMs) / 1000.0
-        if (outStopSec < releaseSec - 1e-6) {
+        if (outStopSec < plan.overlapDurationMs / 1000.0 - 1e-6) {
             return "OUT stopAtMix (${outStopSec}s) precedes release (${releaseSec}s)"
         }
 
         return checkExecutionLanes(script, releaseSec, outStopSec, requireStemsOnStemLanes,
-            if (swapsBass) plan.barDurationMs / 4000.0 else null)
+            if (swapsBass && script.vc108Rack?.outgoing?.lanes.isNullOrEmpty()) plan.barDurationMs / 4000.0 else null)
     }
 
     /** Checks native lane/boundary invariants without inventing a plan for serialized replay. */

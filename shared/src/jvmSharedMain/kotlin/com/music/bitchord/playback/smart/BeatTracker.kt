@@ -26,6 +26,9 @@ import ai.onnxruntime.OnnxJavaType
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
+import com.music.bitchord.djmix.core.analysis.BeatGridVerifier
+import com.music.bitchord.djmix.core.analysis.BeatVerificationRequest
+import com.music.bitchord.djmix.core.analysis.BeatVerificationResult
 import java.io.File
 import java.nio.FloatBuffer
 import kotlin.math.abs
@@ -34,6 +37,7 @@ import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 import kotlinx.coroutines.CancellationException
 
 /**
@@ -181,11 +185,18 @@ class BeatTracker(
         onExecution: (Execution) -> Unit,
     ): Grid? = trackObserved(spectrogram, offsetSeconds, 0L, onExecution)
 
+    /** Records completed inference even when the audio has too few peaks for a grid. */
+    fun trackWithInference(
+        spectrogram: MelSpectrogram.Spectrogram,
+        onInference: (Execution, List<Double>) -> Unit,
+    ): Grid? = trackObserved(spectrogram, 0.0, 0L, null, onInference)
+
     private fun trackObserved(
         spectrogram: MelSpectrogram.Spectrogram,
         offsetSeconds: Double,
         melMs: Long,
         onExecution: ((Execution) -> Unit)?,
+        onInference: ((Execution, List<Double>) -> Unit)? = null,
     ): Grid? {
         synchronized(lock) {
         if (spectrogram.frames <= 0 || spectrogram.mels <= 0) return null
@@ -194,7 +205,7 @@ class BeatTracker(
         val beatLogits = FloatArray(spectrogram.frames)
         val downbeatLogits = FloatArray(spectrogram.frames)
         var coveredFrames = 0
-        val recordCoverage: ((Int) -> Unit)? = if (onExecution == null) null else { count -> coveredFrames = count }
+        val recordCoverage: ((Int) -> Unit)? = if (onExecution == null && onInference == null) null else { count -> coveredFrames = count }
         val inferStarted = System.currentTimeMillis()
         if (!infer(active.session, spectrogram, beatLogits, downbeatLogits, recordCoverage)) {
             if (!active.isFallback) {
@@ -220,6 +231,7 @@ class BeatTracker(
         val fps = MelSpectrogram.frameRate
         val beatFrames = pickPeaks(beatLogits)
         val beats = beatFrames.map { it / fps + offsetSeconds }
+        onInference?.invoke(Execution(active.tag, active.modelPath, NpuSession.describe(active.session), spectrogram.frames, coveredFrames), beats)
         if (beats.size < MIN_BEATS) return null
 
         val bpm = tempoFromBeats(beats)
@@ -659,5 +671,72 @@ class BeatTracker(
             val strength = 1 / (1 + exp(-(median(peakLogits) - 0.5)))
             return max(0.0, min(0.95, 0.35 + 0.4 * regular + 0.25 * strength))
         }
+    }
+}
+
+/**
+ * Production Beat This! grid verifier. It opens only `beat_this_final0_q8.onnx`
+ * (never Nirovi) and returns a grid the analyzer adopts when the call succeeds.
+ */
+class BeatThisGridVerifier(
+    private val modelPath: () -> String?,
+    private val inferenceThreads: () -> Int = { BeatTracker.DEFAULT_INTRA_OP_THREADS },
+) : BeatGridVerifier {
+    override val id: String = BeatGridVerifier.DEFAULT_MODEL_FILE
+
+    private val tracker by lazy {
+        BeatTracker(
+            modelPath = { modelPath().orEmpty() },
+            inferenceThreads = inferenceThreads,
+        )
+    }
+
+    override fun isAvailable(): Boolean {
+        val path = runCatching { modelPath() }.getOrNull() ?: return false
+        if (path.isBlank()) return false
+        val file = File(path)
+        return file.isFile && file.length() > 0L && file.name.contains("beat_this", ignoreCase = true)
+    }
+
+    override fun verify(request: BeatVerificationRequest): BeatVerificationResult {
+        if (!isAvailable() || request.pcmMono.isEmpty() || request.sampleRate <= 0) {
+            return BeatVerificationResult(
+                trusted = false,
+                confidence = request.gridConfidence,
+                note = "beat-this-unavailable",
+            )
+        }
+        val modelRate = 22_050.0
+        val pcm = if (abs(request.sampleRate - modelRate) < 0.5) {
+            request.pcmMono
+        } else {
+            MelSpectrogram.resample(request.pcmMono, request.sampleRate.toDouble(), modelRate)
+        }
+        if (pcm == null || pcm.isEmpty()) {
+            return BeatVerificationResult(false, request.gridConfidence, note = "beat-this-resample-failed")
+        }
+        val grid = runCatching { tracker.track(pcm) }.getOrNull()
+        if (grid == null || grid.beats.size < 4) {
+            return BeatVerificationResult(
+                trusted = false,
+                confidence = request.gridConfidence,
+                note = "beat-this-no-grid",
+            )
+        }
+        val beatsMs = grid.beats.map { (it * 1000.0).roundToLong() }
+        val downbeatsMs = if (grid.downbeats.isNotEmpty()) {
+            grid.downbeats.map { (it * 1000.0).roundToLong() }
+        } else {
+            val meter = grid.beatsPerBar.coerceIn(2, 12)
+            beatsMs.filterIndexed { index, _ -> index % meter == 0 }
+        }
+        return BeatVerificationResult(
+            trusted = true,
+            confidence = grid.beatConfidence.toFloat().coerceIn(0f, 1f),
+            adjustedBpm = grid.bpm.takeIf { it.isFinite() && it > 0.0 },
+            adjustedBeatsMs = beatsMs,
+            adjustedDownbeatsMs = downbeatsMs,
+            note = "beat-this-replaced",
+        )
     }
 }

@@ -98,8 +98,7 @@ class LastResortRecipeExclusionTest {
         )
         val refused = requireRefused(outcome)
         assertEquals(RefusalReason.CHOREOGRAPHY_UNAVAILABLE, refused.reason)
-        assertTrue(refused.detail.contains("No allowed last-resort recipe"), "detail=${refused.detail}")
-        assertTrue(outcome !is MixOutcome.Ok || (outcome as MixOutcome.Ok<TransitionPlanV1>).value.recipeId != "S4")
+        assertEquals("festival_disallows_last_resort", refused.detail)
     }
 
     @Test
@@ -114,14 +113,13 @@ class LastResortRecipeExclusionTest {
     }
 
     @Test
-    fun excludedC2StillPicksBeatmatchedS2_festival() {
-        val plan = requireOk(
+    fun excludedC2CannotUnlockFestivalClassicFallback() {
+        val refused = requireRefused(
             PairPlanner.planLastResortMusicalExit(
                 lastResortRequest(DjLevel.FESTIVAL, excludedRecipeIds = setOf("C2")),
             ),
         )
-        assertEquals("S2", plan.recipeId)
-        assertTrue(plan.isLastResort)
+        assertEquals("festival_disallows_last_resort", refused.detail)
     }
 
     @Test
@@ -144,12 +142,12 @@ class LastResortRecipeExclusionTest {
         )
         assertEquals("S2", club.recipeId)
 
-        val festival = requireOk(
+        val festival = requireRefused(
             PairPlanner.planLastResortMusicalExit(
                 lastResortRequest(DjLevel.FESTIVAL, excludedRecipeIds = setOf("S4")),
             ),
         )
-        assertEquals("S2", festival.recipeId)
+        assertEquals("festival_disallows_last_resort", festival.detail)
     }
 
     @Test
@@ -160,8 +158,8 @@ class LastResortRecipeExclusionTest {
         val club = requireOk(PairPlanner.planLastResortMusicalExit(lastResortRequest(DjLevel.CLUB, emptySet())))
         assertEquals("S2", club.recipeId)
 
-        val festival = requireOk(PairPlanner.planLastResortMusicalExit(lastResortRequest(DjLevel.FESTIVAL, emptySet())))
-        assertEquals("S2", festival.recipeId)
+        val festival = requireRefused(PairPlanner.planLastResortMusicalExit(lastResortRequest(DjLevel.FESTIVAL, emptySet())))
+        assertEquals("festival_disallows_last_resort", festival.detail)
     }
 
     @Test
@@ -196,11 +194,11 @@ class LastResortRecipeExclusionTest {
         )
         assertEquals("S2", club.recipeId)
 
-        val festival = requireOk(
+        val festival = requireRefused(
             PairPlanner.planLastResortMusicalExit(
                 lastResortRequest(DjLevel.FESTIVAL, excludedRecipeIds = setOf("C2", "S4")),
             ),
         )
-        assertEquals("S2", festival.recipeId)
+        assertEquals("festival_disallows_last_resort", festival.detail)
     }
 }

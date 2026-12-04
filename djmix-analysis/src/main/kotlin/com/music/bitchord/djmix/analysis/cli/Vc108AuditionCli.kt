@@ -39,7 +39,8 @@ internal object Vc108AuditionCli {
         1
     }
 
-    private data class Deck(val analysis: TrackAnalysisV3, val pcm: WavReader.Stereo)
+    private data class Deck(val analysis: TrackAnalysisV3, val pcm: WavReader.Stereo,
+        val stems: Map<StemKind, WavReader.Stereo> = emptyMap())
 
     private fun deck(options: Map<String, String>, side: String): Deck {
         val analysis = auditionJson.decodeFromString<TrackAnalysisV3>(File(options.required("$side-analysis")).readText())
@@ -48,12 +49,24 @@ internal object Vc108AuditionCli {
         require(PcmIdentity.stereo(pcm) == analysis.contentHash && abs(pcm.frames / 48.0 - analysis.durationMs) <= 1.0) {
             "$side WAV does not match the analysis PCM identity or duration"
         }
-        return Deck(analysis, pcm)
+        val stems = options["$side-synthetic-stems"]?.let { path ->
+            val manifest = Json.parseToJsonElement(File(path).readText()).jsonObject
+            require(manifest.getValue("fixture").jsonPrimitive.content == "synthetic-separated-components" &&
+                manifest.getValue("sourcePcmSha256").jsonPrimitive.content == analysis.contentHash &&
+                manifest.getValue("frameCount").jsonPrimitive.int == pcm.frames &&
+                manifest.getValue("sampleRateHz").jsonPrimitive.int == RATE) { "Synthetic stem source identity differs" }
+            manifest.getValue("stems").jsonObject.map { (kind, file) ->
+                StemKind.valueOf(kind) to WavReader.readStereoPcm(File(file.jsonPrimitive.content), RATE).also {
+                    require(it.frames == pcm.frames) { "Stem $kind does not cover the source PCM" }
+                }
+            }.toMap().also { require(it.keys == StemKind.entries.toSet()) { "Four real fixture components required" } }
+        }.orEmpty()
+        return Deck(analysis, pcm, stems)
     }
 
     private fun export(options: Map<String, String>) {
         val allowed = setOf("pair-id", "style", "out-analysis", "in-analysis", "out-wav", "in-wav", "out-dir",
-            "renderer", "position-ms", "out-genre", "in-genre")
+            "renderer", "position-ms", "out-genre", "in-genre", "out-synthetic-stems", "in-synthetic-stems", "generation", "recent-techniques")
         require(options.keys.all { it in allowed }) { "Unknown vc108 options: ${options.keys - allowed}" }
         val pairId = options.required("pair-id")
         val level = DjLevel.valueOf(options.required("style").uppercase())
@@ -62,35 +75,38 @@ internal object Vc108AuditionCli {
         val prepare = TimeSource.Monotonic.markNow()
         val out = deck(options, "out")
         val incoming = deck(options, "in")
-        val request = PlannerRequest(1, out.analysis, incoming.analysis, djLevel = level,
+        var probeNumber = 0
+        val provider = renderer?.let { bin -> AcousticProbeProvider { req, candidate ->
+            val attempt = File(dir, "native-probes/${probeNumber++}")
+            writeJsonAtomically(File(attempt, "candidate.plan.json"), auditionJson.encodeToString(TransitionPlanV1.serializer(), candidate))
+            try {
+                val compiled = compileCandidate(candidate, req, out, incoming, attempt)
+                val probeScript = File(attempt, "probe.script.json")
+                writeJsonAtomically(probeScript, JsonObject(compiled.json + ("acousticProbeOnly" to JsonPrimitive(true))).toString())
+                val probeFile = File(attempt, "probe.json")
+                execute(bin, probeScript, probeFile, File(attempt, "probe.log"))
+                val probe = decodeProbe(probeFile.readText())
+                val report = AcousticMixVerifier.verify(req, candidate, AcousticProbeProvider { _, _ -> probe })
+                writeJsonAtomically(File(attempt, "native-verdict.json"), auditionJson.encodeToString(AcousticVerificationReport.serializer(), report))
+                probe
+            } finally {
+                // Retain evidence, including failed geometry; release reproducible raw regions.
+                attempt.listFiles()?.filter { it.extension == "f32" }?.forEach { check(it.delete()) { "Cannot remove probe scratch ${it.name}" } }
+            }
+        } }
+        require(out.stems.isEmpty() == incoming.stems.isEmpty()) { "Fixture stems must be supplied for both decks" }
+        val request = PlannerRequest(options["generation"]?.toLong() ?: 1, out.analysis, incoming.analysis, djLevel = level,
             positionMs = options["position-ms"]?.toLong() ?: 0, outGenus = options["out-genre"], inGenus = options["in-genre"],
-            preferNoStemVariant = true)
+            preferNoStemVariant = out.stems.isEmpty(), acousticProbeProvider = provider,
+            recentTechniques = options["recent-techniques"]?.split(',')?.map { DjTechnique.valueOf(it) }.orEmpty())
         val portfolio = PairPlanner.planPortfolio(request, BuiltInRecipeCatalog.mergeOverrides(RecipeRegistry.all()))
         writeJsonAtomically(File(dir, "portfolio.json"), auditionJson.encodeToString(TransitionPortfolio.serializer(), portfolio))
         val winner = checkNotNull(portfolio.winner) { "Portfolio refused ${portfolio.refusalReason}: ${portfolio.refusalDetail}" }
-        val recipe = checkNotNull(RecipeRegistry.byId(winner.recipeId)) { "Portfolio winner recipe missing: ${winner.recipeId}" }
-        val material = AuditionPlanDriver.materialize(winner, recipe,
-            TrackAnalysisV3Mapper.fromV3(out.analysis), TrackAnalysisV3Mapper.fromV3(incoming.analysis),
-            TrackAnalysisV3Mapper.toSongMap(out.analysis), TrackAnalysisV3Mapper.toSongMap(incoming.analysis),
-            out.pcm, incoming.pcm, request.positionMs, stemsExpected = false, freezeVc108Rates = true)
-        val plan = material.plan
-        val outPath = AuditionPlanDriver.writeSlice(out.pcm, material.geometry.out, File(dir, "out.f32"))
-        val inPath = AuditionPlanDriver.writeSlice(incoming.pcm, material.geometry.inbound, File(dir, "in.f32"))
-        val noStemVariant = recipe.requirements.requiredStems.isNotEmpty() || recipe.requirements.minStemCount > 0
-        val compiled = requireOk(RecipeInterpreter.compileFrozen(recipe, plan, material.geometry,
-            material.outRegion.copy(pcmPath = outPath.path), material.inRegion.copy(pcmPath = inPath.path),
-            useNoStemVariant = noStemVariant), "compileFrozen")
-        val script = requireOk(ScriptExecutionGuard.validateFrozen(compiled, plan), "canonical execution guard")
+        val compiled = compileCandidate(winner, request, out, incoming, dir)
+        val plan = compiled.plan
+        val script = compiled.script
         val contract = auditionJson.encodeToJsonElement(TransitionScriptV1.serializer(), script).jsonObject
-        val json = buildJsonObject {
-            contract.forEach { (key, value) -> if (key != "vc108Rack") put(key, value) }
-            script.vc108Rack?.let { put("vc108Rack", hostRack(it)) }
-            put("engine", ENGINE_VERSION)
-            put("recipeId", plan.recipeId)
-            put("djLevel", level.name)
-            put("stemMode", "dry")
-            put("assetHashes", buildJsonObject { for (file in listOf(outPath, inPath)) put(file.path, PcmIdentity.file(file)) })
-        }
+        val json = compiled.json
         val scriptFile = File(dir, "script.json")
         writeJsonAtomically(scriptFile, json.toString())
         writeJsonAtomically(File(dir, "script.contract.json"), contract.toString())
@@ -110,6 +126,9 @@ internal object Vc108AuditionCli {
             put("overlapDurationMs", plan.overlapDurationMs); put("hasVc108Rack", script.vc108Rack != null)
             put("classicFallback", script.vc108Rack == null || actualTechnique == null || plan.isLastResort)
             put("portfolioCandidateCount", portfolio.candidates.size)
+            put("stemCount", script.stems.size); put("stemMode", if (script.stems.isEmpty()) "dry" else "synthetic-separated")
+            put("recentTechniques", buildJsonArray { request.recentTechniques.forEach { add(it.name) } })
+            put("beatMatched", winner.choreography?.beatMatched == true)
             put("frozenExitMs", plan.frozenExitMs); put("frozenEntryMs", plan.frozenEntryMs)
             put("minSafeExitMs", out.analysis.minSafeExitMs); put("prepare_wall_ms", prepareMs)
             put("acousticVerification", acousticScore(planner, evidence?.report))
@@ -119,6 +138,43 @@ internal object Vc108AuditionCli {
     }
 
     private data class NativeEvidence(val report: AcousticVerificationReport, val metrics: JsonObject)
+
+    private data class HostCandidate(val plan: TransitionPlanV1, val script: TransitionScriptV1, val json: JsonObject)
+
+    private fun compileCandidate(candidate: TransitionPlanV1, request: PlannerRequest, out: Deck, incoming: Deck, dir: File): HostCandidate {
+        val recipe = checkNotNull(RecipeRegistry.byId(candidate.recipeId)) { "Candidate recipe missing: ${candidate.recipeId}" }
+        val material = AuditionPlanDriver.materialize(candidate, recipe,
+            TrackAnalysisV3Mapper.fromV3(out.analysis), TrackAnalysisV3Mapper.fromV3(incoming.analysis),
+            TrackAnalysisV3Mapper.toSongMap(out.analysis), TrackAnalysisV3Mapper.toSongMap(incoming.analysis),
+            out.pcm, incoming.pcm, request.positionMs, stemsExpected = out.stems.isNotEmpty(), freezeVc108Rates = true)
+        val plan = material.plan
+        writeJsonAtomically(File(dir, "geometry.json"), auditionJson.encodeToString(RenderGeometryV1.serializer(), material.geometry))
+        val outPath = AuditionPlanDriver.writeSlice(out.pcm, material.geometry.out, File(dir, "out.f32"))
+        val inPath = AuditionPlanDriver.writeSlice(incoming.pcm, material.geometry.inbound, File(dir, "in.f32"))
+        val stems = listOf(DeckTarget.OUT to out, DeckTarget.IN to incoming).flatMap { (target, deck) ->
+            val setup = if (target == DeckTarget.OUT) material.geometry.out else material.geometry.inbound
+            val region = if (target == DeckTarget.OUT) material.outRegion else material.inRegion
+            deck.stems.map { (kind, audio) ->
+                val path = AuditionPlanDriver.writeSlice(audio, setup, File(dir, "$target.$kind.f32"))
+                StemRegionRef(target, kind, deck.analysis.trackId, region.startMs, region.endMs, path.path, RATE)
+            }
+        }
+        val compiled = requireOk(RecipeInterpreter.compileFrozen(recipe, plan, material.geometry,
+            material.outRegion.copy(pcmPath = outPath.path), material.inRegion.copy(pcmPath = inPath.path),
+            stems = stems, useNoStemVariant = stems.isEmpty() &&
+                (recipe.requirements.requiredStems.isNotEmpty() || recipe.requirements.minStemCount > 0)), "compileFrozen")
+        val script = requireOk(ScriptExecutionGuard.validateFrozen(compiled, plan), "canonical execution guard")
+        val contract = auditionJson.encodeToJsonElement(TransitionScriptV1.serializer(), script).jsonObject
+        val json = buildJsonObject {
+            put("standaloneAudition", true)
+            contract.forEach { (key, value) -> if (key != "vc108Rack") put(key, value) }
+            script.vc108Rack?.let { put("vc108Rack", hostRack(it)) }
+            put("engine", ENGINE_VERSION); put("recipeId", plan.recipeId); put("djLevel", plan.djLevel.name)
+            put("stemMode", if (stems.isEmpty()) "dry" else "synthetic-separated")
+            put("assetHashes", buildJsonObject { for (file in listOf(outPath, inPath) + stems.map { File(it.pcmPath!!) }) put(file.path, PcmIdentity.file(file)) })
+        }
+        return HostCandidate(plan, script, json)
+    }
 
     internal fun hostRack(rack: Vc108RackConfig): JsonObject = buildJsonObject {
         val settings = auditionJson.encodeToJsonElement(Vc108RackConfig.serializer(), rack).jsonObject
@@ -164,17 +220,22 @@ internal object Vc108AuditionCli {
         execute(renderer, probeScript, probeFile, File(dir, "probe.log"))
         val probeMs = probeTime.elapsedNow().inWholeMilliseconds
         val native = decodeProbe(probeFile.readText())
-        require(native.windows.first().startFrame == 0L && native.windows.last().let { it.startFrame + it.frameCount } == pcm.frames.toLong()) {
+        val mixWindows = native.windows.filter { it.contextFlag == 0.0 }
+        require(mixWindows.first().startFrame == 0L && mixWindows.last().let { it.startFrame + it.frameCount } == pcm.frames.toLong()) {
             "Native probe does not cover the same timeline as the rendered WAV"
         }
-        val report = AcousticMixVerifier.verify(request, plan, AcousticProbeProvider { _, _ -> native })
-        val windows = native.windows.filter { it.startFrame * 1000 < plan.overlapDurationMs * RATE }
+        val measured = AcousticMixVerifier.verify(request, plan, AcousticProbeProvider { _, _ -> native })
+        val report = measured.copy(repairsApplied = plan.acousticVerification?.repairsApplied.orEmpty(),
+            repairPasses = plan.acousticVerification?.repairPasses ?: 0,
+            verdict = if (measured.passed && (plan.acousticVerification?.repairPasses ?: 0) > 0) AcousticVerdict.REPAIRED else measured.verdict)
+        val windows = mixWindows.filter { it.startFrame * 1000 < plan.overlapDurationMs * RATE }
         val metrics = buildJsonObject {
-            put("true_peak_dbtp", native.windows.maxOf { it.truePeakDbtp })
+            put("true_peak_dbtp", mixWindows.maxOf { it.truePeakDbtp })
             put("lufs_dip_db", report.metrics["energyDipLu"])
             put("lufs_spike_db", report.metrics["energySpikeLu"])
-            put("vocal_cut_margin_db", JsonNull); put("dual_vocal_overlap_ms", JsonNull)
-            put("summed_sub_bass_peak_db", JsonNull); put("summed_sub_bass_dip_db", JsonNull)
+            put("vocal_cut_margin_db", -20.0 - report.metrics.getValue("outVocalNearCutDbfs"))
+            put("dual_vocal_overlap_ms", report.metrics["dualVocalMs"])
+            put("summed_sub_bass_delta_db", report.metrics["subBassDeltaDb"])
             put("deck_sub_bass_peak_dbfs", buildJsonArray {
                 add(db(windows.maxOf { it.outgoingSubBassRms })); add(db(windows.maxOf { it.incomingSubBassRms }))
             })
@@ -187,11 +248,8 @@ internal object Vc108AuditionCli {
         return NativeEvidence(report, metrics)
     }
 
-    private fun acousticScore(planner: AcousticVerificationReport, native: AcousticVerificationReport?): JsonObject = buildJsonObject {
-        val unmeasured = if (native == null) AcousticGate.entries.toSet() else native.unavailableEvidence + setOf(
-            AcousticGate.G1_PHRASE, AcousticGate.G2_DUAL_VOCAL, AcousticGate.G3_SUB_BASS,
-            AcousticGate.G5_KICK_LOCK, AcousticGate.G6_HARMONY,
-        )
+    internal fun acousticScore(planner: AcousticVerificationReport, native: AcousticVerificationReport?): JsonObject = buildJsonObject {
+        val unmeasured = native?.unavailableEvidence ?: AcousticGate.entries.toSet()
         put("planner", auditionJson.encodeToJsonElement(AcousticVerificationReport.serializer(), planner))
         put("nativeVerifier", native?.let { auditionJson.encodeToJsonElement(AcousticVerificationReport.serializer(), it) } ?: JsonNull)
         put("gates", buildJsonObject {
@@ -203,10 +261,9 @@ internal object Vc108AuditionCli {
             unmeasured.isNotEmpty() -> "INCOMPLETE_EVIDENCE"
             else -> native.verdict.name
         })
-        put("repairPasses", planner.repairPasses)
+        put("repairPasses", native?.repairPasses ?: planner.repairPasses)
         put("unavailableEvidence", buildJsonArray { unmeasured.sortedBy { it.ordinal }.forEach { add(it.name) } })
-        put("limitations", "Dry native vocal taps cannot separate singers; no summed bass, kick lag, harmonic roughness or pre-transition LUFS in host ABI. " +
-            "Native verifier may use V3 baseline/grid/chroma; no native repair or APK/SCNet validation was performed.")
+        put("limitations", "Dry vocal guides use calibrated band-filtered PCM. Host measurement does not establish APK/SCNet or device performance.")
     }
 
     private fun execute(renderer: File, script: File, output: File, log: File): String {
@@ -222,6 +279,7 @@ internal object Vc108AuditionCli {
         val root = Json.parseToJsonElement(text).jsonObject
         val rate = root.getValue("sampleRateHz").jsonPrimitive.int
         require(rate == RATE)
+        require(root.getValue("probeStride").jsonPrimitive.int == AcousticProbeWindow.NATIVE_STRIDE)
         val packed = root.getValue("windows").jsonArray.flatMap { item ->
             val row = item.jsonObject
             val start = row.getValue("startFrame").jsonPrimitive.long
@@ -229,13 +287,20 @@ internal object Vc108AuditionCli {
             require(start in -(1L shl 48)..(1L shl 48) && frames in 1..(rate / 10)) { "Invalid native probe window geometry" }
             buildList {
                 add(start.toDouble()); add(frames.toDouble())
-                for (key in listOf("dryRms", "vocalRms", "subBassRms", "kickOnsetPeak")) {
+                fun pair(key: String) {
                     val pair = row.getValue(key).jsonArray
                     require(pair.size == 2) { "Expected OUT/IN native taps for $key" }
                     addAll(pair.map { it.jsonPrimitive.double.also { value -> require(value >= 0) } })
                 }
-                add(row.getValue("summedLufs").jsonPrimitive.double)
-                add(row.getValue("truePeakDbtp").jsonPrimitive.double)
+                pair("dryRms"); pair("vocalRms"); pair("subBassRms")
+                add(row.getValue("summedSubBassRms").jsonPrimitive.double)
+                pair("kickOnsetPeak")
+                val lag = row.getValue("kickLagMs")
+                add(if (lag == JsonNull) Double.NaN else lag.jsonPrimitive.double)
+                add(row.getValue("harmonicRoughness").jsonPrimitive.double)
+                add(row.getValue("masterShortTermLufs").jsonPrimitive.double)
+                add(row.getValue("masterTruePeakDbtp").jsonPrimitive.double)
+                add(row.getValue("contextFlag").jsonPrimitive.double)
             }
         }
         val windows = AcousticProbeWindow.decodeNative(packed.toDoubleArray())

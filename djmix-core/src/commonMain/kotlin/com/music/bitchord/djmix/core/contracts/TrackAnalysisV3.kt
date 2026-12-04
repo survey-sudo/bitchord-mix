@@ -157,6 +157,13 @@ data class TrackAnalysisV3(
      * unless the intro is > 24 s of bare DJ beat-loop. 0 = unknown.
      */
     val recommendedCueInMs: Long = 0L,
+    /** Breath pockets from the vocal stem or the 250 Hz–4 kHz guide. Empty when unknown. */
+    val breathPocketsMs: List<TimeRangeMs> = emptyList(),
+    /**
+     * Loud-section 90th-percentile short-term LUFS. Missing JSON decodes as
+     * [integratedLufs], so a quiet intro cannot be mistaken for the chorus level.
+     */
+    val loudSectionP90Lufs: Float = integratedLufs,
 ) {
     init {
         require(schema == 3) { "TrackAnalysisV3 requires schema == 3, got $schema" }

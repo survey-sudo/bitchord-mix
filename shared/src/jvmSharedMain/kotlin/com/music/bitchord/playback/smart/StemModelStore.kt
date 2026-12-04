@@ -27,8 +27,11 @@ import java.util.concurrent.ConcurrentHashMap
 /** Matches the native `bitchord::stems::Layout` values. */
 enum class StemLayout(val native: Int) { SCNET_CAC(0), UMX_MAGNITUDE(1) }
 
-/** Quality SCNet stays the default. Turbo-Stem is an optional lighter 4-stem download. */
-enum class StemModelTier { QUALITY_SCNET, TURBO_LIGHT }
+/**
+ * Stage A is the pinned vocal/residual UMX graph. Stage B is the pinned SCNet
+ * 4-stem graph. Unpinned placeholders are not tiers.
+ */
+enum class StemModelTier { VOCALS_UMXHQ, QUALITY_SCNET }
 
 /**
  * One weight file. [sha256] empty = not pinned yet (only usable with
@@ -137,32 +140,42 @@ object StemModels {
     )
 
     /**
-     * Optional downloadable lightweight 4-stem model (band_scnet / moises_light).
-     * The SHA-256 slot is empty until a release pin is filled in; an installed file is
-     * accepted only when its hash matches the slot. Missing or rejected files fall back
-     * to [SCNET_INT8].
+     * Stage A: pinned vocals-only Open-Unmix graph. Residual is `mix - vocals`.
+     * Drums and bass stay on Stage B ([SCNET_INT8]); the unpinned UMX side files
+     * in [UMXHQ4_INT8] are not a selectable tier.
      */
-    val TURBO_LIGHT = StemModelSpec(
-        id = "turbo-stem-4",
-        cacheTag = "turbo1",
-        layout = StemLayout.SCNET_CAC,
-        frames = 256,
-        segmentSamples = 261_120,
-        normalize = true,
-        baseConfidence = 0.75f,
+    val VOCALS_UMXHQ = StemModelSpec(
+        id = "umxhq-vocals-int8",
+        cacheTag = "umxhq-vox",
+        layout = StemLayout.UMX_MAGNITUDE,
+        frames = 960,
+        segmentSamples = 0,
+        normalize = false,
+        baseConfidence = 0.72f,
         files = listOf(
             StemModelFile(
-                fileName = "turbo_stem.int8.onnx",
-                sha256 = "",
-                bytes = 0L,
-                url = null,
-                licence = "optional lightweight 4-stem (band_scnet / moises_light); fallback scnet.int8.onnx",
+                fileName = "vocals_umxhq_int8.onnx",
+                sha256 = "a2be987b55a29bc149d3a6ae99b08175d81f85ee292a8ea21f96c3a473bc94cb",
+                bytes = 9_054_206L,
+                url = "https://github.com/survey-sudo/bitchord-mix/releases/download/models-v1/vocals_umxhq_int8.onnx",
+                licence = "MIT (sigsep/open-unmix-pytorch umxhq)",
             ),
         ),
     )
 
-    val candidates: List<StemModelSpec> = listOf(SCNET_INT8, SCNET_DYN_INT8, UMXHQ4_INT8, TURBO_LIGHT)
+    /** Pinned graphs only. [SCNET_DYN_INT8] and partial UMX files stay off this list. */
+    val candidates: List<StemModelSpec> = listOf(SCNET_INT8, VOCALS_UMXHQ)
 }
+
+/** True when every file has a non-empty SHA-256 and a positive pinned length. */
+fun StemModelSpec.isPinned(): Boolean =
+    files.isNotEmpty() && files.all { it.sha256.isNotBlank() && it.bytes > 0L }
+
+/** Stage A vocal split and Stage B 4-stem upgrade, each null until its pin resolves on disk. */
+data class TwoStageStemModels(
+    val stageA: Pair<StemModelSpec, List<File>>?,
+    val stageB: Pair<StemModelSpec, List<File>>?,
+)
 
 /** Same catalogue entry with a filled SHA-256 verification slot (and optional byte length). */
 fun StemModelSpec.withVerification(sha256: String, bytes: Long = this.files.firstOrNull()?.bytes ?: 0L): StemModelSpec {
@@ -226,26 +239,40 @@ class StemModelStore(
     private val verified = ConcurrentHashMap<String, String>()
 
     /**
-     * Resolves [tier]. [StemModelTier.QUALITY_SCNET] is the pinned default.
-     * [StemModelTier.TURBO_LIGHT] is used only when its SHA-256 slot verifies; otherwise
-     * the store returns [StemModels.SCNET_INT8] when that file is installed.
+     * Resolves one pinned tier. [StemModelTier.VOCALS_UMXHQ] is Stage A.
+     * [StemModelTier.QUALITY_SCNET] is Stage B. An unpinned spec never resolves.
      */
     fun resolveTier(
         tier: StemModelTier,
-        turbo: StemModelSpec = StemModels.TURBO_LIGHT,
+        vocals: StemModelSpec = StemModels.VOCALS_UMXHQ,
         quality: StemModelSpec = StemModels.SCNET_INT8,
     ): Pair<StemModelSpec, List<File>>? = when (tier) {
-        StemModelTier.TURBO_LIGHT -> resolve(turbo)?.let { turbo to it } ?: resolve(quality)?.let { quality to it }
-        StemModelTier.QUALITY_SCNET -> resolve(quality)?.let { quality to it }
+        StemModelTier.VOCALS_UMXHQ -> pinnedResolve(vocals)
+        StemModelTier.QUALITY_SCNET -> pinnedResolve(quality)
     }
 
-    /** The first spec whose files are all present and verified, with its files in open order. */
+    /** Stage A (`vocals_umxhq_int8.onnx`) then Stage B (`scnet.int8.onnx`). Either side may be absent. */
+    fun resolveTwoStage(
+        stageA: StemModelSpec = StemModels.VOCALS_UMXHQ,
+        stageB: StemModelSpec = StemModels.SCNET_INT8,
+    ): TwoStageStemModels = TwoStageStemModels(
+        stageA = pinnedResolve(stageA),
+        stageB = pinnedResolve(stageB),
+    )
+
+    /** The first pinned spec whose files are all present and verified, in open order. */
     fun firstReady(candidates: List<StemModelSpec> = StemModels.candidates): Pair<StemModelSpec, List<File>>? {
         for (spec in candidates) {
-            val files = resolve(spec) ?: continue
-            return spec to files
+            val ready = pinnedResolve(spec) ?: continue
+            return ready
         }
         return null
+    }
+
+    private fun pinnedResolve(spec: StemModelSpec): Pair<StemModelSpec, List<File>>? {
+        if (!spec.isPinned()) return null
+        val files = resolve(spec) ?: return null
+        return spec to files
     }
 
     /** All of [spec]'s files, verified, or null when any is missing or fails its hash. No network. */

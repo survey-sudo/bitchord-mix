@@ -202,6 +202,7 @@ internal class VisualFeedPublisher(private val host: VisualFeedPublisherHost) {
                     actualDeckOverlapMs = described.facts.overlapMs,
                     cleanHandover = described.overlapCopy == "Clean Handover",
                     heroUpgradeOpen = described.facts.heroUpgradeOpen,
+                    nativeSessionReady = mState is MixState.Ready,
                     portfolioRecipeIds = pairSnap?.portfolioCandidates?.map { it.recipeId } ?: cur.portfolioRecipeIds,
                     effects = resolvedEffects,
                     fxCount = if (resolvedEffects.isNotEmpty()) resolvedEffects.size else cur.fxCount,
@@ -416,6 +417,8 @@ internal class VisualFeedPublisher(private val host: VisualFeedPublisherHost) {
             bassSwap = plan?.choreography?.bassSwap == true,
             gates = plan?.acousticVerification?.gates.orEmpty(),
             unavailableGates = plan?.acousticVerification?.unavailableEvidence.orEmpty(),
+            acousticReport = plan?.acousticVerification,
+            djLevel = plan?.djLevel ?: com.music.bitchord.djmix.core.contracts.DjLevel.SUBTLE,
             rawDiagnostics = diagnostics,
         )
     }

@@ -88,14 +88,13 @@ import kotlin.math.roundToInt
 internal fun mixNowPermitted(
     canMixNow: Boolean,
     phase: MixInspectorPhase?,
-    heroUpgradeOpen: Boolean,
-    safeTierReady: Boolean,
+    nativeSessionReady: Boolean,
 ): Boolean {
     if (phase == MixInspectorPhase.ARMED || phase == MixInspectorPhase.RUNNING || phase == MixInspectorPhase.DONE) {
         return false
     }
     if (canMixNow) return true
-    return safeTierReady && (heroUpgradeOpen || phase == MixInspectorPhase.PREPARED ||
+    return nativeSessionReady && (phase == MixInspectorPhase.PREPARED ||
         phase == MixInspectorPhase.STEMMING || phase == MixInspectorPhase.BUILDING)
 }
 
@@ -167,12 +166,10 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
      */
     fun triggerMixNow(view: MixTransitionView?): Boolean {
         val inspector = MixInspectorFeed.state.value
-        val safeTierReady = inspector?.engineTierLabel == "Native LR4 EQ"
         if (view == null || !mixNowPermitted(
                 canMixNow = view.canMixNow,
                 phase = inspector?.phase,
-                heroUpgradeOpen = inspector?.heroUpgradeOpen == true,
-                safeTierReady = safeTierReady,
+                nativeSessionReady = inspector?.nativeSessionReady == true,
             )
         ) return false
         val targetMs = view.mixNowTargetMs ?: return false
@@ -201,6 +198,11 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
             }
             if (controller.currentPosition >= targetMs) {
                 showMessage("Transition is already within 4 bars")
+                return@launch
+            }
+            val key = inspector?.key
+            if (key == null || !MixInspectorFeed.requestMixNow(key)) {
+                showMessage("The four-bar mix is still preparing")
                 return@launch
             }
             controller.seekTo(targetMs)

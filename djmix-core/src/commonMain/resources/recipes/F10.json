@@ -1,8 +1,8 @@
 {
   "schema": 2,
   "id": "F10",
-  "name": "Echo freeze",
-  "description": "Stutter-freeze echo on the final beat launching cleanly into the drop",
+  "name": "Polyrhythmic Drop Bridge",
+  "description": "3:2 or half/double lock with a tempo-locked echo into the drop",
   "level": "FESTIVAL",
   "family": "FX",
   "abruptness": "PUNCHY",
@@ -22,9 +22,7 @@
     "minStemCount": 0,
     "minGridConfidence": 0.5,
     "minOverlapBars": 4.0,
-    "requiredCapabilities": [
-      "STUTTER"
-    ],
+    "requiredCapabilities": [],
     "requiresTempoOrGenreJump": false
   },
   "lengthOptionsBars": [
@@ -69,113 +67,9 @@
     {
       "type": "configure_fx",
       "deck": "OUT",
-      "fx": "LOOP",
-      "params": {
-        "bars": 2.0,
-        "seamCrossfadeMs": 8.0,
-        "holdPhrases": 0.0
-      }
-    },
-    {
-      "type": "configure_fx",
-      "deck": "OUT",
-      "fx": "ROLL",
-      "params": {
-        "totalBeats": 8.0,
-        "hpfStartHz": 200.0,
-        "hpfEndHz": 2000.0,
-        "boostDb": 2.0,
-        "stopOnDownbeat": 1.0
-      },
-      "startTime": {
-        "anchor": "SWAP_BACK_ZERO",
-        "param": 2.0
-      },
-      "endTime": {
-        "anchor": "SWAP"
-      }
-    },
-    {
-      "type": "lane_curve",
-      "deck": "OUT",
-      "kind": "HIGH_PASS_HZ",
-      "shape": "EXPONENTIAL",
-      "points": [
-        {
-          "time": {
-            "anchor": "ZERO"
-          },
-          "value": 20.0
-        },
-        {
-          "time": {
-            "anchor": "SWAP_BACK_ZERO",
-            "param": 2.0
-          },
-          "value": 200.0
-        },
-        {
-          "time": {
-            "anchor": "SWAP",
-            "offsetSec": -0.02,
-            "minAt": "ZERO"
-          },
-          "value": 2000.0
-        }
-      ]
-    },
-    {
-      "type": "configure_fx",
-      "deck": "OUT",
-      "fx": "GATE",
-      "requiredCap": "STUTTER",
-      "params": {
-        "divisionStepsPerBeat": -4.0,
-        "swing": 0.0,
-        "isStutter": 1.0,
-        "depthPeak": 0.5,
-        "rampBars": 1.0
-      },
-      "flag": true,
-      "wetCurve": [
-        {
-          "time": {
-            "anchor": "SWAP",
-            "offsetBeats": -1.5,
-            "minAt": "ZERO"
-          },
-          "value": 0.0
-        },
-        {
-          "time": {
-            "anchor": "SWAP",
-            "offsetBeats": -1.0,
-            "minAt": "ZERO"
-          },
-          "value": 0.5
-        },
-        {
-          "time": {
-            "anchor": "SWAP",
-            "offsetSec": -0.02,
-            "minAt": "ZERO"
-          },
-          "value": 0.5
-        },
-        {
-          "time": {
-            "anchor": "SWAP"
-          },
-          "value": 0.0
-        }
-      ]
-    },
-    {
-      "type": "configure_fx",
-      "deck": "OUT",
       "fx": "ECHO",
       "params": {
-        "delayBeats": 0.5,
+        "delayBeats": 0.75,
         "feedback": 0.65,
         "wet": 0.5,
         "wetHpfHz": 250.0,
@@ -278,113 +172,9 @@
     {
       "type": "configure_fx",
       "deck": "OUT",
-      "fx": "LOOP",
-      "params": {
-        "bars": 2.0,
-        "seamCrossfadeMs": 8.0,
-        "holdPhrases": 0.0
-      }
-    },
-    {
-      "type": "configure_fx",
-      "deck": "OUT",
-      "fx": "ROLL",
-      "params": {
-        "totalBeats": 8.0,
-        "hpfStartHz": 200.0,
-        "hpfEndHz": 2000.0,
-        "boostDb": 2.0,
-        "stopOnDownbeat": 1.0
-      },
-      "startTime": {
-        "anchor": "SWAP_BACK_ZERO",
-        "param": 2.0
-      },
-      "endTime": {
-        "anchor": "SWAP"
-      }
-    },
-    {
-      "type": "lane_curve",
-      "deck": "OUT",
-      "kind": "HIGH_PASS_HZ",
-      "shape": "EXPONENTIAL",
-      "points": [
-        {
-          "time": {
-            "anchor": "ZERO"
-          },
-          "value": 20.0
-        },
-        {
-          "time": {
-            "anchor": "SWAP_BACK_ZERO",
-            "param": 2.0
-          },
-          "value": 200.0
-        },
-        {
-          "time": {
-            "anchor": "SWAP",
-            "offsetSec": -0.02,
-            "minAt": "ZERO"
-          },
-          "value": 2000.0
-        }
-      ]
-    },
-    {
-      "type": "configure_fx",
-      "deck": "OUT",
-      "fx": "GATE",
-      "requiredCap": "STUTTER",
-      "params": {
-        "divisionStepsPerBeat": -4.0,
-        "swing": 0.0,
-        "isStutter": 1.0,
-        "depthPeak": 0.5,
-        "rampBars": 1.0
-      },
-      "flag": true,
-      "wetCurve": [
-        {
-          "time": {
-            "anchor": "SWAP",
-            "offsetBeats": -1.5,
-            "minAt": "ZERO"
-          },
-          "value": 0.0
-        },
-        {
-          "time": {
-            "anchor": "SWAP",
-            "offsetBeats": -1.0,
-            "minAt": "ZERO"
-          },
-          "value": 0.5
-        },
-        {
-          "time": {
-            "anchor": "SWAP",
-            "offsetSec": -0.02,
-            "minAt": "ZERO"
-          },
-          "value": 0.5
-        },
-        {
-          "time": {
-            "anchor": "SWAP"
-          },
-          "value": 0.0
-        }
-      ]
-    },
-    {
-      "type": "configure_fx",
-      "deck": "OUT",
       "fx": "ECHO",
       "params": {
-        "delayBeats": 0.5,
+        "delayBeats": 0.75,
         "feedback": 0.65,
         "wet": 0.5,
         "wetHpfHz": 250.0,
@@ -461,5 +251,5 @@
     }
   ],
   "energyDelta": 0.25,
-  "enabled": false
+  "enabled": true
 }

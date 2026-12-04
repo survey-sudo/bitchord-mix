@@ -1544,6 +1544,9 @@ class CrossfadeController(
 
     // FORK-HOOK(mix-inspector): the controller accepts only the exact preparation currently shown.
     private fun installMixInspectorFeed() {
+        MixInspectorFeed.setMixNowAction(MixInspectorRemixAction { key ->
+            key == MixInspectorFeed.state.value?.key && pairPreparer?.mixNow(active().currentPosition) == true
+        })
         MixInspectorFeed.setRemixAction(
             MixInspectorRemixAction { key: MixInspectorKey ->
                 key == MixInspectorFeed.state.value?.key && remixCurrentTransition()
@@ -1560,6 +1563,7 @@ class CrossfadeController(
     fun release() {
         if (executionReleased) return
         MixInspectorFeed.setRemixAction(null)
+        MixInspectorFeed.setMixNowAction(null)
         uiStateJob?.cancel()
         uiStateJob = null
         mixExecutor.dispatch(MixEvent.UserSkip)

@@ -36,6 +36,7 @@ for f in "$SRC_MAIN" "$SRC_RENDERER" \
          "$NATIVE/loopmix/loop_mix_host_render.h" \
          "$NATIVE/loopmix/loop_mix_host_probes.h" \
          "$NATIVE/loopmix/dj_fx.h" \
+         "$NATIVE/loopmix/club_dsp_rack.h" \
          "$NATIVE/loopmix/phrase_isolator.h" \
          "$NATIVE/loopmix/vc105_fx_rack.h" \
          "$NATIVE/third_party/signalsmith-stretch/signalsmith-stretch.h"; do

@@ -127,7 +127,7 @@ def vc108_sub_bass_dbfs(pcm, rate):
     return 10 * math.log10(max(power, 1e-12))
 
 
-def _vc108_track(directory, track_id, spec, incoming, seed):
+def _vc108_track(directory, track_id, spec, incoming, seed, separated=False, extra_body_bars=0):
     bpm, key, root, genre, energy, bass_scale, vocal = spec
     light_rnb = genre == "RNB" and bass_scale < .2
     keys_gain = 1.55 if light_rnb else 1.
@@ -135,11 +135,20 @@ def _vc108_track(directory, track_id, spec, incoming, seed):
     beat_seconds = 60 / bpm
     frame_at = lambda beat: round(beat * beat_seconds * SR)
     ms_at = lambda beat: round(frame_at(beat) * 1000 / SR)
-    duration = ms_at(128)
+    beat_count = 128 + extra_body_bars * 4
+    duration = ms_at(beat_count)
     sections = _vc108_structure(genre, vocal, incoming)
+    if extra_body_bars:
+        # Extend the musical body, retaining the original intro and full outro.
+        # Eight-bar Festival transitions cannot fit after bar24 of a 32-bar clip
+        # plus source/post-roll safety. Production-length fixtures need real runway.
+        sections = [sections[0], (sections[1][0], sections[1][1] + extra_body_bars, sections[1][2])] + [
+            (first + extra_body_bars, end + extra_body_bars, role) for first, end, role in sections[2:]]
     lyrics = [(4, 7), (9, 12), (14, 17), (20, 22)] if vocal else []
     if vocal and not incoming and genre == "POP":
         lyrics += [(24, 26.5), (27, 29.5)]
+    if extra_body_bars:
+        lyrics += [(first + extra_body_bars, end + extra_body_bars) for first, end in list(lyrics)]
     lyric_spans = [{"startMs": ms_at(first * 4), "endMs": ms_at(last * 4)} for first, last in lyrics]
     wav_path = directory / f"{track_id}.wav"
     digest = hashlib.sha256()
@@ -148,9 +157,15 @@ def _vc108_track(directory, track_id, spec, incoming, seed):
     minor = key.endswith("A")
     progression = (0, 8, 3, 10) if minor else (0, 7, 9, 5)
     thirds = (3, 4, 4, 4) if minor else (4, 4, 3, 4)
+    stem_paths = {kind: directory / f"{track_id}.{kind.lower()}.f32" for kind in ("VOCALS", "DRUMS", "BASS", "OTHER")} if separated else {}
+    stem_files = {kind: path.open("wb") for kind, path in stem_paths.items()}
+    stem_chroma = []
+    bar_power = {kind: 0.0 for kind in ("VOCALS", "BASS", "OTHER")}
+    bar_chroma = {kind: np.zeros(12) for kind in bar_power}
+    bar_samples = 0
     with wave.open(str(wav_path), "wb") as wav:
         wav.setparams((2, 2, SR, 0, "NONE", "not compressed"))
-        for beat in range(128):
+        for beat in range(beat_count):
             bar = beat / 4
             role = next(role for first, end, role in sections if first <= bar < end)
             t = np.arange(frame_at(beat + 1) - frame_at(beat)) / SR
@@ -162,9 +177,10 @@ def _vc108_track(directory, track_id, spec, incoming, seed):
             bass_note = chord_root - 12 if chord_root > 47 else chord_root
             pitched = role != "INTRO_PERCUSSIVE"
             bed = role != "BREAKDOWN_BEATLESS"
-            swell = .70 + .30 * (bar - 20) / 8 if role == "BUILDUP_RISING" else 1.
+            section_start = next(first for first, end, label in sections if first <= bar < end)
+            swell = .70 + .30 * (bar - section_start) / 8 if role == "BUILDUP_RISING" else 1.
             if role == "OUTRO_FADING":
-                swell *= max(.12, 1. - .102 * (bar - 24))
+                swell *= max(.12, 1. - .102 * (bar - section_start))
             noise = rng.standard_normal(t.size)
             kick = np.zeros(t.size)
             if bed and genre != "BALLAD" and (genre not in {"RNB", "DUBSTEP"} or beat % 4 in (0, 2)):
@@ -182,6 +198,9 @@ def _vc108_track(directory, track_id, spec, incoming, seed):
                     sub *= .65 + .35 * np.sin(2 * np.pi * t * (3 if beat % 4 < 2 else 6))
             left = swell * (kick + sub + snare + hat)
             right = swell * (kick + sub + snare - .55 * hat)
+            drums = swell * np.column_stack((kick + snare + hat, kick + snare - .55 * hat))
+            bass = swell * np.column_stack((sub, sub))
+            vocals = np.zeros((t.size, 2))
             bins = np.zeros(12)
             if pitched:
                 for voice, interval in enumerate((0, thirds[chord_index], 7)):
@@ -193,21 +212,52 @@ def _vc108_track(directory, track_id, spec, incoming, seed):
                     left += tone * (1. - .17 * voice)
                     right += tone * (.63 + .16 * voice)
                     bins[note % 12] += 1. / (1 + .4 * voice)
+            other_bins = bins.copy()
+            vocal_bins, bass_bins = np.zeros(12), np.zeros(12)
+            if np.any(sub):
+                bass_bins[bass_note % 12] = 1
             if any(first <= bar < end for first, end in lyrics):
                 lead = chord_root + (24 if beat % 4 < 2 else 24 + thirds[chord_index])
                 phase = 2 * np.pi * (midi_to_freq(lead) * t + .20 * np.sin(2 * np.pi * 5 * t))
                 voice = (.104 * np.sin(phase) + .056 * np.sin(3 * phase) + .026 * np.sin(5 * phase)) * envelope
                 voice *= swell * (.55 + .45 * np.sin(np.pi * t / beat_seconds) ** 2)
+                if extra_body_bars and incoming:
+                    # A genuinely quieter source singer exercises vocal-level
+                    # matching; this changes the full source and separated stem.
+                    voice *= .65
                 left += voice
                 right += voice * .92
+                vocals = np.column_stack((voice, voice * .92))
                 bins[lead % 12] += .6
+                vocal_bins[lead % 12] = 1
             pcm16 = np.rint(np.column_stack((left, right)) * 32768).clip(-32768, 32767).astype("<i2")
             wav.writeframesraw(pcm16.tobytes())
+            if separated:
+                original = pcm16.astype(np.float32) / np.float32(32768)
+                parts = {"VOCALS": vocals.astype(np.float32), "DRUMS": drums.astype(np.float32), "BASS": bass.astype(np.float32)}
+                parts["OTHER"] = original - parts["VOCALS"] - parts["DRUMS"] - parts["BASS"]
+                for kind, part in parts.items():
+                    stem_files[kind].write(part.astype("<f4").tobytes())
+                for kind in bar_power:
+                    bar_power[kind] += float(np.sum(parts[kind].astype(np.float64)**2))
+                    bar_chroma[kind] += {"VOCALS": vocal_bins, "BASS": bass_bins, "OTHER": other_bins}[kind]
+                bar_samples += len(t) * 2
+                if beat % 4 == 3:
+                    feature = {}
+                    for kind, field in (("VOCALS", "vocal"), ("BASS", "bass"), ("OTHER", "other")):
+                        feature[field] = (bar_chroma[kind] / max(1e-12, np.linalg.norm(bar_chroma[kind]))).tolist()
+                        feature[field + "Db"] = 10 * math.log10(max(1e-9, bar_power[kind] / bar_samples))
+                        bar_power[kind] = 0.0
+                        bar_chroma[kind].fill(0)
+                    stem_chroma.append(feature)
+                    bar_samples = 0
             digest.update((pcm16.astype("<f4") / np.float32(32768)).tobytes())
             bass_curve.append(round(vc108_sub_bass_dbfs(pcm16, SR), 3))
             energy_curve.append(round(float(np.sqrt(np.mean((left * left + right * right) / 2))), 5))
             chroma.append(np.round(bins / max(1e-9, np.linalg.norm(bins)), 5).tolist())
 
+    for stream in stem_files.values():
+        stream.close()
     interval = lambda first, end: {"startMs": ms_at(first * 4), "endMs": ms_at(end * 4)}
     types = {"INTRO_PERCUSSIVE": "INTRO", "INTRO_SPARSE": "INTRO", "CHORUS_VOCAL": "CHORUS",
              "VERSE_VOCAL": "VERSE", "DROP_PEAK": "DROP", "BUILDUP_RISING": "BUILD",
@@ -221,21 +271,21 @@ def _vc108_track(directory, track_id, spec, incoming, seed):
     integrated_lufs, _ = vc108_wav_loudness(wav_path)
     analysis = {
         "trackId": track_id, "contentHash": digest.hexdigest(), "durationMs": duration, "analysisLevel": "FULL",
-        "bpm": bpm, "gridConfidence": .98, "beatsMs": [ms_at(beat) for beat in range(128)],
-        "downbeatsMs": [ms_at(beat) for beat in range(0, 128, 4)], "keyCamelot": key, "keyConfidence": .98,
+        "bpm": bpm, "gridConfidence": .98, "beatsMs": [ms_at(beat) for beat in range(beat_count)],
+        "downbeatsMs": [ms_at(beat) for beat in range(0, beat_count, 4)], "keyCamelot": key, "keyConfidence": .98,
         "integratedLufs": integrated_lufs, "energyCurve": [min(1., value * 6) for value in energy_curve],
         "vocalPresence50fps": [.94 if any(span["startMs"] <= tick * 20 < span["endMs"] for span in lyric_spans) else .02
                                for tick in range(math.ceil(duration / 20))],
         "vocalCoverageMs": [{"startMs": 0, "endMs": duration}],
         "perBeatSubBassRmsDb": bass_curve, "perBeatChroma": chroma, "phraseSpans": spans, "lyricSpans": lyric_spans,
-        "minSafeExitMs": ms_at(24 * 4), "recommendedCueInMs": 0, "beatsPerBar": 4,
+        "minSafeExitMs": ms_at(24 * 4), "recommendedCueInMs": ms_at(4 * 4) if extra_body_bars else 0, "beatsPerBar": 4,
         "modelVersions": {"source": "vc108-golden-synth-v1"},
-        "structure": {"sections": labels, "phrases": [{"timeMs": ms_at(bar * 4), "barIndex": bar} for bar in range(0, 32, 4)],
+        "structure": {"sections": labels, "phrases": [{"timeMs": ms_at(bar * 4), "barIndex": bar} for bar in range(0, beat_count // 4, 4)],
                       "phraseLenBars": 4, "phraseConfidence": .98, "labelConfidence": .98,
                       "drops": [{"timeMs": ms_at(first * 4), "barIndex": first} for first, _, role in sections if role == "DROP_PEAK"],
                       "builds": [interval(first, end) for first, end, role in sections if role == "BUILDUP_RISING"],
                       "breakdowns": [interval(first, end) for first, end, role in sections if role == "BREAKDOWN_BEATLESS"],
-                      "mode": "minor" if minor else "major"},
+                       "mode": "minor" if minor else "major", "stemBarChroma": stem_chroma},
     }
     analysis_path = wav_path.with_suffix(".analysis.json")
     analysis_path.write_text(json.dumps(analysis, allow_nan=False) + "\n")
@@ -246,7 +296,13 @@ def _vc108_track(directory, track_id, spec, incoming, seed):
         wav_path.with_suffix(".lrc").write_text("".join(
             f"[{stamp(span['startMs'])}]Synthetic vocal phrase {index}\n[{stamp(span['endMs'])}]\n"
             for index, span in enumerate(lyric_spans, 1)))
-    return {"wav": wav_path, "analysis": analysis_path, "genre": genre}
+    if separated:
+        manifest = directory / f"{track_id}.synthetic-stems.json"
+        manifest.write_text(json.dumps({"sourcePcmSha256": digest.hexdigest(), "trackId": track_id,
+            "frameCount": frame_at(beat_count), "sampleRateHz": SR, "fixture": "synthetic-separated-components",
+            "stems": {kind: str(path.resolve()) for kind, path in stem_paths.items()}}) + "\n")
+    return {"wav": wav_path, "analysis": analysis_path, "genre": genre,
+            **({"stems": manifest} if separated else {})}
 
 
 def vc108_wav_loudness(path):
@@ -275,10 +331,10 @@ def vc108_wav_sub_bass(path, overlap_ms):
     return max(windows), min(windows)
 
 
-def generate_vc108_pair(directory, pair_id):
+def generate_vc108_pair(directory, pair_id, separated=False, extra_body_bars=0):
     directory.mkdir(parents=True, exist_ok=True)
     seed = int.from_bytes(hashlib.sha256(pair_id.encode()).digest()[:8], "big")
-    return tuple(_vc108_track(directory, side, spec, index == 1, seed + index)
+    return tuple(_vc108_track(directory, side, spec, index == 1, seed + index, separated=separated, extra_body_bars=extra_body_bars)
                  for index, (side, spec) in enumerate(zip(("a", "b"), VC108_PAIR_SPECS[pair_id])))
 
 

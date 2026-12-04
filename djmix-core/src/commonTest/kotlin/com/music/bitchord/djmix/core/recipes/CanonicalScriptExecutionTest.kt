@@ -18,6 +18,22 @@ class CanonicalScriptExecutionTest {
     private val json = Json { encodeDefaults = true }
 
     @Test
+    fun measuredEnergyGainUsesOneBoundedMasterLaneThroughIncomingRunOn() {
+        val f = CanonicalFixture()
+        val end = maxOf(f.geometry.out.stopAtMixSec, f.geometry.inbound.stopAtMixSec)
+        val lane = Vc109AutomationLane(Vc109LaneKind.ENERGY_GAIN, listOf(0.0, end), listOf(1f, 1.2f))
+        fun script(point: Vc109AutomationLane, incoming: Boolean = false) = f.script().copy(vc108Rack =
+            Vc108RackConfig(.5, outgoing = Vc108DeckConfig(lanes = if (incoming) emptyList() else listOf(point)),
+                incoming = Vc108DeckConfig(lanes = if (incoming) listOf(point) else emptyList())))
+        assertIs<MixOutcome.Ok<TransitionScriptV1>>(ScriptExecutionGuard.validate(script(lane)))
+        assertIs<MixOutcome.Refused>(ScriptExecutionGuard.validate(script(lane, incoming = true)))
+        for (bad in listOf(lane.copy(values = listOf(1f, 0f)), lane.copy(values = listOf(1f, 4.1f)),
+            lane.copy(timesSec = listOf(0.0, end + 1)))) {
+            assertIs<MixOutcome.Refused>(ScriptExecutionGuard.validate(script(bad)))
+        }
+    }
+
+    @Test
     fun absentAndExplicitNullLegacyGeometryRemainInspectableButNeverExecutable() {
         val f = CanonicalFixture()
         val legacy = f.script().copy(renderGeometry = null)
@@ -252,7 +268,10 @@ internal class CanonicalFixture(
         frozenExitMs = 60_000, frozenEntryMs = ((inOrigin + inP0 / sr) * 1000.0).roundToLong(),
         swapDownbeatMs = 60_000 + (release * 500.0).roundToLong(), overlapDurationMs = (release * 1000.0).roundToLong(),
         barDurationMs = 2000, recipeId = recipe.id, recipeName = recipe.name,
-        recipeParams = if (hold > 0.0) mapOf("incomingHoldSec" to hold) else emptyMap(),
+        recipeParams = (if (hold > 0.0) mapOf("incomingHoldSec" to hold) else emptyMap()) +
+            (if (level == DjLevel.FESTIVAL) mapOf("clubEngine" to 1.0) else emptyMap()),
+        choreography = DjTechnique.entries.firstOrNull { it.festivalRecipeId == recipe.id }
+            ?.takeIf { level == DjLevel.FESTIVAL }?.let { Vc108Choreography(it, bassSwap = true) },
     )
 
     fun script(g: RenderGeometryV1 = geometry): TransitionScriptV1 = TransitionScriptV1(

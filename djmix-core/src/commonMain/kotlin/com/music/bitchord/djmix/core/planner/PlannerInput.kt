@@ -63,6 +63,9 @@ data class PlannerRequest(
     val lyricsIn: List<LyricSpanMs> = emptyList(),
     val upcomingTracks: List<UpcomingTrackSummary> = emptyList(),
     @kotlinx.serialization.Transient val acousticProbeProvider: AcousticProbeProvider? = null,
+    /** Android plans geometry first; Lane 0 verifies decoded PCM before readiness. */
+    val deferAcousticVerification: Boolean = false,
+    val recentTechniques: List<com.music.bitchord.djmix.core.contracts.DjTechnique> = emptyList(),
 ) {
     init {
         require(generation >= 0L) { "generation must be non-negative, got $generation" }

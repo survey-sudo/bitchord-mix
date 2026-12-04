@@ -1,0 +1,163 @@
+package com.music.bitchord.playback.djmix
+
+import com.music.bitchord.djmix.core.contracts.*
+import com.music.bitchord.djmix.core.machine.*
+import com.music.bitchord.djmix.core.planner.*
+import com.music.bitchord.playback.smart.BeatSide
+import com.music.bitchord.playback.smart.TrackAnalysis
+import com.music.bitchord.playback.loopmix.LoopRegion
+import com.music.bitchord.playback.smart.StemSet
+import com.music.bitchord.playback.smart.StemKind as RuntimeStem
+import com.music.bitchord.playback.smart.choreo.DjLevel as RuntimeLevel
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import org.junit.Assert.*
+import org.junit.Test
+import java.util.concurrent.Executors
+
+class NativePreparedSessionVerificationTest {
+    private fun analysis(id: String) = TrackAnalysis(trackId = id, status = TrackAnalysis.STATUS_READY,
+        quality = TrackAnalysis.QUALITY_FULL, duration = 180.0, bpm = 120.0, beatInterval = .5, beatConfidence = .99,
+        downbeats = (0..90).map { it * 2.0 }, contentEndTime = 179.0,
+        headBeats = BeatSide((0..180).map { it * .5 }, (0..45).map { it * 2.0 }, 120.0, .99),
+        tailBeats = BeatSide((180..360).map { it * .5 }, (45..90).map { it * 2.0 }, 120.0, .99))
+
+    private fun pair(): PreparedPair {
+        val a = analysis("a")
+        val b = analysis("b")
+        val input = PlanInput(PrepTrack("a", 180.0), PrepTrack("b", 180.0), a, b, null, null, null, null,
+            RuntimeLevel.CLUB, 48_000, 0.0, false, false, preferNoStemVariant = true, machineGeneration = 4)
+        val selected = requireNotNull(DefaultTransitionPlanSelector().select(input))
+        return PreparedPair("a", "b", djLevel = RuntimeLevel.CLUB, state = PrepState.PREPARED,
+            plan = requireNotNull(selected.plan), v2Prep = selected.v2Prep, straightRateMode = selected.straightRateMode,
+            outAnalysis = a, inAnalysis = b, generation = 4,
+            transitionPlanV1 = requireNotNull(selected.transitionPlanV1), frozenRecipe = selected.frozenRecipe,
+            frozenOutAnalysisV3 = selected.plannerOutAnalysis, frozenInAnalysisV3 = selected.plannerInAnalysis)
+    }
+
+    private class Host(pair: PreparedPair) : PreparedSessionHost, AutoCloseable {
+        override val stateFlow = MutableStateFlow<PreparedPair?>(pair)
+        override val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        override val executor = Executors.newSingleThreadExecutor()
+        override fun isReleased() = false
+        override fun currentGeneration() = 4L
+        override fun nowMs() = 0L
+        override fun mixExecutor(): MixExecutor? = null
+        override fun inLevel(outId: String, inId: String) = 1f
+        override fun highQuality() = false
+        override fun publishIfCurrent(gen: Long, transform: (PreparedPair) -> PreparedPair) {
+            stateFlow.value = stateFlow.value?.let(transform)
+        }
+        override fun close() { scope.cancel(); executor.shutdownNow() }
+    }
+
+    private fun native(plan: TransitionPlanV1, spike: Boolean): AcousticProbe {
+        val packed = (-500L until plan.overlapDurationMs + 500 step 100).flatMap { time ->
+            val flag = when { time < 0 -> -1.0; time >= plan.overlapDurationMs -> 1.0; else -> 0.0 }
+            doubleArrayOf(time.toDouble(), 100.0, .2, .2, .01, .01, .1, .1, .1, .3, .3,
+                0.0, .1, if (spike && flag == 0.0) -10.0 else -14.0, -1.0, flag).toList()
+        }.toDoubleArray()
+        return AcousticProbe(1_000, AcousticProbeWindow.decodeNative(packed), AcousticProbeSource.NATIVE_PCM)
+    }
+
+    @Test fun laneZeroRunsThreeNativeRepairsBeforeEitherTierBecomesReady() {
+        for (tier in RendererTier.entries) {
+            val pair = pair()
+            var state: MixState = MixState.Preparing(PairKey("a", "b"), 4, djLevel = DjLevel.CLUB,
+                plan = pair.transitionPlanV1, regionsReady = true, stemsRequired = 0, stemsReady = true)
+            val samples = mutableListOf<Boolean>()
+            Host(pair).use { host ->
+                val manager = PreparedSessionManager(host, AcousticProbeProvider { _, candidate ->
+                    assertTrue("native repair must precede promotion", state is MixState.Preparing)
+                    assertTrue("reserved Lane 0 permit", DjmixHeavyJobLock.renderPermit.isHeldByCurrentThread)
+                    samples += requireNotNull(candidate.choreography).energyGain.isNotEmpty()
+                    native(candidate, samples.size < 4)
+                })
+                val verified = requireNotNull(manager.verifyNativePair(pair, useNoStemVariant = tier == RendererTier.SAFE_TIER0))
+                val plan = requireNotNull(verified.transitionPlanV1)
+                assertEquals(listOf(false, true, true, true), samples)
+                assertEquals(3, plan.acousticVerification!!.repairPasses)
+                assertEquals(AcousticProbeSource.NATIVE_PCM, plan.acousticVerification!!.source)
+                assertTrue(plan.acousticVerification!!.unavailableEvidence.isEmpty())
+                state = MixMachine.reduce(state, MixEvent.RendererPrepared(plan.planId, 4,
+                    usedNoStemVariant = tier == RendererTier.SAFE_TIER0, tier = tier, verifiedPlan = plan)).first
+                assertTrue(state is MixState.Ready)
+                assertEquals(tier, (state as MixState.Ready).rendererTier)
+                assertEquals(plan.acousticVerification, state.plan!!.acousticVerification)
+            }
+        }
+    }
+
+    @Test fun nativeFailureRefusesReadinessRatherThanAttachingSimulation() {
+        val pair = pair()
+        var probes = 0
+        val reasons = mutableListOf<String>()
+        Host(pair).use { host ->
+            val manager = PreparedSessionManager(host, AcousticProbeProvider { _, p -> probes++; native(p, true) })
+            assertNull(manager.verifyNativePair(pair, true) { reasons += it })
+            assertEquals(4, probes)
+            assertTrue(reasons.single().startsWith("native_acoustic_verification:"))
+            assertNull(host.stateFlow.value!!.preparedSession)
+        }
+    }
+
+    @Test fun envelopeInjectionCannotPassProductionNativeGate() {
+        val pair = pair()
+        Host(pair).use { host ->
+            val manager = PreparedSessionManager(host, AcousticProbeProvider { _, p ->
+                native(p, false).copy(source = AcousticProbeSource.ENVELOPE_SIMULATION)
+            })
+            assertNull(manager.verifyNativePair(pair, true))
+        }
+    }
+
+    @Test fun initialProductionPlanningDefersSimulationUntilPcmExists() {
+        assertNull(pair().transitionPlanV1!!.acousticVerification)
+    }
+
+    @Test fun fourBarVariantRebuildsConcreteClockAndRunsFreshNativeVerification() {
+        val original = pair()
+        val compressed = com.music.bitchord.playback.smart.compressedFourBarPlan(original.transitionPlanV1!!)
+        var probes = 0
+        Host(original).use { host ->
+            val manager = PreparedSessionManager(host, AcousticProbeProvider { _, p ->
+                probes++
+                assertTrue(p.overlapDurationMs <= 4 * p.barDurationMs)
+                native(p, false)
+            })
+            val materialized = requireNotNull(manager.materializeCandidate(
+                original.copy(transitionPlanV1 = compressed), compressed, noStem = true, recompile = true))
+            val verified = requireNotNull(manager.verifyNativePair(materialized, true))
+            assertTrue(probes > 0)
+            assertEquals(compressed.overlapDurationMs / 1000.0,
+                com.music.bitchord.playback.smart.LoopMix.Clock(verified.plan!!).releaseAt, .001)
+            assertEquals(AcousticProbeSource.NATIVE_PCM, verified.transitionPlanV1!!.acousticVerification!!.source)
+        }
+    }
+
+    @Test fun probeDecimationPreservesRegionAndStemAlignmentWithoutMutatingPlaybackPcm() {
+        val pcm = FloatArray(48_000) { .25f }
+        val stems = StemSet(48_000, pcm.size, 110.0, mapOf(RuntimeStem.VOCALS to pcm),
+            mapOf(RuntimeStem.VOCALS to pcm), 2, 1f)
+        val original = pair().copy(sampleRate = 48_000, outRegion = LoopRegion(pcm, pcm, 110.0),
+            inRegion = LoopRegion(pcm, pcm, 0.0), outStems = stems)
+        Host(original).use { host ->
+            val probe = PreparedSessionManager(host).downsampleForProbe(original)
+            assertEquals(22_050, probe.sampleRate)
+            assertEquals(22_050, probe.outRegion!!.left.size)
+            assertEquals(110.0, probe.outRegion!!.start, 0.0)
+            assertEquals(22_050, probe.outStems!!.frames)
+            assertEquals(22_050, probe.outStems!!.sampleRate)
+            assertEquals(110.0, probe.outStems!!.regionStartSec, 0.0)
+            assertTrue(probe.outRegion!!.left.all { it == .25f })
+            assertArrayEquals(probe.outRegion!!.left, probe.outStems!!.left.getValue(RuntimeStem.VOCALS), 0f)
+            assertSame(pcm, original.outRegion!!.left)
+            assertEquals(48_000, original.outRegion!!.left.size)
+            assertNull(probe.canonicalScript)
+            assertNull(probe.renderGeometry)
+        }
+    }
+}

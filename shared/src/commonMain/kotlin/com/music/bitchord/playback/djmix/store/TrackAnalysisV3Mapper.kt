@@ -137,6 +137,7 @@ object TrackAnalysisV3Mapper {
             keyCamelot = key.takeIf { it.isNotBlank() },
             keyConfidence = keyConfidence,
             integratedLufs = integratedLufsOf(map),
+            loudSectionP90Lufs = analysis.loudSectionP90Lufs ?: integratedLufsOf(map),
             shortTermLufsCurve = emptyList(),
             energyCurve = analysis.energyCurve.map { it.energy.toFloat() },
             vocalPresence50fps = vocalPresence,
@@ -157,6 +158,7 @@ object TrackAnalysisV3Mapper {
             lyricSpans = analysis.lyricSpans,
             minSafeExitMs = analysis.minSafeExitMs.coerceIn(0L, durationMs),
             recommendedCueInMs = analysis.recommendedCueInMs.coerceIn(0L, durationMs),
+            breathPocketsMs = analysis.breathPocketsMs.filter { it.endMs >= it.startMs && it.startMs >= 0L },
         )
     }
 
@@ -275,6 +277,8 @@ object TrackAnalysisV3Mapper {
             lyricSpans = v3.lyricSpans,
             minSafeExitMs = v3.minSafeExitMs,
             recommendedCueInMs = v3.recommendedCueInMs,
+            breathPocketsMs = v3.breathPocketsMs,
+            loudSectionP90Lufs = v3.loudSectionP90Lufs,
         )
     }
 

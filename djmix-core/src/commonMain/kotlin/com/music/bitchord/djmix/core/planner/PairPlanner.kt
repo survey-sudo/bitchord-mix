@@ -71,6 +71,10 @@ object PairPlanner {
         request: PlannerRequest,
         catalog: List<RecipeCatalogEntry> = BuiltInRecipeCatalog.entries,
     ): MixOutcome<TransitionPlanV1> {
+        ClubEnginePlanner.portfolio(request, catalog, 1)?.let { portfolio ->
+            return portfolio.winner?.let { MixOutcome.Ok(it) } ?: MixOutcome.Refused(
+                portfolio.refusalReason ?: RefusalReason.CHOREOGRAPHY_UNAVAILABLE, portfolio.refusalDetail.orEmpty())
+        }
         if (!ArchetypeChoreographer.isEnabled(request)) return rank(request, catalog)
         val portfolio = planPortfolio(request, catalog, maxCandidates = 1)
         return portfolio.winner?.let { MixOutcome.Ok(it) } ?: MixOutcome.Refused(
@@ -84,6 +88,7 @@ object PairPlanner {
         catalog: List<RecipeCatalogEntry> = BuiltInRecipeCatalog.entries,
         maxCandidates: Int = 3,
     ): TransitionPortfolio {
+        ClubEnginePlanner.portfolio(request, catalog, maxCandidates.coerceIn(0, 3))?.let { return it }
         val ranked = ArrayList<TransitionPlanV1>()
         val result = rank(request, catalog, ranked)
         return ArchetypeChoreographer.portfolio(request, catalog, ranked, maxCandidates.coerceIn(0, 3),
@@ -134,6 +139,7 @@ object PairPlanner {
         val anyLevelRefusals = ArrayList<Pair<RefusalReason, String>>()
 
         for (recipe in catalog) {
+            if (request.djLevel == DjLevel.CLUB && recipe.id == "S5") continue
             // 1.10-mix+1: the brake/vinyl-stop/spinback family is refused at selection even if a
             // catalog override re-enables it, so no planner route can hand it to materialization.
             // Checked before the enabled filter so the refusal keeps its truthful reason.
@@ -324,6 +330,9 @@ object PairPlanner {
      * [PlannerRequest.positionMs].
      */
     fun planLastResortMusicalExit(request: PlannerRequest): MixOutcome<TransitionPlanV1> {
+        if (request.djLevel == DjLevel.FESTIVAL) {
+            return MixOutcome.Refused(RefusalReason.CHOREOGRAPHY_UNAVAILABLE, "festival_disallows_last_resort")
+        }
         if (!request.outTrack.isUsable || !request.inTrack.isUsable) {
             return MixOutcome.Refused(RefusalReason.WAITING_ON_ANALYSIS, "Track analysis missing or unusable")
         }
@@ -863,11 +872,7 @@ object PairPlanner {
             if (request.djLevel == DjLevel.SUBTLE) return true
             val unstretchable = tempoDeltaPct > request.djLevel.maxStretch * 100.0
             return when (id) {
-                "S5" -> if (request.djLevel == DjLevel.FESTIVAL) {
-                    gridConf < 0.30f
-                } else {
-                    !(beatmatchFeasible || (tempoDeltaPct <= 6.0 && gridConf >= 0.30f))
-                }
+                "S5" -> false
                 "S4", "C2" -> unstretchable || gridConf < 0.35f ||
                     (request.djLevel == DjLevel.CLUB && request.preferNoStemVariant &&
                         closeTempoKeyClash(request))
@@ -898,6 +903,7 @@ object PairPlanner {
         }
         for (id in preferredIds) {
             if (id in request.excludedRecipeIds) continue
+            if (ForbiddenFxGuard.modeRefusal(request.djLevel, id, null) != null) continue
             if (enforceLaw3 && !law3Allowed(id)) continue
             BuiltInRecipeCatalog.byId(id)?.let { return it }
         }

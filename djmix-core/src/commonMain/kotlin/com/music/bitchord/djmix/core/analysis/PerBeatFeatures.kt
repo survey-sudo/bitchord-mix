@@ -1,9 +1,12 @@
 package com.music.bitchord.djmix.core.analysis
 
+import kotlin.math.PI
 import kotlin.math.ln
+import kotlin.math.log10
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
+import kotlin.math.tan
 
 /** vc108 Wave 1-C: a frequency band in Hz, used by the per-bar 4-band split. */
 data class HzBand(val loHz: Double, val hiHz: Double)
@@ -287,6 +290,103 @@ object PerBeatFeatures {
             acc += y * y
         }
         return Dsp.dbFromRms(sqrt(acc / (until - from))).toFloat()
+    }
+
+    /**
+     * 90th-percentile short-term K-weighted loudness.
+     *
+     * 3-second windows, 1-second hop, ITU-R BS.1770 K-weighting. A quiet intro
+     * or outro cannot pull this down: the percentile sits on the loud section.
+     */
+    fun computeLoudSectionP90Lufs(pcm: FloatArray, sampleRate: Int): Float {
+        if (pcm.isEmpty() || sampleRate < 8_000) return Float.NaN
+        val weighted = kWeight(pcm, sampleRate)
+        val window = sampleRate * 3
+        val hop = sampleRate
+        if (weighted.size < window) return loudnessLufs(weighted, 0, weighted.size).toFloat()
+        val values = ArrayList<Double>((weighted.size / hop) + 1)
+        var start = 0
+        while (start + window <= weighted.size) {
+            val lufs = loudnessLufs(weighted, start, start + window)
+            if (lufs.isFinite()) values += lufs
+            start += hop
+        }
+        if (values.isEmpty()) return Float.NaN
+        val sorted = values.sorted()
+        val rank = (sorted.size - 1) * 0.90
+        val lo = rank.toInt().coerceIn(0, sorted.lastIndex)
+        val hi = (lo + 1).coerceAtMost(sorted.lastIndex)
+        val frac = rank - lo
+        return (sorted[lo] * (1.0 - frac) + sorted[hi] * frac).toFloat()
+    }
+
+    private fun kWeight(pcm: FloatArray, sampleRate: Int): FloatArray {
+        val shelf = kWeightShelf(sampleRate)
+        val highPass = kWeightHighPass(sampleRate)
+        val out = FloatArray(pcm.size)
+        for (index in pcm.indices) {
+            out[index] = highPass.process(shelf.process(pcm[index].toDouble())).toFloat()
+        }
+        return out
+    }
+
+    /** BS.1770 pre-filter shelf, bilinear from the published f0 / Q / gain. */
+    private fun kWeightShelf(sampleRate: Int): Biquad {
+        val k = tan(PI * 1681.974450955533 / sampleRate)
+        val vh = 10.0.pow(3.999843853973347 / 20.0)
+        val vb = vh.pow(0.4996667741545416)
+        val q = 0.7071752369554196
+        val a0 = 1.0 + k / q + k * k
+        return Biquad(
+            b0 = (vh + vb * k / q + k * k) / a0,
+            b1 = 2.0 * (k * k - vh) / a0,
+            b2 = (vh - vb * k / q + k * k) / a0,
+            a1 = 2.0 * (k * k - 1.0) / a0,
+            a2 = (1.0 - k / q + k * k) / a0,
+        )
+    }
+
+    /** BS.1770 RLB high-pass. */
+    private fun kWeightHighPass(sampleRate: Int): Biquad {
+        val k = tan(PI * 38.13547087602444 / sampleRate)
+        val q = 0.5003270373238773
+        val a0 = 1.0 + k / q + k * k
+        return Biquad(
+            b0 = 1.0 / a0,
+            b1 = -2.0 / a0,
+            b2 = 1.0 / a0,
+            a1 = 2.0 * (k * k - 1.0) / a0,
+            a2 = (1.0 - k / q + k * k) / a0,
+        )
+    }
+
+    private fun loudnessLufs(pcm: FloatArray, from: Int, until: Int): Double {
+        val n = until - from
+        if (n <= 0) return Double.NEGATIVE_INFINITY
+        var sum = 0.0
+        for (index in from until until) {
+            val sample = pcm[index].toDouble()
+            sum += sample * sample
+        }
+        val mean = sum / n
+        if (mean <= 1e-12) return -70.0
+        return -0.691 + 10.0 * log10(mean)
+    }
+
+    private class Biquad(val b0: Double, val b1: Double, val b2: Double, val a1: Double, val a2: Double) {
+        private var x1 = 0.0
+        private var x2 = 0.0
+        private var y1 = 0.0
+        private var y2 = 0.0
+
+        fun process(x: Double): Double {
+            val y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+            x2 = x1
+            x1 = x
+            y2 = y1
+            y1 = y
+            return y
+        }
     }
 
     /**

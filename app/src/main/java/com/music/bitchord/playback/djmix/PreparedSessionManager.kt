@@ -8,11 +8,21 @@ import com.music.bitchord.playback.loopmix.LoopMixSession
 import com.music.bitchord.playback.smart.LoopMix
 import com.music.bitchord.djmix.core.contracts.FxCapability
 import com.music.bitchord.djmix.core.contracts.MixOutcome
+import com.music.bitchord.djmix.core.contracts.AcousticProbeSource
+import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
+import com.music.bitchord.djmix.core.planner.AcousticMixVerifier
+import com.music.bitchord.djmix.core.planner.AcousticProbeProvider
+import com.music.bitchord.djmix.core.planner.PlannerRequest
+import com.music.bitchord.djmix.core.recipes.RecipeRegistry
 import com.music.bitchord.playback.smart.choreo.ChoreoSessionGlue
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import java.util.concurrent.ExecutorService
+import com.music.bitchord.playback.loopmix.LoopRegion
+import com.music.bitchord.playback.smart.StemSet
+import kotlin.math.floor
+import kotlin.math.roundToInt
 
 /**
  * Narrow host seam supplying state, executors, and playback preferences to [PreparedSessionManager]
@@ -36,7 +46,11 @@ internal interface PreparedSessionHost {
  * Owns off-thread `LoopMixSession` construction, single-winner consumption, and asynchronous
  * cleanup of superseded native sessions for [PairPreparer] (M9 slice P-2).
  */
-internal class PreparedSessionManager(private val host: PreparedSessionHost) {
+internal class PreparedSessionManager(
+    private val host: PreparedSessionHost,
+    /** JVM tests can supply the native ABI without loading Android JNI. */
+    private val nativeProbe: AcousticProbeProvider? = null,
+) {
 
     /** Atomically claims and removes the prepared [LoopMixSession] matching the active pair and generation. */
     fun consumePreparedSession(
@@ -86,6 +100,99 @@ internal class PreparedSessionManager(private val host: PreparedSessionHost) {
         useNoStemVariant: Boolean,
         onRefusal: ((String) -> Unit)? = null,
     ): LoopMixSession? {
+        val verified = verifyNativePair(frozen, useNoStemVariant, onRefusal) ?: return null
+        return buildUncheckedSession(verified, useNoStemVariant, onRefusal)?.also {
+            it.acousticVerifiedPlan = verified.transitionPlanV1
+        }
+    }
+
+    /** Runs on Lane 0, before any renderer-ready event can be emitted. No envelope fallback. */
+    internal fun verifyNativePair(
+        frozen: PreparedPair,
+        useNoStemVariant: Boolean,
+        onRefusal: ((String) -> Unit)? = null,
+    ): PreparedPair? {
+        // Standalone JVM callers keep their historical no-JNI behaviour. Live
+        // preparation refuses an unavailable renderer in prepareRendererBody.
+        if (!LoopMixRenderer.available && nativeProbe == null) return frozen
+        val plan = frozen.transitionPlanV1 ?: return null.also { onRefusal?.invoke("native_probe_plan_missing") }
+        val out = frozen.frozenOutAnalysisV3 ?: frozen.outAnalysis?.let {
+            toV3ForPlanner(frozen.outId, it, null, frozen.outSongMap, it.duration)
+        } ?: return null.also { onRefusal?.invoke("native_probe_out_analysis_missing") }
+        val incoming = frozen.frozenInAnalysisV3 ?: frozen.inAnalysis?.let {
+            toV3ForPlanner(frozen.inId, it, null, frozen.inSongMap, it.duration)
+        } ?: return null.also { onRefusal?.invoke("native_probe_in_analysis_missing") }
+        val probeBase by lazy { downsampleForProbe(frozen) }
+        val provider = nativeProbe ?: LoopMixRenderer.acousticProbeProvider { _, candidate ->
+            val prepared = materializeCandidate(probeBase, candidate, useNoStemVariant, recompile = true)
+                ?: return@acousticProbeProvider null
+            buildUncheckedSession(prepared, useNoStemVariant, onRefusal, probeOnly = true)?.renderer
+        }
+        val request = PlannerRequest(frozen.generation, out, incoming, djLevel = plan.djLevel,
+            positionMs = (frozen.plannedWindowStartSec * 1000).toLong().coerceAtLeast(0),
+            preferNoStemVariant = useNoStemVariant, acousticProbeProvider = provider)
+        val verified = DjmixHeavyJobLock.withRenderLane { AcousticMixVerifier.verifyWithRepair(request, plan, provider) }
+        val report = verified.acousticVerification
+        if (report?.source != AcousticProbeSource.NATIVE_PCM || !report.passed || report.unavailableEvidence.isNotEmpty()) {
+            onRefusal?.invoke("native_acoustic_verification:${report?.verdict}")
+            return null
+        }
+        return materializeCandidate(frozen, verified, useNoStemVariant)
+            ?: null.also { onRefusal?.invoke("native_repair_geometry_unavailable") }
+    }
+
+    /** Integrate source sample cells so decimation filters energy above the probe Nyquist. */
+    internal fun downsampleForProbe(pair: PreparedPair): PreparedPair {
+        val target = 22_050.coerceAtMost(pair.sampleRate)
+        if (target == pair.sampleRate) return pair
+        val ratio = pair.sampleRate.toDouble() / target
+        fun channel(source: FloatArray): FloatArray = FloatArray((source.size / ratio).roundToInt()) { index ->
+            val start = index * ratio
+            val end = minOf(source.size.toDouble(), start + ratio)
+            var sum = 0.0
+            for (frame in floor(start).toInt() until kotlin.math.ceil(end).toInt())
+                sum += source[frame] * (minOf(end, frame + 1.0) - maxOf(start, frame.toDouble()))
+            (sum / (end - start)).toFloat()
+        }
+        fun region(value: LoopRegion?) = value?.let { LoopRegion(channel(it.left), channel(it.right), it.start) }
+        fun stems(value: StemSet?) = value?.let { StemSet(target, (it.frames / ratio).roundToInt(), it.regionStartSec,
+            it.left.mapValues { (_, pcm) -> channel(pcm) }, it.right.mapValues { (_, pcm) -> channel(pcm) },
+            it.stemCount, it.confidence) }
+        return pair.copy(sampleRate = target, outRegion = region(pair.outRegion), inRegion = region(pair.inRegion),
+            outStems = stems(pair.outStems), inStems = stems(pair.inStems), canonicalScript = null,
+            canonicalNoStemScript = null, renderGeometry = null, preparedSession = null)
+    }
+
+    internal fun materializeCandidate(frozen: PreparedPair, candidate: TransitionPlanV1, noStem: Boolean,
+        recompile: Boolean = false): PreparedPair? {
+        // Retain the preparation identity; repairs alter its frozen execution,
+        // never the generation/ownership token used to reject stale callbacks.
+        val fixed = candidate.copy(planId = frozen.transitionPlanV1?.planId ?: candidate.planId)
+        if (!recompile && fixed.copy(acousticVerification = null) == frozen.transitionPlanV1?.copy(acousticVerification = null))
+            return frozen.copy(transitionPlanV1 = fixed)
+        val out = frozen.outAnalysis ?: return null
+        val incoming = frozen.inAnalysis ?: return null
+        val input = PlanInput(PrepTrack(frozen.outId, out.duration), PrepTrack(frozen.inId, incoming.duration),
+            out, incoming, frozen.outSongMap, frozen.inSongMap, frozen.sungOut, frozen.sungIn,
+            frozen.djLevel, frozen.sampleRate, 0.0, frozen.albumOrder, !noStem,
+            caps = frozen.v2Prep?.caps ?: 0, preferNoStemVariant = noStem)
+        val concrete = DefaultTransitionPlanSelector().buildConcreteFromPlanV1(fixed, input, out.duration, incoming.duration)
+            ?.takeIf { it.plan != null } ?: return null
+        return frozen.copy(plan = concrete.plan, phraseScript = concrete.phraseScript, v2Prep = concrete.v2Prep,
+            straightRateMode = concrete.straightRateMode, transitionPlanV1 = concrete.transitionPlanV1 ?: fixed,
+            frozenRecipe = concrete.frozenRecipe ?: RecipeRegistry.byId(fixed.recipeId),
+            canonicalScript = null, canonicalNoStemScript = null, renderGeometry = null,
+            preparedSession = null, plannedWindowStartSec = fixed.frozenExitMs / 1000.0,
+            plannedWindowEndSec = (fixed.frozenExitMs + fixed.overlapDurationMs) / 1000.0,
+            entryCueSec = fixed.frozenEntryMs / 1000.0)
+    }
+
+    private fun buildUncheckedSession(
+        frozen: PreparedPair,
+        useNoStemVariant: Boolean,
+        onRefusal: ((String) -> Unit)? = null,
+        probeOnly: Boolean = false,
+    ): LoopMixSession? {
         val plan = frozen.plan ?: return null.also { onRefusal?.invoke("prepared_plan_missing") }
         val sampleRate = frozen.sampleRate
         if (sampleRate <= 0) return null.also { onRefusal?.invoke("invalid_sample_rate") }
@@ -93,7 +200,7 @@ internal class PreparedSessionManager(private val host: PreparedSessionHost) {
             .getOrDefault(1f).takeIf { it.isFinite() && it > 0f } ?: 1f
         val highQuality = runCatching { host.highQuality() }.getOrDefault(true)
         val planId = frozen.transitionPlanV1?.planId.orEmpty()
-        val capturePlayerEpoch = host.mixExecutor()?.capturePreparationEpoch()
+        val capturePlayerEpoch = if (probeOnly) null else host.mixExecutor()?.capturePreparationEpoch()
         val captureEnabled = capturePlayerEpoch != null
         var refusal: String? = null
         val lockWaitStartedMs = host.nowMs()
@@ -331,7 +438,8 @@ internal class PreparedSessionManager(private val host: PreparedSessionHost) {
                 ),
             )
         }
-        host.mixExecutor()?.dispatch(MixEvent.RendererPrepared(planId, targetGeneration, usedNoStem, tier))
+        host.mixExecutor()?.dispatch(MixEvent.RendererPrepared(planId, targetGeneration, usedNoStem, tier,
+            verifiedPlan = session.acousticVerifiedPlan))
     }
 
     /** Live-generation failures wake [com.music.bitchord.djmix.core.machine.MixMachine] immediately. Stale or released work stays silent. */
@@ -362,6 +470,11 @@ internal class PreparedSessionManager(private val host: PreparedSessionHost) {
 internal fun PreparedPair.withPreparedSession(session: LoopMixSession, useNoStemVariant: Boolean): PreparedPair {
     val useNoStem = useNoStemVariant || session.canonicalNoStemVariant
     return copy(
+        plan = session.plan,
+        transitionPlanV1 = session.acousticVerifiedPlan ?: transitionPlanV1,
+        frozenRecipe = session.acousticVerifiedPlan?.let { RecipeRegistry.byId(it.recipeId) } ?: frozenRecipe,
+        plannedWindowStartSec = session.acousticVerifiedPlan?.frozenExitMs?.div(1000.0) ?: plannedWindowStartSec,
+        plannedWindowEndSec = session.acousticVerifiedPlan?.let { (it.frozenExitMs + it.overlapDurationMs) / 1000.0 } ?: plannedWindowEndSec,
         preparedSession = session,
         preparedSessionNoStem = useNoStem,
         canonicalScript = if (useNoStem) canonicalScript else session.canonicalScript ?: canonicalScript,

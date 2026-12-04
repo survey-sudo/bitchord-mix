@@ -217,7 +217,7 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
                     tempoPct = tempoMatchPct,
                     locked = phase == MixUiPhase.ARMED,
                     rung = described.honestMoveName,
-                    reason = ui.inspectorReason,
+                    reason = "",
                     overlapBars = planBars,
                     actualDeckOverlapMs = described.facts.overlapMs,
                     cleanHandover = described.overlapCopy == "Clean Handover",
@@ -246,7 +246,6 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
                         countdownNote,
                         described.honestMoveName.takeIf { it.isNotBlank() },
                         ui.movedReason?.takeIf { it.isNotBlank() },
-                        splitUserFacingCopy(ui.inspectorReason).first.takeIf { it.isNotBlank() },
                     ).joinToString(" · ").ifBlank { headline },
                     style = if (ui.phase == MixUiPhase.MOVED) "moved" else "preparing",
                     progress = (ui.progressPct / 100f).coerceIn(0f, 1f),
@@ -256,7 +255,7 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
                     tempoPct = tempoMatchPct,
                     locked = false,
                     rung = described.honestMoveName,
-                    reason = ui.inspectorReason,
+                    reason = "",
                     overlapBars = planBars,
                     actualDeckOverlapMs = described.facts.overlapMs,
                     cleanHandover = described.overlapCopy == "Clean Handover",
@@ -283,7 +282,7 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
                 }
                 return status(
                     headline = headline,
-                    detail = listOf(described.tempoKeyStrategy, splitUserFacingCopy(ui.inspectorReason).first, aligned.trim())
+                    detail = listOf(described.tempoKeyStrategy, described.honestMoveName)
                         .filter { it.isNotBlank() }
                         .joinToString(" · "),
                     style = (mPlan?.geometry?.name ?: "mix").lowercase(),
@@ -294,7 +293,7 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
                     tempoPct = tempoMatchPct,
                     locked = true,
                     rung = described.honestMoveName,
-                    reason = ui.inspectorReason,
+                    reason = "",
                     overlapBars = planBars,
                     actualDeckOverlapMs = described.facts.overlapMs,
                     cleanHandover = described.overlapCopy == "Clean Handover",
@@ -442,6 +441,11 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
             secondsLeft = secondsLeft,
             gates = plan?.acousticVerification?.gates.orEmpty(),
             unavailableGates = plan?.acousticVerification?.unavailableEvidence.orEmpty(),
+            acousticReport = plan?.acousticVerification,
+            djLevel = plan?.djLevel ?: com.music.bitchord.djmix.core.contracts.DjLevel.SUBTLE,
+            barsRemaining = if (secondsLeft != null && plan != null) {
+                ceil(secondsLeft * 1000.0 / plan.barDurationMs.coerceAtLeast(1L)).toInt()
+            } else null,
             rawDiagnostics = diagnostics,
         )
     }

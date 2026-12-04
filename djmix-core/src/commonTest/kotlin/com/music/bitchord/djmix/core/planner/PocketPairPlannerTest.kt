@@ -74,7 +74,7 @@ class PocketPairPlannerTest {
     }
 
     @Test
-    fun localChromaClashRoutesToDrumBridgeC1OrEchoS4() {
+    fun localChromaClashUsesClubPitchOrMelodySwapAndPreservesSubtleEcho() {
         val barCount = 90
         val outTrack = makeTrack(
             id = "clash-out",
@@ -100,7 +100,7 @@ class PocketPairPlannerTest {
                 ),
             ),
         ).value
-        assertEquals("C1", stemmedPlan.recipeId, "Expected C1 drum bridge on local tritone clash, got ${stemmedPlan.recipeId}")
+        assertTrue(stemmedPlan.choreography?.melodySwap == true || stemmedPlan.outgoingPitchSemitones in -2..2 && stemmedPlan.outgoingPitchSemitones != 0)
 
         // Without stems at SUBTLE, S4 (Echo out) solves the key clash over S1/S2/S3.
         val noStemSubtle = assertIs<MixOutcome.Ok<TransitionPlanV1>>(
@@ -133,8 +133,8 @@ class PocketPairPlannerTest {
         // vc103: unbeatmatched C2 is hard-banned on beatmatchable CLUB pairs; the
         // beat-locked C1 echo no-stem variant (or S4 echo-out) handles the clash.
         assertTrue(
-            noStemClub.recipeId in setOf("S4", "C1"),
-            "Expected beatlocked S4 or C1 without stems at CLUB on local tritone clash, got ${noStemClub.recipeId}",
+            noStemClub.choreography?.melodySwap == true || noStemClub.outgoingPitchSemitones in -2..2 && noStemClub.outgoingPitchSemitones != 0,
+            "Club must shift or swap its clashing melody",
         )
     }
 

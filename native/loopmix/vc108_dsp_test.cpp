@@ -1,13 +1,16 @@
 #include "loopmix/loop_mix_renderer.h"
 
 #include <cassert>
+#include <chrono>
 #include <cstdlib>
 #include <cstdio>
+#include <ctime>
 #include <new>
 
 using namespace bitchord::loopmix::vc108;
 using bitchord::loopmix::Renderer;
 using bitchord::loopmix::Vc108RackSettings;
+using bitchord::loopmix::AcousticProbeWindow;
 
 static bool countAllocations = false;
 static size_t allocations = 0;
@@ -47,11 +50,19 @@ double response(int rate, float hz, Tick tick) {
 
 void isolator(int rate) {
   LR4Isolator iso;
+  iso.prepare(rate);
+  const Stereo impulse{.75f, -.25f};
+  const auto bypass = iso.process(impulse);
+  assert(bypass.left == impulse.left && bypass.right == impulse.right);
+  double deviation = 0;
   for (float hz : {20.f, 40.f, 150.f, 400.f, 650.f, 1500.f, 3500.f, 10000.f, 20000.f}) {
-    iso.prepare(rate);
-    const double result = response(rate, hz, [&](Stereo in) { return iso.process(in); });
-    assert(std::abs(result) < .05);
+    constexpr std::array<float, 4> activeUnity{.9998f, .9998f, .9998f, .9998f};
+    iso.prepare(rate, activeUnity);
+    const double result = response(rate, hz, [&](Stereo in) { return iso.process(in, activeUnity); });
+    deviation = std::max(deviation, std::abs(result - db(activeUnity[0])));
   }
+  assert(deviation < .05);
+  std::printf("LR4 active unity maximum deviation %.6f dB at %d Hz\n", deviation, rate);
   iso.prepare(rate);
   const auto silence = response(rate, 150, [&](Stereo in) { return iso.process(in, {0, 0, 0, 0}); });
   assert(silence < -100);
@@ -182,6 +193,7 @@ void limiterIndependentPeak(int rate) {
         peak = std::max(peak, std::abs(value));
       }
     }
+    std::printf("independent %.3f SR peak %.5f dBTP at %d Hz\n", ratio, db(peak), rate);
     assert(db(peak) <= -.95);
   }
 }
@@ -265,7 +277,7 @@ void gracefulLoopCarry(int rate, bool fullStems) {
 
   const auto first = renderer.renderAcousticProbe(0, 2 * rate + 11);
   const auto repeat = renderer.renderAcousticProbe(0, 2 * rate + 11);
-  assert(first.size() == 21 && repeat.size() == first.size() && first.back().frameCount == 11);
+  assert(first.size() == 21 && repeat.size() == first.size() && first[20].frameCount == 11);
   assert(first[12].vocalRms[0] > .09 && first[12].dryRms[0] > .09);
   assert(first[16].vocalRms[0] < first[12].vocalRms[0] * .5);
   assert(first[19].vocalRms[0] == 0 && first[19].dryRms[0] == 0);
@@ -273,6 +285,7 @@ void gracefulLoopCarry(int rate, bool fullStems) {
   assert(first[12].dryRms[1] == 0 && first[12].kickOnsetPeak[1] == 0);
   for (size_t index = 0; index < first.size(); ++index) {
     assert(first[index].startFrame == int64_t(index) * (rate / 10));
+    assert(first[index].contextFlag == 0);
     assert(first[index].dryRms == repeat[index].dryRms);
     assert(first[index].summedLufs == repeat[index].summedLufs);
     assert(first[index].truePeakDbtp == repeat[index].truePeakDbtp);
@@ -318,6 +331,302 @@ void approachRamp(int rate, bool sCurve) {
     assert(levelAt(output, rate, shiftedHz, start, start + .12) > .07);
 }
 
+void setStraightDeck(Renderer& renderer, int index, int seconds, double ratio = 1) {
+  auto& deck = renderer.deck(index);
+  const int rate = renderer.sampleRate();
+  deck.left.resize(size_t(seconds) * rate);
+  deck.right.resize(deck.left.size());
+  deck.knotTimes = {0, double(seconds - 1) * rate / ratio};
+  deck.knotPositions = {0, double(seconds - 1) * rate};
+  deck.runOn = true;
+}
+
+void transportSelection(int rate) {
+  Renderer unity(rate);
+  setStraightDeck(unity, 0, 3);
+  unity.prepare();
+  assert(unity.deck(0).transportMode == bitchord::loopmix::Deck::TransportMode::kUnity);
+
+  Renderer smallTempo(rate);
+  setStraightDeck(smallTempo, 0, 3, 1.035);
+  smallTempo.prepare();
+  assert(smallTempo.deck(0).transportMode == bitchord::loopmix::Deck::TransportMode::kHermite);
+
+  Renderer largeTempo(rate);
+  setStraightDeck(largeTempo, 0, 3, 1.036);
+  largeTempo.prepare();
+  assert(largeTempo.deck(0).transportMode == bitchord::loopmix::Deck::TransportMode::kStretch);
+
+  Renderer pitchShift(rate);
+  setStraightDeck(pitchShift, 0, 3, 1.01);
+  Vc108RackSettings config;
+  config.decks[0].pitchSemitones = .5f;
+  assert(pitchShift.setVc108Rack(config));
+  pitchShift.prepare();
+  assert(pitchShift.deck(0).transportMode == bitchord::loopmix::Deck::TransportMode::kStretch);
+
+  Renderer looped(rate);
+  setStraightDeck(looped, 0, 3);
+  looped.deck(0).loopStart = rate / 4;
+  looped.deck(0).loopEnd = rate / 2;
+  looped.prepare();
+  assert(looped.deck(0).transportMode == bitchord::loopmix::Deck::TransportMode::kStretch);
+
+  Renderer transient(rate);
+  setStraightDeck(transient, 0, 3);
+  transient.deck(0).left[rate / 2] = transient.deck(0).right[rate / 2] = .4f;
+  transient.prepare();
+  const auto pcm = render(transient, rate);
+  const auto peak = std::max_element(pcm.begin(), pcm.end(), [](float a, float b) {
+    return std::abs(a) < std::abs(b);
+  });
+  assert(std::abs(int(peak - pcm.begin()) - rate / 2) <= 1);
+}
+
+void residual(int rate) {
+  Renderer renderer(rate);
+  setStraightDeck(renderer, 0, 2);
+  auto& deck = renderer.deck(0);
+  const int length = int(deck.left.size());
+  std::vector<float> vocals(length), drums(length), bass(length);
+  for (int frame = 0; frame < length; ++frame) {
+    vocals[frame] = sine(frame, 440, rate, .19f);
+    drums[frame] = sine(frame, 131, rate, .27f);
+    bass[frame] = sine(frame, 57, rate, .35f);
+    deck.left[frame] = deck.right[frame] = vocals[frame] + drums[frame] + bass[frame] + sine(frame, 718, rate, .12f);
+  }
+  assert(renderer.setDeckStem(0, 0, vocals.data(), vocals.data(), length));
+  assert(renderer.setDeckStem(0, 1, drums.data(), drums.data(), length));
+  assert(renderer.setDeckStem(0, 2, bass.data(), bass.data(), length));
+  renderer.prepare();
+  float error = 0, unityError = 0;
+  constexpr float unity[] = {1, 1, 1, 1}, isolatedOther[] = {0, 0, 0, 1};
+  for (int frame = 0; frame < length; ++frame) {
+    float left, right;
+    deck.readStems(frame, 1, 0, unity, left, right);
+    unityError = std::max({unityError, std::abs(left - deck.left[frame]), std::abs(right - deck.right[frame])});
+    deck.readStems(frame, 1, 0, isolatedOther, left, right);
+    error = std::max(error, std::abs(left - sine(frame, 718, rate, .12f)));
+  }
+  assert(unityError == 0 && error < 1e-4f);
+  std::printf("scaled residual max error %.9f; bit-exact unity error %.1f\n", error, unityError);
+}
+
+std::vector<AcousticProbeWindow> probePair(int rate, float incomingHz, bool separatedDrums = false,
+    bool killIncomingLow = false, int shiftMs = 10) {
+  Renderer renderer(rate);
+  for (int index = 0; index < 2; ++index) {
+    setStraightDeck(renderer, index, 6);
+    auto& deck = renderer.deck(index);
+    std::vector<float> drums(deck.left.size());
+    for (int frame = 0; frame < int(deck.left.size()); ++frame) {
+      const int attack = frame - (1130 + index * shiftMs) * rate / 1000;
+      const float kick = attack < 0 ? 0.f : sine(attack, 58, rate, .68f) * std::exp(-float(attack) / (.021f * rate));
+      drums[frame] = kick;
+      const float bass = (index == 0 ? 1.f : -1.f) * sine(frame, 61, rate, .18f);
+      const float pitched = sine(frame, index == 0 ? 440 : incomingHz, rate, .23f);
+      deck.left[frame] = deck.right[frame] = bass + pitched + kick;
+    }
+    if (separatedDrums) assert(renderer.setDeckStem(index, 1, drums.data(), drums.data(), int(drums.size())));
+  }
+  Vc108RackSettings config;
+  config.unified = true;
+  if (killIncomingLow) {
+    config.decks[1].isolatorEnabled = true;
+    config.decks[1].bandGains = {0, 1, 1, 1};
+  }
+  assert(renderer.setVc108Rack(config));
+  return renderer.renderAcousticProbe(rate, rate);
+}
+
+void acousticMetrics(int rate) {
+  const auto clash = probePair(rate, 466.16376f);
+  const auto fifth = probePair(rate, 659.25511f);
+  const auto isolated = probePair(rate, 466.16376f, true);
+  const auto killed = probePair(rate, 466.16376f, false, true);
+  const auto alignedKilled = probePair(rate, 466.16376f, false, true, 0);
+  assert(clash.size() == 52 && fifth.size() == clash.size());
+  assert(clash.front().startFrame == 0 && clash.front().contextFlag == -1 && clash.front().dryRms[0] > .1);
+  assert(clash[10].startFrame == rate && clash[10].contextFlag == 0);
+  assert(clash[20].startFrame == 2 * rate && clash[20].contextFlag == 1 && clash[20].dryRms[1] > .1);
+  assert(clash.back().startFrame + clash.back().frameCount == int64_t(5.2 * rate));
+  assert(std::isnan(clash.front().kickLagMs) && clash[20].harmonicRoughness == 0);
+  const auto& onset = clash[11];
+  const auto& steady = clash[17];
+  assert(steady.subBassRms[0] > .09 && steady.subBassRms[1] > .09 && steady.summedSubBassRms < .035);
+  assert(std::abs(onset.kickLagMs - 10) <= 2);
+  assert(std::abs(isolated[11].kickLagMs - 10) <= 2);
+  assert(std::abs(killed[11].kickLagMs - 10) <= 2);
+  assert(std::abs(alignedKilled[11].kickLagMs) <= 3);
+  assert(std::isnan(isolated[17].kickLagMs)); // Bass-tail phase is not drum timing.
+  assert(steady.harmonicRoughness > fifth[17].harmonicRoughness + .4);
+  const auto packed = onset.pack();
+  static_assert(packed.size() == 16);
+  assert(packed[8] == onset.summedSubBassRms && packed[9] == onset.kickOnsetPeak[0] &&
+      packed[11] == onset.kickLagMs && packed[12] == onset.harmonicRoughness &&
+      packed[13] == onset.summedLufs && packed[14] == onset.truePeakDbtp && packed[15] == 0);
+  std::printf("probe 16 doubles, contexts 10/10/20; kick lag %.2f ms; summed sub RMS %.5f (decks %.5f / %.5f); "
+      "roughness m2 %.5f vs P5 %.5f\n", onset.kickLagMs, steady.summedSubBassRms,
+      steady.subBassRms[0], steady.subBassRms[1], steady.harmonicRoughness, fifth[27].harmonicRoughness);
+}
+
+void automationAndRoll(int rate) {
+  Renderer renderer(rate);
+  setStraightDeck(renderer, 0, 6);
+  auto& deck = renderer.deck(0);
+  for (int frame = 0; frame < int(deck.left.size()); ++frame)
+    deck.left[frame] = deck.right[frame] = sine(frame, 48, rate, .35f);
+  deck.lowDb = {{0}, {-30}};
+  auto* low = bitchord::loopmix::v2Envelope(deck, bitchord::loopmix::LR4_LOW_GAIN);
+  *low = {{0, 1.49, 1.51, 4}, {1, 1, 0, 0}};
+  deck.loopStart = 0;
+  deck.loopEnd = 2 * rate;
+  renderer.setLoopRoll(0, true, 0, .5, 4, 8);
+  renderer.prepare();
+  assert(deck.loopEndAt(.25) == 2 * rate && deck.loopEndAt(2.1) == rate &&
+      deck.loopEndAt(3.1) == rate / 2 && deck.loopEndAt(3.6) == rate / 4);
+  const auto pcm = render(renderer, 4 * rate);
+  assert(levelAt(pcm, rate, 48, .4, .7) > .28);
+  assert(levelAt(pcm, rate, 48, 1.7, 1.9) < .01);
+  std::printf("LR4 automation bypasses shelf; loop-roll windows 4/2/1/0.5 beats\n");
+}
+
+void wetMaster(int rate) {
+  auto probe = [&](bool effects) {
+    Renderer renderer(rate);
+    setStraightDeck(renderer, 0, 7);
+    auto& deck = renderer.deck(0);
+    for (int frame = 0; frame < int(deck.left.size()); ++frame)
+      deck.left[frame] = deck.right[frame] = .53f * (sine(frame, 204, rate) + sine(frame, 816, rate));
+    Vc108RackSettings config;
+    config.unified = true;
+    config.beatSec = .5;
+    if (effects) {
+      auto& club = config.decks[0];
+      club.echoSend = club.echoReturn = club.hallSend = club.hallReturn = 1.f;
+      club.echoFeedback = .85f;
+      club.hallFreezeFrame = rate * 3;
+    }
+    assert(renderer.setVc108Rack(config));
+    return renderer.renderAcousticProbe(0, 4 * rate);
+  };
+  const auto wet = probe(true), dry = probe(false);
+  assert(!wet.empty() && wet.size() == dry.size());
+  double spike = -100;
+  for (size_t index = 25; index < 60; ++index) spike = std::max(spike, wet[index].summedLufs - dry[index].summedLufs);
+  assert(spike <= 1.5);
+  std::printf("max full-scale echo+hall spike %.5f LU\n", spike);
+}
+
+void benchmark(int rate) {
+  using Clock = std::chrono::steady_clock;
+  Renderer renderer(rate);
+  Vc108RackSettings config;
+  config.unified = true;
+  config.deckBAutoTrimDb = -2;
+  config.vocalUnmaskAmount = .7f;
+  for (int index = 0; index < 2; ++index) {
+    setStraightDeck(renderer, index, 11, index == 0 ? 1.06 : .96);
+    auto& deck = renderer.deck(index);
+    auto& club = config.decks[index];
+    club.isolatorEnabled = true;
+    club.bandGains = {.52f, .95f, .86f, 1.f};
+    club.filterMode = FilterMode::SPLIT_MID;
+    club.filterStartHz = 550;
+    club.filterEndHz = 1550;
+    club.filterEndFrame = 8 * rate;
+    club.echoSend = club.echoReturn = club.hallSend = club.hallReturn = .65f;
+    club.riserLevel = .6f;
+    club.riserPitchClass = 5 + index;
+    club.pitchSemitones = index == 1 ? 1.f : 0.f;
+    club.vocalMatchDb = index == 0 ? -2.f : 0.f;
+    std::vector<float> voice(deck.left.size());
+    for (int frame = 0; frame < int(deck.left.size()); ++frame) {
+      voice[frame] = sine(frame, 450 + 70 * index, rate, .17f);
+      deck.left[frame] = sine(frame, 87 + 7 * index, rate, .39f) + voice[frame];
+      deck.right[frame] = sine(frame, 173 + 9 * index, rate, .35f) + voice[frame];
+    }
+    assert(renderer.setDeckStem(index, 0, voice.data(), voice.data(), int(voice.size())));
+  }
+  for (int point = 0; point <= 100; ++point) {
+    renderer.deck(0).energyGain.times.push_back(point * .11);
+    renderer.deck(0).energyGain.values.push_back(point % 2 ? .94f : 1.f);
+  }
+  assert(renderer.setVc108Rack(config));
+  renderer.prepare();
+  constexpr int frames = 1024, blockCount = 320;
+  std::array<float, 2 * frames> pcm{};
+  int64_t now = renderer.firstFrame();
+  double total = 0, maximum = 0;
+  double maximumCpu = 0;
+  const auto cpuClock = [] {
+#if defined(CLOCK_THREAD_CPUTIME_ID)
+    timespec now{};
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now);
+    return 1000. * now.tv_sec + 1e-6 * now.tv_nsec;
+#else
+    return 1000. * std::clock() / CLOCKS_PER_SEC;
+#endif
+  };
+  double firstWall = 0, firstCpu = 0;
+  allocations = 0;
+  countAllocations = true;
+  for (int warmup = 0; warmup < 64; ++warmup, now += frames) {
+    const double cpuStarted = cpuClock();
+    const auto started = Clock::now();
+    renderer.render(now, pcm.data(), frames);
+    if (warmup == 0) {
+      firstWall = std::chrono::duration<double, std::milli>(Clock::now() - started).count();
+      firstCpu = cpuClock() - cpuStarted;
+    }
+  }
+  countAllocations = false;
+  std::printf("first prepared DSP block: wall %.6f ms, CPU %.6f ms; %zu warmup allocations\n", firstWall, firstCpu, allocations);
+  assert(firstWall < 1.5 && firstCpu < 1.5 && allocations == 0);
+  std::array<double, blockCount> samples{};
+  allocations = 0;
+  countAllocations = true;
+  for (int block = 0; block < blockCount; ++block, now += frames) {
+    const double cpuStarted = cpuClock();
+    const auto started = Clock::now();
+    renderer.render(now, pcm.data(), frames);
+    const double duration = std::chrono::duration<double, std::milli>(Clock::now() - started).count();
+    maximumCpu = std::max(maximumCpu, cpuClock() - cpuStarted);
+    samples[block] = duration;
+    total += duration;
+    maximum = std::max(maximum, duration);
+  }
+  countAllocations = false;
+  for (int block = 0; block < blockCount; ++block)
+    if (samples[block] >= 1.3) std::printf("slow DSP block %d: wall %.6f ms\n", block, samples[block]);
+  std::sort(samples.begin(), samples.end());
+  const double mean = total / blockCount;
+  const double p95 = samples[blockCount * 95 / 100];
+  std::printf("full DSP %d x %d: wall mean %.6f ms, p95 %.6f ms, max %.6f ms; CPU max %.6f ms; %zu allocations\n",
+      blockCount, frames, mean, p95, maximum, maximumCpu, allocations);
+  assert(allocations == 0 && mean < 1.2 && maximumCpu < 1.5 && p95 < 1.3 && maximum < 1.5);
+
+  auto isoTiming = [&](bool active) {
+    LR4Isolator isolator;
+    const std::array<float, 4> targets = active ? std::array<float, 4>{.8f, 1, 1, 1} : std::array<float, 4>{1, 1, 1, 1};
+    isolator.prepare(rate, targets);
+    float sum = 0;
+    const auto started = Clock::now();
+    for (int block = 0; block < blockCount; ++block) for (int sample = 0; sample < frames; ++sample) {
+      const Stereo input{pcm[2 * sample], pcm[2 * sample + 1]};
+      const auto output = isolator.process(input, targets);
+      if (!active) assert(input.left == output.left && input.right == output.right);
+      sum += output.left;
+    }
+    const auto duration = std::chrono::duration<double, std::milli>(Clock::now() - started).count() / blockCount;
+    assert(std::isfinite(sum));
+    return duration;
+  };
+  const double bypass = isoTiming(false), active = isoTiming(true);
+  std::printf("LR4/1024 bit-exact bypass %.6f ms; active %.6f ms\n", bypass, active);
+  assert(bypass < active);
+}
+
 }  // namespace
 
 int main() {
@@ -335,4 +644,12 @@ int main() {
     approachRamp(rate, true);
     std::printf("vc108 DSP passed at %d Hz\n", rate);
   }
+  constexpr int rate = 48000;
+  residual(rate);
+  transportSelection(rate);
+  acousticMetrics(rate);
+  automationAndRoll(rate);
+  wetMaster(rate);
+  benchmark(rate);
+  std::puts("vc109 hard gate 1 passed at 48000 Hz");
 }

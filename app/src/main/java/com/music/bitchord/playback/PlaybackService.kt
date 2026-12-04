@@ -112,7 +112,10 @@ import com.music.bitchord.data.innertube.InnertubeParser
 import com.music.bitchord.data.YtMusicRepository
 import com.music.bitchord.data.lyrics.EmbeddedLyrics
 import com.music.bitchord.data.lyrics.LyricLine
+import com.music.bitchord.data.lyrics.LrcLib
 import com.music.bitchord.data.lyrics.LyricsRepository
+import com.music.bitchord.djmix.core.analysis.VocalPhraseTracker
+import com.music.bitchord.djmix.core.contracts.LyricPhraseSpan
 import com.music.bitchord.data.lyrics.LyricsSource
 import com.music.bitchord.data.model.NOTIFICATION_ART_PX
 import com.music.bitchord.data.model.PlaybackSourceType
@@ -769,6 +772,15 @@ class PlaybackService : MediaLibraryService() {
 
     /** Automix's DSP analyzer — see [com.music.bitchord.playback.smart.TrackAnalyzer]. */
     private val trackAnalyzer = com.music.bitchord.playback.smart.TrackAnalyzer(this, AudioCache)
+
+    private val lyricLinesByTrack = java.util.concurrent.ConcurrentHashMap<String, List<LyricLine>>()
+
+    init {
+        // lyricPhraseSpansSource: word spans when the line is word-synced, otherwise LRC line bounds.
+        trackAnalyzer.lyricPhraseSpansSource = { trackId, durationMs ->
+            lyricPhraseSpansFor(trackId, durationMs)
+        }
+    }
 
     /**
      * Every mediaId -> playback URI this service has ever seen, remembered at
@@ -2321,12 +2333,52 @@ class PlaybackService : MediaLibraryService() {
         }
     }
 
+    /**
+     * Live synced lyrics for analysis. Word-synced [LyricLine.words] become
+     * phrase spans; otherwise the lines are rendered to LRC and parsed by
+     * [LrcLib] plus [VocalPhraseTracker.parseLrcPhraseSpans].
+     */
+    private fun lyricPhraseSpansFor(trackId: String, durationMs: Long): List<LyricPhraseSpan> {
+        val cached = lyricLinesByTrack[trackId]
+        val lines = cached ?: run {
+            val item = player?.let { exo ->
+                (0 until exo.mediaItemCount).firstOrNull { exo.getMediaItemAt(it).mediaId == trackId }
+                    ?.let { exo.getMediaItemAt(it) }
+            } ?: return emptyList()
+            val fetched = runBlocking(Dispatchers.IO) {
+                kotlinx.coroutines.withTimeoutOrNull(LOOP_MIX_LYRICS_TIMEOUT_MS) {
+                    loopMixLyrics(item, durationMs)
+                }
+            }
+            if (fetched != null) lyricLinesByTrack[trackId] = fetched
+            fetched
+        } ?: return emptyList()
+        return lyricLinesToPhraseSpans(lines, durationMs)
+    }
+
+    private fun lyricLinesToPhraseSpans(lines: List<LyricLine>, durationMs: Long): List<LyricPhraseSpan> {
+        val wordSynced = lines.any { it.words.size >= 2 }
+        if (wordSynced) {
+            return VocalPhraseTracker.phraseSpansFromWords(
+                lines.flatMap { line -> line.words.map { word -> word.startMs to word.endMs } },
+            )
+        }
+        val lrc = lines.joinToString("\n") { line ->
+            val minutes = line.timeMs / 60_000L
+            val seconds = (line.timeMs % 60_000L) / 1_000L
+            val millis = line.timeMs % 1_000L
+            "[%02d:%02d.%03d]%s".format(minutes, seconds, millis, line.text)
+        }
+        LrcLib.parseLrc(lrc)
+        return VocalPhraseTracker.parseLrcPhraseSpans(lrc, durationMs)
+    }
+
     private fun createPairPreparer(): com.music.bitchord.playback.djmix.PairPreparer {
         // Main thread (onCreate / output rebuild): re-prime so a prep task
         // that runs before the first Handler tick still reads a live
         // position rather than the initial zero.
         refreshPlayerPositionSnapshot()
-        return com.music.bitchord.playback.djmix.PairPreparer(
+        val preparer = com.music.bitchord.playback.djmix.PairPreparer(
             scope = scope,
             analysisFor = { id -> trackAnalyzer.analysisFor(id) },
             analysisUpdates = trackAnalyzer.analysisUpdates,
@@ -2340,10 +2392,10 @@ class PlaybackService : MediaLibraryService() {
                 uri?.let { trackAnalyzer.loopRegion(track.id, it, track.durationSec, from, to, rate) }
             },
             separateStems = { trackId, left, right, rate, start, shouldAbort ->
-                // vc104 PR-4: SCNet separation is only started with the same system-memory guard
-                // as shadow upgrades (POCO F6 LMK force-close protection).
+                // Stage A vocals_umxhq_int8.onnx, then Stage B scnet.int8.onnx.
+                // The audio-critical window is polled between the two stages.
                 if (trackAnalyzer.canUseStems() && systemMemorySufficientForHeavyJobs()) {
-                    trackAnalyzer.stemSeparator.separateFor(trackId, left, right, rate, start, shouldAbort)
+                    trackAnalyzer.separateTwoStage(trackId, left, right, rate, start, shouldAbort)
                 } else null
             },
             stemLock = trackAnalyzer.stemLock,
@@ -2378,6 +2430,10 @@ class PlaybackService : MediaLibraryService() {
                     com.music.bitchord.playback.djmix.PairPreparer.defaultShadowMemorySufficient()
             },
         )
+        trackAnalyzer.onSeparatedStem = { trackId, stems, left, right, rate, start ->
+            preparer.noteSeparatedStem(trackId, stems, left, right, rate, start)
+        }
+        return preparer
     }
 
     /**

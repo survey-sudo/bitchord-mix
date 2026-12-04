@@ -271,10 +271,11 @@ object PlaybackGeometryQualification {
             else -> nominal.outTo
         }
         return LoopMix.RegionBounds(
-            maxOf(0.0, nominal.outFrom),
+            maxOf(0.0, minOf(nominal.outFrom, plan.out.loopStart - 3.2)),
             regionTo,
             maxOf(0.0, nominal.inFrom),
-            maxOf(nominal.inTo, geometry.handoverTrack + nominal.inTo - clock.elementTrackTime, geometry.requiredEnd),
+            maxOf(nominal.inTo, geometry.handoverTrack + nominal.inTo - clock.elementTrackTime,
+                geometry.requiredEnd, geometry.handoverTrack + 5.2),
         )
     }
 
@@ -284,7 +285,12 @@ object PlaybackGeometryQualification {
         outAnalysis: TrackAnalysis?, bounds: LoopMix.RegionBounds,
     ): String? {
         val eof = outAnalysis?.duration?.takeIf { it.isFinite() && it > plan.out.loopStart }
-        val outEnd = if (!plan.outLoops && eof != null) minOf(bounds.outTo, eof) else bounds.outTo
+        val decodedEnd = out.start + out.left.size.toDouble() / sampleRate
+        // Analysis duration crosses a millisecond serialization boundary; decoded
+        // coverage remains sample-exact. Rounded metadata must not demand PCM
+        // beyond a complete source EOF (nor excuse a genuinely truncated region).
+        val physicalEof = if (eof != null && abs(eof - decodedEnd) <= .0005) minOf(eof, decodedEnd) else eof
+        val outEnd = if (!plan.outLoops && physicalEof != null) minOf(bounds.outTo, physicalEof) else bounds.outTo
         if (!coversPhysical(out, sampleRate, bounds.outFrom, outEnd) ||
             !coversOutgoingStartAndLoop(out, sampleRate, plan)) return "prepared_out_pcm_incomplete"
         if (!coversPhysical(inn, sampleRate, bounds.inFrom, bounds.inTo)) return "prepared_in_pcm_incomplete"

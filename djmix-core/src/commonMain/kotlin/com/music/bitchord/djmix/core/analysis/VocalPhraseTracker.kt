@@ -2,8 +2,11 @@ package com.music.bitchord.djmix.core.analysis
 
 import com.music.bitchord.djmix.core.contracts.LyricPhraseSpan
 import com.music.bitchord.djmix.core.contracts.TimeRangeMs
+import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.log10
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 import kotlin.math.sqrt
@@ -33,6 +36,8 @@ data class VocalPhraseResolution(
     val advice: PhraseExitAdvice,
     /** The advised next clean boundary, when [PhraseExitAdvice.SHIFT_TO_PHRASE_BOUNDARY]. */
     val nextCleanBoundaryMs: Long?,
+    /** Vocal entry snapped to a breath pocket near the lyric start, when one was supplied. */
+    val snappedEntryMs: Long? = null,
 )
 
 /**
@@ -221,6 +226,76 @@ object VocalPhraseTracker {
     }
 
     /**
+     * Quiet pockets in a vocal stem or in a `250 Hz – 4 kHz` vocal guide.
+     * A pocket lasts at least [minGapMs] and sits [dropBelowLocalPeakDb] below
+     * the local vocal peak, so a cut can land in the breath instead of a word.
+     */
+    fun detectBreathPockets(
+        pcmMono: FloatArray,
+        sampleRate: Int,
+        minGapMs: Int = 40,
+        dropBelowLocalPeakDb: Double = 15.0,
+    ): List<TimeRangeMs> {
+        if (pcmMono.isEmpty() || sampleRate <= 0 || minGapMs <= 0) return emptyList()
+        val fps = 100
+        val db = midBandRmsDb(pcmMono, sampleRate, fps)
+        if (db.isEmpty()) return emptyList()
+        val frameMs = 1000.0 / fps
+        val localFrames = (2_000.0 / frameMs).roundToInt().coerceAtLeast(1)
+        val minFrames = max(1, (minGapMs / frameMs).roundToInt())
+        val pockets = ArrayList<TimeRangeMs>()
+        var runStart = -1
+        for (index in db.indices) {
+            val from = max(0, index - localFrames)
+            val until = min(db.size - 1, index + localFrames)
+            var peak = -120.0
+            for (look in from..until) if (db[look] > peak) peak = db[look].toDouble()
+            val quiet = peak > SILENCE_GATE_DBFS && db[index] <= peak - dropBelowLocalPeakDb
+            if (quiet && runStart < 0) runStart = index
+            if ((!quiet || index == db.lastIndex) && runStart >= 0) {
+                val endFrame = if (quiet && index == db.lastIndex) index + 1 else index
+                if (endFrame - runStart >= minFrames) {
+                    val startMs = (runStart * frameMs).roundToLong()
+                    val endMs = (endFrame * frameMs).roundToLong()
+                    if (endMs - startMs >= minGapMs) pockets += TimeRangeMs(startMs, endMs)
+                }
+                runStart = -1
+            }
+        }
+        return pockets
+    }
+
+    /** Word-synced intervals. Each span is one sung word, so a boundary is never mid-word. */
+    fun phraseSpansFromWords(wordStartEndMs: List<Pair<Long, Long>>): List<LyricPhraseSpan> =
+        wordStartEndMs.mapNotNull { (start, end) ->
+            val safeStart = start.coerceAtLeast(0L)
+            val safeEnd = max(safeStart, end)
+            if (safeEnd > safeStart) LyricPhraseSpan(safeStart, safeEnd) else null
+        }
+
+    /** Line starts become spans that end at the next line (or [trackDurationMs]). */
+    fun phraseSpansFromLineStarts(lineStartsMs: List<Long>, trackDurationMs: Long): List<LyricPhraseSpan> {
+        if (lineStartsMs.isEmpty()) return emptyList()
+        val starts = lineStartsMs.filter { it >= 0L }.distinct().sorted()
+        return starts.mapIndexed { index, start ->
+            val end = when {
+                index + 1 < starts.size -> max(start, starts[index + 1])
+                trackDurationMs > start -> trackDurationMs
+                else -> start + 5_000L
+            }
+            LyricPhraseSpan(start, end)
+        }.filter { it.endMs > it.startMs }
+    }
+
+    /** Breath pocket whose start is closest to [edgeMs], within [radiusMs]. */
+    fun nearestBreathPocket(edgeMs: Long, pockets: List<TimeRangeMs>, radiusMs: Long = 450L): TimeRangeMs? =
+        pockets.filter { pocket ->
+            abs(pocket.startMs - edgeMs) <= radiusMs ||
+                abs(pocket.endMs - edgeMs) <= radiusMs ||
+                edgeMs in pocket.startMs..pocket.endMs
+        }.minByOrNull { abs(it.startMs - edgeMs) }
+
+    /**
      * Parses an LRC file into sung line intervals `[lineStartMs, lineEndMs)`.
      *
      * Supports multiple timestamps per line, the `[offset:±ms]` tag, and
@@ -293,6 +368,7 @@ object VocalPhraseTracker {
         presenceThreshold: Float = 0.5f,
         barMs: Long = 2_000L,
         phraseBoundariesMs: List<Long> = emptyList(),
+        breathPocketsMs: List<TimeRangeMs> = emptyList(),
     ): VocalPhraseResolution {
         val activeLyric = lyricSpans.firstOrNull { it.contains(exitMs) }
         val vocalEnd = vocalDropBelowThresholdMs(exitMs, vocalPresence50fps, presenceThreshold)
@@ -307,7 +383,10 @@ object VocalPhraseTracker {
         }
         val lyricEnd = activeLyric?.endMs
         val rawFinish = listOfNotNull(lyricEnd, vocalEnd).minOrNull() ?: exitMs
-        val phraseFinishMs = rawFinish + BREATH_TAIL_MS
+        val finishEdge = lyricEnd ?: rawFinish
+        val finishPocket = nearestBreathPocket(finishEdge, breathPocketsMs)
+        val phraseFinishMs = finishPocket?.startMs ?: (rawFinish + BREATH_TAIL_MS)
+        val snappedEntryMs = activeLyric?.let { nearestBreathPocket(it.startMs, breathPocketsMs)?.startMs }
         val boundaries = if (phraseBoundariesMs.isNotEmpty()) {
             phraseBoundariesMs.filter { it >= phraseFinishMs && it <= phraseFinishMs + BOUNDARY_SEARCH_BARS * barMs }
                 .sorted()
@@ -326,6 +405,7 @@ object VocalPhraseTracker {
                 PhraseExitAdvice.GRACEFUL_RELEASE_V2
             },
             nextCleanBoundaryMs = nextBoundary,
+            snappedEntryMs = snappedEntryMs,
         )
     }
 

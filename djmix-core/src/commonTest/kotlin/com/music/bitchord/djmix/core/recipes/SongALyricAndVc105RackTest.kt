@@ -36,8 +36,8 @@ class SongALyricAndVc105RackTest {
             "S6" to "velvetBlend",
             "S5" to "velvetBlend",
         )
-        val disabledIds = setOf("F5", "C6", "F6", "F2", "F7", "F9", "C8", "C9", "F10")
-        assertEquals(expectedProfiles.keys, RecipeRegistry.all().filter { it.enabled }.map { it.id }.toSet())
+        val disabledIds = setOf("F5", "C6", "F6", "F2", "F7", "F9", "C8", "C9")
+        assertEquals(expectedProfiles.keys + "F10", RecipeRegistry.all().filter { it.enabled }.map { it.id }.toSet())
         assertTrue(disabledIds.all { RecipeRegistry.builtIn(it)?.enabled == false })
 
         for ((id, profile) in expectedProfiles) {
@@ -63,6 +63,13 @@ class SongALyricAndVc105RackTest {
                         useNoStemVariant = noStem,
                     ),
                 ).value
+                if (recipe.level == DjLevel.FESTIVAL) {
+                    val rack = assertNotNull(script.vc108Rack, "$id must compile the unified flagship rack")
+                    assertTrue(rack.unified)
+                    assertEquals(id, script.archetypeTechnique?.festivalRecipeId)
+                    assertTrue(rack.outgoing.lanes.map { it.kind.nativeId }.containsAll(listOf(20, 21, 22, 23, 24)))
+                    continue
+                }
                 val rack = assertNotNull(script.vc105Rack, "$id (noStem=$noStem) must emit vc105Rack")
                 assertEquals(profile, rack.profile, id)
                 assertTrue(rack.beatSec in 0.2..1.5, id)
@@ -166,7 +173,7 @@ class SongALyricAndVc105RackTest {
             ),
         )
 
-        val f1 = requireNotNull(RecipeRegistry.builtIn("F1"))
+        val f1 = requireNotNull(RecipeRegistry.builtIn("F4"))
         val fixture = CanonicalFixture(release = 16.0)
         val basePlan = fixture.plan(f1, DjLevel.FESTIVAL)
         val f1Plan = basePlan.copy(
@@ -192,7 +199,7 @@ class SongALyricAndVc105RackTest {
         val gainAt85 = ChoreoGuard.evaluateLaneAt(outGain, 8.5)
         assertTrue(gainAt85 > 0.5f, "Song A must not slam dead at t=8.0s swap while completing vocal phrase (got $gainAt85)")
         assertEquals(0f, ChoreoGuard.evaluateLaneAt(outGain, 16.0), 1e-3f)
-        assertEquals(10.2, assertNotNull(script.vc105Rack).swapSec, 1e-6)
+        assertEquals(10_200L * fixture.sr / 1000, assertNotNull(script.vc108Rack).vocalReleaseEndFrame)
 
         // Stem recipe (C4): OUT STEM_VOCALS stays open cleanly through outVocalReleaseSec then cosine fades
         val c4 = requireNotNull(RecipeRegistry.builtIn("C4"))

@@ -93,7 +93,7 @@ class Vc103Phase2ContractTest {
             generation = 1L,
             outTrack = track("lr-out", 124.0),
             inTrack = track("lr-in", 124.0),
-            djLevel = DjLevel.FESTIVAL,
+            djLevel = DjLevel.CLUB,
             positionMs = 99_500L,
         )
         val exit = assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.planLastResortMusicalExit(request)).value

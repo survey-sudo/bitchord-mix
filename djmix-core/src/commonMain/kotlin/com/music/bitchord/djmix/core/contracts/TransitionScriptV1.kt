@@ -263,6 +263,7 @@ data class RollFxParams(
     val hpfEndHz: Float = 2_000f,
     val boostDb: Float = 2f,
     val stopOnDownbeat: Boolean = true,
+    val instrumentalBed: Boolean = false,
 )
 
 /** Typed parameters for resonant HPF/LPF frequency sweeps. */
@@ -516,6 +517,8 @@ data class TransitionScriptV1(
     val vc105Rack: Vc105RackConfig? = null,
     val vc108Rack: Vc108RackConfig? = null,
     val archetypeTechnique: DjTechnique? = null,
+    val djLevel: DjLevel? = null,
+    val recipeId: String? = null,
 ) {
     init {
         require(schema == 1) { "TransitionScriptV1 requires schema == 1, got $schema" }
