@@ -102,7 +102,7 @@ Run before every release.
 
 `android-ci.yml`:
 
-- `:djmix-core` tests: MixMachine table (11 × 20) + property (10k) + replay tests, planner tests,
+- `:djmix-core` tests: MixMachine table (11 × 24) + property (10k) + replay tests, planner tests,
   recipe linter tests;
 - native gates: analyzer and stem-DSP tests; `--v2-probe` and **bit-identity** probes
   (`native/loopmix/loop_mix_renderer_startup_probe.cpp` path, ADR 0008);

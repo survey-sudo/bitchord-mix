@@ -7,6 +7,7 @@ import com.music.bitchord.djmix.core.contracts.DjPhraseRole
 import com.music.bitchord.djmix.core.contracts.DjTechnique
 import com.music.bitchord.djmix.core.contracts.InstrumentalBedCarry
 import com.music.bitchord.djmix.core.contracts.LinkedBassEdge
+import com.music.bitchord.djmix.core.contracts.NativeSessionAdmissionDecision
 import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.contracts.SectionType
 import com.music.bitchord.djmix.core.contracts.StemKind
@@ -85,7 +86,12 @@ internal object ClubEnginePlanner {
             for (attempt in 0 until 3) {
                 val plan = place(request, recipe, move, fading, rejected, compact) ?: break
                 val verified = AcousticMixVerifier.verifyWithRepair(request, plan)
-                if (verified.acousticVerification?.hardDefects.isNullOrEmpty()) return@mapNotNull verified
+                // Measured safety only. An advisory energy hole/jump (FAILED verdict) and
+                // a probe that measured nothing are not vetoes; otherwise every candidate
+                // is rejected and the whole mode reports "no mode-compatible placement".
+                if (NativeSessionAdmissionDecision.of(verified.acousticVerification).admitted) {
+                    return@mapNotNull verified
+                }
                 rejected += plan.frozenExitMs to plan.frozenEntryMs
             }
             null
@@ -182,9 +188,19 @@ internal object ClubEnginePlanner {
         val longest = if (openingTeaser != null && move.nativeDrop) minOf(maxBars, 8) else maxBars
         val lengths = listOf(longest, 8, 4).distinct() + if (compact) listOf(2, 1) else emptyList()
         for (bars in lengths) {
-            val teaser = (landingTeaser ?: openingTeaser)?.takeIf { bars >= 4 }
-            val active = (bars * 4 * beat + if (bars == 4 && teaser != null) incomingBeat else 0.0).roundToLong()
+            val opening = (landingTeaser ?: openingTeaser)?.takeIf { bars >= 4 }
+            val active = (bars * 4 * beat + if (bars == 4 && opening != null) incomingBeat else 0.0).roundToLong()
             val tail = (if (roll || move.nativeDrop) incomingBeat else beat * 4).roundToLong().coerceAtMost(active / 2)
+            // A teaser releases from its source END, not its opening cue. Place
+            // that end so the intervening run-on reaches the drop at the swap.
+            // If no whole analyzed loop fits, use the existing straight drop cue.
+            val teaser = if (opening != null && !move.nativeDrop && drops.isNotEmpty() &&
+                move.technique.signatureMove in setOf(DjTechnique.DROP_SWAP, DjTechnique.DOUBLE_DROP, DjTechnique.RISER_BUILD_DROP)) {
+                val runOn = ((maxOf(active - tail, (16 * beat).roundToLong()) - (16 * beat).roundToLong()) * move.incomingRate).roundToLong()
+                drops.asSequence().mapNotNull { drop -> AutoIntroTeaser.beforeLanding(incoming, openingFloor, drop - runOn) }
+                    .firstOrNull { it.startMs <= baseInFloor + entryLimit &&
+                        it.endMs + runOn + tail * move.incomingRate + settleRunwayMs < inEnd }
+            } else opening
             val beforeStrike = maxOf(active - tail, if (teaser == null) 0 else (16 * beat).roundToLong())
             val teaserHold = teaser?.let { (approach + 16 * beat).roundToLong() }
             val hold = if (move.nativeDrop) approach + beforeStrike else teaserHold ?: approach

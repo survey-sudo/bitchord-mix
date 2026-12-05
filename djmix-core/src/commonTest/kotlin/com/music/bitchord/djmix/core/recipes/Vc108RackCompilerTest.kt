@@ -19,6 +19,63 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class Vc108RackCompilerTest {
+    @Test fun melodySwapKeepsOutgoingBodyWhileIncomingTeaserIsMuffled() {
+        for (technique in listOf(DjTechnique.DROP_SWAP, DjTechnique.RISER_BUILD_DROP)) {
+            for (teaser in listOf(true, false)) {
+                val fixture = CanonicalFixture(release = 32.0, hold = 16.0)
+                val recipe = assertNotNull(RecipeRegistry.builtIn("F1"))
+                val base = fixture.plan(recipe, DjLevel.FESTIVAL)
+                val entry = base.frozenEntryMs / 1000.0
+                val move = Vc108Choreography(technique, approachSeconds = 8.0, melodySwap = true,
+                    incomingLoopStartSec = entry.takeIf { teaser },
+                    incomingLoopEndSec = (entry + 4.0).takeIf { teaser },
+                    incomingLoopStartMixSec = 8.0.takeIf { teaser },
+                    incomingLoopReleaseMixSec = 16.0.takeIf { teaser })
+                val plan = base.copy(swapDownbeatMs = base.frozenExitMs + 28_000,
+                    recipeParams = base.recipeParams + ("clubEngine" to 1.0), choreography = move)
+                val geometry = RecipeInterpreter.freezeVc108DeckRates(plan, fixture.geometry, fixture.sr)
+                val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(RecipeInterpreter.compileFrozen(recipe,
+                    plan, geometry, fixture.region(DeckTarget.OUT, geometry), fixture.region(DeckTarget.IN, geometry))).value
+                val lane = assertNotNull(script.vc108Rack).outgoing.lanes.single { it.kind == Vc109LaneKind.LR4_HIGH_MID_GAIN }
+                val probe = 24.0
+                val index = lane.timesSec.indexOfLast { it <= probe }.coerceAtMost(lane.values.lastIndex - 1)
+                val fraction = (probe - lane.timesSec[index]) / (lane.timesSec[index + 1] - lane.timesSec[index])
+                val gain = lane.values[index] + (lane.values[index + 1] - lane.values[index]) * fraction
+                assertEquals(if (teaser) 1.0 else 0.0, gain, 1e-6,
+                    "Do not erase the outgoing melody while its replacement is still low-passed; retain the unmuffled harmony carve")
+                assertEquals(0f, lane.values.last(), "The melody still has to exchange before outgoing release")
+            }
+        }
+    }
+
+    @Test fun dropSwapIncomingGainFollowsAudibleStartNotTeaserRelease() {
+        for (teaser in listOf(true, false)) for (nativeDrop in listOf(false, true)) {
+            val fixture = CanonicalFixture(release = 32.0, hold = 16.0)
+            val recipe = assertNotNull(RecipeRegistry.builtIn("F1"))
+            val base = fixture.plan(recipe, DjLevel.FESTIVAL)
+            val entry = base.frozenEntryMs / 1000.0
+            val move = Vc108Choreography(DjTechnique.DROP_SWAP, approachSeconds = 8.0,
+                nativeDrop = nativeDrop, beatMatched = !nativeDrop,
+                incomingLoopStartSec = entry.takeIf { teaser },
+                incomingLoopEndSec = (entry + 4.0).takeIf { teaser },
+                incomingLoopStartMixSec = 8.0.takeIf { teaser },
+                incomingLoopReleaseMixSec = 16.0.takeIf { teaser })
+            val plan = base.copy(swapDownbeatMs = base.frozenExitMs + 28_000,
+                recipeParams = base.recipeParams + ("clubEngine" to 1.0), choreography = move)
+            val geometry = RecipeInterpreter.freezeVc108DeckRates(plan, fixture.geometry, fixture.sr)
+            val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(RecipeInterpreter.compileFrozen(recipe,
+                plan, geometry, fixture.region(DeckTarget.OUT, geometry), fixture.region(DeckTarget.IN, geometry))).value
+            val lane = script.envelopes.single { it.deck == DeckTarget.IN && it.kind == EnvelopeKind.GAIN }
+            val audibleStart = if (teaser) 8.0 else 16.0
+            assertTrue(lane.timesSec.zip(lane.values).filter { it.first <= audibleStart }.all { it.second == 0f },
+                "The incoming deck must stay silent before its physical start")
+            val buildup = lane.timesSec.zip(lane.values).filter { it.first >= audibleStart && it.first < 28.0 }
+            assertTrue(buildup.zipWithNext().all { (a, b) -> b.second >= a.second },
+                "A drop-swap buildup must not fade back to zero at teaser release: $buildup")
+            assertEquals(if (nativeDrop) 0f else .55f, buildup.last().second)
+        }
+    }
+
     @Test fun measuredIncomingCorrectionsLargerThanTwentyMsKeepAdvancingKnots() {
         val fixture = CanonicalFixture(release = 32.0, hold = 12.0)
         val recipe = assertNotNull(RecipeRegistry.builtIn("C2"))

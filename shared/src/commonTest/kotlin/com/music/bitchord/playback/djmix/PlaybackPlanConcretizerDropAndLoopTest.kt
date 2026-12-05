@@ -39,6 +39,24 @@ import kotlin.test.assertTrue
 class PlaybackPlanConcretizerDropAndLoopTest {
     private val sampleRate = 48_000
 
+    @Test fun loopTailReachingTheSourceEndIsSilenceNotMissingPcm() {
+        // Loop roll on the last phrase: the echo/exit tail runs into the file's end.
+        val out = LoopMix.Pick(160.0, 167.5, 4, .5, 120.0, 0.0, LoopMix.Check.MASK)
+        val plan = LoopMix.Plan(out, out.copy(loopStart = 16.0, loopEnd = 24.0),
+            1.0, 4, 8, 4, 16, outLoops = true, inLoops = false)
+        val bounds = LoopMix.RegionBounds(160.0, 168.0, 16.0, 24.0)
+        val analysis = legacyTrack("out", 120.0).copy(duration = 168.0)
+
+        // Decoded to the real end (0.3 s short of the container duration): the tail is
+        // silence, exactly as the local-file decode pads it. Must be admitted.
+        assertNull(PlaybackGeometryQualification.preparedCoverageRefusal(plan, sampleRate,
+            region(160.0, 167.7), region(16.0, 24.0), analysis, bounds))
+
+        // A genuinely truncated source (3 s short) stays refused.
+        assertEquals("prepared_out_pcm_incomplete", PlaybackGeometryQualification.preparedCoverageRefusal(plan, sampleRate,
+            region(160.0, 165.0), region(16.0, 24.0), analysis, bounds))
+    }
+
     @Test fun millisecondAnalysisEofDoesNotDemandNonexistentSamples() {
         val pick = LoopMix.Pick(160.0, 168.0, 4, .5, 120.0, 0.0, LoopMix.Check.MASK)
         val plan = LoopMix.Plan(pick, pick.copy(loopStart = 16.0, loopEnd = 24.0),

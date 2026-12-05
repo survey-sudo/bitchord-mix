@@ -8,9 +8,9 @@ decisions determine present behaviour. Start with the
 Known qualifications:
 
 - ADR 0003 describes a future/add-on NPU design. Production QNN remains disabled
-  in the observed vc103 source.
-- ADR 0004's djmix53/versionCode95 release references are historical. The observed
-  checkout declares `1.10-mix+8`/103 in `build.gradle.kts`.
+  in the current source (`NpuRuntime.RUNTIME_AVAILABLE = false`).
+- ADR 0004's djmix53/versionCode95 release references are historical. The current
+  checkout declares `1.10.1-mix+17`/112 in `build.gradle.kts`.
 - ADR 0006's SQLiteOpenHelper addendum qualifies its original Room proposal.
 - ADR 0010's brake/spinback rationing and Tunnel fallback policy is superseded by
   the current forbidden-FX guard and recipe state. It is not permission to restore

@@ -1,5 +1,6 @@
 package com.music.bitchord.djmix.core.machine
 
+import com.music.bitchord.djmix.core.contracts.AcousticProbeSource
 import com.music.bitchord.djmix.core.contracts.AnalysisLevel
 import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.DjLevel
@@ -7,6 +8,7 @@ import com.music.bitchord.djmix.core.contracts.ExecutionPath
 import com.music.bitchord.djmix.core.contracts.FailureKind
 import com.music.bitchord.djmix.core.contracts.MixTelemetryV3
 import com.music.bitchord.djmix.core.contracts.MixUiState
+import com.music.bitchord.djmix.core.contracts.NativeSessionAdmissionDecision
 import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.contracts.TelemetryEventType
 import com.music.bitchord.djmix.core.contracts.ThermalLevel
@@ -243,6 +245,11 @@ object MixMachine {
         val useNoStem = (p.preferNoStemVariant || shouldDegradeStems(state)) && event.plan.hasNoStemVariant
         val updated = p.copy(
             plan = event.plan,
+            // Readiness belongs to the frozen plan, not merely the pair/generation.
+            // Its replacement has different decode/stem windows and must publish them first.
+            regionsReady = false,
+            stemsReady = false,
+            stemsCompleted = 0,
             stemsRequired = if (useNoStem) 0 else event.plan.requiredStems.size,
             usingNoStemVariant = useNoStem,
             rendererPrepared = false,
@@ -261,8 +268,11 @@ object MixMachine {
     ): Pair<MixState, List<MixEffect>> {
         val plan = event.plan
         val report = plan.acousticVerification
-        if (event.userRequested && (report?.source != com.music.bitchord.djmix.core.contracts.AcousticProbeSource.NATIVE_PCM ||
-            !report.passed)) return state to emptyList()
+        // A hot-swapped plan has no fresh build behind it, so a user-requested upgrade
+        // still needs real native evidence. A built session (RendererPrepared) may carry
+        // a measurement gap; this swap may not.
+        if (event.userRequested && (report?.source != AcousticProbeSource.NATIVE_PCM ||
+                !NativeSessionAdmissionDecision.of(report).admitted)) return state to emptyList()
         if (event.mixNow && (!event.userRequested || plan.overlapDurationMs > 4 * plan.barDurationMs ||
             plan.choreography?.technique != state.plan?.choreography?.technique)) return state to emptyList()
         val deadline = if (event.userRequested && state is MixState.Ready)
@@ -328,8 +338,7 @@ object MixMachine {
         val verified = event.verifiedPlan
         if (verified != null && (verified.planId != event.planId || verified.generation != event.generation ||
                 verified.outTrackId != original.plan?.outTrackId || verified.inTrackId != original.plan?.inTrackId ||
-                verified.acousticVerification?.source != com.music.bitchord.djmix.core.contracts.AcousticProbeSource.NATIVE_PCM ||
-                verified.acousticVerification.passed != true))
+                !NativeSessionAdmissionDecision.of(verified.acousticVerification).admitted))
             return state to emptyList()
         val p = if (verified == null) original else original.copy(plan = verified)
         if (event.tier == RendererTier.SAFE_TIER0) {
@@ -700,8 +709,7 @@ object MixMachine {
         val verified = event.verifiedPlan
         if (verified != null && (verified.planId != ready.plan.planId || verified.generation != ready.generation ||
                 verified.outTrackId != ready.plan.outTrackId || verified.inTrackId != ready.plan.inTrackId ||
-                verified.acousticVerification?.source != com.music.bitchord.djmix.core.contracts.AcousticProbeSource.NATIVE_PCM ||
-                verified.acousticVerification.passed != true))
+                !NativeSessionAdmissionDecision.of(verified.acousticVerification).admitted))
             return state to emptyList()
         val commitAtMs = ready.plan.frozenExitMs - config.commitLeadMs(ready.plan.barDurationMs)
         if (ready.lastPositionMs >= commitAtMs) {
@@ -977,10 +985,14 @@ object MixMachine {
                 MixEffect.ShowUi(uiStateFor(updated, config)),
             )
         }
-        // 2) Move to next eligible phrase boundary that leaves full commit lead.
-        val nextPhrase = plan.nextEligiblePhraseMs
-        val laterThanCurrent = p.movedNewExitMs == null || (nextPhrase != null && nextPhrase > p.movedNewExitMs)
-        if (nextPhrase != null && laterThanCurrent && nextPhrase - commitLead > pos) {
+        // 2) Every later anchor, including the last phrase, needs newly frozen
+        // geometry and PCM. Retargeting only the start clock leaves handover and
+        // source windows anchored to the old exit.
+        val nextPhrase = listOfNotNull(plan.nextEligiblePhraseMs, plan.lastPhraseDownbeatMs).firstOrNull {
+            it > plan.frozenExitMs && it - commitLead > pos &&
+                (p.movedNewExitMs == null || it > p.movedNewExitMs)
+        }
+        if (nextPhrase != null) {
             val newGen = p.generation + 1
             val degrade = p.preferNoStemVariant || shouldDegradeStems(p.toState())
             val moved = MixState.Moved(
@@ -996,20 +1008,11 @@ object MixMachine {
                 MixEffect.ShowUi(uiStateFor(moved, config)),
             )
         }
-        // 3) Musical exit on the last phrase downbeat (never starts at "now").
-        val lastDownbeat = plan.lastPhraseDownbeatMs
-        if (lastDownbeat != null && lastDownbeat > pos) {
-            val lrPlan = plan.copy(isLastResort = true)
-            val reuseNoStemBuild = p.regionsReady && p.usingNoStemVariant
-            val lr = MixState.LastResort(
-                p.pair, p.generation, p.djLevel, lrPlan, lastDownbeat, reuseNoStemBuild && p.rendererPrepared, pos, p.isPlaying,
-                p.btLatencyMs, p.thermalLevel, p.backgrounded, p.userPaused, p.focusPaused,
-            )
-            return lr to buildList {
-                if (!reuseNoStemBuild) add(MixEffect.PrepareRenderer(lrPlan.planId, p.generation, useNoStemVariant = true))
-                add(emitTelemetry(lr, TelemetryEventType.MIX_LAST_RESORT, timestampMs = pos, path = ExecutionPath.LAST_RESORT_MUSICAL_EXIT, reason = RefusalReason.COMMIT_DEADLINE_MISSED))
-                add(MixEffect.ShowUi(uiStateFor(lr, config)))
-            }
+        // 3) Commit lead is not the audible start. With no later placement,
+        // allow the in-flight decode/build to complete at the original anchor.
+        // RegionsReady remains the only admission to a new renderer request.
+        if (pos < plan.frozenExitMs - config.countdownToleranceMs) {
+            return p.toState() to emptyList()
         }
         // 4) Past audible end or no eligible boundary left.
         val failed = MixState.Failed(

@@ -156,6 +156,10 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                 (fourthStage - .01) to 1f, (fourthStage + .01) to 0f, release to 0f)
             else if (!out && shuffle) band(Vc109LaneKind.LR4_HIGH_MID_GAIN, 0.0 to 0f,
                 (fourthStage - .01) to 0f, (fourthStage + .01) to .85f, release to 1f)
+            // A low-passed teaser cannot replace the outgoing melody yet. Exchange
+            // its owner when the incoming filter opens, not at teaser approach.
+            else if (out && move.melodySwap && muffle) band(Vc109LaneKind.LR4_HIGH_MID_GAIN, 0.0 to 1f,
+                (strike - .020).coerceAtLeast(approach) to 1f, strike to 0f, release to 0f)
             else if (out) band(Vc109LaneKind.LR4_HIGH_MID_GAIN, 0.0 to 1f, approach to 1f,
                 (if (move.melodySwap) (approach + .020).coerceAtMost(early) else early) to if (move.melodySwap) 0f else if (vocal) 1f else .75f,
                 fourthStage to if (move.melodySwap) 0f else if (vocal) .9f else .36f, release to if (move.melodySwap) 0f else .2f)
@@ -185,7 +189,9 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
             }
             technique == DjTechnique.DROP_SWAP || move.nativeDrop || technique == DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE -> {
                 if (out) { add(strike - .02, 1f); add(strike + .02, 0f) }
-                else { add(hold, 0f); add(approach + duration * .25, .46f.takeUnless { move.nativeDrop } ?: 0f)
+                else { val start = move.incomingLoopStartMixSec ?: hold
+                    add(start, 0f)
+                    add(maxOf(secondStage, start + .020).coerceAtMost(strike - .02), if (move.nativeDrop) 0f else .46f)
                     add(strike - .02, if (move.nativeDrop) 0f else .55f); add(strike + .02, 1f) }
             }
             muffle || loopRide || technique == DjTechnique.LR4_BASS_SWAP || technique == DjTechnique.ACAPELLA_RIDE -> {

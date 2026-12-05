@@ -380,6 +380,12 @@ class PairPreparer(
     ) -> StemSet?,
     private val stemLock: Any = Any(),
     private val requestAnalysis: (PrepTrack) -> Unit = {},
+    /**
+     * Drops the cached analysis for [track] so the next prep re-earns it. Used when the
+     * planner cannot place any mix from the stored analysis; returns false when the host
+     * cannot re-analyse (fakes/tests) or the pair was already refreshed.
+     */
+    private val forceReanalysis: (PrepTrack) -> Boolean = { false },
     private val onArtworkPrefetch: (MediaItem) -> Unit = {},
     private val capabilities: () -> Int = { runCatching { ChoreoRendererBridge.capabilities() }.getOrDefault(0) },
     private val positionSecProvider: () -> Double = { 0.0 },
@@ -436,6 +442,8 @@ class PairPreparer(
     private val verifiedInstantSessions = java.util.concurrent.ConcurrentHashMap<String, PreparedPair>()
     private val portfolioBuildKey = AtomicReference("")
     private val pinnedRecipeId = AtomicReference("")
+    /** Tracks already re-analysed because no plan could be placed from the stored analysis. */
+    private val reanalyzedTracks = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     @Volatile private var activeGeneration: Long = 0L
     @Volatile private var generationStartedElapsedMs: Long = 0L
     @Volatile private var released = false
@@ -559,6 +567,14 @@ class PairPreparer(
             nextAttempt: Int,
             delayMs: Long,
         ): Boolean = this@PairPreparer.schedulePcmRetry(gen, request, reason, nextAttempt, delayMs)
+
+        override fun forceReanalysis(track: PrepTrack): Boolean {
+            if (released) return false
+            // Once per track: a genuinely unplaceable analysis must not trigger a re-analysis
+            // loop, and a second attempt would see the same result.
+            if (!reanalyzedTracks.add(track.id)) return false
+            return forceReanalysis(track)
+        }
 
         override fun applyStemPerception(
             analysis: TrackAnalysis,

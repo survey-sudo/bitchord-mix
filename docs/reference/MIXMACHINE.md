@@ -33,12 +33,13 @@ Discriminator enum `MixStateKind` (`machine/MixContract.kt`), used by table test
 | 10 | `SUSPENDED(reason)` | sticky pause / focus-lost flags | mix paused or held |
 | 11 | `FAILED(reason)` | `FailureKind` | unrecoverable path taken; automix stays out of the way |
 
-## Events (20)
+## Events (24)
 
-`MixEventKind`: `NEXT_KNOWN`, `QUEUE_EDITED`, `ANALYSIS_READY`, `PLAN_FROZEN`, `REGIONS_READY`,
-`STEMS_READY`, `RENDERER_PREPARED`, `TICK`, `USER_SEEK`, `USER_SKIP`, `USER_PAUSE`, `USER_RESUME`,
-`AUDIO_FOCUS_LOST`, `ROUTE_CHANGED`, `BACKGROUNDED`, `THERMAL_CHANGED`, `RENDERER_ERROR`,
-`HANDOVER_COMPLETE`, `LEVEL_CHANGED`, `REMIX_REQUESTED`.
+`MixEventKind`: `NEXT_KNOWN`, `QUEUE_EDITED`, `ANALYSIS_READY`, `PLAN_FROZEN`, `PLAN_UPGRADE_READY`,
+`REGIONS_READY`, `STEMS_READY`, `RENDERER_PREPARED`, `TICK`, `USER_SEEK`, `USER_SKIP`, `USER_PAUSE`,
+`USER_RESUME`, `AUDIO_FOCUS_LOST`, `ROUTE_CHANGED`, `BACKGROUNDED`, `THERMAL_CHANGED`,
+`RENDERER_ERROR`, `HANDOVER_COMPLETE`, `LEVEL_CHANGED`, `REMIX_REQUESTED`, `PREP_ABANDONED`,
+`RENDERER_BUILD_STARTED`, `RENDERER_BUILD_REFUSED`.
 
 Notable payloads: `AnalysisReady(trackId, level, generation?, usable, refusalReason?)`,
 `StemsReady(planId, generation, stemsCompleted, stemsRequired, stemLatencyOutMs?, stemLatencyInMs?)`,
@@ -46,9 +47,9 @@ Notable payloads: `AnalysisReady(trackId, level, generation?, usable, refusalRea
 
 ## Effects
 
-`StartPrepare(pair, generation)`, `CancelPrepare(generation)`, `PrepareRenderer(planId)`,
-`Arm(planId, atMs)`, `Start(planId)`, `PauseSync`, `ResumeSync`, `Retire(deck)`, `Handover(planId)`,
-`ShowUi(MixUiState)`, `Emit(MixTelemetryV3)`.
+`StartPrepare(pair, generation)`, `CancelPrepare(generation)`, `CancelStemCompute(generation)`,
+`PrepareRenderer(planId)`, `Arm(planId, atMs)`, `Disarm(planId)`, `Start(planId)`, `PauseSync`, `ResumeSync`,
+`Retire(deck)`, `Handover(planId)`, `ShowUi(MixUiState)`, `Emit(MixTelemetryV3)`.
 
 ## `MixMachineConfig`
 
@@ -69,7 +70,7 @@ moved-banner duration and remix cutoff:
 ## Safety invariants (encoded as reducer logic + tests)
 
 These are all asserted by the table test
-(`djmix-core/src/commonTest/.../machine/MixCoreMatrixAndContractsTest.kt` — 11 × 20 cells), the property
+(`djmix-core/src/commonTest/.../machine/MixCoreMatrixAndContractsTest.kt` — 11 × 24 cells), the property
 test (`MixMachinePropertyTest.kt`, 10,000 seed-logged random event sequences), and the replay test
 (`MixMachineReplayTest.kt`, recorded on-device event logs run back through the reducer):
 
@@ -100,7 +101,7 @@ test (`MixMachinePropertyTest.kt`, 10,000 seed-logged random event sequences), a
 
 ## Testing
 
-- **Table test:** every (state, event) pair — 11 × 20 cells, each with an expected outcome.
+- **Table test:** every (state, event) pair — 11 × 24 cells, each with an expected outcome.
 - **Property test:** 10,000 random event sequences (seed-logged) asserting invariants 1, 2, 4 and 8.
 - **Replay test:** recorded on-device event logs (Flag bundles, Part B7) replay through the reducer and
   must produce identical effects.

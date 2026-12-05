@@ -4,6 +4,7 @@ import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.DjArchetypeFamily
 import com.music.bitchord.djmix.core.contracts.DjLevel
 import com.music.bitchord.djmix.core.contracts.DjTechnique
+import com.music.bitchord.djmix.core.contracts.NativeSessionAdmissionDecision
 import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.contracts.AcousticGate
 import com.music.bitchord.djmix.core.contracts.AcousticVerificationReport
@@ -117,7 +118,7 @@ object ArchetypeChoreographer {
             .filter { ForbiddenFxGuard.modeRefusal(request.djLevel, it.recipeId, it.choreography?.technique) == null }
             .distinctBy { Triple(it.choreography?.technique, it.frozenExitMs, it.frozenEntryMs) }
             .map { AcousticMixVerifier.verifyWithRepair(request, it) }
-            .filter { it.acousticVerification?.hardDefects.isNullOrEmpty() }
+            .filter { NativeSessionAdmissionDecision.of(it.acousticVerification).admitted }
             .toList()
         val organicExit = (request.outTrack.durationMs * .82)..(request.outTrack.durationMs * .94)
         val winners = scored.filter { it.frozenExitMs.toDouble() in organicExit }.ifEmpty { scored }

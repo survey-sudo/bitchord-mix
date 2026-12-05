@@ -58,7 +58,6 @@ fun AutomixStatusChip(
         chipTextFor(state, showMoved)
     }
     if (text.isBlank()) return
-
     SuggestionChip(
         onClick = onClick,
         label = { Text(text, style = MaterialTheme.typography.labelLarge) },

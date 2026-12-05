@@ -127,6 +127,11 @@ internal class PrepCoordinator(
 ) {
     private var incomingPreparedAt = 0L
 
+    /** Last terminal mix failure for a pair, so a failure can be retried instead of dooming it. */
+    private var failedPairKey: String? = null
+    private var failedPairAtMs = 0L
+    private var failedPairAttempts = 0
+
     private var prepListener: Player.Listener? = null
 
     fun notePrep(player: ExoPlayer) {
@@ -1175,10 +1180,52 @@ internal class PrepCoordinator(
                     }
                 }
                 fromSeek -> preparer.onSeek(req)
-                else -> if ((!matchingPair || mState is MixState.Idle || mState is MixState.Failed) &&
-                    (!isNativeRendererAvailable(player) || (mState !is MixState.Idle && mState !is MixState.Failed))
-                ) {
-                    preparer.onTrackStart(req)
+                else -> {
+                    // A terminal refusal must not doom the pair for the rest of the song: the
+                    // analysis may still have been landing, or a transient decode/probe failure
+                    // may be gone. Retry with a bounded cooldown instead of never again.
+                    val pairKey = "${baseReq.outTrack.id}->${baseReq.inTrack.id}"
+                    val samePairFailed = matchingPair && mState is MixState.Failed
+                    if (samePairFailed) {
+                        if (pairKey != failedPairKey) {
+                            failedPairKey = pairKey
+                            failedPairAtMs = nowMs()
+                            failedPairAttempts = 1
+                        }
+                    } else if (pairKey != failedPairKey) {
+                        failedPairKey = null
+                        failedPairAttempts = 0
+                    }
+                    val retryFailedPair = samePairFailed && shouldRetryFailedPair(
+                        samePair = matchingPair,
+                        failed = true,
+                        nativeRendererAvailable = isNativeRendererAvailable(player),
+                        attempts = failedPairAttempts,
+                        sinceFailureMs = nowMs() - failedPairAtMs,
+                    )
+                    if (retryFailedPair) {
+                        failedPairAtMs = nowMs()
+                        failedPairAttempts++
+                        // Re-admit the current pair to the machine, not just the preparer.
+                        // MixMachine.asPrep is null for Failed, so rebuilt AnalysisReady/
+                        // PlanFrozen/RegionsReady/RendererPrepared events can never promote or
+                        // arm it: a bare onTrackStart leaves the pair Failed for the whole song.
+                        // NextKnown is the same real path TickEngine uses for WAITING_ON_ANALYSIS
+                        // recovery: the reducer bumps the generation and emits exactly one
+                        // StartPrepare, which the deck adapter turns into one preparer trigger.
+                        mixExecutor.dispatch(
+                            MixEvent.NextKnown(
+                                pair = PairKey(baseReq.outTrack.id, baseReq.inTrack.id),
+                                positionMs = player.currentPosition.coerceAtLeast(0L),
+                                djLevel = toCoreLevel(baseReq.djLevel),
+                                isPlaying = player.isPlaying,
+                            ),
+                        )
+                    } else if ((!matchingPair || mState is MixState.Idle || mState is MixState.Failed) &&
+                        (!isNativeRendererAvailable(player) || (mState !is MixState.Idle && mState !is MixState.Failed))
+                    ) {
+                        preparer.onTrackStart(req)
+                    }
                 }
             }
             val durationMs = player.duration

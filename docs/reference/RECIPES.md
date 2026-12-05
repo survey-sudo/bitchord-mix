@@ -7,8 +7,10 @@
 Recipes are data: each recipe is a JSON document with `schema = 2`, bundled in the APK from
 `djmix-core/src/commonMain/resources/recipes/*.json`, loaded by `RecipeRegistry` and interpreted by
 `RecipeInterpreter` into a `TransitionScriptV1` for a given pair context (Part B5, ADR 0007).
-The catalog is exactly **26 recipes**: `S1..S6` (Subtle), `C1..C9` (Club), `F1..F11` (Festival);
-`BundledRecipesJson.orderedIds` fixes the canonical order.
+The catalog is exactly **28 recipes**: `S1..S6` (6 Subtle), `C1..C9` (9 Club), `F1..F12` (12 Festival)
+and `F_LOOP_CARRY` (Festival loop-stem carry); `BundledRecipesJson.orderedIds` fixes the canonical order.
+Several entries ship disabled (`enabled = false`), so the selectable catalog can be smaller than the
+bundled file count; inspect the actual executed variant.
 
 ## Anatomy of `RecipeV2`
 
@@ -107,7 +109,7 @@ recipe's no-stem variant.
 - Festival: all of those, plus riser, brake, spinback and gate.
 - Variety: at Festival, over any 6 consecutive transitions, ≥ 4 distinct recipes and ≥ 5 distinct FX types.
 
-## The complete 26-recipe table
+## The complete 28-recipe table
 
 | ID | Level | Family | Abruptness | FX / lanes used | Stems required | Description |
 |---|---|---|---|---|---|---|
@@ -137,8 +139,10 @@ recipe's no-stem variant.
 | F9 | FESTIVAL | CUT | ABRUPT | spinback + impact + echo | none (requiresTempoOrGenreJump) | Backspin into drop — accelerating backspin releasing with impact onto the incoming groove |
 | F10 | FESTIVAL | FX | PUNCHY | echo freeze stutter, gate, loop roll, HPF | none | Echo freeze — stutter-freeze echo on the final beat launching cleanly into the drop |
 | F11 | FESTIVAL | DROP | PUNCHY | riser + impact + roll + filter | none | Riser + impact cut — tempo-synced riser build cutting into an impact hit on the drop |
+| F12 | FESTIVAL | SWAP | SMOOTH | bass trade (HPF/isolator + `swap_lows`) | none | Bass trade — hold the outgoing fader through the downbeat, overlap dry bass shelves, then ease mids/highs out |
+| F_LOOP_CARRY | FESTIVAL | DROP | PUNCHY | loop-stem carry, HPF, dub echo, stem lanes | OUT VOCALS/BASS, IN BASS/VOCALS/OTHER | Loop-stem carry — outgoing instrumental loop holds under the incoming buildup, then a 1-beat bass swap and 250 Hz dub-echo tail into the drop |
 
-`energyDelta` values of note: S6 = −0.1 (intentional energy dip), the punchy Club recipes C7 = 0.25, C8 = 0.15, C9 = 0.1, F1 = 0.25, F9 = 0.2, F10 = 0.25, F11 = 0.3, F8 = 0.4. Recipe availability additionally depends
+`energyDelta` values of note: S6 = −0.1 (intentional energy dip), the punchy Club recipes C7 = 0.25, C8 = 0.15, C9 = 0.1, F1 = 0.25, F9 = 0.2, F10 = 0.25, F11 = 0.3, F8 = 0.4, F_LOOP_CARRY = 0.3. Recipe availability additionally depends
 on `DjmixFlags` (Safe mode pins `S1`/`S5` only) and `enabled = false` on recipes voted "drop"
 ([RELEASE.md](RELEASE.md)).
 

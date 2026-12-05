@@ -360,6 +360,12 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
     /** Tracks whose result came from [HeadAnalyzer.analyzeHead] and are waiting to be superseded. */
     private val provisional = ConcurrentHashMap.newKeySet<String>()
 
+    /**
+     * Tracks whose cached analysis was discarded because no plan could be placed from
+     * it. The next request must re-earn the analysis instead of restoring the same row.
+     */
+    private val forceRefresh = ConcurrentHashMap.newKeySet<String>()
+
     /** How many times each track's whole-track pass has been refused for decoding short. */
     private val shortDecodes = ConcurrentHashMap<String, Int>()
 
@@ -629,9 +635,31 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
      */
     fun analysisFor(trackId: String): TrackAnalysis = results[trackId] ?: TrackAnalysis(trackId = trackId)
 
+    /**
+     * Discards a cached analysis so the next request re-earns it. A stored analysis that
+     * cannot produce any placement must not leave that pair without a mix for the song.
+     * Returns false when there was nothing to discard.
+     */
+    fun invalidateAnalysis(trackId: String): Boolean {
+        if (trackId.isBlank() || stopped) return false
+        val hadAnalysis = results.remove(trackId) != null || store.load(trackId) != null
+        provisional.remove(trackId)
+        restoreAttempted.remove(trackId)
+        shortDecodes.remove(trackId)
+        failed.remove(trackId)
+        stalled.remove(trackId)
+        cancelled.remove(trackId)
+        renditionModelGenerations.remove(trackId)
+        forceRefresh.add(trackId)
+        runCatching { store.invalidate(trackId) }
+        Log.i(TAG, "Invalidated cached analysis for $trackId (hadAnalysis=$hadAnalysis)")
+        return true
+    }
+
     /** Looks [trackId] up on disk, once, off the playback thread. */
     private fun restoreOnce(trackId: String) {
         if (results.containsKey(trackId)) return
+        if (trackId in forceRefresh) return
         if (!restoreAttempted.add(trackId)) return
         ioExecutor.execute {
             try {
@@ -1006,9 +1034,13 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                     Log.w(TAG, "Analysis of $trackId stalled past its deadline")
                     return@execute
                 }
-                // A fresh djmix.db row takes precedence over the legacy cache before decode/ORT.
-                if (storeBridge.restoreFromDjmixStore(trackId) && (!requireFull || hasUsableFull(trackId))) return@execute
-                if (!usableComplete && trackId !in provisional && !results.containsKey(trackId)) {
+                // A fresh djmix.db row takes precedence over the legacy cache before decode/ORT —
+                // unless this track was invalidated, in which case the stored row is exactly what
+                // must not be restored again.
+                val refreshing = trackId in forceRefresh
+                if (!refreshing && storeBridge.restoreFromDjmixStore(trackId) &&
+                    (!requireFull || hasUsableFull(trackId))) return@execute
+                if (!refreshing && !usableComplete && trackId !in provisional && !results.containsKey(trackId)) {
                     loadFromDisk(trackId)?.let {
                         if (results.putIfAbsent(trackId, it) == null) {
                             Log.d(TAG, "Restored analysis for $trackId: bpm=${it.bpm} conf=${it.beatConfidence}")
@@ -1061,6 +1093,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                             shortDecodes.remove(trackId)
                             failed.remove(trackId)
                             stalled.remove(trackId)
+                            forceRefresh.remove(trackId)
                             if (!wasSource) {
                                 try {
                                     store.save(trackId, whole)
@@ -1752,7 +1785,8 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             right = rawRight
         }
         var decodedEndSec = startOut + left.size / rate
-        if ((LocalAudioSource.isLocal(uri) || loopCopy.rendition?.isComplete == true) &&
+        val eofTailPad = durationSeconds > 0.0 && toSeconds >= durationSeconds - EOF_TAIL_PAD_SEC
+        if ((LocalAudioSource.isLocal(uri) || loopCopy.rendition?.isComplete == true || eofTailPad) &&
             left.isNotEmpty() && decodedEndSec < toSeconds && toSeconds - decodedEndSec <= 2.0 &&
             decodedEndSec >= fromSeconds + 0.5
         ) {
@@ -1858,6 +1892,13 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
 
     private companion object {
         const val TAG = "BitChordTrackAnalyzer"
+
+        /**
+         * A requested loop window ending within this of the track's own duration is
+         * the file ending: decode to the real end and silence-pad the remainder, the
+         * same contract the coverage qualification assumes for loop/echo tails.
+         */
+        const val EOF_TAIL_PAD_SEC = 2.0
 
         /** How long a handover keeps analysis off the cores, from the moment it is asked. */
         const val PLAYBACK_FIRST_MS = 2_000L

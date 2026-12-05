@@ -54,11 +54,12 @@ class NativePreparedSessionVerificationTest {
         override fun close() { scope.cancel(); executor.shutdownNow() }
     }
 
-    private fun native(plan: TransitionPlanV1, spike: Boolean, peakDbtp: Double = -1.0): AcousticProbe {
+    private fun native(plan: TransitionPlanV1, spike: Boolean, peakDbtp: Double = -1.0,
+        mixLufs: Double = -14.0): AcousticProbe {
         val packed = (-500L until plan.overlapDurationMs + 500 step 100).flatMap { time ->
             val flag = when { time < 0 -> -1.0; time >= plan.overlapDurationMs -> 1.0; else -> 0.0 }
             doubleArrayOf(time.toDouble(), 100.0, .2, .2, .01, .01, .1, .1, .1, .3, .3,
-                0.0, .1, if (spike && flag == 0.0) -10.0 else -14.0, peakDbtp, flag).toList()
+                0.0, .1, if (flag == 0.0 && spike) -10.0 else if (flag == 0.0) mixLufs else -14.0, peakDbtp, flag).toList()
         }.toDoubleArray()
         return AcousticProbe(1_000, AcousticProbeWindow.decodeNative(packed), AcousticProbeSource.NATIVE_PCM)
     }
@@ -103,13 +104,13 @@ class NativePreparedSessionVerificationTest {
         }
     }
 
-    @Test fun envelopeInjectionCannotPassProductionNativeGate() {
+    @Test fun aSimulatedProbeIsAdvisoryNotAGate() {
         val pair = pair()
         Host(pair).use { host ->
             val manager = PreparedSessionManager(host, AcousticProbeProvider { _, p ->
                 native(p, false).copy(source = AcousticProbeSource.ENVELOPE_SIMULATION)
             })
-            assertNull(manager.verifyNativePair(pair, true))
+            assertNotNull(manager.verifyNativePair(pair, true))
         }
     }
 
@@ -159,6 +160,70 @@ class NativePreparedSessionVerificationTest {
             assertEquals(48_000, original.outRegion!!.left.size)
             assertNull(probe.canonicalScript)
             assertNull(probe.renderGeometry)
+        }
+    }
+
+    @Test fun productionVerifierAdmitsMeasuredEnergyDefectsThroughReadinessAndFire() {
+        for ((defect, mixLufs) in listOf(
+            AcousticHardDefect.ENERGY_HOLE to -23.0,
+            AcousticHardDefect.ENERGY_JUMP to -6.0,
+        )) {
+            val pair = pair()
+            Host(pair).use { host ->
+                val manager = PreparedSessionManager(host, AcousticProbeProvider { _, p ->
+                    native(p, spike = false, mixLufs = mixLufs)
+                })
+                val verified = requireNotNull(manager.verifyNativePair(pair, useNoStemVariant = true))
+                val plan = requireNotNull(verified.transitionPlanV1)
+                assertEquals(AcousticVerdict.FAILED, plan.acousticVerification?.verdict)
+                assertTrue(plan.acousticVerification!!.hardDefects.contains(defect))
+
+                for (tier in listOf<RendererTier?>(null) + RendererTier.entries) {
+                    val usedNoStem = tier != RendererTier.HERO_TIER1
+                    val state: MixState = MixState.Preparing(PairKey("a", "b"), 4, djLevel = DjLevel.CLUB,
+                        plan = plan, regionsReady = true, stemsReady = true, stemsRequired = 0, stemsCompleted = 0,
+                        rendererPrepared = false, usingNoStemVariant = usedNoStem, preferNoStemVariant = true,
+                        lastPositionMs = 0L, isPlaying = true, rendererSinceMs = 1_000L, prepSinceMs = 1_000L,
+                        buildStartMs = 1_000L)
+                    val (ready, readyEffects) = MixMachine.reduce(state, MixEvent.RendererPrepared(
+                        plan.planId, 4, usedNoStemVariant = usedNoStem, tier = tier, verifiedPlan = plan))
+                    assertTrue("$defect $tier must reach READY, was ${ready.stateKind}", ready is MixState.Ready)
+                    assertTrue(readyEffects.none { it is MixEffect.CancelPrepare })
+
+                    val (afterTenSeconds, tenSecondEffects) = MixMachine.reduce(
+                        ready, MixEvent.Tick(positionMs = 10_000L, isPlaying = true, elapsedMs = 10_000L))
+                    assertTrue("$defect $tier expired at 10s", afterTenSeconds is MixState.Ready)
+                    assertTrue(tenSecondEffects.none { it is MixEffect.CancelPrepare })
+
+                    val commitAtMs = plan.frozenExitMs - MixMachineConfig.DEFAULT.commitLeadMs(plan.barDurationMs)
+                    val (armed, armedEffects) = MixMachine.reduce(
+                        afterTenSeconds, MixEvent.Tick(positionMs = commitAtMs, isPlaying = true, elapsedMs = 20_000L))
+                    assertTrue("$defect $tier must reach ARMED, was ${armed.stateKind}", armed is MixState.Armed)
+                    assertEquals(1, armedEffects.count { it is MixEffect.Arm })
+                    assertTrue(armedEffects.none { it is MixEffect.Start })
+
+                    val (running, fireEffects) = MixMachine.reduce(
+                        armed, MixEvent.Tick(positionMs = plan.frozenExitMs, isPlaying = true, elapsedMs = 30_000L))
+                    assertTrue("$defect $tier must reach RUNNING, was ${running.stateKind}", running is MixState.Running)
+                    assertEquals(1, fireEffects.count { it is MixEffect.Start })
+                    assertTrue(fireEffects.none { it is MixEffect.Arm })
+                }
+            }
+        }
+    }
+
+    @Test fun nativeProbeWithoutWindowsDoesNotVetoTheSession() {
+        val pair = pair()
+        val reasons = mutableListOf<String>()
+        Host(pair).use { host ->
+            val manager = PreparedSessionManager(host, AcousticProbeProvider { _, p ->
+                native(p, spike = false).copy(windows = emptyList())
+            })
+            assertNotNull(
+                "a probe with no measurable windows is advisory, not unsafe",
+                manager.verifyNativePair(pair, useNoStemVariant = true) { reasons += it },
+            )
+            assertTrue("unexpected refusal: $reasons", reasons.isEmpty())
         }
     }
 }

@@ -30,6 +30,37 @@ class NativeAcousticRepairTest {
         return AcousticProbe(1_000, AcousticProbeWindow.decodeNative(packed), AcousticProbeSource.NATIVE_PCM)
     }
 
+    @Test fun incomingAnalysisClockFollowsQuantizedTeaserAndRelease() {
+        val p = plan().let { it.copy(frozenEntryMs = 8_000, overlapDurationMs = 20_000,
+            recipeParams = it.recipeParams + ("incomingHoldSec" to 10.0),
+            choreography = it.choreography!!.copy(approachSeconds = 2.0, incomingRate = 1.1,
+                incomingLoopStartSec = 8.0, incomingLoopEndSec = 12.0,
+                incomingLoopStartMixSec = 2.0, incomingLoopReleaseMixSec = 10.0)) }
+        // Native consumes two complete four-second loops in the eight-second
+        // teaser, then runs forward from the loop END, not the frozen cue.
+        assertEquals(8_000, p.incomingAt(2_000.0))
+        assertEquals(9_000, p.incomingAt(3_000.0))
+        assertEquals(9_000, p.incomingAt(7_000.0))
+        assertEquals(12_000, p.incomingAt(10_000.0))
+        assertEquals(13_100, p.incomingAt(11_000.0))
+    }
+
+    @Test fun matchedDropSwapTeaserRunsForwardToTheDetectedDrop() {
+        val incoming = track("b").copy(
+            vocalPresence50fps = List(9_000) { if (it < 100) .9f else 0f },
+            structure = SongStructureV3(drops = listOf(DropEventV3(24_000))),
+        )
+        val input = request(DjLevel.FESTIVAL).copy(inTrack = incoming,
+            preferNoStemVariant = true, deferAcousticVerification = true)
+        val selected = assertNotNull(PairPlanner.planPortfolio(input).winner)
+        val move = assertNotNull(selected.choreography)
+        assertEquals(DjTechnique.DROP_SWAP, move.technique)
+        assertNotNull(move.incomingLoopStartSec)
+        val swap = (selected.swapDownbeatMs - selected.frozenExitMs).toDouble()
+        assertEquals(24_000.0, selected.incomingAt(swap).toDouble(), 40.0,
+            "The whole teaser must release far enough before the drop for native run-on to reach it at the swap")
+    }
+
     @Test fun kickLockUsesTheGridInsteadOfRawDrumOnsetLag() {
         val p = plan()
         val r = AcousticMixVerifier.verify(request(), p, AcousticProbeProvider { _, _ -> probe(p) { _, row -> row[11] = Double.NaN } })

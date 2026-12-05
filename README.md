@@ -105,7 +105,7 @@ Upstream ships Automix as a beta that beatmatches and tempo-stretches. This fork
 ### Transitions land where the music actually ends
 
 - **Outro-aware exit selection** — candidates are scored across the whole tail of the track, latest-first, so a mix never abandons a final chorus to jump at a bridge or verse marker.
-- **A real floor on exit points** — exits are clamped to the last ~30 s (or last 22 % on tracks over 90 s) instead of the old `musicEnd - 40` clamp that *lowered* the floor and cut songs early.
+- **A real floor on exit points** — on tracks at least 90 s long, routine exits sit at or after 80 % of the safe outgoing end (or the end of the final chorus, whichever is later), with a 62 % hard floor and a 75 % landmark floor. An earned-payoff band from 65–80 % admits deliberate late-mix showpieces only.
 - **Final-chorus protection** — bridge/verse exits are only chosen when the outro is genuinely short and mostly unsung; otherwise the mix waits for the content end.
 - **Bounded fade spans** — `CONTENT_END` transitions cap their ramp and total span so a long outro doesn't drag the fade start backwards.
 
@@ -122,7 +122,7 @@ Upstream ships Automix as a beta that beatmatches and tempo-stretches. This fork
 
 ### Vocals are separated, not muffled
 
-- Bundled **`umxhq` ONNX stem separation** runs on the transition windows and produces a vocal and instrumental stem per deck.
+- Bundled **SCNet int8 four-stem separation** (with the `umxhq` two-stem fallback) runs on the transition windows and produces per-deck stems for the transition.
 - **Dual-stem cosine rides** cross the two decks on stems (`OUT` vocal `1.0 → 0.08`, `IN` vocal `0.10 → 1.0`), replacing the low-pass/high-pass "muffle then demuffle" trick.
 - A **zero-allocation 1500 Hz Q=0.707 peaking dip** handles the vocal band when a ride needs a touch more room.
 - **Clean low-end handover** — `OPEN_HZ` low-pass with a ≤200 Hz bass swap, so the bass moves between tracks instead of both decks fighting under a filter.
@@ -130,9 +130,9 @@ Upstream ships Automix as a beta that beatmatches and tempo-stretches. This fork
 ### Analysis that keeps up
 
 - **Single-threaded whole-track analysis** — three concurrent passes were sharing one model lock and ORT's threads, producing a measured 6× slowdown on a hot, backgrounded phone.
-- **20 s structure timeout** — the old 5 s limit tripped on coarse checkpoints and published *no* song map at all; a slow map now degrades to a coarse grid instead of vanishing.
+- **Bounded analysis deadlines** — head analysis has a 45 s deadline and a whole-track pass 480 s; a stalled pass is abandoned and resubmitted instead of blocking playback forever.
 - **Stem separation yields to analysis** — deck separation is skipped while a whole-track pass is in flight, and the deck falls back to the dry region.
-- **Telemetry** — every plan, fire, arm death, verify and fallback is written to `automix-telemetry.jsonl`, with `docs/tools/analyze_telemetry.py` to correlate a listening session.
+- **Telemetry** — every plan, fire, arm death, verify and fallback is written to `automix-telemetry.jsonl`, with `tools/analyze_telemetry_v3.py` to correlate a listening session.
 
 ### Build
 

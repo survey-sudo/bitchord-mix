@@ -4,9 +4,9 @@
 > implementation details. See ../../AGENTS.md for project instructions and verify
 > relevant source. This document is not current capability or release proof.
 
-BitChord Automix Engine 3 (AE 3.0.0), release `1.10-djmix53` / versionCode 95.
-This document is the B12 architecture reference: modules, data flow, thread model, dependency rules
-(Part B1.1), the one architecture diagram, and the ADR index.
+BitChord Automix Engine 3 (AE 3.0.0); current release `1.10.1-mix+17` / versionCode 112
+(`build.gradle.kts`). This document is the B12 architecture reference: modules, data flow, thread model,
+dependency rules (Part B1.1), the one architecture diagram, and the ADR index.
 
 ## Modules
 
@@ -15,19 +15,24 @@ This document is the B12 architecture reference: modules, data flow, thread mode
 | `:djmix-core` | KMP `commonMain`, pure Kotlin, no Android, no I/O | `contracts/`, `machine/`, `planner/`, `recipes/`, `learning/`. Must compile and test on plain JVM in seconds. |
 | `:shared` | KMP (upstream-owned except `playback/smart/**` paths listed in `tools/upstream-sync/fork-owned.txt`) | shared playback/domain code the fork keeps but does not own by default |
 | `:sharedUi` | Compose Multiplatform UI | player, `MixViewPopup`, `PlayerControls`; automix UI strings in `sharedUi/src/commonMain/composeResources/values/mix_inspector.xml` (fork-owned) |
-| `:app` | Android application | UI only for automix: player chip, Mix Inspector, Mix History, Settings, Developer settings; `app/build.gradle.kts` (+ fork-owned `app/djmix.gradle.kts`) |
+| `:app` | Android application | UI only for automix: player chip, Mix Inspector, Mix History, Settings, Developer settings; `app/build.gradle.kts` |
+| `:djmix-render` | Pure JVM | Flag-bundle replay and render comparison; no Android or JNI (`settings.gradle.kts`). |
+| `:djmix-analysis` | Standalone JVM | Host-side analysis pipeline; not an app/shared runtime dependency (`settings.gradle.kts`). |
 | `npu-addon/v73` | standalone Gradle module (its own build, **not** in `settings.gradle.kts`) | code-less NPU add-on `com.music.bitchord.loopfix.npu.v73`; built by `.github/workflows/npu-addon.yml` |
 | `native/` | C++ (host + Android) | `native/loopmix` (renderer, `dj_fx.h`), `native/analyzer` (+ `stretch`, `ffmpeg`, `onnxruntime`, `third_party`) |
 | `app/src/main/cpp/jni/` | JNI | `loopmix_jni.cpp`, `analysis_jni.cpp`, `mel_jni.cpp`, `vocal_jni.cpp`, `stretch_jni.cpp`, `npu_bridge.cpp` |
-| `tools/` | Python/shell, devbox | `mixq/`, `audition/`, `preps`-side `upstream-sync/`, `models/`, `npu/`, `train/`, `untangle/`, `audit-apk.sh`, `check_audiothread_alloc.py` |
+| `tools/` | Python/shell, devbox | `mixq/`, `audition/`, `upstream-sync/` (devbox-side), `models/`, `npu/`, `train/`, `untangle/`, `perf/`, `recipes/`, `release/`, `soak/`, `audit-apk.sh`, `check_audiothread_alloc.py` |
 | `backend/` | Go companion service (upstream) | not automix; excluded from the dependency rules below |
+
+`:tv` and `:wearos` exist in the tree but are excluded from the default build (`settings.gradle.kts`
+keeps their `include` lines commented).
 
 Key classes inside `:djmix-core`
 (`djmix-core/src/commonMain/kotlin/com/music/bitchord/djmix/core/`):
 
 - `contracts/` — `TrackAnalysisV3`, `TransitionPlanV1`, `TransitionScriptV1`, `RecipeV2`,
   `MixTelemetryV3`, `MixUiState`, `MixOutcome`, `EngineVersion.kt` (`ENGINE_VERSION = "3.0.0"`).
-- `machine/` — `MixMachine` (pure reducer), `MixContract` (11 states, 20 events, effects), `MixMachineConfig`,
+- `machine/` — `MixMachine` (pure reducer), `MixContract` (11 states, 24 events, effects), `MixMachineConfig`,
   `MixUiProjection`.
 - `planner/` — `PairPlanner`, `CandidateGenerator`, `PlacementEvaluator`, `CamelotKey`, `BuiltInRecipeCatalog`, `PlannerInput`.
 - `recipes/` — `RecipeRegistry`, `RecipeInterpreter`, `ChoreoGuard`, `RecipeLinter`, `BundledRecipesJson`.

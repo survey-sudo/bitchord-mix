@@ -2405,6 +2405,16 @@ class PlaybackService : MediaLibraryService() {
                     trackAnalyzer.request(track.id, uri, track.durationSec)
                 }
             },
+            // A stored analysis that cannot place any mix must not doom the pair: discard it
+            // and let the retried preparation re-earn it from the audio.
+            forceReanalysis = { track ->
+                val uri = (track.uri as? Uri) ?: track.mediaItem?.let(::analysisUriForItem)
+                if (uri == null) false else {
+                    trackAnalyzer.invalidateAnalysis(track.id)
+                    trackAnalyzer.request(track.id, uri, track.durationSec)
+                    true
+                }
+            },
             onArtworkPrefetch = ::prefetchAutoMixIncoming,
             // One optional next+1 pass, admitted by PairPreparer only after the
             // current pair's analysis has drained and the device is below

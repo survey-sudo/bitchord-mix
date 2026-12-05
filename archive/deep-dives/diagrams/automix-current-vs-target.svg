@@ -1,0 +1,223 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="3840" height="3420" viewBox="0 0 1920 1710">
+<defs>
+<marker id="flowArrow" viewBox="0 0 10 10" refX="8.6" refY="5" markerWidth="6.4" markerHeight="6.4" orient="auto"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#8C8577"/></marker>
+<marker id="gapArrow" viewBox="0 0 10 10" refX="8.6" refY="5" markerWidth="6.4" markerHeight="6.4" orient="auto"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#A8641A"/></marker>
+<marker id="currentLoop" viewBox="0 0 10 10" refX="8.6" refY="5" markerWidth="6.4" markerHeight="6.4" orient="auto"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#355C7D"/></marker>
+<marker id="targetLoop" viewBox="0 0 10 10" refX="8.6" refY="5" markerWidth="6.4" markerHeight="6.4" orient="auto"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#38664C"/></marker>
+</defs>
+<rect x="0.0" y="0.0" width="1920.0" height="1710.0" rx="0" fill="#F3EFE6"/>
+<text x="64.0" y="42.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="11.5" font-weight="700" fill="#6E6A60" text-anchor="start" letter-spacing="2.4">BITCHORD MIX / AUTOMIX ENGINE</text>
+<text x="64.0" y="88.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="38" font-weight="700" fill="#20262A" text-anchor="start">How AutoMix works now — and what to aim for</text>
+<text x="64.0" y="119.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="15.4" font-weight="400" fill="#6E6A60" text-anchor="start">A stage-by-stage comparison of the vc106 runtime against a confidence-aware, portfolio-based target.</text>
+<text x="64.0" y="144.0" font-family="DejaVu Sans Mono, Liberation Mono, monospace" font-size="11.5" font-weight="400" fill="#8C8577" text-anchor="start">vc106 · 1.10.1-mix+11 · HEAD 1b45f864 · branch vc106</text>
+<line x1="1322.0" y1="76.0" x2="1358.0" y2="76.0" stroke="#355C7D" stroke-width="3" stroke-linecap="round"/>
+<text x="1368.0" y="80.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="12.5" font-weight="600" fill="#20262A" text-anchor="start">Current — as built</text>
+<line x1="1322.0" y1="101.0" x2="1358.0" y2="101.0" stroke="#38664C" stroke-width="3" stroke-linecap="round"/>
+<text x="1368.0" y="105.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="12.5" font-weight="600" fill="#20262A" text-anchor="start">Target — proposed workflow</text>
+<line x1="1322.0" y1="126.0" x2="1358.0" y2="126.0" stroke="#A8641A" stroke-width="2" stroke-linecap="round" stroke-dasharray="4 4" marker-end="url(#gapArrow)"/>
+<text x="1368.0" y="130.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="12.5" font-weight="600" fill="#20262A" text-anchor="start">the gap to close</text>
+<line x1="48.0" y1="162.0" x2="1872.0" y2="162.0" stroke="#D8D1C2" stroke-width="1.1" stroke-linecap="round"/>
+<text x="48.0" y="192.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="19" font-weight="700" fill="#355C7D" text-anchor="start" letter-spacing="1.4">CURRENT</text>
+<text x="48.0" y="209.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="10.5" font-weight="600" fill="#6E6A60" text-anchor="start" letter-spacing="1.6">WHAT THE ENGINE DOES TODAY</text>
+<text x="960.0" y="192.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="10.5" font-weight="700" fill="#6E6A60" text-anchor="middle" letter-spacing="2">WHAT CHANGES</text>
+<text x="1082.0" y="192.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="19" font-weight="700" fill="#38664C" text-anchor="start" letter-spacing="1.4">TARGET</text>
+<text x="1082.0" y="209.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="10.5" font-weight="600" fill="#6E6A60" text-anchor="start" letter-spacing="1.6">WHAT BEST PRACTICE LOOKS LIKE</text>
+<polyline points="48.0,1466.0 24.0,1466.0 24.0,554.0 48.0,554.0" fill="none" stroke="#355C7D" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="5 6" marker-end="url(#currentLoop)"/>
+<text transform="rotate(-90 13 990)" x="13.0" y="990.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="10.5" font-weight="400" fill="#355C7D" text-anchor="middle" letter-spacing="0.8">bounded taste weights</text>
+<polyline points="1872.0,1466.0 1896.0,1466.0 1896.0,554.0 1872.0,554.0" fill="none" stroke="#38664C" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="5 6" marker-end="url(#targetLoop)"/>
+<text transform="rotate(90 1907 990)" x="1907.0" y="990.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="10.5" font-weight="400" fill="#38664C" text-anchor="middle" letter-spacing="0.8">evaluation loop</text>
+<line x1="443.0" y1="415.0" x2="443.0" y2="437.0" stroke="#8C8577" stroke-width="1.3" stroke-linecap="round" marker-end="url(#flowArrow)"/>
+<line x1="1477.0" y1="415.0" x2="1477.0" y2="437.0" stroke="#8C8577" stroke-width="1.3" stroke-linecap="round" marker-end="url(#flowArrow)"/>
+<rect x="48.0" y="216.0" width="790.0" height="196.0" rx="12" fill="#FFFDF7" stroke="#D8D1C2" stroke-width="1.1"/>
+<rect x="48.0" y="216.0" width="5.0" height="196.0" rx="2.5" fill="#355C7D"/>
+<rect x="66.0" y="230.0" width="32.0" height="32.0" rx="8" fill="#E7EEF3" stroke="#355C7D" stroke-width="1.1"/>
+<text x="82.0" y="252.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="14" font-weight="700" fill="#355C7D" text-anchor="middle">1</text>
+<text x="110.0" y="254.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="19" font-weight="700" fill="#20262A" text-anchor="start">Perceive the pair</text>
+<text x="110.0" y="276.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="9.8" font-weight="700" fill="#355C7D" text-anchor="start" letter-spacing="1.35">TRIGGER → HEAD_TAIL / FULL → SONG MAP</text>
+<text x="74.0" y="306.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">Next track becomes known; HEAD_TAIL analysis may already be enough to plan.</text>
+<text x="74.0" y="328.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">FULL structure is awaited only while &gt;35 s remains and the prep budget allows.</text>
+<text x="74.0" y="350.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">StructureV2 is DSP-first; a staged ONNX label model is optional, not required.</text>
+<text x="74.0" y="372.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">SongMap carries beat grid, key, vocal mask, lyric spans and section labels.</text>
+<line x1="72.0" y1="384.0" x2="814.0" y2="384.0" stroke="#EAE3D5" stroke-width="1" stroke-linecap="round"/>
+<text x="74.0" y="400.0" font-family="DejaVu Sans Mono, Liberation Mono, monospace" font-size="10.8" font-weight="400" fill="#8C8577" text-anchor="start">TrackAnalyzer · WholeTrackPipeline · StructureV2 · QueueAnalysisWorker</text>
+<rect x="1082.0" y="216.0" width="790.0" height="196.0" rx="12" fill="#FFFDF7" stroke="#D8D1C2" stroke-width="1.1"/>
+<rect x="1082.0" y="216.0" width="5.0" height="196.0" rx="2.5" fill="#38664C"/>
+<rect x="1100.0" y="230.0" width="32.0" height="32.0" rx="8" fill="#E7EFE8" stroke="#38664C" stroke-width="1.1"/>
+<text x="1116.0" y="252.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="14" font-weight="700" fill="#38664C" text-anchor="middle">1</text>
+<text x="1144.0" y="254.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="19" font-weight="700" fill="#20262A" text-anchor="start">Perceive continuously</text>
+<text x="1144.0" y="276.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="9.8" font-weight="700" fill="#38664C" text-anchor="start" letter-spacing="1.35">CONFIDENCE-AWARE, ALWAYS ON</text>
+<text x="1108.0" y="306.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">Analyze whole tracks ahead of the queue, not only when the next pair is known.</text>
+<text x="1108.0" y="328.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">Every field exposes calibrated confidence and coverage; missing stays missing.</text>
+<text x="1108.0" y="350.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">Cache features and stems by hash; route models by measured device budget.</text>
+<text x="1108.0" y="372.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">Perception is reusable across later decisions, not discarded after one plan.</text>
+<line x1="1106.0" y1="384.0" x2="1848.0" y2="384.0" stroke="#EAE3D5" stroke-width="1" stroke-linecap="round"/>
+<text x="1108.0" y="400.0" font-family="DejaVu Sans Mono, Liberation Mono, monospace" font-size="10.8" font-weight="400" fill="#8C8577" text-anchor="start">content-addressed cache · confidence contract · NPU / CPU router</text>
+<text x="960.0" y="270.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="9.2" font-weight="700" fill="#A8641A" text-anchor="middle" letter-spacing="1.8">DELTA 01</text>
+<text x="960.0" y="298.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="8.6" font-weight="700" fill="#8C8577" text-anchor="middle" letter-spacing="1.6">FROM</text>
+<text x="960.0" y="317.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13" font-weight="600" fill="#20262A" text-anchor="middle">HEAD_TAIL can plan</text>
+<text x="960.0" y="344.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="8.6" font-weight="700" fill="#A8641A" text-anchor="middle" letter-spacing="1.6">TO</text>
+<text x="960.0" y="363.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13" font-weight="700" fill="#A8641A" text-anchor="middle">calibrated perception</text>
+<line x1="902.0" y1="386.0" x2="1012.0" y2="386.0" stroke="#A8641A" stroke-width="1.4" stroke-linecap="round" marker-end="url(#gapArrow)"/>
+<line x1="443.0" y1="643.0" x2="443.0" y2="665.0" stroke="#8C8577" stroke-width="1.3" stroke-linecap="round" marker-end="url(#flowArrow)"/>
+<line x1="1477.0" y1="643.0" x2="1477.0" y2="665.0" stroke="#8C8577" stroke-width="1.3" stroke-linecap="round" marker-end="url(#flowArrow)"/>
+<rect x="48.0" y="444.0" width="790.0" height="196.0" rx="12" fill="#FFFDF7" stroke="#D8D1C2" stroke-width="1.1"/>
+<rect x="48.0" y="444.0" width="5.0" height="196.0" rx="2.5" fill="#355C7D"/>
+<rect x="66.0" y="458.0" width="32.0" height="32.0" rx="8" fill="#E7EEF3" stroke="#355C7D" stroke-width="1.1"/>
+<text x="82.0" y="480.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="14" font-weight="700" fill="#355C7D" text-anchor="middle">2</text>
+<text x="110.0" y="482.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="19" font-weight="700" fill="#20262A" text-anchor="start">Enumerate transitions</text>
+<text x="110.0" y="504.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="9.8" font-weight="700" fill="#355C7D" text-anchor="start" letter-spacing="1.35">CATALOG × GEOMETRY × ELIGIBLE ANCHORS</text>
+<text x="74.0" y="534.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">PairPlanner scores the 29-entry catalog across LOOP, BRIDGE and STRAIGHT.</text>
+<text x="74.0" y="556.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">Hard refusals (vocals, build, bass, tempo, harmony, overlap) run before scoring.</text>
+<text x="74.0" y="578.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">Best candidate per recipe is ranked with taste, variety and DJ-level bias.</text>
+<text x="74.0" y="600.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">The top three scores are kept for the Mix Inspector — not as executable backups.</text>
+<line x1="72.0" y1="612.0" x2="814.0" y2="612.0" stroke="#EAE3D5" stroke-width="1" stroke-linecap="round"/>
+<text x="74.0" y="628.0" font-family="DejaVu Sans Mono, Liberation Mono, monospace" font-size="10.8" font-weight="400" fill="#8C8577" text-anchor="start">PairPlanner · CandidateGenerator · PlacementEvaluator · CamelotKey</text>
+<rect x="1082.0" y="444.0" width="790.0" height="196.0" rx="12" fill="#FFFDF7" stroke="#D8D1C2" stroke-width="1.1"/>
+<rect x="1082.0" y="444.0" width="5.0" height="196.0" rx="2.5" fill="#38664C"/>
+<rect x="1100.0" y="458.0" width="32.0" height="32.0" rx="8" fill="#E7EFE8" stroke="#38664C" stroke-width="1.1"/>
+<text x="1116.0" y="480.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="14" font-weight="700" fill="#38664C" text-anchor="middle">2</text>
+<text x="1144.0" y="482.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="19" font-weight="700" fill="#20262A" text-anchor="start">Build a transition graph</text>
+<text x="1144.0" y="504.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="9.8" font-weight="700" fill="#38664C" text-anchor="start" letter-spacing="1.35">NEXT 2–3 TRACKS, K-BEST</text>
+<text x="1108.0" y="534.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">Build a transition graph for the current track and the next two or three.</text>
+<text x="1108.0" y="556.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">Enumerate K executable options per ordered pair, not one winner per recipe.</text>
+<text x="1108.0" y="578.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">Score musical fit and execution risk separately, with calibrated weights.</text>
+<text x="1108.0" y="600.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">Keep alternatives alive so a late failure has somewhere to go.</text>
+<line x1="1106.0" y1="612.0" x2="1848.0" y2="612.0" stroke="#EAE3D5" stroke-width="1" stroke-linecap="round"/>
+<text x="1108.0" y="628.0" font-family="DejaVu Sans Mono, Liberation Mono, monospace" font-size="10.8" font-weight="400" fill="#8C8577" text-anchor="start">pair graph · K-best search · risk model</text>
+<text x="960.0" y="498.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="9.2" font-weight="700" fill="#A8641A" text-anchor="middle" letter-spacing="1.8">DELTA 02</text>
+<text x="960.0" y="526.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="8.6" font-weight="700" fill="#8C8577" text-anchor="middle" letter-spacing="1.6">FROM</text>
+<text x="960.0" y="545.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13" font-weight="600" fill="#20262A" text-anchor="middle">one pair, many scores</text>
+<text x="960.0" y="572.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="8.6" font-weight="700" fill="#A8641A" text-anchor="middle" letter-spacing="1.6">TO</text>
+<text x="960.0" y="591.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13" font-weight="700" fill="#A8641A" text-anchor="middle">2–3 tracks, K-best</text>
+<line x1="902.0" y1="614.0" x2="1012.0" y2="614.0" stroke="#A8641A" stroke-width="1.4" stroke-linecap="round" marker-end="url(#gapArrow)"/>
+<line x1="443.0" y1="871.0" x2="443.0" y2="893.0" stroke="#8C8577" stroke-width="1.3" stroke-linecap="round" marker-end="url(#flowArrow)"/>
+<line x1="1477.0" y1="871.0" x2="1477.0" y2="893.0" stroke="#8C8577" stroke-width="1.3" stroke-linecap="round" marker-end="url(#flowArrow)"/>
+<rect x="48.0" y="672.0" width="790.0" height="196.0" rx="12" fill="#FFFDF7" stroke="#D8D1C2" stroke-width="1.1"/>
+<rect x="48.0" y="672.0" width="5.0" height="196.0" rx="2.5" fill="#355C7D"/>
+<rect x="66.0" y="686.0" width="32.0" height="32.0" rx="8" fill="#E7EEF3" stroke="#355C7D" stroke-width="1.1"/>
+<text x="82.0" y="708.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="14" font-weight="700" fill="#355C7D" text-anchor="middle">3</text>
+<text x="110.0" y="710.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="19" font-weight="700" fill="#20262A" text-anchor="start">Freeze one plan</text>
+<text x="110.0" y="732.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="9.8" font-weight="700" fill="#355C7D" text-anchor="start" letter-spacing="1.35">ONE TransitionPlanV1, FROZEN</text>
+<text x="74.0" y="762.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">The winner freezes exit, entry, geometry, recipe and required stems.</text>
+<text x="74.0" y="784.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">Identity is (outTrack, inTrack, generation); the executor cannot re-plan it.</text>
+<text x="74.0" y="806.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">Re-freeze only on a ≥1-bar shift, broken stem requirement, or FULL upgrade.</text>
+<text x="74.0" y="828.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">If nothing qualifies, a last-resort exit is built on the final phrase downbeat.</text>
+<line x1="72.0" y1="840.0" x2="814.0" y2="840.0" stroke="#EAE3D5" stroke-width="1" stroke-linecap="round"/>
+<text x="74.0" y="856.0" font-family="DejaVu Sans Mono, Liberation Mono, monospace" font-size="10.8" font-weight="400" fill="#8C8577" text-anchor="start">TransitionPlanV1 · TransitionPlanSelector · PlaybackPlanConcretizer</text>
+<rect x="1082.0" y="672.0" width="790.0" height="196.0" rx="12" fill="#FFFDF7" stroke="#D8D1C2" stroke-width="1.1"/>
+<rect x="1082.0" y="672.0" width="5.0" height="196.0" rx="2.5" fill="#38664C"/>
+<rect x="1100.0" y="686.0" width="32.0" height="32.0" rx="8" fill="#E7EFE8" stroke="#38664C" stroke-width="1.1"/>
+<text x="1116.0" y="708.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="14" font-weight="700" fill="#38664C" text-anchor="middle">3</text>
+<text x="1144.0" y="710.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="19" font-weight="700" fill="#20262A" text-anchor="start">Choose at commit time</text>
+<text x="1144.0" y="732.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="9.8" font-weight="700" fill="#38664C" text-anchor="start" letter-spacing="1.35">PORTFOLIO, NOT A SINGLE BET</text>
+<text x="1108.0" y="762.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">Choose at a defined confidence deadline, not as soon as any plan exists.</text>
+<text x="1108.0" y="784.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">Optimize phrase-level goals: harmony, vocal handoff, bass, energy, novelty.</text>
+<text x="1108.0" y="806.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">Use lookahead so the chosen entry does not strand the following transition.</text>
+<text x="1108.0" y="828.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">Freeze a primary and keep a second option armed for the commit point.</text>
+<line x1="1106.0" y1="840.0" x2="1848.0" y2="840.0" stroke="#EAE3D5" stroke-width="1" stroke-linecap="round"/>
+<text x="1108.0" y="856.0" font-family="DejaVu Sans Mono, Liberation Mono, monospace" font-size="10.8" font-weight="400" fill="#8C8577" text-anchor="start">commit-time selection · objective + constraints · plan horizon</text>
+<text x="960.0" y="726.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="9.2" font-weight="700" fill="#A8641A" text-anchor="middle" letter-spacing="1.8">DELTA 03</text>
+<text x="960.0" y="754.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="8.6" font-weight="700" fill="#8C8577" text-anchor="middle" letter-spacing="1.6">FROM</text>
+<text x="960.0" y="773.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13" font-weight="600" fill="#20262A" text-anchor="middle">one frozen plan</text>
+<text x="960.0" y="800.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="8.6" font-weight="700" fill="#A8641A" text-anchor="middle" letter-spacing="1.6">TO</text>
+<text x="960.0" y="819.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13" font-weight="700" fill="#A8641A" text-anchor="middle">a prepared portfolio</text>
+<line x1="902.0" y1="842.0" x2="1012.0" y2="842.0" stroke="#A8641A" stroke-width="1.4" stroke-linecap="round" marker-end="url(#gapArrow)"/>
+<line x1="443.0" y1="1099.0" x2="443.0" y2="1121.0" stroke="#8C8577" stroke-width="1.3" stroke-linecap="round" marker-end="url(#flowArrow)"/>
+<line x1="1477.0" y1="1099.0" x2="1477.0" y2="1121.0" stroke="#8C8577" stroke-width="1.3" stroke-linecap="round" marker-end="url(#flowArrow)"/>
+<rect x="48.0" y="900.0" width="790.0" height="196.0" rx="12" fill="#FFFDF7" stroke="#D8D1C2" stroke-width="1.1"/>
+<rect x="48.0" y="900.0" width="5.0" height="196.0" rx="2.5" fill="#355C7D"/>
+<rect x="66.0" y="914.0" width="32.0" height="32.0" rx="8" fill="#E7EEF3" stroke="#355C7D" stroke-width="1.1"/>
+<text x="82.0" y="936.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="14" font-weight="700" fill="#355C7D" text-anchor="middle">4</text>
+<text x="110.0" y="938.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="19" font-weight="700" fill="#20262A" text-anchor="start">Prepare the winner</text>
+<text x="110.0" y="960.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="9.8" font-weight="700" fill="#355C7D" text-anchor="start" letter-spacing="1.35">DECODE → REQUIRED STEMS → RENDERER</text>
+<text x="74.0" y="990.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">Only the planned decode windows are fetched; SCNet runs only required stems.</text>
+<text x="74.0" y="1012.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">Stems cover the overlap ±1 bar, not the whole track; reuse when possible.</text>
+<text x="74.0" y="1034.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">The native renderer is built off-thread; the audio thread only swaps a pointer.</text>
+<text x="74.0" y="1056.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">If stems are still missing 2 s before commit, the no-stem variant is chosen.</text>
+<line x1="72.0" y1="1068.0" x2="814.0" y2="1068.0" stroke="#EAE3D5" stroke-width="1" stroke-linecap="round"/>
+<text x="74.0" y="1084.0" font-family="DejaVu Sans Mono, Liberation Mono, monospace" font-size="10.8" font-weight="400" fill="#8C8577" text-anchor="start">StemWindowPlanner · PairPreparer · StemCache · thermal gate</text>
+<rect x="1082.0" y="900.0" width="790.0" height="196.0" rx="12" fill="#FFFDF7" stroke="#D8D1C2" stroke-width="1.1"/>
+<rect x="1082.0" y="900.0" width="5.0" height="196.0" rx="2.5" fill="#38664C"/>
+<rect x="1100.0" y="914.0" width="32.0" height="32.0" rx="8" fill="#E7EFE8" stroke="#38664C" stroke-width="1.1"/>
+<text x="1116.0" y="936.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="14" font-weight="700" fill="#38664C" text-anchor="middle">4</text>
+<text x="1144.0" y="938.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="19" font-weight="700" fill="#20262A" text-anchor="start">Prepare a portfolio</text>
+<text x="1144.0" y="960.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="9.8" font-weight="700" fill="#38664C" text-anchor="start" letter-spacing="1.35">TOP-2 + VERIFIED FALLBACK</text>
+<text x="1108.0" y="990.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">Preprepare the primary, a no-stem fallback, and a second option with headroom.</text>
+<text x="1108.0" y="1012.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">Warm the stem cache before the pair reaches the commit window.</text>
+<text x="1108.0" y="1034.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">Dry-run the renderer and verify latency, phase and coverage.</text>
+<text x="1108.0" y="1056.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">A candidate reaches READY only when its audio and timing are verified.</text>
+<line x1="1106.0" y1="1068.0" x2="1848.0" y2="1068.0" stroke="#EAE3D5" stroke-width="1" stroke-linecap="round"/>
+<text x="1108.0" y="1084.0" font-family="DejaVu Sans Mono, Liberation Mono, monospace" font-size="10.8" font-weight="400" fill="#8C8577" text-anchor="start">portfolio prep · warm cache · readiness verification</text>
+<text x="960.0" y="954.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="9.2" font-weight="700" fill="#A8641A" text-anchor="middle" letter-spacing="1.8">DELTA 04</text>
+<text x="960.0" y="982.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="8.6" font-weight="700" fill="#8C8577" text-anchor="middle" letter-spacing="1.6">FROM</text>
+<text x="960.0" y="1001.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13" font-weight="600" fill="#20262A" text-anchor="middle">winner only</text>
+<text x="960.0" y="1028.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="8.6" font-weight="700" fill="#A8641A" text-anchor="middle" letter-spacing="1.6">TO</text>
+<text x="960.0" y="1047.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13" font-weight="700" fill="#A8641A" text-anchor="middle">top-2, verified early</text>
+<line x1="902.0" y1="1070.0" x2="1012.0" y2="1070.0" stroke="#A8641A" stroke-width="1.4" stroke-linecap="round" marker-end="url(#gapArrow)"/>
+<line x1="443.0" y1="1327.0" x2="443.0" y2="1349.0" stroke="#8C8577" stroke-width="1.3" stroke-linecap="round" marker-end="url(#flowArrow)"/>
+<line x1="1477.0" y1="1327.0" x2="1477.0" y2="1349.0" stroke="#8C8577" stroke-width="1.3" stroke-linecap="round" marker-end="url(#flowArrow)"/>
+<rect x="48.0" y="1128.0" width="790.0" height="196.0" rx="12" fill="#FFFDF7" stroke="#D8D1C2" stroke-width="1.1"/>
+<rect x="48.0" y="1128.0" width="5.0" height="196.0" rx="2.5" fill="#355C7D"/>
+<rect x="66.0" y="1142.0" width="32.0" height="32.0" rx="8" fill="#E7EEF3" stroke="#355C7D" stroke-width="1.1"/>
+<text x="82.0" y="1164.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="14" font-weight="700" fill="#355C7D" text-anchor="middle">5</text>
+<text x="110.0" y="1166.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="19" font-weight="700" fill="#20262A" text-anchor="start">Run the frozen script</text>
+<text x="110.0" y="1188.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="9.8" font-weight="700" fill="#355C7D" text-anchor="start" letter-spacing="1.35">READY → ARMED → RUNNING → HANDOVER</text>
+<text x="74.0" y="1218.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">READY is required 4 bars / 6 s before the exit; arming happens then.</text>
+<text x="74.0" y="1240.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">Phase aligned at prep; loop deck aligned live; &gt;150 ms handover drift re-seeks.</text>
+<text x="74.0" y="1262.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">The frozen script runs; a watchdog can fire an emergency native or classic mix.</text>
+<text x="74.0" y="1284.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">Missing the commit point moves the transition to the next eligible phrase.</text>
+<line x1="72.0" y1="1296.0" x2="814.0" y2="1296.0" stroke="#EAE3D5" stroke-width="1" stroke-linecap="round"/>
+<text x="74.0" y="1312.0" font-family="DejaVu Sans Mono, Liberation Mono, monospace" font-size="10.8" font-weight="400" fill="#8C8577" text-anchor="start">MixMachine · LoopArmDriver · AudioKickPhaseAligner · BailFallbackHandler</text>
+<rect x="1082.0" y="1128.0" width="790.0" height="196.0" rx="12" fill="#FFFDF7" stroke="#D8D1C2" stroke-width="1.1"/>
+<rect x="1082.0" y="1128.0" width="5.0" height="196.0" rx="2.5" fill="#38664C"/>
+<rect x="1100.0" y="1142.0" width="32.0" height="32.0" rx="8" fill="#E7EFE8" stroke="#38664C" stroke-width="1.1"/>
+<text x="1116.0" y="1164.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="14" font-weight="700" fill="#38664C" text-anchor="middle">5</text>
+<text x="1144.0" y="1166.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="19" font-weight="700" fill="#20262A" text-anchor="start">Perform closed-loop</text>
+<text x="1144.0" y="1188.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="9.8" font-weight="700" fill="#38664C" text-anchor="start" letter-spacing="1.35">OBSERVE → CORRECT → RECOVER</text>
+<text x="1108.0" y="1218.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">Observe the audible result on a sample-accurate clock, not just position.</text>
+<text x="1108.0" y="1240.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">Correct phase, drift and gain through the transition, not only at handover.</text>
+<text x="1108.0" y="1262.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">Fall back by design: preferred → alternate → simplified → emergency.</text>
+<text x="1108.0" y="1284.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">Every degradation is explicit, bounded and reported to the listener.</text>
+<line x1="1106.0" y1="1296.0" x2="1848.0" y2="1296.0" stroke="#EAE3D5" stroke-width="1" stroke-linecap="round"/>
+<text x="1108.0" y="1312.0" font-family="DejaVu Sans Mono, Liberation Mono, monospace" font-size="10.8" font-weight="400" fill="#8C8577" text-anchor="start">closed-loop guard · phrase-safe correction · fallback ladder</text>
+<text x="960.0" y="1182.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="9.2" font-weight="700" fill="#A8641A" text-anchor="middle" letter-spacing="1.8">DELTA 05</text>
+<text x="960.0" y="1210.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="8.6" font-weight="700" fill="#8C8577" text-anchor="middle" letter-spacing="1.6">FROM</text>
+<text x="960.0" y="1229.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13" font-weight="600" fill="#20262A" text-anchor="middle">frozen script + checks</text>
+<text x="960.0" y="1256.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="8.6" font-weight="700" fill="#A8641A" text-anchor="middle" letter-spacing="1.6">TO</text>
+<text x="960.0" y="1275.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13" font-weight="700" fill="#A8641A" text-anchor="middle">continuous correction</text>
+<line x1="902.0" y1="1298.0" x2="1012.0" y2="1298.0" stroke="#A8641A" stroke-width="1.4" stroke-linecap="round" marker-end="url(#gapArrow)"/>
+<rect x="48.0" y="1356.0" width="790.0" height="196.0" rx="12" fill="#FFFDF7" stroke="#D8D1C2" stroke-width="1.1"/>
+<rect x="48.0" y="1356.0" width="5.0" height="196.0" rx="2.5" fill="#355C7D"/>
+<rect x="66.0" y="1370.0" width="32.0" height="32.0" rx="8" fill="#E7EEF3" stroke="#355C7D" stroke-width="1.1"/>
+<text x="82.0" y="1392.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="14" font-weight="700" fill="#355C7D" text-anchor="middle">6</text>
+<text x="110.0" y="1394.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="19" font-weight="700" fill="#20262A" text-anchor="start">Score the outcome</text>
+<text x="110.0" y="1416.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="9.8" font-weight="700" fill="#355C7D" text-anchor="start" letter-spacing="1.35">TELEMETRY → BOUNDED TASTE → SUITES</text>
+<text x="74.0" y="1446.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">Telemetry V3, Mix History and the Inspector record what actually ran.</text>
+<text x="74.0" y="1468.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">Taste learns ±0.30 recipe / genre weights from thumbs, skips and seek-backs.</text>
+<text x="74.0" y="1490.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">Golden suites score scripts and host renders; live acceptance is separate.</text>
+<text x="74.0" y="1512.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">Learning stays recipe-level; it does not retrain the planner end to end.</text>
+<line x1="72.0" y1="1524.0" x2="814.0" y2="1524.0" stroke="#EAE3D5" stroke-width="1" stroke-linecap="round"/>
+<text x="74.0" y="1540.0" font-family="DejaVu Sans Mono, Liberation Mono, monospace" font-size="10.8" font-weight="400" fill="#8C8577" text-anchor="start">AutomixTelemetry · TasteModel · MixHistoryScreen · golden suites</text>
+<rect x="1082.0" y="1356.0" width="790.0" height="196.0" rx="12" fill="#FFFDF7" stroke="#D8D1C2" stroke-width="1.1"/>
+<rect x="1082.0" y="1356.0" width="5.0" height="196.0" rx="2.5" fill="#38664C"/>
+<rect x="1100.0" y="1370.0" width="32.0" height="32.0" rx="8" fill="#E7EFE8" stroke="#38664C" stroke-width="1.1"/>
+<text x="1116.0" y="1392.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="14" font-weight="700" fill="#38664C" text-anchor="middle">6</text>
+<text x="1144.0" y="1394.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="19" font-weight="700" fill="#20262A" text-anchor="start">Evaluate and promote</text>
+<text x="1144.0" y="1416.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="9.8" font-weight="700" fill="#38664C" text-anchor="start" letter-spacing="1.35">OUTCOME → EVAL → POLICY</text>
+<text x="1108.0" y="1446.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">Compare the real outcome with the intended energy / phase envelope.</text>
+<text x="1108.0" y="1468.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">Blind listening evaluation decides whether a policy change is actually better.</text>
+<text x="1108.0" y="1490.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">Personalization stays bounded; promotion needs per-genre regression coverage.</text>
+<text x="1108.0" y="1512.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13.8" font-weight="400" fill="#30373B" text-anchor="start">A change ships only when live evidence survives, not because a flag passed.</text>
+<line x1="1106.0" y1="1524.0" x2="1848.0" y2="1524.0" stroke="#EAE3D5" stroke-width="1" stroke-linecap="round"/>
+<text x="1108.0" y="1540.0" font-family="DejaVu Sans Mono, Liberation Mono, monospace" font-size="10.8" font-weight="400" fill="#8C8577" text-anchor="start">outcome labels · offline eval · regression gates</text>
+<text x="960.0" y="1410.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="9.2" font-weight="700" fill="#A8641A" text-anchor="middle" letter-spacing="1.8">DELTA 06</text>
+<text x="960.0" y="1438.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="8.6" font-weight="700" fill="#8C8577" text-anchor="middle" letter-spacing="1.6">FROM</text>
+<text x="960.0" y="1457.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13" font-weight="600" fill="#20262A" text-anchor="middle">telemetry, not proof</text>
+<text x="960.0" y="1484.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="8.6" font-weight="700" fill="#A8641A" text-anchor="middle" letter-spacing="1.6">TO</text>
+<text x="960.0" y="1503.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="13" font-weight="700" fill="#A8641A" text-anchor="middle">evaluation feeds policy</text>
+<line x1="902.0" y1="1526.0" x2="1012.0" y2="1526.0" stroke="#A8641A" stroke-width="1.4" stroke-linecap="round" marker-end="url(#gapArrow)"/>
+<line x1="48.0" y1="1590.0" x2="1872.0" y2="1590.0" stroke="#D8D1C2" stroke-width="1.1" stroke-linecap="round"/>
+<text x="48.0" y="1619.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="11.6" font-weight="400" fill="#6E6A60" text-anchor="start">Read from source at HEAD 1b45f864. Current panel = runtime behavior observed in vc106; target panel = a design proposal, not shipped behavior.</text>
+<text x="48.0" y="1641.0" font-family="Noto Sans, Liberation Sans, DejaVu Sans, sans-serif" font-size="11.6" font-weight="400" fill="#6E6A60" text-anchor="start">Keep from the current engine: deterministic frozen plans, typed refusals, kick-phase alignment, handover drift recovery, no-stem degradation and truthful telemetry.</text>
+<text x="48.0" y="1663.0" font-family="DejaVu Sans Mono, Liberation Mono, monospace" font-size="10.8" font-weight="400" fill="#8C8577" text-anchor="start">Primary code: djmix-core/planner · app/playback/djmix · shared/playback/smart/structure · shared/playback/loopmix</text>
+</svg>

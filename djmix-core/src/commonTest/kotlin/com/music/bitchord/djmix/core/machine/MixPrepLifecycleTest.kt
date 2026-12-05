@@ -503,6 +503,75 @@ class MixPrepLifecycleTest {
     // ---- 6. Real promotion still works with elapsed ticks ------------------------------------
 
     @Test
+    fun replacementPlanWaitsForItsOwnPcmAndStemsBeforeBuildingRenderer() {
+        val first = plan().copy(requiredStems = setOf(DeckStemRequirement(DeckTarget.OUT, StemKind.VOCALS)))
+        val replacement = first.copy(planId = "replacement-plan")
+        var state = admitPair()
+        state = MixMachine.reduce(state, MixEvent.PlanFrozen(first, first.generation), config).first
+        state = MixMachine.reduce(state, MixEvent.RegionsReady(first.planId, first.generation), config).first
+        state = MixMachine.reduce(state, MixEvent.StemsReady(first.planId, first.generation, 1, 1), config).first
+
+        val (replanned, replacementEffects) = MixMachine.reduce(
+            state, MixEvent.PlanFrozen(replacement, replacement.generation), config,
+        )
+        val preparing = assertIs<MixState.Preparing>(replanned)
+        assertFalse(preparing.regionsReady, "the old plan's PCM is not readiness for a different plan")
+        assertFalse(preparing.stemsReady)
+        assertEquals(0, preparing.stemsCompleted)
+        assertFalse(replacementEffects.any { it is MixEffect.PrepareRenderer })
+
+        val (stale, staleEffects) = MixMachine.reduce(
+            replanned, MixEvent.RegionsReady(first.planId, first.generation), config,
+        )
+        assertEquals(replanned, stale)
+        assertTrue(staleEffects.isEmpty())
+        val (decoded, decodedEffects) = MixMachine.reduce(
+            stale, MixEvent.RegionsReady(replacement.planId, replacement.generation), config,
+        )
+        assertFalse(decodedEffects.any { it is MixEffect.PrepareRenderer }, "the replacement still needs its own stems")
+        val (stemmed, stemEffects) = MixMachine.reduce(
+            decoded, MixEvent.StemsReady(replacement.planId, replacement.generation, 1, 1), config,
+        )
+        assertEquals(1, stemEffects.count { it is MixEffect.PrepareRenderer && it.planId == replacement.planId })
+        val (ready, _) = MixMachine.reduce(
+            stemmed, MixEvent.RendererPrepared(replacement.planId, replacement.generation), config,
+        )
+        assertIs<MixState.Ready>(ready)
+        val (running, startEffects) = MixMachine.reduce(
+            ready, MixEvent.Tick(replacement.frozenExitMs, true), config,
+        )
+        assertIs<MixState.Running>(running)
+        assertEquals(1, startEffects.count { it is MixEffect.Start && it.planId == replacement.planId })
+    }
+
+    @Test
+    fun commitLeadWaitsForPcmInsteadOfRequestingAnImpossibleRenderer() {
+        val frozen = plan(lastPhraseDownbeatMs = 180_000L)
+        var state = admitPair()
+        state = MixMachine.reduce(state, MixEvent.PlanFrozen(frozen, frozen.generation), config).first
+        val (decoding, deadlineEffects) = MixMachine.reduce(
+            state, MixEvent.Tick(174_000L, true), config,
+        )
+        assertIs<MixState.Preparing>(decoding)
+        assertFalse(deadlineEffects.any { it is MixEffect.PrepareRenderer }, "no PCM has been published")
+        assertFalse(deadlineEffects.any { it is MixEffect.CancelPrepare })
+        val (decoded, pcmEffects) = MixMachine.reduce(
+            decoding, MixEvent.RegionsReady(frozen.planId, frozen.generation), config,
+        )
+        assertEquals(1, pcmEffects.count { it is MixEffect.PrepareRenderer })
+        val (armed, _) = MixMachine.reduce(
+            decoded, MixEvent.RendererPrepared(frozen.planId, frozen.generation), config,
+        )
+        assertIs<MixState.Armed>(armed)
+        val (running, startEffects) = MixMachine.reduce(
+            armed, MixEvent.Tick(frozen.frozenExitMs, true), config,
+        )
+        assertIs<MixState.Running>(running)
+        assertEquals(frozen.frozenExitMs, running.startedAtMs)
+        assertEquals(1, startEffects.count { it is MixEffect.Start })
+    }
+
+    @Test
     fun normalPreparationStillPromotesToReadyWithElapsedTicks() {
         var state = admitPair()
         val gen = state.generation

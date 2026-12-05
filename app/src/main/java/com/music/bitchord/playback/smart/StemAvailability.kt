@@ -36,7 +36,7 @@ internal class NpuAndStemBridge(
     private val isOverheated: () -> Boolean,
 ) {
     // Compatibility plumbing for a future separately delivered NPU runtime.
-    // djmix52 is CPU-only, regardless of the restored NPU user setting.
+    // This release is CPU-only, regardless of the restored NPU user setting.
     val npuVendor: NpuSupport.Vendor =
         NpuSupport.detectVendor(
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MANUFACTURER else "",
@@ -95,7 +95,7 @@ internal class NpuAndStemBridge(
         return dir
     }
 
-    // No backend ships in djmix52. These lazy adapters never preflight it while dark.
+    // No backend ships in this release. These lazy adapters never preflight it while dark.
     val npuBackendPath: String?
         get() = if (!NpuSupport.QNN_ENABLED || npuVendor != NpuSupport.Vendor.QUALCOMM) null
         else ensureNpuPreflight()?.let {

@@ -8,14 +8,15 @@ Release pipeline, versioning, signing, and rollback. Spec: Part B11, checklist C
 
 ## Versioning
 
-- **Fork build:** `versionName = "<upstream>-djmix<N>"`, `versionCode` monotonic. AE3 target:
-  **`1.10-djmix53` / versionCode 95** (current tree is still `1.10-djmix52` / 94 — `bumpDjmix` moves
-  both together).
+- **Fork build (historical example):** `versionName = "<upstream>-djmix<N>"`, `versionCode` monotonic.
+  AE3-era example: **`1.10-djmix53` / versionCode 95**. The current tree uses the later `mix+N` scheme —
+  `1.10.1-mix+17` / versionCode 112 in `build.gradle.kts` — and `bumpMix` moves both together.
 - **Engine:** `AE major.minor.patch` — `3.0.0` (`djmix-core` `EngineVersion.kt`); policy in
   [ENGINE_CONTRACTS.md](ENGINE_CONTRACTS.md).
-- **Upstream base:** `extra["bitchordUpstreamBase"] = "1.10"` in `build.gradle.kts`, maintained by
-  `tools/upstream-sync/sync.sh` (see [SYNC.md](SYNC.md)).
-- **`./gradlew bumpDjmix`** (`build.gradle.kts` task): increments the `djmixNN` suffix and
+- **Upstream base:** `extra["bitchordUpstreamBase"] = "v1.10.1"` in `build.gradle.kts`, maintained by
+  `tools/upstream-sync/sync.sh` (see [SYNC.md](SYNC.md)); the AE3-era value was `"1.10"`.
+- **`./gradlew bumpMix`** (`build.gradle.kts` task; the old `bumpDjmix` name is a deprecated alias):
+  increments the `mix+N` suffix and
   `bitchordVersionCode` together, **and refuses to run when the working tree is dirty** (it edits
   `build.gradle.kts` and tells you to commit).
 
@@ -68,10 +69,11 @@ the parent verification run. Evidence:
 3. Devbox quality: `mixq` corpus report, perf report, soak report.
 4. Audition page uploaded and rated by the owner; gate met (≥ 3.5 average on Festival and Club, no
    "drop" votes on shipped-enabled recipes).
-5. Version: `1.10-djmix53` / 95; engine `3.0.0`; `bitchordUpstreamBase = "1.10"`.
+5. Version (historical example): `1.10-djmix53` / 95; engine `3.0.0`; `bitchordUpstreamBase = "1.10"`.
 6. Sign, then **`adb install -r`**. Confirm with `dumpsys package` that versionCode is 95 and settings
    are preserved (DJ level, stems, NPU, learning).
-7. Results: `docs/DJMIX53_RESULTS.md` (Part A §10 table, before and after), plus a 2-minute screen
+7. Results: `docs/DJMIX53_RESULTS.md` (Part A §10 table, before and after; historical path — this
+   document is not present in the current tree), plus a 2-minute screen
    recording of Festival transitions with internal audio.
 8. Release notes in `CHANGELOG.md`; GitHub release with the APK, `models.json` and the quality HTML.
 9. Report to the owner in the Part A §10 format, plus links to the audition, recording and quality report.

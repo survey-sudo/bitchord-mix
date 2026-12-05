@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Full release audit for BitChord 1.10-mix+1 (vc96) / AE 3.0.0.
+# Full release audit for BitChord / AE 3.0.0.
 #
 #   ./audit-apk.sh path/to/app.apk
 #
@@ -10,10 +10,9 @@
 # (including ELF page alignment, which needs no SDK tool) still fails, and it never
 # prints APK OK and never exits 0.
 #
-# Expected versionName/versionCode default to the current release
-# (1.10-mix+1 / 96) and can be overridden for the next cut. The `+` is literal
-# release identity: quote the value, and do not let a shell or a URL round trip
-# turn it into a space.
+# Expected versionName/versionCode default to the values in build.gradle.kts and
+# can be overridden for an out-of-tree cut. The `+` is literal release identity:
+# quote the value, and do not let a shell or a URL round trip turn it into a space.
 #   AUDIT_EXPECTED_VERSION_NAME='1.10-mix+2' AUDIT_EXPECTED_VERSION_CODE=97 ./audit-apk.sh app.apk
 #
 # The DEX anomaly limits default to 6 files / 40,000,000 bytes. They can be
@@ -50,11 +49,18 @@ need_tool() {
 
 [ -f "$APK" ] || { echo "no such file: $APK"; exit 2; }
 
-# Release identity, pinned once. Defaults track the current release cut
-# (1.10-mix+1 / 96, ADR 0004); override via env after bumpMix.
+# Release identity. Defaults are read from build.gradle.kts so a version bump
+# cannot leave the gate pinned to an old cut; override via env for an out-of-tree
+# build or a deliberate check of another release.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+DEFAULT_VERSION_CODE="$(sed -n 's/.*bitchordVersionCode"\] = \([0-9][0-9]*\).*/\1/p' "$REPO_ROOT/build.gradle.kts" | head -n 1)"
+DEFAULT_VERSION_NAME="$(sed -n 's/.*bitchordVersionName"\] = "\([^"]*\)".*/\1/p' "$REPO_ROOT/build.gradle.kts" | head -n 1)"
+[ -n "$DEFAULT_VERSION_CODE" ] || { echo "could not read bitchordVersionCode from build.gradle.kts" >&2; exit 2; }
+[ -n "$DEFAULT_VERSION_NAME" ] || { echo "could not read bitchordVersionName from build.gradle.kts" >&2; exit 2; }
 EXPECTED_PACKAGE="com.music.bitchord.loopfix"
-EXPECTED_VERSION_CODE="${AUDIT_EXPECTED_VERSION_CODE:-96}"
-EXPECTED_VERSION_NAME="${AUDIT_EXPECTED_VERSION_NAME:-1.10-mix+1}"
+EXPECTED_VERSION_CODE="${AUDIT_EXPECTED_VERSION_CODE:-$DEFAULT_VERSION_CODE}"
+EXPECTED_VERSION_NAME="${AUDIT_EXPECTED_VERSION_NAME:-$DEFAULT_VERSION_NAME}"
 # DEX anomaly limits. These are deliberately anomaly checks, not a size budget:
 # the previous release shipped 2 dex / ~21.4 MB. Overrides must be positive
 # integers; a malformed value is a hard failure rather than a silent fallback.

@@ -125,7 +125,7 @@ data class Vc108Choreography(
     val outgoingLoopReleaseMixSec: Double? = null,
     /** The rhythmic bed loops; a separated vocal, when available, retains its source clock. */
     val splitTimelineLoopCarry: Boolean = false,
-    /** Absolute source seconds on B. Mix-clock release restarts the frozen cue at its Beat 1. */
+    /** Absolute source seconds on B. Whole-loop release runs forward from the source loop end. */
     val incomingLoopStartSec: Double? = null,
     val incomingLoopEndSec: Double? = null,
     val incomingLoopStartMixSec: Double? = null,
@@ -183,6 +183,45 @@ data class AcousticVerificationReport(
     val recommendedDeckBAutoTrimDb: Float? = null,
 ) {
     val passed: Boolean get() = verdict == AcousticVerdict.PASSED || verdict == AcousticVerdict.REPAIRED
+}
+
+/**
+ * Single measured-safety admission decision shared by planning, native preparation and
+ * every report-bearing readiness/upgrade callback.
+ *
+ * [AcousticVerificationReport.passed] stays an honest acoustic verdict. Advisory
+ * energy holes/jumps remain FAILED, but they are not physical danger: the verifier
+ * has already applied its one calibration pass. Only output the probe actually
+ * measured as unsafe refuses the candidate.
+ *
+ * An absent measurement — no report at all, no probe windows (`NO_PROBE`), or a
+ * simulated (non-native) probe — is evidence *about the diagnostic probe*, not
+ * about the audio. It is a ranking input, never a veto: the compiled rack bounds
+ * the output at -1 dBTP regardless. Treating a missing probe as a safety fault is
+ * what made every mix on a device whose probe render yields nothing end in
+ * "no mode-compatible placement" / "native_measurement_missing".
+ */
+sealed interface NativeSessionAdmissionDecision {
+    data object Admitted : NativeSessionAdmissionDecision
+    data object NonFinitePcm : NativeSessionAdmissionDecision
+    data class PeakClipping(val truePeakDbtp: Double?) : NativeSessionAdmissionDecision
+
+    val admitted: Boolean get() = this is Admitted
+
+    companion object {
+        val SAFETY_DEFECTS: Set<AcousticHardDefect> =
+            setOf(AcousticHardDefect.NON_FINITE_PCM, AcousticHardDefect.CLIPPING)
+
+        fun of(report: AcousticVerificationReport?): NativeSessionAdmissionDecision = when {
+            report == null -> Admitted
+            AcousticHardDefect.NON_FINITE_PCM in report.hardDefects -> NonFinitePcm
+            AcousticHardDefect.CLIPPING in report.hardDefects -> PeakClipping(report.metrics["truePeakDbtp"])
+            else -> Admitted
+        }
+
+        fun safetyDefects(report: AcousticVerificationReport?): Set<AcousticHardDefect> =
+            report?.hardDefects.orEmpty().intersect(SAFETY_DEFECTS)
+    }
 }
 
 @Serializable

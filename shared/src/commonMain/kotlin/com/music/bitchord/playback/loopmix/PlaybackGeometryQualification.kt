@@ -304,13 +304,30 @@ object PlaybackGeometryQualification {
             val decodedEnd = region.start + region.left.size.toDouble() / sampleRate
             return if (abs(eof - decodedEnd) <= .0005) minOf(end, decodedEnd) else minOf(end, eof)
         }
-        val outEnd = if (plan.outLoops || plan.vc108Timing?.outgoingLoopSource != null) bounds.outTo
-            else eofBound(bounds.outTo, outAnalysis, out)
+        // A loop/echo tail that runs into the real end of the source is silence, not
+        // missing PCM: the decode layer pads that tail (TrackAnalyzer). Loop plans used
+        // to demand container-duration samples for it, so a loop roll placed on the last
+        // phrase of a streamed song could never satisfy coverage and died after retries.
+        fun eofTailClamped(end: Double, analysis: TrackAnalysis?, region: LoopRegion): Double {
+            val decodedEnd = region.start + region.left.size.toDouble() / sampleRate
+            if (end <= decodedEnd) return end
+            val container = analysis?.duration?.takeIf { it.isFinite() && it > region.start } ?: return end
+            val reachedEof = container - decodedEnd in 0.0..EOF_TAIL_TOLERANCE_SEC
+            return if (reachedEof && end >= container - EOF_TAIL_TOLERANCE_SEC) decodedEnd else end
+        }
+        val outEnd = if (plan.outLoops || plan.vc108Timing?.outgoingLoopSource != null)
+            eofTailClamped(bounds.outTo, outAnalysis, out)
+        else eofBound(bounds.outTo, outAnalysis, out)
         if (!coversPhysical(out, sampleRate, bounds.outFrom, outEnd) ||
             !coversOutgoingStartAndLoop(out, sampleRate, plan)) return "prepared_out_pcm_incomplete"
         val inEnd = if (plan.inLoops || plan.vc108Timing?.incomingLoopSource != null ||
-            inAnalysis?.duration?.let { bounds.inTo > it } == true) bounds.inTo else eofBound(bounds.inTo, inAnalysis, inn)
+            inAnalysis?.duration?.let { bounds.inTo > it } == true)
+            eofTailClamped(bounds.inTo, inAnalysis, inn)
+        else eofBound(bounds.inTo, inAnalysis, inn)
         if (!coversPhysical(inn, sampleRate, bounds.inFrom, inEnd)) return "prepared_in_pcm_incomplete"
         return null
     }
+
+    /** A tail within this of the source end is the file ending, not a truncated decode. */
+    const val EOF_TAIL_TOLERANCE_SEC: Double = 2.0
 }

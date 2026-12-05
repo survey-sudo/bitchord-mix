@@ -71,6 +71,11 @@ internal interface StemWindowHost {
         inAnalysis: TrackAnalysis,
     ): Map<String, Double> = emptyMap()
     fun selectPlan(input: PlanInput): SelectedPlan?
+    /**
+     * Drops the cached analysis for [track] so the next preparation re-earns it.
+     * Returns false when it cannot re-analyse, or the track was already refreshed.
+     */
+    fun forceReanalysis(track: PrepTrack): Boolean = false
     fun resolveTransitionPlanV1(
         selected: SelectedPlan,
         request: PrepRequest,
@@ -210,6 +215,11 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
 
         if (selected == null || (selected.plan == null && selected.exitWindowSec == null)) {
             val reason = selected?.fallbackReason?.ifBlank { "no-v2-plan" } ?: "no-v2-plan"
+            // A stored analysis that yields no placement must not condemn the pair for the
+            // whole song: discard it once and let the retried preparation re-earn it.
+            val outRefreshed = host.forceReanalysis(request.outTrack)
+            val inRefreshed = host.forceReanalysis(request.inTrack)
+            val detail = if (outRefreshed || inRefreshed) "$reason|reanalysis_queued" else reason
             host.publishIfCurrent(gen) { cur ->
                 cur.copy(
                     state = PrepState.IDLE,
@@ -225,7 +235,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                         analysisMs = analysisMs,
                         planMs = planMs,
                         path = selected?.pathHint.orEmpty(),
-                        fallbackReason = reason,
+                        fallbackReason = detail,
                     ),
                 )
             }
@@ -236,7 +246,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                 MixEvent.PrepAbandoned(
                     generation = gen,
                     reason = selected?.refusalReason ?: RefusalReason.CHOREOGRAPHY_UNAVAILABLE,
-                    detail = reason,
+                    detail = detail,
                 ),
             )
             return
@@ -388,11 +398,18 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                 )
             }
             // Decoded PCM cannot cover the frozen geometry: terminal for this generation.
+            // The toast/inspector and telemetry must carry the actual spans, otherwise
+            // "coverage incomplete" is indistinguishable from a missing stream or a bad window.
+            val coverageDetail = coverageReason +
+                " outDecoded=${decodedSpan(outRegion, request.sampleRate)}" +
+                " outRequested=[${outBounds.first}..${outBounds.second}]" +
+                " inDecoded=${decodedSpan(inRegion, request.sampleRate)}" +
+                " inRequested=[${inBounds.first}..${inBounds.second}]"
             host.mixExecutor()?.dispatch(
                 MixEvent.PrepAbandoned(
                     generation = gen,
                     reason = RefusalReason.PCM_COVERAGE_INCOMPLETE,
-                    detail = coverageReason,
+                    detail = coverageDetail,
                     kind = com.music.bitchord.djmix.core.contracts.FailureKind.DECODE_ERROR,
                 ),
             )
@@ -742,6 +759,13 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             }
         }
         return false
+    }
+
+    private fun decodedSpan(region: LoopRegion?, sampleRate: Int): String {
+        if (region == null) return "null"
+        val rate = sampleRate.coerceAtLeast(1)
+        val end = region.start + region.left.size.toDouble() / rate
+        return "[${region.start}..$end]"
     }
 
     private fun admitDecode(gen: Long, request: PrepRequest): Boolean {

@@ -17,7 +17,9 @@ this document is the human reference. Engine version policy is at the bottom (Pa
 - **patch**: tuning and fixes.
 
 The engine version is shown in Settings → About and stamped into every telemetry record and diagnostics
-bundle. djmix builds increment independently (`1.10-djmix53` / versionCode 95; ADR 0004).
+bundle. Release builds increment independently of the engine version: the current tree is
+`1.10.1-mix+17` / versionCode 112 (`build.gradle.kts`) and follows the `mix+N` scheme; the older
+`1.10-djmix53` / versionCode 95 references in ADR 0004 and RELEASE.md are historical.
 
 Within a major.minor, contracts may **add** optional fields; they must never remove or rename a field, or
 re-order an enum in a way that changes serialized values. Every schema class validates its `schema` int in
@@ -114,7 +116,7 @@ Envelope kinds (excerpt): `GAIN(0)`, `LOW_DB(1)`, `HIGH_PASS_HZ(2, exponential)`
 ## 4. `RecipeV2` — `schema = 2`
 
 File: `contracts/RecipeV2.kt`; documents live in
-`djmix-core/src/commonMain/resources/recipes/*.json` (26 files, `S1..S6`, `C1..C9`, `F1..F11` — see
+`djmix-core/src/commonMain/resources/recipes/*.json` (28 files, `S1..S6`, `C1..C9`, `F1..F12`, `F_LOOP_CARRY` — see
 [RECIPES.md](RECIPES.md)). Fields: `id`, `name`, `description`, `level` (`DjLevel: SUBTLE | CLUB | FESTIVAL`
 with per-level `fxDepth`, `maxFx`, `maxEntrySkipSec`, `showBias`, `maxStretch`),
 `family` (`BLEND | SWAP | CUT | FX | DROP`), `abruptness` (`SMOOTH | PUNCHY | ABRUPT`),
@@ -135,17 +137,18 @@ See [RECIPES.md](RECIPES.md) for the full JSON example and authoring rules.
 ## 5. `MixEvent` / `MixState` / `MixEffect` (machine contract, not JSON on the wire)
 
 File: `machine/MixContract.kt` (discriminators `MixStateKind` over **11 states**, `MixEventKind` over
-**20 events**). `MixMachine.reduce(state, event): Pair<MixState, List<MixEffect>>` is pure — time arrives as
+**24 events**). `MixMachine.reduce(state, event): Pair<MixState, List<MixEffect>>` is pure — time arrives as
 events (see [MIXMACHINE.md](MIXMACHINE.md)).
 
 `MixEvent` (kotlinx-serialization wire names via `@SerialName`): `next_known`, `queue_edited`,
-`analysis_ready`, `plan_frozen`, `regions_ready`, `stems_ready`, `renderer_prepared`, `tick`, `user_seek`,
-`user_skip`, `user_pause`, `user_resume`, `audio_focus_lost`, `route_changed`, `backgrounded`,
-`thermal_changed`, `renderer_error`, `handover_complete`, `level_changed`, `remix_requested`.
+`analysis_ready`, `plan_frozen`, `plan_upgrade_ready`, `regions_ready`, `stems_ready`, `renderer_prepared`,
+`tick`, `user_seek`, `user_skip`, `user_pause`, `user_resume`, `audio_focus_lost`, `route_changed`,
+`backgrounded`, `thermal_changed`, `renderer_error`, `handover_complete`, `level_changed`, `remix_requested`,
+`prep_abandoned`, `renderer_build_started`, `renderer_build_refused`.
 
-`MixEffect`: `StartPrepare(pair, generation)`, `CancelPrepare(generation)`, `PrepareRenderer(planId)`,
-`Arm(planId, atMs)`, `Start(planId)`, `PauseSync`, `ResumeSync`, `Retire(deck)`, `Handover(planId)`,
-`ShowUi(MixUiState)`, `Emit(telemetry)`.
+`MixEffect`: `StartPrepare(pair, generation)`, `CancelPrepare(generation)`, `CancelStemCompute(generation)`,
+`PrepareRenderer(planId)`, `Arm(planId, atMs)`, `Disarm(planId)`, `Start(planId)`, `PauseSync`, `ResumeSync`,
+`Retire(deck)`, `Handover(planId)`, `ShowUi(MixUiState)`, `Emit(telemetry)`.
 
 `MixOutcome<T>` (`contracts/MixOutcome.kt`): `Ok(value) | Refused(reason: RefusalReason, detail) |
 Failed(kind: FailureKind, message, recoverable)`. `RefusalReason` is the closed vocabulary used by the

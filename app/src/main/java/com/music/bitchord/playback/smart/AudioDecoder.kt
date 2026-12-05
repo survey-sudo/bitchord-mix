@@ -154,7 +154,37 @@ object AudioDecoder {
                 startOut -= pad / decoded.first
             }
         }
+        // Some Opus/WebM streams report a negative first PTS: encoder pre-roll that
+        // sits before timeline zero. A region cannot start before 0 (AudioRegionRef
+        // rejects it and the renderer build used to throw), so drop that lead here.
+        if (startOut < 0.0) {
+            val dropped = dropNegativeLead(stereoLeft, stereoRight, startOut, decoded.first)
+                ?: return null
+            return StereoPcm(dropped.first, dropped.second, decoded.first) to dropped.third
+        }
         return StereoPcm(stereoLeft, stereoRight, decoded.first) to startOut
+    }
+
+    /**
+     * Drops audio decoded before timeline zero and re-anchors the region at 0.
+     * Returns null when the whole region is pre-roll (nothing real to play).
+     */
+    internal fun dropNegativeLead(
+        left: FloatArray,
+        right: FloatArray,
+        startSec: Double,
+        sampleRate: Double,
+    ): Triple<FloatArray, FloatArray, Double>? {
+        if (startSec >= 0.0) return Triple(left, right, startSec)
+        if (sampleRate <= 0.0) return null
+        val drop = kotlin.math.ceil(-startSec * sampleRate).toInt().coerceAtLeast(0)
+        val frames = minOf(left.size, right.size)
+        if (drop >= frames) return null
+        return Triple(
+            left.copyOfRange(drop, left.size),
+            right.copyOfRange(drop, right.size),
+            0.0,
+        )
     }
 
     /**

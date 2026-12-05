@@ -122,8 +122,22 @@ internal fun TransitionPlanV1.outgoingAt(ms: Double): Long {
 }
 
 internal fun TransitionPlanV1.incomingAt(ms: Double): Long {
-    val hold = (choreography?.incomingLoopReleaseMixSec ?: recipeParams["incomingHoldSec"])?.times(1000) ?: approachMs
-    return frozenEntryMs + ((ms - hold).coerceAtLeast(0.0) * (choreography?.incomingRate ?: 1.0)).roundToLong()
+    val move = choreography
+    val hold = (move?.incomingLoopReleaseMixSec ?: recipeParams["incomingHoldSec"])?.times(1000) ?: approachMs
+    val rate = move?.incomingRate ?: 1.0
+    val start = move?.incomingLoopStartSec?.times(1000)
+    val end = move?.incomingLoopEndSec?.times(1000)
+    val from = move?.incomingLoopStartMixSec?.times(1000)
+    if (start != null && end != null && from != null && end > start && hold > from) {
+        if (ms >= hold) return (end + (ms - hold) * rate).roundToLong()
+        // Match freezeVc108DeckRates: the teaser consumes whole source loops,
+        // then native resumes from their END. The frozen cue is not replayed.
+        val length = end - start
+        val loops = ((hold - from) * rate / length).roundToLong().coerceAtLeast(1)
+        val advance = loops * length * ((ms - from) / (hold - from)).coerceIn(0.0, 1.0)
+        return (start + advance % length).roundToLong()
+    }
+    return frozenEntryMs + ((ms - hold).coerceAtLeast(0.0) * rate).roundToLong()
 }
 
 internal fun TransitionPlanV1.outgoingRhythmAt(ms: Double): Long {

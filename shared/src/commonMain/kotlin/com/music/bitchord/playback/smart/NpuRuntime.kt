@@ -33,7 +33,7 @@ fun NpuSupport.runtimeEnabled(): Boolean = NpuRuntime.runtimeEnabled()
 
 object NpuRuntime {
 
-    /** Release gate: no addon/runtime/model ships or is offered in djmix52. Not a user toggle. */
+    /** Release gate: no addon/runtime/model ships or is offered in this release. Not a user toggle. */
     const val RUNTIME_AVAILABLE = false
 
     // ---- runtime switch -------------------------------------------------------------

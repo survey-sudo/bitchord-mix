@@ -68,10 +68,15 @@ the owner's latest request decide what is actually built.
   fetch/push remote is `origin`; default development branch is `ae3`.
   `bitchord-unified` is a former name; do not recreate it or push to the archived
   `bitchord-mix-legacy`.
-- All Android source edits, dependency installation, builds, tests and signing
-  happen on this devbox: project/target `bitchord-mix`, checkout
-  `/home/boxes/bitchord-mix`. The PC checkout is a reference/sync mirror only; do
-  not create Android build outputs or development worktrees elsewhere. Repository
+- Heavy Android work — release builds, full test suites, native/CMake builds and
+  signing — runs on the boxes.dev build arena: project `bitchord-mix` (Template
+  box and devboxes, currently 8 vCPU / 16 GB). This machine remains the
+  research/analysis workspace (specs, evidence, Anytype, reviews); run only light
+  Gradle checks here when the arena is unavailable. One branch owner at a time:
+  land work on `origin/ae3` and let the arena fetch it rather than copying build
+  outputs between machines.
+- The PC checkout is a reference/sync mirror only; do not create Android build
+  outputs or development worktrees outside the build arena. Repository
   housekeeping does not authorize a build or installation.
 - Preserve dirty files, worktrees, historical evidence, signing material and device
   data. Never use a forced push, destructive reset, uninstall or data clear during

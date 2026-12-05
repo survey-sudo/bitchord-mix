@@ -24,7 +24,7 @@ hour of agent/porting effort plus the soak test.
    upstream merge — the merge commit keeps the next merge base correct.
 3. **Never force-push `master`.** Sync work runs on `sync/upstream-<tag>` and lands by PR.
 4. **Keep the fork's version numbers, always increasing** — see [RELEASE.md](RELEASE.md)
-   (`bumpDjmix`, ADR 0004).
+   (`bumpMix`; the old `bumpDjmix` name is a deprecated alias, see ADR 0004).
 5. **Phone rules:** install only with `adb install -r`; never uninstall or clear data.
 6. **Keep sync and engine work in separate PRs.** A sync PR contains only the upstream merge, hook
    fixes and port-list work.
@@ -46,9 +46,10 @@ hour of agent/porting effort plus the soak test.
 ## Current state
 
 - Fork lineage: grafted onto upstream `v1.9.1` (`7f45c768…`) by `tools/upstream-sync/graft-once.sh`;
-  `.upstream-base` = `v1.10`.
-- `bitchordUpstreamBase = "1.10"` in `build.gradle.kts` (`extra["bitchordUpstreamBase"]`), maintained by
-  `sync.sh`; release versionName follows **`<upstream>-djmix<N>`** (AE3 target: `1.10-djmix53`).
+  `.upstream-base` = `v1.10.1`.
+- `bitchordUpstreamBase = "v1.10.1"` in `build.gradle.kts` (`extra["bitchordUpstreamBase"]`), maintained by
+  `sync.sh`; release versionName follows the current `mix+N` scheme (for example `1.10.1-mix+17`;
+  `build.gradle.kts` is authoritative). The older `1.10-djmixN` naming is historical.
 - Daily bot: `.github/workflows/upstream-sync.yml`, cron `0 1 * * *` (08:00 WIB daily), needs the
   `SYNC_TOKEN` secret (fine-grained PAT on this repo with Contents / Pull requests / Issues / Workflows
   read-write). It merges the latest upstream release, resolves hook conflicts, pushes a
@@ -74,7 +75,7 @@ bash tools/upstream-sync/sync.sh v1.11
    `--theirs`, re-insert every `FORK-HOOK(id)` at the equivalent place in upstream's new code;
    root `build.gradle.kts`: take upstream then restore the fork's three `extra[...]` version lines;
    `app/build.gradle.kts`: keep only `FORK-HOOK(gradle-djmix)`, fork build config lives in
-   `app/djmix.gradle.kts`; strings: take upstream, fork strings live in `strings_djmix.xml`;
+   `app/build.gradle.kts`; strings: take upstream, fork strings live in `strings_djmix.xml`;
    anything else: take upstream and fix the fork side if it breaks compilation). `hooks-check.sh`
    must pass before the PR;
 6. after merge, sync.sh updates `extra["bitchordUpstreamBase"]` so the version string stays

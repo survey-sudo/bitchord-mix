@@ -83,6 +83,31 @@ void isolator(int rate) {
   }
 }
 
+void isolatorReturnToBypass(int rate) {
+  LR4Isolator iso;
+  iso.prepare(rate, {.6f, 1.f, 1.f, 1.f});
+  float previous = 0, previousInput = 0, largestStep = 0, sourceStep = 0;
+  const int neutralAt = rate / 2;
+  const int rampFrames = rate / 50;
+  for (int frame = 0; frame < neutralAt + rate / 20; ++frame) {
+    const float input = sine(frame, 400, rate, .5f);
+    const float progress = std::clamp(float(frame - (neutralAt - rampFrames)) / rampFrames, 0.f, 1.f);
+    const auto out = iso.process({input, -.7f * input}, {.6f + .4f * progress, 1.f, 1.f, 1.f});
+    assert(std::isfinite(out.left) && std::isfinite(out.right));
+    if (frame >= neutralAt - rampFrames) {
+      largestStep = std::max(largestStep, std::abs(out.left - previous));
+      sourceStep = std::max(sourceStep, std::abs(input - previousInput));
+    }
+    if (frame > neutralAt + rate / 25) {
+      assert(out.left == input && out.right == -.7f * input);
+    }
+    previous = out.left;
+    previousInput = input;
+  }
+  std::printf("LR4 bypass return maximum step %.6f, source %.6f at %d Hz\n", largestStep, sourceStep, rate);
+  assert(largestStep < 3.f * sourceStep);
+}
+
 void filter(int rate) {
   ClubSvfFilter svf;
   const auto gain = [&](FilterMode mode, float freq) {
@@ -172,6 +197,30 @@ void riserImpact(int rate) {
       db(riserPeak), std::sqrt(late / early), db(peak));
 }
 
+
+void riserImpactReferenceGain(int rate) {
+  for (float amount : {0.f, .7f}) {
+    ClubRiserImpactUnit loud, quiet;
+    loud.prepare(rate, 0);
+    quiet.prepare(rate, 0);
+    float maximumError = 0, peak = 0;
+    int flatSamples = 0;
+    for (int frame = 0; frame < rate / 2; ++frame) {
+      const auto a = loud.process(amount, .8f, .5f, frame == 0, 1.f);
+      const auto b = quiet.process(amount, .8f, .5f, frame == 0, .25f);
+      maximumError = std::max(maximumError, (b - a * .25f).peak());
+      peak = std::max(peak, a.peak());
+      if (std::abs(a.left) >= ClubRiserImpactUnit::kCapLinear - 1e-6f) ++flatSamples;
+    }
+    std::printf("riser/impact reference gain residual %.8f, flat samples %d at %d Hz\n",
+        maximumError, flatSamples, rate);
+    // Reference-relative gain must scale the generated waveform, not flatten
+    // progressively more of each cycle as the active deck gets quieter.
+    assert(maximumError < 1e-6f);
+    assert(flatSamples == 0);
+    assert(peak > .05f && peak <= ClubRiserImpactUnit::kCapLinear);
+  }
+}
 
 void echo(int rate) {
   DubEchoUnit dub;
@@ -799,9 +848,11 @@ void benchmark(int rate) {
 int main() {
   for (int rate : {44100, 48000}) {
     isolator(rate);
+    isolatorReturnToBypass(rate);
     filter(rate);
     filter24(rate);
     riserImpact(rate);
+    riserImpactReferenceGain(rate);
     echo(rate);
     hall(rate);
     unmask(rate);

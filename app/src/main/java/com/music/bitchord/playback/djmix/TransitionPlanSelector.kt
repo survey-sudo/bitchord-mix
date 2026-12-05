@@ -1,11 +1,11 @@
 package com.music.bitchord.playback.djmix
 
 import com.music.bitchord.djmix.core.contracts.AcousticHardDefect
-import com.music.bitchord.djmix.core.contracts.AcousticProbeSource
 import com.music.bitchord.djmix.core.contracts.AcousticVerificationReport
 import com.music.bitchord.djmix.core.contracts.AnalysisLevel
 import com.music.bitchord.djmix.core.contracts.DjLevel as CoreDjLevel
 import com.music.bitchord.djmix.core.contracts.MixOutcome
+import com.music.bitchord.djmix.core.contracts.NativeSessionAdmissionDecision
 import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.contracts.TimeRangeMs
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
@@ -253,20 +253,17 @@ class DefaultTransitionPlanSelector(
  * p90 deck auto-trim, gentle `ENERGY_GAIN`, `-1.0 dBTP` rack ceiling.
  */
 internal object NativeSessionAdmission {
-    private val SAFETY_DEFECTS = setOf(AcousticHardDefect.NON_FINITE_PCM, AcousticHardDefect.CLIPPING)
-
     fun safetyDefects(report: AcousticVerificationReport?): Set<AcousticHardDefect> =
-        report?.hardDefects.orEmpty().intersect(SAFETY_DEFECTS)
+        NativeSessionAdmissionDecision.safetyDefects(report)
 
     /** Null when [report] may ship; otherwise the exact refusal reason. */
-    fun refusal(report: AcousticVerificationReport?): String? = when {
-        report == null -> "native_measurement_missing"
-        report.source != AcousticProbeSource.NATIVE_PCM -> "native_measurement_unavailable:${report.source}"
-        AcousticHardDefect.NON_FINITE_PCM in report.hardDefects -> "native_pcm_non_finite"
-        AcousticHardDefect.CLIPPING in report.hardDefects ->
-            "native_peak_clipping:${report.metrics["truePeakDbtp"]?.let { "%.2f".format(java.util.Locale.ROOT, it) }}"
-        else -> null
-    }
+    fun refusal(report: AcousticVerificationReport?): String? =
+        when (val decision = NativeSessionAdmissionDecision.of(report)) {
+            NativeSessionAdmissionDecision.Admitted -> null
+            NativeSessionAdmissionDecision.NonFinitePcm -> "native_pcm_non_finite"
+            is NativeSessionAdmissionDecision.PeakClipping ->
+                "native_peak_clipping:${decision.truePeakDbtp?.let { "%.2f".format(java.util.Locale.ROOT, it) }}"
+        }
 
     fun shipSafe(report: AcousticVerificationReport?): Boolean = refusal(report) == null
 }

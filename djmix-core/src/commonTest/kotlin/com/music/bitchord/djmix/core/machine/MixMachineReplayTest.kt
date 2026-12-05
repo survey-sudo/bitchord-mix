@@ -352,7 +352,7 @@ class MixMachineReplayTest {
     }
 
     @Test
-    fun scenario4NoLaterPhraseFallsBackToLastResortDownbeat() {
+    fun scenario4LastPhraseRequiresFreshGeometryAndPcm() {
         val b = ReplayLogBuilder()
         b.emit(MixEvent.NextKnown(pair = pairA, positionMs = 10_000L, isPlaying = true))
         b.emit(MixEvent.AnalysisReady(trackId = "out-A", level = AnalysisLevel.FULL, generation = b.generation()))
@@ -368,10 +368,21 @@ class MixMachineReplayTest {
         )
         b.emit(MixEvent.PlanFrozen(plan = plan, generation = b.generation()))
         b.emit(MixEvent.Tick(positionMs = 174_000L, isPlaying = true))
-        b.emit(MixEvent.RendererPrepared(planId = plan.planId, generation = b.generation(), usedNoStemVariant = true))
+        val replanned = testPlan(
+            planId = "plan-s4-last-phrase",
+            generation = b.generation(),
+            frozenExitMs = 210_000L,
+            overlapDurationMs = 40_000L,
+            requiredStems = emptySet(),
+            hasNoStemVariant = false,
+        )
+        b.emit(MixEvent.PlanFrozen(replanned, b.generation()))
+        b.emit(MixEvent.RegionsReady(replanned.planId, b.generation()))
+        b.emit(MixEvent.RendererPrepared(replanned.planId, b.generation()))
+        b.emit(MixEvent.Tick(positionMs = 204_000L, isPlaying = true))
         b.emit(MixEvent.Tick(positionMs = 210_000L, isPlaying = true))
-        b.emit(MixEvent.Tick(positionMs = 215_000L, isPlaying = true))
         b.emit(MixEvent.Tick(positionMs = 220_000L, isPlaying = true))
+        b.emit(MixEvent.Tick(positionMs = 250_000L, isPlaying = true))
         b.emit(MixEvent.HandoverComplete)
 
         val steps = MixMachine.replay(MixState.Idle(generation = 0L, djLevel = DjLevel.SUBTLE), b.events)
@@ -381,8 +392,11 @@ class MixMachineReplayTest {
                 MixStateKind.PREPARING,
                 MixStateKind.PREPARING,
                 MixStateKind.PREPARING,
-                MixStateKind.LAST_RESORT,
-                MixStateKind.LAST_RESORT,
+                MixStateKind.MOVED,
+                MixStateKind.MOVED,
+                MixStateKind.MOVED,
+                MixStateKind.READY,
+                MixStateKind.ARMED,
                 MixStateKind.RUNNING,
                 MixStateKind.RUNNING,
                 MixStateKind.HANDING_OVER,
@@ -390,20 +404,19 @@ class MixMachineReplayTest {
             ),
             kinds(steps),
         )
-        assertTrue(hasEmit(steps[4], TelemetryEventType.MIX_LAST_RESORT), "dead end must emit MIX_LAST_RESORT")
-        assertTrue(hasPrepareRenderer(steps[4], useNoStem = true), "last resort must emit PrepareRenderer with no-stem variant")
-        val lastResort = steps[4].nextState as MixState.LastResort
-        assertEquals(210_000L, lastResort.targetDownbeatMs)
-        assertEquals(210_000L, lastResort.plan.lastPhraseDownbeatMs)
-        assertTrue(lastResort.plan.isLastResort, "last resort plan must be flagged")
-        assertTrue(steps[5].nextState is MixState.LastResort, "prepared last resort must wait for the downbeat")
-        val prepared = steps[5].nextState as MixState.LastResort
-        assertTrue(prepared.rendererPrepared, "last resort must be prepared before firing")
-        assertTrue(hasStart(steps[6]), "downbeat tick must emit Start")
-        val running = steps[6].nextState as MixState.Running
+        val moved = assertIs<MixState.Moved>(steps[4].nextState)
+        assertEquals(2L, moved.generation)
+        assertEquals(210_000L, moved.newExitMs)
+        assertEquals(210_000L, steps[4].effects.filterIsInstance<MixEffect.StartPrepare>().single().minExitMs)
+        assertFalse(steps[4].effects.any { it is MixEffect.PrepareRenderer }, "old PCM/geometry must not be rendered at a new anchor")
+        assertTrue(hasPrepareRenderer(steps[6], useNoStem = false))
+        assertTrue(hasStart(steps[9]), "the newly prepared downbeat must start exactly once")
+        val running = assertIs<MixState.Running>(steps[9].nextState)
         assertEquals(210_000L, running.startedAtMs)
-        assertTrue(running.plan.isLastResort, "last resort running must keep the flag")
-        assertFalse(steps.any { it.nextState is MixState.Moved || it.nextState is MixState.Failed })
+        assertEquals(210_000L, running.plan.frozenExitMs)
+        assertIs<MixState.Running>(steps[10].nextState, "handover must not use the old 180 s anchor")
+        assertEquals(1, steps.sumOf { step -> step.effects.count { it is MixEffect.Start } })
+        assertFalse(steps.any { it.nextState is MixState.LastResort || it.nextState is MixState.Failed })
     }
 
     @Test

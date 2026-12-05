@@ -168,3 +168,21 @@ internal object CoordinatorDecisions {
         nextAnalysis: TrackAnalysis,
     ): Boolean = !shouldDeclineToMix(currentAnalysis, nextAnalysis)
 }
+
+/**
+ * A terminal mix failure is recoverable: retry the same pair while its track is still
+ * current, bounded, with a cooldown so a genuinely impossible pair cannot spin.
+ * Without this, one refusal (an analysis still landing, a transient decode/probe
+ * failure, a stale placement) left that pair without any mix for the whole song.
+ */
+internal fun shouldRetryFailedPair(
+    samePair: Boolean,
+    failed: Boolean,
+    nativeRendererAvailable: Boolean,
+    attempts: Int,
+    sinceFailureMs: Long,
+): Boolean = samePair && failed && nativeRendererAvailable &&
+    attempts < FAILED_PAIR_MAX_ATTEMPTS && sinceFailureMs >= FAILED_PAIR_RETRY_COOLDOWN_MS
+
+private const val FAILED_PAIR_RETRY_COOLDOWN_MS = 8_000L
+private const val FAILED_PAIR_MAX_ATTEMPTS = 6

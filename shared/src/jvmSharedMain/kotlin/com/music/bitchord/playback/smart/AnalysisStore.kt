@@ -110,6 +110,16 @@ class AnalysisStore(
     }
 
     /**
+     * Drops [trackId]'s stored analysis. Used when a plan cannot be placed from it:
+     * a cached result must never condemn a track to "no mix" for the whole song.
+     */
+    fun invalidate(trackId: String) {
+        if (trackId.isBlank()) return
+        runCatching { File(directory, fileNameFor(trackId)).delete() }
+        known.remove(trackId)
+    }
+
+    /**
      * Stores [analysis]. Silently does nothing for a result with no usable
      * tempo: a failure is cheap to rediscover and worth rediscovering, since
      * the reason for it is usually missing bytes rather than the track itself.

@@ -58,9 +58,17 @@ class NativeSessionAdmissionTest {
     }
 
     @Test
-    fun aMissingProbeIsNeverAdmitted() {
-        assertEquals("native_measurement_missing", NativeSessionAdmission.refusal(null))
+    fun anAbsentOrSimulatedProbeIsNotASafetyVeto() {
+        assertEquals(null, NativeSessionAdmission.refusal(null))
         val simulated = report(source = AcousticProbeSource.ENVELOPE_SIMULATION)
-        assertTrue(NativeSessionAdmission.refusal(simulated)!!.startsWith("native_measurement_unavailable:"))
+        assertEquals(null, NativeSessionAdmission.refusal(simulated))
+        assertTrue(NativeSessionAdmission.shipSafe(simulated))
+    }
+
+    @Test
+    fun aNativeProbeWithNoMeasuredWindowsIsAdvisoryNotAVeto() {
+        val emptyNativeProbe = report(verdict = AcousticVerdict.NO_PROBE)
+        assertEquals(null, NativeSessionAdmission.refusal(emptyNativeProbe))
+        assertTrue(NativeSessionAdmission.shipSafe(emptyNativeProbe))
     }
 }

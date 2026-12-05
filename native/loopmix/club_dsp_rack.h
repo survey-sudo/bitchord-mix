@@ -96,8 +96,7 @@ class LR4Isolator {
 
   Stereo process(Stereo input, const std::array<float, 4>& target = {1, 1, 1, 1}) {
     const bool neutral = unity(target);
-    if (neutral && unity(gain_)) {
-      wet_ = 0.f;
+    if (neutral && unity(gain_) && wet_ <= 0.f) {
       return input;
     }
     const auto dry = input;
@@ -114,7 +113,9 @@ class LR4Isolator {
       output = output + band[lane] * gain_[lane];
     }
     const auto mixed = dry + (output - dry) * wet_;
-    wet_ = std::min(1.f, wet_ + edgeStep_);
+    // The reconstructed bands carry crossover phase even at unity gain.
+    // Fade that path back to dry instead of switching phase in one sample.
+    wet_ = std::clamp(wet_ + (neutral ? -edgeStep_ : edgeStep_), 0.f, 1.f);
     gain_ = target;
     return mixed;
   }
@@ -517,6 +518,7 @@ class ClubRiserImpactUnit {
   Stereo process(float amount, float progress, float beatPhase, bool impactTrigger,
                  float referenceLevel) {
     if (amount <= 0.f && !impactActive_ && !impactTrigger) return {};
+    amount = std::clamp(amount, 0.f, 1.f);
     progress = std::clamp(progress, 0.f, 1.f);
     beatPhase = beatPhase - std::floor(beatPhase);
     const float targetLevel = std::clamp(referenceLevel, 0.f, 1.f);
@@ -589,11 +591,14 @@ class ClubRiserImpactUnit {
       }
     }
 
-    const float cap = kCapLinear * level_;
+    // Reserve headroom for the bounded noise, both tones and sub-impact before
+    // synthesis. Per-sample peak normalization flattened the impact's sine and
+    // made quiet deck references produce more distortion, not quieter FX.
+    constexpr float maximumLayers = .36f + 1.42f * .12f + .85f;
+    const float gain = kCapLinear * level_ / maximumLayers;
     Stereo output{bandL * noiseGain + toneL + impact,
                   bandR * noiseGain + toneL + impact};
-    const float peak = output.peak();
-    if (peak > cap) output = output * (cap / peak);
+    output = output * gain;
     if (!std::isfinite(output.left) || !std::isfinite(output.right)) output = {};
     ++sample_;
     return output;

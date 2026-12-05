@@ -7,10 +7,11 @@ Additional BitChord project and development information will be maintained here.
 - [Lyrics Translation](docs/reference/LYRICS_TRANSLATION.md): Pipeline documentation for on-demand lyrics translation, timing projection, and UI transitions.
 
 ## Development
-Placeholder for project development notes and environment guides.
+
+Development notes and environment guidance live in the repository instructions
+(`AGENTS.md`) and the reference set under `docs/reference/`.
 
 ## Technical Notes
-Placeholder for component-specific technical documentation and implementation notes.
 
-## Future Documentation
-Placeholder for future project and technical documentation.
+Component-specific documentation lives under `docs/reference/` (including the
+engine ADRs) and the current app specification `docs/reference/VC112_APP_SPEC.md`.

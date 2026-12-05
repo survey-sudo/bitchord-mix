@@ -46,7 +46,7 @@ def make_zip(path: Path, payload: bytes) -> None:
         archive.writestr("assets/nirovi_int8.ort", b"n" * 7948784, compress_type=zipfile.ZIP_DEFLATED)
         archive.writestr("assets/syvenu.ort", b"s" * 2349304, compress_type=zipfile.ZIP_DEFLATED)
         archive.writestr("assets/models.json", b"{}")
-        for index in range(26):
+        for index in range(28):
             archive.writestr(f"assets/recipes/r{index:02d}.json", b"{}")
 
 

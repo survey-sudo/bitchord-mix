@@ -60,6 +60,9 @@ internal interface VisualFeedPublisherHost : CoordinatorCallbacks {
 @MainThread
 @OptIn(UnstableApi::class)
 internal class VisualFeedPublisher(private val host: VisualFeedPublisherHost) {
+    /** Deduplicates the one-shot failure notice per (pair, reason). */
+    private var lastFailureNoticeKey: String? = null
+
     val visualDeckErrors: Player.Listener = with(host) { object : Player.Listener {
         override fun onPlayerError(error: PlaybackException) = this@VisualFeedPublisher.cancelAutoMixVisual()
     }
@@ -138,6 +141,18 @@ internal class VisualFeedPublisher(private val host: VisualFeedPublisherHost) {
 
     fun syncInspectorWithUiState(ui: MixUiState) {
         with(host) {
+            // A terminal refusal must not look like "no mix was planned". Say why once, on
+            // the player, so the exact decode/geometry reason is visible without logcat.
+            if (ui.phase == MixUiPhase.FAILED) {
+                val key = "${ui.recipeName}|${ui.inspectorReason}"
+                if (key != lastFailureNoticeKey) {
+                    lastFailureNoticeKey = key
+                    val reason = ui.inspectorReason.trim().ifBlank { "unknown" }
+                    runCatching {
+                        com.music.bitchord.ui.player.PlayerPlatform.host.showMessage("Mix unavailable: $reason")
+                    }
+                }
+            }
             val mState = mixExecutor.currentState()
             val liveSession = loopSession?.takeIf { it.outPort?.tookOver == true }
             val pair = liveSession?.let { PairKey(it.outId, it.inId) } ?: mState.pair
