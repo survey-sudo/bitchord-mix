@@ -2,7 +2,7 @@
 # Merge an upstream BitChord release into the fork.
 #   bash tools/upstream-sync/sync.sh <upstream-tag e.g. v1.11> [main-branch]
 # Exit 0 = merged and committed on branch sync/upstream-<tag> (no conflicts left)
-# Exit 2 = conflicts left in the working tree; list in CONFLICTS.txt; resolve per docs/SYNC.md
+# Exit 2 = conflicts left in the working tree; list in CONFLICTS.txt; resolve per docs/reference/SYNC.md
 # Always writes PORT_LIST.md: upstream commits inside fork-owned paths that must be PORTED by hand.
 set -euo pipefail
 TAG="${1:?upstream tag, e.g. v1.11}"
@@ -95,7 +95,7 @@ NEWFILES=$(git diff --cached --name-only --diff-filter=A "$MAIN" -- "${OWNED[@]}
 if [ -n "$NEWFILES" ]; then { echo; echo "## Upstream ADDED files inside fork-owned paths (kept; review)"; echo "$NEWFILES" | sed 's/^/- /'; } >> PORT_LIST.md; fi
 
 if [ -n "$UNMERGED" ]; then
-  { echo "Upstream $TAG merge: conflicts to resolve (see docs/SYNC.md):"; echo "$UNMERGED" | sed 's/^/- /'; } > CONFLICTS.txt
+  { echo "Upstream $TAG merge: conflicts to resolve (see docs/reference/SYNC.md):"; echo "$UNMERGED" | sed 's/^/- /'; } > CONFLICTS.txt
   cat CONFLICTS.txt
   echo "After resolving: git add -A && git commit -m \"Merge upstream BitChord $TAG\" && bash $KIT/hooks-check.sh"
   exit 2

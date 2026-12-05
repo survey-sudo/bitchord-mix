@@ -20,7 +20,7 @@ name: Release
 # legacy `djmixNN`) must exist and be non-empty before upload.
 #
 # The quality report is transported, not re-judged: mixq/audition/perf/soak
-# gates stay on the devbox (docs/QUALITY.md), and a missing report blocks the
+# gates stay on the devbox (docs/reference/QUALITY.md), and a missing report blocks the
 # release instead of being skipped or synthesized.
 #
 # Heavy work (soak, real-corpus mixq, audition) stays on the devbox; its
@@ -109,7 +109,7 @@ jobs:
       # The quality report for this exact build must already be in the tree.
       # Checking it now fails fast; the publish step re-checks and uploads the
       # very file selected here. Presence is not a metrics verdict — the mixq /
-      # audition gates that produced the report ran upstream (docs/QUALITY.md).
+      # audition gates that produced the report ran upstream (docs/reference/QUALITY.md).
       - name: Require release quality report
         id: quality
         run: bash tools/release/release-gates.sh require-quality

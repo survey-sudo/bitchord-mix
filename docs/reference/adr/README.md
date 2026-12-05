@@ -2,8 +2,8 @@
 
 These records preserve architectural rationale. Their original decisions and
 historical implementation claims remain readable; current source and owner
-decisions determine present behaviour. Start with
-[the knowledge entrypoint](../knowledge/START_HERE.md).
+decisions determine present behaviour. Start with the
+[project instructions](../../../AGENTS.md).
 
 Known qualifications:
 

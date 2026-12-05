@@ -1,7 +1,7 @@
 # ADR 0004: Version scheme — upstream base + djmix + engine
 
 > Historical version decision: the observed checkout uses the later mix+N scheme.
-> Consult [ADR scope](README.md) and [current state](../knowledge/CURRENT_STATE.md).
+> Consult [ADR scope](README.md) and [project instructions](../../../AGENTS.md).
 
 ## Context
 The fork tracks upstream BitChord 1.10 while automix iterates faster than

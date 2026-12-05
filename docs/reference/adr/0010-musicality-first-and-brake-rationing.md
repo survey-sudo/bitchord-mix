@@ -2,7 +2,7 @@
 
 > Superseded policy: current ForbiddenFxGuard bans the brake/spinback families;
 > this older rationing/Tunnel policy is not an instruction to restore them.
-> See [ADR scope](README.md) and [current state](../knowledge/CURRENT_STATE.md).
+> See [ADR scope](README.md) and [project instructions](../../../AGENTS.md).
 
 ## Context
 Owner feedback: brake/vinyl disc effects fire sloppily and too often on

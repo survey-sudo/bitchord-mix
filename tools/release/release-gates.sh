@@ -28,7 +28,7 @@
 # step; human-facing notes go to stderr. Nothing else goes to stdout.
 #
 # This script is not the quality gate itself: a present report is transported,
-# not re-judged. mixq/audition/perf/soak gates stay on the devbox (docs/QUALITY.md).
+# not re-judged. mixq/audition/perf/soak gates stay on the devbox (docs/reference/QUALITY.md).
 set -euo pipefail
 
 REPO_ROOT="${REPO_ROOT:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
@@ -130,7 +130,7 @@ cmd_require_signing() {
 
 # Sets VERSION_NAME, VERSION_CODE, BUILD_ID, QUALITY_HTML, QUALITY_BYTES,
 # QUALITY_SHA256.
-# Deterministic convention from docs/QUALITY.md: docs/quality/AE3-<build>.html,
+# Deterministic convention from docs/reference/QUALITY.md: docs/quality/AE3-<build>.html,
 # where <build> is the release label of bitchordVersionName — the `mix+N`
 # iteration of the current series (`mix+1`, `mix+2`, ...) or, for an older base,
 # the legacy `djmixNN` suffix (`djmix53`). The full versionName is accepted as

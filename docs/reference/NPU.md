@@ -1,8 +1,8 @@
 # AE3 NPU
 
 > Documentation status: historical withdrawal record plus future add-on design.
-> See [current scoped evidence](knowledge/CURRENT_STATE.md). A design, provider
-> label, or pending benchmark is not proof of hardware execution or speedup.
+> See ../../AGENTS.md. A design, provider label, or pending benchmark is not proof
+> of hardware execution or speedup.
 
 > **STATUS — WITHDRAWN FROM `1.10-mix+2` (read before anything below):**
 > QNN/NPU acceleration is **not** in this build. The app is **CPU-only**:

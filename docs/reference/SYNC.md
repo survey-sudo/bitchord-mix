@@ -2,7 +2,7 @@
 
 This is the AE3 (Part B10) upstream-sync playbook. The historical bootstrap
 playbook is archived at
-[archive/docs/UPSTREAM_SYNC_PLAYBOOK.md](../archive/docs/UPSTREAM_SYNC_PLAYBOOK.md);
+[archive/docs/UPSTREAM_SYNC_PLAYBOOK.md](../../archive/docs/UPSTREAM_SYNC_PLAYBOOK.md);
 do not rerun its first-sync sections. Goal: keeping the fork current with upstream
 `kushagrasinghx/BitChord` releases must stay cheap — a sync is minutes of machine time plus at most an
 hour of agent/porting effort plus the soak test.

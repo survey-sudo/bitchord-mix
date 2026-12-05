@@ -3,7 +3,7 @@
 
 Runs the real production Kotlin planner/concretizer (`AuditionPlanDriver`) and
 native C++ `loop_mix_renderer_ab_main` across 10 real-audio pairs covering all
-10 buckets in `vc102-spec/03_VC102_ACCEPTANCE_HARNESS.md`, assembles the
+10 buckets in `archive/specs/vc102-spec/03_VC102_ACCEPTANCE_HARNESS.md`, assembles the
 continuous `[start - 5s, end + 5s]` playback context matching device capture,
 and evaluates all 6 numeric gates via `tools/automix_scorecard.py`.
 """

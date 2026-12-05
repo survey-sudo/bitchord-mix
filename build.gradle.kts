@@ -176,7 +176,7 @@ tasks.register("bumpMix") {
     }
 }
 
-// Historical task name kept working: docs/RELEASE.md and ADR 0004 still call
+// Historical task name kept working: docs/reference/RELEASE.md and ADR 0004 still call
 // `./gradlew bumpDjmix`. It is now an alias, not a second implementation.
 tasks.register("bumpDjmix") {
     group = "bitchord"

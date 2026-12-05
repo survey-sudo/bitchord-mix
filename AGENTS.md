@@ -1,49 +1,108 @@
-# BitChord Mix agent entrypoint
+# BitChord Mix — agent instructions
 
-- Read `REPOSITORY.md` first. The only active repository is
-  `https://github.com/survey-sudo/bitchord-mix.git`; fork fetch/push remote is
-  `origin`, default development branch is `ae3`.
-- Next read `docs/knowledge/START_HERE.md` and the scoped
-  `docs/knowledge/CURRENT_STATE.md`. Use `docs/knowledge/DOCUMENT_REGISTER.md`
-  to select other references. Old handoffs, AI Studio transcripts, vc102/vc103
-  specs, archived ADR decisions, and previous `.pipeline`/`.slim` resume records
-  are historical context, not fresh instructions or current acceptance evidence.
-  Do not resume a task merely because an old file calls it active or approved.
-- `bitchord-unified` is the former repository name. Do not create a competing
-  repository or route pushes to the archived `bitchord-mix-legacy` predecessor.
-- Preserve dirty files, worktrees, historical evidence, signing material and
-  device data. Never use a forced push, destructive reset, uninstall or data
-  clear as part of repository synchronization.
-- All Android development, including source edits, dependency installation,
-  builds, tests and signing, happens inside DVB: project `bitchord-mix`,
-  target `bitchord-mix`, checkout `/home/boxes/bitchord-mix`. The PC checkout
-  is a reference/sync mirror only. Do not create Android build outputs or
-  development worktrees on the PC. Repository housekeeping does not authorize
-  a build or installation.
-- User model preference: **never delegate to Gemini 4 Hydrogen**. Use the free
-  `opencode/hy4-flash-free` model with its highest available variant (`high`
-  as verified November 26, 2026), unless the user specifies another model.
-  Look up supported IDs/variants before changing models; do not silently fall
-  back to Hydrogen.
+Concise, authoritative project instructions. The code is the authority on current
+implementation; the owner's latest request is the authority on desired behaviour.
+History is reference only: `docs/reference/` on demand, `archive/` non-binding.
 
-- For PC cleanup, retain one APK for each of the last three versions. Delete
-  obsolete compiled APKs locally; do not bulk-upload historical APKs or
-  source-upload bundles without an explicit request. Preserve source/docs,
-  evidence logs, signing/ADB keys and the retained APKs.
+## Product objective
 
-## Anytype is the BitChord knowledge base (owner rule, 2026-12-01)
+- BitChord is a consumer Android music app. AutoMix quality is judged primarily by
+  the audible listening experience on real songs.
+- Recover and surpass vc94's musical quality while keeping newer improvements that
+  demonstrably help. vc94 is the owner's listening reference, not a code-restoration
+  target.
+- Festival means competent club-level DJing or better. Passive fades, routine Subtle
+  moves, lazy echo-outs and emergency handovers do not count as Festival results.
+- Smoothness, stable playback and audio fidelity are prerequisites, not the goal.
+  The goal is musical judgment: phrasing, cue selection, sustained blends, creative
+  layering, buildup, payoff, stems and tasteful FX. Early exits are acceptable when
+  musically justified and rewarding.
+- Owner complaints are evidence to understand in context, not blanket vetoes.
+- NPU acceleration must deliver measurable benefit; infrastructure or a UI label is
+  not a result. QNN execution is currently disabled in source.
+- Real-song audio and device behaviour outrank synthetic-only results. Generating
+  audio or passing acoustic measurements does not establish musical preference:
+  distinguish measured technical improvements, perceptual improvements and the
+  owner's listening acceptance.
 
-- The BitChord Knowledge Base lives in Anytype (space "BitChord Knowledge Base",
-  suffix `xqchgfzxu6j7`). Before working on BitChord documents, read the Anytype
-  version; write changes and new documents back there.
-- If Anytype access fails, say "not synced to Anytype". Never report local-only
-  edits as done.
-- On this box use `/home/boxes/anytype-ops/at.sh` (search, get, create, append, replace; run it without args for usage; there is deliberately no whole-body overwrite). Details and
-  limits: `/home/boxes/anytype-ops/README.md`. Never print or copy the API key.
-- Other machines have no Anytype access yet. Do not claim sync from there.
-- Edits based on something you read: pass the etag from your own `at.sh get` (printed
-  on stderr) as `--etag`. A conflict (HTTP 409) means re-read and merge, never retry
-  blindly. `append` and `replace` use Anytype API v2, which is pre-release and may change.
-- Availability: the API only runs on this box while it is awake and `anytype serve` is
-  up (`ss -ltn | grep 31012`; restart steps in anytype-ops/README.md). If it is not
-  reachable, report "not synced to Anytype".
+## Working method
+
+Understand the problem → investigate the cause → make one coherent change → verify
+proportionately → deliver.
+
+- Start from actual source behaviour and comparable real-song renders. Establish a
+  causal difference before adding a solution.
+- Prefer small experiments and existing tooling over architectural replacements.
+- Do not rebuild the whole app or run unrelated suites during experimentation; use
+  verification appropriate to the changed component, broader checks when warranted.
+- At checkpoints, check whether the work produces evidence of improvement; if not,
+  change direction rather than endlessly patching.
+- Prefer the shortest experiment that can confirm or disprove a hypothesis. If
+  repeated attempts fail, reconsider the approach before committing more resources;
+  do not pursue benchmark convergence indefinitely.
+- Use one primary agent; delegate only specific, genuinely independent work.
+- Never claim musical improvement without comparative audio evidence, or phone
+  playback reliability without runtime evidence.
+
+## Repository and environment
+
+- Only repository: `https://github.com/survey-sudo/bitchord-mix.git`. Fork
+  fetch/push remote is `origin`; default development branch is `ae3`.
+  `bitchord-unified` is a former name; do not recreate it or push to the archived
+  `bitchord-mix-legacy`.
+- All Android source edits, dependency installation, builds, tests and signing
+  happen on this devbox: project/target `bitchord-mix`, checkout
+  `/home/boxes/bitchord-mix`. The PC checkout is a reference/sync mirror only; do
+  not create Android build outputs or development worktrees elsewhere. Repository
+  housekeeping does not authorize a build or installation.
+- Preserve dirty files, worktrees, historical evidence, signing material and device
+  data. Never use a forced push, destructive reset, uninstall or data clear during
+  repository synchronization.
+- Retain one APK per version for the last three versions locally; delete obsolete
+  compiled APKs. The original vc94 reference APK and explicitly designated
+  behavioural baselines are exempt from this retention/cleanup rule. Do not
+  bulk-upload historical APKs or source bundles without an explicit request.
+
+## Commands
+
+Run from the repository root; verify task names in `build.gradle.kts` before use.
+
+- Debug build: `./gradlew :app:assembleDevDebug`
+- Release build: `./gradlew :app:assembleProdRelease -Pbitchord.bundleWear=false`
+- Unit tests: `./gradlew testDevDebugUnitTest`
+- One test: `./gradlew testDevDebugUnitTest --tests "<class or method>"`
+- AutoMix render/audition: `tools/audition/audition_render.py`
+- Transition scorecard: `tools/automix_scorecard.py`
+- Telemetry analysis: `tools/analyze_telemetry*.py`; host perf: `tools/perf/collect_perf.py`
+
+## Model preference
+
+- Never delegate to Gemini 4 Hydrogen. Use the free `opencode/hy4-flash-free` model
+  at its highest available variant (`high`) unless the owner specifies otherwise.
+  Look up supported IDs/variants before changing models; never silently fall back
+  to Hydrogen.
+
+## Documentation rules
+
+- Retrieve context on demand. Do not ingest the knowledge base or history by default.
+- Historical plans, handovers, ledgers, ADRs, transcripts and Anytype pages are
+  hypotheses, not current instructions or acceptance evidence. Old "active" labels
+  do not start a task.
+- When a decision changes, update or retire the existing document; do not add a
+  competing source of truth. Do not create masterplans, ledgers, registers, phase
+  reports or handover hierarchies.
+- Document only durable, non-obvious findings, reproductions and commands. Do not
+  write documentation merely to show work occurred.
+- `docs/reference/` (architecture notes, engine contracts, ADRs, recipes, quality
+  criteria, release/sync notes, research) and Anytype are nonbinding technical
+  reference. They are hypotheses to check against source; challenge or replace them
+  when evidence warrants it. `archive/` holds superseded material and forensic
+  evidence, excluded from default context and searches.
+
+## Anytype
+
+- The Anytype space "BitChord Knowledge Base" is an optional reference library, not
+  an instruction hierarchy and not an automatic sync target.
+- On this box use `/home/boxes/anytype-ops/at.sh`; never print or copy the API key.
+  If access fails, say "not synced to Anytype". Do not claim a sync that did not
+  happen.

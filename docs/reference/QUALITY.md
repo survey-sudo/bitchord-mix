@@ -1,8 +1,8 @@
 # AE3 Quality System
 
 > Documentation status: historical quality-system design, not a record that every
-> corpus, listening, soak, or device gate below ran. See
-> [current coverage limits](knowledge/CURRENT_STATE.md) before citing acceptance.
+> corpus, listening, soak, or device gate below ran. See ../../AGENTS.md before
+> citing acceptance.
 
 How we know AE3 is good: corpus + objective gates (`tools/mixq`), listening gate (`tools/audition`),
 performance macrobenchmarks, the 2-hour soak, and CI synthetic gates. Spec: Part B6.

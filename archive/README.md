@@ -1,19 +1,31 @@
 # Archive material
 
-Historical reference only. Start with
-[the current knowledge entrypoint](../docs/knowledge/START_HERE.md).
-Old approvals, active task labels, paths, and release claims apply to their
-original run; they do not resume current work or override the owner.
+Historical reference only — not current instructions, task lists or acceptance
+evidence. Old approvals, "active" labels, paths and release claims apply to their
+original run; they do not resume work or override the owner. See the repository
+[AGENTS.md](../AGENTS.md) for current guidance.
 
-This folder holds the supporting material from the original `~/Bitchord` unified archive, kept here so one repo is enough to work from. It is separate from the Gradle source tree at the repo root to avoid name collisions with the source's own `docs/` and `tools/`.
+This folder holds historical documentation and forensic evidence, kept in the
+repository so the material stays discoverable without entering the default agent
+context. Nothing here is loaded automatically.
 
 | Folder | Contents |
 | --- | --- |
-| `docs/` | Handovers, diagnosis, build reports, release notes and agent instructions (66 files) |
-| `patches/` | djmix / expanded / paused / graceful-exit patches (43 files) |
+| `docs/` | Original handovers, diagnoses, build reports, release notes and agent instructions |
+| `patches/` | djmix / expanded / paused / graceful-exit patches |
 | `tools/` | Telemetry diff, dataviz, APK audit and device verification scripts |
 | `refs/` | Apple Music AutoMix research (md + pdf) and the engineering zip |
 | `screenshots/` | Device screenshots from the original archive |
+| `knowledge/` | Retired `START_HERE` / `CURRENT_STATE` / `DOCUMENT_REGISTER` entrypoints (Dec 2026 sanitation) |
+| `deep-dives/` | vc108/vc109 technical deep dives and the AutoMix comparison diagram |
+| `validation/` | Loop-character validation evidence |
+| `specs/` | vc102 work orders and the old orchestrator rules |
+| `transcripts/` | AI Studio transcripts (verbatim historical conversation) |
+| `pipeline-run-2026-11/`, `slim-run-2026-11/` | Retired DVC plans/wayfinder and resume notes |
+| `root-docs/` | Retired root `CURRENT_TRUTH.md`, `REPOSITORY.md`, `OBSIDIAN_SETUP.md` |
+| `other-scope/` | Web-app build brief and the old handoff presentation site |
+| `tools/docs-sync/` | Retired document-register and Obsidian export scripts |
+| `agent-forensics/` | Agent session, event and version-history forensics |
 
 Notes:
 

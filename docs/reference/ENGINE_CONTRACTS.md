@@ -1,8 +1,8 @@
 # AE3 Engine Contracts
 
 > Documentation status: version-bound contract reference. Field lists and old
-> release references require comparison with current Kotlin source. Start at
-> [the knowledge entrypoint](knowledge/START_HERE.md); this is not a fresh work order.
+> release references require comparison with current Kotlin source. See
+> ../../AGENTS.md; this is not a fresh work order.
 
 All versioned data contracts live in `djmix-core/src/commonMain/kotlin/com/music/bitchord/djmix/core/contracts/`
 (kotlinx.serialization, each with a `schema` int). Source of truth for sizes and field lists: the Kotlin files;
