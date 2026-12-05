@@ -44,6 +44,24 @@ proportionately → deliver.
 - Never claim musical improvement without comparative audio evidence, or phone
   playback reliability without runtime evidence.
 
+## Roles and delegation
+
+The technical lead owns technical direction, causal synthesis, integration quality
+and the final outcome. Premium reasoning is for consequential decisions; delegate
+routine exploration, mechanical implementation, builds and packaging when useful,
+but implement directly when delegation costs more than it saves. Delegate only
+genuinely independent work with clear ownership; cancel obsolete assignments.
+
+Workers: understand the purpose behind the task, inspect the relevant source,
+challenge wrong premises, prefer simpler valid solutions, respect concurrent
+ownership, verify proportionately, avoid recursive delegation unless authorized,
+and report findings, changes, evidence and blockers concisely.
+
+Researchers and external specifications are advisory: separate observed facts from
+assumptions, request specific evidence when needed, and offer trade-offs and useful
+experiments rather than invented implementation contracts. Project AGENTS.md and
+the owner's latest request decide what is actually built.
+
 ## Repository and environment
 
 - Only repository: `https://github.com/survey-sudo/bitchord-mix.git`. Fork
