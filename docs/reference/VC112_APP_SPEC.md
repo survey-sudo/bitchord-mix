@@ -79,18 +79,18 @@ The retained full audit at `/tmp/opencode/bitchord-vc112-apk-audit.log` identifi
 
 ### 1.2 Source identity and build limits
 
-| Source property | Observed value |
+| Source property at initial inspection | Observed value |
 |---|---|
 | Repository | `https://github.com/survey-sudo/bitchord-mix.git` |
 | Checkout | `/home/boxes/bitchord-mix` |
 | Branch | `vc110` |
-| HEAD | `db8452845ec34453905bd09f0eac48a6db6466f5` |
+| Initial HEAD | `db8452845ec34453905bd09f0eac48a6db6466f5` |
 | Root version settings | versionCode `112`, versionName `1.10.1-mix+17`, upstream base `v1.10.1` |
 | Existing tracked modifications | `28` files before this document was created |
 | Tracked working-tree diff SHA-256 | `f46e45f0b75fdae05eb01772cdc1c3930f38e3157ce2a1f1ce2b8ae80f32180f` |
 | Diff calculation | SHA-256 of `git diff --no-ext-diff --binary`, read on 2026-12-05 |
 
-HEAD is the vc110-era base. Checking out HEAD would discard the behavioral changes discussed here and would not reconstruct vc111 or vc112. The tracked diff digest excludes untracked files, ignored build inputs, local environment, dependencies, signing state, and this initially untracked reference. It identifies the inspected tracked delta, not an independently reproducible release tag.
+At the initial inspection HEAD was the vc110-era base; checking out that commit would omit the behavioral changes discussed here and would not reconstruct vc111 or vc112. The tracked diff digest excludes untracked files, ignored build inputs, local environment, dependencies, signing state, and this initially untracked reference. It identifies the inspected tracked delta, not an independently reproducible release tag. A concurrent integration commit later advanced the same branch during documentation; section 29.2 records that separate closing checkpoint.
 
 APK recipes have stronger correspondence: all `28` packaged recipe JSONs match current app recipe assets byte-for-byte, and match the embedded `BundledRecipesJson` definitions semantically. The two packaged model hashes match the current pinned descriptors. Native-library hashes and DEX strings provide additional package evidence. This inspection did not decompile and compare every optimized method with the checkout. A preserved full source/input snapshot plus a controlled rebuild and payload comparison would settle that broader correspondence.
 
@@ -386,7 +386,7 @@ These parameters are not the complete mode policy. ClubEngine route, recipe requ
 
 Festival requires its native choreography route at compilation and refuses classic transport substitutions at the controller's fallback entries. A Subtle recipe ID backing a modern ClubEngine move does not by itself prove a passive Subtle fade executed; inspect the compiled choreography. Conversely, merely labeling a fallback Festival does not establish Festival musical quality.
 
-Sources: [AppSettings.kt:287](/home/boxes/bitchord-mix/app/src/main/java/com/music/bitchord/data/settings/AppSettings.kt:287), [CoordinatorTiming.kt:32](/home/boxes/bitchord-mix/app/src/main/java/com/music/bitchord/playback/djmix/CoordinatorTiming.kt:32), [PrepCoordinator.kt:196](/home/boxes/bitchord-mix/app/src/main/java/com/music/bitchord/playback/djmix/PrepCoordinator.kt:196), [PrepCoordinator.kt:1076](/home/boxes/bitchord-mix/app/src/main/java/com/music/bitchord/playback/djmix/PrepCoordinator.kt:1076), [EngineVersion.kt:17](/home/boxes/bitchord-mix/djmix-core/src/commonMain/kotlin/com/music/bitchord/djmix/core/contracts/EngineVersion.kt:17), [DjmixFlags.kt](/home/boxes/bitchord-mix/app/src/main/java/com/music/bitchord/playback/djmix/DjmixFlags.kt).
+Sources: [AppSettings.kt:287](/home/boxes/bitchord-mix/app/src/main/java/com/music/bitchord/data/settings/AppSettings.kt:287), [CoordinatorTiming.kt:32](/home/boxes/bitchord-mix/app/src/main/java/com/music/bitchord/playback/djmix/CoordinatorTiming.kt:32), [PrepCoordinator.kt:196](/home/boxes/bitchord-mix/app/src/main/java/com/music/bitchord/playback/djmix/PrepCoordinator.kt:196), [PrepCoordinator.kt:1076](/home/boxes/bitchord-mix/app/src/main/java/com/music/bitchord/playback/djmix/PrepCoordinator.kt:1076), [EngineVersion.kt:17](/home/boxes/bitchord-mix/djmix-core/src/commonMain/kotlin/com/music/bitchord/djmix/core/contracts/EngineVersion.kt:17), [DjmixFlags.kt](/home/boxes/bitchord-mix/app/src/main/java/com/music/bitchord/playback/djmix/diagnostics/DjmixFlags.kt).
 
 <a id="contracts"></a>
 ## 9. Contracts, identifiers, units, and clocks
@@ -1307,7 +1307,7 @@ The APK's merged manifest requests network/state, wakelock, foreground media/dat
 
 ### 25.6 Backup and update
 
-`Backup` exports typed preferences excluding credentials and listening records. It deliberately excludes audio cache/download/artwork payloads. Preference type tags prevent, for example, a Float from returning as a Double after JSON import. App/schema/parse validation happens before application. That pre-validation is not a proof of cross-store rollback if later writes fail.
+`Backup` exports listening records and typed preferences, with credentials excluded from preferences. It deliberately excludes audio cache/download/artwork payloads. Preference type tags prevent, for example, a Float from returning as a Double after JSON import. App/schema/parse validation happens before application. That pre-validation is not a proof of cross-store rollback if later writes fail.
 
 Drive backup keeps its account, installation/device identity, schedule and grants in a separate preference file so replacing ordinary settings does not silently impersonate another device or restore credentials. A mutex prevents overlapping sync. Default daily frequency is only a configuration value until the user connects/selects a device and grants access. Peer listening merge uses device-aware state rather than blindly summing duplicate exports.
 
@@ -1345,14 +1345,18 @@ Existing XML was parsed; task up-to-date status and test-source presence were no
 | `djmix-core` JVM | 32 | 281 | 0 | 0 | 0 | 281 |
 | `shared` JVM | 103 | 740 | 0 | 0 | 0 | 740 |
 | App prodDebug unit tests | 253 | 2,113 | 0 | 0 | 13 | 2,100 |
+| App devDebug focused re-admission report only | 1 | 2 | 0 | 0 | 0 | 2 |
 
 | Report set | Earliest XML timestamp | Latest XML timestamp |
 |---|---|---|
 | Core | `2026-12-05T10:48:42.943Z` | `2026-12-05T10:48:50.020Z` |
 | Shared | `2026-12-05T10:48:55.573Z` | `2026-12-05T10:49:39.541Z` |
 | App | `2026-12-05T06:48:18.044Z` | `2026-12-05T06:48:45.476Z` |
+| App devDebug focused re-admission | `2026-12-05T10:50:03.702Z` | Same selected suite |
 
-The app XML is older than the later lifecycle/native changes and the selected release build. Its all-pass totals cannot establish the new coordinator re-entry wiring. The `FailedPairRetryTest` retained three predicate cases checks cooldown/current pair/native availability and bound, not a scheduled retry, notification delivery, reducer-to-adapter integration or phone playback.
+The prodDebug app XML is older than the later lifecycle/native changes and the selected release build. Its all-pass totals cannot establish the new coordinator re-entry wiring. `FailedPairRetryTest` has three retained predicate cases checking cooldown/current pair/native availability and bound; those are not integration or scheduled-delivery tests.
+
+A closing report search also found one separate devDebug `FailedPairReadmissionTest` XML with two passing cases at `10:50:03.702Z`. It uses the production coordinator, executor, reducer, adapter and a real preparer, with proxy player/host dependencies. The first case manually invokes notifications before/after cooldown, observes a new generation and exactly one `StartPrepare`, confirms the preparer received that generation and rejects an old-generation callback. The second confirms no duplicate start after the machine has already re-entered Preparing. This is retained host integration evidence for manual notification re-admission, not a repeating timer, real decode/render or phone playback result. No new tests were run by this documentation task.
 
 ### 26.3 Focused retained regression evidence
 
@@ -1373,10 +1377,11 @@ The app XML is older than the later lifecycle/native changes and the selected re
 | `loopTailReachingTheSourceEndIsSilenceNotMissingPcm` | Case exists in passing XML | Bounded near-EOF loop-tail coverage and refusal of larger truncation |
 | `Vc110NativeSessionAdmissionTest` | 8 cases, zero failures, `10:48:44.684Z` | Shared admission/lifecycle policy, not a real native phone probe |
 | `AudioDecoderNegativeLeadTest` | 3 cases, zero failures, `06:48:45.315Z` | Pre-roll trim, nonnegative identity and wholly-pre-roll refusal helper behavior |
+| `FailedPairReadmissionTest` | 2 cases, zero failures, `10:50:03.702Z`, devDebug | Coordinator → reducer → adapter → preparer generation re-admission under explicit notifications; stale-event and duplicate-start checks |
 
 The native source also includes LR4 return-to-dry and riser/impact regression assertions in `vc108_dsp_test.cpp`. Source presence is not a retained XML native execution record. No fresh C++ compile/run was performed, and this reference does not claim those assertions executed on the selected phone binary.
 
-Sources: [core XML](/home/boxes/bitchord-mix/djmix-core/build/test-results/jvmTest), [shared XML](/home/boxes/bitchord-mix/shared/build/test-results/jvmTest), [app XML](/home/boxes/bitchord-mix/app/build/test-results/testProdDebugUnitTest), [FailedPairRetryTest.kt](/home/boxes/bitchord-mix/app/src/test/java/com/music/bitchord/playback/djmix/FailedPairRetryTest.kt), [AudioDecoderNegativeLeadTest.kt](/home/boxes/bitchord-mix/app/src/test/java/com/music/bitchord/playback/smart/AudioDecoderNegativeLeadTest.kt), [native regression source](/home/boxes/bitchord-mix/native/loopmix/vc108_dsp_test.cpp).
+Sources: [core XML](/home/boxes/bitchord-mix/djmix-core/build/test-results/jvmTest), [shared XML](/home/boxes/bitchord-mix/shared/build/test-results/jvmTest), [app prodDebug XML](/home/boxes/bitchord-mix/app/build/test-results/testProdDebugUnitTest), [focused devDebug XML](/home/boxes/bitchord-mix/app/build/test-results/testDevDebugUnitTest/TEST-com.music.bitchord.playback.djmix.FailedPairReadmissionTest.xml), [FailedPairReadmissionTest.kt](/home/boxes/bitchord-mix/app/src/test/java/com/music/bitchord/playback/djmix/FailedPairReadmissionTest.kt), [FailedPairRetryTest.kt](/home/boxes/bitchord-mix/app/src/test/java/com/music/bitchord/playback/djmix/FailedPairRetryTest.kt), [AudioDecoderNegativeLeadTest.kt](/home/boxes/bitchord-mix/app/src/test/java/com/music/bitchord/playback/smart/AudioDecoderNegativeLeadTest.kt), [native regression source](/home/boxes/bitchord-mix/native/loopmix/vc108_dsp_test.cpp).
 
 ### 26.4 Build and audit records
 
@@ -1393,7 +1398,7 @@ Fresh direct checks independently verified key package facts. None of these reco
 | Real-device acceptance | Replace-install selected checksum on the intended compatible device, record version/settings/route and inspect a complete transition lifecycle without uninstall/data clear |
 | Musical superiority or Festival goal | Comparable real-song renders/device recordings and owner listening against stated baselines, with cue/phrase/payoff judgment rather than score-only acceptance |
 | General retry automatically occurs after every failure | Runtime trace a non-analysis terminal failure, notification call sites, cooldown and new `NextKnown`/`StartPrepare`; no such repeating timer was found statically |
-| New app coordinator wiring passed tests | Execute focused coordinator/reducer-adapter integration verification against current source; older predicate XML does not cover it |
+| Selected APK performs failed-pair recovery on device | Capture current-pair notification, new generation, preparation and readiness on the selected binary; the two retained host integration cases manually invoke notifications and do not decode/render |
 | EOF tolerance corresponds to true codec EOF for a case | Capture requested bounds, actual decoded frames, container duration/EOS and audible tail on the real stream |
 | Physical native takeover/handover is reliable | Paired sink/native/player clock/capture trace plus audible output on the intended route, including seek/pause/flush cases |
 | Post-calibration report measures the tuned result | Render the tuned candidate again and compare its measured output; current verifier does not do this automatically |
@@ -1465,7 +1470,7 @@ with zipfile.ZipFile(apk) as archive:
         if name.startswith('assets/recipes/') and name.endswith('.json'):
             recipe = json.loads(archive.read(name))
             print(recipe['id'], recipe['enabled'], len(recipe['steps']),
-                  len(recipe.get('noStemVariantSteps', [])))
+                  len(recipe.get('noStemSteps', [])))
 PY
 ```
 
@@ -1475,7 +1480,7 @@ Use DEX's string-ID table or `dexdump` for string/code inspection; a raw binary 
 
 ### 27.3 Existing test entry points
 
-The retained results come from `:djmix-core:jvmTest`, `:shared:jvmTest` and `:app:testProdDebugUnitTest`. Focused source suites are named in section 26. A later authorized code-validation task can select the responsible suite instead of rebuilding the entire app for a pure reducer/geometry question.
+The retained results come from `:djmix-core:jvmTest`, `:shared:jvmTest`, `:app:testProdDebugUnitTest` and the selected focused `:app:testDevDebugUnitTest` report. Focused source suites are named in section 26. A later authorized code-validation task can select the responsible suite instead of rebuilding the entire app for a pure reducer/geometry question.
 
 These task names describe reproduction entry points; no Gradle command was run here. Production packaging entry is `:app:assembleProdRelease -Pbitchord.bundleWear=false`. Builds, installs, dependency resolution and signing are outside this documentation task. The target APK already exists and should not be replaced by rebuilding merely to inspect it.
 
@@ -1649,6 +1654,8 @@ At a later inspection the checkout had `45` modified tracked files and tracked d
 Additional edits included repository/reference documentation, `tools/audit-apk.sh`/its test, comment-only clarifications in `LoopMixSession`, `StemAvailability`, `NpuRuntime`, and the Festival subtitle resource. The audit script's default identity now follows root version settings. The changed subtitle was explicitly checked against the APK resource bytes in section 28. Core behavioral claims above continue to follow executable implementations, not these later prose corrections.
 
 The file links resolve to the current checkout and can change after this reference. Neither snapshot digest includes untracked inputs or attests the complete release build. A future reviewer should identify the APK by checksum and preserve source/input evidence before drawing stronger reproducibility conclusions. This document does not revert, commit or incorporate concurrent user work into the release by assertion.
+
+At the closing checkpoint (`2026-12-05T12:56:41Z`), concurrent work had advanced branch `vc110` to `bd7a2fa7ac03333f48fabaf3da652acf72fa9778`, committed at `12:54:58Z` with the message “vc112: readiness/recovery fixes, docs sanitation, review specs.” That commit collected the prior dirty implementation, documentation/tests and an earlier draft of this reference. At the checkpoint this reference was the only tracked modified file. This research task made no commit and did not rebuild the APK. The initial `28`-file and later `45`-file digests refer to their stated earlier base/checkpoints, so recomputing a diff against the new HEAD is a different comparison. The later source-resource correction and incomplete build-input provenance still prevent treating the new integration commit as an exact attestation of the `11:43` APK.
 
 ### 29.3 Glossary
 
