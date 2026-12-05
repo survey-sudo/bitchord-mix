@@ -119,8 +119,10 @@ Run from the repository root; verify task names in `build.gradle.kts` before use
 
 ## Anytype
 
-- The Anytype space "BitChord Knowledge Base" is an optional reference library, not
-  an instruction hierarchy and not an automatic sync target.
+- The Anytype space "BitChord Knowledge Base" is the canonical on-demand reference
+  for accumulated project knowledge; start from `BC · Knowledge index (canonical)`.
+  It is not an instruction hierarchy, not automatically injected and not an automatic
+  sync target. The repository and this file remain authoritative.
 - On this box use `/home/boxes/anytype-ops/at.sh`; never print or copy the API key.
   If access fails, say "not synced to Anytype". Do not claim a sync that did not
   happen.
