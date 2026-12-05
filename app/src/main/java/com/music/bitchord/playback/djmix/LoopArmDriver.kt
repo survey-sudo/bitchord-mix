@@ -1001,7 +1001,7 @@ internal class LoopArmDriver(
             TAG,
             "loop armed: takeover at ${session.takeoverUs}us (stream offset ${outPort.streamOffsetUs}us), " +
                 "incoming from ${"%.3f".format(Locale.ROOT, session.inStartTrack)}s, handover at " +
-                "${"%.3f".format(Locale.ROOT, session.handoverTrack)}s, mix ${"%.1f".format(Locale.ROOT, session.clock.elementAt)}s",
+                "${"%.3f".format(Locale.ROOT, session.handoverTrack)}s, mix ${"%.1f".format(Locale.ROOT, session.handoverMixSec)}s",
         )
         items.getOrNull(nextIndex)?.let(host::onArmAutoMixIncoming)
     }

@@ -9,7 +9,11 @@ import com.music.bitchord.djmix.core.contracts.RenderGeometryV1
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.contracts.TransitionScriptV1
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
+import com.music.bitchord.BuildConfig
 import com.music.bitchord.djmix.core.learning.TasteSnapshot
+import com.music.bitchord.playback.AutomixTelemetry
+import com.music.bitchord.playback.audio.OutputMeter
+import com.music.bitchord.playback.audio.OutputMeters
 import com.music.bitchord.playback.djmix.RetainedMixContext
 import com.music.bitchord.playback.smart.AnalysisLog
 import kotlinx.coroutines.CoroutineDispatcher
@@ -26,6 +30,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 
 /**
@@ -113,6 +118,12 @@ class DiagnosticsBundler(
     val reportsDir: File,
     private val json: Json = Json { ignoreUnknownKeys = true; encodeDefaults = true; prettyPrint = true },
     private val clock: () -> Long = System::currentTimeMillis,
+    private val appVersion: String = BuildConfig.VERSION_NAME,
+    /** The last 90 s of final output levels; both sinks' rows, oldest first. */
+    private val meterSource: () -> List<OutputMeter.Row> = OutputMeters::snapshot,
+    /** Route-deciding AutomixTelemetry events for a pair: (outId, inId, sinceMs). */
+    private val automixEventSource: (String, String, Long) -> List<String> =
+        { outId, inId, sinceMs -> AutomixTelemetry.recentMixEvents(outId, inId, sinceMs) },
 ) {
 
     /**
@@ -136,6 +147,8 @@ class DiagnosticsBundler(
         assetSha256: Map<String, String> = emptyMap(),
         modelSha256: Map<String, String> = emptyMap(),
         retainedContext: RetainedMixContext? = null,
+        /** What the player's pill said when the owner flagged, so the summary names the move the same way. */
+        pillLabel: String? = null,
     ): File? {
         var temporary: File? = null
         return runCatching {
@@ -177,6 +190,19 @@ class DiagnosticsBundler(
                         statuses[name] = BundleEntryStatus(true, name, bytes.size.toLong(), sha256(bytes))
                     }
                     fun missing(name: String) { statuses[name] = BundleEntryStatus(false, detail = "not_supplied") }
+                    // summary.txt leads the zip: it is the part the owner pastes into chat.
+                    val meterRows = runCatching(meterSource).getOrDefault(emptyList())
+                    val automixEvents = actualPlan?.let { p ->
+                        runCatching { automixEventSource(p.outTrackId, p.inTrackId, clock() - AUTOMIX_EVENT_WINDOW_MS) }.getOrDefault(emptyList())
+                    }.orEmpty()
+                    write("summary.txt", runCatching {
+                        MixFlagSummary.build(MixFlagSummary.Input(
+                            appVersion = appVersion, createdAtMs = clock(), plan = actualPlan, script = actualScript,
+                            outAnalysis = actualOut, inAnalysis = actualIn, pillLabel = pillLabel,
+                            telemetryV3 = telemetry, automixEvents = automixEvents, meter = meterRows,
+                        ))
+                    }.getOrElse { "Summary could not be built: ${it::class.simpleName}: ${it.message}\n" })
+                    write("output_meter.csv", MixFlagSummary.meterCsv(meterRows))
                     if (actualPlan == null) missing("plan.json") else write("plan.json", json.encodeToString(TransitionPlanV1.serializer(), actualPlan))
                     if (actualRecipe == null) missing("recipe.json") else write("recipe.json", json.encodeToString(RecipeV2.serializer(), actualRecipe))
                     if (actualGeometry == null) missing("render_geometry.json") else write("render_geometry.json", json.encodeToString(RenderGeometryV1.serializer(), actualGeometry))
@@ -232,6 +258,11 @@ class DiagnosticsBundler(
     suspend fun bundleAsync(context: RetainedMixContext, dispatcher: CoroutineDispatcher = Dispatchers.IO): File? =
         withContext(dispatcher) { bundle(retainedContext = context) }
 
+    /** The `summary.txt` of a written bundle, for the clipboard; null if absent or unreadable. */
+    fun readSummary(zipFile: File): String? = runCatching {
+        ZipFile(zipFile).use { zip -> zip.getEntry("summary.txt")?.let { zip.getInputStream(it).readBytes().toString(Charsets.UTF_8) } }
+    }.getOrNull()
+
     /** Existing bundles in [reportsDir], newest first. */
     fun listBundles(): List<File> = runCatching {
         reportsDir.listFiles { file -> file.isFile && file.extension == "zip" }
@@ -272,6 +303,8 @@ class DiagnosticsBundler(
     )
 
     companion object {
+        private const val AUTOMIX_EVENT_WINDOW_MS = 15L * 60L * 1000L
+
         /**
          * `ACTION_SEND` intent for sharing [zipFile] (e.g. to Drive), via the app's
          * shared `FileProvider` (`${packageName}.fileprovider`, the same authority

@@ -370,6 +370,9 @@ fun main(args: Array<String>) {
     if (args.firstOrNull() == "--rendered-beat-audit") {
         exitProcess(RenderedBeatAuditCli.run(args.drop(1).toTypedArray()))
     }
+    if (args.firstOrNull() == "--live-preview") {
+        exitProcess(LivePreviewCli.run(args.drop(1).toTypedArray()))
+    }
     if (args.firstOrNull() == "--audition-plan-driver") {
         exitProcess(AuditionPlanDriver.run(args.drop(1).toTypedArray()))
     }

@@ -54,14 +54,6 @@
         },
         {
           "time": {
-            "anchor": "SWAP_BACK_A",
-            "param": 7.0,
-            "maxAt": "SWAP"
-          },
-          "value": 0.9
-        },
-        {
-          "time": {
             "anchor": "SWAP"
           },
           "value": 0.9
@@ -179,14 +171,6 @@
             "anchor": "IN_AUDIBLE"
           },
           "value": 0.0
-        },
-        {
-          "time": {
-            "anchor": "SWAP_BACK_A",
-            "param": 7.0,
-            "maxAt": "SWAP"
-          },
-          "value": 0.9
         },
         {
           "time": {

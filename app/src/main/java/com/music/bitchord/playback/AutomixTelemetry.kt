@@ -80,6 +80,31 @@ object AutomixTelemetry {
         }
     }
 
+    private val FLAG_EVENTS = listOf("mix.fire", "mix.failed", "mix.classic.reason", "mix.watchdog", "mix.complete")
+
+    /**
+     * Route-deciding events of the pair `outId -> inId` since [sinceMs] (epoch ms), oldest first, at
+     * most [limit]: what the "Flag this mix" summary reads to say whether a mix ran natively or fell
+     * back, and why. Reads the telemetry file on the caller's thread, so call it from a worker.
+     */
+    fun recentMixEvents(outId: String, inId: String, sinceMs: Long, limit: Int = 200): List<String> {
+        val d = dir ?: return emptyList()
+        return try {
+            val file = File(d, FILE_NAME)
+            if (!file.isFile) return emptyList()
+            file.useLines { lines ->
+                lines.filter { line ->
+                    line.startsWith("{\"ts\":") && FLAG_EVENTS.any { line.contains("\"ev\":\"$it\"") } &&
+                        line.contains(outId) && line.contains(inId) &&
+                        (line.substring(6, line.indexOf(',').coerceAtLeast(7)).toLongOrNull() ?: 0L) >= sinceMs
+                }.toList().takeLast(limit)
+            }
+        } catch (error: Throwable) {
+            recordFailure("read", error)
+            emptyList()
+        }
+    }
+
     /** In-memory failure diagnostics survive a broken telemetry destination. */
     fun failureCount(): Long = failureCounter.get()
 

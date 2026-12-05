@@ -72,6 +72,7 @@ import kotlin.math.sin
 // Spread even multi-dB makeup over 120 ms at entry and 200 ms at exit.
 private const val ENERGY_ATTACK_SEC = 0.120
 private const val ENERGY_RELEASE_SEC = 0.200
+private val CATALOG_DROP_IDS = setOf("C7", "C8", "F10", "F11")
 
 internal fun energyGainLane(points: List<EnergyGainPoint>, handoverSec: Double): Vc109AutomationLane? {
     if (points.isEmpty() || !handoverSec.isFinite() || handoverSec <= 0.0) return null
@@ -104,10 +105,41 @@ internal fun energyGainLane(points: List<EnergyGainPoint>, handoverSec: Double):
 }
 
 object RecipeInterpreter {
+    fun landingTailEndSec(plan: TransitionPlanV1): Double? {
+        if (plan.overlapDurationMs <= 0 || plan.barDurationMs <= 0) return null
+        val move = plan.choreography
+        if (plan.recipeParams["clubEngine"] == 1.0 && move != null) {
+            return ClubEngineCurves(plan, move).takeIf { it.landingTail }?.tailEnd
+        }
+        if (plan.recipeId !in CATALOG_DROP_IDS) return null
+        val strikeMs = (plan.swapDownbeatMs - plan.frozenExitMs).coerceIn(0, plan.overlapDurationMs)
+        return strikeMs / 1000.0 + 2 * (plan.barDurationMs / 1000.0)
+    }
+
+    private fun extendLandingTail(plan: TransitionPlanV1, geometry: RenderGeometryV1, sampleRate: Int): RenderGeometryV1 {
+        val target = landingTailEndSec(plan) ?: return geometry
+        val inbound = geometry.inbound
+        if (target <= geometry.handoverMixSec || inbound.knotFrames.isEmpty() || inbound.knotPositions.isEmpty()) return geometry
+        val lastFrame = inbound.knotFrames.last()
+        val physicalEnd = (geometry.handoverTrackSec - inbound.regionStartSec) * sampleRate
+        val extraFrames = minOf(kotlin.math.ceil(target * sampleRate) - lastFrame,
+            kotlin.math.floor(inbound.frameCount - physicalEnd - .025 * sampleRate)).coerceAtLeast(0.0)
+        if (extraFrames <= 0) return geometry
+        val handoverMixSec = (lastFrame + extraFrames) / sampleRate
+        val handoverTrackSec = geometry.handoverTrackSec + extraFrames / sampleRate
+        return geometry.copy(
+            inbound = inbound.copy(knotFrames = inbound.knotFrames + (lastFrame + extraFrames),
+                knotPositions = inbound.knotPositions + (inbound.knotPositions.last() + extraFrames),
+                fadeOutTrackSec = handoverTrackSec, stopAtMixSec = inbound.stopAtMixSec + extraFrames / sampleRate),
+            handoverMixSec = handoverMixSec, handoverTrackSec = handoverTrackSec,
+            incomingStartTrackSec = (handoverTrackSec - (handoverMixSec - geometry.incomingStartMixSec)).coerceAtLeast(0.0),
+        )
+    }
+
     fun freezeVc108DeckRates(plan: TransitionPlanV1, geometry: RenderGeometryV1, sampleRate: Int): RenderGeometryV1 {
-        val move = plan.choreography ?: return geometry
+        val move = plan.choreography ?: return extendLandingTail(plan, geometry, sampleRate)
         val clubEngine = plan.recipeParams["clubEngine"] == 1.0
-        if (!clubEngine && move.family != DjArchetypeFamily.TEMPO_BRIDGE) return geometry
+        if (!clubEngine && move.family != DjArchetypeFamily.TEMPO_BRIDGE) return extendLandingTail(plan, geometry, sampleRate)
         if ((geometry.out.loopEndFrame > geometry.out.loopStartFrame && move.outgoingLoopStartSec == null) ||
             (geometry.inbound.loopEndFrame > geometry.inbound.loopStartFrame && move.incomingLoopStartSec == null) ||
             geometry.out.knotFrames.size < 2 || geometry.inbound.knotFrames.size < 2 ||
@@ -178,18 +210,24 @@ object RecipeInterpreter {
         val inHandover = if (inLoopEnd != null && inRelease != null)
             inLoopEnd + inPositions.last() - inRelease else inPositions.last()
         val handoverTrackSec = geometry.inbound.regionStartSec + inHandover / sampleRate
-        return geometry.copy(
+        val riserStopSec = if (clubEngine) ClubEngineCurves(plan, move).takeIf { it.tensionDrop }
+            ?.let { maxOf(it.riserEnd, it.strike + .350) } ?: 0.0 else 0.0
+        return extendLandingTail(plan, geometry.copy(
             out = geometry.out.copy(knotFrames = outFrames, knotPositions = outPositions,
                 loopStartFrame = outLoopStart ?: geometry.out.loopStartFrame,
                 loopEndFrame = outLoopEnd ?: geometry.out.loopEndFrame,
-                releaseAtFrame = outRelease ?: geometry.out.releaseAtFrame),
-            inbound = geometry.inbound.copy(knotFrames = inFrames, knotPositions = inPositions, fadeOutTrackSec = handoverTrackSec,
+                releaseAtFrame = outRelease ?: geometry.out.releaseAtFrame,
+                stopAtMixSec = maxOf(geometry.out.stopAtMixSec, riserStopSec)),
+            inbound = geometry.inbound.copy(
+                knotFrames = inFrames,
+                knotPositions = inPositions,
+                fadeOutTrackSec = handoverTrackSec,
                 loopStartFrame = inLoopStart ?: geometry.inbound.loopStartFrame,
                 loopEndFrame = inLoopEnd ?: geometry.inbound.loopEndFrame,
                 releaseAtFrame = inRelease ?: geometry.inbound.releaseAtFrame),
             handoverTrackSec = handoverTrackSec,
             incomingStartTrackSec = (handoverTrackSec - (geometry.handoverMixSec - geometry.incomingStartMixSec)).coerceAtLeast(0.0),
-        )
+        ), sampleRate)
     }
 
 
@@ -267,6 +305,7 @@ object RecipeInterpreter {
             return MixOutcome.Refused(RefusalReason.CHOREOGRAPHY_UNAVAILABLE, it)
         }
         val clubEngine = plan.recipeParams["clubEngine"] == 1.0 && plan.choreography != null
+        val catalogDrop = !clubEngine && recipe.id in CATALOG_DROP_IDS
         if (geometry != null && plan.djLevel == DjLevel.FESTIVAL && !clubEngine) {
             return MixOutcome.Refused(RefusalReason.CHOREOGRAPHY_UNAVAILABLE, "festival_requires_frozen_flagship_timeline")
         }
@@ -363,6 +402,7 @@ object RecipeInterpreter {
             availableCapabilities = availableCapabilities,
             stepList = if (synthesizeFaders) emptyList() else stepList,
             geometry = geometry,
+            catalogDrop = catalogDrop && !synthesizeFaders,
         )
         if (!synthesizeFaders) for (step in stepList) compiler.apply(step)
         compiler.refusal?.let { return it }
@@ -397,6 +437,9 @@ object RecipeInterpreter {
             compiler.applyNativeGracefulReleaseLanes(graceful, safeOutEndSec)
         } else if (outVocalReleaseSec != null) {
             compiler.applyGracefulOutgoingVocalRelease(outVocalReleaseSec, hasRack = rackConfig != null)
+        }
+        if (catalogDrop && !synthesizeFaders && vc108Rack == null && rackConfig == null) {
+            compiler.applyCatalogDropEcho()
         }
 
         val preserveS3ProbeFilter = recipe.id.equals("S3", ignoreCase = true)
@@ -571,6 +614,7 @@ object RecipeInterpreter {
         val technique = move.technique.signatureMove
         val roll = technique == DjTechnique.LOOP_ROLL_DROP_SLAM
         val tension = curves?.tensionDrop == true
+        val landingTail = curves?.landingTail == true || (curves == null && plan.recipeId in CATALOG_DROP_IDS)
         val muffle = curves?.muffle == true
         val loopRide = curves?.loopRide == true
         val wash = move.harmonicWash || tension
@@ -607,17 +651,24 @@ object RecipeInterpreter {
                 filterEndFrame = if (roll && curves != null) frame(curves.gapStart) else if (wash)
                     frame((swapSec + .06).coerceAtMost(releaseSec)) else frame(releaseSec),
                 filterResonance = if (roll) 1.35f else if (split) .95f else .707f,
-                echoSend = if (echo) .7f else 0f, echoReturn = if (echo) (if (soft) .24f else .42f) * wetGain else 0f,
-                echoBeats = if (technique == DjTechnique.STAGGERED_STEM_SHUFFLE || technique == DjTechnique.ACAPELLA_RIDE) .75f else move.echoBeats,
-                echoFeedback = if (soft) .34f else .46f,
-                hallSend = if (hall) .45f else 0f, hallReturn = if (hall) (if (soft) .16f else .31f) * wetGain else 0f,
-                hallFreezeFrame = if (hall) frame((swapSec + .09).coerceAtMost(releaseSec)) else null,
+                echoSend = if (landingTail) 1f else if (echo) .7f else 0f,
+                echoReturn = if (landingTail) .34f else if (echo) (if (soft) .24f else .42f) * wetGain else 0f,
+                echoBeats = when {
+                    technique == DjTechnique.STAGGERED_STEM_SHUFFLE -> .875f
+                    technique == DjTechnique.ACAPELLA_RIDE -> .75f
+                    landingTail && move.family != DjArchetypeFamily.TEMPO_BRIDGE -> move.echoBeats.coerceIn(.75f, 1f)
+                    else -> move.echoBeats
+                },
+                echoFeedback = if (landingTail && move.echoBeats <= 1f) .50f else if (soft) .34f else .46f,
+                hallSend = if (landingTail) 1f else if (hall) .45f else 0f,
+                hallReturn = if (landingTail) .16f else if (hall) (if (soft) .16f else .31f) * wetGain else 0f,
+                hallFreezeFrame = if (hall && !landingTail) frame((swapSec + .09).coerceAtMost(releaseSec)) else null,
                 tempoRamp = approach, pitchSemitones = plan.outgoingPitchSemitones.coerceIn(-2, 2).toFloat(),
                 vocalMatchDb = move.outgoingVocalMatchDb,
                 splitTimelineLoopCarry = move.bedCarry != null || move.splitTimelineLoopCarry,
                 riserPitchClass = pitchClass,
                 riserStartFrame = if (tension && curves != null) frame(curves.riserStart) else 0,
-                riserEndFrame = if (tension && curves != null) frame(curves.gapStart) else 0,
+                riserEndFrame = if (tension && curves != null) frame(curves.riserEnd) else 0,
                 riserImpactEnabled = tension,
                 riserImpactFrame = if (tension) frame(swapSec) else -1,
                 lanes = curves?.rackLanes(DeckTarget.OUT).orEmpty() +
@@ -645,6 +696,7 @@ object RecipeInterpreter {
         private val availableCapabilities: Set<FxCapability>,
         stepList: List<RecipeStepV2>,
         private val geometry: RenderGeometryV1?,
+        private val catalogDrop: Boolean,
     ) {
         val ctx: AnchorContext
         var fxParams: ScriptFxParams = ScriptFxParams()
@@ -684,8 +736,11 @@ object RecipeInterpreter {
             }
             val baseOutStop = max(rSec, (outRegion.stopAtMixMs ?: plan.overlapDurationMs) / 1000.0)
             val requiredStopSec = if (hasSwapTail) max(rSec, sSec + 0.20) else rSec
-            val outStopSec = geometry?.out?.stopAtMixSec
-                ?: if (hasActiveOutTail) max(baseOutStop, rSec + min(2.0 * beatSec, 1.5)) else baseOutStop
+            val outStopSec = geometry?.out?.stopAtMixSec ?: when {
+                catalogDrop -> max(baseOutStop, sSec + 2 * barSec)
+                hasActiveOutTail -> max(baseOutStop, rSec + min(2.0 * beatSec, 1.5))
+                else -> baseOutStop
+            }
             if (geometry != null && outStopSec < requiredStopSec - 1e-9) {
                 refusal = MixOutcome.Refused(RefusalReason.HANDOFF_RENDER_BUDGET, "frozen_out_stop_cannot_cover_recipe_tail")
             }
@@ -702,6 +757,22 @@ object RecipeInterpreter {
         }
 
         fun orderedLanes(): List<EnvelopeLane> = lanes.values.toList()
+
+        fun applyCatalogDropEcho() {
+            val strike = ctx.sSec
+            if (strike <= 0.0 || ctx.outStopSec < strike + ctx.beatSec) return
+            fxParams = fxParams.copy(echo = EchoFxParams(enabled = true, delayBeats = .875,
+                delaySec = .875 * ctx.beatSec, feedback = .50f, wet = .35f, wetHpfHz = 300f))
+            lanes[DeckTarget.OUT to EnvelopeKind.ECHO_SEND] = catalogDropSend(EnvelopeKind.ECHO_SEND)
+        }
+
+        private fun catalogDropSend(kind: EnvelopeKind): EnvelopeLane {
+            val strike = ctx.sSec.coerceAtMost(ctx.outStopSec)
+            val start = maxOf(0.0, strike - ctx.barSec)
+            val peak = strike - minOf(ctx.beatSec / 2, (strike - start) / 3)
+            val points = listOf(0.0 to 0f, start to 0f, peak to 1f, strike to 0f).toMap()
+            return EnvelopeLane(DeckTarget.OUT, kind, points.keys.toList(), points.values.toList())
+        }
 
         fun applyVc108Lanes(move: Vc108Choreography, rack: Vc108RackConfig, synthesizeFaders: Boolean, curves: ClubEngineCurves?) {
             val release = ctx.rSec
@@ -779,10 +850,14 @@ object RecipeInterpreter {
                 for (kind in listOf(EnvelopeKind.ECHO_SEND, EnvelopeKind.REVERB_SEND)) {
                     val enabled = if (kind == EnvelopeKind.ECHO_SEND) rack.outgoing.echoReturn > 0 else rack.outgoing.hallReturn > 0
                     if (!enabled) continue
-                    val start = if (synthesizeFaders) (ctx.sSec - ctx.beatSec * .5).coerceIn(0.0, stop * .7) else 0.0
-                    lanes[DeckTarget.OUT to kind] = EnvelopeLane(DeckTarget.OUT, kind,
-                        (listOf(0.0) + listOf(start, minOf(start + .025, stop * .75), stop * .8, stop)).distinct(),
-                        if (start > 0.0) listOf(0f, 0f, 1f, 1f, 0f) else listOf(0f, 1f, 1f, 0f))
+                    lanes[DeckTarget.OUT to kind] = if (curves?.landingTail == true) curves.landingSend(kind) else if (catalogDrop) {
+                        catalogDropSend(kind)
+                    } else {
+                        val start = if (synthesizeFaders) (ctx.sSec - ctx.beatSec * .5).coerceIn(0.0, stop * .7) else 0.0
+                        EnvelopeLane(DeckTarget.OUT, kind,
+                            (listOf(0.0) + listOf(start, minOf(start + .025, stop * .75), stop * .8, stop)).distinct(),
+                            if (start > 0.0) listOf(0f, 0f, 1f, 1f, 0f) else listOf(0f, 1f, 1f, 0f))
+                    }
                 }
             }
         }
@@ -1313,7 +1388,19 @@ object RecipeInterpreter {
 
             val normalized = normalizeStrictTimes(resolved, minTime = 0.0, maxTime = maxTime)
             if (normalized.isEmpty()) return null
-            val expanded = expandShape(normalized, shape, steps)
+            val minEdgeSeconds = when {
+                kind.isStem -> ctx.beatSec
+                catalogDrop && deck == DeckTarget.OUT && kind in setOf(EnvelopeKind.GAIN, EnvelopeKind.LOW_DB) -> ctx.beatSec / 4
+                kind in setOf(EnvelopeKind.ECHO_SEND, EnvelopeKind.REVERB_SEND,
+                    EnvelopeKind.FLANGER_WET, EnvelopeKind.PHASER_WET, EnvelopeKind.RISER_LEVEL) -> ctx.beatSec * .5
+                else -> 0.0
+            }
+            val dropAttack = catalogDrop && deck == DeckTarget.IN && kind == EnvelopeKind.GAIN &&
+                normalized.last().second == 1f && abs(normalized.last().first - ctx.sSec) < .030
+            val widened = if (dropAttack && ctx.sSec < maxTime) {
+                listOf(0.0 to 0f, ctx.sSec to 0f, minOf(ctx.sSec + .025, maxTime) to 1f).distinctBy { it.first }
+            } else widenRecipeEdges(normalized, minEdgeSeconds, maxTime, kind.isStem)
+            val expanded = expandShape(widened, shape, steps)
             val preroll = geometry?.out?.prerollSec ?: PREROLL_SEC
             val withPreroll = if (deck == DeckTarget.OUT && kind == EnvelopeKind.GAIN && preroll > 0.0) {
                 val head = expanded.first()
@@ -1337,6 +1424,37 @@ object RecipeInterpreter {
                 values = strictFinal.map { it.second },
                 exponential = shape == CurveShapeV2.EXPONENTIAL || kind.defaultExponential,
             )
+        }
+
+        private fun widenRecipeEdges(
+            points: List<Pair<Double, Float>>, width: Double, horizon: Double, centered: Boolean,
+        ): List<Pair<Double, Float>> {
+            if (width <= 0.0 || points.size < 2) return points
+            val result = points.toMutableList()
+            for (index in 1..result.lastIndex) {
+                val (start, from) = result[index - 1]
+                val (end, to) = result[index]
+                val missing = width - (end - start)
+                if (missing <= 0.0 || end - start >= width * .60 || abs(from - to) < .01f) continue
+                val before = result.getOrNull(index - 2)
+                val after = result.getOrNull(index + 1)
+                val earliest = when {
+                    before == null -> 0.0
+                    before.second == from || start - before.first > width -> before.first + .001
+                    else -> start
+                }
+                val latest = when {
+                    after == null -> horizon
+                    after.second == to || after.first - end > width -> after.first - .001
+                    else -> end
+                }
+                val allowedBefore = (start - earliest).coerceAtLeast(0.0)
+                val allowedAfter = (latest - end).coerceAtLeast(0.0)
+                val earlier = minOf(allowedBefore, if (centered) maxOf(missing / 2, missing - allowedAfter) else missing)
+                result[index - 1] = (start - earlier) to from
+                result[index] = (end + minOf(missing - earlier, allowedAfter)) to to
+            }
+            return result
         }
 
         private fun normalizeStrictTimes(

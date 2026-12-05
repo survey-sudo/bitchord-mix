@@ -18,6 +18,8 @@ internal object FlagBundleReader {
         "analysis_out.json", "analysis_in.json", "flags_snapshot.json", "taste_snapshot.json",
         "events_5min.jsonl", "telemetry_5min.jsonl", "analysis_summary.json",
     )
+    /** Human-facing extras the app writes since the Flag summary work; older bundles simply lack them. */
+    private val optionalTextNames = setOf("summary.txt", "output_meter.csv")
     private val audioNames = setOf("mix_capture.wav", "mix_capture.flac", "mix_capture.pcm", "mix_capture.bin")
     private const val MAX_TEXT_BYTES = 16L * 1024 * 1024
     private const val MAX_ENTRY_BYTES = 256L * 1024 * 1024
@@ -38,7 +40,7 @@ internal object FlagBundleReader {
             while (entries.hasMoreElements()) {
                 val entry = entries.nextElement()
                 val name = entry.name
-                if (name !in textNames && name !in audioNames && name != "manifest.json") {
+                if (name !in textNames && name !in optionalTextNames && name !in audioNames && name != "manifest.json") {
                     fail(ReplayErrorCode.UNSAFE_ENTRY, "Unknown or unsafe ZIP entry: $name")
                 }
                 if (entry.isDirectory || !names.add(name)) fail(ReplayErrorCode.UNSAFE_ENTRY, "Duplicate/directory entry: $name")
@@ -82,7 +84,10 @@ internal object FlagBundleReader {
 
     private fun validate(manifest: FlagManifest, files: Map<String, Digest>) {
         if (manifest.trigger != "Flag" || manifest.createdAtMs < 0) fail(ReplayErrorCode.INVALID_MANIFEST, "Invalid Flag trigger/createdAtMs")
-        if (manifest.entries.keys != textNames + "audioCapture") fail(ReplayErrorCode.INVALID_MANIFEST, "Manifest status keys do not match Flag schema")
+        val required = textNames + "audioCapture"
+        if (!manifest.entries.keys.containsAll(required) || (manifest.entries.keys - required).any { it !in optionalTextNames }) {
+            fail(ReplayErrorCode.INVALID_MANIFEST, "Manifest status keys do not match Flag schema")
+        }
         val declaredFiles = mutableSetOf("manifest.json")
         for ((key, status) in manifest.entries) {
             if (!status.available) {

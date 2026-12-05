@@ -700,7 +700,7 @@ class Renderer {
   std::array<vc105::PhaseNudge, 2> phaseNudge_;
   struct Vc108DeckSample {
     vc108::Stereo dry, vocal, echoSend, hallSend, auxWet, rollReference;
-    float sendPower = 0;
+    float sendPower = 0, rollWashTail = 0;
   };
   struct Vc108DeckFx {
     vc108::LR4Isolator isolator;
@@ -709,7 +709,7 @@ class Renderer {
     vc108::HallFreezeReverb hall;
     vc108::ClubRiserImpactUnit riser;
     float logFilterStart = 0, logFilterEnd = 0;
-    float rollSourcePower = 0, rollDryPower = 0, rollRiserPower = 0;
+    float rollSourcePower = 0, rollDryPower = 0, rollRiserPower = 0, rollRiserGain = 1;
   };
   Vc108RackSettings vc108Config_;
   bool vc108Active_ = false;

@@ -196,6 +196,12 @@ object MixInspectorActions {
     /** Flag the inspected transition for diagnostics. */
     var flag: ((state: MixInspectorState) -> Unit)? = null
 
+    /**
+     * One-tap flag from the player's Automix pill. [state] is the pair the pill showed (null: the mix
+     * in flight); [pillLabel] is the text the pill showed, so the bundle names the move the same way.
+     */
+    var flagPill: ((state: MixInspectorState?, pillLabel: String?) -> Unit)? = null
+
     /** Jump cleanly to ~4 bars before the inspected transition when ready. */
     var mixNow: ((view: MixTransitionView?) -> Boolean)? = null
 }

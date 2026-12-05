@@ -51,6 +51,52 @@ class Vc108RackCompilerTest {
         assertEquals(1f, shortLane.values.last())
     }
 
+    @Test fun rollDryAndSendsCloseAtStrikeButRiserAndHandoverKeepTheirTails() {
+        val fixture = CanonicalFixture(release = 16.0, hold = 15.5)
+        val technique = DjTechnique.LOOP_ROLL_DROP_SLAM
+        val recipe = assertNotNull(RecipeRegistry.builtIn(assertNotNull(technique.festivalRecipeId)))
+        val base = fixture.plan(recipe, DjLevel.FESTIVAL)
+        val plan = base.copy(swapDownbeatMs = base.frozenExitMs + 15_500,
+            choreography = Vc108Choreography(technique, nativeDrop = true, energyGain = listOf(EnergyGainPoint(15_000, -2.0))))
+        val curves = ClubEngineCurves(plan, assertNotNull(plan.choreography))
+        val geometry = RecipeInterpreter.freezeVc108DeckRates(plan, fixture.geometry, fixture.sr)
+        assertEquals(19.5, geometry.handoverMixSec)
+        assertEquals(fixture.geometry.handoverMixSec + 2.5, geometry.handoverMixSec)
+        assertEquals(geometry.handoverMixSec * fixture.sr, geometry.inbound.knotFrames.last())
+        assertEquals(geometry.handoverTrackSec, geometry.inbound.fadeOutTrackSec)
+        assertTrue(geometry.inbound.stopAtMixSec > geometry.handoverMixSec)
+        val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(RecipeInterpreter.compileFrozen(recipe,
+            plan, geometry, fixture.region(DeckTarget.OUT, geometry), fixture.region(DeckTarget.IN, geometry))).value
+        val rack = assertNotNull(script.vc108Rack)
+        assertEquals(curves.strike, assertNotNull(script.fxParams.roll).releaseMixSec)
+        assertEquals((curves.strike * fixture.sr).roundToLong(), rack.outgoing.riserImpactFrame)
+        assertEquals((curves.riserEnd * fixture.sr).roundToLong(), rack.outgoing.riserEndFrame)
+        val riser = rack.outgoing.lanes.single { it.kind == Vc109LaneKind.HARMONIC_RISER_LEVEL }
+        assertEquals(riser.values.max(), riser.values[riser.timesSec.indexOf(curves.strike)])
+        assertEquals(0f, riser.values.last())
+        val energy = rack.outgoing.lanes.single { it.kind == Vc109LaneKind.ENERGY_GAIN }
+        assertEquals(geometry.handoverMixSec, energy.timesSec.last())
+        assertEquals(1f, energy.values.last())
+        for (kind in listOf(EnvelopeKind.ECHO_SEND, EnvelopeKind.REVERB_SEND)) {
+            val send = script.envelopes.single { it.deck == DeckTarget.OUT && it.kind == kind }
+            assertEquals(curves.strike - 4 * curves.beat, send.timesSec[1])
+            assertEquals(0f, send.values[1])
+            assertTrue(send.values.dropLast(1).zipWithNext().all { (a, b) -> a <= b })
+            assertEquals(1f, send.values[send.values.lastIndex - 1])
+            assertEquals(curves.strike, send.timesSec.last())
+            assertEquals(0f, send.values.last())
+        }
+        val out = curves.fader(DeckTarget.OUT)
+        val incoming = curves.fader(DeckTarget.IN)
+        assertEquals(.91f, out.values[out.timesSec.indexOf(curves.strike - curves.beat / 4)])
+        assertEquals(0f, out.values[out.timesSec.indexOf(curves.strike)])
+        assertEquals(0f, incoming.values[incoming.timesSec.indexOf(curves.strike)])
+        assertEquals(1f, incoming.values[incoming.timesSec.indexOf(curves.strike + .025)])
+        val low = rack.incoming.lanes.single { it.kind == Vc109LaneKind.LR4_LOW_GAIN }
+        assertEquals(0f, low.values[low.timesSec.indexOf(curves.strike)])
+        assertEquals(1f, low.values[low.timesSec.indexOf(curves.strike + curves.beat / 16)])
+    }
+
     @Test fun melodySwapKeepsOutgoingBodyWhileIncomingTeaserIsMuffled() {
         for (technique in listOf(DjTechnique.DROP_SWAP, DjTechnique.RISER_BUILD_DROP)) {
             for (teaser in listOf(true, false)) {
@@ -104,7 +150,8 @@ class Vc108RackCompilerTest {
             val buildup = lane.timesSec.zip(lane.values).filter { it.first >= audibleStart && it.first < 28.0 }
             assertTrue(buildup.zipWithNext().all { (a, b) -> b.second >= a.second },
                 "A drop-swap buildup must not fade back to zero at teaser release: $buildup")
-            assertEquals(if (nativeDrop) 0f else .55f, buildup.last().second)
+            assertEquals(if (nativeDrop) 0f else .55f, lane.values[lane.timesSec.indexOf(27.75)])
+            assertEquals(1f, lane.values[lane.timesSec.indexOf(28.0)])
         }
     }
 

@@ -937,6 +937,7 @@ void Renderer::prepareVc108() {
     if (config.isolatorEnabled || deck.dynamicLr4) fx.isolator.prepare(sampleRate_, config.bandGains);
     fx.riser.prepare(sampleRate_, config.riserPitchClass);
     fx.rollSourcePower = fx.rollDryPower = fx.rollRiserPower = 0;
+    fx.rollRiserGain = 1;
     if (config.filterMode != vc108::FilterMode::BYPASS) {
       fx.filter.prepare(sampleRate_, config.filterMode, config.filterStartHz);
       fx.logFilterStart = std::log(config.filterStartHz);
@@ -1375,7 +1376,8 @@ void Renderer::mixVc108Returns(int64_t frame, int frames) {
     wetCrossPower_ += wetFollow_ * (dot(dry, wet) - wetCrossPower_);
     // During a roll the tuned wash replaces the removed dry spectrum. Capping
     // it to the already high-passed/muted dry would recreate the energy hole.
-    const float wetCap = (rollWash ? 1.f : kWetBusCeilingLinear) * wetDryPower_;
+    const float wetAllowance = rollWash ? 1.f : kWetBusCeilingLinear + (1.f - kWetBusCeilingLinear) * outgoing.rollWashTail;
+    const float wetCap = wetAllowance * wetDryPower_;
     const float wetGain = wetPower_ > std::max(1e-20f, wetCap) ? std::sqrt(wetCap / wetPower_) : 1.f;
     const float mixPower = wetDryPower_ + wetPower_ * wetGain * wetGain + 2 * std::max(0.f, wetCrossPower_) * wetGain;
     const float mixCap = 1.2589254f * wetDryPower_;
@@ -2428,22 +2430,23 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
         sample.auxWet = {wetL * echoMul + flangeL * g + revL * revMul + impOutL * cancel,
                          wetR * echoMul + flangeR * g + revR * revMul + impOutR * cancel};
         const int64_t clock = frame + n;
+        const int64_t impactFrame = club.riserImpactFrame >= 0 ? club.riserImpactFrame : club.riserEndFrame;
+        const int64_t peakFrame = std::clamp(impactFrame, club.riserStartFrame, club.riserEndFrame);
         const bool timed = club.riserEndFrame > club.riserStartFrame;
         const bool rising = !timed || (clock >= club.riserStartFrame && clock < club.riserEndFrame);
         const float lane = deck.harmonicRiserLevel.empty() ? 0.f : deck.harmonicRiserLevel.at(tMix);
         const float progress = timed ? float(double(clock - club.riserStartFrame) /
-            double(club.riserEndFrame - club.riserStartFrame)) : lane;
+            double(std::max<int64_t>(1, peakFrame - club.riserStartFrame))) : lane;
         const float riser = rising ? std::clamp(std::max({lane, club.riserLevel, risL0 + (risL1 - risL0) * frac}), 0.f, 1.f) : 0.f;
         if (n >= silentFrames) {
-          const int64_t impactFrame = club.riserImpactFrame >= 0 ? club.riserImpactFrame : club.riserEndFrame;
           const bool impact = club.riserImpactEnabled && impactFrame >= 0 && clock == impactFrame;
           const float beatPhase = float(double(clock % clubBeatFrames) / double(clubBeatFrames));
           const float reference = std::clamp(std::max(deck.level * cancel,
               0.5f * std::max(decks_[0].level, decks_[1].level)), 0.f, 1.f);
           auto wash = clubFx.riser.process(riser, progress, beatPhase, impact, reference);
-          const bool rollWash = deck.clubRoll && deck.rollScheduleBeats.size() > 1 &&
-              club.filterMode == vc108::FilterMode::HPF && clock >= club.filterStartFrame &&
-              clock < club.riserEndFrame;
+          const bool tunedRoll = deck.clubRoll && deck.rollScheduleBeats.size() > 1 &&
+              club.filterMode == vc108::FilterMode::HPF && clock >= club.filterStartFrame;
+          const bool rollWash = tunedRoll && clock < peakFrame;
           if (rollWash) {
             sample.rollReference = vc108::Stereo{srcL, srcR} * (std::max(g, .91f * deck.level * cancel));
             const auto power = [](vc108::Stereo value) { return .5f * (value.left * value.left + value.right * value.right); };
@@ -2451,8 +2454,14 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
             clubFx.rollDryPower += wetFollow_ * (power(sample.dry) - clubFx.rollDryPower);
             clubFx.rollRiserPower += wetFollow_ * (power(wash) - clubFx.rollRiserPower);
             const float missing = std::max(0.f, .83f * clubFx.rollSourcePower - clubFx.rollDryPower);
-            const float gain = std::min(8.f, std::sqrt(missing / std::max(1e-10f, clubFx.rollRiserPower)));
-            wash = wash * gain;
+            clubFx.rollRiserGain = std::min(8.f, std::sqrt(missing / std::max(1e-10f, clubFx.rollRiserPower)));
+          } else if (tunedRoll && clock < club.riserEndFrame) {
+            const float phase = float(double(clock - peakFrame) / double(club.riserEndFrame - peakFrame));
+            sample.rollWashTail = 1.f - phase * phase * (3.f - 2.f * phase);
+          }
+          if (rollWash || sample.rollWashTail > 0.f) {
+            const float blend = rollWash ? 1.f : sample.rollWashTail;
+            wash = wash * (1.f + blend * (clubFx.rollRiserGain - 1.f));
             const float cap = vc108::ClubRiserImpactUnit::kCapLinear * reference;
             if (wash.peak() > cap) wash = wash * (cap / wash.peak());
           }

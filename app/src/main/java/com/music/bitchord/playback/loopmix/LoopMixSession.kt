@@ -219,7 +219,7 @@ class LoopMixSession private constructor(
      * How far the incoming player's audio is ahead of where the deck will be,
      * in seconds, measured now on both sinks' clocks; null without readings.
      * After the release the deck plays its song at rate 1 from its loop end, so
-     * at mix second m it is at handoverTrack - (elementAt - m) — before the
+     * at mix second m it is at handoverTrack - (handoverMixSec - m) — before the
      * release too, as far as the player's timeline is concerned.
      */
     fun offsetNow(nowNanos: Long): Double? {
@@ -230,7 +230,9 @@ class LoopMixSession private constructor(
 
     /** The decoder's rate-1 timeline, anchored to the actual renderer knot. */
     fun incomingTrackNow(nowNanos: Long, outgoingPlaying: Boolean): Double? =
-        mixSeconds(nowNanos, outgoingPlaying)?.let { handoverTrack + (it - clock.elementAt) - limiterLatencySec }
+        mixSeconds(nowNanos, outgoingPlaying)?.let { handoverTrack + (it - handoverMixSec) - limiterLatencySec }
+
+    val handoverMixSec: Double get() = canonicalGeometry?.handoverMixSec ?: clock.elementAt
 
     /** Asks the incoming sink to cancel [offsetSeconds] (player ahead: silence inserted; behind: frames dropped). */
     fun correct(offsetSeconds: Double) {
@@ -596,6 +598,9 @@ class LoopMixSession private constructor(
             val incomingGeometry = incomingGeometry(effectivePlan, clock, knots)
             val actualInTo = maxOf(bounds.inTo, incomingGeometry.handoverTrack + inTail,
                 incomingGeometry.requiredEnd)
+            val landingExtra = canonicalPlan?.let(RecipeInterpreter::landingTailEndSec)
+                ?.minus(clock.elementAt)?.takeIf { it > 0.0 }
+            val landingInTo = if (landingExtra != null) maxOf(actualInTo, incomingGeometry.requiredEnd + landingExtra + .100) else actualInTo
             // Preserve straight OUT's existing real-EOF/effect-drain contract.
             // Only repeated OUT audio needs a complete loop body and seam.
             val requiredOutEnd = if (effectivePlan.outLoops) effectivePlan.out.loopEnd + 0.008 else null
@@ -619,7 +624,7 @@ class LoopMixSession private constructor(
             }
             val (outDecoded, inDecoded) = when {
                 reusableOut != null && reusableIn != null -> reusableOut to reusableIn
-                reusableOut != null -> reusableOut to decode(LoopMix.Side.IN, bounds.inFrom, actualInTo)
+                reusableOut != null -> reusableOut to decode(LoopMix.Side.IN, bounds.inFrom, landingInTo)
                 reusableIn != null -> decode(LoopMix.Side.OUT, bounds.outFrom, actualOutTo) to reusableIn
                 else -> try {
                     val outFuture = java.util.concurrent.CompletableFuture.supplyAsync(
@@ -627,12 +632,12 @@ class LoopMixSession private constructor(
                         DECODE_EXECUTOR,
                     )
                     val inFuture = java.util.concurrent.CompletableFuture.supplyAsync(
-                        { decode(LoopMix.Side.IN, bounds.inFrom, actualInTo) },
+                        { decode(LoopMix.Side.IN, bounds.inFrom, landingInTo) },
                         DECODE_EXECUTOR,
                     )
                     outFuture.get() to inFuture.get()
                 } catch (e: Exception) {
-                    decode(LoopMix.Side.OUT, bounds.outFrom, actualOutTo) to decode(LoopMix.Side.IN, bounds.inFrom, actualInTo)
+                    decode(LoopMix.Side.OUT, bounds.outFrom, actualOutTo) to decode(LoopMix.Side.IN, bounds.inFrom, landingInTo)
                 }
             }
             var outRegion = outDecoded ?: return refuse("decode_out_unavailable")
@@ -785,7 +790,7 @@ class LoopMixSession private constructor(
             }
             val inLoopEnd = if (incomingGeometry.loops) effectivePlan.inn.loopEnd else effectivePlan.inn.loopStart
             val inReleaseTrackSec = incomingGeometry.releaseTrack
-            val handoverTrackSec = incomingGeometry.handoverTrack
+            val handoverTrackSec = canonical?.geometry?.handoverTrackSec ?: incomingGeometry.handoverTrack
             val installedIncomingLevel = canonical?.geometry?.inbound?.levelGain ?: level
             renderer.setDeck(
                 LoopMixRenderer.IN,

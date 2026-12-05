@@ -409,7 +409,7 @@ class DjmixServices(
     }
 
     /** Both real Flag callers pass their exact selected archival context to this process owner. */
-    fun flagSelectedMixAsync(selected: RetainedMixContext): Deferred<File?> {
+    fun flagSelectedMixAsync(selected: RetainedMixContext, pillLabel: String? = null): Deferred<File?> {
         if (closed) return CompletableDeferred<File?>().apply { complete(null) }
         val identity = CaptureIdentity.from(selected)
         val owner = captureOwner
@@ -430,6 +430,7 @@ class DjmixServices(
                 flagsSnapshot = selected.flagsSnapshot ?: flagsSnapshot(),
                 tasteSnapshot = selected.tasteSnapshot ?: tasteSnapshot(),
                 telemetry5min = telemetryWriter?.recentLines().orEmpty() + selected.telemetryLines,
+                pillLabel = pillLabel,
             )
         }
         // Also release pins when a cancelled parent prevents LAZY work from ever entering its body.

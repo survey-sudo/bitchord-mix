@@ -309,7 +309,7 @@ class DubEchoUnit {
     tail_ = 0;
     tap_ = samples(delaySeconds);
     slew_ = follow(.035f, rate);
-    high_.prepare(rate, 280, Biquad::High);
+    high_.prepare(rate, 300, Biquad::High);
     low_.prepare(rate, 5500, Biquad::Low);
   }
 
@@ -352,7 +352,7 @@ class HallFreezeReverb {
       diffuser_[index].prepare(size_t(std::ceil(diffDelay_[index] + .001f * rate)) + 2);
       modulation_[index].prepare(.25f * index, .19f + .071f * index, rate);
     }
-    high_.prepare(rate, 250, Biquad::High);
+    high_.prepare(rate, 300, Biquad::High);
     attack_ = follow(.008f, rate);
     lastBeat_ = .5f;
     release_ = follow(.120f, rate);

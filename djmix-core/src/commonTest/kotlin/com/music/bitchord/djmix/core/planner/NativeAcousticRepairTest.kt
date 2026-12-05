@@ -224,7 +224,7 @@ class NativeAcousticRepairTest {
         }
     }
 
-    @Test fun g3SnapsLinkedLaneTwentyOnSwapDownbeat() {
+    @Test fun g3TradesBassOverQuarterBeatOnSwapDownbeat() {
         val p = plan()
         val result = p.copy(choreography = p.choreography!!.copy(bassEdges = listOf(LinkedBassEdge(2_000, DeckTarget.IN))))
         assertAdvisory(AcousticGate.G3_SUB_BASS, initial = result) { _, row -> row[8] = .16 }
@@ -232,7 +232,8 @@ class NativeAcousticRepairTest {
         val a = ClubEngineCurves(result, move).rackLanes(DeckTarget.OUT).first { it.kind == Vc109LaneKind.LR4_LOW_GAIN }
         val b = ClubEngineCurves(result, move).rackLanes(DeckTarget.IN).first { it.kind == Vc109LaneKind.LR4_LOW_GAIN }
         for (i in a.timesSec.indices) assertEquals(1f, a.values[i] * a.values[i] + b.values[i] * b.values[i], .00001f)
-        assertTrue(1.99 in a.timesSec && 2.01 in a.timesSec)
+        val halfWidth = result.barDurationMs / 32_000.0
+        assertTrue(2.0 - halfWidth in a.timesSec && 2.0 + halfWidth in a.timesSec)
     }
 
     @Test fun g3KeepsOnlyAvailableBassOpen() {
@@ -245,7 +246,10 @@ class NativeAcousticRepairTest {
         for (deck in DeckTarget.entries) {
             val lane = ClubEngineCurves(fixed, fixed.choreography!!).rackLanes(deck)
                 .first { it.kind == Vc109LaneKind.LR4_LOW_GAIN }
-            assertTrue(lane.values.drop(1).dropLast(1).all { it == if (deck == DeckTarget.OUT) 1f else 0f })
+            val release = fixed.overlapDurationMs / 1000.0
+            val bar = fixed.barDurationMs / 1000.0
+            assertTrue(lane.timesSec.zip(lane.values).filter { it.first in 0.0..(release - bar) }
+                .all { it.second == if (deck == DeckTarget.OUT) 1f else 0f })
             if (deck == DeckTarget.OUT) assertEquals(1f, lane.values.first())
             else assertEquals(1f, lane.values.last())
         }
@@ -308,7 +312,7 @@ class NativeAcousticRepairTest {
         assertAdvisory(AcousticGate.G6_HARMONY, initial = result) { _, row -> row[12] = .8 }
         val high = ClubEngineCurves(result, result.choreography!!).rackLanes(DeckTarget.OUT)
             .first { it.kind == Vc109LaneKind.LR4_HIGH_MID_GAIN }
-        assertEquals(0f, high.values[high.timesSec.indexOf(.020)])
+        assertEquals(0f, high.values[high.timesSec.indexOf(result.barDurationMs / 4_000.0)])
     }
 
     @Test fun gridWarningKeepsFestivalMoveAndCannotReviveBannedFallbacks() {

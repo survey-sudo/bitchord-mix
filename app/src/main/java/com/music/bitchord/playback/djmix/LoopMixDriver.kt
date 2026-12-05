@@ -171,7 +171,7 @@ internal class LoopMixDriver(
         }
         publishLoopBeat(session, m, now)
         announceLoopPosition()
-        if (m >= session.clock.elementAt + LOOP_END_MARGIN_SECONDS) finishLoop()
+        if (m >= session.handoverMixSec + LOOP_END_MARGIN_SECONDS) finishLoop()
     }
 
     /** No callback work: contradictory local evidence is checked on the ticker. */
@@ -315,7 +315,7 @@ internal class LoopMixDriver(
             session.outPort?.interrupted == true || session.inPort?.interrupted == true -> "loop-cleanup-interrupted"
             !(if (host.handedOff) into.playWhenReady else out.playWhenReady) -> "loop-cleanup-paused"
             m == null -> "loop-cleanup-clock-unavailable"
-            m < session.clock.elementAt -> "loop-cleanup-before-splice"
+            m < session.handoverMixSec -> "loop-cleanup-before-splice"
             violations != 0 -> "loop-cleanup-exit-gate"
             wasIncomingStarted && (!out.isPlaying || !into.isPlaying ||
                 into.playbackState != Player.STATE_READY ||
@@ -346,7 +346,7 @@ internal class LoopMixDriver(
         val heardInSecRaw = runCatching { session.renderer.heard(LoopMixRenderer.IN) }.getOrNull()
         val heardValidSec = heardInSecRaw?.takeIf { it.isFinite() && it != 0.0 &&
             it >= session.plan.inn.loopStart - 0.05 }
-        val targetSec = session.handoverTrack + (m!! - session.clock.elementAt)
+        val targetSec = session.handoverTrack + (m!! - session.handoverMixSec)
         val targetMs = (targetSec * 1000).roundToLong()
         host.handoverExpectedMs = expectedHandoverMs
         host.handoverHeardMs = heardValidSec?.let { (it * 1000).roundToLong() } ?: -1L

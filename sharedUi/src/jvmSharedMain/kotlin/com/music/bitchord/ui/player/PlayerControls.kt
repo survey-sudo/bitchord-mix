@@ -25,6 +25,14 @@ import com.music.bitchord.ui.components.liveMenuFrost
 import com.music.bitchord.ui.components.MenuFrostDark
 import com.music.bitchord.playback.PlaybackPosition
 import androidx.compose.ui.semantics.Role
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.material.icons.rounded.Flag
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import com.music.bitchord.playback.smart.MixInspectorState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.animation.AnimatedVisibility
@@ -322,6 +330,7 @@ internal fun PlayerScrubber(
  * label every frame without recomposing it. Plain text in the badge's own type, no icon and
  * no glow: over artwork, a white haze reads as grey fog rather than light.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun MixingLabel(pulse: MixPulse, modifier: Modifier = Modifier) {
     val openLabel = stringResource(Res.string.mix_inspector_open)
@@ -330,18 +339,22 @@ private fun MixingLabel(pulse: MixPulse, modifier: Modifier = Modifier) {
     val status by PlayerSettings.automixStatus.collectAsStateWithLifecycle()
     val inspector by PlayerSettings.mixInspector.collectAsStateWithLifecycle()
     val label = rememberAutomixChipLabel(status, inspector) ?: stringResource(Res.string.mixing)
+    val flag = rememberMixFlagAction()
     Text(
         text = label,
         modifier = modifier
-            // Opens the mix view. Plain text that takes taps: no padding, no
-            // ripple, so it lays out exactly as the label always did and
-            // nothing around it moves when it appears.
-            .clickable(
+            // Opens the mix view; long-press flags the mix for diagnostics. Plain text
+            // that takes taps: no padding, no ripple, so it lays out exactly as the
+            // label always did and nothing around it moves when it appears.
+            .combinedClickable(
                 indication = null,
                 interactionSource = remember { MutableInteractionSource() },
                 role = Role.Button,
                 onClickLabel = openLabel,
-            ) { MixViewRequest.open = true }
+                onLongClickLabel = flag?.let { FLAG_MIX_LABEL },
+                onLongClick = flag?.let { handler -> { handler(inspector, label) } },
+                onClick = { MixViewRequest.open = true },
+            )
             .semantics { contentDescription = "Automix: $label" }
             .graphicsLayer {
                 alpha = pulse.cover * pulse.alpha(1f, restShare = MIXING_LABEL_REST)
@@ -367,6 +380,7 @@ private fun MixingLabel(pulse: MixPulse, modifier: Modifier = Modifier) {
  * The 48.dp minimum height slot stays constant across states so controls above and
  * below never jump when the countdown becomes the active Mixing pill.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun UpcomingTransitionChip(mixing: Boolean) {
     val enabled by PlayerSettings.smartFadeEnabled.collectAsStateWithLifecycle()
@@ -414,6 +428,44 @@ private fun UpcomingTransitionChip(mixing: Boolean) {
         }
     }
 
+    // A blend that just ended keeps its pill for a minute, so the owner can flag the landing they
+    // just heard. The pair is captured while it mixes; the next pair's preparation cannot redirect it.
+    val liveFlagLabel = label.takeIf { isMixing }
+    val latestFlagLabel by rememberUpdatedState(liveFlagLabel)
+    val latestInspector by rememberUpdatedState(inspector)
+    val latestMove by rememberUpdatedState(moveName)
+    val recentMix = RecentMixPill.value
+    LaunchedEffect(isMixing) {
+        if (isMixing) {
+            snapshotFlow { latestFlagLabel to latestInspector }.collect { (flagLabel, pair) ->
+                if (flagLabel != null && pair != null) RecentMixPill.value = RecentMix(flagLabel, latestMove, pair)
+            }
+        } else {
+            val ended = RecentMixPill.value?.let { it.endedAtMs ?: System.currentTimeMillis().also { now -> RecentMixPill.value = it.copy(endedAtMs = now) } }
+            if (ended != null) {
+                delay((ended + RECENT_MIX_FLAG_WINDOW_MS - System.currentTimeMillis()).coerceAtLeast(0L))
+                RecentMixPill.value = null
+            }
+        }
+    }
+    // Within the window the finished blend's pill outranks the next pair's preparation chip.
+    val recent = recentMix.takeIf {
+        !isMixing && it?.endedAtMs?.let { ended -> System.currentTimeMillis() - ended < RECENT_MIX_FLAG_WINDOW_MS } != false
+    }
+    val shownLabel = if (isMixing) label else recent?.let { r -> r.move?.let { "Mixed · $it" } ?: "Mixed" } ?: label
+    val flagHandler = rememberMixFlagAction()
+    val flagAction: (() -> Unit)? = flagHandler?.let { handler ->
+        when {
+            isMixing && label != null -> {
+                { handler(inspector, label) }
+            }
+            recent != null -> {
+                { handler(recent.inspector, recent.label) }
+            }
+            else -> null
+        }
+    }
+
     val mixingPulseAlpha = if (isMixing && !reduceAnimation) {
         rememberInfiniteTransition(label = "mixingPillPulse").animateFloat(
             initialValue = 1f,
@@ -432,7 +484,7 @@ private fun UpcomingTransitionChip(mixing: Boolean) {
         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
         contentAlignment = Alignment.Center,
     ) {
-        if (label == null) return@Box
+        if (shownLabel == null) return@Box
         val openLabel = stringResource(
             if (isMixing) Res.string.mix_inspector_open else Res.string.mix_inspector_upcoming_open,
         )
@@ -443,13 +495,16 @@ private fun UpcomingTransitionChip(mixing: Boolean) {
             modifier = Modifier
                 .widthIn(max = 320.dp)
                 .heightIn(min = 48.dp)
-                .semantics { contentDescription = "Automix: $label" }
-                .clickable(
+                .semantics { contentDescription = "Automix: $shownLabel" }
+                .combinedClickable(
                     role = Role.Button,
                     onClickLabel = openLabel,
                     indication = null,
                     interactionSource = remember { MutableInteractionSource() },
-                ) { MixViewRequest.open = true },
+                    onLongClickLabel = flagAction?.let { FLAG_MIX_LABEL },
+                    onLongClick = flagAction,
+                    onClick = { MixViewRequest.open = true },
+                ),
             contentAlignment = Alignment.Center,
         ) {
             Row(
@@ -474,7 +529,7 @@ private fun UpcomingTransitionChip(mixing: Boolean) {
                     )
                 }
                 Text(
-                    text = label,
+                    text = shownLabel,
                     style = MaterialTheme.typography.labelMedium.copy(
                         fontWeight = if (isMixing) FontWeight.SemiBold else FontWeight.Medium,
                         fontFeatureSettings = "tnum",
@@ -482,7 +537,25 @@ private fun UpcomingTransitionChip(mixing: Boolean) {
                     color = Color.White.copy(alpha = if (isMixing) 0.96f else 0.88f),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
                 )
+                if (flagAction != null) {
+                    // One tap: capture exactly what just played and hand it over.
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .clickable(role = Role.Button, onClickLabel = FLAG_MIX_LABEL) { flagAction() },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Flag,
+                            contentDescription = FLAG_MIX_LABEL,
+                            tint = Color.White.copy(alpha = 0.8f),
+                            modifier = Modifier.size(15.dp),
+                        )
+                    }
+                }
             }
         }
     }
@@ -494,6 +567,31 @@ private val INACTIVE_CHIP_PHASES = setOf(
     MixInspectorPhase.CANCELLED,
 )
 private val COUNTDOWN_CHIP_STATES = setOf("ready", "arming", "preparing")
+/** How long a finished blend's pill stays up (and flaggable). */
+private const val RECENT_MIX_FLAG_WINDOW_MS = 60_000L
+private const val FLAG_MIX_LABEL = "Flag this mix"
+
+/** What the pill last showed while a blend ran: the text, the move, and the pair to flag. */
+private data class RecentMix(val label: String, val move: String?, val inspector: MixInspectorState, val endedAtMs: Long? = null)
+
+/** Held outside composition so leaving and re-entering the player does not forget a blend that just ended. */
+private object RecentMixPill {
+    var value by mutableStateOf<RecentMix?>(null)
+}
+
+/** The host's "flag this mix" action with a haptic tick; null when the host registered none (desktop). */
+@Composable
+private fun rememberMixFlagAction(): ((MixInspectorState?, String?) -> Unit)? {
+    val handler = MixInspectorActions.flagPill ?: return null
+    val haptics = LocalHapticFeedback.current
+    return remember(handler, haptics) {
+        { state: MixInspectorState?, pillLabel: String? ->
+            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+            handler(state, pillLabel)
+        }
+    }
+}
+
 private val CHIP_COUNTDOWN_REGEX = Regex("\\bin\\s+(\\d+:\\d{2})(?=\\s|[·.]|$)")
 
 /** How far "Upgrading quality" fades between breaths, and how long each half takes. */

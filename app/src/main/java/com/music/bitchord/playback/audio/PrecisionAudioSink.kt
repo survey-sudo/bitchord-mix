@@ -5,6 +5,7 @@ import android.util.Log
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.common.util.Util
 import androidx.media3.exoplayer.audio.AudioSink
@@ -80,6 +81,12 @@ class PrecisionAudioSink(
      * sink's to write; the spare stays quiet.
      */
     private val isAudible: () -> Boolean = { true },
+    /**
+     * Always-on 50 ms band-level meter of the post-DSP signal this sink hands to the delegate,
+     * for the "Flag this mix" bundle. Null disables it (tests). Not applied on the bit-perfect
+     * route or in the non-precision passthrough, where this sink never touches samples.
+     */
+    private val meter: OutputMeter? = null,
 ) : ForwardingAudioSink(delegate) {
 
     /** Whether the precision Float32 DSP path is currently active for the configured format. */
@@ -219,6 +226,7 @@ class PrecisionAudioSink(
                 // 2. Ensure internal buffers are sized for max frames and channel count
                 ensureBuffers(channelCount)
                 configuredSampleRate = sampleRate
+                meter?.configure(sampleRate, channelCount, meterMediaId(audioSinkConfig))
 
                 // 3. Determine target output encoding
                 val floatFormat = format.buildUpon()
@@ -447,6 +455,7 @@ class PrecisionAudioSink(
             // Process normalized Float32 samples through custom DSP chain
             if (outArm == null) applyIncomingHandoverLevel(loopBlockUs, decodedFrames)
             dspChain.process(audioBlock, holdMixLimiter = inArm != null || incomingHandoverLevelAudible)
+            meter?.onBlock(audioBlock.samples, decodedFrames, meterPositionUs(loopBlockUs), isAudible())
 
             // Encode processed samples to target PCM output buffer (Float32 or PCM16)
             outputByteBuffer.clear()
@@ -505,6 +514,18 @@ class PrecisionAudioSink(
 
         return !inputBuffer.hasRemaining() && !outputByteBuffer.hasRemaining()
     }
+
+    /** Track-relative position for the meter: the block's renderer time less the stream offset. */
+    private fun meterPositionUs(blockUs: Long): Long =
+        if (blockUs == C.TIME_UNSET) OutputMeter.NO_POSITION else blockUs - loop.streamOffsetUs
+
+    /** Media id of the item this stream belongs to, read from the config's timeline; "" if unknown. */
+    private fun meterMediaId(config: AudioSink.AudioSinkConfig): String? = runCatching {
+        val periodId = config.mediaPeriodId ?: return@runCatching null
+        val timeline = config.timeline
+        val period = timeline.getPeriodByUid(periodId.periodUid, Timeline.Period())
+        timeline.getWindow(period.windowIndex, Timeline.Window()).mediaItem.mediaId
+    }.getOrNull()
 
     /** [presentationTimeUs] moved on by [frames], or left alone when the rate is unknown. */
     @AudioThread
@@ -709,6 +730,7 @@ class PrecisionAudioSink(
             if (rate > 0 && renderTookNs > frames * 1_000_000_000L / rate + 8_000_000L) MixDebug.late()
             loopNextFrame += frames
             dspChain.process(audioBlock)
+            meter?.onBlock(audioBlock.samples, frames, meterPositionUs(loopNextUs), isAudible())
             outputByteBuffer.clear()
             PcmBoundary.encode(sourceBlock = audioBlock, encoding = outEncoding, outputBuffer = outputByteBuffer)
             outputByteBuffer.flip()
@@ -822,6 +844,7 @@ class PrecisionAudioSink(
     }
 
     override fun flush() {
+        meter?.reset()
         processedEndUs = C.TIME_UNSET
         lastIncomingEndUs = C.TIME_UNSET
         dspChain.transition.leadUs = 0L
@@ -841,6 +864,7 @@ class PrecisionAudioSink(
     }
 
     override fun reset() {
+        meter?.reset()
         processedEndUs = C.TIME_UNSET
         lastIncomingEndUs = C.TIME_UNSET
         dspChain.transition.leadUs = 0L

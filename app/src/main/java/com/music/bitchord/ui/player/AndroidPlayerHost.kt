@@ -1,6 +1,8 @@
 package com.music.bitchord.ui.player
 
 import com.music.bitchord.wear.WearBridge
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -142,6 +144,7 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
         // [MixInspectorActions] / [QueueFlowSortActions] (simple same-package bridges, KMP-safe).
         MixInspectorActions.thumbs = { state, rating -> rateTransition(state, rating) }
         MixInspectorActions.flag = { state -> flagTransition(state) }
+        MixInspectorActions.flagPill = { state, label -> flagFromPill(state, label) }
         MixInspectorActions.mixNow = { view -> triggerMixNow(view) }
         QueueFlowSortActions.sortUserQueue = { anchor, userSongs -> sortUserQueueByHarmonicFlow(anchor, userSongs) }
     }
@@ -413,25 +416,44 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
         return withContext(Dispatchers.Main) { shareFile(latest) }
     }
 
-    private fun bundleAndShare(context: RetainedMixContext?) {
+    /**
+     * One-tap flag from the player's Automix pill. [state] is the pair the pill showed; null means the
+     * mix in flight. A pair that cannot be matched to a retained mix is refused rather than swapped for
+     * whichever mix happens to be current, since the pill may be showing a blend that just ended.
+     */
+    fun flagFromPill(state: MixInspectorState?, pillLabel: String?) {
+        val context = if (state != null) djmixServices.retainedMixContextFor(state) else djmixServices.currentOrLastMix()
+        bundleAndShare(context, pillLabel)
+    }
+
+    private fun bundleAndShare(context: RetainedMixContext?, pillLabel: String? = null) {
         if (context == null) {
             showMessage("No diagnostics context for this transition")
             return
         }
-        val pendingBundle = djmixServices.flagSelectedMixAsync(context)
+        val pendingBundle = djmixServices.flagSelectedMixAsync(context, pillLabel)
         scope.launch(Dispatchers.IO) {
             val bundle = pendingBundle.await()
+            val summary = bundle?.let { djmixServices.diagnosticsBundler?.readSummary(it) }
             withContext(Dispatchers.Main) {
+                val copied = summary != null && copyToClipboard("BitChord mix flag", summary)
                 showMessage(
                     when {
                         bundle == null -> "Diagnostics bundle not written"
-                        !shareFile(bundle) -> "Diagnostics saved; could not open sharing"
+                        !shareFile(bundle) -> "Diagnostics saved${if (copied) ", summary copied" else ""}; could not open sharing"
+                        copied -> "Flagged · summary copied"
                         else -> "Flagged for diagnostics"
                     },
                 )
             }
         }
     }
+
+    private fun copyToClipboard(label: String, text: String): Boolean = runCatching {
+        val clipboard = app.getSystemService(ClipboardManager::class.java) ?: return@runCatching false
+        clipboard.setPrimaryClip(ClipData.newPlainText(label, text))
+        true
+    }.getOrDefault(false)
 
     private fun shareFile(file: File): Boolean {
         val intent = DiagnosticsBundler.buildShareChooser(app, file)

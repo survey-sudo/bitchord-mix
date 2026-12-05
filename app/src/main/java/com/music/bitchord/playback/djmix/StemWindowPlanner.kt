@@ -9,6 +9,7 @@ import com.music.bitchord.djmix.core.contracts.FailureKind
 import com.music.bitchord.djmix.core.contracts.StemKind as CoreStemKind
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.machine.MixEvent
+import com.music.bitchord.djmix.core.recipes.RecipeInterpreter
 import com.music.bitchord.playback.loopmix.LoopMixRenderer
 import com.music.bitchord.playback.loopmix.LoopMixSession
 import com.music.bitchord.playback.loopmix.LoopRegion
@@ -388,6 +389,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             sampleRate = request.sampleRate,
             straightRateMode = selected.straightRateMode,
             level = request.djLevel,
+            landingTailEndSec = planV1?.let(RecipeInterpreter::landingTailEndSec),
         )
 
         // Containment reuse of previously decoded PCM before decoding.
@@ -1039,6 +1041,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             sampleRate: Int,
             straightRateMode: StraightRateMode? = null,
             level: DjLevel = AutomixV2Choreo.level,
+            landingTailEndSec: Double? = null,
         ): Pair<Pair<Double, Double>, Pair<Double, Double>> {
             val outBarSec = barSeconds(outAnalysis.bpm, effectivePlan?.out?.beatSec ?: 0.5)
             val inBarSec = barSeconds(inAnalysis.bpm, effectivePlan?.inn?.beatSec ?: 0.5)
@@ -1059,9 +1062,8 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                         outHasTailKnot, outStop, tailRate, straightRateMode, level,
                     )
                     val geom = LoopMixSession.incomingGeometry(effectivePlan, clock, knots)
-                    val inTail = bounds.inTo - clock.elementTrackTime
-                    // decodeRequirements already includes the actual handover; do not add the offset twice.
-                    maxOf(bounds.inTo, geom.requiredEnd)
+                    val extra = ((landingTailEndSec ?: clock.elementAt) - clock.elementAt).coerceAtLeast(0.0)
+                    maxOf(bounds.inTo, geom.requiredEnd + if (extra > 0) extra + .100 else 0.0)
                 }.getOrDefault(bounds.inTo)
 
                 // PCM decode keeps seek/resample margin even when the core is already at the

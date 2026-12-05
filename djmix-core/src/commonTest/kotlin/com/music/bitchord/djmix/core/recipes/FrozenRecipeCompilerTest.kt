@@ -190,10 +190,21 @@ class FrozenRecipeCompilerTest {
         assertEquals(listOf(-f.geometry.out.prerollSec, 0.0, 8.0) + (1..12).map { 8.0 + 4.0 * it / 12.0 }, out.timesSec)
         val expectedOut = listOf(0f, 1f, 1f) + (1..12).map { cos(it / 12.0 * PI * 0.5).toFloat() }
         expectedOut.zip(out.values).forEach { (expected, actual) -> assertEquals(expected, actual, 1e-6f) }
+        // B rises from silence to 0.9 across the whole run-up to the swap (it used to pop to 0.9
+        // within 1 ms when "7 bars before the swap" clamped onto B's first audible moment).
         val incoming = lane(DeckTarget.IN, EnvelopeKind.GAIN)
-        assertEquals(listOf(0.0, 0.001, 8.0) + (1..12).map { 8.0 + 0.5 * it / 12.0 }, incoming.timesSec)
-        val expectedIn = listOf(0f, 0.9f, 0.9f) + (1..12).map { 0.9f + 0.1f * sin(it / 12.0 * PI * 0.5).toFloat() }
-        expectedIn.zip(incoming.values).forEach { (expected, actual) -> assertEquals(expected, actual, 1e-6f) }
+        assertEquals(0.0, incoming.timesSec.first())
+        assertEquals(0f, incoming.values.first())
+        val atSwap = incoming.timesSec.indexOfFirst { it >= 8.0 - 1e-9 }
+        assertEquals(8.0, incoming.timesSec[atSwap], 1e-9)
+        assertEquals(0.9f, incoming.values[atSwap], 1e-6f)
+        assertEquals(1f, incoming.values.last(), 1e-6f)
+        assertEquals(8.5, incoming.timesSec.last(), 1e-9)
+        for (i in 1 until incoming.timesSec.size) {
+            assertTrue(incoming.values[i] >= incoming.values[i - 1] - 1e-6f, "B gain falls at ${incoming.timesSec[i]}")
+            val dt = incoming.timesSec[i] - incoming.timesSec[i - 1]
+            assertTrue(dt <= 0.0 || (incoming.values[i] - incoming.values[i - 1]) / dt <= 25.0, "B gain step at ${incoming.timesSec[i]}")
+        }
         for ((deck, values) in listOf(DeckTarget.OUT to listOf(0f, 0f, -10f), DeckTarget.IN to listOf(-10f, -10f, 0f))) {
             val low = lane(deck, EnvelopeKind.LOW_DB)
             assertEquals(listOf(0.0, 7.875, 8.125), low.timesSec)
