@@ -153,7 +153,6 @@ class TasteModel(var learningEnabled: Boolean = true) {
         return out
     }
 
-    /** Raw per-recipe weights (defensive copy). */
     fun recipeWeights(): Map<String, Double> = recipeWeights.toMap()
 
     /** Raw per-(recipe, genre) weights keyed by [genreKey] (defensive copy). */

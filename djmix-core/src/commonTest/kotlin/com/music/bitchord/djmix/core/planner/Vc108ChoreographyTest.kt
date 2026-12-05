@@ -26,8 +26,7 @@ class Vc108ChoreographyTest {
         val out = track("short", 120.0).copy(durationMs = 34_000, minSafeExitMs = 24_000,
             beatsMs = (0L..34_000 step 500).toList(), downbeatsMs = (0L..34_000 step 2_000).toList(),
             structure = SongStructureV3())
-        val req = request(DjLevel.FESTIVAL, out, track("in", 120.0)).copy(positionMs = 0,
-            deferAcousticVerification = true)
+        val req = request(DjLevel.FESTIVAL, out, track("in", 120.0)).copy(positionMs = 0)
         val winner = assertNotNull(PairPlanner.planPortfolio(req).winner)
         assertTrue(winner.frozenExitMs >= 24_000)
         assertTrue(winner.overlapDurationMs >= 8_000, "$winner")
@@ -44,7 +43,7 @@ class Vc108ChoreographyTest {
     @Test
     fun nativeDropHoldsIncomingAfterSoloTempoApproach() {
         val pair = request(DjLevel.CLUB, track("out", 151.8987341772167), track("in", 72.63922518159865))
-            .copy(deferAcousticVerification = true)
+            .copy()
         val plan = assertNotNull(PairPlanner.planPortfolio(pair).winner)
         val hold = plan.recipeParams.getValue("incomingHoldSec")
         assertTrue(hold > plan.choreography!!.approachSeconds)
@@ -54,7 +53,7 @@ class Vc108ChoreographyTest {
     @Test
     fun immediateIncomingVocalCanStartAsQuantizedMuffledTeaser() {
         val incoming = track("in", 120.0).copy(vocalPresence50fps = List(6_400) { if (it < 100) .9f else 0f })
-        val req = request(DjLevel.FESTIVAL, track("out", 120.0), incoming).copy(deferAcousticVerification = true)
+        val req = request(DjLevel.FESTIVAL, track("out", 120.0), incoming).copy()
         val winner = assertNotNull(PairPlanner.planPortfolio(req).winner)
         val move = assertNotNull(winner.choreography)
         val start = assertNotNull(move.incomingLoopStartSec)

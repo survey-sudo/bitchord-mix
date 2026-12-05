@@ -84,7 +84,6 @@ data class FlagsSnapshot(
         return true
     }
 
-    /** Effective DJ level after the [forceLevel] pin. */
     fun effectiveLevel(current: DjLevel): DjLevel = forceLevel ?: current
 
     /** Collapses every geometry to [TransitionGeometry.STRAIGHT] in safe mode. */

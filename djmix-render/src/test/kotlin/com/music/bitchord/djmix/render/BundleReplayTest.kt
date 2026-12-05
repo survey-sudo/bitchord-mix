@@ -104,9 +104,7 @@ class BundleReplayTest {
             MixEvent.Tick(positionMs = 60_000, isPlaying = true),
         )
         val config = MixMachineConfig.DEFAULT
-        val steps = replayReducer(initial, events, config)
-        assertEquals(MixMachine.replay(initial, events, config), steps)
-        assertEquals(steps, replayReducer(initial, events, config))
+        val steps = MixMachine.replay(initial, events, config)
         assertEquals(MixStateKind.ARMED, steps[6].nextState.stateKind)
         assertEquals(MixStateKind.RUNNING, steps[7].nextState.stateKind)
         assertTrue(steps[7].effects.any { it is MixEffect.Start })

@@ -52,18 +52,6 @@ internal const val HARD_WATCHDOG_MIN_EOF_MS = 4_500L
 /** djmix26: brief post-scrub settle window so midway seeks pick one stable plan. */
 internal const val SCRUB_SETTLE_MS = 350L
 
-internal val HARD_LOOP_REFUSALS = setOf(
-    "no renderer",
-    "playback speed is not 1x",
-    "skip silence is on",
-    "sleep timer",
-    "analysed off another recording",
-    "this output can't take it",
-    "no standby sink",
-    "sung veto",
-    "stale loop start passed",
-)
-
 /**
  * Head start the standby gets to open the incoming track and buffer to
  * its cue point.

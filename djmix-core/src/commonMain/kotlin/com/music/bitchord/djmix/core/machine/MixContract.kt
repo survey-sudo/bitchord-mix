@@ -80,7 +80,6 @@ enum class MixEventKind {
 /** Immutable state of [MixMachine] (exactly 11 subclasses per B2). */
 @Serializable
 sealed interface MixState {
-    /** Exact state category discriminator. */
     val stateKind: MixStateKind
 
     /** Monotonic preparation/execution generation identifier. */
@@ -405,7 +404,6 @@ sealed interface MixState {
 /** Pure input event fed to [MixMachine.reduce]. */
 @Serializable
 sealed interface MixEvent {
-    /** Exact event category discriminator. */
     val eventKind: MixEventKind
 
     /** Upcoming outgoing -> incoming pair became known. */

@@ -144,7 +144,6 @@ class DefaultTransitionPlanSelector(
             lyricsOut = input.lyricsOut.toCoreLyricSpans(),
             lyricsIn = input.lyricsIn.toCoreLyricSpans(),
             upcomingTracks = input.upcomingTracks,
-            deferAcousticVerification = true,
         )
 
         var excluded = excludedRecipeIds

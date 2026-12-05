@@ -51,7 +51,7 @@ class NativeAcousticRepairTest {
             structure = SongStructureV3(drops = listOf(DropEventV3(24_000))),
         )
         val input = request(DjLevel.FESTIVAL).copy(inTrack = incoming,
-            preferNoStemVariant = true, deferAcousticVerification = true)
+            preferNoStemVariant = true)
         val selected = assertNotNull(PairPlanner.planPortfolio(input).winner)
         val move = assertNotNull(selected.choreography)
         assertEquals(DjTechnique.DROP_SWAP, move.technique)

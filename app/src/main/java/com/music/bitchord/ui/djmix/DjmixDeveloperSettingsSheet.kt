@@ -88,8 +88,7 @@ fun DjmixDeveloperSettingsSheet(
         ) {
             Text("Developer · Automix", style = MaterialTheme.typography.titleMedium)
 
-            // Force level.
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("Force level", style = MaterialTheme.typography.labelLarge)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(
@@ -111,8 +110,7 @@ fun DjmixDeveloperSettingsSheet(
                 }
             }
 
-            // Force recipe.
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("Force recipe", style = MaterialTheme.typography.labelLarge)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     OutlinedButton(
@@ -153,8 +151,7 @@ fun DjmixDeveloperSettingsSheet(
 
             HorizontalDivider()
 
-            // Switches.
-            DevSwitchRow(
+                DevSwitchRow(
                 label = "Show grid on seekbar",
                 checked = flags.showGridOnSeekbar,
                 onCheckedChange = onShowGridOnSeekbar,
@@ -172,8 +169,7 @@ fun DjmixDeveloperSettingsSheet(
 
             HorizontalDivider()
 
-            // Actions.
-            Row(
+                Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {

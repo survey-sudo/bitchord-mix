@@ -73,7 +73,6 @@ data class MixMachineConfig(
         maxOf(commitPointBars * barDurationMs, minCommitLeadMs)
 
     companion object {
-        /** Default AE3 state-machine configuration. */
-        val DEFAULT: MixMachineConfig = MixMachineConfig()
+            val DEFAULT: MixMachineConfig = MixMachineConfig()
     }
 }

@@ -105,10 +105,6 @@ data class BundleDecisionTrace(
     val warnings: List<String>,
 )
 
-/** Full reducer inputs are an explicit caller API, not an invented Flag ZIP dialect. */
-fun replayReducer(initial: MixState, events: List<MixEvent>, config: MixMachineConfig): List<ReplayStep> =
-    MixMachine.replay(initial, events, config)
-
 data class RenderRequest(val scriptJson: String, val outputWav: Path, val workingDirectory: Path)
 
 /** Owner-selected host files only; no path is obtained from an archived StemRegionRef. */

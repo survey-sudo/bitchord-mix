@@ -64,7 +64,6 @@ data class PlannerRequest(
     val upcomingTracks: List<UpcomingTrackSummary> = emptyList(),
     @kotlinx.serialization.Transient val acousticProbeProvider: AcousticProbeProvider? = null,
     /** Android plans geometry first; Lane 0 verifies decoded PCM before readiness. */
-    val deferAcousticVerification: Boolean = false,
     val recentTechniques: List<com.music.bitchord.djmix.core.contracts.DjTechnique> = emptyList(),
 ) {
     init {

@@ -28,7 +28,7 @@ object PairPlanner {
     private const val VARIETY_RECENT_WINDOW: Int = 3
     private const val VARIETY_RECENT5_WINDOW: Int = 5
     private const val FX_HISTORY_WINDOW: Int = 6
-    private const val TASTE_WEIGHT_CAP: Double = 0.30
+    private const val TASTE_WEIGHT_CAP: Double = com.music.bitchord.djmix.core.learning.TasteModel.MAX_WEIGHT
     private val EXPRESSIVE_FESTIVAL_IDS = setOf("F1", "F3", "F4", "F6", "F8", "F10", "F11", "C5", "C7", "C8", "C9")
 
     internal fun tasteAdjustment(request: PlannerRequest, recipeId: String): Double =
