@@ -69,12 +69,18 @@ internal object ClubEnginePlanner {
             out.vocalPresence50fps.any { it > .6f } -> listOf(DjTechnique.STEM_MASHUP_VOCAL_OVER) + layered + peakMoves
             else -> layered + peakMoves
         }.distinct()
+        // At Club the everyday DJ blend leads whenever the decks can be beat-matched: tempos within
+        // the shared glide and grids steady enough to hold 16 bars together. Festival stays the
+        // peak-move level.
+        val blend = listOfNotNull(DjTechnique.PHRASE_BLEND.takeIf {
+            glide != null && !wideGap && minOf(out.gridConfidence, incoming.gridConfidence) >= MIN_BLEND_GRID_CONFIDENCE
+        })
         val club = listOf(DjTechnique.MUFFLE_FILTER_OPEN, DjTechnique.LR4_BASS_SWAP, DjTechnique.LOOP_EXTEND_RIDE,
             DjTechnique.HOOK_INTERPOLATION_TEASE, DjTechnique.ACAPELLA_RIDE, DjTechnique.STAGGERED_STEM_SHUFFLE)
         val choices = when {
             level == DjLevel.SUBTLE -> listOf(DjTechnique.VELVET_BLEND, DjTechnique.MUFFLE_FILTER_OPEN)
             wideGap -> listOfNotNull(ratio?.technique, DjTechnique.LOOP_ROLL_DROP_SLAM)
-            !festival -> club + DjTechnique.LOOP_ROLL_DROP_SLAM
+            !festival -> blend + club + DjTechnique.LOOP_ROLL_DROP_SLAM
             base.nativeDrop -> listOfNotNull(ratio?.technique, DjTechnique.LOOP_ROLL_DROP_SLAM, DjTechnique.RISER_BUILD_DROP) + club + peakMoves
             TrackSignalOps.effectiveBuilds(out).isNotEmpty() -> listOf(DjTechnique.RISER_BUILD_DROP) + shaped + club + DjTechnique.LOOP_ROLL_DROP_SLAM
             else -> shaped + club + listOf(DjTechnique.RISER_BUILD_DROP, DjTechnique.LOOP_ROLL_DROP_SLAM)
@@ -88,6 +94,7 @@ internal object ClubEnginePlanner {
                 DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE -> ratio?.copy(nativeDrop = true, harmonicWash = true)
                     ?: return@flatMap emptyList()
                 DjTechnique.LOOP_ROLL_DROP_SLAM -> base.copy(technique = technique, nativeDrop = glide == null)
+                DjTechnique.PHRASE_BLEND -> base.copy(technique = technique, nativeDrop = false)
                 else -> base.copy(technique = technique,
                     nativeDrop = base.nativeDrop || glide == null && level != DjLevel.SUBTLE,
                     requiresVocalStem = technique.isVocalStemMove)
@@ -181,15 +188,19 @@ internal object ClubEnginePlanner {
                 .firstOrNull()
         } else null
         val roll = move.technique == DjTechnique.LOOP_ROLL_DROP_SLAM
-        val maxBars = if (move.technique in setOf(DjTechnique.STAGGERED_STEM_SHUFFLE, DjTechnique.LOOP_EXTEND_RIDE)) 16 else 8
+        val phraseBlend = move.technique == DjTechnique.PHRASE_BLEND
+        val maxBars = if (phraseBlend || move.technique in setOf(DjTechnique.STAGGERED_STEM_SHUFFLE, DjTechnique.LOOP_EXTEND_RIDE)) 16 else 8
         // Prefer the full phrase, but short real-song runways can still support
         // a four-bar Festival move. Geometry, lyric and acoustic guards still apply.
         val longest = if (openingTeaser != null && move.nativeDrop) minOf(maxBars, 8) else maxBars
         val lengths = listOf(longest, 8, 4).distinct() + if (compact) listOf(2, 1) else emptyList()
         for (bars in lengths) {
-            val opening = (landingTeaser ?: openingTeaser)?.takeIf { bars >= 4 }
+            // A phrase blend plays B's own intro under A; no muffled teaser loop.
+            val opening = (landingTeaser ?: openingTeaser)?.takeIf { bars >= 4 && !phraseBlend }
             val active = (bars * 4 * beat + if (bars == 4 && opening != null) incomingBeat else 0.0).roundToLong()
-            val tail = (if (roll || move.nativeDrop) incomingBeat else beat * 4).roundToLong().coerceAtMost(active / 2)
+            // A phrase blend swaps the bass lines halfway through, so its strike is mid-blend.
+            val tail = if (phraseBlend) active - (bars * 2 * beat).roundToLong()
+                else (if (roll || move.nativeDrop) incomingBeat else beat * 4).roundToLong().coerceAtMost(active / 2)
             // A teaser releases from its source END, not its opening cue. Place
             // that end so the intervening run-on reaches the drop at the swap.
             // If no whole analyzed loop fits, use the existing straight drop cue.
@@ -295,7 +306,7 @@ internal object ClubEnginePlanner {
                 incomingLoopStartSec = teaser?.startMs?.div(1000.0), incomingLoopEndSec = teaser?.endMs?.div(1000.0),
                 incomingLoopStartMixSec = teaser?.let { approach / 1000.0 },
                 incomingLoopReleaseMixSec = teaser?.let { hold / 1000.0 })
-            val stemTargets = if (request.preferNoStemVariant) emptySet() else buildSet {
+            val stemTargets = if (request.preferNoStemVariant || phraseBlend) emptySet() else buildSet {
                 addAll(recipe.requiredStems)
                 if (move.requiresVocalStem) {
                     add(DeckStemRequirement(DeckTarget.OUT, StemKind.VOCALS))
@@ -412,6 +423,9 @@ internal object ClubEnginePlanner {
     }
 
     private fun Double?.orDefault(default: Double) = this ?: default
+
+    /** Weakest beat grid a 16-bar phrase blend is trusted to hold together on. */
+    private const val MIN_BLEND_GRID_CONFIDENCE = .45f
 }
 
 private fun TrackAnalysisV3.withExternalLyrics(lyrics: List<LyricSpanMs>): TrackAnalysisV3 =

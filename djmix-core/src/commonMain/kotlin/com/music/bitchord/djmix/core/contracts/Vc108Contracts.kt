@@ -49,6 +49,12 @@ enum class DjTechnique(val family: DjArchetypeFamily, val displayName: String) {
     RISER_BUILD_DROP(DjArchetypeFamily.FESTIVAL_PEAK_DROP, "Riser Build & Impact Drop"),
     LOOP_EXTEND_RIDE(DjArchetypeFamily.SUSTAINED_LOOP_TENSION, "Loop-Extend & Filter Ride"),
     HOOK_INTERPOLATION_TEASE(DjArchetypeFamily.SUSTAINED_LOOP_TENSION, "Hook Interpolation Tease"),
+    /**
+     * The DJ's everyday move: a beat-matched 16-bar (or 8/4) blend on a phrase line. B's mids and
+     * highs come in under A, the bass lines swap over one beat at the middle (on B's drop when it
+     * has one), and A thins out with a rising high-pass over its last bars. No stems.
+     */
+    PHRASE_BLEND(DjArchetypeFamily.CLEAN_PHRASE_HANDOVER, "Phrase Blend"),
     ;
 
     val festivalRecipeId: String? get() = when (this) {
@@ -78,6 +84,7 @@ enum class DjTechnique(val family: DjArchetypeFamily, val displayName: String) {
     val trueDjRecipeId: String get() = festivalRecipeId ?: when (signatureMove) {
         MUFFLE_FILTER_OPEN -> "S2"
         LR4_BASS_SWAP -> "S2"
+        PHRASE_BLEND -> "S2"
         RISER_BUILD_DROP -> "F1"
         LOOP_EXTEND_RIDE -> "C5"
         HOOK_INTERPOLATION_TEASE -> "C8"

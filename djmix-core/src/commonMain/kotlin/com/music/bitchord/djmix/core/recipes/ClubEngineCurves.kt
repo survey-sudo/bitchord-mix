@@ -34,6 +34,10 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     val dropSwap = technique == DjTechnique.DROP_SWAP || move.nativeDrop
     val landingTail = tensionDrop || dropSwap || technique == DjTechnique.STAGGERED_STEM_SHUFFLE
     val loopRide = technique == DjTechnique.LOOP_EXTEND_RIDE
+    /** Beat-matched EQ blend: B in under A, bass swap over one beat at [strike], A high-passed out. */
+    val phraseBlend = technique == DjTechnique.PHRASE_BLEND
+    /** Where A's closing high-pass starts: its last four bars, never before the bass swap. */
+    private val blendHighPassStart = maxOf(strike, release - 16 * beat)
     val gapStart = (strike - minOf(beat * .125, .055)).coerceAtLeast(approach)
     val rollStart = (gapStart - 8 * beat).coerceAtLeast(approach)
     val riserStart = if (technique == DjTechnique.LOOP_ROLL_DROP_SLAM) rollStart else
@@ -93,6 +97,13 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     private fun low(deck: DeckTarget): Vc109AutomationLane {
         val out = deck == DeckTarget.OUT
         val low = Vc109LaneKind.LR4_LOW_GAIN
+        if (phraseBlend) {
+            // One bass line at a time: B's bass is held off until the swap, then the two trade
+            // over a single beat centred on the strike (B's drop or main section, when it has one).
+            return band(low, 0.0 to if (out) 1f else 0f,
+                *swapPoints(strike, 1.0, if (out) 1f else 0f, if (out) 0f else 1f).toTypedArray(),
+                release to if (out) 0f else 1f)
+        }
         move.soleBassOwner?.let { owner ->
             val owned = if (deck == owner) 1f else 0f
             val openingEnd = minOf(beat * .5, release * .5)
@@ -156,7 +167,10 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
         val out = deck == DeckTarget.OUT
         val anchors: List<Pair<Double, Float>>
         val kind: EnvelopeKind
-        if (!out && muffle) {
+        if (out && phraseBlend) {
+            kind = EnvelopeKind.HIGH_PASS_HZ
+            anchors = listOf(0.0 to 20f, blendHighPassStart to 20f, release to 700f)
+        } else if (!out && muffle) {
             kind = EnvelopeKind.LOW_PASS_HZ
             val open = (strike - beat / 2).coerceAtLeast(0.0)
             val start = (move.incomingLoopStartMixSec ?: hold).coerceAtMost(open)
@@ -196,6 +210,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
             val from = if (out) 1f else 0f
             return band(kind, 0.0 to from, *swapPoints(shuffleDownbeat(fourthStage), 1.0, from, to).toTypedArray(), release to end)
         }
+        if (phraseBlend) return phraseBlendBands(deck)
         return buildList {
             add(low(deck))
             add(if (technique == DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE) low(deck).copy(kind = Vc109LaneKind.LR4_LOW_MID_GAIN)
@@ -222,6 +237,28 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
         }
     }
 
+    /**
+     * Phrase blend EQ. B arrives a little scooped (mids and highs eased in, so it sits under A rather
+     * than on top of it) and is fully open by the swap. A keeps its mids and highs until the swap,
+     * then gives them up gradually. Clashing keys move A's melody band out earlier.
+     */
+    private fun phraseBlendBands(deck: DeckTarget): List<Vc109AutomationLane> {
+        val out = deck == DeckTarget.OUT
+        val start = hold.coerceAtMost(strike)
+        val firstHalf = start + (strike - start) * .5
+        val melodyOut = if (move.melodySwap) .30f else .55f
+        return listOf(
+            low(deck),
+            if (out) band(Vc109LaneKind.LR4_LOW_MID_GAIN, 0.0 to 1f, strike to .85f, release to .45f)
+            else band(Vc109LaneKind.LR4_LOW_MID_GAIN, 0.0 to .55f, start to .55f, firstHalf to .75f, strike to 1f, release to 1f),
+            if (out) band(Vc109LaneKind.LR4_HIGH_MID_GAIN, 0.0 to 1f, start to 1f,
+                strike to if (move.melodySwap) .55f else .9f, release to melodyOut * .6f)
+            else band(Vc109LaneKind.LR4_HIGH_MID_GAIN, 0.0 to .5f, start to .5f, firstHalf to .7f, strike to 1f, release to 1f),
+            if (out) band(Vc109LaneKind.LR4_AIR_GAIN, 0.0 to 1f, strike to .9f, release to .5f)
+            else band(Vc109LaneKind.LR4_AIR_GAIN, 0.0 to .7f, start to .7f, strike to 1f, release to 1f),
+        )
+    }
+
     fun landingSend(kind: EnvelopeKind): EnvelopeLane {
         val start = (strike - 4 * beat).coerceAtLeast(0.0)
         val close = minOf(.010, beat / 32, strike / 2)
@@ -234,6 +271,21 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
         val points = mutableListOf(0.0 to if (out) 1f else 0f)
         fun add(time: Double, gain: Float) { points += time.coerceIn(0.0, release) to gain }
         when {
+            phraseBlend -> {
+                // The faders meet at SWAP_LEVEL when the bass lines swap: B rises under A with its
+                // bass held off, A eases down to meet it; after the swap A falls away and B opens up.
+                val start = hold.coerceAtMost(strike)
+                for (index in 0..16) {
+                    val u = index / 16.0
+                    val gain = if (out) 1.0 - (1.0 - SWAP_LEVEL) * ease(u) else SWAP_LEVEL * sin(u * PI / 2)
+                    add(start + (strike - start) * u, gain.toFloat())
+                }
+                for (index in 1..16) {
+                    val u = index / 16.0
+                    val gain = if (out) SWAP_LEVEL * cos(u * PI / 2) else SWAP_LEVEL + (1.0 - SWAP_LEVEL) * ease(u)
+                    add(strike + (release - strike) * u, gain.toFloat())
+                }
+            }
             tensionDrop -> {
                 val fall = maxOf(approach, strike - beat / 4)
                 if (out) { add(rollStart, 1f); points += ramp(fall, strike, .91f, 0f) }
@@ -293,6 +345,11 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
             val phase = ((time - approach) / duration.coerceAtLeast(.001)).coerceIn(0.0, 1.0)
             (gain * 10.0.pow(move.energyCompensationDb * sin(PI * phase) / 20)).toFloat()
         })
+    }
+
+    private companion object {
+        /** Fader level both decks meet at for the bass swap (about +1 dB combined, both clearly present). */
+        const val SWAP_LEVEL = .8
     }
 
     fun loopFx(): RollFxParams? = when {

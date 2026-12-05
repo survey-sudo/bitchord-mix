@@ -1,0 +1,105 @@
+package com.music.bitchord.djmix.core.planner
+
+import com.music.bitchord.djmix.core.contracts.AnalysisLevel
+import com.music.bitchord.djmix.core.contracts.DeckTarget
+import com.music.bitchord.djmix.core.contracts.DjLevel
+import com.music.bitchord.djmix.core.contracts.DjTechnique
+import com.music.bitchord.djmix.core.contracts.PhraseBoundaryV3
+import com.music.bitchord.djmix.core.contracts.SectionType
+import com.music.bitchord.djmix.core.contracts.SongStructureV3
+import com.music.bitchord.djmix.core.contracts.StructureSectionV3
+import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
+import com.music.bitchord.djmix.core.contracts.Vc109LaneKind
+import com.music.bitchord.djmix.core.recipes.ClubEngineCurves
+import kotlin.math.abs
+import kotlin.math.roundToLong
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
+
+/** The everyday DJ move: a beat-matched phrase blend with a mid-blend bass swap and no stems. */
+class PhraseBlendTest {
+    @Test
+    fun clubPrefersAStemFreePhraseBlendForMatchableTempos() {
+        val request = PlannerRequest(1, track("a", 124.0), track("b", 126.0), djLevel = DjLevel.CLUB, positionMs = 20_000)
+        val winner = assertNotNull(PairPlanner.planPortfolio(request).winner)
+        val move = assertNotNull(winner.choreography)
+        assertEquals(DjTechnique.PHRASE_BLEND, move.technique)
+        assertTrue(winner.requiredStems.isEmpty(), "no stems: ${winner.requiredStems}")
+        assertTrue((winner.recipeParams["overlapBars"] ?: 0.0) >= 8.0, "bars ${winner.recipeParams}")
+        // The bass swap (strike) sits halfway through the blend.
+        val curves = ClubEngineCurves(winner, move)
+        val mid = curves.hold + (curves.release - curves.hold) / 2
+        assertTrue(abs(curves.strike - mid) <= curves.beat, "strike ${curves.strike} mid $mid")
+    }
+
+    @Test
+    fun blendCurvesBringBInUnderAAndTradeBassOverOneBeat() {
+        val request = PlannerRequest(1, track("a", 124.0), track("b", 124.0), djLevel = DjLevel.CLUB, positionMs = 20_000)
+        val plan = assertNotNull(PairPlanner.planPortfolio(request).candidates
+            .firstOrNull { it.choreography?.technique == DjTechnique.PHRASE_BLEND })
+        val curves = ClubEngineCurves(plan, plan.choreography!!)
+        val outGain = curves.fader(DeckTarget.OUT)
+        val inGain = curves.fader(DeckTarget.IN)
+        fun at(times: List<Double>, values: List<Float>, t: Double): Float {
+            val i = times.indexOfLast { it <= t }.coerceIn(0, times.lastIndex)
+            if (i == times.lastIndex) return values.last()
+            val u = ((t - times[i]) / (times[i + 1] - times[i])).coerceIn(0.0, 1.0)
+            return (values[i] + (values[i + 1] - values[i]) * u).toFloat()
+        }
+        // B is silent before it is cued, the faders meet at the swap, and the deck ends are clean.
+        assertEquals(0f, at(inGain.timesSec, inGain.values, curves.hold - .01))
+        assertEquals(.8f, at(inGain.timesSec, inGain.values, curves.strike), .02f)
+        assertEquals(.8f, at(outGain.timesSec, outGain.values, curves.strike), .02f)
+        assertEquals(0f, outGain.values.last(), 1e-3f)
+        assertEquals(1f, inGain.values.last(), 1e-3f)
+        // Halfway into B's entry it is clearly audible, not held back until the end.
+        assertTrue(at(inGain.timesSec, inGain.values, curves.hold + (curves.strike - curves.hold) / 2) > .45f)
+
+        val lowIn = curves.rackLanes(DeckTarget.IN).first { it.kind == Vc109LaneKind.LR4_LOW_GAIN }
+        val lowOut = curves.rackLanes(DeckTarget.OUT).first { it.kind == Vc109LaneKind.LR4_LOW_GAIN }
+        assertEquals(0f, at(lowIn.timesSec, lowIn.values, curves.strike - curves.beat * .6))
+        assertEquals(1f, at(lowIn.timesSec, lowIn.values, curves.strike + curves.beat * .6))
+        assertEquals(1f, at(lowOut.timesSec, lowOut.values, curves.strike - curves.beat * .6))
+        assertEquals(0f, at(lowOut.timesSec, lowOut.values, curves.strike + curves.beat * .6))
+    }
+
+    @Test
+    fun theBlendIsNotRotatedAwayLikeATrick() {
+        val request = PlannerRequest(1, track("a", 124.0), track("b", 125.0), djLevel = DjLevel.CLUB, positionMs = 20_000,
+            recentTechniques = listOf(DjTechnique.PHRASE_BLEND, DjTechnique.PHRASE_BLEND))
+        assertEquals(DjTechnique.PHRASE_BLEND, PairPlanner.planPortfolio(request).winner?.choreography?.technique)
+    }
+
+    @Test
+    fun festivalKeepsItsPeakMoves() {
+        val request = PlannerRequest(1, track("a", 124.0), track("b", 126.0), djLevel = DjLevel.FESTIVAL, positionMs = 20_000)
+        assertTrue(PairPlanner.planPortfolio(request).candidates.none { it.choreography?.technique == DjTechnique.PHRASE_BLEND })
+    }
+
+    @Test
+    fun farTemposDoNotPhraseBlend() {
+        val request = PlannerRequest(1, track("a", 100.0), track("b", 128.0), djLevel = DjLevel.CLUB, positionMs = 20_000)
+        assertTrue(PairPlanner.planPortfolio(request).candidates.none { it.choreography?.technique == DjTechnique.PHRASE_BLEND })
+    }
+
+    private fun track(id: String, bpm: Double): TrackAnalysisV3 {
+        val duration = 220_000L
+        val beatMs = 60_000.0 / bpm
+        val beats = (0 until (duration / beatMs).toInt()).map { (it * beatMs).roundToLong() }
+        val downbeats = beats.filterIndexed { index, _ -> index % 4 == 0 }
+        return TrackAnalysisV3(
+            trackId = id, durationMs = duration, analysisLevel = AnalysisLevel.FULL, bpm = bpm,
+            gridConfidence = .95f, beatsMs = beats, downbeatsMs = downbeats,
+            vocalPresence50fps = List((duration / 20).toInt()) { 0f },
+            energyCurve = List(128) { .7f },
+            structure = SongStructureV3(
+                sections = listOf(StructureSectionV3(0, duration, type = SectionType.INSTRUMENTAL, energy = .7f, loopable = true)),
+                phrases = downbeats.filterIndexed { index, _ -> index % 8 == 0 }
+                    .mapIndexed { index, ms -> PhraseBoundaryV3(ms, index * 8) },
+            ),
+            keyCamelot = "8A", keyConfidence = .9f,
+        )
+    }
+}

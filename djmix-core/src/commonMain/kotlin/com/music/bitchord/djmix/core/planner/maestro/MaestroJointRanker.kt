@@ -41,7 +41,11 @@ internal object MaestroJointRanker {
             .toList()
         return if (request.djLevel == DjLevel.SUBTLE) ranked.take(limit) else {
             val distinct = ranked.distinctBy { it.choreography?.technique?.signatureMove }
-            distinct.filterNot { it.choreography?.technique?.signatureMove in recent }
+            // Variety applies to tricks, not to the everyday blend a DJ returns to between them.
+            distinct.filterNot {
+                val move = it.choreography?.technique?.signatureMove
+                move in recent && move != DjTechnique.PHRASE_BLEND
+            }
                 .ifEmpty { distinct }.take(limit)
         }
     }
@@ -97,6 +101,8 @@ internal object MaestroJointRanker {
             request.djLevel == DjLevel.SUBTLE && harmony < .4 -> if (choreography?.harmonicWash == true) .19 else -.08
             request.djLevel == DjLevel.SUBTLE && move == DjTechnique.VELVET_BLEND -> .16
             request.djLevel != DjLevel.SUBTLE && move == DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE -> .20
+            // At Club the beat-matched phrase blend is the default move.
+            request.djLevel == DjLevel.CLUB && move == DjTechnique.PHRASE_BLEND -> .16
             request.djLevel == DjLevel.FESTIVAL && move == DjTechnique.DROP_SWAP && landsOnDrop -> .20
             request.djLevel == DjLevel.FESTIVAL && harmony < .55 && choreography?.melodySwap == true &&
                 move in setOf(DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE, DjTechnique.STAGGERED_STEM_SHUFFLE) -> .18
