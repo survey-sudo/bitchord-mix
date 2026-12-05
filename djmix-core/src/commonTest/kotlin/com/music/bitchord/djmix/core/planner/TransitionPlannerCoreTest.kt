@@ -14,6 +14,7 @@ import com.music.bitchord.djmix.core.contracts.ScriptFxParams
 import com.music.bitchord.djmix.core.contracts.SectionType
 import com.music.bitchord.djmix.core.contracts.SongStructureV3
 import com.music.bitchord.djmix.core.contracts.SpinbackFxParams
+import com.music.bitchord.djmix.core.contracts.StemKind
 import com.music.bitchord.djmix.core.contracts.StructureSectionV3
 import com.music.bitchord.djmix.core.contracts.TapeStopFxParams
 import com.music.bitchord.djmix.core.contracts.TimeRangeMs
@@ -24,6 +25,7 @@ import com.music.bitchord.djmix.core.contracts.TransitionScriptV1
 import com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class TransitionPlannerCoreTest {
@@ -67,7 +69,7 @@ class TransitionPlannerCoreTest {
         (outcome as? MixOutcome.Refused)?.reason ?: error("Expected Refused, got $outcome")
 
     @Test
-    fun midVocalExitOnlyViaAcapellaRecipeAndEntryHardRejects() {
+    fun clubAcapellaUsesVocalStemsAndDryOpeningDoesNotSkipFirstWord() {
         val loudVocal = List(6_000) { 0.8f }
         // A§4.4 hard-rejects mid-vocal exit for every recipe EXCEPT the deliberate acapella
         // techniques (C3 Acapella ride at CLUB, F4 Acapella mashup at FESTIVAL), which isolate
@@ -78,13 +80,17 @@ class TransitionPlannerCoreTest {
             ),
         )
         assertEquals("C3", exitOk.recipeId)
-        assertTrue(exitOk.placementReasons.isNotEmpty())
+        assertTrue(exitOk.requiredStems.any { it.deck == DeckTarget.OUT && it.stem == StemKind.VOCALS })
 
-        // Mid-vocal entry has no dry/no-stem exception: hard-refused at SUBTLE and CLUB.
         val outClean = makeTrack("out-c")
         val inVocal = makeTrack("in-v", vocalFrames = loudVocal)
-        assertEquals(RefusalReason.ENTRY_MID_VOCAL, requireRefused(PairPlanner.plan(PlannerRequest(2L, outClean, inVocal, djLevel = DjLevel.SUBTLE, positionMs = 0L, preferNoStemVariant = true))))
-        assertEquals(RefusalReason.ENTRY_MID_VOCAL, requireRefused(PairPlanner.plan(PlannerRequest(3L, outClean, inVocal, djLevel = DjLevel.CLUB, positionMs = 0L, preferNoStemVariant = true))))
+        for (level in listOf(DjLevel.SUBTLE, DjLevel.CLUB)) {
+            val result = requireOk(PairPlanner.plan(PlannerRequest(2L, outClean, inVocal,
+                djLevel = level, positionMs = 0L, preferNoStemVariant = true)))
+            assertEquals(0L, result.frozenEntryMs)
+            assertTrue(result.requiredStems.isEmpty())
+            if (level == DjLevel.CLUB) assertNotNull(result.choreography?.incomingLoopReleaseMixSec)
+        }
     }
 
     @Test fun documentedFirstWordIsAValidDryEntryRatherThanAMidPhraseCut() {
@@ -296,7 +302,7 @@ class TransitionPlannerCoreTest {
         // And the planner never freezes such an exit either.
         when (val plan = PairPlanner.plan(request)) {
             is MixOutcome.Ok -> assertTrue(
-                plan.value.frozenExitMs >= finishedFrom,
+                plan.value.outgoingAt(plan.value.approachMs) >= finishedFrom,
                 "clean-tempo early exit ${plan.value.frozenExitMs}ms must not precede finished material ${finishedFrom}ms",
             )
             is MixOutcome.Refused -> Unit // refusing is acceptable; an early exit is not
@@ -351,10 +357,11 @@ class TransitionPlannerCoreTest {
     }
 
     @Test
-    fun lastResortMusicalExitPicksLastPhraseDownbeatNotPositionMs() {        val out = makeTrack("out-lr", bpm = 120.0, durationMs = 120_000L, audibleEndMs = 119_000L)
+    fun lastResortMusicalExitPicksLastPhraseDownbeatNotPositionMs() {
+        val out = makeTrack("out-lr", bpm = 120.0, durationMs = 120_000L, audibleEndMs = 119_000L)
         val inn = makeTrack("in-lr", bpm = 120.0, silentIntroEndMs = 2_000L)
         val pos = 99_500L
-        val plan = requireOk(PairPlanner.planLastResortMusicalExit(PlannerRequest(8L, out, inn, djLevel = DjLevel.CLUB, positionMs = pos)))
+        val plan = requireOk(PairPlanner.planLastResortMusicalExit(PlannerRequest(8L, out, inn, djLevel = DjLevel.SUBTLE, positionMs = pos)))
         assertTrue(plan.isLastResort)
         assertTrue(plan.requiredStems.isEmpty())
         assertEquals(112_000L, plan.frozenExitMs)

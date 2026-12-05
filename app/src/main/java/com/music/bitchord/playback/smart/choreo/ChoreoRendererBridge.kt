@@ -247,6 +247,11 @@ internal object ChoreoRendererBridge {
         }
         script.vc108Rack?.let { rack ->
             check(renderer.setVc108Rack(rack.copy(unified = true))) { "Native renderer rejected ClubEngine rack or lanes" }
+            listOf(rack.outgoing, rack.incoming).forEachIndexed { index, deck ->
+                check(applyVc110SoundDesign(renderer, index, deck.riserImpactEnabled, deck.riserImpactFrame, deck.muffleWarmth)) {
+                    "Native renderer rejected ClubEngine deck sound"
+                }
+            }
         }
         script.vc105Rack?.let { rack ->
             val grace = rack.gracefulRelease
@@ -289,6 +294,27 @@ internal object ChoreoRendererBridge {
         renderer.setTruePeakLimiter(script.loudness.truePeakLimiter)
         renderer.setTruePeakCeilingDb(script.loudness.truePeakCeilingDbtp)
     }
+
+    /**
+     * vc110 Phase 3A pass-through for the ClubEngine sound-design layer. Call
+     * after the vc108 rack is installed and before prepare(). Adds the tuned
+     * drop sub-impact, the 24 dB/oct muffle warmth, and the incoming Auto-Intro
+     * hook-tease loop bounds (5 ms equal-power loop-wrap micro-crossfade).
+     */
+    fun applyVc110SoundDesign(
+        renderer: LoopMixRenderer,
+        index: Int,
+        riserImpactEnabled: Boolean = false,
+        riserImpactFrame: Long = -1L,
+        muffleWarmth: Float = 1f,
+        microCrossfadeMs: Double = 5.0,
+        loopStartFrame: Long = -1L,
+        loopEndFrame: Long = -1L,
+        loopReleaseFrame: Long = -1L,
+    ): Boolean = renderer.setVc110DeckSound(
+        index, riserImpactEnabled, riserImpactFrame, muffleWarmth, microCrossfadeMs,
+        loopStartFrame, loopEndFrame, loopReleaseFrame,
+    )
 
     /** Static normalisation reference for the loudness guard's bump cap (streaming-typical). */
     private const val LOUDNESS_TARGET_LUFS = -14f

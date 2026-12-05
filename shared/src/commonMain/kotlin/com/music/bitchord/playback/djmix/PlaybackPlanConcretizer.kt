@@ -81,6 +81,53 @@ object PlaybackPlanConcretizer {
         history: PlaybackChoreoPreparation.History,
         onPreparationFailure: (Throwable) -> Unit = {},
     ): ConcretePlan? {
+        val frozen = quantizeLoopDeclarations(v1, input.sampleRate, outDur, inDur) ?: return ConcretePlan(
+            plan = null, transitionPlanV1 = v1, frozenRecipe = RecipeRegistry.byId(v1.recipeId),
+            fallbackReason = "canonical_loop_source_unavailable", refusalReason = RefusalReason.HANDOFF_INVALID_GEOMETRY,
+        )
+        return buildQuantizedFromPlanV1(frozen, input, outDur, inDur, configuration, history, onPreparationFailure)
+    }
+
+    /** Keep source bounds and event times on the same sample grid as native geometry. */
+    private fun quantizeLoopDeclarations(v1: TransitionPlanV1, sr: Int, outDur: Double, inDur: Double): TransitionPlanV1? {
+        val move = v1.choreography ?: return v1
+        if (sr <= 0) return null
+        fun sample(sec: Double) = (sec * sr).roundToLong() / sr.toDouble()
+        fun loop(start: Double?, end: Double?, from: Double?, until: Double?, duration: Double): List<Double>? {
+            val values = listOf(start, end, from, until)
+            if (values.all { it == null }) return emptyList()
+            if (values.any { it == null || !it.isFinite() || it < 0 } || !duration.isFinite()) return null
+            val a = sample(start!!)
+            val b = sample(end!!)
+            val on = sample(from!!)
+            val off = sample(until!!)
+            // Preserve a whole captured phrase; do not shrink a four-bar loop
+            // into a fractional bar merely to satisfy a radio edit's EOF.
+            if (b <= a || b + .008 > duration + 1.0 / sr || off <= on ||
+                off > v1.overlapDurationMs / 1000.0 + 1.0 / sr) return null
+            return listOf(a, b, on, off)
+        }
+        val out = loop(move.outgoingLoopStartSec, move.outgoingLoopEndSec,
+            move.outgoingLoopStartMixSec, move.outgoingLoopReleaseMixSec, outDur) ?: return null
+        val inn = loop(move.incomingLoopStartSec, move.incomingLoopEndSec,
+            move.incomingLoopStartMixSec, move.incomingLoopReleaseMixSec, inDur) ?: return null
+        return v1.copy(choreography = move.copy(
+            outgoingLoopStartSec = out.getOrNull(0), outgoingLoopEndSec = out.getOrNull(1),
+            outgoingLoopStartMixSec = out.getOrNull(2), outgoingLoopReleaseMixSec = out.getOrNull(3),
+            incomingLoopStartSec = inn.getOrNull(0), incomingLoopEndSec = inn.getOrNull(1),
+            incomingLoopStartMixSec = inn.getOrNull(2), incomingLoopReleaseMixSec = inn.getOrNull(3),
+        ))
+    }
+
+    private fun buildQuantizedFromPlanV1(
+        v1: TransitionPlanV1,
+        input: Input,
+        outDur: Double,
+        inDur: Double,
+        configuration: PlaybackChoreoPreparation.Configuration,
+        history: PlaybackChoreoPreparation.History,
+        onPreparationFailure: (Throwable) -> Unit,
+    ): ConcretePlan? {
         val outA = input.outAnalysis
         val inA = input.inAnalysis
         val exitSec = v1.frozenExitMs / 1000.0
@@ -343,8 +390,12 @@ object PlaybackPlanConcretizer {
                 move.family == DjArchetypeFamily.CLEAN_PHRASE_HANDOVER
         }?.let { move ->
             val trimRunway = if (move.deckBAutoTrimDb != 0f) 32 * (v1.recipeParams["incomingBeatSec"] ?: 60 / inBpm) else 0.0
+            fun source(start: Double?, end: Double?) = if (start != null && end != null) start..end else null
             LoopMix.Vc108Timing(v1.overlapDurationMs / 1000.0, move.outgoingRate, move.approachSeconds,
-                maxOf(move.tempoGlide?.settleSeconds ?: 0.0, trimRunway))
+                maxOf(move.tempoGlide?.settleSeconds ?: 0.0, trimRunway),
+                source(move.outgoingLoopStartSec, move.outgoingLoopEndSec),
+                source(move.incomingLoopStartSec, move.incomingLoopEndSec),
+                move.incomingLoopReleaseMixSec, move.incomingRate)
         }
         val rateMode = if (vc108Timing != null) StraightRateMode.RATE_ONE else StraightRatePolicy.rateMode(outA, inA, input.djLevel)
         // These straight candidates were selected as beat-matched blends, not
@@ -395,8 +446,21 @@ object PlaybackPlanConcretizer {
         val req = runCatching {
             PlaybackGeometryQualification.decodeRequirements(placed, input.sampleRate, outA, inA, rateMode, input.djLevel)
         }.getOrNull() ?: return null
-        if (exitSec + v1.overlapDurationMs / 1000.0 > outDur + 0.5 ||
-            entrySec >= inDur || req.inTo > inDur ||
+        val move = v1.choreography
+        val release = v1.overlapDurationMs / 1000.0
+        val handover = LoopMix.Clock(placed).elementAt
+        val inRelease = move?.incomingLoopReleaseMixSec
+        val inLoopEnd = move?.incomingLoopEndSec
+        val physicalInEnd = if (inLoopEnd != null && inRelease != null) {
+            inLoopEnd + (release - inRelease).coerceAtLeast(0.0) * move.incomingRate +
+                (handover - release).coerceAtLeast(0.0) * maxOf(1.0, move.incomingRate) + .025
+        } else entrySec + (release - placed.incomingHoldSec).coerceAtLeast(0.0) * (move?.incomingRate ?: 1.0) +
+            (handover - release).coerceAtLeast(0.0) * maxOf(1.0, move?.incomingRate ?: 1.0) + .025
+        val outRequired = move?.outgoingLoopEndSec?.plus(.008) ?: (exitSec + release)
+        // req.inTo includes optional decode padding. Only physical playback,
+        // the retained trim/tempo glide and the terminal fade must fit EOF.
+        if (outRequired > outDur + 0.5 ||
+            entrySec >= inDur || (if (vc108Timing != null) physicalInEnd else req.inTo) > inDur + 1.0 / input.sampleRate ||
             !matchesFrozenTiming(v1, placed, input, rateMode)
         ) return null
         val stamped = stamp(placed, outA, inA)

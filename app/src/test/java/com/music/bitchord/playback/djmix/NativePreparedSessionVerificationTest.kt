@@ -54,16 +54,16 @@ class NativePreparedSessionVerificationTest {
         override fun close() { scope.cancel(); executor.shutdownNow() }
     }
 
-    private fun native(plan: TransitionPlanV1, spike: Boolean): AcousticProbe {
+    private fun native(plan: TransitionPlanV1, spike: Boolean, peakDbtp: Double = -1.0): AcousticProbe {
         val packed = (-500L until plan.overlapDurationMs + 500 step 100).flatMap { time ->
             val flag = when { time < 0 -> -1.0; time >= plan.overlapDurationMs -> 1.0; else -> 0.0 }
             doubleArrayOf(time.toDouble(), 100.0, .2, .2, .01, .01, .1, .1, .1, .3, .3,
-                0.0, .1, if (spike && flag == 0.0) -10.0 else -14.0, -1.0, flag).toList()
+                0.0, .1, if (spike && flag == 0.0) -10.0 else -14.0, peakDbtp, flag).toList()
         }.toDoubleArray()
         return AcousticProbe(1_000, AcousticProbeWindow.decodeNative(packed), AcousticProbeSource.NATIVE_PCM)
     }
 
-    @Test fun laneZeroRunsThreeNativeRepairsBeforeEitherTierBecomesReady() {
+    @Test fun laneZeroCalibratesOnceBeforeEitherTierBecomesReady() {
         for (tier in RendererTier.entries) {
             val pair = pair()
             var state: MixState = MixState.Preparing(PairKey("a", "b"), 4, djLevel = DjLevel.CLUB,
@@ -74,14 +74,13 @@ class NativePreparedSessionVerificationTest {
                     assertTrue("native repair must precede promotion", state is MixState.Preparing)
                     assertTrue("reserved Lane 0 permit", DjmixHeavyJobLock.renderPermit.isHeldByCurrentThread)
                     samples += requireNotNull(candidate.choreography).energyGain.isNotEmpty()
-                    native(candidate, samples.size < 4)
+                    native(candidate, true)
                 })
                 val verified = requireNotNull(manager.verifyNativePair(pair, useNoStemVariant = tier == RendererTier.SAFE_TIER0))
                 val plan = requireNotNull(verified.transitionPlanV1)
-                assertEquals(listOf(false, true, true, true), samples)
-                assertEquals(3, plan.acousticVerification!!.repairPasses)
+                assertEquals(listOf(false), samples)
+                assertEquals(1, plan.acousticVerification!!.repairPasses)
                 assertEquals(AcousticProbeSource.NATIVE_PCM, plan.acousticVerification!!.source)
-                assertTrue(plan.acousticVerification!!.unavailableEvidence.isEmpty())
                 state = MixMachine.reduce(state, MixEvent.RendererPrepared(plan.planId, 4,
                     usedNoStemVariant = tier == RendererTier.SAFE_TIER0, tier = tier, verifiedPlan = plan)).first
                 assertTrue(state is MixState.Ready)
@@ -91,15 +90,15 @@ class NativePreparedSessionVerificationTest {
         }
     }
 
-    @Test fun nativeFailureRefusesReadinessRatherThanAttachingSimulation() {
+    @Test fun nativeClippingRefusesReadinessRatherThanAttachingSimulation() {
         val pair = pair()
         var probes = 0
         val reasons = mutableListOf<String>()
         Host(pair).use { host ->
-            val manager = PreparedSessionManager(host, AcousticProbeProvider { _, p -> probes++; native(p, true) })
+            val manager = PreparedSessionManager(host, AcousticProbeProvider { _, p -> probes++; native(p, false, -.5) })
             assertNull(manager.verifyNativePair(pair, true) { reasons += it })
-            assertEquals(4, probes)
-            assertTrue(reasons.single().startsWith("native_acoustic_verification:"))
+            assertEquals(1, probes)
+            assertTrue(reasons.single().startsWith("native_acoustic_verification:native_peak_clipping:"))
             assertNull(host.stateFlow.value!!.preparedSession)
         }
     }
@@ -114,8 +113,10 @@ class NativePreparedSessionVerificationTest {
         }
     }
 
-    @Test fun initialProductionPlanningDefersSimulationUntilPcmExists() {
-        assertNull(pair().transitionPlanV1!!.acousticVerification)
+    @Test fun initialProductionPlanningCanRankButDoesNotClaimNativePcmEvidence() {
+        val report = requireNotNull(pair().transitionPlanV1!!.acousticVerification)
+        assertEquals(AcousticProbeSource.ENVELOPE_SIMULATION, report.source)
+        assertEquals(0, report.repairPasses)
     }
 
     @Test fun fourBarVariantRebuildsConcreteClockAndRunsFreshNativeVerification() {

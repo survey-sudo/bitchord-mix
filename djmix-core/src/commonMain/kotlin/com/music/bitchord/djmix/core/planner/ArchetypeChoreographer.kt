@@ -63,7 +63,7 @@ object ArchetypeChoreographer {
         limit: Int,
         refusal: Pair<RefusalReason, String>?,
     ): TransitionPortfolio {
-        if (request.djLevel == DjLevel.FESTIVAL) {
+        if (request.djLevel != DjLevel.SUBTLE) {
             return requireNotNull(ClubEnginePlanner.portfolio(request, catalog, limit))
         }
         if (limit == 0) return TransitionPortfolio(emptyList())
@@ -87,7 +87,7 @@ object ArchetypeChoreographer {
         val softFloor = fallback?.let { synthesize(request, it, Vc108Choreography(DjTechnique.BREATH_CROSSFADE)) }
         // Preserve the short breath first. A quiet real intro may need more
         // outgoing support, still below the 1.5s unmitigated vocal-clash limit.
-        val supportedBreaths = if (request.djLevel == DjLevel.SUBTLE) listOf(1_000L, 1_400L).flatMap { support ->
+        val supportedBreaths = if (request.djLevel == DjLevel.SUBTLE) listOf(2_500L, 3_500L).flatMap { support ->
             listOfNotNull(fallback?.let { synthesize(request, it, Vc108Choreography(DjTechnique.BREATH_CROSSFADE), support) },
                 preferredBridge?.let { synthesize(request, it, Vc108Choreography(DjTechnique.DUB_ECHO_FREEZE,
                     harmonicWash = true, nativeDrop = true), support) })
@@ -113,21 +113,19 @@ object ArchetypeChoreographer {
                 }
                 arcPenalty + personality
             }
-        val seen = mutableSetOf<Triple<DjTechnique?, Long, Long>>()
-        val creative = mutableListOf<TransitionPlanV1>()
-        for (candidate in candidates) {
-            if (ForbiddenFxGuard.modeRefusal(request.djLevel, candidate.recipeId, candidate.choreography?.technique) != null) continue
-            val verified = if (request.deferAcousticVerification && request.acousticProbeProvider == null) candidate
-                else AcousticMixVerifier.verifyWithRepair(request, candidate)
-            if (!request.deferAcousticVerification && verified.acousticVerification?.passed != true) continue
-            if (!seen.add(Triple(verified.choreography?.technique, verified.frozenExitMs, verified.frozenEntryMs))) continue
-            creative += verified
-            if (creative.size >= limit) break
-        }
-        val winners = creative.take(limit)
+        val scored = candidates.asSequence()
+            .filter { ForbiddenFxGuard.modeRefusal(request.djLevel, it.recipeId, it.choreography?.technique) == null }
+            .distinctBy { Triple(it.choreography?.technique, it.frozenExitMs, it.frozenEntryMs) }
+            .map { AcousticMixVerifier.verifyWithRepair(request, it) }
+            .filter { it.acousticVerification?.hardDefects.isNullOrEmpty() }
+            .toList()
+        val organicExit = (request.outTrack.durationMs * .82)..(request.outTrack.durationMs * .94)
+        val winners = scored.filter { it.frozenExitMs.toDouble() in organicExit }.ifEmpty { scored }
+            .map { it.copy(tasteAdjustment = PairPlanner.tasteAdjustment(request, it.recipeId)) }
+            .sortedByDescending { (it.acousticVerification?.qualityScore ?: .5) + it.tasteAdjustment }.take(limit)
         return if (winners.isNotEmpty()) TransitionPortfolio(winners) else TransitionPortfolio(emptyList(),
             refusal?.first ?: RefusalReason.CHOREOGRAPHY_UNAVAILABLE,
-            refusal?.second ?: "No vc108 candidate passed the acoustic gates")
+            refusal?.second ?: "No mode-compatible placement without a measured acoustic defect")
     }
 
     private fun decorate(request: PlannerRequest, plan: TransitionPlanV1, recipe: RecipeCatalogEntry): TransitionPlanV1? {
@@ -164,14 +162,14 @@ object ArchetypeChoreographer {
     }
 
     private fun synthesize(request: PlannerRequest, recipe: RecipeCatalogEntry, move: Vc108Choreography,
-        minimumOverlapMs: Long = 600): TransitionPlanV1? {
+        minimumOverlapMs: Long = 3_000): TransitionPlanV1? {
         val out = request.outTrack
         val incoming = request.inTrack
         val bar = TrackSignalOps.barDurationMs(out)
         val overlap = if (move.technique == DjTechnique.APPROACH_TEMPO_RAMP) {
             TrackSignalOps.barDurationMs(incoming) * 2
         } else if (request.djLevel == DjLevel.CLUB) TrackSignalOps.barDurationMs(incoming) * 8
-        else maxOf(minimumOverlapMs, TrackSignalOps.beatDurationMs(incoming))
+        else maxOf(2_500L, minimumOverlapMs, TrackSignalOps.beatDurationMs(incoming))
         val approach = (move.approachSeconds * 1000).roundToLong()
         val leadSourceMs = (approach * (1.0 + move.outgoingRate) / 2).roundToLong()
         val span = approach + overlap
@@ -185,7 +183,8 @@ object ArchetypeChoreographer {
         val breath = move.technique == DjTechnique.BREATH_CROSSFADE
         val landmarks = if (breath || move.technique == DjTechnique.DUB_ECHO_FREEZE) phrases + downbeats + latestLanding
             else downbeats + phrases
-        val landing = landmarks.firstOrNull { time ->
+        val organicExit = (out.durationMs * .82 + leadSourceMs)..(out.durationMs * .94 + leadSourceMs)
+        val landing = (landmarks.filter { it.toDouble() in organicExit } + landmarks).distinct().firstOrNull { time ->
             time in earliestLanding..latestLanding && !request.outgoingPhraseAt(time).exitBlocked &&
                 !request.outgoingPhraseAt(time + (overlap * move.outgoingRate).roundToLong()).exitBlocked
         } ?: return null
@@ -305,7 +304,7 @@ object ArchetypeChoreographer {
                 val trim = (request.outTrack.loudSectionP90Lufs - request.inTrack.loudSectionP90Lufs)
                     .takeIf { it.isFinite() }?.coerceIn(-9f, 9f) ?: 0f
                 move = move.copy(deckBAutoTrimDb = trim)
-                if (dip > 3.0) {
+                if (dip > 5.0) {
                     val start = (candidate.approachMs.roundToLong() + 16 * beat).coerceAtMost(candidate.overlapDurationMs - beat)
                     move = move.copy(bedCarry = InstrumentalBedCarry(start.coerceAtLeast(0), 16))
                     candidate = candidate.copy(recipeParams = candidate.recipeParams + ("clubEngine" to 1.0))
@@ -316,23 +315,6 @@ object ArchetypeChoreographer {
                         energyCompensationDb = (move.energyCompensationDb - 1.5).coerceAtLeast(-6.0))
                     actions += "G4: wet FX return -3 dB; tightened equal-power overlap; rechecked Deck B trim"
                 }
-            }
-        }
-        if (report.gates[AcousticGate.G5_KICK_LOCK] == false && (report.metrics["kickLagSpreadMs"] ?: 0.0) <= 12) {
-            val lag = report.metrics["kickLagMs"] ?: 0.0
-            move = move.copy(incomingSourceNudgeMs = move.incomingSourceNudgeMs - lag)
-            candidate = candidate.copy(recipeParams = candidate.recipeParams + ("clubEngine" to 1.0))
-            actions += "G5: exact ${-lag} ms sample offset on incoming advancing knot"
-        } else if (report.gates[AcousticGate.G5_KICK_LOCK] == false) {
-            val technique = when (request.djLevel) {
-                DjLevel.FESTIVAL -> DjTechnique.LOOP_ROLL_DROP_SLAM
-                DjLevel.CLUB -> DjTechnique.DUB_ECHO_FREEZE
-                DjLevel.SUBTLE -> DjTechnique.CLEAN_PHRASE_HANDOVER
-            }
-            ClubEnginePlanner.pivot(request, candidate, technique)?.let {
-                candidate = it
-                move = requireNotNull(it.choreography)
-                actions += "G5: non-constant drift; sideways pivot to $technique"
             }
         }
         if (report.gates[AcousticGate.G6_HARMONY] == false) {

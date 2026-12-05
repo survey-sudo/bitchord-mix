@@ -52,8 +52,7 @@ class SongALyricAndVc105RackTest {
                 StemKind.entries.map { StemRegionRef(deck, it, region.trackId, region.startMs, region.endMs, sampleRateHz = f.sr) }
             }
             for (noStem in listOf(false, true)) {
-                val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(
-                    RecipeInterpreter.compileFrozen(
+                val result = RecipeInterpreter.compileFrozen(
                         recipe = recipe,
                         plan = plan,
                         geometry = f.geometry,
@@ -61,13 +60,23 @@ class SongALyricAndVc105RackTest {
                         inRegion = f.region(DeckTarget.IN),
                         stems = stems,
                         useNoStemVariant = noStem,
-                    ),
-                ).value
+                    )
+                val modeRefusal = ForbiddenFxGuard.modeRefusal(plan.djLevel, id, plan.choreography?.technique)
+                if (modeRefusal != null) {
+                    assertEquals(modeRefusal, assertIs<MixOutcome.Refused>(result, "$id/noStem=$noStem").detail)
+                    continue
+                }
+                val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(result, "$id/noStem=$noStem: $result").value
                 if (recipe.level == DjLevel.FESTIVAL) {
                     val rack = assertNotNull(script.vc108Rack, "$id must compile the unified flagship rack")
                     assertTrue(rack.unified)
                     assertEquals(id, script.archetypeTechnique?.festivalRecipeId)
-                    assertTrue(rack.outgoing.lanes.map { it.kind.nativeId }.containsAll(listOf(20, 21, 22, 23, 24)))
+                    assertTrue(rack.outgoing.lanes.map { it.kind.nativeId }.containsAll(listOf(20, 21, 22, 23)))
+                    val needsRiser = script.archetypeTechnique?.signatureMove in setOf(
+                        DjTechnique.RISER_BUILD_DROP, DjTechnique.LOOP_ROLL_DROP_SLAM,
+                        DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE,
+                    )
+                    if (needsRiser) assertTrue(rack.outgoing.lanes.any { it.kind.nativeId == 24 && it.values.any { gain -> gain > 0 } })
                     continue
                 }
                 val rack = assertNotNull(script.vc105Rack, "$id (noStem=$noStem) must emit vc105Rack")

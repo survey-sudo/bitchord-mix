@@ -14,7 +14,7 @@ import com.music.bitchord.djmix.core.machine.MixMachine
 import com.music.bitchord.djmix.core.machine.MixState
 import com.music.bitchord.djmix.core.machine.PairKey
 import com.music.bitchord.playback.djmix.PairPreparer
-import com.music.bitchord.playback.djmix.EmergencyCleanHandover
+import com.music.bitchord.playback.djmix.MatchedLoudnessHandover
 import com.music.bitchord.playback.djmix.PrepCoordinator
 import com.music.bitchord.playback.loopmix.LoopMixPort
 import com.music.bitchord.playback.loopmix.LoopMixRenderer
@@ -22,6 +22,7 @@ import com.music.bitchord.playback.loopmix.LoopMixSession
 import com.music.bitchord.playback.smart.BeatSide
 import com.music.bitchord.playback.smart.CountdownStabilizer
 import com.music.bitchord.playback.smart.CurveWindow
+import com.music.bitchord.playback.smart.FilterTransitionVariant
 import com.music.bitchord.playback.smart.LoopMix
 import com.music.bitchord.playback.smart.TrackAnalysis
 import com.music.bitchord.playback.smart.TransitionPlan
@@ -405,9 +406,10 @@ class StuckStateRecoveryTest {
         r.call("tick")
 
         val plan = r.get("lastSmartPlan") as TransitionPlan
-        assertEquals(TransitionStyle.NATURAL, plan.transitionStyle)
-        assertTrue(EmergencyCleanHandover.MODE_FLAG in plan.policyReasons)
-        assertTrue(plan.fadeMs in 1L..EmergencyCleanHandover.MAX_OVERLAP_MS)
+        assertEquals(TransitionStyle.DJ_FILTER, plan.transitionStyle)
+        assertEquals(FilterTransitionVariant.DECLINE, plan.filterVariant)
+        assertTrue(MatchedLoudnessHandover.MODE_FLAG in plan.policyReasons)
+        assertTrue(plan.fadeMs in MatchedLoudnessHandover.MIN_CROSSFADE_MS..MatchedLoudnessHandover.MAX_CROSSFADE_MS)
         assertEquals("ARMING", r.get("phase").toString())
         assertTrue(r.events("mix.fire").isEmpty())
         r.first.position = (plan.transitionStart * 1000).toLong()
@@ -415,7 +417,8 @@ class StuckStateRecoveryTest {
         val fired = r.events("mix.fire").singleOrNull()
         assertNotNull("Clean handover must fire at the musical end", fired)
         assertTrue(fired!!.contains("\"path\":\"classic\""))
-        assertFalse(fired.contains("Echo") || fired.contains("Filter"))
+        assertTrue(fired, fired.contains("\"filterVariant\":\"DECLINE\""))
+        assertFalse(fired.contains("Echo"))
 
         r.second.position = (plan.incomingCueTime * 1000).toLong() + plan.fadeMs
         r.first.position = (plan.transitionEnd * 1000).toLong()

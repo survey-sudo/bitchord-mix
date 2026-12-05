@@ -19,7 +19,7 @@ class FrozenRecipeCompilerTest {
     fun resetOverrides() = RecipeRegistry.resetOverrides()
 
     @Test
-    fun everyExactCatalogIdCompilesItsOwnRecipeAndBothVariantsOnACompleteFixture() {
+    fun everyExactCatalogIdCompilesBothVariantsOrIsRejectedByItsModeFirewall() {
         val ids = (1..6).map { "S$it" } + (1..9).map { "C$it" } + (1..12).map { "F$it" } + listOf("F_LOOP_CARRY")
         assertEquals(ids, RecipeRegistry.all().map { it.id })
         for (id in ids) {
@@ -33,12 +33,15 @@ class FrozenRecipeCompilerTest {
             for (noStem in listOf(false, true)) {
                 val result = RecipeInterpreter.compileFrozen(recipe, plan, f.geometry,
                     f.region(DeckTarget.OUT), f.region(DeckTarget.IN), stems, noStem)
-                if (id in ForbiddenFxGuard.bannedRecipeIds || !recipe.enabled) {
+                val modeRefusal = ForbiddenFxGuard.modeRefusal(plan.djLevel, id, plan.choreography?.technique)
+                if (modeRefusal != null || !recipe.enabled) {
                     // 1.10-mix+1 / PR-5: banned or disabled recipes are refused at compilation.
                     val refused = assertIs<MixOutcome.Refused>(result, "$id/noStem=$noStem must refuse: $result")
                     assertEquals(RefusalReason.CHOREOGRAPHY_UNAVAILABLE, refused.reason)
                     if (id in ForbiddenFxGuard.bannedRecipeIds) {
                         assertTrue(refused.detail.startsWith("forbidden_effect_family"), refused.detail)
+                    } else if (recipe.enabled) {
+                        assertEquals(modeRefusal, refused.detail)
                     }
                     continue
                 }
@@ -77,19 +80,16 @@ class FrozenRecipeCompilerTest {
 
         val s4 = requireNotNull(RecipeRegistry.builtIn("S4"))
         val selected = f.plan(s4, DjLevel.CLUB)
-        val elevated = assertIs<MixOutcome.Ok<TransitionScriptV1>>(RecipeInterpreter.compileFrozen(s4, selected, f.geometry,
-            f.region(DeckTarget.OUT), f.region(DeckTarget.IN), useNoStemVariant = true)).value
-        assertNull(elevated.fxParams.echo)
-        assertTrue(elevated.envelopes.none { it.kind == EnvelopeKind.ECHO_SEND })
-        assertEquals("freezeExit", elevated.vc105Rack?.profile)
-        assertEquals(0.54, elevated.vc105Rack?.echoWet)
+        val elevated = assertIs<MixOutcome.Refused>(RecipeInterpreter.compileFrozen(s4, selected, f.geometry,
+            f.region(DeckTarget.OUT), f.region(DeckTarget.IN), useNoStemVariant = true))
+        assertEquals("forbidden_mode_move:CLUB:S4:null", elevated.detail)
     }
 
     @Test
     fun frozenRackUsesHostKeysAndActualTimingWhileLegacyScriptsNeedNoRack() {
         val fixture = CanonicalFixture()
         val recipe = requireNotNull(RecipeRegistry.builtIn("S4"))
-        val plan = fixture.plan(recipe, DjLevel.CLUB).copy(
+        val plan = fixture.plan(recipe, DjLevel.SUBTLE).copy(
             incomingKeyCamelot = "8B", outgoingPitchSemitones = -2,
         )
         val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(RecipeInterpreter.compileFrozen(
@@ -140,9 +140,8 @@ class FrozenRecipeCompilerTest {
         assertEquals("recipe_level_ineligible", assertIs<MixOutcome.Refused>(attempt(c6, f.plan(c6, DjLevel.SUBTLE))).detail)
         assertIs<MixOutcome.Refused>(attempt(out = f.region(DeckTarget.OUT).copy(trackId = "not-out")))
         assertIs<MixOutcome.Refused>(attempt(out = f.region(DeckTarget.OUT).copy(sampleRateHz = 44_100)))
-        val f1 = requireNotNull(RecipeRegistry.builtIn("F1"))
-        val missing = attempt(f1, f.plan(f1), FxCapability.entries.toSet() - FxCapability.RISER)
-        assertEquals("capability_missing:RISER", assertIs<MixOutcome.Refused>(missing).detail)
+        val missing = attempt(c6, f.plan(c6), FxCapability.entries.toSet() - FxCapability.PHASER)
+        assertEquals("capability_missing:PHASER", assertIs<MixOutcome.Refused>(missing).detail)
         val missingStem = RecipeInterpreter.compileFrozen(requireNotNull(RecipeRegistry.builtIn("S2")),
             f.plan(requireNotNull(RecipeRegistry.builtIn("S2"))), f.geometry, f.region(DeckTarget.OUT), f.region(DeckTarget.IN))
         assertEquals(RefusalReason.STEM_DUCK_UNAVAILABLE, assertIs<MixOutcome.Refused>(missingStem).reason)
@@ -151,13 +150,18 @@ class FrozenRecipeCompilerTest {
     @Test
     fun canonicalCompilationNeverExtendsStopOrManufacturesLoopBounds() {
         val f = CanonicalFixture()
-        val c2 = requireNotNull(RecipeRegistry.builtIn("C2"))
-        val plan = f.plan(c2).copy(swapDownbeatMs = 76_000)
+        val s3 = requireNotNull(RecipeRegistry.builtIn("S3"))
+        val plan = f.plan(s3).copy(swapDownbeatMs = 76_000)
         val short = f.geometry.copy(out = f.geometry.out.copy(stopAtMixSec = 16.05))
-        val rejected = RecipeInterpreter.compileFrozen(c2, plan, short, f.region(DeckTarget.OUT, short),
+        val compiled = RecipeInterpreter.compileFrozen(s3, plan, short, f.region(DeckTarget.OUT, short),
             f.region(DeckTarget.IN, short), useNoStemVariant = true)
-        assertEquals(RefusalReason.HANDOFF_RENDER_BUDGET, assertIs<MixOutcome.Refused>(rejected).reason)
+        val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(compiled).value
+        assertEquals(short, script.renderGeometry)
         assertEquals(16.05, short.out.stopAtMixSec)
+        val echo = requireNotNull(RecipeRegistry.builtIn("S4"))
+        val rejected = RecipeInterpreter.compileFrozen(echo, f.plan(echo).copy(swapDownbeatMs = 76_000),
+            short, f.region(DeckTarget.OUT, short), f.region(DeckTarget.IN, short), useNoStemVariant = true)
+        assertEquals(RefusalReason.HANDOFF_RENDER_BUDGET, assertIs<MixOutcome.Refused>(rejected).reason)
         val c5 = requireNotNull(RecipeRegistry.builtIn("C5"))
         val noLoop = RecipeInterpreter.compileFrozen(c5, f.plan(c5), f.geometry,
             f.region(DeckTarget.OUT), f.region(DeckTarget.IN), useNoStemVariant = true)

@@ -957,9 +957,9 @@ class PairPreparer(
         ) ?: return null
         val session = sessionManager.buildShadowSession(materialized, noStem) ?: return null
         val report = session.acousticVerifiedPlan?.acousticVerification
-        if (report?.source != com.music.bitchord.djmix.core.contracts.AcousticProbeSource.NATIVE_PCM ||
-            !report.passed || report.unavailableEvidence.isNotEmpty() ||
-            com.music.bitchord.djmix.core.contracts.AcousticGate.entries.any { report.gates[it] != true }) {
+        // vc110: a portfolio alternative is admitted on the same rule as the winner —
+        // measured safety only, never a soft gate or missing evidence.
+        NativeSessionAdmission.refusal(report)?.let {
             sessionManager.closeSessionAsync(session)
             return null
         }
@@ -2206,8 +2206,7 @@ class PairPreparer(
                 cleanHandover = described.overlapCopy == "Clean Handover",
                 portfolioRecipeIds = pair.portfolioCandidates.map { it.recipeId },
                 nativeSessionReady = pair.preparedSession != null && pair.state !in ACTIVE_EXECUTION_STATES &&
-                     planV1?.acousticVerification?.source == com.music.bitchord.djmix.core.contracts.AcousticProbeSource.NATIVE_PCM &&
-                     planV1.acousticVerification?.passed == true,
+                     NativeSessionAdmission.shipSafe(planV1?.acousticVerification),
             )
     }
 

@@ -10,6 +10,7 @@ import com.music.bitchord.djmix.core.contracts.SongStructureV3
 import com.music.bitchord.djmix.core.contracts.StructureSectionV3
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
+import com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -81,45 +82,32 @@ class LastResortRecipeExclusionTest {
     }
 
     @Test
-    fun allPreferredExcludedReturnsTypedRefusalAndNeverRevivesS4_club() {
-        val outcome = PairPlanner.planLastResortMusicalExit(
-            lastResortRequest(DjLevel.CLUB, excludedRecipeIds = setOf("S2", "S1", "C2", "S4", "S5")),
-        )
-        val refused = requireRefused(outcome)
+    fun allClubMovesExcludedReturnsTypedRefusalAndNeverRevivesS4() {
+        assertNoAllowedMoves(DjLevel.CLUB)
+    }
+
+    @Test
+    fun allFestivalMovesExcludedReturnsTypedRefusalAndNeverRevivesS4() {
+        assertNoAllowedMoves(DjLevel.FESTIVAL)
+    }
+
+    private fun assertNoAllowedMoves(level: DjLevel) {
+        val allowedIds = com.music.bitchord.djmix.core.contracts.DjTechnique.entries.mapNotNull { move ->
+            move.trueDjRecipeId.takeIf { ForbiddenFxGuard.modeRefusal(level, it, move) == null }
+        }.toSet()
+        val refused = requireRefused(PairPlanner.planLastResortMusicalExit(lastResortRequest(level, allowedIds)))
         assertEquals(RefusalReason.CHOREOGRAPHY_UNAVAILABLE, refused.reason)
-        assertTrue(refused.detail.contains("No allowed last-resort recipe"), "detail=${refused.detail}")
-        assertTrue(outcome !is MixOutcome.Ok || (outcome as MixOutcome.Ok<TransitionPlanV1>).value.recipeId != "S4")
     }
 
     @Test
-    fun allPreferredExcludedReturnsTypedRefusalAndNeverRevivesS4_festival() {
-        val outcome = PairPlanner.planLastResortMusicalExit(
-            lastResortRequest(DjLevel.FESTIVAL, excludedRecipeIds = setOf("S2", "S1", "C2", "S4", "S5")),
-        )
-        val refused = requireRefused(outcome)
-        assertEquals(RefusalReason.CHOREOGRAPHY_UNAVAILABLE, refused.reason)
-        assertEquals("festival_disallows_last_resort", refused.detail)
-    }
-
-    @Test
-    fun excludedC2StillPicksBeatmatchedS2_club() {
-        val plan = requireOk(
-            PairPlanner.planLastResortMusicalExit(
-                lastResortRequest(DjLevel.CLUB, excludedRecipeIds = setOf("C2")),
-            ),
-        )
-        assertEquals("S2", plan.recipeId)
-        assertTrue(plan.isLastResort)
-    }
-
-    @Test
-    fun excludedC2CannotUnlockFestivalClassicFallback() {
-        val refused = requireRefused(
-            PairPlanner.planLastResortMusicalExit(
-                lastResortRequest(DjLevel.FESTIVAL, excludedRecipeIds = setOf("C2")),
-            ),
-        )
-        assertEquals("festival_disallows_last_resort", refused.detail)
+    fun excludingLegacyC2KeepsBothExpressiveModesOnTheirNormalPlanner() {
+        for (level in listOf(DjLevel.CLUB, DjLevel.FESTIVAL)) {
+            val request = lastResortRequest(level, setOf("C2"))
+            val plan = requireOk(PairPlanner.planLastResortMusicalExit(request))
+            assertEquals(requireOk(PairPlanner.plan(request)), plan)
+            assertTrue(plan.recipeId != "C2" && !plan.isLastResort)
+            assertEquals(null, ForbiddenFxGuard.modeRefusal(level, plan.recipeId, plan.choreography?.technique))
+        }
     }
 
     @Test
@@ -134,71 +122,43 @@ class LastResortRecipeExclusionTest {
     }
 
     @Test
-    fun excludedS4ChoosesBeatmatchedS2_clubAndFestival() {
-        val club = requireOk(
-            PairPlanner.planLastResortMusicalExit(
-                lastResortRequest(DjLevel.CLUB, excludedRecipeIds = setOf("S4")),
-            ),
-        )
-        assertEquals("S2", club.recipeId)
-
-        val festival = requireRefused(
-            PairPlanner.planLastResortMusicalExit(
-                lastResortRequest(DjLevel.FESTIVAL, excludedRecipeIds = setOf("S4")),
-            ),
-        )
-        assertEquals("festival_disallows_last_resort", festival.detail)
+    fun excludingS4DoesNotChangeEitherExpressiveModeWinner() {
+        for (level in listOf(DjLevel.CLUB, DjLevel.FESTIVAL)) {
+            val request = lastResortRequest(level)
+            val normal = requireOk(PairPlanner.planLastResortMusicalExit(request))
+            val excluded = requireOk(PairPlanner.planLastResortMusicalExit(request.copy(excludedRecipeIds = setOf("S4"))))
+            assertEquals(normal, excluded)
+            assertTrue(excluded.choreography?.beatMatched == true)
+        }
     }
 
     @Test
-    fun emptyExclusionsPreservesBeatmatchedFirstChoice() {
+    fun emptyExclusionsPreserveSubtleBeatmatchedFirstChoice() {
         val subtle = requireOk(PairPlanner.planLastResortMusicalExit(lastResortRequest(DjLevel.SUBTLE, emptySet())))
         assertEquals("S2", subtle.recipeId)
 
-        val club = requireOk(PairPlanner.planLastResortMusicalExit(lastResortRequest(DjLevel.CLUB, emptySet())))
-        assertEquals("S2", club.recipeId)
-
-        val festival = requireRefused(PairPlanner.planLastResortMusicalExit(lastResortRequest(DjLevel.FESTIVAL, emptySet())))
-        assertEquals("festival_disallows_last_resort", festival.detail)
+        assertTrue(subtle.isLastResort)
     }
 
     @Test
     fun exactStringIdsAndArbitraryIgnoredStringsRemainExact() {
-        val planWithArbitrary = requireOk(
-            PairPlanner.planLastResortMusicalExit(
-                lastResortRequest(
-                    DjLevel.CLUB,
-                    excludedRecipeIds = setOf("s4", " c2", "C2 ", "S4X", "random", ""),
-                ),
-            ),
-        )
-        assertEquals("S2", planWithArbitrary.recipeId)
-
-        val exactExcluded = requireOk(
-            PairPlanner.planLastResortMusicalExit(
-                lastResortRequest(
-                    DjLevel.CLUB,
-                    excludedRecipeIds = setOf("S2", "S1", "C2", "random", "s4"),
-                ),
-            ),
-        )
-        assertEquals("S4", exactExcluded.recipeId)
+        val request = lastResortRequest(DjLevel.CLUB)
+        val normal = requireOk(PairPlanner.planLastResortMusicalExit(request))
+        val id = normal.recipeId
+        val ignored = setOf(id.lowercase(), " $id", "$id ", "${id}X", "random", "")
+        assertEquals(normal, requireOk(PairPlanner.planLastResortMusicalExit(request.copy(excludedRecipeIds = ignored))))
+        val exact = requireOk(PairPlanner.planLastResortMusicalExit(request.copy(excludedRecipeIds = ignored + id)))
+        assertTrue(exact.recipeId != id)
+        assertEquals(null, ForbiddenFxGuard.modeRefusal(request.djLevel, exact.recipeId, exact.choreography?.technique))
     }
 
     @Test
-    fun excludedS4WithC2AlsoExcludedStillPicksBeatmatchedS2_clubFestival() {
-        val club = requireOk(
-            PairPlanner.planLastResortMusicalExit(
-                lastResortRequest(DjLevel.CLUB, excludedRecipeIds = setOf("C2", "S4")),
-            ),
-        )
-        assertEquals("S2", club.recipeId)
-
-        val festival = requireRefused(
-            PairPlanner.planLastResortMusicalExit(
-                lastResortRequest(DjLevel.FESTIVAL, excludedRecipeIds = setOf("C2", "S4")),
-            ),
-        )
-        assertEquals("festival_disallows_last_resort", festival.detail)
+    fun expressiveFallbackHonorsMinimumExitEvenWhenLegacyMovesAreExcluded() {
+        for (level in listOf(DjLevel.CLUB, DjLevel.FESTIVAL)) {
+            val request = lastResortRequest(level, setOf("C2", "S4")).copy(minExitMs = 110_000)
+            val plan = requireOk(PairPlanner.planLastResortMusicalExit(request))
+            assertTrue(plan.frozenExitMs >= 110_000 && plan.choreography?.beatMatched == true)
+            assertEquals(null, ForbiddenFxGuard.modeRefusal(level, plan.recipeId, plan.choreography?.technique))
+        }
     }
 }

@@ -74,6 +74,6 @@ internal object LoopQualification {
             recordPreparedGeometryFailure(error)
             return "prepared_invalid_geometry"
         }
-        return PlaybackGeometryQualification.preparedCoverageRefusal(plan, sampleRate, out, inn, outAnalysis, bounds)
+        return PlaybackGeometryQualification.preparedCoverageRefusal(plan, sampleRate, out, inn, outAnalysis, bounds, inAnalysis)
     }
 }

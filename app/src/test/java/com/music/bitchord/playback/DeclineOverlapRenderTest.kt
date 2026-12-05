@@ -11,7 +11,7 @@ import com.music.bitchord.data.settings.TrackAnalysisState
 import com.music.bitchord.playback.audio.AudioBlock
 import com.music.bitchord.playback.loopmix.LoopMixRenderer
 import com.music.bitchord.playback.djmix.BailFallbackHandler
-import com.music.bitchord.playback.djmix.EmergencyCleanHandover
+import com.music.bitchord.playback.djmix.MatchedLoudnessHandover
 import com.music.bitchord.playback.smart.DjEffect
 import com.music.bitchord.playback.smart.EnergySample
 import com.music.bitchord.playback.smart.FilterTransitionVariant
@@ -265,7 +265,7 @@ class DeclineOverlapRenderTest {
             r.second.position = maxOf(r.second.position, 36_000L)
             r.tick()
             assertEquals("IDLE", r.phase)
-            r.assertCleanPlanFor("B")
+            r.assertMatchedCrossfadePlan("B")
             // vc104: the classic fallback publishes no smart-planner decision; when a smart
             // decision exists it must still name the freshly planned pair.
             val evidence = TransitionEvidenceCache.recent(1).singleOrNull()
@@ -273,7 +273,7 @@ class DeclineOverlapRenderTest {
                 assertEquals("B", evidence.outId)
                 assertEquals("C", evidence.inId)
             } else {
-                assertTrue((r.get("lastSmartPlan") as TransitionPlan).reason.startsWith("clean-handover:"))
+                assertTrue((r.get("lastSmartPlan") as TransitionPlan).reason.startsWith("matched-loudness:"))
             }
             r.assertTicker()
         }
@@ -331,7 +331,7 @@ class DeclineOverlapRenderTest {
             r.second.exactClock = false
             r.second.position = maxOf(r.second.position, 36_000L)
             r.tick()
-            r.assertCleanPlanFor("B")
+            r.assertMatchedCrossfadePlan("B")
             r.assertTicker()
         }
     }
@@ -374,7 +374,7 @@ class DeclineOverlapRenderTest {
 
             AppSettings.smartFadeEnabled.value = true
             r.tick()
-            r.assertCleanPlanFor("A", "ARMING") // re-enable may arm only the bounded safe plan
+            r.assertMatchedCrossfadePlan("A", "ARMING") // re-enable may arm only the bounded safe plan
             r.assertTicker()
         }
 
@@ -415,7 +415,7 @@ class DeclineOverlapRenderTest {
 
             r.first.player.play()
             r.tick()
-            r.assertCleanPlanFor("A", "ARMING") // resume may arm only the bounded safe plan
+            r.assertMatchedCrossfadePlan("A", "ARMING") // resume may arm only the bounded safe plan
             r.assertTicker()
         }
     }
@@ -563,7 +563,7 @@ class DeclineOverlapRenderTest {
             r.wallMs += 400L
             r.tick()
             assertEquals("IDLE", r.phase)
-            r.assertCleanPlanFor("A") // a user seek does not inherit failed-native recovery
+            r.assertMatchedCrossfadePlan("A") // a user seek does not inherit failed-native recovery
             assertFalse(AppSettings.automixStatus.value?.headline?.contains("Replanning") == true)
             r.assertTicker()
         }
@@ -700,7 +700,7 @@ class DeclineOverlapRenderTest {
             if (probe == Probe.PHASE_CONTROL) {
                 assertNotNull("a qualified compatible blend keeps its normal priority", r.controller.plannedTransitionFor("B"))
                 assertEquals(TransitionStyle.DJ_BLEND, (r.get("lastSmartPlan") as TransitionPlan).transitionStyle)
-            } else r.assertCleanPlanFor("B")
+            } else r.assertMatchedCrossfadePlan("B")
             // vc104: the classic fallback publishes no smart-planner decision; when a smart
             // decision exists it must still name the freshly planned pair.
             val evidence = TransitionEvidenceCache.recent(1).singleOrNull()
@@ -709,7 +709,7 @@ class DeclineOverlapRenderTest {
                 assertEquals("C", evidence.inId)
             } else {
                 val reason = (r.get("lastSmartPlan") as TransitionPlan).reason
-                assertTrue(reason, reason.startsWith(if (probe == Probe.PHASE_CONTROL) "classic:" else "clean-handover:"))
+                assertTrue(reason, reason.startsWith(if (probe == Probe.PHASE_CONTROL) "classic:" else "matched-loudness:"))
             }
             assertEquals(TrackAnalysisState.ANALYSED, AppSettings.smartAnalysis.value.next)
             assertEquals(listOf("A->B"), r.handoffs)
@@ -833,19 +833,20 @@ class DeclineOverlapRenderTest {
         fun get(name: String): Any? = CrossfadeController::class.java.getDeclaredField(name)
             .apply { isAccessible = true }.get(controller)
 
-        fun assertCleanPlanFor(id: String, expectedPhase: String = "IDLE") {
-            assertNotNull("the next pair keeps a bounded clean handover", controller.plannedTransitionFor(id))
+        fun assertMatchedCrossfadePlan(id: String, expectedPhase: String = "IDLE") {
+            assertNotNull("the next pair keeps a bounded matched-loudness crossfade", controller.plannedTransitionFor(id))
             val next = get("lastSmartPlan") as TransitionPlan
-            assertEquals(TransitionStyle.NATURAL, next.transitionStyle)
-            assertTrue(EmergencyCleanHandover.MODE_FLAG in next.policyReasons)
-            assertTrue(next.fadeMs in 0L..EmergencyCleanHandover.MAX_OVERLAP_MS)
+            assertEquals(TransitionStyle.DJ_FILTER, next.transitionStyle)
+            assertEquals(FilterTransitionVariant.DECLINE, next.filterVariant)
+            assertTrue(MatchedLoudnessHandover.MODE_FLAG in next.policyReasons)
+            assertTrue(next.fadeMs in MatchedLoudnessHandover.MIN_CROSSFADE_MS..MatchedLoudnessHandover.MAX_CROSSFADE_MS)
             assertEquals(0.0, next.echoSeconds, 0.0)
             assertEquals(DjEffect.NONE, next.djEffect)
             assertEquals(expectedPhase, phase)
             if (expectedPhase == "ARMING") {
                 val armed = get("planInFlight") as TransitionPlan
-                assertTrue(EmergencyCleanHandover.MODE_FLAG in armed.policyReasons)
-                assertTrue(armed.fadeMs <= EmergencyCleanHandover.MAX_OVERLAP_MS)
+                assertTrue(MatchedLoudnessHandover.MODE_FLAG in armed.policyReasons)
+                assertTrue(armed.fadeMs <= MatchedLoudnessHandover.MAX_CROSSFADE_MS)
             }
         }
 
@@ -887,7 +888,7 @@ class DeclineOverlapRenderTest {
             assertTrue(plan.fadeMs > 0L)
             if (compatible) return plan
             assertTrue("production must forbid the legacy dual-tempo overlap",
-                EmergencyCleanHandover.MODE_FLAG in plan.policyReasons)
+                MatchedLoudnessHandover.MODE_FLAG in plan.policyReasons)
             return BailFallbackHandler.selectClassicRecoveryPlan(
                 analyses.getValue("A"), analyses.getValue("B"),
                 bothAnalyzed = true, coarseDecline = true, recoveryRequired = true,

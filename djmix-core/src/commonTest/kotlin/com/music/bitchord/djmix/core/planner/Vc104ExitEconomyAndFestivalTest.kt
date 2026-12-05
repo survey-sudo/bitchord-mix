@@ -2,6 +2,7 @@ package com.music.bitchord.djmix.core.planner
 
 import com.music.bitchord.djmix.core.contracts.AnalysisLevel
 import com.music.bitchord.djmix.core.contracts.DjLevel
+import com.music.bitchord.djmix.core.contracts.DjTechnique
 import com.music.bitchord.djmix.core.contracts.DropEventV3
 import com.music.bitchord.djmix.core.contracts.MixOutcome
 import com.music.bitchord.djmix.core.contracts.PhraseBoundaryV3
@@ -281,7 +282,8 @@ class Vc104ExitEconomyAndFestivalTest {
             assertEquals(RefusalReason.CHOREOGRAPHY_UNAVAILABLE, refused.reason)
         }
 
-        assertIs<MixOutcome.Refused>(PairPlanner.plan(request(out, inn, DjLevel.FESTIVAL), listOf(recipe("S2"))))
+        val sculpted = plan(PairPlanner.plan(request(out, inn, DjLevel.FESTIVAL), listOf(recipe("S2"))))
+        assertTrue(sculpted.choreography?.technique in setOf(DjTechnique.LR4_BASS_SWAP, DjTechnique.MUFFLE_FILTER_OPEN))
 
         // Low grid confidence cannot unlock a passive Festival fallback.
         val ambient = PairPlanner.plan(

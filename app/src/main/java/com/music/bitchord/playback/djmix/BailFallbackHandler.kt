@@ -188,6 +188,7 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost) {
                 failedPlan = failedPlan,
                 configuredFadeMs = configuredFadeMs(),
                 reason = reason,
+                crossfadeMs = levelCrossfadeMs(),
             )
             if (forbiddenClubGapless(currentAnalysis, nextAnalysis, decision.overlapMs)) {
                 classicFallbackReason = "club_rejects_gapless:$reason"
@@ -196,10 +197,10 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost) {
                 player.pauseAtEndOfMediaItems = false
                 return
             }
-            if (decision.cleanHandover) {
-                check(decision.overlapMs <= EmergencyCleanHandover.MAX_OVERLAP_MS)
-                check(decision.plan.transitionStyle != TransitionStyle.EQUAL_POWER)
-                classicFallbackReason = "clean-handover:${decision.overlapMs}ms:$reason"
+            if (decision.matchedLoudnessCrossfade) {
+                check(decision.overlapMs in 0L..MatchedLoudnessHandover.MAX_CROSSFADE_MS)
+                classicFallbackReason =
+                    "matched-loudness:${decision.overlapMs}ms:${decision.loudnessTrimDb}dB:$reason"
             }
             lastSmartPlan = decision.plan
             lastSmartPlanStartMs = decision.startMs
@@ -207,10 +208,11 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost) {
             acceptRoute(
                 decision.plan,
                 classicRouteFields(decision.plan) + mapOf(
-                    "technique" to if (decision.cleanHandover) "clean-handover" else "classic",
+                    "technique" to if (decision.matchedLoudnessCrossfade) "matched-loudness-crossfade" else "classic",
                     "overlapMs" to decision.overlapMs,
                     "mode" to decision.mode,
-                    "cleanHandover" to decision.cleanHandover,
+                    "matchedLoudnessCrossfade" to decision.matchedLoudnessCrossfade,
+                    "loudnessTrimDb" to decision.loudnessTrimDb,
                     "simultaneousBeatOverlapMs" to decision.simultaneousBeatOverlapMs,
                 ),
             )
@@ -219,7 +221,7 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost) {
                 analysisState, decision.plan, true,
             )
 
-            val readyToMark = (failedPlan != null || decision.cleanHandover ||
+            val readyToMark = (failedPlan != null || decision.matchedLoudnessCrossfade ||
                 (analysisState.current == TrackAnalysisState.ANALYSED && analysisState.next in MEASURED_ENOUGH_TO_ENTER_ON)) &&
                 (nowMs() >= scrubSettledAtMs || duration - posMs <= 5_000L)
             AppSettings.smartTransitionWindow.value = if (readyToMark && decision.startMs < duration && duration > 0L) {
@@ -244,8 +246,15 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost) {
                 playbackRate = decision.plan.incomingPlaybackRate,
                 outgoingRate = decision.plan.outgoingPlaybackRate,
                 beatMs = (decision.beatSec * 1000.0).roundToLong(),
-                renderStyle = if (decision.cleanHandover) {
-                    RideSpec(style = TransitionStyle.NATURAL, bassSwap = false, advanced = false, beats = 0.0)
+                renderStyle = if (decision.matchedLoudnessCrossfade) {
+                    // vc110 last resort: the bounded-decline carve over 2.5–4.0 s. The
+                    // outgoing fader falls early and the incoming one rises late, so the
+                    // two loud regions never coincide, and the loudness processor keeps
+                    // each deck at its own measured level — no 250 ms slam, no level jump.
+                    RideSpec(
+                        style = TransitionStyle.DJ_FILTER, bassSwap = false, filterSweep = 1.0,
+                        filterVariant = FilterTransitionVariant.DECLINE, advanced = true, beats = 0.0,
+                    )
                 } else {
                     renderFor(decision.plan, true)
                 },
@@ -460,6 +469,7 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost) {
                 failedPlan = (mixExecutor.currentState() as? MixState.Failed)?.plan,
                 configuredFadeMs = configuredFadeMs(),
                 reason = reason,
+                crossfadeMs = levelCrossfadeMs(),
             )
             if (forbiddenClubGapless(outAnalysis, inAnalysis, decision.overlapMs)) {
                 classicFallbackReason = "club_rejects_gapless:$reason"
@@ -468,12 +478,22 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost) {
                 player.pauseAtEndOfMediaItems = false
                 return false
             }
-            if (decision.cleanHandover) {
-                classicFallbackReason = "clean-handover:${decision.overlapMs}ms:$reason"
+            if (decision.matchedLoudnessCrossfade) {
+                classicFallbackReason =
+                    "matched-loudness:${decision.overlapMs}ms:${decision.loudnessTrimDb}dB:$reason"
                 lastFireFallbackReason = reason
                 lastSmartPlan = decision.plan
                 lastSmartPlanStartMs = player.currentPosition
-                pairPreparer?.recordWatchdog(outItem.mediaId, inItem.mediaId, reason, path = "clean-handover")
+                pairPreparer?.recordWatchdog(outItem.mediaId, inItem.mediaId, reason, path = "matched-loudness-crossfade")
+                acceptRoute(
+                    decision.plan,
+                    classicRouteFields(decision.plan) + mapOf(
+                        "technique" to "matched-loudness-crossfade",
+                        "overlapMs" to decision.overlapMs,
+                        "mode" to decision.mode,
+                        "loudnessTrimDb" to decision.loudnessTrimDb,
+                    ),
+                )
                 val began = begin(
                     fade = decision.overlapMs,
                     endMs = decision.outEndMs,
@@ -482,7 +502,10 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost) {
                     playbackRate = 1.0,
                     outgoingRate = 1.0,
                     beatMs = 0L,
-                    renderStyle = RideSpec(style = TransitionStyle.NATURAL, bassSwap = false, advanced = false, beats = 0.0),
+                    renderStyle = RideSpec(
+                        style = TransitionStyle.DJ_FILTER, bassSwap = false, filterSweep = 1.0,
+                        filterVariant = FilterTransitionVariant.DECLINE, advanced = true, beats = 0.0,
+                    ),
                     plan = decision.plan,
                 )
                 if (began && standby().playbackState == Player.STATE_READY) driveArming()
@@ -567,6 +590,13 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost) {
     private fun forbiddenClubGapless(outgoing: TrackAnalysis, incoming: TrackAnalysis, overlapMs: Long): Boolean =
         AppSettings.automixDjLevel.value == com.music.bitchord.playback.smart.choreo.DjLevel.CLUB && overlapMs <= 300 &&
             minOf(outgoing.beatConfidence, incoming.beatConfidence) >= .30
+
+    /** vc110: the last-resort crossfade is always long enough to be musical, per mode. */
+    private fun levelCrossfadeMs(): Long = when (AppSettings.automixDjLevel.value) {
+        com.music.bitchord.playback.smart.choreo.DjLevel.SUBTLE -> 2_500L
+        com.music.bitchord.playback.smart.choreo.DjLevel.CLUB -> 3_000L
+        com.music.bitchord.playback.smart.choreo.DjLevel.FESTIVAL -> 4_000L
+    }
 
     fun bail(force: Boolean = false) {
         with(host) {

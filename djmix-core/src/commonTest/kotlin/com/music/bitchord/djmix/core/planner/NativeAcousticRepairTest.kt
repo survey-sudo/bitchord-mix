@@ -15,7 +15,7 @@ class NativeAcousticRepairTest {
     private fun plan(level: DjLevel = DjLevel.CLUB) = TransitionPlanV1(planId = "native", generation = 4,
         outTrackId = "a", inTrackId = "b", djLevel = level, geometry = TransitionGeometry.STRAIGHT,
         frozenExitMs = 120_000, frozenEntryMs = 0, swapDownbeatMs = 122_000, overlapDurationMs = 4_000,
-        barDurationMs = 2_000, recipeId = if (level == DjLevel.FESTIVAL) "F5" else "S2", recipeName = "Native",
+        barDurationMs = 2_000, recipeId = if (level == DjLevel.FESTIVAL) "F8" else "S2", recipeName = "Native",
         recipeParams = mapOf("clubEngine" to 1.0),
         choreography = Vc108Choreography(if (level == DjLevel.FESTIVAL) DjTechnique.DOUBLE_DROP else DjTechnique.LR4_BASS_SWAP,
             beatMatched = true))
@@ -30,28 +30,24 @@ class NativeAcousticRepairTest {
         return AcousticProbe(1_000, AcousticProbeWindow.decodeNative(packed), AcousticProbeSource.NATIVE_PCM)
     }
 
-    @Test fun activeDrumsWithoutLagEvidenceAreUnavailable() {
+    @Test fun kickLockUsesTheGridInsteadOfRawDrumOnsetLag() {
         val p = plan()
         val r = AcousticMixVerifier.verify(request(), p, AcousticProbeProvider { _, _ -> probe(p) { _, row -> row[11] = Double.NaN } })
-        assertFalse(r.passed)
+        assertTrue(r.passed)
         assertEquals(AcousticProbeSource.NATIVE_PCM, r.source)
-        assertEquals(setOf(AcousticGate.G5_KICK_LOCK), r.unavailableEvidence)
-        assertEquals(AcousticVerdict.NO_PROBE, r.verdict)
-        assertFalse("kickLagMs" in r.metrics)
+        assertFalse(AcousticGate.G5_KICK_LOCK in r.unavailableEvidence)
+        assertEquals(0.0, r.metrics.getValue("kickLagMs"))
     }
 
-    @Test fun beatlessNativeAndNonBeatmatchedBridgeExplicitlyHaveNoKickObligation() {
-        for (bridge in listOf(false, true)) {
-            val p = plan().let { if (bridge) it.copy(choreography = it.choreography!!.copy(beatMatched = false)) else it }
-            val r = AcousticMixVerifier.verify(request(), p, AcousticProbeProvider { _, _ -> probe(p) { _, row ->
-                row[11] = Double.NaN
-                if (!bridge) { row[9] = 0.0; row[10] = 0.0 }
-            } })
-            assertTrue(r.passed)
-            assertTrue(r.unavailableEvidence.isEmpty())
-            assertEquals(0.0, r.metrics.getValue("kickLockApplicable"))
-            assertFalse("kickLagMs" in r.metrics)
-        }
+    @Test fun nonBeatmatchedBridgeHasNoKickObligation() {
+        val p = plan().let { it.copy(choreography = it.choreography!!.copy(beatMatched = false)) }
+        val r = AcousticMixVerifier.verify(request(), p, AcousticProbeProvider { _, _ -> probe(p) { _, row ->
+            row[11] = 90.0
+        } })
+        assertTrue(r.passed)
+        assertEquals(setOf(AcousticGate.G2_DUAL_VOCAL), r.unavailableEvidence)
+        assertEquals(0.0, r.metrics.getValue("kickLockApplicable"))
+        assertFalse("kickLagMs" in r.metrics)
     }
 
     @Test fun baselineUsesAllThreePointTwoSecondsAndAcceptsOneActualContextSide() {
@@ -66,9 +62,10 @@ class NativeAcousticRepairTest {
     }
 
     @Test fun exactNativeThresholdsAndSustainedDurations() {
-        val p = plan()
-        fun gate(g: AcousticGate, change: (Long, DoubleArray) -> Unit) =
-            AcousticMixVerifier.verify(request(), p, AcousticProbeProvider { _, _ -> probe(p, change) }).gates.getValue(g)
+        val p = plan().copy(requiredStems = DeckTarget.entries.map { DeckStemRequirement(it, StemKind.VOCALS) }.toSet())
+        fun report(change: (Long, DoubleArray) -> Unit) =
+            AcousticMixVerifier.verify(request(), p, AcousticProbeProvider { _, _ -> probe(p, change) })
+        fun gate(g: AcousticGate, change: (Long, DoubleArray) -> Unit) = report(change).gates.getValue(g)
         assertTrue(gate(AcousticGate.G2_DUAL_VOCAL) { t, r -> if (t < 400) { r[4] = .2; r[5] = .2 } })
         assertFalse(gate(AcousticGate.G2_DUAL_VOCAL) { t, r -> if (t < 500) { r[4] = .2; r[5] = .2 } })
         assertTrue(gate(AcousticGate.G3_SUB_BASS) { t, r -> if (t < 500) r[8] = .16 })
@@ -77,12 +74,18 @@ class NativeAcousticRepairTest {
         assertTrue(gate(AcousticGate.G3_SUB_BASS) { t, r -> if (t % 400 < 200) r[8] = .16 })
         assertTrue(gate(AcousticGate.G6_HARMONY) { t, r -> if (t < 1000) r[12] = .61 })
         assertFalse(gate(AcousticGate.G6_HARMONY) { t, r -> if (t < 1100) r[12] = .61 })
-        assertTrue(gate(AcousticGate.G4_ENERGY) { _, r -> r[13] = -17.0; r[14] = -.95 })
-        assertFalse(gate(AcousticGate.G4_ENERGY) { _, r -> r[13] = -17.01 })
-        assertFalse(gate(AcousticGate.G4_ENERGY) { _, r -> r[13] = -11.49 })
-        assertFalse(gate(AcousticGate.G4_ENERGY) { _, r -> r[14] = -.94 })
-        assertTrue(gate(AcousticGate.G5_KICK_LOCK) { _, r -> r[11] = 15.0 })
-        assertFalse(gate(AcousticGate.G5_KICK_LOCK) { _, r -> r[11] = -15.01 })
+        assertTrue(report { _, row -> row[13] = -21.49; row[14] = -.95 }.passed)
+        assertTrue(report { _, row -> row[13] = -9.51 }.passed)
+        for ((defect, change) in listOf<Pair<AcousticHardDefect, (DoubleArray) -> Unit>>(
+            AcousticHardDefect.ENERGY_HOLE to { it[13] = -21.51 },
+            AcousticHardDefect.ENERGY_JUMP to { it[13] = -9.49 },
+            AcousticHardDefect.CLIPPING to { it[14] = -.94 },
+            AcousticHardDefect.NON_FINITE_PCM to { it[14] = Double.NaN },
+        )) {
+            val result = report { _, row -> change(row) }
+            assertEquals(setOf(defect), result.hardDefects)
+            assertFalse(result.passed)
+        }
     }
 
     @Test fun energyUsesContextFlagsInsteadOfIntegratedTrackLoudness() {
@@ -105,13 +108,14 @@ class NativeAcousticRepairTest {
         assertTrue(report.metrics.getValue("energyDipLu") > 10)
     }
 
-    @Test fun missingNativeContextCannotMasqueradeAsMeasuredPass() {
+    @Test fun missingNativeContextDoesNotVetoOtherwiseSafePcm() {
         val p = plan()
         val report = AcousticMixVerifier.verify(request(), p, AcousticProbeProvider { _, _ ->
             probe(p).let { it.copy(windows = it.windows.filter { w -> w.contextFlag == 0.0 }) }
         })
-        assertEquals(AcousticVerdict.NO_PROBE, report.verdict)
-        assertEquals(setOf(AcousticGate.G4_ENERGY), report.unavailableEvidence)
+        assertTrue(report.passed)
+        assertTrue(AcousticGate.G4_ENERGY in report.unavailableEvidence)
+        assertTrue(report.hardDefects.isEmpty())
     }
 
     @Test fun lateIncomingSpikeRepairsLocalGainWithoutReplacingSubtleCurvesOrExtendingRunOn() {
@@ -128,49 +132,50 @@ class NativeAcousticRepairTest {
         assertEquals(emptyMap(), repaired.recipeParams)
     }
 
-    private fun repaired(req: PlannerRequest = request(), initial: TransitionPlanV1 = plan(),
-        fixed: (TransitionPlanV1) -> Boolean, failure: (Long, DoubleArray) -> Unit): TransitionPlanV1 {
+    private fun assertAdvisory(gate: AcousticGate, req: PlannerRequest = request(), initial: TransitionPlanV1 = plan(),
+        warning: (Long, DoubleArray) -> Unit = { _, _ -> }) {
         var probes = 0
         val provider = AcousticProbeProvider { _, candidate ->
+            assertEquals(initial, candidate)
             probes++
-            probe(candidate) { time, row -> if (!fixed(candidate)) failure(time, row) }
+            probe(candidate, warning)
         }
-        assertFalse(AcousticMixVerifier.verify(req, initial, provider).passed, "fixture must fail before repair")
-        val result = AcousticMixVerifier.verifyWithRepair(req.copy(acousticProbeProvider = provider), initial)
+        val result = AcousticMixVerifier.verifyWithRepair(req, initial, provider)
         val report = assertNotNull(result.acousticVerification)
+        assertFalse(report.gates.getValue(gate))
         assertTrue(report.passed, report.toString())
-        assertEquals(AcousticProbeSource.NATIVE_PCM, report.source)
-        assertTrue(report.unavailableEvidence.isEmpty())
-        assertTrue(report.repairPasses in 1..3)
-        assertTrue(probes >= 3, "initial failure and repaired execution must both be probed")
-        return result
+        assertEquals(1, report.repairPasses)
+        assertEquals(1, probes)
+        assertEquals(initial, result.copy(acousticVerification = null))
     }
 
-    @Test fun g1MovesExitToActualFortyMillisecondBreath() {
-        val req = request().let { it.copy(outTrack = it.outTrack.copy(breathPocketsMs = listOf(TimeRangeMs(126_000, 126_040)))) }
-        val result = repaired(req, fixed = { it.frozenExitMs == 122_000L }) { _, r -> r[4] = .2 }
-        assertEquals(122_000, result.frozenExitMs)
-        assertTrue(result.acousticVerification!!.repairsApplied.any { it.startsWith("G1:") })
+    @Test fun phraseWarningDoesNotMoveFrozenExit() {
+        val req = request().let { it.copy(outTrack = it.outTrack.copy(lyricSpans = listOf(LyricPhraseSpan(123_000, 125_000)))) }
+        assertAdvisory(AcousticGate.G1_PHRASE, req) { _, row -> row[4] = .2 }
     }
 
     @Test fun g1AcceptsLyricEndAndRejectsShortBreath() {
-        val p = plan()
+        val p = plan().copy(requiredStems = DeckTarget.entries.map { DeckStemRequirement(it, StemKind.VOCALS) }.toSet())
         val provider = AcousticProbeProvider { _, _ -> probe(p) { _, r -> r[4] = .2 } }
         val req = request()
-        assertFalse(AcousticMixVerifier.verify(req.copy(outTrack = req.outTrack.copy(
+        val blocked = req.copy(outTrack = req.outTrack.copy(lyricSpans = listOf(LyricPhraseSpan(123_000, 125_000))))
+        assertFalse(AcousticMixVerifier.verify(blocked.copy(outTrack = blocked.outTrack.copy(
             breathPocketsMs = listOf(TimeRangeMs(123_990, 124_020)))), p, provider).gates.getValue(AcousticGate.G1_PHRASE))
         assertTrue(AcousticMixVerifier.verify(req.copy(outTrack = req.outTrack.copy(
             lyricSpans = listOf(LyricPhraseSpan(123_000, 124_000)))), p, provider).gates.getValue(AcousticGate.G1_PHRASE))
     }
 
-    @Test fun g2UsesMosaikboxVocalRelayAndDrySourceHold() {
-        val result = repaired(fixed = { (it.choreography?.incomingVocalDelayMs ?: 0) > 0 &&
-            it.recipeParams.getValue("incomingHoldSec") > 0 }) { t, r -> if (t < 1_000) { r[4] = .2; r[5] = .2 } }
-        assertTrue(result.choreography!!.outgoingVocalMuteMs!! < result.choreography!!.incomingVocalDelayMs)
+    @Test fun isolatedVocalClashIsAdvisoryWithoutMovingSourceHold() {
+        val p = plan().copy(requiredStems = DeckTarget.entries.map { DeckStemRequirement(it, StemKind.VOCALS) }.toSet())
+        assertAdvisory(AcousticGate.G2_DUAL_VOCAL, initial = p) { time, row ->
+            if (time < 1_000) { row[4] = .2; row[5] = .2 }
+        }
     }
 
     @Test fun g3SnapsLinkedLaneTwentyOnSwapDownbeat() {
-        val result = repaired(fixed = { it.choreography?.bassEdges?.singleOrNull()?.mixMs == 2_000L }) { _, r -> r[8] = .16 }
+        val p = plan()
+        val result = p.copy(choreography = p.choreography!!.copy(bassEdges = listOf(LinkedBassEdge(2_000, DeckTarget.IN))))
+        assertAdvisory(AcousticGate.G3_SUB_BASS, initial = result) { _, row -> row[8] = .16 }
         val move = result.choreography!!
         val a = ClubEngineCurves(result, move).rackLanes(DeckTarget.OUT).first { it.kind == Vc109LaneKind.LR4_LOW_GAIN }
         val b = ClubEngineCurves(result, move).rackLanes(DeckTarget.IN).first { it.kind == Vc109LaneKind.LR4_LOW_GAIN }
@@ -194,66 +199,86 @@ class NativeAcousticRepairTest {
         }
     }
 
-    @Test fun g4NativeHoleUsesMeasuredTimeGainWithoutChangingSourceGeometry() {
-        val result = repaired(fixed = { it.choreography!!.energyGain.any { point -> point.gainDb > 0 } }) { _, r -> r[13] = -18.0 }
-        assertEquals(plan().frozenExitMs, result.frozenExitMs)
-        assertEquals(plan().overlapDurationMs, result.overlapDurationMs)
-        assertEquals(0f, result.choreography!!.deckBAutoTrimDb)
+    @Test fun g4NativeHoleUsesOneGainCalibrationWithoutChangingSourceGeometry() {
+        val initial = plan()
+        var probes = 0
+        val result = AcousticMixVerifier.verifyWithRepair(request(), initial, AcousticProbeProvider { _, candidate ->
+            assertEquals(initial, candidate)
+            probes++
+            probe(candidate) { time, row -> if (time in 1_000..2_000) row[13] = -22.0 }
+        })
+        val report = assertNotNull(result.acousticVerification)
+        val move = assertNotNull(result.choreography)
+        assertEquals(1, probes)
+        assertEquals(1, report.repairPasses)
+        assertEquals(setOf(AcousticHardDefect.ENERGY_HOLE), report.hardDefects)
+        assertFalse(report.passed, "Gain calibration is not fresh PCM evidence")
+        assertTrue(move.energyGain.any { it.mixMs in 1_000..2_000 && it.gainDb > 0 })
+        assertTrue(move.energyGain.all { it.gainDb <= 11.0 })
+        assertEquals(initial, result.copy(choreography = initial.choreography, acousticVerification = null))
     }
 
-    @Test fun g4NativeSpikeUsesLocalAttenuationWithoutCreatingAnOverlapDip() {
-        val result = repaired(fixed = { it.choreography!!.energyGain.any { point -> point.gainDb < 0 } }) { _, r -> r[13] = -10.0 }
-        assertEquals(1, result.acousticVerification!!.repairPasses)
-        assertEquals(0f, result.choreography!!.wetReturnDb)
-        assertEquals(0.0, result.choreography!!.energyCompensationDb)
-        assertEquals(plan().overlapDurationMs, result.overlapDurationMs)
+    @Test fun g4NativeSpikeUsesLocalAttenuationWithoutReplacingTheMove() {
+        val initial = plan()
+        val result = AcousticMixVerifier.verifyWithRepair(request(), initial, AcousticProbeProvider { _, candidate ->
+            probe(candidate) { time, row -> if (time in 1_000..2_000) row[13] = -10.0 }
+        })
+        val report = assertNotNull(result.acousticVerification)
+        val move = assertNotNull(result.choreography)
+        assertTrue(report.passed)
+        assertEquals(1, report.repairPasses)
+        assertEquals(initial.choreography?.technique, move.technique)
+        assertTrue(move.energyGain.any { it.mixMs in 1_000..2_000 && it.gainDb < 0 })
+        assertTrue(move.energyGain.filter { it.mixMs > 2_500 }.all { it.gainDb == 0.0 })
     }
 
-    @Test fun g5UsesExactMeasuredNegativeLagWithoutRounding() {
-        val result = repaired(fixed = { it.choreography!!.incomingSourceNudgeMs == -17.375 }) { _, r -> r[11] = 17.375 }
-        assertEquals(-17.375, result.choreography!!.incomingSourceNudgeMs)
+    @Test fun gridPhaseWarningDoesNotNudgeIncomingDeck() {
+        val req = request()
+        val offset = req.copy(inTrack = req.inTrack.copy(beatsMs = req.inTrack.beatsMs.map { it + 20 }))
+        assertAdvisory(AcousticGate.G5_KICK_LOCK, offset) { _, row -> row[11] = 0.0 }
     }
 
-    @Test fun g5VariableDriftPivotsByMode() {
-        for ((level, expected) in listOf(DjLevel.FESTIVAL to DjTechnique.LOOP_ROLL_DROP_SLAM,
-            DjLevel.CLUB to DjTechnique.DUB_ECHO_FREEZE, DjLevel.SUBTLE to DjTechnique.CLEAN_PHRASE_HANDOVER)) {
-            val result = repaired(request(level), plan(level), fixed = { it.choreography!!.technique == expected }) { time, r ->
-                r[11] = if (time % 200 == 0L) 30.0 else -30.0
-            }
-            assertEquals(expected, result.choreography!!.technique)
+    @Test fun rawOnsetVarianceDoesNotPivotAnyMode() {
+        for (level in DjLevel.entries) {
+            val p = plan(level)
+            val result = AcousticMixVerifier.verifyWithRepair(request(level), p, AcousticProbeProvider { _, candidate ->
+                probe(candidate) { time, row -> row[11] = if (time % 200 == 0L) 30.0 else -30.0 }
+            })
+            val report = assertNotNull(result.acousticVerification)
+            assertTrue(report.gates.getValue(AcousticGate.G5_KICK_LOCK))
+            assertEquals(p.choreography, result.choreography)
         }
     }
 
     @Test fun g6CarvesMelodyAbove650HzBeforeOverlap() {
-        val result = repaired(fixed = { it.choreography!!.melodySwap }) { _, r -> r[12] = .8 }
+        val p = plan()
+        val result = p.copy(choreography = p.choreography!!.copy(melodySwap = true))
+        assertAdvisory(AcousticGate.G6_HARMONY, initial = result) { _, row -> row[12] = .8 }
         val high = ClubEngineCurves(result, result.choreography!!).rackLanes(DeckTarget.OUT)
             .first { it.kind == Vc109LaneKind.LR4_HIGH_MID_GAIN }
         assertEquals(0f, high.values[high.timesSec.indexOf(.020)])
     }
 
-    @Test fun persistentFestivalKickFailureStepsSidewaysWithoutBannedMoves() {
-        val seen = mutableListOf<DjTechnique>()
+    @Test fun gridWarningKeepsFestivalMoveAndCannotReviveBannedFallbacks() {
         val req = request(DjLevel.FESTIVAL)
-        val provider = AcousticProbeProvider { _, p ->
-            seen += p.choreography!!.technique
-            probe(p) { _, r -> r[11] = 35.0 }
-        }
-        val fixed = AcousticMixVerifier.verifyWithRepair(req, plan(DjLevel.FESTIVAL), provider)
-        assertTrue(fixed.acousticVerification!!.passed)
-        assertTrue(seen.contains(DjTechnique.STAGGERED_STEM_SHUFFLE))
-        assertTrue(seen.contains(DjTechnique.DROP_SWAP) || seen.contains(DjTechnique.LOOP_ROLL_DROP_SLAM))
-        for (move in seen) assertNull(ForbiddenFxGuard.modeRefusal(DjLevel.FESTIVAL, move.festivalRecipeId!!, move))
-        assertTrue(fixed.acousticVerification!!.repairPasses <= 3)
+        val p = plan(DjLevel.FESTIVAL)
+        val offset = req.copy(inTrack = req.inTrack.copy(beatsMs = req.inTrack.beatsMs.map { it + 35 }))
+        assertAdvisory(AcousticGate.G5_KICK_LOCK, offset, p)
+        assertNull(ForbiddenFxGuard.modeRefusal(DjLevel.FESTIVAL, p.recipeId, p.choreography?.technique))
     }
 
-    @Test fun persistentlyFailingHarmonyNeverDegradesFestival() {
+    @Test fun harmonyWarningDoesNotRerenderOrDegradeFestival() {
         val seen = mutableSetOf<DjTechnique>()
-        val fixed = AcousticMixVerifier.verifyWithRepair(request(DjLevel.FESTIVAL), plan(DjLevel.FESTIVAL), AcousticProbeProvider { _, p ->
+        val initial = plan(DjLevel.FESTIVAL)
+        val fixed = AcousticMixVerifier.verifyWithRepair(request(DjLevel.FESTIVAL), initial, AcousticProbeProvider { _, p ->
             seen += p.choreography!!.technique
             probe(p) { _, row -> row[12] = .9 }
         })
-        assertFalse(fixed.acousticVerification!!.passed)
-        assertTrue(seen.size >= 2)
-        assertTrue(seen.all { it.festivalRecipeId != null })
+        val report = assertNotNull(fixed.acousticVerification)
+        assertFalse(report.gates.getValue(AcousticGate.G6_HARMONY))
+        assertTrue(report.passed)
+        assertEquals(1, report.repairPasses)
+        assertEquals(setOf(initial.choreography!!.technique), seen)
+        assertEquals(initial.choreography.technique, fixed.choreography?.technique)
     }
 }

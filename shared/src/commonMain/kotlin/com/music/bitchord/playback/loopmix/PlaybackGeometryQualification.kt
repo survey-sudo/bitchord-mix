@@ -263,6 +263,8 @@ object PlaybackGeometryQualification {
             !plan.outLoops && stop > clock.releaseAt + 1e-6, stop, tailRate, straightRateMode, level)
         val geometry = incomingGeometry(plan, clock, knots)
         val timing = plan.vc108Timing
+        val outLoop = timing?.outgoingLoopSource
+        val inLoop = timing?.incomingLoopSource
         val regionTo = when {
             timing != null -> maxOf(knots.outPositionsSec.maxOrNull()!!,
                 plan.out.loopStart + timing.approachSeconds * (1.0 + timing.outgoingRate) / 2 +
@@ -270,30 +272,45 @@ object PlaybackGeometryQualification {
             straightRateMode != null -> knots.outPositionsSec.maxOrNull()!! + .5
             else -> nominal.outTo
         }
+        val inPlayedEnd = if (timing != null) {
+            val release = timing.incomingLoopReleaseSec ?: plan.incomingHoldSec
+            val start = inLoop?.endInclusive ?: plan.inn.loopStart
+            start + (clock.releaseAt - release).coerceAtLeast(0.0) * timing.incomingRate +
+                (clock.elementAt - clock.releaseAt).coerceAtLeast(0.0) * maxOf(1.0, timing.incomingRate) + .025
+        } else geometry.requiredEnd
+        fun beforeEof(end: Double, analysis: TrackAnalysis?): Double =
+            analysis?.duration?.takeIf { it.isFinite() && it > 0 }?.let { minOf(end, it) } ?: end
+        val outTo = beforeEof(maxOf(regionTo, outLoop?.endInclusive?.plus(.008) ?: 0.0), outAnalysis)
+        val inTo = beforeEof(maxOf(nominal.inTo, geometry.handoverTrack + nominal.inTo - clock.elementTrackTime,
+            inPlayedEnd + 5.2, geometry.handoverTrack + 5.2), inAnalysis)
         return LoopMix.RegionBounds(
-            maxOf(0.0, minOf(nominal.outFrom, plan.out.loopStart - 3.2)),
-            regionTo,
-            maxOf(0.0, nominal.inFrom),
-            maxOf(nominal.inTo, geometry.handoverTrack + nominal.inTo - clock.elementTrackTime,
-                geometry.requiredEnd, geometry.handoverTrack + 5.2),
+            maxOf(0.0, minOf(nominal.outFrom, plan.out.loopStart - 3.2, outLoop?.start ?: Double.POSITIVE_INFINITY)),
+            maxOf(outTo, outLoop?.endInclusive?.plus(.008) ?: if (plan.outLoops) plan.out.loopEnd + .008 else 0.0),
+            maxOf(0.0, minOf(nominal.inFrom, inLoop?.start ?: Double.POSITIVE_INFINITY)),
+            maxOf(inTo, inPlayedEnd, inLoop?.endInclusive?.plus(.008) ?: 0.0),
         )
     }
 
     /** Check prepared PCM after the caller has computed the exact decode bounds. */
     fun preparedCoverageRefusal(
         plan: LoopMix.Plan, sampleRate: Int, out: LoopRegion, inn: LoopRegion,
-        outAnalysis: TrackAnalysis?, bounds: LoopMix.RegionBounds,
+        outAnalysis: TrackAnalysis?, bounds: LoopMix.RegionBounds, inAnalysis: TrackAnalysis? = null,
     ): String? {
-        val eof = outAnalysis?.duration?.takeIf { it.isFinite() && it > plan.out.loopStart }
-        val decodedEnd = out.start + out.left.size.toDouble() / sampleRate
         // Analysis duration crosses a millisecond serialization boundary; decoded
         // coverage remains sample-exact. Rounded metadata must not demand PCM
         // beyond a complete source EOF (nor excuse a genuinely truncated region).
-        val physicalEof = if (eof != null && abs(eof - decodedEnd) <= .0005) minOf(eof, decodedEnd) else eof
-        val outEnd = if (!plan.outLoops && physicalEof != null) minOf(bounds.outTo, physicalEof) else bounds.outTo
+        fun eofBound(end: Double, analysis: TrackAnalysis?, region: LoopRegion): Double {
+            val eof = analysis?.duration?.takeIf { it.isFinite() && it > region.start } ?: return end
+            val decodedEnd = region.start + region.left.size.toDouble() / sampleRate
+            return if (abs(eof - decodedEnd) <= .0005) minOf(end, decodedEnd) else minOf(end, eof)
+        }
+        val outEnd = if (plan.outLoops || plan.vc108Timing?.outgoingLoopSource != null) bounds.outTo
+            else eofBound(bounds.outTo, outAnalysis, out)
         if (!coversPhysical(out, sampleRate, bounds.outFrom, outEnd) ||
             !coversOutgoingStartAndLoop(out, sampleRate, plan)) return "prepared_out_pcm_incomplete"
-        if (!coversPhysical(inn, sampleRate, bounds.inFrom, bounds.inTo)) return "prepared_in_pcm_incomplete"
+        val inEnd = if (plan.inLoops || plan.vc108Timing?.incomingLoopSource != null ||
+            inAnalysis?.duration?.let { bounds.inTo > it } == true) bounds.inTo else eofBound(bounds.inTo, inAnalysis, inn)
+        if (!coversPhysical(inn, sampleRate, bounds.inFrom, inEnd)) return "prepared_in_pcm_incomplete"
         return null
     }
 }

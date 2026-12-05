@@ -30,29 +30,43 @@ class Vc108ChoreographyTest {
             deferAcousticVerification = true)
         val winner = assertNotNull(PairPlanner.planPortfolio(req).winner)
         assertTrue(winner.frozenExitMs >= 24_000)
-        assertTrue(winner.overlapDurationMs in 8_000..14_000)
-        assertTrue(winner.frozenExitMs + winner.overlapDurationMs <= 33_450)
-        assertTrue(winner.choreography!!.technique.festivalRecipeId != null)
+        assertTrue(winner.overlapDurationMs >= 8_000, "$winner")
+        val move = assertNotNull(winner.choreography)
+        val loopStart = assertNotNull(move.outgoingLoopStartSec)
+        val loopEnd = assertNotNull(move.outgoingLoopEndSec)
+        assertTrue(loopStart * 1000 >= winner.frozenExitMs)
+        assertTrue(loopEnd * 1000 <= 33_450)
+        assertEquals(4.0, loopEnd - loopStart)
+        assertEquals(winner.overlapDurationMs / 1000.0, move.outgoingLoopReleaseMixSec)
+        assertEquals(null, ForbiddenFxGuard.modeRefusal(req.djLevel, winner.recipeId, winner.choreography?.technique))
     }
 
     @Test
-    fun tempoApproachUsesTheSameClockAsFrozenIncomingHold() {
+    fun nativeDropHoldsIncomingAfterSoloTempoApproach() {
         val pair = request(DjLevel.CLUB, track("out", 151.8987341772167), track("in", 72.63922518159865))
             .copy(deferAcousticVerification = true)
         val plan = assertNotNull(PairPlanner.planPortfolio(pair).winner)
-        assertEquals(plan.recipeParams.getValue("incomingHoldSec"), plan.choreography!!.approachSeconds)
+        val hold = plan.recipeParams.getValue("incomingHoldSec")
+        assertTrue(hold > plan.choreography!!.approachSeconds)
+        assertEquals((plan.swapDownbeatMs - plan.frozenExitMs) / 1000.0, hold)
     }
 
     @Test
-    fun incomingVocalCueSearchContinuesPastBlockedFirstDownbeat() {
+    fun immediateIncomingVocalCanStartAsQuantizedMuffledTeaser() {
         val incoming = track("in", 120.0).copy(vocalPresence50fps = List(6_400) { if (it < 100) .9f else 0f })
         val req = request(DjLevel.FESTIVAL, track("out", 120.0), incoming).copy(deferAcousticVerification = true)
         val winner = assertNotNull(PairPlanner.planPortfolio(req).winner)
-        assertTrue(winner.frozenEntryMs >= 2_000)
+        val move = assertNotNull(winner.choreography)
+        val start = assertNotNull(move.incomingLoopStartSec)
+        val end = assertNotNull(move.incomingLoopEndSec)
+        assertEquals(winner.frozenEntryMs, (start * 1000).roundToLong())
+        assertTrue(end - start in 4.0..8.0)
+        assertTrue(listOf(start, end).all { (it * 1000).roundToLong() in incoming.downbeatsMs })
+        assertEquals(winner.recipeParams.getValue("incomingHoldSec"), move.incomingLoopReleaseMixSec)
     }
 
     @Test
-    fun subtleCanSupportAQuietIntroWithoutExceedingTheVocalClashWindow() {
+    fun subtleCanUseQuietHandoverWithoutTreatingEnvelopeEstimatesAsPcmVetoes() {
         val input = request(DjLevel.SUBTLE, track("out", 120.0), track("in", 120.0))
         val provider = AcousticProbeProvider { req, plan ->
             val probe = EnvelopeAcousticProbeProvider.probe(req, plan)
@@ -63,8 +77,9 @@ class Vc108ChoreographyTest {
         val catalog = BuiltInRecipeCatalog.mergeOverrides(com.music.bitchord.djmix.core.recipes.RecipeRegistry.all())
         val winner = assertNotNull(PairPlanner.planPortfolio(input.copy(acousticProbeProvider = provider,
             excludedRecipeIds = catalog.map { it.id }.filter { it !in setOf("S4", "S5") }.toSet()), catalog).winner)
-        assertTrue(winner.overlapDurationMs in 1_000..1_400)
+        assertTrue(winner.overlapDurationMs in 2_500..4_000, "$winner")
         assertTrue(winner.acousticVerification!!.passed)
+        assertTrue(winner.acousticVerification!!.hardDefects.isEmpty())
     }
 
     @Test
@@ -93,14 +108,14 @@ class Vc108ChoreographyTest {
                 outGenus = genres[case], inGenus = genres[case], preferNoStemVariant = (index + index / cases.size) % 2 == 0)
             val portfolio = PairPlanner.planPortfolio(input)
             val label = "pair $index: ${out.bpm} -> ${input.inTrack.bpm}, ${portfolio.refusalDetail}"
-            assertEquals(3, portfolio.candidates.size, label)
-            assertEquals(3, portfolio.candidates.map { it.choreography?.technique }.toSet().size, label)
+            assertTrue(portfolio.candidates.size in 1..(if (case in 2..4) 2 else 3), label)
+            assertEquals(portfolio.candidates.size, portfolio.candidates.map { it.choreography?.technique?.signatureMove }.toSet().size, label)
             assertTrue(portfolio.candidates.all { !it.isLastResort &&
                 ForbiddenFxGuard.modeRefusal(input.djLevel, it.recipeId, it.choreography?.technique) == null }, label)
             assertTrue(portfolio.candidates.all {
                 val overlapBeats = (it.overlapDurationMs / 1000.0 - it.choreography!!.approachSeconds) *
                     (it.choreography!!.tempoGlide?.overlapBpm ?: input.outTrack.bpm * it.choreography!!.outgoingRate) / 60
-                overlapBeats in 31.99..64.01
+                overlapBeats in 3.99..65.01
             }, label)
             if (case == 2) assertTrue(portfolio.winner?.choreography?.technique in setOf(
                 DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE, DjTechnique.LOOP_ROLL_DROP_SLAM), label)
@@ -128,20 +143,31 @@ class Vc108ChoreographyTest {
         assertEquals(145.0 / 150, glide.incomingRate, 1e-9)
         assertEquals(.005, (glide.outgoingRate - 1) / (glide.approachSeconds / (240.0 / 140)), 1e-9)
         assertEquals(.005, (1 - glide.incomingRate) / (glide.settleSeconds / (240.0 / 150)), 1e-9)
-        assertEquals(null, TempoBridgePlanner.sharedGlide(100.0, 111.0, DjLevel.CLUB))
+        assertEquals(105.5, TempoBridgePlanner.sharedGlide(100.0, 111.0, DjLevel.CLUB)?.overlapBpm)
         assertEquals(105.5, TempoBridgePlanner.sharedGlide(100.0, 111.0, DjLevel.FESTIVAL)?.overlapBpm)
+        assertEquals(null, TempoBridgePlanner.sharedGlide(100.0, 113.0, DjLevel.CLUB))
+        assertEquals(null, TempoBridgePlanner.sharedGlide(100.0, 113.0, DjLevel.FESTIVAL))
+        assertEquals(null, TempoBridgePlanner.sharedGlide(100.0, 105.0, DjLevel.SUBTLE))
         assertEquals(0.0, TempoBridgePlanner.sharedGlide(78.0, 80.0, DjLevel.SUBTLE)?.approachSeconds)
     }
 
     @Test
-    fun fadingBalladRescuesTheBedInAllModes() {
+    fun fadingBalladUsesModeCompatibleTransitionsAndQuantizedOutroLoops() {
         for ((a, b) in listOf(78.0 to 80.0, 92.0 to 94.0)) {
           val out = track("out", a)
           val lufsOnly = out.copy(shortTermLufsCurve = List(16) { if (it < 13) -13f else -20f }, loudSectionP90Lufs = -13f)
           for (level in DjLevel.entries) for (source in listOf(fading(out), lufsOnly)) {
             val winner = assertNotNull(PairPlanner.planPortfolio(request(level, source, track("in", b))).winner)
-            val bed = assertNotNull(winner.choreography?.bedCarry, "$level: ${winner.recipeName}")
-            assertEquals(16, bed.beats)
+            val move = assertNotNull(winner.choreography)
+            assertEquals(null, ForbiddenFxGuard.modeRefusal(level, winner.recipeId, move.technique))
+            val end = move.outgoingLoopEndSec
+            if (end != null) {
+                val start = assertNotNull(move.outgoingLoopStartSec)
+                val downbeats = source.downbeatsMs
+                val bars = downbeats.indexOf((end * 1000).roundToLong()) - downbeats.indexOf((start * 1000).roundToLong())
+                assertTrue(bars in setOf(2, 4))
+                assertEquals(winner.overlapDurationMs / 1000.0, move.outgoingLoopReleaseMixSec)
+            }
           }
         }
     }
@@ -172,17 +198,17 @@ class Vc108ChoreographyTest {
             val request = request(level, out, inn).copy(preferNoStemVariant = dry)
             val choice = assertNotNull(PairPlanner.planPortfolio(request).winner)
             val move = assertNotNull(choice.choreography)
-            assertEquals(DjArchetypeFamily.TEMPO_BRIDGE, move.family)
             assertNotNull(choice.acousticVerification)
             if (level != DjLevel.SUBTLE) {
-                assertEquals(if (level == DjLevel.FESTIVAL) DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE
-                    else DjTechnique.POLYRHYTHMIC_ECHO_LOCK, move.technique)
+                assertEquals(DjArchetypeFamily.TEMPO_BRIDGE, move.family)
+                assertEquals(DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE, move.technique)
                 assertEquals(84.0, 86.0 * move.outgoingRate, .001)
                 assertEquals(.75f, move.echoBeats)
                 assertFalse(move.beatMatched)
-                assertEquals(126.0, request.inTrack.bpm)
+                assertEquals(1.0, move.incomingRate)
             } else {
-                assertEquals(DjTechnique.DUB_ECHO_FREEZE, move.technique)
+                assertEquals(DjArchetypeFamily.VELVET_ORGANIC_FLOW, move.family)
+                assertEquals(1.0, move.outgoingRate)
             }
         }
     }
@@ -211,7 +237,6 @@ class Vc108ChoreographyTest {
     fun festivalPortfolioUsesCreativeMovesAndKeepsAlternativesDistinct() {
         val out = track("out", 124.0)
         val inn = track("in", 125.0)
-        val quietEnd = setOf(DjArchetypeFamily.VELVET_ORGANIC_FLOW, DjArchetypeFamily.CLEAN_PHRASE_HANDOVER)
         val pairGenres = listOf("DANCE" to "POP", "POP" to "HIPHOP", "HIPHOP" to "DANCE", "DANCE" to "DANCE")
         val winners = pairGenres.map { (from, to) ->
             val input = request(DjLevel.FESTIVAL, out, inn).copy(outGenus = from, inGenus = to)
@@ -223,17 +248,18 @@ class Vc108ChoreographyTest {
             assertTrue(portfolio.candidates.all { it.acousticVerification != null })
             assertNotNull(portfolio.winner)
         }
-        assertTrue(winners.count { it.choreography?.family !in quietEnd }.toDouble() / winners.size >= .90)
+        assertTrue(winners.all { ForbiddenFxGuard.modeRefusal(DjLevel.FESTIVAL, it.recipeId, it.choreography?.technique) == null })
         val subtle = request(DjLevel.SUBTLE, out.copy(minSafeExitMs = 88_000), inn.copy(recommendedCueInMs = 1_000))
             .copy(outGenus = "BALLAD", inGenus = "RNB")
         val winner = assertNotNull(PairPlanner.planPortfolio(subtle).winner)
         assertTrue(winner.frozenExitMs >= 88_000 && winner.frozenEntryMs >= 1_000)
         assertTrue(winner.choreography?.hardVocalCut == false)
-        assertTrue(winner.choreography?.family in quietEnd)
+        assertEquals(null, ForbiddenFxGuard.modeRefusal(DjLevel.SUBTLE, winner.recipeId, winner.choreography?.technique))
+        assertTrue(winner.acousticVerification!!.hardDefects.isEmpty())
     }
 
     @Test
-    fun upcomingAmbientTrackReservesTheDropAndFestivalDoesNotRepeatTheSameMove() {
+    fun festivalDoesNotRepeatTheSameSignatureMove() {
         val out = track("out", 120.0)
         val inn = track("in", 120.0)
         val festival = request(DjLevel.FESTIVAL, out, inn)
@@ -244,12 +270,12 @@ class Vc108ChoreographyTest {
             UpcomingTrackSummary("ambient-2", 96.0, .20f, "AMBIENT"),
             UpcomingTrackSummary("return", 126.0, .85f, "DANCE"),
         ))).winner)
-        assertTrue(next.choreography?.technique != fresh.choreography?.technique)
-        assertTrue(next.choreography?.family != DjArchetypeFamily.FESTIVAL_PEAK_DROP)
+        assertTrue(next.choreography?.technique?.signatureMove != fresh.choreography?.technique?.signatureMove)
+        assertEquals(null, ForbiddenFxGuard.modeRefusal(DjLevel.FESTIVAL, next.recipeId, next.choreography?.technique))
     }
 
     @Test
-    fun verifierDetectsEachGateAndBoundsRepairs() {
+    fun verifierReportsMusicalWarningsWithoutTurningThemIntoVetoes() {
         val out = track("out", 120.0).copy(lyricSpans = listOf(LyricPhraseSpan(62_500, 63_500)))
         val input = request(DjLevel.CLUB, out, track("in", 120.0))
         val plan = assertNotNull(PairPlanner.planPortfolio(input).winner).let { base ->
@@ -263,23 +289,24 @@ class Vc108ChoreographyTest {
         }
         val provider = AcousticProbeProvider { _, _ -> AcousticProbe(1_000, windows) }
         val failed = AcousticMixVerifier.verify(input, plan, provider)
-        assertEquals(AcousticGate.entries.toSet(), failed.gates.filterValues { !it }.keys)
+        assertTrue(listOf(AcousticGate.G1_PHRASE, AcousticGate.G3_SUB_BASS, AcousticGate.G6_HARMONY).all { failed.gates[it] == false })
+        assertTrue(AcousticGate.G2_DUAL_VOCAL in failed.unavailableEvidence)
         val attempted = AcousticMixVerifier.verifyWithRepair(input, plan, provider)
-        assertFalse(attempted.acousticVerification?.passed == true)
-        assertEquals(3, attempted.acousticVerification?.repairPasses)
+        assertEquals(failed, attempted.acousticVerification)
+        assertEquals(plan, attempted.copy(acousticVerification = plan.acousticVerification))
     }
 
     @Test
-    fun festivalRefusesInsteadOfUsingCleanHandoverWhenEveryRenderedMoveClashes() {
+    fun festivalRefusesInsteadOfUsingCleanHandoverWhenEveryRenderedMoveClips() {
         val input = request(DjLevel.FESTIVAL, track("out", 120.0), track("in", 120.0))
         val provider = AcousticProbeProvider { request, plan ->
             val probe = EnvelopeAcousticProbeProvider.probe(request, plan)
             if (plan.choreography?.technique == DjTechnique.BREATH_CROSSFADE) probe else probe.copy(windows =
                 probe.windows.map { window ->
                     if (window.startFrame in 0 until plan.overlapDurationMs) {
-                        window.copy(outgoingVocalRms = .5, incomingVocalRms = .5, summedLufs = 0.0)
+                        window.copy(truePeakDbtp = 0.0)
                     } else window
-                })
+                }, source = com.music.bitchord.djmix.core.contracts.AcousticProbeSource.CUSTOM)
         }
         val portfolio = PairPlanner.planPortfolio(input.copy(acousticProbeProvider = provider))
         assertTrue(portfolio.candidates.isEmpty())

@@ -130,7 +130,7 @@ class LR4Isolator {
   float edgeStep_ = 1, wet_ = 0;
 };
 
-enum class FilterMode { BYPASS, HPF, LPF, SPLIT_MID };
+enum class FilterMode { BYPASS, HPF, LPF, SPLIT_MID, LPF24 };
 
 class ClubSvfFilter {
  public:
@@ -143,9 +143,14 @@ class ClubSvfFilter {
     weights_ = weightsFor(mode_);
     state_ = {};
     splitState_ = {};
+    lpf24First_ = {};
+    lpf24Second_ = {};
+    // +1.5 dB warmth bell around the lower-mid presence band (450-2500 Hz).
+    warmthBell_.prepare(rate, 1100, Biquad::Band, .9);
   }
 
-  Stereo process(Stereo input, FilterMode mode, float cutoff, float resonance = .70710678f) {
+  Stereo process(Stereo input, FilterMode mode, float cutoff, float resonance = .70710678f,
+                 float warmth = 1.f) {
     mode = effectiveMode(mode, cutoff, resonance);
     if (mode_ == FilterMode::BYPASS && mode == FilterMode::BYPASS && weights_[0] > .999999f) return input;
     cutoff = clampCutoff(mode, cutoff);
@@ -161,11 +166,19 @@ class ClubSvfFilter {
     for (size_t index = 0; index < weights_.size(); ++index)
       weights_[index] += smoothing_ * (targets[index] - weights_[index]);
     const float damping = 1 / float(std::clamp(resonance, .5f, 3.f));
-    return {tick(0, input.left, integrator_, damping), tick(1, input.right, integrator_, damping)};
+    // Mid-sweep loudness warmth: full +1.5 dB through the muffled middle,
+    // returning to 0 dB once the 24 dB/oct low-pass is effectively open.
+    const float rich = std::clamp((15000.f - cutoff) / 12550.f, 0.f, 1.f) *
+        std::clamp(warmth, 0.f, 1.f);
+    return {tick(0, input.left, integrator_, damping, rich),
+            tick(1, input.right, integrator_, damping, rich)};
   }
 
  private:
   static FilterMode effectiveMode(FilterMode mode, float cutoff, float resonance) {
+    // A 24 dB/oct low-pass effectively open at the top is always a bypass,
+    // whatever its resonance: there is nothing left to muffle up there.
+    if (mode == FilterMode::LPF24 && cutoff >= 17900.f) return FilterMode::BYPASS;
     if (resonance <= .75f && ((mode == FilterMode::HPF && cutoff <= 21.f) ||
         (mode == FilterMode::LPF && cutoff >= 17900.f))) return FilterMode::BYPASS;
     return mode;
@@ -194,15 +207,16 @@ class ClubSvfFilter {
     }
   };
 
-  static std::array<float, 4> weightsFor(FilterMode mode) {
+  static std::array<float, 5> weightsFor(FilterMode mode) {
     return {float(mode == FilterMode::BYPASS), float(mode == FilterMode::HPF),
-            float(mode == FilterMode::LPF), float(mode == FilterMode::SPLIT_MID)};
+            float(mode == FilterMode::LPF), float(mode == FilterMode::SPLIT_MID),
+            float(mode == FilterMode::LPF24)};
   }
   float clampCutoff(FilterMode mode, float cutoff) const {
     if (mode == FilterMode::SPLIT_MID) cutoff = std::clamp(cutoff, 450.f, 1900.f);
     return std::clamp(cutoff, 20.f, std::min(18000.f, .45f * rate_));
   }
-  float tick(int channel, float input, float integrator, float damping) {
+  float tick(int channel, float input, float integrator, float damping, float rich) {
     const auto bands = weights_[1] + weights_[2] > 1e-6f ?
         state_[channel].tick(input, integrator, damping, true) : std::array<float, 3>{};
     float split = input;
@@ -211,14 +225,25 @@ class ClubSvfFilter {
       const float bp = splitState_[channel][0].tick(input, integrator, splitDamping, false)[2] * splitDamping;
       split -= .88f * splitState_[channel][1].tick(bp, integrator, splitDamping, false)[2] * splitDamping;
     }
-    return float(weights_[0] * input + weights_[1] * bands[0] + weights_[2] * bands[1] + weights_[3] * split);
+    float cascade = 0.f;
+    if (weights_[4] > 1e-6f) {
+      // 24 dB/oct = two cascaded 12 dB/oct TPT stages, warmed by a tanh
+      // soft saturation so the muffle stays musical instead of glassy.
+      const float first = lpf24First_[channel].tick(input, integrator, damping, false)[1];
+      const float second = lpf24Second_[channel].tick(softClip(first), integrator, damping, false)[1];
+      cascade = second + warmthBell_.tick(channel, second) * (.188502f * rich);
+    }
+    return float(weights_[0] * input + weights_[1] * bands[0] + weights_[2] * bands[1] +
+                 weights_[3] * split + weights_[4] * cascade);
   }
 
   float rate_ = 48000, lastCutoff_ = 1000, integrator_ = 0, targetIntegrator_ = 0;
   float smoothing_ = 1;
   FilterMode mode_ = FilterMode::BYPASS;
-  std::array<float, 4> weights_{1, 0, 0, 0};
+  std::array<float, 5> weights_{1, 0, 0, 0, 0};
+  Biquad warmthBell_;
   std::array<State, 2> state_{};
+  std::array<State, 2> lpf24First_{}, lpf24Second_{};
   std::array<std::array<State, 2>, 2> splitState_{};
 };
 
@@ -436,6 +461,186 @@ class HarmonicNoiseRiser {
   std::array<Oscillator, 3> oscillators_{};
 };
 
+/**
+ * vc110 "TRUE DJ" festival riser + tuned sub-impact.
+ *
+ * Three layers, all float32 and allocation-free after prepare():
+ *  - stereo-decorrelated pink/white noise through a warm resonant band-pass
+ *    swept 280 Hz -> 9.5 kHz at Q 2.8,
+ *  - a key-tuned sine/octave harmonic pair rising one octave toward the
+ *    incoming song's root pitch class, gently pumped to the beat grid,
+ *  - an optional 70 -> 30 Hz exponential sub-impact (350 ms) on drop beat 1.
+ *
+ * The unit is auto-gain capped at -9 dBFS relative to the active deck
+ * reference and bypasses completely (zero CPU) when inactive or finished.
+ */
+class ClubRiserImpactUnit {
+ public:
+  static constexpr float kImpactStartHz = 70.f;
+  static constexpr float kImpactEndHz = 30.f;
+  static constexpr float kImpactSeconds = .35f;
+  static constexpr float kCapLinear = .35481339f;  // -9 dBFS
+
+  void prepare(float rate, int pitchClass) {
+    rate_ = rate;
+    const int key = std::clamp(pitchClass, 0, 11);
+    rootHz_ = 261.62556f * std::exp2(float(key) / 12.f);
+    levelSlew_ = follow(.035f, rate);
+    impactPitchDecay_ = std::exp(std::log(kImpactEndHz / kImpactStartHz) / (kImpactSeconds * rate));
+    impactEnvDecay_ = std::exp(-4.605f / (kImpactSeconds * rate));
+    reset();
+  }
+
+  void reset() {
+    sample_ = 0;
+    integrator_ = targetIntegrator_ = 0;
+    noiseLowL_ = noiseLowR_ = pinkL_ = pinkR_ = 0;
+    bandL_ = bandR_ = {};
+    toneSin_ = toneSin2_ = 0;
+    toneCos_ = toneCos2_ = 1;
+    toneStepSin_ = toneStepSin2_ = 0;
+    toneStepCos_ = toneStepCos2_ = 1;
+    impactActive_ = false;
+    impactSamples_ = 0;
+    impactEnv_ = 0;
+    impactHz_ = kImpactStartHz;
+    impactSin_ = 0;
+    impactCos_ = 1;
+    impactStepSin_ = 0;
+    impactStepCos_ = 1;
+    level_ = 0;
+    levelPrimed_ = false;
+    rngL_ = 0x9e3779b9u;
+    rngR_ = 0x85ebca6bu;
+  }
+
+  Stereo process(float amount, float progress, float beatPhase, bool impactTrigger,
+                 float referenceLevel) {
+    if (amount <= 0.f && !impactActive_ && !impactTrigger) return {};
+    progress = std::clamp(progress, 0.f, 1.f);
+    beatPhase = beatPhase - std::floor(beatPhase);
+    const float targetLevel = std::clamp(referenceLevel, 0.f, 1.f);
+    if (!levelPrimed_) { level_ = targetLevel; levelPrimed_ = true; }
+    level_ += levelSlew_ * (targetLevel - level_);
+
+    // Swept resonant band-pass coefficient (control-rate tan, audio-rate slew).
+    if ((sample_ & 7) == 0) {
+      const float hz = 280.f * std::exp2(progress * 5.08496f);  // log2(9500/280)
+      targetIntegrator_ = std::tan(float(kPi) * std::min(hz, .45f * rate_) / rate_);
+    }
+    integrator_ += .004f * (targetIntegrator_ - integrator_);
+
+    rngL_ ^= rngL_ << 13; rngL_ ^= rngL_ >> 17; rngL_ ^= rngL_ << 5;
+    rngR_ ^= rngR_ << 13; rngR_ ^= rngR_ >> 17; rngR_ ^= rngR_ << 5;
+    const float whiteL = float(rngL_ >> 8) * (1.f / 8388608.f) - 1.f;
+    const float whiteR = float(rngR_ >> 8) * (1.f / 8388608.f) - 1.f;
+    noiseLowL_ += .05f * (whiteL - noiseLowL_);
+    noiseLowR_ += .05f * (whiteR - noiseLowR_);
+    pinkL_ = .62f * whiteL + .38f * noiseLowL_;
+    pinkR_ = .62f * whiteR + .38f * noiseLowR_;
+    const float bandL = band(bandL_, pinkL_);
+    const float bandR = band(bandR_, pinkR_);
+
+    // Harmonic pitch riser: root -> octave up toward the incoming key.
+    if ((sample_ & 31) == 0) {
+      const float f0 = rootHz_ * std::exp2(progress);
+      setStep(f0, rate_, toneStepSin_, toneStepCos_);
+      setStep(f0 * 2.f, rate_, toneStepSin2_, toneStepCos2_);
+    }
+    rotate(toneSin_, toneCos_, toneStepSin_, toneStepCos_);
+    rotate(toneSin2_, toneCos2_, toneStepSin2_, toneStepCos2_);
+    if ((sample_ & 1023) == 0) {
+      const float norm = 1.5f - .5f * (toneSin_ * toneSin_ + toneCos_ * toneCos_);
+      toneSin_ *= norm; toneCos_ *= norm;
+      const float norm2 = 1.5f - .5f * (toneSin2_ * toneSin2_ + toneCos2_ * toneCos2_);
+      toneSin2_ *= norm2; toneCos2_ *= norm2;
+    }
+    const float pump = .62f + .38f * beatPhase;  // breathes against the kick
+    const float noiseGain = amount * (.16f + .20f * progress);
+    const float toneGain = amount * (.045f + .075f * progress) * pump;
+    const float toneL = (toneSin_ + .42f * toneSin2_) * toneGain;
+
+    // Tuned sub-impact on drop beat 1: 70 -> 30 Hz over 350 ms, sine starts
+    // at zero phase so the hit has no leading click.
+    if (impactTrigger) {
+      impactActive_ = true;
+      impactSamples_ = 0;
+      impactEnv_ = 1.f;
+      impactHz_ = kImpactStartHz;
+      impactSin_ = 0.f;
+      impactCos_ = 1.f;
+      setStep(impactHz_, rate_, impactStepSin_, impactStepCos_);
+    }
+    float impact = 0.f;
+    if (impactActive_) {
+      if ((sample_ & 15) == 0) {
+        setStep(impactHz_, rate_, impactStepSin_, impactStepCos_);
+      }
+      rotate(impactSin_, impactCos_, impactStepSin_, impactStepCos_);
+      if ((sample_ & 255) == 0) {
+        const float norm = 1.5f - .5f * (impactSin_ * impactSin_ + impactCos_ * impactCos_);
+        impactSin_ *= norm; impactCos_ *= norm;
+      }
+      impact = impactSin_ * impactEnv_ * .85f;
+      impactHz_ *= impactPitchDecay_;
+      impactEnv_ *= impactEnvDecay_;
+      if (++impactSamples_ >= int(std::lround(kImpactSeconds * rate_))) {
+        impactActive_ = false; impactEnv_ = 0.f;
+      }
+    }
+
+    const float cap = kCapLinear * level_;
+    Stereo output{bandL * noiseGain + toneL + impact,
+                  bandR * noiseGain + toneL + impact};
+    const float peak = output.peak();
+    if (peak > cap) output = output * (cap / peak);
+    if (!std::isfinite(output.left) || !std::isfinite(output.right)) output = {};
+    ++sample_;
+    return output;
+  }
+
+ private:
+  struct BandState { float band = 0, low = 0; };
+
+  float band(BandState& state, float input) {
+    constexpr float kRiserDamping = 1.f / 2.8f;  // Q = 2.8
+    const float gg = 1 + integrator_ * integrator_;
+    const float drive = state.band + integrator_ * (input - state.low);
+    const float feedback = integrator_ * kRiserDamping;
+    const float bp = drive / (gg + feedback);
+    const float lp = state.low + integrator_ * bp;
+    state.band = 2 * bp - state.band;
+    state.low = 2 * lp - state.low;
+    if (std::abs(state.band) + std::abs(state.low) < 1e-25f) state.band = state.low = 0;
+    return softClip(bp);
+  }
+  static void setStep(float hz, float rate, float& stepSin, float& stepCos) {
+    const float increment = float(2 * kPi) * hz / rate;
+    stepSin = std::sin(increment);
+    stepCos = std::cos(increment);
+  }
+  static void rotate(float& sine, float& cosine, float stepSin, float stepCos) {
+    const float next = sine * stepCos + cosine * stepSin;
+    cosine = cosine * stepCos - sine * stepSin;
+    sine = next;
+  }
+
+  float rate_ = 48000, rootHz_ = 261.62556f, levelSlew_ = 1, level_ = 0;
+  float integrator_ = 0, targetIntegrator_ = 0;
+  BandState bandL_, bandR_;
+  float noiseLowL_ = 0, noiseLowR_ = 0, pinkL_ = 0, pinkR_ = 0;
+  uint32_t rngL_ = 0x9e3779b9u, rngR_ = 0x85ebca6bu;
+  uint32_t sample_ = 0;
+  float toneSin_ = 0, toneCos_ = 1, toneStepSin_ = 0, toneStepCos_ = 1;
+  float toneSin2_ = 0, toneCos2_ = 1, toneStepSin2_ = 0, toneStepCos2_ = 1;
+  bool impactActive_ = false;
+  int impactSamples_ = 0;
+  float impactEnv_ = 0, impactHz_ = kImpactStartHz, impactPitchDecay_ = 1, impactEnvDecay_ = 1;
+  float impactSin_ = 0, impactCos_ = 1, impactStepSin_ = 0, impactStepCos_ = 1;
+  bool levelPrimed_ = false;
+};
+
+
 class TruePeakDetector {
  public:
   static constexpr int kDelay = 2;
@@ -519,7 +724,7 @@ class LookaheadTruePeakLimiter {
   }
 
  private:
-  static constexpr float kCeiling = .89125094f;
+  static constexpr float kCeiling = .88104887f;
   struct Peak { int64_t frame; float level; };
   TruePeakDetector detector_;
   Delay<Stereo> delay_;

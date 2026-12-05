@@ -76,13 +76,13 @@ class Vc108RackCompilerTest {
     fun gracefulVocalReleaseCompilesWithTwoStemAndSplitTimeline() {
         for (loop in listOf(false, true)) {
             val fixture = CanonicalFixture(outLoop = loop)
-            val recipe = assertNotNull(RecipeRegistry.builtIn(if (loop) "F_LOOP_CARRY" else "C4"))
+            val recipe = assertNotNull(RecipeRegistry.builtIn(if (loop) "F_LOOP_CARRY" else "C3"))
             val out = fixture.region(DeckTarget.OUT)
             val stems = listOf(StemKind.VOCALS, StemKind.OTHER).map { kind ->
                 StemRegionRef(out.deck, kind, out.trackId, out.startMs, out.endMs, sampleRateHz = fixture.sr)
             }
             val finish = 7_100L
-            val move = if (loop) DjTechnique.SPLIT_TIMELINE_LOOP_CARRY_V2 else DjTechnique.GRACEFUL_RELEASE_V2
+            val move = if (loop) DjTechnique.SPLIT_TIMELINE_LOOP_CARRY_V2 else DjTechnique.ACAPELLA_RIDE
             val plan = fixture.plan(recipe).copy(choreography = Vc108Choreography(move,
                 vocalFinishOffsetMs = finish, requiresVocalStem = true,
                 bedCarry = InstrumentalBedCarry(0, 16).takeIf { loop }),
@@ -127,7 +127,9 @@ class Vc108RackCompilerTest {
                 assertTrue(deck.lanes.map { it.kind.nativeId }.containsAll(listOf(20, 21, 22, 23)))
                 assertTrue(deck.lanes.filter { it.kind != Vc109LaneKind.HARMONIC_RISER_LEVEL }.all { it.values.toSet().size > 1 })
             }
-            assertTrue(rack.outgoing.lanes.any { it.kind == Vc109LaneKind.HARMONIC_RISER_LEVEL && it.values.any { gain -> gain > 0 } })
+            val tension = move in setOf(DjTechnique.LOOP_ROLL_DROP_SLAM, DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE)
+            assertEquals(tension, rack.outgoing.riserImpactEnabled)
+            assertEquals(tension, rack.outgoing.lanes.any { it.kind == Vc109LaneKind.HARMONIC_RISER_LEVEL && it.values.any { gain -> gain > 0 } })
             signatures += listOf(script.envelopes, rack.outgoing.lanes, script.fxParams.roll,
                 rack.outgoing.splitTimelineLoopCarry, rack.outgoing.echoBeats).toString()
             val flat = script.copy(vc108Rack = rack.copy(
@@ -135,7 +137,7 @@ class Vc108RackCompilerTest {
                 incoming = rack.incoming.copy(lanes = rack.incoming.lanes.map { it.copy(values = it.values.map { 1f }) }),
             ))
             assertIs<MixOutcome.Refused>(ScriptExecutionGuard.validate(flat), "$move must reject a unity stub")
-            assertEquals(if (move == DjTechnique.LOOP_ROLL_DROP_SLAM) listOf(4.0, 2.0, .25, .125) else
+            assertEquals(if (move == DjTechnique.LOOP_ROLL_DROP_SLAM) listOf(4.0, 2.0, 1.0, .5) else
                 if (move == DjTechnique.SPLIT_TIMELINE_LOOP_CARRY_V2) listOf(16.0) else null, script.fxParams.roll?.scheduleBeats)
         }
         assertEquals(8, signatures.size, "Every flagship needs distinct executable automation")
@@ -158,13 +160,16 @@ class Vc108RackCompilerTest {
     @Test
     fun tempoBridgeFreezesOutgoingRateAndNativeIncomingRateBeforeCompilation() {
         val fixture = CanonicalFixture(release = 32.0, hold = 12.0)
-        val recipe = assertNotNull(RecipeRegistry.builtIn("S4"))
-        val plan = fixture.plan(recipe).copy(choreography = Vc108Choreography(DjTechnique.POLYRHYTHMIC_ECHO_LOCK,
-            approachSeconds = 12.0, outgoingRate = 84.0 / 86.0, echoBeats = .75f,
-            beatMatched = true, harmonicWash = true))
+        val move = DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE
+        val recipe = assertNotNull(RecipeRegistry.builtIn(move.trueDjRecipeId))
+        val original = fixture.plan(recipe, DjLevel.CLUB)
+        val plan = original.copy(recipeParams = original.recipeParams + ("clubEngine" to 1.0),
+            choreography = Vc108Choreography(move, approachSeconds = 12.0, outgoingRate = 84.0 / 86.0,
+                echoBeats = .75f, beatMatched = true, harmonicWash = true))
         val geometry = RecipeInterpreter.freezeVc108DeckRates(plan, fixture.geometry, fixture.sr)
-        val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(RecipeInterpreter.compileFrozen(recipe, plan, geometry,
-            fixture.region(DeckTarget.OUT, geometry), fixture.region(DeckTarget.IN, geometry))).value
+        val outcome = RecipeInterpreter.compileFrozen(recipe, plan, geometry,
+            fixture.region(DeckTarget.OUT, geometry), fixture.region(DeckTarget.IN, geometry), useNoStemVariant = true)
+        val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(outcome, outcome.toString()).value
         val rack = assertNotNull(script.vc108Rack)
         assertEquals(.75f, rack.outgoing.echoBeats)
         assertTrue(rack.truePeakLimiter)

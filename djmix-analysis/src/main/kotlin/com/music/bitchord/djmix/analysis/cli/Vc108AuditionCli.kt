@@ -97,12 +97,20 @@ internal object Vc108AuditionCli {
         require(out.stems.isEmpty() == incoming.stems.isEmpty()) { "Fixture stems must be supplied for both decks" }
         val request = PlannerRequest(options["generation"]?.toLong() ?: 1, out.analysis, incoming.analysis, djLevel = level,
             positionMs = options["position-ms"]?.toLong() ?: 0, outGenus = options["out-genre"], inGenus = options["in-genre"],
-            preferNoStemVariant = out.stems.isEmpty(), acousticProbeProvider = provider,
+            preferNoStemVariant = out.stems.isEmpty(),
             recentTechniques = options["recent-techniques"]?.split(',')?.map { DjTechnique.valueOf(it) }.orEmpty())
         val portfolio = PairPlanner.planPortfolio(request, BuiltInRecipeCatalog.mergeOverrides(RecipeRegistry.all()))
         writeJsonAtomically(File(dir, "portfolio.json"), auditionJson.encodeToString(TransitionPortfolio.serializer(), portfolio))
-        val winner = checkNotNull(portfolio.winner) { "Portfolio refused ${portfolio.refusalReason}: ${portfolio.refusalDetail}" }
-        val compiled = compileCandidate(winner, request, out, incoming, dir)
+        // vc110: never refuse real music. When the portfolio cannot rank a candidate,
+        // the planner's own musical last resort is rendered instead of refusing the pair.
+        val winner = portfolio.winner
+            ?: PairPlanner.planLastResortMusicalExit(request).getOrNull()
+            ?: error("Portfolio refused ${portfolio.refusalReason}: ${portfolio.refusalDetail}")
+        // One fast native loudness-calibration pass on the winning candidate: p90 deck
+        // auto-trim, gentle ENERGY_GAIN and the -1 dBTP ceiling are locked into the plan
+        // that is then compiled and rendered. Advisory gates never veto the render.
+        val calibrated = if (provider != null) AcousticMixVerifier.verifyWithRepair(request, winner, provider) else winner
+        val compiled = compileCandidate(calibrated, request, out, incoming, dir)
         val plan = compiled.plan
         val script = compiled.script
         val contract = auditionJson.encodeToJsonElement(TransitionScriptV1.serializer(), script).jsonObject
@@ -113,7 +121,7 @@ internal object Vc108AuditionCli {
         writeJsonAtomically(File(dir, "plan.json"), auditionJson.encodeToString(TransitionPlanV1.serializer(), plan))
         val prepareMs = prepare.elapsedNow().inWholeMilliseconds
         val evidence = renderer?.let { nativeEvidence(it, dir, scriptFile, json, request, plan) }
-        val planner = winner.acousticVerification ?: AcousticMixVerifier.verify(request, winner)
+        val planner = calibrated.acousticVerification ?: winner.acousticVerification ?: AcousticMixVerifier.verify(request, winner)
         val actualTechnique = script.archetypeTechnique
         val scorecard = buildJsonObject {
             put("pairId", pairId); put("djLevel", level.name); put("selectedRecipeId", plan.recipeId)
@@ -131,6 +139,9 @@ internal object Vc108AuditionCli {
             put("beatMatched", winner.choreography?.beatMatched == true)
             put("frozenExitMs", plan.frozenExitMs); put("frozenEntryMs", plan.frozenEntryMs)
             put("minSafeExitMs", out.analysis.minSafeExitMs); put("prepare_wall_ms", prepareMs)
+            put("qualityScore", plan.choreography?.let { planner.qualityScore })
+            put("deckBAutoTrimDb", plan.choreography?.deckBAutoTrimDb)
+            put("energyGainPoints", plan.choreography?.energyGain?.size ?: 0)
             put("acousticVerification", acousticScore(planner, evidence?.report))
             put("renderedAudioMetrics", evidence?.let { JsonObject(it.metrics + ("prepare_wall_ms" to JsonPrimitive(prepareMs))) } ?: JsonNull)
         }
@@ -242,6 +253,11 @@ internal object Vc108AuditionCli {
             put("finite_samples", true)
             put("zero_clip", maxSample < 32767.0 / 32768.0)
             put("sample_peak_dbfs", db(maxSample))
+            // vc110 hard safety: finite PCM and a true peak at or below -0.95 dBTP.
+            put("true_peak_ok", mixWindows.maxOf { it.truePeakDbtp } <= -0.95)
+            put("safety_admitted", violations[3].toInt() == 0 &&
+                mixWindows.maxOf { it.truePeakDbtp } <= -0.95 && maxSample < 32767.0 / 32768.0 &&
+                pcm.left.all { it.isFinite() } && pcm.right.all { it.isFinite() })
             put("exit_gate_violations", violations[3].toInt()); put("wav_frames", pcm.frames)
             put("render_wall_ms", renderMs); put("probe_wall_ms", probeMs)
         }
@@ -250,17 +266,21 @@ internal object Vc108AuditionCli {
 
     internal fun acousticScore(planner: AcousticVerificationReport, native: AcousticVerificationReport?): JsonObject = buildJsonObject {
         val unmeasured = native?.unavailableEvidence ?: AcousticGate.entries.toSet()
+        val hardDefects = native?.hardDefects.orEmpty()
         put("planner", auditionJson.encodeToJsonElement(AcousticVerificationReport.serializer(), planner))
         put("nativeVerifier", native?.let { auditionJson.encodeToJsonElement(AcousticVerificationReport.serializer(), it) } ?: JsonNull)
         put("gates", buildJsonObject {
             for (gate in AcousticGate.entries) put(gate.name, if (gate in unmeasured) JsonNull else JsonPrimitive(native?.gates?.get(gate) == true))
         })
+        // vc110: the verdict is a safety statement, not a gate tally. Missing evidence
+        // and advisory gate failures are reported below, never used as a refusal.
         put("verdict", when {
             native == null || native.verdict == AcousticVerdict.NO_PROBE -> "NO_PROBE"
-            native.gates.any { (gate, passed) -> gate !in unmeasured && !passed } -> "FAILED"
-            unmeasured.isNotEmpty() -> "INCOMPLETE_EVIDENCE"
             else -> native.verdict.name
         })
+        put("qualityScore", native?.qualityScore ?: planner.qualityScore)
+        put("hardDefects", buildJsonArray { hardDefects.sortedBy { it.ordinal }.forEach { add(it.name) } })
+        put("admitted", native?.source == AcousticProbeSource.NATIVE_PCM && native.passed)
         put("repairPasses", native?.repairPasses ?: planner.repairPasses)
         put("unavailableEvidence", buildJsonArray { unmeasured.sortedBy { it.ordinal }.forEach { add(it.name) } })
         put("limitations", "Dry vocal guides use calibrated band-filtered PCM. Host measurement does not establish APK/SCNet or device performance.")

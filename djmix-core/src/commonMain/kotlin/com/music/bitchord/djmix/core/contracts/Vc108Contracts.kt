@@ -44,6 +44,11 @@ enum class DjTechnique(val family: DjArchetypeFamily, val displayName: String) {
     SPLIT_TIMELINE_LOOP_CARRY_V2(DjArchetypeFamily.SUSTAINED_LOOP_TENSION, "Split-Timeline Loop Carry v2"),
     STAGGERED_STEM_SHUFFLE(DjArchetypeFamily.FESTIVAL_PEAK_DROP, "Staggered Stem Shuffle"),
     POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE(DjArchetypeFamily.TEMPO_BRIDGE, "Polyrhythmic Drop Bridge"),
+    // Append only: old serialized names and enum ordinals remain stable.
+    MUFFLE_FILTER_OPEN(DjArchetypeFamily.GROOVE_ISOLATOR_SCULPTING, "Muffle-In & Drop Open"),
+    RISER_BUILD_DROP(DjArchetypeFamily.FESTIVAL_PEAK_DROP, "Riser Build & Impact Drop"),
+    LOOP_EXTEND_RIDE(DjArchetypeFamily.SUSTAINED_LOOP_TENSION, "Loop-Extend & Filter Ride"),
+    HOOK_INTERPOLATION_TEASE(DjArchetypeFamily.SUSTAINED_LOOP_TENSION, "Hook Interpolation Tease"),
     ;
 
     val festivalRecipeId: String? get() = when (this) {
@@ -56,6 +61,30 @@ enum class DjTechnique(val family: DjArchetypeFamily, val displayName: String) {
         STAGGERED_STEM_SHUFFLE -> "F3"
         POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE -> "F10"
         else -> null
+    }
+
+    /** Canonical identities for cooldown; aliases never count as a new move. */
+    val signatureMove: DjTechnique get() = when (this) {
+        FILTERED_LOOP_EXTEND, SPLIT_TIMELINE_LOOP_CARRY, SPLIT_TIMELINE_LOOP_CARRY_V2 -> LOOP_EXTEND_RIDE
+        LOOP_TEASE -> HOOK_INTERPOLATION_TEASE
+        HARMONIC_RISER, TENSION_SWAP -> RISER_BUILD_DROP
+        STEM_SHUFFLE -> STAGGERED_STEM_SHUFFLE
+        BASS_TRADE -> CALL_RESPONSE_BASS_DRUM_TRADE
+        POLYRHYTHMIC_ECHO_LOCK, HALF_DOUBLE_TIME_LOCK -> POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE
+        else -> this
+    }
+
+    /** Shared native recipe, independently of which modes may select the gesture. */
+    val trueDjRecipeId: String get() = festivalRecipeId ?: when (signatureMove) {
+        MUFFLE_FILTER_OPEN -> "S2"
+        LR4_BASS_SWAP -> "S2"
+        RISER_BUILD_DROP -> "F1"
+        LOOP_EXTEND_RIDE -> "C5"
+        HOOK_INTERPOLATION_TEASE -> "C8"
+        ACAPELLA_RIDE -> "C3"
+        VELVET_BLEND -> "S1"
+        BREATH_CROSSFADE, CLEAN_PHRASE_HANDOVER -> "S5"
+        else -> "C2"
     }
 }
 
@@ -89,6 +118,19 @@ data class Vc108Choreography(
     val wetReturnDb: Float = 0f,
     val soleBassOwner: DeckTarget? = null,
     val energyGain: List<EnergyGainPoint> = emptyList(),
+    /** Absolute source seconds on A; loop activation does not interrupt the solo tempo approach. */
+    val outgoingLoopStartSec: Double? = null,
+    val outgoingLoopEndSec: Double? = null,
+    val outgoingLoopStartMixSec: Double? = null,
+    val outgoingLoopReleaseMixSec: Double? = null,
+    /** The rhythmic bed loops; a separated vocal, when available, retains its source clock. */
+    val splitTimelineLoopCarry: Boolean = false,
+    /** Absolute source seconds on B. Mix-clock release restarts the frozen cue at its Beat 1. */
+    val incomingLoopStartSec: Double? = null,
+    val incomingLoopEndSec: Double? = null,
+    val incomingLoopStartMixSec: Double? = null,
+    val incomingLoopReleaseMixSec: Double? = null,
+    val incomingLoopLowPassHz: Float = 450f,
 ) {
     val family: DjArchetypeFamily get() = technique.family
 }
@@ -122,6 +164,9 @@ enum class AcousticProbeSource { ENVELOPE_SIMULATION, NATIVE_PCM, CUSTOM }
 enum class AcousticVerdict { PASSED, REPAIRED, FAILED, NO_PROBE }
 
 @Serializable
+enum class AcousticHardDefect { NON_FINITE_PCM, ENERGY_HOLE, ENERGY_JUMP, CLIPPING }
+
+@Serializable
 data class AcousticVerificationReport(
     val gates: Map<AcousticGate, Boolean>,
     val metrics: Map<String, Double>,
@@ -131,6 +176,11 @@ data class AcousticVerificationReport(
     val repairPasses: Int = 0,
     val verdict: AcousticVerdict,
     val energyCorrection: List<EnergyGainPoint> = emptyList(),
+    /** Continuous musical ranking in [0, 1]; missing evidence is neutral, never a veto. */
+    val qualityScore: Double = 0.5,
+    val hardDefects: Set<AcousticHardDefect> = emptySet(),
+    /** Measured once; applied by the compiler, not proof of a second rendered pass. */
+    val recommendedDeckBAutoTrimDb: Float? = null,
 ) {
     val passed: Boolean get() = verdict == AcousticVerdict.PASSED || verdict == AcousticVerdict.REPAIRED
 }
@@ -145,7 +195,7 @@ data class TransitionPortfolio(
 }
 
 @Serializable
-enum class Vc108FilterMode(val nativeId: Int) { BYPASS(0), HPF(1), LPF(2), SPLIT_MID(3) }
+enum class Vc108FilterMode(val nativeId: Int) { BYPASS(0), HPF(1), LPF(2), SPLIT_MID(3), LPF24(4) }
 
 @Serializable
 enum class Vc109LaneKind(val nativeId: Int) {
@@ -193,6 +243,9 @@ data class Vc108DeckConfig(
     val riserEndFrame: Long = 0,
     val splitTimelineLoopCarry: Boolean = false,
     val lanes: List<Vc109AutomationLane> = emptyList(),
+    val riserImpactEnabled: Boolean = false,
+    val riserImpactFrame: Long = -1L,
+    val muffleWarmth: Float = 1f,
 )
 
 @Serializable

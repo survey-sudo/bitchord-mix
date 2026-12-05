@@ -884,6 +884,7 @@ bool parseVc108Rack(const JsonVal& root, bitchord::loopmix::Vc108RackSettings& c
       if (const auto* mode = obj.get("filterMode")) {
         if (mode->str == "HPF") deck.filterMode = FilterMode::HPF;
         else if (mode->str == "LPF") deck.filterMode = FilterMode::LPF;
+        else if (mode->str == "LPF24") deck.filterMode = FilterMode::LPF24;
         else if (mode->str == "SPLIT_MID") deck.filterMode = FilterMode::SPLIT_MID;
         else if (mode->str != "BYPASS") { err = "invalid vc108Rack filterMode"; return false; }
       }
@@ -897,8 +898,28 @@ bool parseVc108Rack(const JsonVal& root, bitchord::loopmix::Vc108RackSettings& c
           !number(obj,"hallSend",deck.hallSend) || !number(obj,"hallReturn",deck.hallReturn) ||
           !number(obj,"vocalMatchDb",deck.vocalMatchDb) || !number(obj,"riserLevel",deck.riserLevel) ||
           !frame(obj,"riserStartFrame",deck.riserStartFrame) || !frame(obj,"riserEndFrame",deck.riserEndFrame) ||
+          !boolean(obj,"riserImpactEnabled",deck.riserImpactEnabled) ||
+          !frame(obj,"riserImpactFrame",deck.riserImpactFrame) ||
+          !number(obj,"muffleWarmth",deck.muffleWarmth) ||
+          !number(obj,"microCrossfadeMs",deck.microCrossfadeMs) ||
           !boolean(obj,"splitTimelineLoopCarry",deck.splitTimelineLoopCarry) ||
           !frame(obj,"hallFreezeFrame",deck.hallFreezeFrame)) return false;
+      // vc110 incoming Auto-Intro hook-tease loop bounds. `loop*Frame` is the
+      // generic name; `inLoop*Frame` is the deck-IN alias named by the vc110 plan.
+      auto readLoopFrames = [&](const char* generic, const char* alias, int64_t& target) {
+        int64_t genericValue = target, aliasValue = target;
+        if (!frame(obj, generic, genericValue)) return false;
+        if (index == 1 && !frame(obj, alias, aliasValue)) return false;
+        if (obj.get(generic) && index == 1 && obj.get(alias) && genericValue != aliasValue) {
+          err = std::string("conflicting vc108Rack loop fields: ") + generic + " vs " + alias;
+          return false;
+        }
+        target = obj.get(generic) ? genericValue : aliasValue;
+        return true;
+      };
+      if (!readLoopFrames("loopStartFrame", "inLoopStartFrame", deck.loopStartFrame) ||
+          !readLoopFrames("loopEndFrame", "inLoopEndFrame", deck.loopEndFrame) ||
+          !readLoopFrames("loopReleaseFrame", "inLoopReleaseFrame", deck.loopReleaseFrame)) return false;
     }
   }
   if (!config.valid()) { err = "vc108Rack setting outside supported range"; return false; }
@@ -1272,6 +1293,27 @@ bool validateCanonicalContent(const JsonVal& root, int sr, const CanonicalDeckSe
       }
     }
   }
+  if (const auto* rackNode = root.get("vc108Rack")) {
+    if (const auto* decks = rackNode->get("decks"); decks && decks->kind == JsonVal::J_ARR) {
+      for (int deck = 0; deck < 2; ++deck) {
+        const auto& config = club.decks[deck];
+        const auto& setup = deck == 0 ? out : in;
+        if (config.loopStartFrame >= 0 || config.loopEndFrame >= 0 || config.loopReleaseFrame >= 0) {
+          if (config.loopStartFrame < 0 || config.loopEndFrame <= config.loopStartFrame ||
+              config.loopEndFrame > setup.frameCount ||
+              (config.loopReleaseFrame >= 0 && config.loopReleaseFrame < config.loopEndFrame)) {
+            err = "vc110 loop override is outside the deck region";
+            return false;
+          }
+        }
+        if (config.riserImpactEnabled && config.riserImpactFrame < 0 &&
+            !(config.riserEndFrame > config.riserStartFrame)) {
+          err = "enabled vc110 riser impact needs riserImpactFrame or a timed riser";
+          return false;
+        }
+      }
+    }
+  }
   if (!seen[0][0] || !seen[1][0]) { err = "canonical script requires both OUT/IN GAIN lanes"; return false; }
   if (club.vocalReleaseEndFrame >= 0 && !stems[0][0]) {
     err = "vc108 vocal release requires an outgoing VOCALS stem"; return false;
@@ -1346,7 +1388,9 @@ bool validateCanonicalContent(const JsonVal& root, int sr, const CanonicalDeckSe
   double loopSeamSec = .012;
   if (const JsonVal* fx = root.get("fxParams"); fx && fx->kind == JsonVal::J_OBJ) {
     if (const JsonVal* lp = fx->get("loop"); lp && lp->kind == JsonVal::J_OBJ && lp->hasNum("seamCrossfadeMs")) {
-      loopSeamSec = std::clamp(lp->numField("seamCrossfadeMs", 12), 12.0, 32.0) * .001;
+      // vc110 micro seams are 5 ms; accept the full authored 0.5..32 ms range
+      // when proving the decoded PCM covers the loop wrap.
+      loopSeamSec = std::clamp(lp->numField("seamCrossfadeMs", 12), .5, 32.0) * .001;
     }
   }
   auto covered = [&](const CanonicalDeckSetup& d, double endPosition, bool incoming) {

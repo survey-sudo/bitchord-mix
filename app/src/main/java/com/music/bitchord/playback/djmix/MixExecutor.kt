@@ -281,10 +281,10 @@ class MixExecutor(
         // Android promotion must describe the very session that was probed.
         // JNI-less JVM tests retain their deterministic machine-only adapter.
         if (event is MixEvent.RendererPrepared && LoopMixRenderer.available) {
-            val report = event.verifiedPlan?.acousticVerification
-            if (report?.source != com.music.bitchord.djmix.core.contracts.AcousticProbeSource.NATIVE_PCM ||
-                !report.passed || report.unavailableEvidence.isNotEmpty()) {
-                return dispatch(MixEvent.RendererBuildRefused(event.generation, "native_acoustic_report_missing_or_failed"))
+            // vc110: admission is measured safety only (see NativeSessionAdmission).
+            // A missing probe still refuses; advisory gates and missing evidence do not.
+            NativeSessionAdmission.refusal(event.verifiedPlan?.acousticVerification)?.let { refusal ->
+                return dispatch(MixEvent.RendererBuildRefused(event.generation, "native_acoustic_report_missing_or_failed:$refusal"))
             }
         }
         val changes = ArrayList<TastePersistenceSnapshot>(1)

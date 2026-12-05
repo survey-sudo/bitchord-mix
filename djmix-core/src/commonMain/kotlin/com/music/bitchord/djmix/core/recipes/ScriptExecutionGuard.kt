@@ -47,7 +47,7 @@ object ScriptExecutionGuard {
     ): MixOutcome<TransitionScriptV1> {
         ForbiddenFxGuard.modeRefusal(plan.djLevel, plan.recipeId, plan.choreography?.technique)?.let { return choreography(it) }
         if (script.djLevel?.let { it != plan.djLevel } == true || script.recipeId?.let { it != plan.recipeId } == true ||
-            (plan.djLevel == DjLevel.FESTIVAL && (script.djLevel != plan.djLevel ||
+            (plan.djLevel != DjLevel.SUBTLE && (script.djLevel != plan.djLevel || script.recipeId != plan.recipeId ||
                 script.archetypeTechnique != plan.choreography?.technique))
         ) return choreography("frozen_mode_identity_mismatch")
         geometryRefusal(script, plan)?.let { return it }
@@ -112,13 +112,28 @@ object ScriptExecutionGuard {
             if (millis(g.out.regionStartSec + g.out.knotPositions.first() / sr) != plan.frozenExitMs ||
                 millis(g.inbound.regionStartSec + g.inbound.knotPositions.first() / sr) != plan.frozenEntryMs
             ) return invalid("frozen_source_anchor_mismatch")
-            val declaredHold = plan.recipeParams["incomingHoldSec"] ?: 0.0
+            val declaredHold = plan.choreography?.incomingLoopStartMixSec ?: plan.recipeParams["incomingHoldSec"] ?: 0.0
             if (!nonnegative(declaredHold) || abs(initialHold(g.inbound) / sr - declaredHold) > 0.5 / sr) {
                 return MixOutcome.Refused(RefusalReason.HANDOFF_HOLD_MISMATCH, "frozen_initial_hold_mismatch")
             }
-            if (plan.geometry == TransitionGeometry.STRAIGHT &&
-                (g.out.loopEndFrame > g.out.loopStartFrame || g.inbound.loopEndFrame > g.inbound.loopStartFrame)
-            ) return invalid("straight_plan_has_loop")
+            val move = plan.choreography
+            fun loopDeclaration(d: DeckRenderSetupV1, start: Double?, end: Double?, from: Double?, until: Double?): String? {
+                val values = listOf(start, end, from, until)
+                if (values.all { it == null }) return if (plan.geometry == TransitionGeometry.STRAIGHT &&
+                    d.loopEndFrame > d.loopStartFrame) "undeclared_loop" else null
+                if (values.any { it == null || !it.isFinite() || it < 0.0 } || end!! <= start!! || until!! <= from!! || until > release)
+                    return "loop_declaration_numeric"
+                if (abs(d.regionStartSec + d.loopStartFrame / sr.toDouble() - start) > .5 / sr ||
+                    abs(d.regionStartSec + d.loopEndFrame / sr.toDouble() - end) > .5 / sr)
+                    return "loop_source_mismatch"
+                val releaseAt = d.releaseAtFrame ?: return "loop_release_missing"
+                if (abs(positionAt(d, until * sr) - releaseAt) > .5) return "loop_release_clock_mismatch"
+                return null
+            }
+            loopDeclaration(g.out, move?.outgoingLoopStartSec, move?.outgoingLoopEndSec,
+                move?.outgoingLoopStartMixSec, move?.outgoingLoopReleaseMixSec)?.let { return invalid("out_$it") }
+            loopDeclaration(g.inbound, move?.incomingLoopStartSec, move?.incomingLoopEndSec,
+                move?.incomingLoopStartMixSec, move?.incomingLoopReleaseMixSec)?.let { return invalid("in_$it") }
             if (plan.geometry == TransitionGeometry.LOOP && g.out.loopEndFrame <= g.out.loopStartFrame) {
                 return invalid("loop_plan_missing_out_loop")
             }
@@ -537,14 +552,15 @@ object ScriptExecutionGuard {
         ForbiddenFxGuard.refusal(recipe)?.let { return choreography(it) }
         if (recipe.id != plan.recipeId) return invalid("frozen_recipe_id_mismatch")
         ForbiddenFxGuard.modeRefusal(plan.djLevel, recipe.id, plan.choreography?.technique)?.let { return choreography(it) }
-        if (!plan.djLevel.atLeast(recipe.level)) return choreography("recipe_level_ineligible")
+        val unifiedMove = plan.recipeParams["clubEngine"] == 1.0 && plan.choreography != null && steps.isEmpty()
+        if (!unifiedMove && !plan.djLevel.atLeast(recipe.level)) return choreography("recipe_level_ineligible")
         val release = plan.overlapDurationMs / 1000.0
         if (plan.recipeParams["incomingHoldSec"]?.let { !nonnegative(it) || it > release } == true ||
             plan.recipeParams["vocalEntrySec"]?.let { !nonnegative(it) || it > release } == true ||
             plan.recipeParams["outVocalReleaseSec"]?.let { !nonnegative(it) || it > release } == true ||
             plan.recipeParams["fadeSec"]?.let { !it.isFinite() || it < minOf(0.5, release) || it > release } == true
         ) return invalid("recipe_plan_parameter_would_be_coerced")
-        if (plan.recipeParams["clubEngine"] == 1.0 && plan.choreography != null && steps.isEmpty()) return null
+        if (unifiedMove) return null
         if (!recipe.energyDelta.isFinite() || recipe.requirements.genreAffinity.values.any { !it.isFinite() } ||
             !recipe.requirements.maxTempoGap.isFinite() || !recipe.requirements.minOverlapBars.isFinite() ||
             !recipe.requirements.minGridConfidence.isFinite() || recipe.requirements.maxTempoGap < 0.0 ||

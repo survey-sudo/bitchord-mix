@@ -60,6 +60,7 @@ data class CommittedExecutionDescriptor(
     val passedStamps: List<String>,
     val unavailableLabels: List<String>,
     val technicalDiagnostics: String,
+    val qualityScore: Double? = null,
 )
 
 private val stemOnlyBadges = listOf("Acapella Ride", "Stem Shuffle", "Vocal Release")
@@ -145,6 +146,7 @@ fun describeCommitted(facts: CommittedExecutionFacts): CommittedExecutionDescrip
         passedStamps = passedAcousticStamps(facts.acousticReport),
         unavailableLabels = (facts.acousticReport?.unavailableEvidence ?: facts.unavailableGates).map { acousticGateLabel(it) }.distinct(),
         technicalDiagnostics = technical,
+        qualityScore = facts.acousticReport?.qualityScore,
     )
 }
 
@@ -156,7 +158,7 @@ fun passedAcousticStamps(report: AcousticVerificationReport?): List<String> {
         if (passed(AcousticGate.G3_SUB_BASS)) add("Single Bass")
         if (passed(AcousticGate.G5_KICK_LOCK)) add("Beat Locked")
         if (passed(AcousticGate.G6_HARMONY)) add("Harmonic")
-        if (passed(AcousticGate.G4_ENERGY) && report.metrics["truePeakDbtp"]?.let { it.isFinite() && it <= -0.95 } == true) add("Flat Energy")
+        if (passed(AcousticGate.G4_ENERGY) && report.metrics["truePeakDbtp"]?.let { it.isFinite() && it <= -0.95 } == true) add("Loudness Balanced")
     }
 }
 
@@ -226,21 +228,28 @@ private fun resolveStemMode(facts: CommittedExecutionFacts): ActualStemMode {
 
 private fun honestMoveName(facts: CommittedExecutionFacts, stemMode: ActualStemMode, clean: Boolean): String {
     if (clean) return "Clean Handover"
-    val flagship = when (facts.technique) {
+    val flagship = when (facts.technique?.signatureMove) {
+        DjTechnique.MUFFLE_FILTER_OPEN -> "Muffle-In & Drop Open"
+        DjTechnique.RISER_BUILD_DROP -> "Riser Build & Drop"
+        DjTechnique.LR4_BASS_SWAP -> "Club Bass Swap"
+        DjTechnique.LOOP_EXTEND_RIDE -> "Loop-Extend Ride"
+        DjTechnique.HOOK_INTERPOLATION_TEASE -> "Hook Tease Drop"
+        DjTechnique.ACAPELLA_RIDE -> if (stemMode == ActualStemMode.NONE) "Muffle-In & Drop Open" else "Acapella Ride"
         DjTechnique.DROP_SWAP -> "Drop Swap"
         DjTechnique.DOUBLE_DROP -> "Double Drop"
-        DjTechnique.STEM_MASHUP_VOCAL_OVER -> "Stem Mashup"
+        DjTechnique.STEM_MASHUP_VOCAL_OVER -> if (stemMode == ActualStemMode.NONE) "Phrase Ride" else "Stem Mashup"
         DjTechnique.LOOP_ROLL_DROP_SLAM -> "Loop-Roll Drop Slam"
         DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE -> "Bass & Drum Trade"
         DjTechnique.SPLIT_TIMELINE_LOOP_CARRY_V2, DjTechnique.SPLIT_TIMELINE_LOOP_CARRY -> "Loop-Carry"
-        DjTechnique.STAGGERED_STEM_SHUFFLE -> "Staggered Stem Shuffle"
-        DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE, DjTechnique.POLYRHYTHMIC_ECHO_LOCK -> "3:2 Echo Drop"
+        DjTechnique.STAGGERED_STEM_SHUFFLE -> if (stemMode == ActualStemMode.NONE) "Staggered LR4 Shuffle" else "Staggered Stem Shuffle"
+        DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE -> ratioDropLabel(facts)
         else -> null
     }
     if (flagship != null) {
         val tier = when {
             facts.technique in setOf(DjTechnique.LOOP_ROLL_DROP_SLAM, DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE,
-                DjTechnique.POLYRHYTHMIC_ECHO_LOCK) -> "Native"
+                DjTechnique.POLYRHYTHMIC_ECHO_LOCK, DjTechnique.HALF_DOUBLE_TIME_LOCK, DjTechnique.RISER_BUILD_DROP,
+                DjTechnique.HARMONIC_RISER, DjTechnique.TENSION_SWAP) -> "Native"
             stemMode == ActualStemMode.FOUR -> "4-Stem"
             stemMode == ActualStemMode.VOCAL -> "Vocal-Stem"
             else -> "LR4 EQ"
@@ -283,6 +292,14 @@ private fun honestMoveName(facts: CommittedExecutionFacts, stemMode: ActualStemM
         technique == DjTechnique.CLEAN_PHRASE_HANDOVER || technique == DjTechnique.BREATH_CROSSFADE -> "Phrase Handover"
         else -> facts.recipeName?.trim()?.takeIf { it.isNotEmpty() } ?: technique?.displayName ?: "Mix"
     } + " · $tier"
+}
+
+private fun ratioDropLabel(facts: CommittedExecutionFacts): String {
+    if (facts.technique == DjTechnique.HALF_DOUBLE_TIME_LOCK) return "Half/Double-Time Riser Drop"
+    val high = maxOf(facts.outgoingBpm, facts.incomingBpm)
+    val low = minOf(facts.outgoingBpm, facts.incomingBpm)
+    return if (low > 0 && kotlin.math.abs(high.toDouble() / low - 2.0) < .15)
+        "Half/Double-Time Riser Drop" else "3:2 Riser Drop"
 }
 
 private fun committedHeadline(facts: CommittedExecutionFacts, move: String): String {
@@ -328,7 +345,13 @@ private fun tempoKeyStrategy(facts: CommittedExecutionFacts): String {
         ""
     }
     val strategy = when (facts.technique) {
-        DjTechnique.POLYRHYTHMIC_ECHO_LOCK -> "3:2 Polyrhythmic Dub-Echo Bridge"
+        DjTechnique.POLYRHYTHMIC_ECHO_LOCK, DjTechnique.HALF_DOUBLE_TIME_LOCK,
+        DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE -> ratioDropLabel(facts)
+        DjTechnique.MUFFLE_FILTER_OPEN -> "Muffle-In & Drop Open"
+        DjTechnique.RISER_BUILD_DROP, DjTechnique.HARMONIC_RISER, DjTechnique.TENSION_SWAP -> "Riser Build & Drop"
+        DjTechnique.LOOP_EXTEND_RIDE, DjTechnique.FILTERED_LOOP_EXTEND,
+        DjTechnique.SPLIT_TIMELINE_LOOP_CARRY, DjTechnique.SPLIT_TIMELINE_LOOP_CARRY_V2 -> "Loop-Extend Ride"
+        DjTechnique.HOOK_INTERPOLATION_TEASE, DjTechnique.LOOP_TEASE -> "Hook Tease Drop"
         DjTechnique.APPROACH_TEMPO_RAMP ->
             if (facts.recipeId.equals("F8", true) || facts.recipeName?.contains("Double", true) == true) {
                 "Approach Ramp + Double Drop"

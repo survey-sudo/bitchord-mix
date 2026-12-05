@@ -88,7 +88,7 @@ class Vc103Phase2ContractTest {
     }
 
     @Test
-    fun lastResortOnBeatmatchablePairIsBeatmatched() {
+    fun clubRecoveryOnBeatmatchablePairDoesNotFallBackToASubtleRecipe() {
         val request = PlannerRequest(
             generation = 1L,
             outTrack = track("lr-out", 124.0),
@@ -97,8 +97,10 @@ class Vc103Phase2ContractTest {
             positionMs = 99_500L,
         )
         val exit = assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.planLastResortMusicalExit(request)).value
-        assertTrue(exit.recipeId in setOf("S2", "S1"), "last resort must prefer S2/S1, got ${exit.recipeId}")
-        assertTrue(exit.isLastResort)
+        assertTrue(exit.choreography?.beatMatched == true)
+        assertTrue(!exit.isLastResort)
+        assertEquals(null, com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard.modeRefusal(
+            DjLevel.CLUB, exit.recipeId, exit.choreography?.technique))
     }
 
     @Test

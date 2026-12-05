@@ -2,14 +2,18 @@ package com.music.bitchord.playback.djmix
 
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.playback.smart.EnergySample
+import com.music.bitchord.playback.smart.FilterTransitionVariant
 import com.music.bitchord.playback.smart.TrackAnalysis
 import com.music.bitchord.playback.smart.TransitionPlan
 import com.music.bitchord.playback.smart.TransitionStyle
 import com.music.bitchord.playback.smart.VOCAL_ACTIVE_THRESHOLD
 import com.music.bitchord.playback.smart.alignTempoOctave
 import com.music.bitchord.playback.smart.vocalActivityBetween
+import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.log10
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
 /**
@@ -108,17 +112,45 @@ internal object PairOverlapSafetyPredicate {
 }
 
 /**
- * The only emergency non-native path once [PairOverlapSafetyPredicate] forbids a unity-rate overlap.
- * Song A releases over at most 350 ms at its musical end. Song B starts at its first onset.
- * The two beat grids never play together: overlap is the release, not a shared bar.
+ * vc110 last-resort non-native handover, used only when [PairOverlapSafetyPredicate]
+ * forbids a unity-rate overlap **and** no native renderer could be constructed.
+ *
+ * The old path cut song A dead over 250 ms and dropped song B in at its own master
+ * level, which is heard as a slam. This one rides the existing bounded-decline carve
+ * ([FilterTransitionVariant.DECLINE]) over 2.5–4.0 s at the outgoing track's musical
+ * end: the outgoing fader falls early, the incoming fader rises late, so the loud
+ * regions never coincide, and the measured p90 difference is locked into the plan so
+ * the two sides meet at the same level. It is a fallback, not a preference: a native
+ * session is always promoted when one exists.
  */
-internal object EmergencyCleanHandover {
-    const val MAX_OVERLAP_MS = 350L
-    const val MIN_FADE_MS = 180L
-    const val DEFAULT_FADE_MS = 250L
-    const val MODE = "Clean Handover (No Overlap)"
-    const val MODE_FLAG = "clean_handover_no_overlap"
+internal object MatchedLoudnessHandover {
+    const val MIN_CROSSFADE_MS = 2_500L
+    const val MAX_CROSSFADE_MS = 4_000L
+    const val DEFAULT_CROSSFADE_MS = 3_000L
+    const val MAX_TRIM_DB = 9f
+    const val MODE = "Matched-Loudness Crossfade"
+    const val MODE_FLAG = "matched_loudness_crossfade"
     const val SILENCE_DBFS = -45.0
+
+    /**
+     * Level offset the incoming deck needs so both sides are heard at the same
+     * loudness: `clamp(outgoingP90 - incomingP90, -9, +9) dB` (positive = incoming
+     * is quieter than the outgoing master). Consumed by the crossfade telemetry and
+     * recorded in the plan's policy reasons.
+     */
+    fun trimDb(outgoing: TrackAnalysis, incoming: TrackAnalysis): Float {
+        val loudOut = p90Lufs(outgoing) ?: return 0f
+        val loudIn = p90Lufs(incoming) ?: return 0f
+        val delta = loudOut - loudIn
+        if (!delta.isFinite()) return 0f
+        return delta.coerceIn(-MAX_TRIM_DB.toDouble(), MAX_TRIM_DB.toDouble()).toFloat()
+    }
+
+    /** Level-driven crossfade length, clamped to what the outgoing track can still give. */
+    fun crossfadeMs(outEndMs: Long, requestedMs: Long = DEFAULT_CROSSFADE_MS): Long =
+        requestedMs.coerceIn(MIN_CROSSFADE_MS, MAX_CROSSFADE_MS)
+            .coerceAtMost(outEndMs.coerceAtLeast(0L))
+            .coerceAtLeast(0L)
 
     fun plan(
         outgoing: TrackAnalysis,
@@ -127,30 +159,36 @@ internal object EmergencyCleanHandover {
         nextDurationMs: Long,
         reason: String,
         forbidReasons: List<String>,
+        requestedCrossfadeMs: Long = DEFAULT_CROSSFADE_MS,
     ): NonNativeFallback {
         val outEndMs = musicalEndMs(outgoing, durationMs)
-        val fadeMs = releaseFadeMs(outEndMs)
-        val startMs = (outEndMs - fadeMs).coerceAtLeast(0L)
-        val overlapMs = (outEndMs - startMs).coerceIn(0L, MAX_OVERLAP_MS)
+        val overlapMs = crossfadeMs(outEndMs, requestedCrossfadeMs)
+        val startMs = (outEndMs - overlapMs).coerceAtLeast(0L)
         val inCueMs = firstMusicalOnsetMs(incoming, nextDurationMs)
-        val overlapSec = overlapMs / 1000.0
+        val trim = trimDb(outgoing, incoming)
         val transition = TransitionPlan(
             shouldStart = true,
             markerVisible = true,
             blocked = false,
-            reason = "clean-handover:$reason",
+            reason = "matched-loudness:$reason",
             transitionStart = startMs / 1000.0,
             transitionEnd = outEndMs / 1000.0,
-            fadeSeconds = overlapSec,
-            transitionStyle = TransitionStyle.NATURAL,
+            fadeSeconds = overlapMs / 1000.0,
+            transitionStyle = TransitionStyle.DJ_FILTER,
             incomingCueTime = inCueMs / 1000.0,
             incomingPlaybackRate = 1.0,
             outgoingPlaybackRate = 1.0,
             bassSwap = false,
+            filterSweep = 1.0,
+            filterVariant = FilterTransitionVariant.DECLINE,
             beatSeconds = 0.0,
             phaseLock = false,
             transitionBeats = 0,
-            policyReasons = listOf(MODE_FLAG, "overlapMs=$overlapMs") + forbidReasons,
+            policyReasons = listOf(
+                MODE_FLAG,
+                "overlapMs=$overlapMs",
+                "loudnessTrimDb=${"%.2f".format(Locale.ROOT, trim)}",
+            ) + forbidReasons,
             mixSummary = MODE,
         )
         return NonNativeFallback(
@@ -160,18 +198,23 @@ internal object EmergencyCleanHandover {
             outEndMs = outEndMs,
             inCueMs = inCueMs,
             beatSec = 0.0,
-            cleanHandover = true,
+            matchedLoudnessCrossfade = true,
             mode = MODE,
             forbidReasons = forbidReasons,
-            simultaneousBeatOverlapMs = 0L,
+            loudnessTrimDb = trim,
+            simultaneousBeatOverlapMs = overlapMs,
         )
     }
 
-    fun releaseFadeMs(outEndMs: Long): Long = when {
-        outEndMs >= MAX_OVERLAP_MS -> DEFAULT_FADE_MS
-        outEndMs >= MIN_FADE_MS -> outEndMs
-        else -> outEndMs.coerceAtLeast(0L)
-    }.coerceIn(0L, MAX_OVERLAP_MS)
+    /** Measured p90 section loudness, or the level curve's own p90 when that is absent. */
+    private fun p90Lufs(analysis: TrackAnalysis): Double? {
+        analysis.loudSectionP90Lufs?.takeIf { it.isFinite() }?.let { return it.toDouble() }
+        val curve = analysis.energyCurve.filter { it.energy.isFinite() }
+        if (curve.size < 4) return null
+        val dbfs = curve.any { it.energy < 0.0 }
+        val values = curve.map { if (dbfs) it.energy else 20.0 * log10(it.energy.coerceAtLeast(1e-6)) }.sorted()
+        return values[((values.size - 1) * 0.9).roundToInt().coerceIn(0, values.lastIndex)]
+    }
 }
 
 internal data class NonNativeFallback(
@@ -181,28 +224,37 @@ internal data class NonNativeFallback(
     val outEndMs: Long,
     val inCueMs: Long,
     val beatSec: Double,
-    val cleanHandover: Boolean,
+    val matchedLoudnessCrossfade: Boolean,
     val mode: String,
     val forbidReasons: List<String> = emptyList(),
-    val simultaneousBeatOverlapMs: Long = if (cleanHandover) 0L else overlapMs,
+    /** Level offset measured for the incoming deck; 0 when the pair could not be measured. */
+    val loudnessTrimDb: Float = 0f,
+    val simultaneousBeatOverlapMs: Long = overlapMs,
 ) {
     init {
-        if (cleanHandover) {
-            require(overlapMs <= EmergencyCleanHandover.MAX_OVERLAP_MS) {
-                "clean handover overlap $overlapMs exceeds ${EmergencyCleanHandover.MAX_OVERLAP_MS}"
+        if (matchedLoudnessCrossfade) {
+            // A track that ends sooner than the shortest musical crossfade can only be
+            // given what it has; every other case must stay in the 2.5–4.0 s band.
+            require(overlapMs in 0L..MatchedLoudnessHandover.MAX_CROSSFADE_MS) {
+                "matched crossfade $overlapMs ms exceeds ${MatchedLoudnessHandover.MAX_CROSSFADE_MS}"
             }
-            require(plan.transitionStyle != TransitionStyle.EQUAL_POWER)
+            require(overlapMs >= MatchedLoudnessHandover.MIN_CROSSFADE_MS ||
+                outEndMs < MatchedLoudnessHandover.MIN_CROSSFADE_MS) {
+                "matched crossfade $overlapMs ms is shorter than ${MatchedLoudnessHandover.MIN_CROSSFADE_MS}"
+            }
+            require(plan.transitionStyle == TransitionStyle.DJ_FILTER)
+            require(plan.filterVariant == FilterTransitionVariant.DECLINE && plan.filterSweep == 1.0)
             require(plan.incomingPlaybackRate == 1.0 && plan.outgoingPlaybackRate == 1.0)
-            require(simultaneousBeatOverlapMs == 0L)
+            require(abs(loudnessTrimDb) <= MatchedLoudnessHandover.MAX_TRIM_DB + 1e-3f)
         }
     }
 }
 
 /**
  * Chooses the non-native plan. A predicate failure never returns [TransitionStyle.EQUAL_POWER]
- * at 1.0x. A tempo-only miss that [BailFallbackHandler.selectClassicRecoveryPlan] already
- * resolves as a real [TransitionStyle.DJ_BLEND] stays on that blend; every other failure
- * is [EmergencyCleanHandover].
+ * at 1.0x for a grid that cannot be shared — it returns the [MatchedLoudnessHandover]
+ * crossfade instead. A tempo-only miss that [BailFallbackHandler.selectClassicRecoveryPlan]
+ * already resolves as a real [TransitionStyle.DJ_BLEND] stays on that blend.
  */
 internal fun resolveNonNativeFallback(
     outgoing: TrackAnalysis,
@@ -215,6 +267,7 @@ internal fun resolveNonNativeFallback(
     failedPlan: TransitionPlanV1?,
     configuredFadeMs: Long,
     reason: String,
+    crossfadeMs: Long = MatchedLoudnessHandover.DEFAULT_CROSSFADE_MS,
 ): NonNativeFallback {
     val verdict = PairOverlapSafetyPredicate.evaluate(outgoing, incoming, bothAnalyzed, coarseDecline)
     val classic = classicRecoveryFallback(
@@ -223,8 +276,8 @@ internal fun resolveNonNativeFallback(
     )
     val beatmatchedBlend = classic.plan.transitionStyle == TransitionStyle.DJ_BLEND
     if (verdict.forbidsUnbeatmatchedOverlap && !(verdict.tempoOnly && beatmatchedBlend)) {
-        return EmergencyCleanHandover.plan(
-            outgoing, incoming, durationMs, nextDurationMs, reason, verdict.reasons,
+        return MatchedLoudnessHandover.plan(
+            outgoing, incoming, durationMs, nextDurationMs, reason, verdict.reasons, crossfadeMs,
         )
     }
     return classic
@@ -279,7 +332,7 @@ private fun classicRecoveryFallback(
         outEndMs = outEndMs,
         inCueMs = inCueMs,
         beatSec = beatSec,
-        cleanHandover = false,
+        matchedLoudnessCrossfade = false,
         mode = if (unityOverlap) "classic-equal-power" else "classic",
         simultaneousBeatOverlapMs = fadeMs,
     )
@@ -341,7 +394,7 @@ private fun lastAudibleSec(curve: List<EnergySample>): Double? {
     var last: Double? = null
     for (sample in curve) {
         if (!sample.time.isFinite() || !sample.energy.isFinite()) continue
-        val silent = if (dbfs) sample.energy < EmergencyCleanHandover.SILENCE_DBFS else sample.energy < LINEAR_SILENCE
+        val silent = if (dbfs) sample.energy < MatchedLoudnessHandover.SILENCE_DBFS else sample.energy < LINEAR_SILENCE
         if (!silent) last = sample.time
     }
     return last
@@ -352,7 +405,7 @@ private fun firstAudibleSec(curve: List<EnergySample>): Double? {
     val dbfs = curve.any { it.energy.isFinite() && it.energy < 0.0 }
     for (sample in curve.sortedBy { it.time }) {
         if (!sample.time.isFinite() || !sample.energy.isFinite()) continue
-        val silent = if (dbfs) sample.energy < EmergencyCleanHandover.SILENCE_DBFS else sample.energy < LINEAR_SILENCE
+        val silent = if (dbfs) sample.energy < MatchedLoudnessHandover.SILENCE_DBFS else sample.energy < LINEAR_SILENCE
         if (!silent) return sample.time.coerceAtLeast(0.0)
     }
     return null

@@ -51,7 +51,7 @@ class CommittedExecutionDescriptorTest {
             ),
         )
         assertEquals(ActualStemMode.FOUR, described.actualStemMode)
-        assertEquals("Stem Shuffle · 4-Stem", described.honestMoveName)
+        assertEquals("Staggered Stem Shuffle · 4-Stem", described.honestMoveName)
         assertEquals("4-Stem", described.engineTierLabel)
         val vocal = describeCommitted(
             dryFacts("C3", "Acapella Ride", technique = DjTechnique.ACAPELLA_RIDE).copy(
@@ -159,7 +159,7 @@ class CommittedExecutionDescriptorTest {
         val bridge = describeCommitted(
             dryFacts("F10", "Echo", technique = DjTechnique.POLYRHYTHMIC_ECHO_LOCK).copy(outgoingBpm = 86, incomingBpm = 126),
         )
-        assertEquals("86 → 126 BPM · 3:2 Polyrhythmic Dub-Echo Bridge", bridge.tempoKeyStrategy)
+        assertEquals("86 → 126 BPM · 3:2 Riser Drop", bridge.tempoKeyStrategy)
         val ramp = describeCommitted(
             dryFacts("F8", "Double Drop", technique = DjTechnique.APPROACH_TEMPO_RAMP).copy(outgoingBpm = 124, incomingBpm = 126),
         )

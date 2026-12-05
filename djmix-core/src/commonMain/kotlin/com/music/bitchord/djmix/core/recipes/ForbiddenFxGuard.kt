@@ -3,12 +3,14 @@ package com.music.bitchord.djmix.core.recipes
 import com.music.bitchord.djmix.core.contracts.EnvelopeKind
 import com.music.bitchord.djmix.core.contracts.DjLevel
 import com.music.bitchord.djmix.core.contracts.DjTechnique
+import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.FxCapability
 import com.music.bitchord.djmix.core.contracts.RecipeFxType
 import com.music.bitchord.djmix.core.contracts.RecipeStepV2
 import com.music.bitchord.djmix.core.contracts.RecipeV2
 import com.music.bitchord.djmix.core.contracts.ScriptFxParams
 import com.music.bitchord.djmix.core.contracts.TransitionScriptV1
+import com.music.bitchord.djmix.core.contracts.Vc108FilterMode
 import com.music.bitchord.djmix.core.contracts.Vc109LaneKind
 import com.music.bitchord.djmix.core.planner.RecipeCatalogEntry
 
@@ -48,15 +50,25 @@ object ForbiddenFxGuard {
     fun recipeRefusal(recipeId: String?): String? =
         if (banned(recipeId)) "forbidden_effect_family:brake_spinback:$recipeId" else null
 
+    private val clubMoves = setOf(DjTechnique.MUFFLE_FILTER_OPEN, DjTechnique.LR4_BASS_SWAP,
+        DjTechnique.LOOP_EXTEND_RIDE, DjTechnique.HOOK_INTERPOLATION_TEASE, DjTechnique.ACAPELLA_RIDE,
+        DjTechnique.STAGGERED_STEM_SHUFFLE, DjTechnique.LOOP_ROLL_DROP_SLAM,
+        DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE)
+    private val festivalMoves = clubMoves + setOf(DjTechnique.RISER_BUILD_DROP,
+        DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE, DjTechnique.DOUBLE_DROP, DjTechnique.DROP_SWAP,
+        DjTechnique.STEM_MASHUP_VOCAL_OVER)
+    private val aggressiveMoves = festivalMoves - DjTechnique.MUFFLE_FILTER_OPEN - DjTechnique.LR4_BASS_SWAP
+
     fun modeRefusal(level: DjLevel, recipeId: String?, move: DjTechnique?): String? {
         recipeRefusal(recipeId)?.let { return it }
         val id = recipeId?.trim()?.uppercase()
+        val signature = move?.signatureMove
         val allowed = when (level) {
-            DjLevel.FESTIVAL -> id != null && move?.festivalRecipeId == id
-            DjLevel.CLUB -> id != "S5" && move?.festivalRecipeId == null
-            DjLevel.SUBTLE -> move?.festivalRecipeId == null && move !in setOf(
-                DjTechnique.HARMONIC_RISER, DjTechnique.LOOP_TEASE, DjTechnique.TENSION_SWAP,
-            )
+            DjLevel.FESTIVAL -> id !in setOf(null, "S1", "S4", "S5", "S6") && signature in festivalMoves &&
+                id == move?.trueDjRecipeId
+            DjLevel.CLUB -> if (move == null) id !in setOf(null, "S4", "S5", "C2", "F5")
+                else signature in clubMoves && id == move.trueDjRecipeId
+            DjLevel.SUBTLE -> move?.festivalRecipeId == null && signature !in aggressiveMoves
         }
         return if (allowed) null else "forbidden_mode_move:$level:$id:$move"
     }
@@ -113,12 +125,21 @@ object ForbiddenFxGuard {
                         !deck.lanes.map { it.kind }.containsAll(lowBands) ||
                             deck.lanes.count { it.kind in lowBands && it.values.toSet().size > 1 } < 2
                     }) return "forbidden_mode_fallback:FESTIVAL"
-                if (rack.outgoing.lanes.none { it.kind == Vc109LaneKind.HARMONIC_RISER_LEVEL &&
+                if (script.archetypeTechnique?.signatureMove in setOf(DjTechnique.RISER_BUILD_DROP,
+                        DjTechnique.LOOP_ROLL_DROP_SLAM, DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE) &&
+                    rack.outgoing.lanes.none { it.kind == Vc109LaneKind.HARMONIC_RISER_LEVEL &&
                         it.values.any { value -> value > 0f } }) return "forbidden_mode_flat_rack:FESTIVAL"
                 val fx = script.fxParams
                 if (fx.sweep?.enabled == true || fx.incomingSweep?.enabled == true || fx.isolate ||
-                    script.envelopes.any { it.kind in setOf(EnvelopeKind.LOW_DB, EnvelopeKind.HIGH_PASS_HZ,
-                        EnvelopeKind.LOW_PASS_HZ, EnvelopeKind.FILTER_KNOB) }
+                    script.envelopes.any { lane ->
+                        val mode = if (lane.deck == DeckTarget.OUT) rack.outgoing.filterMode else rack.incoming.filterMode
+                        when (lane.kind) {
+                            EnvelopeKind.LOW_DB, EnvelopeKind.FILTER_KNOB -> true
+                            EnvelopeKind.HIGH_PASS_HZ -> mode != Vc108FilterMode.HPF
+                            EnvelopeKind.LOW_PASS_HZ -> mode != Vc108FilterMode.LPF24
+                            else -> false
+                        }
+                    }
                 ) return "forbidden_mode_legacy_filter:FESTIVAL"
             }
         }

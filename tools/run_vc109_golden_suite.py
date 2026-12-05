@@ -86,9 +86,18 @@ def energy_audit(directory, row, tracks):
     outgoing, incoming = (read_wave(track["wav"]) for track in tracks)
     geometry = script["renderGeometry"]
     a, b = geometry["out"], geometry["inbound"]
-    a_at = round(a["regionStartSec"] * 48000 + np.interp(0, a["knotFrames"], a["knotPositions"]))
+    def physical(deck, position):
+        loop_start, loop_end = deck["loopStartFrame"], deck["loopEndFrame"]
+        release = deck.get("releaseAtFrame")
+        if loop_end > loop_start and position >= loop_end:
+            if release is None or position < release:
+                position = loop_start + (position - loop_start) % (loop_end - loop_start)
+            else:
+                position = loop_end + position - release
+        return round(deck["regionStartSec"] * 48000 + position)
+    a_at = physical(a, np.interp(0, a["knotFrames"], a["knotPositions"]))
     last = len(rendered)
-    b_at = round(b["regionStartSec"] * 48000 + np.interp(last, b["knotFrames"], b["knotPositions"]) +
+    b_at = physical(b, np.interp(last, b["knotFrames"], b["knotPositions"]) +
                  max(0, last - b["knotFrames"][-1]) * (1 if b["runOn"] else
                      (b["knotPositions"][-1] - b["knotPositions"][-2]) / (b["knotFrames"][-1] - b["knotFrames"][-2])))
     # Three complete short-term windows need >=3s of source, plus one

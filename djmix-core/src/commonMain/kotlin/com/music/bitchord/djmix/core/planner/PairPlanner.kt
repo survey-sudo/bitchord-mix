@@ -31,6 +31,9 @@ object PairPlanner {
     private const val TASTE_WEIGHT_CAP: Double = 0.30
     private val EXPRESSIVE_FESTIVAL_IDS = setOf("F1", "F3", "F4", "F6", "F8", "F10", "F11", "C5", "C7", "C8", "C9")
 
+    internal fun tasteAdjustment(request: PlannerRequest, recipeId: String): Double =
+        request.tasteWeights[recipeId]?.takeIf { it.isFinite() }?.coerceIn(-TASTE_WEIGHT_CAP, TASTE_WEIGHT_CAP) ?: 0.0
+
     private val REFUSAL_PRIORITY: List<RefusalReason> = listOf(
         RefusalReason.HANDOFF_PCM_BEFORE_PROTECTED_EVENT,
         RefusalReason.EXIT_MID_VOCAL,
@@ -71,11 +74,6 @@ object PairPlanner {
         request: PlannerRequest,
         catalog: List<RecipeCatalogEntry> = BuiltInRecipeCatalog.entries,
     ): MixOutcome<TransitionPlanV1> {
-        ClubEnginePlanner.portfolio(request, catalog, 1)?.let { portfolio ->
-            return portfolio.winner?.let { MixOutcome.Ok(it) } ?: MixOutcome.Refused(
-                portfolio.refusalReason ?: RefusalReason.CHOREOGRAPHY_UNAVAILABLE, portfolio.refusalDetail.orEmpty())
-        }
-        if (!ArchetypeChoreographer.isEnabled(request)) return rank(request, catalog)
         val portfolio = planPortfolio(request, catalog, maxCandidates = 1)
         return portfolio.winner?.let { MixOutcome.Ok(it) } ?: MixOutcome.Refused(
             portfolio.refusalReason ?: RefusalReason.CHOREOGRAPHY_UNAVAILABLE,
@@ -88,11 +86,16 @@ object PairPlanner {
         catalog: List<RecipeCatalogEntry> = BuiltInRecipeCatalog.entries,
         maxCandidates: Int = 3,
     ): TransitionPortfolio {
-        ClubEnginePlanner.portfolio(request, catalog, maxCandidates.coerceIn(0, 3))?.let { return it }
+        val limit = maxCandidates.coerceIn(0, 3)
+        if (limit == 0) return TransitionPortfolio(emptyList())
+        ClubEnginePlanner.portfolio(request, catalog, limit)?.let { return it }
         val ranked = ArrayList<TransitionPlanV1>()
         val result = rank(request, catalog, ranked)
-        return ArchetypeChoreographer.portfolio(request, catalog, ranked, maxCandidates.coerceIn(0, 3),
+        val organic = ArchetypeChoreographer.portfolio(request, catalog, ranked, limit,
             (result as? MixOutcome.Refused)?.let { it.reason to it.detail })
+        if (organic.winner != null) return organic
+        val fallback = ClubEnginePlanner.portfolio(request, catalog, limit, includeSubtle = true)
+        return fallback?.takeIf { it.winner != null } ?: organic
     }
 
     private fun rank(
@@ -330,9 +333,7 @@ object PairPlanner {
      * [PlannerRequest.positionMs].
      */
     fun planLastResortMusicalExit(request: PlannerRequest): MixOutcome<TransitionPlanV1> {
-        if (request.djLevel == DjLevel.FESTIVAL) {
-            return MixOutcome.Refused(RefusalReason.CHOREOGRAPHY_UNAVAILABLE, "festival_disallows_last_resort")
-        }
+        if (request.djLevel != DjLevel.SUBTLE) return plan(request)
         if (!request.outTrack.isUsable || !request.inTrack.isUsable) {
             return MixOutcome.Refused(RefusalReason.WAITING_ON_ANALYSIS, "Track analysis missing or unusable")
         }
@@ -682,8 +683,7 @@ object PairPlanner {
         }
 
         // Bounded learned taste weight in [-0.3, +0.3] (Part B8).
-        val rawTaste = request.tasteWeights[recipe.id] ?: 0.0
-        val tasteAdjustment = if (rawTaste.isFinite()) rawTaste.coerceIn(-TASTE_WEIGHT_CAP, TASTE_WEIGHT_CAP) else 0.0
+        val tasteAdjustment = tasteAdjustment(request, recipe.id)
 
         val dropBoost = when {
             // vc103 Energy-Arc Landing: a verified build ride into the incoming drop is the

@@ -36,6 +36,20 @@ inline int loopSeamSamples(double sampleRate, double seamMs) {
   return std::max(1, int(std::lround(std::max(kLoopSeamSeconds, safeMs * 0.001) * sampleRate)));
 }
 
+/** vc110: 5 ms micro-crossfade for Auto-Outro / Auto-Intro tease loops. */
+constexpr double kClubMicroSeamSeconds = 0.005;
+inline int microLoopSeamSamples(double sampleRate, double seamMs) {
+  const double safeMs = std::isfinite(seamMs)
+      ? std::clamp(seamMs, kClubMicroSeamSeconds * 1000.0, kMaxLoopSeamSeconds * 1000.0)
+      : kClubMicroSeamSeconds * 1000.0;
+  return std::max(1, int(std::lround(safeMs * 0.001 * sampleRate)));
+}
+
+/** vc110 wet bus ceiling: -7 dB below the dry deck reference. */
+constexpr float kWetBusCeilingLinear = .19952623f;
+/** -6 dB incoming beat-1 kick ducking on the wet bus. */
+constexpr float kWetKickDuckLinear = .49881277f;
+
 /** Start (mix seconds) for Echo's final positive-to-zero send release. */
 double echoWetRetireStart(const Envelope& sendEnv, const Envelope& gainEnv, double stopAt, bool runOn) {
   if (runOn) return kNoRetire;
@@ -708,7 +722,8 @@ bool Vc108RackSettings::enabled() const {
   for (const auto& deck : decks) {
     if (deck.tempoRamp.enabled() || deck.pitchSemitones != 0 || deck.isolatorEnabled ||
         deck.filterMode != vc108::FilterMode::BYPASS || deck.echoReturn > 0 || deck.hallReturn > 0 ||
-        deck.vocalMatchDb != 0 || deck.riserLevel > 0 || deck.splitTimelineLoopCarry) return true;
+        deck.vocalMatchDb != 0 || deck.riserLevel > 0 || deck.splitTimelineLoopCarry ||
+        deck.riserImpactEnabled || deck.loopEndFrame > deck.loopStartFrame) return true;
   }
   return false;
 }
@@ -724,15 +739,21 @@ bool Vc108RackSettings::valid() const {
     if (ramp.rampStartFrame < -maxFrame || ramp.rampEndFrame > maxFrame || ramp.rampEndFrame < ramp.rampStartFrame ||
         !within(ramp.startRate, .75, 1.35) || !within(ramp.endRate, .75, 1.35) ||
         !within(deck.pitchSemitones, -2, 2) ||
-        !within(int(deck.filterMode), 0, 3) || !within(deck.filterStartHz, 20, 18000) ||
+        !within(int(deck.filterMode), 0, 4) || !within(deck.filterStartHz, 20, 18000) ||
         !within(deck.filterEndHz, 20, 18000) || !within(deck.filterResonance, .5, 3) ||
+        !within(deck.muffleWarmth, 0, 1) || !within(deck.microCrossfadeMs, 4, 32) ||
         deck.filterStartFrame < -maxFrame || deck.filterEndFrame > maxFrame || deck.filterEndFrame < deck.filterStartFrame ||
         !within(deck.echoSend, 0, 1) || !within(deck.echoReturn, 0, 1) || !within(deck.echoBeats, .125, 2) ||
         !within(deck.echoFeedback, 0, .94f) || !within(deck.hallSend, 0, 1) || !within(deck.hallReturn, 0, 1) ||
         deck.hallFreezeFrame < -1 || deck.hallFreezeFrame > maxFrame || !std::isfinite(deck.vocalMatchDb) ||
         !within(deck.riserLevel, 0, 1) || !within(deck.riserPitchClass, 0, 11) ||
         deck.riserStartFrame < -maxFrame || deck.riserEndFrame > maxFrame ||
-        deck.riserEndFrame < deck.riserStartFrame) return false;
+        deck.riserEndFrame < deck.riserStartFrame ||
+        deck.riserImpactFrame < -1 || deck.riserImpactFrame > maxFrame ||
+        deck.loopStartFrame < -1 || deck.loopEndFrame > maxFrame || deck.loopReleaseFrame < -1 ||
+        deck.loopReleaseFrame > maxFrame ||
+        (deck.loopStartFrame >= 0 && deck.loopEndFrame > deck.loopStartFrame &&
+         deck.loopReleaseFrame >= 0 && deck.loopReleaseFrame < deck.loopEndFrame)) return false;
     for (float gain : deck.bandGains) if (!within(gain, 0, 4)) return false;
   }
   return true;
@@ -877,6 +898,15 @@ void Renderer::prepareVc108() {
     auto& deck = decks_[index];
     const auto& config = vc108Config_.decks[index];
     auto& fx = vc108Fx_[index];
+    // vc110: an explicit Auto-Intro / Auto-Outro loop override (region samples)
+    // supersedes the decoded region's own bounds before transport selection.
+    if (config.loopStartFrame >= 0 && config.loopEndFrame > config.loopStartFrame) {
+      deck.loopStart = config.loopStartFrame;
+      deck.loopEnd = config.loopEndFrame;
+      deck.releaseAt = config.loopReleaseFrame >= 0 ? double(config.loopReleaseFrame) : 1e18;
+    }
+    deck.clubMicroSeam = vc108Active_ && deck.loopEnd > deck.loopStart && config.microCrossfadeMs > 0;
+    if (deck.clubMicroSeam) deck.microSeamMs = std::clamp(config.microCrossfadeMs, 4.0, 32.0);
     deck.approachRamp = config.tempoRamp;
     if (deck.approachRamp.enabled() && !deck.finished) {
       const auto& ramp = deck.approachRamp;
@@ -1327,7 +1357,7 @@ void Renderer::mixVc108Returns(int64_t frame, int frames) {
       const auto& config = vc108Config_.decks[index];
       const auto& input = vc108Deck_[index][sample];
       auto& fx = vc108Fx_[index];
-      const float dryGain = input.sendPower > 0.f ? std::sqrt(1.f - .25118864f * input.sendPower) : 1.f;
+      const float dryGain = input.sendPower > 0.f ? std::sqrt(1.f - kWetBusCeilingLinear * input.sendPower) : 1.f;
       dry = dry + input.dry * (dryGain * faderScale);
       wet = wet + input.auxWet;
       if (config.echoReturn > 0)
@@ -1337,7 +1367,7 @@ void Renderer::mixVc108Returns(int64_t frame, int frames) {
         wet = wet + fx.hall.process(input.hallSend, freeze, 0, beat) * config.hallReturn;
       }
     }
-    wet = wet * (1.f - .49881277f * wetKick_);
+    wet = wet * (1.f - kWetKickDuckLinear * wetKick_);
     const auto dot = [](vc108::Stereo a, vc108::Stereo b) { return a.left * b.left + a.right * b.right; };
     const float referencePower = dot(reference, reference);
     wetDryPower_ += (referencePower > wetDryPower_ ? wetFollow_ : wetRelease_) * (referencePower - wetDryPower_);
@@ -1345,7 +1375,7 @@ void Renderer::mixVc108Returns(int64_t frame, int frames) {
     wetCrossPower_ += wetFollow_ * (dot(dry, wet) - wetCrossPower_);
     // During a roll the tuned wash replaces the removed dry spectrum. Capping
     // it to the already high-passed/muted dry would recreate the energy hole.
-    const float wetCap = (rollWash ? 1.f : .25118864f) * wetDryPower_;
+    const float wetCap = (rollWash ? 1.f : kWetBusCeilingLinear) * wetDryPower_;
     const float wetGain = wetPower_ > std::max(1e-20f, wetCap) ? std::sqrt(wetCap / wetPower_) : 1.f;
     const float mixPower = wetDryPower_ + wetPower_ * wetGain * wetGain + 2 * std::max(0.f, wetCrossPower_) * wetGain;
     const float mixCap = 1.2589254f * wetDryPower_;
@@ -1687,6 +1717,8 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
   const auto index = &deck - decks_;
   const auto& club = vc108Config_.decks[index];
   auto& clubFx = vc108Fx_[index];
+  const int64_t clubBeatFrames = std::max<int64_t>(1,
+      int64_t(std::llround(vc108BeatSec_ * double(sampleRate_))));
   const double vocalFadeStart = double(vc108Config_.vocalReleaseEndFrame) / sr;
   constexpr double vocalFadeSeconds = .450;
   const double vocalFadeEnd = vocalFadeStart + vocalFadeSeconds;
@@ -1733,7 +1765,8 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
       : 0;
   const int activeFrames = frames - silentFrames;
   const double activeFrameStart = frameStart + double(silentFrames);
-  const int deckSeam = loopSeamSamples(sr, deck.loopSeamMs);
+  const int deckSeam = deck.clubMicroSeam ? microLoopSeamSamples(sr, deck.microSeamMs)
+                                          : loopSeamSamples(sr, deck.loopSeamMs);
   if (!deck.started) {
     if (deck.heldStartup && (!std::isfinite(deck.activeStartFrame) ||
         !std::isfinite(activeFrameStart))) {
@@ -1991,11 +2024,19 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
   for (int at = 0; at < frames; at += kControlFrames) {
     const int count = std::min(kControlFrames, frames - at);
     const double t0 = (frame + at) / sr;
+    const bool clubLowPass = club.filterMode == vc108::FilterMode::LPF ||
+        club.filterMode == vc108::FilterMode::LPF24;
+    const bool clubHighPass = club.filterMode == vc108::FilterMode::HPF;
+    const Envelope* clubEnvelope = clubLowPass ? &deck.lowPassHz :
+        clubHighPass ? &deck.highPassHz : nullptr;
+    const float envelopeCutoff = clubEnvelope && !clubEnvelope->empty() ? clubEnvelope->at(t0) : 0.f;
+    const bool useClubEnvelope = std::isfinite(envelopeCutoff) && envelopeCutoff >= 20.f && envelopeCutoff <= 20000.f;
     float clubCutoff = 0;
     if (club.filterMode != vc108::FilterMode::BYPASS) {
       const double duration = double(club.filterEndFrame - club.filterStartFrame);
       const float position = duration > 0 ? float(std::clamp((double(frame + at) - club.filterStartFrame) / duration, 0., 1.)) : 0.f;
-      clubCutoff = std::exp(clubFx.logFilterStart + position * (clubFx.logFilterEnd - clubFx.logFilterStart));
+      clubCutoff = useClubEnvelope ? envelopeCutoff :
+          std::exp(clubFx.logFilterStart + position * (clubFx.logFilterEnd - clubFx.logFilterStart));
     }
     const double t1 = (frame + at + count) / sr;
     std::array<float, 4> bandCorrection0{1, 1, 1, 1}, bandCorrection1 = bandCorrection0;
@@ -2247,10 +2288,14 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
           l = deck.shelf.tick(0, l);
           r = deck.shelf.tick(1, r);
         }
-        l = deck.tptHighPass.tick(0, l);
-        r = deck.tptHighPass.tick(1, r);
-        l = deck.lowPass.tick(0, l);
-        r = deck.lowPass.tick(1, r);
+        if (!(clubHighPass && useClubEnvelope)) {
+          l = deck.tptHighPass.tick(0, l);
+          r = deck.tptHighPass.tick(1, r);
+        }
+        if (!(clubLowPass && useClubEnvelope)) {
+          l = deck.lowPass.tick(0, l);
+          r = deck.lowPass.tick(1, r);
+        }
         if (deck.isolate && deck.isolator.ready) {
           float loL, midL, hiL, loR, midR, hiR;
           deck.isolator.process(0, l, loL, midL, hiL);
@@ -2276,7 +2321,8 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
       const bool awaitingRollSweep = club.filterMode == vc108::FilterMode::HPF && deck.clubRoll &&
           deck.rollScheduleBeats.size() > 1 && frame + n < club.filterStartFrame;
       if (club.filterMode != vc108::FilterMode::BYPASS && !awaitingRollSweep) {
-        const auto filtered = clubFx.filter.process({l, r}, club.filterMode, clubCutoff, club.filterResonance);
+        const auto filtered = clubFx.filter.process({l, r}, club.filterMode, clubCutoff,
+                                                   club.filterResonance, club.muffleWarmth);
         l = filtered.left;
         r = filtered.right;
       }
@@ -2389,7 +2435,12 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
             double(club.riserEndFrame - club.riserStartFrame)) : lane;
         const float riser = rising ? std::clamp(std::max({lane, club.riserLevel, risL0 + (risL1 - risL0) * frac}), 0.f, 1.f) : 0.f;
         if (n >= silentFrames) {
-          auto wash = clubFx.riser.process(riser, progress);
+          const int64_t impactFrame = club.riserImpactFrame >= 0 ? club.riserImpactFrame : club.riserEndFrame;
+          const bool impact = club.riserImpactEnabled && impactFrame >= 0 && clock == impactFrame;
+          const float beatPhase = float(double(clock % clubBeatFrames) / double(clubBeatFrames));
+          const float reference = std::clamp(std::max(deck.level * cancel,
+              0.5f * std::max(decks_[0].level, decks_[1].level)), 0.f, 1.f);
+          auto wash = clubFx.riser.process(riser, progress, beatPhase, impact, reference);
           const bool rollWash = deck.clubRoll && deck.rollScheduleBeats.size() > 1 &&
               club.filterMode == vc108::FilterMode::HPF && clock >= club.filterStartFrame &&
               clock < club.riserEndFrame;
@@ -2402,6 +2453,8 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
             const float missing = std::max(0.f, .83f * clubFx.rollSourcePower - clubFx.rollDryPower);
             const float gain = std::min(8.f, std::sqrt(missing / std::max(1e-10f, clubFx.rollRiserPower)));
             wash = wash * gain;
+            const float cap = vc108::ClubRiserImpactUnit::kCapLinear * reference;
+            if (wash.peak() > cap) wash = wash * (cap / wash.peak());
           }
           sample.auxWet = sample.auxWet + wash * cancel;
         }
@@ -3027,7 +3080,8 @@ float Renderer::clubInputGain(int index, double time) const {
 void Renderer::fillStemInput(Deck& deck, int64_t from, int count, int64_t mixFrameBase, double refFrame,
                              double refHeard, double rate, int available, bool useHeardClock) {
   const double sr = sampleRate_;
-  const int seam = loopSeamSamples(sr, deck.loopSeamMs);
+  const int seam = deck.clubMicroSeam ? microLoopSeamSamples(sr, deck.microSeamMs)
+                                      : loopSeamSamples(sr, deck.loopSeamMs);
   const double invRate = 1.0 / std::clamp(rate, 0.5, 2.0);
   const int index = int(&deck - decks_);
   const auto& club = vc108Config_.decks[index];

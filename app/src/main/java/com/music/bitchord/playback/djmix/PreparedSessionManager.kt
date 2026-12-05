@@ -8,7 +8,6 @@ import com.music.bitchord.playback.loopmix.LoopMixSession
 import com.music.bitchord.playback.smart.LoopMix
 import com.music.bitchord.djmix.core.contracts.FxCapability
 import com.music.bitchord.djmix.core.contracts.MixOutcome
-import com.music.bitchord.djmix.core.contracts.AcousticProbeSource
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.planner.AcousticMixVerifier
 import com.music.bitchord.djmix.core.planner.AcousticProbeProvider
@@ -133,8 +132,13 @@ internal class PreparedSessionManager(
             preferNoStemVariant = useNoStemVariant, acousticProbeProvider = provider)
         val verified = DjmixHeavyJobLock.withRenderLane { AcousticMixVerifier.verifyWithRepair(request, plan, provider) }
         val report = verified.acousticVerification
-        if (report?.source != AcousticProbeSource.NATIVE_PCM || !report.passed || report.unavailableEvidence.isNotEmpty()) {
-            onRefusal?.invoke("native_acoustic_verification:${report?.verdict}")
+        // vc110: continuous admission. The best-scoring musical candidate is calibrated
+        // once (p90 deck trim + gentle ENERGY_GAIN + -1 dBTP rack ceiling inside
+        // verifyWithRepair) and then promoted. Advisory gate failures and missing
+        // evidence never throw a native session away; only unsafe measured PCM
+        // (non-finite samples, clipping above -0.95 dBTP) or a missing probe does.
+        NativeSessionAdmission.refusal(report)?.let { refusal ->
+            onRefusal?.invoke("native_acoustic_verification:$refusal")
             return null
         }
         return materializeCandidate(frozen, verified, useNoStemVariant)

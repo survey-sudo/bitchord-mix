@@ -122,6 +122,16 @@ class LoopMixRenderer internal constructor(
         fun setLoudnessMatch(enabled: Boolean, targetLufs: Float) = Unit
         fun setTruePeakLimiter(enabled: Boolean) = Unit
         fun setVc108Rack(rack: Vc108RackConfig): Boolean = true
+        fun setVc110DeckSound(
+            index: Int,
+            riserImpactEnabled: Boolean,
+            riserImpactFrame: Long,
+            muffleWarmth: Float,
+            microCrossfadeMs: Double,
+            loopStartFrame: Long,
+            loopEndFrame: Long,
+            loopReleaseFrame: Long,
+        ): Boolean = true
         fun setTruePeakCeilingDb(ceilingDbtp: Float) = Unit
         fun setPhaserEx(index: Int, rateBeats: Double, depth: Float, feedback: Float, stages: Int, stereoOffsetDeg: Float) = Unit
         fun setPhaser(index: Int, rateBeats: Double, depth: Float, feedback: Float) = Unit
@@ -565,6 +575,42 @@ class LoopMixRenderer internal constructor(
         }
     }
 
+    /**
+     * vc110 Phase 3A sound design for one ClubEngine deck. Kept as an additive
+     * call so the frozen [setVc108Rack] signature keeps working.
+     *
+     * @param riserImpactEnabled tuned 70 -> 30 Hz sub-impact on the drop
+     * @param riserImpactFrame absolute mix frame of the hit; -1 falls back to riserEndFrame
+     * @param muffleWarmth 0..1 depth of the +1.5 dB mid warmth on the 24 dB/oct muffle
+     * @param microCrossfadeMs 5 ms equal-power loop-wrap micro-crossfade
+     * @param loopStartFrame/-1 keeps the deck geometry; region samples
+     */
+    @PrepThread
+    fun setVc110DeckSound(
+        index: Int,
+        riserImpactEnabled: Boolean = false,
+        riserImpactFrame: Long = -1L,
+        muffleWarmth: Float = 1f,
+        microCrossfadeMs: Double = 5.0,
+        loopStartFrame: Long = -1L,
+        loopEndFrame: Long = -1L,
+        loopReleaseFrame: Long = -1L,
+    ): Boolean = withHandle(false) { handle ->
+        synchronized(captureSetupLock) {
+            if (captureConfigurationFrozen || index !in 0..1) return@synchronized false
+            if (readout != null) {
+                return@synchronized readout.setVc110DeckSound(
+                    index, riserImpactEnabled, riserImpactFrame, muffleWarmth, microCrossfadeMs,
+                    loopStartFrame, loopEndFrame, loopReleaseFrame,
+                )
+            }
+            nativeSetVc110Deck(
+                handle, index, riserImpactEnabled, riserImpactFrame, muffleWarmth, microCrossfadeMs,
+                loopStartFrame, loopEndFrame, loopReleaseFrame,
+            )
+        }
+    }
+
     @PrepThread
     fun renderAcousticProbe(startFrame: Long, frameCount: Long): AcousticProbe? = withHandle(null) { handle ->
         synchronized(captureSetupLock) {
@@ -943,6 +989,11 @@ class LoopMixRenderer internal constructor(
             rampStartFrame: Long, rampEndFrame: Long, startRate: Double, endRate: Double, sCurve: Boolean, pitchSemitones: Float,
             vocalMatchDb: Float, riserLevel: Float, riserPitchClass: Int, riserStartFrame: Long, riserEndFrame: Long,
             splitTimelineLoopCarry: Boolean,
+        ): Boolean
+        @JvmStatic private external fun nativeSetVc110Deck(
+            handle: Long, index: Int, riserImpactEnabled: Boolean, riserImpactFrame: Long,
+            muffleWarmth: Float, microCrossfadeMs: Double,
+            loopStartFrame: Long, loopEndFrame: Long, loopReleaseFrame: Long,
         ): Boolean
         @JvmStatic private external fun nativeRenderAcousticProbe(handle: Long, startFrame: Long, frameCount: Long): DoubleArray?
 

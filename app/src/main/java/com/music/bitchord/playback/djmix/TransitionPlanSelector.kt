@@ -1,5 +1,8 @@
 package com.music.bitchord.playback.djmix
 
+import com.music.bitchord.djmix.core.contracts.AcousticHardDefect
+import com.music.bitchord.djmix.core.contracts.AcousticProbeSource
+import com.music.bitchord.djmix.core.contracts.AcousticVerificationReport
 import com.music.bitchord.djmix.core.contracts.AnalysisLevel
 import com.music.bitchord.djmix.core.contracts.DjLevel as CoreDjLevel
 import com.music.bitchord.djmix.core.contracts.MixOutcome
@@ -230,6 +233,42 @@ class DefaultTransitionPlanSelector(
         albumOrder = albumOrder, stemsExpected = stemsExpected, preferStraight = preferStraight,
         excludedRecipes = excludedRecipes, caps = caps, preferNoStemVariant = preferNoStemVariant,
     )
+}
+
+/**
+ * vc110 native session admission — the single rule that decides whether a probed
+ * native plan may be promoted.
+ *
+ * Missing evidence (`unavailableEvidence`) and a failed advisory gate are musical
+ * ranking inputs, never vetoes: a real song whose kick lock the probe could not
+ * measure is still a song we can mix. Only a measurement that proves the output is
+ * unsafe, or a genuine audio-engine failure, keeps a session out:
+ *
+ *  - non-finite PCM (`NaN`/`Inf`) in the rendered probe,
+ *  - hard peak clipping above `-0.95 dBTP`,
+ *  - no native measurement at all (the renderer never produced a probe).
+ *
+ * Loudness holes/jumps are repaired by the one calibration pass
+ * ([com.music.bitchord.djmix.core.planner.AcousticMixVerifier.verifyWithRepair]):
+ * p90 deck auto-trim, gentle `ENERGY_GAIN`, `-1.0 dBTP` rack ceiling.
+ */
+internal object NativeSessionAdmission {
+    private val SAFETY_DEFECTS = setOf(AcousticHardDefect.NON_FINITE_PCM, AcousticHardDefect.CLIPPING)
+
+    fun safetyDefects(report: AcousticVerificationReport?): Set<AcousticHardDefect> =
+        report?.hardDefects.orEmpty().intersect(SAFETY_DEFECTS)
+
+    /** Null when [report] may ship; otherwise the exact refusal reason. */
+    fun refusal(report: AcousticVerificationReport?): String? = when {
+        report == null -> "native_measurement_missing"
+        report.source != AcousticProbeSource.NATIVE_PCM -> "native_measurement_unavailable:${report.source}"
+        AcousticHardDefect.NON_FINITE_PCM in report.hardDefects -> "native_pcm_non_finite"
+        AcousticHardDefect.CLIPPING in report.hardDefects ->
+            "native_peak_clipping:${report.metrics["truePeakDbtp"]?.let { "%.2f".format(java.util.Locale.ROOT, it) }}"
+        else -> null
+    }
+
+    fun shipSafe(report: AcousticVerificationReport?): Boolean = refusal(report) == null
 }
 
 /** Maps runtime [DjLevel] to `:djmix-core` [CoreDjLevel]. */

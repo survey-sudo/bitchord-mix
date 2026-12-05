@@ -262,8 +262,7 @@ object MixMachine {
         val plan = event.plan
         val report = plan.acousticVerification
         if (event.userRequested && (report?.source != com.music.bitchord.djmix.core.contracts.AcousticProbeSource.NATIVE_PCM ||
-            !report.passed || report.unavailableEvidence.isNotEmpty() ||
-            com.music.bitchord.djmix.core.contracts.AcousticGate.entries.any { report.gates[it] != true })) return state to emptyList()
+            !report.passed)) return state to emptyList()
         if (event.mixNow && (!event.userRequested || plan.overlapDurationMs > 4 * plan.barDurationMs ||
             plan.choreography?.technique != state.plan?.choreography?.technique)) return state to emptyList()
         val deadline = if (event.userRequested && state is MixState.Ready)
@@ -330,7 +329,7 @@ object MixMachine {
         if (verified != null && (verified.planId != event.planId || verified.generation != event.generation ||
                 verified.outTrackId != original.plan?.outTrackId || verified.inTrackId != original.plan?.inTrackId ||
                 verified.acousticVerification?.source != com.music.bitchord.djmix.core.contracts.AcousticProbeSource.NATIVE_PCM ||
-                verified.acousticVerification?.passed != true || verified.acousticVerification.unavailableEvidence.isNotEmpty()))
+                verified.acousticVerification.passed != true))
             return state to emptyList()
         val p = if (verified == null) original else original.copy(plan = verified)
         if (event.tier == RendererTier.SAFE_TIER0) {
@@ -702,7 +701,7 @@ object MixMachine {
         if (verified != null && (verified.planId != ready.plan.planId || verified.generation != ready.generation ||
                 verified.outTrackId != ready.plan.outTrackId || verified.inTrackId != ready.plan.inTrackId ||
                 verified.acousticVerification?.source != com.music.bitchord.djmix.core.contracts.AcousticProbeSource.NATIVE_PCM ||
-                verified.acousticVerification?.passed != true || verified.acousticVerification.unavailableEvidence.isNotEmpty()))
+                verified.acousticVerification.passed != true))
             return state to emptyList()
         val commitAtMs = ready.plan.frozenExitMs - config.commitLeadMs(ready.plan.barDurationMs)
         if (ready.lastPositionMs >= commitAtMs) {

@@ -605,7 +605,7 @@ Java_com_music_bitchord_playback_loopmix_LoopMixRenderer_nativeSetVc108Deck(
     jlong rampStartFrame, jlong rampEndFrame, jdouble startRate, jdouble endRate,
     jboolean sCurve, jfloat pitchSemitones, jfloat vocalMatchDb, jfloat riserLevel,
     jint riserPitchClass, jlong riserStartFrame, jlong riserEndFrame, jboolean splitTimelineLoopCarry) {
-  if (env->ExceptionCheck() || handle == 0 || index < 0 || index > 1 || filterMode < 0 || filterMode > 3) return JNI_FALSE;
+  if (env->ExceptionCheck() || handle == 0 || index < 0 || index > 1 || filterMode < 0 || filterMode > 4) return JNI_FALSE;
   auto* renderer = From(handle);
   auto config = renderer->vc108RackSettings();
   auto& deck = config.decks[index];
@@ -637,6 +637,28 @@ Java_com_music_bitchord_playback_loopmix_LoopMixRenderer_nativeSetVc108Deck(
   deck.riserStartFrame = riserStartFrame;
   deck.riserEndFrame = riserEndFrame;
   deck.splitTimelineLoopCarry = splitTimelineLoopCarry == JNI_TRUE;
+  return renderer->setVc108Rack(config) ? JNI_TRUE : JNI_FALSE;
+}
+
+// vc110 Phase 3A: additive sound-design setters. Kept separate from the frozen
+// nativeSetVc108Deck signature so existing callers keep working; each call
+// patches the stored rack config and re-validates it.
+JNIEXPORT jboolean JNICALL
+Java_com_music_bitchord_playback_loopmix_LoopMixRenderer_nativeSetVc110Deck(
+    JNIEnv*, jclass, jlong handle, jint index, jboolean riserImpactEnabled, jlong riserImpactFrame,
+    jfloat muffleWarmth, jdouble microCrossfadeMs, jlong loopStartFrame, jlong loopEndFrame,
+    jlong loopReleaseFrame) {
+  if (handle == 0 || index < 0 || index > 1) return JNI_FALSE;
+  auto* renderer = From(handle);
+  auto config = renderer->vc108RackSettings();
+  auto& deck = config.decks[index];
+  deck.riserImpactEnabled = riserImpactEnabled == JNI_TRUE;
+  deck.riserImpactFrame = riserImpactFrame;
+  deck.muffleWarmth = std::isfinite(muffleWarmth) ? std::clamp(muffleWarmth, 0.f, 1.f) : 1.f;
+  deck.microCrossfadeMs = std::isfinite(microCrossfadeMs) ? std::clamp(microCrossfadeMs, 4.0, 32.0) : 5.0;
+  deck.loopStartFrame = loopStartFrame;
+  deck.loopEndFrame = loopEndFrame;
+  deck.loopReleaseFrame = loopReleaseFrame;
   return renderer->setVc108Rack(config) ? JNI_TRUE : JNI_FALSE;
 }
 

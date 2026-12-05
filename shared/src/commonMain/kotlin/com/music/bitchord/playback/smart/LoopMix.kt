@@ -217,7 +217,11 @@ object LoopMix {
     }
 
     data class Vc108Timing(val overlapSeconds: Double, val outgoingRate: Double, val approachSeconds: Double,
-        val incomingSettleSeconds: Double = 0.0)
+        val incomingSettleSeconds: Double = 0.0,
+        val outgoingLoopSource: ClosedFloatingPointRange<Double>? = null,
+        val incomingLoopSource: ClosedFloatingPointRange<Double>? = null,
+        val incomingLoopReleaseSec: Double? = null,
+        val incomingRate: Double = 1.0)
 
     data class Plan(
         val out: Pick,

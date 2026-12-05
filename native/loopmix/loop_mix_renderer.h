@@ -65,6 +65,18 @@ struct Vc108DeckSettings {
   float riserLevel = 0;
   int riserPitchClass = 0;
   int64_t riserStartFrame = 0, riserEndFrame = 0;
+  /** vc110: tuned -9 dBFS sub-impact (70->30 Hz, 350 ms) on the drop. */
+  bool riserImpactEnabled = false;
+  /** Trigger frame; -1 falls back to riserEndFrame (drop beat 1). */
+  int64_t riserImpactFrame = -1;
+  /** vc110: 0..1 depth of the +1.5 dB mid-sweep warmth on the 24 dB/oct muffle. */
+  float muffleWarmth = 1.f;
+  /** vc110: 5 ms equal-power loop-wrap micro-crossfade for Auto-Outro / Auto-Intro tease loops. */
+  double microCrossfadeMs = 5.0;
+  /** vc110 optional loop geometry override in region samples; -1 keeps the deck's geometry. */
+  int64_t loopStartFrame = -1;
+  int64_t loopEndFrame = -1;
+  int64_t loopReleaseFrame = -1;
   bool splitTimelineLoopCarry = false;
 };
 
@@ -364,6 +376,9 @@ struct Deck {
   double rollReleaseMixSec = 0.0;
   double rollTotalBeats = 16.0;
   double loopSeamMs = 12.0;
+  /** vc110 club seam: a 5 ms equal-power loop-wrap micro-crossfade overrides loopSeamMs when set. */
+  bool clubMicroSeam = false;
+  double microSeamMs = 5.0;
   bool rollFxActive = false;
   float rollHpfStartHz = 200.f;
   float rollHpfEndHz = 2000.f;
@@ -692,7 +707,7 @@ class Renderer {
     vc108::ClubSvfFilter filter;
     vc108::DubEchoUnit echo;
     vc108::HallFreezeReverb hall;
-    vc108::HarmonicNoiseRiser riser;
+    vc108::ClubRiserImpactUnit riser;
     float logFilterStart = 0, logFilterEnd = 0;
     float rollSourcePower = 0, rollDryPower = 0, rollRiserPower = 0;
   };

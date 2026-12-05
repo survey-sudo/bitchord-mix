@@ -7,12 +7,13 @@ import androidx.media3.common.Player
 import androidx.media3.common.Timeline
 import androidx.media3.exoplayer.ExoPlayer
 import com.music.bitchord.data.settings.AppSettings
-import com.music.bitchord.playback.djmix.EmergencyCleanHandover
+import com.music.bitchord.playback.djmix.MatchedLoudnessHandover
 import com.music.bitchord.playback.smart.BeatSide
 import com.music.bitchord.playback.smart.CrossfadeMode
 import com.music.bitchord.playback.smart.CurveWindow
 import com.music.bitchord.playback.smart.DjEffect
 import com.music.bitchord.playback.smart.EnergySample
+import com.music.bitchord.playback.smart.FilterTransitionVariant
 import com.music.bitchord.playback.smart.LocalBlendAdmission
 import com.music.bitchord.playback.smart.LoopMix
 import com.music.bitchord.playback.smart.LyricCue
@@ -85,9 +86,9 @@ class LocalBlendControllerRegressionTest {
         // The controller's pair safety gate substitutes a bounded clean handover
         // for the coarse-declined pair, without arming a long classic overlap.
         val considered = r.get("lastSmartPlan") as TransitionPlan
-        assertCleanHandover(considered)
+        assertMatchedLoudnessCrossfade(considered)
         assertEquals("ARMING", r.get("phase").toString())
-        assertCleanHandover(r.get("planInFlight") as TransitionPlan)
+        assertMatchedLoudnessCrossfade(r.get("planInFlight") as TransitionPlan)
         assertFalse(r.get("localBlendInFlight") as Boolean)
         assertFalse(r.events().any { it.contains("\"ev\":\"mix.fire\"") })
     }
@@ -118,7 +119,7 @@ class LocalBlendControllerRegressionTest {
         // Pair safety still prevents a long overlap at the live listener speed.
         r.call("considerSmartTransition", 185_021L, false)
         val considered = r.get("lastSmartPlan") as TransitionPlan
-        assertCleanHandover(considered)
+        assertMatchedLoudnessCrossfade(considered)
         assertEquals("IDLE", r.get("phase").toString())
     }
 
@@ -199,7 +200,7 @@ class LocalBlendControllerRegressionTest {
     }
 
     @Test
-    fun missingEvidenceArmsOnlyABoundedCleanHandoverWithoutChangingOutgoingPlayback() = withRig(
+    fun missingEvidenceArmsOnlyABoundedMatchedCrossfadeWithoutChangingOutgoingPlayback() = withRig(
         TrackAnalysis(trackId = "unknown-out", duration = 185.021),
         TrackAnalysis(trackId = "unknown-in", duration = 188.021),
     ) { r ->
@@ -207,7 +208,7 @@ class LocalBlendControllerRegressionTest {
         r.out.player.volume = 1f
         r.call("considerSmartTransition", 185_021L, false)
         val considered = r.get("lastSmartPlan") as TransitionPlan
-        assertCleanHandover(considered)
+        assertMatchedLoudnessCrossfade(considered)
         assertEquals("ARMING", r.get("phase").toString())
         assertNotNull(r.get("plannedTransition"))
         assertNull(r.get("heldAtEnd"))
@@ -219,7 +220,7 @@ class LocalBlendControllerRegressionTest {
         assertTrue(r.out.player.playWhenReady)
         assertEquals(PlaybackParameters.DEFAULT, r.out.parameters)
         assertFalse(r.events().any { it.contains("\"ev\":\"mix.fire\"") })
-        assertTrue(r.events().any { it.contains("\"technique\":\"clean-handover\"") })
+        assertTrue(r.events().any { it.contains("\"technique\":\"matched-loudness-crossfade\"") })
     }
 
     @Test
@@ -239,7 +240,7 @@ class LocalBlendControllerRegressionTest {
         r.out.position = 178_000L
         r.call("considerSmartTransition", 185_021L, false)
         val considered = r.get("lastSmartPlan") as TransitionPlan
-        assertCleanHandover(considered)
+        assertMatchedLoudnessCrossfade(considered)
         assertEquals(DjEffect.NONE, considered.djEffect)
         assertEquals(0.0, considered.echoSeconds, 0.0)
         assertEquals("ARMING", r.get("phase").toString())
@@ -254,16 +255,17 @@ class LocalBlendControllerRegressionTest {
         r.set("loopSuppressedUntil", 100_000L)
         r.out.position = 178_000L
         r.call("considerSmartTransition", 185_021L, false)
-        assertCleanHandover(r.get("lastSmartPlan") as TransitionPlan)
+        assertMatchedLoudnessCrossfade(r.get("lastSmartPlan") as TransitionPlan)
         assertEquals("ARMING", r.get("phase").toString())
         assertEquals(r.b.trackId, r.into.player.currentMediaItem?.mediaId)
     }
 
-    private fun assertCleanHandover(plan: TransitionPlan) {
+    private fun assertMatchedLoudnessCrossfade(plan: TransitionPlan) {
         assertFalse(plan.blocked)
-        assertEquals(TransitionStyle.NATURAL, plan.transitionStyle)
-        assertTrue(EmergencyCleanHandover.MODE_FLAG in plan.policyReasons)
-        assertTrue(plan.fadeMs in 1L..EmergencyCleanHandover.MAX_OVERLAP_MS)
+        assertEquals(TransitionStyle.DJ_FILTER, plan.transitionStyle)
+        assertEquals(FilterTransitionVariant.DECLINE, plan.filterVariant)
+        assertTrue(MatchedLoudnessHandover.MODE_FLAG in plan.policyReasons)
+        assertTrue(plan.fadeMs in MatchedLoudnessHandover.MIN_CROSSFADE_MS..MatchedLoudnessHandover.MAX_CROSSFADE_MS)
         assertEquals(1.0, plan.incomingPlaybackRate, 0.0)
         assertEquals(1.0, plan.outgoingPlaybackRate, 0.0)
         assertEquals(DjEffect.NONE, plan.djEffect)

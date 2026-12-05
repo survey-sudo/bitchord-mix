@@ -332,7 +332,7 @@ object AuditionPlanDriver {
         val outPcm = decodeRegion(outAudio, bounds.outFrom, bounds.outTo)
         val inPcm = decodeRegion(inAudio, bounds.inFrom, bounds.inTo)
         val coverage = PlaybackGeometryQualification.preparedCoverageRefusal(
-            plan, 48_000, outPcm, inPcm, outAnalysis, bounds,
+            plan, 48_000, outPcm, inPcm, outAnalysis, bounds, inAnalysis,
         )
         require(coverage == null && PlaybackGeometryQualification.coversHandoffPcm(plan, 48_000, knots, outPcm, inPcm)) {
             "Production prepared PCM refused: ${coverage ?: "handoff coverage"}"

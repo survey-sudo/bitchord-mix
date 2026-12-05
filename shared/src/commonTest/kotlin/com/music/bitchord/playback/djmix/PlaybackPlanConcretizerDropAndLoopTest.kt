@@ -53,7 +53,7 @@ class PlaybackPlanConcretizerDropAndLoopTest {
 
     @Test
     fun clubBridgePreservesTheSustainedClockAndDecodesTheApproachLead() {
-        assertClubEngineClock(86.0, 126.0, CoreDjLevel.CLUB, SharedDjLevel.CLUB, DjTechnique.POLYRHYTHMIC_ECHO_LOCK)
+        assertClubEngineClock(86.0, 126.0, CoreDjLevel.CLUB, SharedDjLevel.CLUB, DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE)
     }
 
     @Test
@@ -284,7 +284,7 @@ class PlaybackPlanConcretizerDropAndLoopTest {
         val cases = listOf(
             Triple("F1", TransitionGeometry.STRAIGHT, CoreDjLevel.FESTIVAL),
             Triple("F8", TransitionGeometry.BRIDGE, CoreDjLevel.FESTIVAL),
-            Triple("C7", TransitionGeometry.STRAIGHT, CoreDjLevel.CLUB),
+            Triple("F11", TransitionGeometry.STRAIGHT, CoreDjLevel.CLUB),
         )
         for ((outBpm, inBpm) in listOf(124.0 to 124.0, 126.0 to 124.0)) {
             val outV3 = dropSectionTrack("out", outBpm)

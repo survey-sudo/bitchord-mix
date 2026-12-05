@@ -10,13 +10,16 @@ import kotlin.math.roundToLong
 object TempoBridgePlanner {
     const val RATE_PER_BAR = .005
 
+    internal fun isWideGap(out: Double, incoming: Double): Boolean =
+        out.isFinite() && incoming.isFinite() && minOf(out, incoming) > 1.0 && abs(incoming / out - 1) > .18
+
     fun sharedGlide(out: Double, incoming: Double, level: DjLevel): SharedTempoGlide? {
         if (!out.isFinite() || !incoming.isFinite() || minOf(out, incoming) <= 1.0) return null
         val gap = abs(incoming / out - 1)
         val direct = if (level == DjLevel.SUBTLE) .04 else .03
-        val shared = when (level) { DjLevel.SUBTLE -> direct; DjLevel.CLUB -> .10; DjLevel.FESTIVAL -> .12 }
+        val shared = when (level) { DjLevel.SUBTLE -> direct; DjLevel.CLUB, DjLevel.FESTIVAL -> .12 }
         if (gap > shared + 1e-9) return null
-        val bpm = if (gap <= direct + 1e-9) out else (out + incoming) / 2
+        val bpm = if (gap < direct - 1e-9) out else (out + incoming) / 2
         val outRate = bpm / out
         val inRate = bpm / incoming
         return SharedTempoGlide(bpm, outRate, inRate,
@@ -25,7 +28,7 @@ object TempoBridgePlanner {
     }
 
     internal fun ratioBridge(out: Double, incoming: Double): Vc108Choreography? {
-        if (minOf(out, incoming) <= 1) return null
+        if (!out.isFinite() || !incoming.isFinite() || minOf(out, incoming) <= 1) return null
         val ratio = incoming / out
         val octave = if (ratio >= 1) ratio / 2 else 2 * ratio
         val triplet = tripletRate(out, incoming)
@@ -46,10 +49,9 @@ object TempoBridgePlanner {
         val out = request.outTrack.bpm
         val incoming = request.inTrack.bpm
         if (out <= 1.0 || incoming <= 1.0) return emptyList()
-        if (request.djLevel == DjLevel.FESTIVAL) {
-            val gap = abs(incoming / out - 1)
-            if (gap <= .18) return emptyList()
-            return listOfNotNull(ratioBridge(out, incoming), Vc108Choreography(DjTechnique.LOOP_ROLL_DROP_SLAM, nativeDrop = true))
+        if (request.djLevel != DjLevel.SUBTLE && isWideGap(out, incoming)) {
+            return listOfNotNull(ratioBridge(out, incoming)?.copy(nativeDrop = true, harmonicWash = true),
+                Vc108Choreography(DjTechnique.LOOP_ROLL_DROP_SLAM, nativeDrop = true))
         }
         val direct = incoming / out
         val grid = minOf(request.outTrack.gridConfidence, request.inTrack.gridConfidence) >=
@@ -75,7 +77,7 @@ object TempoBridgePlanner {
                         approachSeconds = millis.coerceIn(12_000, 24_000) / 1_000.0, beatMatched = true))
                 }
             }
-            if (request.djLevel != DjLevel.FESTIVAL) {
+            if (request.djLevel == DjLevel.SUBTLE) {
                 add(Vc108Choreography(DjTechnique.DUB_ECHO_FREEZE, harmonicWash = true))
             }
         }

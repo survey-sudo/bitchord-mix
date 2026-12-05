@@ -8,14 +8,13 @@ import com.music.bitchord.playback.smart.TrackAnalysis
 import com.music.bitchord.playback.smart.TransitionStyle
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PairOverlapSafetyTest {
 
     @Test
-    fun eightySixToOneTwentySixWithFailedPlanIsCleanHandover() {
+    fun eightySixToOneTwentySixWithFailedPlanIsMatchedLoudnessCrossfade() {
         val outgoing = analyzed(bpm = 86.0, key = "E")
         val incoming = analyzed(bpm = 126.0, key = "C#")
         val verdict = PairOverlapSafetyPredicate.evaluate(outgoing, incoming, bothAnalyzed = true, coarseDecline = false)
@@ -25,19 +24,22 @@ class PairOverlapSafetyTest {
 
         val failedPlan = plan(overlapDurationMs = 16_000L)
         val decision = resolve(outgoing, incoming, failedPlan = failedPlan)
-        assertTrue(decision.cleanHandover)
-        assertTrue(decision.overlapMs <= 350L)
-        assertTrue(decision.overlapMs in 180L..350L)
-        assertEquals(0L, decision.simultaneousBeatOverlapMs)
-        assertEquals(EmergencyCleanHandover.MODE, decision.mode)
-        assertEquals(EmergencyCleanHandover.MODE, decision.plan.mixSummary)
-        assertNotEquals(TransitionStyle.EQUAL_POWER, decision.plan.transitionStyle)
+        // vc110: never a 250 ms jump-cut. The fallback is a real 2.5–4.0 s bounded
+        // crossfade with the pair's loudness difference measured into the plan.
+        assertTrue(decision.matchedLoudnessCrossfade)
+        assertTrue(decision.overlapMs in MatchedLoudnessHandover.MIN_CROSSFADE_MS..MatchedLoudnessHandover.MAX_CROSSFADE_MS)
+        assertEquals(decision.overlapMs, decision.simultaneousBeatOverlapMs)
+        assertEquals(MatchedLoudnessHandover.MODE, decision.mode)
+        assertEquals(MatchedLoudnessHandover.MODE, decision.plan.mixSummary)
+        assertEquals(TransitionStyle.DJ_FILTER, decision.plan.transitionStyle)
+        assertEquals(com.music.bitchord.playback.smart.FilterTransitionVariant.DECLINE, decision.plan.filterVariant)
         assertEquals(1.0, decision.plan.incomingPlaybackRate, 0.0)
         assertEquals(1.0, decision.plan.outgoingPlaybackRate, 0.0)
         assertEquals(0.0, decision.plan.beatSeconds, 0.0)
         assertFalse(decision.plan.phaseLock)
-        assertTrue(decision.plan.policyReasons.contains(EmergencyCleanHandover.MODE_FLAG))
+        assertTrue(decision.plan.policyReasons.contains(MatchedLoudnessHandover.MODE_FLAG))
         assertTrue(decision.plan.policyReasons.any { it == "overlapMs=${decision.overlapMs}" })
+        assertEquals(0f, decision.loudnessTrimDb, 1e-3f)
     }
 
     @Test
@@ -56,18 +58,18 @@ class PairOverlapSafetyTest {
         val doubled = PairOverlapSafetyPredicate.foldedTempoDelta(86.0, 172.0)
         assertTrue(doubled <= 0.04)
         val half = resolve(analyzed(86.0), analyzed(172.0), failedPlan = plan())
-        assertFalse(half.cleanHandover)
+        assertFalse(half.matchedLoudnessCrossfade)
         assertEquals(TransitionStyle.DJ_BLEND, half.plan.transitionStyle)
 
         val compatible = resolve(analyzed(120.0), analyzed(123.0), failedPlan = plan())
-        assertFalse("compatible pair must stay on the classic evaluator", compatible.cleanHandover)
+        assertFalse("compatible pair must stay on the classic evaluator", compatible.matchedLoudnessCrossfade)
         assertEquals(TransitionStyle.DJ_BLEND, compatible.plan.transitionStyle)
         assertTrue(compatible.plan.incomingPlaybackRate in 0.94..1.09)
 
         val exactlyFourPercent = PairOverlapSafetyPredicate.foldedTempoDelta(100.0, 104.0)
         assertTrue(exactlyFourPercent <= 0.04 + 1e-6)
         val onTheLine = resolve(analyzed(100.0), analyzed(104.0), failedPlan = null)
-        assertFalse(onTheLine.cleanHandover)
+        assertFalse(onTheLine.matchedLoudnessCrossfade)
     }
 
     @Test
@@ -96,10 +98,11 @@ class PairOverlapSafetyTest {
             incoming.copy(bpm = 126.0, beatInterval = 60.0 / 126.0),
             failedPlan = plan(overlapDurationMs = 12_000L),
         )
-        assertTrue(decision.cleanHandover)
+        assertTrue(decision.matchedLoudnessCrossfade)
         assertEquals(98_000L, decision.outEndMs)
         assertEquals(2_500L, decision.inCueMs)
-        assertTrue(decision.overlapMs <= 350L)
+        assertTrue(decision.overlapMs in MatchedLoudnessHandover.MIN_CROSSFADE_MS..MatchedLoudnessHandover.MAX_CROSSFADE_MS)
+        assertEquals(decision.outEndMs - decision.overlapMs, decision.startMs)
     }
 
     private fun assertForbidsEqualPower(
@@ -112,12 +115,9 @@ class PairOverlapSafetyTest {
         val verdict = PairOverlapSafetyPredicate.evaluate(outgoing, incoming, bothAnalyzed, coarseDecline)
         assertTrue("$label should forbid", verdict.forbidsUnbeatmatchedOverlap)
         val decision = resolve(outgoing, incoming, bothAnalyzed, coarseDecline, failedPlan = plan())
-        assertTrue("$label must take the clean handover", decision.cleanHandover)
-        assertNotEquals("$label must not be EQUAL_POWER", TransitionStyle.EQUAL_POWER, decision.plan.transitionStyle)
-        assertTrue(decision.overlapMs <= 350L)
-        assertEquals(1.0, decision.plan.incomingPlaybackRate, 0.0)
-        assertEquals(1.0, decision.plan.outgoingPlaybackRate, 0.0)
-        assertEquals(0L, decision.simultaneousBeatOverlapMs)
+        assertTrue("$label must take the matched-loudness crossfade", decision.matchedLoudnessCrossfade)
+        assertEquals("$label keeps the bounded-decline carve", TransitionStyle.DJ_FILTER, decision.plan.transitionStyle)
+        assertTrue(decision.overlapMs in MatchedLoudnessHandover.MIN_CROSSFADE_MS..MatchedLoudnessHandover.MAX_CROSSFADE_MS)
     }
 
     private fun resolve(
