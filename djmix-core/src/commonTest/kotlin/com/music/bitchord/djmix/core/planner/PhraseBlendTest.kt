@@ -79,6 +79,18 @@ class PhraseBlendTest {
     }
 
     @Test
+    fun halfTimePairsFoldIntoABlendInsteadOfACut() {
+        // Key Beats (151.9) into Saucin' (72.6, i.e. 145.2 at double time): a 4.4% gap once folded.
+        val request = PlannerRequest(1, track("fast", 151.9), track("half", 72.6), djLevel = DjLevel.CLUB, positionMs = 20_000)
+        val winner = assertNotNull(PairPlanner.planPortfolio(request).winner)
+        val move = assertNotNull(winner.choreography)
+        assertEquals(DjTechnique.PHRASE_BLEND, move.technique)
+        // Both decks meet at a shared tempo: A's beat and B's folded beat agree.
+        assertEquals(151.9 * move.outgoingRate, 72.6 * 2 * move.incomingRate, 1e-6)
+        assertTrue(abs(move.incomingRate - 1) < .05 && abs(move.outgoingRate - 1) < .05, "$move")
+    }
+
+    @Test
     fun farTemposDoNotPhraseBlend() {
         val request = PlannerRequest(1, track("a", 100.0), track("b", 128.0), djLevel = DjLevel.CLUB, positionMs = 20_000)
         assertTrue(PairPlanner.planPortfolio(request).candidates.none { it.choreography?.technique == DjTechnique.PHRASE_BLEND })

@@ -52,7 +52,11 @@ class Vc108ChoreographyTest {
     fun nativeDropHoldsIncomingAfterSoloTempoApproach() {
         val pair = request(DjLevel.CLUB, track("out", 151.8987341772167), track("in", 72.63922518159865))
             .copy()
-        val plan = assertNotNull(PairPlanner.planPortfolio(pair).winner)
+        // At Club this half-time pair now folds into a Phrase Blend; the native-drop alternative
+        // in the same portfolio must still hold B until after the solo tempo approach.
+        val portfolio = PairPlanner.planPortfolio(pair)
+        assertEquals(com.music.bitchord.djmix.core.contracts.DjTechnique.PHRASE_BLEND, portfolio.winner?.choreography?.technique)
+        val plan = assertNotNull(portfolio.candidates.firstOrNull { it.choreography?.nativeDrop == true })
         val hold = plan.recipeParams.getValue("incomingHoldSec")
         assertTrue(hold > plan.choreography!!.approachSeconds)
         assertEquals((plan.swapDownbeatMs - plan.frozenExitMs) / 1000.0, hold)

@@ -72,14 +72,19 @@ internal object ClubEnginePlanner {
         // At Club the everyday DJ blend leads whenever the decks can be beat-matched: tempos within
         // the shared glide and grids steady enough to hold 16 bars together. Festival stays the
         // peak-move level.
+        // Half- and double-time pairs fold the way a DJ hears them (72.6 under 152 is 145 under 152),
+        // so they blend instead of falling to a cut.
+        val blendFold = listOf(1.0, 2.0, .5).minBy { abs(out.bpm / (incoming.bpm * it) - 1) }
+        val blendGlide = TempoBridgePlanner.sharedGlide(out.bpm, incoming.bpm * blendFold, level)
         val blend = listOfNotNull(DjTechnique.PHRASE_BLEND.takeIf {
-            glide != null && !wideGap && minOf(out.gridConfidence, incoming.gridConfidence) >= MIN_BLEND_GRID_CONFIDENCE
+            !festival && blendGlide != null &&
+                minOf(out.gridConfidence, incoming.gridConfidence) >= MIN_BLEND_GRID_CONFIDENCE
         })
         val club = listOf(DjTechnique.MUFFLE_FILTER_OPEN, DjTechnique.LR4_BASS_SWAP, DjTechnique.LOOP_EXTEND_RIDE,
             DjTechnique.HOOK_INTERPOLATION_TEASE, DjTechnique.ACAPELLA_RIDE, DjTechnique.STAGGERED_STEM_SHUFFLE)
         val choices = when {
             level == DjLevel.SUBTLE -> listOf(DjTechnique.VELVET_BLEND, DjTechnique.MUFFLE_FILTER_OPEN)
-            wideGap -> listOfNotNull(ratio?.technique, DjTechnique.LOOP_ROLL_DROP_SLAM)
+            wideGap -> blend + listOfNotNull(ratio?.technique, DjTechnique.LOOP_ROLL_DROP_SLAM)
             !festival -> blend + club + DjTechnique.LOOP_ROLL_DROP_SLAM
             base.nativeDrop -> listOfNotNull(ratio?.technique, DjTechnique.LOOP_ROLL_DROP_SLAM, DjTechnique.RISER_BUILD_DROP) + club + peakMoves
             TrackSignalOps.effectiveBuilds(out).isNotEmpty() -> listOf(DjTechnique.RISER_BUILD_DROP) + shaped + club + DjTechnique.LOOP_ROLL_DROP_SLAM
@@ -94,7 +99,10 @@ internal object ClubEnginePlanner {
                 DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE -> ratio?.copy(nativeDrop = true, harmonicWash = true)
                     ?: return@flatMap emptyList()
                 DjTechnique.LOOP_ROLL_DROP_SLAM -> base.copy(technique = technique, nativeDrop = glide == null)
-                DjTechnique.PHRASE_BLEND -> base.copy(technique = technique, nativeDrop = false)
+                DjTechnique.PHRASE_BLEND -> blendGlide?.let { g ->
+                    Vc108Choreography(technique, g.outgoingRate, approachSeconds = g.approachSeconds,
+                        incomingRate = g.incomingRate, tempoGlide = g, beatMatched = true)
+                } ?: return@flatMap emptyList()
                 else -> base.copy(technique = technique,
                     nativeDrop = base.nativeDrop || glide == null && level != DjLevel.SUBTLE,
                     requiresVocalStem = technique.isVocalStemMove)

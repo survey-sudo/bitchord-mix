@@ -101,8 +101,9 @@ internal object MaestroJointRanker {
             request.djLevel == DjLevel.SUBTLE && harmony < .4 -> if (choreography?.harmonicWash == true) .19 else -.08
             request.djLevel == DjLevel.SUBTLE && move == DjTechnique.VELVET_BLEND -> .16
             request.djLevel != DjLevel.SUBTLE && move == DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE -> .20
-            // At Club the beat-matched phrase blend is the default move.
-            request.djLevel == DjLevel.CLUB && move == DjTechnique.PHRASE_BLEND -> .16
+            // At Club the beat-matched phrase blend is the default move; a special move must earn
+            // its place on the song evidence (it also edges out the near-cut ratio bridge).
+            request.djLevel == DjLevel.CLUB && move == DjTechnique.PHRASE_BLEND -> .22
             request.djLevel == DjLevel.FESTIVAL && move == DjTechnique.DROP_SWAP && landsOnDrop -> .20
             request.djLevel == DjLevel.FESTIVAL && harmony < .55 && choreography?.melodySwap == true &&
                 move in setOf(DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE, DjTechnique.STAGGERED_STEM_SHUFFLE) -> .18
