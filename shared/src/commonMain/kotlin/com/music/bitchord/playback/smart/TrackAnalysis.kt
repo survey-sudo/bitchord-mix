@@ -181,6 +181,12 @@ data class TrackAnalysis(
      * Null on older rows: callers fall back to integrated loudness.
      */
     val loudSectionP90Lufs: Float? = null,
+    /**
+     * Continuous 3-second K-weighted BS.1770 short-term LUFS curve
+     * (1-second hop, see PerBeatFeatures.shortTermLufsCurve). Empty when
+     * the perception pass did not run; drives level-aware planning.
+     */
+    val shortTermLufsCurve: List<Float> = emptyList(),
 ) {
     /**
      * Whether this analysis actually describes a track, as opposed to standing

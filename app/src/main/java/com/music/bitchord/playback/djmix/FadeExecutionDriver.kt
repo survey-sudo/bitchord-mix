@@ -12,6 +12,7 @@ import com.music.bitchord.djmix.core.machine.MixState
 import com.music.bitchord.playback.loopmix.LoopMixSession
 import com.music.bitchord.playback.smart.LoopMix
 import com.music.bitchord.playback.smart.LocalBlendAdmission
+import com.music.bitchord.playback.smart.FilterTransitionVariant
 import com.music.bitchord.playback.smart.PhraseConfig
 import com.music.bitchord.playback.smart.MixGain
 import com.music.bitchord.playback.smart.RetireGuard
@@ -175,6 +176,7 @@ internal interface FadeExecutionDriverHost : CoordinatorCallbacks {
 @MainThread
 @OptIn(UnstableApi::class)
 internal class FadeExecutionDriver(private val host: FadeExecutionDriverHost) {
+    private var declineTrimDb = 0f
     /**
      * Loads the standby player with the queue, positioned on the incoming track
      * at the plan's cue point, and leaves it buffering there silently.
@@ -651,6 +653,9 @@ internal class FadeExecutionDriver(private val host: FadeExecutionDriverHost) {
             tempoEngine.onFadeStart(out, fadeStartedAt, outgoingPlaybackRate)
             outgoingAnalysis = out.currentMediaItem?.let(analysisFor) ?: TrackAnalysis()
             incomingAnalysis = into.currentMediaItem?.let(analysisFor) ?: TrackAnalysis()
+            declineTrimDb = if (render.filterVariant == FilterTransitionVariant.DECLINE) {
+                MatchedLoudnessHandover.trimDb(outgoingAnalysis, incomingAnalysis)
+            } else 0f
 
             Log.d(TAG, "blend start at cue=${into.currentPosition}ms out=${out.currentPosition}ms")
 
@@ -919,23 +924,36 @@ internal class FadeExecutionDriver(private val host: FadeExecutionDriverHost) {
             // and the headroom trim — acts where each sink is writing, its lead
             // ahead of that. So those are aimed at the blend as it will be when the
             // audio they touch is played, each side by its own lead.
-            val incomingAt = ((elapsed + tracks.incomingLeadMs()) / wallSpan).coerceIn(0f, 1f)
-            val outgoingAt = (echoHeard + tracks.outgoingLeadMs() / span.toFloat()).coerceIn(0f, 1f)
+            val incomingLeadMs = tracks.incomingLeadMs()
+            val outgoingLeadMs = tracks.outgoingLeadMs()
+            val incomingAt = ((elapsed + incomingLeadMs) / wallSpan).coerceIn(0f, 1f)
+            val outgoingAt = (echoHeard + outgoingLeadMs / span.toFloat()).coerceIn(0f, 1f)
 
-            val rise = fadeCurves.mixRise(render, progress)
-            val fall = if (render.echo) {
-                val fileEnd = echoFileLeft?.let { it.toDouble() / echoBudget } ?: Double.POSITIVE_INFINITY
-                val fadeEnd = minOf(maxOf(1.0, echoTailEnd), fileEnd.coerceAtLeast(1.0))
-                // The player fader carries both dry and wet. Keep it moving through
-                // the existing tail, ending at the decoder EOF if that arrives first.
-                if (echoHeard >= fadeEnd) 0f
-                else MixGain.fall(((echoHeard - render.echoAt) / (fadeEnd - render.echoAt)).toFloat()).coerceAtLeast(0f)
-            } else {
-                fadeCurves.mixFall(render, progress)
+            val fileEnd = echoFileLeft?.let { it.toDouble() / echoBudget } ?: Double.POSITIVE_INFINITY
+            val fadeEnd = minOf(maxOf(1.0, echoTailEnd), fileEnd.coerceAtLeast(1.0))
+            val outgoingRanOn = this@FadeExecutionDriver.ranOn(out)
+            fun incomingGainAt(at: Float): Float = fadeCurves.mixRise(render, at) *
+                MatchedLoudnessHandover.faderTrim(declineTrimDb, at, incoming = true)
+            fun outgoingGainAt(at: Float, echoAt: Float): Float = when {
+                outgoingRanOn -> 0f
+                !render.echo -> fadeCurves.mixFall(render, at) *
+                    MatchedLoudnessHandover.faderTrim(declineTrimDb, at, incoming = false)
+                echoAt >= fadeEnd -> 0f
+                // The fader carries dry and wet through the echo tail, up to decoder EOF.
+                else -> MixGain.fall(((echoAt - render.echoAt) / (fadeEnd - render.echoAt)).toFloat())
             }
-            player.volume = rise
-            out.volume = if (this@FadeExecutionDriver.ranOn(out)) 0f else fall
-            onBlendHeadroom(FadeRideCurves.headroomFor(player.volume, out.volume))
+            player.volume = incomingGainAt(progress)
+            out.volume = outgoingGainAt(progress, echoHeard)
+            // The callback is shared by both sinks. Target the farther queued audio,
+            // so the gain glide runs ahead of the overlap and releases before B's solo.
+            val leadMs = maxOf(0L, incomingLeadMs, outgoingLeadMs)
+            val scheduledIncoming = (elapsed + leadMs) / wallSpan
+            val scheduledOut = (traveled + leadMs).toFloat() / budget
+            val scheduledProgress = maxOf(scheduledIncoming, scheduledOut).coerceIn(0f, 1f)
+            val scheduledEcho = maxOf(scheduledIncoming, (traveled + leadMs).toFloat() / echoBudget)
+            onBlendHeadroom(FadeRideCurves.headroomFor(
+                incomingGainAt(scheduledProgress), outgoingGainAt(scheduledProgress, scheduledEcho),
+            ))
             if (render.phaseLock) tempoEngine.holdPhase(
                 out, player, progress, incomingPlaybackRate, mediaRatio,
                 localBlendInFlight, outgoingAnalysis, incomingAnalysis,

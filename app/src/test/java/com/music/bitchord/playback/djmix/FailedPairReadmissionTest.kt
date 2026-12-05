@@ -3,6 +3,7 @@ package com.music.bitchord.playback.djmix
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.exoplayer.ExoPlayer
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.djmix.core.contracts.AnalysisLevel
@@ -13,10 +14,12 @@ import com.music.bitchord.djmix.core.machine.MixMachineConfig
 import com.music.bitchord.djmix.core.machine.MixState
 import com.music.bitchord.djmix.core.machine.PairKey
 import com.music.bitchord.playback.smart.choreo.DjLevel as ChoreoDjLevel
+import com.music.bitchord.playback.djmix.prep.QueueOccurrence
 import com.music.bitchord.playback.loopmix.LoopMixPort
 import com.music.bitchord.playback.smart.TrackAnalysis
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
@@ -59,6 +62,7 @@ class FailedPairReadmissionTest {
                 "hashCode" -> System.identityHashCode(proxy)
                 "toString" -> "FailedPairReadmissionTest player"
                 "getCurrentMediaItem" -> current
+                "getCurrentTimeline" -> Timeline.EMPTY
                 "getCurrentPosition" -> 12_345L
                 "getNextMediaItemIndex" -> 1
                 "getCurrentMediaItemIndex" -> 0
@@ -137,6 +141,9 @@ class FailedPairReadmissionTest {
 
         val coordinator: PrepCoordinator = PrepCoordinator(host)
 
+        /** Same token production derives from the player; the machine must see this pair identity. */
+        fun occurrenceToken(): String = QueueOccurrence.token(player)
+
         val startPrepareGenerations = ArrayList<Long>()
         private val adapter: MixDeckAdapter = object : MixDeckAdapter by coordinator.mixDeckAdapter {
             override fun startPrepare(
@@ -187,6 +194,7 @@ class FailedPairReadmissionTest {
             AppSettings.smartFadeEnabled.value = savedSmartFade
             AppSettings.automixDjLevel.value = savedLevel
             preparer.release()
+            scope.cancel()
             executor.close()
             kotlinx.coroutines.runBlocking { executor.awaitClosed() }
         }
@@ -194,7 +202,7 @@ class FailedPairReadmissionTest {
 
     @Test
     fun failedPairRetryReAdmitsCurrentPairWithANewGenerationThroughTheReducer() = Rig().use { rig ->
-        val pair = PairKey("A", "B")
+        val pair = PairKey("A", "B", rig.occurrenceToken())
         val failedGeneration = rig.driveToFailed(pair)
 
         // Prove the diagnosis: prep completion events for the failed generation cannot promote it.
@@ -234,7 +242,7 @@ class FailedPairReadmissionTest {
 
     @Test
     fun retryHonoursCooldownAttemptCapAndCurrentPair() = Rig().use { rig ->
-        val pair = PairKey("A", "B")
+        val pair = PairKey("A", "B", rig.occurrenceToken())
         rig.driveToFailed(pair)
 
         rig.now = 100_000L

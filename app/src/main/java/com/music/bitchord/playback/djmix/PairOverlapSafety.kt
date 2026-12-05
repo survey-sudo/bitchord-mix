@@ -13,6 +13,7 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.log10
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
@@ -118,9 +119,8 @@ internal object PairOverlapSafetyPredicate {
  * The old path cut song A dead over 250 ms and dropped song B in at its own master
  * level, which is heard as a slam. This one rides the existing bounded-decline carve
  * ([FilterTransitionVariant.DECLINE]) over 2.5–4.0 s at the outgoing track's musical
- * end: the outgoing fader falls early, the incoming fader rises late, so the loud
- * regions never coincide, and the measured p90 difference is locked into the plan so
- * the two sides meet at the same level. It is a fallback, not a preference: a native
+ * end: the filters separate the bands, while complementary faders and the measured
+ * p90 difference let the two sides meet at the same level. It is a fallback, not a preference: a native
  * session is always promoted when one exists.
  */
 internal object MatchedLoudnessHandover {
@@ -132,11 +132,13 @@ internal object MatchedLoudnessHandover {
     const val MODE_FLAG = "matched_loudness_crossfade"
     const val SILENCE_DBFS = -45.0
 
+    /** Engage and release a match over the outer quarters (at least 625 ms on a full ride). */
+    private const val MATCH_EDGE_FRACTION = 0.25f
+
     /**
      * Level offset the incoming deck needs so both sides are heard at the same
      * loudness: `clamp(outgoingP90 - incomingP90, -9, +9) dB` (positive = incoming
-     * is quieter than the outgoing master). Consumed by the crossfade telemetry and
-     * recorded in the plan's policy reasons.
+     * is quieter than the outgoing master). Used by the faders and kept in the route evidence.
      */
     fun trimDb(outgoing: TrackAnalysis, incoming: TrackAnalysis): Float {
         val loudOut = p90Lufs(outgoing) ?: return 0f
@@ -144,6 +146,16 @@ internal object MatchedLoudnessHandover {
         val delta = loudOut - loudIn
         if (!delta.isFinite()) return 0f
         return delta.coerceIn(-MAX_TRIM_DB.toDouble(), MAX_TRIM_DB.toDouble()).toFloat()
+    }
+
+    fun faderTrim(trimDb: Float, progress: Float, incoming: Boolean): Float {
+        // Match to the quieter side: a fader attenuates, so no boost or peak overs are needed.
+        val attenuationDb = if (incoming) trimDb else -trimDb
+        if (attenuationDb >= 0f) return 1f
+        val position = progress.coerceIn(0f, 1f)
+        val edge = (min(position, 1f - position) / MATCH_EDGE_FRACTION).coerceAtMost(1f)
+        val depth = edge * edge * (3f - 2f * edge)
+        return 10.0.pow(attenuationDb * depth / 20.0).toFloat()
     }
 
     /** Level-driven crossfade length, clamped to what the outgoing track can still give. */

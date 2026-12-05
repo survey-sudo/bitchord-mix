@@ -292,11 +292,7 @@ class TransitionAlternativesTest {
     }
 
     @Test
-    fun declineEnvelopeSeparatesDecks() {
-        // Rendered behaviour of the carve, asserted on the shared numbers
-        // the renderer delegates to: midpoint floors, and no progress
-        // point where both gains exceed 0.5 while the bands overlap. The
-        // old sweep envelope fails this (both >0.5 for 9% of the ride).
+    fun declineEnvelopeKeepsItsBandCarveAndFlatFaderPower() {
         val outLp = { p: Double -> TransitionAlternatives.declineOutLpAt(p, 1.0) }
         val inHp = { p: Double -> TransitionAlternatives.declineInHpAt(p, 1.0) }
         val outGain = { p: Double -> TransitionAlternatives.declineOutGainAt(p) }
@@ -307,11 +303,16 @@ class TransitionAlternativesTest {
         assertEquals(2800.0, inHp(0.0), 1e-6)
         assertTrue(inHp(0.5) > 300.0, "midpoint HP=" + inHp(0.5))
         assertEquals(20.0, inHp(1.0), 1e-6)
-        assertTrue(outGain(0.5) < 0.5 && inGain(0.5) < 0.5, "midpoint gains out=" + outGain(0.5) + " in=" + inGain(0.5))
-        val clashAt = (0..1000).map { it / 1000.0 }.firstOrNull { p ->
-            outGain(p) > 0.5 && inGain(p) > 0.5 && outLp(p) > inHp(p)
+        assertEquals(0.0, inGain(0.0), 1e-6)
+        assertEquals(1.0, outGain(0.0), 1e-6)
+        assertEquals(1.0, inGain(1.0), 1e-6)
+        assertEquals(0.0, outGain(1.0), 1e-6)
+        for (step in 0..100) {
+            val progress = step / 100.0
+            val outgoing = outGain(progress)
+            val incoming = inGain(progress)
+            assertEquals(1.0, outgoing * outgoing + incoming * incoming, 1e-6, "power at $progress")
         }
-        assertNull(clashAt, "both decks audible in one band at p=" + clashAt)
     }
 
     @Test

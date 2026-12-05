@@ -11,7 +11,9 @@ import com.music.bitchord.playback.smart.TrackFeatures
 import com.music.bitchord.playback.smart.VocalPresence
 import com.music.bitchord.playback.smart.heuristicVocalOnModelScale
 import com.music.bitchord.djmix.core.analysis.PerBeatFeatures
+import com.music.bitchord.djmix.core.analysis.VocalPhraseTracker
 import kotlin.math.abs
+import kotlin.math.roundToLong
 
 /** Host decode adapter around the exact playback feature, grid, vocal and structure algorithms. */
 class WholeTrackPipeline(
@@ -103,6 +105,23 @@ class WholeTrackPipeline(
         val tail = AudioMath.beatSide(allBeats, tailStart, duration)
         val leading = checkNotNull(fullGrid ?: tail?.toGrid() ?: head?.toGrid()) { "No model beat evidence" }
         val downs = allBeats.downbeats.ifEmpty { features.downbeats }.sorted()
+        // Perception signals over the same PCM the models saw. Beats mirror
+        // TrackAnalysisV3Mapper.beatsMsOf: whole-track beats win, otherwise
+        // the head+tail union, so perBeatSubBassRmsDb stays 1:1 with beatsMs.
+        val beatsSec = fullGrid?.beats.orEmpty().ifEmpty {
+            (head?.beats.orEmpty() + tail?.beats.orEmpty())
+        }.filter { it.isFinite() && it >= 0.0 }.distinct().sorted()
+        val beatsMs = beatsSec.map { (it * 1000.0).roundToLong() }.distinct().sorted()
+        val sampleRateInt = sampleRate.toInt()
+        val perBeatSubBass = runCatching {
+            PerBeatFeatures.perBeatSubBassRmsDb(pcm, sampleRateInt, beatsMs)
+        }.getOrDefault(emptyList())
+        val shortTermLufs = runCatching {
+            PerBeatFeatures.shortTermLufsCurve(pcm, sampleRateInt)
+        }.getOrDefault(emptyList())
+        val breathPockets = runCatching {
+            VocalPhraseTracker.detectBreathPockets(pcm, sampleRateInt)
+        }.getOrDefault(emptyList())
         val mask = VocalPresence.toVocalActivityMask(windows = vocalWindows, energyCurve = features.energyCurve, neutralValue = 0.2)
         val analysis = TrackAnalysis(
             status = TrackAnalysis.STATUS_READY, trackId = trackId, duration = duration, quality = TrackAnalysis.QUALITY_FULL,
@@ -122,6 +141,9 @@ class WholeTrackPipeline(
             // Match TrackAnalyzer's production PCM measurement. Section-model
             // scores are not loudness and must not become Deck B's p90 trim.
             loudSectionP90Lufs = PerBeatFeatures.computeLoudSectionP90Lufs(pcm, sampleRate.toInt()),
+            perBeatSubBassRmsDb = perBeatSubBass,
+            shortTermLufsCurve = shortTermLufs,
+            breathPocketsMs = breathPockets,
         )
         val cap = (TrackFeatures.sampleRate * AnalysisConfig.MAX_WHOLE_MODEL_SECONDS).toInt()
         val structurePcm = if (featurePcm.size > cap) featurePcm.copyOf(cap) else featurePcm

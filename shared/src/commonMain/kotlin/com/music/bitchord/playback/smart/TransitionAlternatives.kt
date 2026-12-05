@@ -804,8 +804,6 @@ object TransitionAlternatives {
     const val DECLINE_IN_HP_HZ = 2800.0
     const val DECLINE_IN_OPEN_BY = 0.82
     const val DECLINE_IN_SHAPE = 0.5
-    const val DECLINE_OUT_FALL_SHAPE = 0.5
-    const val DECLINE_IN_RISE_SHAPE = 1.9
     /** High-pass floor of the carve's entry glide; mirrors the renderer's OFF_HZ. */
     const val DECLINE_OFF_HZ = 20.0
 
@@ -823,13 +821,13 @@ object TransitionAlternatives {
         return glideHz(DECLINE_OFF_HZ, DECLINE_IN_HP_HZ, sweep.coerceIn(0.0, 1.0) * remaining.pow(DECLINE_IN_SHAPE))
     }
 
-    /** Incoming fader of the bounded-decline carve: the late rise keeps loud regions disjoint. */
+    /** Complementary equal-power faders; the filters, not a gain hole, carve the bands. */
     fun declineInGainAt(progress: Double): Double =
-        MixGain.rise(progress.coerceIn(0.0, 1.0).pow(DECLINE_IN_RISE_SHAPE).toFloat()).toDouble()
+        MixGain.rise(progress.toFloat()).toDouble()
 
-    /** Outgoing fader of the bounded-decline carve: the early fall keeps loud regions disjoint. */
+    /** Outgoing partner to [declineInGainAt]; their squared gains sum to unity. */
     fun declineOutGainAt(progress: Double): Double =
-        MixGain.fall(progress.coerceIn(0.0, 1.0).pow(DECLINE_OUT_FALL_SHAPE).toFloat()).toDouble()
+        MixGain.fall(progress.toFloat()).coerceAtLeast(0f).toDouble()
 
     /**
      * Octave-relationship gate string for evidence, or null when the pair's

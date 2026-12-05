@@ -9,6 +9,7 @@ import kotlin.math.roundToLong
 
 object TempoBridgePlanner {
     const val RATE_PER_BAR = .005
+    internal const val MIN_BRIDGE_GRID_CONFIDENCE = .65f
 
     internal fun isWideGap(out: Double, incoming: Double): Boolean =
         out.isFinite() && incoming.isFinite() && minOf(out, incoming) > 1.0 && abs(incoming / out - 1) > .18
@@ -30,40 +31,47 @@ object TempoBridgePlanner {
     internal fun ratioBridge(out: Double, incoming: Double): Vc108Choreography? {
         if (!out.isFinite() || !incoming.isFinite() || minOf(out, incoming) <= 1) return null
         val ratio = incoming / out
+        val pulseRatio = pulseRatio(ratio)
         val octave = if (ratio >= 1) ratio / 2 else 2 * ratio
-        val triplet = tripletRate(out, incoming)
-        val rate = triplet ?: octave.takeIf { abs(it - 1) <= .045 } ?: return null
+        val rate = pulseRatio?.let { ratio / it } ?: octave.takeIf { abs(it - 1) <= .045 } ?: return null
         return Vc108Choreography(DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE, rate,
             approachSeconds = abs(rate - 1) / RATE_PER_BAR * 240 / out,
-            echoBeats = if (triplet != null) .75f else 1f, beatMatched = triplet == null)
+            echoBeats = pulseRatio?.let { (1.0 / it).toFloat() } ?: 1f,
+            beatMatched = pulseRatio == null)
     }
 
     fun tripletRate(outgoingBpm: Double, incomingBpm: Double): Double? {
         if (outgoingBpm <= 1.0 || incomingBpm <= 1.0) return null
         val direct = incomingBpm / outgoingBpm
-        val ratio = if (incomingBpm >= outgoingBpm) direct / 1.5 else direct * 1.5
-        return ratio.takeIf { abs(it - 1.0) <= .045 }
+        return pulseRatio(direct)?.let { direct / it }
     }
+
+    private fun pulseRatio(direct: Double): Double? = listOf(1.5, 2.0 / 3.0, .75, 4.0 / 3.0)
+        .filter { abs(direct / it - 1.0) <= .045 }
+        .minByOrNull { abs(direct / it - 1.0) }
 
     fun candidates(request: PlannerRequest): List<Vc108Choreography> {
         val out = request.outTrack.bpm
         val incoming = request.inTrack.bpm
         if (out <= 1.0 || incoming <= 1.0) return emptyList()
+        val grid = minOf(request.outTrack.gridConfidence, request.inTrack.gridConfidence) >=
+            MIN_BRIDGE_GRID_CONFIDENCE
         if (request.djLevel != DjLevel.SUBTLE && isWideGap(out, incoming)) {
-            return listOfNotNull(ratioBridge(out, incoming)?.copy(nativeDrop = true, harmonicWash = true),
+            return listOfNotNull(ratioBridge(out, incoming)?.takeIf { grid }?.copy(nativeDrop = true, harmonicWash = true),
                 Vc108Choreography(DjTechnique.LOOP_ROLL_DROP_SLAM, nativeDrop = true))
         }
         val direct = incoming / out
-        val grid = minOf(request.outTrack.gridConfidence, request.inTrack.gridConfidence) >=
-            TrackSignalOps.LOW_GRID_CONFIDENCE_THRESHOLD
         val stretch = request.djLevel.maxStretch
         val approachLimit = if (request.djLevel == DjLevel.FESTIVAL) .18 else stretch
         return buildList {
             if (grid && request.djLevel != DjLevel.SUBTLE) {
                 val tripletRate = tripletRate(out, incoming)
                 if (tripletRate != null && abs(tripletRate - 1) <= stretch) {
-                    add(Vc108Choreography(DjTechnique.POLYRHYTHMIC_ECHO_LOCK, tripletRate,
-                        approachSeconds = 12.0, echoBeats = .75f, beatMatched = false, harmonicWash = true))
+                    pulseRatio(direct)?.let { pulse ->
+                        add(Vc108Choreography(DjTechnique.POLYRHYTHMIC_ECHO_LOCK, tripletRate,
+                            approachSeconds = 12.0, echoBeats = (1.0 / pulse).toFloat(),
+                            beatMatched = false, harmonicWash = true))
+                    }
                 }
                 val octaveRate = if (incoming >= out) direct / 2.0 else direct * 2.0
                 if (abs(octaveRate - 1) <= stretch) {

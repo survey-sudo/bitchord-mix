@@ -11,6 +11,7 @@ import com.music.bitchord.djmix.core.contracts.TransitionGeometry
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.contracts.TransitionPortfolio
 import com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard
+import com.music.bitchord.djmix.core.planner.maestro.MaestroJointRanker
 import kotlin.math.abs
 import kotlin.math.min
 
@@ -88,14 +89,16 @@ object PairPlanner {
     ): TransitionPortfolio {
         val limit = maxCandidates.coerceIn(0, 3)
         if (limit == 0) return TransitionPortfolio(emptyList())
-        ClubEnginePlanner.portfolio(request, catalog, limit)?.let { return it }
-        val ranked = ArrayList<TransitionPlanV1>()
-        val result = rank(request, catalog, ranked)
-        val organic = ArchetypeChoreographer.portfolio(request, catalog, ranked, limit,
-            (result as? MixOutcome.Refused)?.let { it.reason to it.detail })
-        if (organic.winner != null) return organic
-        val fallback = ClubEnginePlanner.portfolio(request, catalog, limit, includeSubtle = true)
-        return fallback?.takeIf { it.winner != null } ?: organic
+        val native = ClubEnginePlanner.generateCandidates(request, catalog)
+        val organic = if (request.djLevel == DjLevel.SUBTLE) {
+            val recipes = ArrayList<TransitionPlanV1>()
+            val refusal = rank(request, catalog, recipes) as? MixOutcome.Refused
+            ArchetypeChoreographer.portfolio(request, catalog, recipes, Int.MAX_VALUE,
+                refusal?.let { it.reason to it.detail })
+        } else null
+        val winners = MaestroJointRanker.rank(request, native.candidates + organic?.candidates.orEmpty(), limit)
+        if (winners.isNotEmpty()) return TransitionPortfolio(winners)
+        return organic?.takeIf { it.refusalReason != null } ?: native.copy(candidates = emptyList())
     }
 
     private fun rank(
@@ -192,6 +195,7 @@ object PairPlanner {
             var bestCandidateRefusal: Pair<RefusalReason, String>? = null
 
             for (candidate in candidates) {
+                if (candidate.geometry == TransitionGeometry.LOOP) continue
                 if (portfolio != null && (candidate.exitMs < request.outTrack.minSafeExitMs ||
                         candidate.entryMs < request.inTrack.recommendedCueInMs)) continue
                 when (val verdict = PlacementEvaluator.evaluate(request, candidate, recipe, tempoDeltaPct, harmonyScore)) {

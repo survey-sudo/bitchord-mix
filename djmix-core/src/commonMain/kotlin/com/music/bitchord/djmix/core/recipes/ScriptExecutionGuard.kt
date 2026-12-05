@@ -50,6 +50,9 @@ object ScriptExecutionGuard {
             (plan.djLevel != DjLevel.SUBTLE && (script.djLevel != plan.djLevel || script.recipeId != plan.recipeId ||
                 script.archetypeTechnique != plan.choreography?.technique))
         ) return choreography("frozen_mode_identity_mismatch")
+        if (plan.recipeParams["beatRollSafe"] == 0.0 && script.fxParams.roll?.enabled == true) {
+            return choreography("frozen_beat_roll_unqualified")
+        }
         geometryRefusal(script, plan)?.let { return it }
         val beatSec = (plan.barDurationMs / 4.0) / 1000.0
         val normalized = when (val result = validate(script, availableCapabilities, beatSec)) {
@@ -127,7 +130,13 @@ object ScriptExecutionGuard {
                     abs(d.regionStartSec + d.loopEndFrame / sr.toDouble() - end) > .5 / sr)
                     return "loop_source_mismatch"
                 val releaseAt = d.releaseAtFrame ?: return "loop_release_missing"
-                if (abs(positionAt(d, until * sr) - releaseAt) > .5) return "loop_release_clock_mismatch"
+                val releaseFrame = (until * sr).roundToLong().toDouble()
+                if (abs(positionAt(d, releaseFrame) - releaseAt) > .5) return "loop_release_clock_mismatch"
+                val loopFrames = (d.loopEndFrame - d.loopStartFrame).toDouble()
+                val cycles = ((releaseAt - d.loopStartFrame) / loopFrames).roundToLong()
+                if (cycles < 1 || abs(releaseAt - d.loopStartFrame - cycles * loopFrames) > 2.0) {
+                    return "loop_release_not_cycle_aligned"
+                }
                 return null
             }
             loopDeclaration(g.out, move?.outgoingLoopStartSec, move?.outgoingLoopEndSec,

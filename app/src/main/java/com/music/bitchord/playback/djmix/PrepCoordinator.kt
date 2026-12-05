@@ -19,6 +19,7 @@ import com.music.bitchord.djmix.core.machine.MixMachine
 import com.music.bitchord.djmix.core.machine.MixMachineConfig
 import com.music.bitchord.djmix.core.machine.MixState
 import com.music.bitchord.djmix.core.machine.PairKey
+import com.music.bitchord.playback.djmix.prep.QueueOccurrence
 import com.music.bitchord.djmix.core.planner.UpcomingTrackSummary
 import com.music.bitchord.playback.smart.AudioCriticalWindow
 import com.music.bitchord.playback.audio.bitperfect.BitPerfectOutput
@@ -248,12 +249,8 @@ internal class PrepCoordinator(
         }
 
         override fun cancelStemCompute(generation: Long) {
-            DjmixHeavyJobLock.cancelActiveStems()
-            pairPreparer?.cancelStemCompute()
+            if (pairPreparer?.state?.value?.generation == generation) pairPreparer?.cancelStemCompute()
         }
-
-        @Volatile
-        private var pendingRendererTier: com.music.bitchord.djmix.core.machine.RendererTier? = null
 
         override fun prepareTieredRenderer(
             planId: String,
@@ -261,8 +258,7 @@ internal class PrepCoordinator(
             useNoStemVariant: Boolean,
             tier: com.music.bitchord.djmix.core.machine.RendererTier?,
         ) {
-            pendingRendererTier = tier
-            prepareRendererOffThread(planId, generation, useNoStemVariant)
+            submitRenderer(planId, generation, useNoStemVariant, tier)
         }
 
         override fun cancelPrepare(generation: Long) {
@@ -284,6 +280,15 @@ internal class PrepCoordinator(
         }
 
         override fun prepareRendererOffThread(planId: String, generation: Long, useNoStemVariant: Boolean) {
+            submitRenderer(planId, generation, useNoStemVariant, null)
+        }
+
+        private fun submitRenderer(
+            planId: String,
+            generation: Long,
+            useNoStemVariant: Boolean,
+            tier: com.music.bitchord.djmix.core.machine.RendererTier?,
+        ) {
             val preparer = pairPreparer ?: return
             val player = runCatching { active() }.getOrNull()
             if (player != null && !this@PrepCoordinator.isNativeRendererAvailable(player)) {
@@ -294,17 +299,12 @@ internal class PrepCoordinator(
                     mapOf("reason" to reason, "planId" to planId, "generation" to generation, "stage" to "prepare"),
                 )
                 mixExecutor.dispatch(
-                    MixEvent.RendererError(
-                        FailureKind.RENDERER_PREPARE_ERROR,
-                        reason,
-                        recoverable = false,
-                        generation = generation,
-                    ),
+                    MixEvent.RendererBuildRefused(generation, reason, planId = planId,
+                        variantRevision = preparer.state.value?.takeIf { it.transitionPlanV1?.planId == planId }?.variantRevision,
+                        tier = tier),
                 )
                 return
             }
-            val tier = pendingRendererTier
-            pendingRendererTier = null
             preparer.prepareRendererOffThread(planId, generation, useNoStemVariant, tier)
         }
 
@@ -473,8 +473,10 @@ internal class PrepCoordinator(
                 is MixState.LastResort -> true
                 else -> pair.useNoStemVariant
             }
-            val session = preparer.consumePreparedSession(currentItem.mediaId, nextItem.mediaId, generation, wantNoStem)
-                ?: preparer.consumePreparedSession(currentItem.mediaId, nextItem.mediaId, generation, !wantNoStem)
+            val session = preparer.consumePreparedSession(currentItem.mediaId, nextItem.mediaId, generation, wantNoStem,
+                expectedPlanId = pair.transitionPlanV1?.planId)
+                ?: preparer.consumePreparedSession(currentItem.mediaId, nextItem.mediaId, generation, !wantNoStem,
+                    expectedPlanId = pair.transitionPlanV1?.planId)
                 ?: loopSession?.takeIf { it.preparationGeneration == generation }
                 ?: preparer.prepareRenderer(pair, useNoStemVariant = wantNoStem)
             if (session == null) {
@@ -684,6 +686,7 @@ internal class PrepCoordinator(
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             if (!callbackAdmission()) return
+            runCatching { active() }.getOrNull()?.let(QueueOccurrence::advanced)
             tempoEngine.cancelPendingSpeedChange()
             when {
                 shouldBailOnTransition(reason) -> bail(force = true)
@@ -1133,6 +1136,7 @@ internal class PrepCoordinator(
                 lyricsOut = lyricSpans[currentItem.mediaId]?.cues.orEmpty().toList(),
                 lyricsIn = lyricSpans[nextItem.mediaId]?.cues.orEmpty().toList(),
                 upcomingTracks = upcomingAfter(player, nextIndex),
+                occurrenceToken = QueueOccurrence.token(player),
                 // The one extra track the warm-up is allowed to analyse: next+1,
                 // captured here on the player thread. PairPreparer admits it only
                 // after the current pair drains and below MODERATE heat.
@@ -1166,8 +1170,8 @@ internal class PrepCoordinator(
             val player = runCatching { active() }.getOrNull() ?: return
             val baseReq = this@PrepCoordinator.prepRequestFor(player) ?: return
             val mState = mixExecutor.currentState()
-            val matchingPair = mState.pair?.outTrackId == baseReq.outTrack.id &&
-                mState.pair?.inTrackId == baseReq.inTrack.id
+            val livePair = PairKey(baseReq.outTrack.id, baseReq.inTrack.id, baseReq.occurrenceToken)
+            val matchingPair = mState.pair == livePair
             val req = if (matchingPair && activeMachineGeneration > 0L && activeMachineGeneration == mState.generation) {
                 baseReq.copy(machineGeneration = activeMachineGeneration)
             } else baseReq
@@ -1184,7 +1188,7 @@ internal class PrepCoordinator(
                     // A terminal refusal must not doom the pair for the rest of the song: the
                     // analysis may still have been landing, or a transient decode/probe failure
                     // may be gone. Retry with a bounded cooldown instead of never again.
-                    val pairKey = "${baseReq.outTrack.id}->${baseReq.inTrack.id}"
+                    val pairKey = "${baseReq.outTrack.id}->${baseReq.inTrack.id}:${baseReq.occurrenceToken}"
                     val samePairFailed = matchingPair && mState is MixState.Failed
                     if (samePairFailed) {
                         if (pairKey != failedPairKey) {
@@ -1215,7 +1219,7 @@ internal class PrepCoordinator(
                         // StartPrepare, which the deck adapter turns into one preparer trigger.
                         mixExecutor.dispatch(
                             MixEvent.NextKnown(
-                                pair = PairKey(baseReq.outTrack.id, baseReq.inTrack.id),
+                                pair = livePair,
                                 positionMs = player.currentPosition.coerceAtLeast(0L),
                                 djLevel = toCoreLevel(baseReq.djLevel),
                                 isPlaying = player.isPlaying,

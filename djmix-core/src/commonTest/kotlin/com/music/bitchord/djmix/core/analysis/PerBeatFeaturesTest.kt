@@ -97,6 +97,35 @@ class PerBeatFeaturesTest {
     }
 
     @Test
+    fun shortTermLufsCurveIsFiniteHopAlignedAndTracksLoudSection() {
+        val rate = 16_000
+        val quiet = FloatArray(rate * 10) { i ->
+            (0.001 * sin(2.0 * PI * 440.0 * i / rate)).toFloat()
+        }
+        val loud = FloatArray(rate * 10) { i ->
+            (0.45 * sin(2.0 * PI * 1_000.0 * i / rate)).toFloat()
+        }
+        val whole = quiet + loud
+        val curve = PerBeatFeatures.shortTermLufsCurve(whole, rate)
+        // 20 s, 3 s windows at a 1 s hop: starts 0..17 -> 18 values.
+        assertEquals(18, curve.size)
+        assertTrue(curve.all { it.isFinite() && it in -70f..0f }, "curve $curve")
+        assertTrue(curve.take(5).max() < curve.takeLast(5).min(),
+            "loud tail must sit above the quiet intro: $curve")
+        // p90 is a percentile of this same curve.
+        val p90 = PerBeatFeatures.computeLoudSectionP90Lufs(whole, rate)
+        val sorted = curve.sorted()
+        assertTrue(abs(p90 - sorted.last()) < 5f, "p90 $p90 vs curve max ${sorted.last()}")
+        // Shorter than one window: a single whole-file value.
+        val short = PerBeatFeatures.shortTermLufsCurve(loud.take(2 * rate).toFloatArray(), rate)
+        assertEquals(1, short.size)
+        assertTrue(short.single().isFinite())
+        // Silence never emits non-finite values.
+        val silent = PerBeatFeatures.shortTermLufsCurve(FloatArray(rate * 5), rate)
+        assertTrue(silent.isNotEmpty() && silent.all { it == -70f }, "silent $silent")
+    }
+
+    @Test
     fun quietIntroDoesNotDragDownChorusP90Lufs() {
         val rate = 16_000
         val quiet = FloatArray(rate * 60) { i ->

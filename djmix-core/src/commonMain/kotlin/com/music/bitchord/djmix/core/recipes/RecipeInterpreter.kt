@@ -12,6 +12,7 @@ import com.music.bitchord.djmix.core.contracts.DjLevel
 import com.music.bitchord.djmix.core.contracts.EchoFxParams
 import com.music.bitchord.djmix.core.contracts.EnvelopeKind
 import com.music.bitchord.djmix.core.contracts.EnvelopeLane
+import com.music.bitchord.djmix.core.contracts.EnergyGainPoint
 import com.music.bitchord.djmix.core.contracts.FlangerFxParams
 import com.music.bitchord.djmix.core.contracts.FxCapability
 import com.music.bitchord.djmix.core.contracts.GateFxParams
@@ -68,6 +69,40 @@ import kotlin.math.sin
  * into a [TransitionScriptV1]. Complete execution uses [compileFrozen]; [interpret] is the
  * compatibility/metadata/linter path and cannot execute until exact geometry is supplied.
  */
+// Spread even multi-dB makeup over 120 ms at entry and 200 ms at exit.
+private const val ENERGY_ATTACK_SEC = 0.120
+private const val ENERGY_RELEASE_SEC = 0.200
+
+internal fun energyGainLane(points: List<EnergyGainPoint>, handoverSec: Double): Vc109AutomationLane? {
+    if (points.isEmpty() || !handoverSec.isFinite() || handoverSec <= 0.0) return null
+    val attackEnd = minOf(ENERGY_ATTACK_SEC, handoverSec / 2.0)
+    val releaseStart = maxOf(attackEnd, handoverSec - ENERGY_RELEASE_SEC)
+    val times = mutableListOf(0.0, attackEnd)
+    val values = mutableListOf(1f, 10.0.pow(points.first().gainDb / 20.0).toFloat())
+    for (point in points) {
+        val time = point.mixMs / 1000.0
+        if (time <= attackEnd) continue
+        val gain = 10.0.pow(point.gainDb / 20.0).toFloat()
+        if (time >= releaseStart) {
+            if (releaseStart > times.last()) {
+                val fraction = ((releaseStart - times.last()) / (time - times.last())).toFloat()
+                values += values.last() + (gain - values.last()) * fraction
+                times += releaseStart
+            }
+            break
+        }
+        times += time
+        values += gain
+    }
+    if (releaseStart > times.last()) {
+        times += releaseStart
+        values += values.last()
+    }
+    times += handoverSec
+    values += 1f
+    return Vc109AutomationLane(Vc109LaneKind.ENERGY_GAIN, times, values)
+}
+
 object RecipeInterpreter {
     fun freezeVc108DeckRates(plan: TransitionPlanV1, geometry: RenderGeometryV1, sampleRate: Int): RenderGeometryV1 {
         val move = plan.choreography ?: return geometry
@@ -452,7 +487,7 @@ object RecipeInterpreter {
             renderGeometry = geometry,
             vc105Rack = rackConfig,
             vc108Rack = vc108Rack,
-            archetypeTechnique = actualMove?.technique?.takeIf { vc108Rack != null },
+            archetypeTechnique = vc108Move?.technique?.takeIf { vc108Rack != null },
             djLevel = plan.djLevel.takeIf { geometry != null },
             recipeId = recipe.id.takeIf { geometry != null },
         )
@@ -585,11 +620,8 @@ object RecipeInterpreter {
                 riserEndFrame = if (tension && curves != null) frame(curves.gapStart) else 0,
                 riserImpactEnabled = tension,
                 riserImpactFrame = if (tension) frame(swapSec) else -1,
-                lanes = curves?.rackLanes(DeckTarget.OUT).orEmpty() + if (move.energyGain.isEmpty()) emptyList() else listOf(
-                    Vc109AutomationLane(Vc109LaneKind.ENERGY_GAIN,
-                        listOf(0.0, .010) + move.energyGain.filter { it.mixMs > 10 }.map { it.mixMs / 1000.0 },
-                        listOf(1f, 10.0.pow(move.energyGain.first().gainDb / 20.0).toFloat()) +
-                            move.energyGain.filter { it.mixMs > 10 }.map { 10.0.pow(it.gainDb / 20.0).toFloat() })),
+                lanes = curves?.rackLanes(DeckTarget.OUT).orEmpty() +
+                    listOfNotNull(energyGainLane(move.energyGain, geometry.handoverMixSec)),
             ),
             incoming = Vc108DeckConfig(tempoRamp = incomingRamp, vocalMatchDb = move.incomingVocalMatchDb,
                 filterMode = if (muffle) Vc108FilterMode.LPF24 else Vc108FilterMode.BYPASS,

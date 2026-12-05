@@ -41,6 +41,7 @@ class PerceptionMapperRoundTripTest {
         lyricSpans = listOf(LyricPhraseSpan(32_000L, 36_000L), LyricPhraseSpan(36_000L, 40_000L)),
         minSafeExitMs = 190_350L,
         recommendedCueInMs = 0L,
+        shortTermLufsCurve = listOf(-20.1f, -13.4f, -12.8f, -70f),
     )
 
     @Test
@@ -60,6 +61,8 @@ class PerceptionMapperRoundTripTest {
         assertEquals(analysis.lyricSpans, v3.lyricSpans)
         assertEquals(190_350L, v3.minSafeExitMs)
         assertEquals(0L, v3.recommendedCueInMs)
+        assertEquals(analysis.shortTermLufsCurve, v3.shortTermLufsCurve)
+        assertTrue(v3.shortTermLufsCurve.all { it.isFinite() })
 
         val restored = TrackAnalysisV3Mapper.fromV3(v3)
         assertEquals(analysis.perBeatSubBassRmsDb, restored.perBeatSubBassRmsDb)
@@ -68,6 +71,7 @@ class PerceptionMapperRoundTripTest {
         assertEquals(analysis.lyricSpans, restored.lyricSpans)
         assertEquals(analysis.minSafeExitMs, restored.minSafeExitMs)
         assertEquals(analysis.recommendedCueInMs, restored.recommendedCueInMs)
+        assertEquals(analysis.shortTermLufsCurve, restored.shortTermLufsCurve)
     }
 
     @Test
@@ -83,6 +87,7 @@ class PerceptionMapperRoundTripTest {
         assertTrue(decoded.perBeatChroma.isEmpty())
         assertTrue(decoded.phraseSpans.isEmpty())
         assertTrue(decoded.lyricSpans.isEmpty())
+        assertTrue(decoded.shortTermLufsCurve.isEmpty())
         assertEquals(0L, decoded.minSafeExitMs)
         assertEquals(0L, decoded.recommendedCueInMs)
         // And it still restores to a usable legacy analysis.

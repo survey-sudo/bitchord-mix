@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.PowerManager
 import android.util.Log
 import androidx.media3.common.util.UnstableApi
+import com.music.bitchord.djmix.core.analysis.PerBeatFeatures
 import com.music.bitchord.playback.AudioCache
 import com.music.bitchord.playback.djmix.DjmixHeavyJobLock
 import com.music.bitchord.playback.smart.AudioMath.toGrid
@@ -759,6 +760,13 @@ internal class WholeTrackPipeline(
                 "vocalMask=$vocalMode vocalWindows=${vocalWindows.size}",
         )
 
+        // Cheap K-weighted curve over the already-decoded feature buffer so
+        // the baseline carries loudness evidence even before the perception
+        // pass re-measures it at native rate in TrackAnalyzer.
+        val shortTermLufs = runCatching {
+            PerBeatFeatures.shortTermLufsCurve(featureSamples, audio.structRate.toInt())
+        }.getOrDefault(emptyList())
+
         val analysis = TrackAnalysis(
             status = TrackAnalysis.STATUS_READY,
             trackId = trackId,
@@ -799,6 +807,7 @@ internal class WholeTrackPipeline(
             provenance = copy.provenance,
             wholeTrackBeats = fullGrid?.beats.orEmpty(),
             beatsPerBar = leading?.beatsPerBar ?: 4,
+            shortTermLufsCurve = shortTermLufs,
         )
         if (structureMap != null) {
             val enriched = SongMapEnrichment.enrich(structureMap, analysis)

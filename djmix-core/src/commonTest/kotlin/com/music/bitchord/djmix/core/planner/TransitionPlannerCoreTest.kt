@@ -26,6 +26,7 @@ import com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class TransitionPlannerCoreTest {
@@ -89,7 +90,7 @@ class TransitionPlannerCoreTest {
                 djLevel = level, positionMs = 0L, preferNoStemVariant = true)))
             assertEquals(0L, result.frozenEntryMs)
             assertTrue(result.requiredStems.isEmpty())
-            if (level == DjLevel.CLUB) assertNotNull(result.choreography?.incomingLoopReleaseMixSec)
+            assertNull(result.choreography?.incomingLoopReleaseMixSec, "Never repeat the incoming lead vocal")
         }
     }
 

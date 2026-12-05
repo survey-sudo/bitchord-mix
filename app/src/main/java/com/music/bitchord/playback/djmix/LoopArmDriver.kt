@@ -978,7 +978,7 @@ internal class LoopArmDriver(
         }
         into.playWhenReady = false
         host.mixExecutor.admitCaptureSession(session)
-        inPort.armIncoming(LoopMixPort.InArm((session.handoverTrack * 1_000_000).roundToLong()))
+        session.armIncoming(inPort, host.loudnessGain(session.outId), host.loudnessGain(session.inId))
         state.deckTiming.begin("incoming prepare")
         into.prepare()
         session.attach(outPort, inPort)

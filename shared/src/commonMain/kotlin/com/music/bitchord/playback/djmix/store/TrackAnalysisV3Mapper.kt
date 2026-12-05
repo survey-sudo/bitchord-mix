@@ -40,7 +40,6 @@ import kotlin.math.roundToLong
  *   V3 field and are not persisted. [fromV3] restores empty/derived values.
  * - `integratedLufs` has no legacy source; it is the mean of the per-section
  *   LUFS when a map carries measured values, otherwise the -14 LUFS default.
- * - `shortTermLufsCurve` has no legacy source and is left empty.
  *
  * Provenance is not dropped: [fromV3] attaches the row's declared
  * `contentHash`/`modelVersions`/`schema` as a frozen
@@ -138,7 +137,9 @@ object TrackAnalysisV3Mapper {
             keyConfidence = keyConfidence,
             integratedLufs = integratedLufsOf(map),
             loudSectionP90Lufs = analysis.loudSectionP90Lufs ?: integratedLufsOf(map),
-            shortTermLufsCurve = emptyList(),
+            shortTermLufsCurve = analysis.shortTermLufsCurve.map {
+                if (it.isFinite()) it else -70f
+            },
             energyCurve = analysis.energyCurve.map { it.energy.toFloat() },
             vocalPresence50fps = vocalPresence,
             structure = structureOf(analysis, map, downbeatsMs, bpm, beatsPerBar),
@@ -279,6 +280,9 @@ object TrackAnalysisV3Mapper {
             recommendedCueInMs = v3.recommendedCueInMs,
             breathPocketsMs = v3.breathPocketsMs,
             loudSectionP90Lufs = v3.loudSectionP90Lufs,
+            shortTermLufsCurve = v3.shortTermLufsCurve.map {
+                if (it.isFinite()) it else -70f
+            },
         )
     }
 

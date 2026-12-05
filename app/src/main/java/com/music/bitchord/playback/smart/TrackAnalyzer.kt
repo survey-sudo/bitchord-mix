@@ -1344,6 +1344,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         }.orEmpty().filter { it.endMs > it.startMs }
         val breathPockets = VocalPhraseTracker.detectBreathPockets(samples, rate)
         val loudP90 = PerBeatFeatures.computeLoudSectionP90Lufs(samples, rate)
+        val shortTermLufs = PerBeatFeatures.shortTermLufsCurve(samples, rate)
         val lyricSpans = rawLyricSpans.map { span ->
             val resolution = VocalPhraseTracker.resolveVocalPhraseFinishMs(
                 exitMs = (span.endMs - 1L).coerceAtLeast(span.startMs),
@@ -1406,6 +1407,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             recommendedCueInMs = structure.recommendedCueInMs,
             breathPocketsMs = breathPockets,
             loudSectionP90Lufs = loudP90.takeIf { it.isFinite() },
+            shortTermLufsCurve = shortTermLufs,
         )
     }
 

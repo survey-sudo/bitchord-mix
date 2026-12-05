@@ -30,6 +30,8 @@ import com.music.bitchord.djmix.core.planner.PairPlanner
 import com.music.bitchord.djmix.core.planner.PlannerRequest
 import com.music.bitchord.djmix.core.planner.UpcomingTrackSummary
 import com.music.bitchord.playback.AutomixTelemetry
+import com.music.bitchord.playback.djmix.prep.CanonicalResourceCache
+import com.music.bitchord.playback.djmix.prep.performanceStamp
 import com.music.bitchord.playback.djmix.store.DjmixAnalysisStore
 import com.music.bitchord.playback.djmix.diagnostics.FlagsSnapshot
 import com.music.bitchord.djmix.core.learning.TasteSnapshot
@@ -193,6 +195,7 @@ data class PrepRequest(
     val sameMediaDistinctOccurrence: Boolean = false,
     /** Tracks after Song B, at most three, for set-arc planning. */
     val upcomingTracks: List<UpcomingTrackSummary> = emptyList(),
+    val occurrenceToken: String? = null,
 )
 
 private fun executionDescriptor(pair: PreparedPair, plan: TransitionPlanV1?) = describeCommitted(
@@ -290,6 +293,8 @@ data class PreparedPair(
     val portfolioCandidates: List<TransitionPlanV1> = emptyList(),
     /** Index of the candidate currently committed on this pair. */
     val portfolioCursor: Int = 0,
+    /** Changes whenever the frozen execution inputs are replaced within one generation. */
+    val variantRevision: Long = 0L,
 )
 
 internal fun inspectorTasteAdjustment(value: Double?): Double = when {
@@ -469,11 +474,13 @@ class PairPreparer(
 
     // Lane 0 session assembly owns LoopMixRenderer.acousticProbeProvider and
     // the three-pass native repair gate before READY_SAFE / READY_HERO.
+    private val canonicalResources = CanonicalResourceCache()
     private val sessionManager = PreparedSessionManager(
         object : PreparedSessionHost {
             override val stateFlow: MutableStateFlow<PreparedPair?> get() = _state
             override val scope: CoroutineScope get() = this@PairPreparer.scope
             override val executor: ExecutorService get() = this@PairPreparer.executor
+            override val publicationDispatcher: CoroutineDispatcher get() = mainDispatcher
             override fun isReleased(): Boolean = released
             override fun currentGeneration(): Long = generation.get()
             override fun awaitPrepThermalBudget(gen: Long): Boolean = this@PairPreparer.awaitThermalBudget(gen)
@@ -485,6 +492,7 @@ class PairPreparer(
                 this@PairPreparer.publishIfCurrent(gen, transform)
             }
         },
+        resources = canonicalResources,
     )
 
     private val stemWindowHost = object : StemWindowHost {
@@ -528,7 +536,10 @@ class PairPreparer(
             script: ChoreoScript?,
         ): TransitionPlanV1? = this@PairPreparer.resolveTransitionPlanV1(selected, request, gen, outA, inA, script)
         override fun decodeRegion(track: PrepTrack, fromSec: Double, toSec: Double, sampleRate: Int): LoopRegion? =
-            this@PairPreparer.decodeRegion(track, fromSec, toSec, sampleRate)
+            canonicalResources.pcm(track.id, sampleRate, fromSec, toSec)
+                ?: this@PairPreparer.decodeRegion(track, fromSec, toSec, sampleRate)?.also {
+                    canonicalResources.putPcm(track.id, sampleRate, it)
+                }
         override fun separateStems(
             trackId: String,
             left: FloatArray,
@@ -536,7 +547,10 @@ class PairPreparer(
             sampleRate: Int,
             regionStartSec: Double,
             shouldAbort: () -> Boolean,
-        ): StemSet? = this@PairPreparer.separateStems(trackId, left, right, sampleRate, regionStartSec, shouldAbort)
+        ): StemSet? = canonicalResources.stems(trackId, sampleRate, regionStartSec, regionStartSec + left.size.toDouble() / sampleRate)
+            ?: this@PairPreparer.separateStems(trackId, left, right, sampleRate, regionStartSec, shouldAbort)?.also {
+                canonicalResources.putStems(trackId, it)
+            }
         override fun publishIfCurrent(gen: Long, transform: (PreparedPair) -> PreparedPair) {
             this@PairPreparer.publishIfCurrent(gen, transform)
         }
@@ -688,6 +702,8 @@ class PairPreparer(
         }
 
         val gen = generation.get()
+        stemWindowPlanner.cancel()
+        sessionManager.cancelObsoleteBuilds()
         val startedElapsedMs = nowMs()
         generationStartedElapsedMs = startedElapsedMs
         cancelAnalysisWait(gen)
@@ -702,7 +718,7 @@ class PairPreparer(
         )
         val previous = _state.value
         clearVerifiedPortfolio()
-        sessionManager.closeSupersededSession(previous, gen)
+        sessionManager.retirePreparedPair(previous)
         val retained = retainedPortfolio.get().filter { it.outTrackId == outId && it.inTrackId == inId }
         val pinned = retained.firstOrNull { it.recipeId == pinnedRecipeId.get() }
         _state.value = PreparedPair(
@@ -954,7 +970,8 @@ class PairPreparer(
         val execution = mixExecutor
         val accepted = if (execution == null) true else {
             execution.dispatch(MixEvent.PlanUpgradeReady(current.transitionPlanV1?.planId.orEmpty(), next,
-                current.generation, candidate.preparedSessionNoStem, userRequested = true, mixNow = mixNow)).first.plan?.planId == next.planId
+                current.generation, candidate.preparedSessionNoStem, userRequested = true, mixNow = mixNow,
+                variantRevision = promoted.variantRevision)).first.plan?.planId == next.planId
         }
         if (!accepted) { _state.compareAndSet(promoted, live); return false }
         verifiedPortfolio[next.planId] = promoted
@@ -1102,7 +1119,7 @@ class PairPreparer(
 
     /**
      * Handles analysis updates reactively on `djmix-prep` without calling `trigger(force = true)`
-     * or cancelling running decode/SCNet jobs. Refines quietly via [PairPlanner] and re-freezes
+     * and cancels obsolete decode/SCNet/build work when it re-freezes execution inputs.
      * only if refined exit/entry shifts by `>= 1 bar` or breaks recipe requirements.
      */
     fun onAnalysisUpdated(trackId: String) {
@@ -1276,6 +1293,8 @@ class PairPreparer(
 
     fun invalidate(reason: String = "") {
         generation.set(-1L)
+        stemWindowPlanner.cancel()
+        sessionManager.cancelObsoleteBuilds()
         cancelAnalysisWait(-1L)
         activeIsMachine.set(false)
         activeRequest = null
@@ -1289,6 +1308,7 @@ class PairPreparer(
                 outRegion = null,
                 inRegion = null,
                 preparedSession = null,
+                safeSession = null,
                 timings = if (reason.isNotEmpty()) cur.timings.copy(fallbackReason = reason) else cur.timings,
             )
         }
@@ -1299,6 +1319,9 @@ class PairPreparer(
         released = true
         retainedMixOwner = null
         generation.set(-1L)
+        stemWindowPlanner.cancel()
+        sessionManager.cancelObsoleteBuilds()
+        canonicalResources.clearUnleased()
         cancelAnalysisWait(-1L)
         activeIsMachine.set(false)
         activeRequest = null
@@ -1321,7 +1344,8 @@ class PairPreparer(
         inId: String,
         expectedGeneration: Long,
         useNoStemVariant: Boolean = false,
-    ): LoopMixSession? = sessionManager.consumePreparedSession(outId, inId, expectedGeneration, useNoStemVariant)
+        expectedPlanId: String? = null,
+    ): LoopMixSession? = sessionManager.consumePreparedSession(outId, inId, expectedGeneration, useNoStemVariant, expectedPlanId)
 
     /** Builds `LoopMixSession` + `nativePrepare()` off the main/audio thread during `PREPARING -> READY`. */
     fun prepareRenderer(
@@ -1340,7 +1364,7 @@ class PairPreparer(
 
     /** Lane 2 cooperative cancel. The Tier-0 session, if already built, stays armed. */
     fun cancelStemCompute() {
-        DjmixHeavyJobLock.cancelActiveStems()
+        stemWindowPlanner.cancel()
     }
 
     private fun shouldDeduplicate(
@@ -1349,6 +1373,7 @@ class PairPreparer(
         nextRequest: PrepRequest,
     ): Boolean {
         if (current == null || prevRequest == null) return false
+        if (prevRequest.occurrenceToken != nextRequest.occurrenceToken) return false
         if (current.outId != nextRequest.outTrack.id || current.inId != nextRequest.inTrack.id) return false
         if (current.djLevel != nextRequest.djLevel) return false
         if (current.state in ACTIVE_EXECUTION_STATES) return true
@@ -1953,7 +1978,8 @@ class PairPreparer(
             val session = when {
                 builder != null -> builder(built, built.useNoStemVariant) ?: return
                 LoopMixRenderer.available || current.preparedSession != null ->
-                    sessionManager.buildShadowSession(built, built.useNoStemVariant) ?: return
+                    sessionManager.buildShadowSession(built, built.useNoStemVariant,
+                        shouldAbort = { replacementHost.isAborted(gen) }) ?: return
                 else -> null
             }
             shadowSession = session
@@ -1976,7 +2002,8 @@ class PairPreparer(
             staged = upgraded
 
             try {
-                val event = MixEvent.PlanUpgradeReady(ready.plan.planId, shadowPlan, gen, usedNoStem)
+                val event = MixEvent.PlanUpgradeReady(ready.plan.planId, shadowPlan, gen, usedNoStem,
+                    variantRevision = upgraded.variantRevision)
                 val (reduced, _) = execution.dispatch(event)
                 accepted = reduced.plan?.planId == shadowPlan.planId
             } finally {
@@ -2080,6 +2107,11 @@ class PairPreparer(
             if (cur.generation != gen) return
             val next = withRetainedPortfolio(transform(cur))
             if (_state.compareAndSet(cur, next)) {
+                if (cur.performanceStamp() != next.performanceStamp()) {
+                    sessionManager.cancelObsoleteBuilds(next.performanceStamp())
+                    if (cur.preparedSession !== next.preparedSession) sessionManager.closeSessionAsync(cur.preparedSession)
+                    if (cur.safeSession !== next.safeSession && cur.safeSession !== cur.preparedSession) sessionManager.closeSessionAsync(cur.safeSession)
+                }
                 retainAcceptedPair(next)
                 warmVerifiedPortfolio(next)
                 return

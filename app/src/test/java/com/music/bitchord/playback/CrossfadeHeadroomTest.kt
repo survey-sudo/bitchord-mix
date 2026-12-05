@@ -1,8 +1,8 @@
 package com.music.bitchord.playback
 
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.math.sqrt
 
 class CrossfadeHeadroomTest {
 
@@ -14,21 +14,24 @@ class CrossfadeHeadroomTest {
     }
 
     @Test
-    fun `two full faders cannot sum past full scale even when correlated`() {
+    fun `two full faders normalize to unit power`() {
         val trim = crossfadeHeadroom(1f, 1f)
-        assertEquals(0.5f, trim, 0.0001f)
-        assertTrue((1f + 1f) * trim <= 1.0001f)
+        assertEquals(1f / sqrt(2f), trim, 0.0001f)
+        assertEquals(1f, 2f * trim * trim, 0.0001f)
     }
 
     @Test
-    fun `every fader pair stays within full scale for coherent signals`() {
+    fun `the helper caps power without trimming equal-power or quieter pairs`() {
         for (incoming in 0..10) {
             for (outgoing in 0..10) {
                 val gainIn = incoming / 10f
                 val gainOut = outgoing / 10f
-                val peak = (gainIn + gainOut) * crossfadeHeadroom(gainIn, gainOut)
-                assertTrue("pair $gainIn/$gainOut peaked at $peak", peak <= 1.0001f)
+                val power = gainIn * gainIn + gainOut * gainOut
+                val trim = crossfadeHeadroom(gainIn, gainOut)
+                assertEquals("pair $gainIn/$gainOut", minOf(power, 1f), power * trim * trim, 0.0001f)
             }
         }
+        val midpoint = sqrt(0.5f)
+        assertEquals(1f, crossfadeHeadroom(midpoint, midpoint), 0.0001f)
     }
 }

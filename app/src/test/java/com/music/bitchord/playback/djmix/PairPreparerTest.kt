@@ -805,6 +805,7 @@ class PairPreparerTest {
         )
         val stemEntered = CountDownLatch(1)
         val abortedFirstRun = AtomicBoolean(false)
+        val staleRunAborted = CountDownLatch(1)
 
         val preparer = PairPreparer(
             scope = scope,
@@ -832,6 +833,7 @@ class PairPreparerTest {
                     }
                     if (shouldAbort()) {
                         abortedFirstRun.set(true)
+                        staleRunAborted.countDown()
                         return@PairPreparer null
                     }
                 }
@@ -851,7 +853,9 @@ class PairPreparerTest {
             preparer.state.value?.takeIf { it.inId == "C" && it.state == PrepState.PREPARED }
         }
         assertNotNull(ready)
-        assertTrue("Stale stem run must observe shouldAbort()=true", abortedFirstRun.get())
+        // Dry-first READY may arrive before the canceled separation reaches its next chunk.
+        assertTrue("Stale stem run must observe shouldAbort()=true", staleRunAborted.await(3, TimeUnit.SECONDS))
+        assertTrue(abortedFirstRun.get())
         assertEquals("C", preparer.state.value?.inId)
 
         preparer.release()

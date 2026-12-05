@@ -20,7 +20,8 @@ class LoopRegionCache(
     private val maxBytes = maxBytes.coerceAtLeast(1L)
     private val lock = Any()
     // Access-order map: eldest is the head.
-    private val map = LinkedHashMap<String, CachedEntry>(16, 0.75f, true)
+    private data class Key(val trackId: String, val sampleRate: Int, val startSec: Double, val endSec: Double)
+    private val map = LinkedHashMap<Key, CachedEntry>(16, 0.75f, true)
     private var totalBytes: Long = 0L
 
     data class CachedEntry(
@@ -46,14 +47,14 @@ class LoopRegionCache(
         fun byteSize(): Long = (left.size.toLong() + right.size.toLong()) * 4L
     }
 
-    private fun key(trackId: String, sampleRate: Int) = trackId + "|" + sampleRate
-
     fun put(trackId: String, sampleRate: Int, startSec: Double, endSec: Double, left: FloatArray, right: FloatArray) {
         if (trackId.isBlank() || sampleRate <= 0 || !startSec.isFinite() || !endSec.isFinite() || endSec <= startSec) return
         if (left.isEmpty() || right.isEmpty() || left.size != right.size) return
         val entry = CachedEntry(trackId, sampleRate, startSec, endSec, left.copyOf(), right.copyOf())
         synchronized(lock) {
-            val k = key(trackId, sampleRate)
+            // Geometry is part of resource identity: a refined plan must not replace a
+            // still-valid window for the same song (including self-pairs).
+            val k = Key(trackId, sampleRate, startSec, endSec)
             map.remove(k)?.let { totalBytes -= it.byteSize() }
             map[k] = entry
             totalBytes += entry.byteSize()
@@ -74,11 +75,11 @@ class LoopRegionCache(
     fun get(trackId: String, sampleRate: Int, reqStartSec: Double, reqEndSec: Double): Slice? {
         if (reqEndSec <= reqStartSec || !reqStartSec.isFinite() || !reqEndSec.isFinite()) return null
         synchronized(lock) {
-            val e = map[key(trackId, sampleRate)] ?: return null
-            if (reqStartSec < e.startSec - 1e-9 || reqEndSec > e.endSec + 1e-9) return null
+            val k = coveringKey(trackId, sampleRate, reqStartSec, reqEndSec) ?: return null
+            val e = map[k] ?: return null
             val off = ((reqStartSec - e.startSec) * sampleRate).roundToInt().coerceIn(0, e.left.size)
-            val len = ((reqEndSec - reqStartSec) * sampleRate).roundToInt().coerceIn(0, e.left.size - off)
-            if (len <= 0) return null
+            val len = ((reqEndSec - reqStartSec) * sampleRate).roundToInt()
+            if (len <= 0 || len > e.left.size - off) return null
             val l = e.left.copyOfRange(off, off + len)
             val r = e.right.copyOfRange(off, off + len)
             return Slice(trackId, sampleRate, reqStartSec, reqEndSec, l, r)
@@ -87,9 +88,18 @@ class LoopRegionCache(
 
     fun contains(trackId: String, sampleRate: Int, reqStartSec: Double, reqEndSec: Double): Boolean {
         synchronized(lock) {
-            val e = map[key(trackId, sampleRate)] ?: return false
-            return reqStartSec >= e.startSec - 1e-9 && reqEndSec <= e.endSec + 1e-9
+            return coveringKey(trackId, sampleRate, reqStartSec, reqEndSec) != null
         }
+    }
+
+    private fun coveringKey(trackId: String, sampleRate: Int, start: Double, end: Double): Key? {
+        if (sampleRate <= 0 || !start.isFinite() || !end.isFinite() || end <= start) return null
+        return map.entries.asSequence().filter { (_, e) ->
+            e.trackId == trackId && e.sampleRate == sampleRate &&
+                start >= e.startSec - 1e-9 && end <= e.endSec + 1e-9 &&
+                ((start - e.startSec) * sampleRate).roundToInt().coerceAtLeast(0) +
+                ((end - start) * sampleRate).roundToInt() <= e.left.size
+        }.minByOrNull { it.value.byteSize() }?.key
     }
 
     fun size(): Int = synchronized(lock) { map.size }

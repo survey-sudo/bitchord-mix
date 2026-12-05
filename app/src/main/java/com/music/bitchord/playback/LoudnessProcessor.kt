@@ -47,16 +47,10 @@ import kotlin.math.exp
  *
  * ## Blend trim
  *
- * [setBlendTrim] is what the crossfade drives, and it is a plain gain, not a
- * lower limiter ceiling. Two tracks faded equal-power sum to more than either
- * alone — up to 1.41 at the midpoint — so a little headroom is taken off both
- * while they overlap. It was first done by limiting each side's peaks to
- * `1 / (inGain + outGain)`, which on modern masters (peaking near 0 dBFS
- * almost continuously) meant limiting both songs by 3 dB for the whole blend:
- * audible pumping and grit, heard as the two songs clashing. A smooth trim of
- * `1 / sqrt(inGain + outGain)` costs at most 1.5 dB at the midpoint, keeps
- * the sum's peaks within 1.19 — rare enough to leave to the mixer — and
- * changes no waveform's shape.
+ * [setBlendTrim] glides a plain gain, not the limiter ceiling. The crossfade
+ * uses the scheduled faders to cap their summed power; an equal-power pair
+ * already sums to unity and needs no trim. This is not a peak guarantee for
+ * correlated audio in the platform mixer.
  */
 class LoudnessProcessor {
 
@@ -197,8 +191,8 @@ class LoudnessProcessor {
         if (rate <= 0) 1f else (1.0 - exp(-1.0 / (seconds * rate))).toFloat()
 
     companion object {
-        /** Just under full scale, so float and 16-bit outputs round the same way. */
-        private const val LIMIT = 0.985f
+        /** -1 dBFS sample ceiling, matching the native limiter's target with room for intersample peaks. */
+        private const val LIMIT = 0.89125094f
 
         /** Never let a trim request take more than 6 dB off a track. */
         private const val MIN_TRIM = 0.5f

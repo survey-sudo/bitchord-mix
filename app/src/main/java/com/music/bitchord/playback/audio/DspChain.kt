@@ -62,7 +62,10 @@ class DspChain(
     }
 
     @AudioThread
-    override fun process(block: AudioBlock) {
+    override fun process(block: AudioBlock) = process(block, holdMixLimiter = false)
+
+    @AudioThread
+    internal fun process(block: AudioBlock, holdMixLimiter: Boolean) {
         if (block.frameCount == 0) return
 
         processedBlocks.incrementAndGet()
@@ -75,7 +78,7 @@ class DspChain(
         // see; the loudness stage's limiter is what catches whatever survives.
         // Spatial width, transition filtering and echo can all push the mix
         // past full scale; keep the end-of-chain limiter engaged for them too.
-        loudness.holdLimiter = dspNeedsLimiter(
+        loudness.holdLimiter = holdMixLimiter || dspNeedsLimiter(
             equalizerShaping = equalizer.isShaping,
             spatialEnabled = spatial.enabled,
             transitionFiltering = transition.isFiltering,

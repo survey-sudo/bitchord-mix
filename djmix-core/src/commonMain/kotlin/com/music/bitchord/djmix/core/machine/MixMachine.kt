@@ -129,6 +129,7 @@ object MixMachine {
         val seekInsideArmWindow: Boolean = false,
         /** Native build start. Null until [MixEvent.RendererBuildStarted]. */
         val buildStartMs: Long? = null,
+        val variantRevision: Long = 0L,
     ) {
         fun toState(): MixState = if (movedNewExitMs != null && movedFromExitMs != null) {
             MixState.Moved(
@@ -138,6 +139,7 @@ object MixMachine {
                 lastPositionMs, isPlaying, btLatencyMs, thermalLevel, backgrounded, userPaused, focusPaused,
                 planlessSinceMs = planlessSinceMs, rendererSinceMs = rendererSinceMs, prepSinceMs = prepSinceMs,
                 seekInsideArmWindow = seekInsideArmWindow, buildStartMs = buildStartMs,
+                variantRevision = variantRevision,
             )
         } else {
             MixState.Preparing(
@@ -147,6 +149,7 @@ object MixMachine {
                 thermalLevel, backgrounded, userPaused, focusPaused,
                 planlessSinceMs = planlessSinceMs, rendererSinceMs = rendererSinceMs, prepSinceMs = prepSinceMs,
                 seekInsideArmWindow = seekInsideArmWindow, buildStartMs = buildStartMs,
+                variantRevision = variantRevision,
             )
         }
     }
@@ -160,6 +163,7 @@ object MixMachine {
             state.userPaused, state.focusPaused, null, null, 0L, RefusalReason.COMMIT_DEADLINE_MISSED,
             state.planlessSinceMs, state.rendererSinceMs, state.prepSinceMs, state.seekInsideArmWindow,
             state.buildStartMs,
+            state.variantRevision,
         )
         is MixState.Moved -> PrepFields(
             state.pair, state.generation, state.djLevel, state.outAnalysisLevel, state.inAnalysisLevel,
@@ -169,6 +173,7 @@ object MixMachine {
             state.userPaused, state.focusPaused, state.fromExitMs, state.newExitMs, state.movedAtPositionMs,
             state.reason, state.planlessSinceMs, state.rendererSinceMs, state.prepSinceMs, state.seekInsideArmWindow,
             state.buildStartMs,
+            state.variantRevision,
         )
         else -> null
     }
@@ -185,13 +190,13 @@ object MixMachine {
             return if (lvl == state.pendingNextLevel) state to emptyList() else state.copy(pendingNextLevel = lvl) to emptyList()
         }
         val effectiveLevel = event.djLevel ?: state.djLevel
-        if (state.pair == event.pair && effectiveLevel == state.djLevel && state.stateKind in ACTIVE_PREP_OR_ARMED) {
+        if (!event.isRepeatedMediaOccurrence && state.pair == event.pair && effectiveLevel == state.djLevel && state.stateKind in ACTIVE_PREP_OR_ARMED) {
             return state to emptyList()
         }
         return startPrep(
             previous = state, newPair = event.pair, newLevel = effectiveLevel, positionMs = event.positionMs,
             isPlaying = event.isPlaying, excludedRecipes = emptySet(),
-            cancelExisting = state.stateKind in ACTIVE_PREP_OR_ARMED,
+            cancelExisting = state.stateKind in ACTIVE_PREP_OR_ARMED || state is MixState.Failed,
             retireIncoming = needsIncomingRetire(state),
             telemetryType = TelemetryEventType.MIX_PREP_STARTED, config = config,
         )
@@ -204,10 +209,13 @@ object MixMachine {
             return idle to listOf(MixEffect.ShowUi(uiStateFor(idle, config)))
         }
         val pair = state.pair ?: return state to emptyList()
-        if (state.stateKind !in ACTIVE_PREP_OR_ARMED || event.nextTrackId == pair.inTrackId) return state to emptyList()
+        val occurrenceChanged = event.isRepeatedMediaOccurrence ||
+            (event.occurrenceToken != null && event.occurrenceToken != pair.occurrenceToken)
+        if (state.stateKind !in ACTIVE_PREP_OR_ARMED && state !is MixState.Failed) return state to emptyList()
+        if (!occurrenceChanged && event.nextTrackId == pair.inTrackId) return state to emptyList()
         if (event.nextTrackId == null) return cancelToIdle(state, RefusalReason.QUEUE_CHANGED, "Queue cleared", config)
         return startPrep(
-            previous = state, newPair = PairKey(pair.outTrackId, event.nextTrackId), newLevel = state.djLevel,
+            previous = state, newPair = PairKey(pair.outTrackId, event.nextTrackId, event.occurrenceToken ?: pair.occurrenceToken), newLevel = state.djLevel,
             positionMs = event.positionMs, isPlaying = stateIsPlaying(state), excludedRecipes = emptySet(),
             cancelExisting = true, retireIncoming = needsIncomingRetire(state),
             telemetryType = TelemetryEventType.MIX_PREP_STARTED, config = config,
@@ -240,11 +248,12 @@ object MixMachine {
         if (event.generation != state.generation || event.plan.generation != state.generation) return state to emptyList()
         val pair = state.pair ?: return state to emptyList()
         if (event.plan.outTrackId != pair.outTrackId || event.plan.inTrackId != pair.inTrackId) return state to emptyList()
-        if (event.plan.planId == state.plan?.planId) return state to emptyList()
+        if (event.plan.planId == state.plan?.planId && event.variantRevision == state.variantRevision) return state to emptyList()
         val p = asPrep(state) ?: return state to emptyList()
         val useNoStem = (p.preferNoStemVariant || shouldDegradeStems(state)) && event.plan.hasNoStemVariant
         val updated = p.copy(
             plan = event.plan,
+            variantRevision = event.variantRevision,
             // Readiness belongs to the frozen plan, not merely the pair/generation.
             // Its replacement has different decode/stem windows and must publish them first.
             regionsReady = false,
@@ -293,6 +302,7 @@ object MixMachine {
         val stems = if (event.usedNoStemVariant) 0 else plan.requiredStems.size
         val upgraded = state.copy(
             plan = plan,
+            variantRevision = event.variantRevision ?: state.variantRevision,
             usingNoStemVariant = event.usedNoStemVariant,
             stemsRequired = stems,
             stemsCompleted = stems,
@@ -326,6 +336,8 @@ object MixMachine {
 
     private fun onRendererPrepared(state: MixState, event: MixEvent.RendererPrepared, config: MixMachineConfig): Pair<MixState, List<MixEffect>> {
         if (event.generation != state.generation) return state to emptyList()
+        if (event.planId != state.plan?.planId) return state to emptyList()
+        if (event.variantRevision != null && event.variantRevision != state.variantRevision) return state to emptyList()
         if (state is MixState.LastResort && event.planId == state.plan.planId) {
             val updated = state.copy(rendererPrepared = true)
             return if (canFireAt(updated.userPaused, updated.focusPaused, updated.isPlaying, updated.lastPositionMs, updated.targetDownbeatMs, config)) {
@@ -342,10 +354,14 @@ object MixMachine {
             return state to emptyList()
         val p = if (verified == null) original else original.copy(plan = verified)
         if (event.tier == RendererTier.SAFE_TIER0) {
-            val heroStillOpen = p.plan?.requiredStems?.isNotEmpty() == true && !p.stemsReady
+            val heroStillOpen = p.plan?.requiredStems?.isNotEmpty() == true && (!p.stemsReady || p.stemsCompleted > 0)
             val seeded = p.copy(rendererPrepared = true, usingNoStemVariant = true)
             val (promoted, effects) = promoteIfPrepared(seeded, config)
-            return stampRendererTier(promoted, RendererTier.SAFE_TIER0, heroStillOpen) to effects
+            val stamped = stampRendererTier(promoted, RendererTier.SAFE_TIER0, heroStillOpen)
+            val upgrade = if (stamped is MixState.Ready && heroStillOpen && p.stemsReady) listOf(
+                MixEffect.PrepareRenderer(requireNotNull(p.plan).planId, p.generation, false, RendererTier.HERO_TIER1),
+            ) else emptyList()
+            return stamped to (effects + upgrade)
         }
         if (event.tier == RendererTier.HERO_TIER1) {
             val seeded = p.copy(
@@ -398,6 +414,7 @@ object MixMachine {
                 btLatencyMs = state.btLatencyMs, thermalLevel = state.thermalLevel, backgrounded = state.backgrounded,
                 userPaused = state.userPaused, focusPaused = state.focusPaused,
                 rendererTier = state.rendererTier, heroUpgradeOpen = state.heroUpgradeOpen,
+                variantRevision = state.variantRevision,
             )
             ready to listOf(MixEffect.Disarm(state.plan.planId, state.generation), MixEffect.ShowUi(uiStateFor(ready, config)))
         } else startPrep(state, state.pair, state.djLevel, event.toMs, state.isPlaying, state.excludedRecipeIds, cancelExisting = true, retireIncoming = true, TelemetryEventType.MIX_PREP_STARTED, config)
@@ -545,12 +562,20 @@ object MixMachine {
         is MixState.Idle -> if (state.djLevel == event.level) state to emptyList() else state.copy(djLevel = event.level) to emptyList()
         is MixState.Done -> if (state.djLevel == event.level) state to emptyList() else state.copy(djLevel = event.level) to emptyList()
         is MixState.Suspended -> if (state.djLevel == event.level) state to emptyList() else state.copy(djLevel = event.level) to emptyList()
-        is MixState.Failed -> if (state.djLevel == event.level) state to emptyList() else state.copy(djLevel = event.level) to emptyList()
+        is MixState.Failed -> when {
+            state.djLevel == event.level -> state to emptyList()
+            state.pair == null -> state.copy(djLevel = event.level) to emptyList()
+            else -> startPrep(
+                state, state.pair, event.level, event.positionMs ?: statePositionMs(state), event.isPlaying ?: stateIsPlaying(state),
+                emptySet(), cancelExisting = true, retireIncoming = false,
+                TelemetryEventType.MIX_PREP_STARTED, config,
+            )
+        }
         is MixState.Running -> state.copy(pendingNextLevel = event.level) to emptyList()
         is MixState.HandingOver -> state.copy(pendingNextLevel = event.level) to emptyList()
         else -> if (state.djLevel == event.level) state to emptyList() else {
             startPrep(
-                state, requireNotNull(state.pair), event.level, statePositionMs(state), stateIsPlaying(state),
+                state, requireNotNull(state.pair), event.level, event.positionMs ?: statePositionMs(state), event.isPlaying ?: stateIsPlaying(state),
                 emptySet(), cancelExisting = true, retireIncoming = needsIncomingRetire(state),
                 TelemetryEventType.MIX_PREP_STARTED, config,
             )
@@ -635,6 +660,7 @@ object MixMachine {
                 p.pair, p.generation, p.djLevel, plan, plan.frozenExitMs, true, p.usingNoStemVariant,
                 p.lastPositionMs, p.isPlaying, p.btLatencyMs, p.thermalLevel, p.backgrounded, p.userPaused, p.focusPaused,
                 stemsRequired = p.stemsRequired, stemsCompleted = p.stemsCompleted, excludedRecipeIds = p.excludedRecipeIds,
+                variantRevision = p.variantRevision,
             )
             return armed to listOf(
                 MixEffect.Arm(plan.planId, armed.generation, armed.armAtMs, armed.btLatencyMs),
@@ -647,6 +673,7 @@ object MixMachine {
             p.pair, p.generation, p.djLevel, plan, true, p.usingNoStemVariant,
             p.stemsRequired, p.stemsCompleted, p.excludedRecipeIds, p.lastPositionMs, p.isPlaying,
             p.btLatencyMs, p.thermalLevel, p.backgrounded, p.userPaused, p.focusPaused,
+            variantRevision = p.variantRevision,
         )
         return ready to listOf(
             emitTelemetry(ready, TelemetryEventType.MIX_READY, timestampMs = p.lastPositionMs, path = path),
@@ -877,6 +904,8 @@ object MixMachine {
         config: MixMachineConfig,
     ): Pair<MixState, List<MixEffect>> {
         if (event.generation != state.generation) return state to emptyList()
+        if (event.planId != null && event.planId != state.plan?.planId) return state to emptyList()
+        if (event.variantRevision != null && event.variantRevision != state.variantRevision) return state to emptyList()
         val prep = asPrep(state) ?: return state to emptyList()
         if (prep.rendererPrepared || prep.buildStartMs != null) return state to emptyList()
         val next = prep.copy(buildStartMs = event.elapsedMs).toState()
@@ -889,8 +918,16 @@ object MixMachine {
         config: MixMachineConfig,
     ): Pair<MixState, List<MixEffect>> {
         if (event.generation != state.generation) return state to emptyList()
+        if (event.planId != null && event.planId != state.plan?.planId) return state to emptyList()
+        if (event.variantRevision != null && event.variantRevision != state.variantRevision) return state to emptyList()
+        // Optional enrichment is never allowed to retire a usable dry performance.
+        if (state is MixState.Ready && state.rendererPrepared) {
+            val kept = state.copy(heroUpgradeOpen = false)
+            return kept to listOf(MixEffect.CancelStemCompute(state.generation), MixEffect.ShowUi(uiStateFor(kept, config)))
+        }
         val prep = asPrep(state)
         if (prep != null) {
+            if (prep.rendererPrepared) return state to emptyList()
             val reason = event.reason.ifBlank { "renderer_build_refused" }
             return abandonPrep(prep, RefusalReason.RENDERER_UNAVAILABLE, reason, "renderer-build-refused", config)
         }
@@ -1045,6 +1082,7 @@ object MixMachine {
                 excludedRecipeIds = updated.excludedRecipeIds,
                 rendererTier = updated.rendererTier,
                 heroUpgradeOpen = false,
+                variantRevision = updated.variantRevision,
             )
             return armed to buildList {
                 if (cancelHero) add(MixEffect.CancelStemCompute(updated.generation))

@@ -14,6 +14,7 @@ import com.music.bitchord.djmix.core.machine.MixEvent
 import com.music.bitchord.djmix.core.machine.MixState
 import com.music.bitchord.djmix.core.machine.MixStateKind
 import com.music.bitchord.djmix.core.machine.PairKey
+import com.music.bitchord.playback.djmix.prep.QueueOccurrence
 import com.music.bitchord.playback.audio.bitperfect.BitPerfectOutput
 import com.music.bitchord.data.settings.TransitionWindow
 import com.music.bitchord.playback.loopmix.LoopMixSession
@@ -570,11 +571,11 @@ internal class TickEngine(private val host: TickEngineHost) {
                 return
             }
 
-            val pair = PairKey(currentItem.mediaId, nextItem.mediaId)
+            val pair = PairKey(currentItem.mediaId, nextItem.mediaId, QueueOccurrence.token(player))
             val coreLevel = toCoreLevel(AppSettings.automixDjLevel.value)
             var mState = mixExecutor.currentState()
             if (mState.djLevel != coreLevel) {
-                mState = mixExecutor.dispatch(MixEvent.LevelChanged(coreLevel)).first
+                mState = mixExecutor.dispatch(MixEvent.LevelChanged(coreLevel, posMs, player.isPlaying)).first
             }
             if (mState.pair != pair || mState !is MixState.Failed) {
                 lastAnalysisRecoveryPair = null
@@ -607,7 +608,8 @@ internal class TickEngine(private val host: TickEngineHost) {
                             MixEvent.NextKnown(pair, posMs, coreLevel, player.isPlaying),
                         ).first
                     }
-                    inActivePrep && mState.pair?.outTrackId != pair.outTrackId -> {
+                    inActivePrep && (mState.pair?.outTrackId != pair.outTrackId ||
+                        mState.pair?.occurrenceToken != pair.occurrenceToken) -> {
                         classicFallbackReason = ""
                         classicHandledGeneration = -1L
                         mState = mixExecutor.dispatch(
@@ -618,7 +620,7 @@ internal class TickEngine(private val host: TickEngineHost) {
                         classicFallbackReason = ""
                         classicHandledGeneration = -1L
                         mState = mixExecutor.dispatch(
-                            MixEvent.QueueEdited(pair.inTrackId, posMs),
+                            MixEvent.QueueEdited(pair.inTrackId, posMs, occurrenceToken = pair.occurrenceToken),
                         ).first
                     }
                 }

@@ -17,6 +17,8 @@ import kotlinx.serialization.Serializable
 data class PairKey(
     val outTrackId: String,
     val inTrackId: String,
+    /** Queue-slot identity, independent of media ID; null keeps legacy callers compatible. */
+    val occurrenceToken: String? = null,
 )
 
 /**
@@ -93,6 +95,8 @@ sealed interface MixState {
 
     /** Active frozen plan, or null before planning completes. */
     val plan: TransitionPlanV1?
+    /** Frozen host execution revision; progress and optional resource arrivals do not change it. */
+    val variantRevision: Long get() = 0L
 
     /** Current Bluetooth audio route latency offset in milliseconds. */
     val btLatencyMs: Long
@@ -159,6 +163,7 @@ sealed interface MixState {
          * Null until [MixEvent.RendererBuildStarted]. Distinct from the queue stamp [queuedSinceMs].
          */
         val buildStartMs: Long? = null,
+        override val variantRevision: Long = 0L,
     ) : MixState {
         override val stateKind: MixStateKind get() = MixStateKind.PREPARING
 
@@ -190,6 +195,7 @@ sealed interface MixState {
         val rendererTier: RendererTier? = null,
         /** True while a Tier-1 stem session may still replace [RendererTier.SAFE_TIER0]. */
         val heroUpgradeOpen: Boolean = false,
+        override val variantRevision: Long = 0L,
     ) : MixState {
         init {
             require(rendererPrepared) { "Ready state requires rendererPrepared == true" }
@@ -221,6 +227,7 @@ sealed interface MixState {
         val excludedRecipeIds: Set<String> = emptySet(),
         val rendererTier: RendererTier? = null,
         val heroUpgradeOpen: Boolean = false,
+        override val variantRevision: Long = 0L,
     ) : MixState {
         init {
             require(rendererPrepared) { "Armed state requires rendererPrepared == true" }
@@ -335,6 +342,7 @@ sealed interface MixState {
         val seekInsideArmWindow: Boolean = false,
         /** See [Preparing.buildStartMs]. Null until [MixEvent.RendererBuildStarted]. */
         val buildStartMs: Long? = null,
+        override val variantRevision: Long = 0L,
     ) : MixState {
         override val stateKind: MixStateKind get() = MixStateKind.MOVED
 
@@ -414,6 +422,8 @@ sealed interface MixEvent {
         val positionMs: Long = 0L,
         val djLevel: DjLevel? = null,
         val isPlaying: Boolean = true,
+        /** Explicit occurrence boundary for hosts that cannot supply a stable slot token. */
+        val isRepeatedMediaOccurrence: Boolean = false,
     ) : MixEvent {
         override val eventKind: MixEventKind get() = MixEventKind.NEXT_KNOWN
     }
@@ -424,6 +434,8 @@ sealed interface MixEvent {
     data class QueueEdited(
         val nextTrackId: String?,
         val positionMs: Long = 0L,
+        val occurrenceToken: String? = null,
+        val isRepeatedMediaOccurrence: Boolean = false,
     ) : MixEvent {
         override val eventKind: MixEventKind get() = MixEventKind.QUEUE_EDITED
     }
@@ -447,6 +459,7 @@ sealed interface MixEvent {
     data class PlanFrozen(
         val plan: TransitionPlanV1,
         val generation: Long = plan.generation,
+        val variantRevision: Long = 0L,
     ) : MixEvent {
         override val eventKind: MixEventKind get() = MixEventKind.PLAN_FROZEN
     }
@@ -461,6 +474,7 @@ sealed interface MixEvent {
         val usedNoStemVariant: Boolean = false,
         val userRequested: Boolean = false,
         val mixNow: Boolean = false,
+        val variantRevision: Long? = null,
     ) : MixEvent {
         override val eventKind: MixEventKind get() = MixEventKind.PLAN_UPGRADE_READY
     }
@@ -505,6 +519,7 @@ sealed interface MixEvent {
         val tier: RendererTier? = null,
         /** Exact repaired plan measured by the prepared native session. */
         val verifiedPlan: TransitionPlanV1? = null,
+        val variantRevision: Long? = null,
     ) : MixEvent {
         override val eventKind: MixEventKind get() = MixEventKind.RENDERER_PREPARED
     }
@@ -623,6 +638,8 @@ sealed interface MixEvent {
     @SerialName("level_changed")
     data class LevelChanged(
         val level: DjLevel,
+        val positionMs: Long? = null,
+        val isPlaying: Boolean? = null,
     ) : MixEvent {
         override val eventKind: MixEventKind get() = MixEventKind.LEVEL_CHANGED
     }
@@ -665,6 +682,8 @@ sealed interface MixEvent {
     data class RendererBuildStarted(
         val generation: Long,
         val elapsedMs: Long,
+        val planId: String? = null,
+        val variantRevision: Long? = null,
     ) : MixEvent {
         override val eventKind: MixEventKind get() = MixEventKind.RENDERER_BUILD_STARTED
     }
@@ -679,6 +698,9 @@ sealed interface MixEvent {
     data class RendererBuildRefused(
         val generation: Long,
         val reason: String,
+        val planId: String? = null,
+        val variantRevision: Long? = null,
+        val tier: RendererTier? = null,
     ) : MixEvent {
         override val eventKind: MixEventKind get() = MixEventKind.RENDERER_BUILD_REFUSED
     }

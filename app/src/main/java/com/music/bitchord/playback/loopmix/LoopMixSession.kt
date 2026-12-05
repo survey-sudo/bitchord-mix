@@ -5,11 +5,13 @@ import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.contracts.TransitionScriptV1
 import com.music.bitchord.djmix.core.contracts.RecipeV2
 import com.music.bitchord.djmix.core.contracts.RenderGeometryV1
+import com.music.bitchord.djmix.core.contracts.Vc108RackConfig
 import com.music.bitchord.djmix.core.contracts.FxCapability
 import com.music.bitchord.djmix.core.contracts.MixOutcome
 import com.music.bitchord.djmix.core.contracts.DeckTarget as CoreDeckTarget
 import com.music.bitchord.djmix.core.recipes.RecipeInterpreter
 import com.music.bitchord.djmix.core.recipes.ScriptExecutionGuard
+import com.music.bitchord.playback.audio.PrecisionAudioSink
 import com.music.bitchord.playback.djmix.PreparedPair
 import com.music.bitchord.playback.djmix.ChoreoScriptBuilder
 import com.music.bitchord.playback.djmix.StraightRateMode
@@ -82,6 +84,7 @@ class LoopMixSession private constructor(
     val canonicalGeometry: RenderGeometryV1? = null,
     /** True when renderer attachment forced compilation of this same recipe's no-stem variant. */
     val canonicalNoStemVariant: Boolean = false,
+    private val nativeIncomingLevel: Float = 1f,
 ) {
     /** Preserve the prior manual-session constructor; actual geometry is unknown for this path. */
     private constructor(
@@ -178,6 +181,14 @@ class LoopMixSession private constructor(
         inPort = inn
         val firstFrame = renderer.firstFrame()
         out.armOutgoing(LoopMixPort.OutArm(renderer, takeoverUs, sampleRate, firstFrame))
+    }
+
+    internal fun armIncoming(port: LoopMixPort, outgoingNormalization: Float, incomingNormalization: Float) {
+        val handoverUs = (handoverTrack * 1_000_000).roundToLong()
+        PrecisionAudioSink.prepareIncomingHandoverLevel(
+            port, handoverUs, handoverLevelRatio(nativeIncomingLevel, outgoingNormalization, incomingNormalization),
+        )
+        port.armIncoming(LoopMixPort.InArm(handoverUs))
     }
 
     /**
@@ -670,7 +681,9 @@ class LoopMixSession private constructor(
                 else -> v2?.script
             }
             if (preparedOnly && canonicalPlan == null && v2Script == null) return refuse("choreography_unavailable")
-        val level = if (canonicalPlan?.recipeParams?.get("clubEngine") == 1.0) 1f else
+            // ClubEngine already has a measured rack trim. Applying a second regional match
+            // here would double that correction; carry the rack's actual trim into the player.
+            val level = if (canonicalPlan?.recipeParams?.get("clubEngine") == 1.0) 1f else
                 LoopQualification.regionalIncomingLevel(plan, outRegion, inRegion, sampleRate, inLevel)
             // R2 canonical path: compile the detached registry recipe against the
             // exact regions/knots that will be installed. Legacy choreography is
@@ -773,6 +786,7 @@ class LoopMixSession private constructor(
             val inLoopEnd = if (incomingGeometry.loops) effectivePlan.inn.loopEnd else effectivePlan.inn.loopStart
             val inReleaseTrackSec = incomingGeometry.releaseTrack
             val handoverTrackSec = incomingGeometry.handoverTrack
+            val installedIncomingLevel = canonical?.geometry?.inbound?.levelGain ?: level
             renderer.setDeck(
                 LoopMixRenderer.IN,
                 LoopMixRenderer.DeckSetup(
@@ -788,7 +802,7 @@ class LoopMixSession private constructor(
                     runOn = canonical?.geometry?.inbound?.runOn ?: true,
                     stopAt = canonical?.geometry?.inbound?.stopAtMixSec ?: (clock.elementAt + 2.0),
                     preroll = canonical?.geometry?.inbound?.prerollSec ?: 0.4,
-                    level = canonical?.geometry?.inbound?.levelGain ?: level,
+                    level = installedIncomingLevel,
                 ),
             )
 
@@ -1216,6 +1230,9 @@ class LoopMixSession private constructor(
                 canonicalScript = canonical?.script,
                 canonicalGeometry = canonical?.geometry,
                 canonicalNoStemVariant = useNoStemVariant || canonicalNoStemFallback,
+                nativeIncomingLevel = installedIncomingLevel * nativeRackHandoverGain(
+                    canonical?.script?.vc108Rack, sampleRate, canonical?.geometry?.handoverMixSec ?: clock.elementAt,
+                ),
             ).also {
                 it.captureConfigured = captureEnabled
                 it.capturePlayerEpoch = capturePlayerEpoch
@@ -1442,4 +1459,20 @@ class LoopMixSession private constructor(
         fun aligned(errorSeconds: Double) = abs(errorSeconds) <= ALIGNED_SECONDS
 
     }
+}
+
+internal fun handoverLevelRatio(nativeGain: Float, outgoingNormalization: Float, incomingNormalization: Float): Float {
+    // Native B exits through A's DSP chain. B's own normalization is already applied
+    // by its player, so transfer only the ratio, not the native match a second time.
+    val target = nativeGain * outgoingNormalization / incomingNormalization
+    return target.takeIf { it.isFinite() && it > 0f } ?: 1f
+}
+
+private fun nativeRackHandoverGain(rack: Vc108RackConfig?, rate: Int, handoverSec: Double): Float {
+    if (rack == null || rack.deckBAutoTrimDb == 0f) return 1f
+    val trimStartSec = rack.handoverFrame?.toDouble()?.div(rate) ?: handoverSec
+    val glide = rack.postHandoverTrimGlideSec.takeIf { it > 0 } ?: (32 * rack.beatSec)
+    val position = ((handoverSec - trimStartSec) / glide).coerceIn(0.0, 1.0)
+    val smooth = position * position * (3.0 - 2.0 * position)
+    return 10.0.pow(rack.deckBAutoTrimDb * (1.0 - smooth) / 20.0).toFloat()
 }

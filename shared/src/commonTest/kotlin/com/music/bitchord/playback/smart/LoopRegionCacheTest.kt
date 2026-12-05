@@ -11,6 +11,37 @@ import kotlin.test.assertTrue
  */
 class LoopRegionCacheTest {
 
+    @Test fun refinementRetainsMultipleWindowsForSameTrackAndRate() {
+        val cache = LoopRegionCache(maxEntries = 4)
+        cache.put("a", 1000, 10.0, 12.0, FloatArray(2000) { it.toFloat() }, FloatArray(2000))
+        cache.put("a", 1000, 11.0, 13.0, FloatArray(2000) { 9f }, FloatArray(2000))
+        assertEquals(2, cache.size())
+        assertNotNull(cache.get("a", 1000, 10.0, 11.0), "old plan PCM survives a shifted window")
+        assertNotNull(cache.get("a", 1000, 12.0, 13.0), "refined window is also retained")
+        cache.put("a", 1000, 20.0, 22.0, FloatArray(2000), FloatArray(2000))
+        assertNotNull(cache.get("a", 1000, 10.0, 11.0), "fallback can reuse the original geometry")
+    }
+
+    @Test fun byteBudgetEvictsLeastRecentlyUsedWindowRatherThanAllTrackWindows() {
+        val cache = LoopRegionCache(maxEntries = 10, maxBytes = 1600)
+        fun put(start: Double) = cache.put("a", 1000, start, start + .1, FloatArray(100), FloatArray(100))
+        put(1.0)
+        put(2.0)
+        assertNotNull(cache.get("a", 1000, 1.0, 1.1))
+        put(3.0)
+        assertNull(cache.get("a", 1000, 2.0, 2.1))
+        assertNotNull(cache.get("a", 1000, 1.0, 1.1))
+        assertNotNull(cache.get("a", 1000, 3.0, 3.1))
+        assertTrue(cache.byteCount() <= 1600)
+    }
+
+    @Test fun declaredSpanCannotReturnTruncatedPcmAsFullCoverage() {
+        val cache = LoopRegionCache()
+        cache.put("a", 1000, 0.0, 10.0, FloatArray(100), FloatArray(100))
+        assertNull(cache.get("a", 1000, 0.0, 1.0))
+        assertTrue(!cache.contains("a", 1000, 0.0, 1.0))
+    }
+
     @Test fun exactRegionHit() {
         val c = LoopRegionCache()
         val sr = 48000

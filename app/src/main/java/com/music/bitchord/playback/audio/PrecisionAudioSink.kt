@@ -16,6 +16,7 @@ import com.music.bitchord.playback.MixDebug
 import com.music.bitchord.playback.djmix.AudioThread
 import com.music.bitchord.playback.loopmix.LoopMixPort
 import java.nio.ByteBuffer
+import java.util.WeakHashMap
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicLong
 
@@ -182,6 +183,8 @@ class PrecisionAudioSink(
 
     /** Incoming: a block has been processed since it was armed. */
     private var loopInStarted = false
+    private var incomingHandoverLevel: IncomingHandoverLevel? = null
+    private var incomingHandoverLevelAudible = false
 
     /** Whether outputByteBuffer is the still-pending takeover splice buffer. */
     private var pendingTakeoverSpliceBuffer = false
@@ -442,7 +445,8 @@ class PrecisionAudioSink(
             }
 
             // Process normalized Float32 samples through custom DSP chain
-            dspChain.process(audioBlock)
+            if (outArm == null) applyIncomingHandoverLevel(loopBlockUs, decodedFrames)
+            dspChain.process(audioBlock, holdMixLimiter = inArm != null || incomingHandoverLevelAudible)
 
             // Encode processed samples to target PCM output buffer (Float32 or PCM16)
             outputByteBuffer.clear()
@@ -566,7 +570,10 @@ class PrecisionAudioSink(
      * first, is not.
      */
     override fun setOutputStreamOffsetUs(outputStreamOffsetUs: Long) {
-        if (streaming) dspChain.onStreamBoundary()
+        if (streaming) {
+            clearIncomingHandoverLevel()
+            dspChain.onStreamBoundary()
+        }
         loop.streamOffsetUs = outputStreamOffsetUs
         super.setOutputStreamOffsetUs(outputStreamOffsetUs)
     }
@@ -610,6 +617,15 @@ class PrecisionAudioSink(
     /** A new arm (or a disarm): whatever the sink was doing for the last one is dropped. */
     @AudioThread
     private fun adoptLoopGeneration(port: LoopMixPort) {
+        val incoming = port.inArm
+        if (incoming != null) {
+            incomingHandoverLevel = synchronized(incomingHandoverLevels) {
+                incomingHandoverLevels[port]?.takeIf { it.handoverUs == incoming.handoverUs }
+            }
+            incomingHandoverLevelAudible = false
+        } else if (port.outArm != null || !incomingHandoverLevelAudible) {
+            clearIncomingHandoverLevel()
+        }
         loopGeneration = port.generation
         loopGenerating = false
         loopRendering = false
@@ -653,10 +669,13 @@ class PrecisionAudioSink(
                 port.spliceDeck[at] = (loopScratch[2 * i] + loopScratch[2 * i + 1]) * 0.5f
             }
             if (frame < -handover) continue
-            val keep = if (frame < 0) (-frame).toFloat() / handover else 0f
+            // The two sources are coherent copies, so linear complementary weights
+            // sum to unity; equal-power weights would boost the midpoint by 3 dB.
+            val nativeWeight = spliceNativeWeight(frame, handover)
+            val keep = 1f - nativeWeight
             val l = 2 * i
-            samples[l] = samples[l] * keep + loopScratch[l]
-            samples[l + 1] = samples[l + 1] * keep + loopScratch[l + 1]
+            samples[l] = samples[l] * keep + loopScratch[l] * nativeWeight
+            samples[l + 1] = samples[l + 1] * keep + loopScratch[l + 1] * nativeWeight
         }
         if (end >= 0) {
             loopNextFrame = end
@@ -730,6 +749,31 @@ class PrecisionAudioSink(
         }
     }
 
+    @AudioThread
+    private fun applyIncomingHandoverLevel(blockUs: Long, frames: Int) {
+        val level = incomingHandoverLevel ?: return
+        if (blockUs == C.TIME_UNSET) return
+        val rate = configuredSampleRate
+        val pastFrames = (blockUs - loop.streamOffsetUs - level.handoverUs) * rate / 1_000_000.0
+        if (pastFrames + frames <= 0) return
+        incomingHandoverLevelAudible = true
+        val glideStart = HANDOVER_SECONDS * rate
+        val glideFrames = HANDOVER_GAIN_GLIDE_SECONDS * rate
+        if (level.gain == 1f || pastFrames >= glideStart + glideFrames) return
+        val channels = audioBlock.channelCount
+        val samples = audioBlock.samples
+        for (frame in 0 until frames) {
+            val gain = handoverLevelAt(level.gain, (pastFrames + frame - glideStart) / glideFrames)
+            val base = frame * channels
+            for (channel in 0 until channels) samples[base + channel] *= gain
+        }
+    }
+
+    private fun clearIncomingHandoverLevel() {
+        incomingHandoverLevel = null
+        incomingHandoverLevelAudible = false
+    }
+
     /** Shifts are applied only while this player is silent with time to spare. */
     @AudioThread
     private fun canShift(arm: LoopMixPort.InArm, presentationTimeUs: Long): Boolean {
@@ -801,6 +845,8 @@ class PrecisionAudioSink(
         lastIncomingEndUs = C.TIME_UNSET
         dspChain.transition.leadUs = 0L
         loopInterrupted()
+        clearIncomingHandoverLevel()
+        loopGeneration = -1
         streaming = false
         processedBlocks.set(0L)
         processedFrames.set(0L)
@@ -855,6 +901,7 @@ class PrecisionAudioSink(
         loopGenerating = false
         loopRendering = false
         loopInStarted = false
+        if (port.inArm == null) clearIncomingHandoverLevel()
         delegateOffsetUs = 0L
     }
 
@@ -1077,6 +1124,29 @@ class PrecisionAudioSink(
 
         /** Song <-> mix crossings: identical audio crossed this quickly is heard as one. */
         private const val HANDOVER_SECONDS = 0.025
+
+        /** Spend 2 seconds returning to B's own level after the coherent splice, not on its first note. */
+        private const val HANDOVER_GAIN_GLIDE_SECONDS = 2.0
+
+        private data class IncomingHandoverLevel(val handoverUs: Long, val gain: Float)
+
+        // Only consulted when an incoming port changes generation, not in the PCM loop.
+        private val incomingHandoverLevels = WeakHashMap<LoopMixPort, IncomingHandoverLevel>()
+
+        internal fun prepareIncomingHandoverLevel(port: LoopMixPort, handoverUs: Long, gain: Float) {
+            synchronized(incomingHandoverLevels) {
+                incomingHandoverLevels[port] = IncomingHandoverLevel(handoverUs, gain)
+            }
+        }
+
+        internal fun spliceNativeWeight(frame: Long, spliceFrames: Long): Float =
+            if (frame >= 0) 1f else (1f + frame.toFloat() / spliceFrames).coerceAtLeast(0f)
+
+        internal fun handoverLevelAt(initial: Float, progress: Double): Float {
+            val position = progress.coerceIn(0.0, 1.0)
+            val eased = position * position * (3.0 - 2.0 * position)
+            return (initial + (1f - initial) * eased).toFloat()
+        }
 
         /** The loop mix's blocks, once it is all that plays, and how many go per call. */
         private const val GENERATED_FRAMES = 1024

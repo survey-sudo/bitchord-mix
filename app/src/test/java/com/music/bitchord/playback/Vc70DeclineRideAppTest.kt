@@ -15,10 +15,8 @@ import org.junit.Test
  * Rendered behaviour only: fake filters record the corners the ride asks
  * for, fake faders hold the gains; no plan-shape asserts.
  *
- * The old decline rendered through rideFilterSweep: at the midpoint the
- * outgoing low-pass sat at 4500 Hz with the incoming high-pass at ~456 Hz
- * and both faders above 0.5 — two full arrangements over two raw tempi.
- * The carve must never put both decks in one band at high gain at once.
+ * The carve's filters keep their own corners while the faders maintain
+ * constant power instead of ducking both decks to hide the overlap.
  * handedOff=false swaps the sinks (tracks.outgoing -> filters.incoming),
  * following the Vc70ExitLegAppTest harness.
  */
@@ -112,24 +110,17 @@ class Vc70DeclineRideAppTest {
     }
 
     @Test
-    fun declineRideNeverHasBothGainsHighAndBandsOverlapping() {
+    fun declineRideFadersMaintainEqualPower() {
         val fake = FakeFilters()
         val c = newController(fake)
         field(c, "render").set(c, renderFor(c, declinePlan(), true))
         field(c, "handedOff").set(c, false)
-        var clashAt: Float? = null
-        for (i in 0..100) {
-            val p = i / 100f
-            invokeRide(c, "rideStyle", p)
-            val outLp = fake.lastIncoming?.first ?: -1f
-            val inHp = fake.lastOutgoing?.second ?: -1f
-            val outGain = invokeGain(c, "mixFall", p)
-            val inGain = invokeGain(c, "mixRise", p)
-            if (outGain > 0.5f && inGain > 0.5f && outLp > inHp && clashAt == null) {
-                clashAt = p
-            }
+        for (step in 0..100) {
+            val progress = step / 100f
+            val outGain = invokeGain(c, "mixFall", progress)
+            val inGain = invokeGain(c, "mixRise", progress)
+            assertEquals("power at $progress", 1f, outGain * outGain + inGain * inGain, 1e-6f)
         }
-        assertTrue("both decks audible in one band at p=$clashAt", clashAt == null)
     }
 
     @Test

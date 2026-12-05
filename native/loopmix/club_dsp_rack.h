@@ -729,7 +729,8 @@ class LookaheadTruePeakLimiter {
   }
 
  private:
-  static constexpr float kCeiling = .88104887f;
+  // -1 dBTP: same nominal ceiling as the player; the native detector also sees intersample peaks.
+  static constexpr float kCeiling = .89125094f;
   struct Peak { int64_t frame; float level; };
   TruePeakDetector detector_;
   Delay<Stereo> delay_;

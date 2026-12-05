@@ -33,6 +33,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -54,6 +56,7 @@ internal interface StemWindowHost {
     val mainDispatcher: CoroutineDispatcher
     val stemExecutor: ExecutorService
     val stemLock: Any
+    val variantRevision: Long get() = 0L
     fun isAborted(gen: Long): Boolean
     fun awaitPrepThermalBudget(gen: Long): Boolean = true
     fun nowMs(): Long
@@ -122,6 +125,14 @@ internal interface StemWindowHost {
  * publication extracted from [PairPreparer] (M9 slice P-3).
  */
 internal class StemWindowPlanner(private val host: StemWindowHost) {
+    private val revisions = AtomicLong(0)
+    private var activeWork: Job? = null
+
+    /** Cancels just this owner's decode/stem work; canonical resources remain cached. */
+    @Synchronized fun cancel() {
+        activeWork?.cancel()
+        activeWork = null
+    }
 
     /** Runs stages PLANNED -> decode -> STEMMING -> PREPARED for [request] at generation [gen]. */
     fun planDecodeAndLaunchStems(
@@ -132,6 +143,39 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
         rawIn: TrackAnalysis,
         reuseFrom: PreparedPair?,
         pcmRetryAttempt: Int = 0,
+    ) {
+        val work = SupervisorJob(host.scope.coroutineContext[Job])
+        synchronized(this) {
+            activeWork?.cancel()
+            activeWork = work
+        }
+        val revision = if (pcmRetryAttempt > 0 && reuseFrom != null) reuseFrom.variantRevision
+            else maxOf(revisions.incrementAndGet(), (reuseFrom?.variantRevision ?: 0L) + 1L)
+        revisions.updateAndGet { maxOf(it, revision) }
+        val scopedHost = object : StemWindowHost by host {
+            override val scope = CoroutineScope(host.scope.coroutineContext + work)
+            override val variantRevision = revision
+            override fun isAborted(gen: Long) = !work.isActive || host.isAborted(gen)
+            override fun publishIfCurrent(gen: Long, transform: (PreparedPair) -> PreparedPair) {
+                if (isAborted(gen)) return
+                host.publishIfCurrent(gen) { current -> if (isAborted(gen)) current else transform(current) }
+            }
+        }
+        try {
+            StemWindowPlanner(scopedHost).executePlan(gen, request, initialTimings, rawOut, rawIn, reuseFrom, pcmRetryAttempt)
+        } finally {
+            work.complete() // Children (including bounded SCNet) retain this job until they finish.
+        }
+    }
+
+    private fun executePlan(
+        gen: Long,
+        request: PrepRequest,
+        initialTimings: PairTimings,
+        rawOut: TrackAnalysis,
+        rawIn: TrackAnalysis,
+        reuseFrom: PreparedPair?,
+        pcmRetryAttempt: Int,
     ) {
         fun isAborted(): Boolean = host.isAborted(gen)
         if (!admitDecode(gen, request)) return
@@ -287,7 +331,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             host.resolveTransitionPlanV1(selected, request, gen, outA, inA, selected.previewScript)
         }
         if (planV1 != null && resumedFrom == null) {
-            host.mixExecutor()?.dispatch(MixEvent.PlanFrozen(planV1, gen))
+            host.mixExecutor()?.dispatch(MixEvent.PlanFrozen(planV1, gen, variantRevision = host.variantRevision))
             if (isAborted()) return
         }
 
@@ -320,6 +364,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             plannedWindowEndSec = windowEndSec,
             entryCueSec = entryCueSec,
             generation = gen,
+            variantRevision = host.variantRevision,
             analysisSignature = sig,
             straightRateMode = selected.straightRateMode,
             transitionPlanV1 = planV1,
@@ -525,7 +570,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
         val needSepOut = needOutStems && slicedOutStems == null && outRegion != null && outStemInput != null
         val needSepIn = needInStems && slicedInStems == null && inRegion != null && inStemInput != null
 
-        if (planV1 != null && (needSepOut || needSepIn)) {
+        if (planV1?.hasNoStemVariant == true && (needSepOut || needSepIn)) {
             host.scheduleSafeTierBuild(gen, planV1.planId)
         }
 
@@ -637,7 +682,13 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                abandon(gen, request, RefusalReason.NO_STEM_RECIPE_UNAVAILABLE, "stem_preparation_threw", FailureKind.STEM_ERROR)
+                // Stems enrich an independently usable dry performance. A stem exception
+                // follows the same no-stem completion path as a timed-out separation.
+                finalizePreparedPair(gen, request, selected, effectivePlan, planV1, v2Prep,
+                    outA, inA, sungOut, sungIn, outRegion, inRegion, null, null,
+                    stemMsOut = 0L, stemMsIn = 0L, stemsCompleted = 0,
+                    stemsRequired = planV1?.requiredStems?.size ?: 1,
+                    analysisMs = analysisMs, planMs = planMs, windowStartSec = windowStartSec)
             }
         }
     }
@@ -701,7 +752,9 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                 continuation.invokeOnCancellation {
                     cancelled.set(true)
                     timeoutJob.getAndSet(null)?.cancel()
-                    task.cancel(true)
+                    // The decoder/SCNet owns its native buffers until the next chunk
+                    // observes shouldAbort. Interrupting it can bypass that teardown.
+                    task.cancel(false)
                 }
             }
         }
@@ -907,7 +960,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
 
         host.publishIfCurrent(gen) { cur ->
             cur.copy(
-                state = PrepState.PREPARED,
+                state = if (cur.state.ordinal < PrepState.PREPARED.ordinal) PrepState.PREPARED else cur.state,
                 script = script,
                 topCandidates = top3,
                 outStems = usedOutStems,
@@ -919,7 +972,9 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                 outRegion = outRegion,
                 inRegion = inRegion,
                 preparedAtMs = readyAtMs,
-                useNoStemVariant = usedNoStemVariant,
+                // Resource availability does not change which performance is READY.
+                // Only the successful renderer swap can change its selected variant.
+                useNoStemVariant = if (cur.preparedSession != null) cur.preparedSessionNoStem else usedNoStemVariant,
                 timings = cur.timings.copy(
                     analysisMs = analysisMs,
                     planMs = planMs,

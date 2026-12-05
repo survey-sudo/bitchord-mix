@@ -1,0 +1,129 @@
+package com.music.bitchord.djmix.core.planner.maestro
+
+import com.music.bitchord.djmix.core.contracts.DjLevel
+import com.music.bitchord.djmix.core.contracts.DjTechnique
+import com.music.bitchord.djmix.core.contracts.NativeSessionAdmissionDecision
+import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
+import com.music.bitchord.djmix.core.planner.AcousticMixVerifier
+import com.music.bitchord.djmix.core.planner.PlannerRequest
+import com.music.bitchord.djmix.core.planner.TempoBridgePlanner
+import com.music.bitchord.djmix.core.planner.TrackSignalOps
+import com.music.bitchord.djmix.core.planner.incomingAt
+import com.music.bitchord.djmix.core.planner.outgoingAt
+import com.music.bitchord.djmix.core.planner.approachMs
+import com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard
+import kotlin.math.abs
+
+internal val DjTechnique.isVocalStemMove: Boolean
+    get() = this == DjTechnique.ACAPELLA_RIDE || this == DjTechnique.STEM_MASHUP_VOCAL_OVER
+
+/** Ranks qualified candidates from every planner family against the same song-level evidence. */
+internal object MaestroJointRanker {
+    fun rank(request: PlannerRequest, candidates: List<TransitionPlanV1>, limit: Int): List<TransitionPlanV1> {
+        if (candidates.isEmpty() || limit <= 0) return emptyList()
+        val recent = AcousticMixVerifier.recentSignatures(request)
+        val ranked = candidates.asSequence()
+            .filter { it.recipeId !in request.excludedRecipeIds &&
+                ForbiddenFxGuard.modeRefusal(request.djLevel, it.recipeId, it.choreography?.technique) == null }
+            .filterNot { request.preferNoStemVariant && (it.requiredStems.isNotEmpty() ||
+                it.choreography?.requiresVocalStem == true || it.choreography?.technique?.isVocalStemMove == true) }
+            .distinctBy { plan ->
+                listOf(plan.recipeId, plan.choreography, plan.frozenExitMs, plan.frozenEntryMs, plan.overlapDurationMs)
+            }
+            .map { plan ->
+                if (plan.acousticVerification == null) AcousticMixVerifier.verifyWithRepair(request, plan) else plan
+            }
+            .filter { NativeSessionAdmissionDecision.of(it.acousticVerification).admitted }
+            .map { it to score(request, it) }
+            .sortedWith(compareByDescending<Pair<TransitionPlanV1, Double>> { it.second }
+                .thenByDescending { it.first.overlapDurationMs })
+            .map { it.first }
+            .toList()
+        return if (request.djLevel == DjLevel.SUBTLE) ranked.take(limit) else {
+            val distinct = ranked.distinctBy { it.choreography?.technique?.signatureMove }
+            distinct.filterNot { it.choreography?.technique?.signatureMove in recent }
+                .ifEmpty { distinct }.take(limit)
+        }
+    }
+
+    private fun score(request: PlannerRequest, plan: TransitionPlanV1): Double {
+        val out = request.outTrack
+        val incoming = request.inTrack
+        val outBar = TrackSignalOps.barDurationMs(out)
+        val inBar = TrackSignalOps.barDurationMs(incoming)
+        val phraseTolerance = (TrackSignalOps.beatDurationMs(out) / 3).coerceAtLeast(40L)
+        val activeStart = plan.outgoingAt(plan.approachMs)
+        val phraseFit = when {
+            out.structure.phrases.any { abs(it.timeMs - activeStart) <= phraseTolerance } -> 1.0
+            out.downbeatsMs.any { abs(it - activeStart) <= phraseTolerance } -> .72
+            else -> .30
+        }
+
+        val outEnd = minOf(TrackSignalOps.safeOutEndMs(out), plan.frozenExitMs + plan.overlapDurationMs)
+        val inEnd = minOf(TrackSignalOps.safeInEndMs(incoming), plan.frozenEntryMs + plan.overlapDurationMs)
+        val outVocal = TrackSignalOps.maxVocalInWindow(out, plan.frozenExitMs, outEnd) ?: .25f
+        val inVocal = TrackSignalOps.maxVocalInWindow(incoming, plan.frozenEntryMs, inEnd) ?: .25f
+        val lyricInterruption = out.lyricSpans.any { it.startMs < outEnd && it.endMs > plan.frozenExitMs } ||
+            incoming.lyricSpans.any { it.startMs < inEnd && it.endMs > plan.frozenEntryMs }
+        val ridesVocal = plan.choreography?.requiresVocalStem == true && outVocal > .55f && inVocal < .4f
+        val vocalRisk = if (ridesVocal) inVocal else maxOf(outVocal, inVocal)
+        val vocalProtection = (1.0 - vocalRisk.coerceIn(0f, 1f) * .72 - if (lyricInterruption && !ridesVocal) .28 else 0.0)
+            .coerceIn(0.0, 1.0)
+
+        val harmony = TrackSignalOps.localOverlapHarmony(out, incoming, plan.frozenExitMs, plan.frozenEntryMs,
+            ((plan.overlapDurationMs / outBar).toInt()).coerceIn(1, 16), outBar, inBar)
+            ?: com.music.bitchord.djmix.core.planner.CamelotKey.compatibilityScore(
+                out.keyCamelot, incoming.keyCamelot, out.keyConfidence, incoming.keyConfidence,
+            )
+        val outEnergy = TrackSignalOps.meanEnergyInWindow(out, plan.frozenExitMs,
+            minOf(outEnd, plan.frozenExitMs + 4 * outBar))
+        val inEnergy = TrackSignalOps.meanEnergyInWindow(incoming, plan.frozenEntryMs,
+            minOf(inEnd, plan.frozenEntryMs + 4 * inBar))
+        val energyContinuity = if (outEnergy == null || inEnergy == null) .5 else (1.0 - abs(outEnergy - inEnergy)).coerceIn(0.0, 1.0)
+
+        val rate = plan.choreography?.outgoingRate ?: 1.0
+        val tempoFit = (1.0 - abs(rate - 1.0) / request.djLevel.maxStretch.coerceAtLeast(.01)).coerceIn(0.0, 1.0)
+        val choreography = plan.choreography
+        val move = choreography?.technique
+        val highEnergy = (outEnergy ?: .65) >= .62 && (inEnergy ?: .65) >= .62
+        val incomingStrike = plan.incomingAt((plan.swapDownbeatMs - plan.frozenExitMs).toDouble())
+        val landsOnDrop = TrackSignalOps.effectiveDrops(incoming).any { abs(it.timeMs - incomingStrike) <= 40 }
+        val hasEarnedArrival = landsOnDrop ||
+            TrackSignalOps.effectiveDrops(out).any { abs(it.timeMs - plan.frozenExitMs) <= 4 * outBar }
+        val restrained = when {
+            ridesVocal -> .22
+            request.djLevel == DjLevel.SUBTLE && move == DjTechnique.VELVET_BLEND &&
+                TempoBridgePlanner.isWideGap(out.bpm, incoming.bpm) && rate == 1.0 -> .30
+            request.djLevel == DjLevel.SUBTLE && harmony < .4 -> if (choreography?.harmonicWash == true) .19 else -.08
+            request.djLevel == DjLevel.SUBTLE && move == DjTechnique.VELVET_BLEND -> .16
+            request.djLevel != DjLevel.SUBTLE && move == DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE -> .20
+            request.djLevel == DjLevel.FESTIVAL && move == DjTechnique.DROP_SWAP && landsOnDrop -> .20
+            request.djLevel == DjLevel.FESTIVAL && harmony < .55 && choreography?.melodySwap == true &&
+                move in setOf(DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE, DjTechnique.STAGGERED_STEM_SHUFFLE) -> .18
+            request.djLevel == DjLevel.FESTIVAL && move?.festivalRecipeId == plan.recipeId &&
+                choreography.beatMatched -> .08
+            request.djLevel == DjLevel.SUBTLE && move?.family == com.music.bitchord.djmix.core.contracts.DjArchetypeFamily.FESTIVAL_PEAK_DROP -> -.22
+            request.djLevel == DjLevel.CLUB && move in setOf(DjTechnique.LOOP_ROLL_DROP_SLAM, DjTechnique.RISER_BUILD_DROP) ->
+                if (highEnergy && hasEarnedArrival) 0.0 else -.18
+            request.djLevel == DjLevel.FESTIVAL && move?.family == com.music.bitchord.djmix.core.contracts.DjArchetypeFamily.FESTIVAL_PEAK_DROP ->
+                if (highEnergy && hasEarnedArrival) .08 else -.08
+            request.djLevel == DjLevel.SUBTLE && move in setOf(DjTechnique.VELVET_BLEND, DjTechnique.MUFFLE_FILTER_OPEN,
+                DjTechnique.DUB_ECHO_FREEZE) -> .05
+            else -> 0.0
+        }
+        val acoustic = plan.acousticVerification?.qualityScore ?: .5
+        val compactPenalty = if (request.djLevel != DjLevel.SUBTLE)
+            .10 * (1.0 - ((plan.overlapDurationMs - plan.approachMs) / (4 * outBar)).coerceIn(0.0, 1.0)) else 0.0
+        val laterVocalEntry = request.djLevel == DjLevel.CLUB && inVocal > .55f && !landsOnDrop &&
+            plan.frozenEntryMs > maxOf(incoming.silentIntroEndMs, incoming.recommendedCueInMs)
+        val entryCost = if (laterVocalEntry) .12 * (TrackSignalOps.vocalAtMs(incoming,
+            plan.frozenEntryMs + 2 * inBar) ?: 0f) else 0.0
+        val cleanSectionArrival = request.djLevel != DjLevel.SUBTLE && incoming.structure.sections.any {
+            abs(it.startMs - plan.frozenEntryMs) <= 40 && it.energy >= .60f &&
+                (TrackSignalOps.vocalAtMs(incoming, it.startMs) ?: 0f) < .4f
+        }
+        return acoustic * .30 + phraseFit * .18 + vocalProtection * .20 + harmony * .12 +
+            energyContinuity * .10 + tempoFit * .10 + restrained + plan.tasteAdjustment - compactPenalty - entryCost +
+            if (cleanSectionArrival) .09 else 0.0
+    }
+}

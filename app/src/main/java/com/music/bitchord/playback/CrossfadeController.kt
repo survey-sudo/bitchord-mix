@@ -108,6 +108,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.launch
 import kotlin.math.max
 import kotlin.math.roundToLong
+import kotlin.math.sqrt
 
 
 @UnstableApi
@@ -395,13 +396,8 @@ class CrossfadeController(
     private val onArmAutoMixIncoming: (MediaItem) -> Unit = {},
     /**
      * A smooth headroom trim for both players while two tracks overlap:
-     * `1 / sqrt(incomingGain + outgoingGain)`, 1 otherwise.
-     *
-     * Equal-power gains sum to more than 1 — up to 1.41 at the midpoint — so
-     * two loud masters peaking together pass full scale in the platform mixer
-     * and are hard-clipped into a crackle. The trim holds that to 1.19 at a
-     * cost of at most 1.5 dB mid-blend. A gain rather than a limiter on
-     * purpose — see [LoudnessProcessor].
+     * `1 / max(1, sqrt(incomingGain² + outgoingGain²))`. This caps the sum of
+     * the fader powers without attenuating an already equal-power ride.
      */
     private val onBlendHeadroom: (Float) -> Unit = {},
     /**
@@ -1076,7 +1072,7 @@ class CrossfadeController(
         }
     }
 
-    private val bailFallbackHandler: BailFallbackHandler by lazy(LazyThreadSafetyMode.NONE) { BailFallbackHandler(coordinatorHost) }
+    private val bailFallbackHandler: BailFallbackHandler by lazy(LazyThreadSafetyMode.NONE) { BailFallbackHandler(coordinatorHost, scope) }
     private val fadeExecutionDriver: FadeExecutionDriver by lazy(LazyThreadSafetyMode.NONE) { FadeExecutionDriver(coordinatorHost) }
     private val tickEngine: TickEngine by lazy(LazyThreadSafetyMode.NONE) { TickEngine(coordinatorHost) }
     private val visualFeedPublisher: VisualFeedPublisher by lazy(LazyThreadSafetyMode.NONE) { VisualFeedPublisher(coordinatorHost) }
@@ -2453,8 +2449,9 @@ internal fun shouldBailOnTransition(reason: Int): Boolean =
         reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK
 
 internal fun crossfadeHeadroom(incomingGain: Float, outgoingGain: Float): Float {
-    val sum = incomingGain.coerceAtLeast(0f) + outgoingGain.coerceAtLeast(0f)
-    return if (sum <= 1f) 1f else 1f / sum
+    val incoming = incomingGain.coerceAtLeast(0f)
+    val outgoing = outgoingGain.coerceAtLeast(0f)
+    return 1f / maxOf(1f, sqrt(incoming * incoming + outgoing * outgoing))
 }
 
 internal fun shouldPrefetchMixWaves(viewOpen: Boolean): Boolean = viewOpen

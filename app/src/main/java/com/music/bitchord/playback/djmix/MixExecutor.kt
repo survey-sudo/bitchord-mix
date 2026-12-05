@@ -283,9 +283,7 @@ class MixExecutor(
         if (event is MixEvent.RendererPrepared && LoopMixRenderer.available) {
             // vc110: admission is measured safety only (see NativeSessionAdmission).
             // A missing probe still refuses; advisory gates and missing evidence do not.
-            NativeSessionAdmission.refusal(event.verifiedPlan?.acousticVerification)?.let { refusal ->
-                return dispatch(MixEvent.RendererBuildRefused(event.generation, "native_acoustic_report_missing_or_failed:$refusal"))
-            }
+            refusalForRejectedPrepared(event)?.let { return dispatch(it) }
         }
         val changes = ArrayList<TastePersistenceSnapshot>(1)
         val terminalRecords = ArrayList<TerminalWrite>(1)
@@ -385,6 +383,23 @@ class MixExecutor(
             state to effects
         }
         return result
+    }
+
+    /**
+     * Rewrites a rejected [MixEvent.RendererPrepared] into its typed refusal.
+     * Every revision stamp is forwarded so `MixMachine`'s generation + planId +
+     * variantRevision guard can make a stale rejected build inert instead of
+     * failing the live pair. Null means the prepared session is admitted.
+     */
+    internal fun refusalForRejectedPrepared(event: MixEvent.RendererPrepared): MixEvent.RendererBuildRefused? {
+        val refusal = NativeSessionAdmission.refusal(event.verifiedPlan?.acousticVerification) ?: return null
+        return MixEvent.RendererBuildRefused(
+            generation = event.generation,
+            reason = "native_acoustic_report_missing_or_failed:$refusal",
+            planId = event.planId,
+            variantRevision = event.variantRevision,
+            tier = event.tier,
+        )
     }
 
     // Dispatch runs on the control lane, never the audio callback.

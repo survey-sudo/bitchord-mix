@@ -93,6 +93,15 @@ internal fun TrackAnalysisV3.beatIndexAt(ms: Long): Int {
 internal fun TrackAnalysisV3.bassAt(ms: Long): Double? =
     perBeatSubBassRmsDb.getOrNull(beatIndexAt(ms))?.toDouble()?.takeIf { it.isFinite() }
 
+internal fun TrackAnalysisV3.shortTermLufsAt(ms: Long): Double? {
+    if (shortTermLufsCurve.isEmpty()) return null
+    val index = ((ms - 1_500) / 1_000.0).coerceIn(0.0, shortTermLufsCurve.lastIndex.toDouble())
+    val lower = index.toInt()
+    val start = shortTermLufsCurve[lower].toDouble().takeIf { it.isFinite() } ?: return null
+    val end = shortTermLufsCurve.getOrNull(lower + 1)?.toDouble()?.takeIf { it.isFinite() } ?: start
+    return start + (end - start) * (index - lower)
+}
+
 internal fun PlannerRequest.outgoingPhraseAt(ms: Long) = VocalPhraseTracker.resolveVocalPhraseFinishMs(
     exitMs = ms,
     lyricSpans = outTrack.lyricSpans + lyricsOut.map { LyricPhraseSpan(it.startMs, it.endMs) },
@@ -146,7 +155,11 @@ internal fun TransitionPlanV1.outgoingRhythmAt(ms: Double): Long {
     val start = move.outgoingLoopStartSec?.times(1000)?.roundToLong() ?: return source
     val length = (move.outgoingLoopEndSec?.times(1000)?.roundToLong() ?: return source) - start
     val until = move.outgoingLoopReleaseMixSec?.times(1000) ?: return source
-    return if (source >= start && ms < until && length > 0) start + (source - start) % length else source
+    return when {
+        source < start || length <= 0 -> source
+        ms < until -> start + (source - start) % length
+        else -> start + length + (source - outgoingAt(until))
+    }
 }
 
 internal fun acousticRoughness(request: PlannerRequest, plan: TransitionPlanV1, ms: Double): Double? {
@@ -182,10 +195,10 @@ object EnvelopeAcousticProbeProvider : AcousticProbeProvider {
                 t < hold -> 0.0
                 else -> 1.0
             }
-            val aAt = plan.outgoingAt(t)
+            val aAt = plan.outgoingRhythmAt(t)
             val bAt = plan.incomingAt(t)
-            val dryA = amp(aLevel) * outGain
-            val dryB = amp(bLevel) * inGain
+            val dryA = amp(request.outTrack.shortTermLufsAt(aAt) ?: aLevel) * outGain
+            val dryB = amp(request.inTrack.shortTermLufsAt(bAt) ?: bLevel) * inGain
             val keptVocal = move?.vocalFinishOffsetMs?.let { (1.0 - (t - it) / 450.0).coerceIn(0.0, 1.0) }
             val aVocal = vocal(request.outTrack, aAt) * when {
                 move?.outgoingVocalMuteMs?.let { t >= it } == true -> 0.0
@@ -196,7 +209,7 @@ object EnvelopeAcousticProbeProvider : AcousticProbeProvider {
             val aBassGain = if (move?.bassSwap == true && t >= swap) .025 else 1.0
             val bBassGain = if (move?.bassSwap == true && t < swap) .025 else 1.0
             val wash = move?.harmonicWash == true && t >= plan.approachMs
-            val aBass = amp(request.outTrack.bassAt(plan.outgoingRhythmAt(t)) ?: -120.0) * outGain * aBassGain * if (wash) .08 else 1.0
+            val aBass = amp(request.outTrack.bassAt(aAt) ?: -120.0) * outGain * aBassGain * if (wash) .08 else 1.0
             val bBass = if (teaserActive) 0.0 else amp(request.inTrack.bassAt(bAt) ?: -120.0) * inGain * bBassGain
             val energy = db(sqrt(dryA * dryA + dryB * dryB)) +
                 (move?.energyCompensationDb ?: 0.0) * sin(progress * PI)

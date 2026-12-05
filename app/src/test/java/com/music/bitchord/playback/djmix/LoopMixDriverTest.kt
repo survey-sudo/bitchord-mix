@@ -161,11 +161,11 @@ internal fun testPreparedLoopSession(
         override fun heard(index: Int) = 0.0
         override fun exitGateViolations() = 0
     })
-    val constructor = LoopMixSession::class.java.declaredConstructors.single { it.parameterCount == 17 }
+    val constructor = LoopMixSession::class.java.declaredConstructors.single { it.parameterCount == 18 }
     constructor.isAccessible = true
     return constructor.newInstance(
         plan, clock, outId, inId, renderer, sampleRate, clock.elementTrackTime, null, null,
         GridSource.UNKNOWN, GridSource.UNKNOWN, "v2-native",
-        generation, planId, null, null, false,
+        generation, planId, null, null, false, 1f,
     ) as LoopMixSession
 }

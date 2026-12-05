@@ -14,6 +14,30 @@ import org.junit.Test
 class PairOverlapSafetyTest {
 
     @Test
+    fun measuredP90TrimsEitherLouderFaderAndLeavesSoloEndpointsAtUnity() {
+        val louder = analyzed(86.0).copy(loudSectionP90Lufs = -8f)
+        val quieter = analyzed(126.0).copy(loudSectionP90Lufs = -14f)
+        val forward = resolve(louder, quieter, failedPlan = plan()).loudnessTrimDb
+        val reverse = resolve(quieter, louder, failedPlan = plan()).loudnessTrimDb
+        assertEquals(6f, forward, 1e-6f)
+        assertEquals(-6f, reverse, 1e-6f)
+        assertEquals(0.5011872f, MatchedLoudnessHandover.faderTrim(forward, 0.5f, incoming = false), 1e-6f)
+        assertEquals(0.5011872f, MatchedLoudnessHandover.faderTrim(reverse, 0.5f, incoming = true), 1e-6f)
+        assertEquals(1f, MatchedLoudnessHandover.faderTrim(forward, 0.5f, incoming = true), 0f)
+        assertEquals(1f, MatchedLoudnessHandover.faderTrim(forward, 0f, incoming = false), 0f)
+        assertEquals(1f, MatchedLoudnessHandover.faderTrim(reverse, 1f, incoming = true), 0f)
+    }
+
+    @Test
+    fun survivorGainReturnsFromItsCurrentLevelWithoutASnap() {
+        assertEquals(0.4f, survivorRecoveryGain(0.4f, 0), 0f)
+        assertTrue(survivorRecoveryGain(0.4f, 10) in 0.4f..0.45f)
+        assertTrue(survivorRecoveryGain(0.4f, 50) < 1f)
+        assertEquals(0.7f, survivorRecoveryGain(0.4f, 60), 1e-6f)
+        assertEquals(1f, survivorRecoveryGain(0.4f, 120), 0f)
+    }
+
+    @Test
     fun eightySixToOneTwentySixWithFailedPlanIsMatchedLoudnessCrossfade() {
         val outgoing = analyzed(bpm = 86.0, key = "E")
         val incoming = analyzed(bpm = 126.0, key = "C#")

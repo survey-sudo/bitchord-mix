@@ -293,26 +293,44 @@ object PerBeatFeatures {
     }
 
     /**
+     * Continuous 3-second K-weighted short-term LUFS curve, 1-second hop.
+     *
+     * This is the curve [computeLoudSectionP90Lufs] summarises: each value is
+     * one BS.1770 `loudnessLufs` window. Shorter than one window, a single
+     * whole-file value is returned. Silence reads as -70 LUFS, never
+     * non-finite, so persisted rows stay JSON-valid and planner-safe.
+     */
+    fun shortTermLufsCurve(pcm: FloatArray, sampleRate: Int): List<Float> {
+        if (pcm.isEmpty() || sampleRate < 8_000) return emptyList()
+        val weighted = kWeight(pcm, sampleRate)
+        val window = sampleRate * 3
+        val hop = sampleRate
+        if (weighted.size < window) {
+            return listOf(loudnessLufs(weighted, 0, weighted.size).toFloat().finiteLufs())
+        }
+        val values = ArrayList<Float>((weighted.size / hop) + 1)
+        var start = 0
+        while (start + window <= weighted.size) {
+            val lufs = loudnessLufs(weighted, start, start + window)
+            values += if (lufs.isFinite()) lufs.toFloat() else -70f
+            start += hop
+        }
+        if (values.isEmpty()) return listOf(loudnessLufs(weighted, 0, weighted.size).toFloat().finiteLufs())
+        return values
+    }
+
+    private fun Float.finiteLufs(): Float = if (isFinite()) this else -70f
+
+    /**
      * 90th-percentile short-term K-weighted loudness.
      *
      * 3-second windows, 1-second hop, ITU-R BS.1770 K-weighting. A quiet intro
      * or outro cannot pull this down: the percentile sits on the loud section.
      */
     fun computeLoudSectionP90Lufs(pcm: FloatArray, sampleRate: Int): Float {
-        if (pcm.isEmpty() || sampleRate < 8_000) return Float.NaN
-        val weighted = kWeight(pcm, sampleRate)
-        val window = sampleRate * 3
-        val hop = sampleRate
-        if (weighted.size < window) return loudnessLufs(weighted, 0, weighted.size).toFloat()
-        val values = ArrayList<Double>((weighted.size / hop) + 1)
-        var start = 0
-        while (start + window <= weighted.size) {
-            val lufs = loudnessLufs(weighted, start, start + window)
-            if (lufs.isFinite()) values += lufs
-            start += hop
-        }
-        if (values.isEmpty()) return Float.NaN
-        val sorted = values.sorted()
+        val curve = shortTermLufsCurve(pcm, sampleRate)
+        if (curve.isEmpty()) return Float.NaN
+        val sorted = curve.sorted()
         val rank = (sorted.size - 1) * 0.90
         val lo = rank.toInt().coerceIn(0, sorted.lastIndex)
         val hi = (lo + 1).coerceAtMost(sorted.lastIndex)

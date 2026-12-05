@@ -9,8 +9,11 @@ import com.music.bitchord.djmix.core.contracts.DjPhraseSpan
 import com.music.bitchord.djmix.core.contracts.DjTechnique
 import com.music.bitchord.djmix.core.contracts.LyricPhraseSpan
 import com.music.bitchord.djmix.core.contracts.PhraseBoundaryV3
+import com.music.bitchord.djmix.core.contracts.SectionType
 import com.music.bitchord.djmix.core.contracts.SongStructureV3
+import com.music.bitchord.djmix.core.contracts.StructureSectionV3
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
+import com.music.bitchord.djmix.core.contracts.Vc108Choreography
 import com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard
 import kotlin.random.Random
 import kotlin.math.roundToLong
@@ -18,6 +21,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class Vc108ChoreographyTest {
@@ -25,7 +29,11 @@ class Vc108ChoreographyTest {
     fun festivalAdaptsToASixteenBeatExitRunwayWithoutRelaxingMinimumExit() {
         val out = track("short", 120.0).copy(durationMs = 34_000, minSafeExitMs = 24_000,
             beatsMs = (0L..34_000 step 500).toList(), downbeatsMs = (0L..34_000 step 2_000).toList(),
-            structure = SongStructureV3())
+            vocalPresence50fps = List(1_700) { 0f }, energyCurve = List(34) { .70f },
+            structure = SongStructureV3(
+                sections = listOf(StructureSectionV3(24_000, 34_000, type = SectionType.OUTRO, energy = .70f, loopable = true)),
+                phrases = listOf(PhraseBoundaryV3(24_000, 12)),
+            ))
         val req = request(DjLevel.FESTIVAL, out, track("in", 120.0)).copy(positionMs = 0)
         val winner = assertNotNull(PairPlanner.planPortfolio(req).winner)
         assertTrue(winner.frozenExitMs >= 24_000)
@@ -35,8 +43,8 @@ class Vc108ChoreographyTest {
         val loopEnd = assertNotNull(move.outgoingLoopEndSec)
         assertTrue(loopStart * 1000 >= winner.frozenExitMs)
         assertTrue(loopEnd * 1000 <= 33_450)
-        assertEquals(4.0, loopEnd - loopStart)
-        assertEquals(winner.overlapDurationMs / 1000.0, move.outgoingLoopReleaseMixSec)
+        assertTrue(loopEnd - loopStart in setOf(4.0, 8.0))
+        assertWholeLoopRelease(move)
         assertEquals(null, ForbiddenFxGuard.modeRefusal(req.djLevel, winner.recipeId, winner.choreography?.technique))
     }
 
@@ -51,17 +59,11 @@ class Vc108ChoreographyTest {
     }
 
     @Test
-    fun immediateIncomingVocalCanStartAsQuantizedMuffledTeaser() {
+    fun immediateIncomingVocalIsNotRepeatedAsAMuffledTeaser() {
         val incoming = track("in", 120.0).copy(vocalPresence50fps = List(6_400) { if (it < 100) .9f else 0f })
         val req = request(DjLevel.FESTIVAL, track("out", 120.0), incoming).copy()
         val winner = assertNotNull(PairPlanner.planPortfolio(req).winner)
-        val move = assertNotNull(winner.choreography)
-        val start = assertNotNull(move.incomingLoopStartSec)
-        val end = assertNotNull(move.incomingLoopEndSec)
-        assertEquals(winner.frozenEntryMs, (start * 1000).roundToLong())
-        assertTrue(end - start in 4.0..8.0)
-        assertTrue(listOf(start, end).all { (it * 1000).roundToLong() in incoming.downbeatsMs })
-        assertEquals(winner.recipeParams.getValue("incomingHoldSec"), move.incomingLoopReleaseMixSec)
+        assertNull(assertNotNull(winner.choreography).incomingLoopStartSec)
     }
 
     @Test
@@ -165,10 +167,18 @@ class Vc108ChoreographyTest {
                 val downbeats = source.downbeatsMs
                 val bars = downbeats.indexOf((end * 1000).roundToLong()) - downbeats.indexOf((start * 1000).roundToLong())
                 assertTrue(bars in setOf(2, 4))
-                assertEquals(winner.overlapDurationMs / 1000.0, move.outgoingLoopReleaseMixSec)
+                assertWholeLoopRelease(move)
             }
           }
         }
+    }
+
+    private fun assertWholeLoopRelease(move: Vc108Choreography) {
+        val length = assertNotNull(move.outgoingLoopEndSec) - assertNotNull(move.outgoingLoopStartSec)
+        val elapsed = assertNotNull(move.outgoingLoopReleaseMixSec) - assertNotNull(move.outgoingLoopStartMixSec)
+        val cycles = elapsed * move.outgoingRate / length
+        assertTrue(cycles >= 1 - 1e-6)
+        assertEquals(cycles.roundToLong().toDouble(), cycles, 1e-6)
     }
 
     private fun fading(out: TrackAnalysisV3) = out.copy(phraseSpans = listOf(
@@ -202,7 +212,7 @@ class Vc108ChoreographyTest {
                 assertEquals(DjArchetypeFamily.TEMPO_BRIDGE, move.family)
                 assertEquals(DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE, move.technique)
                 assertEquals(84.0, 86.0 * move.outgoingRate, .001)
-                assertEquals(.75f, move.echoBeats)
+                assertEquals(2f / 3f, move.echoBeats)
                 assertFalse(move.beatMatched)
                 assertEquals(1.0, move.incomingRate)
             } else {

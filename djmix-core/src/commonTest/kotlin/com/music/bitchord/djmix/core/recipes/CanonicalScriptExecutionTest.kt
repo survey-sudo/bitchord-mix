@@ -9,6 +9,7 @@ import kotlin.math.roundToLong
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -181,6 +182,36 @@ class CanonicalScriptExecutionTest {
             assertEquals("base_svf_q", assertIs<MixOutcome.Refused>(ScriptExecutionGuard.validate(script.copy(fxParams = ScriptFxParams(outSvfQ = q)))).detail)
         }
         assertNull(script.renderGeometry?.out?.fadeOutTrackSec)
+    }
+
+    @Test
+    fun stemFreeVocalDegradationIsAcceptedWhileBannedSubtleAndStubScriptsAreRejected() {
+        for ((level, move) in listOf(DjLevel.CLUB to DjTechnique.ACAPELLA_RIDE,
+            DjLevel.FESTIVAL to DjTechnique.STEM_MASHUP_VOCAL_OVER)) {
+            val fixture = CanonicalFixture()
+            val recipe = requireNotNull(RecipeRegistry.builtIn(move.trueDjRecipeId))
+            val plan = fixture.plan(recipe, level).copy(recipeParams = mapOf("clubEngine" to 1.0),
+                choreography = Vc108Choreography(move, requiresVocalStem = true))
+            val geometry = RecipeInterpreter.freezeVc108DeckRates(plan, fixture.geometry, fixture.sr)
+            val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(RecipeInterpreter.compileFrozen(recipe,
+                plan, geometry, fixture.region(DeckTarget.OUT, geometry), fixture.region(DeckTarget.IN, geometry),
+                useNoStemVariant = true)).value
+            assertEquals(move, script.archetypeTechnique)
+            assertTrue(script.stems.isEmpty())
+            val rack = assertNotNull(script.vc108Rack)
+            assertNull(rack.vocalReleaseEndFrame)
+            assertEquals(0f, rack.vocalUnmaskAmount)
+            assertIs<MixOutcome.Ok<TransitionScriptV1>>(ScriptExecutionGuard.validate(script))
+            assertIs<MixOutcome.Ok<TransitionScriptV1>>(ScriptExecutionGuard.validateFrozen(script, plan))
+
+            for (wrong in listOf(DjTechnique.VELVET_BLEND, DjTechnique.MUFFLE_FILTER_OPEN, DjTechnique.GROOVE_TRADE)) {
+                assertIs<MixOutcome.Refused>(ScriptExecutionGuard.validateFrozen(script.copy(archetypeTechnique = wrong), plan))
+            }
+            assertIs<MixOutcome.Refused>(ScriptExecutionGuard.validateFrozen(
+                script.copy(envelopes = emptyList(), vc108Rack = null), plan))
+            assertIs<MixOutcome.Refused>(ScriptExecutionGuard.validateFrozen(
+                script.copy(fxParams = ScriptFxParams(brake = BrakeFxParams(enabled = true))), plan))
+        }
     }
 
     @Test

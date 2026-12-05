@@ -42,6 +42,22 @@ import androidx.annotation.OptIn
 import com.music.bitchord.playback.AutomixTelemetry
 import com.music.bitchord.playback.MixDebug
 import com.music.bitchord.playback.TransitionFilters
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+// Rejoin solo level over 120 ms rather than adding a fader step while the filter reopens.
+private const val SURVIVOR_RECOVERY_MS = 120L
+private const val SURVIVOR_GAIN_STEP_MS = 10L
+
+internal fun survivorRecoveryGain(initial: Float, elapsedMs: Long): Float {
+    if (elapsedMs >= SURVIVOR_RECOVERY_MS) return 1f
+    val position = elapsedMs.coerceAtLeast(0L).toFloat() / SURVIVOR_RECOVERY_MS
+    val depth = position * position * (3f - 2f * position)
+    return initial + (1f - initial) * depth
+}
 
 
 /** State observed or updated by [BailFallbackHandler]; all access stays on the controller thread. */
@@ -136,7 +152,34 @@ internal interface BailFallbackHandlerHost : CoordinatorCallbacks {
 /** Coordinates fallback execution, interruption ramps, and terminal cleanup on the controller thread. */
 @MainThread
 @OptIn(UnstableApi::class)
-internal class BailFallbackHandler(private val host: BailFallbackHandlerHost) {
+internal class BailFallbackHandler(private val host: BailFallbackHandlerHost, private val scope: CoroutineScope) {
+    private var recoveryJob: Job? = null
+    private var recoveringPlayer: ExoPlayer? = null
+
+    private fun recoverSurvivor(player: ExoPlayer?) {
+        if (player == null || player.volume == 1f) return
+        if (recoveringPlayer === player && recoveryJob?.isActive == true) return
+        recoveryJob?.cancel()
+        recoveringPlayer = player
+        val mediaId = player.currentMediaItem?.mediaId
+        val startGain = player.volume
+        val startMs = host.nowMs()
+        // Best-effort level ramp: a misbehaving host/player query inside must end
+        // the ramp, never surface as an uncaught coroutine exception.
+        val stopRamp = CoroutineExceptionHandler { _, e -> Log.d(TAG, "survivor recovery stopped", e) }
+        recoveryJob = scope.launch(stopRamp) {
+            var lastGain = startGain
+            while (lastGain != 1f) {
+                delay(SURVIVOR_GAIN_STEP_MS)
+                if (host.active() !== player || (!host.isBailing() && !host.isIdle()) ||
+                    player.currentMediaItem?.mediaId != mediaId || player.volume != lastGain) break
+                val elapsedMs = host.nowMs() - startMs
+                lastGain = survivorRecoveryGain(startGain, elapsedMs)
+                player.volume = lastGain
+            }
+        }
+    }
+
     fun classicFallbackOnRendererUnavailable(
         player: ExoPlayer,
         currentItem: MediaItem,
@@ -247,10 +290,7 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost) {
                 outgoingRate = decision.plan.outgoingPlaybackRate,
                 beatMs = (decision.beatSec * 1000.0).roundToLong(),
                 renderStyle = if (decision.matchedLoudnessCrossfade) {
-                    // vc110 last resort: the bounded-decline carve over 2.5–4.0 s. The
-                    // outgoing fader falls early and the incoming one rises late, so the
-                    // two loud regions never coincide, and the loudness processor keeps
-                    // each deck at its own measured level — no 250 ms slam, no level jump.
+                    // The band carve runs under equal-power, p90-matched faders.
                     RideSpec(
                         style = TransitionStyle.DJ_FILTER, bassSwap = false, filterSweep = 1.0,
                         filterVariant = FilterTransitionVariant.DECLINE, advanced = true, beats = 0.0,
@@ -646,7 +686,7 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost) {
             openFiltersWhenSilent()
             // Whichever track is *not* the session's is the one ramped away: the
             // outgoing tail after the handoff, the incoming track before it.
-            if (handedOff) incoming?.volume = 1f else outgoing?.volume = 1f
+            recoverSurvivor(if (handedOff) incoming else outgoing)
             // Forced exit from an audible blend before its ride completed:
             // the survivor would strand parked if finish() only opened the spare.
             survivorRecoveryPending = true
@@ -810,7 +850,7 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost) {
             // (see openSpareFiltersWhenSilent) so a handed-off survivor at 1
             // never strands it at DECLINE/SWEEP park. Colour is released
             // smoothly before echoes are parked.
-            if (handedOff) outgoing?.volume = 0f
+            if (handedOff || isBailing()) retiringPlayer?.volume = 0f
             openFiltersWhenSilent()
             if (survivorRecoveryPending) {
                 survivorRecoveryPending = false
@@ -843,7 +883,7 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost) {
                 // The roles have already traded: the incoming player is the session
                 // and owns the queue from here, and the outgoing one is spare.
                 incoming?.let {
-                    it.volume = 1f
+                    recoverSurvivor(it)
                     // djmix18 (Bug 1): NEVER run beginEase()/driveEase() WSOLA speed steps
                     // across B's solo intro after handover. handOff() already reset this player
                     // to the listener speed while the outgoing tail masked the single change;
@@ -858,7 +898,7 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost) {
                 // The transition never became audible, so the session player never
                 // moved and the standby is the one to throw away.
                 outgoing?.let { out ->
-                    out.volume = 1f
+                    recoverSurvivor(out)
                     // Sped up for a blend that never came: walk it back like any stretch.
                     if (outgoingPlaybackRate != 1.0) {
                         tempoEngine.beginEase(out, outgoingPlaybackRate, out.currentMediaItem?.let(analysisFor) ?: TrackAnalysis())

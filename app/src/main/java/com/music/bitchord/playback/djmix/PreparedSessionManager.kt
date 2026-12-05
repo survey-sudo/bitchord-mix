@@ -3,6 +3,11 @@ package com.music.bitchord.playback.djmix
 import android.util.Log
 import com.music.bitchord.djmix.core.machine.MixEvent
 import com.music.bitchord.djmix.core.machine.RendererTier
+import com.music.bitchord.djmix.core.machine.MixState
+import com.music.bitchord.djmix.core.machine.MixMachineConfig
+import com.music.bitchord.playback.djmix.prep.CanonicalResourceCache
+import com.music.bitchord.playback.djmix.prep.PreparedPerformanceStamp
+import com.music.bitchord.playback.djmix.prep.performanceStamp
 import com.music.bitchord.playback.loopmix.LoopMixRenderer
 import com.music.bitchord.playback.loopmix.LoopMixSession
 import com.music.bitchord.playback.smart.LoopMix
@@ -16,8 +21,13 @@ import com.music.bitchord.djmix.core.recipes.RecipeRegistry
 import com.music.bitchord.playback.smart.choreo.ChoreoSessionGlue
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import java.util.concurrent.ExecutorService
+import java.util.concurrent.Future
+import java.util.concurrent.atomic.AtomicBoolean
 import com.music.bitchord.playback.loopmix.LoopRegion
 import com.music.bitchord.playback.smart.StemSet
 import kotlin.math.floor
@@ -31,6 +41,8 @@ internal interface PreparedSessionHost {
     val stateFlow: MutableStateFlow<PreparedPair?>
     val scope: CoroutineScope
     val executor: ExecutorService
+    /** Serializes publication and commit/consume on the playback controller. */
+    val publicationDispatcher: CoroutineDispatcher get() = Dispatchers.Unconfined
     fun isReleased(): Boolean
     fun currentGeneration(): Long
     fun awaitPrepThermalBudget(gen: Long): Boolean = true
@@ -49,22 +61,50 @@ internal class PreparedSessionManager(
     private val host: PreparedSessionHost,
     /** JVM tests can supply the native ABI without loading Android JNI. */
     private val nativeProbe: AcousticProbeProvider? = null,
+    private val resources: CanonicalResourceCache = CanonicalResourceCache(),
 ) {
+    private class BuildWork(
+        val pair: PreparedPair,
+        val stamp: PreparedPerformanceStamp,
+        val lease: CanonicalResourceCache.Lease,
+        val noStem: Boolean,
+        val tier: RendererTier?,
+    ) {
+        var future: Future<*>? = null
+        var started = false
+        @Volatile var cancelled = false
+        @Synchronized fun cancel() {
+            cancelled = true
+            future?.cancel(false) // JNI construction must finish before its lease is released.
+            if (!started) lease.close()
+        }
+    }
+    private val builds = mutableSetOf<BuildWork>()
 
-    /** Atomically claims and removes the prepared [LoopMixSession] matching the active pair and generation. */
+    fun cancelObsoleteBuilds(stamp: PreparedPerformanceStamp? = null) {
+        synchronized(builds) {
+            builds.filter { stamp == null || it.stamp != stamp }.forEach { it.cancel() }
+            builds.removeAll { it.cancelled && !it.started }
+        }
+    }
+
+    /** Atomically claims and removes the prepared [LoopMixSession] matching the active pair, generation, and plan. */
     fun consumePreparedSession(
         outId: String,
         inId: String,
         expectedGeneration: Long,
         useNoStemVariant: Boolean = false,
+        expectedPlanId: String? = null,
     ): LoopMixSession? {
         val state = host.stateFlow
         while (true) {
             val cur = state.value ?: return null
             if (cur.outId != outId || cur.inId != inId || cur.generation != expectedGeneration) return null
+            if (expectedPlanId != null && cur.transitionPlanV1?.planId != expectedPlanId) return null
             val session = cur.preparedSession ?: return null
             if (cur.preparedSessionNoStem != useNoStemVariant) return null
-            if (state.compareAndSet(cur, cur.copy(preparedSession = null))) {
+            if (state.compareAndSet(cur, cur.copy(preparedSession = null, safeSession = null))) {
+                if (cur.safeSession !== session) closeSessionAsync(cur.safeSession)
                 return session.takeIf { it.claimPreparedOwnership() }
             }
         }
@@ -80,27 +120,34 @@ internal class PreparedSessionManager(
         if (frozen.sampleRate <= 0) return null.also { onRefusal?.invoke("invalid_sample_rate") }
         frozen.preparedSession?.let { existing ->
             if (frozen.preparedSessionNoStem == useNoStemVariant) return existing
-            closeSessionAsync(existing)
         }
-        val session = buildShadowSession(frozen, useNoStemVariant, onRefusal) ?: return null
-        host.publishIfCurrent(frozen.generation) { cur ->
-            if (cur.outId != frozen.outId || cur.inId != frozen.inId) cur
-            else {
-                if (cur.preparedSession !== session) closeSessionAsync(cur.preparedSession)
-                cur.withPreparedSession(session, useNoStemVariant)
+        val session = buildShadowSession(frozen, useNoStemVariant, onRefusal = onRefusal) ?: return null
+        while (true) {
+            val cur = host.stateFlow.value
+            if (host.isReleased() || host.currentGeneration() != frozen.generation ||
+                !frozen.performanceStamp().matches(cur) || cur == null || cur.state in COMMITTED_STATES ||
+                (frozen.preparedSession != null && cur.preparedSession == null)) {
+                closeSessionAsync(session)
+                return null
+            }
+            if (host.stateFlow.compareAndSet(cur, cur.withPreparedSession(session, useNoStemVariant))) {
+                if (cur.preparedSession !== session && cur.preparedSession !== cur.safeSession) closeSessionAsync(cur.preparedSession)
+                return session
             }
         }
-        return session
     }
 
     /** Builds a distinct renderer without publishing it or retiring any existing session. */
     fun buildShadowSession(
         frozen: PreparedPair,
         useNoStemVariant: Boolean,
+        shouldAbort: () -> Boolean = { false },
         onRefusal: ((String) -> Unit)? = null,
     ): LoopMixSession? {
-        val verified = verifyNativePair(frozen, useNoStemVariant, onRefusal) ?: return null
-        return buildUncheckedSession(verified, useNoStemVariant, onRefusal)?.also {
+        if (shouldAbort()) return null
+        val verified = verifyNativePair(frozen, useNoStemVariant, shouldAbort = shouldAbort, onRefusal = onRefusal) ?: return null
+        if (shouldAbort()) return null
+        return buildUncheckedSession(verified, useNoStemVariant, onRefusal, shouldAbort = shouldAbort)?.also {
             it.acousticVerifiedPlan = verified.transitionPlanV1
         }
     }
@@ -109,6 +156,7 @@ internal class PreparedSessionManager(
     internal fun verifyNativePair(
         frozen: PreparedPair,
         useNoStemVariant: Boolean,
+        shouldAbort: () -> Boolean = { false },
         onRefusal: ((String) -> Unit)? = null,
     ): PreparedPair? {
         // Standalone JVM callers keep their historical no-JNI behaviour. Live
@@ -123,14 +171,16 @@ internal class PreparedSessionManager(
         } ?: return null.also { onRefusal?.invoke("native_probe_in_analysis_missing") }
         val probeBase by lazy { downsampleForProbe(frozen) }
         val provider = nativeProbe ?: LoopMixRenderer.acousticProbeProvider { _, candidate ->
+            if (shouldAbort()) return@acousticProbeProvider null
             val prepared = materializeCandidate(probeBase, candidate, useNoStemVariant, recompile = true)
                 ?: return@acousticProbeProvider null
-            buildUncheckedSession(prepared, useNoStemVariant, onRefusal, probeOnly = true)?.renderer
+            buildUncheckedSession(prepared, useNoStemVariant, onRefusal, probeOnly = true, shouldAbort = shouldAbort)?.renderer
         }
         val request = PlannerRequest(frozen.generation, out, incoming, djLevel = plan.djLevel,
             positionMs = (frozen.plannedWindowStartSec * 1000).toLong().coerceAtLeast(0),
             preferNoStemVariant = useNoStemVariant, acousticProbeProvider = provider)
         val verified = DjmixHeavyJobLock.withRenderLane { AcousticMixVerifier.verifyWithRepair(request, plan, provider) }
+        if (shouldAbort()) return null
         val report = verified.acousticVerification
         // vc110: continuous admission. The best-scoring musical candidate is calibrated
         // once (p90 deck trim + gentle ENERGY_GAIN + -1 dBTP rack ceiling inside
@@ -196,6 +246,7 @@ internal class PreparedSessionManager(
         useNoStemVariant: Boolean,
         onRefusal: ((String) -> Unit)? = null,
         probeOnly: Boolean = false,
+        shouldAbort: () -> Boolean = { false },
     ): LoopMixSession? {
         val plan = frozen.plan ?: return null.also { onRefusal?.invoke("prepared_plan_missing") }
         val sampleRate = frozen.sampleRate
@@ -212,6 +263,7 @@ internal class PreparedSessionManager(
         // budget must not delay Tier-0 assembly. The decoded LoopRegion buffers on [frozen]
         // are passed through by reference, so a later Tier-1 build does not copy PCM.
         val session = DjmixHeavyJobLock.withRenderLane {
+            if (shouldAbort()) return@withRenderLane null
             val lockWaitMs = (host.nowMs() - lockWaitStartedMs).coerceAtLeast(0L)
             if (lockWaitMs > 500L) {
                 Log.w("BitChordMix", "renderer lane waited ${lockWaitMs}ms gen=${frozen.generation} plan=$planId")
@@ -276,6 +328,10 @@ internal class PreparedSessionManager(
             onRefusal?.invoke(refusal ?: "session_build_failed")
             return null
         }
+        if (shouldAbort()) {
+            closeSessionAsync(session)
+            return null
+        }
         return session
     }
 
@@ -286,125 +342,149 @@ internal class PreparedSessionManager(
         useNoStemVariant: Boolean,
         tier: RendererTier? = null,
     ) {
-        if (host.isReleased()) return
+        if (host.isReleased() || host.currentGeneration() != targetGeneration) return
+        val pair = host.stateFlow.value?.takeIf {
+            it.generation == targetGeneration && it.transitionPlanV1?.planId == planId
+        } ?: return
+        val stamp = pair.performanceStamp()
+        val lease = resources.lease(pair) ?: run {
+            refuseLive(stamp, "renderer_resources_not_ready", tier)
+            return
+        }
+        // Capture the complete non-null resource snapshot before crossing the async boundary.
+        val frozen = pair.copy(outRegion = lease.outPcm, inRegion = lease.inPcm,
+            outStems = lease.outStems, inStems = lease.inStems)
+        val work = BuildWork(frozen, stamp, lease, useNoStemVariant, tier)
+        synchronized(builds) {
+            if (builds.any { !it.cancelled && it.stamp == stamp && it.noStem == useNoStemVariant && it.tier == tier }) {
+                lease.close()
+                return
+            }
+            builds.add(work)
+        }
         val submitted = runCatching {
             DjmixHeavyJobLock.submitRender {
                 // The build body runs asynchronously: an exception here escapes `execute`'s
                 // submission try/catch entirely and would otherwise silently strand the machine in
                 // PREPARING. Contain it at the actual runnable boundary and report it truthfully.
                 try {
-                    prepareRendererBody(planId, targetGeneration, useNoStemVariant, tier)
+                    synchronized(work) {
+                        if (work.cancelled) return@submitRender
+                        work.started = true
+                    }
+                    if (!isCurrent(work.stamp)) return@submitRender
+                    prepareRendererBody(work)
                 } catch (cancelled: CancellationException) {
                     // Obsolete/cancelled work: never report it as a current renderer failure.
                     throw cancelled
                 } catch (error: Throwable) {
-                    refuseLive(
-                        targetGeneration,
-                        "renderer_prepare_threw:${error.message ?: error::class.java.simpleName}",
-                    )
+                    if (!work.cancelled) refuseLive(stamp, "renderer_prepare_threw:${error.message ?: error::class.java.simpleName}", tier)
+                } finally {
+                    lease.close()
+                    synchronized(builds) { builds.remove(work) }
                 }
             }
         }
+        synchronized(work) {
+            work.future = submitted.getOrNull()
+            if (work.cancelled) work.future?.cancel(false)
+        }
         val rejection = submitted.exceptionOrNull() ?: return
+        synchronized(builds) { builds.remove(work) }
+        lease.close()
         if (rejection is CancellationException) return
-        refuseLive(
-            targetGeneration,
-            "executor_rejected:${rejection.message ?: rejection::class.java.simpleName}",
-        )
+        refuseLive(stamp, "executor_rejected:${rejection.message ?: rejection::class.java.simpleName}", tier)
     }
 
     private fun prepareRendererBody(
-        planId: String,
-        targetGeneration: Long,
-        useNoStemVariant: Boolean,
-        requestedTier: RendererTier? = null,
+        work: BuildWork,
     ) {
+        val stamp = work.stamp
+        val planId = stamp.planId ?: return
+        val targetGeneration = stamp.generation
+        val useNoStemVariant = work.noStem
+        val requestedTier = work.tier
+        fun refuse(reason: String) { if (!work.cancelled) refuseLive(stamp, reason, requestedTier) }
         if (!host.awaitPrepThermalBudget(targetGeneration)) {
-            refuseLive(targetGeneration, "thermal_budget_refused")
+            refuse("thermal_budget_refused")
             return
         }
-        if (host.isReleased() || host.currentGeneration() != targetGeneration) return
-        val cur = host.stateFlow.value
-        if (cur == null) {
-            refuseLive(targetGeneration, "prepared_session_missing")
-            return
-        }
-        if (cur.generation != targetGeneration) return
+        if (work.cancelled || !isCurrent(stamp)) return
+        val cur = work.pair
         if (cur.plan == null) {
-            refuseLive(targetGeneration, "prepared_plan_missing")
-            return
-        }
-        if (cur.v2Prep == null || cur.outRegion == null || cur.inRegion == null) {
-            refuseLive(targetGeneration, "pcm_missing")
+            refuse("prepared_plan_missing")
             return
         }
         var pair = cur
-        if (cur.script == null && useNoStemVariant) {
+        if (cur.script == null && cur.canonicalNoStemScript == null && useNoStemVariant) {
             val v2 = cur.v2Prep
             if (cur.transitionPlanV1 != null) {
                 val recipe = cur.frozenRecipe
                 if (recipe == null || recipe.id != cur.transitionPlanV1.recipeId) {
-                    refuseLive(targetGeneration, "frozen_recipe_identity_mismatch")
+                    refuse("frozen_recipe_identity_mismatch")
                     return
                 }
                 if (cur.canonicalScript != null && cur.renderGeometry != null) {
                     when (val outcome = ChoreoSessionGlue.compileSameRecipeNoStem(
                         recipe, cur.transitionPlanV1, cur.renderGeometry, cur.canonicalScript,
-                        FxCapability.fromMask(v2.caps),
+                        v2?.let { FxCapability.fromMask(it.caps) } ?: FxCapability.entries.toSet(),
                     )) {
                         is MixOutcome.Ok -> pair = cur.copy(
                             canonicalNoStemScript = outcome.value,
                             useNoStemVariant = useNoStemVariant,
                         )
                         is MixOutcome.Refused -> {
-                            refuseLive(targetGeneration, "canonical_no_stem_${outcome.detail}")
+                            refuse("canonical_no_stem_${outcome.detail}")
                             return
                         }
                         is MixOutcome.Failed -> {
-                            refuseLive(targetGeneration, "canonical_no_stem_${outcome.message}")
+                            refuse("canonical_no_stem_${outcome.message}")
                             return
                         }
                     }
                 }
             }
-            if (pair !== cur) host.publishIfCurrent(targetGeneration) { pair }
         }
 
         if (pair.script == null && pair.canonicalScript == null && pair.canonicalNoStemScript == null &&
             !(pair.transitionPlanV1 != null && pair.frozenRecipe?.id == pair.transitionPlanV1.recipeId)) {
-            refuseLive(targetGeneration, "no_script_for_renderer")
+            refuse("no_script_for_renderer")
             return
         }
         if (!LoopMixRenderer.available) {
             // Without native JNI, live MixExecutor enters Failed -> classic fallback;
             // standalone PairPreparer keeps PREPARED cleanly for JVM unit tests (no executor).
-            refuseLive(targetGeneration, "renderer_unavailable")
+            refuse("renderer_unavailable")
             return
         }
         if (!host.awaitPrepThermalBudget(targetGeneration)) {
-            refuseLive(targetGeneration, "thermal_budget_refused")
+            refuse("thermal_budget_refused")
             return
         }
-        noteBuildStarted(targetGeneration)
+        noteBuildStarted(stamp)
         val buildStarted = host.nowMs()
         var refusalReason: String? = null
         var usedNoStem = useNoStemVariant
-        var session = prepareRenderer(pair, useNoStemVariant = usedNoStem) { refusalReason = it }
-        if (session == null && !usedNoStem && pair.transitionPlanV1?.hasNoStemVariant == true) {
+        val shouldAbort = { work.cancelled || !isCurrent(stamp) }
+        var session = buildShadowSession(pair, useNoStemVariant = usedNoStem,
+            onRefusal = { refusalReason = it }, shouldAbort = shouldAbort)
+        val liveDry = host.stateFlow.value?.preparedSession?.takeIf { host.stateFlow.value?.preparedSessionNoStem == true }
+        if (session == null && !usedNoStem && liveDry == null && pair.transitionPlanV1?.hasNoStemVariant == true) {
             if (!host.awaitPrepThermalBudget(targetGeneration)) {
-                refuseLive(targetGeneration, "thermal_budget_refused")
+                refuse("thermal_budget_refused")
                 return
             }
             usedNoStem = true
             refusalReason = null
-            session = prepareRenderer(pair.copy(useNoStemVariant = true), useNoStemVariant = true) { refusalReason = it }
+            session = buildShadowSession(pair, useNoStemVariant = true,
+                onRefusal = { refusalReason = it }, shouldAbort = shouldAbort)
         }
-        if (host.isReleased() || host.currentGeneration() != targetGeneration) {
+        if (work.cancelled || !isCurrent(stamp)) {
             closeSessionAsync(session)
             return
         }
         if (session == null) {
-            refuseLive(targetGeneration, refusalReason ?: "renderer_prepare_failed")
+            refuse(refusalReason ?: "renderer_prepare_failed")
             return
         }
         usedNoStem = usedNoStem || session.canonicalNoStemVariant
@@ -412,28 +492,48 @@ internal class PreparedSessionManager(
         val tier = requestedTier ?: when {
             usedNoStem && pair.transitionPlanV1?.requiredStems?.isNotEmpty() == true &&
                 pair.outStems == null && pair.inStems == null -> RendererTier.SAFE_TIER0
-            !usedNoStem && pair.rendererTier == RendererTier.SAFE_TIER0 -> RendererTier.HERO_TIER1
+            !usedNoStem && liveDry != null -> RendererTier.HERO_TIER1
             else -> null
         }
-        host.publishIfCurrent(targetGeneration) { s ->
-            val previousSafe = s.safeSession ?: s.preparedSession?.takeIf {
-                tier == RendererTier.HERO_TIER1 && s.rendererTier == RendererTier.SAFE_TIER0
+        if (tier == RendererTier.HERO_TIER1 && usedNoStem) {
+            closeSessionAsync(session)
+            refuse("optional_stem_variant_unavailable")
+            return
+        }
+        val published = AtomicBoolean(false)
+        host.scope.launch(host.publicationDispatcher) {
+            publishCompletedBuild(work, pair, session, usedNoStem, tier, buildMs, published)
+        }.invokeOnCompletion { if (!published.get()) closeSessionAsync(session) }
+    }
+
+    private fun publishCompletedBuild(
+        work: BuildWork,
+        pair: PreparedPair,
+        session: LoopMixSession,
+        usedNoStem: Boolean,
+        tier: RendererTier?,
+        buildMs: Long,
+        published: AtomicBoolean,
+    ) {
+        val stamp = work.stamp
+        while (true) {
+            val s = host.stateFlow.value
+            if (work.cancelled || !isCurrent(stamp) || s == null || s.state in COMMITTED_STATES ||
+                (tier == RendererTier.HERO_TIER1 && !mayUpgrade(stamp)) ||
+                (pair.preparedSession != null && s.preparedSession == null)) {
+                closeSessionAsync(session)
+                return
             }
-            if (tier == RendererTier.HERO_TIER1 && s.preparedSession != null && s.preparedSession !== session &&
-                s.rendererTier == RendererTier.SAFE_TIER0
-            ) {
-                closeSessionAsync(s.preparedSession)
+            // A late dry result may never downgrade a successful stem performance.
+            if (usedNoStem && s.preparedSession != null && !s.preparedSessionNoStem) {
+                closeSessionAsync(session)
+                return
             }
-            s.copy(
+            val next = s.withPreparedSession(session, usedNoStem).copy(
                 state = if (s.state.ordinal < PrepState.PREPARED.ordinal) PrepState.PREPARED else s.state,
-                useNoStemVariant = if (tier == RendererTier.HERO_TIER1) false else usedNoStem,
-                preparedSession = session,
-                preparedSessionNoStem = if (tier == RendererTier.HERO_TIER1) false else usedNoStem,
-                safeSession = if (tier == RendererTier.SAFE_TIER0) session else previousSafe,
+                useNoStemVariant = usedNoStem,
+                safeSession = if (usedNoStem) session else s.safeSession ?: s.preparedSession?.takeIf { s.preparedSessionNoStem },
                 rendererTier = tier ?: s.rendererTier,
-                canonicalScript = if (usedNoStem) s.canonicalScript else session.canonicalScript ?: s.canonicalScript,
-                canonicalNoStemScript = if (session.canonicalNoStemVariant) session.canonicalScript ?: s.canonicalNoStemScript else s.canonicalNoStemScript,
-                renderGeometry = session.canonicalGeometry ?: s.renderGeometry,
                 timings = s.timings.copy(
                     buildMs = buildMs,
                     move = if (session.canonicalScript != null) session.choreoMove else s.timings.move,
@@ -441,33 +541,59 @@ internal class PreparedSessionManager(
                     stems = if (session.canonicalScript != null) session.choreoStemsUsed else s.timings.stems,
                 ),
             )
+            if (!host.stateFlow.compareAndSet(s, next)) continue
+            published.set(true)
+            host.mixExecutor()?.dispatch(MixEvent.RendererPrepared(requireNotNull(stamp.planId), stamp.generation, usedNoStem, tier,
+                verifiedPlan = session.acousticVerifiedPlan, variantRevision = stamp.variantRevision))
+            if (s.preparedSession !== next.safeSession && s.preparedSession !== session) closeSessionAsync(s.preparedSession)
+            return
         }
-        host.mixExecutor()?.dispatch(MixEvent.RendererPrepared(planId, targetGeneration, usedNoStem, tier,
-            verifiedPlan = session.acousticVerifiedPlan))
     }
 
     /** Live-generation failures wake [com.music.bitchord.djmix.core.machine.MixMachine] immediately. Stale or released work stays silent. */
-    private fun refuseLive(generation: Long, reason: String) {
-        if (host.isReleased() || host.currentGeneration() != generation) return
-        Log.w("BitChordMix", "renderer build refused gen=$generation reason=$reason")
-        host.mixExecutor()?.dispatch(MixEvent.RendererBuildRefused(generation, reason))
+    private fun refuseLive(stamp: PreparedPerformanceStamp, reason: String, tier: RendererTier? = null) {
+        if (!isCurrent(stamp)) return
+        Log.w("BitChordMix", "renderer build refused stamp=$stamp reason=$reason")
+        host.mixExecutor()?.dispatch(MixEvent.RendererBuildRefused(stamp.generation, reason, stamp.planId,
+            stamp.variantRevision, tier))
     }
 
     /** Stamps the compute clock only once native assembly is about to run on this thread. */
-    private fun noteBuildStarted(generation: Long) {
-        if (host.isReleased() || host.currentGeneration() != generation) return
-        host.mixExecutor()?.dispatch(MixEvent.RendererBuildStarted(generation, host.nowMs()))
+    private fun noteBuildStarted(stamp: PreparedPerformanceStamp) {
+        if (!isCurrent(stamp)) return
+        host.mixExecutor()?.dispatch(MixEvent.RendererBuildStarted(stamp.generation, host.nowMs(), stamp.planId, stamp.variantRevision))
+    }
+
+    private fun isCurrent(stamp: PreparedPerformanceStamp): Boolean = !host.isReleased() &&
+        host.currentGeneration() == stamp.generation && stamp.matches(host.stateFlow.value)
+
+    private fun mayUpgrade(stamp: PreparedPerformanceStamp): Boolean {
+        val machine = host.mixExecutor()?.currentState() ?: return true
+        return machine is MixState.Ready && machine.generation == stamp.generation &&
+            machine.plan.planId == stamp.planId && machine.heroUpgradeOpen &&
+            machine.lastPositionMs < machine.plan.frozenExitMs - MixMachineConfig.DEFAULT.commitLeadMs(machine.plan.barDurationMs)
     }
 
     /** Closes any stale prepared session owned by a prior generation. */
     fun closeSupersededSession(pair: PreparedPair?, newGen: Long) {
-        val session = pair?.preparedSession ?: return
-        if (pair.generation != newGen) closeSessionAsync(session)
+        if (pair != null && pair.generation != newGen) {
+            cancelObsoleteBuilds()
+            retirePreparedPair(pair)
+        }
+    }
+
+    fun retirePreparedPair(pair: PreparedPair?) {
+        closeSessionAsync(pair?.preparedSession)
+        if (pair?.safeSession !== pair?.preparedSession) closeSessionAsync(pair?.safeSession)
     }
 
     /** No cancelled-player-scope dependency: native destruction already runs on its retirement worker. */
     fun closeSessionAsync(session: LoopMixSession?) {
         session?.closeIfStillPrepared()
+    }
+
+    private companion object {
+        val COMMITTED_STATES = setOf(PrepState.BUILDING, PrepState.ARMED, PrepState.RUNNING, PrepState.DONE)
     }
 }
 

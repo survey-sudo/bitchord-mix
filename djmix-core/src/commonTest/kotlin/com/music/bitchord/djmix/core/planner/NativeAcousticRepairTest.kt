@@ -45,10 +45,31 @@ class NativeAcousticRepairTest {
         assertEquals(13_100, p.incomingAt(11_000.0))
     }
 
+    @Test fun envelopeProbeReadsLocalLoudnessAndSubBassAndHandlesMissingCurves() {
+        val baseline = request()
+        val observed = baseline.copy(outTrack = baseline.outTrack.copy(integratedLufs = -14f,
+            shortTermLufsCurve = List(178) { if (it >= 118) -21f else -14f },
+            perBeatSubBassRmsDb = List(361) { if (it >= 240) -32f else -18f }))
+        val frozen = plan()
+        fun atStart(input: PlannerRequest) = EnvelopeAcousticProbeProvider.probe(input, frozen)
+            .windows.first { it.startFrame == 0L }
+        val normal = atStart(baseline)
+        val local = atStart(observed)
+        assertTrue(local.outgoingDryRms < normal.outgoingDryRms)
+        assertTrue(local.outgoingSubBassRms < normal.outgoingSubBassRms)
+        val missing = atStart(baseline.copy(outTrack = baseline.outTrack.copy(perBeatSubBassRmsDb = emptyList())))
+        assertEquals(normal.outgoingDryRms, missing.outgoingDryRms)
+        assertTrue(missing.outgoingSubBassRms < normal.outgoingSubBassRms)
+    }
+
     @Test fun matchedDropSwapTeaserRunsForwardToTheDetectedDrop() {
         val incoming = track("b").copy(
             vocalPresence50fps = List(9_000) { if (it < 100) .9f else 0f },
-            structure = SongStructureV3(drops = listOf(DropEventV3(24_000))),
+            structure = SongStructureV3(
+                drops = listOf(DropEventV3(24_000)),
+                sections = listOf(StructureSectionV3(4_000, 24_000, type = SectionType.INSTRUMENTAL, energy = .8f, loopable = true)),
+                phrases = listOf(PhraseBoundaryV3(14_000, 7)),
+            ),
         )
         val input = request(DjLevel.FESTIVAL).copy(inTrack = incoming,
             preferNoStemVariant = true)

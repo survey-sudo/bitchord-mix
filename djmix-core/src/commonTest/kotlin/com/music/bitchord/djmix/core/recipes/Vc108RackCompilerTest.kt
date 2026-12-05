@@ -3,6 +3,7 @@ package com.music.bitchord.djmix.core.recipes
 import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.DjLevel
 import com.music.bitchord.djmix.core.contracts.DjTechnique
+import com.music.bitchord.djmix.core.contracts.EnergyGainPoint
 import com.music.bitchord.djmix.core.contracts.EnvelopeKind
 import com.music.bitchord.djmix.core.contracts.MixOutcome
 import com.music.bitchord.djmix.core.contracts.StemKind
@@ -10,6 +11,8 @@ import com.music.bitchord.djmix.core.contracts.StemRegionRef
 import com.music.bitchord.djmix.core.contracts.TransitionScriptV1
 import com.music.bitchord.djmix.core.contracts.Vc108Choreography
 import com.music.bitchord.djmix.core.contracts.Vc109LaneKind
+import com.music.bitchord.djmix.core.planner.TempoBridgePlanner
+import kotlin.math.roundToLong
 import com.music.bitchord.djmix.core.contracts.InstrumentalBedCarry
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -19,6 +22,35 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class Vc108RackCompilerTest {
+    @Test fun metricModulationPassesExactEchoPulseToTheRack() {
+        val recipe = assertNotNull(RecipeRegistry.builtIn("F10"))
+        for ((outgoingBpm, incomingBpm, echoBeats) in listOf(Triple(86.0, 126.0, 2f / 3f), Triple(132.0, 100.0, 4f / 3f))) {
+            val move = assertNotNull(TempoBridgePlanner.ratioBridge(outgoingBpm, incomingBpm))
+            val fixture = CanonicalFixture(release = 32.0, hold = move.approachSeconds)
+            val plan = fixture.plan(recipe, DjLevel.FESTIVAL).copy(choreography = move,
+                barDurationMs = (240_000 / (outgoingBpm * move.outgoingRate)).roundToLong())
+            val geometry = RecipeInterpreter.freezeVc108DeckRates(plan, fixture.geometry, fixture.sr)
+            val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(RecipeInterpreter.compileFrozen(recipe,
+                plan, geometry, fixture.region(DeckTarget.OUT, geometry), fixture.region(DeckTarget.IN, geometry))).value
+            assertEquals(echoBeats, assertNotNull(script.vc108Rack).outgoing.echoBeats, 1e-6f)
+        }
+    }
+
+    @Test fun masterEnergyCorrectionReturnsToUnityAtThePhysicalHandover() {
+        val correction = listOf(EnergyGainPoint(0, 6.0), EnergyGainPoint(2_400, -3.0))
+        val lane = assertNotNull(energyGainLane(correction, handoverSec = 2.0))
+        assertEquals(Vc109LaneKind.ENERGY_GAIN, lane.kind)
+        assertEquals(listOf(0.0, 0.120, 1.8, 2.0), lane.timesSec)
+        assertEquals(1f, lane.values.first())
+        assertEquals(1.9952623f, lane.values[1], 1e-6f)
+        assertTrue(lane.values[lane.values.lastIndex - 1] > 1f)
+        assertEquals(1f, lane.values.last())
+
+        val shortLane = assertNotNull(energyGainLane(correction, handoverSec = 0.10))
+        assertEquals(listOf(0.0, 0.05, 0.10), shortLane.timesSec)
+        assertEquals(1f, shortLane.values.last())
+    }
+
     @Test fun melodySwapKeepsOutgoingBodyWhileIncomingTeaserIsMuffled() {
         for (technique in listOf(DjTechnique.DROP_SWAP, DjTechnique.RISER_BUILD_DROP)) {
             for (teaser in listOf(true, false)) {

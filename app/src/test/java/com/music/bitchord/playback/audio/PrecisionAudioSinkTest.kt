@@ -13,6 +13,8 @@ import com.music.bitchord.playback.AudioOutputStatus
 import com.music.bitchord.playback.EqualizerProcessor
 import com.music.bitchord.playback.SpatialAudioProcessor
 import com.music.bitchord.playback.TransitionFilterProcessor
+import com.music.bitchord.playback.loopmix.LoopMixPort
+import com.music.bitchord.playback.loopmix.handoverLevelRatio
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -166,6 +168,44 @@ class PrecisionAudioSinkTest {
         .setChannelCount(channelCount)
         .setSampleRate(48000)
         .build()
+
+    @Test
+    fun `coherent takeover splice stays at unity from entry to exit`() {
+        val frames = 1_200L
+        assertEquals(0f, PrecisionAudioSink.spliceNativeWeight(-frames, frames), 0f)
+        assertEquals(0.5f, PrecisionAudioSink.spliceNativeWeight(-frames / 2, frames), 0f)
+        assertEquals(1f, PrecisionAudioSink.spliceNativeWeight(0, frames), 0f)
+        for (frame in -frames - 1..1L) {
+            val native = PrecisionAudioSink.spliceNativeWeight(frame, frames)
+            assertEquals(0.45f, 0.45f * (1f - native) + 0.45f * native, 1e-6f)
+        }
+    }
+
+    @Test
+    fun `surviving sink carries native level through disarm and glides to its own capped level`() {
+        val delegate = FakeAudioSink()
+        val sink = createSink(delegate)
+        sink.configure(AudioSink.AudioSinkConfig.Builder(rawFormat(C.ENCODING_PCM_FLOAT)).build())
+        val port = sink.dspChain.transition.loop
+        val handoverUs = 1_000_000L
+        val gain = handoverLevelRatio(nativeGain = 1.2f, outgoingNormalization = 1f, incomingNormalization = 0.8f)
+        PrecisionAudioSink.prepareIncomingHandoverLevel(port, handoverUs, gain)
+        port.armIncoming(LoopMixPort.InArm(handoverUs))
+
+        fun sampleAt(offsetUs: Long, sample: Float): Float {
+            val input = ByteBuffer.allocate(8).order(ByteOrder.nativeOrder())
+            input.putFloat(sample).putFloat(sample).flip()
+            assertTrue(sink.handleBuffer(input, handoverUs + offsetUs, 1))
+            return delegate.lastHandledBuffer!!.order(ByteOrder.nativeOrder()).getFloat(0)
+        }
+
+        assertEquals(0f, sampleAt(0, 0.4f), 0f)
+        assertEquals(0.6f, sampleAt(25_000, 0.4f), 1e-6f)
+        port.disarm()
+        assertEquals(0.5f, sampleAt(1_025_000, 0.4f), 1e-6f)
+        assertEquals(0.4f, sampleAt(2_025_000, 0.4f), 1e-6f)
+        assertEquals(0.89125094f, sampleAt(2_050_000, 1f), 1e-6f)
+    }
 
     // ---- Bit-exactness -----------------------------------------------------
     //

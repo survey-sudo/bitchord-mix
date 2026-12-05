@@ -44,6 +44,34 @@ class AnalysisPipelineDeterminismTest {
         // Injected grid/presence verify orchestration only; this is not a model/audio parity claim.
     }
 
+    @Test fun perceptionSignalsArePopulatedAlignedAndFiniteOnSyntheticPcm() {
+        val beat = object : BeatBackend {
+            override fun track(pcm: FloatArray, sampleRate: Double, offsetSeconds: Double): BeatTracker.Grid? = error("unexpected PCM inference")
+            override fun track(spectrogram: MelSpectrogram.Spectrogram, offsetSeconds: Double): BeatTracker.Grid = grid()
+        }
+        val vocal = object : VocalBackend {
+            override fun track(pcm: FloatArray, sampleRate: Double): FloatArray? = error("unexpected PCM inference")
+            override fun track(spectrogram: MelSpectrogram.Spectrogram): FloatArray =
+                FloatArray(spectrogram.frames) { 0.3f }
+        }
+        val production = AnalysisPipeline.analyzeProduction(
+            "perception", audio(), rate, beatBackend = beat, vocalBackend = vocal, nowMs = { 1000L },
+        )
+        val exported = production.exported
+        // The in-memory analysis and the exported V3 contract carry the same curves.
+        assertTrue(production.analysis.shortTermLufsCurve.isNotEmpty(), "analysis shortTermLufsCurve empty")
+        assertTrue(production.analysis.perBeatSubBassRmsDb.isNotEmpty(), "analysis perBeatSubBassRmsDb empty")
+        assertTrue(exported.shortTermLufsCurve.isNotEmpty(), "exported shortTermLufsCurve empty")
+        assertTrue(exported.perBeatSubBassRmsDb.isNotEmpty(), "exported perBeatSubBassRmsDb empty")
+        assertTrue(exported.shortTermLufsCurve.all { it.isFinite() }, "non-finite LUFS: ${exported.shortTermLufsCurve}")
+        assertTrue(exported.perBeatSubBassRmsDb.all { it.isFinite() }, "non-finite sub-bass: ${exported.perBeatSubBassRmsDb}")
+        // 1:1 beat alignment: one sub-bass value per exported beat.
+        assertEquals(exported.beatsMs.size, exported.perBeatSubBassRmsDb.size,
+            "beatsMs=${exported.beatsMs} subBass=${exported.perBeatSubBassRmsDb}")
+        // 8 s of audio, 3 s windows at a 1 s hop -> 6 loudness values.
+        assertEquals(6, exported.shortTermLufsCurve.size, "curve ${exported.shortTermLufsCurve}")
+    }
+
     @Test fun missingBackendsThermalAndNonFinitePcmNeverProduceReadySuccess() {
         assertFailsWith<IllegalStateException> { AnalysisPipeline.analyze("missing", audio(), rate) }
         assertFailsWith<IllegalArgumentException> { AnalysisPipeline.analyze("nan", floatArrayOf(Float.NaN), rate) }
