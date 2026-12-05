@@ -13,4 +13,12 @@
 <paths>
     <cache-path name="shared" path="shared/" />
     <cache-path name="updates" path="updates/" />
+    <!--
+      AutoMix diagnostics bundles (DjmixServices writes them to
+      getExternalFilesDir(null)/djmix-reports, or filesDir/djmix-reports when
+      external storage is missing). Without these two entries every "Flag this
+      mix" share failed with "could not open sharing".
+    -->
+    <external-files-path name="djmix_reports" path="djmix-reports/" />
+    <files-path name="djmix_reports_internal" path="djmix-reports/" />
 </paths>

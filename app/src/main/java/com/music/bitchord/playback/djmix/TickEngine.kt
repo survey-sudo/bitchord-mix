@@ -78,6 +78,9 @@ internal interface TickEngineHost : CoordinatorCallbacks {
 internal class TickEngine(private val host: TickEngineHost) {
     private var lastTickState: Map<String, Any?>? = null
     private var lastAnalysisRecoveryPair: PairKey? = null
+    private var failedRetryPair: PairKey? = null
+    private var failedRetryAtMs = 0L
+    private var failedRetryAttempts = 0
     private var lastAnalysisRecoveryPositionMs: Long = Long.MIN_VALUE
     private var lastAnalysisRecoveryScrubSettledAtMs = 0L
     private var lastLoopTickPosMs = -1L
@@ -584,13 +587,44 @@ internal class TickEngine(private val host: TickEngineHost) {
             val nativeAvailable = isNativeRendererAvailable(player)
             if (pairPreparer != null && nativeAvailable) {
                 val inActivePrep = mState.stateKind in activePrepStates
-                if (mState is MixState.Failed && mState.pair == pair &&
+                // A failed pair is retried while the song has room for a mix: at once when the
+                // analysis it waited on lands, otherwise on a bounded cooldown for any failure
+                // (a transient decode, a probe, a cancelled prep). Without this the pair stayed
+                // Failed until the next song, which the owner heard as "fail once, never mix".
+                if (mState is MixState.Failed && mState.pair == pair && failedRetryPair != pair) {
+                    failedRetryPair = pair
+                    failedRetryAtMs = nowMs()
+                    failedRetryAttempts = 0
+                }
+                val analysisLanded = mState is MixState.Failed &&
                     mState.reason == RefusalReason.WAITING_ON_ANALYSIS &&
                     lastAnalysisRecoveryPair != pair &&
-                    analysisFor(currentItem).isUsable && analysisFor(nextItem).isUsable &&
-                    duration - posMs >= 18_000L
+                    analysisFor(currentItem).isUsable && analysisFor(nextItem).isUsable
+                val analysisStillMissing = mState is MixState.Failed &&
+                    mState.reason == RefusalReason.WAITING_ON_ANALYSIS &&
+                    !(analysisFor(currentItem).isUsable && analysisFor(nextItem).isUsable)
+                // Not after focus loss (another app owns audio) or a failure mid-blend (the
+                // classic fallback is already carrying that transition).
+                val retryableKind = mState is MixState.Failed &&
+                    mState.kind != FailureKind.AUDIO_FOCUS_LOST_PERMANENT &&
+                    mState.kind != FailureKind.RENDERER_RUNTIME_ERROR
+                if (mState is MixState.Failed && mState.pair == pair && retryableKind &&
+                    duration - posMs >= 18_000L && !analysisStillMissing &&
+                    (analysisLanded || shouldRetryFailedPair(
+                        samePair = true,
+                        failed = true,
+                        nativeRendererAvailable = true,
+                        attempts = failedRetryAttempts,
+                        sinceFailureMs = nowMs() - failedRetryAtMs,
+                    ))
                 ) {
                     lastAnalysisRecoveryPair = pair
+                    failedRetryAtMs = nowMs()
+                    failedRetryAttempts++
+                    AutomixTelemetry.event(
+                        "mix.prep.retry",
+                        mapOf("reason" to (mState.reason?.name ?: mState.kind.name), "attempt" to failedRetryAttempts, "posMs" to posMs),
+                    )
                     classicFallbackReason = ""
                     classicHandledGeneration = -1L
                     mState = mixExecutor.dispatch(

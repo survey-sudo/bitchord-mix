@@ -174,6 +174,8 @@ private val ChipColor = Color(0xFF2A2A2A)
 private val SecondaryText = Color.White.copy(alpha = 0.55f)
 
 private val InspectorText = Color.White.copy(alpha = 0.88f)
+private val RatedUpColor = Color(0xFF00C853)
+private val RatedDownColor = Color(0xFFFF5252)
 private const val UnknownMeasurement = "—"
 
 /** Short "why this rung" line shared by the player status and the mix popup. */
@@ -562,19 +564,30 @@ private fun MixInspectorDetailsContent(
                     )
                 }
             }
+            // The card is always dark: these glyphs carry their own ink rather than the theme's
+            // content colour, which is near-black and made them invisible. A tapped thumb stays lit.
+            var rated by remember(state.key) { mutableIntStateOf(0) }
             if (onThumbsUp != null) {
-                IconButton(onClick = onThumbsUp) {
-                    Icon(Icons.Rounded.ThumbUp, contentDescription = "This mix worked")
+                IconButton(onClick = { rated = 1; onThumbsUp() }) {
+                    Icon(
+                        Icons.Rounded.ThumbUp,
+                        contentDescription = "This mix worked",
+                        tint = if (rated > 0) RatedUpColor else InspectorText,
+                    )
                 }
             }
             if (onThumbsDown != null) {
-                IconButton(onClick = onThumbsDown) {
-                    Icon(Icons.Rounded.ThumbDown, contentDescription = "This mix didn't work")
+                IconButton(onClick = { rated = -1; onThumbsDown() }) {
+                    Icon(
+                        Icons.Rounded.ThumbDown,
+                        contentDescription = "This mix didn't work",
+                        tint = if (rated < 0) RatedDownColor else InspectorText,
+                    )
                 }
             }
             if (onFlag != null) {
                 IconButton(onClick = onFlag) {
-                    Icon(Icons.Rounded.Flag, contentDescription = "Flag this mix")
+                    Icon(Icons.Rounded.Flag, contentDescription = "Flag this mix", tint = InspectorText)
                 }
             }
         }
@@ -614,6 +627,7 @@ private fun MixInspectorDetailsContent(
                 Icon(
                     if (detailsExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
                     contentDescription = if (detailsExpanded) "Hide details" else "Show details",
+                    tint = InspectorText,
                 )
             }
         }

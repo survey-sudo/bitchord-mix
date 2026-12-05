@@ -377,7 +377,7 @@ private fun MixingLabel(pulse: MixPulse, modifier: Modifier = Modifier) {
  * (kept cleanly lit through the post-artwork-switch tail). Tapping opens the Live
  * Transition Deck ([MixViewOverlay]).
  *
- * The 48.dp minimum height slot stays constant across states so controls above and
+ * The 36.dp minimum height slot stays constant across states so controls above and
  * below never jump when the countdown becomes the active Mixing pill.
  */
 @OptIn(ExperimentalFoundationApi::class)
@@ -481,20 +481,20 @@ private fun UpcomingTransitionChip(mixing: Boolean) {
     }
 
     Box(
-        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 36.dp),
         contentAlignment = Alignment.Center,
     ) {
         if (shownLabel == null) return@Box
         val openLabel = stringResource(
             if (isMixing) Res.string.mix_inspector_open else Res.string.mix_inspector_upcoming_open,
         )
-        val dotColor = if (isMixing) automixStyleColor(status?.style) else Color.White.copy(alpha = 0.7f)
-        val borderColor = if (isMixing) dotColor.copy(alpha = 0.55f) else Color.White.copy(alpha = 0.18f)
-        val pillBg = if (isMixing) Color.Black.copy(alpha = 0.44f) else Color.Black.copy(alpha = 0.30f)
-        Box(
+        val dotColor = if (isMixing) automixStyleColor(status?.style) else Color.White.copy(alpha = 0.6f)
+        // A quiet caption, not a pill: no fill, no border, the scrubber labels' own small type.
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
             modifier = Modifier
-                .widthIn(max = 320.dp)
-                .heightIn(min = 48.dp)
+                .widthIn(max = 300.dp)
                 .semantics { contentDescription = "Automix: $shownLabel" }
                 .combinedClickable(
                     role = Role.Button,
@@ -504,57 +504,42 @@ private fun UpcomingTransitionChip(mixing: Boolean) {
                     onLongClickLabel = flagAction?.let { FLAG_MIX_LABEL },
                     onLongClick = flagAction,
                     onClick = { MixViewRequest.open = true },
-                ),
-            contentAlignment = Alignment.Center,
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier
-                    .graphicsLayer {
-                        alpha = mixingPulseAlpha?.value ?: 1f
-                        compositingStrategy = CompositingStrategy.ModulateAlpha
-                    }
-                    .clip(RoundedCornerShape(percent = 50))
-                    .background(pillBg)
-                    .border(0.75.dp, borderColor, RoundedCornerShape(percent = 50))
-                    .padding(horizontal = 12.dp, vertical = 5.dp),
-            ) {
-                if (isMixing) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(dotColor),
-                    )
-                }
-                Text(
-                    text = shownLabel,
-                    style = MaterialTheme.typography.labelMedium.copy(
-                        fontWeight = if (isMixing) FontWeight.SemiBold else FontWeight.Medium,
-                        fontFeatureSettings = "tnum",
-                    ),
-                    color = Color.White.copy(alpha = if (isMixing) 0.96f else 0.88f),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
                 )
-                if (flagAction != null) {
-                    // One tap: capture exactly what just played and hand it over.
-                    Box(
-                        modifier = Modifier
-                            .size(28.dp)
-                            .clip(CircleShape)
-                            .clickable(role = Role.Button, onClickLabel = FLAG_MIX_LABEL) { flagAction() },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Flag,
-                            contentDescription = FLAG_MIX_LABEL,
-                            tint = Color.White.copy(alpha = 0.8f),
-                            modifier = Modifier.size(15.dp),
-                        )
-                    }
+                .graphicsLayer {
+                    alpha = mixingPulseAlpha?.value ?: 1f
+                    compositingStrategy = CompositingStrategy.ModulateAlpha
+                }
+                .additiveChrome(LocalPlayerChrome.current),
+        ) {
+            if (isMixing) {
+                Box(Modifier.size(5.dp).clip(CircleShape).background(dotColor))
+            }
+            Text(
+                text = shownLabel,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontWeight = FontWeight.Medium,
+                    fontFeatureSettings = "tnum",
+                ),
+                color = chromeWhite(if (isMixing) 0.75f else 0.55f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            if (flagAction != null) {
+                // One tap: capture exactly what just played and hand it over.
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .clickable(role = Role.Button, onClickLabel = FLAG_MIX_LABEL) { flagAction() },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Flag,
+                        contentDescription = FLAG_MIX_LABEL,
+                        tint = chromeWhite(0.7f),
+                        modifier = Modifier.size(13.dp),
+                    )
                 }
             }
         }
