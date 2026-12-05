@@ -1198,7 +1198,7 @@ Terminal prep abandonment cancels work, retires prepared incoming resources as a
 
 ### 23.6 Fallback policy
 
-`BailFallbackHandler.classicFallbackOnRendererUnavailable` checks Festival first. It sets `festival_requires_native:<reason>`, clears the planned transition/window and allows ordinary media progression. Festival's emergency classic entry also refuses substitution. Thus a native failure can mean no DJ transition for that opportunity; it does not guarantee a crossfade or emergency echo-out.
+`BailFallbackHandler.classicFallbackOnRendererUnavailable` and `emergencyClassicFadeWithFx` no longer refuse Festival (Project Maestro Module D). A native prep failure or timeout in Festival takes the same `resolveNonNativeFallback` path as other levels (matched-loudness / phrase-aligned handover, else emergency echo sweep) and records `classicFallbackReason = festival_tier3_safe_fallback:<reason>` (`mix.classic.reason` telemetry carries `festivalTier3`). Festival therefore never drops to unmixed dead air on prep failure, while still preferring Tier 1 native craft whenever prepared.
 
 Other modes can resolve a non-native fallback, including bounded matched-loudness handover. Club can reject an inappropriate gapless result via `club_rejects_gapless:<reason>`. The resolver considers usable analysis, coarse musical decline, recovery context, failed plan, durations and configured fade. A matched-loudness transition is transport behavior, not automatically equivalent to the requested flagship move.
 
@@ -1591,7 +1591,7 @@ All present entries in this table were found in `classes2.dex`'s decoded string 
 | `pcm_missing` / `prepared_pcm_missing` | Present | Missing physical prepared inputs |
 | `prepared_out_pcm_incomplete` | Present | Outgoing coverage qualifier |
 | `prepared_in_pcm_incomplete` | Present | Incoming coverage qualifier |
-| `festival_requires_native:` | Present | Controller refuses classic Festival substitution |
+| `festival_tier3_safe_fallback:` | Present | Festival native prep failed; safe handover substituted |
 | `native_acoustic_verification:` | Present | Native verification refusal wrapper |
 | `native_acoustic_report_missing_or_failed:` | Present | Compatibility/admission wrapper vocabulary; presence is not the current shared null-report policy |
 | `clubEngine` | Present | Modern compilation branch parameter |

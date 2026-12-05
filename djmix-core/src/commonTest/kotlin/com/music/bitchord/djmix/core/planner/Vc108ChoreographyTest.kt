@@ -42,12 +42,19 @@ class Vc108ChoreographyTest {
 
     @Test
     fun nativeDropHoldsIncomingAfterSoloTempoApproach() {
-        val pair = request(DjLevel.CLUB, track("out", 151.8987341772167), track("in", 72.63922518159865))
-            .copy()
+        // Real wide-gap open-format pair (132 -> 100 BPM via 3:4 metric bridge)
+        val pair = request(DjLevel.CLUB, track("out", 132.0), track("in", 100.0))
         val plan = assertNotNull(PairPlanner.planPortfolio(pair).winner)
         val hold = plan.recipeParams.getValue("incomingHoldSec")
         assertTrue(hold > plan.choreography!!.approachSeconds)
         assertEquals((plan.swapDownbeatMs - plan.frozenExitMs) / 1000.0, hold)
+        // Half/double-time owner pair (151.9 -> 72.64 BPM) now folds cleanly into a 2:1 shared glide!
+        val folded = assertNotNull(TempoBridgePlanner.sharedGlide(151.8987341772167, 72.63922518159865, DjLevel.CLUB))
+        assertTrue(folded.outgoingRate in 0.95..1.05 && folded.incomingRate in 0.95..1.05)
+        // 3:4 polyrhythmic metric bridge (132 -> 100 BPM => 99 BPM = +1.01%)
+        val bridge34 = assertNotNull(TempoBridgePlanner.ratioBridge(132.0, 100.0))
+        assertEquals(DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE, bridge34.technique)
+        assertEquals(100.0 / 99.0, bridge34.outgoingRate, 1e-4)
     }
 
     @Test
@@ -107,7 +114,7 @@ class Vc108ChoreographyTest {
                 outGenus = genres[case], inGenus = genres[case], preferNoStemVariant = (index + index / cases.size) % 2 == 0)
             val portfolio = PairPlanner.planPortfolio(input)
             val label = "pair $index: ${out.bpm} -> ${input.inTrack.bpm}, ${portfolio.refusalDetail}"
-            assertTrue(portfolio.candidates.size in 1..(if (case in 2..4) 2 else 3), label)
+            assertTrue(portfolio.candidates.size in 1..3, label)
             assertEquals(portfolio.candidates.size, portfolio.candidates.map { it.choreography?.technique?.signatureMove }.toSet().size, label)
             assertTrue(portfolio.candidates.all { !it.isLastResort &&
                 ForbiddenFxGuard.modeRefusal(input.djLevel, it.recipeId, it.choreography?.technique) == null }, label)

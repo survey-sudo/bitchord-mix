@@ -131,6 +131,8 @@ data class Vc108Choreography(
     val incomingLoopStartMixSec: Double? = null,
     val incomingLoopReleaseMixSec: Double? = null,
     val incomingLoopLowPassHz: Float = 450f,
+    /** Measured at Track B's landing bar: suppresses redundant synthetic sub-impact when a real kick/808 is present. */
+    val incomingHasLandingKick: Boolean = false,
 ) {
     val family: DjArchetypeFamily get() = technique.family
 }

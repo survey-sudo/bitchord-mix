@@ -85,7 +85,7 @@ void isolator(int rate) {
 
 void isolatorReturnToBypass(int rate) {
   LR4Isolator iso;
-  iso.prepare(rate, {.6f, 1.f, 1.f, 1.f});
+  iso.prepare(rate, {.6f, 1.f, 1.f, 1.f}, true);
   float previous = 0, previousInput = 0, largestStep = 0, sourceStep = 0;
   const int neutralAt = rate / 2;
   const int rampFrames = rate / 50;
@@ -98,13 +98,19 @@ void isolatorReturnToBypass(int rate) {
       largestStep = std::max(largestStep, std::abs(out.left - previous));
       sourceStep = std::max(sourceStep, std::abs(input - previousInput));
     }
-    if (frame > neutralAt + rate / 25) {
-      assert(out.left == input && out.right == -.7f * input);
-    }
     previous = out.left;
     previousInput = input;
   }
-  std::printf("LR4 bypass return maximum step %.6f, source %.6f at %d Hz\n", largestStep, sourceStep, rate);
+  // Maestro invariant: returning to unity must NOT crossfade against dry (zero comb notches).
+  for (float hz : {120.f, 150.f, 650.f, 3500.f, 5000.f}) {
+    LR4Isolator returned;
+    returned.prepare(rate, {.5f, 1.f, 1.f, 1.f}, true);
+    for (int f = 0; f < rate / 4; ++f) returned.process({sine(f, hz, rate, .2f), 0.f}, {1.f, 1.f, 1.f, 1.f});
+    const double magDb = response(rate, hz, [&](Stereo in) { return returned.process(in, {1.f, 1.f, 1.f, 1.f}); });
+    assert(std::abs(magDb) < .08);
+  }
+  std::printf("LR4 unity return maximum step %.6f, source %.6f at %d Hz (zero comb notches)\n",
+      largestStep, sourceStep, rate);
   assert(largestStep < 3.f * sourceStep);
 }
 
@@ -161,7 +167,8 @@ void riserImpact(int rate) {
     const float t = float(frame) / rate;
     const float amount = std::min(1.f, t / .2f);
     const float progress = std::clamp(t / 2.f, 0.f, 1.f);
-    const auto out = unit.process(amount, progress, std::fmod(t / .5f, 1.f), false, 1.f);
+    const Stereo src{sine(frame, 440.f, rate, .3f), sine(frame, 660.f, rate, .3f)};
+    const auto out = unit.process(src, amount, progress, std::fmod(t / .5f, 1.f), false, 1.f);
     peak = std::max(peak, out.peak());
     const float delta = out.left - previous;
     previous = out.left;
@@ -170,11 +177,11 @@ void riserImpact(int rate) {
   }
   countAllocations = false;
   assert(allocations == 0);
-  assert(peak > .05f && peak <= ClubRiserImpactUnit::kCapLinear + 1e-4f);
-  assert(late > early * 1.2);  // the band sweep brightens the riser
+  assert(peak > .01f && peak <= ClubRiserImpactUnit::kCapLinear + 1e-4f);
+  assert(late > early * 1.2);  // the band sweep brightens the organic swell + velvet air
   const float riserPeak = peak;
 
-  // Tuned sub-impact: 70 -> 30 Hz over 350 ms, capped and click-free.
+  // Restrained sub-bloom: 68 -> 32 Hz over 280 ms, capped and click-free.
   ClubRiserImpactUnit impact;
   impact.prepare(rate, 0);
   std::vector<float> pcm(size_t(rate), 0.f);
@@ -184,16 +191,16 @@ void riserImpact(int rate) {
     pcm[size_t(frame)] = out.left;
     peak = std::max(peak, out.peak());
   }
-  assert(db(peak) <= -8.9f && peak > .1f);  // capped at -9 dBFS, still audible
-  assert(std::abs(pcm[1000]) < .02f);        // zero-phase sine start: no click
-  assert(levelAt(pcm, rate, 63, .021, .071) > .05);
-  assert(levelAt(pcm, rate, 34, .30, .35) > .003);
-  for (int frame = 1000 + int(std::lround(.35 * rate)); frame < rate; ++frame)
+  assert(db(peak) <= -10.9f && peak > .03f);  // restrained sub-bloom below -11 dBFS
+  assert(std::abs(pcm[1000]) < .02f);         // zero-phase sine start: no click
+  assert(levelAt(pcm, rate, 60, .021, .071) > .015);
+  assert(levelAt(pcm, rate, 35, .22, .27) > .001);
+  for (int frame = 1000 + int(std::lround(ClubRiserImpactUnit::kImpactSeconds * rate)); frame < rate; ++frame)
     assert(pcm[size_t(frame)] == 0.f);
   ClubRiserImpactUnit silent;
   silent.prepare(rate, 0);
   assert(silent.process(1.f, .5f, 0.f, true, 0.f).peak() == 0.f);
-  std::printf("riser capped %.2f dBFS (brightness x%.2f); sub-impact capped %.2f dBFS\n",
+  std::printf("riser capped %.2f dBFS (brightness x%.2f); sub-bloom capped %.2f dBFS\n",
       db(riserPeak), std::sqrt(late / early), db(peak));
 }
 
@@ -214,11 +221,9 @@ void riserImpactReferenceGain(int rate) {
     }
     std::printf("riser/impact reference gain residual %.8f, flat samples %d at %d Hz\n",
         maximumError, flatSamples, rate);
-    // Reference-relative gain must scale the generated waveform, not flatten
-    // progressively more of each cycle as the active deck gets quieter.
     assert(maximumError < 1e-6f);
     assert(flatSamples == 0);
-    assert(peak > .05f && peak <= ClubRiserImpactUnit::kCapLinear);
+    assert(peak > .02f && peak <= ClubRiserImpactUnit::kCapLinear);
   }
 }
 

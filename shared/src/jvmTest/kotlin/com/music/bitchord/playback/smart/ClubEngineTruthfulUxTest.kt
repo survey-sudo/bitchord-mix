@@ -31,7 +31,7 @@ class ClubEngineTruthfulUxTest {
             DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE to "Bass & Drum Trade",
             DjTechnique.SPLIT_TIMELINE_LOOP_CARRY_V2 to "Loop-Extend Ride",
             DjTechnique.STAGGERED_STEM_SHUFFLE to "Staggered Stem Shuffle",
-            DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE to "3:2 Riser Drop")
+            DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE to "Polyrhythmic Bridge")
         for ((technique, name) in names) for (stems in listOf(0, 2, 4)) {
             val tier = if (technique in setOf(DjTechnique.LOOP_ROLL_DROP_SLAM,
                     DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE)) "Native"

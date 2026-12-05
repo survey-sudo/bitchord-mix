@@ -52,8 +52,8 @@ internal fun vc105MoveProfile(
         "F5" -> "Tunnel Wash"
         "F6" -> "Pump Rider"
         "F8" -> "Double Drop"
-        "F10" -> "Echo Freeze"
-        "F11" -> "Riser + Impact Cut"
+        "F10" -> "Polyrhythmic Bridge"
+        "F11" -> "Loop-Roll Drop Slam"
         "F12" -> "Bass Trade"
         "C1" -> "Club Drum Swap"
         "C2" -> if (hasReverbAndEcho) "FDN Freeze Exit" else "Filter Wash · Echo"
@@ -326,11 +326,7 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
             val bars = if (plan.beatSeconds > 0) (plan.fadeSeconds / (4 * plan.beatSeconds)).roundToInt() else 0
             val length = if (bars > 0) "$bars bars" else "${"%.1f".format(Locale.ROOT, plan.fadeSeconds)} s"
             val style = mixStyle(plan)
-            val styleTitle = when {
-                plan.transitionStyle == TransitionStyle.DJ_FILTER -> "Filter Sweep"
-                plan.bassSwap && plan.djEffect == DjEffect.NONE -> "Bass Swap"
-                else -> style.replaceFirstChar { it.uppercase() }
-            }
+            val styleTitle = classicStyleTitle(plan, style)
             val bridge = if (outBpm > 0 && inBpm > 0) "${outBpm.roundToInt()}→${inBpm.roundToInt()}" else ""
             val headline = if (inSeconds > 0) {
                 val mmSs = formatCountdownMmSs(ceil(inSeconds).toInt().coerceAtLeast(1))
@@ -463,6 +459,21 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
         val from = plan.out.bpm.roundToInt()
         val to = plan.targetBpm.roundToInt()
         return if (from == to) "$from BPM" else "$from→$to"
+    }
+
+    /** Crisp technique name for a non-native plan: effect/shape first, never a blanket "Filter Sweep". */
+    fun classicStyleTitle(plan: TransitionPlan, style: String = mixStyle(plan)): String = when {
+        plan.djEffect == DjEffect.LOOP_ROLL -> "Loop Roll"
+        plan.transitionStyle == TransitionStyle.BEATLESS_BRIDGE -> "Atmospheric Bridge"
+        plan.transitionStyle == TransitionStyle.MUFFLE -> "Muffle-In"
+        plan.transitionStyle == TransitionStyle.DROP_IN -> "Drop-In"
+        plan.transitionStyle == TransitionStyle.DJ_FILTER -> when (plan.djEffect) {
+            DjEffect.ECHO -> "Filter Sweep · Echo"
+            DjEffect.REVERB -> "Filter Sweep · Reverb"
+            else -> "Filter Sweep"
+        }
+        plan.bassSwap && plan.djEffect == DjEffect.NONE -> "Bass Swap"
+        else -> style.replaceFirstChar { it.uppercase() }
     }
 
     fun mixStyle(plan: TransitionPlan): String = when (plan.djEffect) {

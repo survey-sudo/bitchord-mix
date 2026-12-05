@@ -538,11 +538,13 @@ object RecipeInterpreter {
         val tension = curves?.tensionDrop == true
         val muffle = curves?.muffle == true
         val loopRide = curves?.loopRide == true
-        val wash = move.harmonicWash || tension
+        val atmosphericReset = curves?.atmosphericReset == true
+        val wash = move.harmonicWash || tension || atmosphericReset
         val split = move.technique == DjTechnique.SPLIT_MID_SWEEP || festival || move.melodySwap
-        val echo = festival || wash || vocalFinish != null || loopRide || technique == DjTechnique.ACAPELLA_RIDE ||
-            technique == DjTechnique.HOOK_INTERPOLATION_TEASE
-        val hall = wash && (!soft || move.technique == DjTechnique.DUB_ECHO_FREEZE)
+        val echo = festival || wash || vocalFinish != null || loopRide ||
+            move.nativeDrop || technique == DjTechnique.DROP_SWAP ||
+            technique == DjTechnique.ACAPELLA_RIDE || technique == DjTechnique.HOOK_INTERPOLATION_TEASE
+        val hall = wash || move.nativeDrop || technique == DjTechnique.DROP_SWAP || loopRide
         val glideEnd = move.tempoGlide?.settleSeconds?.takeIf { it > 0 }?.let { frame(releaseSec + it) }
             ?.coerceAtMost(geometry.inbound.knotFrames.last().toLong())
         val incomingRamp = glideEnd?.takeIf { it > frame(releaseSec) }?.let {
@@ -551,7 +553,7 @@ object RecipeInterpreter {
         val nativeBBeat = plan.recipeParams["incomingBeatSec"] ?: beatSec
         val key = CamelotKey.parse(plan.incomingKeyCamelot)
         val pitchClass = key?.let { ((it.number - 8) * 7 + if (it.mode == CamelotMode.A) 9 else 0).mod(12) } ?: 0
-        val wetGain = 10.0.pow(move.wetReturnDb.coerceAtMost(-7f) / 20.0).toFloat()
+        val wetGain = 10.0.pow(move.wetReturnDb.coerceIn(-12f, 0f) / 20.0).toFloat()
         return Vc108RackConfig(
             beatSec = beatSec.coerceIn(.1, 4.0),
             vocalUnmaskAmount = if (vocalFinish != null || move.technique in setOf(DjTechnique.ACAPELLA_RIDE, DjTechnique.STEM_MASHUP_VOCAL_OVER,
@@ -562,29 +564,31 @@ object RecipeInterpreter {
             postHandoverTrimGlideSec = 32 * nativeBBeat,
             handoverFrame = frame(releaseSec),
             outgoing = Vc108DeckConfig(
-                filterMode = when { muffle || tension || loopRide || technique == DjTechnique.LR4_BASS_SWAP -> Vc108FilterMode.HPF
+                filterMode = when { muffle || tension || loopRide || atmosphericReset || technique == DjTechnique.LR4_BASS_SWAP -> Vc108FilterMode.HPF
                     wash -> Vc108FilterMode.HPF; split -> Vc108FilterMode.SPLIT_MID; else -> Vc108FilterMode.BYPASS },
-                filterStartHz = if (loopRide) 80f else if (technique == DjTechnique.RISER_BUILD_DROP) 40f
+                filterStartHz = if (roll) 60f else if (loopRide) 70f else if (technique == DjTechnique.RISER_BUILD_DROP) 45f
                     else if (wash || muffle || technique == DjTechnique.LR4_BASS_SWAP) 20f else 420f,
-                filterEndHz = if (loopRide) 2400f else if (tension) 950f else if (muffle || technique == DjTechnique.LR4_BASS_SWAP) 420f else if (wash) 680f else 1250f,
-                filterStartFrame = if (roll && curves != null) frame(curves.rollStart) else if (wash)
-                    frame((swapSec - .10).coerceAtLeast(-out.prerollSec)) else frame(move.approachSeconds),
+                filterEndHz = if (loopRide) 620f else if (roll) 850f else if (tension) 720f else if (atmosphericReset) 520f else if (muffle || technique == DjTechnique.LR4_BASS_SWAP) 360f else if (wash) 580f else 1250f,
+                filterStartFrame = if (roll && curves != null) frame(curves.rollStart) else if (loopRide) frame(maxOf(move.approachSeconds, ctxHold(plan))) else if (wash)
+                    frame((swapSec - 3 * beatSec).coerceAtLeast(move.approachSeconds)) else frame(move.approachSeconds),
                 filterEndFrame = if (roll && curves != null) frame(curves.gapStart) else if (wash)
-                    frame((swapSec + .06).coerceAtMost(releaseSec)) else frame(releaseSec),
-                filterResonance = if (roll) 1.35f else if (split) .95f else .707f,
-                echoSend = if (echo) .7f else 0f, echoReturn = if (echo) (if (soft) .24f else .42f) * wetGain else 0f,
-                echoBeats = if (technique == DjTechnique.STAGGERED_STEM_SHUFFLE || technique == DjTechnique.ACAPELLA_RIDE) .75f else move.echoBeats,
-                echoFeedback = if (soft) .34f else .46f,
-                hallSend = if (hall) .45f else 0f, hallReturn = if (hall) (if (soft) .16f else .31f) * wetGain else 0f,
-                hallFreezeFrame = if (hall) frame((swapSec + .09).coerceAtMost(releaseSec)) else null,
+                    frame(swapSec.coerceAtMost(releaseSec)) else frame(releaseSec),
+                filterResonance = if (roll) 1.25f else if (split) .92f else .707f,
+                echoSend = if (echo) 1.0f else 0f, echoReturn = if (echo) (if (soft) .32f else .62f) * wetGain else 0f,
+                echoBeats = if (technique == DjTechnique.STAGGERED_STEM_SHUFFLE || technique == DjTechnique.ACAPELLA_RIDE || atmosphericReset) .75f else move.echoBeats,
+                echoFeedback = if (soft) .38f else if (atmosphericReset) .58f else .52f,
+                hallSend = if (hall) 1.0f else 0f, hallReturn = if (hall) (if (soft) .24f else .72f) * wetGain else 0f,
+                hallFreezeFrame = if (atmosphericReset) frame(swapSec.coerceAtMost(releaseSec)) else null,
                 tempoRamp = approach, pitchSemitones = plan.outgoingPitchSemitones.coerceIn(-2, 2).toFloat(),
                 vocalMatchDb = move.outgoingVocalMatchDb,
                 splitTimelineLoopCarry = move.bedCarry != null || move.splitTimelineLoopCarry,
                 riserPitchClass = pitchClass,
-                riserStartFrame = if (tension && curves != null) frame(curves.riserStart) else 0,
-                riserEndFrame = if (tension && curves != null) frame(curves.gapStart) else 0,
-                riserImpactEnabled = tension,
-                riserImpactFrame = if (tension) frame(swapSec) else -1,
+                riserStartFrame = if (tension) frame(curves.riserStart) else 0,
+                riserEndFrame = if (tension) frame(curves.gapStart) else 0,
+                // Smart Sub-Impact Gate: NEVER layer a synthetic sub-impact on top of an
+                // already-mastered drop kick/808. Only bloom on drumless landings.
+                riserImpactEnabled = tension && !move.incomingHasLandingKick,
+                riserImpactFrame = if (tension && !move.incomingHasLandingKick) frame(swapSec) else -1,
                 lanes = curves?.rackLanes(DeckTarget.OUT).orEmpty() + if (move.energyGain.isEmpty()) emptyList() else listOf(
                     Vc109AutomationLane(Vc109LaneKind.ENERGY_GAIN,
                         listOf(0.0, .010) + move.energyGain.filter { it.mixMs > 10 }.map { it.mixMs / 1000.0 },
@@ -724,8 +728,20 @@ object RecipeInterpreter {
                 for (deck in DeckTarget.entries) for (kind in listOf(EnvelopeKind.HIGH_PASS_HZ, EnvelopeKind.LOW_PASS_HZ,
                     EnvelopeKind.FILTER_KNOB, EnvelopeKind.FILTER_RES)) lanes.remove(deck to kind)
             }
-            for (deck in DeckTarget.entries) curves?.filterLane(deck)?.let { lane ->
-                lanes[deck to lane.kind] = lane
+            for (deck in DeckTarget.entries) {
+                curves?.filterLane(deck)?.let { lane ->
+                    lanes[deck to lane.kind] = lane
+                }
+                if (deck == DeckTarget.OUT && rack.outgoing.echoReturn > 0f) {
+                    curves?.echoSendLane(deck)?.let { lane ->
+                        lanes[deck to lane.kind] = lane
+                    }
+                }
+                if (deck == DeckTarget.OUT && rack.outgoing.hallReturn > 0f) {
+                    curves?.reverbSendLane(deck)?.let { lane ->
+                        lanes[deck to lane.kind] = lane
+                    }
+                }
             }
             if (rack.vocalReleaseEndFrame != null) lanes.remove(DeckTarget.OUT to EnvelopeKind.STEM_VOCALS)
             if (rack.vocalReleaseEndFrame == null && move.outgoingVocalMuteMs != null &&

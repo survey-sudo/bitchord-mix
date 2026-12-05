@@ -10,32 +10,55 @@ import kotlin.math.roundToLong
 object TempoBridgePlanner {
     const val RATE_PER_BAR = .005
 
-    internal fun isWideGap(out: Double, incoming: Double): Boolean =
-        out.isFinite() && incoming.isFinite() && minOf(out, incoming) > 1.0 && abs(incoming / out - 1) > .18
+    /**
+     * Fold [incoming] across standard DJ octave multiples {1:1, 2:1, 1:2} to find
+     * the nearest metrical equivalent to [out] (e.g. 72.6 BPM half-time <-> 151.9 BPM).
+     */
+    internal fun foldedIncomingBpm(out: Double, incoming: Double): Double {
+        if (!out.isFinite() || !incoming.isFinite() || out <= 1.0 || incoming <= 1.0) return incoming
+        return listOf(incoming, incoming * 2.0, incoming * 0.5)
+            .minBy { abs(it / out - 1.0) }
+    }
+
+    internal fun isWideGap(out: Double, incoming: Double): Boolean {
+        if (!out.isFinite() || !incoming.isFinite() || minOf(out, incoming) <= 1.0) return false
+        val folded = foldedIncomingBpm(out, incoming)
+        return abs(folded / out - 1.0) > .18
+    }
 
     fun sharedGlide(out: Double, incoming: Double, level: DjLevel): SharedTempoGlide? {
         if (!out.isFinite() || !incoming.isFinite() || minOf(out, incoming) <= 1.0) return null
-        val gap = abs(incoming / out - 1)
+        val folded = foldedIncomingBpm(out, incoming)
+        val gap = abs(folded / out - 1.0)
         val direct = if (level == DjLevel.SUBTLE) .04 else .03
         val shared = when (level) { DjLevel.SUBTLE -> direct; DjLevel.CLUB, DjLevel.FESTIVAL -> .12 }
         if (gap > shared + 1e-9) return null
-        val bpm = if (gap < direct - 1e-9) out else (out + incoming) / 2
+        val bpm = if (gap < direct - 1e-9) out else (out + folded) / 2.0
         val outRate = bpm / out
-        val inRate = bpm / incoming
+        val inRate = bpm / folded
         return SharedTempoGlide(bpm, outRate, inRate,
-            abs(outRate - 1) / RATE_PER_BAR * 240 / out,
-            abs(inRate - 1) / RATE_PER_BAR * 240 / incoming)
+            abs(outRate - 1.0) / RATE_PER_BAR * 240.0 / out,
+            abs(inRate - 1.0) / RATE_PER_BAR * 240.0 / folded)
     }
 
+    /**
+     * Open-format polyrhythmic metric bridges: 3:2 / 2:3 (triplet), 4:3 / 3:4
+     * (dotted/three-quarter pulse, e.g. 132 -> 100 BPM via 3:4 = 99 BPM), and 2:1 / 1:2.
+     */
     internal fun ratioBridge(out: Double, incoming: Double): Vc108Choreography? {
-        if (!out.isFinite() || !incoming.isFinite() || minOf(out, incoming) <= 1) return null
-        val ratio = incoming / out
-        val octave = if (ratio >= 1) ratio / 2 else 2 * ratio
-        val triplet = tripletRate(out, incoming)
-        val rate = triplet ?: octave.takeIf { abs(it - 1) <= .045 } ?: return null
+        if (!out.isFinite() || !incoming.isFinite() || minOf(out, incoming) <= 1.0) return null
+        val direct = incoming / out
+        val candidates = listOf(
+            // (targetRatio, echoBeats, beatMatched)
+            Triple(if (incoming >= out) direct / 1.5 else direct * 1.5, .75f, false),      // 3:2 / 2:3
+            Triple(if (incoming >= out) direct / (4.0 / 3.0) else direct * (4.0 / 3.0), .75f, false), // 4:3 / 3:4
+            Triple(if (direct >= 1.0) direct / 2.0 else direct * 2.0, 1f, true),           // 2:1 / 1:2
+        ).filter { abs(it.first - 1.0) <= .05 }
+        val best = candidates.minByOrNull { abs(it.first - 1.0) } ?: return null
+        val rate = best.first
         return Vc108Choreography(DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE, rate,
-            approachSeconds = abs(rate - 1) / RATE_PER_BAR * 240 / out,
-            echoBeats = if (triplet != null) .75f else 1f, beatMatched = triplet == null)
+            approachSeconds = abs(rate - 1.0) / RATE_PER_BAR * 240.0 / out,
+            echoBeats = best.second, beatMatched = best.third)
     }
 
     fun tripletRate(outgoingBpm: Double, incomingBpm: Double): Double? {
@@ -43,6 +66,13 @@ object TempoBridgePlanner {
         val direct = incomingBpm / outgoingBpm
         val ratio = if (incomingBpm >= outgoingBpm) direct / 1.5 else direct * 1.5
         return ratio.takeIf { abs(it - 1.0) <= .045 }
+    }
+
+    fun quarterTripletRate(outgoingBpm: Double, incomingBpm: Double): Double? {
+        if (outgoingBpm <= 1.0 || incomingBpm <= 1.0) return null
+        val direct = incomingBpm / outgoingBpm
+        val ratio = if (incomingBpm >= outgoingBpm) direct / (4.0 / 3.0) else direct * (4.0 / 3.0)
+        return ratio.takeIf { abs(it - 1.0) <= .05 }
     }
 
     fun candidates(request: PlannerRequest): List<Vc108Choreography> {

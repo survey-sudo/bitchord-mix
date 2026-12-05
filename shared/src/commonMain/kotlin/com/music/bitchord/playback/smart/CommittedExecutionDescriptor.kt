@@ -243,6 +243,10 @@ private fun honestMoveName(facts: CommittedExecutionFacts, stemMode: ActualStemM
         DjTechnique.SPLIT_TIMELINE_LOOP_CARRY_V2, DjTechnique.SPLIT_TIMELINE_LOOP_CARRY -> "Loop-Carry"
         DjTechnique.STAGGERED_STEM_SHUFFLE -> if (stemMode == ActualStemMode.NONE) "Staggered LR4 Shuffle" else "Staggered Stem Shuffle"
         DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE -> ratioDropLabel(facts)
+        DjTechnique.VOCAL_RELAY -> if (stemMode == ActualStemMode.NONE) "Phrase Ride" else "Vocal Relay"
+        DjTechnique.INSTRUMENTAL_BED -> if (stemMode == ActualStemMode.NONE) "Phrase Ride" else "Instrumental Bed"
+        DjTechnique.GROOVE_TRADE -> "Groove Trade"
+        DjTechnique.SPLIT_MID_SWEEP -> "Split-Mid Sweep"
         else -> null
     }
     if (flagship != null) {
@@ -294,12 +298,21 @@ private fun honestMoveName(facts: CommittedExecutionFacts, stemMode: ActualStemM
     } + " · $tier"
 }
 
+/** Names the polyrhythmic bridge by the tempo ratio it actually spans; never claims 3:2 for a 4:3 pair. */
 private fun ratioDropLabel(facts: CommittedExecutionFacts): String {
+    val echoLock = facts.technique == DjTechnique.POLYRHYTHMIC_ECHO_LOCK
+    val suffix = if (echoLock) "Echo Lock" else "Riser Drop"
     if (facts.technique == DjTechnique.HALF_DOUBLE_TIME_LOCK) return "Half/Double-Time Riser Drop"
     val high = maxOf(facts.outgoingBpm, facts.incomingBpm)
     val low = minOf(facts.outgoingBpm, facts.incomingBpm)
-    return if (low > 0 && kotlin.math.abs(high.toDouble() / low - 2.0) < .15)
-        "Half/Double-Time Riser Drop" else "3:2 Riser Drop"
+    if (low <= 0) return if (echoLock) "3:2 Echo Lock" else "Polyrhythmic Bridge"
+    val ratio = high.toDouble() / low
+    return when {
+        kotlin.math.abs(ratio - 2.0) < .15 -> "Half/Double-Time $suffix"
+        kotlin.math.abs(ratio - 1.5) < .08 -> "3:2 $suffix"
+        kotlin.math.abs(ratio - 4.0 / 3.0) < .06 -> "3:4 $suffix"
+        else -> if (echoLock) "Polyrhythmic Echo Lock" else "Polyrhythmic Bridge"
+    }
 }
 
 private fun committedHeadline(facts: CommittedExecutionFacts, move: String): String {

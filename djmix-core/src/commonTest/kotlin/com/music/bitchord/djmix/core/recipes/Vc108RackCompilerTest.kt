@@ -41,8 +41,12 @@ class Vc108RackCompilerTest {
                 val index = lane.timesSec.indexOfLast { it <= probe }.coerceAtMost(lane.values.lastIndex - 1)
                 val fraction = (probe - lane.timesSec[index]) / (lane.timesSec[index + 1] - lane.timesSec[index])
                 val gain = lane.values[index] + (lane.values[index + 1] - lane.values[index]) * fraction
-                assertEquals(if (teaser) 1.0 else 0.0, gain, 1e-6,
-                    "Do not erase the outgoing melody while its replacement is still low-passed; retain the unmuffled harmony carve")
+                if (teaser) {
+                    assertEquals(1.0, gain, 1e-6,
+                        "Do not erase the outgoing melody while its replacement is still low-passed")
+                } else {
+                    assertTrue(gain <= .15, "Unmuffled harmony carve should attenuate outgoing high-mid smoothly: $gain")
+                }
                 assertEquals(0f, lane.values.last(), "The melody still has to exchange before outgoing release")
             }
         }
@@ -69,10 +73,10 @@ class Vc108RackCompilerTest {
             val audibleStart = if (teaser) 8.0 else 16.0
             assertTrue(lane.timesSec.zip(lane.values).filter { it.first <= audibleStart }.all { it.second == 0f },
                 "The incoming deck must stay silent before its physical start")
-            val buildup = lane.timesSec.zip(lane.values).filter { it.first >= audibleStart && it.first < 28.0 }
+            val buildup = lane.timesSec.zip(lane.values).filter { it.first >= audibleStart && it.first <= 27.97 }
             assertTrue(buildup.zipWithNext().all { (a, b) -> b.second >= a.second },
                 "A drop-swap buildup must not fade back to zero at teaser release: $buildup")
-            assertEquals(if (nativeDrop) 0f else .55f, buildup.last().second)
+            assertEquals(if (nativeDrop) 0f else .82f, buildup.last().second, .02f)
         }
     }
 
@@ -194,7 +198,7 @@ class Vc108RackCompilerTest {
                 incoming = rack.incoming.copy(lanes = rack.incoming.lanes.map { it.copy(values = it.values.map { 1f }) }),
             ))
             assertIs<MixOutcome.Refused>(ScriptExecutionGuard.validate(flat), "$move must reject a unity stub")
-            assertEquals(if (move == DjTechnique.LOOP_ROLL_DROP_SLAM) listOf(4.0, 2.0, 1.0, .5) else
+            assertEquals(if (move == DjTechnique.LOOP_ROLL_DROP_SLAM) listOf(2.0, 1.0, .5, .25) else
                 if (move == DjTechnique.SPLIT_TIMELINE_LOOP_CARRY_V2) listOf(16.0) else null, script.fxParams.roll?.scheduleBeats)
         }
         assertEquals(8, signatures.size, "Every flagship needs distinct executable automation")

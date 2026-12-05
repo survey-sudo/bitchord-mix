@@ -471,6 +471,7 @@ struct Deck {
   vc108::Stereo stemAt(int kind, int64_t position) const;
   vc108::Stereo stemGuide(int kind, int64_t position, int seam, double mixSec) const;
   int64_t loopEndAt(double mixSec) const;
+  double rollWindowBeatsAt(double mixSec) const;
 };
 
 /** AUTOMIX-V2(C): the v2 envelope for [kind] (9..19), or nullptr. */
@@ -721,9 +722,12 @@ class Renderer {
   std::array<std::vector<vc108::Stereo>, 2> probeDrums_;
   vc108::Biquad vc108Kick_, vc108Presence_;
   vc108::VocalUnmaskEq vc108Unmask_;
+  vc108::MaestroBusGlue vc108BusGlue_;
   vc108::LookaheadTruePeakLimiter vc108Limiter_;
-  float wetDryPower_ = 0, wetPower_ = 0, wetCrossPower_ = 0, wetFollow_ = 0, wetRelease_ = 0;
+  float wetDryPower_ = 0, wetRefPower_ = 0, wetPower_ = 0, wetCrossPower_ = 0;
+  float wetFollow_ = 0, wetRelease_ = 0, wetRefRelease_ = 0;
   float wetKick_ = 0, wetKickRelease_ = 0;
+  float faderScale_ = 1.f, faderScaleSlew_ = 1.f;
   std::array<std::pair<const void*, size_t>, 16> lockedAudio_{};
   size_t lockedCount_ = 0;
   // Legacy input history; limit() detects sample peaks within each callback.

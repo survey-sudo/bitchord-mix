@@ -405,16 +405,13 @@ object AcousticMixVerifier {
             if (measured && peak > -.95) add(AcousticHardDefect.CLIPPING)
         }
         val verdict = if (hardDefects.isNotEmpty()) AcousticVerdict.FAILED else AcousticVerdict.PASSED
-        // Preserve intentional breakdowns/builds up to 5 LU. Broad, bounded gain
-        // balancing fixes actual holes/jumps without flattening musical tension.
-        val energyCorrection = if (native && !nonFinitePcm && AcousticGate.G4_ENERGY !in unavailable && (dip > 5.0 || spike > 1.5))
+        // Preserve intentional breakdowns/builds up to 5.5 LU. Gentle bounded gain
+        // balancing fixes actual holes/jumps without +11 dB pumping artifacts.
+        val energyCorrection = if (native && !nonFinitePcm && AcousticGate.G4_ENERGY !in unavailable && (dip > 5.5 || spike > 2.0))
              rollingEnergy.map { (time, delta) -> EnergyGainPoint(time.roundToLong().coerceAtLeast(0),
                 when {
-                    delta > 1.5 -> (1.0 - delta).coerceAtLeast(-6.0)
-                    delta < -5.0 -> {
-                        val safetyLift = ((-6.0 - delta) * .6).coerceIn(0.0, 3.0)
-                        (-3.5 - delta + safetyLift).coerceAtMost(11.0)
-                    }
+                    delta > 2.0 -> (1.5 - delta).coerceAtLeast(-4.5)
+                    delta < -5.5 -> (-4.5 - delta).coerceAtMost(3.5)
                     else -> 0.0
                 }) }.distinctBy { it.mixMs }
              else emptyList()
@@ -440,8 +437,23 @@ object AcousticMixVerifier {
         }
         val quality = (.18 * smoothness + .17 * harmony + .17 * phrase + .16 * vocals + .18 * loudness + .08 * diversity + .06 * excitement)
             .takeIf { it.isFinite() }?.coerceIn(0.0, 1.0) ?: 0.0
-        val trim = (request.outTrack.loudSectionP90Lufs - request.inTrack.loudSectionP90Lufs)
-            .takeIf { it.isFinite() }?.coerceIn(-9f, 9f)
+        val currentTrim = move?.deckBAutoTrimDb ?: 0f
+        val isDropMove = request.djLevel == DjLevel.FESTIVAL &&
+            (move?.nativeDrop == true || technique in setOf(DjTechnique.DROP_SWAP, DjTechnique.RISER_BUILD_DROP, DjTechnique.LOOP_ROLL_DROP_SLAM, DjTechnique.DOUBLE_DROP))
+        val targetStep = if (isDropMove) 1.5 else 0.0
+        val trim = if (native && pre.isNotEmpty() && post.isNotEmpty() && preBaseline.isFinite() && postBaseline.isFinite()) {
+            val measuredStep = postBaseline - preBaseline
+            // Only recalibrate Deck B trim when the measured landing deviates meaningfully (> 1.0 LU)
+            // from the target loudness continuity, avoiding unnecessary churn on already-balanced mixes.
+            if (abs(measuredStep - targetStep) > 1.0 && (abs(measuredStep) > 1.5 || dip > 5.5 || spike > 2.0)) {
+                val trimDelta = (targetStep - measuredStep).coerceIn(-6.0, 4.5)
+                (currentTrim + trimDelta.toFloat()).coerceIn(-9f, 6f)
+            } else {
+                currentTrim
+            }
+        } else {
+            currentTrim
+        }
         return AcousticVerificationReport(gates, metrics.filterValues { it.isFinite() }, probe.source, unavailable,
             verdict = verdict, energyCorrection = energyCorrection, qualityScore = quality,
             hardDefects = hardDefects, recommendedDeckBAutoTrimDb = trim)
@@ -452,8 +464,6 @@ object AcousticMixVerifier {
         plan: TransitionPlanV1,
         provider: AcousticProbeProvider = request.acousticProbeProvider ?: EnvelopeAcousticProbeProvider,
     ): TransitionPlanV1 {
-        // One native render of the chosen musical candidate. Warnings cannot
-        // trigger repeated render/search loops or silently change its signature.
         val report = verify(request, plan, provider)
         val move = plan.choreography ?: return plan.copy(acousticVerification = report)
         if (report.source != AcousticProbeSource.NATIVE_PCM || report.verdict == AcousticVerdict.NO_PROBE)
@@ -462,12 +472,16 @@ object AcousticMixVerifier {
         val gains = report.energyCorrection.ifEmpty { move.energyGain }
         val tuned = move.copy(deckBAutoTrimDb = trim, energyGain = gains)
         val changed = tuned != move
-        return plan.copy(choreography = tuned, acousticVerification = report.copy(
-            repairsApplied = if (changed) listOf("Native loudness calibration: p90 deck trim, gentle ENERGY_GAIN, -1 dBTP rack ceiling") else emptyList(),
+        if (!changed) return plan.copy(acousticVerification = report.copy(repairPasses = 1))
+        val repairedPlan = plan.copy(choreography = tuned)
+        // Closed-loop re-verification: measure the repaired plan on actual native PCM so
+        // post-repair loudness and safety verdicts are verified rather than assumed.
+        val reverified = verify(request, repairedPlan, provider)
+        return repairedPlan.copy(acousticVerification = reverified.copy(
+            repairsApplied = listOf("Maestro closed-loop local LUFS calibration & bounded energy shaping"),
             repairPasses = 1,
-            // Hard defects remain visible until measured again. Applying a gain
-            // recommendation is not evidence that clipped/corrupt PCM is safe.
-            verdict = if (changed && report.passed) AcousticVerdict.REPAIRED else report.verdict))
+            verdict = if (reverified.passed) AcousticVerdict.REPAIRED else reverified.verdict,
+        ))
     }
 
     private fun gridKickLags(request: PlannerRequest, plan: TransitionPlanV1): List<Double> {

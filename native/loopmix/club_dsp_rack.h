@@ -80,7 +80,7 @@ struct Biquad {
 
 class LR4Isolator {
  public:
-  void prepare(double rate, std::array<float, 4> initial = {1, 1, 1, 1}) {
+  void prepare(double rate, std::array<float, 4> initial = {1, 1, 1, 1}, bool alwaysCoherent = false) {
     const double frequencies[] = {150, 650, 3500};
     for (int band = 0; band < 3; ++band) {
       for (auto& stage : low_[band]) stage.prepare(rate, frequencies[band], Biquad::Low);
@@ -90,16 +90,22 @@ class LR4Isolator {
     alignLowAir_.prepare(rate, 3500, Biquad::Allpass);
     alignMidAir_.prepare(rate, 3500, Biquad::Allpass);
     gain_ = initial;
-    edgeStep_ = 1.f / float(.020 * rate);
-    wet_ = unity(initial) ? 0.f : 1.f;
+    gainSlew_ = follow(.012, rate);
+    engaged_ = alwaysCoherent || !unity(initial);
   }
 
   Stereo process(Stereo input, const std::array<float, 4>& target = {1, 1, 1, 1}) {
     const bool neutral = unity(target);
-    if (neutral && unity(gain_) && wet_ <= 0.f) {
+    if (!engaged_ && neutral && unity(gain_)) {
       return input;
     }
-    const auto dry = input;
+    // Maestro DSP: once engaged, keep the phase-aligned 4-band LR4 path active
+    // continuously rather than blending phase-rotated bands against dry (which
+    // produced -23 to -70 dB comb notches during neutral returns).
+    engaged_ = true;
+    for (size_t lane = 0; lane < 4; ++lane) {
+      gain_[lane] += gainSlew_ * (target[lane] - gain_[lane]);
+    }
     std::array<Stereo, 4> band;
     for (int split = 0; split < 3; ++split) {
       band[split] = low_[split][1].process(low_[split][0].process(input));
@@ -112,12 +118,7 @@ class LR4Isolator {
     for (int lane = 0; lane < 4; ++lane) {
       output = output + band[lane] * gain_[lane];
     }
-    const auto mixed = dry + (output - dry) * wet_;
-    // The reconstructed bands carry crossover phase even at unity gain.
-    // Fade that path back to dry instead of switching phase in one sample.
-    wet_ = std::clamp(wet_ + (neutral ? -edgeStep_ : edgeStep_), 0.f, 1.f);
-    gain_ = target;
-    return mixed;
+    return output;
   }
 
  private:
@@ -128,7 +129,8 @@ class LR4Isolator {
     return std::abs(gain[0] - 1.f) < 1e-4f && std::abs(gain[1] - 1.f) < 1e-4f &&
            std::abs(gain[2] - 1.f) < 1e-4f && std::abs(gain[3] - 1.f) < 1e-4f;
   }
-  float edgeStep_ = 1, wet_ = 0;
+  float gainSlew_ = 1.f;
+  bool engaged_ = false;
 };
 
 enum class FilterMode { BYPASS, HPF, LPF, SPLIT_MID, LPF24 };
@@ -310,7 +312,7 @@ class DubEchoUnit {
     tap_ = samples(delaySeconds);
     slew_ = follow(.035f, rate);
     high_.prepare(rate, 280, Biquad::High);
-    low_.prepare(rate, 5500, Biquad::Low);
+    low_.prepare(rate, 3800, Biquad::Low);
   }
 
   Stereo process(Stereo preFaderSend, float delaySeconds, float feedback) {
@@ -353,6 +355,7 @@ class HallFreezeReverb {
       modulation_[index].prepare(.25f * index, .19f + .071f * index, rate);
     }
     high_.prepare(rate, 250, Biquad::High);
+    damp_.prepare(rate, 5800, Biquad::Low);
     attack_ = follow(.008f, rate);
     lastBeat_ = .5f;
     release_ = follow(.120f, rate);
@@ -384,7 +387,7 @@ class HallFreezeReverb {
       tailPeak = std::max({tailPeak, std::abs(internal), std::abs(next)});
     }
     if (tailPeak >= 5e-5f) tail_ = horizon_;
-    const auto wet = high_.process({.5f * (first + second - third - fourth), .5f * (first - second - third + fourth)});
+    const auto wet = damp_.process(high_.process({.5f * (first + second - third - fourth), .5f * (first - second - third + fourth)}));
     if (kickEnvelope == 0.f && kickEnv_ == 0.f) return wet;
     beatSec = std::clamp(beatSec, .25f, 1.25f);
     if (std::abs(beatSec - lastBeat_) > .001f) {
@@ -405,7 +408,7 @@ class HallFreezeReverb {
   std::array<int, 4> delay_{};
   std::array<float, 4> diffDelay_{};
   std::array<Oscillator, 4> modulation_{};
-  Biquad high_;
+  Biquad high_, damp_;
   float attack_ = 1, release_ = 1, freezeMix_ = 0, kickEnv_ = 0;
 };
 
@@ -463,44 +466,49 @@ class HarmonicNoiseRiser {
 };
 
 /**
- * vc110 "TRUE DJ" festival riser + tuned sub-impact.
+ * Project Maestro organic tension swell + subtle velvet air + smart sub-bloom.
  *
- * Three layers, all float32 and allocation-free after prepare():
- *  - stereo-decorrelated pink/white noise through a warm resonant band-pass
- *    swept 280 Hz -> 9.5 kHz at Q 2.8,
- *  - a key-tuned sine/octave harmonic pair rising one octave toward the
- *    incoming song's root pitch class, gently pumped to the beat grid,
- *  - an optional 70 -> 30 Hz exponential sub-impact (350 ms) on drop beat 1.
- *
- * The unit is auto-gain capped at -9 dBFS relative to the active deck
- * reference and bypasses completely (zero CPU) when inactive or finished.
+ * Replaces vc110/vc112's raw dual-sine siren and harsh decorrelated noise with:
+ *  - signal-derived harmonic freeze/wash captured from Deck A's own musical
+ *    content (high-passed > 320 Hz, diffused, swept through a warm Q=1.55 BPF),
+ *  - subtle correlated stereo velvet/pink air capped well below deck RMS
+ *    (-14 to -12 dBFS relative), softly breathing with the quarter-note pulse,
+ *  - 35 ms envelope slew on amount so risers never chop abruptly on a single sample,
+ *  - restrained tuned sub-bloom (68 -> 32 Hz, 280 ms) ONLY when triggered by the
+ *    planner for drumless landings without an existing kick transient.
  */
 class ClubRiserImpactUnit {
  public:
-  static constexpr float kImpactStartHz = 70.f;
-  static constexpr float kImpactEndHz = 30.f;
-  static constexpr float kImpactSeconds = .35f;
-  static constexpr float kCapLinear = .35481339f;  // -9 dBFS
+  static constexpr float kImpactStartHz = 68.f;
+  static constexpr float kImpactEndHz = 32.f;
+  static constexpr float kImpactSeconds = .28f;
+  static constexpr float kCapLinear = .28183829f;  // -11 dBFS max relative ceiling
 
   void prepare(float rate, int pitchClass) {
     rate_ = rate;
     const int key = std::clamp(pitchClass, 0, 11);
     rootHz_ = 261.62556f * std::exp2(float(key) / 12.f);
     levelSlew_ = follow(.035f, rate);
+    amountSlew_ = follow(.035f, rate);
     impactPitchDecay_ = std::exp(std::log(kImpactEndHz / kImpactStartHz) / (kImpactSeconds * rate));
     impactEnvDecay_ = std::exp(-4.605f / (kImpactSeconds * rate));
+    swellHpf_.prepare(rate, 320.0, Biquad::High);
+    swellDamp_.prepare(rate, 5200.0, Biquad::Low);
+    swellDelayL_ = std::max(16, int(std::lround(.0231f * rate)));
+    swellDelayR_ = std::max(16, int(std::lround(.0317f * rate)));
+    swellLineL_.prepare(size_t(swellDelayL_) + 2);
+    swellLineR_.prepare(size_t(swellDelayR_) + 2);
     reset();
   }
 
   void reset() {
     sample_ = 0;
     integrator_ = targetIntegrator_ = 0;
-    noiseLowL_ = noiseLowR_ = pinkL_ = pinkR_ = 0;
+    noiseLowM_ = noiseLowS_ = 0;
     bandL_ = bandR_ = {};
-    toneSin_ = toneSin2_ = 0;
-    toneCos_ = toneCos2_ = 1;
-    toneStepSin_ = toneStepSin2_ = 0;
-    toneStepCos_ = toneStepCos2_ = 1;
+    swellBandL_ = swellBandR_ = {};
+    swellActiveSamples_ = 0;
+    smoothAmount_ = 0.f;
     impactActive_ = false;
     impactSamples_ = 0;
     impactEnv_ = 0;
@@ -517,53 +525,74 @@ class ClubRiserImpactUnit {
 
   Stereo process(float amount, float progress, float beatPhase, bool impactTrigger,
                  float referenceLevel) {
-    if (amount <= 0.f && !impactActive_ && !impactTrigger) return {};
+    return process(Stereo{}, amount, progress, beatPhase, impactTrigger, referenceLevel);
+  }
+
+  Stereo process(Stereo sourceAudio, float amount, float progress, float beatPhase,
+                 bool impactTrigger, float referenceLevel) {
     amount = std::clamp(amount, 0.f, 1.f);
+    if (amount <= 0.f && smoothAmount_ < 1e-4f && !impactActive_ && !impactTrigger && swellActiveSamples_ == 0) {
+      smoothAmount_ = 0.f;
+      return {};
+    }
     progress = std::clamp(progress, 0.f, 1.f);
     beatPhase = beatPhase - std::floor(beatPhase);
     const float targetLevel = std::clamp(referenceLevel, 0.f, 1.f);
     if (!levelPrimed_) { level_ = targetLevel; levelPrimed_ = true; }
     level_ += levelSlew_ * (targetLevel - level_);
+    smoothAmount_ += amountSlew_ * (amount - smoothAmount_);
+    if (smoothAmount_ < 1e-5f && amount == 0.f) smoothAmount_ = 0.f;
 
-    // Swept resonant band-pass coefficient (control-rate tan, audio-rate slew).
+    // Warm resonant BPF sweep (340 Hz -> 5.0 kHz at musical Q = 1.55).
     if ((sample_ & 7) == 0) {
-      const float hz = 280.f * std::exp2(progress * 5.08496f);  // log2(9500/280)
+      const float hz = 340.f * std::exp2(progress * 3.878f);  // log2(5000/340)
       targetIntegrator_ = std::tan(float(kPi) * std::min(hz, .45f * rate_) / rate_);
     }
     integrator_ += .004f * (targetIntegrator_ - integrator_);
 
+    // 1. Signal-derived harmonic freeze/swell from Deck A's own timbre.
+    Stereo swell{};
+    const bool hasSource = sourceAudio.peak() > 1e-6f;
+    if (hasSource && smoothAmount_ > 1e-4f) {
+      swellActiveSamples_ = int(std::lround(.6f * rate_));
+    } else if (swellActiveSamples_ > 0) {
+      --swellActiveSamples_;
+    }
+    if (swellActiveSamples_ > 0) {
+      const Stereo hpSrc = swellHpf_.process(sourceAudio);
+      const float tapL = swellLineL_.read(swellDelayL_);
+      const float tapR = swellLineR_.read(swellDelayR_);
+      const Stereo damped = swellDamp_.process({tapL, tapR});
+      const float fb = .76f;
+      const float feed = smoothAmount_ * (hasSource ? .45f : 0.f);
+      // Cross-coupled stereo wash creates wide, non-metallic harmonic shimmer.
+      swellLineL_.push(flush(hpSrc.left * feed + softClip(damped.right) * fb));
+      swellLineR_.push(flush(hpSrc.right * feed + softClip(damped.left) * fb));
+      const float sL = band(swellBandL_, damped.left);
+      const float sR = band(swellBandR_, damped.right);
+      const float mid = .5f * (sL + sR);
+      const float side = .5f * (sL - sR) * (1.f + .45f * progress);
+      swell = {mid + side, mid - side};
+    }
+
+    // 2. Subtle correlated stereo velvet/pink air (breathes with the beat).
     rngL_ ^= rngL_ << 13; rngL_ ^= rngL_ >> 17; rngL_ ^= rngL_ << 5;
     rngR_ ^= rngR_ << 13; rngR_ ^= rngR_ >> 17; rngR_ ^= rngR_ << 5;
-    const float whiteL = float(rngL_ >> 8) * (1.f / 8388608.f) - 1.f;
-    const float whiteR = float(rngR_ >> 8) * (1.f / 8388608.f) - 1.f;
-    noiseLowL_ += .05f * (whiteL - noiseLowL_);
-    noiseLowR_ += .05f * (whiteR - noiseLowR_);
-    pinkL_ = .62f * whiteL + .38f * noiseLowL_;
-    pinkR_ = .62f * whiteR + .38f * noiseLowR_;
-    const float bandL = band(bandL_, pinkL_);
-    const float bandR = band(bandR_, pinkR_);
+    const float whiteM = float(rngL_ >> 8) * (1.f / 8388608.f) - 1.f;
+    const float whiteS = float(rngR_ >> 8) * (1.f / 8388608.f) - 1.f;
+    noiseLowM_ += .06f * (whiteM - noiseLowM_);
+    noiseLowS_ += .06f * (whiteS - noiseLowS_);
+    const float pinkM = .45f * whiteM + .55f * noiseLowM_;
+    const float pinkS = .45f * whiteS + .55f * noiseLowS_;
+    const float airInL = .82f * pinkM + .18f * pinkS;
+    const float airInR = .82f * pinkM - .18f * pinkS;
+    const float bandL = band(bandL_, airInL);
+    const float bandR = band(bandR_, airInR);
+    const float pump = .74f + .26f * beatPhase;
+    const float noiseGain = smoothAmount_ * (.12f + .18f * progress) * pump;
+    const float swellGain = smoothAmount_ * (.55f + .50f * progress);
 
-    // Harmonic pitch riser: root -> octave up toward the incoming key.
-    if ((sample_ & 31) == 0) {
-      const float f0 = rootHz_ * std::exp2(progress);
-      setStep(f0, rate_, toneStepSin_, toneStepCos_);
-      setStep(f0 * 2.f, rate_, toneStepSin2_, toneStepCos2_);
-    }
-    rotate(toneSin_, toneCos_, toneStepSin_, toneStepCos_);
-    rotate(toneSin2_, toneCos2_, toneStepSin2_, toneStepCos2_);
-    if ((sample_ & 1023) == 0) {
-      const float norm = 1.5f - .5f * (toneSin_ * toneSin_ + toneCos_ * toneCos_);
-      toneSin_ *= norm; toneCos_ *= norm;
-      const float norm2 = 1.5f - .5f * (toneSin2_ * toneSin2_ + toneCos2_ * toneCos2_);
-      toneSin2_ *= norm2; toneCos2_ *= norm2;
-    }
-    const float pump = .62f + .38f * beatPhase;  // breathes against the kick
-    const float noiseGain = amount * (.16f + .20f * progress);
-    const float toneGain = amount * (.045f + .075f * progress) * pump;
-    const float toneL = (toneSin_ + .42f * toneSin2_) * toneGain;
-
-    // Tuned sub-impact on drop beat 1: 70 -> 30 Hz over 350 ms, sine starts
-    // at zero phase so the hit has no leading click.
+    // 3. Restrained tuned sub-bloom (only triggered for drumless landings).
     if (impactTrigger) {
       impactActive_ = true;
       impactSamples_ = 0;
@@ -583,7 +612,7 @@ class ClubRiserImpactUnit {
         const float norm = 1.5f - .5f * (impactSin_ * impactSin_ + impactCos_ * impactCos_);
         impactSin_ *= norm; impactCos_ *= norm;
       }
-      impact = impactSin_ * impactEnv_ * .85f;
+      impact = softClip(impactSin_ * 1.15f) * impactEnv_ * .55f;
       impactHz_ *= impactPitchDecay_;
       impactEnv_ *= impactEnvDecay_;
       if (++impactSamples_ >= int(std::lround(kImpactSeconds * rate_))) {
@@ -591,14 +620,10 @@ class ClubRiserImpactUnit {
       }
     }
 
-    // Reserve headroom for the bounded noise, both tones and sub-impact before
-    // synthesis. Per-sample peak normalization flattened the impact's sine and
-    // made quiet deck references produce more distortion, not quieter FX.
-    constexpr float maximumLayers = .36f + 1.42f * .12f + .85f;
+    constexpr float maximumLayers = .30f + 1.05f + .55f;
     const float gain = kCapLinear * level_ / maximumLayers;
-    Stereo output{bandL * noiseGain + toneL + impact,
-                  bandR * noiseGain + toneL + impact};
-    output = output * gain;
+    Stereo output{(bandL * noiseGain + swell.left * swellGain + impact) * gain,
+                  (bandR * noiseGain + swell.right * swellGain + impact) * gain};
     if (!std::isfinite(output.left) || !std::isfinite(output.right)) output = {};
     ++sample_;
     return output;
@@ -608,7 +633,7 @@ class ClubRiserImpactUnit {
   struct BandState { float band = 0, low = 0; };
 
   float band(BandState& state, float input) {
-    constexpr float kRiserDamping = 1.f / 2.8f;  // Q = 2.8
+    constexpr float kRiserDamping = 1.f / 1.55f;  // warm Q = 1.55
     const float gg = 1 + integrator_ * integrator_;
     const float drive = state.band + integrator_ * (input - state.low);
     const float feedback = integrator_ * kRiserDamping;
@@ -631,18 +656,59 @@ class ClubRiserImpactUnit {
   }
 
   float rate_ = 48000, rootHz_ = 261.62556f, levelSlew_ = 1, level_ = 0;
+  float amountSlew_ = 1, smoothAmount_ = 0;
   float integrator_ = 0, targetIntegrator_ = 0;
-  BandState bandL_, bandR_;
-  float noiseLowL_ = 0, noiseLowR_ = 0, pinkL_ = 0, pinkR_ = 0;
+  BandState bandL_, bandR_, swellBandL_, swellBandR_;
+  Biquad swellHpf_, swellDamp_;
+  Delay<float> swellLineL_, swellLineR_;
+  int swellDelayL_ = 16, swellDelayR_ = 16, swellActiveSamples_ = 0;
+  float noiseLowM_ = 0, noiseLowS_ = 0;
   uint32_t rngL_ = 0x9e3779b9u, rngR_ = 0x85ebca6bu;
   uint32_t sample_ = 0;
-  float toneSin_ = 0, toneCos_ = 1, toneStepSin_ = 0, toneStepCos_ = 1;
-  float toneSin2_ = 0, toneCos2_ = 1, toneStepSin2_ = 0, toneStepCos2_ = 1;
   bool impactActive_ = false;
   int impactSamples_ = 0;
   float impactEnv_ = 0, impactHz_ = kImpactStartHz, impactPitchDecay_ = 1, impactEnvDecay_ = 1;
   float impactSin_ = 0, impactCos_ = 1, impactStepSin_ = 0, impactStepCos_ = 1;
   bool levelPrimed_ = false;
+};
+
+/**
+ * Transparent club console bus glue (1.5:1 soft-knee RMS compressor, max 1.5 dB GR).
+ * Keeps overlapping tracks seated in one shared room without audible pumping.
+ */
+class MaestroBusGlue {
+ public:
+  void prepare(double rate) {
+    attack_ = follow(.025, rate);
+    release_ = follow(.110, rate);
+    gainSlew_ = follow(.015, rate);
+    envSq_ = 0.f;
+    target_ = 1.f;
+    gain_ = 1.f;
+    sample_ = 0;
+  }
+
+  Stereo process(Stereo input) {
+    const float pwr = .5f * (input.left * input.left + input.right * input.right);
+    envSq_ += (pwr > envSq_ ? attack_ : release_) * (pwr - envSq_);
+    if ((sample_++ & 15u) == 0u) {
+      constexpr float kThresholdSq = .04f;  // (-14 dBFS)^2
+      constexpr float kMinGain = .841395f;  // -1.5 dB maximum GR
+      if (envSq_ > kThresholdSq) {
+        // 1.5:1 ratio on RMS => (thresholdSq / envSq)^(1/6)
+        target_ = std::max(kMinGain, std::pow(kThresholdSq / envSq_, 1.f / 6.f));
+      } else {
+        target_ = 1.f;
+      }
+    }
+    gain_ += gainSlew_ * (target_ - gain_);
+    return input * gain_;
+  }
+
+ private:
+  float attack_ = 1.f, release_ = 1.f, gainSlew_ = 1.f;
+  float envSq_ = 0.f, target_ = 1.f, gain_ = 1.f;
+  uint32_t sample_ = 0;
 };
 
 

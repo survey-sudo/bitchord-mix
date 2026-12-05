@@ -211,7 +211,7 @@ class NativeAcousticRepairTest {
         val a = ClubEngineCurves(result, move).rackLanes(DeckTarget.OUT).first { it.kind == Vc109LaneKind.LR4_LOW_GAIN }
         val b = ClubEngineCurves(result, move).rackLanes(DeckTarget.IN).first { it.kind == Vc109LaneKind.LR4_LOW_GAIN }
         for (i in a.timesSec.indices) assertEquals(1f, a.values[i] * a.values[i] + b.values[i] * b.values[i], .00001f)
-        assertTrue(1.99 in a.timesSec && 2.01 in a.timesSec)
+        assertTrue(a.timesSec.any { kotlin.math.abs(it - 1.982) < .002 } && a.timesSec.any { kotlin.math.abs(it - 2.018) < .002 })
     }
 
     @Test fun g3KeepsOnlyAvailableBassOpen() {
@@ -234,18 +234,19 @@ class NativeAcousticRepairTest {
         val initial = plan()
         var probes = 0
         val result = AcousticMixVerifier.verifyWithRepair(request(), initial, AcousticProbeProvider { _, candidate ->
-            assertEquals(initial, candidate)
             probes++
-            probe(candidate) { time, row -> if (time in 1_000..2_000) row[13] = -22.0 }
+            // Closed-loop re-verification: first probe observes the hole; second probe
+            // observes the repaired candidate with bounded energyGain applied.
+            val lifted = candidate.choreography?.energyGain?.any { it.mixMs in 1_000..2_000 && it.gainDb > 0 } == true
+            probe(candidate) { time, row -> if (time in 1_000..2_000) row[13] = if (lifted) -17.5 else -22.0 }
         })
         val report = assertNotNull(result.acousticVerification)
         val move = assertNotNull(result.choreography)
-        assertEquals(1, probes)
+        assertEquals(2, probes)
         assertEquals(1, report.repairPasses)
-        assertEquals(setOf(AcousticHardDefect.ENERGY_HOLE), report.hardDefects)
-        assertFalse(report.passed, "Gain calibration is not fresh PCM evidence")
+        assertTrue(report.passed, "Closed-loop re-verification confirms the repaired audio")
         assertTrue(move.energyGain.any { it.mixMs in 1_000..2_000 && it.gainDb > 0 })
-        assertTrue(move.energyGain.all { it.gainDb <= 11.0 })
+        assertTrue(move.energyGain.all { it.gainDb <= 3.5 })
         assertEquals(initial, result.copy(choreography = initial.choreography, acousticVerification = null))
     }
 
@@ -287,7 +288,8 @@ class NativeAcousticRepairTest {
         assertAdvisory(AcousticGate.G6_HARMONY, initial = result) { _, row -> row[12] = .8 }
         val high = ClubEngineCurves(result, result.choreography!!).rackLanes(DeckTarget.OUT)
             .first { it.kind == Vc109LaneKind.LR4_HIGH_MID_GAIN }
-        assertEquals(0f, high.values[high.timesSec.indexOf(.020)])
+        assertTrue(high.values.first() == 1f && high.values.last() == 0f)
+        assertTrue(high.values.any { it in .05f..0.95f }, "Maestro uses smooth S-curve melody carving instead of a 20 ms step")
     }
 
     @Test fun gridWarningKeepsFestivalMoveAndCannotReviveBannedFallbacks() {

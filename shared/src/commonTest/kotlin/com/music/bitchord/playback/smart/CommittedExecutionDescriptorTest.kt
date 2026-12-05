@@ -135,6 +135,33 @@ class CommittedExecutionDescriptorTest {
     }
 
     @Test
+    fun polyrhythmicBridgeNamesTheRatioItSpans() {
+        fun bridge(out: Int, inc: Int) = describeCommitted(
+            dryFacts("F10", "Polyrhythmic Drop Bridge", technique = DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE)
+                .copy(outgoingBpm = out, incomingBpm = inc),
+        ).honestMoveName
+        assertEquals("3:2 Riser Drop · Native", bridge(84, 126))
+        assertEquals("3:4 Riser Drop · Native", bridge(120, 90))
+        assertEquals("Half/Double-Time Riser Drop · Native", bridge(70, 140))
+        assertEquals("Polyrhythmic Bridge · Native", bridge(100, 118))
+    }
+
+    @Test
+    fun vocalCarryAndLoopRollKeepTheirOwnNames() {
+        val hero = { technique: DjTechnique ->
+            describeCommitted(
+                dryFacts("C4", "Crossfade", technique = technique)
+                    .copy(usingNoStemVariant = false, rendererTier = RendererTier.HERO_TIER1, stemCount = 4),
+            ).honestMoveName
+        }
+        assertEquals("Vocal Relay · 4-Stem", hero(DjTechnique.VOCAL_RELAY))
+        assertEquals("Instrumental Bed · 4-Stem", hero(DjTechnique.INSTRUMENTAL_BED))
+        assertEquals("Loop-Roll Drop Slam · Native", hero(DjTechnique.LOOP_ROLL_DROP_SLAM))
+        // Without stems a vocal relay must not borrow another stem move's name or turn generic.
+        assertEquals("Phrase Ride · LR4 EQ", describeCommitted(dryFacts("C4", "Crossfade", technique = DjTechnique.VOCAL_RELAY)).honestMoveName)
+    }
+
+    @Test
     fun liveCountdownAndPortfolioCycle() {
         val countdown = describeCommitted(
             CommittedExecutionFacts(
@@ -159,7 +186,7 @@ class CommittedExecutionDescriptorTest {
         val bridge = describeCommitted(
             dryFacts("F10", "Echo", technique = DjTechnique.POLYRHYTHMIC_ECHO_LOCK).copy(outgoingBpm = 86, incomingBpm = 126),
         )
-        assertEquals("86 → 126 BPM · 3:2 Riser Drop", bridge.tempoKeyStrategy)
+        assertEquals("86 → 126 BPM · 3:2 Echo Lock", bridge.tempoKeyStrategy)
         val ramp = describeCommitted(
             dryFacts("F8", "Double Drop", technique = DjTechnique.APPROACH_TEMPO_RAMP).copy(outgoingBpm = 124, incomingBpm = 126),
         )

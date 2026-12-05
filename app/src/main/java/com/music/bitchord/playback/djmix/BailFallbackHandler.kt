@@ -148,13 +148,11 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost) {
         failedPlan: TransitionPlanV1?,
     ) {
         with(host) {
-            if (AppSettings.automixDjLevel.value == com.music.bitchord.playback.smart.choreo.DjLevel.FESTIVAL) {
-                classicFallbackReason = "festival_requires_native:$reason"
-                plannedTransition = null
-                AppSettings.smartTransitionWindow.value = null
-                player.pauseAtEndOfMediaItems = false
-                return
-            }
+            // Festival prefers native craft whenever prepared, but a prep failure never means
+            // dead air: it takes the same matched-loudness / phrase-aligned handover as the
+            // other levels, labelled as a Tier 3 safe fallback.
+            val festivalTier3 = AppSettings.automixDjLevel.value == com.music.bitchord.playback.smart.choreo.DjLevel.FESTIVAL
+            if (festivalTier3) classicFallbackReason = festivalTier3Reason(reason)
             val posMs = player.currentPosition.coerceAtLeast(0L)
             val reasonKey = "${currentItem.mediaId}->${nextItem.mediaId}|$scrubEpoch|$reason"
             if (reasonKey != lastFallbackLogKey) {
@@ -167,6 +165,7 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost) {
                         "inId" to nextItem.mediaId,
                         "stage" to "consider-smart",
                         "rendererAvailable" to LoopMixRenderer.available,
+                        "festivalTier3" to festivalTier3,
                     ),
                 )
             }
@@ -199,8 +198,9 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost) {
             }
             if (decision.matchedLoudnessCrossfade) {
                 check(decision.overlapMs in 0L..MatchedLoudnessHandover.MAX_CROSSFADE_MS)
-                classicFallbackReason =
-                    "matched-loudness:${decision.overlapMs}ms:${decision.loudnessTrimDb}dB:$reason"
+                classicFallbackReason = tier3Labelled(
+                    festivalTier3, "matched-loudness:${decision.overlapMs}ms:${decision.loudnessTrimDb}dB:$reason",
+                )
             }
             lastSmartPlan = decision.plan
             lastSmartPlanStartMs = decision.startMs
@@ -435,14 +435,9 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost) {
         reason: String,
     ): Boolean {
         with(host) {
-            if (AppSettings.automixDjLevel.value == com.music.bitchord.playback.smart.choreo.DjLevel.FESTIVAL) {
-                classicFallbackReason = "festival_requires_native:$reason"
-                plannedTransition = null
-                AppSettings.smartTransitionWindow.value = null
-                player.pauseAtEndOfMediaItems = false
-                return false
-            }
-            classicFallbackReason = reason
+            val level = AppSettings.automixDjLevel.value
+            val festivalTier3 = level == com.music.bitchord.playback.smart.choreo.DjLevel.FESTIVAL
+            classicFallbackReason = tier3Labelled(festivalTier3, reason)
             AutomixTelemetry.event(
                 "mix.classic.reason",
                 mapOf(
@@ -450,9 +445,9 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost) {
                     "outId" to outItem.mediaId,
                     "inId" to inItem.mediaId,
                     "stage" to "watchdog-emergency",
+                    "festivalTier3" to festivalTier3,
                 ),
             )
-            val level = AppSettings.automixDjLevel.value
             val outAnalysis = analysisFor(outItem).also { outgoingAnalysis = it }
             val inAnalysis = analysisFor(inItem).also { incomingAnalysis = it }
             val bothAnalyzed = outAnalysis.isUsable && inAnalysis.isUsable
@@ -479,8 +474,9 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost) {
                 return false
             }
             if (decision.matchedLoudnessCrossfade) {
-                classicFallbackReason =
-                    "matched-loudness:${decision.overlapMs}ms:${decision.loudnessTrimDb}dB:$reason"
+                classicFallbackReason = tier3Labelled(
+                    festivalTier3, "matched-loudness:${decision.overlapMs}ms:${decision.loudnessTrimDb}dB:$reason",
+                )
                 lastFireFallbackReason = reason
                 lastSmartPlan = decision.plan
                 lastSmartPlanStartMs = player.currentPosition
@@ -590,6 +586,11 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost) {
     private fun forbiddenClubGapless(outgoing: TrackAnalysis, incoming: TrackAnalysis, overlapMs: Long): Boolean =
         AppSettings.automixDjLevel.value == com.music.bitchord.playback.smart.choreo.DjLevel.CLUB && overlapMs <= 300 &&
             minOf(outgoing.beatConfidence, incoming.beatConfidence) >= .30
+
+    private fun festivalTier3Reason(reason: String) = "festival_tier3_safe_fallback:$reason"
+
+    private fun tier3Labelled(festivalTier3: Boolean, reason: String) =
+        if (festivalTier3) festivalTier3Reason(reason) else reason
 
     /** vc110: the last-resort crossfade is always long enough to be musical, per mode. */
     private fun levelCrossfadeMs(): Long = when (AppSettings.automixDjLevel.value) {

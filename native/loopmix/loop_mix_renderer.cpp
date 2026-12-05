@@ -45,10 +45,10 @@ inline int microLoopSeamSamples(double sampleRate, double seamMs) {
   return std::max(1, int(std::lround(safeMs * 0.001 * sampleRate)));
 }
 
-/** vc110 wet bus ceiling: -7 dB below the dry deck reference. */
-constexpr float kWetBusCeilingLinear = .19952623f;
-/** -6 dB incoming beat-1 kick ducking on the wet bus. */
-constexpr float kWetKickDuckLinear = .49881277f;
+/** Maestro post-fader wet bus ceiling: -6 dB relative to slow-decaying pre-cut reference. */
+constexpr float kWetBusCeilingLinear = .25118864f;
+/** -3.5 dB incoming beat-1 kick ducking on the wet bus (warm breath without pumping). */
+constexpr float kWetKickDuckLinear = .33165f;
 
 /** Start (mix seconds) for Echo's final positive-to-zero send release. */
 double echoWetRetireStart(const Envelope& sendEnv, const Envelope& gainEnv, double stopAt, bool runOn) {
@@ -533,15 +533,20 @@ int64_t Deck::sampleAtEffective(int64_t unwrapped) const {
   return (index >= 0 && index < int64_t(std::min(left.size(), right.size()))) ? index : -1;
 }
 
-int64_t Deck::loopEndAt(double mixSec) const {
-  if (!clubRoll) return loopRoll && effectiveLoopEnd > loopStart ? effectiveLoopEnd : loopEnd;
-  if (mixSec < rollStartMixSec || mixSec >= rollReleaseMixSec) return loopEnd;
+double Deck::rollWindowBeatsAt(double mixSec) const {
+  if (!clubRoll || mixSec < rollStartMixSec || mixSec >= rollReleaseMixSec || rollBeatSec <= 1e-6) return 4.0;
   const double beats = (mixSec - rollStartMixSec) / rollBeatSec;
   const double remaining = rollTotalBeats - beats;
-  const double window = rollScheduleBeats.empty() ?
+  return rollScheduleBeats.empty() ?
       (remaining <= 1 ? .5 : remaining <= 2 ? 1 : remaining <= 4 ? 2 : 4) :
       rollScheduleBeats[std::min(rollScheduleBeats.size() - 1, size_t(std::max(0.,
           beats * rollScheduleBeats.size() / std::max(1e-6, rollTotalBeats))))];
+}
+
+int64_t Deck::loopEndAt(double mixSec) const {
+  if (!clubRoll) return loopRoll && effectiveLoopEnd > loopStart ? effectiveLoopEnd : loopEnd;
+  if (mixSec < rollStartMixSec || mixSec >= rollReleaseMixSec) return loopEnd;
+  const double window = rollWindowBeatsAt(mixSec);
   return std::clamp(clubRollSource + int64_t(std::llround(clubRollBeatSamples * window)),
       clubRollSource + 1, clubRollLimit);
 }
@@ -934,7 +939,7 @@ void Renderer::prepareVc108() {
     }
     if (vc108Active_ || probeActive_) vc108Deck_[index].resize(mixLeft_.size());
     if (probeActive_) probeDrums_[index].assign(mixLeft_.size(), {});
-    if (config.isolatorEnabled || deck.dynamicLr4) fx.isolator.prepare(sampleRate_, config.bandGains);
+    if (config.isolatorEnabled || deck.dynamicLr4) fx.isolator.prepare(sampleRate_, config.bandGains, true);
     fx.riser.prepare(sampleRate_, config.riserPitchClass);
     fx.rollSourcePower = fx.rollDryPower = fx.rollRiserPower = 0;
     if (config.filterMode != vc108::FilterMode::BYPASS) {
@@ -948,10 +953,39 @@ void Renderer::prepareVc108() {
   vc108Kick_.prepare(sampleRate_, 150, vc108::Biquad::Low);
   vc108Presence_.prepare(sampleRate_, 2200, vc108::Biquad::Band, .7);
   vc108Unmask_.prepare(sampleRate_);
-  wetDryPower_ = wetPower_ = wetCrossPower_ = wetKick_ = 0;
+  vc108BusGlue_.prepare(sampleRate_);
+  // Native PCM Sub-Impact Guard: if Deck B's landing already carries real sub-bass
+  // energy (<120 Hz > -24 dBFS) in the first 200 ms, suppress synthetic sub-bloom
+  // so it never collides with a mastered EDM/hip-hop/K-pop drop kick.
+  if (vc108Active_ && vc108Config_.decks[0].riserImpactEnabled && !decks_[1].left.empty()) {
+    const int64_t impactFrame = vc108Config_.decks[0].riserImpactFrame >= 0
+        ? vc108Config_.decks[0].riserImpactFrame : vc108Config_.decks[0].riserEndFrame;
+    const double bPos = decks_[1].playbackPosition(double(std::max<int64_t>(0, impactFrame)));
+    const int64_t startIdx = std::clamp<int64_t>(int64_t(std::llround(bPos)), 0, int64_t(decks_[1].left.size()));
+    const int64_t scanFrames = std::min<int64_t>(int64_t(std::lround(.200 * sampleRate_)),
+        int64_t(decks_[1].left.size()) - startIdx);
+    if (scanFrames > 64) {
+      const float a = float(1.0 - std::exp(-2.0 * kPi * 120.0 / sampleRate_));
+      float lpL = 0.f, lpR = 0.f;
+      double sumSq = 0.0;
+      for (int64_t k = 0; k < scanFrames; ++k) {
+        lpL += a * (decks_[1].left[size_t(startIdx + k)] - lpL);
+        lpR += a * (decks_[1].right[size_t(startIdx + k)] - lpR);
+        sumSq += .5 * (double(lpL) * lpL + double(lpR) * lpR);
+      }
+      const double subRms = std::sqrt(sumSq / double(scanFrames));
+      if (subRms > 0.06) {
+        vc108Config_.decks[0].riserImpactEnabled = false;
+      }
+    }
+  }
+  wetDryPower_ = wetRefPower_ = wetPower_ = wetCrossPower_ = wetKick_ = 0;
   wetFollow_ = vc108::follow(.025, sampleRate_);
   wetRelease_ = vc108::follow(.15, sampleRate_);
+  wetRefRelease_ = vc108::follow(1.6, sampleRate_);
   wetKickRelease_ = vc108::follow(.09, sampleRate_);
+  faderScale_ = 1.f;
+  faderScaleSlew_ = vc108::follow(.008, sampleRate_);
   if (vc108Active_) vc108Limiter_.prepare(sampleRate_);
 }
 
@@ -1332,7 +1366,7 @@ void Renderer::mixVc108Returns(int64_t frame, int frames) {
   const double beatOne = incomingDeck.knotTimes.empty() ? 0 :
       (incomingDeck.heldStartup ? incomingDeck.activeStartFrame : incomingDeck.knotTimes.front()) / sampleRate_;
   const double gridBeatOne = beatPosAt(beatOne);
-  float faderScale = 1;
+  float targetFaderScale = 1.f;
   for (int sample = 0; sample < frames; ++sample) {
     const double time = double(frame + sample) / sampleRate_;
     if (sample % kControlFrames == 0) {
@@ -1342,13 +1376,14 @@ void Renderer::mixVc108Returns(int64_t frame, int frames) {
       downbeat = position >= 0 && barPhase * beat < .125 ? 1.f : 0.f;
       if (automateFaders) {
         const float out = decks_[0].gain.at(time), in = decks_[1].gain.at(time);
-        faderScale = out > 0.f && in > 0.f ? 1.f / std::max(1.f, std::sqrt(out * out + in * in)) : 1.f;
+        targetFaderScale = out > 0.f && in > 0.f ? 1.f / std::max(1.f, std::sqrt(out * out + in * in)) : 1.f;
       }
     }
+    faderScale_ += faderScaleSlew_ * (targetFaderScale - faderScale_);
+    const float faderScale = faderScale_;
     const auto& outgoing = vc108Deck_[0][sample];
     const auto& incoming = vc108Deck_[1][sample];
-    const bool rollWash = outgoing.rollReference.peak() > 0;
-    const auto reference = ((rollWash ? outgoing.rollReference : outgoing.dry) + incoming.dry) * faderScale;
+    const auto reference = (outgoing.dry + incoming.dry) * faderScale;
     vc108::Stereo dry, wet;
     const float kick = vc108Kick_.process(incoming.dry).peak();
     const float key = downbeat * std::min(1.f, kick * 32.f);
@@ -1357,7 +1392,7 @@ void Renderer::mixVc108Returns(int64_t frame, int frames) {
       const auto& config = vc108Config_.decks[index];
       const auto& input = vc108Deck_[index][sample];
       auto& fx = vc108Fx_[index];
-      const float dryGain = input.sendPower > 0.f ? std::sqrt(1.f - kWetBusCeilingLinear * input.sendPower) : 1.f;
+      const float dryGain = input.sendPower > 0.f ? std::sqrt(1.f - .16f * input.sendPower) : 1.f;
       dry = dry + input.dry * (dryGain * faderScale);
       wet = wet + input.auxWet;
       if (config.echoReturn > 0)
@@ -1371,17 +1406,20 @@ void Renderer::mixVc108Returns(int64_t frame, int frames) {
     const auto dot = [](vc108::Stereo a, vc108::Stereo b) { return a.left * b.left + a.right * b.right; };
     const float referencePower = dot(reference, reference);
     wetDryPower_ += (referencePower > wetDryPower_ ? wetFollow_ : wetRelease_) * (referencePower - wetDryPower_);
+    // Slow-decaying pre-cut loudness floor ensures post-fader echo and reverb
+    // tails glide freely across club breath pockets and drop cuts instead of
+    // choking to silence when dry faders drop to zero.
+    wetRefPower_ += (referencePower > wetRefPower_ ? wetFollow_ : wetRefRelease_) * (referencePower - wetRefPower_);
     wetPower_ += wetFollow_ * (dot(wet, wet) - wetPower_);
     wetCrossPower_ += wetFollow_ * (dot(dry, wet) - wetCrossPower_);
-    // During a roll the tuned wash replaces the removed dry spectrum. Capping
-    // it to the already high-passed/muted dry would recreate the energy hole.
-    const float wetCap = (rollWash ? 1.f : kWetBusCeilingLinear) * wetDryPower_;
+    const float wetAnchorPower = std::max(wetDryPower_, .85f * wetRefPower_);
+    const float wetCap = kWetBusCeilingLinear * wetAnchorPower;
     const float wetGain = wetPower_ > std::max(1e-20f, wetCap) ? std::sqrt(wetCap / wetPower_) : 1.f;
     const float mixPower = wetDryPower_ + wetPower_ * wetGain * wetGain + 2 * std::max(0.f, wetCrossPower_) * wetGain;
-    const float mixCap = 1.2589254f * wetDryPower_;
+    const float mixCap = 1.2589254f * std::max(wetDryPower_, .85f * wetRefPower_);
     const float correction = mixPower > std::max(1e-20f, mixCap) ? std::sqrt(mixCap / mixPower) : 1.f;
     const float energyGain = decks_[0].energyGain.empty() ? 1.f : decks_[0].energyGain.at(time);
-    const auto output = (dry + wet * wetGain) * (correction * energyGain);
+    const auto output = vc108BusGlue_.process((dry + wet * wetGain) * (correction * energyGain));
     mixLeft_[sample] = output.left;
     mixRight_[sample] = output.right;
   }
@@ -2252,10 +2290,22 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
           if (deck.rollBoostDb != 0.f) {
             g *= std::pow(10.f, (deck.rollBoostDb * uRoll) / 20.f);
           }
+          // Maestro perceptual loop-roll RMS compensation: rapid transient
+          // repetition (< 1 beat) raises perceived loudness; gently attenuate
+          // -0.8 dB per halving so the roll tightens in tension instead of
+          // screaming louder.
+          if (deck.clubRoll && deck.rollScheduleBeats.size() > 1) {
+            const double activeBeats = deck.rollWindowBeatsAt(tMix);
+            if (activeBeats < 1.0) {
+              const float compDb = float(std::max(-3.2, 0.8 * std::log2(std::max(0.0625, activeBeats))));
+              g *= std::pow(10.f, compDb / 20.f);
+            }
+          }
           if (deck.rollStopOnDownbeat) {
+            constexpr double kRollReleaseCosSec = 0.025;  // 25 ms smooth release into reverb tail
             const double remRoll = deck.rollReleaseMixSec - tMix;
-            if (remRoll < 0.001) {
-              g *= float(0.5 - 0.5 * std::cos(kPi * std::max(0.0, remRoll) / 0.001));
+            if (remRoll < kRollReleaseCosSec) {
+              g *= float(0.5 - 0.5 * std::cos(kPi * std::max(0.0, remRoll) / kRollReleaseCosSec));
             }
           }
         } else if (deck.rollStopOnDownbeat && tMix >= deck.rollReleaseMixSec) {
@@ -2380,7 +2430,10 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
         const bool activeSend = n >= silentFrames && frame + n >= deck.knotTimes.front() &&
             (tMix < deck.stopAt || deck.gracefulVocal);
         if (activeSend) {
-          const auto sendSource = vc108::Stereo{l, r} * cancel;
+          // Tap wet sends pre-HPF (from stretched srcL/srcR) so progressive roll/exit HPFs
+          // never starve the post-fader Dub Echo & Hall Reverb tail of musical body;
+          // both DubEchoUnit (280 Hz) and HallFreezeReverb (250 Hz) carry their own wet HPFs.
+          const auto sendSource = vc108::Stereo{srcL, srcR} * cancel;
           const float echo = club.echoReturn > 0 ? club.echoSend * (deck.echoSend.empty() ? 1.f :
               std::clamp(deck.echoSend.at(tMix), 0.f, 1.f)) : 0.f;
           const float hall = club.hallReturn > 0 ? club.hallSend * (deck.reverbSend.empty() ? 1.f :
@@ -2440,22 +2493,8 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
           const float beatPhase = float(double(clock % clubBeatFrames) / double(clubBeatFrames));
           const float reference = std::clamp(std::max(deck.level * cancel,
               0.5f * std::max(decks_[0].level, decks_[1].level)), 0.f, 1.f);
-          auto wash = clubFx.riser.process(riser, progress, beatPhase, impact, reference);
-          const bool rollWash = deck.clubRoll && deck.rollScheduleBeats.size() > 1 &&
-              club.filterMode == vc108::FilterMode::HPF && clock >= club.filterStartFrame &&
-              clock < club.riserEndFrame;
-          if (rollWash) {
-            sample.rollReference = vc108::Stereo{srcL, srcR} * (std::max(g, .91f * deck.level * cancel));
-            const auto power = [](vc108::Stereo value) { return .5f * (value.left * value.left + value.right * value.right); };
-            clubFx.rollSourcePower += wetFollow_ * (power(sample.rollReference) - clubFx.rollSourcePower);
-            clubFx.rollDryPower += wetFollow_ * (power(sample.dry) - clubFx.rollDryPower);
-            clubFx.rollRiserPower += wetFollow_ * (power(wash) - clubFx.rollRiserPower);
-            const float missing = std::max(0.f, .83f * clubFx.rollSourcePower - clubFx.rollDryPower);
-            const float gain = std::min(8.f, std::sqrt(missing / std::max(1e-10f, clubFx.rollRiserPower)));
-            wash = wash * gain;
-            const float cap = vc108::ClubRiserImpactUnit::kCapLinear * reference;
-            if (wash.peak() > cap) wash = wash * (cap / wash.peak());
-          }
+          // Maestro signal-derived swell + subtle velvet air (no 8x clipped noise hack).
+          const auto wash = clubFx.riser.process({srcL, srcR}, riser, progress, beatPhase, impact, reference);
           sample.auxWet = sample.auxWet + wash * cancel;
         }
       } else {

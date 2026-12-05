@@ -59,14 +59,14 @@ internal object MixUiProjection {
         )
         is MixState.Running -> activeUiState(
             phase = MixUiPhase.RUNNING,
-            chipText = "Mixing · ${state.plan.recipeName}",
+            chipText = "Mixing · ${moveLabel(state.plan)}",
             progressPct = state.progressPct.coerceIn(0, 100),
             plan = state.plan,
             rendererReady = true,
         )
         is MixState.HandingOver -> activeUiState(
             phase = MixUiPhase.HANDING_OVER,
-            chipText = "Mixing · ${state.plan.recipeName}",
+            chipText = "Mixing · ${moveLabel(state.plan)}",
             progressPct = 100,
             plan = state.plan,
             rendererReady = true,
@@ -94,6 +94,14 @@ internal object MixUiProjection {
             recipeName = state.plan?.recipeName,
             inspectorReason = state.message,
         )
+    }
+
+    /** Chip label for the committed move; a generic or blank recipe name falls back to the technique's own name. */
+    internal fun moveLabel(plan: TransitionPlanV1): String {
+        val name = plan.recipeName.trim()
+        val generic = name.isEmpty() || name.equals("crossfade", true) ||
+            name.startsWith("classic crossfade", true) || name.startsWith("recovery crossfade", true)
+        return if (generic) plan.choreography?.technique?.displayName ?: name else name
     }
 
     fun isRemixAllowed(plan: TransitionPlanV1?, positionMs: Long, config: MixMachineConfig): Boolean =
@@ -159,7 +167,7 @@ internal object MixUiProjection {
         val countdownSec = ((remainingMs + 999L) / 1000L).toInt().coerceAtLeast(1)
         return MixUiState(
             phase = phase,
-            chipText = "${plan.recipeName} in ${formatMmSs(countdownSec)}",
+            chipText = "${moveLabel(plan)} in ${formatMmSs(countdownSec)}",
             progressPct = 100,
             recipeName = plan.recipeName,
             countdownSec = countdownSec,
