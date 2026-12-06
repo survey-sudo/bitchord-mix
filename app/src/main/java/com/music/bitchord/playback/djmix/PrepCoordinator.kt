@@ -710,11 +710,18 @@ internal class PrepCoordinator(
 
         override fun onPlayerError(error: PlaybackException) {
             if (!callbackAdmission()) return
-            AutomixTelemetry.event("mix.error", mapOf("error" to error.message.orEmpty(), "phase" to phaseName))
+            val phase = phaseName
+            val message = error.message.orEmpty()
+            val ignoredIdle = phase == "IDLE" && when (mixExecutor.currentState()) {
+                is MixState.Armed, is MixState.Running, is MixState.HandingOver -> false
+                else -> true
+            }
+            AutomixTelemetry.event("mix.error", mapOf("error" to message, "phase" to phase, "ignoredIdle" to ignoredIdle))
+            if (ignoredIdle) return
             mixExecutor.dispatch(
                 MixEvent.RendererError(
                     FailureKind.RENDERER_RUNTIME_ERROR,
-                    error.message.orEmpty(),
+                    message,
                     recoverable = false,
                 ),
             )

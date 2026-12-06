@@ -1,12 +1,15 @@
 package com.music.bitchord.playback.djmix
 
+import androidx.media3.common.PlaybackException
 import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.DjLevel
+import com.music.bitchord.djmix.core.contracts.FailureKind
 import com.music.bitchord.djmix.core.contracts.TransitionGeometry
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.learning.TasteModel
 import com.music.bitchord.djmix.core.machine.MixEvent
 import com.music.bitchord.djmix.core.machine.MixState
+import com.music.bitchord.djmix.core.machine.MixStateKind
 import com.music.bitchord.djmix.core.machine.PairKey
 import com.music.bitchord.playback.djmix.diagnostics.FlagsSnapshot
 import com.music.bitchord.playback.djmix.diagnostics.TelemetryV3Writer
@@ -16,9 +19,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.lang.reflect.Proxy
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -26,6 +31,58 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 class MixExecutorPolicyAndSafetyTest {
+
+    @Test
+    fun soloPlayerErrorPreservesPreparingAndReadyMixes() {
+        val executor = MixExecutor(Adapter())
+        val bailCalls = mutableListOf<Boolean>()
+        val coordinator = errorCoordinator(executor, "IDLE", bailCalls)
+        try {
+            val preparing = executor.dispatch(MixEvent.NextKnown(PairKey("out", "in"))).first
+            assertTrue(preparing is MixState.Preparing)
+            coordinator.listener.onPlayerError(playerError())
+            assertSame(preparing, executor.currentState())
+            assertTrue(bailCalls.isEmpty())
+
+            val ready = prepareRenderer(executor)
+            coordinator.listener.onPlayerError(playerError())
+            assertSame(ready, executor.currentState())
+            assertTrue(bailCalls.isEmpty())
+        } finally {
+            executor.close()
+        }
+    }
+
+    @Test
+    fun playerErrorFailsAndBailsWhenControllerOrMachineIsMixing() {
+        val cases = listOf(
+            Triple("FADING", MixStateKind.READY, emptyList()),
+            Triple("LOOP_RUNNING", MixStateKind.READY, emptyList()),
+            Triple("IDLE", MixStateKind.ARMED, listOf(8_000L)),
+            Triple("IDLE", MixStateKind.RUNNING, listOf(8_000L, 10_000L)),
+            Triple("IDLE", MixStateKind.HANDING_OVER, listOf(8_000L, 10_000L, 11_000L)),
+        )
+        for ((phase, stateKind, ticks) in cases) {
+            val executor = MixExecutor(Adapter())
+            val bailCalls = mutableListOf<Boolean>()
+            val coordinator = errorCoordinator(executor, phase, bailCalls)
+            try {
+                executor.dispatch(MixEvent.NextKnown(PairKey("out", "in")))
+                prepareRenderer(executor)
+                ticks.forEach { executor.dispatch(MixEvent.Tick(it)) }
+                assertEquals(phase, stateKind, executor.currentState().stateKind)
+
+                val error = playerError()
+                coordinator.listener.onPlayerError(error)
+                val failed = executor.currentState() as MixState.Failed
+                assertEquals(FailureKind.RENDERER_RUNTIME_ERROR, failed.kind)
+                assertEquals(error.message, failed.message)
+                assertEquals(listOf(false), bailCalls)
+            } finally {
+                executor.close()
+            }
+        }
+    }
 
     @Test
     fun concurrentTasteOverridesAndDispatchKeepModelMapsSerializedAndCallbacksOutsideStateLock() {
@@ -312,6 +369,33 @@ class MixExecutorPolicyAndSafetyTest {
         executor.dispatch(MixEvent.RendererPrepared("plan-${preparing.generation}", preparing.generation))
         if (executor.currentState() is MixState.Ready) executor.dispatch(MixEvent.Tick(8_000L))
         if (executor.currentState() is MixState.Armed) executor.dispatch(MixEvent.Tick(10_000L))
+    }
+
+    private fun errorCoordinator(executor: MixExecutor, phase: String, bailCalls: MutableList<Boolean>): PrepCoordinator {
+        val host = Proxy.newProxyInstance(
+            PrepCoordinatorHost::class.java.classLoader,
+            arrayOf(PrepCoordinatorHost::class.java),
+        ) { _, method, args ->
+            when (method.name) {
+                "getMixExecutor" -> executor
+                "getPhaseName" -> phase
+                "bail" -> {
+                    bailCalls += args!!.single() as Boolean
+                    null
+                }
+                else -> error("Unexpected host call: ${method.name}")
+            }
+        } as PrepCoordinatorHost
+        return PrepCoordinator(host)
+    }
+
+    private fun playerError() = PlaybackException("Unexpected runtime error", null, PlaybackException.ERROR_CODE_UNSPECIFIED)
+
+    private fun prepareRenderer(executor: MixExecutor): MixState.Ready {
+        val frozen = plan(executor.currentState().generation)
+        executor.dispatch(MixEvent.PlanFrozen(frozen, frozen.generation))
+        executor.dispatch(MixEvent.RegionsReady(frozen.planId, frozen.generation))
+        return executor.dispatch(MixEvent.RendererPrepared(frozen.planId, frozen.generation)).first as MixState.Ready
     }
 
     private fun plan(
