@@ -703,6 +703,8 @@ sealed interface MixEvent {
         val planId: String? = null,
         val variantRevision: Long? = null,
         val tier: RendererTier? = null,
+        /** Actual failed native measurement; text-only infrastructure failures cannot reroll music. */
+        val rejectedPlan: TransitionPlanV1? = null,
     ) : MixEvent {
         override val eventKind: MixEventKind get() = MixEventKind.RENDERER_BUILD_REFUSED
     }

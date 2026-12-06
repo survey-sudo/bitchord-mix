@@ -11,6 +11,7 @@ import com.music.bitchord.djmix.core.contracts.DjTechnique
 import com.music.bitchord.djmix.core.contracts.EnergyGainPoint
 import com.music.bitchord.djmix.core.contracts.LyricPhraseSpan
 import com.music.bitchord.djmix.core.contracts.DeckTarget
+import com.music.bitchord.djmix.core.contracts.RenderGeometryV1
 import com.music.bitchord.djmix.core.contracts.StemKind
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.djmix.core.contracts.TempoGlideCurve
@@ -18,6 +19,8 @@ import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard
 import com.music.bitchord.djmix.core.recipes.ChoreoGuard
 import com.music.bitchord.djmix.core.recipes.ClubEngineCurves
+import com.music.bitchord.djmix.core.recipes.RecipeInterpreter
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -80,6 +83,7 @@ data class AcousticProbe(
     val sampleRateHz: Int,
     val windows: List<AcousticProbeWindow>,
     val source: AcousticProbeSource = AcousticProbeSource.CUSTOM,
+    val finalGeometry: RenderGeometryV1? = null,
 )
 
 fun interface AcousticProbeProvider {
@@ -147,7 +151,10 @@ internal fun TransitionPlanV1.incomingAt(ms: Double): Long {
         val advance = loops * length * ((ms - from) / (hold - from)).coerceIn(0.0, 1.0)
         return (start + advance % length).roundToLong()
     }
-    return frozenEntryMs + ((elapsed - hold).coerceAtLeast(0.0) * rate + settling).roundToLong()
+    val nudge = move?.incomingSourceNudgeMs ?: 0.0
+    val nudgeRamp = maxOf(20.0, abs(nudge) * 10 / rate)
+    val correction = nudge * ((ms - hold) / nudgeRamp).coerceIn(0.0, 1.0)
+    return frozenEntryMs + ((elapsed - hold).coerceAtLeast(0.0) * rate + settling - correction).roundToLong()
 }
 
 internal fun TransitionPlanV1.outgoingRhythmAt(ms: Double): Long {
@@ -186,7 +193,6 @@ object EnvelopeAcousticProbeProvider : AcousticProbeProvider {
         // The unified engine holds A at full level until the authored arrival.
         // A generic cosine fade predicted a 25 LU hole while B was still held.
         val curves = move?.takeIf { plan.recipeParams["clubEngine"] == 1.0 }?.let { ClubEngineCurves(plan, it) }
-            ?.takeIf { it.dropArrival || move?.nativeDrop == true || it.hold > (move?.approachSeconds ?: 0.0) }
         val outFader = curves?.fader(DeckTarget.OUT)
         val inFader = curves?.fader(DeckTarget.IN)
         val windows = (-1_000L until duration + 1_000L step 100).map { start ->
@@ -276,7 +282,7 @@ object AcousticMixVerifier {
         val unavailable = mutableSetOf<AcousticGate>()
         val metrics = mutableMapOf<String, Double>()
         val windows = probe.windows.filter { it.frameCount > 0 }.sortedBy { it.startFrame }
-        val nonFinitePcm = windows.any { w -> listOf(w.outgoingDryRms, w.incomingDryRms,
+        val nonFinitePcm = windows.filter { !native || it.contextFlag == 0.0 }.any { w -> listOf(w.outgoingDryRms, w.incomingDryRms,
             w.outgoingVocalRms, w.incomingVocalRms, w.outgoingSubBassRms, w.incomingSubBassRms,
             w.summedLufs, w.truePeakDbtp).any { !it.isFinite() } }
         val isolatedVocals = !request.preferNoStemVariant && listOf(DeckTarget.OUT, DeckTarget.IN).all { deck ->
@@ -299,6 +305,27 @@ object AcousticMixVerifier {
         }
         val preBaseline = meanLufs(pre) ?: meanLufs(post) ?: request.outTrack.integratedLufs.toDouble()
         val postBaseline = meanLufs(post) ?: meanLufs(pre) ?: request.inTrack.integratedLufs.toDouble()
+        val referencesA = windows.filter { it.contextFlag == 2.0 && it.summedLufs.isFinite() }.associateBy { it.startFrame }
+        val referencesB = windows.filter { it.contextFlag == 3.0 && it.summedLufs.isFinite() }.associateBy { it.startFrame }
+        val curves = move?.takeIf { plan.recipeParams["clubEngine"] == 1.0 }?.let { ClubEngineCurves(plan, it) }
+        val outFader = curves?.fader(DeckTarget.OUT)
+        val inFader = curves?.fader(DeckTarget.IN)
+        fun alignedBaseline(window: AcousticProbeWindow): Double? {
+            val t = (window.startFrame + window.frameCount / 2.0) * scale
+            val progress = ((t - plan.approachMs) / (duration - plan.approachMs).coerceAtLeast(1.0)).coerceIn(0.0, 1.0)
+            val a = outFader?.let { ChoreoGuard.evaluateLaneAt(it, t / 1000).toDouble() } ?: cos(progress * PI / 2)
+            val b = inFader?.let { ChoreoGuard.evaluateLaneAt(it, t / 1000).toDouble() } ?: sin(progress * PI / 2)
+            val ra = referencesA[window.startFrame]?.takeIf { it.frameCount == window.frameCount }
+            val rb = referencesB[window.startFrame]?.takeIf { it.frameCount == window.frameCount }
+            if (a * a + b * b < .0001) return (if (t < duration) ra else rb)?.summedLufs
+            if (a > .01 && ra == null || b > .01 && rb == null) return null
+            val recovery = move?.trimRecoverySeconds(plan.recipeParams["incomingBeatSec"] ?: beatMs / 1000)?.times(1000) ?: 0.0
+            val phase = if (recovery > 0) ((t - duration) / recovery).coerceIn(0.0, 1.0) else 1.0
+            val trim = (move?.deckBAutoTrimDb ?: 0f) * (1 - phase * phase * (3 - 2 * phase))
+            val powerA = ra?.let { 10.0.pow(it.summedLufs / 10) } ?: 0.0
+            val powerB = rb?.let { 10.0.pow((it.summedLufs + trim) / 10) } ?: 0.0
+            return 10 * log10(((powerA * a * a + powerB * b * b) / (a * a + b * b)).coerceAtLeast(1e-12))
+        }
         // A short overlap can have a long audible run-on/tempo recovery. Include
         // every actual master window, otherwise a 250ms pivot hides later holes.
         val energyDuration = if (native) maxOf(duration, windows.filter { it.contextFlag == 0.0 }
@@ -360,12 +387,16 @@ object AcousticMixVerifier {
         }
         val mix = windows.filter { (!native || it.contextFlag == 0.0) && it.startFrame * scale < energyDuration &&
             (it.startFrame + it.frameCount) * scale > 0.0 }
+        val alignedBaselines = if (native) mix.mapNotNull { w -> alignedBaseline(w)?.let { w.startFrame to it } }.toMap() else emptyMap()
+        var alignedEnergyWindows = 0
         var rollingFirst = 0
         val rollingEnergy = mix.mapIndexedNotNull { index, window ->
             val end = minOf((window.startFrame + window.frameCount) * scale, energyDuration)
             val start = maxOf(0.0, end - 400)
             var covered = 0.0
             var power = 0.0
+            var referencePower = 0.0
+            var referenceCovered = 0.0
             while (rollingFirst < index && (mix[rollingFirst].startFrame + mix[rollingFirst].frameCount) * scale <= start) rollingFirst++
             for (sampleIndex in rollingFirst..index) {
                 val sample = mix[sampleIndex]
@@ -373,23 +404,77 @@ object AcousticMixVerifier {
                     maxOf(start, sample.startFrame * scale)).coerceAtLeast(0.0)
                 covered += overlap
                 power += 10.0.pow(sample.summedLufs / 10) * overlap
+                alignedBaselines[sample.startFrame]?.let { baseline ->
+                    referencePower += 10.0.pow(baseline / 10) * overlap
+                    referenceCovered += overlap
+                }
             }
-            if (covered + scale < minOf(400.0, energyDuration)) null else
-                ((start + end) / 2) to (10 * log10((power / covered).coerceAtLeast(1e-12)) - baselineAt((start + end) / 2))
+            if (covered + scale < minOf(400.0, energyDuration)) null else {
+                val aligned = referenceCovered + scale >= covered
+                if (aligned) alignedEnergyWindows++
+                // Broad pre/post context remains diagnostic. It cannot establish
+                // an energy defect in a different source passage or post-FX tail.
+                if (native && !aligned) null else ((start + end) / 2) to
+                    (10 * log10((power / covered).coerceAtLeast(1e-12)) -
+                        if (aligned) 10 * log10((referencePower / covered).coerceAtLeast(1e-12)) else baselineAt((start + end) / 2))
+            }
         }
         val rollingDeltas = rollingEnergy.map { it.second }
         val dip = (-(rollingDeltas.minOrNull() ?: 0.0)).coerceAtLeast(0.0)
         val spike = (rollingDeltas.maxOrNull() ?: 0.0).coerceAtLeast(0.0)
+        // Compare adjacent beats everywhere, including the strike and first solo
+        // bars. Subtract natural source movement; no drop-attack exemption can
+        // hide an unexplained master-level step behind the 400 ms average.
+        val prefixMaster = DoubleArray(mix.size + 1)
+        val prefixReference = DoubleArray(mix.size + 1)
+        val prefixFrames = LongArray(mix.size + 1)
+        val prefixValid = LongArray(mix.size + 1)
+        for ((index, window) in mix.withIndex()) {
+            val reference = alignedBaselines[window.startFrame]
+            prefixMaster[index + 1] = prefixMaster[index] + 10.0.pow(window.summedLufs / 10) * window.frameCount
+            prefixReference[index + 1] = prefixReference[index] + (reference?.let { 10.0.pow(it / 10) } ?: 0.0) * window.frameCount
+            prefixFrames[index + 1] = prefixFrames[index] + window.frameCount
+            prefixValid[index + 1] = prefixValid[index] + if (reference != null) window.frameCount else 0
+        }
+        var localStep = 0.0
+        var localStepAt = 0.0
+        var localRise = 0.0
+        var localFall = 0.0
+        var before = 0
+        var after = 0
+        for (index in 1 until mix.size) {
+            val boundary = mix[index].startFrame * scale
+            while (before < index && mix[before].startFrame * scale < boundary - beatMs) before++
+            after = maxOf(after, index)
+            while (after < mix.size && (mix[after].startFrame + mix[after].frameCount) * scale <= boundary + beatMs) after++
+            fun residual(first: Int, last: Int): Double? {
+                val frames = prefixFrames[last] - prefixFrames[first]
+                if (frames * scale < .75 * beatMs || prefixValid[last] - prefixValid[first] != frames) return null
+                if (last <= first || (mix[last - 1].startFrame + mix[last - 1].frameCount - mix[first].startFrame) * scale > frames * scale + scale) return null
+                val reference = prefixReference[last] - prefixReference[first]
+                if (reference <= 1e-10 * frames) return null
+                return 10 * log10(((prefixMaster[last] - prefixMaster[first]) / reference).coerceAtLeast(1e-12))
+            }
+            val left = residual(before, index) ?: continue
+            val right = residual(index, after) ?: continue
+            localRise = maxOf(localRise, right - left)
+            localFall = minOf(localFall, right - left)
+            if (abs(right - left) > abs(localStep)) { localStep = right - left; localStepAt = boundary }
+        }
         // Raw <150 Hz cross-correlation follows syncopated kicks/808s, not the
         // metrical grid. Only analyzed beats/downbeat phase may describe lock.
-        val expectedLags = if (move?.beatMatched == true) gridKickLags(request, plan) else emptyList()
+        val expectedLags = if (move?.beatMatched == true) {
+            probe.finalGeometry?.let {
+                MusicalEventAlignment.beatLagsMs(plan, it, request.outTrack, request.inTrack, probe.sampleRateHz)
+            } ?: gridKickLags(request, plan)
+        } else emptyList()
         val lag = expectedLags.maxByOrNull { abs(it) }
         val lagSpread = if (expectedLags.size >= 2) expectedLags.max() - expectedLags.min() else 0.0
         // The pre-isolator onset taps measure absence too. Quiet/beatless sources
         // and non-beatmatched bridges have no kick-coincidence obligation.
         val kickApplicable = move?.beatMatched == true
         if (!foundBass) unavailable += AcousticGate.G3_SUB_BASS
-        if (rollingDeltas.isEmpty() || native && pre.isEmpty() && post.isEmpty()) unavailable += AcousticGate.G4_ENERGY
+        if (rollingDeltas.isEmpty()) unavailable += AcousticGate.G4_ENERGY
         if (kickApplicable && expectedLags.isEmpty()) unavailable += AcousticGate.G5_KICK_LOCK
         if (!foundHarmonic) unavailable += AcousticGate.G6_HARMONY
         if (!native && request.outTrack.lyricSpans.isEmpty() && request.lyricsOut.isEmpty() && request.outTrack.vocalPresence50fps.isEmpty()) {
@@ -410,15 +495,26 @@ object AcousticMixVerifier {
             "kickLockApplicable" to if (kickApplicable) 1.0 else 0.0, "kickLagObservations" to expectedLags.size.toDouble(),
             "harmonicRoughness" to maxRoughness, "harmonicClashMs" to longestHarmony,
             "preMixBaselineLufs" to preBaseline, "postMixBaselineLufs" to postBaseline,
+            "sourceAlignedEnergyWindows" to alignedEnergyWindows.toDouble(), "probeEndMs" to energyDuration,
+            "localExcessStepLu" to localStep, "localExcessStepAtMs" to localStepAt,
+            "localExcessRiseLu" to localRise, "localExcessFallLu" to localFall,
             "outSubBassDbfs" to db(mix.maxOfOrNull { it.outgoingSubBassRms } ?: 0.0),
             "inSubBassDbfs" to db(mix.maxOfOrNull { it.incomingSubBassRms } ?: 0.0),
             "truePeakDbtp" to peak)
+        if (native) {
+            val minimumEnd = maxOf(duration + (move?.tempoGlide?.settleSeconds ?: 0.0) * 1000,
+                RecipeInterpreter.landingTailEndSec(plan)?.times(1000) ?: duration,
+                duration + (move?.trimRecoverySeconds(plan.recipeParams["incomingBeatSec"] ?: beatMs / 1000) ?: 0.0) * 1000) + 4 * beatMs
+            metrics["minimumExpectedProbeEndMs"] = minimumEnd
+            metrics["minimumOutputScopeComplete"] = if (energyDuration + scale >= minimumEnd) 1.0 else 0.0
+        }
         if (lag != null) metrics["kickLagMs"] = lag
         val gates = mapOf(
             AcousticGate.G1_PHRASE to (!blocked || phraseEnd || isolatedVocals && (cutPeak <= -20 || breath)),
             AcousticGate.G2_DUAL_VOCAL to (longestVocal <= 400),
             AcousticGate.G3_SUB_BASS to (longestBass <= beatMs),
-            AcousticGate.G4_ENERGY to (!nonFinitePcm && dip <= 7.5 && spike <= 4.5 && peak <= -.95),
+            AcousticGate.G4_ENERGY to (AcousticGate.G4_ENERGY !in unavailable && !nonFinitePcm &&
+                dip <= 7.5 && spike <= 4.5 && localFall >= -7.5 && localRise <= 4.5 && peak <= -.95),
             AcousticGate.G5_KICK_LOCK to (!kickApplicable || lag != null && abs(lag) <= 15),
             AcousticGate.G6_HARMONY to (longestHarmony <= 2 * beatMs),
         )
@@ -426,6 +522,8 @@ object AcousticMixVerifier {
             if (measured && nonFinitePcm) add(AcousticHardDefect.NON_FINITE_PCM)
             if (AcousticGate.G4_ENERGY !in unavailable && dip > if (measured) 7.5 else 12.0) add(AcousticHardDefect.ENERGY_HOLE)
             if (AcousticGate.G4_ENERGY !in unavailable && spike > if (measured) 4.5 else 8.0) add(AcousticHardDefect.ENERGY_JUMP)
+            if (native && localRise > 4.5) add(AcousticHardDefect.ENERGY_JUMP)
+            if (native && localFall < -7.5) add(AcousticHardDefect.ENERGY_HOLE)
             if (measured && peak > -.95) add(AcousticHardDefect.CLIPPING)
         }
         val verdict = if (hardDefects.isNotEmpty()) AcousticVerdict.FAILED else AcousticVerdict.PASSED
@@ -435,10 +533,7 @@ object AcousticMixVerifier {
              rollingEnergy.map { (time, delta) -> EnergyGainPoint(time.roundToLong().coerceAtLeast(0),
                 when {
                     delta > 1.5 -> (1.0 - delta).coerceAtLeast(-6.0)
-                    delta < -5.0 -> {
-                        val safetyLift = ((-6.0 - delta) * .6).coerceIn(0.0, 3.0)
-                        (-3.5 - delta + safetyLift).coerceAtMost(11.0)
-                    }
+                    delta < -5.0 -> (-3.5 - delta).coerceAtMost(3.0)
                     else -> 0.0
                 }) }.distinctBy { it.mixMs }
              else emptyList()
@@ -456,8 +551,18 @@ object AcousticMixVerifier {
         else if (move?.beatMatched == true || move?.nativeDrop == true) 1.0 else .6
         val quality = (.18 * smoothness + .17 * harmony + .17 * phrase + .16 * vocals + .18 * loudness + .08 * diversity + .06 * excitement)
             .takeIf { it.isFinite() }?.coerceIn(0.0, 1.0) ?: 0.0
-        val trim = (request.outTrack.loudSectionP90Lufs - request.inTrack.loudSectionP90Lufs)
-            .takeIf { it.isFinite() }?.coerceIn(-9f, 9f)
+        val strike = (curves?.strike?.times(1000) ?: (plan.swapDownbeatMs - plan.frozenExitMs).toDouble())
+        fun near(items: Collection<AcousticProbeWindow>, start: Double, end: Double) =
+            items.filter { it.startFrame * scale >= start && (it.startFrame + it.frameCount) * scale <= end }
+        val localA = meanLufs(near(referencesA.values, maxOf(0.0, strike - 4 * beatMs), strike))
+        val localB = meanLufs(near(referencesB.values, strike, strike + 4 * beatMs))
+        val measuredTrim = if (localA != null && localB != null && localA > -45 && localB > -45) localA - localB else null
+        val trim = (measuredTrim ?: (request.outTrack.loudSectionP90Lufs - request.inTrack.loudSectionP90Lufs).toDouble())
+            .takeIf { it.isFinite() }?.coerceIn(-9.0, 9.0)?.toFloat()
+        if (measuredTrim != null) {
+            metrics["arrivalSourceLevelDeltaLu"] = -measuredTrim
+            metrics["arrivalTrimMeasured"] = 1.0
+        }
         return AcousticVerificationReport(gates, metrics.filterValues { it.isFinite() }, probe.source, unavailable,
             verdict = verdict, energyCorrection = energyCorrection,
             qualityScore = if (hardDefects.isNotEmpty()) 0.0 else if (gates[AcousticGate.G4_ENERGY] == false) minOf(quality, .5) else quality,
@@ -469,22 +574,30 @@ object AcousticMixVerifier {
         plan: TransitionPlanV1,
         provider: AcousticProbeProvider = request.acousticProbeProvider ?: EnvelopeAcousticProbeProvider,
     ): TransitionPlanV1 {
-        // One native render of the chosen musical candidate. Warnings cannot
-        // trigger repeated render/search loops or silently change its signature.
+        // One calibration, then one final native measurement. A recommendation
+        // is not evidence that the output which will play has been repaired.
         val report = verify(request, plan, provider)
         val move = plan.choreography ?: return plan.copy(acousticVerification = report)
         if (report.source != AcousticProbeSource.NATIVE_PCM || report.verdict == AcousticVerdict.NO_PROBE)
             return plan.copy(acousticVerification = report)
-        val trim = report.recommendedDeckBAutoTrimDb ?: move.deckBAutoTrimDb
+        val trim = report.recommendedDeckBAutoTrimDb?.takeIf { abs(it - move.deckBAutoTrimDb) >= .25f } ?: move.deckBAutoTrimDb
         val gains = report.energyCorrection.ifEmpty { move.energyGain }
         val tuned = move.copy(deckBAutoTrimDb = trim, energyGain = gains)
         val changed = tuned != move
-        return plan.copy(choreography = tuned, acousticVerification = report.copy(
-            repairsApplied = if (changed) listOf("Native loudness calibration: p90 deck trim, gentle ENERGY_GAIN, -1 dBTP rack ceiling") else emptyList(),
+        if (!changed) return plan.copy(acousticVerification = report.copy(repairPasses = 1))
+        val calibrated = plan.copy(choreography = tuned)
+        val final = try { verify(request, calibrated, provider) }
+        catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { null }
+        // If the re-probe failed, retain the known measurement and original
+        // candidate. Never attach an old safe report to unmeasured new gains.
+        if (final == null || final.source != AcousticProbeSource.NATIVE_PCM || final.verdict == AcousticVerdict.NO_PROBE ||
+            AcousticGate.G4_ENERGY in final.unavailableEvidence) return plan.copy(acousticVerification = report.copy(
+            repairPasses = 1, repairsApplied = listOf("Calibration discarded: final native probe unavailable")))
+        return calibrated.copy(acousticVerification = final.copy(
+            repairsApplied = listOf("Native arrival-source deck trim and bounded ENERGY_GAIN; final PCM remeasured"),
             repairPasses = 1,
-            // Hard defects remain visible until measured again. Applying a gain
-            // recommendation is not evidence that clipped/corrupt PCM is safe.
-            verdict = if (changed && report.passed) AcousticVerdict.REPAIRED else report.verdict))
+            verdict = if (final.passed) AcousticVerdict.REPAIRED else final.verdict))
     }
 
     private fun gridKickLags(request: PlannerRequest, plan: TransitionPlanV1): List<Double> {

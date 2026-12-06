@@ -54,6 +54,11 @@ object ScriptExecutionGuard {
             return choreography("frozen_beat_roll_unqualified")
         }
         geometryRefusal(script, plan)?.let { return it }
+        val eventGeometry = script.renderGeometry ?: return invalid("render_geometry_missing")
+        val eventAlignment = com.music.bitchord.djmix.core.planner.MusicalEventAlignment.evaluate(
+            plan, eventGeometry, script.sampleRateHz)
+        if (!eventAlignment.aligned) return invalid(
+            "frozen_strike_source_mismatch:out=${eventAlignment.outgoingErrorMs},in=${eventAlignment.incomingErrorMs}")
         val beatSec = (plan.barDurationMs / 4.0) / 1000.0
         val normalized = when (val result = validate(script, availableCapabilities, beatSec)) {
             is MixOutcome.Ok -> result.value

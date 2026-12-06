@@ -422,7 +422,7 @@ internal class PrepCoordinator(
                 if (outPort != null && inPort != null && outPort.outArm == null) {
                     val player = active()
                     deckTiming.deadlineMs = DeckBudget.deadlineMs(nowMs(), player.isPlaying, loopTargetStartMs, player.currentPosition)
-                    inPort.armIncoming(LoopMixPort.InArm((retainedSession.handoverTrack * 1_000_000).roundToLong()))
+                    if (!retainedSession.rearmIncoming(inPort)) return@onControllerThread
                     retainedSession.attach(outPort, inPort)
                 }
                 return@onControllerThread
@@ -554,6 +554,16 @@ internal class PrepCoordinator(
             reason: Int,
         ) {
             if (!callbackAdmission()) return
+            val incomingPort = listeningTo?.let { loopPortOf(it) }
+            val sameOccurrence = oldPosition.mediaItemIndex == newPosition.mediaItemIndex &&
+                oldPosition.windowUid == newPosition.windowUid && reason != Player.DISCONTINUITY_REASON_AUTO_TRANSITION
+            // Completed native transfers outlive loopSession. Cancel them on a real
+            // user seek/occurrence change, including inside the scrub-suppression window.
+            if (reason == Player.DISCONTINUITY_REASON_SEEK) {
+                incomingPort?.onIncomingSeek(newPosition.positionMs * 1000L, sameOccurrence)
+            } else if (!sameOccurrence) {
+                incomingPort?.cancelCompletedIncomingHandover()
+            }
             // The listener moving the playhead. djmix13: never silently
             // fire a stale plan or double-fire the incoming deck.
             if (reason == Player.DISCONTINUITY_REASON_SEEK) {

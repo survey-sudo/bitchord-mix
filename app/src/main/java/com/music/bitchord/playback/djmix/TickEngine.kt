@@ -596,7 +596,7 @@ internal class TickEngine(private val host: TickEngineHost) {
                         MixStateKind.LAST_RESORT, MixStateKind.FAILED))) {
                 mState = mixExecutor.dispatch(MixEvent.LevelChanged(coreLevel, posMs, player.isPlaying, energy)).first
             }
-            if (mState.pair != pair || mState !is MixState.Failed) {
+            if (mState.pair != pair) {
                 lastAnalysisRecoveryPair = null
             }
 
@@ -616,9 +616,6 @@ internal class TickEngine(private val host: TickEngineHost) {
                     mState.reason == RefusalReason.WAITING_ON_ANALYSIS &&
                     lastAnalysisRecoveryPair != pair &&
                     analysisFor(currentItem).isUsable && analysisFor(nextItem).isUsable
-                val analysisStillMissing = mState is MixState.Failed &&
-                    mState.reason == RefusalReason.WAITING_ON_ANALYSIS &&
-                    !(analysisFor(currentItem).isUsable && analysisFor(nextItem).isUsable)
                 // Not after focus loss (another app owns audio) or a failure mid-blend (the
                 // classic fallback is already carrying that transition).
                 val retryableKind = mState is MixState.Failed &&
@@ -626,7 +623,7 @@ internal class TickEngine(private val host: TickEngineHost) {
                     mState.kind != FailureKind.RENDERER_RUNTIME_ERROR &&
                     isRetryableRefusal(mState.reason)
                 if (mState is MixState.Failed && mState.pair == pair && retryableKind &&
-                    duration - posMs >= 18_000L && !analysisStillMissing &&
+                    duration - posMs >= 18_000L &&
                     (analysisLanded || shouldRetryFailedPair(
                         samePair = true,
                         failed = true,

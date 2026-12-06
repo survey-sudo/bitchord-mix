@@ -1619,10 +1619,10 @@ class ProbeTaps {
 
 std::vector<AcousticProbeWindow> Renderer::renderAcousticProbe(int64_t startFrame, int64_t frameCount) {
   constexpr int64_t maxFrame = int64_t{1} << 48;
-  const int64_t maxDuration = int64_t(sampleRate_) * 30 * 60;
+  const int64_t maxDuration = int64_t(sampleRate_) * 180;
   if (sampleRate_ < 8000 || startFrame < -maxFrame || startFrame > maxFrame ||
       frameCount <= 0 || frameCount > maxDuration || startFrame + frameCount <= 0) return {};
-  const int64_t endFrame = startFrame + frameCount;
+  int64_t endFrame = startFrame + frameCount;
   const int64_t contextFrames = std::llround(3.2 * sampleRate_);
   // Probe time zero is the mix boundary, not the beginning of the source.
   // Negative context windows read the decoded outgoing pre-roll below.
@@ -1638,8 +1638,23 @@ std::vector<AcousticProbeWindow> Renderer::renderAcousticProbe(int64_t startFram
       anchor += (edge - deck.knotTimes.back()) * rate;
     }
     const int64_t position = int64_t(std::llround(anchor));
-    return index == 0 ? position : deck.sampleAt(position);
+    return deck.sampleAt(position);
   };
+  // Inspect the actual compiled landing, tempo/pitch run-on and trim recovery,
+  // not only overlapDuration. Reuse decoded PCM; never allocate a tail or render
+  // an unbounded song. The first solo bar after recovery is part of the probe.
+  if (vc108Config_.unified && vc108Config_.handoverFrame >= 0 && startFrame == 0) {
+    const auto& incoming = decks_[1];
+    const double recovery = vc108Config_.deckBAutoTrimDb == 0 ? 0 :
+        (vc108Config_.postHandoverTrimGlideSec > 0 ? vc108Config_.postHandoverTrimGlideSec : 32 * vc108BeatSec_);
+    const int64_t wanted = std::llround(sampleRate_ * (std::max(clubHandoverSec(), clubTrimStartSec() + recovery) + 4 * vc108BeatSec_));
+    const int64_t last = incoming.knotTimes.empty() ? endFrame : std::llround(incoming.knotTimes.back());
+    const int64_t available = last + std::max<int64_t>(0,
+        int64_t(std::min(incoming.left.size(), incoming.right.size())) - referenceEdge(1, last));
+    const int64_t stop = int64_t(std::min(incoming.stopAt * sampleRate_, double(maxFrame)));
+    const int64_t bounded = std::min({wanted, available, stop, int64_t(sampleRate_) * 180});
+    endFrame = std::max(endFrame, bounded);
+  }
   // Reference evidence must contain decoded source, never zero-filled absent
   // pre-roll/tail. A short actual reference remains explicit; missing context
   // produces no reference windows and therefore cannot pass native verification.
@@ -1716,7 +1731,14 @@ std::vector<AcousticProbeWindow> Renderer::renderAcousticProbe(int64_t startFram
         if (offset + 1 == window->frameCount) taps.finish(*window);
       }
       const vc108::Stereo output{pcm[2 * sample], pcm[2 * sample + 1]};
-      if (!std::isfinite(output.left) || !std::isfinite(output.right)) return {};
+      if (!std::isfinite(output.left) || !std::isfinite(output.right)) {
+        // Preserve a measured PCM fault instead of disguising it as NO_PROBE.
+        if (auto* failed = windowAt(std::clamp(now - latency, startFrame, endFrame - 1))) {
+          failed->summedLufs = failed->truePeakDbtp = NAN;
+          return {*failed};
+        }
+        return {};
+      }
       master.tick(output, windowAt(now - latency), windowAt(now - latency - vc108::TruePeakDetector::kDelay));
     }
     frame += count;
@@ -1753,6 +1775,35 @@ std::vector<AcousticProbeWindow> Renderer::renderAcousticProbe(int64_t startFram
   };
   baseline(0, 0, mixOffset, startFrame);
   baseline(1, postOffset, windows.size(), endFrame);
+  // Additional rows preserve the 16-double JNI ABI and existing master/context
+  // indices. Flags 2/3 are untrimmed, full-band A/B references from the SAME
+  // frozen source positions as each master window (including loops/run-on).
+  // They are controls, not master PCM or future-source loudness baselines.
+  if (vc108Config_.unified) for (int index = 0; index < 2; ++index) {
+    const auto& deck = decks_[index];
+    v2::KWeighting weighting;
+    weighting.setup(sampleRate_);
+    const size_t offset = windows.size();
+    addWindows(startFrame, endFrame, 2 + index);
+    for (size_t i = mixOffset; i < postOffset; ++i) {
+      auto& reference = windows[offset + i - mixOffset];
+      bool complete = true;
+      double power = 0;
+      for (int n = 0; n < reference.frameCount; ++n) {
+        const int64_t position = referenceEdge(index, reference.startFrame + n);
+        vc108::Stereo raw{};
+        if (position >= 0 && position < int64_t(std::min(deck.left.size(), deck.right.size())))
+          raw = vc108::Stereo{deck.left[position], deck.right[position]} * deck.level;
+        else complete = false;
+        const double left = weighting.tick(0, raw.left), right = weighting.tick(1, raw.right);
+        reference.summedLufs += left * left + right * right;
+        power += stereoPower(raw);
+      }
+      reference.dryRms[index] = std::sqrt(power / reference.frameCount);
+      // Missing decoded source is unavailable evidence, never measured silence.
+      if (!complete) reference.contextFlag = 4;
+    }
+  }
   std::array<double, 2> strongestAttack{};
   for (size_t i = mixOffset; i < postOffset; ++i)
     for (int deck = 0; deck < 2; ++deck)

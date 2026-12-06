@@ -427,6 +427,8 @@ class PairPreparer(
     private val planlessPrepDeadlineMs: Long = MixMachineConfig.DEFAULT.planlessPrepDeadlineMs,
     private val customShadowSessionBuilder: ((PreparedPair, Boolean) -> LoopMixSession?)? = null,
     private val memorySufficientForShadowUpgrade: () -> Boolean = ::defaultShadowMemorySufficient,
+    private val cancelAnalysis: (String) -> Unit = {},
+    private val setAnalysisPair: (String, String, String?) -> Unit = { _, _, _ -> },
 ) {
     private val _state = MutableStateFlow<PreparedPair?>(null)
     val state: StateFlow<PreparedPair?> = _state.asStateFlow()
@@ -507,6 +509,8 @@ class PairPreparer(
                 retainAcceptedPair(pair)
                 warmVerifiedPortfolio(pair)
             }
+            override fun positionMs(): Long = (positionSecProvider() * 1_000.0).roundToLong().coerceAtLeast(0L)
+            override fun recoveryCandidates(pair: PreparedPair): List<TransitionPlanV1> = ensurePortfolio(pair)
         },
         resources = canonicalResources,
     )
@@ -736,6 +740,7 @@ class PairPreparer(
         cancelAnalysisWait(gen)
         activeRequest = request
         activeGeneration = gen
+        setAnalysisPair(outId, inId, request.occurrenceToken)
 
         val initialTimings = PairTimings(
             outId = outId,
@@ -786,6 +791,9 @@ class PairPreparer(
         if (durationSec < 1.0 || positionSec / durationSec < EARLY_STEM_PROGRESS) return
         if (AudioCriticalWindow.isActive()) return
         val request = activeRequest ?: return
+        // A terminal machine generation can only be re-admitted by NextKnown.
+        // Early-progress ticks must not restart it under the old ownership token.
+        if (request.machineGeneration != null) return
         if (request.inTrack.id.isBlank()) return
         val current = _state.value
         val alreadyRunning = current != null &&
@@ -849,19 +857,24 @@ class PairPreparer(
             if (windowBeats.size >= 4) {
                 val fit = BeatGridSnap.refineBeatsOnDrumsBass(
                     beatsSec = windowBeats,
-                    downbeatsSec = emptyList(),
+                    downbeatsSec = analysis.downbeats.filter { it in start..end }.map { it - start },
                     drumsMono = drums,
                     bassMono = bass,
                     sampleRate = stems.sampleRate,
                     beatsPerBar = analysis.beatsPerBar,
                 )
                 val snapped = fit.beatsMs.map { start + it / 1000.0 }
-                val merged = mergeWindowBeats(analysis.wholeTrackBeats, start, end, snapped)
+                // Refinement preserves beat identity/count, including both window edges.
+                val firstGlobalBeat = analysis.wholeTrackBeats.indexOfFirst { it in start..end }
+                val merged = analysis.wholeTrackBeats.mapIndexed { index, original ->
+                    snapped.getOrNull(index - firstGlobalBeat) ?: original
+                }
                 val meter = analysis.beatsPerBar.coerceIn(2, 12)
-                val phase = fit.downbeatPhase.coerceIn(0, meter - 1)
+                val phase = BeatGridSnap.globalDownbeatPhase(fit.downbeatPhase, firstGlobalBeat, meter)
                 updated = updated.copy(
                     wholeTrackBeats = merged,
-                    downbeats = merged.filterIndexed { index, _ -> index % meter == phase },
+                    downbeats = if (fit.downbeatsMs.isEmpty()) analysis.downbeats else
+                        merged.filterIndexed { index, _ -> index % meter == phase },
                 )
             }
         }
@@ -927,7 +940,7 @@ class PairPreparer(
                     inTitle = request.inTrack.title,
                     djLevel = toCoreDjLevel(request.djLevel),
                     mixEnergy = request.mixEnergy,
-                    positionMs = (request.positionSec * 1000.0).roundToLong().coerceAtLeast(0L),
+                    positionMs = (positionSecProvider().coerceAtLeast(request.positionSec) * 1000.0).roundToLong().coerceAtLeast(0L),
                     minExitMs = request.minExitMs,
                     recentRecipeIds = recentRecipeIdsSnapshot(),
                     transitionsSinceLastAbrupt = currentTransitionsSinceLastAbrupt(),
@@ -1131,10 +1144,11 @@ class PairPreparer(
                     inTitle = request.inTrack.title,
                     djLevel = toCoreDjLevel(request.djLevel),
                     mixEnergy = request.mixEnergy,
-                    positionMs = (request.positionSec * 1000.0).roundToLong().coerceAtLeast(0L),
+                    positionMs = (positionSecProvider().coerceAtLeast(request.positionSec) * 1000.0).roundToLong().coerceAtLeast(0L),
                     minExitMs = request.minExitMs,
                     recentRecipeIds = recentRecipeIdsSnapshot(),
                     transitionsSinceLastAbrupt = currentTransitionsSinceLastAbrupt(),
+                    excludedRecipeIds = request.excludedRecipeIds + request.excludedRecipes.map { it.code },
                     preferNoStemVariant = !liveStemsExpected(request),
                     tasteWeights = plannerWeightsFor(request.outTrack.id, outA, request.inTrack.id, inA),
                     lyricsOut = request.lyricsOut.toCoreLyricSpans(),
@@ -1353,6 +1367,9 @@ class PairPreparer(
         sessionManager.cancelObsoleteBuilds()
         cancelAnalysisWait(-1L)
         activeIsMachine.set(false)
+        activeRequest?.let { request ->
+            setOf(request.outTrack.id, request.inTrack.id).forEach(cancelAnalysis)
+        }
         activeRequest = null
         val cur = _state.value
         sessionManager.closeSupersededSession(cur, -1L)
@@ -1646,7 +1663,7 @@ class PairPreparer(
     ) {
         var abandoned = false
         publishIfCurrent(gen) { cur ->
-            abandoned = cur.state !in ACTIVE_EXECUTION_STATES && cur.state != PrepState.DONE &&
+            abandoned = cur.preparedSession == null && cur.state !in ACTIVE_EXECUTION_STATES && cur.state != PrepState.DONE &&
                 (allowPrepared || cur.state != PrepState.PREPARED) && (!onlyWhileAnalyzing || cur.state == PrepState.ANALYZING)
             if (!abandoned) cur else cur.copy(
                 state = PrepState.IDLE,
@@ -1657,6 +1674,7 @@ class PairPreparer(
         val idleForGeneration = _state.value?.let { it.generation == gen && it.state == PrepState.IDLE } == true
         if ((abandoned || idleForGeneration) && generation.get() == gen) {
             cancelAnalysisWait(gen)
+            setOf(request.outTrack.id, request.inTrack.id).forEach(cancelAnalysis)
             activeIsMachine.set(false)
         }
         if (abandoned && request.machineGeneration != null) {

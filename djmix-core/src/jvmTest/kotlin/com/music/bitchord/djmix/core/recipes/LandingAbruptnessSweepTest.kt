@@ -13,8 +13,9 @@ import kotlin.test.Test
 
 /**
  * Sweeps every DJ technique's authored curves for sudden steps — the "ZAP" the owner hears.
- * A lane is abrupt when it moves more than [MAX_DB_PER_10MS] within 10 ms anywhere except the
- * incoming deck's own drop attack. Prints a report; fails only when [ENFORCE] is set.
+ * A lane is abrupt when it moves more than [MAX_DB_PER_10MS] within 10 ms.
+ * Includes the strike; no arrival-attack exemption. Held source onsets have a
+ * separate combined-power regression, because a real cue attack starts there.
  */
 class LandingAbruptnessSweepTest {
     private val barMs = 2_000L // 120 BPM
@@ -58,16 +59,12 @@ class LandingAbruptnessSweepTest {
     }
 
     /** Largest change within any 10 ms step: audible lane gain (floor -18 dB), octaves x6 for filters. */
-    private fun worstStep(l: Lane, floor: Double = .126, attack: ClosedFloatingPointRange<Double>? = null): Pair<Double, Double> {
+    private fun worstStep(l: Lane, floor: Double = .126): Pair<Double, Double> {
         var worst = 0.0; var at = 0.0
         var t = l.times.first() - 0.01
         val end = l.times.last() + 0.01
         fun db(v: Double) = 20 * log10(max(v, floor))
         while (t < end) {
-            if (attack != null && t < attack.endInclusive && t + .01 > attack.start) {
-                t += .002
-                continue
-            }
             val a = valueAt(l, t); val b = valueAt(l, t + 0.01)
             val step = if (l.log) abs(log10(max(b, 1.0) / max(a, 1.0)) / log10(2.0)) * 6.0 else abs(db(b) - db(a))
             if (step > worst) { worst = step; at = t }
@@ -85,11 +82,8 @@ class LandingAbruptnessSweepTest {
             val curves = ClubEngineCurves(p, p.choreography!!)
             val strike = (p.swapDownbeatMs - p.frozenExitMs) / 1000.0
             val bad = lanes(curves).mapNotNull { lane ->
-                val isArrival = curves.dropArrival || technique.signatureMove == DjTechnique.HOOK_INTERPOLATION_TEASE
-                val attack = (curves.arrivalStart..strike).takeIf { isArrival &&
-                    (lane.name.endsWith(".GAIN") || lane.name.endsWith(".LR4_LOW_GAIN")) }
-                val (step, at) = worstStep(lane, attack = attack)
-                val foregroundStep = if (lane.log) 0.0 else worstStep(lane, floor = .40, attack = attack).first
+                val (step, at) = worstStep(lane)
+                val foregroundStep = if (lane.log) 0.0 else worstStep(lane, floor = .40).first
                 when {
                     step > MAX_DB_PER_10MS -> "${lane.name} ${"%.1f".format(step)}dB/10ms @${"%.2f".format(at)}s"
                     foregroundStep > 3.0 -> "${lane.name} ${"%.1f".format(foregroundStep)}dB/10ms above −8dB"

@@ -100,7 +100,8 @@ class OrtStemEngine(
     @Volatile private var releasePending = false
 
     override fun separate(left: FloatArray, right: FloatArray, shouldStop: () -> Boolean): RawStems? {
-        if (!dsp.available || left.isEmpty() || left.size != right.size) return null
+        if (shouldStop() || releasePending || Thread.currentThread().isInterrupted ||
+            !dsp.available || left.isEmpty() || left.size != right.size) return null
         val active = acquireSessions() ?: return null
         val post = when (spec.layout) {
             StemLayout.SCNET_CAC -> if (AutomixV2Stems.scnetWiener) StemDsp.POST_WIENER_EM1 else StemDsp.POST_DIRECT
@@ -111,6 +112,7 @@ class OrtStemEngine(
         var input: ByteBuffer? = null
         val outputs = arrayOfNulls<ByteBuffer>(4)
         try {
+            if (shouldStop() || releasePending || Thread.currentThread().isInterrupted) return null
             job = dsp.createJob(
                 left, right, spec.layout.native, spec.frames, spec.segmentSamples,
                 AutomixV2Stems.minChunkOverlap, post, spec.normalize,
@@ -149,6 +151,9 @@ class OrtStemEngine(
                             if (!runInto(environment, active[b], tensor, outputs[b]!!, outShape, outFloats) { shouldStop() || releasePending }) return null
                         }
                     }
+                    // Native inference has now returned and closed its tensors. A superseded
+                    // pass can skip costly postprocessing without freeing a live native owner.
+                    if (shouldStop() || releasePending || Thread.currentThread().isInterrupted) return null
                     if (!dsp.consumeChunk(job, index, inBuffer, outputs[0], outputs[1], outputs[2], outputs[3])) return null
                     AnalysisLog.warn("stem chunk ${index + 1}/$chunks (${spec.id}) in ${System.currentTimeMillis() - chunkStarted}ms")
                 }
@@ -157,6 +162,7 @@ class OrtStemEngine(
             val outLeft = arrayOfNulls<FloatArray>(4)
             val outRight = arrayOfNulls<FloatArray>(4)
             for (stem in 0 until 4) {
+                if (shouldStop() || releasePending || Thread.currentThread().isInterrupted) return null
                 val l = FloatArray(n)
                 val r = FloatArray(n)
                 if (!dsp.copyStem(job, stem, 0, l) || !dsp.copyStem(job, stem, 1, r)) return null

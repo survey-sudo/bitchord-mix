@@ -53,6 +53,9 @@ internal interface PreparedSessionHost {
     fun publishIfCurrent(gen: Long, transform: (PreparedPair) -> PreparedPair)
     /** Publish the exact verified script/geometry to the archival owner after the state CAS succeeds. */
     fun onSessionPublished(pair: PreparedPair) {}
+    fun positionMs(): Long = 0L
+    /** Already-ranked alternatives; the manager still checks exact PCM coverage and lead. */
+    fun recoveryCandidates(pair: PreparedPair): List<TransitionPlanV1> = emptyList()
 }
 
 /**
@@ -146,10 +149,12 @@ internal class PreparedSessionManager(
         frozen: PreparedPair,
         useNoStemVariant: Boolean,
         shouldAbort: () -> Boolean = { false },
+        onRejectedPlan: ((TransitionPlanV1) -> Unit)? = null,
         onRefusal: ((String) -> Unit)? = null,
     ): LoopMixSession? {
         if (shouldAbort()) return null
-        val verified = verifyNativePair(frozen, useNoStemVariant, shouldAbort = shouldAbort, onRefusal = onRefusal) ?: return null
+        val verified = verifyNativePair(frozen, useNoStemVariant, shouldAbort = shouldAbort,
+            onRejectedPlan = onRejectedPlan, onRefusal = onRefusal) ?: return null
         if (shouldAbort()) return null
         return buildUncheckedSession(verified, useNoStemVariant, onRefusal, shouldAbort = shouldAbort)?.also {
             it.acousticVerifiedPlan = verified.transitionPlanV1
@@ -161,6 +166,7 @@ internal class PreparedSessionManager(
         frozen: PreparedPair,
         useNoStemVariant: Boolean,
         shouldAbort: () -> Boolean = { false },
+        onRejectedPlan: ((TransitionPlanV1) -> Unit)? = null,
         onRefusal: ((String) -> Unit)? = null,
     ): PreparedPair? {
         // Standalone JVM callers keep their historical no-JNI behaviour. Live
@@ -174,29 +180,66 @@ internal class PreparedSessionManager(
             toV3ForPlanner(frozen.inId, it, null, frozen.inSongMap, it.duration)
         } ?: return null.also { onRefusal?.invoke("native_probe_in_analysis_missing") }
         val probeBase by lazy { downsampleForProbe(frozen) }
-        val provider = nativeProbe ?: LoopMixRenderer.acousticProbeProvider { _, candidate ->
-            if (shouldAbort()) return@acousticProbeProvider null
+        val provider = nativeProbe ?: AcousticProbeProvider { _, candidate ->
+            if (shouldAbort()) return@AcousticProbeProvider null
             val prepared = materializeCandidate(probeBase, candidate, useNoStemVariant, recompile = true)
-                ?: return@acousticProbeProvider null
-            buildUncheckedSession(prepared, useNoStemVariant, onRefusal, probeOnly = true, shouldAbort = shouldAbort)?.renderer
+                ?: return@AcousticProbeProvider null
+            val session = buildUncheckedSession(prepared, useNoStemVariant, onRefusal, probeOnly = true, shouldAbort = shouldAbort)
+                ?: return@AcousticProbeProvider null
+            session.renderer.use { renderer ->
+                val frames = candidate.overlapDurationMs * renderer.sampleRate / 1_000
+                renderer.renderAcousticProbe(0, frames)?.copy(finalGeometry = session.canonicalGeometry)
+            }
         }
         val request = PlannerRequest(frozen.generation, out, incoming, djLevel = plan.djLevel,
-            positionMs = (frozen.plannedWindowStartSec * 1000).toLong().coerceAtLeast(0),
+            positionMs = host.positionMs().coerceAtLeast(0),
             preferNoStemVariant = useNoStemVariant, acousticProbeProvider = provider)
-        val verified = DjmixHeavyJobLock.withRenderLane { AcousticMixVerifier.verifyWithRepair(request, plan, provider) }
-        if (shouldAbort()) return null
-        val report = verified.acousticVerification
-        // vc110: continuous admission. The best-scoring musical candidate is calibrated
-        // once (p90 deck trim + gentle ENERGY_GAIN + -1 dBTP rack ceiling inside
-        // verifyWithRepair) and then promoted. Advisory gate failures and missing
-        // evidence never throw a native session away; only unsafe measured PCM
-        // (non-finite samples, clipping above -0.95 dBTP) or a missing probe does.
-        NativeSessionAdmission.refusal(report)?.let { refusal ->
-            onRefusal?.invoke("native_acoustic_verification:$refusal")
-            return null
+        val startedMs = host.nowMs()
+        val computeBudgetMs = (MixMachineConfig.DEFAULT.rendererBuildComputeCapMs - 1_000L).coerceAtLeast(1L)
+        val attempted = mutableSetOf<String>()
+        val alternatives = ArrayDeque<TransitionPlanV1>()
+        var candidate = plan
+        var lastRejected: TransitionPlanV1? = null
+        var lastRefusal = "native_repair_geometry_unavailable"
+        for (attempt in 0 until 3) {
+            if (shouldAbort()) return null
+            if (attempt > 0 && host.nowMs() - startedMs >= computeBudgetMs) break
+            attempted += candidate.recoveryIdentity()
+            val materialized = materializeCandidate(frozen, candidate, useNoStemVariant, recompile = attempt > 0)
+            val concrete = materialized?.plan
+            val covered = concrete != null && (frozen.outRegion == null || frozen.inRegion == null ||
+                LoopMixSession.preparedCoverageRefusal(concrete, frozen.sampleRate, frozen.outRegion, frozen.inRegion,
+                    frozen.outAnalysis, frozen.inAnalysis, materialized?.straightRateMode, frozen.djLevel) == null)
+            if (covered) {
+                val verified = DjmixHeavyJobLock.withRenderLane {
+                    AcousticMixVerifier.verifyWithRepair(request, candidate, provider)
+                }
+                if (shouldAbort()) return null
+                val refusal = NativeSessionAdmission.refusal(verified.acousticVerification)
+                if (refusal == null) {
+                    materializeCandidate(frozen, verified, useNoStemVariant)?.let { return it }
+                } else {
+                    // Replanning excludes the original declined candidate, not whichever
+                    // alternative happened to be probed last.
+                    if (lastRejected == null) lastRejected = verified
+                    lastRefusal = "native_acoustic_verification:$refusal"
+                    Log.i("BitChordMix", "renderer.candidate.refused gen=${frozen.generation} recipe=${candidate.recipeId} exit=${candidate.frozenExitMs} attempt=$attempt reason=$refusal")
+                }
+            }
+            if (attempt == 0) alternatives.addAll(host.recoveryCandidates(frozen))
+            val next = alternatives.firstOrNull { alternative ->
+                alternative.recoveryIdentity() !in attempted && alternative.generation == frozen.generation &&
+                    alternative.outTrackId == frozen.outId && alternative.inTrackId == frozen.inId &&
+                    alternative.mixEnergy == plan.mixEnergy &&
+                    alternative.frozenExitMs - host.positionMs() >=
+                        MixMachineConfig.DEFAULT.commitLeadMs(alternative.barDurationMs) + MixMachineConfig.DEFAULT.minArmFloorMs
+            } ?: break
+            alternatives.remove(next)
+            candidate = next
         }
-        return materializeCandidate(frozen, verified, useNoStemVariant)
-            ?: null.also { onRefusal?.invoke("native_repair_geometry_unavailable") }
+        lastRejected?.let { onRejectedPlan?.invoke(it) }
+        onRefusal?.invoke(lastRefusal)
+        return null
     }
 
     /** Integrate source sample cells so decimation filters energy above the probe Nyquist. */
@@ -468,12 +511,14 @@ internal class PreparedSessionManager(
         noteBuildStarted(stamp)
         val buildStarted = host.nowMs()
         var refusalReason: String? = null
+        var rejectedPlan: TransitionPlanV1? = null
         var usedNoStem = useNoStemVariant
         val shouldAbort = { work.cancelled || !isCurrent(stamp) }
         var session = buildShadowSession(pair, useNoStemVariant = usedNoStem,
-            onRefusal = { refusalReason = it }, shouldAbort = shouldAbort)
+            onRefusal = { refusalReason = it }, onRejectedPlan = { rejectedPlan = it }, shouldAbort = shouldAbort)
         val liveDry = host.stateFlow.value?.preparedSession?.takeIf { host.stateFlow.value?.preparedSessionNoStem == true }
-        if (session == null && !usedNoStem && liveDry == null && pair.transitionPlanV1?.hasNoStemVariant == true) {
+        if (session == null && !usedNoStem && liveDry == null && pair.transitionPlanV1?.hasNoStemVariant == true &&
+            host.nowMs() - buildStarted < MixMachineConfig.DEFAULT.rendererBuildComputeCapMs - 1_000L) {
             if (!host.awaitPrepThermalBudget(targetGeneration)) {
                 refuse("thermal_budget_refused")
                 return
@@ -481,14 +526,14 @@ internal class PreparedSessionManager(
             usedNoStem = true
             refusalReason = null
             session = buildShadowSession(pair, useNoStemVariant = true,
-                onRefusal = { refusalReason = it }, shouldAbort = shouldAbort)
+                onRefusal = { refusalReason = it }, onRejectedPlan = { rejectedPlan = it }, shouldAbort = shouldAbort)
         }
         if (work.cancelled || !isCurrent(stamp)) {
             closeSessionAsync(session)
             return
         }
         if (session == null) {
-            refuse(refusalReason ?: "renderer_prepare_failed")
+            if (!work.cancelled) refuseLive(stamp, refusalReason ?: "renderer_prepare_failed", requestedTier, rejectedPlan)
             return
         }
         usedNoStem = usedNoStem || session.canonicalNoStemVariant
@@ -556,11 +601,12 @@ internal class PreparedSessionManager(
     }
 
     /** Live-generation failures wake [com.music.bitchord.djmix.core.machine.MixMachine] immediately. Stale or released work stays silent. */
-    private fun refuseLive(stamp: PreparedPerformanceStamp, reason: String, tier: RendererTier? = null) {
+    private fun refuseLive(stamp: PreparedPerformanceStamp, reason: String, tier: RendererTier? = null,
+        rejectedPlan: TransitionPlanV1? = null) {
         if (!isCurrent(stamp)) return
         Log.w("BitChordMix", "renderer build refused stamp=$stamp reason=$reason")
         host.mixExecutor()?.dispatch(MixEvent.RendererBuildRefused(stamp.generation, reason, stamp.planId,
-            stamp.variantRevision, tier))
+            stamp.variantRevision, tier, rejectedPlan))
     }
 
     /** Stamps the compute clock only once native assembly is about to run on this thread. */
@@ -601,6 +647,9 @@ internal class PreparedSessionManager(
         val COMMITTED_STATES = setOf(PrepState.BUILDING, PrepState.ARMED, PrepState.RUNNING, PrepState.DONE)
     }
 }
+
+private fun TransitionPlanV1.recoveryIdentity(): String =
+    "$recipeId:$frozenExitMs:$frozenEntryMs:$overlapDurationMs:${choreography?.technique}"
 
 internal fun PreparedPair.withPreparedSession(session: LoopMixSession, useNoStemVariant: Boolean): PreparedPair {
     val useNoStem = useNoStemVariant || session.canonicalNoStemVariant

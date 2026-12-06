@@ -71,6 +71,88 @@ class PairPreparerTest {
     private val requiredPcm = ConcurrentHashMap<String, Pair<Double, Double>>()
 
     @Test
+    fun timeoutCancelsOwnedAnalysisAndLateEvidenceWaitsForFreshGeneration() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val worker = Executors.newSingleThreadExecutor()
+        val analyses = ConcurrentHashMap<String, TrackAnalysis>()
+        val cancelled = CopyOnWriteArrayList<String>()
+        val cancellation = CountDownLatch(2)
+        val selected = AtomicInteger()
+        val analysisRequests = AtomicInteger()
+        val admitted = CopyOnWriteArrayList<String?>()
+        val preparer = PairPreparer(
+            scope = scope,
+            analysisFor = { analyses[it] ?: TrackAnalysis(trackId = it) },
+            analysisUpdates = MutableSharedFlow(),
+            analysisRunningFor = { true },
+            requestAnalysis = { analysisRequests.incrementAndGet() },
+            planSelector = TransitionPlanSelector { input ->
+                selected.incrementAndGet()
+                selectedTestPlan(input, testPlan(), "S5")
+            },
+            canUseStems = { false }, capabilities = { 0 },
+            decodeRegion = ::decodedRegion,
+            separateStems = { _, _, _, _, _, _ -> null },
+            executor = worker,
+            mainDispatcher = Dispatchers.Unconfined,
+            fullStructureWaitMs = 0L,
+            analysisWaitTimeoutMs = 30L,
+            cancelAnalysis = { cancelled += it; cancellation.countDown() },
+            setAnalysisPair = { _, _, occurrence -> admitted += occurrence },
+        )
+        val request = PrepRequest(PrepTrack("A", 200.0), PrepTrack("B", 200.0), DjLevel.CLUB,
+            10.0, 8_000, machineGeneration = 1L, occurrenceToken = "slot-1")
+        try {
+            preparer.trigger(request)
+            assertTrue(cancellation.await(4L, TimeUnit.SECONDS))
+            worker.submit {}.get(4L, TimeUnit.SECONDS)
+            assertEquals(setOf("A", "B"), cancelled.toSet())
+            assertEquals(PrepState.IDLE, preparer.state.value?.state)
+            repeat(20) { preparer.onEarlyStemProgress(50.0 + it, 200.0) }
+            worker.submit {}.get(4L, TimeUnit.SECONDS)
+            assertEquals("ticks cannot restart the abandoned machine generation", 2, analysisRequests.get())
+            analyses["A"] = usableAnalysis("A")
+            analyses["B"] = usableAnalysis("B")
+            preparer.onAnalysisUpdated("A")
+            worker.submit {}.get(4L, TimeUnit.SECONDS)
+            assertEquals("late old evidence must not resurrect an abandoned generation", 0, selected.get())
+            preparer.trigger(request.copy(machineGeneration = 2L))
+            worker.submit {}.get(4L, TimeUnit.SECONDS)
+            assertEquals(PrepState.PREPARED, preparer.state.value?.state)
+            assertEquals(2L, preparer.state.value?.generation)
+            assertEquals(1, selected.get())
+            // Same IDs, new queue occurrence: admission must not deduplicate this preparation.
+            preparer.trigger(request.copy(machineGeneration = 3L, occurrenceToken = "slot-2"))
+            worker.submit {}.get(4L, TimeUnit.SECONDS)
+            assertEquals(3L, preparer.state.value?.generation)
+            assertEquals(listOf("slot-1", "slot-1", "slot-2"), admitted)
+            assertEquals(2, selected.get())
+        } finally { preparer.release(); scope.cancel() }
+    }
+
+    @Test
+    fun placementRefusalDoesNotDiscardUsableAnalysis() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val worker = Executors.newSingleThreadExecutor()
+        val refreshes = AtomicInteger()
+        val preparer = PairPreparer(
+            scope = scope, analysisFor = { usableAnalysis(it) }, analysisUpdates = MutableSharedFlow(),
+            planSelector = TransitionPlanSelector { SelectedPlan(plan = null,
+                refusalReason = RefusalReason.CHOREOGRAPHY_UNAVAILABLE, fallbackReason = "no-compatible-acoustic-placement") },
+            decodeRegion = { _, _, _, _ -> null }, separateStems = { _, _, _, _, _, _ -> null },
+            executor = worker, mainDispatcher = Dispatchers.Unconfined,
+            forceReanalysis = { refreshes.incrementAndGet(); true }, fullStructureWaitMs = 0L,
+        )
+        try {
+            preparer.trigger(PrepRequest(PrepTrack("A", 200.0), PrepTrack("B", 200.0), DjLevel.FESTIVAL, 10.0))
+            worker.submit {}.get(4L, TimeUnit.SECONDS)
+            assertEquals(0, refreshes.get())
+            assertTrue(preparer.state.value?.outAnalysis?.isUsable == true)
+            assertTrue(preparer.state.value?.inAnalysis?.isUsable == true)
+        } finally { preparer.release(); scope.cancel() }
+    }
+
+    @Test
     fun nativeDryPlansBypassCatalogStemGatesButRealStemRequirementsRemainBinding() {
         for ((native, needsStems) in listOf(true to false, false to false, true to true)) {
             val scheduler = TestCoroutineScheduler()

@@ -20,7 +20,7 @@ import kotlin.test.assertTrue
 
 class BeatOneLandingTest {
     @Test
-    fun dropsAreBrightAndAtUnityOnBeatOneAcrossTheDial() {
+    fun dropsExchangeBodyAcrossBeatOneInsteadOfZappingToUnity() {
         for (energy in listOf(0, 25, 50, 75, 100)) for (technique in listOf(
             DjTechnique.DROP_SWAP, DjTechnique.RISER_BUILD_DROP, DjTechnique.LOOP_ROLL_DROP_SLAM,
             DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE, DjTechnique.DOUBLE_DROP,
@@ -35,10 +35,14 @@ class BeatOneLandingTest {
             val fader = curves.fader(DeckTarget.IN)
             val outFader = curves.fader(DeckTarget.OUT)
             val lowPass = assertNotNull(curves.filterLane(DeckTarget.IN))
-            assertEquals(1f, fader.values[fader.timesSec.indexOf(curves.strike)])
-            assertEquals(20000f, lowPass.values[lowPass.timesSec.indexOf(curves.strike)])
+            assertTrue(ChoreoGuard.evaluateLaneAt(fader, curves.strike) in 0.63f..0.81f)
+            assertEquals(1f, ChoreoGuard.evaluateLaneAt(fader, curves.arrivalEnd))
+            assertEquals(12000f, ChoreoGuard.evaluateLaneAt(lowPass, curves.strike))
+            assertEquals(20000f, ChoreoGuard.evaluateLaneAt(lowPass, curves.arrivalEnd))
             assertEquals(1f, outFader.values[outFader.timesSec.indexOf(curves.arrivalStart)])
-            assertTrue(curves.strike - curves.arrivalStart in 0.029..0.036)
+            assertTrue(curves.strike - curves.arrivalStart >= curves.beat)
+            assertTrue(ChoreoGuard.evaluateLaneAt(outFader, curves.strike + curves.beat) > .1f)
+            assertEquals(20f, ChoreoGuard.evaluateLaneAt(assertNotNull(curves.filterLane(DeckTarget.OUT)), curves.strike))
             assertTrue(fader.timesSec.zip(fader.values).count { (time, gain) ->
                 time in curves.arrivalStart..curves.strike && gain in 0.01f..0.99f
             } >= 8)
@@ -79,7 +83,56 @@ class BeatOneLandingTest {
         assertTrue(script.fxParams.roll?.enabled != true)
         val cutoff = script.envelopes.single { it.deck == DeckTarget.IN && it.kind == EnvelopeKind.LOW_PASS_HZ }
         assertEquals(450f, cutoff.values.first())
-        assertEquals(20000f, cutoff.values[cutoff.timesSec.indexOf(8.0)])
+        assertEquals(12000f, ChoreoGuard.evaluateLaneAt(cutoff, 8.0))
+        assertEquals(20000f, ChoreoGuard.evaluateLaneAt(cutoff, 10.0))
+    }
+
+    @Test
+    fun heldCueKeepsItsBeatOneAttackAndOutgoingBodyCarriesItsLanding() {
+        for (technique in listOf(DjTechnique.DROP_SWAP, DjTechnique.MUFFLE_FILTER_OPEN,
+            DjTechnique.DUB_ECHO_FREEZE, DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE)) {
+            val fixture = CanonicalFixture(release = 16.0, hold = 12.0)
+            val base = fixture.plan()
+            val move = Vc108Choreography(technique, nativeDrop = true)
+            val plan = base.copy(swapDownbeatMs = base.frozenExitMs + 12_000, choreography = move,
+                recipeParams = base.recipeParams + ("clubEngine" to 1.0))
+            val curves = ClubEngineCurves(plan, move)
+            val a = curves.fader(DeckTarget.OUT)
+            val b = curves.fader(DeckTarget.IN)
+            assertEquals(0f, ChoreoGuard.evaluateLaneAt(b, curves.strike - .001))
+            assertTrue(ChoreoGuard.evaluateLaneAt(b, curves.strike) >= .7f, "$technique cue attack softened/delayed")
+            assertEquals(1f, ChoreoGuard.evaluateLaneAt(a, curves.strike))
+            assertTrue(ChoreoGuard.evaluateLaneAt(a, curves.strike + curves.beat) > .1f)
+            for (deck in DeckTarget.entries) for (kind in listOf(Vc109LaneKind.LR4_LOW_MID_GAIN, Vc109LaneKind.LR4_HIGH_MID_GAIN))
+                assertTrue(curves.rackLanes(deck).single { it.kind == kind }.values.all { it == 1f })
+            assertEquals(0f, ChoreoGuard.evaluateLaneAt(a, curves.arrivalEnd))
+            assertEquals(1f, ChoreoGuard.evaluateLaneAt(b, curves.arrivalEnd))
+            fun power(time: Double): Double {
+                val ga = ChoreoGuard.evaluateLaneAt(a, time).toDouble()
+                val gb = ChoreoGuard.evaluateLaneAt(b, time).toDouble()
+                return ga * ga + gb * gb
+            }
+            // Includes the cue attack. This bounds unexplained master power,
+            // rather than exempting a solo fader's necessarily audible onset.
+            for (millisecond in -500..4000) {
+                val time = curves.strike + millisecond / 1000.0
+                assertTrue(power(time) in .99..1.66, "$technique power at $time")
+                val stepDb = kotlin.math.abs(10 * kotlin.math.log10(power(time + .010) / power(time)))
+                assertTrue(stepDb < 2.3, "$technique master-power step $stepDb at $time")
+            }
+        }
+    }
+
+    @Test
+    fun compatiblePhraseBlendRetainsItsOwnFaderAndSpectralChoreography() {
+        val fixture = CanonicalFixture()
+        val plan = fixture.plan()
+        val move = Vc108Choreography(DjTechnique.PHRASE_BLEND, beatMatched = true)
+        val blend = ClubEngineCurves(plan, move)
+        val flagged = ClubEngineCurves(plan, move.copy(nativeDrop = true))
+        for (deck in DeckTarget.entries) assertEquals(blend.fader(deck), flagged.fader(deck))
+        assertEquals(null, blend.filterLane(DeckTarget.IN))
+        assertEquals(null, flagged.filterLane(DeckTarget.IN))
     }
 
     @Test

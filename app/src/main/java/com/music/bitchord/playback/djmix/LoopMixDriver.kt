@@ -392,6 +392,12 @@ internal class LoopMixDriver(
             )
         }
         if (recoverySeek) {
+            // The seek flushes the silent B sink. Keep its level and start the existing
+            // 25 ms splice at the first valid recovered PCM, not at the now-past H.
+            if (!session.prepareIncomingRecovery(targetMs.coerceAtLeast(0L) * 1000L)) {
+                loopBail("loop-cleanup-incoming-arm-replaced", settle = false, preserveSeek = true, deferDisarm = true)
+                return
+            }
             val reason = if (wasIncomingStarted) "loop-handover-drift-recovery" else "loop-handover-unstarted-recovery"
             host.lastCompleteReason = reason
             AutomixTelemetry.event(
@@ -418,6 +424,7 @@ internal class LoopMixDriver(
             into!!.playWhenReady = true
         }
         if (!host.handedOff) host.handOff(out!!, into!!, m, session.clock.releaseAt)
+        if (state.loopSession !== session) return
         if (!host.handedOff) {
             loopBail("loop-cleanup-adoption-refused", settle = false, preserveSeek = true, deferDisarm = true)
             return
@@ -446,7 +453,9 @@ internal class LoopMixDriver(
         host.outgoing?.volume = 0f
         captureLoopExitObservation(session)
         session.outPort?.disarm()
-        session.inPort?.disarm()
+        // Completion releases transport ownership, not the surviving B envelope. A
+        // cancellation still uses disarm(), which must never carry gain into a new item.
+        session.completeIncomingHandover()
         state.loopSession = null
         AutomixTelemetry.event("mix.exit.gate", mapOf("violations" to violations))
         runCatching {

@@ -157,9 +157,20 @@ object RecipeInterpreter {
         val upperRate = minOf(1.35, rate * 1.025)
         val phaseTolerance = .005 * sampleRate
         val maxBeatRateDelta = .002
-        val tracked = nominal.toMutableList()
+        // The tracked release is a source anchor too. Carry its phase into
+        // native-rate solo playback rather than catching up in the final beat.
+        val endTarget = targets[frames[endIndex].roundToLong()]
+            ?.takeIf { it.isFinite() && abs(it - nominal[endIndex]) <= .080 * sampleRate }
+            ?: nominal[endIndex]
+        val residual = endTarget - nominal[endIndex]
+        val baseline = nominal.mapIndexed { index, value ->
+            value + residual * ((frames[index] - start) / (end - start)).coerceIn(0.0, 1.0)
+        }
+        val baselineRate = rate + residual / (end - start)
+        if (baselineRate !in lowerRate..upperRate) return nominal
+        val tracked = baseline.toMutableList()
         for (index in startIndex + 1 until endIndex) {
-            tracked[index] = targets[frames[index].roundToLong()]?.takeIf { it.isFinite() } ?: nominal[index]
+            tracked[index] = targets[frames[index].roundToLong()]?.takeIf { it.isFinite() } ?: baseline[index]
         }
         val positions = tracked.toDoubleArray()
         // Project adjacent slopes toward the bound, sharing the correction over
@@ -195,8 +206,8 @@ object RecipeInterpreter {
             var previousRate: Double? = null
             for (index in startIndex + 1..endIndex) {
                 val slope = (positions[index] - positions[index - 1]) / (frames[index] - frames[index - 1])
-                if (slope < lowerRate) fraction = minOf(fraction, (rate - lowerRate) / (rate - slope))
-                if (slope > upperRate) fraction = minOf(fraction, (upperRate - rate) / (slope - rate))
+                if (slope < lowerRate) fraction = minOf(fraction, (baselineRate - lowerRate) / (baselineRate - slope))
+                if (slope > upperRate) fraction = minOf(fraction, (upperRate - baselineRate) / (slope - baselineRate))
                 previousRate?.let {
                     val delta = abs(slope - it)
                     if (delta > deltaLimit) fraction = minOf(fraction, deltaLimit / delta)
@@ -206,7 +217,7 @@ object RecipeInterpreter {
             return fraction
         }
         val fraction = rateFitFraction(positions, maxBeatRateDelta)
-        val fitted = nominal.mapIndexed { index, clock -> clock + fraction * (positions[index] - clock) }
+        val fitted = baseline.mapIndexed { index, clock -> clock + fraction * (positions[index] - clock) }
         if ((startIndex + 1 until endIndex).all { abs(fitted[it] - tracked[it]) <= phaseTolerance }) return fitted
         // Sustained drift can be too curved for the tighter fit across a long
         // beat. Keep coherent beats exactly and let native interpolate their rates.
@@ -758,7 +769,7 @@ object RecipeInterpreter {
             handoverFrame = frame(geometry.handoverMixSec),
             dryReleaseFrame = frame(releaseSec),
             outgoing = Vc108DeckConfig(
-                filterMode = when { muffle || curves?.dropArrival == true || loopRide || curves?.phraseBlend == true || technique == DjTechnique.LR4_BASS_SWAP -> Vc108FilterMode.HPF
+                filterMode = when { curves?.arrivalContinuity == true || loopRide || curves?.phraseBlend == true || technique == DjTechnique.LR4_BASS_SWAP -> Vc108FilterMode.HPF
                     wash -> Vc108FilterMode.HPF; split -> Vc108FilterMode.SPLIT_MID; else -> Vc108FilterMode.BYPASS },
                 filterStartHz = if (loopRide) 80f else if (technique == DjTechnique.RISER_BUILD_DROP) 40f
                     else if (wash || muffle || technique == DjTechnique.LR4_BASS_SWAP) 20f else 420f,
@@ -792,7 +803,7 @@ object RecipeInterpreter {
                     listOfNotNull(energyGainLane(move.energyGain, geometry.handoverMixSec)),
             ),
             incoming = Vc108DeckConfig(tempoRamp = incomingRamp, vocalMatchDb = move.incomingVocalMatchDb,
-                filterMode = if (muffle || curves?.dropArrival == true) Vc108FilterMode.LPF24 else Vc108FilterMode.BYPASS,
+                filterMode = if (curves?.arrivalContinuity == true) Vc108FilterMode.LPF24 else Vc108FilterMode.BYPASS,
                 filterStartHz = if (technique == DjTechnique.HOOK_INTERPOLATION_TEASE) 450f else 700f,
                 filterEndHz = 18000f, filterStartFrame = frame(move.incomingLoopStartMixSec ?: ctxHold(plan)),
                 filterEndFrame = frame(swapSec), filterResonance = .707f,

@@ -261,6 +261,8 @@ internal object NativeSessionAdmission {
             NativeSessionAdmissionDecision.NonFinitePcm -> "native_pcm_non_finite"
             is NativeSessionAdmissionDecision.PeakClipping ->
                 "native_peak_clipping:${decision.truePeakDbtp?.let { "%.2f".format(java.util.Locale.ROOT, it) }}"
+            is NativeSessionAdmissionDecision.EnergyDiscontinuity ->
+                "native_energy_discontinuity:${decision.defects.sortedBy { it.name }.joinToString(",") { it.name }}"
         }
 
     fun shipSafe(report: AcousticVerificationReport?): Boolean = refusal(report) == null
@@ -302,23 +304,20 @@ internal fun toV3ForPlanner(
     ).snapshotForPlanner()
     if (normalizedAnalysis.isUsable && v3.beatsMs.isEmpty() && v3.bpm > 1.0 && v3.durationMs > 0L) {
         val beatMs = (60_000.0 / v3.bpm).roundToLong().coerceAtLeast(250L)
-        val bpb = v3.beatsPerBar.coerceIn(2, 12)
         val firstMs = (normalizedAnalysis.firstBeat.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0)
             .let { (it * 1000.0).roundToLong().coerceIn(0L, v3.durationMs) }
         val beats = ArrayList<Long>()
-        val downs = ArrayList<Long>()
         var t = firstMs
-        var idx = 0
         while (t <= v3.durationMs && beats.size < 2048) {
             beats += t
-            if (idx % bpb == 0) downs += t
             t += beatMs
-            idx++
         }
         return v3.copy(
             analysisLevel = if (v3.analysisLevel == AnalysisLevel.NONE) AnalysisLevel.HEAD_TAIL else v3.analysisLevel,
             beatsMs = beats.toList(),
-            downbeatsMs = if (v3.downbeatsMs.isEmpty()) downs.toList() else v3.downbeatsMs,
+            // A BPM-derived clock is usable for conservative preparation, but it is
+            // not measured bar phase or high-confidence beat evidence.
+            gridConfidence = minOf(v3.gridConfidence, 0.3f),
         )
     }
     return v3

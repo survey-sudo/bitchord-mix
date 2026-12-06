@@ -206,7 +206,7 @@ data class AcousticVerificationReport(
     /** Continuous musical ranking in [0, 1]; missing evidence is neutral, never a veto. */
     val qualityScore: Double = 0.5,
     val hardDefects: Set<AcousticHardDefect> = emptySet(),
-    /** Measured once; applied by the compiler, not proof of a second rendered pass. */
+    /** Source-aligned local arrival match, with p90 fallback when unavailable. */
     val recommendedDeckBAutoTrimDb: Float? = null,
 ) {
     val passed: Boolean get() = verdict == AcousticVerdict.PASSED || verdict == AcousticVerdict.REPAIRED
@@ -216,10 +216,9 @@ data class AcousticVerificationReport(
  * Single measured-safety admission decision shared by planning, native preparation and
  * every report-bearing readiness/upgrade callback.
  *
- * [AcousticVerificationReport.passed] stays an honest acoustic verdict. Advisory
- * energy holes/jumps remain FAILED, but they are not physical danger: the verifier
- * has already applied its one calibration pass. Only output the probe actually
- * measured as unsafe refuses the candidate.
+ * Only measured output defects refuse a candidate. Energy defects require
+ * source-aligned controls; broad raw before/after context cannot justify a veto.
+ * The verifier remeasures its single calibration before attaching a safe result.
  *
  * An absent measurement — no report at all, no probe windows (`NO_PROBE`), or a
  * simulated (non-native) probe — is evidence *about the diagnostic probe*, not
@@ -232,22 +231,32 @@ sealed interface NativeSessionAdmissionDecision {
     data object Admitted : NativeSessionAdmissionDecision
     data object NonFinitePcm : NativeSessionAdmissionDecision
     data class PeakClipping(val truePeakDbtp: Double?) : NativeSessionAdmissionDecision
+    data class EnergyDiscontinuity(val defects: Set<AcousticHardDefect>) : NativeSessionAdmissionDecision
 
     val admitted: Boolean get() = this is Admitted
 
     companion object {
         val SAFETY_DEFECTS: Set<AcousticHardDefect> =
-            setOf(AcousticHardDefect.NON_FINITE_PCM, AcousticHardDefect.CLIPPING)
+            AcousticHardDefect.entries.toSet()
 
         fun of(report: AcousticVerificationReport?): NativeSessionAdmissionDecision = when {
             report == null -> Admitted
             AcousticHardDefect.NON_FINITE_PCM in report.hardDefects -> NonFinitePcm
             AcousticHardDefect.CLIPPING in report.hardDefects -> PeakClipping(report.metrics["truePeakDbtp"])
+            report.source == AcousticProbeSource.NATIVE_PCM &&
+                (report.metrics["sourceAlignedEnergyWindows"] ?: 0.0) > 0 &&
+                AcousticGate.G4_ENERGY !in report.unavailableEvidence &&
+                report.hardDefects.any { it == AcousticHardDefect.ENERGY_HOLE || it == AcousticHardDefect.ENERGY_JUMP } ->
+                EnergyDiscontinuity(report.hardDefects.intersect(setOf(AcousticHardDefect.ENERGY_HOLE, AcousticHardDefect.ENERGY_JUMP)))
             else -> Admitted
         }
 
-        fun safetyDefects(report: AcousticVerificationReport?): Set<AcousticHardDefect> =
-            report?.hardDefects.orEmpty().intersect(SAFETY_DEFECTS)
+        fun safetyDefects(report: AcousticVerificationReport?): Set<AcousticHardDefect> = when (val decision = of(report)) {
+            Admitted -> emptySet()
+            NonFinitePcm -> setOf(AcousticHardDefect.NON_FINITE_PCM)
+            is PeakClipping -> setOf(AcousticHardDefect.CLIPPING)
+            is EnergyDiscontinuity -> decision.defects
+        }
     }
 }
 

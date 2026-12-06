@@ -934,7 +934,26 @@ object MixMachine {
         if (prep != null) {
             if (prep.rendererPrepared) return state to emptyList()
             val reason = event.reason.ifBlank { "renderer_build_refused" }
-            return abandonPrep(prep, RefusalReason.RENDERER_UNAVAILABLE, reason, "renderer-build-refused", config)
+            val rejected = event.rejectedPlan
+            val plan = prep.plan
+            // A measured defect belongs to one candidate. Re-freeze and decode another
+            // candidate while lead remains, rather than poisoning every later placement.
+            // The growing exclusions bound this recovery and prevent per-tick rerolls.
+            val measuredDecline = rejected != null && plan != null && rejected.planId == plan.planId && rejected.recipeId == plan.recipeId &&
+                rejected.generation == prep.generation &&
+                rejected.outTrackId == prep.pair.outTrackId && rejected.inTrackId == prep.pair.inTrackId &&
+                rejected.acousticVerification?.source == AcousticProbeSource.NATIVE_PCM &&
+                !NativeSessionAdmissionDecision.of(rejected.acousticVerification).admitted
+            if (measuredDecline && rejected != null && plan != null &&
+                rejected.recipeId !in prep.excludedRecipeIds && prep.excludedRecipeIds.size < 3 &&
+                plan.frozenExitMs - prep.lastPositionMs >= config.commitLeadMs(plan.barDurationMs) + config.remixMinLeadMs
+            ) {
+                return startPrep(state, prep.pair, prep.djLevel, prep.lastPositionMs, prep.isPlaying,
+                    prep.excludedRecipeIds + rejected.recipeId, cancelExisting = true, retireIncoming = false,
+                    TelemetryEventType.MIX_PREP_STARTED, config)
+            }
+            return abandonPrep(prep, if (measuredDecline) RefusalReason.CHOREOGRAPHY_UNAVAILABLE else RefusalReason.RENDERER_UNAVAILABLE,
+                reason, "renderer-build-refused", config)
         }
         if (state is MixState.LastResort && !state.rendererPrepared) {
             val failed = MixState.Failed(

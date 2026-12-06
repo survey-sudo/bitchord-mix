@@ -234,7 +234,7 @@ internal class WholeTrackPipeline(
                     // vc104 PR-4: boundary SCNet separation is a heavy job; the waiting caller
                     // (djmix-boundary-vocals) does NOT hold the heavy-job lock, so this can never
                     // deadlock, it only serialises against analysis/prep/stem separation.
-                    DjmixHeavyJobLock.withHeavyJobLock {
+                    DjmixHeavyJobLock.withHeavyJobLock(abort) {
                         if (abort()) return@submit null
                         val decoded = copy.open()?.use { AudioDecoder.decodeRegionStereo(it, from, to, abort) } ?: return@submit null
                         val (pcm, actualStart) = decoded
@@ -273,12 +273,15 @@ internal class WholeTrackPipeline(
         uri: Uri,
         copy: AudioCopy,
         effectiveDuration: Double,
+        shouldAbort: () -> Boolean,
     ): WholeTrackAudio {
         val structRate = TrackFeatures.sampleRate
         val decodeStarted = elapsedNow()
-        val decoded = copy.open()?.use { AudioDecoder.decodeRegion(it, 0.0, effectiveDuration) { yieldOrStopped() } }
+        val source = copy.open() ?: throw java.io.IOException("Analysis source unavailable: $trackId")
+        val decoded = source.use { AudioDecoder.decodeRegion(it, 0.0, effectiveDuration) { shouldAbort() || yieldOrStopped() } }
             ?: return WholeTrackAudio()
         val (pcm, _) = decoded
+        if (shouldAbort()) return WholeTrackAudio()
         val decodeMs = elapsedNow() - decodeStarted
 
         // A decode that stops early is indistinguishable downstream from trailing silence;
@@ -348,6 +351,7 @@ internal class WholeTrackPipeline(
         downbeatsHint: DoubleArray?,
         presence50fps: FloatArray?,
         dspMask: List<Double>,
+        shouldAbort: () -> Boolean,
     ): Pair<SongMap?, Long> {
         if (skipPhraseStructure()) return null to 0L
         val started = elapsedNow()
@@ -389,7 +393,7 @@ internal class WholeTrackPipeline(
         } else map
         val correctedMap = baseMap?.let { applyPcmFalseEndingsAndIntroSalience(it, fullPcm, structRate, audibleEndSec) }
         val structWallMs = elapsedNow() - started
-        if (correctedMap != null) {
+        if (correctedMap != null && !shouldAbort()) {
             PhraseMaps.put(trackId, correctedMap)
             val v2 = correctedMap.structure
             Log.i(
@@ -543,8 +547,9 @@ internal class WholeTrackPipeline(
     ): WholeTrack {
         val started = elapsedNow()
         val timings = AnalysisStageTimings()
+        if (shouldAbort()) return WholeTrack(null, aborted = true)
         if (!AutomixModels.isReady()) return WholeTrack(null, aborted = true)
-        val copy = copyToRead(trackId, uri, durationSeconds) ?: return WholeTrack(null)
+        val copy = copyToRead(trackId, uri, durationSeconds) ?: throw java.io.IOException("Analysis copy unavailable: $trackId")
         // Recorded before the outcome is known: a missing analysis stays unretryable
         // per copy key, while bad/short copies are handled explicitly below.
         triedRenditions.add(copy.key)
@@ -564,9 +569,9 @@ internal class WholeTrackPipeline(
         val tailStart = max(0.0, effectiveDuration - (TAIL_MODEL_WINDOWS * span - (TAIL_MODEL_WINDOWS - 1) * AudioMath.WINDOW_OVERLAP_SECONDS))
 
         // Pass-1 before whole-track Pass-2: mono opening grid + light DSP (no vocal pass).
-        if (!isStopped()) {
+        if (!isStopped() && !shouldAbort()) {
             playbackFirst()
-            val preHead = analyzeMonoWindow(openSource, 0.0, minOf(effectiveDuration, span), deriveFeatures = true, timings = timings)
+            val preHead = analyzeMonoWindow(openSource, 0.0, minOf(effectiveDuration, span), deriveFeatures = true, timings = timings, shouldAbort = shouldAbort)
             if (preHead != null) {
                 onGridReady(effectiveDuration, preHead.grid, preHead.features, preHead.levelWindow, copy.provenance)
             }
@@ -575,8 +580,9 @@ internal class WholeTrackPipeline(
         if (shouldAbort()) return WholeTrack(null, aborted = true)
 
         playbackFirst()
-        val audio = decodeWholeTrack(trackId, uri, copy, effectiveDuration)
+        val audio = decodeWholeTrack(trackId, uri, copy, effectiveDuration, shouldAbort)
         timings.decodeMs += audio.decodeMs
+        if (shouldAbort()) return WholeTrack(null, aborted = true)
         if (isStopped()) return WholeTrack(null)
         if (audio.decodedShort) return WholeTrack(null, decodedShort = true)
         val featureSamples = audio.featureSamples ?: return WholeTrack(empty(trackId, effectiveDuration, copy.provenance))
@@ -614,7 +620,7 @@ internal class WholeTrackPipeline(
                 synchronized(beatLock) {
                     if (yieldOrStopped()) null else {
                         val inferStarted = elapsedNow()
-                        tracker.track(it, offsetSeconds = 0.0, melMs = melMs).also {
+                        tracker.track(it, offsetSeconds = 0.0, melMs = melMs, shouldAbort = shouldAbort).also {
                             timings.niroviMs += elapsedNow() - inferStarted
                         }
                     }
@@ -629,7 +635,7 @@ internal class WholeTrackPipeline(
                 synchronized(presenceLock) {
                     if (yieldOrStopped()) null else {
                         val inferStarted = elapsedNow()
-                        vocalPresence.track(it).also { timings.syvenuMs += elapsedNow() - inferStarted }
+                        vocalPresence.track(it, shouldAbort = shouldAbort).also { timings.syvenuMs += elapsedNow() - inferStarted }
                     }
                 }
             }
@@ -668,7 +674,7 @@ internal class WholeTrackPipeline(
             for ((from, to) in AudioMath.modelWindows(headEnd, tailStart, effectiveDuration, span)) {
                 if (isStopped()) return WholeTrack(null)
                 if (shouldAbort()) return WholeTrack(null, aborted = true)
-                analyzeMonoWindow(openSource, from, to, deriveFeatures = false, includeVocals = true, timings = timings)
+                analyzeMonoWindow(openSource, from, to, deriveFeatures = false, includeVocals = true, timings = timings, shouldAbort = shouldAbort)
                     ?.let(regions::add)
             }
             if (isStopped()) return WholeTrack(null)
@@ -707,6 +713,7 @@ internal class WholeTrackPipeline(
         val downbeats = allBeats.downbeats.ifEmpty { features.downbeats }.sorted()
 
         val audibleEndSec = features.contentEndTime.takeIf { it > 0.0 && it <= effectiveDuration } ?: effectiveDuration
+        if (shouldAbort()) return WholeTrack(null, aborted = true)
         val (structureMap, structWallMs) = buildPhraseMap(
             trackId = trackId,
             featureSamples = featureSamples,
@@ -717,9 +724,11 @@ internal class WholeTrackPipeline(
             downbeatsHint = downbeats.toDoubleArray().takeIf { it.isNotEmpty() },
             presence50fps = presence50fps,
             dspMask = features.vocalActivityMask,
+            shouldAbort = shouldAbort,
         )
 
         val falseEndings = structureMap?.structure?.falseEndingRangesMs.orEmpty()
+        if (shouldAbort()) return WholeTrack(null, aborted = true)
         val latestReboundEndSec = falseEndings.maxOfOrNull {
             it.endMs / 1000.0 + StructureTuning.FALSE_ENDING_REBOUND_MIN_SEC
         }
@@ -837,10 +846,13 @@ internal class WholeTrackPipeline(
         deriveFeatures: Boolean = false,
         includeVocals: Boolean = false,
         timings: AnalysisStageTimings? = null,
+        shouldAbort: () -> Boolean = { false },
     ): AnalysisRegion? {
+        if (shouldAbort()) return null
         playbackFirst()
         val decodeStarted = elapsedNow()
-        val decoded = openSource()?.use { AudioDecoder.decodeRegion(it, startSeconds, endSeconds) { yieldOrStopped() } }
+        val source = openSource() ?: throw java.io.IOException("Analysis region source unavailable")
+        val decoded = source.use { AudioDecoder.decodeRegion(it, startSeconds, endSeconds) { shouldAbort() || yieldOrStopped() } }
             ?: run {
                 Log.d(TAG, "Region [$startSeconds, $endSeconds) would not open")
                 return null
@@ -853,29 +865,33 @@ internal class WholeTrackPipeline(
         }
 
         val seconds = pcm.samples.size / pcm.sampleRate
+        if (shouldAbort()) return null
         val inputs = AudioMath.monoWindowInputs(pcm, actualStart, seconds, deriveFeatures, computeLevel = deriveFeatures || includeVocals)
 
         playbackFirst()
+        if (shouldAbort()) return null
         val specStarted = elapsedNow()
         val spec = inputs.forModel?.let { MelSpectrogram.compute(it) }
         val melMs = elapsedNow() - specStarted
         if (inputs.forModel != null) timings?.let { it.melMs += melMs }
+        if (shouldAbort()) return null
 
         val rawGrid = spec?.let {
             synchronized(beatLock) {
                 if (yieldOrStopped()) null else {
                     val inferStarted = elapsedNow()
-                    tracker.track(it, offsetSeconds = actualStart, melMs = melMs).also {
+                    tracker.track(it, offsetSeconds = actualStart, melMs = melMs, shouldAbort = shouldAbort).also {
                         timings?.let { it.niroviMs += elapsedNow() - inferStarted }
                     }
                 }
             }
         }
+        if (shouldAbort()) return null
         val vocalValues = if (includeVocals && spec != null) {
             synchronized(presenceLock) {
                 if (yieldOrStopped()) null else {
                     val inferStarted = elapsedNow()
-                    vocalPresence.track(spec).also {
+                    vocalPresence.track(spec, shouldAbort = shouldAbort).also {
                         timings?.let { it.syvenuMs += elapsedNow() - inferStarted }
                     }
                 }
@@ -883,6 +899,7 @@ internal class WholeTrackPipeline(
         } else {
             null
         }
+        if (shouldAbort()) return null
         return AnalysisRegion(
             grid = rawGrid?.let { AudioMath.snapGrid(it, inputs.onsets) },
             seconds = seconds,

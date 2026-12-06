@@ -1,10 +1,18 @@
 package com.music.bitchord.playback
 
+import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import com.music.bitchord.playback.audio.DspChain
+import com.music.bitchord.playback.audio.PrecisionAudioSink
+import com.music.bitchord.playback.audio.PrecisionAudioSinkTest
 import com.music.bitchord.playback.loopmix.LoopMixPort
 import com.music.bitchord.playback.loopmix.LoopMixRenderer
 import com.music.bitchord.playback.loopmix.LoopMixSession
@@ -17,10 +25,13 @@ import org.junit.Assert.*
 import org.junit.Test
 import java.io.File
 import java.lang.reflect.Proxy
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.file.Files
 import kotlin.math.roundToLong
 
 /** Exercises production finishLoop (and finish routing), not a copied decision helper. */
+@androidx.annotation.OptIn(UnstableApi::class)
 class LoopHandoverCleanupTest {
     private class Deck(val name: String, val events: MutableList<String>) {
         var position = 0L
@@ -98,12 +109,13 @@ class LoopHandoverCleanupTest {
         anchor: Double = 13.0,
         started: Boolean = true,
         adopted: Boolean = true,
+        incomingAudio: IncomingPcm? = null,
     ) : AutoCloseable {
         val events = mutableListOf<String>()
         val out = Deck("out", events)
         val inn = Deck("in", events)
         val outPort = LoopMixPort()
-        val inPort = LoopMixPort()
+        val inPort = incomingAudio?.sink?.dspChain?.transition?.loop ?: LoopMixPort()
         private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         private var clockPublishedAt = 0L
         private val targetAtPublish = anchor + delaySec
@@ -137,11 +149,12 @@ class LoopHandoverCleanupTest {
                 completionTookOver = get("capturedLoopTookOver")
             },
             nowMs = { nowMs },
+            loopPortOf = { player -> when (player) { inn.player -> inPort; out.player -> outPort; else -> null } },
         )
 
         init {
             session.attach(outPort, inPort)
-            inPort.armIncoming(LoopMixPort.InArm((anchor * 1e6).roundToLong()))
+            session.armIncoming(inPort, outgoingNormalization = 0.5f, incomingNormalization = 1f)
             outPort.tookOver = true
             out.position = ((100.0 + clock.elementAt + delaySec) * 1000).roundToLong()
             inn.position = ((anchor + delaySec) * 1000).roundToLong()
@@ -213,6 +226,155 @@ class LoopHandoverCleanupTest {
                 .apply { isAccessible = true }.invoke(controller, inn.player)
         }
         override fun close() { scope.cancel() }
+    }
+
+    private class IncomingPcm {
+        private val delegate = PrecisionAudioSinkTest.FakeAudioSink()
+        val sink = PrecisionAudioSink(
+            delegate, DspChain(SpatialAudioProcessor(), EqualizerProcessor(), TransitionFilterProcessor()),
+            enableFloatOutput = true,
+        )
+
+        init { configure() }
+
+        fun configure() {
+            val format = Format.Builder().setSampleMimeType(MimeTypes.AUDIO_RAW)
+                .setPcmEncoding(C.ENCODING_PCM_FLOAT).setChannelCount(2).setSampleRate(48_000).build()
+            sink.configure(AudioSink.AudioSinkConfig.Builder(format).build())
+        }
+
+        fun sample(trackUs: Long): Float {
+            val input = ByteBuffer.allocate(8).order(ByteOrder.nativeOrder())
+            input.putFloat(0.4f).putFloat(0.4f).flip()
+            assertTrue(sink.handleBuffer(input, trackUs, 1))
+            return delegate.lastHandledBuffer!!.order(ByteOrder.nativeOrder()).getFloat(0)
+        }
+    }
+
+    @Test fun lateSilentBRetainsMatchedGainAndSpliceAcrossRecoveryFlushAndCompletion() {
+        for (adoptOriginal in listOf(false, true)) for (flushInsideSeek in listOf(false, true)) {
+            val audio = IncomingPcm()
+            Rig(incomingAudio = audio).use { r ->
+                r.registerSessionListener()
+                if (adoptOriginal) assertEquals(0f, audio.sample(12_750_000), 0f)
+                r.incomingPosition(12.75) // Both clocks lag >150 ms, and B is still before H=13.
+                if (flushInsideSeek) r.inn.onSeek = { audio.sink.flush() }
+                r.invoke()
+                if (!flushInsideSeek) audio.sink.flush()
+
+                assertEquals("loop-handover-drift-recovery", r.completionReason)
+                assertEquals(1, r.inn.seeks.size)
+                assertNull(r.inPort.inArm) // Transport complete; the envelope still owns the samples.
+                assertEquals(0.5f, requireNotNull(r.inPort.incomingHandover).handoverGain, 0f)
+                assertEquals(listOf("stop"), r.out.destructive)
+                assertTrue(r.inn.destructive.isEmpty())
+
+                assertEquals(0f, audio.sample(C.TIME_UNSET), 0f)
+                // No PCM arrived for another 1.8 seconds: it still starts the same 25 ms
+                // splice at matched gain, rather than skipping ahead through the gain glide.
+                val firstUs = (r.inn.seeks.single() + 1_800L) * 1000L
+                assertEquals(0f, audio.sample(firstUs), 0f)
+                assertEquals(0.1f, audio.sample(firstUs + 12_500), 1e-6f)
+                assertEquals(0.2f, audio.sample(firstUs + 25_000), 1e-6f)
+                assertEquals(0.3f, audio.sample(firstUs + 1_025_000), 1e-6f)
+                assertEquals(0.4f, audio.sample(firstUs + 2_025_000), 1e-6f)
+            }
+        }
+    }
+
+    @Test fun unstartedBRetainsMatchedGainUntilItsFirstRecoveredPcm() {
+        val audio = IncomingPcm()
+        Rig(started = false, adopted = false, incomingAudio = audio).use { r ->
+            r.inn.ready = false
+            r.inn.state = Player.STATE_BUFFERING
+            r.inPort.invalidatePosition()
+            r.invoke()
+            audio.sink.flush() // Startup and seek may each flush before the first recovered PCM.
+            audio.sink.flush()
+            audio.sink.reset()
+            audio.configure()
+
+            assertEquals(listOf("in:seek", "in:play=true", "adopt"), r.events)
+            val firstUs = r.inn.seeks.single() * 1000L
+            assertEquals(0f, audio.sample(firstUs), 0f)
+            assertEquals(0.1f, audio.sample(firstUs + 12_500), 1e-6f)
+            assertEquals(0.2f, audio.sample(firstUs + 25_000), 1e-6f)
+        }
+    }
+
+    @Test fun alreadyAudibleBCompletesWithoutSeekOrAnotherSplice() {
+        val audio = IncomingPcm()
+        Rig(incomingAudio = audio).use { r ->
+            assertEquals(0.2f, audio.sample(13_025_000), 1e-6f)
+            r.incomingPosition(13.05) // Both clocks behind, but this B is already audible.
+            r.invoke()
+
+            assertTrue(r.inn.seeks.isEmpty())
+            assertEquals("loop-complete", r.completionReason)
+            r.session.close() // Native/session retirement must leave the surviving envelope alone.
+            val expected = 0.4f * PrecisionAudioSink.handoverLevelAt(0.5f, 0.3 / 2.0)
+            assertEquals(expected, audio.sample(13_325_000), 1e-6f)
+            assertNull(r.inPort.inArm)
+        }
+    }
+
+    @Test fun repeatedOccurrenceCancelsPendingRecoveryEvenAtTheSameQueueIndex() {
+        val audio = IncomingPcm()
+        Rig(incomingAudio = audio).use { r ->
+            r.incomingPosition(12.75)
+            r.invoke()
+            audio.sink.flush()
+            r.registerSessionListener()
+            val before = Player.PositionInfo(null, 0, null, null, 0, r.inn.position, r.inn.position, -1, -1)
+            val after = Player.PositionInfo(null, 0, null, null, 0, 0L, 0L, -1, -1)
+            r.inn.listeners.toList().forEach {
+                it.onPositionDiscontinuity(before, after, Player.DISCONTINUITY_REASON_AUTO_TRANSITION)
+            }
+
+            assertNull(r.inPort.incomingHandover)
+            assertEquals(0.4f, audio.sample(0L), 1e-6f)
+        }
+    }
+
+    @Test fun userSeekCancelsPendingRecoveryEvenInsideTheScrubSuppressionWindow() {
+        val audio = IncomingPcm()
+        Rig(incomingAudio = audio).use { r ->
+            r.incomingPosition(12.75)
+            r.invoke()
+            audio.sink.flush() // The authorized internal recovery seek.
+            r.registerSessionListener()
+            r.inn.onSeek = { audio.sink.flush() }
+            r.inn.player.seekTo(0L) // A user seek, before any B PCM was decoded.
+
+            assertNull(r.inPort.incomingHandover)
+            assertEquals(0.4f, audio.sample(0L), 1e-6f)
+        }
+    }
+
+    @Test fun retainedRearmUsesFreshIdentityAndKeepsTheInstalledMatchedGain() {
+        Rig().use { r ->
+            val previous = requireNotNull(r.inPort.inArm)
+            r.inPort.disarm()
+            assertTrue(r.session.rearmIncoming(r.inPort))
+            val replacement = requireNotNull(r.inPort.inArm)
+            assertNotSame(previous, replacement)
+            assertEquals(previous.handoverUs, replacement.handoverUs)
+            assertEquals(0.5f, replacement.handoverGain, 0f)
+            assertFalse(r.inPort.completeIncomingHandover(previous))
+        }
+    }
+
+    @Test fun staleSessionCannotRecoverOrCompleteAReplacementIncomingArm() {
+        Rig().use { r ->
+            val replacement = LoopMixPort.InArm(13_000_000, handoverGain = 1f)
+            r.inPort.armIncoming(replacement)
+            assertFalse(r.session.prepareIncomingRecovery(13_300_000))
+            assertFalse(r.session.completeIncomingHandover())
+            assertFalse(r.session.rearmIncoming(r.inPort))
+            r.session.close()
+            assertSame(replacement, r.inPort.inArm)
+            assertEquals(1f, requireNotNull(r.inPort.incomingHandover).handoverGain, 0f)
+        }
     }
 
     @Test fun alignedCleanupIgnoresFrozenGeneratedEndpointAndRetiresOnlySpare() {

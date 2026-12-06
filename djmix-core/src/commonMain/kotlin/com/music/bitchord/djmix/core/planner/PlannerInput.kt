@@ -241,12 +241,12 @@ internal object TrackSignalOps {
             before != null && after != null && after >= .62 && after - before >= .18
         }
         return (effectiveDrops(track).filter { it.strength >= .60f }.map { it.timeMs } + sectionArrivals + measuredJumps)
-            .map { audibleArrivalBeat(track, it) }
+            .map { musicalArrivalAt(track, it) }
             .distinct().sorted()
     }
 
     /** Section labels can precede an impact. Resolve to signal-bearing grid evidence within one bar. */
-    private fun audibleArrivalBeat(track: TrackAnalysisV3, labelMs: Long): Long {
+    internal fun musicalArrivalAt(track: TrackAnalysisV3, labelMs: Long): Long {
         if (track.gridConfidence < .65f || track.beatsMs.isEmpty()) return labelMs
         val bar = barDurationMs(track)
         val beat = beatDurationMs(track)
@@ -258,11 +258,20 @@ internal object TrackSignalOps {
         val energies = nearby.associateWith { meanEnergyInWindow(track, it, it + minOf(150L, beat / 4)) }
         val atLabel = meanEnergyInWindow(track, labelMs, labelMs + minOf(100L, beat / 8))
         val peak = energies.values.filterNotNull().maxOrNull()
-        if (atLabel != null && peak != null && peak >= .60 && peak - atLabel >= .18) {
+        val audible = if (atLabel != null && peak != null && peak >= .60 && peak - atLabel >= .18) {
             nearby.firstOrNull { it >= labelMs - 40 && (energies[it] ?: 0.0) >= maxOf(.60, peak * .75) }
-                ?.let { return it }
-        }
-        return if (abs(nearest - labelMs) <= beat / 2) nearest else labelMs
+                ?: nearest
+        } else if (abs(nearest - labelMs) <= beat / 2) nearest else return labelMs
+        // A loud pickup kick is not automatically the new bar/phrase. Prefer
+        // the nearby analyzed downbeat when its audio sustains the arrival.
+        // Explicit, confident off-bar phrase evidence preserves real pickups.
+        if (track.structure.phrases.any { it.confidence >= .65f && abs(it.timeMs - audible) <= 40 }) return audible
+        val downbeat = track.downbeatsMs.filter { it in (audible - 40)..(audible + beat + 40) }
+            .minByOrNull { abs(it - audible) } ?: return audible
+        val downEnergy = meanEnergyInWindow(track, downbeat, downbeat + minOf(150L, beat / 4))
+        val audibleEnergy = energies[audible]
+        return if (abs(downbeat - audible) <= 40 || downEnergy != null && audibleEnergy != null &&
+            downEnergy >= .60 && downEnergy >= audibleEnergy * .75) downbeat else audible
     }
 
     fun effectiveBuilds(track: TrackAnalysisV3): List<TimeRangeMs> {

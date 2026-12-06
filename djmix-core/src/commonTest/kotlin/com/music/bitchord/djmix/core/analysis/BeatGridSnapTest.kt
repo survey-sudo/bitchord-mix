@@ -135,8 +135,10 @@ class BeatGridSnapTest {
             val kick = kickAt(time, seconds = 0.07, amplitude = 0.9)
             for (i in kick.indices) if (i < pcm.size) pcm[i] += kick[i]
         }
-        val rigid = trueBeats.indices.map { 1_000L + it * 500L }
-        val fit = BeatGridSnap.snapBeatsWithCombFit(rigid, pcm, sampleRate, beatsPerBar = 4)
+        // The neural tracker follows the drummer. Refinement tightens its
+        // local error; it must not replace it with an unconstrained new clock.
+        val tracked = trueBeats.map { it + 10L }
+        val fit = BeatGridSnap.snapBeatsWithCombFit(tracked, pcm, sampleRate, beatsPerBar = 4)
         assertEquals(4, fit.barBeatIntervalsMs.size)
         fit.barBeatIntervalsMs.forEachIndexed { bar, interval ->
             assertTrue(
@@ -179,5 +181,38 @@ class BeatGridSnapTest {
             fit.downbeatsMs,
             fit.beatsMs.filterIndexed { index, _ -> index % 4 == fit.downbeatPhase },
         )
+    }
+
+    @Test
+    fun kicklessBarsKeepOriginalBeatsAndNeuralDownbeatPhase() {
+        val beats = (0L until 24_000L step 500L).toList()
+        val downbeats = beats.filterIndexed { index, _ -> index % 4 == 2 }
+        val pcm = FloatArray(sampleRate * 25)
+        for (time in beats.filter { it < 8_000L || it >= 16_000L }) {
+            val kick = kickAt(time, seconds = .07)
+            for (i in kick.indices) if (i < pcm.size) pcm[i] += kick[i]
+        }
+        val fit = BeatGridSnap.snapBeatsWithCombFit(beats, pcm, sampleRate, downbeatsMs = downbeats)
+        assertEquals(2, fit.downbeatPhase, "kick accents cannot overwrite the neural bar phase")
+        for (index in beats.indices) {
+            assertTrue(kotlin.math.abs(fit.beatsMs[index] - beats[index]) <= BeatGridSnap.SEARCH_WINDOW_MS)
+            if (beats[index] in 8_500L..15_500L) assertEquals(beats[index], fit.beatsMs[index])
+        }
+        assertTrue(kotlin.math.abs(16_000L - fit.beatsMs[32]) <= 2L)
+        assertEquals(fit.beatsMs.filterIndexed { index, _ -> index % 4 == 2 }, fit.downbeatsMs)
+    }
+
+    @Test
+    fun silentStemWindowPreservesPhaseAndConvertsLocalBeatIndexToGlobal() {
+        val global = (0..40).map { it * .5 }
+        for (first in 1..4) {
+            val window = global.drop(first).take(16).map { it - global[first] }
+            val downs = global.filterIndexed { index, _ -> index % 4 == 3 }
+                .filter { it in global[first]..global[first + 15] }.map { it - global[first] }
+            val fit = BeatGridSnap.refineBeatsOnDrumsBass(window, downs, FloatArray(sampleRate * 8),
+                FloatArray(sampleRate * 8), sampleRate)
+            assertEquals(window.map { (it * 1000).toLong() }, fit.beatsMs)
+            assertEquals(3, BeatGridSnap.globalDownbeatPhase(fit.downbeatPhase, first))
+        }
     }
 }

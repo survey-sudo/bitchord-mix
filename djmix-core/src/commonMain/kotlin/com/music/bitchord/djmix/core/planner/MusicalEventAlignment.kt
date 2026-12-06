@@ -1,0 +1,106 @@
+package com.music.bitchord.djmix.core.planner
+
+import com.music.bitchord.djmix.core.contracts.DeckRenderSetupV1
+import com.music.bitchord.djmix.core.contracts.RenderGeometryV1
+import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
+import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
+import kotlin.math.abs
+
+/** Source identity of the audible swap, independent of the outgoing wall-clock origin. */
+object MusicalEventAlignment {
+    const val OUT_SOURCE_MS = "strikeOutSourceMs"
+    const val IN_SOURCE_MS = "strikeInSourceMs"
+
+    /** Keep a nearby analyzed beat exact; a genuine off-grid pickup remains explicit. */
+    internal fun freeze(plan: TransitionPlanV1, out: TrackAnalysisV3, incoming: TrackAnalysisV3): TransitionPlanV1 {
+        val strike = (plan.swapDownbeatMs - plan.frozenExitMs).toDouble()
+        fun event(track: TrackAnalysisV3, source: Long): Double {
+            val beat = track.beatsMs.minByOrNull { abs(it - source) }
+            return (beat?.takeIf { track.gridConfidence >= .45f && abs(it - source) <= 40 } ?: source).toDouble()
+        }
+        return plan.copy(recipeParams = plan.recipeParams + mapOf(
+            OUT_SOURCE_MS to event(out, plan.outgoingRhythmAt(strike)),
+            IN_SOURCE_MS to event(incoming, plan.incomingAt(strike)),
+        ))
+    }
+
+    data class Report(
+        val declared: Boolean,
+        val outgoingErrorMs: Double?,
+        val incomingErrorMs: Double?,
+    ) {
+        /** Event identity also applies to native drops; continuous kick-lock need not. */
+        val aligned: Boolean get() = !declared || outgoingErrorMs != null && incomingErrorMs != null &&
+            abs(outgoingErrorMs) <= 15.0 && abs(incomingErrorMs) <= 15.0
+    }
+
+    /** Call on the FINAL frozen geometry, after deck-rate/loop/nudge transforms. */
+    fun evaluate(plan: TransitionPlanV1, geometry: RenderGeometryV1, sampleRate: Int): Report {
+        val out = plan.recipeParams[OUT_SOURCE_MS]
+        val incoming = plan.recipeParams[IN_SOURCE_MS]
+        if (out == null && incoming == null) return Report(false, null, null)
+        val strikeMs = (plan.swapDownbeatMs - plan.frozenExitMs).toDouble()
+        return Report(true,
+            sourceAt(geometry.out, strikeMs, sampleRate)?.let { source -> out?.let { source - it } },
+            sourceAt(geometry.inbound, strikeMs, sampleRate)?.let { source -> incoming?.let { source - it } })
+    }
+
+    /** Beat-lock observations from installed source maps, never the planner's average-BPM clock. */
+    fun beatLagsMs(
+        plan: TransitionPlanV1, geometry: RenderGeometryV1, out: TrackAnalysisV3, incoming: TrackAnalysisV3,
+        sampleRate: Int,
+    ): List<Double> {
+        val move = plan.choreography ?: return emptyList()
+        if (!move.beatMatched || out.beatsMs.isEmpty() || incoming.beatsMs.isEmpty()) return emptyList()
+        val outBeat = 60_000.0 / (out.bpm * move.outgoingRate)
+        val inBeat = 60_000.0 / (incoming.bpm * move.incomingRate)
+        // Half/double-time beats coincide on the slower pulse, not every
+        // subdivision of the faster deck. Other polyrhythms are intentional
+        // non-beatmatched bridges and carry event identity instead.
+        val step = maxOf(outBeat, inBeat)
+        if (!step.isFinite() || step <= 0.0) return emptyList()
+        val start = maxOf(plan.approachMs,
+            (move.incomingLoopReleaseMixSec ?: plan.recipeParams["incomingHoldSec"] ?: 0.0) * 1000)
+        fun error(deck: DeckRenderSetupV1, beats: List<Long>, at: Double): Double? {
+            val source = sourceAt(deck, at, sampleRate) ?: return null
+            val before = sourceAt(deck, at - 1.0, sampleRate) ?: return null
+            val after = sourceAt(deck, at + 1.0, sampleRate) ?: return null
+            val rate = (after - before) / 2
+            // A physical loop wrap is not a negative playback rate.
+            if (!rate.isFinite() || rate !in .5..2.0) return null
+            val index = beats.binarySearch(source.toLong())
+            val next = if (index >= 0) index else -index - 1
+            val nearest = listOfNotNull(beats.getOrNull(next - 1), beats.getOrNull(next))
+                .minByOrNull { abs(it - source) } ?: return null
+            return (nearest - source) / rate
+        }
+        return generateSequence(start) { it + step }.takeWhile { it <= plan.overlapDurationMs }
+            .mapNotNull { at ->
+                val a = error(geometry.out, out.beatsMs, at)
+                val b = error(geometry.inbound, incoming.beatsMs, at)
+                if (a != null && b != null) b - a else null
+            }.toList()
+    }
+
+    /** Physical source milliseconds, including captured loops and their END release. */
+    fun sourceAt(deck: DeckRenderSetupV1, mixMs: Double, sampleRate: Int): Double? {
+        if (sampleRate <= 0 || !mixMs.isFinite()) return null
+        val frames = deck.knotFrames
+        val positions = deck.knotPositions
+        if (frames.size < 2 || frames.size != positions.size) return null
+        val at = mixMs * sampleRate / 1000.0
+        if (at < frames.first() || at > frames.last()) return null
+        val hi = frames.indexOfFirst { it >= at }.coerceAtLeast(1)
+        val lo = hi - 1
+        val span = frames[hi] - frames[lo]
+        if (span <= 0.0) return null
+        val unwrapped = positions[lo] + (positions[hi] - positions[lo]) * (at - frames[lo]) / span
+        val length = deck.loopEndFrame - deck.loopStartFrame
+        val release = deck.releaseAtFrame
+        val physical = if (length <= 0 || unwrapped < deck.loopStartFrame) unwrapped else when {
+            release != null && unwrapped >= release -> deck.loopEndFrame + unwrapped - release
+            else -> deck.loopStartFrame + (unwrapped - deck.loopStartFrame) % length
+        }
+        return (deck.regionStartSec * 1000.0 + physical * 1000.0 / sampleRate).takeIf { it.isFinite() }
+    }
+}

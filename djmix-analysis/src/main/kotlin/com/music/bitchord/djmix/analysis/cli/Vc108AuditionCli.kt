@@ -324,8 +324,15 @@ internal object Vc108AuditionCli {
             }
         }
         val windows = AcousticProbeWindow.decodeNative(packed.toDoubleArray())
-        require(windows.isNotEmpty() && windows.zipWithNext().all { (left, right) -> left.startFrame + left.frameCount == right.startFrame }) {
+        val output = windows.filter { it.contextFlag in setOf(-1.0, 0.0, 1.0) }
+        require(output.isNotEmpty() && output.zipWithNext().all { (left, right) -> left.startFrame + left.frameCount == right.startFrame }) {
             "Invalid or discontinuous native probe"
+        }
+        val master = output.filter { it.contextFlag == 0.0 }.associateBy { it.startFrame }
+        require(windows.filter { it.contextFlag !in setOf(-1.0, 0.0, 1.0) }.all {
+            it.contextFlag in setOf(2.0, 3.0, 4.0) && master[it.startFrame]?.frameCount == it.frameCount
+        }) {
+            "Invalid native probe source control rows"
         }
         return AcousticProbe(rate, windows, AcousticProbeSource.NATIVE_PCM)
     }

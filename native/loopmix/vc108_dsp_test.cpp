@@ -517,12 +517,12 @@ void dropKickAndDenseGain(int rate) {
   using bitchord::loopmix::Envelope;
   constexpr double strike = 1;
   constexpr double arrival = .080;
-  Envelope fader{{0}, {0}}, bass, vocal;
+  Envelope fader{{0}, {.8f}}, bass, vocal;
   for (int point = 0; point <= 16; ++point) {
     const double phase = point / 16.0;
     const float eased = float(phase * phase * (3 - 2 * phase));
-    fader.times.push_back(strike - .035 + .035 * phase);
-    fader.values.push_back(float((1 - std::cos(kPi * phase)) / 2));
+    fader.times.push_back(strike + phase);
+    fader.values.push_back(.8f + .2f * eased);
     bass.times.push_back(strike + arrival * phase);
     bass.values.push_back(eased);
     vocal.times.push_back(strike + .17 * phase);
@@ -538,7 +538,7 @@ void dropKickAndDenseGain(int rate) {
   };
   const float bassStep = maxStep(bass), vocalStep = maxStep(vocal);
   assert(bassStep < .0005f && vocalStep < .0002f);
-  assert(fader.clubGainAt(strike) == 1.f && fader.clubGainAt(strike - .035) == 0.f);
+  assert(fader.clubGainAt(strike) == .8f && fader.clubGainAt(strike + 1) == 1.f);
   const Envelope edge{{strike, strike + .001}, {0, 1}};
   assert(edge.clubGainAt(strike + .001) < .1f && edge.clubGainAt(strike + .020) == 1);
   const auto kick = [&](const Envelope& low) {
@@ -564,11 +564,11 @@ void dropKickAndDenseGain(int rate) {
 }
 
 void beatOneBrightness(int rate) {
-  constexpr double strike = 1, openTime = .375, attackTime = .035;
+  constexpr double strike = 1, opening = .5, landing = 2;
   constexpr float frequency = 8000.f;
   const auto brightness = [&](bool automated) {
     Renderer renderer(rate);
-    setStraightDeck(renderer, 1, 3);
+    setStraightDeck(renderer, 1, 4);
     auto& deck = renderer.deck(1);
     for (int frame = 0; frame < int(deck.left.size()); ++frame)
       deck.left[frame] = deck.right[frame] = sine(frame, frequency, rate, .2f);
@@ -576,11 +576,16 @@ void beatOneBrightness(int rate) {
     deck.lowPassHz = {{0}, {2000}};
     for (int point = 0; point <= 16; ++point) {
       const double progress = point / 16.0;
-      deck.gain.times.push_back(strike - attackTime + attackTime * progress);
-      deck.gain.values.push_back(float((1 - std::cos(kPi * progress)) * .5));
-      deck.lowPassHz.times.push_back(strike - openTime + openTime * progress);
-      deck.lowPassHz.values.push_back(float(2000 * std::pow(10, progress * progress * (3 - 2 * progress))));
+      const double eased = progress * progress * (3 - 2 * progress);
+      deck.gain.times.push_back(opening + (strike - opening) * progress);
+      deck.gain.values.push_back(float(.8 * eased));
+      deck.lowPassHz.times.push_back(opening + (strike - opening) * progress);
+      deck.lowPassHz.values.push_back(float(2000 * std::pow(6, eased)));
     }
+    deck.gain.times.push_back(landing);
+    deck.gain.values.push_back(1);
+    deck.lowPassHz.times.push_back(landing);
+    deck.lowPassHz.values.push_back(20000);
     Vc108RackSettings config;
     config.unified = true;
     if (automated) {
@@ -591,11 +596,79 @@ void beatOneBrightness(int rate) {
     }
     assert(renderer.setVc108Rack(config));
     renderer.prepare();
-    return rms(render(renderer, 2 * rate), rate + renderer.limiterLatencyFrames(), rate / 200);
+    const auto output = render(renderer, 3 * rate);
+    return std::array<double, 2>{rms(output, rate + renderer.limiterLatencyFrames(), rate / 200),
+        rms(output, 2 * rate + renderer.limiterLatencyFrames(), rate / 100)};
   };
-  const double delta = db(brightness(true) / brightness(false));
+  const auto filtered = brightness(true), bypass = brightness(false);
+  const double delta = db(filtered[0] / bypass[0]);
   std::printf("%d Hz Beat-1 8 kHz level vs bypass, first 5 ms: %+.3f dB\n", rate, delta);
-  assert(std::abs(delta) < .5);
+  assert(delta > -3 && delta < .5);
+  assert(std::abs(db(filtered[1] / bypass[1])) < .5);
+}
+
+// Render the responsible fader/filter mechanism, rather than blessing unity
+// endpoints. This is signal regression evidence; it is not song preference.
+void arrivalBodyContinuity(int rate) {
+  for (bool muffle : {false, true}) for (bool held : {false, true}) {
+    const auto run = [&](bool legacy) {
+      Renderer renderer(rate);
+      for (int index = 0; index < 2; ++index) {
+        setStraightDeck(renderer, index, 5);
+        auto& deck = renderer.deck(index);
+        for (int frame = 0; frame < int(deck.left.size()); ++frame) {
+          const bool silent = index == 1 && held && frame < rate;
+          const float value = silent ? 0.f : sine(frame, index == 0 ? 200 : 260, rate, .12f) +
+              sine(frame, index == 0 ? 1600 : 2100, rate, .10f) +
+              sine(frame, index == 0 ? 7800 : 6700, rate, .06f);
+          deck.left[frame] = deck.right[frame] = value;
+        }
+        deck.gain = {{0}, {index == 0 ? 1.f : 0.f}};
+        for (int point = 0; point <= 32; ++point) {
+          const double u = point / 32.;
+          const double eased = u * u * (3 - 2 * u);
+          const double time = legacy ? .965 + .035 * u : held ? 1 + u : .5 + .5 * u;
+          const float b = legacy ? float((1 - std::cos(kPi * u)) * .5) : float(.8 * eased);
+          const float gain = legacy ? index == 0 ? std::sqrt(std::max(0.f, 1 - b * b)) : b :
+              held ? index == 0 ? float(std::cos(kPi * eased / 2)) : float(std::sqrt(.64 + .36 * std::pow(std::sin(kPi * eased / 2), 2))) :
+              index == 0 ? std::sqrt(std::max(0.f, 1 - b * b)) : b;
+          deck.gain.times.push_back(time);
+          deck.gain.values.push_back(gain);
+        }
+        if (!legacy && !held) {
+          for (int point = 1; point <= 32; ++point) {
+            const double u = point / 32., eased = u * u * (3 - 2 * u);
+            const float b = float(std::sqrt(.64 + .36 * std::pow(std::sin(kPi * eased / 2), 2)));
+            deck.gain.times.push_back(1 + u);
+            deck.gain.values.push_back(index == 0 ? std::sqrt(std::max(0.f, 1 - b * b)) : b);
+          }
+        }
+      }
+      renderer.deck(0).highPassHz = legacy ? bitchord::loopmix::Envelope{{0, .95, 2}, {20, 1500, 1500}} :
+          bitchord::loopmix::Envelope{{0, 1, 2}, {20, 20, 1500}};
+      renderer.deck(1).lowPassHz = legacy ? bitchord::loopmix::Envelope{{0, .625, 1, 2}, {muffle ? 450.f : 2000.f, muffle ? 450.f : 2000.f, 20000, 20000}} :
+          bitchord::loopmix::Envelope{{0, .5, 1, 2}, {muffle ? 450.f : 2000.f, muffle ? 1800.f : 4000.f, 12000, 20000}};
+      Vc108RackSettings config;
+      config.unified = true;
+      config.decks[0].filterMode = FilterMode::HPF;
+      config.decks[1].filterMode = FilterMode::LPF24;
+      assert(renderer.setVc108Rack(config));
+      renderer.prepare();
+      auto pcm = render(renderer, 3 * rate);
+      pcm.erase(pcm.begin(), pcm.begin() + renderer.limiterLatencyFrames());
+      return pcm;
+    };
+    const auto before = run(true), after = run(false);
+    const double oldBody = levelAt(before, rate, 200, .80, .94);
+    const double newBody = levelAt(after, rate, 200, .80, .94);
+    assert(newBody > .04 && db(newBody / oldBody) > 8);
+    const double prior = rms(after, int(.8 * rate), int(.15 * rate));
+    const double landed = rms(after, int(1.05 * rate), int(.15 * rate));
+    assert(std::abs(db(landed / prior)) < 4.5);
+    assert(rms(after, int(2.25 * rate), rate / 4) > .10);
+    std::printf("arrival native body muffle=%d held=%d: prestrike body %+.2f dB vs old, local master %+.2f dB at %d Hz\n",
+        muffle, held, db(newBody / oldBody), db(landed / prior), rate);
+  }
 }
 
 void trimRecoveryAtSplice(int rate) {
@@ -1148,11 +1221,13 @@ void acousticMetrics(int rate) {
   const auto isolated = probePair(rate, 466.16376f, true);
   const auto killed = probePair(rate, 466.16376f, false, true);
   const auto alignedKilled = probePair(rate, 466.16376f, false, true, 0);
-  assert(clash.size() == 52 && fifth.size() == clash.size());
+  assert(clash.size() == 72 && fifth.size() == clash.size());
   assert(clash.front().startFrame == 0 && clash.front().contextFlag == -1 && clash.front().dryRms[0] > .1);
   assert(clash[10].startFrame == rate && clash[10].contextFlag == 0);
   assert(clash[20].startFrame == 2 * rate && clash[20].contextFlag == 1 && clash[20].dryRms[1] > .1);
-  assert(clash.back().startFrame + clash.back().frameCount == int64_t(5.2 * rate));
+  assert(clash[51].startFrame + clash[51].frameCount == int64_t(5.2 * rate));
+  assert(clash[52].contextFlag == 2 && clash[52].startFrame == rate);
+  assert(clash[62].contextFlag == 3 && clash[62].startFrame == rate);
   assert(std::isnan(clash.front().kickLagMs) && clash[20].harmonicRoughness == 0);
   const auto& onset = clash[11];
   const auto& steady = clash[17];
@@ -1266,9 +1341,48 @@ void wetMaster(int rate) {
   const auto wet = probe(true), dry = probe(false);
   assert(!wet.empty() && wet.size() == dry.size());
   double spike = -100;
-  for (size_t index = 25; index < 60; ++index) spike = std::max(spike, wet[index].summedLufs - dry[index].summedLufs);
+  for (size_t index = 25; index < wet.size(); ++index)
+    if (wet[index].contextFlag == 0) spike = std::max(spike, wet[index].summedLufs - dry[index].summedLufs);
   assert(spike <= 1.5);
   std::printf("max full-scale echo+hall spike %.5f LU\n", spike);
+}
+
+void acousticLandingScopeAndAlignedSources(int rate) {
+  Renderer renderer(rate);
+  for (int index = 0; index < 2; ++index) {
+    setStraightDeck(renderer, index, 8);
+    auto& deck = renderer.deck(index);
+    for (int frame = 0; frame < int(deck.left.size()); ++frame) {
+      const float amplitude = index == 0 ? .08f : frame < 4 * rate ? .16f : .32f;
+      deck.left[frame] = deck.right[frame] = sine(frame, 440, rate, amplitude);
+    }
+  }
+  renderer.deck(0).gain.times = {0, 1};
+  renderer.deck(0).gain.values = {1, 0};
+  renderer.deck(1).gain.times = {0, 1};
+  renderer.deck(1).gain.values = {0, 1};
+  Vc108RackSettings config;
+  config.unified = true;
+  config.beatSec = .5;
+  config.handoverFrame = 2 * rate;
+  config.dryReleaseFrame = rate;
+  config.deckBAutoTrimDb = -.5f;
+  config.postHandoverTrimGlideSec = 2;
+  assert(renderer.setVc108Rack(config));
+  const auto windows = renderer.renderAcousticProbe(0, rate);
+  auto at = [&](int flag, int tenth) -> const AcousticProbeWindow& {
+    const auto found = std::find_if(windows.begin(), windows.end(), [&](const auto& window) {
+      return window.contextFlag == flag && window.startFrame == int64_t(tenth) * (rate / 10);
+    });
+    assert(found != windows.end());
+    return *found;
+  };
+  assert(at(0, 49).startFrame + at(0, 49).frameCount == 5 * rate);
+  assert(at(2, 20).dryRms[0] > .05 && at(3, 20).dryRms[1] > .10);
+  assert(std::abs(at(3, 42).summedLufs - at(3, 32).summedLufs - db(2)) < .02);
+  assert(std::abs(at(0, 32).summedLufs - at(3, 32).summedLufs) < .15);
+  assert(at(0, 32).truePeakDbtp <= -.95);
+  std::printf("acoustic probe covers landing/recovery + solo bar through 5s with aligned source controls at %d Hz\n", rate);
 }
 
 void benchmark(int rate) {
@@ -1391,6 +1505,7 @@ int main() {
   for (int rate : {44100, 48000}) {
     dropKickAndDenseGain(rate);
     beatOneBrightness(rate);
+    arrivalBodyContinuity(rate);
     trimRecoveryAtSplice(rate);
     isolator(rate);
     isolatorReturnToBypass(rate);
@@ -1424,6 +1539,7 @@ int main() {
   residual(rate);
   transportSelection(rate);
   acousticMetrics(rate);
+  acousticLandingScopeAndAlignedSources(rate);
   automationAndRoll(rate);
   clubFilterEnvelope(rate, FilterMode::LPF24, 0);
   clubFilterEnvelope(rate, FilterMode::HPF, 0);

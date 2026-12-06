@@ -39,12 +39,15 @@ class NativePreparedSessionVerificationTest {
     }
 
     private class Host(pair: PreparedPair) : PreparedSessionHost, AutoCloseable {
+        var candidates = emptyList<TransitionPlanV1>()
+        var clock = 0L
         override val stateFlow = MutableStateFlow<PreparedPair?>(pair)
         override val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         override val executor = Executors.newSingleThreadExecutor()
         override fun isReleased() = false
         override fun currentGeneration() = 4L
-        override fun nowMs() = 0L
+        override fun nowMs() = clock
+        override fun recoveryCandidates(pair: PreparedPair) = candidates
         override fun mixExecutor(): MixExecutor? = null
         override fun inLevel(outId: String, inId: String) = 1f
         override fun highQuality() = false
@@ -101,6 +104,63 @@ class NativePreparedSessionVerificationTest {
             assertEquals(1, probes)
             assertTrue(reasons.single().startsWith("native_acoustic_verification:native_peak_clipping:"))
             assertNull(host.stateFlow.value!!.preparedSession)
+        }
+    }
+
+    @Test fun measuredRefusalTriesDistinctCoveredPortfolioCandidateBeforeAbandoningPair() {
+        val pair = pair()
+        val original = requireNotNull(pair.transitionPlanV1)
+        val alternative = original.copy(planId = "alternative", frozenEntryMs = original.frozenEntryMs + 2_000L)
+        val observed = mutableListOf<Long>()
+        val reasons = mutableListOf<String>()
+        Host(pair).use { host ->
+            host.candidates = listOf(original, alternative)
+            val manager = PreparedSessionManager(host, AcousticProbeProvider { _, candidate ->
+                observed += candidate.frozenEntryMs
+                native(candidate, spike = false, peakDbtp = if (candidate.frozenEntryMs == original.frozenEntryMs) -.5 else -1.2)
+            })
+            val recovered = requireNotNull(manager.verifyNativePair(pair, true, onRefusal = { reasons += it }))
+            assertEquals(alternative.frozenEntryMs, recovered.transitionPlanV1?.frozenEntryMs)
+            assertEquals("same preparation stamp owns the replacement", original.planId, recovered.transitionPlanV1?.planId)
+            assertTrue(observed.contains(original.frozenEntryMs))
+            assertTrue(observed.contains(alternative.frozenEntryMs))
+            assertEquals("a candidate is not probed again after rejection", 1, observed.count { it == original.frozenEntryMs })
+            assertTrue(reasons.isEmpty())
+            assertSame(pair, host.stateFlow.value)
+        }
+    }
+
+    @Test fun optionalVerificationFailureLeavesTheInstalledSessionAndCachedAnalysisAlone() {
+        val pair = pair()
+        val plan = requireNotNull(pair.transitionPlanV1)
+        val ready = testPreparedLoopSession(requireNotNull(pair.plan), pair.outId, pair.inId,
+            pair.sampleRate, pair.generation, plan.planId)
+        val installed = pair.copy(preparedSession = ready, safeSession = ready, preparedSessionNoStem = true)
+        try {
+            Host(installed).use { host ->
+                val manager = PreparedSessionManager(host, AcousticProbeProvider { _, candidate -> native(candidate, false, -.5) })
+                assertNull(manager.verifyNativePair(installed, false))
+                assertSame(installed, host.stateFlow.value)
+                assertSame(ready, host.stateFlow.value?.preparedSession)
+                assertSame(installed.outAnalysis, host.stateFlow.value?.outAnalysis)
+            }
+        } finally { ready.close() }
+    }
+
+    @Test fun measuredRefusalDoesNotRetryTheSameCandidateOrOutliveItsComputeBudget() {
+        val pair = pair()
+        val plan = requireNotNull(pair.transitionPlanV1)
+        var probes = 0
+        Host(pair).use { host ->
+            host.candidates = listOf(plan, plan.copy(planId = "duplicate"),
+                plan.copy(planId = "later", frozenEntryMs = plan.frozenEntryMs + 2_000L))
+            val manager = PreparedSessionManager(host, AcousticProbeProvider { _, candidate ->
+                probes++
+                host.clock += 10_000L
+                native(candidate, false, -.5)
+            })
+            assertNull(manager.verifyNativePair(pair, true))
+            assertEquals(1, probes)
         }
     }
 
@@ -193,20 +253,21 @@ class NativePreparedSessionVerificationTest {
         }
     }
 
-    @Test fun productionVerifierAdmitsMeasuredEnergyDefectsThroughReadinessAndFire() {
+    @Test fun productionVerifierAdmitsUnalignedEnergyWarningsAndRefusesAlignedDiscontinuities() {
         for ((defect, mixLufs) in listOf(
             AcousticHardDefect.ENERGY_HOLE to -23.0,
             AcousticHardDefect.ENERGY_JUMP to -6.0,
         )) {
             val pair = pair()
             Host(pair).use { host ->
-                val manager = PreparedSessionManager(host, AcousticProbeProvider { _, p ->
+                // Without source-aligned context 2/3 controls, broad energy stays advisory and passes READY -> RUNNING.
+                val unalignedManager = PreparedSessionManager(host, AcousticProbeProvider { _, p ->
                     native(p, spike = false, mixLufs = mixLufs)
                 })
-                val verified = requireNotNull(manager.verifyNativePair(pair, useNoStemVariant = true))
+                val verified = requireNotNull(unalignedManager.verifyNativePair(pair, useNoStemVariant = true))
                 val plan = requireNotNull(verified.transitionPlanV1)
-                assertEquals(AcousticVerdict.FAILED, plan.acousticVerification?.verdict)
-                assertTrue(plan.acousticVerification!!.hardDefects.contains(defect))
+                assertEquals(AcousticVerdict.PASSED, plan.acousticVerification?.verdict)
+                assertTrue(plan.acousticVerification!!.hardDefects.isEmpty())
 
                 for (tier in listOf<RendererTier?>(null) + RendererTier.entries) {
                     val usedNoStem = tier != RendererTier.HERO_TIER1
@@ -238,6 +299,22 @@ class NativePreparedSessionVerificationTest {
                     assertEquals(1, fireEffects.count { it is MixEffect.Start })
                     assertTrue(fireEffects.none { it is MixEffect.Arm })
                 }
+
+                // With source-aligned context 2/3 controls proving the hole/jump, admission refuses the defect.
+                val refusals = mutableListOf<String>()
+                val alignedManager = PreparedSessionManager(host, AcousticProbeProvider { _, p ->
+                    val base = native(p, spike = false, mixLufs = mixLufs)
+                    val controls = base.windows.filter { it.contextFlag == 0.0 }.flatMap { w ->
+                        listOf(
+                            w.copy(summedLufs = -14.0, contextFlag = 2.0),
+                            w.copy(summedLufs = -14.0, contextFlag = 3.0),
+                        )
+                    }
+                    base.copy(windows = base.windows + controls)
+                })
+                assertNull(alignedManager.verifyNativePair(pair, useNoStemVariant = true) { refusals += it })
+                assertTrue("expected energy discontinuity refusal for $defect, got $refusals",
+                    refusals.any { it.contains("native_energy_discontinuity") && it.contains(defect.name) })
             }
         }
     }

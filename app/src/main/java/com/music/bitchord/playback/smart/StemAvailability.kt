@@ -414,6 +414,9 @@ internal class NpuAndStemBridge(
         }
     }
 
+    /** Optional boundary inference shares the live analysis permit and must obey its CPU budget. */
+    fun canRefineBoundaryVocals(): Boolean = canUseWindowedStems() && canUseStems()
+
     private companion object {
         const val TAG = "BitChordTrackAnalyzer"
 

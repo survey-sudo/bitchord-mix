@@ -16,6 +16,7 @@ import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.contracts.TransitionScriptV1
 import com.music.bitchord.djmix.core.contracts.Vc108Choreography
 import com.music.bitchord.djmix.core.planner.BuiltInRecipeCatalog
+import com.music.bitchord.djmix.core.planner.MusicalEventAlignment
 import com.music.bitchord.djmix.core.planner.PairPlanner
 import com.music.bitchord.djmix.core.planner.PlannerRequest
 import com.music.bitchord.djmix.core.recipes.RecipeInterpreter
@@ -174,6 +175,57 @@ class PlaybackPlanConcretizerDropAndLoopTest {
     @Test fun alternatingIntervalErrorsRejectTheTrackedGrid() {
         val beats = listOf(10.0, 10.46, 11.0, 11.46, 12.0)
         assertNull(PlaybackGeometryQualification.trackedBeatsInWindow(beats, 10.0, 4, .5))
+    }
+
+    @Test fun measuredReleasePhaseCarriesThroughTheFirstFourSoloBars() {
+        val release = 16.0
+        val hold = 0.0
+        val step = .5
+        fun side(cue: Double): BeatSide {
+            // A coherent local grid finishes 20 ms later than the average-BPM
+            // clock. The last beat and the solo handover must not snap back.
+            val beats = (0..40).map { index -> cue + index * step + minOf(index, 32) * .020 / 32 }
+            return BeatSide(beats, beats.filterIndexed { index, _ -> index % 4 == 0 }, 120.0, .95)
+        }
+        val outSide = side(160.0)
+        val inSide = side(16.0)
+        val out = legacyTrack("out", 120.0).copy(tailBeats = outSide)
+        val incoming = legacyTrack("in", 120.0).copy(headBeats = inSide)
+        fun pick(cue: Double) = LoopMix.Pick(cue, cue, 0, step, 120.0, 0.0, LoopMix.Check.MASK)
+        val timing = LoopMix.Vc108Timing(release, 1.0, hold, incomingSettleSeconds = 8.0,
+            trackOutgoingBeats = true, trackIncomingBeats = true)
+        val plan = LoopMix.Plan(pick(160.0), pick(16.0), 1.0, 1, 6, 1, 8,
+            outLoops = false, inLoops = false, nativeIncoming = true, targetBpmOverride = 120.0,
+            incomingHoldSec = hold, vc108Timing = timing)
+        val clock = LoopMix.Clock(plan)
+        val knots = PlaybackDeckGeometry.buildDeckKnots(plan, clock, sampleRate, out, incoming,
+            true, release + .05, 1.0, StraightRateMode.RATE_ONE, SharedDjLevel.CLUB)
+        assertEquals(GridSource.TRACKED, knots.inGridSource)
+        fun sourceAt(time: Double): Double {
+            val frame = time * sampleRate
+            val hi = knots.inFrames.indexOfFirst { it >= frame }.coerceAtLeast(1)
+            val lo = hi - 1
+            val u = (frame - knots.inFrames[lo]) / (knots.inFrames[hi] - knots.inFrames[lo])
+            return knots.inPositionsSec[lo] + u * (knots.inPositionsSec[hi] - knots.inPositionsSec[lo])
+        }
+        assertEquals(32.020, sourceAt(release), 1.0 / sampleRate)
+        for (bar in 1..4) assertEquals(32.020 + bar * 2, sourceAt(release + bar * 2), 1.0 / sampleRate)
+
+        val bounds = PlaybackGeometryQualification.decodeRequirements(plan, sampleRate, out, incoming,
+            StraightRateMode.RATE_ONE, SharedDjLevel.CLUB)
+        val raw = CanonicalGeometryBuilder.canonicalGeometry(plan, clock, knots,
+            region(bounds.outFrom, bounds.outTo), region(bounds.inFrom, bounds.inTo), sampleRate,
+            1f, highQuality = true, outStopAtSec = release + .05)
+        val frozen = TransitionPlanV1(planId = "release-phase", generation = 1, outTrackId = "out", inTrackId = "in",
+            djLevel = CoreDjLevel.CLUB, geometry = TransitionGeometry.STRAIGHT, frozenExitMs = 160_000,
+            frozenEntryMs = 16_000, swapDownbeatMs = 168_000, overlapDurationMs = 16_000,
+            barDurationMs = 2000, recipeId = "S2", recipeName = "Phrase Blend",
+            choreography = Vc108Choreography(DjTechnique.PHRASE_BLEND, beatMatched = true),
+            recipeParams = mapOf("clubEngine" to 1.0, "incomingHoldSec" to 0.0))
+        val installed = RecipeInterpreter.freezeVc108DeckRates(frozen, raw, sampleRate, includeLandingTail = false)
+        for (bar in 0..4) assertEquals((32.020 + bar * 2) * 1000,
+            assertNotNull(MusicalEventAlignment.sourceAt(installed.inbound, (release + bar * 2) * 1000, sampleRate)),
+            1000.0 / sampleRate)
     }
 
     @Test fun decodeIncludesExtendedLandingAndClampsAtIncomingEof() {
@@ -628,10 +680,11 @@ class PlaybackPlanConcretizerDropAndLoopTest {
                 val inLevel = PlaybackGeometryQualification.regionalIncomingLevel(
                     plan, outRegion, inRegion, sampleRate, 1f,
                 )
-                val geometry = CanonicalGeometryBuilder.canonicalGeometry(
+                val rawGeometry = CanonicalGeometryBuilder.canonicalGeometry(
                     plan, clock, knots, outRegion, inRegion, sampleRate, inLevel,
                     highQuality = true, outStopAtSec = outStop,
                 )
+                val geometry = RecipeInterpreter.freezeVc108DeckRates(runtimePlan, rawGeometry, sampleRate)
                 if (v1.geometry == TransitionGeometry.LOOP) {
                     assertTrue(plan.out.bars == 2 || plan.out.bars == 4, "outgoing loop must be 2 or 4 bars")
                     assertEquals(plan.out.bars * 4.0 * plan.out.beatSec,

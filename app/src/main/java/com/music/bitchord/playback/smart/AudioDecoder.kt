@@ -258,6 +258,7 @@ object AudioDecoder {
             var sawFirstSample = false
             var inputDone = false
             var outputDone = false
+            val progress = DecodeProgressDeadline(System.nanoTime())
 
             while (!outputDone) {
                 // Polled at the top of the loop rather than only around the
@@ -265,7 +266,8 @@ object AudioDecoder {
                 // it, and on a long track that is most of what the analysis
                 // costs in both time and heap. `finally` still tears the codec
                 // and extractor down.
-                if (abort()) return null
+                if (abort() || Thread.currentThread().isInterrupted) return null
+                if (progress.expired(System.nanoTime())) throw DecodeStalledException()
                 // Every free input slot is filled, and every ready output
                 // drained, before anything waits. Feeding one packet and then
                 // blocking for its frame left the loop waiting on the codec's
@@ -274,10 +276,12 @@ object AudioDecoder {
                 // neither side could move.
                 var progressed = false
                 while (!inputDone) {
+                    if (abort() || Thread.currentThread().isInterrupted) return null
                     val inputIndex = codec.dequeueInputBuffer(0L)
                     if (inputIndex < 0) break
                     val inputBuffer = codec.getInputBuffer(inputIndex) ?: break
                     progressed = true
+                    progress.progressed(System.nanoTime())
                     val sampleSize = extractor.readSampleData(inputBuffer, 0)
                     val sampleTimeUs = extractor.sampleTime
                     if (sampleSize < 0 || (sampleTimeUs in 0..Long.MAX_VALUE && sampleTimeUs > endUs)) {
@@ -291,6 +295,8 @@ object AudioDecoder {
 
                 var timeout = if (progressed) 0L else TIMEOUT_US
                 while (!outputDone) {
+                    if (abort() || Thread.currentThread().isInterrupted) return null
+                    if (progress.expired(System.nanoTime())) throw DecodeStalledException()
                     val outputIndex = codec.dequeueOutputBuffer(bufferInfo, timeout)
                     if (outputIndex == MediaCodec.INFO_TRY_AGAIN_LATER) break
                     timeout = 0L
@@ -302,6 +308,7 @@ object AudioDecoder {
                         }
                         MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED -> Unit
                         else -> if (outputIndex >= 0) {
+                            progress.progressed(System.nanoTime())
                             if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
                                 outputDone = true
                             }
@@ -324,6 +331,7 @@ object AudioDecoder {
             if (!sawFirstSample || outputRate <= 0) return null
             return outputRate.toDouble() to actualStartSeconds
         } catch (error: Exception) {
+            if (error is DecodeStalledException) throw error
             Log.w(TAG, "Region decode failed", error)
             return null
         } finally {

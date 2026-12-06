@@ -12,11 +12,13 @@ import com.music.bitchord.djmix.core.planner.AcousticMixVerifier
 import com.music.bitchord.djmix.core.planner.CamelotKey
 import com.music.bitchord.djmix.core.planner.LayeringHarmony
 import com.music.bitchord.djmix.core.planner.PlanTrace
+import com.music.bitchord.djmix.core.planner.MusicalEventAlignment
 import com.music.bitchord.djmix.core.planner.PlannerRequest
 import com.music.bitchord.djmix.core.planner.TempoBridgePlanner
 import com.music.bitchord.djmix.core.planner.TrackSignalOps
 import com.music.bitchord.djmix.core.planner.incomingAt
 import com.music.bitchord.djmix.core.planner.outgoingAt
+import com.music.bitchord.djmix.core.planner.outgoingRhythmAt
 import com.music.bitchord.djmix.core.planner.approachMs
 import com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard
 import kotlin.math.abs
@@ -99,10 +101,16 @@ internal object MaestroJointRanker {
         val phraseTolerance = (TrackSignalOps.beatDurationMs(out) / 3).coerceAtLeast(40L)
         val activeStart = plan.outgoingAt(plan.approachMs)
         val strike = (plan.swapDownbeatMs - plan.frozenExitMs).toDouble()
-        val landsOnDrop = incomingArrivals.any { abs(it - plan.incomingAt(strike)) <= 40 }
-        val resolvesBuild = outgoingBuildEnds.any { abs(it - plan.outgoingAt(strike)) <= 40 }
+        val outStrike = plan.recipeParams[MusicalEventAlignment.OUT_SOURCE_MS] ?: plan.outgoingRhythmAt(strike).toDouble()
+        val inStrike = plan.recipeParams[MusicalEventAlignment.IN_SOURCE_MS] ?: plan.incomingAt(strike).toDouble()
+        val landsOnDrop = incomingArrivals.any { abs(it - inStrike) <= 40 }
+        val resolvesBuild = outgoingBuildEnds.any { abs(TrackSignalOps.musicalArrivalAt(out, it) - outStrike) <= 40 }
+        val strikePhrase = out.structure.phrases.any { it.confidence >= .65f && abs(it.timeMs - outStrike) <= 40 }
+        val strikeBar = out.downbeatsMs.any { abs(it - outStrike) <= 40 }
         val phraseFit = when {
             landsOnDrop && resolvesBuild -> 1.0
+            strikePhrase && landsOnDrop -> 1.0
+            strikeBar && landsOnDrop -> .85
             out.structure.phrases.any { abs(it.timeMs - activeStart) <= phraseTolerance } -> 1.0
             out.downbeatsMs.any { abs(it - activeStart) <= phraseTolerance } -> .72
             else -> .30

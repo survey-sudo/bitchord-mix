@@ -11,7 +11,6 @@ import com.music.bitchord.djmix.core.contracts.MixOutcome
 import com.music.bitchord.djmix.core.contracts.DeckTarget as CoreDeckTarget
 import com.music.bitchord.djmix.core.recipes.RecipeInterpreter
 import com.music.bitchord.djmix.core.recipes.ScriptExecutionGuard
-import com.music.bitchord.playback.audio.PrecisionAudioSink
 import com.music.bitchord.playback.djmix.PreparedPair
 import com.music.bitchord.playback.djmix.ChoreoScriptBuilder
 import com.music.bitchord.playback.djmix.StraightRateMode
@@ -130,6 +129,7 @@ class LoopMixSession private constructor(
         private set
     var inPort: LoopMixPort? = null
         private set
+    private var incomingArm: LoopMixPort.InArm? = null
 
     /** AUTOMIX-V2(E): the choreographed move (enum name), display label, recipe ID, FX count, and top-3 candidates. */
     var choreoMove: String = ""
@@ -194,10 +194,37 @@ class LoopMixSession private constructor(
 
     internal fun armIncoming(port: LoopMixPort, outgoingNormalization: Float, incomingNormalization: Float) {
         val handoverUs = (handoverTrack * 1_000_000).roundToLong()
-        PrecisionAudioSink.prepareIncomingHandoverLevel(
-            port, handoverUs, handoverLevelRatio(nativeIncomingLevel, outgoingNormalization, incomingNormalization),
+        val arm = LoopMixPort.InArm(
+            handoverUs, handoverLevelRatio(nativeIncomingLevel, outgoingNormalization, incomingNormalization),
         )
-        port.armIncoming(LoopMixPort.InArm(handoverUs))
+        incomingArm = arm
+        port.armIncoming(arm)
+    }
+
+    /** Re-arm the same retained session with its already matched level and a fresh identity. */
+    internal fun rearmIncoming(port: LoopMixPort): Boolean {
+        val previous = incomingArm ?: return false
+        if (inPort !== port || port.incomingHandover != null || port.outArm != null) return false
+        val arm = LoopMixPort.InArm((handoverTrack * 1_000_000).roundToLong(), previous.handoverGain)
+        incomingArm = arm
+        port.armIncoming(arm)
+        return true
+    }
+
+    /** Reposition only the still-silent arm this session owns, preserving its matched level. */
+    internal fun prepareIncomingRecovery(targetUs: Long): Boolean {
+        val port = inPort ?: return false
+        val previous = incomingArm ?: return false
+        if (port.inArm !== previous) return false
+        val recovery = LoopMixPort.InArm(targetUs, previous.handoverGain, startOnFirstFrame = true)
+        incomingArm = recovery
+        port.armIncoming(recovery)
+        return true
+    }
+
+    internal fun completeIncomingHandover(): Boolean {
+        val arm = incomingArm ?: return false
+        return inPort?.completeIncomingHandover(arm) == true
     }
 
     /**
@@ -264,7 +291,9 @@ class LoopMixSession private constructor(
             nativeRetirementHook
         }
         outPort?.disarm()
-        inPort?.disarm()
+        // Completion already released transport ownership to the surviving B
+        // envelope. Retiring this session must not cancel it or a replacement arm.
+        inPort?.let { port -> if (incomingArm != null && port.inArm === incomingArm) port.disarm() }
         outPort = null
         inPort = null
         if (retire?.invoke(renderer) != true) renderer.close()

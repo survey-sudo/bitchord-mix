@@ -101,7 +101,8 @@ class VocalPresence(
      * - Input: `mel` float32`[1, frames, 128]`
      * - Output: `presence` float32`[1, frames]` (probabilities already sigmoid-normalized in `0..1` at 50 fps).
      */
-    fun track(spectrogram: MelSpectrogram.Spectrogram): FloatArray? = trackObserved(spectrogram, null)
+    fun track(spectrogram: MelSpectrogram.Spectrogram, shouldAbort: () -> Boolean = { false }): FloatArray? =
+        trackObserved(spectrogram, null, shouldAbort)
 
     /** Reports the successful session together with coverage from this invocation only. */
     fun trackWithExecution(
@@ -112,8 +113,10 @@ class VocalPresence(
     private fun trackObserved(
         spectrogram: MelSpectrogram.Spectrogram,
         onExecution: ((Execution) -> Unit)?,
+        shouldAbort: () -> Boolean = { false },
     ): FloatArray? {
         synchronized(lock) {
+        if (shouldAbort()) return null
         if (spectrogram.frames <= 0 || spectrogram.mels <= 0) return null
         val expectedSize = spectrogram.frames.toLong() * spectrogram.mels.toLong()
         if (expectedSize > Int.MAX_VALUE || spectrogram.values.size.toLong() < expectedSize) return null
@@ -122,7 +125,7 @@ class VocalPresence(
         var coveredFrames = 0
         val recordCoverage: ((Int) -> Unit)? = if (onExecution == null) null else { count -> coveredFrames = count }
         val started = System.currentTimeMillis()
-        if (!infer(active.session, spectrogram, presence, recordCoverage)) return null
+        if (!infer(active.session, spectrogram, presence, recordCoverage, shouldAbort) || shouldAbort()) return null
         warnSafely(
             "syvenu.ms=${System.currentTimeMillis() - started} frames=${spectrogram.frames}",
         )
@@ -136,6 +139,7 @@ class VocalPresence(
         spectrogram: MelSpectrogram.Spectrogram,
         presence: FloatArray,
         recordCoverage: ((Int) -> Unit)? = null,
+        shouldAbort: () -> Boolean = { false },
     ): Boolean {
         return try {
         val environment = OrtEnvironment.getEnvironment()
@@ -165,6 +169,7 @@ class VocalPresence(
         var coveredFrames = 0
         var start = 0
         while (start < spectrogram.frames) {
+            if (shouldAbort() || Thread.currentThread().isInterrupted) return false
             if (fixed != null && start > 0 && start + chunkFrames > spectrogram.frames) {
                 start = max(0, spectrogram.frames - chunkFrames)
             }

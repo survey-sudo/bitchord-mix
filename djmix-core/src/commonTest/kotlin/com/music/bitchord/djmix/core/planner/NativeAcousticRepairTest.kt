@@ -27,7 +27,12 @@ class NativeAcousticRepairTest {
             doubleArrayOf(time.toDouble(), 100.0, .2, .2, .01, .01, .1, .1, .1,
                 .4, .4, 0.0, .1, -14.0, -1.0, flag).also { if (flag == 0.0) change(time, it) }.toList()
         }.toDoubleArray()
-        return AcousticProbe(1_000, AcousticProbeWindow.decodeNative(packed), AcousticProbeSource.NATIVE_PCM)
+        val windows = AcousticProbeWindow.decodeNative(packed)
+        val controls = windows.filter { it.contextFlag == 0.0 }.flatMap { window ->
+            listOf(window.copy(contextFlag = 2.0, summedLufs = -14.0, truePeakDbtp = -1.0),
+                window.copy(contextFlag = 3.0, summedLufs = -14.0, truePeakDbtp = -1.0))
+        }
+        return AcousticProbe(1_000, windows + controls, AcousticProbeSource.NATIVE_PCM)
     }
 
     @Test fun incomingAnalysisClockFollowsQuantizedTeaserAndRelease() {
@@ -60,6 +65,15 @@ class NativeAcousticRepairTest {
         val missing = atStart(baseline.copy(outTrack = baseline.outTrack.copy(perBeatSubBassRmsDb = emptyList())))
         assertEquals(normal.outgoingDryRms, missing.outgoingDryRms)
         assertTrue(missing.outgoingSubBassRms < normal.outgoingSubBassRms)
+    }
+
+    @Test fun incomingAnalysisClockMatchesExistingCompilerNudgeRampWithoutMovingTheCue() {
+        val p = plan().let { it.copy(frozenEntryMs = 8_000,
+            recipeParams = it.recipeParams + ("incomingHoldSec" to 2.0),
+            choreography = it.choreography!!.copy(incomingSourceNudgeMs = 20.0)) }
+        assertEquals(8_000, p.incomingAt(2_000.0))
+        assertEquals(8_090, p.incomingAt(2_100.0))
+        assertEquals(8_280, p.incomingAt(2_300.0))
     }
 
     @Test fun matchedDropSwapTeaserRunsForwardToTheDetectedDrop() {
@@ -148,6 +162,88 @@ class NativeAcousticRepairTest {
         assertTrue(report.passed)
         assertEquals(-14.0, report.metrics.getValue("preMixBaselineLufs"), .00001)
         assertEquals(-14.0, report.metrics.getValue("postMixBaselineLufs"), .00001)
+    }
+
+    @Test fun differentFuturePassageCannotManufactureAnEnergyVeto() {
+        val p = plan()
+        val report = AcousticMixVerifier.verify(request(), p, AcousticProbeProvider { _, _ ->
+            probe(p).let { source -> source.copy(windows = source.windows.map { window ->
+                if (window.contextFlag == -1.0 || window.contextFlag == 1.0) window.copy(summedLufs = -3.0) else window
+            }) }
+        })
+        assertTrue(report.passed)
+        assertEquals(-3.0, report.metrics.getValue("postMixBaselineLufs"), .00001)
+        assertEquals(0.0, report.metrics.getValue("energyDipLu"), .00001)
+        assertTrue(report.metrics.getValue("sourceAlignedEnergyWindows") > 0)
+    }
+
+    @Test fun arrivalTrimUsesTheActualIncomingPassageRatherThanTrackP90() {
+        val p = plan()
+        val report = AcousticMixVerifier.verify(request(), p, AcousticProbeProvider { _, _ ->
+            probe(p).let { source -> source.copy(windows = source.windows.map { window ->
+                if (window.contextFlag == 3.0) window.copy(summedLufs = -8.0) else window
+            }) }
+        })
+        assertEquals(-6f, report.recommendedDeckBAutoTrimDb)
+        assertEquals(6.0, report.metrics.getValue("arrivalSourceLevelDeltaLu"), .00001)
+    }
+
+    @Test fun sourceMatchedMusicalImpactIsNotAnUnexplainedMasterJump() {
+        val p = plan()
+        val report = AcousticMixVerifier.verify(request(), p, AcousticProbeProvider { _, _ ->
+            probe(p).let { source -> source.copy(windows = source.windows.map { window ->
+                if (window.contextFlag in listOf(0.0, 2.0, 3.0))
+                    window.copy(summedLufs = if (window.startFrame < 2_000) -22.0 else -14.0) else window
+            }) }
+        })
+        assertTrue(report.passed, report.toString())
+        assertEquals(0.0, report.metrics.getValue("localExcessStepLu"), .00001)
+    }
+
+    @Test fun calibrationRequiresFreshSafePcmAndFailedReprobeRestoresOriginal() {
+        val initial = plan()
+        for (available in listOf(true, false)) {
+            var probes = 0
+            val result = AcousticMixVerifier.verifyWithRepair(request(), initial, AcousticProbeProvider { _, candidate ->
+                probes++
+                if (probes == 1) probe(candidate) { time, row -> if (time in 1_000..2_000) row[13] = -23.0 }
+                else if (available) probe(candidate) else null
+            })
+            assertEquals(2, probes)
+            val report = assertNotNull(result.acousticVerification)
+            if (available) {
+                assertEquals(AcousticVerdict.REPAIRED, report.verdict)
+                assertTrue(report.hardDefects.isEmpty())
+            } else {
+                assertEquals(initial.choreography, result.choreography)
+                assertTrue(AcousticHardDefect.ENERGY_HOLE in report.hardDefects)
+                assertEquals(AcousticVerdict.FAILED, report.verdict)
+            }
+        }
+    }
+
+    @Test fun admissionVetoRequiresMeasuredSourceAlignedEnergyEvidence() {
+        val p = plan()
+        val measured = AcousticMixVerifier.verify(request(), p, AcousticProbeProvider { _, _ ->
+            probe(p) { _, row -> row[13] = -23.0 }
+        })
+        assertFalse(NativeSessionAdmissionDecision.of(measured).admitted)
+        assertTrue(NativeSessionAdmissionDecision.of(measured.copy(metrics = emptyMap())).admitted)
+        assertTrue(NativeSessionAdmissionDecision.of(measured.copy(source = AcousticProbeSource.ENVELOPE_SIMULATION)).admitted)
+        assertTrue(NativeSessionAdmissionDecision.of(measured.copy(
+            unavailableEvidence = measured.unavailableEvidence + AcousticGate.G4_ENERGY)).admitted)
+    }
+
+    @Test fun calibrationCannotClaimRepairWhenFinalEnergyControlsDisappear() {
+        val initial = plan()
+        var probes = 0
+        val result = AcousticMixVerifier.verifyWithRepair(request(), initial, AcousticProbeProvider { _, candidate ->
+            if (++probes == 1) probe(candidate) { _, row -> row[13] = -23.0 }
+            else probe(candidate).let { it.copy(windows = it.windows.filter { w -> w.contextFlag == 0.0 }) }
+        })
+        assertEquals(2, probes)
+        assertEquals(initial.choreography, result.choreography)
+        assertEquals(AcousticVerdict.FAILED, result.acousticVerification?.verdict)
     }
 
     @Test fun shortPivotCannotHideAnEnergyHoleInItsRenderedRunOn() {
@@ -259,18 +355,18 @@ class NativeAcousticRepairTest {
         val initial = plan()
         var probes = 0
         val result = AcousticMixVerifier.verifyWithRepair(request(), initial, AcousticProbeProvider { _, candidate ->
-            assertEquals(initial, candidate)
+            assertEquals(initial, candidate.copy(choreography = initial.choreography))
             probes++
             probe(candidate) { time, row -> if (time in 1_000..2_000) row[13] = -22.0 }
         })
         val report = assertNotNull(result.acousticVerification)
         val move = assertNotNull(result.choreography)
-        assertEquals(1, probes)
+        assertEquals(2, probes)
         assertEquals(1, report.repairPasses)
-        assertEquals(setOf(AcousticHardDefect.ENERGY_HOLE), report.hardDefects)
+        assertTrue(AcousticHardDefect.ENERGY_HOLE in report.hardDefects)
         assertFalse(report.passed, "Gain calibration is not fresh PCM evidence")
         assertTrue(move.energyGain.any { it.mixMs in 1_000..2_000 && it.gainDb > 0 })
-        assertTrue(move.energyGain.all { it.gainDb <= 11.0 })
+        assertTrue(move.energyGain.all { it.gainDb <= 3.0 })
         assertEquals(initial, result.copy(choreography = initial.choreography, acousticVerification = null))
     }
 

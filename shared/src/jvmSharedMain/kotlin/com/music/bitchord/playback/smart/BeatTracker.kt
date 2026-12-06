@@ -161,11 +161,13 @@ class BeatTracker(
      * [offsetSeconds] is added to every returned time, so a grid tracked on a decoded region maps
      * back onto the full track's timeline rather than starting at zero.
      */
-    fun track(pcm: FloatArray, offsetSeconds: Double = 0.0): Grid? {
+    fun track(pcm: FloatArray, offsetSeconds: Double = 0.0, shouldAbort: () -> Boolean = { false }): Grid? {
+        if (shouldAbort() || Thread.currentThread().isInterrupted) return null
         val melStarted = System.currentTimeMillis()
         val spectrogram = MelSpectrogram.compute(pcm) ?: return null
         val melMs = System.currentTimeMillis() - melStarted
-        return track(spectrogram, offsetSeconds, melMs)
+        if (shouldAbort()) return null
+        return track(spectrogram, offsetSeconds, melMs, shouldAbort)
     }
 
     /**
@@ -176,7 +178,8 @@ class BeatTracker(
         spectrogram: MelSpectrogram.Spectrogram,
         offsetSeconds: Double = 0.0,
         melMs: Long = 0L,
-    ): Grid? = trackObserved(spectrogram, offsetSeconds, melMs, null)
+        shouldAbort: () -> Boolean = { false },
+    ): Grid? = trackObserved(spectrogram, offsetSeconds, melMs, null, shouldAbort = shouldAbort)
 
     /** Reports only the session that produced this call's usable raw grid. */
     fun trackWithExecution(
@@ -197,8 +200,10 @@ class BeatTracker(
         melMs: Long,
         onExecution: ((Execution) -> Unit)?,
         onInference: ((Execution, List<Double>) -> Unit)? = null,
+        shouldAbort: () -> Boolean = { false },
     ): Grid? {
         synchronized(lock) {
+        if (shouldAbort()) return null
         if (spectrogram.frames <= 0 || spectrogram.mels <= 0) return null
         var active = session() ?: return null
 
@@ -207,14 +212,15 @@ class BeatTracker(
         var coveredFrames = 0
         val recordCoverage: ((Int) -> Unit)? = if (onExecution == null && onInference == null) null else { count -> coveredFrames = count }
         val inferStarted = System.currentTimeMillis()
-        if (!infer(active.session, spectrogram, beatLogits, downbeatLogits, recordCoverage)) {
+        if (!infer(active.session, spectrogram, beatLogits, downbeatLogits, recordCoverage, shouldAbort)) {
+            if (shouldAbort() || Thread.currentThread().isInterrupted) return null
             if (!active.isFallback) {
                 val fallback = session(forceFallback = true)
                 if (fallback != null) {
                     active = fallback
                     beatLogits.fill(0f)
                     downbeatLogits.fill(0f)
-                    if (!infer(active.session, spectrogram, beatLogits, downbeatLogits, recordCoverage)) return null
+                    if (!infer(active.session, spectrogram, beatLogits, downbeatLogits, recordCoverage, shouldAbort)) return null
                 } else {
                     return null
                 }
@@ -222,6 +228,7 @@ class BeatTracker(
                 return null
             }
         }
+        if (shouldAbort()) return null
         val inferMs = System.currentTimeMillis() - inferStarted
         warnSafely("analysis.ms=$inferMs model=${active.tag} mel=${melMs}ms (${spectrogram.frames} frames)")
 
@@ -278,6 +285,7 @@ class BeatTracker(
         beatLogits: FloatArray,
         downbeatLogits: FloatArray,
         recordCoverage: ((Int) -> Unit)? = null,
+        shouldAbort: () -> Boolean = { false },
     ): Boolean {
         return try {
         val environment = OrtEnvironment.getEnvironment()
@@ -314,6 +322,7 @@ class BeatTracker(
         var coveredFrames = 0
         var start = 0
         while (start < spectrogram.frames) {
+            if (shouldAbort() || Thread.currentThread().isInterrupted) return false
             // Fixed shape (e.g. Nirovi [1, 1500, 128]): align tail chunk to end when audio is >= chunkFrames
             // so edge frames keep real audio context; shorter tracks/regions are zero-padded to chunkFrames.
             if (fixed != null && start > 0 && start + chunkFrames > spectrogram.frames) {
@@ -698,7 +707,9 @@ class BeatThisGridVerifier(
         return file.isFile && file.length() > 0L && file.name.contains("beat_this", ignoreCase = true)
     }
 
-    override fun verify(request: BeatVerificationRequest): BeatVerificationResult {
+    override fun verify(request: BeatVerificationRequest): BeatVerificationResult = verify(request) { false }
+
+    fun verify(request: BeatVerificationRequest, shouldAbort: () -> Boolean): BeatVerificationResult {
         if (!isAvailable() || request.pcmMono.isEmpty() || request.sampleRate <= 0) {
             return BeatVerificationResult(
                 trusted = false,
@@ -715,7 +726,7 @@ class BeatThisGridVerifier(
         if (pcm == null || pcm.isEmpty()) {
             return BeatVerificationResult(false, request.gridConfidence, note = "beat-this-resample-failed")
         }
-        val grid = runCatching { tracker.track(pcm) }.getOrNull()
+        val grid = if (shouldAbort()) null else runCatching { tracker.track(pcm, shouldAbort = shouldAbort) }.getOrNull()
         if (grid == null || grid.beats.size < 4) {
             return BeatVerificationResult(
                 trusted = false,

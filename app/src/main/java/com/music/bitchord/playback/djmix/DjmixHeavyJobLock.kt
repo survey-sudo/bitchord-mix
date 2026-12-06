@@ -5,6 +5,7 @@ import com.music.bitchord.playback.smart.AudioCriticalWindow
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
@@ -115,6 +116,20 @@ object DjmixHeavyJobLock {
         }
     }
 
+    /** Cancellation stops waiting, never unlocks a native call owned by another thread. */
+    inline fun <T> withHeavyJobLock(shouldAbort: () -> Boolean, block: () -> T): T? {
+        while (!shouldAbort() && !Thread.currentThread().isInterrupted) {
+            if (!sharedLock.tryLock(50L, TimeUnit.MILLISECONDS)) continue
+            try {
+                if (shouldAbort() || Thread.currentThread().isInterrupted) return null
+                return block()
+            } finally {
+                sharedLock.unlock()
+            }
+        }
+        return null
+    }
+
     /** Runs [block] only when the shared permit is free; null when analysis or stems hold it. */
     inline fun <T> tryWithHeavyJobLock(block: () -> T): T? {
         if (!sharedLock.tryLock()) return null
@@ -157,7 +172,7 @@ object DjmixHeavyJobLock {
     fun submitStems(block: () -> Unit): Future<*> = stemExecutor.submit {
         val token = openStemWork()
         try {
-            if (token.beforeChunk()) withHeavyJobLock { block() }
+            if (token.beforeChunk()) withHeavyJobLock({ token.isCancelled }) { block() }
         } finally {
             if (activeStemToken.get() === token) activeStemToken.compareAndSet(token, null)
         }

@@ -94,7 +94,7 @@ class LoopSameDirectionSeekTest {
 
         init {
             session.attach(outPort, inPort)
-            inPort.armIncoming(LoopMixPort.InArm(12_000_000L))
+            session.armIncoming(inPort, 1f, 1f)
             outPort.tookOver = true
             controller.loopState.loopSession = session
             controller.loopState.loopIncomingStarted = true

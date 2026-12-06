@@ -2384,6 +2384,8 @@ class PlaybackService : MediaLibraryService() {
             analysisFor = { id -> trackAnalyzer.analysisFor(id) },
             analysisUpdates = trackAnalyzer.analysisUpdates,
             analysisRunningFor = { id -> trackAnalyzer.isAnalysing(id) },
+            cancelAnalysis = trackAnalyzer::cancel,
+            setAnalysisPair = trackAnalyzer::setForegroundPair,
             thermalStatus = { com.music.bitchord.playback.djmix.PrepThermalGate.currentStatus(this) },
             sungFor = { id -> crossfade?.lyricSpansFor(id) },
             canUseStems = { trackAnalyzer.canUseStems() },

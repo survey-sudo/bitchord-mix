@@ -245,7 +245,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             djLevel = request.djLevel,
             mixEnergy = request.mixEnergy,
             sampleRate = request.sampleRate,
-            positionSec = request.positionSec,
+            positionSec = host.positionSec().coerceAtLeast(request.positionSec),
             albumOrder = request.albumOrder,
             stemsExpected = stemsAllowed,
             preferStraight = request.preferStraight,
@@ -288,10 +288,11 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
 
         if (selected == null || (selected.plan == null && selected.exitWindowSec == null)) {
             val reason = selected?.fallbackReason?.ifBlank { "no-v2-plan" } ?: "no-v2-plan"
-            // A stored analysis that yields no placement must not condemn the pair for the
-            // whole song: discard it once and let the retried preparation re-earn it.
-            val outRefreshed = host.forceReanalysis(request.outTrack)
-            val inRefreshed = host.forceReanalysis(request.inTrack)
+            // Placement/choreography refusals describe this geometry, not corrupt analysis.
+            // Keep measured/cache evidence for alternative candidates and later occurrences.
+            val missingAnalysis = selected?.refusalReason == RefusalReason.WAITING_ON_ANALYSIS
+            val outRefreshed = missingAnalysis && !outA.isUsable && host.forceReanalysis(request.outTrack)
+            val inRefreshed = missingAnalysis && !inA.isUsable && host.forceReanalysis(request.inTrack)
             val detail = if (outRefreshed || inRefreshed) "$reason|reanalysis_queued" else reason
             host.publishIfCurrent(gen) { cur ->
                 cur.copy(
@@ -874,7 +875,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                         runCatching {
                             // vc104 PR-4: SCNet separation is a heavy job. Take the process-wide
                             // slot *outside* stemLock so the lock order is always heavy -> stem.
-                            if (preLockAbort()) null else DjmixHeavyJobLock.withHeavyJobLock {
+                            if (preLockAbort()) null else DjmixHeavyJobLock.withHeavyJobLock(preLockAbort) {
                                 if (preLockAbort()) null else synchronized(host.stemLock) {
                                     if (preLockAbort()) null else {
                                         // Measure compute deadline strictly AFTER acquiring heavy + stem locks.

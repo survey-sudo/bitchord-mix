@@ -108,6 +108,8 @@ struct AcousticProbeWindow {
   double harmonicRoughness = 0;
   double summedLufs = -120;
   double truePeakDbtp = -120;
+  // 0 master, -1/+1 broad before/after context, 2/3 source-aligned A/B
+  // full-band controls, 4 unavailable source control. ABI remains 16 doubles.
   double contextFlag = 0;
   std::array<double, kStride> pack() const;
 };

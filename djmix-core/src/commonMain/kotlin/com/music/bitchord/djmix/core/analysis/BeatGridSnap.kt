@@ -196,10 +196,10 @@ object BeatGridSnap {
     /**
      * 1 ms onset comb-search fit.
      *
-     * Each bar searches beat intervals on a 1 ms grid inside ±4% of the running
-     * tempo and locks the bar to drum/kick onset peaks. [barBeatIntervalsMs] is
-     * that bar's interval after a light smooth, so a live drummer who breathes
-     * 1–2% bar to bar stays on the kick instead of walking off a rigid grid.
+     * Each bar searches beat intervals on a 1 ms grid near its original tempo.
+     * Every correction remains within [SEARCH_WINDOW_MS] of its original beat;
+     * missing onsets retain the neural grid rather than extrapolating a new clock.
+     * Supplied downbeats retain their beat-index phase, including through silence.
      * Downbeats are beat-array indices (`index % beatsPerBar == downbeatPhase`).
      * They are never snapped on their own timestamps.
      */
@@ -208,21 +208,20 @@ object BeatGridSnap {
         pcm: FloatArray,
         sampleRate: Int,
         beatsPerBar: Int = 4,
+        downbeatsMs: List<Long> = emptyList(),
     ): CombFitGrid {
         if (beatsMs.isEmpty()) return CombFitGrid(emptyList(), emptyList(), 0, emptyList())
         val meter = beatsPerBar.coerceIn(2, 12)
         if (beatsMs.size < 2 || pcm.isEmpty() || sampleRate <= 0) {
-            return indexDownbeats(beatsMs, meter, emptyList())
+            return indexDownbeats(beatsMs, meter, emptyList(), hintedDownbeatsMs = downbeatsMs)
         }
         val onset = kickOnsetMs(pcm, sampleRate)
         if (onset.isEmpty() || onset.all { it <= 1e-8f }) {
-            return indexDownbeats(beatsMs, meter, emptyList())
+            return indexDownbeats(beatsMs, meter, emptyList(), hintedDownbeatsMs = downbeatsMs)
         }
         val nominal = medianInterval(beatsMs).coerceIn(80.0, 1_500.0)
         val fitted = ArrayList<Long>(beatsMs.size)
         val barIntervals = ArrayList<Double>()
-        var seed = nominal
-        var anchor = snapMs(beatsMs.first(), onset, SEARCH_WINDOW_MS)
         var cursor = 0
         while (cursor < beatsMs.size) {
             val inBar = min(meter, beatsMs.size - cursor)
@@ -231,19 +230,26 @@ object BeatGridSnap {
                 cursor += 1
                 break
             }
-            val chosen = searchBarInterval(anchor, seed, inBar, onset)
+            val originals = beatsMs.subList(cursor, cursor + inBar)
+            val seed = medianInterval(originals).takeIf { it in 80.0..1_500.0 } ?: nominal
+            val anchor = snapMs(originals.first(), onset, SEARCH_WINDOW_MS)
+            val chosen = searchBarInterval(anchor, seed, originals, onset)
             for (k in 0 until inBar) {
-                val at = anchor + (k * chosen).roundToLong()
-                fitted += snapMs(at, onset, 8L)
+                val original = originals[k]
+                val predicted = anchor + (k * chosen).roundToLong()
+                val candidate = snapMs(predicted, onset, 8L)
+                // A comb score cannot turn an absent kick into timing evidence.
+                fitted += if (abs(candidate - original) <= SEARCH_WINDOW_MS && onsetAt(onset, candidate) > 1e-8) {
+                    candidate
+                } else snapMs(original, onset, SEARCH_WINDOW_MS)
             }
             barIntervals += chosen
-            seed = if (barIntervals.size == 1) chosen else 0.65 * chosen + 0.35 * seed
-            val next = anchor + (inBar * chosen).roundToLong()
-            anchor = snapMs(next, onset, SEARCH_WINDOW_MS)
             cursor += inBar
         }
         val monotonic = enforceSpacing(fitted, beatsMs)
-        return indexDownbeats(monotonic, meter, barIntervals, onset)
+        val phase = phaseNearest(beatsMs, downbeatsMs, meter, -1)
+        return indexDownbeats(monotonic, meter, barIntervals, onset,
+            hintedDownbeatsMs = if (phase >= 0) monotonic.filterIndexed { index, _ -> index % meter == phase } else emptyList())
     }
 
     /**
@@ -262,19 +268,18 @@ object BeatGridSnap {
         val beatsMs = beatsSec.filter { it.isFinite() && it >= 0.0 }.map { (it * 1000.0).roundToLong() }
         val n = min(drumsMono.size, bassMono.size)
         if (beatsMs.size < 2 || n <= 0 || sampleRate <= 0) {
-            return snapBeatsWithCombFit(beatsMs, FloatArray(0), sampleRate, beatsPerBar)
+            return snapBeatsWithCombFit(beatsMs, FloatArray(0), sampleRate, beatsPerBar,
+                downbeatsSec.filter { it.isFinite() }.map { (it * 1000.0).roundToLong() })
         }
         val mix = FloatArray(n) { index -> 0.72f * drumsMono[index] + 0.28f * bassMono[index] }
-        val fit = snapBeatsWithCombFit(beatsMs, mix, sampleRate, beatsPerBar)
-        // The supplied downbeat timestamps only break a phase tie. They are never a second snap.
-        if (downbeatsSec.isEmpty()) return fit
         val hinted = downbeatsSec.filter { it.isFinite() }.map { (it * 1000.0).roundToLong() }
-        val phase = phaseNearest(fit.beatsMs, hinted, beatsPerBar.coerceIn(2, 12), fit.downbeatPhase)
+        return snapBeatsWithCombFit(beatsMs, mix, sampleRate, beatsPerBar, hinted)
+    }
+
+    /** A stem window's beat zero need not be global beat zero. */
+    fun globalDownbeatPhase(localPhase: Int, firstGlobalBeatIndex: Int, beatsPerBar: Int = 4): Int {
         val meter = beatsPerBar.coerceIn(2, 12)
-        return fit.copy(
-            downbeatPhase = phase,
-            downbeatsMs = fit.beatsMs.filterIndexed { index, _ -> index % meter == phase },
-        )
+        return ((localPhase + firstGlobalBeatIndex) % meter + meter) % meter
     }
 
     /** Onset strength at 1 ms resolution, low-passed under [KICK_BAND_HZ]. */
@@ -307,19 +312,27 @@ object BeatGridSnap {
         return onset
     }
 
-    private fun searchBarInterval(anchorMs: Long, seedMs: Double, beatsInBar: Int, onset: FloatArray): Double {
+    private fun searchBarInterval(anchorMs: Long, seedMs: Double, originals: List<Long>, onset: FloatArray): Double {
         val seed = seedMs.coerceIn(80.0, 1_500.0)
         val lo = (seed * 0.96).roundToInt()
         val hi = (seed * 1.04).roundToInt()
         var bestInterval = seed.roundToInt().coerceAtLeast(1)
-        var best = Double.NEGATIVE_INFINITY
+        var best = 0.0
         for (interval in lo..hi) {
             if (interval <= 0) continue
             var score = 0.0
-            for (k in 0 until beatsInBar) {
-                score += onsetAt(onset, anchorMs + k * interval.toLong())
+            var observations = 0
+            for (k in originals.indices) {
+                val at = anchorMs + k * interval.toLong()
+                if (abs(at - originals[k]) > SEARCH_WINDOW_MS) continue
+                val evidence = onsetAt(onset, at)
+                score += evidence
+                if (evidence > 1e-8) observations++
             }
-            if (score > best) {
+            // The common anchor alone says nothing about the interval. Equal
+            // evidence chooses the original tempo, never the shortest candidate.
+            if (observations >= 2 && (score > best + 1e-8 ||
+                    abs(score - best) <= 1e-8 && abs(interval - seed) < abs(bestInterval - seed))) {
                 best = score
                 bestInterval = interval
             }
@@ -336,7 +349,7 @@ object BeatGridSnap {
         var ms = from
         while (ms <= until) {
             val value = onsetAt(onset, ms)
-            if (value > best) {
+            if (value > best || value == best && abs(ms - beatMs) < abs(bestAt - beatMs)) {
                 best = value
                 bestAt = ms
             }
@@ -372,19 +385,24 @@ object BeatGridSnap {
         meter: Int,
         barIntervals: List<Double>,
         onset: FloatArray = FloatArray(0),
+        hintedDownbeatsMs: List<Long> = emptyList(),
     ): CombFitGrid {
-        val phase = if (onset.isEmpty() || beatsMs.isEmpty()) {
+        val hintedPhase = phaseNearest(beatsMs, hintedDownbeatsMs, meter, -1)
+        val phase = if (hintedPhase >= 0) hintedPhase else if (onset.isEmpty() || beatsMs.isEmpty()) {
             0
         } else {
             var bestPhase = 0
             var best = Double.NEGATIVE_INFINITY
             for (candidate in 0 until meter) {
                 var score = 0.0
+                var count = 0
                 var index = candidate
                 while (index < beatsMs.size) {
                     score += onsetAt(onset, beatsMs[index])
+                    count++
                     index += meter
                 }
+                score /= count.coerceAtLeast(1)
                 if (score > best) {
                     best = score
                     bestPhase = candidate
@@ -394,7 +412,8 @@ object BeatGridSnap {
         }
         return CombFitGrid(
             beatsMs = beatsMs,
-            downbeatsMs = beatsMs.filterIndexed { index, _ -> index % meter == phase },
+            downbeatsMs = if (hintedPhase < 0 && onset.isEmpty()) emptyList()
+                else beatsMs.filterIndexed { index, _ -> index % meter == phase },
             downbeatPhase = phase,
             barBeatIntervalsMs = barIntervals,
         )

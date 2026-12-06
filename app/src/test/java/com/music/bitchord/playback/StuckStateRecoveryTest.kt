@@ -266,6 +266,7 @@ class StuckStateRecoveryTest {
         val outPort = LoopMixPort()
         val inPort = LoopMixPort()
         session.attach(outPort, inPort)
+        session.armIncoming(inPort, 1f, 1f)
         r.set("loopSession", session)
         r.set("outgoing", r.first.player)
         r.set("incoming", r.second.player)

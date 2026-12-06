@@ -92,22 +92,23 @@ class VolareUnoFlagRegressionTest {
         }
     }
 
-    @Test fun exactIncomingImpactIs27094NotTheMidBeatDropLabel() {
+    @Test fun exactIncomingImpactIsBar13DownbeatNotTheMidBeatDropLabel() {
         val incoming = request().inTrack
         assertEquals(26_865, incoming.structure.drops.first().timeMs)
-        assertTrue(26_561L in incoming.beatsMs && 27_094L in incoming.beatsMs)
+        assertTrue(26_561L in incoming.beatsMs && 27_094L in incoming.beatsMs && 27_642L in incoming.downbeatsMs)
         val arrivals = TrackSignalOps.musicalArrivals(incoming)
-        assertTrue(27_094L in arrivals, "$arrivals")
+        assertTrue(27_642L in arrivals, "$arrivals")
         assertFalse(26_865L in arrivals, "$arrivals")
     }
 
     @Test fun plannedF1AndCompiledScriptKeepEnergyThroughTheExactPairLanding() {
         val request = request()
-        val plan = assertNotNull(PairPlanner.planPortfolio(request).candidates.firstOrNull {
+        val portfolio = PairPlanner.planPortfolio(request)
+        val plan = assertNotNull(portfolio.candidates.firstOrNull {
             it.choreography?.technique == DjTechnique.DROP_SWAP
-        }, "Exact flagged pair must retain F1 as a musical option")
+        }, "Exact flagged pair must retain F1 as a musical option; got=${portfolio.candidates.map { it.recipeId to it.choreography?.technique }}")
         val strike = (plan.swapDownbeatMs - plan.frozenExitMs).toDouble()
-        assertEquals(27_094, plan.incomingAt(strike), "land on the audible impact beat")
+        assertEquals(27_642, plan.incomingAt(strike), "land on the audible bar-13 downbeat")
         val report = AcousticMixVerifier.verify(request, plan)
         val curves = ClubEngineCurves(plan, assertNotNull(plan.choreography))
         val compiled = script(plan)

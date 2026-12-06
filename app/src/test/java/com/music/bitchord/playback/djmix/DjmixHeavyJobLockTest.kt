@@ -7,6 +7,7 @@ import org.junit.Test
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * vc104 PR-4 objective 2: the process-wide [DjmixHeavyJobLock] must serialise whole-track
@@ -14,6 +15,39 @@ import java.util.concurrent.atomic.AtomicInteger
  * overlaps (the POCO F6 LMK force-close failure mode).
  */
 class DjmixHeavyJobLockTest {
+
+    @Test
+    fun cancelledWaiterLeavesWhileNativeOwnerKeepsItsPermit() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val cancelled = AtomicBoolean(false)
+        val waiterDone = CountDownLatch(1)
+        val ran = AtomicBoolean(false)
+        val holder = Thread {
+            DjmixHeavyJobLock.withHeavyJobLock {
+                entered.countDown()
+                release.await(5L, TimeUnit.SECONDS)
+            }
+        }
+        val waiter = Thread {
+            DjmixHeavyJobLock.withHeavyJobLock({ cancelled.get() }) { ran.set(true) }
+            waiterDone.countDown()
+        }
+        holder.start()
+        try {
+            assertTrue(entered.await(2L, TimeUnit.SECONDS))
+            waiter.start()
+            cancelled.set(true)
+            assertTrue(waiterDone.await(1L, TimeUnit.SECONDS))
+            assertTrue("native owner must retain its permit", DjmixHeavyJobLock.held)
+            assertTrue(!ran.get())
+        } finally {
+            release.countDown()
+            holder.join(2_000L)
+            waiter.join(2_000L)
+        }
+        assertEquals("next", DjmixHeavyJobLock.withHeavyJobLock({ false }) { "next" })
+    }
 
     @Test
     fun analysisStemAndPrepJobsNeverOverlap() {

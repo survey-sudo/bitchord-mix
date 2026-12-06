@@ -973,6 +973,8 @@ class LoopMixRenderer internal constructor(
             openCandidate: (PlannerRequest, TransitionPlanV1) -> LoopMixRenderer?,
         ): AcousticProbeProvider = AcousticProbeProvider { request, plan ->
             openCandidate(request, plan)?.use { renderer ->
+                // Native extends this minimum through its configured geometry,
+                // landing and trim recovery using only already-decoded PCM.
                 val frames = plan.overlapDurationMs * renderer.sampleRate / 1_000
                 renderer.renderAcousticProbe(0, frames)
             }

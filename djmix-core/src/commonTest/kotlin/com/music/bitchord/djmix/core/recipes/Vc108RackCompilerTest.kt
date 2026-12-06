@@ -121,7 +121,7 @@ class Vc108RackCompilerTest {
         assertEquals(1f, shortLane.values.last())
     }
 
-    @Test fun rollDryAndSendsCloseAtStrikeButRiserAndHandoverKeepTheirTails() {
+    @Test fun rollSendsCloseAtStrikeWhileDryBodySupportsTheRealIncomingAttack() {
         val fixture = CanonicalFixture(release = 16.0, hold = 15.5)
         val technique = DjTechnique.LOOP_ROLL_DROP_SLAM
         val recipe = assertNotNull(RecipeRegistry.builtIn(assertNotNull(technique.festivalRecipeId)))
@@ -159,10 +159,13 @@ class Vc108RackCompilerTest {
         }
         val out = curves.fader(DeckTarget.OUT)
         val incoming = curves.fader(DeckTarget.IN)
-        assertEquals(0f, out.values[out.timesSec.indexOf(curves.strike)])
-        assertEquals(1f, incoming.values[incoming.timesSec.indexOf(curves.strike)])
+        assertEquals(1f, ChoreoGuard.evaluateLaneAt(out, curves.strike))
+        assertEquals(.8f, ChoreoGuard.evaluateLaneAt(incoming, curves.strike))
+        assertEquals(0f, ChoreoGuard.evaluateLaneAt(incoming, curves.strike - .001))
+        assertEquals(0f, ChoreoGuard.evaluateLaneAt(out, curves.arrivalEnd))
+        assertEquals(1f, ChoreoGuard.evaluateLaneAt(incoming, curves.arrivalEnd))
         assertTrue(incoming.timesSec.zip(incoming.values).count { (time, value) ->
-            time in curves.strike - curves.beat..curves.strike && value in 0.01f..0.99f
+            time in curves.strike..curves.arrivalEnd && value in 0.01f..0.99f
         } > 8)
         val low = rack.incoming.lanes.single { it.kind == Vc109LaneKind.LR4_LOW_GAIN }
         assertTrue(low.values.all { it == 1f })
@@ -326,7 +329,8 @@ class Vc108RackCompilerTest {
                 val gain = lane.values[index] + (lane.values[index + 1] - lane.values[index]) * fraction
                 assertEquals(1.0, gain, 1e-6,
                     "Keep the outgoing melody until the incoming drop attack, with or without a teaser")
-                assertEquals(0f, lane.values.last(), "The melody still has to exchange before outgoing release")
+                val outFader = script.envelopes.single { it.deck == DeckTarget.OUT && it.kind == EnvelopeKind.GAIN }
+                assertEquals(0f, outFader.values.last(), "Outgoing body must still retire cleanly by release")
             }
         }
     }
@@ -356,7 +360,9 @@ class Vc108RackCompilerTest {
             assertTrue(buildup.zipWithNext().all { (a, b) -> b.second >= a.second },
                 "A drop-swap buildup must not fade back to zero at teaser release: $buildup")
             assertTrue(ChoreoGuard.evaluateLaneAt(lane, 27.75) < 1f)
-            assertEquals(1f, lane.values[lane.timesSec.indexOf(28.0)])
+            val atStrike = ChoreoGuard.evaluateLaneAt(lane, 28.0)
+            assertTrue(atStrike in 0.65f..1f, "Drop-swap must land with impact at strike: $atStrike")
+            assertEquals(1f, lane.values.last(), "Drop-swap must reach unity by release")
         }
     }
 
@@ -465,9 +471,11 @@ class Vc108RackCompilerTest {
             assertEquals(16.0, rack.postHandoverTrimGlideSec)
             assertNull(rack.outgoing.bandGains)
             assertTrue(script.envelopes.none { it.kind == EnvelopeKind.LOW_DB })
-            for (deck in listOf(rack.outgoing, rack.incoming)) {
+            for ((target, deck) in listOf(DeckTarget.OUT to rack.outgoing, DeckTarget.IN to rack.incoming)) {
                 assertTrue(deck.lanes.map { it.kind.nativeId }.containsAll(listOf(20, 21, 22, 23)))
-                assertTrue(deck.lanes.filter { it.kind != Vc109LaneKind.HARMONIC_RISER_LEVEL }.all { it.values.toSet().size > 1 })
+                val hasActiveRack = deck.lanes.any { it.values.toSet().size > 1 }
+                val hasActiveFilter = script.envelopes.any { it.deck == target && it.kind != EnvelopeKind.GAIN && it.values.toSet().size > 1 }
+                assertTrue(hasActiveRack || hasActiveFilter, "$move $target needs executable DSP automation")
             }
             val tension = move in setOf(DjTechnique.DROP_SWAP, DjTechnique.LOOP_ROLL_DROP_SLAM, DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE,
                 DjTechnique.DOUBLE_DROP)
@@ -475,10 +483,13 @@ class Vc108RackCompilerTest {
             assertEquals(tension, rack.outgoing.lanes.any { it.kind == Vc109LaneKind.HARMONIC_RISER_LEVEL && it.values.any { gain -> gain > 0 } })
             signatures += listOf(script.envelopes, rack.outgoing.lanes, script.fxParams.roll,
                 rack.outgoing.splitTimelineLoopCarry, rack.outgoing.echoBeats).toString()
-            val flat = script.copy(vc108Rack = rack.copy(
-                outgoing = rack.outgoing.copy(lanes = rack.outgoing.lanes.map { it.copy(values = it.values.map { 1f }) }),
-                incoming = rack.incoming.copy(lanes = rack.incoming.lanes.map { it.copy(values = it.values.map { 1f }) }),
-            ))
+            val flat = script.copy(
+                envelopes = script.envelopes.filter { it.kind == EnvelopeKind.GAIN },
+                vc108Rack = rack.copy(
+                    outgoing = rack.outgoing.copy(lanes = rack.outgoing.lanes.map { it.copy(values = it.values.map { 1f }) }),
+                    incoming = rack.incoming.copy(lanes = rack.incoming.lanes.map { it.copy(values = it.values.map { 1f }) }),
+                ),
+            )
             assertIs<MixOutcome.Refused>(ScriptExecutionGuard.validate(flat), "$move must reject a unity stub")
             assertEquals(if (move == DjTechnique.LOOP_ROLL_DROP_SLAM) listOf(4.0, 2.0, 1.0, .5) else
                 if (move == DjTechnique.SPLIT_TIMELINE_LOOP_CARRY_V2) listOf(16.0) else null, script.fxParams.roll?.scheduleBeats)

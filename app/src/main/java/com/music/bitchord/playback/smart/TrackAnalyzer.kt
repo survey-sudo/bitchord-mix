@@ -311,7 +311,10 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
     private val resolver by lazy { context.contentResolver }
 
     private val results = ConcurrentHashMap<String, TrackAnalysis>()
-    private val running = ConcurrentHashMap.newKeySet<String>()
+    private val running = AnalysisWorkRegistry()
+    private val transientRetries = AnalysisRetryGate()
+    private val passAbort = ThreadLocal<() -> Boolean>()
+    @Volatile private var foregroundOccurrence: String? = null
 
     /**
      * Emitted (`trackId`) whenever any analysis state changes: cache restore,
@@ -421,7 +424,8 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         analysisUriFor = ::analysisUriFor,
         captureProvenance = ::producerProvenance,
         analyzeMonoWindow = { openSource, startSeconds, endSeconds, deriveFeatures, includeVocals, timings ->
-            wholeTrackPipeline.analyzeMonoWindow(openSource, startSeconds, endSeconds, deriveFeatures, includeVocals, timings)
+            wholeTrackPipeline.analyzeMonoWindow(openSource, startSeconds, endSeconds, deriveFeatures, includeVocals, timings,
+                shouldAbort = { passAbort.get()?.invoke() == true })
         },
     )
 
@@ -470,7 +474,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                 // An ordinary head pass may already own this ID; join it before requesting FULL.
                 if (trackId in running && awaitBackgroundPass(trackId)) return@withTimeoutOrNull true
                 currentCoroutineContext().ensureActive()
-                if (backgroundRefused() || trackId in cancelled || trackId in failed || trackId in stalled) {
+                if (backgroundRefused() || trackId in cancelled) {
                     return@withTimeoutOrNull false
                 }
                 val job = currentCoroutineContext().job
@@ -549,13 +553,26 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
 
     /** Publish/store baseline readiness first; optional SCNet must never own a prep deadline. */
     private fun queueBoundaryVocalRefinement(trackId: String, uri: Uri, baseline: TrackAnalysis) {
-        if (!baseline.isUsable || backgroundRefused() || !npuStemBridge.canUseWindowedStems() ||
-            AutomixModels.verifiedPathOrNull(AutomixModels.SCNET) == null) return
+        if (!baseline.isUsable || backgroundRefused()) return
         runCatching {
             boundaryVocalExecutor.execute {
                 runCatching {
-                    val abort = { released || stopped || trackId in cancelled || results[trackId] !== baseline }
-                    val refined = wholeTrackPipeline.refineBoundaryVocals(trackId, uri, baseline, abort)
+                    val optionalDeadline = elapsedNow() + 12_000L
+                    val abort = { released || stopped || trackId in cancelled || results[trackId] !== baseline ||
+                        elapsedNow() >= optionalDeadline ||
+                        running.any { it != trackId } ||
+                        (foregroundTrackA != null && trackId != foregroundTrackA && trackId != foregroundTrackB) }
+                    if (abort()) return@runCatching
+                    // Optional stages never queue for the foreground memory permit. They
+                    // release it only after the actual stage returns, including native work.
+                    val perceived = DjmixHeavyJobLock.tryWithHeavyJobLock {
+                        enrichPassWithPerception(trackId, uri, WholeTrack(baseline), abort).analysis
+                    } ?: baseline
+                    val refined = if (npuStemBridge.canRefineBoundaryVocals()) {
+                        wholeTrackPipeline.refineBoundaryVocals(trackId, uri, perceived, {
+                            abort() || !npuStemBridge.canRefineBoundaryVocals()
+                        })
+                    } else perceived
                     if (refined === baseline || abort() || !results.replace(trackId, baseline, refined)) return@runCatching
                     PhraseMaps.get(trackId)?.let { map -> PhraseMaps.put(trackId, SongMapEnrichment.enrich(map, refined)) }
                     if (trackId !in provisional && trackId !in sourcePending) {
@@ -642,6 +659,8 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
      */
     fun invalidateAnalysis(trackId: String): Boolean {
         if (trackId.isBlank() || stopped) return false
+        running.cancel(trackId)
+        transientRetries.reset(trackId)
         val hadAnalysis = results.remove(trackId) != null || store.load(trackId) != null
         provisional.remove(trackId)
         restoreAttempted.remove(trackId)
@@ -714,6 +733,9 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                 return@launch
             }
             if (stopped || released) return@launch
+            if (backgroundActive == null && !lookahead &&
+                (foregroundTrackA != null || foregroundTrackB != null) &&
+                trackId != foregroundTrackA && trackId != foregroundTrackB) return@launch
             if (!AutomixModels.isReady()) {
                 // A newer generation can arrive without readiness (partial verification). Wait for
                 // the following generation instead of re-entering `request` in a loop.
@@ -870,8 +892,27 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
     /** Marks [trackId] cancelled; any in-flight pass abandons between Pass-2 regions. */
     fun cancel(trackId: String) {
         if (trackId.isBlank()) return
-        cancelled.add(trackId)
+        rememberTerminal(cancelled, trackId)
+        running.cancel(trackId)
+        AudioCriticalWindow.wakeWaiters()
         emitUpdate(trackId)
+    }
+
+    /** One queue occurrence owns foreground work; skipped IDs cannot strand the serialized lane. */
+    @Synchronized
+    fun setForegroundPair(outId: String, inId: String, occurrenceToken: String?) {
+        if (foregroundTrackA == outId && foregroundTrackB == inId && foregroundOccurrence == occurrenceToken) return
+        foregroundTrackA = outId
+        foregroundTrackB = inId
+        foregroundOccurrence = occurrenceToken
+        requestSeq.incrementAndGet()
+        running.retain(setOf(outId, inId)).forEach(::emitUpdate)
+        for (id in setOf(outId, inId)) {
+            cancelled.remove(id)
+            transientRetries.reset(id)
+            stalled.remove(id)
+        }
+        AudioCriticalWindow.wakeWaiters()
     }
 
     /** The rendition key a source-provisional is tagged with, or null when it is not provisional. */
@@ -898,10 +939,10 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
     /** [playbackFirst], then the party's stop flag. Safe to poll from a decode loop. */
     private fun yieldOrStopped(): Boolean {
         if (Thread.currentThread().name.startsWith("bitchord-smart-analysis")) {
-            AudioCriticalWindow.awaitIfCritical { stopped || released || Thread.currentThread().isInterrupted }
+            AudioCriticalWindow.awaitIfCritical { stopped || released || Thread.currentThread().isInterrupted || passAbort.get()?.invoke() == true }
         }
         playbackFirst()
-        return stopped
+        return stopped || released || Thread.currentThread().isInterrupted || passAbort.get()?.invoke() == true
     }
 
     private fun playbackFirst() {
@@ -909,12 +950,13 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         runCatching {
             Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
         }
-        while (!stopped && elapsedNow() < yieldUntilElapsed) {
+        while (!stopped && !released && passAbort.get()?.invoke() != true && elapsedNow() < yieldUntilElapsed) {
             val left = yieldUntilElapsed - elapsedNow()
             if (left <= 0L) break
             try {
                 Thread.sleep(left.coerceAtMost(200L))
             } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
                 break
             }
         }
@@ -939,12 +981,13 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
     ) {
         val requireFull = backgroundActive != null
         if (trackId.isBlank()) return
-        if (!lookahead && trackId != foregroundTrackB) {
+        if (!lookahead && !requireFull && trackId != foregroundTrackA && trackId != foregroundTrackB) {
             foregroundTrackA = foregroundTrackB
             foregroundTrackB = trackId
+            running.retain(setOfNotNull(foregroundTrackA, foregroundTrackB)).forEach(::emitUpdate)
         }
         if (requireFull && backgroundActive?.invoke() != true) return
-        if (stopped) return
+        if (stopped || released) return
         storeBridge.triggerDjmixMigrationOnce()
         ensureQueuePrepRegistered()
         npuStemBridge.scheduleNpuBridgeSetupOnce()
@@ -966,6 +1009,8 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             return
         }
         val modelGeneration = AutomixModels.availabilityGeneration.value
+        val retryKey = "${analysisUri}:$modelGeneration"
+        if (!transientRetries.allow(trackId, retryKey, elapsedNow())) return
 
         val local = LocalAudioSource.isLocal(analysisUri)
 
@@ -1003,22 +1048,30 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         stalled.remove(trackId)
         cancelled.remove(trackId)
         val headRendition = if (usableComplete) null else headAnalyzer.headWorthTrying(trackId, analysisUri, durationSeconds)
+        val headAttempt = headRendition?.let { headAnalyzer.headAttempts[it.key] }
         if (!usableComplete && headRendition == null) {
             requestHeadAsync(analysisUri)
             return
         }
-        if (!running.add(trackId)) return
+        val work = running.claim(trackId, elapsedNow()) ?: return
         renditionModelGenerations[trackId] = modelGeneration
         val seqAtQueue = requestSeq.incrementAndGet()
         cancelModelReaper()
 
         val pool = if (usableComplete) executor else headExecutor
         val urgentPass1 = !usableComplete
-        val startedAtElapsed = SystemClock.elapsedRealtime()
-        pool.execute {
+        try { pool.execute {
             urgentPass1Thread.set(urgentPass1)
             runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
+            val abort = {
+                released || stopped || !running.isCurrent(work) || Thread.currentThread().isInterrupted ||
+                    (requireFull && backgroundActive?.invoke() != true) ||
+                    (lookahead && requestSeq.get() != seqAtQueue) || work.expired(elapsedNow(), deadlineOf(usableComplete))
+            }
+            passAbort.set(abort)
             try {
+                if (!running.start(work, elapsedNow()) || abort()) return@execute
+                Log.i(TAG, "analysis.work.start track=$trackId task=$seqAtQueue queueMs=${elapsedNow() - work.queuedAtMs}")
                 // A newly requested current pair always supersedes queued lookahead.
                 if (lookahead && (requestSeq.get() != seqAtQueue || running.any { it != trackId })) return@execute
                 if (!AutomixModels.isReady()) {
@@ -1029,11 +1082,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                     return@execute
                 }
                 playbackFirst()
-                if (elapsedNow() - startedAtElapsed > deadlineOf(usableComplete)) {
-                    rememberTerminal(stalled, trackId)
-                    Log.w(TAG, "Analysis of $trackId stalled past its deadline")
-                    return@execute
-                }
+                if (abort()) return@execute
                 // A fresh djmix.db row takes precedence over the legacy cache before decode/ORT —
                 // unless this track was invalidated, in which case the stored row is exactly what
                 // must not be restored again.
@@ -1055,44 +1104,43 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                             (trackId !in provisional && (!requireFull || hasUsableFull(trackId))))
                     ) return@execute
                     if (requireFull && backgroundActive?.invoke() != true) return@execute
-                    if (stopped || trackId in cancelled) return@execute
+                    if (abort()) return@execute
                     if (usableComplete) {
                         // vc104 PR-4: whole-track analysis is one of the three heavy jobs that
                         // must never overlap SCNet separation or native session prep (LMK safety).
-                        val outcome = DjmixHeavyJobLock.withHeavyJobLock {
-                            val pass = wholeTrackPipeline.analyze(
+                        val outcome = DjmixHeavyJobLock.withHeavyJobLock(abort) {
+                            wholeTrackPipeline.analyze(
                                 trackId,
                                 analysisUri,
                                 durationSeconds,
                                 onGridReady = { effective, grid, feats, level, provenance ->
-                                    publishIntermediate(trackId, effective, grid, feats, level, provenance)
+                                    if (!abort()) running.publishIfCurrent(work) {
+                                        publishIntermediate(trackId, effective, grid, feats, level, provenance)
+                                    }
                                 },
                                 shouldAbort = {
-                                    AudioCriticalWindow.awaitIfCritical { released || stopped || trackId in cancelled || Thread.currentThread().isInterrupted }
-                                    released || Thread.currentThread().isInterrupted || stopped || trackId in cancelled || (requireFull && backgroundActive?.invoke() != true) ||
-                                        (lookahead && requestSeq.get() != seqAtQueue) ||
-                                        (requestSeq.get() != seqAtQueue && trackId != foregroundTrackA && trackId != foregroundTrackB && results[trackId]?.isUsable == true) ||
-                                        (elapsedNow() - startedAtElapsed > WHOLE_TRACK_DEADLINE_MS)
+                                    AudioCriticalWindow.awaitIfCritical(abort)
+                                    abort()
                                 },
                             )
-                            // vc108 Wave 1-C: calibrated vocals, kick micro-snap, per-beat
-                            // bass/chroma, phrase roles and the integrity window, computed
-                            // under the same heavy-job lock as the analysis itself.
-                            enrichPassWithPerception(trackId, analysisUri, pass)
-                        }
-                        val whole = outcome.analysis
+                        } ?: WholeTrack(null, aborted = true)
+                        if (!running.isCurrent(work)) return@execute
+                        val whole = outcome.analysis?.takeUnless { !it.isUsable && results[trackId]?.isUsable == true }
                         if (whole != null) {
                             val wasSource = trackId in sourcePending
-                            results[trackId] = whole
-                            if (wasSource) {
-                                provisional.add(trackId)
-                            } else {
-                                provisional.remove(trackId)
-                                sourcePending.remove(trackId)
-                            }
+                            if (!running.publishIfCurrent(work) {
+                                results[trackId] = whole
+                                if (wasSource) {
+                                    provisional.add(trackId)
+                                } else {
+                                    provisional.remove(trackId)
+                                    sourcePending.remove(trackId)
+                                }
+                            }) return@execute
                             shortDecodes.remove(trackId)
                             failed.remove(trackId)
                             stalled.remove(trackId)
+                            transientRetries.reset(trackId)
                             forceRefresh.remove(trackId)
                             if (!wasSource) {
                                 try {
@@ -1129,18 +1177,18 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                             }
                             rememberTerminal(failed, trackId)
                             emitUpdate(trackId)
+                        } else if (!outcome.decodedShort && !abort()) {
+                            transientRetries.failed(trackId, retryKey, elapsedNow())
                         }
                     } else {
-                        if (elapsedNow() - startedAtElapsed > HEAD_DEADLINE_MS) {
-                            rememberTerminal(stalled, trackId)
-                            return@execute
-                        }
-                        val head = DjmixHeavyJobLock.withHeavyJobLock {
+                        if (abort()) return@execute
+                        val head = DjmixHeavyJobLock.withHeavyJobLock(abort) {
                             headAnalyzer.analyzeHead(trackId, analysisUri, durationSeconds, headRendition!!)
                         }
-                        if (head != null) {
+                        if (head != null && !abort() && running.publishIfCurrent(work) {
                             provisional.add(trackId)
                             results[trackId] = head
+                        }) {
                             try {
                                 storeBridge.persistToDjmixStore(trackId, head)
                             } catch (error: Throwable) {
@@ -1152,34 +1200,44 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                         }
                     }
                 } catch (error: Throwable) {
+                    if (abort()) return@execute
                     val stage = if (usableComplete) AnalysisFailureStage.WHOLE else AnalysisFailureStage.HEAD
                     recordAnalysisFailure(AnalysisFailure(stage, "analyze", trackId, error.javaClass.name), error)
                     Log.w(TAG, "Analysis of $trackId failed", error)
-                    rememberTerminal(failed, trackId)
-                    val keepIntermediate = trackId in provisional && results[trackId]?.isUsable == true
-                    if (usableComplete && !keepIntermediate) {
-                        results[trackId] = TrackAnalysis(
-                            status = TrackAnalysis.STATUS_READY,
-                            trackId = trackId,
-                            duration = durationSeconds,
-                        )
-                        provisional.remove(trackId)
-                    }
+                    // Infrastructure/model/decode failures are transient; never replace a
+                    // usable cache/intermediate with empty READY or poison this rendition.
+                    transientRetries.failed(trackId, retryKey, elapsedNow())
+                    headRendition?.let { headAnalyzer.headAttempts.remove(it.key) }
                     emitUpdate(trackId)
                 }
             } catch (error: Throwable) {
+                if (abort()) return@execute
                 val stage = if (usableComplete) AnalysisFailureStage.WHOLE else AnalysisFailureStage.HEAD
                 recordAnalysisFailure(AnalysisFailure(stage, "worker", trackId, error.javaClass.name), error)
                 Log.w(TAG, "Analysis of $trackId failed", error)
-                rememberTerminal(failed, trackId)
+                transientRetries.failed(trackId, retryKey, elapsedNow())
                 emitUpdate(trackId)
             } finally {
+                if (work.cancelled || (requireFull && backgroundActive?.invoke() != true)) {
+                    if (headRendition != null && headAttempt != null) headAnalyzer.headAttempts.remove(headRendition.key, headAttempt)
+                }
+                if (work.expired(elapsedNow(), deadlineOf(usableComplete)) && running.isCurrent(work)) {
+                    transientRetries.failed(trackId, retryKey, elapsedNow())
+                    headRendition?.let { headAnalyzer.headAttempts.remove(it.key) }
+                }
+                Log.i(TAG, "analysis.work.end track=$trackId task=$seqAtQueue cancelled=${work.cancelled} deadline=${work.expired(elapsedNow(), deadlineOf(usableComplete))}")
+                passAbort.remove()
                 urgentPass1Thread.remove()
                 runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
-                running.remove(trackId)
+                running.finish(work)
                 emitUpdate(trackId)
                 if (running.isEmpty()) scheduleModelReaper()
             }
+        } } catch (error: java.util.concurrent.RejectedExecutionException) {
+            running.finish(work)
+            headRendition?.let { headAnalyzer.headAttempts.remove(it.key) }
+            emitUpdate(trackId)
+            if (!released) recordAnalysisFailure(AnalysisFailure(AnalysisFailureStage.WHOLE, "dispatch", trackId, error.javaClass.name), error)
         }
     }
 
@@ -1234,10 +1292,10 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
      * Any failure degrades to the unenriched baseline: perception adds
      * evidence, it never gates the analysis.
      */
-    private fun enrichPassWithPerception(trackId: String, analysisUri: Uri, pass: WholeTrack): WholeTrack {
+    private fun enrichPassWithPerception(trackId: String, analysisUri: Uri, pass: WholeTrack, shouldAbort: () -> Boolean): WholeTrack {
         val baseline = pass.analysis ?: return pass
         if (pass.aborted || baseline.quality != TrackAnalysis.QUALITY_FULL || !baseline.isUsable) return pass
-        val enriched = runCatching { computePerception(trackId, analysisUri, baseline) }
+        val enriched = runCatching { computePerception(trackId, analysisUri, baseline, shouldAbort) }
             .onFailure { AnalysisLog.warn("Perception enrichment skipped for $trackId", it) }
             .getOrDefault(baseline)
         return if (enriched === baseline) pass else WholeTrack(enriched, pass.decodedShort, pass.aborted)
@@ -1250,8 +1308,8 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
      * window — all over a fresh mono decode of the same copy the pipeline
      * analysed (the pipeline's own buffer is released before this runs).
      */
-    private fun computePerception(trackId: String, analysisUri: Uri, baseline: TrackAnalysis): TrackAnalysis {
-        if (stopped || released || overheated) return baseline
+    private fun computePerception(trackId: String, analysisUri: Uri, baseline: TrackAnalysis, shouldAbort: () -> Boolean): TrackAnalysis {
+        if (stopped || released || overheated || shouldAbort()) return baseline
         val durationMs = (baseline.duration * 1000.0).roundToLong()
         if (durationMs <= 0L || durationMs > MAX_PERCEPTION_TRACK_MS) return baseline
         val beatsPerBar = baseline.beatsPerBar.coerceIn(2, 12)
@@ -1272,11 +1330,11 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         }.filter { it.isFinite() && it >= 0.0 }.distinct().sorted()
         if (beatsSec.isEmpty()) return baseline
 
-        AudioCriticalWindow.awaitIfCritical { released || stopped || trackId in cancelled }
-        if (released || stopped || trackId in cancelled) return baseline
+        AudioCriticalWindow.awaitIfCritical(shouldAbort)
+        if (shouldAbort()) return baseline
         val copy = headAnalyzer.copyToRead(trackId, analysisUri, baseline.duration) ?: return baseline
         val decoded = runCatching {
-            copy.open()?.use { AudioDecoder.decodeRegion(it, 0.0, baseline.duration) { yieldOrStopped() } }
+            copy.open()?.use { AudioDecoder.decodeRegion(it, 0.0, baseline.duration) { shouldAbort() || yieldOrStopped() } }
         }.getOrNull() ?: return baseline
         val (pcm, _) = decoded
         val rate = pcm.sampleRate.toInt()
@@ -1288,8 +1346,8 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         val downbeatsMs = baseline.downbeats.filter { it.isFinite() && it >= 0.0 }
             .map { (it * 1000.0).roundToLong() }.distinct().sorted()
 
-        AudioCriticalWindow.awaitIfCritical { released || stopped || trackId in cancelled }
-        if (released || stopped || trackId in cancelled) return baseline
+        AudioCriticalWindow.awaitIfCritical(shouldAbort)
+        if (shouldAbort()) return baseline
         // 1. Signal-gated, baseline-calibrated Syvenu vocal presence: digital
         //    silence can never read as vocal (0.27-0.29 floor bug fixed).
         var calibrated: FloatArray? = null
@@ -1300,24 +1358,28 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             if (curve.isNotEmpty()) calibrated = curve
         }
 
-        AudioCriticalWindow.awaitIfCritical { released || stopped || trackId in cancelled }
-        if (released || stopped || trackId in cancelled) return baseline
+        AudioCriticalWindow.awaitIfCritical(shouldAbort)
+        if (shouldAbort()) return baseline
         // 2. Beat This! replaces a weak or 2:3-ambiguous grid, then a 1 ms comb
         //    fit locks beats to kick onsets. Downbeats are indices of that beat array.
-        val verified = consultBeatGridVerifier(trackId, baseline, beatsMs, downbeatsMs, samples, rate)
+        val verified = consultBeatGridVerifier(trackId, baseline, beatsMs, downbeatsMs, samples, rate, shouldAbort)
+        if (shouldAbort()) return baseline
         var gridBeatsMs = verified?.beatsMs ?: beatsMs
         var gridBpm = verified?.bpm ?: baseline.bpm
         var gridConfidence = verified?.confidence ?: baseline.beatConfidence
-        val fit = BeatGridSnap.snapBeatsWithCombFit(gridBeatsMs, samples, rate, beatsPerBar)
+        val fit = BeatGridSnap.snapBeatsWithCombFit(gridBeatsMs, samples, rate, beatsPerBar,
+            downbeatsMs = verified?.downbeatsMs ?: downbeatsMs)
+        if (shouldAbort()) return baseline
         val snappedBeatsMs = fit.beatsMs
         val snappedDownbeatsMs = fit.downbeatsMs
 
         // 3. Per-beat sub-bass (<120 Hz) RMS and 12-bin chroma.
         val perBeatSubBass = PerBeatFeatures.perBeatSubBassRmsDb(samples, rate, snappedBeatsMs)
+        if (shouldAbort()) return baseline
         val perBeatChroma = PerBeatFeatures.perBeatChroma(samples, rate, snappedBeatsMs)
 
-        AudioCriticalWindow.awaitIfCritical { released || stopped || trackId in cancelled }
-        if (released || stopped || trackId in cancelled) return baseline
+        AudioCriticalWindow.awaitIfCritical(shouldAbort)
+        if (shouldAbort()) return baseline
         // 4. Phrase roles + the anti-butchering integrity window. The neural
         //    structure model is consulted through its existing StructureModel
         //    slot only when it is already available.
@@ -1342,6 +1404,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         val rawLyricSpans = lyricPhraseSpansSource?.let { source ->
             runCatching { source(trackId, durationMs) }.getOrNull()
         }.orEmpty().filter { it.endMs > it.startMs }
+        if (shouldAbort()) return baseline
         val breathPockets = VocalPhraseTracker.detectBreathPockets(samples, rate)
         val loudP90 = PerBeatFeatures.computeLoudSectionP90Lufs(samples, rate)
         val shortTermLufs = PerBeatFeatures.shortTermLufsCurve(samples, rate)
@@ -1430,6 +1493,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         downbeatsMs: List<Long>,
         pcmMono: FloatArray,
         sampleRate: Int,
+        shouldAbort: () -> Boolean,
     ): ReplacedGrid? {
         if (!BeatGridSnap.shouldConsultVerifier(baseline.beatConfidence, baseline.bpm, baseline.beatsPerBar)) return null
         val verifier = beatGridVerifier
@@ -1442,8 +1506,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             return null
         }
         val result = runCatching {
-            verifier.verify(
-                BeatVerificationRequest(
+            val request = BeatVerificationRequest(
                     beatsMs = beatsMs,
                     downbeatsMs = downbeatsMs,
                     bpm = baseline.bpm,
@@ -1451,8 +1514,8 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                     gridConfidence = baseline.beatConfidence.toFloat(),
                     pcmMono = pcmMono,
                     sampleRate = sampleRate,
-                ),
-            )
+                )
+            if (verifier is BeatThisGridVerifier) verifier.verify(request, shouldAbort) else verifier.verify(request)
         }.getOrNull() ?: return null
         if (!result.trusted || result.adjustedBeatsMs.size < 4) {
             Log.d(

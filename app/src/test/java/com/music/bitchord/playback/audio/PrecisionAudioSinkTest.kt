@@ -182,15 +182,15 @@ class PrecisionAudioSinkTest {
     }
 
     @Test
-    fun `surviving sink carries native level through disarm and glides to its own capped level`() {
+    fun `surviving sink carries native level through completion and glides to its own capped level`() {
         val delegate = FakeAudioSink()
         val sink = createSink(delegate)
         sink.configure(AudioSink.AudioSinkConfig.Builder(rawFormat(C.ENCODING_PCM_FLOAT)).build())
         val port = sink.dspChain.transition.loop
         val handoverUs = 1_000_000L
         val gain = handoverLevelRatio(nativeGain = 1.2f, outgoingNormalization = 1f, incomingNormalization = 0.8f)
-        PrecisionAudioSink.prepareIncomingHandoverLevel(port, handoverUs, gain)
-        port.armIncoming(LoopMixPort.InArm(handoverUs))
+        val arm = LoopMixPort.InArm(handoverUs, gain)
+        port.armIncoming(arm)
 
         fun sampleAt(offsetUs: Long, sample: Float): Float {
             val input = ByteBuffer.allocate(8).order(ByteOrder.nativeOrder())
@@ -201,10 +201,69 @@ class PrecisionAudioSinkTest {
 
         assertEquals(0f, sampleAt(0, 0.4f), 0f)
         assertEquals(0.6f, sampleAt(25_000, 0.4f), 1e-6f)
-        port.disarm()
+        assertTrue(port.completeIncomingHandover(arm))
         assertEquals(0.5f, sampleAt(1_025_000, 0.4f), 1e-6f)
         assertEquals(0.4f, sampleAt(2_025_000, 0.4f), 1e-6f)
         assertEquals(0.89125094f, sampleAt(2_050_000, 1f), 1e-6f)
+    }
+
+    @Test
+    fun `completion before first sink adoption keeps normal H splice and matched gain`() {
+        val delegate = FakeAudioSink()
+        val sink = createSink(delegate)
+        sink.configure(AudioSink.AudioSinkConfig.Builder(rawFormat(C.ENCODING_PCM_FLOAT)).build())
+        val port = sink.dspChain.transition.loop
+        val arm = LoopMixPort.InArm(1_000_000L, handoverGain = 0.5f)
+        port.armIncoming(arm)
+        assertTrue(port.completeIncomingHandover(arm))
+
+        assertEquals(0f, stereoSample(sink, delegate, 999_000), 0f)
+        assertEquals(0f, stereoSample(sink, delegate, 1_000_000), 0f)
+        assertEquals(0.1f, stereoSample(sink, delegate, 1_012_500), 1e-6f)
+        assertEquals(0.2f, stereoSample(sink, delegate, 1_025_000), 1e-6f)
+    }
+
+    @Test
+    fun `disarm cancels pending envelope and same H replacement never inherits old gain`() {
+        val delegate = FakeAudioSink()
+        val sink = createSink(delegate)
+        sink.configure(AudioSink.AudioSinkConfig.Builder(rawFormat(C.ENCODING_PCM_FLOAT)).build())
+        val port = sink.dspChain.transition.loop
+        val previous = LoopMixPort.InArm(1_000_000L, handoverGain = 0.5f)
+        port.armIncoming(previous)
+        assertTrue(port.completeIncomingHandover(previous))
+        port.disarm()
+        sink.flush()
+        assertEquals(0.4f, stereoSample(sink, delegate, 0), 1e-6f)
+
+        val replacement = LoopMixPort.InArm(1_000_000L)
+        port.armIncoming(replacement)
+        assertFalse(port.completeIncomingHandover(previous))
+        assertEquals(0.4f, stereoSample(sink, delegate, 1_025_000), 1e-6f)
+        assertSame(replacement, port.inArm)
+    }
+
+    @Test
+    fun `stream boundary cancels completed gain before the next occurrence`() {
+        val delegate = FakeAudioSink()
+        val sink = createSink(delegate)
+        sink.configure(AudioSink.AudioSinkConfig.Builder(rawFormat(C.ENCODING_PCM_FLOAT)).build())
+        val port = sink.dspChain.transition.loop
+        val arm = LoopMixPort.InArm(1_000_000L, handoverGain = 0.5f)
+        port.armIncoming(arm)
+        assertEquals(0.2f, stereoSample(sink, delegate, 1_025_000), 1e-6f)
+        assertTrue(port.completeIncomingHandover(arm))
+        sink.setOutputStreamOffsetUs(1_100_000)
+
+        assertNull(port.incomingHandover)
+        assertEquals(0.4f, stereoSample(sink, delegate, 1_100_000), 1e-6f)
+    }
+
+    private fun stereoSample(sink: PrecisionAudioSink, delegate: FakeAudioSink, trackUs: Long): Float {
+        val input = ByteBuffer.allocate(8).order(ByteOrder.nativeOrder())
+        input.putFloat(0.4f).putFloat(0.4f).flip()
+        assertTrue(sink.handleBuffer(input, trackUs, 1))
+        return delegate.lastHandledBuffer!!.order(ByteOrder.nativeOrder()).getFloat(0)
     }
 
     // ---- Bit-exactness -----------------------------------------------------

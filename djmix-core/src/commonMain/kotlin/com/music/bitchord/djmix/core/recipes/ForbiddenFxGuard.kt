@@ -121,9 +121,19 @@ object ForbiddenFxGuard {
             if (script.archetypeTechnique != null && rack?.unified != true) return "forbidden_unguarded_rack"
             if (rack?.unified == true && script.archetypeTechnique != null) {
                 val bands = Vc109LaneKind.entries.filter { it.nativeId in 20..23 }.toSet()
-                if (listOf(rack.outgoing, rack.incoming).any { deck ->
+                val deckHasDsp = mapOf(
+                    DeckTarget.OUT to script.envelopes.any {
+                        it.deck == DeckTarget.OUT && it.kind != EnvelopeKind.GAIN && it.values.distinct().size > 1
+                    },
+                    DeckTarget.IN to script.envelopes.any {
+                        it.deck == DeckTarget.IN && it.kind != EnvelopeKind.GAIN && it.values.distinct().size > 1
+                    },
+                )
+                if (listOf(DeckTarget.OUT to rack.outgoing, DeckTarget.IN to rack.incoming).any { (target, deck) ->
                         !deck.lanes.map { it.kind }.containsAll(bands) ||
-                            deck.lanes.count { it.kind in bands && it.values.distinct().size > 1 } < 2
+                            (deck.lanes.count { it.kind in bands && it.values.distinct().size > 1 } < 2 &&
+                                deck.lanes.none { it.kind !in bands && it.values.distinct().size > 1 } &&
+                                deckHasDsp[target] != true)
                     }) return "forbidden_flat_rack"
             }
         }

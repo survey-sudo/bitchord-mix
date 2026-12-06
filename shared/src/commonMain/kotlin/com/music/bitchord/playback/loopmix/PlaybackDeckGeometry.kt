@@ -1,6 +1,7 @@
 package com.music.bitchord.playback.loopmix
 
 import com.music.bitchord.djmix.core.contracts.TempoGlideCurve
+import com.music.bitchord.djmix.core.planner.MusicalEventAlignment
 import com.music.bitchord.playback.djmix.StraightRateMode
 import com.music.bitchord.playback.djmix.StraightRatePolicy
 import com.music.bitchord.playback.smart.LoopMix
@@ -265,13 +266,20 @@ object PlaybackDeckGeometry {
             from: Double, step: Double, sourceBeat: Double, anchor: Double,
         ): Map<Double, Double> {
             if (!enabled || !step.isFinite() || step <= 0.05) return emptyMap()
-            val count = ceil((release - from) / step).toInt() - 1
+            val count = ceil((release - from) / step).toInt()
             if (count < 2) return emptyMap()
             val sides = listOf(analysis?.tailBeats?.beats, analysis?.headBeats?.beats)
             val grid = (if (preferTail) sides else sides.asReversed()).firstNotNullOfOrNull {
                 PlaybackGeometryQualification.trackedBeatsInWindow(it, anchor, count, sourceBeat)
             } ?: return emptyMap()
-            return (1..count).associate { index -> (from + index * step) to grid[index] }
+            val result = (1..count).map { index -> (from + index * step) to grid[index] }
+                .filter { it.first < release - 1e-7 }.toMap().toMutableMap()
+            // Carry measured phase across release. Resetting to a nominal
+            // endpoint forced the last tracked beat to catch up in one segment.
+            val progress = ((release - from) / step).coerceIn(0.0, count.toDouble())
+            val lo = kotlin.math.floor(progress).toInt().coerceAtMost(count - 1)
+            result[release] = grid[lo] + (grid[lo + 1] - grid[lo]) * (progress - lo)
+            return result
         }
         val outTracked = tracked(timing.trackOutgoingBeats && timing.outgoingLoopSource == null, outAnalysis,
             true, approach, pulse, plan.out.beatSec, outNominal(approach))
@@ -279,14 +287,29 @@ object PlaybackDeckGeometry {
         val inStep = pulse * incomingPulses
         val inTracked = tracked(timing.trackIncomingBeats && timing.incomingLoopSource == null, inAnalysis,
             false, hold, inStep, plan.inn.beatSec, inCue)
+        val frozen = timing.frozenPlan
+        val strike = frozen?.let { (it.swapDownbeatMs - it.frozenExitMs) / 1000.0 }
+        fun anchored(tracked: Map<Double, Double>, key: String, looped: Boolean): Map<Double, Double> {
+            val target = frozen?.recipeParams?.get(key)?.div(1000.0) ?: return tracked
+            if (looped || strike == null || strike !in approach..release) return tracked
+            return tracked.filterKeys { abs(it - strike) > .002 }.toMutableMap().also { it[strike] = target }
+        }
+        val outAnchored = anchored(outTracked, MusicalEventAlignment.OUT_SOURCE_MS, timing.outgoingLoopSource != null)
+        val inAnchored = anchored(inTracked, MusicalEventAlignment.IN_SOURCE_MS, timing.incomingLoopSource != null)
         fun times(original: List<Double>, tracked: Map<Double, Double>, start: Double): List<Double> =
             ((if (tracked.isEmpty()) original else original.filter { it <= start || it >= release }) +
                 tracked.keys + listOf(start, release)).distinct().sorted()
-        val out = times(outTimes, outTracked, approach)
-        val inbound = times(inTimes, inTracked, hold)
+        val out = times(outTimes, outAnchored, approach)
+        val inbound = times(inTimes, inAnchored, hold)
+        val outResidual = (outAnchored[release] ?: outNominal(release)) - outNominal(release)
+        val inResidual = (inAnchored[release] ?: inNominal(release)) - inNominal(release)
         return DeckKnots(
-            out.map { it * sampleRate }.toDoubleArray(), out.map { outTracked[it] ?: outNominal(it) }.toDoubleArray(),
-            inbound.map { it * sampleRate }.toDoubleArray(), inbound.map { inTracked[it] ?: inNominal(it) }.toDoubleArray(),
+            out.map { it * sampleRate }.toDoubleArray(), out.map {
+                outAnchored[it] ?: (outNominal(it) + if (it > release) outResidual else 0.0)
+            }.toDoubleArray(),
+            inbound.map { it * sampleRate }.toDoubleArray(), inbound.map {
+                inAnchored[it] ?: (inNominal(it) + if (it > release) inResidual else 0.0)
+            }.toDoubleArray(),
             if (outTracked.isEmpty()) GridSource.CLOCK else GridSource.TRACKED,
             if (inTracked.isEmpty()) GridSource.CLOCK else GridSource.TRACKED,
             sampleRate.toInt(),

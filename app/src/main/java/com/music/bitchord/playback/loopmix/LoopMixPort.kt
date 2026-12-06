@@ -1,7 +1,9 @@
 package com.music.bitchord.playback.loopmix
 
 import androidx.media3.common.C
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * One player's side of the loop mix, inside its audio sink
@@ -60,13 +62,31 @@ class LoopMixPort {
     class InArm(
         /** Track microseconds at which this player becomes audible. */
         val handoverUs: Long,
-    )
+        /** Native B level, including the outgoing/incoming normalization ratio. */
+        val handoverGain: Float = 1f,
+        /** A silent recovery seek starts its splice on the first valid PCM at/after this target. */
+        val startOnFirstFrame: Boolean = false,
+    ) {
+        private val recoverySeekPending = AtomicBoolean(startOnFirstFrame)
+        private val recoveryPcmPending = AtomicBoolean(startOnFirstFrame)
+        internal val recoveryPending: Boolean get() = recoverySeekPending.get() || recoveryPcmPending.get()
+        internal fun noteRecoveryPcm() {
+            if (recoveryPcmPending.get()) recoveryPcmPending.set(false)
+        }
+        internal fun acceptRecoverySeek(positionUs: Long): Boolean =
+            positionUs == handoverUs && recoverySeekPending.compareAndSet(true, false)
+    }
 
     @Volatile var outArm: OutArm? = null
         private set
 
     @Volatile var inArm: InArm? = null
         private set
+
+    private val completedIncomingHandover = AtomicReference<InArm?>()
+
+    /** Successful transport teardown leaves only this exact B occurrence's sample envelope. */
+    internal val incomingHandover: InArm? get() = inArm ?: completedIncomingHandover.get()
 
     /** Bumped for every arm and disarm, so the sink drops state that belonged to an older one. */
     @Volatile var generation: Int = 0
@@ -89,6 +109,7 @@ class LoopMixPort {
         }
 
     fun armOutgoing(arm: OutArm) {
+        completedIncomingHandover.set(null)
         inArm = null
         interrupted = false
         outArm = arm
@@ -98,6 +119,7 @@ class LoopMixPort {
     }
 
     fun armIncoming(arm: InArm) {
+        completedIncomingHandover.set(null)
         outArm = null
         inArm = arm
         pendingShift.set(0)
@@ -107,9 +129,41 @@ class LoopMixPort {
     }
 
     fun disarm() {
+        completedIncomingHandover.set(null)
         outArm = null
         inArm = null
         pendingShift.set(0)
+        generation++
+        resetTakeoverSpliceBufferStatus()
+        invalidatePosition()
+    }
+
+    /** Control-thread only: an old session cannot complete a replacement arm. */
+    internal fun completeIncomingHandover(expected: InArm): Boolean {
+        if (inArm !== expected) return false
+        completedIncomingHandover.set(expected)
+        inArm = null
+        pendingShift.set(0)
+        generation++
+        resetTakeoverSpliceBufferStatus()
+        invalidatePosition()
+        return true
+    }
+
+    /** Audio-thread cancellation cannot remove an envelope installed by a newer controller arm. */
+    internal fun clearCompletedIncomingHandover(expected: InArm) {
+        completedIncomingHandover.compareAndSet(expected, null)
+    }
+
+    /** A completed transfer is still owned by its occurrence, even after the controller is idle. */
+    internal fun onIncomingSeek(positionUs: Long, sameOccurrence: Boolean) {
+        val arm = incomingHandover ?: return
+        if (sameOccurrence && arm.acceptRecoverySeek(positionUs)) return
+        cancelCompletedIncomingHandover()
+    }
+
+    internal fun cancelCompletedIncomingHandover() {
+        if (completedIncomingHandover.getAndSet(null) == null) return
         generation++
         resetTakeoverSpliceBufferStatus()
         invalidatePosition()

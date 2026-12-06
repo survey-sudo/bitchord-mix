@@ -1,0 +1,72 @@
+package com.music.bitchord.playback.smart
+
+/** Identity, rather than media ID alone, owns publication and cleanup of a pass. */
+internal class AnalysisWorkRegistry {
+    class Work(val trackId: String, val queuedAtMs: Long) {
+        @Volatile var cancelled = false
+            private set
+        @Volatile var startedAtMs: Long? = null
+            private set
+
+        fun cancel() { cancelled = true }
+        fun start(nowMs: Long) { startedAtMs = nowMs }
+        fun expired(nowMs: Long, budgetMs: Long): Boolean =
+            startedAtMs?.let { nowMs - it >= budgetMs } == true
+    }
+
+    private val current = HashMap<String, Work>()
+    // Cancelled native calls remain here until their own finally runs. Never release their budget early.
+    private val executing = HashSet<Work>()
+
+    @Synchronized fun claim(trackId: String, nowMs: Long): Work? {
+        if (current[trackId]?.cancelled == false) return null
+        return Work(trackId, nowMs).also { current[trackId] = it }
+    }
+
+    @Synchronized fun start(work: Work, nowMs: Long): Boolean {
+        if (!isCurrent(work)) return false
+        work.start(nowMs)
+        executing.add(work)
+        return true
+    }
+
+    @Synchronized fun isCurrent(work: Work): Boolean = current[work.trackId] === work && !work.cancelled
+    @Synchronized fun publishIfCurrent(work: Work, publish: () -> Unit): Boolean {
+        if (!isCurrent(work)) return false
+        publish()
+        return true
+    }
+    @Synchronized operator fun contains(trackId: String): Boolean = current[trackId]?.cancelled == false
+    @Synchronized fun isEmpty(): Boolean = current.values.none { !it.cancelled } && executing.isEmpty()
+    fun isNotEmpty(): Boolean = !isEmpty()
+    @Synchronized fun any(predicate: (String) -> Boolean): Boolean = current.values.any { !it.cancelled && predicate(it.trackId) }
+
+    @Synchronized fun cancel(trackId: String) { current.remove(trackId)?.cancel() }
+    @Synchronized fun retain(trackIds: Set<String>): List<String> {
+        val removed = current.keys.filter { it !in trackIds }
+        removed.forEach { current.remove(it)?.cancel() }
+        return removed
+    }
+
+    @Synchronized fun finish(work: Work) {
+        if (current[work.trackId] === work) current.remove(work.trackId)
+        executing.remove(work)
+    }
+}
+
+/** Bounded transient retry. Pair/occurrence changes reset it; ticks do not. */
+internal class AnalysisRetryGate {
+    private data class Failure(val key: String, val count: Int, val retryAtMs: Long)
+    private val failures = HashMap<String, Failure>()
+
+    @Synchronized fun allow(trackId: String, key: String, nowMs: Long): Boolean {
+        val failure = failures[trackId]?.takeIf { it.key == key } ?: return true
+        return failure.count < 2 && nowMs >= failure.retryAtMs
+    }
+    @Synchronized fun failed(trackId: String, key: String, nowMs: Long) {
+        val count = failures[trackId]?.takeIf { it.key == key }?.count ?: 0
+        if (failures.size >= 512) failures.clear()
+        failures[trackId] = Failure(key, count + 1, nowMs + 8_000L)
+    }
+    @Synchronized fun reset(trackId: String) { failures.remove(trackId) }
+}
