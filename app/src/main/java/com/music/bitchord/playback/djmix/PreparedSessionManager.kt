@@ -51,6 +51,8 @@ internal interface PreparedSessionHost {
     fun inLevel(outId: String, inId: String): Float
     fun highQuality(): Boolean
     fun publishIfCurrent(gen: Long, transform: (PreparedPair) -> PreparedPair)
+    /** Publish the exact verified script/geometry to the archival owner after the state CAS succeeds. */
+    fun onSessionPublished(pair: PreparedPair) {}
 }
 
 /**
@@ -130,7 +132,9 @@ internal class PreparedSessionManager(
                 closeSessionAsync(session)
                 return null
             }
-            if (host.stateFlow.compareAndSet(cur, cur.withPreparedSession(session, useNoStemVariant))) {
+            val next = cur.withPreparedSession(session, useNoStemVariant)
+            if (host.stateFlow.compareAndSet(cur, next)) {
+                host.onSessionPublished(next)
                 if (cur.preparedSession !== session && cur.preparedSession !== cur.safeSession) closeSessionAsync(cur.preparedSession)
                 return session
             }
@@ -545,6 +549,7 @@ internal class PreparedSessionManager(
             published.set(true)
             host.mixExecutor()?.dispatch(MixEvent.RendererPrepared(requireNotNull(stamp.planId), stamp.generation, usedNoStem, tier,
                 verifiedPlan = session.acousticVerifiedPlan, variantRevision = stamp.variantRevision))
+            host.onSessionPublished(next)
             if (s.preparedSession !== next.safeSession && s.preparedSession !== session) closeSessionAsync(s.preparedSession)
             return
         }
@@ -608,7 +613,7 @@ internal fun PreparedPair.withPreparedSession(session: LoopMixSession, useNoStem
         preparedSession = session,
         preparedSessionNoStem = useNoStem,
         canonicalScript = if (useNoStem) canonicalScript else session.canonicalScript ?: canonicalScript,
-        canonicalNoStemScript = if (session.canonicalNoStemVariant) {
+        canonicalNoStemScript = if (useNoStem) {
             session.canonicalScript ?: canonicalNoStemScript
         } else canonicalNoStemScript,
         renderGeometry = session.canonicalGeometry ?: renderGeometry,

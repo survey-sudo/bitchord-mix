@@ -148,7 +148,8 @@ internal object ClubEnginePlanner {
         val autoTrim = (out.loudSectionP90Lufs - incoming.loudSectionP90Lufs)
             .takeIf { it.isFinite() }?.coerceIn(-9f, 9f) ?: 0f
         val settleRunwayMs = maxOf((move.tempoGlide?.settleSeconds ?: 0.0) * 1_030,
-            (if (compact) 1 else if (autoTrim == 0f) 8 else 32) * incomingNativeBeat)
+            if (compact) incomingNativeBeat else maxOf(8 * incomingNativeBeat,
+                move.copy(deckBAutoTrimDb = autoTrim).trimRecoverySeconds(incomingNativeBeat / 1000.0) * 1000))
         val bar = (4 * beat).roundToLong()
         val outBar = TrackSignalOps.barDurationMs(out)
         val approachMeanRate = (1 + move.outgoingRate) / 2
@@ -391,7 +392,15 @@ internal object ClubEnginePlanner {
                 if (!safe) continue
                 plan.copy(recipeParams = plan.recipeParams + ("beatRollSafe" to 1.0))
             } else plan
-            return harmonicAndBass(request, safePlan, localMove, swap, release)
+            val placed = harmonicAndBass(request, safePlan, localMove, swap, release)
+            // A long native hold may span a real outgoing breakdown or fade.
+            // Try the next shorter phrase here, rather than spending every
+            // placement attempt on eight bars that cannot carry their energy.
+            if (move.nativeDrop) {
+                val report = AcousticMixVerifier.verify(request, placed, EnvelopeAcousticProbeProvider)
+                if (report.verdict == com.music.bitchord.djmix.core.contracts.AcousticVerdict.FAILED) continue
+            }
+            return placed
         }
         return null
     }

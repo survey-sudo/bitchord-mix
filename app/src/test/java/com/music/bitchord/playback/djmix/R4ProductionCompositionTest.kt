@@ -154,6 +154,45 @@ class R4ProductionCompositionTest {
             preparedPcmSha256(FloatArray(5_000) { 1f }))
     }
 
+    @Test fun nativePublicationReplacesPlanningSnapshotForRunningAndHandoverFlags() = runTest {
+        val root = kotlin.io.path.createTempDirectory("vc127-live-flag").toFile()
+        val owner = DjmixServices(MemoryPersistence(), diagnosticsBundler = DiagnosticsBundler(File(root, "reports")),
+            ioDispatcher = StandardTestDispatcher(testScheduler), logger = { _, _ -> })
+        val epoch = owner.beginPlayerEpoch()
+        val executor = owner.createExecutor(Adapter(), playerEpoch = epoch)
+        try {
+            val plan = beginMix(executor)
+            val full = prepared(plan)
+            owner.retainPreparedPairAsync(full.copy(canonicalScript = null, renderGeometry = null), epoch)
+            owner.flushAsync().await()
+            assertNull(owner.currentOrLastMix()!!.transitionScript)
+            val verified = plan.copy(acousticVerification = com.music.bitchord.djmix.core.contracts.AcousticVerificationReport(
+                gates = com.music.bitchord.djmix.core.contracts.AcousticGate.entries.associateWith { true },
+                metrics = mapOf("energyDipLu" to 1.0),
+                source = com.music.bitchord.djmix.core.contracts.AcousticProbeSource.NATIVE_PCM,
+                verdict = com.music.bitchord.djmix.core.contracts.AcousticVerdict.PASSED))
+            val published = full.copy(transitionPlanV1 = verified, canonicalNoStemScript = full.canonicalScript,
+                preparedSessionNoStem = true)
+            runMix(executor, plan, handover = false)
+            for (handover in listOf(false, true)) {
+                if (handover) executor.dispatch(MixEvent.Tick(11_000L))
+                owner.retainPreparedPairAsync(published.copy(state = PrepState.RUNNING), epoch)
+                owner.flushAsync().await()
+                val file = requireNotNull(owner.flagCurrentOrLastMixAsync().await())
+                ZipFile(file).use { zip ->
+                    for (name in listOf("script.json", "render_geometry.json")) assertNotNull(name, zip.getEntry(name))
+                    val retainedPlan = zip.getInputStream(zip.getEntry("plan.json")).reader().readText()
+                    assertTrue(retainedPlan, retainedPlan.contains("NATIVE_PCM"))
+                    val summary = zip.getInputStream(zip.getEntry("summary.txt")).reader().readText()
+                    assertTrue(summary, summary.contains("LANES around strike"))
+                    assertFalse(summary, summary.contains("no script retained"))
+                }
+            }
+        } finally {
+            executor.close(); executor.awaitClosed(); owner.close(); root.deleteRecursively()
+        }
+    }
+
     @Test
     fun boundedHistoryLaneDrainsEveryAdmittedTerminalAndThenAdmitsANewOpportunity() = runTest {
         val persistence = MemoryPersistence()

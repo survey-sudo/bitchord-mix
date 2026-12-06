@@ -140,6 +140,10 @@ data class Vc108Choreography(
     val incomingLoopLowPassHz: Float = 450f,
 ) {
     val family: DjArchetypeFamily get() = technique.family
+
+    /** Small loudness matches need two bars, not the eight-bar recovery used for >=1 dB changes. */
+    fun trimRecoverySeconds(incomingBeatSec: Double): Double = if (deckBAutoTrimDb == 0f) 0.0 else
+        32 * kotlin.math.abs(deckBAutoTrimDb).coerceIn(.25f, 1f) * incomingBeatSec
 }
 
 @Serializable

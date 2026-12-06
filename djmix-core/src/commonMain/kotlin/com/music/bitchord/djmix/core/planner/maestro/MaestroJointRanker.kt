@@ -1,6 +1,8 @@
 package com.music.bitchord.djmix.core.planner.maestro
 
 import com.music.bitchord.djmix.core.contracts.AcousticGate
+import com.music.bitchord.djmix.core.contracts.AcousticProbeSource
+import com.music.bitchord.djmix.core.contracts.AcousticVerdict
 import com.music.bitchord.djmix.core.contracts.DjTechnique
 import com.music.bitchord.djmix.core.contracts.MIX_MAX_STRETCH
 import com.music.bitchord.djmix.core.contracts.energyFraction
@@ -68,8 +70,12 @@ internal object MaestroJointRanker {
                 val decision = NativeSessionAdmissionDecision.of(plan.acousticVerification)
                 if (!decision.admitted) trace?.reject(plan, PlanTrace.verifierCause(decision))
                 val harmonySafe = plan.acousticVerification?.gates?.get(AcousticGate.G6_HARMONY) != false
+                val simulationSafe = plan.acousticVerification?.let {
+                    it.source != AcousticProbeSource.ENVELOPE_SIMULATION || it.verdict != AcousticVerdict.FAILED
+                } ?: true
+                if (!simulationSafe) trace?.reject(plan, "verifier:catastrophic-energy")
                 if (!harmonySafe) trace?.reject(plan, "verifier:key-clash")
-                decision.admitted && harmonySafe
+                decision.admitted && harmonySafe && simulationSafe
             }
             .map { it to score(request, it, keys, incomingArrivals, outgoingBuildEnds) }
             .sortedWith(compareByDescending<Pair<TransitionPlanV1, CandidateScore>> { it.second.total }

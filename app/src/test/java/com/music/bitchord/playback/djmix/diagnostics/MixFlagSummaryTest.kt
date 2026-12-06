@@ -202,6 +202,40 @@ class MixFlagSummaryTest {
         assertTrue(text.contains("landing window: unavailable"))
     }
 
+    @Test fun asynchronousStandbySilenceCannotFabricateOutputDrops() {
+        val landing = fireTs + 15_988L
+        val rows = (-20..20).flatMap { k ->
+            listOfNotNull(
+                if (k % 2 == 0) OutputMeter.Row("A", landing + k * 50L, 0, "out", true, -12f, -14f, -22f) else null,
+                OutputMeter.Row("B", landing + k * 50L + 7, 0, "in", false, -120f, -120f, -120f),
+            )
+        }
+        val text = MixFlagSummary.build(input(meter = rows))
+        assertFalse(text, text.contains("ABRUPT output drops"))
+        for (band in listOf("low ", "mid ", "high "))
+            assertFalse(text, text.lines().single { it.startsWith(band) }.contains("-99"))
+    }
+
+    @Test fun bothSinksDroppingStillReportsTheRealHole() {
+        val landing = fireTs + 15_988L
+        val rows = (-20..20).flatMap { k -> listOf("A", "B").map { sink ->
+            val db = if (k < 0) -15f else -120f
+            OutputMeter.Row(sink, landing + k * 50L, 0, "song", true, db, db, db)
+        } }
+        assertTrue(MixFlagSummary.build(input(meter = rows)).contains("ABRUPT output drops"))
+    }
+
+    @Test fun sinkPowerIsSummedOnceAndStaleBlocksExpire() {
+        val rows = listOf(
+            OutputMeter.Row("A", 10_000, 0, "out", true, -12f, -12f, -12f),
+            OutputMeter.Row("B", 10_050, 0, "in", true, -12f, -12f, -12f),
+        )
+        val merged = MixFlagSummary.mergedOutputPower(rows.reversed(), 200, 5)
+        val db = 10 * kotlin.math.log10(merged.getValue(201)[0])
+        assertEquals(-8.9897, db, .0001)
+        assertFalse(merged.containsKey(204))
+    }
+
     @Test
     fun missingPlanOrScriptDegradesInsteadOfThrowing() {
         val noPlan = MixFlagSummary.build(input().copy(plan = null, script = null))

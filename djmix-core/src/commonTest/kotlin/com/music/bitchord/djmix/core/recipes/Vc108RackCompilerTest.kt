@@ -324,8 +324,8 @@ class Vc108RackCompilerTest {
                 val index = lane.timesSec.indexOfLast { it <= probe }.coerceAtMost(lane.values.lastIndex - 1)
                 val fraction = (probe - lane.timesSec[index]) / (lane.timesSec[index + 1] - lane.timesSec[index])
                 val gain = lane.values[index] + (lane.values[index + 1] - lane.values[index]) * fraction
-                assertEquals(if (teaser) 1.0 else 0.0, gain, 1e-6,
-                    "Do not erase the outgoing melody while its replacement is still low-passed; retain the unmuffled harmony carve")
+                assertEquals(1.0, gain, 1e-6,
+                    "Keep the outgoing melody until the incoming drop attack, with or without a teaser")
                 assertEquals(0f, lane.values.last(), "The melody still has to exchange before outgoing release")
             }
         }
@@ -469,7 +469,7 @@ class Vc108RackCompilerTest {
                 assertTrue(deck.lanes.map { it.kind.nativeId }.containsAll(listOf(20, 21, 22, 23)))
                 assertTrue(deck.lanes.filter { it.kind != Vc109LaneKind.HARMONIC_RISER_LEVEL }.all { it.values.toSet().size > 1 })
             }
-            val tension = move in setOf(DjTechnique.LOOP_ROLL_DROP_SLAM, DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE,
+            val tension = move in setOf(DjTechnique.DROP_SWAP, DjTechnique.LOOP_ROLL_DROP_SLAM, DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE,
                 DjTechnique.DOUBLE_DROP)
             assertEquals(tension, rack.outgoing.riserImpactEnabled)
             assertEquals(tension, rack.outgoing.lanes.any { it.kind == Vc109LaneKind.HARMONIC_RISER_LEVEL && it.values.any { gain -> gain > 0 } })

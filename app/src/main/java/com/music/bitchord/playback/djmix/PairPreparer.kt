@@ -503,6 +503,10 @@ class PairPreparer(
             override fun publishIfCurrent(gen: Long, transform: (PreparedPair) -> PreparedPair) {
                 this@PairPreparer.publishIfCurrent(gen, transform)
             }
+            override fun onSessionPublished(pair: PreparedPair) {
+                retainAcceptedPair(pair)
+                warmVerifiedPortfolio(pair)
+            }
         },
         resources = canonicalResources,
     )
@@ -1531,7 +1535,10 @@ class PairPreparer(
             val cur = _state.value ?: return null
             if (cur.outId != outId || cur.inId != inId) return null
             val next = transform(cur)
-            if (_state.compareAndSet(cur, next)) return next
+            if (_state.compareAndSet(cur, next)) {
+                retainAcceptedPair(next)
+                return next
+            }
         }
     }
 

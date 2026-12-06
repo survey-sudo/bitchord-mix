@@ -409,16 +409,10 @@ object MixFlagSummary {
         val bucketMs = BLOCK_MS
         val centre = Math.floorDiv(landingWallMs, bucketMs)
         val first = centre - WINDOW_BLOCKS / 2
-        val merged = HashMap<Long, DoubleArray>()
-        for (r in rows) {
-            val b = Math.floorDiv(r.wallMs, bucketMs)
-            if (b < first || b >= first + WINDOW_BLOCKS) continue
-            val acc = merged.getOrPut(b) { DoubleArray(3) }
-            acc[0] += power(r.lowDb); acc[1] += power(r.midDb); acc[2] += power(r.highDb)
-        }
+        val merged = mergedOutputPower(rows, first, WINDOW_BLOCKS)
         appendLine(
             "landing window: strike estimated at wall ${utc(landingWallMs)} from mix.fire (about +-0.3 s: the meter stamps blocks as they reach the sink). " +
-                "Merged A+B dBFS RMS per 50 ms; t in 50 ms ticks, 0 = estimate.",
+                "Merged A+B dBFS RMS per 50 ms (latest block per sink, held at most 150 ms); t in 50 ms ticks, 0 = estimate.",
         )
         if (merged.isEmpty()) {
             appendLine("  no meter rows inside +-1 s of the estimate")
@@ -441,6 +435,28 @@ object MixFlagSummary {
             if (worst >= ABRUPT_DROP_DB) findings += "${names[band]} -%.0f dB within 100 ms from t=%d".format(Locale.US, worst, at)
         }
         appendLine(if (findings.isEmpty()) "drops >= ${ABRUPT_DROP_DB.toInt()} dB within 100 ms: none" else "ABRUPT output drops (>= ${ABRUPT_DROP_DB.toInt()} dB in 100 ms): ${findings.joinToString("; ")}")
+    }
+
+    /** Sink callbacks have independent wall clocks. Standby silence must not erase active output. */
+    internal fun mergedOutputPower(rows: List<OutputMeter.Row>, first: Long, count: Int): Map<Long, DoubleArray> {
+        val sorted = rows.sortedBy { it.wallMs }
+        val latest = HashMap<String, OutputMeter.Row>()
+        val merged = HashMap<Long, DoubleArray>()
+        var index = 0
+        for (bucket in first until first + count) {
+            val endMs = (bucket + 1) * BLOCK_MS
+            while (index < sorted.size && sorted[index].wallMs < endMs) {
+                val row = sorted[index++]
+                // Even silence replaces this sink's old loud block. Holding only
+                // audible rows would conceal a real simultaneous A+B dropout.
+                latest[row.sink] = row
+            }
+            val concurrent = latest.values.filter { endMs - it.wallMs <= 150L }
+            if (concurrent.isEmpty()) continue
+            merged[bucket] = doubleArrayOf(concurrent.sumOf { power(it.lowDb) },
+                concurrent.sumOf { power(it.midDb) }, concurrent.sumOf { power(it.highDb) })
+        }
+        return merged
     }
 
     private fun power(db: Float): Double = 10.0.pow(db / 10.0)

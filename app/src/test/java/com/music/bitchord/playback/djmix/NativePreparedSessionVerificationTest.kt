@@ -120,6 +120,36 @@ class NativePreparedSessionVerificationTest {
         assertEquals(0, report.repairPasses)
     }
 
+    @Test fun installedNativeArtifactsSurviveNoStemConsumptionAndRunningRetention() {
+        val pair = pair()
+        val plan = requireNotNull(pair.transitionPlanV1)
+        val deck = DeckRenderSetupV1(0.0, 4_800_000, 0, 0, null,
+            listOf(0.0, 48_000.0), listOf(0.0, 48_000.0), false, 1.0, .4, 1f, null)
+        val geometry = RenderGeometryV1(deck, deck, 1.0, 1.0, 0.0, 0.0, true)
+        val script = TransitionScriptV1(planId = plan.planId, generation = plan.generation,
+            outRegion = AudioRegionRef(DeckTarget.OUT, pair.outId, 0, 100_000),
+            inRegion = AudioRegionRef(DeckTarget.IN, pair.inId, 0, 100_000), renderGeometry = geometry,
+            envelopes = listOf(EnvelopeLane(DeckTarget.OUT, EnvelopeKind.GAIN, listOf(0.0, 1.0), listOf(1f, 0f))))
+        val session = testPreparedLoopSession(requireNotNull(pair.plan), pair.outId, pair.inId, pair.sampleRate,
+            pair.generation, plan.planId, canonicalScript = script)
+        session.acousticVerifiedPlan = plan.copy(acousticVerification = AcousticMixVerifier.verify(
+            PlannerRequest(4, pair.frozenOutAnalysisV3!!, pair.frozenInAnalysisV3!!,
+                djLevel = plan.djLevel, positionMs = 0), plan,
+            AcousticProbeProvider { _, p -> native(p, false) }))
+        try {
+            // The caller can choose a no-stem session even when attachment did not force a fallback.
+            val installed = pair.withPreparedSession(session, useNoStemVariant = true)
+            assertEquals(script, installed.canonicalNoStemScript)
+            val consumed = installed.copy(preparedSession = null, safeSession = null, state = PrepState.RUNNING)
+            val retained = requireNotNull(retainedContextFor(consumed,
+                com.music.bitchord.playback.djmix.diagnostics.FlagsSnapshot.defaults(),
+                com.music.bitchord.djmix.core.learning.TasteSnapshot()))
+            assertEquals(AcousticProbeSource.NATIVE_PCM, retained.transitionPlanV1.acousticVerification!!.source)
+            assertEquals(script, retained.transitionScript)
+            assertEquals(geometry, retained.renderGeometry)
+        } finally { session.close() }
+    }
+
     @Test fun fourBarVariantRebuildsConcreteClockAndRunsFreshNativeVerification() {
         val original = pair()
         val compressed = com.music.bitchord.playback.smart.compressedFourBarPlan(original.transitionPlanV1!!)

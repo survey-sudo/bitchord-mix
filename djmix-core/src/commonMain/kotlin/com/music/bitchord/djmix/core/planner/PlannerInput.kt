@@ -241,7 +241,28 @@ internal object TrackSignalOps {
             before != null && after != null && after >= .62 && after - before >= .18
         }
         return (effectiveDrops(track).filter { it.strength >= .60f }.map { it.timeMs } + sectionArrivals + measuredJumps)
+            .map { audibleArrivalBeat(track, it) }
             .distinct().sorted()
+    }
+
+    /** Section labels can precede an impact. Resolve to signal-bearing grid evidence within one bar. */
+    private fun audibleArrivalBeat(track: TrackAnalysisV3, labelMs: Long): Long {
+        if (track.gridConfidence < .65f || track.beatsMs.isEmpty()) return labelMs
+        val bar = barDurationMs(track)
+        val beat = beatDurationMs(track)
+        val nearby = track.beatsMs.filter { it in (labelMs - beat / 2)..(labelMs + bar) }
+        if (nearby.isEmpty()) return labelMs
+        val nearest = nearby.minBy { abs(it - labelMs) }
+        // Read the measured curve, not the section's averaged energy (the label
+        // itself also starts that section and would mask the pre-impact pocket).
+        val energies = nearby.associateWith { meanEnergyInWindow(track, it, it + minOf(150L, beat / 4)) }
+        val atLabel = meanEnergyInWindow(track, labelMs, labelMs + minOf(100L, beat / 8))
+        val peak = energies.values.filterNotNull().maxOrNull()
+        if (atLabel != null && peak != null && peak >= .60 && peak - atLabel >= .18) {
+            nearby.firstOrNull { it >= labelMs - 40 && (energies[it] ?: 0.0) >= maxOf(.60, peak * .75) }
+                ?.let { return it }
+        }
+        return if (abs(nearest - labelMs) <= beat / 2) nearest else labelMs
     }
 
     fun effectiveBuilds(track: TrackAnalysisV3): List<TimeRangeMs> {

@@ -398,7 +398,7 @@ object PlaybackPlanConcretizer {
             v1.recipeParams["clubEngine"] == 1.0 || move.family == DjArchetypeFamily.TEMPO_BRIDGE ||
                 move.family == DjArchetypeFamily.CLEAN_PHRASE_HANDOVER
         }?.let { move ->
-            val trimRunway = if (move.deckBAutoTrimDb != 0f) 32 * (v1.recipeParams["incomingBeatSec"] ?: 60 / inBpm) else 0.0
+            val trimRunway = move.trimRecoverySeconds(v1.recipeParams["incomingBeatSec"] ?: 60 / inBpm)
             fun source(start: Double?, end: Double?) = if (start != null && end != null) start..end else null
             LoopMix.Vc108Timing(v1.overlapDurationMs / 1000.0, move.outgoingRate, move.approachSeconds,
                 maxOf(move.tempoGlide?.settleSeconds ?: 0.0, trimRunway),

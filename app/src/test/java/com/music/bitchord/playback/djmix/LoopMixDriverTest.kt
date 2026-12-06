@@ -288,6 +288,8 @@ internal fun testPreparedLoopSession(
     generation: Long = 0L,
     planId: String = "",
     latencyFrames: Int = 0,
+    canonicalScript: com.music.bitchord.djmix.core.contracts.TransitionScriptV1? = null,
+    canonicalNoStemVariant: Boolean = false,
 ): LoopMixSession {
     val clock = LoopMix.Clock(plan)
     val renderer = LoopMixRenderer(sampleRate, object : LoopMixRenderer.Readout {
@@ -301,6 +303,6 @@ internal fun testPreparedLoopSession(
     return constructor.newInstance(
         plan, clock, outId, inId, renderer, sampleRate, clock.elementTrackTime, null, null,
         GridSource.UNKNOWN, GridSource.UNKNOWN, "v2-native",
-        generation, planId, null, null, false, 1f,
+        generation, planId, canonicalScript, canonicalScript?.renderGeometry, canonicalNoStemVariant, 1f,
     ) as LoopMixSession
 }

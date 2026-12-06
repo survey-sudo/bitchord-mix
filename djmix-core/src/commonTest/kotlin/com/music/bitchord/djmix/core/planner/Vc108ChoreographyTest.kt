@@ -95,7 +95,7 @@ class Vc108ChoreographyTest {
     }
 
     @Test
-    fun quietEnergyDoesNotTreatEnvelopeEstimatesAsPcmVetoes() {
+    fun catastrophicSimulatedEnergyHoleCannotBecomeAPassedCandidate() {
         val input = request(DjLevel.SUBTLE, track("out", 120.0), track("in", 120.0))
         val provider = AcousticProbeProvider { req, plan ->
             val probe = EnvelopeAcousticProbeProvider.probe(req, plan)
@@ -104,12 +104,9 @@ class Vc108ChoreographyTest {
             })
         }
         val catalog = BuiltInRecipeCatalog.mergeOverrides(com.music.bitchord.djmix.core.recipes.RecipeRegistry.all())
-        val winner = assertNotNull(PairPlanner.planPortfolio(input.copy(acousticProbeProvider = provider,
-            excludedRecipeIds = catalog.map { it.id }.filter { it != "S2" }.toSet()), catalog).winner)
-        assertTrue(winner.choreography?.beatMatched == true)
-        assertTrue(winner.overlapDurationMs >= 4 * winner.barDurationMs, "$winner")
-        assertTrue(winner.acousticVerification!!.passed)
-        assertTrue(winner.acousticVerification!!.hardDefects.isEmpty())
+        val portfolio = PairPlanner.planPortfolio(input.copy(acousticProbeProvider = provider,
+            excludedRecipeIds = catalog.map { it.id }.filter { it != "S2" }.toSet()), catalog)
+        assertNull(portfolio.winner, "A predicted -70 LUFS transition is catastrophic even before PCM is available")
     }
 
     @Test

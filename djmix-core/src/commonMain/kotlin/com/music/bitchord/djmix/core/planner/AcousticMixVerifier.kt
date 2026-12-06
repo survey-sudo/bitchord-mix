@@ -16,6 +16,8 @@ import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.djmix.core.contracts.TempoGlideCurve
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard
+import com.music.bitchord.djmix.core.recipes.ChoreoGuard
+import com.music.bitchord.djmix.core.recipes.ClubEngineCurves
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -181,19 +183,25 @@ object EnvelopeAcousticProbeProvider : AcousticProbeProvider {
         val aLevel = request.outTrack.integratedLufs.toDouble()
         val bLevel = request.inTrack.integratedLufs.toDouble()
         val targetLevel = minOf(aLevel, bLevel)
+        // The unified engine holds A at full level until the authored arrival.
+        // A generic cosine fade predicted a 25 LU hole while B was still held.
+        val curves = move?.takeIf { plan.recipeParams["clubEngine"] == 1.0 }?.let { ClubEngineCurves(plan, it) }
+            ?.takeIf { it.dropArrival || move?.nativeDrop == true || it.hold > (move?.approachSeconds ?: 0.0) }
+        val outFader = curves?.fader(DeckTarget.OUT)
+        val inFader = curves?.fader(DeckTarget.IN)
         val windows = (-1_000L until duration + 1_000L step 100).map { start ->
             val t = start + 50.0
             val progress = ((t - plan.approachMs) / (duration - plan.approachMs).coerceAtLeast(1.0)).coerceIn(0.0, 1.0)
-            val outGain = cos(progress * PI / 2)
+            val outGain = outFader?.let { ChoreoGuard.evaluateLaneAt(it, t / 1000.0).toDouble() } ?: cos(progress * PI / 2)
             val teaserStart = move?.incomingLoopStartMixSec?.times(1000)
             val teaserRelease = move?.incomingLoopReleaseMixSec?.times(1000)
             val teaserActive = teaserStart != null && teaserRelease != null && t >= teaserStart && t < teaserRelease
             val hold = (plan.recipeParams["incomingHoldSec"] ?: 0.0) * 1000
-            val inGain = sin(progress * PI / 2) * when {
+            val inGain = inFader?.let { ChoreoGuard.evaluateLaneAt(it, t / 1000.0).toDouble() } ?: (sin(progress * PI / 2) * when {
                 teaserActive -> .45
                 t < hold -> 0.0
                 else -> 1.0
-            }
+            })
             val aAt = plan.outgoingRhythmAt(t)
             val bAt = plan.incomingAt(t)
             val dryA = amp(request.outTrack.shortTermLufsAt(aAt) ?: aLevel) * outGain
@@ -211,7 +219,7 @@ object EnvelopeAcousticProbeProvider : AcousticProbeProvider {
             val aBass = amp(request.outTrack.bassAt(aAt) ?: -120.0) * outGain * aBassGain * if (wash) .08 else 1.0
             val bBass = if (teaserActive) 0.0 else amp(request.inTrack.bassAt(bAt) ?: -120.0) * inGain * bBassGain
             val energy = db(sqrt(dryA * dryA + dryB * dryB)) +
-                (move?.energyCompensationDb ?: 0.0) * sin(progress * PI)
+                (if (curves == null) move?.energyCompensationDb ?: 0.0 else 0.0) * sin(progress * PI)
             AcousticProbeWindow(start, 100, dryA, dryB, aVocal, bVocal, aBass, bBass, 0.0, 0.0,
                 if (energy.isFinite()) energy else targetLevel, minOf(-1.0, energy + 8.0),
                 summedSubBassRms = sqrt(aBass * aBass + bBass * bBass),
@@ -416,8 +424,8 @@ object AcousticMixVerifier {
         )
         val hardDefects = buildSet {
             if (measured && nonFinitePcm) add(AcousticHardDefect.NON_FINITE_PCM)
-            if (measured && AcousticGate.G4_ENERGY !in unavailable && dip > 7.5) add(AcousticHardDefect.ENERGY_HOLE)
-            if (measured && AcousticGate.G4_ENERGY !in unavailable && spike > 4.5) add(AcousticHardDefect.ENERGY_JUMP)
+            if (AcousticGate.G4_ENERGY !in unavailable && dip > if (measured) 7.5 else 12.0) add(AcousticHardDefect.ENERGY_HOLE)
+            if (AcousticGate.G4_ENERGY !in unavailable && spike > if (measured) 4.5 else 8.0) add(AcousticHardDefect.ENERGY_JUMP)
             if (measured && peak > -.95) add(AcousticHardDefect.CLIPPING)
         }
         val verdict = if (hardDefects.isNotEmpty()) AcousticVerdict.FAILED else AcousticVerdict.PASSED
@@ -451,7 +459,8 @@ object AcousticMixVerifier {
         val trim = (request.outTrack.loudSectionP90Lufs - request.inTrack.loudSectionP90Lufs)
             .takeIf { it.isFinite() }?.coerceIn(-9f, 9f)
         return AcousticVerificationReport(gates, metrics.filterValues { it.isFinite() }, probe.source, unavailable,
-            verdict = verdict, energyCorrection = energyCorrection, qualityScore = quality,
+            verdict = verdict, energyCorrection = energyCorrection,
+            qualityScore = if (hardDefects.isNotEmpty()) 0.0 else if (gates[AcousticGate.G4_ENERGY] == false) minOf(quality, .5) else quality,
             hardDefects = hardDefects, recommendedDeckBAutoTrimDb = trim)
     }
 

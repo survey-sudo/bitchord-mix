@@ -301,6 +301,39 @@ class PlaybackPlanConcretizerDropAndLoopTest {
             plan, sampleRate, decodedOutRegion, realShortIn, mp3OutAnalysis, mp3Bounds, mp3InAnalysis))
     }
 
+    @Test fun flaggedQuarterDbDropUsesOneLandingTailInsteadOfEightBarTrimRunway() {
+        val a = legacyTrack("out", 92.3076923076915)
+        val b = legacyTrack("in", 108.10810810810678)
+        val frozen = TransitionPlanV1(planId = "vc126-flag", generation = 5, outTrackId = "out", inTrackId = "in",
+            djLevel = CoreDjLevel.FESTIVAL, geometry = TransitionGeometry.STRAIGHT,
+            frozenExitMs = 114_615, frozenEntryMs = 26_539, swapDownbeatMs = 134_860,
+            overlapDurationMs = 20_800, barDurationMs = 2_600, recipeId = "F1", recipeName = "Drop Swap",
+            recipeParams = mapOf("clubEngine" to 1.0, "incomingHoldSec" to 19.690, "incomingBeatSec" to .555),
+            choreography = Vc108Choreography(DjTechnique.DROP_SWAP, nativeDrop = true, harmonicWash = true,
+                melodySwap = true, deckBAutoTrimDb = -.24985695f))
+        val input = PlaybackPlanConcretizer.Input(outAnalysis = a, inAnalysis = b, outId = "out", inId = "in",
+            sampleRate = sampleRate, djLevel = SharedDjLevel.FESTIVAL,
+            preferStraight = true, outSongMap = null, inSongMap = null, sungOut = null, sungIn = null,
+            positionSec = 20.0, albumOrder = false, stemsExpected = false)
+        val config = PlaybackChoreoPreparation.Configuration(true, true, true, 1L, geometryLevel = input.djLevel)
+        val concrete = assertNotNull(PlaybackPlanConcretizer.buildConcreteFromPlanV1(frozen, input, 240.0, 240.0,
+            config, PlaybackChoreoPreparation.History(emptyList(), emptyList())))
+        val plan = assertNotNull(concrete.plan)
+        val clock = LoopMix.Clock(plan)
+        assertEquals(4.44, plan.vc108Timing!!.incomingSettleSeconds, .001)
+        assertEquals(25.24, clock.elementAt, .001)
+        val stop = PlaybackChoreoPreparation.outgoingStopAt(plan, clock)
+        val bounds = PlaybackGeometryQualification.decodeRequirements(plan, sampleRate, a, b, concrete.straightRateMode,
+            SharedDjLevel.FESTIVAL)
+        val knots = PlaybackDeckGeometry.buildDeckKnots(plan, clock, sampleRate, a, b, stop > clock.releaseAt, stop,
+            1.0, concrete.straightRateMode, SharedDjLevel.FESTIVAL)
+        val raw = CanonicalGeometryBuilder.canonicalGeometry(plan, clock, knots, region(bounds.outFrom, bounds.outTo),
+            region(bounds.inFrom, bounds.inTo), sampleRate, 1f, true, stop)
+        val geometry = RecipeInterpreter.freezeVc108DeckRates(frozen, raw, sampleRate)
+        assertEquals(26.0, geometry.handoverMixSec, .001, "landing tail is an absolute end, never an added settle")
+        assertTrue(geometry.handoverMixSec >= stop)
+    }
+
     private fun assertClubEngineClock(outBpm: Double, inBpm: Double, coreLevel: CoreDjLevel,
         sharedLevel: SharedDjLevel, technique: DjTechnique) {
         fun exactGrid(id: String, bpm: Double): TrackAnalysisV3 {

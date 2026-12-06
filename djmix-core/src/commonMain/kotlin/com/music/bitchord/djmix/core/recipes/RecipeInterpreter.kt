@@ -303,7 +303,7 @@ object RecipeInterpreter {
         val inHandover = if (inLoopEnd != null && inRelease != null)
             inLoopEnd + inPositions.last() - inRelease else inPositions.last()
         val handoverTrackSec = geometry.inbound.regionStartSec + inHandover / sampleRate
-        val riserStopSec = if (clubEngine) ClubEngineCurves(plan, move).takeIf { it.tensionDrop }
+        val riserStopSec = if (clubEngine) ClubEngineCurves(plan, move).takeIf { it.dropArrival }
             ?.let { maxOf(it.riserEnd, it.strike + .350) } ?: 0.0 else 0.0
         return withLanding(geometry.copy(
             out = geometry.out.copy(knotFrames = outFrames, knotPositions = outPositions,
@@ -717,7 +717,7 @@ object RecipeInterpreter {
         val energy = energyFraction(plan.mixEnergy).toFloat()
         val technique = move.technique.signatureMove
         val roll = technique == DjTechnique.LOOP_ROLL_DROP_SLAM
-        val tension = curves?.tensionDrop == true
+        val tension = curves?.dropArrival == true
         val landingTail = curves?.landingTail == true || (curves == null && plan.recipeId in CATALOG_DROP_IDS)
         val muffle = curves?.muffle == true
         val loopRide = curves?.loopRide == true
@@ -754,7 +754,7 @@ object RecipeInterpreter {
             vocalReleaseEndFrame = vocalFinish,
             unified = true,
             deckBAutoTrimDb = move.deckBAutoTrimDb,
-            postHandoverTrimGlideSec = 32 * nativeBBeat,
+            postHandoverTrimGlideSec = move.trimRecoverySeconds(nativeBBeat),
             handoverFrame = frame(geometry.handoverMixSec),
             dryReleaseFrame = frame(releaseSec),
             outgoing = Vc108DeckConfig(

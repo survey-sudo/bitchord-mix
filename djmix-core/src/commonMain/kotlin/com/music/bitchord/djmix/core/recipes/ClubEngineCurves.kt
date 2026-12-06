@@ -42,7 +42,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     private val hookTease = technique == DjTechnique.HOOK_INTERPOLATION_TEASE
     val landingTail = technique !in setOf(DjTechnique.BREATH_CROSSFADE, DjTechnique.CLEAN_PHRASE_HANDOVER)
     val incomingHallReturn = if (landingTail) .12f + .08f * energy else 0f
-    val tensionHz = if (dropArrival) 1500f + 500f * energy else 750f + 250f * energy
+    val tensionHz = if (dropSwap) 900f + 450f * energy else if (dropArrival) 1500f + 500f * energy else 750f + 250f * energy
     val loopRide = technique == DjTechnique.LOOP_EXTEND_RIDE
     /** Beat-matched EQ blend: B in under A, bass swap over one beat at [strike], A high-passed out. */
     val phraseBlend = technique == DjTechnique.PHRASE_BLEND
@@ -279,38 +279,50 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
         val vocal = shuffle || technique == DjTechnique.STEM_MASHUP_VOCAL_OVER || technique == DjTechnique.ACAPELLA_RIDE
         val early = if (shuffle) secondStage else (approach + duration * .25).coerceAtLeast(hold)
         val layer = if (vocal || dropArrival) .37f else .68f
+        // A held B cannot take melody ownership. Keep both body bands intact
+        // through the drop attack; A's fader owns the short arrival crossfade.
+        val lateArrival = dropArrival || move.nativeDrop || hold >= arrivalStart - beat
+        val melodyStart = maxOf(approach, hold, move.incomingLoopStartMixSec ?: hold).coerceAtMost(strike)
         fun shuffleBand(kind: Vc109LaneKind, to: Float, end: Float): Vc109AutomationLane {
             val from = if (out) 1f else 0f
-            return band(kind, 0.0 to from, *swapPoints(shuffleDownbeat(fourthStage), 1.0, from, to).toTypedArray(), release to end)
+            val center = if (out && move.melodySwap) maxOf(shuffleDownbeat(fourthStage), melodyStart + beat / 2)
+                else shuffleDownbeat(fourthStage)
+            return band(kind, 0.0 to from, *swapPoints(center, 1.0, from, to).toTypedArray(), release to end)
         }
         if (phraseBlend) return phraseBlendBands(deck)
         return buildList {
             add(low(deck))
-            add(if (technique == DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE) low(deck).copy(kind = Vc109LaneKind.LR4_LOW_MID_GAIN)
+            add(if (out && lateArrival) band(Vc109LaneKind.LR4_LOW_MID_GAIN, 0.0 to 1f, strike to 1f, release to .12f)
+            else if (technique == DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE) low(deck).copy(kind = Vc109LaneKind.LR4_LOW_MID_GAIN)
             else if (shuffle) shuffleBand(Vc109LaneKind.LR4_LOW_MID_GAIN, if (out) .23f else .85f, if (out) .12f else 1f)
             else if (out) band(Vc109LaneKind.LR4_LOW_MID_GAIN, 0.0 to 1f, early to 1f,
                 (if (shuffle) thirdStage else strike) to if (vocal) .23f else .7f, release to .12f)
              else band(Vc109LaneKind.LR4_LOW_MID_GAIN, 0.0 to if (technique == DjTechnique.LR4_BASS_SWAP) .708f else 0f,
                  early to if (technique == DjTechnique.LR4_BASS_SWAP) .708f else layer, strike to 1f, release to 1f))
-            add(if (shuffle) shuffleBand(Vc109LaneKind.LR4_HIGH_MID_GAIN, if (out) 0f else .85f, if (out) 0f else 1f)
+            add(if (out && lateArrival) band(Vc109LaneKind.LR4_HIGH_MID_GAIN, 0.0 to 1f, strike to 1f,
+                *ramp(strike, release, 1f, if (move.melodySwap) 0f else .2f).toTypedArray())
+            else if (shuffle) shuffleBand(Vc109LaneKind.LR4_HIGH_MID_GAIN, if (out) 0f else .85f, if (out) 0f else 1f)
             // A low-passed teaser cannot replace the outgoing melody yet. Exchange
             // its owner when the incoming filter opens, not at teaser approach.
-            else if (out && move.melodySwap && muffle) band(Vc109LaneKind.LR4_HIGH_MID_GAIN, 0.0 to 1f,
-                *swapPoints(strike, 1.0, 1f, 0f).toTypedArray(), release to 0f)
+            else if (out && move.melodySwap) band(Vc109LaneKind.LR4_HIGH_MID_GAIN, 0.0 to 1f,
+                *ramp(if (muffle) maxOf(melodyStart, strike - beat / 2) else melodyStart,
+                    if (muffle) minOf(release, strike + beat / 2) else minOf(release, melodyStart + beat), 1f, 0f).toTypedArray(),
+                release to 0f)
             else if (out) band(Vc109LaneKind.LR4_HIGH_MID_GAIN, 0.0 to 1f, approach to 1f,
-                (if (move.melodySwap) (approach + beat).coerceAtMost(early) else early) to if (move.melodySwap) 0f else if (vocal) 1f else .75f,
-                fourthStage to if (move.melodySwap) 0f else if (vocal) .9f else .36f, release to if (move.melodySwap) 0f else .2f)
+                early to if (vocal) 1f else .75f,
+                fourthStage to if (vocal) .9f else .36f, release to .2f)
             else band(Vc109LaneKind.LR4_HIGH_MID_GAIN, 0.0 to 0f, early to if (vocal) .15f else .38f,
                 strike to 1f, release to 1f))
             add(if (out) band(Vc109LaneKind.LR4_AIR_GAIN, 0.0 to 1f, thirdStage to .86f, release to .48f)
             else band(Vc109LaneKind.LR4_AIR_GAIN, 0.0 to .12f, early to .65f, thirdStage to .88f, strike to 1f, release to 1f))
-            if (out && tensionDrop) {
-                val peak = .55f + .20f * energy
+            if (out && dropArrival) {
+                val peak = if (dropSwap) energy * (.35f + .40f * energy) else .55f + .20f * energy
+                val atStrike = if (dropSwap) .075f * energy else .075f
                 val peakAt = maxOf(riserStart, strike - minOf(beat / 4, .12))
                 add(band(Vc109LaneKind.HARMONIC_RISER_LEVEL, 0.0 to 0f, riserStart to 0f,
                     (riserStart + (peakAt - riserStart) * .75) to peak * .45f, peakAt to peak,
-                    *ramp(peakAt, strike, peak, .075f).toTypedArray(),
-                    *ramp(strike, riserEnd, .075f, 0f).toTypedArray()))
+                    *ramp(peakAt, strike, peak, atStrike).toTypedArray(),
+                    *ramp(strike, riserEnd, atStrike, 0f).toTypedArray()))
             }
         }
     }
