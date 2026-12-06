@@ -11,8 +11,11 @@ History is reference only: `docs/reference/` on demand, `archive/` non-binding.
 - Recover and surpass vc94's musical quality while keeping newer improvements that
   demonstrably help. vc94 is the owner's listening reference, not a code-restoration
   target.
-- Festival means competent club-level DJing or better. Passive fades, routine Subtle
-  moves, lazy echo-outs and emergency handovers do not count as Festival results.
+- Festival is the best mode the app offers: competent, creative club-level DJing or
+  better, not the most gimmicky. Smooth beat-matched blends belong in it between
+  earned peak moves; plain volume fades, hard echo-outs and emergency handovers do
+  not count as Festival results. No single trick (e.g. Loop Roll Drop Slam) may
+  dominate; variety and musical fit decide.
 - Smoothness, stable playback and audio fidelity are prerequisites, not the goal.
   The goal is musical judgment: phrasing, cue selection, sustained blends, creative
   layering, buildup, payoff, stems and tasteful FX. Early exits are acceptable when
@@ -68,13 +71,18 @@ the owner's latest request decide what is actually built.
   fetch/push remote is `origin`; default development branch is `ae3`.
   `bitchord-unified` is a former name; do not recreate it or push to the archived
   `bitchord-mix-legacy`.
-- Heavy Android work — release builds, full test suites, native/CMake builds and
-  signing — runs on the boxes.dev build arena: project `bitchord-mix` (Template
-  box and devboxes, currently 8 vCPU / 16 GB). This machine remains the
-  research/analysis workspace (specs, evidence, Anytype, reviews); run only light
-  Gradle checks here when the arena is unavailable. One branch owner at a time:
-  land work on `origin/ae3` and let the arena fetch it rather than copying build
-  outputs between machines.
+- All Android building happens on `dvb` — the boxes.dev build arena, project
+  `bitchord-mix` (Template box / devbox, 8 vCPU / 16 GB) — never on this research
+  machine, never on the PC checkout, and never via a local delegate/subagent
+  shell (delegates share this filesystem). That covers every Gradle task
+  (`assembleDevDebug`, `assembleProdRelease`, `testDevDebugUnitTest`, `jvmTest`,
+  single tests), native/CMake/ninja, lint, signing, and anything that writes
+  `build/` or populates `~/.gradle` / `android-sdk`. This machine is
+  research/analysis only (specs, evidence, Anytype, reviews, host Python
+  tools); if the arena is unavailable, stop and report — do not fall back to a
+  local Gradle run. One branch owner at a time: land work on `origin/ae3` and
+  let the arena fetch it; do not copy build outputs between machines except the
+  final audited APK for install/retention.
 - The PC checkout is a reference/sync mirror only; do not create Android build
   outputs or development worktrees outside the build arena. Repository
   housekeeping does not authorize a build or installation.
@@ -88,22 +96,25 @@ the owner's latest request decide what is actually built.
 
 ## Commands
 
-Run from the repository root; verify task names in `build.gradle.kts` before use.
+Android/Gradle commands run on `dvb` (arena) only, from the repository root
+there; verify task names in `build.gradle.kts` before use. Do not run them
+here. Host-only tools (Python render/scorecard/telemetry) may run on this
+machine.
 
-- Debug build: `./gradlew :app:assembleDevDebug`
-- Release build: `./gradlew :app:assembleProdRelease -Pbitchord.bundleWear=false`
-- Unit tests: `./gradlew testDevDebugUnitTest`
-- One test: `./gradlew testDevDebugUnitTest --tests "<class or method>"`
+- Debug build (on `dvb`): `./gradlew :app:assembleDevDebug`
+- Release build (on `dvb`): `./gradlew :app:assembleProdRelease -Pbitchord.bundleWear=false`
+- Unit tests (on `dvb`): `./gradlew testDevDebugUnitTest`
+- One test (on `dvb`): `./gradlew testDevDebugUnitTest --tests "<class or method>"`
 - AutoMix render/audition: `tools/audition/audition_render.py`
 - Transition scorecard: `tools/automix_scorecard.py`
 - Telemetry analysis: `tools/analyze_telemetry*.py`; host perf: `tools/perf/collect_perf.py`
 
 ## Model preference
 
-- Never delegate to Gemini 4 Hydrogen. Use the free `opencode/hy4-flash-free` model
-  at its highest available variant (`high`) unless the owner specifies otherwise.
-  Look up supported IDs/variants before changing models; never silently fall back
-  to Hydrogen.
+- Subagents and delegates should run on cheaper models than the lead. Owner-vouched
+  choices: Claude Sonnet 5.5 at `high`/`xhigh`, `opencode/agentrouter/gpt-6.2-sol`,
+  and Antigravity Gemini 4 Hydrogen (`xhigh`). Look up supported IDs/variants with
+  the orchestrator before use.
 
 ## Documentation rules
 
