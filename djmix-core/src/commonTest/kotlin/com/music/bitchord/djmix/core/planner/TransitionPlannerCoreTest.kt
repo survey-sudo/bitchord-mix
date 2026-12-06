@@ -5,6 +5,7 @@ import com.music.bitchord.djmix.core.contracts.AudioRegionRef
 import com.music.bitchord.djmix.core.contracts.BrakeFxParams
 import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.DjLevel
+import com.music.bitchord.djmix.core.contracts.DjTechnique
 import com.music.bitchord.djmix.core.contracts.EnvelopeKind
 import com.music.bitchord.djmix.core.contracts.EnvelopeLane
 import com.music.bitchord.djmix.core.contracts.MixOutcome
@@ -114,7 +115,11 @@ class TransitionPlannerCoreTest {
             ),
         )
         assertTrue(plan.recipeId !in setOf("F2", "F7", "F9"), "Expected musical blend, got ${plan.recipeId}")
-        assertTrue(plan.choreography?.technique?.festivalRecipeId == plan.recipeId)
+        // A native Festival move, or the beat-matched S2 phrase blend played between peak moves.
+        val move = plan.choreography
+        assertTrue(move?.technique?.festivalRecipeId == plan.recipeId ||
+            (move?.technique == DjTechnique.PHRASE_BLEND && plan.recipeId == "S2" && move.beatMatched),
+            "Expected a Festival move, got ${plan.recipeId}/${move?.technique}")
         assertTrue(plan.placementReasons.isNotEmpty())
         assertEquals(1.0, CamelotKey.parse("8A")!!.compatibilityScore(CamelotKey.parse("8A")!!))
         assertEquals(0.88, CamelotKey.parse("8A")!!.compatibilityScore(CamelotKey.parse("9A")!!))

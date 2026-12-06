@@ -13,11 +13,13 @@ import com.music.bitchord.djmix.core.contracts.StructureSectionV3
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.djmix.core.contracts.Vc109LaneKind
 import com.music.bitchord.djmix.core.recipes.ClubEngineCurves
+import com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard
 import kotlin.math.abs
 import kotlin.math.roundToLong
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /** The everyday DJ move: a beat-matched phrase blend with a mid-blend bass swap and no stems. */
@@ -75,9 +77,46 @@ class PhraseBlendTest {
     }
 
     @Test
-    fun festivalKeepsItsPeakMoves() {
+    fun festivalOffersPeakMovesAndABeatMatchedBlendNeverAPassiveFade() {
         val request = PlannerRequest(1, track("a", 124.0), track("b", 126.0), djLevel = DjLevel.FESTIVAL, positionMs = 20_000)
-        assertTrue(PairPlanner.planPortfolio(request).candidates.none { it.choreography?.technique == DjTechnique.PHRASE_BLEND })
+        val offered = ClubEnginePlanner.generateCandidates(request, BuiltInRecipeCatalog.entries).candidates
+        val techniques = offered.mapNotNull { it.choreography?.technique }.toSet()
+        // The everyday blend is a Festival move between earned peaks, but only as the beat-matched, stem-free S2 blend.
+        val blends = offered.filter { it.choreography?.technique == DjTechnique.PHRASE_BLEND }
+        assertTrue(blends.isNotEmpty(), "Festival offers the blend between its peak moves: $techniques")
+        assertTrue(blends.all { it.recipeId == "S2" && it.choreography?.beatMatched == true && it.requiredStems.isEmpty() }, "$blends")
+        // The peak moves stay on offer beside it; plain fades, echo-outs and other Subtle recipes are never Festival.
+        assertTrue(techniques.any { it in setOf(DjTechnique.DROP_SWAP, DjTechnique.DOUBLE_DROP, DjTechnique.RISER_BUILD_DROP,
+            DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE) }, "peak moves still offered: $techniques")
+        assertTrue(offered.none { it.recipeId in setOf("S1", "S4", "S5", "S6") }, "${offered.map { it.recipeId }}")
+        assertTrue(techniques.none { it in setOf(DjTechnique.VELVET_BLEND, DjTechnique.BREATH_CROSSFADE,
+            DjTechnique.CLEAN_PHRASE_HANDOVER, DjTechnique.DUB_ECHO_FREEZE) }, "$techniques")
+        assertTrue(offered.all { ForbiddenFxGuard.modeRefusal(DjLevel.FESTIVAL, it.recipeId, it.choreography?.technique) == null })
+        // What the ranker keeps is still Festival's own beat-matched play.
+        val ranked = PairPlanner.planPortfolio(request).candidates
+        assertTrue(ranked.isNotEmpty() && ranked.all { it.djLevel == DjLevel.FESTIVAL && it.choreography?.beatMatched == true })
+    }
+
+    @Test
+    fun festivalLoopRollIsForTemposNothingCanBlendNeverTheDefaultSlam() {
+        // 124 vs 126 with no drops: a shared glide exists, so the slam is penalised and never wins.
+        val matchable = PlannerRequest(1, track("a", 124.0), track("b", 126.0), djLevel = DjLevel.FESTIVAL, positionMs = 20_000)
+        for (dry in listOf(false, true)) {
+            val portfolio = PairPlanner.planPortfolio(matchable.copy(preferNoStemVariant = dry))
+            val winner = assertNotNull(portfolio.winner, portfolio.refusalDetail)
+            assertEquals(DjLevel.FESTIVAL, winner.djLevel, "dry=$dry")
+            assertTrue(winner.choreography?.technique != DjTechnique.LOOP_ROLL_DROP_SLAM,
+                "dry=$dry: ${winner.choreography?.technique} won a matchable pair")
+        }
+        // 100 vs 124: neither a shared glide nor a ratio bridge exists, so Festival still plans, with the slam.
+        assertNull(TempoBridgePlanner.sharedGlide(100.0, 124.0, DjLevel.FESTIVAL))
+        assertNull(TempoBridgePlanner.ratioBridge(100.0, 124.0))
+        val wide = PlannerRequest(1, track("a", 100.0), track("b", 124.0), djLevel = DjLevel.FESTIVAL, positionMs = 20_000)
+        val widePortfolio = PairPlanner.planPortfolio(wide)
+        val slam = assertNotNull(widePortfolio.winner, widePortfolio.refusalDetail)
+        assertEquals(DjLevel.FESTIVAL, slam.djLevel)
+        assertTrue(slam.placementReasons.none { it.startsWith("Degraded") }, "${slam.placementReasons}")
+        assertEquals(DjTechnique.LOOP_ROLL_DROP_SLAM, slam.choreography?.technique)
     }
 
     @Test

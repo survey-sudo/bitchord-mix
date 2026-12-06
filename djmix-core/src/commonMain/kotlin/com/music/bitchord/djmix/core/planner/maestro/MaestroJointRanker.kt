@@ -69,13 +69,15 @@ internal object MaestroJointRanker {
             // and never suppresses a recent trick whose intrinsic musical fit beats every fresh
             // alternative by > 0.06. Positive mode-preference nudges stay out of the variety gate
             // so evenly well-fitting festival moves still rotate cleanly.
+            // Club returns to the blend between tricks; Festival rotates it like any other move.
+            val everyday = { move: DjTechnique? -> move == DjTechnique.PHRASE_BLEND && request.djLevel == DjLevel.CLUB }
             val bestFreshFit = distinct.firstOrNull { (plan, _) ->
                 val move = plan.choreography?.technique?.signatureMove
-                move !in recent || move == DjTechnique.PHRASE_BLEND
+                move !in recent || everyday(move)
             }?.second?.fit ?: Double.NEGATIVE_INFINITY
             distinct.filterNot { (plan, candidateScore) ->
                 val move = plan.choreography?.technique?.signatureMove
-                move in recent && move != DjTechnique.PHRASE_BLEND &&
+                move in recent && !everyday(move) &&
                     candidateScore.fit - bestFreshFit <= VARIETY_SCORE_TOLERANCE
             }
                 .ifEmpty { distinct }
@@ -120,7 +122,13 @@ internal object MaestroJointRanker {
         val energyContinuity = if (outEnergy == null || inEnergy == null) .5 else (1.0 - abs(outEnergy - inEnergy)).coerceIn(0.0, 1.0)
 
         val rate = plan.choreography?.outgoingRate ?: 1.0
-        val tempoFit = (1.0 - abs(rate - 1.0) / request.djLevel.maxStretch.coerceAtLeast(.01)).coerceIn(0.0, 1.0)
+        // A move that leaves both decks at native rate fits the tempo only when the tempos
+        // (folded for half/double time) already agree; scoring it as a perfect fit regardless
+        // let unmatched slams outrank beat-matched moves.
+        val fold = TempoBridgePlanner.octaveFold(out.bpm, incoming.bpm)
+        val nativeGap = if (out.bpm > 1 && incoming.bpm > 1) abs(incoming.bpm * fold / out.bpm - 1) else 0.0
+        val stretch = if (plan.choreography?.beatMatched == true || rate != 1.0) abs(rate - 1.0) else nativeGap
+        val tempoFit = (1.0 - stretch / request.djLevel.maxStretch.coerceAtLeast(.01)).coerceIn(0.0, 1.0)
         val choreography = plan.choreography
         val move = choreography?.technique
         val highEnergy = (outEnergy ?: .65) >= .62 && (inEnergy ?: .65) >= .62
@@ -141,11 +149,18 @@ internal object MaestroJointRanker {
             // At Club the beat-matched phrase blend is the default move; a special move must earn
             // its place on the song evidence (it also edges out the near-cut ratio bridge).
             request.djLevel == DjLevel.CLUB && move == DjTechnique.PHRASE_BLEND -> .22
+            // Festival: the Loop Roll slam is the tool for tempos nothing can blend, never the
+            // default. Owner telemetry (vc124): it fired on 12 of 16 Festival mixes.
+            request.djLevel == DjLevel.FESTIVAL && move == DjTechnique.LOOP_ROLL_DROP_SLAM ->
+                if (TempoBridgePlanner.sharedGlide(out.bpm, incoming.bpm, request.djLevel) == null &&
+                    TempoBridgePlanner.ratioBridge(out.bpm, incoming.bpm) == null) 0.0 else -.20
             request.djLevel == DjLevel.FESTIVAL && move == DjTechnique.DROP_SWAP && landsOnDrop -> .20
             request.djLevel == DjLevel.FESTIVAL && harmony < .55 && choreography?.melodySwap == true &&
                 move in setOf(DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE, DjTechnique.STAGGERED_STEM_SHUFFLE) -> .18
             request.djLevel == DjLevel.FESTIVAL && move?.festivalRecipeId == plan.recipeId &&
                 choreography.beatMatched -> .08
+            // Below earned peak moves (.18/.20), above unearned ones: the blend between tricks.
+            request.djLevel == DjLevel.FESTIVAL && move == DjTechnique.PHRASE_BLEND -> .10
             request.djLevel == DjLevel.SUBTLE && move?.family == com.music.bitchord.djmix.core.contracts.DjArchetypeFamily.FESTIVAL_PEAK_DROP -> -.22
             request.djLevel == DjLevel.CLUB && move in setOf(DjTechnique.LOOP_ROLL_DROP_SLAM, DjTechnique.RISER_BUILD_DROP) ->
                 if (highEnergy && hasEarnedArrival) 0.0 else -.18

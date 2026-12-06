@@ -76,8 +76,10 @@ internal object ClubEnginePlanner {
         // At Club the everyday DJ blend leads whenever the decks can be beat-matched: tempos within
         // the shared glide and grids steady enough to hold 16 bars together. Festival stays the
         // peak-move level.
+        // Festival may blend too: a sustained beat-matched blend is club-level DJing, and it is
+        // what a DJ plays between earned peak moves instead of slamming every transition.
         val blend = listOfNotNull(DjTechnique.PHRASE_BLEND.takeIf {
-            !festival && glide != null &&
+            glide != null &&
                 minOf(out.gridConfidence, incoming.gridConfidence) >= MIN_BLEND_GRID_CONFIDENCE
         })
         if (level == DjLevel.CLUB && blend.isEmpty()) {
@@ -90,8 +92,8 @@ internal object ClubEnginePlanner {
             wideGap -> blend + listOfNotNull(ratio?.technique, DjTechnique.LOOP_ROLL_DROP_SLAM)
             !festival -> blend + club + DjTechnique.LOOP_ROLL_DROP_SLAM
             base.nativeDrop -> listOfNotNull(ratio?.technique, DjTechnique.LOOP_ROLL_DROP_SLAM, DjTechnique.RISER_BUILD_DROP) + club + peakMoves
-            TrackSignalOps.effectiveBuilds(out).isNotEmpty() -> listOf(DjTechnique.RISER_BUILD_DROP) + shaped + club + DjTechnique.LOOP_ROLL_DROP_SLAM
-            else -> shaped + club + listOf(DjTechnique.RISER_BUILD_DROP, DjTechnique.LOOP_ROLL_DROP_SLAM)
+            TrackSignalOps.effectiveBuilds(out).isNotEmpty() -> listOf(DjTechnique.RISER_BUILD_DROP) + shaped + club + blend + DjTechnique.LOOP_ROLL_DROP_SLAM
+            else -> shaped + club + blend + listOf(DjTechnique.RISER_BUILD_DROP, DjTechnique.LOOP_ROLL_DROP_SLAM)
         }.map { it.signatureMove }.distinct()
         val picked = choices.flatMap { technique ->
             if (request.preferNoStemVariant && technique.isStemDependentMove) return@flatMap why.skip(technique, "stem-pref")

@@ -235,13 +235,17 @@ object AcousticMixVerifier {
     const val MAX_REPAIR_PASSES = 1
 
     internal fun recentSignatures(request: PlannerRequest): Set<DjTechnique> {
-        val recent = request.recentTechniques.takeLast(3).ifEmpty {
+        // At Club the blend is the everyday move: exempt from the cooldown, it must not use up the
+        // window either. At Festival it rotates like every move, so Festival never coasts on it.
+        val everyday = { move: DjTechnique -> move == DjTechnique.PHRASE_BLEND && request.djLevel != DjLevel.FESTIVAL }
+        val recent = request.recentTechniques.map { it.signatureMove }.filterNot(everyday)
+            .takeLast(3).ifEmpty {
             request.recentRecipeIds.takeLast(3).flatMap { rawId ->
                 val id = rawId.trim().uppercase()
                 DjTechnique.entries.filter { it.name == id || it.festivalRecipeId == id || it.trueDjRecipeId == id }
-            }
+            }.map { it.signatureMove }.filterNot(everyday)
         }
-        return recent.map { it.signatureMove }.toSet()
+        return recent.toSet()
     }
 
     fun verify(

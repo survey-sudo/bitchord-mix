@@ -115,8 +115,12 @@ class Vc108ChoreographyTest {
         val portfolio = PairPlanner.planPortfolio(pair)
         val winner = assertNotNull(portfolio.winner?.choreography)
         assertTrue(winner.beatMatched)
-        assertTrue(winner.technique.name in setOf("DROP_SWAP", "DOUBLE_DROP", "CALL_RESPONSE_BASS_DRUM_TRADE"))
-        assertEquals(3, portfolio.candidates.map { it.choreography?.technique }.toSet().size)
+        // The beat-matched Phrase Blend may lead (or sit among the choices) between peak moves; peak moves are still offered.
+        val peakMoves = setOf(DjTechnique.DROP_SWAP, DjTechnique.DOUBLE_DROP, DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE)
+        assertTrue(winner.technique in peakMoves + DjTechnique.PHRASE_BLEND, "${winner.technique}")
+        val techniques = portfolio.candidates.map { it.choreography?.technique }
+        assertTrue(techniques.any { it in peakMoves }, "peak moves offered: $techniques")
+        assertEquals(3, techniques.toSet().size)
     }
 
     @Test
@@ -157,6 +161,7 @@ class Vc108ChoreographyTest {
             val portfolio = PairPlanner.planPortfolio(pair.copy(generation = index.toLong(), recentTechniques = history.toList()))
             val moves = portfolio.candidates.map { assertNotNull(it.choreography).technique }
             assertEquals(3, moves.size)
+            // At Festival the blend rotates like every move: none of the last three come back.
             assertTrue(moves.none { it in history.takeLast(3) })
             history += moves.first()
         }

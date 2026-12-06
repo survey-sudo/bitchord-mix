@@ -285,7 +285,10 @@ class Vc104ExitEconomyAndFestivalTest {
         }
 
         val sculpted = plan(PairPlanner.plan(request(out, inn, DjLevel.FESTIVAL), listOf(recipe("S2"))))
-        assertTrue(sculpted.choreography?.technique in setOf(DjTechnique.LR4_BASS_SWAP, DjTechnique.MUFFLE_FILTER_OPEN))
+        // S2 is legal at Festival as a sculpted bass swap or as the beat-matched phrase blend, never as a plain fade.
+        assertTrue(sculpted.choreography?.technique in setOf(DjTechnique.LR4_BASS_SWAP, DjTechnique.MUFFLE_FILTER_OPEN,
+            DjTechnique.PHRASE_BLEND))
+        assertTrue(sculpted.choreography?.technique != DjTechnique.PHRASE_BLEND || sculpted.choreography?.beatMatched == true)
 
         // Low grid confidence cannot unlock a passive Festival fallback.
         val ambient = PairPlanner.plan(
@@ -501,9 +504,12 @@ class Vc104ExitEconomyAndFestivalTest {
                     ),
                 ),
             )
+            // S1/S3/S4/S5/S6 stay condemned; the one S recipe Festival may play is the beat-matched S2 phrase blend.
+            val move = chosen.choreography
+            val beatMatchedBlend = chosen.recipeId == "S2" && move?.technique == DjTechnique.PHRASE_BLEND && move.beatMatched
             assertFalse(
-                chosen.recipeId.startsWith("S"),
-                "FESTIVAL (noStem=$noStem) must never pick Subtle ${chosen.recipeId} when any F*/C* recipe is feasible",
+                chosen.recipeId.startsWith("S") && !beatMatchedBlend,
+                "FESTIVAL (noStem=$noStem) must never pick Subtle ${chosen.recipeId}/${move?.technique} when any F*/C* recipe is feasible",
             )
         }
     }

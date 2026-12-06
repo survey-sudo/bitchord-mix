@@ -76,8 +76,13 @@ class PlannerDegradationLadderTest {
             assertTrue(plan.placementReasons.none { it.startsWith("Degraded") }, "${plan.placementReasons}")
             assertEquals(null, ForbiddenFxGuard.modeRefusal(DjLevel.FESTIVAL, plan.recipeId, plan.choreography?.technique))
         }
-        // Festival's own first choice is a peak/layered move, never the Club phrase blend.
-        assertTrue(portfolio.candidates.none { it.choreography?.technique == DjTechnique.PHRASE_BLEND })
+        // Festival may blend between its peak moves, but only as the beat-matched S2 phrase blend, and the
+        // portfolio still offers a peak/layered move beside it.
+        for (plan in portfolio.candidates.filter { it.choreography?.technique == DjTechnique.PHRASE_BLEND }) {
+            assertEquals("S2", plan.recipeId)
+            assertTrue(plan.choreography?.beatMatched == true, "${plan.choreography}")
+        }
+        assertTrue(portfolio.candidates.any { it.choreography?.technique != DjTechnique.PHRASE_BLEND })
     }
 
     @Test

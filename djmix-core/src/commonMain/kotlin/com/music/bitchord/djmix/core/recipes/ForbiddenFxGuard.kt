@@ -54,7 +54,7 @@ object ForbiddenFxGuard {
         DjTechnique.LOOP_EXTEND_RIDE, DjTechnique.HOOK_INTERPOLATION_TEASE, DjTechnique.ACAPELLA_RIDE,
         DjTechnique.STAGGERED_STEM_SHUFFLE, DjTechnique.LOOP_ROLL_DROP_SLAM,
         DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE, DjTechnique.PHRASE_BLEND)
-    private val festivalMoves = clubMoves - DjTechnique.PHRASE_BLEND + setOf(DjTechnique.RISER_BUILD_DROP,
+    private val festivalMoves = clubMoves + setOf(DjTechnique.RISER_BUILD_DROP,
         DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE, DjTechnique.DOUBLE_DROP, DjTechnique.DROP_SWAP,
         DjTechnique.STEM_MASHUP_VOCAL_OVER)
     private val aggressiveMoves = festivalMoves - DjTechnique.MUFFLE_FILTER_OPEN - DjTechnique.LR4_BASS_SWAP
