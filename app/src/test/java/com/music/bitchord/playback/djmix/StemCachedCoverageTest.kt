@@ -1,6 +1,7 @@
 package com.music.bitchord.playback.djmix
 
 import com.music.bitchord.djmix.core.contracts.DeckTarget
+import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.contracts.TransitionGeometry
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.recipes.RecipeRegistry
@@ -135,6 +136,84 @@ class StemCachedCoverageTest {
             assertEquals(0, stemCalls.get())
             assertNull(snap!!.outStems)
             assertNull(snap.inStems)
+        } finally {
+            preparer.release()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun cpuOnlySingleDeckCacheHitNeverAbandonsNoStemRecipeUnavailableOrRunsInference() {
+        val scheduler = TestCoroutineScheduler()
+        val dispatcher = StandardTestDispatcher(scheduler)
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        val analyses = mapOf(
+            "A" to usableAnalysis("A"),
+            "X" to usableAnalysis("X"),
+            "B" to usableAnalysis("B"),
+        )
+        val allowStems = AtomicBoolean(true)
+        val stemCalls = AtomicInteger(0)
+        val sawNoStemReSelect = AtomicBoolean(false)
+
+        val preparer = PairPreparer(
+            scope = scope,
+            analysisFor = { analyses.getValue(it) },
+            analysisUpdates = MutableSharedFlow(),
+            songMapFor = { id, a -> SongMaps.fromAnalysis(id, a) },
+            canUseStems = { allowStems.get() },
+            planSelector = TransitionPlanSelector { input ->
+                if (!input.preferNoStemVariant && input.stemsExpected && input.inTrack.id == "B") {
+                    // Simulate a stem-only recipe requiring both decks when stemsExpected=true.
+                    val base = selectedPlan(input, testPlan(), "S2")
+                    base.copy(
+                        transitionPlanV1 = base.transitionPlanV1!!.copy(hasNoStemVariant = false),
+                    )
+                } else {
+                    if (input.preferNoStemVariant && input.inTrack.id == "B") {
+                        sawNoStemReSelect.set(true)
+                    }
+                    selectedPlan(input, testPlan(), "S2").let {
+                        if (input.preferNoStemVariant) {
+                            it.copy(
+                                transitionPlanV1 = it.transitionPlanV1!!.copy(
+                                    requiredStems = emptySet(),
+                                    hasNoStemVariant = true,
+                                ),
+                            )
+                        } else it
+                    }
+                }
+            },
+            decodeRegion = ::decodedRegion,
+            separateStems = { _, left, _, rate, start, _ ->
+                stemCalls.incrementAndGet()
+                dummyStems(left.size, rate, start)
+            },
+            capabilities = { ChoreoCaps.ALL },
+            mainDispatcher = dispatcher,
+            fullPreferredWaitMs = 0L,
+        )
+        try {
+            // Warm cache for A (via A->X), leaving B uncached.
+            preparer.trigger(PrepRequest(PrepTrack("A", 200.0), PrepTrack("X", 200.0), DjLevel.CLUB, 10.0, 8_000))
+            val first = AtomicReferenceLatch().await { preparer.state.value?.takeIf { it.state == PrepState.PREPARED } }
+            assertNotNull(first)
+
+            // Switch to CPU-only and prep A->B (single-deck cache hit on A, miss on B).
+            allowStems.set(false)
+            stemCalls.set(0)
+            preparer.trigger(PrepRequest(PrepTrack("A", 200.0), PrepTrack("B", 200.0), DjLevel.CLUB, 10.0, 8_000), force = true)
+            val second = AtomicReferenceLatch().await {
+                preparer.state.value?.takeIf {
+                    it.inId == "B" && (it.state == PrepState.PREPARED || it.lastRefusalReason != null)
+                }
+            }
+            assertNotNull(second)
+            assertEquals("Must reach PREPARED instead of abandoning", PrepState.PREPARED, second!!.state)
+            assertFalse(second.lastRefusalReason == RefusalReason.NO_STEM_RECIPE_UNAVAILABLE)
+            assertTrue("Must re-run selection with preferNoStemVariant=true", sawNoStemReSelect.get())
+            assertEquals("CPU-only cache miss must never launch inference", 0, stemCalls.get())
         } finally {
             preparer.release()
             scope.cancel()

@@ -24,6 +24,11 @@ internal val DjTechnique.isStemDependentMove: Boolean
 
 /** Ranks qualified candidates from every planner family against the same song-level evidence. */
 internal object MaestroJointRanker {
+    /** Score margin within which a recent trick is filtered for variety; beyond this, the stronger fit wins. */
+    private const val VARIETY_SCORE_TOLERANCE = 0.06
+
+    private data class CandidateScore(val total: Double, val fit: Double)
+
     /** [trace], when given, only records why a candidate was dropped; it never changes what is kept. */
     fun rank(request: PlannerRequest, candidates: List<TransitionPlanV1>, limit: Int,
         trace: PlanTrace? = null): List<TransitionPlanV1> {
@@ -55,22 +60,31 @@ internal object MaestroJointRanker {
                 decision.admitted
             }
             .map { it to score(request, it) }
-            .sortedWith(compareByDescending<Pair<TransitionPlanV1, Double>> { it.second }
+            .sortedWith(compareByDescending<Pair<TransitionPlanV1, CandidateScore>> { it.second.total }
                 .thenByDescending { it.first.overlapDurationMs })
-            .map { it.first }
             .toList()
-        return if (request.djLevel == DjLevel.SUBTLE) ranked.take(limit) else {
-            val distinct = ranked.distinctBy { it.choreography?.technique?.signatureMove }
-            // Variety applies to tricks, not to the everyday blend a DJ returns to between them.
-            distinct.filterNot {
-                val move = it.choreography?.technique?.signatureMove
-                move in recent && move != DjTechnique.PHRASE_BLEND
+        return if (request.djLevel == DjLevel.SUBTLE) ranked.take(limit).map { it.first } else {
+            val distinct = ranked.distinctBy { it.first.choreography?.technique?.signatureMove }
+            // Variety applies to tricks, not to the everyday blend a DJ returns to between them,
+            // and never suppresses a recent trick whose intrinsic musical fit beats every fresh
+            // alternative by > 0.06. Positive mode-preference nudges stay out of the variety gate
+            // so evenly well-fitting festival moves still rotate cleanly.
+            val bestFreshFit = distinct.firstOrNull { (plan, _) ->
+                val move = plan.choreography?.technique?.signatureMove
+                move !in recent || move == DjTechnique.PHRASE_BLEND
+            }?.second?.fit ?: Double.NEGATIVE_INFINITY
+            distinct.filterNot { (plan, candidateScore) ->
+                val move = plan.choreography?.technique?.signatureMove
+                move in recent && move != DjTechnique.PHRASE_BLEND &&
+                    candidateScore.fit - bestFreshFit <= VARIETY_SCORE_TOLERANCE
             }
-                .ifEmpty { distinct }.take(limit)
+                .ifEmpty { distinct }
+                .take(limit)
+                .map { it.first }
         }
     }
 
-    private fun score(request: PlannerRequest, plan: TransitionPlanV1): Double {
+    private fun score(request: PlannerRequest, plan: TransitionPlanV1): CandidateScore {
         val out = request.outTrack
         val incoming = request.inTrack
         val outBar = TrackSignalOps.barDurationMs(out)
@@ -152,8 +166,10 @@ internal object MaestroJointRanker {
             abs(it.startMs - plan.frozenEntryMs) <= 40 && it.energy >= .60f &&
                 (TrackSignalOps.vocalAtMs(incoming, it.startMs) ?: 0f) < .4f
         }
-        return acoustic * .30 + phraseFit * .18 + vocalProtection * .20 + harmony * .12 +
-            energyContinuity * .10 + tempoFit * .10 + restrained + plan.tasteAdjustment - compactPenalty - entryCost +
+        val fit = acoustic * .30 + phraseFit * .18 + vocalProtection * .20 + harmony * .12 +
+            energyContinuity * .10 + tempoFit * .10 + restrained.coerceAtMost(0.0) +
+            plan.tasteAdjustment - compactPenalty - entryCost +
             if (cleanSectionArrival) .09 else 0.0
+        return CandidateScore(total = fit + restrained.coerceAtLeast(0.0), fit = fit)
     }
 }

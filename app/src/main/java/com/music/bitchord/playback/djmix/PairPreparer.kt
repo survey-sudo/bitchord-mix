@@ -555,6 +555,8 @@ class PairPreparer(
         // windows is counted by StemWindowPlanner before the CPU compute gate.
         override fun cachedStems(trackId: String, sampleRate: Int, startSec: Double, endSec: Double): StemSet? =
             canonicalResources.stems(trackId, sampleRate, startSec, endSec)
+        override fun hasCachedStems(trackId: String, sampleRate: Int, startSec: Double, endSec: Double): Boolean =
+            canonicalResources.hasStems(trackId, sampleRate, startSec, endSec)
         override fun publishIfCurrent(gen: Long, transform: (PreparedPair) -> PreparedPair) {
             this@PairPreparer.publishIfCurrent(gen, transform)
         }
@@ -1419,11 +1421,19 @@ class PairPreparer(
             val inDur = request.inTrack.durationSec.takeIf { it.isFinite() && it > 1.0 }
                 ?: analysisFor(request.inTrack.id).duration
             StemWindowPlanner.hasCachedCoverage(
-                canonicalResources::stems, request.outTrack.id, rate, outDur,
-                analysisFor(request.outTrack.id), isOutgoing = true,
+                hasCoverage = { id: String, r: Int, s: Double, e: Double -> canonicalResources.hasStems(id, r, s, e) },
+                trackId = request.outTrack.id,
+                sampleRate = rate,
+                durationSec = outDur,
+                analysis = analysisFor(request.outTrack.id),
+                isOutgoing = true,
             ) || StemWindowPlanner.hasCachedCoverage(
-                canonicalResources::stems, request.inTrack.id, rate, inDur,
-                analysisFor(request.inTrack.id), isOutgoing = false,
+                hasCoverage = { id: String, r: Int, s: Double, e: Double -> canonicalResources.hasStems(id, r, s, e) },
+                trackId = request.inTrack.id,
+                sampleRate = rate,
+                durationSec = inDur,
+                analysis = analysisFor(request.inTrack.id),
+                isOutgoing = false,
             )
         }.getOrDefault(false)
         return !request.preferNoStemVariant && (canUseStems() || holdsValidated || cachedProbe) &&

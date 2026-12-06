@@ -324,7 +324,10 @@ object PlaybackGeometryQualification {
     fun coversPreparedOutgoing(
         plan: LoopMix.Plan, sampleRate: Int, region: LoopRegion, analysis: TrackAnalysis?, bounds: LoopMix.RegionBounds,
     ): Boolean {
-        bounds.mandatoryOutTo?.let { return coversPhysical(region, sampleRate, bounds.outFrom, it) }
+        bounds.mandatoryOutTo?.let {
+            val end = preparedEnd(it, analysis, region, sampleRate, hasTail = true, eofToleranceSec = MANDATORY_EOF_TOLERANCE_SEC)
+            return coversPhysical(region, sampleRate, bounds.outFrom, end)
+        }
         val end = preparedEnd(bounds.outTo, analysis, region, sampleRate,
             plan.outLoops || plan.vc108Timing?.outgoingLoopSource != null)
         return coversPhysical(region, sampleRate, bounds.outFrom, end) && coversOutgoingStartAndLoop(region, sampleRate, plan)
@@ -333,21 +336,32 @@ object PlaybackGeometryQualification {
     fun coversPreparedIncoming(
         plan: LoopMix.Plan, sampleRate: Int, region: LoopRegion, analysis: TrackAnalysis?, bounds: LoopMix.RegionBounds,
     ): Boolean {
-        bounds.mandatoryInTo?.let { return coversPhysical(region, sampleRate, bounds.inFrom, it) }
+        bounds.mandatoryInTo?.let {
+            val end = preparedEnd(it, analysis, region, sampleRate, hasTail = true, eofToleranceSec = MANDATORY_EOF_TOLERANCE_SEC)
+            return coversPhysical(region, sampleRate, bounds.inFrom, end)
+        }
         val end = preparedEnd(bounds.inTo, analysis, region, sampleRate,
             plan.inLoops || plan.vc108Timing?.incomingLoopSource != null || analysis?.duration?.let { bounds.inTo > it } == true)
         return coversPhysical(region, sampleRate, bounds.inFrom, end)
     }
 
-    private fun preparedEnd(end: Double, analysis: TrackAnalysis?, region: LoopRegion, sampleRate: Int, hasTail: Boolean): Double {
+    fun preparedEnd(
+        end: Double,
+        analysis: TrackAnalysis?,
+        region: LoopRegion,
+        sampleRate: Int,
+        hasTail: Boolean,
+        eofToleranceSec: Double = EOF_TAIL_TOLERANCE_SEC,
+    ): Double {
         val eof = analysis?.duration?.takeIf { it.isFinite() && it > region.start } ?: return end
         val decodedEnd = region.start + region.left.size.toDouble() / sampleRate
         if (hasTail) {
             // A tail reaching real EOF is silence; retain the same decoder tolerance
             // during reuse as during prepared-coverage validation.
             if (end <= decodedEnd) return end
-            val reachedEof = eof - decodedEnd in 0.0..EOF_TAIL_TOLERANCE_SEC
-            return if (reachedEof && end >= eof - EOF_TAIL_TOLERANCE_SEC) decodedEnd else end
+            val reachedEof = eof - decodedEnd in 0.0..eofToleranceSec
+            val withinShortfall = eofToleranceSec == EOF_TAIL_TOLERANCE_SEC || end - decodedEnd <= eofToleranceSec
+            return if (reachedEof && end >= eof - eofToleranceSec && withinShortfall) decodedEnd else end
         }
         // Analysis duration is rounded to milliseconds; decoded coverage is sample-exact.
         return if (abs(eof - decodedEnd) <= .0005) minOf(end, decodedEnd) else minOf(end, eof)
@@ -355,4 +369,7 @@ object PlaybackGeometryQualification {
 
     /** A tail within this of the source end is the file ending, not a truncated decode. */
     const val EOF_TAIL_TOLERANCE_SEC: Double = 2.0
+
+    /** Real MP3/AAC decoders commonly end 10-50 ms short of container duration metadata. */
+    const val MANDATORY_EOF_TOLERANCE_SEC: Double = 0.15
 }

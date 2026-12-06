@@ -130,6 +130,7 @@ object MixMachine {
         /** Native build start. Null until [MixEvent.RendererBuildStarted]. */
         val buildStartMs: Long? = null,
         val variantRevision: Long = 0L,
+        val movedReasonText: String? = null,
     ) {
         fun toState(): MixState = if (movedNewExitMs != null && movedFromExitMs != null) {
             MixState.Moved(
@@ -140,6 +141,7 @@ object MixMachine {
                 planlessSinceMs = planlessSinceMs, rendererSinceMs = rendererSinceMs, prepSinceMs = prepSinceMs,
                 seekInsideArmWindow = seekInsideArmWindow, buildStartMs = buildStartMs,
                 variantRevision = variantRevision,
+                movedReason = movedReasonText,
             )
         } else {
             MixState.Preparing(
@@ -164,6 +166,7 @@ object MixMachine {
             state.planlessSinceMs, state.rendererSinceMs, state.prepSinceMs, state.seekInsideArmWindow,
             state.buildStartMs,
             state.variantRevision,
+            null,
         )
         is MixState.Moved -> PrepFields(
             state.pair, state.generation, state.djLevel, state.outAnalysisLevel, state.inAnalysisLevel,
@@ -174,6 +177,7 @@ object MixMachine {
             state.reason, state.planlessSinceMs, state.rendererSinceMs, state.prepSinceMs, state.seekInsideArmWindow,
             state.buildStartMs,
             state.variantRevision,
+            state.movedReason,
         )
         else -> null
     }

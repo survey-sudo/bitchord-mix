@@ -485,6 +485,7 @@ internal class CoordinatorBindings(private val host: CoordinatorBindingsHost) {
         override val incoming: ExoPlayer? get() = host.incoming
         override val tailTarget: ExoPlayer? get() = host.tailTarget
         override val handedOff: Boolean get() = host.handedOff
+        override fun isFading(): Boolean = host.isFading()
         override val blendArmLeadMs: Long get() = host.blendArmLeadMs
         override val mixExecutor: MixExecutor get() = host.mixExecutor
         override val loopSession: LoopMixSession? get() = host.loopSession

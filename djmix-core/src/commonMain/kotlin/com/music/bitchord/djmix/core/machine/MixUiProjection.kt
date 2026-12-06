@@ -22,6 +22,7 @@ internal object MixUiProjection {
             stemsRequired = state.stemsRequired,
             rendererPrepared = state.rendererPrepared,
             movedTargetSec = null,
+            movedReason = null,
             canRemix = isRemixAllowed(state.plan, state.lastPositionMs, config),
         )
         is MixState.Moved -> prepUiState(
@@ -35,6 +36,7 @@ internal object MixUiProjection {
             stemsRequired = state.stemsRequired,
             rendererPrepared = state.rendererPrepared,
             movedTargetSec = (state.newExitMs / 1000L).toInt().coerceAtLeast(0),
+            movedReason = state.movedReason,
             canRemix = false,
         )
         is MixState.Ready -> countdownUiState(
@@ -110,15 +112,25 @@ internal object MixUiProjection {
         stemsRequired: Int,
         rendererPrepared: Boolean,
         movedTargetSec: Int?,
+        movedReason: String?,
         canRemix: Boolean,
     ): MixUiState {
         val pct = prepProgressPct(
             outAnalysis, inAnalysis, plan != null, regionsReady,
             stemsReady, stemsCompleted, stemsRequired, rendererPrepared,
         )
-        val movedReason = if (movedTargetSec != null) "stems ready soon" else null
+        val resolvedMovedReason = if (movedTargetSec != null) {
+            movedReason?.takeIf { it.isNotBlank() } ?: when {
+                !stemsReady && stemsRequired > 0 -> "stems ready soon"
+                !regionsReady -> "decoding overlap"
+                !rendererPrepared -> "preparing mix"
+                else -> "moved to next phrase"
+            }
+        } else {
+            null
+        }
         val chipText = when {
-            movedTargetSec != null -> "Moved to ${formatMmSs(movedTargetSec)} · $movedReason"
+            movedTargetSec != null -> "Moved to ${formatMmSs(movedTargetSec)} · $resolvedMovedReason"
             outAnalysis == AnalysisLevel.NONE || inAnalysis == AnalysisLevel.NONE -> "Analyzing tracks · $pct%"
             plan == null -> "Planning mix · $pct%"
             !regionsReady -> "Decoding overlap · $pct%"
@@ -132,8 +144,8 @@ internal object MixUiProjection {
             progressPct = pct,
             recipeName = plan?.recipeName,
             movedTargetSec = movedTargetSec,
-            movedReason = movedReason,
-            inspectorReason = plan?.placementReasons?.firstOrNull().orEmpty(),
+            movedReason = resolvedMovedReason,
+            inspectorReason = inspectorReasonFor(plan),
             readiness = ReadinessSummary(
                 analysisDone = outAnalysis != AnalysisLevel.NONE && inAnalysis != AnalysisLevel.NONE,
                 planDone = plan != null,
@@ -164,7 +176,7 @@ internal object MixUiProjection {
             recipeName = plan.recipeName,
             countdownSec = countdownSec,
             countdownVisible = true,
-            inspectorReason = plan.placementReasons.firstOrNull().orEmpty(),
+            inspectorReason = inspectorReasonFor(plan),
             readiness = ReadinessSummary(
                 analysisDone = true,
                 planDone = true,
@@ -187,7 +199,7 @@ internal object MixUiProjection {
         chipText = chipText,
         progressPct = progressPct,
         recipeName = plan.recipeName,
-        inspectorReason = plan.placementReasons.firstOrNull().orEmpty(),
+        inspectorReason = inspectorReasonFor(plan),
         readiness = ReadinessSummary(
             analysisDone = true,
             planDone = true,
@@ -196,6 +208,14 @@ internal object MixUiProjection {
             rendererReady = rendererReady,
         ),
     )
+
+    private fun inspectorReasonFor(plan: TransitionPlanV1?): String {
+        val reasons = plan?.placementReasons.orEmpty().filter { it.isNotBlank() }
+        if (reasons.isEmpty()) return ""
+        val degraded = reasons.firstOrNull { it.startsWith("Degraded from ") } ?: return reasons.first()
+        val primary = reasons.firstOrNull { !it.startsWith("Degraded from ") }
+        return if (primary != null) "$degraded · $primary" else degraded
+    }
 
     private fun prepProgressPct(
         outLevel: AnalysisLevel,

@@ -251,6 +251,51 @@ class PlaybackPlanConcretizerDropAndLoopTest {
         assertTrue(geometry.handoverMixSec < timing.landingTailEndSec!!)
     }
 
+    @Test fun mp3AacThirtyMsDecodedEofShortfallPassesMandatoryCoverageWhileRealShortfallFails() {
+        val rateMode = StraightRateMode.RATE_ONE
+        val level = SharedDjLevel.FESTIVAL
+        val move = Vc108Choreography(DjTechnique.LOOP_ROLL_DROP_SLAM, nativeDrop = true,
+            incomingLoopStartSec = .5, incomingLoopEndSec = 1.5,
+            incomingLoopStartMixSec = .5, incomingLoopReleaseMixSec = 4.0, incomingRate = 1.25)
+        val frozen = TransitionPlanV1(planId = "mp3-eof", generation = 1, outTrackId = "out", inTrackId = "in",
+            djLevel = CoreDjLevel.FESTIVAL, geometry = TransitionGeometry.STRAIGHT, frozenExitMs = 60_000,
+            frozenEntryMs = 500, swapDownbeatMs = 66_000, overlapDurationMs = 8_000, barDurationMs = 2_400,
+            recipeId = "F11", recipeName = "F11", recipeParams = mapOf("clubEngine" to 1.0, "incomingHoldSec" to .5),
+            choreography = move)
+        val out = LoopMix.Pick(60.0, 60.0, 0, .5, 120.0, 0.0, LoopMix.Check.MASK)
+        val inn = out.copy(loopStart = .5, loopEnd = .5)
+        val timing = LoopMix.Vc108Timing(8.0, 1.0, 0.0, incomingLoopSource = .5..1.5,
+            incomingLoopReleaseSec = 4.0, incomingRate = 1.25, landingTailEndSec = 16.0, frozenPlan = frozen)
+        val plan = LoopMix.Plan(out, inn, 1.0, 1, 2, 1, 4, outLoops = false, inLoops = false,
+            nativeIncoming = true, incomingHoldSec = .5, vc108Timing = timing)
+        val baseOut = legacyTrack("out", 120.0)
+        val baseIn = legacyTrack("in", 120.0)
+        val nominalBounds = PlaybackGeometryQualification.decodeRequirements(plan, sampleRate, baseOut, baseIn, rateMode, level)
+        val requiredOut = assertNotNull(nominalBounds.mandatoryOutTo)
+        val requiredIn = assertNotNull(nominalBounds.mandatoryInTo)
+        // Container metadata reports 10 ms past the mandatory splice, while real MP3/AAC decoded PCM
+        // stops 30 ms earlier than container duration (20 ms before the mandatory boundary).
+        val mp3OutAnalysis = baseOut.copy(duration = requiredOut + 0.010)
+        val mp3InAnalysis = baseIn.copy(duration = requiredIn + 0.010)
+        val mp3Bounds = PlaybackGeometryQualification.decodeRequirements(plan, sampleRate, mp3OutAnalysis, mp3InAnalysis, rateMode, level)
+        val decodedOutRegion = region(mp3Bounds.outFrom, mp3OutAnalysis.duration - 0.030)
+        val decodedInRegion = region(mp3Bounds.inFrom, mp3InAnalysis.duration - 0.030)
+        assertNull(PlaybackGeometryQualification.preparedCoverageRefusal(plan, sampleRate,
+            decodedOutRegion, decodedInRegion, mp3OutAnalysis, mp3Bounds, mp3InAnalysis))
+        assertTrue(PlaybackGeometryQualification.coversPreparedOutgoing(plan, sampleRate,
+            decodedOutRegion, mp3OutAnalysis, mp3Bounds))
+        assertTrue(PlaybackGeometryQualification.coversPreparedIncoming(plan, sampleRate,
+            decodedInRegion, mp3InAnalysis, mp3Bounds))
+
+        // Genuine shortfall well before container EOF (0.5 s short) must remain refused.
+        val realShortOut = region(mp3Bounds.outFrom, mp3OutAnalysis.duration - 0.500)
+        val realShortIn = region(mp3Bounds.inFrom, mp3InAnalysis.duration - 0.500)
+        assertEquals("prepared_out_pcm_incomplete", PlaybackGeometryQualification.preparedCoverageRefusal(
+            plan, sampleRate, realShortOut, decodedInRegion, mp3OutAnalysis, mp3Bounds, mp3InAnalysis))
+        assertEquals("prepared_in_pcm_incomplete", PlaybackGeometryQualification.preparedCoverageRefusal(
+            plan, sampleRate, decodedOutRegion, realShortIn, mp3OutAnalysis, mp3Bounds, mp3InAnalysis))
+    }
+
     private fun assertClubEngineClock(outBpm: Double, inBpm: Double, coreLevel: CoreDjLevel,
         sharedLevel: SharedDjLevel, technique: DjTechnique) {
         fun exactGrid(id: String, bpm: Double): TrackAnalysisV3 {

@@ -12,6 +12,7 @@ import com.music.bitchord.djmix.core.contracts.SectionType
 import com.music.bitchord.djmix.core.contracts.SongStructureV3
 import com.music.bitchord.djmix.core.contracts.StructureSectionV3
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
+import com.music.bitchord.djmix.core.planner.maestro.MaestroJointRanker
 import kotlin.math.roundToLong
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -140,6 +141,77 @@ class MaestroPlannerTest {
         ) })
         assertTrue(portfolio.candidates.none { it.recipeId in setOf("C3", "F4") })
         assertTrue(portfolio.candidates.all { it.requiredStems.isEmpty() })
+    }
+
+    @Test
+    fun clubEngineAlignsOutgoingAndIncomingCuesToPhraseAnchorBarAndSnappedPhrases() {
+        val baseOut = track("anchor-out", 120.0)
+        val baseIn = track("anchor-in", 120.0)
+        val anchoredOut = baseOut.copy(
+            structure = baseOut.structure.copy(phraseLenBars = 8, phraseAnchorBar = 3, phrases = emptyList()),
+        )
+        val anchoredIn = baseIn.copy(
+            structure = baseIn.structure.copy(phraseLenBars = 8, phraseAnchorBar = 3, phrases = emptyList()),
+        )
+        val anchoredReq = PlannerRequest(
+            1, anchoredOut, anchoredIn,
+            djLevel = DjLevel.CLUB, positionMs = 20_000, preferNoStemVariant = true,
+        )
+        val portfolio = assertNotNull(
+            ClubEnginePlanner.portfolio(anchoredReq, BuiltInRecipeCatalog.entries, limit = 5, includeSubtle = true),
+        )
+        val winner = assertNotNull(portfolio.winner, portfolio.refusalDetail)
+        val exitBar = ((winner.frozenExitMs + ((winner.choreography?.approachSeconds ?: 0.0) * 1000.0).roundToLong()) / 2_000.0).roundToLong()
+        val entryBar = (winner.frozenEntryMs / 2_000.0).roundToLong()
+        assertEquals(3L, exitBar % 8L, "Expected outgoing phrase exit bar % 8 == 3, got bar $exitBar (exitMs=${winner.frozenExitMs})")
+        assertEquals(3L, entryBar % 8L, "Expected incoming phrase entry bar % 8 == 3, got bar $entryBar (entryMs=${winner.frozenEntryMs})")
+
+        val unsnappedOut = baseOut.copy(
+            structure = baseOut.structure.copy(
+                phraseLenBars = 8,
+                phraseAnchorBar = 0,
+                phrases = listOf(PhraseBoundaryV3(104_060L, 52)),
+            ),
+        )
+        val unsnappedReq = PlannerRequest(
+            2, unsnappedOut, baseIn,
+            djLevel = DjLevel.CLUB, positionMs = 20_000, preferNoStemVariant = true,
+        )
+        val snappedWinner = assertNotNull(
+            ClubEnginePlanner.portfolio(unsnappedReq, BuiltInRecipeCatalog.entries, limit = 5, includeSubtle = true)?.winner,
+        )
+        assertTrue(snappedWinner.frozenExitMs in baseOut.downbeatsMs, "Expected snapped exit downbeat, got ${snappedWinner.frozenExitMs}")
+    }
+
+    @Test
+    fun maestroVarietyFilterDropsCloseRecentTrickButPreservesClearBestFit() {
+        val baseReq = PlannerRequest(
+            1, track("var-out", 120.0), track("var-in", 120.0),
+            djLevel = DjLevel.CLUB, positionMs = 20_000, preferNoStemVariant = true,
+        )
+        val base = assertNotNull(PairPlanner.planPortfolio(baseReq, maxCandidates = 1).winner)
+        val choreography = assertNotNull(base.choreography)
+        val recentReq = baseReq.copy(recentTechniques = listOf(DjTechnique.LR4_BASS_SWAP))
+        val weakFresh = base.copy(
+            recipeId = "C5",
+            tasteAdjustment = 0.0,
+            choreography = choreography.copy(technique = DjTechnique.LOOP_EXTEND_RIDE),
+        )
+        val closeRecent = base.copy(
+            recipeId = "S2",
+            tasteAdjustment = 0.03,
+            choreography = choreography.copy(technique = DjTechnique.LR4_BASS_SWAP),
+        )
+        val closeRanked = MaestroJointRanker.rank(recentReq, listOf(closeRecent, weakFresh), limit = 3)
+        assertEquals(DjTechnique.LOOP_EXTEND_RIDE, closeRanked.firstOrNull()?.choreography?.technique)
+
+        val strongRecent = base.copy(
+            recipeId = "S2",
+            tasteAdjustment = 0.25,
+            choreography = choreography.copy(technique = DjTechnique.LR4_BASS_SWAP),
+        )
+        val strongRanked = MaestroJointRanker.rank(recentReq, listOf(strongRecent, weakFresh), limit = 3)
+        assertEquals(DjTechnique.LR4_BASS_SWAP, strongRanked.firstOrNull()?.choreography?.technique)
     }
 
     private fun track(id: String, bpm: Double): TrackAnalysisV3 {

@@ -1061,8 +1061,10 @@ internal class FadeExecutionDriver(private val host: FadeExecutionDriverHost) {
                     bail(force = true)
                     return
                 }
-                // Intentional pause parks the blend; never counts as a stall.
-                if (!player.playWhenReady) {
+                // Intentional pause or transient suppression parks the blend; never counts as a stall.
+                val suppressed = player.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE ||
+                    (!handedOff && out.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE)
+                if (!player.playWhenReady || suppressed) {
                     fadingStallSinceMs = 0L
                     this@FadeExecutionDriver.fadingStallLastPositionMs = incomingPositionMs
                 } else {

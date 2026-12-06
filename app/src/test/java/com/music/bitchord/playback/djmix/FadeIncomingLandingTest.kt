@@ -290,6 +290,39 @@ class FadeIncomingLandingTest {
         }
     }
 
+    @Test fun transientFocusSuppressionResetsStallWatchdogAndMirrorsOntoIncoming() = withRig { r ->
+        r.arm(spec(FilterTransitionVariant.ECHO_RIDE))
+        // Progress >= 1.0 with an unfinished landing on B (incomingAt < 1.0) starts stall watch.
+        r.now += 4_100L
+        r.inn.position = 500L
+        r.drive()
+        assertEquals("FADING", r.phase)
+
+        val tick = r.helper("tickEngine") as TickEngine
+        // Suppress Deck A (out) via transient focus loss; TickEngine mirrors false onto B without pausing A,
+        // and FadeExecutionDriver resets the stall timer even beyond 2.5 s.
+        r.out.suppressionReason = Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS
+        tick.tick()
+        assertTrue(r.out.playWhenReady)
+        assertFalse(r.inn.playWhenReady)
+        r.now += 3_000L
+        tick.tick()
+        assertEquals("FADING", r.phase)
+
+        // Even after handoff if incoming itself is transiently suppressed, stall timer stays reset.
+        r.out.suppressionReason = Player.PLAYBACK_SUPPRESSION_REASON_NONE
+        r.inn.suppressionReason = Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS
+        r.inn.playWhenReady = true
+        r.now += 3_000L
+        r.drive()
+        assertEquals("FADING", r.phase)
+
+        // Focus returns cleanly: TickEngine mirrors true back onto B.
+        r.inn.suppressionReason = Player.PLAYBACK_SUPPRESSION_REASON_NONE
+        tick.tick()
+        assertTrue(r.inn.playWhenReady)
+    }
+
     private fun assertNeutral(sink: RecordingFilters) {
         assertTrue("LP fully open: ${sink.inLp}", sink.inLp >= 19_500f)
         assertTrue("HP neutral: ${sink.inHp}", sink.inHp <= 25f)
@@ -394,6 +427,7 @@ class FadeIncomingLandingTest {
         var position = 0L
         var volume = 1f
         var playWhenReady = true
+        var suppressionReason = Player.PLAYBACK_SUPPRESSION_REASON_NONE
         var parameters = PlaybackParameters.DEFAULT
         val player = Proxy.newProxyInstance(ExoPlayer::class.java.classLoader, arrayOf(ExoPlayer::class.java)) { proxy, method, args ->
             when (method.name) {
@@ -413,6 +447,7 @@ class FadeIncomingLandingTest {
                 // Exact media reports keep these tests independent of CPU timing.
                 "isPlaying" -> false
                 "setPlayWhenReady" -> { playWhenReady = args!![0] as Boolean; null }
+                "getPlaybackSuppressionReason" -> suppressionReason
                 "getVolume" -> volume
                 "setVolume" -> { volume = args!![0] as Float; null }
                 "getPlaybackParameters" -> parameters

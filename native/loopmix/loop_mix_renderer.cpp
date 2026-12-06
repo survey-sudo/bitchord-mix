@@ -3089,8 +3089,10 @@ float Renderer::clubVocalTrim(int index, double time) const {
   const float trim = std::clamp(vc108Config_.decks[index].vocalMatchDb, -8.f, 0.f);
   if (trim == 0.f) return 1.f;
   const double handover = clubHandoverSec();
-  const double start = vc108Config_.dryReleaseFrame >= 0 ? std::min(clubTrimStartSec(), handover - .100) : handover;
-  const double end = vc108Config_.dryReleaseFrame >= 0 ? std::min(handover, start + 16 * vc108BeatSec_) : start + 16 * vc108BeatSec_;
+  const bool dry = index == 1 && vc108Config_.dryReleaseFrame >= 0;
+  const double floorGlide = std::max(vc108BeatSec_, .100);
+  const double start = dry ? std::max(0., std::min(clubTrimStartSec(), handover - floorGlide)) : handover;
+  const double end = dry ? std::min(handover, start + 16 * vc108BeatSec_) : start + 16 * vc108BeatSec_;
   const float db = trim * (1.f - vc105::smooth(time, start, end));
   return std::exp2(db * .1660964f);
 }

@@ -565,6 +565,45 @@ void trimRecoveryAtSplice(int rate) {
   assert(std::abs(delta(vocal, 600, release - .1) + 6) < .05);
   assert(std::abs(scalarAtSplice - .624) < .08 && std::abs(vocalAtSplice) < .02);
   assert(std::abs(delta(legacyScalar, 200, splice) - 6) < .05 && std::abs(delta(legacyVocal, 600, splice) + 6) < .05);
+
+  // OUT vocal trim stays held through fade-out even with dryReleaseFrame set, while
+  // IN vocal trim with tiny (handover - dryReleaseFrame) floors glide to ~1 beat and lands at unity.
+  const auto runDeck = [&](int deckIndex, float vocalDb, double dryReleaseSec) {
+    Renderer renderer(rate);
+    setStraightDeck(renderer, deckIndex, 4);
+    auto& deck = renderer.deck(deckIndex);
+    std::vector<float> voice(deck.left.size());
+    for (int frame = 0; frame < int(deck.left.size()); ++frame) {
+      voice[frame] = sine(frame, 600, rate, .1f);
+      deck.left[frame] = deck.right[frame] = voice[frame] + sine(frame, 200, rate, .1f);
+    }
+    assert(renderer.setDeckStem(deckIndex, 0, voice.data(), voice.data(), int(voice.size())));
+    Vc108RackSettings config;
+    config.unified = true;
+    config.beatSec = .5;
+    config.handoverFrame = int64_t(splice * rate);
+    config.dryReleaseFrame = int64_t(dryReleaseSec * rate);
+    config.decks[deckIndex].vocalMatchDb = vocalDb;
+    assert(renderer.setVc108Rack(config));
+    renderer.prepare();
+    auto output = render(renderer, 3 * rate);
+    output.erase(output.begin(), output.begin() + renderer.limiterLatencyFrames());
+    return output;
+  };
+  const auto outNeutral = runDeck(0, 0.f, release);
+  const auto outTrimmed = runDeck(0, -8.f, release);
+  auto deltaOut = [&](double time) {
+    return db(levelAt(outTrimmed, rate, 600, time - .010, time) / levelAt(outNeutral, rate, 600, time - .010, time));
+  };
+  assert(std::abs(deltaOut(.5) + 8) < .05);
+  assert(std::abs(deltaOut(splice - .1) + 8) < .05);
+
+  const auto inTiny = runDeck(1, -8.f, splice - .02);
+  auto deltaInTiny = [&](double time) {
+    return db(levelAt(inTiny, rate, 600, time - .010, time) / levelAt(neutral, rate, 600, time - .010, time));
+  };
+  assert(std::abs(deltaInTiny(splice - .25) + 4) < .20);
+  assert(std::abs(deltaInTiny(splice)) < .02);
 }
 
 void clubFilterEnvelope(int rate, FilterMode mode, int deckIndex) {

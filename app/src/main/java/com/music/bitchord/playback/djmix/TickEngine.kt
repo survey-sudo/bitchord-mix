@@ -227,9 +227,15 @@ internal class TickEngine(private val host: TickEngineHost) {
             // incoming track shadows the session, after it the outgoing tail does.
             if (isFading() || isBailing()) {
                 if (handedOff) {
-                    outgoing?.playWhenReady = incoming?.playWhenReady ?: true
+                    val run = incoming?.let {
+                        it.playWhenReady && it.playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE
+                    } ?: true
+                    outgoing?.playWhenReady = run
                 } else {
-                    outgoing?.playWhenReady?.let { incoming?.playWhenReady = it }
+                    outgoing?.let { out ->
+                        incoming?.playWhenReady =
+                            out.playWhenReady && out.playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE
+                    }
                 }
             }
 

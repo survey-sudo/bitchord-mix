@@ -343,6 +343,7 @@ sealed interface MixState {
         /** See [Preparing.buildStartMs]. Null until [MixEvent.RendererBuildStarted]. */
         val buildStartMs: Long? = null,
         override val variantRevision: Long = 0L,
+        val movedReason: String? = null,
     ) : MixState {
         override val stateKind: MixStateKind get() = MixStateKind.MOVED
 

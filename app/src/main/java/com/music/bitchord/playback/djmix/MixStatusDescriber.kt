@@ -87,6 +87,7 @@ internal interface MixStatusHost {
     val incoming: ExoPlayer?
     val tailTarget: ExoPlayer?
     val handedOff: Boolean
+    fun isFading(): Boolean = false
     val blendArmLeadMs: Long
     val mixExecutor: MixExecutor
     val loopSession: LoopMixSession?
@@ -195,6 +196,8 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
         val diagnostics = listOf(ui.inspectorReason, host.classicFallbackReason)
             .filter { it.isNotBlank() }
             .joinToString(" | ")
+        val degradationNote = mPlan?.placementReasons?.firstOrNull { it.startsWith("Degraded from ") }
+            ?: ui.inspectorReason.split(" · ").firstOrNull { it.startsWith("Degraded from ") }
 
         // Countdown and move names come from the armed session, not the planner badge.
         when (phase) {
@@ -208,7 +211,10 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
                 )
                 return status(
                     headline = described.headline,
-                    detail = described.tempoKeyStrategy.ifBlank { described.honestMoveName },
+                    detail = listOfNotNull(
+                        described.tempoKeyStrategy.ifBlank { described.honestMoveName }.takeIf { it.isNotBlank() },
+                        degradationNote,
+                    ).joinToString(" · "),
                     style = (mPlan?.geometry?.name ?: "mix").lowercase(),
                     progress = countdownProgress(sec.toDouble()),
                     state = if (phase == MixUiPhase.ARMED) "arming" else "ready",
@@ -246,6 +252,7 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
                         countdownNote,
                         described.honestMoveName.takeIf { it.isNotBlank() },
                         ui.movedReason?.takeIf { it.isNotBlank() },
+                        degradationNote,
                     ).joinToString(" · ").ifBlank { headline },
                     style = if (ui.phase == MixUiPhase.MOVED) "moved" else "preparing",
                     progress = (ui.progressPct / 100f).coerceIn(0f, 1f),
@@ -282,9 +289,11 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
                 }
                 return status(
                     headline = headline,
-                    detail = listOf(described.tempoKeyStrategy, described.honestMoveName)
-                        .filter { it.isNotBlank() }
-                        .joinToString(" · "),
+                    detail = listOfNotNull(
+                        described.tempoKeyStrategy.takeIf { it.isNotBlank() },
+                        described.honestMoveName.takeIf { it.isNotBlank() },
+                        degradationNote,
+                    ).joinToString(" · "),
                     style = (mPlan?.geometry?.name ?: "mix").lowercase(),
                     progress = (ui.progressPct / 100f).coerceIn(0f, 1f),
                     state = if (phase == MixUiPhase.LAST_RESORT) "echo" else "mixing",
@@ -319,10 +328,11 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
         }
 
         val plan = host.lastSmartPlan
-        if (plan != null && !plan.blocked && next != null && AppSettings.smartTransitionWindow.value != null &&
-            (!host.isNativeRendererAvailable(player) || mState is MixState.Failed)
+        val fading = host.isFading()
+        if (plan != null && !plan.blocked && (fading || (next != null && AppSettings.smartTransitionWindow.value != null)) &&
+            (fading || !host.isNativeRendererAvailable(player) || mState is MixState.Failed)
         ) {
-            val inSeconds = ((host.lastSmartPlanStartMs - player.currentPosition) / 1000.0).coerceAtLeast(0.0)
+            val inSeconds = if (fading) 0.0 else ((host.lastSmartPlanStartMs - player.currentPosition) / 1000.0).coerceAtLeast(0.0)
             val bars = if (plan.beatSeconds > 0) (plan.fadeSeconds / (4 * plan.beatSeconds)).roundToInt() else 0
             val length = if (bars > 0) "$bars bars" else "${"%.1f".format(Locale.ROOT, plan.fadeSeconds)} s"
             val style = mixStyle(plan)
@@ -357,6 +367,20 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
                 overlapBars = if (clean) 0 else bars,
                 actualDeckOverlapMs = overlapMs,
                 cleanHandover = clean,
+                technicalDetail = host.classicFallbackReason,
+            )
+        }
+        if (fading) {
+            val bridge = if (outBpm > 0 && inBpm > 0) "${outBpm.roundToInt()}→${inBpm.roundToInt()}" else ""
+            val headline = listOf("Mixing", bridge).filter { it.isNotBlank() }.joinToString(" · ")
+            return status(
+                headline = headline,
+                detail = host.classicFallbackReason.ifBlank { "Classic crossfade" },
+                style = "mix",
+                progress = 1f,
+                state = "mixing",
+                rung = "Classic fallback",
+                reason = host.classicFallbackReason,
                 technicalDetail = host.classicFallbackReason,
             )
         }

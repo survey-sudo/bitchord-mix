@@ -3,6 +3,8 @@ package com.music.bitchord.playback.djmix
 import com.music.bitchord.playback.djmix.prep.CanonicalResourceCache
 import com.music.bitchord.playback.djmix.prep.performanceStamp
 import com.music.bitchord.playback.loopmix.LoopRegion
+import com.music.bitchord.playback.smart.StemKind
+import com.music.bitchord.playback.smart.StemSet
 import com.music.bitchord.playback.smart.choreo.DjLevel
 import com.music.bitchord.playback.smart.LoopMix
 import com.music.bitchord.djmix.core.contracts.TransitionGeometry
@@ -126,5 +128,29 @@ class CanonicalPrepResourceCacheTest {
             testScope.cancel()
             worker.shutdownNow()
         }
+    }
+
+    @Test fun hasStemsProbesContainmentAndKindsWithoutMutatingLruOrder() {
+        fun stems(startSec: Double, includeBass: Boolean): StemSet {
+            val frames = 100
+            val left = hashMapOf(StemKind.VOCALS to FloatArray(frames))
+            val right = hashMapOf(StemKind.VOCALS to FloatArray(frames))
+            if (includeBass) {
+                left[StemKind.BASS] = FloatArray(frames)
+                right[StemKind.BASS] = FloatArray(frames)
+            }
+            return StemSet(1000, frames, startSec, left, right, stemCount = left.size, confidence = 0.9f)
+        }
+        // Two 2-stem entries = 2 * 100 * 2 * 4 * 2 = 3200 bytes; 3rd entry evicts eldest.
+        val cache = CanonicalResourceCache(maxBytes = 3200)
+        cache.putStems("a", stems(10.0, includeBass = true))
+        cache.putStems("b", stems(20.0, includeBass = false))
+        assertTrue(cache.hasStems("a", 1000, 10.01, 10.09, listOf(StemKind.VOCALS, StemKind.BASS)))
+        assertFalse(cache.hasStems("b", 1000, 20.01, 20.09, listOf(StemKind.BASS)))
+        assertFalse(cache.hasStems("a", 1000, 10.0, 10.2, listOf(StemKind.VOCALS)))
+        // Probing "a" via hasStems must not refresh its LRU position, so adding "c" evicts "a" not "b".
+        cache.putStems("c", stems(30.0, includeBass = true))
+        assertFalse(cache.hasStems("a", 1000, 10.01, 10.09))
+        assertTrue(cache.hasStems("b", 1000, 20.01, 20.09, listOf(StemKind.VOCALS)))
     }
 }

@@ -458,7 +458,7 @@ object PlaybackPlanConcretizer {
             PlaybackGeometryQualification.decodeRequirements(placed, input.sampleRate, outA, inA, rateMode, input.djLevel)
         }.getOrNull() ?: return null
         val outRequired = req.mandatoryOutTo ?: (exitSec + v1.overlapDurationMs / 1000.0)
-        if (outRequired > outDur + 0.5 ||
+        if (outRequired > outDur + 1.0 / input.sampleRate ||
             entrySec >= inDur || (req.mandatoryInTo ?: req.inTo) > inDur + 1.0 / input.sampleRate ||
             !matchesFrozenTiming(v1, placed, input, rateMode)
         ) return null

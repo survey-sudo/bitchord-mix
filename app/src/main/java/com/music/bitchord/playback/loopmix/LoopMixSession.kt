@@ -633,17 +633,31 @@ class LoopMixSession private constructor(
                 Log.w(TAG, "a region starts after its loop: out ${outRegion.start}, in ${inRegion.start}")
                 return refuse("pcm_starts_after_loop")
             }
-            val physicalCoverage = if (bounds.mandatoryInTo != null) {
+            val physicalCoverage = if (bounds.mandatoryOutTo != null || bounds.mandatoryInTo != null) {
                 PlaybackGeometryQualification.coversPreparedOutgoing(effectivePlan, sampleRate, outRegion, outAnalysis, bounds) &&
                     PlaybackGeometryQualification.coversPreparedIncoming(effectivePlan, sampleRate, inRegion, inAnalysis, bounds)
             } else {
                 coversOutgoingStartAndLoop(outRegion, sampleRate, effectivePlan) &&
-                    coversPhysical(inRegion, sampleRate, effectivePlan.inn.loopStart, requiredInEnd)
+                    coversPhysical(
+                        inRegion,
+                        sampleRate,
+                        effectivePlan.inn.loopStart,
+                        PlaybackGeometryQualification.preparedEnd(
+                            requiredInEnd,
+                            inAnalysis,
+                            inRegion,
+                            sampleRate,
+                            hasTail = true,
+                            eofToleranceSec = PlaybackGeometryQualification.MANDATORY_EOF_TOLERANCE_SEC,
+                        ),
+                    )
             }
             if (!physicalCoverage) {
                 Log.i(TAG, "loop-domain rejected: incomplete physical PCM out=${outRegion.left.size}/${outRegion.right.size} in=${inRegion.left.size}/${inRegion.right.size} requiredOut=$requiredOutEnd requiredIn=$requiredInEnd")
                 return refuse("pcm_incomplete_physical_coverage")
             }
+            outRegion = padVerifiedEofShortfall(outRegion, bounds.mandatoryOutTo, sampleRate)
+            inRegion = padVerifiedEofShortfall(inRegion, bounds.mandatoryInTo, sampleRate)
             if (handoff != null && !coversHandoffPcm(effectivePlan, sampleRate, knots, outRegion, inRegion)) {
                 return refuse("handoff_pcm_before_protected_event")
             }
@@ -1456,6 +1470,16 @@ class LoopMixSession private constructor(
         fun aligned(errorSeconds: Double) = abs(errorSeconds) <= ALIGNED_SECONDS
 
     }
+}
+
+private fun padVerifiedEofShortfall(region: LoopRegion, requiredEnd: Double?, sampleRate: Int): LoopRegion {
+    val targetEnd = requiredEnd ?: return region
+    if (sampleRate <= 0 || !targetEnd.isFinite() || !region.start.isFinite()) return region
+    val targetFrames = ceil((targetEnd - region.start) * sampleRate).toInt()
+    val shortfall = targetFrames - region.left.size
+    val maxShortfall = (PlaybackGeometryQualification.MANDATORY_EOF_TOLERANCE_SEC * sampleRate).toInt() + 2
+    if (shortfall <= 0 || shortfall > maxShortfall) return region
+    return LoopRegion(region.left.copyOf(targetFrames), region.right.copyOf(targetFrames), region.start)
 }
 
 internal fun handoverLevelRatio(nativeGain: Float, outgoingNormalization: Float, incomingNormalization: Float): Float {

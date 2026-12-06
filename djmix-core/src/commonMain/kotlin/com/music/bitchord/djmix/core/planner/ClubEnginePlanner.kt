@@ -199,8 +199,12 @@ internal object ClubEnginePlanner {
         val drops = TrackSignalOps.effectiveDrops(incoming).map { it.timeMs }
             .filter { it in inFloor until inEnd }.distinct().sorted()
         val marks = loopDownbeats(out)
+        val outPhraseMarks = phraseMarks(out, marks, outBar)
         val incomingMarks = loopDownbeats(incoming)
-        val openingCue = incomingMarks.firstOrNull { it >= openingFloor } ?: openingFloor
+        val inPhraseMarks = phraseMarks(incoming, incomingMarks, incomingBar)
+        val openingCue = inPhraseMarks.firstOrNull { it >= openingFloor }
+            ?: incomingMarks.firstOrNull { it >= openingFloor }
+            ?: openingFloor
         val openingTeaser = if (request.djLevel != DjLevel.SUBTLE && openingCue - openingFloor <= incomingBar) {
             AutoIntroTeaser.capture(incoming, openingCue, inEnd)
         } else null
@@ -248,16 +252,20 @@ internal object ClubEnginePlanner {
             val dropCues = drops.filter { it - strikeInAdvance >= baseInFloor && it + tail * move.incomingRate < inEnd &&
                 it <= baseInFloor + entryLimit && safeVocalCue(it - strikeInAdvance) &&
                 TrackSignalOps.entryAllowed(incoming, it - strikeInAdvance, true, request.djLevel) }.map { it - strikeInAdvance }
-            val otherCues = incomingMarks.filter { it >= inFloor && it <= baseInFloor + entryLimit &&
-                safeVocalCue(it) && TrackSignalOps.entryAllowed(incoming, it, false, request.djLevel) }
-            // An acoustic rejection must try another arrival, rather than spend
-            // the entire retry budget moving the exit around the same bad intro.
-            val cueOrNull = (if (teaser != null) listOf(teaser.startMs) else dropCues + otherCues + listOfNotNull(baseInFloor.takeIf {
-                it >= inFloor && safeVocalCue(it) && TrackSignalOps.entryAllowed(incoming, it, false, request.djLevel)
-            }) + if (compact) listOf(openingCue, baseInFloor) else emptyList())
-                .distinct().filter { (teaser != null || safeVocalCue(it)) &&
-                    (teaser?.endMs ?: it) + (approach + active - hold) * move.incomingRate + settleRunwayMs <= inEnd }
-                .minByOrNull { next -> rejected.count { it.second == next } }
+            fun eligibleOtherCue(atMs: Long): Boolean = atMs in inFloor..(baseInFloor + entryLimit) &&
+                safeVocalCue(atMs) && TrackSignalOps.entryAllowed(incoming, atMs, false, request.djLevel)
+            val otherCues = inPhraseMarks.filter(::eligibleOtherCue).ifEmpty { incomingMarks.filter(::eligibleOtherCue) }
+            val fitLimit = inEnd - ((approach + active - hold) * move.incomingRate + settleRunwayMs)
+            val eligiblePrimary = (dropCues + otherCues).distinct().filter { it <= fitLimit }
+            val cueOrNull = (if (teaser != null) listOf(teaser.startMs).filter { teaser.endMs <= fitLimit } else {
+                eligiblePrimary.ifEmpty {
+                    (listOfNotNull(baseInFloor.takeIf {
+                        it >= inFloor && TrackSignalOps.entryAllowed(incoming, it, false, request.djLevel)
+                    }) + if (compact) listOf(openingCue, baseInFloor) else emptyList())
+                        .distinct()
+                        .filter { safeVocalCue(it) && it <= fitLimit }
+                }
+            }).minByOrNull { next -> rejected.count { it.second == next } }
             if (cueOrNull == null) {
                 gates.cue++
                 continue
@@ -278,7 +286,7 @@ internal object ClubEnginePlanner {
                 else emptyList()
             // Modern radio edits need their exit *start* on an earned 8/16-bar
             // downbeat. Searching backwards from 95% used to starve every move.
-            val phraseAnchors = out.structure.phrases.map { it.timeMs } + marks.filterIndexed { index, _ -> index % 8 == 0 }
+            val phraseAnchors = outPhraseMarks
             fun startsAt(anchors: List<Long>) = anchors.map { (it - lead).roundToLong() }
             val target = out.durationMs * if (request.djLevel == DjLevel.SUBTLE) .88 else .82
             val phraseStarts = startsAt(phraseAnchors).sortedBy { abs(it - target) }
@@ -482,6 +490,14 @@ data class QuantizedLoopSlice(val startMs: Long, val endMs: Long, val beats: Int
 private fun loopDownbeats(track: TrackAnalysisV3): List<Long> = track.downbeatsMs.ifEmpty {
     track.beatsMs.filterIndexed { index, _ -> index % track.beatsPerBar.coerceIn(2, 12) == 0 }
 }.distinct().sorted()
+
+private fun phraseMarks(track: TrackAnalysisV3, marks: List<Long>, barMs: Long): List<Long> {
+    val phraseBars = TrackSignalOps.phraseBars(track)
+    val anchor = track.structure.phraseAnchorBar.coerceAtLeast(0)
+    val snappedPhrases = track.structure.phrases.map { TrackSignalOps.snapToDownbeat(track, it.timeMs, barMs) }
+    val stridedMarks = marks.filterIndexed { index, _ -> ((index - anchor) % phraseBars + phraseBars) % phraseBars == 0 }
+    return (snappedPhrases + stridedMarks).distinct().sorted().ifEmpty { marks }
+}
 
 internal fun quantizedLoopReleaseMixMs(
     slice: QuantizedLoopSlice,

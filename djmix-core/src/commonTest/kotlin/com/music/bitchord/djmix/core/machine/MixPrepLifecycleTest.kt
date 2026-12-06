@@ -823,4 +823,41 @@ class MixPrepLifecycleTest {
         assertEquals(gen, next.generation)
         assertFalse(effects.any { it is MixEffect.Start })
     }
+
+    @Test
+    fun movedProjectionUsesMovedReasonAndSurfacesDegradationInInspectorReason() {
+        val dryPlan = plan(generation = 1L).copy(
+            requiredStems = emptySet(),
+            djLevel = DjLevel.CLUB,
+            placementReasons = listOf("chorus_end", "Degraded from Festival to Club"),
+        )
+        val explicitMoved = MixState.Moved(
+            pair = pair,
+            generation = 1L,
+            djLevel = DjLevel.CLUB,
+            fromExitMs = 150_000L,
+            newExitMs = 185_000L,
+            movedAtPositionMs = 148_000L,
+            outAnalysisLevel = AnalysisLevel.FULL,
+            inAnalysisLevel = AnalysisLevel.FULL,
+            plan = dryPlan,
+            regionsReady = true,
+            rendererPrepared = false,
+            usingNoStemVariant = true,
+            movedReason = "waiting for phrase boundary",
+        )
+        val explicitUi = MixMachine.uiStateFor(explicitMoved, config)
+        assertEquals("waiting for phrase boundary", explicitUi.movedReason)
+        assertTrue(explicitUi.chipText.contains("waiting for phrase boundary"))
+        assertTrue(explicitUi.inspectorReason.contains("Degraded from Festival to Club"))
+
+        val decodingDryMoved = explicitMoved.copy(
+            regionsReady = false,
+            stemsRequired = 0,
+            movedReason = null,
+        )
+        val decodingUi = MixMachine.uiStateFor(decodingDryMoved, config)
+        assertEquals("decoding overlap", decodingUi.movedReason)
+        assertFalse(decodingUi.chipText.contains("stems ready soon"))
+    }
 }

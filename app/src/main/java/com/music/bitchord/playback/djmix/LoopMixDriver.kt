@@ -86,6 +86,16 @@ internal class LoopMixDriver(
             into.playWhenReady = false
             return
         }
+        if (sessionPlayer.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE) {
+            // Do not write playWhenReady onto the focus-owning sessionPlayer; mirror transient
+            // suppression onto the shadow deck so it cannot advance past handover.
+            val shadow = if (host.handedOff) out else into
+            if (shadow.playWhenReady) shadow.playWhenReady = false
+            return
+        }
+        if (!host.handedOff && state.loopIncomingStarted && !into.playWhenReady) {
+            into.playWhenReady = true
+        }
         if (!sessionPlayer.playWhenReady) {
             AutomixTelemetry.event(
                 "mix.pause.detected",

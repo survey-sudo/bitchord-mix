@@ -4,6 +4,7 @@ import com.music.bitchord.playback.djmix.PreparedPair
 import com.music.bitchord.playback.djmix.StemWindowPlanner.Companion.sliceLoopRegion
 import com.music.bitchord.playback.djmix.StemWindowPlanner.Companion.sliceStemSet
 import com.music.bitchord.playback.loopmix.LoopRegion
+import com.music.bitchord.playback.smart.StemKind
 import com.music.bitchord.playback.smart.StemSet
 import java.io.Closeable
 import kotlin.math.roundToLong
@@ -58,6 +59,43 @@ internal class CanonicalResourceCache(private val maxBytes: Long = 128L * 1024L 
         } ?: return null
         entries[entry.key]
         return sliceStemSet(entry.value as StemSet, start, end)
+    }
+
+    /** Zero-allocation stem containment probe; does not slice arrays or mutate LRU order. */
+    @Synchronized fun hasStems(
+        id: String,
+        rate: Int,
+        start: Double,
+        end: Double,
+        requiredKinds: Collection<StemKind> = emptyList(),
+    ): Boolean {
+        if (rate <= 0 || !start.isFinite() || !end.isFinite() || end <= start) return false
+        return entries.values.any { e ->
+            e.key.stems && e.key.trackId == id && e.key.sampleRate == rate &&
+                (e.value as StemSet).let { s ->
+                    s.regionStartSec <= start + 1e-9 &&
+                        s.regionStartSec + s.frames.toDouble() / rate >= end - 1e-9 &&
+                        requiredKinds.all { k -> s.left[k]?.size == s.frames && s.right[k]?.size == s.frames }
+                }
+        }
+    }
+
+    /** Frame-indexed zero-allocation containment check matching [Key] coordinates. */
+    @Synchronized fun hasStems(
+        trackId: String,
+        sampleRate: Int,
+        startFrame: Long,
+        endFrame: Long,
+        requiredKinds: Collection<StemKind> = emptyList(),
+    ): Boolean {
+        if (sampleRate <= 0 || endFrame <= startFrame) return false
+        return hasStems(
+            trackId,
+            sampleRate,
+            startFrame.toDouble() / sampleRate,
+            endFrame.toDouble() / sampleRate,
+            requiredKinds,
+        )
     }
 
     /** A build owns this non-null resource snapshot until native construction has ended. */

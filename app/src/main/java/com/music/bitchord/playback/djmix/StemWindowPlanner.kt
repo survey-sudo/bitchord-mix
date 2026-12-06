@@ -103,6 +103,9 @@ internal interface StemWindowHost {
      * inference. Default null for fakes, so test hosts keep current behavior.
      */
     fun cachedStems(trackId: String, sampleRate: Int, startSec: Double, endSec: Double): StemSet? = null
+    /** Zero-allocation cache containment check for provisional stem selection probes. */
+    fun hasCachedStems(trackId: String, sampleRate: Int, startSec: Double, endSec: Double): Boolean =
+        cachedStems(trackId, sampleRate, startSec, endSec) != null
     fun publishIfCurrent(gen: Long, transform: (PreparedPair) -> PreparedPair)
     fun mixExecutor(): MixExecutor?
     fun onArtworkPrefetch(item: MediaItem)
@@ -183,6 +186,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
         rawIn: TrackAnalysis,
         reuseFrom: PreparedPair?,
         pcmRetryAttempt: Int,
+        forceNoStem: Boolean = false,
     ) {
         fun isAborted(): Boolean = host.isAborted(gen)
         if (!admitDecode(gen, request)) return
@@ -202,7 +206,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
         // A PCM retry must reuse the plan already frozen for this generation. Selecting again
         // would mint a new plan id and MixMachine.onPlanFrozen would replace the admitted plan.
         // Same-planId PlanFrozen is a no-op, but skipping the dispatch keeps the retry on decode.
-        val resumedFrom = reuseFrom?.takeIf {
+        val resumedFrom = if (forceNoStem) null else reuseFrom?.takeIf {
             pcmRetryAttempt > 0 &&
                 it.generation == gen &&
                 it.outId == request.outTrack.id &&
@@ -216,17 +220,17 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
         // zones; the exact required-window check below validates after the plan
         // freezes, and a miss still keeps the dry fallback (never launches CPU
         // inference).
-        val samePairHasStems = reuseFrom != null &&
+        val samePairHasStems = !forceNoStem && reuseFrom != null &&
             reuseFrom.outId == request.outTrack.id && reuseFrom.inId == request.inTrack.id &&
             (reuseFrom.outStems != null || reuseFrom.inStems != null)
-        val cachedProbe = runCatching {
+        val cachedProbe = if (forceNoStem) false else runCatching {
             val rate = request.sampleRate.coerceAtLeast(1)
             val outDur = request.outTrack.durationSec.takeIf { it.isFinite() && it > 1.0 } ?: outA.duration
             val inDur = request.inTrack.durationSec.takeIf { it.isFinite() && it > 1.0 } ?: inA.duration
-            hasCachedCoverage(host::cachedStems, request.outTrack.id, rate, outDur, outA, isOutgoing = true) ||
-                hasCachedCoverage(host::cachedStems, request.inTrack.id, rate, inDur, inA, isOutgoing = false)
+            hasCachedCoverage(host::hasCachedStems, request.outTrack.id, rate, outDur, outA, isOutgoing = true) ||
+                hasCachedCoverage(host::hasCachedStems, request.inTrack.id, rate, inDur, inA, isOutgoing = false)
         }.getOrDefault(false)
-        val stemsAllowed = (host.canUseStems() || samePairHasStems || cachedProbe) &&
+        val stemsAllowed = !forceNoStem && (host.canUseStems() || samePairHasStems || cachedProbe) &&
             AutomixV2Choreo.useStems &&
             ChoreoCaps.has(caps, ChoreoCaps.STEMS) && !request.preferNoStemVariant
         val input = PlanInput(
@@ -494,10 +498,6 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                 inRegion = inRegion,
             )
         }
-        if (planV1 != null) {
-            host.mixExecutor()?.dispatch(MixEvent.RegionsReady(planV1.planId, gen))
-            if (isAborted()) return
-        }
 
         val authoritativeV1 = selected.transitionPlanV1 != null && planV1 != null
         val (rawOutStems, rawInStems) = if (stemsAllowed && (outRegion != null || inRegion != null)) {
@@ -620,7 +620,69 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
         val needSepOut = needOutStems && effectiveOutStems == null && outRegion != null && outStemInput != null
         val needSepIn = needInStems && effectiveInStems == null && inRegion != null && inStemInput != null
 
-        if (planV1?.hasNoStemVariant == true && (needSepOut || needSepIn)) {
+        // When CPU-only stems were provisionally allowed from cache/reuse and an exact
+        // required deck/window/kind check misses without partial stem compilation,
+        // re-run selection with preferNoStemVariant=true before committing RegionsReady
+        // so single-deck or partial cache misses never abandon with NO_STEM_RECIPE_UNAVAILABLE.
+        if (!host.canUseStems() && (needSepOut || needSepIn)) {
+            val canonicalRecipe = selected.frozenRecipe?.takeIf { it.id == planV1?.recipeId }
+            val probeCaps = if (request.preferNoStemVariant) {
+                (v2Prep?.caps ?: host.capabilities()) and ChoreoCaps.STEMS.inv()
+            } else {
+                v2Prep?.caps ?: host.capabilities()
+            }
+            val partialStemsCanCompile = !request.preferNoStemVariant &&
+                (effectiveOutStems != null || effectiveInStems != null) &&
+                planV1 != null && canonicalRecipe != null &&
+                effectivePlan != null && outRegion != null && inRegion != null &&
+                ChoreoScriptBuilder.compileCanonical(
+                    planV1 = planV1,
+                    frozenRecipe = canonicalRecipe,
+                    effectivePlan = effectivePlan,
+                    outRegion = outRegion,
+                    inRegion = inRegion,
+                    outStems = effectiveOutStems,
+                    inStems = effectiveInStems,
+                    sampleRate = request.sampleRate,
+                    caps = probeCaps,
+                    outAnalysis = outA,
+                    inAnalysis = inA,
+                    straightRateMode = selected.straightRateMode,
+                    level = request.djLevel,
+                    useNoStemVariant = false,
+                ) is MixOutcome.Ok
+            if (!partialStemsCanCompile && !forceNoStem && !request.preferNoStemVariant) {
+                val reuseRegions = (reuseFrom ?: PreparedPair(
+                    outId = request.outTrack.id,
+                    inId = request.inTrack.id,
+                    djLevel = request.djLevel,
+                    state = PrepState.PLANNED,
+                    sampleRate = request.sampleRate,
+                    generation = gen,
+                )).copy(
+                    outRegion = outRegion ?: reuseFrom?.outRegion,
+                    inRegion = inRegion ?: reuseFrom?.inRegion,
+                )
+                executePlan(
+                    gen = gen,
+                    request = request.copy(preferNoStemVariant = true),
+                    initialTimings = initialTimings,
+                    rawOut = rawOut,
+                    rawIn = rawIn,
+                    reuseFrom = reuseRegions,
+                    pcmRetryAttempt = 0,
+                    forceNoStem = true,
+                )
+                return
+            }
+        }
+
+        if (planV1 != null) {
+            host.mixExecutor()?.dispatch(MixEvent.RegionsReady(planV1.planId, gen))
+            if (isAborted()) return
+        }
+
+        if (host.canUseStems() && planV1?.hasNoStemVariant == true && (needSepOut || needSepIn)) {
             host.scheduleSafeTierBuild(gen, planV1.planId)
         }
 
@@ -1488,6 +1550,17 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             return windows
         }
 
+        @JvmName("hasCachedCoverageByCheck")
+        internal fun hasCachedCoverage(
+            hasCoverage: (trackId: String, sampleRate: Int, startSec: Double, endSec: Double) -> Boolean,
+            trackId: String,
+            sampleRate: Int,
+            durationSec: Double,
+            analysis: TrackAnalysis,
+            isOutgoing: Boolean,
+        ): Boolean = cachedProbeWindows(durationSec, analysis, isOutgoing)
+            .any { (start, end) -> hasCoverage(trackId, sampleRate, start, end) }
+
         internal fun hasCachedCoverage(
             lookup: (trackId: String, sampleRate: Int, startSec: Double, endSec: Double) -> StemSet?,
             trackId: String,
@@ -1495,8 +1568,14 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             durationSec: Double,
             analysis: TrackAnalysis,
             isOutgoing: Boolean,
-        ): Boolean = cachedProbeWindows(durationSec, analysis, isOutgoing)
-            .any { (start, end) -> lookup(trackId, sampleRate, start, end) != null }
+        ): Boolean = hasCachedCoverage(
+            hasCoverage = { id, rate, start, end -> lookup(id, rate, start, end) != null },
+            trackId = trackId,
+            sampleRate = sampleRate,
+            durationSec = durationSec,
+            analysis = analysis,
+            isOutgoing = isOutgoing,
+        )
 
         /** Shared-kind view of the V1 per-deck stem requirements. */
         internal fun requiredSharedKinds(

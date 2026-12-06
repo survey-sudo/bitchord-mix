@@ -726,7 +726,8 @@ internal class PrepCoordinator(
             if (!playWhenReady) tempoEngine.cancelPendingSpeedChange()
             lastPlayWhenReadyChangeReason = reason
             when {
-                !playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST ->
+                !playWhenReady && (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST ||
+                    reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY) ->
                     mixExecutor.dispatch(MixEvent.UserPause)
                 !playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS ->
                     mixExecutor.dispatch(MixEvent.AudioFocusLost(transient = true))

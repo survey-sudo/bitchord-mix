@@ -121,9 +121,47 @@ class LoopMixDriverTest {
         }
     }
 
-    private class Rig : AutoCloseable {
+    @Test
+    fun audioBecomingNoisyDispatchesUserPauseAndPausesLoopMixWithoutBailing() {
+        Rig(handedOff = false).use { rig ->
+            rig.controller.listenTo(rig.outgoing.player)
+            val prep = rig.prepCoordinator()
+            prep.listener.onPlayWhenReadyChanged(false, Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY)
+
+            assertTrue(rig.controller.mixExecutor.currentState().userPaused)
+            rig.outgoing.playWhenReady = false
+            rig.drive(rig.session.clock.adoptionAt - 0.5)
+
+            assertSame(rig.session, rig.controller.loopState.loopSession)
+            assertTrue(rig.completions.isEmpty())
+            assertFalse(rig.outgoing.playWhenReady)
+            assertFalse(rig.incoming.playWhenReady)
+        }
+    }
+
+    @Test
+    fun transientSuppressionMirrorsOntoShadowDeckWithoutPausingFocusHolder() {
+        Rig(handedOff = false).use { rig ->
+            val m = rig.session.clock.adoptionAt - 0.5
+            rig.outgoing.playWhenReady = true
+            rig.incoming.playWhenReady = true
+            rig.outgoing.suppressionReason = Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS
+            rig.drive(m)
+
+            assertTrue(rig.outgoing.playWhenReady)
+            assertFalse(rig.incoming.playWhenReady)
+            assertSame(rig.session, rig.controller.loopState.loopSession)
+            assertTrue(rig.completions.isEmpty())
+
+            rig.outgoing.suppressionReason = Player.PLAYBACK_SUPPRESSION_REASON_NONE
+            rig.drive(m)
+            assertTrue(rig.incoming.playWhenReady)
+        }
+    }
+
+    private class Rig(handedOff: Boolean = true) : AutoCloseable {
         private val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher())
-        private val outgoing = Deck()
+        val outgoing = Deck()
         val incoming = Deck()
         val outPort = LoopMixPort()
         val inPort = LoopMixPort()
@@ -150,10 +188,13 @@ class LoopMixDriverTest {
             controller.loopState.lastLoopAnnounceAt = nowMs
             field("outgoing").set(controller, outgoing.player)
             field("incoming").set(controller, incoming.player)
-            field("handedOff").setBoolean(controller, true)
+            field("handedOff").setBoolean(controller, handedOff)
             val phase = field("phase")
             phase.set(controller, requireNotNull(phase.type.enumConstants).first { it.toString() == "LOOP_RUNNING" })
         }
+
+        fun prepCoordinator(): PrepCoordinator =
+            (field("prepCoordinator\$delegate").get(controller) as Lazy<*>).value as PrepCoordinator
 
         private fun field(name: String) = CrossfadeController::class.java.getDeclaredField(name).apply { isAccessible = true }
 
@@ -185,12 +226,16 @@ class LoopMixDriverTest {
         var state = Player.STATE_READY
         var positionMs = 0L
         var seekOffsetMs = 0L
+        var playWhenReady = true
+        var suppressionReason = Player.PLAYBACK_SUPPRESSION_REASON_NONE
         val seeks = mutableListOf<Long>()
         val player = Proxy.newProxyInstance(ExoPlayer::class.java.classLoader, arrayOf(ExoPlayer::class.java)) { _, method, args ->
             when (method.name) {
                 "getPlaybackState" -> state
-                "getPlayWhenReady" -> true
-                "isPlaying" -> state == Player.STATE_READY
+                "getPlayWhenReady" -> playWhenReady
+                "setPlayWhenReady" -> { playWhenReady = args!![0] as Boolean; null }
+                "getPlaybackSuppressionReason" -> suppressionReason
+                "isPlaying" -> state == Player.STATE_READY && playWhenReady && suppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE
                 "getCurrentPosition" -> positionMs
                 "seekTo" -> {
                     val targetMs = args!![args.lastIndex] as Long
