@@ -185,10 +185,13 @@ void riserImpact(int rate) {
     peak = std::max(peak, out.peak());
   }
   assert(db(peak) <= -8.9f && peak > .1f);  // capped at -9 dBFS, still audible
-  assert(std::abs(pcm[1000]) < .02f);        // zero-phase sine start: no click
+  assert(pcm[1000] == 0.f);
   assert(levelAt(pcm, rate, 63, .021, .071) > .05);
   assert(levelAt(pcm, rate, 34, .30, .35) > .003);
-  for (int frame = 1000 + int(std::lround(.35 * rate)); frame < rate; ++frame)
+  const int impactEnd = 1000 + int(std::lround(.35 * rate));
+  for (int frame = impactEnd - rate / 1000; frame < impactEnd; ++frame)
+    assert(std::abs(pcm[frame]) < 2e-5f);
+  for (int frame = impactEnd - 1; frame < rate; ++frame)
     assert(pcm[size_t(frame)] == 0.f);
   ClubRiserImpactUnit silent;
   silent.prepare(rate, 0);
@@ -334,8 +337,10 @@ std::vector<float> render(Renderer& renderer, int frames) {
   for (int index = 0; now < frames; ++index) {
     const int count = int(std::min<int64_t>(index % 2 ? 129 : maxBlock, frames - now));
     renderer.render(now, block.data(), count);
-    for (int sample = 0; sample < count; ++sample)
+    for (int sample = 0; sample < count; ++sample) {
+      assert(std::isfinite(block[2 * sample]) && std::isfinite(block[2 * sample + 1]));
       if (now + sample >= 0) output[now + sample] = block[2 * sample];
+    }
     now += count;
   }
   countAllocations = false;
@@ -467,14 +472,14 @@ void setStraightDeck(Renderer& renderer, int index, int seconds, double ratio = 
   deck.runOn = true;
 }
 
-void clubFilterEnvelope(int rate, FilterMode mode) {
+void clubFilterEnvelope(int rate, FilterMode mode, int deckIndex) {
   const bool highPass = mode == FilterMode::HPF;
   const std::array<float, 4> cutoffs{280, 850, 4000, 18000};
   const float tone = highPass ? 1000.f : 2000.f;
   auto makeRender = [&](bool automated, float cutoff) {
     Renderer renderer(rate);
-    setStraightDeck(renderer, 0, 5);
-    auto& deck = renderer.deck(0);
+    setStraightDeck(renderer, deckIndex, 5);
+    auto& deck = renderer.deck(deckIndex);
     for (int frame = 0; frame < int(deck.left.size()); ++frame)
       deck.left[frame] = deck.right[frame] = sine(frame, tone, rate, .2f);
     if (automated) {
@@ -483,10 +488,11 @@ void clubFilterEnvelope(int rate, FilterMode mode) {
       envelope.values = {280, 280, 850, 850, 4000, 4000, 18000, 18000};
     }
     Vc108RackSettings config;
-    config.decks[0].filterMode = mode;
-    config.decks[0].filterStartHz = cutoff;
-    config.decks[0].filterEndHz = automated ? 18000 : cutoff;
-    config.decks[0].filterEndFrame = 4 * rate;
+    auto& club = config.decks[deckIndex];
+    club.filterMode = mode;
+    club.filterStartHz = cutoff;
+    club.filterEndHz = automated ? 18000 : cutoff;
+    club.filterEndFrame = 4 * rate;
     assert(renderer.setVc108Rack(config));
     renderer.prepare();
     return render(renderer, 4 * rate);
@@ -499,7 +505,128 @@ void clubFilterEnvelope(int rate, FilterMode mode) {
     const double expected = levelAt(reference, rate, tone, start, end);
     assert(std::abs(actual - expected) < .002);
   }
-  std::printf("club %s envelope follows 280/850/4000/18000 Hz plateaus\n", highPass ? "HPF" : "LPF24");
+  std::printf("deck %c club %s envelope follows 280/850/4000/18000 Hz plateaus\n",
+      'A' + deckIndex, highPass ? "HPF" : "LPF24");
+}
+
+void incomingHallLanding(int rate) {
+  const auto makeRender = [&](bool hall, bool impact, bool constantSend = false) {
+    Renderer renderer(rate);
+    setStraightDeck(renderer, 1, 4);
+    auto& deck = renderer.deck(1);
+    for (int frame = 0; frame < int(deck.left.size()); ++frame) {
+      deck.left[frame] = sine(frame, 430, rate, .15f) + sine(frame, 2600, rate, .025f);
+      deck.right[frame] = sine(frame, 470, rate, .13f) + sine(frame, 2600, rate, .025f);
+    }
+    deck.gain.times = {0, .4, .42};
+    deck.gain.values = {0, 0, 1};
+    deck.lowPassHz.times = {0, .6, 1.0};
+    deck.lowPassHz.values = {800, 800, 20000};
+    if (!constantSend) {
+      deck.reverbSend.times = {0, .4, .6, .9, 1.25};
+      deck.reverbSend.values = {0, 0, .65f, .65f, 0};
+    }
+    Vc108RackSettings config;
+    config.unified = true;
+    config.beatSec = .5;
+    config.handoverFrame = rate * 11 / 4;
+    auto& club = config.decks[1];
+    club.filterMode = FilterMode::LPF24;
+    club.filterStartHz = 800;
+    club.filterEndHz = 18000;
+    club.filterEndFrame = rate;
+    club.hallSend = .5f;
+    club.hallReturn = hall ? .25f : 0.f;
+    club.riserImpactEnabled = impact;
+    club.riserImpactFrame = rate * 2 / 5;
+    assert(renderer.setVc108Rack(config));
+    renderer.prepare();
+    return render(renderer, 3 * rate);
+  };
+  const auto dry = makeRender(false, false);
+  const auto wet = makeRender(true, false);
+  const auto landing = makeRender(true, true);
+  const auto held = makeRender(true, false, true);
+  const auto residual = [&](const std::vector<float>& signal, double start, double end) {
+    double power = 0;
+    for (int frame = int(start * rate); frame < int(end * rate); ++frame) {
+      const double diff = signal[frame] - dry[frame];
+      power += diff * diff;
+    }
+    return std::sqrt(power / ((end - start) * rate));
+  };
+  assert(levelAt(landing, rate, 2600, .48, .58) < .002);
+  assert(levelAt(landing, rate, 2600, 1.07, 1.18) > .02);
+  assert(levelAt(landing, rate, 430, 2.6, 2.7) > .14);
+  const double earlyTail = residual(wet, 1.26, 1.35), lateTail = residual(wet, 2.45, 2.55);
+  assert(earlyTail > 1e-3);
+  assert(lateTail < earlyTail * .02);
+  assert(residual(wet, 2.75, 2.95) < 1e-7);
+  assert(residual(held, 2.45, 2.55) > 1e-3);
+  assert(residual(held, 2.75, 2.95) < 1e-7);
+  float largestStep = 0, impactPeak = 0;
+  for (int frame = int(.39 * rate); frame < int(2.95 * rate); ++frame) {
+    largestStep = std::max(largestStep, std::abs(landing[frame] - landing[frame - 1]));
+    if (frame < int(.6 * rate)) impactPeak = std::max(impactPeak, std::abs(landing[frame] - wet[frame]));
+  }
+  assert(largestStep < .03f);
+  assert(impactPeak > .01f);
+  std::printf("incoming LPF24/hall/impact at %d Hz: tail RMS %.6f -> %.8f, largest step %.6f\n",
+      rate, earlyTail, lateTail, largestStep);
+}
+
+void clubTailRetirement(int rate, int deckIndex, bool useHandover) {
+  constexpr double release = 1.0, handover = 1.4;
+  const double boundary = useHandover ? handover : release;
+  const auto makeRender = [&](bool retire) {
+    Renderer renderer(rate);
+    setStraightDeck(renderer, deckIndex, 4);
+    auto& deck = renderer.deck(deckIndex);
+    for (int frame = 0; frame < int(deck.left.size()); ++frame) {
+      deck.left[frame] = sine(frame, 723, rate, .18f);
+      deck.right[frame] = sine(frame, 981, rate, .16f);
+    }
+    const double sendEnd = useHandover ? release : release - .12;
+    deck.gain.times = {0, sendEnd - .03, sendEnd};
+    deck.gain.values = {1, 1, 0};
+    auto& send = deckIndex == 0 ? deck.echoSend : deck.reverbSend;
+    send.times = {0, sendEnd - .03, sendEnd};
+    send.values = {1, 1, 0};
+    deck.stopAt = retire || useHandover ? release : 2.0;
+    Vc108RackSettings config;
+    config.beatSec = .5;
+    if (useHandover) config.handoverFrame = std::lround((retire ? handover : 2.0) * rate);
+    auto& club = config.decks[deckIndex];
+    if (deckIndex == 0) {
+      club.echoSend = club.echoReturn = .8f;
+      club.echoFeedback = .85f;
+    } else {
+      club.hallSend = club.hallReturn = .8f;
+      club.hallFreezeFrame = std::lround((sendEnd - .1) * rate);
+    }
+    assert(renderer.setVc108Rack(config));
+    renderer.prepare();
+    auto pcm = render(renderer, 2 * rate);
+    assert(!retire || deck.finished);
+    assert(renderer.exitGateViolations() == 0);
+    return pcm;
+  };
+  const auto retired = makeRender(true), reference = makeRender(false);
+  const auto peak = [&](const std::vector<float>& pcm, double start, double end) {
+    float result = 0;
+    for (int frame = std::lround(start * rate); frame < std::lround(end * rate); ++frame)
+      result = std::max(result, std::abs(pcm[frame]));
+    return result;
+  };
+  assert(peak(retired, boundary - .13, boundary - .10) > .003f);
+  assert(std::equal(retired.begin(), retired.begin() + std::lround((boundary - .10) * rate), reference.begin()));
+  assert(peak(reference, boundary, boundary + .01) > .003f);
+  assert(peak(retired, boundary - .001, boundary) < 1e-4f);
+  assert(peak(retired, boundary, boundary + .02) == 0.f);
+  assert(std::abs(retired[std::lround(boundary * rate) - 1]) < 1e-7f);
+  std::printf("deck %c %s tail at %d Hz: last 1 ms peak %.8f, boundary residual %.6f without fade\n",
+      'A' + deckIndex, useHandover ? "handover" : "stopAt", rate,
+      peak(retired, boundary - .001, boundary), peak(reference, boundary, boundary + .01));
 }
 
 void transportSelection(int rate) {
@@ -862,6 +989,11 @@ int main() {
     gracefulLoopCarry(rate, true);
     approachRamp(rate, false);
     approachRamp(rate, true);
+    incomingHallLanding(rate);
+    clubFilterEnvelope(rate, FilterMode::LPF24, 1);
+    clubFilterEnvelope(rate, FilterMode::HPF, 1);
+    for (bool useHandover : {false, true}) for (int deckIndex = 0; deckIndex < 2; ++deckIndex)
+      clubTailRetirement(rate, deckIndex, useHandover);
     std::printf("vc108 DSP passed at %d Hz\n", rate);
   }
   constexpr int rate = 48000;
@@ -869,8 +1001,8 @@ int main() {
   transportSelection(rate);
   acousticMetrics(rate);
   automationAndRoll(rate);
-  clubFilterEnvelope(rate, FilterMode::LPF24);
-  clubFilterEnvelope(rate, FilterMode::HPF);
+  clubFilterEnvelope(rate, FilterMode::LPF24, 0);
+  clubFilterEnvelope(rate, FilterMode::HPF, 0);
   loopMicroCrossfade(rate);
   wetMaster(rate);
   benchmark(rate);

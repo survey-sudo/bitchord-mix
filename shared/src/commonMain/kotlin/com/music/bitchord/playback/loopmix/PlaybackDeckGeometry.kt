@@ -42,6 +42,7 @@ object PlaybackDeckGeometry {
             val inTimes = (clock.beatTimes.toList() + listOf(clock.incomingHoldSec))
                 .filter { it <= clock.elementAt }.distinct().sorted()
             if (straightRateMode == StraightRateMode.RATE_ONE) {
+                if (plan.vc108Timing != null) return nativeDeckKnots(plan, clock, sr, outAnalysis, inAnalysis, outTimes, inTimes)
                 return DeckKnots(
                     DoubleArray(outTimes.size) { outTimes[it] * sr },
                     DoubleArray(outTimes.size) { plan.out.loopStart + outTimes[it] },
@@ -232,6 +233,63 @@ object PlaybackDeckGeometry {
             outFrames, outPositionsSec, inFrames, inPositionsSec,
             outGridSource = if (outLoopTracked != null || outStraightTracked != null) GridSource.TRACKED else GridSource.CLOCK,
             inGridSource = inGridSource,
+        )
+    }
+
+    private fun nativeDeckKnots(
+        plan: LoopMix.Plan, clock: LoopMix.Clock, sampleRate: Double,
+        outAnalysis: TrackAnalysis?, inAnalysis: TrackAnalysis?,
+        outTimes: List<Double>, inTimes: List<Double>,
+    ): DeckKnots {
+        val timing = requireNotNull(plan.vc108Timing)
+        val release = clock.releaseAt
+        val approach = timing.approachSeconds
+        val hold = clock.incomingHoldSec
+        val pulse = 60.0 / plan.targetBpm
+        val outCue = plan.out.loopStart
+        val inCue = plan.inn.loopStart
+        fun outNominal(time: Double): Double {
+            val rampTime = minOf(time, approach)
+            val rampAdvance = if (approach > 0) rampTime * (1 + (timing.outgoingRate - 1) * rampTime / (2 * approach)) else 0.0
+            return outCue + rampAdvance + (time - rampTime) * timing.outgoingRate
+        }
+        fun inNominal(time: Double): Double {
+            val after = (time - release).coerceAtLeast(0.0)
+            val settle = minOf(after, timing.incomingTempoSettleSeconds)
+            val advance = if (settle > 0) settle * (timing.incomingRate +
+                (1 - timing.incomingRate) * settle / (2 * timing.incomingTempoSettleSeconds)) else 0.0
+            return inCue + (minOf(time, release) - hold).coerceAtLeast(0.0) * timing.incomingRate + advance + after - settle
+        }
+        fun tracked(
+            enabled: Boolean, analysis: TrackAnalysis?, preferTail: Boolean,
+            from: Double, step: Double, sourceBeat: Double, anchor: Double,
+        ): Map<Double, Double> {
+            if (!enabled || !step.isFinite() || step <= 0.05) return emptyMap()
+            val count = ceil((release - from) / step).toInt() - 1
+            if (count < 2) return emptyMap()
+            val sides = listOf(analysis?.tailBeats?.beats, analysis?.headBeats?.beats)
+            val grid = (if (preferTail) sides else sides.asReversed()).firstNotNullOfOrNull {
+                PlaybackGeometryQualification.trackedBeatsInWindow(it, anchor, count, sourceBeat)
+            } ?: return emptyMap()
+            return (1..count).associate { index -> (from + index * step) to grid[index] }
+        }
+        val outTracked = tracked(timing.trackOutgoingBeats && timing.outgoingLoopSource == null, outAnalysis,
+            true, approach, pulse, plan.out.beatSec, outNominal(approach))
+        val incomingPulses = listOf(1.0, .5, 2.0).minBy { abs(plan.inn.beatSec / timing.incomingRate - pulse * it) }
+        val inStep = pulse * incomingPulses
+        val inTracked = tracked(timing.trackIncomingBeats && timing.incomingLoopSource == null, inAnalysis,
+            false, hold, inStep, plan.inn.beatSec, inCue)
+        fun times(original: List<Double>, tracked: Map<Double, Double>, start: Double): List<Double> =
+            ((if (tracked.isEmpty()) original else original.filter { it <= start || it >= release }) +
+                tracked.keys + listOf(start, release)).distinct().sorted()
+        val out = times(outTimes, outTracked, approach)
+        val inbound = times(inTimes, inTracked, hold)
+        return DeckKnots(
+            out.map { it * sampleRate }.toDoubleArray(), out.map { outTracked[it] ?: outNominal(it) }.toDoubleArray(),
+            inbound.map { it * sampleRate }.toDoubleArray(), inbound.map { inTracked[it] ?: inNominal(it) }.toDoubleArray(),
+            if (outTracked.isEmpty()) GridSource.CLOCK else GridSource.TRACKED,
+            if (inTracked.isEmpty()) GridSource.CLOCK else GridSource.TRACKED,
+            sampleRate.toInt(),
         )
     }
 }

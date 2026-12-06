@@ -70,6 +70,51 @@ class PairPreparerTest {
 
     private val requiredPcm = ConcurrentHashMap<String, Pair<Double, Double>>()
 
+    @Test
+    fun nativeDryPlansBypassCatalogStemGatesButRealStemRequirementsRemainBinding() {
+        for ((native, needsStems) in listOf(true to false, false to false, true to true)) {
+            val scheduler = TestCoroutineScheduler()
+            val dispatcher = StandardTestDispatcher(scheduler)
+            val scope = CoroutineScope(SupervisorJob() + dispatcher)
+            val analyses = mapOf("A" to usableAnalysis("A"), "B" to usableAnalysis("B"))
+            val selected = AtomicBoolean(false)
+            val preparer = PairPreparer(
+                scope = scope,
+                analysisFor = { analyses.getValue(it) },
+                analysisUpdates = MutableSharedFlow(),
+                canUseStems = { false },
+                capabilities = { ChoreoCaps.ALL },
+                songMapFor = { id, a -> SongMaps.fromAnalysis(id, a) },
+                planSelector = TransitionPlanSelector { input ->
+                    assertFalse(input.stemsExpected)
+                    assertTrue(input.preferNoStemVariant)
+                    selected.set(true)
+                    val selection = selectedTestPlan(input, testPlan(), "F1")
+                    selection.copy(transitionPlanV1 = selection.transitionPlanV1!!.let { v1 ->
+                        v1.copy(recipeParams = if (native) mapOf("clubEngine" to 1.0) else emptyMap(),
+                            requiredStems = if (needsStems) v1.requiredStems else emptySet())
+                    })
+                },
+                decodeRegion = ::decodedRegion,
+                separateStems = { _, _, _, _, _, _ -> error("Unavailable live stems must not start inference") },
+                mainDispatcher = dispatcher,
+                fullPreferredWaitMs = 0L,
+            )
+            try {
+                preparer.trigger(PrepRequest(PrepTrack("A", 200.0), PrepTrack("B", 200.0), DjLevel.FESTIVAL, 10.0, 8_000))
+                val ready = AtomicReferenceLatch().await { preparer.state.value?.takeIf { it.state == PrepState.PREPARED } }
+                assertTrue(selected.get())
+                assertNotNull("native=$native needsStems=$needsStems", ready)
+                assertEquals("native=$native needsStems=$needsStems", !native || needsStems, ready!!.useNoStemVariant)
+                assertEquals(0L, ready.timings.stemMsOut)
+                assertEquals(0L, ready.timings.stemMsIn)
+            } finally {
+                preparer.release()
+                scope.cancel()
+            }
+        }
+    }
+
     private fun selectedPlan(input: PlanInput, plan: LoopMix.Plan, prep: ChoreoSessionGlue.Prep, recipeId: String): SelectedPlan {
         val recipe = requireNotNull(RecipeRegistry.byId(recipeId))
         val bounds = LoopMixSession.decodeRequirements(plan, input.sampleRate, input.outAnalysis, input.inAnalysis, level = input.djLevel)

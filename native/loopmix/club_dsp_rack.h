@@ -487,6 +487,8 @@ class ClubRiserImpactUnit {
     const int key = std::clamp(pitchClass, 0, 11);
     rootHz_ = 261.62556f * std::exp2(float(key) / 12.f);
     levelSlew_ = follow(.035f, rate);
+    impactFrames_ = std::max(1, int(std::lround(kImpactSeconds * rate)));
+    impactFadeFrames_ = std::max(1, int(std::lround(.020f * rate)));
     impactPitchDecay_ = std::exp(std::log(kImpactEndHz / kImpactStartHz) / (kImpactSeconds * rate));
     impactEnvDecay_ = std::exp(-4.605f / (kImpactSeconds * rate));
     reset();
@@ -578,15 +580,19 @@ class ClubRiserImpactUnit {
       if ((sample_ & 15) == 0) {
         setStep(impactHz_, rate_, impactStepSin_, impactStepCos_);
       }
+      impact = impactSin_ * impactEnv_ * .85f;
+      const int remaining = impactFrames_ - 1 - impactSamples_;
+      if (remaining < impactFadeFrames_) {
+        impact *= float(.5 * (1 - std::cos(kPi * remaining / impactFadeFrames_)));
+      }
       rotate(impactSin_, impactCos_, impactStepSin_, impactStepCos_);
       if ((sample_ & 255) == 0) {
         const float norm = 1.5f - .5f * (impactSin_ * impactSin_ + impactCos_ * impactCos_);
         impactSin_ *= norm; impactCos_ *= norm;
       }
-      impact = impactSin_ * impactEnv_ * .85f;
       impactHz_ *= impactPitchDecay_;
       impactEnv_ *= impactEnvDecay_;
-      if (++impactSamples_ >= int(std::lround(kImpactSeconds * rate_))) {
+      if (++impactSamples_ >= impactFrames_) {
         impactActive_ = false; impactEnv_ = 0.f;
       }
     }
@@ -639,7 +645,7 @@ class ClubRiserImpactUnit {
   float toneSin_ = 0, toneCos_ = 1, toneStepSin_ = 0, toneStepCos_ = 1;
   float toneSin2_ = 0, toneCos2_ = 1, toneStepSin2_ = 0, toneStepCos2_ = 1;
   bool impactActive_ = false;
-  int impactSamples_ = 0;
+  int impactSamples_ = 0, impactFrames_ = 0, impactFadeFrames_ = 1;
   float impactEnv_ = 0, impactHz_ = kImpactStartHz, impactPitchDecay_ = 1, impactEnvDecay_ = 1;
   float impactSin_ = 0, impactCos_ = 1, impactStepSin_ = 0, impactStepCos_ = 1;
   bool levelPrimed_ = false;

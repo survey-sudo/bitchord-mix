@@ -27,6 +27,7 @@ constexpr double kWetHpfQ = 0.7071067811865476;
 constexpr double kPi = 3.14159265358979323846;
 /** Bounded fallback wet-retirement window when no send/gain geometry exists. Ends at stopAt, so it adds no handoff delay. */
 constexpr double kWetRetireFallbackSeconds = 1.0;
+constexpr double kClubWetRetireSeconds = .100;
 constexpr double kNoRetire = 1e18;
 
 inline int loopSeamSamples(double sampleRate, double seamMs) {
@@ -1095,7 +1096,7 @@ void Renderer::prepare() {
       deck.echo.lpL = deck.echo.lpR = 0.f;
     }
     deck.reverb.wetHpf.reset();
-    // Reverb tails die at the session boundary (buffers keep their size).
+    // Clear legacy reverb history before starting a new session.
     if (!deck.reverb.combL0.empty()) {
       std::fill(deck.reverb.combL0.begin(), deck.reverb.combL0.end(), 0.f);
       std::fill(deck.reverb.combL1.begin(), deck.reverb.combL1.end(), 0.f);
@@ -1333,6 +1334,13 @@ void Renderer::mixVc108Returns(int64_t frame, int frames) {
   const double beatOne = incomingDeck.knotTimes.empty() ? 0 :
       (incomingDeck.heldStartup ? incomingDeck.activeStartFrame : incomingDeck.knotTimes.front()) / sampleRate_;
   const double gridBeatOne = beatPosAt(beatOne);
+  const double outputDelay = double(vc108Limiter_.latencyFrames()) / sampleRate_;
+  std::array<double, 2> wetEnd;
+  for (int index = 0; index < 2; ++index) {
+    const double end = vc108Config_.handoverFrame >= 0 ?
+        double(vc108Config_.handoverFrame) / sampleRate_ : decks_[index].stopAt;
+    wetEnd[index] = end < 1e15 ? end - outputDelay : kNoRetire;
+  }
   float faderScale = 1;
   for (int sample = 0; sample < frames; ++sample) {
     const double time = double(frame + sample) / sampleRate_;
@@ -1358,15 +1366,23 @@ void Renderer::mixVc108Returns(int64_t frame, int frames) {
       const auto& config = vc108Config_.decks[index];
       const auto& input = vc108Deck_[index][sample];
       auto& fx = vc108Fx_[index];
-      const float dryGain = input.sendPower > 0.f ? std::sqrt(1.f - kWetBusCeilingLinear * input.sendPower) : 1.f;
-      dry = dry + input.dry * (dryGain * faderScale);
-      wet = wet + input.auxWet;
-      if (config.echoReturn > 0)
-        wet = wet + fx.echo.process(input.echoSend, beat * config.echoBeats, config.echoFeedback) * config.echoReturn;
-      if (config.hallReturn > 0) {
-        const bool freeze = config.hallFreezeFrame >= 0 && frame + sample >= config.hallFreezeFrame;
-        wet = wet + fx.hall.process(input.hallSend, freeze, 0, beat) * config.hallReturn;
+      float retire = 0.f;
+      vc108::Stereo returns;
+      if (config.echoReturn > 0 || config.hallReturn > 0) {
+        retire = wetRetireMul(time, wetEnd[index] - kClubWetRetireSeconds, wetEnd[index]);
+        if (retire > 0.f) {
+          if (config.echoReturn > 0)
+            returns = fx.echo.process(input.echoSend, beat * config.echoBeats, config.echoFeedback) * config.echoReturn;
+          if (config.hallReturn > 0) {
+            const bool freeze = config.hallFreezeFrame >= 0 && frame + sample >= config.hallFreezeFrame;
+            returns = returns + fx.hall.process(input.hallSend, freeze, 0, beat) * config.hallReturn;
+          }
+        }
       }
+      const float sendPower = std::max(input.legacySendPower, input.sendPower * retire * retire);
+      const float dryGain = sendPower > 0.f ? std::sqrt(1.f - kWetBusCeilingLinear * sendPower) : 1.f;
+      dry = dry + input.dry * (dryGain * faderScale);
+      wet = wet + input.auxWet + returns * retire;
     }
     wet = wet * (1.f - kWetKickDuckLinear * wetKick_);
     const auto dot = [](vc108::Stereo a, vc108::Stereo b) { return a.left * b.left + a.right * b.right; };
@@ -2426,7 +2442,7 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
       if (vc108Active_) {
         auto& sample = vc108Deck_[index][n];
         const float legacySend = std::clamp(std::max(send * deck.echo.wet, revSend * deck.reverb.wet), 0.f, 1.f);
-        sample.sendPower = std::max(sample.sendPower, legacySend * legacySend);
+        sample.legacySendPower = legacySend * legacySend;
         sample.auxWet = {wetL * echoMul + flangeL * g + revL * revMul + impOutL * cancel,
                          wetR * echoMul + flangeR * g + revR * revMul + impOutR * cancel};
         const int64_t clock = frame + n;

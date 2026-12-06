@@ -332,11 +332,6 @@ internal class LoopMixDriver(
         if (host.outgoingAnalysis.bpm <= 0) host.outgoingAnalysis = host.outgoingAnalysis.copy(bpm = plan.out.bpm)
         if (host.incomingAnalysis.bpm <= 0) host.incomingAnalysis = host.incomingAnalysis.copy(bpm = plan.inn.bpm)
         host.tailDurationMs = RetireGuard.loopTailMs(plan.exitTailSeconds)
-        Log.d(
-            TAG,
-            "loop mix cleanup: incoming ${"%+.2f".format(Locale.ROOT, session.alignedErrorMs)}ms " +
-                "against the deck at the handover",
-        )
         state.loopScript?.let { script ->
             val counts = MixDebug.counts()
             Log.i("AutomixScript", TransitionMoves.scriptJson(script, counts[0], counts[1], counts[2]))
@@ -352,7 +347,12 @@ internal class LoopMixDriver(
         host.handoverHeardMs = heardValidSec?.let { (it * 1000).roundToLong() } ?: -1L
         host.handoverTargetMs = targetMs
         val driftMs = incomingNow?.let { ((targetSec - it) * 1000).roundToLong() }
-        if (!wasIncomingStarted || (driftMs != null && abs(driftMs) > 150L)) {
+        val playerDriftMs = targetMs - into!!.currentPosition
+        val clockDrifted = driftMs != null && abs(driftMs) > 150L
+        // A restarted AudioTrack can briefly publish an old timestamp even when
+        // ExoPlayer has caught up. Seek only when both clocks confirm real drift.
+        val recoverySeek = !wasIncomingStarted || (clockDrifted && abs(playerDriftMs) > 150L)
+        if (recoverySeek) {
             val reason = if (wasIncomingStarted) "loop-handover-drift-recovery" else "loop-handover-unstarted-recovery"
             host.lastCompleteReason = reason
             AutomixTelemetry.event(
@@ -362,12 +362,13 @@ internal class LoopMixDriver(
                     "expectedHandoverMs" to expectedHandoverMs,
                     "actualHeardMs" to host.handoverHeardMs, "targetMs" to targetMs,
                     "driftMs" to driftMs,
+                    "playerDriftMs" to playerDriftMs,
                 ),
             )
             host.internalHandoverSeek = true
             host.suppressScrubUntilMs = host.nowMs() + 1_200L
             try {
-                into!!.seekTo(targetMs.coerceAtLeast(0L))
+                into.seekTo(targetMs.coerceAtLeast(0L))
             } finally {
                 host.internalHandoverSeek = false
             }
@@ -382,9 +383,17 @@ internal class LoopMixDriver(
             return
         }
         if (m >= session.clock.releaseAt) AutoMixVisualFeed.complete(host.visualGeneration)
-        if (wasIncomingStarted && incomingNow != null) session.recordAligned(incomingNow - targetSec)
         state.loopAlignJob?.cancel()
         state.loopAlignJob = null
+        // Seeking invalidates the sink snapshot above. Read the player's new
+        // position; also use it when the sink timestamp alone proved stale.
+        val alignedNow = if (recoverySeek || clockDrifted) into.currentPosition / 1000.0 else incomingNow
+        if (alignedNow != null) session.recordAligned(alignedNow - targetSec)
+        Log.d(
+            TAG,
+            "loop mix cleanup: incoming ${"%+.2f".format(Locale.ROOT, session.alignedErrorMs)}ms " +
+                "against the deck at the handover",
+        )
         host.outgoing?.volume = 0f
         captureLoopExitObservation(session)
         session.outPort?.disarm()

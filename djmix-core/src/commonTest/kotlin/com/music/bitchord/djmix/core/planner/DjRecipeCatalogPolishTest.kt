@@ -336,7 +336,8 @@ class DjRecipeCatalogPolishTest {
             section(16, 24, SectionType.BUILD, 0.75f),
             section(24, 120, SectionType.CHORUS, 0.90f),
         )))
-        val request = PlannerRequest(1L, out, inn, djLevel = DjLevel.FESTIVAL, positionMs = 0L, preferNoStemVariant = true)
+        // F3 is a real stem shuffle; placement tests must provide its stem resources.
+        val request = PlannerRequest(1L, out, inn, djLevel = DjLevel.FESTIVAL, positionMs = 0L, preferNoStemVariant = false)
         val recipe = BuiltInRecipeCatalog.F3
         val plan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.plan(request, listOf(recipe))).value
         assertEquals(16L * barMs, plan.frozenEntryMs)
@@ -457,9 +458,11 @@ class DjRecipeCatalogPolishTest {
             listOf(BuiltInRecipeCatalog.fromRecipeV2(requireNotNull(RecipeRegistry.builtIn("F12")))),
         )
         for (catalog in catalogs) {
+            assertIs<MixOutcome.Refused>(PairPlanner.plan(
+                PlannerRequest(1L, out, inn, djLevel = DjLevel.FESTIVAL, positionMs = 0L, preferNoStemVariant = true), catalog))
             val matched = assertIs<MixOutcome.Ok<TransitionPlanV1>>(
                 PairPlanner.plan(
-                    PlannerRequest(1L, out, inn, djLevel = DjLevel.FESTIVAL, positionMs = 0L, preferNoStemVariant = true),
+                    PlannerRequest(1L, out, inn, djLevel = DjLevel.FESTIVAL, positionMs = 0L, preferNoStemVariant = false),
                     catalog,
                 ),
             )
@@ -468,6 +471,7 @@ class DjRecipeCatalogPolishTest {
             assertFalse(move.beatMatched)
             assertTrue(move.nativeDrop)
             assertEquals(1.0, move.incomingRate)
+            assertTrue(matched.value.requiredStems.any { it.stem == com.music.bitchord.djmix.core.contracts.StemKind.DRUMS })
         }
 
         val matchedOut = dropSectionTrack("out-matched", 124.0)
@@ -475,7 +479,7 @@ class DjRecipeCatalogPolishTest {
         for (catalog in catalogs) {
             val ok = assertIs<MixOutcome.Ok<TransitionPlanV1>>(
                 PairPlanner.plan(
-                    PlannerRequest(1L, matchedOut, matchedIn, djLevel = DjLevel.FESTIVAL, positionMs = 0L, preferNoStemVariant = true),
+                    PlannerRequest(1L, matchedOut, matchedIn, djLevel = DjLevel.FESTIVAL, positionMs = 0L, preferNoStemVariant = false),
                     catalog,
                 ),
             ).value

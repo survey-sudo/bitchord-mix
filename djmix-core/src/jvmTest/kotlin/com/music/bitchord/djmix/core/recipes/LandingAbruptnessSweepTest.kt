@@ -35,6 +35,9 @@ class LandingAbruptnessSweepTest {
             curves.fader(deck).let { add(Lane("$d.GAIN", it.timesSec, it.values, false)) }
             curves.rackLanes(deck).forEach { add(Lane("$d.${it.kind}", it.timesSec, it.values, false)) }
             curves.filterLane(deck)?.let { add(Lane("$d.${it.kind}", it.timesSec, it.values, true)) }
+            if (deck == DeckTarget.IN) curves.incomingLandingSend(curves.tailEnd)?.let {
+                add(Lane("$d.${it.kind}", it.timesSec, it.values, false))
+            }
             curves.stemShuffle(deck).forEach { add(Lane("$d.${it.kind}", it.timesSec, it.values, false)) }
             curves.drumTrade(deck)?.let { add(Lane("$d.DRUM_TRADE", it.timesSec, it.values, false)) }
         }

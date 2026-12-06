@@ -156,25 +156,27 @@ object ChoreoGuard {
         checkLoopBounds(script)?.let { return it }
         checkFxParams(script.fxParams, plan)?.let { return it }
 
-        val releaseSec = (if (script.vc108Rack?.incoming?.tempoRamp != null) script.renderGeometry?.handoverMixSec else null)
-            ?: plan.overlapDurationMs / 1000.0
+        val releaseSec = plan.overlapDurationMs / 1000.0
+        val handoverSec = script.renderGeometry?.handoverMixSec ?: releaseSec
         val outStopSec = script.renderGeometry?.out?.stopAtMixSec
             ?: (script.outRegion.stopAtMixMs ?: plan.overlapDurationMs) / 1000.0
-        if (outStopSec < plan.overlapDurationMs / 1000.0 - 1e-6) {
+        if (outStopSec < releaseSec - 1e-6) {
             return "OUT stopAtMix (${outStopSec}s) precedes release (${releaseSec}s)"
         }
 
-        return checkExecutionLanes(script, releaseSec, outStopSec, requireStemsOnStemLanes,
-            if (swapsBass && script.vc108Rack?.outgoing?.lanes.isNullOrEmpty()) plan.barDurationMs / 4000.0 else null)
+        return checkExecutionLanes(script, handoverSec, outStopSec, requireStemsOnStemLanes,
+            if (swapsBass && script.vc108Rack?.outgoing?.lanes.isNullOrEmpty()) plan.barDurationMs / 4000.0 else null,
+            dryReleaseSec = releaseSec)
     }
 
     /** Checks native lane/boundary invariants without inventing a plan for serialized replay. */
     internal fun checkExecutionLanes(
         script: TransitionScriptV1,
-        releaseSec: Double,
+        handoverSec: Double,
         outStopSec: Double,
         requireStemsOnStemLanes: Boolean = true,
         bassBeatSec: Double? = null,
+        dryReleaseSec: Double = handoverSec,
     ): String? {
         val seenKeys = HashSet<Pair<DeckTarget, EnvelopeKind>>(script.envelopes.size)
         val outLanes = LinkedHashMap<EnvelopeKind, EnvelopeLane>()
@@ -190,12 +192,12 @@ object ChoreoGuard {
         val outGain = outLanes[EnvelopeKind.GAIN] ?: return "Missing OUT GAIN envelope lane"
         val inGain = inLanes[EnvelopeKind.GAIN] ?: return "Missing IN GAIN envelope lane"
 
-        checkBoundaryNeutrality(outLanes, inLanes, outGain, inGain, releaseSec, outStopSec)?.let {
+        checkBoundaryNeutrality(outLanes, inLanes, outGain, inGain, dryReleaseSec, handoverSec, outStopSec)?.let {
             return it
         }
 
         if (bassBeatSec != null) {
-            checkBassClash(outLanes, inLanes, releaseSec, bassBeatSec)?.let {
+            checkBassClash(outLanes, inLanes, dryReleaseSec, bassBeatSec)?.let {
                 return it
             }
         }
@@ -283,6 +285,7 @@ object ChoreoGuard {
         outGain: EnvelopeLane,
         inGain: EnvelopeLane,
         releaseSec: Double,
+        handoverSec: Double,
         outStopSec: Double,
     ): String? {
         for ((kind, lane) in outLanes) {
@@ -320,13 +323,13 @@ object ChoreoGuard {
         }
 
         for ((kind, lane) in inLanes) {
-            val atRelease = evaluateLaneAt(lane, releaseSec)
+            val atRelease = evaluateLaneAt(lane, handoverSec)
             val lastVal = lane.values.last()
             if (!isNeutral(kind, atRelease) || !isNeutral(kind, lastVal)) {
-                return "IN $kind not neutral at handover release=${releaseSec}s (atRelease=$atRelease, last=$lastVal)"
+                return "IN $kind not neutral at handover=${handoverSec}s (atHandover=$atRelease, last=$lastVal)"
             }
-            if (lane.timesSec.last() > releaseSec + 1e-6) {
-                return "IN $kind extends past release=${releaseSec}s (${lane.timesSec.last()})"
+            if (lane.timesSec.last() > handoverSec + 1e-6) {
+                return "IN $kind extends past handover=${handoverSec}s (${lane.timesSec.last()})"
             }
         }
         return null

@@ -858,6 +858,8 @@ internal class FadeExecutionDriver(private val host: FadeExecutionDriverHost) {
      */
     fun driveFade() {
         with(host) {
+            // A stale tick after finish/bail must never re-enable released sends.
+            if (!isFading()) return
             val out = outgoing ?: return bail()
             val player = incoming ?: return bail()
             val span = this@FadeExecutionDriver.effectiveFadeSpan(player)
@@ -967,6 +969,7 @@ internal class FadeExecutionDriver(private val host: FadeExecutionDriverHost) {
             val visualTime = progress * wallSpan / 1000.0
             if (!handedOff && (progress >= render.handoffAt || (outRemaining != null && outRemaining <= HANDOFF_GUARD_MS))) {
                 this@FadeExecutionDriver.handOff(out, player, visualTime, visualEnd)
+                if (!isFading()) return
             }
             AutoMixVisualFeed.advance(visualGeneration, visualTime, visualEnd)
             if (progress >= 1f) AutoMixVisualFeed.complete(visualGeneration)
@@ -1008,18 +1011,17 @@ internal class FadeExecutionDriver(private val host: FadeExecutionDriverHost) {
             // player's own silenced audio, so that player is kept until its tail
             // has been heard out.
             val tailDone = !render.echo || incomingHeard >= echoTailEnd
-            // vc77: progress is the max of the two sides, so it can reach 1 while
-            // the incoming sink is still mid-blend and would strand its filter.
-            // Unless the outgoing file is about to EOF (where waiting would cut
-            // it off), completion needs the incoming side caught up too; when it
-            // is about to EOF the clamp below puts both sides at 1.0 full-band.
+            // A's clock can finish the faders early, but cannot finish B's room
+            // release. Like its filters, B's landing follows its own media clock
+            // plus sink lead. Keep riding it after A EOF rather than clamping dry.
             val outAboutToEof = outRemaining != null && outRemaining <= HANDOFF_GUARD_MS
-            val incomingReady = incomingAt >= 0.999f
+            val eofCanComplete = outAboutToEof && !render.incomingArrival
+            val incomingReady = incomingAt >= (if (render.incomingArrival) 1f else 0.999f)
             val done = settingSwitchedOff ||
-                (progress >= 1f && tailDone && (incomingReady || outAboutToEof))
+                (progress >= 1f && tailDone && (incomingReady || eofCanComplete))
             // vc77 hang bound: progress==1 blocked by incomingReady while the
-            // incoming player sits in STATE_BUFFERING and the outgoing file is
-            // not near EOF. After FADING_STALL_BAIL_MS of
+            // incoming player sits in STATE_BUFFERING, including after A EOF
+            // when B still owns a landing release. After FADING_STALL_BAIL_MS of
             // continuous buffering, force-bail through the existing
             // abnormal-exit path (survivor kept, its filters reopened only by
             // finish() once the retiree is silent — Seam A). A pause parks in
@@ -1028,7 +1030,7 @@ internal class FadeExecutionDriver(private val host: FadeExecutionDriverHost) {
             if (!done) {
                 val now = nowMs()
                 val buffering = player.playbackState == Player.STATE_BUFFERING
-                val blockedAtOne = progress >= 1f && !incomingReady && !outAboutToEof && buffering
+                val blockedAtOne = progress >= 1f && !incomingReady && !eofCanComplete && buffering
                 if (blockedAtOne) {
                     if (fadingStallSinceMs == 0L) fadingStallSinceMs = now
                 } else {
@@ -1036,7 +1038,7 @@ internal class FadeExecutionDriver(private val host: FadeExecutionDriverHost) {
                 }
                 if (fadingStallSinceMs != 0L) {
                     val stalledMs = now - fadingStallSinceMs
-                    if (CoordinatorDecisions.fadingStallShouldBail(stalledMs, progress >= 1f, incomingReady, outAboutToEof, buffering)) {
+                    if (CoordinatorDecisions.fadingStallShouldBail(stalledMs, progress >= 1f, incomingReady, eofCanComplete, buffering)) {
                         fadingStallSinceMs = 0L
                         AutomixTelemetry.event(
                             "mix.stall.forceBail",
@@ -1059,10 +1061,10 @@ internal class FadeExecutionDriver(private val host: FadeExecutionDriverHost) {
                 // Clamp both sides to progress 1 before teardown: a stranded
                 // incoming filter otherwise survives into the next blend at a
                 // parked cutoff.
-                if (progress >= 1f) {
+                if (progress >= 1f && (!render.incomingArrival || incomingReady)) {
                     fadeCurves.rideFilters(render, 1f, 1f)
                 } else {
-                    // Abnormal exit (setting switched off) before progress 1:
+                    // Setting switched off before the incoming landing finished:
                     // defer survivor-only recovery to finish() once the retiree
                     // is silent; the spare filter is left untouched.
                     survivorRecoveryPending = true

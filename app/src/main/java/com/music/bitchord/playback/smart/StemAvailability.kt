@@ -387,8 +387,9 @@ internal class NpuAndStemBridge(
         }
     }
 
-    /** Whether v2 stems are enabled and allowed on this device and analyzer isn't stopped/thermal-throttled. */
-    fun canUseStems(): Boolean = AutomixV2Stems.enabled && canUseV2Stems() && !isStopped() && !isOverheated()
+    /** Live planning must only promise stems that can finish inside the preparation budget. */
+    fun canUseStems(): Boolean = AutomixV2Stems.enabled && canUseV2Stems() && !isStopped() && !isOverheated() &&
+        liveStemBackendAvailable(selectInferenceBackend("stems"))
 
     /**
      * djmix25 windowed-stem gate (P1.5): only non-low-RAM devices with
@@ -423,3 +424,11 @@ internal class NpuAndStemBridge(
         const val NPU_SETUP_RETRY_SLOW_MS = 5 * 60_000L
     }
 }
+
+/**
+ * vc120 phone: CPU SCNet takes 27–36 s per deck against an 18 s compute deadline.
+ * Keep CPU separation available to offline/cache consumers, but never start these
+ * guaranteed timeouts for live AutoMix. Backend selection is cheap and opens no session.
+ */
+internal fun liveStemBackendAvailable(backend: InferenceBackend): Boolean =
+    backend !is CpuOrtBackend && backend.isAvailable()

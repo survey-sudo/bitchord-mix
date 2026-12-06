@@ -221,7 +221,11 @@ object LoopMix {
         val outgoingLoopSource: ClosedFloatingPointRange<Double>? = null,
         val incomingLoopSource: ClosedFloatingPointRange<Double>? = null,
         val incomingLoopReleaseSec: Double? = null,
-        val incomingRate: Double = 1.0)
+        val incomingRate: Double = 1.0,
+        val landingTailEndSec: Double? = null,
+        val trackOutgoingBeats: Boolean = false,
+        val trackIncomingBeats: Boolean = false,
+        val incomingTempoSettleSeconds: Double = 0.0)
 
     data class Plan(
         val out: Pick,

@@ -1,17 +1,20 @@
 package com.music.bitchord.playback.djmix
 
 import com.music.bitchord.djmix.core.contracts.AnalysisLevel
+import com.music.bitchord.djmix.core.contracts.DeckRenderSetupV1
 import com.music.bitchord.djmix.core.contracts.DjLevel as CoreDjLevel
 import com.music.bitchord.djmix.core.contracts.DjTechnique
 import com.music.bitchord.djmix.core.contracts.MixOutcome
 import com.music.bitchord.djmix.core.contracts.PhraseBoundaryV3
 import com.music.bitchord.djmix.core.contracts.SectionType
+import com.music.bitchord.djmix.core.contracts.SharedTempoGlide
 import com.music.bitchord.djmix.core.contracts.SongStructureV3
 import com.music.bitchord.djmix.core.contracts.StructureSectionV3
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.djmix.core.contracts.TransitionGeometry
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.contracts.TransitionScriptV1
+import com.music.bitchord.djmix.core.contracts.Vc108Choreography
 import com.music.bitchord.djmix.core.planner.BuiltInRecipeCatalog
 import com.music.bitchord.djmix.core.planner.PairPlanner
 import com.music.bitchord.djmix.core.planner.PlannerRequest
@@ -19,18 +22,23 @@ import com.music.bitchord.djmix.core.recipes.RecipeInterpreter
 import com.music.bitchord.djmix.core.recipes.RecipeRegistry
 import com.music.bitchord.djmix.core.recipes.ScriptExecutionGuard
 import com.music.bitchord.playback.loopmix.LoopRegion
+import com.music.bitchord.playback.loopmix.GridSource
 import com.music.bitchord.playback.loopmix.PlaybackDeckGeometry
 import com.music.bitchord.playback.loopmix.PlaybackGeometryQualification
 import com.music.bitchord.playback.smart.EnergySample
+import com.music.bitchord.playback.smart.BeatSide
 import com.music.bitchord.playback.smart.LoopMix
 import com.music.bitchord.playback.smart.TrackAnalysis
 import com.music.bitchord.playback.smart.choreo.DjLevel as SharedDjLevel
 import com.music.bitchord.playback.smart.choreo.PlaybackChoreoPreparation
 import kotlin.math.abs
 import kotlin.math.ceil
+import kotlin.math.PI
 import kotlin.math.roundToLong
+import kotlin.math.sin
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -77,6 +85,121 @@ class PlaybackPlanConcretizerDropAndLoopTest {
     @Test
     fun festivalMidpointSurvivesConcretizationAndFrozenCompilation() {
         assertClubEngineClock(140.0, 150.0, CoreDjLevel.FESTIVAL, SharedDjLevel.FESTIVAL, DjTechnique.DROP_SWAP)
+    }
+
+    @Test fun foldedNativeDriftingGridsSurviveEightAndSixteenBarBlends() {
+        for (bars in listOf(8, 16)) for (inBeat in listOf(.25, 1.0)) {
+            val release = bars * 2.0 + 2.0
+            val outCue = 160.0
+            val inCue = 16.0
+            val hold = 2.0
+            val pulse = .5
+            val outRate = .99
+            val inRate = 1.01
+            val outNativeBeat = pulse * outRate
+            val inNativeBeat = inBeat * inRate
+            val approachAdvance = hold * (1 + outRate) / 2
+            val anchor = outCue + approachAdvance
+            fun side(start: Double, step: Double, span: Double, sign: Double): BeatSide {
+                val count = ceil(span / step).toInt()
+                val beats = (0..count).map { index ->
+                    start + index * step + sign * .027 * sin(2 * PI * index * step / span)
+                }
+                return BeatSide(beats, beats.filterIndexed { index, _ -> index % 4 == 0 }, 60 / step, .95)
+            }
+            val outBeatSide = side(anchor, outNativeBeat, (release - hold) * outRate, 1.0)
+            val inBeatSide = side(inCue, inNativeBeat, (release - hold) * inRate, -1.0)
+            val outgoing = legacyTrack("out", 60 / outNativeBeat).copy(tailBeats = outBeatSide)
+            val incoming = legacyTrack("in", 60 / inNativeBeat).copy(headBeats = inBeatSide)
+            fun pick(cue: Double, beat: Double) = LoopMix.Pick(cue, cue, 0, beat, 60 / beat, 0.0, LoopMix.Check.MASK)
+            val timing = LoopMix.Vc108Timing(release, outRate, hold, incomingSettleSeconds = 1.0,
+                incomingRate = inRate, landingTailEndSec = release + 3, trackOutgoingBeats = true,
+                trackIncomingBeats = true, incomingTempoSettleSeconds = 1.0)
+            val plan = LoopMix.Plan(pick(outCue, outNativeBeat), pick(inCue, inNativeBeat), 1.0, 1,
+                bars - 2, 1, bars, outLoops = false, inLoops = false, nativeIncoming = true,
+                targetBpmOverride = 120.0, incomingHoldSec = hold, vc108Timing = timing)
+            val clock = LoopMix.Clock(plan)
+            val stop = release + .05
+            val level = SharedDjLevel.CLUB
+            val knots = PlaybackDeckGeometry.buildDeckKnots(plan, clock, sampleRate, outgoing, incoming,
+                true, stop, outRate, StraightRateMode.RATE_ONE, level)
+            assertEquals(GridSource.TRACKED, knots.outGridSource)
+            assertEquals(GridSource.TRACKED, knots.inGridSource)
+            val bounds = PlaybackGeometryQualification.decodeRequirements(plan, sampleRate, outgoing, incoming,
+                StraightRateMode.RATE_ONE, level)
+            val outRegion = region(bounds.outFrom, bounds.outTo)
+            val inRegion = region(bounds.inFrom, bounds.inTo)
+            assertNull(PlaybackGeometryQualification.preparedCoverageRefusal(plan, sampleRate, outRegion, inRegion,
+                outgoing, bounds, incoming))
+            val raw = CanonicalGeometryBuilder.canonicalGeometry(plan, clock, knots, outRegion, inRegion,
+                sampleRate, 1f, highQuality = true, outStopAtSec = stop)
+            val glide = SharedTempoGlide(120.0, outRate, inRate, hold, 1.0)
+            val move = Vc108Choreography(DjTechnique.PHRASE_BLEND, outRate, approachSeconds = hold, incomingRate = inRate,
+                tempoGlide = glide, beatMatched = true)
+            val frozen = TransitionPlanV1(planId = "drift", generation = 1, outTrackId = "out", inTrackId = "in",
+                djLevel = CoreDjLevel.CLUB, geometry = TransitionGeometry.STRAIGHT, frozenExitMs = 160_000,
+                frozenEntryMs = 16_000, swapDownbeatMs = 160_000 + (hold * 1000 + bars * 1000).roundToLong(),
+                overlapDurationMs = (release * 1000).roundToLong(), barDurationMs = 2000,
+                recipeId = "S2", recipeName = "Phrase Blend", choreography = move,
+                recipeParams = mapOf("clubEngine" to 1.0, "incomingHoldSec" to hold))
+            val geometry = RecipeInterpreter.freezeVc108DeckRates(frozen, raw, sampleRate)
+            fun check(deck: DeckRenderSetupV1, rate: Double, step: Double, beats: List<Double>) {
+                for (index in 1 until deck.knotFrames.size) {
+                    val start = deck.knotFrames[index - 1] / sampleRate
+                    val end = deck.knotFrames[index] / sampleRate
+                    if (start >= hold && end <= release) {
+                        val slope = (deck.knotPositions[index] - deck.knotPositions[index - 1]) /
+                            (deck.knotFrames[index] - deck.knotFrames[index - 1])
+                        assertTrue(slope in (rate * .975 - 1e-8)..(rate * 1.025 + 1e-8))
+                    }
+                    if (end > hold && end < release) {
+                        val target = beats[((end - hold) / step).roundToLong().toInt()]
+                        assertEquals(target, deck.regionStartSec + deck.knotPositions[index] / sampleRate, .0001)
+                    }
+                }
+            }
+            check(geometry.out, outRate, pulse, outBeatSide.beats)
+            check(geometry.inbound, inRate, inBeat, inBeatSide.beats)
+            assertEquals(geometry.inbound.knotPositions.first(), geometry.inbound.knotPositions[1])
+            assertEquals(raw.out.knotPositions.first(), geometry.out.knotPositions.first())
+            val baseHandover = inCue + (release - hold) * inRate + (1 + inRate) / 2 + clock.elementAt - release - 1
+            assertEquals(baseHandover + geometry.handoverMixSec - clock.elementAt, geometry.handoverTrackSec, 1.0 / sampleRate)
+            val (outRef, inRef) = CanonicalGeometryBuilder.canonicalRegionRefs("out", "in", outRegion, inRegion,
+                sampleRate, geometry)
+            val script = RecipeInterpreter.compileFrozen(assertNotNull(RecipeRegistry.builtIn("S2")), frozen, geometry, outRef, inRef)
+            assertIs<MixOutcome.Ok<TransitionScriptV1>>(script, "bars=$bars, incoming beat=$inBeat: $script")
+        }
+    }
+
+    @Test fun decodeIncludesExtendedLandingAndClampsAtIncomingEof() {
+        val release = 16.0
+        val cue = 10.0
+        val out = LoopMix.Pick(160.0, 160.0, 0, 1.25, 48.0, 0.0, LoopMix.Check.MASK)
+        val inn = LoopMix.Pick(cue, cue, 0, .3125, 192.0, 0.0, LoopMix.Check.MASK)
+        val timing = LoopMix.Vc108Timing(release, 1.0, 0.0, landingTailEndSec = release + 10.0)
+        val plan = LoopMix.Plan(out, inn, 1.0, 1, 2, 1, 4, outLoops = false, inLoops = false,
+            nativeIncoming = true, targetBpmOverride = 48.0, vc108Timing = timing)
+        val outgoing = legacyTrack("out", 48.0)
+        val incoming = legacyTrack("in", 192.0)
+        fun bounds(inAnalysis: TrackAnalysis) = PlaybackGeometryQualification.decodeRequirements(plan, sampleRate,
+            outgoing, inAnalysis, StraightRateMode.RATE_ONE, SharedDjLevel.FESTIVAL)
+        assertTrue(bounds(incoming).inTo >= cue + release + 10.025 - 1e-9)
+        val short = incoming.copy(duration = cue + release + 7.0)
+        val clamped = bounds(short)
+        assertEquals(short.duration, clamped.inTo)
+        assertNull(PlaybackGeometryQualification.preparedCoverageRefusal(plan, sampleRate,
+            region(clamped.outFrom, clamped.outTo), region(clamped.inFrom, clamped.inTo), outgoing, clamped, short))
+        assertTrue(PlaybackGeometryQualification.coversPreparedIncoming(plan, sampleRate,
+            region(clamped.inFrom, clamped.inTo), short, clamped), "The EOF-clamped preparation must be reused")
+        assertFalse(PlaybackGeometryQualification.coversPreparedIncoming(plan, sampleRate,
+            region(clamped.inFrom, clamped.inTo - 3.0), short, clamped), "Truncated PCM still needs decoding")
+        val extended = bounds(incoming)
+        assertFalse(PlaybackGeometryQualification.coversPreparedIncoming(plan, sampleRate,
+            region(extended.inFrom, clamped.inTo), incoming, extended), "A longer source must cover its full landing")
+        val roundedEof = short.copy(duration = short.duration + .0004)
+        val roundedBounds = bounds(roundedEof)
+        assertTrue(PlaybackGeometryQualification.coversPreparedIncoming(plan, sampleRate,
+            region(clamped.inFrom, clamped.inTo), roundedEof, roundedBounds), "Millisecond metadata cannot invalidate sample-exact EOF")
     }
 
     private fun assertClubEngineClock(outBpm: Double, inBpm: Double, coreLevel: CoreDjLevel,
@@ -420,11 +543,12 @@ class PlaybackPlanConcretizerDropAndLoopTest {
         val inV3 = dropSectionTrack("in", inBpm)
         val outLegacy = legacyTrack("out", outBpm)
         val inLegacy = legacyTrack("in", inBpm)
-        for ((recipeId, preferNoStem) in listOf("F3" to false, "F12" to true)) {
+        // Both native moves consume separated drums; this test exercises their tempo geometry.
+        for (recipeId in listOf("F3", "F12")) {
             val entry = requireNotNull(BuiltInRecipeCatalog.byId(recipeId))
             val request = PlannerRequest(
                 1L, outV3, inV3, djLevel = CoreDjLevel.FESTIVAL, positionMs = 0L,
-                preferNoStemVariant = preferNoStem,
+                preferNoStemVariant = false,
             )
             val v1 = assertIs<MixOutcome.Ok<TransitionPlanV1>>(
                 PairPlanner.plan(request, listOf(entry)), "$recipeId plan",
@@ -445,8 +569,8 @@ class PlaybackPlanConcretizerDropAndLoopTest {
                 outAnalysis = outLegacy, inAnalysis = inLegacy,
                 outSongMap = null, inSongMap = null, sungOut = null, sungIn = null,
                 djLevel = shared, sampleRate = sampleRate, positionSec = 0.0,
-                albumOrder = false, stemsExpected = !preferNoStem, preferStraight = false,
-                preferNoStemVariant = preferNoStem, caps = 0,
+                albumOrder = false, stemsExpected = true, preferStraight = false,
+                preferNoStemVariant = false, caps = 0,
             )
             val configuration = PlaybackChoreoPreparation.Configuration(
                 enabled = true, overridePhraseScripts = true, retimeEntry = true,

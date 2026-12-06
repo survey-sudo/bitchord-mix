@@ -8,6 +8,8 @@ import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.contracts.TransitionGeometry
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.contracts.DjArchetypeFamily
+import com.music.bitchord.djmix.core.contracts.DjTechnique
+import com.music.bitchord.djmix.core.recipes.RecipeInterpreter
 import com.music.bitchord.djmix.core.recipes.RecipeRegistry
 import com.music.bitchord.playback.loopmix.PlaybackDeckGeometry
 import com.music.bitchord.playback.loopmix.PlaybackGeometryQualification
@@ -395,7 +397,12 @@ object PlaybackPlanConcretizer {
                 maxOf(move.tempoGlide?.settleSeconds ?: 0.0, trimRunway),
                 source(move.outgoingLoopStartSec, move.outgoingLoopEndSec),
                 source(move.incomingLoopStartSec, move.incomingLoopEndSec),
-                move.incomingLoopReleaseMixSec, move.incomingRate)
+                move.incomingLoopReleaseMixSec, move.incomingRate,
+                landingTailEndSec = RecipeInterpreter.landingTailEndSec(v1),
+                trackOutgoingBeats = move.beatMatched && !move.nativeDrop && move.bedCarry == null &&
+                    (move.technique.signatureMove != DjTechnique.LOOP_ROLL_DROP_SLAM || v1.recipeParams["beatRollSafe"] == 0.0),
+                trackIncomingBeats = move.beatMatched && !move.nativeDrop && move.incomingSourceNudgeMs == 0.0,
+                incomingTempoSettleSeconds = move.tempoGlide?.settleSeconds ?: 0.0)
         }
         val rateMode = if (vc108Timing != null) StraightRateMode.RATE_ONE else StraightRatePolicy.rateMode(outA, inA,
             // The plan's own level: a Festival request that degraded to Club or Subtle was placed
@@ -422,7 +429,7 @@ object PlaybackPlanConcretizer {
         // PairPlanner freezes wall-clock bars at OUT tempo. Keep that master clock
         // throughout the overlap; beat-match IN to it, then the existing IN settle
         // knots return to rate one. A tempo ramp would change the frozen release.
-        val clockBpm = 240_000.0 / v1.barDurationMs
+        val clockBpm = v1.choreography?.tempoGlide?.overlapBpm ?: 240_000.0 / v1.barDurationMs
         val outBeatSec = 60.0 / clockBpm
         val availableOutTailSec = (outDur - (exitSec + v1.overlapDurationMs / 1000.0) - 0.5).coerceAtLeast(0.0)
         val echoTailSec = outEchoTailSeconds(v1, input, outBeatSec, availableOutTailSec, looping = false)

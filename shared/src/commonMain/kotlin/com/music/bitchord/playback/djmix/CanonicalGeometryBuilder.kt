@@ -8,6 +8,7 @@ import com.music.bitchord.djmix.core.contracts.StemKind as CoreStemKind
 import com.music.bitchord.djmix.core.contracts.StemRegionRef
 import com.music.bitchord.playback.loopmix.AudioKickPhaseAligner
 import com.music.bitchord.playback.loopmix.DeckKnots
+import com.music.bitchord.playback.loopmix.GridSource
 import com.music.bitchord.playback.loopmix.LoopRegion
 import com.music.bitchord.playback.loopmix.PlaybackGeometryQualification
 import com.music.bitchord.playback.loopmix.PlaybackIncomingStart
@@ -72,7 +73,8 @@ object CanonicalGeometryBuilder {
         require(sampleRate > 0)
         val sr = sampleRate.toDouble()
         fun frames(region: LoopRegion, trackSec: Double) = (trackSec - region.start) * sr
-        val phaseShiftSec = AudioKickPhaseAligner.alignIncomingKnots(plan, clock, knots, out, inn, sampleRate, outStopAtSec)
+        val phaseShiftSec = if (plan.vc108Timing != null) 0.0 else
+            AudioKickPhaseAligner.alignIncomingKnots(plan, clock, knots, out, inn, sampleRate, outStopAtSec)
         val alignedKnots = if (phaseShiftSec == 0.0) knots else {
             val inPositions = knots.inPositionsSec.copyOf()
             // ScriptExecutionGuard pins the first inbound knot to plan.frozenEntryMs (half-sample
@@ -100,6 +102,7 @@ object CanonicalGeometryBuilder {
                 knotFrames = knots.outFrames.toList(), knotPositions = knots.outPositionsSec.map { frames(out, it) },
                 runOn = false, stopAtMixSec = outStopAtSec, prerollSec = 0.4,
                 levelGain = 1f, fadeOutTrackSec = null,
+                trackedBeatKnots = knots.outGridSource == GridSource.TRACKED,
             ),
             inbound = DeckRenderSetupV1(
                 regionStartSec = inn.start, frameCount = minOf(inn.left.size, inn.right.size),
@@ -109,6 +112,7 @@ object CanonicalGeometryBuilder {
                 knotFrames = knots.inFrames.toList(), knotPositions = alignedKnots.inPositionsSec.map { frames(inn, it) },
                 runOn = true, stopAtMixSec = clock.elementAt + 2.0, prerollSec = 0.4,
                 levelGain = inLevel, fadeOutTrackSec = incoming.handoverTrack,
+                trackedBeatKnots = knots.inGridSource == GridSource.TRACKED,
             ),
             handoverMixSec = clock.elementAt, handoverTrackSec = incoming.handoverTrack,
             incomingStartMixSec = incomingStartMix, incomingStartTrackSec = incomingStartTrack,

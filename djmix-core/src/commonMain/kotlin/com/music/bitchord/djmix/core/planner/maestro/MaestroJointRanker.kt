@@ -18,6 +18,10 @@ import kotlin.math.abs
 internal val DjTechnique.isVocalStemMove: Boolean
     get() = this == DjTechnique.ACAPELLA_RIDE || this == DjTechnique.STEM_MASHUP_VOCAL_OVER
 
+internal val DjTechnique.isStemDependentMove: Boolean
+    get() = isVocalStemMove || this == DjTechnique.STAGGERED_STEM_SHUFFLE ||
+        this == DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE
+
 /** Ranks qualified candidates from every planner family against the same song-level evidence. */
 internal object MaestroJointRanker {
     /** [trace], when given, only records why a candidate was dropped; it never changes what is kept. */
@@ -35,7 +39,7 @@ internal object MaestroJointRanker {
             }
             .filterNot { plan ->
                 val dropped = request.preferNoStemVariant && (plan.requiredStems.isNotEmpty() ||
-                    plan.choreography?.requiresVocalStem == true || plan.choreography?.technique?.isVocalStemMove == true)
+                    plan.choreography?.requiresVocalStem == true || plan.choreography?.technique?.isStemDependentMove == true)
                 if (dropped) trace?.reject(plan, "stem-pref")
                 dropped
             }
@@ -112,11 +116,14 @@ internal object MaestroJointRanker {
             TrackSignalOps.effectiveDrops(out).any { abs(it.timeMs - plan.frozenExitMs) <= 4 * outBar }
         val restrained = when {
             ridesVocal -> .22
+            request.djLevel == DjLevel.SUBTLE && choreography?.tempoGlide != null &&
+                TempoBridgePlanner.octaveFold(out.bpm, incoming.bpm) != 1.0 -> .30
             request.djLevel == DjLevel.SUBTLE && move == DjTechnique.VELVET_BLEND &&
                 TempoBridgePlanner.isWideGap(out.bpm, incoming.bpm) && rate == 1.0 -> .30
             request.djLevel == DjLevel.SUBTLE && harmony < .4 -> if (choreography?.harmonicWash == true) .19 else -.08
             request.djLevel == DjLevel.SUBTLE && move == DjTechnique.VELVET_BLEND -> .16
-            request.djLevel != DjLevel.SUBTLE && move == DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE -> .20
+            request.djLevel != DjLevel.SUBTLE && move == DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE ->
+                if (TempoBridgePlanner.sharedGlide(out.bpm, incoming.bpm, request.djLevel) != null) -.20 else .20
             // At Club the beat-matched phrase blend is the default move; a special move must earn
             // its place on the song evidence (it also edges out the near-cut ratio bridge).
             request.djLevel == DjLevel.CLUB && move == DjTechnique.PHRASE_BLEND -> .22

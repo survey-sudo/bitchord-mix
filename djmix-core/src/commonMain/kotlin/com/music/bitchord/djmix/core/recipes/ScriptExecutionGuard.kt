@@ -112,6 +112,9 @@ object ScriptExecutionGuard {
             ) return invalid("frozen_plan_timing")
             val release = plan.overlapDurationMs / 1000.0
             if (g.handoverMixSec + 1e-9 < release || g.out.stopAtMixSec + 1e-9 < release) return invalid("frozen_release_timing")
+            if (plan.recipeParams["clubEngine"] == 1.0 && script.vc108Rack?.handoverFrame?.let {
+                    it != (g.handoverMixSec * sr).roundToLong()
+                } == true) return invalid("frozen_rack_handover_timing")
             if (millis(g.out.regionStartSec + g.out.knotPositions.first() / sr) != plan.frozenExitMs ||
                 millis(g.inbound.regionStartSec + g.inbound.knotPositions.first() / sr) != plan.frozenEntryMs
             ) return invalid("frozen_source_anchor_mismatch")

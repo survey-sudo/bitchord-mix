@@ -565,9 +565,9 @@ class LoopMixSession private constructor(
             // Contract request starts are clamped to physical source zero by
             // regionBounds, once for both parallel and fallback decode and
             // identically for the controller's cache-ready query.
-            // Nominal bounds shared with fast-ready checks. Actual tracked
-            // knots below may extend the physical decode request before build.
-            val bounds = LoopMix.regionBounds(effectivePlan)
+            // Reuse, validation and decoding use the same tracked, landing-tail
+            // and EOF-clamped bounds as preparation.
+            val bounds = decodeRequirements(effectivePlan, sampleRate, outAnalysis, inAnalysis, straightRateMode, djLevel)
             val echoHoldEarly = if (effectivePlan.echoTail) effectivePlan.out.beatSec * 8 else 0.0
             val outStopMixSec = handoff?.wetRetireMixSec
                 ?: (clock.releaseAt + 0.05 + echoHoldEarly + effectivePlan.exitTailSeconds)
@@ -579,8 +579,6 @@ class LoopMixSession private constructor(
                 val b1 = clock.beatTimes[clock.beats]
                 (effectivePlan.out.beatSec / (b1 - b0).coerceAtLeast(1e-6)).coerceIn(0.85, 1.15)
             } else 1.0
-            val outTo = bounds.outTo
-            val inTail = bounds.inTo - clock.elementTrackTime
             // Resolve actual tracked knots before decoding. A local grid can
             // extend beyond nominal Clock bounds; decode that physical passage
             // once, then reject an incomplete decoder result below.
@@ -596,26 +594,16 @@ class LoopMixSession private constructor(
                 if (!LoopMixRenderer.available) return refuse("renderer_unavailable")
             }
             val incomingGeometry = incomingGeometry(effectivePlan, clock, knots)
-            val actualInTo = maxOf(bounds.inTo, incomingGeometry.handoverTrack + inTail,
-                incomingGeometry.requiredEnd)
-            val landingExtra = canonicalPlan?.let(RecipeInterpreter::landingTailEndSec)
-                ?.minus(clock.elementAt)?.takeIf { it > 0.0 }
-            val landingInTo = if (landingExtra != null) maxOf(actualInTo, incomingGeometry.requiredEnd + landingExtra + .100) else actualInTo
+            val landingInTo = bounds.inTo
             // Preserve straight OUT's existing real-EOF/effect-drain contract.
             // Only repeated OUT audio needs a complete loop body and seam.
             val requiredOutEnd = if (effectivePlan.outLoops) effectivePlan.out.loopEnd + 0.008 else null
-            val actualOutTo = if (straightRateMode != null) knots.outPositionsSec.maxOrNull()!! + 0.5 else outTo
+            val actualOutTo = bounds.outTo
             val reusableOut = preparedOutRegion?.takeIf { region ->
-                val regionEnd = region.start + region.left.size.toDouble() / sampleRate
-                val outDur = outAnalysis?.duration?.takeIf { it.isFinite() && it > 1.0 }
-                region.start <= maxOf(0.0, bounds.outFrom) + 0.02 &&
-                    coversOutgoingStartAndLoop(region, sampleRate, effectivePlan) &&
-                    (regionEnd >= actualOutTo - 0.05 || (outDur != null && regionEnd >= outDur - 0.15))
+                PlaybackGeometryQualification.coversPreparedOutgoing(effectivePlan, sampleRate, region, outAnalysis, bounds)
             }
             val reusableIn = preparedInRegion?.takeIf { region ->
-                region.start <= maxOf(0.0, bounds.inFrom) + 0.02 &&
-                    region.start <= effectivePlan.inn.loopStart &&
-                    coversPhysical(region, sampleRate, effectivePlan.inn.loopStart, maxOf(incomingGeometry.requiredEnd, actualInTo - 0.05))
+                PlaybackGeometryQualification.coversPreparedIncoming(effectivePlan, sampleRate, region, inAnalysis, bounds)
             }
             if (preparedOnly) {
                 preparedCoverageRefusal(effectivePlan, sampleRate, preparedOutRegion, preparedInRegion,
@@ -655,7 +643,7 @@ class LoopMixSession private constructor(
             if (handoff != null && !coversHandoffPcm(effectivePlan, sampleRate, knots, outRegion, inRegion)) {
                 return refuse("handoff_pcm_before_protected_event")
             }
-            Log.i(TAG, "loop-domain outId=$outId inId=$inId rung=${effectivePlan.rung} script=${script != null} outLoops=${effectivePlan.outLoops} inLoops=${incomingGeometry.loops} loopStart=${effectivePlan.inn.loopStart} loopEnd=${effectivePlan.inn.loopEnd} releaseUnwrapped=${incomingGeometry.releaseTrack} lastUnwrapped=${knots.inPositionsSec.last()} handoverPhysical=${incomingGeometry.handoverTrack} requestedInFrom=${bounds.inFrom} requestedInTo=$actualInTo decodedInFrom=${inRegion.start} decodedInTo=${inRegion.start + inRegion.left.size.toDouble() / sampleRate} requiredInTo=${incomingGeometry.requiredEnd} requestedOutFrom=${bounds.outFrom} requestedOutTo=$actualOutTo decodedOutFrom=${outRegion.start} decodedOutTo=${outRegion.start + outRegion.left.size.toDouble() / sampleRate} requiredOutTo=$requiredOutEnd")
+            Log.i(TAG, "loop-domain outId=$outId inId=$inId rung=${effectivePlan.rung} script=${script != null} outLoops=${effectivePlan.outLoops} inLoops=${incomingGeometry.loops} loopStart=${effectivePlan.inn.loopStart} loopEnd=${effectivePlan.inn.loopEnd} releaseUnwrapped=${incomingGeometry.releaseTrack} lastUnwrapped=${knots.inPositionsSec.last()} handoverPhysical=${incomingGeometry.handoverTrack} requestedInFrom=${bounds.inFrom} requestedInTo=$landingInTo decodedInFrom=${inRegion.start} decodedInTo=${inRegion.start + inRegion.left.size.toDouble() / sampleRate} requiredInTo=${incomingGeometry.requiredEnd} requestedOutFrom=${bounds.outFrom} requestedOutTo=$actualOutTo decodedOutFrom=${outRegion.start} decodedOutTo=${outRegion.start + outRegion.left.size.toDouble() / sampleRate} requiredOutTo=$requiredOutEnd")
             // Pass 2: pure CPU choreography on pre-separated stems and real knots, or isolator EQ without stems.
             // Null keeps legacy envelopes (no synchronous ONNX inference at build time).
             val allowStems = !useNoStemVariant && canonicalPlan == null

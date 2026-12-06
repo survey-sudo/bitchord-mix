@@ -148,6 +148,13 @@ internal class RideSpec(
         else -> FadeRideCurves.HANDOFF_AT
     }
 
+    /** The classic filter departures share a room with B, then leave it dry/full-band. */
+    val incomingArrival = style == TransitionStyle.DJ_FILTER && filterSweep > 0.0 &&
+        filterVariant != FilterTransitionVariant.BASS_HANDOFF
+    val arrivalPeakAt = handoffAt.coerceIn(0.35f, 0.65f)
+    // Finish revealing the top before B is solo; the room then carries the landing.
+    val arrivalOpenBy = maxOf(0.5f, arrivalPeakAt)
+
     private fun onBeat(fraction: Double): Double =
         if (grid > 0) (round(fraction * grid) / grid).coerceIn(1.0 / grid, 1.0 - 1.0 / grid) else fraction
 
@@ -200,6 +207,11 @@ internal class FadeRideCurves(
         override fun incomingLeadMs(): Long = tracks.incomingLeadMs()
 
         override fun outgoingLeadMs(): Long = tracks.outgoingLeadMs()
+
+        override fun incomingEcho(delaySeconds: Float, send: Float, dry: Float) {
+            if (!aimIncoming) return
+            tracks.incomingEcho(delaySeconds, send, dry)
+        }
 
         override fun outgoingEcho(delaySeconds: Float, send: Float, dry: Float) {
             if (!aimOutgoing) return
@@ -323,8 +335,34 @@ internal class FadeRideCurves(
         val scoop = if (spec.vocalHandoff && progress > 0.35f) 0.85f else 0f
         val beat = spec.beatSecondsF
         aimedTracks.outgoingColour(effect, amount, beat, scoop)
-        aimedTracks.incomingColour(DjEffect.NONE, 0f, beat, 0f)
+        val arrival = arrivalRoom(spec, progress)
+        aimedTracks.incomingColour(if (arrival > 0f) DjEffect.REVERB else DjEffect.NONE, arrival, beat, 0f)
+        if (spec.incomingArrival && progress >= 1f) {
+            // No dry kill or new repeats on the survivor. Forward this through both
+            // proxies, then let finish() drain any existing tail via releaseEchoes().
+            aimedTracks.incomingEcho(beat.takeIf { it > 0f } ?: 0.5f, 0f, 1f)
+        }
     }
+
+    /** Zero-slope entry/exit avoids a wet or level step at the handoff and at release. */
+    private fun arrivalRoom(spec: RideSpec, progress: Float): Float {
+        if (!spec.incomingArrival) return 0f
+        val p = progress.coerceIn(0f, 1f)
+        val envelope = if (p <= spec.arrivalPeakAt) {
+            smoothStep(p / spec.arrivalPeakAt)
+        } else {
+            1f - smoothStep((p - spec.arrivalPeakAt) / (1f - spec.arrivalPeakAt))
+        }
+        return ARRIVAL_ROOM_PEAK * envelope
+    }
+
+    private fun arrivalLowPass(spec: RideSpec, progress: Float): Float {
+        if (!spec.incomingArrival) return TransitionFilterProcessor.OPEN_HZ
+        val reveal = smoothStep((progress / spec.arrivalOpenBy).coerceIn(0f, 1f))
+        return glide(ARRIVAL_LOW_PASS_HZ, TransitionFilterProcessor.OPEN_HZ.toDouble(), reveal.toDouble()).toFloat()
+    }
+
+    private fun smoothStep(position: Float): Float = position * position * (3f - 2f * position)
 
     /**
      * Echo out, over whatever the style did to the outgoing side: that track
@@ -507,7 +545,7 @@ internal class FadeRideCurves(
         val handover = ((progress - (spec.filterSwapAt - spec.swapWidth)) / spec.swapWidth).coerceIn(0.0, 1.0)
         val p = progress.toDouble()
         aimedTracks.outgoing(cutoff.toFloat(), bassCutoff(handover))
-        aimedTracks.incoming(TransitionFilterProcessor.OPEN_HZ, bassCutoff(1.0 - handover))
+        aimedTracks.incoming(arrivalLowPass(spec, progress), bassCutoff(1.0 - handover))
         aimedTracks.outgoingMidDb((-5.0 * spec.clash * p).toFloat())
         aimedTracks.incomingMidDb(0f)
     }
@@ -534,7 +572,7 @@ internal class FadeRideCurves(
         val inHp = TransitionAlternatives.declineInHpAt(progress.toDouble(), sweep)
         val handover = ((progress - (spec.filterSwapAt - spec.swapWidth)) / spec.swapWidth).coerceIn(0.0, 1.0)
         aimedTracks.outgoing(outLp.toFloat(), bassCutoff(handover))
-        aimedTracks.incoming(TransitionFilterProcessor.OPEN_HZ, maxOf(inHp.toFloat(), bassCutoff(1.0 - handover)))
+        aimedTracks.incoming(arrivalLowPass(spec, progress), maxOf(inHp.toFloat(), bassCutoff(1.0 - handover)))
         aimedTracks.incomingMidDb(0f)
         aimedTracks.outgoingMidDb(0f)
     }
@@ -676,6 +714,10 @@ internal class FadeRideCurves(
     private fun held(spec: RideSpec, plain: Float, dj: Float): Float = plain + (dj - plain) * spec.holdFaders
 
     companion object {
+        /** Restrained plate blend; its internal wet scale keeps the direct kick intact. */
+        const val ARRIVAL_ROOM_PEAK = 0.24f
+        const val ARRIVAL_LOW_PASS_HZ = 2_000.0
+
         /**
          * Whether the transition in flight is doing something a plain crossfade
          * could not — which is what `AppSettings.smartMixInProgress` promises the

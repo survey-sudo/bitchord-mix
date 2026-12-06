@@ -903,7 +903,7 @@ class PairPreparer(
                     recentRecipeIds = recentRecipeIdsSnapshot(),
                     transitionsSinceLastAbrupt = currentTransitionsSinceLastAbrupt(),
                     excludedRecipeIds = excludedCodes,
-                    preferNoStemVariant = request.preferNoStemVariant,
+                    preferNoStemVariant = !liveStemsExpected(request),
                     tasteWeights = plannerWeightsFor(request.outTrack.id, outA, request.inTrack.id, inA),
                     lyricsOut = request.lyricsOut.toCoreLyricSpans(),
                     lyricsIn = request.lyricsIn.toCoreLyricSpans(),
@@ -1106,7 +1106,7 @@ class PairPreparer(
                     minExitMs = request.minExitMs,
                     recentRecipeIds = recentRecipeIdsSnapshot(),
                     transitionsSinceLastAbrupt = currentTransitionsSinceLastAbrupt(),
-                    preferNoStemVariant = request.preferNoStemVariant,
+                    preferNoStemVariant = !liveStemsExpected(request),
                     tasteWeights = plannerWeightsFor(request.outTrack.id, outA, request.inTrack.id, inA),
                     lyricsOut = request.lyricsOut.toCoreLyricSpans(),
                     lyricsIn = request.lyricsIn.toCoreLyricSpans(),
@@ -1402,9 +1402,14 @@ class PairPreparer(
     }
 
     /** The selector's view of an already-prepared pair, for a remix feasibility probe. */
+    private fun liveStemsExpected(request: PrepRequest): Boolean =
+        !request.preferNoStemVariant && canUseStems() && AutomixV2Choreo.useStems &&
+            ChoreoCaps.has(capabilities(), ChoreoCaps.STEMS)
+
     private fun planInput(request: PrepRequest, current: PreparedPair): PlanInput {
         val outA = current.outAnalysis ?: analysisFor(request.outTrack.id)
         val inA = current.inAnalysis ?: analysisFor(request.inTrack.id)
+        val stemsExpected = liveStemsExpected(request)
         return PlanInput(
             outTrack = request.outTrack,
             inTrack = request.inTrack,
@@ -1418,8 +1423,7 @@ class PairPreparer(
             sampleRate = request.sampleRate,
             positionSec = request.positionSec,
             albumOrder = current.albumOrder,
-            stemsExpected = canUseStems() && AutomixV2Choreo.useStems &&
-                ChoreoCaps.has(capabilities(), ChoreoCaps.STEMS),
+            stemsExpected = stemsExpected,
             preferStraight = request.preferStraight,
             excludedRecipes = request.excludedRecipes,
             excludedRecipeIds = request.excludedRecipeIds,
@@ -1431,7 +1435,7 @@ class PairPreparer(
             recentRecipeIds = recentRecipeIdsSnapshot(),
             transitionsSinceLastAbrupt = currentTransitionsSinceLastAbrupt(),
             minExitMs = request.minExitMs,
-            preferNoStemVariant = request.preferNoStemVariant,
+            preferNoStemVariant = request.preferNoStemVariant || !stemsExpected,
             tasteWeights = plannerWeightsFor(request.outTrack.id, outA, request.inTrack.id, inA),
             machineGeneration = current.generation,
         )
@@ -1796,7 +1800,7 @@ class PairPreparer(
                 recentRecipeIds = recentRecipeIdsSnapshot(),
                 transitionsSinceLastAbrupt = currentTransitionsSinceLastAbrupt(),
                 excludedRecipeIds = liveReq.excludedRecipeIds + liveReq.excludedRecipes.map { it.code },
-                preferNoStemVariant = liveReq.preferNoStemVariant,
+                preferNoStemVariant = !liveStemsExpected(liveReq),
                 tasteWeights = plannerWeightsFor(liveReq.outTrack.id, outA, liveReq.inTrack.id, inA),
                 lyricsOut = liveReq.lyricsOut.toCoreLyricSpans(),
                 lyricsIn = liveReq.lyricsIn.toCoreLyricSpans(),

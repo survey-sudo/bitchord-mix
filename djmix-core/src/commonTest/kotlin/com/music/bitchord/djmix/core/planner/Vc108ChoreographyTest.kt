@@ -26,6 +26,30 @@ import kotlin.test.assertTrue
 
 class Vc108ChoreographyTest {
     @Test
+    fun dryClubAndFestivalSkipEveryMoveThatActuallyConsumesStems() {
+        val stemMoves = setOf(DjTechnique.ACAPELLA_RIDE, DjTechnique.STAGGERED_STEM_SHUFFLE,
+            DjTechnique.STEM_MASHUP_VOCAL_OVER, DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE)
+        for (level in listOf(DjLevel.CLUB, DjLevel.FESTIVAL)) {
+            val input = request(level, track("out", 124.0), track("in", 126.0))
+            val generated = ClubEnginePlanner.generateCandidates(input, BuiltInRecipeCatalog.entries).candidates
+            assertTrue(generated.isNotEmpty())
+            assertTrue(generated.all { it.choreography?.technique !in stemMoves && it.requiredStems.isEmpty() })
+            val selected = PairPlanner.planPortfolio(input)
+            assertTrue(selected.candidates.isNotEmpty())
+            assertTrue(selected.candidates.all { it.djLevel == level && it.choreography?.technique !in stemMoves && it.requiredStems.isEmpty() })
+            val withStems = ClubEnginePlanner.generateCandidates(input.copy(preferNoStemVariant = false),
+                BuiltInRecipeCatalog.entries).candidates
+            val expected = if (level == DjLevel.CLUB) stemMoves - setOf(DjTechnique.STEM_MASHUP_VOCAL_OVER,
+                DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE) else stemMoves
+            for (technique in expected) {
+                val movePlans = withStems.filter { it.choreography?.technique == technique }
+                assertTrue(movePlans.isNotEmpty(), "$level/$technique remains available with stems")
+                assertTrue(movePlans.all { it.requiredStems.isNotEmpty() })
+            }
+        }
+    }
+
+    @Test
     fun festivalAdaptsToASixteenBeatExitRunwayWithoutRelaxingMinimumExit() {
         val out = track("short", 120.0).copy(durationMs = 34_000, minSafeExitMs = 24_000,
             beatsMs = (0L..34_000 step 500).toList(), downbeatsMs = (0L..34_000 step 2_000).toList(),
@@ -50,13 +74,11 @@ class Vc108ChoreographyTest {
 
     @Test
     fun nativeDropHoldsIncomingAfterSoloTempoApproach() {
-        val pair = request(DjLevel.CLUB, track("out", 151.8987341772167), track("in", 72.63922518159865))
-            .copy()
-        // At Club this half-time pair now folds into a Phrase Blend; the native-drop alternative
-        // in the same portfolio must still hold B until after the solo tempo approach.
+        val pair = request(DjLevel.CLUB, track("out", 86.0), track("in", 126.0))
         val portfolio = PairPlanner.planPortfolio(pair)
-        assertEquals(com.music.bitchord.djmix.core.contracts.DjTechnique.PHRASE_BLEND, portfolio.winner?.choreography?.technique)
-        val plan = assertNotNull(portfolio.candidates.firstOrNull { it.choreography?.nativeDrop == true })
+        val plan = assertNotNull(portfolio.candidates.firstOrNull {
+            it.choreography?.nativeDrop == true && it.choreography.approachSeconds > 0
+        })
         val hold = plan.recipeParams.getValue("incomingHoldSec")
         assertTrue(hold > plan.choreography!!.approachSeconds)
         assertEquals((plan.swapDownbeatMs - plan.frozenExitMs) / 1000.0, hold)
@@ -113,7 +135,7 @@ class Vc108ChoreographyTest {
                 outGenus = genres[case], inGenus = genres[case], preferNoStemVariant = (index + index / cases.size) % 2 == 0)
             val portfolio = PairPlanner.planPortfolio(input)
             val label = "pair $index: ${out.bpm} -> ${input.inTrack.bpm}, ${portfolio.refusalDetail}"
-            assertTrue(portfolio.candidates.size in 1..(if (case in 2..4) 2 else 3), label)
+            assertTrue(portfolio.candidates.size in 1..(if (case in 2..3) 2 else 3), label)
             assertEquals(portfolio.candidates.size, portfolio.candidates.map { it.choreography?.technique?.signatureMove }.toSet().size, label)
             assertTrue(portfolio.candidates.all { !it.isLastResort &&
                 ForbiddenFxGuard.modeRefusal(input.djLevel, it.recipeId, it.choreography?.technique) == null }, label)

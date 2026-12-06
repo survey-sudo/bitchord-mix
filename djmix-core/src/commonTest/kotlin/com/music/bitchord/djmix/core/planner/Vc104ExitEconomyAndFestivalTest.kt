@@ -512,14 +512,15 @@ class Vc104ExitEconomyAndFestivalTest {
     fun festivalDiversifiesAcrossIdealArchetypesWithNoSingleRecipeMonopoly() {
         val outBase = track("div-out", bpm = 124.0, durationMs = 180_000L, energyCurve = List(180) { 0.80f })
         val inBase = track("div-in", bpm = 124.0, durationMs = 180_000L, energyCurve = List(180) { 0.80f })
+        // These ideal archetypes include real vocal/stem moves, so supply stems.
         // Pair 1: Vocal out over instrumental intro -> C3 / F4 / C4 vocal ride
         val vocOut = outBase.copy(vocalPresence50fps = List(9_000) { i -> if (i * 20L in 120_000L..162_000L) 0.85f else 0.05f })
         val instIn = inBase.copy(vocalPresence50fps = List(9_000) { 0.05f })
-        val p1 = plan(PairPlanner.plan(request(vocOut, instIn, DjLevel.FESTIVAL)))
+        val p1 = plan(PairPlanner.plan(request(vocOut, instIn, DjLevel.FESTIVAL, noStem = false)))
 
         // Pair 2: Key clash high-energy groove -> C1 / F3 / F12
         val clashIn = inBase.copy(keyCamelot = "3B")
-        val p2 = plan(PairPlanner.plan(request(outBase, clashIn, DjLevel.FESTIVAL)))
+        val p2 = plan(PairPlanner.plan(request(outBase, clashIn, DjLevel.FESTIVAL, noStem = false)))
 
         // Pair 3: Buildup-to-drop -> F1 / C7 / F8
         val buildOut = track(
@@ -545,7 +546,7 @@ class Vc104ExitEconomyAndFestivalTest {
             ),
             drops = listOf(DropEventV3(timeMs = 24_000L, strength = 0.9f)),
         )
-        val p3 = plan(PairPlanner.plan(request(buildOut, dropIn, DjLevel.FESTIVAL)))
+        val p3 = plan(PairPlanner.plan(request(buildOut, dropIn, DjLevel.FESTIVAL, noStem = false)))
 
         val winners = setOf(p1.recipeId, p2.recipeId, p3.recipeId)
         assertTrue(winners.none { it.startsWith("S") }, "No Subtle winner allowed in FESTIVAL: $winners")

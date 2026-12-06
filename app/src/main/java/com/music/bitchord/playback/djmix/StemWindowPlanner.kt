@@ -230,7 +230,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             recentRecipeIds = host.recentRecipeIdsSnapshot(),
             transitionsSinceLastAbrupt = host.currentTransitionsSinceLastAbrupt(),
             minExitMs = request.minExitMs,
-            preferNoStemVariant = request.preferNoStemVariant,
+            preferNoStemVariant = request.preferNoStemVariant || !stemsAllowed,
             tasteWeights = host.tasteWeights(request.outTrack.id, outA, request.inTrack.id, inA).toMap(),
             machineGeneration = gen,
             excludedRecipeIds = request.excludedRecipeIds,
@@ -925,7 +925,8 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
 
         val rawPartialStemMissing = planV1 != null && (
             stemsCompleted < stemsRequired ||
-                (planV1.requiredStems.isEmpty() && canonicalRecipe!!.requirements.requiredStems.isNotEmpty())
+                (planV1.recipeParams["clubEngine"] != 1.0 && planV1.requiredStems.isEmpty() &&
+                    canonicalRecipe!!.requirements.requiredStems.isNotEmpty())
             )
         val partialStemsCanCompile = rawPartialStemMissing &&
             !request.preferNoStemVariant &&

@@ -25,6 +25,7 @@ data class DeckRenderSetupV1(
     val prerollSec: Double,
     val levelGain: Float,
     val fadeOutTrackSec: Double?,
+    val trackedBeatKnots: Boolean = false,
 )
 
 /** Complete renderer and incoming-player setup frozen before compilation; no host defaults. */

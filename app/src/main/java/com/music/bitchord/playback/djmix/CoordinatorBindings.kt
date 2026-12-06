@@ -524,6 +524,11 @@ internal class CoordinatorBindings(private val host: CoordinatorBindingsHost) {
         override fun outgoingLeadMs(): Long =
             if (handedOff) filters.outgoingLeadMs() else filters.incomingLeadMs()
 
+        override fun incomingEcho(delaySeconds: Float, send: Float, dry: Float) {
+            if (handedOff) filters.incomingEcho(delaySeconds, send, dry)
+            else filters.outgoingEcho(delaySeconds, send, dry)
+        }
+
         override fun outgoingEcho(delaySeconds: Float, send: Float, dry: Float) {
             if (handedOff) {
                 filters.outgoingEcho(delaySeconds, send, dry)

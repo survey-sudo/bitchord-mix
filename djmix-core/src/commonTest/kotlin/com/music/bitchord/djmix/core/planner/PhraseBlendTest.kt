@@ -1,12 +1,14 @@
 package com.music.bitchord.djmix.core.planner
 
 import com.music.bitchord.djmix.core.contracts.AnalysisLevel
+import com.music.bitchord.djmix.core.contracts.DeckStemRequirement
 import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.DjLevel
 import com.music.bitchord.djmix.core.contracts.DjTechnique
 import com.music.bitchord.djmix.core.contracts.PhraseBoundaryV3
 import com.music.bitchord.djmix.core.contracts.SectionType
 import com.music.bitchord.djmix.core.contracts.SongStructureV3
+import com.music.bitchord.djmix.core.contracts.StemKind
 import com.music.bitchord.djmix.core.contracts.StructureSectionV3
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.djmix.core.contracts.Vc109LaneKind
@@ -94,6 +96,47 @@ class PhraseBlendTest {
     fun farTemposDoNotPhraseBlend() {
         val request = PlannerRequest(1, track("a", 100.0), track("b", 128.0), djLevel = DjLevel.CLUB, positionMs = 20_000)
         assertTrue(PairPlanner.planPortfolio(request).candidates.none { it.choreography?.technique == DjTechnique.PHRASE_BLEND })
+    }
+
+    @Test
+    fun bothOctaveDirectionsSustainFestivalMovesWithASharedPulse() {
+        for ((outBpm, inBpm, fold) in listOf(Triple(151.9, 72.6, 2.0), Triple(72.6, 153.8, .5))) {
+            for (level in DjLevel.entries) {
+                val request = PlannerRequest(1, track("a", outBpm), track("b", inBpm), djLevel = level, positionMs = 20_000)
+                val winner = assertNotNull(PairPlanner.planPortfolio(request).winner, "$outBpm → $inBpm ($level)")
+                if (level == DjLevel.FESTIVAL) assertEquals(DjLevel.FESTIVAL, winner.djLevel)
+                val move = assertNotNull(winner.choreography)
+                assertTrue(move.beatMatched && !move.nativeDrop, "$level: $move")
+                assertNotNull(move.tempoGlide)
+                assertEquals(outBpm * move.outgoingRate, inBpm * fold * move.incomingRate, 1e-8)
+                assertTrue(maxOf(abs(move.outgoingRate - 1), abs(move.incomingRate - 1)) < .03)
+                val beforeStrike = (winner.swapDownbeatMs - winner.frozenExitMs) / 1000.0 - move.approachSeconds
+                assertTrue(beforeStrike >= 4 * winner.barDurationMs / 1000.0 - .01, "$level: $beforeStrike seconds")
+            }
+        }
+    }
+
+    @Test
+    fun nativeStemRequestsFollowTheLanesInsteadOfTheRecipeMetadata() {
+        val request = PlannerRequest(1, track("a", 120.0), track("b", 120.0), djLevel = DjLevel.FESTIVAL, positionMs = 20_000)
+        val catalog = BuiltInRecipeCatalog.entries.map { if (it.id == "C8") it.copy(enabled = true) else it }
+        val required = ClubEnginePlanner.generateCandidates(request, catalog).candidates
+            .associate { it.choreography?.technique to it.requiredStems }
+        for (technique in listOf(DjTechnique.MUFFLE_FILTER_OPEN, DjTechnique.LR4_BASS_SWAP, DjTechnique.DROP_SWAP,
+            DjTechnique.RISER_BUILD_DROP, DjTechnique.DOUBLE_DROP, DjTechnique.LOOP_EXTEND_RIDE, DjTechnique.HOOK_INTERPOLATION_TEASE)) {
+            assertEquals(emptySet(), required[technique], technique.name)
+        }
+        val vocalRide = StemKind.entries.map { DeckStemRequirement(DeckTarget.OUT, it) }.toSet()
+        assertEquals(vocalRide, required[DjTechnique.ACAPELLA_RIDE])
+        assertEquals(vocalRide, required[DjTechnique.STEM_MASHUP_VOCAL_OVER])
+        val drums = DeckTarget.entries.map { DeckStemRequirement(it, StemKind.DRUMS) }.toSet()
+        assertEquals(drums, required[DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE])
+        assertEquals(drums + DeckTarget.entries.map { DeckStemRequirement(it, StemKind.OTHER) }, required[DjTechnique.STAGGERED_STEM_SHUFFLE])
+        val dry = ClubEnginePlanner.generateCandidates(request.copy(preferNoStemVariant = true), BuiltInRecipeCatalog.entries).candidates
+        assertTrue(dry.isNotEmpty())
+        assertTrue(dry.all { it.requiredStems.isEmpty() })
+        assertTrue(dry.none { it.choreography?.technique in setOf(DjTechnique.ACAPELLA_RIDE,
+            DjTechnique.STEM_MASHUP_VOCAL_OVER, DjTechnique.STAGGERED_STEM_SHUFFLE, DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE) })
     }
 
     private fun track(id: String, bpm: Double): TrackAnalysisV3 {

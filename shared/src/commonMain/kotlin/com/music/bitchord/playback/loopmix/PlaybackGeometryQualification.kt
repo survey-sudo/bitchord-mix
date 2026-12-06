@@ -278,11 +278,12 @@ object PlaybackGeometryQualification {
             start + (clock.releaseAt - release).coerceAtLeast(0.0) * timing.incomingRate +
                 (clock.elementAt - clock.releaseAt).coerceAtLeast(0.0) * maxOf(1.0, timing.incomingRate) + .025
         } else geometry.requiredEnd
+        val landingExtension = (timing?.landingTailEndSec?.minus(clock.elementAt) ?: 0.0).coerceAtLeast(0.0)
         fun beforeEof(end: Double, analysis: TrackAnalysis?): Double =
             analysis?.duration?.takeIf { it.isFinite() && it > 0 }?.let { minOf(end, it) } ?: end
         val outTo = beforeEof(maxOf(regionTo, outLoop?.endInclusive?.plus(.008) ?: 0.0), outAnalysis)
         val inTo = beforeEof(maxOf(nominal.inTo, geometry.handoverTrack + nominal.inTo - clock.elementTrackTime,
-            inPlayedEnd + 5.2, geometry.handoverTrack + 5.2), inAnalysis)
+            inPlayedEnd + maxOf(5.2, landingExtension), geometry.handoverTrack + 5.2), inAnalysis)
         return LoopMix.RegionBounds(
             maxOf(0.0, minOf(nominal.outFrom, plan.out.loopStart - 3.2, outLoop?.start ?: Double.POSITIVE_INFINITY)),
             maxOf(outTo, outLoop?.endInclusive?.plus(.008) ?: if (plan.outLoops) plan.out.loopEnd + .008 else 0.0),
@@ -296,36 +297,40 @@ object PlaybackGeometryQualification {
         plan: LoopMix.Plan, sampleRate: Int, out: LoopRegion, inn: LoopRegion,
         outAnalysis: TrackAnalysis?, bounds: LoopMix.RegionBounds, inAnalysis: TrackAnalysis? = null,
     ): String? {
-        // Analysis duration crosses a millisecond serialization boundary; decoded
-        // coverage remains sample-exact. Rounded metadata must not demand PCM
-        // beyond a complete source EOF (nor excuse a genuinely truncated region).
-        fun eofBound(end: Double, analysis: TrackAnalysis?, region: LoopRegion): Double {
-            val eof = analysis?.duration?.takeIf { it.isFinite() && it > region.start } ?: return end
-            val decodedEnd = region.start + region.left.size.toDouble() / sampleRate
-            return if (abs(eof - decodedEnd) <= .0005) minOf(end, decodedEnd) else minOf(end, eof)
-        }
-        // A loop/echo tail that runs into the real end of the source is silence, not
-        // missing PCM: the decode layer pads that tail (TrackAnalyzer). Loop plans used
-        // to demand container-duration samples for it, so a loop roll placed on the last
-        // phrase of a streamed song could never satisfy coverage and died after retries.
-        fun eofTailClamped(end: Double, analysis: TrackAnalysis?, region: LoopRegion): Double {
-            val decodedEnd = region.start + region.left.size.toDouble() / sampleRate
-            if (end <= decodedEnd) return end
-            val container = analysis?.duration?.takeIf { it.isFinite() && it > region.start } ?: return end
-            val reachedEof = container - decodedEnd in 0.0..EOF_TAIL_TOLERANCE_SEC
-            return if (reachedEof && end >= container - EOF_TAIL_TOLERANCE_SEC) decodedEnd else end
-        }
-        val outEnd = if (plan.outLoops || plan.vc108Timing?.outgoingLoopSource != null)
-            eofTailClamped(bounds.outTo, outAnalysis, out)
-        else eofBound(bounds.outTo, outAnalysis, out)
-        if (!coversPhysical(out, sampleRate, bounds.outFrom, outEnd) ||
-            !coversOutgoingStartAndLoop(out, sampleRate, plan)) return "prepared_out_pcm_incomplete"
-        val inEnd = if (plan.inLoops || plan.vc108Timing?.incomingLoopSource != null ||
-            inAnalysis?.duration?.let { bounds.inTo > it } == true)
-            eofTailClamped(bounds.inTo, inAnalysis, inn)
-        else eofBound(bounds.inTo, inAnalysis, inn)
-        if (!coversPhysical(inn, sampleRate, bounds.inFrom, inEnd)) return "prepared_in_pcm_incomplete"
+        if (!coversPreparedOutgoing(plan, sampleRate, out, outAnalysis, bounds)) return "prepared_out_pcm_incomplete"
+        if (!coversPreparedIncoming(plan, sampleRate, inn, inAnalysis, bounds)) return "prepared_in_pcm_incomplete"
         return null
+    }
+
+    /** Reuse and validation share the exact request and real-EOF rules for each deck. */
+    fun coversPreparedOutgoing(
+        plan: LoopMix.Plan, sampleRate: Int, region: LoopRegion, analysis: TrackAnalysis?, bounds: LoopMix.RegionBounds,
+    ): Boolean {
+        val end = preparedEnd(bounds.outTo, analysis, region, sampleRate,
+            plan.outLoops || plan.vc108Timing?.outgoingLoopSource != null)
+        return coversPhysical(region, sampleRate, bounds.outFrom, end) && coversOutgoingStartAndLoop(region, sampleRate, plan)
+    }
+
+    fun coversPreparedIncoming(
+        plan: LoopMix.Plan, sampleRate: Int, region: LoopRegion, analysis: TrackAnalysis?, bounds: LoopMix.RegionBounds,
+    ): Boolean {
+        val end = preparedEnd(bounds.inTo, analysis, region, sampleRate,
+            plan.inLoops || plan.vc108Timing?.incomingLoopSource != null || analysis?.duration?.let { bounds.inTo > it } == true)
+        return coversPhysical(region, sampleRate, bounds.inFrom, end)
+    }
+
+    private fun preparedEnd(end: Double, analysis: TrackAnalysis?, region: LoopRegion, sampleRate: Int, hasTail: Boolean): Double {
+        val eof = analysis?.duration?.takeIf { it.isFinite() && it > region.start } ?: return end
+        val decodedEnd = region.start + region.left.size.toDouble() / sampleRate
+        if (hasTail) {
+            // A tail reaching real EOF is silence; retain the same decoder tolerance
+            // during reuse as during prepared-coverage validation.
+            if (end <= decodedEnd) return end
+            val reachedEof = eof - decodedEnd in 0.0..EOF_TAIL_TOLERANCE_SEC
+            return if (reachedEof && end >= eof - EOF_TAIL_TOLERANCE_SEC) decodedEnd else end
+        }
+        // Analysis duration is rounded to milliseconds; decoded coverage is sample-exact.
+        return if (abs(eof - decodedEnd) <= .0005) minOf(end, decodedEnd) else minOf(end, eof)
     }
 
     /** A tail within this of the source end is the file ending, not a truncated decode. */

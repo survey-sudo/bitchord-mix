@@ -324,6 +324,7 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost, pr
                 }
                 if (name.isNotEmpty() && name !in this) add(name)
             }
+            if (r.incomingArrival && "Reverb" !in this) add("Reverb")
             if (r.vocalHandoff) add("VocalScoop")
         }
     }
@@ -577,6 +578,8 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost, pr
             lastSmartPlan = emergencyPlan
             lastSmartPlanStartMs = player.currentPosition
             pairPreparer?.recordWatchdog(outItem.mediaId, inItem.mediaId, reason, path = "classic")
+            // ECHO_RIDE shares the normal B arrival/release envelope, including
+            // when A runs out before B's media clock reaches its landing.
             val renderStyle = RideSpec(
                 style = TransitionStyle.DJ_FILTER,
                 bassSwap = true,

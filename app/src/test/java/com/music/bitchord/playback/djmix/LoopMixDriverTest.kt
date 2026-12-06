@@ -25,6 +25,50 @@ import kotlin.math.roundToLong
 
 class LoopMixDriverTest {
     @Test
+    fun handoverRecoversRealPlayerLagAndRecordsThePostSeekPosition() {
+        Rig().use { rig ->
+            val m = rig.session.handoverMixSec + .4
+            val targetSec = rig.session.handoverTrack + .4
+            rig.incoming.positionMs = (targetSec * 1000).roundToLong() - 875L
+            rig.incoming.seekOffsetMs = 12L
+            rig.finish(m, targetSec - 1.024)
+
+            assertEquals(listOf((targetSec * 1000).roundToLong()), rig.incoming.seeks)
+            assertEquals(12.0, rig.session.alignedErrorMs, 1.0)
+            assertEquals(listOf("loop-handover-drift-recovery"), rig.completions)
+            assertNull(rig.controller.loopState.loopSession)
+        }
+    }
+
+    @Test
+    fun handoverIgnoresStaleSinkTimestampWhenPlayerHasAlreadyCaughtUp() {
+        Rig().use { rig ->
+            val m = rig.session.handoverMixSec + .4
+            val targetSec = rig.session.handoverTrack + .4
+            rig.incoming.positionMs = (targetSec * 1000).roundToLong() + 32L
+            rig.finish(m, targetSec - 1.024)
+
+            assertTrue(rig.incoming.seeks.isEmpty())
+            assertEquals(32.0, rig.session.alignedErrorMs, 1.0)
+            assertEquals(listOf("loop-complete"), rig.completions)
+            assertNull(rig.controller.loopState.loopSession)
+        }
+    }
+
+    @Test
+    fun handoverKeepsTheMeasuredResidualWhenBothClocksAreAligned() {
+        Rig().use { rig ->
+            val m = rig.session.handoverMixSec + .4
+            val targetSec = rig.session.handoverTrack + .4
+            rig.incoming.positionMs = (targetSec * 1000).roundToLong() + 60L
+            rig.finish(m, targetSec + .018)
+
+            assertTrue(rig.incoming.seeks.isEmpty())
+            assertEquals(18.0, rig.session.alignedErrorMs, .1)
+        }
+    }
+
+    @Test
     fun inPortInterruptBetweenSwapAndReleaseDoesNotBailAudibleNativeMix() {
         Rig().use { rig ->
             val previousAlignment = Job()
@@ -113,6 +157,14 @@ class LoopMixDriverTest {
 
         private fun completeReason(): String? = field("lastCompleteReason").get(controller) as String?
 
+        fun finish(m: Double, incomingSec: Double) {
+            val nowNanos = System.nanoTime()
+            outPort.publishPosition(((session.plan.out.loopStart + m) * 1_000_000).roundToLong(),
+                nowNanos, outPort.generation, outPort.clockEpoch)
+            inPort.publishPosition((incomingSec * 1_000_000).roundToLong(), nowNanos, inPort.generation, inPort.clockEpoch)
+            controller.loopMixDriver.finishLoop()
+        }
+
         fun drive(m: Double, interrupted: Boolean = inPort.interrupted) {
             inPort.interrupted = interrupted
             val outPositionUs = ((session.plan.out.loopStart + m) * 1_000_000).roundToLong()
@@ -129,11 +181,21 @@ class LoopMixDriverTest {
 
     private class Deck {
         var state = Player.STATE_READY
-        val player = Proxy.newProxyInstance(ExoPlayer::class.java.classLoader, arrayOf(ExoPlayer::class.java)) { _, method, _ ->
+        var positionMs = 0L
+        var seekOffsetMs = 0L
+        val seeks = mutableListOf<Long>()
+        val player = Proxy.newProxyInstance(ExoPlayer::class.java.classLoader, arrayOf(ExoPlayer::class.java)) { _, method, args ->
             when (method.name) {
                 "getPlaybackState" -> state
                 "getPlayWhenReady" -> true
                 "isPlaying" -> state == Player.STATE_READY
+                "getCurrentPosition" -> positionMs
+                "seekTo" -> {
+                    val targetMs = args!![args.lastIndex] as Long
+                    seeks += targetMs
+                    positionMs = targetMs + seekOffsetMs
+                    null
+                }
                 else -> when (method.returnType) {
                     java.lang.Boolean.TYPE -> false
                     java.lang.Integer.TYPE -> 0
