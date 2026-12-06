@@ -1484,7 +1484,7 @@ class CrossfadeController(
         // like repeated stalls while dragging.
         val safe = deckSpeed(speed, 1.0)
         for (player in listOf(active(), standby()).distinct()) {
-            player.setPlaybackSpeed(safe)
+            player.setKeyLockedPlaybackSpeed(safe)
         }
     }
 
@@ -2392,6 +2392,8 @@ class CrossfadeController(
         override fun incoming(): ExoPlayer? = this@CrossfadeController.incoming
         override fun isHandedOff(): Boolean = handedOff
         override fun isIdle(): Boolean = phase == Phase.IDLE
+        override fun isNativeTransition(): Boolean = phase == Phase.LOOP_ARMING || phase == Phase.LOOP_RUNNING
+        override fun incomingBeatMs(): Double = 60_000.0 / incomingAnalysis.bpm
         override fun nowMs(): Long = this@CrossfadeController.nowMs()
         override fun positionMs(player: ExoPlayer): Double = this@CrossfadeController.positionMs(player)
         override fun userPlaybackSpeed(): Float = AppSettings.playbackSpeed.value

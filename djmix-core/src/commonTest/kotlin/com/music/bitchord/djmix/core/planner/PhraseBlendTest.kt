@@ -12,6 +12,7 @@ import com.music.bitchord.djmix.core.contracts.StemKind
 import com.music.bitchord.djmix.core.contracts.StructureSectionV3
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.djmix.core.contracts.Vc109LaneKind
+import com.music.bitchord.djmix.core.planner.maestro.MaestroJointRanker
 import com.music.bitchord.djmix.core.recipes.ClubEngineCurves
 import com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard
 import kotlin.math.abs
@@ -24,6 +25,40 @@ import kotlin.test.assertTrue
 
 /** The everyday DJ move: a beat-matched phrase blend with a mid-blend bass swap and no stems. */
 class PhraseBlendTest {
+    @Test
+    fun knownClashesTransposeOnlyTheIncomingDeckByTheSmallestCompatibleShift() {
+        val out = track("a", 124.0)
+        for ((key, expected) in listOf("1B" to 1, "6B" to 2)) {
+            val request = PlannerRequest(1, out, track("b", 126.0).copy(keyCamelot = key),
+                djLevel = DjLevel.FESTIVAL, positionMs = 20_000)
+            val plan = assertNotNull(PairPlanner.planPortfolio(request).candidates.firstOrNull {
+                it.choreography?.technique == DjTechnique.PHRASE_BLEND
+            }, key)
+            assertEquals(0, plan.outgoingPitchSemitones)
+            assertEquals(expected, plan.incomingPitchSemitones)
+        }
+    }
+
+    @Test
+    fun unreconcilableKeysLeaveNonLayeredFestivalMoves() {
+        val out = track("a", 124.0)
+        val incoming = track("b", 126.0)
+        val control = PlannerRequest(1, out, incoming, djLevel = DjLevel.FESTIVAL, positionMs = 20_000)
+        val layered = setOf(DjTechnique.ACAPELLA_RIDE, DjTechnique.STEM_MASHUP_VOCAL_OVER,
+            DjTechnique.STAGGERED_STEM_SHUFFLE, DjTechnique.HOOK_INTERPOLATION_TEASE, DjTechnique.DOUBLE_DROP,
+            DjTechnique.PHRASE_BLEND, DjTechnique.MUFFLE_FILTER_OPEN, DjTechnique.LR4_BASS_SWAP)
+        val baseline = ClubEnginePlanner.generateCandidates(control, BuiltInRecipeCatalog.entries).candidates
+        assertTrue(baseline.any { it.choreography?.technique == DjTechnique.PHRASE_BLEND })
+        assertTrue(baseline.any { it.choreography?.technique in layered - DjTechnique.PHRASE_BLEND })
+        val clash = control.copy(inTrack = incoming.copy(keyCamelot = "9B"))
+        val candidates = PairPlanner.planPortfolio(clash).candidates
+        assertTrue(candidates.isNotEmpty())
+        assertTrue(candidates.none { it.choreography?.technique in layered })
+        val rankerCandidates = MaestroJointRanker.rank(clash, baseline, 10)
+        assertTrue(rankerCandidates.isNotEmpty())
+        assertTrue(rankerCandidates.none { it.choreography?.technique in layered })
+    }
+
     @Test
     fun clubPrefersAStemFreePhraseBlendForMatchableTempos() {
         val request = PlannerRequest(1, track("a", 124.0), track("b", 126.0), djLevel = DjLevel.CLUB, positionMs = 20_000)

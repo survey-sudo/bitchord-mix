@@ -670,18 +670,25 @@ class PrecisionAudioSink(
         val trackUs = blockUs - loop.streamOffsetUs
         val start = Math.round((trackUs - arm.takeoverUs) * arm.sampleRate / 1_000_000.0)
         val end = start + frames
-        if (end <= arm.firstFrame) return false
-        if (!loopRendering && start > arm.firstFrame + frames) {
+        // The renderer's output runs arm.latencyFrames behind the frame it is
+        // asked for, so it is asked that far ahead of the sink: sink frame S
+        // then carries the deck's sample S, in step with the song's own.
+        val renderStart = start + arm.latencyFrames
+        if (renderStart + frames <= arm.firstFrame) return false
+        if (!loopRendering && renderStart > arm.firstFrame + frames) {
             // Armed too late to pre-roll the decks: no splice at all, rather than a cut.
             loop.interrupted = true
             return false
         }
         loopRendering = true
-        arm.renderer.render(start, loopScratch, 0, frames)
+        arm.renderer.render(renderStart, loopScratch, 0, frames)
         val handover = (HANDOVER_SECONDS * arm.sampleRate).toLong()
         val samples = audioBlock.samples
         val port = loop
         val capture = LoopMixPort.SPLICE_CAPTURE
+        if (start < 0 && end > -capture) {
+            port.spliceCaptureStart = minOf(port.spliceCaptureStart, (start + capture).coerceAtLeast(0).toInt())
+        }
         for (i in 0 until frames) {
             val frame = start + i
             if (frame >= -capture && frame < 0) {
@@ -721,7 +728,7 @@ class PrecisionAudioSink(
             val frames = minOf(GENERATED_FRAMES, audioBlock.capacityFrames)
             audioBlock.reset(frames)
             val renderStarted = System.nanoTime()
-            arm.renderer.render(loopNextFrame, audioBlock.samples, 0, frames)
+            arm.renderer.render(loopNextFrame + arm.latencyFrames, audioBlock.samples, 0, frames)
             val renderTookNs = System.nanoTime() - renderStarted
             val rate = configuredSampleRate
             // A block that only just misses its budget is scheduling noise.

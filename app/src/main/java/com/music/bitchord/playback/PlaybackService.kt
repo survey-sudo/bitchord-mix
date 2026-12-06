@@ -2935,7 +2935,7 @@ class PlaybackService : MediaLibraryService() {
             // The listener's speed, not the active player's: straight after an
             // Advanced Automix blend the active player is still easing off its
             // beatmatch stretch, and copying that would keep it for good.
-            standbyPlayer.setPlaybackSpeed(AppSettings.playbackSpeed.value)
+            standbyPlayer.setKeyLockedPlaybackSpeed(AppSettings.playbackSpeed.value)
             standbyPlayer.volume = 0f
             standbyPlayer.setMediaItems(newItems, currentIndex, alignedStartPos)
             spareLoudness().track(mediaId, nextMediaIdOf(standbyPlayer))
@@ -8156,7 +8156,7 @@ class PlaybackService : MediaLibraryService() {
      */
     private fun applySettings(player: ExoPlayer) {
         player.skipSilenceEnabled = AppSettings.skipSilence.value
-        player.setPlaybackSpeed(AppSettings.playbackSpeed.value)
+        player.setKeyLockedPlaybackSpeed(AppSettings.playbackSpeed.value)
         // Restore persisted shuffle and repeat states on startup. Assign both
         // values: Android can destroy and recreate the service while retaining
         // this process, so QueueShuffle's process-wide object may still hold
@@ -8582,7 +8582,7 @@ class PlaybackService : MediaLibraryService() {
             // when it restores the rate, so the change still lands.
             AppSettings.playbackSpeed.collect { speed ->
                 if (crossfade?.isTransitioning() == true) return@collect
-                crossfade?.applyPlaybackSpeed(speed) ?: eachPlayer { it.setPlaybackSpeed(speed) }
+                crossfade?.applyPlaybackSpeed(speed) ?: eachPlayer { it.setKeyLockedPlaybackSpeed(speed) }
             }
         }
         scope.launch {
@@ -9745,6 +9745,7 @@ class PlaybackService : MediaLibraryService() {
         // reconcile anyway.
         override fun seekTo(positionMs: Long) {
             if (locked()) return
+            AutomixTelemetry.noteSeekOrigin("session:seekTo")
             onUserIntent()
             if (cast.active) {
                 cast.seekTo(positionMs)
@@ -9775,6 +9776,7 @@ class PlaybackService : MediaLibraryService() {
 
         override fun seekToPrevious() {
             if (locked()) return
+            AutomixTelemetry.noteSeekOrigin("session:seekToPrevious")
             onAutoMixInterruptingIntent()
             if (cast.active) {
                 castPrevious()
@@ -9785,6 +9787,7 @@ class PlaybackService : MediaLibraryService() {
 
         override fun seekToDefaultPosition() {
             if (locked()) return
+            AutomixTelemetry.noteSeekOrigin("session:seekToDefaultPosition")
             onUserIntent()
             if (cast.active) {
                 cast.seekTo(0L)
@@ -9895,6 +9898,7 @@ class PlaybackService : MediaLibraryService() {
                 seekTo(positionMs)
                 return
             }
+            AutomixTelemetry.noteSeekOrigin("session:seekTo(index)")
             onUserIntent()
             crossfade.onSkipRequested()
             if (mediaItemIndex < wrappedPlayer.currentMediaItemIndex) {
@@ -9933,6 +9937,7 @@ class PlaybackService : MediaLibraryService() {
 
         override fun seekToPreviousMediaItem() {
             if (locked()) return
+            AutomixTelemetry.noteSeekOrigin("session:seekToPreviousMediaItem")
             onUserIntent()
             crossfade.onSkipRequested()
             if (cast.active) {
@@ -9944,6 +9949,7 @@ class PlaybackService : MediaLibraryService() {
 
         override fun seekToNextMediaItem() {
             if (locked()) return
+            AutomixTelemetry.noteSeekOrigin("session:seekToNextMediaItem")
             onUserIntent()
             crossfade.onSkipRequested()
             wrappedPlayer.seekToNextMediaItem()
@@ -9951,6 +9957,7 @@ class PlaybackService : MediaLibraryService() {
 
         override fun seekToNext() {
             if (locked()) return
+            AutomixTelemetry.noteSeekOrigin("session:seekToNext")
             onUserIntent()
             crossfade.onSkipRequested()
             wrappedPlayer.seekToNext()

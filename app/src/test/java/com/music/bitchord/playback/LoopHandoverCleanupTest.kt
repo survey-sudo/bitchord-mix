@@ -1,6 +1,7 @@
 package com.music.bitchord.playback
 
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
 import androidx.media3.exoplayer.ExoPlayer
@@ -52,6 +53,7 @@ class LoopHandoverCleanupTest {
                 "getNextMediaItemIndex" -> if (items.size > 1) 1 else -1
                 "getCurrentTimeline" -> Timeline.EMPTY
                 "getPlaybackState" -> state
+                "getPlaybackParameters" -> PlaybackParameters.DEFAULT
                 "getPlayWhenReady" -> ready
                 "setPlayWhenReady" -> { ready = args!![0] as Boolean; events.add("$name:play=$ready"); null }
                 "isPlaying" -> { onIsPlaying?.invoke(); playing && ready && state == Player.STATE_READY }
@@ -234,7 +236,7 @@ class LoopHandoverCleanupTest {
     @Test fun genuineDriftRecoversToCurrentTimelineNotFrozenEndpoint() {
         Rig().use { r ->
             r.registerSessionListener()
-            r.incomingPosition(13.55)
+            r.incomingPosition(12.75)
             r.inn.onSeek = { r.inPort.invalidatePosition(); r.inPort.interrupted = true }
             r.invoke()
             assertEquals(1, r.inn.seeks.size)

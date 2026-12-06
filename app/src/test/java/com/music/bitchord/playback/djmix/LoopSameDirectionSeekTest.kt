@@ -1,5 +1,6 @@
 package com.music.bitchord.playback.djmix
 
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import com.music.bitchord.playback.CrossfadeController
@@ -131,6 +132,7 @@ class LoopSameDirectionSeekTest {
         val player = Proxy.newProxyInstance(ExoPlayer::class.java.classLoader, arrayOf(ExoPlayer::class.java)) { _, method, args ->
             when (method.name) {
                 "getPlaybackState" -> state
+                "getPlaybackParameters" -> PlaybackParameters.DEFAULT
                 "getPlayWhenReady" -> true
                 "isPlaying" -> state == Player.STATE_READY
                 "getCurrentPosition" -> positionMs

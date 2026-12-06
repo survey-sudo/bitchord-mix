@@ -536,12 +536,13 @@ class DjRecipeCatalogPolishTest {
         val out = dropSectionTrack("out", 87.0).copy(keyCamelot = "1A")
         val inn = dropSectionTrack("in", 87.0).copy(keyCamelot = "7B")
         val request = PlannerRequest(1L, out, inn, djLevel = DjLevel.FESTIVAL, positionMs = 0L, preferNoStemVariant = true)
-        val outcome = PairPlanner.plan(request, listOf(BuiltInRecipeCatalog.F4, BuiltInRecipeCatalog.F8))
-        if (outcome is MixOutcome.Refused) {
-            assertTrue(outcome.reason != RefusalReason.HARMONY_INCOMPATIBLE, outcome.detail)
-            assertFalse(outcome.detail.startsWith("F4: incompatible Camelot keys"))
-            assertIs<MixOutcome.Refused>(PairPlanner.planLastResortMusicalExit(request))
-        }
+        val restricted = assertIs<MixOutcome.Refused>(
+            PairPlanner.plan(request, listOf(BuiltInRecipeCatalog.F4, BuiltInRecipeCatalog.F8)),
+        )
+        assertTrue(restricted.reason != RefusalReason.HARMONY_INCOMPATIBLE, restricted.detail)
+        assertFalse(restricted.detail.startsWith("F4: incompatible Camelot keys"))
+        val fallback = assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.planLastResortMusicalExit(request)).value
+        assertTrue(fallback.choreography?.technique !in setOf(DjTechnique.STEM_MASHUP_VOCAL_OVER, DjTechnique.DOUBLE_DROP))
     }
 
     @Test

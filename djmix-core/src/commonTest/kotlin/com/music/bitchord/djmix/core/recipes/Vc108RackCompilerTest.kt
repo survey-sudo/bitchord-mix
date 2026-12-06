@@ -1,5 +1,6 @@
 package com.music.bitchord.djmix.core.recipes
 
+import com.music.bitchord.djmix.core.contracts.DeckRenderSetupV1
 import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.DjLevel
 import com.music.bitchord.djmix.core.contracts.DjTechnique
@@ -10,11 +11,15 @@ import com.music.bitchord.djmix.core.contracts.EnvelopeKind
 import com.music.bitchord.djmix.core.contracts.MixOutcome
 import com.music.bitchord.djmix.core.contracts.StemKind
 import com.music.bitchord.djmix.core.contracts.StemRegionRef
+import com.music.bitchord.djmix.core.contracts.TempoGlideCurve
 import com.music.bitchord.djmix.core.contracts.TransitionScriptV1
 import com.music.bitchord.djmix.core.contracts.Vc108Choreography
 import com.music.bitchord.djmix.core.contracts.Vc109LaneKind
 import com.music.bitchord.djmix.core.planner.TempoBridgePlanner
 import kotlin.math.roundToLong
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.sin
 import com.music.bitchord.djmix.core.contracts.InstrumentalBedCarry
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -454,5 +459,69 @@ class Vc108RackCompilerTest {
             atRampEnd, .0001)
         assertEquals(84.0 / 86.0, (geometry.out.knotPositions.last() - atRampEnd) /
             (geometry.out.knotFrames.last() - ramp.endFrame), .0001)
+    }
+
+    @Test
+    fun jitteryTrackedBeatsStayWithinFiveMsWithoutSteppedRates() {
+        val fixture = CanonicalFixture()
+        val recipe = assertNotNull(RecipeRegistry.builtIn("S2"))
+        val plan = fixture.plan(recipe).copy(recipeParams = mapOf("clubEngine" to 1.0),
+            choreography = Vc108Choreography(DjTechnique.PHRASE_BLEND, beatMatched = true))
+        val out = fixture.geometry.out
+        val sr = fixture.sr.toDouble()
+        val frames = (0..32).map { it * .5 * sr } + out.knotFrames.last()
+        val positions = frames.mapIndexed { index, frame ->
+            val jitter = if (index in 1..31) {
+                .008 * sin(PI * index / 32) + if (index % 2 == 0) .0035 else -.0035
+            } else 0.0
+            out.knotPositions.first() + frame + jitter * sr
+        }
+        val raw = fixture.geometry.copy(out = out.copy(knotFrames = frames, knotPositions = positions, trackedBeatKnots = true))
+        val frozen = RecipeInterpreter.freezeVc108DeckRates(plan, raw, fixture.sr).out
+        assertEquals(frames, frozen.knotFrames)
+        assertEquals(positions.first(), frozen.knotPositions.first(), 1e-7)
+        assertEquals(positions[32], frozen.knotPositions[32], 1e-7)
+        assertTrue(positions.zip(frozen.knotPositions).all { (tracked, fitted) -> abs(tracked - fitted) <= .005 * sr + 1e-7 })
+        val rates = (1..32).map { (frozen.knotPositions[it] - frozen.knotPositions[it - 1]) / (frames[it] - frames[it - 1]) }
+        assertTrue(rates.zipWithNext().all { (a, b) -> abs(b - a) <= .002 + 1e-9 })
+    }
+
+    @Test
+    fun sharedTempoGlidesFreezeTheExactSmoothstepIntegralAndContinuousEndpoints() {
+        val fixture = CanonicalFixture(hold = 4.0)
+        val recipe = assertNotNull(RecipeRegistry.builtIn("S2"))
+        val move = Vc108Choreography(DjTechnique.PHRASE_BLEND, outgoingRate = 1.024, approachSeconds = 4.0,
+            incomingRate = .98, tempoGlide = SharedTempoGlide(120.0, 1.024, .98, 4.0, 1.0), beatMatched = true)
+        val plan = fixture.plan(recipe, DjLevel.CLUB).let {
+            it.copy(recipeParams = it.recipeParams + ("clubEngine" to 1.0), choreography = move)
+        }
+        fun withSamples(deck: DeckRenderSetupV1, seconds: List<Double>, hold: Double = 0.0): DeckRenderSetupV1 {
+            val frames = (deck.knotFrames + seconds.map { it * fixture.sr }).distinct().sorted()
+            val positions = frames.map { deck.knotPositions.first() + (it - hold * fixture.sr).coerceAtLeast(0.0) }
+            return deck.copy(knotFrames = frames, knotPositions = positions)
+        }
+        val raw = fixture.geometry.copy(out = withSamples(fixture.geometry.out, listOf(1.0, 2.0, 3.0)),
+            inbound = withSamples(fixture.geometry.inbound, listOf(16.25, 16.5, 16.75), hold = fixture.hold))
+        val geometry = RecipeInterpreter.freezeVc108DeckRates(plan, raw, fixture.sr)
+        val outcome = RecipeInterpreter.compileFrozen(recipe, plan, geometry,
+            fixture.region(DeckTarget.OUT, geometry), fixture.region(DeckTarget.IN, geometry))
+        val compiled = assertIs<MixOutcome.Ok<TransitionScriptV1>>(outcome, outcome.toString()).value
+        val rack = assertNotNull(compiled.vc108Rack)
+        for ((deck, ramp) in listOf(geometry.out to assertNotNull(rack.outgoing.tempoRamp),
+            geometry.inbound to assertNotNull(rack.incoming.tempoRamp))) {
+            assertTrue(ramp.sCurve)
+            val from = ramp.startFrame.toDouble()
+            val duration = (ramp.endFrame - ramp.startFrame).toDouble()
+            val startPosition = deck.knotPositions[deck.knotFrames.indexOf(from)]
+            val delta = ramp.endRate - ramp.startRate
+            for (u in listOf(0.0, .25, .5, .75, 1.0)) {
+                val expected = startPosition + duration * (ramp.startRate * u + delta * (u * u * u - .5 * u * u * u * u))
+                assertEquals(expected, deck.knotPositions[deck.knotFrames.indexOf(from + duration * u)], 1.0)
+            }
+            for ((u, rate) in listOf(0.0 to ramp.startRate, 1.0 to ramp.endRate)) {
+                assertEquals(rate, TempoGlideCurve.rate(ramp.startRate, ramp.endRate, u - .00001), 1e-8)
+                assertEquals(rate, TempoGlideCurve.rate(ramp.startRate, ramp.endRate, u + .00001), 1e-8)
+            }
+        }
     }
 }

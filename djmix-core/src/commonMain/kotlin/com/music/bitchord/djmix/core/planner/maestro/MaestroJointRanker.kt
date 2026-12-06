@@ -5,6 +5,8 @@ import com.music.bitchord.djmix.core.contracts.DjTechnique
 import com.music.bitchord.djmix.core.contracts.NativeSessionAdmissionDecision
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.planner.AcousticMixVerifier
+import com.music.bitchord.djmix.core.planner.CamelotKey
+import com.music.bitchord.djmix.core.planner.LayeringHarmony
 import com.music.bitchord.djmix.core.planner.PlanTrace
 import com.music.bitchord.djmix.core.planner.PlannerRequest
 import com.music.bitchord.djmix.core.planner.TempoBridgePlanner
@@ -34,6 +36,7 @@ internal object MaestroJointRanker {
         trace: PlanTrace? = null): List<TransitionPlanV1> {
         if (candidates.isEmpty() || limit <= 0) return emptyList()
         val recent = AcousticMixVerifier.recentSignatures(request)
+        val keys = LayeringHarmony.forPair(request)
         val ranked = candidates.asSequence()
             .filter { plan ->
                 val dropped = if (plan.recipeId in request.excludedRecipeIds) "excluded" else
@@ -51,6 +54,9 @@ internal object MaestroJointRanker {
             .distinctBy { plan ->
                 listOf(plan.recipeId, plan.choreography, plan.frozenExitMs, plan.frozenEntryMs, plan.overlapDurationMs)
             }
+            .mapNotNull { plan ->
+                if (keys == null) plan else keys.qualify(plan).also { if (it == null) trace?.reject(plan, "key-clash") }
+            }
             .map { plan ->
                 if (plan.acousticVerification == null) AcousticMixVerifier.verifyWithRepair(request, plan) else plan
             }
@@ -59,7 +65,7 @@ internal object MaestroJointRanker {
                 if (!decision.admitted) trace?.reject(plan, PlanTrace.verifierCause(decision))
                 decision.admitted
             }
-            .map { it to score(request, it) }
+            .map { it to score(request, it, keys) }
             .sortedWith(compareByDescending<Pair<TransitionPlanV1, CandidateScore>> { it.second.total }
                 .thenByDescending { it.first.overlapDurationMs })
             .toList()
@@ -86,7 +92,7 @@ internal object MaestroJointRanker {
         }
     }
 
-    private fun score(request: PlannerRequest, plan: TransitionPlanV1): CandidateScore {
+    private fun score(request: PlannerRequest, plan: TransitionPlanV1, keys: LayeringHarmony?): CandidateScore {
         val out = request.outTrack
         val incoming = request.inTrack
         val outBar = TrackSignalOps.barDurationMs(out)
@@ -110,9 +116,12 @@ internal object MaestroJointRanker {
         val vocalProtection = (1.0 - vocalRisk.coerceIn(0f, 1f) * .72 - if (lyricInterruption && !ridesVocal) .28 else 0.0)
             .coerceIn(0.0, 1.0)
 
-        val harmony = TrackSignalOps.localOverlapHarmony(out, incoming, plan.frozenExitMs, plan.frozenEntryMs,
+        val shiftedHarmony = keys?.takeIf { plan.outgoingPitchSemitones != 0 || plan.incomingPitchSemitones != 0 }?.let {
+            it.outgoing.transpose(plan.outgoingPitchSemitones).compatibilityScore(it.incoming.transpose(plan.incomingPitchSemitones))
+        }
+        val harmony = shiftedHarmony ?: TrackSignalOps.localOverlapHarmony(out, incoming, plan.frozenExitMs, plan.frozenEntryMs,
             ((plan.overlapDurationMs / outBar).toInt()).coerceIn(1, 16), outBar, inBar)
-            ?: com.music.bitchord.djmix.core.planner.CamelotKey.compatibilityScore(
+            ?: CamelotKey.compatibilityScore(
                 out.keyCamelot, incoming.keyCamelot, out.keyConfidence, incoming.keyConfidence,
             )
         val outEnergy = TrackSignalOps.meanEnergyInWindow(out, plan.frozenExitMs,

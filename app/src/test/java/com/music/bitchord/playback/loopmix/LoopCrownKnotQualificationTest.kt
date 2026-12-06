@@ -29,18 +29,13 @@ internal object LoopCrownFixtures {
         plan, clock, SAMPLE_RATE, outAnalysis, inAnalysis, false, clock.releaseAt, 1.0,
     )
 
-    // All observed intervals pass the existing +/-18% grid rule, and the
-        // declared four-bar body is exact. A late +17%-legal local beat at a
-    // nominally safe 1.333x ramp emits an out-of-envelope actual session rate.
-    fun irregularOut(plan: LoopMix.Plan): TrackAnalysis {
+    fun irregularOut(plan: LoopMix.Plan, abrupt: Boolean = false): TrackAnalysis {
         val b = plan.out.beatSec
         val start = plan.out.loopStart
-        // Repeat the measured per-bar beat pattern across the entire four-bar
-        // crown. The late ramp then encounters the same real local interval.
         val beats = (0..plan.out.beats).map { index ->
             val bar = index / 4
             val beat = index % 4
-            val offset = when (beat) { 0 -> 0.0; 1 -> 1.17; 2 -> 2.11; 3 -> 3.05; else -> 0.0 }
+            val offset = when (beat) { 1 -> if (abrupt) 1.17 else 1.07; 2 -> 2.07; else -> beat.toDouble() }
             start + (bar * 4 + offset) * b
         }
         return TrackAnalysis(tailBeats = BeatSide(beats, emptyList(), plan.out.bpm, .9))
@@ -89,7 +84,9 @@ class LoopCrownKnotQualificationTest {
         val k = LoopCrownFixtures.knots(p, outAnalysis = analysis)
         assertEquals(GridSource.TRACKED, k.outGridSource)
         assertEquals(GridSource.CLOCK, k.inGridSource)
-        assertEquals(p.out.loopStart + 1.17 * p.out.beatSec, k.outPositionsSec[1], 1e-10)
+        assertEquals(p.out.loopStart + 1.07 * p.out.beatSec, k.outPositionsSec[1], 1e-10)
+        val abrupt = LoopCrownFixtures.knots(p, outAnalysis = LoopCrownFixtures.irregularOut(p, abrupt = true))
+        assertEquals(GridSource.CLOCK, abrupt.outGridSource)
         // Anchor evidence cannot rescue an analysis window rejected by the
         // exact pre-existing trackedBeatsInWindow coverage gate.
         val tail = requireNotNull(analysis.tailBeats)
@@ -154,7 +151,7 @@ class LoopCrownKnotQualificationTest {
         val p = LoopCrownFixtures.plan(120.0, 160.0)
         assertTrue(LoopMix.qualifyCrown(p).accepted)
         val k = LoopCrownFixtures.knots(p, outAnalysis = LoopCrownFixtures.irregularOut(p))
-        assertEquals(p.out.loopStart + 1.17 * p.out.beatSec, k.outPositionsSec[1], 1e-10)
+        assertEquals(p.out.loopStart + 1.07 * p.out.beatSec, k.outPositionsSec[1], 1e-10)
         val q = LoopCrownFixtures.qualify(p, k)
         assertFalse(q.accepted)
         assertEquals("crown_actual_out_rate", q.refusal)

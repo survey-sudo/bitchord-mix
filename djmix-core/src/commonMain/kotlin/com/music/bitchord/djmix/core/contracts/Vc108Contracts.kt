@@ -151,6 +151,22 @@ data class SharedTempoGlide(
     val settleSeconds: Double,
 )
 
+/** Unit-agnostic smoothstep rate and its exact integral, shared by planning and playback. */
+object TempoGlideCurve {
+    fun rate(startRate: Double, endRate: Double, progress: Double): Double {
+        val u = progress.coerceIn(0.0, 1.0)
+        return startRate + (endRate - startRate) * u * u * (3.0 - 2.0 * u)
+    }
+
+    // Keep in sync with native ApproachTempoRamp::advanceTo. Both endpoints are exact.
+    fun advance(startRate: Double, endRate: Double, duration: Double, elapsed: Double): Double {
+        if (duration <= 0.0) return 0.0
+        val u = (elapsed / duration).coerceIn(0.0, 1.0)
+        val integral = u * u * u * (1.0 - u / 2.0)
+        return duration * (startRate * u + (endRate - startRate) * integral)
+    }
+}
+
 @Serializable
 data class InstrumentalBedCarry(val startMixMs: Long, val beats: Int)
 

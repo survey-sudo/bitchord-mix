@@ -101,7 +101,15 @@ class LoopMixSession private constructor(
     /** Track microseconds of the outgoing loop start: where the sink splices. */
     val takeoverUs: Long = (plan.out.loopStart * 1_000_000).roundToLong()
 
-    val limiterLatencySec: Double get() = if (sampleRate > 0) renderer.limiterLatencyFrames().toDouble() / sampleRate else 0.0
+    /**
+     * The renderer's output delay (its lookahead limiter), which the outgoing
+     * sink compensates by rendering that far ahead ([LoopMixPort.OutArm.latencyFrames]).
+     * Everything that reads the sink's clock therefore reads deck time directly:
+     * heard mix time == sink time, with no latency term to subtract. Recorded at
+     * [attach] for telemetry; 0 before it.
+     */
+    var limiterLatencyFrames: Long = 0L
+        private set
 
     /** Native probe and repairs for this exact prepared execution; set before publication. */
     var acousticVerifiedPlan: TransitionPlanV1? = null
@@ -180,7 +188,8 @@ class LoopMixSession private constructor(
         outPort = out
         inPort = inn
         val firstFrame = renderer.firstFrame()
-        out.armOutgoing(LoopMixPort.OutArm(renderer, takeoverUs, sampleRate, firstFrame))
+        limiterLatencyFrames = renderer.limiterLatencyFrames().coerceAtLeast(0).toLong()
+        out.armOutgoing(LoopMixPort.OutArm(renderer, takeoverUs, sampleRate, firstFrame, limiterLatencyFrames))
     }
 
     internal fun armIncoming(port: LoopMixPort, outgoingNormalization: Float, incomingNormalization: Float) {
@@ -230,7 +239,7 @@ class LoopMixSession private constructor(
 
     /** The decoder's rate-1 timeline, anchored to the actual renderer knot. */
     fun incomingTrackNow(nowNanos: Long, outgoingPlaying: Boolean): Double? =
-        mixSeconds(nowNanos, outgoingPlaying)?.let { handoverTrack + (it - handoverMixSec) - limiterLatencySec }
+        mixSeconds(nowNanos, outgoingPlaying)?.let { handoverTrack + (it - handoverMixSec) }
 
     val handoverMixSec: Double get() = canonicalGeometry?.handoverMixSec ?: clock.elementAt
 

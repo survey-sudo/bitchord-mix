@@ -132,6 +132,12 @@ data class PairTimings(
     val fxCount: Int = 0,
     val stems: Int = 0,
     val fallbackReason: String = "",
+    /** Renderer limiter latency the outgoing sink rendered ahead by (frames); 0 before the takeover. */
+    val limiterLatencyFrames: Long = 0L,
+    /** Frames the deck's pre-roll lags the song it took over from (positive: deck late); null until measured. */
+    val spliceLagFrames: Int? = null,
+    /** Normalised correlation of deck and song at [spliceLagFrames]; null until measured. */
+    val spliceCorrelation: Double? = null,
 ) {
     fun toTelemetryMap(): Map<String, Any?> = mapOf(
         "outId" to outId,
@@ -151,6 +157,9 @@ data class PairTimings(
         "fxCount" to fxCount,
         "stems" to stems,
         "fallbackReason" to fallbackReason,
+        "limiterLatencyFrames" to limiterLatencyFrames,
+        "spliceLagFrames" to spliceLagFrames,
+        "spliceCorrelation" to spliceCorrelation,
     )
 }
 
@@ -1274,6 +1283,30 @@ class PairPreparer(
             fallbackReason = fallbackReason.orEmpty(),
             watchdog = watchdog ?: false,
         )
+    }
+
+    /**
+     * The takeover's splice diagnostics (R8 strips the Log.d that used to be their only
+     * record): the limiter latency the sink compensated, and how far the deck's pre-roll
+     * really sits from the song it replaced. Either half may arrive alone; the measured
+     * lag follows the takeover by the cost of one cross-correlation.
+     */
+    fun recordSplice(
+        outId: String,
+        inId: String,
+        limiterLatencyFrames: Long? = null,
+        spliceLagFrames: Int? = null,
+        spliceCorrelation: Double? = null,
+    ) {
+        updateIfPair(outId, inId) { cur ->
+            cur.copy(
+                timings = cur.timings.copy(
+                    limiterLatencyFrames = limiterLatencyFrames ?: cur.timings.limiterLatencyFrames,
+                    spliceLagFrames = spliceLagFrames ?: cur.timings.spliceLagFrames,
+                    spliceCorrelation = spliceCorrelation ?: cur.timings.spliceCorrelation,
+                ),
+            )
+        }
     }
 
     fun recordWatchdog(

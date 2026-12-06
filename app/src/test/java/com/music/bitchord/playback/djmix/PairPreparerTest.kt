@@ -760,7 +760,9 @@ class PairPreparerTest {
             preparer.markArmed("A", "B", armLeadMs = 3_200L)
             assertEquals(PrepState.ARMED, preparer.state.value?.state)
             preparer.recordTiming("A", "B", buildMs = 410L)
+            preparer.recordSplice("A", "B", limiterLatencyFrames = 144L)
             preparer.markRunning("A", "B")
+            preparer.recordSplice("A", "B", spliceLagFrames = 0, spliceCorrelation = 0.998)
             assertEquals(PrepState.RUNNING, preparer.state.value?.state)
             preparer.markDone("A", "B")
             assertEquals(PrepState.DONE, preparer.state.value?.state)
@@ -768,11 +770,14 @@ class PairPreparerTest {
             preparer.emitTiming(finalTimings)
             assertEquals(1, emittedTimings.size)
             val fields = emittedTimings.single().second
-            assertEquals(17, fields.size)
+            assertEquals(20, fields.size)
             assertEquals(410L, fields["buildMs"])
             assertEquals(3_200L, fields["armLeadMs"])
             assertEquals("CLUB", fields["level"])
             assertEquals("v2-native", fields["path"])
+            assertEquals(144L, fields["limiterLatencyFrames"])
+            assertEquals(0, fields["spliceLagFrames"])
+            assertEquals(0.998, fields["spliceCorrelation"])
         }
         @Suppress("UNUSED_VARIABLE") val unused = statesSeen to collectJob
         preparer.release()

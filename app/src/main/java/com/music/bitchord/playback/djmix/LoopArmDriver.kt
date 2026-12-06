@@ -24,6 +24,7 @@ import com.music.bitchord.playback.SleepTimer
 import com.music.bitchord.playback.TransitionFilterProcessor
 import com.music.bitchord.playback.StandbyQueueTransfer
 import com.music.bitchord.playback.isSelfTransition
+import com.music.bitchord.playback.setKeyLockedPlaybackSpeed
 import com.music.bitchord.playback.loopmix.LoopMixRenderer
 import com.music.bitchord.playback.loopmix.LoopMixSession
 import com.music.bitchord.playback.loopmix.LoopRegion
@@ -963,7 +964,7 @@ internal class LoopArmDriver(
         into.skipSilenceEnabled = false
         into.repeatMode = out.repeatMode
         into.shuffleModeEnabled = false
-        into.setPlaybackSpeed(deckSpeed(AppSettings.playbackSpeed.value, 1.0))
+        into.setKeyLockedPlaybackSpeed(deckSpeed(AppSettings.playbackSpeed.value, 1.0))
         host.filters.outgoing(TransitionFilterProcessor.OPEN_HZ, TransitionFilterProcessor.OFF_HZ)
         host.filters.outgoingMidDb(0f)
         host.openFiltersWhenSilent()
@@ -1155,12 +1156,21 @@ internal class LoopArmDriver(
                     "trackIndex" to host.outgoingItemIndex,
                 ), binding?.context ?: host.opportunity,
             )
+            host.pairPreparer?.recordSplice(
+                session.outId, session.inId, limiterLatencyFrames = session.limiterLatencyFrames,
+            )
             host.scope.launch(Dispatchers.Default) {
                 session.outPort?.spliceLag()?.let { (lag, score) ->
                     Log.d(
                         TAG,
                         "loop splice: deck ${"%+.2f".format(Locale.ROOT, lag * 1000.0 / session.sampleRate)}ms " +
                             "against its song (r=${"%.3f".format(Locale.ROOT, score)})",
+                    )
+                    // R8 strips the Log.d above from release builds; the pair's mix.timing keeps it.
+                    host.pairPreparer?.recordSplice(
+                        session.outId, session.inId,
+                        spliceLagFrames = lag,
+                        spliceCorrelation = Math.round(score * 1000.0) / 1000.0,
                     )
                 }
             }

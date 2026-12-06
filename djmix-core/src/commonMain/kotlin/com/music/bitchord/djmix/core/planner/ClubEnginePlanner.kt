@@ -49,6 +49,7 @@ internal object ClubEnginePlanner {
         val incoming = request.inTrack
         val level = request.djLevel
         val why = trace ?: PlanTrace(level)
+        val keys = LayeringHarmony.forPair(request)
         val glide = TempoBridgePlanner.sharedGlide(out.bpm, incoming.bpm, level)
         val fading = fadingStart(out)
         if (!out.isUsable || !incoming.isUsable) return TransitionPortfolio(emptyList(), RefusalReason.WAITING_ON_ANALYSIS)
@@ -117,8 +118,13 @@ internal object ClubEnginePlanner {
                     val plan = place(request, recipe, move, fading, rejected)
                         ?: place(request, recipe, move, fading, rejected, compact = true, gates = gates)
                         ?: break
-                    add(plan.copy(tasteAdjustment = PairPlanner.tasteAdjustment(request, id)))
                     rejected += plan.frozenExitMs to plan.frozenEntryMs
+                    val qualified = if (keys == null) plan else keys.qualify(plan)
+                    if (qualified == null) {
+                        why.reject(technique, "key-clash")
+                        break
+                    }
+                    add(qualified.copy(tasteAdjustment = PairPlanner.tasteAdjustment(request, id)))
                 }
             }.also { placed ->
                 if (placed.isEmpty()) why.reject(technique, "place-null:" + (gates.dominant() ?: "none"))
@@ -143,7 +149,9 @@ internal object ClubEnginePlanner {
             DjTechnique.CLEAN_PHRASE_HANDOVER -> Vc108Choreography(technique)
             else -> (plan.choreography ?: return null).copy(technique = technique)
         }
-        return place(request, recipe, move, fadingStart(request.outTrack))
+        val placed = place(request, recipe, move, fadingStart(request.outTrack)) ?: return null
+        val keys = LayeringHarmony.forPair(request)
+        return if (keys == null) placed else keys.qualify(placed)
     }
 
     private fun place(request: PlannerRequest, recipe: RecipeCatalogEntry, move: Vc108Choreography, fading: Long?,

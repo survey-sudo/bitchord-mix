@@ -195,13 +195,17 @@ object PlaybackGeometryQualification {
         if (bestIdx < 0 || bestDist > maxPhaseGate || bestIdx + count >= sideBeats.size) return null
         val out = DoubleArray(count + 1)
         out[0] = anchorStart
+        var previousInterval = 0.0
         for (k in 1..count) {
             val prev = sideBeats[bestIdx + k - 1]
             val cur = sideBeats[bestIdx + k]
             if (!cur.isFinite() || cur <= prev) return null
             val dt = cur - prev
             if (dt <= 0.05 || abs(dt / beatSec - 1.0) > 0.18) return null
+            // Keep sustained drift eligible while rejecting abrupt interval swings.
+            if (k > 1 && abs(dt - previousInterval) > beatSec * 0.10) return null
             out[k] = cur
+            previousInterval = dt
         }
         return out
     }

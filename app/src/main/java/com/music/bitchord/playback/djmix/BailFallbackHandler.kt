@@ -17,6 +17,7 @@ import com.music.bitchord.data.settings.TransitionWindow
 import com.music.bitchord.playback.loopmix.LoopMixPort
 import com.music.bitchord.playback.loopmix.LoopMixRenderer
 import com.music.bitchord.playback.loopmix.LoopMixSession
+import com.music.bitchord.playback.setKeyLockedPlaybackSpeed
 import com.music.bitchord.playback.smart.CountdownStabilizer
 import com.music.bitchord.playback.smart.LoopMix
 import com.music.bitchord.playback.smart.shouldDeclineToMix
@@ -29,11 +30,9 @@ import com.music.bitchord.playback.smart.TransitionPlan
 import com.music.bitchord.playback.smart.TransitionStyle
 import com.music.bitchord.playback.smart.AUDIBLE_MAX_RATE
 import com.music.bitchord.playback.smart.AUDIBLE_MIN_RATE
-import com.music.bitchord.playback.smart.BUILDUP_RISE
 import com.music.bitchord.playback.smart.TransitionTier
 import com.music.bitchord.playback.smart.assessTransitionTier
 import com.music.bitchord.playback.smart.audibleTempoRate
-import com.music.bitchord.playback.smart.deckPlayedRate
 import com.music.bitchord.playback.smart.deckSpeed
 import com.music.bitchord.playback.smart.incomingRateBetween
 import kotlin.math.roundToLong
@@ -851,17 +850,6 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost, pr
             filters.releaseColour()
             filters.releaseEchoes()
             onBlendHeadroom(1f)
-            // A loop mix already plays the incoming player at 1× (the renderer did
-            // the tempo). [incomingPlaybackRate] belongs to the dual-player path
-            // and can still hold the previous blend's rate. Walking the player
-            // off that rate, or re-applying the speed it already has, changes
-            // AudioTrack playback params under the first notes after the splice.
-            val nativeHandover = isLoopRunning() || isLoopArming()
-            val releaseFrom = if (render.buildup) {
-                deckPlayedRate(incomingPlaybackRate, BUILDUP_RISE)
-            } else {
-                incomingPlaybackRate
-            }
             render = RideSpec()
             tempoEngine.clearPhaseNudge()
 
@@ -870,14 +858,7 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost, pr
                 // and owns the queue from here, and the outgoing one is spare.
                 incoming?.let {
                     recoverSurvivor(it)
-                    // djmix18 (Bug 1): NEVER run beginEase()/driveEase() WSOLA speed steps
-                    // across B's solo intro after handover. handOff() already reset this player
-                    // to the listener speed while the outgoing tail masked the single change;
-                    // finish() now only re-asserts that speed (no steps). Stepping 1.62s apart
-                    // over the solo intro is what stuttered on vocals/beats. A native mix skips
-                    // this for the same reason; classic handoffs get the same guarantee.
-                    @Suppress("UNUSED_VARIABLE") val releaseFromUnused = releaseFrom
-                    tempoEngine.onHandedOffFinish(it)
+                    tempoEngine.onHandedOffFinish(it, nativeHandover = didTakeOver == true)
                 }
                 outgoing?.let(this@BailFallbackHandler::retire)
             } else {
@@ -887,7 +868,7 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost, pr
                     recoverSurvivor(out)
                     // Sped up for a blend that never came: walk it back like any stretch.
                     if (outgoingPlaybackRate != 1.0) {
-                        tempoEngine.beginEase(out, outgoingPlaybackRate, out.currentMediaItem?.let(analysisFor) ?: TrackAnalysis())
+                        tempoEngine.beginEase(out)
                     }
                 }
                 incoming?.let(this@BailFallbackHandler::retire)
@@ -1033,7 +1014,7 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost, pr
             // the session: a hold left on it would pause every track at its end.
             player.pauseAtEndOfMediaItems = false
             player.volume = 1f
-            player.setPlaybackSpeed(deckSpeed(AppSettings.playbackSpeed.value, 1.0))
+            player.setKeyLockedPlaybackSpeed(deckSpeed(AppSettings.playbackSpeed.value, 1.0))
             tracks.incomingTempo(1f)
             tracks.outgoingTempo(1f)
         }

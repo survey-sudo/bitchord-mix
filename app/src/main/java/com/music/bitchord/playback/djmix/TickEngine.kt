@@ -123,7 +123,11 @@ internal class TickEngine(private val host: TickEngineHost) {
                             AutomixTelemetry.event("mix.tick.recovered", mapOf("phase" to phaseName, "failedTicks" to failedTicks))
                             failedTicks = 0L
                         }
-                        if (nearTarget) 20L else base
+                        when {
+                            nearTarget -> 20L
+                            tempoEngine.needsFastTick(isArming(), outgoing) -> minOf(base, EaseTempoEngine.GLIDE_TICK_MS)
+                            else -> base
+                        }
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (error: Exception) {
@@ -284,7 +288,8 @@ internal class TickEngine(private val host: TickEngineHost) {
                 }
             }
 
-            if (isIdle()) tempoEngine.driveEase()
+            tempoEngine.driveEase()
+            if (isFading()) tempoEngine.driveOutgoingAtFade(outgoing)
 
             val watchForStall = isIdle() || isLoopArming()
             dispatchPhaseTick()

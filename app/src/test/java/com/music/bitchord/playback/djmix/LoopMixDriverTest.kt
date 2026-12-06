@@ -1,5 +1,6 @@
 package com.music.bitchord.playback.djmix
 
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import com.music.bitchord.playback.CrossfadeController
@@ -54,6 +55,28 @@ class LoopMixDriverTest {
             assertEquals(32.0, rig.session.alignedErrorMs, 1.0)
             assertEquals(listOf("loop-complete"), rig.completions)
             assertNull(rig.controller.loopState.loopSession)
+        }
+    }
+
+    @Test
+    fun handoverNeverSeeksAPlayerTheListenerAlreadyHears() {
+        // Both clocks agree that the incoming player is 300 ms behind (then 400 ms ahead of)
+        // the deck, but it is past its handover point, so its sink has already faded it in:
+        // a corrective seek would be a jump in audible music. The residual is accepted and
+        // recorded, never repositioned.
+        listOf(-300L, 400L).forEach { offsetMs ->
+            Rig().use { rig ->
+                val m = rig.session.handoverMixSec + .4
+                val targetSec = rig.session.handoverTrack + .4
+                val targetMs = (targetSec * 1000).roundToLong()
+                rig.incoming.positionMs = targetMs + offsetMs
+                rig.finish(m, targetSec + offsetMs / 1000.0)
+
+                assertTrue("audible player must not be repositioned (offset $offsetMs)", rig.incoming.seeks.isEmpty())
+                assertEquals(listOf("loop-complete"), rig.completions)
+                assertEquals(offsetMs.toDouble(), rig.session.alignedErrorMs, 1.0)
+                assertNull(rig.controller.loopState.loopSession)
+            }
         }
     }
 
@@ -232,6 +255,7 @@ class LoopMixDriverTest {
         val player = Proxy.newProxyInstance(ExoPlayer::class.java.classLoader, arrayOf(ExoPlayer::class.java)) { _, method, args ->
             when (method.name) {
                 "getPlaybackState" -> state
+                "getPlaybackParameters" -> PlaybackParameters.DEFAULT
                 "getPlayWhenReady" -> playWhenReady
                 "setPlayWhenReady" -> { playWhenReady = args!![0] as Boolean; null }
                 "getPlaybackSuppressionReason" -> suppressionReason
@@ -263,12 +287,14 @@ internal fun testPreparedLoopSession(
     sampleRate: Int,
     generation: Long = 0L,
     planId: String = "",
+    latencyFrames: Int = 0,
 ): LoopMixSession {
     val clock = LoopMix.Clock(plan)
     val renderer = LoopMixRenderer(sampleRate, object : LoopMixRenderer.Readout {
         override fun firstFrame() = 0L
         override fun heard(index: Int) = 0.0
         override fun exitGateViolations() = 0
+        override fun limiterLatencyFrames() = latencyFrames
     })
     val constructor = LoopMixSession::class.java.declaredConstructors.single { it.parameterCount == 18 }
     constructor.isAccessible = true

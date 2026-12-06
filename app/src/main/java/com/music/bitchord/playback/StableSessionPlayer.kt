@@ -160,7 +160,7 @@ internal class StableSessionPlayer(
     }
 
     override fun handleSetPlaybackParameters(parameters: PlaybackParameters): ListenableFuture<*> {
-        delegate.playbackParameters = parameters
+        delegate.setKeyLockedPlaybackSpeed(parameters.speed)
         return done()
     }
 

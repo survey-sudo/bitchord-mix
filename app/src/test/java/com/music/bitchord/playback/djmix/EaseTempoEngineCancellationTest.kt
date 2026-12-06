@@ -2,9 +2,9 @@ package com.music.bitchord.playback.djmix
 
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackParameters
+import com.music.bitchord.playback.setKeyLockedPlaybackSpeed
 import androidx.media3.exoplayer.ExoPlayer
 import com.music.bitchord.playback.TransitionFilters
-import com.music.bitchord.playback.smart.TrackAnalysis
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
@@ -18,6 +18,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 import java.lang.reflect.Proxy
+import kotlin.math.abs
 
 /** Exercises engine lifecycle effects with virtual time; no controller or native player is constructed. */
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -204,6 +205,106 @@ class EaseTempoEngineCancellationTest {
         assertEquals(effects, r.first.effectCount)
     }
 
+    @Test
+    fun outgoingGlideBoundsEveryWriteEvenWhenFadeStartsBeforeItCatchesUp() = Rig().use { r ->
+        val fadeStart = 18_000L
+        val lead = r.engine.configureOutgoingRamp(1.06, 460L, 22_000L, 4_000L)
+        val start = fadeStart - lead
+        r.first.position = start - 1
+        assertFalse(r.engine.needsFastTick(arming = true, out = r.first.player))
+        for (position in start..(start + lead / 2) step EaseTempoEngine.GLIDE_TICK_MS) {
+            r.first.position = position
+            r.engine.maybeRampOutgoing(r.first.player, 1.06)
+        }
+        assertTrue(r.engine.needsFastTick(arming = true, out = r.first.player))
+        assertTrue(r.first.parameters.speed in 1.02f..1.031f)
+        r.first.position = fadeStart // Simulate a delayed arming tick.
+        r.engine.onFadeStart(r.first.player, 0L, 1.06)
+        repeat(150) { r.engine.driveOutgoingAtFade(r.first.player) }
+
+        assertGlide(r.first, 1f, 1.06f)
+        assertFalse(r.engine.needsFastTick(arming = false, out = r.first.player))
+    }
+
+    @Test
+    fun buildupGlidesUpWithoutChangingPitch() = Rig().use { r ->
+        r.engine.prepareIncomingSpeed(r.second.player, .98, localBlendInFlight = false)
+        val start = r.second.parameters.speed
+        r.second.speedWrites.clear()
+        for (step in 0..400) {
+            r.engine.rideBuildup(r.second.player, buildup = true, handedOff = false, localBlendInFlight = false,
+                incomingPlaybackRate = .98, progress = step / 400f)
+        }
+
+        assertGlide(r.second, start, 1.04f)
+        assertEquals(1f, r.second.parameters.pitch, 0f)
+    }
+
+    @Test
+    fun handoverGlidesToExactlyUnityAcrossTheClassicFadeEnd() = Rig().use { r ->
+        r.second.parameters = PlaybackParameters(.96f)
+        r.idle = false
+        r.engine.onHandover(r.second.player, localBlendInFlight = false)
+        assertTrue(r.second.speedWrites.isEmpty())
+        r.session = r.second
+        r.handedOff = true
+        for (elapsed in 0L..7_000L step EaseTempoEngine.GLIDE_TICK_MS) {
+            if (elapsed == 800L) {
+                assertTrue(r.second.parameters.speed > .96f)
+                r.engine.onHandedOffFinish(r.second.player)
+                r.idle = true
+            }
+            r.second.position = 10_000L + elapsed
+            r.engine.driveEase()
+        }
+
+        assertGlide(r.second, .96f, 1f)
+        assertFalse(r.engine.needsFastTick(arming = false, out = null))
+        assertTrue(r.second.volumeWrites.isEmpty())
+    }
+
+    @Test
+    fun nativeHandoverLeavesPlaybackSpeedAlone() = Rig().use { r ->
+        r.nativeTransition = true
+        r.second.parameters = PlaybackParameters(1.02f)
+        r.engine.onHandover(r.second.player, localBlendInFlight = false)
+        r.session = r.second
+        r.engine.onHandedOffFinish(r.second.player)
+        r.second.position += 2_000L
+        r.engine.driveEase()
+        assertTrue(r.second.speedWrites.isEmpty())
+    }
+
+    @Test
+    fun easeBackUsesActualRateAndStopsWritingDuringPause() = Rig().use { r ->
+        r.first.parameters = PlaybackParameters(1.075f)
+        r.engine.beginEase(r.first.player)
+        assertTrue(r.first.speedWrites.isEmpty())
+        r.first.position += 1_000L
+        r.engine.driveEase()
+        r.first.playWhenReady = false
+        val writes = r.first.speedWrites.size
+        repeat(5) { r.engine.driveEase() }
+        assertEquals(writes, r.first.speedWrites.size)
+        assertFalse(r.engine.needsFastTick(arming = false, out = null))
+        r.first.playWhenReady = true
+        for (position in r.first.position..19_000L step EaseTempoEngine.GLIDE_TICK_MS) {
+            r.first.position = position
+            r.engine.driveEase()
+        }
+
+        assertGlide(r.first, 1.075f, 1f)
+    }
+
+    private fun assertGlide(deck: Deck, start: Float, target: Float) {
+        assertTrue(deck.speedWrites.size > 1)
+        for ((before, after) in (listOf(start) + deck.speedWrites).zipWithNext()) {
+            assertTrue("Large write: $before -> $after", abs(after - before) <= .0006f)
+            assertTrue("Glide reversed: $before -> $after", (after - before) * (target - start) > 0f)
+        }
+        assertEquals(target, deck.parameters.speed, 0f)
+    }
+
     private fun assertSettled(deck: Deck, speed: Float, volume: Float) {
         assertEquals(speed, deck.parameters.speed, 0.00001f)
         assertEquals(volume, deck.volume, 0.00001f)
@@ -219,6 +320,7 @@ class EaseTempoEngineCancellationTest {
         var userSpeed = 1f
         var idle = true
         var handedOff = false
+        var nativeTransition = false
         val engine = EaseTempoEngine(object : EaseTempoHost {
             override val scope: CoroutineScope get() = this@Rig.scope
             override val filters: TransitionFilters = TransitionFilters.None
@@ -227,6 +329,8 @@ class EaseTempoEngineCancellationTest {
             override fun incoming(): ExoPlayer = second.player
             override fun isHandedOff(): Boolean = handedOff
             override fun isIdle(): Boolean = idle
+            override fun isNativeTransition(): Boolean = nativeTransition
+            override fun incomingBeatMs(): Double = 500.0
             override fun nowMs(): Long = scheduler.currentTime
             override fun positionMs(player: ExoPlayer): Double = player.currentPosition.toDouble()
             override fun userPlaybackSpeed(): Float = userSpeed
@@ -235,7 +339,8 @@ class EaseTempoEngineCancellationTest {
 
         fun queueReset() {
             first.position = 10_000L
-            engine.beginEase(first.player, 1.05, TrackAnalysis())
+            first.parameters = PlaybackParameters(1.05f)
+            engine.beginEase(first.player)
             first.position = 0L // Backward seek invalidates the ease's threshold.
             engine.driveEase()
         }
@@ -252,6 +357,14 @@ class EaseTempoEngineCancellationTest {
             scope.cancel()
             scheduler.runCurrent()
         }
+    }
+
+    @Test
+    fun keyLockRestoresUnityPitchEvenWhenSpeedDoesNotChange() {
+        val deck = Deck("pitch")
+        deck.parameters = PlaybackParameters(1.035f, .98f)
+        deck.player.setKeyLockedPlaybackSpeed(1.035f)
+        assertEquals(PlaybackParameters(1.035f, 1f), deck.parameters)
     }
 
     private class Deck(id: String) {
@@ -287,6 +400,10 @@ class EaseTempoEngineCancellationTest {
                     val speed = args!![0] as Float
                     parameters = PlaybackParameters(speed)
                     speedWrites += speed
+                    null
+                }
+                "setPlaybackParameters" -> {
+                    parameters = args!![0] as PlaybackParameters
                     null
                 }
                 "setVolume" -> {

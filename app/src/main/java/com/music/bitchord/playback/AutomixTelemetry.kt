@@ -41,6 +41,26 @@ object AutomixTelemetry {
         }
     }
 
+    @Volatile private var seekOrigin = ""
+    @Volatile private var seekOriginNanos = 0L
+
+    /**
+     * Names the caller that is about to move a player's playhead, so the next `mix.seek`
+     * can say who asked for it ([recentSeekOrigin]). The listener only ever sees *that*
+     * a seek happened; without this a scrub, a transport button and an app-issued
+     * correction all look alike in the telemetry.
+     */
+    fun noteSeekOrigin(origin: String) {
+        seekOrigin = origin
+        seekOriginNanos = System.nanoTime()
+    }
+
+    /** The origin noted within [windowMs] ago; "unattributed" when no noting caller ran (an internal Media3/app seek). */
+    fun recentSeekOrigin(windowMs: Long = 1_500L): String {
+        val at = seekOriginNanos
+        return if (at != 0L && System.nanoTime() - at <= windowMs * 1_000_000L) seekOrigin else "unattributed"
+    }
+
     /** Where the JSONL lives ("" when init hasn't run). */
     fun fileLocation(): String {
         val d = dir ?: return ""

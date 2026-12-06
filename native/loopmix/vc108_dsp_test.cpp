@@ -452,6 +452,22 @@ void approachRamp(int rate, bool sCurve) {
   assert(deck.approachRamp.enabled());
   assert(std::abs(deck.playbackRate(rate) - 1.015) < 1e-8);
   assert(std::abs(deck.playbackPosition(rampEnd) - sourceEnd) < 1e-8);
+  if (sCurve) {
+    const double span = rampEnd - rampStart;
+    for (double u : {0., .25, .5, .75, 1.}) {
+      const double frame = rampStart + span * u;
+      const double expected = sourceStart + span * (.95 * u + .13 * (u * u * u - .5 * u * u * u * u));
+      assert(std::abs(deck.playbackPosition(frame) - expected) < 1.0);
+      const double slope = deck.playbackPosition(frame + .5) - deck.playbackPosition(frame - .5);
+      assert(std::abs(slope - deck.playbackRate(frame)) < 1e-7);
+    }
+    const double firstQuarter = deck.playbackRate(rampStart + span * .25);
+    const double lastQuarter = deck.playbackRate(rampStart + span * .75);
+    assert(firstQuarter > .95 && firstQuarter < .95 + .25 * .13);
+    assert(lastQuarter < 1.08 && lastQuarter > .95 + .75 * .13);
+    for (const double boundary : {rampStart, rampEnd})
+      assert(std::abs(deck.playbackRate(boundary - 1) - deck.playbackRate(boundary + 1)) < 1e-8);
+  }
   const auto output = render(renderer, 2 * rate);
   for (int frame = rate / 4; frame < 2 * rate; ++frame) {
     assert(std::isfinite(output[frame]));
@@ -460,6 +476,25 @@ void approachRamp(int rate, bool sCurve) {
   const float shiftedHz = float(523.25 * std::exp2(1.0 / 12));
   for (double start : {.25, .47, .7, 1.15, 1.47, 1.7})
     assert(levelAt(output, rate, shiftedHz, start, start + .12) > .07);
+}
+
+void continuousBeatKnots(int rate) {
+  Renderer renderer(rate);
+  auto& deck = renderer.deck(0);
+  const double beat = rate * .5;
+  deck.knotTimes = {0, beat, 2 * beat, 3 * beat, 4 * beat};
+  deck.knotPositions = {beat, 1.999 * beat, 3 * beat, 4.001 * beat, 5 * beat};
+  deck.left.resize(3 * rate);
+  deck.right.resize(3 * rate);
+  renderer.prepare();
+  assert(deck.transportMode == bitchord::loopmix::Deck::TransportMode::kStretch);
+  for (size_t knot = 1; knot + 1 < deck.knotTimes.size(); ++knot) {
+    const double t = deck.knotTimes[knot];
+    assert(deck.playbackPosition(t) == deck.knotPositions[knot]);
+    assert(std::abs(deck.playbackRate(t - .01) - deck.playbackRate(t + .01)) < 1e-7);
+    const double slope = deck.playbackPosition(t + .5) - deck.playbackPosition(t - .5);
+    assert(std::abs(slope - deck.playbackRate(t)) < 1e-7);
+  }
 }
 
 void setStraightDeck(Renderer& renderer, int index, int seconds, double ratio = 1) {
@@ -775,7 +810,7 @@ void transportSelection(int rate) {
   Renderer smallTempo(rate);
   setStraightDeck(smallTempo, 0, 3, 1.035);
   smallTempo.prepare();
-  assert(smallTempo.deck(0).transportMode == bitchord::loopmix::Deck::TransportMode::kHermite);
+  assert(smallTempo.deck(0).transportMode == bitchord::loopmix::Deck::TransportMode::kStretch);
 
   Renderer largeTempo(rate);
   setStraightDeck(largeTempo, 0, 3, 1.036);
@@ -806,6 +841,86 @@ void transportSelection(int rate) {
     return std::abs(a) < std::abs(b);
   });
   assert(std::abs(int(peak - pcm.begin()) - rate / 2) <= 1);
+}
+
+void keyLockedTransport(int rate) {
+  constexpr float sourceHz = 1000.f;
+  for (const double speed : {.965, 1.035}) {
+    Renderer renderer(rate);
+    setStraightDeck(renderer, 0, 4, speed);
+    auto& deck = renderer.deck(0);
+    for (int frame = 0; frame < int(deck.left.size()); ++frame)
+      deck.left[frame] = deck.right[frame] = sine(frame, sourceHz, rate, .2f);
+    Vc108RackSettings config;
+    config.unified = true;
+    assert(renderer.setVc108Rack(config));
+    renderer.prepare();
+    const auto pcm = render(renderer, 2 * rate);
+    const double locked = levelAt(pcm, rate, sourceHz, .5, 1.75);
+    const double varispeed = levelAt(pcm, rate, float(sourceHz * speed), .5, 1.75);
+    std::printf("%d Hz key lock at %.3fx: %.5f at 1000 Hz vs %.5f at varispeed frequency\n",
+        rate, speed, locked, varispeed);
+    assert(locked > .05 && locked > 10 * varispeed);
+  }
+}
+
+void keyLockedSplice(int rate) {
+  Renderer renderer(rate);
+  auto& deck = renderer.deck(0);
+  const int cue = rate;
+  deck.preroll = .4;
+  deck.knotTimes = {0, double(rate), 3. * rate};
+  deck.knotPositions = {double(cue), cue + 1.0175 * rate, cue + (1.0175 + 2.07) * rate};
+  deck.left.resize(5 * rate);
+  deck.right.resize(deck.left.size());
+  for (int frame = 0; frame < int(deck.left.size()); ++frame)
+    deck.left[frame] = deck.right[frame] = sine(frame, 117.f, rate, .1f) + sine(frame, 6859.f, rate, .09f);
+  Vc108RackSettings config;
+  config.unified = true;
+  config.decks[0].tempoRamp = {0, rate, 1., 1.035, true};
+  assert(renderer.setVc108Rack(config));
+  renderer.prepare();
+  const int delay = renderer.limiterLatencyFrames();
+  assert(deck.transportMode == bitchord::loopmix::Deck::TransportMode::kStretch && delay > 0);
+  constexpr int blockFrames = 256;
+  std::array<float, 2 * blockFrames> pcm{};
+  double product = 0, referencePower = 0, renderPower = 0;
+  for (int64_t frame = renderer.firstFrame(); frame < delay; frame += blockFrames) {
+    const int count = int(std::min<int64_t>(blockFrames, delay - frame));
+    renderer.render(frame, pcm.data(), count);
+    for (int sample = 0; sample < count; ++sample) {
+      const int64_t heardFrame = frame + sample - delay;
+      if (heardFrame < -rate / 10) continue;
+      const float reference = deck.left[cue + heardFrame];
+      const float rendered = pcm[2 * sample];
+      product += reference * rendered;
+      referencePower += reference * reference;
+      renderPower += rendered * rendered;
+    }
+  }
+  const double correlation = product / std::sqrt(referencePower * renderPower);
+  std::printf("%d Hz key-locked splice after %d limiter frames: zero-lag correlation %.7f\n", rate, delay, correlation);
+  assert(correlation > .999);
+}
+
+void incomingPitchReturnsBeforeHandover(int rate) {
+  constexpr float sourceHz = 523.25f;
+  constexpr float shiftedHz = 554.36f;
+  Renderer renderer(rate);
+  setStraightDeck(renderer, 1, 5, 1.035);
+  auto& deck = renderer.deck(1);
+  for (int frame = 0; frame < int(deck.left.size()); ++frame)
+    deck.left[frame] = deck.right[frame] = sine(frame, sourceHz, rate, .2f);
+  Vc108RackSettings config;
+  config.unified = true;
+  config.dryReleaseFrame = rate;
+  config.handoverFrame = 3 * rate;
+  config.decks[1].pitchSemitones = 1;
+  assert(renderer.setVc108Rack(config));
+  renderer.prepare();
+  const auto pcm = render(renderer, 3 * rate);
+  assert(levelAt(pcm, rate, shiftedHz, .5, .62) > .07);
+  assert(levelAt(pcm, rate, sourceHz, 2.94, 3.0) > .12);
 }
 
 void residual(int rate) {
@@ -1128,6 +1243,10 @@ int main() {
     gracefulLoopCarry(rate, true);
     approachRamp(rate, false);
     approachRamp(rate, true);
+    continuousBeatKnots(rate);
+    keyLockedTransport(rate);
+    keyLockedSplice(rate);
+    incomingPitchReturnsBeforeHandover(rate);
     incomingHallLanding(rate);
     clubFilterEnvelope(rate, FilterMode::LPF24, 1);
     clubFilterEnvelope(rate, FilterMode::HPF, 1);

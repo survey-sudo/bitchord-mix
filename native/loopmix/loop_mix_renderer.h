@@ -29,7 +29,7 @@ namespace bitchord::loopmix {
 using Vc105RackSettings = vc105::RackConfig;
 
 struct ApproachTempoRamp {
-  /** Absolute mix frames; author neighboring knot slopes to match the respective endpoint rates. */
+  /** Absolute mix frames; include boundary knots to join the adjacent runs at the endpoint rates. */
   int64_t rampStartFrame = 0;
   int64_t rampEndFrame = 0;
   double startRate = 1;
@@ -326,7 +326,6 @@ struct Deck {
   enum class TransportMode : uint8_t {
     kStretch,
     kUnity,
-    kHermite,
   };
 
   // The decoded region, planar, at the renderer's rate.
@@ -343,6 +342,16 @@ struct Deck {
   /** Beat knots: mix frames, and the unwrapped position heard then (in region samples). */
   std::vector<double> knotTimes;
   std::vector<double> knotPositions;
+  // Per-segment derivative of the cubic source clock; u is normalized within the segment.
+  struct KnotRateCurve {
+    double start;
+    double linear;
+    double quadratic;
+    double rateAt(double u) const { return start + u * (linear + u * quadratic); }
+    double advanceTo(double u) const { return u * (start + u * (.5 * linear + u * quadratic / 3)); }
+  };
+  std::vector<KnotRateCurve> knotRateCurves;
+  void prepareKnotRateCurves();
   /** After the last knot: carry on at rate 1 (the incoming song), or stop (the outgoing one). */
   bool runOn = false;
   /** Mix seconds after which the deck renders nothing at all. */
@@ -420,7 +429,7 @@ struct Deck {
   bool heldStartup = false;
   bool heldPrimed = false;
   int64_t heldPreparedFrame = 0;
-  /** Prepared transport path: zero-latency direct read for unity/small tempo moves. */
+  /** Direct read only for untransposed unity transport; otherwise stretch with key lock. */
   TransportMode transportMode = TransportMode::kStretch;
   double readPos = 0;      // unwrapped region samples, the next input sample to feed
   double heardPos = 0;     // unwrapped region samples heard at the end of the last block
@@ -673,7 +682,8 @@ class Renderer {
   void prepareVc108();
   void prepareTransportModes();
   void mixVc108Returns(int64_t frame, int frames);
-  void seekStretch(Deck& deck, int length, double rate, double clock, bool held);
+  float transportPitchAt(int index, double frame) const;
+  void seekStretch(Deck& deck, int length, double rate, double frame, bool held);
   void limit(int frames);
   // AUTOMIX-V2(C)
   void prepareV2();

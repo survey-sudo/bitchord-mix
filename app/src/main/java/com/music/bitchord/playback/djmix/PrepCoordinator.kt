@@ -570,6 +570,7 @@ internal class PrepCoordinator(
                             "positionAfterMs" to newPosition.positionMs,
                             "action" to "handover-suppressed",
                             "planAgeMs" to planAgeMs(nowMs0),
+                            "origin" to AutomixTelemetry.recentSeekOrigin(),
                         ),
                     )
                     return
@@ -606,6 +607,7 @@ internal class PrepCoordinator(
                             "positionAfterMs" to newPosition.positionMs,
                             "action" to "spurious-ignored",
                             "planAgeMs" to planAgeMs(now),
+                            "origin" to AutomixTelemetry.recentSeekOrigin(),
                         ),
                     )
                     return
@@ -623,6 +625,7 @@ internal class PrepCoordinator(
                         "positionAfterMs" to newPosition.positionMs,
                         "action" to action.name.lowercase(),
                         "planAgeMs" to planAgeMs(now),
+                        "origin" to AutomixTelemetry.recentSeekOrigin(),
                     ),
                 )
                 when (action) {

@@ -1,5 +1,6 @@
 package com.music.bitchord.playback.loopmix
 
+import com.music.bitchord.djmix.core.contracts.TempoGlideCurve
 import com.music.bitchord.playback.djmix.StraightRateMode
 import com.music.bitchord.playback.djmix.StraightRatePolicy
 import com.music.bitchord.playback.smart.LoopMix
@@ -250,14 +251,13 @@ object PlaybackDeckGeometry {
         val inCue = plan.inn.loopStart
         fun outNominal(time: Double): Double {
             val rampTime = minOf(time, approach)
-            val rampAdvance = if (approach > 0) rampTime * (1 + (timing.outgoingRate - 1) * rampTime / (2 * approach)) else 0.0
+            val rampAdvance = TempoGlideCurve.advance(1.0, timing.outgoingRate, approach, rampTime)
             return outCue + rampAdvance + (time - rampTime) * timing.outgoingRate
         }
         fun inNominal(time: Double): Double {
             val after = (time - release).coerceAtLeast(0.0)
             val settle = minOf(after, timing.incomingTempoSettleSeconds)
-            val advance = if (settle > 0) settle * (timing.incomingRate +
-                (1 - timing.incomingRate) * settle / (2 * timing.incomingTempoSettleSeconds)) else 0.0
+            val advance = TempoGlideCurve.advance(timing.incomingRate, 1.0, timing.incomingTempoSettleSeconds, settle)
             return inCue + (minOf(time, release) - hold).coerceAtLeast(0.0) * timing.incomingRate + advance + after - settle
         }
         fun tracked(

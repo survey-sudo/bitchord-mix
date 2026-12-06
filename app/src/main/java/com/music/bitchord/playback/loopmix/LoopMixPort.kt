@@ -45,6 +45,16 @@ class LoopMixPort {
         val sampleRate: Int,
         /** The first mix frame the renderer needs to see (its decks' pre-roll). */
         val firstFrame: Long,
+        /**
+         * The renderer's output delay in frames (its lookahead true-peak limiter):
+         * what render(F) returns is the deck's mix at F - [latencyFrames]. The
+         * sink therefore renders at sink frame + [latencyFrames], so the frame
+         * that is spliced with (and heard after) the song's own sample S is the
+         * deck's sample S. Without it the splice crossfade blends the song with
+         * the deck a few ms late — a comb filter — and the whole mix then runs
+         * that much late against the song it came from.
+         */
+        val latencyFrames: Long = 0L,
     )
 
     class InArm(
@@ -225,10 +235,12 @@ class LoopMixPort {
      */
     val spliceSong = FloatArray(SPLICE_CAPTURE)
     val spliceDeck = FloatArray(SPLICE_CAPTURE)
+    var spliceCaptureStart = SPLICE_CAPTURE
     @Volatile var spliceCaptured = false
 
     fun resetSplice() {
         spliceCaptured = false
+        spliceCaptureStart = SPLICE_CAPTURE
         spliceSong.fill(0f)
         spliceDeck.fill(0f)
     }
@@ -240,6 +252,7 @@ class LoopMixPort {
      */
     fun spliceLag(maxLag: Int = 960): Pair<Int, Double>? {
         if (!spliceCaptured) return null
+        val start = spliceCaptureStart
         var best = 0
         var bestScore = Double.NEGATIVE_INFINITY
         var bestNorm = 0.0
@@ -247,8 +260,9 @@ class LoopMixPort {
             var dot = 0.0
             var song = 0.0
             var deck = 0.0
-            val from = maxOf(0, -lag)
+            val from = start + maxOf(0, -lag)
             val to = minOf(SPLICE_CAPTURE, SPLICE_CAPTURE - lag)
+            if (to - from < 256) continue
             for (i in from until to) {
                 val a = spliceSong[i].toDouble()
                 val b = spliceDeck[i + lag].toDouble()

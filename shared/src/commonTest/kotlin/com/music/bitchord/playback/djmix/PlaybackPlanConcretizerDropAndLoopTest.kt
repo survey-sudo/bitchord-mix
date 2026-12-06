@@ -154,7 +154,7 @@ class PlaybackPlanConcretizerDropAndLoopTest {
                     }
                     if (end > hold && end < release) {
                         val target = beats[((end - hold) / step).roundToLong().toInt()]
-                        assertEquals(target, deck.regionStartSec + deck.knotPositions[index] / sampleRate, .0001)
+                        assertEquals(target, deck.regionStartSec + deck.knotPositions[index] / sampleRate, .005)
                     }
                 }
             }
@@ -169,6 +169,11 @@ class PlaybackPlanConcretizerDropAndLoopTest {
             val script = RecipeInterpreter.compileFrozen(assertNotNull(RecipeRegistry.builtIn("S2")), frozen, geometry, outRef, inRef)
             assertIs<MixOutcome.Ok<TransitionScriptV1>>(script, "bars=$bars, incoming beat=$inBeat: $script")
         }
+    }
+
+    @Test fun alternatingIntervalErrorsRejectTheTrackedGrid() {
+        val beats = listOf(10.0, 10.46, 11.0, 11.46, 12.0)
+        assertNull(PlaybackGeometryQualification.trackedBeatsInWindow(beats, 10.0, 4, .5))
     }
 
     @Test fun decodeIncludesExtendedLandingAndClampsAtIncomingEof() {

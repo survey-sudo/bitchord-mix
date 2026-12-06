@@ -5,13 +5,14 @@ import androidx.annotation.OptIn
 import androidx.media3.common.MediaItem
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import com.music.bitchord.djmix.core.contracts.TempoGlideCurve
 import com.music.bitchord.playback.TransitionFilters
+import com.music.bitchord.playback.setKeyLockedPlaybackSpeed
 import com.music.bitchord.playback.smart.BUILDUP_RISE
 import com.music.bitchord.playback.smart.MAX_INCOMING_RATE
 import com.music.bitchord.playback.smart.MIN_INCOMING_RATE
 import com.music.bitchord.playback.smart.TrackAnalysis
 import com.music.bitchord.playback.smart.deckSpeed
-import com.music.bitchord.playback.smart.releasableRate
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -35,6 +36,8 @@ internal interface EaseTempoHost {
     fun incoming(): ExoPlayer?
     fun isHandedOff(): Boolean
     fun isIdle(): Boolean
+    fun isNativeTransition(): Boolean
+    fun incomingBeatMs(): Double
     fun nowMs(): Long
     fun positionMs(player: ExoPlayer): Double
     fun userPlaybackSpeed(): Float
@@ -81,22 +84,22 @@ internal class EaseTempoEngine(private val host: EaseTempoHost) {
 
     // ---- Outgoing ramp state ------------------------------------------------
 
-    /** The outgoing speed-up ramp: steps in all, one beat of outgoing media each, from [rampStartMs]. */
-    private var rampSteps = 0
-    private var rampStepMs = 0L
+    private var rampDurationMs = 0L
     private var rampStartMs = 0L
-    private var rampStep = 0
+    private var rampFadeRate: Double? = null
 
     // ---- Tempo ease-back & buildup state ------------------------------------
 
     /** The player still coming off a beatmatch stretch after its blend finished, or null. */
     private var easing: ExoPlayer? = null
     private var easeOnActive = false
-    private var easeRate = 1.0
-    private var easeStep = 0.0
-    private var easeStepMs = 0L
-    private var easeNextAtMs = 0L
+    private var easeStartSpeed = 1f
+    private var easeTargetSpeed = 1f
+    private var easeStartMs = 0L
+    private var easePositionMs = 0L
+    private var easeDurationMs = 0L
     private var easeItemIndex = 0
+    private var easeMediaId: String? = null
     private var softSpeedJob: Job? = null
     private var softSpeedPlayer: ExoPlayer? = null
     private var softSpeedLevel = 1f
@@ -106,8 +109,10 @@ internal class EaseTempoEngine(private val host: EaseTempoHost) {
     private var softSpeedItem: MediaItem? = null
     private var softSpeedGeneration = 0L
 
-    /** Last speed written for a buildup, so the rise steps instead of clicking every tick. */
-    private var buildupSpeed = 1f
+    /** Select a fast controller tick only for a playing deck with a glide in progress. */
+    fun needsFastTick(arming: Boolean, out: ExoPlayer?): Boolean = easing?.isPlaying == true ||
+        (rampDurationMs > 0 && out?.isPlaying == true &&
+            (rampFadeRate != null || (arming && out.currentPosition >= rampStartMs)))
 
     // ---- Transition lifecycle hooks -----------------------------------------
 
@@ -122,16 +127,16 @@ internal class EaseTempoEngine(private val host: EaseTempoHost) {
         endMs: Long,
         fadeMs: Long,
     ): Long {
-        rampSteps = if (beatMs > 0L) rampStepsFor(outgoingRate) else 0
-        rampStepMs = beatMs
-        rampStartMs = endMs - fadeMs - rampSteps * beatMs
-        rampStep = 0
-        return rampSteps * beatMs
+        val stretch = abs(outgoingRate - 1.0)
+        rampDurationMs = if (beatMs > 0 && stretch.isFinite() && stretch >= SPEED_CHANGE_EPSILON)
+            ceil(stretch / TEMPO_CHANGE_PER_BEAT).toLong() * beatMs else 0L
+        rampStartMs = endMs - fadeMs - rampDurationMs
+        rampFadeRate = null
+        return rampDurationMs
     }
 
     /**
-     * Configures the standby incoming player's initial beatmatch playback speed
-     * while silent and primes the buildup speed tracker.
+     * Configures the standby incoming player's initial beatmatch playback speed while silent.
      */
     @MainThread
     fun prepareIncomingSpeed(
@@ -139,20 +144,28 @@ internal class EaseTempoEngine(private val host: EaseTempoHost) {
         incomingPlaybackRate: Double,
         localBlendInFlight: Boolean,
     ) {
-        into.setPlaybackSpeed(incomingBaseSpeed(incomingPlaybackRate, localBlendInFlight))
-        buildupSpeed = into.playbackParameters.speed
+        into.setKeyLockedPlaybackSpeed(incomingBaseSpeed(incomingPlaybackRate, localBlendInFlight))
         host.tracks.incomingTempo(1f)
     }
 
     /** Advances the outgoing speed-up ramp during arming when active. */
     @MainThread
     fun maybeRampOutgoing(out: ExoPlayer, outgoingPlaybackRate: Double) {
-        if (rampSteps > 0) rampOutgoing(out, outgoingPlaybackRate)
+        if (rampDurationMs <= 0 || !out.isPlaying) return
+        val elapsed = out.currentPosition - rampStartMs
+        if (elapsed < 0) return
+        val progress = (elapsed.toDouble() / rampDurationMs).coerceAtMost(1.0)
+        val user = host.userPlaybackSpeed()
+        val start = deckSpeed(user, 1.0)
+        val end = deckSpeedSafe(user, outgoingPlaybackRate)
+        if (advanceSpeed(out, glideSpeed(start, end, progress), progress == 1.0) && progress == 1.0) {
+            resetRamp()
+        }
+        host.tracks.outgoingTempo(1f)
     }
 
     /**
-     * Resets phase-lock settling on fade start and snaps any unfinished
-     * outgoing tempo ramp onto [outgoingPlaybackRate] so the blend begins in sync.
+     * Resets phase-lock settling and lets a late outgoing glide finish without a jump.
      */
     @MainThread
     fun onFadeStart(out: ExoPlayer, fadeStartedAt: Long, outgoingPlaybackRate: Double) {
@@ -160,35 +173,30 @@ internal class EaseTempoEngine(private val host: EaseTempoHost) {
         lockCount = 0
         // The incoming player's clock is still settling off its start.
         lockQuietUntil = fadeStartedAt + LOCK_START_MS
-        // However the ramp went — a late arm, a slow buffer — the blend starts
-        // on the incoming tempo.
-        if (rampSteps > 0 && rampStep < rampSteps) {
-            rampStep = rampSteps
-            out.setPlaybackSpeed(deckSpeedSafe(host.userPlaybackSpeed(), outgoingPlaybackRate))
-            host.tracks.outgoingTempo(1f)
-        }
+        if (rampDurationMs <= 0) return
+        rampFadeRate = outgoingPlaybackRate
+        driveOutgoingAtFade(out)
+    }
+
+    @MainThread
+    fun driveOutgoingAtFade(out: ExoPlayer?) {
+        val rate = rampFadeRate ?: return
+        if (out != null) maybeRampOutgoing(out, rate)
     }
 
     /**
-     * Cancels any pending ease/nudge at midpoint handover and returns [into] to
-     * listener speed while the outgoing tail still masks the parameter change
-     * (except for locally admitted blends, which finish at their mapped rate).
+     * Starts the listener-speed glide at handover. Locally admitted blends
+     * keep their exact mapping until finish; native already renders its own glide.
      */
     @MainThread
     fun onHandover(into: ExoPlayer, localBlendInFlight: Boolean) {
-        // Never call setPlaybackSpeed after handover with WSOLA steps across B's
-        // solo intro; reset once here while the outgoing tail still masks it.
         easing = null
         easeOnActive = false
         cancelPendingSpeedChange()
         nudgeUntil = 0L
         lockCount = 0
-        // A locally admitted blend keeps its measured source mapping through
-        // the remaining overlap; finish() releases it once.
-        if (!localBlendInFlight) {
-            into.setPlaybackSpeed(deckSpeedSafe(host.userPlaybackSpeed(), 1.0, beatmatched = false))
-        }
         host.tracks.incomingTempo(1f)
+        if (!localBlendInFlight && !host.isNativeTransition()) beginHandoverGlide(into)
     }
 
     /** Clears pending phase nudge before teardown evaluates handoff branch. */
@@ -196,19 +204,18 @@ internal class EaseTempoEngine(private val host: EaseTempoHost) {
         nudgeUntil = 0L
     }
 
-    /** Re-asserts unit mix speed on the surviving handed-off [into] deck at finish without stepping. */
+    /** Keeps the handover glide alive through finish, or starts it for an admitted blend. */
     @MainThread
-    fun onHandedOffFinish(into: ExoPlayer) {
-        easing = null
+    fun onHandedOffFinish(into: ExoPlayer, nativeHandover: Boolean = false) {
         cancelPendingSpeedChange()
         nudgeUntil = 0L
-        into.setPlaybackSpeed(deckSpeedSafe(host.userPlaybackSpeed(), 1.0, beatmatched = false))
-        host.filters.incomingTempo(1f)
+        if (easing !== into && !nativeHandover && !host.isNativeTransition()) beginHandoverGlide(into)
     }
 
-    /** Resets outgoing ramp step count when a transition finishes. */
+    /** Forgets the outgoing ramp when a transition finishes. */
     fun resetRamp() {
-        rampSteps = 0
+        rampDurationMs = 0L
+        rampFadeRate = null
     }
 
     // ---- Phase lock & buildup -----------------------------------------------
@@ -235,7 +242,7 @@ internal class EaseTempoEngine(private val host: EaseTempoHost) {
             // A pause mid-pulse ends it early; the next reading picks up the rest.
             if (now < nudgeUntil && into.isPlaying) return
             nudgeUntil = 0L
-            into.setPlaybackSpeed(incomingBaseSpeed(incomingPlaybackRate, localBlendInFlight))
+            into.setKeyLockedPlaybackSpeed(incomingBaseSpeed(incomingPlaybackRate, localBlendInFlight))
             host.tracks.incomingTempo(1f)
             lockQuietUntil = now + LOCK_SETTLE_MS
             lockCount = 0
@@ -270,14 +277,13 @@ internal class EaseTempoEngine(private val host: EaseTempoHost) {
             minOf(1f + NUDGE, (MAX_TOTAL_SPEED_UP / incomingPlaybackRate).toFloat())
         }
         if (factor <= 1f && median < 0) return
-        into.setPlaybackSpeed(deckSpeedSafe(host.userPlaybackSpeed(), incomingPlaybackRate * factor))
+        into.setKeyLockedPlaybackSpeed(deckSpeedSafe(host.userPlaybackSpeed(), incomingPlaybackRate * factor))
         host.tracks.incomingTempo(1f)
         nudgeUntil = now + (abs(median) / (base * abs(factor - 1f)) * 1000).roundToLong().coerceIn(1L, MAX_NUDGE_MS)
     }
 
     /**
-     * The buildup: speed and pitch rise together by [BUILDUP_RISE] across the
-     * overlap in ~1% steps rather than writing on every tick.
+     * Eases the tempo up by [BUILDUP_RISE] across the overlap, holding pitch.
      */
     @MainThread
     fun rideBuildup(
@@ -288,14 +294,12 @@ internal class EaseTempoEngine(private val host: EaseTempoHost) {
         incomingPlaybackRate: Double,
         progress: Float,
     ) {
-        if (into == null || !buildup || handedOff || localBlendInFlight) return
-        val lift = BUILDUP_RISE * progress.toDouble() * progress.toDouble()
-        // Clamp the beatmatch rate to [0.92f, 1.08f] before the buildup lift so
-        // the tempo lift can never push a deck past the hard ceiling.
-        val target = deckSpeed(host.userPlaybackSpeed(), safeRateForDeck(incomingPlaybackRate) + lift)
-        if (abs(target - buildupSpeed) < 0.008f) return
-        buildupSpeed = target
-        into.setPlaybackSpeed(target)
+        if (into == null || !buildup || handedOff || localBlendInFlight || !into.isPlaying) return
+        val user = host.userPlaybackSpeed()
+        val rate = safeRateForDeck(incomingPlaybackRate)
+        val start = deckSpeed(user, rate)
+        val end = deckSpeed(user, rate + BUILDUP_RISE)
+        advanceSpeed(into, glideSpeed(start, end, progress.toDouble()), finish = progress >= 1f)
     }
 
     /**
@@ -343,35 +347,38 @@ internal class EaseTempoEngine(private val host: EaseTempoHost) {
     // ---- Tempo ease-back ----------------------------------------------------
 
     /**
-     * Starts walking [player] off a beatmatch stretch of [rate] across four
-     * steps (~6.5 s) instead of snapping back to listener speed immediately.
+     * Starts walking a surviving outgoing [player] back to listener speed over ~6.5 media seconds.
      */
     @MainThread
-    @Suppress("UNUSED_PARAMETER")
-    fun beginEase(player: ExoPlayer, rate: Double, analysis: TrackAnalysis) {
-        val audible = releasableRate(rate)
-        val stretch = audible - 1.0
-        if (abs(stretch) < 0.01) {
-            player.setPlaybackSpeed(deckSpeed(host.userPlaybackSpeed(), 1.0))
-            easeTempo(player, 1f)
-            return
-        }
-        // Four steps across about 6.5s, then the song is itself again.
-        val steps = 4
-        easeStep = stretch / steps
-        easeRate = audible
-        easeStepMs = 1_620L
+    fun beginEase(player: ExoPlayer) = beginEase(player, minMediaMs = 6_480L)
+
+    private fun beginHandoverGlide(player: ExoPlayer) {
+        val beatMs = host.incomingBeatMs().takeIf { it in 200.0..1_500.0 } ?: 500.0
+        beginEase(player, minMediaMs = (4 * beatMs).roundToLong())
+    }
+
+    private fun beginEase(player: ExoPlayer, minMediaMs: Long) {
+        val target = deckSpeed(host.userPlaybackSpeed(), 1.0)
+        val start = player.playbackParameters.speed
+        if (start == target) return
+        // Smoothstep's steepest slope is 1.5. Budget enough ticks for that slope
+        // in wall time, then convert to media time at the faster endpoint.
+        val slewMediaMs = ceil(1.5 * abs(target - start) / GLIDE_WRITE_EPSILON * GLIDE_TICK_MS *
+            maxOf(start, target)).toLong()
+        easeStartMs = player.currentPosition
+        easePositionMs = easeStartMs
+        easeStartSpeed = start
+        easeTargetSpeed = target
+        easeDurationMs = maxOf(minMediaMs, slewMediaMs)
         easeItemIndex = player.currentMediaItemIndex
-        easeNextAtMs = player.currentPosition + easeStepMs
+        easeMediaId = player.currentMediaItem?.mediaId
         easing = player
-        easeOnActive = if (player === host.incoming()) host.isHandedOff() else !host.isHandedOff()
-        player.setPlaybackSpeed(deckSpeedSafe(host.userPlaybackSpeed(), audible))
-        easeTempo(player, 1f)
+        easeOnActive = player === host.incoming() || !host.isHandedOff()
+        easeTempo(1f)
     }
 
     /**
-     * One step of the ease, when the playhead has crossed the next threshold.
-     * Measured on the track's own position so a pause holds it. Anything that
+     * Follows the track's own playhead so a pause holds the glide. Anything that
      * moves the listener off the stretched track — a skip, the next song, a
      * seek backwards, a party starting, the player no longer being the
      * session's — ends it on the listener's speed at once.
@@ -379,25 +386,30 @@ internal class EaseTempoEngine(private val host: EaseTempoHost) {
     @MainThread
     fun driveEase() {
         val player = easing ?: return
+        if (player !== host.active()) {
+            easing = null
+            return
+        }
         val position = player.currentPosition
-        if (player !== host.active() ||
-            player.currentMediaItemIndex != easeItemIndex ||
-            position < easeNextAtMs - 2 * easeStepMs ||
-            host.inParty()
+        if (player.currentMediaItemIndex != easeItemIndex || player.currentMediaItem?.mediaId != easeMediaId ||
+            position < easePositionMs - 1_620L || host.inParty()
         ) {
             endEase()
             return
         }
-        if (position < easeNextAtMs) return
-        easeRate -= easeStep
-        if (abs(easeRate - 1.0) < EASE_DONE) {
-            // The last step, the same size as the others.
-            endEase(clickless = false)
+        if (!player.isPlaying) return
+        easePositionMs = maxOf(easePositionMs, position)
+        val elapsed = easePositionMs - easeStartMs
+        val progress = (elapsed.toDouble() / easeDurationMs).coerceAtMost(1.0)
+        val target = deckSpeed(host.userPlaybackSpeed(), 1.0)
+        if (target != easeTargetSpeed) {
+            // The listener's slider can explicitly supersede an idle glide.
+            easing = null
+            beginEase(player, minMediaMs = (easeDurationMs - elapsed).coerceAtLeast(0L))
             return
         }
-        player.setPlaybackSpeed(deckSpeedSafe(host.userPlaybackSpeed(), easeRate))
-        easeTempo(player, 1f)
-        easeNextAtMs += easeStepMs
+        val done = progress == 1.0
+        if (advanceSpeed(player, glideSpeed(easeStartSpeed, target, progress), finish = done) && done) easing = null
     }
 
     /** Puts the easing player on the listener's own speed and forgets it. Idempotent. */
@@ -413,7 +425,7 @@ internal class EaseTempoEngine(private val host: EaseTempoHost) {
             setPlaybackSpeedClickless(player, deckSpeed(host.userPlaybackSpeed(), 1.0))
         } else {
             player.volume = 1f
-            player.setPlaybackSpeed(deckSpeed(host.userPlaybackSpeed(), 1.0))
+            player.setKeyLockedPlaybackSpeed(deckSpeed(host.userPlaybackSpeed(), 1.0))
         }
         if (onActive) host.filters.incomingTempo(1f) else host.filters.outgoingTempo(1f)
     }
@@ -472,30 +484,30 @@ internal class EaseTempoEngine(private val host: EaseTempoHost) {
     }
 
     @MainThread
-    private fun rampOutgoing(out: ExoPlayer, outgoingPlaybackRate: Double) {
-        val due = ((out.currentPosition - rampStartMs) / rampStepMs + 1).toInt().coerceIn(0, rampSteps)
-        if (due <= rampStep) return
-        rampStep = due
-        val rate = 1.0 + (outgoingPlaybackRate - 1.0) * due / rampSteps
-        out.setPlaybackSpeed(deckSpeedSafe(host.userPlaybackSpeed(), rate))
-        host.tracks.outgoingTempo(1f)
+    private fun advanceSpeed(player: ExoPlayer, desired: Float, finish: Boolean): Boolean {
+        val currentParameters = player.playbackParameters
+        val current = currentParameters.speed
+        val delta = desired - current
+        if (delta == 0f) {
+            if (currentParameters.pitch != 1f) player.setKeyLockedPlaybackSpeed(current)
+            return true
+        }
+        if (!finish && abs(delta) < GLIDE_WRITE_EPSILON && currentParameters.pitch == 1f) return false
+        // A late tick catches up on subsequent ticks, never with a large write.
+        val next = if (abs(delta) <= GLIDE_MAX_WRITE) desired else current + delta.coerceIn(-GLIDE_MAX_WRITE, GLIDE_MAX_WRITE)
+        player.setKeyLockedPlaybackSpeed(next)
+        return next == desired
     }
 
-    /** Beats a tempo change of [rate] takes at [TEMPO_STEP_PER_BEAT]; 0 for none. */
-    private fun rampStepsFor(rate: Double): Int {
-        val stretch = abs(rate - 1.0)
-        return if (stretch < EASE_DONE) 0 else ceil(stretch / TEMPO_STEP_PER_BEAT).toInt()
-    }
+    private fun glideSpeed(start: Float, end: Float, progress: Double): Float =
+        TempoGlideCurve.rate(start.toDouble(), end.toDouble(), progress).toFloat()
 
     /**
      * Pitch correction for the deck that is easing. Remembered as active or
      * spare at the moment the ease starts, because `finish` clears the
      * handoff flag while the walk back to the listener's speed is still going.
      */
-    private fun easeTempo(player: ExoPlayer, rate: Float) {
-        if (easing == null || easing !== player) {
-            easeOnActive = if (player === host.incoming()) host.isHandedOff() else !host.isHandedOff()
-        }
+    private fun easeTempo(rate: Float) {
         if (easeOnActive) host.filters.incomingTempo(rate) else host.filters.outgoingTempo(rate)
     }
 
@@ -509,9 +521,10 @@ internal class EaseTempoEngine(private val host: EaseTempoHost) {
     @MainThread
     private fun setPlaybackSpeedClickless(player: ExoPlayer, target: Float) {
         cancelPendingSpeedChange()
-        if (abs(player.playbackParameters.speed - target) < SPEED_CHANGE_EPSILON) return
-        if (!player.isPlaying || player !== host.active() || player.volume <= 0f) {
-            player.setPlaybackSpeed(target)
+        val parameters = player.playbackParameters
+        if (abs(parameters.speed - target) < SPEED_CHANGE_EPSILON && parameters.pitch == 1f) return
+        if (!player.isPlaying || player !== host.active() || !host.isIdle() || player.volume <= 0f) {
+            player.setKeyLockedPlaybackSpeed(target)
             return
         }
         val generation = softSpeedGeneration
@@ -565,7 +578,8 @@ internal class EaseTempoEngine(private val host: EaseTempoHost) {
     private fun settlePendingSpeed(player: ExoPlayer) {
         val userSpeed = host.userPlaybackSpeed()
         val target = if (userSpeed == softSpeedUserSpeed) softSpeedTarget else deckSpeed(userSpeed, 1.0)
-        if (player.playbackParameters.speed != target) player.setPlaybackSpeed(target)
+        val parameters = player.playbackParameters
+        if (parameters.speed != target || parameters.pitch != 1f) player.setKeyLockedPlaybackSpeed(target)
     }
 
     private fun clearPendingSpeedChange(generation: Long) {
@@ -637,17 +651,15 @@ internal class EaseTempoEngine(private val host: EaseTempoHost) {
         /** Max phase disagreement in beats of the shared pulse before skipping nudge. */
         const val LOCK_MAX_BEATS = 0.3
 
-        /** The most the tempo moves in one beat, ramping up or easing back. */
-        const val TEMPO_STEP_PER_BEAT = 0.0075
+        /** Retains the original pre-fade lead budget in outgoing media beats. */
+        private const val TEMPO_CHANGE_PER_BEAT = 0.0075
 
         /** The ceiling on a phase-lock nudge stacked on a speed-up. */
         const val MAX_TOTAL_SPEED_UP = 1.12
 
-        /** Close enough to the listener's own speed to call the ease done. */
-        const val EASE_DONE = 1e-4
-
-        /** A step every this long when the track has no beat to step on. */
-        const val EASE_FALLBACK_STEP_MS = 500L
+        const val GLIDE_TICK_MS = 20L
+        private const val GLIDE_WRITE_EPSILON = 0.0005f
+        private const val GLIDE_MAX_WRITE = 0.00055f
 
         /** Short silence around an audible AudioTrack PlaybackParams update. */
         const val SPEED_NOTCH_STEPS = 2

@@ -1,5 +1,7 @@
 package com.music.bitchord.djmix.core.planner
 
+import com.music.bitchord.djmix.core.contracts.DjTechnique
+import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import kotlinx.serialization.Serializable
 import kotlin.math.abs
 import kotlin.math.min
@@ -40,6 +42,12 @@ data class CamelotKey(
     /** True for exact, relative A/B, or ±1 step on the same ring. */
     fun isCompatible(other: CamelotKey): Boolean =
         number == other.number || (mode == other.mode && circularDistance(other) <= 1)
+
+    internal fun isLayerCompatible(other: CamelotKey): Boolean =
+        isCompatible(other) || (mode == other.mode && clockwiseSteps(other) == ENERGY_BOOST_STEPS)
+
+    internal fun transpose(semitones: Int): CamelotKey =
+        copy(number = ((number - 1 + 7 * (semitones % 12)) % 12 + 12) % 12 + 1)
 
     /**
      * Harmonic compatibility score in `0.0..1.0`:
@@ -158,6 +166,40 @@ data class CamelotKey(
             val outParsed = parse(outKey) ?: return false
             val inParsed = parse(inKey) ?: return false
             return outParsed.isCompatible(inParsed)
+        }
+    }
+}
+
+internal class LayeringHarmony private constructor(
+    val outgoing: CamelotKey,
+    val incoming: CamelotKey,
+) {
+    private val shift = listOf(0, -1, 1, -2, 2).filter { outgoing.isLayerCompatible(incoming.transpose(it)) }
+        .minWithOrNull(compareBy<Int> { abs(it) }.thenByDescending { outgoing.compatibilityScore(incoming.transpose(it)) })
+
+    fun qualify(plan: TransitionPlanV1): TransitionPlanV1? {
+        val move = plan.choreography ?: return plan
+        if (move.technique.signatureMove !in layered) return plan
+        val incomingShift = shift ?: return null
+        if (plan.outgoingPitchSemitones == 0 && plan.incomingPitchSemitones == incomingShift) return plan
+        return plan.copy(outgoingPitchSemitones = 0, incomingPitchSemitones = incomingShift, acousticVerification = null,
+            choreography = move.copy(melodySwap = move.melodySwap || plan.outgoingPitchSemitones != 0))
+    }
+
+    companion object {
+        private val layered = setOf(
+            DjTechnique.ACAPELLA_RIDE, DjTechnique.STEM_MASHUP_VOCAL_OVER, DjTechnique.STAGGERED_STEM_SHUFFLE,
+            DjTechnique.HOOK_INTERPOLATION_TEASE, DjTechnique.DOUBLE_DROP, DjTechnique.PHRASE_BLEND,
+            DjTechnique.MUFFLE_FILTER_OPEN, DjTechnique.LR4_BASS_SWAP, DjTechnique.VELVET_BLEND,
+        )
+
+        fun forPair(request: PlannerRequest): LayeringHarmony? {
+            val out = request.outTrack
+            val incoming = request.inTrack
+            if (!(out.keyConfidence >= CamelotKey.MIN_KEY_CONFIDENCE &&
+                    incoming.keyConfidence >= CamelotKey.MIN_KEY_CONFIDENCE)) return null
+            return LayeringHarmony(CamelotKey.parse(out.keyCamelot) ?: return null,
+                CamelotKey.parse(incoming.keyCamelot) ?: return null)
         }
     }
 }

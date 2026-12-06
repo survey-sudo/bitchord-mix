@@ -41,6 +41,7 @@ import com.music.bitchord.djmix.core.contracts.StepTimeV2
 import com.music.bitchord.djmix.core.contracts.SweepFxParams
 import com.music.bitchord.djmix.core.contracts.TapeStopFxParams
 import com.music.bitchord.djmix.core.contracts.TimeRangeMs
+import com.music.bitchord.djmix.core.contracts.TempoGlideCurve
 import com.music.bitchord.djmix.core.contracts.TransitionGeometry
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.contracts.TransitionScriptV1
@@ -109,12 +110,18 @@ object RecipeInterpreter {
     fun landingTailEndSec(plan: TransitionPlanV1): Double? {
         if (plan.overlapDurationMs <= 0 || plan.barDurationMs <= 0) return null
         val move = plan.choreography
-        if (plan.recipeParams["clubEngine"] == 1.0 && move != null) {
-            return ClubEngineCurves(plan, move).takeIf { it.landingTail }?.tailEnd
+        val landing = when {
+            plan.recipeParams["clubEngine"] == 1.0 && move != null ->
+                ClubEngineCurves(plan, move).takeIf { it.landingTail }?.tailEnd
+            plan.recipeId in CATALOG_DROP_IDS -> {
+                val strikeMs = (plan.swapDownbeatMs - plan.frozenExitMs).coerceIn(0, plan.overlapDurationMs)
+                strikeMs / 1000.0 + 2 * (plan.barDurationMs / 1000.0)
+            }
+            else -> null
         }
-        if (plan.recipeId !in CATALOG_DROP_IDS) return null
-        val strikeMs = (plan.swapDownbeatMs - plan.frozenExitMs).coerceIn(0, plan.overlapDurationMs)
-        return strikeMs / 1000.0 + 2 * (plan.barDurationMs / 1000.0)
+        if (plan.incomingPitchSemitones == 0 || move == null || move.family == DjArchetypeFamily.TEMPO_BRIDGE) return landing
+        val incomingBar = 4 * (plan.recipeParams["incomingBeatSec"] ?: plan.barDurationMs / 4000.0)
+        return maxOf(landing ?: 0.0, plan.overlapDurationMs / 1000.0 + incomingBar)
     }
 
     private fun extendLandingTail(plan: TransitionPlanV1, geometry: RenderGeometryV1, sampleRate: Int): RenderGeometryV1 {
@@ -139,7 +146,7 @@ object RecipeInterpreter {
 
     private fun preserveTrackedOverlap(
         deck: DeckRenderSetupV1, frames: List<Double>, nominal: List<Double>,
-        start: Double, end: Double, rate: Double,
+        start: Double, end: Double, rate: Double, sampleRate: Int,
     ): List<Double> {
         if (!deck.trackedBeatKnots || end <= start || rate !in .75..1.35) return nominal
         val targets = deck.knotFrames.map { it.roundToLong() }.zip(deck.knotPositions).toMap()
@@ -148,20 +155,67 @@ object RecipeInterpreter {
         if (startIndex < 0 || endIndex <= startIndex + 1) return nominal
         val lowerRate = maxOf(.75, rate * .975)
         val upperRate = minOf(1.35, rate * 1.025)
-        val lastPosition = nominal[endIndex]
-        val positions = nominal.toMutableList()
+        val phaseTolerance = .005 * sampleRate
+        val maxBeatRateDelta = .002
+        val tracked = nominal.toMutableList()
         for (index in startIndex + 1 until endIndex) {
-            val elapsed = frames[index] - frames[index - 1]
-            val remaining = end - frames[index]
-            val previous = positions[index - 1]
-            val low = maxOf(previous + elapsed * lowerRate, lastPosition - remaining * upperRate)
-            val high = minOf(previous + elapsed * upperRate, lastPosition - remaining * lowerRate)
-            if (low > high) return nominal
-            val tracked = targets[frames[index].roundToLong()]?.takeIf { it.isFinite() } ?: nominal[index]
-            positions[index] = tracked.coerceIn(low, high)
+            tracked[index] = targets[frames[index].roundToLong()]?.takeIf { it.isFinite() } ?: nominal[index]
         }
-        return positions
+        val positions = tracked.toDoubleArray()
+        // Project adjacent slopes toward the bound, sharing the correction over
+        // three knots. Keep both frozen anchors fixed and stay in the beat's 5 ms window.
+        for (pass in 0 until 64) {
+            var adjusted = false
+            for (index in startIndex + 1 until endIndex) {
+                val before = frames[index] - frames[index - 1]
+                val after = frames[index + 1] - frames[index]
+                val left = after / (before + after)
+                val right = 1.0 - left
+                val offset = positions[index] - (left * positions[index - 1] + right * positions[index + 1])
+                val limit = maxBeatRateDelta * before * left
+                val excess = offset - offset.coerceIn(-limit, limit)
+                if (abs(excess) < 1e-7) continue
+                adjusted = true
+                val freeLeft = if (index - 1 > startIndex) left else 0.0
+                val freeRight = if (index + 1 < endIndex) right else 0.0
+                val correction = excess / (1.0 + freeLeft * freeLeft + freeRight * freeRight)
+                positions[index - 1] += freeLeft * correction
+                positions[index] -= correction
+                positions[index + 1] += freeRight * correction
+            }
+            if (!adjusted) break
+            for (index in startIndex + 1 until endIndex) {
+                positions[index] = positions[index].coerceIn(tracked[index] - phaseTolerance, tracked[index] + phaseTolerance)
+            }
+        }
+        // Moving toward the constant overlap clock scales every rate deviation
+        // and adjacent rate delta together, while preserving both endpoints.
+        fun rateFitFraction(positions: DoubleArray, deltaLimit: Double): Double {
+            var fraction = 1.0
+            var previousRate: Double? = null
+            for (index in startIndex + 1..endIndex) {
+                val slope = (positions[index] - positions[index - 1]) / (frames[index] - frames[index - 1])
+                if (slope < lowerRate) fraction = minOf(fraction, (rate - lowerRate) / (rate - slope))
+                if (slope > upperRate) fraction = minOf(fraction, (upperRate - rate) / (slope - rate))
+                previousRate?.let {
+                    val delta = abs(slope - it)
+                    if (delta > deltaLimit) fraction = minOf(fraction, deltaLimit / delta)
+                }
+                previousRate = slope
+            }
+            return fraction
+        }
+        val fraction = rateFitFraction(positions, maxBeatRateDelta)
+        val fitted = nominal.mapIndexed { index, clock -> clock + fraction * (positions[index] - clock) }
+        if ((startIndex + 1 until endIndex).all { abs(fitted[it] - tracked[it]) <= phaseTolerance }) return fitted
+        // Sustained drift can be too curved for the tighter fit across a long
+        // beat. Keep coherent beats exactly and let native interpolate their rates.
+        return if (rateFitFraction(tracked.toDoubleArray(), .005) == 1.0) tracked else nominal
     }
+
+    private fun settleEndFrame(plan: TransitionPlanV1, move: Vc108Choreography, sampleRate: Int, lastFrame: Double): Long =
+        ((plan.overlapDurationMs / 1000.0 + (move.tempoGlide?.settleSeconds ?: 0.0)) * sampleRate)
+            .roundToLong().coerceAtMost(lastFrame.toLong())
 
     fun freezeVc108DeckRates(plan: TransitionPlanV1, geometry: RenderGeometryV1, sampleRate: Int): RenderGeometryV1 =
         freezeVc108DeckRates(plan, geometry, sampleRate, includeLandingTail = true)
@@ -182,7 +236,7 @@ object RecipeInterpreter {
         val inStart = geometry.inbound.knotPositions.first()
         val hold = ((move.incomingLoopStartMixSec ?: plan.recipeParams["incomingHoldSec"] ?: 0.0) * sampleRate).roundToLong().toDouble()
         val rampEnd = (move.approachSeconds * sampleRate).roundToLong().toDouble()
-        val release = (plan.overlapDurationMs * sampleRate / 1000.0).roundToLong().toDouble()
+        val release = (plan.overlapDurationMs / 1000.0 * sampleRate).roundToLong().toDouble()
         fun sampleKnots(frames: List<Double>, endpoint: Double): List<Double> {
             val last = endpoint.roundToLong()
             return frames.map { it.roundToLong() }.filter { it in 0..last }.distinct().sorted()
@@ -191,24 +245,15 @@ object RecipeInterpreter {
         val outFrames = sampleKnots(geometry.out.knotFrames + listOfNotNull(rampEnd, release,
             move.outgoingLoopStartMixSec?.let { (it * sampleRate).roundToLong().toDouble() },
             move.outgoingLoopReleaseMixSec?.let { (it * sampleRate).roundToLong().toDouble() }), geometry.out.knotFrames.last())
-        val meanRate = (1 + move.outgoingRate) / 2
         val outNominal = outFrames.map { frame ->
-            val t = minOf(frame, rampEnd)
-            val phase = if (rampEnd > 0) t / rampEnd else 0.0
-            val integral = if (clubEngine && move.tempoGlide != null) phase * phase / 2
-                else phase * phase * phase * (1 - phase / 2)
-            val rampAdvance = when {
-                t == rampEnd -> rampEnd * meanRate
-                else -> t + rampEnd * (move.outgoingRate - 1) * integral
-            }
+            val rampAdvance = TempoGlideCurve.advance(1.0, move.outgoingRate, rampEnd, frame)
             outStart + rampAdvance + (frame - rampEnd).coerceAtLeast(0.0) * move.outgoingRate
         }
         val outPositions = if (move.outgoingLoopStartSec == null && move.bedCarry == null &&
             (!clubEngine || ClubEngineCurves(plan, move).loopFx() == null))
-            preserveTrackedOverlap(geometry.out, outFrames, outNominal, rampEnd, release, move.outgoingRate)
+            preserveTrackedOverlap(geometry.out, outFrames, outNominal, rampEnd, release, move.outgoingRate, sampleRate)
         else outNominal
-        val settle = ((move.tempoGlide?.settleSeconds ?: 0.0) * sampleRate).roundToLong().toDouble()
-            .coerceAtMost((geometry.inbound.knotFrames.last() - release).coerceAtLeast(0.0))
+        val settle = (settleEndFrame(plan, move, sampleRate, geometry.inbound.knotFrames.last()) - release).coerceAtLeast(0.0)
         // A correction larger than 20ms must not reverse the source clock in
         // its first 20ms segment. Spread it over enough advancing source audio.
         val inLoopStart = move.incomingLoopStartSec?.let { ((it - geometry.inbound.regionStartSec) * sampleRate).roundToLong() }
@@ -221,7 +266,7 @@ object RecipeInterpreter {
         } else null
         val nudgeFrames = if (teaserAdvance == null) move.incomingSourceNudgeMs * sampleRate / 1000.0 else 0.0
         val nudgeRamp = maxOf(sampleRate * .020, kotlin.math.abs(nudgeFrames) * 10 / move.incomingRate)
-        val inFrames = if (clubEngine) sampleKnots(geometry.inbound.knotFrames +
+        val inFrames = if (clubEngine || settle > 0.0) sampleKnots(geometry.inbound.knotFrames +
             listOfNotNull(hold, release, release + settle, teaserRelease,
                 (hold + nudgeRamp).takeIf { nudgeFrames != 0.0 }), geometry.inbound.knotFrames.last())
             else geometry.inbound.knotFrames
@@ -232,14 +277,13 @@ object RecipeInterpreter {
             } else (minOf(frame, release) - hold).coerceAtLeast(0.0) * move.incomingRate
             val after = (frame - release).coerceAtLeast(0.0)
             val glideTime = minOf(after, settle)
-            val advance = if (settle > 0) glideTime * (move.incomingRate +
-                (1 - move.incomingRate) * glideTime / (2 * settle)) else 0.0
+            val advance = TempoGlideCurve.advance(move.incomingRate, 1.0, settle, glideTime)
             // Keep the frozen cue/held knot exact, with a positive source rate.
             val nudge = -nudgeFrames * ((frame - hold) / nudgeRamp).coerceIn(0.0, 1.0)
             (if (teaserAdvance != null) inLoopStart!!.toDouble() else inStart) + during + advance + after - glideTime + nudge
         }
         val inPositions = if (teaserAdvance == null && move.incomingLoopStartSec == null && nudgeFrames == 0.0)
-            preserveTrackedOverlap(geometry.inbound, inFrames, inNominal, hold, release, move.incomingRate)
+            preserveTrackedOverlap(geometry.inbound, inFrames, inNominal, hold, release, move.incomingRate, sampleRate)
         else inNominal
         fun positionAt(frames: List<Double>, positions: List<Double>, mixSec: Double): Double {
             val at = (mixSec * sampleRate).roundToLong().toDouble()
@@ -660,7 +704,7 @@ object RecipeInterpreter {
             val rampEnd = frame(move.approachSeconds)
             if (frame(ctxHold(plan)) < rampEnd || rampEnd >= frame(releaseSec) ||
                 out.knotFrames.none { it == rampEnd.toDouble() }) return null
-            Vc108TempoRamp(0, rampEnd, endRate = move.outgoingRate, sCurve = curves == null || move.tempoGlide == null)
+            Vc108TempoRamp(0, rampEnd, endRate = move.outgoingRate)
         } else null
         val vocalFinish = move.vocalFinishOffsetMs?.takeIf { hasOutgoingVocalSplit }?.let { millis ->
             val endSec = millis / 1000.0 + .450
@@ -682,10 +726,19 @@ object RecipeInterpreter {
         val echo = festival || wash || vocalFinish != null || loopRide || technique == DjTechnique.ACAPELLA_RIDE ||
             technique == DjTechnique.HOOK_INTERPOLATION_TEASE
         val hall = wash && (!soft || move.technique == DjTechnique.DUB_ECHO_FREEZE)
-        val glideEnd = move.tempoGlide?.settleSeconds?.takeIf { it > 0 }?.let { frame(releaseSec + it) }
-            ?.coerceAtMost(geometry.inbound.knotFrames.last().toLong())
-        val incomingRamp = glideEnd?.takeIf { it > frame(releaseSec) }?.let {
-            Vc108TempoRamp(frame(releaseSec), it, startRate = move.incomingRate, endRate = 1.0, sCurve = false)
+        val releaseFrame = frame(releaseSec)
+        val inbound = geometry.inbound
+        // A landing extension adds unity-speed audio after the frozen glide.
+        // It must not lengthen a glide that was limited by the original handover.
+        val lastChanging = inbound.knotFrames.indices.lastOrNull { i ->
+            i > 0 && inbound.knotFrames[i] > releaseFrame &&
+                abs((inbound.knotPositions[i] - inbound.knotPositions[i - 1]) -
+                    (inbound.knotFrames[i] - inbound.knotFrames[i - 1])) > 1e-6
+        }
+        val glideEnd = settleEndFrame(plan, move, sampleRate,
+            lastChanging?.let { inbound.knotFrames[it] } ?: inbound.knotFrames.last())
+        val incomingRamp = glideEnd.takeIf { it > releaseFrame }?.let {
+            Vc108TempoRamp(releaseFrame, it, startRate = move.incomingRate, endRate = 1.0)
         }
         val nativeBBeat = plan.recipeParams["incomingBeatSec"] ?: beatSec
         val key = CamelotKey.parse(plan.incomingKeyCamelot)

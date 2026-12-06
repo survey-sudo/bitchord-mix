@@ -351,9 +351,10 @@ internal class LoopMixDriver(
         val heardInSecRaw = runCatching { session.renderer.heard(LoopMixRenderer.IN) }.getOrNull()
         val heardValidSec = heardInSecRaw?.takeIf { it.isFinite() && it != 0.0 &&
             it >= session.plan.inn.loopStart - 0.05 }
-        // P1 #3: cleanup target uses the same limiter-compensated geometry as
-        // LoopMixSession.incomingTrackNow (handoverTrack + mix offset - limiter).
-        val targetSec = session.handoverTrack + (m!! - session.handoverMixSec) - session.limiterLatencySec
+        // P1 #3: cleanup target uses the same geometry as LoopMixSession.incomingTrackNow
+        // (handoverTrack + mix offset). The outgoing sink renders the mix ahead by the
+        // limiter latency, so heard mix time is deck time: there is no latency term.
+        val targetSec = session.handoverTrack + (m!! - session.handoverMixSec)
         val targetMs = (targetSec * 1000).roundToLong()
         host.handoverExpectedMs = expectedHandoverMs
         host.handoverHeardMs = heardValidSec?.let { (it * 1000).roundToLong() } ?: -1L
@@ -368,7 +369,28 @@ internal class LoopMixDriver(
         // must not seek (e.g. sink +500ms vs Exo -500ms).
         val sameDirection = driftMs != null &&
             ((driftMs > 0L && playerDriftMs > 0L) || (driftMs < 0L && playerDriftMs < 0L))
-        val recoverySeek = !wasIncomingStarted || (clockDrifted && playerDrifted && sameDirection)
+        val driftRecovery = wasIncomingStarted && clockDrifted && playerDrifted && sameDirection
+        // The incoming sink is silent until its own clock reaches the handover point and
+        // fades in there, so a clock past it means the listener is already hearing this
+        // player. Repositioning it then is a jump in the music (vc120: a ~0.9 s one, after
+        // the standby AudioTrack's clock had stalled), which no residual offset is worth.
+        // Before that it is muted: the seek only changes where it comes in, and it stays.
+        val incomingAudible = incomingNow != null && incomingNow >= session.handoverTrack
+        val driftAccepted = driftRecovery && incomingAudible
+        val recoverySeek = !wasIncomingStarted || (driftRecovery && !incomingAudible)
+        if (driftAccepted) {
+            AutomixTelemetry.event(
+                "mix.seek",
+                mapOf(
+                    "phase" to host.phaseName, "reason" to "loop-handover-drift-accepted-audible",
+                    "expectedHandoverMs" to expectedHandoverMs,
+                    "actualHeardMs" to host.handoverHeardMs, "targetMs" to targetMs,
+                    "driftMs" to driftMs,
+                    "playerDriftMs" to playerDriftMs,
+                    "incomingNowMs" to incomingNow?.let { (it * 1000).roundToLong() },
+                ),
+            )
+        }
         if (recoverySeek) {
             val reason = if (wasIncomingStarted) "loop-handover-drift-recovery" else "loop-handover-unstarted-recovery"
             host.lastCompleteReason = reason
@@ -384,6 +406,7 @@ internal class LoopMixDriver(
             )
             host.internalHandoverSeek = true
             host.suppressScrubUntilMs = host.nowMs() + 1_200L
+            AutomixTelemetry.noteSeekOrigin("app:finishLoop-$reason")
             try {
                 into.seekTo(targetMs.coerceAtLeast(0L))
             } finally {
@@ -531,6 +554,7 @@ internal class LoopMixDriver(
         }
         val sessionPlayer = if (wasHandedOff) into else out
         if (sessionPlayer != null && target != null && !preserveSeek && (settle || (!wasHandedOff && tookOver))) {
+            AutomixTelemetry.noteSeekOrigin("app:loopBail-$reason")
             sessionPlayer.seekTo(target)
         }
     }

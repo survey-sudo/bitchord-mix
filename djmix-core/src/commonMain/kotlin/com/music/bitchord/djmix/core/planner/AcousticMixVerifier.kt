@@ -15,6 +15,7 @@ import com.music.bitchord.djmix.core.contracts.LyricPhraseSpan
 import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.StemKind
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
+import com.music.bitchord.djmix.core.contracts.TempoGlideCurve
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard
 import kotlin.math.PI
@@ -120,12 +121,7 @@ internal fun TransitionPlanV1.outgoingAt(ms: Double): Long {
         approach <= 0 -> ms * rate
         ms <= 0 -> ms
         ms >= approach -> approach * (1 + rate) / 2 + (ms - approach) * rate
-        else -> {
-            val progress = ms / approach
-            val integral = if (choreography?.tempoGlide != null) progress * progress / 2
-                else progress.pow(3) * (1.0 - .5 * progress)
-            ms + (rate - 1) * approach * integral
-        }
+        else -> TempoGlideCurve.advance(1.0, rate, approach, ms)
     }
     return frozenExitMs + advance.roundToLong()
 }
@@ -134,11 +130,16 @@ internal fun TransitionPlanV1.incomingAt(ms: Double): Long {
     val move = choreography
     val hold = (move?.incomingLoopReleaseMixSec ?: recipeParams["incomingHoldSec"])?.times(1000) ?: approachMs
     val rate = move?.incomingRate ?: 1.0
+    val settle = (move?.tempoGlide?.settleSeconds ?: 0.0) * 1000
+    val afterRelease = (ms - overlapDurationMs).coerceAtLeast(0.0)
+    val elapsed = if (settle > 0 && afterRelease > 0) ms - afterRelease else ms
+    val settling = if (settle > 0) TempoGlideCurve.advance(rate, 1.0, settle, afterRelease) +
+        (afterRelease - settle).coerceAtLeast(0.0) else 0.0
     val start = move?.incomingLoopStartSec?.times(1000)
     val end = move?.incomingLoopEndSec?.times(1000)
     val from = move?.incomingLoopStartMixSec?.times(1000)
     if (start != null && end != null && from != null && end > start && hold > from) {
-        if (ms >= hold) return (end + (ms - hold) * rate).roundToLong()
+        if (elapsed >= hold) return (end + (elapsed - hold) * rate + settling).roundToLong()
         // Match freezeVc108DeckRates: the teaser consumes whole source loops,
         // then native resumes from their END. The frozen cue is not replayed.
         val length = end - start
@@ -146,7 +147,7 @@ internal fun TransitionPlanV1.incomingAt(ms: Double): Long {
         val advance = loops * length * ((ms - from) / (hold - from)).coerceIn(0.0, 1.0)
         return (start + advance % length).roundToLong()
     }
-    return frozenEntryMs + ((ms - hold).coerceAtLeast(0.0) * rate).roundToLong()
+    return frozenEntryMs + ((elapsed - hold).coerceAtLeast(0.0) * rate + settling).roundToLong()
 }
 
 internal fun TransitionPlanV1.outgoingRhythmAt(ms: Double): Long {

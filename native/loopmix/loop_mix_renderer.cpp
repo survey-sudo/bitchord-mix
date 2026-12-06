@@ -642,6 +642,46 @@ double Deck::releasedPositionOf(double seconds, double sampleRate) const {
   return releaseAt + (trackSample - double(loopEnd));
 }
 
+void Deck::prepareKnotRateCurves() {
+  knotRateCurves.clear();
+  if (knotTimes.size() < 2 || knotPositions.size() != knotTimes.size()) return;
+  std::vector<double> rates;
+  rates.reserve(knotTimes.size() - 1);
+  for (size_t i = 1; i < knotTimes.size(); ++i) {
+    const double span = knotTimes[i] - knotTimes[i - 1];
+    const double rate = (knotPositions[i] - knotPositions[i - 1]) / span;
+    if (!(span > 0) || !std::isfinite(span) || !std::isfinite(rate) || rate < 0 || rate > 2) return;
+    rates.push_back(rate);
+  }
+  const auto advancing = [](double rate) { return rate >= .5; };
+  const auto slopeAt = [&](size_t knot, double rate) {
+    const double frame = knotTimes[knot];
+    if (approachRamp.enabled()) {
+      if (frame == approachRamp.rampStartFrame) return approachRamp.startRate;
+      if (frame == approachRamp.rampEndFrame) return approachRamp.endRate;
+    }
+    if (knot == 0) return rate;
+    if (knot == knotTimes.size() - 1) return rate;
+    const double before = rates[knot - 1], after = rates[knot];
+    // A silent hold is not an audible tempo. Begin the advancing run at its own rate.
+    if (!advancing(before) || !advancing(after)) return rate;
+    return 2 * before * after / (before + after);
+  };
+  knotRateCurves.reserve(rates.size());
+  bool shaped = false;
+  for (size_t i = 0; i < rates.size(); ++i) {
+    const double mean = rates[i];
+    const double start = advancing(mean) ? slopeAt(i, mean) : mean;
+    const double end = advancing(mean) ? slopeAt(i + 1, mean) : mean;
+    shaped = shaped || std::abs(start - mean) > 1e-9 || std::abs(end - mean) > 1e-9;
+    // Cubic Hermite in position: use one shared rate at a beat, with the
+    // exact measured/fitted average rate across the entire segment.
+    knotRateCurves.push_back({start, 6 * (mean - start) - 2 * (end - start),
+        3 * (start + end - 2 * mean)});
+  }
+  if (!shaped) knotRateCurves.clear();
+}
+
 double Deck::knotHeard(double t) const {
   if (knotTimes.empty()) return 0;
   if (t <= knotTimes.front()) {
@@ -649,7 +689,9 @@ double Deck::knotHeard(double t) const {
   }
   if (t >= knotTimes.back()) return knotPositions.back();
   size_t i = std::upper_bound(knotTimes.begin(), knotTimes.end(), t) - knotTimes.begin();
-  const double f = (t - knotTimes[i - 1]) / (knotTimes[i] - knotTimes[i - 1]);
+  const double span = knotTimes[i] - knotTimes[i - 1];
+  const double f = (t - knotTimes[i - 1]) / span;
+  if (!knotRateCurves.empty()) return knotPositions[i - 1] + span * knotRateCurves[i - 1].advanceTo(f);
   return knotPositions[i - 1] + (knotPositions[i] - knotPositions[i - 1]) * f;
 }
 
@@ -663,6 +705,10 @@ double Deck::knotRate(double t) const {
   // A loop follows its ramp. It does not play a song at a hundred times
   // speed because two knots were a sample apart.
   if (!(rate >= 0.5 && rate <= 2.0)) return 1.0;
+  if (!knotRateCurves.empty()) {
+    const double u = std::clamp((t - knotTimes[i - 1]) / span, 0.0, 1.0);
+    return knotRateCurves[i - 1].rateAt(u);
+  }
   return rate;
 }
 
@@ -678,6 +724,8 @@ double ApproachTempoRamp::advanceTo(double frame) const {
   if (!enabled()) return 0;
   const double fraction = std::clamp((frame - rampStartFrame) / duration, 0.0, 1.0);
   const double square = fraction * fraction;
+  // Exact integral of the rate above; matches Kotlin TempoGlideCurve.advance.
+  // Legacy scripts can still explicitly request a linear ramp.
   const double integrated = sCurve ? square * fraction * (1 - .5 * fraction) : .5 * square;
   return duration * (startRate * fraction + (endRate - startRate) * integrated);
 }
@@ -698,7 +746,7 @@ double Deck::playbackReadLead(double frame, double outputLatency) const {
   const double last = knotTimes.back();
   const auto position = [&](double at) {
     if (at <= last) return playbackPosition(at);
-    const double rate = runOn ? 1 : std::clamp(knotRate(last - 1), .85, 1.15);
+    const double rate = runOn ? 1 : std::clamp(knotRate(last), .85, 1.15);
     return knotPositions.back() + (at - last) * rate;
   };
   return position(frame + outputLatency) - position(frame);
@@ -897,13 +945,16 @@ void Renderer::prepareVc108() {
     deck.clubMicroSeam = vc108Active_ && deck.loopEnd > deck.loopStart && config.microCrossfadeMs > 0;
     if (deck.clubMicroSeam) deck.microSeamMs = std::clamp(config.microCrossfadeMs, 4.0, 32.0);
     deck.approachRamp = config.tempoRamp;
-    if (deck.approachRamp.enabled() && !deck.finished) {
+    if (deck.finished || deck.approachRamp.rampStartFrame < deck.activeStartFrame ||
+        deck.approachRamp.rampEndFrame > deck.knotTimes.back()) deck.approachRamp = {};
+    deck.prepareKnotRateCurves();
+    if (deck.approachRamp.enabled()) {
       const auto& ramp = deck.approachRamp;
-      if (ramp.rampStartFrame >= deck.activeStartFrame && ramp.rampEndFrame <= deck.knotTimes.back()) {
-        deck.rampStartPosition = deck.knotHeard(ramp.rampEndFrame) - ramp.advanceTo(ramp.rampEndFrame);
-        deck.rampLeadOffset = deck.rampStartPosition - deck.knotHeard(ramp.rampStartFrame);
-        rampActive_ = true;
-      } else deck.approachRamp = {};
+      // Anchor the curve to the frozen end knot. Smoothstep still averages
+      // (startRate + endRate) / 2, so existing end positions do not move.
+      deck.rampStartPosition = deck.knotHeard(ramp.rampEndFrame) - ramp.advanceTo(ramp.rampEndFrame);
+      deck.rampLeadOffset = deck.rampStartPosition - deck.knotHeard(ramp.rampStartFrame);
+      rampActive_ = true;
     }
     deck.gracefulVocal = index == 0 && vc108Config_.vocalReleaseEndFrame >= 0 &&
         deck.v2.stemsOn && deck.v2.stemHas[0];
@@ -959,8 +1010,23 @@ void Renderer::prepareTransportModes() {
     };
     for (size_t knot = 1; validRates && knot < deck.knotTimes.size(); ++knot) {
       const double frames = deck.knotTimes[knot] - deck.knotTimes[knot - 1];
-      if (frames > 0.0) includeRate((deck.knotPositions[knot] - deck.knotPositions[knot - 1]) / frames);
-      else validRates = false;
+      if (!(frames > 0.0)) {
+        validRates = false;
+        break;
+      }
+      if (deck.approachRamp.enabled() && deck.knotTimes[knot - 1] >= deck.approachRamp.rampStartFrame &&
+          deck.knotTimes[knot] <= deck.approachRamp.rampEndFrame) continue;
+      if (deck.knotRateCurves.empty()) {
+        includeRate((deck.knotPositions[knot] - deck.knotPositions[knot - 1]) / frames);
+      } else {
+        const auto& curve = deck.knotRateCurves[knot - 1];
+        includeRate(curve.start);
+        includeRate(curve.rateAt(1.0));
+        if (curve.quadratic != 0) {
+          const double extreme = -.5 * curve.linear / curve.quadratic;
+          if (extreme > 0.0 && extreme < 1.0) includeRate(curve.rateAt(extreme));
+        }
+      }
     }
     if (deck.approachRamp.enabled()) {
       includeRate(deck.approachRamp.startRate);
@@ -976,11 +1042,12 @@ void Renderer::prepareTransportModes() {
       deck.transportMode = Deck::TransportMode::kStretch;
     } else if (minRate >= 1.0 - 1e-4 && maxRate <= 1.0 + 1e-4) {
       deck.transportMode = Deck::TransportMode::kUnity;
-    } else if (minRate >= 1.0 - .035 && maxRate <= 1.0 + .035) {
-      deck.transportMode = Deck::TransportMode::kHermite;
     } else {
       deck.transportMode = Deck::TransportMode::kStretch;
     }
+    if (deck.transportMode == Deck::TransportMode::kStretch && (!deck.knotRateCurves.empty() ||
+        (index == 1 && !untransposed && vc108Config_.dryReleaseFrame >= 0 &&
+         vc108Config_.handoverFrame > vc108Config_.dryReleaseFrame))) rampActive_ = true;
     if (deck.transportMode != Deck::TransportMode::kStretch && !deck.heldStartup &&
         deck.activeStartFrame < 1e17) {
       deck.activeStartFrame += deck.activeStretch().outputLatency();
@@ -1129,8 +1196,7 @@ void Renderer::prepare() {
   lockAudioBuffers();
   for (Deck& deck : decks_) {
     const auto index = &deck - decks_;
-    const auto& config = vc108Config_.decks[index];
-    const float pitch = rack_ ? rack_->config.pitchAt(int(index), 0) : config.pitchSemitones;
+    const float pitch = transportPitchAt(int(index), 0);
     deck.stretch.setTransposeSemitones(pitch);
     deck.stretch.setFormantFactor(1.f, rack_ || pitch != 0.f);
   }
@@ -1205,7 +1271,7 @@ void Renderer::prepare() {
               seekLength <= int(inRight_.size())) {
             const int64_t first = int64_t(std::llround(readPos)) - seekLength;
             fillStemInput(deck, first, seekLength, preparedFrame, activeFrame, heardPos, rate, seekLength);
-            seekStretch(deck, seekLength, rate, activeFrame / sampleRate_, true);
+            seekStretch(deck, seekLength, rate, activeFrame, true);
             deck.readPos = double(first + seekLength);
             deck.heardPos = heardPos;
             deck.heard.store(deck.trackSecondsAt(heardPos, sampleRate_), std::memory_order_relaxed);
@@ -1568,7 +1634,7 @@ std::vector<AcousticProbeWindow> Renderer::renderAcousticProbe(int64_t startFram
     const auto& deck = decks_[index];
     double anchor = deck.playbackPosition(edge);
     if (!deck.knotTimes.empty() && edge > deck.knotTimes.back()) {
-      const double rate = deck.runOn ? 1 : std::clamp(deck.knotRate(deck.knotTimes.back() - 1), .85, 1.15);
+      const double rate = deck.runOn ? 1 : std::clamp(deck.knotRate(deck.knotTimes.back()), .85, 1.15);
       anchor += (edge - deck.knotTimes.back()) * rate;
     }
     const int64_t position = int64_t(std::llround(anchor));
@@ -1706,9 +1772,20 @@ std::vector<AcousticProbeWindow> Renderer::renderAcousticProbe(int64_t startFram
   return windows;
 }
 
-void Renderer::seekStretch(Deck& deck, int length, double rate, double clock, bool held) {
+float Renderer::transportPitchAt(int index, double frame) const {
+  if (rack_) return rack_->config.pitchAt(index, frame / sampleRate_);
+  const float pitch = vc108Config_.decks[index].pitchSemitones;
+  if (index != 1 || pitch == 0.f || vc108Config_.dryReleaseFrame < 0 ||
+      vc108Config_.handoverFrame <= vc108Config_.dryReleaseFrame) return pitch;
+  const double release = double(vc108Config_.dryReleaseFrame);
+  const double handover = double(vc108Config_.handoverFrame);
+  const double nativeLead = std::min(.08 * sampleRate_, .25 * (handover - release));
+  return pitch * (1.f - vc105::smooth(frame, release, handover - nativeLead));
+}
+
+void Renderer::seekStretch(Deck& deck, int length, double rate, double frame, bool held) {
   float* input[] = {inLeft_.data(), inRight_.data()};
-  if (rack_) deck.stretch.setTransposeSemitones(rack_->config.pitchAt(int(&deck - decks_), clock));
+  deck.stretch.setTransposeSemitones(transportPitchAt(int(&deck - decks_), frame));
   if (held) deck.stretch.outputSeek(input, length);
   else {
     deck.stretch.reset();
@@ -1812,7 +1889,7 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
     if (!directTransport && !exactPreparedStart) {
       const int64_t first = int64_t(std::llround(deck.readPos)) - seekLength;
       fillStemInput(deck, first, seekLength, frame + silentFrames, activeFrameStart, deck.heardPos, rate, seekLength);
-      seekStretch(deck, seekLength, rate, activeFrameStart / sr, deck.heldStartup);
+      seekStretch(deck, seekLength, rate, activeFrameStart, deck.heldStartup);
       deck.readPos = double(first + seekLength);
     }
     deck.started = true;
@@ -1838,7 +1915,7 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
     heardEnd = base + (frameEnd - from);
     rateEnd = 1.0;
   } else {
-    const double tailRate = std::clamp(deck.knotRate(lastKnot - 1), 0.85, 1.15);
+    const double tailRate = std::clamp(deck.knotRate(lastKnot), 0.85, 1.15);
     const double from = std::max(activeFrameStart, lastKnot);
     const double base = activeFrameStart < lastKnot ? deck.knotPositions.back() : deck.heardPos;
     heardEnd = base + (frameEnd - from) * tailRate;
@@ -1916,7 +1993,7 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
 
   if (needStretch && directTransport) {
     const double last = deck.knotTimes.back();
-    const double tailRate = deck.runOn ? 1.0 : std::clamp(deck.knotRate(last - 1), 0.85, 1.15);
+    const double tailRate = deck.runOn ? 1.0 : std::clamp(deck.knotRate(last), 0.85, 1.15);
     const auto positionAt = [&](double mixFrame) {
       return mixFrame <= last ? deck.playbackPosition(mixFrame)
           : deck.knotPositions.back() + (mixFrame - last) * tailRate;
@@ -1951,7 +2028,7 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
     const int64_t remaining = loopsForever || rolling ? int64_t(maxInput) :
         std::max<int64_t>(0, int64_t(std::ceil(inputEnd)) - readFrom);
 
-    const double readEnd = heardEnd + inLatency + (deck.approachRamp.enabled() ?
+    const double readEnd = heardEnd + inLatency + (deck.approachRamp.enabled() || !deck.knotRateCurves.empty() ?
         deck.playbackReadLead(frameEnd, outLatency) : rateEnd * outLatency);
     int inputSamples = int(std::floor(readEnd - deck.readPos));
     inputSamples = std::clamp(inputSamples, minInput, maxInput);
@@ -1962,7 +2039,8 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
 
     float* input[2] = {inLeft_.data(), inRight_.data()};
     float* output[2] = {outLeft_.data() + silentFrames, outRight_.data() + silentFrames};
-    if (rack_) deck.stretch.setTransposeSemitones(rack_->config.pitchAt(int(index), (frame + .5 * frames) / sr));
+    if (rack_ || vc108Config_.decks[index].pitchSemitones != 0.f)
+      deck.stretch.setTransposeSemitones(transportPitchAt(int(index), frame + .5 * frames));
     deck.stretch.process(input, inputSamples, output, activeFrames);
   }
 
