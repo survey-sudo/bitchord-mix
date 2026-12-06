@@ -278,8 +278,10 @@ class Vc104ExitEconomyAndFestivalTest {
 
         for (id in listOf("S5", "S4", "C2")) {
             val outcome = PairPlanner.plan(request(out, inn, DjLevel.FESTIVAL), listOf(recipe(id)))
-            val refused = assertIs<MixOutcome.Refused>(outcome, "$id must be refused on a beatmatchable FESTIVAL pair")
-            assertEquals(RefusalReason.CHOREOGRAPHY_UNAVAILABLE, refused.reason)
+            // Never a Festival-labelled fade. The ladder may still hand back a plan planned at (and labelled) a
+            // lower level, which says so; otherwise the request is refused as before.
+            assertRefusedOrDegraded(outcome, DjLevel.FESTIVAL, "$id on a beatmatchable FESTIVAL pair")
+            if (outcome is MixOutcome.Refused) assertEquals(RefusalReason.CHOREOGRAPHY_UNAVAILABLE, outcome.reason)
         }
 
         val sculpted = plan(PairPlanner.plan(request(out, inn, DjLevel.FESTIVAL), listOf(recipe("S2"))))
@@ -290,7 +292,7 @@ class Vc104ExitEconomyAndFestivalTest {
             request(track("amb-out", gridConf = 0.25f), track("amb-in", gridConf = 0.25f), DjLevel.FESTIVAL),
             listOf(recipe("S5")),
         )
-        assertIs<MixOutcome.Refused>(ambient)
+        assertRefusedOrDegraded(ambient, DjLevel.FESTIVAL, "S5 on a low-grid FESTIVAL pair")
     }
 
     @Test
@@ -322,7 +324,7 @@ class Vc104ExitEconomyAndFestivalTest {
             request(out, inn, DjLevel.FESTIVAL, outGenus = "BALLAD", inGenus = "POP"),
             listOf(recipe("S5")),
         )
-        assertIs<MixOutcome.Refused>(onlyFade)
+        assertRefusedOrDegraded(onlyFade, DjLevel.FESTIVAL, "S5 on a close-tempo FESTIVAL ballad")
     }
 
     // ---- EXIT_MID_VOCAL stem mitigation & vocal pocket ----------------------------------------

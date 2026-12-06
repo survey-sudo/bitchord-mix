@@ -930,7 +930,7 @@ class PairPreparer(
         val remaining = (plan?.frozenExitMs ?: Long.MAX_VALUE) - positionMs
         val candidates = distinctPortfolio(null, current.portfolioCandidates.ifEmpty { retainedPortfolio.get() }.filter {
             it.generation == current.generation && it.outTrackId == current.outId && it.inTrackId == current.inId &&
-                it.djLevel == toCoreDjLevel(current.djLevel)
+                it.djLevel == (plan?.djLevel ?: toCoreDjLevel(current.djLevel))
         })
         if (candidates.size < 2 && current.preparedSession != null && !executionBlocked && remaining >= TRY_ANOTHER_MOVE_MIN_LEAD_MS)
             return TryAnotherMoveDecision.Refused("Another verified move is still preparing.")
@@ -1077,7 +1077,8 @@ class PairPreparer(
     private fun ensurePortfolio(pair: PreparedPair): List<TransitionPlanV1> {
         val cached = distinctPortfolio(null, (pair.portfolioCandidates + retainedPortfolio.get()).filter {
             it.outTrackId == pair.outId && it.inTrackId == pair.inId && it.generation == pair.generation &&
-                it.djLevel == toCoreDjLevel(pair.djLevel)
+                // A portfolio is single-level: a degraded plan keeps the level it was placed at.
+                it.djLevel == (pair.transitionPlanV1?.djLevel ?: toCoreDjLevel(pair.djLevel))
         })
         if (cached.size >= 3) return cached
         val outA = pair.outAnalysis

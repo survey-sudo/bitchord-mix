@@ -191,13 +191,8 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost, pr
         failedPlan: TransitionPlanV1?,
     ) {
         with(host) {
-            if (AppSettings.automixDjLevel.value == com.music.bitchord.playback.smart.choreo.DjLevel.FESTIVAL) {
-                classicFallbackReason = "festival_requires_native:$reason"
-                plannedTransition = null
-                AppSettings.smartTransitionWindow.value = null
-                player.pauseAtEndOfMediaItems = false
-                return
-            }
+            // No level may decline a transition: a refusal here was a hard cut. The planner's
+            // ladder tries Festival, Club and Subtle placements first; this is what remains.
             val posMs = player.currentPosition.coerceAtLeast(0L)
             val reasonKey = "${currentItem.mediaId}->${nextItem.mediaId}|$scrubEpoch|$reason"
             if (reasonKey != lastFallbackLogKey) {
@@ -475,13 +470,6 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost, pr
         reason: String,
     ): Boolean {
         with(host) {
-            if (AppSettings.automixDjLevel.value == com.music.bitchord.playback.smart.choreo.DjLevel.FESTIVAL) {
-                classicFallbackReason = "festival_requires_native:$reason"
-                plannedTransition = null
-                AppSettings.smartTransitionWindow.value = null
-                player.pauseAtEndOfMediaItems = false
-                return false
-            }
             classicFallbackReason = reason
             AutomixTelemetry.event(
                 "mix.classic.reason",
@@ -511,14 +499,9 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost, pr
                 reason = reason,
                 crossfadeMs = levelCrossfadeMs(),
             )
-            if (forbiddenClubGapless(outAnalysis, inAnalysis, decision.overlapMs)) {
-                classicFallbackReason = "club_rejects_gapless:$reason"
-                plannedTransition = null
-                AppSettings.smartTransitionWindow.value = null
-                player.pauseAtEndOfMediaItems = false
-                return false
-            }
-            if (decision.matchedLoudnessCrossfade) {
+            // The emergency is the last chance: a near-gapless matched-loudness overlap is skipped
+            // for the echo-sweep fade below, never refused (that left the song to hard-cut).
+            if (decision.matchedLoudnessCrossfade && !forbiddenClubGapless(outAnalysis, inAnalysis, decision.overlapMs)) {
                 classicFallbackReason =
                     "matched-loudness:${decision.overlapMs}ms:${decision.loudnessTrimDb}dB:$reason"
                 lastFireFallbackReason = reason

@@ -82,6 +82,14 @@ object PairPlanner {
         )
     }
 
+    /**
+     * Plans [request] at its own level and, only when that level yields no winner, walks the degradation
+     * ladder FESTIVAL -> CLUB -> SUBTLE. A DJ who cannot play the peak move still mixes; a hard cut is never
+     * the answer while a lower level can place. Every rung is the unchanged planner of that level (same
+     * ranker, same [ForbiddenFxGuard] policy), the returned plans carry the level they were actually planned
+     * at in [TransitionPlanV1.djLevel] (render-time guards read it), and they say so in `placementReasons`.
+     * The ladder is a fixed, finite list and each rung is a plain call; nothing here can recurse or loop.
+     */
     fun planPortfolio(
         request: PlannerRequest,
         catalog: List<RecipeCatalogEntry> = BuiltInRecipeCatalog.entries,
@@ -89,17 +97,59 @@ object PairPlanner {
     ): TransitionPortfolio {
         val limit = maxCandidates.coerceIn(0, 3)
         if (limit == 0) return TransitionPortfolio(emptyList())
-        val native = ClubEnginePlanner.generateCandidates(request, catalog)
+        val trace = PlanTrace(request.djLevel)
+        var first: TransitionPortfolio? = null
+        for (level in ladder(request.djLevel)) {
+            trace.beginRung(level)
+            val rung = if (level == request.djLevel) request else request.copy(djLevel = level)
+            val result = planAtLevel(rung, catalog, limit, trace)
+            if (result.candidates.isNotEmpty()) {
+                return if (level == request.djLevel) result
+                else result.copy(candidates = result.candidates.map { it.degradedFrom(request.djLevel) })
+            }
+            if (first == null) first = result
+            // Unusable analysis is level-independent; a lower rung cannot change it.
+            if (result.refusalReason == RefusalReason.WAITING_ON_ANALYSIS) return result
+        }
+        val refusal = requireNotNull(first)
+        return TransitionPortfolio(emptyList(), refusal.refusalReason ?: RefusalReason.CHOREOGRAPHY_UNAVAILABLE,
+            trace.detail(request))
+    }
+
+    /** The levels to try, in order: the requested one first, then each less ambitious one. */
+    private fun ladder(level: DjLevel): List<DjLevel> = when (level) {
+        DjLevel.FESTIVAL -> listOf(DjLevel.FESTIVAL, DjLevel.CLUB, DjLevel.SUBTLE)
+        DjLevel.CLUB -> listOf(DjLevel.CLUB, DjLevel.SUBTLE)
+        DjLevel.SUBTLE -> listOf(DjLevel.SUBTLE)
+    }
+
+    /** One rung: the native club-engine candidates (plus, at SUBTLE, the organic planner) through the joint ranker. */
+    private fun planAtLevel(
+        request: PlannerRequest,
+        catalog: List<RecipeCatalogEntry>,
+        limit: Int,
+        trace: PlanTrace,
+    ): TransitionPortfolio {
+        val native = ClubEnginePlanner.generateCandidates(request, catalog, trace)
         val organic = if (request.djLevel == DjLevel.SUBTLE) {
             val recipes = ArrayList<TransitionPlanV1>()
             val refusal = rank(request, catalog, recipes) as? MixOutcome.Refused
+            // A banned-family catalog entry (F2/F7/F9) is always listed as a refusal; it says nothing about this pair.
+            refusal?.takeUnless { it.detail.startsWith("forbidden_effect_family") }
+                ?.let { trace.note("rank:${it.reason}(${it.detail})") }
             ArchetypeChoreographer.portfolio(request, catalog, recipes, Int.MAX_VALUE,
-                refusal?.let { it.reason to it.detail })
+                refusal?.let { it.reason to it.detail }, trace)
         } else null
-        val winners = MaestroJointRanker.rank(request, native.candidates + organic?.candidates.orEmpty(), limit)
+        val winners = MaestroJointRanker.rank(request, native.candidates + organic?.candidates.orEmpty(), limit, trace)
         if (winners.isNotEmpty()) return TransitionPortfolio(winners)
         return organic?.takeIf { it.refusalReason != null } ?: native.copy(candidates = emptyList())
     }
+
+    /** Makes a lower rung's plan say what it is: its [TransitionPlanV1.djLevel] is already the level it was planned at. */
+    private fun TransitionPlanV1.degradedFrom(requested: DjLevel): TransitionPlanV1 =
+        copy(placementReasons = placementReasons + "Degraded from ${requested.label()} to ${djLevel.label()}")
+
+    private fun DjLevel.label(): String = name.lowercase().replaceFirstChar { it.uppercase() }
 
     private fun rank(
         request: PlannerRequest,
@@ -196,7 +246,7 @@ object PairPlanner {
 
             for (candidate in candidates) {
                 if (candidate.geometry == TransitionGeometry.LOOP) continue
-                if (portfolio != null && (candidate.exitMs < request.outTrack.minSafeExitMs ||
+                if (portfolio != null && (candidate.exitMs < TrackSignalOps.exitFloorMs(request.outTrack) ||
                         candidate.entryMs < request.inTrack.recommendedCueInMs)) continue
                 when (val verdict = PlacementEvaluator.evaluate(request, candidate, recipe, tempoDeltaPct, harmonyScore)) {
                     is PlacementVerdict.Rejected -> {
@@ -337,7 +387,18 @@ object PairPlanner {
      * [PlannerRequest.positionMs].
      */
     fun planLastResortMusicalExit(request: PlannerRequest): MixOutcome<TransitionPlanV1> {
-        if (request.djLevel != DjLevel.SUBTLE) return plan(request)
+        if (request.djLevel != DjLevel.SUBTLE) {
+            // Club and Festival: the ladder first, then the Subtle musical exit as its last rung, so that this
+            // is no longer the same refusal twice. A refusal keeps the ladder's self-explaining detail.
+            val laddered = plan(request)
+            if (laddered is MixOutcome.Ok) return laddered
+            val subtle = lastResortAtSubtle(request.copy(djLevel = DjLevel.SUBTLE))
+            return if (subtle is MixOutcome.Ok) MixOutcome.Ok(subtle.value.degradedFrom(request.djLevel)) else laddered
+        }
+        return lastResortAtSubtle(request)
+    }
+
+    private fun lastResortAtSubtle(request: PlannerRequest): MixOutcome<TransitionPlanV1> {
         if (!request.outTrack.isUsable || !request.inTrack.isUsable) {
             return MixOutcome.Refused(RefusalReason.WAITING_ON_ANALYSIS, "Track analysis missing or unusable")
         }

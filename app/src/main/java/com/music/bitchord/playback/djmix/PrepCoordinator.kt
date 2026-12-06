@@ -1208,6 +1208,7 @@ internal class PrepCoordinator(
                         sinceFailureMs = nowMs() - failedPairAtMs,
                         remainingMs = player.duration.takeIf { it > 0L }
                             ?.let { it - player.currentPosition.coerceAtLeast(0L) } ?: Long.MAX_VALUE,
+                        retryable = isRetryableRefusal((mState as? MixState.Failed)?.reason),
                     )
                     if (retryFailedPair) {
                         failedPairAtMs = nowMs()

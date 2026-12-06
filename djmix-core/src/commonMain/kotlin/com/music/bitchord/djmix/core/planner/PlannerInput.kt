@@ -158,6 +158,50 @@ internal object TrackSignalOps {
         else -> 8
     }
 
+    /** Source time kept clear after the last blend beat: the 550 ms render tail plus decode slack. */
+    const val BLEND_TAIL_GUARD_MS: Long = 800L
+
+    /** Shortest runway a DJ blend is allowed to be squeezed into, whatever the tempo. */
+    const val MIN_BLEND_RUNWAY_MS: Long = 10_000L
+
+    /** A proper blend is eight bars of the outgoing track, plus one bar because exits land on downbeats. */
+    private const val BLEND_RUNWAY_BEATS: Int = 36
+
+    /**
+     * Source time that must remain after an exit start for one proper (eight-bar) blend to finish before the
+     * safe end even when the exit has to wait for the next downbeat. Excludes any solo tempo approach, which
+     * the caller adds as `leadMs` (see [exitFloorMs]). A short edit never gives up more than a fifth of itself
+     * for it (but never less than [MIN_BLEND_RUNWAY_MS]), so a 30 s clip keeps its late-exit floor.
+     */
+    fun minimumBlendRunwayMs(track: TrackAnalysisV3): Long {
+        val blend = BLEND_RUNWAY_BEATS * beatDurationMs(track) + BLEND_TAIL_GUARD_MS
+        return max(MIN_BLEND_RUNWAY_MS, min(blend, max(MIN_BLEND_RUNWAY_MS, safeOutEndMs(track) / 5L)))
+    }
+
+    /**
+     * Latest exit start that still leaves a proper blend (plus a solo tempo approach of [leadMs]) before
+     * [safeOutEndMs]. Negative when the track is too short to hold one.
+     */
+    fun latestBlendExitMs(track: TrackAnalysisV3, leadMs: Long = 0L): Long =
+        safeOutEndMs(track) - minimumBlendRunwayMs(track) - leadMs
+
+    /**
+     * Caps a "do not exit before" floor so that a blend still fits after it. A DJ mixes out *during* the final
+     * chorus when the song ends on it; "the final chorus must complete" is relaxed to "it must have had its
+     * first phrase" exactly when keeping it would leave no runway.
+     */
+    fun leaveBlendRunwayMs(track: TrackAnalysisV3, floorMs: Long, leadMs: Long = 0L): Long =
+        min(floorMs, latestBlendExitMs(track, leadMs)).coerceAtLeast(0L)
+
+    /**
+     * The single consumer-side reading of [TrackAnalysisV3.minSafeExitMs]. The stored value is the end of the
+     * last chorus/drop span (at least 65% of the song), which on a radio edit that ends on its chorus equals the
+     * audible end and leaves zero runway. Analyses already cached on devices carry that value, so it is
+     * clamped here, where it is consumed, never trusted raw. 0 stays "unknown".
+     */
+    fun exitFloorMs(track: TrackAnalysisV3, leadMs: Long = 0L): Long =
+        if (track.minSafeExitMs <= 0L) 0L else leaveBlendRunwayMs(track, track.minSafeExitMs, leadMs)
+
     /**
      * Drops merged from explicit [TrackAnalysisV3] drop events plus
      * [SectionType.DROP] section starts not within one bar of an existing

@@ -2259,16 +2259,20 @@ class CrossfadeController(
             outAnalysis.bpm.takeIf { it > 1.0 } ?: loopPlanned?.out?.bpm ?: snap?.plan?.out?.bpm ?: 0.0,
             lastSmartPlan?.beatSeconds ?: 0.0,
         )
-        val plannedStartMs = loopTargetStartMs.takeIf { it > 0L }
-            ?: loopPlanned?.out?.loopStart?.let { (it * 1000.0).roundToLong() }
-            ?: lastSmartPlanStartMs.takeIf { it > 0L }
+        // Only a plan that belongs to THIS pair may move the deadline earlier. The machine's
+        // frozen plan is the authority; the controller fields below it are pair-keyed too.
+        val pairMachine = machineState.takeIf {
+            it.pair?.outTrackId == currentItem.mediaId && it.pair?.inTrackId == nextItem.mediaId
+        }
+        val plannedStartMs = pairMachine?.plan?.frozenExitMs?.takeIf { it > 0L }
+            ?: loopTargetStartMs.takeIf {
+                it > 0L && loopOutItem?.mediaId == currentItem.mediaId && loopInItem?.mediaId == nextItem.mediaId
+            }
             ?: plannedTransitionFor(currentItem.mediaId)
             ?: snap?.plannedWindowStartSec?.takeIf { it > 0.0 }?.let { (it * 1000.0).roundToLong() }
 
-        val eofFloorMs = maxOf(twoBarsMs, HARD_WATCHDOG_MIN_EOF_MS)
-        val eofDeadlineMs = duration - eofFloorMs
+        val triggerPosMs = hardWatchdogTriggerPosMs(duration, twoBarsMs, plannedStartMs)
         val planDeadlineMs = plannedStartMs?.takeIf { it in 1L until duration }?.let { it - twoBarsMs }
-        val triggerPosMs = if (planDeadlineMs != null) minOf(planDeadlineMs, eofDeadlineMs) else eofDeadlineMs
         val pos = player.currentPosition
         if (pos < triggerPosMs) return
 

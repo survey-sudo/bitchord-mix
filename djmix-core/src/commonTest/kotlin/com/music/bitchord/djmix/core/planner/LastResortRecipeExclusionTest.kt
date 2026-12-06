@@ -95,8 +95,16 @@ class LastResortRecipeExclusionTest {
         val allowedIds = com.music.bitchord.djmix.core.contracts.DjTechnique.entries.mapNotNull { move ->
             move.trueDjRecipeId.takeIf { ForbiddenFxGuard.modeRefusal(level, it, move) == null }
         }.toSet()
-        val refused = requireRefused(PairPlanner.planLastResortMusicalExit(lastResortRequest(level, allowedIds)))
-        assertEquals(RefusalReason.CHOREOGRAPHY_UNAVAILABLE, refused.reason)
+        val outcome = PairPlanner.planLastResortMusicalExit(lastResortRequest(level, allowedIds))
+        // Every move this level may play is excluded. The ladder then offers a lower level's blend (never an
+        // excluded recipe, never S4) labelled as such; with nothing left at all it refuses as before.
+        assertRefusedOrDegraded(outcome, level, "all $level moves excluded")
+        when (outcome) {
+            is MixOutcome.Ok -> assertTrue(outcome.value.recipeId !in allowedIds && outcome.value.recipeId != "S4",
+                "revived ${outcome.value.recipeId}")
+            is MixOutcome.Refused -> assertEquals(RefusalReason.CHOREOGRAPHY_UNAVAILABLE, outcome.reason)
+            else -> error("unexpected $outcome")
+        }
     }
 
     @Test

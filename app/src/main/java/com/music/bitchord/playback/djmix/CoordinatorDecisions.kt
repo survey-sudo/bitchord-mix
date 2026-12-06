@@ -170,8 +170,23 @@ internal object CoordinatorDecisions {
 }
 
 /**
- * A terminal mix failure is recoverable: retry the same pair while its track is still
- * current, bounded, with a cooldown so a genuinely impossible pair cannot spin.
+ * A failure is worth retrying only when something it depended on can change. A planner
+ * refusal (no placement, track too short, no boundary) is a pure function of the two analyses
+ * and the position: the same request refuses again, so retrying only re-runs preparation (63 of
+ * 63 retries failed again on the owner's phone) and burns the time the fallback needs.
+ * Missing analysis, a transient decode/probe failure and a cancelled prep can recover.
+ */
+internal fun isRetryableRefusal(reason: com.music.bitchord.djmix.core.contracts.RefusalReason?): Boolean =
+    when (reason) {
+        com.music.bitchord.djmix.core.contracts.RefusalReason.CHOREOGRAPHY_UNAVAILABLE,
+        com.music.bitchord.djmix.core.contracts.RefusalReason.TRACK_TOO_SHORT,
+        com.music.bitchord.djmix.core.contracts.RefusalReason.NO_ELIGIBLE_BOUNDARY -> false
+        else -> true
+    }
+
+/**
+ * A terminal mix failure is recoverable when [isRetryableRefusal]: retry the same pair while its
+ * track is still current, bounded, with a cooldown so a genuinely impossible pair cannot spin.
  * Without this, one refusal (an analysis still landing, a transient decode/probe
  * failure, a stale placement) left that pair without any mix for the whole song.
  *
@@ -186,7 +201,8 @@ internal fun shouldRetryFailedPair(
     attempts: Int,
     sinceFailureMs: Long,
     remainingMs: Long,
-): Boolean = samePair && failed && nativeRendererAvailable &&
+    retryable: Boolean = true,
+): Boolean = samePair && failed && nativeRendererAvailable && retryable &&
     attempts < FAILED_PAIR_MAX_ATTEMPTS && sinceFailureMs >= FAILED_PAIR_RETRY_COOLDOWN_MS &&
     remainingMs >= FAILED_PAIR_RETRY_MIN_REMAINING_MS
 
@@ -196,6 +212,21 @@ internal fun shouldRetryFailedPair(
  */
 internal fun shouldYieldPlanlessPrep(planless: Boolean, remainingMs: Long): Boolean =
     planless && remainingMs <= PLANLESS_PREP_YIELD_MS
+
+/**
+ * The position at which the hard watchdog forces an emergency mix for the current pair.
+ *
+ * [plannedStartMs] must belong to THIS pair (null when nothing is planned for it). It used to
+ * be read from controller fields that outlive the pair they were set for, so the previous song's
+ * exit (121398, 168887) fired the emergency 50 to 106 s early in the next song. With no plan for
+ * the pair only the end-of-song deadline applies, and that deadline is the guarantee that a
+ * song never ends without a transition.
+ */
+internal fun hardWatchdogTriggerPosMs(durationMs: Long, twoBarsMs: Long, plannedStartMs: Long?): Long {
+    val eofDeadlineMs = durationMs - maxOf(twoBarsMs, HARD_WATCHDOG_MIN_EOF_MS)
+    val planDeadlineMs = plannedStartMs?.takeIf { it in 1L until durationMs }?.let { it - twoBarsMs }
+    return if (planDeadlineMs != null) minOf(planDeadlineMs, eofDeadlineMs) else eofDeadlineMs
+}
 
 private const val FAILED_PAIR_RETRY_COOLDOWN_MS = 8_000L
 private const val FAILED_PAIR_MAX_ATTEMPTS = 6

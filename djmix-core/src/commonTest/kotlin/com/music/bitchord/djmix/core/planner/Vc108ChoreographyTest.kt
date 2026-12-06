@@ -310,7 +310,7 @@ class Vc108ChoreographyTest {
     }
 
     @Test
-    fun festivalRefusesInsteadOfUsingCleanHandoverWhenEveryRenderedMoveClips() {
+    fun festivalNeverLabelsACleanHandoverAsFestivalWhenEveryRenderedMoveClips() {
         val input = request(DjLevel.FESTIVAL, track("out", 120.0), track("in", 120.0))
         val provider = AcousticProbeProvider { request, plan ->
             val probe = EnvelopeAcousticProbeProvider.probe(request, plan)
@@ -322,7 +322,14 @@ class Vc108ChoreographyTest {
                 }, source = com.music.bitchord.djmix.core.contracts.AcousticProbeSource.CUSTOM)
         }
         val portfolio = PairPlanner.planPortfolio(input.copy(acousticProbeProvider = provider))
-        assertTrue(portfolio.candidates.isEmpty())
-        assertNotNull(portfolio.refusalReason)
+        // Festival and Club clip on every move they can play. Rather than hard-cut, the ladder's last rung is
+        // SUBTLE, where the clean handover lives: it is planned, labelled and legal as SUBTLE, and says so. It
+        // is never presented as a Festival (or Club) move.
+        assertTrue(portfolio.candidates.isNotEmpty(), "${portfolio.refusalDetail}")
+        for (plan in portfolio.candidates) {
+            assertEquals(DjLevel.SUBTLE, plan.djLevel)
+            assertEquals(DjTechnique.BREATH_CROSSFADE, plan.choreography?.technique)
+            assertDegraded(plan, DjLevel.FESTIVAL, "clean handover")
+        }
     }
 }

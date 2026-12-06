@@ -63,6 +63,7 @@ object ArchetypeChoreographer {
         ranked: List<TransitionPlanV1>,
         limit: Int,
         refusal: Pair<RefusalReason, String>?,
+        trace: PlanTrace? = null,
     ): TransitionPortfolio {
         if (request.djLevel != DjLevel.SUBTLE) {
             return requireNotNull(ClubEnginePlanner.portfolio(request, catalog, limit))
@@ -114,11 +115,20 @@ object ArchetypeChoreographer {
                 }
                 arcPenalty + personality
             }
+        trace?.note("organic=${candidates.size}(ranked ${ranked.size}, bridge ${bridges.size})")
         val scored = candidates.asSequence()
-            .filter { ForbiddenFxGuard.modeRefusal(request.djLevel, it.recipeId, it.choreography?.technique) == null }
+            .filter { plan ->
+                val guard = ForbiddenFxGuard.modeRefusal(request.djLevel, plan.recipeId, plan.choreography?.technique)
+                if (guard != null) trace?.reject(plan, "guard:" + guard.substringBefore(':'))
+                guard == null
+            }
             .distinctBy { Triple(it.choreography?.technique, it.frozenExitMs, it.frozenEntryMs) }
             .map { AcousticMixVerifier.verifyWithRepair(request, it) }
-            .filter { NativeSessionAdmissionDecision.of(it.acousticVerification).admitted }
+            .filter { plan ->
+                val decision = NativeSessionAdmissionDecision.of(plan.acousticVerification)
+                if (!decision.admitted) trace?.reject(plan, PlanTrace.verifierCause(decision))
+                decision.admitted
+            }
             .toList()
         val organicExit = (request.outTrack.durationMs * .82)..(request.outTrack.durationMs * .94)
         val winners = scored.filter { it.frozenExitMs.toDouble() in organicExit }.ifEmpty { scored }
@@ -126,11 +136,11 @@ object ArchetypeChoreographer {
             .sortedByDescending { (it.acousticVerification?.qualityScore ?: .5) + it.tasteAdjustment }.take(limit)
         return if (winners.isNotEmpty()) TransitionPortfolio(winners) else TransitionPortfolio(emptyList(),
             refusal?.first ?: RefusalReason.CHOREOGRAPHY_UNAVAILABLE,
-            refusal?.second ?: "No mode-compatible placement without a measured acoustic defect")
+            refusal?.second ?: PlanTrace.HEADLINE)
     }
 
     private fun decorate(request: PlannerRequest, plan: TransitionPlanV1, recipe: RecipeCatalogEntry): TransitionPlanV1? {
-        val floor = maxOf(request.minExitMs ?: 0L, request.outTrack.minSafeExitMs)
+        val floor = maxOf(request.minExitMs ?: 0L, TrackSignalOps.exitFloorMs(request.outTrack))
         val cueFloor = maxOf(request.inTrack.silentIntroEndMs, request.inTrack.recommendedCueInMs)
         if (plan.frozenExitMs < floor || plan.frozenEntryMs < cueFloor) return null
         if (request.djLevel == DjLevel.SUBTLE && recipe.isCut && recipe.id != "S5") return null
@@ -177,7 +187,7 @@ object ArchetypeChoreographer {
         val latestLanding = minOf(TrackSignalOps.safeOutEndMs(out), request.outDecodeRangeMs?.endMs ?: Long.MAX_VALUE) -
             (overlap * move.outgoingRate).roundToLong()
         val earliestLanding = maxOf(request.positionMs + TrackSignalOps.MIN_COMMIT_LEAD_MS, request.minExitMs ?: 0L,
-            out.minSafeExitMs, request.outDecodeRangeMs?.startMs ?: 0L) + leadSourceMs
+            TrackSignalOps.exitFloorMs(out, leadSourceMs), request.outDecodeRangeMs?.startMs ?: 0L) + leadSourceMs
         if (latestLanding < earliestLanding) return null
         val phrases = out.structure.phrases.map { it.timeMs }.asReversed()
         val downbeats = out.downbeatsMs.asReversed()

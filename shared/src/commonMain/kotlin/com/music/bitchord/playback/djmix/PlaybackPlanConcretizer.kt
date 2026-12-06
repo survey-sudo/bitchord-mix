@@ -397,7 +397,10 @@ object PlaybackPlanConcretizer {
                 source(move.incomingLoopStartSec, move.incomingLoopEndSec),
                 move.incomingLoopReleaseMixSec, move.incomingRate)
         }
-        val rateMode = if (vc108Timing != null) StraightRateMode.RATE_ONE else StraightRatePolicy.rateMode(outA, inA, input.djLevel)
+        val rateMode = if (vc108Timing != null) StraightRateMode.RATE_ONE else StraightRatePolicy.rateMode(outA, inA,
+            // The plan's own level: a Festival request that degraded to Club or Subtle was placed
+            // under that level's tempo limits, and must be concretized under them too.
+            DjLevel.entries.firstOrNull { it.name == v1.djLevel.name } ?: input.djLevel)
         // These straight candidates were selected as beat-matched blends, not
         // permission to silently degrade to unrelated native-rate playback.
         if (v1.recipeParams["clubEngine"] != 1.0 && v1.recipeId in setOf("S1", "S6", "C1", "C3", "C4", "F3", "F4", "F12") &&

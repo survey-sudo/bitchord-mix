@@ -273,7 +273,9 @@ class PocketPairPlannerTest {
             ),
             listOf(BuiltInRecipeCatalog.S5),
         )
-        assertIs<MixOutcome.Refused>(plainFadeClub, "S5 must be refused on beatmatchable CLUB pairs")
+        // The ladder may now hand a Club request a plan planned at (and labelled) SUBTLE instead of refusing; what
+        // must never happen is a plain fade labelled CLUB.
+        assertRefusedOrDegraded(plainFadeClub, DjLevel.CLUB, "S5 on a beatmatchable CLUB pair")
 
         // SUBTLE still allows S5, and it must NOT skip Verse 1 — stays at intro bar 1.
         val plainFadePlan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(

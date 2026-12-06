@@ -5,6 +5,7 @@ import com.music.bitchord.djmix.core.contracts.DjTechnique
 import com.music.bitchord.djmix.core.contracts.NativeSessionAdmissionDecision
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.planner.AcousticMixVerifier
+import com.music.bitchord.djmix.core.planner.PlanTrace
 import com.music.bitchord.djmix.core.planner.PlannerRequest
 import com.music.bitchord.djmix.core.planner.TempoBridgePlanner
 import com.music.bitchord.djmix.core.planner.TrackSignalOps
@@ -19,21 +20,36 @@ internal val DjTechnique.isVocalStemMove: Boolean
 
 /** Ranks qualified candidates from every planner family against the same song-level evidence. */
 internal object MaestroJointRanker {
-    fun rank(request: PlannerRequest, candidates: List<TransitionPlanV1>, limit: Int): List<TransitionPlanV1> {
+    /** [trace], when given, only records why a candidate was dropped; it never changes what is kept. */
+    fun rank(request: PlannerRequest, candidates: List<TransitionPlanV1>, limit: Int,
+        trace: PlanTrace? = null): List<TransitionPlanV1> {
         if (candidates.isEmpty() || limit <= 0) return emptyList()
         val recent = AcousticMixVerifier.recentSignatures(request)
         val ranked = candidates.asSequence()
-            .filter { it.recipeId !in request.excludedRecipeIds &&
-                ForbiddenFxGuard.modeRefusal(request.djLevel, it.recipeId, it.choreography?.technique) == null }
-            .filterNot { request.preferNoStemVariant && (it.requiredStems.isNotEmpty() ||
-                it.choreography?.requiresVocalStem == true || it.choreography?.technique?.isVocalStemMove == true) }
+            .filter { plan ->
+                val dropped = if (plan.recipeId in request.excludedRecipeIds) "excluded" else
+                    ForbiddenFxGuard.modeRefusal(request.djLevel, plan.recipeId, plan.choreography?.technique)
+                        ?.let { "guard:" + it.substringBefore(':') }
+                if (dropped != null) trace?.reject(plan, dropped)
+                dropped == null
+            }
+            .filterNot { plan ->
+                val dropped = request.preferNoStemVariant && (plan.requiredStems.isNotEmpty() ||
+                    plan.choreography?.requiresVocalStem == true || plan.choreography?.technique?.isVocalStemMove == true)
+                if (dropped) trace?.reject(plan, "stem-pref")
+                dropped
+            }
             .distinctBy { plan ->
                 listOf(plan.recipeId, plan.choreography, plan.frozenExitMs, plan.frozenEntryMs, plan.overlapDurationMs)
             }
             .map { plan ->
                 if (plan.acousticVerification == null) AcousticMixVerifier.verifyWithRepair(request, plan) else plan
             }
-            .filter { NativeSessionAdmissionDecision.of(it.acousticVerification).admitted }
+            .filter { plan ->
+                val decision = NativeSessionAdmissionDecision.of(plan.acousticVerification)
+                if (!decision.admitted) trace?.reject(plan, PlanTrace.verifierCause(decision))
+                decision.admitted
+            }
             .map { it to score(request, it) }
             .sortedWith(compareByDescending<Pair<TransitionPlanV1, Double>> { it.second }
                 .thenByDescending { it.first.overlapDurationMs })

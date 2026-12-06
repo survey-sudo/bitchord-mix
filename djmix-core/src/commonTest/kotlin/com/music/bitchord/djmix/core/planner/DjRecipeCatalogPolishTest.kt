@@ -213,14 +213,16 @@ class DjRecipeCatalogPolishTest {
     fun beatMatchedFestivalRejectsCatalogContainingOnlyPassiveMoves() {
         val request = festivalDanceRequest(124.0)
         val catalog = listOf(BuiltInRecipeCatalog.S1, BuiltInRecipeCatalog.F5.copy(enabled = true))
-        assertIs<MixOutcome.Refused>(PairPlanner.plan(request, catalog))
+        // Festival has nothing to play here; the ladder may hand back a plan labelled at a lower level, never a
+        // Festival-labelled passive one.
+        assertRefusedOrDegraded(PairPlanner.plan(request, catalog), DjLevel.FESTIVAL, "S1/F5 at Festival")
     }
 
     @Test
     fun tempoGapDoesNotUnlockFestivalFilterWash() {
         val request = festivalDanceRequest(100.0)
         val catalog = listOf(BuiltInRecipeCatalog.S1, BuiltInRecipeCatalog.F5.copy(enabled = true))
-        assertIs<MixOutcome.Refused>(PairPlanner.plan(request, catalog))
+        assertRefusedOrDegraded(PairPlanner.plan(request, catalog), DjLevel.FESTIVAL, "S1/F5 at Festival")
     }
 
     private fun festivalDanceRequest(outBpm: Double) = PlannerRequest(

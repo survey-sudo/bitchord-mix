@@ -607,7 +607,8 @@ internal class TickEngine(private val host: TickEngineHost) {
                 // classic fallback is already carrying that transition).
                 val retryableKind = mState is MixState.Failed &&
                     mState.kind != FailureKind.AUDIO_FOCUS_LOST_PERMANENT &&
-                    mState.kind != FailureKind.RENDERER_RUNTIME_ERROR
+                    mState.kind != FailureKind.RENDERER_RUNTIME_ERROR &&
+                    isRetryableRefusal(mState.reason)
                 if (mState is MixState.Failed && mState.pair == pair && retryableKind &&
                     duration - posMs >= 18_000L && !analysisStillMissing &&
                     (analysisLanded || shouldRetryFailedPair(
