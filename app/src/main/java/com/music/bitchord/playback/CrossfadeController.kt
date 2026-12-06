@@ -16,7 +16,7 @@ import com.music.bitchord.playback.djmix.PrepAnalysisCoordinatorHost
 import com.music.bitchord.playback.djmix.CoordinatorBindings
 import com.music.bitchord.playback.djmix.CoordinatorBindingsHost
 import com.music.bitchord.playback.djmix.STUCK_BUILD_GUARD_MS
-import com.music.bitchord.playback.djmix.HARD_WATCHDOG_MIN_EOF_MS
+import com.music.bitchord.playback.djmix.hardWatchdogTriggerPosMs
 import com.music.bitchord.playback.djmix.HANDOFF_GUARD_MS
 import com.music.bitchord.playback.djmix.ANCHOR_TOLERANCE_NANOS
 import com.music.bitchord.playback.djmix.IDLE_STEP_MS
