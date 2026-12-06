@@ -174,6 +174,10 @@ internal object CoordinatorDecisions {
  * current, bounded, with a cooldown so a genuinely impossible pair cannot spin.
  * Without this, one refusal (an analysis still landing, a transient decode/probe
  * failure, a stale placement) left that pair without any mix for the whole song.
+ *
+ * Only while a fresh preparation can still finish: a retry re-admits the pair, and a pair in
+ * preparation does not take the classic crossfade. vc116 retried down to 18 s before the end;
+ * a slow (locked-phone) preparation then outlived the song and the track hard-cut.
  */
 internal fun shouldRetryFailedPair(
     samePair: Boolean,
@@ -181,8 +185,19 @@ internal fun shouldRetryFailedPair(
     nativeRendererAvailable: Boolean,
     attempts: Int,
     sinceFailureMs: Long,
+    remainingMs: Long,
 ): Boolean = samePair && failed && nativeRendererAvailable &&
-    attempts < FAILED_PAIR_MAX_ATTEMPTS && sinceFailureMs >= FAILED_PAIR_RETRY_COOLDOWN_MS
+    attempts < FAILED_PAIR_MAX_ATTEMPTS && sinceFailureMs >= FAILED_PAIR_RETRY_COOLDOWN_MS &&
+    remainingMs >= FAILED_PAIR_RETRY_MIN_REMAINING_MS
+
+/**
+ * A preparation that still has no plan this close to the end can no longer mix natively.
+ * It yields to the classic crossfade so the song never ends on a hard cut.
+ */
+internal fun shouldYieldPlanlessPrep(planless: Boolean, remainingMs: Long): Boolean =
+    planless && remainingMs <= PLANLESS_PREP_YIELD_MS
 
 private const val FAILED_PAIR_RETRY_COOLDOWN_MS = 8_000L
 private const val FAILED_PAIR_MAX_ATTEMPTS = 6
+private const val FAILED_PAIR_RETRY_MIN_REMAINING_MS = 60_000L
+private const val PLANLESS_PREP_YIELD_MS = 25_000L

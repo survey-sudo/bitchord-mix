@@ -17,7 +17,8 @@ class FailedPairRetryTest {
         samePair: Boolean = true,
         failed: Boolean = true,
         native: Boolean = true,
-    ) = shouldRetryFailedPair(samePair, failed, native, attempts, sinceMs)
+        remainingMs: Long = 120_000L,
+    ) = shouldRetryFailedPair(samePair, failed, native, attempts, sinceMs, remainingMs)
 
     @Test fun aFailureIsRetriedOnceTheCooldownElapses() {
         assertFalse("must not retry immediately", due(sinceMs = 0L))
@@ -34,5 +35,17 @@ class FailedPairRetryTest {
         assertFalse("another pair owns the failure", due(samePair = false))
         assertFalse("nothing failed", due(failed = false))
         assertFalse("classic path owns this case", due(native = false))
+    }
+
+    @Test fun noRetryWhenAFreshPreparationCannotFinishBeforeTheSongEnds() {
+        assertTrue(due(remainingMs = 60_000L))
+        assertFalse("vc116 retried at 18 s and the song hard-cut", due(remainingMs = 59_999L))
+        assertFalse(due(remainingMs = 18_000L))
+    }
+
+    @Test fun aPlanlessPreparationYieldsToTheClassicCrossfadeBeforeTheEnd() {
+        assertFalse("still time to plan", shouldYieldPlanlessPrep(planless = true, remainingMs = 25_001L))
+        assertTrue(shouldYieldPlanlessPrep(planless = true, remainingMs = 25_000L))
+        assertFalse("a planned prep keeps its own commit handling", shouldYieldPlanlessPrep(planless = false, remainingMs = 5_000L))
     }
 }

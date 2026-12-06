@@ -616,6 +616,7 @@ internal class TickEngine(private val host: TickEngineHost) {
                         nativeRendererAvailable = true,
                         attempts = failedRetryAttempts,
                         sinceFailureMs = nowMs() - failedRetryAtMs,
+                        remainingMs = duration - posMs,
                     ))
                 ) {
                     lastAnalysisRecoveryPair = pair
@@ -657,6 +658,18 @@ internal class TickEngine(private val host: TickEngineHost) {
                             MixEvent.QueueEdited(pair.inTrackId, posMs, occurrenceToken = pair.occurrenceToken),
                         ).first
                     }
+                }
+                if (mState is MixState.Preparing && mState.pair == pair &&
+                    shouldYieldPlanlessPrep(mState.plan == null, duration - posMs)
+                ) {
+                    mState = mixExecutor.dispatch(
+                        MixEvent.RendererError(
+                            FailureKind.RENDERER_PREPARE_ERROR,
+                            "planless_near_end",
+                            recoverable = false,
+                            generation = mState.generation,
+                        ),
+                    ).first
                 }
                 if (mState.pair == pair && mState !is MixState.Failed &&
                     mState !is MixState.Suspended && mState !is MixState.Done

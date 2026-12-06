@@ -1206,6 +1206,8 @@ internal class PrepCoordinator(
                         nativeRendererAvailable = isNativeRendererAvailable(player),
                         attempts = failedPairAttempts,
                         sinceFailureMs = nowMs() - failedPairAtMs,
+                        remainingMs = player.duration.takeIf { it > 0L }
+                            ?.let { it - player.currentPosition.coerceAtLeast(0L) } ?: Long.MAX_VALUE,
                     )
                     if (retryFailedPair) {
                         failedPairAtMs = nowMs()
