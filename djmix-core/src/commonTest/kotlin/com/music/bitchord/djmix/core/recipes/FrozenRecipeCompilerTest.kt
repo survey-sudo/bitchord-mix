@@ -19,7 +19,7 @@ class FrozenRecipeCompilerTest {
     fun resetOverrides() = RecipeRegistry.resetOverrides()
 
     @Test
-    fun everyExactCatalogIdCompilesBothVariantsOrIsRejectedByItsModeFirewall() {
+    fun frozenCatalogIdsEnforceRecipeBansAndDoNotExecuteLegacyFilters() {
         val ids = (1..6).map { "S$it" } + (1..9).map { "C$it" } + (1..12).map { "F$it" } + listOf("F_LOOP_CARRY")
         assertEquals(ids, RecipeRegistry.all().map { it.id })
         for (id in ids) {
@@ -28,7 +28,8 @@ class FrozenRecipeCompilerTest {
                 it is RecipeStepV2.ConfigureFx && it.fx in setOf(RecipeFxType.LOOP, RecipeFxType.ROLL, RecipeFxType.LOOP_ROLL)
             }
             val f = CanonicalFixture(release = recipe.lengthOptionsBars.first() * 2.0, outLoop = loop)
-            val plan = f.plan(recipe)
+            val base = f.plan(recipe)
+            val plan = if (id == "C8") base.copy(choreography = null) else base
             val stems = fullStems(f)
             for (noStem in listOf(false, true)) {
                 val result = RecipeInterpreter.compileFrozen(recipe, plan, f.geometry,
@@ -43,6 +44,14 @@ class FrozenRecipeCompilerTest {
                     } else if (recipe.enabled) {
                         assertEquals(modeRefusal, refused.detail)
                     }
+                    continue
+                }
+                if (id == "C8") {
+                    assertEquals("hook_tease_requires_qualified_incoming_loop", assertIs<MixOutcome.Refused>(result).detail)
+                    continue
+                }
+                if (result is MixOutcome.Refused) {
+                    assertEquals("forbidden_legacy_filter", result.detail, "$id/noStem=$noStem")
                     continue
                 }
                 val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(result, "$id/noStem=$noStem: $result").value
@@ -65,7 +74,8 @@ class FrozenRecipeCompilerTest {
     fun sameRecipeNoStemRetainsFrozenIdentitySelectedLevelAndGeometry() {
         val recipe = requireNotNull(RecipeRegistry.builtIn("S2"))
         val f = CanonicalFixture()
-        val plan = f.plan(recipe, DjLevel.CLUB)
+        val plan = f.plan(recipe, DjLevel.CLUB).copy(recipeParams = mapOf("clubEngine" to 1.0),
+            choreography = Vc108Choreography(DjTechnique.PHRASE_BLEND, beatMatched = true))
         val normal = assertIs<MixOutcome.Ok<TransitionScriptV1>>(RecipeInterpreter.compileFrozen(recipe, plan, f.geometry,
             f.region(DeckTarget.OUT), f.region(DeckTarget.IN), fullStems(f))).value
         val noStem = assertIs<MixOutcome.Ok<TransitionScriptV1>>(RecipeInterpreter.compileFrozen(recipe, plan, f.geometry,
@@ -75,53 +85,55 @@ class FrozenRecipeCompilerTest {
         assertEquals(normal.renderGeometry, noStem.renderGeometry)
         assertEquals("S2", plan.recipeId)
         assertEquals(DjLevel.CLUB, plan.djLevel)
-        assertTrue(normal.envelopes.any { it.kind == EnvelopeKind.STEM_BASS })
-        assertTrue(noStem.envelopes.any { it.kind == EnvelopeKind.LOW_DB })
+        assertEquals(DjTechnique.PHRASE_BLEND, normal.archetypeTechnique)
+        assertEquals(normal.vc108Rack, noStem.vc108Rack)
+        assertTrue(noStem.stems.isEmpty())
+        assertFalse(noStem.envelopes.any { it.kind.isStem || it.kind == EnvelopeKind.LOW_DB })
 
         val s4 = requireNotNull(RecipeRegistry.builtIn("S4"))
         val selected = f.plan(s4, DjLevel.CLUB)
         val elevated = assertIs<MixOutcome.Refused>(RecipeInterpreter.compileFrozen(s4, selected, f.geometry,
             f.region(DeckTarget.OUT), f.region(DeckTarget.IN), useNoStemVariant = true))
-        assertEquals("forbidden_mode_move:CLUB:S4:null", elevated.detail)
+        assertEquals("forbidden_hard_echo_out:S4", elevated.detail)
     }
 
     @Test
     fun frozenRackUsesHostKeysAndActualTimingWhileLegacyScriptsNeedNoRack() {
         val fixture = CanonicalFixture()
-        val recipe = requireNotNull(RecipeRegistry.builtIn("S4"))
-        val plan = fixture.plan(recipe, DjLevel.SUBTLE).copy(
+        val recipe = requireNotNull(RecipeRegistry.builtIn("C2"))
+        val plan = fixture.plan(recipe, DjLevel.SUBTLE).copy(recipeParams = mapOf("clubEngine" to 1.0),
+            choreography = Vc108Choreography(DjTechnique.DUB_ECHO_FREEZE, harmonicWash = true),
             incomingKeyCamelot = "8B", outgoingPitchSemitones = -2,
         )
         val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(RecipeInterpreter.compileFrozen(
             recipe, plan, fixture.geometry, fixture.region(DeckTarget.OUT), fixture.region(DeckTarget.IN),
             useNoStemVariant = true,
         )).value
-        val rack = requireNotNull(script.vc105Rack)
+        val rack = requireNotNull(script.vc108Rack)
         assertEquals(plan.barDurationMs / 4000.0, rack.beatSec)
-        assertEquals((plan.swapDownbeatMs - plan.frozenExitMs) / 1000.0, rack.swapSec)
-        assertEquals(plan.overlapDurationMs / 1000.0, rack.endSec)
-        assertEquals(261.625565, rack.rootHz, 1e-5)
-        assertEquals(0.0, rack.outPitchSemi, "Unbeatmatched exits must not shift pitch")
+        assertEquals(plan.overlapDurationMs * fixture.sr / 1000, rack.dryReleaseFrame)
+        assertTrue(rack.unified)
+        assertTrue(rack.outgoing.echoReturn > 0)
         val encoded = kotlinx.serialization.json.Json.encodeToString(TransitionScriptV1.serializer(), script)
-        assertTrue("\"echo\":0.54" in encoded)
         assertTrue("\"beatSec\":" in encoded)
         assertTrue("echoWet" !in encoded)
-        val legacy = script.copy(vc105Rack = null)
+        val legacy = script.copy(vc108Rack = null)
         val legacyJson = kotlinx.serialization.json.Json.encodeToString(TransitionScriptV1.serializer(), legacy)
-        assertNull(kotlinx.serialization.json.Json.decodeFromString(TransitionScriptV1.serializer(), legacyJson).vc105Rack)
+        assertNull(kotlinx.serialization.json.Json.decodeFromString(TransitionScriptV1.serializer(), legacyJson).vc108Rack)
     }
 
     @Test
-    fun c4ExecutesWithOnlyTwoOutgoingStems() {
+    fun acapellaRideExecutesWithOnlyTwoOutgoingStemsAndNativeVocalRelease() {
         val fixture = CanonicalFixture()
-        val recipe = requireNotNull(RecipeRegistry.builtIn("C4"))
+        val recipe = requireNotNull(RecipeRegistry.builtIn("C3"))
         val stems = fullStems(fixture).filter { it.deck == DeckTarget.OUT && it.stem in setOf(StemKind.VOCALS, StemKind.OTHER) }
+        val plan = fixture.plan(recipe).copy(recipeParams = mapOf("clubEngine" to 1.0), choreography =
+            Vc108Choreography(DjTechnique.ACAPELLA_RIDE, requiresVocalStem = true, vocalFinishOffsetMs = 7_100))
         val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(RecipeInterpreter.compileFrozen(
-            recipe, fixture.plan(recipe), fixture.geometry, fixture.region(DeckTarget.OUT), fixture.region(DeckTarget.IN), stems,
+            recipe, plan, fixture.geometry, fixture.region(DeckTarget.OUT), fixture.region(DeckTarget.IN), stems,
         )).value
         assertEquals(stems, script.stems)
-        assertEquals("vocalRide", script.vc105Rack?.profile)
-        assertTrue(script.envelopes.any { it.kind == EnvelopeKind.STEM_VOCALS })
+        assertEquals(7_100L * fixture.sr / 1000, script.vc108Rack?.vocalReleaseEndFrame)
         assertTrue(script.envelopes.none { it.kind == EnvelopeKind.STEM_DRUMS })
     }
 
@@ -150,8 +162,9 @@ class FrozenRecipeCompilerTest {
     @Test
     fun canonicalCompilationNeverExtendsStopOrManufacturesLoopBounds() {
         val f = CanonicalFixture()
-        val s3 = requireNotNull(RecipeRegistry.builtIn("S3"))
-        val plan = f.plan(s3).copy(swapDownbeatMs = 76_000)
+        val s3 = requireNotNull(RecipeRegistry.builtIn("S2"))
+        val plan = f.plan(s3).copy(swapDownbeatMs = 76_000, recipeParams = mapOf("clubEngine" to 1.0),
+            choreography = Vc108Choreography(DjTechnique.PHRASE_BLEND, beatMatched = true))
         val short = f.geometry.copy(out = f.geometry.out.copy(stopAtMixSec = 16.05))
         val compiled = RecipeInterpreter.compileFrozen(s3, plan, short, f.region(DeckTarget.OUT, short),
             f.region(DeckTarget.IN, short), useNoStemVariant = true)
@@ -161,7 +174,7 @@ class FrozenRecipeCompilerTest {
         val echo = requireNotNull(RecipeRegistry.builtIn("S4"))
         val rejected = RecipeInterpreter.compileFrozen(echo, f.plan(echo).copy(swapDownbeatMs = 76_000),
             short, f.region(DeckTarget.OUT, short), f.region(DeckTarget.IN, short), useNoStemVariant = true)
-        assertEquals(RefusalReason.HANDOFF_RENDER_BUDGET, assertIs<MixOutcome.Refused>(rejected).reason)
+        assertEquals("forbidden_hard_echo_out:S4", assertIs<MixOutcome.Refused>(rejected).detail)
         val c5 = requireNotNull(RecipeRegistry.builtIn("C5"))
         val noLoop = RecipeInterpreter.compileFrozen(c5, f.plan(c5), f.geometry,
             f.region(DeckTarget.OUT), f.region(DeckTarget.IN), useNoStemVariant = true)
@@ -172,7 +185,10 @@ class FrozenRecipeCompilerTest {
     fun s3RetainsLegacyExactGainFilterAndBassLanesWithBaseQPointNine() {
         val recipe = requireNotNull(RecipeRegistry.builtIn("S3"))
         val f = CanonicalFixture()
-        val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(RecipeInterpreter.compileFrozen(recipe, f.plan(recipe), f.geometry,
+        val frozen = RecipeInterpreter.compileFrozen(recipe, f.plan(recipe), f.geometry,
+            f.region(DeckTarget.OUT), f.region(DeckTarget.IN), useNoStemVariant = true)
+        assertEquals("forbidden_legacy_filter", assertIs<MixOutcome.Refused>(frozen).detail)
+        val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(RecipeInterpreter.interpret(recipe, f.plan(recipe),
             f.region(DeckTarget.OUT), f.region(DeckTarget.IN), useNoStemVariant = true)).value
         fun lane(deck: DeckTarget, kind: EnvelopeKind) = script.envelopes.single { it.deck == deck && it.kind == kind }
         val lp = lane(DeckTarget.IN, EnvelopeKind.LOW_PASS_HZ)
@@ -184,10 +200,11 @@ class FrozenRecipeCompilerTest {
         assertTrue(lp.exponential && hp.exponential)
         assertEquals(0.9f, script.fxParams.outSvfQ)
         assertEquals(0.9f, script.fxParams.inSvfQ)
-        assertNull(script.fxParams.sweep)
-        assertNull(script.fxParams.incomingSweep)
+        assertTrue(script.fxParams.sweep?.enabled == true)
+        assertTrue(script.fxParams.incomingSweep?.enabled == true)
         val out = lane(DeckTarget.OUT, EnvelopeKind.GAIN)
-        assertEquals(listOf(-f.geometry.out.prerollSec, 0.0, 8.0) + (1..12).map { 8.0 + 4.0 * it / 12.0 }, out.timesSec)
+        assertEquals(listOf(-f.region(DeckTarget.OUT).prerollMs / 1000.0, 0.0, 8.0) +
+            (1..12).map { 8.0 + 4.0 * it / 12.0 }, out.timesSec)
         val expectedOut = listOf(0f, 1f, 1f) + (1..12).map { cos(it / 12.0 * PI * 0.5).toFloat() }
         expectedOut.zip(out.values).forEach { (expected, actual) -> assertEquals(expected, actual, 1e-6f) }
         // B rises from silence to 0.9 across the whole run-up to the swap (it used to pop to 0.9
@@ -213,7 +230,7 @@ class FrozenRecipeCompilerTest {
     }
 
     @Test
-    fun configuredSweepsGetResolvedTimesAndInvalidRecipeNumbersNeverGetSanitized() {
+    fun unguardedSweepsAndInvalidRecipeNumbersAreRefused() {
         val base = requireNotNull(RecipeRegistry.builtIn("S1"))
         val sweep = RecipeStepV2.ConfigureFx(DeckTarget.OUT, RecipeFxType.SWEEP,
             startTime = StepTimeV2(RecipeAnchor.SWAP_BACK_ZERO, param = 2.0), endTime = StepTimeV2(RecipeAnchor.SWAP))
@@ -221,9 +238,7 @@ class FrozenRecipeCompilerTest {
         val f = CanonicalFixture()
         val result = RecipeInterpreter.compileFrozen(recipe, f.plan(recipe), f.geometry, f.region(DeckTarget.OUT),
             f.region(DeckTarget.IN), useNoStemVariant = true)
-        val configured = assertIs<MixOutcome.Ok<TransitionScriptV1>>(result).value.fxParams.sweep
-        assertEquals(4.0, configured?.startMixSec)
-        assertEquals(8.0, configured?.endMixSec)
+        assertEquals("forbidden_legacy_filter", assertIs<MixOutcome.Refused>(result).detail)
         for (value in listOf(Double.NaN, Double.POSITIVE_INFINITY, 0.4, 8.0)) {
             val bad = base.copy(noStemSteps = base.noStemSteps + RecipeStepV2.ConfigureFx(DeckTarget.OUT,
                 RecipeFxType.SVF_Q, params = mapOf("q" to value)))
@@ -250,7 +265,7 @@ class FrozenRecipeCompilerTest {
         val f = CanonicalFixture()
         val planN = f.plan(frozen).copy(generation = 100)
         fun compile(r: RecipeV2, p: TransitionPlanV1) = assertIs<MixOutcome.Ok<TransitionScriptV1>>(
-            RecipeInterpreter.compileFrozen(r, p, f.geometry, f.region(DeckTarget.OUT), f.region(DeckTarget.IN), useNoStemVariant = true)).value
+            RecipeInterpreter.interpret(r, p, f.region(DeckTarget.OUT), f.region(DeckTarget.IN), useNoStemVariant = true)).value
         val original = compile(frozen, planN)
         q["q"] = 1.1
         hpPoints[hpPoints.lastIndex] = hpPoints.last().copy(value = 800f)

@@ -30,8 +30,8 @@ class MaestroPlannerTest {
         assertNull(AutoOutroExtender.capture(clean.copy(downbeatsMs = emptyList()), 16_000, 60_000))
 
         val crossSection = clean.copy(structure = clean.structure.copy(sections = listOf(
-            StructureSectionV3(0, 19_000, type = SectionType.CHORUS, energy = .7f),
-            StructureSectionV3(19_000, clean.durationMs, type = SectionType.BREAKDOWN, energy = .7f),
+            StructureSectionV3(0, 17_000, type = SectionType.CHORUS, energy = .7f),
+            StructureSectionV3(17_000, clean.durationMs, type = SectionType.BREAKDOWN, energy = .7f),
         )))
         assertNull(AutoOutroExtender.capture(crossSection, 16_000, 60_000))
 
@@ -44,9 +44,9 @@ class MaestroPlannerTest {
         assertNull(AutoIntroTeaser.capture(vocalTeaser, 16_000, 60_000))
         assertNull(AutoOutroExtender.capture(vocalTeaser, 16_000, 24_000))
         assertNull(AutoIntroTeaser.capture(clean.copy(lyricSpans = listOf(LyricPhraseSpan(16_000, 16_500))), 16_000, 60_000))
-        val drop = clean.copy(structure = clean.structure.copy(drops = listOf(DropEventV3(18_000))))
+        val drop = clean.copy(structure = clean.structure.copy(drops = listOf(DropEventV3(17_000))))
         assertNull(AutoOutroExtender.capture(drop, 16_000, 24_000))
-        val brokenSeam = clean.copy(energyCurve = List(128) { if (it in 16..17) .4f else .8f })
+        val brokenSeam = clean.copy(energyCurve = List(128) { if (it == 16) .4f else .8f })
         assertNull(AutoIntroTeaser.capture(brokenSeam, 16_000, 24_000))
         assertNull(AutoOutroExtender.capture(brokenSeam, 16_000, 24_000))
         val clashingSeam = clean.copy(perBeatChroma = List(clean.beatsMs.size) { beat ->
@@ -56,7 +56,7 @@ class MaestroPlannerTest {
 
         val loop = assertNotNull(AutoOutroExtender.capture(clean, 16_000, 60_000))
         assertEquals(16_000L, loop.startMs)
-        assertTrue(loop.beats in setOf(8, 16))
+        assertTrue(loop.beats in setOf(4, 8, 16))
         assertTrue(AutoIntroTeaser.capture(clean, 16_000, 60_000) != null)
     }
 
@@ -107,25 +107,27 @@ class MaestroPlannerTest {
     }
 
     @Test
-    fun jointRankingCanChooseAnOrganicMoveOverANonemptyNativePortfolio() {
+    fun allPlannerEntrypointsUseTheSameGuardedMovePool() {
         val out = track("organic-out", 120.0)
         val incoming = track("organic-in", 120.0).copy(keyCamelot = "3B")
         val request = PlannerRequest(1, out, incoming, djLevel = DjLevel.SUBTLE,
             positionMs = 20_000, preferNoStemVariant = true)
         val catalog = BuiltInRecipeCatalog.entries
-        assertNotNull(ClubEnginePlanner.portfolio(request, catalog, 1, includeSubtle = true)?.winner)
+        val native = assertNotNull(ClubEnginePlanner.portfolio(request, catalog, 1, includeSubtle = true).winner)
         val combined = PairPlanner.planPortfolio(request, catalog, maxCandidates = 1)
-        assertEquals("S4", assertNotNull(combined.winner, combined.refusalDetail).recipeId)
+        assertEquals(native, assertNotNull(combined.winner, combined.refusalDetail))
+        assertTrue(native.recipeId !in setOf("S4", "S5"))
     }
 
     @Test
     fun expressivePortfolioUsesHistoryAndKeepsNoStemMovesDry() {
         val clean = PlannerRequest(1, track("variety-out", 120.0), track("variety-in", 120.0),
             djLevel = DjLevel.FESTIVAL, positionMs = 20_000, preferNoStemVariant = true)
-        val first = assertNotNull(PairPlanner.planPortfolio(clean, maxCandidates = 1).winner?.choreography)
+        val first = assertNotNull(PairPlanner.planPortfolio(clean).candidates.mapNotNull { it.choreography }
+            .firstOrNull { it.technique != DjTechnique.PHRASE_BLEND })
         val rotated = PairPlanner.planPortfolio(clean.copy(recentTechniques = listOf(first.technique)))
         assertNotNull(rotated.winner)
-        assertTrue(rotated.candidates.none { it.choreography?.technique?.signatureMove == first.technique.signatureMove })
+        assertTrue(rotated.winner?.choreography?.technique?.signatureMove != first.technique.signatureMove)
 
         val sung = track("sung", 120.0).copy(
             vocalPresence50fps = List(128_000 / 20) { .8f },

@@ -177,7 +177,8 @@ class PairPreparerTasteAndPolicyTest {
         assertEquals(setOf("S6"), remix.excludedRecipeIds)
         assertFalse(plan.recipeId in remix.excludedRecipeIds)
         assertFalse(plan.recipeId in remix.excludedRecipes.map { it.code })
-        assertEquals("S5", plan.recipeId)
+        assertFalse("Unified selection must not revive the retired plain fade", plan.recipeId == "S5")
+        assertTrue("Remix must retain unified choreography", plan.choreography != null)
         assertEquals(plan.recipeId, selected.frozenRecipe?.id)
     }
 

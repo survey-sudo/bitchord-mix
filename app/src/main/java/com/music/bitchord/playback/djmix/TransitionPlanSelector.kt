@@ -14,6 +14,7 @@ import com.music.bitchord.djmix.core.planner.LyricSpanMs
 import com.music.bitchord.djmix.core.planner.PairPlanner
 import com.music.bitchord.djmix.core.planner.PlannerRequest
 import com.music.bitchord.djmix.core.contracts.RecipeV2
+import com.music.bitchord.djmix.core.contracts.defaultEnergyFor
 import com.music.bitchord.playback.djmix.store.TrackAnalysisV3Mapper
 import com.music.bitchord.playback.smart.LoopMix
 import com.music.bitchord.playback.smart.LyricCue
@@ -59,6 +60,7 @@ data class PlanInput(
     val excludedRecipeIds: Set<String> = emptySet(),
     /** Up to three tracks after this pair, for the set-arc look-ahead. */
     val upcomingTracks: List<com.music.bitchord.djmix.core.planner.UpcomingTrackSummary> = emptyList(),
+    val mixEnergy: Int = defaultEnergyFor(toCoreDjLevel(djLevel)),
 )
 
 /** Selected transition geometry, concrete `LoopMix.Plan`, and frozen V1 contract for [PairPreparer]. */
@@ -109,16 +111,12 @@ class DefaultTransitionPlanSelector(
         val inDur = input.inTrack.durationSec.takeIf { it.isFinite() && it > 1.0 } ?: inA.duration
         val excludedRecipeIds = input.excludedRecipeIds + input.excludedRecipes.map { it.code }
         if (input.preferStraight && (!outA.isUsable || !inA.isUsable)) {
-            if (input.djLevel == DjLevel.FESTIVAL) return SelectedPlan(plan = null, fallbackReason = "mode_requires_analysis",
-                refusalReason = RefusalReason.WAITING_ON_ANALYSIS)
             val fallback = straightFallback(input) ?: return null
             val recipeId = fallback.transitionPlanV1?.recipeId ?: fallback.previewScript?.recipeId
             if (recipeId != null && recipeId in excludedRecipeIds) return SelectedPlan(
                 plan = null, fallbackReason = "straight_recipe_excluded:$recipeId",
                 refusalReason = RefusalReason.CHOREOGRAPHY_UNAVAILABLE,
             )
-            if (input.djLevel == DjLevel.CLUB && recipeId == "S5") return SelectedPlan(plan = null,
-                fallbackReason = "forbidden_mode_move:CLUB:S5", refusalReason = RefusalReason.CHOREOGRAPHY_UNAVAILABLE)
             return fallback
         }
 
@@ -132,6 +130,7 @@ class DefaultTransitionPlanSelector(
             outTitle = input.outTrack.title,
             inTitle = input.inTrack.title,
             djLevel = toCoreDjLevel(input.djLevel),
+            mixEnergy = input.mixEnergy,
             positionMs = positionMs,
             minExitMs = input.minExitMs,
             recentRecipeIds = input.recentRecipeIds,
@@ -228,7 +227,7 @@ class DefaultTransitionPlanSelector(
     private fun PlanInput.toPlaybackInput(): PlaybackPlanConcretizer.Input = PlaybackPlanConcretizer.Input(
         outId = outTrack.id, inId = inTrack.id, outAnalysis = outAnalysis, inAnalysis = inAnalysis,
         outSongMap = outSongMap, inSongMap = inSongMap, sungOut = sungOut, sungIn = sungIn,
-        djLevel = djLevel, sampleRate = sampleRate, positionSec = positionSec,
+        djLevel = djLevel, mixEnergy = mixEnergy, sampleRate = sampleRate, positionSec = positionSec,
         albumOrder = albumOrder, stemsExpected = stemsExpected, preferStraight = preferStraight,
         excludedRecipes = excludedRecipes, caps = caps, preferNoStemVariant = preferNoStemVariant,
     )

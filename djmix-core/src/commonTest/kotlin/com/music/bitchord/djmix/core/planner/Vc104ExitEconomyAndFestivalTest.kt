@@ -225,32 +225,6 @@ class Vc104ExitEconomyAndFestivalTest {
     }
 
     @Test
-    fun tier2MarginSuppressesAnEarlyExitThatDoesNotDecisivelyBeatLateOutro() {
-        val recipe = recipe("S2")
-        val dummy = candidate(exitMs = 192_000L)
-        fun eval(exitMs: Long, band: Boolean, score: Double) = PairPlanner.EvaluatedRecipeCandidate(
-            recipe = recipe,
-            candidate = candidate(exitMs = exitMs),
-            totalScore = score,
-            tasteAdjustment = 0.0,
-            placementReasons = emptyList(),
-            summaryReason = "S2",
-            inEarnedPayoffBand = band,
-        )
-        val early = eval(182_000L, band = true, score = 2.0)
-        val late = eval(192_000L, band = false, score = 1.8)
-        // 2.0 < 1.8 + 0.30: the early exit is suppressed in favour of the late outro.
-        assertEquals(late, PairPlanner.applyEarnedPayoffMargin(early, late))
-        // A decisive payoff (>= +0.30) keeps the earned early exit.
-        val decisive = early.copy(totalScore = 2.2)
-        assertEquals(decisive, PairPlanner.applyEarnedPayoffMargin(decisive, late))
-        // No late-outro candidate to beat: the earned exit stands.
-        assertEquals(early, PairPlanner.applyEarnedPayoffMargin(early, null))
-        assertEquals(late, PairPlanner.applyEarnedPayoffMargin(late, early))
-        assertTrue(dummy.barDurationMs > 0L)
-    }
-
-    @Test
     fun planNeverSelectsARoutineBandExitWhenALateExitExists() {
         val out = track(
             "plan-band-out", durationMs = 240_000L,
@@ -272,16 +246,19 @@ class Vc104ExitEconomyAndFestivalTest {
     // ---- Law 3 festival / club audacity -------------------------------------------------------
 
     @Test
-    fun festivalHardBansS5S4AndUnbeatmatchedC2() {
+    fun plainFadesAndHardEchoOutsAreUniversallyBannedButDubFreezeIsNot() {
         val out = track("fest-out")
         val inn = track("fest-in")
 
-        for (id in listOf("S5", "S4", "C2")) {
-            val outcome = PairPlanner.plan(request(out, inn, DjLevel.FESTIVAL), listOf(recipe(id)))
-            // Never a Festival-labelled fade. The ladder may still hand back a plan planned at (and labelled) a
-            // lower level, which says so; otherwise the request is refused as before.
-            assertRefusedOrDegraded(outcome, DjLevel.FESTIVAL, "$id on a beatmatchable FESTIVAL pair")
-            if (outcome is MixOutcome.Refused) assertEquals(RefusalReason.CHOREOGRAPHY_UNAVAILABLE, outcome.reason)
+        for (energy in listOf(0, 25, 50, 75, 100)) {
+            val request = request(out, inn, DjLevel.FESTIVAL).copy(mixEnergy = energy)
+            for (id in listOf("S5", "S4")) {
+                val outcome = assertIs<MixOutcome.Refused>(PairPlanner.plan(request, listOf(recipe(id))))
+                assertEquals(RefusalReason.CHOREOGRAPHY_UNAVAILABLE, outcome.reason)
+            }
+            val freeze = plan(PairPlanner.plan(request, listOf(recipe("C2"))))
+            assertEquals(DjTechnique.DUB_ECHO_FREEZE, freeze.choreography?.technique)
+            assertEquals(energy, freeze.mixEnergy)
         }
 
         val sculpted = plan(PairPlanner.plan(request(out, inn, DjLevel.FESTIVAL), listOf(recipe("S2"))))
@@ -295,7 +272,7 @@ class Vc104ExitEconomyAndFestivalTest {
             request(track("amb-out", gridConf = 0.25f), track("amb-in", gridConf = 0.25f), DjLevel.FESTIVAL),
             listOf(recipe("S5")),
         )
-        assertRefusedOrDegraded(ambient, DjLevel.FESTIVAL, "S5 on a low-grid FESTIVAL pair")
+        assertIs<MixOutcome.Refused>(ambient)
     }
 
     @Test
@@ -327,7 +304,7 @@ class Vc104ExitEconomyAndFestivalTest {
             request(out, inn, DjLevel.FESTIVAL, outGenus = "BALLAD", inGenus = "POP"),
             listOf(recipe("S5")),
         )
-        assertRefusedOrDegraded(onlyFade, DjLevel.FESTIVAL, "S5 on a close-tempo FESTIVAL ballad")
+        assertIs<MixOutcome.Refused>(onlyFade)
     }
 
     // ---- EXIT_MID_VOCAL stem mitigation & vocal pocket ----------------------------------------

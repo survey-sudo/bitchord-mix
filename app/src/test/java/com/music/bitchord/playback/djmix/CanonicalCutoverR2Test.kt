@@ -29,6 +29,10 @@ import com.music.bitchord.playback.smart.LoopMix
 import com.music.bitchord.playback.smart.BeatSide
 import com.music.bitchord.playback.smart.CurveWindow
 import com.music.bitchord.playback.smart.RegionalLoudness
+import com.music.bitchord.playback.smart.PhraseSection
+import com.music.bitchord.playback.smart.SectionFn
+import com.music.bitchord.playback.smart.SectionRole
+import com.music.bitchord.playback.smart.SongMaps
 import com.music.bitchord.playback.smart.StemKind
 import com.music.bitchord.playback.smart.StemSet
 import com.music.bitchord.playback.smart.TrackAnalysis
@@ -213,7 +217,7 @@ class CanonicalCutoverR2Test {
     }
 
     @Test
-    fun canonicalStringExclusionsReachRealSelectorPlanningForAllSixRemixIds() {
+    fun canonicalStringExclusionsReachRealSelectorPlanningForUnifiedRecipes() {
         val selector = DefaultTransitionPlanSelector()
         val allIds = RecipeRegistry.all().map { it.id }.toSet()
         fun input(id: String) = selectorInput().copy(
@@ -224,22 +228,26 @@ class CanonicalCutoverR2Test {
             preferStraight = true, caps = FxCapability.ALL_MASK,
             excludedRecipeIds = allIds - id,
         )
-        // This proves planner identity/exclusion, not that every recipe can execute
-        // as straight geometry (C8 requires an outgoing loop).
-        val s6 = requireNotNull(selector.select(input("S6")))
-        assertEquals("S6 must reach canonical selection", "S6", s6.transitionPlanV1?.recipeId)
-        val s6Excluded = requireNotNull(selector.select(input("S6").copy(excludedRecipeIds = allIds)))
-        assertNull("excluded S6 must not be materialized", s6Excluded.plan)
-        assertTrue("excluded S6 must not be selected", s6Excluded.transitionPlanV1?.recipeId != "S6")
-        assertTrue(s6Excluded.refusalReason != null)
-        // vc109 creates a loop-roll/downbeat slam even without annotated drop events.
-        val f11 = requireNotNull(selector.select(input("F11")))
-        assertEquals("F11", f11.transitionPlanV1?.recipeId)
+        val smooth = requireNotNull(selector.select(input("S1")))
+        assertEquals("S1 must reach canonical selection", "S1", smooth.transitionPlanV1?.recipeId)
+        val excluded = requireNotNull(selector.select(input("S1").copy(excludedRecipeIds = allIds)))
+        assertNull("excluded S1 must not be materialized", excluded.plan)
+        assertTrue("excluded S1 must not be selected", excluded.transitionPlanV1?.recipeId != "S1")
+        assertTrue(excluded.refusalReason != null)
+        // A roll requires a measured, energetic instrumental window, even without a drop event.
+        val rollInput = input("F11")
+        val rollMap = requireNotNull(SongMaps.fromAnalysis(rollInput.outTrack.id, rollInput.outAnalysis)).copy(
+            sections = listOf(PhraseSection(
+                startBar = 0, endBar = 90, fn = SectionFn.INSTRUMENTAL, role = SectionRole.GROOVE,
+                conf = .95f, group = 0, repeatIndex = 0, energy = .75f, energyLevel = 7,
+                energyRel = 1f, energySlope = 0f, vocal = 0f, bass = .75f, loopable = true,
+            )),
+        )
+        val f11 = requireNotNull(selector.select(rollInput.copy(outSongMap = rollMap)))
+        assertEquals("${f11.refusalReason}: ${f11.fallbackReason}", "F11", f11.transitionPlanV1?.recipeId)
         requireNotNull(f11.plan)
-        // vc104: the vc102 catalog pruning left C8/C9/F10 with `enabled = false` (F9 is the
-        // forbidden spinback). PairPlanner skips disabled descriptors before scoring, so a
-        // pair that allows only one of them must be refused rather than silently substituted.
-        for (id in listOf("C8", "C9")) {
+        // Retired and disabled identities cannot be revived by allowing only that string.
+        for (id in listOf("S6", "C9", "F9")) {
             assertTrue("$id must still exist in the registry", RecipeRegistry.byId(id) != null)
             val selected = requireNotNull(selector.select(input(id)))
             assertNull("disabled $id must not be materialized", selected.plan)
@@ -263,7 +271,7 @@ class CanonicalCutoverR2Test {
     }
 
     @Test
-    fun clubUnequalTempoStraightSelectionCompilesOnTheFrozenClockInBothDirections() {
+    fun unequalTempoUnifiedSelectionCompilesOnTheFrozenClockInBothDirections() {
         for (incomingBpm in listOf(126.0, 114.0)) {
             val input = selectorInput().copy(
                 outAnalysis = TrackAnalysis(bpm = 120.0, duration = 180.0, beatConfidence = 0.95),
@@ -273,15 +281,20 @@ class CanonicalCutoverR2Test {
             val plan = fixturePlan().copy(
                 djLevel = DjLevel.CLUB, frozenExitMs = 30_000L, frozenEntryMs = 2_000L,
                 swapDownbeatMs = 34_000L, overlapDurationMs = 8_000L, barDurationMs = 2_000L,
+                recipeParams = mapOf("incomingHoldSec" to 0.0, "clubEngine" to 1.0),
+                choreography = com.music.bitchord.djmix.core.contracts.Vc108Choreography(
+                    com.music.bitchord.djmix.core.contracts.DjTechnique.PHRASE_BLEND,
+                    beatMatched = true, incomingRate = 120.0 / incomingBpm),
             )
             val selector = DefaultTransitionPlanSelector()
             val selected = requireNotNull(selector.buildConcreteFromPlanV1(plan, input, 180.0, 180.0))
             val runtime = requireNotNull(selected.plan) { "normal Club beat matching should remain usable: $incomingBpm" }
             val frozen = requireNotNull(selected.transitionPlanV1)
-            assertEquals(StraightRateMode.BEAT_MATCH, selected.straightRateMode)
+            assertEquals(StraightRateMode.RATE_ONE, selected.straightRateMode)
+            assertEquals(120.0 / incomingBpm, requireNotNull(runtime.vc108Timing).incomingRate, 1e-9)
             assertEquals(plan, frozen)
             assertEquals(8.0, LoopMix.Clock(runtime).releaseAt, 1e-9)
-            assertTrue(selector.matchesFrozenTiming(frozen, runtime, input, StraightRateMode.BEAT_MATCH))
+            assertTrue(selector.matchesFrozenTiming(frozen, runtime, input, requireNotNull(selected.straightRateMode)))
             val out = LoopRegion(FloatArray(SAMPLE_RATE * 20), FloatArray(SAMPLE_RATE * 20), 29.0)
             val inn = LoopRegion(FloatArray(SAMPLE_RATE * 20), FloatArray(SAMPLE_RATE * 20), 1.0)
             val result = ChoreoScriptBuilder.compileCanonical(
@@ -467,18 +480,18 @@ class CanonicalCutoverR2Test {
     }
 
     @Test
-    fun festivalMissingAnalysisRefusesBeforeClassicFallbackCanRun() {
-        for (outMissing in listOf(false, true)) {
+    fun missingAnalysisUsesTheSameRecoveryPolicyAcrossMixEnergy() {
+        for (energy in listOf(0, 24, 50, 79, 100)) for (outMissing in listOf(false, true)) {
             var called = false
             val selector = DefaultTransitionPlanSelector { called = true; null }
-            val selected = requireNotNull(selector.select(selectorInput().copy(
+            val selected = selector.select(selectorInput().copy(
                 outAnalysis = if (outMissing) unusableAnalysis() else usableAnalysis("out", 120.0),
                 inAnalysis = if (outMissing) usableAnalysis("in", 120.0) else unusableAnalysis(),
+                mixEnergy = energy,
                 preferStraight = true,
-            )))
-            assertNull(selected.plan)
-            assertEquals(RefusalReason.WAITING_ON_ANALYSIS, selected.refusalReason)
-            assertTrue(!called)
+            ))
+            assertNull(selected)
+            assertTrue(called)
         }
     }
 
@@ -583,6 +596,21 @@ class CanonicalCutoverR2Test {
         assertTrue("excluded fallback recipe $identity must not execute", identity !in excluded)
     }
 
+    @Test
+    fun selectorPassesExactEnergyIntoCanonicalPlannerAndConcretePlan() {
+        val selector = DefaultTransitionPlanSelector()
+        for (energy in listOf(0, 24, 50, 67, 79, 100)) {
+            val input = selectorInput().copy(
+                djLevel = RuntimeDjLevel.CLUB, mixEnergy = energy,
+                outAnalysis = usableAnalysis("out", 120.0),
+                inAnalysis = usableAnalysis("in", 120.0),
+            )
+            val selected = requireNotNull(selector.select(input))
+            requireNotNull(selected.plan) { "Energy $energy must produce executable geometry: ${selected.fallbackReason}" }
+            assertEquals(energy, requireNotNull(selected.transitionPlanV1).mixEnergy)
+        }
+    }
+
     private fun selectorInput(): PlanInput = PlanInput(
         outTrack = PrepTrack("out", 180.0), inTrack = PrepTrack("in", 180.0),
         outAnalysis = TrackAnalysis(bpm = 120.0, duration = 180.0),
@@ -594,15 +622,7 @@ class CanonicalCutoverR2Test {
 
     private fun unusableAnalysis(): TrackAnalysis = TrackAnalysis(status = "failed", bpm = 0.0, duration = 180.0)
 
-    /**
-     * vc104 fixture: recipes that gate on the outgoing release (S6's avoidVocalExit via
-     * PlacementEvaluator.carriedVocalRefusal) need *measured* 50 fps vocal presence for
-     * the whole file. Without it the release reads as unmeasured and the planner refuses
-     * with EXIT_MID_VOCAL ("Missing measured vocal at release"). Measured silence keeps
-     * the gate permissive while planner identity/exclusion remains what the test pins.
-     * Only S6 needs it here; enriching every id perturbs unrelated candidate ordering
-     * (C8 then falls through its legacy fallback), so opt in per id.
-     */
+    /** Measured silence permits release/roll safety checks without inventing missing evidence. */
     private fun TrackAnalysis.withMeasuredVocalPresence(enabled: Boolean): TrackAnalysis =
         if (!enabled) this else copy(vocalPresence50fps = List((duration * 50).toInt()) { 0f })
 
@@ -679,7 +699,11 @@ class CanonicalCutoverR2Test {
     @Test
     fun noStemCompilationRetainsFrozenRecipeAndPlanIdentity() {
         val recipe = requireNotNull(RecipeRegistry.byId("S1"))
-        val plan = fixturePlan()
+        val plan = fixturePlan().copy(
+            recipeParams = mapOf("incomingHoldSec" to 0.0, "clubEngine" to 1.0),
+            choreography = com.music.bitchord.djmix.core.contracts.Vc108Choreography(
+                com.music.bitchord.djmix.core.contracts.DjTechnique.PHRASE_BLEND, beatMatched = true),
+        )
         val canonical = fixtureScript()
         val compiled = ChoreoSessionGlue.compileSameRecipeNoStem(
             recipe = recipe,

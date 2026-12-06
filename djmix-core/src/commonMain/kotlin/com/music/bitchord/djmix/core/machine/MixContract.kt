@@ -641,6 +641,7 @@ sealed interface MixEvent {
         val level: DjLevel,
         val positionMs: Long? = null,
         val isPlaying: Boolean? = null,
+        val mixEnergy: Int? = null,
     ) : MixEvent {
         override val eventKind: MixEventKind get() = MixEventKind.LEVEL_CHANGED
     }

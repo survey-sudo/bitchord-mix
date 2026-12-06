@@ -50,27 +50,18 @@ object ForbiddenFxGuard {
     fun recipeRefusal(recipeId: String?): String? =
         if (banned(recipeId)) "forbidden_effect_family:brake_spinback:$recipeId" else null
 
-    private val clubMoves = setOf(DjTechnique.MUFFLE_FILTER_OPEN, DjTechnique.LR4_BASS_SWAP,
-        DjTechnique.LOOP_EXTEND_RIDE, DjTechnique.HOOK_INTERPOLATION_TEASE, DjTechnique.ACAPELLA_RIDE,
-        DjTechnique.STAGGERED_STEM_SHUFFLE, DjTechnique.LOOP_ROLL_DROP_SLAM,
-        DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE, DjTechnique.PHRASE_BLEND)
-    private val festivalMoves = clubMoves + setOf(DjTechnique.RISER_BUILD_DROP,
-        DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE, DjTechnique.DOUBLE_DROP, DjTechnique.DROP_SWAP,
-        DjTechnique.STEM_MASHUP_VOCAL_OVER)
-    private val aggressiveMoves = festivalMoves - DjTechnique.MUFFLE_FILTER_OPEN - DjTechnique.LR4_BASS_SWAP
+    @Suppress("UNUSED_PARAMETER")
+    fun modeRefusal(level: DjLevel, recipeId: String?, move: DjTechnique?): String? = transitionRefusal(recipeId, move)
 
-    fun modeRefusal(level: DjLevel, recipeId: String?, move: DjTechnique?): String? {
+    fun transitionRefusal(recipeId: String?, move: DjTechnique?): String? {
         recipeRefusal(recipeId)?.let { return it }
         val id = recipeId?.trim()?.uppercase()
-        val signature = move?.signatureMove
-        val allowed = when (level) {
-            DjLevel.FESTIVAL -> id !in setOf(null, "S1", "S4", "S5", "S6") && signature in festivalMoves &&
-                id == move?.trueDjRecipeId
-            DjLevel.CLUB -> if (move == null) id !in setOf(null, "S4", "S5", "C2", "F5")
-                else signature in clubMoves && id == move.trueDjRecipeId
-            DjLevel.SUBTLE -> move?.festivalRecipeId == null && signature !in aggressiveMoves
+        return when {
+            id == "S4" -> "forbidden_hard_echo_out:$id"
+            id == "S5" || move == DjTechnique.BREATH_CROSSFADE || move == DjTechnique.CLEAN_PHRASE_HANDOVER ->
+                "forbidden_plain_fade:$id"
+            else -> null
         }
-        return if (allowed) null else "forbidden_mode_move:$level:$id:$move"
     }
 
     /** First banned [RecipeFxType] in [types], if any. */
@@ -111,39 +102,31 @@ object ForbiddenFxGuard {
     /** Refuses a materialized script carrying the banned family in processors or automation lanes. */
     fun refusal(script: TransitionScriptV1): String? {
         recipeRefusal(script.recipeId)?.let { return it }
-        script.djLevel?.let { level ->
-            modeRefusal(level, script.recipeId, script.archetypeTechnique)?.let { return it }
-            if (level == DjLevel.SUBTLE && (script.fxParams.roll?.let { it.enabled && !it.instrumentalBed } == true ||
-                    script.fxParams.riser?.enabled == true || script.envelopes.any { it.kind == EnvelopeKind.RISER_LEVEL } ||
-                    listOfNotNull(script.vc108Rack?.outgoing, script.vc108Rack?.incoming).any { deck -> deck.riserLevel > 0f ||
-                        deck.lanes.any { it.kind == Vc109LaneKind.HARMONIC_RISER_LEVEL && it.values.any { gain -> gain > 0f } } })
-            ) return "forbidden_mode_effect:SUBTLE"
-            if (level == DjLevel.FESTIVAL) {
-                val rack = script.vc108Rack
-                val lowBands = Vc109LaneKind.entries.filter { it.nativeId in 20..23 }.toSet()
-                if (script.renderGeometry == null || rack?.unified != true || listOf(rack.outgoing, rack.incoming).any { deck ->
-                        !deck.lanes.map { it.kind }.containsAll(lowBands) ||
-                            deck.lanes.count { it.kind in lowBands && it.values.toSet().size > 1 } < 2
-                    }) return "forbidden_mode_fallback:FESTIVAL"
-                if (script.archetypeTechnique?.signatureMove in setOf(DjTechnique.RISER_BUILD_DROP,
-                        DjTechnique.LOOP_ROLL_DROP_SLAM, DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE) &&
-                    rack.outgoing.lanes.none { it.kind == Vc109LaneKind.HARMONIC_RISER_LEVEL &&
-                        it.values.any { value -> value > 0f } }) return "forbidden_mode_flat_rack:FESTIVAL"
-                val fx = script.fxParams
-                if (fx.sweep?.enabled == true || fx.incomingSweep?.enabled == true || fx.isolate ||
-                    script.envelopes.any { lane ->
-                        val mode = if (lane.deck == DeckTarget.OUT) rack.outgoing.filterMode else rack.incoming.filterMode
-                        when (lane.kind) {
-                            EnvelopeKind.LOW_DB, EnvelopeKind.FILTER_KNOB -> true
-                            EnvelopeKind.HIGH_PASS_HZ -> mode != Vc108FilterMode.HPF
-                            EnvelopeKind.LOW_PASS_HZ -> mode != Vc108FilterMode.LPF24
-                            else -> false
-                        }
+        refusal(script.fxParams)?.let { return it }
+        if (script.renderGeometry != null || script.djLevel != null) {
+            transitionRefusal(script.recipeId, script.archetypeTechnique)?.let { return it }
+            val rack = script.vc108Rack
+            val fx = script.fxParams
+            if (fx.sweep?.enabled == true || fx.incomingSweep?.enabled == true || fx.isolate ||
+                script.envelopes.any { lane ->
+                    val mode = if (lane.deck == DeckTarget.OUT) rack?.outgoing?.filterMode else rack?.incoming?.filterMode
+                    when (lane.kind) {
+                        EnvelopeKind.LOW_DB, EnvelopeKind.FILTER_KNOB -> true
+                        EnvelopeKind.HIGH_PASS_HZ -> mode != Vc108FilterMode.HPF
+                        EnvelopeKind.LOW_PASS_HZ -> mode != Vc108FilterMode.LPF24
+                        else -> false
                     }
-                ) return "forbidden_mode_legacy_filter:FESTIVAL"
+                }
+            ) return "forbidden_legacy_filter"
+            if (script.archetypeTechnique != null && rack?.unified != true) return "forbidden_unguarded_rack"
+            if (rack?.unified == true && script.archetypeTechnique != null) {
+                val bands = Vc109LaneKind.entries.filter { it.nativeId in 20..23 }.toSet()
+                if (listOf(rack.outgoing, rack.incoming).any { deck ->
+                        !deck.lanes.map { it.kind }.containsAll(bands) ||
+                            deck.lanes.count { it.kind in bands && it.values.distinct().size > 1 } < 2
+                    }) return "forbidden_flat_rack"
             }
         }
-        refusal(script.fxParams)?.let { return it }
         script.envelopes.firstOrNull { it.kind in bannedEnvelopeKinds }?.let {
             return "forbidden_effect_lane:brake:${it.deck}"
         }

@@ -87,14 +87,16 @@ class DjRecipeUnblockTest {
                 recipe, plan, fixture.geometry, outRegion, inRegion,
                 stems = if (noStem) emptyList() else stems, useNoStemVariant = noStem,
             )
+            if (noStem) {
+                assertEquals("forbidden_legacy_filter", assertIs<MixOutcome.Refused>(result).detail)
+                continue
+            }
             val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(result, "C3/noStem=$noStem: $result").value
             assertIs<MixOutcome.Ok<TransitionScriptV1>>(ChoreoGuard.validate(script, plan))
-            val lowKind = if (noStem) EnvelopeKind.LOW_DB else EnvelopeKind.STEM_BASS
-            val bassLanes = script.envelopes.filter { it.kind == lowKind }
+            val bassLanes = script.envelopes.filter { it.kind == EnvelopeKind.STEM_BASS }
             assertEquals(2, bassLanes.size)
             for (lane in bassLanes) {
                 assertEquals(0.25, lane.timesSec.last() - lane.timesSec[lane.timesSec.lastIndex - 1])
-                if (noStem) assertTrue(-10f in lane.values)
             }
         }
     }

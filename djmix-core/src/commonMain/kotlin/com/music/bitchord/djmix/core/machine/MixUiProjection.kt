@@ -210,11 +210,9 @@ internal object MixUiProjection {
     )
 
     private fun inspectorReasonFor(plan: TransitionPlanV1?): String {
-        val reasons = plan?.placementReasons.orEmpty().filter { it.isNotBlank() }
-        if (reasons.isEmpty()) return ""
-        val degraded = reasons.firstOrNull { it.startsWith("Degraded from ") } ?: return reasons.first()
-        val primary = reasons.firstOrNull { !it.startsWith("Degraded from ") }
-        return if (primary != null) "$degraded · $primary" else degraded
+        if (plan == null) return ""
+        val reason = plan.placementReasons.firstOrNull { it.isNotBlank() && !it.startsWith("Degraded from ") }
+        return listOfNotNull("Mix Energy ${plan.mixEnergy}", reason).joinToString(" · ")
     }
 
     private fun prepProgressPct(

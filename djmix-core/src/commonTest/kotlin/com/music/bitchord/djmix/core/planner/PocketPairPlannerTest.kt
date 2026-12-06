@@ -74,7 +74,7 @@ class PocketPairPlannerTest {
     }
 
     @Test
-    fun localChromaClashUsesClubPitchOrMelodySwapAndPreservesSubtleEcho() {
+    fun localChromaClashUsesPitchOrMelodySwapAtEveryEnergy() {
         val barCount = 90
         val outTrack = makeTrack(
             id = "clash-out",
@@ -102,7 +102,7 @@ class PocketPairPlannerTest {
         ).value
         assertTrue(stemmedPlan.choreography?.melodySwap == true || stemmedPlan.outgoingPitchSemitones in -2..2 && stemmedPlan.outgoingPitchSemitones != 0)
 
-        // Without stems at SUBTLE, S4 (Echo out) solves the key clash over S1/S2/S3.
+        // Quiet energy still uses the unified engine: solve the clash without hard echo-out.
         val noStemSubtle = assertIs<MixOutcome.Ok<TransitionPlanV1>>(
             PairPlanner.plan(
                 PlannerRequest(
@@ -115,7 +115,9 @@ class PocketPairPlannerTest {
                 ),
             ),
         ).value
-        assertEquals("S4", noStemSubtle.recipeId, "Expected S4 echo out without stems at SUBTLE, got ${noStemSubtle.recipeId}")
+        assertTrue(noStemSubtle.choreography?.melodySwap == true ||
+            noStemSubtle.outgoingPitchSemitones in -2..2 && noStemSubtle.outgoingPitchSemitones != 0)
+        assertTrue(noStemSubtle.recipeId != "S4")
 
         // Without stems at CLUB, S4 or C2 solves the key clash (never unfiltered harmonic blends).
         val noStemClub = assertIs<MixOutcome.Ok<TransitionPlanV1>>(
@@ -277,8 +279,8 @@ class PocketPairPlannerTest {
         // must never happen is a plain fade labelled CLUB.
         assertRefusedOrDegraded(plainFadeClub, DjLevel.CLUB, "S5 on a beatmatchable CLUB pair")
 
-        // SUBTLE still allows S5, and it must NOT skip Verse 1 — stays at intro bar 1.
-        val plainFadePlan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(
+        // Plain volume fades are universally banned, including the quiet end of the dial.
+        assertIs<MixOutcome.Refused>(
             PairPlanner.plan(
                 PlannerRequest(
                     generation = 10L,
@@ -290,10 +292,9 @@ class PocketPairPlannerTest {
                 ),
                 listOf(BuiltInRecipeCatalog.S5),
             ),
-        ).value
-        assertEquals(0L, plainFadePlan.frozenEntryMs, "Plain fade S5 must enter at intro bar 1, got ${plainFadePlan.frozenEntryMs}")
+        )
 
-        // SUBTLE mode must also refuse skipping past Verse 1 (0.90 tax + entryAllowed veto).
+        // Quiet energy uses the same qualified musical entry policy as higher energy.
         val subtlePlan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(
             PairPlanner.plan(
                 PlannerRequest(
@@ -307,7 +308,8 @@ class PocketPairPlannerTest {
                 listOf(BuiltInRecipeCatalog.S1),
             ),
         ).value
-        assertEquals(0L, subtlePlan.frozenEntryMs, "SUBTLE must stay at intro bar 1, got ${subtlePlan.frozenEntryMs}")
+        assertTrue(TrackSignalOps.entryAllowed(inTrack, subtlePlan.frozenEntryMs, false))
+        assertTrue(subtlePlan.frozenEntryMs <= 24_000L)
 
         // High-synergy CLUB transition (vocal-pocket + energy match + spotlight Pre-Chorus) earns the skip past Verse 1.
         val clubSynergyPlan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(

@@ -1,6 +1,5 @@
 package com.music.bitchord.djmix.core.planner
 
-import com.music.bitchord.djmix.core.contracts.DjLevel
 import com.music.bitchord.djmix.core.contracts.DjTechnique
 import com.music.bitchord.djmix.core.contracts.NativeSessionAdmissionDecision
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
@@ -45,26 +44,11 @@ internal class PlacementGates {
 
 /**
  * Why a planning attempt produced nothing, collected while it ran and only rendered if it refused. It is a
- * handful of counters and short strings per rung, so passing one is always cheap.
+ * handful of counters and short strings, so passing one is always cheap.
  */
-internal class PlanTrace(initial: DjLevel) {
-    private class Rung(val level: DjLevel) {
-        val causes = LinkedHashMap<String, MutableList<String>>()
-        val gates = PlacementGates()
-        val notes = ArrayList<String>()
-    }
-
-    private val rungs = arrayListOf(Rung(initial))
-    private var current = rungs.first()
-
-    /** Gate totals of the rung being planned. */
-    val gates: PlacementGates get() = current.gates
-
-    fun beginRung(level: DjLevel) {
-        if (current.level == level) return
-        current = Rung(level)
-        rungs += current
-    }
+internal class PlanTrace {
+    private val causes = LinkedHashMap<String, MutableList<String>>()
+    val gates = PlacementGates()
 
     fun reject(technique: DjTechnique, cause: String) = reject(technique.name, cause)
 
@@ -73,35 +57,17 @@ internal class PlanTrace(initial: DjLevel) {
         reject(plan.choreography?.technique?.name ?: "recipe:${plan.recipeId}", cause)
 
     private fun reject(label: String, cause: String) {
-        val names = current.causes.getOrPut(cause) { ArrayList() }
+        val names = causes.getOrPut(cause) { ArrayList() }
         if (label !in names) names += label
     }
 
-    fun note(text: String) {
-        if (text.isNotBlank()) current.notes += text.take(NOTE_CHARS)
-    }
-
-    /**
-     * Leading text kept for telemetry greps, then the analysis snapshot, then one section per rung tried. A
-     * technique that failed for the same cause on an earlier rung is not spelled out again ("+3 as above"), which
-     * keeps a three-rung refusal near 600 characters.
-     */
     fun detail(request: PlannerRequest): String {
-        val spelledOut = HashMap<String, MutableSet<String>>()
         val text = buildString {
             append(HEADLINE).append(" | ").append(snapshot(request))
-            for (rung in rungs) {
-                append(" | ").append(rung.level.name).append('[')
-                val causes = rung.causes.map { (cause, names) ->
-                    val before = spelledOut.getOrPut(cause) { HashSet() }
-                    val fresh = names.filter { before.add(it) }
-                    val repeated = names.size - fresh.size
-                    "$cause=" + (fresh + listOfNotNull("+$repeated as above".takeIf { repeated > 0 })).joinToString(",")
-                }
-                val parts = causes + rung.notes +
-                    listOfNotNull(rung.gates.summary().takeIf { it.isNotEmpty() }?.let { "gates $it" })
-                append(parts.joinToString("; ").ifEmpty { "nothing tried" }).append(']')
-            }
+            append(" | energy=").append(request.mixEnergy).append('[')
+            val parts = causes.map { (cause, names) -> "$cause=${names.joinToString(",")}" } +
+                listOfNotNull(gates.summary().takeIf { it.isNotEmpty() }?.let { "gates $it" })
+            append(parts.joinToString("; ").ifEmpty { "nothing tried" }).append(']')
         }
         return if (text.length <= MAX_CHARS) text else text.take(MAX_CHARS - 1) + "…"
     }
@@ -136,6 +102,5 @@ internal class PlanTrace(initial: DjLevel) {
                 "verifier:clipping" + (decision.truePeakDbtp?.takeIf { it.isFinite() }
                     ?.let { "@" + (it * 10).roundToLong() / 10.0 + "dBTP" } ?: "")
         }
-        private const val NOTE_CHARS = 90
     }
 }

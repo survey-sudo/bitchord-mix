@@ -159,7 +159,7 @@ void riserImpact(int rate) {
   float peak = 0, previous = 0;
   for (int frame = 0; frame < 2 * rate; ++frame) {
     const float t = float(frame) / rate;
-    const float amount = std::min(1.f, t / .2f);
+    const float amount = .65f * std::min(1.f, t / .2f);
     const float progress = std::clamp(t / 2.f, 0.f, 1.f);
     const auto out = unit.process(amount, progress, std::fmod(t / .5f, 1.f), false, 1.f);
     peak = std::max(peak, out.peak());
@@ -170,7 +170,7 @@ void riserImpact(int rate) {
   }
   countAllocations = false;
   assert(allocations == 0);
-  assert(peak > .05f && peak <= ClubRiserImpactUnit::kCapLinear + 1e-4f);
+  assert(db(peak) > -20.0 && peak <= ClubRiserImpactUnit::kCapLinear + 1e-4f);
   assert(late > early * 1.2);  // the band sweep brightens the riser
   const float riserPeak = peak;
 
@@ -521,7 +521,7 @@ void dropKickAndDenseGain(int rate) {
   for (int point = 0; point <= 16; ++point) {
     const double phase = point / 16.0;
     const float eased = float(phase * phase * (3 - 2 * phase));
-    fader.times.push_back(strike + arrival * phase);
+    fader.times.push_back(strike - .035 + .035 * phase);
     fader.values.push_back(float((1 - std::cos(kPi * phase)) / 2));
     bass.times.push_back(strike + arrival * phase);
     bass.values.push_back(eased);
@@ -538,6 +538,7 @@ void dropKickAndDenseGain(int rate) {
   };
   const float bassStep = maxStep(bass), vocalStep = maxStep(vocal);
   assert(bassStep < .0005f && vocalStep < .0002f);
+  assert(fader.clubGainAt(strike) == 1.f && fader.clubGainAt(strike - .035) == 0.f);
   const Envelope edge{{strike, strike + .001}, {0, 1}};
   assert(edge.clubGainAt(strike + .001) < .1f && edge.clubGainAt(strike + .020) == 1);
   const auto kick = [&](const Envelope& low) {
@@ -560,6 +561,41 @@ void dropKickAndDenseGain(int rate) {
   std::printf("%d Hz drop 65 Hz first 25 ms: ready %.2f dBFS (%.2f dB vs fader only), doubled %.2f dBFS; "
       "max gain step bass %.7f, vocal %.7f\n", rate, db(ready), db(ready / reference), db(doubled), bassStep, vocalStep);
   assert(std::abs(db(ready / reference)) < .01 && db(ready / doubled) > 10);
+}
+
+void beatOneBrightness(int rate) {
+  constexpr double strike = 1, openTime = .375, attackTime = .035;
+  constexpr float frequency = 8000.f;
+  const auto brightness = [&](bool automated) {
+    Renderer renderer(rate);
+    setStraightDeck(renderer, 1, 3);
+    auto& deck = renderer.deck(1);
+    for (int frame = 0; frame < int(deck.left.size()); ++frame)
+      deck.left[frame] = deck.right[frame] = sine(frame, frequency, rate, .2f);
+    deck.gain = {{0}, {0}};
+    deck.lowPassHz = {{0}, {2000}};
+    for (int point = 0; point <= 16; ++point) {
+      const double progress = point / 16.0;
+      deck.gain.times.push_back(strike - attackTime + attackTime * progress);
+      deck.gain.values.push_back(float((1 - std::cos(kPi * progress)) * .5));
+      deck.lowPassHz.times.push_back(strike - openTime + openTime * progress);
+      deck.lowPassHz.values.push_back(float(2000 * std::pow(10, progress * progress * (3 - 2 * progress))));
+    }
+    Vc108RackSettings config;
+    config.unified = true;
+    if (automated) {
+      config.decks[1].filterMode = FilterMode::LPF24;
+      config.decks[1].filterStartHz = 2000;
+      config.decks[1].filterEndHz = 18000;
+      config.decks[1].filterEndFrame = rate;
+    }
+    assert(renderer.setVc108Rack(config));
+    renderer.prepare();
+    return rms(render(renderer, 2 * rate), rate + renderer.limiterLatencyFrames(), rate / 200);
+  };
+  const double delta = db(brightness(true) / brightness(false));
+  std::printf("%d Hz Beat-1 8 kHz level vs bypass, first 5 ms: %+.3f dB\n", rate, delta);
+  assert(std::abs(delta) < .5);
 }
 
 void trimRecoveryAtSplice(int rate) {
@@ -879,6 +915,12 @@ void keyLockedSplice(int rate) {
   config.unified = true;
   config.decks[0].tempoRamp = {0, rate, 1., 1.035, true};
   assert(renderer.setVc108Rack(config));
+  renderer.setFlangerEx(0, .5, .0018, .3f, .38f, 90.f);
+  renderer.setPhaserEx(0, 8., .45f, .3f, 6, 90.f);
+  renderer.setPump(0, .5, true);
+  renderer.setGate(0, .5, 2.f, 0.f);
+  for (auto* lane : {&deck.flangerWet, &deck.v2.phaserWet, &deck.v2.pumpDepth, &deck.v2.gateDepth})
+    *lane = {{0, .5, 1., 2.}, {0, 0, .35f, 0}};
   renderer.prepare();
   const int delay = renderer.limiterLatencyFrames();
   assert(deck.transportMode == bitchord::loopmix::Deck::TransportMode::kStretch && delay > 0);
@@ -901,6 +943,127 @@ void keyLockedSplice(int rate) {
   const double correlation = product / std::sqrt(referencePower * renderPower);
   std::printf("%d Hz key-locked splice after %d limiter frames: zero-lag correlation %.7f\n", rate, delay, correlation);
   assert(correlation > .999);
+}
+
+void creativeInsertsUnderClubRack(int rate) {
+  constexpr double end = 2.1637, handover = 2.5;
+  const std::array<const char*, 5> names{"flanger", "phaser", "pump", "beat gate", "combined"};
+  for (int deckIndex : {0, 1}) {
+    const auto run = [&](int effect) {
+      Renderer renderer(rate);
+      setStraightDeck(renderer, deckIndex, 4);
+      auto& deck = renderer.deck(deckIndex);
+      for (int frame = 0; frame < int(deck.left.size()); ++frame) {
+        deck.left[frame] = sine(frame, 61, rate, .12f) + sine(frame, 440, rate, .10f) +
+            sine(frame, 1741, rate, .07f) + sine(frame, 6000, rate, .04f);
+        deck.right[frame] = .9f * deck.left[frame];
+      }
+      Vc108RackSettings config;
+      config.unified = true;
+      config.beatSec = .5;
+      config.dryReleaseFrame = std::lround(2.25 * rate);
+      config.handoverFrame = std::lround(handover * rate);
+      assert(renderer.setVc108Rack(config));
+      const auto lane = [=](float peak) {
+        return bitchord::loopmix::Envelope{{0, .2, .6, 1.8, end}, {0, 0, peak, peak, 0}};
+      };
+      if (effect == 0 || effect == 4) {
+        renderer.setFlangerEx(deckIndex, .5, .0018, .3f, .38f, 90.f);
+        deck.flangerWet = lane(.42f);
+      }
+      if (effect == 1 || effect == 4) {
+        renderer.setPhaserEx(deckIndex, 8., .45f, .3f, 6, 90.f);
+        deck.v2.phaserWet = lane(.34f);
+      }
+      if (effect == 2 || effect == 4) {
+        renderer.setPump(deckIndex, .5, true);
+        deck.v2.pumpDepth = lane(.45f);
+      }
+      if (effect == 3 || effect == 4) {
+        renderer.setGate(deckIndex, .5, 2.f, 0.f);
+        deck.v2.gateDepth = lane(.55f);
+      }
+      renderer.prepare();
+      if (effect == 3 || effect == 4) {
+        assert(deck.v2.gate.activeDivisionAt(.4) == 2.f);
+        assert(deck.v2.gate.activeDivisionAt(1.8) == 4.f);
+      }
+      auto output = render(renderer, 3 * rate);
+      const int delay = renderer.limiterLatencyFrames();
+      output.erase(output.begin(), output.begin() + delay);
+      return output;
+    };
+    const auto dry = run(-1);
+    for (int effect = 0; effect < int(names.size()); ++effect) {
+      const auto wet = run(effect);
+      double power = 0;
+      float retirementError = 0, peak = 0, excessStep = 0, boundaryStep = 0;
+      for (int frame = 1; frame < int(wet.size()); ++frame) {
+        const float residual = wet[frame] - dry[frame];
+        if (frame < rate / 10) assert(residual == 0.f);
+        if (frame >= rate * 3 / 4 && frame < rate * 7 / 4) power += residual * residual;
+        if (frame >= int(std::ceil(end * rate))) retirementError = std::max(retirementError, std::abs(residual));
+        peak = std::max(peak, std::abs(wet[frame]));
+        const float addedStep = std::abs(residual - (wet[frame - 1] - dry[frame - 1]));
+        excessStep = std::max(excessStep, addedStep);
+        if (frame == int(std::ceil(end * rate))) boundaryStep = std::max(boundaryStep, addedStep);
+      }
+      const double modulationRms = std::sqrt(power / rate);
+      std::printf("%d Hz deck %c %s: modulation RMS %.7f, retirement residual %.8f, "
+          "peak %.5f, max added step %.6f, boundary added step %.8f\n", rate, 'A' + deckIndex, names[effect],
+          modulationRms, retirementError, peak, excessStep, boundaryStep);
+      assert(modulationRms > .002 && retirementError < 1e-7f && peak < .5f && excessStep < .08f && boundaryStep < 1e-4f);
+    }
+  }
+}
+
+void rollRiserAudibility(int rate) {
+  const auto pass = [&](bool riser) {
+    Renderer renderer(rate);
+    setStraightDeck(renderer, 0, 7);
+    auto& deck = renderer.deck(0);
+    for (int frame = 0; frame < int(deck.left.size()); ++frame)
+      deck.left[frame] = deck.right[frame] = sine(frame, 65, rate, .25f) +
+          sine(frame, 220, rate, .12f) + sine(frame, 900, rate, .05f);
+    deck.gain = {{0, 4.46, 4.5}, {1, 1, 0}};
+    deck.highPassHz = {{0, .5, 4.46, 4.5}, {20, 200, 2000, 2000}};
+    deck.harmonicRiserLevel = {{0, .5, 4.46, 4.5}, {0, 0, riser ? .75f : 0.f, 0}};
+    const double schedule[] = {4, 2, 1, .5};
+    renderer.setLoopRollEx(0, true, .5, .5, 4.5, 8, 200, 2000, 0, true, schedule, 4);
+    Vc108RackSettings config;
+    config.unified = true;
+    config.handoverFrame = int64_t(5 * rate);
+    auto& club = config.decks[0];
+    club.filterMode = FilterMode::HPF;
+    club.filterStartFrame = rate / 2;
+    club.filterEndFrame = int64_t(4.46 * rate);
+    club.riserStartFrame = rate / 2;
+    club.riserEndFrame = club.riserImpactFrame = int64_t(4.5 * rate);
+    assert(renderer.setVc108Rack(config));
+    renderer.prepare();
+    auto pcm = render(renderer, 6 * rate);
+    pcm.erase(pcm.begin(), pcm.begin() + renderer.limiterLatencyFrames());
+    return pcm;
+  };
+  const auto dry = pass(false), live = pass(true);
+  double reference = 0, residual = 0, filtered = 0, peak = 0;
+  int count = 0;
+  for (int frame = 0; frame < int(live.size()); ++frame) {
+    peak = std::max(peak, std::abs(double(live[frame])));
+    if (frame >= int(4.05 * rate) && frame < int(4.30 * rate)) {
+      const double difference = live[frame] - dry[frame];
+      residual += difference * difference;
+      filtered += double(dry[frame]) * dry[frame];
+      ++count;
+    }
+    if (frame >= int(.20 * rate) && frame < int(.45 * rate)) reference += double(dry[frame]) * dry[frame];
+  }
+  const double washRms = std::sqrt(residual / count);
+  const double sourceRms = std::sqrt(reference / count);
+  const double dryRms = std::sqrt(filtered / count);
+  std::printf("%d Hz roll/riser: source %.2f dBFS, filtered dry %.2f dBFS, audible wash %.2f dBFS "
+      "(%.2f dB vs source), peak %.5f\n", rate, db(sourceRms), db(dryRms), db(washRms), db(washRms / sourceRms), peak);
+  assert(washRms > .3 * sourceRms && washRms > 2 * dryRms && peak < .95);
 }
 
 void incomingPitchReturnsBeforeHandover(int rate) {
@@ -1227,6 +1390,7 @@ void benchmark(int rate) {
 int main() {
   for (int rate : {44100, 48000}) {
     dropKickAndDenseGain(rate);
+    beatOneBrightness(rate);
     trimRecoveryAtSplice(rate);
     isolator(rate);
     isolatorReturnToBypass(rate);
@@ -1246,6 +1410,8 @@ int main() {
     continuousBeatKnots(rate);
     keyLockedTransport(rate);
     keyLockedSplice(rate);
+    creativeInsertsUnderClubRack(rate);
+    rollRiserAudibility(rate);
     incomingPitchReturnsBeforeHandover(rate);
     incomingHallLanding(rate);
     clubFilterEnvelope(rate, FilterMode::LPF24, 1);

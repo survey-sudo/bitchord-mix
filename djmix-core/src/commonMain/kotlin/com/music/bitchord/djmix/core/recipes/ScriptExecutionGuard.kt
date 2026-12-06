@@ -60,6 +60,16 @@ object ScriptExecutionGuard {
             is MixOutcome.Refused -> return result
             is MixOutcome.Failed -> return result
         }
+        if (plan.recipeParams["clubEngine"] == 1.0) {
+            val strike = ClubEngineCurves(plan, plan.choreography ?: return choreography("unified_move_missing")).strike
+            for (lane in normalized.envelopes.filter { it.kind in setOf(EnvelopeKind.FLANGER_WET,
+                    EnvelopeKind.PHASER_WET, EnvelopeKind.PUMP_DEPTH, EnvelopeKind.GATE_DEPTH) }) {
+                if (ChoreoGuard.evaluateLaneAt(lane, strike) != 0f ||
+                    lane.timesSec.zip(lane.values).any { (time, value) -> time >= strike && value != 0f }) {
+                    return choreography("unified_insert_not_retired_at_strike:${lane.deck}/${lane.kind}")
+                }
+            }
+        }
         return ChoreoGuard.validate(normalized, plan,
             swapsBass = plan.choreography?.bassSwap ?: !plan.recipeId.equals("S5", ignoreCase = true))
     }
@@ -357,7 +367,8 @@ object ScriptExecutionGuard {
         (required - caps).firstOrNull()?.let { return choreography("capability_missing:$it") }
         fxRefusal(fx, script.sampleRateHz, g, beatSec, script.vc108Rack?.unified == true)?.let { return it }
         fun lane(deck: DeckTarget, kind: EnvelopeKind) = script.envelopes.any { it.deck == deck && it.kind == kind }
-        if (fx.phaser?.let { it.enabled && !lane(it.deck, EnvelopeKind.PHASER_WET) } == true ||
+        if (fx.flanger?.let { it.enabled && !lane(it.deck, EnvelopeKind.FLANGER_WET) } == true ||
+            fx.phaser?.let { it.enabled && !lane(it.deck, EnvelopeKind.PHASER_WET) } == true ||
             fx.gate?.let { it.enabled && !lane(it.deck, EnvelopeKind.GATE_DEPTH) } == true ||
             fx.riser?.let { it.enabled && !lane(it.deck, EnvelopeKind.RISER_LEVEL) } == true ||
             fx.pump?.let { it.enabled && !lane(it.deck, EnvelopeKind.PUMP_DEPTH) } == true
@@ -465,7 +476,7 @@ object ScriptExecutionGuard {
             val deck = if (r.deck == DeckTarget.OUT) g.out else g.inbound
             if (!interval(r.startMixSec, r.releaseMixSec, r.deck) || !positive(r.beatSec) || !positive(r.totalBeats) ||
                 (deck.loopEndFrame <= deck.loopStartFrame && !(clubRoll && r.deck == DeckTarget.OUT)) ||
-                (r.instrumentalBed && (!clubRoll || r.scheduleBeats.singleOrNull() !in listOf(8.0, 16.0))) ||
+                (r.instrumentalBed && (!clubRoll || r.scheduleBeats.singleOrNull() !in listOf(4.0, 8.0, 16.0))) ||
                 r.scheduleBeats.isEmpty() || r.scheduleBeats.any { !it.isFinite() || it !in 0.0625..32.0 } ||
                 !finite(r.hpfStartHz.toDouble(), r.hpfEndHz.toDouble(), r.boostDb.toDouble()) ||
                 r.hpfStartHz !in 20f..8000f || r.hpfEndHz !in r.hpfStartHz..16000f || r.boostDb !in -6f..6f

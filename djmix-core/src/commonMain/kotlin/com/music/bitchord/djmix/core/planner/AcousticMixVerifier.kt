@@ -8,8 +8,6 @@ import com.music.bitchord.djmix.core.contracts.AcousticProbeSource
 import com.music.bitchord.djmix.core.contracts.AcousticVerdict
 import com.music.bitchord.djmix.core.contracts.AcousticVerificationReport
 import com.music.bitchord.djmix.core.contracts.DjTechnique
-import com.music.bitchord.djmix.core.contracts.DjLevel
-import com.music.bitchord.djmix.core.contracts.DjArchetypeFamily
 import com.music.bitchord.djmix.core.contracts.EnergyGainPoint
 import com.music.bitchord.djmix.core.contracts.LyricPhraseSpan
 import com.music.bitchord.djmix.core.contracts.DeckTarget
@@ -236,15 +234,15 @@ object AcousticMixVerifier {
     const val MAX_REPAIR_PASSES = 1
 
     internal fun recentSignatures(request: PlannerRequest): Set<DjTechnique> {
-        // At Club the blend is the everyday move: exempt from the cooldown, it must not use up the
-        // window either. At Festival it rotates like every move, so Festival never coasts on it.
-        val everyday = { move: DjTechnique -> move == DjTechnique.PHRASE_BLEND && request.djLevel != DjLevel.FESTIVAL }
+        // Everyday blends do not spend the last-three-tricks window at any energy.
+        val everyday = { move: DjTechnique -> move == DjTechnique.PHRASE_BLEND }
         val recent = request.recentTechniques.map { it.signatureMove }.filterNot(everyday)
             .takeLast(3).ifEmpty {
-            request.recentRecipeIds.takeLast(3).flatMap { rawId ->
+            request.recentRecipeIds.asReversed().asSequence().flatMap { rawId ->
                 val id = rawId.trim().uppercase()
-                DjTechnique.entries.filter { it.name == id || it.festivalRecipeId == id || it.trueDjRecipeId == id }
-            }.map { it.signatureMove }.filterNot(everyday)
+                if (id == DjTechnique.PHRASE_BLEND.trueDjRecipeId) emptyList() else
+                    DjTechnique.entries.filter { it.name == id || it.festivalRecipeId == id || it.trueDjRecipeId == id }
+            }.map { it.signatureMove }.filterNot(everyday).distinct().take(3).toList()
         }
         return recent.toSet()
     }
@@ -446,16 +444,8 @@ object AcousticMixVerifier {
             (1 - maxOf(0.0, dip - 5.0) / 7.5 - spike / 9).coerceIn(0.0, 1.0)
         val technique = move?.technique?.signatureMove
         val diversity = if (technique in recentSignatures(request)) .1 else 1.0
-        val excitement = if (ForbiddenFxGuard.modeRefusal(request.djLevel, plan.recipeId, move?.technique) != null) 0.0
-        else when (request.djLevel) {
-            DjLevel.SUBTLE -> if (technique in setOf(DjTechnique.VELVET_BLEND, DjTechnique.MUFFLE_FILTER_OPEN)) 1.0 else .55
-            DjLevel.CLUB -> if (move?.beatMatched == true || move?.nativeDrop == true) 1.0 else .6
-            DjLevel.FESTIVAL -> when {
-                technique == DjTechnique.STAGGERED_STEM_SHUFFLE && request.preferNoStemVariant -> .75
-                technique?.family == DjArchetypeFamily.FESTIVAL_PEAK_DROP || move?.nativeDrop == true -> 1.0
-                else -> .8
-            }
-        }
+        val excitement = if (ForbiddenFxGuard.transitionRefusal(plan.recipeId, move?.technique) != null) 0.0
+        else if (move?.beatMatched == true || move?.nativeDrop == true) 1.0 else .6
         val quality = (.18 * smoothness + .17 * harmony + .17 * phrase + .16 * vocals + .18 * loudness + .08 * diversity + .06 * excitement)
             .takeIf { it.isFinite() }?.coerceIn(0.0, 1.0) ?: 0.0
         val trim = (request.outTrack.loudSectionP90Lufs - request.inTrack.loudSectionP90Lufs)

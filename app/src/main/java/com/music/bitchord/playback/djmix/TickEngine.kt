@@ -587,9 +587,14 @@ internal class TickEngine(private val host: TickEngineHost) {
 
             val pair = PairKey(currentItem.mediaId, nextItem.mediaId, QueueOccurrence.token(player))
             val coreLevel = toCoreLevel(AppSettings.automixDjLevel.value)
+            val energy = AppSettings.automixEnergy.value
             var mState = mixExecutor.currentState()
-            if (mState.djLevel != coreLevel) {
-                mState = mixExecutor.dispatch(MixEvent.LevelChanged(coreLevel, posMs, player.isPlaying)).first
+            val preparedEnergy = pairPreparer?.state?.value?.takeIf { it.generation == mState.generation }?.mixEnergy
+                ?: mState.plan?.mixEnergy
+            if (mState.djLevel != coreLevel || (preparedEnergy != null && preparedEnergy != energy &&
+                    mState.stateKind in setOf(MixStateKind.PREPARING, MixStateKind.MOVED, MixStateKind.READY,
+                        MixStateKind.LAST_RESORT, MixStateKind.FAILED))) {
+                mState = mixExecutor.dispatch(MixEvent.LevelChanged(coreLevel, posMs, player.isPlaying, energy)).first
             }
             if (mState.pair != pair || mState !is MixState.Failed) {
                 lastAnalysisRecoveryPair = null

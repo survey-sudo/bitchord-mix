@@ -1,6 +1,7 @@
 package com.music.bitchord.djmix.core.recipes
 
 import com.music.bitchord.djmix.core.contracts.DeckTarget
+import com.music.bitchord.djmix.core.contracts.DjLevel
 import com.music.bitchord.djmix.core.contracts.EnvelopeKind
 import com.music.bitchord.djmix.core.contracts.EnvelopeLane
 import com.music.bitchord.djmix.core.contracts.MixOutcome
@@ -20,7 +21,8 @@ import kotlin.math.pow
  *
  * Enforces numerical finiteness, strictly monotonic knot and automation timestamps,
  * splice/handover boundary neutrality, non-doubled low frequencies (`<= 1 beat` crossover),
- * and per-[com.music.bitchord.djmix.core.contracts.DjLevel] FX slot budgets before handoff to the native renderer.
+ * and FX slot budgets before handoff to the native renderer. The unified rack keeps
+ * the full three-slot budget at every energy; legacy scripts retain their level budget.
  */
 object ChoreoGuard {
 
@@ -154,7 +156,7 @@ object ChoreoGuard {
 
         checkKnots(script)?.let { return it }
         checkLoopBounds(script)?.let { return it }
-        checkFxParams(script.fxParams, plan)?.let { return it }
+        checkFxParams(script.fxParams, plan, script.vc108Rack?.unified == true)?.let { return it }
 
         val releaseSec = plan.overlapDurationMs / 1000.0
         val handoverSec = script.renderGeometry?.handoverMixSec ?: releaseSec
@@ -186,6 +188,13 @@ object ChoreoGuard {
                 return "Duplicate envelope lane (${lane.deck}, ${lane.kind})"
             }
             checkLaneShape(lane, requireStemsOnStemLanes, script)?.let { return it }
+            if (script.vc108Rack?.unified == true && lane.kind in setOf(EnvelopeKind.FLANGER_WET,
+                    EnvelopeKind.PHASER_WET, EnvelopeKind.PUMP_DEPTH, EnvelopeKind.GATE_DEPTH)) {
+                if (evaluateLaneAt(lane, 0.0) != 0f || evaluateLaneAt(lane, handoverSec) != 0f ||
+                    lane.values.last() != 0f || lane.timesSec.last() > handoverSec) {
+                    return "Unified insert ${lane.deck}/${lane.kind} must be zero at splice and handover"
+                }
+            }
             if (lane.deck == DeckTarget.OUT) outLanes[lane.kind] = lane else inLanes[lane.kind] = lane
         }
 
@@ -365,10 +374,11 @@ object ChoreoGuard {
         return null
     }
 
-    private fun checkFxParams(fx: ScriptFxParams, plan: TransitionPlanV1): String? {
+    private fun checkFxParams(fx: ScriptFxParams, plan: TransitionPlanV1, unified: Boolean): String? {
         val fxCount = activeFxCount(fx)
-        if (fxCount > plan.djLevel.maxFx) {
-            return "Active FX count $fxCount exceeds ${plan.djLevel} maxFx=${plan.djLevel.maxFx}"
+        val budget = if (unified) DjLevel.FESTIVAL.maxFx else plan.djLevel.maxFx
+        if (fxCount > budget) {
+            return "Active FX count $fxCount exceeds ${if (unified) "unified" else plan.djLevel.name} maxFx=$budget"
         }
         fx.echo?.takeIf { it.enabled }?.let { e ->
             if (!e.wet.isFinite() || e.wet !in 0f..1.25f) return "Echo wet out of range: ${e.wet}"

@@ -258,7 +258,7 @@ fun SettingsScreen(
     val automixModels by AutomixModels.state.collectAsStateWithLifecycle()
     val automixPerformance by AppSettings.automixPerformanceMode.collectAsStateWithLifecycle()
     // AUTOMIX-V2(orch)
-    val automixDjLevel by AppSettings.automixDjLevel.collectAsStateWithLifecycle()
+    val automixEnergy by AppSettings.automixEnergy.collectAsStateWithLifecycle()
     val automixStems by AppSettings.automixStemsEnabled.collectAsStateWithLifecycle()
     val automixNpu by AppSettings.automixNpuEnabled.collectAsStateWithLifecycle()
     // AE3 (M7): first-run gate, learning toggle, dev unlock, NPU line, inspector switch.
@@ -1073,14 +1073,14 @@ fun SettingsScreen(
                 }
             }
             // FORK-HOOK(settings-section): DJ level, 4-stem mixing and NPU.
-            val automixDjLevelTitle = stringResource(R.string.automix_dj_level)
+            val automixDjLevelTitle = "Mix Energy"
             row(automixDjLevelTitle, "dj", "mix", "intensity") {
                 BypassedByBitPerfect(bitPerfectReady) {
                     SettingsRow(
                         icon = SfIcons.GraphicEq,
                         title = automixDjLevelTitle,
-                        subtitle = stringResource(R.string.automix_dj_level_subtitle),
-                        value = stringResource(automixDjLevel.labelRes()),
+                        subtitle = "Smooth blends to wild peak moments",
+                        value = "${com.music.bitchord.playback.smart.mixEnergyLabel(automixEnergy)} · $automixEnergy",
                         onClick = { onOpenChoice(SettingsChoiceKind.AUTOMIX_DJ_LEVEL) },
                     )
                 }
@@ -2587,11 +2587,9 @@ fun SettingsScreen(
     // marks it done (the explainer only ever appears once).
     if (showAutomixFirstRun) {
         AutomixFirstRunDialog(
-            onSelectLevel = { level ->
+            onSelectEnergy = { energy ->
                 AppSettings.setSmartFadeEnabled(true)
-                AppSettings.setAutomixDjLevel(
-                    com.music.bitchord.playback.smart.choreo.DjLevel.valueOf(level.name),
-                )
+                AppSettings.setAutomixEnergy(energy)
                 AppSettings.setAutomixFirstRunShown(true)
                 showAutomixFirstRun = false
             },
@@ -2605,6 +2603,7 @@ fun SettingsScreen(
                 showAutomixFirstRun = false
             },
             learningEnabled = automixLearn,
+            initialEnergy = automixEnergy,
         )
     }
 
@@ -2660,7 +2659,11 @@ fun SettingsScreen(
         DjmixDeveloperSettingsSheet(
             flags = developerFlags,
             npuStatusText = automixNpuStatus,
-            onForceLevel = djmixFlags::setForceLevel,
+            mixEnergy = automixEnergy,
+            onMixEnergy = { energy ->
+                djmixFlags.setForceLevel(null)
+                AppSettings.setAutomixEnergy(energy)
+            },
             onForceRecipe = djmixFlags::setForceRecipe,
             onShowGridOnSeekbar = djmixFlags::setShowGridOnSeekbar,
             onShowInspectorDetails = djmixFlags::setShowInspectorDetails,
@@ -3680,25 +3683,11 @@ fun SettingsChoicePage(
 
             // AUTOMIX-V2(orch)
             SettingsChoiceKind.AUTOMIX_DJ_LEVEL -> {
-                val selected by AppSettings.automixDjLevel.collectAsStateWithLifecycle()
-                ChoiceGroup(
-                    options = com.music.bitchord.playback.smart.choreo.DjLevel.entries,
-                    selected = selected,
-                    label = { stringResource(it.labelRes()) },
-                    detail = {
-                        stringResource(
-                            when (it) {
-                                com.music.bitchord.playback.smart.choreo.DjLevel.SUBTLE -> R.string.automix_dj_subtle_subtitle
-                                com.music.bitchord.playback.smart.choreo.DjLevel.CLUB -> R.string.automix_dj_club_subtitle
-                                com.music.bitchord.playback.smart.choreo.DjLevel.FESTIVAL -> R.string.automix_dj_festival_subtitle
-                            },
-                        )
-                    },
-                    footer = stringResource(R.string.automix_dj_level_footer),
-                ) { level ->
-                    AppSettings.setAutomixDjLevel(level)
-                    onChosen()
-                }
+                val energy by AppSettings.automixEnergy.collectAsStateWithLifecycle()
+                com.music.bitchord.ui.player.MixEnergySlider(
+                    energy, AppSettings::setAutomixEnergy,
+                    Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp),
+                )
             }
 
             SettingsChoiceKind.BIT_PERFECT -> {

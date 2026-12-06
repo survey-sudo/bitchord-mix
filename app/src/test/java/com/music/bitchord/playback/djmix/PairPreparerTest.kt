@@ -127,6 +127,7 @@ class PairPreparerTest {
             generation = input.machineGeneration,
             outTrackId = input.outTrack.id, inTrackId = input.inTrack.id,
             djLevel = CoreDjLevel.valueOf(input.djLevel.name),
+            mixEnergy = input.mixEnergy,
             geometry = if (plan.outLoops || plan.inLoops) TransitionGeometry.LOOP else TransitionGeometry.BRIDGE,
             frozenExitMs = exitMs, frozenEntryMs = (plan.inn.loopStart * 1_000).roundToLong(),
             swapDownbeatMs = exitMs + overlapMs / 2, overlapDurationMs = overlapMs,
@@ -145,6 +146,66 @@ class PairPreparerTest {
         val end = maxOf(to, bounds.second)
         val frames = ceil((end - start) * rate).toInt() + 1
         return LoopRegion(FloatArray(frames) { 0.01f }, FloatArray(frames) { 0.01f }, start)
+    }
+
+    @Test
+    fun energyChangeReplansUncommittedPairWithinSameLegacyLevelAndFreezesArmedAndRunning() {
+        val dispatcher = StandardTestDispatcher(TestCoroutineScheduler())
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        val energies = CopyOnWriteArrayList<Int>()
+        val decodeCalls = AtomicInteger()
+        val preparer = PairPreparer(
+            scope = scope,
+            analysisFor = { usableAnalysis(it) },
+            analysisUpdates = MutableSharedFlow(),
+            songMapFor = { id, analysis -> SongMaps.fromAnalysis(id, analysis) },
+            canUseStems = { false },
+            capabilities = { ChoreoCaps.ALL },
+            planSelector = TransitionPlanSelector { input ->
+                energies += input.mixEnergy
+                selectedTestPlan(input, testPlan(), "S1")
+            },
+            decodeRegion = { track, from, to, rate ->
+                decodeCalls.incrementAndGet()
+                decodedRegion(track, from, to, rate)
+            },
+            separateStems = { _, _, _, _, _, _ -> error("No-stem energy test") },
+            mainDispatcher = dispatcher,
+            fullPreferredWaitMs = 0L,
+        )
+        val request = PrepRequest(PrepTrack("A", 200.0), PrepTrack("B", 200.0), DjLevel.CLUB, 10.0, 8_000, mixEnergy = 40)
+        try {
+            preparer.trigger(request)
+            val first = requireNotNull(AtomicReferenceLatch().await { preparer.state.value?.takeIf { it.state == PrepState.PREPARED } })
+            assertEquals(40, first.mixEnergy)
+            assertEquals(40, first.transitionPlanV1!!.mixEnergy)
+            val initialDecodes = decodeCalls.get()
+            assertEquals(2, initialDecodes)
+            preparer.invalidate("energy changed")
+            preparer.trigger(request.copy(mixEnergy = 52))
+            val second = requireNotNull(AtomicReferenceLatch().await {
+                preparer.state.value?.takeIf { it.state == PrepState.PREPARED && it.generation > first.generation }
+            })
+            assertEquals(listOf(40, 52), energies.toList())
+            assertEquals(52, second.mixEnergy)
+            assertEquals(52, second.transitionPlanV1!!.mixEnergy)
+            assertEquals("Energy replan must retain cached PCM", initialDecodes, decodeCalls.get())
+            assertNull(preparer.snapshotFor("A", "B", DjLevel.CLUB, 40))
+            assertSame(second, preparer.snapshotFor("A", "B", DjLevel.CLUB, 52))
+
+            preparer.markArmed("A", "B")
+            val armed = preparer.state.value
+            preparer.trigger(request.copy(mixEnergy = 59), force = true)
+            assertSame(armed, preparer.state.value)
+            preparer.markRunning("A", "B")
+            val running = preparer.state.value
+            preparer.trigger(request.copy(djLevel = DjLevel.FESTIVAL, mixEnergy = 90), force = true)
+            assertSame(running, preparer.state.value)
+            assertEquals(listOf(40, 52), energies.toList())
+        } finally {
+            preparer.release()
+            scope.cancel()
+        }
     }
 
     @Test
@@ -1336,7 +1397,12 @@ class PairPreparerTest {
             capabilities = { ChoreoCaps.ALL },
             songMapFor = { id, a -> SongMaps.fromAnalysis(id, a) },
             planSelector = TransitionPlanSelector { input ->
-                selectedTestPlan(input, testPlan(), "C4")
+                val selected = selectedTestPlan(input, testPlan(), "C4")
+                selected.copy(transitionPlanV1 = requireNotNull(selected.transitionPlanV1).copy(
+                    recipeParams = mapOf("clubEngine" to 1.0),
+                    choreography = com.music.bitchord.djmix.core.contracts.Vc108Choreography(
+                        com.music.bitchord.djmix.core.contracts.DjTechnique.ACAPELLA_RIDE, beatMatched = true),
+                ))
             },
             decodeRegion = ::decodedRegion,
             separateStems = { trackId, left, _, rate, start, _ ->

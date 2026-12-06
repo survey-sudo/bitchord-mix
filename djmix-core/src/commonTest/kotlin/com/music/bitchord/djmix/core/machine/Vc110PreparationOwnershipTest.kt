@@ -66,6 +66,26 @@ class Vc110PreparationOwnershipTest {
         assertEquals(1, effects.filterIsInstance<MixEffect.StartPrepare>().size)
     }
 
+    @Test fun continuousEnergyReplansReadyPairWithinLegacyLevelAndProtectsArmedExecution() {
+        val frozen = plan().copy(mixEnergy = 40)
+        val ready = MixState.Ready(pair, 7, DjLevel.CLUB, frozen, usingNoStemVariant = true, lastPositionMs = 10_000)
+        val event = MixEvent.LevelChanged(DjLevel.CLUB, 20_000, true, mixEnergy = 52)
+        val (next, effects) = MixMachine.reduce(ready, event)
+        assertIs<MixState.Preparing>(next)
+        assertEquals(8L, next.generation)
+        assertEquals(1, effects.filterIsInstance<MixEffect.CancelPrepare>().size)
+        assertEquals(1, effects.filterIsInstance<MixEffect.StartPrepare>().size)
+
+        val (armed, _) = MixMachine.reduce(ready, MixEvent.Tick(178_000, true))
+        assertIs<MixState.Armed>(armed)
+        for (change in listOf(event, MixEvent.LevelChanged(DjLevel.FESTIVAL, 179_000, true, mixEnergy = 90))) {
+            val (kept, noEffects) = MixMachine.reduce(armed, change)
+            assertSame(armed, kept)
+            assertSame(frozen, kept.plan)
+            assertTrue(noEffects.isEmpty())
+        }
+    }
+
     @Test fun identicalMediaIdsAtNewQueueOccurrenceGetFreshPreparation() {
         val oldPair = pair.copy(occurrenceToken = "slot-1")
         val preparing = MixState.Preparing(oldPair, 7, DjLevel.CLUB, plan = plan(), regionsReady = true)

@@ -570,7 +570,11 @@ internal class LoopArmDriver(
         state.primedKey = key
         val generation = ++state.buildGeneration
         if (armWhenReady && host.loopBuildStartedAtMs <= 0L) host.loopBuildStartedAtMs = host.nowMs()
-        val currentDjLevel = AppSettings.automixDjLevel.value
+        val currentDjLevel = preparedOverride?.djLevel
+            ?: host.pairPreparer?.snapshotFor(outItem.mediaId, inItem.mediaId)?.takeIf {
+                it.plan?.let { frozen -> ChoreoSessionGlue.isSamePlan(frozen, plan) } == true
+            }?.djLevel
+            ?: AppSettings.automixDjLevel.value
         fun straightContract(pair: PreparedPair?) = pair?.takeIf {
             it.straightRateMode != null &&
                 it.plan?.let { sp -> ChoreoSessionGlue.isSamePlan(sp, plan) } == true &&

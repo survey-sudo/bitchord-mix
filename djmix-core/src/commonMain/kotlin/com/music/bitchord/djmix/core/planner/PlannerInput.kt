@@ -1,5 +1,8 @@
 package com.music.bitchord.djmix.core.planner
 
+import com.music.bitchord.djmix.core.contracts.MIX_MAX_ENTRY_SKIP_SECONDS
+import com.music.bitchord.djmix.core.contracts.defaultEnergyFor
+
 import com.music.bitchord.djmix.core.contracts.AbruptnessClass
 import com.music.bitchord.djmix.core.contracts.DeckStemRequirement
 import com.music.bitchord.djmix.core.contracts.DjLevel
@@ -65,8 +68,10 @@ data class PlannerRequest(
     @kotlinx.serialization.Transient val acousticProbeProvider: AcousticProbeProvider? = null,
     /** Android plans geometry first; Lane 0 verifies decoded PCM before readiness. */
     val recentTechniques: List<com.music.bitchord.djmix.core.contracts.DjTechnique> = emptyList(),
+    var mixEnergy: Int = defaultEnergyFor(djLevel),
 ) {
     init {
+        mixEnergy = mixEnergy.coerceIn(0, 100)
         require(generation >= 0L) { "generation must be non-negative, got $generation" }
         require(positionMs >= 0L) { "positionMs must be non-negative, got $positionMs" }
         require(transitionsSinceLastAbrupt >= 0) {
@@ -225,6 +230,20 @@ internal object TrackSignalOps {
         return merged.distinctBy { it.timeMs }.sortedBy { it.timeMs }
     }
 
+    fun musicalArrivals(track: TrackAnalysisV3): List<Long> {
+        val bar = barDurationMs(track)
+        val sectionArrivals = track.structure.sections.filter {
+            it.type in setOf(SectionType.DROP, SectionType.HOOK, SectionType.CHORUS) && it.energy >= .60f
+        }.map { it.startMs }
+        val measuredJumps = track.downbeatsMs.filter { at ->
+            val before = meanEnergyInWindow(track, at - bar, at - 1)
+            val after = meanEnergyInWindow(track, at, at + bar - 1)
+            before != null && after != null && after >= .62 && after - before >= .18
+        }
+        return (effectiveDrops(track).filter { it.strength >= .60f }.map { it.timeMs } + sectionArrivals + measuredJumps)
+            .distinct().sorted()
+    }
+
     fun effectiveBuilds(track: TrackAnalysisV3): List<TimeRangeMs> {
         val barMs = barDurationMs(track)
         val sectionBuilds = track.structure.sections
@@ -319,18 +338,17 @@ internal object TrackSignalOps {
         val drops = effectiveDrops(track)
         if (drops.any { it.strength >= 0.65f && abs(it.timeMs - entryMs) <= barMs / 2L }) return true
 
-        return isDrop && drops.any {
-            it.strength >= 0.65f &&
-                it.timeMs >= entryMs &&
-                it.timeMs - entryMs <= 16L * barMs &&
-                (firstPeakMs == null || it.timeMs <= firstPeakMs + barMs / 2L)
+        return isDrop && musicalArrivals(track).any { arrival ->
+            arrival >= entryMs && arrival - entryMs <= 16L * barMs &&
+                (firstPeakMs == null || arrival <= firstPeakMs + barMs / 2L)
         }
     }
 
-    fun entryAllowed(track: TrackAnalysisV3, entryMs: Long, isDrop: Boolean): Boolean =
-        entryAllowed(track, entryMs, isDrop, DjLevel.SUBTLE)
+    @Suppress("UNUSED_PARAMETER")
+    fun entryAllowed(track: TrackAnalysisV3, entryMs: Long, isDrop: Boolean, djLevel: DjLevel): Boolean =
+        entryAllowed(track, entryMs, isDrop)
 
-    fun entryAllowed(track: TrackAnalysisV3, entryMs: Long, isDrop: Boolean, djLevel: DjLevel): Boolean {
+    fun entryAllowed(track: TrackAnalysisV3, entryMs: Long, isDrop: Boolean): Boolean {
         val intro = firstIntroDownbeatMs(track)
         val barMs = barDurationMs(track)
         val verse = songArc(track).firstVerseStartMs
@@ -341,8 +359,7 @@ internal object TrackSignalOps {
         val firstPeakQuiet = firstPeakMs != null && track.energyCurve.isNotEmpty() &&
             (meanEnergyInWindow(track, firstPeakMs, min(safeInEndMs(track), firstPeakMs + barMs)) ?: 1.0) < 0.45
         val pastFirstPeak = firstPeakMs != null && !firstPeakQuiet && entryMs > firstPeakMs + barMs / 2L
-        val verifiedUnlock = djLevel != DjLevel.SUBTLE &&
-            skipSec <= djLevel.maxEntrySkipSec &&
+        val verifiedUnlock = skipSec <= MIX_MAX_ENTRY_SKIP_SECONDS &&
             !pastFirstPeak &&
             isVerifiedEntryUnlockAnchor(track, entryMs, barMs, isDrop, firstPeakMs)
         if (verse != null && entryMs > maxOf(intro, verse)) return verifiedUnlock

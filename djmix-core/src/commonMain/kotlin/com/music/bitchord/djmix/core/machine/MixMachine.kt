@@ -567,7 +567,7 @@ object MixMachine {
         is MixState.Done -> if (state.djLevel == event.level) state to emptyList() else state.copy(djLevel = event.level) to emptyList()
         is MixState.Suspended -> if (state.djLevel == event.level) state to emptyList() else state.copy(djLevel = event.level) to emptyList()
         is MixState.Failed -> when {
-            state.djLevel == event.level -> state to emptyList()
+            state.djLevel == event.level && (event.mixEnergy == null || state.plan?.mixEnergy == event.mixEnergy) -> state to emptyList()
             state.pair == null -> state.copy(djLevel = event.level) to emptyList()
             else -> startPrep(
                 state, state.pair, event.level, event.positionMs ?: statePositionMs(state), event.isPlaying ?: stateIsPlaying(state),
@@ -577,7 +577,8 @@ object MixMachine {
         }
         is MixState.Running -> state.copy(pendingNextLevel = event.level) to emptyList()
         is MixState.HandingOver -> state.copy(pendingNextLevel = event.level) to emptyList()
-        else -> if (state.djLevel == event.level) state to emptyList() else {
+        is MixState.Armed -> state to emptyList()
+        else -> if (state.djLevel == event.level && (event.mixEnergy == null || state.plan?.mixEnergy == event.mixEnergy)) state to emptyList() else {
             startPrep(
                 state, requireNotNull(state.pair), event.level, event.positionMs ?: statePositionMs(state), event.isPlaying ?: stateIsPlaying(state),
                 emptySet(), cancelExisting = true, retireIncoming = needsIncomingRetire(state),

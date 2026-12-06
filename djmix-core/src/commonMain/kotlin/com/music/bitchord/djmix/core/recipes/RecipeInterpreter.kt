@@ -9,7 +9,7 @@ import com.music.bitchord.djmix.core.contracts.BrakeFxParams
 import com.music.bitchord.djmix.core.contracts.CurveShapeV2
 import com.music.bitchord.djmix.core.contracts.DeckRenderSetupV1
 import com.music.bitchord.djmix.core.contracts.DeckTarget
-import com.music.bitchord.djmix.core.contracts.DjLevel
+import com.music.bitchord.djmix.core.contracts.energyFraction
 import com.music.bitchord.djmix.core.contracts.EchoFxParams
 import com.music.bitchord.djmix.core.contracts.EnvelopeKind
 import com.music.bitchord.djmix.core.contracts.EnvelopeLane
@@ -407,8 +407,10 @@ object RecipeInterpreter {
         }
         val clubEngine = plan.recipeParams["clubEngine"] == 1.0 && plan.choreography != null
         val catalogDrop = !clubEngine && recipe.id in CATALOG_DROP_IDS
-        if (geometry != null && plan.djLevel == DjLevel.FESTIVAL && !clubEngine) {
-            return MixOutcome.Refused(RefusalReason.CHOREOGRAPHY_UNAVAILABLE, "festival_requires_frozen_flagship_timeline")
+        if (geometry != null && recipe.id == "C8" && (!clubEngine ||
+                plan.choreography?.technique != DjTechnique.HOOK_INTERPOLATION_TEASE ||
+                plan.choreography.incomingLoopStartSec == null)) {
+            return MixOutcome.Refused(RefusalReason.CHOREOGRAPHY_UNAVAILABLE, "hook_tease_requires_qualified_incoming_loop")
         }
         if (plan.overlapDurationMs <= 0L || plan.barDurationMs <= 0L) {
             return MixOutcome.Refused(
@@ -430,10 +432,10 @@ object RecipeInterpreter {
                 "Deck sample rates differ (${outRegion.sampleRateHz} vs ${inRegion.sampleRateHz})",
             )
         }
-        if (recipe.abruptness == AbruptnessClass.ABRUPT && plan.djLevel != DjLevel.FESTIVAL) {
+        if (recipe.abruptness == AbruptnessClass.ABRUPT) {
             return MixOutcome.Refused(
                 RefusalReason.ABRUPT_DISALLOWED,
-                "Abrupt recipe '${recipe.id}' requires DjLevel.FESTIVAL, got ${plan.djLevel}",
+                "Hard cut '${recipe.id}' is not a musical transition",
             )
         }
 
@@ -712,20 +714,18 @@ object RecipeInterpreter {
             if (millis < 0 || endSec > geometry.handoverMixSec + .001 || required >= out.frameCount) return null
             frame(millis / 1000.0)
         }
-        val soft = plan.djLevel == DjLevel.SUBTLE
-        val festival = curves != null && plan.djLevel == DjLevel.FESTIVAL
+        val energy = energyFraction(plan.mixEnergy).toFloat()
         val technique = move.technique.signatureMove
         val roll = technique == DjTechnique.LOOP_ROLL_DROP_SLAM
         val tension = curves?.tensionDrop == true
-        val impactTail = curves?.dropArrival == true || curves == null && plan.recipeId in CATALOG_DROP_IDS
         val landingTail = curves?.landingTail == true || (curves == null && plan.recipeId in CATALOG_DROP_IDS)
         val muffle = curves?.muffle == true
         val loopRide = curves?.loopRide == true
         val wash = move.harmonicWash || tension
-        val split = move.technique == DjTechnique.SPLIT_MID_SWEEP || festival || move.melodySwap
-        val echo = festival || wash || vocalFinish != null || loopRide || technique == DjTechnique.ACAPELLA_RIDE ||
+        val split = move.technique == DjTechnique.SPLIT_MID_SWEEP || move.melodySwap
+        val echo = wash || vocalFinish != null || loopRide || technique == DjTechnique.ACAPELLA_RIDE ||
             technique == DjTechnique.HOOK_INTERPOLATION_TEASE
-        val hall = wash && (!soft || move.technique == DjTechnique.DUB_ECHO_FREEZE)
+        val hall = wash
         val releaseFrame = frame(releaseSec)
         val inbound = geometry.inbound
         // A landing extension adds unity-speed audio after the frozen glide.
@@ -743,7 +743,9 @@ object RecipeInterpreter {
         val nativeBBeat = plan.recipeParams["incomingBeatSec"] ?: beatSec
         val key = CamelotKey.parse(plan.incomingKeyCamelot)
         val pitchClass = key?.let { ((it.number - 8) * 7 + if (it.mode == CamelotMode.A) 9 else 0).mod(12) } ?: 0
-        val wetGain = 10.0.pow(move.wetReturnDb.coerceAtMost(-7f) / 20.0).toFloat()
+        val wetGain = 10.0.pow((move.wetReturnDb.coerceAtMost(-7f) + 7f) / 20.0).toFloat()
+        val echoReturn = if (energy <= .5f) .20f + .28f * energy else .34f + .22f * (energy - .5f)
+        val echoFeedback = if (energy <= .5f) .38f + .24f * energy else .50f + .20f * (energy - .5f)
         return Vc108RackConfig(
             beatSec = beatSec.coerceIn(.1, 4.0),
             vocalUnmaskAmount = if (hasOutgoingVocalSplit && hasIncomingVocalSplit && (vocalFinish != null ||
@@ -756,29 +758,27 @@ object RecipeInterpreter {
             handoverFrame = frame(geometry.handoverMixSec),
             dryReleaseFrame = frame(releaseSec),
             outgoing = Vc108DeckConfig(
-                filterMode = when { muffle || tension || loopRide || curves?.phraseBlend == true || technique == DjTechnique.LR4_BASS_SWAP -> Vc108FilterMode.HPF
+                filterMode = when { muffle || curves?.dropArrival == true || loopRide || curves?.phraseBlend == true || technique == DjTechnique.LR4_BASS_SWAP -> Vc108FilterMode.HPF
                     wash -> Vc108FilterMode.HPF; split -> Vc108FilterMode.SPLIT_MID; else -> Vc108FilterMode.BYPASS },
                 filterStartHz = if (loopRide) 80f else if (technique == DjTechnique.RISER_BUILD_DROP) 40f
                     else if (wash || muffle || technique == DjTechnique.LR4_BASS_SWAP) 20f else 420f,
-                filterEndHz = if (loopRide) 2400f else if (tension) 950f else if (muffle || technique == DjTechnique.LR4_BASS_SWAP) 420f else if (wash) 680f else 1250f,
+                filterEndHz = curves?.tensionHz ?: if (wash) 850f else 1250f,
                 filterStartFrame = if (roll && curves != null) frame(curves.rollStart) else if (wash)
                     frame((swapSec - .10).coerceAtLeast(-out.prerollSec)) else frame(move.approachSeconds),
                 filterEndFrame = if (roll && curves != null) frame(curves.gapStart) else if (wash)
                     frame((swapSec + .06).coerceAtMost(releaseSec)) else frame(releaseSec),
-                filterResonance = if (roll) 1.35f else if (split) .95f else .707f,
+                filterResonance = if (curves?.dropArrival == true) .95f + .35f * energy else if (split) .95f else .707f,
                 echoSend = if (landingTail) 1f else if (echo) .7f else 0f,
-                echoReturn = if (impactTail) .34f else if (landingTail) (if (soft) .13f else .19f)
-                    else if (echo) (if (soft) .24f else .42f) * wetGain else 0f,
+                echoReturn = if (landingTail || echo) echoReturn * wetGain else 0f,
                 echoBeats = when {
                     technique == DjTechnique.STAGGERED_STEM_SHUFFLE -> .875f
                     technique == DjTechnique.ACAPELLA_RIDE -> .75f
                     landingTail && move.family != DjArchetypeFamily.TEMPO_BRIDGE -> move.echoBeats.coerceIn(.75f, 1f)
                     else -> move.echoBeats
                 },
-                echoFeedback = if (impactTail && move.echoBeats <= 1f) .50f else if (soft) .34f else .42f,
+                echoFeedback = echoFeedback,
                 hallSend = if (landingTail) 1f else if (hall) .45f else 0f,
-                hallReturn = if (impactTail) .16f else if (landingTail) .10f
-                    else if (hall) (if (soft) .16f else .31f) * wetGain else 0f,
+                hallReturn = if (landingTail || hall) (.14f + .12f * energy) * wetGain else 0f,
                 hallFreezeFrame = if (hall && !landingTail) frame((swapSec + .09).coerceAtMost(releaseSec)) else null,
                 tempoRamp = approach, pitchSemitones = plan.outgoingPitchSemitones.coerceIn(-2, 2).toFloat(),
                 vocalMatchDb = move.outgoingVocalMatchDb,
@@ -793,12 +793,12 @@ object RecipeInterpreter {
             ),
             incoming = Vc108DeckConfig(tempoRamp = incomingRamp, vocalMatchDb = move.incomingVocalMatchDb,
                 filterMode = if (muffle || curves?.dropArrival == true) Vc108FilterMode.LPF24 else Vc108FilterMode.BYPASS,
-                filterStartHz = if (technique == DjTechnique.HOOK_INTERPOLATION_TEASE) 450f else if (soft) 850f else 280f,
+                filterStartHz = if (technique == DjTechnique.HOOK_INTERPOLATION_TEASE) 450f else 700f,
                 filterEndHz = 18000f, filterStartFrame = frame(move.incomingLoopStartMixSec ?: ctxHold(plan)),
-                filterEndFrame = frame(swapSec), filterResonance = if (soft) .707f else 1.1f,
+                filterEndFrame = frame(swapSec), filterResonance = .707f,
                 muffleWarmth = if (muffle) 1f else 0f,
                 hallSend = if ((curves?.incomingHallReturn ?: 0f) > 0f) 1f else 0f,
-                hallReturn = curves?.incomingHallReturn ?: 0f,
+                hallReturn = (curves?.incomingHallReturn ?: 0f) * wetGain,
                 lanes = curves?.rackLanes(DeckTarget.IN).orEmpty(),
                 pitchSemitones = if (move.family == DjArchetypeFamily.TEMPO_BRIDGE) 0f else plan.incomingPitchSemitones.coerceIn(-2, 2).toFloat()),
         )
@@ -943,6 +943,12 @@ object RecipeInterpreter {
             for (deck in DeckTarget.entries) curves?.filterLane(deck, handover)?.let { lane ->
                 lanes[deck to lane.kind] = lane
             }
+            if (curves != null) {
+                val creative = curves.creativeFxParams()
+                fxParams = fxParams.copy(flanger = creative.flanger, phaser = creative.phaser,
+                    pump = creative.pump, gate = creative.gate)
+                curves.creativeFxLanes().forEach { lane -> lanes[lane.deck to lane.kind] = lane }
+            }
             curves?.incomingLandingSend(handover)?.let { lane -> lanes[lane.deck to lane.kind] = lane }
             if (rack.vocalReleaseEndFrame != null) lanes.remove(DeckTarget.OUT to EnvelopeKind.STEM_VOCALS)
             if (rack.vocalReleaseEndFrame == null && move.outgoingVocalMuteMs != null &&
@@ -1017,7 +1023,7 @@ object RecipeInterpreter {
                 steps = step.steps,
                 holdNeutralAtStart = step.holdNeutralAtStart,
                 ensureNeutralAtReleaseForIn = step.ensureNeutralAtReleaseForIn,
-                scaleDepth = plan.djLevel.fxDepth,
+                scaleDepth = (.60 + .40 * energyFraction(plan.mixEnergy)).toFloat(),
             ) ?: return
             lanes[step.deck to step.kind] = lane
             maybeAttachSweepMetadata(step.deck, step.kind, lane)
@@ -1095,7 +1101,7 @@ object RecipeInterpreter {
             val activeFx = if (capMissing) step.fallbackFx!! else step.fx
             val rawCurve = if (capMissing) step.fallbackWetCurve ?: step.wetCurve else step.wetCurve
             val p = step.params
-            val depth = plan.djLevel.fxDepth
+            val depth = (.60 + .40 * energyFraction(plan.mixEnergy)).toFloat()
             when (activeFx) {
                 RecipeFxType.LOOP -> configureLoop(step, p)
                 RecipeFxType.ROLL, RecipeFxType.LOOP_ROLL -> configureRoll(step, p)

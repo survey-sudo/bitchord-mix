@@ -115,11 +115,10 @@ class TransitionPlannerCoreTest {
             ),
         )
         assertTrue(plan.recipeId !in setOf("F2", "F7", "F9"), "Expected musical blend, got ${plan.recipeId}")
-        // A native Festival move, or the beat-matched S2 phrase blend played between peak moves.
         val move = plan.choreography
-        assertTrue(move?.technique?.festivalRecipeId == plan.recipeId ||
-            (move?.technique == DjTechnique.PHRASE_BLEND && plan.recipeId == "S2" && move.beatMatched),
-            "Expected a Festival move, got ${plan.recipeId}/${move?.technique}")
+        assertTrue(move?.beatMatched == true, "Expected a beat-matched move, got ${plan.recipeId}/${move?.technique}")
+        assertEquals(move?.technique?.trueDjRecipeId, plan.recipeId)
+        assertEquals(100, plan.mixEnergy)
         assertTrue(plan.placementReasons.isNotEmpty())
         assertEquals(1.0, CamelotKey.parse("8A")!!.compatibilityScore(CamelotKey.parse("8A")!!))
         assertEquals(0.88, CamelotKey.parse("8A")!!.compatibilityScore(CamelotKey.parse("9A")!!))
@@ -190,7 +189,7 @@ class TransitionPlannerCoreTest {
     }
 
     @Test
-    fun lowConfidenceFestivalSelectsBoldLoopSlamNeverFilterWash() {
+    fun lowConfidenceCannotSelectAnUnqualifiedRollOrAPlainFade() {
         val plan = requireOk(
             PairPlanner.plan(
                 PlannerRequest(
@@ -201,7 +200,8 @@ class TransitionPlannerCoreTest {
                 ),
             ),
         )
-        assertEquals("F11", plan.recipeId)
+        assertTrue(plan.recipeId !in setOf("F11", "S4", "S5", "F5"))
+        assertTrue(plan.choreography?.beatMatched == false)
     }
 
     @Test
@@ -367,10 +367,11 @@ class TransitionPlannerCoreTest {
         val out = makeTrack("out-lr", bpm = 120.0, durationMs = 120_000L, audibleEndMs = 119_000L)
         val inn = makeTrack("in-lr", bpm = 120.0, silentIntroEndMs = 2_000L)
         val pos = 99_500L
-        val plan = requireOk(PairPlanner.planLastResortMusicalExit(PlannerRequest(8L, out, inn, djLevel = DjLevel.SUBTLE, positionMs = pos)))
-        assertTrue(plan.isLastResort)
+        val request = PlannerRequest(8L, out, inn, djLevel = DjLevel.SUBTLE, positionMs = pos)
+        val plan = requireOk(PairPlanner.planLastResortMusicalExit(request))
+        assertEquals(requireOk(PairPlanner.plan(request)), plan)
         assertTrue(plan.requiredStems.isEmpty())
-        assertEquals(112_000L, plan.frozenExitMs)
+        assertTrue(plan.frozenExitMs in out.downbeatsMs)
         assertTrue(plan.frozenExitMs > pos)
         assertTrue(plan.frozenEntryMs >= inn.silentIntroEndMs)
     }

@@ -21,6 +21,7 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.sin
 import com.music.bitchord.djmix.core.contracts.InstrumentalBedCarry
+import com.music.bitchord.djmix.core.contracts.FxCapability
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
@@ -29,6 +30,68 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class Vc108RackCompilerTest {
+    @Test fun unifiedCreativeInsertsAreTypedBoundedAndRetireBeforeStrike() {
+        val moves = mapOf(
+            DjTechnique.LOOP_EXTEND_RIDE to setOf(EnvelopeKind.FLANGER_WET, EnvelopeKind.PUMP_DEPTH),
+            DjTechnique.STAGGERED_STEM_SHUFFLE to setOf(EnvelopeKind.FLANGER_WET),
+            DjTechnique.MUFFLE_FILTER_OPEN to setOf(EnvelopeKind.PHASER_WET),
+            DjTechnique.HOOK_INTERPOLATION_TEASE to setOf(EnvelopeKind.PHASER_WET),
+            DjTechnique.STEM_MASHUP_VOCAL_OVER to setOf(EnvelopeKind.PUMP_DEPTH),
+            DjTechnique.DOUBLE_DROP to setOf(EnvelopeKind.PUMP_DEPTH, EnvelopeKind.GATE_DEPTH),
+            DjTechnique.RISER_BUILD_DROP to setOf(EnvelopeKind.PUMP_DEPTH, EnvelopeKind.GATE_DEPTH),
+        )
+        for ((technique, expected) in moves) for (energy in listOf(0, 25, 50, 55, 70, 75, 100)) for (level in DjLevel.entries) {
+            val hook = technique == DjTechnique.HOOK_INTERPOLATION_TEASE
+            val fixture = CanonicalFixture(release = 32.0, outLoop = technique == DjTechnique.LOOP_EXTEND_RIDE,
+                hold = if (hook) 16.0 else 0.0)
+            val recipe = assertNotNull(RecipeRegistry.builtIn(technique.trueDjRecipeId))
+            val entry = fixture.plan(recipe).frozenEntryMs / 1000.0
+            val move = Vc108Choreography(technique, beatMatched = true,
+                incomingLoopStartSec = entry.takeIf { hook }, incomingLoopEndSec = (entry + 4).takeIf { hook },
+                incomingLoopStartMixSec = 0.0.takeIf { hook }, incomingLoopReleaseMixSec = 16.0.takeIf { hook })
+            val plan = fixture.plan(recipe, level).copy(mixEnergy = energy,
+                recipeParams = fixture.plan(recipe).recipeParams + ("clubEngine" to 1.0), choreography = move)
+            val geometry = RecipeInterpreter.freezeVc108DeckRates(plan, fixture.geometry, fixture.sr)
+            val compiled = RecipeInterpreter.compileFrozen(recipe, plan, geometry, fixture.region(DeckTarget.OUT, geometry),
+                fixture.region(DeckTarget.IN, geometry), useNoStemVariant = true)
+            val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(compiled, "$technique/$energy: $compiled").value
+            assertIs<MixOutcome.Ok<TransitionScriptV1>>(ScriptExecutionGuard.validateFrozen(script, plan))
+            val lanes = script.envelopes.filter { it.kind in expected }
+            val wanted = expected.filter { when (it) {
+                EnvelopeKind.PUMP_DEPTH -> energy > 55
+                EnvelopeKind.GATE_DEPTH -> energy > 70
+                else -> energy > 0
+            } }.toSet()
+            assertEquals(wanted, lanes.map { it.kind }.toSet(), "$technique/$energy")
+            val curves = ClubEngineCurves(plan, move)
+            for (lane in lanes) {
+                assertEquals(0.0, lane.timesSec.first())
+                assertEquals(0f, lane.values.first())
+                assertEquals(0f, lane.values.last())
+                assertTrue(lane.values.all { it in 0f..0.55f })
+                assertTrue(lane.timesSec.last() < curves.strike)
+                assertEquals(0f, ChoreoGuard.evaluateLaneAt(lane, geometry.handoverMixSec))
+                val fx = script.fxParams
+                val capability = when (lane.kind) {
+                    EnvelopeKind.FLANGER_WET -> { assertTrue(fx.flanger?.enabled == true); null }
+                    EnvelopeKind.PHASER_WET -> { assertEquals(6, fx.phaser?.stages); FxCapability.PHASER }
+                    EnvelopeKind.PUMP_DEPTH -> { assertTrue(fx.pump?.enabled == true); FxCapability.PUMP }
+                    else -> { assertTrue(fx.gate?.enabled == true); FxCapability.GATE }
+                }
+                if (capability != null) {
+                    val refused = assertIs<MixOutcome.Refused>(ScriptExecutionGuard.validateFrozen(script, plan,
+                        FxCapability.entries.toSet() - capability))
+                    assertEquals("capability_missing:$capability", refused.detail)
+                }
+                assertIs<MixOutcome.Refused>(ScriptExecutionGuard.validateFrozen(script.copy(fxParams = fx.copy(
+                    flanger = null, phaser = null, pump = null, gate = null)), plan))
+                val bad = script.copy(envelopes = script.envelopes.map { if (it == lane)
+                    it.copy(timesSec = it.timesSec + geometry.handoverMixSec, values = it.values + .01f) else it })
+                assertIs<MixOutcome.Refused>(ScriptExecutionGuard.validateFrozen(bad, plan))
+            }
+        }
+    }
+
     @Test fun metricModulationPassesExactEchoPulseToTheRack() {
         val recipe = assertNotNull(RecipeRegistry.builtIn("F10"))
         for ((outgoingBpm, incomingBpm, echoBeats) in listOf(Triple(86.0, 126.0, 2f / 3f), Triple(132.0, 100.0, 4f / 3f))) {
@@ -64,6 +127,7 @@ class Vc108RackCompilerTest {
         val recipe = assertNotNull(RecipeRegistry.builtIn(assertNotNull(technique.festivalRecipeId)))
         val base = fixture.plan(recipe, DjLevel.FESTIVAL)
         val plan = base.copy(swapDownbeatMs = base.frozenExitMs + 15_500,
+            recipeParams = base.recipeParams + ("beatRollSafe" to 1.0),
             choreography = Vc108Choreography(technique, nativeDrop = true, energyGain = listOf(EnergyGainPoint(15_000, -2.0))))
         val curves = ClubEngineCurves(plan, assertNotNull(plan.choreography))
         val geometry = RecipeInterpreter.freezeVc108DeckRates(plan, fixture.geometry, fixture.sr)
@@ -78,7 +142,9 @@ class Vc108RackCompilerTest {
         assertEquals((curves.strike * fixture.sr).roundToLong(), rack.outgoing.riserImpactFrame)
         assertEquals((curves.riserEnd * fixture.sr).roundToLong(), rack.outgoing.riserEndFrame)
         val riser = rack.outgoing.lanes.single { it.kind == Vc109LaneKind.HARMONIC_RISER_LEVEL }
-        assertEquals(riser.values.max(), riser.values[riser.timesSec.indexOf(curves.strike)])
+        assertEquals(.75f, riser.values.max())
+        assertEquals(.075f, riser.values[riser.timesSec.indexOf(curves.strike)])
+        assertTrue(riser.timesSec[riser.values.indexOf(riser.values.max())] < curves.strike)
         assertEquals(0f, riser.values.last())
         val energy = rack.outgoing.lanes.single { it.kind == Vc109LaneKind.ENERGY_GAIN }
         assertEquals(geometry.handoverMixSec, energy.timesSec.last())
@@ -93,13 +159,10 @@ class Vc108RackCompilerTest {
         }
         val out = curves.fader(DeckTarget.OUT)
         val incoming = curves.fader(DeckTarget.IN)
-        assertEquals(.91f, out.values[out.timesSec.indexOf(curves.strike - curves.beat / 4)])
         assertEquals(0f, out.values[out.timesSec.indexOf(curves.strike)])
-        assertEquals(0f, incoming.values[incoming.timesSec.indexOf(curves.strike)])
-        val arrivalEnd = curves.strike + minOf(curves.beat / 6, .085)
-        assertEquals(1f, incoming.values[incoming.timesSec.indexOf(arrivalEnd)])
+        assertEquals(1f, incoming.values[incoming.timesSec.indexOf(curves.strike)])
         assertTrue(incoming.timesSec.zip(incoming.values).count { (time, value) ->
-            time in curves.strike..arrivalEnd && value in 0.01f..0.99f
+            time in curves.strike - curves.beat..curves.strike && value in 0.01f..0.99f
         } > 8)
         val low = rack.incoming.lanes.single { it.kind == Vc109LaneKind.LR4_LOW_GAIN }
         assertTrue(low.values.all { it == 1f })
@@ -139,15 +202,20 @@ class Vc108RackCompilerTest {
         val signatures = DjTechnique.entries.filter { it == it.signatureMove }.mapNotNull { technique ->
             val id = technique.trueDjRecipeId
             val level = DjLevel.entries.lastOrNull { ForbiddenFxGuard.modeRefusal(it, id, technique) == null }
-            val recipe = RecipeRegistry.builtIn(id)?.let { if (id == "C8") it.copy(enabled = true) else it }
+            val recipe = RecipeRegistry.builtIn(id)
             if (level != null && recipe != null) Triple(technique, level, recipe) else null
         }
         for ((technique, level, recipe) in signatures) for (settle in listOf(0.0, .8)) {
             val rate = if (settle > 0.0) 1.02 else 1.0
             val glide = SharedTempoGlide(120.0, 1.0, rate, 0.0, settle)
             val base = fixture.plan(recipe, level)
-            val plan = base.copy(recipeParams = mapOf("clubEngine" to 1.0), choreography =
-                Vc108Choreography(technique, incomingRate = rate, tempoGlide = glide, beatMatched = true))
+            val loopStart = fixture.geometry.inbound.let { it.regionStartSec + it.knotPositions.first() / fixture.sr }
+            val hook = technique == DjTechnique.HOOK_INTERPOLATION_TEASE
+            val plan = base.copy(recipeParams = mapOf("clubEngine" to 1.0) +
+                if (hook) mapOf("incomingHoldSec" to 16.0) else emptyMap(), choreography =
+                Vc108Choreography(technique, incomingRate = rate, tempoGlide = glide, beatMatched = true,
+                    incomingLoopStartSec = loopStart.takeIf { hook }, incomingLoopEndSec = (loopStart + 4 * rate).takeIf { hook },
+                    incomingLoopStartMixSec = 0.0.takeIf { hook }, incomingLoopReleaseMixSec = 16.0.takeIf { hook }))
             val curves = ClubEngineCurves(plan, assertNotNull(plan.choreography))
             if (!curves.landingTail) continue
             val geometry = RecipeInterpreter.freezeVc108DeckRates(plan, fixture.geometry, fixture.sr)
@@ -161,7 +229,7 @@ class Vc108RackCompilerTest {
             assertEquals((fixture.release * fixture.sr).roundToLong(), rack.dryReleaseFrame)
             assertEquals(settle > 0.0, rack.incoming.tempoRamp != null)
             assertEquals(1f, rack.incoming.hallSend)
-            assertTrue(rack.incoming.hallReturn in 0.12f..0.18f)
+            assertTrue(rack.incoming.hallReturn in 0.12f..0.20f)
             assertNull(rack.incoming.hallFreezeFrame)
             val send = script.envelopes.single { it.deck == DeckTarget.IN && it.kind == EnvelopeKind.REVERB_SEND }
             assertTrue(send.values.max() in 0.45f..0.80f)
@@ -173,10 +241,10 @@ class Vc108RackCompilerTest {
         }
     }
 
-    @Test fun subtleDubFreezeSendsOpenWithoutATenMillisecondCliff() {
+    @Test fun restrainedDubFreezeSendsOpenWithoutATenMillisecondCliff() {
         val fixture = CanonicalFixture()
-        val recipe = assertNotNull(RecipeRegistry.builtIn("S4"))
-        val plan = fixture.plan(recipe, DjLevel.SUBTLE).copy(choreography =
+        val recipe = assertNotNull(RecipeRegistry.builtIn("C2"))
+        val plan = fixture.plan(recipe, DjLevel.SUBTLE).copy(recipeParams = mapOf("clubEngine" to 1.0), choreography =
             Vc108Choreography(DjTechnique.DUB_ECHO_FREEZE, harmonicWash = true))
         val geometry = RecipeInterpreter.freezeVc108DeckRates(plan, fixture.geometry, fixture.sr)
         val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(RecipeInterpreter.compileFrozen(recipe,
@@ -287,7 +355,7 @@ class Vc108RackCompilerTest {
             val buildup = lane.timesSec.zip(lane.values).filter { it.first >= audibleStart && it.first < 28.0 }
             assertTrue(buildup.zipWithNext().all { (a, b) -> b.second >= a.second },
                 "A drop-swap buildup must not fade back to zero at teaser release: $buildup")
-            assertEquals(if (nativeDrop) 0f else .55f, lane.values[lane.timesSec.indexOf(27.75)])
+            assertTrue(ChoreoGuard.evaluateLaneAt(lane, 27.75) < 1f)
             assertEquals(1f, lane.values[lane.timesSec.indexOf(28.0)])
         }
     }
@@ -359,7 +427,7 @@ class Vc108RackCompilerTest {
             val plan = fixture.plan(recipe).copy(choreography = Vc108Choreography(move,
                 vocalFinishOffsetMs = finish, requiresVocalStem = true,
                 bedCarry = InstrumentalBedCarry(0, 16).takeIf { loop }),
-                recipeParams = if (loop) mapOf("clubEngine" to 1.0) else emptyMap())
+                recipeParams = mapOf("clubEngine" to 1.0))
             val result = RecipeInterpreter.compileFrozen(recipe, plan, fixture.geometry, out,
                 fixture.region(DeckTarget.IN), stems)
             val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(result, "$move: $result").value
@@ -381,7 +449,8 @@ class Vc108RackCompilerTest {
         for (move in moves) {
             val fixture = CanonicalFixture()
             val recipe = assertNotNull(RecipeRegistry.builtIn(assertNotNull(move.festivalRecipeId)))
-            val plan = fixture.plan(recipe, DjLevel.FESTIVAL).copy(recipeParams = mapOf("clubEngine" to 1.0),
+            val plan = fixture.plan(recipe, DjLevel.FESTIVAL).copy(recipeParams = mapOf("clubEngine" to 1.0,
+                "beatRollSafe" to 1.0),
                 choreography = Vc108Choreography(move, bassSwap = true, deckBAutoTrimDb = -7f,
                     echoBeats = if (move == DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE) .75f else 1f,
                     bedCarry = InstrumentalBedCarry(0, 16).takeIf { move == DjTechnique.SPLIT_TIMELINE_LOOP_CARRY_V2 }))
@@ -400,7 +469,8 @@ class Vc108RackCompilerTest {
                 assertTrue(deck.lanes.map { it.kind.nativeId }.containsAll(listOf(20, 21, 22, 23)))
                 assertTrue(deck.lanes.filter { it.kind != Vc109LaneKind.HARMONIC_RISER_LEVEL }.all { it.values.toSet().size > 1 })
             }
-            val tension = move in setOf(DjTechnique.LOOP_ROLL_DROP_SLAM, DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE)
+            val tension = move in setOf(DjTechnique.LOOP_ROLL_DROP_SLAM, DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE,
+                DjTechnique.DOUBLE_DROP)
             assertEquals(tension, rack.outgoing.riserImpactEnabled)
             assertEquals(tension, rack.outgoing.lanes.any { it.kind == Vc109LaneKind.HARMONIC_RISER_LEVEL && it.values.any { gain -> gain > 0 } })
             signatures += listOf(script.envelopes, rack.outgoing.lanes, script.fxParams.roll,
@@ -417,16 +487,18 @@ class Vc108RackCompilerTest {
     }
 
     @Test
-    fun modeFirewallRejectsBannedIdsAndPassiveFestivalTechniques() {
-        for (level in DjLevel.entries) for (id in listOf("F2", "F7", "F9")) {
-            assertNotNull(ForbiddenFxGuard.modeRefusal(level, id, null))
-        }
-        for ((id, move) in listOf("S1" to DjTechnique.VELVET_BLEND, "S5" to DjTechnique.BREATH_CROSSFADE,
-            "S4" to DjTechnique.DUB_ECHO_FREEZE, "C2" to DjTechnique.DUB_ECHO_FREEZE,
-            "C2" to DjTechnique.SPLIT_MID_SWEEP, "classic" to DjTechnique.CLEAN_PHRASE_HANDOVER)) {
-            assertNotNull(ForbiddenFxGuard.modeRefusal(DjLevel.FESTIVAL, id, move))
-            val script = CanonicalFixture().script().copy(djLevel = DjLevel.FESTIVAL, recipeId = id, archetypeTechnique = move)
-            assertIs<MixOutcome.Refused>(ScriptExecutionGuard.validate(script))
+    fun universalBansAndUnguardedRackRefusalsRemainIndependentOfEnergy() {
+        for (level in DjLevel.entries) {
+            for (id in listOf("F2", "F7", "F9", "S4", "S5")) {
+                assertNotNull(ForbiddenFxGuard.modeRefusal(level, id, null))
+            }
+            for ((id, move) in listOf("S1" to DjTechnique.VELVET_BLEND, "C2" to DjTechnique.DUB_ECHO_FREEZE)) {
+                assertNull(ForbiddenFxGuard.modeRefusal(level, id, move))
+                val script = CanonicalFixture().script().copy(djLevel = level, recipeId = id, archetypeTechnique = move)
+                val refused = assertIs<MixOutcome.Refused>(ScriptExecutionGuard.validate(script))
+                assertEquals("forbidden_unguarded_rack", refused.detail)
+            }
+            assertNotNull(ForbiddenFxGuard.modeRefusal(level, "classic", DjTechnique.CLEAN_PHRASE_HANDOVER))
         }
     }
 

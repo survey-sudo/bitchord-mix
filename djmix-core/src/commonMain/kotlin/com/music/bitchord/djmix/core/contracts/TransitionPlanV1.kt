@@ -62,8 +62,10 @@ data class TransitionPlanV1(
     val incomingPitchSemitones: Int = 0,
     val choreography: Vc108Choreography? = null,
     val acousticVerification: AcousticVerificationReport? = null,
+    var mixEnergy: Int = defaultEnergyFor(djLevel),
 ) {
     init {
+        mixEnergy = mixEnergy.coerceIn(0, 100)
         require(schema == 1) { "TransitionPlanV1 requires schema == 1, got $schema" }
         require(generation >= 0L) { "generation must be non-negative, got $generation" }
         require(frozenExitMs >= 0L) { "frozenExitMs must be non-negative, got $frozenExitMs" }

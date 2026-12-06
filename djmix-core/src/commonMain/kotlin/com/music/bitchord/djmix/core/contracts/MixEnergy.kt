@@ -1,0 +1,18 @@
+package com.music.bitchord.djmix.core.contracts
+
+const val MIX_MAX_STRETCH = 0.12
+const val MIX_MAX_ENTRY_SKIP_SECONDS = 64.0
+
+fun defaultEnergyFor(djLevel: DjLevel): Int = when (djLevel) {
+    DjLevel.SUBTLE -> 0
+    DjLevel.CLUB -> 50
+    DjLevel.FESTIVAL -> 100
+}
+
+fun legacyLevelForEnergy(energy: Int): DjLevel = when (energy.coerceIn(0, 100)) {
+    in 0..33 -> DjLevel.SUBTLE
+    in 34..66 -> DjLevel.CLUB
+    else -> DjLevel.FESTIVAL
+}
+
+fun energyFraction(energy: Int): Double = energy.coerceIn(0, 100) / 100.0

@@ -1446,7 +1446,7 @@ void Renderer::mixVc108Returns(int64_t frame, int frames) {
     wetCrossPower_ += wetFollow_ * (dot(dry, wet) - wetCrossPower_);
     // During a roll the tuned wash replaces the removed dry spectrum. Capping
     // it to the already high-passed/muted dry would recreate the energy hole.
-    const float wetAllowance = rollWash ? 1.f : kWetBusCeilingLinear + (1.f - kWetBusCeilingLinear) * outgoing.rollWashTail;
+    const float wetAllowance = rollWash ? 1.f : kWetBusCeilingLinear;
     const float wetCap = wetAllowance * wetDryPower_;
     const float wetGain = wetPower_ > std::max(1e-20f, wetCap) ? std::sqrt(wetCap / wetPower_) : 1.f;
     const float mixPower = wetDryPower_ + wetPower_ * wetGain * wetGain + 2 * std::max(0.f, wetCrossPower_) * wetGain;
@@ -2419,9 +2419,15 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
       bool impOn = false;
       if (v2fx) {
         const double bp = bp0 + (bp1 - bp0) * double(frac);
-        if (v2s.phaser.enabled) v2s.phaser.process(l, r, frac, phW0 + (phW1 - phW0) * frac);
+        // Frozen insert boundaries are sample-accurate, including a strike inside
+        // this control block. Do not interpolate a nonzero depth past its last knot.
+        const auto depthAt = [&](const Envelope& lane, float begin, float end) {
+          return vc108Active_ && vc108Config_.unified && !lane.empty()
+              ? std::clamp(lane.at(tMix), 0.f, 1.f) : begin + (end - begin) * frac;
+        };
+        if (v2s.phaser.enabled) v2s.phaser.process(l, r, frac, depthAt(v2s.phaserWet, phW0, phW1));
         if (v2s.gate.enabled) {
-          const float d = gateD0 + (gateD1 - gateD0) * frac;
+          const float d = depthAt(v2s.gateDepth, gateD0, gateD1);
           const float div = v2s.gate.activeDivisionAt(tMix);
           if (v2s.gate.stutter) {
             v2s.gate.stutterTick(l, r, d, int64_t(std::floor(bp * double(div))));
@@ -2434,7 +2440,7 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
           }
         }
         if (v2s.pump.enabled) {
-          const float d = pumpD0 + (pumpD1 - pumpD0) * frac;
+          const float d = depthAt(v2s.pumpDepth, pumpD0, pumpD1);
           v2s.pump.tick(l, r, d > 0.f ? d * v2::Pump::duck(bp - std::floor(bp), beatDur) : 0.f);
         }
         const float rl = risL0 + (risL1 - risL0) * frac;
@@ -2537,12 +2543,8 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
             clubFx.rollRiserPower += wetFollow_ * (power(wash) - clubFx.rollRiserPower);
             const float missing = std::max(0.f, .83f * clubFx.rollSourcePower - clubFx.rollDryPower);
             clubFx.rollRiserGain = std::min(8.f, std::sqrt(missing / std::max(1e-10f, clubFx.rollRiserPower)));
-          } else if (tunedRoll && clock < club.riserEndFrame) {
-            const float phase = float(double(clock - peakFrame) / double(club.riserEndFrame - peakFrame));
-            sample.rollWashTail = 1.f - phase * phase * (3.f - 2.f * phase);
-          }
-          if (rollWash || sample.rollWashTail > 0.f) {
-            const float blend = rollWash ? 1.f : sample.rollWashTail;
+            const float phase = std::clamp(float(double(peakFrame - clock) / (.035 * sr)), 0.f, 1.f);
+            const float blend = phase * phase * (3.f - 2.f * phase);
             wash = wash * (1.f + blend * (clubFx.rollRiserGain - 1.f));
             const float cap = vc108::ClubRiserImpactUnit::kCapLinear * reference;
             if (wash.peak() > cap) wash = wash * (cap / wash.peak());
@@ -3028,6 +3030,19 @@ void Renderer::prepareV2() {
     v.hpQLast = v.lpQLast = -1.f;
     v.phaser.reset();
     v.gate.reset();
+    if (vc108Config_.unified && v.gate.enabled && !v.gate.stutter && !v.gateDepth.empty()) {
+      // The shared script carries depth and a starting division. Derive the
+      // final two-bar 1/8 -> 1/16 progression here for both JNI and host replay.
+      const auto& e = v.gateDepth;
+      const auto first = std::find_if(e.values.begin(), e.values.end(), [](float value) { return value > 0.f; });
+      if (first != e.values.end()) {
+        const size_t index = size_t(first - e.values.begin());
+        v.gate.startSec = e.times[index > 0 ? index - 1 : 0];
+        v.gate.endSec = e.times.back();
+        v.gate.divisionEnd = std::min(16.f, 2.f * v.gate.division);
+        v.gate.sweepDiv = v.gate.endSec > v.gate.startSec;
+      }
+    }
     v.pump.reset();
     v.riser.reset();
     v.impact.reset();

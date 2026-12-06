@@ -39,7 +39,7 @@ class AuditionPlanDriverTest {
         assertTrue(script.getValue("stems").jsonArray.isEmpty())
     }
 
-    @Test fun absentStemsKeepExactFrozenRecipeAndUseItsNoStemSteps() = withPair { fixture ->
+    @Test fun absentStemsKeepExactFrozenRecipeAndUseTheGuardedNativeRack() = withPair { fixture ->
         fixture.freeze("S2")
         val result = fixture.run("S2", frozen = true)
         assertEquals(0, result.first, result.second)
@@ -47,7 +47,8 @@ class AuditionPlanDriverTest {
         assertEquals("S2", script.getValue("recipeId").jsonPrimitive.content)
         assertEquals("no-stem", script.getValue("stemMode").jsonPrimitive.content)
         val kinds = script.getValue("envelopes").jsonArray.map { it.jsonObject.getValue("kind").jsonPrimitive.content }
-        assertTrue("LOW_DB" in kinds); assertFalse(kinds.any { it.startsWith("STEM_") })
+        assertFalse(kinds.any { it == "LOW_DB" || it.startsWith("STEM_") })
+        assertEquals(true, auditionJson.decodeFromString(TransitionScriptV1.serializer(), fixture.script.readText()).vc108Rack?.unified)
         assertEquals(fixture.frozenPlan, auditionJson.decodeFromString(TransitionPlanV1.serializer(), fixture.planOutput.readText()))
     }
 
@@ -135,7 +136,9 @@ class AuditionPlanDriverTest {
             frozenPlan = TransitionPlanV1(planId = "fixture-frozen-42", generation = 42, outTrackId = "out", inTrackId = "in",
                 djLevel = DjLevel.SUBTLE, geometry = TransitionGeometry.STRAIGHT, frozenExitMs = 32_000, frozenEntryMs = 0,
                 swapDownbeatMs = 40_000, overlapDurationMs = 16_000, barDurationMs = 2_000,
-                recipeId = recipeId, recipeName = recipe.name, requiredStems = recipe.requirements.requiredStems)
+                recipeId = recipeId, recipeName = recipe.name, requiredStems = recipe.requirements.requiredStems,
+                recipeParams = mapOf("clubEngine" to 1.0), choreography = Vc108Choreography(
+                    if (recipeId == "S1") DjTechnique.VELVET_BLEND else DjTechnique.PHRASE_BLEND, beatMatched = true))
             val outSetup = DeckRenderSetupV1(0.0, 64 * 48_000, 32L * 48_000, 32L * 48_000, null,
                 listOf(0.0, 16.0 * 48_000, 16.05 * 48_000), listOf(32.0 * 48_000, 48.0 * 48_000, 48.05 * 48_000), false, 16.05, 0.4, 1f, null)
             val inSetup = DeckRenderSetupV1(0.0, 64 * 48_000, 0, 0, null,

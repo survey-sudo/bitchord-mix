@@ -927,7 +927,7 @@ internal class PrepCoordinator(
     ): PreparedPair? {
         with(host) {
             if (sampleRate <= 0 || generation <= 0L) return null
-            return pairPreparer?.frozen(outItem.mediaId, inItem.mediaId, generation, level)
+            return pairPreparer?.frozen(outItem.mediaId, inItem.mediaId, generation, level, AppSettings.automixEnergy.value)
                 ?.takeIf { it.sampleRate == sampleRate }
         }
     }
@@ -1143,6 +1143,7 @@ internal class PrepCoordinator(
                     uri = nextItem.localConfiguration?.uri,
                 ),
                 djLevel = djLevelOverride,
+                mixEnergy = AppSettings.automixEnergy.value,
                 positionSec = player.currentPosition.coerceAtLeast(0L) / 1000.0,
                 sampleRate = sampleRate,
                 albumOrder = albumOrder,

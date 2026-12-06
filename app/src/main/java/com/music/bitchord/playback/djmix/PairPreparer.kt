@@ -17,6 +17,7 @@ import com.music.bitchord.djmix.core.contracts.TransitionGeometry
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.contracts.TransitionPortfolio
 import com.music.bitchord.djmix.core.contracts.TransitionScriptV1
+import com.music.bitchord.djmix.core.contracts.defaultEnergyFor
 import com.music.bitchord.djmix.core.machine.MixEvent
 import com.music.bitchord.djmix.core.machine.MixMachine
 import com.music.bitchord.djmix.core.machine.MixMachineConfig
@@ -205,6 +206,7 @@ data class PrepRequest(
     /** Tracks after Song B, at most three, for set-arc planning. */
     val upcomingTracks: List<UpcomingTrackSummary> = emptyList(),
     val occurrenceToken: String? = null,
+    val mixEnergy: Int = defaultEnergyFor(toCoreDjLevel(djLevel)),
 )
 
 private fun executionDescriptor(pair: PreparedPair, plan: TransitionPlanV1?) = describeCommitted(
@@ -304,6 +306,7 @@ data class PreparedPair(
     val portfolioCursor: Int = 0,
     /** Changes whenever the frozen execution inputs are replaced within one generation. */
     val variantRevision: Long = 0L,
+    val mixEnergy: Int = defaultEnergyFor(toCoreDjLevel(djLevel)),
 )
 
 internal fun inspectorTasteAdjustment(value: Double?): Double = when {
@@ -662,6 +665,11 @@ class PairPreparer(
         if (outId.isBlank() || inId.isBlank()) return
         val current = _state.value
         val requestedGen = request.machineGeneration
+        // An energy/settings refresh never replaces a renderer that is already committed.
+        if (current?.state in COMMITTED_EXECUTION_STATES && current?.outId == outId && current.inId == inId &&
+            activeRequest?.occurrenceToken == request.occurrenceToken &&
+            (current.mixEnergy != request.mixEnergy || current.djLevel != request.djLevel)
+        ) return
         val admitted = maxMachineGeneration.get()
         if (requestedGen != null && requestedGen < admitted) {
             mixExecutor?.dispatch(
@@ -734,7 +742,7 @@ class PairPreparer(
         val previous = _state.value
         clearVerifiedPortfolio()
         sessionManager.retirePreparedPair(previous)
-        val retained = retainedPortfolio.get().filter { it.outTrackId == outId && it.inTrackId == inId }
+        val retained = retainedPortfolio.get().filter { it.outTrackId == outId && it.inTrackId == inId && it.mixEnergy == request.mixEnergy }
         val pinned = retained.firstOrNull { it.recipeId == pinnedRecipeId.get() }
         _state.value = PreparedPair(
             outId = outId,
@@ -744,6 +752,7 @@ class PairPreparer(
             inTitle = request.inTrack.title,
             inArtist = request.inTrack.artist,
             djLevel = request.djLevel,
+            mixEnergy = request.mixEnergy,
             state = PrepState.ANALYZING,
             sampleRate = request.sampleRate,
             albumOrder = request.albumOrder,
@@ -896,7 +905,7 @@ class PairPreparer(
     fun onRemixRequested(request: PrepRequest, exclude: RecipeId? = null): Boolean {
         val current = _state.value ?: return false
         if (released || current.state in ACTIVE_EXECUTION_STATES || current.outId != request.outTrack.id ||
-            current.inId != request.inTrack.id || current.djLevel != request.djLevel) return false
+            current.inId != request.inTrack.id || current.mixEnergy != request.mixEnergy) return false
         val currentCode = current.transitionPlanV1?.recipeId ?: current.script?.recipeId
         val excluded = exclude ?: RecipeId.fromCode(currentCode)
         val excludedCodes = (request.excludedRecipeIds + request.excludedRecipes.map { it.code } + listOfNotNull(currentCode, excluded?.code)).toSet()
@@ -913,6 +922,7 @@ class PairPreparer(
                     outTitle = request.outTrack.title,
                     inTitle = request.inTrack.title,
                     djLevel = toCoreDjLevel(request.djLevel),
+                    mixEnergy = request.mixEnergy,
                     positionMs = (request.positionSec * 1000.0).roundToLong().coerceAtLeast(0L),
                     minExitMs = request.minExitMs,
                     recentRecipeIds = recentRecipeIdsSnapshot(),
@@ -945,7 +955,7 @@ class PairPreparer(
         val remaining = (plan?.frozenExitMs ?: Long.MAX_VALUE) - positionMs
         val candidates = distinctPortfolio(null, current.portfolioCandidates.ifEmpty { retainedPortfolio.get() }.filter {
             it.generation == current.generation && it.outTrackId == current.outId && it.inTrackId == current.inId &&
-                it.djLevel == (plan?.djLevel ?: toCoreDjLevel(current.djLevel))
+                it.mixEnergy == (plan?.mixEnergy ?: current.mixEnergy)
         })
         if (candidates.size < 2 && current.preparedSession != null && !executionBlocked && remaining >= TRY_ANOTHER_MOVE_MIN_LEAD_MS)
             return TryAnotherMoveDecision.Refused("Another verified move is still preparing.")
@@ -1092,8 +1102,7 @@ class PairPreparer(
     private fun ensurePortfolio(pair: PreparedPair): List<TransitionPlanV1> {
         val cached = distinctPortfolio(null, (pair.portfolioCandidates + retainedPortfolio.get()).filter {
             it.outTrackId == pair.outId && it.inTrackId == pair.inId && it.generation == pair.generation &&
-                // A portfolio is single-level: a degraded plan keeps the level it was placed at.
-                it.djLevel == (pair.transitionPlanV1?.djLevel ?: toCoreDjLevel(pair.djLevel))
+                it.mixEnergy == (pair.transitionPlanV1?.mixEnergy ?: pair.mixEnergy)
         })
         if (cached.size >= 3) return cached
         val outA = pair.outAnalysis
@@ -1117,6 +1126,7 @@ class PairPreparer(
                     outTitle = request.outTrack.title,
                     inTitle = request.inTrack.title,
                     djLevel = toCoreDjLevel(request.djLevel),
+                    mixEnergy = request.mixEnergy,
                     positionMs = (request.positionSec * 1000.0).roundToLong().coerceAtLeast(0L),
                     minExitMs = request.minExitMs,
                     recentRecipeIds = recentRecipeIdsSnapshot(),
@@ -1163,10 +1173,11 @@ class PairPreparer(
         }
     }
 
-    fun snapshotFor(outId: String, inId: String, djLevel: DjLevel? = null): PreparedPair? =
+    fun snapshotFor(outId: String, inId: String, djLevel: DjLevel? = null, mixEnergy: Int? = null): PreparedPair? =
         _state.value?.takeIf {
             it.generation == generation.get() && it.outId == outId && it.inId == inId &&
-                (djLevel == null || it.djLevel == djLevel)
+                (it.state in COMMITTED_EXECUTION_STATES ||
+                    ((djLevel == null || it.djLevel == djLevel) && (mixEnergy == null || it.mixEnergy == mixEnergy)))
         }
 
     /**
@@ -1179,9 +1190,10 @@ class PairPreparer(
         inId: String,
         generation: Long,
         djLevel: DjLevel? = null,
+        mixEnergy: Int? = null,
     ): PreparedPair? {
         val expectedLevel = djLevel ?: activeRequest?.djLevel
-        return snapshotFor(outId, inId, expectedLevel)?.takeIf { pair ->
+        return snapshotFor(outId, inId, expectedLevel, mixEnergy ?: activeRequest?.mixEnergy)?.takeIf { pair ->
             pair.generation == generation &&
                 pair.state in setOf(PrepState.PREPARED, PrepState.BUILDING, PrepState.ARMED, PrepState.RUNNING) &&
                 pair.plan != null &&
@@ -1415,8 +1427,8 @@ class PairPreparer(
         if (current == null || prevRequest == null) return false
         if (prevRequest.occurrenceToken != nextRequest.occurrenceToken) return false
         if (current.outId != nextRequest.outTrack.id || current.inId != nextRequest.inTrack.id) return false
-        if (current.djLevel != nextRequest.djLevel) return false
         if (current.state in ACTIVE_EXECUTION_STATES) return true
+        if (current.mixEnergy != nextRequest.mixEnergy) return false
         if (prevRequest.sampleRate != nextRequest.sampleRate || prevRequest.albumOrder != nextRequest.albumOrder ||
             prevRequest.preferStraight != nextRequest.preferStraight ||
             prevRequest.outTrack.durationSec != nextRequest.outTrack.durationSec ||
@@ -1488,6 +1500,7 @@ class PairPreparer(
             sungOut = current.sungOut ?: sungFor(request.outTrack.id),
             sungIn = current.sungIn ?: sungFor(request.inTrack.id),
             djLevel = request.djLevel,
+            mixEnergy = request.mixEnergy,
             sampleRate = request.sampleRate,
             positionSec = request.positionSec,
             albumOrder = current.albumOrder,
@@ -1863,6 +1876,7 @@ class PairPreparer(
                 outTitle = liveReq.outTrack.title,
                 inTitle = liveReq.inTrack.title,
                 djLevel = toCoreDjLevel(liveReq.djLevel),
+                mixEnergy = liveReq.mixEnergy,
                 positionMs = livePosMs,
                 minExitMs = liveReq.minExitMs,
                 recentRecipeIds = recentRecipeIdsSnapshot(),
@@ -2147,6 +2161,7 @@ class PairPreparer(
             outTitle = request.outTrack.title,
             inTitle = request.inTrack.title,
             djLevel = toCoreDjLevel(request.djLevel),
+            mixEnergy = request.mixEnergy,
             geometry = geom,
             frozenExitMs = exitMs,
             frozenEntryMs = entryMs,
@@ -2162,7 +2177,7 @@ class PairPreparer(
 
     private fun withRetainedPortfolio(pair: PreparedPair): PreparedPair {
         if (pair.state == PrepState.IDLE || pair.state == PrepState.DONE) return pair
-        val retained = retainedPortfolio.get().filter { it.outTrackId == pair.outId && it.inTrackId == pair.inId }
+        val retained = retainedPortfolio.get().filter { it.outTrackId == pair.outId && it.inTrackId == pair.inId && it.mixEnergy == pair.mixEnergy }
         if (retained.isEmpty() || pair.portfolioCandidates.size >= retained.size) return pair
         val cursor = retainedCursor.get().let { if (retained.isEmpty()) 0 else it.coerceIn(0, retained.lastIndex) }
         val pinned = retained.firstOrNull { it.recipeId == pinnedRecipeId.get() }
@@ -2271,6 +2286,7 @@ class PairPreparer(
                     artist = pair.inArtist,
                 ),
                 level = pair.djLevel,
+                mixEnergy = planV1?.mixEnergy ?: pair.mixEnergy,
                 phase = when (pair.state) {
                     PrepState.IDLE -> MixInspectorPhase.IDLE
                     PrepState.ANALYZING -> MixInspectorPhase.ANALYZING
@@ -2372,6 +2388,7 @@ class PairPreparer(
         private const val MIN_SHADOW_JAVA_HEAP_HEADROOM_BYTES = 64L * 1024L * 1024L
         private const val RECIPE_HISTORY_CAP = 12
         private val ABRUPT_RECIPE_IDS = setOf("F2", "F7", "F9")
+        private val COMMITTED_EXECUTION_STATES = setOf(PrepState.ARMED, PrepState.RUNNING)
         private val ACTIVE_EXECUTION_STATES = setOf(
             PrepState.BUILDING,
             PrepState.ARMED,

@@ -31,7 +31,7 @@ class PhraseBlendTest {
         for ((key, expected) in listOf("1B" to 1, "6B" to 2)) {
             val request = PlannerRequest(1, out, track("b", 126.0).copy(keyCamelot = key),
                 djLevel = DjLevel.FESTIVAL, positionMs = 20_000)
-            val plan = assertNotNull(PairPlanner.planPortfolio(request).candidates.firstOrNull {
+            val plan = assertNotNull(PairPlanner.planPortfolio(request, listOf(BuiltInRecipeCatalog.S2)).candidates.firstOrNull {
                 it.choreography?.technique == DjTechnique.PHRASE_BLEND
             }, key)
             assertEquals(0, plan.outgoingPitchSemitones)
@@ -120,12 +120,11 @@ class PhraseBlendTest {
         val blends = offered.filter { it.choreography?.technique == DjTechnique.PHRASE_BLEND }
         assertTrue(blends.isNotEmpty(), "Festival offers the blend between its peak moves: $techniques")
         assertTrue(blends.all { it.recipeId == "S2" && it.choreography?.beatMatched == true && it.requiredStems.isEmpty() }, "$blends")
-        // The peak moves stay on offer beside it; plain fades, echo-outs and other Subtle recipes are never Festival.
+        // Peak techniques stay available alongside native blends; plain fades and hard echo-outs never do.
         assertTrue(techniques.any { it in setOf(DjTechnique.DROP_SWAP, DjTechnique.DOUBLE_DROP, DjTechnique.RISER_BUILD_DROP,
             DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE) }, "peak moves still offered: $techniques")
-        assertTrue(offered.none { it.recipeId in setOf("S1", "S4", "S5", "S6") }, "${offered.map { it.recipeId }}")
-        assertTrue(techniques.none { it in setOf(DjTechnique.VELVET_BLEND, DjTechnique.BREATH_CROSSFADE,
-            DjTechnique.CLEAN_PHRASE_HANDOVER, DjTechnique.DUB_ECHO_FREEZE) }, "$techniques")
+        assertTrue(offered.none { it.recipeId in setOf("F2", "F7", "F9", "S4", "S5") }, "${offered.map { it.recipeId }}")
+        assertTrue(techniques.none { it in setOf(DjTechnique.BREATH_CROSSFADE, DjTechnique.CLEAN_PHRASE_HANDOVER) }, "$techniques")
         assertTrue(offered.all { ForbiddenFxGuard.modeRefusal(DjLevel.FESTIVAL, it.recipeId, it.choreography?.technique) == null })
         // What the ranker keeps is still Festival's own beat-matched play.
         val ranked = PairPlanner.planPortfolio(request).candidates
@@ -192,8 +191,12 @@ class PhraseBlendTest {
 
     @Test
     fun nativeStemRequestsFollowTheLanesInsteadOfTheRecipeMetadata() {
-        val request = PlannerRequest(1, track("a", 120.0), track("b", 120.0), djLevel = DjLevel.FESTIVAL, positionMs = 20_000)
-        val catalog = BuiltInRecipeCatalog.entries.map { if (it.id == "C8") it.copy(enabled = true) else it }
+        fun withArrival(track: TrackAnalysisV3, at: Long) = track.copy(structure = track.structure.copy(
+            sections = listOf(StructureSectionV3(0, at, type = SectionType.INSTRUMENTAL, energy = .7f, loopable = true),
+                StructureSectionV3(at, track.durationMs, type = SectionType.CHORUS, energy = .95f))))
+        val request = PlannerRequest(1, withArrival(track("a", 120.0), 192_000), withArrival(track("b", 120.0), 32_000),
+            djLevel = DjLevel.FESTIVAL, positionMs = 20_000)
+        val catalog = BuiltInRecipeCatalog.entries
         val required = ClubEnginePlanner.generateCandidates(request, catalog).candidates
             .associate { it.choreography?.technique to it.requiredStems }
         for (technique in listOf(DjTechnique.MUFFLE_FILTER_OPEN, DjTechnique.LR4_BASS_SWAP, DjTechnique.DROP_SWAP,

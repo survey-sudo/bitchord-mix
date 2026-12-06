@@ -84,7 +84,7 @@ class PlaybackPlanConcretizerDropAndLoopTest {
 
     @Test
     fun festivalMidpointSurvivesConcretizationAndFrozenCompilation() {
-        assertClubEngineClock(140.0, 150.0, CoreDjLevel.FESTIVAL, SharedDjLevel.FESTIVAL, DjTechnique.DROP_SWAP)
+        assertClubEngineClock(140.0, 150.0, CoreDjLevel.FESTIVAL, SharedDjLevel.FESTIVAL, DjTechnique.PHRASE_BLEND)
     }
 
     @Test fun foldedNativeDriftingGridsSurviveEightAndSixteenBarBlends() {

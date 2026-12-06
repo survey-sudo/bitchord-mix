@@ -2,6 +2,7 @@ package com.music.bitchord.playback.smart
 
 import com.music.bitchord.data.model.QueueEntryIdentity
 import com.music.bitchord.playback.smart.choreo.DjLevel
+import com.music.bitchord.djmix.core.contracts.defaultEnergyFor
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -115,6 +116,8 @@ data class MixInspectorState(
     val portfolioRecipeIds: List<String> = emptyList(),
     /** Execution-owned readiness, independent of human-readable engine labels. */
     val nativeSessionReady: Boolean = false,
+    /** Energy of this frozen transition, even after the user changes the next mix's setting. */
+    val mixEnergy: Int = defaultEnergyFor(com.music.bitchord.djmix.core.contracts.DjLevel.valueOf(level.name)),
 ) {
     val key: MixInspectorKey get() = MixInspectorKey(generation, current.mediaId, next.mediaId)
     val mixActive: Boolean get() = phase == MixInspectorPhase.RUNNING

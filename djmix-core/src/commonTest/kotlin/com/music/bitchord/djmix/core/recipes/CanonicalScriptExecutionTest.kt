@@ -177,7 +177,7 @@ class CanonicalScriptExecutionTest {
         assertEquals("capability_missing:FILTER_RES", assertIs<MixOutcome.Refused>(ScriptExecutionGuard.validate(filterLane,
             FxCapability.entries.toSet() - FxCapability.FILTER_RES)).detail)
         val unresolved = script.copy(fxParams = ScriptFxParams(sweep = SweepFxParams(enabled = true)))
-        assertEquals("sweep_unresolved_or_invalid:OUT", assertIs<MixOutcome.Refused>(ScriptExecutionGuard.validate(unresolved)).detail)
+        assertEquals("forbidden_legacy_filter", assertIs<MixOutcome.Refused>(ScriptExecutionGuard.validate(unresolved)).detail)
         for (q in listOf(Float.NaN, Float.POSITIVE_INFINITY, 0.49f, 1.93f)) {
             assertEquals("base_svf_q", assertIs<MixOutcome.Refused>(ScriptExecutionGuard.validate(script.copy(fxParams = ScriptFxParams(outSvfQ = q)))).detail)
         }
@@ -293,7 +293,7 @@ internal class CanonicalFixture(
             stopAtMixMs = ms(d.stopAtMixSec), fadeOutTrackMs = d.fadeOutTrackSec?.let(::ms), levelGain = d.levelGain, runOn = d.runOn)
     }
 
-    fun plan(recipe: RecipeV2 = requireNotNull(RecipeRegistry.builtIn("S5")), level: DjLevel = recipe.level): TransitionPlanV1 = TransitionPlanV1(
+    fun plan(recipe: RecipeV2 = requireNotNull(RecipeRegistry.builtIn("S2")), level: DjLevel = recipe.level): TransitionPlanV1 = TransitionPlanV1(
         planId = "frozen-${recipe.id}", generation = 7, outTrackId = "out", inTrackId = "in", djLevel = level,
         geometry = if (outLoop) TransitionGeometry.LOOP else TransitionGeometry.BRIDGE,
         frozenExitMs = 60_000, frozenEntryMs = ((inOrigin + inP0 / sr) * 1000.0).roundToLong(),

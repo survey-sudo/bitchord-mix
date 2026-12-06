@@ -597,14 +597,12 @@ class ClubRiserImpactUnit {
       }
     }
 
-    // Reserve headroom for the bounded noise, both tones and sub-impact before
-    // synthesis. Per-sample peak normalization flattened the impact's sine and
-    // made quiet deck references produce more distortion, not quieter FX.
-    constexpr float maximumLayers = .36f + 1.42f * .12f + .85f;
-    const float gain = kCapLinear * level_ / maximumLayers;
-    Stereo output{bandL * noiseGain + toneL + impact,
-                  bandR * noiseGain + toneL + impact};
-    output = output * gain;
+    constexpr float maximumBuild = .36f + 1.42f * .12f;
+    const float buildGain = kCapLinear * level_ / maximumBuild;
+    const float impactGain = kCapLinear * level_ * .76f / .85f;
+    const float buildDuck = impactActive_ ? .24f : 1.f;
+    Stereo output{(bandL * noiseGain + toneL) * buildGain * buildDuck + impact * impactGain,
+                  (bandR * noiseGain + toneL) * buildGain * buildDuck + impact * impactGain};
     if (!std::isfinite(output.left) || !std::isfinite(output.right)) output = {};
     ++sample_;
     return output;

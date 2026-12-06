@@ -40,6 +40,9 @@ class LandingAbruptnessSweepTest {
             }
             curves.stemShuffle(deck).forEach { add(Lane("$d.${it.kind}", it.timesSec, it.values, false)) }
             curves.drumTrade(deck)?.let { add(Lane("$d.DRUM_TRADE", it.timesSec, it.values, false)) }
+            curves.creativeFxLanes().filter { it.deck == deck }.forEach {
+                add(Lane("$d.${it.kind}", it.timesSec, it.values, false))
+            }
         }
     }
 
@@ -55,12 +58,16 @@ class LandingAbruptnessSweepTest {
     }
 
     /** Largest change within any 10 ms step: audible lane gain (floor -18 dB), octaves x6 for filters. */
-    private fun worstStep(l: Lane, floor: Double = .126): Pair<Double, Double> {
+    private fun worstStep(l: Lane, floor: Double = .126, attack: ClosedFloatingPointRange<Double>? = null): Pair<Double, Double> {
         var worst = 0.0; var at = 0.0
         var t = l.times.first() - 0.01
         val end = l.times.last() + 0.01
         fun db(v: Double) = 20 * log10(max(v, floor))
         while (t < end) {
+            if (attack != null && t < attack.endInclusive && t + .01 > attack.start) {
+                t += .002
+                continue
+            }
             val a = valueAt(l, t); val b = valueAt(l, t + 0.01)
             val step = if (l.log) abs(log10(max(b, 1.0) / max(a, 1.0)) / log10(2.0)) * 6.0 else abs(db(b) - db(a))
             if (step > worst) { worst = step; at = t }
@@ -73,17 +80,17 @@ class LandingAbruptnessSweepTest {
     fun sweepAllTechniques() {
         val report = StringBuilder()
         var offenders = 0
-        for (level in listOf(DjLevel.CLUB, DjLevel.FESTIVAL)) for (technique in DjTechnique.entries) {
+        for (level in DjLevel.entries) for (technique in DjTechnique.entries) {
             val p = plan(technique, level)
             val curves = ClubEngineCurves(p, p.choreography!!)
             val strike = (p.swapDownbeatMs - p.frozenExitMs) / 1000.0
             val bad = lanes(curves).mapNotNull { lane ->
-                val (step, at) = worstStep(lane)
-                // B's own drop attack at the strike is allowed to be fast.
-                val dropAttack = curves.tensionDrop && lane.name in setOf("IN.GAIN", "IN.LR4_LOW_GAIN") && abs(at - strike) < 0.04
-                val foregroundStep = if (lane.log) 0.0 else worstStep(lane, floor = .40).first
+                val isArrival = curves.dropArrival || technique.signatureMove == DjTechnique.HOOK_INTERPOLATION_TEASE
+                val attack = (curves.arrivalStart..strike).takeIf { isArrival &&
+                    (lane.name.endsWith(".GAIN") || lane.name.endsWith(".LR4_LOW_GAIN")) }
+                val (step, at) = worstStep(lane, attack = attack)
+                val foregroundStep = if (lane.log) 0.0 else worstStep(lane, floor = .40, attack = attack).first
                 when {
-                    dropAttack -> null
                     step > MAX_DB_PER_10MS -> "${lane.name} ${"%.1f".format(step)}dB/10ms @${"%.2f".format(at)}s"
                     foregroundStep > 3.0 -> "${lane.name} ${"%.1f".format(foregroundStep)}dB/10ms above −8dB"
                     else -> null

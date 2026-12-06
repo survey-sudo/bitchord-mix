@@ -190,8 +190,7 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost, pr
         failedPlan: TransitionPlanV1?,
     ) {
         with(host) {
-            // No level may decline a transition: a refusal here was a hard cut. The planner's
-            // ladder tries Festival, Club and Subtle placements first; this is what remains.
+            // Recovery must keep playback continuous after the unified planner is exhausted.
             val posMs = player.currentPosition.coerceAtLeast(0L)
             val reasonKey = "${currentItem.mediaId}->${nextItem.mediaId}|$scrubEpoch|$reason"
             if (reasonKey != lastFallbackLogKey) {
@@ -225,15 +224,8 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost, pr
                 failedPlan = failedPlan,
                 configuredFadeMs = configuredFadeMs(),
                 reason = reason,
-                crossfadeMs = levelCrossfadeMs(),
+                crossfadeMs = energyCrossfadeMs(),
             )
-            if (forbiddenClubGapless(currentAnalysis, nextAnalysis, decision.overlapMs)) {
-                classicFallbackReason = "club_rejects_gapless:$reason"
-                plannedTransition = null
-                AppSettings.smartTransitionWindow.value = null
-                player.pauseAtEndOfMediaItems = false
-                return
-            }
             if (decision.matchedLoudnessCrossfade) {
                 check(decision.overlapMs in 0L..MatchedLoudnessHandover.MAX_CROSSFADE_MS)
                 classicFallbackReason =
@@ -365,7 +357,7 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost, pr
             val outPort = loopPortOf(player)
             val inPort = loopPortOf(standby())
             val level = AppSettings.automixDjLevel.value
-            val snap = pairPreparer?.snapshotFor(outItem.mediaId, inItem.mediaId, level)
+            val snap = pairPreparer?.snapshotFor(outItem.mediaId, inItem.mediaId, level, AppSettings.automixEnergy.value)
             val snapPlan = snap?.plan
             val canTryNativeEmergency = reason != "stuck-building-8s" &&
                 isNativeRendererAvailable(player) &&
@@ -410,7 +402,7 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost, pr
             val into = standby()
             val inPort = loopPortOf(into)
             val level = AppSettings.automixDjLevel.value
-            val snap = pairPreparer?.snapshotFor(outItem.mediaId, inItem.mediaId, level)
+            val snap = pairPreparer?.snapshotFor(outItem.mediaId, inItem.mediaId, level, AppSettings.automixEnergy.value)
             val snapPlan = snap?.plan
             val canTryNativeEmergency = reason != "stuck-building-8s" &&
                 isNativeRendererAvailable(player) &&
@@ -480,7 +472,6 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost, pr
                     "stage" to "watchdog-emergency",
                 ),
             )
-            val level = AppSettings.automixDjLevel.value
             val outAnalysis = analysisFor(outItem).also { outgoingAnalysis = it }
             val inAnalysis = analysisFor(inItem).also { incomingAnalysis = it }
             val bothAnalyzed = outAnalysis.isUsable && inAnalysis.isUsable
@@ -497,11 +488,11 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost, pr
                 failedPlan = (mixExecutor.currentState() as? MixState.Failed)?.plan,
                 configuredFadeMs = configuredFadeMs(),
                 reason = reason,
-                crossfadeMs = levelCrossfadeMs(),
+                crossfadeMs = energyCrossfadeMs(),
             )
             // The emergency is the last chance: a near-gapless matched-loudness overlap is skipped
             // for the echo-sweep fade below, never refused (that left the song to hard-cut).
-            if (decision.matchedLoudnessCrossfade && !forbiddenClubGapless(outAnalysis, inAnalysis, decision.overlapMs)) {
+            if (decision.matchedLoudnessCrossfade) {
                 classicFallbackReason =
                     "matched-loudness:${decision.overlapMs}ms:${decision.loudnessTrimDb}dB:$reason"
                 lastFireFallbackReason = reason
@@ -535,11 +526,7 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost, pr
                 return began
             }
             val remMs = (durationMs - player.currentPosition).coerceAtLeast(1_200L)
-            val targetFadeMs = when (level) {
-                com.music.bitchord.playback.smart.choreo.DjLevel.SUBTLE -> 5_000L
-                com.music.bitchord.playback.smart.choreo.DjLevel.CLUB -> 6_500L
-                com.music.bitchord.playback.smart.choreo.DjLevel.FESTIVAL -> 8_000L
-            }
+            val targetFadeMs = 5_000L + 30L * AppSettings.automixEnergy.value.coerceIn(0, 100)
             val fadeMsEmergency = minOf(remMs, targetFadeMs).coerceAtLeast(1_200L)
             val fadeSec = fadeMsEmergency / 1000.0
             val rawBeatSec = outAnalysis.beatInterval.takeIf { it.isFinite() && it in 0.25..1.25 }
@@ -612,16 +599,7 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost, pr
         }
     }
 
-    private fun forbiddenClubGapless(outgoing: TrackAnalysis, incoming: TrackAnalysis, overlapMs: Long): Boolean =
-        AppSettings.automixDjLevel.value == com.music.bitchord.playback.smart.choreo.DjLevel.CLUB && overlapMs <= 300 &&
-            minOf(outgoing.beatConfidence, incoming.beatConfidence) >= .30
-
-    /** vc110: the last-resort crossfade is always long enough to be musical, per mode. */
-    private fun levelCrossfadeMs(): Long = when (AppSettings.automixDjLevel.value) {
-        com.music.bitchord.playback.smart.choreo.DjLevel.SUBTLE -> 2_500L
-        com.music.bitchord.playback.smart.choreo.DjLevel.CLUB -> 3_000L
-        com.music.bitchord.playback.smart.choreo.DjLevel.FESTIVAL -> 4_000L
-    }
+    private fun energyCrossfadeMs(): Long = 2_500L + 15L * AppSettings.automixEnergy.value.coerceIn(0, 100)
 
     fun bail(force: Boolean = false) {
         with(host) {

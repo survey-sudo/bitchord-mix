@@ -825,7 +825,7 @@ class MixPrepLifecycleTest {
     }
 
     @Test
-    fun movedProjectionUsesMovedReasonAndSurfacesDegradationInInspectorReason() {
+    fun movedProjectionUsesMovedReasonAndFrozenEnergyWithoutLegacyDegradationNoise() {
         val dryPlan = plan(generation = 1L).copy(
             requiredStems = emptySet(),
             djLevel = DjLevel.CLUB,
@@ -849,7 +849,9 @@ class MixPrepLifecycleTest {
         val explicitUi = MixMachine.uiStateFor(explicitMoved, config)
         assertEquals("waiting for phrase boundary", explicitUi.movedReason)
         assertTrue(explicitUi.chipText.contains("waiting for phrase boundary"))
-        assertTrue(explicitUi.inspectorReason.contains("Degraded from Festival to Club"))
+        assertTrue(explicitUi.inspectorReason.contains("Mix Energy ${dryPlan.mixEnergy}"))
+        assertTrue(explicitUi.inspectorReason.contains("chorus_end"))
+        assertFalse(explicitUi.inspectorReason.contains("Degraded from"))
 
         val decodingDryMoved = explicitMoved.copy(
             regionsReady = false,

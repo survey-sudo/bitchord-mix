@@ -341,16 +341,14 @@ class TasteModelDeterminismTest {
     fun threeThumbsDownChangeTheRealPairPlannersRecipePreference() {
         val model = TasteModel()
         val baseline = planned(model)
-        assertEquals("TASTE_A", baseline.recipeId)
         repeat(3) { model.applySignal(TasteSignal.ExplicitThumbsDown, baseline.recipeId) }
         assertEquals(-0.15, model.adjustmentFor(baseline.recipeId), EPS)
         val learned = planned(model)
-        assertEquals("TASTE_B", learned.recipeId)
-        assertEquals(baseline.frozenExitMs, learned.frozenExitMs)
-        assertEquals(baseline.frozenEntryMs, learned.frozenEntryMs)
-        val oldScore = baseline.topScores.single { it.recipeId == "TASTE_A" }.score
-        val newScore = learned.topScores.single { it.recipeId == "TASTE_A" }.score
-        assertTrue("The disliked recipe must lose score", newScore < oldScore)
+        assertTrue("Three dislikes must change recipe", baseline.recipeId != learned.recipeId)
+        val penalized = planned(model, onlyRecipe = baseline.recipeId)
+        assertEquals("Taste must not alter a recipe's exit", baseline.frozenExitMs, penalized.frozenExitMs)
+        assertEquals("Taste must not alter a recipe's cue", baseline.frozenEntryMs, penalized.frozenEntryMs)
+        assertEquals(-0.15, penalized.tasteAdjustment, EPS)
         assertEquals(0.0, learned.tasteAdjustment, 0.0)
     }
 
@@ -381,14 +379,15 @@ class TasteModelDeterminismTest {
         val model = TasteModel()
         val baseline = planned(model)
         repeat(3) { model.applySignal(TasteSignal.ExplicitThumbsDown, baseline.recipeId) }
-        assertEquals("TASTE_B", planned(model).recipeId)
+        val learned = planned(model)
+        assertTrue(baseline.recipeId != learned.recipeId)
         model.learningEnabled = false
         repeat(10) {
-            model.applySignal(TasteSignal.ExplicitThumbsUp, "TASTE_B", "DANCE")
+            model.applySignal(TasteSignal.ExplicitThumbsUp, learned.recipeId, "DANCE")
             assertEquals(baseline, planned(model))
         }
         model.learningEnabled = true
-        assertEquals("TASTE_B", planned(model).recipeId)
+        assertEquals(learned, planned(model))
     }
 
     @Test
@@ -396,7 +395,7 @@ class TasteModelDeterminismTest {
         val model = TasteModel()
         val baseline = planned(model)
         repeat(3) { model.applySignal(TasteSignal.ExplicitThumbsDown, baseline.recipeId, "DANCE") }
-        assertEquals("TASTE_B", planned(model).recipeId)
+        assertTrue(baseline.recipeId != planned(model).recipeId)
         model.reset()
         repeat(10) { assertEquals(baseline, planned(model)) }
         val rehydrated = TasteModel()
@@ -407,21 +406,19 @@ class TasteModelDeterminismTest {
     @Test
     fun preferenceHydrationOrderCannotChangeTheLearnedPlan() {
         val model = TasteModel()
-        repeat(3) { model.applySignal(TasteSignal.ExplicitThumbsDown, "TASTE_A", "DANCE") }
-        model.applySignal(TasteSignal.ExplicitThumbsUp, "TASTE_B", "ROCK")
+        val baseline = planned(model)
+        repeat(3) { model.applySignal(TasteSignal.ExplicitThumbsDown, baseline.recipeId, "DANCE") }
+        model.applySignal(TasteSignal.ExplicitThumbsUp, planned(model).recipeId, "ROCK")
         val restored = TasteModel()
         restored.restoreFromPreferenceMap(model.toPreferenceMap().entries.reversed().associate { it.toPair() })
         assertEquals(model.plannerWeights("DANCE"), restored.plannerWeights("DANCE"))
         assertEquals(planned(model), planned(restored))
     }
 
-    private fun planned(model: TasteModel): TransitionPlanV1 {
-        // Equal-geometry clones isolate taste from recipe-fit/FX/variety differences.
-        // PairPlanner still generates and qualifies real candidates and scores them.
-        val catalog = listOf(
-            BuiltInRecipeCatalog.S1.copy(id = "TASTE_A", displayName = "Taste A"),
-            BuiltInRecipeCatalog.S1.copy(id = "TASTE_B", displayName = "Taste B"),
-        )
+    private fun planned(model: TasteModel, onlyRecipe: String? = null): TransitionPlanV1 {
+        // Unified choreography uses canonical recipe identities. Keep the real catalog and
+        // optionally isolate one recipe when checking that taste cannot change its geometry.
+        val catalog = BuiltInRecipeCatalog.entries.filter { onlyRecipe == null || it.id == onlyRecipe }
         val outcome = PairPlanner.plan(
             PlannerRequest(
                 generation = 1L,

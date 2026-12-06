@@ -2,6 +2,7 @@ package com.music.bitchord.djmix.core.planner
 
 import com.music.bitchord.djmix.core.contracts.DjLevel
 import com.music.bitchord.djmix.core.contracts.DjTechnique
+import com.music.bitchord.djmix.core.contracts.MIX_MAX_STRETCH
 import com.music.bitchord.djmix.core.contracts.Vc108Choreography
 import com.music.bitchord.djmix.core.contracts.SharedTempoGlide
 import kotlin.math.abs
@@ -19,21 +20,19 @@ object TempoBridgePlanner {
         if (!out.isFinite() || !incoming.isFinite() || minOf(out, incoming) <= 1.0) 1.0
         else listOf(1.0, 2.0, .5).minBy { abs(out / (incoming * it) - 1) }
 
-    fun sharedGlide(out: Double, incoming: Double, level: DjLevel): SharedTempoGlide? {
+    @Suppress("UNUSED_PARAMETER")
+    fun sharedGlide(out: Double, incoming: Double, level: DjLevel): SharedTempoGlide? = sharedGlide(out, incoming)
+
+    fun sharedGlide(out: Double, incoming: Double): SharedTempoGlide? {
         if (!out.isFinite() || !incoming.isFinite() || minOf(out, incoming) <= 1.0) return null
         val fold = octaveFold(out, incoming)
         val aligned = incoming * fold
         val gap = abs(aligned / out - 1)
-        val direct = if (level == DjLevel.SUBTLE) .04 else .03
-        val shared = when (level) {
-            DjLevel.SUBTLE -> if (fold == 1.0) direct else 2 * level.maxStretch
-            DjLevel.CLUB, DjLevel.FESTIVAL -> .12
-        }
-        if (gap > shared + 1e-9) return null
-        val bpm = if (gap < direct - 1e-9) out else (out + aligned) / 2
+        if (gap > MIX_MAX_STRETCH + 1e-9) return null
+        val bpm = if (gap < .03 - 1e-9) out else (out + aligned) / 2
         val outRate = bpm / out
         val inRate = bpm / aligned
-        if (maxOf(abs(outRate - 1), abs(inRate - 1)) > level.maxStretch + 1e-9) return null
+        if (maxOf(abs(outRate - 1), abs(inRate - 1)) > MIX_MAX_STRETCH + 1e-9) return null
         return SharedTempoGlide(bpm, outRate, inRate,
             abs(outRate - 1) / RATE_PER_BAR * 240 / out,
             abs(inRate - 1) / RATE_PER_BAR * 240 / incoming)
@@ -65,18 +64,17 @@ object TempoBridgePlanner {
         val out = request.outTrack.bpm
         val incoming = request.inTrack.bpm
         if (out <= 1.0 || incoming <= 1.0) return emptyList()
-        if (octaveFold(out, incoming) != 1.0 && sharedGlide(out, incoming, request.djLevel) != null) return emptyList()
+        if (octaveFold(out, incoming) != 1.0 && sharedGlide(out, incoming) != null) return emptyList()
         val grid = minOf(request.outTrack.gridConfidence, request.inTrack.gridConfidence) >=
             MIN_BRIDGE_GRID_CONFIDENCE
-        if (request.djLevel != DjLevel.SUBTLE && isWideGap(out, incoming)) {
+        if (isWideGap(out, incoming)) {
             return listOfNotNull(ratioBridge(out, incoming)?.takeIf { grid }?.copy(nativeDrop = true, harmonicWash = true),
                 Vc108Choreography(DjTechnique.LOOP_ROLL_DROP_SLAM, nativeDrop = true))
         }
         val direct = incoming / out
-        val stretch = request.djLevel.maxStretch
-        val approachLimit = if (request.djLevel == DjLevel.FESTIVAL) .18 else stretch
+        val stretch = MIX_MAX_STRETCH
         return buildList {
-            if (grid && request.djLevel != DjLevel.SUBTLE) {
+            if (grid) {
                 val tripletRate = tripletRate(out, incoming)
                 if (tripletRate != null && abs(tripletRate - 1) <= stretch) {
                     pulseRatio(direct)?.let { pulse ->
@@ -91,15 +89,13 @@ object TempoBridgePlanner {
                         approachSeconds = if (abs(octaveRate - 1) > 1e-6) 12.0 else 0.0,
                         beatMatched = true, harmonicWash = true))
                 }
-                if (abs(direct - 1) >= .06 - 1e-9 && abs(direct - 1) <= approachLimit + 1e-9) {
+                if (abs(direct - 1) >= .06 - 1e-9 && abs(direct - 1) <= stretch + 1e-9) {
                     val millis = ((12.0 + (abs(direct - 1) - .06) * 100.0) * 1_000).roundToLong()
                     add(Vc108Choreography(DjTechnique.APPROACH_TEMPO_RAMP, direct,
                         approachSeconds = millis.coerceIn(12_000, 24_000) / 1_000.0, beatMatched = true))
                 }
             }
-            if (request.djLevel == DjLevel.SUBTLE) {
-                add(Vc108Choreography(DjTechnique.DUB_ECHO_FREEZE, harmonicWash = true))
-            }
+            add(Vc108Choreography(DjTechnique.DUB_ECHO_FREEZE, harmonicWash = true))
         }
     }
 }

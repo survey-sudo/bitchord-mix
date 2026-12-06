@@ -1,13 +1,13 @@
 {
   "schema": 2,
   "id": "C8",
-  "name": "Loop roll out",
-  "description": "Beat-locked loop tightens into a roll and cuts cleanly on bar 1",
+  "name": "Hook Interpolation Tease",
+  "description": "A clean incoming hook loop teases the melody before opening on beat one",
   "level": "CLUB",
   "family": "FX",
   "abruptness": "PUNCHY",
   "requirements": {
-    "maxTempoGap": 0.06,
+    "maxTempoGap": 0.12,
     "requiresBeatMatch": true,
     "requiresHarmony": false,
     "genreAffinity": {
@@ -16,11 +16,11 @@
     },
     "requiresDrops": false,
     "requiresOutDrop": false,
-    "requiresOutLoop": true,
+    "requiresOutLoop": false,
     "requiredStems": [],
     "minStemCount": 0,
     "minGridConfidence": 0.5,
-    "minOverlapBars": 4.0,
+    "minOverlapBars": 4,
     "requiredCapabilities": [],
     "requiresTempoOrGenreJump": false
   },
@@ -40,83 +40,6 @@
     "preferPostSwapPhraseBars": 4
   },
   "steps": [
-    {
-      "type": "configure_fx",
-      "deck": "OUT",
-      "fx": "LOOP",
-      "params": {
-        "bars": 4.0,
-        "seamCrossfadeMs": 8.0,
-        "holdPhrases": 1.0
-      }
-    },
-    {
-      "type": "configure_fx",
-      "deck": "OUT",
-      "fx": "ROLL",
-      "params": {
-        "totalBeats": 8.0,
-        "hpfStartHz": 200.0,
-        "hpfEndHz": 2000.0,
-        "boostDb": 2.0,
-        "stopOnDownbeat": 1.0
-      },
-      "startTime": {
-        "anchor": "SWAP_BACK_ZERO",
-        "param": 2.0
-      },
-      "endTime": {
-        "anchor": "SWAP"
-      }
-    },
-    {
-      "type": "configure_fx",
-      "deck": "OUT",
-      "fx": "LOOP_ROLL",
-      "params": {
-        "totalBeats": 8.0,
-        "hpfStartHz": 200.0,
-        "hpfEndHz": 2000.0,
-        "boostDb": 2.0,
-        "stopOnDownbeat": 1.0
-      },
-      "startTime": {
-        "anchor": "SWAP_BACK_ZERO",
-        "param": 2.0
-      },
-      "endTime": {
-        "anchor": "SWAP"
-      }
-    },
-    {
-      "type": "lane_curve",
-      "deck": "OUT",
-      "kind": "HIGH_PASS_HZ",
-      "shape": "EXPONENTIAL",
-      "points": [
-        {
-          "time": {
-            "anchor": "ZERO"
-          },
-          "value": 20.0
-        },
-        {
-          "time": {
-            "anchor": "SWAP_BACK_ZERO",
-            "param": 2.0
-          },
-          "value": 200.0
-        },
-        {
-          "time": {
-            "anchor": "SWAP",
-            "offsetSec": -0.01,
-            "minAt": "ZERO"
-          },
-          "value": 2000.0
-        }
-      ]
-    },
     {
       "type": "lane_curve",
       "deck": "OUT",
@@ -184,83 +107,6 @@
   ],
   "noStemSteps": [
     {
-      "type": "configure_fx",
-      "deck": "OUT",
-      "fx": "LOOP",
-      "params": {
-        "bars": 4.0,
-        "seamCrossfadeMs": 8.0,
-        "holdPhrases": 1.0
-      }
-    },
-    {
-      "type": "configure_fx",
-      "deck": "OUT",
-      "fx": "ROLL",
-      "params": {
-        "totalBeats": 8.0,
-        "hpfStartHz": 200.0,
-        "hpfEndHz": 2000.0,
-        "boostDb": 2.0,
-        "stopOnDownbeat": 1.0
-      },
-      "startTime": {
-        "anchor": "SWAP_BACK_ZERO",
-        "param": 2.0
-      },
-      "endTime": {
-        "anchor": "SWAP"
-      }
-    },
-    {
-      "type": "configure_fx",
-      "deck": "OUT",
-      "fx": "LOOP_ROLL",
-      "params": {
-        "totalBeats": 8.0,
-        "hpfStartHz": 200.0,
-        "hpfEndHz": 2000.0,
-        "boostDb": 2.0,
-        "stopOnDownbeat": 1.0
-      },
-      "startTime": {
-        "anchor": "SWAP_BACK_ZERO",
-        "param": 2.0
-      },
-      "endTime": {
-        "anchor": "SWAP"
-      }
-    },
-    {
-      "type": "lane_curve",
-      "deck": "OUT",
-      "kind": "HIGH_PASS_HZ",
-      "shape": "EXPONENTIAL",
-      "points": [
-        {
-          "time": {
-            "anchor": "ZERO"
-          },
-          "value": 20.0
-        },
-        {
-          "time": {
-            "anchor": "SWAP_BACK_ZERO",
-            "param": 2.0
-          },
-          "value": 200.0
-        },
-        {
-          "time": {
-            "anchor": "SWAP",
-            "offsetSec": -0.01,
-            "minAt": "ZERO"
-          },
-          "value": 2000.0
-        }
-      ]
-    },
-    {
       "type": "lane_curve",
       "deck": "OUT",
       "kind": "GAIN",
@@ -326,5 +172,5 @@
     }
   ],
   "energyDelta": 0.15,
-  "enabled": false
+  "enabled": true
 }

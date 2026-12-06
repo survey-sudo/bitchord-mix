@@ -301,24 +301,21 @@ object BuiltInRecipeCatalog {
 
     val C8 = RecipeCatalogEntry(
         id = "C8",
-        displayName = "Loop roll out",
-        description = "Beat-locked loop tightens into a roll and cuts cleanly on bar 1",
+        displayName = "Hook Interpolation Tease",
+        description = "A clean incoming hook loop teases the melody before opening on beat one",
         level = DjLevel.CLUB,
         family = RecipeFamily.FX,
         abruptness = AbruptnessClass.PUNCHY,
-        fxTags = setOf(RecipeFxType.LOOP, RecipeFxType.ROLL, RecipeFxType.LOOP_ROLL, RecipeFxType.SWEEP),
+        fxTags = emptySet(),
         requiredStems = emptySet(),
         hasNoStemVariant = true,
-        requiresOutLoop = true,
         minGridConfidence = 0.50f,
-        maxTempoDeltaPct = 6.0,
+        maxTempoDeltaPct = 12.0,
         defaultOverlapBars = 8,
         minPreRollBars = 4,
         maxPreRollBars = 16,
-        isCut = true,
         minOverlapBars = 4,
         genreAffinity = mapOf("DANCE" to 0.22, "HIPHOP" to 0.14),
-        enabled = false,
     )
 
     val C9 = RecipeCatalogEntry(

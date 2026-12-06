@@ -16,7 +16,6 @@ import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -37,7 +36,7 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
-import com.music.bitchord.djmix.core.contracts.DjLevel
+import com.music.bitchord.ui.player.MixEnergySlider
 import com.music.bitchord.djmix.core.planner.BuiltInRecipeCatalog
 import com.music.bitchord.playback.djmix.diagnostics.FlagsSnapshot
 import com.music.bitchord.playback.smart.NpuRuntime
@@ -48,7 +47,7 @@ import com.music.bitchord.playback.smart.NpuRuntime
  * `DjmixFlags` (M8 glue persists there — this sheet never writes storage).
  *
  * Sections:
- * - Force level (Auto / Subtle / Club / Festival)
+ * - Mix Energy (Smooth to Wild)
  * - Force recipe (Auto + 26 built-in recipe ids)
  * - Switches: show grid on seekbar, show Inspector Details, Safe mode
  *   (S1/S5 straight blends only)
@@ -63,7 +62,8 @@ import com.music.bitchord.playback.smart.NpuRuntime
 fun DjmixDeveloperSettingsSheet(
     flags: FlagsSnapshot,
     npuStatusText: String?,
-    onForceLevel: (DjLevel?) -> Unit,
+    mixEnergy: Int,
+    onMixEnergy: (Int) -> Unit,
     onForceRecipe: (String?) -> Unit,
     onShowGridOnSeekbar: (Boolean) -> Unit,
     onShowInspectorDetails: (Boolean) -> Unit,
@@ -88,27 +88,7 @@ fun DjmixDeveloperSettingsSheet(
         ) {
             Text("Developer · Automix", style = MaterialTheme.typography.titleMedium)
 
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("Force level", style = MaterialTheme.typography.labelLarge)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = flags.forceLevel == null,
-                        onClick = { onForceLevel(null) },
-                        label = { Text("Auto") },
-                        modifier = Modifier.semantics { contentDescription = "Force level: Auto" },
-                    )
-                    DjLevel.entries.forEach { level ->
-                        FilterChip(
-                            selected = flags.forceLevel == level,
-                            onClick = { onForceLevel(level) },
-                            label = { Text(level.displayName()) },
-                            modifier = Modifier.semantics {
-                                contentDescription = "Force level: ${level.displayName()}"
-                            },
-                        )
-                    }
-                }
-            }
+            MixEnergySlider(mixEnergy, onMixEnergy)
 
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("Force recipe", style = MaterialTheme.typography.labelLarge)
@@ -241,8 +221,3 @@ private fun DevSwitchRow(
 }
 
 /** User-facing DJ level names for dev chips. */
-private fun DjLevel.displayName(): String = when (this) {
-    DjLevel.SUBTLE -> "Subtle"
-    DjLevel.CLUB -> "Club"
-    DjLevel.FESTIVAL -> "Festival"
-}

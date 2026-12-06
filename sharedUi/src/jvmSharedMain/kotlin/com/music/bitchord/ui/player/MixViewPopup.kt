@@ -130,7 +130,7 @@ import com.music.bitchord.playback.smart.AutomixStatus
 import com.music.bitchord.playback.smart.MixInspectorPhase
 import com.music.bitchord.playback.smart.MixInspectorState
 import com.music.bitchord.playback.smart.MixInspectorTrack
-import com.music.bitchord.playback.smart.choreo.DjLevel
+import com.music.bitchord.playback.smart.mixEnergyLabel
 import com.music.bitchord.sharedui.resources.*
 import com.music.bitchord.ui.components.optimizedHazeEffect
 import com.music.bitchord.ui.utils.containSheetGestures
@@ -371,6 +371,10 @@ internal fun MixViewPopup(
                             reduceMotion = reduceAnimation,
                         )
                     }
+                    if (PlayerSettings.canSetMixEnergy) {
+                        val energy by PlayerSettings.automixEnergy.collectAsStateWithLifecycle()
+                        MixEnergySlider(energy, PlayerSettings::setAutomixEnergy, Modifier.padding(16.dp))
+                    }
                     if (inspector != null && inspector.effects.isNotEmpty()) {
                         Spacer(Modifier.height(8.dp))
                         InspectorFxChips(inspector.effects)
@@ -448,8 +452,8 @@ private fun InspectorHeader(state: MixInspectorState, held: Boolean, view: MixTr
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             InspectorStatus(
-                label = stringResource(Res.string.mix_inspector_level),
-                value = inspectorLevelLabel(state.level),
+                label = "Mix Energy",
+                value = "${mixEnergyLabel(state.mixEnergy)} · ${state.mixEnergy}",
                 modifier = Modifier.weight(0.38f).fillMaxHeight(),
             )
             InspectorStatus(
@@ -925,15 +929,6 @@ private fun InspectorDetailRow(label: String, value: String, emphasized: Boolean
         )
     }
 }
-
-@Composable
-private fun inspectorLevelLabel(level: DjLevel): String = stringResource(
-    when (level) {
-        DjLevel.SUBTLE -> Res.string.mix_inspector_level_subtle
-        DjLevel.CLUB -> Res.string.mix_inspector_level_club
-        DjLevel.FESTIVAL -> Res.string.mix_inspector_level_festival
-    },
-)
 
 @Composable
 private fun inspectorPhaseLabel(phase: MixInspectorPhase): String = stringResource(

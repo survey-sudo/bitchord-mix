@@ -9,6 +9,8 @@ import com.music.bitchord.djmix.core.contracts.TransitionGeometry
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.contracts.DjArchetypeFamily
 import com.music.bitchord.djmix.core.contracts.DjTechnique
+import com.music.bitchord.djmix.core.contracts.defaultEnergyFor
+import com.music.bitchord.djmix.core.contracts.DjLevel as CoreDjLevel
 import com.music.bitchord.djmix.core.recipes.RecipeInterpreter
 import com.music.bitchord.djmix.core.recipes.RecipeRegistry
 import com.music.bitchord.playback.loopmix.PlaybackDeckGeometry
@@ -56,7 +58,12 @@ object PlaybackPlanConcretizer {
         val excludedRecipes: Set<RecipeId> = emptySet(),
         val caps: Int = 0,
         val preferNoStemVariant: Boolean = false,
-    )
+        var mixEnergy: Int = defaultEnergyFor(CoreDjLevel.valueOf(djLevel.name)),
+    ) {
+        init {
+            mixEnergy = mixEnergy.coerceIn(0, 100)
+        }
+    }
 
     data class ConcretePlan(
         val plan: LoopMix.Plan?,
@@ -406,8 +413,6 @@ object PlaybackPlanConcretizer {
                 frozenPlan = v1)
         }
         val rateMode = if (vc108Timing != null) StraightRateMode.RATE_ONE else StraightRatePolicy.rateMode(outA, inA,
-            // The plan's own level: a Festival request that degraded to Club or Subtle was placed
-            // under that level's tempo limits, and must be concretized under them too.
             DjLevel.entries.firstOrNull { it.name == v1.djLevel.name } ?: input.djLevel)
         // These straight candidates were selected as beat-matched blends, not
         // permission to silently degrade to unrelated native-rate playback.

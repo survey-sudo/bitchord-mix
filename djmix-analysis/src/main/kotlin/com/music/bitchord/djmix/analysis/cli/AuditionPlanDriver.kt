@@ -41,7 +41,7 @@ object AuditionPlanDriver {
         val options = cliOptions(args, setOf("help", "plan-only", "assume-stems", "require-stems", "no-cache"))
         if ("help" in options) {
             output.println("AuditionPlanDriver --out-analysis A.json --in-analysis B.json --out-pcm A.f32 --in-pcm B.f32 --out script.json " +
-                "[--plan-only --assume-stems] [--style SUBTLE|CLUB|FESTIVAL --recipe ID|AUTO --seed N --position-ms N] " +
+                "[--plan-only --assume-stems] [--mix-energy 0..100 | --style SUBTLE|CLUB|FESTIVAL] [--recipe ID|AUTO --seed N --position-ms N] " +
                 "[--frozen-plan playback.plan.json --frozen-script playback.script.json --out-stems A.stems.json --in-stems B.stems.json]. " +
                 "[--model-dir DIR for fresh analysis (also with --plan-only) --scnet-model MODEL.onnx --require-stems for verified stem execution]. " +
                 "[--cache-dir DIR] [--no-cache]. V3-only input supports planning or playback-frozen replay.")
@@ -105,7 +105,10 @@ object AuditionPlanDriver {
         val out = readDeck(options, "out", freshModels)
         val inn = readDeck(options, "in", freshModels)
         val frozen = options["frozen-plan"]?.let { auditionJson.decodeFromString(TransitionPlanV1.serializer(), File(it).readText()) }
-        val style = options["style"]?.let { DjLevel.valueOf(it.uppercase()) } ?: frozen?.djLevel ?: DjLevel.SUBTLE
+        val legacyStyle = options["style"]?.let { DjLevel.valueOf(it.uppercase()) }
+        val energy = options["mix-energy"]?.toInt()?.coerceIn(0, 100)
+            ?: legacyStyle?.let(::defaultEnergyFor) ?: frozen?.mixEnergy ?: 0
+        val style = legacyLevelForEnergy(energy)
         val requested = (options["recipe"] ?: frozen?.recipeId ?: "AUTO").uppercase()
         require(!requested.startsWith("AUTO-") || requested == "AUTO-${style.name}") { "$requested conflicts with --style ${style.name}" }
         val recipe = if (requested == "AUTO" || requested.startsWith("AUTO-")) null else
@@ -136,7 +139,7 @@ object AuditionPlanDriver {
         }
         val planRequest = PlannerRequest(
             generation = (options["seed"] ?: "1").toLong(), outTrack = out.analysis, inTrack = inn.analysis,
-            outTitle = out.analysis.trackId, inTitle = inn.analysis.trackId, djLevel = style,
+            outTitle = out.analysis.trackId, inTitle = inn.analysis.trackId, djLevel = style, mixEnergy = energy,
             positionMs = (options["position-ms"] ?: "0").toLong(), preferNoStemVariant = "assume-stems" !in options && !requireStems,
             tasteWeights = options["taste-weights"]?.let { auditionJson.decodeFromString<Map<String, Double>>(File(it).readText()) } ?: emptyMap(),
         )
@@ -148,8 +151,8 @@ object AuditionPlanDriver {
                 requireOk(primary, if (requireStems) "planner for ${recipe?.id ?: "AUTO"}" else "planner")
             }
         }
-        require(plan.outTrackId == out.analysis.trackId && plan.inTrackId == inn.analysis.trackId && plan.djLevel == style &&
-            (recipe == null || plan.recipeId == recipe.id)) { "Frozen plan track, level or requested recipe identity differs" }
+        require(plan.outTrackId == out.analysis.trackId && plan.inTrackId == inn.analysis.trackId && plan.mixEnergy == energy &&
+            (recipe == null || plan.recipeId == recipe.id)) { "Frozen plan track, energy or requested recipe identity differs" }
         options["seed"]?.let { require(it.toLong() == plan.generation) { "Frozen generation differs from --seed" } }
         val frozenRecipe = checkNotNull(RecipeRegistry.byId(plan.recipeId)) { "Frozen recipe is unavailable" }.frozenCopy()
         require(plan.requiredStems.isEmpty() || plan.requiredStems == frozenRecipe.requirements.requiredStems) { "Frozen requiredStems differ from the recipe" }
@@ -298,7 +301,7 @@ object AuditionPlanDriver {
             outId = frozen.outTrackId, inId = frozen.inTrackId,
             outAnalysis = outAnalysis, inAnalysis = inAnalysis,
             outSongMap = outMap, inSongMap = inMap,
-            sungOut = null, sungIn = null, djLevel = level, sampleRate = 48_000,
+            sungOut = null, sungIn = null, djLevel = level, mixEnergy = frozen.mixEnergy, sampleRate = 48_000,
             positionSec = positionMs / 1000.0,
             albumOrder = false, stemsExpected = stemsExpected, preferNoStemVariant = !stemsExpected, caps = ChoreoCaps.ALL,
         )
@@ -435,7 +438,7 @@ object AuditionPlanDriver {
         })
         return buildJsonObject {
             put("engine", ENGINE_VERSION); put("planId", plan.planId); put("generation", plan.generation); put("recipeId", plan.recipeId)
-            put("level", plan.djLevel.name); put("canonicalPlaybackGeometry", true)
+            put("level", plan.djLevel.name); put("mixEnergy", plan.mixEnergy); put("canonicalPlaybackGeometry", true)
             put("exitSec", plan.frozenExitMs / 1000.0); put("entrySec", plan.frozenEntryMs / 1000.0)
             put("transitionStartSec", 0.0); put("transitionEndSec", release)
             put("swapSec", (plan.swapDownbeatMs - plan.frozenExitMs) / 1000.0)

@@ -70,15 +70,13 @@ class LastResortRecipeExclusionTest {
     )
 
     @Test
-    fun allPreferredExcludedReturnsTypedRefusalAndNeverRevivesS4_subtle() {
-        // vc103: last-resort preference is now S2/S1/S4/S5 on beatmatchable pairs.
-        val outcome = PairPlanner.planLastResortMusicalExit(
-            lastResortRequest(DjLevel.SUBTLE, excludedRecipeIds = setOf("S2", "S1", "S4", "S5")),
-        )
-        val refused = requireRefused(outcome)
-        assertEquals(RefusalReason.CHOREOGRAPHY_UNAVAILABLE, refused.reason)
-        assertTrue(refused.detail.contains("No allowed last-resort recipe"), "detail=${refused.detail}")
-        assertTrue(outcome !is MixOutcome.Ok || (outcome as MixOutcome.Ok<TransitionPlanV1>).value.recipeId != "S4")
+    fun excludingPreferredBlendsDoesNotDegradeOrReviveBannedRecipes() {
+        val excluded = setOf("S2", "S1", "S4", "S5")
+        val request = lastResortRequest(DjLevel.SUBTLE, excludedRecipeIds = excluded)
+        val plan = requireOk(PairPlanner.planLastResortMusicalExit(request))
+        assertEquals(request.mixEnergy, plan.mixEnergy)
+        assertTrue(plan.recipeId !in excluded)
+        assertEquals(null, ForbiddenFxGuard.transitionRefusal(plan.recipeId, plan.choreography?.technique))
     }
 
     @Test
@@ -96,15 +94,7 @@ class LastResortRecipeExclusionTest {
             move.trueDjRecipeId.takeIf { ForbiddenFxGuard.modeRefusal(level, it, move) == null }
         }.toSet()
         val outcome = PairPlanner.planLastResortMusicalExit(lastResortRequest(level, allowedIds))
-        // Every move this level may play is excluded. The ladder then offers a lower level's blend (never an
-        // excluded recipe, never S4) labelled as such; with nothing left at all it refuses as before.
-        assertRefusedOrDegraded(outcome, level, "all $level moves excluded")
-        when (outcome) {
-            is MixOutcome.Ok -> assertTrue(outcome.value.recipeId !in allowedIds && outcome.value.recipeId != "S4",
-                "revived ${outcome.value.recipeId}")
-            is MixOutcome.Refused -> assertEquals(RefusalReason.CHOREOGRAPHY_UNAVAILABLE, outcome.reason)
-            else -> error("unexpected $outcome")
-        }
+        assertEquals(RefusalReason.CHOREOGRAPHY_UNAVAILABLE, requireRefused(outcome).reason)
     }
 
     @Test
@@ -119,14 +109,14 @@ class LastResortRecipeExclusionTest {
     }
 
     @Test
-    fun excludedS4ChoosesRemainingAllowedS2_subtle() {
+    fun excludingBannedEchoOutStillAllowsBeatMatchedBlend() {
         val plan = requireOk(
             PairPlanner.planLastResortMusicalExit(
                 lastResortRequest(DjLevel.SUBTLE, excludedRecipeIds = setOf("S4")),
             ),
         )
         assertEquals("S2", plan.recipeId)
-        assertTrue(plan.isLastResort)
+        assertTrue(plan.choreography?.beatMatched == true)
     }
 
     @Test
@@ -145,7 +135,7 @@ class LastResortRecipeExclusionTest {
         val subtle = requireOk(PairPlanner.planLastResortMusicalExit(lastResortRequest(DjLevel.SUBTLE, emptySet())))
         assertEquals("S2", subtle.recipeId)
 
-        assertTrue(subtle.isLastResort)
+        assertTrue(subtle.choreography?.beatMatched == true)
     }
 
     @Test

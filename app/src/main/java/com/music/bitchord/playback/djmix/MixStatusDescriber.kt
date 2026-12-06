@@ -10,6 +10,7 @@ import com.music.bitchord.playback.smart.AutomixStatus
 import com.music.bitchord.playback.smart.CommittedExecutionFacts
 import com.music.bitchord.playback.smart.CommittedPhase
 import com.music.bitchord.playback.smart.describeCommitted
+import com.music.bitchord.playback.smart.mixEnergyLabel
 import com.music.bitchord.playback.smart.DjEffect
 import com.music.bitchord.playback.smart.splitUserFacingCopy
 import com.music.bitchord.playback.MixDebug
@@ -196,8 +197,8 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
         val diagnostics = listOf(ui.inspectorReason, host.classicFallbackReason)
             .filter { it.isNotBlank() }
             .joinToString(" | ")
-        val degradationNote = mPlan?.placementReasons?.firstOrNull { it.startsWith("Degraded from ") }
-            ?: ui.inspectorReason.split(" · ").firstOrNull { it.startsWith("Degraded from ") }
+        val mixEnergy = mPlan?.mixEnergy ?: AppSettings.automixEnergy.value
+        val energyNote = "${mixEnergyLabel(mixEnergy)} · $mixEnergy"
 
         // Countdown and move names come from the armed session, not the planner badge.
         when (phase) {
@@ -213,7 +214,7 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
                     headline = described.headline,
                     detail = listOfNotNull(
                         described.tempoKeyStrategy.ifBlank { described.honestMoveName }.takeIf { it.isNotBlank() },
-                        degradationNote,
+                        energyNote,
                     ).joinToString(" · "),
                     style = (mPlan?.geometry?.name ?: "mix").lowercase(),
                     progress = countdownProgress(sec.toDouble()),
@@ -252,7 +253,7 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
                         countdownNote,
                         described.honestMoveName.takeIf { it.isNotBlank() },
                         ui.movedReason?.takeIf { it.isNotBlank() },
-                        degradationNote,
+                        energyNote,
                     ).joinToString(" · ").ifBlank { headline },
                     style = if (ui.phase == MixUiPhase.MOVED) "moved" else "preparing",
                     progress = (ui.progressPct / 100f).coerceIn(0f, 1f),
@@ -292,7 +293,7 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
                     detail = listOfNotNull(
                         described.tempoKeyStrategy.takeIf { it.isNotBlank() },
                         described.honestMoveName.takeIf { it.isNotBlank() },
-                        degradationNote,
+                        energyNote,
                     ).joinToString(" · "),
                     style = (mPlan?.geometry?.name ?: "mix").lowercase(),
                     progress = (ui.progressPct / 100f).coerceIn(0f, 1f),

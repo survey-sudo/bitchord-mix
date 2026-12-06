@@ -180,9 +180,7 @@ class DjRecipeCatalogPolishTest {
             PlannerRequest(1L, out, inn, djLevel = DjLevel.FESTIVAL, positionMs = 0L, preferNoStemVariant = true),
             listOf(BuiltInRecipeCatalog.F8),
         )
-        val plan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(result).value
-        assertEquals(DjTechnique.DOUBLE_DROP, plan.choreography?.technique)
-        assertTrue(plan.frozenExitMs > TrackSignalOps.effectiveDrops(out).maxOf { it.timeMs })
+        assertIs<MixOutcome.Refused>(result)
     }
 
     @Test
@@ -210,19 +208,22 @@ class DjRecipeCatalogPolishTest {
     }
 
     @Test
-    fun beatMatchedFestivalRejectsCatalogContainingOnlyPassiveMoves() {
+    fun beatMatchedVelvetIsAvailableAtEveryEnergy() {
         val request = festivalDanceRequest(124.0)
         val catalog = listOf(BuiltInRecipeCatalog.S1, BuiltInRecipeCatalog.F5.copy(enabled = true))
-        // Festival has nothing to play here; the ladder may hand back a plan labelled at a lower level, never a
-        // Festival-labelled passive one.
-        assertRefusedOrDegraded(PairPlanner.plan(request, catalog), DjLevel.FESTIVAL, "S1/F5 at Festival")
+        for (energy in listOf(0, 25, 50, 75, 100)) {
+            val plan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.plan(request.copy(mixEnergy = energy), catalog)).value
+            assertEquals("S1", plan.recipeId)
+            assertEquals(energy, plan.mixEnergy)
+            assertTrue(plan.choreography?.beatMatched == true)
+        }
     }
 
     @Test
     fun tempoGapDoesNotUnlockFestivalFilterWash() {
         val request = festivalDanceRequest(100.0)
         val catalog = listOf(BuiltInRecipeCatalog.S1, BuiltInRecipeCatalog.F5.copy(enabled = true))
-        assertRefusedOrDegraded(PairPlanner.plan(request, catalog), DjLevel.FESTIVAL, "S1/F5 at Festival")
+        assertIs<MixOutcome.Refused>(PairPlanner.plan(request, catalog))
     }
 
     private fun festivalDanceRequest(outBpm: Double) = PlannerRequest(
@@ -294,7 +295,7 @@ class DjRecipeCatalogPolishTest {
     }
 
     @Test
-    fun upbeatToUpbeatSkipsAmbientIntroOnlyWithinClubEntryBudget() {
+    fun upbeatToUpbeatSkipsAmbientIntroWithinUnifiedEntryBudget() {
         val base = dropSectionTrack("in", 120.0)
         val barMs = TrackSignalOps.barDurationMs(base)
         val out = base.copy(trackId = "upbeat", energyCurve = listOf(0.85f))
@@ -307,13 +308,9 @@ class DjRecipeCatalogPolishTest {
                 PlannerRequest(1L, out, inn, djLevel = DjLevel.CLUB, positionMs = 0L, preferNoStemVariant = true),
                 listOf(BuiltInRecipeCatalog.S2),
             )).value
-            assertTrue(plan.frozenEntryMs <= (DjLevel.CLUB.maxEntrySkipSec * 1000).toLong())
-            if (introBars == 16L) {
-                assertEquals(introBars * barMs, plan.frozenEntryMs)
-                assertTrue(plan.placementReasons.any { CandidateGenerator.ENTRY_GROOVE_TAG in it })
-            } else {
-                assertFalse(plan.placementReasons.any { CandidateGenerator.ENTRY_GROOVE_TAG in it })
-            }
+            assertTrue(plan.frozenEntryMs <= 64_000)
+            assertEquals(introBars * barMs, plan.frozenEntryMs)
+            assertTrue(plan.placementReasons.any { CandidateGenerator.ENTRY_GROOVE_TAG in it })
         }
     }
 
@@ -395,7 +392,7 @@ class DjRecipeCatalogPolishTest {
         val loopEnd = assertNotNull(move.outgoingLoopEndSec)
         assertTrue((loopStart * 1000).roundToLong() in out.downbeatsMs)
         assertTrue((loopEnd * 1000).roundToLong() in out.downbeatsMs)
-        assertTrue(loopEnd - loopStart in setOf(4.0, 8.0))
+        assertTrue(loopEnd - loopStart in setOf(2.0, 4.0, 8.0))
         assertEquals(plan.overlapDurationMs / 1000.0, move.outgoingLoopReleaseMixSec)
     }
 
@@ -445,8 +442,10 @@ class DjRecipeCatalogPolishTest {
             inTrack = base.inTrack.copy(energyCurve = listOf(0.78f)),
         )
         val plan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.plan(request)).value
-        // vc104: F_LOOP_CARRY (loop-stem carry) is a legitimate expressive-craft festival move.
-        assertTrue(plan.recipeId in setOf("F1", "F3", "F4", "F8", "F11", "C5", "C7", "F_LOOP_CARRY"), plan.recipeId)
+        val move = assertNotNull(plan.choreography)
+        assertTrue(move.beatMatched)
+        assertEquals(100, plan.mixEnergy)
+        assertEquals(null, com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard.transitionRefusal(plan.recipeId, move.technique))
     }
 
     @Test

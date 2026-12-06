@@ -14,7 +14,7 @@ import kotlin.test.assertTrue
 class SongALyricAndVc105RackTest {
 
     @Test
-    fun allEnabledRecipesEmitCleanVc105RackWithZeroLegacyFxConflicts() {
+    fun enabledRecipeAliasesCompileTheUnifiedRackWithoutLegacyFilterConflicts() {
         val expectedProfiles = mapOf(
             "F_LOOP_CARRY" to "loopCarry",
             "C5" to "loopCarry",
@@ -36,8 +36,8 @@ class SongALyricAndVc105RackTest {
             "S6" to "velvetBlend",
             "S5" to "velvetBlend",
         )
-        val disabledIds = setOf("F5", "C6", "F6", "F2", "F7", "F9", "C8", "C9")
-        assertEquals(expectedProfiles.keys + "F10", RecipeRegistry.all().filter { it.enabled }.map { it.id }.toSet())
+        val disabledIds = setOf("F5", "C6", "F6", "F2", "F7", "F9", "C9")
+        assertEquals(expectedProfiles.keys + setOf("F10", "C8"), RecipeRegistry.all().filter { it.enabled }.map { it.id }.toSet())
         assertTrue(disabledIds.all { RecipeRegistry.builtIn(it)?.enabled == false })
 
         for ((id, profile) in expectedProfiles) {
@@ -46,7 +46,25 @@ class SongALyricAndVc105RackTest {
                 it is RecipeStepV2.ConfigureFx && it.fx == RecipeFxType.LOOP
             }
             val f = CanonicalFixture(release = recipe.lengthOptionsBars.first() * 2.0, outLoop = loop)
-            val plan = f.plan(recipe).copy(incomingKeyCamelot = "8B")
+            val technique = when (id) {
+                "C5", "F_LOOP_CARRY" -> DjTechnique.LOOP_EXTEND_RIDE
+                "F1" -> DjTechnique.DROP_SWAP
+                "F8" -> DjTechnique.DOUBLE_DROP
+                "C7" -> DjTechnique.RISER_BUILD_DROP
+                "F11" -> DjTechnique.LOOP_ROLL_DROP_SLAM
+                "C3", "C4" -> DjTechnique.ACAPELLA_RIDE
+                "F4" -> DjTechnique.STEM_MASHUP_VOCAL_OVER
+                "F3" -> DjTechnique.STAGGERED_STEM_SHUFFLE
+                "F12" -> DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE
+                "S2", "C1" -> DjTechnique.PHRASE_BLEND
+                "S3" -> DjTechnique.MUFFLE_FILTER_OPEN
+                "C2", "S4" -> DjTechnique.DUB_ECHO_FREEZE
+                else -> DjTechnique.VELVET_BLEND
+            }
+            val base = f.plan(recipe)
+            val plan = base.copy(incomingKeyCamelot = "8B", choreography = Vc108Choreography(technique),
+                recipeParams = base.recipeParams + mapOf("clubEngine" to 1.0, "beatRollSafe" to 1.0))
+            val geometry = RecipeInterpreter.freezeVc108DeckRates(plan, f.geometry, f.sr)
             val stems = DeckTarget.entries.flatMap { deck ->
                 val region = f.region(deck)
                 StemKind.entries.map { StemRegionRef(deck, it, region.trackId, region.startMs, region.endMs, sampleRateHz = f.sr) }
@@ -55,9 +73,9 @@ class SongALyricAndVc105RackTest {
                 val result = RecipeInterpreter.compileFrozen(
                         recipe = recipe,
                         plan = plan,
-                        geometry = f.geometry,
-                        outRegion = f.region(DeckTarget.OUT),
-                        inRegion = f.region(DeckTarget.IN),
+                         geometry = geometry,
+                         outRegion = f.region(DeckTarget.OUT, geometry),
+                         inRegion = f.region(DeckTarget.IN, geometry),
                         stems = stems,
                         useNoStemVariant = noStem,
                     )
@@ -67,61 +85,32 @@ class SongALyricAndVc105RackTest {
                     continue
                 }
                 val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(result, "$id/noStem=$noStem: $result").value
-                if (recipe.level == DjLevel.FESTIVAL) {
-                    val rack = assertNotNull(script.vc108Rack, "$id must compile the unified flagship rack")
-                    assertTrue(rack.unified)
-                    assertEquals(id, script.archetypeTechnique?.festivalRecipeId)
-                    assertTrue(rack.outgoing.lanes.map { it.kind.nativeId }.containsAll(listOf(20, 21, 22, 23)))
-                    val needsRiser = script.archetypeTechnique?.signatureMove in setOf(
-                        DjTechnique.RISER_BUILD_DROP, DjTechnique.LOOP_ROLL_DROP_SLAM,
-                        DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE,
-                    )
-                    if (needsRiser) assertTrue(rack.outgoing.lanes.any { it.kind.nativeId == 24 && it.values.any { gain -> gain > 0 } })
-                    continue
-                }
-                val rack = assertNotNull(script.vc105Rack, "$id (noStem=$noStem) must emit vc105Rack")
-                assertEquals(profile, rack.profile, id)
-                assertTrue(rack.beatSec in 0.2..1.5, id)
-                assertTrue(rack.swapSec >= 0.04 && rack.swapSec <= rack.endSec, id)
-                assertTrue(rack.endSec <= f.geometry.handoverMixSec + 1e-6, id)
-                assertTrue(rack.rootHz in 55.0..440.0, id)
-                // Mirror native parseVc105Rack: no legacy echo/reverb/riser/impact/pump/phaser/gate/brake enabled alongside rack
+                val rack = assertNotNull(script.vc108Rack, "$id/noStem=$noStem must compile the unified rack")
+                assertTrue(rack.unified)
+                assertEquals(technique, script.archetypeTechnique)
+                assertTrue(rack.outgoing.lanes.map { it.kind.nativeId }.containsAll(listOf(20, 21, 22, 23)))
+                val needsRiser = technique in setOf(DjTechnique.DOUBLE_DROP, DjTechnique.RISER_BUILD_DROP,
+                    DjTechnique.LOOP_ROLL_DROP_SLAM)
+                if (needsRiser) assertTrue(rack.outgoing.lanes.any { it.kind.nativeId == 24 && it.values.any { gain -> gain > 0 } })
                 val fx = script.fxParams
-                assertFalse(fx.isolate, "$id must not emit legacy isolate alongside vc105Rack")
+                assertFalse(fx.isolate, "$id must not emit legacy isolate alongside the unified rack")
                 assertTrue(
                     listOfNotNull(
-                        fx.echo?.enabled, fx.reverb?.enabled, fx.riser?.enabled, fx.impact?.enabled,
-                        fx.pump?.enabled, fx.phaser?.enabled, fx.gate?.enabled, fx.roll?.enabled,
+                        fx.echo?.enabled, fx.reverb?.enabled,
                         fx.sweep?.enabled, fx.incomingSweep?.enabled, fx.brake?.enabled,
                         fx.tapeStop?.enabled, fx.spinback?.enabled,
                     ).none { it },
-                    "$id has conflicting legacy enabled FX alongside vc105Rack",
+                    "$id has conflicting legacy filters or returns alongside the unified rack",
                 )
                 assertTrue(
                     script.envelopes.none {
                         it.kind in setOf(
-                            EnvelopeKind.MID_DB, EnvelopeKind.HIGH_DB,
+                            EnvelopeKind.LOW_DB, EnvelopeKind.MID_DB, EnvelopeKind.HIGH_DB,
                             EnvelopeKind.FILTER_KNOB, EnvelopeKind.FILTER_RES,
                         )
                     },
-                    "$id must not emit conflicting legacy EQ/filter envelopes alongside vc105Rack",
+                    "$id must not emit conflicting legacy EQ/filter envelopes alongside the unified rack",
                 )
-                if (!id.equals("S3", ignoreCase = true)) {
-                    assertTrue(
-                        script.envelopes.none {
-                            it.kind == EnvelopeKind.HIGH_PASS_HZ || it.kind == EnvelopeKind.LOW_PASS_HZ
-                        },
-                        "$id must not emit legacy HPF/LPF alongside vc105Rack",
-                    )
-                }
-                for (deck in DeckTarget.entries) {
-                    if (script.envelopes.any { it.deck == deck && it.kind == EnvelopeKind.STEM_BASS }) {
-                        assertTrue(
-                            script.envelopes.none { it.deck == deck && it.kind == EnvelopeKind.LOW_DB },
-                            "$id/$deck must not emit redundant LOW_DB when STEM_BASS is present",
-                        )
-                    }
-                }
             }
         }
     }
@@ -214,7 +203,8 @@ class SongALyricAndVc105RackTest {
         val c4 = requireNotNull(RecipeRegistry.builtIn("C4"))
         val c4Base = fixture.plan(c4, DjLevel.CLUB)
         val c4Plan = c4Base.copy(
-            recipeParams = c4Base.recipeParams + mapOf("outVocalReleaseSec" to 10.2, "vocalEntrySec" to 10.3),
+            recipeParams = c4Base.recipeParams + mapOf("clubEngine" to 1.0, "outVocalReleaseSec" to 10.2, "vocalEntrySec" to 10.3),
+            choreography = Vc108Choreography(DjTechnique.ACAPELLA_RIDE, requiresVocalStem = true),
         )
         val c4Stems = listOf(StemKind.VOCALS, StemKind.OTHER).map { stem ->
             val reg = fixture.region(DeckTarget.OUT)
@@ -231,11 +221,10 @@ class SongALyricAndVc105RackTest {
                 useNoStemVariant = false,
             ),
         ).value
-        val outVoc = c4Script.envelopes.first { it.deck == DeckTarget.OUT && it.kind == EnvelopeKind.STEM_VOCALS }
-        val vocAt95 = ChoreoGuard.evaluateLaneAt(outVoc, 9.5)
-        assertTrue(vocAt95 > 0.9f, "Song A vocal stem must stay open until outVocalReleaseSec, got $vocAt95")
-        val vocAtRelease = ChoreoGuard.evaluateLaneAt(outVoc, 10.8)
-        assertEquals(0f, vocAtRelease, 1e-4f)
+        val splitRack = assertNotNull(c4Script.vc108Rack)
+        assertEquals(10_200L * fixture.sr / 1000, splitRack.vocalReleaseEndFrame)
+        assertTrue(c4Script.envelopes.none { it.deck == DeckTarget.OUT && it.kind == EnvelopeKind.STEM_VOCALS },
+            "Native graceful release owns the vocal; a second envelope must not cut it early")
 
         // PairPlanner also populates outVocalReleaseSec from lyricsOut
         val req = PlannerRequest(
@@ -255,7 +244,8 @@ class SongALyricAndVc105RackTest {
         val c3 = requireNotNull(RecipeRegistry.builtIn("C3"))
         val c3Base = fixture.plan(c3, DjLevel.CLUB)
         val c3Plan = c3Base.copy(
-            recipeParams = c3Base.recipeParams + mapOf("outVocalReleaseSec" to 10.2, "vocalEntrySec" to 10.4),
+            recipeParams = c3Base.recipeParams + mapOf("clubEngine" to 1.0, "outVocalReleaseSec" to 10.2, "vocalEntrySec" to 10.4),
+            choreography = Vc108Choreography(DjTechnique.ACAPELLA_RIDE, requiresVocalStem = true),
         )
         val allStems = DeckTarget.entries.flatMap { deck ->
             val reg = fixture.region(deck)
@@ -272,14 +262,14 @@ class SongALyricAndVc105RackTest {
                 useNoStemVariant = false,
             ),
         ).value
-        val rack = assertNotNull(c3Script.vc105Rack)
-        val grace = assertNotNull(rack.gracefulRelease, "Full 8-stem vocalRide must activate native gracefulRelease")
-        val dryEnd = maxOf(grace.vocalStartSec + grace.vocalDurationSec, grace.backingEndSec)
+        val rack = assertNotNull(c3Script.vc108Rack)
+        assertTrue(rack.unified)
+        assertEquals(splitRack.vocalReleaseEndFrame, rack.vocalReleaseEndFrame)
         val c3OutGain = c3Script.envelopes.first { it.deck == DeckTarget.OUT && it.kind == EnvelopeKind.GAIN }
-        assertEquals(1f, ChoreoGuard.evaluateLaneAt(c3OutGain, dryEnd), 1e-5f)
+        assertTrue(ChoreoGuard.evaluateLaneAt(c3OutGain, 9.5) > .5f)
         assertEquals(0f, ChoreoGuard.evaluateLaneAt(c3OutGain, 16.0), 1e-4f)
-        assertTrue(c3Script.envelopes.none { it.deck == DeckTarget.OUT && it.kind.isStem })
+        assertTrue(c3Script.envelopes.none { it.deck == DeckTarget.OUT && it.kind == EnvelopeKind.STEM_VOCALS })
         assertTrue(c3Script.envelopes.none { it.deck == DeckTarget.IN && it.kind == EnvelopeKind.STEM_VOCALS })
-        assertTrue(c3Script.envelopes.any { it.deck == DeckTarget.OUT && it.kind == EnvelopeKind.LOW_DB })
+        assertTrue(c3Script.envelopes.none { it.kind == EnvelopeKind.LOW_DB })
     }
 }

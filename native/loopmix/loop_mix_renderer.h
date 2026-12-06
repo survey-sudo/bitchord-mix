@@ -714,7 +714,7 @@ class Renderer {
   std::array<vc105::PhaseNudge, 2> phaseNudge_;
   struct Vc108DeckSample {
     vc108::Stereo dry, vocal, echoSend, hallSend, auxWet, rollReference;
-    float sendPower = 0, legacySendPower = 0, rollWashTail = 0;
+    float sendPower = 0, legacySendPower = 0;
   };
   struct Vc108DeckFx {
     vc108::LR4Isolator isolator;

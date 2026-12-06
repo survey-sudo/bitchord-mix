@@ -499,6 +499,9 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
         override val automixStatus get() = AppSettings.automixStatus
         // FORK-HOOK(mix-inspector): AppSettings exposes the shared feed read-only.
         override val mixInspector get() = AppSettings.mixInspector
+        override val automixEnergy get() = AppSettings.automixEnergy
+        override val canSetMixEnergy get() = true
+        override fun setAutomixEnergy(value: Int) = AppSettings.setAutomixEnergy(value)
         override val smartFadeEnabled get() = AppSettings.smartFadeEnabled
         override val autoMixArtwork get() = AppSettings.autoMixArtwork
         override val smartMixInProgress get() = AppSettings.smartMixInProgress

@@ -166,7 +166,7 @@ class MixStatusDescriberTruthfulnessTest {
     }
 
     @Test
-    fun describeAutomixSurfacesDegradationFromPlacementReasonsInDetail() {
+    fun describeAutomixShowsFrozenEnergyInsteadOfObsoleteLevelDegradation() {
         val outItem = MediaItem.Builder().setMediaId("out-1").build()
         val inItem = MediaItem.Builder().setMediaId("in-2").build()
         val degradedPlan = TransitionPlanV1(
@@ -175,6 +175,7 @@ class MixStatusDescriberTruthfulnessTest {
             outTrackId = "out-1",
             inTrackId = "in-2",
             djLevel = DjLevel.CLUB,
+            mixEnergy = 72,
             geometry = TransitionGeometry.STRAIGHT,
             frozenExitMs = 160_000L,
             frozenEntryMs = 4_000L,
@@ -200,10 +201,8 @@ class MixStatusDescriberTruthfulnessTest {
                 isPlaying = true,
             ),
         )
-        assertTrue(
-            "Expected degraded reason in user-facing detail, got '${status.detail}'",
-            status.detail.contains("Degraded from Festival to Club"),
-        )
+        assertFalse(status.detail.contains("Degraded", ignoreCase = true))
+        assertTrue("Expected frozen energy in '${status.detail}'", status.detail.contains("Energetic · 72"))
     }
 
     private fun runDescriber(

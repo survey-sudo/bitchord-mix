@@ -26,7 +26,7 @@ internal object Vc108AuditionCli {
     fun run(args: Array<String>, output: PrintStream, errors: PrintStream): Int = try {
         val options = cliOptions(args, setOf("help"))
         if ("help" in options) {
-            output.println("AuditionPlanDriver --vc108 --pair-id ID --style SUBTLE|CLUB|FESTIVAL " +
+            output.println("AuditionPlanDriver --vc108 --pair-id ID [--mix-energy 0..100 | --style SUBTLE|CLUB|FESTIVAL] " +
                 "--out-analysis A.json --in-analysis B.json --out-wav A.wav --in-wav B.wav --out-dir DIR " +
                 "[--renderer BIN] [--position-ms MS] [--out-genre GENRE --in-genre GENRE]")
         } else {
@@ -65,11 +65,13 @@ internal object Vc108AuditionCli {
     }
 
     private fun export(options: Map<String, String>) {
-        val allowed = setOf("pair-id", "style", "out-analysis", "in-analysis", "out-wav", "in-wav", "out-dir",
+        val allowed = setOf("pair-id", "style", "mix-energy", "out-analysis", "in-analysis", "out-wav", "in-wav", "out-dir",
             "renderer", "position-ms", "out-genre", "in-genre", "out-synthetic-stems", "in-synthetic-stems", "generation", "recent-techniques")
         require(options.keys.all { it in allowed }) { "Unknown vc108 options: ${options.keys - allowed}" }
         val pairId = options.required("pair-id")
-        val level = DjLevel.valueOf(options.required("style").uppercase())
+        val energy = options["mix-energy"]?.toInt()?.coerceIn(0, 100)
+            ?: defaultEnergyFor(options["style"]?.let { DjLevel.valueOf(it.uppercase()) } ?: DjLevel.SUBTLE)
+        val level = legacyLevelForEnergy(energy)
         val dir = File(options.required("out-dir")).absoluteFile
         val renderer = options["renderer"]?.let { File(it).absoluteFile.also { bin -> require(bin.canExecute()) { "Renderer is not executable: $bin" } } }
         val prepare = TimeSource.Monotonic.markNow()
@@ -97,14 +99,11 @@ internal object Vc108AuditionCli {
         require(out.stems.isEmpty() == incoming.stems.isEmpty()) { "Fixture stems must be supplied for both decks" }
         val request = PlannerRequest(options["generation"]?.toLong() ?: 1, out.analysis, incoming.analysis, djLevel = level,
             positionMs = options["position-ms"]?.toLong() ?: 0, outGenus = options["out-genre"], inGenus = options["in-genre"],
-            preferNoStemVariant = out.stems.isEmpty(),
+            preferNoStemVariant = out.stems.isEmpty(), mixEnergy = energy,
             recentTechniques = options["recent-techniques"]?.split(',')?.map { DjTechnique.valueOf(it) }.orEmpty())
         val portfolio = PairPlanner.planPortfolio(request, BuiltInRecipeCatalog.mergeOverrides(RecipeRegistry.all()))
         writeJsonAtomically(File(dir, "portfolio.json"), auditionJson.encodeToString(TransitionPortfolio.serializer(), portfolio))
-        // vc110: never refuse real music. When the portfolio cannot rank a candidate,
-        // the planner's own musical last resort is rendered instead of refusing the pair.
         val winner = portfolio.winner
-            ?: PairPlanner.planLastResortMusicalExit(request).getOrNull()
             ?: error("Portfolio refused ${portfolio.refusalReason}: ${portfolio.refusalDetail}")
         // One fast native loudness-calibration pass on the winning candidate: p90 deck
         // auto-trim, gentle ENERGY_GAIN and the -1 dBTP ceiling are locked into the plan
@@ -124,7 +123,8 @@ internal object Vc108AuditionCli {
         val planner = calibrated.acousticVerification ?: winner.acousticVerification ?: AcousticMixVerifier.verify(request, winner)
         val actualTechnique = script.archetypeTechnique
         val scorecard = buildJsonObject {
-            put("pairId", pairId); put("djLevel", level.name); put("selectedRecipeId", plan.recipeId)
+            put("pairId", pairId); put("djLevel", plan.djLevel.name); put("mixEnergy", plan.mixEnergy)
+            put("selectedRecipeId", plan.recipeId)
             put("plannedTechnique", winner.choreography?.technique?.name)
             put("archetypeFamily", actualTechnique?.family?.name); put("archetypeTechnique", actualTechnique?.name)
             put("tempoStrategy", if (actualTechnique?.family == DjArchetypeFamily.TEMPO_BRIDGE) actualTechnique.name else plan.geometry.name)

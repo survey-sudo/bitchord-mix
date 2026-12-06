@@ -1,7 +1,9 @@
 package com.music.bitchord.djmix.core.planner.maestro
 
-import com.music.bitchord.djmix.core.contracts.DjLevel
+import com.music.bitchord.djmix.core.contracts.AcousticGate
 import com.music.bitchord.djmix.core.contracts.DjTechnique
+import com.music.bitchord.djmix.core.contracts.MIX_MAX_STRETCH
+import com.music.bitchord.djmix.core.contracts.energyFraction
 import com.music.bitchord.djmix.core.contracts.NativeSessionAdmissionDecision
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.planner.AcousticMixVerifier
@@ -37,10 +39,12 @@ internal object MaestroJointRanker {
         if (candidates.isEmpty() || limit <= 0) return emptyList()
         val recent = AcousticMixVerifier.recentSignatures(request)
         val keys = LayeringHarmony.forPair(request)
+        val incomingArrivals = TrackSignalOps.musicalArrivals(request.inTrack)
+        val outgoingBuildEnds = TrackSignalOps.effectiveBuilds(request.outTrack).map { it.endMs }
         val ranked = candidates.asSequence()
             .filter { plan ->
                 val dropped = if (plan.recipeId in request.excludedRecipeIds) "excluded" else
-                    ForbiddenFxGuard.modeRefusal(request.djLevel, plan.recipeId, plan.choreography?.technique)
+                    ForbiddenFxGuard.transitionRefusal(plan.recipeId, plan.choreography?.technique)
                         ?.let { "guard:" + it.substringBefore(':') }
                 if (dropped != null) trace?.reject(plan, dropped)
                 dropped == null
@@ -63,43 +67,36 @@ internal object MaestroJointRanker {
             .filter { plan ->
                 val decision = NativeSessionAdmissionDecision.of(plan.acousticVerification)
                 if (!decision.admitted) trace?.reject(plan, PlanTrace.verifierCause(decision))
-                decision.admitted
+                val harmonySafe = plan.acousticVerification?.gates?.get(AcousticGate.G6_HARMONY) != false
+                if (!harmonySafe) trace?.reject(plan, "verifier:key-clash")
+                decision.admitted && harmonySafe
             }
-            .map { it to score(request, it, keys) }
+            .map { it to score(request, it, keys, incomingArrivals, outgoingBuildEnds) }
             .sortedWith(compareByDescending<Pair<TransitionPlanV1, CandidateScore>> { it.second.total }
                 .thenByDescending { it.first.overlapDurationMs })
             .toList()
-        return if (request.djLevel == DjLevel.SUBTLE) ranked.take(limit).map { it.first } else {
-            val distinct = ranked.distinctBy { it.first.choreography?.technique?.signatureMove }
-            // Variety applies to tricks, not to the everyday blend a DJ returns to between them,
-            // and never suppresses a recent trick whose intrinsic musical fit beats every fresh
-            // alternative by > 0.06. Positive mode-preference nudges stay out of the variety gate
-            // so evenly well-fitting festival moves still rotate cleanly.
-            // Club returns to the blend between tricks; Festival rotates it like any other move.
-            val everyday = { move: DjTechnique? -> move == DjTechnique.PHRASE_BLEND && request.djLevel == DjLevel.CLUB }
-            val bestFreshFit = distinct.firstOrNull { (plan, _) ->
-                val move = plan.choreography?.technique?.signatureMove
-                move !in recent || everyday(move)
-            }?.second?.fit ?: Double.NEGATIVE_INFINITY
-            distinct.filterNot { (plan, candidateScore) ->
-                val move = plan.choreography?.technique?.signatureMove
-                move in recent && !everyday(move) &&
-                    candidateScore.fit - bestFreshFit <= VARIETY_SCORE_TOLERANCE
-            }
-                .ifEmpty { distinct }
-                .take(limit)
-                .map { it.first }
-        }
+        val distinct = ranked.distinctBy { it.first.choreography?.technique?.signatureMove }
+        val bestFreshFit = distinct.filter { (plan, _) -> plan.choreography?.technique?.signatureMove !in recent }
+            .maxOfOrNull { it.second.fit } ?: Double.NEGATIVE_INFINITY
+        return distinct.filterNot { (plan, candidateScore) ->
+            plan.choreography?.technique?.signatureMove in recent &&
+                candidateScore.fit - bestFreshFit <= VARIETY_SCORE_TOLERANCE
+        }.ifEmpty { distinct }.take(limit).map { it.first }
     }
 
-    private fun score(request: PlannerRequest, plan: TransitionPlanV1, keys: LayeringHarmony?): CandidateScore {
+    private fun score(request: PlannerRequest, plan: TransitionPlanV1, keys: LayeringHarmony?,
+        incomingArrivals: List<Long>, outgoingBuildEnds: List<Long>): CandidateScore {
         val out = request.outTrack
         val incoming = request.inTrack
         val outBar = TrackSignalOps.barDurationMs(out)
         val inBar = TrackSignalOps.barDurationMs(incoming)
         val phraseTolerance = (TrackSignalOps.beatDurationMs(out) / 3).coerceAtLeast(40L)
         val activeStart = plan.outgoingAt(plan.approachMs)
+        val strike = (plan.swapDownbeatMs - plan.frozenExitMs).toDouble()
+        val landsOnDrop = incomingArrivals.any { abs(it - plan.incomingAt(strike)) <= 40 }
+        val resolvesBuild = outgoingBuildEnds.any { abs(it - plan.outgoingAt(strike)) <= 40 }
         val phraseFit = when {
+            landsOnDrop && resolvesBuild -> 1.0
             out.structure.phrases.any { abs(it.timeMs - activeStart) <= phraseTolerance } -> 1.0
             out.downbeatsMs.any { abs(it - activeStart) <= phraseTolerance } -> .72
             else -> .30
@@ -137,63 +134,50 @@ internal object MaestroJointRanker {
         val fold = TempoBridgePlanner.octaveFold(out.bpm, incoming.bpm)
         val nativeGap = if (out.bpm > 1 && incoming.bpm > 1) abs(incoming.bpm * fold / out.bpm - 1) else 0.0
         val stretch = if (plan.choreography?.beatMatched == true || rate != 1.0) abs(rate - 1.0) else nativeGap
-        val tempoFit = (1.0 - stretch / request.djLevel.maxStretch.coerceAtLeast(.01)).coerceIn(0.0, 1.0)
+        val tempoFit = (1.0 - stretch / MIX_MAX_STRETCH).coerceIn(0.0, 1.0)
         val choreography = plan.choreography
         val move = choreography?.technique
-        val highEnergy = (outEnergy ?: .65) >= .62 && (inEnergy ?: .65) >= .62
-        val incomingStrike = plan.incomingAt((plan.swapDownbeatMs - plan.frozenExitMs).toDouble())
-        val landsOnDrop = TrackSignalOps.effectiveDrops(incoming).any { abs(it.timeMs - incomingStrike) <= 40 }
-        val hasEarnedArrival = landsOnDrop ||
-            TrackSignalOps.effectiveDrops(out).any { abs(it.timeMs - plan.frozenExitMs) <= 4 * outBar }
-        val restrained = when {
-            ridesVocal -> .22
-            request.djLevel == DjLevel.SUBTLE && choreography?.tempoGlide != null &&
-                TempoBridgePlanner.octaveFold(out.bpm, incoming.bpm) != 1.0 -> .30
-            request.djLevel == DjLevel.SUBTLE && move == DjTechnique.VELVET_BLEND &&
-                TempoBridgePlanner.isWideGap(out.bpm, incoming.bpm) && rate == 1.0 -> .30
-            request.djLevel == DjLevel.SUBTLE && harmony < .4 -> if (choreography?.harmonicWash == true) .19 else -.08
-            request.djLevel == DjLevel.SUBTLE && move == DjTechnique.VELVET_BLEND -> .16
-            request.djLevel != DjLevel.SUBTLE && move == DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE ->
-                if (TempoBridgePlanner.sharedGlide(out.bpm, incoming.bpm, request.djLevel) != null) -.20 else .20
-            // At Club the beat-matched phrase blend is the default move; a special move must earn
-            // its place on the song evidence (it also edges out the near-cut ratio bridge).
-            request.djLevel == DjLevel.CLUB && move == DjTechnique.PHRASE_BLEND -> .22
-            // Festival: the Loop Roll slam is the tool for tempos nothing can blend, never the
-            // default. Owner telemetry (vc124): it fired on 12 of 16 Festival mixes.
-            request.djLevel == DjLevel.FESTIVAL && move == DjTechnique.LOOP_ROLL_DROP_SLAM ->
-                if (TempoBridgePlanner.sharedGlide(out.bpm, incoming.bpm, request.djLevel) == null &&
-                    TempoBridgePlanner.ratioBridge(out.bpm, incoming.bpm) == null) 0.0 else -.20
-            request.djLevel == DjLevel.FESTIVAL && move == DjTechnique.DROP_SWAP && landsOnDrop -> .20
-            request.djLevel == DjLevel.FESTIVAL && harmony < .55 && choreography?.melodySwap == true &&
-                move in setOf(DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE, DjTechnique.STAGGERED_STEM_SHUFFLE) -> .18
-            request.djLevel == DjLevel.FESTIVAL && move?.festivalRecipeId == plan.recipeId &&
-                choreography.beatMatched -> .08
-            // Below earned peak moves (.18/.20), above unearned ones: the blend between tricks.
-            request.djLevel == DjLevel.FESTIVAL && move == DjTechnique.PHRASE_BLEND -> .10
-            request.djLevel == DjLevel.SUBTLE && move?.family == com.music.bitchord.djmix.core.contracts.DjArchetypeFamily.FESTIVAL_PEAK_DROP -> -.22
-            request.djLevel == DjLevel.CLUB && move in setOf(DjTechnique.LOOP_ROLL_DROP_SLAM, DjTechnique.RISER_BUILD_DROP) ->
-                if (highEnergy && hasEarnedArrival) 0.0 else -.18
-            request.djLevel == DjLevel.FESTIVAL && move?.family == com.music.bitchord.djmix.core.contracts.DjArchetypeFamily.FESTIVAL_PEAK_DROP ->
-                if (highEnergy && hasEarnedArrival) .08 else -.08
-            request.djLevel == DjLevel.SUBTLE && move in setOf(DjTechnique.VELVET_BLEND, DjTechnique.MUFFLE_FILTER_OPEN,
-                DjTechnique.DUB_ECHO_FREEZE) -> .05
+        val songFit = when {
+            ridesVocal -> .08
+            move == DjTechnique.LOOP_ROLL_DROP_SLAM && choreography.tempoGlide != null && !landsOnDrop -> -.10
+            move == DjTechnique.DOUBLE_DROP && landsOnDrop -> .05
+            landsOnDrop && resolvesBuild -> .04
+            move == DjTechnique.PHRASE_BLEND -> .04
             else -> 0.0
         }
         val acoustic = plan.acousticVerification?.qualityScore ?: .5
-        val compactPenalty = if (request.djLevel != DjLevel.SUBTLE)
-            .10 * (1.0 - ((plan.overlapDurationMs - plan.approachMs) / (4 * outBar)).coerceIn(0.0, 1.0)) else 0.0
-        val laterVocalEntry = request.djLevel == DjLevel.CLUB && inVocal > .55f && !landsOnDrop &&
+        val compactPenalty = .10 * (1.0 - ((plan.overlapDurationMs - plan.approachMs) / (4 * outBar)).coerceIn(0.0, 1.0))
+        val laterVocalEntry = inVocal > .55f && !landsOnDrop &&
             plan.frozenEntryMs > maxOf(incoming.silentIntroEndMs, incoming.recommendedCueInMs)
         val entryCost = if (laterVocalEntry) .12 * (TrackSignalOps.vocalAtMs(incoming,
             plan.frozenEntryMs + 2 * inBar) ?: 0f) else 0.0
-        val cleanSectionArrival = request.djLevel != DjLevel.SUBTLE && incoming.structure.sections.any {
+        val cleanSectionArrival = incoming.structure.sections.any {
             abs(it.startMs - plan.frozenEntryMs) <= 40 && it.energy >= .60f &&
                 (TrackSignalOps.vocalAtMs(incoming, it.startMs) ?: 0f) < .4f
         }
         val fit = acoustic * .30 + phraseFit * .18 + vocalProtection * .20 + harmony * .12 +
-            energyContinuity * .10 + tempoFit * .10 + restrained.coerceAtMost(0.0) +
+            energyContinuity * .10 + tempoFit * .10 + songFit +
             plan.tasteAdjustment - compactPenalty - entryCost +
-            if (cleanSectionArrival) .09 else 0.0
-        return CandidateScore(total = fit + restrained.coerceAtLeast(0.0), fit = fit)
+            if (cleanSectionArrival || landsOnDrop && resolvesBuild) .06 else 0.0
+        val earnedPeak = landsOnDrop || (move == DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE) ||
+            (move == DjTechnique.LOOP_ROLL_DROP_SLAM && choreography.nativeDrop) ||
+            (move?.isStemDependentMove == true && plan.requiredStems.isNotEmpty())
+        val repeatedBlend = request.recentTechniques.lastOrNull() == DjTechnique.PHRASE_BLEND
+        return CandidateScore(total = fit + styleTilt(request.mixEnergy, move, earnedPeak, repeatedBlend), fit = fit)
+    }
+
+    internal fun styleTilt(energy: Int, move: DjTechnique?, earnedPeak: Boolean, repeatedBlend: Boolean = false): Double {
+        val setting = energyFraction(energy)
+        val bias = .055 * (2 * setting - 1)
+        return when (move) {
+            DjTechnique.PHRASE_BLEND -> .055 - .080 * setting - if (repeatedBlend) .030 * setting else 0.0
+            DjTechnique.VELVET_BLEND, DjTechnique.LR4_BASS_SWAP, DjTechnique.MUFFLE_FILTER_OPEN,
+            DjTechnique.LOOP_EXTEND_RIDE, DjTechnique.HOOK_INTERPOLATION_TEASE -> -bias * .8
+            DjTechnique.DROP_SWAP, DjTechnique.DOUBLE_DROP, DjTechnique.RISER_BUILD_DROP,
+            DjTechnique.LOOP_ROLL_DROP_SLAM, DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE,
+            DjTechnique.STEM_MASHUP_VOCAL_OVER, DjTechnique.STAGGERED_STEM_SHUFFLE,
+            DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE, DjTechnique.ACAPELLA_RIDE -> if (earnedPeak) bias else 0.0
+            else -> 0.0
+        }
     }
 }

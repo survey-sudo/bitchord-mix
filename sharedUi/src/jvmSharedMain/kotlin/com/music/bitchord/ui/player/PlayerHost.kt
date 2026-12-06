@@ -318,6 +318,9 @@ interface PlayerSettingsSource {
     val automixStatus: StateFlow<com.music.bitchord.playback.smart.AutomixStatus?>
     // FORK-HOOK(mix-inspector): default absent for desktop hosts that do not publish this feed.
     val mixInspector: StateFlow<MixInspectorState?> get() = noMixInspector
+    val automixEnergy: StateFlow<Int> get() = defaultMixEnergy
+    val canSetMixEnergy: Boolean get() = false
+    fun setAutomixEnergy(value: Int) = Unit
     val smartFadeEnabled: StateFlow<Boolean>
     val autoMixArtwork: StateFlow<AutoMixArtworkPreferences> get() = defaultAutoMixArtwork
     /** True only while an analysed Automix transition is audibly mixing two tracks. */
@@ -347,6 +350,7 @@ internal val PlayerSettings: PlayerSettingsSource
     get() = PlayerPlatform.host.settings
 
 private val defaultAutoMixArtwork: StateFlow<AutoMixArtworkPreferences> = MutableStateFlow(AutoMixArtworkPreferences())
+private val defaultMixEnergy: StateFlow<Int> = MutableStateFlow(0)
 private val noMixInspector: StateFlow<MixInspectorState?> = MutableStateFlow<MixInspectorState?>(null).asStateFlow()
 
 /** The lyric offset sheet's range, in milliseconds either way. */
