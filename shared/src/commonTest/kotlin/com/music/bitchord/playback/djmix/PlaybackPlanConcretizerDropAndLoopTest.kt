@@ -88,6 +88,80 @@ class PlaybackPlanConcretizerDropAndLoopTest {
         assertClubEngineClock(140.0, 150.0, CoreDjLevel.FESTIVAL, SharedDjLevel.FESTIVAL, DjTechnique.PHRASE_BLEND)
     }
 
+    @Test fun vc128NativeMetricBridgeKeepsItsFrozenEventAfterFinalRateTransforms() {
+        // Owner bundle plan-22-F10: the nominal OUT integral at 22.405 s
+        // is 157050.668 ms, 15.668 MILLISECONDS past the chosen beat.
+        val outgoing = legacyTrack("out", 148.14814814814773)
+        val incoming = legacyTrack("in", 96.0)
+        val move = Vc108Choreography(DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE,
+            outgoingRate = .9720000000000028, approachSeconds = 9.072,
+            echoBeats = 1.5f, bassSwap = false, beatMatched = false, harmonicWash = true, nativeDrop = true)
+        // Also retain an explicitly declared off-grid pickup, without snapping
+        // it to the nearby 13145 ms beat during execution.
+        for (inEvent in listOf(13_145.0, 13_172.0)) {
+            val frozen = TransitionPlanV1(planId = "vc128-f10", generation = 22, outTrackId = "out", inTrackId = "in",
+                djLevel = CoreDjLevel.FESTIVAL, geometry = TransitionGeometry.STRAIGHT,
+                frozenExitMs = 135_146, frozenEntryMs = 12_520, swapDownbeatMs = 157_551,
+                overlapDurationMs = 23_030, barDurationMs = 1667, recipeId = "F10", recipeName = "Polyrhythmic Drop Bridge",
+                recipeParams = mapOf("clubEngine" to 1.0, "incomingHoldSec" to 21.78, "incomingBeatSec" to .625,
+                    MusicalEventAlignment.OUT_SOURCE_MS to 157_035.0, MusicalEventAlignment.IN_SOURCE_MS to inEvent),
+                choreography = move)
+            val input = PlaybackPlanConcretizer.Input(outAnalysis = outgoing, inAnalysis = incoming,
+                outId = "out", inId = "in", sampleRate = sampleRate, djLevel = SharedDjLevel.FESTIVAL,
+                preferStraight = true, outSongMap = null, inSongMap = null, sungOut = null, sungIn = null,
+                positionSec = 120.0, albumOrder = false, stemsExpected = false)
+            val config = PlaybackChoreoPreparation.Configuration(true, true, true, 1L, geometryLevel = input.djLevel)
+            val concrete = assertNotNull(PlaybackPlanConcretizer.buildConcreteFromPlanV1(frozen, input, 240.0, 240.0,
+                config, PlaybackChoreoPreparation.History(emptyList(), emptyList())))
+            val plan = assertNotNull(concrete.plan)
+            val clock = LoopMix.Clock(plan)
+            val stop = PlaybackChoreoPreparation.outgoingStopAt(plan, clock)
+            val bounds = PlaybackGeometryQualification.decodeRequirements(plan, sampleRate, outgoing, incoming,
+                concrete.straightRateMode, input.djLevel)
+            val knots = PlaybackDeckGeometry.buildDeckKnots(plan, clock, sampleRate, outgoing, incoming,
+                stop > clock.releaseAt, stop, move.outgoingRate, concrete.straightRateMode, input.djLevel)
+            assertEquals(GridSource.CLOCK, knots.outGridSource)
+            assertEquals(GridSource.CLOCK, knots.inGridSource)
+            val outRegion = region(bounds.outFrom, bounds.outTo)
+            val inRegion = region(bounds.inFrom, bounds.inTo)
+            val raw = CanonicalGeometryBuilder.canonicalGeometry(plan, clock, knots, outRegion, inRegion,
+                sampleRate, 1f, true, stop)
+            val before = MusicalEventAlignment.evaluate(frozen, raw, sampleRate)
+            assertEquals(15.668, assertNotNull(before.outgoingErrorMs), .001)
+            assertFalse(before.aligned)
+
+            val geometry = RecipeInterpreter.freezeVc108DeckRates(frozen, raw, sampleRate)
+            assertFalse(geometry.out.trackedBeatKnots, "event identity must not counterfeit a tracked beat grid")
+            val aligned = MusicalEventAlignment.evaluate(frozen, geometry, sampleRate)
+            assertTrue(aligned.aligned)
+            assertEquals(0.0, assertNotNull(aligned.outgoingErrorMs), 1000.0 / sampleRate)
+            assertEquals(0.0, assertNotNull(aligned.incomingErrorMs), 1000.0 / sampleRate)
+            assertEquals(135_146.0, assertNotNull(MusicalEventAlignment.sourceAt(geometry.out, 0.0, sampleRate)), .001)
+            assertEquals(12_520.0, assertNotNull(MusicalEventAlignment.sourceAt(geometry.inbound, 21_780.0, sampleRate)), .001)
+            // The event's phase survives release and the incoming solo landing;
+            // the source never jumps back to the nominal pre-anchor clock.
+            assertEquals(157_035.0 + 625 * move.outgoingRate,
+                assertNotNull(MusicalEventAlignment.sourceAt(geometry.out, 23_030.0, sampleRate)), .001)
+            for (at in listOf(23_030.0, 24_030.0, geometry.handoverMixSec * 1000)) {
+                assertEquals(inEvent + at - 22_405.0,
+                    assertNotNull(MusicalEventAlignment.sourceAt(geometry.inbound, at, sampleRate)), .001)
+            }
+            val (outRef, inRef) = CanonicalGeometryBuilder.canonicalRegionRefs("out", "in", outRegion, inRegion, sampleRate, geometry)
+            val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(RecipeInterpreter.compileFrozen(
+                assertNotNull(concrete.frozenRecipe), frozen, geometry, outRef, inRef, useNoStemVariant = true)).value
+            assertIs<MixOutcome.Ok<TransitionScriptV1>>(ScriptExecutionGuard.validateFrozen(script, frozen))
+            // Move only the event knot by 35 ms: neighbouring segments stay
+            // inside the deck-rate envelope, so the frozen event identity is
+            // the wrong part and the event guard is what must refuse it.
+            val strikeFrame = (frozen.swapDownbeatMs - frozen.frozenExitMs) / 1000.0 * sampleRate
+            val shifted = geometry.copy(out = geometry.out.copy(knotPositions = geometry.out.knotPositions.mapIndexed { i, p ->
+                p + if (abs(geometry.out.knotFrames[i] - strikeFrame) < 1e-6) .035 * sampleRate else 0.0
+            }))
+            val refusal = assertIs<MixOutcome.Refused>(ScriptExecutionGuard.validateFrozen(script.copy(renderGeometry = shifted), frozen))
+            assertTrue(refusal.detail.orEmpty().startsWith("frozen_strike_source_mismatch"), "$refusal")
+        }
+    }
+
     @Test fun foldedNativeDriftingGridsSurviveEightAndSixteenBarBlends() {
         for (bars in listOf(8, 16)) for (inBeat in listOf(.25, 1.0)) {
             val release = bars * 2.0 + 2.0
@@ -268,7 +342,8 @@ class PlaybackPlanConcretizerDropAndLoopTest {
         val frozen = TransitionPlanV1(planId = "teaser", generation = 1, outTrackId = "out", inTrackId = "in",
             djLevel = CoreDjLevel.FESTIVAL, geometry = TransitionGeometry.STRAIGHT, frozenExitMs = 60_000,
             frozenEntryMs = 500, swapDownbeatMs = 66_000, overlapDurationMs = 8_000, barDurationMs = 2_400,
-            recipeId = "F11", recipeName = "F11", recipeParams = mapOf("clubEngine" to 1.0, "incomingHoldSec" to .5),
+            recipeId = "F11", recipeName = "F11", recipeParams = mapOf("clubEngine" to 1.0, "incomingHoldSec" to .5,
+                MusicalEventAlignment.OUT_SOURCE_MS to 66_000.0, MusicalEventAlignment.IN_SOURCE_MS to 4_000.0),
             choreography = move)
         val out = LoopMix.Pick(60.0, 60.0, 0, .5, 120.0, 0.0, LoopMix.Check.MASK)
         val inn = out.copy(loopStart = .5, loopEnd = .5)
@@ -304,6 +379,9 @@ class PlaybackPlanConcretizerDropAndLoopTest {
         val refused = assertIs<MixOutcome.Refused>(compile(tooShort))
         assertEquals("in_loop_or_handover_pcm_incomplete", refused.detail)
         val geometry = assertNotNull(assertIs<MixOutcome.Ok<TransitionScriptV1>>(compile(shortened)).value.renderGeometry)
+        assertEquals(1_500.0, assertNotNull(MusicalEventAlignment.sourceAt(geometry.inbound, 4_000.0, sampleRate)), .001,
+            "final event anchoring must preserve the physical loop END release")
+        assertEquals(4_000.0, assertNotNull(MusicalEventAlignment.sourceAt(geometry.inbound, 6_000.0, sampleRate)), .001)
         assertEquals(requiredIn, geometry.handoverTrackSec + .025 - .250, 2.0 / sampleRate)
         assertTrue(geometry.handoverMixSec < timing.landingTailEndSec!!)
     }

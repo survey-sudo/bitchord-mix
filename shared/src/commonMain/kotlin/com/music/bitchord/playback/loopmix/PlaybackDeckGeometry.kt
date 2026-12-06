@@ -1,7 +1,6 @@
 package com.music.bitchord.playback.loopmix
 
 import com.music.bitchord.djmix.core.contracts.TempoGlideCurve
-import com.music.bitchord.djmix.core.planner.MusicalEventAlignment
 import com.music.bitchord.playback.djmix.StraightRateMode
 import com.music.bitchord.playback.djmix.StraightRatePolicy
 import com.music.bitchord.playback.smart.LoopMix
@@ -287,28 +286,21 @@ object PlaybackDeckGeometry {
         val inStep = pulse * incomingPulses
         val inTracked = tracked(timing.trackIncomingBeats && timing.incomingLoopSource == null, inAnalysis,
             false, hold, inStep, plan.inn.beatSec, inCue)
-        val frozen = timing.frozenPlan
-        val strike = frozen?.let { (it.swapDownbeatMs - it.frozenExitMs) / 1000.0 }
-        fun anchored(tracked: Map<Double, Double>, key: String, looped: Boolean): Map<Double, Double> {
-            val target = frozen?.recipeParams?.get(key)?.div(1000.0) ?: return tracked
-            if (looped || strike == null || strike !in approach..release) return tracked
-            return tracked.filterKeys { abs(it - strike) > .002 }.toMutableMap().also { it[strike] = target }
-        }
-        val outAnchored = anchored(outTracked, MusicalEventAlignment.OUT_SOURCE_MS, timing.outgoingLoopSource != null)
-        val inAnchored = anchored(inTracked, MusicalEventAlignment.IN_SOURCE_MS, timing.incomingLoopSource != null)
         fun times(original: List<Double>, tracked: Map<Double, Double>, start: Double): List<Double> =
             ((if (tracked.isEmpty()) original else original.filter { it <= start || it >= release }) +
                 tracked.keys + listOf(start, release)).distinct().sorted()
-        val out = times(outTimes, outAnchored, approach)
-        val inbound = times(inTimes, inAnchored, hold)
-        val outResidual = (outAnchored[release] ?: outNominal(release)) - outNominal(release)
-        val inResidual = (inAnchored[release] ?: inNominal(release)) - inNominal(release)
+        // Frozen event anchors are installed after the final rate/loop transforms
+        // in RecipeInterpreter, independently of tracked-grid qualification.
+        val out = times(outTimes, outTracked, approach)
+        val inbound = times(inTimes, inTracked, hold)
+        val outResidual = (outTracked[release] ?: outNominal(release)) - outNominal(release)
+        val inResidual = (inTracked[release] ?: inNominal(release)) - inNominal(release)
         return DeckKnots(
             out.map { it * sampleRate }.toDoubleArray(), out.map {
-                outAnchored[it] ?: (outNominal(it) + if (it > release) outResidual else 0.0)
+                outTracked[it] ?: (outNominal(it) + if (it > release) outResidual else 0.0)
             }.toDoubleArray(),
             inbound.map { it * sampleRate }.toDoubleArray(), inbound.map {
-                inAnchored[it] ?: (inNominal(it) + if (it > release) inResidual else 0.0)
+                inTracked[it] ?: (inNominal(it) + if (it > release) inResidual else 0.0)
             }.toDoubleArray(),
             if (outTracked.isEmpty()) GridSource.CLOCK else GridSource.TRACKED,
             if (inTracked.isEmpty()) GridSource.CLOCK else GridSource.TRACKED,

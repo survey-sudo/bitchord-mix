@@ -2,6 +2,7 @@ package com.music.bitchord.djmix.core.recipes
 
 import com.music.bitchord.djmix.core.contracts.Vc109AutomationLane
 import com.music.bitchord.djmix.core.contracts.Vc109LaneKind
+import com.music.bitchord.djmix.core.planner.MusicalEventAlignment
 
 import com.music.bitchord.djmix.core.contracts.AbruptnessClass
 import com.music.bitchord.djmix.core.contracts.AudioRegionRef
@@ -248,22 +249,46 @@ object RecipeInterpreter {
         val hold = ((move.incomingLoopStartMixSec ?: plan.recipeParams["incomingHoldSec"] ?: 0.0) * sampleRate).roundToLong().toDouble()
         val rampEnd = (move.approachSeconds * sampleRate).roundToLong().toDouble()
         val release = (plan.overlapDurationMs / 1000.0 * sampleRate).roundToLong().toDouble()
+        val strike = ((plan.swapDownbeatMs - plan.frozenExitMs) / 1000.0 * sampleRate).roundToLong().toDouble()
+        fun eventFrame(deck: DeckRenderSetupV1, key: String, start: Double, loopStart: Double?): Double? =
+            strike.takeIf { plan.recipeParams[key]?.isFinite() == true && it > start && it <= release &&
+                loopStart == null && deck.loopEndFrame <= deck.loopStartFrame }
+        val outEvent = eventFrame(geometry.out, MusicalEventAlignment.OUT_SOURCE_MS, rampEnd, move.outgoingLoopStartSec)
+        val inEvent = eventFrame(geometry.inbound, MusicalEventAlignment.IN_SOURCE_MS, hold, move.incomingLoopStartSec)
+        fun pinEvent(deck: DeckRenderSetupV1, frames: List<Double>, positions: List<Double>,
+            event: Double?, start: Double, key: String): List<Double> {
+            if (event == null) return positions
+            val index = frames.indexOf(event)
+            if (index < 0) return positions
+            val target = (plan.recipeParams.getValue(key) / 1000.0 - deck.regionStartSec) * sampleRate
+            val residual = target - positions[index]
+            // Event identity is not tracked-grid status. Apply it to the final
+            // source clock, preserving the cue/hold and carrying phase through
+            // release/landing. A lone strike knot followed by nominal positions
+            // would immediately undo the correction. Physical loops retain their
+            // cycle/release mapping and are checked, never re-anchored here.
+            return positions.mapIndexed { i, position ->
+                val u = ((frames[i] - start) / (event - start)).coerceIn(0.0, 1.0)
+                position + residual * (0.5 - 0.5 * cos(PI * u))
+            }
+        }
         fun sampleKnots(frames: List<Double>, endpoint: Double): List<Double> {
             val last = endpoint.roundToLong()
             return frames.map { it.roundToLong() }.filter { it in 0..last }.distinct().sorted()
                 .map { if (it == last) endpoint else it.toDouble() }
         }
-        val outFrames = sampleKnots(geometry.out.knotFrames + listOfNotNull(rampEnd, release,
+        val outFrames = sampleKnots(geometry.out.knotFrames + listOfNotNull(rampEnd, release, outEvent,
             move.outgoingLoopStartMixSec?.let { (it * sampleRate).roundToLong().toDouble() },
             move.outgoingLoopReleaseMixSec?.let { (it * sampleRate).roundToLong().toDouble() }), geometry.out.knotFrames.last())
         val outNominal = outFrames.map { frame ->
             val rampAdvance = TempoGlideCurve.advance(1.0, move.outgoingRate, rampEnd, frame)
             outStart + rampAdvance + (frame - rampEnd).coerceAtLeast(0.0) * move.outgoingRate
         }
-        val outPositions = if (move.outgoingLoopStartSec == null && move.bedCarry == null &&
+        val outMapped = if (move.outgoingLoopStartSec == null && move.bedCarry == null &&
             (!clubEngine || ClubEngineCurves(plan, move).loopFx() == null))
             preserveTrackedOverlap(geometry.out, outFrames, outNominal, rampEnd, release, move.outgoingRate, sampleRate)
         else outNominal
+        val outPositions = pinEvent(geometry.out, outFrames, outMapped, outEvent, rampEnd, MusicalEventAlignment.OUT_SOURCE_MS)
         val settle = (settleEndFrame(plan, move, sampleRate, geometry.inbound.knotFrames.last()) - release).coerceAtLeast(0.0)
         // A correction larger than 20ms must not reverse the source clock in
         // its first 20ms segment. Spread it over enough advancing source audio.
@@ -277,8 +302,8 @@ object RecipeInterpreter {
         } else null
         val nudgeFrames = if (teaserAdvance == null) move.incomingSourceNudgeMs * sampleRate / 1000.0 else 0.0
         val nudgeRamp = maxOf(sampleRate * .020, kotlin.math.abs(nudgeFrames) * 10 / move.incomingRate)
-        val inFrames = if (clubEngine || settle > 0.0) sampleKnots(geometry.inbound.knotFrames +
-            listOfNotNull(hold, release, release + settle, teaserRelease,
+        val inFrames = if (clubEngine || settle > 0.0 || inEvent != null) sampleKnots(geometry.inbound.knotFrames +
+            listOfNotNull(hold, release, release + settle, teaserRelease, inEvent,
                 (hold + nudgeRamp).takeIf { nudgeFrames != 0.0 }), geometry.inbound.knotFrames.last())
             else geometry.inbound.knotFrames
         val inNominal = inFrames.map { frame ->
@@ -293,9 +318,10 @@ object RecipeInterpreter {
             val nudge = -nudgeFrames * ((frame - hold) / nudgeRamp).coerceIn(0.0, 1.0)
             (if (teaserAdvance != null) inLoopStart!!.toDouble() else inStart) + during + advance + after - glideTime + nudge
         }
-        val inPositions = if (teaserAdvance == null && move.incomingLoopStartSec == null && nudgeFrames == 0.0)
+        val inMapped = if (teaserAdvance == null && move.incomingLoopStartSec == null && nudgeFrames == 0.0)
             preserveTrackedOverlap(geometry.inbound, inFrames, inNominal, hold, release, move.incomingRate, sampleRate)
         else inNominal
+        val inPositions = pinEvent(geometry.inbound, inFrames, inMapped, inEvent, hold, MusicalEventAlignment.IN_SOURCE_MS)
         fun positionAt(frames: List<Double>, positions: List<Double>, mixSec: Double): Double {
             val at = (mixSec * sampleRate).roundToLong().toDouble()
             val upper = frames.indexOfFirst { it >= at }.coerceAtLeast(1)
