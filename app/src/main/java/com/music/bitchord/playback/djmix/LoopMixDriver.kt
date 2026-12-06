@@ -341,7 +341,9 @@ internal class LoopMixDriver(
         val heardInSecRaw = runCatching { session.renderer.heard(LoopMixRenderer.IN) }.getOrNull()
         val heardValidSec = heardInSecRaw?.takeIf { it.isFinite() && it != 0.0 &&
             it >= session.plan.inn.loopStart - 0.05 }
-        val targetSec = session.handoverTrack + (m!! - session.handoverMixSec)
+        // P1 #3: cleanup target uses the same limiter-compensated geometry as
+        // LoopMixSession.incomingTrackNow (handoverTrack + mix offset - limiter).
+        val targetSec = session.handoverTrack + (m!! - session.handoverMixSec) - session.limiterLatencySec
         val targetMs = (targetSec * 1000).roundToLong()
         host.handoverExpectedMs = expectedHandoverMs
         host.handoverHeardMs = heardValidSec?.let { (it * 1000).roundToLong() } ?: -1L
@@ -349,9 +351,14 @@ internal class LoopMixDriver(
         val driftMs = incomingNow?.let { ((targetSec - it) * 1000).roundToLong() }
         val playerDriftMs = targetMs - into!!.currentPosition
         val clockDrifted = driftMs != null && abs(driftMs) > 150L
-        // A restarted AudioTrack can briefly publish an old timestamp even when
-        // ExoPlayer has caught up. Seek only when both clocks confirm real drift.
-        val recoverySeek = !wasIncomingStarted || (clockDrifted && abs(playerDriftMs) > 150L)
+        val playerDrifted = abs(playerDriftMs) > 150L
+        // P1 #3: a restarted AudioTrack can briefly publish an old timestamp even
+        // when ExoPlayer has caught up. Seek only when both clocks confirm real
+        // drift in the SAME direction (same sign): opposite signs contradict and
+        // must not seek (e.g. sink +500ms vs Exo -500ms).
+        val sameDirection = driftMs != null &&
+            ((driftMs > 0L && playerDriftMs > 0L) || (driftMs < 0L && playerDriftMs < 0L))
+        val recoverySeek = !wasIncomingStarted || (clockDrifted && playerDrifted && sameDirection)
         if (recoverySeek) {
             val reason = if (wasIncomingStarted) "loop-handover-drift-recovery" else "loop-handover-unstarted-recovery"
             host.lastCompleteReason = reason
@@ -385,9 +392,18 @@ internal class LoopMixDriver(
         if (m >= session.clock.releaseAt) AutoMixVisualFeed.complete(host.visualGeneration)
         state.loopAlignJob?.cancel()
         state.loopAlignJob = null
-        // Seeking invalidates the sink snapshot above. Read the player's new
-        // position; also use it when the sink timestamp alone proved stale.
-        val alignedNow = if (recoverySeek || clockDrifted) into.currentPosition / 1000.0 else incomingNow
+        // P1 #3: after a seek the player sits on the target by construction;
+        // recording its position fabricates a near-zero aligned error. Only a
+        // sink timestamp measures presented alignment, so recovery seeks and
+        // large contradictory clocks leave alignment unmeasured (NaN sentinel,
+        // reported as phase-unmeasured by verify). A stale sink alone (player
+        // already at target, no seek) still falls back to the player position.
+        val contradictory = clockDrifted && playerDrifted && !sameDirection
+        val alignedNow = when {
+            recoverySeek || contradictory -> null
+            clockDrifted -> into.currentPosition / 1000.0
+            else -> incomingNow
+        }
         if (alignedNow != null) session.recordAligned(alignedNow - targetSec)
         Log.d(
             TAG,

@@ -551,6 +551,10 @@ class PairPreparer(
             ?: this@PairPreparer.separateStems(trackId, left, right, sampleRate, regionStartSec, shouldAbort)?.also {
                 canonicalResources.putStems(trackId, it)
             }
+        // P1 #8: cache-only (no inference). Validated coverage for exact required
+        // windows is counted by StemWindowPlanner before the CPU compute gate.
+        override fun cachedStems(trackId: String, sampleRate: Int, startSec: Double, endSec: Double): StemSet? =
+            canonicalResources.stems(trackId, sampleRate, startSec, endSec)
         override fun publishIfCurrent(gen: Long, transform: (PreparedPair) -> PreparedPair) {
             this@PairPreparer.publishIfCurrent(gen, transform)
         }
@@ -1402,14 +1406,35 @@ class PairPreparer(
     }
 
     /** The selector's view of an already-prepared pair, for a remix feasibility probe. */
-    private fun liveStemsExpected(request: PrepRequest): Boolean =
-        !request.preferNoStemVariant && canUseStems() && AutomixV2Choreo.useStems &&
+    private fun liveStemsExpected(request: PrepRequest, current: PreparedPair? = null): Boolean {
+        // P1 #8: validated cached coverage counts (cache-only, never inference),
+        // so CPU-only devices can reuse adjacent cached stems. The CPU compute
+        // gate applies strictly on cache misses; a miss keeps the dry fallback.
+        // The probe shares StemWindowPlanner's candidate-zone windows.
+        val holdsValidated = current != null && (current.outStems != null || current.inStems != null)
+        val cachedProbe = runCatching {
+            val rate = request.sampleRate.coerceAtLeast(1)
+            val outDur = request.outTrack.durationSec.takeIf { it.isFinite() && it > 1.0 }
+                ?: analysisFor(request.outTrack.id).duration
+            val inDur = request.inTrack.durationSec.takeIf { it.isFinite() && it > 1.0 }
+                ?: analysisFor(request.inTrack.id).duration
+            StemWindowPlanner.hasCachedCoverage(
+                canonicalResources::stems, request.outTrack.id, rate, outDur,
+                analysisFor(request.outTrack.id), isOutgoing = true,
+            ) || StemWindowPlanner.hasCachedCoverage(
+                canonicalResources::stems, request.inTrack.id, rate, inDur,
+                analysisFor(request.inTrack.id), isOutgoing = false,
+            )
+        }.getOrDefault(false)
+        return !request.preferNoStemVariant && (canUseStems() || holdsValidated || cachedProbe) &&
+            AutomixV2Choreo.useStems &&
             ChoreoCaps.has(capabilities(), ChoreoCaps.STEMS)
+    }
 
     private fun planInput(request: PrepRequest, current: PreparedPair): PlanInput {
         val outA = current.outAnalysis ?: analysisFor(request.outTrack.id)
         val inA = current.inAnalysis ?: analysisFor(request.inTrack.id)
-        val stemsExpected = liveStemsExpected(request)
+        val stemsExpected = liveStemsExpected(request, current)
         return PlanInput(
             outTrack = request.outTrack,
             inTrack = request.inTrack,

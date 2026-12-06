@@ -163,10 +163,17 @@ object RecipeInterpreter {
         return positions
     }
 
-    fun freezeVc108DeckRates(plan: TransitionPlanV1, geometry: RenderGeometryV1, sampleRate: Int): RenderGeometryV1 {
-        val move = plan.choreography ?: return extendLandingTail(plan, geometry, sampleRate)
+    fun freezeVc108DeckRates(plan: TransitionPlanV1, geometry: RenderGeometryV1, sampleRate: Int): RenderGeometryV1 =
+        freezeVc108DeckRates(plan, geometry, sampleRate, includeLandingTail = true)
+
+    fun freezeVc108DeckRates(
+        plan: TransitionPlanV1, geometry: RenderGeometryV1, sampleRate: Int, includeLandingTail: Boolean,
+    ): RenderGeometryV1 {
+        fun withLanding(geometry: RenderGeometryV1) =
+            if (includeLandingTail) extendLandingTail(plan, geometry, sampleRate) else geometry
+        val move = plan.choreography ?: return withLanding(geometry)
         val clubEngine = plan.recipeParams["clubEngine"] == 1.0
-        if (!clubEngine && move.family != DjArchetypeFamily.TEMPO_BRIDGE) return extendLandingTail(plan, geometry, sampleRate)
+        if (!clubEngine && move.family != DjArchetypeFamily.TEMPO_BRIDGE) return withLanding(geometry)
         if ((geometry.out.loopEndFrame > geometry.out.loopStartFrame && move.outgoingLoopStartSec == null) ||
             (geometry.inbound.loopEndFrame > geometry.inbound.loopStartFrame && move.incomingLoopStartSec == null) ||
             geometry.out.knotFrames.size < 2 || geometry.inbound.knotFrames.size < 2 ||
@@ -254,7 +261,7 @@ object RecipeInterpreter {
         val handoverTrackSec = geometry.inbound.regionStartSec + inHandover / sampleRate
         val riserStopSec = if (clubEngine) ClubEngineCurves(plan, move).takeIf { it.tensionDrop }
             ?.let { maxOf(it.riserEnd, it.strike + .350) } ?: 0.0 else 0.0
-        return extendLandingTail(plan, geometry.copy(
+        return withLanding(geometry.copy(
             out = geometry.out.copy(knotFrames = outFrames, knotPositions = outPositions,
                 loopStartFrame = outLoopStart ?: geometry.out.loopStartFrame,
                 loopEndFrame = outLoopEnd ?: geometry.out.loopEndFrame,
@@ -269,7 +276,15 @@ object RecipeInterpreter {
                 releaseAtFrame = inRelease ?: geometry.inbound.releaseAtFrame),
             handoverTrackSec = handoverTrackSec,
             incomingStartTrackSec = (handoverTrackSec - (geometry.handoverMixSec - geometry.incomingStartMixSec)).coerceAtLeast(0.0),
-        ), sampleRate)
+        ))
+    }
+
+    fun mandatoryOutgoingPcmFrames(plan: TransitionPlanV1, geometry: RenderGeometryV1, sampleRate: Int): Double {
+        val move = plan.choreography
+        val fader = move?.takeIf { plan.recipeParams["clubEngine"] == 1.0 &&
+            !it.requiresVocalStem && it.technique != DjTechnique.ACAPELLA_RIDE }
+            ?.let { ClubEngineCurves(plan, it).fader(DeckTarget.OUT) }
+        return ScriptExecutionGuard.outgoingRequiredPcmFrames(geometry.out, fader, sampleRate)
     }
 
 
@@ -686,6 +701,7 @@ object RecipeInterpreter {
             deckBAutoTrimDb = move.deckBAutoTrimDb,
             postHandoverTrimGlideSec = 32 * nativeBBeat,
             handoverFrame = frame(geometry.handoverMixSec),
+            dryReleaseFrame = frame(releaseSec),
             outgoing = Vc108DeckConfig(
                 filterMode = when { muffle || tension || loopRide || curves?.phraseBlend == true || technique == DjTechnique.LR4_BASS_SWAP -> Vc108FilterMode.HPF
                     wash -> Vc108FilterMode.HPF; split -> Vc108FilterMode.SPLIT_MID; else -> Vc108FilterMode.BYPASS },
@@ -904,9 +920,12 @@ object RecipeInterpreter {
                         catalogDropSend(kind)
                     } else {
                         val start = if (synthesizeFaders) (ctx.sSec - ctx.beatSec * .5).coerceIn(0.0, stop * .7) else 0.0
-                        EnvelopeLane(DeckTarget.OUT, kind,
-                            (listOf(0.0) + listOf(start, minOf(start + .025, stop * .75), stop * .8, stop)).distinct(),
-                            if (start > 0.0) listOf(0f, 0f, 1f, 1f, 0f) else listOf(0f, 1f, 1f, 0f))
+                        val dubFreeze = move.technique == DjTechnique.DUB_ECHO_FREEZE
+                        val rampEnd = minOf(start + if (dubFreeze) .080 else .025, stop * .75)
+                        val peak = if (dubFreeze) minOf((rampEnd - start) / .080, stop * .2 / .050, 1.0).toFloat() else 1f
+                        val points = listOf(0.0 to 0f, start to 0f, rampEnd to peak, stop * .8 to peak, stop to 0f)
+                            .distinctBy { it.first }
+                        EnvelopeLane(DeckTarget.OUT, kind, points.map { it.first }, points.map { it.second })
                     }
                 }
             }

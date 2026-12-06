@@ -552,7 +552,8 @@ class LoopMixRenderer internal constructor(
             if (readout != null) return@synchronized readout.setVc108Rack(rack)
             if (!nativeSetVc108Rack(handle, rack.beatSec, rack.vocalUnmaskAmount, rack.truePeakLimiter,
                     rack.vocalReleaseEndFrame ?: -1L, rack.unified, rack.deckBAutoTrimDb,
-                    rack.postHandoverTrimGlideSec, rack.handoverFrame ?: -1L)) return@synchronized false
+                    rack.postHandoverTrimGlideSec, rack.handoverFrame ?: -1L,
+                    rack.dryReleaseFrame ?: -1L)) return@synchronized false
             val accepted = decks.withIndex().all { (index, config) ->
                 val ramp = config.tempoRamp
                 nativeSetVc108Deck(handle, index, config.bandGains?.toFloatArray(), config.filterMode.nativeId,
@@ -980,6 +981,7 @@ class LoopMixRenderer internal constructor(
         @JvmStatic private external fun nativeSetVc108Rack(
             handle: Long, beatSec: Double, vocalUnmaskAmount: Float, truePeakLimiter: Boolean, vocalReleaseEndFrame: Long,
             unified: Boolean, deckBAutoTrimDb: Float, postHandoverTrimGlideSec: Double, handoverFrame: Long,
+            dryReleaseFrame: Long,
         ): Boolean
         @JvmStatic private external fun nativeSetVc108Deck(
             handle: Long, index: Int, bandGains: FloatArray?, filterMode: Int,

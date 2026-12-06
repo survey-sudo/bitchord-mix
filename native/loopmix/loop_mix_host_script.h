@@ -828,7 +828,8 @@ bool parseVc108Rack(const JsonVal& root, bitchord::loopmix::Vc108RackSettings& c
     return true;
   };
   auto frame = [&](const JsonVal& obj, const char* key, int64_t& output) {
-    if (!obj.get(key) || canonicalInteger(obj.get(key), output)) return true;
+    const auto* value = obj.get(key);
+    if (!value || value->kind == JsonVal::J_NULL || canonicalInteger(value, output)) return true;
     err = std::string("invalid vc108Rack frame: ") + key;
     return false;
   };
@@ -842,6 +843,7 @@ bool parseVc108Rack(const JsonVal& root, bitchord::loopmix::Vc108RackSettings& c
       !boolean(*node,"unified",config.unified) || !number(*node,"deckBAutoTrimDb",config.deckBAutoTrimDb) ||
       !number(*node,"postHandoverTrimGlideSec",config.postHandoverTrimGlideSec) ||
       !frame(*node,"handoverFrame",config.handoverFrame) ||
+      !frame(*node,"dryReleaseFrame",config.dryReleaseFrame) ||
       !frame(*node,"vocalReleaseEndFrame",config.vocalReleaseEndFrame)) return false;
   if (const auto* decks = node->get("decks")) {
     if (decks->kind != JsonVal::J_ARR || decks->arr.size() != 2) {

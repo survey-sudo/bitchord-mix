@@ -337,11 +337,9 @@ internal class FadeRideCurves(
         aimedTracks.outgoingColour(effect, amount, beat, scoop)
         val arrival = arrivalRoom(spec, progress)
         aimedTracks.incomingColour(if (arrival > 0f) DjEffect.REVERB else DjEffect.NONE, arrival, beat, 0f)
-        if (spec.incomingArrival && progress >= 1f) {
-            // No dry kill or new repeats on the survivor. Forward this through both
-            // proxies, then let finish() drain any existing tail via releaseEchoes().
-            aimedTracks.incomingEcho(beat.takeIf { it > 0f } ?: 0.5f, 0f, 1f)
-        }
+        // Arrival completion is neutral: no dry kill or silent echo arm on the survivor.
+        // Existing echoes are drained by finish() via releaseEchoes(); re-arming here would
+        // arm a silent ring (P1 #7) and hold the DSP limiter.
     }
 
     /** Zero-slope entry/exit avoids a wet or level step at the handoff and at release. */

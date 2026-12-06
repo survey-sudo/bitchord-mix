@@ -5,7 +5,7 @@
 // Dependency-free except for the renderer itself (Signalsmith Stretch, header-only).
 //
 // Host build (run from the repository root):
-//   g++ -std=c++17 -O2 -I native -I native/third_party native/loopmix/loop_mix_renderer.cpp native/loopmix/loop_mix_renderer_ab_main.cpp -o /tmp/loopmix_ab
+//   g++ -std=c++20 -O2 -I native -I native/third_party native/loopmix/loop_mix_renderer.cpp native/loopmix/loop_mix_renderer_ab_main.cpp -o /tmp/loopmix_ab
 //   /tmp/loopmix_ab --selftest
 //
 // Modes:
@@ -68,7 +68,7 @@ using bitchord::loopmix::Renderer;
 
 namespace {
 
-constexpr int kSampleRate = 48000;
+int kSampleRate = 48000;
 constexpr double kPi = 3.14159265358979323846;
 constexpr float kDuckFloor = 0.15f;
 constexpr double kDuckTarget = 0.05;
@@ -726,7 +726,7 @@ int runSelfTest() {
   // stopAt and no hard-cut pop can occur there.
   // -------------------------------------------------------------------------
   {
-    Renderer renderer(48000);
+    Renderer renderer(kSampleRate);
     renderer.setHighQuality(false);
     renderer.setReverb(0, 2.2f, 0.55f, 0.35f);
 
@@ -842,8 +842,8 @@ struct FileOpts {
 
 void printUsage(std::ostream& os, const char* argv0) {
   os << "Usage:\n"
-     << "  " << argv0 << " [--selftest]\n"
-     << "  " << argv0 << " --reverb-stop-probe\n"
+     << "  " << argv0 << " [--selftest] [--probe-rate 44100|48000]\n"
+     << "  " << argv0 << " --reverb-stop-probe [--probe-rate 44100|48000]\n"
      << "  " << argv0 << " --loop-domain-probe\n"
      << "  " << argv0 << " --lp-bypass-probe\n"
      << "  " << argv0 << " --v2-probe\n"
@@ -1024,6 +1024,13 @@ int main(int argc, char** argv) {
       wantSelftest = true;
     } else if (arg == "--reverb-stop-probe") {
       wantProbe = true;
+    } else if (arg == "--probe-rate") {
+      const auto rate = needValue("--probe-rate");
+      if (rate != "44100" && rate != "48000") {
+        std::fputs("error: --probe-rate must be 44100 or 48000\n", stderr);
+        return 2;
+      }
+      kSampleRate = rate == "44100" ? 44100 : 48000;
     } else if (arg == "--loop-domain-probe") {
       wantLoopDomain = true;
     } else if (arg == "--lp-bypass-probe") {

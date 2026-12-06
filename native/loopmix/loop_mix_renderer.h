@@ -92,6 +92,7 @@ struct Vc108RackSettings {
   float deckBAutoTrimDb = 0;
   double postHandoverTrimGlideSec = 0;
   int64_t handoverFrame = -1;
+  int64_t dryReleaseFrame = -1;
 
   bool enabled() const;
   bool valid() const;
@@ -120,6 +121,7 @@ struct Envelope {
 
   bool empty() const { return times.empty(); }
   float at(double time) const;
+  float clubGainAt(double time) const;
 };
 
 /** RBJ biquad, transposed direct form II, two channels. */
@@ -679,6 +681,8 @@ class Renderer {
                      double rate, int available, bool useHeardClock = false);
   float clubInputGain(int index, double mixSec) const;
   double clubHandoverSec() const;
+  double clubTrimStartSec() const;
+  float clubVocalTrim(int index, double time) const;
   void lockAudioBuffers();
   void loudnessPreBlock(int64_t frame, int frames);
   void loudnessGuard(int64_t frame, int frames);

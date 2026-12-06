@@ -306,4 +306,5 @@ data class Vc108RackConfig(
     val deckBAutoTrimDb: Float = 0f,
     val postHandoverTrimGlideSec: Double = 0.0,
     val handoverFrame: Long? = null,
+    val dryReleaseFrame: Long? = null,
 )

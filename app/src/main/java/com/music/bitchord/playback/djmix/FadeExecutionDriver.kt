@@ -177,6 +177,9 @@ internal interface FadeExecutionDriverHost : CoordinatorCallbacks {
 @OptIn(UnstableApi::class)
 internal class FadeExecutionDriver(private val host: FadeExecutionDriverHost) {
     private var declineTrimDb = 0f
+    // P1 #1 stall tracking: last raw B position that advanced (driver-owned; the
+    // host owns fadingStallSinceMs as the stall clock). Long.MIN_VALUE = unseen.
+    private var fadingStallLastPositionMs: Long = Long.MIN_VALUE
     /**
      * Loads the standby player with the queue, positioned on the incoming track
      * at the plan's cue point, and leaves it buffering there silently.
@@ -586,6 +589,9 @@ internal class FadeExecutionDriver(private val host: FadeExecutionDriverHost) {
             into.volume = 0f
             into.playWhenReady = true
             fadeStartedAt = nowMs()
+            // P1 #1: fresh stall baseline for the new blend.
+            this@FadeExecutionDriver.fadingStallLastPositionMs = Long.MIN_VALUE
+            fadingStallSinceMs = 0L
             // djmix13: record firing accuracy at the moment the blend starts.
             // djmix14: cueErrorMs was seconds-minus-ms (5000-5=4995). Convert first.
             val targetCueMs = ((planInFlight?.incomingCueTime ?: 0.0) * 1000.0).roundToLong()
@@ -1019,41 +1025,92 @@ internal class FadeExecutionDriver(private val host: FadeExecutionDriverHost) {
             val incomingReady = incomingAt >= (if (render.incomingArrival) 1f else 0.999f)
             val done = settingSwitchedOff ||
                 (progress >= 1f && tailDone && (incomingReady || eofCanComplete))
-            // vc77 hang bound: progress==1 blocked by incomingReady while the
-            // incoming player sits in STATE_BUFFERING, including after A EOF
-            // when B still owns a landing release. After FADING_STALL_BAIL_MS of
-            // continuous buffering, force-bail through the existing
-            // abnormal-exit path (survivor kept, its filters reopened only by
-            // finish() once the retiree is silent — Seam A). A pause parks in
-            // STATE_READY, never BUFFERING, so an intentional hold never trips
-            // this, and a stall that recovers first completes normally.
+            // vc77 hang bound, widened by P1 #1: after A EOF, B may own a landing
+            // release or an echo tail; its terminal states or a frozen position
+            // (READY/BUFFERING) while play is requested must not hang FADING.
+            // Terminal IDLE/ENDED after handoff bails at once; a frozen raw
+            // position bails after FADING_STALL_BAIL_MS. Real advancement or an
+            // intentional pause (!playWhenReady) resets the clock. Recovery via
+            // bail(force=true) keeps the survivor and reopens it only in finish()
+            // once the retiree is silent (Seam A); a stall that recovers first
+            // completes normally on B's clock.
             if (!done) {
                 val now = nowMs()
-                val buffering = player.playbackState == Player.STATE_BUFFERING
-                val blockedAtOne = progress >= 1f && !incomingReady && !eofCanComplete && buffering
-                if (blockedAtOne) {
-                    if (fadingStallSinceMs == 0L) fadingStallSinceMs = now
-                } else {
+                val incomingState = player.playbackState
+                val incomingPositionMs = runCatching { player.currentPosition }.getOrDefault(Long.MIN_VALUE)
+                val ownsLanding = render.incomingArrival && !incomingReady
+                val ownsEchoTail = !tailDone
+                val ownsObligation = ownsLanding || ownsEchoTail || !incomingReady
+                // Terminal B after handoff: IDLE/ENDED can never advance.
+                if (handedOff && ownsObligation &&
+                    (incomingState == Player.STATE_IDLE || incomingState == Player.STATE_ENDED)) {
                     fadingStallSinceMs = 0L
+                    AutomixTelemetry.event(
+                        "mix.stall.forceBail",
+                        mapOf(
+                            "stalledMs" to 0L,
+                            "progress" to progress,
+                            "incomingAt" to incomingAt,
+                            "playbackState" to incomingState,
+                            "positionMs" to incomingPositionMs,
+                            "outRemainingMs" to (outRemaining ?: -1L),
+                            "handoff" to handedOff,
+                            "reason" to "incoming-terminal",
+                        ),
+                    )
+                    bail(force = true)
+                    return
                 }
-                if (fadingStallSinceMs != 0L) {
-                    val stalledMs = now - fadingStallSinceMs
-                    if (CoordinatorDecisions.fadingStallShouldBail(stalledMs, progress >= 1f, incomingReady, eofCanComplete, buffering)) {
-                        fadingStallSinceMs = 0L
-                        AutomixTelemetry.event(
-                            "mix.stall.forceBail",
-                            mapOf(
-                                "stalledMs" to stalledMs,
-                                "progress" to progress,
-                                "incomingAt" to incomingAt,
-                                "playbackState" to player.playbackState,
-                                "bufferedPercentage" to player.bufferedPercentage,
-                                "outRemainingMs" to (outRemaining ?: -1L),
-                                "handoff" to handedOff,
-                            ),
+                // Intentional pause parks the blend; never counts as a stall.
+                if (!player.playWhenReady) {
+                    fadingStallSinceMs = 0L
+                    this@FadeExecutionDriver.fadingStallLastPositionMs = incomingPositionMs
+                } else {
+                    val moved = this@FadeExecutionDriver.fadingStallLastPositionMs == Long.MIN_VALUE ||
+                        incomingPositionMs != this@FadeExecutionDriver.fadingStallLastPositionMs
+                    if (moved) {
+                        this@FadeExecutionDriver.fadingStallLastPositionMs = incomingPositionMs
+                        // Start the stall clock at last advancement so a frozen
+                        // position is timed from there, not a tick later.
+                        fadingStallSinceMs = now
+                    } else if (ownsObligation && progress >= 1f &&
+                        (incomingState == Player.STATE_BUFFERING || incomingState == Player.STATE_READY)) {
+                        if (fadingStallSinceMs == 0L) fadingStallSinceMs = now
+                        val stalledMs = now - fadingStallSinceMs
+                        // Reuse the pure gate for landing+buffering; stalled READY
+                        // counts as buffering, and an echo-only tail (incomingReady
+                        // may already be true) gets the same 2.5 s bound directly.
+                        val bufferingOrStalled = incomingState == Player.STATE_BUFFERING ||
+                            incomingState == Player.STATE_READY
+                        val legacyGate = CoordinatorDecisions.fadingStallShouldBail(
+                            stalledMs, progress >= 1f, incomingReady, eofCanComplete, bufferingOrStalled,
                         )
-                        bail(force = true)
-                        return
+                        val echoGate = ownsEchoTail && progress >= 1f && !eofCanComplete &&
+                            stalledMs >= FADING_STALL_BAIL_MS
+                        val shouldBail = legacyGate || echoGate
+                        if (shouldBail) {
+                            fadingStallSinceMs = 0L
+                            AutomixTelemetry.event(
+                                "mix.stall.forceBail",
+                                mapOf(
+                                    "stalledMs" to stalledMs,
+                                    "progress" to progress,
+                                    "incomingAt" to incomingAt,
+                                    "playbackState" to incomingState,
+                                    "positionMs" to incomingPositionMs,
+                                    "ownsLanding" to ownsLanding,
+                                    "ownsEchoTail" to ownsEchoTail,
+                                    "bufferedPercentage" to player.bufferedPercentage,
+                                    "outRemainingMs" to (outRemaining ?: -1L),
+                                    "handoff" to handedOff,
+                                ),
+                            )
+                            bail(force = true)
+                            return
+                        }
+                    } else if (!ownsObligation || progress < 1f) {
+                        // No outstanding B obligation, or still mid-blend: no hang.
+                        fadingStallSinceMs = 0L
                     }
                 }
             }

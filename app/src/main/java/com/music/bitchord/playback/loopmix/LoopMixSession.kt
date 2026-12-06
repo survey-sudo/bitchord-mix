@@ -595,9 +595,8 @@ class LoopMixSession private constructor(
             }
             val incomingGeometry = incomingGeometry(effectivePlan, clock, knots)
             val landingInTo = bounds.inTo
-            // Preserve straight OUT's existing real-EOF/effect-drain contract.
-            // Only repeated OUT audio needs a complete loop body and seam.
-            val requiredOutEnd = if (effectivePlan.outLoops) effectivePlan.out.loopEnd + 0.008 else null
+            val requiredOutEnd = bounds.mandatoryOutTo ?: effectivePlan.out.loopEnd.plus(.008).takeIf { effectivePlan.outLoops }
+            val requiredInEnd = bounds.mandatoryInTo ?: incomingGeometry.requiredEnd
             val actualOutTo = bounds.outTo
             val reusableOut = preparedOutRegion?.takeIf { region ->
                 PlaybackGeometryQualification.coversPreparedOutgoing(effectivePlan, sampleRate, region, outAnalysis, bounds)
@@ -634,10 +633,15 @@ class LoopMixSession private constructor(
                 Log.w(TAG, "a region starts after its loop: out ${outRegion.start}, in ${inRegion.start}")
                 return refuse("pcm_starts_after_loop")
             }
-            if (!coversOutgoingStartAndLoop(outRegion, sampleRate, effectivePlan) ||
-                !coversPhysical(inRegion, sampleRate, effectivePlan.inn.loopStart, incomingGeometry.requiredEnd)
-            ) {
-                Log.i(TAG, "loop-domain rejected: incomplete physical PCM out=${outRegion.left.size}/${outRegion.right.size} in=${inRegion.left.size}/${inRegion.right.size} requiredOut=$requiredOutEnd requiredIn=${incomingGeometry.requiredEnd}")
+            val physicalCoverage = if (bounds.mandatoryInTo != null) {
+                PlaybackGeometryQualification.coversPreparedOutgoing(effectivePlan, sampleRate, outRegion, outAnalysis, bounds) &&
+                    PlaybackGeometryQualification.coversPreparedIncoming(effectivePlan, sampleRate, inRegion, inAnalysis, bounds)
+            } else {
+                coversOutgoingStartAndLoop(outRegion, sampleRate, effectivePlan) &&
+                    coversPhysical(inRegion, sampleRate, effectivePlan.inn.loopStart, requiredInEnd)
+            }
+            if (!physicalCoverage) {
+                Log.i(TAG, "loop-domain rejected: incomplete physical PCM out=${outRegion.left.size}/${outRegion.right.size} in=${inRegion.left.size}/${inRegion.right.size} requiredOut=$requiredOutEnd requiredIn=$requiredInEnd")
                 return refuse("pcm_incomplete_physical_coverage")
             }
             if (handoff != null && !coversHandoffPcm(effectivePlan, sampleRate, knots, outRegion, inRegion)) {
@@ -1463,7 +1467,7 @@ internal fun handoverLevelRatio(nativeGain: Float, outgoingNormalization: Float,
 
 private fun nativeRackHandoverGain(rack: Vc108RackConfig?, rate: Int, handoverSec: Double): Float {
     if (rack == null || rack.deckBAutoTrimDb == 0f) return 1f
-    val trimStartSec = rack.handoverFrame?.toDouble()?.div(rate) ?: handoverSec
+    val trimStartSec = (rack.dryReleaseFrame ?: rack.handoverFrame)?.toDouble()?.div(rate) ?: handoverSec
     val glide = rack.postHandoverTrimGlideSec.takeIf { it > 0 } ?: (32 * rack.beatSec)
     val position = ((handoverSec - trimStartSec) / glide).coerceIn(0.0, 1.0)
     val smooth = position * position * (3.0 - 2.0 * position)

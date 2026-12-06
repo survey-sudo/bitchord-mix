@@ -402,7 +402,8 @@ object PlaybackPlanConcretizer {
                 trackOutgoingBeats = move.beatMatched && !move.nativeDrop && move.bedCarry == null &&
                     (move.technique.signatureMove != DjTechnique.LOOP_ROLL_DROP_SLAM || v1.recipeParams["beatRollSafe"] == 0.0),
                 trackIncomingBeats = move.beatMatched && !move.nativeDrop && move.incomingSourceNudgeMs == 0.0,
-                incomingTempoSettleSeconds = move.tempoGlide?.settleSeconds ?: 0.0)
+                incomingTempoSettleSeconds = move.tempoGlide?.settleSeconds ?: 0.0,
+                frozenPlan = v1)
         }
         val rateMode = if (vc108Timing != null) StraightRateMode.RATE_ONE else StraightRatePolicy.rateMode(outA, inA,
             // The plan's own level: a Festival request that degraded to Club or Subtle was placed
@@ -456,21 +457,9 @@ object PlaybackPlanConcretizer {
         val req = runCatching {
             PlaybackGeometryQualification.decodeRequirements(placed, input.sampleRate, outA, inA, rateMode, input.djLevel)
         }.getOrNull() ?: return null
-        val move = v1.choreography
-        val release = v1.overlapDurationMs / 1000.0
-        val handover = LoopMix.Clock(placed).elementAt
-        val inRelease = move?.incomingLoopReleaseMixSec
-        val inLoopEnd = move?.incomingLoopEndSec
-        val physicalInEnd = if (inLoopEnd != null && inRelease != null) {
-            inLoopEnd + (release - inRelease).coerceAtLeast(0.0) * move.incomingRate +
-                (handover - release).coerceAtLeast(0.0) * maxOf(1.0, move.incomingRate) + .025
-        } else entrySec + (release - placed.incomingHoldSec).coerceAtLeast(0.0) * (move?.incomingRate ?: 1.0) +
-            (handover - release).coerceAtLeast(0.0) * maxOf(1.0, move?.incomingRate ?: 1.0) + .025
-        val outRequired = move?.outgoingLoopEndSec?.plus(.008) ?: (exitSec + release)
-        // req.inTo includes optional decode padding. Only physical playback,
-        // the retained trim/tempo glide and the terminal fade must fit EOF.
+        val outRequired = req.mandatoryOutTo ?: (exitSec + v1.overlapDurationMs / 1000.0)
         if (outRequired > outDur + 0.5 ||
-            entrySec >= inDur || (if (vc108Timing != null) physicalInEnd else req.inTo) > inDur + 1.0 / input.sampleRate ||
+            entrySec >= inDur || (req.mandatoryInTo ?: req.inTo) > inDur + 1.0 / input.sampleRate ||
             !matchesFrozenTiming(v1, placed, input, rateMode)
         ) return null
         val stamped = stamp(placed, outA, inA)

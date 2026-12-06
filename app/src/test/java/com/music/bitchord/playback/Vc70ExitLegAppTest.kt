@@ -12,6 +12,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertFalse
 import org.junit.Test
+import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import java.lang.reflect.Proxy
 
@@ -69,12 +70,12 @@ class Vc70ExitLegAppTest {
                 "setVolume" -> { state.volume = (args?.get(0) as? Float) ?: 0f; null }
                 "getPlayWhenReady" -> state.playWhenReady
                 "setPlayWhenReady" -> { state.playWhenReady = (args?.get(0) as? Boolean) ?: false; null }
-                "getPlaybackState" -> 4 // STATE_READY
+                "getPlaybackState" -> Player.STATE_READY
                 "isPlaying" -> false
                 "getCurrentPosition" -> state.position
                 "getDuration" -> state.durationMs
                 "getCurrentMediaItem" -> null
-                "getPlaybackParameters" -> null
+                "getPlaybackParameters" -> androidx.media3.common.PlaybackParameters.DEFAULT
                 else -> {
                     val rt = method.returnType
                     when {

@@ -14,6 +14,8 @@
 
 package com.music.bitchord.playback.smart
 
+import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
+
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -225,7 +227,8 @@ object LoopMix {
         val landingTailEndSec: Double? = null,
         val trackOutgoingBeats: Boolean = false,
         val trackIncomingBeats: Boolean = false,
-        val incomingTempoSettleSeconds: Double = 0.0)
+        val incomingTempoSettleSeconds: Double = 0.0,
+        val frozenPlan: TransitionPlanV1? = null)
 
     data class Plan(
         val out: Pick,
@@ -1329,6 +1332,8 @@ object LoopMix {
         val outTo: Double,
         val inFrom: Double,
         val inTo: Double,
+        val mandatoryOutTo: Double? = null,
+        val mandatoryInTo: Double? = null,
     )
     /** Matches LoopMixSession.build: out 1.0s preroll + 0.5 seam + exitTail; in 1.0 preroll + element + 3.0 tail (+8 beats if echo). */
     fun regionBounds(plan: Plan): RegionBounds {

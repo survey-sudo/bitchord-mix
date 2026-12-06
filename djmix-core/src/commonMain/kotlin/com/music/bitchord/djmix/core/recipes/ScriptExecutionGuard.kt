@@ -112,6 +112,9 @@ object ScriptExecutionGuard {
             ) return invalid("frozen_plan_timing")
             val release = plan.overlapDurationMs / 1000.0
             if (g.handoverMixSec + 1e-9 < release || g.out.stopAtMixSec + 1e-9 < release) return invalid("frozen_release_timing")
+            if (script.vc108Rack?.dryReleaseFrame?.let { it != (release * sr).roundToLong() } == true) {
+                return invalid("frozen_rack_dry_release_timing")
+            }
             if (plan.recipeParams["clubEngine"] == 1.0 && script.vc108Rack?.handoverFrame?.let {
                     it != (g.handoverMixSec * sr).roundToLong()
                 } == true) return invalid("frozen_rack_handover_timing")
@@ -227,33 +230,37 @@ object ScriptExecutionGuard {
         } else d.loopEndFrame + (position - release)
     }
 
-    private fun physicalRefusal(script: TransitionScriptV1): MixOutcome.Refused? {
-        val g = script.renderGeometry ?: return invalid("render_geometry_missing")
-        val sr = script.sampleRateHz
-        fun covers(d: DeckRenderSetupV1, endPosition: Double, incoming: Boolean): Boolean {
-            // A repeated body and its seam continuation must exist even when both endpoint
-            // samples wrap near its beginning. Never compare unwrapped positions with PCM size.
-            var required = max(physical(d, d.knotPositions.first()), physical(d, endPosition))
-            if (d.loopEndFrame > d.loopStartFrame) {
-                required = max(required, d.loopEndFrame + SEAM_SEC * sr)
-            }
-            if (incoming) {
-                required = max(required, (g.handoverTrackSec + FADE_SEC - d.regionStartSec) * sr)
-            }
-            return required.isFinite() && d.frameCount + 1.0 >= required
-        }
-        val outGain = script.envelopes.first { it.deck == DeckTarget.OUT && it.kind == EnvelopeKind.GAIN }
+    private fun requiredPcmFrames(deck: DeckRenderSetupV1, endPosition: Double, sampleRate: Int): Double {
+        val traversed = max(physical(deck, deck.knotPositions.first()), physical(deck, endPosition))
+        return if (deck.loopEndFrame > deck.loopStartFrame) max(traversed, deck.loopEndFrame + SEAM_SEC * sampleRate)
+            else traversed
+    }
+
+    fun incomingRequiredPcmFrames(geometry: RenderGeometryV1, sampleRate: Int): Double {
+        val deck = geometry.inbound
+        return max(requiredPcmFrames(deck, deck.knotPositions.last(), sampleRate),
+            (geometry.handoverTrackSec + FADE_SEC - deck.regionStartSec) * sampleRate)
+    }
+
+    fun outgoingRequiredPcmFrames(deck: DeckRenderSetupV1, outGain: EnvelopeLane?, sampleRate: Int): Double {
         // Include the complete final fading segment, not just the last positive waypoint.
         var dryEnd = 0.0
-        for (i in outGain.values.indices) {
-            if (outGain.values[i] > 1e-3f || (i > 0 && outGain.values[i - 1] > 1e-3f)) {
-                dryEnd = max(dryEnd, outGain.timesSec[i])
+        if (outGain != null) for (index in outGain.values.indices) {
+            if (outGain.values[index] > 1e-3f || (index > 0 && outGain.values[index - 1] > 1e-3f)) {
+                dryEnd = max(dryEnd, outGain.timesSec[index])
             }
         }
-        if (!covers(g.out, positionAt(g.out, dryEnd * sr), incoming = false)) {
+        return requiredPcmFrames(deck, positionAt(deck, dryEnd * sampleRate), sampleRate)
+    }
+
+    private fun physicalRefusal(script: TransitionScriptV1): MixOutcome.Refused? {
+        val geometry = script.renderGeometry ?: return invalid("render_geometry_missing")
+        val rate = script.sampleRateHz
+        val outGain = script.envelopes.first { it.deck == DeckTarget.OUT && it.kind == EnvelopeKind.GAIN }
+        if (!(geometry.out.frameCount + 1.0 >= outgoingRequiredPcmFrames(geometry.out, outGain, rate))) {
             return MixOutcome.Refused(RefusalReason.PCM_COVERAGE_INCOMPLETE, "out_dry_or_loop_pcm_incomplete")
         }
-        if (!covers(g.inbound, g.inbound.knotPositions.last(), incoming = true)) {
+        if (!(geometry.inbound.frameCount + 1.0 >= incomingRequiredPcmFrames(geometry, rate))) {
             return MixOutcome.Refused(RefusalReason.PCM_COVERAGE_INCOMPLETE, "in_loop_or_handover_pcm_incomplete")
         }
         return null
@@ -267,7 +274,8 @@ object ScriptExecutionGuard {
             return choreography("vc108_rack_values")
         }
         if (rack.deckBAutoTrimDb !in -9f..9f || !nonnegative(rack.postHandoverTrimGlideSec) ||
-            rack.handoverFrame?.let { it < 0 || it > geometry.handoverMixSec * sampleRate + 1 } == true
+            rack.handoverFrame?.let { it < 0 || it > geometry.handoverMixSec * sampleRate + 1 } == true ||
+            rack.dryReleaseFrame?.let { it < 0 || it > (rack.handoverFrame?.toDouble() ?: (geometry.handoverMixSec * sampleRate + 1)) } == true
         ) return choreography("clubengine_gain_values")
         rack.vocalReleaseEndFrame?.let { frame ->
             if (frame < 0 || frame / sampleRate.toDouble() + .45 > geometry.handoverMixSec + .001 ||

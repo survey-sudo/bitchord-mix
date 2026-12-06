@@ -192,14 +192,63 @@ class PlaybackPlanConcretizerDropAndLoopTest {
         assertTrue(PlaybackGeometryQualification.coversPreparedIncoming(plan, sampleRate,
             region(clamped.inFrom, clamped.inTo), short, clamped), "The EOF-clamped preparation must be reused")
         assertFalse(PlaybackGeometryQualification.coversPreparedIncoming(plan, sampleRate,
-            region(clamped.inFrom, clamped.inTo - 3.0), short, clamped), "Truncated PCM still needs decoding")
+            region(clamped.inFrom, assertNotNull(clamped.mandatoryInTo) - .010), short, clamped), "The splice still needs decoding")
         val extended = bounds(incoming)
-        assertFalse(PlaybackGeometryQualification.coversPreparedIncoming(plan, sampleRate,
-            region(extended.inFrom, clamped.inTo), incoming, extended), "A longer source must cover its full landing")
+        assertTrue(PlaybackGeometryQualification.coversPreparedIncoming(plan, sampleRate,
+            region(extended.inFrom, clamped.inTo), incoming, extended), "Optional landing can shorten despite longer metadata")
         val roundedEof = short.copy(duration = short.duration + .0004)
         val roundedBounds = bounds(roundedEof)
         assertTrue(PlaybackGeometryQualification.coversPreparedIncoming(plan, sampleRate,
             region(clamped.inFrom, clamped.inTo), roundedEof, roundedBounds), "Millisecond metadata cannot invalidate sample-exact EOF")
+    }
+
+    @Test fun f11TeaserNeedsFrozenSpliceButCanReuseShorterLanding() {
+        val rateMode = StraightRateMode.RATE_ONE
+        val level = SharedDjLevel.FESTIVAL
+        val move = Vc108Choreography(DjTechnique.LOOP_ROLL_DROP_SLAM, nativeDrop = true,
+            incomingLoopStartSec = .5, incomingLoopEndSec = 1.5,
+            incomingLoopStartMixSec = .5, incomingLoopReleaseMixSec = 4.0, incomingRate = 1.25)
+        val frozen = TransitionPlanV1(planId = "teaser", generation = 1, outTrackId = "out", inTrackId = "in",
+            djLevel = CoreDjLevel.FESTIVAL, geometry = TransitionGeometry.STRAIGHT, frozenExitMs = 60_000,
+            frozenEntryMs = 500, swapDownbeatMs = 66_000, overlapDurationMs = 8_000, barDurationMs = 2_400,
+            recipeId = "F11", recipeName = "F11", recipeParams = mapOf("clubEngine" to 1.0, "incomingHoldSec" to .5),
+            choreography = move)
+        val out = LoopMix.Pick(60.0, 60.0, 0, .5, 120.0, 0.0, LoopMix.Check.MASK)
+        val inn = out.copy(loopStart = .5, loopEnd = .5)
+        val timing = LoopMix.Vc108Timing(8.0, 1.0, 0.0, incomingLoopSource = .5..1.5,
+            incomingLoopReleaseSec = 4.0, incomingRate = 1.25, landingTailEndSec = 16.0, frozenPlan = frozen)
+        val plan = LoopMix.Plan(out, inn, 1.0, 1, 2, 1, 4, outLoops = false, inLoops = false,
+            nativeIncoming = true, incomingHoldSec = .5, vc108Timing = timing)
+        val clock = LoopMix.Clock(plan)
+        val outAnalysis = legacyTrack("out", 120.0)
+        val inAnalysis = legacyTrack("in", 120.0)
+        val bounds = PlaybackGeometryQualification.decodeRequirements(plan, sampleRate, outAnalysis, inAnalysis, rateMode, level)
+        val requiredIn = assertNotNull(bounds.mandatoryInTo)
+        val requiredOut = assertNotNull(bounds.mandatoryOutTo)
+        val outRegion = region(bounds.outFrom, bounds.outTo)
+        val shortened = region(bounds.inFrom, requiredIn + .250)
+        val tooShort = region(bounds.inFrom, requiredIn - .010)
+        val stop = clock.releaseAt + .05
+        val knots = PlaybackDeckGeometry.buildDeckKnots(plan, clock, sampleRate, outAnalysis, inAnalysis,
+            true, stop, 1.0, rateMode, level)
+        fun compile(inRegion: LoopRegion): MixOutcome<TransitionScriptV1> {
+            val raw = CanonicalGeometryBuilder.canonicalGeometry(plan, clock, knots, outRegion, inRegion, sampleRate, 1f, false, stop)
+            val geometry = RecipeInterpreter.freezeVc108DeckRates(frozen, raw, sampleRate)
+            val (outRef, inRef) = CanonicalGeometryBuilder.canonicalRegionRefs("out", "in", outRegion, inRegion, sampleRate, geometry)
+            return RecipeInterpreter.compileFrozen(assertNotNull(RecipeRegistry.builtIn("F11")), frozen, geometry, outRef, inRef)
+        }
+        assertTrue(requiredIn > 1.5 + .008 && bounds.inTo > requiredIn + .250)
+        assertEquals("prepared_in_pcm_incomplete", PlaybackGeometryQualification.preparedCoverageRefusal(plan, sampleRate,
+            outRegion, tooShort, outAnalysis, bounds, inAnalysis))
+        assertEquals("prepared_out_pcm_incomplete", PlaybackGeometryQualification.preparedCoverageRefusal(plan, sampleRate,
+            region(bounds.outFrom, requiredOut - .010), shortened, outAnalysis, bounds, inAnalysis))
+        assertNull(PlaybackGeometryQualification.preparedCoverageRefusal(plan, sampleRate,
+            outRegion, shortened, outAnalysis, bounds, inAnalysis))
+        val refused = assertIs<MixOutcome.Refused>(compile(tooShort))
+        assertEquals("in_loop_or_handover_pcm_incomplete", refused.detail)
+        val geometry = assertNotNull(assertIs<MixOutcome.Ok<TransitionScriptV1>>(compile(shortened)).value.renderGeometry)
+        assertEquals(requiredIn, geometry.handoverTrackSec + .025 - .250, 2.0 / sampleRate)
+        assertTrue(geometry.handoverMixSec < timing.landingTailEndSec!!)
     }
 
     private fun assertClubEngineClock(outBpm: Double, inBpm: Double, coreLevel: CoreDjLevel,

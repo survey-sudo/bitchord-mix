@@ -119,13 +119,14 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                 *exchange(maxOf(openingEnd, release - 4 * beat), release, owned, if (out) 0f else 1f).toTypedArray())
         }
         if (tensionDrop) {
-            val start = if (out) maxOf(approach, strike - beat / 4) else strike
-            val end = if (out) strike else arrivalEnd
+            if (!out && (move.incomingLoopStartMixSec ?: hold) >= strike) return band(low, 0.0 to 1f)
+            val start = maxOf(approach, strike - beat / 4)
             return band(low, 0.0 to if (out) 1f else 0f,
-                *ramp(start, end, if (out) 1f else 0f, if (out) 0f else 1f).toTypedArray(),
+                *ramp(start, strike, if (out) 1f else 0f, if (out) 0f else 1f).toTypedArray(),
                 release to if (out) 0f else 1f)
         }
         if (dropSwap) {
+            if (!out && (move.incomingLoopStartMixSec ?: hold) >= strike) return band(low, 0.0 to 1f)
             val start = maxOf(approach, strike - beat / 2)
             val end = if (hold < strike || move.incomingLoopStartMixSec?.let { it < strike } == true) strike
                 else arrivalEnd

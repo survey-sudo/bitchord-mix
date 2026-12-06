@@ -97,8 +97,7 @@ class Vc108RackCompilerTest {
             time in curves.strike..arrivalEnd && value in 0.01f..0.99f
         } > 8)
         val low = rack.incoming.lanes.single { it.kind == Vc109LaneKind.LR4_LOW_GAIN }
-        assertEquals(0f, low.values[low.timesSec.indexOf(curves.strike)])
-        assertEquals(1f, low.values[low.timesSec.indexOf(arrivalEnd)])
+        assertTrue(low.values.all { it == 1f })
     }
 
     @Test fun dropBassArrivalStaysSmoothAtTenMsResolution() {
@@ -113,9 +112,10 @@ class Vc108RackCompilerTest {
                 swapDownbeatMs = base.frozenExitMs + 15_000, choreography = move)
             val curves = ClubEngineCurves(plan, move)
             val lane = curves.rackLanes(DeckTarget.IN).single { it.kind == Vc109LaneKind.LR4_LOW_GAIN }
-            val end = curves.strike + minOf(curves.beat / 6, .085)
-            assertEquals(1f, lane.values[lane.timesSec.indexOf(end)], "$bpm/$technique")
+            assertEquals(1f, lane.values.last(), "$bpm/$technique")
+            assertEquals(1f, lane.values[lane.timesSec.indexOfLast { it <= curves.strike }], "$bpm/$technique")
             fun valueAt(time: Double): Float {
+                if (lane.timesSec.size == 1) return lane.values.single()
                 val i = lane.timesSec.indexOfLast { it <= time }.coerceIn(0, lane.timesSec.lastIndex - 1)
                 val phase = ((time - lane.timesSec[i]) / (lane.timesSec[i + 1] - lane.timesSec[i])).coerceIn(0.0, 1.0)
                 return (lane.values[i] + (lane.values[i + 1] - lane.values[i]) * phase).toFloat()
@@ -153,6 +153,7 @@ class Vc108RackCompilerTest {
             val rack = assertNotNull(script.vc108Rack)
             assertEquals(geometry.handoverMixSec, curves.tailEnd, 1.0 / fixture.sr)
             assertEquals((geometry.handoverMixSec * fixture.sr).roundToLong(), rack.handoverFrame)
+            assertEquals((fixture.release * fixture.sr).roundToLong(), rack.dryReleaseFrame)
             assertEquals(settle > 0.0, rack.incoming.tempoRamp != null)
             assertEquals(1f, rack.incoming.hallSend)
             assertTrue(rack.incoming.hallReturn in 0.12f..0.18f)
@@ -164,6 +165,26 @@ class Vc108RackCompilerTest {
                 ChoreoGuard.isNeutral(lane.kind, ChoreoGuard.evaluateLaneAt(lane, geometry.handoverMixSec))
             })
             if (curves.dropArrival) assertEquals(Vc108FilterMode.LPF24, rack.incoming.filterMode)
+        }
+    }
+
+    @Test fun subtleDubFreezeSendsOpenWithoutATenMillisecondCliff() {
+        val fixture = CanonicalFixture()
+        val recipe = assertNotNull(RecipeRegistry.builtIn("S4"))
+        val plan = fixture.plan(recipe, DjLevel.SUBTLE).copy(choreography =
+            Vc108Choreography(DjTechnique.DUB_ECHO_FREEZE, harmonicWash = true))
+        val geometry = RecipeInterpreter.freezeVc108DeckRates(plan, fixture.geometry, fixture.sr)
+        val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(RecipeInterpreter.compileFrozen(recipe,
+            plan, geometry, fixture.region(DeckTarget.OUT, geometry), fixture.region(DeckTarget.IN, geometry))).value
+        for (kind in listOf(EnvelopeKind.ECHO_SEND, EnvelopeKind.REVERB_SEND)) {
+            val lane = script.envelopes.single { it.deck == DeckTarget.OUT && it.kind == kind }
+            val peak = lane.values.indexOf(1f)
+            assertTrue(peak > 0 && lane.timesSec[peak] - lane.timesSec[peak - 1] >= .060)
+            for (millisecond in 0..(lane.timesSec.last() * 1000).toInt()) {
+                val start = millisecond / 1000.0
+                val step = ChoreoGuard.evaluateLaneAt(lane, start + .010) - ChoreoGuard.evaluateLaneAt(lane, start)
+                assertTrue(kotlin.math.abs(step) <= .20, "$kind at $start: $step")
+            }
         }
     }
 

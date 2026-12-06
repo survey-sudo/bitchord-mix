@@ -472,6 +472,101 @@ void setStraightDeck(Renderer& renderer, int index, int seconds, double ratio = 
   deck.runOn = true;
 }
 
+double rms(const std::vector<float>& samples, int start, int count) {
+  double energy = 0;
+  for (int offset = 0; offset < count; ++offset) energy += samples[start + offset] * samples[start + offset];
+  return std::sqrt(energy / count);
+}
+
+void dropKickAndDenseGain(int rate) {
+  using bitchord::loopmix::Envelope;
+  constexpr double strike = 1;
+  constexpr double arrival = .080;
+  Envelope fader{{0}, {0}}, bass, vocal;
+  for (int point = 0; point <= 16; ++point) {
+    const double phase = point / 16.0;
+    const float eased = float(phase * phase * (3 - 2 * phase));
+    fader.times.push_back(strike + arrival * phase);
+    fader.values.push_back(float((1 - std::cos(kPi * phase)) / 2));
+    bass.times.push_back(strike + arrival * phase);
+    bass.values.push_back(eased);
+    vocal.times.push_back(strike + .17 * phase);
+    vocal.values.push_back(1 - .8f * eased);
+  }
+  auto maxStep = [&](const Envelope& lane) {
+    float maximum = 0;
+    for (size_t index = 0; index < lane.times.size(); ++index)
+      assert(std::abs(lane.clubGainAt(lane.times[index]) - lane.values[index]) < 1e-6f);
+    for (int frame = rate; frame <= int((strike + .2) * rate); ++frame)
+      maximum = std::max(maximum, std::abs(lane.clubGainAt(double(frame) / rate) - lane.clubGainAt(double(frame - 1) / rate)));
+    return maximum;
+  };
+  const float bassStep = maxStep(bass), vocalStep = maxStep(vocal);
+  assert(bassStep < .0005f && vocalStep < .0002f);
+  const Envelope edge{{strike, strike + .001}, {0, 1}};
+  assert(edge.clubGainAt(strike + .001) < .1f && edge.clubGainAt(strike + .020) == 1);
+  const auto kick = [&](const Envelope& low) {
+    Renderer renderer(rate);
+    setStraightDeck(renderer, 1, 3);
+    auto& deck = renderer.deck(1);
+    for (int frame = rate; frame < int(deck.left.size()); ++frame) {
+      const int sinceStrike = frame - rate;
+      deck.left[frame] = deck.right[frame] = sine(sinceStrike, 65, rate, .4f) * std::exp(-4.f * sinceStrike / rate);
+    }
+    deck.gain = fader;
+    deck.lr4Gain[0] = low;
+    Vc108RackSettings config;
+    config.unified = true;
+    assert(renderer.setVc108Rack(config));
+    renderer.prepare();
+    return rms(render(renderer, 2 * rate), rate + renderer.limiterLatencyFrames(), std::lround(.025 * rate));
+  };
+  const double reference = kick({}), ready = kick({{0}, {1}}), doubled = kick(bass);
+  std::printf("%d Hz drop 65 Hz first 25 ms: ready %.2f dBFS (%.2f dB vs fader only), doubled %.2f dBFS; "
+      "max gain step bass %.7f, vocal %.7f\n", rate, db(ready), db(ready / reference), db(doubled), bassStep, vocalStep);
+  assert(std::abs(db(ready / reference)) < .01 && db(ready / doubled) > 10);
+}
+
+void trimRecoveryAtSplice(int rate) {
+  constexpr double release = 1, splice = 2, glide = 1.25;
+  const auto run = [&](float scalar, float vocal, bool explicitRelease) {
+    Renderer renderer(rate);
+    setStraightDeck(renderer, 1, 4);
+    auto& deck = renderer.deck(1);
+    std::vector<float> voice(deck.left.size());
+    for (int frame = 0; frame < int(deck.left.size()); ++frame) {
+      voice[frame] = sine(frame, 600, rate, .1f);
+      deck.left[frame] = deck.right[frame] = voice[frame] + sine(frame, 200, rate, .1f);
+    }
+    assert(renderer.setDeckStem(1, 0, voice.data(), voice.data(), int(voice.size())));
+    Vc108RackSettings config;
+    config.unified = true;
+    config.beatSec = .5;
+    config.handoverFrame = int64_t(splice * rate);
+    if (explicitRelease) config.dryReleaseFrame = int64_t(release * rate);
+    config.deckBAutoTrimDb = scalar;
+    config.decks[1].vocalMatchDb = vocal;
+    config.postHandoverTrimGlideSec = glide;
+    assert(renderer.setVc108Rack(config));
+    renderer.prepare();
+    auto output = render(renderer, 3 * rate);
+    output.erase(output.begin(), output.begin() + renderer.limiterLatencyFrames());
+    return output;
+  };
+  const auto neutral = run(0, 0, true), scalar = run(6, 0, true), vocal = run(0, -6, true);
+  const auto legacyScalar = run(6, 0, false), legacyVocal = run(0, -6, false);
+  auto delta = [&](const std::vector<float>& signal, float hz, double time) {
+    return db(levelAt(signal, rate, hz, time - .010, time) / levelAt(neutral, rate, hz, time - .010, time));
+  };
+  const double scalarAtSplice = delta(scalar, 200, splice), vocalAtSplice = delta(vocal, 600, splice);
+  std::printf("%d Hz splice trim: scalar %+.3f dB, vocal %+.3f dB (legacy %+.3f, %+.3f dB)\n",
+      rate, scalarAtSplice, vocalAtSplice, delta(legacyScalar, 200, splice), delta(legacyVocal, 600, splice));
+  assert(std::abs(delta(scalar, 200, release - .1) - 6) < .05);
+  assert(std::abs(delta(vocal, 600, release - .1) + 6) < .05);
+  assert(std::abs(scalarAtSplice - .624) < .08 && std::abs(vocalAtSplice) < .02);
+  assert(std::abs(delta(legacyScalar, 200, splice) - 6) < .05 && std::abs(delta(legacyVocal, 600, splice) + 6) < .05);
+}
+
 void clubFilterEnvelope(int rate, FilterMode mode, int deckIndex) {
   const bool highPass = mode == FilterMode::HPF;
   const std::array<float, 4> cutoffs{280, 850, 4000, 18000};
@@ -595,7 +690,10 @@ void clubTailRetirement(int rate, int deckIndex, bool useHandover) {
     deck.stopAt = retire || useHandover ? release : 2.0;
     Vc108RackSettings config;
     config.beatSec = .5;
-    if (useHandover) config.handoverFrame = std::lround((retire ? handover : 2.0) * rate);
+    if (useHandover) {
+      config.handoverFrame = std::lround((retire ? handover : 2.0) * rate);
+      config.dryReleaseFrame = std::lround(release * rate);
+    }
     auto& club = config.decks[deckIndex];
     if (deckIndex == 0) {
       club.echoSend = club.echoReturn = .8f;
@@ -974,6 +1072,8 @@ void benchmark(int rate) {
 
 int main() {
   for (int rate : {44100, 48000}) {
+    dropKickAndDenseGain(rate);
+    trimRecoveryAtSplice(rate);
     isolator(rate);
     isolatorReturnToBypass(rate);
     filter(rate);

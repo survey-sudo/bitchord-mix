@@ -1776,8 +1776,8 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             }
         }
         val rate = sampleRate.toDouble()
-        var left: FloatArray
-        var right: FloatArray
+        val left: FloatArray
+        val right: FloatArray
         if (abs(stereo.sampleRate - rate) > 0.5) {
             onStep?.invoke("resample")
             left = MelSpectrogram.resample(rawLeft, stereo.sampleRate, rate) ?: return null
@@ -1786,18 +1786,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             left = rawLeft
             right = rawRight
         }
-        var decodedEndSec = startOut + left.size / rate
-        val eofTailPad = durationSeconds > 0.0 && toSeconds >= durationSeconds - EOF_TAIL_PAD_SEC
-        if ((LocalAudioSource.isLocal(uri) || loopCopy.rendition?.isComplete == true || eofTailPad) &&
-            left.isNotEmpty() && decodedEndSec < toSeconds && toSeconds - decodedEndSec <= 2.0 &&
-            decodedEndSec >= fromSeconds + 0.5
-        ) {
-            // A complete file can end slightly before its container duration.
-            val frames = kotlin.math.ceil((toSeconds - startOut) * rate).toInt()
-            left = left.copyOf(frames)
-            right = right.copyOf(frames)
-            decodedEndSec = startOut + left.size / rate
-        }
+        val decodedEndSec = startOut + minOf(left.size, right.size) / rate
         Log.d(
             TAG,
             "Loop region $trackId from ${loopCopy.key}: asked ${"%.2f".format(Locale.ROOT, fromSeconds)}s, " +
@@ -1900,7 +1889,6 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
          * the file ending: decode to the real end and silence-pad the remainder, the
          * same contract the coverage qualification assumes for loop/echo tails.
          */
-        const val EOF_TAIL_PAD_SEC = 2.0
 
         /** How long a handover keeps analysis off the cores, from the moment it is asked. */
         const val PLAYBACK_FIRST_MS = 2_000L

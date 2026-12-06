@@ -440,6 +440,10 @@ class TransitionFilterProcessor : BaseAudioProcessor() {
         if (echoLow.isNotEmpty()) echoLow.fill(0f)
         if (echoHigh.isNotEmpty()) echoHigh.fill(0f)
         if (echoRing.isNotEmpty()) echoRing.fill(0f)
+        // P1 #2: seek flush must also drop pre-seek plate/colour delay history so
+        // the tail is never replayed after a seek. Normal completion keeps the
+        // musical releaseColour() path; only this discontinuity flush parks hard.
+        colour.park()
         echoSend = 0f
         echoDry = 1f
         echoPosition = 0
@@ -682,7 +686,10 @@ class TransitionFilterProcessor : BaseAudioProcessor() {
     @AudioThread
     private fun startEcho() {
         echoSeenGeneration = echoGeneration
-        echoReleasing = false
+        // P1 #7: do not clear [echoReleasing] here. A release requested before
+        // the first block (arm immediately followed by release) must survive
+        // ring adoption so the silent ring drains and auto-parks instead of
+        // holding the limiter. setEcho() clears it for a genuine next echo.
         pendingEchoRing?.let {
             echoRing = it
             pendingEchoRing = null

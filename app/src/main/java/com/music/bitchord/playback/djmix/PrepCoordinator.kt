@@ -651,11 +651,15 @@ internal class PrepCoordinator(
                             loopBail("seek-emergency-tail", settle = false, preserveSeek = true, deferDisarm = true)
                             @Suppress("UNUSED_VARIABLE") val captured = activePlayer to audibleSpare
                         } else {
+                            // P1 #2: classic seek during FADING must force-abort through
+                            // the bail path (retire ramp + survivor-only reopen once
+                            // the spare quiets). A non-forced bail() freezes while
+                            // FADING, stranding the survivor filtered.
                             val spare = if (handedOff) outgoing else incoming
                             if (spare != null && RetireGuard.audible(spare.volume)) {
                                 beginTailOrFinish(spare, "seek-emergency-tail", "discontinuity:" + phaseName)
                             } else {
-                                bail()
+                                bail(force = true)
                             }
                         }
                     }

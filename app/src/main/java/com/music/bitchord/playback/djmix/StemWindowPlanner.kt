@@ -3,6 +3,7 @@ package com.music.bitchord.playback.djmix
 import android.util.Log
 import androidx.media3.common.MediaItem
 import com.music.bitchord.djmix.core.contracts.DeckTarget as CoreDeckTarget
+import com.music.bitchord.djmix.core.contracts.DeckStemRequirement
 import com.music.bitchord.djmix.core.contracts.MixOutcome
 import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.contracts.FailureKind
@@ -97,6 +98,11 @@ internal interface StemWindowHost {
         regionStartSec: Double,
         shouldAbort: () -> Boolean,
     ): StemSet?
+    /**
+     * P1 #8: cache-only stem lookup for [startSec..endSec]. Never launches
+     * inference. Default null for fakes, so test hosts keep current behavior.
+     */
+    fun cachedStems(trackId: String, sampleRate: Int, startSec: Double, endSec: Double): StemSet? = null
     fun publishIfCurrent(gen: Long, transform: (PreparedPair) -> PreparedPair)
     fun mixExecutor(): MixExecutor?
     fun onArtworkPrefetch(item: MediaItem)
@@ -204,7 +210,24 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                 it.plan != null
         }
         val caps = host.capabilities()
-        val stemsAllowed = host.canUseStems() && AutomixV2Choreo.useStems &&
+        // P1 #8: CPU-only compute gate must not discard already-validated cached
+        // stems. Provisional allowance counts same-pair reuse or best-effort
+        // canonical cache coverage for the outro (OUT) / intro (IN) candidate
+        // zones; the exact required-window check below validates after the plan
+        // freezes, and a miss still keeps the dry fallback (never launches CPU
+        // inference).
+        val samePairHasStems = reuseFrom != null &&
+            reuseFrom.outId == request.outTrack.id && reuseFrom.inId == request.inTrack.id &&
+            (reuseFrom.outStems != null || reuseFrom.inStems != null)
+        val cachedProbe = runCatching {
+            val rate = request.sampleRate.coerceAtLeast(1)
+            val outDur = request.outTrack.durationSec.takeIf { it.isFinite() && it > 1.0 } ?: outA.duration
+            val inDur = request.inTrack.durationSec.takeIf { it.isFinite() && it > 1.0 } ?: inA.duration
+            hasCachedCoverage(host::cachedStems, request.outTrack.id, rate, outDur, outA, isOutgoing = true) ||
+                hasCachedCoverage(host::cachedStems, request.inTrack.id, rate, inDur, inA, isOutgoing = false)
+        }.getOrDefault(false)
+        val stemsAllowed = (host.canUseStems() || samePairHasStems || cachedProbe) &&
+            AutomixV2Choreo.useStems &&
             ChoreoCaps.has(caps, ChoreoCaps.STEMS) && !request.preferNoStemVariant
         val input = PlanInput(
             outTrack = request.outTrack,
@@ -568,9 +591,34 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                 ?.let { compositeStemSetForRegion(inRegion, it, request.sampleRate) }
                 ?.takeIf { StemAdapter.matchesRegion(it, inRegion.left.size, request.sampleRate) }
         } else null
+        // P1 #8: exact required-window cache coverage (cache-only, never inference).
+        // Validated against the overlap window, region, and per-deck required stem
+        // kinds before attach; a miss leaves needSep set so the CPU gate below
+        // decides (dry fallback). A cached set that lacks a required kind is a
+        // miss, not a silent key change.
+        val outCachedKinds = planV1?.let { requiredSharedKinds(it.requiredStems, CoreDeckTarget.OUT) } ?: emptyList()
+        val inCachedKinds = planV1?.let { requiredSharedKinds(it.requiredStems, CoreDeckTarget.IN) } ?: emptyList()
+        val cachedOutStems = if (slicedOutStems == null && needOutStems && outRegion != null && outStemInput != null) {
+            host.cachedStems(request.outTrack.id, request.sampleRate, outStemStartSec, outStemEndSec)
+                ?.takeIf { StemAdapter.matchesRegion(it, outStemInput.left.size, request.sampleRate) }
+                ?.takeIf { hasRequiredKinds(it, outCachedKinds) }
+                ?.let { compositeStemSetForRegion(outRegion, it, request.sampleRate) }
+                ?.takeIf { StemAdapter.matchesRegion(it, outRegion.left.size, request.sampleRate) }
+                ?.takeIf { hasRequiredKinds(it, outCachedKinds) }
+        } else null
+        val cachedInStems = if (slicedInStems == null && needInStems && inRegion != null && inStemInput != null) {
+            host.cachedStems(request.inTrack.id, request.sampleRate, inStemStartSec, inStemEndSec)
+                ?.takeIf { StemAdapter.matchesRegion(it, inStemInput.left.size, request.sampleRate) }
+                ?.takeIf { hasRequiredKinds(it, inCachedKinds) }
+                ?.let { compositeStemSetForRegion(inRegion, it, request.sampleRate) }
+                ?.takeIf { StemAdapter.matchesRegion(it, inRegion.left.size, request.sampleRate) }
+                ?.takeIf { hasRequiredKinds(it, inCachedKinds) }
+        } else null
+        val effectiveOutStems = slicedOutStems ?: cachedOutStems
+        val effectiveInStems = slicedInStems ?: cachedInStems
 
-        val needSepOut = needOutStems && slicedOutStems == null && outRegion != null && outStemInput != null
-        val needSepIn = needInStems && slicedInStems == null && inRegion != null && inStemInput != null
+        val needSepOut = needOutStems && effectiveOutStems == null && outRegion != null && outStemInput != null
+        val needSepIn = needInStems && effectiveInStems == null && inRegion != null && inStemInput != null
 
         if (planV1?.hasNoStemVariant == true && (needSepOut || needSepIn)) {
             host.scheduleSafeTierBuild(gen, planV1.planId)
@@ -582,8 +630,8 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                 planV1 = planV1,
                 needOutStems = needOutStems,
                 needInStems = needInStems,
-                outStems = slicedOutStems,
-                inStems = slicedInStems,
+                outStems = effectiveOutStems,
+                inStems = effectiveInStems,
             )
             finalizePreparedPair(
                 gen = gen,
@@ -592,18 +640,18 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                 effectivePlan = effectivePlan,
                 planV1 = planV1,
                 v2Prep = v2Prep,
-                outA = host.applyStemPerception(outA, slicedOutStems, outRegion),
-                inA = host.applyStemPerception(inA, slicedInStems, inRegion),
+                outA = host.applyStemPerception(outA, effectiveOutStems, outRegion),
+                inA = host.applyStemPerception(inA, effectiveInStems, inRegion),
                 sungOut = sungOut,
                 sungIn = sungIn,
                 outRegion = outRegion,
                 inRegion = inRegion,
-                outStems = slicedOutStems,
-                inStems = slicedInStems,
-                outStemWindowStartSec = outStemStartSec.takeIf { slicedOutStems != null },
-                outStemWindowEndSec = outStemEndSec.takeIf { slicedOutStems != null },
-                inStemWindowStartSec = inStemStartSec.takeIf { slicedInStems != null },
-                inStemWindowEndSec = inStemEndSec.takeIf { slicedInStems != null },
+                outStems = effectiveOutStems,
+                inStems = effectiveInStems,
+                outStemWindowStartSec = outStemStartSec.takeIf { effectiveOutStems != null },
+                outStemWindowEndSec = outStemEndSec.takeIf { effectiveOutStems != null },
+                inStemWindowStartSec = inStemStartSec.takeIf { effectiveInStems != null },
+                inStemWindowEndSec = inStemEndSec.takeIf { effectiveInStems != null },
                 stemMsOut = 0L,
                 stemMsIn = 0L,
                 stemsCompleted = initialCompleted,
@@ -615,12 +663,53 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             return
         }
 
+        // P1 #8: cache miss + no compute capacity -> dry fallback, never launch
+        // CPU inference. Partial cache coverage is kept; the missing side stays dry.
+        if (!host.canUseStems()) {
+            val (dryCompleted, dryRequired) = countCompletedAndRequiredStems(
+                authoritativeV1 = authoritativeV1,
+                planV1 = planV1,
+                needOutStems = needOutStems,
+                needInStems = needInStems,
+                outStems = effectiveOutStems,
+                inStems = effectiveInStems,
+            )
+            finalizePreparedPair(
+                gen = gen,
+                request = request,
+                selected = selected,
+                effectivePlan = effectivePlan,
+                planV1 = planV1,
+                v2Prep = v2Prep,
+                outA = host.applyStemPerception(outA, effectiveOutStems, outRegion),
+                inA = host.applyStemPerception(inA, effectiveInStems, inRegion),
+                sungOut = sungOut,
+                sungIn = sungIn,
+                outRegion = outRegion,
+                inRegion = inRegion,
+                outStems = effectiveOutStems,
+                inStems = effectiveInStems,
+                outStemWindowStartSec = outStemStartSec.takeIf { effectiveOutStems != null },
+                outStemWindowEndSec = outStemEndSec.takeIf { effectiveOutStems != null },
+                inStemWindowStartSec = inStemStartSec.takeIf { effectiveInStems != null },
+                inStemWindowEndSec = inStemEndSec.takeIf { effectiveInStems != null },
+                stemMsOut = 0L,
+                stemMsIn = 0L,
+                stemsCompleted = dryCompleted,
+                stemsRequired = dryRequired,
+                analysisMs = analysisMs,
+                planMs = planMs,
+                windowStartSec = windowStartSec,
+            )
+            return
+        }
+
         // Run slow SCNet inference on dedicated single-thread `djmix-stems` so `djmix-prep` stays free.
         host.scope.launch(Dispatchers.Default) {
             try {
                 if (isAborted()) return@launch
-                var outStems = slicedOutStems
-                var inStems = slicedInStems
+                var outStems = effectiveOutStems
+                var inStems = effectiveInStems
                 var stemMsOut = 0L
                 var stemMsIn = 0L
 
@@ -1357,6 +1446,74 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
         internal const val STEM_WINDOW_MIN_SEC = 16.0
         internal const val STEM_WINDOW_MAX_SEC = 24.0
         internal const val GRACEFUL_RELEASE_EXTRA_SEC = 4.0
+
+        /**
+         * P1 #8: tight provisional cache probe. The canonical cache only answers
+         * when the requested window is contained in one stored StemSet, and the
+         * plan's exact stem window is unknowable pre-selection, so a single
+         * 24 s tail/head guess validates almost nothing (a miss on [outDur-24,
+         * outDur] is compatible with a cached [156,172] window). Probe small
+         * 12 s windows sliding over the exit (outro) and entry (intro)
+         * candidate zones instead: any contained window proves validated
+         * compatible coverage for that track. False positives are harmless —
+         * the exact required-window check still decides attachment, and a miss
+         * keeps the dry fallback. Never launches inference.
+         */
+        private const val PROBE_WINDOW_SEC = 12.0
+        private const val PROBE_STEP_SEC = 8.0
+
+        internal fun cachedProbeWindows(
+            durationSec: Double,
+            analysis: TrackAnalysis,
+            isOutgoing: Boolean,
+        ): List<Pair<Double, Double>> {
+            val dur = durationSec.takeIf { it.isFinite() } ?: analysis.duration
+            if (!dur.isFinite() || dur < 4.0) return emptyList()
+            if (dur <= PROBE_WINDOW_SEC) return listOf(0.0 to dur)
+            val zone = if (isOutgoing) {
+                val outro = analysis.outroStartTime.takeIf { it.isFinite() && it in 0.0..dur } ?: (dur - 24.0).coerceAtLeast(0.0)
+                (outro - 24.0).coerceAtLeast(0.0) to dur
+            } else {
+                val intro = analysis.introEndTime.takeIf { it.isFinite() && it in 0.0..dur } ?: 24.0
+                0.0 to (intro + 32.0).coerceAtMost(dur)
+            }
+            val windows = mutableListOf<Pair<Double, Double>>()
+            var start = zone.first
+            while (start + PROBE_WINDOW_SEC <= zone.second) {
+                windows += start to start + PROBE_WINDOW_SEC
+                start += PROBE_STEP_SEC
+            }
+            val edge = if (isOutgoing) (dur - PROBE_WINDOW_SEC).coerceAtLeast(0.0) to dur else 0.0 to PROBE_WINDOW_SEC.coerceAtMost(dur)
+            if (edge !in windows) windows += edge
+            return windows
+        }
+
+        internal fun hasCachedCoverage(
+            lookup: (trackId: String, sampleRate: Int, startSec: Double, endSec: Double) -> StemSet?,
+            trackId: String,
+            sampleRate: Int,
+            durationSec: Double,
+            analysis: TrackAnalysis,
+            isOutgoing: Boolean,
+        ): Boolean = cachedProbeWindows(durationSec, analysis, isOutgoing)
+            .any { (start, end) -> lookup(trackId, sampleRate, start, end) != null }
+
+        /** Shared-kind view of the V1 per-deck stem requirements. */
+        internal fun requiredSharedKinds(
+            required: Collection<DeckStemRequirement>,
+            deck: CoreDeckTarget,
+        ): List<StemKind> = required.filter { it.deck == deck }.map {
+            when (it.stem) {
+                CoreStemKind.VOCALS -> StemKind.VOCALS
+                CoreStemKind.DRUMS -> StemKind.DRUMS
+                CoreStemKind.BASS -> StemKind.BASS
+                CoreStemKind.OTHER -> StemKind.OTHER
+            }
+        }
+
+        /** True when [stems] carries every required kind at full width (as [countCompletedAndRequiredStems] counts). */
+        internal fun hasRequiredKinds(stems: StemSet?, required: Collection<StemKind>): Boolean =
+            stems != null && required.all { stems.left[it]?.size == stems.frames && stems.right[it]?.size == stems.frames }
 
         /** Extra Song A audio when Graceful Release is holding a vocal phrase past the overlap. */
         internal fun songAGracefulExtensionSec(gracefulReleaseExtendsVocal: Boolean): Double =

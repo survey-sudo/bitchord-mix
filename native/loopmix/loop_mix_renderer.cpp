@@ -171,31 +171,6 @@ inline float wetRetireMul(double t, double fadeStart, double stopAt) {
   return float(std::clamp(0.5 * (1.0 + std::cos(kPi * u)), 0.0, 1.0));
 }
 
-float clubCurve(const Envelope& lane, double time) {
-  if (lane.times.size() < 2 || time < lane.times.front()) return std::clamp(lane.at(time), 0.f, 4.f);
-  const auto start = std::lower_bound(lane.times.begin() + 1, lane.times.end(), time - .020);
-  for (auto edge = start; edge != lane.times.end(); ++edge) {
-    const size_t index = size_t(edge - lane.times.begin());
-    const double begin = lane.times[index - 1];
-    if (time < begin) break;
-    if (*edge - begin > .020000001 || time > begin + .020 || lane.values[index] == lane.values[index - 1]) continue;
-    const float from = std::clamp(lane.values[index - 1], 0.f, 4.f);
-    const float to = std::clamp(lane.values[index], 0.f, 4.f);
-    const float position = float((time - begin) / .020);
-    const float angle = position * float(kPi / 2);
-    const float in = std::sin(angle), out = std::cos(angle);
-    return std::sqrt(from * from * out * out + to * to * in * in);
-  }
-  return std::clamp(lane.at(time), 0.f, 4.f);
-}
-
-float vocalTrim(const Vc108DeckSettings& config, double time, double handover, double beat) {
-  if (config.vocalMatchDb >= 0.f) return 1.f;
-  const float db = std::clamp(config.vocalMatchDb, -8.f, 0.f) *
-      (1.f - vc105::smooth(time, handover, handover + 16 * beat));
-  return std::exp2(db * .1660964f);
-}
-
 float graceVocalGain(const Deck& deck, double time, double fadeStart, double rate) {
   const double start = (deck.heldStartup ? deck.activeStartFrame : deck.knotTimes.front()) / rate;
   const float lift = vc105::smooth(time, start, start + .020);
@@ -217,6 +192,17 @@ float Envelope::at(double time) const {
   const double v0 = values[i - 1], v1 = values[i];
   if (exponential && v0 > 0 && v1 > 0) return float(v0 * std::pow(v1 / v0, f));
   return float(v0 + (v1 - v0) * f);
+}
+
+float Envelope::clubGainAt(double time) const {
+  if (times.size() != 2 || times[1] - times[0] >= .020) return std::clamp(at(time), 0.f, 4.f);
+  const float from = std::clamp(values[0], 0.f, 4.f);
+  const float to = std::clamp(values[1], 0.f, 4.f);
+  if (time <= times[0]) return from;
+  if (time >= times[0] + .020) return to;
+  const float angle = float((time - times[0]) / .020 * (kPi / 2));
+  const float in = std::sin(angle), out = std::cos(angle);
+  return std::sqrt(from * from * out * out + to * to * in * in);
 }
 
 void Biquad::lowShelf(double sampleRate, double frequency, double gainDb) {
@@ -734,7 +720,9 @@ bool Vc108RackSettings::valid() const {
   constexpr int64_t maxFrame = int64_t{1} << 48;
   if (!within(vocalUnmaskAmount, 0, 1) || !(beatSec == 0 || within(beatSec, .1, 4)) ||
       vocalReleaseEndFrame < -1 || vocalReleaseEndFrame > maxFrame || !std::isfinite(deckBAutoTrimDb) ||
-      !within(postHandoverTrimGlideSec, 0, 300) || handoverFrame < -1 || handoverFrame > maxFrame) return false;
+      !within(postHandoverTrimGlideSec, 0, 300) || handoverFrame < -1 || handoverFrame > maxFrame ||
+      dryReleaseFrame < -1 || dryReleaseFrame > maxFrame ||
+      (handoverFrame >= 0 && dryReleaseFrame > handoverFrame)) return false;
   for (const auto& deck : decks) {
     const auto& ramp = deck.tempoRamp;
     if (ramp.rampStartFrame < -maxFrame || ramp.rampEndFrame > maxFrame || ramp.rampEndFrame < ramp.rampStartFrame ||
@@ -2065,8 +2053,8 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
         const float b = decks_[1].gain.empty() ? 1.f : decks_[1].gain.at(time);
         const float faderPower = a * a + b * b;
         for (size_t band = 0; band < result.size(); ++band) {
-          const float ga = clubCurve(decks_[0].lr4Gain[band], time);
-          const float gb = clubCurve(decks_[1].lr4Gain[band], time);
+          const float ga = decks_[0].lr4Gain[band].clubGainAt(time);
+          const float gb = decks_[1].lr4Gain[band].clubGainAt(time);
           const float power = a * a * ga * ga + b * b * gb * gb;
           // A band handover and the full-band crossfader must not attenuate
           // the same energy twice. Preserve ownership/intentional silence and
@@ -2330,7 +2318,7 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
       if (club.isolatorEnabled || deck.dynamicLr4) {
         auto gains = club.bandGains;
         for (size_t band = 0; band < gains.size(); ++band)
-          if (!deck.lr4Gain[band].empty()) gains[band] = clubCurve(deck.lr4Gain[band], tMix) *
+          if (!deck.lr4Gain[band].empty()) gains[band] = deck.lr4Gain[band].clubGainAt(tMix) *
               (bandCorrection0[band] + (bandCorrection1[band] - bandCorrection0[band]) * frac);
         const auto isolated = clubFx.isolator.process({l, r}, gains);
         l = isolated.left;
@@ -2393,7 +2381,7 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
         if (probeActive_ && v2s.stemsOn && v2s.stemHas[0]) {
           const float vocalGain = deck.gracefulVocal ? graceVocalGain(deck, tMix, vocalFadeStart, sr) * g : g;
           sample.vocal = voice * (vocalGain * (vc108Active_ ? clubInputGain(int(index), tMix) *
-              vocalTrim(club, tMix, clubHandoverSec(), vc108BeatSec_) : 1.f));
+              clubVocalTrim(int(index), tMix) : 1.f));
         }
         const bool activeSend = n >= silentFrames && frame + n >= deck.knotTimes.front() &&
             (tMix < deck.stopAt || deck.gracefulVocal);
@@ -3093,12 +3081,26 @@ double Renderer::clubHandoverSec() const {
   return outgoing.knotTimes.empty() ? 0 : outgoing.knotTimes.back() / sampleRate_;
 }
 
+double Renderer::clubTrimStartSec() const {
+  return vc108Config_.dryReleaseFrame >= 0 ? double(vc108Config_.dryReleaseFrame) / sampleRate_ : clubHandoverSec();
+}
+
+float Renderer::clubVocalTrim(int index, double time) const {
+  const float trim = std::clamp(vc108Config_.decks[index].vocalMatchDb, -8.f, 0.f);
+  if (trim == 0.f) return 1.f;
+  const double handover = clubHandoverSec();
+  const double start = vc108Config_.dryReleaseFrame >= 0 ? std::min(clubTrimStartSec(), handover - .100) : handover;
+  const double end = vc108Config_.dryReleaseFrame >= 0 ? std::min(handover, start + 16 * vc108BeatSec_) : start + 16 * vc108BeatSec_;
+  const float db = trim * (1.f - vc105::smooth(time, start, end));
+  return std::exp2(db * .1660964f);
+}
+
 float Renderer::clubInputGain(int index, double time) const {
   const float trim = index == 1 ? std::clamp(vc108Config_.deckBAutoTrimDb, -9.f, 9.f) : 0.f;
   if (trim == 0.f) return kClubHeadroom;
-  const double handover = clubHandoverSec();
+  const double start = clubTrimStartSec();
   const double seconds = vc108Config_.postHandoverTrimGlideSec > 0 ? vc108Config_.postHandoverTrimGlideSec : 32 * vc108BeatSec_;
-  const float db = trim * (1.f - vc105::smooth(time, handover, handover + seconds));
+  const float db = trim * (1.f - vc105::smooth(time, start, start + seconds));
   return kClubHeadroom * std::exp2(db * .1660964f);
 }
 
@@ -3114,14 +3116,13 @@ void Renderer::fillStemInput(Deck& deck, int64_t from, int count, int64_t mixFra
   const bool split = deck.splitTimeline && deck.v2.stemsOn && deck.v2.stemHas[0];
   const bool hasStemGains = std::any_of(std::begin(deck.v2.stemGain), std::end(deck.v2.stemGain),
       [](const Envelope& lane) { return !lane.empty(); });
-  const double handover = clubHandoverSec();
   auto heardAt = [&](int offset) { return (refFrame + (double(from + offset) - refHeard) * invRate) / sr; };
   auto gainsAt = [&](double time, std::array<float, 4>& gains) {
     for (size_t kind = 0; kind < gains.size(); ++kind) {
       const auto& lane = deck.v2.stemGain[kind];
-      gains[kind] = !hasStemGains || lane.empty() ? 1.f : vc108Active_ ? clubCurve(lane, time) : std::clamp(lane.at(time), 0.f, 4.f);
+      gains[kind] = !hasStemGains || lane.empty() ? 1.f : vc108Active_ ? lane.clubGainAt(time) : std::clamp(lane.at(time), 0.f, 4.f);
     }
-    if (deck.v2.stemHas[0] && vc108Active_) gains[0] *= vocalTrim(club, time, handover, vc108BeatSec_);
+    if (deck.v2.stemHas[0] && vc108Active_) gains[0] *= clubVocalTrim(index, time);
     if (deck.gracefulVocal) {
       const float backing = time >= deck.stopAt ? 0.f : deck.gain.empty() ? 1.f : deck.gain.at(time);
       gains[0] *= graceVocalGain(deck, time, double(vc108Config_.vocalReleaseEndFrame) / sr, sr);

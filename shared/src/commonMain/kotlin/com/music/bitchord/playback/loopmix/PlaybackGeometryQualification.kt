@@ -1,5 +1,8 @@
 package com.music.bitchord.playback.loopmix
 
+import com.music.bitchord.djmix.core.recipes.RecipeInterpreter
+import com.music.bitchord.djmix.core.recipes.ScriptExecutionGuard
+import com.music.bitchord.playback.djmix.CanonicalGeometryBuilder
 import com.music.bitchord.playback.djmix.StraightRateMode
 import com.music.bitchord.playback.smart.HandoffStatus
 import com.music.bitchord.playback.smart.LoopMix
@@ -260,11 +263,24 @@ object PlaybackGeometryQualification {
         val tailRate = if (clock.beats >= 1) plan.out.beatSec /
             (clock.beatTimes[clock.beats] - clock.beatTimes[clock.beats - 1]).coerceAtLeast(1e-6) else 1.0
         val knots = PlaybackDeckGeometry.buildDeckKnots(plan, clock, sampleRate, outAnalysis, inAnalysis,
-            !plan.outLoops && stop > clock.releaseAt + 1e-6, stop, tailRate, straightRateMode, level)
+            !plan.outLoops && stop > clock.releaseAt + 1e-6, stop, tailRate.coerceIn(.85, 1.15), straightRateMode, level)
         val geometry = incomingGeometry(plan, clock, knots)
         val timing = plan.vc108Timing
         val outLoop = timing?.outgoingLoopSource
         val inLoop = timing?.incomingLoopSource
+        val outFrom = maxOf(0.0, minOf(nominal.outFrom, plan.out.loopStart - 3.2, outLoop?.start ?: Double.POSITIVE_INFINITY))
+        val inFrom = maxOf(0.0, minOf(nominal.inFrom, inLoop?.start ?: Double.POSITIVE_INFINITY))
+        val frozenPlan = timing?.frozenPlan
+        val mandatory = frozenPlan?.let {
+            val empty = FloatArray(0)
+            val raw = CanonicalGeometryBuilder.canonicalGeometry(plan, clock, knots, LoopRegion(empty, empty, outFrom),
+                LoopRegion(empty, empty, inFrom), sampleRate, 1f, false, stop)
+            RecipeInterpreter.freezeVc108DeckRates(it, raw, sampleRate, includeLandingTail = false)
+        }
+        val mandatoryOutTo = mandatory?.let {
+            outFrom + RecipeInterpreter.mandatoryOutgoingPcmFrames(requireNotNull(frozenPlan), it, sampleRate) / sampleRate
+        }
+        val frozenInTo = mandatory?.let { inFrom + ScriptExecutionGuard.incomingRequiredPcmFrames(it, sampleRate) / sampleRate }
         val regionTo = when {
             timing != null -> maxOf(knots.outPositionsSec.maxOrNull()!!,
                 plan.out.loopStart + timing.approachSeconds * (1.0 + timing.outgoingRate) / 2 +
@@ -272,7 +288,7 @@ object PlaybackGeometryQualification {
             straightRateMode != null -> knots.outPositionsSec.maxOrNull()!! + .5
             else -> nominal.outTo
         }
-        val inPlayedEnd = if (timing != null) {
+        val inPlayedEnd = frozenInTo ?: if (timing != null) {
             val release = timing.incomingLoopReleaseSec ?: plan.incomingHoldSec
             val start = inLoop?.endInclusive ?: plan.inn.loopStart
             start + (clock.releaseAt - release).coerceAtLeast(0.0) * timing.incomingRate +
@@ -285,10 +301,12 @@ object PlaybackGeometryQualification {
         val inTo = beforeEof(maxOf(nominal.inTo, geometry.handoverTrack + nominal.inTo - clock.elementTrackTime,
             inPlayedEnd + maxOf(5.2, landingExtension), geometry.handoverTrack + 5.2), inAnalysis)
         return LoopMix.RegionBounds(
-            maxOf(0.0, minOf(nominal.outFrom, plan.out.loopStart - 3.2, outLoop?.start ?: Double.POSITIVE_INFINITY)),
-            maxOf(outTo, outLoop?.endInclusive?.plus(.008) ?: if (plan.outLoops) plan.out.loopEnd + .008 else 0.0),
-            maxOf(0.0, minOf(nominal.inFrom, inLoop?.start ?: Double.POSITIVE_INFINITY)),
+            outFrom,
+            maxOf(outTo, mandatoryOutTo ?: (outLoop?.endInclusive?.plus(.008) ?: if (plan.outLoops) plan.out.loopEnd + .008 else 0.0)),
+            inFrom,
             maxOf(inTo, inPlayedEnd, inLoop?.endInclusive?.plus(.008) ?: 0.0),
+            mandatoryOutTo,
+            inPlayedEnd.takeIf { timing != null },
         )
     }
 
@@ -306,6 +324,7 @@ object PlaybackGeometryQualification {
     fun coversPreparedOutgoing(
         plan: LoopMix.Plan, sampleRate: Int, region: LoopRegion, analysis: TrackAnalysis?, bounds: LoopMix.RegionBounds,
     ): Boolean {
+        bounds.mandatoryOutTo?.let { return coversPhysical(region, sampleRate, bounds.outFrom, it) }
         val end = preparedEnd(bounds.outTo, analysis, region, sampleRate,
             plan.outLoops || plan.vc108Timing?.outgoingLoopSource != null)
         return coversPhysical(region, sampleRate, bounds.outFrom, end) && coversOutgoingStartAndLoop(region, sampleRate, plan)
@@ -314,6 +333,7 @@ object PlaybackGeometryQualification {
     fun coversPreparedIncoming(
         plan: LoopMix.Plan, sampleRate: Int, region: LoopRegion, analysis: TrackAnalysis?, bounds: LoopMix.RegionBounds,
     ): Boolean {
+        bounds.mandatoryInTo?.let { return coversPhysical(region, sampleRate, bounds.inFrom, it) }
         val end = preparedEnd(bounds.inTo, analysis, region, sampleRate,
             plan.inLoops || plan.vc108Timing?.incomingLoopSource != null || analysis?.duration?.let { bounds.inTo > it } == true)
         return coversPhysical(region, sampleRate, bounds.inFrom, end)

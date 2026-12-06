@@ -25,7 +25,7 @@ import kotlin.math.roundToLong
 
 class LoopMixDriverTest {
     @Test
-    fun handoverRecoversRealPlayerLagAndRecordsThePostSeekPosition() {
+    fun handoverRecoversRealPlayerLagAndLeavesAlignmentUnmeasured() {
         Rig().use { rig ->
             val m = rig.session.handoverMixSec + .4
             val targetSec = rig.session.handoverTrack + .4
@@ -34,7 +34,9 @@ class LoopMixDriverTest {
             rig.finish(m, targetSec - 1.024)
 
             assertEquals(listOf((targetSec * 1000).roundToLong()), rig.incoming.seeks)
-            assertEquals(12.0, rig.session.alignedErrorMs, 1.0)
+            // P1 #3: post-seek player sits on the target by construction; without a
+            // fresh sink timestamp, alignment stays unmeasured (NaN), not near-zero.
+            assertTrue(rig.session.alignedErrorMs.isNaN())
             assertEquals(listOf("loop-handover-drift-recovery"), rig.completions)
             assertNull(rig.controller.loopState.loopSession)
         }

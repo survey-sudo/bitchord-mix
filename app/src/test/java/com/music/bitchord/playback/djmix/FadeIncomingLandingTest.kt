@@ -140,6 +140,8 @@ class FadeIncomingLandingTest {
         r.inn.position = 1_000L
         r.drive()
         val wet = r.filters.inWet
+        // Intentional user pause parks the blend; the watchdog must not trip.
+        r.inn.playWhenReady = false
         r.now += 10_000L
         r.drive()
         assertEquals("FADING", r.phase)
@@ -158,6 +160,71 @@ class FadeIncomingLandingTest {
         r.now += FADING_STALL_BAIL_MS
         r.drive()
         assertEquals("BAILING", r.phase)
+    }
+
+    // P1 #1: terminal B after handoff bails immediately, not after a 30 s hang.
+    @Test fun incomingEndedAfterHandoffBailsImmediately() = withRig { r ->
+        r.arm(spec(FilterTransitionVariant.SWEEP))
+        r.out.position = r.out.duration
+        r.out.state = Player.STATE_ENDED
+        r.inn.position = 1_000L
+        r.drive() // handoff happens here
+        assertEquals("FADING", r.phase)
+        r.inn.state = Player.STATE_ENDED
+        r.drive()
+        assertEquals("BAILING", r.phase)
+    }
+
+    @Test fun incomingIdleAfterHandoffBailsImmediately() = withRig { r ->
+        r.arm(spec(FilterTransitionVariant.SWEEP))
+        r.out.position = r.out.duration
+        r.out.state = Player.STATE_ENDED
+        r.inn.position = 1_000L
+        r.drive() // handoff happens here
+        assertEquals("FADING", r.phase)
+        r.inn.state = Player.STATE_IDLE
+        r.drive()
+        assertEquals("BAILING", r.phase)
+    }
+
+    // P1 #1: stalled non-advancing READY with play requested bails after the bound.
+    @Test fun stalledReadyAfterHandoffBailsAfterStallBound() = withRig { r ->
+        r.arm(spec(FilterTransitionVariant.SWEEP))
+        r.out.position = r.out.duration
+        r.out.state = Player.STATE_ENDED
+        r.inn.position = 1_000L
+        r.inn.state = Player.STATE_READY
+        r.inn.playWhenReady = true
+        r.drive() // handoff + first stall observation
+        assertEquals("FADING", r.phase)
+        r.now += FADING_STALL_BAIL_MS
+        r.drive()
+        assertEquals("BAILING", r.phase)
+    }
+
+    // P1 #1: real advancement resets the stall clock; a stall that recovers completes.
+    @Test fun advancingPositionResetsStallClock() = withRig { r ->
+        r.arm(spec(FilterTransitionVariant.SWEEP))
+        r.out.position = r.out.duration
+        r.out.state = Player.STATE_ENDED
+        r.inn.position = 1_000L
+        r.inn.state = Player.STATE_READY
+        r.inn.playWhenReady = true
+        r.drive()
+        r.now += 2_000L
+        r.inn.position = 2_000L // advancement
+        r.drive()
+        assertEquals("FADING", r.phase)
+        r.now += 2_000L
+        r.drive() // cumulative 4 s but only 2 s frozen: no bail
+        assertEquals("FADING", r.phase)
+    }
+
+    // P1 #7: arrival completion must not arm a silent echo on the survivor.
+    @Test fun arrivalCompletionDoesNotArmSilentEcho() {
+        val sink = RecordingFilters()
+        FadeRideCurves(sink, sink).rideFilters(spec(FilterTransitionVariant.SWEEP), 1f, 1f)
+        assertNull("no silent echo arm at completion", sink.inEcho)
     }
 
     @Test fun switchingOffDuringLandingReleasesRatherThanClampingItsRoom() = withRig { r ->
@@ -228,9 +295,12 @@ class FadeIncomingLandingTest {
         assertTrue("HP neutral: ${sink.inHp}", sink.inHp <= 25f)
         assertEquals(0f, sink.inWet, 0f)
         assertEquals(DjEffect.NONE, sink.inEffect)
-        assertNotNull("incoming echo reset reaches B", sink.inEcho)
-        assertEquals(0f, sink.inEcho!!.send, 0f)
-        assertEquals(1f, sink.inEcho!!.dry, 0f)
+        // P1 #7: completion is neutral via no echo arm (null), or via an explicit
+        // neutral arm; either way no silent ring is armed.
+        sink.inEcho?.let {
+            assertEquals(0f, it.send, 0f)
+            assertEquals(1f, it.dry, 0f)
+        }
     }
 
     private fun spec(variant: FilterTransitionVariant) = RideSpec(

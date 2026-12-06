@@ -421,7 +421,7 @@ int runLoopDomainProbe() {
     d.loopStart=kSampleRate/2;d.loopEnd=loop?kSampleRate:d.loopStart;
     d.releaseAt=loop?4*kSampleRate:1e18;
     d.knotTimes={0,hold*kSampleRate,(hold+3.5)*kSampleRate,(hold+4.5)*kSampleRate};
-    d.knotPositions={.5*kSampleRate,.5*kSampleRate,4*kSampleRate,5*kSampleRate};
+    d.knotPositions={.5*kSampleRate,.5*kSampleRate,4.0*kSampleRate,5.0*kSampleRate};
     if(hold==0){d.knotTimes.erase(d.knotTimes.begin());d.knotPositions.erase(d.knotPositions.begin());}
     d.runOn=true;r.prepare();std::vector<float> pcm(2*509);
     double lastPeak=0,beforeEOF=0;
@@ -439,7 +439,7 @@ int runLoopDomainProbe() {
     Renderer r(kSampleRate);auto& d=r.deck(0);
     d.left.assign(2*kSampleRate,.1f);d.right.assign(2*kSampleRate,-.1f);
     d.loopStart=kSampleRate/2;d.loopEnd=kSampleRate;d.releaseAt=1e18;
-    d.knotTimes={0,8*kSampleRate};d.knotPositions={.5*kSampleRate,8.5*kSampleRate};
+    d.knotTimes={0,8.0*kSampleRate};d.knotPositions={.5*kSampleRate,8.5*kSampleRate};
     d.runOn=true;
     if(roll) r.setLoopRoll(0,true,1,.125,7,48);
     r.prepare();std::vector<float> pcm(2*1021);double minimum=1;
