@@ -1079,5 +1079,6 @@ internal object MixFireObservation {
     }
 
     @Synchronized
-    fun latest(pair: PairKey): Fire? = fires[pair]
+    fun latest(pair: PairKey): Fire? =
+        fires[pair] ?: pair.occurrenceToken?.let { fires[pair.copy(occurrenceToken = null)] }
 }

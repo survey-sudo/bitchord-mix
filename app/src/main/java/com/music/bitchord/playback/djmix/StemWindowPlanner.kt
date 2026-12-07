@@ -374,6 +374,8 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             inArtist = request.inTrack.artist,
             djLevel = request.djLevel,
             mixEnergy = request.mixEnergy,
+            energyMode = request.energyMode,
+            autoEnergyDecision = request.autoEnergyDecision,
             state = PrepState.PLANNED,
             plan = effectivePlan,
             phraseScript = selected.phraseScript,
@@ -659,6 +661,9 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                     outId = request.outTrack.id,
                     inId = request.inTrack.id,
                     djLevel = request.djLevel,
+                    mixEnergy = request.mixEnergy,
+                    energyMode = request.energyMode,
+                    autoEnergyDecision = request.autoEnergyDecision,
                     state = PrepState.PLANNED,
                     sampleRate = request.sampleRate,
                     generation = gen,
@@ -1105,6 +1110,24 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
         val usedNoStemVariant = if (planV1 != null) {
             request.preferNoStemVariant || (rawPartialStemMissing && !partialStemsCanCompile)
         } else request.preferNoStemVariant || (script?.outUsesStems != true && script?.inUsesStems != true && stemsRequired > 0)
+        if (usedNoStemVariant && planV1?.choreography?.technique ==
+            com.music.bitchord.djmix.core.contracts.DjTechnique.INSTRUMENTAL_BED && !request.preferNoStemVariant) {
+            // C4 needs a real outgoing vocal split. Reuse the existing pre-commit
+            // dry replan, with a new technique/plan id, rather than call dry PCM a bed.
+            val timings = PairTimings(outId = request.outTrack.id, inId = request.inTrack.id,
+                prepStartMs = host.nowMs() - analysisMs, analysisMs = analysisMs, planMs = planMs,
+                stemMsOut = stemMsOut, stemMsIn = stemMsIn,
+                fallbackReason = "instrumental_bed_stems_unavailable_replanned")
+            val reuse = PreparedPair(outId = request.outTrack.id, inId = request.inTrack.id, generation = gen,
+                djLevel = request.djLevel, mixEnergy = request.mixEnergy,
+                energyMode = request.energyMode, autoEnergyDecision = request.autoEnergyDecision,
+                state = PrepState.PLANNED,
+                sampleRate = request.sampleRate, outRegion = outRegion, inRegion = inRegion,
+                outAnalysis = outA, inAnalysis = inA)
+            executePlan(gen, request.copy(preferNoStemVariant = true), timings, outA, inA, reuse,
+                pcmRetryAttempt = 0, forceNoStem = true)
+            return
+        }
         if (usedNoStemVariant && (planV1?.hasNoStemVariant == false || canonicalRecipe?.noStemSteps?.isEmpty() == true)) {
             abandon(gen, request, RefusalReason.NO_STEM_RECIPE_UNAVAILABLE, "required_stems_unavailable_no_dry_variant")
             return
@@ -1144,7 +1167,8 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                     fxCount = if (planV1 != null) 0 else script?.fxCount ?: 0,
                     stems = stemsCount,
                     fallbackReason = selected.fallbackReason.ifBlank {
-                        if (usedNoStemVariant && stemsCompleted < stemsRequired) "stems_unavailable_using_no_stem_steps" else ""
+                        if (usedNoStemVariant && stemsCompleted < stemsRequired) "stems_unavailable_using_no_stem_steps"
+                        else cur.timings.fallbackReason
                     },
                 ),
             )

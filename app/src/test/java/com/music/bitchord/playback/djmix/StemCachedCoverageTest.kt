@@ -47,6 +47,62 @@ import kotlin.math.roundToLong
 class StemCachedCoverageTest {
 
     @Test
+    fun missingInstrumentalBedStemsReplanBeforeCommitWithActualDryTechnique() {
+        val dispatcher = StandardTestDispatcher(TestCoroutineScheduler())
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        val stemCalls = AtomicInteger(0)
+        val replans = AtomicInteger(0)
+        val preparer = PairPreparer(
+            scope = scope,
+            analysisFor = { usableAnalysis(it) },
+            analysisUpdates = MutableSharedFlow(),
+            songMapFor = { id, a -> SongMaps.fromAnalysis(id, a) },
+            canUseStems = { true },
+            planSelector = TransitionPlanSelector { input ->
+                if (input.preferNoStemVariant) {
+                    replans.incrementAndGet()
+                    selectedPlan(input, testPlan(), "S2").let { base -> base.copy(
+                        transitionPlanV1 = base.transitionPlanV1!!.copy(requiredStems = emptySet(),
+                            choreography = com.music.bitchord.djmix.core.contracts.Vc108Choreography(
+                                com.music.bitchord.djmix.core.contracts.DjTechnique.BASS_TRADE)),
+                    ) }
+                } else selectedPlan(input, testPlan(), "C4").let { base -> base.copy(
+                    transitionPlanV1 = base.transitionPlanV1!!.copy(hasNoStemVariant = false,
+                        requiredStems = setOf(
+                            com.music.bitchord.djmix.core.contracts.DeckStemRequirement(DeckTarget.OUT,
+                                com.music.bitchord.djmix.core.contracts.StemKind.VOCALS),
+                            com.music.bitchord.djmix.core.contracts.DeckStemRequirement(DeckTarget.OUT,
+                                com.music.bitchord.djmix.core.contracts.StemKind.OTHER)),
+                        choreography = com.music.bitchord.djmix.core.contracts.Vc108Choreography(
+                            com.music.bitchord.djmix.core.contracts.DjTechnique.INSTRUMENTAL_BED)),
+                ) }
+            },
+            decodeRegion = ::decodedRegion,
+            separateStems = { _, _, _, _, _, _ -> stemCalls.incrementAndGet(); null },
+            capabilities = { ChoreoCaps.ALL },
+            mainDispatcher = dispatcher,
+            fullPreferredWaitMs = 0L,
+        )
+        try {
+            preparer.trigger(PrepRequest(PrepTrack("A", 200.0), PrepTrack("B", 200.0), DjLevel.FESTIVAL, 10.0, 8_000))
+            val ready = AtomicReferenceLatch().await {
+                preparer.state.value?.takeIf { it.state == PrepState.PREPARED || it.lastRefusalReason != null }
+            }
+            assertNotNull(ready)
+            assertEquals(PrepState.PREPARED, ready!!.state)
+            assertTrue(stemCalls.get() > 0)
+            assertEquals(1, replans.get())
+            assertEquals("S2", ready.transitionPlanV1?.recipeId)
+            assertEquals(com.music.bitchord.djmix.core.contracts.DjTechnique.BASS_TRADE,
+                ready.transitionPlanV1?.choreography?.technique)
+            assertEquals("instrumental_bed_stems_unavailable_replanned", ready.timings.fallbackReason)
+        } finally {
+            preparer.release()
+            scope.cancel()
+        }
+    }
+
+    @Test
     fun cpuOnlyUsesCachedStemsWithoutLaunchingInference() {
         val scheduler = TestCoroutineScheduler()
         val dispatcher = StandardTestDispatcher(scheduler)

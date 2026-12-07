@@ -69,6 +69,8 @@ data class PlannerRequest(
     /** Android plans geometry first; Lane 0 verifies decoded PCM before readiness. */
     val recentTechniques: List<com.music.bitchord.djmix.core.contracts.DjTechnique> = emptyList(),
     var mixEnergy: Int = defaultEnergyFor(djLevel),
+    /** Validated cache/reuse or a live separation route, rather than the user's preference. */
+    val stemsExpected: Boolean = false,
 ) {
     init {
         mixEnergy = mixEnergy.coerceIn(0, 100)

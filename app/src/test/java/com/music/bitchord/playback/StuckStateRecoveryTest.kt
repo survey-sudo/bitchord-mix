@@ -306,7 +306,7 @@ class StuckStateRecoveryTest {
 
     @Test
     fun hardWatchdogDoesNotReplacePreparationPreservedByScrubbingInsideArmWindow() {
-        for (moved in listOf(false, true)) withRig { r ->
+        for (moved in listOf(false, true)) for (withOccurrenceToken in listOf(false, true)) withRig { r ->
             val plan = TransitionPlanV1(
                 planId = "scrub-watchdog", generation = 7L, outTrackId = "A", inTrackId = "B",
                 djLevel = com.music.bitchord.djmix.core.contracts.DjLevel.CLUB,
@@ -314,10 +314,13 @@ class StuckStateRecoveryTest {
                 swapDownbeatMs = 184_000L, overlapDurationMs = 8_000L, barDurationMs = 2_000L,
                 recipeId = "F3", recipeName = "Stem Shuffle",
             )
+            val pair = if (withOccurrenceToken) PairKey(
+                "A", "B", com.music.bitchord.playback.djmix.prep.QueueOccurrence.token(r.first.player),
+            ) else PairKey("A", "B")
             val initial: MixState = if (moved) MixState.Moved(
-                pair = PairKey("A", "B"), generation = plan.generation, plan = plan,
+                pair = pair, generation = plan.generation, plan = plan,
                 fromExitMs = 160_000L, newExitMs = plan.frozenExitMs,
-            ) else MixState.Preparing(pair = PairKey("A", "B"), generation = plan.generation, plan = plan)
+            ) else MixState.Preparing(pair = pair, generation = plan.generation, plan = plan)
             val preserved = MixMachine.reduce(initial, MixEvent.UserSeek(175_000L)).first
             val executor = r.controller.mixExecutor
             // Seed only the reducer state; exercise the actual controller watchdog, not a policy copy.
@@ -465,5 +468,13 @@ class StuckStateRecoveryTest {
         r.call("tick")
         assertTrue(r.events("mix.fire").isEmpty())
         assertTrue(r.events("mix.watchdog").isEmpty())
+    }
+
+    @Test
+    fun mixFireObservationMatchesUntokenedRecordForTokenedPair() {
+        com.music.bitchord.playback.djmix.MixFireObservation.record(PairKey("obs-a", "obs-b"), 12_345L, "plan-obs", 9L)
+        val matched = com.music.bitchord.playback.djmix.MixFireObservation.latest(PairKey("obs-a", "obs-b", "slot-1"))
+        assertEquals("plan-obs", matched?.planId)
+        assertEquals(9L, matched?.generation)
     }
 }

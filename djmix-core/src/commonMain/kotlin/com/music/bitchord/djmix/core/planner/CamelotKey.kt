@@ -179,7 +179,7 @@ internal class LayeringHarmony private constructor(
 
     fun qualify(plan: TransitionPlanV1): TransitionPlanV1? {
         val move = plan.choreography ?: return plan
-        if (move.technique.signatureMove !in layered) return plan
+        if (move.technique !in layered && move.technique.signatureMove !in layered) return plan
         val incomingShift = shift ?: return null
         if (plan.outgoingPitchSemitones == 0 && plan.incomingPitchSemitones == incomingShift) return plan
         return plan.copy(outgoingPitchSemitones = 0, incomingPitchSemitones = incomingShift, acousticVerification = null,
@@ -191,6 +191,7 @@ internal class LayeringHarmony private constructor(
             DjTechnique.ACAPELLA_RIDE, DjTechnique.STEM_MASHUP_VOCAL_OVER, DjTechnique.STAGGERED_STEM_SHUFFLE,
             DjTechnique.HOOK_INTERPOLATION_TEASE, DjTechnique.DOUBLE_DROP, DjTechnique.PHRASE_BLEND,
             DjTechnique.MUFFLE_FILTER_OPEN, DjTechnique.LR4_BASS_SWAP, DjTechnique.VELVET_BLEND,
+            DjTechnique.GROOVE_TRADE, DjTechnique.BASS_TRADE, DjTechnique.HARMONIC_RISER, DjTechnique.INSTRUMENTAL_BED,
         )
 
         fun forPair(request: PlannerRequest): LayeringHarmony? {

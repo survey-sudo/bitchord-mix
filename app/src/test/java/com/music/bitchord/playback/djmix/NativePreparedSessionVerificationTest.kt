@@ -211,18 +211,22 @@ class NativePreparedSessionVerificationTest {
     }
 
     @Test fun fourBarVariantRebuildsConcreteClockAndRunsFreshNativeVerification() {
-        val original = pair()
+        val original = pair().let { p ->
+            p.copy(mixEnergy = 82, transitionPlanV1 = p.transitionPlanV1!!.copy(mixEnergy = 82))
+        }
         val compressed = com.music.bitchord.playback.smart.compressedFourBarPlan(original.transitionPlanV1!!)
         var probes = 0
         Host(original).use { host ->
-            val manager = PreparedSessionManager(host, AcousticProbeProvider { _, p ->
+            val manager = PreparedSessionManager(host, AcousticProbeProvider { req, p ->
                 probes++
+                assertEquals(82, req.mixEnergy)
                 assertTrue(p.overlapDurationMs <= 4 * p.barDurationMs)
                 native(p, false)
             })
             val materialized = requireNotNull(manager.materializeCandidate(
                 original.copy(transitionPlanV1 = compressed), compressed, noStem = true, recompile = true))
             val verified = requireNotNull(manager.verifyNativePair(materialized, true))
+            assertEquals(82, verified.transitionPlanV1!!.mixEnergy)
             assertTrue(probes > 0)
             assertEquals(compressed.overlapDurationMs / 1000.0,
                 com.music.bitchord.playback.smart.LoopMix.Clock(verified.plan!!).releaseAt, .001)

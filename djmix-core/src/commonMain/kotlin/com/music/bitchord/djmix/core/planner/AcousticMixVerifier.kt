@@ -192,7 +192,8 @@ object EnvelopeAcousticProbeProvider : AcousticProbeProvider {
         val targetLevel = minOf(aLevel, bLevel)
         // The unified engine holds A at full level until the authored arrival.
         // A generic cosine fade predicted a 25 LU hole while B was still held.
-        val curves = move?.takeIf { plan.recipeParams["clubEngine"] == 1.0 }?.let { ClubEngineCurves(plan, it) }
+        val curves = move?.takeIf { plan.recipeParams["clubEngine"] == 1.0 }
+            ?.let { ClubEngineCurves(plan, it, hasFullGrooveStems(request, plan)) }
         val outFader = curves?.fader(DeckTarget.OUT)
         val inFader = curves?.fader(DeckTarget.IN)
         val windows = (-1_000L until duration + 1_000L step 100).map { start ->
@@ -243,6 +244,10 @@ object EnvelopeAcousticProbeProvider : AcousticProbeProvider {
 
 private fun amp(db: Double): Double = 10.0.pow(db / 20.0)
 private fun db(amp: Double): Double = 20 * log10(amp.coerceAtLeast(1e-6))
+private fun hasFullGrooveStems(request: PlannerRequest, plan: TransitionPlanV1): Boolean =
+    !request.preferNoStemVariant && DeckTarget.entries.all { deck ->
+        StemKind.entries.all { kind -> plan.requiredStems.any { it.deck == deck && it.stem == kind } }
+    }
 
 object AcousticMixVerifier {
     const val MAX_REPAIR_PASSES = 1
@@ -285,9 +290,11 @@ object AcousticMixVerifier {
         val nonFinitePcm = windows.filter { !native || it.contextFlag == 0.0 }.any { w -> listOf(w.outgoingDryRms, w.incomingDryRms,
             w.outgoingVocalRms, w.incomingVocalRms, w.outgoingSubBassRms, w.incomingSubBassRms,
             w.summedLufs, w.truePeakDbtp).any { !it.isFinite() } }
-        val isolatedVocals = !request.preferNoStemVariant && listOf(DeckTarget.OUT, DeckTarget.IN).all { deck ->
-            plan.requiredStems.any { it.deck == deck && it.stem == StemKind.VOCALS }
-        }
+        val outVocalStemmed = !request.preferNoStemVariant &&
+            plan.requiredStems.any { it.deck == DeckTarget.OUT && it.stem == StemKind.VOCALS }
+        val inVocalStemmed = !request.preferNoStemVariant &&
+            plan.requiredStems.any { it.deck == DeckTarget.IN && it.stem == StemKind.VOCALS }
+        val isolatedVocals = outVocalStemmed && inVocalStemmed
         val lyricEvidence = (request.outTrack.lyricSpans.isNotEmpty() || request.lyricsOut.isNotEmpty()) &&
             (request.inTrack.lyricSpans.isNotEmpty() || request.lyricsIn.isNotEmpty())
         val outgoingLyrics = request.outTrack.lyricSpans + request.lyricsOut.map { LyricPhraseSpan(it.startMs, it.endMs) }
@@ -307,7 +314,8 @@ object AcousticMixVerifier {
         val postBaseline = meanLufs(post) ?: meanLufs(pre) ?: request.inTrack.integratedLufs.toDouble()
         val referencesA = windows.filter { it.contextFlag == 2.0 && it.summedLufs.isFinite() }.associateBy { it.startFrame }
         val referencesB = windows.filter { it.contextFlag == 3.0 && it.summedLufs.isFinite() }.associateBy { it.startFrame }
-        val curves = move?.takeIf { plan.recipeParams["clubEngine"] == 1.0 }?.let { ClubEngineCurves(plan, it) }
+        val curves = move?.takeIf { plan.recipeParams["clubEngine"] == 1.0 }
+            ?.let { ClubEngineCurves(plan, it, hasFullGrooveStems(request, plan)) }
         val outFader = curves?.fader(DeckTarget.OUT)
         val inFader = curves?.fader(DeckTarget.IN)
         fun alignedBaseline(window: AcousticProbeWindow): Double? {
@@ -357,10 +365,11 @@ object AcousticMixVerifier {
             val span = minOf(end, duration) - maxOf(start, 0.0)
             if (span <= 0) continue
             val t = (start + end) / 2
-            val lyricClash = lyricEvidence &&
-                outgoingLyrics.any { it.contains(plan.outgoingAt(t)) } &&
-                incomingLyrics.any { it.contains(plan.incomingAt(t)) } &&
-                window.outgoingDryRms > amp(-30.0) && window.incomingDryRms > amp(-30.0)
+            val outVocalActive = if (outVocalStemmed) window.outgoingVocalRms > amp(-22.0)
+                else outgoingLyrics.any { it.contains(plan.outgoingAt(t)) } && window.outgoingDryRms > amp(-30.0)
+            val inVocalActive = if (inVocalStemmed) window.incomingVocalRms > amp(-22.0)
+                else incomingLyrics.any { it.contains(plan.incomingAt(t)) } && window.incomingDryRms > amp(-30.0)
+            val lyricClash = lyricEvidence && outVocalActive && inVocalActive
             val stemClash = isolatedVocals && window.outgoingVocalRms > amp(-22.0) && window.incomingVocalRms > amp(-22.0)
             vocalRun = if (stemClash || lyricClash) vocalRun + span else 0.0
             longestVocal = maxOf(longestVocal, vocalRun)
@@ -470,6 +479,19 @@ object AcousticMixVerifier {
         } else emptyList()
         val lag = expectedLags.maxByOrNull { abs(it) }
         val lagSpread = if (expectedLags.size >= 2) expectedLags.max() - expectedLags.min() else 0.0
+        if (native && move?.technique == DjTechnique.DOUBLE_DROP && move.tempoGlide == null) {
+            // A cut-style double drop does not need sustained kick lock. It does
+            // need two actual attacks together at the selected strike; a grid or
+            // an energy spike alone cannot establish that.
+            val strike = (plan.swapDownbeatMs - plan.frozenExitMs).toDouble()
+            val strikeLags = windows.filter { window ->
+                window.contextFlag == 0.0 && window.startFrame * scale <= strike + 40 &&
+                    (window.startFrame + window.frameCount) * scale >= strike - 40 &&
+                    minOf(window.outgoingKickOnsetPeak, window.incomingKickOnsetPeak) >= .001
+            }.mapNotNull { it.kickLagMs?.takeIf { lagMs -> lagMs.isFinite() } }
+            metrics["doubleDropStrikeTransientObservations"] = strikeLags.size.toDouble()
+            strikeLags.maxByOrNull { abs(it) }?.let { metrics["doubleDropStrikeTransientLagMs"] = it }
+        }
         // The pre-isolator onset taps measure absence too. Quiet/beatless sources
         // and non-beatmatched bridges have no kick-coincidence obligation.
         val kickApplicable = move?.beatMatched == true

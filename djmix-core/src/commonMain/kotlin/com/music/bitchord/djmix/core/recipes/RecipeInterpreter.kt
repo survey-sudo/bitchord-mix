@@ -498,11 +498,15 @@ object RecipeInterpreter {
         }
 
         val effectiveStems = if (useNoStemVariant) emptyList() else stems
+        val clubBed = clubEngine && plan.choreography?.technique == DjTechnique.INSTRUMENTAL_BED
         val isC4OutSplitTier = !useNoStemVariant &&
             recipe.id.equals("C4", ignoreCase = true) &&
             effectiveStems.any { it.deck == DeckTarget.OUT && it.stem == StemKind.VOCALS } &&
             effectiveStems.any { it.deck == DeckTarget.OUT && it.stem == StemKind.OTHER }
         val hasOutgoingVocalSplit = effectiveStems.any { it.deck == DeckTarget.OUT && it.stem == StemKind.VOCALS }
+        if (clubBed && (!hasOutgoingVocalSplit || effectiveStems.none { it.deck == DeckTarget.OUT && it.stem == StemKind.OTHER })) {
+            return MixOutcome.Refused(RefusalReason.STEM_DUCK_UNAVAILABLE, "instrumental-bed-outgoing-vocal-split-unavailable")
+        }
         val vc108ReleaseRequested = plan.choreography?.vocalFinishOffsetMs != null || plan.recipeParams["outVocalReleaseSec"] != null
         val canUseVocalResidual = hasOutgoingVocalSplit && vc108ReleaseRequested &&
             effectiveStems.any { it.deck == DeckTarget.OUT && it.stem == StemKind.OTHER }
@@ -531,7 +535,10 @@ object RecipeInterpreter {
             vc108Move.copy(technique = if (clubEngine) DjTechnique.MUFFLE_FILTER_OPEN else DjTechnique.GROOVE_TRADE,
                 requiresVocalStem = false, vocalFinishOffsetMs = null)
         } else vc108Move
-        val curves = actualMove?.takeIf { clubEngine }?.let { ClubEngineCurves(plan, it) }
+        val grooveStemMode = DeckTarget.entries.all { deck -> StemKind.entries.all { kind ->
+            effectiveStems.any { it.deck == deck && it.stem == kind }
+        } }
+        val curves = actualMove?.takeIf { clubEngine }?.let { ClubEngineCurves(plan, it, grooveStemMode) }
         val synthesizeFaders = clubEngine || actualMove?.family in setOf(DjArchetypeFamily.TEMPO_BRIDGE, DjArchetypeFamily.CLEAN_PHRASE_HANDOVER)
         val compiler = Compiler(
             plan = plan,
@@ -574,6 +581,10 @@ object RecipeInterpreter {
         val graceful = rackConfig?.gracefulRelease
         if (vc108Rack != null && actualMove != null) {
             compiler.applyVc108Lanes(actualMove, vc108Rack, synthesizeFaders, curves)
+            // vc94 C4's actual stem script is the bed. The unified faders/rack
+            // retain clock and FX ownership; only its instrument lanes are ported.
+            if (clubBed) recipe.steps.filterIsInstance<RecipeStepV2.LaneCurve>()
+                .filter { it.kind.isStem }.forEach(compiler::apply)
         } else if (graceful != null) {
             compiler.applyNativeGracefulReleaseLanes(graceful, safeOutEndSec)
         } else if (outVocalReleaseSec != null) {
@@ -758,7 +769,8 @@ object RecipeInterpreter {
         val landingTail = curves?.landingTail == true || (curves == null && plan.recipeId in CATALOG_DROP_IDS)
         val muffle = curves?.muffle == true
         val loopRide = curves?.loopRide == true
-        val wash = move.harmonicWash || tension
+        val splitSweep = move.technique == DjTechnique.SPLIT_MID_SWEEP
+        val wash = !splitSweep && (move.harmonicWash || tension)
         val split = move.technique == DjTechnique.SPLIT_MID_SWEEP || move.melodySwap
         val echo = wash || vocalFinish != null || loopRide || technique == DjTechnique.ACAPELLA_RIDE ||
             technique == DjTechnique.HOOK_INTERPOLATION_TEASE
@@ -795,7 +807,9 @@ object RecipeInterpreter {
             handoverFrame = frame(geometry.handoverMixSec),
             dryReleaseFrame = frame(releaseSec),
             outgoing = Vc108DeckConfig(
-                filterMode = when { curves?.arrivalContinuity == true || loopRide || curves?.phraseBlend == true || technique == DjTechnique.LR4_BASS_SWAP -> Vc108FilterMode.HPF
+                filterMode = when { splitSweep -> Vc108FilterMode.SPLIT_MID
+                    curves?.grooveDry == true || curves?.harmonicRiser == true -> Vc108FilterMode.HPF
+                    curves?.arrivalContinuity == true || loopRide || curves?.phraseBlend == true || technique == DjTechnique.LR4_BASS_SWAP -> Vc108FilterMode.HPF
                     wash -> Vc108FilterMode.HPF; split -> Vc108FilterMode.SPLIT_MID; else -> Vc108FilterMode.BYPASS },
                 filterStartHz = if (loopRide) 80f else if (technique == DjTechnique.RISER_BUILD_DROP) 40f
                     else if (wash || muffle || technique == DjTechnique.LR4_BASS_SWAP) 20f else 420f,
@@ -829,7 +843,8 @@ object RecipeInterpreter {
                     listOfNotNull(energyGainLane(move.energyGain, geometry.handoverMixSec)),
             ),
             incoming = Vc108DeckConfig(tempoRamp = incomingRamp, vocalMatchDb = move.incomingVocalMatchDb,
-                filterMode = if (curves?.arrivalContinuity == true) Vc108FilterMode.LPF24 else Vc108FilterMode.BYPASS,
+                filterMode = if (curves?.grooveDry == true || curves?.harmonicRiser == true) Vc108FilterMode.HPF
+                    else if (curves?.arrivalContinuity == true) Vc108FilterMode.LPF24 else Vc108FilterMode.BYPASS,
                 filterStartHz = if (technique == DjTechnique.HOOK_INTERPOLATION_TEASE) 450f else 700f,
                 filterEndHz = 18000f, filterStartFrame = frame(move.incomingLoopStartMixSec ?: ctxHold(plan)),
                 filterEndFrame = frame(swapSec), filterResonance = .707f,
@@ -972,6 +987,7 @@ object RecipeInterpreter {
                     lanes[deck to EnvelopeKind.LOW_DB] = EnvelopeLane(deck, EnvelopeKind.LOW_DB, times, db)
                 }
             }
+            curves?.grooveBacking()?.forEach { lane -> lanes[lane.deck to lane.kind] = lane }
             if (rack.outgoing.filterMode != Vc108FilterMode.BYPASS) {
                 for (deck in DeckTarget.entries) for (kind in listOf(EnvelopeKind.HIGH_PASS_HZ, EnvelopeKind.LOW_PASS_HZ,
                     EnvelopeKind.FILTER_KNOB, EnvelopeKind.FILTER_RES)) lanes.remove(deck to kind)

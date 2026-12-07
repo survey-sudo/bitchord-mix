@@ -1106,7 +1106,7 @@ internal class PrepCoordinator(
     /** The one request shape both ordinary preparation and a remix use for the shown pair. */
     fun prepRequestFor(
         player: ExoPlayer,
-        djLevelOverride: com.music.bitchord.playback.smart.choreo.DjLevel = AppSettings.automixDjLevel.value,
+        djLevelOverride: com.music.bitchord.playback.smart.choreo.DjLevel? = null,
     ): com.music.bitchord.playback.djmix.PrepRequest? {
         with(host) {
             if (!AppSettings.smartFadeEnabled.value || ListenTogether.state.value.inParty ||
@@ -1134,6 +1134,10 @@ internal class PrepCoordinator(
             }.getOrDefault(false)
             val fallbackSeconds = configuredFadeMs().takeIf { it > 0L }?.div(1000.0)
                 ?: DEFAULT_SMART_FALLBACK_SECONDS
+            val energyMode = AppSettings.automixEnergyMode.value
+            val effectiveDjLevel = djLevelOverride ?: if (energyMode == com.music.bitchord.djmix.core.contracts.MixEnergyMode.AUTO) {
+                com.music.bitchord.playback.smart.choreo.DjLevel.CLUB
+            } else AppSettings.automixDjLevel.value
             return com.music.bitchord.playback.djmix.PrepRequest(
                 outTrack = com.music.bitchord.playback.djmix.PrepTrack(
                     id = currentItem.mediaId,
@@ -1157,10 +1161,10 @@ internal class PrepCoordinator(
                     uri = nextItem.localConfiguration?.uri,
                     genre = nextItem.mediaMetadata.genre?.toString(),
                 ),
-                djLevel = djLevelOverride,
-                mixEnergy = if (AppSettings.automixEnergyMode.value == com.music.bitchord.djmix.core.contracts.MixEnergyMode.AUTO) 50
+                djLevel = effectiveDjLevel,
+                mixEnergy = if (energyMode == com.music.bitchord.djmix.core.contracts.MixEnergyMode.AUTO) 50
                     else AppSettings.automixEnergy.value,
-                energyMode = AppSettings.automixEnergyMode.value,
+                energyMode = energyMode,
                 positionSec = player.currentPosition.coerceAtLeast(0L) / 1000.0,
                 sampleRate = sampleRate,
                 albumOrder = albumOrder,

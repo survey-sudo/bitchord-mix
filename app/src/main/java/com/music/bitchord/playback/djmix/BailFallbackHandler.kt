@@ -531,7 +531,7 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost, pr
                 return began
             }
             val remMs = (durationMs - player.currentPosition).coerceAtLeast(1_200L)
-            val targetFadeMs = 5_000L + 30L * (snap?.mixEnergy ?: AppSettings.effectiveMixEnergy()).coerceIn(0, 100)
+            val targetFadeMs = 5_000L + 30L * (host.mixExecutor.currentState().plan?.mixEnergy ?: AppSettings.effectiveMixEnergy()).coerceIn(0, 100)
             val fadeMsEmergency = minOf(remMs, targetFadeMs).coerceAtLeast(1_200L)
             val fadeSec = fadeMsEmergency / 1000.0
             val rawBeatSec = outAnalysis.beatInterval.takeIf { it.isFinite() && it in 0.25..1.25 }

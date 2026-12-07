@@ -137,6 +137,7 @@ class DefaultTransitionPlanSelector(
             transitionsSinceLastAbrupt = input.transitionsSinceLastAbrupt,
             excludedRecipeIds = excludedRecipeIds,
             preferNoStemVariant = input.preferNoStemVariant || !input.stemsExpected,
+            stemsExpected = input.stemsExpected,
             tasteWeights = input.tasteWeights,
             outDecodeRangeMs = input.outDecodeRangeMs,
             inDecodeRangeMs = input.inDecodeRangeMs,

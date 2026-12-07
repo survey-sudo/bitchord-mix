@@ -89,8 +89,11 @@ class UnifiedMixEnergyTest {
             val pool = ClubEnginePlanner.generateCandidates(input, catalog).candidates
             assertEquals(control, pool.map { it.copy(mixEnergy = 0, djLevel = DjLevel.SUBTLE) })
             val qualified = MaestroJointRanker.rank(input, pool, Int.MAX_VALUE)
-            assertEquals(MaestroJointRanker.rank(base, control, Int.MAX_VALUE).map { it.choreography?.technique }.toSet(),
-                qualified.map { it.choreography?.technique }.toSet())
+            // Ranking retains one variant per history signature; distinct riser/bass
+            // variants may exchange rank as depth changes without changing eligibility.
+            assertEquals(MaestroJointRanker.rank(base, control, Int.MAX_VALUE)
+                .map { it.choreography?.technique?.signatureMove }.toSet(),
+                qualified.map { it.choreography?.technique?.signatureMove }.toSet())
             assertTrue(qualified.all { it.mixEnergy == energy && it.djLevel == legacyLevelForEnergy(energy) })
             assertTrue(qualified.none { it.placementReasons.any { reason -> reason.startsWith("Degraded from") } })
         }

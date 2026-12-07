@@ -1,6 +1,8 @@
 package com.music.bitchord.djmix.core.planner
 
 import com.music.bitchord.djmix.core.contracts.DeckRenderSetupV1
+import com.music.bitchord.djmix.core.contracts.AcousticProbeSource
+import com.music.bitchord.djmix.core.contracts.DjTechnique
 import com.music.bitchord.djmix.core.contracts.RenderGeometryV1
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
@@ -10,6 +12,36 @@ import kotlin.math.abs
 object MusicalEventAlignment {
     const val OUT_SOURCE_MS = "strikeOutSourceMs"
     const val IN_SOURCE_MS = "strikeInSourceMs"
+
+    /** Plan with analyzed events; require the PCM attacks only at renderer admission. */
+    fun nonGlideDoubleDropRefusal(request: PlannerRequest, plan: TransitionPlanV1, requireTransient: Boolean): String? {
+        val move = plan.choreography ?: return null
+        if (move.technique != DjTechnique.DOUBLE_DROP || move.tempoGlide != null) return null
+        val strike = (plan.swapDownbeatMs - plan.frozenExitMs).toDouble()
+        val out = request.outTrack
+        val incoming = request.inTrack
+        val outStrike = plan.recipeParams[OUT_SOURCE_MS] ?: plan.outgoingRhythmAt(strike).toDouble()
+        val inStrike = plan.recipeParams[IN_SOURCE_MS] ?: plan.incomingAt(strike).toDouble()
+        if (!(minOf(out.gridConfidence, incoming.gridConfidence) >= TempoBridgePlanner.MIN_BRIDGE_GRID_CONFIDENCE) ||
+            !outStrike.isFinite() || !inStrike.isFinite() ||
+            out.downbeatsMs.none { abs(it - outStrike) <= 15 } || incoming.downbeatsMs.none { abs(it - inStrike) <= 15 }) {
+            return "double-drop-downbeat-landing"
+        }
+        val outPhrase = out.structure.phrases.any { it.confidence >= .65f && abs(it.timeMs - outStrike) <= 40 } ||
+            TrackSignalOps.musicalArrivals(out).any { abs(it - outStrike) <= 40 }
+        if (!outPhrase || TrackSignalOps.musicalArrivals(incoming).none { abs(it - inStrike) <= 40 }) {
+            return "double-drop-phrase-landing"
+        }
+        val report = plan.acousticVerification
+        if (!requireTransient && report?.source != AcousticProbeSource.NATIVE_PCM) return null
+        val lag = report?.metrics?.get("doubleDropStrikeTransientLagMs")
+        val observations = report?.metrics?.get("doubleDropStrikeTransientObservations") ?: 0.0
+        if (report?.source != AcousticProbeSource.NATIVE_PCM ||
+            !observations.isFinite() || observations < 1 || lag == null || !lag.isFinite()) {
+            return "double-drop-transient-evidence-unavailable"
+        }
+        return if (abs(lag) > 15) "double-drop-transient-misalignment" else null
+    }
 
     /** Keep a nearby analyzed beat exact; a genuine off-grid pickup remains explicit. */
     internal fun freeze(plan: TransitionPlanV1, out: TrackAnalysisV3, incoming: TrackAnalysisV3): TransitionPlanV1 {

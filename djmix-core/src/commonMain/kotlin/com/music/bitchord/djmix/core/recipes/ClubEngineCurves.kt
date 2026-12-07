@@ -22,7 +22,8 @@ import kotlin.math.round
 import kotlin.math.sin
 import kotlin.math.sqrt
 
-internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val move: Vc108Choreography) {
+internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val move: Vc108Choreography,
+    private val grooveStemMode: Boolean = false) {
     val approach = move.approachSeconds
     val release = plan.overlapDurationMs / 1000.0
     val strike = ((plan.swapDownbeatMs - plan.frozenExitMs) / 1000.0).takeIf { it > approach && it < release }
@@ -30,11 +31,16 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     val beat = plan.barDurationMs / 4000.0
     val hold = plan.recipeParams["incomingHoldSec"] ?: approach
     private val duration = release - approach
-    private val technique = move.technique.signatureMove
+    // signatureMove groups history only. These gestures now have their own audio.
+    private val technique = if (move.technique in setOf(DjTechnique.BASS_TRADE, DjTechnique.HARMONIC_RISER))
+        move.technique else move.technique.signatureMove
+    val grooveDry = technique == DjTechnique.GROOVE_TRADE && !grooveStemMode
+    val harmonicRiser = technique == DjTechnique.HARMONIC_RISER
+    private val bed = technique == DjTechnique.INSTRUMENTAL_BED
     private val energy = energyFraction(plan.mixEnergy).toFloat()
     val muffle = move.incomingLoopStartSec != null || technique in setOf(DjTechnique.MUFFLE_FILTER_OPEN, DjTechnique.HOOK_INTERPOLATION_TEASE,
         DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE)
-    val tensionDrop = technique in setOf(DjTechnique.DOUBLE_DROP, DjTechnique.RISER_BUILD_DROP, DjTechnique.LOOP_ROLL_DROP_SLAM,
+    val tensionDrop = technique in setOf(DjTechnique.DOUBLE_DROP, DjTechnique.RISER_BUILD_DROP, DjTechnique.HARMONIC_RISER, DjTechnique.LOOP_ROLL_DROP_SLAM,
         DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE)
     val dropSwap = technique == DjTechnique.DROP_SWAP
     val dropArrival = tensionDrop || dropSwap
@@ -50,13 +56,13 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     private val blendHighPassStart = maxOf(strike, release - 16 * beat)
     val gapStart = (strike - minOf(beat * .125, .055)).coerceAtLeast(approach)
     val rollStart = (gapStart - 8 * beat).coerceAtLeast(approach)
-    val riserStart = if (technique == DjTechnique.LOOP_ROLL_DROP_SLAM) rollStart else
-        (strike - 32 * beat).coerceAtLeast(approach)
+    val riserStart = if (technique == DjTechnique.LOOP_ROLL_DROP_SLAM) rollStart else if (harmonicRiser)
+        maxOf(hold, approach) + (strike - maxOf(hold, approach)) * .5 else (strike - 32 * beat).coerceAtLeast(approach)
     val riserEnd = strike + minOf(.12, beat / 4)
     val tailEnd = release + (if (dropArrival) 8 else 6) * beat
     // An unheard/low-passed teaser cannot replace A's body. The strike is an
     // accent inside an ownership exchange, not a 35 ms full-band handover.
-    val arrivalContinuity = !phraseBlend && (dropArrival || hookTease || move.nativeDrop || muffle)
+    val arrivalContinuity = !phraseBlend && !harmonicRiser && (dropArrival || hookTease || move.nativeDrop || muffle)
     private val audibleStart = (move.incomingLoopStartMixSec ?: hold).coerceIn(0.0, release)
     val arrivalStart = maxOf(approach, audibleStart, strike - beat).coerceAtMost(release)
     val arrivalImpact = maxOf(strike, audibleStart).coerceAtMost(release)
@@ -64,6 +70,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     private val secondStage = approach + duration * .25
     private val thirdStage = approach + duration * .5
     private val fourthStage = approach + duration * .75
+    private val drumSwap = shuffleDownbeat(hold + (strike - hold) * .66).coerceIn(hold, strike)
     private fun shuffleDownbeat(stage: Double): Double {
         val bar = 4 * beat
         val nearest = strike + round((stage - strike) / bar) * bar
@@ -72,7 +79,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
 
     private val bassEdges = when (technique) {
         DjTechnique.DOUBLE_DROP -> listOf(strike)
-        DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE, DjTechnique.BASS_TRADE ->
+        DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE ->
             listOf(approach + 16 * beat, approach + 24 * beat, strike)
         DjTechnique.STAGGERED_STEM_SHUFFLE -> listOf(shuffleDownbeat(thirdStage))
         else -> listOf(strike)
@@ -122,6 +129,15 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                     groove * (.20f + .25f * groove)) else null,
             if (technique in setOf(DjTechnique.DOUBLE_DROP, DjTechnique.RISER_BUILD_DROP))
                 swell(EnvelopeKind.GATE_DEPTH, DeckTarget.OUT, tension * (.35f + .20f * tension), finalBeats = 8) else null,
+            if (harmonicRiser) {
+                val start = maxOf(approach, hold + (strike - hold) * .75)
+                if (end - start >= .120) {
+                    val top = minOf(hold + (strike - hold) * .875, (start + end) * .5)
+                    val points = (listOf(0.0 to 0f) + ramp(start, top, 0f, .95f * energy) +
+                        ramp(top, end, .95f * energy, 0f)).toMap().toList().sortedBy { it.first }
+                    EnvelopeLane(DeckTarget.OUT, EnvelopeKind.GATE_DEPTH, points.map { it.first }, points.map { it.second })
+                } else null
+            } else null,
         )
     }
 
@@ -136,7 +152,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
             pump = lanes[EnvelopeKind.PUMP_DEPTH]?.let { PumpFxParams(enabled = true, deck = it.deck,
                 beatSec = beat, fullBand = true) },
             gate = lanes[EnvelopeKind.GATE_DEPTH]?.let { GateFxParams(enabled = true, deck = it.deck,
-                beatSec = beat, divisionStepsPerBeat = 2f, depthPeak = it.values.max(), rampBars = 2.0) },
+                beatSec = beat, divisionStepsPerBeat = if (harmonicRiser) 4f else 2f, depthPeak = it.values.max(), rampBars = 2.0) },
         )
     }
 
@@ -165,6 +181,11 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
             // over a single beat centred on the strike (B's drop or main section, when it has one).
             return band(low, 0.0 to if (out) 1f else 0f,
                 *swapPoints(strike, 1.0, if (out) 1f else 0f, if (out) 0f else 1f).toTypedArray(),
+                release to if (out) 0f else 1f)
+        }
+        if (bed || technique == DjTechnique.BASS_TRADE || technique == DjTechnique.GROOVE_TRADE) {
+            return band(low, 0.0 to if (out) 1f else 0f,
+                *swapPoints(strike, .25, if (out) 1f else 0f, if (out) 0f else 1f).toTypedArray(),
                 release to if (out) 0f else 1f)
         }
         move.soleBassOwner?.let { owner ->
@@ -206,9 +227,25 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     }
 
     fun drumTrade(deck: DeckTarget): EnvelopeLane? {
+        if (technique == DjTechnique.GROOVE_TRADE && grooveStemMode) {
+            val points = if (deck == DeckTarget.OUT) listOf(0.0 to 1f) + swapPoints(drumSwap, .12, 1f, 0f) + (release to 0f)
+                else listOf(0.0 to 1f, release to 1f)
+            return EnvelopeLane(deck, EnvelopeKind.STEM_DRUMS, points.map { it.first }, points.map { it.second })
+        }
         if (technique != DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE) return null
         val lane = low(deck)
         return EnvelopeLane(deck, EnvelopeKind.STEM_DRUMS, lane.timesSec, lane.values)
+    }
+
+    /** vc94 C1: drums arrive first; accompaniment opens at the bass swap, voice follows. */
+    fun grooveBacking(): List<EnvelopeLane> {
+        if (technique != DjTechnique.GROOVE_TRADE || !grooveStemMode) return emptyList()
+        val after = strike + (release - strike) * .5
+        return listOf(
+            EnvelopeLane(DeckTarget.IN, EnvelopeKind.STEM_OTHER, listOf(0.0, drumSwap, strike, release).distinct(),
+                listOf(0f, 0f, 1f, 1f)),
+            EnvelopeLane(DeckTarget.IN, EnvelopeKind.STEM_VOCALS, listOf(0.0, strike, after, release), listOf(0f, 0f, 1f, 1f)),
+        )
     }
 
     fun stemShuffle(deck: DeckTarget): List<EnvelopeLane> {
@@ -235,11 +272,23 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     /** Dense smoothstep points survive the renderer's linear envelope interpolation. */
     fun filterLane(deck: DeckTarget, handover: Double = tailEnd): EnvelopeLane? {
         val out = deck == DeckTarget.OUT
+        // SPLIT_MID owns its native sweep. An HPF envelope would overwrite that
+        // gesture (or be refused for disagreeing with the declared filter mode).
+        if (out && technique == DjTechnique.SPLIT_MID_SWEEP) return null
         val anchors: List<Pair<Double, Float>>
         val kind: EnvelopeKind
         if (out && phraseBlend) {
             kind = EnvelopeKind.HIGH_PASS_HZ
             anchors = listOf(0.0 to 20f, blendHighPassStart to 20f, release to 700f)
+        } else if (grooveDry || harmonicRiser) {
+            kind = EnvelopeKind.HIGH_PASS_HZ
+            anchors = if (grooveDry) {
+                if (out) listOf(0.0 to 20f, drumSwap to 20f, release to 800f)
+                else listOf(0.0 to 320f, drumSwap to 320f, strike to 20f, handover to 20f)
+            } else {
+                if (out) listOf(0.0 to 20f, riserStart to 20f, strike to 1200f, release to 1200f)
+                else listOf(0.0 to 350f, hold to 350f, strike to 20f, handover to 20f)
+            }
         } else if (!out && arrivalContinuity) {
             kind = EnvelopeKind.LOW_PASS_HZ
             val startHz = if (muffle) 450f else 2000f
@@ -299,6 +348,20 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
             return band(kind, 0.0 to from, *swapPoints(center, 1.0, from, to).toTypedArray(), release to end)
         }
         if (phraseBlend) return phraseBlendBands(deck)
+        if (bed || technique == DjTechnique.BASS_TRADE || technique == DjTechnique.GROOVE_TRADE) {
+            // vc94 S2/C1/C4: one low-band handover; the retained body retires after it.
+            // C1's dry tier carves the midrange while the stem tier exchanges instruments.
+            val after = strike + (release - strike) * .5
+            val bodyEnd = when { technique == DjTechnique.BASS_TRADE -> .316f; grooveDry -> .316f; else -> 1f }
+            return listOf(low(deck),
+                if (out) band(Vc109LaneKind.LR4_LOW_MID_GAIN, 0.0 to 1f, after to 1f, release to bodyEnd)
+                else band(Vc109LaneKind.LR4_LOW_MID_GAIN, 0.0 to 1f, release to 1f),
+                if (out) band(Vc109LaneKind.LR4_HIGH_MID_GAIN, 0.0 to 1f, after to 1f, release to bodyEnd)
+                else band(Vc109LaneKind.LR4_HIGH_MID_GAIN, 0.0 to 1f, release to 1f),
+                if (out && technique == DjTechnique.BASS_TRADE) band(Vc109LaneKind.LR4_AIR_GAIN,
+                    0.0 to 1f, strike to 1f, release to .398f)
+                else band(Vc109LaneKind.LR4_AIR_GAIN, 0.0 to 1f, release to 1f))
+        }
         return buildList {
             add(low(deck))
             if (arrivalContinuity) {
@@ -387,6 +450,26 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
         val points = mutableListOf(0.0 to if (out) 1f else 0f)
         fun add(time: Double, gain: Float) { points += time.coerceIn(0.0, release) to gain }
         when {
+            bed || technique == DjTechnique.BASS_TRADE || technique == DjTechnique.GROOVE_TRADE || harmonicRiser -> {
+                // Port the vc94 recipe gains, with a continuous ownership exchange at release.
+                val end = when {
+                    bed -> minOf(strike, hold + 2 * beat)
+                    technique == DjTechnique.GROOVE_TRADE -> if (grooveStemMode) minOf(strike, hold + 4 * beat) else drumSwap
+                    harmonicRiser -> minOf(strike - .02, hold + (strike - hold) * .5)
+                    else -> minOf(strike, hold + 8 * beat)
+                }.coerceAtLeast(hold)
+                val peak = when { bed -> 1f; harmonicRiser -> .65f; technique == DjTechnique.GROOVE_TRADE -> .82f; else -> .85f }
+                if (out) {
+                    val from = if (bed || technique == DjTechnique.GROOVE_TRADE) strike + (release - strike) * .5 else strike
+                    add(from, 1f)
+                    points += exchange(from, release, 1f, 0f)
+                } else {
+                    add(hold, 0f)
+                    points += exchange(hold, end, 0f, peak)
+                    add(strike, peak)
+                    points += exchange(strike, release, peak, 1f)
+                }
+            }
             phraseBlend -> {
                 // The faders meet at SWAP_LEVEL when the bass lines swap: B rises under A with its
                 // bass held off, A eases down to meet it; after the swap A falls away and B opens up.
@@ -464,6 +547,10 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     }
 
     fun loopFx(): RollFxParams? = when {
+        harmonicRiser && plan.recipeParams["beatRollSafe"] == 1.0 && strike - rollStart > .1 -> RollFxParams(
+            enabled = true, startMixSec = rollStart, releaseMixSec = strike, beatSec = beat,
+            totalBeats = (strike - rollStart) / beat, scheduleBeats = listOf(4.0, 2.0, 1.0, .5),
+            hpfStartHz = 20f, hpfEndHz = 20f, boostDb = 0f)
         technique == DjTechnique.LOOP_ROLL_DROP_SLAM && plan.recipeParams["beatRollSafe"] == 1.0 &&
             strike - rollStart > .1 -> RollFxParams(
             enabled = true, startMixSec = rollStart, releaseMixSec = strike, beatSec = beat,

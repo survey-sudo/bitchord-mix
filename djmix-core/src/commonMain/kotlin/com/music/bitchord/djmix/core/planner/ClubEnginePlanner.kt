@@ -76,11 +76,21 @@ internal object ClubEnginePlanner {
             }
             add(DjTechnique.MUFFLE_FILTER_OPEN)
             add(DjTechnique.DUB_ECHO_FREEZE)
-            addAll(arrivalMoves.filter { it != DjTechnique.DOUBLE_DROP || glide != null })
+            add(DjTechnique.SPLIT_MID_SWEEP)
+            if (!request.preferNoStemVariant && request.stemsExpected) add(DjTechnique.INSTRUMENTAL_BED)
+            if (bridgeGrid) {
+                add(DjTechnique.GROOVE_TRADE)
+                add(DjTechnique.BASS_TRADE)
+            }
+            addAll(arrivalMoves)
             add(DjTechnique.LOOP_ROLL_DROP_SLAM)
+            add(DjTechnique.HARMONIC_RISER)
         }
         val picked = choices.flatMap { technique ->
             if (request.preferNoStemVariant && technique.isStemDependentMove) return@flatMap why.skip(technique, "stem-pref")
+            if (technique in setOf(DjTechnique.GROOVE_TRADE, DjTechnique.BASS_TRADE) && glide == null) {
+                return@flatMap why.skip(technique, "trade-requires-matched-rhythm")
+            }
             val id = technique.trueDjRecipeId
             val recipe = recipes[id] ?: return@flatMap why.skip(technique, "no-recipe")
             ForbiddenFxGuard.transitionRefusal(id, technique)?.let {
@@ -211,12 +221,13 @@ internal object ClubEnginePlanner {
         } else null
         val roll = move.technique == DjTechnique.LOOP_ROLL_DROP_SLAM
         val pairedArrival = move.technique == DjTechnique.DOUBLE_DROP
-        val needsArrival = move.technique in arrivalMoves ||
+        val needsArrival = move.technique.signatureMove in arrivalMoves ||
             (move.nativeDrop && move.technique == DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE)
         val hook = move.technique == DjTechnique.HOOK_INTERPOLATION_TEASE
         if ((needsArrival && drops.isEmpty()) || (hook && openingTeaser == null)) return null
         val phraseBlend = move.technique == DjTechnique.PHRASE_BLEND
-        val maxBars = if (phraseBlend || move.technique in setOf(DjTechnique.STAGGERED_STEM_SHUFFLE, DjTechnique.LOOP_EXTEND_RIDE)) 16 else 8
+        val maxBars = if (phraseBlend || move.technique in setOf(DjTechnique.STAGGERED_STEM_SHUFFLE,
+                DjTechnique.LOOP_EXTEND_RIDE, DjTechnique.INSTRUMENTAL_BED, DjTechnique.GROOVE_TRADE)) 16 else 8
         // Prefer the full phrase, but short real-song runways can still support
         // a four-bar Festival move. Geometry, lyric and acoustic guards still apply.
         val longest = if (openingTeaser != null && move.nativeDrop) minOf(maxBars, 8) else maxBars
@@ -394,6 +405,7 @@ internal object ClubEnginePlanner {
                     TempoKnot(approach, (exit + lead).roundToLong(), 60_000 / beat).takeIf { approach > 0 },
                     TempoKnot(release, (exit + leadAndActive).roundToLong(), 60_000 / beat)),
                 recipeId = recipe.id, recipeName = move.technique.displayName, recipeDescription = recipe.description,
+                hasNoStemVariant = move.technique != DjTechnique.INSTRUMENTAL_BED,
                 recipeParams = mapOf("overlapBars" to bars.toDouble(), "incomingHoldSec" to hold / 1000.0,
                     "clubEngine" to 1.0, "incomingBeatSec" to incomingNativeBeat / 1000.0),
                 incomingKeyCamelot = incoming.keyCamelot, lastPhraseDownbeatMs = (exit + sourceBeforeStrike).roundToLong(),
@@ -408,7 +420,7 @@ internal object ClubEnginePlanner {
             // Final render geometry can then prove that it plays the chosen
             // musical event, including native-rate/open-format arrivals.
             val eventPlan = MusicalEventAlignment.freeze(plan, out, incoming)
-            val safePlan = if (roll) {
+            val safePlan = if (roll || move.technique == DjTechnique.HARMONIC_RISER) {
                 val curves = ClubEngineCurves(eventPlan, localMove)
                 val startMs = eventPlan.outgoingRhythmAt(curves.rollStart * 1000.0)
                 val endMs = eventPlan.outgoingRhythmAt(curves.gapStart * 1000.0)
@@ -416,10 +428,10 @@ internal object ClubEnginePlanner {
                 val safe = out.gridConfidence >= .65f && usableOutro == null && vocal != null &&
                     vocal.mean < .22f && vocal.peak < .45f && loopSectionIsSafe(out, startMs, endMs) &&
                     out.lyricSpans.none { it.startMs < endMs && it.endMs > startMs }
-                if (!safe) continue
-                eventPlan.copy(recipeParams = eventPlan.recipeParams + ("beatRollSafe" to 1.0))
+                if (!safe && roll) continue
+                if (safe) eventPlan.copy(recipeParams = eventPlan.recipeParams + ("beatRollSafe" to 1.0)) else eventPlan
             } else eventPlan
-            val placed = harmonicAndBass(request, safePlan, localMove, swap, release)
+            val placed = harmonicAndBass(request, safePlan, localMove, swap, release) ?: continue
             // A long native hold may span a real outgoing breakdown or fade.
             // Try the next shorter phrase here, rather than spending every
             // placement attempt on eight bars that cannot carry their energy.
@@ -433,7 +445,7 @@ internal object ClubEnginePlanner {
     }
 
     private fun harmonicAndBass(request: PlannerRequest, plan: TransitionPlanV1, move: Vc108Choreography,
-        swap: Long, release: Long): TransitionPlanV1 {
+        swap: Long, release: Long): TransitionPlanV1? {
         val out = request.outTrack
         val incoming = request.inTrack
         val outAt = plan.outgoingAt(swap.toDouble())
@@ -449,11 +461,33 @@ internal object ClubEnginePlanner {
         val harmony = if (melody != null && backing != null) VocalChordConsonance.evaluateHarmonyOptions(melody, backing) else null
         val vocalDelta = if (outStem != null && inStem != null && minOf(outStem.vocalDb, inStem.vocalDb) > -75f)
             outStem.vocalDb - inStem.vocalDb else 0f
-        val finish = request.outgoingPhraseAt(outAt).phraseFinishMs?.let { finishAt ->
+        val bed = move.technique == DjTechnique.INSTRUMENTAL_BED
+        val holdMs = ((plan.recipeParams["incomingHoldSec"] ?: 0.0) * 1000).roundToLong()
+        val vocalEntry = if (bed) {
+            // vc94 C4 clears A's voice one bar before B's actual vocal entry.
+            // Use detected entries, never a made-up section/genre assumption.
+            val from = plan.incomingAt(holdMs.toDouble())
+            val until = plan.incomingAt(release.toDouble())
+            val entries = incoming.withExternalLyrics(request.lyricsIn).lyricSpans.map { it.startMs } +
+                incoming.beatsMs.filter { it in from..until &&
+                    (TrackSignalOps.vocalAtMs(incoming, it) ?: 0f) >= .45f &&
+                    (TrackSignalOps.vocalAtMs(incoming, (it - 250).coerceAtLeast(0)) ?: 0f) < .45f }
+            entries.asSequence().filter { it in from..until }.map {
+                holdMs + ((it - from) / move.incomingRate).roundToLong()
+            }.filter { it >= holdMs + plan.barDurationMs && it < release - 40 }.minOrNull() ?: return null
+        } else null
+        val finish = if (bed) null else request.outgoingPhraseAt(outAt).phraseFinishMs?.let { finishAt ->
             (swap + (finishAt - outAt) / move.outgoingRate).roundToLong().takeIf { it in 0..(release - 450) }
         }
         val stemTargets = if (request.preferNoStemVariant) emptySet() else buildSet {
-            when (move.technique.signatureMove) {
+            when (move.technique) {
+                DjTechnique.INSTRUMENTAL_BED -> {
+                    add(DeckStemRequirement(DeckTarget.OUT, StemKind.VOCALS))
+                    add(DeckStemRequirement(DeckTarget.OUT, StemKind.OTHER))
+                }
+                DjTechnique.GROOVE_TRADE -> if (request.stemsExpected) {
+                    for (deck in DeckTarget.entries) StemKind.entries.forEach { add(DeckStemRequirement(deck, it)) }
+                }
                 DjTechnique.ACAPELLA_RIDE, DjTechnique.STEM_MASHUP_VOCAL_OVER ->
                     StemKind.entries.forEach { add(DeckStemRequirement(DeckTarget.OUT, it)) }
                 DjTechnique.LOOP_EXTEND_RIDE -> if (finish != null) add(DeckStemRequirement(DeckTarget.OUT, StemKind.VOCALS)) else Unit
@@ -490,7 +524,10 @@ internal object ClubEnginePlanner {
                 LinkedBassEdge(time, target)
             } else null
         }.distinctBy { it.mixMs }
-        return plan.copy(requiredStems = stemTargets, outgoingPitchSemitones = harmony?.bestShiftSemitones?.takeIf {
+        if (move.technique == DjTechnique.BASS_TRADE && bassEdges.isEmpty()) return null
+        return plan.copy(requiredStems = stemTargets,
+            recipeParams = plan.recipeParams + (vocalEntry?.let { mapOf("vocalEntrySec" to it / 1000.0) } ?: emptyMap()),
+            outgoingPitchSemitones = harmony?.bestShiftSemitones?.takeIf {
             !harmony.recommendMelodySwap
         } ?: 0, choreography = move.copy(bassSwap = bassEdges.isNotEmpty(), bassEdges = bassEdges,
             melodySwap = harmony?.recommendMelodySwap ?: run {
@@ -499,7 +536,9 @@ internal object ClubEnginePlanner {
                 a != null && b != null && a.compatibilityScore(b) < .5
             },
             vocalFinishOffsetMs = finish,
-            incomingVocalDelayMs = maxOf(finish ?: 0, release.takeIf { (move.tempoGlide?.settleSeconds ?: 0.0) > 0 } ?: 0),
+            outgoingVocalMuteMs = vocalEntry?.minus(40) ?: move.outgoingVocalMuteMs,
+            incomingVocalDelayMs = if (bed || move.technique == DjTechnique.GROOVE_TRADE) 0 else
+                maxOf(finish ?: 0, release.takeIf { (move.tempoGlide?.settleSeconds ?: 0.0) > 0 } ?: 0),
             outgoingVocalMatchDb = (-vocalDelta).coerceIn(-8f, 0f), incomingVocalMatchDb = vocalDelta.coerceIn(-8f, 0f)))
     }
 

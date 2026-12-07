@@ -17,6 +17,7 @@ import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.planner.AcousticMixVerifier
 import com.music.bitchord.djmix.core.planner.AcousticProbeProvider
 import com.music.bitchord.djmix.core.planner.PlannerRequest
+import com.music.bitchord.djmix.core.planner.MusicalEventAlignment
 import com.music.bitchord.djmix.core.recipes.RecipeRegistry
 import com.music.bitchord.playback.smart.choreo.ChoreoSessionGlue
 import kotlinx.coroutines.CancellationException
@@ -192,8 +193,11 @@ internal class PreparedSessionManager(
             }
         }
         val request = PlannerRequest(frozen.generation, out, incoming, djLevel = plan.djLevel,
+            mixEnergy = plan.mixEnergy,
             positionMs = host.positionMs().coerceAtLeast(0),
-            preferNoStemVariant = useNoStemVariant, acousticProbeProvider = provider)
+            preferNoStemVariant = useNoStemVariant,
+            stemsExpected = !useNoStemVariant && (frozen.outStems != null || frozen.inStems != null || plan.requiredStems.isNotEmpty()),
+            acousticProbeProvider = provider)
         val startedMs = host.nowMs()
         val computeBudgetMs = (MixMachineConfig.DEFAULT.rendererBuildComputeCapMs - 1_000L).coerceAtLeast(1L)
         val attempted = mutableSetOf<String>()
@@ -215,7 +219,9 @@ internal class PreparedSessionManager(
                     AcousticMixVerifier.verifyWithRepair(request, candidate, provider)
                 }
                 if (shouldAbort()) return null
-                val refusal = NativeSessionAdmission.refusal(verified.acousticVerification)
+                val refusal = NativeSessionAdmission.refusal(verified.acousticVerification) ?:
+                    MusicalEventAlignment.nonGlideDoubleDropRefusal(
+                        request, verified, requireTransient = true)
                 if (refusal == null) {
                     materializeCandidate(frozen, verified, useNoStemVariant)?.let { return it }
                 } else {
@@ -276,7 +282,7 @@ internal class PreparedSessionManager(
         val input = PlanInput(PrepTrack(frozen.outId, out.duration), PrepTrack(frozen.inId, incoming.duration),
             out, incoming, frozen.outSongMap, frozen.inSongMap, frozen.sungOut, frozen.sungIn,
             frozen.djLevel, frozen.sampleRate, 0.0, frozen.albumOrder, !noStem,
-            caps = frozen.v2Prep?.caps ?: 0, preferNoStemVariant = noStem)
+            caps = frozen.v2Prep?.caps ?: 0, preferNoStemVariant = noStem, mixEnergy = fixed.mixEnergy)
         val concrete = DefaultTransitionPlanSelector().buildConcreteFromPlanV1(fixed, input, out.duration, incoming.duration)
             ?.takeIf { it.plan != null } ?: return null
         return frozen.copy(plan = concrete.plan, phraseScript = concrete.phraseScript, v2Prep = concrete.v2Prep,

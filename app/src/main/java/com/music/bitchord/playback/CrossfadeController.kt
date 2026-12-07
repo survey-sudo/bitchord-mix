@@ -2238,7 +2238,12 @@ class CrossfadeController(
             is MixState.Moved -> machineState.seekInsideArmWindow
             else -> false
         }
-        if (awaitingScrubbedPreparation && machineState.pair == PairKey(currentItem.mediaId, nextItem.mediaId) &&
+        val token = com.music.bitchord.playback.djmix.prep.QueueOccurrence.token(player)
+        val machineMatchesPair = machineState.pair?.let {
+            it.outTrackId == currentItem.mediaId && it.inTrackId == nextItem.mediaId &&
+                (it.occurrenceToken == null || it.occurrenceToken == token)
+        } == true
+        if (awaitingScrubbedPreparation && machineMatchesPair &&
             MixMachine.preservesPreparationOnSeek(machineState, MixEvent.UserSeek(player.currentPosition))
         ) return
 
@@ -2263,9 +2268,7 @@ class CrossfadeController(
         )
         // Only a plan that belongs to THIS pair may move the deadline earlier. The machine's
         // frozen plan is the authority; the controller fields below it are pair-keyed too.
-        val pairMachine = machineState.takeIf {
-            it.pair?.outTrackId == currentItem.mediaId && it.pair?.inTrackId == nextItem.mediaId
-        }
+        val pairMachine = machineState.takeIf { machineMatchesPair }
         val plannedStartMs = pairMachine?.plan?.frozenExitMs?.takeIf { it > 0L }
             ?: loopTargetStartMs.takeIf {
                 it > 0L && loopOutItem?.mediaId == currentItem.mediaId && loopInItem?.mediaId == nextItem.mediaId

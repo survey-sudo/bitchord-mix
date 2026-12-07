@@ -3,8 +3,10 @@ package com.music.bitchord.djmix.core.planner.maestro
 import com.music.bitchord.djmix.core.contracts.AcousticGate
 import com.music.bitchord.djmix.core.contracts.AcousticProbeSource
 import com.music.bitchord.djmix.core.contracts.AcousticVerdict
+import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.DjTechnique
 import com.music.bitchord.djmix.core.contracts.MIX_MAX_STRETCH
+import com.music.bitchord.djmix.core.contracts.StemKind
 import com.music.bitchord.djmix.core.contracts.energyFraction
 import com.music.bitchord.djmix.core.contracts.NativeSessionAdmissionDecision
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
@@ -28,7 +30,7 @@ internal val DjTechnique.isVocalStemMove: Boolean
 
 internal val DjTechnique.isStemDependentMove: Boolean
     get() = isVocalStemMove || this == DjTechnique.STAGGERED_STEM_SHUFFLE ||
-        this == DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE
+        this == DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE || this == DjTechnique.INSTRUMENTAL_BED
 
 /** Ranks qualified candidates from every planner family against the same song-level evidence. */
 internal object MaestroJointRanker {
@@ -79,6 +81,11 @@ internal object MaestroJointRanker {
                 if (!harmonySafe) trace?.reject(plan, "verifier:key-clash")
                 decision.admitted && harmonySafe && simulationSafe
             }
+            .filter { plan ->
+                val cause = MusicalEventAlignment.nonGlideDoubleDropRefusal(request, plan, requireTransient = false)
+                if (cause != null) trace?.reject(plan, cause)
+                cause == null
+            }
             .map { it to score(request, it, keys, incomingArrivals, outgoingBuildEnds) }
             .sortedWith(compareByDescending<Pair<TransitionPlanV1, CandidateScore>> { it.second.total }
                 .thenByDescending { it.first.overlapDurationMs })
@@ -123,8 +130,20 @@ internal object MaestroJointRanker {
         val lyricInterruption = out.lyricSpans.any { it.startMs < outEnd && it.endMs > plan.frozenExitMs } ||
             incoming.lyricSpans.any { it.startMs < inEnd && it.endMs > plan.frozenEntryMs }
         val ridesVocal = plan.choreography?.requiresVocalStem == true && outVocal > .55f && inVocal < .4f
-        val vocalRisk = if (ridesVocal) inVocal else maxOf(outVocal, inVocal)
-        val vocalProtection = (1.0 - vocalRisk.coerceIn(0f, 1f) * .72 - if (lyricInterruption && !ridesVocal) .28 else 0.0)
+        val mutesOutVocal = plan.choreography?.technique == DjTechnique.INSTRUMENTAL_BED &&
+            plan.choreography.outgoingVocalMuteMs != null && !request.preferNoStemVariant &&
+            plan.requiredStems.any { it.deck == DeckTarget.OUT && it.stem == StemKind.VOCALS }
+        val clearsVocalBed = mutesOutVocal && outVocal > .45f
+        val vocalRisk = when {
+            ridesVocal -> inVocal
+            mutesOutVocal -> TrackSignalOps.maxVocalInWindow(
+                incoming,
+                plan.frozenEntryMs,
+                minOf(inEnd, plan.incomingAt(plan.choreography!!.outgoingVocalMuteMs!!.toDouble())),
+            ) ?: 0f
+            else -> maxOf(outVocal, inVocal)
+        }
+        val vocalProtection = (1.0 - vocalRisk.coerceIn(0f, 1f) * .72 - if (lyricInterruption && !ridesVocal && !mutesOutVocal) .28 else 0.0)
             .coerceIn(0.0, 1.0)
 
         val shiftedHarmony = keys?.takeIf { plan.outgoingPitchSemitones != 0 || plan.incomingPitchSemitones != 0 }?.let {
@@ -152,7 +171,7 @@ internal object MaestroJointRanker {
         val choreography = plan.choreography
         val move = choreography?.technique
         val songFit = when {
-            ridesVocal -> .08
+            ridesVocal || clearsVocalBed -> .08
             move == DjTechnique.LOOP_ROLL_DROP_SLAM && choreography.tempoGlide != null && !landsOnDrop -> -.10
             move == DjTechnique.DOUBLE_DROP && landsOnDrop -> .05
             landsOnDrop && resolvesBuild -> .04
@@ -175,7 +194,7 @@ internal object MaestroJointRanker {
             if (cleanSectionArrival || landsOnDrop && resolvesBuild) .06 else 0.0
         val earnedPeak = landsOnDrop || (move == DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE) ||
             (move == DjTechnique.LOOP_ROLL_DROP_SLAM && choreography.nativeDrop) ||
-            (move?.isStemDependentMove == true && plan.requiredStems.isNotEmpty())
+            ((move?.isStemDependentMove == true || move == DjTechnique.GROOVE_TRADE) && plan.requiredStems.isNotEmpty())
         val repeatedBlend = request.recentTechniques.lastOrNull() == DjTechnique.PHRASE_BLEND
         return CandidateScore(total = fit + styleTilt(request.mixEnergy, move, earnedPeak, repeatedBlend), fit = fit)
     }
@@ -186,11 +205,14 @@ internal object MaestroJointRanker {
         return when (move) {
             DjTechnique.PHRASE_BLEND -> .055 - .080 * setting - if (repeatedBlend) .030 * setting else 0.0
             DjTechnique.VELVET_BLEND, DjTechnique.LR4_BASS_SWAP, DjTechnique.MUFFLE_FILTER_OPEN,
-            DjTechnique.LOOP_EXTEND_RIDE, DjTechnique.HOOK_INTERPOLATION_TEASE -> -bias * .8
+            DjTechnique.LOOP_EXTEND_RIDE, DjTechnique.HOOK_INTERPOLATION_TEASE,
+            DjTechnique.BASS_TRADE -> -bias * .8
             DjTechnique.DROP_SWAP, DjTechnique.DOUBLE_DROP, DjTechnique.RISER_BUILD_DROP,
-            DjTechnique.LOOP_ROLL_DROP_SLAM, DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE,
+            DjTechnique.HARMONIC_RISER, DjTechnique.LOOP_ROLL_DROP_SLAM,
+            DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE,
             DjTechnique.STEM_MASHUP_VOCAL_OVER, DjTechnique.STAGGERED_STEM_SHUFFLE,
-            DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE, DjTechnique.ACAPELLA_RIDE -> if (earnedPeak) bias else 0.0
+            DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE, DjTechnique.ACAPELLA_RIDE,
+            DjTechnique.GROOVE_TRADE, DjTechnique.INSTRUMENTAL_BED -> if (earnedPeak) bias else 0.0
             else -> 0.0
         }
     }
