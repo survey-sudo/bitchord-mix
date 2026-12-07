@@ -297,9 +297,17 @@ object PlaybackDeckGeometry {
                 tracked.keys + listOf(start, release)).distinct().sorted()
         // Frozen event anchors are installed after the final rate/loop transforms
         // in RecipeInterpreter, independently of tracked-grid qualification.
-        fun blendTimes(original: List<Double>): List<Double> = if (blendClock == null) original else
-            (original + blendClock.knotTimes(original.last()))
-                .map { (it * sampleRate).roundToLong() / sampleRate }.distinct().sorted()
+        fun blendTimes(original: List<Double>): List<Double> {
+            if (blendClock == null) return original
+            val end = original.last()
+            val lastFrame = (end * sampleRate).roundToLong()
+            // Round interior knots to samples, but retain the clock's exact
+            // endpoint (as RecipeInterpreter does). A native-beat landing tail
+            // need not end on an integer sample before renderer quantization.
+            return (original + blendClock.knotTimes(end)).map { (it * sampleRate).roundToLong() }
+                .filter { it in 0..lastFrame }.distinct().sorted()
+                .map { if (it == lastFrame) end else it / sampleRate }
+        }
         val out = blendTimes(times(outTimes, outTracked, approach))
         val inbound = blendTimes(times(inTimes, inTracked, hold))
         val outResidual = (outTracked[release] ?: outNominal(release)) - outNominal(release)

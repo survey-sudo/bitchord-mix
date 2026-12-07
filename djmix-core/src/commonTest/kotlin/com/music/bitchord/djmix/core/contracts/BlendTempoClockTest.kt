@@ -1,11 +1,37 @@
 package com.music.bitchord.djmix.core.contracts
 
 import kotlin.math.abs
+import kotlin.math.round
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class BlendTempoClockTest {
+    @Test fun unsupportedClockEndpointsDeclineWithoutThrowing() {
+        assertNull(BlendTempoClock.create(0.0, 20.0, 2.0, .5))
+        assertNull(BlendTempoClock.create(0.0, 20.0, 1.1, 1.1))
+        assertNull(BlendTempoClock.create(20.0, 20.0, 1.0, 1.0))
+        assertNull(BlendTempoClock.create(0.0, Double.NaN, 1.0, 1.0))
+        assertNotNull(BlendTempoClock.create(0.0, 20.0, 145.2 / 151.9, 151.9 / 145.2))
+    }
+
+    @Test fun coincidenceObservationsStayOnBothGridsWhileTempoChanges() {
+        for ((a, b, fold) in listOf(Triple(151.9, 72.6, 2.0), Triple(72.6, 153.8, .5), Triple(140.0, 150.0, 1.0))) {
+            val clock = assertNotNull(BlendTempoClock.create(0.0, 30.0, b * fold / a, a / (b * fold)))
+            val observations = clock.coincidenceTimes(60.0 / a, 60.0 / b, 0.0)
+                .takeWhile { it <= clock.releaseSeconds }.toList()
+            assertTrue(observations.size > 10)
+            for (time in observations) {
+                val outBeat = clock.advance(DeckTarget.OUT, time) * a / 60.0
+                val inBeat = clock.advance(DeckTarget.IN, time) * b / 60.0
+                assertEquals(round(outBeat), outBeat, 1e-9)
+                assertEquals(round(inBeat), inBeat, 1e-9)
+            }
+        }
+    }
+
     @Test fun bothDecksFollowOneContinuousTempoAndIncomingFinishesNative() {
         for ((a, b) in listOf(124.0 to 128.0, 120.0 to 126.0, 128.0 to 124.0, 100.0 to 88.0)) {
             val clock = BlendTempoClock(3.0, 23.0, b / a, a / b)

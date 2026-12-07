@@ -13,10 +13,7 @@ data class BlendTempoClock(
     val incomingStartRate: Double,
 ) {
     init {
-        require(holdSeconds.isFinite() && holdSeconds >= 0.0)
-        require(releaseSeconds.isFinite() && releaseSeconds > holdSeconds)
-        require(outgoingEndRate in .75..1.35 && incomingStartRate in .75..1.35)
-        require(abs(outgoingEndRate * incomingStartRate - 1.0) <= 1e-9)
+        require(valid(holdSeconds, releaseSeconds, outgoingEndRate, incomingStartRate))
     }
 
     fun rate(deck: DeckTarget, mixSeconds: Double): Double = TempoGlideCurve.rate(
@@ -52,6 +49,14 @@ data class BlendTempoClock(
         return (lo + hi) / 2.0
     }
 
+    /** Sample the slower shared pulse, including half/double-time subdivisions. */
+    fun coincidenceTimes(outgoingBeatSeconds: Double, incomingBeatSeconds: Double, fromSeconds: Double): Sequence<Double> {
+        val sourceStep = maxOf(outgoingBeatSeconds, incomingBeatSeconds * outgoingEndRate)
+        if (!sourceStep.isFinite() || sourceStep <= 0.0 || !fromSeconds.isFinite()) return emptySequence()
+        return generateSequence(advance(DeckTarget.OUT, fromSeconds)) { it + sourceStep }
+            .map { mixTimeAtAdvance(DeckTarget.OUT, it) }
+    }
+
     /** Dense integral anchors also keep native knot interpolation below one source sample. */
     fun knotTimes(endSeconds: Double): List<Double> {
         val duration = releaseSeconds - holdSeconds
@@ -61,6 +66,15 @@ data class BlendTempoClock(
     }
 
     companion object {
+        private fun valid(hold: Double, release: Double, outRate: Double, inRate: Double): Boolean =
+            hold.isFinite() && hold >= 0.0 && release.isFinite() && release > hold &&
+                outRate in .75..1.35 && inRate in .75..1.35 && abs(outRate * inRate - 1.0) <= 1e-9
+
+        /** Unsupported endpoints retain the candidate's legacy placement. */
+        fun create(holdSeconds: Double, releaseSeconds: Double, outgoingEndRate: Double, incomingStartRate: Double): BlendTempoClock? =
+            if (valid(holdSeconds, releaseSeconds, outgoingEndRate, incomingStartRate))
+                BlendTempoClock(holdSeconds, releaseSeconds, outgoingEndRate, incomingStartRate) else null
+
         /** Loops and intentional ratio clocks retain their established source mapping. */
         fun from(plan: TransitionPlanV1): BlendTempoClock? {
             val move = plan.choreography ?: return null

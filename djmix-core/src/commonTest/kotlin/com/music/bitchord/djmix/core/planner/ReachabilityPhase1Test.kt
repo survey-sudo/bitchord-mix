@@ -53,9 +53,13 @@ class ReachabilityPhase1Test {
             it.choreography?.technique in setOf(DjTechnique.GROOVE_TRADE, DjTechnique.BASS_TRADE)
         })
         val incompatible = request().let { it.copy(inTrack = it.inTrack.copy(keyCamelot = "2B")) }
-        assertTrue(ClubEnginePlanner.generateCandidates(incompatible, BuiltInRecipeCatalog.entries).candidates.none {
+        // Key clashes retain the move and clear A's melody; neither song is transposed.
+        val clashTrade = assertNotNull(ClubEnginePlanner.generateCandidates(incompatible, BuiltInRecipeCatalog.entries).candidates.firstOrNull {
             it.choreography?.technique == DjTechnique.GROOVE_TRADE
         })
+        assertTrue(clashTrade.choreography?.melodySwap == true)
+        assertEquals(0, clashTrade.outgoingPitchSemitones)
+        assertEquals(0, clashTrade.incomingPitchSemitones)
     }
 
     @Test fun absentBassOrArrivalsCannotManufactureTradeOrRiserEvidence() {

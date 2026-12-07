@@ -297,7 +297,7 @@ internal object ClubEnginePlanner {
             // sustained matched blends on that shared bar pulse; native and
             // polyrhythmic pivots retain their own intentional event mapping.
             val jointBar = maxOf(4 * beat, 4 * incomingBeat)
-            val candidateBeforeStrike = if (move.beatMatched && !move.nativeDrop && hookCycleMs == null) {
+            val candidateBeforeStrike = if (!duringBlend && move.beatMatched && !move.nativeDrop && hookCycleMs == null) {
                 (floor(rawBeforeStrike / jointBar + 1e-6) * jointBar).roundToLong()
                     .takeIf { it > 0 && it < active } ?: rawBeforeStrike
             } else rawBeforeStrike
@@ -308,12 +308,12 @@ internal object ClubEnginePlanner {
                 else -> approach
             }
             val release = approach + active
-            val tempoClock = if (duringBlend) BlendTempoClock(hold / 1000.0, release / 1000.0,
-                move.outgoingRate, move.incomingRate) else null
+            val tempoClock = if (duringBlend) BlendTempoClock.create(hold / 1000.0, release / 1000.0,
+                move.outgoingRate, move.incomingRate) ?: return legacyPlacement() else null
             val beforeStrike = if (tempoClock != null && !move.nativeDrop) {
                 val sourceBarMs = maxOf(240_000 / out.bpm, 240_000 / incoming.bpm * move.outgoingRate)
                 val sourceAtStrike = tempoClock.advance(DeckTarget.OUT, candidateBeforeStrike / 1000.0) * 1000.0
-                val sourceBeat = floor(sourceAtStrike / sourceBarMs + 1e-6) * sourceBarMs
+                val sourceBeat = (sourceAtStrike / sourceBarMs).roundToLong() * sourceBarMs
                 if (sourceBeat > 0) (tempoClock.mixTimeAtAdvance(DeckTarget.OUT, sourceBeat / 1000.0) * 1000).roundToLong()
                     .coerceIn(1, active - 1) else candidateBeforeStrike
             } else candidateBeforeStrike

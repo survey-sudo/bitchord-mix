@@ -650,7 +650,10 @@ object AcousticMixVerifier {
             val next = -index - 1
             return listOfNotNull(beats.getOrNull(next - 1), beats.getOrNull(next)).minBy { abs(it - time) }
         }
-        return generateSequence(bridgeAnchor) { it + coincidence }.takeWhile { it <= plan.overlapDurationMs }.map { time ->
+        val observations = tempoClock?.coincidenceTimes(60.0 / request.outTrack.bpm,
+            60.0 / request.inTrack.bpm, bridgeAnchor / 1000)?.map { it * 1000 }
+            ?: generateSequence(bridgeAnchor) { it + coincidence }
+        return observations.takeWhile { it <= plan.overlapDurationMs }.map { time ->
             val a = plan.outgoingRhythmAt(time)
             val b = plan.incomingAt(time)
             val inRate = tempoClock?.rate(DeckTarget.IN, time / 1000) ?: move.incomingRate

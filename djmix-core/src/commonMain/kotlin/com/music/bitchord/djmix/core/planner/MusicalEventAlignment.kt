@@ -2,7 +2,6 @@ package com.music.bitchord.djmix.core.planner
 
 import com.music.bitchord.djmix.core.contracts.DeckRenderSetupV1
 import com.music.bitchord.djmix.core.contracts.BlendTempoClock
-import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.AcousticProbeSource
 import com.music.bitchord.djmix.core.contracts.DjTechnique
 import com.music.bitchord.djmix.core.contracts.RenderGeometryV1
@@ -109,11 +108,8 @@ object MusicalEventAlignment {
             return (nearest - source) / rate
         }
         val clock = BlendTempoClock.from(plan)
-        val observations = if (clock == null) generateSequence(start) { it + step } else {
-            val sourceStep = maxOf(60.0 / out.bpm, 60.0 / incoming.bpm * clock.outgoingEndRate)
-            generateSequence(clock.advance(DeckTarget.OUT, start / 1000)) { it + sourceStep }
-                .map { clock.mixTimeAtAdvance(DeckTarget.OUT, it) * 1000 }
-        }
+        val observations = clock?.coincidenceTimes(60.0 / out.bpm, 60.0 / incoming.bpm, start / 1000)
+            ?.map { it * 1000 } ?: generateSequence(start) { it + step }
         return observations.takeWhile { it <= plan.overlapDurationMs }
             .mapNotNull { at ->
                 val a = error(geometry.out, out.beatsMs, at)
@@ -128,8 +124,11 @@ object MusicalEventAlignment {
         val frames = deck.knotFrames
         val positions = deck.knotPositions
         if (frames.size < 2 || frames.size != positions.size) return null
-        val at = mixMs * sampleRate / 1000.0
-        if (at < frames.first() || at > frames.last()) return null
+        val requested = mixMs * sampleRate / 1000.0
+        // Seconds -> milliseconds -> frames can put an exact endpoint a few
+        // floating-point bits outside its knot. This is far below one sample.
+        if (requested < frames.first() - 1e-6 || requested > frames.last() + 1e-6) return null
+        val at = requested.coerceIn(frames.first(), frames.last())
         val hi = frames.indexOfFirst { it >= at }.coerceAtLeast(1)
         val lo = hi - 1
         val span = frames[hi] - frames[lo]
