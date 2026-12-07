@@ -1667,6 +1667,64 @@ class PairPreparerTest {
     }
 
     @Test
+    fun autoEnergyStaysFrozenAcrossLateAnalysisAndPcmRetryThenManualOverrides() {
+        val scheduler = TestCoroutineScheduler()
+        val dispatcher = StandardTestDispatcher(scheduler)
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        val worker = Executors.newSingleThreadExecutor()
+        val analyses = ConcurrentHashMap(mapOf(
+            "A" to usableAnalysis("A").copy(shortTermLufsCurve = List(200) { -25f }),
+            "B" to usableAnalysis("B").copy(shortTermLufsCurve = List(200) { -25f }),
+        ))
+        val plans = AtomicInteger(0)
+        val inDecodes = AtomicInteger(0)
+        val preparer = pcmRetryPreparer(scope, dispatcher, worker, analyses, plans,
+            decodeRegion = { track, from, to, rate ->
+                if (track.id == "B" && inDecodes.incrementAndGet() == 1) null
+                else decodedRegion(track, from, to, rate)
+            })
+        try {
+            val autoRequest = pcmRetryRequest(21L).copy(
+                energyMode = com.music.bitchord.djmix.core.contracts.MixEnergyMode.AUTO, mixEnergy = 50)
+            preparer.trigger(autoRequest)
+            worker.submit {}.get(4, TimeUnit.SECONDS)
+            val initial = requireNotNull(preparer.state.value)
+            val energy = initial.mixEnergy
+            assertTrue(energy in 1..40)
+            assertNotNull(initial.autoEnergyDecision)
+            assertEquals(energy, initial.transitionPlanV1?.mixEnergy)
+            assertEquals(PrepState.PLANNED, initial.state)
+            analyses.replaceAll { _, analysis -> analysis.copy(shortTermLufsCurve = List(200) { -8f }) }
+            // A repeated UI request and newly measured loud sections cannot restart this generation.
+            preparer.trigger(autoRequest)
+            scheduler.runCurrent()
+            scheduler.advanceTimeBy(2_500L)
+            scheduler.runCurrent()
+            worker.submit {}.get(4, TimeUnit.SECONDS)
+            val retried = requireNotNull(preparer.state.value)
+            assertEquals(PrepState.PREPARED, retried.state)
+            assertEquals(21L, retried.generation)
+            assertEquals(initial.autoEnergyDecision, retried.autoEnergyDecision)
+            assertEquals(energy, retried.transitionPlanV1?.mixEnergy)
+            assertEquals(1, plans.get())
+            assertNotNull(preparer.snapshotFor("A", "B", mixEnergy = energy))
+            assertNull(preparer.snapshotFor("A", "B", mixEnergy = 50))
+
+            preparer.trigger(pcmRetryRequest(22L).copy(mixEnergy = 82, djLevel = DjLevel.FESTIVAL))
+            worker.submit {}.get(4, TimeUnit.SECONDS)
+            val manual = requireNotNull(preparer.state.value)
+            assertEquals(82, manual.mixEnergy)
+            assertEquals(82, manual.transitionPlanV1?.mixEnergy)
+            assertEquals(DjLevel.FESTIVAL, manual.djLevel)
+            assertNull(manual.autoEnergyDecision)
+        } finally {
+            preparer.release()
+            worker.shutdownNow()
+            scope.cancel()
+        }
+    }
+
+    @Test
     fun transientIncompletePcmRetriesAndRecoversWithoutClassicFallback() {
         val scheduler = TestCoroutineScheduler()
         val dispatcher = StandardTestDispatcher(scheduler)

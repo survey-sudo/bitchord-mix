@@ -1,5 +1,11 @@
 package com.music.bitchord.playback.djmix
 
+import com.music.bitchord.data.settings.AppSettings
+import com.music.bitchord.djmix.core.contracts.MixEnergyMode
+import com.music.bitchord.djmix.core.contracts.AutoMixEnergyDecision
+import com.music.bitchord.djmix.core.contracts.deriveAutoMixEnergy
+import com.music.bitchord.djmix.core.contracts.legacyLevelForEnergy
+
 import android.os.Process
 import android.os.PowerManager
 import android.os.SystemClock
@@ -174,6 +180,7 @@ data class PrepTrack(
     val albumArtist: String = "",
     val mediaItem: MediaItem? = null,
     val uri: Any? = null,
+    val genre: String? = null,
 )
 
 data class PrepRequest(
@@ -207,6 +214,8 @@ data class PrepRequest(
     val upcomingTracks: List<UpcomingTrackSummary> = emptyList(),
     val occurrenceToken: String? = null,
     val mixEnergy: Int = defaultEnergyFor(toCoreDjLevel(djLevel)),
+    val energyMode: MixEnergyMode = MixEnergyMode.MANUAL,
+    val autoEnergyDecision: AutoMixEnergyDecision? = null,
 )
 
 private fun executionDescriptor(pair: PreparedPair, plan: TransitionPlanV1?) = describeCommitted(
@@ -307,6 +316,8 @@ data class PreparedPair(
     /** Changes whenever the frozen execution inputs are replaced within one generation. */
     val variantRevision: Long = 0L,
     val mixEnergy: Int = defaultEnergyFor(toCoreDjLevel(djLevel)),
+    val energyMode: MixEnergyMode = MixEnergyMode.MANUAL,
+    val autoEnergyDecision: AutoMixEnergyDecision? = null,
 )
 
 internal fun inspectorTasteAdjustment(value: Double?): Double = when {
@@ -666,8 +677,17 @@ class PairPreparer(
     }
 
     /** Trigger preparation when next track is known (track start, queue edit, skip, seek past window, remix). */
-    fun trigger(request: PrepRequest, force: Boolean = false) {
+    fun trigger(incomingRequest: PrepRequest, force: Boolean = false) {
         if (released) return
+        // An unfrozen UI request must not replace a resolved value within the same generation.
+        val active = activeRequest
+        val request = if (incomingRequest.energyMode == MixEnergyMode.AUTO &&
+            active?.energyMode == MixEnergyMode.AUTO && active.autoEnergyDecision != null &&
+            active.outTrack.id == incomingRequest.outTrack.id && active.inTrack.id == incomingRequest.inTrack.id &&
+            active.occurrenceToken == incomingRequest.occurrenceToken &&
+            active.machineGeneration == incomingRequest.machineGeneration
+        ) incomingRequest.copy(mixEnergy = active.mixEnergy, djLevel = active.djLevel, autoEnergyDecision = active.autoEnergyDecision)
+        else incomingRequest
         val outId = request.outTrack.id
         val inId = request.inTrack.id
         if (outId.isBlank() || inId.isBlank()) return
@@ -676,7 +696,7 @@ class PairPreparer(
         // An energy/settings refresh never replaces a renderer that is already committed.
         if (current?.state in COMMITTED_EXECUTION_STATES && current?.outId == outId && current.inId == inId &&
             activeRequest?.occurrenceToken == request.occurrenceToken &&
-            (current.mixEnergy != request.mixEnergy || current.djLevel != request.djLevel)
+            (current.energyMode != request.energyMode || current.mixEnergy != request.mixEnergy || current.djLevel != request.djLevel)
         ) return
         val admitted = maxMachineGeneration.get()
         if (requestedGen != null && requestedGen < admitted) {
@@ -751,7 +771,8 @@ class PairPreparer(
         val previous = _state.value
         clearVerifiedPortfolio()
         sessionManager.retirePreparedPair(previous)
-        val retained = retainedPortfolio.get().filter { it.outTrackId == outId && it.inTrackId == inId && it.mixEnergy == request.mixEnergy }
+        val retained = if (request.energyMode == MixEnergyMode.AUTO && request.autoEnergyDecision == null) emptyList()
+            else retainedPortfolio.get().filter { it.outTrackId == outId && it.inTrackId == inId && it.mixEnergy == request.mixEnergy }
         val pinned = retained.firstOrNull { it.recipeId == pinnedRecipeId.get() }
         _state.value = PreparedPair(
             outId = outId,
@@ -762,6 +783,8 @@ class PairPreparer(
             inArtist = request.inTrack.artist,
             djLevel = request.djLevel,
             mixEnergy = request.mixEnergy,
+            energyMode = request.energyMode,
+            autoEnergyDecision = request.autoEnergyDecision,
             state = PrepState.ANALYZING,
             sampleRate = request.sampleRate,
             albumOrder = request.albumOrder,
@@ -1449,7 +1472,7 @@ class PairPreparer(
         if (prevRequest.occurrenceToken != nextRequest.occurrenceToken) return false
         if (current.outId != nextRequest.outTrack.id || current.inId != nextRequest.inTrack.id) return false
         if (current.state in ACTIVE_EXECUTION_STATES) return true
-        if (current.mixEnergy != nextRequest.mixEnergy) return false
+        if (current.energyMode != nextRequest.energyMode || current.mixEnergy != nextRequest.mixEnergy) return false
         if (prevRequest.sampleRate != nextRequest.sampleRate || prevRequest.albumOrder != nextRequest.albumOrder ||
             prevRequest.preferStraight != nextRequest.preferStraight ||
             prevRequest.outTrack.durationSec != nextRequest.outTrack.durationSec ||
@@ -1624,10 +1647,11 @@ class PairPreparer(
                 return
             }
             cancelAnalysisWait(gen)
+            val resolvedRequest = freezeAutoEnergy(gen, request, rawOut, rawIn) ?: return
             stemWindowPlanner.planDecodeAndLaunchStems(
                 gen = gen,
-                request = request,
-                initialTimings = initialTimings,
+                request = resolvedRequest,
+                initialTimings = initialTimings.copy(level = resolvedRequest.djLevel.name),
                 rawOut = rawOut,
                 rawIn = rawIn,
                 reuseFrom = reuseFrom,
@@ -1650,6 +1674,49 @@ class PairPreparer(
                 "prep_pipeline_threw:${error.message ?: error::class.java.simpleName}", FailureKind.ANALYSIS_ERROR,
             )
         }
+    }
+
+    /** Resolve once after analysis waits, before any plan/decode/stem work is published. */
+    private fun freezeAutoEnergy(gen: Long, request: PrepRequest, out: TrackAnalysis, into: TrackAnalysis): PrepRequest? {
+        if (released || generation.get() != gen) return null
+        if (request.energyMode != MixEnergyMode.AUTO || request.autoEnergyDecision != null) return request
+        activeRequest?.takeIf { activeGeneration == gen && it.autoEnergyDecision != null }?.let { return it }
+        val outMap = songMapFor(request.outTrack.id, out)
+        val inMap = songMapFor(request.inTrack.id, into)
+        val outV3 = toV3ForPlanner(request.outTrack.id, out, PhraseMaps.get(request.outTrack.id), outMap, request.outTrack.durationSec)
+        val inV3 = toV3ForPlanner(request.inTrack.id, into, PhraseMaps.get(request.inTrack.id), inMap, request.inTrack.durationSec)
+        // Pure placement probe: use the existing planner's legal exit/entry, with no renderer,
+        // publication or generation change. Auto's value is then frozen for the real portfolio.
+        val probe = (PairPlanner.plan(PlannerRequest(
+            generation = gen, outTrack = outV3, inTrack = inV3,
+            djLevel = com.music.bitchord.djmix.core.contracts.DjLevel.CLUB, mixEnergy = 50,
+            positionMs = (request.positionSec * 1000.0).roundToLong(), minExitMs = request.minExitMs,
+            preferNoStemVariant = true,
+            excludedRecipeIds = request.excludedRecipeIds + request.excludedRecipes.map { it.code },
+        )) as? MixOutcome.Ok)?.value
+        val exitSec = probe?.frozenExitMs?.div(1000.0)
+            ?: out.mixOutTime.takeIf { it.isFinite() && it > 0.0 }
+            ?: out.outroStartTime.takeIf { it.isFinite() && it > 0.0 }
+            ?: (out.duration - 16.0).coerceAtLeast(request.positionSec)
+        val entrySec = probe?.frozenEntryMs?.div(1000.0)
+            ?: into.recommendedCueInMs.takeIf { it > 0L }?.div(1000.0)
+            ?: into.mixInTime.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+        val decision = deriveAutoMixEnergy(
+            autoEnergyEvidence(out, outMap, exitSec, request.outTrack.genre),
+            autoEnergyEvidence(into, inMap, entrySec, request.inTrack.genre),
+        )
+        val resolved = request.copy(mixEnergy = decision.energy,
+            djLevel = DjLevel.valueOf(legacyLevelForEnergy(decision.energy).name), autoEnergyDecision = decision)
+        if (released || generation.get() != gen) return null
+        activeRequest = resolved
+        publishIfCurrent(gen) { it.copy(mixEnergy = resolved.mixEnergy, djLevel = resolved.djLevel,
+            autoEnergyDecision = decision, transitionPlanV1 = null, portfolioCandidates = emptyList(),
+            timings = it.timings.copy(level = resolved.djLevel.name)) }
+        telemetryEvent("mix.energy.resolved", mapOf("generation" to gen, "mode" to "AUTO",
+            "mixEnergy" to decision.energy, "signals" to decision.signals,
+            "exitSec" to exitSec, "entrySec" to entrySec,
+            "outGenre" to request.outTrack.genre, "inGenre" to request.inTrack.genre))
+        return resolved
     }
 
     private fun abandonPreparation(
@@ -1842,10 +1909,12 @@ class PairPreparer(
                     return
                 }
                 cancelAnalysisWait(targetGen)
+                val liveRequest = request.copy(positionSec = positionSecProvider().coerceAtLeast(request.positionSec))
+                val frozenRequest = freezeAutoEnergy(targetGen, liveRequest, rawOut, rawIn) ?: return
                 stemWindowPlanner.planDecodeAndLaunchStems(
                     gen = targetGen,
-                    request = request.copy(positionSec = positionSecProvider().coerceAtLeast(request.positionSec)),
-                    initialTimings = cur.timings,
+                    request = frozenRequest,
+                    initialTimings = cur.timings.copy(level = frozenRequest.djLevel.name),
                     rawOut = rawOut,
                     rawIn = rawIn,
                     reuseFrom = cur,
@@ -2202,6 +2271,7 @@ class PairPreparer(
 
     private fun withRetainedPortfolio(pair: PreparedPair): PreparedPair {
         if (pair.state == PrepState.IDLE || pair.state == PrepState.DONE) return pair
+        if (pair.energyMode == MixEnergyMode.AUTO && pair.autoEnergyDecision == null) return pair
         val retained = retainedPortfolio.get().filter { it.outTrackId == pair.outId && it.inTrackId == pair.inId && it.mixEnergy == pair.mixEnergy }
         if (retained.isEmpty() || pair.portfolioCandidates.size >= retained.size) return pair
         val cursor = retainedCursor.get().let { if (retained.isEmpty()) 0 else it.coerceIn(0, retained.lastIndex) }
@@ -2233,6 +2303,15 @@ class PairPreparer(
     }
 
     private fun publishInspectorSnapshot(pair: PreparedPair?, effectiveLearningEnabled: Boolean = inspectorLearningEnabled.value) {
+        AppSettings.automixEffectiveEnergy.value = pair?.takeIf { !released &&
+            (it.energyMode == MixEnergyMode.MANUAL || it.autoEnergyDecision != null) }?.mixEnergy
+        if (AppSettings.automixEnergyMode.value == MixEnergyMode.AUTO) {
+            AppSettings.automixEffectiveEnergy.value?.let { energy ->
+                val level = DjLevel.valueOf(legacyLevelForEnergy(energy).name)
+                AppSettings.automixDjLevel.value = level
+                AutomixV2Choreo.level = level
+            }
+        }
         MixInspectorFeed.publish(if (released || pair == null) null else InspectorProjection.inspectorSnapshotFor(pair, effectiveLearningEnabled))
     }
 

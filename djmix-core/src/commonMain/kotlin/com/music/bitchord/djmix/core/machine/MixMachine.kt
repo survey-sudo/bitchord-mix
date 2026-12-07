@@ -257,6 +257,7 @@ object MixMachine {
         val useNoStem = (p.preferNoStemVariant || shouldDegradeStems(state)) && event.plan.hasNoStemVariant
         val updated = p.copy(
             plan = event.plan,
+            djLevel = event.plan.djLevel,
             variantRevision = event.variantRevision,
             // Readiness belongs to the frozen plan, not merely the pair/generation.
             // Its replacement has different decode/stem windows and must publish them first.
@@ -567,7 +568,7 @@ object MixMachine {
         is MixState.Done -> if (state.djLevel == event.level) state to emptyList() else state.copy(djLevel = event.level) to emptyList()
         is MixState.Suspended -> if (state.djLevel == event.level) state to emptyList() else state.copy(djLevel = event.level) to emptyList()
         is MixState.Failed -> when {
-            state.djLevel == event.level && (event.mixEnergy == null || state.plan?.mixEnergy == event.mixEnergy) -> state to emptyList()
+            !event.energyModeChanged && state.djLevel == event.level && (event.mixEnergy == null || state.plan?.mixEnergy == event.mixEnergy) -> state to emptyList()
             state.pair == null -> state.copy(djLevel = event.level) to emptyList()
             else -> startPrep(
                 state, state.pair, event.level, event.positionMs ?: statePositionMs(state), event.isPlaying ?: stateIsPlaying(state),
@@ -578,7 +579,7 @@ object MixMachine {
         is MixState.Running -> state.copy(pendingNextLevel = event.level) to emptyList()
         is MixState.HandingOver -> state.copy(pendingNextLevel = event.level) to emptyList()
         is MixState.Armed -> state to emptyList()
-        else -> if (state.djLevel == event.level && (event.mixEnergy == null || state.plan?.mixEnergy == event.mixEnergy)) state to emptyList() else {
+        else -> if (!event.energyModeChanged && state.djLevel == event.level && (event.mixEnergy == null || state.plan?.mixEnergy == event.mixEnergy)) state to emptyList() else {
             startPrep(
                 state, requireNotNull(state.pair), event.level, event.positionMs ?: statePositionMs(state), event.isPlaying ?: stateIsPlaying(state),
                 emptySet(), cancelExisting = true, retireIncoming = needsIncomingRetire(state),

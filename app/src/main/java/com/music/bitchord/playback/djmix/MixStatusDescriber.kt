@@ -197,8 +197,9 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
         val diagnostics = listOf(ui.inspectorReason, host.classicFallbackReason)
             .filter { it.isNotBlank() }
             .joinToString(" | ")
-        val mixEnergy = mPlan?.mixEnergy ?: AppSettings.automixEnergy.value
-        val energyNote = "${mixEnergyLabel(mixEnergy)} · $mixEnergy"
+        val mixEnergy = mPlan?.mixEnergy ?: AppSettings.effectiveMixEnergy()
+        val autoEnergy = AppSettings.automixEnergyMode.value == com.music.bitchord.djmix.core.contracts.MixEnergyMode.AUTO
+        val energyNote = (if (autoEnergy) "Auto · " else "") + "${mixEnergyLabel(mixEnergy)} · $mixEnergy"
 
         // Countdown and move names come from the armed session, not the planner badge.
         when (phase) {

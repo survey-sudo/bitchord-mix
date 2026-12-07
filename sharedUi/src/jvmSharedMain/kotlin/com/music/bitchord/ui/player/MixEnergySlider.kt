@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -24,26 +25,39 @@ import kotlin.math.roundToInt
 
 /** Dragging stays local. Playback receives one committed value when the gesture ends. */
 @Composable
-fun MixEnergySlider(energy: Int, onCommit: (Int) -> Unit, modifier: Modifier = Modifier) {
+fun MixEnergySlider(
+    energy: Int,
+    onCommit: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+    auto: Boolean = false,
+    effectiveEnergy: Int? = null,
+    onAuto: (() -> Unit)? = null,
+) {
     val haptics = rememberHaptics()
-    var preview by remember(energy) { mutableStateOf(energy.coerceIn(0, 100).toFloat()) }
+    val shownEnergy = if (auto) effectiveEnergy ?: 50 else energy
+    var preview by remember(shownEnergy, auto) { mutableStateOf(shownEnergy.coerceIn(0, 100).toFloat()) }
+    var dragged by remember(shownEnergy, auto) { mutableStateOf(false) }
     val value = preview.roundToInt().coerceIn(0, 100)
     Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text("Mix Energy", style = MaterialTheme.typography.titleSmall)
-            Text("${mixEnergyLabel(value)} · $value", style = MaterialTheme.typography.labelLarge)
+            Text(if (auto && !dragged) effectiveEnergy?.let { "Auto · ${mixEnergyLabel(it)} · $it" } ?: "Auto · Matching songs"
+                else "${mixEnergyLabel(value)} · $value", style = MaterialTheme.typography.labelLarge)
         }
+        if (onAuto != null && !auto) TextButton(onClick = onAuto) { Text("Use Auto") }
         Slider(
             value = preview,
             onValueChange = {
                 if (it.roundToInt() != preview.roundToInt()) haptics.play(Haptic.Tick)
                 preview = it
+                dragged = true
             },
             onValueChangeFinished = {
-                if (value != energy) {
+                if (dragged && (auto || value != energy)) {
                     haptics.play(Haptic.Select)
                     onCommit(value)
                 }
+                dragged = false
             },
             valueRange = 0f..100f,
             steps = 99,

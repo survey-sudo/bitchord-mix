@@ -38,8 +38,12 @@ fun AutomixFirstRunDialog(
     onDismiss: () -> Unit,
     learningEnabled: Boolean = true,
     initialEnergy: Int = 0,
+    initialAuto: Boolean = true,
+    effectiveEnergy: Int? = null,
+    onSelectAuto: () -> Unit = {},
 ) {
     var selected by remember { mutableStateOf(initialEnergy) }
+    var auto by remember { mutableStateOf(initialAuto) }
     var learn by remember(learningEnabled) { mutableStateOf(learningEnabled) }
 
     AlertDialog(
@@ -48,10 +52,11 @@ fun AutomixFirstRunDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(
-                    "Automix blends each track into the next. Pick how bold it gets:",
+                    "Auto matches each mix to the songs. Move the slider to choose a manual intensity:",
                     style = MaterialTheme.typography.bodyMedium,
                 )
-                MixEnergySlider(selected, { selected = it })
+                MixEnergySlider(selected, { selected = it; auto = false }, auto = auto,
+                    effectiveEnergy = effectiveEnergy, onAuto = { auto = true })
                 Row(
                     modifier = Modifier.fillMaxWidth()
                         .toggleable(value = learn, role = Role.Switch) {
@@ -84,7 +89,7 @@ fun AutomixFirstRunDialog(
         confirmButton = {
             TextButton(
                 onClick = {
-                    onSelectEnergy(selected)
+                    if (auto) onSelectAuto() else onSelectEnergy(selected)
                     onDismiss()
                 },
             ) {

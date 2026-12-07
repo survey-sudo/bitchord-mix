@@ -642,6 +642,8 @@ sealed interface MixEvent {
         val positionMs: Long? = null,
         val isPlaying: Boolean? = null,
         val mixEnergy: Int? = null,
+        /** A change between Auto and Manual invalidates preparation even at the same value. */
+        val energyModeChanged: Boolean = false,
     ) : MixEvent {
         override val eventKind: MixEventKind get() = MixEventKind.LEVEL_CHANGED
     }

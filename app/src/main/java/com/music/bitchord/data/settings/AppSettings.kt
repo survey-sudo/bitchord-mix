@@ -308,9 +308,15 @@ object AppSettings {
 
     /** The CPU budget used by Beat This! and vocal analysis for Automix. */
     val automixPerformanceMode = MutableStateFlow(AutomixPerformanceMode.BALANCED)
-    /** AUTOMIX-V2(orch): how much DJ the automix plays (Subtle default, like Apple's restraint). */
-    val automixDjLevel = MutableStateFlow(com.music.bitchord.playback.smart.choreo.DjLevel.SUBTLE)
+    /** Stored manual override. Auto derives the active generation's internal policy separately. */
+    val automixDjLevel = MutableStateFlow(com.music.bitchord.playback.smart.choreo.DjLevel.CLUB)
     val automixEnergy = MutableStateFlow(0)
+    val automixEnergyMode = MutableStateFlow(com.music.bitchord.djmix.core.contracts.MixEnergyMode.AUTO)
+    /** Frozen generation value; null while Auto is waiting for analysis. Never persisted. */
+    val automixEffectiveEnergy = MutableStateFlow<Int?>(null)
+
+    fun effectiveMixEnergy(): Int = if (automixEnergyMode.value == com.music.bitchord.djmix.core.contracts.MixEnergyMode.AUTO)
+        automixEffectiveEnergy.value ?: 50 else automixEnergy.value
     /** AUTOMIX-V2(orch): 4-stem automix (SCNet; ~13 MB model). */
     val automixStemsEnabled = MutableStateFlow(true)
     /** AUTOMIX-V2(orch): Snapdragon NPU inference; not bundled in this build, always off. */
@@ -1100,7 +1106,8 @@ object AppSettings {
         }.getOrDefault(AutomixPerformanceMode.BALANCED)
         // AUTOMIX-V2(orch)
         automixEnergy.value = MixEnergyPreferences.read(prefs)
-        automixDjLevel.value = com.music.bitchord.playback.smart.choreo.DjLevel.valueOf(legacyLevelForEnergy(automixEnergy.value).name)
+        automixEnergyMode.value = MixEnergyPreferences.readMode(prefs)
+        automixDjLevel.value = com.music.bitchord.playback.smart.choreo.DjLevel.valueOf(legacyLevelForEnergy(effectiveMixEnergy()).name)
         com.music.bitchord.playback.smart.choreo.AutomixV2Choreo.level = automixDjLevel.value
         automixStemsEnabled.value = prefs.getBoolean(KEY_AUTOMIX_STEMS, true)
         com.music.bitchord.playback.smart.AutomixV2Stems.enabled = automixStemsEnabled.value
@@ -1483,10 +1490,19 @@ object AppSettings {
 
     fun setAutomixEnergy(value: Int) {
         val energy = MixEnergyPreferences.write(prefs, value)
+        automixEnergyMode.value = com.music.bitchord.djmix.core.contracts.MixEnergyMode.MANUAL
         val level = com.music.bitchord.playback.smart.choreo.DjLevel.valueOf(legacyLevelForEnergy(energy).name)
         automixDjLevel.value = level
         com.music.bitchord.playback.smart.choreo.AutomixV2Choreo.level = level
         automixEnergy.value = energy
+    }
+
+    fun setAutomixEnergyAuto() {
+        MixEnergyPreferences.writeMode(prefs, com.music.bitchord.djmix.core.contracts.MixEnergyMode.AUTO)
+        automixEnergyMode.value = com.music.bitchord.djmix.core.contracts.MixEnergyMode.AUTO
+        val level = com.music.bitchord.playback.smart.choreo.DjLevel.valueOf(legacyLevelForEnergy(effectiveMixEnergy()).name)
+        automixDjLevel.value = level
+        com.music.bitchord.playback.smart.choreo.AutomixV2Choreo.level = level
     }
 
     fun setAutomixStemsEnabled(value: Boolean) {

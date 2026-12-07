@@ -357,7 +357,9 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost, pr
             val outPort = loopPortOf(player)
             val inPort = loopPortOf(standby())
             val level = AppSettings.automixDjLevel.value
-            val snap = pairPreparer?.snapshotFor(outItem.mediaId, inItem.mediaId, level, AppSettings.automixEnergy.value)
+            val manualEnergy = AppSettings.automixEnergyMode.value == com.music.bitchord.djmix.core.contracts.MixEnergyMode.MANUAL
+            val snap = pairPreparer?.snapshotFor(outItem.mediaId, inItem.mediaId,
+                level.takeIf { manualEnergy }, AppSettings.automixEnergy.value.takeIf { manualEnergy })
             val snapPlan = snap?.plan
             val canTryNativeEmergency = reason != "stuck-building-8s" &&
                 isNativeRendererAvailable(player) &&
@@ -380,7 +382,8 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost, pr
                 "remainingMs" to remainingMs,
                 "plannedStartMs" to plannedStartMs,
                 "path" to attemptedPath,
-                "level" to AppSettings.automixDjLevel.value.name,
+                "level" to (snap?.djLevel ?: level).name,
+                "mixEnergy" to (snap?.mixEnergy ?: AppSettings.effectiveMixEnergy()),
                 "phase" to fromPhase,
             )
             if (elapsedMs != null) fields["elapsedMs"] = elapsedMs
@@ -402,7 +405,9 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost, pr
             val into = standby()
             val inPort = loopPortOf(into)
             val level = AppSettings.automixDjLevel.value
-            val snap = pairPreparer?.snapshotFor(outItem.mediaId, inItem.mediaId, level, AppSettings.automixEnergy.value)
+            val manualEnergy = AppSettings.automixEnergyMode.value == com.music.bitchord.djmix.core.contracts.MixEnergyMode.MANUAL
+            val snap = pairPreparer?.snapshotFor(outItem.mediaId, inItem.mediaId,
+                level.takeIf { manualEnergy }, AppSettings.automixEnergy.value.takeIf { manualEnergy })
             val snapPlan = snap?.plan
             val canTryNativeEmergency = reason != "stuck-building-8s" &&
                 isNativeRendererAvailable(player) &&
@@ -526,7 +531,7 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost, pr
                 return began
             }
             val remMs = (durationMs - player.currentPosition).coerceAtLeast(1_200L)
-            val targetFadeMs = 5_000L + 30L * AppSettings.automixEnergy.value.coerceIn(0, 100)
+            val targetFadeMs = 5_000L + 30L * (snap?.mixEnergy ?: AppSettings.effectiveMixEnergy()).coerceIn(0, 100)
             val fadeMsEmergency = minOf(remMs, targetFadeMs).coerceAtLeast(1_200L)
             val fadeSec = fadeMsEmergency / 1000.0
             val rawBeatSec = outAnalysis.beatInterval.takeIf { it.isFinite() && it in 0.25..1.25 }
@@ -599,7 +604,8 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost, pr
         }
     }
 
-    private fun energyCrossfadeMs(): Long = 2_500L + 15L * AppSettings.automixEnergy.value.coerceIn(0, 100)
+    private fun energyCrossfadeMs(): Long = 2_500L + 15L *
+        (host.mixExecutor.currentState().plan?.mixEnergy ?: AppSettings.effectiveMixEnergy()).coerceIn(0, 100)
 
     fun bail(force: Boolean = false) {
         with(host) {

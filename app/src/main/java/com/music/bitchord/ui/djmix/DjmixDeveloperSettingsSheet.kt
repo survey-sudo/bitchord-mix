@@ -74,6 +74,9 @@ fun DjmixDeveloperSettingsSheet(
     onSafeMode: (Boolean) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    autoEnergy: Boolean = false,
+    effectiveEnergy: Int? = null,
+    onAutoEnergy: (() -> Unit)? = null,
 ) {
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -88,7 +91,8 @@ fun DjmixDeveloperSettingsSheet(
         ) {
             Text("Developer · Automix", style = MaterialTheme.typography.titleMedium)
 
-            MixEnergySlider(mixEnergy, onMixEnergy)
+            MixEnergySlider(mixEnergy, onMixEnergy, auto = autoEnergy,
+                effectiveEnergy = effectiveEnergy, onAuto = onAutoEnergy)
 
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("Force recipe", style = MaterialTheme.typography.labelLarge)

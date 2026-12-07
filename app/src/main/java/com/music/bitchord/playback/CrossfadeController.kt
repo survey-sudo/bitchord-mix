@@ -2254,7 +2254,9 @@ class CrossfadeController(
         if (hardWatchdogTriggeredPair == pairKey && nowMs() < hardWatchdogCooldownUntil) return
 
         val outAnalysis = analysisFor(currentItem)
-        val snap = pairPreparer?.snapshotFor(currentItem.mediaId, nextItem.mediaId, AppSettings.automixDjLevel.value, AppSettings.automixEnergy.value)
+        val manualEnergy = AppSettings.automixEnergyMode.value == com.music.bitchord.djmix.core.contracts.MixEnergyMode.MANUAL
+        val snap = pairPreparer?.snapshotFor(currentItem.mediaId, nextItem.mediaId,
+            AppSettings.automixDjLevel.value.takeIf { manualEnergy }, AppSettings.automixEnergy.value.takeIf { manualEnergy })
         val twoBarsMs = twoBarsMsFor(
             outAnalysis.bpm.takeIf { it > 1.0 } ?: loopPlanned?.out?.bpm ?: snap?.plan?.out?.bpm ?: 0.0,
             lastSmartPlan?.beatSeconds ?: 0.0,

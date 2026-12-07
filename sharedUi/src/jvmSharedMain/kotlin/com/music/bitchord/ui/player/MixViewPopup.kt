@@ -373,7 +373,11 @@ internal fun MixViewPopup(
                     }
                     if (PlayerSettings.canSetMixEnergy) {
                         val energy by PlayerSettings.automixEnergy.collectAsStateWithLifecycle()
-                        MixEnergySlider(energy, PlayerSettings::setAutomixEnergy, Modifier.padding(16.dp))
+                        val mode by PlayerSettings.automixEnergyMode.collectAsStateWithLifecycle()
+                        val effective by PlayerSettings.automixEffectiveEnergy.collectAsStateWithLifecycle()
+                        MixEnergySlider(energy, PlayerSettings::setAutomixEnergy, Modifier.padding(16.dp),
+                            auto = mode == com.music.bitchord.djmix.core.contracts.MixEnergyMode.AUTO,
+                            effectiveEnergy = effective, onAuto = PlayerSettings::setAutomixEnergyAuto)
                     }
                     if (inspector != null && inspector.effects.isNotEmpty()) {
                         Spacer(Modifier.height(8.dp))

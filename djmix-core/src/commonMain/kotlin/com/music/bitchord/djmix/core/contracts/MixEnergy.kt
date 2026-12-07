@@ -3,6 +3,9 @@ package com.music.bitchord.djmix.core.contracts
 const val MIX_MAX_STRETCH = 0.12
 const val MIX_MAX_ENTRY_SKIP_SECONDS = 64.0
 
+/** AUTO follows this pair; MANUAL preserves the owner's 0..100 override. */
+enum class MixEnergyMode { AUTO, MANUAL }
+
 fun defaultEnergyFor(djLevel: DjLevel): Int = when (djLevel) {
     DjLevel.SUBTLE -> 0
     DjLevel.CLUB -> 50

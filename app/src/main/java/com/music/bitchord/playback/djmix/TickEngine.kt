@@ -586,15 +586,23 @@ internal class TickEngine(private val host: TickEngineHost) {
             }
 
             val pair = PairKey(currentItem.mediaId, nextItem.mediaId, QueueOccurrence.token(player))
-            val coreLevel = toCoreLevel(AppSettings.automixDjLevel.value)
-            val energy = AppSettings.automixEnergy.value
             var mState = mixExecutor.currentState()
+            val autoEnergy = AppSettings.automixEnergyMode.value == com.music.bitchord.djmix.core.contracts.MixEnergyMode.AUTO
+            val matchingPrep = pairPreparer?.state?.value?.takeIf {
+                it.generation == mState.generation && it.outId == pair.outTrackId && it.inId == pair.inTrackId
+            }
+            val coreLevel = if (autoEnergy) matchingPrep?.let { toCoreLevel(it.djLevel) }
+                ?: com.music.bitchord.djmix.core.contracts.DjLevel.CLUB else toCoreLevel(AppSettings.automixDjLevel.value)
+            val energy = AppSettings.automixEnergy.value
             val preparedEnergy = pairPreparer?.state?.value?.takeIf { it.generation == mState.generation }?.mixEnergy
                 ?: mState.plan?.mixEnergy
-            if (mState.djLevel != coreLevel || (preparedEnergy != null && preparedEnergy != energy &&
-                    mState.stateKind in setOf(MixStateKind.PREPARING, MixStateKind.MOVED, MixStateKind.READY,
-                        MixStateKind.LAST_RESORT, MixStateKind.FAILED))) {
-                mState = mixExecutor.dispatch(MixEvent.LevelChanged(coreLevel, posMs, player.isPlaying, energy)).first
+            val modeChanged = matchingPrep != null && matchingPrep.energyMode != AppSettings.automixEnergyMode.value
+            val manualChanged = !autoEnergy && (mState.djLevel != coreLevel || (preparedEnergy != null && preparedEnergy != energy &&
+                mState.stateKind in setOf(MixStateKind.PREPARING, MixStateKind.MOVED, MixStateKind.READY,
+                    MixStateKind.LAST_RESORT, MixStateKind.FAILED)))
+            if (modeChanged || manualChanged) {
+                mState = mixExecutor.dispatch(MixEvent.LevelChanged(coreLevel, posMs, player.isPlaying,
+                    energy.takeUnless { autoEnergy }, energyModeChanged = modeChanged)).first
             }
             if (mState.pair != pair) {
                 lastAnalysisRecoveryPair = null

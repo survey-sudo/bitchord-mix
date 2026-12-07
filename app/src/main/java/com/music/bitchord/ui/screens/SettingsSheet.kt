@@ -259,6 +259,8 @@ fun SettingsScreen(
     val automixPerformance by AppSettings.automixPerformanceMode.collectAsStateWithLifecycle()
     // AUTOMIX-V2(orch)
     val automixEnergy by AppSettings.automixEnergy.collectAsStateWithLifecycle()
+    val automixEnergyMode by AppSettings.automixEnergyMode.collectAsStateWithLifecycle()
+    val automixEffectiveEnergy by AppSettings.automixEffectiveEnergy.collectAsStateWithLifecycle()
     val automixStems by AppSettings.automixStemsEnabled.collectAsStateWithLifecycle()
     val automixNpu by AppSettings.automixNpuEnabled.collectAsStateWithLifecycle()
     // AE3 (M7): first-run gate, learning toggle, dev unlock, NPU line, inspector switch.
@@ -1080,7 +1082,10 @@ fun SettingsScreen(
                         icon = SfIcons.GraphicEq,
                         title = automixDjLevelTitle,
                         subtitle = "Smooth blends to wild peak moments",
-                        value = "${com.music.bitchord.playback.smart.mixEnergyLabel(automixEnergy)} · $automixEnergy",
+                        value = if (automixEnergyMode == com.music.bitchord.djmix.core.contracts.MixEnergyMode.AUTO)
+                            automixEffectiveEnergy?.let { "Auto · ${com.music.bitchord.playback.smart.mixEnergyLabel(it)} · $it" }
+                                ?: "Auto · Matching songs"
+                            else "${com.music.bitchord.playback.smart.mixEnergyLabel(automixEnergy)} · $automixEnergy",
                         onClick = { onOpenChoice(SettingsChoiceKind.AUTOMIX_DJ_LEVEL) },
                     )
                 }
@@ -2604,6 +2609,14 @@ fun SettingsScreen(
             },
             learningEnabled = automixLearn,
             initialEnergy = automixEnergy,
+            initialAuto = automixEnergyMode == com.music.bitchord.djmix.core.contracts.MixEnergyMode.AUTO,
+            effectiveEnergy = automixEffectiveEnergy,
+            onSelectAuto = {
+                AppSettings.setSmartFadeEnabled(true)
+                AppSettings.setAutomixEnergyAuto()
+                AppSettings.setAutomixFirstRunShown(true)
+                showAutomixFirstRun = false
+            },
         )
     }
 
@@ -2660,6 +2673,9 @@ fun SettingsScreen(
             flags = developerFlags,
             npuStatusText = automixNpuStatus,
             mixEnergy = automixEnergy,
+            autoEnergy = automixEnergyMode == com.music.bitchord.djmix.core.contracts.MixEnergyMode.AUTO,
+            effectiveEnergy = automixEffectiveEnergy,
+            onAutoEnergy = AppSettings::setAutomixEnergyAuto,
             onMixEnergy = { energy ->
                 djmixFlags.setForceLevel(null)
                 AppSettings.setAutomixEnergy(energy)
@@ -3684,9 +3700,13 @@ fun SettingsChoicePage(
             // AUTOMIX-V2(orch)
             SettingsChoiceKind.AUTOMIX_DJ_LEVEL -> {
                 val energy by AppSettings.automixEnergy.collectAsStateWithLifecycle()
+                val mode by AppSettings.automixEnergyMode.collectAsStateWithLifecycle()
+                val effective by AppSettings.automixEffectiveEnergy.collectAsStateWithLifecycle()
                 com.music.bitchord.ui.player.MixEnergySlider(
                     energy, AppSettings::setAutomixEnergy,
                     Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp),
+                    auto = mode == com.music.bitchord.djmix.core.contracts.MixEnergyMode.AUTO,
+                    effectiveEnergy = effective, onAuto = AppSettings::setAutomixEnergyAuto,
                 )
             }
 

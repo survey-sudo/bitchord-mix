@@ -2,11 +2,38 @@ package com.music.bitchord.data.settings
 
 import android.content.SharedPreferences
 import com.music.bitchord.djmix.core.contracts.legacyLevelForEnergy
+import com.music.bitchord.djmix.core.contracts.MixEnergyMode
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import java.lang.reflect.Proxy
 
 class MixEnergyPreferencesTest {
+    @Test fun absentAndLegacyModesBecomeAutoWithoutLosingManualValue() {
+        for (initial in listOf(emptyMap(), mapOf(MixEnergyPreferences.ENERGY to 82),
+            mapOf(MixEnergyPreferences.LEGACY_LEVEL to "FESTIVAL"), mapOf(MixEnergyPreferences.MODE to "invalid"))) {
+            val store = Preferences(initial)
+            val value = MixEnergyPreferences.read(store.prefs)
+            assertEquals(MixEnergyMode.AUTO, MixEnergyPreferences.readMode(store.prefs))
+            assertEquals(value, MixEnergyPreferences.read(store.prefs))
+            assertEquals(MixEnergyMode.AUTO, MixEnergyPreferences.readMode(store.prefs))
+        }
+    }
+
+    @Test fun sliderSelectsManualAtomicallyAndAutoPreservesRollbackValue() {
+        val store = Preferences(emptyMap())
+        MixEnergyPreferences.write(store.prefs, 82)
+        assertEquals(1, store.transactions)
+        assertEquals(MixEnergyMode.MANUAL, MixEnergyPreferences.readMode(store.prefs))
+        assertEquals("FESTIVAL", store.values[MixEnergyPreferences.LEGACY_LEVEL])
+        MixEnergyPreferences.writeMode(store.prefs, MixEnergyMode.AUTO)
+        MixEnergyPreferences.writeMode(store.prefs, MixEnergyMode.AUTO)
+        assertEquals(82, MixEnergyPreferences.read(store.prefs))
+        assertEquals(MixEnergyMode.AUTO, MixEnergyPreferences.readMode(store.prefs))
+        val restored = Preferences(store.values.toMap())
+        assertEquals(82, MixEnergyPreferences.read(restored.prefs))
+        assertEquals(MixEnergyMode.AUTO, MixEnergyPreferences.readMode(restored.prefs))
+    }
+
     @Test fun legacyBackupsMigrateIdempotentlyWithDefaultPreserved() {
         for ((level, expected) in listOf(null to 0, "SUBTLE" to 0, "CLUB" to 50, "FESTIVAL" to 100, "invalid" to 0)) {
             val store = Preferences(level?.let { mapOf(MixEnergyPreferences.LEGACY_LEVEL to it) }.orEmpty())

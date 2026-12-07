@@ -937,7 +937,9 @@ internal class PrepCoordinator(
     ): PreparedPair? {
         with(host) {
             if (sampleRate <= 0 || generation <= 0L) return null
-            return pairPreparer?.frozen(outItem.mediaId, inItem.mediaId, generation, level, AppSettings.automixEnergy.value)
+            val manual = AppSettings.automixEnergyMode.value == com.music.bitchord.djmix.core.contracts.MixEnergyMode.MANUAL
+            return pairPreparer?.frozen(outItem.mediaId, inItem.mediaId, generation,
+                level.takeIf { manual }, AppSettings.automixEnergy.value.takeIf { manual })
                 ?.takeIf { it.sampleRate == sampleRate }
         }
     }
@@ -1074,7 +1076,8 @@ internal class PrepCoordinator(
             }
             val request = this@PrepCoordinator.prepRequestFor(player) ?: return false
             val currentSnap = preparer.snapshotFor(
-                request.outTrack.id, request.inTrack.id, request.djLevel,
+                request.outTrack.id, request.inTrack.id,
+                request.djLevel.takeIf { request.energyMode == com.music.bitchord.djmix.core.contracts.MixEnergyMode.MANUAL },
             ) ?: return false
             val startMs = currentSnap.plan?.out?.loopStart?.let { (it * 1000.0).roundToLong() }
                 ?: (currentSnap.plannedWindowStartSec * 1000.0).roundToLong().takeIf { it > 0L }
@@ -1141,6 +1144,7 @@ internal class PrepCoordinator(
                     trackNumber = currentItem.mediaMetadata.trackNumber ?: 0,
                     mediaItem = currentItem,
                     uri = currentItem.localConfiguration?.uri,
+                    genre = currentItem.mediaMetadata.genre?.toString(),
                 ),
                 inTrack = com.music.bitchord.playback.djmix.PrepTrack(
                     id = nextItem.mediaId,
@@ -1151,9 +1155,12 @@ internal class PrepCoordinator(
                     trackNumber = nextItem.mediaMetadata.trackNumber ?: 0,
                     mediaItem = nextItem,
                     uri = nextItem.localConfiguration?.uri,
+                    genre = nextItem.mediaMetadata.genre?.toString(),
                 ),
                 djLevel = djLevelOverride,
-                mixEnergy = AppSettings.automixEnergy.value,
+                mixEnergy = if (AppSettings.automixEnergyMode.value == com.music.bitchord.djmix.core.contracts.MixEnergyMode.AUTO) 50
+                    else AppSettings.automixEnergy.value,
+                energyMode = AppSettings.automixEnergyMode.value,
                 positionSec = player.currentPosition.coerceAtLeast(0L) / 1000.0,
                 sampleRate = sampleRate,
                 albumOrder = albumOrder,

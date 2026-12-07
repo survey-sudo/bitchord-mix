@@ -71,6 +71,28 @@ class MixPrepLifecycleTest {
 
     private fun MixState.generationOf(): Long = generation
 
+    @Test fun frozenAutoPlanSetsInternalLevelWithoutChangingGeneration() {
+        val preparing = admitPair()
+        val frozen = plan().copy(djLevel = DjLevel.FESTIVAL, mixEnergy = 88)
+        val (next, effects) = MixMachine.reduce(preparing, MixEvent.PlanFrozen(frozen, preparing.generation), config)
+        assertEquals(preparing.generation, next.generation)
+        assertEquals(DjLevel.FESTIVAL, next.djLevel)
+        assertEquals(88, next.plan?.mixEnergy)
+        assertTrue(effects.none { it is MixEffect.StartPrepare || it is MixEffect.CancelPrepare })
+    }
+
+    @Test fun modeChangeRepreparesEvenWhenManualValueEqualsAutoValue() {
+        val preparing = admitPair()
+        val frozen = plan().copy(mixEnergy = 50)
+        val planned = MixMachine.reduce(preparing, MixEvent.PlanFrozen(frozen, preparing.generation), config).first
+        val (unchanged, _) = MixMachine.reduce(planned, MixEvent.LevelChanged(DjLevel.CLUB, 10_000L, mixEnergy = 50), config)
+        assertEquals(planned.generation, unchanged.generation)
+        val (changed, effects) = MixMachine.reduce(planned,
+            MixEvent.LevelChanged(DjLevel.CLUB, 10_000L, mixEnergy = 50, energyModeChanged = true), config)
+        assertEquals(planned.generation + 1L, changed.generation)
+        assertTrue(effects.any { it is MixEffect.CancelPrepare })
+    }
+
     @Test
     fun defaultPreparationBudgetsAllowColdAnalysisAndRendererBuilds() {
         assertEquals(90_000L, MixMachineConfig.DEFAULT.planlessPrepDeadlineMs)
