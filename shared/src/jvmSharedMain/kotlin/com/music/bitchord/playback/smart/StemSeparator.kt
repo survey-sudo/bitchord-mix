@@ -100,8 +100,22 @@ class StemSeparator(
     }
 
     /** Cache-only provider for [trackId]: never computes, never blocks on inference. */
-    fun cachedOnly(trackId: String): StemProvider = StemProvider { left, right, rate, start ->
-        if (!AutomixV2Stems.enabled) null else lookup(trackId, left, right, rate, start)
+    fun cachedOnly(trackId: String, requireFourStems: Boolean = false): StemProvider = StemProvider { left, right, rate, start ->
+        if (!AutomixV2Stems.enabled) null else lookup(trackId, left, right, rate, start, allowTwoStem = !requireFourStems)
+            ?.takeIf { !requireFourStems || it.stemCount >= 4 }
+    }
+
+    /** Geometry-only planning hint; cachedOnly validates dry alignment before any stem is attached. */
+    fun hasCachedCoverage(trackId: String, rate: Int, start: Double, end: Double): Boolean {
+        if (!AutomixV2Stems.enabled) return false
+        val tag = if (fourStemAllowed()) runCatching { engine()?.tag }.getOrNull() else null
+        return (tag != null && cache.hasCoverage(trackId, tag, rate, start, end)) ||
+            (AutomixV2Stems.legacyFallbackEnabled && cache.hasCoverage(trackId, LEGACY_TAG, rate, start, end))
+    }
+
+    /** Persist Stage A before SCNet starts, so cancellation can resume from the vocal split. */
+    fun cacheVocalResidual(trackId: String, stems: StemSet, left: FloatArray, right: FloatArray) {
+        if (AutomixV2Stems.enabled && stems.stemCount == 2) cache.put(trackId, LEGACY_TAG, stems, left, right)
     }
 
     /**
@@ -144,13 +158,13 @@ class StemSeparator(
     private fun fourStemAllowed(): Boolean =
         AutomixV2Stems.fourStemEnabled && fourStemFailures < MAX_FOUR_STEM_FAILURES
 
-    private fun lookup(id: String, left: FloatArray, right: FloatArray, rate: Int, start: Double): StemSet? {
+    private fun lookup(id: String, left: FloatArray, right: FloatArray, rate: Int, start: Double, allowTwoStem: Boolean = false): StemSet? {
         if (fourStemAllowed()) {
             val tag = runCatching { engine()?.tag }.getOrNull()
             if (tag != null) {
                 cache.lookup(id, tag, left, right, rate, start)?.let { return it }
                 // A 4-stem model is installed: a cached 2-stem result is not good enough to skip it.
-                return null
+                if (!allowTwoStem) return null
             }
         }
         if (!AutomixV2Stems.legacyFallbackEnabled) return null
@@ -175,6 +189,7 @@ class StemSeparator(
                 if (four != null) {
                     fourStemFailures = 0
                     cache.put(id, active.tag, four, left, right)
+                    cache.remove(id, LEGACY_TAG, four)
                     return four
                 }
                 if (stopCheck()) return null

@@ -100,6 +100,53 @@ class StemCache(
         }
     }
 
+    /** A completed four-stem upgrade supersedes this exact resumable Stage A window. */
+    fun remove(trackId: String, tag: String, stems: StemSet) {
+        val key = Key(trackId, tag, stems.sampleRate, StemMath.samplesAt(stems.regionStartSec, stems.sampleRate), stems.frames)
+        synchronized(memory) { memory.remove(key)?.let { memoryBytes -= it.bytes } }
+        synchronized(diskLock) { runCatching { directory()?.let { fileFor(it, key).delete() } } }
+    }
+
+    /** Provisional planning probe. Exact reuse still verifies the caller's dry samples in [lookup]. */
+    fun hasCoverage(trackId: String, tag: String, sampleRate: Int, startSec: Double, endSec: Double): Boolean {
+        if (sampleRate <= 0 || !startSec.isFinite() || !endSec.isFinite() || endSec <= startSec) return false
+        val start = StemMath.samplesAt(startSec, sampleRate)
+        val length = StemMath.samplesAt(endSec, sampleRate) - start
+        if (length <= 0 || length > Int.MAX_VALUE) return false
+        val frames = length.toInt()
+        if (synchronized(memory) { memory.keys.any {
+                it.trackId == trackId && it.tag == tag && it.sampleRate == sampleRate && contains(it, start, frames)
+            } }) return true
+        val dir = directory() ?: return false
+        val head = prefix(trackId, tag, sampleRate)
+        return dir.listFiles { file -> file.name.startsWith(head) && file.name.endsWith(SUFFIX) }?.any { file ->
+            val parts = file.name.removePrefix(head).removeSuffix(SUFFIX).split('_')
+            val cachedStart = parts.getOrNull(0)?.toLongOrNull()
+            val cachedFrames = parts.getOrNull(1)?.toIntOrNull()
+            if (parts.size != 2 || cachedStart == null || cachedFrames == null ||
+                !contains(Key(trackId, tag, sampleRate, cachedStart, cachedFrames), start, frames)) false
+            else runCatching {
+                FileInputStream(file).use { stream ->
+                    DataInputStream(BufferedInputStream(stream)).use { input ->
+                        if (input.readInt() != MAGIC || input.readInt() != VERSION || input.readInt() != sampleRate ||
+                            input.readLong() != cachedStart || input.readInt() != cachedFrames) false
+                        else {
+                            val count = input.readInt()
+                            val confidence = input.readFloat()
+                            val stored = input.readInt()
+                            val stride = input.readInt()
+                            val probes = input.readInt()
+                            cachedFrames > 0 && (count == 2 || count == 4) && confidence.isFinite() &&
+                                stored == (if (count == 4) STORED_FOUR.size else STORED_TWO.size) &&
+                                stride == probeStride(cachedFrames) && probes == (cachedFrames - 1) / stride + 1 &&
+                                stream.channel.size() == diskBytes(cachedFrames, stored, probes)
+                        }
+                    }
+                }
+            }.getOrDefault(false)
+        } == true
+    }
+
     /**
      * Stems for [left]/[right] (the caller's dry region at [sampleRate], starting at track second
      * [regionStartSec]) from any containing cached region of [trackId]/[tag]; null on a miss.

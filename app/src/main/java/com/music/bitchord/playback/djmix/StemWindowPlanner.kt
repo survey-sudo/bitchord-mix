@@ -66,6 +66,7 @@ internal interface StemWindowHost {
     fun songMapFor(trackId: String, analysis: TrackAnalysis): SongMap?
     fun sungFor(trackId: String): List<LoopMix.Span>?
     fun canUseStems(): Boolean
+    fun stemsEnabled(): Boolean = true
     fun capabilities(): Int
     fun recentRecipeIdsSnapshot(): List<String>
     fun currentTransitionsSinceLastAbrupt(): Int
@@ -230,7 +231,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             hasCachedCoverage(host::hasCachedStems, request.outTrack.id, rate, outDur, outA, isOutgoing = true) ||
                 hasCachedCoverage(host::hasCachedStems, request.inTrack.id, rate, inDur, inA, isOutgoing = false)
         }.getOrDefault(false)
-        val stemsAllowed = !forceNoStem && (host.canUseStems() || samePairHasStems || cachedProbe) &&
+        val stemsAllowed = host.stemsEnabled() && !forceNoStem && (host.canUseStems() || samePairHasStems || cachedProbe) &&
             AutomixV2Choreo.useStems &&
             ChoreoCaps.has(caps, ChoreoCaps.STEMS) && !request.preferNoStemVariant
         val input = PlanInput(

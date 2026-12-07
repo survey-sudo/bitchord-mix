@@ -2389,6 +2389,16 @@ class PlaybackService : MediaLibraryService() {
             thermalStatus = { com.music.bitchord.playback.djmix.PrepThermalGate.currentStatus(this) },
             sungFor = { id -> crossfade?.lyricSpansFor(id) },
             canUseStems = { trackAnalyzer.canUseStems() },
+            stemsEnabled = trackAnalyzer::stemsEnabled,
+            cachedStemProvider = { id -> trackAnalyzer.stemProviderFor(id, cachedOnly = true) },
+            cachedStemCoverage = trackAnalyzer::hasCachedStems,
+            requestPairStemPrefetch = { request ->
+                for (track in listOf(request.outTrack, request.inTrack)) {
+                    val uri = (track.uri as? Uri) ?: track.mediaItem?.let(::analysisUriForItem)
+                    if (uri != null) trackAnalyzer.request(track.id, uri, track.durationSec)
+                }
+                trackAnalyzer.requestStemPrefetch(request.outTrack.id, request.inTrack.id, request.sampleRate)
+            },
             planSelector = com.music.bitchord.playback.djmix.DefaultTransitionPlanSelector(),
             decodeRegion = { track, from, to, rate ->
                 val uri = (track.uri as? Uri) ?: track.mediaItem?.localConfiguration?.uri
@@ -2446,6 +2456,7 @@ class PlaybackService : MediaLibraryService() {
         trackAnalyzer.onSeparatedStem = { trackId, stems, left, right, rate, start ->
             preparer.noteSeparatedStem(trackId, stems, left, right, rate, start)
         }
+        trackAnalyzer.onStemCacheUpdated = preparer::onStemCacheUpdated
         return preparer
     }
 
@@ -7595,6 +7606,15 @@ class PlaybackService : MediaLibraryService() {
      * tracks is more than it does anything with, but it decides that, not this.
      */
     private fun prefetchAround(player: ExoPlayer) {
+        if (AppSettings.smartFadeEnabled.value) {
+            val current = player.currentMediaItem
+            val next = player.nextMediaItemIndex.takeIf { it in 0 until player.mediaItemCount }
+                ?.let(player::getMediaItemAt)
+            if (current != null && next != null && !current.isVideoOrigin && !next.isVideoOrigin) {
+                trackAnalyzer.requestStemPrefetch(current.mediaId, next.mediaId,
+                    activeFilter.loop.sampleRate.takeIf { it > 0 } ?: 48_000)
+            }
+        }
         // Direct Source Stream reads ahead from its own window instead — see
         // [driveDirectWindow]. Anything the ordinary read-ahead had running
         // for the old queue is dropped with it.

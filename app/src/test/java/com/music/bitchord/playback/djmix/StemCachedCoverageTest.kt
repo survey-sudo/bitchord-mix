@@ -199,6 +199,40 @@ class StemCachedCoverageTest {
     }
 
     @Test
+    fun cpuOnlyPlansAndAttachesQueueCacheCoverageOutsideItsOwnRamCache() {
+        val dispatcher = StandardTestDispatcher(TestCoroutineScheduler())
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        val sawExpected = AtomicBoolean(false)
+        val attached = AtomicInteger(0)
+        val preparer = PairPreparer(
+            scope = scope, analysisFor = { usableAnalysis(it) }, analysisUpdates = MutableSharedFlow(),
+            canUseStems = { false },
+            planSelector = TransitionPlanSelector { input ->
+                sawExpected.set(input.stemsExpected)
+                selectedPlan(input, testPlan(), "S2")
+            },
+            decodeRegion = ::decodedRegion,
+            separateStems = { _, _, _, _, _, _ -> error("CPU live prep must never compute") },
+            cachedStemCoverage = { id, _, start, end ->
+                if (id == "A") start >= 110.0 && end <= 200.0 else start >= 0.0 && end <= 90.0
+            },
+            cachedStemProvider = { _ -> com.music.bitchord.playback.smart.StemProvider { l, _, rate, start ->
+                attached.incrementAndGet()
+                dummyStems(l.size, rate, start)
+            } },
+            capabilities = { ChoreoCaps.ALL }, mainDispatcher = dispatcher, fullPreferredWaitMs = 0L,
+        )
+        try {
+            preparer.trigger(PrepRequest(PrepTrack("A", 200.0), PrepTrack("B", 200.0), DjLevel.CLUB, 10.0, 8_000))
+            val ready = AtomicReferenceLatch().await { preparer.state.value?.takeIf { it.state == PrepState.PREPARED } }
+            assertNotNull(ready)
+            assertTrue(sawExpected.get())
+            assertTrue(attached.get() > 0)
+            assertTrue(ready!!.outStems != null || ready.inStems != null)
+        } finally { preparer.release(); scope.cancel() }
+    }
+
+    @Test
     fun cpuOnlySingleDeckCacheHitNeverAbandonsNoStemRecipeUnavailableOrRunsInference() {
         val scheduler = TestCoroutineScheduler()
         val dispatcher = StandardTestDispatcher(scheduler)

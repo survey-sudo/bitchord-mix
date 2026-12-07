@@ -169,10 +169,14 @@ object DjmixHeavyJobLock {
 
     fun submitFastMir(block: () -> Unit): Future<*> = fastMirExecutor.submit(block)
 
-    fun submitStems(block: () -> Unit): Future<*> = stemExecutor.submit {
+    fun submitStems(block: () -> Unit): Future<*> = submitStems(onSkipped = {}) { block() }
+
+    /** A suspending queue owner must also be completed when cancellation skips admission. */
+    fun submitStems(onSkipped: () -> Unit, block: (StemCancellationToken) -> Unit): Future<*> = stemExecutor.submit {
         val token = openStemWork()
         try {
-            if (token.beforeChunk()) withHeavyJobLock({ token.isCancelled }) { block() }
+            val ran = if (token.beforeChunk()) withHeavyJobLock({ token.isCancelled }) { block(token); true } else null
+            if (ran != true) onSkipped()
         } finally {
             if (activeStemToken.get() === token) activeStemToken.compareAndSet(token, null)
         }

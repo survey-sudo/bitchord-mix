@@ -10,6 +10,7 @@ import androidx.work.workDataOf
 import com.music.bitchord.playback.djmix.PrepThermalGate
 import com.music.bitchord.playback.smart.AnalysisLog
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 
 /**
@@ -26,7 +27,7 @@ interface QueuePrepDelegate {
      */
     suspend fun ensureFullAnalysis(trackId: String): Boolean
 
-    /** Plans the next transition for the pair and prepares its stems. */
+    /** Ensures FULL analysis, then warms outgoing-tail/incoming-head stems outside live prep. */
     suspend fun preparePairAndStems(outId: String, inId: String)
 }
 
@@ -52,13 +53,15 @@ class QueueAnalysisWorker(appContext: Context, params: WorkerParameters) :
         withContext(Dispatchers.IO) {
             for (id in ids) {
                 if (!awaitThermalBudget()) return@withContext
-                runCatching { delegate.ensureFullAnalysis(id) }
-                    .onFailure { AnalysisLog.warn("djmix queue worker: analysis failed for $id", it) }
+                try { delegate.ensureFullAnalysis(id) }
+                catch (cancelled: CancellationException) { throw cancelled }
+                catch (error: Exception) { AnalysisLog.warn("djmix queue worker: analysis failed for $id", error) }
             }
             for ((outId, inId) in pairTargets(ids)) {
                 if (!awaitThermalBudget()) return@withContext
-                runCatching { delegate.preparePairAndStems(outId, inId) }
-                    .onFailure { AnalysisLog.warn("djmix queue worker: pair prep failed for $outId->$inId", it) }
+                try { delegate.preparePairAndStems(outId, inId) }
+                catch (cancelled: CancellationException) { throw cancelled }
+                catch (error: Exception) { AnalysisLog.warn("djmix queue worker: pair prep failed for $outId->$inId", error) }
             }
         }
         // Never a retry: the next queue change re-enqueues with fresh ids, and

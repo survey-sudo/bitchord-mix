@@ -374,7 +374,7 @@ internal class NpuAndStemBridge(
      * dark on every phone; v2 keeps only the RAM check and the v2 setting.
      */
     fun canUseV2Stems(): Boolean {
-        if (!AppSettings.automixStemsEnabled.value) return false
+        if (!stemsEnabled()) return false
         return try {
             val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
                 ?: return false
@@ -387,8 +387,15 @@ internal class NpuAndStemBridge(
         }
     }
 
-    /** Live planning must only promise stems that can finish inside the preparation budget. */
-    fun canUseStems(): Boolean = AutomixV2Stems.enabled && canUseV2Stems() && !isStopped() && !isOverheated() &&
+    /** Settings/kill switch apply equally to cached use and background computation. */
+    fun stemsEnabled(): Boolean = AutomixV2Stems.enabled && AppSettings.automixStemsEnabled.value &&
+        !djmixFlagsSnapshot().isStemsKilled()
+
+    /** CPU is allowed on the queue lane, before a live preparation deadline exists. */
+    fun canPrepareStems(): Boolean = canUseV2Stems() && !isStopped() && !isOverheated()
+
+    /** Fresh live computation only; pair-specific cached coverage is checked by PairPreparer. */
+    fun canUseStems(): Boolean = canPrepareStems() &&
         liveStemBackendAvailable(selectInferenceBackend("stems"))
 
     /**

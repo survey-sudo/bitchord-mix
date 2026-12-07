@@ -8,6 +8,7 @@ import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
@@ -234,6 +235,52 @@ class StemSeparatorTest {
         val four = assertNotNull(newSeparator(upgraded, FakeLegacy(), StemCache({ dir })).forTrack("upgrade").separate(l2, r2, 8_000, 0.0))
         assertEquals(4, four.stemCount)
         assertEquals(1, upgraded.calls)
+    }
+
+    @Test
+    fun backgroundWindowSurvivesColdCacheAndSlicesExactlyWithoutInference() {
+        val engine = FakeEngine(modelRate = 8_000)
+        val (left, right) = region(8.0, 8_000)
+        assertNotNull(newSeparator(engine, null).forTrack("prefetched").separate(left, right, 8_000, 100.0))
+        val cold = newSeparator(engine, null, StemCache({ dir }))
+        assertTrue(cold.hasCachedCoverage("prefetched", 8_000, 102.0, 105.0))
+        val l = left.copyOfRange(16_000, 40_000)
+        val r = right.copyOfRange(16_000, 40_000)
+        val exact = assertNotNull(cold.cachedOnly("prefetched").separate(l, r, 8_000, 102.0))
+        assertEquals(102.0, exact.regionStartSec)
+        assertEquals(24_000, exact.frames)
+        assertEquals(1, engine.calls, "Cache-only path must not start inference")
+        assertMixtureConsistent(exact, l, r)
+        assertNull(cold.cachedOnly("prefetched").separate(FloatArray(l.size) { .8f }, r, 8_000, 102.0),
+            "A same-ID different rendition must fail dry-audio validation")
+    }
+
+    @Test
+    fun persistedStageAIsReusableWhileFourStemUpgradeRemainsPending() {
+        val engine = FakeEngine(modelRate = 8_000)
+        val (left, right) = region(2.0, 8_000)
+        val stageA = assertNotNull(newSeparator(null, FakeLegacy()).forTrack("stage-a").separate(left, right, 8_000, 0.0))
+        val separator = newSeparator(engine, null, StemCache({ dir }))
+        separator.cacheVocalResidual("resumable", stageA, left, right)
+        val cold = newSeparator(engine, null, StemCache({ dir }))
+        assertNotNull(cold.cachedOnly("resumable").separate(left, right, 8_000, 0.0))
+        assertNull(cold.cachedOnly("resumable", requireFourStems = true).separate(left, right, 8_000, 0.0))
+        assertEquals(0, engine.calls)
+        assertEquals(4, assertNotNull(cold.forTrack("resumable").separate(left, right, 8_000, 0.0)).stemCount)
+        assertEquals(1, engine.calls)
+    }
+
+    @Test
+    fun truncatedDiskWindowDoesNotAdvertiseCoverageOrStartInference() {
+        val engine = FakeEngine(modelRate = 8_000)
+        val (left, right) = region(2.0, 8_000)
+        assertNotNull(newSeparator(engine, null).forTrack("truncated").separate(left, right, 8_000, 0.0))
+        val file = dir.listFiles()!!.single { it.name.endsWith(".stm") }
+        java.io.RandomAccessFile(file, "rw").use { it.setLength(44L) }
+        val cold = newSeparator(engine, null, StemCache({ dir }))
+        assertFalse(cold.hasCachedCoverage("truncated", 8_000, 0.0, 1.0))
+        assertNull(cold.cachedOnly("truncated").separate(left, right, 8_000, 0.0))
+        assertEquals(1, engine.calls)
     }
 
     @Test
