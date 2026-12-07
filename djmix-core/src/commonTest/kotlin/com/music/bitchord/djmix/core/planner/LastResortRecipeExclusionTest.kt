@@ -70,12 +70,12 @@ class LastResortRecipeExclusionTest {
     )
 
     @Test
-    fun excludingPreferredBlendsDoesNotDegradeOrReviveBannedRecipes() {
+    fun creativeExclusionsDoNotRemoveTheNativeFloor() {
         val excluded = setOf("S2", "S1", "S4", "S5")
         val request = lastResortRequest(DjLevel.SUBTLE, excludedRecipeIds = excluded)
         val plan = requireOk(PairPlanner.planLastResortMusicalExit(request))
         assertEquals(request.mixEnergy, plan.mixEnergy)
-        assertTrue(plan.recipeId !in excluded)
+        assertTrue(plan.isFloor)
         assertEquals(null, ForbiddenFxGuard.transitionRefusal(plan.recipeId, plan.choreography?.technique))
     }
 
@@ -98,11 +98,12 @@ class LastResortRecipeExclusionTest {
     }
 
     @Test
-    fun excludingLegacyC2KeepsBothExpressiveModesOnTheirNormalPlanner() {
+    fun excludingLegacyC2StillBuildsADistinctNativeFloor() {
         for (level in listOf(DjLevel.CLUB, DjLevel.FESTIVAL)) {
             val request = lastResortRequest(level, setOf("C2"))
             val plan = requireOk(PairPlanner.planLastResortMusicalExit(request))
-            assertEquals(requireOk(PairPlanner.plan(request)), plan)
+            assertTrue(plan.isFloor)
+            assertTrue(requireOk(PairPlanner.plan(request)).planId != plan.planId)
             assertTrue(plan.recipeId != "C2" && !plan.isLastResort)
             assertEquals(null, ForbiddenFxGuard.modeRefusal(level, plan.recipeId, plan.choreography?.technique))
         }
@@ -146,7 +147,7 @@ class LastResortRecipeExclusionTest {
         val ignored = setOf(id.lowercase(), " $id", "$id ", "${id}X", "random", "")
         assertEquals(normal, requireOk(PairPlanner.planLastResortMusicalExit(request.copy(excludedRecipeIds = ignored))))
         val exact = requireOk(PairPlanner.planLastResortMusicalExit(request.copy(excludedRecipeIds = ignored + id)))
-        assertTrue(exact.recipeId != id)
+        assertTrue(exact.isFloor)
         assertEquals(null, ForbiddenFxGuard.modeRefusal(request.djLevel, exact.recipeId, exact.choreography?.technique))
     }
 

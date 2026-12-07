@@ -83,6 +83,11 @@ interface MixDeckAdapter {
 
     fun cancelPrepare(generation: Long)
 
+    /** Reuses the normal preparation pipeline with an exact frozen floor anchor. */
+    fun startFloorPrepare(request: MixEffect.StartPrepare) {
+        error("Native floor preparation is not wired on this adapter")
+    }
+
     fun prepareRendererOffThread(planId: String, generation: Long, useNoStemVariant: Boolean)
 
     /**
@@ -539,7 +544,7 @@ class MixExecutor(
 
     private fun execute(effect: MixEffect) {
         when (effect) {
-            is MixEffect.StartPrepare -> deckAdapter.startPrepare(
+            is MixEffect.StartPrepare -> if (effect.floorFrom != null) deckAdapter.startFloorPrepare(effect) else deckAdapter.startPrepare(
                 pair = effect.pair,
                 generation = effect.generation,
                 djLevel = effect.djLevel,

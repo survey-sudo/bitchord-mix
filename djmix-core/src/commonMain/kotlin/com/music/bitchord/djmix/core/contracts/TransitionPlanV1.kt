@@ -63,6 +63,8 @@ data class TransitionPlanV1(
     val choreography: Vc108Choreography? = null,
     val acousticVerification: AcousticVerificationReport? = null,
     var mixEnergy: Int = defaultEnergyFor(djLevel),
+    /** Native musical floor, distinguished from both creative upgrades and Classic faults. */
+    val isFloor: Boolean = false,
 ) {
     init {
         mixEnergy = mixEnergy.coerceIn(0, 100)

@@ -164,6 +164,8 @@ sealed interface MixState {
          */
         val buildStartMs: Long? = null,
         override val variantRevision: Long = 0L,
+        /** Refused upgrade whose exit/cue the pending floor must preserve. */
+        val floorFrom: TransitionPlanV1? = null,
     ) : MixState {
         override val stateKind: MixStateKind get() = MixStateKind.PREPARING
 
@@ -344,6 +346,7 @@ sealed interface MixState {
         val buildStartMs: Long? = null,
         override val variantRevision: Long = 0L,
         val movedReason: String? = null,
+        val floorFrom: TransitionPlanV1? = null,
     ) : MixState {
         override val stateKind: MixStateKind get() = MixStateKind.MOVED
 
@@ -707,6 +710,8 @@ sealed interface MixEvent {
         val tier: RendererTier? = null,
         /** Actual failed native measurement; text-only infrastructure failures cannot reroll music. */
         val rejectedPlan: TransitionPlanV1? = null,
+        /** Current playhead supplied by the controller when requesting retained-PCM recovery. */
+        val positionMs: Long? = null,
     ) : MixEvent {
         override val eventKind: MixEventKind get() = MixEventKind.RENDERER_BUILD_REFUSED
     }
@@ -726,6 +731,8 @@ sealed interface MixEffect {
         val minExitMs: Long? = null,
         val preferNoStemVariant: Boolean = false,
         val excludedRecipeIds: Set<String> = emptySet(),
+        /** Re-freeze a dry floor at this plan's exact exit and incoming cue. */
+        val floorFrom: TransitionPlanV1? = null,
     ) : MixEffect
 
     /** Cancels in-flight preparation tasks belonging to [generation]. */

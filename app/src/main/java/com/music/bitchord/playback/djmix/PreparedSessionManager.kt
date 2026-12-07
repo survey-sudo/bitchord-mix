@@ -198,53 +198,28 @@ internal class PreparedSessionManager(
             preferNoStemVariant = useNoStemVariant,
             stemsExpected = !useNoStemVariant && (frozen.outStems != null || frozen.inStems != null || plan.requiredStems.isNotEmpty()),
             acousticProbeProvider = provider)
-        val startedMs = host.nowMs()
-        val computeBudgetMs = (MixMachineConfig.DEFAULT.rendererBuildComputeCapMs - 1_000L).coerceAtLeast(1L)
-        val attempted = mutableSetOf<String>()
-        val alternatives = ArrayDeque<TransitionPlanV1>()
-        var candidate = plan
-        var lastRejected: TransitionPlanV1? = null
-        var lastRefusal = "native_repair_geometry_unavailable"
-        for (attempt in 0 until 3) {
-            if (shouldAbort()) return null
-            if (attempt > 0 && host.nowMs() - startedMs >= computeBudgetMs) break
-            attempted += candidate.recoveryIdentity()
-            val materialized = materializeCandidate(frozen, candidate, useNoStemVariant, recompile = attempt > 0)
-            val concrete = materialized?.plan
-            val covered = concrete != null && (frozen.outRegion == null || frozen.inRegion == null ||
-                LoopMixSession.preparedCoverageRefusal(concrete, frozen.sampleRate, frozen.outRegion, frozen.inRegion,
-                    frozen.outAnalysis, frozen.inAnalysis, materialized?.straightRateMode, frozen.djLevel) == null)
-            if (covered) {
-                val verified = DjmixHeavyJobLock.withRenderLane {
-                    AcousticMixVerifier.verifyWithRepair(request, candidate, provider)
-                }
-                if (shouldAbort()) return null
-                val refusal = NativeSessionAdmission.refusal(verified.acousticVerification) ?:
-                    MusicalEventAlignment.nonGlideDoubleDropRefusal(
-                        request, verified, requireTransient = true)
-                if (refusal == null) {
-                    materializeCandidate(frozen, verified, useNoStemVariant)?.let { return it }
-                } else {
-                    // Replanning excludes the original declined candidate, not whichever
-                    // alternative happened to be probed last.
-                    if (lastRejected == null) lastRejected = verified
-                    lastRefusal = "native_acoustic_verification:$refusal"
-                    Log.i("BitChordMix", "renderer.candidate.refused gen=${frozen.generation} recipe=${candidate.recipeId} exit=${candidate.frozenExitMs} attempt=$attempt reason=$refusal")
-                }
-            }
-            if (attempt == 0) alternatives.addAll(host.recoveryCandidates(frozen))
-            val next = alternatives.firstOrNull { alternative ->
-                alternative.recoveryIdentity() !in attempted && alternative.generation == frozen.generation &&
-                    alternative.outTrackId == frozen.outId && alternative.inTrackId == frozen.inId &&
-                    alternative.mixEnergy == plan.mixEnergy &&
-                    alternative.frozenExitMs - host.positionMs() >=
-                        MixMachineConfig.DEFAULT.commitLeadMs(alternative.barDurationMs) + MixMachineConfig.DEFAULT.minArmFloorMs
-            } ?: break
-            alternatives.remove(next)
-            candidate = next
+        val materialized = materializeCandidate(frozen, plan, useNoStemVariant)
+        val concrete = materialized?.plan
+        val covered = concrete != null && (frozen.outRegion == null || frozen.inRegion == null ||
+            LoopMixSession.preparedCoverageRefusal(concrete, frozen.sampleRate, frozen.outRegion, frozen.inRegion,
+                frozen.outAnalysis, frozen.inAnalysis, materialized?.straightRateMode, frozen.djLevel) == null)
+        if (!covered) {
+            onRefusal?.invoke("native_repair_geometry_unavailable")
+            return null
         }
-        lastRejected?.let { onRejectedPlan?.invoke(it) }
-        onRefusal?.invoke(lastRefusal)
+        val verified = DjmixHeavyJobLock.withRenderLane {
+            AcousticMixVerifier.verifyWithRepair(request, plan, provider)
+        }
+        if (shouldAbort()) return null
+        val refusal = NativeSessionAdmission.refusal(verified.acousticVerification) ?:
+            MusicalEventAlignment.nonGlideDoubleDropRefusal(request, verified, requireTransient = true)
+        if (refusal == null) {
+            materializeCandidate(frozen, verified, useNoStemVariant)?.let { return it }
+        }
+        // Local acoustic repairs keep this plan; a different performance needs the reducer's
+        // new floor generation, preserving the exit/cue instead of swapping portfolio entries.
+        onRejectedPlan?.invoke(verified)
+        onRefusal?.invoke(if (refusal == null) "native_repair_geometry_unavailable" else "native_acoustic_verification:$refusal")
         return null
     }
 
@@ -653,9 +628,6 @@ internal class PreparedSessionManager(
         val COMMITTED_STATES = setOf(PrepState.BUILDING, PrepState.ARMED, PrepState.RUNNING, PrepState.DONE)
     }
 }
-
-private fun TransitionPlanV1.recoveryIdentity(): String =
-    "$recipeId:$frozenExitMs:$frozenEntryMs:$overlapDurationMs:${choreography?.technique}"
 
 internal fun PreparedPair.withPreparedSession(session: LoopMixSession, useNoStemVariant: Boolean): PreparedPair {
     val useNoStem = useNoStemVariant || session.canonicalNoStemVariant

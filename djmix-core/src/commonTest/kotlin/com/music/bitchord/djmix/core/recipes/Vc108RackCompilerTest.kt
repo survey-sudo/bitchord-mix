@@ -24,6 +24,7 @@ import com.music.bitchord.djmix.core.contracts.InstrumentalBedCarry
 import com.music.bitchord.djmix.core.contracts.FxCapability
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -643,7 +644,7 @@ class Vc108RackCompilerTest {
     @Test
     fun universalBansAndUnguardedRackRefusalsRemainIndependentOfEnergy() {
         for (level in DjLevel.entries) {
-            for (id in listOf("F2", "F7", "F9", "S4", "S5")) {
+            for (id in listOf("F2", "F7", "F9", "S4")) {
                 assertNotNull(ForbiddenFxGuard.modeRefusal(level, id, null))
             }
             for ((id, move) in listOf("S1" to DjTechnique.VELVET_BLEND, "C2" to DjTechnique.DUB_ECHO_FREEZE)) {
@@ -652,7 +653,7 @@ class Vc108RackCompilerTest {
                 val refused = assertIs<MixOutcome.Refused>(ScriptExecutionGuard.validate(script))
                 assertEquals("forbidden_unguarded_rack", refused.detail)
             }
-            assertNotNull(ForbiddenFxGuard.modeRefusal(level, "classic", DjTechnique.CLEAN_PHRASE_HANDOVER))
+            assertNull(ForbiddenFxGuard.modeRefusal(level, "S5", DjTechnique.CLEAN_PHRASE_HANDOVER))
         }
     }
 
@@ -713,7 +714,7 @@ class Vc108RackCompilerTest {
     }
 
     @Test
-    fun sharedTempoGlidesFreezeTheExactSmoothstepIntegralAndContinuousEndpoints() {
+    fun legacyTempoGlidesRetainTheExactSoloApproachAndSettleIntegral() {
         val fixture = CanonicalFixture(hold = 4.0)
         val recipe = assertNotNull(RecipeRegistry.builtIn("S2"))
         val move = Vc108Choreography(DjTechnique.PHRASE_BLEND, outgoingRate = 1.024, approachSeconds = 4.0,
@@ -748,6 +749,44 @@ class Vc108RackCompilerTest {
                 assertEquals(rate, TempoGlideCurve.rate(ramp.startRate, ramp.endRate, u - .00001), 1e-8)
                 assertEquals(rate, TempoGlideCurve.rate(ramp.startRate, ramp.endRate, u + .00001), 1e-8)
             }
+        }
+    }
+
+    @Test fun sharedBlendClockCompilesIntegralKnotsAndNativeIncomingLanding() {
+        val fixture = CanonicalFixture(hold = 4.0)
+        val recipe = assertNotNull(RecipeRegistry.builtIn("S2"))
+        val clock = com.music.bitchord.djmix.core.contracts.BlendTempoClock(4.0, 16.0, 128.0 / 124.0, 124.0 / 128.0)
+        val move = Vc108Choreography(DjTechnique.PHRASE_BLEND, outgoingRate = clock.outgoingEndRate,
+            incomingRate = clock.incomingStartRate, beatMatched = true, blendTempoClock = clock,
+            tempoGlide = SharedTempoGlide(126.0, clock.outgoingEndRate, clock.incomingStartRate, 0.0, 0.0))
+        val plan = fixture.plan(recipe, DjLevel.CLUB).let {
+            it.copy(recipeParams = it.recipeParams + ("clubEngine" to 1.0), choreography = move)
+        }
+        val geometry = RecipeInterpreter.freezeVc108DeckRates(plan, fixture.geometry, fixture.sr)
+        for ((target, deck) in listOf(DeckTarget.OUT to geometry.out, DeckTarget.IN to geometry.inbound)) {
+            for (index in deck.knotFrames.indices) assertEquals(
+                deck.knotPositions.first() + clock.advance(target, deck.knotFrames[index] / fixture.sr) * fixture.sr,
+                deck.knotPositions[index], 1.0)
+            assertFalse(deck.trackedBeatKnots)
+        }
+        val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(RecipeInterpreter.compileFrozen(recipe, plan, geometry,
+            fixture.region(DeckTarget.OUT, geometry), fixture.region(DeckTarget.IN, geometry))).value
+        val rack = assertNotNull(script.vc108Rack)
+        assertNull(rack.outgoing.tempoRamp, "native must consume the same integral knots, including event corrections")
+        assertNull(rack.incoming.tempoRamp, "B is already native at release")
+        val releaseFrame = 16.0 * fixture.sr
+        val incoming = geometry.inbound
+        val index = incoming.knotFrames.indexOf(releaseFrame)
+        assertTrue(index >= 0)
+        assertEquals(incoming.knotFrames.last() - releaseFrame,
+            incoming.knotPositions.last() - incoming.knotPositions[index], 1.0)
+
+        for (excluded in listOf(move.copy(outgoingLoopStartSec = 60.0, outgoingLoopEndSec = 64.0),
+            move.copy(incomingLoopStartSec = 4.0, incomingLoopEndSec = 8.0),
+            move.copy(technique = DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE))) {
+            val legacy = plan.copy(choreography = excluded.copy(blendTempoClock = null))
+            val unchanged = RecipeInterpreter.freezeVc108DeckRates(plan.copy(choreography = excluded), fixture.geometry, fixture.sr)
+            assertEquals(RecipeInterpreter.freezeVc108DeckRates(legacy, fixture.geometry, fixture.sr), unchanged)
         }
     }
 

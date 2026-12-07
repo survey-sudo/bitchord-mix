@@ -58,8 +58,6 @@ object ForbiddenFxGuard {
         val id = recipeId?.trim()?.uppercase()
         return when {
             id == "S4" -> "forbidden_hard_echo_out:$id"
-            id == "S5" || move == DjTechnique.BREATH_CROSSFADE || move == DjTechnique.CLEAN_PHRASE_HANDOVER ->
-                "forbidden_plain_fade:$id"
             else -> null
         }
     }

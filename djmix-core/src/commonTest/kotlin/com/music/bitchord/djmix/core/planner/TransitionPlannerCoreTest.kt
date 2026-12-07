@@ -369,7 +369,8 @@ class TransitionPlannerCoreTest {
         val pos = 99_500L
         val request = PlannerRequest(8L, out, inn, djLevel = DjLevel.SUBTLE, positionMs = pos)
         val plan = requireOk(PairPlanner.planLastResortMusicalExit(request))
-        assertEquals(requireOk(PairPlanner.plan(request)), plan)
+        assertTrue(plan.isFloor)
+        assertTrue(requireOk(PairPlanner.plan(request)).planId != plan.planId)
         assertTrue(plan.requiredStems.isEmpty())
         assertTrue(plan.frozenExitMs in out.downbeatsMs)
         assertTrue(plan.frozenExitMs > pos)

@@ -19,6 +19,7 @@ import com.music.bitchord.djmix.core.machine.MixMachine
 import com.music.bitchord.djmix.core.machine.MixMachineConfig
 import com.music.bitchord.djmix.core.machine.MixState
 import com.music.bitchord.djmix.core.machine.PairKey
+import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.playback.djmix.prep.QueueOccurrence
 import com.music.bitchord.djmix.core.planner.UpcomingTrackSummary
 import com.music.bitchord.playback.smart.AudioCriticalWindow
@@ -204,6 +205,19 @@ internal class PrepCoordinator(
             preferNoStemVariant: Boolean,
             excludedRecipeIds: Set<String>,
         ) {
+            startPrepareRequest(pair, generation, djLevel, positionMs, minExitMs, preferNoStemVariant, excludedRecipeIds, null)
+        }
+
+        override fun startFloorPrepare(request: com.music.bitchord.djmix.core.machine.MixEffect.StartPrepare) {
+            startPrepareRequest(request.pair, request.generation, request.djLevel, request.positionMs,
+                request.minExitMs, true, request.excludedRecipeIds, request.floorFrom)
+        }
+
+        private fun startPrepareRequest(
+            pair: PairKey, generation: Long, djLevel: CoreDjLevel, positionMs: Long,
+            minExitMs: Long?, preferNoStemVariant: Boolean, excludedRecipeIds: Set<String>,
+            floorFrom: TransitionPlanV1?,
+        ) {
             activeMachineGeneration = generation
             classicFallbackReason = ""
             lastSmartPlan = null
@@ -243,6 +257,9 @@ internal class PrepCoordinator(
                     excludedRecipes = excluded,
                     excludedRecipeIds = excludedRecipeIds.toSet(),
                     machineGeneration = generation,
+                    occurrenceToken = pair.occurrenceToken,
+                    floorFrom = floorFrom,
+                    mixEnergy = floorFrom?.mixEnergy ?: baseReq.mixEnergy,
                 ),
                 force = true,
             )

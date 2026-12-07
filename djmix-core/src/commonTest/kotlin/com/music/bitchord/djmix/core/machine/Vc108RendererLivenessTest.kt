@@ -83,44 +83,46 @@ class Vc108RendererLivenessTest {
     }
 
     @Test
-    fun stillUnbuiltSessionIsAbandonedAtTheArmFloorNotAtHalfLead() {
+    fun stillUnbuiltUpgradeRequestsFloorAtTheArmFloorNotAtHalfLead() {
         var state: MixState = tick(preparing(), remainingLeadMs = 5_400L, elapsedMs = 1_000L)
         state = MixMachine.reduce(state, MixEvent.RendererBuildStarted(1L, 1_000L), config).first
         state = tick(state, remainingLeadMs = 1_600L, elapsedMs = 1_000L + 3_800L)
         assertIs<MixState.Preparing>(state)
 
-        val (failed, _) = MixMachine.reduce(
+        val (floor, effects) = MixMachine.reduce(
             state,
             MixEvent.Tick(atLead(1_500L), isPlaying = true, elapsedMs = 1_000L + 3_900L),
             config,
         )
-        val terminal = assertIs<MixState.Failed>(failed)
-        assertEquals(RefusalReason.RENDERER_UNAVAILABLE, terminal.reason)
-        assertTrue(terminal.message.contains("remaining_lead_ms=1500"), terminal.message)
-        assertTrue(terminal.message.contains("min_arm_floor_ms=1500"), terminal.message)
-        assertTrue(terminal.message.contains("compute_cap_ms=10000"), terminal.message)
+        val pending = assertIs<MixState.Preparing>(floor)
+        assertEquals(plan(), pending.floorFrom)
+        val detail = effects.filterIsInstance<MixEffect.Emit>().first().telemetry.detail.orEmpty()
+        assertTrue(detail.contains("remaining_lead_ms=1500"), detail)
+        assertTrue(detail.contains("min_arm_floor_ms=1500"), detail)
+        assertTrue(detail.contains("compute_cap_ms=10000"), detail)
         assertFalse(
-            terminal.message.contains("renderer_prepare_deadline_ms"),
-            "arm-floor cut must not be reported as the 45s wall clock: ${terminal.message}",
+            detail.contains("renderer_prepare_deadline_ms"),
+            "arm-floor cut must not be reported as the 45s wall clock: $detail",
         )
     }
 
     @Test
-    fun computeCapKillsAStuckBuildAndRefusalDoesNotWait() {
+    fun computeCapRequestsFloorAndRefusalDoesNotWait() {
         var state: MixState = tick(preparing(), remainingLeadMs = 30_000L, elapsedMs = 5_000L)
         state = MixMachine.reduce(state, MixEvent.RendererBuildStarted(1L, 5_000L), config).first
         val stillRunning = tick(state, remainingLeadMs = 30_000L, elapsedMs = 5_000L + 9_999L)
         assertIs<MixState.Preparing>(stillRunning)
 
-        val (stuck, _) = MixMachine.reduce(
+        val (stuck, stuckEffects) = MixMachine.reduce(
             stillRunning,
             MixEvent.Tick(atLead(30_000L), isPlaying = true, elapsedMs = 5_000L + 10_000L),
             config,
         )
-        val failed = assertIs<MixState.Failed>(stuck)
-        assertTrue(failed.message.contains("compute_cap_ms=10000"), failed.message)
-        assertTrue(failed.message.contains("build_elapsed_ms=10000"), failed.message)
-        assertFalse(failed.message.contains("renderer_prepare_deadline_ms=45000"), failed.message)
+        assertEquals(plan(), assertIs<MixState.Preparing>(stuck).floorFrom)
+        val detail = stuckEffects.filterIsInstance<MixEffect.Emit>().first().telemetry.detail.orEmpty()
+        assertTrue(detail.contains("compute_cap_ms=10000"), detail)
+        assertTrue(detail.contains("build_elapsed_ms=10000"), detail)
+        assertFalse(detail.contains("renderer_prepare_deadline_ms=45000"), detail)
 
         val queuedOnly = tick(preparing(), remainingLeadMs = 30_000L, elapsedMs = 1_000L)
         val notYetBuilding = tick(queuedOnly, remainingLeadMs = 30_000L, elapsedMs = 1_000L + 10_000L)
@@ -134,9 +136,9 @@ class Vc108RendererLivenessTest {
             MixEvent.RendererBuildRefused(1L, "oom"),
             config,
         )
-        val immediate = assertIs<MixState.Failed>(refused)
-        assertEquals("oom", immediate.message)
-        assertEquals(RefusalReason.RENDERER_UNAVAILABLE, immediate.reason)
+        val immediate = assertIs<MixState.Preparing>(refused)
+        assertEquals(plan(), immediate.floorFrom)
+        assertTrue(effects.filterIsInstance<MixEffect.Emit>().any { it.telemetry.detail?.contains("oom") == true })
         assertTrue(effects.any { it is MixEffect.CancelPrepare && it.generation == 1L })
 
         val (stale, staleFx) = MixMachine.reduce(

@@ -32,8 +32,9 @@ class MeasuredCandidateRecoveryTest {
         assertEquals(pair, prep.pair)
         assertNull(prep.plan)
         assertFalse(prep.regionsReady)
-        assertEquals(setOf("F1"), prep.excludedRecipeIds)
+        assertEquals(state.excludedRecipeIds, prep.excludedRecipeIds)
         assertEquals(1, effects.count { it is MixEffect.StartPrepare })
+        assertEquals(rejected, effects.filterIsInstance<MixEffect.StartPrepare>().single().floorFrom)
         assertEquals(1, effects.count { it is MixEffect.CancelPrepare })
         assertTrue(effects.none { it is MixEffect.Start || it is MixEffect.Arm || it is MixEffect.Retire })
         // A late refusal from the old candidate cannot cancel the fresh preparation.
@@ -43,7 +44,7 @@ class MeasuredCandidateRecoveryTest {
         assertTrue(staleEffects.isEmpty())
     }
 
-    @Test fun recoveryRequiresActualNativeDefectLeadAndBoundedAttempts() {
+    @Test fun everyPreflightRefusalUsesFloorRegardlessOfProbeProvenanceOrCreativeExclusions() {
         val p = plan()
         val cases = listOf(
             preparing(positionMs = 150_000L) to p,
@@ -55,8 +56,8 @@ class MeasuredCandidateRecoveryTest {
         for ((state, rejected) in cases) {
             val (next, effects) = MixMachine.reduce(state, MixEvent.RendererBuildRefused(
                 7L, "declined", p.planId, rejectedPlan = rejected))
-            assertIs<MixState.Failed>(next)
-            assertTrue(effects.none { it is MixEffect.StartPrepare })
+            assertEquals(p, assertIs<MixState.Preparing>(next).floorFrom)
+            assertEquals(p, effects.filterIsInstance<MixEffect.StartPrepare>().single().floorFrom)
         }
     }
 

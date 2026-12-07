@@ -192,6 +192,7 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost, pr
         with(host) {
             // Recovery must keep playback continuous after the unified planner is exhausted.
             val posMs = player.currentPosition.coerceAtLeast(0L)
+            if (tryNativeFloor(player, currentItem, nextItem, duration, reason)) return
             val reasonKey = "${currentItem.mediaId}->${nextItem.mediaId}|$scrubEpoch|$reason"
             if (reasonKey != lastFallbackLogKey) {
                 lastFallbackLogKey = reasonKey
@@ -361,7 +362,7 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost, pr
             val snap = pairPreparer?.snapshotFor(outItem.mediaId, inItem.mediaId,
                 level.takeIf { manualEnergy }, AppSettings.automixEnergy.value.takeIf { manualEnergy })
             val snapPlan = snap?.plan
-            val canTryNativeEmergency = reason != "stuck-building-8s" &&
+            val canTryNativeEmergency =
                 isNativeRendererAvailable(player) &&
                 outPort != null &&
                 inPort != null &&
@@ -370,8 +371,9 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost, pr
                 snapPlan != null &&
                 snap.outRegion != null &&
                 snap.inRegion != null &&
-                snapPlan.out.loopStart * 1000.0 >= pos + 400L
-            val attemptedPath = if (canTryNativeEmergency) "v2-native" else "classic"
+                snap.transitionPlanV1?.isFloor != true &&
+                snapPlan.out.loopStart * 1000.0 >= pos + 2_500L
+            val attemptedPath = if (canTryNativeEmergency) "floor-native" else "classic"
             pairPreparer?.recordWatchdog(outItem.mediaId, inItem.mediaId, reason, path = attemptedPath)
             val fields = linkedMapOf<String, Any?>(
                 "reason" to reason,
@@ -400,52 +402,7 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost, pr
         reason: String,
     ): Boolean {
         with(host) {
-            val remMs = (durationMs - player.currentPosition).coerceAtLeast(1_200L)
-            val outPort = loopPortOf(player)
-            val into = standby()
-            val inPort = loopPortOf(into)
-            val level = AppSettings.automixDjLevel.value
-            val manualEnergy = AppSettings.automixEnergyMode.value == com.music.bitchord.djmix.core.contracts.MixEnergyMode.MANUAL
-            val snap = pairPreparer?.snapshotFor(outItem.mediaId, inItem.mediaId,
-                level.takeIf { manualEnergy }, AppSettings.automixEnergy.value.takeIf { manualEnergy })
-            val snapPlan = snap?.plan
-            val canTryNativeEmergency = reason != "stuck-building-8s" &&
-                isNativeRendererAvailable(player) &&
-                outPort != null &&
-                inPort != null &&
-                remMs >= 2_500L &&
-                snap != null &&
-                snapPlan != null &&
-                snap.outRegion != null &&
-                snap.inRegion != null &&
-                snapPlan.out.loopStart * 1000.0 >= player.currentPosition + 400L
-
-            if (canTryNativeEmergency) {
-                val nextIdx = player.nextMediaItemIndex
-                val inDurationMs = if (nextIdx != C.INDEX_UNSET) nextItemDurationMs(nextIdx, inItem) else 0L
-                val key = primeKey(snapPlan!!, outItem, inItem, outPort!!.sampleRate)
-                tempoEngine.endEase(clickless = false)
-                MixDebug.reset()
-                onLoopArming()
-                smartFadeActive = true
-                handedOff = false
-                outgoing = player
-                incoming = into
-                outgoingItemIndex = player.currentMediaItemIndex
-                loopTarget = snapPlan
-                loopTargetStartMs = (snapPlan.out.loopStart * 1000.0).roundToLong()
-                holdAtEnd(player)
-                deckTiming.clear()
-                deckTiming.deadlineMs = DeckBudget.deadlineMs(nowMs(), player.isPlaying, loopTargetStartMs, player.currentPosition)
-                loopBuildStartedAtMs = nowMs()
-                lastFireFallbackReason = reason
-                pairPreparer?.recordWatchdog(outItem.mediaId, inItem.mediaId, reason, path = "v2-native")
-                startLoopBuild(
-                    key, snapPlan, player, into, outItem, inItem, durationMs, inDurationMs, outPort.sampleRate,
-                    armWhenReady = true, preparedOverride = snap, forceNoStems = true,
-                )
-                return true
-            }
+            if (tryNativeFloor(player, outItem, inItem, durationMs, reason)) return true
             val mState = mixExecutor.currentState()
             if (mState.pair != null && mState.stateKind !in setOf(
                     MixStateKind.IDLE, MixStateKind.DONE, MixStateKind.FAILED, MixStateKind.SUSPENDED,
@@ -467,6 +424,7 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost, pr
         reason: String,
     ): Boolean {
         with(host) {
+            if (tryNativeFloor(player, outItem, inItem, durationMs, reason)) return true
             classicFallbackReason = reason
             AutomixTelemetry.event(
                 "mix.classic.reason",
@@ -606,6 +564,21 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost, pr
 
     private fun energyCrossfadeMs(): Long = 2_500L + 15L *
         (host.mixExecutor.currentState().plan?.mixEnergy ?: AppSettings.effectiveMixEnergy()).coerceIn(0, 100)
+
+    /** vc94's native rescue rung, using the normal cached decode/build/arm pipeline. */
+    private fun tryNativeFloor(player: ExoPlayer, outItem: MediaItem, inItem: MediaItem,
+        durationMs: Long, reason: String): Boolean = with(host) {
+        val state = mixExecutor.currentState()
+        if (state.pair?.outTrackId != outItem.mediaId || state.pair?.inTrackId != inItem.mediaId ||
+            durationMs - player.currentPosition < 2_500L || !isNativeRendererAvailable(player) ||
+            loopPortOf(player) == null || loopPortOf(standby()) == null) return false
+        if ((state as? MixState.Preparing)?.floorFrom != null || (state as? MixState.Moved)?.floorFrom != null ||
+            state.plan?.isFloor == true && state.stateKind in setOf(MixStateKind.PREPARING, MixStateKind.MOVED, MixStateKind.READY, MixStateKind.ARMED)) return true
+        if (pairPreparer?.requestFloorRecovery(player.currentPosition, reason) != true) return false
+        AutomixTelemetry.event("mix.floor.reason", mapOf("route" to "FLOOR", "reason" to reason,
+            "outId" to outItem.mediaId, "inId" to inItem.mediaId, "stage" to "requested"))
+        true
+    }
 
     fun bail(force: Boolean = false) {
         with(host) {

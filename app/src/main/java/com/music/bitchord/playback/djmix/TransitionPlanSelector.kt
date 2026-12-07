@@ -61,6 +61,7 @@ data class PlanInput(
     /** Up to three tracks after this pair, for the set-arc look-ahead. */
     val upcomingTracks: List<com.music.bitchord.djmix.core.planner.UpcomingTrackSummary> = emptyList(),
     val mixEnergy: Int = defaultEnergyFor(toCoreDjLevel(djLevel)),
+    val floorFrom: TransitionPlanV1? = null,
 )
 
 /** Selected transition geometry, concrete `LoopMix.Plan`, and frozen V1 contract for [PairPreparer]. */
@@ -146,6 +147,17 @@ class DefaultTransitionPlanSelector(
             upcomingTracks = input.upcomingTracks,
         )
 
+        input.floorFrom?.let { anchor ->
+            return when (val floor = PairPlanner.planFloor(plannerReq, anchor)) {
+                is MixOutcome.Ok -> buildConcreteFromPlanV1(floor.value, input, outDur, inDur)?.copy(
+                    plannerOutAnalysis = outV3, plannerInAnalysis = inV3,
+                    pathHint = "floor-native", fallbackReason = "floor_after:${anchor.recipeId}",
+                )
+                is MixOutcome.Refused -> SelectedPlan(null, fallbackReason = floor.detail, refusalReason = floor.reason)
+                is MixOutcome.Failed -> SelectedPlan(null, fallbackReason = floor.message, refusalReason = RefusalReason.RENDERER_UNAVAILABLE)
+            }
+        }
+
         var excluded = excludedRecipeIds
         var lastRefusal: SelectedPlan? = null
         repeat(3) {
@@ -169,7 +181,7 @@ class DefaultTransitionPlanSelector(
             // Also enforce exclusions on the last-resort result: it must not revive
             // a recipe excluded by the current remix request or an earlier attempt.
             val recipeId = outcome.value.recipeId
-            if (recipeId in req.excludedRecipeIds) return SelectedPlan(
+            if (!outcome.value.isFloor && recipeId in req.excludedRecipeIds) return SelectedPlan(
                 plan = null, fallbackReason = "canonical_recipe_excluded:$recipeId",
                 refusalReason = RefusalReason.CHOREOGRAPHY_UNAVAILABLE,
             )
@@ -179,6 +191,16 @@ class DefaultTransitionPlanSelector(
                 plannerInAnalysis = inV3,
             )
             if (concrete?.plan != null) return concrete
+            if (outcome.value.isFloor) return concrete
+            // A failed concretization must not reroll the same creative geometry.
+            val floor = PairPlanner.planFloor(req, outcome.value)
+            if (floor is MixOutcome.Ok) {
+                val preparedFloor = buildConcreteFromPlanV1(floor.value, input, outDur, inDur)
+                if (preparedFloor?.plan != null) return preparedFloor.copy(
+                    plannerOutAnalysis = outV3, plannerInAnalysis = inV3,
+                    pathHint = "floor-native", fallbackReason = "floor_after:${recipeId}",
+                )
+            }
             lastRefusal = concrete
             excluded = excluded + recipeId
         }

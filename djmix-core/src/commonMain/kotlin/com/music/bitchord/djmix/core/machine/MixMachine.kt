@@ -131,6 +131,7 @@ object MixMachine {
         val buildStartMs: Long? = null,
         val variantRevision: Long = 0L,
         val movedReasonText: String? = null,
+        val floorFrom: TransitionPlanV1? = null,
     ) {
         fun toState(): MixState = if (movedNewExitMs != null && movedFromExitMs != null) {
             MixState.Moved(
@@ -142,6 +143,7 @@ object MixMachine {
                 seekInsideArmWindow = seekInsideArmWindow, buildStartMs = buildStartMs,
                 variantRevision = variantRevision,
                 movedReason = movedReasonText,
+                floorFrom = floorFrom,
             )
         } else {
             MixState.Preparing(
@@ -152,6 +154,7 @@ object MixMachine {
                 planlessSinceMs = planlessSinceMs, rendererSinceMs = rendererSinceMs, prepSinceMs = prepSinceMs,
                 seekInsideArmWindow = seekInsideArmWindow, buildStartMs = buildStartMs,
                 variantRevision = variantRevision,
+                floorFrom = floorFrom,
             )
         }
     }
@@ -167,6 +170,7 @@ object MixMachine {
             state.buildStartMs,
             state.variantRevision,
             null,
+            state.floorFrom,
         )
         is MixState.Moved -> PrepFields(
             state.pair, state.generation, state.djLevel, state.outAnalysisLevel, state.inAnalysisLevel,
@@ -178,6 +182,7 @@ object MixMachine {
             state.buildStartMs,
             state.variantRevision,
             state.movedReason,
+            state.floorFrom,
         )
         else -> null
     }
@@ -254,6 +259,10 @@ object MixMachine {
         if (event.plan.outTrackId != pair.outTrackId || event.plan.inTrackId != pair.inTrackId) return state to emptyList()
         if (event.plan.planId == state.plan?.planId && event.variantRevision == state.variantRevision) return state to emptyList()
         val p = asPrep(state) ?: return state to emptyList()
+        p.floorFrom?.let { anchor ->
+            if (!event.plan.isFloor || event.plan.frozenExitMs != anchor.frozenExitMs ||
+                event.plan.frozenEntryMs != anchor.frozenEntryMs) return state to emptyList()
+        }
         val useNoStem = (p.preferNoStemVariant || shouldDegradeStems(state)) && event.plan.hasNoStemVariant
         val updated = p.copy(
             plan = event.plan,
@@ -537,6 +546,9 @@ object MixMachine {
         if (event.generation != null && event.generation != state.generation) return state to emptyList()
         if (state.stateKind !in ACTIVE_NON_TERMINAL) return state to emptyList()
         val detail = event.message.ifEmpty { event.code.name }
+        if (event.code != FailureKind.ANALYSIS_ERROR) {
+            asPrep(state)?.let { p -> tryFloor(p, "renderer_error:$detail", config)?.let { return it } }
+        }
         val cleanup: List<MixEffect> = if (state is MixState.Running || state is MixState.HandingOver) {
             listOf(MixEffect.Retire(DeckTarget.OUT, state.generation, preserveSurvivor = true))
         } else {
@@ -785,6 +797,12 @@ object MixMachine {
             rendererSinceMs = rendererSince,
         )
         val nextState = updated.toState()
+        val floorExit = updated.floorFrom?.frozenExitMs ?: updated.plan?.takeIf { it.isFloor }?.frozenExitMs
+        if (floorExit != null && !updated.rendererPrepared && event.isPlaying && !updated.userPaused && !updated.focusPaused &&
+            floorExit - event.positionMs <= config.minArmFloorMs) {
+            return abandonPrep(updated, RefusalReason.RENDERER_UNAVAILABLE,
+                "floor_min_arm_floor_ms=${config.minArmFloorMs}", "floor-build-deadline", config)
+        }
         // Deadlines are monotonic elapsed budgets: they are evaluated on every elapsed observation,
         // paused or not, so a frozen playhead can never hide an expired preparation. They only ever
         // cancel/retire/telemetry/UI — [abandonPrep] never starts audio and never touches transport.
@@ -841,7 +859,8 @@ object MixMachine {
             return emitUiIfChanged(prevState, nextState, config)
         }
         val plan = updated.plan ?: return emitUiIfChanged(prevState, nextState, config)
-        val commitAtMs = if (updated.seekInsideArmWindow) plan.frozenExitMs - SCRUB_EXIT_GUARD_MS
+        val commitAtMs = if (plan.isFloor) plan.frozenExitMs - config.minArmFloorMs
+            else if (updated.seekInsideArmWindow) plan.frozenExitMs - SCRUB_EXIT_GUARD_MS
             else plan.frozenExitMs - config.commitLeadMs(plan.barDurationMs)
         // If a stem-requiring plan hasn't finished SCNet six seconds before commit,
         // compile and arm the native beatmatched no-stem variant instead of falling back.
@@ -882,7 +901,7 @@ object MixMachine {
         elapsed: Long,
         config: MixMachineConfig,
     ): RendererRefusal? {
-        val commitAt = plan.frozenExitMs - config.commitLeadMs(plan.barDurationMs)
+        val commitAt = if (plan.isFloor) plan.frozenExitMs else plan.frozenExitMs - config.commitLeadMs(plan.barDurationMs)
         val remainingLead = (commitAt - positionMs).coerceAtLeast(0L)
         val buildElapsed = updated.buildStartMs?.let { (elapsed - it).coerceAtLeast(0L) }
         val queuedSince = updated.rendererSinceMs
@@ -926,33 +945,35 @@ object MixMachine {
         if (event.generation != state.generation) return state to emptyList()
         if (event.planId != null && event.planId != state.plan?.planId) return state to emptyList()
         if (event.variantRevision != null && event.variantRevision != state.variantRevision) return state to emptyList()
+        // The controller's retained-PCM rescue asks this same owner for a floor.
+        // It cannot revive missing analysis or retry a floor that already failed.
+        if (state is MixState.Failed && state.kind != FailureKind.ANALYSIS_ERROR && state.pair != null && state.plan != null && event.positionMs != null) {
+            val pending = MixState.Preparing(
+                pair = state.pair, generation = state.generation, djLevel = state.djLevel, plan = state.plan,
+                lastPositionMs = event.positionMs.coerceAtLeast(0L),
+                btLatencyMs = state.btLatencyMs, thermalLevel = state.thermalLevel,
+                backgrounded = state.backgrounded, userPaused = state.userPaused,
+            )
+            tryFloor(requireNotNull(asPrep(pending)), event.reason, config)?.let { return it }
+            return state to emptyList()
+        }
         // Optional enrichment is never allowed to retire a usable dry performance.
         if (state is MixState.Ready && state.rendererPrepared) {
             val kept = state.copy(heroUpgradeOpen = false)
             return kept to listOf(MixEffect.CancelStemCompute(state.generation), MixEffect.ShowUi(uiStateFor(kept, config)))
         }
-        val prep = asPrep(state)
+        val prep = asPrep(state)?.let { if (event.positionMs == null) it else it.copy(lastPositionMs = event.positionMs) }
         if (prep != null) {
             if (prep.rendererPrepared) return state to emptyList()
             val reason = event.reason.ifBlank { "renderer_build_refused" }
             val rejected = event.rejectedPlan
             val plan = prep.plan
-            // A measured defect belongs to one candidate. Re-freeze and decode another
-            // candidate while lead remains, rather than poisoning every later placement.
-            // The growing exclusions bound this recovery and prevent per-tick rerolls.
+            // A refusal belongs to this upgrade; preserve the moment with the floor.
             val measuredDecline = rejected != null && plan != null && rejected.planId == plan.planId && rejected.recipeId == plan.recipeId &&
                 rejected.generation == prep.generation &&
                 rejected.outTrackId == prep.pair.outTrackId && rejected.inTrackId == prep.pair.inTrackId &&
                 rejected.acousticVerification?.source == AcousticProbeSource.NATIVE_PCM &&
                 !NativeSessionAdmissionDecision.of(rejected.acousticVerification).admitted
-            if (measuredDecline && rejected != null && plan != null &&
-                rejected.recipeId !in prep.excludedRecipeIds && prep.excludedRecipeIds.size < 3 &&
-                plan.frozenExitMs - prep.lastPositionMs >= config.commitLeadMs(plan.barDurationMs) + config.remixMinLeadMs
-            ) {
-                return startPrep(state, prep.pair, prep.djLevel, prep.lastPositionMs, prep.isPlaying,
-                    prep.excludedRecipeIds + rejected.recipeId, cancelExisting = true, retireIncoming = false,
-                    TelemetryEventType.MIX_PREP_STARTED, config)
-            }
             return abandonPrep(prep, if (measuredDecline) RefusalReason.CHOREOGRAPHY_UNAVAILABLE else RefusalReason.RENDERER_UNAVAILABLE,
                 reason, "renderer-build-refused", config)
         }
@@ -1000,6 +1021,10 @@ object MixMachine {
         config: MixMachineConfig,
         kind: FailureKind = FailureKind.RENDERER_PREPARE_ERROR,
     ): Pair<MixState, List<MixEffect>> {
+        if (kind != FailureKind.ANALYSIS_ERROR && reason != RefusalReason.WAITING_ON_ANALYSIS && reason != RefusalReason.QUEUE_CHANGED) {
+            tryFloor(p, "$telemetryDetail|$detail", config)?.let { return it }
+            p.plan?.takeIf { it.isFloor }?.let { plan -> tryLaterPhrase(p, plan, config)?.let { return it } }
+        }
         val prepState = p.toState()
         val failed = MixState.Failed(
             kind = kind, reason = reason, message = detail,
@@ -1014,6 +1039,29 @@ object MixMachine {
             add(MixEffect.ShowUi(uiStateFor(failed, config)))
         }
         return failed to effects
+    }
+
+    /** One floor attempt per chosen moment; failed upgrades never re-enter the normal ranker. */
+    private fun tryFloor(p: PrepFields, detail: String, config: MixMachineConfig): Pair<MixState, List<MixEffect>>? {
+        val anchor = p.plan ?: return null
+        if (anchor.isFloor || p.floorFrom != null || p.rendererPrepared ||
+            anchor.frozenExitMs - p.lastPositionMs < maxOf(2_500L, config.minArmFloorMs + config.countdownToleranceMs)) return null
+        val generation = p.generation + 1
+        val next = MixState.Preparing(
+            pair = p.pair, generation = generation, djLevel = p.djLevel,
+            outAnalysisLevel = p.outAnalysisLevel, inAnalysisLevel = p.inAnalysisLevel,
+            preferNoStemVariant = true, excludedRecipeIds = p.excludedRecipeIds,
+            lastPositionMs = p.lastPositionMs, isPlaying = p.isPlaying, btLatencyMs = p.btLatencyMs,
+            thermalLevel = p.thermalLevel, backgrounded = p.backgrounded,
+            userPaused = p.userPaused, focusPaused = p.focusPaused, floorFrom = anchor,
+        )
+        return next to listOf(
+            MixEffect.CancelPrepare(p.generation),
+            MixEffect.StartPrepare(p.pair, generation, p.djLevel, p.lastPositionMs,
+                preferNoStemVariant = true, excludedRecipeIds = p.excludedRecipeIds, floorFrom = anchor),
+            emitTelemetry(next, TelemetryEventType.MIX_PREP_STARTED, detail = "route=FLOOR|$detail"),
+            MixEffect.ShowUi(uiStateFor(next, config)),
+        )
     }
 
     /**
@@ -1032,7 +1080,6 @@ object MixMachine {
 
     private fun handleMissedCommit(p: PrepFields, plan: TransitionPlanV1, config: MixMachineConfig): Pair<MixState, List<MixEffect>> {
         val pos = p.lastPositionMs
-        val commitLead = config.commitLeadMs(plan.barDurationMs)
         // 1) Regions decoded, stems lagging, no-stem variant available before exit: build no-stem in place.
         if (p.regionsReady && (p.usingNoStemVariant || !p.stemsReady) && plan.hasNoStemVariant && !p.rendererPrepared &&
             pos < plan.frozenExitMs - config.countdownToleranceMs
@@ -1047,29 +1094,10 @@ object MixMachine {
                 MixEffect.ShowUi(uiStateFor(updated, config)),
             )
         }
-        // 2) Every later anchor, including the last phrase, needs newly frozen
-        // geometry and PCM. Retargeting only the start clock leaves handover and
-        // source windows anchored to the old exit.
-        val nextPhrase = listOfNotNull(plan.nextEligiblePhraseMs, plan.lastPhraseDownbeatMs).firstOrNull {
-            it > plan.frozenExitMs && it - commitLead > pos &&
-                (p.movedNewExitMs == null || it > p.movedNewExitMs)
-        }
-        if (nextPhrase != null) {
-            val newGen = p.generation + 1
-            val degrade = p.preferNoStemVariant || shouldDegradeStems(p.toState())
-            val moved = MixState.Moved(
-                p.pair, newGen, p.djLevel, plan.frozenExitMs, nextPhrase, pos, RefusalReason.COMMIT_DEADLINE_MISSED,
-                p.outAnalysisLevel, p.inAnalysisLevel, preferNoStemVariant = degrade, excludedRecipeIds = p.excludedRecipeIds,
-                lastPositionMs = pos, isPlaying = p.isPlaying, btLatencyMs = p.btLatencyMs, thermalLevel = p.thermalLevel,
-                backgrounded = p.backgrounded, userPaused = p.userPaused, focusPaused = p.focusPaused,
-            )
-            return moved to listOf(
-                MixEffect.CancelPrepare(p.generation),
-                MixEffect.StartPrepare(p.pair, newGen, p.djLevel, pos, nextPhrase, degrade, p.excludedRecipeIds),
-                emitTelemetry(moved, TelemetryEventType.MIX_MOVED, timestampMs = pos, reason = RefusalReason.COMMIT_DEADLINE_MISSED, detail = "from=${plan.frozenExitMs} to=$nextPhrase"),
-                MixEffect.ShowUi(uiStateFor(moved, config)),
-            )
-        }
+        // 2) Preserve this moment with a simpler native floor before moving the exit.
+        tryFloor(p, "commit_lead_missed", config)?.let { return it }
+        // 3) Later anchors need new geometry/PCM, including the last phrase.
+        tryLaterPhrase(p, plan, config)?.let { return it }
         // 3) Commit lead is not the audible start. With no later placement,
         // allow the in-flight decode/build to complete at the original anchor.
         // RegionsReady remains the only admission to a new renderer request.
@@ -1087,6 +1115,30 @@ object MixMachine {
             MixEffect.Retire(DeckTarget.IN, p.generation, preserveSurvivor = true),
             emitTelemetry(failed, TelemetryEventType.MIX_FAILED, timestampMs = pos, path = ExecutionPath.CLASSIC_RENDERER_UNAVAILABLE, reason = RefusalReason.NO_ELIGIBLE_BOUNDARY),
             MixEffect.ShowUi(uiStateFor(failed, config)),
+        )
+    }
+
+    private fun tryLaterPhrase(p: PrepFields, plan: TransitionPlanV1, config: MixMachineConfig): Pair<MixState, List<MixEffect>>? {
+        val pos = p.lastPositionMs
+        val commitLead = config.commitLeadMs(plan.barDurationMs)
+        val nextPhrase = listOfNotNull(plan.nextEligiblePhraseMs, plan.lastPhraseDownbeatMs).firstOrNull {
+            it > plan.frozenExitMs && it - commitLead > pos && (p.movedNewExitMs == null || it > p.movedNewExitMs)
+        } ?: return null
+        val generation = p.generation + 1
+        val degrade = p.preferNoStemVariant || shouldDegradeStems(p.toState())
+        val floorFrom = plan.takeIf { it.isFloor }?.copy(frozenExitMs = nextPhrase, nextEligiblePhraseMs = null)
+        val moved = MixState.Moved(
+            p.pair, generation, p.djLevel, plan.frozenExitMs, nextPhrase, pos, RefusalReason.COMMIT_DEADLINE_MISSED,
+            p.outAnalysisLevel, p.inAnalysisLevel, preferNoStemVariant = degrade, excludedRecipeIds = p.excludedRecipeIds,
+            lastPositionMs = pos, isPlaying = p.isPlaying, btLatencyMs = p.btLatencyMs, thermalLevel = p.thermalLevel,
+            backgrounded = p.backgrounded, userPaused = p.userPaused, focusPaused = p.focusPaused, floorFrom = floorFrom,
+        )
+        return moved to listOf(
+            MixEffect.CancelPrepare(p.generation),
+            MixEffect.StartPrepare(p.pair, generation, p.djLevel, pos, nextPhrase, degrade, p.excludedRecipeIds, floorFrom = floorFrom),
+            emitTelemetry(moved, TelemetryEventType.MIX_MOVED, timestampMs = pos, reason = RefusalReason.COMMIT_DEADLINE_MISSED,
+                detail = "from=${plan.frozenExitMs} to=$nextPhrase" + if (floorFrom != null) "|route=FLOOR" else ""),
+            MixEffect.ShowUi(uiStateFor(moved, config)),
         )
     }
 
@@ -1382,7 +1434,9 @@ object MixMachine {
             timestampMs = timestampMs, eventType = eventType, planId = state.plan?.planId, generation = state.generation,
             state = state.stateKind.name, outId = state.pair?.outTrackId.orEmpty(), inId = state.pair?.inTrackId.orEmpty(),
             djLevel = state.djLevel, path = path, recipeId = state.plan?.recipeId, countdownBroken = countdownBroken,
-            reason = reason, detail = detail,
+            reason = reason, detail = if (state.plan?.isFloor == true &&
+                eventType !in setOf(TelemetryEventType.MIX_FAILED, TelemetryEventType.MIX_CLASSIC, TelemetryEventType.MIX_REFUSED))
+                "route=FLOOR" + (detail?.let { "|$it" } ?: "") else detail,
         ),
     )
 

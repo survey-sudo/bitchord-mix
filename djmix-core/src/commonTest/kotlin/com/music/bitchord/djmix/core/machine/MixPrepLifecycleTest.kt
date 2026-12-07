@@ -165,7 +165,7 @@ class MixPrepLifecycleTest {
             pair = pair,
             generation = gen,
             djLevel = DjLevel.CLUB,
-            plan = plan(generation = gen, frozenExitMs = frozenExit),
+            plan = plan(generation = gen, frozenExitMs = frozenExit).copy(isFloor = true),
             regionsReady = true,
             lastPositionMs = 10_000L,
             isPlaying = true,
@@ -199,7 +199,7 @@ class MixPrepLifecycleTest {
     }
 
     @Test
-    fun rendererBudgetShortensWhenCommitLeadIsSmaller() {
+    fun floorBuildIsBoundedByTheActualExitArmFloor() {
         val frozenExit = 120_000L
         val gen = 1L
         // Commit point = 120_000 - commitLead(2_000ms bar) = 120_000 - 8_000 = 112_000.
@@ -207,9 +207,9 @@ class MixPrepLifecycleTest {
             pair = pair,
             generation = gen,
             djLevel = DjLevel.CLUB,
-            plan = plan(generation = gen, frozenExitMs = frozenExit),
+            plan = plan(generation = gen, frozenExitMs = frozenExit).copy(isFloor = true),
             regionsReady = true,
-            lastPositionMs = 110_500L,
+            lastPositionMs = 118_500L,
             isPlaying = true,
         )
         // Remaining lead is 1_500ms, well under the renderer budget.
@@ -218,7 +218,7 @@ class MixPrepLifecycleTest {
         while (elapsed < 4_000L) {
             val (next, _) = MixMachine.reduce(
                 state,
-                MixEvent.Tick(positionMs = 110_500L, isPlaying = true, elapsedMs = elapsed),
+                MixEvent.Tick(positionMs = 118_500L, isPlaying = true, elapsedMs = elapsed),
                 config,
             )
             state = next
@@ -239,7 +239,7 @@ class MixPrepLifecycleTest {
             pair = pair,
             generation = gen,
             djLevel = DjLevel.CLUB,
-            plan = plan(generation = gen, frozenExitMs = 900_000L),
+            plan = plan(generation = gen, frozenExitMs = 900_000L).copy(isFloor = true),
             regionsReady = false,
             lastPositionMs = 10_000L,
             isPlaying = true,
@@ -315,7 +315,7 @@ class MixPrepLifecycleTest {
             MixEvent.Tick(10_000L, true, elapsedMs = 7_000L),
             shortBudget,
         )
-        assertEquals(RefusalReason.RENDERER_UNAVAILABLE, assertIs<MixState.Failed>(rendererTimedOut.first).reason)
+        assertEquals(stemPlan, assertIs<MixState.Preparing>(rendererTimedOut.first).floorFrom)
     }
 
     // ---- 3. Paused: truthful status, no audio, no transport restart ----------------------------
@@ -763,7 +763,7 @@ class MixPrepLifecycleTest {
         // Abandoning from LastResort (renderer already built the incoming deck) must retire the
         // incoming deck without touching the audible one.
         val gen = 1L
-        val plan = plan(generation = gen, frozenExitMs = 180_000L)
+        val plan = plan(generation = gen, frozenExitMs = 180_000L).copy(isFloor = true)
         val lastResort = MixState.LastResort(
             pair = pair,
             generation = gen,

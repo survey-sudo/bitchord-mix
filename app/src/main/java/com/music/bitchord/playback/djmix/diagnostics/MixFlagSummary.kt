@@ -104,6 +104,16 @@ object MixFlagSummary {
         )
         appendLine(trackLine("OUT", plan.outTrackId, plan.outTitle, input.outAnalysis))
         appendLine(trackLine("IN ", plan.inTrackId, plan.inTitle, input.inAnalysis))
+        for ((tag, id) in listOf("OUT" to plan.outTrackId, "IN" to plan.inTrackId)) {
+            val events = input.automixEvents.mapNotNull { line -> runCatching { json.parseToJsonElement(line).jsonObject }.getOrNull() }
+                .filter { event -> event["ev"]?.let { (it as? JsonPrimitive)?.contentOrNull } == "mix.stems" &&
+                    (event["trackId"] as? JsonPrimitive)?.contentOrNull == id &&
+                    (event["stage"] as? JsonPrimitive)?.contentOrNull == "window" }
+            val last = events.lastOrNull()
+            val status = (last?.get("status") as? JsonPrimitive)?.contentOrNull ?: "absent (no cached/computed evidence)"
+            val seconds = (last?.get("elapsedMs") as? JsonPrimitive)?.contentOrNull?.toDoubleOrNull()?.div(1000.0)
+            appendLine("stems $tag: $status" + (seconds?.let { " in %.2fs".format(Locale.US, it) } ?: ""))
+        }
 
         val geometry = input.script?.renderGeometry
         val sr = input.script?.sampleRateHz ?: 48_000
@@ -339,6 +349,7 @@ object MixFlagSummary {
                 }.filter { it.planId == plan.planId }
                 val fires = events.filter { it.name == "mix.fire" && it.fields["stage"] == "executed" }
                 val classicReasons = events.filter { it.name == "mix.classic.reason" }
+                val floorReasons = events.filter { it.name == "mix.floor.reason" }
                 val watchdogs = events.filter { it.name == "mix.watchdog" }
                 val completes = events.filter { it.name == "mix.complete" }
                 val failed = v3.filter { it.eventType == TelemetryEventType.MIX_FAILED || it.eventType == TelemetryEventType.MIX_REFUSED }
@@ -350,6 +361,7 @@ object MixFlagSummary {
                 } || classicReasons.isNotEmpty() || v3.any { it.eventType == TelemetryEventType.MIX_CLASSIC }
                 val reasons = LinkedHashSet<String>()
                 classicReasons.forEach { e -> e.fields["reason"]?.takeIf { it.isNotBlank() && it != "none" }?.let { reasons += "classic: $it" } }
+                floorReasons.forEach { e -> e.fields["reason"]?.let { reasons += "floor: $it" } }
                 fires.forEach { e -> e.fields["fallbackReason"]?.takeIf { it.isNotBlank() && it != "none" }?.let { reasons += "fallback: $it" } }
                 watchdogs.forEach { e -> e.fields["reason"]?.takeIf { it.isNotBlank() }?.let { reasons += "watchdog: $it" } }
                 failed.forEach { e -> reasons += "${e.eventType.wireName}: ${e.reason ?: e.detail ?: "?"}" }
@@ -358,6 +370,7 @@ object MixFlagSummary {
                         e.fields["reason"]?.takeIf { it.isNotBlank() && it != "null" }?.let { reasons += "complete: $it" }
                 }
                 val route = when {
+                    nativeFire && !classicFire && (fires.any { it.fields["route"] == "FLOOR" } || plan.isFloor) -> "FLOOR"
                     failed.isNotEmpty() -> "FAILED"
                     watchdogs.isNotEmpty() -> "WATCHDOG" + if (nativeFire && !classicFire) "(native)" else if (classicFire) "(classic)" else ""
                     classicFire && nativeFire -> "NATIVE then CLASSIC"
@@ -367,7 +380,7 @@ object MixFlagSummary {
                 }
                 val origin = events.firstOrNull()?.ts ?: 0L
                 val lines = ArrayList<String>()
-                for (e in (fires + classicReasons + watchdogs + completes).sortedBy { it.ts }.take(8)) {
+                for (e in (fires + classicReasons + floorReasons + watchdogs + completes).sortedBy { it.ts }.take(8)) {
                     lines += "  ${e.name} t+%.1fs ".format(Locale.US, (e.ts - origin) / 1000.0) + describe(e)
                 }
                 for (e in failed.take(3)) lines += "  v3 ${e.eventType.wireName} state=${e.state} reason=${e.reason ?: "-"} detail=${e.detail ?: "-"}"

@@ -333,6 +333,7 @@ internal class MixEventRouter(private val host: MixEventHost) {
             actualConfiguration = true,
             coarseDecline = coarseDecline,
         ) + mapOf(
+            "route" to if (session.acousticVerifiedPlan?.isFloor == true || session.plan.rung.startsWith("Floor ")) "FLOOR" else "NATIVE",
             "outGridSource" to session.outGridSource.telemetryValue,
             "inGridSource" to session.inGridSource.telemetryValue,
             "choreo" to session.choreoMove, // AUTOMIX-V2(orch): executed-move attribution
@@ -344,6 +345,7 @@ internal class MixEventRouter(private val host: MixEventHost) {
         )
 
     fun classicRouteFields(plan: TransitionPlan?): Map<String, Any?> = mapOf(
+        "route" to "CLASSIC",
         "technique" to "classic",
         "transitionStyle" to plan?.transitionStyle?.name,
         "filterVariant" to plan?.filterVariant?.name,

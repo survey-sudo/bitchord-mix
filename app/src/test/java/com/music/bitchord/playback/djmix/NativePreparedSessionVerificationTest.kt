@@ -67,6 +67,24 @@ class NativePreparedSessionVerificationTest {
         return AcousticProbe(1_000, AcousticProbeWindow.decodeNative(packed), AcousticProbeSource.NATIVE_PCM)
     }
 
+    @Test fun floorRequestConcretizesAtFrozenExitAndCueInsteadOfSelectingTheUpgradeAgain() {
+        val previous = pair()
+        val original = requireNotNull(previous.transitionPlanV1)
+        val input = PlanInput(PrepTrack("a", 180.0), PrepTrack("b", 180.0),
+            requireNotNull(previous.outAnalysis), requireNotNull(previous.inAnalysis), null, null, null, null,
+            RuntimeLevel.CLUB, 48_000, 0.0, false, false, preferNoStemVariant = true,
+            machineGeneration = 5, floorFrom = original)
+        val selected = requireNotNull(DefaultTransitionPlanSelector().select(input))
+        assertNotNull(selected.plan)
+        val floor = requireNotNull(selected.transitionPlanV1)
+        assertTrue(floor.isFloor)
+        assertEquals(5L, floor.generation)
+        assertEquals(original.frozenExitMs, floor.frozenExitMs)
+        assertEquals(original.frozenEntryMs, floor.frozenEntryMs)
+        assertNotEquals(original.planId, floor.planId)
+        assertEquals("floor-native", selected.pathHint)
+    }
+
     @Test fun laneZeroCalibratesOnceBeforeEitherTierBecomesReady() {
         for (tier in RendererTier.entries) {
             val pair = pair()
@@ -107,7 +125,7 @@ class NativePreparedSessionVerificationTest {
         }
     }
 
-    @Test fun measuredRefusalTriesDistinctCoveredPortfolioCandidateBeforeAbandoningPair() {
+    @Test fun measuredRefusalReturnsToReducerForFloorWithoutChangingExitOrCueInPlace() {
         val pair = pair()
         val original = requireNotNull(pair.transitionPlanV1)
         val alternative = original.copy(planId = "alternative", frozenEntryMs = original.frozenEntryMs + 2_000L)
@@ -119,13 +137,11 @@ class NativePreparedSessionVerificationTest {
                 observed += candidate.frozenEntryMs
                 native(candidate, spike = false, peakDbtp = if (candidate.frozenEntryMs == original.frozenEntryMs) -.5 else -1.2)
             })
-            val recovered = requireNotNull(manager.verifyNativePair(pair, true, onRefusal = { reasons += it }))
-            assertEquals(alternative.frozenEntryMs, recovered.transitionPlanV1?.frozenEntryMs)
-            assertEquals("same preparation stamp owns the replacement", original.planId, recovered.transitionPlanV1?.planId)
-            assertTrue(observed.contains(original.frozenEntryMs))
-            assertTrue(observed.contains(alternative.frozenEntryMs))
-            assertEquals("a candidate is not probed again after rejection", 1, observed.count { it == original.frozenEntryMs })
-            assertTrue(reasons.isEmpty())
+            val rejected = mutableListOf<TransitionPlanV1>()
+            assertNull(manager.verifyNativePair(pair, true, onRefusal = { reasons += it }, onRejectedPlan = { rejected += it }))
+            assertEquals(listOf(original.frozenEntryMs), observed)
+            assertEquals(original.planId, rejected.single().planId)
+            assertTrue(reasons.single().startsWith("native_acoustic_verification:"))
             assertSame(pair, host.stateFlow.value)
         }
     }

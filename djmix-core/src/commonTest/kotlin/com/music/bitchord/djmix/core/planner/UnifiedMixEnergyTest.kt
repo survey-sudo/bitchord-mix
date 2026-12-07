@@ -143,7 +143,7 @@ class UnifiedMixEnergyTest {
         }
         for (energy in energies) {
             val level = legacyLevelForEnergy(energy)
-            for (recipe in listOf("F2", "F7", "F9", "S4", "S5")) {
+            for (recipe in listOf("F2", "F7", "F9", "S4")) {
                 assertNotNull(ForbiddenFxGuard.modeRefusal(level, recipe, null), recipe)
             }
             assertNull(ForbiddenFxGuard.modeRefusal(level, "C2", DjTechnique.DUB_ECHO_FREEZE))
