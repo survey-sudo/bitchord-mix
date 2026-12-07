@@ -148,10 +148,16 @@ class UnifiedMixEnergyTest {
             }
             assertNull(ForbiddenFxGuard.modeRefusal(level, "C2", DjTechnique.DUB_ECHO_FREEZE))
             assertNull(ForbiddenFxGuard.modeRefusal(level, "S1", DjTechnique.VELVET_BLEND))
+            for (floor in listOf(DjTechnique.PHRASE_BLEND, DjTechnique.CLEAN_PHRASE_HANDOVER, DjTechnique.BREATH_CROSSFADE)) {
+                assertNull(ForbiddenFxGuard.modeRefusal(level, floor.trueDjRecipeId, floor))
+            }
             val input = base.copy(mixEnergy = energy, inTrack = clashing)
-            assertTrue(ClubEnginePlanner.generateCandidates(input, catalog).candidates.none {
+            val layered = ClubEnginePlanner.generateCandidates(input, catalog).candidates.filter {
                 it.choreography?.technique in setOf(DjTechnique.PHRASE_BLEND, DjTechnique.DOUBLE_DROP, DjTechnique.HOOK_INTERPOLATION_TEASE)
-            })
+            }
+            assertTrue(layered.isNotEmpty())
+            assertTrue(layered.all { it.choreography?.melodySwap == true &&
+                it.outgoingPitchSemitones == 0 && it.incomingPitchSemitones == 0 })
             assertNull(PairPlanner.planPortfolio(base.copy(mixEnergy = energy, acousticProbeProvider = clipped)).winner)
         }
     }

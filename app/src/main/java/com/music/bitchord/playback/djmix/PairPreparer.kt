@@ -577,7 +577,7 @@ class PairPreparer(
         ): TransitionPlanV1? = this@PairPreparer.resolveTransitionPlanV1(selected, request, gen, outA, inA, script)
         override fun decodeRegion(track: PrepTrack, fromSec: Double, toSec: Double, sampleRate: Int): LoopRegion? =
             canonicalResources.pcm(track.id, sampleRate, fromSec, toSec)
-                ?: this@PairPreparer.decodeRegion(track, fromSec, toSec, sampleRate)?.also {
+                ?: if (activeRequest?.floorFrom != null) null else this@PairPreparer.decodeRegion(track, fromSec, toSec, sampleRate)?.also {
                     canonicalResources.putPcm(track.id, sampleRate, it)
                 }
         override fun separateStems(
@@ -770,7 +770,7 @@ class PairPreparer(
         activeRequest = request
         activeGeneration = gen
         setAnalysisPair(outId, inId, request.occurrenceToken)
-        requestPairStemPrefetch(request)
+        if (request.floorFrom == null) requestPairStemPrefetch(request)
 
         val initialTimings = PairTimings(
             outId = outId,
@@ -1499,12 +1499,14 @@ class PairPreparer(
     fun requestFloorRecovery(positionMs: Long, reason: String): Boolean {
         val execution = mixExecutor ?: return false
         val state = execution.currentState()
+        if (state !is MixState.Preparing && state !is MixState.Moved) return false
         val pending = state as? MixState.Preparing
         if (pending?.floorFrom != null || (state as? MixState.Moved)?.floorFrom != null) return true
         if (state.plan?.isFloor == true) return state is MixState.Ready || state is MixState.Armed || state is MixState.Preparing || state is MixState.Moved
         val plan = state.plan ?: return false
         val prepared = _state.value ?: return false
         if (prepared.outId != plan.outTrackId || prepared.inId != plan.inTrackId ||
+            prepared.generation != state.generation || prepared.outRegion == null || prepared.inRegion == null ||
             prepared.outAnalysis?.isUsable != true || prepared.inAnalysis?.isUsable != true) return false
         val (next, effects) = execution.dispatch(MixEvent.RendererBuildRefused(
             generation = state.generation, reason = "retained_pcm_floor:$reason", planId = plan.planId,
@@ -1663,17 +1665,23 @@ class PairPreparer(
                 return
             }
 
-            requestAnalysis(request.outTrack)
+            if (request.floorFrom == null) requestAnalysis(request.outTrack)
             if (!awaitThermalBudget(gen)) {
                 abandonPreparation(gen, request, RefusalReason.THERMAL_THROTTLED, "prep_thermal_throttled")
                 return
             }
-            requestAnalysis(request.inTrack)
+            if (request.floorFrom == null) requestAnalysis(request.inTrack)
 
-            val rawOut = analysisFor(request.outTrack.id)
-            val rawIn = analysisFor(request.inTrack.id)
+            val retained = reuseFrom?.takeIf { request.floorFrom != null &&
+                it.outId == request.outTrack.id && it.inId == request.inTrack.id }
+            val rawOut = retained?.outAnalysis ?: analysisFor(request.outTrack.id)
+            val rawIn = retained?.inAnalysis ?: analysisFor(request.inTrack.id)
             mixExecutor?.dispatch(MixEvent.AnalysisReady(request.outTrack.id, analysisLevelOf(rawOut), gen, rawOut.isUsable))
             mixExecutor?.dispatch(MixEvent.AnalysisReady(request.inTrack.id, analysisLevelOf(rawIn), gen, rawIn.isUsable))
+            if (request.floorFrom != null && (!rawOut.isUsable || !rawIn.isUsable)) {
+                abandonPreparation(gen, request, RefusalReason.WAITING_ON_ANALYSIS, "floor_analysis_unavailable", FailureKind.ANALYSIS_ERROR)
+                return
+            }
 
             val outTermFail = rawOut.status == TrackAnalysis.STATUS_READY && !rawOut.isUsable && !analysisRunningFor(request.outTrack.id)
             val inTermFail = rawIn.status == TrackAnalysis.STATUS_READY && !rawIn.isUsable && !analysisRunningFor(request.inTrack.id)
@@ -1710,13 +1718,16 @@ class PairPreparer(
                 return
             }
 
-            requestLookaheadIfReady(gen, request)
-            if (shouldWaitForFullStructure(rawOut, rawIn, request, gen)) {
+            if (request.floorFrom == null) requestLookaheadIfReady(gen, request)
+            if (request.floorFrom == null && shouldWaitForFullStructure(rawOut, rawIn, request, gen)) {
                 scheduleAnalysisWait(gen, request, AnalysisWaitStage.FULL_STRUCTURE)
                 return
             }
             cancelAnalysisWait(gen)
-            val resolvedRequest = freezeAutoEnergy(gen, request, rawOut, rawIn) ?: return
+            val resolvedRequest = if (request.floorFrom != null) request.copy(
+                mixEnergy = request.floorFrom.mixEnergy,
+                autoEnergyDecision = request.autoEnergyDecision ?: retained?.autoEnergyDecision,
+            ) else freezeAutoEnergy(gen, request, rawOut, rawIn) ?: return
             stemWindowPlanner.planDecodeAndLaunchStems(
                 gen = gen,
                 request = resolvedRequest,

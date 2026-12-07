@@ -1,6 +1,7 @@
 package com.music.bitchord.djmix.core.machine
 
 import com.music.bitchord.djmix.core.contracts.DjLevel
+import com.music.bitchord.djmix.core.contracts.AnalysisLevel
 import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.contracts.TransitionGeometry
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
@@ -41,6 +42,8 @@ class Vc108RendererLivenessTest {
         generation = 1L,
         djLevel = DjLevel.CLUB,
         plan = plan(),
+        outAnalysisLevel = AnalysisLevel.FULL,
+        inAnalysisLevel = AnalysisLevel.FULL,
         regionsReady = true,
         lastPositionMs = atLead(5_400L),
         isPlaying = true,
@@ -139,7 +142,8 @@ class Vc108RendererLivenessTest {
         val immediate = assertIs<MixState.Preparing>(refused)
         assertEquals(plan(), immediate.floorFrom)
         assertTrue(effects.filterIsInstance<MixEffect.Emit>().any { it.telemetry.detail?.contains("oom") == true })
-        assertTrue(effects.any { it is MixEffect.CancelPrepare && it.generation == 1L })
+        assertTrue(effects.any { it is MixEffect.StartPrepare && it.generation == 2L })
+        assertTrue(effects.none { it is MixEffect.CancelPrepare }, "floor supersession retains already decoded PCM")
 
         val (stale, staleFx) = MixMachine.reduce(
             notYetBuilding,

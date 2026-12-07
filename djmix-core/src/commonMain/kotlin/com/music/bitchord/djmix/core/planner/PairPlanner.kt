@@ -55,7 +55,16 @@ object PairPlanner {
         if (anchor.outTrackId != out.trackId || anchor.inTrackId != incoming.trackId) {
             return MixOutcome.Refused(RefusalReason.QUEUE_CHANGED, "floor_pair_mismatch")
         }
-        val glide = TempoBridgePlanner.sharedGlide(out.bpm, incoming.bpm)
+        fun allowed(technique: DjTechnique): Boolean = BuiltInRecipeCatalog.byId(technique.trueDjRecipeId)?.let {
+            it.enabled && it.id !in request.excludedRecipeIds
+        } == true
+        val shared = TempoBridgePlanner.sharedGlide(out.bpm, incoming.bpm)
+        val technique = when {
+            shared != null && allowed(DjTechnique.PHRASE_BLEND) -> DjTechnique.PHRASE_BLEND
+            allowed(DjTechnique.CLEAN_PHRASE_HANDOVER) -> DjTechnique.CLEAN_PHRASE_HANDOVER
+            else -> return MixOutcome.Refused(RefusalReason.CHOREOGRAPHY_UNAVAILABLE, "floor_recipes_excluded")
+        }
+        val glide = shared.takeIf { technique == DjTechnique.PHRASE_BLEND }
         val outRate = glide?.let { it.outgoingRate / it.incomingRate } ?: 1.0
         val inRate = 1.0 / outRate
         val outMeanRate = (1.0 + outRate) / 2.0
@@ -68,7 +77,7 @@ object PairPlanner {
         val trim = (out.loudSectionP90Lufs - incoming.loudSectionP90Lufs)
             .takeIf { it.isFinite() }?.coerceIn(-9f, 9f) ?: 0f
         val move = Vc108Choreography(
-            technique = if (glide != null) DjTechnique.PHRASE_BLEND else DjTechnique.CLEAN_PHRASE_HANDOVER,
+            technique = technique,
             outgoingRate = outRate, incomingRate = inRate,
             tempoGlide = glide?.copy(overlapBpm = out.bpm * outMeanRate, outgoingRate = outRate,
                 incomingRate = inRate, approachSeconds = 0.0, settleSeconds = 0.0),

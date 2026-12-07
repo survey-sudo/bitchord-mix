@@ -97,6 +97,8 @@ sealed interface MixState {
     val plan: TransitionPlanV1?
     /** Frozen host execution revision; progress and optional resource arrivals do not change it. */
     val variantRevision: Long get() = 0L
+    /** A refused floor is never attempted again during this queue occurrence. */
+    val floorAttempted: Boolean get() = plan?.isFloor == true
 
     /** Current Bluetooth audio route latency offset in milliseconds. */
     val btLatencyMs: Long
@@ -166,6 +168,7 @@ sealed interface MixState {
         override val variantRevision: Long = 0L,
         /** Refused upgrade whose exit/cue the pending floor must preserve. */
         val floorFrom: TransitionPlanV1? = null,
+        override val floorAttempted: Boolean = floorFrom != null || plan?.isFloor == true,
     ) : MixState {
         override val stateKind: MixStateKind get() = MixStateKind.PREPARING
 
@@ -198,6 +201,7 @@ sealed interface MixState {
         /** True while a Tier-1 stem session may still replace [RendererTier.SAFE_TIER0]. */
         val heroUpgradeOpen: Boolean = false,
         override val variantRevision: Long = 0L,
+        override val floorAttempted: Boolean = plan.isFloor,
     ) : MixState {
         init {
             require(rendererPrepared) { "Ready state requires rendererPrepared == true" }
@@ -230,6 +234,7 @@ sealed interface MixState {
         val rendererTier: RendererTier? = null,
         val heroUpgradeOpen: Boolean = false,
         override val variantRevision: Long = 0L,
+        override val floorAttempted: Boolean = plan.isFloor,
     ) : MixState {
         init {
             require(rendererPrepared) { "Armed state requires rendererPrepared == true" }
@@ -347,6 +352,7 @@ sealed interface MixState {
         override val variantRevision: Long = 0L,
         val movedReason: String? = null,
         val floorFrom: TransitionPlanV1? = null,
+        override val floorAttempted: Boolean = floorFrom != null || plan?.isFloor == true,
     ) : MixState {
         override val stateKind: MixStateKind get() = MixStateKind.MOVED
 
@@ -408,6 +414,7 @@ sealed interface MixState {
         override val thermalLevel: ThermalLevel = ThermalLevel.NONE,
         override val backgrounded: Boolean = false,
         override val userPaused: Boolean = false,
+        override val floorAttempted: Boolean = plan?.isFloor == true,
     ) : MixState {
         override val stateKind: MixStateKind get() = MixStateKind.FAILED
     }

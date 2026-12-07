@@ -19,6 +19,7 @@ class MeasuredCandidateRecoveryTest {
     private fun preparing(plan: TransitionPlanV1 = plan(), positionMs: Long = 20_000L,
         excluded: Set<String> = emptySet()) = MixState.Preparing(
         pair, 7L, DjLevel.FESTIVAL, plan = plan, regionsReady = true, stemsReady = true,
+        outAnalysisLevel = AnalysisLevel.FULL, inAnalysisLevel = AnalysisLevel.FULL,
         lastPositionMs = positionMs, excludedRecipeIds = excluded,
     )
 
@@ -35,7 +36,7 @@ class MeasuredCandidateRecoveryTest {
         assertEquals(state.excludedRecipeIds, prep.excludedRecipeIds)
         assertEquals(1, effects.count { it is MixEffect.StartPrepare })
         assertEquals(rejected, effects.filterIsInstance<MixEffect.StartPrepare>().single().floorFrom)
-        assertEquals(1, effects.count { it is MixEffect.CancelPrepare })
+        assertTrue(effects.none { it is MixEffect.CancelPrepare }, "StartPrepare must retain PCM while superseding the old generation")
         assertTrue(effects.none { it is MixEffect.Start || it is MixEffect.Arm || it is MixEffect.Retire })
         // A late refusal from the old candidate cannot cancel the fresh preparation.
         val (afterStale, staleEffects) = MixMachine.reduce(prep,

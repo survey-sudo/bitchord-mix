@@ -88,7 +88,41 @@ class FloorUpgradeRecoveryTest {
             track("in"), djLevel = DjLevel.FESTIVAL, positionMs = 20_000), upgrade()))
     }
 
-    @Test fun timeoutAndRetainedPcmRecoveryUseTheSameReducerOwnedFloorRung() {
+    @Test fun missingEvidenceAndLiveRendererFaultNeverStartAFloor() {
+        val plan = upgrade()
+        for (state in listOf(preparing().copy(outAnalysisLevel = AnalysisLevel.NONE),
+                preparing().copy(inAnalysisLevel = AnalysisLevel.NONE), preparing().copy(regionsReady = false))) {
+            val (failed, effects) = MixMachine.reduce(state, MixEvent.RendererBuildRefused(7, "script_refused", plan.planId))
+            assertIs<MixState.Failed>(failed)
+            assertTrue(effects.none { it is MixEffect.StartPrepare })
+        }
+        for (event in listOf(MixEvent.RendererError(FailureKind.RENDERER_RUNTIME_ERROR, "live_fault", generation = 7),
+                MixEvent.RendererBuildRefused(7, "renderer_unavailable", plan.planId),
+                MixEvent.PrepAbandoned(7, RefusalReason.PCM_COVERAGE_INCOMPLETE, "decode_exhausted", FailureKind.DECODE_ERROR))) {
+            val (failed, effects) = MixMachine.reduce(preparing(), event)
+            assertIs<MixState.Failed>(failed)
+            assertTrue(effects.none { it is MixEffect.StartPrepare })
+        }
+        val foreign = plan.copy(inTrackId = "foreign")
+        val (same, effects) = MixMachine.reduce(preparing(), MixEvent.RendererBuildRefused(7, "script_refused", plan.planId,
+            rejectedPlan = foreign))
+        assertEquals(preparing(), same)
+        assertTrue(effects.isEmpty())
+    }
+
+    @Test fun excludedPhraseBlendCanOnlyUseAnAllowedFloorRecipe() {
+        val excluded = setOf(DjTechnique.PHRASE_BLEND.trueDjRecipeId)
+        val request = PlannerRequest(8, track("out"), track("in"), djLevel = DjLevel.FESTIVAL, positionMs = 20_000,
+            excludedRecipeIds = excluded)
+        val floor = assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.planFloor(request, upgrade())).value
+        assertTrue(floor.isFloor)
+        assertTrue(floor.recipeId !in excluded)
+        assertEquals(DjTechnique.CLEAN_PHRASE_HANDOVER, floor.choreography?.technique)
+        assertIs<MixOutcome.Refused>(PairPlanner.planFloor(request.copy(excludedRecipeIds =
+            excluded + DjTechnique.CLEAN_PHRASE_HANDOVER.trueDjRecipeId), upgrade()))
+    }
+
+    @Test fun planTimeoutCanUseFloorButTerminalFaultCannotInventRetainedPcmEvidence() {
         val plan = upgrade()
         val state = preparing().copy(rendererSinceMs = 1_000)
         val (timedOut, effects) = MixMachine.reduce(state, MixEvent.Tick(20_000, true, elapsedMs = 46_000))
@@ -98,7 +132,7 @@ class FloorUpgradeRecoveryTest {
             djLevel = DjLevel.FESTIVAL, plan = plan)
         val recovered = MixMachine.reduce(failed, MixEvent.RendererBuildRefused(7, "retained_pcm_floor", plan.planId,
             positionMs = plan.frozenExitMs - 2_500)).first
-        assertEquals(plan, assertIs<MixState.Preparing>(recovered).floorFrom)
+        assertEquals(failed, recovered)
         val tooLate = MixMachine.reduce(failed, MixEvent.RendererBuildRefused(7, "retained_pcm_floor", plan.planId,
             positionMs = plan.frozenExitMs - 2_499)).first
         assertEquals(failed, tooLate)
@@ -116,23 +150,37 @@ class FloorUpgradeRecoveryTest {
     }
 
     @Test fun floorRemainsReachableWithNoCreativeRecipeAvailable() {
+        val floorIds = setOf(DjTechnique.PHRASE_BLEND.trueDjRecipeId, DjTechnique.CLEAN_PHRASE_HANDOVER.trueDjRecipeId)
         val request = PlannerRequest(8, track("out"), track("in"), djLevel = DjLevel.FESTIVAL, positionMs = 20_000,
-            excludedRecipeIds = com.music.bitchord.djmix.core.planner.BuiltInRecipeCatalog.entries.map { it.id }.toSet())
+            excludedRecipeIds = com.music.bitchord.djmix.core.planner.BuiltInRecipeCatalog.entries.map { it.id }.toSet() - floorIds)
         val floor = assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.planLastResortMusicalExit(request)).value
         assertTrue(floor.isFloor)
         assertTrue(floor.frozenExitMs in request.outTrack.downbeatsMs)
         assertTrue(floor.frozenEntryMs in request.inTrack.downbeatsMs)
+        assertIs<MixOutcome.Refused>(PairPlanner.planLastResortMusicalExit(request.copy(
+            excludedRecipeIds = request.excludedRecipeIds + floorIds)))
     }
 
     @Test fun refusedFloorCanUseAdvertisedLaterPhraseWithoutRepeatingEitherPlan() {
         val floor = upgrade().copy(isFloor = true, nextEligiblePhraseMs = 184_000)
         val (next, effects) = MixMachine.reduce(preparing(floor), MixEvent.RendererBuildRefused(7, "source_runway", floor.planId))
         val moved = assertIs<MixState.Moved>(next)
-        val anchor = assertNotNull(moved.floorFrom)
+        assertNull(moved.floorFrom)
+        assertTrue(moved.floorAttempted)
         assertEquals(8L, moved.generation)
-        assertEquals(184_000L, anchor.frozenExitMs)
-        assertEquals(floor.frozenEntryMs, anchor.frozenEntryMs)
-        assertNull(anchor.nextEligiblePhraseMs)
-        assertEquals(anchor, effects.filterIsInstance<MixEffect.StartPrepare>().single().floorFrom)
+        assertEquals(184_000L, moved.newExitMs)
+        val request = effects.filterIsInstance<MixEffect.StartPrepare>().single()
+        assertNull(request.floorFrom)
+        assertEquals(moved.newExitMs, request.minExitMs)
+        val later = floor.copy(planId = "later-creative", generation = moved.generation, isFloor = false,
+            frozenExitMs = moved.newExitMs, nextEligiblePhraseMs = null)
+        val (repeatedFloor, repeatedEffects) = MixMachine.reduce(moved, MixEvent.PlanFrozen(later.copy(isFloor = true)))
+        assertIs<MixState.Failed>(repeatedFloor)
+        assertTrue(repeatedEffects.none { it is MixEffect.StartPrepare })
+        val frozen = MixMachine.reduce(moved, MixEvent.PlanFrozen(later)).first
+        val decoded = MixMachine.reduce(frozen, MixEvent.RegionsReady(later.planId, later.generation)).first
+        val (failed, retry) = MixMachine.reduce(decoded, MixEvent.RendererBuildRefused(later.generation, "script_refused", later.planId))
+        assertIs<MixState.Failed>(failed)
+        assertTrue(retry.none { it is MixEffect.StartPrepare })
     }
 }

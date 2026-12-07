@@ -277,6 +277,8 @@ class MixPrepLifecycleTest {
             generation = gen,
             djLevel = DjLevel.CLUB,
             plan = stemPlan,
+            outAnalysisLevel = AnalysisLevel.FULL,
+            inAnalysisLevel = AnalysisLevel.FULL,
             regionsReady = true,
             stemsReady = false,
             stemsRequired = 1,

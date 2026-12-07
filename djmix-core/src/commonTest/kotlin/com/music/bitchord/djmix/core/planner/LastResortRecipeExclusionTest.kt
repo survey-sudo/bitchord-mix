@@ -71,11 +71,14 @@ class LastResortRecipeExclusionTest {
 
     @Test
     fun creativeExclusionsDoNotRemoveTheNativeFloor() {
-        val excluded = setOf("S2", "S1", "S4", "S5")
+        val floorIds = setOf(com.music.bitchord.djmix.core.contracts.DjTechnique.PHRASE_BLEND.trueDjRecipeId,
+            com.music.bitchord.djmix.core.contracts.DjTechnique.CLEAN_PHRASE_HANDOVER.trueDjRecipeId)
+        val excluded = BuiltInRecipeCatalog.entries.map { it.id }.toSet() - floorIds
         val request = lastResortRequest(DjLevel.SUBTLE, excludedRecipeIds = excluded)
         val plan = requireOk(PairPlanner.planLastResortMusicalExit(request))
         assertEquals(request.mixEnergy, plan.mixEnergy)
         assertTrue(plan.isFloor)
+        assertTrue(plan.recipeId in floorIds && plan.recipeId != "S4")
         assertEquals(null, ForbiddenFxGuard.transitionRefusal(plan.recipeId, plan.choreography?.technique))
     }
 
@@ -148,6 +151,7 @@ class LastResortRecipeExclusionTest {
         assertEquals(normal, requireOk(PairPlanner.planLastResortMusicalExit(request.copy(excludedRecipeIds = ignored))))
         val exact = requireOk(PairPlanner.planLastResortMusicalExit(request.copy(excludedRecipeIds = ignored + id)))
         assertTrue(exact.isFloor)
+        assertTrue(exact.recipeId != id)
         assertEquals(null, ForbiddenFxGuard.modeRefusal(request.djLevel, exact.recipeId, exact.choreography?.technique))
     }
 

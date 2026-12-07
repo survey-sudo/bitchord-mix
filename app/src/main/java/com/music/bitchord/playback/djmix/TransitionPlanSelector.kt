@@ -95,8 +95,16 @@ fun interface TransitionPlanSelector {
  * [ChoreoSessionGlue.Prep] aligned strictly to that frozen decision.
  */
 class DefaultTransitionPlanSelector(
+    private val flagsProvider: () -> com.music.bitchord.playback.djmix.diagnostics.FlagsSnapshot = { DjmixServices.processFlagsSnapshot() },
     private val straightFallback: (PlanInput) -> SelectedPlan? = { StraightMixGeometry.select(it, it.caps) },
 ) : TransitionPlanSelector {
+    private fun floorRequest(request: PlannerRequest): PlannerRequest {
+        val flags = flagsProvider().detached()
+        val disabled = com.music.bitchord.djmix.core.planner.BuiltInRecipeCatalog.entries
+            .filterNot { flags.isRecipeAllowed(it.id) }.map { it.id }
+        return request.copy(excludedRecipeIds = request.excludedRecipeIds + disabled)
+    }
+
     override fun select(input: PlanInput): SelectedPlan? {
         val outA = input.outAnalysis
         val inA = input.inAnalysis
@@ -148,7 +156,7 @@ class DefaultTransitionPlanSelector(
         )
 
         input.floorFrom?.let { anchor ->
-            return when (val floor = PairPlanner.planFloor(plannerReq, anchor)) {
+            return when (val floor = PairPlanner.planFloor(floorRequest(plannerReq), anchor)) {
                 is MixOutcome.Ok -> buildConcreteFromPlanV1(floor.value, input, outDur, inDur)?.copy(
                     plannerOutAnalysis = outV3, plannerInAnalysis = inV3,
                     pathHint = "floor-native", fallbackReason = "floor_after:${anchor.recipeId}",
@@ -164,7 +172,7 @@ class DefaultTransitionPlanSelector(
             val req = plannerReq.copy(excludedRecipeIds = excluded)
             var outcome = PairPlanner.plan(req)
             if (outcome is MixOutcome.Refused && outcome.reason !in setOf(RefusalReason.WAITING_ON_ANALYSIS, RefusalReason.TRACK_TOO_SHORT, RefusalReason.ALBUM_ORDER_EXCLUDED, RefusalReason.HANDOFF_PCM_BEFORE_PROTECTED_EVENT)) {
-                val lastResort = PairPlanner.planLastResortMusicalExit(req)
+                val lastResort = PairPlanner.planLastResortMusicalExit(floorRequest(req))
                 if (lastResort is MixOutcome.Ok) {
                     outcome = lastResort
                 }
@@ -181,7 +189,7 @@ class DefaultTransitionPlanSelector(
             // Also enforce exclusions on the last-resort result: it must not revive
             // a recipe excluded by the current remix request or an earlier attempt.
             val recipeId = outcome.value.recipeId
-            if (!outcome.value.isFloor && recipeId in req.excludedRecipeIds) return SelectedPlan(
+            if (recipeId in req.excludedRecipeIds) return SelectedPlan(
                 plan = null, fallbackReason = "canonical_recipe_excluded:$recipeId",
                 refusalReason = RefusalReason.CHOREOGRAPHY_UNAVAILABLE,
             )
@@ -193,7 +201,7 @@ class DefaultTransitionPlanSelector(
             if (concrete?.plan != null) return concrete
             if (outcome.value.isFloor) return concrete
             // A failed concretization must not reroll the same creative geometry.
-            val floor = PairPlanner.planFloor(req, outcome.value)
+            val floor = PairPlanner.planFloor(floorRequest(req), outcome.value)
             if (floor is MixOutcome.Ok) {
                 val preparedFloor = buildConcreteFromPlanV1(floor.value, input, outDur, inDur)
                 if (preparedFloor?.plan != null) return preparedFloor.copy(

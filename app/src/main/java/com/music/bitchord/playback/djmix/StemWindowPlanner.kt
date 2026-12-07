@@ -263,6 +263,14 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             tasteWeights = host.tasteWeights(request.outTrack.id, outA, request.inTrack.id, inA).toMap(),
             machineGeneration = gen,
             excludedRecipeIds = request.excludedRecipeIds,
+            outDecodeRangeMs = if (request.floorFrom == null) null else reuseFrom?.outRegion?.let {
+                com.music.bitchord.djmix.core.contracts.TimeRangeMs((it.start * 1000).roundToLong(),
+                    ((it.start + it.left.size.toDouble() / request.sampleRate) * 1000).roundToLong())
+            },
+            inDecodeRangeMs = if (request.floorFrom == null) null else reuseFrom?.inRegion?.let {
+                com.music.bitchord.djmix.core.contracts.TimeRangeMs((it.start * 1000).roundToLong(),
+                    ((it.start + it.left.size.toDouble() / request.sampleRate) * 1000).roundToLong())
+            },
         )
         val selected = if (resumedFrom != null) {
             SelectedPlan(
@@ -453,7 +461,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             )
         }
         if (coverageReason != null) {
-            if (scheduleIncompletePcmRetry(
+            if (request.floorFrom == null && scheduleIncompletePcmRetry(
                     gen = gen,
                     request = request,
                     planV1 = planV1,
@@ -468,12 +476,13 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             ) {
                 return
             }
+            val coverageRefusal = if (request.floorFrom != null) RefusalReason.CHOREOGRAPHY_UNAVAILABLE else RefusalReason.PCM_COVERAGE_INCOMPLETE
             host.publishIfCurrent(gen) {
                 it.copy(
                     state = PrepState.IDLE,
                     outRegion = outRegion,
                     inRegion = inRegion,
-                    lastRefusalReason = RefusalReason.PCM_COVERAGE_INCOMPLETE,
+                    lastRefusalReason = coverageRefusal,
                     timings = it.timings.copy(fallbackReason = coverageReason),
                 )
             }
@@ -488,9 +497,10 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             host.mixExecutor()?.dispatch(
                 MixEvent.PrepAbandoned(
                     generation = gen,
-                    reason = RefusalReason.PCM_COVERAGE_INCOMPLETE,
+                    reason = coverageRefusal,
                     detail = coverageDetail,
-                    kind = com.music.bitchord.djmix.core.contracts.FailureKind.DECODE_ERROR,
+                    kind = if (request.floorFrom != null) com.music.bitchord.djmix.core.contracts.FailureKind.RENDERER_PREPARE_ERROR
+                        else com.music.bitchord.djmix.core.contracts.FailureKind.DECODE_ERROR,
                 ),
             )
             return
