@@ -1,5 +1,6 @@
 package com.music.bitchord.playback.loopmix
 
+import com.music.bitchord.djmix.core.contracts.BlendTempoClock
 import com.music.bitchord.djmix.core.recipes.RecipeInterpreter
 import com.music.bitchord.djmix.core.recipes.ScriptExecutionGuard
 import com.music.bitchord.playback.djmix.CanonicalGeometryBuilder
@@ -286,6 +287,9 @@ object PlaybackGeometryQualification {
         }
         val frozenInTo = mandatory?.let { inFrom + ScriptExecutionGuard.incomingRequiredPcmFrames(it, sampleRate) / sampleRate }
         val regionTo = when {
+            // The shared clock already maps the complete outgoing tail. Its
+            // endpoint rate is not a constant rate over the whole overlap.
+            frozenPlan?.let { BlendTempoClock.from(it) } != null -> knots.outPositionsSec.maxOrNull()!! + .5
             timing != null -> maxOf(knots.outPositionsSec.maxOrNull()!!,
                 plan.out.loopStart + timing.approachSeconds * (1.0 + timing.outgoingRate) / 2 +
                     (stop - timing.approachSeconds).coerceAtLeast(0.0) * timing.outgoingRate) + .5

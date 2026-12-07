@@ -87,7 +87,8 @@ class PlaybackPlanConcretizerDropAndLoopTest {
 
     @Test
     fun festivalSharedClockSurvivesConcretizationAndFrozenCompilation() {
-        assertClubEngineClock(140.0, 150.0, CoreDjLevel.FESTIVAL, SharedDjLevel.FESTIVAL, DjTechnique.PHRASE_BLEND)
+        assertClubEngineClock(140.0, 150.0, CoreDjLevel.FESTIVAL, SharedDjLevel.FESTIVAL,
+            DjTechnique.PHRASE_BLEND, requireBlendClock = true)
     }
 
     @Test fun sharedGlidesKeepBothGeometryLayersWithinOneSampleAndPinAnalyzedStrikes() {
@@ -474,21 +475,28 @@ class PlaybackPlanConcretizerDropAndLoopTest {
 
     private fun assertClubEngineClock(outBpm: Double, inBpm: Double, coreLevel: CoreDjLevel,
         sharedLevel: SharedDjLevel, technique: DjTechnique?, requireBlendClock: Boolean = false) {
+        // Leave room for the legacy approach too: a short runway can legitimately
+        // preserve an auto-outro loop instead of opting into the shared clock.
+        val duration = if (requireBlendClock) 300.0 else 240.0
         fun exactGrid(id: String, bpm: Double): TrackAnalysisV3 {
-            val track = dropSectionTrack(id, bpm, lateDrop = false)
+            val track = dropSectionTrack(id, bpm, lateDrop = false, durationMs = (duration * 1000).roundToLong())
             val beats = track.beatsMs.indices.map { (it * 60_000.0 / bpm).roundToLong() }
                 .takeWhile { it < track.durationMs }
             return track.copy(beatsMs = beats, downbeatsMs = beats.filterIndexed { index, _ -> index % 4 == 0 })
         }
         val outgoing = exactGrid("out", outBpm).copy(loudSectionP90Lufs = -8f)
         val incoming = exactGrid("in", inBpm).copy(loudSectionP90Lufs = -18f)
+        // This checks concretization, not portfolio taste. Festival may rank an
+        // earned move above the blend, so select the recipe under test explicitly.
+        val catalog = if (technique == null) BuiltInRecipeCatalog.entries else
+            BuiltInRecipeCatalog.entries.filter { it.id == technique.trueDjRecipeId }
         val choice = assertNotNull(PairPlanner.planPortfolio(PlannerRequest(
             1, outgoing, incoming, djLevel = coreLevel, positionMs = 40_000, preferNoStemVariant = true,
-        )).winner)
+        ), catalog).winner)
         val move = assertNotNull(choice.choreography)
         if (technique != null) assertEquals(technique, move.technique)
-        val outLegacy = legacyTrack("out", outBpm)
-        val inLegacy = legacyTrack("in", inBpm)
+        val outLegacy = legacyTrack("out", outBpm, duration)
+        val inLegacy = legacyTrack("in", inBpm, duration)
         val input = PlaybackPlanConcretizer.Input(
             outAnalysis = outLegacy, inAnalysis = inLegacy, outId = "out", inId = "in",
             sampleRate = sampleRate, djLevel = sharedLevel, preferStraight = true,
@@ -499,7 +507,7 @@ class PlaybackPlanConcretizerDropAndLoopTest {
             enabled = true, overridePhraseScripts = true, retimeEntry = true, seed = 1L, geometryLevel = input.djLevel,
         )
         val history = PlaybackChoreoPreparation.History(moves = emptyList(), recipes = emptyList())
-        val concrete = assertNotNull(PlaybackPlanConcretizer.buildConcreteFromPlanV1(choice, input, 240.0, 240.0, config, history))
+        val concrete = assertNotNull(PlaybackPlanConcretizer.buildConcreteFromPlanV1(choice, input, duration, duration, config, history))
         val plan = assertNotNull(concrete.plan, concrete.fallbackReason)
         val clock = LoopMix.Clock(plan)
         assertEquals(choice.overlapDurationMs / 1000.0, clock.releaseAt, 1e-9)
@@ -512,9 +520,9 @@ class PlaybackPlanConcretizerDropAndLoopTest {
         val bounds = PlaybackGeometryQualification.decodeRequirements(plan, sampleRate, outLegacy, inLegacy,
             rateMode, sharedLevel)
         assertTrue(bounds.outTo > plan.out.loopStart + move.approachSeconds * (1 + move.outgoingRate) / 2)
-        val knots = PlaybackDeckGeometry.buildDeckKnots(plan, clock, sampleRate, outLegacy, inLegacy,
-            stop > clock.releaseAt, stop, 1.0, rateMode, sharedLevel)
-        assertTrue(bounds.outTo >= knots.outPositionsSec.max() + .5)
+        val knots = PlaybackChoreoPreparation.knotsFor(plan, clock, sampleRate, outLegacy, inLegacy, rateMode, sharedLevel)
+        assertTrue(bounds.outTo >= knots.outPositionsSec.max() + .5,
+            "$outBpm -> $inBpm: $bounds, outgoing knot end=${knots.outPositionsSec.max()}")
         val outRegion = region(bounds.outFrom, bounds.outTo)
         val inRegion = region(bounds.inFrom, bounds.inTo)
         val rawGeometry = CanonicalGeometryBuilder.canonicalGeometry(plan, clock, knots, outRegion, inRegion,
@@ -522,6 +530,7 @@ class PlaybackPlanConcretizerDropAndLoopTest {
         val blendClock = BlendTempoClock.from(runtime)
         if (requireBlendClock) assertNotNull(blendClock)
         if (blendClock != null) {
+            assertEquals(knots.outPositionsSec.max() + .5, bounds.outTo, 1.0 / sampleRate)
             assertEquals(0.0, plan.vc108Timing!!.incomingTempoSettleSeconds)
             assertEquals(GridSource.CLOCK, knots.outGridSource)
             assertEquals(GridSource.CLOCK, knots.inGridSource)
@@ -578,8 +587,8 @@ class PlaybackPlanConcretizerDropAndLoopTest {
         }
     }
 
-    private fun dropSectionTrack(id: String, bpm: Double, lateDrop: Boolean = id == "out"): TrackAnalysisV3 {
-        val durationMs = 240_000L
+    private fun dropSectionTrack(id: String, bpm: Double, lateDrop: Boolean = id == "out",
+        durationMs: Long = 240_000L): TrackAnalysisV3 {
         val barMs = (240_000.0 / bpm).roundToLong().coerceAtLeast(1000L)
         val beatMs = barMs / 4L
         val totalBars = (durationMs / barMs).toInt()
@@ -612,8 +621,7 @@ class PlaybackPlanConcretizerDropAndLoopTest {
         )
     }
 
-    private fun legacyTrack(id: String, bpm: Double): TrackAnalysis {
-        val duration = 240.0
+    private fun legacyTrack(id: String, bpm: Double, duration: Double = 240.0): TrackAnalysis {
         val beat = 60.0 / bpm
         val barSec = 4.0 * beat
         val downbeats = buildList {
@@ -633,7 +641,7 @@ class PlaybackPlanConcretizerDropAndLoopTest {
             beatInterval = beat,
             beatConfidence = 0.9,
             downbeats = downbeats,
-            phraseBoundaries = (0L until 240_000L step (barSec * 8 * 1000).toLong())
+            phraseBoundaries = (0L until (duration * 1000).roundToLong() step (barSec * 8 * 1000).toLong())
                 .map { it / 1000.0 },
             firstBeat = 0.0,
             key = "8A",
