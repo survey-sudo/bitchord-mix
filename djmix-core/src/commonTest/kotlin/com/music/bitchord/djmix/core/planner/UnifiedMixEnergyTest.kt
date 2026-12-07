@@ -42,7 +42,8 @@ class UnifiedMixEnergyTest {
                 lane?.let {
                     assertEquals(0f, it.values.first())
                     assertEquals(0f, it.values.last())
-                    assertTrue(it.timesSec.last() < curves.strike)
+                    if (kind == EnvelopeKind.GATE_DEPTH) assertTrue(it.timesSec.last() < curves.strike)
+                    else assertTrue(it.timesSec.last() > curves.strike && it.timesSec.last() <= curves.release)
                 }
                 lane?.values?.max() ?: 0f
             }

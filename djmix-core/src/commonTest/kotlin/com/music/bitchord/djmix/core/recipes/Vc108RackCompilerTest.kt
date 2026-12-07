@@ -109,7 +109,7 @@ class Vc108RackCompilerTest {
         assertIs<MixOutcome.Ok<TransitionScriptV1>>(ScriptExecutionGuard.validateFrozen(bed, plan))
     }
 
-    @Test fun unifiedCreativeInsertsAreTypedBoundedAndRetireBeforeStrike() {
+    @Test fun unifiedCreativeInsertsAreTypedBoundedAndRetireByRelease() {
         val moves = mapOf(
             DjTechnique.LOOP_EXTEND_RIDE to setOf(EnvelopeKind.FLANGER_WET, EnvelopeKind.PUMP_DEPTH),
             DjTechnique.STAGGERED_STEM_SHUFFLE to setOf(EnvelopeKind.FLANGER_WET),
@@ -148,12 +148,27 @@ class Vc108RackCompilerTest {
                 assertEquals(0f, lane.values.first())
                 assertEquals(0f, lane.values.last())
                 assertTrue(lane.values.all { it in 0f..0.55f })
-                assertTrue(lane.timesSec.last() < curves.strike)
+                if (lane.kind == EnvelopeKind.GATE_DEPTH) {
+                    assertTrue(lane.timesSec.last() < curves.strike)
+                    assertEquals(0f, ChoreoGuard.evaluateLaneAt(lane, curves.strike))
+                } else {
+                    assertTrue(ChoreoGuard.evaluateLaneAt(lane, curves.strike) > 0f)
+                    assertTrue(lane.timesSec.last() > curves.strike && lane.timesSec.last() <= curves.release)
+                }
+                assertEquals(0f, ChoreoGuard.evaluateLaneAt(lane, curves.release))
                 assertEquals(0f, ChoreoGuard.evaluateLaneAt(lane, geometry.handoverMixSec))
                 val fx = script.fxParams
                 val capability = when (lane.kind) {
-                    EnvelopeKind.FLANGER_WET -> { assertTrue(fx.flanger?.enabled == true); null }
-                    EnvelopeKind.PHASER_WET -> { assertEquals(6, fx.phaser?.stages); FxCapability.PHASER }
+                    EnvelopeKind.FLANGER_WET -> {
+                        assertTrue(fx.flanger?.enabled == true)
+                        assertEquals(lane.values.max(), fx.flanger?.wetPeak)
+                        null
+                    }
+                    EnvelopeKind.PHASER_WET -> {
+                        assertEquals(6, fx.phaser?.stages)
+                        assertEquals(lane.values.max(), fx.phaser?.wetPeak)
+                        FxCapability.PHASER
+                    }
                     EnvelopeKind.PUMP_DEPTH -> { assertTrue(fx.pump?.enabled == true); FxCapability.PUMP }
                     else -> { assertTrue(fx.gate?.enabled == true); FxCapability.GATE }
                 }
@@ -167,6 +182,51 @@ class Vc108RackCompilerTest {
                 val bad = script.copy(envelopes = script.envelopes.map { if (it == lane)
                     it.copy(timesSec = it.timesSec + geometry.handoverMixSec, values = it.values + .01f) else it })
                 assertIs<MixOutcome.Refused>(ScriptExecutionGuard.validateFrozen(bad, plan))
+            }
+        }
+    }
+
+    @Test fun modulationRetiresSmoothlyOnShortLandingsAndCannotRestartAfterRelease() {
+        for ((technique, kind) in listOf(
+            DjTechnique.LOOP_EXTEND_RIDE to EnvelopeKind.FLANGER_WET,
+            DjTechnique.MUFFLE_FILTER_OPEN to EnvelopeKind.PHASER_WET,
+            DjTechnique.STEM_MASHUP_VOCAL_OVER to EnvelopeKind.PUMP_DEPTH,
+        )) for (landingSec in listOf(.25, 4.0)) {
+            val fixture = CanonicalFixture(release = 16.0, outLoop = technique == DjTechnique.LOOP_EXTEND_RIDE)
+            val recipe = assertNotNull(RecipeRegistry.builtIn(technique.trueDjRecipeId))
+            val base = fixture.plan(recipe, DjLevel.FESTIVAL)
+            val move = Vc108Choreography(technique, beatMatched = true)
+            val plan = base.copy(mixEnergy = 100, choreography = move,
+                swapDownbeatMs = base.frozenExitMs + ((fixture.release - landingSec) * 1000).roundToLong())
+            val curves = ClubEngineCurves(plan, move)
+            val geometry = RecipeInterpreter.freezeVc108DeckRates(plan, fixture.geometry, fixture.sr)
+            val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(RecipeInterpreter.compileFrozen(recipe, plan, geometry,
+                fixture.region(DeckTarget.OUT, geometry), fixture.region(DeckTarget.IN, geometry), useNoStemVariant = true)).value
+            val lane = script.envelopes.single { it.kind == kind }
+            val atStrike = ChoreoGuard.evaluateLaneAt(lane, curves.strike)
+            assertTrue(atStrike > 0f)
+            assertEquals(minOf(curves.release, curves.strike + 4 * curves.beat), lane.timesSec.last())
+            val middle = (curves.strike + lane.timesSec.last()) * .5
+            val atMiddle = ChoreoGuard.evaluateLaneAt(lane, middle)
+            assertTrue(atMiddle > 0f && atMiddle < atStrike)
+            val landingValues = lane.timesSec.zip(lane.values).filter { it.first >= curves.strike }.map { it.second }
+            assertTrue(landingValues.size > 8 && landingValues.zipWithNext().all { (a, b) -> b <= a })
+            assertEquals(0f, ChoreoGuard.evaluateLaneAt(lane, curves.release))
+            assertEquals(0f, ChoreoGuard.evaluateLaneAt(lane, geometry.handoverMixSec))
+            assertIs<MixOutcome.Ok<TransitionScriptV1>>(ScriptExecutionGuard.validateFrozen(script, plan))
+            val leakEnd = minOf(geometry.handoverMixSec,
+                if (lane.deck == DeckTarget.OUT) geometry.out.stopAtMixSec else geometry.inbound.stopAtMixSec)
+            for (restartAfterRelease in listOf(false, true)) {
+                val leaking = lane.copy(
+                    timesSec = if (restartAfterRelease) listOf(0.0, curves.strike, curves.release,
+                        (curves.release + leakEnd) * .5, leakEnd)
+                        else listOf(0.0, curves.strike, curves.release, leakEnd),
+                    values = if (restartAfterRelease) listOf(0f, atStrike, 0f, .01f, 0f)
+                        else listOf(0f, atStrike, .01f, 0f),
+                )
+                val bad = script.copy(envelopes = script.envelopes.map { if (it == lane) leaking else it })
+                val refused = assertIs<MixOutcome.Refused>(ScriptExecutionGuard.validateFrozen(bad, plan))
+                assertEquals("unified_insert_not_retired_at_release:${lane.deck}/$kind", refused.detail)
             }
         }
     }

@@ -101,16 +101,20 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
             (start + (end - start) * phase) to (from + (to - from) * ease(phase)).toFloat()
         }
 
-    /** Creative inserts share the frozen beat clock and retire ahead of the clean arrival. */
+    /** Modulation carries through the strike and retires over the landing; gates release before the drop. */
     fun creativeFxLanes(): List<EnvelopeLane> {
         val end = strike - minOf(.040, beat / 8)
+        val retireEnd = minOf(release, strike + 4 * beat)
         if (end <= approach || energy <= 0f) return emptyList()
         fun swell(kind: EnvelopeKind, deck: DeckTarget, peak: Float, finalBeats: Int? = null): EnvelopeLane? {
             val start = maxOf(approach, if (deck == DeckTarget.IN) move.incomingLoopStartMixSec ?: hold else 0.0,
                 finalBeats?.let { strike - it * beat } ?: approach)
             if (peak <= 0f || end - start < .120) return null
+            if (kind != EnvelopeKind.GATE_DEPTH && retireEnd <= strike) return null
             val top = end - minOf(2 * beat, (end - start) * .35)
-            val points = (listOf(0.0 to 0f) + ramp(start, top, 0f, peak) + ramp(top, end, peak, 0f))
+            val landing = if (kind == EnvelopeKind.GATE_DEPTH) ramp(top, end, peak, 0f) else
+                ramp(top, strike, peak, peak * .8f) + ramp(strike, retireEnd, peak * .8f, 0f)
+            val points = (listOf(0.0 to 0f) + ramp(start, top, 0f, peak) + landing)
                 .toMap().toList().sortedBy { it.first }
             return EnvelopeLane(deck, kind, points.map { it.first }, points.map { it.second })
         }
@@ -146,7 +150,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
         return ScriptFxParams(
             flanger = lanes[EnvelopeKind.FLANGER_WET]?.let { FlangerFxParams(enabled = true, deck = it.deck,
                 lfoCyclesPerBars = 1.0, lfoHz = 1.0 / (4 * beat), depthSec = .0018,
-                feedback = .30f, wetPeak = .38f, stereoOffsetDeg = 90f) },
+                feedback = .30f, wetPeak = it.values.max(), stereoOffsetDeg = 90f) },
             phaser = lanes[EnvelopeKind.PHASER_WET]?.let { PhaserFxParams(enabled = true, deck = it.deck,
                 stages = 6, rateBeats = 8.0, depth = .45f, feedback = .30f, wetPeak = it.values.max()) },
             pump = lanes[EnvelopeKind.PUMP_DEPTH]?.let { PumpFxParams(enabled = true, deck = it.deck,

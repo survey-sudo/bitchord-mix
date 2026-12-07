@@ -67,11 +67,14 @@ object ScriptExecutionGuard {
         }
         if (plan.recipeParams["clubEngine"] == 1.0) {
             val strike = ClubEngineCurves(plan, plan.choreography ?: return choreography("unified_move_missing")).strike
+            val release = plan.overlapDurationMs / 1000.0
             for (lane in normalized.envelopes.filter { it.kind in setOf(EnvelopeKind.FLANGER_WET,
                     EnvelopeKind.PHASER_WET, EnvelopeKind.PUMP_DEPTH, EnvelopeKind.GATE_DEPTH) }) {
-                if (ChoreoGuard.evaluateLaneAt(lane, strike) != 0f ||
-                    lane.timesSec.zip(lane.values).any { (time, value) -> time >= strike && value != 0f }) {
-                    return choreography("unified_insert_not_retired_at_strike:${lane.deck}/${lane.kind}")
+                val retireAt = if (lane.kind == EnvelopeKind.GATE_DEPTH) strike else release
+                if (ChoreoGuard.evaluateLaneAt(lane, retireAt) != 0f ||
+                    lane.timesSec.zip(lane.values).any { (time, value) -> time >= retireAt && value != 0f }) {
+                    val boundary = if (lane.kind == EnvelopeKind.GATE_DEPTH) "strike" else "release"
+                    return choreography("unified_insert_not_retired_at_$boundary:${lane.deck}/${lane.kind}")
                 }
             }
         }
