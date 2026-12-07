@@ -8,25 +8,107 @@ History is reference only: `docs/reference/` on demand, `archive/` non-binding.
 
 - BitChord is a consumer Android music app. AutoMix quality is judged primarily by
   the audible listening experience on real songs.
+- The bar is Apple Music AutoMix-level greatness, and it is achievable on Android.
+  The gap is BitChord's tangled decision/orchestration layer, not the phone, the
+  models or the lack of an NPU: owner flag reports show FULL analysis at 0.95 grid
+  confidence followed by a refused render. Do not answer "Apple precomputes" or
+  "Apple has a Neural Engine"; make what we plan reach the speakers.
 - Recover and surpass vc94's musical quality while keeping newer improvements that
   demonstrably help. vc94 is the owner's listening reference, not a code-restoration
-  target.
-- Festival is the best mode the app offers: competent, creative club-level DJing or
-  better, not the most gimmicky. Smooth beat-matched blends belong in it between
-  earned peak moves; plain volume fades, hard echo-outs and emergency handovers do
-  not count as Festival results. No single trick (e.g. Loop Roll Drop Slam) may
-  dominate; variety and musical fit decide.
+  target. Its APK source is `ed592eb4` (package `com.music.bitchord.bench94`,
+  installs beside current builds); `da8110b9` has the same versionCode but already
+  contains the later AE3 engine, so never diff against it as "vc94".
+- Festival is the best setting the app offers: competent, creative club-level DJing
+  or better, not the most gimmicky. Smooth beat-matched blends belong in it between
+  earned peak moves. A Festival result made only of plain fades, hard echo-outs or
+  emergency handovers is a poor Festival result. This is a ranking and judgment
+  statement about Festival, never a refusal rule for any mode. No single trick (e.g.
+  Loop Roll Drop Slam) may dominate; variety and musical fit decide.
 - Smoothness, stable playback and audio fidelity are prerequisites, not the goal.
   The goal is musical judgment: phrasing, cue selection, sustained blends, creative
   layering, buildup, payoff, stems and tasteful FX. Early exits are acceptable when
   musically justified and rewarding.
-- Owner complaints are evidence to understand in context, not blanket vetoes.
 - NPU acceleration must deliver measurable benefit; infrastructure or a UI label is
-  not a result. QNN execution is currently disabled in source.
+  not a result. QNN execution is currently disabled in source. Orchard, the source of
+  our bundled models, also ships CPU int8. Model or NPU work waits until planned
+  mixes reliably play as planned.
 - Real-song audio and device behaviour outrank synthetic-only results. Generating
   audio or passing acoustic measurements does not establish musical preference:
   distinguish measured technical improvements, perceptual improvements and the
-  owner's listening acceptance.
+  owner's listening acceptance. Host renders hide phone-only seams (limiter latency,
+  two-player splice); the phone capture in a flag report (`mix_capture.wav`) is the
+  truth.
+
+## Reading owner feedback — the most violated rule here
+
+The owner's complaints describe what they heard. Fix the mechanism that produced
+that sound, in the narrowest layer that owns it. Everything else is protected.
+
+- **Never remove, ban, disable, gate or de-rank a technique, feature or capability
+  to fix a bug in how it executes.** A bad echo-out means fix the echo-out's
+  execution, not ban echo-outs. Slow stems mean compute them earlier, not switch
+  stems off.
+- **Never widen a remark beyond its scope.** A remark about Festival, one pair, one
+  moment or one effect stays there. Do not turn it into a global rule, floor, quota
+  or ban.
+- **Unrelated good behaviour is protected by default.** The owner has named
+  instrumental bed, stem swaps, perfect blends, proper EDM risers, flangers, loop
+  mix, tunnels and beat-matched tempo interpolation. If a change alters how anything
+  outside the complaint is chosen or sounds, that is a regression unless the owner
+  asked for it.
+- If a complaint seems to require removing or restricting something, propose it with
+  evidence and let the owner decide. Do not do it silently inside a fix.
+- The owner may exaggerate and asks to be disproved with evidence. Challenge them
+  with flag reports and same-pair audio, not with rules.
+- Examples of this rule being broken (each made things worse; do not repeat):
+  - "No plain fade / echo-out in Festival" became a global ban in every mode (vc126
+    `ForbiddenFxGuard.modeRefusal` ignores the mode). That removed the safe musical
+    option, so failures now play an emergency fade and echo instead.
+  - vc94 let Festival fall back to its Tunnel and re-plan a straight native mix on
+    the audio it had already prepared. AE3 lost that rescue, so failures now go
+    straight to two-player recovery.
+  - "Analysis/stems too slow" became an 18 s stem timeout (vc106). CPU stems could
+    never meet it, so live stems were disabled entirely (vc121). Stem moves vanished.
+  - "Abrupt landing" led to inserts being forced to zero before the strike (vc126
+    guard). Effects now vanish right before the payoff.
+  - A 15 ms strike-alignment check refused a whole Festival mix over 0.67 ms and fell
+    back to Classic five times (vc128).
+
+## Engine invariants (direction set 2026-12-07; current code violates some)
+
+- **Upgrade ladder, not fallback ladder.** Every pair gets a prepared, beat-matched,
+  phrase-aligned floor blend first. Creative moves are upgrades that replace it only
+  when fully prepared in time. When an upgrade fails, the floor plays at the same
+  musical moment. Classic is a fault path, used only when analysis or the audio path
+  has failed. It is never a mode and never a routine result.
+- **Every check states what it degrades to.** A verifier repairs within perceptual
+  tolerance or downgrades to the floor. It never fails closed to Classic, and never
+  retries the identical refused plan.
+- **One owner per fact.** The reducer (`MixMachine`) owns deadlines and lifecycle; no
+  second watchdog plane. One layer owns transition geometry. Policy is checked once,
+  at planning.
+- **The energy dial changes ranking weights and boldness, never legality.**
+- **Schedule heavy work early.** Analysis and stems start when a track enters the
+  queue window, not inside a prep deadline. Never disable a capability because a
+  deadline is too short.
+
+## Change and release discipline
+
+- One concern per change. Never ship a musical-policy or taste change in the same
+  release as an execution or lifecycle fix; otherwise nobody can tell which caused
+  what.
+- A release needs same-pair A/B evidence on a fixed reference set of owner pairs,
+  using phone capture. The owner must prefer the new build or find it no worse, and
+  route health (planned route vs Classic) must be no worse. A version bump with no
+  audible purpose is not a release.
+- After a fix, re-run the reference pairs. If unrelated pairs change technique, route
+  or sound, treat it as a regression, not progress.
+- Every commit pushed to `ae3` must compile on the arena. `e4455ef8` was pushed broken.
+- Tests protect crashes, timing, lifecycle and audio-safety invariants. Do not write
+  tests that pin recipe choice or mirror implementation, and never present test
+  counts as evidence of quality.
+- Current diagnosis and plan: `docs/UNTANGLE_2026-12-07.md`. It is reference like
+  `docs/reference/`; check it against source.
 
 ## Working method
 
@@ -46,6 +128,11 @@ proportionately → deliver.
 - Use one primary agent; delegate only specific, genuinely independent work.
 - Never claim musical improvement without comparative audio evidence, or phone
   playback reliability without runtime evidence.
+- Before proposing a fix, look for adjacent failures yourself (flag reports,
+  telemetry, same-pair captures). Do not wait for the owner to report each one;
+  the owner is not the QA department.
+- Prefer subtraction. When a guard, ban, fallback or duplicate layer is the cause,
+  remove or rescope it rather than adding a compensating layer on top.
 
 ## Roles and delegation
 
@@ -83,6 +170,17 @@ the owner's latest request decide what is actually built.
   local Gradle run. One branch owner at a time: land work on `origin/ae3` and
   let the arena fetch it; do not copy build outputs between machines except the
   final audited APK for install/retention.
+- **Be efficient with `dvb` (box-hours cost money):**
+  - During experimentation, run the narrowest verification that tests your
+    change (`:djmix-core:jvmTest --tests "..."` or `:app:testDevDebugUnitTest --tests "..."`),
+    not the full 4-module test matrix or `:app:assembleProdRelease` on every edit.
+  - Batch sync, build/test, and `./gradlew --stop` into as few `dvb exec`
+    invocations as possible; avoid idle sleep-and-poll loops or keeping daemons
+    running between unrelated turns.
+  - Keep verification and release builds on the smallest flow needed: run full
+    module suites once when integrating, build `assembleProdRelease` only once a
+    candidate is verified green, pull only the final audited APK, and sleep or
+    release finished devboxes rather than leaving extra machines awake.
 - The PC checkout is a reference/sync mirror only; do not create Android build
   outputs or development worktrees outside the build arena. Repository
   housekeeping does not authorize a build or installation.
