@@ -272,11 +272,8 @@ object MixMachine {
             return refusePlan(p.copy(plan = event.plan), RefusalReason.CHOREOGRAPHY_UNAVAILABLE,
                 "floor_already_attempted", "floor-plan-refused", config)
         }
-        p.floorFrom?.let { anchor ->
-            if (!event.plan.isFloor || event.plan.frozenExitMs != anchor.frozenExitMs ||
-                event.plan.frozenEntryMs != anchor.frozenEntryMs) return refusePlan(
-                p, RefusalReason.HANDOFF_INVALID_GEOMETRY, "floor_anchor_mismatch", "floor-plan-refused", config)
-        }
+        // A current-generation plan always supersedes a pending floor request (the generation check
+        // above already discards stale work); refusing it here could strand preparation.
         val useNoStem = (p.preferNoStemVariant || shouldDegradeStems(state)) && event.plan.hasNoStemVariant
         val updated = p.copy(
             plan = event.plan,
@@ -295,6 +292,7 @@ object MixMachine {
             buildStartMs = null,
             seekInsideArmWindow = false,
             floorAttempted = p.floorAttempted || event.plan.isFloor,
+            floorFrom = null,
         )
         return finalizePrepUpdate(p, updated, TelemetryEventType.MIX_PLAN_FROZEN, config)
     }
