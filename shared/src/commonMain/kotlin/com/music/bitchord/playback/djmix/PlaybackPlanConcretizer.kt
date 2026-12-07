@@ -406,10 +406,10 @@ object PlaybackPlanConcretizer {
                 source(move.incomingLoopStartSec, move.incomingLoopEndSec),
                 move.incomingLoopReleaseMixSec, move.incomingRate,
                 landingTailEndSec = RecipeInterpreter.landingTailEndSec(v1),
-                trackOutgoingBeats = move.beatMatched && !move.nativeDrop && move.bedCarry == null &&
+                trackOutgoingBeats = move.blendTempoClock == null && move.beatMatched && !move.nativeDrop && move.bedCarry == null &&
                     (move.technique.signatureMove != DjTechnique.LOOP_ROLL_DROP_SLAM || v1.recipeParams["beatRollSafe"] == 0.0),
-                trackIncomingBeats = move.beatMatched && !move.nativeDrop && move.incomingSourceNudgeMs == 0.0,
-                incomingTempoSettleSeconds = move.tempoGlide?.settleSeconds ?: 0.0,
+                trackIncomingBeats = move.blendTempoClock == null && move.beatMatched && !move.nativeDrop && move.incomingSourceNudgeMs == 0.0,
+                incomingTempoSettleSeconds = if (move.blendTempoClock != null) 0.0 else move.tempoGlide?.settleSeconds ?: 0.0,
                 frozenPlan = v1)
         }
         val rateMode = if (vc108Timing != null) StraightRateMode.RATE_ONE else StraightRatePolicy.rateMode(outA, inA,
@@ -432,9 +432,8 @@ object PlaybackPlanConcretizer {
         if (bars !in 1..16 || v1.barDurationMs <= 0L ||
             (vc108Timing == null && v1.overlapDurationMs != bars * v1.barDurationMs)
         ) return null
-        // PairPlanner freezes wall-clock bars at OUT tempo. Keep that master clock
-        // throughout the overlap; beat-match IN to it, then the existing IN settle
-        // knots return to rate one. A tempo ramp would change the frozen release.
+        // This is the scheduling mean. Opted-in blends project each beat and each
+        // source position through the frozen shared clock without moving release.
         val clockBpm = v1.choreography?.tempoGlide?.overlapBpm ?: 240_000.0 / v1.barDurationMs
         val outBeatSec = 60.0 / clockBpm
         val availableOutTailSec = (outDur - (exitSec + v1.overlapDurationMs / 1000.0) - 0.5).coerceAtLeast(0.0)

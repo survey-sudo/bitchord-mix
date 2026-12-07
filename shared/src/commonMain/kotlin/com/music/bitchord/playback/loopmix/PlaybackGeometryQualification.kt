@@ -295,7 +295,8 @@ object PlaybackGeometryQualification {
         val inPlayedEnd = frozenInTo ?: if (timing != null) {
             val release = timing.incomingLoopReleaseSec ?: plan.incomingHoldSec
             val start = inLoop?.endInclusive ?: plan.inn.loopStart
-            start + (clock.releaseAt - release).coerceAtLeast(0.0) * timing.incomingRate +
+            // B may start below 1.0 and glide up (shared blend clock): never under-cover its source.
+            start + (clock.releaseAt - release).coerceAtLeast(0.0) * maxOf(1.0, timing.incomingRate) +
                 (clock.elementAt - clock.releaseAt).coerceAtLeast(0.0) * maxOf(1.0, timing.incomingRate) + .025
         } else geometry.requiredEnd
         val landingExtension = (timing?.landingTailEndSec?.minus(clock.elementAt) ?: 0.0).coerceAtLeast(0.0)

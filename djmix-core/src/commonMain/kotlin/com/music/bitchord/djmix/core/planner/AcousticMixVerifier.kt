@@ -15,6 +15,7 @@ import com.music.bitchord.djmix.core.contracts.RenderGeometryV1
 import com.music.bitchord.djmix.core.contracts.StemKind
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.djmix.core.contracts.TempoGlideCurve
+import com.music.bitchord.djmix.core.contracts.BlendTempoClock
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard
 import com.music.bitchord.djmix.core.recipes.ChoreoGuard
@@ -119,6 +120,7 @@ internal fun PlannerRequest.outgoingPhraseAt(ms: Long) = VocalPhraseTracker.reso
 internal val TransitionPlanV1.approachMs: Double get() = (choreography?.approachSeconds ?: 0.0) * 1_000
 
 internal fun TransitionPlanV1.outgoingAt(ms: Double): Long {
+    BlendTempoClock.from(this)?.let { return frozenExitMs + (it.advance(DeckTarget.OUT, ms / 1000) * 1000).roundToLong() }
     val rate = choreography?.outgoingRate ?: 1.0
     val approach = approachMs
     val advance = when {
@@ -154,6 +156,9 @@ internal fun TransitionPlanV1.incomingAt(ms: Double): Long {
     val nudge = move?.incomingSourceNudgeMs ?: 0.0
     val nudgeRamp = maxOf(20.0, abs(nudge) * 10 / rate)
     val correction = nudge * ((ms - hold) / nudgeRamp).coerceIn(0.0, 1.0)
+    BlendTempoClock.from(this)?.let {
+        return frozenEntryMs + (it.advance(DeckTarget.IN, ms / 1000) * 1000 - correction).roundToLong()
+    }
     return frozenEntryMs + ((elapsed - hold).coerceAtLeast(0.0) * rate + settling - correction).roundToLong()
 }
 
@@ -638,6 +643,7 @@ object AcousticMixVerifier {
         if (out.isEmpty() || inn.isEmpty()) return emptyList()
         val bridgeAnchor = if (move.harmonicWash) (plan.swapDownbeatMs - plan.frozenExitMs).toDouble() else
             maxOf(plan.approachMs, (move.incomingLoopReleaseMixSec ?: plan.recipeParams["incomingHoldSec"] ?: 0.0) * 1000)
+        val tempoClock = BlendTempoClock.from(plan)
         fun nearest(beats: List<Long>, time: Long): Long {
             val index = beats.binarySearch(time)
             if (index >= 0) return beats[index]
@@ -647,7 +653,9 @@ object AcousticMixVerifier {
         return generateSequence(bridgeAnchor) { it + coincidence }.takeWhile { it <= plan.overlapDurationMs }.map { time ->
             val a = plan.outgoingRhythmAt(time)
             val b = plan.incomingAt(time)
-            (nearest(inn, b) - b) / move.incomingRate - (nearest(out, a) - a) / move.outgoingRate
+            val inRate = tempoClock?.rate(DeckTarget.IN, time / 1000) ?: move.incomingRate
+            val outRate = tempoClock?.rate(DeckTarget.OUT, time / 1000) ?: move.outgoingRate
+            (nearest(inn, b) - b) / inRate - (nearest(out, a) - a) / outRate
         }.toList()
     }
 

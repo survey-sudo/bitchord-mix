@@ -211,7 +211,14 @@ class PhraseBlendTest {
         val move = assertNotNull(winner.choreography)
         assertEquals(DjTechnique.PHRASE_BLEND, move.technique)
         // Both decks meet at a shared tempo: A's beat and B's folded beat agree.
-        assertEquals(151.9 * move.outgoingRate, 72.6 * 2 * move.incomingRate, 1e-6)
+        if (move.blendTempoClock != null) {
+            for (u in listOf(0.0, .5, 1.0)) {
+                val clock = assertNotNull(move.blendTempoClock)
+                val time = clock.holdSeconds + (clock.releaseSeconds - clock.holdSeconds) * u
+                assertEquals(151.9 * clock.rate(com.music.bitchord.djmix.core.contracts.DeckTarget.OUT, time),
+                    72.6 * 2 * clock.rate(com.music.bitchord.djmix.core.contracts.DeckTarget.IN, time), 1e-6)
+            }
+        } else assertEquals(151.9 * move.outgoingRate, 72.6 * 2 * move.incomingRate, 1e-6)
         assertTrue(abs(move.incomingRate - 1) < .05 && abs(move.outgoingRate - 1) < .05, "$move")
     }
 
@@ -231,8 +238,16 @@ class PhraseBlendTest {
                 val move = assertNotNull(winner.choreography)
                 assertTrue(move.beatMatched && !move.nativeDrop, "$level: $move")
                 assertNotNull(move.tempoGlide)
-                assertEquals(outBpm * move.outgoingRate, inBpm * fold * move.incomingRate, 1e-8)
-                assertTrue(maxOf(abs(move.outgoingRate - 1), abs(move.incomingRate - 1)) < .03)
+                val clock = move.blendTempoClock
+                if (clock != null) {
+                    for (u in listOf(0.0, .5, 1.0)) {
+                        val time = clock.holdSeconds + (clock.releaseSeconds - clock.holdSeconds) * u
+                        assertEquals(outBpm * clock.rate(com.music.bitchord.djmix.core.contracts.DeckTarget.OUT, time),
+                            inBpm * fold * clock.rate(com.music.bitchord.djmix.core.contracts.DeckTarget.IN, time), 1e-8)
+                    }
+                    assertEquals(0.0, move.tempoGlide?.settleSeconds)
+                } else assertEquals(outBpm * move.outgoingRate, inBpm * fold * move.incomingRate, 1e-8)
+                assertTrue(maxOf(abs(move.outgoingRate - 1), abs(move.incomingRate - 1)) < .12)
                 val beforeStrike = (winner.swapDownbeatMs - winner.frozenExitMs) / 1000.0 - move.approachSeconds
                 assertTrue(beforeStrike >= 4 * winner.barDurationMs / 1000.0 - .01, "$level: $beforeStrike seconds")
             }

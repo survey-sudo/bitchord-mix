@@ -1,6 +1,8 @@
 package com.music.bitchord.playback.djmix
 
 import com.music.bitchord.djmix.core.contracts.AnalysisLevel
+import com.music.bitchord.djmix.core.contracts.BlendTempoClock
+import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.DeckRenderSetupV1
 import com.music.bitchord.djmix.core.contracts.DjLevel as CoreDjLevel
 import com.music.bitchord.djmix.core.contracts.DjTechnique
@@ -84,8 +86,14 @@ class PlaybackPlanConcretizerDropAndLoopTest {
     }
 
     @Test
-    fun festivalMidpointSurvivesConcretizationAndFrozenCompilation() {
+    fun festivalSharedClockSurvivesConcretizationAndFrozenCompilation() {
         assertClubEngineClock(140.0, 150.0, CoreDjLevel.FESTIVAL, SharedDjLevel.FESTIVAL, DjTechnique.PHRASE_BLEND)
+    }
+
+    @Test fun sharedGlidesKeepBothGeometryLayersWithinOneSampleAndPinAnalyzedStrikes() {
+        for ((a, b) in listOf(124.0 to 128.0, 120.0 to 126.0)) {
+            assertClubEngineClock(a, b, CoreDjLevel.CLUB, SharedDjLevel.CLUB, null, requireBlendClock = true)
+        }
     }
 
     @Test fun vc128NativeMetricBridgeKeepsItsFrozenEventAfterFinalRateTransforms() {
@@ -465,7 +473,7 @@ class PlaybackPlanConcretizerDropAndLoopTest {
     }
 
     private fun assertClubEngineClock(outBpm: Double, inBpm: Double, coreLevel: CoreDjLevel,
-        sharedLevel: SharedDjLevel, technique: DjTechnique) {
+        sharedLevel: SharedDjLevel, technique: DjTechnique?, requireBlendClock: Boolean = false) {
         fun exactGrid(id: String, bpm: Double): TrackAnalysisV3 {
             val track = dropSectionTrack(id, bpm, lateDrop = false)
             val beats = track.beatsMs.indices.map { (it * 60_000.0 / bpm).roundToLong() }
@@ -478,7 +486,7 @@ class PlaybackPlanConcretizerDropAndLoopTest {
             1, outgoing, incoming, djLevel = coreLevel, positionMs = 40_000, preferNoStemVariant = true,
         )).winner)
         val move = assertNotNull(choice.choreography)
-        assertEquals(technique, move.technique)
+        if (technique != null) assertEquals(technique, move.technique)
         val outLegacy = legacyTrack("out", outBpm)
         val inLegacy = legacyTrack("in", inBpm)
         val input = PlaybackPlanConcretizer.Input(
@@ -511,7 +519,34 @@ class PlaybackPlanConcretizerDropAndLoopTest {
         val inRegion = region(bounds.inFrom, bounds.inTo)
         val rawGeometry = CanonicalGeometryBuilder.canonicalGeometry(plan, clock, knots, outRegion, inRegion,
             sampleRate, 1f, highQuality = true, outStopAtSec = stop)
+        val blendClock = BlendTempoClock.from(runtime)
+        if (requireBlendClock) assertNotNull(blendClock)
+        if (blendClock != null) {
+            assertEquals(0.0, plan.vc108Timing!!.incomingTempoSettleSeconds)
+            assertEquals(GridSource.CLOCK, knots.outGridSource)
+            assertEquals(GridSource.CLOCK, knots.inGridSource)
+            val withoutEventPins = runtime.copy(recipeParams = runtime.recipeParams -
+                setOf(MusicalEventAlignment.OUT_SOURCE_MS, MusicalEventAlignment.IN_SOURCE_MS))
+            val integralGeometry = RecipeInterpreter.freezeVc108DeckRates(withoutEventPins, rawGeometry, sampleRate)
+            for ((target, raw, frozen) in listOf(Triple(DeckTarget.OUT, rawGeometry.out, integralGeometry.out),
+                Triple(DeckTarget.IN, rawGeometry.inbound, integralGeometry.inbound))) {
+                for (deck in listOf(raw, frozen)) for (index in deck.knotFrames.indices) {
+                    assertEquals(deck.knotPositions.first() + blendClock.advance(target,
+                        deck.knotFrames[index] / sampleRate) * sampleRate, deck.knotPositions[index], 1.0)
+                }
+                for (i in 0..100) {
+                    val time = minOf(raw.knotFrames.last(), frozen.knotFrames.last()) / sampleRate * i / 100
+                    val expectedMs = (raw.regionStartSec + raw.knotPositions.first() / sampleRate +
+                        blendClock.advance(target, time)) * 1000
+                    assertEquals(expectedMs, assertNotNull(MusicalEventAlignment.sourceAt(raw, time * 1000, sampleRate)),
+                        1000.0 / sampleRate)
+                    assertEquals(expectedMs, assertNotNull(MusicalEventAlignment.sourceAt(frozen, time * 1000, sampleRate)),
+                        1000.0 / sampleRate)
+                }
+            }
+        }
         val geometry = RecipeInterpreter.freezeVc108DeckRates(runtime, rawGeometry, sampleRate)
+        assertTrue(MusicalEventAlignment.evaluate(runtime, geometry, sampleRate).aligned)
         val (outRef, inRef) = CanonicalGeometryBuilder.canonicalRegionRefs(
             runtime.outTrackId, runtime.inTrackId, outRegion, inRegion, sampleRate, geometry,
         )
@@ -522,10 +557,19 @@ class PlaybackPlanConcretizerDropAndLoopTest {
         assertEquals(9f, rack.deckBAutoTrimDb)
         assertEquals(32 * 60.0 / inBpm, rack.postHandoverTrimGlideSec, 1e-9)
         assertTrue(geometry.handoverMixSec - clock.releaseAt + 1e-9 >= rack.postHandoverTrimGlideSec)
-        val ramp = assertNotNull(rack.outgoing.tempoRamp)
-        assertEquals(0L, ramp.startFrame)
-        assertEquals((move.approachSeconds * sampleRate).roundToLong(), ramp.endFrame)
-        move.tempoGlide?.let { glide ->
+        if (blendClock != null) {
+            assertNull(rack.outgoing.tempoRamp)
+            assertNull(rack.incoming.tempoRamp)
+            assertEquals(1.0, blendClock.rate(DeckTarget.OUT, blendClock.holdSeconds))
+            assertEquals(1.0, blendClock.rate(DeckTarget.IN, clock.releaseAt))
+            for (bar in 1..4) assertEquals(4 * bar * 60.0 / inBpm,
+                clock.inTrackTimeAt(clock.releaseAt + 4 * bar * 60.0 / inBpm) - clock.inTrackTimeAt(clock.releaseAt), 1e-9)
+        } else {
+            val ramp = assertNotNull(rack.outgoing.tempoRamp)
+            assertEquals(0L, ramp.startFrame)
+            assertEquals((move.approachSeconds * sampleRate).roundToLong(), ramp.endFrame)
+        }
+        move.tempoGlide?.takeIf { blendClock == null }?.let { glide ->
             val settle = assertNotNull(rack.incoming.tempoRamp)
             assertEquals((clock.releaseAt * sampleRate).roundToLong(), settle.startFrame)
             assertTrue(kotlin.math.abs((glide.settleSeconds * sampleRate).roundToLong() -

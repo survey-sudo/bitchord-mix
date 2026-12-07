@@ -15,6 +15,8 @@
 package com.music.bitchord.playback.smart
 
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
+import com.music.bitchord.djmix.core.contracts.BlendTempoClock
+import com.music.bitchord.djmix.core.contracts.DeckTarget
 
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -749,6 +751,7 @@ object LoopMix {
         val plan: Plan,
         val incomingHoldSec: Double = plan.incomingHoldSec,
     ) {
+        private val blendClock = plan.vc108Timing?.frozenPlan?.let { BlendTempoClock.from(it) }
         /** Beats of the mix proper, in outgoing beats; then the incoming song's settle. */
         val beats: Int = plan.totalBars * 4
         val settleBeats: Int = (SETTLE_BARS * 4 / plan.fold).roundToInt()
@@ -757,6 +760,11 @@ object LoopMix {
 
         /** Master tempo during outgoing beat [k]. */
         fun tempo(k: Int): Double {
+            blendClock?.let { clock ->
+                val sourceBeat = clock.advance(DeckTarget.OUT, clock.releaseSeconds) / beats.coerceAtLeast(1)
+                val time = clock.mixTimeAtAdvance(DeckTarget.OUT, (k + .5).coerceAtLeast(0.0) * sourceBeat)
+                return 60.0 / plan.out.beatSec * clock.rate(DeckTarget.OUT, time)
+            }
             val outBpm = plan.out.bpm.coerceAtLeast(1.0)
             val tgtBpm = plan.targetBpm.takeIf { it > 1.0 } ?: outBpm
             return when {
@@ -775,7 +783,11 @@ object LoopMix {
             if (timing == null || beats == 0) {
                 for (k in 0 until beats + settleBeats) times[k + 1] = times[k] + 60 / tempo(k)
             } else {
-                for (k in 1..beats) times[k] = timing.overlapSeconds * k / beats
+                val clock = blendClock
+                val sourceSpan = clock?.advance(DeckTarget.OUT, timing.overlapSeconds)
+                for (k in 1..beats) times[k] = if (clock != null && sourceSpan != null)
+                    clock.mixTimeAtAdvance(DeckTarget.OUT, sourceSpan * k / beats)
+                else timing.overlapSeconds * k / beats
                 val settle = maxOf(settleBeats * plan.inn.beatSec, timing.incomingSettleSeconds)
                 for (k in 1..settleBeats) times[beats + k] = timing.overlapSeconds + k * settle / settleBeats
             }
@@ -806,6 +818,7 @@ object LoopMix {
 
         /** Monotonic source coordinate for native knots, including a held loop. */
         fun inUnwrappedTimeAt(mixSec: Double): Double {
+            blendClock?.let { return plan.inn.loopStart + it.advance(DeckTarget.IN, mixSec) }
             val hold = incomingHoldSec.coerceAtLeast(0.0)
             if (mixSec <= hold) return plan.inn.loopStart
             if (plan.nativeIncoming) return plan.inn.loopStart + mixSec - hold
@@ -832,8 +845,10 @@ object LoopMix {
         val elementTrackTime: Double get() = handoverTrackSec
 
         /** The unwrapped track position each deck plays at beat [k] (for k up to [beats]). */
-        fun outPositionAt(k: Int): Double = plan.out.loopStart + k * plan.out.beatSec
-        fun inPositionAt(k: Int): Double = plan.inn.loopStart + k * plan.fold * plan.inn.beatSec
+        fun outPositionAt(k: Int): Double = plan.out.loopStart +
+            (blendClock?.advance(DeckTarget.OUT, beatTimes[k]) ?: (k * plan.out.beatSec))
+        fun inPositionAt(k: Int): Double = if (blendClock != null) inUnwrappedTimeAt(beatTimes[k]) else
+            plan.inn.loopStart + k * plan.fold * plan.inn.beatSec
 
         /** Unwrapped positions past which each deck no longer loops (the incoming one runs on). */
         val inReleasePosition: Double get() = inUnwrappedTimeAt(releaseAt)

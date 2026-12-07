@@ -3,6 +3,7 @@ package com.music.bitchord.djmix.core.planner
 import com.music.bitchord.djmix.core.contracts.MIX_MAX_ENTRY_SKIP_SECONDS
 import com.music.bitchord.djmix.core.contracts.legacyLevelForEnergy
 import com.music.bitchord.djmix.core.contracts.AbruptnessClass
+import com.music.bitchord.djmix.core.contracts.BlendTempoClock
 import com.music.bitchord.djmix.core.contracts.DeckStemRequirement
 import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.DjPhraseRole
@@ -144,12 +145,43 @@ internal object ClubEnginePlanner {
         return keys?.qualify(placed) ?: placed
     }
 
-    private fun place(request: PlannerRequest, recipe: RecipeCatalogEntry, move: Vc108Choreography, fading: Long?,
-        rejected: Set<Pair<Long, Long>> = emptySet(), compact: Boolean = false, gates: PlacementGates = PlacementGates()): TransitionPlanV1? {
+    private fun place(request: PlannerRequest, recipe: RecipeCatalogEntry, requestedMove: Vc108Choreography, fading: Long?,
+        rejected: Set<Pair<Long, Long>> = emptySet(), compact: Boolean = false, gates: PlacementGates = PlacementGates(),
+        blendClock: Boolean = true): TransitionPlanV1? {
+        // A pivot may hand us an already frozen blend. Reconstruct its legacy
+        // seed from the track tempos; dividing its endpoint rates would square
+        // the intended gap on every re-placement.
+        val originalMove = if (requestedMove.blendTempoClock != null) {
+            val legacy = TempoBridgePlanner.sharedGlide(request.outTrack.bpm, request.inTrack.bpm, request.djLevel) ?: return null
+            requestedMove.copy(outgoingRate = legacy.outgoingRate, incomingRate = legacy.incomingRate,
+                approachSeconds = legacy.approachSeconds, tempoGlide = legacy, blendTempoClock = null)
+        } else requestedMove
+        val shared = originalMove.tempoGlide
+        val duringBlend = blendClock && shared != null && originalMove.beatMatched &&
+            originalMove.family != com.music.bitchord.djmix.core.contracts.DjArchetypeFamily.TEMPO_BRIDGE &&
+            abs(shared.outgoingRate / shared.incomingRate - 1.0) > 1e-6 && originalMove.outgoingLoopStartSec == null &&
+            originalMove.incomingLoopStartSec == null && originalMove.bedCarry == null && !originalMove.splitTimelineLoopCarry
+        // Protect loop/teaser choices before changing geometry. Their source cycles
+        // and releases stay on exactly the placement they already used.
+        val established = if (duringBlend) place(request, recipe, originalMove, fading, rejected, compact,
+            PlacementGates(), blendClock = false) else null
+        val establishedMove = established?.choreography
+        if (establishedMove != null && (establishedMove.outgoingLoopStartSec != null ||
+                establishedMove.incomingLoopStartSec != null || establishedMove.bedCarry != null ||
+                establishedMove.splitTimelineLoopCarry || established?.recipeParams?.get("beatRollSafe") == 1.0)) return established
+        val move = if (duringBlend && shared != null) {
+            val endRate = shared.outgoingRate / shared.incomingRate
+            val startRate = 1.0 / endRate
+            originalMove.copy(outgoingRate = endRate, incomingRate = startRate, approachSeconds = 0.0,
+                tempoGlide = shared.copy(overlapBpm = request.outTrack.bpm * (1.0 + endRate) / 2.0,
+                    outgoingRate = endRate, incomingRate = startRate, approachSeconds = 0.0, settleSeconds = 0.0))
+        } else originalMove
+        fun legacyPlacement() = established
         if (request.preferNoStemVariant && move.technique.isStemDependentMove) return null
         val out = request.outTrack.withExternalLyrics(request.lyricsOut)
         val incoming = request.inTrack.withExternalLyrics(request.lyricsIn)
-        val beat = 60_000 / out.bpm.takeIf { it > 1 }.orDefault(120.0) / move.outgoingRate
+        val beat = if (duringBlend) 60_000 / move.tempoGlide!!.overlapBpm else
+            60_000 / out.bpm.takeIf { it > 1 }.orDefault(120.0) / move.outgoingRate
         val incomingBeat = 60_000 / incoming.bpm.takeIf { it > 1 }.orDefault(120.0) / move.incomingRate
         val incomingNativeBeat = incomingBeat * move.incomingRate
         val autoTrim = (out.loudSectionP90Lufs - incoming.loudSectionP90Lufs)
@@ -252,6 +284,9 @@ internal object ClubEnginePlanner {
                     .firstOrNull { it.startMs <= baseInFloor + entryLimit &&
                         it.endMs + runOn + tail * move.incomingRate + settleRunwayMs < inEnd }
             } else if (needsArrival) null else opening
+            // A captured loop needs its established constant overlap clock. Re-place
+            // the entire move rather than grafting loop geometry onto a varying clock.
+            if (duringBlend && teaser != null) return legacyPlacement()
             if (hook && teaser == null) continue
             val hookCycleMs = teaser?.takeIf { hook }?.let { (it.endMs - it.startMs) / move.incomingRate }
             val rawBeforeStrike = if (hookCycleMs != null) {
@@ -262,17 +297,30 @@ internal object ClubEnginePlanner {
             // sustained matched blends on that shared bar pulse; native and
             // polyrhythmic pivots retain their own intentional event mapping.
             val jointBar = maxOf(4 * beat, 4 * incomingBeat)
-            val beforeStrike = if (move.beatMatched && !move.nativeDrop && hookCycleMs == null) {
+            val candidateBeforeStrike = if (move.beatMatched && !move.nativeDrop && hookCycleMs == null) {
                 (floor(rawBeforeStrike / jointBar + 1e-6) * jointBar).roundToLong()
                     .takeIf { it > 0 && it < active } ?: rawBeforeStrike
             } else rawBeforeStrike
             val teaserHold = teaser?.let { (approach + 16 * beat).roundToLong() }
             val hold = when {
-                teaserHold != null -> if (move.nativeDrop || hook) approach + beforeStrike else teaserHold
-                move.nativeDrop -> approach + (beforeStrike - incomingBeat.roundToLong()).coerceAtLeast(0)
+                teaserHold != null -> if (move.nativeDrop || hook) approach + candidateBeforeStrike else teaserHold
+                move.nativeDrop -> approach + (candidateBeforeStrike - incomingBeat.roundToLong()).coerceAtLeast(0)
                 else -> approach
             }
-            val strikeInAdvance = ((approach + beforeStrike - hold) * move.incomingRate).roundToLong()
+            val release = approach + active
+            val tempoClock = if (duringBlend) BlendTempoClock(hold / 1000.0, release / 1000.0,
+                move.outgoingRate, move.incomingRate) else null
+            val beforeStrike = if (tempoClock != null && !move.nativeDrop) {
+                val sourceBarMs = maxOf(240_000 / out.bpm, 240_000 / incoming.bpm * move.outgoingRate)
+                val sourceAtStrike = tempoClock.advance(DeckTarget.OUT, candidateBeforeStrike / 1000.0) * 1000.0
+                val sourceBeat = floor(sourceAtStrike / sourceBarMs + 1e-6) * sourceBarMs
+                if (sourceBeat > 0) (tempoClock.mixTimeAtAdvance(DeckTarget.OUT, sourceBeat / 1000.0) * 1000).roundToLong()
+                    .coerceIn(1, active - 1) else candidateBeforeStrike
+            } else candidateBeforeStrike
+            val strikeInAdvance = (tempoClock?.advance(DeckTarget.IN, (approach + beforeStrike) / 1000.0)?.times(1000)
+                ?: ((approach + beforeStrike - hold) * move.incomingRate)).roundToLong()
+            val incomingAdvance = tempoClock?.advance(DeckTarget.IN, release / 1000.0)?.times(1000)
+                ?: ((release - hold) * move.incomingRate)
             fun safeVocalCue(cue: Long) = !request.preferNoStemVariant ||
                 (TrackSignalOps.vocalAtMs(incoming, cue) ?: 0f) <= .4f ||
                 cue <= baseInFloor + 40 ||
@@ -281,7 +329,7 @@ internal object ClubEnginePlanner {
                 val cue = drop - strikeInAdvance
                 val quietPreroll = incomingGroove != null && cue < incomingGroove &&
                     (TrackSignalOps.meanEnergyInWindow(incoming, cue, cue + 4 * incomingBar) ?: 1.0) < .58
-                cue >= baseInFloor && !quietPreroll && drop + tail * move.incomingRate < inEnd &&
+                cue >= baseInFloor && !quietPreroll && drop + incomingAdvance - strikeInAdvance < inEnd &&
                     drop <= baseInFloor + entryLimit && safeVocalCue(if (move.nativeDrop) drop else cue) &&
                     TrackSignalOps.entryAllowed(incoming, cue, true)
             }.map { it - strikeInAdvance }
@@ -290,7 +338,7 @@ internal object ClubEnginePlanner {
             fun cueForMark(mark: Long): Long = if (move.nativeDrop) mark - strikeInAdvance else mark
             val otherCues = inPhraseMarks.map(::cueForMark).filter(::eligibleOtherCue)
                 .ifEmpty { incomingMarks.map(::cueForMark).filter(::eligibleOtherCue) }
-            val fitLimit = inEnd - ((approach + active - hold) * move.incomingRate + settleRunwayMs)
+            val fitLimit = inEnd - (incomingAdvance + settleRunwayMs)
             val eligiblePrimary = (if (needsArrival) dropCues else otherCues + dropCues).distinct().filter { it <= fitLimit }
             val cueOrNull = (if (teaser != null) listOf(teaser.startMs).filter { teaser.endMs <= fitLimit } else {
                 eligiblePrimary.ifEmpty {
@@ -306,13 +354,14 @@ internal object ClubEnginePlanner {
             val cue: Long = cueOrNull
             // Starting a documented phrase preserves its first word; cutting into
             // an already active phrase without stems remains a hard rejection.
-            val release = approach + active
-            if ((teaser?.endMs ?: cue) + (release - hold) * move.incomingRate + settleRunwayMs > inEnd) {
+            if ((teaser?.endMs ?: cue) + incomingAdvance + settleRunwayMs > inEnd) {
                 gates.cue++
                 continue
             }
-            val leadAndActive = lead + active * move.outgoingRate
-            val sourceBeforeStrike = lead + beforeStrike * move.outgoingRate
+            val leadAndActive = tempoClock?.advance(DeckTarget.OUT, release / 1000.0)?.times(1000)
+                ?: (lead + active * move.outgoingRate)
+            val sourceBeforeStrike = tempoClock?.advance(DeckTarget.OUT, (approach + beforeStrike) / 1000.0)?.times(1000)
+                ?: (lead + beforeStrike * move.outgoingRate)
             val outgoingArrivals = TrackSignalOps.musicalArrivals(out)
             val buildEnds = if (needsArrival) TrackSignalOps.effectiveBuilds(out).map { it.endMs } else emptyList()
             val preferredArrivals = if (pairedArrival) buildEnds.filter { end -> outgoingArrivals.any { abs(it - end) <= 40 } } + outgoingArrivals
@@ -354,7 +403,9 @@ internal object ClubEnginePlanner {
                 }
                 val runwayEnd = minOf(outEnd, collapse ?: outEnd)
                 val naturalRunway = runwayEnd - (start + lead)
-                val needsLoop = naturalRunway < (if (modern) maxBars * 4 * beat else active.toDouble()) * move.outgoingRate
+                val neededRunway = if (tempoClock != null) leadAndActive - lead else
+                    (if (modern) maxBars * 4 * beat else active.toDouble()) * move.outgoingRate
+                val needsLoop = naturalRunway < neededRunway
                 autoOutro = if (needsLoop && !pairedArrival) AutoOutroExtender.capture(out,
                     afterApproach, minOf(runwayEnd, (start + leadAndActive).roundToLong())) else null
                 loopReleaseMixMs = autoOutro?.let { slice ->
@@ -384,7 +435,9 @@ internal object ClubEnginePlanner {
                     InstrumentalBedCarry(start.roundToLong(), slice.beats)
                 } else null
             }
+            if (duringBlend && (usableOutro != null || bed != null)) return legacyPlacement()
             val localMove = move.copy(approachSeconds = approach / 1000.0, bedCarry = bed, deckBAutoTrimDb = autoTrim,
+                blendTempoClock = tempoClock,
                 outgoingLoopStartSec = usableOutro?.startMs?.div(1000.0), outgoingLoopEndSec = usableOutro?.endMs?.div(1000.0),
                 outgoingLoopStartMixSec = usableOutro?.let { (approach + (it.startMs - exit - lead) / move.outgoingRate).coerceAtLeast(approach.toDouble()) / 1000.0 },
                 outgoingLoopReleaseMixSec = loopReleaseMixMs?.div(1000.0),
@@ -399,7 +452,8 @@ internal object ClubEnginePlanner {
                 swapDownbeatMs = exit + swap, overlapDurationMs = release, barDurationMs = bar,
                 tempoKnots = listOfNotNull(TempoKnot(0, exit, out.bpm),
                     TempoKnot(approach, (exit + lead).roundToLong(), 60_000 / beat).takeIf { approach > 0 },
-                    TempoKnot(release, (exit + leadAndActive).roundToLong(), 60_000 / beat)),
+                    TempoKnot(release, (exit + leadAndActive).roundToLong(),
+                        if (tempoClock != null) out.bpm * move.outgoingRate else 60_000 / beat)),
                 recipeId = recipe.id, recipeName = move.technique.displayName, recipeDescription = recipe.description,
                 hasNoStemVariant = move.technique != DjTechnique.INSTRUMENTAL_BED,
                 recipeParams = mapOf("overlapBars" to bars.toDouble(), "incomingHoldSec" to hold / 1000.0,
@@ -425,6 +479,7 @@ internal object ClubEnginePlanner {
                     vocal.mean < .22f && vocal.peak < .45f && loopSectionIsSafe(out, startMs, endMs) &&
                     out.lyricSpans.none { it.startMs < endMs && it.endMs > startMs }
                 if (!safe && roll) continue
+                if (safe && duringBlend) return legacyPlacement()
                 if (safe) eventPlan.copy(recipeParams = eventPlan.recipeParams + ("beatRollSafe" to 1.0)) else eventPlan
             } else eventPlan
             val placed = harmonicAndBass(request, safePlan, localMove, swap, release) ?: continue
@@ -437,7 +492,7 @@ internal object ClubEnginePlanner {
             }
             return placed
         }
-        return null
+        return if (duringBlend) legacyPlacement() else null
     }
 
     private fun harmonicAndBass(request: PlannerRequest, plan: TransitionPlanV1, move: Vc108Choreography,
@@ -459,6 +514,7 @@ internal object ClubEnginePlanner {
             outStem.vocalDb - inStem.vocalDb else 0f
         val bed = move.technique == DjTechnique.INSTRUMENTAL_BED
         val holdMs = ((plan.recipeParams["incomingHoldSec"] ?: 0.0) * 1000).roundToLong()
+        val tempoClock = BlendTempoClock.from(plan)
         val vocalEntry = if (bed) {
             // vc94 C4 clears A's voice one bar before B's actual vocal entry.
             // Use detected entries, never a made-up section/genre assumption.
@@ -469,11 +525,14 @@ internal object ClubEnginePlanner {
                     (TrackSignalOps.vocalAtMs(incoming, it) ?: 0f) >= .45f &&
                     (TrackSignalOps.vocalAtMs(incoming, (it - 250).coerceAtLeast(0)) ?: 0f) < .45f }
             entries.asSequence().filter { it in from..until }.map {
-                holdMs + ((it - from) / move.incomingRate).roundToLong()
+                tempoClock?.mixTimeAtAdvance(DeckTarget.IN, (it - plan.frozenEntryMs) / 1000.0)
+                    ?.times(1000)?.roundToLong() ?: (holdMs + ((it - from) / move.incomingRate).roundToLong())
             }.filter { it >= holdMs + plan.barDurationMs && it < release - 40 }.minOrNull() ?: return null
         } else null
         val finish = if (bed) null else request.outgoingPhraseAt(outAt).phraseFinishMs?.let { finishAt ->
-            (swap + (finishAt - outAt) / move.outgoingRate).roundToLong().takeIf { it in 0..(release - 450) }
+            (tempoClock?.mixTimeAtAdvance(DeckTarget.OUT, (finishAt - plan.frozenExitMs) / 1000.0)
+                ?.times(1000)?.roundToLong() ?: (swap + (finishAt - outAt) / move.outgoingRate).roundToLong())
+                .takeIf { it in 0..(release - 450) }
         }
         val stemTargets = if (request.preferNoStemVariant) emptySet() else buildSet {
             when (move.technique) {

@@ -1,6 +1,8 @@
 package com.music.bitchord.djmix.core.planner
 
 import com.music.bitchord.djmix.core.contracts.AnalysisLevel
+import com.music.bitchord.djmix.core.contracts.BlendTempoClock
+import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.DeckRenderSetupV1
 import com.music.bitchord.djmix.core.contracts.DjLevel
 import com.music.bitchord.djmix.core.contracts.DjTechnique
@@ -19,6 +21,47 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class MusicalEventAlignmentTest {
+    @Test fun sharedClockPlacementLandsBothAnalyzedStrikesWithoutSoloGlideOrSettle() {
+        for ((a, b) in listOf(124.0 to 128.0, 120.0 to 126.0)) {
+            fun exactTrack(id: String, bpm: Double): TrackAnalysisV3 {
+                val base = track(id, 500)
+                val beats = (0..500).map { (it * 60_000.0 / bpm).toLong() }.takeWhile { it < base.durationMs }
+                return base.copy(bpm = bpm, beatsMs = beats,
+                    downbeatsMs = beats.filterIndexed { index, _ -> index % 4 == 0 },
+                    structure = base.structure.copy(drops = listOf(DropEventV3(beats[32])),
+                        phrases = beats.mapIndexedNotNull { index, at ->
+                            if (index % 32 == 0) PhraseBoundaryV3(at, index / 4) else null
+                        }))
+            }
+            val out = exactTrack("out", a)
+            val incoming = exactTrack("in", b)
+            val request = PlannerRequest(1, out, incoming, djLevel = DjLevel.CLUB, positionMs = 120_000,
+                preferNoStemVariant = true)
+            val plans = ClubEnginePlanner.generateCandidates(request, BuiltInRecipeCatalog.entries).candidates
+                .filter { BlendTempoClock.from(it) != null }
+            assertTrue(plans.isNotEmpty(), "$a -> $b")
+            for (plan in plans) {
+                val move = assertNotNull(plan.choreography)
+                val clock = assertNotNull(BlendTempoClock.from(plan))
+                assertEquals(0.0, move.approachSeconds)
+                assertEquals(0.0, move.tempoGlide?.settleSeconds)
+                val strike = (plan.swapDownbeatMs - plan.frozenExitMs).toDouble()
+                val aAt = plan.outgoingAt(strike)
+                val bAt = plan.incomingAt(strike)
+                assertTrue(out.beatsMs.any { abs(it - aAt) <= 2 }, "OUT $aAt: $plan")
+                assertTrue(incoming.beatsMs.any { abs(it - bAt) <= 2 }, "IN $bAt: $plan")
+                assertTrue(abs(plan.recipeParams.getValue(MusicalEventAlignment.OUT_SOURCE_MS) - aAt) <= 2)
+                assertTrue(abs(plan.recipeParams.getValue(MusicalEventAlignment.IN_SOURCE_MS) - bAt) <= 2)
+                assertEquals(1.0, clock.rate(DeckTarget.OUT, clock.holdSeconds))
+                assertEquals(1.0, clock.rate(DeckTarget.IN, clock.releaseSeconds))
+            }
+            val first = plans.first()
+            val pivot = assertNotNull(ClubEnginePlanner.pivot(request, first, assertNotNull(first.choreography).technique))
+            val pivotClock = assertNotNull(BlendTempoClock.from(pivot))
+            assertEquals(b / a, pivotClock.outgoingEndRate, 1e-9, "re-placement must not square the gap")
+        }
+    }
+
     @Test
     fun nativeAndMatchedArrivalsMapTheActualStrikeOntoOutgoingMusicalEndpoints() {
         for ((outBeat, inBeat) in listOf(650L to 555L, 500L to 500L, 500L to 490L,
@@ -37,8 +80,13 @@ class MusicalEventAlignmentTest {
                 assertTrue(out.downbeatsMs.any { abs(it - actualOut) <= 2 }, "OUT event $actualOut, $outBeat -> $inBeat")
                 assertTrue(incoming.downbeatsMs.any { abs(it - actualIn) <= 2 }, "IN event $actualIn, $outBeat -> $inBeat")
                 assertTrue(TrackSignalOps.musicalArrivals(incoming).any { abs(it - actualIn) <= 2 })
-                assertEquals(actualOut.toDouble(), plan.recipeParams[MusicalEventAlignment.OUT_SOURCE_MS])
-                assertEquals(actualIn.toDouble(), plan.recipeParams[MusicalEventAlignment.IN_SOURCE_MS])
+                if (plan.choreography?.blendTempoClock != null) {
+                    assertTrue(abs(actualOut - plan.recipeParams.getValue(MusicalEventAlignment.OUT_SOURCE_MS)) <= 2)
+                    assertTrue(abs(actualIn - plan.recipeParams.getValue(MusicalEventAlignment.IN_SOURCE_MS)) <= 2)
+                } else {
+                    assertEquals(actualOut.toDouble(), plan.recipeParams[MusicalEventAlignment.OUT_SOURCE_MS])
+                    assertEquals(actualIn.toDouble(), plan.recipeParams[MusicalEventAlignment.IN_SOURCE_MS])
+                }
                 // A landing preserves B's own subsequent bar phase at its rate;
                 // neither its cue nor its source clock rewinds after the swap.
                 val move = assertNotNull(plan.choreography)

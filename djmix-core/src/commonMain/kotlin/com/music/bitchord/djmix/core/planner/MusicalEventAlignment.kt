@@ -1,6 +1,8 @@
 package com.music.bitchord.djmix.core.planner
 
 import com.music.bitchord.djmix.core.contracts.DeckRenderSetupV1
+import com.music.bitchord.djmix.core.contracts.BlendTempoClock
+import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.AcousticProbeSource
 import com.music.bitchord.djmix.core.contracts.DjTechnique
 import com.music.bitchord.djmix.core.contracts.RenderGeometryV1
@@ -106,7 +108,13 @@ object MusicalEventAlignment {
                 .minByOrNull { abs(it - source) } ?: return null
             return (nearest - source) / rate
         }
-        return generateSequence(start) { it + step }.takeWhile { it <= plan.overlapDurationMs }
+        val clock = BlendTempoClock.from(plan)
+        val observations = if (clock == null) generateSequence(start) { it + step } else {
+            val sourceStep = maxOf(60.0 / out.bpm, 60.0 / incoming.bpm * clock.outgoingEndRate)
+            generateSequence(clock.advance(DeckTarget.OUT, start / 1000)) { it + sourceStep }
+                .map { clock.mixTimeAtAdvance(DeckTarget.OUT, it) * 1000 }
+        }
+        return observations.takeWhile { it <= plan.overlapDurationMs }
             .mapNotNull { at ->
                 val a = error(geometry.out, out.beatsMs, at)
                 val b = error(geometry.inbound, incoming.beatsMs, at)

@@ -102,6 +102,7 @@ enum class DjTechnique(val family: DjArchetypeFamily, val displayName: String) {
 @Serializable
 data class Vc108Choreography(
     val technique: DjTechnique,
+    /** Constant overlap rate on legacy plans; A's endpoint when [blendTempoClock] is present. */
     val outgoingRate: Double = 1.0,
     val approachSeconds: Double = 0.0,
     val echoBeats: Float = 1f,
@@ -116,6 +117,7 @@ data class Vc108Choreography(
     val harmonicWash: Boolean = false,
     val requiresVocalStem: Boolean = false,
     val tempoGlide: SharedTempoGlide? = null,
+    /** Constant overlap rate on legacy plans; B's starting rate when [blendTempoClock] is present. */
     val incomingRate: Double = 1.0,
     val bedCarry: InstrumentalBedCarry? = null,
     val melodySwap: Boolean = false,
@@ -142,6 +144,8 @@ data class Vc108Choreography(
     val incomingLoopStartMixSec: Double? = null,
     val incomingLoopReleaseMixSec: Double? = null,
     val incomingLoopLowPassHz: Float = 450f,
+    /** Exact source clock for straight shared-glide blends; null preserves legacy loop/ratio timing. */
+    val blendTempoClock: BlendTempoClock? = null,
 ) {
     val family: DjArchetypeFamily get() = technique.family
 

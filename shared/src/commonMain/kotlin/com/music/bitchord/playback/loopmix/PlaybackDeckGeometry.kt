@@ -1,6 +1,8 @@
 package com.music.bitchord.playback.loopmix
 
 import com.music.bitchord.djmix.core.contracts.TempoGlideCurve
+import com.music.bitchord.djmix.core.contracts.BlendTempoClock
+import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.playback.djmix.StraightRateMode
 import com.music.bitchord.playback.djmix.StraightRatePolicy
 import com.music.bitchord.playback.smart.LoopMix
@@ -11,6 +13,7 @@ import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.max
+import kotlin.math.roundToLong
 
 /** Production unwrapped deck geometry, independent of renderer and platform ownership. */
 object PlaybackDeckGeometry {
@@ -243,6 +246,7 @@ object PlaybackDeckGeometry {
         outTimes: List<Double>, inTimes: List<Double>,
     ): DeckKnots {
         val timing = requireNotNull(plan.vc108Timing)
+        val blendClock = timing.frozenPlan?.let { BlendTempoClock.from(it) }
         val release = clock.releaseAt
         val approach = timing.approachSeconds
         val hold = clock.incomingHoldSec
@@ -250,11 +254,13 @@ object PlaybackDeckGeometry {
         val outCue = plan.out.loopStart
         val inCue = plan.inn.loopStart
         fun outNominal(time: Double): Double {
+            blendClock?.let { return outCue + it.advance(DeckTarget.OUT, time) }
             val rampTime = minOf(time, approach)
             val rampAdvance = TempoGlideCurve.advance(1.0, timing.outgoingRate, approach, rampTime)
             return outCue + rampAdvance + (time - rampTime) * timing.outgoingRate
         }
         fun inNominal(time: Double): Double {
+            blendClock?.let { return inCue + it.advance(DeckTarget.IN, time) }
             val after = (time - release).coerceAtLeast(0.0)
             val settle = minOf(after, timing.incomingTempoSettleSeconds)
             val advance = TempoGlideCurve.advance(timing.incomingRate, 1.0, timing.incomingTempoSettleSeconds, settle)
@@ -280,19 +286,22 @@ object PlaybackDeckGeometry {
             result[release] = grid[lo] + (grid[lo + 1] - grid[lo]) * (progress - lo)
             return result
         }
-        val outTracked = tracked(timing.trackOutgoingBeats && timing.outgoingLoopSource == null, outAnalysis,
+        val outTracked = tracked(blendClock == null && timing.trackOutgoingBeats && timing.outgoingLoopSource == null, outAnalysis,
             true, approach, pulse, plan.out.beatSec, outNominal(approach))
         val incomingPulses = listOf(1.0, .5, 2.0).minBy { abs(plan.inn.beatSec / timing.incomingRate - pulse * it) }
         val inStep = pulse * incomingPulses
-        val inTracked = tracked(timing.trackIncomingBeats && timing.incomingLoopSource == null, inAnalysis,
+        val inTracked = tracked(blendClock == null && timing.trackIncomingBeats && timing.incomingLoopSource == null, inAnalysis,
             false, hold, inStep, plan.inn.beatSec, inCue)
         fun times(original: List<Double>, tracked: Map<Double, Double>, start: Double): List<Double> =
             ((if (tracked.isEmpty()) original else original.filter { it <= start || it >= release }) +
                 tracked.keys + listOf(start, release)).distinct().sorted()
         // Frozen event anchors are installed after the final rate/loop transforms
         // in RecipeInterpreter, independently of tracked-grid qualification.
-        val out = times(outTimes, outTracked, approach)
-        val inbound = times(inTimes, inTracked, hold)
+        fun blendTimes(original: List<Double>): List<Double> = if (blendClock == null) original else
+            (original + blendClock.knotTimes(original.last()))
+                .map { (it * sampleRate).roundToLong() / sampleRate }.distinct().sorted()
+        val out = blendTimes(times(outTimes, outTracked, approach))
+        val inbound = blendTimes(times(inTimes, inTracked, hold))
         val outResidual = (outTracked[release] ?: outNominal(release)) - outNominal(release)
         val inResidual = (inTracked[release] ?: inNominal(release)) - inNominal(release)
         return DeckKnots(
