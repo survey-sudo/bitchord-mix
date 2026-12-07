@@ -1,5 +1,9 @@
 package com.music.bitchord.djmix.core.planner
 
+import com.music.bitchord.djmix.core.contracts.AcousticGate
+import com.music.bitchord.djmix.core.contracts.AcousticProbeSource
+import com.music.bitchord.djmix.core.contracts.AcousticVerdict
+import com.music.bitchord.djmix.core.contracts.AcousticVerificationReport
 import com.music.bitchord.djmix.core.contracts.AnalysisLevel
 import com.music.bitchord.djmix.core.contracts.DeckStemRequirement
 import com.music.bitchord.djmix.core.contracts.DeckTarget
@@ -26,21 +30,22 @@ import kotlin.test.assertTrue
 /** The everyday DJ move: a beat-matched phrase blend with a mid-blend bass swap and no stems. */
 class PhraseBlendTest {
     @Test
-    fun knownClashesTransposeOnlyTheIncomingDeckByTheSmallestCompatibleShift() {
+    fun knownClashesSwapMelodyWithoutTransposingEitherDeck() {
         val out = track("a", 124.0)
-        for ((key, expected) in listOf("1B" to 1, "6B" to 2)) {
+        for (key in listOf("1B", "6B", "9B")) {
             val request = PlannerRequest(1, out, track("b", 126.0).copy(keyCamelot = key),
                 djLevel = DjLevel.FESTIVAL, positionMs = 20_000)
             val plan = assertNotNull(PairPlanner.planPortfolio(request, listOf(BuiltInRecipeCatalog.S2)).candidates.firstOrNull {
                 it.choreography?.technique == DjTechnique.PHRASE_BLEND
             }, key)
             assertEquals(0, plan.outgoingPitchSemitones)
-            assertEquals(expected, plan.incomingPitchSemitones)
+            assertEquals(0, plan.incomingPitchSemitones)
+            assertTrue(plan.choreography?.melodySwap == true, key)
         }
     }
 
     @Test
-    fun unreconcilableKeysLeaveNonLayeredFestivalMoves() {
+    fun unreconcilableKeysKeepLayeredFestivalMovesWithMelodySwap() {
         val out = track("a", 124.0)
         val incoming = track("b", 126.0)
         val control = PlannerRequest(1, out, incoming, djLevel = DjLevel.FESTIVAL, positionMs = 20_000)
@@ -51,12 +56,57 @@ class PhraseBlendTest {
         assertTrue(baseline.any { it.choreography?.technique == DjTechnique.PHRASE_BLEND })
         assertTrue(baseline.any { it.choreography?.technique in layered - DjTechnique.PHRASE_BLEND })
         val clash = control.copy(inTrack = incoming.copy(keyCamelot = "9B"))
-        val candidates = PairPlanner.planPortfolio(clash).candidates
-        assertTrue(candidates.isNotEmpty())
-        assertTrue(candidates.none { it.choreography?.technique in layered })
+        val candidates = ClubEnginePlanner.generateCandidates(clash, BuiltInRecipeCatalog.entries).candidates
+        for (technique in baseline.mapNotNull { it.choreography?.technique }.filter { it in layered }.distinct()) {
+            assertTrue(candidates.any { it.choreography?.technique == technique }, technique.name)
+        }
+        assertTrue(candidates.all { it.outgoingPitchSemitones == 0 && it.incomingPitchSemitones == 0 })
+        assertTrue(candidates.filter { it.choreography?.technique in layered }.all { it.choreography?.melodySwap == true })
         val rankerCandidates = MaestroJointRanker.rank(clash, baseline, 10)
         assertTrue(rankerCandidates.isNotEmpty())
-        assertTrue(rankerCandidates.none { it.choreography?.technique in layered })
+        assertTrue(rankerCandidates.any { it.choreography?.technique in layered })
+        assertTrue(rankerCandidates.all { it.outgoingPitchSemitones == 0 && it.incomingPitchSemitones == 0 })
+        assertTrue(rankerCandidates.filter { it.choreography?.technique in layered }.all { it.choreography?.melodySwap == true })
+    }
+
+    @Test
+    fun harmonyQualificationClearsVerificationOnlyWhenPitchOrMelodyChanges() {
+        val request = PlannerRequest(1, track("a", 124.0), track("b", 126.0),
+            djLevel = DjLevel.CLUB, positionMs = 20_000)
+        val plan = assertNotNull(PairPlanner.planPortfolio(request, listOf(BuiltInRecipeCatalog.S2)).winner)
+        assertNotNull(plan.acousticVerification)
+        for (key in listOf("8A", "8B", "9A", "3A")) {
+            val harmony = assertNotNull(LayeringHarmony.forPair(request.copy(inTrack = request.inTrack.copy(keyCamelot = key))))
+            assertEquals(plan, harmony.qualify(plan), key)
+            val unshifted = harmony.qualify(plan.copy(outgoingPitchSemitones = 1, incomingPitchSemitones = -2))
+            assertEquals(plan.copy(acousticVerification = null), unshifted, key)
+        }
+        val clash = assertNotNull(LayeringHarmony.forPair(request.copy(inTrack = request.inTrack.copy(keyCamelot = "9B"))))
+        val swapped = clash.qualify(plan)
+        assertEquals(0, swapped.outgoingPitchSemitones)
+        assertEquals(0, swapped.incomingPitchSemitones)
+        assertTrue(swapped.choreography?.melodySwap == true)
+        assertNull(swapped.acousticVerification)
+        val verified = swapped.copy(acousticVerification = plan.acousticVerification)
+        assertEquals(verified, clash.qualify(verified))
+    }
+
+    @Test
+    fun harmonyRepairSwapsMelodyEvenWhenTranspositionWouldReduceRoughness() {
+        val request = PlannerRequest(1, track("a", 124.0), track("b", 126.0),
+            djLevel = DjLevel.CLUB, positionMs = 20_000)
+        val plan = assertNotNull(ClubEnginePlanner.generateCandidates(request, listOf(BuiltInRecipeCatalog.S2)).candidates
+            .firstOrNull { it.choreography?.technique == DjTechnique.PHRASE_BLEND })
+        val clashing = request.copy(
+            outTrack = request.outTrack.copy(perBeatChroma = List(request.outTrack.beatsMs.size) { List(12) { if (it == 0) 1f else 0f } }),
+            inTrack = request.inTrack.copy(perBeatChroma = List(request.inTrack.beatsMs.size) { List(12) { if (it == 1) 1f else 0f } }),
+        )
+        val report = AcousticVerificationReport(mapOf(AcousticGate.G6_HARMONY to false), emptyMap(),
+            AcousticProbeSource.CUSTOM, verdict = AcousticVerdict.FAILED)
+        val repaired = assertNotNull(ArchetypeChoreographer.repair(clashing, plan, report, mutableListOf()))
+        assertEquals(0, repaired.outgoingPitchSemitones)
+        assertEquals(0, repaired.incomingPitchSemitones)
+        assertTrue(repaired.choreography?.melodySwap == true)
     }
 
     @Test

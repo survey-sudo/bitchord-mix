@@ -64,8 +64,8 @@ internal object MaestroJointRanker {
             .distinctBy { plan ->
                 listOf(plan.recipeId, plan.choreography, plan.frozenExitMs, plan.frozenEntryMs, plan.overlapDurationMs)
             }
-            .mapNotNull { plan ->
-                if (keys == null) plan else keys.qualify(plan).also { if (it == null) trace?.reject(plan, "key-clash") }
+            .map { plan ->
+                keys?.qualify(plan) ?: plan
             }
             .map { plan ->
                 if (plan.acousticVerification == null) AcousticMixVerifier.verifyWithRepair(request, plan) else plan
@@ -73,7 +73,10 @@ internal object MaestroJointRanker {
             .filter { plan ->
                 val decision = NativeSessionAdmissionDecision.of(plan.acousticVerification)
                 if (!decision.admitted) trace?.reject(plan, PlanTrace.verifierCause(decision))
-                val harmonySafe = plan.acousticVerification?.gates?.get(AcousticGate.G6_HARMONY) != false
+                // A clash the plan already handles by carving A's melody (vc94's answer) is a
+                // ranking cost (harmony score), not a veto: the simulated roughness ignores the carve.
+                val harmonySafe = plan.acousticVerification?.gates?.get(AcousticGate.G6_HARMONY) != false ||
+                    plan.choreography?.melodySwap == true
                 val simulationSafe = plan.acousticVerification?.let {
                     it.source != AcousticProbeSource.ENVELOPE_SIMULATION || it.verdict != AcousticVerdict.FAILED
                 } ?: true

@@ -28,17 +28,6 @@ object ArchetypeChoreographer {
         }
     }
 
-    private fun bestPitch(request: PlannerRequest, plan: TransitionPlanV1): Int {
-        val baseline = averageRoughness(request, plan) ?: return 0
-        return listOf(-1, 1, -2, 2).mapNotNull { shift ->
-            averageRoughness(request, plan.copy(outgoingPitchSemitones = shift))?.let { shift to it }
-        }.minByOrNull { it.second }?.takeIf { it.second < baseline - .15 }?.first ?: 0
-    }
-
-    private fun averageRoughness(request: PlannerRequest, plan: TransitionPlanV1): Double? =
-        ((plan.approachMs.toLong()) until plan.overlapDurationMs step TrackSignalOps.beatDurationMs(request.inTrack))
-            .mapNotNull { acousticRoughness(request, plan, it.toDouble()) }.takeIf { it.isNotEmpty() }?.average()
-
     internal fun repair(
         request: PlannerRequest,
         plan: TransitionPlanV1,
@@ -132,15 +121,9 @@ object ArchetypeChoreographer {
             }
         }
         if (report.gates[AcousticGate.G6_HARMONY] == false) {
-            val shift = bestPitch(request, candidate)
-            if (shift != 0 && shift != candidate.outgoingPitchSemitones) {
-                candidate = candidate.copy(outgoingPitchSemitones = shift)
-                actions += "G6: nudged outgoing pitch by $shift semitones"
-            } else {
-                move = move.copy(melodySwap = true)
-                candidate = candidate.copy(recipeParams = candidate.recipeParams + ("clubEngine" to 1.0))
-                actions += "G6: Melody Swap; carved outgoing other and LR4 high-mid above 650 Hz"
-            }
+            move = move.copy(melodySwap = true)
+            candidate = candidate.copy(recipeParams = candidate.recipeParams + ("clubEngine" to 1.0))
+            actions += "G6: Melody Swap; carved outgoing other and LR4 high-mid above 650 Hz"
         }
         return candidate.copy(choreography = move).takeIf { it != plan }
     }

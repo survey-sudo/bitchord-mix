@@ -111,11 +111,7 @@ internal object ClubEnginePlanner {
                         ?: place(request, recipe, move, fading, rejected, compact = true, gates = gates)
                         ?: break
                     rejected += plan.frozenExitMs to plan.frozenEntryMs
-                    val qualified = if (keys == null) plan else keys.qualify(plan)
-                    if (qualified == null) {
-                        why.reject(technique, "key-clash")
-                        break
-                    }
+                    val qualified = keys?.qualify(plan) ?: plan
                     add(qualified.copy(tasteAdjustment = PairPlanner.tasteAdjustment(request, id)))
                 }
             }.also { placed ->
@@ -145,7 +141,7 @@ internal object ClubEnginePlanner {
         }
         val placed = place(request, recipe, move, fadingStart(request.outTrack)) ?: return null
         val keys = LayeringHarmony.forPair(request)
-        return if (keys == null) placed else keys.qualify(placed)
+        return keys?.qualify(placed) ?: placed
     }
 
     private fun place(request: PlannerRequest, recipe: RecipeCatalogEntry, move: Vc108Choreography, fading: Long?,
@@ -527,10 +523,8 @@ internal object ClubEnginePlanner {
         if (move.technique == DjTechnique.BASS_TRADE && bassEdges.isEmpty()) return null
         return plan.copy(requiredStems = stemTargets,
             recipeParams = plan.recipeParams + (vocalEntry?.let { mapOf("vocalEntrySec" to it / 1000.0) } ?: emptyMap()),
-            outgoingPitchSemitones = harmony?.bestShiftSemitones?.takeIf {
-            !harmony.recommendMelodySwap
-        } ?: 0, choreography = move.copy(bassSwap = bassEdges.isNotEmpty(), bassEdges = bassEdges,
-            melodySwap = harmony?.recommendMelodySwap ?: run {
+            outgoingPitchSemitones = 0, choreography = move.copy(bassSwap = bassEdges.isNotEmpty(), bassEdges = bassEdges,
+            melodySwap = harmony?.let { it.recommendMelodySwap || it.bestShiftSemitones != 0 } ?: run {
                 val a = CamelotKey.parse(out.keyCamelot)
                 val b = CamelotKey.parse(incoming.keyCamelot)
                 a != null && b != null && a.compatibilityScore(b) < .5

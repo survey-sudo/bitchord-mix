@@ -174,16 +174,13 @@ internal class LayeringHarmony private constructor(
     val outgoing: CamelotKey,
     val incoming: CamelotKey,
 ) {
-    private val shift = listOf(0, -1, 1, -2, 2).filter { outgoing.isLayerCompatible(incoming.transpose(it)) }
-        .minWithOrNull(compareBy<Int> { abs(it) }.thenByDescending { outgoing.compatibilityScore(incoming.transpose(it)) })
-
-    fun qualify(plan: TransitionPlanV1): TransitionPlanV1? {
+    fun qualify(plan: TransitionPlanV1): TransitionPlanV1 {
         val move = plan.choreography ?: return plan
         if (move.technique !in layered && move.technique.signatureMove !in layered) return plan
-        val incomingShift = shift ?: return null
-        if (plan.outgoingPitchSemitones == 0 && plan.incomingPitchSemitones == incomingShift) return plan
-        return plan.copy(outgoingPitchSemitones = 0, incomingPitchSemitones = incomingShift, acousticVerification = null,
-            choreography = move.copy(melodySwap = move.melodySwap || plan.outgoingPitchSemitones != 0))
+        val melodySwap = move.melodySwap || !outgoing.isLayerCompatible(incoming)
+        if (plan.outgoingPitchSemitones == 0 && plan.incomingPitchSemitones == 0 && move.melodySwap == melodySwap) return plan
+        return plan.copy(outgoingPitchSemitones = 0, incomingPitchSemitones = 0, acousticVerification = null,
+            choreography = move.copy(melodySwap = melodySwap))
     }
 
     companion object {

@@ -74,7 +74,7 @@ class PocketPairPlannerTest {
     }
 
     @Test
-    fun localChromaClashUsesPitchOrMelodySwapAtEveryEnergy() {
+    fun localChromaClashUsesMelodySwapWithoutPitchAtEveryEnergy() {
         val barCount = 90
         val outTrack = makeTrack(
             id = "clash-out",
@@ -87,7 +87,7 @@ class PocketPairPlannerTest {
             barChroma12 = List(barCount) { chromaFSharp() },
         )
 
-        // With 4-stems available at CLUB, C1 (Drum swap) solves the key clash.
+        // With stems available at CLUB, carve the clashing melody instead of transposing it.
         val stemmedPlan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(
             PairPlanner.plan(
                 PlannerRequest(
@@ -100,7 +100,9 @@ class PocketPairPlannerTest {
                 ),
             ),
         ).value
-        assertTrue(stemmedPlan.choreography?.melodySwap == true || stemmedPlan.outgoingPitchSemitones in -2..2 && stemmedPlan.outgoingPitchSemitones != 0)
+        assertTrue(stemmedPlan.choreography?.melodySwap == true)
+        assertEquals(0, stemmedPlan.outgoingPitchSemitones)
+        assertEquals(0, stemmedPlan.incomingPitchSemitones)
 
         // Quiet energy still uses the unified engine: solve the clash without hard echo-out.
         val noStemSubtle = assertIs<MixOutcome.Ok<TransitionPlanV1>>(
@@ -115,11 +117,12 @@ class PocketPairPlannerTest {
                 ),
             ),
         ).value
-        assertTrue(noStemSubtle.choreography?.melodySwap == true ||
-            noStemSubtle.outgoingPitchSemitones in -2..2 && noStemSubtle.outgoingPitchSemitones != 0)
+        assertTrue(noStemSubtle.choreography?.melodySwap == true)
+        assertEquals(0, noStemSubtle.outgoingPitchSemitones)
+        assertEquals(0, noStemSubtle.incomingPitchSemitones)
         assertTrue(noStemSubtle.recipeId != "S4")
 
-        // Without stems at CLUB, S4 or C2 solves the key clash (never unfiltered harmonic blends).
+        // Without stems at CLUB, the existing filter carve handles the same clash.
         val noStemClub = assertIs<MixOutcome.Ok<TransitionPlanV1>>(
             PairPlanner.plan(
                 PlannerRequest(
@@ -132,12 +135,9 @@ class PocketPairPlannerTest {
                 ),
             ),
         ).value
-        // vc103: unbeatmatched C2 is hard-banned on beatmatchable CLUB pairs; the
-        // beat-locked C1 echo no-stem variant (or S4 echo-out) handles the clash.
-        assertTrue(
-            noStemClub.choreography?.melodySwap == true || noStemClub.outgoingPitchSemitones in -2..2 && noStemClub.outgoingPitchSemitones != 0,
-            "Club must shift or swap its clashing melody",
-        )
+        assertTrue(noStemClub.choreography?.melodySwap == true, "Club must swap its clashing melody")
+        assertEquals(0, noStemClub.outgoingPitchSemitones)
+        assertEquals(0, noStemClub.incomingPitchSemitones)
     }
 
     @Test
