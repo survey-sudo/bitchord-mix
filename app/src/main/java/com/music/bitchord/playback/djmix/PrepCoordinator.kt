@@ -494,13 +494,24 @@ internal class PrepCoordinator(
                 is MixState.LastResort -> true
                 else -> pair.useNoStemVariant
             }
+            var armRefusal: String? = null
             val session = preparer.consumePreparedSession(currentItem.mediaId, nextItem.mediaId, generation, wantNoStem,
                 expectedPlanId = pair.transitionPlanV1?.planId)
                 ?: preparer.consumePreparedSession(currentItem.mediaId, nextItem.mediaId, generation, !wantNoStem,
                     expectedPlanId = pair.transitionPlanV1?.planId)
                 ?: loopSession?.takeIf { it.preparationGeneration == generation }
-                ?: preparer.prepareRenderer(pair, useNoStemVariant = wantNoStem)
+                ?: preparer.prepareRenderer(pair, useNoStemVariant = wantNoStem, onRefusal = { armRefusal = it })
             if (session == null) {
+                // "session" is the verified native renderer, not the listening/analysis session.
+                // Keep the wire reason stable, but retain the actual refusal for the next flag.
+                AutomixTelemetry.event("mix.arm.session_missing", mapOf(
+                    "generation" to generation, "planId" to planId,
+                    "pairGeneration" to pair.generation, "pairPlanId" to pair.transitionPlanV1?.planId,
+                    "prepState" to pair.state.name, "preparedPresent" to (pair.preparedSession != null),
+                    "preparedNoStem" to pair.preparedSessionNoStem, "wantedNoStem" to wantNoStem,
+                    "outPcmPresent" to (pair.outRegion != null), "inPcmPresent" to (pair.inRegion != null),
+                    "refusal" to (armRefusal ?: "prepared_renderer_not_claimable"),
+                ))
                 mixExecutor.dispatch(
                     MixEvent.RendererError(
                         FailureKind.RENDERER_PREPARE_ERROR,

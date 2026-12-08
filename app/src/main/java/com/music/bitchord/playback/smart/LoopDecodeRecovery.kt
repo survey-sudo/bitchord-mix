@@ -2,7 +2,7 @@ package com.music.bitchord.playback.smart
 
 /**
  * A failed cached read belongs to a byte snapshot, not a track/session. Repeating it
- * cannot improve the result; use playback's cache+upstream path until bytes change.
+ * cannot improve the result; use a fresh canonical upstream reader until bytes change.
  * No PCM/null is cached here, and cancellation must never poison a future attempt.
  */
 internal class LoopDecodeRecovery(private val maxEntries: Int = 64) {
@@ -35,10 +35,29 @@ internal class LoopDecodeRecovery(private val maxEntries: Int = 64) {
                 }
             }
         }
-        // A fresh resolving reader can fetch a hole even while the prefetch writer
-        // owns it; no identical twelve-second cache-only wait on every PCM retry.
+        // Each alternate attempt owns a fresh upstream-only source, never the failed cached
+        // reader. Do not retain upstream null: transient transport/codec pressure can recover
+        // without a disk change, and the pair lifecycle already bounds how many tries run.
         return streaming().takeUnless { shouldAbort() }
     }
 
-    @Synchronized fun clear() = failedSnapshots.clear()
+    @Synchronized fun clear() {
+        failedSnapshots.clear()
+    }
+}
+
+
+/** A non-null partial decoder result is still a miss for an exact prepared deck window. */
+internal fun loopPcmCovers(
+    requestedFrom: Double,
+    requestedTo: Double,
+    decodedFrom: Double,
+    frames: Int,
+    sampleRate: Double,
+): Boolean {
+    if (!requestedFrom.isFinite() || !requestedTo.isFinite() || !decodedFrom.isFinite() ||
+        !sampleRate.isFinite() || sampleRate <= 0.0 || frames <= 0 || requestedTo <= requestedFrom) return false
+    val halfFrame = 0.5 / sampleRate
+    return decodedFrom <= requestedFrom + halfFrame &&
+        decodedFrom + frames / sampleRate >= requestedTo - halfFrame
 }

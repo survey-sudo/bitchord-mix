@@ -13,6 +13,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -39,12 +40,36 @@ fun MixEnergySlider(
     var dragged by remember(shownEnergy, auto) { mutableStateOf(false) }
     val value = preview.roundToInt().coerceIn(0, 100)
     Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text("Mix Energy", style = MaterialTheme.typography.titleSmall)
-            Text(if (auto && !dragged) effectiveEnergy?.let { "Auto · ${mixEnergyLabel(it)} · $it" } ?: "Auto · Matching songs"
-                else "${mixEnergyLabel(value)} · $value", style = MaterialTheme.typography.labelLarge)
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("Mix Energy", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    text = if (auto && !dragged) {
+                        effectiveEnergy?.let { "Auto · ${mixEnergyLabel(it)} · $it" } ?: "Auto · Matching songs"
+                    } else {
+                        "${mixEnergyLabel(value)} · $value"
+                    },
+                    style = MaterialTheme.typography.labelLarge,
+                )
+            }
+            if (onAuto != null && !auto) {
+                TextButton(
+                    onClick = {
+                        haptics.play(Haptic.Select)
+                        onAuto()
+                    },
+                    modifier = Modifier.semantics {
+                        contentDescription = "Reset Mix Energy to Auto"
+                    },
+                ) {
+                    Text("Auto")
+                }
+            }
         }
-        if (onAuto != null && !auto) TextButton(onClick = onAuto) { Text("Use Auto") }
         Slider(
             value = preview,
             onValueChange = {
