@@ -31,13 +31,14 @@ import kotlin.test.assertTrue
 class MoveExecutionSafetyTest {
     private fun curves(technique: DjTechnique, release: Double = 32.0, hold: Double = 2.0,
         beatMatched: Boolean = technique != DjTechnique.DUB_ECHO_FREEZE,
-        strikeSec: Double = release / 2.0, liftDb: Double = 0.0): ClubEngineCurves {
+        strikeSec: Double = release / 2.0, liftDb: Double = 0.0,
+        nativeDrop: Boolean = technique in setOf(DjTechnique.DROP_SWAP, DjTechnique.RISER_BUILD_DROP, DjTechnique.DUB_ECHO_FREEZE)): ClubEngineCurves {
         val fixture = CanonicalFixture(release = release, hold = hold)
         val recipe = assertNotNull(RecipeRegistry.builtIn(technique.trueDjRecipeId))
         val base = fixture.plan(recipe, DjLevel.FESTIVAL)
         val move = Vc108Choreography(technique, beatMatched = beatMatched, bassSwap = true,
             harmonicWash = technique == DjTechnique.DUB_ECHO_FREEZE,
-            nativeDrop = technique in setOf(DjTechnique.DROP_SWAP, DjTechnique.RISER_BUILD_DROP, DjTechnique.DUB_ECHO_FREEZE))
+            nativeDrop = nativeDrop)
         val plan = base.copy(swapDownbeatMs = base.frozenExitMs + (strikeSec * 1000.0).roundToLong(),
             choreography = move,
             recipeParams = base.recipeParams + ("clubEngine" to 1.0) + ("incomingHoldSec" to hold) + (ARRIVAL_LIFT_DB to liftDb))
@@ -241,7 +242,7 @@ class MoveExecutionSafetyTest {
 
     @Test
     fun beatMatchedDropSwapAndDoubleDropTeaseIncomingBeforeStrikeWithoutSubBassClash() {
-        val dropSwap = curves(DjTechnique.DROP_SWAP, release = 16.0, hold = 0.0, strikeSec = 10.0)
+        val dropSwap = curves(DjTechnique.DROP_SWAP, release = 16.0, hold = 0.0, strikeSec = 10.0, nativeDrop = false)
         val dsIn = dropSwap.fader(DeckTarget.IN)
         val dsOut = dropSwap.fader(DeckTarget.OUT)
         val dsLpf = assertNotNull(dropSwap.filterLane(DeckTarget.IN))
