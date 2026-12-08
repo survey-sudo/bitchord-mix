@@ -34,8 +34,9 @@ internal val DjTechnique.isStemDependentMove: Boolean
 
 /** Ranks qualified candidates from every planner family against the same song-level evidence. */
 internal object MaestroJointRanker {
+    /** Moves whose B arrives at the strike. HARMONIC_RISER already layers B in from its hold, so it is not charged. */
     private val ARRIVAL_MOVES = setOf(DjTechnique.DROP_SWAP, DjTechnique.DOUBLE_DROP, DjTechnique.RISER_BUILD_DROP,
-        DjTechnique.HARMONIC_RISER, DjTechnique.LOOP_ROLL_DROP_SLAM, DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE)
+        DjTechnique.LOOP_ROLL_DROP_SLAM, DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE)
 
     /** Score margin within which a recent trick is filtered for variety; beyond this, the stronger fit wins. */
     private const val VARIETY_SCORE_TOLERANCE = 0.06

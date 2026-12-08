@@ -83,9 +83,12 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     /**
      * When B lands well above A, B's own pre-drop material rises and opens under A over
      * the last bars, so the energy builds into the drop instead of stepping at it.
-     * Double drops (A is at its own drop) and hook teases keep their gestures.
+     * Double drops (A is at its own drop) and hook teases keep their gestures. Only drop
+     * arrivals build: [arrivalContinuity] is also true for native-rate moves (bed, dub echo,
+     * muffle open...) whose fader may not use the arrival branch, and a filter that opens
+     * without its fader would change them for no reason.
      */
-    private val buildStart: Double? = if (!arrivalContinuity || climb <= 0f || doubleDrop || hookTease ||
+    private val buildStart: Double? = if (!arrivalContinuity || !dropArrival || climb <= 0f || doubleDrop || hookTease ||
         arrivalPreGain <= 0f) null else maxOf(audibleStart + beat, secondStage, strike - 16 * beat)
         .takeIf { arrivalStart - it >= 2 * beat }
     private val buildGain = arrivalPreGain + (.55f - arrivalPreGain) * climb
