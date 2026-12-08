@@ -158,8 +158,9 @@ class StemMissLifecycleTest {
                 choreography = Vc108Choreography(DjTechnique.STEM_MASHUP_VOCAL_OVER, beatMatched = true),
             )
             original = requireNotNull(selector.buildConcreteFromPlanV1(frozen, input, 240.0, 240.0)).let {
-                // Make the compiler genuinely refuse this frozen value; no policy/exclusion changes.
-                if (refuseDryCompile) it.copy(frozenRecipe = recipe.copy(lengthOptionsBars = emptyList())) else it
+                // Make the compiler genuinely refuse this frozen value (its own frozen_recipe_id_mismatch
+                // check); RecipeV2's constructor rejects malformed values before any compile.
+                if (refuseDryCompile) it.copy(frozenRecipe = recipe.copy(id = "${recipe.id}-refused")) else it
             }
             assertNotNull(original.plan)
             return original
