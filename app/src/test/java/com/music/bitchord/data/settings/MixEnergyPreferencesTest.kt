@@ -34,6 +34,23 @@ class MixEnergyPreferencesTest {
         assertEquals(MixEnergyMode.AUTO, MixEnergyPreferences.readMode(restored.prefs))
     }
 
+    @Test fun autoResetRestoresFreshInstallModeAtEveryManualDialValue() {
+        val freshInstallMode = MixEnergyPreferences.readMode(Preferences(emptyMap()).prefs)
+        assertEquals(MixEnergyMode.AUTO, freshInstallMode)
+        for (energy in 0..100) {
+            val store = Preferences(emptyMap())
+            MixEnergyPreferences.write(store.prefs, energy)
+            assertEquals(MixEnergyMode.MANUAL, MixEnergyPreferences.readMode(store.prefs))
+
+            MixEnergyPreferences.writeMode(store.prefs, MixEnergyMode.AUTO)
+
+            assertEquals(freshInstallMode, MixEnergyPreferences.readMode(store.prefs))
+            val reloaded = Preferences(store.values.toMap())
+            assertEquals(freshInstallMode, MixEnergyPreferences.readMode(reloaded.prefs))
+            assertEquals("Auto is a mode reset, not a fixed energy", energy, MixEnergyPreferences.read(reloaded.prefs))
+        }
+    }
+
     @Test fun legacyBackupsMigrateIdempotentlyWithDefaultPreserved() {
         for ((level, expected) in listOf(null to 0, "SUBTLE" to 0, "CLUB" to 50, "FESTIVAL" to 100, "invalid" to 0)) {
             val store = Preferences(level?.let { mapOf(MixEnergyPreferences.LEGACY_LEVEL to it) }.orEmpty())
