@@ -34,20 +34,36 @@ internal val DjTechnique.isStemDependentMove: Boolean
 
 /** Ranks qualified candidates from every planner family against the same song-level evidence. */
 internal object MaestroJointRanker {
+    private val ARRIVAL_MOVES = setOf(DjTechnique.DROP_SWAP, DjTechnique.DOUBLE_DROP, DjTechnique.RISER_BUILD_DROP,
+        DjTechnique.HARMONIC_RISER, DjTechnique.LOOP_ROLL_DROP_SLAM, DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE)
+
     /** Score margin within which a recent trick is filtered for variety; beyond this, the stronger fit wins. */
     private const val VARIETY_SCORE_TOLERANCE = 0.06
 
-    private data class CandidateScore(val total: Double, val fit: Double)
+    internal data class CandidateScore(val total: Double, val fit: Double, val parts: Map<String, Double> = emptyMap())
 
     /** [trace], when given, only records why a candidate was dropped; it never changes what is kept. */
     fun rank(request: PlannerRequest, candidates: List<TransitionPlanV1>, limit: Int,
         trace: PlanTrace? = null): List<TransitionPlanV1> {
         if (candidates.isEmpty() || limit <= 0) return emptyList()
         val recent = AcousticMixVerifier.recentSignatures(request)
+        val ranked = scored(request, candidates, trace)
+        val distinct = ranked.distinctBy { it.first.choreography?.technique?.signatureMove }
+        val bestFreshFit = distinct.filter { (plan, _) -> plan.choreography?.technique?.signatureMove !in recent }
+            .maxOfOrNull { it.second.fit } ?: Double.NEGATIVE_INFINITY
+        return distinct.filterNot { (plan, candidateScore) ->
+            plan.choreography?.technique?.signatureMove in recent &&
+                candidateScore.fit - bestFreshFit <= VARIETY_SCORE_TOLERANCE
+        }.ifEmpty { distinct }.take(limit).map { it.first }
+    }
+
+    /** Every admitted candidate with its score, best first (no variety filter). */
+    internal fun scored(request: PlannerRequest, candidates: List<TransitionPlanV1>,
+        trace: PlanTrace? = null): List<Pair<TransitionPlanV1, CandidateScore>> {
         val keys = LayeringHarmony.forPair(request)
         val incomingArrivals = TrackSignalOps.musicalArrivals(request.inTrack)
         val outgoingBuildEnds = TrackSignalOps.effectiveBuilds(request.outTrack).map { it.endMs }
-        val ranked = candidates.asSequence()
+        return candidates.asSequence()
             .filter { plan ->
                 val dropped = if (plan.recipeId in request.excludedRecipeIds) "excluded" else
                     ForbiddenFxGuard.transitionRefusal(plan.recipeId, plan.choreography?.technique)
@@ -93,13 +109,6 @@ internal object MaestroJointRanker {
             .sortedWith(compareByDescending<Pair<TransitionPlanV1, CandidateScore>> { it.second.total }
                 .thenByDescending { it.first.overlapDurationMs })
             .toList()
-        val distinct = ranked.distinctBy { it.first.choreography?.technique?.signatureMove }
-        val bestFreshFit = distinct.filter { (plan, _) -> plan.choreography?.technique?.signatureMove !in recent }
-            .maxOfOrNull { it.second.fit } ?: Double.NEGATIVE_INFINITY
-        return distinct.filterNot { (plan, candidateScore) ->
-            plan.choreography?.technique?.signatureMove in recent &&
-                candidateScore.fit - bestFreshFit <= VARIETY_SCORE_TOLERANCE
-        }.ifEmpty { distinct }.take(limit).map { it.first }
     }
 
     private fun score(request: PlannerRequest, plan: TransitionPlanV1, keys: LayeringHarmony?,
@@ -191,15 +200,26 @@ internal object MaestroJointRanker {
             abs(it.startMs - plan.frozenEntryMs) <= 40 && it.energy >= .60f &&
                 (TrackSignalOps.vocalAtMs(incoming, it.startMs) ?: 0f) < .4f
         }
+        // An arrival that lands far above A's last bar is a jump-scare (mellow A into a
+        // loud drop) unless A's own build resolves there. The curves build into what
+        // remains; this keeps the move for pairs whose energy actually meets.
+        val lift = plan.recipeParams[MusicalEventAlignment.ARRIVAL_LIFT_DB]
+        val unearnedLift = if (move in ARRIVAL_MOVES && lift != null && lift.isFinite() && !resolvesBuild)
+            (.025 * (lift - 5.0)).coerceIn(0.0, .20) else 0.0
         val fit = acoustic * .30 + phraseFit * .18 + vocalProtection * .20 + harmony * .12 +
             energyContinuity * .10 + tempoFit * .10 + songFit +
-            plan.tasteAdjustment - compactPenalty - entryCost +
+            plan.tasteAdjustment - compactPenalty - entryCost - unearnedLift +
             if (cleanSectionArrival || landsOnDrop && resolvesBuild) .06 else 0.0
         val earnedPeak = landsOnDrop || (move == DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE) ||
             (move == DjTechnique.LOOP_ROLL_DROP_SLAM && choreography.nativeDrop) ||
             ((move?.isStemDependentMove == true || move == DjTechnique.GROOVE_TRADE) && plan.requiredStems.isNotEmpty())
         val repeatedBlend = request.recentTechniques.lastOrNull() == DjTechnique.PHRASE_BLEND
-        return CandidateScore(total = fit + styleTilt(request.mixEnergy, move, earnedPeak, repeatedBlend), fit = fit)
+        val tilt = styleTilt(request.mixEnergy, move, earnedPeak, repeatedBlend)
+        return CandidateScore(total = fit + tilt, fit = fit, parts = mapOf(
+            "acoustic" to acoustic, "phrase" to phraseFit, "vocal" to vocalProtection, "harmony" to harmony,
+            "energy" to energyContinuity, "tempo" to tempoFit, "song" to songFit, "compact" to -compactPenalty,
+            "entry" to -entryCost, "lift" to (lift ?: Double.NaN), "liftCost" to -unearnedLift, "tilt" to tilt,
+            "overlapBars" to plan.overlapDurationMs / outBar.toDouble()))
     }
 
     internal fun styleTilt(energy: Int, move: DjTechnique?, earnedPeak: Boolean, repeatedBlend: Boolean = false): Double {
