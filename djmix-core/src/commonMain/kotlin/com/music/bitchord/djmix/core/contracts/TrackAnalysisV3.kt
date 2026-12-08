@@ -164,6 +164,8 @@ data class TrackAnalysisV3(
      * [integratedLufs], so a quiet intro cannot be mistaken for the chorus level.
      */
     val loudSectionP90Lufs: Float = integratedLufs,
+    /** Genuine pre-downbeat pickup onset; null means no detected anacrusis (0 is valid). */
+    val pickupTimeMs: Long? = null,
 ) {
     init {
         require(schema == 3) { "TrackAnalysisV3 requires schema == 3, got $schema" }

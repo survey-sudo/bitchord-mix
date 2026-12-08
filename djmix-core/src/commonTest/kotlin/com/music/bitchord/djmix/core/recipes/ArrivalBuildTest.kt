@@ -9,6 +9,7 @@ import com.music.bitchord.djmix.core.contracts.RecipeV2
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.contracts.TransitionScriptV1
 import com.music.bitchord.djmix.core.contracts.Vc108Choreography
+import com.music.bitchord.djmix.core.contracts.Vc109LaneKind
 import com.music.bitchord.djmix.core.planner.MusicalEventAlignment
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -75,7 +76,7 @@ class ArrivalBuildTest {
 
     @Test
     fun aLoudLandingBuildsBIntoTheDropInsteadOfSteppingAtTheStrike() {
-        for (technique in listOf(DjTechnique.DROP_SWAP, DjTechnique.RISER_BUILD_DROP)) {
+        for (technique in listOf(DjTechnique.DROP_SWAP)) {
             val level = curves(plan(technique, null))
             val planned = plan(technique, 11.0)
             val built = curves(planned)
@@ -117,6 +118,25 @@ class ArrivalBuildTest {
             val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(compiled, "$technique: $compiled").value
             assertIs<MixOutcome.Ok<TransitionScriptV1>>(ScriptExecutionGuard.validateFrozen(script, planned), "$technique")
         }
+    }
+
+    @Test
+    fun riserBuildDropUsesItsRiserInsteadOfBuildingTheFullIncomingSongUnderA() {
+        val unmeasured = curves(plan(DjTechnique.RISER_BUILD_DROP, null))
+        val loudLanding = curves(plan(DjTechnique.RISER_BUILD_DROP, 11.0))
+        assertSameCurves(unmeasured, loudLanding, "RISER_BUILD_DROP")
+        val lane = loudLanding.rackLanes(DeckTarget.OUT).single {
+            it.kind == Vc109LaneKind.HARMONIC_RISER_LEVEL
+        }
+        assertTrue(lane.values.max() > .1f, "the riser itself still builds audibly")
+    }
+
+    @Test
+    fun beatMatchedLoopRollKeepsItsIncomingBedWhateverTheArrivalLift() {
+        val move = Vc108Choreography(DjTechnique.LOOP_ROLL_DROP_SLAM, beatMatched = true, nativeDrop = false)
+        val level = curves(plan(DjTechnique.LOOP_ROLL_DROP_SLAM, null, move))
+        val loudLanding = curves(plan(DjTechnique.LOOP_ROLL_DROP_SLAM, 12.0, move))
+        assertSameCurves(level, loudLanding, "LOOP_ROLL_DROP_SLAM")
     }
 
     @Test

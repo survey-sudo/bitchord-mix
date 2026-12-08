@@ -11,7 +11,6 @@ import com.music.bitchord.djmix.core.contracts.RecipeV2
 import com.music.bitchord.djmix.core.contracts.ScriptFxParams
 import com.music.bitchord.djmix.core.contracts.TransitionScriptV1
 import com.music.bitchord.djmix.core.contracts.Vc108FilterMode
-import com.music.bitchord.djmix.core.contracts.Vc109LaneKind
 import com.music.bitchord.djmix.core.planner.RecipeCatalogEntry
 
 /**
@@ -117,23 +116,20 @@ object ForbiddenFxGuard {
                 }
             ) return "forbidden_legacy_filter"
             if (script.archetypeTechnique != null && rack?.unified != true) return "forbidden_unguarded_rack"
-            if (rack?.unified == true && script.archetypeTechnique != null) {
-                val bands = Vc109LaneKind.entries.filter { it.nativeId in 20..23 }.toSet()
-                val deckHasDsp = mapOf(
-                    DeckTarget.OUT to script.envelopes.any {
-                        it.deck == DeckTarget.OUT && it.kind != EnvelopeKind.GAIN && it.values.distinct().size > 1
-                    },
-                    DeckTarget.IN to script.envelopes.any {
-                        it.deck == DeckTarget.IN && it.kind != EnvelopeKind.GAIN && it.values.distinct().size > 1
-                    },
-                )
-                if (listOf(DeckTarget.OUT to rack.outgoing, DeckTarget.IN to rack.incoming).any { (target, deck) ->
-                        !deck.lanes.map { it.kind }.containsAll(bands) ||
-                            (deck.lanes.count { it.kind in bands && it.values.distinct().size > 1 } < 2 &&
-                                deck.lanes.none { it.kind !in bands && it.values.distinct().size > 1 } &&
-                                deckHasDsp[target] != true)
-                    }) return "forbidden_flat_rack"
+            // A dry floor needs no decorative DSP. A named creative upgrade,
+            // however, must not silently execute as a unity/no-op rack. isFloor
+            // lives on the plan; materialized floors use these dry identities
+            // (or no technique), never a creative move's identity.
+            val dryBlend = script.archetypeTechnique == null || script.archetypeTechnique in setOf(
+                DjTechnique.PHRASE_BLEND, DjTechnique.CLEAN_PHRASE_HANDOVER, DjTechnique.BREATH_CROSSFADE)
+            if (rack?.unified == true && !dryBlend) {
+                val flatDeck = listOf(DeckTarget.OUT to rack.outgoing, DeckTarget.IN to rack.incoming).any { (target, deck) ->
+                    deck.lanes.none { it.values.distinct().size > 1 } &&
+                        script.envelopes.none { it.deck == target && it.kind != EnvelopeKind.GAIN && it.values.distinct().size > 1 }
+                }
+                if (flatDeck) return "forbidden_flat_rack"
             }
+            // Physical lane completeness/ranges remain the execution guard's job.
         }
         script.envelopes.firstOrNull { it.kind in bannedEnvelopeKinds }?.let {
             return "forbidden_effect_lane:brake:${it.deck}"

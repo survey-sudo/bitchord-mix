@@ -858,7 +858,11 @@ object RecipeInterpreter {
             incoming = Vc108DeckConfig(tempoRamp = incomingRamp, vocalMatchDb = move.incomingVocalMatchDb,
                 filterMode = if (curves?.grooveDry == true || curves?.harmonicRiser == true) Vc108FilterMode.HPF
                     else if (curves?.arrivalContinuity == true) Vc108FilterMode.LPF24 else Vc108FilterMode.BYPASS,
-                filterStartHz = if (technique == DjTechnique.HOOK_INTERPOLATION_TEASE) 450f else 700f,
+                filterStartHz = when (technique) {
+                    DjTechnique.HOOK_INTERPOLATION_TEASE -> 450f
+                    DjTechnique.DOUBLE_DROP -> 900f
+                    else -> 700f
+                },
                 filterEndHz = 18000f, filterStartFrame = frame(move.incomingLoopStartMixSec ?: ctxHold(plan)),
                 filterEndFrame = frame(swapSec), filterResonance = .707f,
                 muffleWarmth = if (muffle) 1f else 0f,

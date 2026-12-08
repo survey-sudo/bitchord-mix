@@ -483,11 +483,40 @@ class Djmix24SharedTest {
             TransitionMoves.isConsecutiveAlbumPair("Album", "id", 0, "Album", "id", 1),
             "unknown track numbers must not force gapless",
         )
+        assertFalse(
+            TransitionMoves.isConsecutiveAlbumPair("Greatest Hits", "album-a", 3, "Greatest Hits", "album-b", 4),
+            "same-title releases with distinct album ids are not the same album",
+        )
+        assertTrue(
+            TransitionMoves.isConsecutiveAlbumPair("Album", "id", 9, "Album", "id", 1, 1, 2),
+            "the first track on the next disc follows the prior disc in album order",
+        )
+        assertFalse(
+            TransitionMoves.isConsecutiveAlbumPair("Album", "id", 3, "Album", "id", 4, 1, 2),
+            "track numbering across a disc boundary must restart at one",
+        )
+        assertFalse(
+            TransitionMoves.isConsecutiveAlbumPair("Album", "", 3, "Album", "", 4, albumArtistA = "Artist A", albumArtistB = "Artist B"),
+            "same-title releases by different album artists are distinct when ids are missing",
+        )
         // Planner-level predicate agrees.
         val a = TransitionTrackInfo("a", 180000L, album = "Album", albumId = "id", trackNumber = 3)
         val b = TransitionTrackInfo("b", 180000L, album = "Album", albumId = "id", trackNumber = 4)
         assertTrue(isConsecutiveAlbumPair(a, b))
         val c = TransitionTrackInfo("c", 180000L, album = "Album", albumId = "id", trackNumber = 6)
         assertFalse(isConsecutiveAlbumPair(a, c))
+        val otherRelease = TransitionTrackInfo("other", 180000L, album = "Album", albumId = "other-id", trackNumber = 4)
+        assertFalse(isConsecutiveAlbumPair(a, otherRelease))
+
+        val gapless = planTransition(
+            currentTrack = a,
+            nextTrack = b,
+            currentTime = 179.8,
+            duration = 180.0,
+            mode = CrossfadeMode.SMART,
+            albumSequential = true,
+        )
+        assertEquals(TransitionStyle.GAPLESS, gapless.transitionStyle)
+        assertEquals(0.0, gapless.fadeSeconds, 1e-9, "gapless handoff must not add a fade notch")
     }
 }

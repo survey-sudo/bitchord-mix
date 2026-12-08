@@ -65,8 +65,11 @@ data class TransitionTrackInfo(
     val artist: String = "",
     val album: String = "",
     val albumId: String = "",
-    /** djmix24 Rung 0 guard: 1-based album track number, 0 when unknown. */
+    /** 1-based album track number, 0 when unknown. */
     val trackNumber: Int = 0,
+    val albumArtist: String = "",
+    /** 1-based disc number, 0 when unknown. */
+    val discNumber: Int = 0,
 )
 
 /** How the renderer should execute a planned transition. */
@@ -699,7 +702,7 @@ private fun planTransitionInner(
             markerVisible = true,
             transitionStart = transitionStart,
             transitionEnd = length,
-            fadeSeconds = 0.12,
+            fadeSeconds = 0.0,
             transitionStyle = TransitionStyle.GAPLESS,
             reason = if (started) "same-album-gapless" else "before-gapless-window",
         )

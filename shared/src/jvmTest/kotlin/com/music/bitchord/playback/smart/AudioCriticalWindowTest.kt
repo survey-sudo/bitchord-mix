@@ -58,6 +58,21 @@ class AudioCriticalWindowTest {
         } finally { AudioCriticalWindow.clear(); worker.interrupt(); worker.join(1000) }
     }
 
+    @Test fun renewedOwnerOutlives45SecondsWhileAbandonedOwnerExpires() {
+        val renewed = AudioCriticalWindow.enter("renewed")
+        val abandoned = AudioCriticalWindow.enter("abandoned")
+        try {
+            Thread.sleep(30_000)
+            assertTrue(AudioCriticalWindow.renew(renewed))
+            Thread.sleep(16_000)
+            assertTrue(AudioCriticalWindow.isActive(), "renewed owner should remain active beyond its original 45-second deadline")
+            assertFalse(AudioCriticalWindow.renew(abandoned), "abandoned owner should expire without renewal")
+        } finally {
+            AudioCriticalWindow.exit(renewed)
+            AudioCriticalWindow.exit(abandoned)
+        }
+    }
+
     @Test fun watchdogReleasesLeakedOwner() {
         AudioCriticalWindow.enter("leaked", maxHoldMs = 150)
         val returned = CountDownLatch(1)

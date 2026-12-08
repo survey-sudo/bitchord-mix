@@ -51,7 +51,7 @@ class WholeTrackPipeline(
         val measured = stemVocal?.invoke()
         var presence = measured?.presence
         var execution = AnalysisExecutionEvidence(coverage = "head-tail", vocal = measured?.execution)
-        val vocalWindows: List<CurveWindow>
+        var vocalWindows: List<CurveWindow>
         val levelWindows: List<CurveWindow>
         val allBeats: SeamedBeats
         if (duration <= AnalysisConfig.MAX_WHOLE_MODEL_SECONDS) {
@@ -100,6 +100,18 @@ class WholeTrackPipeline(
                 presence = reconstructed
             }
             levelWindows = regions.mapNotNull { it.levelWindow }
+        }
+        // Match Android's producer before any cache, mask or structure consumer
+        // observes Syvenu's nonzero baseline. Preserve head/tail coverage while
+        // using a single whole-track calibration, not separate window baselines.
+        presence = presence?.let { calibrateHostVocalPresence(it, pcm, sampleRate.toInt()) }
+        presence?.let { calibrated ->
+            vocalWindows = vocalWindows.map { window ->
+                val first = kotlin.math.round(window.startTime * 50.0).toInt().coerceAtLeast(0)
+                CurveWindow(window.startTime, window.frameRate, FloatArray(window.values.size) { offset ->
+                    calibrated.getOrElse(first + offset) { 0f }
+                })
+            }
         }
         val head = AudioMath.beatSide(allBeats, 0.0, headEnd)
         val tail = AudioMath.beatSide(allBeats, tailStart, duration)
@@ -176,3 +188,7 @@ class WholeTrackPipeline(
             vocalWindow = presence?.let { VocalPresence.toCurveWindow(it, startTime = startSeconds) }, levelWindow = inputs.levelWindow)
     }
 }
+
+/** Same PCM RMS gate and adaptive baseline as Android's TrackAnalyzer perception pass. */
+internal fun calibrateHostVocalPresence(raw: FloatArray, pcm: FloatArray, sampleRate: Int): FloatArray =
+    VocalPhraseTracker.calibrateVocalPresence(raw, VocalPhraseTracker.midBandRmsDb(pcm, sampleRate))

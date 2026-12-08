@@ -18,12 +18,71 @@ class AutoMixEnergyTest {
         assertTrue(deriveAutoMixEnergy(mellow, mellow).energy <= 30)
     }
 
-    @Test fun mismatchedPairsFavorIncomingEntryWithoutInventingAPeak() {
+    @Test fun mismatchedPairsBridgeSmoothlyWithoutIncomingJumpscare() {
         val falling = deriveAutoMixEnergy(energetic, mellow).energy
         val rising = deriveAutoMixEnergy(mellow, energetic).energy
-        assertTrue(falling in 25..40)
-        assertTrue(rising in 65..80)
+        assertTrue(falling in 35..52, "falling=$falling")
+        assertTrue(rising in 35..55, "rising=$rising")
+        assertTrue(rising > deriveAutoMixEnergy(mellow, mellow).energy)
         assertTrue(rising < deriveAutoMixEnergy(energetic, energetic).energy)
+    }
+
+    @Test fun chillLaidBackMasterAtMinus16LufsScoresSmoothNotEnergetic() {
+        for (genre in listOf("R&B", "Lo-Fi", "Soul", "Acoustic", "Singer-Songwriter", "Jazz", "Indie", "Chill", null)) {
+            val chill = MixEnergyEvidence(
+                localEnergy = 0.25,
+                wholeTrackEnergy = 0.26,
+                loudnessLufs = -16.0,
+                bass = 0.20,
+                percussion = 0.16,
+                structureConfidence = 0.8,
+                genre = genre,
+                bpm = 85.0,
+            )
+            val decision = deriveAutoMixEnergy(chill, chill)
+            assertTrue(decision.energy in 15..35, "genre=$genre scored ${decision.energy} (${decision.signals})")
+        }
+    }
+
+    @Test fun chillIntoHypeBridgesAnd128BpmClubBangersScoreEnergetic() {
+        val chill = MixEnergyEvidence(
+            localEnergy = 0.24,
+            wholeTrackEnergy = 0.26,
+            loudnessLufs = -16.0,
+            bass = 0.20,
+            percussion = 0.15,
+            structureConfidence = 0.8,
+            genre = "R&B",
+            bpm = 85.0,
+        )
+        val clubBanger = MixEnergyEvidence(
+            localEnergy = 0.86,
+            wholeTrackEnergy = 0.82,
+            loudnessLufs = -8.5,
+            bass = 0.82,
+            percussion = 0.85,
+            structureConfidence = 0.85,
+            genre = "K-Pop",
+            bpm = 128.0,
+        )
+        val bridge = deriveAutoMixEnergy(chill, clubBanger).energy
+        val cooldown = deriveAutoMixEnergy(clubBanger, chill).energy
+        val clubPair = deriveAutoMixEnergy(clubBanger, clubBanger).energy
+        assertTrue(bridge in 35..55, "chill->hype bridge=$bridge")
+        assertTrue(cooldown in 35..52, "hype->chill cooldown=$cooldown")
+        assertTrue(clubPair in 68..88, "128 BPM banger pair=$clubPair")
+    }
+
+    @Test fun realisticLufsAndTempoDriveCalibrationsAndMixedGenreBehavior() {
+        assertEquals(0.15, com.music.bitchord.djmix.core.contracts.lufsToMixEnergy(-22.0), 0.01)
+        assertEquals(0.50, com.music.bitchord.djmix.core.contracts.lufsToMixEnergy(-14.0), 0.01)
+        assertEquals(0.90, com.music.bitchord.djmix.core.contracts.lufsToMixEnergy(-8.0), 0.01)
+        assertTrue(com.music.bitchord.djmix.core.contracts.tempoToMixDrive(85.0) in 0.15..0.30)
+        assertTrue(com.music.bitchord.djmix.core.contracts.tempoToMixDrive(128.0) in 0.70..0.95)
+        val mixed = MixEnergyEvidence(structureConfidence = 0.8, genre = "Indie Rock")
+        assertTrue(deriveAutoMixEnergy(mixed, mixed).signals.contains("genre_unavailable"))
+        val rnb = MixEnergyEvidence(localEnergy = 0.25, wholeTrackEnergy = 0.25, loudnessLufs = -16.0, bass = 0.2, percussion = 0.15, structureConfidence = 0.8, genre = "R&B", bpm = 85.0)
+        assertTrue(deriveAutoMixEnergy(rnb, rnb).signals.contains("metadata_genre"))
     }
 
     @Test fun localEntryMattersMoreThanWholeTrackAndGenre() {

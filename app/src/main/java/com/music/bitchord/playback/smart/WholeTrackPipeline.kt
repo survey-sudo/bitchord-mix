@@ -7,6 +7,7 @@ import android.os.PowerManager
 import android.util.Log
 import androidx.media3.common.util.UnstableApi
 import com.music.bitchord.djmix.core.analysis.PerBeatFeatures
+import com.music.bitchord.djmix.core.analysis.VocalPhraseTracker
 import com.music.bitchord.playback.AudioCache
 import com.music.bitchord.playback.djmix.DjmixHeavyJobLock
 import com.music.bitchord.playback.smart.AudioMath.toGrid
@@ -58,6 +59,15 @@ internal class WholeTrackAudio(
     val onsets: List<Double> = emptyList(),
     val decodeMs: Long = 0L,
 )
+
+/** Mandatory Syvenu output transform, before any curve, mask, map or cache sees it. */
+internal object SyvenuVocalCalibration {
+    fun beforePublication(raw: FloatArray, modelSamples: FloatArray): FloatArray =
+        VocalPhraseTracker.calibrateVocalPresence(
+            raw,
+            VocalPhraseTracker.midBandRmsDb(modelSamples, MelSpectrogram.sampleRate.toInt()),
+        )
+}
 
 /** Source-clock 50 fps vocal power on the same absolute scale as the JVM SCNet adapter. */
 internal object BoundaryVocalCurve {
@@ -280,13 +290,13 @@ internal class WholeTrackPipeline(
         val source = copy.open() ?: throw java.io.IOException("Analysis source unavailable: $trackId")
         val decoded = source.use { AudioDecoder.decodeRegion(it, 0.0, effectiveDuration) { shouldAbort() || yieldOrStopped() } }
             ?: return WholeTrackAudio()
-        val (pcm, _) = decoded
+        val (decodedPcm, actualStart) = decoded
         if (shouldAbort()) return WholeTrackAudio()
         val decodeMs = elapsedNow() - decodeStarted
 
         // A decode that stops early is indistinguishable downstream from trailing silence;
         // refuse rather than publishing false mix-out anchors.
-        val decodedSeconds = if (pcm.sampleRate > 0) pcm.samples.size / pcm.sampleRate else 0.0
+        val decodedSeconds = if (decodedPcm.sampleRate > 0) decodedPcm.samples.size / decodedPcm.sampleRate else 0.0
         if (decodedSeconds < effectiveDuration * MIN_DECODED_FRACTION) {
             Log.w(
                 TAG,
@@ -309,6 +319,10 @@ internal class WholeTrackPipeline(
             return WholeTrackAudio(decodedShort = true)
         }
 
+        // Feature/structure APIs have no offset argument. Re-anchor explicitly so
+        // every derived time (including grid/curves) stays on the source clock.
+        // Completeness above uses real decoded length, not this missing prefix.
+        val pcm = AudioDecoder.atTrackOrigin(decodedPcm, actualStart) ?: return WholeTrackAudio()
         val featureSamples = if (abs(pcm.sampleRate - structRate) > 1.0) {
             TrackFeatures.resample(pcm.samples, pcm.sampleRate, structRate) ?: return WholeTrackAudio()
         } else {
@@ -631,14 +645,7 @@ internal class WholeTrackPipeline(
             if (isStopped()) return WholeTrack(null)
             if (shouldAbort()) return WholeTrack(null, aborted = true)
 
-            presence50fps = spec?.let {
-                synchronized(presenceLock) {
-                    if (yieldOrStopped()) null else {
-                        val inferStarted = elapsedNow()
-                        vocalPresence.track(it, shouldAbort = shouldAbort).also { timings.syvenuMs += elapsedNow() - inferStarted }
-                    }
-                }
-            }
+            presence50fps = spec?.let { inferVocals(it, modelPcm, timings, shouldAbort) }
             if (isStopped()) return WholeTrack(null)
             if (shouldAbort()) return WholeTrack(null, aborted = true)
 
@@ -887,15 +894,9 @@ internal class WholeTrackPipeline(
             }
         }
         if (shouldAbort()) return null
-        val vocalValues = if (includeVocals && spec != null) {
-            synchronized(presenceLock) {
-                if (yieldOrStopped()) null else {
-                    val inferStarted = elapsedNow()
-                    vocalPresence.track(spec, shouldAbort = shouldAbort).also {
-                        timings?.let { it.syvenuMs += elapsedNow() - inferStarted }
-                    }
-                }
-            }
+        val modelSamples = inputs.forModel
+        val vocalValues = if (includeVocals && spec != null && modelSamples != null) {
+            inferVocals(spec, modelSamples, timings, shouldAbort)
         } else {
             null
         }
@@ -917,6 +918,23 @@ internal class WholeTrackPipeline(
                 null
             },
         )
+    }
+
+    /** Whole-track and windowed Syvenu share one pre-publication truth boundary. */
+    private fun inferVocals(
+        spec: MelSpectrogram.Spectrogram,
+        modelSamples: FloatArray,
+        timings: AnalysisStageTimings?,
+        shouldAbort: () -> Boolean,
+    ): FloatArray? {
+        val inferStarted = elapsedNow()
+        val raw = synchronized(presenceLock) {
+            if (yieldOrStopped() || shouldAbort()) null else vocalPresence.track(spec, shouldAbort = shouldAbort)
+        } ?: return null
+        if (shouldAbort() || yieldOrStopped()) return null
+        return SyvenuVocalCalibration.beforePublication(raw, modelSamples).also {
+            timings?.let { it.syvenuMs += elapsedNow() - inferStarted }
+        }
     }
 
     /** Recorded ready-but-empty so a track that cannot be decoded is not retried every tick. */

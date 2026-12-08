@@ -494,13 +494,24 @@ internal class PrepCoordinator(
                 is MixState.LastResort -> true
                 else -> pair.useNoStemVariant
             }
+            var armRefusal: String? = null
             val session = preparer.consumePreparedSession(currentItem.mediaId, nextItem.mediaId, generation, wantNoStem,
                 expectedPlanId = pair.transitionPlanV1?.planId)
                 ?: preparer.consumePreparedSession(currentItem.mediaId, nextItem.mediaId, generation, !wantNoStem,
                     expectedPlanId = pair.transitionPlanV1?.planId)
                 ?: loopSession?.takeIf { it.preparationGeneration == generation }
-                ?: preparer.prepareRenderer(pair, useNoStemVariant = wantNoStem)
+                ?: preparer.prepareRenderer(pair, useNoStemVariant = wantNoStem, onRefusal = { armRefusal = it })
             if (session == null) {
+                // "session" is the verified native renderer, not the listening/analysis session.
+                // Keep the wire reason stable, but retain the actual refusal for the next flag.
+                AutomixTelemetry.event("mix.arm.session_missing", mapOf(
+                    "generation" to generation, "planId" to planId,
+                    "pairGeneration" to pair.generation, "pairPlanId" to pair.transitionPlanV1?.planId,
+                    "prepState" to pair.state.name, "preparedPresent" to (pair.preparedSession != null),
+                    "preparedNoStem" to pair.preparedSessionNoStem, "wantedNoStem" to wantNoStem,
+                    "outPcmPresent" to (pair.outRegion != null), "inPcmPresent" to (pair.inRegion != null),
+                    "refusal" to (armRefusal ?: "prepared_renderer_not_claimable"),
+                ))
                 mixExecutor.dispatch(
                     MixEvent.RendererError(
                         FailureKind.RENDERER_PREPARE_ERROR,
@@ -1145,12 +1156,20 @@ internal class PrepCoordinator(
                 ?: (analysisFor(currentItem).duration * 1000.0).roundToLong().coerceAtLeast(0L)
             val inDurMs = nextItemDurationMs(nextIndex, nextItem).coerceAtLeast(0L)
             val sampleRate = loopPortOf(player)?.sampleRate?.takeIf { it > 0 } ?: 48_000
+            val currentMetadata = currentItem.mediaMetadata
+            val nextMetadata = nextItem.mediaMetadata
             val albumOrder = runCatching {
                 TransitionMoves.isConsecutiveAlbumPair(
-                    currentItem.mediaMetadata.albumTitle?.toString().orEmpty(), "",
-                    currentItem.mediaMetadata.trackNumber ?: 0,
-                    nextItem.mediaMetadata.albumTitle?.toString().orEmpty(), "",
-                    nextItem.mediaMetadata.trackNumber ?: 0,
+                    currentMetadata.albumTitle?.toString().orEmpty(),
+                    currentMetadata.extras?.getString("bitchord.albumId").orEmpty(),
+                    currentMetadata.trackNumber ?: 0,
+                    nextMetadata.albumTitle?.toString().orEmpty(),
+                    nextMetadata.extras?.getString("bitchord.albumId").orEmpty(),
+                    nextMetadata.trackNumber ?: 0,
+                    currentMetadata.discNumber ?: 0,
+                    nextMetadata.discNumber ?: 0,
+                    currentMetadata.albumArtist?.toString().orEmpty(),
+                    nextMetadata.albumArtist?.toString().orEmpty(),
                 )
             }.getOrDefault(false)
             val fallbackSeconds = configuredFadeMs().takeIf { it > 0L }?.div(1000.0)
@@ -1166,7 +1185,8 @@ internal class PrepCoordinator(
                     title = currentItem.mediaMetadata.title?.toString().orEmpty(),
                     artist = currentItem.mediaMetadata.artist?.toString().orEmpty(),
                     albumTitle = currentItem.mediaMetadata.albumTitle?.toString().orEmpty(),
-                    trackNumber = currentItem.mediaMetadata.trackNumber ?: 0,
+                    trackNumber = currentMetadata.trackNumber ?: 0,
+                    albumArtist = currentMetadata.albumArtist?.toString().orEmpty(),
                     mediaItem = currentItem,
                     uri = currentItem.localConfiguration?.uri,
                     genre = currentItem.mediaMetadata.genre?.toString(),
@@ -1177,7 +1197,8 @@ internal class PrepCoordinator(
                     title = nextItem.mediaMetadata.title?.toString().orEmpty(),
                     artist = nextItem.mediaMetadata.artist?.toString().orEmpty(),
                     albumTitle = nextItem.mediaMetadata.albumTitle?.toString().orEmpty(),
-                    trackNumber = nextItem.mediaMetadata.trackNumber ?: 0,
+                    trackNumber = nextMetadata.trackNumber ?: 0,
+                    albumArtist = nextMetadata.albumArtist?.toString().orEmpty(),
                     mediaItem = nextItem,
                     uri = nextItem.localConfiguration?.uri,
                     genre = nextItem.mediaMetadata.genre?.toString(),

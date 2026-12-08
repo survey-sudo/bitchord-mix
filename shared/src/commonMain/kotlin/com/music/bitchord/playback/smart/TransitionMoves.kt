@@ -63,14 +63,21 @@ object TransitionMoves {
     fun isConsecutiveAlbumPair(
         albumA: String, albumIdA: String, trackNumA: Int,
         albumB: String, albumIdB: String, trackNumB: Int,
+        discNumA: Int = 0, discNumB: Int = 0,
+        albumArtistA: String = "", albumArtistB: String = "",
     ): Boolean {
         val sameAlbum = if (albumIdA.isNotBlank() || albumIdB.isNotBlank()) {
             albumIdA.isNotBlank() && albumIdA == albumIdB
         } else {
-            albumA.isNotBlank() && albumA == albumB
+            albumA.isNotBlank() && albumA == albumB &&
+                (albumArtistA.isBlank() || albumArtistB.isBlank() || albumArtistA == albumArtistB)
         }
-        if (!sameAlbum) return false
-        return trackNumA > 0 && trackNumB == trackNumA + 1
+        if (!sameAlbum || trackNumA <= 0 || trackNumB <= 0) return false
+        return when {
+            discNumA > 0 && discNumB > 0 && discNumA != discNumB ->
+                discNumB == discNumA + 1 && trackNumB == 1
+            else -> trackNumB == trackNumA + 1
+        }
     }
 
     /** djmix24: deterministic EDM dance-pair check (scalars only, patent-safe). */

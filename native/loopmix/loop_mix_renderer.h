@@ -715,7 +715,7 @@ class Renderer {
   std::vector<vc105::GraceTrace> rackTrace_;
   std::array<vc105::PhaseNudge, 2> phaseNudge_;
   struct Vc108DeckSample {
-    vc108::Stereo dry, vocal, echoSend, hallSend, auxWet, rollReference;
+    vc108::Stereo dry, vocal, echoSend, hallSend, auxWet, riserWet, rollReference;
     float sendPower = 0, legacySendPower = 0;
   };
   struct Vc108DeckFx {

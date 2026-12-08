@@ -1025,7 +1025,13 @@ object StructureAnalyzer {
         var havePrev = false
         var at = 0
         while (at + FRAME <= mono.size) {
-            for (i in 0 until FRAME) real[i] = mono[at + i] * window[i]
+            var meanSq = 0.0
+            for (i in 0 until FRAME) {
+                val sample = mono[at + i].toDouble()
+                meanSq += sample * sample
+                real[i] = (sample * window[i]).toFloat()
+            }
+            meanSq /= FRAME
             imag.fill(0f)
             fft.forward(real, imag)
             var energy = 0.0
@@ -1037,7 +1043,8 @@ object StructureAnalyzer {
                 val hz = k * RATE.toDouble() / FRAME
                 if (hz in 30.0..150.0) low += p
             }
-            val rms = if (energy <= 1e-12) -80f else (10.0 * ln(energy / FRAME) / ln(10.0)).toFloat()
+            // True time-domain RMS dBFS (avoids +25.84 dB Parseval scaling from unnormalized Hann FFT).
+            val rms = if (meanSq <= 1e-8) -80f else (10.0 * ln(meanSq) / ln(10.0)).toFloat()
             melE.fill(0f)
             for (b in 0 until 40) {
                 var s = 0.0
@@ -1051,6 +1058,8 @@ object StructureAnalyzer {
                     val d = melE[b] - prev[b]
                     if (d > 0) flux += d
                 }
+                // Scale 40-band log-mel sum into the 0..3 Bar.flux range expected by analyseBars/energyLevel.
+                flux /= 12f
             }
             melE.copyInto(prev)
             havePrev = true

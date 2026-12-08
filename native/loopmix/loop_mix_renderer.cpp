@@ -1412,9 +1412,10 @@ void Renderer::mixVc108Returns(int64_t frame, int frames) {
     }
     const auto& outgoing = vc108Deck_[0][sample];
     const auto& incoming = vc108Deck_[1][sample];
+    // rollReference is strictly for tuned loop rolls replacing HPF-removed spectrum.
     const bool rollWash = outgoing.rollReference.peak() > 0;
     const auto reference = ((rollWash ? outgoing.rollReference : outgoing.dry) + incoming.dry) * faderScale;
-    vc108::Stereo dry, wet;
+    vc108::Stereo dry, wet, riserWet;
     const float kick = vc108Kick_.process(incoming.dry).peak();
     const float key = downbeat * std::min(1.f, kick * 32.f);
     wetKick_ = std::max(key, wetKick_ * (1.f - wetKickRelease_));
@@ -1439,6 +1440,7 @@ void Renderer::mixVc108Returns(int64_t frame, int frames) {
       const float dryGain = sendPower > 0.f ? std::sqrt(1.f - kWetBusCeilingLinear * sendPower) : 1.f;
       dry = dry + input.dry * (dryGain * faderScale);
       wet = wet + input.auxWet + returns * retire;
+      riserWet = riserWet + input.riserWet;
     }
     wet = wet * (1.f - kWetKickDuckLinear * wetKick_);
     const auto dot = [](vc108::Stereo a, vc108::Stereo b) { return a.left * b.left + a.right * b.right; };
@@ -1446,8 +1448,10 @@ void Renderer::mixVc108Returns(int64_t frame, int frames) {
     wetDryPower_ += (referencePower > wetDryPower_ ? wetFollow_ : wetRelease_) * (referencePower - wetDryPower_);
     wetPower_ += wetFollow_ * (dot(wet, wet) - wetPower_);
     wetCrossPower_ += wetFollow_ * (dot(dry, wet) - wetCrossPower_);
-    // During a roll the tuned wash replaces the removed dry spectrum. Capping
-    // it to the already high-passed/muted dry would recreate the energy hole.
+    // Echo/hall wet returns are always capped by kWetBusCeilingLinear unless a tuned
+    // loop roll is actively replacing removed dry spectrum. Non-roll synthesized
+    // risers are already self-capped at -9 dBFS in ClubRiserImpactUnit and stay
+    // protected by the -1 dBTP master limiter without uncapping echo/hall soup.
     const float wetAllowance = rollWash ? 1.f : kWetBusCeilingLinear;
     const float wetCap = wetAllowance * wetDryPower_;
     const float wetGain = wetPower_ > std::max(1e-20f, wetCap) ? std::sqrt(wetCap / wetPower_) : 1.f;
@@ -1455,7 +1459,7 @@ void Renderer::mixVc108Returns(int64_t frame, int frames) {
     const float mixCap = 1.2589254f * wetDryPower_;
     const float correction = mixPower > std::max(1e-20f, mixCap) ? std::sqrt(mixCap / mixPower) : 1.f;
     const float energyGain = decks_[0].energyGain.empty() ? 1.f : decks_[0].energyGain.at(time);
-    const auto output = (dry + wet * wetGain) * (correction * energyGain);
+    const auto output = ((dry + wet * wetGain) * correction + riserWet) * energyGain;
     mixLeft_[sample] = output.left;
     mixRight_[sample] = output.right;
   }
@@ -2584,9 +2588,12 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
           const float beatPhase = float(double(clock % clubBeatFrames) / double(clubBeatFrames));
           const float reference = std::clamp(std::max(deck.level * cancel,
               0.5f * std::max(decks_[0].level, decks_[1].level)), 0.f, 1.f);
-          auto wash = clubFx.riser.process(riser, progress, beatPhase, impact, reference);
           const bool tunedRoll = deck.clubRoll && deck.rollScheduleBeats.size() > 1 &&
               club.filterMode == vc108::FilterMode::HPF && clock >= club.filterStartFrame;
+          // Non-roll synthesis lives in the same -3.5 dB internal domain as dry
+          // audio; master makeup must not lift its -9 dBFS cap to -5.5 dBFS.
+          auto wash = clubFx.riser.process(riser, progress, beatPhase, impact,
+              reference * (tunedRoll ? 1.f : kClubHeadroom));
           const bool rollWash = tunedRoll && clock < peakFrame;
           if (rollWash) {
             sample.rollReference = vc108::Stereo{srcL, srcR} * (std::max(g, .91f * deck.level * cancel));
@@ -2601,8 +2608,10 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
             wash = wash * (1.f + blend * (clubFx.rollRiserGain - 1.f));
             const float cap = vc108::ClubRiserImpactUnit::kCapLinear * reference;
             if (wash.peak() > cap) wash = wash * (cap / wash.peak());
+            sample.auxWet = sample.auxWet + wash * cancel;
+          } else {
+            sample.riserWet = sample.riserWet + wash * cancel;
           }
-          sample.auxWet = sample.auxWet + wash * cancel;
         }
       } else {
         mixLeft_[n] += l * g + wetL * echoMul + flangeL * g + revL * revMul;
@@ -3259,7 +3268,6 @@ void Renderer::fillStemInput(Deck& deck, int64_t from, int count, int64_t mixFra
                                       : loopSeamSamples(sr, deck.loopSeamMs);
   const double invRate = 1.0 / std::clamp(rate, 0.5, 2.0);
   const int index = int(&deck - decks_);
-  const auto& club = vc108Config_.decks[index];
   const bool unmask = vc108Active_ && index == 1 && vc108Config_.vocalUnmaskAmount > 0.f;
   const bool split = deck.splitTimeline && deck.v2.stemsOn && deck.v2.stemHas[0];
   const bool hasStemGains = std::any_of(std::begin(deck.v2.stemGain), std::end(deck.v2.stemGain),

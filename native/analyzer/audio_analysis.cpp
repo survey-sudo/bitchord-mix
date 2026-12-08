@@ -244,7 +244,7 @@ void Fft(std::vector<std::complex<double>>& values) {
 }
 
 // Builds nominal 250 ms RMS windows. Percentile-derived reference/noise levels
-// adapt absolute gates to the track; sustained activity locates the pickup,
+// adapt absolute gates to the track; sustained activity locates the audible opening,
 // while a separate quiet-tail pass distinguishes content end from file duration.
 EnvelopeResult AnalyzeEnvelope(
   const std::vector<float>& samples,
@@ -313,6 +313,55 @@ EnvelopeResult AnalyzeEnvelope(
     }
   }
   return result;
+}
+
+// A pickup is an onset before the first structural downbeat, not merely
+// audible_start (which is deliberately padded and only has 250 ms resolution).
+// -1 is the numeric JNI sentinel for absent; confidence remains zero.
+void DetectPickup(const std::vector<float>& samples, double sample_rate,
+                  const EnvelopeResult& envelope, AnalysisResult& result) {
+  result.pickup_time = -1.0;
+  result.pickup_confidence = 0.0;
+  if (result.downbeats.empty() || result.beat_interval <= 0.0 || result.beat_confidence < 0.4) return;
+  constexpr double hop_seconds = 0.01;
+  const size_t hop = std::max<size_t>(1, static_cast<size_t>(sample_rate * hop_seconds));
+  const double active_gate = std::max(0.0039810717, envelope.threshold * 0.65); // -48 dBFS
+  const double quiet_gate = std::min(active_gate * 0.35, 0.0039810717);
+  // Only inspect the opening; later breakdown recoveries are not anacrusis.
+  const size_t limit = std::min(samples.size(), static_cast<size_t>(
+    (envelope.audible_start + 4.0 * result.beat_interval + 0.5) * sample_rate));
+  size_t quiet_frames = 0;
+  size_t first_active = 0;
+  size_t active_frames = 0;
+  double onset = -1.0;
+  for (size_t start = 0; start < limit; start += hop) {
+    const size_t end = std::min(samples.size(), start + hop);
+    double sum = 0.0;
+    for (size_t i = start; i < end; ++i) sum += samples[i] * samples[i];
+    const double rms = std::sqrt(sum / std::max<size_t>(1, end - start));
+    if (rms >= active_gate) {
+      if (active_frames == 0) first_active = start;
+      if (++active_frames >= 3) {
+        // File start itself is a silence boundary, so a zero-time pickup is valid.
+        if (first_active <= hop || quiet_frames * hop_seconds >= 0.08)
+          onset = first_active / sample_rate;
+        break;
+      }
+    } else {
+      active_frames = 0;
+      quiet_frames = rms <= quiet_gate ? quiet_frames + 1 : 0;
+    }
+  }
+  if (onset < 0.0) return;
+  // Do not skip a downbeat at the onset to manufacture a pickup one bar later.
+  const auto first_downbeat = std::lower_bound(result.downbeats.begin(), result.downbeats.end(),
+    std::max(0.0, onset - 0.15 * result.beat_interval));
+  if (first_downbeat == result.downbeats.end()) return;
+  const double lead_beats = (*first_downbeat - onset) / result.beat_interval;
+  if (lead_beats < 0.15 || lead_beats > 3.0) return;
+  result.pickup_time = onset;
+  result.pickup_confidence = Clamp(result.beat_confidence *
+    std::max(0.5, envelope.pickup_confidence), 0.0, 1.0);
 }
 
 // Finds a late internal silence bordered by resumed audio, then backtracks to
@@ -784,7 +833,9 @@ void BuildStructure(const EnvelopeResult& envelope, AnalysisResult& result) {
   );
 
   std::vector<MixCuePoint> mix_ins;
-  mix_ins.push_back({result.audible_start_time, 0.8, "pickup"});
+  mix_ins.push_back({result.audible_start_time, 0.8, "audible_start"});
+  if (result.pickup_time >= 0.0 && result.pickup_confidence > 0.0)
+    mix_ins.push_back({result.pickup_time, result.pickup_confidence, "pickup"});
   if (result.mix_in_time > result.audible_start_time + 0.1) {
     mix_ins.push_back({result.mix_in_time, 0.9, "intro_drop"});
   }
@@ -822,8 +873,6 @@ AnalysisResult AnalyzeAudio(
   if (samples.empty() || sample_rate < 1000 || result.duration <= 0) return result;
   const auto envelope = AnalyzeEnvelope(samples, sample_rate, result.duration);
   result.audible_start_time = envelope.audible_start;
-  result.pickup_time = envelope.audible_start;
-  result.pickup_confidence = envelope.pickup_confidence;
   result.content_end_time = envelope.content_end;
   result.mix_out_time = FindMixOutTime(samples, sample_rate, result.duration, envelope);
 
@@ -834,6 +883,7 @@ AnalysisResult AnalyzeAudio(
   result.beat_confidence = tempo.confidence;
   result.beats = tempo.beats;
   result.downbeats = tempo.downbeats;
+  DetectPickup(samples, sample_rate, envelope, result);
 
   double peak = 0;
   const size_t content_start = std::min(samples.size(), static_cast<size_t>(envelope.audible_start * sample_rate));

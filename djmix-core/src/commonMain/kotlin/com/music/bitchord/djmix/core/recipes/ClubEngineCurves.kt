@@ -49,7 +49,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     private val hookTease = technique == DjTechnique.HOOK_INTERPOLATION_TEASE
     val landingTail = technique !in setOf(DjTechnique.BREATH_CROSSFADE, DjTechnique.CLEAN_PHRASE_HANDOVER)
     val incomingHallReturn = if (landingTail) .12f + .08f * energy else 0f
-    val tensionHz = if (dropSwap) 900f + 450f * energy else if (dropArrival) 1500f + 500f * energy else 750f + 250f * energy
+    val tensionHz = if (doubleDrop) 700f else if (dropSwap) 900f + 450f * energy else if (dropArrival) 1500f + 500f * energy else 750f + 250f * energy
     val loopRide = technique == DjTechnique.LOOP_EXTEND_RIDE
     /** Beat-matched EQ blend: B in under A, bass swap over one beat at [strike], A high-passed out. */
     val phraseBlend = technique == DjTechnique.PHRASE_BLEND
@@ -57,8 +57,12 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     private val blendHighPassStart = maxOf(strike, release - 16 * beat)
     val gapStart = (strike - minOf(beat * .125, .055)).coerceAtLeast(approach)
     val rollStart = (gapStart - 8 * beat).coerceAtLeast(approach)
-    val riserStart = if (technique == DjTechnique.LOOP_ROLL_DROP_SLAM) rollStart else if (harmonicRiser)
-        maxOf(hold, approach) + (strike - maxOf(hold, approach)) * .5 else (strike - 32 * beat).coerceAtLeast(approach)
+    val riserStart = when {
+        technique == DjTechnique.LOOP_ROLL_DROP_SLAM -> rollStart
+        harmonicRiser -> maxOf(hold, approach) + (strike - maxOf(hold, approach)) * .5
+        doubleDrop || dropSwap -> maxOf(hold, approach, strike - 8 * beat).coerceAtMost(strike)
+        else -> (strike - 16 * beat).coerceAtLeast(approach)
+    }
     val riserEnd = strike + minOf(.12, beat / 4)
     val tailEnd = release + (if (dropArrival) 8 else 6) * beat
     // An unheard/low-passed teaser cannot replace A's body. The strike is an
@@ -83,13 +87,14 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     /**
      * When B lands well above A, B's own pre-drop material rises and opens under A over
      * the last bars, so the energy builds into the drop instead of stepping at it.
-     * Double drops (A is at its own drop) and hook teases keep their gestures. Only drop
-     * arrivals build: [arrivalContinuity] is also true for native-rate moves (bed, dub echo,
-     * muffle open...) whose fader may not use the arrival branch, and a filter that opens
-     * without its fader would change them for no reason.
+     * Double drops, loop rolls and hook teases keep their gestures. Riser Build & Drop uses its own
+     * synthesized effect rather than lifting the full incoming song under A. Only other drop
+     * arrivals build; native-rate moves such as dub echo must not get a filter/fader build alone.
      */
-    private val buildStart: Double? = if (!arrivalContinuity || !dropArrival || climb <= 0f || doubleDrop || hookTease ||
-        arrivalPreGain <= 0f) null else maxOf(audibleStart + beat, secondStage, strike - 16 * beat)
+    private val buildStart: Double? = if (
+        !arrivalContinuity || !dropArrival || technique in setOf(DjTechnique.RISER_BUILD_DROP, DjTechnique.LOOP_ROLL_DROP_SLAM) ||
+        climb <= 0f || doubleDrop || hookTease || arrivalPreGain <= 0f
+    ) null else maxOf(audibleStart + beat, secondStage, strike - 16 * beat)
         .takeIf { arrivalStart - it >= 2 * beat }
     private val buildGain = arrivalPreGain + (.55f - arrivalPreGain) * climb
     private val drumSwap = shuffleDownbeat(hold + (strike - hold) * .66).coerceIn(hold, strike)
@@ -315,6 +320,16 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                 if (out) listOf(0.0 to 20f, riserStart to 20f, strike to 1200f, release to 1200f)
                 else listOf(0.0 to 350f, hold to 350f, strike to 20f, handover to 20f)
             }
+        } else if (!out && doubleDrop) {
+            kind = EnvelopeKind.LOW_PASS_HZ
+            val start = audibleStart.coerceAtMost(strike)
+            val openEnd = maxOf(start, strike - beat)
+            anchors = when {
+                strike - start > beat + .02 ->
+                    listOf(0.0 to 900f, start to 900f, openEnd to 2600f, strike to 20000f, handover to 20000f)
+                strike > start + .02 -> listOf(0.0 to 900f, start to 900f, strike to 20000f, handover to 20000f)
+                else -> listOf(0.0 to 900f, minOf(handover, start + beat * .5) to 20000f, handover to 20000f)
+            }
         } else if (!out && arrivalContinuity) {
             kind = EnvelopeKind.LOW_PASS_HZ
             val startHz = if (muffle) 450f else 2000f
@@ -327,6 +342,23 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                 (buildStart?.let { listOf(it to startHz) } ?: emptyList()) + listOf(
                 arrivalStart to if (buildStart != null) maxOf(openHz, builtHz) else openHz,
                 arrivalImpact to 12000f, arrivalEnd to 20000f, handover to 20000f)
+        } else if (out && doubleDrop) {
+            kind = EnvelopeKind.HIGH_PASS_HZ
+            val hpfStart = maxOf(approach, strike - beat * .5)
+            anchors = if (hpfStart < strike - .02) {
+                listOf(0.0 to 20f, hpfStart to 20f, strike to 320f, release to 700f)
+            } else {
+                listOf(0.0 to 20f, strike to 20f, minOf(release, strike + beat * .5) to 320f, release to 700f)
+            }
+        } else if (out && technique == DjTechnique.RISER_BUILD_DROP) {
+            kind = EnvelopeKind.HIGH_PASS_HZ
+            // Clear sub/low masking for the synthesized build, but retain A's
+            // mid-body to carry beat one. The high sweep belongs to its retirement,
+            // not the build: 1.5--2 kHz at strike hollows the only established deck.
+            val buildSpan = strike - riserStart
+            anchors = listOf(0.0 to 20f, riserStart to 20f,
+                (riserStart + buildSpan * .5) to 160f, strike to 320f,
+                arrivalEnd to tensionHz, release to tensionHz)
         } else if (out && arrivalContinuity) {
             kind = EnvelopeKind.HIGH_PASS_HZ
             // Build tension above the sub without hollowing the only audible
@@ -345,7 +377,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                 loopRide -> release
                 else -> strike
             }
-            val bottom = when { technique == DjTechnique.RISER_BUILD_DROP -> 40f; loopRide -> 80f; else -> 20f }
+            val bottom = if (loopRide) 80f else 20f
             anchors = listOf(0.0 to 20f, from.coerceIn(minOf(end, beat / 2), end) to bottom, end to tensionHz) +
                 (if (doubleDrop) listOf(strike to 90f) else emptyList()) + (release to tensionHz)
         } else return null
@@ -395,8 +427,49 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
         return buildList {
             add(low(deck))
             if (arrivalContinuity) {
-                for (kind in listOf(Vc109LaneKind.LR4_LOW_MID_GAIN, Vc109LaneKind.LR4_HIGH_MID_GAIN, Vc109LaneKind.LR4_AIR_GAIN))
-                    add(band(kind, 0.0 to 1f, release to 1f))
+                if (doubleDrop) {
+                    val preStart = audibleStart.coerceAtMost(strike)
+                    val openStart = maxOf(preStart, strike - beat)
+                    val carveFrom = maxOf(approach, strike - beat * .5)
+                    val carveStart = if (carveFrom < strike - .02) carveFrom else strike
+                    val carveTo = if (carveFrom < strike - .02) strike else minOf(release, strike + beat * .5)
+                    if (out) {
+                        fun carve(mid: Float, end: Float) =
+                            (listOf(0.0 to 1f) + ramp(carveStart, carveTo, 1f, mid) +
+                                (if (release > carveTo + .01) ramp(carveTo, release, mid, end) else listOf(release to end)))
+                                .toTypedArray()
+                        add(band(Vc109LaneKind.LR4_LOW_MID_GAIN, *carve(.42f, .30f)))
+                        add(band(Vc109LaneKind.LR4_HIGH_MID_GAIN, *carve(.56f, .42f)))
+                        add(band(Vc109LaneKind.LR4_AIR_GAIN, *carve(.84f, .65f)))
+                    } else if (preStart < strike - .02) {
+                        fun teaseBand(pre: Float) =
+                            (listOf(0.0 to pre, openStart to pre) + ramp(openStart, strike, pre, 1f) +
+                                listOf(release to 1f)).toTypedArray()
+                        add(band(Vc109LaneKind.LR4_LOW_MID_GAIN, *teaseBand(.58f)))
+                        add(band(Vc109LaneKind.LR4_HIGH_MID_GAIN, *teaseBand(.68f)))
+                        add(band(Vc109LaneKind.LR4_AIR_GAIN, *teaseBand(.80f)))
+                    } else {
+                        for (kind in listOf(Vc109LaneKind.LR4_LOW_MID_GAIN, Vc109LaneKind.LR4_HIGH_MID_GAIN,
+                            Vc109LaneKind.LR4_AIR_GAIN)) add(band(kind, 0.0 to 1f, release to 1f))
+                    }
+                } else if (dropSwap && arrivalStart < release - .02 && arrivalEnd > arrivalStart + .02) {
+                    // Keep the peak exchange from stacking two fully open mid/high bodies.
+                    // The bass ownership exchange remains independent and both faders retain
+                    // their equal-power handover, so this sculpts the overlap without a mute.
+                    for (kind in listOf(Vc109LaneKind.LR4_LOW_MID_GAIN, Vc109LaneKind.LR4_HIGH_MID_GAIN)) {
+                        add(if (out) band(kind, 0.0 to 1f, arrivalStart to 1f,
+                            arrivalImpact to .68f, arrivalEnd to .42f, release to .18f)
+                        else band(kind, 0.0 to 1f, arrivalStart to .55f,
+                            arrivalImpact to .82f, arrivalEnd to 1f, release to 1f))
+                    }
+                    add(band(Vc109LaneKind.LR4_AIR_GAIN, 0.0 to 1f,
+                        arrivalStart to if (out) 1f else .65f,
+                        arrivalImpact to if (out) .72f else .90f,
+                        arrivalEnd to if (out) .52f else 1f, release to if (out) .42f else 1f))
+                } else {
+                    for (kind in listOf(Vc109LaneKind.LR4_LOW_MID_GAIN, Vc109LaneKind.LR4_HIGH_MID_GAIN,
+                        Vc109LaneKind.LR4_AIR_GAIN)) add(band(kind, 0.0 to 1f, release to 1f))
+                }
             } else {
             add(if (out && lateArrival) band(Vc109LaneKind.LR4_LOW_MID_GAIN, 0.0 to 1f, strike to 1f, release to .12f)
             else if (technique == DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE) low(deck).copy(kind = Vc109LaneKind.LR4_LOW_MID_GAIN)
@@ -423,12 +496,26 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
             else band(Vc109LaneKind.LR4_AIR_GAIN, 0.0 to .12f, early to .65f, thirdStage to .88f, strike to 1f, release to 1f))
             }
             if (out && dropArrival) {
-                val peak = if (dropSwap) energy * (.35f + .40f * energy) else .55f + .20f * energy
-                val atStrike = if (dropSwap) .075f * energy else .075f
+                val restrained = doubleDrop || dropSwap
+                val peak = if (restrained) .22f + .16f * energy else .55f + .20f * energy
+                val atStrike = if (restrained) .05f else .075f
                 val peakAt = maxOf(riserStart, strike - minOf(beat / 4, .12))
-                add(band(Vc109LaneKind.HARMONIC_RISER_LEVEL, 0.0 to 0f, riserStart to 0f,
-                    (riserStart + (peakAt - riserStart) * .75) to peak * .45f, peakAt to peak,
-                    *ramp(peakAt, strike, peak, atStrike).toTypedArray(),
+                // A short onset, then a sustained four-bar climb, not a faint
+                // back-loaded hint. Other drop gestures retain their own curve.
+                val climbPoints = when {
+                    peakAt <= riserStart + .02 -> listOf(riserStart to 0f, strike to atStrike)
+                    technique == DjTechnique.RISER_BUILD_DROP -> {
+                        val span = peakAt - riserStart
+                        ramp(riserStart, riserStart + minOf(beat, span * .25), 0f, peak * .35f) + listOf(
+                            (riserStart + span * .25) to peak * .60f,
+                            (riserStart + span * .50) to peak * .80f,
+                            (riserStart + span * .75) to peak * .95f, peakAt to peak)
+                    }
+                    else -> listOf(riserStart to 0f, (riserStart + (peakAt - riserStart) * .75) to peak * .45f, peakAt to peak)
+                }
+                val intoStrike = if (peakAt <= riserStart + .02) emptyList() else ramp(peakAt, strike, peak, atStrike)
+                add(band(Vc109LaneKind.HARMONIC_RISER_LEVEL, 0.0 to 0f, *climbPoints.toTypedArray(),
+                    *intoStrike.toTypedArray(),
                     *ramp(strike, riserEnd, atStrike, 0f).toTypedArray()))
             }
         }
@@ -457,6 +544,45 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     }
 
     fun landingSend(kind: EnvelopeKind): EnvelopeLane {
+        if (doubleDrop) {
+            val start = maxOf(strike, release - 2 * beat)
+            if (release - start < .08) return EnvelopeLane(DeckTarget.OUT, kind, listOf(0.0, release), listOf(0f, 0f))
+            val peakAt = start + (release - start) * .5
+            val amount = if (kind == EnvelopeKind.ECHO_SEND) .24f else .16f
+            val points = (listOf(0.0 to 0f) + ramp(start, peakAt, 0f, amount) +
+                ramp(peakAt, release, amount, 0f)).toMap()
+            return EnvelopeLane(DeckTarget.OUT, kind, points.keys.toList(), points.values.toList())
+        }
+        if (dropSwap) {
+            val start = (strike - 2 * beat).coerceAtLeast(0.0)
+            val tail = minOf(release, strike + 2 * beat)
+            if (tail - start < .08) return EnvelopeLane(DeckTarget.OUT, kind, listOf(0.0, release), listOf(0f, 0f))
+            val peakAt = (strike - beat * .25).coerceIn(start + .02, tail - .02)
+            val amount = if (kind == EnvelopeKind.ECHO_SEND) .22f else .14f
+            val points = (listOf(0.0 to 0f) + ramp(start, peakAt, 0f, amount) +
+                ramp(peakAt, tail, amount, 0f)).toMap()
+            return EnvelopeLane(DeckTarget.OUT, kind, points.keys.toList(), points.values.toList())
+        }
+        if (technique == DjTechnique.RISER_BUILD_DROP) {
+            // Do not fill the riser's bus with full-volume A echo + hall during
+            // its climb. A small phrase-ending tail blooms into the landing.
+            val start = (strike - beat).coerceAtLeast(0.0)
+            val tail = minOf(release, strike + 4 * beat)
+            val amount = if (kind == EnvelopeKind.ECHO_SEND) .18f else .12f
+            val points = (listOf(0.0 to 0f) + ramp(start, strike, 0f, amount) +
+                ramp(strike, tail, amount, 0f)).toMap()
+            return EnvelopeLane(DeckTarget.OUT, kind, points.keys.toList(), points.values.toList())
+        }
+        if (technique == DjTechnique.DUB_ECHO_FREEZE && !move.beatMatched) {
+            val start = (strike - 4 * beat).coerceAtLeast(0.0)
+            val peak = (strike - beat).coerceAtLeast(start)
+            val tail = minOf(release, strike + 4 * beat)
+            val peakSend = if (kind == EnvelopeKind.ECHO_SEND) .78f else .22f
+            val strikeSend = if (kind == EnvelopeKind.ECHO_SEND) .68f else .18f
+            val points = (listOf(0.0 to 0f) + ramp(start, peak, 0f, peakSend) +
+                ramp(peak, strike, peakSend, strikeSend) + ramp(strike, tail, strikeSend, 0f)).toMap()
+            return EnvelopeLane(DeckTarget.OUT, kind, points.keys.toList(), points.values.toList())
+        }
         val start = (strike - 4 * beat).coerceAtLeast(0.0)
         val close = minOf(beat / 2, strike / 2)
         val points = (listOf(0.0 to 0f) + ramp(start, strike - close, 0f, 1f) +
@@ -466,7 +592,8 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
 
     fun incomingLandingSend(handover: Double): EnvelopeLane? {
         if (incomingHallReturn == 0f) return null
-        val start = maxOf(move.incomingLoopStartMixSec ?: hold, strike - beat)
+        val start = maxOf(move.incomingLoopStartMixSec ?: hold,
+            if (technique == DjTechnique.RISER_BUILD_DROP) strike else strike - beat)
         val end = minOf(strike + 2 * beat, handover - 4 * beat)
         if (end <= start) return EnvelopeLane(DeckTarget.IN, EnvelopeKind.REVERB_SEND, listOf(0.0), listOf(0f))
         val peak = strike.coerceIn(start + (end - start) * .25, start + (end - start) * .65)
@@ -488,7 +615,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                     harmonicRiser -> minOf(strike - .02, hold + (strike - hold) * .5)
                     else -> minOf(strike, hold + 8 * beat)
                 }.coerceAtLeast(hold)
-                val peak = when { bed -> 1f; harmonicRiser -> .65f; technique == DjTechnique.GROOVE_TRADE -> .82f; else -> .85f }
+                val peak = when { bed -> 1f; harmonicRiser -> .65f; technique == DjTechnique.GROOVE_TRADE -> .82f; else -> .95f }
                 if (out) {
                     val from = if (bed || technique == DjTechnique.GROOVE_TRADE) strike + (release - strike) * .5 else strike
                     add(from, 1f)
@@ -498,6 +625,20 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                     points += exchange(hold, end, 0f, peak)
                     add(strike, peak)
                     points += exchange(strike, release, peak, 1f)
+                }
+            }
+            technique == DjTechnique.DUB_ECHO_FREEZE && !move.beatMatched &&
+                !(arrivalContinuity && arrivalStart == arrivalImpact) -> {
+                // A held native cue has no pre-strike runway: preserve its beat-one
+                // attack in the arrival branch below, with A carrying the landing.
+                // Tempo-mismatched dub bridges do not snap A down on the echo strike. Start
+                // from the audible cue (or at most two beats ahead) and let B take over through
+                // the remaining overlap while A's post-fader echo carries the phrase ending.
+                val start = maxOf(approach, hold, strike - 2 * beat).coerceAtMost(release)
+                if (out) points += exchange(start, release, 1f, 0f)
+                else {
+                    add(start, 0f)
+                    points += exchange(start, release, 0f, 1f)
                 }
             }
             phraseBlend -> {
@@ -513,6 +654,35 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                     val u = index / 16.0
                     val gain = if (out) SWAP_LEVEL * cos(u * PI / 2) else SWAP_LEVEL + (1.0 - SWAP_LEVEL) * ease(u)
                     add(strike + (release - strike) * u, gain.toFloat())
+                }
+            }
+            doubleDrop -> {
+                val start = audibleStart.coerceAtMost(strike)
+                val preDip = maxOf(start, strike - beat)
+                val midRide = strike + (release - strike) * .5
+                if (out) {
+                    add(preDip, 1f)
+                    if (strike > preDip + .02) points += ramp(preDip, strike, 1f, .82f) else add(strike, .82f)
+                    if (release > strike + .02) {
+                        points += ramp(strike, midRide, .82f, .64f)
+                        points += exchange(midRide, release, .64f, 0f)
+                    }
+                } else {
+                    if (start > 0.0) add(start, 0f)
+                    if (strike - start >= 2 * beat) {
+                        val teaseTop = minOf(preDip, start + 2 * beat)
+                        val finalPush = maxOf(preDip, strike - beat * .35)
+                        points += ramp(start, teaseTop, 0f, .36f)
+                        add(preDip, .36f)
+                        points += ramp(preDip, finalPush, .36f, .55f)
+                        points += ramp(finalPush, strike, .55f, 1f)
+                    } else if (strike > start + .02) {
+                        val split = start + (strike - start) * .65
+                        points += ramp(start, split, 0f, .55f)
+                        points += ramp(split, strike, .55f, 1f)
+                    } else {
+                        points += ramp(start, minOf(release, start + beat), 0f, 1f)
+                    }
                 }
             }
             arrivalContinuity -> {

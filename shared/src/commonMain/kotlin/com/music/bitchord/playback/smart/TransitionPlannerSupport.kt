@@ -221,36 +221,29 @@ internal fun plannerFallbackVariantFor(
  */
 internal fun plannerSameAlbum(left: TransitionTrackInfo?, right: TransitionTrackInfo?): Boolean {
     if (left == null || right == null) return false
-    // djmix24 Rung 0 consecutive guard: when track numbers are known,
-    // only strictly consecutive album tracks are gapless. Non-consecutive
-    // siblings (or unknown numbers) fall to the legacy same-album rule so
-    // concept albums are not remixed but normal album queues that are not
-    // consecutive still AutoMix where the caller says so.
     if (left.trackNumber > 0 && right.trackNumber > 0) {
-        if (right.trackNumber != left.trackNumber + 1) {
-            // Known numbers, not consecutive: never gapless.
-            return false
-        }
-        return if (left.albumId.isNotBlank() || right.albumId.isNotBlank()) {
-            left.albumId.isNotBlank() && left.albumId == right.albumId
-        } else {
-            left.album.isNotBlank() && left.album == right.album
-        }
+        return TransitionMoves.isConsecutiveAlbumPair(
+            left.album, left.albumId, left.trackNumber,
+            right.album, right.albumId, right.trackNumber,
+            left.discNumber, right.discNumber, left.albumArtist, right.albumArtist,
+        )
     }
-    if (left.albumId.isNotBlank() && left.albumId == right.albumId) return true
-    return left.album.isNotBlank() && left.album == right.album && left.artist == right.artist
+    if (left.discNumber > 0 && right.discNumber > 0 && left.discNumber != right.discNumber) return false
+    if (left.albumId.isNotBlank() || right.albumId.isNotBlank()) {
+        return left.albumId.isNotBlank() && left.albumId == right.albumId
+    }
+    return left.album.isNotBlank() && left.album == right.album &&
+        (left.albumArtist.isBlank() || right.albumArtist.isBlank() || left.albumArtist == right.albumArtist)
 }
 
 /** djmix24 exposed for AppTest: strict consecutive-album predicate (scalars only). */
 fun isConsecutiveAlbumPair(left: TransitionTrackInfo?, right: TransitionTrackInfo?): Boolean {
     if (left == null || right == null) return false
-    val plannerSameAlbum = if (left.albumId.isNotBlank() || right.albumId.isNotBlank()) {
-        left.albumId.isNotBlank() && left.albumId == right.albumId
-    } else {
-        left.album.isNotBlank() && left.album == right.album
-    }
-    if (!plannerSameAlbum) return false
-    return left.trackNumber > 0 && right.trackNumber == left.trackNumber + 1
+    return TransitionMoves.isConsecutiveAlbumPair(
+        left.album, left.albumId, left.trackNumber,
+        right.album, right.albumId, right.trackNumber,
+        left.discNumber, right.discNumber, left.albumArtist, right.albumArtist,
+    )
 }
 
 /** Folds [nextBpm] into the same octave as [currentBpm] and returns the ratio between them. */

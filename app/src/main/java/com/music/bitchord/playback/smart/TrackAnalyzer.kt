@@ -417,8 +417,8 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
 
     /** Cache keys already put through the whole-track pass, whatever came of it. */
     private val triedRenditions = ConcurrentHashMap.newKeySet<String>()
-    /** Model availability of the last actual attempt, not of an unavailable-model request. */
-    private val renditionModelGenerations = ConcurrentHashMap<String, Long>()
+    /** Bytes + model availability of the last actual attempt, never an unavailable-model request. */
+    private val renditionInputVersions = ConcurrentHashMap<String, String>()
 
     /** How many times each rendition has been thrown off disk for being undecodable. */
     private val discarded = ConcurrentHashMap<String, Int>()
@@ -911,7 +911,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         failed.remove(trackId)
         stalled.remove(trackId)
         cancelled.remove(trackId)
-        renditionModelGenerations.remove(trackId)
+        renditionInputVersions.remove(trackId)
         forceRefresh.add(trackId)
         runCatching { store.invalidate(trackId) }
         Log.i(TAG, "Invalidated cached analysis for $trackId (hadAnalysis=$hadAnalysis)")
@@ -1257,7 +1257,9 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             return
         }
         val modelGeneration = AutomixModels.availabilityGeneration.value
-        val retryKey = "${analysisUri}:$modelGeneration"
+        val inputVersion = if (LocalAudioSource.isLocal(analysisUri)) analysisUri.toString()
+            else cache.analysisSourceVersion(analysisUri)
+        val retryKey = "$analysisUri:$modelGeneration:$inputVersion"
         if (!transientRetries.allow(trackId, retryKey, elapsedNow())) return
 
         val local = LocalAudioSource.isLocal(analysisUri)
@@ -1265,9 +1267,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         val complete = if (local) {
             emptyList()
         } else {
-            cache.renditionsOf(analysisUri)
-                .filter { AutomixAnalysisSource.isCanonicalYouTubeRendition(analysisUri.getQueryParameter("v"), it.key) }
-                .filter { it.isComplete && it.key !in badRenditions }
+            headAnalyzer.availableRenditions(analysisUri).filter { it.isComplete }
         }
         val usableComplete = local || complete.isNotEmpty()
         // Background resolution never starts a speculative head fetch or source match.
@@ -1275,7 +1275,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         if (requireFull) sourcePending.remove(trackId)
 
         val recorded = results[trackId]
-        val untried = renditionModelGenerations[trackId] != modelGeneration || if (local) {
+        val untried = renditionInputVersions[trackId] != retryKey || if (local) {
             uri.toString() !in triedRenditions
         } else {
             complete.any { it.key !in triedRenditions }
@@ -1302,7 +1302,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             return
         }
         val work = running.claim(trackId, elapsedNow()) ?: return
-        renditionModelGenerations[trackId] = modelGeneration
+        renditionInputVersions[trackId] = retryKey
         val seqAtQueue = requestSeq.incrementAndGet()
         cancelModelReaper()
 
@@ -1320,6 +1320,9 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             try {
                 if (!running.start(work, elapsedNow()) || abort()) return@execute
                 Log.i(TAG, "analysis.work.start track=$trackId task=$seqAtQueue queueMs=${elapsedNow() - work.queuedAtMs}")
+                AutomixTelemetry.event("mix.analysis.work", mapOf("trackId" to trackId, "task" to seqAtQueue,
+                    "stage" to "start", "completeSource" to usableComplete,
+                    "queueMs" to elapsedNow() - work.queuedAtMs))
                 // A newly requested current pair always supersedes queued lookahead.
                 if (lookahead && (requestSeq.get() != seqAtQueue || running.any { it != trackId })) return@execute
                 if (!AutomixModels.isReady()) {
@@ -1478,6 +1481,10 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                 urgentPass1Thread.remove()
                 runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
                 running.finish(work)
+                AutomixTelemetry.event("mix.analysis.work", mapOf("trackId" to trackId, "task" to seqAtQueue,
+                    "stage" to "end", "cancelled" to work.cancelled,
+                    "deadline" to work.expired(elapsedNow(), deadlineOf(usableComplete)),
+                    "usable" to (results[trackId]?.isUsable == true)))
                 emitUpdate(trackId)
                 if (running.isEmpty()) scheduleModelReaper()
             }
@@ -1550,8 +1557,8 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
     }
 
     /**
-     * The perception pass over one FULL analysis: signal-gated calibrated
-     * Syvenu vocals, kick-transient micro-snap, per-beat sub-bass RMS and
+     * The perception pass over one FULL analysis: kick-transient micro-snap,
+     * per-beat sub-bass RMS and
      * 12-bin chroma, DJ phrase roles, and the anti-butchering integrity
      * window — all over a fresh mono decode of the same copy the pipeline
      * analysed (the pipeline's own buffer is released before this runs).
@@ -1584,7 +1591,10 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         val decoded = runCatching {
             copy.open()?.use { AudioDecoder.decodeRegion(it, 0.0, baseline.duration) { shouldAbort() || yieldOrStopped() } }
         }.getOrNull() ?: return baseline
-        val (pcm, _) = decoded
+        val (decodedPcm, actualStart) = decoded
+        // Comb fitting and the per-beat DSP below take global beat timestamps
+        // but no PCM offset. Honour a genuinely late first PTS here as well.
+        val pcm = AudioDecoder.atTrackOrigin(decodedPcm, actualStart) ?: return baseline
         val rate = pcm.sampleRate.toInt()
         if (rate < 8_000 || pcm.samples.size < rate) return baseline
         val samples = pcm.samples
@@ -1596,18 +1606,8 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
 
         AudioCriticalWindow.awaitIfCritical(shouldAbort)
         if (shouldAbort()) return baseline
-        // 1. Signal-gated, baseline-calibrated Syvenu vocal presence: digital
-        //    silence can never read as vocal (0.27-0.29 floor bug fixed).
-        var calibrated: FloatArray? = null
-        if (baseline.vocalPresence50fps.isNotEmpty()) {
-            val raw = baseline.vocalPresence50fps.toFloatArray()
-            val midBandDb = VocalPhraseTracker.midBandRmsDb(samples, rate)
-            val curve = VocalPhraseTracker.calibrateVocalPresence(raw, midBandDb)
-            if (curve.isNotEmpty()) calibrated = curve
-        }
-
-        AudioCriticalWindow.awaitIfCritical(shouldAbort)
-        if (shouldAbort()) return baseline
+        // Syvenu is already RMS-gated/calibrated by WholeTrackPipeline before
+        // baseline publication. Recalibration here would subtract its floor twice.
         // 2. Beat This! replaces a weak or 2:3-ambiguous grid, then a 1 ms comb
         //    fit locks beats to kick onsets. Downbeats are indices of that beat array.
         val verified = consultBeatGridVerifier(trackId, baseline, beatsMs, downbeatsMs, samples, rate, shouldAbort)
@@ -1642,7 +1642,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                 beatsMs = snappedBeatsMs,
                 downbeatsMs = snappedDownbeatsMs,
                 beatsPerBar = beatsPerBar,
-                vocalPresence50fps = calibrated ?: baseline.vocalPresence50fps.toFloatArray(),
+                vocalPresence50fps = baseline.vocalPresence50fps.toFloatArray(),
                 audibleEndMs = (baseline.contentEndTime.takeIf { it > 0.0 } ?: baseline.duration)
                     .let { (it * 1000.0).roundToLong() },
             ),
@@ -1673,21 +1673,6 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             )
         }
 
-        // Rebuild the derived vocal evidence from the calibrated curve so every
-        // reader of the enriched analysis sees the same fixed floor.
-        var vocalWindows = baseline.vocalWindows
-        var vocalActivityMask = baseline.vocalActivityMask
-        calibrated?.let { curve ->
-            if (curve.isNotEmpty()) {
-                vocalWindows = listOf(CurveWindow(0.0, MelSpectrogram.frameRate, curve))
-                vocalActivityMask = VocalPresence.toVocalActivityMask(
-                    windows = vocalWindows,
-                    energyCurve = baseline.energyCurve,
-                    neutralValue = 0.2,
-                )
-            }
-        }
-
         val snappedBeatsSec = snappedBeatsMs.map { it / 1000.0 }
         val seamed = SeamedBeats(
             snappedBeatsSec,
@@ -1703,9 +1688,6 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             bpm = if (gridBpm.isFinite() && gridBpm > 0.0) gridBpm else baseline.bpm,
             beatInterval = if (gridBpm.isFinite() && gridBpm > 1.0) 60.0 / gridBpm else baseline.beatInterval,
             beatConfidence = gridConfidence.coerceIn(0.0, 1.0),
-            vocalPresence50fps = (calibrated ?: baseline.vocalPresence50fps.toFloatArray()).toList(),
-            vocalWindows = vocalWindows,
-            vocalActivityMask = vocalActivityMask,
             wholeTrackBeats = snappedBeatsSec,
             downbeats = seamed.downbeats,
             headBeats = headSide ?: baseline.headBeats,
@@ -2095,7 +2077,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         val began = SystemClock.elapsedRealtime()
         onStep?.invoke("stream")
         val analysisUri = if (LocalAudioSource.isLocal(uri)) null else analysisUriFor(trackId, uri)
-        val sourceVersion = renditionSummary(uri, analysisUri)
+        val sourceVersion = cache.analysisSourceVersion(analysisUri ?: uri)
         val requestKey = LoopDecodeRecovery.Key(trackId, sampleRate, max(0.0, fromSeconds), toSeconds)
         var sourceReady: Boolean? = null
         var decodePath = "cached"
@@ -2107,7 +2089,17 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                 missReason = "${decodePath}_decode_returned_null:${copy.key}"
                 onStep?.invoke("decode")
                 AudioDecoder.decodeRegionStereo(source, max(0.0, fromSeconds), toSeconds) { yieldOrStopped() }
-            }?.let { copy to it }
+            }?.let { decoded ->
+                val (pcm, start) = decoded
+                if (loopPcmCovers(max(0.0, fromSeconds), toSeconds, start,
+                        minOf(pcm.left.size, pcm.right.size), pcm.sampleRate)) copy to decoded
+                else {
+                    // A non-null truncated decode used to bypass upstream recovery and be
+                    // repeated by the prep coverage timer. Refuse it at the reader boundary.
+                    missReason = "${decodePath}_coverage_incomplete:${copy.key}"
+                    null
+                }
+            }
         }
         val decoded = loopDecodeRecovery.decode(
             key = requestKey,
@@ -2232,7 +2224,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         shortDecodes.clear()
         badRenditions.clear()
         triedRenditions.clear()
-        renditionModelGenerations.clear()
+        renditionInputVersions.clear()
         discarded.clear()
         failed.clear()
         stalled.clear()

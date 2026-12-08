@@ -101,7 +101,38 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.roundToLong
+
+/** Overlay a region-local 50 fps stem measurement on the source-clock track curve. */
+internal fun mergeStemVocalPresence(
+    existing: List<Float>,
+    activation: FloatArray,
+    regionStartSec: Double,
+    regionEndSec: Double,
+    durationSec: Double,
+): List<Float> {
+    if (activation.isEmpty() || !regionStartSec.isFinite() || !regionEndSec.isFinite() ||
+        regionEndSec <= regionStartSec
+    ) return existing
+    val fps = VocalPhraseTracker.FRAME_RATE.toDouble()
+    val trackFrames = if (durationSec.isFinite() && durationSec > 0.0) ceil(durationSec * fps) else existing.size.toDouble()
+    if (trackFrames > Int.MAX_VALUE) return existing
+    val count = maxOf(existing.size, trackFrames.toInt())
+    if (count == 0) return existing
+    val startFrame = regionStartSec * fps
+    // Only global frame timestamps inside [start, end) belong to this region.
+    val first = ceil(startFrame).coerceIn(0.0, trackFrames).toInt()
+    val end = ceil(regionEndSec * fps).coerceIn(first.toDouble(), trackFrames).toInt()
+    if (end <= first) return existing
+    val merged = MutableList(count) { existing.getOrNull(it) ?: 0f }
+    for (frame in first until end) {
+        val local = (frame - startFrame).toInt()
+        val value = activation.getOrNull(local) ?: continue
+        if (value.isFinite()) merged[frame] = value.coerceIn(0f, 1f)
+    }
+    return merged
+}
 
 /**
  * Lifecycle state machine for background preparation of an upcoming `(outId, inId)` pair.
@@ -874,7 +905,7 @@ class PairPreparer(
     }
 
     fun applyStemPerception(analysis: TrackAnalysis, stems: StemSet?, mix: LoopRegion?): TrackAnalysis {
-        if (stems == null || mix == null || stems.frames <= 0) return analysis
+        if (stems == null || mix == null || stems.frames <= 0 || stems.sampleRate <= 0) return analysis
         val vocal = stemMono(stems, StemKind.VOCALS) ?: return analysis
         val mixMono = mixMono(mix)
         val vmr = VocalPhraseTracker.computeStemVmrEnvelope(vocal, mixMono, stems.sampleRate)
@@ -884,7 +915,13 @@ class PairPreparer(
         }
         var updated = analysis.copy(
             breathPocketsMs = breaths,
-            vocalPresence50fps = if (vmr.activation.isNotEmpty()) vmr.activation.toList() else analysis.vocalPresence50fps,
+            vocalPresence50fps = mergeStemVocalPresence(
+                analysis.vocalPresence50fps,
+                vmr.activation,
+                stems.regionStartSec,
+                stems.regionStartSec + minOf(stems.frames, vocal.size, mixMono.size).toDouble() / stems.sampleRate,
+                analysis.duration,
+            ),
         )
         val drums = stemMono(stems, StemKind.DRUMS)
         val bass = stemMono(stems, StemKind.BASS)

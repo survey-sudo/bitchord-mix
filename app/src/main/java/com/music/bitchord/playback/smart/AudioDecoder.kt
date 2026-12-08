@@ -105,7 +105,9 @@ object AudioDecoder {
         val decoded = decodeRaw(source, startSeconds, endSeconds, abort) { buffer, info, channels, _ ->
             chunks += toMono(buffer, info, channels)
         } ?: return null
-        return Pcm(flatten(chunks), decoded.first) to decoded.second
+        val aligned = alignTimeline(listOf(flatten(chunks)), startSeconds, decoded.second, decoded.first)
+            ?: return null
+        return Pcm(aligned.first.single(), decoded.first) to aligned.second
     }
 
     /**
@@ -130,39 +132,59 @@ object AudioDecoder {
         val decoded = decodeRaw(source, seekStart, decodeEnd, abort) { buffer, info, channels, _ ->
             toStereo(buffer, info, channels, left, right)
         } ?: return null
-        // handoff_pcm_before_protected_event: a decoder that starts up to 80 ms
-        // late on a from-the-start request is paying encoder priming, not a gap.
-        // Prepend the missing zeros so the region still starts at 0.0; a later
-        // start is a broken file and is left alone rather than padded over.
-        var stereoLeft = flatten(left)
-        var stereoRight = flatten(right)
-        var startOut = decoded.second
-        if (startSeconds <= 0.05 && decoded.second > 0.0 && decoded.second <= 0.080 && decoded.first > 0.0) {
-            val pad = (decoded.second * decoded.first).roundToInt()
-            if (pad > 0) {
-                stereoLeft = FloatArray(pad) + stereoLeft
-                stereoRight = FloatArray(pad) + stereoRight
-                startOut = 0.0
-            }
+        val aligned = alignTimeline(listOf(flatten(left), flatten(right)), startSeconds, decoded.second, decoded.first)
+            ?: return null
+        return StereoPcm(aligned.first[0], aligned.first[1], decoded.first) to aligned.second
+    }
+
+    /**
+     * One timeline contract for mono analysis and stereo playback: pad short codec
+     * priming gaps, trim negative pre-roll, and retain a genuinely late start.
+     * Every channel receives the same sample shift, without changing its content.
+     */
+    internal fun alignTimeline(
+        channels: List<FloatArray>,
+        requestedStart: Double,
+        actualStart: Double,
+        sampleRate: Double,
+    ): Pair<List<FloatArray>, Double>? {
+        if (channels.isEmpty() || channels.any { it.isEmpty() } || !requestedStart.isFinite() ||
+            !actualStart.isFinite() || !sampleRate.isFinite() || sampleRate <= 0.0
+        ) return null
+        var start = actualStart
+        var pad = 0
+        // Up to 80 ms at the beginning is encoder priming, not a missing region.
+        if (requestedStart <= 0.05 && start > 0.0 && start <= 0.080) {
+            pad = (start * sampleRate).roundToInt()
+            if (pad > 0) start = 0.0
         }
-        // Mid-track codec priming can still skip the requested opening samples.
-        if (startOut > startSeconds && startOut - startSeconds <= 0.15 && decoded.first > 0.0) {
-            val pad = kotlin.math.ceil((startOut - startSeconds) * decoded.first).toInt()
-            if (pad > 0) {
-                stereoLeft = FloatArray(pad) + stereoLeft
-                stereoRight = FloatArray(pad) + stereoRight
-                startOut -= pad / decoded.first
-            }
+        // Preserve the existing stereo mid-region codec-priming allowance.
+        if (start > requestedStart && start - requestedStart <= 0.15) {
+            val extra = kotlin.math.ceil((start - requestedStart) * sampleRate).toInt()
+            pad += extra
+            start -= extra / sampleRate
         }
-        // Some Opus/WebM streams report a negative first PTS: encoder pre-roll that
-        // sits before timeline zero. A region cannot start before 0 (AudioRegionRef
-        // rejects it and the renderer build used to throw), so drop that lead here.
-        if (startOut < 0.0) {
-            val dropped = dropNegativeLead(stereoLeft, stereoRight, startOut, decoded.first)
-                ?: return null
-            return StereoPcm(dropped.first, dropped.second, decoded.first) to dropped.third
+        val padded = if (pad > 0) channels.map { FloatArray(pad) + it } else channels
+        if (start < 0.0) {
+            val drop = kotlin.math.ceil(-start * sampleRate).toInt().coerceAtLeast(0)
+            if (padded.any { drop >= it.size }) return null
+            return padded.map { it.copyOfRange(drop, it.size) } to 0.0
         }
-        return StereoPcm(stereoLeft, stereoRight, decoded.first) to startOut
+        return padded to start
+    }
+
+    /**
+     * Whole-track DSP APIs index PCM from track zero. Keep a non-zero decoder
+     * offset by materialising its missing prefix, rather than relabelling the
+     * first real sample as t=0. Region callers keep their explicit offset instead.
+     */
+    internal fun atTrackOrigin(pcm: Pcm, actualStart: Double): Pcm? {
+        if (!actualStart.isFinite() || actualStart < 0.0 || !pcm.sampleRate.isFinite() || pcm.sampleRate <= 0.0) return null
+        if (actualStart == 0.0) return pcm
+        val prefixFrames = actualStart * pcm.sampleRate
+        if (!prefixFrames.isFinite() || prefixFrames > Int.MAX_VALUE - pcm.samples.size) return null
+        val pad = prefixFrames.roundToInt()
+        return Pcm(FloatArray(pad) + pcm.samples, pcm.sampleRate)
     }
 
     /**
@@ -176,15 +198,8 @@ object AudioDecoder {
         sampleRate: Double,
     ): Triple<FloatArray, FloatArray, Double>? {
         if (startSec >= 0.0) return Triple(left, right, startSec)
-        if (sampleRate <= 0.0) return null
-        val drop = kotlin.math.ceil(-startSec * sampleRate).toInt().coerceAtLeast(0)
-        val frames = minOf(left.size, right.size)
-        if (drop >= frames) return null
-        return Triple(
-            left.copyOfRange(drop, left.size),
-            right.copyOfRange(drop, right.size),
-            0.0,
-        )
+        val aligned = alignTimeline(listOf(left, right), 0.0, startSec, sampleRate) ?: return null
+        return Triple(aligned.first[0], aligned.first[1], aligned.second)
     }
 
     /**

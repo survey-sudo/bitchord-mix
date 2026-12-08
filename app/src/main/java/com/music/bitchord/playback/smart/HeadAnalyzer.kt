@@ -14,7 +14,7 @@ import kotlin.math.abs
 /**
  * Cached prefix size, in bytes, at the last head attempt on a specific rendition.
  */
-internal data class HeadAttempt(val bytes: Long, val modelGeneration: Long)
+internal data class HeadAttempt(val bytes: Long, val modelGeneration: Long, val sourceEpoch: Long = 0L)
 
 /**
  * Where a whole-track or loop pass reads its audio from, and the retry bookkeeping key.
@@ -66,6 +66,19 @@ internal class HeadAnalyzer(
      * refused for being smaller than a number belonging to a different file.
      */
     val headAttempts = ConcurrentHashMap<String, HeadAttempt>()
+    private val renditionVersions = ConcurrentHashMap<String, String>()
+
+    /** A verdict belongs to the actual cached span files, not a key retained until force-close. */
+    fun availableRenditions(uri: Uri): List<AudioCache.Rendition> = cache.renditionsOf(uri)
+        .filter { AutomixAnalysisSource.isCanonicalYouTubeRendition(uri.getQueryParameter("v"), it.key) }
+        .filter { rendition ->
+            val version = cache.renditionSourceVersion(rendition)
+            val previous = renditionVersions.put(rendition.key, version)
+            if (previous != null && previous != version) {
+                if (badRenditions.remove(rendition.key)) headAttempts.remove(rendition.key)
+            }
+            rendition.key !in badRenditions
+        }
 
     /**
      * Track-and-rendition pairs that have already reported waiting for a head,
@@ -108,9 +121,8 @@ internal class HeadAnalyzer(
         // holding nothing — a track that reported six megabytes cached twenty
         // minutes earlier reported zero here, because the question was being
         // asked of the wrong copy of it.
-        val candidate = cache.renditionsOf(uri)
-            .filter { AutomixAnalysisSource.isCanonicalYouTubeRendition(uri.getQueryParameter("v"), it.key) }
-            .filter { it.cachedPrefix > 0L && it.key !in badRenditions }
+        val candidate = availableRenditions(uri)
+            .filter { it.cachedPrefix > 0L }
             // The growth guard, applied as a filter rather than to the winner.
             // Applied afterwards it did not skip a copy, it ended the search: the
             // single best candidate was chosen, refused for not having grown, and
@@ -120,6 +132,7 @@ internal class HeadAnalyzer(
             .filter { rendition ->
                 val previous = headAttempts[rendition.key] ?: return@filter true
                 previous.modelGeneration != AutomixModels.availabilityGeneration.value ||
+                    previous.sourceEpoch != cache.renditionEpoch(rendition) ||
                     rendition.cachedPrefix >= previous.bytes * HEAD_RETRY_GROWTH
             }
             // Most *audio*, not most bytes: renditions differ in bitrate, so the
@@ -161,7 +174,7 @@ internal class HeadAnalyzer(
             return null
         }
 
-        headAttempts[candidate.key] = HeadAttempt(prefix, AutomixModels.availabilityGeneration.value)
+        headAttempts[candidate.key] = HeadAttempt(prefix, AutomixModels.availabilityGeneration.value, cache.renditionEpoch(candidate))
         return candidate
     }
 
@@ -278,9 +291,7 @@ internal class HeadAnalyzer(
         uri: Uri,
         durationSeconds: Double,
     ): AudioCache.Rendition? {
-        val complete = cache.renditionsOf(uri)
-            .filter { AutomixAnalysisSource.isCanonicalYouTubeRendition(uri.getQueryParameter("v"), it.key) }
-            .filter { it.isComplete && it.key !in badRenditions }
+        val complete = availableRenditions(uri).filter { it.isComplete }
         if (complete.isEmpty()) return null
 
         val expected = durationSeconds.takeIf { it.isFinite() && it > 0 }
@@ -347,8 +358,8 @@ internal class HeadAnalyzer(
         val sourceUri = analysisUriFor(trackId, uri) ?: uri
         val videoId = sourceUri.getQueryParameter("v")
         val key = videoId ?: cache.cacheKeyOf(sourceUri)
-        // Preserve real wrong-cut/truncated-file rejections; transient probes never enter this set.
-        if (key in badRenditions) return null
+        // A bad cached file is not evidence against a fresh canonical upstream. Do not
+        // veto recovery using the very cache verdict this alternate reader must escape.
         return AudioCopy(key = key, rendition = null) { cache.loopMediaDataSource(sourceUri) }
     }
 
@@ -356,6 +367,7 @@ internal class HeadAnalyzer(
     fun clear() {
         headAttempts.clear()
         headSkipLogged.clear()
+        renditionVersions.clear()
     }
 
     private companion object {

@@ -8,7 +8,8 @@ object AudioCriticalWindow {
     private const val CANCEL_POLL_MS = 20L
     private val active = AtomicBoolean(false)
     private val monitor = java.lang.Object()
-    private val owners = mutableMapOf<Any, Long>()
+    private data class Owner(val expiresAtNs: Long, val holdNs: Long)
+    private val owners = mutableMapOf<Any, Owner>()
     @Volatile private var nextExpiryNs = Long.MAX_VALUE
 
     fun isActive(): Boolean {
@@ -22,10 +23,20 @@ object AudioCriticalWindow {
         require(maxHoldMs > 0 && maxHoldMs <= MAX_HOLD_MS)
         expireLocked()
         val token = Any()
-        owners[token] = System.nanoTime() + maxHoldMs * 1_000_000L
-        nextExpiryNs = owners.values.minOrNull() ?: Long.MAX_VALUE
+        val holdNs = maxHoldMs * 1_000_000L
+        owners[token] = Owner(System.nanoTime() + holdNs, holdNs)
+        nextExpiryNs = owners.values.minOfOrNull { it.expiresAtNs } ?: Long.MAX_VALUE
         active.set(true)
         token
+    }
+
+    /** Refresh a live owner's watchdog deadline without allowing it to outlive its hold interval. */
+    fun renew(token: Any): Boolean = synchronized(monitor) {
+        expireLocked()
+        val owner = owners[token] ?: return@synchronized false
+        owners[token] = owner.copy(expiresAtNs = System.nanoTime() + owner.holdNs)
+        updateLocked()
+        true
     }
 
     fun exit(token: Any) = synchronized(monitor) {
@@ -62,12 +73,12 @@ object AudioCriticalWindow {
 
     private fun expireLocked() {
         val now = System.nanoTime()
-        owners.entries.removeAll { now - it.value >= 0L }
+        owners.entries.removeAll { now - it.value.expiresAtNs >= 0L }
         updateLocked()
     }
 
     private fun updateLocked() {
-        nextExpiryNs = owners.values.minOrNull() ?: Long.MAX_VALUE
+        nextExpiryNs = owners.values.minOfOrNull { it.expiresAtNs } ?: Long.MAX_VALUE
         active.set(owners.isNotEmpty())
     }
 }

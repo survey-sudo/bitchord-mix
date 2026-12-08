@@ -57,4 +57,45 @@ class LoopDecodeRecoveryTest {
         }
         assertEquals("B", recovery.decode(b, "v1", { false }, { "B" }, { null }))
     }
+
+    @Test fun upstreamNullIsNeverStickyButTheSameFailedCachedSnapshotIsSkipped() {
+        val recovery = LoopDecodeRecovery()
+        var cachedReads = 0
+        var upstreamReads = 0
+        fun read(version: String) = recovery.decode<String>(b, version, { false },
+            cached = { cachedReads++; null },
+            streaming = { upstreamReads++; null },
+        )
+        repeat(5) { assertNull(read("B:100/100:1")) }
+        assertEquals(1, cachedReads)
+        assertEquals("fresh resolving readers are retryable after transport/codec pressure", 5, upstreamReads)
+        assertNull(read("B:100/100:3"))
+        assertEquals("same-size replacement is new cache evidence", 2, cachedReads)
+        assertEquals(6, upstreamReads)
+        assertEquals("recovered", recovery.decode(b, "B:100/100:3", { false },
+            cached = { error("do not repeat the unchanged failed cache reader") }, streaming = { "recovered" }))
+    }
+
+    @Test fun cancelledUpstreamReadDoesNotRefuseTheNextAttempt() {
+        val recovery = LoopDecodeRecovery()
+        var cancelled = false
+        assertNull(recovery.decode<String>(b, "v1", { cancelled }, cached = { null },
+            streaming = { cancelled = true; null }))
+        cancelled = false
+        assertEquals("pcm", recovery.decode(b, "v1", { cancelled }, cached = { null }, streaming = { "pcm" }))
+    }
+
+
+    @Test fun aNonNullPartialPcmDecodeMustTryTheOtherReaderInsteadOfRepeatingThePartial() {
+        val recovery = LoopDecodeRecovery()
+        val full = recovery.decode(b, "v1", { false }, cached = {
+            1_000.takeIf { loopPcmCovers(b.fromSec, b.toSec, b.fromSec, it, 48_000.0) }
+        }, streaming = { 1_602_000 })
+        assertEquals(1_602_000, full)
+        assertFalse(loopPcmCovers(12.56, 45.92, 12.56, 1_000, 48_000.0))
+        assertFalse(loopPcmCovers(12.56, 45.92, 12.8, 2_000_000, 48_000.0))
+        assertTrue(loopPcmCovers(12.56, 45.92, 12.56, 1_601_280, 48_000.0))
+        assertFalse(loopPcmCovers(0.0, 1.0, 0.0, 48_000, Double.NaN))
+    }
+
 }
