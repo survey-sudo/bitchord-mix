@@ -398,12 +398,17 @@ class Vc108RackCompilerTest {
             plan, geometry, fixture.region(DeckTarget.OUT, geometry), fixture.region(DeckTarget.IN, geometry))).value
         for (kind in listOf(EnvelopeKind.ECHO_SEND, EnvelopeKind.REVERB_SEND)) {
             val lane = script.envelopes.single { it.deck == DeckTarget.OUT && it.kind == kind }
-            val peak = lane.values.indexOf(1f)
+            // Restrained sends deliberately peak below unity; smoothness must
+            // inspect their actual peak, not require a fully open wet bus.
+            val peak = lane.values.indexOf(lane.values.max())
+            assertTrue(lane.values[peak] > 0f)
             assertTrue(peak > 0 && lane.timesSec[peak] - lane.timesSec[peak - 1] >= .060)
             for (millisecond in 0..(lane.timesSec.last() * 1000).toInt()) {
                 val start = millisecond / 1000.0
                 val step = ChoreoGuard.evaluateLaneAt(lane, start + .010) - ChoreoGuard.evaluateLaneAt(lane, start)
                 assertTrue(kotlin.math.abs(step) <= .20, "$kind at $start: $step")
+                assertTrue(kotlin.math.abs(step) / lane.values[peak] <= .20f,
+                    "$kind normalized send cliff at $start: $step")
             }
         }
     }
@@ -634,7 +639,8 @@ class Vc108RackCompilerTest {
                     incoming = rack.incoming.copy(lanes = rack.incoming.lanes.map { it.copy(values = it.values.map { 1f }) }),
                 ),
             )
-            assertIs<MixOutcome.Refused>(ScriptExecutionGuard.validate(flat), "$move must reject a unity stub")
+            val flatRefusal = assertIs<MixOutcome.Refused>(ScriptExecutionGuard.validate(flat), "$move must reject a unity stub")
+            assertEquals("forbidden_flat_rack", flatRefusal.detail)
             assertEquals(if (move == DjTechnique.LOOP_ROLL_DROP_SLAM) listOf(4.0, 2.0, 1.0, .5) else
                 if (move == DjTechnique.SPLIT_TIMELINE_LOOP_CARRY_V2) listOf(16.0) else null, script.fxParams.roll?.scheduleBeats)
         }

@@ -35,14 +35,26 @@ class BeatOneLandingTest {
             val fader = curves.fader(DeckTarget.IN)
             val outFader = curves.fader(DeckTarget.OUT)
             val lowPass = assertNotNull(curves.filterLane(DeckTarget.IN))
-            assertTrue(ChoreoGuard.evaluateLaneAt(fader, curves.strike) in 0.63f..0.81f)
+            if (technique == DjTechnique.DOUBLE_DROP) {
+                assertEquals(1f, ChoreoGuard.evaluateLaneAt(fader, curves.strike), 1e-5f)
+                assertEquals(20000f, ChoreoGuard.evaluateLaneAt(lowPass, curves.strike), 1f)
+            } else {
+                assertTrue(ChoreoGuard.evaluateLaneAt(fader, curves.strike) in 0.63f..0.81f)
+                assertEquals(12000f, ChoreoGuard.evaluateLaneAt(lowPass, curves.strike))
+            }
             assertEquals(1f, ChoreoGuard.evaluateLaneAt(fader, curves.arrivalEnd))
-            assertEquals(12000f, ChoreoGuard.evaluateLaneAt(lowPass, curves.strike))
             assertEquals(20000f, ChoreoGuard.evaluateLaneAt(lowPass, curves.arrivalEnd))
             assertEquals(1f, outFader.values[outFader.timesSec.indexOf(curves.arrivalStart)])
             assertTrue(curves.strike - curves.arrivalStart >= curves.beat)
             assertTrue(ChoreoGuard.evaluateLaneAt(outFader, curves.strike + curves.beat) > .1f)
-            assertEquals(20f, ChoreoGuard.evaluateLaneAt(assertNotNull(curves.filterLane(DeckTarget.OUT)), curves.strike))
+            val outgoingCutoff = ChoreoGuard.evaluateLaneAt(assertNotNull(curves.filterLane(DeckTarget.OUT)), curves.strike)
+            if (technique == DjTechnique.RISER_BUILD_DROP || technique == DjTechnique.DOUBLE_DROP) {
+                // Both moves clear low-end kick/sub masking cleanly by beat 1 without hollowing mids.
+                assertTrue(outgoingCutoff in 260f..420f, "$technique strike HPF: $outgoingCutoff")
+            } else if (curves.nativeBridge) {
+                // Wide-BPM bridges sweep A's sub/bass out over their last beats; a ballad keeps its warm body.
+                assertTrue(outgoingCutoff in 220f..560f, "$technique/$energy bridge strike HPF: $outgoingCutoff")
+            } else assertEquals(20f, outgoingCutoff, "$technique must retain its own filter gesture")
             assertTrue(fader.timesSec.zip(fader.values).count { (time, gain) ->
                 time in curves.arrivalStart..curves.strike && gain in 0.01f..0.99f
             } >= 8)
@@ -57,8 +69,8 @@ class BeatOneLandingTest {
                 assertTrue(outFader.values[outFader.timesSec.indexOf(curves.strike)] >= .7f)
                 assertEquals((curves.strike * fixture.sr).roundToLong(), rack.outgoing.riserImpactFrame)
                 val riser = rack.outgoing.lanes.single { it.kind == Vc109LaneKind.HARMONIC_RISER_LEVEL }
-                assertEquals(.55f + .20f * energy / 100f, riser.values.max(), 1e-6f)
-                assertEquals(.075f, riser.values[riser.timesSec.indexOf(curves.strike)])
+                assertEquals(.22f + .16f * energy / 100f, riser.values.max(), 1e-6f)
+                assertEquals(.05f, riser.values[riser.timesSec.indexOf(curves.strike)])
             }
         }
     }
@@ -103,8 +115,16 @@ class BeatOneLandingTest {
             assertTrue(ChoreoGuard.evaluateLaneAt(b, curves.strike) >= .7f, "$technique cue attack softened/delayed")
             assertEquals(1f, ChoreoGuard.evaluateLaneAt(a, curves.strike))
             assertTrue(ChoreoGuard.evaluateLaneAt(a, curves.strike + curves.beat) > .1f)
-            for (deck in DeckTarget.entries) for (kind in listOf(Vc109LaneKind.LR4_LOW_MID_GAIN, Vc109LaneKind.LR4_HIGH_MID_GAIN))
-                assertTrue(curves.rackLanes(deck).single { it.kind == kind }.values.all { it == 1f })
+            for (deck in DeckTarget.entries) for (kind in listOf(Vc109LaneKind.LR4_LOW_MID_GAIN, Vc109LaneKind.LR4_HIGH_MID_GAIN)) {
+                val band = curves.rackLanes(deck).single { it.kind == kind }
+                if (technique == DjTechnique.DROP_SWAP) {
+                    // The isolator sculpts overlap; it must not mute either body
+                    // or reopen A at the cue. Other moves keep their flat bands.
+                    assertTrue(band.values.all { it > 0f && it <= 1f }, "$deck $kind body continuity")
+                    assertTrue(band.values.any { it < 1f }, "$deck $kind must exchange ownership")
+                    if (deck == DeckTarget.IN) assertEquals(1f, band.values.last())
+                } else assertTrue(band.values.all { it == 1f }, "$technique $deck $kind")
+            }
             assertEquals(0f, ChoreoGuard.evaluateLaneAt(a, curves.arrivalEnd))
             assertEquals(1f, ChoreoGuard.evaluateLaneAt(b, curves.arrivalEnd))
             fun power(time: Double): Double {

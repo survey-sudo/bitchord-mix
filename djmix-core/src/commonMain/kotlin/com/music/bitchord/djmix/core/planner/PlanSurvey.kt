@@ -15,16 +15,29 @@ object PlanSurvey {
         val overlapMs: Long,
     )
 
-    data class Result(val rows: List<Row>, val generated: Int, val refusal: String?)
+    data class Result(val rows: List<Row>, val generated: Int, val refusal: String?, val evaluatedPlacements: Int = 0)
 
     fun explain(request: PlannerRequest, catalog: List<RecipeCatalogEntry> = BuiltInRecipeCatalog.entries): Result {
         val trace = PlanTrace()
-        val generated = ClubEnginePlanner.generateCandidates(request, catalog, trace)
+        val stats = ClubEnginePlanner.SearchStats()
+        val generated = ClubEnginePlanner.generateCandidates(request, catalog, trace, stats)
         val rows = MaestroJointRanker.scored(request, generated.candidates, trace).map { (plan, score) ->
-            Row(plan.choreography?.technique?.name ?: plan.recipeId, plan.recipeId, score.total, score.fit, score.parts,
+            val move = plan.choreography
+            val strike = (plan.swapDownbeatMs - plan.frozenExitMs).toDouble()
+            val finish = if (move?.nativeDrop == true) plan.outgoingRhythmAt(strike) else
+                plan.outgoingRhythmAt(plan.overlapDurationMs.toDouble())
+            // Source positions distinguish the solo preparation start from the
+            // audible handover; flags measure real loop geometry, not its name.
+            val geometry = mapOf(
+                "activeOutMs" to plan.outgoingAt(plan.approachMs).toDouble(),
+                "outFinishMs" to finish.toDouble(),
+                "outLoop" to (if (move?.outgoingLoopStartSec != null) 1.0 else 0.0),
+                "inLoop" to (if (move?.incomingLoopStartSec != null) 1.0 else 0.0),
+            )
+            Row(move?.technique?.name ?: plan.recipeId, plan.recipeId, score.total, score.fit, score.parts + geometry,
                 plan.frozenExitMs, plan.frozenEntryMs, plan.overlapDurationMs)
         }
         return Result(rows, generated.candidates.size,
-            if (rows.isEmpty()) (generated.refusalDetail ?: trace.detail(request)) else null)
+            if (rows.isEmpty()) (generated.refusalDetail ?: trace.detail(request)) else null, stats.evaluatedPlacements)
     }
 }

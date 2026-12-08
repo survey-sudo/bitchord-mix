@@ -806,8 +806,21 @@ object RecipeInterpreter {
         val key = CamelotKey.parse(plan.incomingKeyCamelot)
         val pitchClass = key?.let { ((it.number - 8) * 7 + if (it.mode == CamelotMode.A) 9 else 0).mod(12) } ?: 0
         val wetGain = 10.0.pow((move.wetReturnDb.coerceAtMost(-7f) + 7f) / 20.0).toFloat()
-        val echoReturn = if (energy <= .5f) .20f + .28f * energy else .34f + .22f * (energy - .5f)
-        val echoFeedback = if (energy <= .5f) .38f + .24f * energy else .50f + .20f * (energy - .5f)
+        // The wide-BPM native bridge has to carry A's phrase tail across a tempo jump on its own, so its wet
+        // returns are stronger than the subtle ones tuned for beat-matched overlaps (which stay untouched).
+        val bridge = curves?.nativeBridge == true
+        val poly = technique == DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE
+        val echoReturn = when {
+            bridge -> (if (poly) .48f + .16f * energy else .38f + .20f * energy).coerceAtMost(.75f)
+            energy <= .5f -> .20f + .28f * energy
+            else -> .34f + .22f * (energy - .5f)
+        }
+        val echoFeedback = when {
+            bridge -> (if (poly) .58f + .12f * energy else .52f + .14f * energy).coerceAtMost(.72f)
+            energy <= .5f -> .38f + .24f * energy
+            else -> .50f + .20f * (energy - .5f)
+        }
+        val hallBase = if (bridge) (.24f + .16f * energy).coerceAtMost(.45f) else .14f + .12f * energy
         return Vc108RackConfig(
             beatSec = beatSec.coerceIn(.1, 4.0),
             vocalUnmaskAmount = if (hasOutgoingVocalSplit && hasIncomingVocalSplit && (vocalFinish != null ||
@@ -842,9 +855,9 @@ object RecipeInterpreter {
                 },
                 echoFeedback = echoFeedback,
                 hallSend = if (landingTail) 1f else if (hall) .45f else 0f,
-                hallReturn = if (landingTail || hall) (.14f + .12f * energy) * wetGain else 0f,
+                hallReturn = if (landingTail || hall) hallBase * wetGain else 0f,
                 hallFreezeFrame = if (hall && !landingTail) frame((swapSec + .09).coerceAtMost(releaseSec)) else null,
-                tempoRamp = approach, pitchSemitones = plan.outgoingPitchSemitones.coerceIn(-2, 2).toFloat(),
+                tempoRamp = approach,pitchSemitones = plan.outgoingPitchSemitones.coerceIn(-2, 2).toFloat(),
                 vocalMatchDb = move.outgoingVocalMatchDb,
                 splitTimelineLoopCarry = move.bedCarry != null || move.splitTimelineLoopCarry,
                 riserPitchClass = pitchClass,
@@ -858,7 +871,11 @@ object RecipeInterpreter {
             incoming = Vc108DeckConfig(tempoRamp = incomingRamp, vocalMatchDb = move.incomingVocalMatchDb,
                 filterMode = if (curves?.grooveDry == true || curves?.harmonicRiser == true) Vc108FilterMode.HPF
                     else if (curves?.arrivalContinuity == true) Vc108FilterMode.LPF24 else Vc108FilterMode.BYPASS,
-                filterStartHz = if (technique == DjTechnique.HOOK_INTERPOLATION_TEASE) 450f else 700f,
+                filterStartHz = when (technique) {
+                    DjTechnique.HOOK_INTERPOLATION_TEASE -> 450f
+                    DjTechnique.DOUBLE_DROP -> 900f
+                    else -> 700f
+                },
                 filterEndHz = 18000f, filterStartFrame = frame(move.incomingLoopStartMixSec ?: ctxHold(plan)),
                 filterEndFrame = frame(swapSec), filterResonance = .707f,
                 muffleWarmth = if (muffle) 1f else 0f,

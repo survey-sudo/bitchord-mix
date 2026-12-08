@@ -9,6 +9,7 @@ import com.music.bitchord.djmix.core.contracts.RecipeV2
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.contracts.TransitionScriptV1
 import com.music.bitchord.djmix.core.contracts.Vc108Choreography
+import com.music.bitchord.djmix.core.contracts.Vc109LaneKind
 import com.music.bitchord.djmix.core.planner.MusicalEventAlignment
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -75,7 +76,7 @@ class ArrivalBuildTest {
 
     @Test
     fun aLoudLandingBuildsBIntoTheDropInsteadOfSteppingAtTheStrike() {
-        for (technique in listOf(DjTechnique.DROP_SWAP, DjTechnique.RISER_BUILD_DROP)) {
+        for (technique in listOf(DjTechnique.DROP_SWAP)) {
             val level = curves(plan(technique, null))
             val planned = plan(technique, 11.0)
             val built = curves(planned)
@@ -87,19 +88,19 @@ class ArrivalBuildTest {
             val levelFilter = assertNotNull(level.filterLane(DeckTarget.IN))
 
             val arrivalStart = built.arrivalStart
-            assertTrue(at(b, arrivalStart) >= .45f, "$technique: B at arrivalStart ${at(b, arrivalStart)}")
-            assertTrue(at(b, arrivalStart) > at(levelB, arrivalStart) + .25f, "$technique: B should be well above the unbuilt layer")
+            assertTrue(at(b, arrivalStart) >= .60f, "$technique: B at arrivalStart ${at(b, arrivalStart)}")
+            assertTrue(at(b, arrivalStart) > at(levelB, arrivalStart) + .15f, "$technique: B should build higher than a level tease")
             // The build starts several beats before the last one, not inside it.
             assertTrue(at(b, arrivalStart - 4 * built.beat) > at(levelB, arrivalStart - 4 * built.beat) + .05f,
                 "$technique: build must be audible 4 beats ahead")
             assertTrue(isNonDecreasing(b), "$technique: B must never fall while building")
             assertTrue(a.values.zipWithNext().all { (x, y) -> y <= x + 1e-4f }, "$technique: A must only give way")
-            assertTrue(at(a, arrivalStart) < .95f, "$technique: A should already be giving way ${at(a, arrivalStart)}")
+            assertTrue(at(a, arrivalStart) < .85f, "$technique: A should already be giving way ${at(a, arrivalStart)}")
             assertTrue(at(a, arrivalStart) > .5f, "$technique: A is still the main body ${at(a, arrivalStart)}")
             assertEquals(1f, at(b, built.arrivalEnd), 1e-6f)
             assertEquals(0f, at(a, built.arrivalEnd), 1e-6f)
 
-            assertTrue(at(filter, arrivalStart) > 4000f, "$technique: low-pass at arrivalStart ${at(filter, arrivalStart)}")
+            assertTrue(at(filter, arrivalStart) > 8000f, "$technique: low-pass at arrivalStart ${at(filter, arrivalStart)}")
             assertTrue(at(filter, arrivalStart) > at(levelFilter, arrivalStart))
             assertTrue(isNonDecreasing(filter), "$technique: low-pass only opens")
             assertEquals(12000f, at(filter, built.strike), 1f)
@@ -109,7 +110,7 @@ class ArrivalBuildTest {
             val window = built.beat
             val cliff = maxRise(levelB, window, 0.0, built.arrivalEnd)
             val softened = maxRise(b, window, 0.0, built.arrivalEnd)
-            assertTrue(cliff - softened > .2f, "$technique: one-beat rise $cliff -> $softened")
+            assertTrue(cliff - softened > .15f, "$technique: one-beat rise $cliff -> $softened")
 
             val geometry = RecipeInterpreter.freezeVc108DeckRates(planned, fixture.geometry, fixture.sr)
             val compiled = RecipeInterpreter.compileFrozen(recipe(technique), planned, geometry,
@@ -117,6 +118,25 @@ class ArrivalBuildTest {
             val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(compiled, "$technique: $compiled").value
             assertIs<MixOutcome.Ok<TransitionScriptV1>>(ScriptExecutionGuard.validateFrozen(script, planned), "$technique")
         }
+    }
+
+    @Test
+    fun riserBuildDropUsesItsRiserInsteadOfBuildingTheFullIncomingSongUnderA() {
+        val unmeasured = curves(plan(DjTechnique.RISER_BUILD_DROP, null))
+        val loudLanding = curves(plan(DjTechnique.RISER_BUILD_DROP, 11.0))
+        assertSameCurves(unmeasured, loudLanding, "RISER_BUILD_DROP")
+        val lane = loudLanding.rackLanes(DeckTarget.OUT).single {
+            it.kind == Vc109LaneKind.HARMONIC_RISER_LEVEL
+        }
+        assertTrue(lane.values.max() > .1f, "the riser itself still builds audibly")
+    }
+
+    @Test
+    fun beatMatchedLoopRollKeepsItsIncomingBedWhateverTheArrivalLift() {
+        val move = Vc108Choreography(DjTechnique.LOOP_ROLL_DROP_SLAM, beatMatched = true, nativeDrop = false)
+        val level = curves(plan(DjTechnique.LOOP_ROLL_DROP_SLAM, null, move))
+        val loudLanding = curves(plan(DjTechnique.LOOP_ROLL_DROP_SLAM, 12.0, move))
+        assertSameCurves(level, loudLanding, "LOOP_ROLL_DROP_SLAM")
     }
 
     @Test
@@ -128,7 +148,7 @@ class ArrivalBuildTest {
         assertTrue(gains.zipWithNext().all { (x, y) -> y >= x - 1e-6f }, "$gains")
         assertTrue(gains[0] < gains[3], "$gains")
         assertEquals(gains[3], gains[4], 1e-6f)
-        assertTrue(gains.max() <= .56f, "the build stays under the landing level: $gains")
+        assertTrue(gains.max() <= .70f, "the build stays under the landing level: $gains")
     }
 
     @Test

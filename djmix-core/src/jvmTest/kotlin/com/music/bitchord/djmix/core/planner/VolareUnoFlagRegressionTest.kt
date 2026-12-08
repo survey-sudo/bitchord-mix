@@ -72,7 +72,7 @@ class VolareUnoFlagRegressionTest {
         val rack = assertNotNull(script(plan).vc108Rack).outgoing
         val riser = rack.lanes.singleOrNull { it.kind == Vc109LaneKind.HARMONIC_RISER_LEVEL }
         assertNotNull(riser, "F1 must author a harmonic riser, including a wide-BPM native drop")
-        assertTrue(riser.values.max() >= .5f)
+        assertTrue(value(riser, curves.strike - 4 * curves.beat) > 0f, "native riser builds before deck B enters")
         assertTrue(value(riser, curves.strike + .04) > 0f, "riser tail bridges the strike")
         assertTrue(rack.riserEndFrame > rack.riserStartFrame)
         assertTrue(curves.tensionHz in 900f..1350f)

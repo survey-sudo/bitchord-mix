@@ -380,7 +380,18 @@ internal object TrackSignalOps {
     fun entryAllowed(track: TrackAnalysisV3, entryMs: Long, isDrop: Boolean, djLevel: DjLevel): Boolean =
         entryAllowed(track, entryMs, isDrop)
 
-    fun entryAllowed(track: TrackAnalysisV3, entryMs: Long, isDrop: Boolean): Boolean {
+    // Structural labels are ranking evidence, never physical admission. If an
+    // opening label is wrong, retain phrase/pickup alternatives instead of
+    // exhausting the pair. Decode/runway bounds remain the placement owner's job.
+    @Suppress("UNUSED_PARAMETER")
+    fun entryAllowed(track: TrackAnalysisV3, entryMs: Long, isDrop: Boolean): Boolean =
+        entryMs >= 0L && entryMs < safeInEndMs(track)
+
+    /** Strict origin/ae3 structural entry rule used by Pass 1 before soft-admission fallback. */
+    internal fun entryStrictAllowed(track: TrackAnalysisV3, entryMs: Long, isDrop: Boolean): Boolean =
+        entryAllowed(track, entryMs, isDrop) && isPreferredStructuralEntry(track, entryMs, isDrop)
+
+    private fun isPreferredStructuralEntry(track: TrackAnalysisV3, entryMs: Long, isDrop: Boolean): Boolean {
         val intro = firstIntroDownbeatMs(track)
         val barMs = barDurationMs(track)
         val verse = songArc(track).firstVerseStartMs
@@ -394,8 +405,25 @@ internal object TrackSignalOps {
         val verifiedUnlock = skipSec <= MIX_MAX_ENTRY_SKIP_SECONDS &&
             !pastFirstPeak &&
             isVerifiedEntryUnlockAnchor(track, entryMs, barMs, isDrop, firstPeakMs)
-        if (verse != null && entryMs > maxOf(intro, verse)) return verifiedUnlock
-        return isDrop || verifiedUnlock || entryMs <= intro + minOf(20L * barMs, 36_000L)
+        return if (verse != null && entryMs > maxOf(intro, verse)) verifiedUnlock
+        else isDrop || verifiedUnlock || entryMs <= intro + minOf(20L * barMs, 36_000L)
+    }
+
+    /** Cost of skipping the opening arc; degraded choices stay playable. */
+    fun entryPreferencePenalty(track: TrackAnalysisV3, entryMs: Long, isDrop: Boolean): Double {
+        val skipSec = (entryMs - firstIntroDownbeatMs(track)).coerceAtLeast(0L) / 1000.0
+        val preferred = isPreferredStructuralEntry(track, entryMs, isDrop)
+        val deepSkip = ((skipSec - 16.0) / MIX_MAX_ENTRY_SKIP_SECONDS).coerceIn(0.0, 1.0)
+        return (if (preferred) 0.0 else .35) + .15 * deepSkip
+    }
+
+    /** Quiet/breath/lyric-start cues outrank uncertain active vocals, without a cue veto. */
+    fun vocalEntryPenalty(track: TrackAnalysisV3, entryMs: Long): Double {
+        val opening = maxOf(track.silentIntroEndMs, track.recommendedCueInMs)
+        if (entryMs <= opening + 40 || track.lyricSpans.any { abs(it.startMs - entryMs) <= 40 } ||
+            track.breathPocketsMs.any { entryMs in it.startMs..it.endMs }) return 0.0
+        val vocal = vocalAtMs(track, entryMs) ?: return .08
+        return .40 * ((vocal - .20f) / .80f).coerceIn(0f, 1f)
     }
 
     fun headBuildup(track: TrackAnalysisV3): TimeRangeMs? {

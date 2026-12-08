@@ -1,27 +1,28 @@
 package com.music.bitchord.djmix.core.planner.maestro
 
 import com.music.bitchord.djmix.core.contracts.AcousticGate
+import com.music.bitchord.djmix.core.contracts.AcousticHardDefect
 import com.music.bitchord.djmix.core.contracts.AcousticProbeSource
 import com.music.bitchord.djmix.core.contracts.AcousticVerdict
 import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.DjTechnique
 import com.music.bitchord.djmix.core.contracts.MIX_MAX_STRETCH
-import com.music.bitchord.djmix.core.contracts.StemKind
-import com.music.bitchord.djmix.core.contracts.energyFraction
 import com.music.bitchord.djmix.core.contracts.NativeSessionAdmissionDecision
+import com.music.bitchord.djmix.core.contracts.StemKind
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
+import com.music.bitchord.djmix.core.contracts.energyFraction
 import com.music.bitchord.djmix.core.planner.AcousticMixVerifier
 import com.music.bitchord.djmix.core.planner.CamelotKey
 import com.music.bitchord.djmix.core.planner.LayeringHarmony
-import com.music.bitchord.djmix.core.planner.PlanTrace
 import com.music.bitchord.djmix.core.planner.MusicalEventAlignment
+import com.music.bitchord.djmix.core.planner.PlanTrace
 import com.music.bitchord.djmix.core.planner.PlannerRequest
 import com.music.bitchord.djmix.core.planner.TempoBridgePlanner
 import com.music.bitchord.djmix.core.planner.TrackSignalOps
+import com.music.bitchord.djmix.core.planner.approachMs
 import com.music.bitchord.djmix.core.planner.incomingAt
 import com.music.bitchord.djmix.core.planner.outgoingAt
 import com.music.bitchord.djmix.core.planner.outgoingRhythmAt
-import com.music.bitchord.djmix.core.planner.approachMs
 import com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard
 import kotlin.math.abs
 
@@ -88,18 +89,22 @@ internal object MaestroJointRanker {
                 if (plan.acousticVerification == null) AcousticMixVerifier.verifyWithRepair(request, plan) else plan
             }
             .filter { plan ->
-                val decision = NativeSessionAdmissionDecision.of(plan.acousticVerification)
-                if (!decision.admitted) trace?.reject(plan, PlanTrace.verifierCause(decision))
-                // A clash the plan already handles by carving A's melody (vc94's answer) is a
-                // ranking cost (harmony score), not a veto: the simulated roughness ignores the carve.
-                val harmonySafe = plan.acousticVerification?.gates?.get(AcousticGate.G6_HARMONY) != false ||
-                    plan.choreography?.melodySwap == true
-                val simulationSafe = plan.acousticVerification?.let {
-                    it.source != AcousticProbeSource.ENVELOPE_SIMULATION || it.verdict != AcousticVerdict.FAILED
-                } ?: true
-                if (!simulationSafe) trace?.reject(plan, "verifier:catastrophic-energy")
-                if (!harmonySafe) trace?.reject(plan, "verifier:key-clash")
-                decision.admitted && harmonySafe && simulationSafe
+                val report = plan.acousticVerification
+                val decision = NativeSessionAdmissionDecision.of(report)
+                // Envelope simulation is advisory except for a catastrophic dead-silence hole;
+                // measured physical hazards remain rejected by NativeSessionAdmissionDecision.
+                val catastrophicSimulatedHole = report?.source == AcousticProbeSource.ENVELOPE_SIMULATION &&
+                    report.verdict == AcousticVerdict.FAILED &&
+                    AcousticGate.G4_ENERGY !in report.unavailableEvidence &&
+                    AcousticGate.G4_ENERGY in report.gates &&
+                    report.gates[AcousticGate.G4_ENERGY] == false &&
+                    AcousticHardDefect.ENERGY_HOLE in report.hardDefects &&
+                    (report.metrics["energyDipLu"] ?: 0.0) >= 24.0
+                if (!decision.admitted || catastrophicSimulatedHole) {
+                    trace?.reject(plan, if (catastrophicSimulatedHole) "verifier:catastrophic-energy"
+                        else PlanTrace.verifierCause(decision))
+                }
+                decision.admitted && !catastrophicSimulatedHole
             }
             .filter { plan ->
                 val cause = MusicalEventAlignment.nonGlideDoubleDropRefusal(request, plan, requireTransient = false)
@@ -167,10 +172,14 @@ internal object MaestroJointRanker {
             ?: CamelotKey.compatibilityScore(
                 out.keyCamelot, incoming.keyCamelot, out.keyConfidence, incoming.keyConfidence,
             )
-        val outEnergy = TrackSignalOps.meanEnergyInWindow(out, plan.frozenExitMs,
-            minOf(outEnd, plan.frozenExitMs + 4 * outBar))
-        val inEnergy = TrackSignalOps.meanEnergyInWindow(incoming, plan.frozenEntryMs,
-            minOf(inEnd, plan.frozenEntryMs + 4 * inBar))
+        // Measure the 4-bar handover energy at the actual arrival/overlap instead of solo approach prep.
+        val outEnergyStart = if (plan.choreography?.nativeDrop == true)
+            (outStrike.toLong() - 2 * outBar).coerceAtLeast(0L) else activeStart
+        val outEnergy = TrackSignalOps.meanEnergyInWindow(out, outEnergyStart,
+            minOf(TrackSignalOps.safeOutEndMs(out), outEnergyStart + 4 * outBar))
+        val inEnergyStart = if (plan.choreography?.nativeDrop == true) inStrike.toLong() else plan.frozenEntryMs
+        val inEnergy = TrackSignalOps.meanEnergyInWindow(incoming, inEnergyStart,
+            minOf(TrackSignalOps.safeInEndMs(incoming), inEnergyStart + 4 * inBar))
         val energyContinuity = if (outEnergy == null || inEnergy == null) .5 else (1.0 - abs(outEnergy - inEnergy)).coerceIn(0.0, 1.0)
 
         val rate = plan.choreography?.outgoingRate ?: 1.0
@@ -206,9 +215,25 @@ internal object MaestroJointRanker {
         val lift = plan.recipeParams[MusicalEventAlignment.ARRIVAL_LIFT_DB]
         val unearnedLift = if (move in ARRIVAL_MOVES && lift != null && lift.isFinite())
             (.025 * (lift - 2.0)).coerceIn(0.0, .20) * (1.0 - .5 * energyFraction(request.mixEnergy)) else 0.0
+        val report = plan.acousticVerification
+        val simulatedEnergyCost = if (report?.source == AcousticProbeSource.ENVELOPE_SIMULATION &&
+            (report.verdict == AcousticVerdict.FAILED || report.gates[AcousticGate.G4_ENERGY] == false)) .45 else 0.0
+        val harmonyCost = if (report?.gates?.get(AcousticGate.G6_HARMONY) == false &&
+            choreography?.melodySwap != true) .35 else 0.0
+        val dualVocalCost = if (report?.gates?.get(AcousticGate.G2_DUAL_VOCAL) == false) .55 else 0.0
+        // Charge soft-admission opening costs only for entries outside strict structural/vocal preference.
+        val softEntry = !TrackSignalOps.entryStrictAllowed(incoming, plan.frozenEntryMs, landsOnDrop)
+        val openingVocalRisk = if (!landsOnDrop &&
+            plan.frozenEntryMs > maxOf(incoming.silentIntroEndMs, incoming.recommendedCueInMs) + 40 &&
+            (TrackSignalOps.vocalAtMs(incoming, plan.frozenEntryMs) ?: 0f) > .40f) {
+            TrackSignalOps.vocalEntryPenalty(incoming, plan.frozenEntryMs)
+        } else 0.0
+        val openingCost = (if (softEntry) TrackSignalOps.entryPreferencePenalty(incoming, plan.frozenEntryMs, landsOnDrop) else 0.0) +
+            openingVocalRisk
         val fit = acoustic * .30 + phraseFit * .18 + vocalProtection * .20 + harmony * .12 +
             energyContinuity * .10 + tempoFit * .10 + songFit +
-            plan.tasteAdjustment - compactPenalty - entryCost - unearnedLift +
+            plan.tasteAdjustment - compactPenalty - entryCost - unearnedLift - openingCost -
+            simulatedEnergyCost - harmonyCost - dualVocalCost +
             if (cleanSectionArrival || landsOnDrop && resolvesBuild) .04 else 0.0
         val earnedPeak = landsOnDrop || (move == DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE) ||
             (move == DjTechnique.LOOP_ROLL_DROP_SLAM && choreography.nativeDrop) ||
@@ -218,7 +243,9 @@ internal object MaestroJointRanker {
         return CandidateScore(total = fit + tilt, fit = fit, parts = mapOf(
             "acoustic" to acoustic, "phrase" to phraseFit, "vocal" to vocalProtection, "harmony" to harmony,
             "energy" to energyContinuity, "tempo" to tempoFit, "song" to songFit, "compact" to -compactPenalty,
-            "entry" to -entryCost, "lift" to (lift ?: Double.NaN), "liftCost" to -unearnedLift, "tilt" to tilt,
+            "entry" to -entryCost, "opening" to -openingCost, "simulatedEnergyCost" to -simulatedEnergyCost,
+            "harmonyCost" to -harmonyCost, "dualVocalCost" to -dualVocalCost,
+            "lift" to (lift ?: Double.NaN), "liftCost" to -unearnedLift, "tilt" to tilt,
             "overlapBars" to plan.overlapDurationMs / outBar.toDouble()))
     }
 
