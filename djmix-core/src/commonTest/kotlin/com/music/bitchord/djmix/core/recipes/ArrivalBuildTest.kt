@@ -88,19 +88,19 @@ class ArrivalBuildTest {
             val levelFilter = assertNotNull(level.filterLane(DeckTarget.IN))
 
             val arrivalStart = built.arrivalStart
-            assertTrue(at(b, arrivalStart) >= .45f, "$technique: B at arrivalStart ${at(b, arrivalStart)}")
-            assertTrue(at(b, arrivalStart) > at(levelB, arrivalStart) + .25f, "$technique: B should be well above the unbuilt layer")
+            assertTrue(at(b, arrivalStart) >= .60f, "$technique: B at arrivalStart ${at(b, arrivalStart)}")
+            assertTrue(at(b, arrivalStart) > at(levelB, arrivalStart) + .15f, "$technique: B should build higher than a level tease")
             // The build starts several beats before the last one, not inside it.
             assertTrue(at(b, arrivalStart - 4 * built.beat) > at(levelB, arrivalStart - 4 * built.beat) + .05f,
                 "$technique: build must be audible 4 beats ahead")
             assertTrue(isNonDecreasing(b), "$technique: B must never fall while building")
             assertTrue(a.values.zipWithNext().all { (x, y) -> y <= x + 1e-4f }, "$technique: A must only give way")
-            assertTrue(at(a, arrivalStart) < .95f, "$technique: A should already be giving way ${at(a, arrivalStart)}")
+            assertTrue(at(a, arrivalStart) < .85f, "$technique: A should already be giving way ${at(a, arrivalStart)}")
             assertTrue(at(a, arrivalStart) > .5f, "$technique: A is still the main body ${at(a, arrivalStart)}")
             assertEquals(1f, at(b, built.arrivalEnd), 1e-6f)
             assertEquals(0f, at(a, built.arrivalEnd), 1e-6f)
 
-            assertTrue(at(filter, arrivalStart) > 4000f, "$technique: low-pass at arrivalStart ${at(filter, arrivalStart)}")
+            assertTrue(at(filter, arrivalStart) > 8000f, "$technique: low-pass at arrivalStart ${at(filter, arrivalStart)}")
             assertTrue(at(filter, arrivalStart) > at(levelFilter, arrivalStart))
             assertTrue(isNonDecreasing(filter), "$technique: low-pass only opens")
             assertEquals(12000f, at(filter, built.strike), 1f)
@@ -110,7 +110,7 @@ class ArrivalBuildTest {
             val window = built.beat
             val cliff = maxRise(levelB, window, 0.0, built.arrivalEnd)
             val softened = maxRise(b, window, 0.0, built.arrivalEnd)
-            assertTrue(cliff - softened > .2f, "$technique: one-beat rise $cliff -> $softened")
+            assertTrue(cliff - softened > .15f, "$technique: one-beat rise $cliff -> $softened")
 
             val geometry = RecipeInterpreter.freezeVc108DeckRates(planned, fixture.geometry, fixture.sr)
             val compiled = RecipeInterpreter.compileFrozen(recipe(technique), planned, geometry,
@@ -148,7 +148,7 @@ class ArrivalBuildTest {
         assertTrue(gains.zipWithNext().all { (x, y) -> y >= x - 1e-6f }, "$gains")
         assertTrue(gains[0] < gains[3], "$gains")
         assertEquals(gains[3], gains[4], 1e-6f)
-        assertTrue(gains.max() <= .56f, "the build stays under the landing level: $gains")
+        assertTrue(gains.max() <= .70f, "the build stays under the landing level: $gains")
     }
 
     @Test

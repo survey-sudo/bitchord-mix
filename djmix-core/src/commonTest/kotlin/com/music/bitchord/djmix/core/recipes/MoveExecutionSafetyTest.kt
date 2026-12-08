@@ -238,4 +238,30 @@ class MoveExecutionSafetyTest {
         val riser = c.rackLanes(DeckTarget.OUT).single { it.kind == Vc109LaneKind.HARMONIC_RISER_LEVEL }
         assertTrue(riser.values.max() in .22f.. .40f)
     }
+
+    @Test
+    fun beatMatchedDropSwapAndDoubleDropTeaseIncomingBeforeStrikeWithoutSubBassClash() {
+        val dropSwap = curves(DjTechnique.DROP_SWAP, release = 16.0, hold = 0.0, strikeSec = 10.0)
+        val dsIn = dropSwap.fader(DeckTarget.IN)
+        val dsOut = dropSwap.fader(DeckTarget.OUT)
+        val dsLpf = assertNotNull(dropSwap.filterLane(DeckTarget.IN))
+        val dsLow = dropSwap.rackLanes(DeckTarget.IN).single { it.kind == Vc109LaneKind.LR4_LOW_GAIN }
+        assertTrue(at(dsIn, dropSwap.arrivalStart) >= .42f, "DROP_SWAP B tease too buried: ${at(dsIn, dropSwap.arrivalStart)}")
+        assertTrue(at(dsLpf, dropSwap.arrivalStart) >= 6000f, "DROP_SWAP B filter too muffled: ${at(dsLpf, dropSwap.arrivalStart)}")
+        assertEquals(0f, at(dsLow, dropSwap.arrivalStart - dropSwap.beat), 1e-5f)
+        assertTrue(dropSwap.arrivalEnd - dropSwap.strike >= 3.5 * dropSwap.beat, "DROP_SWAP post-strike glide too short")
+        assertTrue(at(dsOut, dropSwap.strike + 2 * dropSwap.beat) > .15f, "DROP_SWAP chopped A in 2 beats")
+
+        val doubleDrop = curves(DjTechnique.DOUBLE_DROP, release = 18.0, hold = 0.0, strikeSec = 10.0)
+        val ddIn = doubleDrop.fader(DeckTarget.IN)
+        val ddLpf = assertNotNull(doubleDrop.filterLane(DeckTarget.IN))
+        val ddLow = doubleDrop.rackLanes(DeckTarget.IN).single { it.kind == Vc109LaneKind.LR4_LOW_GAIN }
+        assertTrue(at(ddIn, doubleDrop.strike - 4 * doubleDrop.beat) >= .50f,
+            "DOUBLE_DROP B tease too buried 1 bar out: ${at(ddIn, doubleDrop.strike - 4 * doubleDrop.beat)}")
+        assertTrue(at(ddIn, doubleDrop.strike - 2 * doubleDrop.beat) >= .70f,
+            "DOUBLE_DROP B should arrive smoothly without a 1-beat cliff: ${at(ddIn, doubleDrop.strike - 2 * doubleDrop.beat)}")
+        assertTrue(at(ddLpf, doubleDrop.strike - 2 * doubleDrop.beat) >= 10000f,
+            "DOUBLE_DROP LPF should already be open before the drop: ${at(ddLpf, doubleDrop.strike - 2 * doubleDrop.beat)}")
+        assertEquals(0f, at(ddLow, doubleDrop.strike - 2 * doubleDrop.beat), 1e-5f)
+    }
 }
