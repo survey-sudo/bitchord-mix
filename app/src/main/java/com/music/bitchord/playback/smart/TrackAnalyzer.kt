@@ -326,6 +326,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
     private val running = AnalysisWorkRegistry()
     private val transientRetries = AnalysisRetryGate()
     private val passAbort = ThreadLocal<() -> Boolean>()
+    private val loopDecodeRecovery = LoopDecodeRecovery()
     @Volatile private var foregroundOccurrence: String? = null
 
     /**
@@ -1234,13 +1235,17 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         storeBridge.triggerDjmixMigrationOnce()
         ensureQueuePrepRegistered()
         npuStemBridge.scheduleNpuBridgeSetupOnce()
+        // A restored analysis is not proof that its audio is still cached. Start B's
+        // full canonical copy when the queue/pair is known, before model/analysis gates
+        // and well before a plan's decode deadline. The cache deduplicates live writers.
+        val analysisUri = analysisUriFor(trackId, uri) ?: return
+        if (!requireFull && !LocalAudioSource.isLocal(analysisUri)) requestHeadAsync(analysisUri)
         if (trackId in running) return
         if (overheated) {
             rememberAnalysisSource(trackId, uri, durationSeconds)
             restoreOnce(trackId)
             return
         }
-        val analysisUri = analysisUriFor(trackId, uri) ?: return
         rememberAnalysisSource(trackId, analysisUri, durationSeconds)
         restoreOnce(trackId)
         if (!AutomixModels.isReady()) {
@@ -1812,7 +1817,11 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                         }
                     }
                     if (match != null) {
-                        sourceAnalysisUris[trackId] = Uri.parse(AutomixAnalysisSource.opusUri(match.videoId))
+                        val matchedUri = Uri.parse(AutomixAnalysisSource.opusUri(match.videoId))
+                        sourceAnalysisUris[trackId] = matchedUri
+                        // Source matching completes asynchronously: do not wait for another
+                        // prep attempt to request the newly known canonical recording.
+                        if (!released && !stopped) requestHeadAsync(matchedUri)
                         sourcePending.remove(trackId)
                         Log.d(TAG, "Automix analysis for $trackId will use YouTube Opus ${match.videoId}")
                         emitUpdate(trackId)
@@ -2086,35 +2095,44 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         val began = SystemClock.elapsedRealtime()
         onStep?.invoke("stream")
         val analysisUri = if (LocalAudioSource.isLocal(uri)) null else analysisUriFor(trackId, uri)
+        val sourceVersion = renditionSummary(uri, analysisUri)
+        val requestKey = LoopDecodeRecovery.Key(trackId, sampleRate, max(0.0, fromSeconds), toSeconds)
         var sourceReady: Boolean? = null
-        val copy = try {
-            headAnalyzer.copyToRead(trackId, uri, durationSeconds)
-        } catch (error: Throwable) {
-            recordAnalysisFailure(AnalysisFailure(AnalysisFailureStage.HEAD, "copy", trackId, error.javaClass.name), error)
-            null
-        } ?: if (!LocalAudioSource.isLocal(uri)) try {
-            sourceReady = AudioCache.ensureTrackCachedForLoop(analysisUri ?: uri, toSeconds, durationSeconds, timeoutMs = 12_000L) {
-                yieldOrStopped()
-            }
-            if (yieldOrStopped()) return loopMiss(trackId, "stopped_after_source_wait", fromSeconds, toSeconds, sourceReady)
-            headAnalyzer.copyToRead(trackId, analysisUri ?: uri, durationSeconds)
-        } catch (error: Throwable) {
-            recordAnalysisFailure(AnalysisFailure(AnalysisFailureStage.HEAD, "loop_cache_wait", trackId, error.javaClass.name), error)
-            null
-        } else null
-        val loopCopy = copy ?: try {
-            headAnalyzer.streamingCopyForLoop(trackId, uri, durationSeconds)
-        } catch (error: Throwable) {
-            recordAnalysisFailure(AnalysisFailure(AnalysisFailureStage.HEAD, "stream_copy", trackId, error.javaClass.name), error)
-            null
-        } ?: return loopMiss(trackId, "no_source_bytes", fromSeconds, toSeconds, sourceReady, durationSeconds,
-            renditionSummary(uri, analysisUri))
-        onStep?.invoke("decode")
-        if (yieldOrStopped()) return loopMiss(trackId, "stopped_before_decode", fromSeconds, toSeconds, sourceReady)
-        val (stereo, start) = loopCopy.open()?.use { source ->
-            AudioDecoder.decodeRegionStereo(source, max(0.0, fromSeconds), toSeconds) { yieldOrStopped() }
-        } ?: return loopMiss(trackId, "decode_returned_null:${loopCopy.key}", fromSeconds, toSeconds, sourceReady,
-            durationSeconds, renditionSummary(uri, analysisUri))
+        var decodePath = "cached"
+        var missReason = "no_source_bytes"
+        fun decode(copy: AudioCopy) = run {
+            sourceReady = copy.rendition?.isComplete
+            missReason = "${decodePath}_open_returned_null:${copy.key}"
+            copy.open()?.use { source ->
+                missReason = "${decodePath}_decode_returned_null:${copy.key}"
+                onStep?.invoke("decode")
+                AudioDecoder.decodeRegionStereo(source, max(0.0, fromSeconds), toSeconds) { yieldOrStopped() }
+            }?.let { copy to it }
+        }
+        val decoded = loopDecodeRecovery.decode(
+            key = requestKey,
+            sourceVersion = sourceVersion,
+            shouldAbort = ::yieldOrStopped,
+            cached = {
+                runCatching { headAnalyzer.copyToRead(trackId, analysisUri ?: uri, durationSeconds)?.let(::decode) }
+                    .onFailure { error ->
+                        missReason = "cached_decode_exception:${error.javaClass.simpleName}"
+                        recordAnalysisFailure(AnalysisFailure(AnalysisFailureStage.HEAD, "loop_cached_decode", trackId, error.javaClass.name), error)
+                    }.getOrNull()
+            },
+            streaming = if (LocalAudioSource.isLocal(uri)) null else ({
+                decodePath = "upstream"
+                missReason = "upstream_source_unavailable"
+                runCatching { headAnalyzer.streamingCopyForLoop(trackId, uri)?.let(::decode) }
+                    .onFailure { error ->
+                        missReason = "upstream_decode_exception:${error.javaClass.simpleName}"
+                        recordAnalysisFailure(AnalysisFailure(AnalysisFailureStage.HEAD, "loop_stream_decode", trackId, error.javaClass.name), error)
+                    }.getOrNull()
+            }),
+        ) ?: return loopMiss(trackId, if (yieldOrStopped()) "stopped_during_decode" else missReason,
+            fromSeconds, toSeconds, sourceReady, durationSeconds, renditionSummary(uri, analysisUri))
+        val (loopCopy, pcm) = decoded
+        val (stereo, start) = pcm
         if (stereo.left.isEmpty()) return loopMiss(trackId, "decode_empty:${loopCopy.key}", fromSeconds, toSeconds, sourceReady)
         var rawLeft = stereo.left
         var rawRight = stereo.right
@@ -2208,6 +2226,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         sourceResolutions.clear()
         sourceResolutionAttempted.clear()
         headAnalyzer.clear()
+        loopDecodeRecovery.clear()
         provisional.clear()
         restoreAttempted.clear()
         shortDecodes.clear()

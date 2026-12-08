@@ -580,7 +580,7 @@ class PairPreparer(
             // new window while this runs (see PrepPriority).
             PrepPriority.decoding {
                 canonicalResources.pcm(track.id, sampleRate, fromSec, toSec)
-                    ?: if (activeRequest?.floorFrom != null) null else this@PairPreparer.decodeRegion(track, fromSec, toSec, sampleRate)?.also {
+                    ?: this@PairPreparer.decodeRegion(track, fromSec, toSec, sampleRate)?.also {
                         canonicalResources.putPcm(track.id, sampleRate, it)
                     }
             }

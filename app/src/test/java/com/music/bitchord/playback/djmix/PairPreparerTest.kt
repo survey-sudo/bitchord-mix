@@ -1837,6 +1837,39 @@ class PairPreparerTest {
     }
 
     @Test
+    fun floorRecoveryDecodesMissingPcmInsteadOfAssumingItIsStillInTheResourceCache() {
+        val scheduler = TestCoroutineScheduler()
+        val dispatcher = StandardTestDispatcher(scheduler)
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        val worker = Executors.newSingleThreadExecutor()
+        val analyses = mapOf("A" to usableAnalysis("A"), "B" to usableAnalysis("B"))
+        val decoded = CopyOnWriteArrayList<String>()
+        val preparer = pcmRetryPreparer(scope, dispatcher, worker, analyses, AtomicInteger(0)) { track, from, to, rate ->
+            decoded += track.id
+            decodedRegion(track, from, to, rate)
+        }
+        val previous = TransitionPlanV1(
+            planId = "previous", generation = 1, outTrackId = "A", inTrackId = "B",
+            djLevel = CoreDjLevel.CLUB, geometry = TransitionGeometry.BRIDGE,
+            frozenExitMs = 172_000L, frozenEntryMs = 0L, swapDownbeatMs = 180_000L,
+            overlapDurationMs = 16_000L, barDurationMs = 2_000L, recipeId = "S5", recipeName = "fixture",
+        )
+        try {
+            // No preceding preparation: simulate floor recovery after retained PCM was evicted.
+            preparer.trigger(pcmRetryRequest(2L).copy(floorFrom = previous))
+            worker.submit {}.get(4, TimeUnit.SECONDS)
+            assertEquals(listOf("A", "B"), decoded.toList())
+            assertNotNull(preparer.state.value?.outRegion)
+            assertNotNull(preparer.state.value?.inRegion)
+            assertEquals(PrepState.PREPARED, preparer.state.value?.state)
+        } finally {
+            preparer.release()
+            worker.shutdownNow()
+            scope.cancel()
+        }
+    }
+
+    @Test
     fun exhaustedIncompletePcmEventuallyAbandonsWithPcmCoverageIncomplete() {
         val scheduler = TestCoroutineScheduler()
         val dispatcher = StandardTestDispatcher(scheduler)
