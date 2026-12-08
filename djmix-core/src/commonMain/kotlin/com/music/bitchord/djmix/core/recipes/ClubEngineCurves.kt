@@ -15,6 +15,7 @@ import com.music.bitchord.djmix.core.contracts.Vc108Choreography
 import com.music.bitchord.djmix.core.contracts.Vc109AutomationLane
 import com.music.bitchord.djmix.core.contracts.Vc109LaneKind
 import com.music.bitchord.djmix.core.contracts.energyFraction
+import com.music.bitchord.djmix.core.planner.MusicalEventAlignment.ARRIVAL_LIFT_DB
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.pow
@@ -70,6 +71,27 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     private val secondStage = approach + duration * .25
     private val thirdStage = approach + duration * .5
     private val fourthStage = approach + duration * .75
+    /** B's quiet layer under A before an arrival (it needs a beat of runway to be heard). */
+    private val arrivalLayer = if (hookTease) .48f else if (doubleDrop) .42f else .16f
+    private val arrivalPreGain = if (arrivalStart - audibleStart.coerceAtMost(arrivalStart) >= beat) arrivalLayer else 0f
+    /**
+     * How much louder B's landing is than A's last bar (planner-measured, B trim applied).
+     * 0 = level landing; 1 = B lands 12 dB or more above a mellow A.
+     */
+    private val climb = (((plan.recipeParams[ARRIVAL_LIFT_DB] ?: 0.0) - 3.0) / 9.0)
+        .takeIf { it.isFinite() }?.coerceIn(0.0, 1.0)?.toFloat() ?: 0f
+    /**
+     * When B lands well above A, B's own pre-drop material rises and opens under A over
+     * the last bars, so the energy builds into the drop instead of stepping at it.
+     * Double drops (A is at its own drop) and hook teases keep their gestures. Only drop
+     * arrivals build: [arrivalContinuity] is also true for native-rate moves (bed, dub echo,
+     * muffle open...) whose fader may not use the arrival branch, and a filter that opens
+     * without its fader would change them for no reason.
+     */
+    private val buildStart: Double? = if (!arrivalContinuity || !dropArrival || climb <= 0f || doubleDrop || hookTease ||
+        arrivalPreGain <= 0f) null else maxOf(audibleStart + beat, secondStage, strike - 16 * beat)
+        .takeIf { arrivalStart - it >= 2 * beat }
+    private val buildGain = arrivalPreGain + (.55f - arrivalPreGain) * climb
     private val drumSwap = shuffleDownbeat(hold + (strike - hold) * .66).coerceIn(hold, strike)
     private fun shuffleDownbeat(stage: Double): Double {
         val bar = 4 * beat
@@ -298,8 +320,12 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
             val startHz = if (muffle) 450f else 2000f
             // Let a real precursor introduce the spectrum before its downbeat.
             // When B starts on the strike, keep A while this opening completes.
-            anchors = listOf(0.0 to startHz, minOf(audibleStart, arrivalStart) to startHz,
-                arrivalStart to if (muffle) 1800f else 4000f,
+            val openHz = if (muffle) 1800f else 4000f
+            // A building arrival opens B's filter with its fader (classic filter build).
+            val builtHz = startHz + (if (muffle) 3500f else 5000f) * climb
+            anchors = listOf(0.0 to startHz, minOf(audibleStart, arrivalStart) to startHz) +
+                (buildStart?.let { listOf(it to startHz) } ?: emptyList()) + listOf(
+                arrivalStart to if (buildStart != null) maxOf(openHz, builtHz) else openHz,
                 arrivalImpact to 12000f, arrivalEnd to 20000f, handover to 20000f)
         } else if (out && arrivalContinuity) {
             kind = EnvelopeKind.HIGH_PASS_HZ
@@ -491,16 +517,18 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
             }
             arrivalContinuity -> {
                 val start = audibleStart.coerceAtMost(arrivalStart)
-                val layer = if (hookTease) .48f else if (doubleDrop) .42f else .16f
-                val preGain = if (arrivalStart - start >= beat) layer else 0f
+                val preGain = arrivalPreGain
                 if (!out) {
                     add(start, 0f)
-                    add(maxOf(secondStage, start + beat).coerceAtMost(arrivalStart), preGain)
+                    add(maxOf(secondStage, start + beat).coerceAtMost(buildStart ?: arrivalStart), preGain)
                 }
                 val impactGain = if (doubleDrop) .64f else if (muffle) .74f else .80f
-                val incoming = ramp(arrivalStart, arrivalImpact, preGain, impactGain) +
+                val launch = if (buildStart != null) buildGain else preGain
+                val build = buildStart?.let { ramp(it, arrivalStart, preGain, buildGain).dropLast(1) } ?: emptyList()
+                val incoming = build + ramp(arrivalStart, arrivalImpact, launch, impactGain) +
                     exchange(arrivalImpact, arrivalEnd, impactGain, 1f).drop(1)
                 if (arrivalStart == arrivalImpact) {
+                    // (No pre-gain layer, hence no build, on this path.)
                     // The cue itself supplies a beat-one attack. Do not soften
                     // or delay it with a fade from silence. A carries behind the
                     // reduced impact level, then retires over the landing.

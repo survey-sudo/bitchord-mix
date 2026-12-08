@@ -13,6 +13,21 @@ import kotlin.math.abs
 object MusicalEventAlignment {
     const val OUT_SOURCE_MS = "strikeOutSourceMs"
     const val IN_SOURCE_MS = "strikeInSourceMs"
+    /**
+     * Short-term loudness B's landing adds over A's last bar before it, dB, with B's
+     * auto-trim applied. Positive when a mellow A meets a loud B arrival.
+     */
+    const val ARRIVAL_LIFT_DB = "arrivalLiftDb"
+
+    /** The loudness step a listener hears at the strike, or null without loudness curves. */
+    internal fun arrivalLiftDb(plan: TransitionPlanV1, out: TrackAnalysisV3, incoming: TrackAnalysisV3,
+        outStrikeMs: Double, inStrikeMs: Double): Double? {
+        // Short-term LUFS windows are 3 s wide; centre them clear of the strike itself.
+        val before = out.shortTermLufsAt((outStrikeMs - 2_000).toLong()) ?: return null
+        val after = incoming.shortTermLufsAt((inStrikeMs + 2_000).toLong()) ?: return null
+        val trim = plan.choreography?.deckBAutoTrimDb?.toDouble() ?: 0.0
+        return (after + trim - before).takeIf { it.isFinite() }
+    }
 
     /** Plan with analyzed events; require the PCM attacks only at renderer admission. */
     fun nonGlideDoubleDropRefusal(request: PlannerRequest, plan: TransitionPlanV1, requireTransient: Boolean): String? {
@@ -51,9 +66,12 @@ object MusicalEventAlignment {
             val beat = track.beatsMs.minByOrNull { abs(it - source) }
             return (beat?.takeIf { track.gridConfidence >= .45f && abs(it - source) <= 40 } ?: source).toDouble()
         }
-        return plan.copy(recipeParams = plan.recipeParams + mapOf(
-            OUT_SOURCE_MS to event(out, plan.outgoingRhythmAt(strike)),
-            IN_SOURCE_MS to event(incoming, plan.incomingAt(strike)),
+        val outEvent = event(out, plan.outgoingRhythmAt(strike))
+        val inEvent = event(incoming, plan.incomingAt(strike))
+        return plan.copy(recipeParams = plan.recipeParams + listOfNotNull(
+            OUT_SOURCE_MS to outEvent,
+            IN_SOURCE_MS to inEvent,
+            arrivalLiftDb(plan, out, incoming, outEvent, inEvent)?.let { ARRIVAL_LIFT_DB to it },
         ))
     }
 

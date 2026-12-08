@@ -373,6 +373,9 @@ fun main(args: Array<String>) {
     if (args.firstOrNull() == "--live-preview") {
         exitProcess(LivePreviewCli.run(args.drop(1).toTypedArray()))
     }
+    if (args.firstOrNull() == "--plan-survey") {
+        exitProcess(PlanSurveyCli.run(args.drop(1).toTypedArray()))
+    }
     if (args.firstOrNull() == "--audition-plan-driver") {
         exitProcess(AuditionPlanDriver.run(args.drop(1).toTypedArray()))
     }
