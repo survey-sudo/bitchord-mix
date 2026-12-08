@@ -271,6 +271,41 @@ class StemSeparatorTest {
     }
 
     @Test
+    fun twoStemCoverageDoesNotSatisfyAFourStemRequirement() {
+        val (left, right) = region(2.0, 8_000)
+        assertEquals(2, assertNotNull(newSeparator(null, FakeLegacy()).forTrack("two").separate(left, right, 8_000, 0.0)).stemCount)
+        val withModel = newSeparator(FakeEngine(modelRate = 8_000), FakeLegacy(), StemCache({ dir }))
+        // A cached 2-stem window counts as coverage until a 4-stem result is required for the upgrade.
+        assertTrue(withModel.hasCachedCoverage("two", 8_000, 0.0, 1.0))
+        assertFalse(withModel.hasCachedCoverage("two", 8_000, 0.0, 1.0, requireFourStems = true))
+    }
+
+    @Test
+    fun coverageEndReportsTheLatestContainingRegionAcrossAlignmentsFromMemoryAndDisk() {
+        val engine = FakeEngine(modelRate = 8_000)
+        val separator = newSeparator(engine, FakeLegacy())
+        val (l, r) = region(4.0, 8_000)
+        assertNotNull(separator.forTrack("t").separate(l, r, 8_000, 10.0)) // 10..14
+        assertNotNull(separator.forTrack("t").separate(l, r, 8_000, 12.0)) // 12..16, shifted: contains no 10..14 window
+        val cold = newSeparator(engine, FakeLegacy(), StemCache({ dir }))
+        for (candidate in listOf(separator, cold)) {
+            assertEquals(14.0, candidate.cachedCoverageEndSec("t", 8_000, 10.5, 2.0))
+            assertEquals(16.0, candidate.cachedCoverageEndSec("t", 8_000, 12.0, 2.0))
+            assertNull(candidate.cachedCoverageEndSec("t", 8_000, 14.0, 3.0))
+            assertNull(candidate.cachedCoverageEndSec("other", 8_000, 12.0, 2.0))
+        }
+    }
+
+    @Test
+    fun coverageEndIgnoresATwoStemRegionWhenFourStemsAreRequired() {
+        val (l, r) = region(4.0, 8_000)
+        assertNotNull(newSeparator(null, FakeLegacy()).forTrack("two").separate(l, r, 8_000, 10.0))
+        val withModel = newSeparator(FakeEngine(modelRate = 8_000), FakeLegacy(), StemCache({ dir }))
+        assertEquals(14.0, withModel.cachedCoverageEndSec("two", 8_000, 10.0, 2.0))
+        assertNull(withModel.cachedCoverageEndSec("two", 8_000, 10.0, 2.0, requireFourStems = true))
+    }
+
+    @Test
     fun truncatedDiskWindowDoesNotAdvertiseCoverageOrStartInference() {
         val engine = FakeEngine(modelRate = 8_000)
         val (left, right) = region(2.0, 8_000)

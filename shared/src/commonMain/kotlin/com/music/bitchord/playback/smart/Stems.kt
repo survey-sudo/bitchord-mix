@@ -165,6 +165,42 @@ object StemMath {
         return IntArray(count) { i -> ((i * span + denominator / 2) / denominator).toInt() }
     }
 
+    /** Seam length every windowed vocal split (legacy 2-stem and Stage A) crossfades over. */
+    const val WINDOW_CROSSFADE_SECONDS = 1.5
+
+    /**
+     * Splits [total] samples into windows of at most [window] samples that overlap by
+     * [WINDOW_CROSSFADE_SECONDS], asks [piece] for the separated (left, right) of each
+     * (`from`, `length`) window, and overlap-adds the answers with the raised-cosine
+     * [chunkWeight]s so the joined output has no hard seam. A region that fits one window is one
+     * piece. Null when [shouldStop] fires, [piece] declines, or a piece comes back the wrong size.
+     */
+    fun crossfadedWindows(
+        total: Int,
+        window: Int,
+        rate: Int,
+        shouldStop: () -> Boolean,
+        piece: (from: Int, length: Int) -> Pair<FloatArray, FloatArray>?,
+    ): Pair<FloatArray, FloatArray>? {
+        if (total <= 0 || window <= 0 || rate <= 0) return null
+        val overlap = min(0.5, WINDOW_CROSSFADE_SECONDS * rate / window)
+        val starts = chunkStarts(total, window, overlap)
+        val outLeft = FloatArray(total)
+        val outRight = FloatArray(total)
+        for ((index, from) in starts.withIndex()) {
+            if (shouldStop()) return null
+            val length = min(window, total - from)
+            val (pieceLeft, pieceRight) = piece(from, length) ?: return null
+            if (pieceLeft.size != length || pieceRight.size != length) return null
+            for (q in 0 until length) {
+                val weight = if (starts.size == 1) 1f else chunkWeight(starts, window, index, q)
+                outLeft[from + q] += weight * pieceLeft[q]
+                outRight[from + q] += weight * pieceRight[q]
+            }
+        }
+        return outLeft to outRight
+    }
+
     /**
      * Normalized raised-cosine crossfade weight of chunk [index] at local sample [q]: the weights
      * of every chunk covering a sample sum to 1. Mirrors native ChunkWeight.

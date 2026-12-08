@@ -113,39 +113,78 @@ class StemCache(
         val start = StemMath.samplesAt(startSec, sampleRate)
         val length = StemMath.samplesAt(endSec, sampleRate) - start
         if (length <= 0 || length > Int.MAX_VALUE) return false
-        val frames = length.toInt()
-        if (synchronized(memory) { memory.keys.any {
-                it.trackId == trackId && it.tag == tag && it.sampleRate == sampleRate && contains(it, start, frames)
-            } }) return true
-        val dir = directory() ?: return false
+        return coveringKeys(trackId, tag, sampleRate, start, length.toInt(), firstOnly = true).isNotEmpty()
+    }
+
+    /**
+     * Latest end (track seconds) of any cached region of [trackId]/[tag]/[sampleRate] that contains
+     * [startSec]..[startSec] + [spanSec], or null when none does. A planning probe like [hasCoverage]:
+     * it lets a prefetch continue from what earlier, differently aligned regions already cover
+     * instead of separating the same audio again.
+     */
+    fun coverageEndSec(trackId: String, tag: String, sampleRate: Int, startSec: Double, spanSec: Double): Double? {
+        if (sampleRate <= 0 || !startSec.isFinite() || !spanSec.isFinite() || spanSec <= 0.0) return null
+        val start = StemMath.samplesAt(startSec, sampleRate)
+        val length = StemMath.samplesAt(startSec + spanSec, sampleRate) - start
+        if (length <= 0 || length > Int.MAX_VALUE) return null
+        return coveringKeys(trackId, tag, sampleRate, start, length.toInt(), firstOnly = false)
+            .maxOfOrNull { (it.startSample + it.frames).toDouble() / sampleRate }
+    }
+
+    /** Memory and (header-validated) disk regions of the track/tag/rate that contain the request. */
+    private fun coveringKeys(
+        trackId: String,
+        tag: String,
+        sampleRate: Int,
+        start: Long,
+        frames: Int,
+        firstOnly: Boolean,
+    ): List<Key> {
+        val found = ArrayList<Key>(2)
+        synchronized(memory) {
+            for (key in memory.keys) {
+                if (key.trackId == trackId && key.tag == tag && key.sampleRate == sampleRate && contains(key, start, frames)) {
+                    found += key
+                    if (firstOnly) return found
+                }
+            }
+        }
+        val dir = directory() ?: return found
         val head = prefix(trackId, tag, sampleRate)
-        return dir.listFiles { file -> file.name.startsWith(head) && file.name.endsWith(SUFFIX) }?.any { file ->
+        val files = dir.listFiles { file -> file.name.startsWith(head) && file.name.endsWith(SUFFIX) } ?: return found
+        for (file in files) {
             val parts = file.name.removePrefix(head).removeSuffix(SUFFIX).split('_')
             val cachedStart = parts.getOrNull(0)?.toLongOrNull()
             val cachedFrames = parts.getOrNull(1)?.toIntOrNull()
-            if (parts.size != 2 || cachedStart == null || cachedFrames == null ||
-                !contains(Key(trackId, tag, sampleRate, cachedStart, cachedFrames), start, frames)) false
-            else runCatching {
-                FileInputStream(file).use { stream ->
-                    DataInputStream(BufferedInputStream(stream)).use { input ->
-                        if (input.readInt() != MAGIC || input.readInt() != VERSION || input.readInt() != sampleRate ||
-                            input.readLong() != cachedStart || input.readInt() != cachedFrames) false
-                        else {
-                            val count = input.readInt()
-                            val confidence = input.readFloat()
-                            val stored = input.readInt()
-                            val stride = input.readInt()
-                            val probes = input.readInt()
-                            cachedFrames > 0 && (count == 2 || count == 4) && confidence.isFinite() &&
-                                stored == (if (count == 4) STORED_FOUR.size else STORED_TWO.size) &&
-                                stride == probeStride(cachedFrames) && probes == (cachedFrames - 1) / stride + 1 &&
-                                stream.channel.size() == diskBytes(cachedFrames, stored, probes)
-                        }
-                    }
-                }
-            }.getOrDefault(false)
-        } == true
+            if (parts.size != 2 || cachedStart == null || cachedFrames == null) continue
+            val key = Key(trackId, tag, sampleRate, cachedStart, cachedFrames)
+            if (key in found || !contains(key, start, frames)) continue
+            if (!diskHeaderValid(file, sampleRate, cachedStart, cachedFrames)) continue
+            found += key
+            if (firstOnly) return found
+        }
+        return found
     }
+
+    private fun diskHeaderValid(file: File, sampleRate: Int, cachedStart: Long, cachedFrames: Int): Boolean = runCatching {
+        FileInputStream(file).use { stream ->
+            DataInputStream(BufferedInputStream(stream)).use { input ->
+                if (input.readInt() != MAGIC || input.readInt() != VERSION || input.readInt() != sampleRate ||
+                    input.readLong() != cachedStart || input.readInt() != cachedFrames) false
+                else {
+                    val count = input.readInt()
+                    val confidence = input.readFloat()
+                    val stored = input.readInt()
+                    val stride = input.readInt()
+                    val probes = input.readInt()
+                    cachedFrames > 0 && (count == 2 || count == 4) && confidence.isFinite() &&
+                        stored == (if (count == 4) STORED_FOUR.size else STORED_TWO.size) &&
+                        stride == probeStride(cachedFrames) && probes == (cachedFrames - 1) / stride + 1 &&
+                        stream.channel.size() == diskBytes(cachedFrames, stored, probes)
+                }
+            }
+        }
+    }.getOrDefault(false)
 
     /**
      * Stems for [left]/[right] (the caller's dry region at [sampleRate], starting at track second

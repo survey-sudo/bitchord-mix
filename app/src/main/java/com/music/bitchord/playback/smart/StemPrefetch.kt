@@ -2,10 +2,25 @@ package com.music.bitchord.playback.smart
 
 import com.music.bitchord.playback.loopmix.LoopRegion
 import com.music.bitchord.playback.djmix.StemWindowPlanner
-import kotlin.math.ceil
+import kotlinx.coroutines.delay
 
-/** Bounded overlapping regions, including the planner's additional graceful vocal-release tail. */
-internal fun stemPrefetchWindows(duration: Double, audibleEnd: Double?, outgoing: Boolean): List<Pair<Double, Double>> {
+/**
+ * Bounded overlapping regions, including the planner's additional graceful vocal-release tail.
+ *
+ * Together the regions guarantee that any window of [StemWindowPlanner.STEM_WINDOW_MAX_SEC] + [StemWindowPlanner.GRACEFUL_RELEASE_EXTRA_SEC]
+ * inside the span lies wholly inside one region, because the cache only serves a request that a single
+ * cached region contains. [coveredThrough] (window start, window span) reports the end of the latest
+ * already-cached region containing that window, or null. Regions another plan already separated are
+ * not separated again: the plan resumes where the cache's reach ends, so a refined track end or a
+ * retried prefetch (which shifts every evenly spread tile) no longer pays full SCNet a second time.
+ * Empty when the span is invalid or everything in it is already covered.
+ */
+internal fun stemPrefetchWindows(
+    duration: Double,
+    audibleEnd: Double?,
+    outgoing: Boolean,
+    coveredThrough: (startSec: Double, spanSec: Double) -> Double? = { _, _ -> null },
+): List<Pair<Double, Double>> {
     if (!duration.isFinite() || duration <= 0.0) return emptyList()
     val end = if (outgoing) audibleEnd?.takeIf { it.isFinite() && it > 0.0 }?.coerceAtMost(duration) ?: duration
         else minOf(90.0, duration * .45)
@@ -14,15 +29,31 @@ internal fun stemPrefetchWindows(duration: Double, audibleEnd: Double?, outgoing
     val cap = AutomixV2Stems.maxRegionSeconds.coerceAtMost(48.0)
     if (!cap.isFinite() || cap <= 0.0) return emptyList()
     val span = end - start
-    if (span <= cap) return listOf(start to end)
-    val requiredSpan = StemWindowPlanner.STEM_WINDOW_MAX_SEC + StemWindowPlanner.GRACEFUL_RELEASE_EXTRA_SEC
-    val step = (cap - requiredSpan).takeIf { it > 0.0 } ?: (cap / 2)
-    val count = ceil((span - cap) / step).toInt() + 1
-    return List(count) { index ->
-        val from = start + (span - cap) * index / (count - 1)
-        from to (from + cap)
+    if (span <= cap) {
+        return if (coveredThrough(start, span)?.let { it >= end - COVERAGE_EPSILON_SEC } == true) emptyList()
+        else listOf(start to end)
     }
+    val requiredSpan = (StemWindowPlanner.STEM_WINDOW_MAX_SEC + StemWindowPlanner.GRACEFUL_RELEASE_EXTRA_SEC).takeIf { cap > it } ?: (cap / 2)
+    val lastWindowStart = end - requiredSpan
+    val windows = ArrayList<Pair<Double, Double>>(4)
+    var from = start
+    while (from <= lastWindowStart + COVERAGE_EPSILON_SEC) {
+        // A cached region [a, b] serves every window starting in [a, b - requiredSpan].
+        val reach = coveredThrough(from, requiredSpan)?.let { it - requiredSpan }
+        if (reach != null) {
+            if (reach >= lastWindowStart - COVERAGE_EPSILON_SEC) break
+            if (reach > from + COVERAGE_EPSILON_SEC) { from = reach; continue }
+        }
+        val windowEnd = minOf(from + cap, end)
+        windows += maxOf(start, windowEnd - cap) to windowEnd
+        if (windowEnd >= end - COVERAGE_EPSILON_SEC) break
+        // The next region must start where this one stops serving windows, or a window between falls in a gap.
+        from = windowEnd - requiredSpan
+    }
+    return windows
 }
+
+private const val COVERAGE_EPSILON_SEC = 1e-6
 
 /** Blocking queue-lane work. Settings and cancellation are checked again before each costly stage. */
 internal fun prefetchStemWindows(
@@ -50,5 +81,49 @@ internal fun prefetchStemWindows(
         if (!enabled() || shouldAbort()) return
         val stems = separate(pcm)
         onResult(start, if (stems == null) "absent" else "computed", stems)
+    }
+}
+
+/**
+ * Why background stem separation must hold off right now, or null when the cores and the shared
+ * heavy-job permit are free for it. Stems are opportunistic: analysis of the pair, the pair's
+ * required decodes, a native session build and a mix that is rendering all come first, in that
+ * order of precedence. The caller decides what to do about it; this never disables stems.
+ */
+internal fun stemYieldReason(
+    mixCritical: Boolean,
+    renderBuilding: Boolean,
+    analysisPending: Boolean,
+    decodePending: Boolean,
+): String? = when {
+    mixCritical -> "mix"
+    renderBuilding -> "render"
+    analysisPending -> "analysis"
+    decodePending -> "decode"
+    else -> null
+}
+
+internal const val STEM_ADMISSION_POLL_MS = 250L
+
+/**
+ * Suspends until [yieldReason] reports that nothing pair-critical is pending, then returns true.
+ * Returns false when [giveUp] fires first. The wait holds no heavy-job permit and no lane, so the
+ * work being yielded to is never queued behind it. [onWaiting] is told each distinct reason once.
+ */
+internal suspend fun awaitStemAdmission(
+    yieldReason: () -> String?,
+    giveUp: () -> Boolean,
+    pollMs: Long = STEM_ADMISSION_POLL_MS,
+    onWaiting: (String) -> Unit = {},
+): Boolean {
+    var announced: String? = null
+    while (true) {
+        if (giveUp()) return false
+        val reason = yieldReason() ?: return true
+        if (reason != announced) {
+            announced = reason
+            onWaiting(reason)
+        }
+        delay(pollMs)
     }
 }

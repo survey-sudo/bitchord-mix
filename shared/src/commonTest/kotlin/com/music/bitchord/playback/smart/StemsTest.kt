@@ -72,4 +72,55 @@ class StemsTest {
         val moved = a.copyOf().also { it[stride * 100] += 0.25f }
         assertTrue(StemMath.fingerprint(a, a) != StemMath.fingerprint(moved, a))
     }
+
+    @Test
+    fun crossfadedWindowsReproduceAnIdentitySplitAndHaveNoSeamWhenPiecesDisagree() {
+        val rate = 1_000
+        val total = 50_000
+        val window = 21_500
+        val dry = tone(total, 0.02, 0.8f)
+        val naturalStep = 0.8f * 0.02f
+
+        var calls = 0
+        val identity = StemMath.crossfadedWindows(total, window, rate, { false }) { from, length ->
+            calls++
+            assertTrue(length <= window, "a piece never exceeds the model window")
+            dry.copyOfRange(from, from + length) to dry.copyOfRange(from, from + length)
+        }!!
+        assertTrue(calls >= 3, "50 s in 21.5 s windows needs overlapping pieces, got $calls")
+        for (i in 0 until total) assertEquals(dry[i], identity.first[i], 1e-5f, "sample $i")
+
+        // A model that answers each piece at a different level, as a real network does. The old
+        // butt-join stepped by ~0.4 where the first piece ended; the crossfade must stay at the
+        // signal's own slope.
+        var piece = 0
+        val disagreeing = StemMath.crossfadedWindows(total, window, rate, { false }) { from, length ->
+            val gain = if (piece++ % 2 == 0) 1.0f else 0.5f
+            FloatArray(length) { dry[from + it] * gain } to FloatArray(length) { dry[from + it] * gain }
+        }!!
+        var worst = 0f
+        for (i in 1 until total) worst = maxOf(worst, abs(disagreeing.first[i] - disagreeing.first[i - 1]))
+        assertTrue(worst < naturalStep * 1.5f, "joined step $worst vs the signal's own $naturalStep")
+        assertTrue(0.8f * 0.5f > worst * 10f, "the seam a butt-join leaves is far above what this join does")
+    }
+
+    @Test
+    fun crossfadedWindowsAreOnePieceWhenTheRegionFitsAndStopOrDeclineYieldsNull() {
+        var calls = 0
+        val one = StemMath.crossfadedWindows(10_000, 21_500, 1_000, { false }) { _, length ->
+            calls++
+            FloatArray(length) { 1f } to FloatArray(length) { 2f }
+        }!!
+        assertEquals(1, calls)
+        assertEquals(1f, one.first[9_999])
+        assertEquals(2f, one.second[0])
+
+        assertEquals(null, StemMath.crossfadedWindows(50_000, 21_500, 1_000, { true }) { _, length ->
+            FloatArray(length) to FloatArray(length)
+        })
+        assertEquals(null, StemMath.crossfadedWindows(50_000, 21_500, 1_000, { false }) { _, _ -> null })
+        assertEquals(null, StemMath.crossfadedWindows(50_000, 21_500, 1_000, { false }) { _, length ->
+            FloatArray(length - 1) to FloatArray(length)
+        })
+    }
 }

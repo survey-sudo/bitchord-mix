@@ -576,10 +576,14 @@ class PairPreparer(
             script: ChoreoScript?,
         ): TransitionPlanV1? = this@PairPreparer.resolveTransitionPlanV1(selected, request, gen, outA, inA, script)
         override fun decodeRegion(track: PrepTrack, fromSec: Double, toSec: Double, sampleRate: Int): LoopRegion? =
-            canonicalResources.pcm(track.id, sampleRate, fromSec, toSec)
-                ?: if (activeRequest?.floorFrom != null) null else this@PairPreparer.decodeRegion(track, fromSec, toSec, sampleRate)?.also {
-                    canonicalResources.putPcm(track.id, sampleRate, it)
-                }
+            // A required pair decode outranks background stem separation: the stem scheduler admits no
+            // new window while this runs (see PrepPriority).
+            PrepPriority.decoding {
+                canonicalResources.pcm(track.id, sampleRate, fromSec, toSec)
+                    ?: if (activeRequest?.floorFrom != null) null else this@PairPreparer.decodeRegion(track, fromSec, toSec, sampleRate)?.also {
+                        canonicalResources.putPcm(track.id, sampleRate, it)
+                    }
+            }
         override fun separateStems(
             trackId: String,
             left: FloatArray,
@@ -1421,14 +1425,16 @@ class PairPreparer(
         telemetryEvent("mix.timing", timings.toTelemetryMap())
     }
 
-    fun invalidate(reason: String = "") {
+    fun invalidate(reason: String = "", keepAnalysis: Boolean = false) {
         generation.set(-1L)
         stemWindowPlanner.cancel()
         sessionManager.cancelObsoleteBuilds()
         cancelAnalysisWait(-1L)
         activeIsMachine.set(false)
         activeRequest?.let { request ->
-            setOf(request.outTrack.id, request.inTrack.id).forEach(cancelAnalysis)
+            // A pair that failed only because analysis was slow keeps that analysis running: it is the
+            // very thing the retry is waiting for.
+            if (!keepAnalysis) setOf(request.outTrack.id, request.inTrack.id).forEach(cancelAnalysis)
         }
         activeRequest = null
         val cur = _state.value
@@ -1807,6 +1813,12 @@ class PairPreparer(
         kind: FailureKind = FailureKind.ANALYSIS_ERROR,
         onlyWhileAnalyzing: Boolean = false,
         allowPrepared: Boolean = false,
+        /**
+         * True when the abandon is about waiting on analysis: the analysis stays in flight so it can land
+         * and the pair can be retried at once. Cancelling it threw the progress away, so every retry
+         * restarted the same analysis from zero and timed out the same way.
+         */
+        keepAnalysis: Boolean = false,
     ) {
         var abandoned = false
         publishIfCurrent(gen) { cur ->
@@ -1821,7 +1833,7 @@ class PairPreparer(
         val idleForGeneration = _state.value?.let { it.generation == gen && it.state == PrepState.IDLE } == true
         if ((abandoned || idleForGeneration) && generation.get() == gen) {
             cancelAnalysisWait(gen)
-            setOf(request.outTrack.id, request.inTrack.id).forEach(cancelAnalysis)
+            if (!keepAnalysis) setOf(request.outTrack.id, request.inTrack.id).forEach(cancelAnalysis)
             activeIsMachine.set(false)
         }
         if (abandoned && request.machineGeneration != null) {
@@ -1930,6 +1942,34 @@ class PairPreparer(
         }
     }
 
+    /** True while either track's analysis is still in flight (queued or running). */
+    fun analysisInFlight(outId: String, inId: String): Boolean = analysisRunningFor(outId) || analysisRunningFor(inId)
+
+    private fun analysisWaitShouldExtend(gen: Long, request: PrepRequest): Boolean {
+        if (released || generation.get() != gen) return false
+        val outUsable = analysisFor(request.outTrack.id).isUsable
+        val inUsable = analysisFor(request.inTrack.id).isUsable
+        val outDurSec = request.outTrack.durationSec.takeIf { it.isFinite() && it > 1.0 }
+            ?: analysisFor(request.outTrack.id).duration
+        val livePosSec = positionSecProvider().coerceAtLeast(request.positionSec)
+        val runwayMs = ((outDurSec - livePosSec) * 1000.0).roundToLong()
+        val extend = analysisWaitShouldContinue(
+            outUsable = outUsable,
+            inUsable = inUsable,
+            outRunning = analysisRunningFor(request.outTrack.id),
+            inRunning = analysisRunningFor(request.inTrack.id),
+            runwayMs = runwayMs,
+        )
+        telemetryEvent(
+            "mix.prep.analysis_wait",
+            mapOf(
+                "generation" to gen, "extended" to extend, "outUsable" to outUsable, "inUsable" to inUsable,
+                "runwayMs" to runwayMs, "waitedMs" to (nowMs() - generationStartedElapsedMs).coerceAtLeast(0L),
+            ),
+        )
+        return extend
+    }
+
     private fun scheduleAnalysisWait(gen: Long, request: PrepRequest, stage: AnalysisWaitStage) {
         synchronized(analysisWaitLock) {
             if (released || generation.get() != gen || analysisWaitStage == stage) return
@@ -1953,11 +1993,20 @@ class PairPreparer(
                         }
                         if (waitForFull) {
                             refineSafely(gen, request)
+                        } else if (analysisFor(request.outTrack.id).isUsable && analysisFor(request.inTrack.id).isUsable) {
+                            // The analysis landed as the timer fired: plan with it, never abandon on it.
+                            refineSafely(gen, request)
+                        } else if (analysisWaitShouldExtend(gen, request)) {
+                            // Still progressing with runway left: keep waiting instead of abandoning a pair
+                            // whose analysis is about to land. The reducer's planless deadline and the
+                            // near-end yield remain the only deadlines; this timer is not a second one.
+                            scheduleAnalysisWait(gen, request, stage)
                         } else {
                             abandonPreparation(
                                 gen, request, RefusalReason.WAITING_ON_ANALYSIS,
                                 "analysis_wait_timeout", FailureKind.ANALYSIS_ERROR,
                                 onlyWhileAnalyzing = true,
+                                keepAnalysis = true,
                             )
                         }
                     }
@@ -2557,6 +2606,28 @@ class PairPreparer(
         /** Background stems start once Song A has played this fraction and the next track is stable. */
         const val EARLY_STEM_PROGRESS = 0.20
         private const val DEFAULT_ANALYSIS_WAIT_MS = 35_000L
+
+        /**
+         * Below this much song left (the reducer yields planless prep at 25 s) no native blend can still be
+         * prepared and executed, so a wait for analysis stops being worth it.
+         */
+        internal const val ANALYSIS_WAIT_MIN_RUNWAY_MS = 30_000L
+
+        /**
+         * Whether the analysis wait should be extended instead of abandoned: at least one track is still
+         * unusable, every unusable track's analysis is demonstrably still in flight, and the song still has
+         * runway for a blend. Nothing in flight, or no runway, means the wait is over and the ladder applies.
+         */
+        internal fun analysisWaitShouldContinue(
+            outUsable: Boolean,
+            inUsable: Boolean,
+            outRunning: Boolean,
+            inRunning: Boolean,
+            runwayMs: Long,
+            minRunwayMs: Long = ANALYSIS_WAIT_MIN_RUNWAY_MS,
+        ): Boolean = (!outUsable || !inUsable) &&
+            (outUsable || outRunning) && (inUsable || inRunning) &&
+            runwayMs > minRunwayMs
         private const val DEFAULT_FULL_PREFERRED_WAIT_MS = 0L
         internal const val PCM_RETRY_DECODE_MARGIN_MS = 250L
 
