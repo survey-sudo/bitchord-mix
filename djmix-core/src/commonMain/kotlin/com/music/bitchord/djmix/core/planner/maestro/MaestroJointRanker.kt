@@ -179,14 +179,14 @@ internal object MaestroJointRanker {
         // let unmatched slams outrank beat-matched moves.
         val fold = TempoBridgePlanner.octaveFold(out.bpm, incoming.bpm)
         val nativeGap = if (out.bpm > 1 && incoming.bpm > 1) abs(incoming.bpm * fold / out.bpm - 1) else 0.0
-        val stretch = if (plan.choreography?.beatMatched == true || rate != 1.0) abs(rate - 1.0) else nativeGap
+        val stretch = maxOf(abs(rate - 1.0), if (plan.choreography?.beatMatched == true) 0.0 else nativeGap)
         val tempoFit = (1.0 - stretch / MIX_MAX_STRETCH).coerceIn(0.0, 1.0)
         val choreography = plan.choreography
         val move = choreography?.technique
         val songFit = when {
             ridesVocal || clearsVocalBed -> .08
             move == DjTechnique.LOOP_ROLL_DROP_SLAM && choreography.tempoGlide != null && !landsOnDrop -> -.10
-            move == DjTechnique.DOUBLE_DROP && landsOnDrop -> .05
+            move == DjTechnique.DOUBLE_DROP && landsOnDrop -> .05 * tempoFit
             landsOnDrop && resolvesBuild -> .04
             move == DjTechnique.PHRASE_BLEND -> .04
             else -> 0.0
@@ -201,16 +201,15 @@ internal object MaestroJointRanker {
             abs(it.startMs - plan.frozenEntryMs) <= 40 && it.energy >= .60f &&
                 (TrackSignalOps.vocalAtMs(incoming, it.startMs) ?: 0f) < .4f
         }
-        // An arrival that lands far above A's last bar is a jump-scare (mellow A into a
-        // loud drop) unless A's own build resolves there. The curves build into what
-        // remains; this keeps the move for pairs whose energy actually meets.
+        // Arrival lift is ranking evidence even when a build is detected. Higher energy
+        // tolerates more lift; this changes preference, never candidate admission.
         val lift = plan.recipeParams[MusicalEventAlignment.ARRIVAL_LIFT_DB]
-        val unearnedLift = if (move in ARRIVAL_MOVES && lift != null && lift.isFinite() && !resolvesBuild)
-            (.025 * (lift - 5.0)).coerceIn(0.0, .20) else 0.0
+        val unearnedLift = if (move in ARRIVAL_MOVES && lift != null && lift.isFinite())
+            (.025 * (lift - 2.0)).coerceIn(0.0, .20) * (1.0 - .5 * energyFraction(request.mixEnergy)) else 0.0
         val fit = acoustic * .30 + phraseFit * .18 + vocalProtection * .20 + harmony * .12 +
             energyContinuity * .10 + tempoFit * .10 + songFit +
             plan.tasteAdjustment - compactPenalty - entryCost - unearnedLift +
-            if (cleanSectionArrival || landsOnDrop && resolvesBuild) .06 else 0.0
+            if (cleanSectionArrival || landsOnDrop && resolvesBuild) .04 else 0.0
         val earnedPeak = landsOnDrop || (move == DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE) ||
             (move == DjTechnique.LOOP_ROLL_DROP_SLAM && choreography.nativeDrop) ||
             ((move?.isStemDependentMove == true || move == DjTechnique.GROOVE_TRADE) && plan.requiredStems.isNotEmpty())
@@ -227,7 +226,7 @@ internal object MaestroJointRanker {
         val setting = energyFraction(energy)
         val bias = .055 * (2 * setting - 1)
         return when (move) {
-            DjTechnique.PHRASE_BLEND -> .055 - .080 * setting - if (repeatedBlend) .030 * setting else 0.0
+            DjTechnique.PHRASE_BLEND -> .070 - .080 * setting - if (repeatedBlend) .030 * setting else 0.0
             DjTechnique.VELVET_BLEND, DjTechnique.LR4_BASS_SWAP, DjTechnique.MUFFLE_FILTER_OPEN,
             DjTechnique.LOOP_EXTEND_RIDE, DjTechnique.HOOK_INTERPOLATION_TEASE,
             DjTechnique.BASS_TRADE -> -bias * .8

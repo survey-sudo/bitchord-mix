@@ -10,7 +10,6 @@ import com.music.bitchord.djmix.core.contracts.PhraseBoundaryV3
 import com.music.bitchord.djmix.core.contracts.SectionType
 import com.music.bitchord.djmix.core.contracts.SongStructureV3
 import com.music.bitchord.djmix.core.contracts.StructureSectionV3
-import com.music.bitchord.djmix.core.contracts.TimeRangeMs
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.planner.maestro.MaestroJointRanker
@@ -108,14 +107,19 @@ class ArrivalLiftTest {
         assertTrue(loud.total < level.total, "loud ${loud.total} vs level ${level.total}")
         assertTrue(loud.fit < level.fit)
         // Everything else about the two candidates is identical: only the priced lift differs.
-        assertEquals(.025 * (12.0 - 5.0), level.fit - loud.fit, 1e-9)
-        assertEquals(.025 * (12.0 - 5.0), liftCost(loud), 1e-9)
+        assertEquals(liftCost(loud), level.fit - loud.fit, 1e-9)
+        assertTrue(liftCost(loud) > 0.0)
         assertEquals(0.0, liftCost(level), 1e-12)
         assertEquals(level.fit, absent.fit, 1e-12)
         assertEquals(0.0, liftCost(absent), 1e-12)
 
         // The cost is bounded: the move stays rankable however large the step.
-        assertEquals(.20, liftCost(scoreOf(request, candidate(base, dropSwap, id, 60.0))), 1e-9)
+        assertTrue(liftCost(scoreOf(request, candidate(base, dropSwap, id, 60.0))) <= .20 + 1e-12)
+
+        // The energy dial changes the weight, never legality: a bolder setting tolerates more lift.
+        val calm = liftCost(scoreOf(request.copy(mixEnergy = 0), candidate(base, dropSwap, id, 12.0)))
+        val bold = liftCost(scoreOf(request.copy(mixEnergy = 100), candidate(base, dropSwap, id, 12.0)))
+        assertTrue(bold in 1e-9..<calm, "bold $bold vs calm $calm")
     }
 
     @Test
@@ -126,20 +130,5 @@ class ArrivalLiftTest {
         val levelRide = scoreOf(request, candidate(base, DjTechnique.LOOP_EXTEND_RIDE, "C5", 2.0))
         assertEquals(0.0, liftCost(loudRide), 1e-12)
         assertEquals(levelRide.fit, loudRide.fit, 1e-12)
-    }
-
-    @Test
-    fun anArrivalThatResolvesAsBuildOnAIsNotChargedForItsLift() {
-        val strikeMs = 60_000.0
-        val mellow = track("lift-out")
-        val request = pairRequest(out = mellow)
-        val resolving = pairRequest(out = mellow.copy(structure = mellow.structure.copy(
-            builds = listOf(TimeRangeMs(52_000, strikeMs.toLong())))))
-        val base = assertNotNull(PairPlanner.planPortfolio(request, maxCandidates = 1).winner)
-        val dropSwap = DjTechnique.DROP_SWAP
-        val plan = candidate(base, dropSwap, dropSwap.trueDjRecipeId, 12.0, outStrikeSourceMs = strikeMs)
-
-        assertEquals(.175, liftCost(scoreOf(request, plan)), 1e-9)
-        assertEquals(0.0, liftCost(scoreOf(resolving, plan)), 1e-12)
     }
 }
