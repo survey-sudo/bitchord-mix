@@ -556,7 +556,7 @@ class PairPreparer(
             inAnalysis: TrackAnalysis,
         ): Map<String, Double> = this@PairPreparer.plannerWeightsFor(outTrackId, outAnalysis, inTrackId, inAnalysis)
         override fun selectPlan(input: PlanInput): SelectedPlan? {
-            val floorFrom = activeRequest?.takeIf { it.machineGeneration == input.machineGeneration }?.floorFrom
+            val floorFrom = input.floorFrom ?: activeRequest?.takeIf { it.machineGeneration == input.machineGeneration }?.floorFrom
             val selected = planSelector.select(input.copy(floorFrom = floorFrom)) ?: return null
             if (floorFrom != null || selected.transitionPlanV1?.isFloor == true) return selected
             val pin = pinnedRecipeId.getAndSet("")
@@ -567,6 +567,7 @@ class PairPreparer(
             } ?: return selected
             return selected.copy(transitionPlanV1 = pinned)
         }
+        override fun telemetryEvent(name: String, fields: Map<String, Any?>) = this@PairPreparer.telemetryEvent(name, fields)
         override fun resolveTransitionPlanV1(
             selected: SelectedPlan,
             request: PrepRequest,

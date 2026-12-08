@@ -510,6 +510,8 @@ sealed interface MixEvent {
         val stemsRequired: Int,
         val stemLatencyOutMs: Long? = null,
         val stemLatencyInMs: Long? = null,
+        /** The preparer compiled this frozen recipe dry; resource counts cannot express that decision. */
+        val useNoStemVariant: Boolean = false,
     ) : MixEvent {
         override val eventKind: MixEventKind get() = MixEventKind.STEMS_READY
     }

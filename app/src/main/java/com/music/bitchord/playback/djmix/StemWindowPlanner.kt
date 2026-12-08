@@ -7,6 +7,7 @@ import com.music.bitchord.djmix.core.contracts.DeckStemRequirement
 import com.music.bitchord.djmix.core.contracts.MixOutcome
 import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.contracts.FailureKind
+import com.music.bitchord.djmix.core.contracts.TimeRangeMs
 import com.music.bitchord.djmix.core.contracts.StemKind as CoreStemKind
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.machine.MixEvent
@@ -77,6 +78,7 @@ internal interface StemWindowHost {
         inAnalysis: TrackAnalysis,
     ): Map<String, Double> = emptyMap()
     fun selectPlan(input: PlanInput): SelectedPlan?
+    fun telemetryEvent(name: String, fields: Map<String, Any?>) = Unit
     /**
      * Drops the cached analysis for [track] so the next preparation re-earns it.
      * Returns false when it cannot re-analyse, or the track was already refreshed.
@@ -188,6 +190,8 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
         reuseFrom: PreparedPair?,
         pcmRetryAttempt: Int,
         forceNoStem: Boolean = false,
+        selectedOverride: SelectedPlan? = null,
+        onFloorUnavailable: ((String) -> Unit)? = null,
     ) {
         fun isAborted(): Boolean = host.isAborted(gen)
         if (!admitDecode(gen, request)) return
@@ -263,16 +267,10 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             tasteWeights = host.tasteWeights(request.outTrack.id, outA, request.inTrack.id, inA).toMap(),
             machineGeneration = gen,
             excludedRecipeIds = request.excludedRecipeIds,
-            outDecodeRangeMs = if (request.floorFrom == null) null else reuseFrom?.outRegion?.let {
-                com.music.bitchord.djmix.core.contracts.TimeRangeMs((it.start * 1000).roundToLong(),
-                    ((it.start + it.left.size.toDouble() / request.sampleRate) * 1000).roundToLong())
-            },
-            inDecodeRangeMs = if (request.floorFrom == null) null else reuseFrom?.inRegion?.let {
-                com.music.bitchord.djmix.core.contracts.TimeRangeMs((it.start * 1000).roundToLong(),
-                    ((it.start + it.left.size.toDouble() / request.sampleRate) * 1000).roundToLong())
-            },
+            outDecodeRangeMs = if (request.floorFrom == null) null else reuseFrom?.outRegion?.decodedRangeMs(request.sampleRate),
+            inDecodeRangeMs = if (request.floorFrom == null) null else reuseFrom?.inRegion?.decodedRangeMs(request.sampleRate),
         )
-        val selected = if (resumedFrom != null) {
+        val selected = selectedOverride ?: if (resumedFrom != null) {
             SelectedPlan(
                 plan = resumedFrom.plan,
                 phraseScript = resumedFrom.phraseScript,
@@ -461,6 +459,10 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             )
         }
         if (coverageReason != null) {
+            if (onFloorUnavailable != null) {
+                onFloorUnavailable(coverageReason)
+                return
+            }
             if (request.floorFrom == null && scheduleIncompletePcmRetry(
                     gen = gen,
                     request = request,
@@ -636,65 +638,100 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
         val needSepOut = needOutStems && effectiveOutStems == null && outRegion != null && outStemInput != null
         val needSepIn = needInStems && effectiveInStems == null && inRegion != null && inStemInput != null
 
-        // When CPU-only stems were provisionally allowed from cache/reuse and an exact
-        // required deck/window/kind check misses without partial stem compilation,
-        // re-run selection with preferNoStemVariant=true before committing RegionsReady
-        // so single-deck or partial cache misses never abandon with NO_STEM_RECIPE_UNAVAILABLE.
-        if (!host.canUseStems() && (needSepOut || needSepIn)) {
-            val canonicalRecipe = selected.frozenRecipe?.takeIf { it.id == planV1?.recipeId }
-            val probeCaps = if (request.preferNoStemVariant) {
-                (v2Prep?.caps ?: host.capabilities()) and ChoreoCaps.STEMS.inv()
-            } else {
-                v2Prep?.caps ?: host.capabilities()
-            }
-            val partialStemsCanCompile = !request.preferNoStemVariant &&
-                (effectiveOutStems != null || effectiveInStems != null) &&
-                planV1 != null && canonicalRecipe != null &&
-                effectivePlan != null && outRegion != null && inRegion != null &&
-                ChoreoScriptBuilder.compileCanonical(
-                    planV1 = planV1,
-                    frozenRecipe = canonicalRecipe,
-                    effectivePlan = effectivePlan,
-                    outRegion = outRegion,
-                    inRegion = inRegion,
-                    outStems = effectiveOutStems,
-                    inStems = effectiveInStems,
-                    sampleRate = request.sampleRate,
-                    caps = probeCaps,
-                    outAnalysis = outA,
-                    inAnalysis = inA,
-                    straightRateMode = selected.straightRateMode,
-                    level = request.djLevel,
-                    useNoStemVariant = false,
-                ) is MixOutcome.Ok
-            if (!partialStemsCanCompile && !forceNoStem && !request.preferNoStemVariant) {
-                val reuseRegions = (reuseFrom ?: PreparedPair(
-                    outId = request.outTrack.id,
-                    inId = request.inTrack.id,
-                    djLevel = request.djLevel,
-                    mixEnergy = request.mixEnergy,
-                    energyMode = request.energyMode,
-                    autoEnergyDecision = request.autoEnergyDecision,
-                    state = PrepState.PLANNED,
-                    sampleRate = request.sampleRate,
-                    generation = gen,
-                )).copy(
-                    outRegion = outRegion ?: reuseFrom?.outRegion,
-                    inRegion = inRegion ?: reuseFrom?.inRegion,
-                )
-                executePlan(
-                    gen = gen,
-                    request = request.copy(preferNoStemVariant = true),
-                    initialTimings = initialTimings,
-                    rawOut = rawOut,
-                    rawIn = rawIn,
-                    reuseFrom = reuseRegions,
-                    pcmRetryAttempt = 0,
-                    forceNoStem = true,
-                )
-                return
+        fun compileVariant(noStem: Boolean): MixOutcome<ChoreoScriptBuilder.CanonicalCompilation>? {
+            if (planV1 == null || effectivePlan == null || outRegion == null || inRegion == null) return null
+            return ChoreoScriptBuilder.compileCanonical(
+                planV1 = planV1,
+                frozenRecipe = selected.frozenRecipe,
+                effectivePlan = effectivePlan,
+                outRegion = outRegion,
+                inRegion = inRegion,
+                outStems = if (noStem) null else effectiveOutStems,
+                inStems = if (noStem) null else effectiveInStems,
+                sampleRate = request.sampleRate,
+                caps = (v2Prep?.caps ?: host.capabilities()).let { if (noStem) it and ChoreoCaps.STEMS.inv() else it },
+                outAnalysis = outA,
+                inAnalysis = inA,
+                straightRateMode = selected.straightRateMode,
+                level = request.djLevel,
+                useNoStemVariant = noStem,
+            )
+        }
+
+        // This is still pre-RegionsReady: a missing upgrade may replace the pending plan,
+        // but must first try the same recipe and then the floor at its frozen exit/cue.
+        var preparedRequest = request
+        var preparedSelected = selected
+        if (!host.canUseStems() && (needSepOut || needSepIn) && !forceNoStem && !request.preferNoStemVariant) {
+            val partialStemsCanCompile = (effectiveOutStems != null || effectiveInStems != null) &&
+                compileVariant(noStem = false) is MixOutcome.Ok
+            if (!partialStemsCanCompile) {
+                fun recordRung(rung: String, detail: String = "") {
+                    host.telemetryEvent("mix.stems.degraded", mapOf(
+                        "generation" to gen, "planId" to planV1?.planId, "recipeId" to planV1?.recipeId,
+                        "outId" to request.outTrack.id, "inId" to request.inTrack.id,
+                        "exitMs" to planV1?.frozenExitMs, "entryMs" to planV1?.frozenEntryMs,
+                        "rung" to rung, "status" to if (rung == "anchored_floor") "requested" else "selected",
+                        "detail" to detail,
+                    ))
+                }
+                val dry = if (planV1?.hasNoStemVariant == true) compileVariant(noStem = true) else null
+                if (isAborted()) return
+                if (dry is MixOutcome.Ok) {
+                    // No selection, geometry change, or decode. Renderer preparation uses this
+                    // same frozen recipe's dry variant (PREPARER_NO_STEM_FALLBACK).
+                    recordRung("same_recipe_no_stem")
+                    preparedRequest = request.copy(preferNoStemVariant = true)
+                    preparedSelected = selected.copy(
+                        pathHint = "stem-miss-same-recipe-no-stem",
+                        fallbackReason = "stems_unavailable_using_same_recipe_no_stem",
+                    )
+                } else {
+                    val reuseRegions = plannedPair.copy(outRegion = outRegion, inRegion = inRegion)
+                    fun reselect(detail: String) {
+                        if (isAborted()) return
+                        recordRung("reselect", detail)
+                        executePlan(gen, request.copy(preferNoStemVariant = true), initialTimings,
+                            rawOut, rawIn, reuseRegions, pcmRetryAttempt = 0, forceNoStem = true)
+                    }
+                    val dryRefusal = when (dry) {
+                        is MixOutcome.Refused -> dry.detail.ifBlank { dry.reason.name }
+                        is MixOutcome.Failed -> dry.message
+                        else -> "canonical_geometry_unavailable"
+                    }
+                    val floor = planV1?.let { anchor ->
+                        recordRung("anchored_floor", dryRefusal)
+                        host.selectPlan(input.copy(
+                            floorFrom = anchor, stemsExpected = false, preferNoStemVariant = true,
+                            positionSec = host.positionSec().coerceAtLeast(input.positionSec),
+                            outDecodeRangeMs = outRegion?.decodedRangeMs(request.sampleRate),
+                            inDecodeRangeMs = inRegion?.decodedRangeMs(request.sampleRate),
+                        ))
+                    }
+                    if (isAborted()) return
+                    val floorV1 = floor?.transitionPlanV1
+                    if (floor?.plan != null && floorV1?.isFloor == true &&
+                        floorV1.frozenExitMs == planV1?.frozenExitMs && floorV1.frozenEntryMs == planV1?.frozenEntryMs) {
+                        executePlan(gen, request.copy(preferNoStemVariant = true), initialTimings,
+                            rawOut, rawIn, reuseRegions, pcmRetryAttempt = 0, forceNoStem = true,
+                            selectedOverride = floor.copy(pathHint = "stem-miss-floor-native",
+                                fallbackReason = "stems_unavailable_using_anchored_floor"),
+                            onFloorUnavailable = ::reselect)
+                    } else {
+                        reselect(floor?.fallbackReason?.ifBlank { "anchored_floor_unavailable" } ?: "anchored_floor_unavailable")
+                    }
+                    return
+                }
             }
         }
+
+        // A selected floor is not enough: its decoded concrete geometry must compile before
+        // readiness is committed. If it cannot, only then allow the final dry re-selection.
+        if (onFloorUnavailable != null && compileVariant(noStem = true) !is MixOutcome.Ok) {
+            onFloorUnavailable("anchored_floor_compile_unavailable")
+            return
+        }
+        if (isAborted()) return
 
         if (planV1 != null) {
             host.mixExecutor()?.dispatch(MixEvent.RegionsReady(planV1.planId, gen))
@@ -745,8 +782,8 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
         }
 
         // P1 #8: cache miss + no compute capacity -> dry fallback, never launch
-        // CPU inference. Partial cache coverage is kept; the missing side stays dry.
-        if (!host.canUseStems()) {
+        // CPU inference. Partial cache coverage is kept only when its frozen script compiled.
+        if (preparedRequest.preferNoStemVariant || !host.canUseStems()) {
             val (dryCompleted, dryRequired) = countCompletedAndRequiredStems(
                 authoritativeV1 = authoritativeV1,
                 planV1 = planV1,
@@ -757,13 +794,13 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             )
             finalizePreparedPair(
                 gen = gen,
-                request = request,
-                selected = selected,
+                request = preparedRequest,
+                selected = preparedSelected,
                 effectivePlan = effectivePlan,
                 planV1 = planV1,
                 v2Prep = v2Prep,
-                outA = host.applyStemPerception(outA, effectiveOutStems, outRegion),
-                inA = host.applyStemPerception(inA, effectiveInStems, inRegion),
+                outA = if (preparedRequest.preferNoStemVariant) outA else host.applyStemPerception(outA, effectiveOutStems, outRegion),
+                inA = if (preparedRequest.preferNoStemVariant) inA else host.applyStemPerception(inA, effectiveInStems, inRegion),
                 sungOut = sungOut,
                 sungIn = sungIn,
                 outRegion = outRegion,
@@ -1208,6 +1245,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                         stemsRequired = dispatchedRequired,
                         stemLatencyOutMs = stemMsOut.takeIf { it > 0L },
                         stemLatencyInMs = stemMsIn.takeIf { it > 0L },
+                        useNoStemVariant = usedNoStemVariant,
                     ),
                 )
             } else if (LoopMixRenderer.available) {
@@ -1218,6 +1256,11 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
 
     companion object {
         private const val STEM_COMPUTE_TIMEOUT_MS = 18_000L
+
+        private fun LoopRegion.decodedRangeMs(sampleRate: Int) = TimeRangeMs(
+            (start * 1000).roundToLong(),
+            ((start + left.size.toDouble() / sampleRate) * 1000).roundToLong(),
+        )
 
         /** Computes the OUT/IN `[fromSec, toSec]` PCM decode windows padded around the planned transition. */
         internal fun computeDecodeWindows(
