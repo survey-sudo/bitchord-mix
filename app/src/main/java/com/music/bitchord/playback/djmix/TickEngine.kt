@@ -630,9 +630,15 @@ internal class TickEngine(private val host: TickEngineHost) {
                     mState.kind != FailureKind.AUDIO_FOCUS_LOST_PERMANENT &&
                     mState.kind != FailureKind.RENDERER_RUNTIME_ERROR &&
                     isRetryableRefusal(mState.reason)
+                // A pair that failed waiting for analysis which is still in flight has nothing new to try
+                // until it lands (the analysisLanded retry above). A timed retry would only start the same
+                // wait again, so it is not taken while that analysis is still progressing.
+                val analysisStillInFlight = mState is MixState.Failed &&
+                    mState.reason == RefusalReason.WAITING_ON_ANALYSIS &&
+                    pairPreparer.analysisInFlight(pair.outTrackId, pair.inTrackId)
                 if (mState is MixState.Failed && mState.pair == pair && retryableKind &&
                     duration - posMs >= 18_000L &&
-                    (analysisLanded || shouldRetryFailedPair(
+                    (analysisLanded || !analysisStillInFlight && shouldRetryFailedPair(
                         samePair = true,
                         failed = true,
                         nativeRendererAvailable = true,

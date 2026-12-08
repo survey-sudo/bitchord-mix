@@ -10,7 +10,6 @@ import com.music.bitchord.R
 import com.music.bitchord.data.TrackLog
 import com.music.bitchord.playback.djmix.DjmixHeavyJobLock
 import com.music.bitchord.playback.smart.AutomixAnalysisSource
-import com.music.bitchord.playback.smart.LocalAudioSource
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
@@ -302,6 +301,8 @@ object AudioCache {
         analysisHeads.clear()
         analysisHeadsInFlight.clear()
         analysisHeadWant.clear()
+        analysisHeadShortRounds.clear()
+        analysisHeadRetryAt.clear()
         renditionKeys.clear()
         scope.launch {
             cache.keys.toList().forEach { runCatching { cache.removeResource(it) } }
@@ -948,6 +949,8 @@ object AudioCache {
         analysisHeads.remove(mediaId)
         analysisHeadsInFlight.remove(mediaId)
         analysisHeadWant.remove(mediaId)
+        analysisHeadShortRounds.remove(mediaId)
+        analysisHeadRetryAt.remove(mediaId)
         renditionKeys.remove(mediaId)
         var removed = 0
         keysOf(mediaId).forEach { key ->
@@ -1712,6 +1715,9 @@ object AudioCache {
      * part-written. See [alignmentHeadComplete].
      */
     private val analysisHeadWant = ConcurrentHashMap<String, Long>()
+    /** Rounds that finished short per track, and when the next one may start (elapsed ms). */
+    private val analysisHeadShortRounds = ConcurrentHashMap<String, Int>()
+    private val analysisHeadRetryAt = ConcurrentHashMap<String, Long>()
 
     /**
      * Pulls [uri]'s recording onto disk under the plain YouTube key, so Smart
@@ -1789,6 +1795,8 @@ object AudioCache {
      * second fetch alongside the one it was trying to join.
      */
     private const val HEAD_ROUND_SETTLE_MS = 500L
+    private const val EARLY_HEAD_RETRY_COOLDOWN_MS = 15_000L
+    private const val MAX_EARLY_HEAD_RETRIES = 4
 
     /**
      * Pulls the analysis head for [uri] if needed and waits until enough of
@@ -1935,92 +1943,6 @@ object AudioCache {
         }
     }
 
-    /** Waits off the main thread for the cached bytes a loop decode will need. */
-    fun ensureTrackCachedForLoop(
-        uri: Uri,
-        needEndSec: Double,
-        durationSec: Double,
-        timeoutMs: Long = 12_000L,
-        abort: () -> Boolean = { false },
-    ): Boolean {
-        if (DjmixHeavyJobLock.callingFromRenderLane()) {
-            val ready = !loopCacheNeedsBlockingWait(uri)
-            if (!ready) {
-                DjmixHeavyJobLock.submitFastIo {
-                    runCatching { ensureTrackCachedForLoopBlocking(uri, needEndSec, durationSec, timeoutMs, abort) }
-                }
-            }
-            return ready
-        }
-        return ensureTrackCachedForLoopBlocking(uri, needEndSec, durationSec, timeoutMs, abort)
-    }
-
-    private fun loopCacheNeedsBlockingWait(uri: Uri): Boolean {
-        if (!::cache.isInitialized || LocalAudioSource.isLocal(uri)) return false
-        return true
-    }
-
-    private fun ensureTrackCachedForLoopBlocking(
-        uri: Uri,
-        needEndSec: Double,
-        durationSec: Double,
-        timeoutMs: Long = 12_000L,
-        abort: () -> Boolean = { false },
-    ): Boolean {
-        if (!::cache.isInitialized || LocalAudioSource.isLocal(uri)) return true
-        val videoId = uri.getQueryParameter("v") ?: return false
-        val opus = Uri.parse(AutomixAnalysisSource.opusUri(videoId))
-        val watch = Uri.parse("bitchord://watch?v=$videoId")
-        // A new Opus key must be visible even while the rendition-key memo is warm.
-        fun snapshot(): List<Rendition> {
-            val listed = renditionsOf(uri) + renditionsOf(opus) + renditionsOf(watch)
-            val pinned = renditionFor(videoId)
-            if (pinned != null && listed.none { it.key == videoId }) renditionKeys.remove(videoId)
-            return (listed + listOfNotNull(pinned)).distinctBy { it.key }
-        }
-        fun covered(renditions: List<Rendition>): Boolean = renditions.any { rendition ->
-            val expectedBytes = if (rendition.contentLength > 0L && durationSec > 1.0) {
-                rendition.contentLength * (needEndSec / durationSec)
-            } else {
-                (needEndSec * 24_000.0).toLong().toDouble()
-            }
-            rendition.isComplete || rendition.cachedPrefix >= expectedBytes * 1.35
-        }
-        var held = snapshot()
-        if (covered(held)) return true
-        if (abort() || Thread.currentThread().isInterrupted) return false
-        val began = SystemClock.elapsedRealtime()
-        if (videoId !in analysisHeadsInFlight && upstreamFactory != null && held.none { it.isComplete }) {
-            analysisHeads.remove(videoId)
-            requestAnalysisHead(opus)
-        }
-        var lastBytes = held.sumOf { it.cachedPrefix }
-        var settledAt = began
-        var wasInFlight = videoId in analysisHeadsInFlight
-        while (SystemClock.elapsedRealtime() - began < timeoutMs) {
-            if (abort() || Thread.currentThread().isInterrupted) return false
-            held = snapshot()
-            if (covered(held)) return true
-            val now = SystemClock.elapsedRealtime()
-            val bytes = held.sumOf { it.cachedPrefix }
-            val inFlight = videoId in analysisHeadsInFlight
-            if (bytes != lastBytes || inFlight || wasInFlight) {
-                lastBytes = bytes
-                settledAt = now
-            } else if (now - settledAt >= 600L) {
-                break
-            }
-            wasInFlight = inFlight
-            try {
-                Thread.sleep(minOf(100L, (timeoutMs - (now - began)).coerceAtLeast(1L)))
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-                return false
-            }
-        }
-        return !abort() && !Thread.currentThread().isInterrupted && covered(snapshot())
-    }
-
     fun requestAnalysisHead(uri: Uri) {
         // Each of these gates used to stop a head dead with nothing in the
         // log to show for it: an unwired cache or upstream looked from the
@@ -2034,9 +1956,18 @@ object AudioCache {
             return
         }
         val videoId = uri.getQueryParameter("v") ?: return
-        // One round per track per session, and it is sized correctly up front
-        // rather than grown into. See [analysisHeadSize] for why growing it was
-        // the wrong shape.
+        // A completed claim describes bytes, not permanent readiness. Eviction (or
+        // a partial failed round) must let an early queue warm fetch them again,
+        // even when the analysis itself has already been restored from the store.
+        if (videoId !in analysisHeadsInFlight) {
+            val want = analysisHeadWant[videoId]
+            // Bounded: requests arrive on every prep pass, and a stream that keeps coming up short
+            // must not turn into a fetch loop. A cooldown and a per-session round cap apply.
+            if (want != null && (renditionFor(videoId)?.cachedPrefix ?: 0L) < want &&
+                SystemClock.elapsedRealtime() >= (analysisHeadRetryAt[videoId] ?: 0L) &&
+                (analysisHeadShortRounds[videoId] ?: 0) < MAX_EARLY_HEAD_RETRIES
+            ) analysisHeads.remove(videoId)
+        }
         if (analysisHeads.putIfAbsent(videoId, true) != null) return
         // Checked before the round is claimed, so the playback thread pays a set
         // lookup per tick rather than queueing coroutines four times a second on
@@ -2106,6 +2037,20 @@ object AudioCache {
                     )
                 }
             } finally {
+                // A failed/partial round is not a session-long success claim. Keep an
+                // active writer running across decode retries, but permit a later early
+                // warm to recover after the producer has actually finished short.
+                val complete = runCatching {
+                    val want = analysisHeadWant[videoId] ?: Long.MAX_VALUE
+                    (renditionFor(videoId)?.cachedPrefix ?: 0L) >= want
+                }.getOrDefault(false)
+                if (complete) {
+                    analysisHeadShortRounds.remove(videoId)
+                } else {
+                    // The claim is released by the next request once the cooldown has passed.
+                    analysisHeadShortRounds.merge(videoId, 1, Int::plus)
+                    analysisHeadRetryAt[videoId] = SystemClock.elapsedRealtime() + EARLY_HEAD_RETRY_COOLDOWN_MS
+                }
                 analysisHeadsInFlight.remove(videoId)
             }
         }
@@ -2359,6 +2304,25 @@ object AudioCache {
                 .createDataSource(),
             uri,
         )
+
+    /**
+     * A loop deck reads the same SimpleCache and resolving upstream as playback. Analysis
+     * is intentionally cache-only; using that reader for B turned a cache hole into EOF.
+     * Pin YouTube reads to the analysis recording, never a substituted/upgrade cache key.
+     * Non-blocking cache access is intentional: an existing writer may hold the hole;
+     * serve it from upstream instead of waiting for that writer's span lock.
+     */
+    fun loopMediaDataSource(uri: Uri): MediaDataSource? {
+        if (!::cache.isInitialized) return null
+        val upstream = upstreamFactory ?: NoUpstream
+        val videoId = uri.getQueryParameter("v")
+        val readUri = videoId?.let { Uri.parse(AutomixAnalysisSource.opusUri(it)) } ?: uri
+        // The early single-rendition producer owns writes. An on-demand read must
+        // neither take its hole lock nor append a second resolve into a partial file.
+        val factory = cacheFactory(upstream).setCacheWriteDataSinkFactory(null)
+        if (videoId != null) factory.setCacheKeyFactory { videoId }
+        return CacheMediaDataSource(factory.createDataSource(), readUri)
+    }
 
     /**
      * A random-access reader over [uri]'s cached bytes, for the analyzer to hand

@@ -87,6 +87,9 @@ object DjmixHeavyJobLock {
     /** True when another job is waiting on the shared memory permit. */
     val hasQueuedJobs: Boolean get() = sharedLock.hasQueuedThreads()
 
+    /** True while Lane 0 is building a native session; background stem prefetch holds off meanwhile. */
+    val renderBuildActive: Boolean get() = renderPermit.isLocked
+
     fun callingFromRenderLane(): Boolean = Thread.currentThread().name == RENDER_THREAD
 
     fun activeStemToken(): StemCancellationToken? = activeStemToken.get()

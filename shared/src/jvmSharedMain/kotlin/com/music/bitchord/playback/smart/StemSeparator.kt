@@ -19,7 +19,6 @@ package com.music.bitchord.playback.smart
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
-import kotlin.math.min
 import kotlin.math.sqrt
 
 /**
@@ -106,11 +105,40 @@ class StemSeparator(
     }
 
     /** Geometry-only planning hint; cachedOnly validates dry alignment before any stem is attached. */
-    fun hasCachedCoverage(trackId: String, rate: Int, start: Double, end: Double): Boolean {
+    fun hasCachedCoverage(
+        trackId: String,
+        rate: Int,
+        start: Double,
+        end: Double,
+        /** True when a cached 2-stem result must not count (a 4-stem model is installed and wanted). */
+        requireFourStems: Boolean = false,
+    ): Boolean {
         if (!AutomixV2Stems.enabled) return false
         val tag = if (fourStemAllowed()) runCatching { engine()?.tag }.getOrNull() else null
         return (tag != null && cache.hasCoverage(trackId, tag, rate, start, end)) ||
-            (AutomixV2Stems.legacyFallbackEnabled && cache.hasCoverage(trackId, LEGACY_TAG, rate, start, end))
+            (!requireFourStems && AutomixV2Stems.legacyFallbackEnabled &&
+                cache.hasCoverage(trackId, LEGACY_TAG, rate, start, end))
+    }
+
+    /**
+     * Latest end (track seconds) of a cached region that contains [startSec]..[startSec] + [spanSec],
+     * or null. Same model-tag rules as [hasCachedCoverage]. Lets a prefetch plan around regions an
+     * earlier, differently aligned plan already separated.
+     */
+    fun cachedCoverageEndSec(
+        trackId: String,
+        rate: Int,
+        startSec: Double,
+        spanSec: Double,
+        requireFourStems: Boolean = false,
+    ): Double? {
+        if (!AutomixV2Stems.enabled) return null
+        val tag = if (fourStemAllowed()) runCatching { engine()?.tag }.getOrNull() else null
+        val four = tag?.let { cache.coverageEndSec(trackId, it, rate, startSec, spanSec) }
+        val two = if (!requireFourStems && AutomixV2Stems.legacyFallbackEnabled) {
+            cache.coverageEndSec(trackId, LEGACY_TAG, rate, startSec, spanSec)
+        } else null
+        return if (four != null && two != null) maxOf(four, two) else four ?: two
     }
 
     /** Persist Stage A before SCNet starts, so cancellation can resume from the vocal split. */
@@ -276,26 +304,13 @@ class StemSeparator(
         val n = left.size
         val window = floor(legacyWindowSeconds * rate).toInt().coerceAtLeast(1)
         // ~1.5 s crossfades between windows; a region that fits is one window, no seams.
-        val overlap = min(0.5, LEGACY_CROSSFADE_SECONDS * rate / window)
-        val starts = StemMath.chunkStarts(n, window, overlap)
-        val vocalLeft = FloatArray(n)
-        val vocalRight = FloatArray(n)
-        for ((index, from) in starts.withIndex()) {
-            if (stopCheck()) return null
-            val length = min(window, n - from)
+        val (vocalLeft, vocalRight) = StemMath.crossfadedWindows(n, window, rate, stopCheck) { from, length ->
             val pieceLeft = left.copyOfRange(from, from + length)
             val pieceRight = right.copyOfRange(from, from + length)
-            val pair = synchronized(legacyLock) {
+            synchronized(legacyLock) {
                 if (stopCheck()) null else split.separate(pieceLeft, pieceRight, rate.toDouble())
-            } ?: return null
-            val vocals = pair.first
-            if (vocals.first.size != length || vocals.second.size != length) return null
-            for (q in 0 until length) {
-                val weight = if (starts.size == 1) 1f else StemMath.chunkWeight(starts, window, index, q)
-                vocalLeft[from + q] += weight * vocals.first[q]
-                vocalRight[from + q] += weight * vocals.second[q]
-            }
-        }
+            }?.first
+        } ?: return null
         if (!allFinite(listOf(vocalLeft, vocalRight))) return null
         val otherLeft = FloatArray(n)
         val otherRight = FloatArray(n)
@@ -327,7 +342,6 @@ class StemSeparator(
     companion object {
         const val LEGACY_TAG = "umxhq2"
         const val LEGACY_CONFIDENCE = 0.5f
-        private const val LEGACY_CROSSFADE_SECONDS = 1.5
         private const val MAX_FOUR_STEM_FAILURES = 3
 
         /**

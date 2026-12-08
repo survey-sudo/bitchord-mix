@@ -114,4 +114,44 @@ class DjmixHeavyJobLockTest {
         }
         assertEquals(42, result)
     }
+
+    @Test
+    fun renderBuildIsVisibleToStemScheduling() {
+        // Not asserted false before/after: another test class may legitimately leave a build in flight.
+        DjmixHeavyJobLock.withRenderLane {
+            assertTrue("stem prefetch must hold off while a session builds", DjmixHeavyJobLock.renderBuildActive)
+        }
+    }
+
+    @Test
+    fun aStemJobThatYieldsOnAnalysisDemandReleasesThePermitToTheWaitingAnalysis() {
+        // Production contract: the stem job polls an abort that turns true when analysis is pending, so
+        // the analysis queued on the shared permit runs next instead of waiting out the whole window.
+        val analysisPending = AtomicBoolean(false)
+        val stemEntered = CountDownLatch(1)
+        val analysisRan = CountDownLatch(1)
+        val stemYielded = AtomicBoolean(false)
+        val stem = DjmixHeavyJobLock.submitStems(onSkipped = {}) { token ->
+            stemEntered.countDown()
+            val deadline = System.currentTimeMillis() + 5_000L
+            while (System.currentTimeMillis() < deadline) {
+                if (token.isCancelled || analysisPending.get()) { stemYielded.set(analysisPending.get()); break }
+                Thread.sleep(5L)
+            }
+        }
+        try {
+            assertTrue(stemEntered.await(2L, TimeUnit.SECONDS))
+            val analysis = Thread({
+                analysisPending.set(true)
+                DjmixHeavyJobLock.withHeavyJobLock({ false }) { analysisRan.countDown() }
+            }, "analysis-waiter")
+            analysis.start()
+            assertTrue("analysis must get the permit as soon as the stem window yields",
+                analysisRan.await(2L, TimeUnit.SECONDS))
+            assertTrue(stemYielded.get())
+            analysis.join(2_000L)
+        } finally {
+            stem.cancel(false)
+        }
+    }
 }

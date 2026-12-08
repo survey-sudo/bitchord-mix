@@ -760,7 +760,11 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost, pr
                 "handedOff" to didHandoff, "tookOver" to didTakeOver,
                 "retiringPlayerPlayWhenReady" to retiringPlayerPlayWhenReady,
                 "retiringPlayerPlaybackState" to retiringPlayerPlaybackState,
-            )
+            ) + MixDebug.counts().let { (underruns, gaps, late) ->
+                // Audio-thread health over this mix (reset at arm): runtime evidence that the
+                // renderer keeps real time on the phone, not just on the host benchmark.
+                mapOf("underruns" to underruns, "gaps" to gaps, "lateBlocks" to late)
+            }
             if (!isIdle()) {
                 Log.d(TAG, "finish from $phaseName")
                 // Stamped under this guard rather than beside the assignment at the

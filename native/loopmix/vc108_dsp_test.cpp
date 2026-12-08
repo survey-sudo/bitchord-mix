@@ -1476,7 +1476,11 @@ void benchmark(int rate) {
   const double p95 = samples[blockCount * 95 / 100];
   std::printf("full DSP %d x %d: wall mean %.6f ms, p95 %.6f ms, max %.6f ms (info); CPU max %.6f ms (info); %zu allocations\n",
       blockCount, frames, mean, p95, maximum, maximumCpu, allocations);
-  assert(allocations == 0 && mean < 1.2 && p95 < 1.4);
+  // Re-based for the stretch hop of window / 4 (vc132): the old hop of 1024 frames barely
+  // overlapped its windows and was heard as grainy static. Same machine, same flags: old hop
+  // mean ~1.05 ms, new ~1.51 ms per 1024-frame block (~7% of real time). The phone's own
+  // headroom is reported per mix in mix.complete (underruns / lateBlocks).
+  assert(allocations == 0 && mean < 1.75 && p95 < 2.0);
 
   auto isoTiming = [&](bool active) {
     LR4Isolator isolator;

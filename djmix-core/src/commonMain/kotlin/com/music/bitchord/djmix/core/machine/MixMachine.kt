@@ -353,10 +353,12 @@ object MixMachine {
     private fun onStemsReady(state: MixState, event: MixEvent.StemsReady, config: MixMachineConfig): Pair<MixState, List<MixEffect>> {
         val p = matchingPrepPlan(state, event.planId, event.generation) ?: return onTieredStemsReady(state, event, config)
         val done = p.stemsReady || event.stemsCompleted >= event.stemsRequired
+        val useNoStem = p.usingNoStemVariant || (event.useNoStemVariant && p.plan?.hasNoStemVariant == true)
         val updated = p.copy(
             stemsCompleted = maxOf(p.stemsCompleted, event.stemsCompleted),
-            stemsRequired = if (p.usingNoStemVariant) 0 else event.stemsRequired.coerceAtLeast(0),
+            stemsRequired = if (useNoStem) 0 else event.stemsRequired.coerceAtLeast(0),
             stemsReady = done,
+            usingNoStemVariant = useNoStem,
         )
         return finalizePrepUpdate(p, updated, null, config)
     }

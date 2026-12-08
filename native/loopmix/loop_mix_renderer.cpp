@@ -1104,11 +1104,13 @@ void Renderer::prepare() {
       std::construct_at(&deck.stretch, 100 + (&deck - decks_));
     }
     if (club) {
-      // One synthesis hop per 1024-frame render slice. A half-window (768 at
-      // 48 kHz) crosses two hop boundaries every third callback, doubling its
-      // FFT work even with split computation. Keep the short transient window.
+      // Short transient window, hop = window / 4. The old hop of 1024 frames
+      // against a 1152/1536-frame window left the STFT barely overlapped: on
+      // real songs a x1.04 round trip came back 6-9 dB RMS off in magnitude
+      // versus ~2-3.5 dB at window/4, heard as grainy "radio static" over
+      // every stretched blend. The extra FFTs are spread by split computation.
       const int window = int(std::llround(sampleRate_ * (highQuality_ ? .032 : .024)));
-      deck.stretch.configure(2, window, std::min(window, 1024), true);
+      deck.stretch.configure(2, window, std::max(1, window / 4), true);
     }
     else if (highQuality_) deck.activeStretch().presetDefault(2, float(sampleRate_), true);
     else deck.activeStretch().presetCheaper(2, float(sampleRate_), true);

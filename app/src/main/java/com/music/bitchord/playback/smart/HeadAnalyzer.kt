@@ -20,7 +20,8 @@ internal data class HeadAttempt(val bytes: Long, val modelGeneration: Long)
  * Where a whole-track or loop pass reads its audio from, and the retry bookkeeping key.
  *
  * Two kinds of copy exist: a cached stream [rendition] (chosen between by duration checks and
- * discardable when undecodable) or a local device file ([rendition] is null).
+ * discardable when undecodable), a local file, or an on-demand loop stream (both have
+ * [rendition] null).
  */
 @UnstableApi
 internal class AudioCopy(
@@ -301,7 +302,9 @@ internal class HeadAnalyzer(
             val length = cache.renditionDataSource(uri, candidate)
                 .use(AudioDecoder::containerDurationSeconds)
             if (length == null || length <= 0) {
-                badRenditions.add(candidate.key)
+                // A failed MediaExtractor probe is not evidence of corrupt bytes. In
+                // particular, resource pressure while stems run must not blacklist an
+                // otherwise complete copy for the rest of this process.
                 continue
             }
             if (abs(length - expected) > RENDITION_DURATION_TOLERANCE) {
@@ -338,26 +341,15 @@ internal class HeadAnalyzer(
         ) { cache.renditionDataSource(uri, rendition) }
     }
 
-    /** djmix25 streaming fallback for loop-region decoding with no complete-rendition gate. */
-    fun streamingCopyForLoop(trackId: String, uri: Uri, durationSeconds: Double): AudioCopy? {
+    /** Loop reads may fetch cache holes, unlike the deliberately cache-only analysis reader. */
+    fun streamingCopyForLoop(trackId: String, uri: Uri): AudioCopy? {
         if (LocalAudioSource.isLocal(uri)) return null
-        // Source-backed playback: read the pinned YouTube analysis copy.
-        val analysisUri = analysisUriFor(trackId, uri)
-        if (analysisUri != null && analysisUri != uri) {
-            val viaAnalysis = runCatching { copyToRead(trackId, analysisUri, durationSeconds) }.getOrNull()
-            if (viaAnalysis != null) return viaAnalysis
-            val prefix = cache.renditionsOf(analysisUri)
-                .filter { it.cachedPrefix > 0L && it.key !in badRenditions }
-                .maxByOrNull { it.cachedPrefix }
-            if (prefix != null) {
-                return AudioCopy(key = prefix.key, rendition = prefix) { cache.renditionDataSource(analysisUri, prefix) }
-            }
-        }
-        val prefix = cache.renditionsOf(uri)
-            .filter { it.cachedPrefix > 0L && it.key !in badRenditions }
-            .maxByOrNull { it.cachedPrefix }
-            ?: return null
-        return AudioCopy(key = prefix.key, rendition = prefix) { cache.renditionDataSource(uri, prefix) }
+        val sourceUri = analysisUriFor(trackId, uri) ?: uri
+        val videoId = sourceUri.getQueryParameter("v")
+        val key = videoId ?: cache.cacheKeyOf(sourceUri)
+        // Preserve real wrong-cut/truncated-file rejections; transient probes never enter this set.
+        if (key in badRenditions) return null
+        return AudioCopy(key = key, rendition = null) { cache.loopMediaDataSource(sourceUri) }
     }
 
     /** Clears head-pass throttling caches on analyzer release. */

@@ -71,12 +71,11 @@ class PairPreparerTest {
     private val requiredPcm = ConcurrentHashMap<String, Pair<Double, Double>>()
 
     @Test
-    fun timeoutCancelsOwnedAnalysisAndLateEvidenceWaitsForFreshGeneration() {
+    fun timeoutWithNothingInFlightAbandonsButNeverCancelsAnalysisAndLateEvidenceWaitsForFreshGeneration() {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val worker = Executors.newSingleThreadExecutor()
         val analyses = ConcurrentHashMap<String, TrackAnalysis>()
         val cancelled = CopyOnWriteArrayList<String>()
-        val cancellation = CountDownLatch(2)
         val selected = AtomicInteger()
         val analysisRequests = AtomicInteger()
         val admitted = CopyOnWriteArrayList<String?>()
@@ -84,7 +83,7 @@ class PairPreparerTest {
             scope = scope,
             analysisFor = { analyses[it] ?: TrackAnalysis(trackId = it) },
             analysisUpdates = MutableSharedFlow(),
-            analysisRunningFor = { true },
+            analysisRunningFor = { false },
             requestAnalysis = { analysisRequests.incrementAndGet() },
             planSelector = TransitionPlanSelector { input ->
                 selected.incrementAndGet()
@@ -97,16 +96,17 @@ class PairPreparerTest {
             mainDispatcher = Dispatchers.Unconfined,
             fullStructureWaitMs = 0L,
             analysisWaitTimeoutMs = 30L,
-            cancelAnalysis = { cancelled += it; cancellation.countDown() },
+            cancelAnalysis = { cancelled += it },
             setAnalysisPair = { _, _, occurrence -> admitted += occurrence },
         )
         val request = PrepRequest(PrepTrack("A", 200.0), PrepTrack("B", 200.0), DjLevel.CLUB,
             10.0, 8_000, machineGeneration = 1L, occurrenceToken = "slot-1")
         try {
             preparer.trigger(request)
-            assertTrue(cancellation.await(4L, TimeUnit.SECONDS))
+            assertNotNull(AtomicReferenceLatch().await { preparer.state.value?.takeIf { it.state == PrepState.IDLE } })
             worker.submit {}.get(4L, TimeUnit.SECONDS)
-            assertEquals(setOf("A", "B"), cancelled.toSet())
+            assertTrue("an analysis timeout must not throw away the analysis the retry needs", cancelled.isEmpty())
+            assertEquals(RefusalReason.WAITING_ON_ANALYSIS, preparer.state.value?.lastRefusalReason)
             assertEquals(PrepState.IDLE, preparer.state.value?.state)
             repeat(20) { preparer.onEarlyStemProgress(50.0 + it, 200.0) }
             worker.submit {}.get(4L, TimeUnit.SECONDS)
@@ -128,6 +128,65 @@ class PairPreparerTest {
             assertEquals(listOf("slot-1", "slot-1", "slot-2"), admitted)
             assertEquals(2, selected.get())
         } finally { preparer.release(); scope.cancel() }
+    }
+
+    @Test
+    fun analysisWaitExtendsWhileAnalysisIsInFlightWithRunwayAndNeverCancelsIt() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val worker = Executors.newSingleThreadExecutor()
+        val analyses = ConcurrentHashMap<String, TrackAnalysis>()
+        val cancelled = CopyOnWriteArrayList<String>()
+        val waits = CopyOnWriteArrayList<Map<String, Any?>>()
+        val preparer = PairPreparer(
+            scope = scope,
+            analysisFor = { analyses[it] ?: TrackAnalysis(trackId = it) },
+            analysisUpdates = MutableSharedFlow(),
+            analysisRunningFor = { true },
+            planSelector = TransitionPlanSelector { input -> selectedTestPlan(input, testPlan(), "S5") },
+            canUseStems = { false }, capabilities = { 0 },
+            decodeRegion = ::decodedRegion,
+            separateStems = { _, _, _, _, _, _ -> null },
+            executor = worker,
+            mainDispatcher = Dispatchers.Unconfined,
+            fullStructureWaitMs = 0L,
+            analysisWaitTimeoutMs = 30L,
+            cancelAnalysis = { cancelled += it },
+            telemetryEvent = { name, fields -> if (name == "mix.prep.analysis_wait") waits += fields },
+        )
+        try {
+            preparer.trigger(PrepRequest(PrepTrack("A", 200.0), PrepTrack("B", 200.0), DjLevel.CLUB,
+                10.0, 8_000, machineGeneration = 1L, occurrenceToken = "slot-1"))
+            // Several wait periods elapse; the song has 190 s left and both analyses are in flight.
+            assertNotNull(AtomicReferenceLatch().await { if (waits.size >= 3) waits.size else null })
+            worker.submit {}.get(4L, TimeUnit.SECONDS)
+            assertTrue("every elapsed wait extended", waits.all { it["extended"] == true })
+            assertEquals("still waiting, not abandoned", PrepState.ANALYZING, preparer.state.value?.state)
+            assertTrue("in-flight analysis must never be cancelled by the wait", cancelled.isEmpty())
+            // The analysis lands: the very same generation proceeds to a prepared pair.
+            analyses["A"] = usableAnalysis("A")
+            analyses["B"] = usableAnalysis("B")
+            preparer.onAnalysisUpdated("A")
+            val ready = AtomicReferenceLatch().await { preparer.state.value?.takeIf { it.state == PrepState.PREPARED } }
+            assertNotNull("a pair whose analysis landed late must still prepare", ready)
+            assertEquals(1L, ready!!.generation)
+        } finally { preparer.release(); scope.cancel() }
+    }
+
+    @Test
+    fun analysisWaitContinuationRequiresInFlightAnalysisForEveryUnusableTrackAndRunway() {
+        val enough = PairPreparer.ANALYSIS_WAIT_MIN_RUNWAY_MS + 1L
+        // Both unusable and both in flight with runway: keep waiting.
+        assertTrue(PairPreparer.analysisWaitShouldContinue(false, false, true, true, enough))
+        // One usable, the other unusable and in flight: keep waiting.
+        assertTrue(PairPreparer.analysisWaitShouldContinue(true, false, false, true, enough))
+        // The unusable one is not in flight: nothing is progressing, the wait is over.
+        assertFalse(PairPreparer.analysisWaitShouldContinue(true, false, true, false, enough))
+        assertFalse(PairPreparer.analysisWaitShouldContinue(false, false, true, false, enough))
+        // Both usable is not an analysis wait at all.
+        assertFalse(PairPreparer.analysisWaitShouldContinue(true, true, true, true, enough))
+        // No runway left for any blend: abandon even though analysis is progressing.
+        assertFalse(PairPreparer.analysisWaitShouldContinue(false, false, true, true,
+            PairPreparer.ANALYSIS_WAIT_MIN_RUNWAY_MS))
     }
 
     @Test
@@ -1773,6 +1832,39 @@ class PairPreparerTest {
         } finally {
             preparer.release()
             execution.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun floorRecoveryDecodesMissingPcmInsteadOfAssumingItIsStillInTheResourceCache() {
+        val scheduler = TestCoroutineScheduler()
+        val dispatcher = StandardTestDispatcher(scheduler)
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        val worker = Executors.newSingleThreadExecutor()
+        val analyses = mapOf("A" to usableAnalysis("A"), "B" to usableAnalysis("B"))
+        val decoded = CopyOnWriteArrayList<String>()
+        val preparer = pcmRetryPreparer(scope, dispatcher, worker, analyses, AtomicInteger(0)) { track, from, to, rate ->
+            decoded += track.id
+            decodedRegion(track, from, to, rate)
+        }
+        val previous = TransitionPlanV1(
+            planId = "previous", generation = 1, outTrackId = "A", inTrackId = "B",
+            djLevel = CoreDjLevel.CLUB, geometry = TransitionGeometry.BRIDGE,
+            frozenExitMs = 172_000L, frozenEntryMs = 0L, swapDownbeatMs = 180_000L,
+            overlapDurationMs = 16_000L, barDurationMs = 2_000L, recipeId = "S5", recipeName = "fixture",
+        )
+        try {
+            // No preceding preparation: simulate floor recovery after retained PCM was evicted.
+            preparer.trigger(pcmRetryRequest(2L).copy(floorFrom = previous))
+            worker.submit {}.get(4, TimeUnit.SECONDS)
+            assertEquals(listOf("A", "B"), decoded.toList())
+            assertNotNull(preparer.state.value?.outRegion)
+            assertNotNull(preparer.state.value?.inRegion)
+            assertEquals(PrepState.PREPARED, preparer.state.value?.state)
+        } finally {
+            preparer.release()
+            worker.shutdownNow()
             scope.cancel()
         }
     }

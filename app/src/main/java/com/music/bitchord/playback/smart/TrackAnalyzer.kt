@@ -49,6 +49,7 @@ import com.music.bitchord.djmix.core.contracts.LyricPhraseSpan
 import com.music.bitchord.playback.AudioCache
 import com.music.bitchord.playback.AutomixTelemetry
 import com.music.bitchord.playback.djmix.DjmixHeavyJobLock
+import com.music.bitchord.playback.djmix.PrepPriority
 import com.music.bitchord.playback.djmix.PrepThermalGate
 import com.music.bitchord.playback.djmix.StemWindowPlanner
 import com.music.bitchord.playback.djmix.npu.InferenceBackend
@@ -89,6 +90,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.max
@@ -250,10 +252,9 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         StemEngines(
             store = stemModels,
             dsp = { StemNative },
-            // Scale SCNet/UMX ORT intra-op threads to half the CPU cores (2..4, so 4 threads on
-            // 8-core phones like POCO F6), speeding up stem separation ~1.8x while leaving half
-            // the cores free for real-time audio callback and UI.
-            inferenceThreads = { (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4) },
+            // Stem separation is background work: at most 2 ORT intra-op threads (OrtStemEngine also
+            // clamps to 1..2), so the audio callback, UI, analysis and decode keep the other cores.
+            inferenceThreads = { STEM_INFERENCE_THREADS },
             npuVendor = { npuStemBridge.npuVendor },
             npuBackendPath = { npuStemBridge.npuBackendPath },
             npuCacheDir = { npuStemBridge.npuCacheDir },
@@ -325,6 +326,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
     private val running = AnalysisWorkRegistry()
     private val transientRetries = AnalysisRetryGate()
     private val passAbort = ThreadLocal<() -> Boolean>()
+    private val loopDecodeRecovery = LoopDecodeRecovery()
     @Volatile private var foregroundOccurrence: String? = null
 
     /**
@@ -521,7 +523,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         }.first { it != null } == true
 
     @Volatile private var stemPrefetchJob: Job? = null
-    private var stemPrefetchPair: Triple<String, String, Int>? = null
+    @Volatile private var stemPrefetchPair: Triple<String, String, Int>? = null
     @Volatile private var stemPrefetchComplete = false
     private val stemMemoryGeneration = AtomicLong(0)
     @Volatile var onStemCacheUpdated: ((String) -> Unit)? = null
@@ -540,7 +542,9 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         stemPrefetchComplete = false
         stemPrefetchJob = sourceResolutionScope.launch {
             try {
-                if (preparePairAndStems(outId, inId, sampleRate)) synchronized(this@TrackAnalyzer) {
+                // The prefetch owns its relevance: it stays wanted until a different pair replaces it.
+                // An analysis cancel (a timed-out or retried prep) is not a reason to throw away SCNet.
+                if (preparePairAndStems(outId, inId, sampleRate, stillWanted = { stemPrefetchPair == pair })) synchronized(this@TrackAnalyzer) {
                     if (stemPrefetchPair == pair) stemPrefetchComplete = true
                 }
             } catch (cancelled: CancellationException) {
@@ -551,8 +555,34 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         }
     }
 
-    /** Queue-worker pair prep now warms actual CPU stems after FULL analysis. */
-    suspend fun preparePairAndStems(outId: String, inId: String, sampleRate: Int = 48_000): Boolean {
+    /**
+     * Why background stems must hold off right now, or null. Analysis of the pair, its required
+     * decodes, a native session build and a rendering mix all outrank stem separation.
+     */
+    private fun currentStemYieldReason(): String? = stemYieldReason(
+        mixCritical = AudioCriticalWindow.isActive(),
+        renderBuilding = DjmixHeavyJobLock.renderBuildActive,
+        analysisPending = running.isNotEmpty(),
+        decodePending = PrepPriority.decodePending,
+    )
+
+    /**
+     * Queue-worker pair prep warms actual CPU stems after FULL analysis.
+     *
+     * Priority: next-pair analysis and decode always beat stems. A window is only admitted while
+     * nothing pair-critical is pending (the wait holds no permit and no lane), and a window that is
+     * running when analysis arrives stops at its next chunk boundary, releases the shared heavy-job
+     * permit and is resumed afterwards. Nothing here disables stems or shortens a window.
+     *
+     * [stillWanted] says whether the pair that asked for these stems is still the one that matters;
+     * by default a track the analyzer has cancelled stops being wanted.
+     */
+    suspend fun preparePairAndStems(
+        outId: String,
+        inId: String,
+        sampleRate: Int = 48_000,
+        stillWanted: (() -> Boolean)? = null,
+    ): Boolean {
         if (released || sampleRate <= 0) return false
         if (!PrepThermalGate.awaitReady({ PrepThermalGate.currentStatus(context) }) {
                 released || stopped
@@ -562,6 +592,11 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         if (!stemsEnabled()) return false
         var complete = outReady && inReady
         val memoryGeneration = stemMemoryGeneration.get()
+        // A cached 2-stem split does not satisfy a wanted 4-stem model (it is only the resumable Stage A).
+        val requireFourStems = runCatching {
+            AutomixV2Stems.fourStemEnabled && stemModels.resolveTwoStage().stageB != null
+        }.getOrDefault(false)
+        var anyPlanned = false
         val deckWindows = mutableListOf<List<PendingStemWindow>>()
         for ((id, outgoing) in listOf(outId to true, inId to false)) {
             if (!(if (outgoing) outReady else inReady)) continue
@@ -572,8 +607,17 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             if (source == null) { complete = false; continue }
             val analysis = results[id]
             if (analysis == null) { complete = false; continue }
-            val windows = stemPrefetchWindows(analysis.duration, analysis.contentEndTime, outgoing)
-            if (windows.isEmpty()) complete = false
+            // Plan around what the cache already holds: tiles shift whenever the track's audible end is
+            // refined or the prefetch is retried, and a shifted tile is not contained by an earlier one.
+            val windows = stemPrefetchWindows(analysis.duration, analysis.contentEndTime, outgoing) { from, span ->
+                stemSeparator.cachedCoverageEndSec(id, sampleRate, from, span, requireFourStems)
+            }
+            if (windows.isNotEmpty()) anyPlanned = true
+            else if (stemPrefetchWindows(analysis.duration, analysis.contentEndTime, outgoing).isEmpty()) complete = false
+            else {
+                anyPlanned = true
+                stemTelemetry(outId, inId, id, 0.0, "window", 0, "covered")
+            }
             // Warm the likely exit and first incoming cue before filling either deck's remaining span.
             deckWindows += (if (outgoing) windows.reversed() else windows).map { (start, end) ->
                 PendingStemWindow(id, source, start, end)
@@ -584,23 +628,61 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         }
         for ((id, source, start, end) in pending) {
             val window = start to end
+            val wanted = { stillWanted?.invoke() ?: (id !in cancelled) }
+            // Already separated and cached: nothing to queue, no permit to take, no decode to pay.
+            if (stemSeparator.hasCachedCoverage(id, sampleRate, start, end, requireFourStems)) {
+                stemTelemetry(outId, inId, id, start, "window", 0, "covered")
+                continue
+            }
             val thermalInterrupted = AtomicBoolean(false)
+            val yielded = AtomicBoolean(false)
             val windowReady = AtomicBoolean(false)
             do {
                 thermalInterrupted.set(false)
+                yielded.set(false)
                 if (!PrepThermalGate.awaitReady({ PrepThermalGate.currentStatus(context) }) {
                         released || stopped || !stemsEnabled() || memoryGeneration != stemMemoryGeneration.get()
                     }) return false
+                // Hold off, holding nothing, while the pair's analysis/decode, a session build or a mix needs the cores.
+                if (!awaitStemAdmission(
+                        yieldReason = ::currentStemYieldReason,
+                        giveUp = {
+                            released || stopped || !stemsEnabled() || !wanted() ||
+                                memoryGeneration != stemMemoryGeneration.get()
+                        },
+                        onWaiting = { reason -> stemTelemetry(outId, inId, id, start, "yield", 0, reason) },
+                    )) return false
                 if (!stemMemorySufficient(128L * 1024 * 1024)) return false
                 // One process-wide stem lane + shared analysis memory permit. No 18 s live wrapper.
                 suspendCancellableCoroutine<Unit> { continuation ->
+                    val abortCause = AtomicReference<String?>(null)
                     val future = DjmixHeavyJobLock.submitStems(block = { token ->
                         val abort = {
                             val thermalPause = PrepThermalGate.shouldPause(PrepThermalGate.currentStatus(context))
                             if (thermalPause) thermalInterrupted.set(true)
-                            !continuation.isActive || released || stopped || id in cancelled ||
-                                memoryGeneration != stemMemoryGeneration.get() || !npuStemBridge.canPrepareStems() ||
-                                thermalPause || !stemMemorySufficient(32L * 1024 * 1024) || token.isCancelled
+                            // Pair-critical work arriving mid-window stops it at the next chunk boundary:
+                            // analysis queues for the permit this job holds, and a decode that lingers is
+                            // waiting for bytes or cores. Render/mix only gate admission of the next window.
+                            val analysisPending = running.isNotEmpty()
+                            val decodeStalled = PrepPriority.decodeStalled(STEM_DECODE_GRACE_MS)
+                            val cause = when {
+                                !continuation.isActive -> "cancelled"
+                                released || stopped -> "stopped"
+                                !wanted() -> "pair_changed"
+                                memoryGeneration != stemMemoryGeneration.get() -> "memory_generation"
+                                !npuStemBridge.canPrepareStems() -> "stems_unavailable"
+                                token.isCancelled -> "token_cancelled"
+                                thermalPause -> "thermal"
+                                analysisPending -> "yield_analysis"
+                                decodeStalled -> "yield_decode"
+                                !stemMemorySufficient(32L * 1024 * 1024) -> "low_memory"
+                                else -> null
+                            }
+                            if (cause != null) {
+                                abortCause.compareAndSet(null, cause)
+                                if (cause == "yield_analysis" || cause == "yield_decode") yielded.set(true)
+                            }
+                            cause != null
                         }
                         val oldPriority = runCatching { Process.getThreadPriority(Process.myTid()) }.getOrDefault(Process.THREAD_PRIORITY_BACKGROUND)
                         val oldJavaPriority = Thread.currentThread().priority
@@ -620,16 +702,19 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                                     )
                                 },
                                 cached = { pcm -> stemSeparator.cachedOnly(id,
-                                    requireFourStems = AutomixV2Stems.fourStemEnabled && stemModels.resolveTwoStage().stageB != null,
+                                    requireFourStems = requireFourStems,
                                 ).separate(pcm.left, pcm.right, sampleRate, pcm.start) },
                                 separate = { pcm -> separateTwoStage(id, pcm.left, pcm.right, sampleRate, pcm.start, abort,
                                     background = true,
-                                    onStage = { stage, ms, status -> stemTelemetry(outId, inId, id, window.first, stage, ms, status) },
+                                    onStage = { stage, ms, status ->
+                                        stemTelemetry(outId, inId, id, window.first, stage, ms, status,
+                                            detail = abortCause.get())
+                                    },
                                 ) },
                                 onResult = { start, status, stems ->
                                     windowReady.set(stems != null)
                                     stemTelemetry(outId, inId, id, start, "window", elapsedNow() - began, status,
-                                        stems?.stemCount ?: 0)
+                                        stems?.stemCount ?: 0, detail = abortCause.get())
                                     if (stems != null && !abort()) runCatching { onStemCacheUpdated?.invoke(id) }
                                 },
                             )
@@ -649,10 +734,10 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                 }
                 currentCoroutineContext().ensureActive()
                 if (memoryGeneration != stemMemoryGeneration.get() || !stemsEnabled()) return false
-            } while (thermalInterrupted.get())
+            } while (thermalInterrupted.get() || yielded.get())
             complete = complete && windowReady.get()
         }
-        return complete && pending.isNotEmpty()
+        return complete && anyPlanned
     }
 
     private fun stemMemorySufficient(heapReserveBytes: Long): Boolean = runCatching {
@@ -666,10 +751,13 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
     }.getOrDefault(false)
 
     private fun stemTelemetry(outId: String, inId: String, id: String, start: Double, stage: String,
-        ms: Long, status: String, count: Int = 0) {
-        AutomixTelemetry.event("mix.stems", mapOf("outId" to outId, "inId" to inId, "trackId" to id,
+        ms: Long, status: String, count: Int = 0, detail: String? = null) {
+        val base = mapOf("outId" to outId, "inId" to inId, "trackId" to id,
             "startSec" to start, "stage" to stage, "status" to status, "elapsedMs" to ms.coerceAtLeast(0),
-            "stemCount" to count, "backend" to "cpu"))
+            "stemCount" to count, "backend" to "cpu")
+        // `detail` is why a window stopped (e.g. yield_analysis, pair_changed, low_memory), so a wasted
+        // SCNet run is attributable from telemetry instead of looking like "absent".
+        AutomixTelemetry.event("mix.stems", if (detail != null) base + ("detail" to detail) else base)
     }
 
     /** [QueuePrepDelegate] for [QueuePrepRegistry]; registered by PlaybackService. */
@@ -1147,13 +1235,17 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         storeBridge.triggerDjmixMigrationOnce()
         ensureQueuePrepRegistered()
         npuStemBridge.scheduleNpuBridgeSetupOnce()
+        // A restored analysis is not proof that its audio is still cached. Start B's
+        // full canonical copy when the queue/pair is known, before model/analysis gates
+        // and well before a plan's decode deadline. The cache deduplicates live writers.
+        val analysisUri = analysisUriFor(trackId, uri) ?: return
+        if (!requireFull && !LocalAudioSource.isLocal(analysisUri)) requestHeadAsync(analysisUri)
         if (trackId in running) return
         if (overheated) {
             rememberAnalysisSource(trackId, uri, durationSeconds)
             restoreOnce(trackId)
             return
         }
-        val analysisUri = analysisUriFor(trackId, uri) ?: return
         rememberAnalysisSource(trackId, analysisUri, durationSeconds)
         restoreOnce(trackId)
         if (!AutomixModels.isReady()) {
@@ -1725,7 +1817,11 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                         }
                     }
                     if (match != null) {
-                        sourceAnalysisUris[trackId] = Uri.parse(AutomixAnalysisSource.opusUri(match.videoId))
+                        val matchedUri = Uri.parse(AutomixAnalysisSource.opusUri(match.videoId))
+                        sourceAnalysisUris[trackId] = matchedUri
+                        // Source matching completes asynchronously: do not wait for another
+                        // prep attempt to request the newly known canonical recording.
+                        if (!released && !stopped) requestHeadAsync(matchedUri)
                         sourcePending.remove(trackId)
                         Log.d(TAG, "Automix analysis for $trackId will use YouTube Opus ${match.videoId}")
                         emitUpdate(trackId)
@@ -1923,27 +2019,19 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         shouldAbort: () -> Boolean,
     ): StemSet? {
         val n = left.size
-        val window = (21.5 * sampleRate).toInt().coerceAtLeast(1)
-        val vocalLeft = FloatArray(n)
-        val vocalRight = FloatArray(n)
-        var from = 0
-        while (from < n) {
+        // The model's fixed frame count caps a piece at ~21.5 s. Pieces overlap and crossfade (the same
+        // 1.5 s seam the legacy 2-stem path uses); butt-joined pieces click at every 21.5 s boundary.
+        val window = (STAGE_A_WINDOW_SECONDS * sampleRate).toInt().coerceAtLeast(1)
+        val (vocalLeft, vocalRight) = StemMath.crossfadedWindows(
+            n, window, sampleRate, { shouldAbort() || stopped || released },
+        ) { from, length ->
             AudioCriticalWindow.awaitIfCritical { stopped || released || shouldAbort() }
-            if (shouldAbort() || stopped || released) return null
-            val length = minOf(window, n - from)
             val pieceL = left.copyOfRange(from, from + length)
             val pieceR = right.copyOfRange(from, from + length)
-            val pair = synchronized(vocalLock) {
+            synchronized(vocalLock) {
                 if (shouldAbort() || yieldOrStopped()) null else vocals.separateBothWindows(pieceL, pieceR, sampleRate.toDouble())
-            } ?: return null
-            val vocalsLr = pair.first
-            if (vocalsLr.first.size != length || vocalsLr.second.size != length) return null
-            for (index in 0 until length) {
-                vocalLeft[from + index] = vocalsLr.first[index]
-                vocalRight[from + index] = vocalsLr.second[index]
-            }
-            from += length
-        }
+            }?.first
+        } ?: return null
         val otherLeft = FloatArray(n)
         val otherRight = FloatArray(n)
         StemMath.foldResidualIntoOther(left, vocalLeft, null, null, otherLeft)
@@ -1958,6 +2046,34 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             confidence = 0.72f,
         )
     }
+
+    /**
+     * A loop-region decode that produced no PCM. Returns null so callers can `return loopMiss(...)`.
+     * The reason separates "the source bytes never arrived" from "the decoder gave up" in telemetry,
+     * which a bare null (prepared_pcm_missing, inDecoded=null) cannot.
+     */
+    private fun loopMiss(trackId: String, reason: String, fromSec: Double, toSec: Double, sourceReady: Boolean?,
+        durationSec: Double = 0.0, renditions: String = ""):
+        com.music.bitchord.playback.loopmix.LoopRegion? {
+        AutomixTelemetry.event(
+            "mix.decode.miss",
+            mapOf(
+                "trackId" to trackId, "reason" to reason, "fromSec" to fromSec, "toSec" to toSec,
+                "sourceReady" to sourceReady, "durationSec" to durationSec, "renditions" to renditions,
+                "thread" to Thread.currentThread().name,
+            ),
+        )
+        return null
+    }
+
+    /** Cached renditions of a track as `key:prefix/length`, `C` when complete, `!bad` when thrown out. */
+    private fun renditionSummary(vararg uris: Uri?): String = runCatching {
+        uris.filterNotNull().distinct().flatMap { cache.renditionsOf(it) }.distinctBy { it.key }.take(4)
+            .joinToString(",") {
+                "${it.key}:${it.cachedPrefix}/${it.contentLength}" +
+                    (if (it.isComplete) "C" else "") + (if (it.key in badRenditions) "!bad" else "")
+            }
+    }.getOrDefault("?")
 
     /**
      * Stereo audio of [fromSeconds]..[toSeconds] of [trackId] at [sampleRate] for a loop mix deck.
@@ -1979,33 +2095,45 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         val began = SystemClock.elapsedRealtime()
         onStep?.invoke("stream")
         val analysisUri = if (LocalAudioSource.isLocal(uri)) null else analysisUriFor(trackId, uri)
-        val copy = try {
-            headAnalyzer.copyToRead(trackId, uri, durationSeconds)
-        } catch (error: Throwable) {
-            recordAnalysisFailure(AnalysisFailure(AnalysisFailureStage.HEAD, "copy", trackId, error.javaClass.name), error)
-            null
-        } ?: if (!LocalAudioSource.isLocal(uri)) try {
-            AudioCache.ensureTrackCachedForLoop(analysisUri ?: uri, toSeconds, durationSeconds, timeoutMs = 12_000L) {
-                yieldOrStopped()
-            }
-            if (yieldOrStopped()) return null
-            headAnalyzer.copyToRead(trackId, analysisUri ?: uri, durationSeconds)
-        } catch (error: Throwable) {
-            recordAnalysisFailure(AnalysisFailure(AnalysisFailureStage.HEAD, "loop_cache_wait", trackId, error.javaClass.name), error)
-            null
-        } else null
-        val loopCopy = copy ?: try {
-            headAnalyzer.streamingCopyForLoop(trackId, uri, durationSeconds)
-        } catch (error: Throwable) {
-            recordAnalysisFailure(AnalysisFailure(AnalysisFailureStage.HEAD, "stream_copy", trackId, error.javaClass.name), error)
-            null
-        } ?: return null
-        onStep?.invoke("decode")
-        if (yieldOrStopped()) return null
-        val (stereo, start) = loopCopy.open()?.use { source ->
-            AudioDecoder.decodeRegionStereo(source, max(0.0, fromSeconds), toSeconds) { yieldOrStopped() }
-        } ?: return null
-        if (stereo.left.isEmpty()) return null
+        val sourceVersion = renditionSummary(uri, analysisUri)
+        val requestKey = LoopDecodeRecovery.Key(trackId, sampleRate, max(0.0, fromSeconds), toSeconds)
+        var sourceReady: Boolean? = null
+        var decodePath = "cached"
+        var missReason = "no_source_bytes"
+        fun decode(copy: AudioCopy) = run {
+            sourceReady = copy.rendition?.isComplete
+            missReason = "${decodePath}_open_returned_null:${copy.key}"
+            copy.open()?.use { source ->
+                missReason = "${decodePath}_decode_returned_null:${copy.key}"
+                onStep?.invoke("decode")
+                AudioDecoder.decodeRegionStereo(source, max(0.0, fromSeconds), toSeconds) { yieldOrStopped() }
+            }?.let { copy to it }
+        }
+        val decoded = loopDecodeRecovery.decode(
+            key = requestKey,
+            sourceVersion = sourceVersion,
+            shouldAbort = ::yieldOrStopped,
+            cached = {
+                runCatching { headAnalyzer.copyToRead(trackId, analysisUri ?: uri, durationSeconds)?.let(::decode) }
+                    .onFailure { error ->
+                        missReason = "cached_decode_exception:${error.javaClass.simpleName}"
+                        recordAnalysisFailure(AnalysisFailure(AnalysisFailureStage.HEAD, "loop_cached_decode", trackId, error.javaClass.name), error)
+                    }.getOrNull()
+            },
+            streaming = if (LocalAudioSource.isLocal(uri)) null else ({
+                decodePath = "upstream"
+                missReason = "upstream_source_unavailable"
+                runCatching { headAnalyzer.streamingCopyForLoop(trackId, uri)?.let(::decode) }
+                    .onFailure { error ->
+                        missReason = "upstream_decode_exception:${error.javaClass.simpleName}"
+                        recordAnalysisFailure(AnalysisFailure(AnalysisFailureStage.HEAD, "loop_stream_decode", trackId, error.javaClass.name), error)
+                    }.getOrNull()
+            }),
+        ) ?: return loopMiss(trackId, if (yieldOrStopped()) "stopped_during_decode" else missReason,
+            fromSeconds, toSeconds, sourceReady, durationSeconds, renditionSummary(uri, analysisUri))
+        val (loopCopy, pcm) = decoded
+        val (stereo, start) = pcm
+        if (stereo.left.isEmpty()) return loopMiss(trackId, "decode_empty:${loopCopy.key}", fromSeconds, toSeconds, sourceReady)
         var rawLeft = stereo.left
         var rawRight = stereo.right
         var startOut = start
@@ -2098,6 +2226,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         sourceResolutions.clear()
         sourceResolutionAttempted.clear()
         headAnalyzer.clear()
+        loopDecodeRecovery.clear()
         provisional.clear()
         restoreAttempted.clear()
         shortDecodes.clear()
@@ -2142,6 +2271,15 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
 
         /** Refusals before a track is written off as truncated rather than still filling in. */
         const val MAX_SHORT_DECODE_ATTEMPTS = 3
+
+        /** Background stem separation never uses more ORT intra-op threads than this. */
+        const val STEM_INFERENCE_THREADS = 2
+
+        /** Stage A (`vocals_umxhq_int8`) piece length: the longest its fixed-frame model accepts. */
+        const val STAGE_A_WINDOW_SECONDS = 21.5
+
+        /** A required pair decode this long in flight is waiting on bytes or cores: a running stem window yields. */
+        const val STEM_DECODE_GRACE_MS = 3_000L
 
         /** Hard deadline for a head (Pass-1) pass. */
         const val HEAD_DEADLINE_MS = 45_000L
