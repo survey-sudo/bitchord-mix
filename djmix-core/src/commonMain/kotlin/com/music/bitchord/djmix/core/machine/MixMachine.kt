@@ -587,7 +587,10 @@ object MixMachine {
 
     private fun onHandoverComplete(state: MixState, config: MixMachineConfig): Pair<MixState, List<MixEffect>> {
         if (state !is MixState.HandingOver) return state to emptyList()
-        return retireOutToDone(state, state.pair, state.generation, state.djLevel, state.pendingNextLevel, state.plan, state.lastPositionMs, config, detail = null)
+        return retireOutToDone(
+            state, state.pair, state.generation, state.djLevel, state.pendingNextLevel,
+            state.plan, state.lastPositionMs, config, detail = null, naturalHandover = true,
+        )
     }
 
     private fun onLevelChanged(state: MixState, event: MixEvent.LevelChanged, config: MixMachineConfig): Pair<MixState, List<MixEffect>> = when (state) {
@@ -1347,13 +1350,17 @@ object MixMachine {
         positionMs: Long,
         config: MixMachineConfig,
         detail: String? = "user_seek",
+        naturalHandover: Boolean = false,
     ): Pair<MixState, List<MixEffect>> {
         val done = MixState.Done(
             pair, generation, pendingNextLevel ?: djLevel, plan,
             state.btLatencyMs, state.thermalLevel, state.backgrounded, state.userPaused,
         )
         return done to listOf(
-            MixEffect.Retire(DeckTarget.OUT, generation, preserveSurvivor = true),
+            MixEffect.Retire(
+                DeckTarget.OUT, generation, preserveSurvivor = true,
+                naturalHandover = naturalHandover,
+            ),
             emitTelemetry(done, TelemetryEventType.MIX_DONE, timestampMs = positionMs, path = ExecutionPath.PREPARER_FROZEN, detail = detail),
             MixEffect.ShowUi(uiStateFor(done, config)),
         )

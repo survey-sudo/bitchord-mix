@@ -117,6 +117,26 @@ class MixPrepLifecycleTest {
         assertEquals(listOf(armed.plan.planId), effects.filterIsInstance<MixEffect.Start>().map { it.planId })
     }
 
+    @Test
+    fun onlyCompletedHandoverMarksRetirementAsNatural() {
+        val p = plan(frozenExitMs = 120_000L)
+        val handing = MixState.HandingOver(
+            pair = pair,
+            generation = p.generation,
+            djLevel = p.djLevel,
+            plan = p,
+            lastPositionMs = p.frozenExitMs + p.overlapDurationMs,
+        )
+
+        val interrupted = MixMachine.reduce(handing, MixEvent.UserSkip, config).second
+            .filterIsInstance<MixEffect.Retire>().single()
+        assertFalse(interrupted.naturalHandover, "user skip must use interruption/bail retirement")
+
+        val completed = MixMachine.reduce(handing, MixEvent.HandoverComplete, config).second
+            .filterIsInstance<MixEffect.Retire>().single()
+        assertTrue(completed.naturalHandover, "only reducer handover completion may use finishLoop")
+    }
+
     // ---- 1. Planless preparation reaches a terminal outcome on a frozen playhead ---------------
 
 

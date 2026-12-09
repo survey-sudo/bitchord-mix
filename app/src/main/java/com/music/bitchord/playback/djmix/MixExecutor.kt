@@ -116,7 +116,16 @@ interface MixDeckAdapter {
 
     fun resumeBothInSync(generation: Long)
 
-    fun retireDeck(deck: DeckTarget, generation: Long, preserveSurvivor: Boolean)
+    /** Retires a deck for an interruption or prep cancellation. */
+    fun retireDeck(deck: DeckTarget, generation: Long, preserveSurvivor: Boolean) {}
+
+    /** Natural completion may use the renderer's exit-gate handover path. */
+    fun retireDeck(
+        deck: DeckTarget,
+        generation: Long,
+        preserveSurvivor: Boolean,
+        naturalHandover: Boolean,
+    ) = retireDeck(deck, generation, preserveSurvivor)
 
     fun completeHandover(planId: String, generation: Long)
 }
@@ -607,6 +616,7 @@ class MixExecutor(
                 deck = effect.deck,
                 generation = effect.generation,
                 preserveSurvivor = effect.preserveSurvivor,
+                naturalHandover = effect.naturalHandover,
             )
             is MixEffect.Handover -> deckAdapter.completeHandover(
                 planId = effect.planId,

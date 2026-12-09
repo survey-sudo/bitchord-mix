@@ -812,13 +812,19 @@ sealed interface MixEffect {
         val generation: Long,
     ) : MixEffect
 
-    /** Retires the non-surviving [deck] while preserving the active/surviving deck. */
+    /**
+     * Retires the non-surviving [deck] while preserving the active/surviving deck.
+     * [naturalHandover] is true only for the reducer's completed handover effect;
+     * interruptions must take the bail path so the native exit gate is not evaluated
+     * as if the musical overlap had reached its natural end.
+     */
     @Serializable
     @SerialName("retire")
     data class Retire(
         val deck: DeckTarget,
         val generation: Long,
         val preserveSurvivor: Boolean = true,
+        val naturalHandover: Boolean = false,
     ) : MixEffect {
         init {
             require(preserveSurvivor) { "Retire must always preserve the surviving deck" }
