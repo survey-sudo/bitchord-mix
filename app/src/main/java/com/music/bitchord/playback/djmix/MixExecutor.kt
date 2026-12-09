@@ -391,6 +391,26 @@ class MixExecutor(
     }
 
     /**
+     * Publishes execution inputs only after the reducer accepts their exact plan/revision.
+     * Keep publication under the same monitor as ticks: READY/ARMED can never observe a
+     * different candidate between acceptance and publication. Rejected async work is inert.
+     */
+    internal fun publishPlanIfAccepted(event: MixEvent, publish: () -> Unit): Boolean = synchronized(lock) {
+        val plan = when (event) {
+            is MixEvent.PlanFrozen -> event.plan
+            is MixEvent.PlanUpgradeReady -> event.plan
+            else -> error("Only frozen or fully prepared upgrade plans may be published")
+        }
+        val (_, effects) = dispatch(event)
+        val accepted = effects.any {
+            it is MixEffect.Emit && it.telemetry.eventType == TelemetryEventType.MIX_PLAN_FROZEN &&
+                it.telemetry.planId == plan.planId && it.telemetry.generation == plan.generation
+        } && state.generation == plan.generation && state.plan?.planId == plan.planId
+        if (accepted) publish()
+        accepted
+    }
+
+    /**
      * Rewrites a rejected [MixEvent.RendererPrepared] into its typed refusal.
      * Every revision stamp is forwarded so `MixMachine`'s generation + planId +
      * variantRevision guard can make a stale rejected build inert instead of

@@ -476,6 +476,7 @@ internal class PrepCoordinator(
                 ?: preparer.snapshotFor(currentItem.mediaId, nextItem.mediaId)?.takeIf {
                     it.generation == generation && it.plan != null
                 }
+                ?.takeIf { it.transitionPlanV1?.planId == planId }
                 ?: run {
                     mixExecutor.dispatch(
                         MixEvent.RendererError(
@@ -496,10 +497,10 @@ internal class PrepCoordinator(
             }
             var armRefusal: String? = null
             val session = preparer.consumePreparedSession(currentItem.mediaId, nextItem.mediaId, generation, wantNoStem,
-                expectedPlanId = pair.transitionPlanV1?.planId)
+                expectedPlanId = planId)
                 ?: preparer.consumePreparedSession(currentItem.mediaId, nextItem.mediaId, generation, !wantNoStem,
-                    expectedPlanId = pair.transitionPlanV1?.planId)
-                ?: loopSession?.takeIf { it.preparationGeneration == generation }
+                    expectedPlanId = planId)
+                ?: loopSession?.takeIf { it.preparationGeneration == generation && it.planId == planId }
                 ?: preparer.prepareRenderer(pair, useNoStemVariant = wantNoStem, onRefusal = { armRefusal = it })
             if (session == null) {
                 // "session" is the verified native renderer, not the listening/analysis session.
@@ -563,8 +564,8 @@ internal class PrepCoordinator(
 
     fun startFromExecutor(planId: String, generation: Long) = with(host) {
         onControllerThread {
-            if (isLoopRunning() && loopSession?.preparationGeneration == generation) return@onControllerThread
-            if (loopSession == null || loopSession?.preparationGeneration != generation) {
+            if (isLoopRunning() && loopSession?.preparationGeneration == generation && loopSession?.planId == planId) return@onControllerThread
+            if (loopSession == null || loopSession?.preparationGeneration != generation || loopSession?.planId != planId) {
                 val targetAtMs = mixExecutor.currentState().plan?.let {
                     (it.lastPhraseDownbeatMs ?: it.frozenExitMs)
                 } ?: runCatching { active().currentPosition.coerceAtLeast(0L) }.getOrDefault(0L)
