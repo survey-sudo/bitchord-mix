@@ -176,6 +176,21 @@ class StemSeparatorTest {
     }
 
     @Test
+    fun repeatedGenuineFourStemFailuresLatchItOffSoCoverageStopsDemandingIt() {
+        val engine = FakeEngine(modelRate = 8_000, fail = true)
+        val separator = newSeparator(engine, FakeLegacy())
+        val (l, r) = region(2.0, 8_000)
+        assertTrue(separator.fourStemAllowed())
+        repeat(3) { assertNotNull(separator.forTrack("latch$it").separate(l, r, 8_000, 0.0)) }
+        assertFalse(separator.fourStemAllowed())
+        // The 2-stem windows it fell back to are now the best that can exist: callers asking for the
+        // 4-stem upgrade must be told so, not left recomputing the same window.
+        assertTrue(separator.hasCachedCoverage("latch0", 8_000, 0.0, 1.0))
+        assertFalse(separator.hasCachedCoverage("latch0", 8_000, 0.0, 1.0, requireFourStems = true))
+        assertEquals(3, engine.calls)
+    }
+
+    @Test
     fun cacheKeysOnTrackRegionRateAndAudio() {
         val engine = FakeEngine(modelRate = 8_000)
         val separator = newSeparator(engine, FakeLegacy())

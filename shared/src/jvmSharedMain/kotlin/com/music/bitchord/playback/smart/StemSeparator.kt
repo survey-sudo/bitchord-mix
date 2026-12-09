@@ -183,7 +183,8 @@ class StemSeparator(
             .getOrNull()
     }
 
-    private fun fourStemAllowed(): Boolean =
+    /** False once the 4-stem model has genuinely failed [MAX_FOUR_STEM_FAILURES] times (yields do not count). */
+    fun fourStemAllowed(): Boolean =
         AutomixV2Stems.fourStemEnabled && fourStemFailures < MAX_FOUR_STEM_FAILURES
 
     private fun lookup(id: String, left: FloatArray, right: FloatArray, rate: Int, start: Double, allowTwoStem: Boolean = false): StemSet? {

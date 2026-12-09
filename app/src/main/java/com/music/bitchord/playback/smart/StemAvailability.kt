@@ -443,3 +443,12 @@ internal class NpuAndStemBridge(
  */
 internal fun liveStemBackendAvailable(backend: InferenceBackend): Boolean =
     backend.isAvailable()
+
+/**
+ * Whether Stage B (4-stem SCNet) may start a fresh separation. CPU SCNet takes tens of seconds
+ * per window, so the live deadline lane skips it there and returns Stage A plus whatever 4-stem
+ * windows are already cached. The queue/prefetch lane has no commit deadline: it runs Stage B on
+ * every backend, which is the only way DRUMS/BASS ever reach the cache on a CPU-only phone.
+ */
+internal fun stageBMayRun(background: Boolean, backend: InferenceBackend): Boolean =
+    background || backend !is CpuOrtBackend

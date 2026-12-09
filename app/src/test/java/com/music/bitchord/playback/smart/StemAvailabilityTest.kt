@@ -19,6 +19,19 @@ class StemAvailabilityTest {
         assertFalse(liveStemBackendAvailable(FakeBackend(available = false)))
     }
 
+    @Test fun backgroundLaneRunsStageBOnCpuSoDrumsAndBassReachTheCache() {
+        assertTrue(stageBMayRun(background = true, backend = CpuOrtBackend()))
+        assertTrue(stageBMayRun(background = true, backend = FakeBackend(available = true)))
+    }
+
+    @Test fun liveDeadlineLaneNeverStartsFreshCpuStageB() {
+        assertFalse(stageBMayRun(background = false, backend = CpuOrtBackend()))
+    }
+
+    @Test fun liveLaneStillRunsStageBOnAcceleratedBackends() {
+        assertTrue(stageBMayRun(background = false, backend = FakeBackend(available = true)))
+    }
+
     private class FakeBackend(private val available: Boolean) : InferenceBackend {
         override val id = "test-accelerated"
         override fun isAvailable() = available

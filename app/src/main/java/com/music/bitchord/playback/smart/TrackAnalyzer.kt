@@ -593,9 +593,8 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         var complete = outReady && inReady
         val memoryGeneration = stemMemoryGeneration.get()
         // A cached 2-stem split does not satisfy a wanted 4-stem model (it is only the resumable Stage A).
-        val requireFourStems = runCatching {
-            AutomixV2Stems.fourStemEnabled && stemModels.resolveTwoStage().stageB != null
-        }.getOrDefault(false)
+        // Same predicate as the separation below, so coverage never demands what this lane won't produce.
+        val requireFourStems = fourStemWanted(background = true)
         var anyPlanned = false
         val deckWindows = mutableListOf<List<PendingStemWindow>>()
         for ((id, outgoing) in listOf(outId to true, inId to false)) {
@@ -628,9 +627,10 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         }
         for ((id, source, start, end) in pending) {
             val window = start to end
+            val wantFourForWindow = requireFourStems && stemSeparator.fourStemAllowed()
             val wanted = { stillWanted?.invoke() ?: (id !in cancelled) }
             // Already separated and cached: nothing to queue, no permit to take, no decode to pay.
-            if (stemSeparator.hasCachedCoverage(id, sampleRate, start, end, requireFourStems)) {
+            if (stemSeparator.hasCachedCoverage(id, sampleRate, start, end, wantFourForWindow)) {
                 stemTelemetry(outId, inId, id, start, "window", 0, "covered")
                 continue
             }
@@ -702,7 +702,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                                     )
                                 },
                                 cached = { pcm -> stemSeparator.cachedOnly(id,
-                                    requireFourStems = requireFourStems,
+                                    requireFourStems = wantFourForWindow && stemSeparator.fourStemAllowed(),
                                 ).separate(pcm.left, pcm.right, sampleRate, pcm.start) },
                                 separate = { pcm -> separateTwoStage(id, pcm.left, pcm.right, sampleRate, pcm.start, abort,
                                     background = true,
@@ -712,7 +712,10 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                                     },
                                 ) },
                                 onResult = { start, status, stems ->
-                                    windowReady.set(stems != null)
+                                    // Stage A remains usable and notifies the live pair, but it cannot
+                                    // permanently complete prefetch while Stage B is still available.
+                                    windowReady.set(stems != null && !abort() &&
+                                        (stems.stemCount >= 4 || !wantFourForWindow || !stemSeparator.fourStemAllowed()))
                                     stemTelemetry(outId, inId, id, start, "window", elapsedNow() - began, status,
                                         stems?.stemCount ?: 0, detail = abortCause.get())
                                     if (stems != null && !abort()) runCatching { onStemCacheUpdated?.invoke(id) }
@@ -1936,6 +1939,16 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
     }
 
     /**
+     * Single owner of "does this lane want Stage B (4-stem)?" for both separation and prefetch coverage.
+     * Includes the separator's failure latch: once SCNet has genuinely failed, 4-stem coverage can never
+     * arrive, so prefetch must accept the cached 2-stem windows instead of recomputing them forever.
+     */
+    private fun fourStemWanted(background: Boolean): Boolean = runCatching {
+        stemSeparator.fourStemAllowed() && stemModels.resolveTwoStage().stageB != null &&
+            stageBMayRun(background, npuStemBridge.selectInferenceBackend("stems"))
+    }.getOrDefault(false)
+
+    /**
      * Stage A (`vocals_umxhq_int8.onnx`) publishes a vocal/residual split immediately.
      * Stage B (`scnet.int8.onnx`) then upgrades to vocals+drums+bass+residual when that
      * pin is installed. [AudioCriticalWindow] is polled between the two stages.
@@ -1981,14 +1994,11 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         AudioCriticalWindow.awaitIfCritical(abort)
         playbackFirst()
         if (abort()) return stageA
-        // On CPU-only devices, live preparation returns Stage A (~6s vocal/residual) immediately
-        // instead of blocking 30-45s on 4-stem CPU SCNet (which blows commit deadlines and
-        // balloons SwapPss). Cached 4-stem windows are still returned at the top of this method.
-        val cpuOnlyStems = npuStemBridge.selectInferenceBackend("stems") is com.music.bitchord.playback.djmix.npu.CpuOrtBackend
-        val stageBReady = AutomixV2Stems.fourStemEnabled && stemModels.resolveTwoStage().stageB != null &&
-            (!cpuOnlyStems)
+        // On CPU-only devices the live lane returns Stage A (~6s vocal/residual) immediately instead
+        // of blocking 30-45s on 4-stem CPU SCNet inside a commit deadline. Cached 4-stem windows are
+        // still returned at the top of this method; the background lane is what computes them.
         val stageBStart = elapsedNow()
-        val stageB = if (stageBReady) {
+        val stageB = if (fourStemWanted(background)) {
             runCatching {
                 stemSeparator.separateFor(trackId, left, right, sampleRate, regionStartSec) {
                     // ORT polls between chunks. Playback gets the cores without losing completed stages.
