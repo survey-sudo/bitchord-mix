@@ -171,7 +171,7 @@ class DefaultTransitionPlanSelector(
         var lastRefusal: SelectedPlan? = null
         repeat(3) { attempt ->
             val req = plannerReq.copy(excludedRecipeIds = excluded)
-            val portfolio = PairPlanner.planPortfolio(req, maxCandidates = 3)
+            val (portfolio, traceDetail) = PairPlanner.planPortfolioWithTrace(req, maxCandidates = 3)
             if (attempt == 0) {
                 runCatching {
                     val top = portfolio.candidates.joinToString("; ") { c ->
@@ -199,6 +199,7 @@ class DefaultTransitionPlanSelector(
                         "excludedRecipes" to req.excludedRecipeIds.joinToString(","),
                         "tasteWeights" to req.tasteWeights.entries.joinToString(",") { "${it.key}=${"%.3f".format(java.util.Locale.ROOT, it.value)}" },
                         "candidates" to top,
+                        "trace" to traceDetail,
                         "refusal" to (portfolio.refusalDetail ?: ""),
                     ))
                 }

@@ -2124,7 +2124,10 @@ class PairPreparer(
         val inA = rawIn.copy(duration = request.inTrack.durationSec.takeIf { it.isFinite() && it > 1.0 } ?: rawIn.duration)
         val outDur = request.outTrack.durationSec.takeIf { it.isFinite() && it > 1.0 } ?: outA.duration
         val inDur = request.inTrack.durationSec.takeIf { it.isFinite() && it > 1.0 } ?: inA.duration
-        val liveReq = request.copy(positionSec = positionSecProvider().coerceAtLeast(request.positionSec))
+        val baseLiveReq = request.copy(positionSec = positionSecProvider().coerceAtLeast(request.positionSec))
+        val liveReq = if (upgradedToFull && baseLiveReq.energyMode == MixEnergyMode.AUTO) {
+            reResolveAutoEnergy(targetGen, baseLiveReq, outA, inA, outMap, inMap) ?: baseLiveReq
+        } else baseLiveReq
         val livePosMs = (liveReq.positionSec * 1000.0).roundToLong().coerceAtLeast(0L)
 
         val outV3 = toV3ForPlanner(liveReq.outTrack.id, outA, PhraseMaps.get(liveReq.outTrack.id), outMap, outDur)
@@ -2208,6 +2211,53 @@ class PairPreparer(
         }
     }
 
+    /** Re-evaluates AUTO energy once FULL analysis lands so HEAD_TAIL uncertain_club_cap can upgrade cleanly. */
+    private fun reResolveAutoEnergy(
+        gen: Long,
+        request: PrepRequest,
+        out: TrackAnalysis,
+        into: TrackAnalysis,
+        outMap: SongMap?,
+        inMap: SongMap?,
+    ): PrepRequest? {
+        if (released || generation.get() != gen || request.energyMode != MixEnergyMode.AUTO) return null
+        val outV3 = toV3ForPlanner(request.outTrack.id, out, PhraseMaps.get(request.outTrack.id), outMap, request.outTrack.durationSec)
+        val inV3 = toV3ForPlanner(request.inTrack.id, into, PhraseMaps.get(request.inTrack.id), inMap, request.inTrack.durationSec)
+        val probe = (PairPlanner.plan(PlannerRequest(
+            generation = gen, outTrack = outV3, inTrack = inV3,
+            djLevel = com.music.bitchord.djmix.core.contracts.DjLevel.CLUB, mixEnergy = 50,
+            positionMs = (request.positionSec * 1000.0).roundToLong(), minExitMs = request.minExitMs,
+            preferNoStemVariant = true,
+            excludedRecipeIds = request.excludedRecipeIds + request.excludedRecipes.map { it.code },
+        )) as? MixOutcome.Ok)?.value
+        val exitSec = probe?.frozenExitMs?.div(1000.0)
+            ?: out.mixOutTime.takeIf { it.isFinite() && it > 0.0 }
+            ?: out.outroStartTime.takeIf { it.isFinite() && it > 0.0 }
+            ?: (out.duration - 16.0).coerceAtLeast(request.positionSec)
+        val entrySec = probe?.frozenEntryMs?.div(1000.0)
+            ?: into.recommendedCueInMs.takeIf { it > 0L }?.div(1000.0)
+            ?: into.mixInTime.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+        val decision = deriveAutoMixEnergy(
+            autoEnergyEvidence(out, outMap, exitSec, request.outTrack.genre),
+            autoEnergyEvidence(into, inMap, entrySec, request.inTrack.genre),
+        )
+        val resolved = request.copy(
+            mixEnergy = decision.energy,
+            djLevel = DjLevel.valueOf(legacyLevelForEnergy(decision.energy).name),
+            autoEnergyDecision = decision,
+        )
+        if (resolved.mixEnergy != request.mixEnergy || resolved.djLevel != request.djLevel) {
+            if (activeGeneration == gen) activeRequest = resolved
+            telemetryEvent("mix.energy.resolved", mapOf(
+                "generation" to gen, "mode" to "AUTO_UPGRADE",
+                "mixEnergy" to decision.energy, "signals" to decision.signals,
+                "exitSec" to exitSec, "entrySec" to entrySec,
+                "outGenre" to request.outTrack.genre, "inGenre" to request.inTrack.genre,
+            ))
+        }
+        return resolved
+    }
+
     private fun reprepareReadyPair(
         execution: MixExecutor,
         ready: MixState.Ready,
@@ -2217,7 +2267,13 @@ class PairPreparer(
         rawIn: TrackAnalysis,
     ) {
         val gen = current.generation
-        if (!memorySufficientForShadowUpgrade()) return
+        if (!memorySufficientForShadowUpgrade()) {
+            telemetryEvent("mix.upgrade.result", mapOf(
+                "generation" to gen, "fromPlanId" to ready.plan.planId,
+                "accepted" to false, "reason" to "low_memory",
+            ))
+            return
+        }
         val shadow = AtomicReference(current)
         val shadowJob = Job(scope.coroutineContext[Job])
         val shadowScope = CoroutineScope(scope.coroutineContext + shadowJob)
@@ -2292,7 +2348,10 @@ class PairPreparer(
             ): TransitionPlanV1? = selected.transitionPlanV1
 
             override fun isAborted(gen: Long): Boolean {
-                if (stemWindowHost.isAborted(gen) || shadowJob.isCancelled || _state.value !== current ||
+                val live = _state.value
+                val sameReadyPlan = live != null && live.generation == gen &&
+                    live.transitionPlanV1?.planId == ready.plan.planId
+                if (stemWindowHost.isAborted(gen) || shadowJob.isCancelled || !sameReadyPlan ||
                     System.nanoTime() >= timeoutNanos || livePositionMs() >= upgradeDeadlineMs
                 ) return true
                 val state = execution.currentState()
@@ -2302,7 +2361,10 @@ class PairPreparer(
 
         var shadowSession: LoopMixSession? = null
         var staged: PreparedPair? = null
+        var replacedState: PreparedPair = current
         var accepted = false
+        var dropReason = "unknown"
+        var shadowPlanId: String? = null
         try {
             StemWindowPlanner(replacementHost).planDecodeAndLaunchStems(
                 gen = gen,
@@ -2318,28 +2380,32 @@ class PairPreparer(
                 upgradeDeadlineMs - livePositionMs(),
                 TimeUnit.NANOSECONDS.toMillis(timeoutNanos - System.nanoTime()),
             ).coerceAtLeast(0L)
-            if (!finished.await(remainingMs, TimeUnit.MILLISECONDS) || replacementHost.isAborted(gen)) return
-            val built = shadow.get().takeIf { it.state == PrepState.PREPARED && it !== current } ?: return
-            var shadowPlan = built.transitionPlanV1 ?: return
+            if (!finished.await(remainingMs, TimeUnit.MILLISECONDS)) { dropReason = "timeout"; return }
+            if (replacementHost.isAborted(gen)) { dropReason = "aborted_after_wait"; return }
+            val built = shadow.get().takeIf { it.state == PrepState.PREPARED && it !== current }
+                ?: run { dropReason = "not_prepared:${shadow.get().state}"; return }
+            var shadowPlan = built.transitionPlanV1 ?: run { dropReason = "no_plan"; return }
+            shadowPlanId = shadowPlan.planId
 
             val builder = customShadowSessionBuilder
             val buildStartedMs = nowMs()
             val session = when {
-                builder != null -> builder(built, built.useNoStemVariant) ?: return
+                builder != null -> builder(built, built.useNoStemVariant) ?: run { dropReason = "custom_builder_null"; return }
                 LoopMixRenderer.available || current.preparedSession != null ->
                     sessionManager.buildShadowSession(built, built.useNoStemVariant,
-                        shouldAbort = { replacementHost.isAborted(gen) }) ?: return
+                        shouldAbort = { replacementHost.isAborted(gen) }) ?: run { dropReason = "shadow_session_null"; return }
                 else -> null
             }
             shadowSession = session
             shadowPlan = session?.acousticVerifiedPlan ?: shadowPlan
+            shadowPlanId = shadowPlan.planId
             if (session != null && (session === current.preparedSession || session.planId != shadowPlan.planId ||
                     session.preparationGeneration != gen || session.outId != built.outId || session.inId != built.inId ||
                     session.sampleRate != built.sampleRate)
-            ) return
+            ) { dropReason = "session_mismatch"; return }
             val usedNoStem = built.useNoStemVariant || session?.canonicalNoStemVariant == true
-            if (usedNoStem && !shadowPlan.hasNoStemVariant) return
-            if (currentHoldsStems && (usedNoStem || shadowPlan.requiredStems.isEmpty())) return
+            if (usedNoStem && !shadowPlan.hasNoStemVariant) { dropReason = "no_stem_variant_unsupported"; return }
+            if (currentHoldsStems && (usedNoStem || shadowPlan.requiredStems.isEmpty())) { dropReason = "stem_downgrade_blocked"; return }
             val upgraded = if (session == null) built else {
                 val prepared = built.withPreparedSession(session, usedNoStem)
                 prepared.copy(
@@ -2347,7 +2413,11 @@ class PairPreparer(
                     timings = prepared.timings.copy(buildMs = (nowMs() - buildStartedMs).coerceAtLeast(0L)),
                 )
             }
-            if (replacementHost.isAborted(gen) || !_state.compareAndSet(current, upgraded)) return
+            val latest = _state.value
+            if (replacementHost.isAborted(gen) || latest == null || latest.generation != gen ||
+                latest.transitionPlanV1?.planId != ready.plan.planId || !_state.compareAndSet(latest, upgraded)
+            ) { dropReason = "cas_failed"; return }
+            replacedState = latest
             staged = upgraded
 
             try {
@@ -2359,18 +2429,32 @@ class PairPreparer(
                 val livePlanId = execution.currentState().plan?.planId
                 accepted = accepted || livePlanId == shadowPlan.planId
             }
-            if (accepted) retainAcceptedPair(upgraded)
+            if (accepted) {
+                dropReason = "accepted"
+                retainAcceptedPair(upgraded)
+            } else {
+                dropReason = "machine_rejected"
+            }
         } catch (error: InterruptedException) {
+            dropReason = "interrupted"
             Thread.currentThread().interrupt()
         } catch (error: Exception) {
+            dropReason = "exception:${error::class.java.simpleName}"
             Log.w("BitChordMix", "Ready upgrade preparation failed", error)
         } finally {
             shadowJob.cancel()
+            telemetryEvent("mix.upgrade.result", mapOf(
+                "generation" to gen,
+                "fromPlanId" to ready.plan.planId,
+                "toPlanId" to (shadowPlanId ?: ""),
+                "accepted" to accepted,
+                "reason" to dropReason,
+            ))
             if (accepted) {
-                sessionManager.closeSessionAsync(current.preparedSession)
+                sessionManager.closeSessionAsync(replacedState.preparedSession)
             } else {
-                staged?.let { _state.compareAndSet(it, current) }
-                if (shadowSession !== current.preparedSession) sessionManager.closeSessionAsync(shadowSession)
+                staged?.let { _state.compareAndSet(it, replacedState) }
+                if (shadowSession !== replacedState.preparedSession) sessionManager.closeSessionAsync(shadowSession)
             }
         }
     }

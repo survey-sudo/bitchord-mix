@@ -10,8 +10,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class StemAvailabilityTest {
-    @Test fun cpuFallbackCannotPromiseLiveStemsThatExceedTheComputeDeadline() {
-        assertFalse(liveStemBackendAvailable(CpuOrtBackend()))
+    @Test fun cpuBackendRemainsEligibleUnderUpgradeLadder() {
+        assertTrue(liveStemBackendAvailable(CpuOrtBackend()))
     }
 
     @Test fun availableNonCpuBackendsRemainUsableWithoutOpeningInference() {

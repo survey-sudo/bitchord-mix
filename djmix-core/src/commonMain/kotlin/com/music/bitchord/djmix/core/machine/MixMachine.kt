@@ -318,7 +318,7 @@ object MixMachine {
         if (state !is MixState.Ready || event.generation != state.generation || plan.generation != state.generation ||
             state.plan.planId != event.previousPlanId || plan.planId == state.plan.planId ||
             plan.outTrackId != state.pair.outTrackId || plan.inTrackId != state.pair.inTrackId ||
-            plan.djLevel != state.plan.djLevel || state.lastPositionMs >= deadline
+            state.lastPositionMs >= deadline
         ) return state to emptyList()
         val currentHasStems = !state.usingNoStemVariant &&
             (state.stemsCompleted > 0 || state.plan.requiredStems.isNotEmpty())
@@ -329,6 +329,7 @@ object MixMachine {
         val stems = if (event.usedNoStemVariant) 0 else plan.requiredStems.size
         val upgraded = state.copy(
             plan = plan,
+            djLevel = plan.djLevel,
             variantRevision = event.variantRevision ?: state.variantRevision,
             usingNoStemVariant = event.usedNoStemVariant,
             stemsRequired = stems,
