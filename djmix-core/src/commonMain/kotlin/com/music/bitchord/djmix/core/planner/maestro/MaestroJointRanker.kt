@@ -44,6 +44,8 @@ internal object MaestroJointRanker {
 
     internal data class CandidateScore(val total: Double, val fit: Double, val parts: Map<String, Double> = emptyMap())
 
+    private data class GrooveCredit(val sharedArrival: Boolean = false, val continuity: Double = 0.0)
+
     /** [trace], when given, only records why a candidate was dropped; it never changes what is kept. */
     fun rank(request: PlannerRequest, candidates: List<TransitionPlanV1>, limit: Int,
         trace: PlanTrace? = null): List<TransitionPlanV1> {
@@ -65,7 +67,7 @@ internal object MaestroJointRanker {
         val keys = LayeringHarmony.forPair(request)
         val incomingArrivals = TrackSignalOps.musicalArrivals(request.inTrack)
         val outgoingBuildEnds = TrackSignalOps.effectiveBuilds(request.outTrack).map { it.endMs }
-        return candidates.asSequence()
+        val admitted = candidates.asSequence()
             .filter { plan ->
                 val dropped = if (plan.recipeId in request.excludedRecipeIds) "excluded" else
                     ForbiddenFxGuard.transitionRefusal(plan.recipeId, plan.choreography?.technique)
@@ -111,14 +113,59 @@ internal object MaestroJointRanker {
                 if (cause != null) trace?.reject(plan, cause)
                 cause == null
             }
-            .map { it to score(request, it, keys, incomingArrivals, outgoingBuildEnds) }
-            .sortedWith(compareByDescending<Pair<TransitionPlanV1, CandidateScore>> { it.second.total }
-                .thenByDescending { it.first.overlapDurationMs })
             .toList()
+        val groove = sameLandmarkCredits(request, admitted, incomingArrivals)
+        return admitted.mapIndexed { index, plan ->
+            plan to score(request, plan, keys, incomingArrivals, outgoingBuildEnds, groove[index] ?: GrooveCredit())
+        }.sortedWith(compareByDescending<Pair<TransitionPlanV1, CandidateScore>> { it.second.total }
+            .thenByDescending { it.first.overlapDurationMs })
+    }
+
+    private fun TransitionPlanV1.incomingStrikeMs(): Double = recipeParams[MusicalEventAlignment.IN_SOURCE_MS]
+        ?: incomingAt((swapDownbeatMs - frozenExitMs).toDouble()).toDouble()
+
+    // Compare only already admitted alternatives, at the same resolved B landmark. A relay is
+    // not a general blend bonus; it earns continuity credit only when it substitutes for a peak.
+    private fun sameLandmarkCredits(request: PlannerRequest, plans: List<TransitionPlanV1>, arrivals: List<Long>): Map<Int, GrooveCredit> {
+        if (arrivals.isEmpty()) return emptyMap()
+        val evidence = SameGrooveEvidence(request)
+        val peaks = mutableMapOf<Long, MutableList<Int>>()
+        val relays = mutableMapOf<Long, MutableList<Int>>()
+        for ((index, plan) in plans.withIndex()) {
+            val move = plan.choreography ?: continue
+            val isRelay = move.bassSwap && (move.technique == DjTechnique.PHRASE_BLEND || move.technique == DjTechnique.LR4_BASS_SWAP)
+            val isPeak = move.technique in ARRIVAL_MOVES || move.technique == DjTechnique.HARMONIC_RISER
+            if (!(isPeak || isRelay)) continue
+            val strike = plan.incomingStrikeMs()
+            val landmark = arrivals.minByOrNull { abs(it - strike) }?.takeIf { abs(it - strike) <= 40 } ?: continue
+            (if (isRelay) relays else peaks).getOrPut(landmark) { mutableListOf() }.add(index)
+        }
+        return buildMap {
+            for ((landmark, alternatives) in relays) {
+                val shared = peaks[landmark]?.filter { evidence.steadyIncomingBass(plans[it].frozenEntryMs, landmark) }
+                    ?.takeIf { it.isNotEmpty() } ?: continue
+                val layeredAttacks = shared.mapNotNull { evidence.layeredOutgoingAttack(plans[it]) }
+                var contested = false
+                for (index in alternatives) {
+                    val relay = plans[index]
+                    // Don't credit the relay as a substitute if it leaves a distinct
+                    // layered A arrival behind, even if another peak here was redundant.
+                    if (layeredAttacks.any { !evidence.preservesOutgoingAttack(relay, it) }) continue
+                    val span = evidence.relayFraction(relay, landmark)
+                    if (span > 0.0) {
+                        // A small secondary term beside four-bar energy fit (.10); the solo
+                        // approach and any two-deck time beyond one phrase add nothing.
+                        put(index, GrooveCredit(continuity = .02 * span))
+                        contested = true
+                    }
+                }
+                if (contested) for (index in shared) put(index, GrooveCredit(sharedArrival = true))
+            }
+        }
     }
 
     private fun score(request: PlannerRequest, plan: TransitionPlanV1, keys: LayeringHarmony?,
-        incomingArrivals: List<Long>, outgoingBuildEnds: List<Long>): CandidateScore {
+        incomingArrivals: List<Long>, outgoingBuildEnds: List<Long>, groove: GrooveCredit): CandidateScore {
         val out = request.outTrack
         val incoming = request.inTrack
         val outBar = TrackSignalOps.barDurationMs(out)
@@ -127,7 +174,7 @@ internal object MaestroJointRanker {
         val activeStart = plan.outgoingAt(plan.approachMs)
         val strike = (plan.swapDownbeatMs - plan.frozenExitMs).toDouble()
         val outStrike = plan.recipeParams[MusicalEventAlignment.OUT_SOURCE_MS] ?: plan.outgoingRhythmAt(strike).toDouble()
-        val inStrike = plan.recipeParams[MusicalEventAlignment.IN_SOURCE_MS] ?: plan.incomingAt(strike).toDouble()
+        val inStrike = plan.incomingStrikeMs()
         val landsOnDrop = incomingArrivals.any { abs(it - inStrike) <= 40 }
         val resolvesBuild = outgoingBuildEnds.any { abs(TrackSignalOps.musicalArrivalAt(out, it) - outStrike) <= 40 }
         val strikePhrase = out.structure.phrases.any { it.confidence >= .65f && abs(it.timeMs - outStrike) <= 40 }
@@ -235,22 +282,29 @@ internal object MaestroJointRanker {
         } else 0.0
         val openingCost = (if (softEntry) TrackSignalOps.entryPreferencePenalty(incoming, plan.frozenEntryMs, landsOnDrop) else 0.0) +
             openingVocalRisk
+        // Keep A's actual build resolution in phrase/song fit. Only the additional credit
+        // for B's already-preserved landmark is redundant; a separate clean cue still counts.
+        val distinctCleanCue = cleanSectionArrival && abs(plan.frozenEntryMs - inStrike) > 40
+        val arrivalCredit = if (distinctCleanCue || !groove.sharedArrival &&
+            (cleanSectionArrival || landsOnDrop && resolvesBuild)) .04 else 0.0
         val fit = acoustic * .30 + phraseFit * .18 + vocalProtection * .20 + harmony * .12 +
             energyContinuity * .10 + tempoFit * .10 + songFit +
             plan.tasteAdjustment - compactPenalty - entryCost - unearnedLift - openingCost -
-            simulatedEnergyCost - harmonyCost - dualVocalCost +
-            if (cleanSectionArrival || landsOnDrop && resolvesBuild) .04 else 0.0
-        val earnedPeak = landsOnDrop || (move == DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE) ||
+            simulatedEnergyCost - harmonyCost - dualVocalCost + arrivalCredit + groove.continuity
+        val otherPeakEvidence = (move == DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE) ||
             (move == DjTechnique.LOOP_ROLL_DROP_SLAM && choreography.nativeDrop) ||
             ((move?.isStemDependentMove == true || move == DjTechnique.GROOVE_TRADE) && plan.requiredStems.isNotEmpty())
         val repeatedBlend = request.recentTechniques.lastOrNull() == DjTechnique.PHRASE_BLEND
-        val tilt = styleTilt(request.mixEnergy, move, earnedPeak, repeatedBlend)
+        val tilt = styleTilt(request.mixEnergy, move, landsOnDrop || otherPeakEvidence, repeatedBlend).let {
+            if (groove.sharedArrival && !otherPeakEvidence) it.coerceAtMost(0.0) else it
+        }
         return CandidateScore(total = fit + tilt, fit = fit, parts = mapOf(
             "acoustic" to acoustic, "phrase" to phraseFit, "vocal" to vocalProtection, "harmony" to harmony,
             "energy" to energyContinuity, "tempo" to tempoFit, "song" to songFit, "compact" to -compactPenalty,
             "entry" to -entryCost, "opening" to -openingCost, "simulatedEnergyCost" to -simulatedEnergyCost,
             "harmonyCost" to -harmonyCost, "dualVocalCost" to -dualVocalCost,
             "lift" to (lift ?: Double.NaN), "liftCost" to -unearnedLift, "tilt" to tilt,
+            "arrival" to arrivalCredit, "grooveContinuity" to groove.continuity,
             "overlapBars" to plan.overlapDurationMs / outBar.toDouble()))
     }
 
