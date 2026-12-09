@@ -269,11 +269,58 @@ internal object TrackSignalOps {
         // Explicit, confident off-bar phrase evidence preserves real pickups.
         if (track.structure.phrases.any { it.confidence >= .65f && abs(it.timeMs - audible) <= 40 }) return audible
         val downbeat = track.downbeatsMs.filter { it in (audible - 40)..(audible + beat + 40) }
-            .minByOrNull { abs(it - audible) } ?: return audible
+            .minByOrNull { abs(it - audible) } ?: return onsetHiddenByCoarseBin(track, labelMs, audible)
         val downEnergy = meanEnergyInWindow(track, downbeat, downbeat + minOf(150L, beat / 4))
         val audibleEnergy = energies[audible]
-        return if (abs(downbeat - audible) <= 40 || downEnergy != null && audibleEnergy != null &&
+        val chosen = if (abs(downbeat - audible) <= 40 || downEnergy != null && audibleEnergy != null &&
             downEnergy >= .60 && downEnergy >= audibleEnergy * .75) downbeat else audible
+        return onsetHiddenByCoarseBin(track, labelMs, chosen)
+    }
+
+    /**
+     * A 150 ms energy read that still starts in the downbeat's coarse sample can borrow the
+     * next sample and crown the following beat. Per-beat sub-bass already on that downbeat is
+     * the attack. A later beat in its own louder sample stays, and rows without sub-bass
+     * (pickups, sparse legacy analyses) keep the coarse result.
+     */
+    private fun onsetHiddenByCoarseBin(track: TrackAnalysisV3, labelMs: Long, resolved: Long): Long {
+        val beats = track.beatsMs
+        val bass = track.perBeatSubBassRmsDb
+        if (bass.size != beats.size || bass.isEmpty() || resolved <= labelMs + 40L) return resolved
+        val beat = beatDurationMs(track)
+        val labelBeat = beats.minByOrNull { abs(it - labelMs) } ?: return resolved
+        if (abs(labelBeat - labelMs) > 40L || labelBeat >= resolved - 40L || resolved - labelBeat > beat + 40L) {
+            return resolved
+        }
+        if (track.downbeatsMs.none { abs(it - labelBeat) <= 40L }) return resolved
+        val labelIndex = beats.indexOf(labelBeat)
+        val resolvedIndex = beats.indexOfFirst { abs(it - resolved) <= 40L }
+        if (labelIndex <= 0 || resolvedIndex < 0) return resolved
+        val here = bass[labelIndex]
+        val previous = bass[labelIndex - 1]
+        val later = bass[resolvedIndex]
+        if (!here.isFinite() || !previous.isFinite() || !later.isFinite()) return resolved
+        if (here < previous + 4f || here < later + 2f) return resolved
+        val windowMs = minOf(150L, beat / 4)
+        return if (shortWindowBorrowsNextEnergyBin(track, labelBeat, resolved, windowMs)) labelBeat else resolved
+    }
+
+    private fun shortWindowBorrowsNextEnergyBin(
+        track: TrackAnalysisV3,
+        earlyMs: Long,
+        lateMs: Long,
+        windowMs: Long,
+    ): Boolean {
+        val curve = track.energyCurve
+        val duration = track.durationMs
+        if (curve.isEmpty() || duration <= 0L) return false
+        fun bin(ms: Long): Int =
+            ((ms.coerceIn(0L, duration).toDouble() / duration) * curve.size).toInt().coerceIn(0, curve.lastIndex)
+        val earlyStart = bin(earlyMs)
+        val earlyEnd = bin(earlyMs + windowMs)
+        val lateStart = bin(lateMs)
+        val lateEnd = bin(lateMs + windowMs)
+        return earlyStart == earlyEnd && lateStart == earlyStart && lateEnd > lateStart
     }
 
     fun effectiveBuilds(track: TrackAnalysisV3): List<TimeRangeMs> {
