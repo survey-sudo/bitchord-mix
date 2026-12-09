@@ -123,8 +123,9 @@ internal class CanonicalResourceCache(private val maxBytes: Long = 128L * 1024L 
         val pinned = listOfNotNull(outEntry, inEntry, outStemEntry, inStemEntry).distinct()
         pinned.forEach { it.pins++ }
         trim()
-        return Lease(outEntry.value as LoopRegion, inEntry.value as LoopRegion,
-            outStemEntry?.value as StemSet?, inStemEntry?.value as StemSet?) {
+        // A geometry-keyed cache entry may still be Stage A. The admitted snapshot, not that
+        // entry, owns the exact stem buffers for this build.
+        return Lease(outEntry.value as LoopRegion, inEntry.value as LoopRegion, pair.outStems, pair.inStems) {
             synchronized(this) { pinned.forEach { it.pins-- }; trim() }
         }
     }

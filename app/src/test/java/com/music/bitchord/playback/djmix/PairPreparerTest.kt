@@ -2,15 +2,19 @@ package com.music.bitchord.playback.djmix
 
 import androidx.media3.common.MediaItem
 import com.music.bitchord.djmix.core.contracts.AnalysisLevel
+import com.music.bitchord.djmix.core.contracts.DeckStemRequirement
 import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.DjLevel as CoreDjLevel
 import com.music.bitchord.djmix.core.contracts.RefusalReason
+import com.music.bitchord.djmix.core.contracts.StemKind as CoreStemKind
 import com.music.bitchord.djmix.core.contracts.TransitionGeometry
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.machine.MixEffect
 import com.music.bitchord.djmix.core.machine.MixEvent
 import com.music.bitchord.djmix.core.machine.MixMachine
+import com.music.bitchord.djmix.core.machine.MixMachineConfig
 import com.music.bitchord.djmix.core.machine.MixState
+import com.music.bitchord.djmix.core.machine.RendererTier
 import com.music.bitchord.djmix.core.machine.PairKey
 import com.music.bitchord.djmix.core.recipes.RecipeRegistry
 import com.music.bitchord.playback.loopmix.LoopMixSession
@@ -27,6 +31,7 @@ import com.music.bitchord.playback.smart.SongMaps
 import com.music.bitchord.playback.smart.StemCache
 import com.music.bitchord.playback.smart.StemEngine
 import com.music.bitchord.playback.smart.StemKind
+import com.music.bitchord.playback.smart.StemProvider
 import com.music.bitchord.playback.smart.StemSeparator
 import com.music.bitchord.playback.smart.StemSet
 import com.music.bitchord.playback.smart.TrackAnalysis
@@ -640,6 +645,137 @@ class PairPreparerTest {
     @Test
     fun rejectedShadowUpgradeRestoresWorkingReadySession() {
         assertReadyUpgrade("dispatch_refusal")
+    }
+
+    @Test
+    fun lateCacheStemsUpgradeOnlyTheExactFrozenWindowsAndKeepTheSafeSessionUntilAccepted() {
+        val dispatcher = StandardTestDispatcher(TestCoroutineScheduler())
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        val worker = Executors.newSingleThreadExecutor()
+        val analyses = mapOf(
+            "A" to usableAnalysis("A", bpm = 120.0, duration = 240.0),
+            "B" to usableAnalysis("B", bpm = 120.0, duration = 240.0),
+        )
+        val selectors = AtomicInteger()
+        val decodes = AtomicInteger()
+        val cacheState = AtomicInteger()
+        val upgradeResults = CopyOnWriteArrayList<Map<String, Any?>>()
+        val adapter = PrepOnlyDeckAdapter()
+        val execution = MixExecutor(adapter, callbackAdmission = { true })
+        val preparer = PairPreparer(
+            scope = scope,
+            analysisFor = { analyses.getValue(it) },
+            analysisUpdates = MutableSharedFlow(),
+            canUseStems = { false },
+            capabilities = { ChoreoCaps.ALL },
+            songMapFor = { id, a -> SongMaps.fromAnalysis(id, a) },
+            positionSecProvider = { 10.0 },
+            planSelector = TransitionPlanSelector { input ->
+                selectors.incrementAndGet()
+                val selected = selectedTestPlan(input, testPlan(), "C3")
+                val plan = requireNotNull(selected.transitionPlanV1)
+                selected.copy(transitionPlanV1 = plan.copy(requiredStems = plan.requiredStems +
+                    DeckStemRequirement(DeckTarget.IN, CoreStemKind.DRUMS)))
+            },
+            decodeRegion = { track, from, to, rate ->
+                decodes.incrementAndGet()
+                decodedRegion(track, from, to, rate)
+            },
+            separateStems = { _, _, _, _, _, _ -> error("A cache arrival must not run inference") },
+            cachedStemProvider = { id -> StemProvider { left, _, rate, start ->
+                when {
+                    id == "A" -> dummyStems(left.size, rate, start)
+                    cacheState.get() == 0 -> null // Nothing on the required deck.
+                    cacheState.get() == 1 -> dummyStems(left.size, rate, start, count = 2) // No drums.
+                    cacheState.get() == 2 -> dummyStems(left.size, rate, start + 1.0 / rate) // Shifted by one sample.
+                    else -> dummyStems(left.size, rate, start)
+                }
+            } },
+            mainDispatcher = dispatcher,
+            executor = worker,
+            fullStructureWaitMs = 0L,
+            telemetryEvent = { name, fields -> if (name == "mix.upgrade.result") upgradeResults += fields },
+        )
+        var drySession: LoopMixSession? = null
+        try {
+            preparer.attachExecutionBridge(execution)
+            val gen = execution.dispatch(MixEvent.NextKnown(PairKey("A", "B"), 10_000L, CoreDjLevel.CLUB)).first.generation
+            preparer.trigger(PrepRequest(
+                PrepTrack("A", 240.0), PrepTrack("B", 240.0), DjLevel.CLUB, 10.0,
+                sampleRate = 8_000, machineGeneration = gen,
+            ))
+            worker.submit {}.get(4, TimeUnit.SECONDS)
+            val prepared = requireNotNull(preparer.state.value)
+            val plan = requireNotNull(prepared.transitionPlanV1)
+            assertTrue(plan.requiredStems.any { it.deck == DeckTarget.OUT })
+            assertTrue(plan.requiredStems.any { it.deck == DeckTarget.IN })
+            val session = testPreparedLoopSession(
+                requireNotNull(prepared.plan), prepared.outId, prepared.inId, prepared.sampleRate, gen, plan.planId,
+            ).also { drySession = it }
+            val field = PairPreparer::class.java.getDeclaredField("_state").apply { isAccessible = true }
+            @Suppress("UNCHECKED_CAST")
+            val state = field.get(preparer) as MutableStateFlow<PreparedPair?>
+            val dryPair = prepared.withPreparedSession(session, useNoStemVariant = true)
+            state.value = dryPair
+            val dry = execution.dispatch(
+                MixEvent.RendererPrepared(plan.planId, gen, usedNoStemVariant = true, tier = RendererTier.SAFE_TIER0),
+            ).first as MixState.Ready
+            assertFalse(dry.heroUpgradeOpen)
+            val requestsBefore = adapter.rendererRequests.size
+            val selectsBefore = selectors.get()
+            val decodesBefore = decodes.get()
+
+            repeat(3) { attempt ->
+                cacheState.set(attempt)
+                preparer.onStemCacheUpdated("B")
+                worker.submit {}.get(4, TimeUnit.SECONDS)
+                assertEquals("same_plan_stems_incomplete", upgradeResults.last()["reason"])
+                assertSame(dryPair, state.value)
+                assertEquals(dry, execution.currentState())
+            }
+            assertEquals(requestsBefore, adapter.rendererRequests.size)
+
+            // A publisher that loses its CAS may not leave the reducer waiting on nonexistent inputs.
+            assertFalse(execution.publishCachedHeroIfAccepted(MixEvent.StemsReady(plan.planId, gen,
+                plan.requiredStems.size, plan.requiredStems.size, variantRevision = dry.variantRevision,
+                cacheArrivalPositionMs = 10_000L)) { false })
+            assertEquals(dry, execution.currentState())
+            cacheState.set(3)
+            preparer.onStemCacheUpdated("B")
+            worker.submit {}.get(4, TimeUnit.SECONDS)
+
+            assertEquals("hero_stems_staged", upgradeResults.last()["reason"])
+            val pending = execution.currentState() as MixState.Ready
+            assertEquals(plan, pending.plan)
+            assertTrue(pending.heroUpgradeOpen)
+            assertTrue(pending.usingNoStemVariant)
+            assertEquals(requestsBefore + 1, adapter.rendererRequests.size)
+            assertEquals(selectsBefore, selectors.get())
+            assertEquals(decodesBefore, decodes.get())
+            val staged = requireNotNull(state.value)
+            assertEquals(pending.variantRevision, staged.variantRevision)
+            assertNotNull(staged.outStems)
+            assertNotNull(staged.inStems)
+            assertSame(dryPair.outRegion, staged.outRegion)
+            assertSame(dryPair.inRegion, staged.inRegion)
+            assertSame(dryPair.plan, staged.plan)
+            assertSame(session, staged.preparedSession)
+            assertTrue(staged.preparedSessionNoStem)
+
+            val hero = MixEvent.RendererPrepared(plan.planId, gen, tier = RendererTier.HERO_TIER1,
+                variantRevision = pending.variantRevision)
+            val commit = plan.frozenExitMs - MixMachineConfig.DEFAULT.commitLeadMs(plan.barDurationMs)
+            assertFalse(execution.publishHeroRendererIfAccepted(hero, commit) { error("late hero publication") })
+            val armed = execution.dispatch(MixEvent.Tick(commit, isPlaying = true)).first as MixState.Armed
+            assertTrue(armed.usingNoStemVariant)
+            assertSame(session, preparer.consumePreparedSession("A", "B", gen, true, plan.planId))
+        } finally {
+            preparer.release()
+            drySession?.close()
+            execution.close()
+            worker.shutdownNow()
+            scope.cancel()
+        }
     }
 
     private fun assertReadyUpgrade(scenario: String) {

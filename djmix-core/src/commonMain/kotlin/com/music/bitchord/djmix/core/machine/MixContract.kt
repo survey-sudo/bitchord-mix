@@ -512,6 +512,9 @@ sealed interface MixEvent {
         val stemLatencyInMs: Long? = null,
         /** The preparer compiled this frozen recipe dry; resource counts cannot express that decision. */
         val useNoStemVariant: Boolean = false,
+        val variantRevision: Long? = null,
+        /** A cache-only arrival on an already READY performance, with a fresh playback observation. */
+        val cacheArrivalPositionMs: Long? = null,
     ) : MixEvent {
         override val eventKind: MixEventKind get() = MixEventKind.STEMS_READY
     }

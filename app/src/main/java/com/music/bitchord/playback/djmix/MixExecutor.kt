@@ -291,13 +291,20 @@ class MixExecutor(
      * Never throws for a misbehaving adapter: a failed effect is logged and
      * the remaining effects still run.
      */
-    fun dispatch(event: MixEvent): Pair<MixState, List<MixEffect>> {
+    fun dispatch(event: MixEvent): Pair<MixState, List<MixEffect>> = dispatchWithPublication(event)
+
+    private fun dispatchWithPublication(
+        event: MixEvent,
+        publish: ((MixState, List<MixEffect>) -> Boolean)? = null,
+    ): Pair<MixState, List<MixEffect>> {
         // Android promotion must describe the very session that was probed.
         // JNI-less JVM tests retain their deterministic machine-only adapter.
         if (event is MixEvent.RendererPrepared && LoopMixRenderer.available) {
             // vc110: admission is measured safety only (see NativeSessionAdmission).
             // A missing probe still refuses; advisory gates and missing evidence do not.
-            refusalForRejectedPrepared(event)?.let { return dispatch(it) }
+            refusalForRejectedPrepared(event)?.let {
+                return if (publish == null) dispatch(it) else currentState() to emptyList()
+            }
         }
         val changes = ArrayList<TastePersistenceSnapshot>(1)
         val terminalRecords = ArrayList<TerminalWrite>(1)
@@ -332,6 +339,9 @@ class MixExecutor(
             } else next to initialEffects
             val finalNext = reduced.first
             val effects = if (policyRefusal != null && launderable) reduced.second else initialEffects
+            // Optional hero inputs/session are made visible only if reduction admits them,
+            // and before READY/ARMED effects can observe the host snapshot.
+            if (publish != null && !publish(finalNext, effects)) return previous to emptyList()
             state = finalNext
             updateCriticalWindow(previous, event, finalNext)
             onGenerationChanged(finalNext.generation)
@@ -416,6 +426,42 @@ class MixExecutor(
                 it.telemetry.planId == plan.planId && it.telemetry.generation == plan.generation
         } && state.generation == plan.generation && state.plan?.planId == plan.planId
         if (accepted) publish()
+        accepted
+    }
+
+    internal fun canStageCachedHero(ready: MixState.Ready, positionMs: Long): Boolean = synchronized(lock) {
+        val live = state as? MixState.Ready ?: return@synchronized false
+        live.generation == ready.generation && live.plan == ready.plan && live.variantRevision == ready.variantRevision &&
+            MixMachine.canAcceptCachedHero(live, positionMs, config)
+    }
+
+    internal fun publishCachedHeroIfAccepted(event: MixEvent.StemsReady, publish: (Long) -> Boolean): Boolean {
+        require(event.cacheArrivalPositionMs != null)
+        val nextRevision = requireNotNull(event.variantRevision) + 1
+        var accepted = false
+        dispatchWithPublication(event) { next, effects ->
+            accepted = next is MixState.Ready && next.variantRevision == nextRevision && effects.any {
+                it is MixEffect.PrepareRenderer && it.tier == RendererTier.HERO_TIER1
+            } && publish(next.variantRevision)
+            accepted
+        }
+        return accepted
+    }
+
+    internal fun publishHeroRendererIfAccepted(
+        event: MixEvent.RendererPrepared,
+        positionMs: Long,
+        publish: () -> Boolean,
+    ): Boolean = synchronized(lock) {
+        val ready = state as? MixState.Ready ?: return@synchronized false
+        if (!MixMachine.beforeHeroCommit(ready, positionMs, config)) return@synchronized false
+        var accepted = false
+        dispatchWithPublication(event) { next, effects ->
+            accepted = next is MixState.Ready && next.rendererTier == RendererTier.HERO_TIER1 && effects.any {
+                it is MixEffect.Emit && it.telemetry.eventType == TelemetryEventType.MIX_READY
+            } && publish()
+            accepted
+        }
         accepted
     }
 

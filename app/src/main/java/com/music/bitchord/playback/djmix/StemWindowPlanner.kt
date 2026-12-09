@@ -171,7 +171,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             override fun isAborted(gen: Long) = !work.isActive || host.isAborted(gen)
             override fun publishIfCurrent(gen: Long, transform: (PreparedPair) -> PreparedPair) {
                 if (isAborted(gen)) return
-                host.publishIfCurrent(gen) { current -> if (isAborted(gen)) current else transform(current) }
+                host.publishIfCurrent(gen) { current -> if (isAborted(gen) || current.variantRevision > revision) current else transform(current) }
             }
         }
         try {
@@ -1259,6 +1259,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                         stemLatencyOutMs = stemMsOut.takeIf { it > 0L },
                         stemLatencyInMs = stemMsIn.takeIf { it > 0L },
                         useNoStemVariant = usedNoStemVariant,
+                        variantRevision = host.variantRevision,
                     ),
                 )
             } else if (LoopMixRenderer.available) {
@@ -1682,6 +1683,47 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                 CoreStemKind.BASS -> StemKind.BASS
                 CoreStemKind.OTHER -> StemKind.OTHER
             }
+        }
+
+        /** Attach only complete, aligned cache windows to the admitted geometry. Keep the dry session untouched. */
+        internal fun attachFrozenCache(
+            pair: PreparedPair,
+            lookup: (String, LoopRegion, Int, Collection<StemKind>) -> StemSet?,
+        ): PreparedPair? {
+            val plan = pair.plan ?: return null
+            val frozen = pair.transitionPlanV1 ?: return null
+            val out = pair.outRegion ?: return null
+            val incoming = pair.inRegion ?: return null
+            val outA = pair.outAnalysis ?: return null
+            val inA = pair.inAnalysis ?: return null
+            val rate = pair.sampleRate
+            val outKinds = requiredSharedKinds(frozen.requiredStems, CoreDeckTarget.OUT)
+            val inKinds = requiredSharedKinds(frozen.requiredStems, CoreDeckTarget.IN)
+            val (outBounds, inBounds) = computeStemOverlapWindows(
+                plan, out, incoming, outA, inA, rate, pair.straightRateMode, pair.djLevel,
+                pair.plannedWindowStartSec, pair.plannedWindowEndSec, pair.entryCueSec,
+                outExtraSec = songAGracefulExtensionSec(outKinds.isNotEmpty() &&
+                    (pair.frozenRecipe?.name ?: frozen.recipeName).contains("Graceful", ignoreCase = true)),
+            )
+            fun load(id: String, region: LoopRegion, bounds: Pair<Double, Double>?, kinds: List<StemKind>): Pair<StemSet, LoopRegion>? {
+                val (start, end) = bounds ?: return null
+                val window = sliceLoopRegion(region, rate, start, end) ?: return null
+                val stems = lookup(id, window, rate, kinds)?.takeIf {
+                    StemAdapter.matchesRegion(it, window.left.size, rate) && hasRequiredKinds(it, kinds) &&
+                        it.regionStartSec.isFinite() && abs(it.regionStartSec - window.start) <= 0.5 / rate
+                } ?: return null
+                return compositeStemSetForRegion(region, stems, rate) to window
+            }
+            val a = if (outKinds.isEmpty()) null else load(pair.outId, out, outBounds, outKinds) ?: return null
+            val b = if (inKinds.isEmpty()) null else load(pair.inId, incoming, inBounds, inKinds) ?: return null
+            return pair.copy(
+                cachedHeroInputs = true,
+                outStems = a?.first, inStems = b?.first,
+                outStemWindowStartSec = a?.second?.start,
+                outStemWindowEndSec = a?.second?.let { it.start + it.left.size.toDouble() / rate },
+                inStemWindowStartSec = b?.second?.start,
+                inStemWindowEndSec = b?.second?.let { it.start + it.left.size.toDouble() / rate },
+            )
         }
 
         /** True when [stems] carries every required kind at full width (as [countCompletedAndRequiredStems] counts). */

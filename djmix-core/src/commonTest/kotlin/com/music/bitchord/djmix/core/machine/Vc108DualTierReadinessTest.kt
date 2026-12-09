@@ -55,6 +55,77 @@ class Vc108DualTierReadinessTest {
         lastPositionMs = positionMs,
     )
 
+    /** Stems were tried and unavailable at preparation time: the plan went READY on its dry floor. */
+    private fun readyOnDegradedDryFloor(): MixState.Ready {
+        val degraded = preparing(10_000L).copy(stemsReady = true, stemsCompleted = 0)
+        val (state, effects) = MixMachine.reduce(
+            degraded,
+            MixEvent.RendererPrepared("plan-tier", 1L, usedNoStemVariant = true, tier = RendererTier.SAFE_TIER0),
+            config,
+        )
+        val ready = assertIs<MixState.Ready>(state)
+        assertFalse(ready.heroUpgradeOpen, "a failed stem attempt closes the hero door at preparation time")
+        assertTrue(ready.usingNoStemVariant)
+        assertTrue(effects.none { it is MixEffect.PrepareRenderer })
+        return ready
+    }
+
+    private fun cacheArrival(positionMs: Long = 10_000L) =
+        MixEvent.StemsReady("plan-tier", 1L, stemsCompleted = 1, stemsRequired = 1,
+            variantRevision = 0L, cacheArrivalPositionMs = positionMs)
+
+    @Test
+    fun lateCacheStemsForAnUnchangedPlanReachHeroTier1() {
+        val dry = readyOnDegradedDryFloor()
+        val (waitingState, effects) = MixMachine.reduce(dry, cacheArrival(), config)
+        val waiting = assertIs<MixState.Ready>(waitingState)
+        assertEquals(dry.plan, waiting.plan)
+        assertTrue(waiting.heroUpgradeOpen)
+        assertEquals(RendererTier.SAFE_TIER0, waiting.rendererTier)
+        assertEquals(RendererTier.HERO_TIER1, effects.filterIsInstance<MixEffect.PrepareRenderer>().single().tier)
+
+        val completed = MixEvent.RendererPrepared("plan-tier", 1L, tier = RendererTier.HERO_TIER1,
+            variantRevision = waiting.variantRevision)
+        assertEquals(waiting, MixMachine.reduce(waiting, completed.copy(variantRevision = dry.variantRevision), config).first)
+        val hero = assertIs<MixState.Ready>(MixMachine.reduce(waiting, completed, config).first)
+        assertEquals(RendererTier.HERO_TIER1, hero.rendererTier)
+        assertFalse(hero.usingNoStemVariant)
+        assertFalse(hero.heroUpgradeOpen)
+    }
+
+    @Test
+    fun arrivalOrCompletionAfterTheCommitLeadKeepsTheDryFloor() {
+        val dry = readyOnDegradedDryFloor()
+        val (state, effects) = MixMachine.reduce(dry, cacheArrival(positionMs = commitAtMs), config)
+        assertEquals(dry, state, "fresh playback position overrides a stale reducer tick")
+        assertTrue(effects.isEmpty())
+
+        val waiting = MixMachine.reduce(dry, cacheArrival(), config).first
+        val (armedState, armEffects) = MixMachine.reduce(waiting, MixEvent.Tick(commitAtMs, isPlaying = true), config)
+        val armed = assertIs<MixState.Armed>(armedState)
+        assertTrue(armed.usingNoStemVariant)
+        assertEquals(dry.plan, armed.plan)
+        assertTrue(armEffects.any { it is MixEffect.Arm })
+        assertEquals(armed, MixMachine.reduce(armed, MixEvent.RendererPrepared("plan-tier", 1L,
+            tier = RendererTier.HERO_TIER1, variantRevision = armed.variantRevision), config).first)
+    }
+
+    @Test
+    fun partialOrForeignStemEventsNeverTouchADryFloor() {
+        val dry = readyOnDegradedDryFloor()
+        for (event in listOf(
+            cacheArrival().copy(stemsCompleted = 0),
+            cacheArrival().copy(stemsRequired = 2, stemsCompleted = 2),
+            cacheArrival().copy(planId = "other-plan"),
+            cacheArrival().copy(generation = 2L),
+            cacheArrival().copy(variantRevision = 1L),
+        )) {
+            val (state, effects) = MixMachine.reduce(dry, event, config)
+            assertEquals(dry, state)
+            assertTrue(effects.isEmpty())
+        }
+    }
+
     @Test
     fun safeTierPromotesBeforeStemsAndDoesNotRequestARendererOnRegionsAlone() {
         val early = MixMachine.reduce(preparing(10_000L), MixEvent.RegionsReady("plan-tier", 1L), config)

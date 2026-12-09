@@ -443,7 +443,12 @@ internal class PreparedSessionManager(
             refuse("prepared_plan_missing")
             return
         }
-        var pair = cur
+        // The live pair stays dry until acceptance. Its straight-build flag must not override the
+        // explicit hero request; compile the cache hero against the newly attached stem handles.
+        var pair = if (requestedTier == RendererTier.HERO_TIER1) cur.copy(
+            useNoStemVariant = false,
+            canonicalScript = cur.canonicalScript.takeUnless { cur.cachedHeroInputs },
+        ) else cur
         if (cur.script == null && cur.canonicalNoStemScript == null && useNoStemVariant) {
             val v2 = cur.v2Prep
             if (cur.transitionPlanV1 != null) {
@@ -525,7 +530,11 @@ internal class PreparedSessionManager(
             !usedNoStem && liveDry != null -> RendererTier.HERO_TIER1
             else -> null
         }
-        if (tier == RendererTier.HERO_TIER1 && usedNoStem) {
+        if (tier == RendererTier.HERO_TIER1 && (usedNoStem ||
+                (pair.cachedHeroInputs && pair.transitionPlanV1?.requiredStems?.all { requirement ->
+                    session.canonicalScript?.stems?.any { it.deck == requirement.deck && it.stem == requirement.stem } == true
+                } != true))
+        ) {
             closeSessionAsync(session)
             refuse("optional_stem_variant_unavailable")
             return
@@ -571,10 +580,22 @@ internal class PreparedSessionManager(
                     stems = if (session.canonicalScript != null) session.choreoStemsUsed else s.timings.stems,
                 ),
             )
-            if (!host.stateFlow.compareAndSet(s, next)) continue
+            val execution = host.mixExecutor()
+            val event = MixEvent.RendererPrepared(requireNotNull(stamp.planId), stamp.generation, usedNoStem, tier,
+                verifiedPlan = session.acousticVerifiedPlan, variantRevision = stamp.variantRevision)
+            if (tier == RendererTier.HERO_TIER1 && execution != null) {
+                if (!execution.publishHeroRendererIfAccepted(event, host.positionMs()) {
+                        !work.cancelled && isCurrent(stamp) && host.stateFlow.compareAndSet(s, next)
+                    }) {
+                    if (host.stateFlow.value !== s && !work.cancelled && isCurrent(stamp)) continue
+                    closeSessionAsync(session)
+                    return
+                }
+            } else {
+                if (!host.stateFlow.compareAndSet(s, next)) continue
+                execution?.dispatch(event)
+            }
             published.set(true)
-            host.mixExecutor()?.dispatch(MixEvent.RendererPrepared(requireNotNull(stamp.planId), stamp.generation, usedNoStem, tier,
-                verifiedPlan = session.acousticVerifiedPlan, variantRevision = stamp.variantRevision))
             host.onSessionPublished(next)
             if (s.preparedSession !== next.safeSession && s.preparedSession !== session) closeSessionAsync(s.preparedSession)
             return
@@ -602,8 +623,7 @@ internal class PreparedSessionManager(
     private fun mayUpgrade(stamp: PreparedPerformanceStamp): Boolean {
         val machine = host.mixExecutor()?.currentState() ?: return true
         return machine is MixState.Ready && machine.generation == stamp.generation &&
-            machine.plan.planId == stamp.planId && machine.heroUpgradeOpen &&
-            machine.lastPositionMs < machine.plan.frozenExitMs - MixMachineConfig.DEFAULT.commitLeadMs(machine.plan.barDurationMs)
+            machine.plan.planId == stamp.planId && machine.variantRevision == stamp.variantRevision && machine.heroUpgradeOpen
     }
 
     /** Closes any stale prepared session owned by a prior generation. */

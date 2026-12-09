@@ -352,6 +352,8 @@ object MixMachine {
     }
 
     private fun onStemsReady(state: MixState, event: MixEvent.StemsReady, config: MixMachineConfig): Pair<MixState, List<MixEffect>> {
+        if (event.variantRevision != null && event.variantRevision != state.variantRevision) return state to emptyList()
+        if (event.cacheArrivalPositionMs != null) return onTieredStemsReady(state, event, config)
         val p = matchingPrepPlan(state, event.planId, event.generation) ?: return onTieredStemsReady(state, event, config)
         val done = p.stemsReady || event.stemsCompleted >= event.stemsRequired
         val useNoStem = p.usingNoStemVariant || (event.useNoStemVariant && p.plan?.hasNoStemVariant == true)
@@ -722,6 +724,10 @@ object MixMachine {
     /**
      * Tier-1 stems finished after a Tier-0 session was already promoted. Ask the host to
      * build the hero session on Lane 0 when the commit lead has not arrived yet.
+     *
+     * The hero door is open from the original preparation, or reopens for the dry floor of a plan
+     * that wanted stems: stems that reach the cache after the plan degraded are the same plan's
+     * hero tier, not a new plan (plan ids do not encode the stem variant).
      */
     private fun onTieredStemsReady(
         state: MixState,
@@ -729,10 +735,15 @@ object MixMachine {
         config: MixMachineConfig,
     ): Pair<MixState, List<MixEffect>> {
         val ready = state as? MixState.Ready ?: return state to emptyList()
-        if (!ready.heroUpgradeOpen || event.generation != ready.generation || event.planId != ready.plan.planId) {
-            return state to emptyList()
-        }
-        val done = event.stemsRequired > 0 && event.stemsCompleted >= event.stemsRequired
+        if (event.generation != ready.generation || event.planId != ready.plan.planId) return state to emptyList()
+        val done = !event.useNoStemVariant && event.stemsRequired > 0 && event.stemsCompleted >= event.stemsRequired
+        val cachedPosition = event.cacheArrivalPositionMs
+        if (cachedPosition != null) {
+            if (!canAcceptCachedHero(ready, cachedPosition, config) || !done ||
+                event.variantRevision != ready.variantRevision || event.stemsRequired != ready.plan.requiredStems.size ||
+                event.stemsCompleted != event.stemsRequired
+            ) return state to emptyList()
+        } else if (!ready.heroUpgradeOpen) return state to emptyList()
         if (!done) {
             val progressed = ready.copy(stemsCompleted = maxOf(ready.stemsCompleted, event.stemsCompleted))
             return emitUiIfChanged(ready, progressed, config)
@@ -748,6 +759,8 @@ object MixMachine {
         val waiting = ready.copy(
             stemsCompleted = maxOf(ready.stemsCompleted, event.stemsCompleted),
             stemsRequired = event.stemsRequired,
+            heroUpgradeOpen = true,
+            variantRevision = if (cachedPosition != null) ready.variantRevision + 1 else ready.variantRevision,
         )
         return waiting to listOf(
             MixEffect.PrepareRenderer(
@@ -760,13 +773,21 @@ object MixMachine {
         )
     }
 
+    fun canAcceptCachedHero(ready: MixState.Ready, positionMs: Long, config: MixMachineConfig): Boolean =
+        ready.rendererPrepared && ready.usingNoStemVariant && ready.plan.requiredStems.isNotEmpty() &&
+            ready.stemsCompleted < ready.plan.requiredStems.size &&
+            beforeHeroCommit(ready, positionMs, config)
+
+    fun beforeHeroCommit(ready: MixState.Ready, positionMs: Long, config: MixMachineConfig): Boolean =
+        maxOf(ready.lastPositionMs, positionMs) < ready.plan.frozenExitMs - config.commitLeadMs(ready.plan.barDurationMs)
+
     /** Hot-swap READY_SAFE -> READY_HERO, or ignore a tier event that does not match. */
     private fun upgradeTierInPlace(
         state: MixState,
         event: MixEvent.RendererPrepared,
         config: MixMachineConfig,
     ): Pair<MixState, List<MixEffect>> {
-        if (event.tier != RendererTier.HERO_TIER1) return state to emptyList()
+        if (event.tier != RendererTier.HERO_TIER1 || event.usedNoStemVariant) return state to emptyList()
         val ready = state as? MixState.Ready ?: return state to emptyList()
         if (!ready.heroUpgradeOpen || event.generation != ready.generation || event.planId != ready.plan.planId) {
             return state to emptyList()
@@ -774,6 +795,10 @@ object MixMachine {
         val verified = event.verifiedPlan
         if (verified != null && (verified.planId != ready.plan.planId || verified.generation != ready.generation ||
                 verified.outTrackId != ready.plan.outTrackId || verified.inTrackId != ready.plan.inTrackId ||
+                verified.recipeId != ready.plan.recipeId || verified.geometry != ready.plan.geometry ||
+                verified.frozenExitMs != ready.plan.frozenExitMs || verified.frozenEntryMs != ready.plan.frozenEntryMs ||
+                verified.swapDownbeatMs != ready.plan.swapDownbeatMs || verified.overlapDurationMs != ready.plan.overlapDurationMs ||
+                verified.tempoKnots != ready.plan.tempoKnots || verified.requiredStems != ready.plan.requiredStems ||
                 !NativeSessionAdmissionDecision.of(verified.acousticVerification).admitted))
             return state to emptyList()
         val commitAtMs = ready.plan.frozenExitMs - config.commitLeadMs(ready.plan.barDurationMs)

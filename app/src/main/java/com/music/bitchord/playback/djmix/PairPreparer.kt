@@ -351,6 +351,8 @@ data class PreparedPair(
     val mixEnergy: Int = defaultEnergyFor(toCoreDjLevel(djLevel)),
     val energyMode: MixEnergyMode = MixEnergyMode.MANUAL,
     val autoEnergyDecision: AutoMixEnergyDecision? = null,
+    /** The optional build must install the full frozen stem contract, not a partial variant. */
+    internal val cachedHeroInputs: Boolean = false,
 )
 
 internal fun inspectorTasteAdjustment(value: Double?): Double = when {
@@ -1261,7 +1263,7 @@ class PairPreparer(
         }
     }
 
-    /** A queue cache arrival may upgrade a dry READY pair through the existing shadow preparation. */
+    /** A queue cache arrival can enrich the exact frozen READY plan, without selecting or decoding it again. */
     fun onStemCacheUpdated(trackId: String) {
         if (released || !stemsEnabled()) return
         val request = activeRequest ?: return
@@ -1270,18 +1272,32 @@ class PairPreparer(
             executor.execute {
                 val current = _state.value ?: return@execute
                 if (released || current.generation != generation.get() || activeRequest !== request ||
-                    current.state in ACTIVE_EXECUTION_STATES || current.outStems != null || current.inStems != null ||
-                    (current.preparedSession != null && !current.preparedSessionNoStem &&
-                        current.transitionPlanV1?.requiredStems?.isNotEmpty() == true) || !liveStemsExpected(request)
+                    current.state in ACTIVE_EXECUTION_STATES || request.preferNoStemVariant ||
+                    !AutomixV2Choreo.useStems || !ChoreoCaps.has(capabilities(), ChoreoCaps.STEMS)
                 ) return@execute
                 val execution = mixExecutor ?: return@execute
                 val ready = execution.currentState() as? MixState.Ready ?: return@execute
-                if (ready.plan.planId != current.transitionPlanV1?.planId) return@execute
+                if (ready.generation != current.generation || ready.plan != current.transitionPlanV1 ||
+                    ready.variantRevision != current.variantRevision
+                ) return@execute
                 val live = request.copy(positionSec = positionSecProvider().coerceAtLeast(request.positionSec))
-                if (live.positionSec * 1000 >= MixMachine.fullUpgradeDeadlineMs(ready.plan, ready.plan)) return@execute
-                runCatching { reprepareReadyPair(execution, ready, current, live,
-                    analysisFor(request.outTrack.id), analysisFor(request.inTrack.id)) }
-                    .onFailure { Log.w("BitChordMix", "Cached stem upgrade unavailable; retaining prepared pair", it) }
+                runCatching {
+                    if (ready.plan.requiredStems.isNotEmpty()) {
+                        if (!ready.usingNoStemVariant || current.preparedSession == null || !current.preparedSessionNoStem ||
+                            !memorySufficientForShadowUpgrade()) return@runCatching
+                        val reason = stageLateStems(execution, ready, current, request)
+                        telemetryEvent("mix.upgrade.result", mapOf(
+                            "generation" to ready.generation, "fromPlanId" to ready.plan.planId,
+                            "toPlanId" to ready.plan.planId, "accepted" to (reason == "hero_stems_staged"),
+                            "reason" to reason,
+                        ))
+                    } else if (current.outStems == null && current.inStems == null && liveStemsExpected(request) &&
+                        live.positionSec * 1000 < MixMachine.fullUpgradeDeadlineMs(ready.plan, ready.plan)) {
+                        // A truly dry recipe has no hero tier. Keep the existing different-plan upgrade.
+                        reprepareReadyPair(execution, ready, current, live,
+                            analysisFor(request.outTrack.id), analysisFor(request.inTrack.id))
+                    }
+                }.onFailure { Log.w("BitChordMix", "Cached stem upgrade unavailable; retaining prepared pair", it) }
             }
         }
     }
@@ -2283,6 +2299,7 @@ class PairPreparer(
         shadowJob.invokeOnCompletion { finished.countDown() }
         val timeoutNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(SHADOW_PREP_TIMEOUT_MS)
         var upgradeDeadlineMs = Long.MAX_VALUE
+        var selectRefusal: String? = null
         fun livePositionMs(): Long = (positionSecProvider().coerceAtLeast(request.positionSec) * 1000.0).roundToLong()
         val currentHoldsStems =
             current.outStems != null || current.inStems != null ||
@@ -2328,14 +2345,19 @@ class PairPreparer(
 
             override fun selectPlan(input: PlanInput): SelectedPlan? {
                 val selected = stemWindowHost.selectPlan(input)
-                val candidate = selected?.transitionPlanV1 ?: return null
+                val candidate = selected?.transitionPlanV1 ?: run { selectRefusal = "no_candidate"; return null }
                 val recipe = selected.frozenRecipe
                 val flags = retainedMixOwner?.flagsSnapshot() ?: DjmixServices.processFlagsSnapshot()
-                if (selected.plan == null || recipe?.id != candidate.recipeId || candidate.generation != gen ||
-                    candidate.outTrackId != current.outId || candidate.inTrackId != current.inId ||
-                    candidate.planId == ready.plan.planId || candidate.recipeId in ready.excludedRecipeIds ||
-                    flags.executionRefusal(candidate, recipe) != null
-                ) return null
+                selectRefusal = when {
+                    selected.plan == null || recipe?.id != candidate.recipeId -> "plan_unresolved"
+                    candidate.generation != gen || candidate.outTrackId != current.outId ||
+                        candidate.inTrackId != current.inId -> "pair_mismatch"
+                    candidate.planId == ready.plan.planId -> "same_plan"
+                    candidate.recipeId in ready.excludedRecipeIds -> "recipe_excluded"
+                    flags.executionRefusal(candidate, recipe) != null -> "execution_refused"
+                    else -> null
+                }
+                if (selectRefusal != null) return null
                 upgradeDeadlineMs = MixMachine.fullUpgradeDeadlineMs(ready.plan, candidate)
                 return selected
             }
@@ -2385,10 +2407,12 @@ class PairPreparer(
             if (!finished.await(remainingMs, TimeUnit.MILLISECONDS)) { dropReason = "timeout"; return }
             if (replacementHost.isAborted(gen)) { dropReason = "aborted_after_wait"; return }
             val built = shadow.get().takeIf { it.state == PrepState.PREPARED && it !== current }
-                ?: run { dropReason = "not_prepared:${shadow.get().state}"; return }
+                ?: run {
+                    dropReason = "not_prepared:${shadow.get().state}" + (selectRefusal?.let { ":$it" } ?: "")
+                    return
+                }
             var shadowPlan = built.transitionPlanV1 ?: run { dropReason = "no_plan"; return }
             shadowPlanId = shadowPlan.planId
-
             val builder = customShadowSessionBuilder
             val buildStartedMs = nowMs()
             val session = when {
@@ -2455,6 +2479,31 @@ class PairPreparer(
                 if (shadowSession !== replacedState.preparedSession) sessionManager.closeSessionAsync(shadowSession)
             }
         }
+    }
+
+    private fun stageLateStems(execution: MixExecutor, ready: MixState.Ready, current: PreparedPair, request: PrepRequest): String {
+        fun positionMs() = (positionSecProvider().coerceAtLeast(request.positionSec) * 1000.0).roundToLong()
+        if (!execution.canStageCachedHero(ready, positionMs())) return "hero_unavailable"
+        val staged = StemWindowPlanner.attachFrozenCache(current) { id, pcm, rate, kinds ->
+            val end = pcm.start + pcm.left.size.toDouble() / rate
+            // A local Stage A hit must not mask the queue's later Stage B result. Use the exact
+            // frozen PCM for the analyzer's cache validation, even if the PCM LRU evicted it.
+            cachedStemProvider(id)?.separate(pcm.left, pcm.right, rate, pcm.start)
+                ?.takeIf { StemWindowPlanner.hasRequiredKinds(it, kinds) }
+                ?: canonicalResources.stems(id, rate, pcm.start, end)
+        } ?: return "same_plan_stems_incomplete"
+        val required = ready.plan.requiredStems.size
+        val accepted = execution.publishCachedHeroIfAccepted(MixEvent.StemsReady(
+            planId = ready.plan.planId, generation = ready.generation,
+            stemsCompleted = required, stemsRequired = required, variantRevision = ready.variantRevision,
+            cacheArrivalPositionMs = positionMs(),
+        )) { acceptedRevision ->
+            // Tick/arm and renderer requests share the executor monitor. The dry session and
+            // all its geometry stay put; only validated inputs for the optional hero are attached.
+            !released && generation.get() == ready.generation && activeRequest === request &&
+                _state.compareAndSet(current, staged.copy(variantRevision = acceptedRevision))
+        }
+        return if (accepted) "hero_stems_staged" else "hero_unavailable"
     }
 
     /** Refuse new work promptly; waiting for cooling has no finite prep deadline. */
