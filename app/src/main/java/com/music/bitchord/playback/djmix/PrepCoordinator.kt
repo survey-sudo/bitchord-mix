@@ -476,10 +476,10 @@ internal class PrepCoordinator(
 
             val preparer = pairPreparer ?: return@onControllerThread
             val pair = preparer.frozen(currentItem.mediaId, nextItem.mediaId, generation)
-                ?: preparer.snapshotFor(currentItem.mediaId, nextItem.mediaId)?.takeIf {
-                    it.generation == generation && it.plan != null
-                }
                 ?.takeIf { it.transitionPlanV1?.planId == planId }
+                ?: preparer.snapshotFor(currentItem.mediaId, nextItem.mediaId)?.takeIf {
+                    it.generation == generation && it.plan != null && it.transitionPlanV1?.planId == planId
+                }
                 ?: run {
                     mixExecutor.dispatch(
                         MixEvent.RendererError(
