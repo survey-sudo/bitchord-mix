@@ -1979,7 +1979,12 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         AudioCriticalWindow.awaitIfCritical(abort)
         playbackFirst()
         if (abort()) return stageA
-        val stageBReady = AutomixV2Stems.fourStemEnabled && stemModels.resolveTwoStage().stageB != null
+        // On CPU-only devices, live preparation returns Stage A (~6s vocal/residual) immediately
+        // instead of blocking 30-45s on 4-stem CPU SCNet (which blows commit deadlines and
+        // balloons SwapPss). Cached 4-stem windows are still returned at the top of this method.
+        val cpuOnlyStems = npuStemBridge.selectInferenceBackend("stems") is com.music.bitchord.playback.djmix.npu.CpuOrtBackend
+        val stageBReady = AutomixV2Stems.fourStemEnabled && stemModels.resolveTwoStage().stageB != null &&
+            (!cpuOnlyStems)
         val stageBStart = elapsedNow()
         val stageB = if (stageBReady) {
             runCatching {
