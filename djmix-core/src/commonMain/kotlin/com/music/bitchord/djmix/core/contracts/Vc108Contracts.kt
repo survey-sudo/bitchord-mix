@@ -148,6 +148,8 @@ data class Vc108Choreography(
     val blendTempoClock: BlendTempoClock? = null,
     /** End of A's final sung phrase on the mix clock, when B's instrumental intro carries it. */
     val outgoingCodaEndMs: Long? = null,
+    /** The sparsely pulsed deck in a native-rate phrase bridge. */
+    val sparseBridgeDeck: DeckTarget? = null,
 ) {
     val family: DjArchetypeFamily get() = technique.family
 

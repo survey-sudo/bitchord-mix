@@ -133,6 +133,8 @@ internal object MaestroJointRanker {
         val strikePhrase = out.structure.phrases.any { it.confidence >= .65f && abs(it.timeMs - outStrike) <= 40 }
         val strikeBar = out.downbeatsMs.any { abs(it - outStrike) <= 40 }
         val phraseFit = when {
+            // The bridge is placed at a verified ending and an incoming downbeat, not at a guessed exit bar.
+            plan.choreography?.sparseBridgeDeck != null -> 1.0
             landsOnDrop && resolvesBuild -> 1.0
             strikePhrase && landsOnDrop -> 1.0
             strikeBar && landsOnDrop -> .85
@@ -190,7 +192,9 @@ internal object MaestroJointRanker {
         val fold = TempoBridgePlanner.octaveFold(out.bpm, incoming.bpm)
         val nativeGap = if (out.bpm > 1 && incoming.bpm > 1) abs(incoming.bpm * fold / out.bpm - 1) else 0.0
         val stretch = maxOf(abs(rate - 1.0), if (plan.choreography?.beatMatched == true) 0.0 else nativeGap)
-        val tempoFit = (1.0 - stretch / MIX_MAX_STRETCH).coerceIn(0.0, 1.0)
+        // Only the groove-carrying deck supplies a pulse during this overlap.
+        val tempoFit = if (plan.choreography?.sparseBridgeDeck != null) 1.0
+            else (1.0 - stretch / MIX_MAX_STRETCH).coerceIn(0.0, 1.0)
         val choreography = plan.choreography
         val move = choreography?.technique
         val songFit = when {
