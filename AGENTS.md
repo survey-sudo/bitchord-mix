@@ -209,10 +209,15 @@ machine.
 
 ## Model preference
 
-- Subagents and delegates should run on cheaper models than the lead. Owner-vouched
-  choices: Claude Sonnet 5.5 at `high`/`xhigh`, `opencode/agentrouter/gpt-6.2-sol`,
-  and Antigravity Gemini 4 Hydrogen (`xhigh`). Look up supported IDs/variants with
-  the orchestrator before use.
+- Owner's list for new subagents and delegates (2026-12-09, until changed):
+  `claudeAgent/claude-opus-5-5` at `xhigh`, `claudeAgent/claude-sonnet-5-5` at `max`,
+  `acpRegistry_freehand/agentrouter/gpt-6.2-sol`, and
+  `opencode/agentrouter-gemini/gemini-4-neon` at `high` (its highest variant there).
+  Verify the ID and effort with the orchestrator before use.
+- Listening: the owner's ears decide. A model may pre-screen renders only after a
+  one-clip probe with known content proves sound reaches it; as of 2026-12-09 no
+  delegated model has passed one. Do not run local models, Whisper, or other ASR for
+  an audition. If the adapter cannot deliver audio to the model, say so.
 
 ## Documentation rules
 
