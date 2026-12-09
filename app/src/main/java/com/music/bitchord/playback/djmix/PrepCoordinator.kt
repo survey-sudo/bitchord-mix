@@ -757,11 +757,26 @@ internal class PrepCoordinator(
             if (!callbackAdmission()) return
             val phase = phaseName
             val message = error.message.orEmpty()
-            val ignoredIdle = phase == "IDLE" && when (mixExecutor.currentState()) {
+            val state = mixExecutor.currentState()
+            val ignoredIdle = phase == "IDLE" && when (state) {
                 is MixState.Armed, is MixState.Running, is MixState.HandingOver -> false
                 else -> true
             }
-            AutomixTelemetry.event("mix.error", mapOf("error" to message, "phase" to phase, "ignoredIdle" to ignoredIdle))
+            val cause = error.cause
+            AutomixTelemetry.event(
+                "mix.error",
+                mapOf(
+                    "error" to message,
+                    "phase" to phase,
+                    "ignoredIdle" to ignoredIdle,
+                    "errorCode" to error.errorCode,
+                    "errorCodeName" to error.errorCodeName,
+                    "causeClass" to cause?.javaClass?.name,
+                    "causeStackFrame" to cause?.stackTrace?.firstOrNull()?.toString(),
+                    "planId" to state.plan?.planId,
+                    "generation" to state.generation,
+                ),
+            )
             if (ignoredIdle) return
             mixExecutor.dispatch(
                 MixEvent.RendererError(
