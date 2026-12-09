@@ -49,6 +49,8 @@ internal interface PrepAnalysisCoordinatorHost : CoordinatorCallbacks {
     var plannedTransition: Pair<String, Long>?
     var replanning: Boolean
     val requestAnalysis: (MediaItem, Long) -> Unit
+    val requestLookaheadAnalysis: (MediaItem, Long) -> Unit
+        get() = { _, _ -> }
     val scope: CoroutineScope
     val syncedLines: suspend (MediaItem, Long) -> List<LyricLine>?
     val versionSwapActive: () -> Boolean
@@ -164,7 +166,7 @@ internal class PrepAnalysisCoordinator(private val host: PrepAnalysisCoordinator
                     if (analysisFor(currentItem).isUsable && analysisFor(nextItem).isUsable &&
                         !analysisRunningFor(currentItem) && !analysisRunningFor(nextItem)
                     ) {
-                        requestAnalysis(later, laterDuration)
+                        requestLookaheadAnalysis(later, laterDuration)
                     }
                 }
             }

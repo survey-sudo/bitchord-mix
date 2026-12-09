@@ -2493,6 +2493,11 @@ class PlaybackService : MediaLibraryService() {
                     trackAnalyzer.request(item.mediaId, uri, durationMs / 1000.0)
                 } ?: Log.w("BitChord", "requestAnalysis: no resolvable URI for ${item.mediaId}")
             },
+            requestLookaheadAnalysis = { item, durationMs ->
+                analysisUriForItem(item)?.let { uri ->
+                    trackAnalyzer.requestLookahead(item.mediaId, uri, durationMs / 1000.0)
+                }
+            },
             // "Incoming" and "outgoing" here are session roles, not players:
             // the session player's sink and the spare's. The controller maps
             // its two tracks onto them according to which side of the
