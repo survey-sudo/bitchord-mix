@@ -1,8 +1,10 @@
 package com.music.bitchord.playback.smart
 
 import kotlin.math.PI
+import kotlin.math.exp
 import kotlin.math.pow
 import kotlin.math.sin
+import kotlin.math.sqrt
 import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -131,6 +133,60 @@ class StructureAnalyzerTest {
         val chorus = map.sections.filter { it.fn == SectionFn.CHORUS }
         assertTrue(chorus.size >= 2, "key-up chorus should group, got ${chorus.size}")
         assertTrue(map.anchors.any { it > 0 } || map.phraseAnchor == 0)
+    }
+
+    @Test
+    fun fromPcmMeasuresTrueTimeDomainRmsWithoutParsevalInflation() {
+        val sr = 22050
+        val seconds = 16
+        fun sineAtDbFs(targetDbFs: Double): FloatArray {
+            val amp = sqrt(2.0) * 10.0.pow(targetDbFs / 20.0)
+            return FloatArray(sr * seconds) { i -> (amp * sin(2.0 * PI * 440.0 * i / sr)).toFloat() }
+        }
+        val mapMinus20 = StructureAnalyzer.fromPcm("sine-20", sineAtDbFs(-20.0), sr, 120.0)
+        val lufs20 = mapMinus20.sections.map { it.lufs.toDouble() }.average()
+        assertEquals(-20.0, lufs20, 0.5, "expected -20 dBFS without +25.84 dB Parseval inflation, got $lufs20")
+
+        val mapMinus10 = StructureAnalyzer.fromPcm("sine-10", sineAtDbFs(-10.0), sr, 120.0)
+        val lufs10 = mapMinus10.sections.map { it.lufs.toDouble() }.average()
+        assertEquals(-10.0, lufs10, 0.5, "expected -10 dBFS, got $lufs10")
+
+        val silenceMap = StructureAnalyzer.fromPcm("silence", FloatArray(sr * 8), sr, 120.0)
+        assertTrue(silenceMap.sections.all { it.fn == SectionFn.SILENCE })
+        assertTrue(silenceMap.sections.all { it.lufs <= -75f })
+    }
+
+    @Test
+    fun chillMinus16DbTrackDoesNotPinEnergyLevel() {
+        val sr = 22050
+        val seconds = 20
+        val beatSec = 60.0 / 85.0
+        val raw = DoubleArray(sr * seconds) { i ->
+            val t = i / sr.toDouble()
+            0.12 * sin(2 * PI * 220.0 * t) +
+                0.10 * sin(2 * PI * 277.2 * t) +
+                0.08 * sin(2 * PI * 329.6 * t)
+        }
+        var b = 0
+        while (b * beatSec < seconds) {
+            if (b % 2 == 0) {
+                val start = (b * beatSec * sr).toInt()
+                val len = (0.12 * sr).toInt().coerceAtMost(raw.size - start)
+                for (j in 0 until len) {
+                    val tt = j / sr.toDouble()
+                    raw[start + j] += 0.10 * exp(-24.0 * tt) * sin(2 * PI * 60.0 * tt)
+                }
+            }
+            b++
+        }
+        val targetRms = 10.0.pow(-16.0 / 20.0)
+        val scale = targetRms / sqrt(raw.sumOf { it * it } / raw.size)
+        val pcm = FloatArray(raw.size) { (raw[it] * scale).toFloat() }
+        val map = StructureAnalyzer.fromPcm("chill-16", pcm, sr, 85.0)
+        val meanLufs = map.sections.map { it.lufs.toDouble() }.average()
+        assertEquals(-16.0, meanLufs, 1.0, "expected ~ -16 dBFS, got $meanLufs")
+        assertTrue(map.sections.all { it.energyLevel <= 4 },
+            "laid-back -16 dBFS track must stay <= 4, got ${map.sections.map { it.energyLevel }}")
     }
 
     private fun oneHot(pc: Int) = FloatArray(12) { if (it == pc) 1f else 0f }

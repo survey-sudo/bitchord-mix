@@ -75,6 +75,27 @@ class PerceptionMapperRoundTripTest {
     }
 
     @Test
+    fun genuinePickupSurvivesPersistedV3RoundTripIncludingZeroTime() {
+        for (pickup in listOf<Double?>(null, 0.0, 0.375, 2.125)) {
+            val analysis = enrichedAnalysis().copy(pickupTime = pickup)
+            val v3 = TrackAnalysisV3Mapper.toV3("pickup", analysis, null)
+            val persisted = json.decodeFromString(TrackAnalysisV3.serializer(),
+                json.encodeToString(TrackAnalysisV3.serializer(), v3))
+            assertEquals(pickup, TrackAnalysisV3Mapper.fromV3(persisted).pickupTime)
+            assertEquals(v3.pickupTimeMs, persisted.pickupTimeMs)
+        }
+    }
+
+    @Test
+    fun invalidPickupSentinelsDoNotBecomeRealPickups() {
+        for (pickup in listOf(-1.0, Double.NaN, Double.POSITIVE_INFINITY, 211.0)) {
+            val v3 = TrackAnalysisV3Mapper.toV3("pickup", enrichedAnalysis().copy(pickupTime = pickup), null)
+            assertEquals(null, v3.pickupTimeMs)
+            assertEquals(null, TrackAnalysisV3Mapper.fromV3(v3).pickupTime)
+        }
+    }
+
+    @Test
     fun vc107PayloadWithoutPerceptionFieldsDecodesWithSafeDefaults() {
         // A vc107-era row: no perception fields anywhere in the JSON.
         val legacyJson = """
@@ -88,6 +109,7 @@ class PerceptionMapperRoundTripTest {
         assertTrue(decoded.phraseSpans.isEmpty())
         assertTrue(decoded.lyricSpans.isEmpty())
         assertTrue(decoded.shortTermLufsCurve.isEmpty())
+        assertEquals(null, decoded.pickupTimeMs)
         assertEquals(0L, decoded.minSafeExitMs)
         assertEquals(0L, decoded.recommendedCueInMs)
         // And it still restores to a usable legacy analysis.

@@ -155,7 +155,7 @@ void riserImpact(int rate) {
   unit.prepare(rate, 5);
   allocations = 0;
   countAllocations = true;
-  double early = 0, late = 0;
+  double early = 0, late = 0, dot = 0, sumL2 = 0, sumR2 = 0, mid2 = 0, side2 = 0;
   float peak = 0, previous = 0;
   for (int frame = 0; frame < 2 * rate; ++frame) {
     const float t = float(frame) / rate;
@@ -167,12 +167,52 @@ void riserImpact(int rate) {
     previous = out.left;
     if (frame < rate / 2) early += delta * delta;
     if (frame > 3 * rate / 2) late += delta * delta;
+    dot += double(out.left) * out.right;
+    sumL2 += double(out.left) * out.left;
+    sumR2 += double(out.right) * out.right;
+    const double mid = .5 * (out.left + out.right);
+    const double side = .5 * (out.left - out.right);
+    mid2 += mid * mid;
+    side2 += side * side;
   }
   countAllocations = false;
   assert(allocations == 0);
-  assert(db(peak) > -20.0 && peak <= ClubRiserImpactUnit::kCapLinear + 1e-4f);
+  assert(db(peak) > -20.0 && db(peak) <= -8.0 && peak <= ClubRiserImpactUnit::kCapLinear + 1e-4f);
   assert(late > early * 1.2);  // the band sweep brightens the riser
+  const double stereoCorr = dot / std::sqrt(std::max(1e-24, sumL2 * sumR2));
+  assert(std::abs(stereoCorr) < .25 && side2 > .25 * mid2);  // genuine stereo noise, never mono sine
   const float riserPeak = peak;
+
+  // Full amount=1.0 sweep stays in -16..-8 dBFS and breathes smoothly across beat wraps.
+  ClubRiserImpactUnit full;
+  full.prepare(rate, 0);
+  float fullPeak = 0;
+  for (int frame = 0; frame < 2 * rate; ++frame) {
+    const float t = float(frame) / rate;
+    const auto out = full.process(1.f, t / 2.f, std::fmod(t / .5f, 1.f), false, 1.f);
+    fullPeak = std::max(fullPeak, out.peak());
+  }
+  assert(db(fullPeak) > -18.0 && db(fullPeak) <= -8.0);
+
+  ClubRiserImpactUnit sidechain;
+  sidechain.prepare(rate, 0);
+  double peakWin = 0, troughWin = 0, preWrap = 0, postWrap = 0;
+  int peakN = 0, troughN = 0, preN = 0, postN = 0;
+  for (int frame = 0; frame < 4 * rate; ++frame) {
+    const float beatPhase = std::fmod(float(frame) / (.5f * rate), 1.f);
+    const auto out = sidechain.process(1.f, .5f, beatPhase, false, 1.f);
+    const double power = double(out.left) * out.left + double(out.right) * out.right;
+    if (beatPhase >= .42f && beatPhase <= .58f) { peakWin += power; ++peakN; }
+    if (beatPhase < .08f || beatPhase > .92f) { troughWin += power; ++troughN; }
+    if (beatPhase >= .92f) { preWrap += power; ++preN; }
+    if (beatPhase < .08f) { postWrap += power; ++postN; }
+  }
+  const double peakRms = std::sqrt(peakWin / peakN);
+  const double troughRms = std::sqrt(troughWin / troughN);
+  const double preRms = std::sqrt(preWrap / preN);
+  const double postRms = std::sqrt(postWrap / postN);
+  assert(peakRms > troughRms * 1.15);
+  assert(std::abs(postRms - preRms) < .15 * std::max(preRms, postRms));
 
   // Tuned sub-impact: 70 -> 30 Hz over 350 ms, capped and click-free.
   ClubRiserImpactUnit impact;
@@ -196,8 +236,8 @@ void riserImpact(int rate) {
   ClubRiserImpactUnit silent;
   silent.prepare(rate, 0);
   assert(silent.process(1.f, .5f, 0.f, true, 0.f).peak() == 0.f);
-  std::printf("riser capped %.2f dBFS (brightness x%.2f); sub-impact capped %.2f dBFS\n",
-      db(riserPeak), std::sqrt(late / early), db(peak));
+  std::printf("riser capped %.2f dBFS (full %.2f dBFS, corr %.3f, brightness x%.2f); sub-impact capped %.2f dBFS\n",
+      db(riserPeak), db(fullPeak), stereoCorr, std::sqrt(late / early), db(peak));
 }
 
 
@@ -1139,6 +1179,130 @@ void rollRiserAudibility(int rate) {
   assert(washRms > .3 * sourceRms && washRms > 2 * dryRms && peak < .95);
 }
 
+// RISER_BUILD_DROP: the incoming song is not a surrogate for its synth build.
+// Exercise the four-bar automation itself AND the production wet bus under A.
+void riserBuildDropAudibility(int rate) {
+  using bitchord::loopmix::Envelope;
+  constexpr double beat = .5, start = 1., strike = 9., peakAt = strike - .12, end = strike + .12;
+  Envelope build;
+  const auto ramp = [&](double from, double to, float a, float b) {
+    for (int point = 0; point <= 16; ++point) {
+      const double u = point / 16.;
+      build.times.push_back(from + (to - from) * u);
+      build.values.push_back(a + (b - a) * float(u * u * (3 - 2 * u)));
+    }
+  };
+  build.times = {0};
+  build.values = {0};
+  ramp(start, start + beat, 0, .75f * .35f);
+  for (const auto [phase, level] : std::array<std::array<double, 2>, 4>{{
+      {{.25, .60}}, {{.50, .80}}, {{.75, .95}}, {{1., 1.}}}}) {
+    build.times.push_back(start + (peakAt - start) * phase);
+    build.values.push_back(.75f * float(level));
+  }
+  // Avoid duplicate endpoints: Envelope::at uses linearly interpolated knots.
+  build.times.pop_back();
+  build.values.pop_back();
+  ramp(peakAt, strike, .75f, .075f);
+  build.times.pop_back();
+  build.values.pop_back();
+  ramp(strike, end, .075f, 0);
+
+  ClubRiserImpactUnit unit;
+  unit.prepare(rate, 0);
+  std::array<float, 4> barPeak{};
+  float synthPeak = 0;
+  int clipped = 0;
+  for (int frame = 0; frame < int((end + .4) * rate); ++frame) {
+    const double time = double(frame) / rate;
+    const auto sample = unit.process(build.at(time), float((time - start) / (strike - start)),
+        float(std::fmod(time / beat, 1.)), frame == int(strike * rate), 1.f);
+    assert(std::isfinite(sample.left) && std::isfinite(sample.right));
+    if (sample.peak() >= 1.f) ++clipped;
+    assert(sample.peak() <= ClubRiserImpactUnit::kCapLinear + 1e-5f);
+    if (time >= start && time < strike) {
+      const int bar = std::clamp(int((time - start) / (4 * beat)), 0, 3);
+      barPeak[bar] = std::max(barPeak[bar], sample.peak());
+      synthPeak = std::max(synthPeak, sample.peak());
+    }
+  }
+  assert(clipped == 0 && db(synthPeak) > -20 && db(synthPeak) <= -8);
+  assert(db(barPeak[0]) > -24);  // not silent for the first three quarters
+  for (int bar = 1; bar < 4; ++bar) assert(db(barPeak[bar]) > -20);
+
+  const auto pass = [&](bool enabled) {
+    Renderer renderer(rate);
+    setStraightDeck(renderer, 0, 12);
+    setStraightDeck(renderer, 1, 12);
+    auto& a = renderer.deck(0);
+    auto& b = renderer.deck(1);
+    for (int frame = 0; frame < int(a.left.size()); ++frame) {
+      a.left[frame] = a.right[frame] = sine(frame, 65, rate, .55f) +
+          sine(frame, 440, rate, .18f) + sine(frame, 2400, rate, .10f);
+      if (frame >= int(strike * rate)) {
+        const int landed = frame - int(strike * rate);
+        b.left[frame] = b.right[frame] = sine(landed, 65, rate, .55f) *
+            std::exp(-8.f * float(landed % (rate / 2)) / rate) + sine(landed, 330, rate, .18f);
+      }
+    }
+    a.gain = {{0, strike, strike + 1}, {1, 1, 0}};
+    b.gain = {{0, strike - beat, strike + 1}, {0, 0, 1}};
+    a.highPassHz = {{0}, {20}};
+    for (int point = 0; point <= 16; ++point) {
+      const double u = point / 16.;
+      a.highPassHz.times.push_back(start + (strike - start) * u);
+      a.highPassHz.values.push_back(float(20 * std::pow(100., u * u * (3 - 2 * u))));
+    }
+    a.harmonicRiserLevel = build;
+    if (!enabled) std::fill(a.harmonicRiserLevel.values.begin(), a.harmonicRiserLevel.values.end(), 0.f);
+    a.echoSend = {{0, strike - beat, strike, strike + 2}, {0, 0, .18f, 0}};
+    a.reverbSend = {{0, strike - beat, strike, strike + 2}, {0, 0, .12f, 0}};
+    Vc108RackSettings config;
+    config.unified = true;
+    config.beatSec = beat;
+    config.handoverFrame = 11 * int64_t(rate);
+    auto& club = config.decks[0];
+    club.filterMode = FilterMode::HPF;
+    club.filterStartHz = 20;
+    club.filterEndHz = 2000;
+    club.filterStartFrame = int64_t(start * rate);
+    club.filterEndFrame = int64_t(strike * rate);
+    club.riserStartFrame = int64_t(start * rate);
+    club.riserEndFrame = int64_t(end * rate);
+    club.riserImpactFrame = int64_t(strike * rate);
+    club.riserImpactEnabled = enabled;
+    club.echoSend = club.hallSend = 1;
+    club.echoReturn = .45f;
+    club.hallReturn = .26f;
+    assert(renderer.setVc108Rack(config));
+    renderer.prepare();
+    auto pcm = render(renderer, 11 * rate);
+    pcm.erase(pcm.begin(), pcm.begin() + renderer.limiterLatencyFrames());
+    return pcm;
+  };
+  const auto dry = pass(false), live = pass(true);
+  double residualEnergy = 0;
+  float renderedPeak = 0, residualPeak = 0;
+  int count = 0;
+  for (int frame = 0; frame < int(live.size()); ++frame) {
+    assert(std::isfinite(live[frame]) && std::abs(live[frame]) < 1.f);
+    renderedPeak = std::max(renderedPeak, std::abs(live[frame]));
+    if (frame >= int((start + 2) * rate) && frame < int((strike - beat) * rate)) {
+      const float difference = live[frame] - dry[frame];
+      residualPeak = std::max(residualPeak, std::abs(difference));
+      residualEnergy += double(difference) * difference;
+      ++count;
+    }
+  }
+  assert(db(residualPeak) > -20 && db(residualPeak) <= -8);
+  assert(db(std::sqrt(residualEnergy / count)) > -30);
+  assert(db(renderedPeak) <= -.95);
+  std::printf("%d Hz RISER_BUILD_DROP: synth bars %.2f/%.2f/%.2f/%.2f dBFS peak; "
+      "rendered build %.2f dBFS peak / %.2f dBFS RMS; master %.2f dBFS; clipped %d\n",
+      rate, db(barPeak[0]), db(barPeak[1]), db(barPeak[2]), db(barPeak[3]),
+      db(residualPeak), db(std::sqrt(residualEnergy / count)), db(renderedPeak), clipped);
+}
+
 void incomingPitchReturnsBeforeHandover(int rate) {
   constexpr float sourceHz = 523.25f;
   constexpr float shiftedHz = 554.36f;
@@ -1320,7 +1484,7 @@ void loopMicroCrossfade(int rate) {
 }
 
 void wetMaster(int rate) {
-  auto probe = [&](bool effects) {
+  auto probe = [&](bool effects, float riserLevel = 0.f) {
     Renderer renderer(rate);
     setStraightDeck(renderer, 0, 7);
     auto& deck = renderer.deck(0);
@@ -1334,17 +1498,23 @@ void wetMaster(int rate) {
       club.echoSend = club.echoReturn = club.hallSend = club.hallReturn = 1.f;
       club.echoFeedback = .85f;
       club.hallFreezeFrame = rate * 3;
+      club.riserLevel = riserLevel;
     }
     assert(renderer.setVc108Rack(config));
     return renderer.renderAcousticProbe(0, 4 * rate);
   };
-  const auto wet = probe(true), dry = probe(false);
-  assert(!wet.empty() && wet.size() == dry.size());
-  double spike = -100;
-  for (size_t index = 25; index < wet.size(); ++index)
-    if (wet[index].contextFlag == 0) spike = std::max(spike, wet[index].summedLufs - dry[index].summedLufs);
+  const auto wet = probe(true), dry = probe(false), wetWithRiser = probe(true, .05f);
+  assert(!wet.empty() && wet.size() == dry.size() && wetWithRiser.size() == wet.size());
+  double spike = -100, riserSpike = -100;
+  for (size_t index = 25; index < wet.size(); ++index) {
+    if (wet[index].contextFlag == 0) {
+      spike = std::max(spike, wet[index].summedLufs - dry[index].summedLufs);
+      riserSpike = std::max(riserSpike, wetWithRiser[index].summedLufs - dry[index].summedLufs);
+    }
+  }
   assert(spike <= 1.5);
-  std::printf("max full-scale echo+hall spike %.5f LU\n", spike);
+  assert(riserSpike <= 1.5);  // non-roll riser must never uncap echo/hall returns
+  std::printf("max full-scale echo+hall spike %.5f LU (with non-roll riser %.5f LU)\n", spike, riserSpike);
 }
 
 void acousticLandingScopeAndAlignedSources(int rate) {
@@ -1476,6 +1646,7 @@ void benchmark(int rate) {
   const double p95 = samples[blockCount * 95 / 100];
   std::printf("full DSP %d x %d: wall mean %.6f ms, p95 %.6f ms, max %.6f ms (info); CPU max %.6f ms (info); %zu allocations\n",
       blockCount, frames, mean, p95, maximum, maximumCpu, allocations);
+  std::fflush(stdout);
   // Re-based for the stretch hop of window / 4 (vc132): the old hop of 1024 frames barely
   // overlapped its windows and was heard as grainy static. Same machine, same flags: old hop
   // mean ~1.05 ms, new ~1.51 ms per 1024-frame block (~7% of real time). The phone's own
@@ -1531,6 +1702,7 @@ int main() {
     keyLockedSplice(rate);
     creativeInsertsUnderClubRack(rate);
     rollRiserAudibility(rate);
+    riserBuildDropAudibility(rate);
     incomingPitchReturnsBeforeHandover(rate);
     incomingHallLanding(rate);
     clubFilterEnvelope(rate, FilterMode::LPF24, 1);

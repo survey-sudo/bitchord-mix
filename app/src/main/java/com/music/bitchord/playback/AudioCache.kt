@@ -16,6 +16,8 @@ import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.TransferListener
+import androidx.media3.datasource.cache.Cache
+import androidx.media3.datasource.cache.CacheSpan
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.CacheKeyFactory
 import androidx.media3.datasource.cache.CacheWriter
@@ -33,6 +35,7 @@ import com.music.bitchord.data.sources.SourceResolver
 import com.music.bitchord.data.sources.SourceStream
 import com.music.bitchord.data.sources.TrackMatcher
 import com.music.bitchord.download.Downloads
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -49,6 +52,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
 
 /**
@@ -298,11 +302,8 @@ object AudioCache {
         // memo lists keys with nothing behind them. Cleared with the disk so
         // the first switch after a wipe asks for its head from a clean slate —
         // [discardBadRendition] clears one track's claim for the same reason.
-        analysisHeads.clear()
-        analysisHeadsInFlight.clear()
+        analysisFetches.resetAll()
         analysisHeadWant.clear()
-        analysisHeadShortRounds.clear()
-        analysisHeadRetryAt.clear()
         renditionKeys.clear()
         scope.launch {
             cache.keys.toList().forEach { runCatching { cache.removeResource(it) } }
@@ -415,7 +416,7 @@ object AudioCache {
                 // Deleting the bytes is only half of it. The head fetch runs once
                 // per track per session, so without this the entry it just made
                 // room for is never refilled and the discard buys nothing.
-                uri.getQueryParameter("v")?.let(analysisHeads::remove)
+                uri.getQueryParameter("v")?.let(analysisFetches::reset)
             }
             .onFailure {
                 TrackLog.d(TAG, "undecodable rendition $key still in use: ${it.message}", about = about)
@@ -946,11 +947,8 @@ object AudioCache {
     suspend fun remove(mediaId: String): Int = withContext(Dispatchers.IO) {
         if (!::cache.isInitialized || mediaId.isBlank()) return@withContext 0
         playedIds.remove(mediaId)
-        analysisHeads.remove(mediaId)
-        analysisHeadsInFlight.remove(mediaId)
+        analysisFetches.reset(mediaId)
         analysisHeadWant.remove(mediaId)
-        analysisHeadShortRounds.remove(mediaId)
-        analysisHeadRetryAt.remove(mediaId)
         renditionKeys.remove(mediaId)
         var removed = 0
         keysOf(mediaId).forEach { key ->
@@ -1104,7 +1102,7 @@ object AudioCache {
                     .onSuccess {
                         dropped++
                         mediaId?.let { id ->
-                            analysisHeads.remove(id)
+                            analysisFetches.reset(id)
                             analysisHeadWant.remove(id)
                             renditionKeys.remove(id)
                         }
@@ -1696,28 +1694,11 @@ object AudioCache {
         fetch(key, uri, position, length)
     }
 
-    /**
-     * Video ids whose analysis copy has already been asked for this session.
-     *
-     * A set, not a size: the fetch is sized once from the track's real length
-     * rather than grown into over several rounds — see [analysisHeadSize].
-     * Cleared for a track whose copy turns out to be undecodable, so discarding
-     * it leads to a fresh pull rather than to nothing.
-     */
-    private val analysisHeads = ConcurrentHashMap<String, Boolean>()
+    /** Identity-owned producer admission; readiness is always a fresh byte check. */
+    private val analysisFetches = AnalysisFetchRegistry()
 
-    /** Video ids with a head fetch in the air, so a tick cannot stack another on top. */
-    private val analysisHeadsInFlight = ConcurrentHashMap.newKeySet<String>()
-
-    /**
-     * How many bytes each track's last round asked for — the only way for
-     * [awaitAnalysisHead] to tell a finished head from one the round left
-     * part-written. See [alignmentHeadComplete].
-     */
+    /** How much the current/last alignment round asked for. Readiness is always rechecked on disk. */
     private val analysisHeadWant = ConcurrentHashMap<String, Long>()
-    /** Rounds that finished short per track, and when the next one may start (elapsed ms). */
-    private val analysisHeadShortRounds = ConcurrentHashMap<String, Int>()
-    private val analysisHeadRetryAt = ConcurrentHashMap<String, Long>()
 
     /**
      * Pulls [uri]'s recording onto disk under the plain YouTube key, so Smart
@@ -1795,8 +1776,6 @@ object AudioCache {
      * second fetch alongside the one it was trying to join.
      */
     private const val HEAD_ROUND_SETTLE_MS = 500L
-    private const val EARLY_HEAD_RETRY_COOLDOWN_MS = 15_000L
-    private const val MAX_EARLY_HEAD_RETRIES = 4
 
     /**
      * Pulls the analysis head for [uri] if needed and waits until enough of
@@ -1822,8 +1801,8 @@ object AudioCache {
         val opus = Uri.parse(AutomixAnalysisSource.opusUri(videoId))
         // A previous round that wrote nothing would otherwise block retries
         // for the rest of the session.
-        if (videoId !in analysisHeadsInFlight) {
-            analysisHeads.remove(videoId)
+        if (!analysisFetches.isRunning(videoId)) {
+            analysisFetches.reset(videoId)
         }
         requestAnalysisHead(opus)
         var rounds = 1
@@ -1831,7 +1810,7 @@ object AudioCache {
         val deadline = askedAt + timeoutMs
         while (SystemClock.elapsedRealtime() < deadline) {
             if (alignmentHeadComplete(videoId)) return true
-            if (videoId !in analysisHeadsInFlight) {
+            if (!analysisFetches.isRunning(videoId)) {
                 if (rounds >= MAX_ALIGNMENT_HEAD_ROUNDS) return alignmentHeadComplete(videoId)
                 val now = SystemClock.elapsedRealtime()
                 if (now - askedAt >= HEAD_ROUND_SETTLE_MS) {
@@ -1847,7 +1826,7 @@ object AudioCache {
                     // keeps a part-written entry from splicing two encodings.
                     // [MAX_ALIGNMENT_HEAD_ROUNDS] still bounds how often.
                     if (alignmentPrefixBytes(videoId) < MIN_ALIGNMENT_PREFIX_BYTES) {
-                        analysisHeads.remove(videoId)
+                        analysisFetches.reset(videoId)
                         requestAnalysisHead(opus)
                         rounds++
                     }
@@ -1872,7 +1851,7 @@ object AudioCache {
         val held = alignmentPrefixBytes(videoId)
         if (held >= MIN_ALIGNMENT_PREFIX_BYTES) return true
         val want = analysisHeadWant[videoId] ?: return false
-        if (videoId in analysisHeadsInFlight) return false
+        if (analysisFetches.isRunning(videoId)) return false
         return held >= want
     }
 
@@ -1956,104 +1935,88 @@ object AudioCache {
             return
         }
         val videoId = uri.getQueryParameter("v") ?: return
-        // A completed claim describes bytes, not permanent readiness. Eviction (or
-        // a partial failed round) must let an early queue warm fetch them again,
-        // even when the analysis itself has already been restored from the store.
-        if (videoId !in analysisHeadsInFlight) {
-            val want = analysisHeadWant[videoId]
-            // Bounded: requests arrive on every prep pass, and a stream that keeps coming up short
-            // must not turn into a fetch loop. A cooldown and a per-session round cap apply.
-            if (want != null && (renditionFor(videoId)?.cachedPrefix ?: 0L) < want &&
-                SystemClock.elapsedRealtime() >= (analysisHeadRetryAt[videoId] ?: 0L) &&
-                (analysisHeadShortRounds[videoId] ?: 0) < MAX_EARLY_HEAD_RETRIES
-            ) analysisHeads.remove(videoId)
-        }
-        if (analysisHeads.putIfAbsent(videoId, true) != null) return
-        // Checked before the round is claimed, so the playback thread pays a set
-        // lookup per tick rather than queueing coroutines four times a second on
-        // top of a fetch that is still running.
-        if (!analysisHeadsInFlight.add(videoId)) return
-        scope.launch {
-            try {
-                val total = runCatching { StreamResolver.contentLength(videoId) }
-                    .onFailure {
-                        TrackLog.w(TAG, "contentLength failed for $videoId: ${it.message}", videoId)
-                    }
-                    .getOrNull() ?: 0L
-                val want = analysisHeadSize(total)
-                analysisHeadWant[videoId] = want
+        val ready = analysisHeadWant[videoId]?.let { want ->
+            (renditionFor(videoId)?.cachedPrefix ?: 0L) >= want
+        } == true
+        val work = analysisFetches.claim(videoId, ready, SystemClock.elapsedRealtime()) ?: return
+        // Register completion before dispatch: a cancelled-before-start coroutine must not leave
+        // an in-flight claim behind. Only this exact owner may release its claim.
+        val fetchJob = scope.launch(start = CoroutineStart.LAZY) {
+            val total = runCatching { StreamResolver.contentLength(videoId) }
+                .onFailure {
+                    TrackLog.w(TAG, "contentLength failed for $videoId: ${it.message}", videoId)
+                }
+                .getOrNull() ?: 0L
+            val want = analysisHeadSize(total)
+            analysisHeadWant[videoId] = want
+            TrackLog.w(
+                TAG,
+                "analysis head round for $videoId: total=$total want=$want " +
+                    "held=${alignmentPrefixBytes(videoId)}",
+                videoId,
+            )
+            if (!clearPartialHead(videoId, want)) {
+                TrackLog.w(TAG, "analysis head round for $videoId skipped: partial is held elsewhere", videoId)
+                return@launch
+            }
+            fetch(
+                cacheKey = videoId,
+                // Do not inherit a JioSaavn/lossless StreamChoice from
+                // playback. The base key is reserved for the lightweight
+                // YouTube Opus copy used by Automix analysis.
+                uri = Uri.parse(AutomixAnalysisSource.opusUri(videoId)),
+                position = 0,
+                length = want,
+                pinKey = true,
+            )
+            if (alignmentPrefixBytes(videoId) < MIN_ALIGNMENT_PREFIX_BYTES) {
+                // The plain Opus copy would not come: on the networks where
+                // its googlevideo resolve fails it never does, while
+                // playback of the very same track is unbothered because it
+                // reads whichever source the substitution chose — which is
+                // also exactly what the direction that *works* measures
+                // against. So when the pinned copy comes up short, pull
+                // that copy instead: alignment opens the fullest copy on
+                // disk anyway, and a failed head here otherwise costs the
+                // whole switch its smart align while the swap goes ahead
+                // regardless.
+                pull(
+                    videoId,
+                    Uri.parse("bitchord://watch?v=$videoId"),
+                    0,
+                    want,
+                    /* pinKey = */ false,
+                )
+            }
+            if (total > 0) recordContentLength(videoId, total)
+            val held = alignmentPrefixBytes(videoId)
+            if (held < MIN_ALIGNMENT_PREFIX_BYTES) {
+                // The one line that says *this* fetch failed, as opposed to
+                // the read-ahead chatter around it: every cause below
+                // already logs its own message at debug, but nothing said
+                // where a round ended or what it had to work with.
                 TrackLog.w(
                     TAG,
-                    "analysis head round for $videoId: total=$total want=$want " +
-                        "held=${alignmentPrefixBytes(videoId)}",
+                    "analysis head for $videoId came up short: " +
+                        "held=$held want=$want total=$total " +
+                        "(cause in the read-ahead lines around this one)",
                     videoId,
                 )
-                if (!clearPartialHead(videoId, want)) {
-                    TrackLog.w(TAG, "analysis head round for $videoId skipped: partial is held elsewhere", videoId)
-                    return@launch
-                }
-                fetch(
-                    cacheKey = videoId,
-                    // Do not inherit a JioSaavn/lossless StreamChoice from
-                    // playback. The base key is reserved for the lightweight
-                    // YouTube Opus copy used by Automix analysis.
-                    uri = Uri.parse(AutomixAnalysisSource.opusUri(videoId)),
-                    position = 0,
-                    length = want,
-                    pinKey = true,
-                )
-                if (alignmentPrefixBytes(videoId) < MIN_ALIGNMENT_PREFIX_BYTES) {
-                    // The plain Opus copy would not come: on the networks where
-                    // its googlevideo resolve fails it never does, while
-                    // playback of the very same track is unbothered because it
-                    // reads whichever source the substitution chose — which is
-                    // also exactly what the direction that *works* measures
-                    // against. So when the pinned copy comes up short, pull
-                    // that copy instead: alignment opens the fullest copy on
-                    // disk anyway, and a failed head here otherwise costs the
-                    // whole switch its smart align while the swap goes ahead
-                    // regardless.
-                    pull(
-                        videoId,
-                        Uri.parse("bitchord://watch?v=$videoId"),
-                        0,
-                        want,
-                        /* pinKey = */ false,
-                    )
-                }
-                if (total > 0) recordContentLength(videoId, total)
-                val held = alignmentPrefixBytes(videoId)
-                if (held < MIN_ALIGNMENT_PREFIX_BYTES) {
-                    // The one line that says *this* fetch failed, as opposed to
-                    // the read-ahead chatter around it: every cause below
-                    // already logs its own message at debug, but nothing said
-                    // where a round ended or what it had to work with.
-                    TrackLog.w(
-                        TAG,
-                        "analysis head for $videoId came up short: " +
-                            "held=$held want=$want total=$total " +
-                            "(cause in the read-ahead lines around this one)",
-                        videoId,
-                    )
-                }
-            } finally {
-                // A failed/partial round is not a session-long success claim. Keep an
-                // active writer running across decode retries, but permit a later early
-                // warm to recover after the producer has actually finished short.
-                val complete = runCatching {
-                    val want = analysisHeadWant[videoId] ?: Long.MAX_VALUE
-                    (renditionFor(videoId)?.cachedPrefix ?: 0L) >= want
-                }.getOrDefault(false)
-                if (complete) {
-                    analysisHeadShortRounds.remove(videoId)
-                } else {
-                    // The claim is released by the next request once the cooldown has passed.
-                    analysisHeadShortRounds.merge(videoId, 1, Int::plus)
-                    analysisHeadRetryAt[videoId] = SystemClock.elapsedRealtime() + EARLY_HEAD_RETRY_COOLDOWN_MS
-                }
-                analysisHeadsInFlight.remove(videoId)
             }
         }
+        fetchJob.invokeOnCompletion {
+            val complete = runCatching {
+                val want = analysisHeadWant[videoId] ?: Long.MAX_VALUE
+                (renditionFor(videoId)?.cachedPrefix ?: 0L) >= want
+            }.getOrDefault(false)
+            analysisFetches.finish(work, complete, SystemClock.elapsedRealtime())
+            AutomixTelemetry.event("mix.analysis.fetch", mapOf(
+                "trackId" to videoId, "status" to if (complete) "complete" else "short",
+                "prefixBytes" to runCatching { renditionFor(videoId)?.cachedPrefix ?: 0L }.getOrDefault(0L),
+                "wantedBytes" to analysisHeadWant[videoId],
+            ))
+        }
+        fetchJob.start()
     }
 
     /**
@@ -2237,6 +2200,34 @@ object AudioCache {
             .sortedBy { it.contentLength }
     }
 
+    /** Byte snapshot identity, not a sticky track-level decode verdict. No network or file reads. */
+    fun analysisSourceVersion(uri: Uri): String =
+        if (!::cache.isInitialized) "uninitialised" else renditionsOf(uri)
+            .filter { AutomixAnalysisSource.isCanonicalYouTubeRendition(uri.getQueryParameter("v"), it.key) }
+            .sortedBy { it.key }.joinToString(";", transform = ::renditionSourceVersion)
+
+    private val sourceRevisions = ConcurrentHashMap<String, CachedByteRevision>()
+
+    private fun observeBytes(key: String): CachedByteRevision = sourceRevisions.computeIfAbsent(key) {
+        val version = CachedByteRevision()
+        cache.addListener(key, object : Cache.Listener {
+            override fun onSpanAdded(cache: Cache, span: CacheSpan) = version.added()
+            override fun onSpanRemoved(cache: Cache, span: CacheSpan) {
+                version.removed()
+            }
+            // A cache read may rename a span to update LRU time. That is NOT new audio.
+            override fun onSpanTouched(cache: Cache, oldSpan: CacheSpan, newSpan: CacheSpan) = version.touched()
+        })
+        version
+    }
+
+    fun renditionEpoch(rendition: Rendition): Long = observeBytes(rendition.key).epoch.get()
+
+    fun renditionSourceVersion(rendition: Rendition): String {
+        val revision = observeBytes(rendition.key).revision.get()
+        return "${rendition.key}:${rendition.contentLength}:${rendition.cachedPrefix}:$revision"
+    }
+
     /**
      * Which cache keys belong to [videoId], memoized.
      *
@@ -2306,22 +2297,15 @@ object AudioCache {
         )
 
     /**
-     * A loop deck reads the same SimpleCache and resolving upstream as playback. Analysis
-     * is intentionally cache-only; using that reader for B turned a cache hole into EOF.
-     * Pin YouTube reads to the analysis recording, never a substituted/upgrade cache key.
-     * Non-blocking cache access is intentional: an existing writer may hold the hole;
-     * serve it from upstream instead of waiting for that writer's span lock.
+     * Recovery after a cached loop decode failed. This must read the resolving upstream,
+     * not SimpleCache again: a fully cached but undecodable file otherwise wins every
+     * "upstream" retry too. Never writes/splices the early producer's partial encoding.
      */
     fun loopMediaDataSource(uri: Uri): MediaDataSource? {
-        if (!::cache.isInitialized) return null
-        val upstream = upstreamFactory ?: NoUpstream
+        val upstream = upstreamFactory ?: return null
         val videoId = uri.getQueryParameter("v")
         val readUri = videoId?.let { Uri.parse(AutomixAnalysisSource.opusUri(it)) } ?: uri
-        // The early single-rendition producer owns writes. An on-demand read must
-        // neither take its hole lock nor append a second resolve into a partial file.
-        val factory = cacheFactory(upstream).setCacheWriteDataSinkFactory(null)
-        if (videoId != null) factory.setCacheKeyFactory { videoId }
-        return CacheMediaDataSource(factory.createDataSource(), readUri)
+        return CacheMediaDataSource(upstream.createDataSource(), readUri)
     }
 
     /**
@@ -2389,57 +2373,18 @@ object AudioCache {
         private val dataSource: DataSource,
         private val uri: Uri,
     ) : MediaDataSource() {
-        private var isOpen = false
-        private var openPosition = -1L
+        private val reader = CachedReadSession(
+            openAt = { position -> dataSource.open(DataSpec.Builder().setUri(uri).setPosition(position).build()) },
+            read = dataSource::read,
+            closeSource = dataSource::close,
+        )
 
-        override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
-            if (size == 0) return 0
-            if (!isOpen || position != openPosition) {
-                closeUpstream()
-                val available = try {
-                    dataSource.open(DataSpec.Builder().setUri(uri).setPosition(position).build())
-                } catch (error: IOException) {
-                    return -1
-                }
-                isOpen = true
-                openPosition = position
-                if (available == 0L) return -1
-            }
-            val count = try {
-                dataSource.read(buffer, offset, size)
-            } catch (error: IOException) {
-                closeUpstream()
-                return -1
-            }
-            if (count == C.RESULT_END_OF_INPUT) {
-                closeUpstream()
-                return -1
-            }
-            openPosition += count
-            return count
-        }
+        override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int =
+            reader.readAt(position, buffer, offset, size)
 
-        override fun getSize(): Long {
-            closeUpstream()
-            return try {
-                dataSource.open(DataSpec(uri))
-            } catch (error: IOException) {
-                -1L
-            } finally {
-                closeUpstream()
-            }
-        }
+        override fun getSize(): Long = reader.size()
 
-        override fun close() {
-            closeUpstream()
-        }
-
-        private fun closeUpstream() {
-            if (isOpen) {
-                runCatching { dataSource.close() }
-                isOpen = false
-            }
-        }
+        override fun close() = reader.close()
     }
 
     /**
@@ -2566,4 +2511,104 @@ internal fun cachedContainerOf(magic: ByteArray): Pair<String, String>? {
         ascii(0, 4) == "fLaC" -> "flac" to "audio/flac"
         else -> null
     }
+}
+
+
+/**
+ * MediaExtractor may ask for size before its first read, seek, or ask again after EOF.
+ * Every attempted open (including a failed/zero-length one) owns exactly one close.
+ * Kept independent of Android so the actual reader lifecycle is exercised on the JVM.
+ */
+internal class CachedReadSession(
+    private val openAt: (Long) -> Long,
+    private val read: (ByteArray, Int, Int) -> Int,
+    private val closeSource: () -> Unit,
+) : AutoCloseable {
+    private var opened = false
+    private var position = -1L
+
+    private fun open(at: Long): Long {
+        close()
+        // DataSource.open may allocate a file/HTTP handle and then throw.
+        opened = true
+        return openAt(at).also { position = at }
+    }
+
+    @Synchronized fun readAt(at: Long, buffer: ByteArray, offset: Int, size: Int): Int {
+        if (size == 0) return 0
+        try {
+            if (!opened || at != position) {
+                if (open(at) == 0L) { close(); return -1 }
+            }
+            val count = read(buffer, offset, size)
+            if (count <= 0) { close(); return -1 }
+            position += count
+            return count
+        } catch (_: IOException) {
+            close()
+            return -1
+        } catch (error: Throwable) {
+            close()
+            throw error
+        }
+    }
+
+    @Synchronized fun size(): Long = try {
+        open(0L)
+    } catch (_: IOException) {
+        -1L
+    } finally {
+        close()
+    }
+
+    @Synchronized override fun close() {
+        val mustClose = opened
+        opened = false
+        position = -1L
+        if (mustClose) runCatching { closeSource() }
+    }
+}
+
+
+/**
+ * An active producer is identity-owned; finished work never acts as a readiness claim.
+ * Repeated short network reads back off (15 s .. 120 s), but never disable analysis
+ * until process death. A retry creates a new reader and clears the partial encoding.
+ */
+internal class AnalysisFetchRegistry {
+    class Work internal constructor(val key: String)
+    private data class Retry(val count: Int, val atMs: Long)
+    private val active = HashMap<String, Work>()
+    private val retries = LinkedHashMap<String, Retry>()
+
+    @Synchronized fun claim(key: String, bytesReady: Boolean, nowMs: Long): Work? {
+        if (active.containsKey(key)) return null
+        if (bytesReady) { retries.remove(key); return null }
+        if (nowMs < (retries[key]?.atMs ?: Long.MIN_VALUE)) return null
+        return Work(key).also { active[key] = it }
+    }
+
+    @Synchronized fun finish(work: Work, bytesReady: Boolean, nowMs: Long) {
+        if (active[work.key] !== work) return
+        active.remove(work.key)
+        if (bytesReady) { retries.remove(work.key); return }
+        val count = ((retries[work.key]?.count ?: 0) + 1).coerceAtMost(4)
+        retries[work.key] = Retry(count, nowMs + (15_000L shl (count - 1)))
+        while (retries.size > 512) retries.remove(retries.keys.first())
+    }
+
+    @Synchronized fun isRunning(key: String): Boolean = active.containsKey(key)
+    // A user cache removal forgets failure history, not ownership of an actual live writer.
+    @Synchronized fun reset(key: String) { retries.remove(key) }
+    @Synchronized fun resetAll() { retries.clear() }
+}
+
+
+/** Touches are LRU metadata, growth is more audio, eviction/replacement is a new head epoch. */
+internal class CachedByteRevision {
+    val revision = AtomicLong(0L)
+    val epoch = AtomicLong(0L)
+    fun added() { revision.incrementAndGet() }
+    fun removed() { epoch.incrementAndGet(); revision.incrementAndGet() }
+    fun touched() = Unit
 }

@@ -432,7 +432,10 @@ class MixExecutor(
         if (approaching || next is MixState.Running || next is MixState.HandingOver) {
             criticalRelease?.cancel()
             criticalRelease = null
-            if (criticalToken == null) criticalToken = DjmixHeavyJobLock.audioCriticalWindow.enter("mix transition")
+            val token = criticalToken
+            if (token == null || !DjmixHeavyJobLock.audioCriticalWindow.renew(token)) {
+                criticalToken = DjmixHeavyJobLock.audioCriticalWindow.enter("mix transition")
+            }
         } else if ((previous is MixState.Armed || previous is MixState.Ready) ||
             next is MixState.Armed || next is MixState.Ready) {
             releaseCriticalWindow()

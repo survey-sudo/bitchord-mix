@@ -44,6 +44,7 @@ object PlanSurveyCli {
                     "out" to JsonPrimitive(outId), "in" to JsonPrimitive(inId),
                     "outBpm" to JsonPrimitive(out.bpm), "inBpm" to JsonPrimitive(inn.bpm),
                     "generated" to JsonPrimitive(result.generated),
+                    "evaluatedPlacements" to JsonPrimitive(result.evaluatedPlacements),
                     "refusal" to (result.refusal?.let(::JsonPrimitive) ?: JsonNull),
                     "rows" to JsonArray(result.rows.map { row ->
                         JsonObject(mapOf(

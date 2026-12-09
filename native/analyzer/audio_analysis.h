@@ -100,7 +100,8 @@ struct AnalysisResult {
   // Sum-normalized C through B pitch-class energy in chromatic order.
   std::vector<double> chroma;
   double audible_start_time = 0;
-  double pickup_time = 0;
+  // Numeric JNI sentinel: absent pickup is -1; a pickup at file start is 0.
+  double pickup_time = -1.0;
   double pickup_confidence = 0;
   double mix_in_time = 0;
   double mix_in_confidence = 0;

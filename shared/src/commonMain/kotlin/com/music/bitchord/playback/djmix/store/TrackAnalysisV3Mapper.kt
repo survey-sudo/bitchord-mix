@@ -160,6 +160,8 @@ object TrackAnalysisV3Mapper {
             minSafeExitMs = analysis.minSafeExitMs.coerceIn(0L, durationMs),
             recommendedCueInMs = analysis.recommendedCueInMs.coerceIn(0L, durationMs),
             breathPocketsMs = analysis.breathPocketsMs.filter { it.endMs >= it.startMs && it.startMs >= 0L },
+            pickupTimeMs = analysis.pickupTime?.takeIf { it.isFinite() && it >= 0.0 && it <= durationSec }
+                ?.let { (it * 1000.0).roundToLong() },
         )
     }
 
@@ -237,7 +239,7 @@ object TrackAnalysisV3Mapper {
             key = v3.keyCamelot.orEmpty(),
             keyConfidence = v3.keyConfidence.toDouble(),
             audibleStartTime = v3.silentIntroEndMs.takeIf { it > 0L }?.let { it / 1000.0 },
-            pickupTime = null,
+            pickupTime = v3.pickupTimeMs?.takeIf { it in 0L..v3.durationMs }?.let { it / 1000.0 },
             introEndTime = v3.structure.sections.firstOrNull { it.type == SectionType.INTRO }?.let { it.endMs / 1000.0 } ?: 0.0,
             contentEndTime = v3.audibleEndMs / 1000.0,
             outroStartTime = v3.structure.sections.lastOrNull { it.type == SectionType.OUTRO || it.type == SectionType.FADE_OUT }?.let { it.startMs / 1000.0 } ?: 0.0,

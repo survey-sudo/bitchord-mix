@@ -466,11 +466,13 @@ class HarmonicNoiseRiser {
  * vc110 "TRUE DJ" festival riser + tuned sub-impact.
  *
  * Three layers, all float32 and allocation-free after prepare():
- *  - stereo-decorrelated pink/white noise through a warm resonant band-pass
- *    swept 280 Hz -> 9.5 kHz at Q 2.8,
- *  - a key-tuned sine/octave harmonic pair rising one octave toward the
- *    incoming song's root pitch class, gently pumped to the beat grid,
- *  - an optional 70 -> 30 Hz exponential sub-impact (350 ms) on drop beat 1.
+ *  - stereo-decorrelated pink-tilted noise swept through clean cascaded
+ *    12 dB/oct zero-delay-feedback SVFs (HPF 260 Hz -> 5.8 kHz with smooth
+ *    musical resonance Q 0.80 -> 1.55; LPF opening 3.2 -> 15 kHz at Q 0.707),
+ *  - smooth, click-free raised-cosine beat-locked sidechain breathing blending
+ *    single-time to double-time pulse over the final quarter of the build,
+ *  - an optional 70 -> 30 Hz exponential sub-impact (350 ms, zero-phase start)
+ *    paired with a subtle 35 ms low-passed stereo air-release breath on beat 1.
  *
  * The unit is auto-gain capped at -9 dBFS relative to the active deck
  * reference and bypasses completely (zero CPU) when inactive or finished.
@@ -482,11 +484,14 @@ class ClubRiserImpactUnit {
   static constexpr float kImpactSeconds = .35f;
   static constexpr float kCapLinear = .35481339f;  // -9 dBFS
 
-  void prepare(float rate, int pitchClass) {
+  void prepare(float rate, [[maybe_unused]] int pitchClass) {
     rate_ = rate;
-    const int key = std::clamp(pitchClass, 0, 11);
-    rootHz_ = 261.62556f * std::exp2(float(key) / 12.f);
     levelSlew_ = follow(.035f, rate);
+    lpTiltCoeff_ = follow(.00035f, rate);
+    breathLpCoeff_ = follow(.00012f, rate);
+    breathFrames_ = std::max(1, int(std::lround(.035f * rate)));
+    breathFadeInFrames_ = std::max(1, int(std::lround(.002f * rate)));
+    breathEnvDecay_ = std::exp(-4.605f / (.035f * rate));
     impactFrames_ = std::max(1, int(std::lround(kImpactSeconds * rate)));
     impactFadeFrames_ = std::max(1, int(std::lround(.020f * rate)));
     impactPitchDecay_ = std::exp(std::log(kImpactEndHz / kImpactStartHz) / (kImpactSeconds * rate));
@@ -496,16 +501,16 @@ class ClubRiserImpactUnit {
 
   void reset() {
     sample_ = 0;
-    integrator_ = targetIntegrator_ = 0;
-    noiseLowL_ = noiseLowR_ = pinkL_ = pinkR_ = 0;
-    bandL_ = bandR_ = {};
-    toneSin_ = toneSin2_ = 0;
-    toneCos_ = toneCos2_ = 1;
-    toneStepSin_ = toneStepSin2_ = 0;
-    toneStepCos_ = toneStepCos2_ = 1;
+    gHp_ = targetGHp_ = 0;
+    gLp_ = targetGLp_ = 0;
+    qHp_ = .80f;
+    filterPrimed_ = false;
+    noiseLowL_ = noiseLowR_ = 0;
+    breathLowL_ = breathLowR_ = 0;
+    hpL_ = hpR_ = lpL_ = lpR_ = {};
     impactActive_ = false;
     impactSamples_ = 0;
-    impactEnv_ = 0;
+    impactEnv_ = breathEnv_ = 0;
     impactHz_ = kImpactStartHz;
     impactSin_ = 0;
     impactCos_ = 1;
@@ -527,63 +532,81 @@ class ClubRiserImpactUnit {
     if (!levelPrimed_) { level_ = targetLevel; levelPrimed_ = true; }
     level_ += levelSlew_ * (targetLevel - level_);
 
-    // Swept resonant band-pass coefficient (control-rate tan, audio-rate slew).
-    if ((sample_ & 7) == 0) {
-      const float hz = 280.f * std::exp2(progress * 5.08496f);  // log2(9500/280)
-      targetIntegrator_ = std::tan(float(kPi) * std::min(hz, .45f * rate_) / rate_);
+    // Swept cascaded ZDF SVFs (HPF 260 -> 5800 Hz, LPF 3200 -> 15000 Hz).
+    if ((sample_ & 7) == 0 || !filterPrimed_) {
+      const float hpHz = 260.f * std::exp2(progress * 4.479485f);   // log2(5800/260)
+      const float lpHz = 3200.f * std::exp2(progress * 2.228819f);  // log2(15000/3200)
+      targetGHp_ = std::tan(float(kPi) * std::min(hpHz, .45f * rate_) / rate_);
+      targetGLp_ = std::tan(float(kPi) * std::min(lpHz, .45f * rate_) / rate_);
+      qHp_ = .80f + .75f * progress;
+      if (!filterPrimed_) {
+        gHp_ = targetGHp_;
+        gLp_ = targetGLp_;
+        filterPrimed_ = true;
+      }
     }
-    integrator_ += .004f * (targetIntegrator_ - integrator_);
+    gHp_ += .004f * (targetGHp_ - gHp_);
+    gLp_ += .004f * (targetGLp_ - gLp_);
 
-    rngL_ ^= rngL_ << 13; rngL_ ^= rngL_ >> 17; rngL_ ^= rngL_ << 5;
-    rngR_ ^= rngR_ << 13; rngR_ ^= rngR_ >> 17; rngR_ ^= rngR_ << 5;
-    const float whiteL = float(rngL_ >> 8) * (1.f / 8388608.f) - 1.f;
-    const float whiteR = float(rngR_ >> 8) * (1.f / 8388608.f) - 1.f;
-    noiseLowL_ += .05f * (whiteL - noiseLowL_);
-    noiseLowR_ += .05f * (whiteR - noiseLowR_);
-    pinkL_ = .62f * whiteL + .38f * noiseLowL_;
-    pinkR_ = .62f * whiteR + .38f * noiseLowR_;
-    const float bandL = band(bandL_, pinkL_);
-    const float bandR = band(bandR_, pinkR_);
+    const float whiteL = nextWhite(rngL_);
+    const float whiteR = nextWhite(rngR_);
+    noiseLowL_ += lpTiltCoeff_ * (whiteL - noiseLowL_);
+    noiseLowR_ += lpTiltCoeff_ * (whiteR - noiseLowR_);
+    const float pinkL = .45f * whiteL + .55f * noiseLowL_;
+    const float pinkR = .45f * whiteR + .55f * noiseLowR_;
 
-    // Harmonic pitch riser: root -> octave up toward the incoming key.
-    if ((sample_ & 31) == 0) {
-      const float f0 = rootHz_ * std::exp2(progress);
-      setStep(f0, rate_, toneStepSin_, toneStepCos_);
-      setStep(f0 * 2.f, rate_, toneStepSin2_, toneStepCos2_);
-    }
-    rotate(toneSin_, toneCos_, toneStepSin_, toneStepCos_);
-    rotate(toneSin2_, toneCos2_, toneStepSin2_, toneStepCos2_);
-    if ((sample_ & 1023) == 0) {
-      const float norm = 1.5f - .5f * (toneSin_ * toneSin_ + toneCos_ * toneCos_);
-      toneSin_ *= norm; toneCos_ *= norm;
-      const float norm2 = 1.5f - .5f * (toneSin2_ * toneSin2_ + toneCos2_ * toneCos2_);
-      toneSin2_ *= norm2; toneCos2_ *= norm2;
-    }
-    const float pump = .62f + .38f * beatPhase;  // breathes against the kick
-    const float noiseGain = amount * (.16f + .20f * progress);
-    const float toneGain = amount * (.045f + .075f * progress) * pump;
-    const float toneL = (toneSin_ + .42f * toneSin2_) * toneGain;
+    const float dampHp = 1.f / qHp_;
+    constexpr float dampLp = 1.41421356f;  // 1 / 0.70710678
+    const float hpL = svf(hpL_, pinkL, gHp_, dampHp, true);
+    const float hpR = svf(hpR_, pinkR, gHp_, dampHp, true);
+    const float bandL = svf(lpL_, hpL, gLp_, dampLp, false);
+    const float bandR = svf(lpR_, hpR, gLp_, dampLp, false);
+
+    // Smooth, click-free raised-cosine beat sidechain breathing, blending
+    // smoothly into double-time half-beat pulse over the final quarter.
+    const float halfMix = std::clamp((progress - .75f) * 4.f, 0.f, 1.f);
+    const float smoothMix = halfMix * halfMix * (3.f - 2.f * halfMix);
+    const float singlePulse = .5f * (1.f - std::cos(float(2.0 * kPi) * beatPhase));
+    const float doublePulse = .5f * (1.f - std::cos(float(4.0 * kPi) * beatPhase));
+    const float pulse = singlePulse + smoothMix * (doublePulse - singlePulse);
+    const float sidechain = .72f + .28f * pulse;
+    const float noiseGain = amount * (.85f + .60f * progress) * sidechain;
+
+    const Stereo build{softClip(bandL * noiseGain), softClip(bandR * noiseGain)};
 
     // Tuned sub-impact on drop beat 1: 70 -> 30 Hz over 350 ms, sine starts
-    // at zero phase so the hit has no leading click.
+    // at zero phase paired with a 35 ms low-passed stereo air-release breath.
     if (impactTrigger) {
       impactActive_ = true;
       impactSamples_ = 0;
       impactEnv_ = 1.f;
+      breathEnv_ = 1.f;
       impactHz_ = kImpactStartHz;
       impactSin_ = 0.f;
       impactCos_ = 1.f;
+      breathLowL_ = breathLowR_ = 0.f;
       setStep(impactHz_, rate_, impactStepSin_, impactStepCos_);
     }
     float impact = 0.f;
+    Stereo breath{};
     if (impactActive_) {
       if ((sample_ & 15) == 0) {
         setStep(impactHz_, rate_, impactStepSin_, impactStepCos_);
       }
-      impact = impactSin_ * impactEnv_ * .85f;
+      impact = impactSin_ * impactEnv_ * .74f;
       const int remaining = impactFrames_ - 1 - impactSamples_;
       if (remaining < impactFadeFrames_) {
         impact *= float(.5 * (1 - std::cos(kPi * remaining / impactFadeFrames_)));
+      }
+      if (impactSamples_ < breathFrames_) {
+        breathLowL_ += breathLpCoeff_ * (whiteL - breathLowL_);
+        breathLowR_ += breathLpCoeff_ * (whiteR - breathLowR_);
+        const float fadeIn = impactSamples_ < breathFadeInFrames_
+            ? float(.5 * (1 - std::cos(kPi * impactSamples_ / breathFadeInFrames_))) : 1.f;
+        const float breathGain = .12f * breathEnv_ * fadeIn;
+        breath = {std::clamp(breathLowL_ * breathGain, -.12f, .12f),
+                  std::clamp(breathLowR_ * breathGain, -.12f, .12f)};
+        breathEnv_ *= breathEnvDecay_;
       }
       rotate(impactSin_, impactCos_, impactStepSin_, impactStepCos_);
       if ((sample_ & 255) == 0) {
@@ -593,35 +616,37 @@ class ClubRiserImpactUnit {
       impactHz_ *= impactPitchDecay_;
       impactEnv_ *= impactEnvDecay_;
       if (++impactSamples_ >= impactFrames_) {
-        impactActive_ = false; impactEnv_ = 0.f;
+        impactActive_ = false; impactEnv_ = 0.f; breathEnv_ = 0.f;
       }
     }
 
-    constexpr float maximumBuild = .36f + 1.42f * .12f;
-    const float buildGain = kCapLinear * level_ / maximumBuild;
-    const float impactGain = kCapLinear * level_ * .76f / .85f;
-    const float buildDuck = impactActive_ ? .24f : 1.f;
-    Stereo output{(bandL * noiseGain + toneL) * buildGain * buildDuck + impact * impactGain,
-                  (bandR * noiseGain + toneL) * buildGain * buildDuck + impact * impactGain};
+    const float buildDuck = impactActive_ || impact != 0.f ? .14f : 1.f;
+    // Both terms stay bounded by unity: .14 build + .74 impact + .12 breath.
+    Stereo output = (build * buildDuck + Stereo{impact, impact} + breath) * (kCapLinear * level_);
     if (!std::isfinite(output.left) || !std::isfinite(output.right)) output = {};
     ++sample_;
     return output;
   }
 
  private:
-  struct BandState { float band = 0, low = 0; };
+  struct SvfState { float band = 0, low = 0; };
 
-  float band(BandState& state, float input) {
-    constexpr float kRiserDamping = 1.f / 2.8f;  // Q = 2.8
-    const float gg = 1 + integrator_ * integrator_;
-    const float drive = state.band + integrator_ * (input - state.low);
-    const float feedback = integrator_ * kRiserDamping;
+  static float nextWhite(uint32_t& state) {
+    state ^= state << 13;
+    state ^= state >> 17;
+    state ^= state << 5;
+    return float(state >> 8) * (1.f / 8388608.f) - 1.f;
+  }
+  static float svf(SvfState& state, float input, float integrator, float damping, bool highPass) {
+    const float gg = 1.f + integrator * integrator;
+    const float drive = state.band + integrator * (input - state.low);
+    const float feedback = integrator * damping;
     const float bp = drive / (gg + feedback);
-    const float lp = state.low + integrator_ * bp;
-    state.band = 2 * bp - state.band;
-    state.low = 2 * lp - state.low;
-    if (std::abs(state.band) + std::abs(state.low) < 1e-25f) state.band = state.low = 0;
-    return softClip(bp);
+    const float lp = state.low + integrator * bp;
+    state.band = 2.f * bp - state.band;
+    state.low = 2.f * lp - state.low;
+    if (std::abs(state.band) + std::abs(state.low) < 1e-25f) state.band = state.low = 0.f;
+    return highPass ? (input - damping * bp - lp) : lp;
   }
   static void setStep(float hz, float rate, float& stepSin, float& stepCos) {
     const float increment = float(2 * kPi) * hz / rate;
@@ -634,17 +659,19 @@ class ClubRiserImpactUnit {
     sine = next;
   }
 
-  float rate_ = 48000, rootHz_ = 261.62556f, levelSlew_ = 1, level_ = 0;
-  float integrator_ = 0, targetIntegrator_ = 0;
-  BandState bandL_, bandR_;
-  float noiseLowL_ = 0, noiseLowR_ = 0, pinkL_ = 0, pinkR_ = 0;
+  float rate_ = 48000, levelSlew_ = 1, level_ = 0;
+  float lpTiltCoeff_ = .05f, breathLpCoeff_ = .15f;
+  float gHp_ = 0, targetGHp_ = 0, gLp_ = 0, targetGLp_ = 0, qHp_ = .80f;
+  SvfState hpL_, hpR_, lpL_, lpR_;
+  float noiseLowL_ = 0, noiseLowR_ = 0, breathLowL_ = 0, breathLowR_ = 0;
   uint32_t rngL_ = 0x9e3779b9u, rngR_ = 0x85ebca6bu;
   uint32_t sample_ = 0;
-  float toneSin_ = 0, toneCos_ = 1, toneStepSin_ = 0, toneStepCos_ = 1;
-  float toneSin2_ = 0, toneCos2_ = 1, toneStepSin2_ = 0, toneStepCos2_ = 1;
+  bool filterPrimed_ = false;
   bool impactActive_ = false;
   int impactSamples_ = 0, impactFrames_ = 0, impactFadeFrames_ = 1;
-  float impactEnv_ = 0, impactHz_ = kImpactStartHz, impactPitchDecay_ = 1, impactEnvDecay_ = 1;
+  int breathFrames_ = 1, breathFadeInFrames_ = 1;
+  float impactEnv_ = 0, breathEnv_ = 0, breathEnvDecay_ = 1;
+  float impactHz_ = kImpactStartHz, impactPitchDecay_ = 1, impactEnvDecay_ = 1;
   float impactSin_ = 0, impactCos_ = 1, impactStepSin_ = 0, impactStepCos_ = 1;
   bool levelPrimed_ = false;
 };

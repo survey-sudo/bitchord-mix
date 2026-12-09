@@ -24,6 +24,7 @@ package com.music.bitchord.playback.smart
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -93,7 +94,8 @@ object TrackFeatures {
         val key: String,
         val keyConfidence: Double,
         val audibleStartTime: Double,
-        val pickupTime: Double,
+        /** Null for the native -1 sentinel or absent/malformed JSON; zero is a real onset. */
+        val pickupTime: Double?,
         val introEndTime: Double,
         val outroStartTime: Double,
         val contentEndTime: Double,
@@ -128,7 +130,8 @@ object TrackFeatures {
         keyTail = root.text("keyTail"),
         keyTailConfidence = root.number("keyTailConfidence"),
         audibleStartTime = root.number("audibleStartTime"),
-        pickupTime = root.number("pickupTime"),
+        pickupTime = (root["pickupTime"] as? JsonPrimitive)?.doubleOrNull
+            ?.takeIf { it.isFinite() && it >= 0.0 },
         introEndTime = root.number("introEndTime"),
         outroStartTime = root.number("outroStartTime"),
         contentEndTime = root.number("contentEndTime"),

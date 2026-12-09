@@ -1,9 +1,23 @@
 package com.music.bitchord.playback.djmix
 
-import com.music.bitchord.playback.smart.SongMaps
+import com.music.bitchord.djmix.core.contracts.deriveAutoMixEnergy
 import com.music.bitchord.playback.smart.EnergySample
+import com.music.bitchord.playback.smart.PhraseSection
+import com.music.bitchord.playback.smart.SectionFn
+import com.music.bitchord.playback.smart.SectionRole
+import com.music.bitchord.playback.smart.SongMap
+import com.music.bitchord.playback.smart.SongMaps
+import com.music.bitchord.playback.smart.StartKind
+import com.music.bitchord.playback.smart.EndingKind
+import com.music.bitchord.playback.smart.StructureAnalyzer
 import com.music.bitchord.playback.smart.TrackAnalysis
+import kotlin.math.PI
+import kotlin.math.exp
+import kotlin.math.sin
+import kotlin.math.sqrt
+import kotlin.random.Random
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -41,5 +55,81 @@ class AutoMixEnergyEvidenceTest {
         val high = autoEnergyEvidence(analysis, null, 60.0, null)
         assertTrue(requireNotNull(low.bass) < requireNotNull(high.bass))
         assertNull(autoEnergyEvidence(analysis.copy(wholeTrackBeats = emptyList()), null, 60.0, null).bass)
+    }
+
+    @Test fun bpmFlowsIntoEvidenceOnlyWhenValidAndVc80SectionsAreRetained() {
+        val sections = listOf(
+            PhraseSection(0, 8, SectionFn.INTRO, SectionRole.GROOVE, 0.40f, 0, 0, 0.25f, 3, -0.1f, 0f, 0f, 0.12f, false, lufs = -16f, onsetRate = 0.8f),
+            PhraseSection(8, 16, SectionFn.VERSE, SectionRole.NARRATIVE, 0.30f, 1, 0, 0.30f, 4, 0f, 0f, 0.6f, 0.15f, false, lufs = -15.5f, onsetRate = 1.0f),
+        )
+        val map = SongMap(
+            trackKey = "vc80", durationSec = 32.0, bpm = 85.0, beatsPerBar = 4,
+            downbeats = DoubleArray(17) { it * 2.0 }, gridConfidence = 0.8f, tempoStable = true,
+            phraseAnchor = 0, phraseLen = 8, sections = sections, sungBars = BooleanArray(16) { it >= 8 },
+            firstVocalBar = 8, lastVocalBar = 15, pickupBeats = 0f,
+            startKind = StartKind.INTRO_INSTRUMENTAL, endingKind = EndingKind.OUTRO_VOCAL,
+            contentEndSec = 32.0, labelConfidence = 0.35f, structMs = 25,
+        )
+        val evidence = autoEnergyEvidence(TrackAnalysis(bpm = 85.0), map, 4.0, "R&B")
+        assertEquals(85.0, requireNotNull(evidence.bpm), 1e-6)
+        assertNotNull(evidence.localEnergy)
+        assertNotNull(evidence.wholeTrackEnergy)
+        assertNotNull(evidence.bass)
+        assertNotNull(evidence.percussion)
+        assertNull(autoEnergyEvidence(TrackAnalysis(bpm = 0.0), null, 4.0, null).bpm)
+    }
+
+    @Test fun endToEndChillPcmPairScoresSmoothAndChillToHypeBridges() {
+        val sr = 22050
+        val chillSec = 16.0
+        val chillPcm = FloatArray((chillSec * sr).toInt()) { i ->
+            val t = i / sr.toDouble()
+            (0.008 * sin(2 * PI * 6100.0 * t) +
+                0.12 * sin(2 * PI * 220.0 * t) +
+                0.10 * sin(2 * PI * 277.2 * t) +
+                0.08 * sin(2 * PI * 329.6 * t)).toFloat()
+        }
+        val scaleChill = 0.158489 / sqrt(chillPcm.sumOf { it.toDouble() * it } / chillPcm.size)
+        for (i in chillPcm.indices) chillPcm[i] = (chillPcm[i] * scaleChill).toFloat()
+        val chillMap = StructureAnalyzer.fromPcm("chill", chillPcm, sr, 85.0).copy(labelConfidence = 0.8f)
+        val chillAnalysis = TrackAnalysis(
+            status = TrackAnalysis.STATUS_READY, trackId = "chill", duration = chillSec, bpm = 85.0,
+            shortTermLufsCurve = List(16) { -16f }, quality = TrackAnalysis.QUALITY_FULL,
+        )
+        val chillEvidence = autoEnergyEvidence(chillAnalysis, chillMap, 8.0, "R&B")
+        assertNotNull(chillEvidence.structureConfidence)
+        assertNotNull(chillEvidence.bass)
+        assertTrue("chill lufs should read ~ -16, got ${chillEvidence.loudnessLufs}",
+            requireNotNull(chillEvidence.loudnessLufs) in -17.5..-14.5)
+        val chillPair = deriveAutoMixEnergy(chillEvidence, chillEvidence)
+        assertTrue("two -16 LUFS 85 BPM chill tracks must score <= 32, got ${chillPair.energy} (${chillPair.signals})",
+            chillPair.energy <= 32)
+
+        val hypeSec = 16.0
+        val beatH = 60.0 / 128.0
+        val rng = Random(7)
+        val hypePcm = FloatArray((hypeSec * sr).toInt()) { i ->
+            val t = i / sr.toDouble()
+            val beatPos = t % beatH
+            val kick = if (beatPos < 0.18) 0.9 * exp(-15.0 * beatPos) * sin(2 * PI * 55.0 * beatPos) else 0.0
+            val hatPos = t % (beatH / 4.0)
+            val hat = if (hatPos < 0.03) 0.25 * exp(-80.0 * hatPos) * (rng.nextDouble() * 2.0 - 1.0) else 0.0
+            (kick + hat + 0.35 * sin(2 * PI * 55.0 * t) + 0.18 * sin(2 * PI * 220.0 * t)).toFloat()
+        }
+        val scaleHype = 0.398107 / sqrt(hypePcm.sumOf { it.toDouble() * it } / hypePcm.size)
+        for (i in hypePcm.indices) hypePcm[i] = (hypePcm[i] * scaleHype).toFloat()
+        val hypeMap = StructureAnalyzer.fromPcm("hype", hypePcm, sr, 128.0).copy(labelConfidence = 0.85f)
+        val hypeAnalysis = TrackAnalysis(
+            status = TrackAnalysis.STATUS_READY, trackId = "hype", duration = hypeSec, bpm = 128.0,
+            shortTermLufsCurve = List(16) { -8.5f }, quality = TrackAnalysis.QUALITY_FULL,
+        )
+        val hypeEvidence = autoEnergyEvidence(hypeAnalysis, hypeMap, 8.0, "House")
+        assertNotNull(hypeEvidence.structureConfidence)
+        assertNotNull(hypeEvidence.bass)
+        assertNotNull(hypeEvidence.percussion)
+        val bridge = deriveAutoMixEnergy(chillEvidence, hypeEvidence)
+        val hypePair = deriveAutoMixEnergy(hypeEvidence, hypeEvidence)
+        assertTrue("chill->hype bridge must land in 35..55, got ${bridge.energy}", bridge.energy in 35..55)
+        assertTrue("128 BPM hype pair must score >= 68, got ${hypePair.energy}", hypePair.energy >= 68)
     }
 }
