@@ -371,12 +371,12 @@ internal class PrepCoordinator(
             }
         }
 
-        override fun retireDeck(deck: DeckTarget, generation: Long, preserveSurvivor: Boolean) {
+        override fun retireDeck(deck: DeckTarget, generation: Long, preserveSurvivor: Boolean, naturalHandover: Boolean) {
             if (!preserveSurvivor) return
             onControllerThread {
                 when {
                     isLoopArming() || isLoopRunning() -> {
-                        if (deck == DeckTarget.OUT && handedOff) {
+                        if (deck == DeckTarget.OUT && handedOff && naturalHandover) {
                             finishLoop()
                         } else {
                             loopBail(
