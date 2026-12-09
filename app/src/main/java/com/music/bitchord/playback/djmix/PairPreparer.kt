@@ -1082,16 +1082,18 @@ class PairPreparer(
         val next = candidate.transitionPlanV1 ?: return false
         if (released || generation.get() != current.generation || _state.value?.state in ACTIVE_EXECUTION_STATES) return false
         val promoted = candidate.copy(portfolioCandidates = retainedPortfolio.get(), portfolioCursor = cursor)
-        val live = _state.value ?: return false
-        if (live.generation != current.generation || live.transitionPlanV1?.planId != current.transitionPlanV1?.planId ||
-            !_state.compareAndSet(live, promoted)) return false
         val execution = mixExecutor
-        val accepted = if (execution == null) true else {
-            execution.dispatch(MixEvent.PlanUpgradeReady(current.transitionPlanV1?.planId.orEmpty(), next,
-                current.generation, candidate.preparedSessionNoStem, userRequested = true, mixNow = mixNow,
-                variantRevision = promoted.variantRevision)).first.plan?.planId == next.planId
+        val event = MixEvent.PlanUpgradeReady(current.transitionPlanV1?.planId.orEmpty(), next,
+            current.generation, candidate.preparedSessionNoStem, userRequested = true, mixNow = mixNow,
+            variantRevision = promoted.variantRevision)
+        val accepted = if (execution == null) {
+            val live = _state.value ?: return false
+            live.generation == current.generation && live.transitionPlanV1?.planId == current.transitionPlanV1?.planId &&
+                _state.compareAndSet(live, promoted)
+        } else execution.publishPlanIfAccepted(event) {
+            publishIfCurrent(current.generation) { promoted }
         }
-        if (!accepted) { _state.compareAndSet(promoted, live); return false }
+        if (!accepted) return false
         verifiedPortfolio[next.planId] = promoted
         current.transitionPlanV1?.let { if (current.preparedSession != null) verifiedPortfolio[it.planId] = current }
         retainedCursor.set(cursor)
@@ -2413,21 +2415,17 @@ class PairPreparer(
                     timings = prepared.timings.copy(buildMs = (nowMs() - buildStartedMs).coerceAtLeast(0L)),
                 )
             }
-            val latest = _state.value
-            if (replacementHost.isAborted(gen) || latest == null || latest.generation != gen ||
-                latest.transitionPlanV1?.planId != ready.plan.planId || !_state.compareAndSet(latest, upgraded)
-            ) { dropReason = "cas_failed"; return }
-            replacedState = latest
-            staged = upgraded
-
-            try {
-                val event = MixEvent.PlanUpgradeReady(ready.plan.planId, shadowPlan, gen, usedNoStem,
-                    variantRevision = upgraded.variantRevision)
-                val (reduced, _) = execution.dispatch(event)
-                accepted = reduced.plan?.planId == shadowPlan.planId
-            } finally {
-                val livePlanId = execution.currentState().plan?.planId
-                accepted = accepted || livePlanId == shadowPlan.planId
+            if (replacementHost.isAborted(gen)) { dropReason = "aborted_before_publication"; return }
+            val event = MixEvent.PlanUpgradeReady(ready.plan.planId, shadowPlan, gen, usedNoStem,
+                variantRevision = upgraded.variantRevision)
+            accepted = execution.publishPlanIfAccepted(event) {
+                // The reducer has accepted this replacement and ticks remain serialized until
+                // its prepared inputs are visible. Never stage an unaccepted second plan.
+                publishIfCurrent(gen) { latest ->
+                    replacedState = latest
+                    staged = upgraded
+                    upgraded
+                }
             }
             if (accepted) {
                 dropReason = "accepted"

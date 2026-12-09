@@ -100,6 +100,23 @@ class MixPrepLifecycleTest {
         assertEquals(180_000L, MixMachineConfig.DEFAULT.prepWallClockDeadlineMs)
     }
 
+    @Test
+    fun readyAndArmedIgnoreLateRefinementAndFireOnlyTheAcceptedIdentity() {
+        val frozen = plan()
+        var state: MixState = MixState.Ready(pair, frozen.generation, frozen.djLevel, frozen, lastPositionMs = 10_000L)
+        val late = frozen.copy(planId = "late-refinement", frozenEntryMs = frozen.frozenEntryMs + 32_000L)
+        for (position in listOf(10_000L, frozen.frozenExitMs - 1_000L)) {
+            state = MixMachine.reduce(state, MixEvent.Tick(position, true), config).first
+            val (unchanged, effects) = MixMachine.reduce(state, MixEvent.PlanFrozen(late, frozen.generation, variantRevision = 2L), config)
+            assertEquals(state, unchanged)
+            assertTrue(effects.isEmpty())
+        }
+        val armed = assertIs<MixState.Armed>(state)
+        val (running, effects) = MixMachine.reduce(state, MixEvent.Tick(frozen.frozenExitMs, true), config)
+        assertEquals(armed.plan.planId, assertIs<MixState.Running>(running).plan.planId)
+        assertEquals(listOf(armed.plan.planId), effects.filterIsInstance<MixEffect.Start>().map { it.planId })
+    }
+
     // ---- 1. Planless preparation reaches a terminal outcome on a frozen playhead ---------------
 
 

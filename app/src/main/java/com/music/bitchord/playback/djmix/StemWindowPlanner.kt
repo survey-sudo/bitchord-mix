@@ -367,11 +367,6 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
         } else {
             host.resolveTransitionPlanV1(selected, request, gen, outA, inA, selected.previewScript)
         }
-        if (planV1 != null && resumedFrom == null) {
-            host.mixExecutor()?.dispatch(MixEvent.PlanFrozen(planV1, gen, variantRevision = host.variantRevision))
-            if (isAborted()) return
-        }
-
         val plannedPair = PreparedPair(
             outId = request.outTrack.id,
             inId = request.inTrack.id,
@@ -414,8 +409,26 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             useNoStemVariant = request.preferNoStemVariant,
         )
         if (resumedFrom == null) {
-            host.publishIfCurrent(gen) { plannedPair }
+            val execution = host.mixExecutor()
+            if (execution == null) {
+                host.publishIfCurrent(gen) { plannedPair }
+            } else {
+                // Selection/analysis can finish after the old plan became READY. A matching
+                // generation alone does not admit a replacement: only MixMachine can freeze it.
+                val accepted = planV1 != null && execution.publishPlanIfAccepted(
+                    MixEvent.PlanFrozen(planV1, gen, variantRevision = host.variantRevision),
+                ) { host.publishIfCurrent(gen) { plannedPair } }
+                if (!accepted) {
+                    host.telemetryEvent("mix.plan.discarded", mapOf(
+                        "generation" to gen, "planId" to planV1?.planId,
+                        "reason" to "machine_did_not_accept", "stage" to "plan-publication",
+                        "acceptedPlanId" to execution.currentState().plan?.planId,
+                    ))
+                    return
+                }
+            }
         }
+        if (isAborted()) return
 
         val (outBounds, inBounds) = computeDecodeWindows(
             effectivePlan = effectivePlan,

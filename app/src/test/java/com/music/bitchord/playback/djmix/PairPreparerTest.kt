@@ -778,6 +778,84 @@ class PairPreparerTest {
     }
 
     @Test
+    fun machineReadyDiscardsLateRefinementAndFiresTheArmedPlan() {
+        val dispatcher = StandardTestDispatcher(TestCoroutineScheduler())
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        val worker = Executors.newSingleThreadExecutor()
+        val refining = CountDownLatch(1)
+        val finishRefining = CountDownLatch(1)
+        val selections = AtomicInteger()
+        val decodes = AtomicInteger()
+        val discards = CopyOnWriteArrayList<Map<String, Any?>>()
+        val analyses = ConcurrentHashMap(mapOf(
+            "A" to usableAnalysis("A", bpm = 120.0, duration = 240.0),
+            "B" to usableAnalysis("B", bpm = 120.0, duration = 240.0).copy(quality = TrackAnalysis.QUALITY_HEAD),
+        ))
+        val adapter = PrepOnlyDeckAdapter()
+        val execution = MixExecutor(adapter)
+        val preparer = PairPreparer(
+            scope = scope, analysisFor = { analyses.getValue(it) }, analysisUpdates = MutableSharedFlow(),
+            canUseStems = { false }, capabilities = { 0 }, songMapFor = { id, a -> SongMaps.fromAnalysis(id, a) },
+            positionSecProvider = { 10.0 }, fullStructureWaitMs = 0L,
+            planSelector = TransitionPlanSelector { input ->
+                val call = selections.incrementAndGet()
+                val selected = selectedTestPlan(input, testPlan(inStart = if (call == 1) 8.0 else 48.0),
+                    if (call == 1) "S5" else "S3")
+                if (call == 2) {
+                    refining.countDown()
+                    check(finishRefining.await(4, TimeUnit.SECONDS))
+                }
+                selected
+            },
+            decodeRegion = { track, from, to, rate -> decodes.incrementAndGet(); decodedRegion(track, from, to, rate) },
+            separateStems = { _, _, _, _, _, _ -> error("Dry execution must not separate stems") },
+            telemetryEvent = { name, fields -> if (name == "mix.plan.discarded") discards += fields },
+            mainDispatcher = dispatcher, executor = worker,
+        )
+        var session: LoopMixSession? = null
+        try {
+            preparer.attachExecutionBridge(execution)
+            val gen = execution.dispatch(MixEvent.NextKnown(PairKey("A", "B"), 10_000L, CoreDjLevel.CLUB)).first.generation
+            preparer.trigger(PrepRequest(PrepTrack("A", 240.0), PrepTrack("B", 240.0), DjLevel.CLUB,
+                10.0, 8_000, machineGeneration = gen))
+            worker.submit {}.get(4, TimeUnit.SECONDS)
+            val prepared = requireNotNull(preparer.state.value)
+            val old = requireNotNull(prepared.transitionPlanV1)
+            assertTrue(execution.currentState() is MixState.Preparing)
+            session = testPreparedLoopSession(requireNotNull(prepared.plan), "A", "B", 8_000, gen, old.planId)
+            val working = prepared.copy(preparedSession = session)
+            val field = PairPreparer::class.java.getDeclaredField("_state").apply { isAccessible = true }
+            @Suppress("UNCHECKED_CAST")
+            (field.get(preparer) as MutableStateFlow<PreparedPair?>).value = working
+
+            analyses["B"] = analyses.getValue("B").copy(quality = TrackAnalysis.QUALITY_FULL)
+            preparer.onAnalysisUpdated("B")
+            assertTrue("Refinement must start while the machine is still preparing", refining.await(4, TimeUnit.SECONDS))
+            val ready = execution.dispatch(MixEvent.RendererPrepared(old.planId, gen)).first
+            assertTrue(ready is MixState.Ready)
+            finishRefining.countDown()
+            worker.submit {}.get(4, TimeUnit.SECONDS)
+
+            assertSame("Rejected refinement must not replace or close the ready performance", working, preparer.state.value)
+            assertSame(ready, execution.currentState())
+            assertEquals("Rejected work must stop before decode", 2, decodes.get())
+            assertEquals(1, discards.size)
+            val armed = execution.dispatch(MixEvent.Tick(old.frozenExitMs - 1_000L, true)).first as MixState.Armed
+            val (running, effects) = execution.dispatch(MixEvent.Tick(old.frozenExitMs, true))
+            assertEquals(old.planId, armed.plan.planId)
+            assertEquals(armed.plan.planId, (running as MixState.Running).plan.planId)
+            assertEquals(listOf(armed.plan.planId), effects.filterIsInstance<MixEffect.Start>().map { it.planId })
+            assertNotNull(preparer.consumePreparedSession("A", "B", gen, expectedPlanId = armed.plan.planId))
+        } finally {
+            finishRefining.countDown()
+            preparer.release()
+            session?.close()
+            execution.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
     fun readyReplacementUsesTheEarlierExitAndKeepsReadinessUntilUpgradeIsReady() {
         val generation = 1L
         val pair = PairKey("A", "B")
