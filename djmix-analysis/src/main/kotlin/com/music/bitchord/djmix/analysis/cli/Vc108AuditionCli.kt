@@ -28,7 +28,8 @@ internal object Vc108AuditionCli {
         if ("help" in options) {
             output.println("AuditionPlanDriver --vc108 --pair-id ID [--mix-energy 0..100 | --style SUBTLE|CLUB|FESTIVAL] " +
                 "--out-analysis A.json --in-analysis B.json --out-wav A.wav --in-wav B.wav --out-dir DIR " +
-                "[--renderer BIN] [--position-ms MS] [--out-genre GENRE --in-genre GENRE]")
+                "[--renderer BIN] [--candidate-rank N] [--position-ms MS] [--out-genre GENRE --in-genre GENRE]")
+            output.println("--candidate-rank renders the Nth plan from the unchanged planner shortlist (one-based; default: 1).")
         } else {
             export(options)
             output.println("Wrote vc108 audition to ${options.required("out-dir")}")
@@ -66,9 +67,12 @@ internal object Vc108AuditionCli {
 
     private fun export(options: Map<String, String>) {
         val allowed = setOf("pair-id", "style", "mix-energy", "out-analysis", "in-analysis", "out-wav", "in-wav", "out-dir",
-            "renderer", "position-ms", "out-genre", "in-genre", "out-synthetic-stems", "in-synthetic-stems", "generation", "recent-techniques")
+            "renderer", "candidate-rank", "position-ms", "out-genre", "in-genre", "out-synthetic-stems", "in-synthetic-stems",
+            "generation", "recent-techniques")
         require(options.keys.all { it in allowed }) { "Unknown vc108 options: ${options.keys - allowed}" }
         val pairId = options.required("pair-id")
+        val candidateRank = (options["candidate-rank"] ?: "1").toIntOrNull()
+        require(candidateRank != null && candidateRank > 0) { "--candidate-rank must be a positive integer" }
         val energy = options["mix-energy"]?.toInt()?.coerceIn(0, 100)
             ?: defaultEnergyFor(options["style"]?.let { DjLevel.valueOf(it.uppercase()) } ?: DjLevel.SUBTLE)
         val level = legacyLevelForEnergy(energy)
@@ -103,12 +107,13 @@ internal object Vc108AuditionCli {
             recentTechniques = options["recent-techniques"]?.split(',')?.map { DjTechnique.valueOf(it) }.orEmpty())
         val portfolio = PairPlanner.planPortfolio(request, BuiltInRecipeCatalog.mergeOverrides(RecipeRegistry.all()))
         writeJsonAtomically(File(dir, "portfolio.json"), auditionJson.encodeToString(TransitionPortfolio.serializer(), portfolio))
-        val winner = portfolio.winner
-            ?: error("Portfolio refused ${portfolio.refusalReason}: ${portfolio.refusalDetail}")
-        // One fast native loudness-calibration pass on the winning candidate: p90 deck
+        check(portfolio.candidates.isNotEmpty()) { "Portfolio refused ${portfolio.refusalReason}: ${portfolio.refusalDetail}" }
+        val selected = portfolio.candidates.getOrNull(candidateRank - 1)
+            ?: error("Portfolio has ${portfolio.candidates.size} candidates; cannot audition rank $candidateRank")
+        // One fast native loudness-calibration pass on the auditioned candidate: p90 deck
         // auto-trim, gentle ENERGY_GAIN and the -1 dBTP ceiling are locked into the plan
         // that is then compiled and rendered. Advisory gates never veto the render.
-        val calibrated = if (provider != null) AcousticMixVerifier.verifyWithRepair(request, winner, provider) else winner
+        val calibrated = if (provider != null) AcousticMixVerifier.verifyWithRepair(request, selected, provider) else selected
         val compiled = compileCandidate(calibrated, request, out, incoming, dir)
         val plan = compiled.plan
         val script = compiled.script
@@ -120,12 +125,12 @@ internal object Vc108AuditionCli {
         writeJsonAtomically(File(dir, "plan.json"), auditionJson.encodeToString(TransitionPlanV1.serializer(), plan))
         val prepareMs = prepare.elapsedNow().inWholeMilliseconds
         val evidence = renderer?.let { nativeEvidence(it, dir, scriptFile, json, request, plan) }
-        val planner = calibrated.acousticVerification ?: winner.acousticVerification ?: AcousticMixVerifier.verify(request, winner)
+        val planner = calibrated.acousticVerification ?: selected.acousticVerification ?: AcousticMixVerifier.verify(request, selected)
         val actualTechnique = script.archetypeTechnique
         val scorecard = buildJsonObject {
             put("pairId", pairId); put("djLevel", plan.djLevel.name); put("mixEnergy", plan.mixEnergy)
             put("selectedRecipeId", plan.recipeId)
-            put("plannedTechnique", winner.choreography?.technique?.name)
+            put("plannedTechnique", selected.choreography?.technique?.name)
             put("archetypeFamily", actualTechnique?.family?.name); put("archetypeTechnique", actualTechnique?.name)
             put("tempoStrategy", if (actualTechnique?.family == DjArchetypeFamily.TEMPO_BRIDGE) actualTechnique.name else plan.geometry.name)
             put("bpmA", out.analysis.bpm); put("bpmB", incoming.analysis.bpm)
@@ -133,10 +138,10 @@ internal object Vc108AuditionCli {
             put("engineTier", if (script.vc108Rack != null) "VC108_DRY" else if (script.vc105Rack != null) "VC105_DRY" else "CANONICAL_DRY")
             put("overlapDurationMs", plan.overlapDurationMs); put("hasVc108Rack", script.vc108Rack != null)
             put("classicFallback", script.vc108Rack == null || actualTechnique == null || plan.isLastResort)
-            put("portfolioCandidateCount", portfolio.candidates.size)
+            put("portfolioCandidateCount", portfolio.candidates.size); put("portfolioRank", candidateRank)
             put("stemCount", script.stems.size); put("stemMode", if (script.stems.isEmpty()) "dry" else "synthetic-separated")
             put("recentTechniques", buildJsonArray { request.recentTechniques.forEach { add(it.name) } })
-            put("beatMatched", winner.choreography?.beatMatched == true)
+            put("beatMatched", selected.choreography?.beatMatched == true)
             put("frozenExitMs", plan.frozenExitMs); put("frozenEntryMs", plan.frozenEntryMs)
             put("minSafeExitMs", out.analysis.minSafeExitMs); put("prepare_wall_ms", prepareMs)
             put("qualityScore", plan.choreography?.let { planner.qualityScore })
