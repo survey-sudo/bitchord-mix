@@ -15,6 +15,7 @@ import com.music.bitchord.djmix.core.planner.PairPlanner
 import com.music.bitchord.djmix.core.planner.PlannerRequest
 import com.music.bitchord.djmix.core.contracts.RecipeV2
 import com.music.bitchord.djmix.core.contracts.defaultEnergyFor
+import com.music.bitchord.playback.AutomixTelemetry
 import com.music.bitchord.playback.djmix.store.TrackAnalysisV3Mapper
 import com.music.bitchord.playback.smart.LoopMix
 import com.music.bitchord.playback.smart.LyricCue
@@ -168,9 +169,44 @@ class DefaultTransitionPlanSelector(
 
         var excluded = excludedRecipeIds
         var lastRefusal: SelectedPlan? = null
-        repeat(3) {
+        repeat(3) { attempt ->
             val req = plannerReq.copy(excludedRecipeIds = excluded)
-            var outcome = PairPlanner.plan(req)
+            val portfolio = PairPlanner.planPortfolio(req, maxCandidates = 3)
+            if (attempt == 0) {
+                runCatching {
+                    val top = portfolio.candidates.joinToString("; ") { c ->
+                        "${c.recipeId}:${c.choreography?.technique?.name ?: "none"}@${c.frozenExitMs}->${c.frozenEntryMs}/${c.overlapDurationMs}ms"
+                    }
+                    AutomixTelemetry.event("mix.plan.trace", mapOf(
+                        "generation" to req.generation,
+                        "outId" to outV3.trackId,
+                        "inId" to inV3.trackId,
+                        "djLevel" to req.djLevel.name,
+                        "mixEnergy" to req.mixEnergy,
+                        "outLevel" to outV3.analysisLevel.name,
+                        "inLevel" to inV3.analysisLevel.name,
+                        "outGridConf" to outV3.gridConfidence,
+                        "inGridConf" to inV3.gridConfidence,
+                        "outBpm" to outV3.bpm,
+                        "inBpm" to inV3.bpm,
+                        "outBeats" to outV3.beatsMs.size,
+                        "inBeats" to inV3.beatsMs.size,
+                        "outSections" to outV3.structure.sections.size,
+                        "inSections" to inV3.structure.sections.size,
+                        "stemsExpected" to req.stemsExpected,
+                        "preferNoStemVariant" to req.preferNoStemVariant,
+                        "recentRecipes" to req.recentRecipeIds.joinToString(","),
+                        "excludedRecipes" to req.excludedRecipeIds.joinToString(","),
+                        "tasteWeights" to req.tasteWeights.entries.joinToString(",") { "${it.key}=${"%.3f".format(java.util.Locale.ROOT, it.value)}" },
+                        "candidates" to top,
+                        "refusal" to (portfolio.refusalDetail ?: ""),
+                    ))
+                }
+            }
+            var outcome: MixOutcome<TransitionPlanV1> = portfolio.winner?.let { MixOutcome.Ok(it) } ?: MixOutcome.Refused(
+                portfolio.refusalReason ?: RefusalReason.CHOREOGRAPHY_UNAVAILABLE,
+                portfolio.refusalDetail ?: "No verified choreography",
+            )
             if (outcome is MixOutcome.Refused && outcome.reason !in setOf(RefusalReason.WAITING_ON_ANALYSIS, RefusalReason.TRACK_TOO_SHORT, RefusalReason.ALBUM_ORDER_EXCLUDED, RefusalReason.HANDOFF_PCM_BEFORE_PROTECTED_EVENT)) {
                 val lastResort = PairPlanner.planLastResortMusicalExit(floorRequest(req))
                 if (lastResort is MixOutcome.Ok) {
