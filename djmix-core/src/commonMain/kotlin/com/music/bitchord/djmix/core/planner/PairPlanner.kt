@@ -37,14 +37,22 @@ object PairPlanner {
         request: PlannerRequest,
         catalog: List<RecipeCatalogEntry> = BuiltInRecipeCatalog.entries,
         maxCandidates: Int = 3,
-    ): TransitionPortfolio {
+    ): TransitionPortfolio = planPortfolioWithTrace(request, catalog, maxCandidates).first
+
+    fun planPortfolioWithTrace(
+        request: PlannerRequest,
+        catalog: List<RecipeCatalogEntry> = BuiltInRecipeCatalog.entries,
+        maxCandidates: Int = 3,
+    ): Pair<TransitionPortfolio, String> {
         val limit = maxCandidates.coerceIn(0, 3)
-        if (limit == 0) return TransitionPortfolio(emptyList())
+        if (limit == 0) return TransitionPortfolio(emptyList()) to ""
         val trace = PlanTrace()
         val generated = ClubEnginePlanner.generateCandidates(request, catalog, trace)
         val candidates = MaestroJointRanker.rank(request, generated.candidates, limit, trace)
-        return if (candidates.isNotEmpty()) TransitionPortfolio(candidates)
-        else generated.copy(candidates = emptyList(), refusalDetail = generated.refusalDetail ?: trace.detail(request))
+        val detail = trace.detail(request)
+        val portfolio = if (candidates.isNotEmpty()) TransitionPortfolio(candidates)
+        else generated.copy(candidates = emptyList(), refusalDetail = generated.refusalDetail ?: detail)
+        return portfolio to detail
     }
 
     /** A dry Club-engine floor at the already chosen musical moment. Never reranks the refused move. */

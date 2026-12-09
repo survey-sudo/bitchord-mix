@@ -436,9 +436,10 @@ internal class NpuAndStemBridge(
 }
 
 /**
- * vc120 phone: CPU SCNet takes 27–36 s per deck against an 18 s compute deadline.
- * Keep CPU separation available to offline/cache consumers, but never start these
- * guaranteed timeouts for live AutoMix. Backend selection is cheap and opens no session.
+ * Any available inference backend (including CPU ORT) can plan live stem moves under the
+ * upgrade ladder: early queue-lane separation warms windows ahead of time, and any stem
+ * miss degrades cleanly to the same recipe dry or the beat-matched floor without failing
+ * closed to Classic. Backend selection is cheap and opens no session.
  */
 internal fun liveStemBackendAvailable(backend: InferenceBackend): Boolean =
-    backend !is CpuOrtBackend && backend.isAvailable()
+    backend.isAvailable()
