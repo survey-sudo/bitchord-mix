@@ -324,6 +324,30 @@ class MixExecutorPolicyAndSafetyTest {
     }
 
     @Test
+    fun adapterReceivesNaturalIntentOnlyForCompletedHandover() {
+        val natural = Adapter()
+        val executor = MixExecutor(natural)
+        try {
+            completeMix(executor)
+            assertEquals(listOf(true), natural.retireNaturalFlags)
+        } finally {
+            executor.close()
+        }
+
+        val interrupted = Adapter()
+        val interruptedExecutor = MixExecutor(interrupted)
+        try {
+            startRunning(interruptedExecutor)
+            interruptedExecutor.dispatch(MixEvent.Tick(11_000L))
+            assertTrue(interruptedExecutor.currentState() is MixState.HandingOver)
+            interruptedExecutor.dispatch(MixEvent.UserSkip)
+            assertEquals(listOf(false), interrupted.retireNaturalFlags)
+        } finally {
+            interruptedExecutor.close()
+        }
+    }
+
+    @Test
     fun armStartAndHandoverExceptionsBecomeFailedStateAndStructuredTelemetry() {
         for (failure in listOf(AdapterFailure.ARM, AdapterFailure.START, AdapterFailure.HANDOVER)) {
             val root = kotlin.io.path.createTempDirectory("mix-effect-failure").toFile()
@@ -416,6 +440,7 @@ class MixExecutorPolicyAndSafetyTest {
         val preparationActions = mutableListOf<String>()
         val arms = mutableListOf<Pair<String, Long>>()
         val disarms = mutableListOf<Pair<String, Long>>()
+        val retireNaturalFlags = mutableListOf<Boolean>()
 
         override fun startPrepare(pair: PairKey, generation: Long, djLevel: DjLevel, positionMs: Long, minExitMs: Long?, preferNoStemVariant: Boolean, excludedRecipeIds: Set<String>) { preparationActions += "start:$generation" }
         override fun cancelPrepare(generation: Long) { preparationActions += "cancel:$generation" }
@@ -430,7 +455,13 @@ class MixExecutorPolicyAndSafetyTest {
         }
         override fun pauseBothInSync(generation: Long, byUser: Boolean) = Unit
         override fun resumeBothInSync(generation: Long) = Unit
-        override fun retireDeck(deck: DeckTarget, generation: Long, preserveSurvivor: Boolean) { preparationActions += "retire:$deck:$generation" }
+        override fun retireDeck(deck: DeckTarget, generation: Long, preserveSurvivor: Boolean) =
+            retireDeck(deck, generation, preserveSurvivor, naturalHandover = false)
+
+        override fun retireDeck(deck: DeckTarget, generation: Long, preserveSurvivor: Boolean, naturalHandover: Boolean) {
+            retireNaturalFlags += naturalHandover
+            preparationActions += "retire:$deck:$generation"
+        }
         override fun completeHandover(planId: String, generation: Long) {
             if (failure == AdapterFailure.HANDOVER) error("handover device rejected")
         }

@@ -117,7 +117,7 @@ interface MixDeckAdapter {
     fun resumeBothInSync(generation: Long)
 
     /** Retires a deck for an interruption or prep cancellation. */
-    fun retireDeck(deck: DeckTarget, generation: Long, preserveSurvivor: Boolean) {}
+    fun retireDeck(deck: DeckTarget, generation: Long, preserveSurvivor: Boolean)
 
     /** Natural completion may use the renderer's exit-gate handover path. */
     fun retireDeck(
