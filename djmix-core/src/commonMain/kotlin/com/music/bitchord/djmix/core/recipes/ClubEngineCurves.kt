@@ -229,6 +229,12 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     private fun low(deck: DeckTarget): Vc109AutomationLane {
         val out = deck == DeckTarget.OUT
         val low = Vc109LaneKind.LR4_LOW_GAIN
+        if (move.sparseBridgeDeck == DeckTarget.IN) {
+            val start = strike - beat / 2
+            return band(low, 0.0 to if (out) 1f else 0f,
+                *exchange(start, strike, if (out) 1f else 0f, if (out) 0f else 1f).toTypedArray(),
+                release to if (out) 0f else 1f)
+        }
         if (phraseBlend) {
             // One bass line at a time: B's bass is held off until the swap, then the two trade
             // over a single beat centred on the strike (B's drop or main section, when it has one).
@@ -724,6 +730,13 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
         val points = mutableListOf(0.0 to if (out) 1f else 0f)
         fun add(time: Double, gain: Float) { points += time.coerceIn(0.0, release) to gain }
         when {
+            move.sparseBridgeDeck == DeckTarget.IN -> {
+                val exchangeStart = maxOf(hold, strike - 2 * beat)
+                val bed = (.48 * 10.0.pow(-move.deckBAutoTrimDb / 20.0)).coerceIn(.25, .65).toFloat()
+                val incoming = ramp(hold, minOf(exchangeStart, hold + 4 * beat), 0f, bed) +
+                    exchange(exchangeStart, strike, bed, 1f)
+                points += if (out) incoming.map { (time, gain) -> time to sqrt((1f - gain * gain).coerceAtLeast(0f)) } else incoming
+            }
             codaEnd != null -> {
                 // Bring B up as backing. Link the faders so A yielding to B doesn't first
                 // double the power over the last syllable. B's level trim is already on the rack.

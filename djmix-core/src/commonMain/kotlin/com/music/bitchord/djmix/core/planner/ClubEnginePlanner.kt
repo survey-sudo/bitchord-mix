@@ -253,7 +253,13 @@ internal object ClubEnginePlanner {
                     }
                 }
             } else emptyList()
-            val placed = straight + extended
+            val bridge = if (sectionHandover && !relaxedAdmission && budget.remaining() > 0) {
+                sparsePhraseBridges(request, context, recipe).mapNotNull { plan ->
+                    if (!budget.tryAcquire()) null else (keys?.qualify(plan) ?: plan).copy(
+                        tasteAdjustment = PairPlanner.tasteAdjustment(request, id))
+                }
+            } else emptyList()
+            val placed = straight + extended + bridge
             if (!relaxedAdmission) {
                 if (placed.isEmpty()) why.reject(technique, "place-null:" + (gates.dominant() ?: "none"))
                 why.gates.add(gates)
@@ -308,6 +314,120 @@ internal object ClubEnginePlanner {
             recipeParams = plan.recipeParams + ("overlapBars" to release.toDouble() / context.outBar),
             choreography = move.copy(outgoingCodaEndMs = (lastSung + frame).coerceAtMost(end) - plan.frozenExitMs,
                 melodySwap = false), acousticVerification = null)
+    }
+
+    /** Let the tracks keep their own clocks when one deck supplies a sparse lead-in or coda.
+     * Anchor on source events, not an arbitrary number of bars followed by a one-beat cut. */
+    private fun sparsePhraseBridges(request: PlannerRequest, context: PlacementContext,
+        recipe: RecipeCatalogEntry): List<TransitionPlanV1> = buildList {
+        val a = context.out
+        val b = context.incoming
+        if (minOf(a.gridConfidence, b.gridConfidence) < TempoBridgePlanner.MIN_BRIDGE_GRID_CONFIDENCE) return@buildList
+        val aBar = context.outBar
+        val bBar = context.incomingBar
+        val aEnd = TrackSignalOps.safeOutEndMs(a)
+        if (aEnd + 550 > minOf(a.durationMs, request.outDecodeRangeMs?.endMs ?: Long.MAX_VALUE)) return@buildList
+        val endSection = TrackSignalOps.sectionAt(a, aEnd) ?: return@buildList
+        if (endSection.type !in setOf(SectionType.OUTRO, SectionType.FADE_OUT, SectionType.INSTRUMENTAL)) return@buildList
+        val exitFloor = maxOf(request.positionMs + TrackSignalOps.MIN_COMMIT_LEAD_MS, request.minExitMs ?: 0,
+            absoluteExitFloor(a), TrackSignalOps.exitFloorMs(a), request.outDecodeRangeMs?.startMs ?: 0)
+        val bBeatSec = 60.0 / b.bpm
+        val trim = (a.loudSectionP90Lufs - b.loudSectionP90Lufs).takeIf { it.isFinite() }?.coerceIn(-9f, 9f) ?: 0f
+        val native = Vc108Choreography(DjTechnique.CLEAN_PHRASE_HANDOVER, deckBAutoTrimDb = trim)
+        val runway = 1000 * maxOf(8 * bBeatSec, native.trimRecoverySeconds(bBeatSec))
+        val label = TrackSignalOps.firstChorusOrDropMs(b) ?: return@buildList
+        if (label !in context.baseInFloor..(context.baseInFloor + context.entryLimit)) return@buildList
+
+        fun addBridge(start: Long, end: Long, entry: Long, hold: Long, strike: Long, sparse: DeckTarget, sungUntil: Long? = null) {
+            val release = end - start
+            if (start < exitFloor || hold !in 0 until strike || strike >= release ||
+                entry < context.baseInFloor || entry + release - hold + runway > context.inEnd ||
+                !TrackSignalOps.entryStrictAllowed(b, entry, false)) return
+            val move = native.copy(sparseBridgeDeck = sparse, outgoingCodaEndMs = sungUntil?.minus(start))
+            add(MusicalEventAlignment.freeze(TransitionPlanV1(
+                planId = "plan-${request.generation}-${recipe.id}-sparse-bridge-$start-$entry",
+                generation = request.generation, outTrackId = a.trackId, inTrackId = b.trackId,
+                outTitle = request.outTitle, inTitle = request.inTitle, djLevel = legacyLevelForEnergy(request.mixEnergy),
+                mixEnergy = request.mixEnergy, geometry = TransitionGeometry.STRAIGHT,
+                frozenExitMs = start, frozenEntryMs = entry, swapDownbeatMs = start + strike,
+                overlapDurationMs = release, barDurationMs = aBar,
+                tempoKnots = listOf(TempoKnot(0, start, a.bpm), TempoKnot(release, end, a.bpm)),
+                recipeId = recipe.id, recipeName = native.technique.displayName, recipeDescription = recipe.description,
+                hasNoStemVariant = true, incomingKeyCamelot = b.keyCamelot,
+                recipeParams = mapOf("clubEngine" to 1.0, "incomingHoldSec" to hold / 1000.0,
+                    "incomingBeatSec" to bBeatSec, "overlapBars" to release.toDouble() / aBar),
+                choreography = move, placementReasons = listOf("Sparse ${sparse.name.lowercase()} phrase bridge"),
+            ), a, b))
+        }
+
+        // A's closing vocal over B's real opening (which may already have a groove).
+        val opening = context.incomingMarks.firstOrNull { it >= context.baseInFloor }
+        val beat = aBar / 4
+        val sung = (aEnd / TrackSignalOps.VOCAL_FRAME_MS * TrackSignalOps.VOCAL_FRAME_MS downTo aEnd - aBar
+            step TrackSignalOps.VOCAL_FRAME_MS).firstOrNull { at ->
+            (TrackSignalOps.vocalAtMs(a, at) ?: 0f) >= TrackSignalOps.VOCAL_MID_LINE_THRESHOLD
+        }
+        if (opening != null && opening <= context.baseInFloor + bBar && sung != null &&
+            (TrackSignalOps.meanVocalInWindow(a, sung - beat, sung) ?: 0f) >= .4f) {
+            val intro = TrackSignalOps.sectionAt(b, opening)?.takeIf { it.type == SectionType.INTRO }
+            val points = context.incomingMarks.filter { it in opening + bBar..minOf(label, opening + 4 * bBar) }
+            for (end in points.asReversed()) {
+                val start = aEnd - (end - opening)
+                val swap = points.lastOrNull { it < end } ?: continue
+                if (intro == null || end > intro.endMs || label - end !in 1..2 * bBar || sung <= start ||
+                    loopVocalEvidence(b, opening, end)?.peak?.let { it < .4f } != true ||
+                    b.lyricSpans.any { it.startMs < end && it.endMs > opening } ||
+                    !sparsePulse(a, start, aEnd, pulseSamples(a, start - 4 * aBar, start).maxOrNull())) continue
+                addBridge(start, aEnd, opening, 0, swap - opening, DeckTarget.OUT,
+                    (sung + TrackSignalOps.VOCAL_FRAME_MS).coerceAtMost(aEnd))
+                break
+            }
+        }
+
+        // B's own buildup previews its groove. A plays through its ending, not the middle of a chorus.
+        val arrival = TrackSignalOps.musicalArrivalAt(b, label)
+        if (context.incomingMarks.none { abs(it - arrival) <= 40 }) return@buildList
+        val pre = TrackSignalOps.sectionAt(b, arrival - bBar)
+        if (pre?.type !in setOf(SectionType.INTRO, SectionType.BUILD, SectionType.PRE_CHORUS, SectionType.BREAKDOWN)) return@buildList
+        // A genuinely instrumental last cadence can land before the final fade to silence.
+        val cadence = a.structure.phrases.lastOrNull { p ->
+            p.confidence >= .65f && p.timeMs in (aEnd - 2 * aBar)..(aEnd - 80) &&
+                TrackSignalOps.sectionAt(a, p.timeMs)?.type in setOf(SectionType.OUTRO, SectionType.INSTRUMENTAL) &&
+                (loopVocalEvidence(a, p.timeMs - aBar, p.timeMs + 80)?.peak ?: 1f) < .4f &&
+                a.lyricSpans.none { it.startMs < p.timeMs + 80 && it.endMs > p.timeMs - aBar }
+        }?.timeMs
+        val strikeSource = cadence ?: (aEnd - 80)
+        if (request.outgoingPhraseAt(strikeSource).exitBlocked) return@buildList
+        val impact = b.bassAt(arrival + 40)?.toFloat()
+        val entries = context.incomingMarks.filter { it >= context.baseInFloor &&
+            arrival - it in (3 * bBar - 40)..(6 * bBar + 40) }.sortedBy { abs(it - (arrival - 4 * bBar)) }
+        for (entry in entries) {
+            if (!sparsePulse(b, entry, arrival, impact)) continue
+            val bStartsAt = strikeSource - (arrival - entry)
+            val start = context.marks.lastOrNull { it <= bStartsAt && it >= exitFloor } ?: continue
+            addBridge(start, strikeSource + 80, entry, bStartsAt - start, strikeSource - start, DeckTarget.IN)
+            if (size >= 3) break
+        }
+    }
+
+    private fun pulseSamples(track: TrackAnalysisV3, from: Long, to: Long): List<Float> {
+        if (track.perBeatSubBassRmsDb.size != track.beatsMs.size) return emptyList()
+        return track.beatsMs.indices.filter { track.beatsMs[it] in from until to }
+            .map { track.perBeatSubBassRmsDb[it] }.filter { it.isFinite() }
+    }
+
+    private fun sparsePulse(track: TrackAnalysisV3, from: Long, to: Long, referenceDb: Float?): Boolean {
+        if (referenceDb == null || referenceDb < -26f) return false
+        val bass = pulseSamples(track, from, to)
+        val measuredEnd = (track.beatsMs.lastOrNull() ?: return false) + TrackSignalOps.beatDurationMs(track)
+        // Some grids stop at the last real beat. Only carry farther across a measured quiet tail.
+        if (to > measuredEnd && (to - measuredEnd > TrackSignalOps.barDurationMs(track) ||
+                (TrackSignalOps.meanEnergyInWindow(track, measuredEnd, to) ?: 1.0) > .45)) return false
+        // Use per-beat evidence, not the section's normalized energy. Isolated fills are fine;
+        // a bass line sustained across the lead-in is not (the low band never has two owners).
+        val ceiling = minOf(-22f, referenceDb - 14f)
+        val strong = bass.map { it > ceiling }
+        return strong.size >= 4 && strong.count { it } <= strong.size / 3 && strong.windowed(3).none { it.all { present -> present } }
     }
 
     internal fun pivot(request: PlannerRequest, plan: TransitionPlanV1, technique: DjTechnique): TransitionPlanV1? {
