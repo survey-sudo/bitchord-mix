@@ -45,8 +45,8 @@ buildscript {
 // Release identity is `<actual upstream version>-mix+<fork iteration>`; the
 // plus sign is literal user-facing identity, not SemVer metadata, so it is
 // never stripped or re-encoded as a space.
-extra["bitchordVersionCode"] = 131
-extra["bitchordVersionName"] = "1.10.1-mix+36"
+extra["bitchordVersionCode"] = 134
+extra["bitchordVersionName"] = "1.10.1-mix+39"
 extra["bitchordUpstreamBase"] = "v1.10.1"
 
 /*
@@ -78,7 +78,7 @@ extra["bitchordUpstreamBase"] = "v1.10.1"
  * the phone compares the watch's installed APK with the one it carries, so a
  * beta watch app shows "Update available" as soon as the phone has the release.
  */
-extra["bitchordBetaSuffix"] = ""
+extra["bitchordBetaSuffix"] = "beta1"
 
 plugins {
     id("com.android.application") version "8.13.1" apply false
