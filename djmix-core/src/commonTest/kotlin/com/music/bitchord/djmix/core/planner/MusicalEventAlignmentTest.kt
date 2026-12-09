@@ -116,6 +116,24 @@ class MusicalEventAlignmentTest {
     }
 
     @Test
+    fun measuredBassAttackPinsBeatOneWhenShortEnergyReadBorrowsNextBin() {
+        val beats = (0..60).map { 1_100L + it * 600 }
+        val downbeat = beats[12]
+        val beatTwo = beats[13]
+        val bass = List(beats.size) { if (it == 12) -10f else if (it == 13) -15f else -32f }
+        val incoming = track("in", 600).copy(durationMs = 48_000, beatsMs = beats,
+            downbeatsMs = beats.filterIndexed { index, _ -> index % 4 == 0 },
+            energyCurve = List(48) { if (it < 9) .55f else .90f },
+            perBeatSubBassRmsDb = bass, structure = SongStructureV3())
+
+        // The 150 ms beat-two window reaches the next 1 s bin; beat one's window doesn't.
+        assertEquals(downbeat, TrackSignalOps.musicalArrivalAt(incoming, downbeat))
+        assertEquals(beatTwo, TrackSignalOps.musicalArrivalAt(incoming.copy(perBeatSubBassRmsDb = emptyList()), downbeat))
+        val strongerLater = bass.toMutableList().apply { this[13] = -9f }
+        assertEquals(beatTwo, TrackSignalOps.musicalArrivalAt(incoming.copy(perBeatSubBassRmsDb = strongerLater), downbeat))
+    }
+
+    @Test
     fun finalGeometryChecksNativeEventIdentityIncludingLoopsAndSourceNudges() {
         val request = PlannerRequest(1, track("out", 650), track("in", 555), djLevel = DjLevel.FESTIVAL,
             positionMs = 120_000, preferNoStemVariant = true)
