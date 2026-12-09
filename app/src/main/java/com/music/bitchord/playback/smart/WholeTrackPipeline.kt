@@ -185,7 +185,7 @@ internal object BoundaryVocalCurve {
 }
 
 /** Per-pass wall timings, including opening/windowed work; never shared between passes. */
-internal class AnalysisStageTimings {
+internal class AnalysisStageTimings(val trackId: String? = null) {
     var decodeMs = 0L
     var melMs = 0L
     var niroviMs = 0L
@@ -246,7 +246,7 @@ internal class WholeTrackPipeline(
                     // deadlock, it only serialises against analysis/prep/stem separation.
                     DjmixHeavyJobLock.withHeavyJobLock(abort) {
                         if (abort()) return@submit null
-                        val decoded = copy.open()?.use { AudioDecoder.decodeRegionStereo(it, from, to, abort) } ?: return@submit null
+                        val decoded = copy.open()?.use { AudioDecoder.decodeRegionStereo(it, from, to, abort = abort) } ?: return@submit null
                         val (pcm, actualStart) = decoded
                         val rate = pcm.sampleRate.toInt()
                         if (abort() || rate < BoundaryVocalCurve.FPS || actualStart < from - 1.0 / rate ||
@@ -288,7 +288,9 @@ internal class WholeTrackPipeline(
         val structRate = TrackFeatures.sampleRate
         val decodeStarted = elapsedNow()
         val source = copy.open() ?: throw java.io.IOException("Analysis source unavailable: $trackId")
-        val decoded = source.use { AudioDecoder.decodeRegion(it, 0.0, effectiveDuration) { shouldAbort() || yieldOrStopped() } }
+        val decoded = source.use {
+            AudioDecoder.decodeRegion(it, 0.0, effectiveDuration, trackId, "whole_analysis") { shouldAbort() || yieldOrStopped() }
+        }
             ?: return WholeTrackAudio()
         val (decodedPcm, actualStart) = decoded
         if (shouldAbort()) return WholeTrackAudio()
@@ -560,7 +562,7 @@ internal class WholeTrackPipeline(
         shouldAbort: () -> Boolean = { false },
     ): WholeTrack {
         val started = elapsedNow()
-        val timings = AnalysisStageTimings()
+        val timings = AnalysisStageTimings(trackId)
         if (shouldAbort()) return WholeTrack(null, aborted = true)
         if (!AutomixModels.isReady()) return WholeTrack(null, aborted = true)
         val copy = copyToRead(trackId, uri, durationSeconds) ?: throw java.io.IOException("Analysis copy unavailable: $trackId")
@@ -859,7 +861,9 @@ internal class WholeTrackPipeline(
         playbackFirst()
         val decodeStarted = elapsedNow()
         val source = openSource() ?: throw java.io.IOException("Analysis region source unavailable")
-        val decoded = source.use { AudioDecoder.decodeRegion(it, startSeconds, endSeconds) { shouldAbort() || yieldOrStopped() } }
+        val decoded = source.use {
+            AudioDecoder.decodeRegion(it, startSeconds, endSeconds, timings?.trackId, "analysis_window") { shouldAbort() || yieldOrStopped() }
+        }
             ?: run {
                 Log.d(TAG, "Region [$startSeconds, $endSeconds) would not open")
                 return null

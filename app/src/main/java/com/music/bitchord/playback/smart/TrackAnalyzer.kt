@@ -1597,7 +1597,9 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         if (shouldAbort()) return baseline
         val copy = headAnalyzer.copyToRead(trackId, analysisUri, baseline.duration) ?: return baseline
         val decoded = runCatching {
-            copy.open()?.use { AudioDecoder.decodeRegion(it, 0.0, baseline.duration) { shouldAbort() || yieldOrStopped() } }
+            copy.open()?.use {
+                AudioDecoder.decodeRegion(it, 0.0, baseline.duration, trackId, "perception") { shouldAbort() || yieldOrStopped() }
+            }
         }.getOrNull() ?: return baseline
         val (decodedPcm, actualStart) = decoded
         // Comb fitting and the per-beat DSP below take global beat timestamps
@@ -2201,7 +2203,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         } ?: return null
         val chosen = SystemClock.elapsedRealtime()
         val bands = copy.open()?.use { source ->
-            MixWaveform.build(source, fromSeconds, toSeconds, bins) { stopped }
+            MixWaveform.build(source, fromSeconds, toSeconds, bins, trackId) { stopped }
         }
         Log.d(
             TAG,

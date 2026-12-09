@@ -105,22 +105,49 @@ object AudioDecoder {
         source: MediaDataSource,
         startSeconds: Double,
         endSeconds: Double,
+        trackId: String? = null,
+        decodeKind: String = "mono_region",
         abort: () -> Boolean = { false },
-    ): Pair<Pcm, Double>? {
-        val chunks = ArrayList<FloatArray>()
-        val decoded = decodeRawFfmpeg(
-            source, startSeconds, endSeconds, abort,
-            onFloatBuffer = { buffer, channels, _ -> chunks += toMonoFloat(buffer, channels) },
-        ) ?: run {
-            if (abort() || Thread.currentThread().isInterrupted) return null
-            chunks.clear()
-            decodeRaw(source, startSeconds, endSeconds, abort) { buffer, info, channels, _ ->
+    ): Pair<Pcm, Double>? = decodeMonoRegion(
+        startSeconds, abort, DecodeTelemetry(trackId, decodeKind, startSeconds, endSeconds),
+        ffmpeg = { attempt, chunks ->
+            decodeRawFfmpeg(source, startSeconds, endSeconds, abort, attempt) { buffer, channels, _ ->
+                chunks += toMonoFloat(buffer, channels)
+            }
+        },
+        mediaCodec = { attempt, chunks ->
+            decodeRaw(source, startSeconds, endSeconds, abort, attempt) { buffer, info, channels, _ ->
                 chunks += toMono(buffer, info, channels)
             }
-        } ?: return null
-        val aligned = alignTimeline(listOf(flatten(chunks)), startSeconds, decoded.second, decoded.first)
-            ?: return null
-        return Pcm(aligned.first.single(), decoded.first) to aligned.second
+        },
+    )
+
+    /** Same accumulator, fallback and alignment for production and the focused routing test. */
+    internal fun decodeMonoRegion(
+        startSeconds: Double,
+        abort: () -> Boolean,
+        telemetry: DecodeTelemetry,
+        ffmpeg: (DecodeTelemetry.Attempt, MutableList<FloatArray>) -> Pair<Double, Double>?,
+        mediaCodec: (DecodeTelemetry.Attempt, MutableList<FloatArray>) -> Pair<Double, Double>?,
+    ): Pair<Pcm, Double>? {
+        val chunks = ArrayList<FloatArray>()
+        try {
+            var attempt = telemetry.begin("ffmpeg", "preferred")
+            val decoded = try { ffmpeg(attempt, chunks) } finally { telemetry.ended(attempt) } ?: run {
+                if (abort() || Thread.currentThread().isInterrupted) return null
+                chunks.clear()
+                attempt = telemetry.begin("mediacodec", "ffmpeg_${attempt.reason}")
+                try { mediaCodec(attempt, chunks) } finally { telemetry.ended(attempt) }
+            } ?: return null
+            telemetry.selected(attempt)
+            val aligned = alignTimeline(listOf(flatten(chunks)), startSeconds, decoded.second, decoded.first)
+                ?: return null
+            val result = Pcm(aligned.first.single(), decoded.first) to aligned.second
+            telemetry.returnedPcm()
+            return result
+        } finally {
+            telemetry.finish()
+        }
     }
 
     /**
@@ -135,6 +162,8 @@ object AudioDecoder {
         source: MediaDataSource,
         startSeconds: Double,
         endSeconds: Double,
+        trackId: String? = null,
+        decodeKind: String = "stereo_region",
         abort: () -> Boolean = { false },
     ): Pair<StereoPcm, Double>? {
         val left = ArrayList<FloatArray>()
@@ -142,20 +171,33 @@ object AudioDecoder {
         if (endSeconds <= startSeconds) return null
         val seekStart = max(0.0, startSeconds - 0.25)
         val decodeEnd = endSeconds + 0.25
-        val decoded = decodeRawFfmpeg(
-            source, seekStart, decodeEnd, abort,
-            onFloatBuffer = { buffer, channels, _ -> toStereoFloat(buffer, channels, left, right) },
-        ) ?: run {
-            if (abort() || Thread.currentThread().isInterrupted) return null
-            left.clear()
-            right.clear()
-            decodeRaw(source, seekStart, decodeEnd, abort) { buffer, info, channels, _ ->
-                toStereo(buffer, info, channels, left, right)
-            }
-        } ?: return null
-        val aligned = alignTimeline(listOf(flatten(left), flatten(right)), startSeconds, decoded.second, decoded.first)
-            ?: return null
-        return StereoPcm(aligned.first[0], aligned.first[1], decoded.first) to aligned.second
+        val telemetry = DecodeTelemetry(trackId, decodeKind, startSeconds, endSeconds)
+        try {
+            var attempt = telemetry.begin("ffmpeg", "preferred")
+            val decoded = try {
+                decodeRawFfmpeg(source, seekStart, decodeEnd, abort, attempt) { buffer, channels, _ ->
+                    toStereoFloat(buffer, channels, left, right)
+                }
+            } finally { telemetry.ended(attempt) } ?: run {
+                if (abort() || Thread.currentThread().isInterrupted) return null
+                left.clear()
+                right.clear()
+                attempt = telemetry.begin("mediacodec", "ffmpeg_${attempt.reason}")
+                try {
+                    decodeRaw(source, seekStart, decodeEnd, abort, attempt) { buffer, info, channels, _ ->
+                        toStereo(buffer, info, channels, left, right)
+                    }
+                } finally { telemetry.ended(attempt) }
+            } ?: return null
+            telemetry.selected(attempt)
+            val aligned = alignTimeline(listOf(flatten(left), flatten(right)), startSeconds, decoded.second, decoded.first)
+                ?: return null
+            val result = StereoPcm(aligned.first[0], aligned.first[1], decoded.first) to aligned.second
+            telemetry.returnedPcm()
+            return result
+        } finally {
+            telemetry.finish()
+        }
     }
 
     /**
@@ -233,11 +275,25 @@ object AudioDecoder {
         startSeconds: Double,
         endSeconds: Double,
         abort: () -> Boolean = { false },
+        trackId: String? = null,
         onChunk: (samples: FloatArray, atSeconds: Double, sampleRate: Int) -> Unit,
-    ): Pair<Double, Double>? =
-        decodeRaw(source, startSeconds, endSeconds, abort) { buffer, info, channels, rate ->
-            onChunk(toMono(buffer, info, channels), info.presentationTimeUs / 1_000_000.0, rate)
+    ): Pair<Double, Double>? {
+        val telemetry = DecodeTelemetry(trackId, "mono_stream", startSeconds, endSeconds)
+        val attempt = telemetry.begin("mediacodec", "stream_mediacodec_only")
+        try {
+            val result = decodeRaw(source, startSeconds, endSeconds, abort, attempt) { buffer, info, channels, rate ->
+                onChunk(toMono(buffer, info, channels), info.presentationTimeUs / 1_000_000.0, rate)
+            }
+            if (result != null) {
+                telemetry.selected(attempt)
+                telemetry.returnedPcm()
+            }
+            return result
+        } finally {
+            telemetry.ended(attempt)
+            telemetry.finish()
         }
+    }
 
     /** Concatenates the decoded chunks into one contiguous buffer. */
     private fun flatten(chunks: List<FloatArray>): FloatArray {
@@ -263,19 +319,24 @@ object AudioDecoder {
         startSeconds: Double,
         endSeconds: Double,
         abort: () -> Boolean,
+        attempt: DecodeTelemetry.Attempt,
         onBuffer: (ByteBuffer, MediaCodec.BufferInfo, Int, Int) -> Unit,
     ): Pair<Double, Double>? {
-        if (endSeconds <= startSeconds) return null
+        if (endSeconds <= startSeconds) {
+            attempt.outcome = "skipped"
+            attempt.reason = "invalid_range"
+            return null
+        }
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
         try {
             extractor.setDataSource(source)
             val trackIndex = (0 until extractor.trackCount).firstOrNull { index ->
                 extractor.getTrackFormat(index).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true
-            } ?: return null
+            } ?: run { attempt.reason = "no_audio_track"; return null }
             extractor.selectTrack(trackIndex)
             val format = extractor.getTrackFormat(trackIndex)
-            val mime = format.getString(MediaFormat.KEY_MIME) ?: return null
+            val mime = format.getString(MediaFormat.KEY_MIME) ?: run { attempt.reason = "missing_mime"; return null }
 
             val startUs = (startSeconds * 1_000_000).toLong()
             val endUs = (endSeconds * 1_000_000).toLong()
@@ -283,7 +344,7 @@ object AudioDecoder {
 
             codec = runCatching { MediaCodec.createDecoderByType(mime) }
                 .onFailure { Log.w(TAG, "No decoder for $mime", it) }
-                .getOrNull() ?: return null
+                .getOrNull() ?: run { attempt.reason = "decoder_unavailable"; return null }
             codec.configure(format, null, null, 0)
             codec.start()
 
@@ -301,7 +362,11 @@ object AudioDecoder {
                 // Poll abort every 32 packets (~640 ms of Opus audio) instead of on every
                 // individual frame to avoid 20,000+ thread-name / lock checks per song.
                 if ((packetCounter++ and 31) == 0) {
-                    if (abort() || Thread.currentThread().isInterrupted) return null
+                    if (abort() || Thread.currentThread().isInterrupted) {
+                        attempt.outcome = "aborted"
+                        attempt.reason = "aborted"
+                        return null
+                    }
                     if (progress.expired(System.nanoTime())) throw DecodeStalledException()
                 }
                 // Every free input slot is filled, and every ready output
@@ -352,6 +417,7 @@ object AudioDecoder {
                                 }
                                 codec.getOutputBuffer(outputIndex)?.let { output ->
                                     onBuffer(output, bufferInfo, outputChannels, outputRate)
+                                    attempt.frames += bufferInfo.size.toLong() / (2L * outputChannels.coerceAtLeast(1))
                                 }
                                 if (bufferInfo.presentationTimeUs > endUs) outputDone = true
                             }
@@ -361,9 +427,19 @@ object AudioDecoder {
                 }
             }
 
-            if (!sawFirstSample || outputRate <= 0) return null
+            if (!sawFirstSample || outputRate <= 0) {
+                attempt.reason = "no_output"
+                return null
+            }
+            attempt.outcome = "decoded"
+            attempt.reason = "decoded"
             return outputRate.toDouble() to actualStartSeconds
         } catch (error: Exception) {
+            attempt.reason = when (error) {
+                is DecodeStalledException -> "stalled"
+                is InterruptedException -> "interrupted"
+                else -> "decode_error"
+            }
             if (error is DecodeStalledException) throw error
             Log.w(TAG, "Region decode failed", error)
             return null
@@ -432,8 +508,8 @@ object AudioDecoder {
 
     /**
      * In-process native FFmpeg decode path (libffmpegJNI.so) for Opus/AAC/MP3/Vorbis/FLAC.
-     * Avoids ~18,000 Android mediaswcodec Binder IPC round-trips per song (~23-46s -> <1s)
-     * and outputs 32-bit float PCM directly. Returns null to fall back cleanly to MediaCodec.
+     * Outputs 32-bit float PCM directly. Returns null to fall back cleanly to MediaCodec;
+     * actual backend selection and elapsed time are recorded per region, not inferred from eligibility.
      */
     @OptIn(UnstableApi::class)
     private fun decodeRawFfmpeg(
@@ -441,22 +517,35 @@ object AudioDecoder {
         startSeconds: Double,
         endSeconds: Double,
         abort: () -> Boolean,
+        attempt: DecodeTelemetry.Attempt,
         onFloatBuffer: (ByteBuffer, Int, Int) -> Unit,
     ): Pair<Double, Double>? {
-        if (endSeconds <= startSeconds) return null
+        if (endSeconds <= startSeconds) {
+            attempt.outcome = "skipped"
+            attempt.reason = "invalid_range"
+            return null
+        }
         val available = runCatching { FfmpegLibrary.isAvailable() }.getOrDefault(false)
-        if (!available) return null
+        if (!available) {
+            attempt.outcome = "skipped"
+            attempt.reason = "library_unavailable"
+            return null
+        }
         val extractor = MediaExtractor()
         var decoder: FfmpegAudioDecoder? = null
         try {
             extractor.setDataSource(source)
             val trackIndex = (0 until extractor.trackCount).firstOrNull { index ->
                 extractor.getTrackFormat(index).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true
-            } ?: return null
+            } ?: run { attempt.reason = "no_audio_track"; return null }
             extractor.selectTrack(trackIndex)
             val format = extractor.getTrackFormat(trackIndex)
-            val mime = format.getString(MediaFormat.KEY_MIME) ?: return null
-            if (!runCatching { FfmpegLibrary.supportsFormat(mime) }.getOrDefault(false)) return null
+            val mime = format.getString(MediaFormat.KEY_MIME) ?: run { attempt.reason = "missing_mime"; return null }
+            if (!runCatching { FfmpegLibrary.supportsFormat(mime) }.getOrDefault(false)) {
+                attempt.outcome = "skipped"
+                attempt.reason = "unsupported_format"
+                return null
+            }
 
             val initData = buildList {
                 for (i in 0..2) {
@@ -470,8 +559,16 @@ object AudioDecoder {
             }
             if ((mime == MimeTypes.AUDIO_OPUS || mime == MimeTypes.AUDIO_AAC ||
                     mime == MimeTypes.AUDIO_ALAC) && initData.isEmpty()
-            ) return null
-            if (mime == MimeTypes.AUDIO_VORBIS && initData.size < 2) return null
+            ) {
+                attempt.outcome = "skipped"
+                attempt.reason = "missing_initialization_data"
+                return null
+            }
+            if (mime == MimeTypes.AUDIO_VORBIS && initData.size < 2) {
+                attempt.outcome = "skipped"
+                attempt.reason = "missing_initialization_data"
+                return null
+            }
 
             val sampleRateHint = format.intOrNull(MediaFormat.KEY_SAMPLE_RATE) ?: 48_000
             val channelCountHint = format.intOrNull(MediaFormat.KEY_CHANNEL_COUNT) ?: 2
@@ -499,7 +596,11 @@ object AudioDecoder {
 
             while (!outputDone) {
                 if ((packetCounter++ and 31) == 0) {
-                    if (abort() || Thread.currentThread().isInterrupted) return null
+                    if (abort() || Thread.currentThread().isInterrupted) {
+                        attempt.outcome = "aborted"
+                        attempt.reason = "aborted"
+                        return null
+                    }
                     if (progress.expired(System.nanoTime())) throw DecodeStalledException()
                 }
                 var progressed = false
@@ -544,7 +645,9 @@ object AudioDecoder {
                                 val ch = decoder.channelCount.takeIf { it > 0 } ?: outputChannels
                                 outputRate = rate
                                 outputChannels = ch
+                                val frames = outData.remaining().toLong() / (4L * ch.coerceAtLeast(1))
                                 onFloatBuffer(outData, ch, rate)
+                                attempt.frames += frames
                                 if (outBuf.timeUs > endUs) outputDone = true
                             }
                         }
@@ -556,9 +659,19 @@ object AudioDecoder {
                     Thread.sleep(1L)
                 }
             }
-            if (!sawFirstSample || outputRate <= 0) return null
+            if (!sawFirstSample || outputRate <= 0) {
+                attempt.reason = "no_output"
+                return null
+            }
+            attempt.outcome = "decoded"
+            attempt.reason = "decoded"
             return outputRate.toDouble() to actualStartSeconds
         } catch (error: Exception) {
+            attempt.reason = when (error) {
+                is DecodeStalledException -> "stalled"
+                is InterruptedException -> "interrupted"
+                else -> "decode_error"
+            }
             if (error is DecodeStalledException) throw error
             Log.w(TAG, "FFmpeg region decode fallback to MediaCodec", error)
             return null

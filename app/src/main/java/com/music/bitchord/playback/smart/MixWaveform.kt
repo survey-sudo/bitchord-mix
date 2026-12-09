@@ -51,6 +51,7 @@ object MixWaveform {
         fromSeconds: Double,
         toSeconds: Double,
         bins: Int,
+        trackId: String? = null,
         abort: () -> Boolean = { false },
     ): Bands? {
         if (bins <= 0 || toSeconds <= fromSeconds) return null
@@ -71,7 +72,7 @@ object MixWaveform {
         // this is skipped whole rather than filtered for nothing.
         val warmFrom = fromSeconds - WARM_UP_SECONDS
         val binsPerSecond = bins / span
-        val decoded = AudioDecoder.streamRegion(BlockBuffered(source), max(0.0, warmFrom), toSeconds, abort) { samples, at, rate ->
+        val decoded = AudioDecoder.streamRegion(BlockBuffered(source), max(0.0, warmFrom), toSeconds, abort, trackId) { samples, at, rate ->
             if (rate <= 0) return@streamRegion
             if (at + samples.size.toDouble() / rate < warmFrom) return@streamRegion
             if (rate != configuredRate) {

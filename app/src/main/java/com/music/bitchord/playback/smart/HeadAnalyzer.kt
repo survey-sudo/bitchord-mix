@@ -203,7 +203,7 @@ internal class HeadAnalyzer(
         rendition: AudioCache.Rendition,
     ): TrackAnalysis? {
         val started = SystemClock.elapsedRealtime()
-        val timings = AnalysisStageTimings()
+        val timings = AnalysisStageTimings(trackId)
         val provenance = captureProvenance(trackId, uri, rendition)
         fun openSource(): MediaDataSource? = cache.renditionDataSource(uri, rendition)
 
