@@ -210,10 +210,13 @@ machine.
 ## Model preference
 
 - Owner's list for new subagents and delegates (2026-12-09, until changed):
-  `claudeAgent/claude-opus-5-5` at `xhigh`, `claudeAgent/claude-sonnet-5-5` at `max`,
-  `acpRegistry_freehand/agentrouter/gpt-6.2-sol`, and
-  `opencode/agentrouter-gemini/gemini-4-neon` at `high` (its highest variant there).
-  Verify the ID and effort with the orchestrator before use.
+  `claudeAgent/claude-sonnet-5-5` at `xhigh`,
+  `acpRegistry_freehand/xingchi-new/gpt-6.1-sol` at `max`, and
+  `opencode/xingchiapi-new/gpt-6.1-sol` at `xhigh`.
+  Use `opencode/opencode/muse-ember-1.1-free` for cheap mechanical tasks (renders,
+  file moves, log pulls); keep the models above for reasoning-heavy work.
+  Verify the ID and effort with the orchestrator before use. Leave delegates
+  already running at the time of this preference change alone.
 - Listening: the owner's ears decide. A model may pre-screen renders only after a
   one-clip probe with known content proves sound reaches it; as of 2026-12-09 no
   delegated model has passed one. Do not run local models, Whisper, or other ASR for
