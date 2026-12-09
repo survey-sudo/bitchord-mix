@@ -327,8 +327,12 @@ internal object ClubEnginePlanner {
         val bBar = context.incomingBar
         val aEnd = TrackSignalOps.safeOutEndMs(a)
         if (aEnd + 550 > minOf(a.durationMs, request.outDecodeRangeMs?.endMs ?: Long.MAX_VALUE)) return@buildList
-        val endSection = TrackSignalOps.sectionAt(a, aEnd) ?: return@buildList
-        if (endSection.type !in setOf(SectionType.OUTRO, SectionType.FADE_OUT, SectionType.INSTRUMENTAL)) return@buildList
+        val endingLabel = TrackSignalOps.sectionAt(a, aEnd)?.type in
+            setOf(SectionType.OUTRO, SectionType.FADE_OUT, SectionType.INSTRUMENTAL)
+        // Section analysis can stop at the last regularly spaced bar, before the closing breath.
+        val measuredEnding = a.structure.sections.lastOrNull()?.endMs?.let { it in aEnd - aBar..aEnd } == true &&
+            a.breathPocketsMs.any { it.startMs in aEnd - aBar / 2..aEnd - 80 && it.endMs >= aEnd }
+        if (!endingLabel && !measuredEnding) return@buildList
         val exitFloor = maxOf(request.positionMs + TrackSignalOps.MIN_COMMIT_LEAD_MS, request.minExitMs ?: 0,
             absoluteExitFloor(a), TrackSignalOps.exitFloorMs(a), request.outDecodeRangeMs?.startMs ?: 0)
         val bBeatSec = 60.0 / b.bpm
@@ -385,10 +389,16 @@ internal object ClubEnginePlanner {
         }
 
         // B's own buildup previews its groove. A plays through its ending, not the middle of a chorus.
-        val arrival = TrackSignalOps.musicalArrivalAt(b, label)
-        if (context.incomingMarks.none { abs(it - arrival) <= 40 }) return@buildList
-        val pre = TrackSignalOps.sectionAt(b, arrival - bBar)
-        if (pre?.type !in setOf(SectionType.INTRO, SectionType.BUILD, SectionType.PRE_CHORUS, SectionType.BREAKDOWN)) return@buildList
+        // A mislabelled chorus can still be a quiet lead-in. Use the first structural peak with a
+        // measured impact; overriding its preceding section label requires continuously weak bass.
+        val earlyDrop = TrackSignalOps.effectiveDrops(b).firstOrNull { it.strength >= .60f }?.timeMs
+        val arrival = listOfNotNull(label, earlyDrop).distinct().asSequence()
+            .map { TrackSignalOps.musicalArrivalAt(b, it) }
+            .firstOrNull { at -> at in context.baseInFloor..(context.baseInFloor + context.entryLimit) &&
+                context.incomingMarks.any { abs(it - at) <= 40 } && (b.bassAt(at + 40) ?: -120.0) >= -26.0 }
+            ?: return@buildList
+        val leadInLabel = TrackSignalOps.sectionAt(b, arrival - bBar)?.type in
+            setOf(SectionType.INTRO, SectionType.BUILD, SectionType.PRE_CHORUS, SectionType.BREAKDOWN)
         // A genuinely instrumental last cadence can land before the final fade to silence.
         val cadence = a.structure.phrases.lastOrNull { p ->
             p.confidence >= .65f && p.timeMs in (aEnd - 2 * aBar)..(aEnd - 80) &&
@@ -396,16 +406,21 @@ internal object ClubEnginePlanner {
                 (loopVocalEvidence(a, p.timeMs - aBar, p.timeMs + 80)?.peak ?: 1f) < .4f &&
                 a.lyricSpans.none { it.startMs < p.timeMs + 80 && it.endMs > p.timeMs - aBar }
         }?.timeMs
-        val strikeSource = cadence ?: (aEnd - 80)
-        if (request.outgoingPhraseAt(strikeSource).exitBlocked) return@buildList
+        // If the last line spans the nominal strike, wait for the first clear frame. There
+        // is still real PCM for the closing send, but no reason to cut the line 80 ms early.
+        val frame = TrackSignalOps.VOCAL_FRAME_MS
+        val strikeSource = cadence ?: ((aEnd - 80)..(aEnd - frame) step frame)
+            .firstOrNull { !request.outgoingPhraseAt(it).exitBlocked } ?: return@buildList
+        if (cadence != null && request.outgoingPhraseAt(strikeSource).exitBlocked) return@buildList
+        val releaseSource = cadence?.plus(80) ?: aEnd
         val impact = b.bassAt(arrival + 40)?.toFloat()
         val entries = context.incomingMarks.filter { it >= context.baseInFloor &&
             arrival - it in (3 * bBar - 40)..(6 * bBar + 40) }.sortedBy { abs(it - (arrival - 4 * bBar)) }
         for (entry in entries) {
-            if (!sparsePulse(b, entry, arrival, impact)) continue
+            if (!sparsePulse(b, entry, arrival, impact, allowFills = leadInLabel)) continue
             val bStartsAt = strikeSource - (arrival - entry)
             val start = context.marks.lastOrNull { it <= bStartsAt && it >= exitFloor } ?: continue
-            addBridge(start, strikeSource + 80, entry, bStartsAt - start, strikeSource - start, DeckTarget.IN)
+            addBridge(start, releaseSource, entry, bStartsAt - start, strikeSource - start, DeckTarget.IN)
             if (size >= 3) break
         }
     }
@@ -416,7 +431,8 @@ internal object ClubEnginePlanner {
             .map { track.perBeatSubBassRmsDb[it] }.filter { it.isFinite() }
     }
 
-    private fun sparsePulse(track: TrackAnalysisV3, from: Long, to: Long, referenceDb: Float?): Boolean {
+    private fun sparsePulse(track: TrackAnalysisV3, from: Long, to: Long, referenceDb: Float?,
+        allowFills: Boolean = true): Boolean {
         if (referenceDb == null || referenceDb < -26f) return false
         val bass = pulseSamples(track, from, to)
         val measuredEnd = (track.beatsMs.lastOrNull() ?: return false) + TrackSignalOps.beatDurationMs(track)
@@ -427,7 +443,8 @@ internal object ClubEnginePlanner {
         // a bass line sustained across the lead-in is not (the low band never has two owners).
         val ceiling = minOf(-22f, referenceDb - 14f)
         val strong = bass.map { it > ceiling }
-        return strong.size >= 4 && strong.count { it } <= strong.size / 3 && strong.windowed(3).none { it.all { present -> present } }
+        return strong.size >= 4 && if (!allowFills) strong.none { it }
+            else strong.count { it } <= strong.size / 3 && strong.windowed(3).none { it.all { present -> present } }
     }
 
     internal fun pivot(request: PlannerRequest, plan: TransitionPlanV1, technique: DjTechnique): TransitionPlanV1? {
