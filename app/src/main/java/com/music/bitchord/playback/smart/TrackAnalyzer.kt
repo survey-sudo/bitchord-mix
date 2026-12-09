@@ -1310,7 +1310,15 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         val urgentPass1 = !usableComplete
         try { pool.execute {
             urgentPass1Thread.set(urgentPass1)
-            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
+            // Keep foreground pair analysis out of Android's throttled bg cgroup (where
+            // 9,000 MediaCodec Opus Binder IPC round-trips stall to 16-20s), while staying
+            // below default UI/audio priorities and yielding on AudioCriticalWindow.
+            val workerPriority = if (!lookahead && !requireFull) {
+                Process.THREAD_PRIORITY_LESS_FAVORABLE
+            } else {
+                Process.THREAD_PRIORITY_BACKGROUND
+            }
+            runCatching { Process.setThreadPriority(workerPriority) }
             val abort = {
                 released || stopped || !running.isCurrent(work) || Thread.currentThread().isInterrupted ||
                     (requireFull && backgroundActive?.invoke() != true) ||

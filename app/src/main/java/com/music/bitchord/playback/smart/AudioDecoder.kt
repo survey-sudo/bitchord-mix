@@ -273,16 +273,16 @@ object AudioDecoder {
             var sawFirstSample = false
             var inputDone = false
             var outputDone = false
+            var packetCounter = 0
             val progress = DecodeProgressDeadline(System.nanoTime())
 
             while (!outputDone) {
-                // Polled at the top of the loop rather than only around the
-                // model passes that follow: everything decoded so far goes with
-                // it, and on a long track that is most of what the analysis
-                // costs in both time and heap. `finally` still tears the codec
-                // and extractor down.
-                if (abort() || Thread.currentThread().isInterrupted) return null
-                if (progress.expired(System.nanoTime())) throw DecodeStalledException()
+                // Poll abort every 32 packets (~640 ms of Opus audio) instead of on every
+                // individual frame to avoid 20,000+ thread-name / lock checks per song.
+                if ((packetCounter++ and 31) == 0) {
+                    if (abort() || Thread.currentThread().isInterrupted) return null
+                    if (progress.expired(System.nanoTime())) throw DecodeStalledException()
+                }
                 // Every free input slot is filled, and every ready output
                 // drained, before anything waits. Feeding one packet and then
                 // blocking for its frame left the loop waiting on the codec's
@@ -291,7 +291,6 @@ object AudioDecoder {
                 // neither side could move.
                 var progressed = false
                 while (!inputDone) {
-                    if (abort() || Thread.currentThread().isInterrupted) return null
                     val inputIndex = codec.dequeueInputBuffer(0L)
                     if (inputIndex < 0) break
                     val inputBuffer = codec.getInputBuffer(inputIndex) ?: break
@@ -310,8 +309,6 @@ object AudioDecoder {
 
                 var timeout = if (progressed) 0L else TIMEOUT_US
                 while (!outputDone) {
-                    if (abort() || Thread.currentThread().isInterrupted) return null
-                    if (progress.expired(System.nanoTime())) throw DecodeStalledException()
                     val outputIndex = codec.dequeueOutputBuffer(bufferInfo, timeout)
                     if (outputIndex == MediaCodec.INFO_TRY_AGAIN_LATER) break
                     timeout = 0L

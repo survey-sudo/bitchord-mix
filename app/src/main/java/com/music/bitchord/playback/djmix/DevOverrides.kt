@@ -1,0 +1,70 @@
+package com.music.bitchord.playback.djmix
+
+import com.music.bitchord.BuildConfig
+import org.json.JSONObject
+import java.io.File
+
+/**
+ * Debug-only live tuning overrides read from `/sdcard/Android/data/<pkg>/files/dev_overrides.json`
+ * (or the app's external files dir when registered). Lets developers iterate on numeric/policy
+ * parameters via `adb push` in <1s without rebuilding a 100 MB APK.
+ *
+ * Strictly no-op in release builds (`BuildConfig.DEBUG == false`) and lock-free on the audio thread.
+ */
+object DevOverrides {
+    data class Snapshot(
+        val spliceOffsetFrames: Long = 0L,
+        val forceMixEnergy: Int? = null,
+        val stemsEnabledOverride: Boolean? = null,
+    )
+
+    @Volatile private var dir: File? = null
+    @Volatile private var lastMtime: Long = -1L
+    @Volatile private var lastCheckedMs: Long = 0L
+    @Volatile private var cached: Snapshot = Snapshot()
+
+    fun init(externalFilesDir: File?) {
+        if (!BuildConfig.DEBUG) return
+        dir = externalFilesDir
+        refreshIfNeeded(force = true)
+    }
+
+    /** Audio-thread safe: reads only a volatile snapshot, never touches disk. */
+    fun spliceOffsetFrames(): Long = if (BuildConfig.DEBUG) cached.spliceOffsetFrames else 0L
+
+    fun snapshot(): Snapshot {
+        if (!BuildConfig.DEBUG) return Snapshot()
+        refreshIfNeeded(force = false)
+        return cached
+    }
+
+    private fun refreshIfNeeded(force: Boolean) {
+        val base = dir ?: return
+        val now = System.currentTimeMillis()
+        if (!force && now - lastCheckedMs < 1_000L) return
+        lastCheckedMs = now
+        val file = File(base, "dev_overrides.json")
+        if (!file.exists()) {
+            if (lastMtime != 0L) {
+                lastMtime = 0L
+                cached = Snapshot()
+            }
+            return
+        }
+        val mtime = file.lastModified()
+        if (!force && mtime == lastMtime) return
+        lastMtime = mtime
+        runCatching {
+            val json = JSONObject(file.readText())
+            cached = Snapshot(
+                spliceOffsetFrames = json.optLong("spliceOffsetFrames", 0L).coerceIn(-4800L, 4800L),
+                forceMixEnergy = if (json.has("forceMixEnergy") && !json.isNull("forceMixEnergy")) {
+                    json.optInt("forceMixEnergy").coerceIn(0, 100)
+                } else null,
+                stemsEnabledOverride = if (json.has("stemsEnabled") && !json.isNull("stemsEnabled")) {
+                    json.optBoolean("stemsEnabled")
+                } else null,
+            )
+        }
+    }
+}
