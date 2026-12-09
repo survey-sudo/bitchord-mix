@@ -302,21 +302,23 @@ class LoopMixPort {
     /**
      * The lag (frames, positive: the deck late) at which the deck's pre-roll
      * best matches the song it takes over from, and the correlation there.
+     * Uses coarse-to-fine search up to ±80 ms (3840 frames at 48 kHz) so Opus
+     * pre-skip / seek pre-roll offsets beyond 20 ms are still resolved accurately.
      * Null before the capture, or for silence.
      */
-    fun spliceLag(maxLag: Int = 960): Pair<Int, Double>? {
+    fun spliceLag(maxLag: Int = 3840): Pair<Int, Double>? {
         if (!spliceCaptured) return null
         val start = spliceCaptureStart
-        var best = 0
-        var bestScore = Double.NEGATIVE_INFINITY
-        var bestNorm = 0.0
-        for (lag in -maxLag..maxLag) {
+        val effectiveMaxLag = maxLag.coerceAtMost(SPLICE_CAPTURE - start - 256)
+        if (effectiveMaxLag < 0) return null
+
+        fun scoreAt(lag: Int): Double {
+            val from = start + maxOf(0, -lag)
+            val to = minOf(SPLICE_CAPTURE, SPLICE_CAPTURE - lag)
+            if (to - from < 256) return Double.NEGATIVE_INFINITY
             var dot = 0.0
             var song = 0.0
             var deck = 0.0
-            val from = start + maxOf(0, -lag)
-            val to = minOf(SPLICE_CAPTURE, SPLICE_CAPTURE - lag)
-            if (to - from < 256) continue
             for (i in from until to) {
                 val a = spliceSong[i].toDouble()
                 val b = spliceDeck[i + lag].toDouble()
@@ -325,13 +327,34 @@ class LoopMixPort {
                 deck += b * b
             }
             val norm = kotlin.math.sqrt(song * deck)
-            if (norm > 0 && dot / norm > bestScore) {
-                bestScore = dot / norm
+            return if (norm > 0.0) dot / norm else Double.NEGATIVE_INFINITY
+        }
+
+        // Coarse pass (step 4) across the full ±maxLag range, then refine around the top peaks.
+        val step = if (effectiveMaxLag > 512) 4 else 1
+        var best = 0
+        var bestScore = Double.NEGATIVE_INFINITY
+        var lag = -effectiveMaxLag
+        while (lag <= effectiveMaxLag) {
+            val s = scoreAt(lag)
+            if (s > bestScore) {
+                bestScore = s
                 best = lag
-                bestNorm = norm
+            }
+            lag += step
+        }
+        if (step > 1 && bestScore.isFinite()) {
+            val lo = (best - step * 2).coerceAtLeast(-effectiveMaxLag)
+            val hi = (best + step * 2).coerceAtMost(effectiveMaxLag)
+            for (fine in lo..hi) {
+                val s = scoreAt(fine)
+                if (s > bestScore) {
+                    bestScore = s
+                    best = fine
+                }
             }
         }
-        return if (bestNorm > 0) best to bestScore else null
+        return if (bestScore.isFinite()) best to bestScore else null
     }
 
     companion object {

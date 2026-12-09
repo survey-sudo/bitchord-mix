@@ -2169,6 +2169,7 @@ class PlaybackService : MediaLibraryService() {
 
         // FORK-HOOK(service-wiring): initialize AutomixTelemetry + v2 controller wiring
         AutomixTelemetry.init(this)
+        com.music.bitchord.playback.djmix.DevOverrides.init(getExternalFilesDir(null))
         // FORK-HOOK(djmix-queue-worker): TrackAnalyzer is the QueuePrepDelegate (ensureFullAnalysis).
         QueuePrepRegistry.delegate = trackAnalyzer.queuePrepDelegate
         val controller = createCrossfadeController()

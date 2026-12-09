@@ -133,6 +133,9 @@ class DefaultTransitionPlanSelector(
         val outV3 = toV3ForPlanner(input.outTrack.id, outA, PhraseMaps.get(input.outTrack.id), input.outSongMap, outDur)
         val inV3 = toV3ForPlanner(input.inTrack.id, inA, PhraseMaps.get(input.inTrack.id), input.inSongMap, inDur)
         val positionMs = (input.positionSec * 1000.0).roundToLong().coerceAtLeast(0L)
+        val devOverrides = DevOverrides.snapshot()
+        val effectiveMixEnergy = devOverrides.forceMixEnergy ?: input.mixEnergy
+        val effectiveStemsExpected = devOverrides.stemsEnabledOverride ?: input.stemsExpected
         val plannerReq = PlannerRequest(
             generation = input.machineGeneration.coerceAtLeast(0L),
             outTrack = outV3,
@@ -140,14 +143,14 @@ class DefaultTransitionPlanSelector(
             outTitle = input.outTrack.title,
             inTitle = input.inTrack.title,
             djLevel = toCoreDjLevel(input.djLevel),
-            mixEnergy = input.mixEnergy,
+            mixEnergy = effectiveMixEnergy,
             positionMs = positionMs,
             minExitMs = input.minExitMs,
             recentRecipeIds = input.recentRecipeIds,
             transitionsSinceLastAbrupt = input.transitionsSinceLastAbrupt,
             excludedRecipeIds = excludedRecipeIds,
-            preferNoStemVariant = input.preferNoStemVariant || !input.stemsExpected,
-            stemsExpected = input.stemsExpected,
+            preferNoStemVariant = input.preferNoStemVariant || !effectiveStemsExpected,
+            stemsExpected = effectiveStemsExpected,
             tasteWeights = input.tasteWeights,
             outDecodeRangeMs = input.outDecodeRangeMs,
             inDecodeRangeMs = input.inDecodeRangeMs,

@@ -669,7 +669,8 @@ class PrecisionAudioSink(
         // The renderer's output runs arm.latencyFrames behind the frame it is
         // asked for, so it is asked that far ahead of the sink: sink frame S
         // then carries the deck's sample S, in step with the song's own.
-        val renderStart = start + arm.latencyFrames
+        val renderStart = start + arm.latencyFrames +
+            com.music.bitchord.playback.djmix.DevOverrides.spliceOffsetFrames()
         if (renderStart + frames <= arm.firstFrame) return false
         if (!loopRendering && renderStart > arm.firstFrame + frames) {
             // Armed too late to pre-roll the decks: no splice at all, rather than a cut.
