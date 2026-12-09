@@ -785,7 +785,7 @@ object RecipeInterpreter {
         val splitSweep = move.technique == DjTechnique.SPLIT_MID_SWEEP
         val wash = !splitSweep && (move.harmonicWash || tension)
         val split = move.technique == DjTechnique.SPLIT_MID_SWEEP || move.melodySwap
-        val echo = wash || vocalFinish != null || loopRide || technique == DjTechnique.ACAPELLA_RIDE ||
+        val echo = wash || vocalFinish != null || curves?.codaEnd != null || loopRide || technique == DjTechnique.ACAPELLA_RIDE ||
             technique == DjTechnique.HOOK_INTERPOLATION_TEASE
         val hall = wash
         val releaseFrame = frame(releaseSec)
@@ -1058,7 +1058,7 @@ object RecipeInterpreter {
                 for (kind in listOf(EnvelopeKind.ECHO_SEND, EnvelopeKind.REVERB_SEND)) {
                     val enabled = if (kind == EnvelopeKind.ECHO_SEND) rack.outgoing.echoReturn > 0 else rack.outgoing.hallReturn > 0
                     if (!enabled) continue
-                    lanes[DeckTarget.OUT to kind] = if (curves?.landingTail == true) curves.landingSend(kind) else if (catalogDrop) {
+                    lanes[DeckTarget.OUT to kind] = if (curves != null && (curves.landingTail || curves.codaEnd != null)) curves.landingSend(kind) else if (catalogDrop) {
                         catalogDropSend(kind)
                     } else {
                         val start = if (synthesizeFaders) (ctx.sSec - ctx.beatSec * .5).coerceIn(0.0, stop * .7) else 0.0

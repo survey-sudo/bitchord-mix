@@ -32,6 +32,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     val beat = plan.barDurationMs / 4000.0
     val hold = plan.recipeParams["incomingHoldSec"] ?: approach
     private val duration = release - approach
+    val codaEnd = move.outgoingCodaEndMs?.let { it / 1000.0 }?.takeIf { it > approach && it <= release }
     // signatureMove groups history only. These gestures now have their own audio.
     private val technique = if (move.technique in setOf(DjTechnique.BASS_TRADE, DjTechnique.HARMONIC_RISER))
         move.technique else move.technique.signatureMove
@@ -450,6 +451,10 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
             return band(kind, 0.0 to from, *swapPoints(center, 1.0, from, to).toTypedArray(), release to end)
         }
         if (phraseBlend) return phraseBlendBands(deck)
+        if (codaEnd != null) return listOf(low(deck),
+            band(Vc109LaneKind.LR4_LOW_MID_GAIN, 0.0 to 1f, release to 1f),
+            band(Vc109LaneKind.LR4_HIGH_MID_GAIN, 0.0 to 1f, release to 1f),
+            band(Vc109LaneKind.LR4_AIR_GAIN, 0.0 to 1f, release to 1f))
         if (bed || technique == DjTechnique.BASS_TRADE || technique == DjTechnique.GROOVE_TRADE) {
             // vc94 S2/C1/C4: one low-band handover; the retained body retires after it.
             // C1's dry tier carves the midrange while the stem tier exchanges instruments.
@@ -621,6 +626,13 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     }
 
     fun landingSend(kind: EnvelopeKind): EnvelopeLane {
+        if (codaEnd != null) {
+            val start = maxOf(approach, codaEnd - 2 * beat)
+            val peak = (codaEnd - beat / 2).coerceAtLeast(start)
+            val points = (listOf(0.0 to 0f) + ramp(start, peak, 0f, .72f) +
+                ramp(peak, codaEnd, .72f, .55f) + ramp(codaEnd, release, .55f, 0f)).toMap()
+            return EnvelopeLane(DeckTarget.OUT, kind, points.keys.toList(), points.values.toList())
+        }
         if (nativeBridge) {
             // Throw A's last three beats into the echo and hall THROUGH the strike and close them at the
             // release; the returns keep ringing after the send shuts, carrying A's tail over the tempo jump.
@@ -712,6 +724,15 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
         val points = mutableListOf(0.0 to if (out) 1f else 0f)
         fun add(time: Double, gain: Float) { points += time.coerceIn(0.0, release) to gain }
         when {
+            codaEnd != null -> {
+                // Bring B up as backing. Link the faders so A yielding to B doesn't first
+                // double the power over the last syllable. B's level trim is already on the rack.
+                val rise = maxOf(hold, codaEnd - 2 * beat)
+                val bedGain = (.42 * 10.0.pow(-move.deckBAutoTrimDb / 20.0)).coerceIn(.16, .55).toFloat()
+                val incoming = ramp(hold, minOf(rise, hold + 4 * beat), 0f, bedGain) +
+                    exchange(rise, release, bedGain, 1f)
+                points += if (out) incoming.map { (time, gain) -> time to sqrt((1f - gain * gain).coerceAtLeast(0f)) } else incoming
+            }
             bed || technique == DjTechnique.BASS_TRADE || technique == DjTechnique.GROOVE_TRADE || harmonicRiser -> {
                 // Port the vc94 recipe gains, with a continuous ownership exchange at release.
                 val end = when {

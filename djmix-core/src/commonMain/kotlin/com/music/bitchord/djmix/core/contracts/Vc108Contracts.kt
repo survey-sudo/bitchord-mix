@@ -146,6 +146,8 @@ data class Vc108Choreography(
     val incomingLoopLowPassHz: Float = 450f,
     /** Exact source clock for straight shared-glide blends; null preserves legacy loop/ratio timing. */
     val blendTempoClock: BlendTempoClock? = null,
+    /** End of A's final sung phrase on the mix clock, when B's instrumental intro carries it. */
+    val outgoingCodaEndMs: Long? = null,
 ) {
     val family: DjArchetypeFamily get() = technique.family
 

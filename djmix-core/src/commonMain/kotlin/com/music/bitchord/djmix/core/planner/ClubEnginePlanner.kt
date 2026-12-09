@@ -158,7 +158,8 @@ internal object ClubEnginePlanner {
         val why = trace ?: PlanTrace()
         val keys = LayeringHarmony.forPair(request)
         val grid = minOf(out.gridConfidence, incoming.gridConfidence)
-        val glide = TempoBridgePlanner.sharedGlide(out.bpm, incoming.bpm).takeIf { grid >= MIN_BLEND_GRID_CONFIDENCE }
+        val sharedGlide = TempoBridgePlanner.sharedGlide(out.bpm, incoming.bpm)
+        val glide = sharedGlide.takeIf { grid >= MIN_BLEND_GRID_CONFIDENCE }
         val fading = fadingStart(out)
         if (!out.isUsable || !incoming.isUsable) return TransitionPortfolio(emptyList(), RefusalReason.WAITING_ON_ANALYSIS)
         val earliestExit = maxOf(request.positionMs + TrackSignalOps.MIN_COMMIT_LEAD_MS, request.minExitMs ?: 0,
@@ -193,6 +194,7 @@ internal object ClubEnginePlanner {
             addAll(arrivalMoves)
             add(DjTechnique.LOOP_ROLL_DROP_SLAM)
             add(DjTechnique.HARMONIC_RISER)
+            if (sharedGlide == null) add(DjTechnique.CLEAN_PHRASE_HANDOVER)
         }.take(MAX_TECHNIQUES)
         val context = PlacementContext(request, fading)
         val budget = SearchBudget(searchStats)
@@ -209,7 +211,9 @@ internal object ClubEnginePlanner {
             ForbiddenFxGuard.transitionRefusal(id, technique)?.let {
                 return@flatMap if (relaxedAdmission) emptyList() else why.skip(technique, "guard:" + it.substringBefore(':'))
             }
+            val sectionHandover = technique == DjTechnique.CLEAN_PHRASE_HANDOVER
             val move = when {
+                sectionHandover -> Vc108Choreography(technique)
                 technique == ratio?.technique -> ratio.copy(nativeDrop = true, harmonicWash = true)
                 glide != null -> Vc108Choreography(technique, glide.outgoingRate, approachSeconds = glide.approachSeconds,
                     incomingRate = glide.incomingRate, tempoGlide = glide, beatMatched = true,
@@ -222,13 +226,15 @@ internal object ClubEnginePlanner {
                 for (attempt in 0 until 3) {
                     if (budget.remaining() <= 0) break
                     val plan = place(request, recipe, move, context, rejected, compact = false,
-                        gates = gates, budget = budget, relaxedAdmission = relaxedAdmission)
+                        gates = gates, budget = budget, relaxedAdmission = relaxedAdmission, sectionHandover = sectionHandover)
                         ?: place(request, recipe, move, context, rejected, compact = true,
-                            gates = gates, budget = budget, relaxedAdmission = relaxedAdmission)
+                            gates = gates, budget = budget, relaxedAdmission = relaxedAdmission, sectionHandover = sectionHandover)
                         ?: break
                     rejected += plan.frozenExitMs to plan.frozenEntryMs
                     val qualified = keys?.qualify(plan) ?: plan
-                    add(qualified.copy(tasteAdjustment = PairPlanner.tasteAdjustment(request, id)))
+                    val placed = qualified.copy(tasteAdjustment = PairPlanner.tasteAdjustment(request, id))
+                    add(placed)
+                    if (sectionHandover) vocalCodaOverIntro(request, context, placed)?.let { add(it) }
                 }
             }
             val extended = if (!relaxedAdmission && context.canExtendRadioEditLoops &&
@@ -269,6 +275,41 @@ internal object ClubEnginePlanner {
 
     private fun absoluteExitFloor(track: TrackAnalysisV3): Long = (TrackSignalOps.safeOutEndMs(track) * .62).toLong()
 
+    /** An instrumental outro label can end before a final sung line. Keep the piano entrance
+     * and the planned bass exchange; offer the natural ending as a second possible release. */
+    private fun vocalCodaOverIntro(request: PlannerRequest, context: PlacementContext, plan: TransitionPlanV1): TransitionPlanV1? {
+        val move = plan.choreography ?: return null
+        if (move.outgoingLoopStartSec != null || move.incomingLoopStartSec != null || move.bedCarry != null) return null
+        val out = context.out
+        val incoming = context.incoming
+        val shortEnd = plan.frozenExitMs + plan.overlapDurationMs
+        val end = TrackSignalOps.safeOutEndMs(out)
+        if (end - shortEnd !in context.outBar / 4..4 * context.outBar) return null
+        // The deck may read past the audible ending while its send decays. Reserve physical PCM.
+        if (end + 550 > minOf(out.durationMs, request.outDecodeRangeMs?.endMs ?: Long.MAX_VALUE)) return null
+        val release = end - plan.frozenExitMs
+        val pianoEnd = plan.frozenEntryMs + release
+        val inBeatSec = plan.recipeParams.getValue("incomingBeatSec")
+        if (pianoEnd + 1000 * maxOf(8 * inBeatSec, move.trimRecoverySeconds(inBeatSec)) > context.inEnd) return null
+        val backing = loopVocalEvidence(incoming, plan.frozenEntryMs, pianoEnd) ?: return null
+        if (backing.peak >= .4f || incoming.lyricSpans.any { it.startMs < pianoEnd && it.endMs > plan.frozenEntryMs }) return null
+
+        val tail = loopVocalEvidence(out, shortEnd, end) ?: return null
+        if (tail.peak < TrackSignalOps.VOCAL_MID_LINE_THRESHOLD) return null
+        val frame = TrackSignalOps.VOCAL_FRAME_MS
+        val lastSung = (end / frame * frame downTo shortEnd step frame).firstOrNull { at ->
+            (TrackSignalOps.vocalAtMs(out, at) ?: 0f) >= TrackSignalOps.VOCAL_MID_LINE_THRESHOLD
+        } ?: return null
+        val precedingBeat = TrackSignalOps.meanVocalInWindow(out, lastSung - context.outBar / 4, lastSung)
+        if (precedingBeat == null || precedingBeat < .4f || end - lastSung > context.outBar) return null
+
+        return plan.copy(planId = "${plan.planId}-coda", overlapDurationMs = release,
+            tempoKnots = listOf(plan.tempoKnots.first(), TempoKnot(release, end, out.bpm)),
+            recipeParams = plan.recipeParams + ("overlapBars" to release.toDouble() / context.outBar),
+            choreography = move.copy(outgoingCodaEndMs = (lastSung + frame).coerceAtMost(end) - plan.frozenExitMs,
+                melodySwap = false), acousticVerification = null)
+    }
+
     internal fun pivot(request: PlannerRequest, plan: TransitionPlanV1, technique: DjTechnique): TransitionPlanV1? {
         val id = technique.trueDjRecipeId
         val recipe = BuiltInRecipeCatalog.byId(id) ?: return null
@@ -298,6 +339,7 @@ internal object ClubEnginePlanner {
         extendLoops: Boolean = false,
         relaxedAdmission: Boolean = false,
         budget: SearchBudget = SearchBudget(null),
+        sectionHandover: Boolean = false,
     ): TransitionPlanV1? {
         // A pivot may hand us an already frozen blend. Reconstruct its legacy
         // seed from the track tempos; dividing its endpoint rates would square
@@ -402,8 +444,11 @@ internal object ClubEnginePlanner {
         val maxBars = if (phraseBlend || move.technique in setOf(DjTechnique.STAGGERED_STEM_SHUFFLE,
                 DjTechnique.LOOP_EXTEND_RIDE, DjTechnique.INSTRUMENTAL_BED, DjTechnique.GROOVE_TRADE)) 16 else 8
         val longest = if (openingTeaser != null && move.nativeDrop) minOf(maxBars, 8) else maxBars
-        val lengths = if (extendLoops) listOf(longest, 8).distinct()
-        else listOf(longest, 8, 4).distinct() + if (compact) listOf(2, 1) else emptyList()
+        val lengths = when {
+            sectionHandover -> if (compact) listOf(2, 1) else listOf(4, 2)
+            extendLoops -> listOf(longest, 8).distinct()
+            else -> listOf(longest, 8, 4).distinct() + if (compact) listOf(2, 1) else emptyList()
+        }
         val modeCap = if (compact) COMPACT_PLACEMENTS_PER_MODE else NORMAL_PLACEMENTS_PER_MODE
         var checksInMode = 0
 
@@ -535,7 +580,13 @@ internal object ClubEnginePlanner {
 
             val energeticCues by lazy(LazyThreadSafetyMode.NONE) { cuesForExit(energeticExit = true) }
             val calmCues by lazy(LazyThreadSafetyMode.NONE) { cuesForExit(energeticExit = false) }
-            if (energeticCues.isEmpty() && (!hasGrooveSplit || calmCues.isEmpty())) {
+            val introCues = if (sectionHandover) calmCues.filter { cue ->
+                val section = TrackSignalOps.sectionAt(incoming, cue)
+                section != null && section.type == SectionType.INTRO && cue + incomingAdvance <= section.endMs
+            }.sorted() else emptyList()
+            val missingCues = if (sectionHandover) introCues.isEmpty() else
+                energeticCues.isEmpty() && (!hasGrooveSplit || calmCues.isEmpty())
+            if (missingCues) {
                 gates.cue++
                 continue
             }
@@ -577,6 +628,13 @@ internal object ClubEnginePlanner {
                 }
                 if (start < minimum) { gates.floor++; return@firstOrNull false }
                 if (start + lead >= outEnd) { gates.end++; return@firstOrNull false }
+                // This extra candidate pairs a complete instrumental passage with an intro.
+                // Keep the existing candidates and the recovery placement on their own paths.
+                if (sectionHandover) {
+                    val section = TrackSignalOps.sectionAt(out, start) ?: return@firstOrNull false
+                    if (section.type != SectionType.INSTRUMENTAL && section.type != SectionType.OUTRO ||
+                        start + leadAndActive > section.endMs) return@firstOrNull false
+                }
                 val energeticExit: Boolean
                 val localExitEnergy: Double?
                 if (hasGrooveSplit) {
@@ -588,9 +646,13 @@ internal object ClubEnginePlanner {
                     localExitEnergy = null
                     energeticExit = true
                 }
-                val startCues = if (energeticExit) energeticCues else calmCues
+                val startCues = when {
+                    sectionHandover -> introCues
+                    energeticExit -> energeticCues
+                    else -> calmCues
+                }
                 if (startCues.isEmpty()) { gates.cue++; return@firstOrNull false }
-                val cueCandidate = if (!energeticExit && !relaxedAdmission && localExitEnergy != null) {
+                val cueCandidate = if (!sectionHandover && !energeticExit && !relaxedAdmission && localExitEnergy != null) {
                     startCues.filter { (start to it) !in rejected }
                         .minWithOrNull(compareBy<Long> { next -> rejected.count { it.second == next } }
                             .thenBy { next -> abs((context.inLocalEnergy(next) ?: .5) - localExitEnergy) })
@@ -603,7 +665,7 @@ internal object ClubEnginePlanner {
                 checksInBar++
                 checksInMode++
 
-                val collapse = listOfNotNull(fading,
+                val collapse = if (sectionHandover) null else listOfNotNull(fading,
                     out.phraseSpans.firstOrNull { it.role == DjPhraseRole.BREAKDOWN_BEATLESS &&
                         it.endMs > start && it.startMs < start + leadAndActive }?.startMs).minOrNull()
                 val afterApproach = ceil(start + lead).toLong()

@@ -153,6 +153,7 @@ internal object MaestroJointRanker {
             plan.requiredStems.any { it.deck == DeckTarget.OUT && it.stem == StemKind.VOCALS }
         val clearsVocalBed = mutesOutVocal && outVocal > .45f
         val vocalRisk = when {
+            plan.choreography?.outgoingCodaEndMs != null -> inVocal
             ridesVocal -> inVocal
             mutesOutVocal -> TrackSignalOps.maxVocalInWindow(
                 incoming,
