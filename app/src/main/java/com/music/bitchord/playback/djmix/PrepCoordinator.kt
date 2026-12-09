@@ -371,6 +371,9 @@ internal class PrepCoordinator(
             }
         }
 
+        override fun retireDeck(deck: DeckTarget, generation: Long, preserveSurvivor: Boolean) =
+            retireDeck(deck, generation, preserveSurvivor, naturalHandover = false)
+
         override fun retireDeck(deck: DeckTarget, generation: Long, preserveSurvivor: Boolean, naturalHandover: Boolean) {
             if (!preserveSurvivor) return
             onControllerThread {
