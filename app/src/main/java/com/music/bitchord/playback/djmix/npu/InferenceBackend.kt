@@ -67,6 +67,10 @@ class CpuOrtBackend : InferenceBackend {
         val threads = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
         val options = OrtSession.SessionOptions().apply {
             setIntraOpNumThreads(threads)
+            // Prevent ORT from hoarding hundreds of MB of dirty/swapped arena pages
+            // across UMX/SCNet/Nirovi runs on mobile RAM budgets.
+            runCatching { setCPUArenaAllocator(false) }
+            runCatching { setMemoryPatternOptimization(false) }
         }
         try {
             val session = env.createSession(model.file.absolutePath, options)

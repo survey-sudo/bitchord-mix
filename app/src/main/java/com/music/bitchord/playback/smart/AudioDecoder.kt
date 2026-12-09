@@ -28,6 +28,12 @@ import android.media.MediaDataSource
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.util.Log
+import androidx.media3.common.C
+import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.decoder.ffmpeg.FfmpegAudioDecoder
+import androidx.media3.decoder.ffmpeg.FfmpegLibrary
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.max
@@ -102,8 +108,15 @@ object AudioDecoder {
         abort: () -> Boolean = { false },
     ): Pair<Pcm, Double>? {
         val chunks = ArrayList<FloatArray>()
-        val decoded = decodeRaw(source, startSeconds, endSeconds, abort) { buffer, info, channels, _ ->
-            chunks += toMono(buffer, info, channels)
+        val decoded = decodeRawFfmpeg(
+            source, startSeconds, endSeconds, abort,
+            onFloatBuffer = { buffer, channels, _ -> chunks += toMonoFloat(buffer, channels) },
+        ) ?: run {
+            if (abort() || Thread.currentThread().isInterrupted) return null
+            chunks.clear()
+            decodeRaw(source, startSeconds, endSeconds, abort) { buffer, info, channels, _ ->
+                chunks += toMono(buffer, info, channels)
+            }
         } ?: return null
         val aligned = alignTimeline(listOf(flatten(chunks)), startSeconds, decoded.second, decoded.first)
             ?: return null
@@ -129,8 +142,16 @@ object AudioDecoder {
         if (endSeconds <= startSeconds) return null
         val seekStart = max(0.0, startSeconds - 0.25)
         val decodeEnd = endSeconds + 0.25
-        val decoded = decodeRaw(source, seekStart, decodeEnd, abort) { buffer, info, channels, _ ->
-            toStereo(buffer, info, channels, left, right)
+        val decoded = decodeRawFfmpeg(
+            source, seekStart, decodeEnd, abort,
+            onFloatBuffer = { buffer, channels, _ -> toStereoFloat(buffer, channels, left, right) },
+        ) ?: run {
+            if (abort() || Thread.currentThread().isInterrupted) return null
+            left.clear()
+            right.clear()
+            decodeRaw(source, seekStart, decodeEnd, abort) { buffer, info, channels, _ ->
+                toStereo(buffer, info, channels, left, right)
+            }
         } ?: return null
         val aligned = alignTimeline(listOf(flatten(left), flatten(right)), startSeconds, decoded.second, decoded.first)
             ?: return null
@@ -404,6 +425,187 @@ object AudioDecoder {
             shorts.get(frame, 0, safeChannels)
             leftChunk[index] = frame[0] / 32768f
             rightChunk[index] = (if (safeChannels > 1) frame[1] else frame[0]) / 32768f
+        }
+        left += leftChunk
+        right += rightChunk
+    }
+
+    /**
+     * In-process native FFmpeg decode path (libffmpegJNI.so) for Opus/AAC/MP3/Vorbis/FLAC.
+     * Avoids ~18,000 Android mediaswcodec Binder IPC round-trips per song (~23-46s -> <1s)
+     * and outputs 32-bit float PCM directly. Returns null to fall back cleanly to MediaCodec.
+     */
+    @OptIn(UnstableApi::class)
+    private fun decodeRawFfmpeg(
+        source: MediaDataSource,
+        startSeconds: Double,
+        endSeconds: Double,
+        abort: () -> Boolean,
+        onFloatBuffer: (ByteBuffer, Int, Int) -> Unit,
+    ): Pair<Double, Double>? {
+        if (endSeconds <= startSeconds) return null
+        val available = runCatching { FfmpegLibrary.isAvailable() }.getOrDefault(false)
+        if (!available) return null
+        val extractor = MediaExtractor()
+        var decoder: FfmpegAudioDecoder? = null
+        try {
+            extractor.setDataSource(source)
+            val trackIndex = (0 until extractor.trackCount).firstOrNull { index ->
+                extractor.getTrackFormat(index).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true
+            } ?: return null
+            extractor.selectTrack(trackIndex)
+            val format = extractor.getTrackFormat(trackIndex)
+            val mime = format.getString(MediaFormat.KEY_MIME) ?: return null
+            if (!runCatching { FfmpegLibrary.supportsFormat(mime) }.getOrDefault(false)) return null
+
+            val initData = buildList {
+                for (i in 0..2) {
+                    val key = "csd-$i"
+                    if (!format.containsKey(key)) break
+                    val buf = format.getByteBuffer(key)?.duplicate() ?: break
+                    val bytes = ByteArray(buf.remaining())
+                    buf.get(bytes)
+                    add(bytes)
+                }
+            }
+            if ((mime == MimeTypes.AUDIO_OPUS || mime == MimeTypes.AUDIO_AAC ||
+                    mime == MimeTypes.AUDIO_ALAC) && initData.isEmpty()
+            ) return null
+            if (mime == MimeTypes.AUDIO_VORBIS && initData.size < 2) return null
+
+            val sampleRateHint = format.intOrNull(MediaFormat.KEY_SAMPLE_RATE) ?: 48_000
+            val channelCountHint = format.intOrNull(MediaFormat.KEY_CHANNEL_COUNT) ?: 2
+            val maxInput = (format.intOrNull(MediaFormat.KEY_MAX_INPUT_SIZE) ?: 65_536).coerceIn(16_384, 512 * 1024)
+            val media3Format = Format.Builder()
+                .setSampleMimeType(mime)
+                .setSampleRate(sampleRateHint)
+                .setChannelCount(channelCountHint)
+                .setInitializationData(initData)
+                .build()
+
+            val startUs = (startSeconds * 1_000_000).toLong()
+            val endUs = (endSeconds * 1_000_000).toLong()
+            extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+
+            decoder = FfmpegAudioDecoder(media3Format, 8, 8, maxInput, /* outputFloat = */ true)
+            var outputRate = sampleRateHint
+            var outputChannels = channelCountHint
+            var actualStartSeconds = -1.0
+            var sawFirstSample = false
+            var inputDone = false
+            var outputDone = false
+            var packetCounter = 0
+            val progress = DecodeProgressDeadline(System.nanoTime())
+
+            while (!outputDone) {
+                if ((packetCounter++ and 31) == 0) {
+                    if (abort() || Thread.currentThread().isInterrupted) return null
+                    if (progress.expired(System.nanoTime())) throw DecodeStalledException()
+                }
+                var progressed = false
+                while (!inputDone) {
+                    val inBuf = decoder.dequeueInputBuffer() ?: break
+                    progressed = true
+                    progress.progressed(System.nanoTime())
+                    inBuf.ensureSpaceForWrite(maxInput)
+                    val data = inBuf.data ?: break
+                    data.clear()
+                    val sampleSize = extractor.readSampleData(data, 0)
+                    val sampleTimeUs = extractor.sampleTime
+                    if (sampleSize < 0 || (sampleTimeUs in 0..Long.MAX_VALUE && sampleTimeUs > endUs)) {
+                        inBuf.setFlags(C.BUFFER_FLAG_END_OF_STREAM)
+                        data.position(0)
+                        data.limit(0)
+                        decoder.queueInputBuffer(inBuf)
+                        inputDone = true
+                    } else {
+                        data.position(0)
+                        data.limit(sampleSize)
+                        inBuf.timeUs = sampleTimeUs
+                        decoder.queueInputBuffer(inBuf)
+                        extractor.advance()
+                    }
+                }
+                while (!outputDone) {
+                    val outBuf = decoder.dequeueOutputBuffer() ?: break
+                    progressed = true
+                    progress.progressed(System.nanoTime())
+                    try {
+                        if (outBuf.isEndOfStream) {
+                            outputDone = true
+                        } else if (!outBuf.shouldBeSkipped) {
+                            val outData = outBuf.data
+                            if (outData != null && outData.remaining() > 0) {
+                                if (!sawFirstSample) {
+                                    actualStartSeconds = outBuf.timeUs / 1_000_000.0
+                                    sawFirstSample = true
+                                }
+                                val rate = decoder.sampleRate.takeIf { it > 0 } ?: outputRate
+                                val ch = decoder.channelCount.takeIf { it > 0 } ?: outputChannels
+                                outputRate = rate
+                                outputChannels = ch
+                                onFloatBuffer(outData, ch, rate)
+                                if (outBuf.timeUs > endUs) outputDone = true
+                            }
+                        }
+                    } finally {
+                        outBuf.release()
+                    }
+                }
+                if (!progressed && !outputDone) {
+                    Thread.sleep(1L)
+                }
+            }
+            if (!sawFirstSample || outputRate <= 0) return null
+            return outputRate.toDouble() to actualStartSeconds
+        } catch (error: Exception) {
+            if (error is DecodeStalledException) throw error
+            Log.w(TAG, "FFmpeg region decode fallback to MediaCodec", error)
+            return null
+        } finally {
+            runCatching { decoder?.release() }
+            runCatching { extractor.release() }
+        }
+    }
+
+    /** Downmixes one 32-bit float PCM buffer to mono float in [-1, 1]. */
+    private fun toMonoFloat(buffer: ByteBuffer, channels: Int): FloatArray {
+        val safeChannels = max(1, channels)
+        val floats = buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+        val frames = floats.remaining() / safeChannels
+        val mono = FloatArray(frames)
+        if (safeChannels == 1) {
+            floats.get(mono, 0, frames)
+            return mono
+        }
+        val frame = FloatArray(safeChannels)
+        val inv = 1f / safeChannels.toFloat()
+        for (index in 0 until frames) {
+            floats.get(frame, 0, safeChannels)
+            var sum = 0f
+            for (v in frame) sum += v
+            mono[index] = sum * inv
+        }
+        return mono
+    }
+
+    /** Splits one 32-bit float PCM buffer into planar left/right float chunks. */
+    private fun toStereoFloat(
+        buffer: ByteBuffer,
+        channels: Int,
+        left: MutableList<FloatArray>,
+        right: MutableList<FloatArray>,
+    ) {
+        val safeChannels = max(1, channels)
+        val floats = buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+        val frames = floats.remaining() / safeChannels
+        val leftChunk = FloatArray(frames)
+        val rightChunk = FloatArray(frames)
+        val frame = FloatArray(safeChannels)
+        for (index in 0 until frames) {
+            floats.get(frame, 0, safeChannels)
+            leftChunk[index] = frame[0]
+            rightChunk[index] = if (safeChannels > 1) frame[1] else frame[0]
         }
         left += leftChunk
         right += rightChunk
