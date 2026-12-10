@@ -2116,8 +2116,17 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                 AudioDecoder.decodeRegionStereo(source, max(0.0, fromSeconds), toSeconds) { yieldOrStopped() }
             }?.let { decoded ->
                 val (pcm, start) = decoded
-                if (loopPcmCovers(max(0.0, fromSeconds), toSeconds, start,
-                        minOf(pcm.left.size, pcm.right.size), pcm.sampleRate)) copy to decoded
+                val sourceComplete = decodePath == "upstream" || LocalAudioSource.isLocal(uri) || copy.rendition?.isComplete == true
+                if (loopPcmCovers(
+                        requestedFrom = max(0.0, fromSeconds),
+                        requestedTo = toSeconds,
+                        decodedFrom = start,
+                        frames = minOf(pcm.left.size, pcm.right.size),
+                        sampleRate = pcm.sampleRate,
+                        durationSeconds = durationSeconds,
+                        sourceComplete = sourceComplete,
+                    )
+                ) copy to decoded
                 else {
                     // A non-null truncated decode used to bypass upstream recovery and be
                     // repeated by the prep coverage timer. Refuse it at the reader boundary.

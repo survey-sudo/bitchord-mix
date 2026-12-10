@@ -98,4 +98,56 @@ class LoopDecodeRecoveryTest {
         assertFalse(loopPcmCovers(0.0, 1.0, 0.0, 48_000, Double.NaN))
     }
 
+    @Test fun completeSourceAcceptsRealCodecEofSlightlyBeforeContainerDuration() {
+        // B6S8BoAK52M case: container duration 188.421 s, complete cached decode ends ~25 ms earlier.
+        val frames = ((188.396 - 170.0) * 48_000.0).toInt()
+        assertTrue(
+            loopPcmCovers(
+                requestedFrom = 170.111,
+                requestedTo = 188.421,
+                decodedFrom = 170.0,
+                frames = frames,
+                sampleRate = 48_000.0,
+                durationSeconds = 188.421,
+                sourceComplete = true,
+            ),
+        )
+        // Incomplete cached prefix must still fail so upstream recovery runs.
+        assertFalse(
+            loopPcmCovers(
+                requestedFrom = 170.111,
+                requestedTo = 188.421,
+                decodedFrom = 170.0,
+                frames = frames,
+                sampleRate = 48_000.0,
+                durationSeconds = 188.421,
+                sourceComplete = false,
+            ),
+        )
+        // Mid-track truncation on a complete source must still fail.
+        assertFalse(
+            loopPcmCovers(
+                requestedFrom = 50.0,
+                requestedTo = 70.0,
+                decodedFrom = 50.0,
+                frames = (19.9 * 48_000.0).toInt(),
+                sampleRate = 48_000.0,
+                durationSeconds = 188.421,
+                sourceComplete = true,
+            ),
+        )
+        // Track-start codec priming delay (padded to 0.0 by TrackAnalyzer) is accepted.
+        assertTrue(
+            loopPcmCovers(
+                requestedFrom = 0.0,
+                requestedTo = 10.0,
+                decodedFrom = 0.020,
+                frames = (9.98 * 48_000.0).toInt(),
+                sampleRate = 48_000.0,
+                durationSeconds = 188.421,
+                sourceComplete = true,
+            ),
+        )
+    }
+
 }
