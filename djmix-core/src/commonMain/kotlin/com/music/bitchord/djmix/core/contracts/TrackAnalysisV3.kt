@@ -36,6 +36,10 @@ data class StructureSectionV3(
     val vocal: Float = 0f,
     val bass: Float = 0f,
     val loopable: Boolean = false,
+    /** Measured section loudness in LUFS; -14 is the "not measured" default (rows written before this field). */
+    val lufs: Float = -14f,
+    /** Measured onsets per second; 0 is "not measured" (rows written before this field). */
+    val onsetRate: Float = 0f,
 ) {
     init {
         require(endMs >= startMs) { "Section endMs ($endMs) must be >= startMs ($startMs)" }
@@ -98,6 +102,14 @@ data class SongStructureV3(
     val mood: String = "",
     val barChroma12: List<List<Float>> = emptyList(),
     val stemBarChroma: List<StemBarChroma> = emptyList(),
+    /**
+     * The structure analyser's bar grid (bar index -> time): the grid [StructureSectionV3.startBar]/`endBar` and
+     * [PhraseBoundaryV3.barIndex] index into. It is not [TrackAnalysisV3.downbeatsMs]: the analyser keeps the beat
+     * tracker's downbeats only when they tile the track at a steady bar length and otherwise substitutes a uniform
+     * grid, so section and phrase times cannot be rebuilt from the downbeats. Empty means "same as
+     * [TrackAnalysisV3.downbeatsMs]", which is also what every row written before this field holds.
+     */
+    val barGridMs: List<Long> = emptyList(),
 )
 
 /**

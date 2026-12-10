@@ -54,6 +54,8 @@ class DjmixAnalysisStore(private val db: DjmixDatabase) {
                 put(DjmixDatabase.COL_LEVEL, analysis.analysisLevel.name)
                 put(DjmixDatabase.COL_CREATED_AT, createdAtMs)
                 // perception_version = 2: loud-section LUFS, breath pockets, replaced beat grids.
+                // perception_version = 3: whole-track beat coverage, bar grid and section acoustics
+                // persisted, so a restored analysis plans like the fresh one (older rows re-analyse).
                 put(DjmixDatabase.COL_PERCEPTION_VERSION, PERCEPTION_VERSION)
             }
             db.writableDatabase
@@ -513,7 +515,7 @@ class DjmixAnalysisStore(private val db: DjmixDatabase) {
         const val EXPECTED_SCHEMA_VERSION = 3
 
         /** Perception producer version stamped by [putAnalysis] after analysis. */
-        const val PERCEPTION_VERSION = 2
+        const val PERCEPTION_VERSION = 3
 
         internal const val STEMS_DIR = "stems"
         internal const val LEGACY_ANALYSIS_DIR = "smart_analysis"

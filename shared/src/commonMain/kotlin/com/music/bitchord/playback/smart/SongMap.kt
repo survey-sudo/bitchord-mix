@@ -45,6 +45,19 @@ data class PhraseSection(
     val onsetRate: Float = 0f,
 )
 
+/**
+ * Structure evidence a cache restore cannot rebuild into legacy objects: per-boundary phrase confidence and re-anchors,
+ * per-bar chroma, and the structure mode/mood. Carried verbatim from the persisted row so a restored map re-persists and
+ * plans exactly what the fresh analysis stored; never measured here, never derived. Null on every map an analysis
+ * pass produces (those hold the live [StructureResult] instead).
+ */
+data class StoredStructureEvidence(
+    val phrases: List<com.music.bitchord.djmix.core.contracts.PhraseBoundaryV3> = emptyList(),
+    val barChroma12: List<List<Float>> = emptyList(),
+    val mode: String = "",
+    val mood: String = "",
+)
+
 data class SongMap(
     val schema: Int = PhraseConfig.SONGMAP_SCHEMA,
     val trackKey: String,
@@ -107,6 +120,8 @@ data class SongMap(
     val structureVersion: Int = 1,
     /** Full v2 detail (sections with HOOK/BREAKDOWN, rekordbox tags, mode/mood, intro/outro mixability). */
     val structure: StructureResult? = null,
+    /** Persisted structure evidence of a cache-restored map; null when [structure] (or nothing) describes it. */
+    val storedStructure: StoredStructureEvidence? = null,
 ) {
     val barSec: Double get() = if (bpm > 1.0) beatsPerBar * 60.0 / bpm else 0.0
 

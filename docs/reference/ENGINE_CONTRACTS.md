@@ -35,6 +35,10 @@ Room store (`store/TrackAnalysisV3Mapper`), Inspector.
 - `SongStructureV3` carries `sections: List<StructureSectionV3>`, `phrases: List<PhraseBoundaryV3>`,
   `builds` / `breakdowns: List<TimeRangeMs>`, `drops: List<DropEventV3>`, `chorusFamilies`,
   `phraseLenBars = 8` (StructureV2 may say 4 or 16), `mode`, `mood`.
+- Bar indices (`StructureSectionV3.startBar`/`endBar`, `PhraseBoundaryV3.barIndex`) index `structure.barGridMs`, not
+  `downbeatsMs`: the structure analyser keeps the beat tracker's downbeats only when they tile the track at a steady bar
+  length and otherwise substitutes a uniform grid. Empty `barGridMs` means "same as `downbeatsMs`" (every older row).
+  `StructureSectionV3.lufs`/`onsetRate` are measured section acoustics; `-14` / `0` mean "not measured".
 - `analysisLevel: NONE | HEAD_TAIL | FULL`; `isUsable` = level ≥ HEAD_TAIL ∧ `bpm > 0` ∧ beats non-empty.
 
 ```json
