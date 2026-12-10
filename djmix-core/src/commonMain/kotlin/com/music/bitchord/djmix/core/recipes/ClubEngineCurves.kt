@@ -86,24 +86,24 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     private val dropSwapTease = dropSwap && !move.nativeDrop && arrivalStart - audibleStart >= 3 * beat
     val arrivalEnd = minOf(release, arrivalImpact + (if (doubleDrop || muffle || dropSwapTease) 4 else 2) * beat)
 
-    /**
-     * C2 on a tempo-mismatched pair: A and B keep their own tempos, so the echo is the one element that can sit
-     * on B's pulse. Its repeats are timed to B's beat, it is thrown as B arrives rather than while A is still
-     * alone on its own grid, and it peaks on the strike so A's downbeat (the one hit both grids share) repeats
-     * on B's beats 2, 3 and 4 instead of ringing out before B's groove starts.
-     */
+    /** A/B keep their native tempos; only A's retiring echo adopts B's pulse. Never lengthen the dry overlap. */
     val dubBridge = technique == DjTechnique.DUB_ECHO_FREEZE && !move.beatMatched
+    private val incomingBeat = plan.recipeParams["incomingBeatSec"]?.takeIf { it in .15..2.0 }
+    private val dubBeat = incomingBeat ?: beat
 
-    /** Echo time in A-beats whose repeats land on B's beat grid, or null when B's beat is unknown. */
-    val pulseLockedEchoBeats: Float? = if (!dubBridge) null else plan.recipeParams["incomingBeatSec"]
-        ?.takeIf { it in .15..2.0 }?.let { incomingBeat ->
-            var period = incomingBeat
-            // Whole B beats, long enough to read as an echo rather than a slap; halved to B's eighth only when
-            // the rack's 2-beat ceiling (in A beats) would otherwise be exceeded.
-            repeat(3) { if (period < .45) period += incomingBeat }
-            repeat(3) { if (period / beat > 2.0) period /= 2 }
-            (period / beat).toFloat().takeIf { it in .125f..2f }
-        }
+    /** One B beat, folded only to fit the rack's delay range. No arbitrary two-beat/slap threshold. */
+    val pulseLockedEchoBeats: Float? = if (!dubBridge) null else incomingBeat?.let { incoming ->
+        var period = incoming
+        while (period / beat < .125) period *= 2
+        while (period / beat > 2.0 || period > 2.5) period /= 2
+        (period / beat).toFloat().takeIf { it in .125f..2f }
+    }
+
+    // The ordinary landing tail is too short/quiet for C2: this IS its shared layer, not an accent on a blend.
+    // These are C2-only; the native 300 Hz echo high-pass, wet-bus cap and limiter remain unchanged.
+    val dubEchoReturn: Float? = if (dubBridge) .56f else null
+    val dubEchoFeedback: Float? = if (dubBridge) .78f else null
+    private fun dubPocketEnd(handover: Double) = minOf(handover, maxOf(release, strike + 4 * dubBeat))
     private val secondStage = approach + duration * .25
     private val thirdStage = approach + duration * .5
     private val fourthStage = approach + duration * .75
@@ -385,6 +385,11 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                 runway > .02 -> listOf(0.0 to 1800f, start to 1800f, strike to 20000f, handover to 20000f)
                 else -> listOf(0.0 to 1800f, minOf(handover, start + beat * .5) to 20000f, handover to 20000f)
             }
+        } else if (!out && dubBridge) {
+            kind = EnvelopeKind.LOW_PASS_HZ
+            // B's bass/groove arrives on time, but its upper spectrum opens under A's repeats over B's first bar.
+            anchors = listOf(0.0 to 2000f, hold.coerceAtMost(strike) to 4000f, strike to 10000f,
+                release to 14000f, dubPocketEnd(handover) to 20000f, handover to 20000f)
         } else if (!out && arrivalContinuity) {
             kind = EnvelopeKind.LOW_PASS_HZ
             val startHz = if (muffle) 450f else if (dropSwapTease) 2200f else 2000f
@@ -425,12 +430,12 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
             anchors = listOf(0.0 to 20f, riserStart to 20f,
                 (riserStart + buildSpan * .5) to 160f, strike to 320f,
                 arrivalEnd to tensionHz, release to tensionHz)
-        } else if (out && dubBridge && arrivalImpact - arrivalStart > .05) {
+        } else if (out && dubBridge) {
             kind = EnvelopeKind.HIGH_PASS_HZ
-            // A recedes into the top end while B's body arrives: the low band already trades at the strike, so
-            // thin A's low-mids from B's entry instead of sweeping the whole way in the half beat after it.
-            anchors = listOf(0.0 to 20f, arrivalStart to 20f, arrivalImpact to 180f,
-                arrivalEnd to tensionHz, release to tensionHz)
+            // The send is pre-fader but POST-filter. A sweep to ~900 Hz by release also starved the echo seed.
+            // Keep the last phrase intact until its final beat; LR4 trades bass, then the echo's own HPF removes sub.
+            val start = maxOf(approach, strike - minOf(beat, dubBeat))
+            anchors = listOf(0.0 to 20f, start to 20f, strike to 160f, release to 320f)
         } else if (out && arrivalContinuity) {
             kind = EnvelopeKind.HIGH_PASS_HZ
             // Build tension above the sub without hollowing the only audible
@@ -465,7 +470,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
         return EnvelopeLane(deck, kind, points.map { it.first }, points.map { it.second })
     }
 
-    fun rackLanes(deck: DeckTarget): List<Vc109AutomationLane> {
+    fun rackLanes(deck: DeckTarget, handover: Double = tailEnd): List<Vc109AutomationLane> {
         val out = deck == DeckTarget.OUT
         val shuffle = technique == DjTechnique.STAGGERED_STEM_SHUFFLE
         val vocal = shuffle || technique == DjTechnique.STEM_MASHUP_VOCAL_OVER || technique == DjTechnique.ACAPELLA_RIDE
@@ -482,6 +487,16 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
             return band(kind, 0.0 to from, *swapPoints(center, 1.0, from, to).toTypedArray(), release to end)
         }
         if (phraseBlend) return phraseBlendBands(deck)
+        if (dubBridge && !out) {
+            fun pocket(kind: Vc109LaneKind, before: Float, impact: Float): Vc109AutomationLane {
+                val points = listOf(0.0 to before, hold.coerceAtMost(strike) to before, strike to impact,
+                    dubPocketEnd(handover) to 1f).toMap().toList().sortedBy { it.first }
+                return Vc109AutomationLane(kind, points.map { it.first }, points.map { it.second })
+            }
+            return listOf(low(deck), band(Vc109LaneKind.LR4_LOW_MID_GAIN, 0.0 to 1f, release to 1f),
+                pocket(Vc109LaneKind.LR4_HIGH_MID_GAIN, .65f, .72f),
+                pocket(Vc109LaneKind.LR4_AIR_GAIN, .75f, .82f))
+        }
         if (codaEnd != null) return listOf(low(deck),
             band(Vc109LaneKind.LR4_LOW_MID_GAIN, 0.0 to 1f, release to 1f),
             band(Vc109LaneKind.LR4_HIGH_MID_GAIN, 0.0 to 1f, release to 1f),
@@ -722,14 +737,18 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
             return EnvelopeLane(DeckTarget.OUT, kind, points.keys.toList(), points.values.toList())
         }
         if (dubBridge) {
-            // Open with B's arrival (never more than a beat before the strike), peak on the strike, decay after.
-            val open = maxOf(approach, minOf(hold, strike - beat / 2), strike - beat)
-                .coerceAtMost(strike - .02).coerceAtLeast(0.0)
-            val tail = minOf(release, strike + 4 * beat)
-            val peakSend = if (kind == EnvelopeKind.ECHO_SEND) .78f else .22f
-            val points = (listOf(0.0 to 0f) + ramp(open, strike, 0f, peakSend) +
-                ramp(strike, tail, peakSend, 0f)).toMap()
-            return EnvelopeLane(DeckTarget.OUT, kind, points.keys.toList(), points.values.toList())
+            // Catch the resolving gesture in A's final beat, not four A-beats early. Peak BEFORE the strike so
+            // a sustain/quiet downbeat still seeds the delay; keep feeding through beat one, then close input.
+            // Feedback (not a longer unbeatmatched A deck) carries that gesture inside B's first bar.
+            val start = maxOf(approach, strike - minOf(beat, dubBeat))
+            val close = minOf(release, strike + dubBeat)
+            val points = if (kind == EnvelopeKind.ECHO_SEND) {
+                val peak = start + minOf(.15, (strike - start) * .4)
+                val held = minOf(close, strike + minOf(.125, dubBeat / 4))
+                listOf(0.0 to 0f) + ramp(start, peak, 0f, .90f) + listOf(held to .90f) + ramp(held, close, .90f, 0f)
+            } else listOf(0.0 to 0f) + ramp(start, strike, 0f, .22f) + ramp(strike, close, .22f, 0f)
+            val sorted = points.toMap().toList().sortedBy { it.first }
+            return EnvelopeLane(DeckTarget.OUT, kind, sorted.map { it.first }, sorted.map { it.second })
         }
         val start = (strike - 4 * beat).coerceAtLeast(0.0)
         val close = minOf(beat / 2, strike / 2)

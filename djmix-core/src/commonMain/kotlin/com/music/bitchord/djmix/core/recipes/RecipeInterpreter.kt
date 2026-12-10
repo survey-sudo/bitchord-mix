@@ -810,12 +810,12 @@ object RecipeInterpreter {
         // returns are stronger than the subtle ones tuned for beat-matched overlaps (which stay untouched).
         val bridge = curves?.nativeBridge == true
         val poly = technique == DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE
-        val echoReturn = when {
+        val echoReturn = curves?.dubEchoReturn ?: when {
             bridge -> (if (poly) .48f + .16f * energy else .38f + .20f * energy).coerceAtMost(.75f)
             energy <= .5f -> .20f + .28f * energy
             else -> .34f + .22f * (energy - .5f)
         }
-        val echoFeedback = when {
+        val echoFeedback = curves?.dubEchoFeedback ?: when {
             bridge -> (if (poly) .58f + .12f * energy else .52f + .14f * energy).coerceAtMost(.72f)
             energy <= .5f -> .38f + .24f * energy
             else -> .50f + .20f * (energy - .5f)
@@ -865,7 +865,7 @@ object RecipeInterpreter {
                 riserEndFrame = if (tension && curves != null) frame(curves.riserEnd) else 0,
                 riserImpactEnabled = tension,
                 riserImpactFrame = if (tension) frame(swapSec) else -1,
-                lanes = curves?.rackLanes(DeckTarget.OUT).orEmpty() +
+                lanes = curves?.rackLanes(DeckTarget.OUT, geometry.handoverMixSec).orEmpty() +
                     listOfNotNull(energyGainLane(move.energyGain, geometry.handoverMixSec)),
             ),
             incoming = Vc108DeckConfig(tempoRamp = incomingRamp, vocalMatchDb = move.incomingVocalMatchDb,
@@ -881,7 +881,7 @@ object RecipeInterpreter {
                 muffleWarmth = if (muffle) 1f else 0f,
                 hallSend = if ((curves?.incomingHallReturn ?: 0f) > 0f) 1f else 0f,
                 hallReturn = (curves?.incomingHallReturn ?: 0f) * wetGain,
-                lanes = curves?.rackLanes(DeckTarget.IN).orEmpty(),
+                lanes = curves?.rackLanes(DeckTarget.IN, geometry.handoverMixSec).orEmpty(),
                 pitchSemitones = if (move.family == DjArchetypeFamily.TEMPO_BRIDGE) 0f else plan.incomingPitchSemitones.coerceIn(-2, 2).toFloat()),
         )
     }

@@ -3,6 +3,8 @@ package com.music.bitchord.djmix.core.recipes
 import com.music.bitchord.djmix.core.contracts.AnalysisLevel
 import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.DjLevel
+import com.music.bitchord.djmix.core.contracts.MixOutcome
+import com.music.bitchord.djmix.core.contracts.TransitionScriptV1
 import com.music.bitchord.djmix.core.contracts.DjTechnique
 import com.music.bitchord.djmix.core.contracts.DropEventV3
 import com.music.bitchord.djmix.core.contracts.EnvelopeKind
@@ -24,6 +26,7 @@ import kotlin.math.log10
 import kotlin.math.roundToLong
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
@@ -31,7 +34,7 @@ import kotlin.test.assertTrue
 class MoveExecutionSafetyTest {
     private fun curves(technique: DjTechnique, release: Double = 32.0, hold: Double = 2.0,
         beatMatched: Boolean = technique != DjTechnique.DUB_ECHO_FREEZE,
-        strikeSec: Double = release / 2.0, liftDb: Double = 0.0, incomingBeatSec: Double? = null,
+        strikeSec: Double = release / 2.0, liftDb: Double = 0.0, incomingBeatSec: Double? = null, outgoingBeatSec: Double? = null,
         nativeDrop: Boolean = technique in setOf(DjTechnique.DROP_SWAP, DjTechnique.RISER_BUILD_DROP, DjTechnique.DUB_ECHO_FREEZE)): ClubEngineCurves {
         val fixture = CanonicalFixture(release = release, hold = hold)
         val recipe = assertNotNull(RecipeRegistry.builtIn(technique.trueDjRecipeId))
@@ -40,7 +43,7 @@ class MoveExecutionSafetyTest {
             harmonicWash = technique == DjTechnique.DUB_ECHO_FREEZE,
             nativeDrop = nativeDrop)
         val plan = base.copy(swapDownbeatMs = base.frozenExitMs + (strikeSec * 1000.0).roundToLong(),
-            choreography = move,
+            choreography = move, barDurationMs = outgoingBeatSec?.let { (it * 4000).roundToLong() } ?: base.barDurationMs,
             recipeParams = base.recipeParams + ("clubEngine" to 1.0) + ("incomingHoldSec" to hold) + (ARRIVAL_LIFT_DB to liftDb) +
                 (incomingBeatSec?.let { mapOf("incomingBeatSec" to it) } ?: emptyMap()))
         return ClubEngineCurves(plan, move)
@@ -179,10 +182,77 @@ class MoveExecutionSafetyTest {
         val c = curves(DjTechnique.DUB_ECHO_FREEZE, release = 12.0, hold = 8.9, strikeSec = 9.5, beatMatched = false)
         val hpf = assertNotNull(c.filterLane(DeckTarget.OUT))
         assertEquals(20f, at(hpf, c.arrivalStart - .01), 1e-3f)
-        assertTrue(at(hpf, c.arrivalImpact) in 150f..220f, "A should be thinned, not hollow, at the strike")
+        assertTrue(at(hpf, c.arrivalImpact) in 120f..220f, "A should be thinned, not hollow, at the strike")
         assertTrue(at(hpf, c.release) <= c.tensionHz + 1f)
         val sweep = (0..400).map { at(hpf, c.release * it / 400.0) }
         assertTrue(sweep.zipWithNext().all { (before, after) -> after >= before - 1e-3f }, "A's high-pass must only rise")
+    }
+
+    @Test
+    fun dubEchoKeepsOneIncomingBeatUnlessThePhysicalDelayRangeRequiresAFold() {
+        for (aBeat in listOf(.15, .32, .5, .895, 2.0)) for (bBeat in listOf(.15, .375, .57, .895, 2.0)) {
+            val c = curves(DjTechnique.DUB_ECHO_FREEZE, incomingBeatSec = bBeat, outgoingBeatSec = aBeat)
+            val delay = assertNotNull(c.pulseLockedEchoBeats) * c.beat
+            assertTrue(delay > 0 && delay <= 2.5, "physical delay $delay s")
+            val pulses = delay / bBeat
+            // Folding is by powers of two, never an unrelated outgoing beat period.
+            val fold = kotlin.math.ln(pulses) / kotlin.math.ln(2.0)
+            assertEquals(kotlin.math.round(fold), fold, 1e-5)
+            if (bBeat / aBeat in .125..2.0) assertEquals(bBeat, delay, 1e-6)
+        }
+    }
+
+    @Test
+    fun dubTailRetainsMidBodyAndMakesASpectralPocketInsideBsFirstBar() {
+        val c = curves(DjTechnique.DUB_ECHO_FREEZE, release = 14.89, hold = 13.75,
+            strikeSec = 14.32, incomingBeatSec = .57, outgoingBeatSec = .895)
+        val a = assertNotNull(c.filterLane(DeckTarget.OUT))
+        val b = assertNotNull(c.filterLane(DeckTarget.IN))
+        assertEquals(20f, at(a, c.strike - .57), 1e-3f)
+        assertTrue(at(a, c.release) in 250f..400f, "do not filter the phrase seed away before the echo repeats")
+        assertTrue(at(b, c.release) < 18000f, "B must leave spectral room after A's dry deck retires")
+        assertEquals(20000f, at(b, c.strike + 4 * .57), 1f)
+        val lanes = c.rackLanes(DeckTarget.IN)
+        val highMid = lanes.single { it.kind == Vc109LaneKind.LR4_HIGH_MID_GAIN }
+        val bass = lanes.single { it.kind == Vc109LaneKind.LR4_LOW_GAIN }
+        assertTrue(at(highMid, c.release) < 1f)
+        assertEquals(1f, at(highMid, c.strike + 4 * .57), 1e-5f)
+        assertEquals(1f, at(bass, c.strike), 1e-5f, "B's groove must not wait for A's echo to end")
+        for (kind in listOf(EnvelopeKind.ECHO_SEND, EnvelopeKind.REVERB_SEND)) {
+            val send = c.landingSend(kind)
+            assertEquals(0f, at(send, c.strike - .571), 1e-5f)
+            assertTrue(at(send, c.strike) >= .2f)
+            assertEquals(0f, at(send, c.release), 1e-5f)
+        }
+        val feedback = assertNotNull(c.dubEchoFeedback)
+        assertTrue(feedback <= .8f && feedback * feedback * feedback >= .4f,
+            "fourth repeat must retain the phrase without an unbounded freeze")
+    }
+
+    @Test
+    fun compiledDubKeepsNativeDeckClocksAndNeutralHandoverWithBoundedReturns() {
+        val f = CanonicalFixture(release = 12.0, hold = 2.0)
+        val recipe = assertNotNull(RecipeRegistry.builtIn("C2"))
+        val plan = f.plan(recipe, DjLevel.FESTIVAL).copy(swapDownbeatMs = 69_500,
+            recipeParams = f.plan(recipe).recipeParams + mapOf("clubEngine" to 1.0, "incomingBeatSec" to .625),
+            choreography = Vc108Choreography(DjTechnique.DUB_ECHO_FREEZE, nativeDrop = true,
+                beatMatched = false, harmonicWash = true))
+        val geometry = RecipeInterpreter.freezeVc108DeckRates(plan, f.geometry, f.sr)
+        val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(RecipeInterpreter.compileFrozen(recipe, plan, geometry,
+            f.region(DeckTarget.OUT, geometry), f.region(DeckTarget.IN, geometry), useNoStemVariant = true)).value
+        val rack = assertNotNull(script.vc108Rack)
+        assertEquals(.625, rack.beatSec * rack.outgoing.echoBeats, 1e-6)
+        assertTrue(rack.outgoing.echoFeedback in .6f.. .8f && rack.outgoing.echoReturn in 0f.. .6f)
+        // C2 cannot legally beat-match this pair. Preserve the native source maps; lock the repeat, not two dry grooves.
+        assertEquals(geometry.out.knotFrames, assertNotNull(script.renderGeometry).out.knotFrames)
+        assertEquals(geometry.out.knotPositions, assertNotNull(script.renderGeometry).out.knotPositions)
+        assertEquals(geometry.inbound.knotFrames, assertNotNull(script.renderGeometry).inbound.knotFrames)
+        assertEquals(geometry.inbound.knotPositions, assertNotNull(script.renderGeometry).inbound.knotPositions)
+        assertIs<MixOutcome.Ok<TransitionScriptV1>>(ScriptExecutionGuard.validateFrozen(script, plan))
+        val handover = rack.handoverFrame.toDouble() / f.sr
+        for (lane in rack.incoming.lanes.filter { it.kind in setOf(Vc109LaneKind.LR4_HIGH_MID_GAIN, Vc109LaneKind.LR4_AIR_GAIN) }) {
+            assertEquals(1f, at(lane, handover), 1e-5f)
+        }
     }
 
     @Test
@@ -191,6 +261,13 @@ class MoveExecutionSafetyTest {
             strikeSec = 15.52, beatMatched = false)
         val a = c.fader(DeckTarget.OUT)
         val b = c.fader(DeckTarget.IN)
+        for (step in 0..1000) {
+            val t = c.hold + (c.release - c.hold) * step / 1000.0
+            val power = at(a, t) * at(a, t) + at(b, t) * at(b, t)
+            assertTrue(power in .99f..1.01f, "C2 fader power $power at $t")
+            assertTrue(abs(at(a, t + .01) - at(a, t)) < .05f && abs(at(b, t + .01) - at(b, t)) < .05f,
+                "10 ms fader cliff at $t")
+        }
         val ga = at(a, c.strike)
         val gb = at(b, c.strike)
         val power = ga * ga + gb * gb
