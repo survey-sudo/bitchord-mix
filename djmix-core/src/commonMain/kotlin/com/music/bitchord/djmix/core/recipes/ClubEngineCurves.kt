@@ -434,8 +434,10 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
             kind = EnvelopeKind.HIGH_PASS_HZ
             // The send is pre-fader but POST-filter. A sweep to ~900 Hz by release also starved the echo seed.
             // Keep the last phrase intact until its final beat; LR4 trades bass, then the echo's own HPF removes sub.
-            val start = maxOf(approach, strike - minOf(beat, dubBeat))
-            anchors = listOf(0.0 to 20f, start to 20f, strike to 160f, release to 320f)
+            val start = maxOf(approach, hold.coerceAtMost(strike), strike - minOf(beat, dubBeat))
+            // A late-held B contributes no groove before the strike: do not hollow the only audible deck.
+            anchors = if (strike - start < .060) listOf(0.0 to 20f, start to 20f, release to 320f)
+                else listOf(0.0 to 20f, start to 20f, strike to 160f, release to 320f)
         } else if (out && arrivalContinuity) {
             kind = EnvelopeKind.HIGH_PASS_HZ
             // Build tension above the sub without hollowing the only audible

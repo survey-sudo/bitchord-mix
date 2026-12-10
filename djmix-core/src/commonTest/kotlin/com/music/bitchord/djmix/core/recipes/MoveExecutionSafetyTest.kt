@@ -239,6 +239,16 @@ class MoveExecutionSafetyTest {
     }
 
     @Test
+    fun lateHeldDubDoesNotRemoveASoloBodyBeforeBsGrooveExists() {
+        val c = curves(DjTechnique.DUB_ECHO_FREEZE, release = 25.905, hold = 25.28,
+            strikeSec = 25.28, incomingBeatSec = .625, outgoingBeatSec = .8095)
+        val hpf = assertNotNull(c.filterLane(DeckTarget.OUT))
+        for (step in 0..100) assertEquals(20f, at(hpf, c.strike - .625 * step / 100), 1e-4f)
+        assertTrue(at(hpf, c.release) in 250f..400f)
+        assertTrue(c.fader(DeckTarget.IN).values.first() == 0f)
+    }
+
+    @Test
     fun compiledDubKeepsNativeDeckClocksAndNeutralHandoverWithBoundedReturns() {
         val f = CanonicalFixture(release = 12.0, hold = 2.0)
         val recipe = assertNotNull(RecipeRegistry.builtIn("C2"))
