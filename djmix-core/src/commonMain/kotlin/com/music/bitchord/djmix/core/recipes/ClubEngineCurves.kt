@@ -745,8 +745,9 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
             val points = if (kind == EnvelopeKind.ECHO_SEND) {
                 val peak = start + minOf(.15, (strike - start) * .4)
                 val held = minOf(close, strike + minOf(.125, dubBeat / 4))
-                listOf(0.0 to 0f) + ramp(start, peak, 0f, .90f) + listOf(held to .90f) + ramp(held, close, .90f, 0f)
-            } else listOf(0.0 to 0f) + ramp(start, strike, 0f, .22f) + ramp(strike, close, .22f, 0f)
+                // A brief throw needs a real ramp, not twelve tiny control segments around its peak.
+                listOf(0.0 to 0f, start to 0f, peak to .90f, held to .90f) + ramp(held, close, .90f, 0f)
+            } else listOf(0.0 to 0f, start to 0f, strike to .22f) + ramp(strike, close, .22f, 0f)
             val sorted = points.toMap().toList().sortedBy { it.first }
             return EnvelopeLane(DeckTarget.OUT, kind, sorted.map { it.first }, sorted.map { it.second })
         }

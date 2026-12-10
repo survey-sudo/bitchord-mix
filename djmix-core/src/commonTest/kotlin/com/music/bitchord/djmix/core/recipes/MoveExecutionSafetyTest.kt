@@ -199,6 +199,15 @@ class MoveExecutionSafetyTest {
             val fold = kotlin.math.ln(pulses) / kotlin.math.ln(2.0)
             assertEquals(kotlin.math.round(fold), fold, 1e-5)
             if (bBeat / aBeat in .125..2.0) assertEquals(bBeat, delay, 1e-6)
+            for (kind in listOf(EnvelopeKind.ECHO_SEND, EnvelopeKind.REVERB_SEND)) {
+                val send = c.landingSend(kind)
+                val peak = send.values.max()
+                for (millisecond in -100..2200) {
+                    val t = c.strike + millisecond / 1000.0
+                    assertTrue(abs(at(send, t + .01) - at(send, t)) / peak <= .20f,
+                        "$kind 10 ms normalized cliff at A=$aBeat, B=$bBeat, t=$t")
+                }
+            }
         }
     }
 
