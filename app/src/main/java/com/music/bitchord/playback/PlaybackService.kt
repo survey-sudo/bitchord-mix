@@ -5071,9 +5071,10 @@ class PlaybackService : MediaLibraryService() {
     /**
      * How many times each track has been picked up off the floor, so a stream
      * that fails the same way every time stops rather than loops. Reset when
-     * the queue genuinely moves on, not when a track merely re-prepares.
+     * the queue genuinely moves on, not when a track merely re-prepares; refilled
+     * when a retry plays on past [RecoveryBudget.PROGRESS_REFILLS_MS].
      */
-    private val recoveries = mutableMapOf<String, Int>()
+    private val recoveries = RecoveryBudget()
 
     /**
      * The track [recoverFrom] is about to seek-and-prepare, so that the
@@ -5190,8 +5191,7 @@ class PlaybackService : MediaLibraryService() {
         val mediaId = item.mediaId
         val uri = item.localConfiguration?.uri
         val position = player.currentPosition.coerceAtLeast(0L)
-        val attempts = recoveries.getOrDefault(mediaId, 0) + 1
-        recoveries[mediaId] = attempts
+        val attempts = recoveries.record(mediaId, position)
         TrackLog.w(
             "BitChord",
             "playback failed for $mediaId at ${position}ms (${error.errorCodeName}), attempt $attempts",
