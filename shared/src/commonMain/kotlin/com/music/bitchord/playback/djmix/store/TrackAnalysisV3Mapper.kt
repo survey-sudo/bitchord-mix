@@ -41,6 +41,12 @@ import kotlin.math.roundToLong
  * - `integratedLufs` has no legacy source; it is the mean of the per-section
  *   LUFS when a map carries measured values, otherwise the -14 LUFS default.
  *
+ * Beat-grid coverage is explicit: [toV3] records [TrackAnalysisV3.beatsWholeTrack]
+ * when the list it persisted is the measured whole-file grid, and [fromV3]
+ * restores `wholeTrackBeats` only then. Head/tail unions, grids expanded from
+ * downbeats and rows that predate the flag come back through the head/tail
+ * sides alone, never as a whole-track grid.
+ *
  * Provenance is not dropped: [fromV3] attaches the row's declared
  * `contentHash`/`modelVersions`/`schema` as a frozen
  * [com.music.bitchord.playback.smart.TrackAnalysisProvenance] so a later
@@ -162,6 +168,7 @@ object TrackAnalysisV3Mapper {
             breathPocketsMs = analysis.breathPocketsMs.filter { it.endMs >= it.startMs && it.startMs >= 0L },
             pickupTimeMs = analysis.pickupTime?.takeIf { it.isFinite() && it >= 0.0 && it <= durationSec }
                 ?.let { (it * 1000.0).roundToLong() },
+            beatsWholeTrack = wholeTrackBeatsOf(analysis).isNotEmpty(),
         )
     }
 
@@ -253,6 +260,9 @@ object TrackAnalysisV3Mapper {
             vocalProbability = vocalProbability,
             headBeats = headBeats,
             tailBeats = tailBeats,
+            // Only a grid persisted as whole-file measured is restored as such; a window
+            // union or derived grid stays visible through the head/tail sides alone.
+            wholeTrackBeats = if (v3.beatsWholeTrack) v3.beatsMs.map { it / 1000.0 } else emptyList(),
             vocalWindows = vocalWindows,
             levelWindows = emptyList(),
             quality = when (v3.analysisLevel) {
@@ -441,6 +451,9 @@ object TrackAnalysisV3Mapper {
         return curve.toList()
     }
 
+    private fun wholeTrackBeatsOf(analysis: TrackAnalysis): List<Double> =
+        analysis.wholeTrackBeats.filter { it.isFinite() && it >= 0.0 }
+
     /**
      * Prefer measured whole-file beats. Legacy analysis keeps real beats only
      * on the head/tail sides; the flat list is their union. With no sides, expand each downbeat into its
@@ -448,7 +461,7 @@ object TrackAnalysisV3Mapper {
      * with no tempo either, fall back to the downbeats themselves.
      */
     private fun beatsMsOf(analysis: TrackAnalysis, downbeatsMs: List<Long>, bpm: Double, beatsPerBar: Int): List<Long> {
-        val wholeBeats = analysis.wholeTrackBeats.filter { it.isFinite() && it >= 0.0 }
+        val wholeBeats = wholeTrackBeatsOf(analysis)
         if (wholeBeats.isNotEmpty()) return toMsList(wholeBeats)
         val sideBeats = (analysis.headBeats?.beats.orEmpty() + analysis.tailBeats?.beats.orEmpty())
             .filter { it.isFinite() && it >= 0.0 }

@@ -166,6 +166,12 @@ data class TrackAnalysisV3(
     val loudSectionP90Lufs: Float = integratedLufs,
     /** Genuine pre-downbeat pickup onset; null means no detected anacrusis (0 is valid). */
     val pickupTimeMs: Long? = null,
+    /**
+     * True only when [beatsMs] is the measured whole-file beat grid. False for a head/tail
+     * window union, a grid expanded from downbeats, and every row written before this flag
+     * existed: it means "not known to cover the whole track", never "known partial".
+     */
+    val beatsWholeTrack: Boolean = false,
 ) {
     init {
         require(schema == 3) { "TrackAnalysisV3 requires schema == 3, got $schema" }

@@ -1,6 +1,8 @@
 package com.music.bitchord.playback.djmix
 
 import com.music.bitchord.djmix.core.contracts.deriveAutoMixEnergy
+import com.music.bitchord.playback.djmix.store.TrackAnalysisV3Mapper
+import com.music.bitchord.playback.smart.BeatSide
 import com.music.bitchord.playback.smart.EnergySample
 import com.music.bitchord.playback.smart.PhraseSection
 import com.music.bitchord.playback.smart.SectionFn
@@ -55,6 +57,27 @@ class AutoMixEnergyEvidenceTest {
         val high = autoEnergyEvidence(analysis, null, 60.0, null)
         assertTrue(requireNotNull(low.bass) < requireNotNull(high.bass))
         assertNull(autoEnergyEvidence(analysis.copy(wholeTrackBeats = emptyList()), null, 60.0, null).bass)
+    }
+
+    @Test fun cacheRestoreKeepsTheSubBassEvidenceOnlyForAWholeTrackGrid() {
+        val fresh = TrackAnalysis(status = TrackAnalysis.STATUS_READY, trackId = "t", duration = 100.0, bpm = 120.0,
+            beatConfidence = 0.9, quality = TrackAnalysis.QUALITY_FULL, wholeTrackBeats = List(10) { it * 10.0 },
+            perBeatSubBassRmsDb = List(10) { if (it < 3) -45f else -15f })
+        fun restore(analysis: TrackAnalysis) =
+            TrackAnalysisV3Mapper.fromV3(TrackAnalysisV3Mapper.toV3("t", "h", analysis, null, emptyMap()))
+
+        val restored = restore(fresh)
+        for (cue in listOf(10.0, 60.0)) {
+            assertEquals(autoEnergyEvidence(fresh, null, cue, null).bass, autoEnergyEvidence(restored, null, cue, null).bass)
+        }
+        assertNotNull(autoEnergyEvidence(restored, null, 60.0, null).bass)
+
+        // Beats that only cover head/tail windows are not a whole-track clock: no sub-bass time table.
+        fun side(beats: List<Double>) = BeatSide(beats, beats.filterIndexed { i, _ -> i % 4 == 0 }, 120.0, 0.9)
+        val windowed = fresh.copy(wholeTrackBeats = emptyList(),
+            headBeats = side(List(3) { it * 10.0 }), tailBeats = side(List(3) { 70.0 + it * 10.0 }),
+            perBeatSubBassRmsDb = List(6) { -15f })
+        assertNull(autoEnergyEvidence(restore(windowed), null, 70.0, null).bass)
     }
 
     @Test fun bpmFlowsIntoEvidenceOnlyWhenValidAndVc80SectionsAreRetained() {
