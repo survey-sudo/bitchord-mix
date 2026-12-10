@@ -249,7 +249,7 @@ class MoveExecutionSafetyTest {
         assertEquals(geometry.inbound.knotFrames, assertNotNull(script.renderGeometry).inbound.knotFrames)
         assertEquals(geometry.inbound.knotPositions, assertNotNull(script.renderGeometry).inbound.knotPositions)
         assertIs<MixOutcome.Ok<TransitionScriptV1>>(ScriptExecutionGuard.validateFrozen(script, plan))
-        val handover = rack.handoverFrame.toDouble() / f.sr
+        val handover = assertNotNull(rack.handoverFrame).toDouble() / f.sr
         for (lane in rack.incoming.lanes.filter { it.kind in setOf(Vc109LaneKind.LR4_HIGH_MID_GAIN, Vc109LaneKind.LR4_AIR_GAIN) }) {
             assertEquals(1f, at(lane, handover), 1e-5f)
         }
