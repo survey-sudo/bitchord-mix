@@ -281,11 +281,7 @@ internal class PrepCoordinator(
         override fun cancelPrepare(generation: Long) {
             val cur = pairPreparer?.state?.value
             if (cur != null && cur.generation == generation) {
-                // The reducer abandons a generation that waited too long for analysis. That analysis is
-                // exactly what the retry needs, so it keeps running instead of restarting from zero.
-                val waitingOnAnalysis = (mixExecutor.currentState() as? MixState.Failed)
-                    ?.let { it.generation == generation && it.reason == RefusalReason.WAITING_ON_ANALYSIS } == true
-                pairPreparer?.invalidate("cancelled:$generation", keepAnalysis = waitingOnAnalysis)
+                pairPreparer?.cancelPreparation(generation)
             }
             if (isIdle()) {
                 discardPrime()

@@ -77,6 +77,7 @@ enum class MixEventKind {
     PLAN_UPGRADE_READY,
     RENDERER_BUILD_STARTED,
     RENDERER_BUILD_REFUSED,
+    ANALYSIS_UPGRADE_AVAILABLE,
 }
 
 /** Immutable state of [MixMachine] (exactly 11 subclasses per B2). */
@@ -415,6 +416,9 @@ sealed interface MixState {
         override val backgrounded: Boolean = false,
         override val userPaused: Boolean = false,
         override val floorAttempted: Boolean = plan?.isFloor == true,
+        /** Evidence used by the refused preparation; only a strict upgrade may re-admit it. */
+        val outAnalysisLevel: AnalysisLevel = AnalysisLevel.NONE,
+        val inAnalysisLevel: AnalysisLevel = AnalysisLevel.NONE,
     ) : MixState {
         override val stateKind: MixStateKind get() = MixStateKind.FAILED
     }
@@ -462,6 +466,22 @@ sealed interface MixEvent {
         val refusalReason: RefusalReason? = null,
     ) : MixEvent {
         override val eventKind: MixEventKind get() = MixEventKind.ANALYSIS_READY
+    }
+
+    /** Fresh usable evidence for an exact planless refusal, with a current playback observation. */
+    @Serializable
+    @SerialName("analysis_upgrade_available")
+    data class AnalysisUpgradeAvailable(
+        val pair: PairKey,
+        val generation: Long,
+        val outLevel: AnalysisLevel,
+        val inLevel: AnalysisLevel,
+        val positionMs: Long,
+        /** Analysis mix-out cue (or outro/end when absent), not a frozen transition geometry. */
+        val exitMs: Long,
+        val barDurationMs: Long,
+    ) : MixEvent {
+        override val eventKind: MixEventKind get() = MixEventKind.ANALYSIS_UPGRADE_AVAILABLE
     }
 
     /** Planner froze [plan] for [generation]. */

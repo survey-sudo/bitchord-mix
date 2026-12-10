@@ -505,6 +505,8 @@ class PairPreparer(
     @Volatile private var collectorJob: Job? = null
     @Volatile private var inspectorCollectorJob: Job? = null
     @Volatile private var activeRequest: PrepRequest? = null
+    /** Identity only: cancelled work stays cancelled until MixMachine admits a new generation. */
+    @Volatile private var refusedRequest: PrepRequest? = null
     private val retainedPortfolio = AtomicReference<List<TransitionPlanV1>>(emptyList())
     private val retainedCursor = AtomicReference(0)
     private val verifiedPortfolio = java.util.concurrent.ConcurrentHashMap<String, PreparedPair>()
@@ -806,6 +808,7 @@ class PairPreparer(
         generationStartedElapsedMs = startedElapsedMs
         cancelAnalysisWait(gen)
         activeRequest = request
+        refusedRequest = null
         activeGeneration = gen
         setAnalysisPair(outId, inId, request.occurrenceToken)
         if (request.floorFrom == null) requestPairStemPrefetch(request)
@@ -1249,7 +1252,7 @@ class PairPreparer(
      */
     fun onAnalysisUpdated(trackId: String) {
         if (released) return
-        val req = activeRequest ?: return
+        val req = activeRequest ?: refusedRequest ?: return
         if (trackId != req.outTrack.id && trackId != req.inTrack.id) return
         val current = _state.value ?: return
         if (current.state in ACTIVE_EXECUTION_STATES && req.lookaheadTrack == null) return
@@ -1481,7 +1484,20 @@ class PairPreparer(
         telemetryEvent("mix.timing", timings.toTelemetryMap())
     }
 
+    /** Cancels machine work while retaining only an eligible planless refusal's upgrade subscription. */
+    fun cancelPreparation(gen: Long) {
+        if (_state.value?.generation != gen) return
+        val failed = (mixExecutor?.currentState() as? MixState.Failed)?.takeIf { it.generation == gen }
+        val retainUpgrade = failed?.plan == null && failed?.reason in setOf(
+            RefusalReason.WAITING_ON_ANALYSIS, RefusalReason.CHOREOGRAPHY_UNAVAILABLE,
+        )
+        val request = activeRequest?.takeIf { retainUpgrade && it.machineGeneration == gen }
+        invalidate("cancelled:$gen", keepAnalysis = retainUpgrade || failed?.reason == RefusalReason.WAITING_ON_ANALYSIS)
+        refusedRequest = request
+    }
+
     fun invalidate(reason: String = "", keepAnalysis: Boolean = false) {
+        refusedRequest = null
         generation.set(-1L)
         stemWindowPlanner.cancel()
         sessionManager.cancelObsoleteBuilds()
@@ -1520,6 +1536,7 @@ class PairPreparer(
         cancelAnalysisWait(-1L)
         activeIsMachine.set(false)
         activeRequest = null
+        refusedRequest = null
         val cur = _state.value
         collectorJob?.cancel()
         collectorJob = null
@@ -2074,13 +2091,18 @@ class PairPreparer(
     }
 
     private fun refineOnAnalysisUpdate(targetGen: Long, request: PrepRequest) {
+        val cur = _state.value ?: return
+        if (cur.generation != targetGen || cur.state in ACTIVE_EXECUTION_STATES) return
+        if (cur.outId != request.outTrack.id || cur.inId != request.inTrack.id) return
+
+        if (cur.state == PrepState.IDLE) {
+            requestReplanOnAnalysisUpgrade(targetGen, request)
+            return
+        }
         if (!awaitThermalBudget(targetGen)) {
             abandonPreparation(targetGen, request, RefusalReason.THERMAL_THROTTLED, "prep_thermal_throttled")
             return
         }
-        val cur = _state.value ?: return
-        if (cur.generation != targetGen || cur.state == PrepState.IDLE || cur.state in ACTIVE_EXECUTION_STATES) return
-        if (cur.outId != request.outTrack.id || cur.inId != request.inTrack.id) return
 
         val rawOut = analysisFor(request.outTrack.id)
         val rawIn = analysisFor(request.inTrack.id)
@@ -2226,6 +2248,33 @@ class PairPreparer(
                 )
             }
             else -> refreshAnalysis()
+        }
+    }
+
+    private fun requestReplanOnAnalysisUpgrade(targetGen: Long, request: PrepRequest) {
+        val execution = mixExecutor ?: return
+        // StartPrepare touches the live player. Serialize admission with skip/seek/Classic start.
+        scope.launch(mainDispatcher) {
+            val current = _state.value ?: return@launch
+            if (released || current.generation != targetGen || current.state != PrepState.IDLE ||
+                current.transitionPlanV1 != null || request.machineGeneration != targetGen ||
+                (activeRequest !== request && refusedRequest !== request)
+            ) return@launch
+            val out = analysisFor(request.outTrack.id)
+            val into = analysisFor(request.inTrack.id)
+            if (!out.isUsable || !into.isUsable) return@launch
+            val durationSec = request.outTrack.durationSec.takeIf { it.isFinite() && it > 1.0 } ?: out.duration
+            if (!durationSec.isFinite() || durationSec <= 0.0) return@launch
+            val exitSec = (out.mixOutTime.takeIf { it.isFinite() && it > 0.0 }
+                ?: out.outroStartTime.takeIf { it.isFinite() && it > 0.0 } ?: durationSec).coerceAtMost(durationSec)
+            execution.dispatch(MixEvent.AnalysisUpgradeAvailable(
+                pair = com.music.bitchord.djmix.core.machine.PairKey(request.outTrack.id, request.inTrack.id, request.occurrenceToken),
+                generation = targetGen,
+                outLevel = analysisLevelOf(out), inLevel = analysisLevelOf(into),
+                positionMs = (positionSecProvider().coerceAtLeast(request.positionSec) * 1000.0).roundToLong(),
+                exitMs = (exitSec * 1000.0).roundToLong(),
+                barDurationMs = (barSeconds(out.bpm, 0.5) * 1000.0).roundToLong().coerceAtLeast(500L),
+            ))
         }
     }
 

@@ -82,6 +82,8 @@ class MixCoreMatrixAndContractsTest {
         MixEventKind.NEXT_KNOWN to MixEvent.NextKnown(pair, 10_000L, DjLevel.CLUB, true),
         MixEventKind.QUEUE_EDITED to MixEvent.QueueEdited("in-B", 10_000L),
         MixEventKind.ANALYSIS_READY to MixEvent.AnalysisReady("out-A", AnalysisLevel.FULL, 1L),
+        MixEventKind.ANALYSIS_UPGRADE_AVAILABLE to MixEvent.AnalysisUpgradeAvailable(
+            pair, 1L, AnalysisLevel.FULL, AnalysisLevel.FULL, 10_000L, 180_000L, 2_000L),
         MixEventKind.PLAN_FROZEN to MixEvent.PlanFrozen(plan(1L), 1L),
         MixEventKind.PLAN_UPGRADE_READY to MixEvent.PlanUpgradeReady("plan-m", plan(1L).copy(planId = "plan-full")),
         MixEventKind.REGIONS_READY to MixEvent.RegionsReady("plan-m", 1L),

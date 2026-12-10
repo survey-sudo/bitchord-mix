@@ -237,7 +237,7 @@ class MixMachinePropertyTest {
         }
         return when {
             state is MixState.Idle || state is MixState.Done || state is MixState.Suspended || state is MixState.Failed ->
-                terminalEvent(rnd, positionMs)
+                terminalEvent(state, rnd, positionMs)
             state is MixState.Preparing || state is MixState.Moved ->
                 prepEvent(state, rnd, positionMs)
             state is MixState.Ready -> readyEvent(state, rnd, positionMs)
@@ -249,9 +249,12 @@ class MixMachinePropertyTest {
         }
     }
 
-    private fun terminalEvent(rnd: Random, positionMs: Long): MixEvent {
+    private fun terminalEvent(state: MixState, rnd: Random, positionMs: Long): MixEvent {
         val roll = rnd.nextInt(100)
         return when {
+            roll < 10 -> MixEvent.AnalysisUpgradeAvailable(
+                state.pair ?: PairKey("out-A", "in-A"), state.generation,
+                AnalysisLevel.FULL, AnalysisLevel.FULL, positionMs, positionMs + 60_000L, 2_000L),
             roll < 60 -> makeNextKnown(rnd, positionMs)
             roll < 70 -> MixEvent.Tick(positionMs = positionMs, isPlaying = true)
             roll < 80 -> MixEvent.LevelChanged(level = randomLevel(rnd))

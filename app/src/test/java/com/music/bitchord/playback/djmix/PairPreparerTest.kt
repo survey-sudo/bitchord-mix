@@ -76,6 +76,107 @@ class PairPreparerTest {
     private val requiredPcm = ConcurrentHashMap<String, Pair<Double, Double>>()
 
     @Test
+    fun planlessRefusalReplansOnFullThroughMachineAndProductionCancellationPath() {
+        verifyPlanlessAnalysisUpgrade("replan")
+    }
+
+    @Test
+    fun planlessRefusalWithoutLeadStaysRefusedOnFull() {
+        verifyPlanlessAnalysisUpgrade("no-lead")
+    }
+
+    @Test
+    fun skippedPlanlessGenerationIsNotRevivedOnFull() {
+        verifyPlanlessAnalysisUpgrade("skip")
+    }
+
+    @Test
+    fun classicAlreadyStartedIsNotRevivedOnFull() {
+        verifyPlanlessAnalysisUpgrade("fired")
+    }
+
+    private fun verifyPlanlessAnalysisUpgrade(outcome: String) {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val worker = Executors.newSingleThreadExecutor()
+        val analyses = ConcurrentHashMap(mapOf(
+            "A" to usableAnalysis("A").copy(quality = TrackAnalysis.QUALITY_HEAD),
+            "B" to usableAnalysis("B"),
+        ))
+        val position = AtomicLong(10_000L)
+        val selections = AtomicInteger()
+        val cancelledAnalyses = CopyOnWriteArrayList<String>()
+        val starts = CopyOnWriteArrayList<Long>()
+        lateinit var preparer: PairPreparer
+        val adapter = PrepOnlyDeckAdapter(
+            onStart = { effect ->
+                starts += effect.generation
+                preparer.trigger(PrepRequest(PrepTrack("A", 200.0), PrepTrack("B", 200.0), DjLevel.CLUB,
+                    effect.positionMs / 1000.0, 8_000, machineGeneration = effect.generation,
+                    occurrenceToken = effect.pair.occurrenceToken), force = true)
+            },
+            onCancel = { preparer.cancelPreparation(it) },
+        )
+        val execution = MixExecutor(adapter)
+        preparer = PairPreparer(
+            scope = scope, analysisFor = { analyses.getValue(it) }, analysisUpdates = MutableSharedFlow(),
+            analysisRunningFor = { it == "A" && analyses.getValue(it).quality != TrackAnalysis.QUALITY_FULL },
+            positionSecProvider = { position.get() / 1000.0 },
+            canUseStems = { false }, capabilities = { 0 }, fullStructureWaitMs = 0L,
+            planSelector = TransitionPlanSelector { input ->
+                selections.incrementAndGet()
+                if (input.outAnalysis.quality != TrackAnalysis.QUALITY_FULL) SelectedPlan(plan = null,
+                    refusalReason = RefusalReason.CHOREOGRAPHY_UNAVAILABLE, fallbackReason = "no-compatible-acoustic-placement")
+                else selectedTestPlan(input, testPlan(), "S5")
+            },
+            decodeRegion = ::decodedRegion, separateStems = { _, _, _, _, _, _ -> null },
+            executor = worker, mainDispatcher = Dispatchers.Unconfined, cancelAnalysis = { cancelledAnalyses += it },
+        )
+        try {
+            preparer.attachExecutionBridge(execution)
+            val pair = PairKey("A", "B", "slot-1")
+            val gen = execution.dispatch(MixEvent.NextKnown(pair, 10_000L, CoreDjLevel.CLUB)).first.generation
+            worker.submit {}.get(4, TimeUnit.SECONDS)
+            assertTrue(execution.currentState() is MixState.Failed)
+            assertEquals(PrepState.IDLE, preparer.state.value?.state)
+            assertEquals(1, selections.get())
+            assertTrue("Planless cancellation must keep the upgrading analysis in flight", cancelledAnalyses.isEmpty())
+            // Same evidence, unrelated updates and progress ticks cannot retry the refused generation.
+            preparer.onAnalysisUpdated("A")
+            preparer.onAnalysisUpdated("C")
+            preparer.onEarlyStemProgress(50.0, 200.0)
+            worker.submit {}.get(4, TimeUnit.SECONDS)
+            assertEquals(1, selections.get())
+            when (outcome) {
+                "no-lead" -> position.set(175_000L)
+                "skip" -> execution.dispatch(MixEvent.UserSkip)
+                "fired" -> preparer.markRunning("A", "B")
+            }
+            analyses["A"] = usableAnalysis("A")
+            repeat(4) { preparer.onAnalysisUpdated("A") }
+            worker.submit {}.get(4, TimeUnit.SECONDS)
+            worker.submit {}.get(4, TimeUnit.SECONDS) // Drain the fresh pipeline queued by StartPrepare.
+            if (outcome == "replan") {
+                assertEquals(listOf(gen, gen + 1L), starts)
+                assertEquals(2, selections.get())
+                assertEquals(gen + 1L, preparer.state.value?.generation)
+                assertEquals(PrepState.PREPARED, preparer.state.value?.state)
+                val plan = requireNotNull(preparer.state.value?.transitionPlanV1)
+                assertEquals(plan.planId, execution.currentState().plan?.planId)
+                assertTrue(execution.currentState() is MixState.Preparing)
+                repeat(4) { preparer.onAnalysisUpdated("A") }
+                worker.submit {}.get(4, TimeUnit.SECONDS)
+                assertEquals("Duplicate FULL arrival must not retry", 2, selections.get())
+            } else {
+                assertEquals(listOf(gen), starts)
+                assertEquals(1, selections.get())
+                assertEquals(gen, preparer.state.value?.generation)
+                assertEquals(if (outcome == "fired") PrepState.RUNNING else PrepState.IDLE, preparer.state.value?.state)
+                if (outcome == "no-lead") assertTrue(execution.currentState() is MixState.Failed)
+            }
+        } finally { preparer.release(); execution.close(); scope.cancel() }
+    }
+
+    @Test
     fun timeoutWithNothingInFlightAbandonsButNeverCancelsAnalysisAndLateEvidenceWaitsForFreshGeneration() {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val worker = Executors.newSingleThreadExecutor()
@@ -1039,12 +1140,17 @@ class PairPreparerTest {
         return selectedPlan(input, plan, prep, recipeId)
     }
 
-    private class PrepOnlyDeckAdapter : MixDeckAdapter {
+    private class PrepOnlyDeckAdapter(
+        val onStart: (MixEffect.StartPrepare) -> Unit = {},
+        val onCancel: (Long) -> Unit = {},
+    ) : MixDeckAdapter {
         val rendererRequests = CopyOnWriteArrayList<String>()
         var cancellations = 0
 
-        override fun startPrepare(pair: PairKey, generation: Long, djLevel: CoreDjLevel, positionMs: Long, minExitMs: Long?, preferNoStemVariant: Boolean, excludedRecipeIds: Set<String>) = Unit
-        override fun cancelPrepare(generation: Long) { cancellations++ }
+        override fun startPrepare(pair: PairKey, generation: Long, djLevel: CoreDjLevel, positionMs: Long, minExitMs: Long?, preferNoStemVariant: Boolean, excludedRecipeIds: Set<String>) {
+            onStart(MixEffect.StartPrepare(pair, generation, djLevel, positionMs, minExitMs, preferNoStemVariant, excludedRecipeIds))
+        }
+        override fun cancelPrepare(generation: Long) { cancellations++; onCancel(generation) }
         override fun prepareRendererOffThread(planId: String, generation: Long, useNoStemVariant: Boolean) { rendererRequests += planId }
         override fun armTransition(planId: String, generation: Long, atMs: Long, btLatencyOffsetMs: Long) = Unit
         override fun disarmTransition(planId: String, generation: Long) = Unit

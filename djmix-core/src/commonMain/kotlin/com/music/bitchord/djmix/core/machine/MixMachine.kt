@@ -40,6 +40,7 @@ object MixMachine {
         is MixEvent.NextKnown -> onNextKnown(state, event, config)
         is MixEvent.QueueEdited -> onQueueEdited(state, event, config)
         is MixEvent.AnalysisReady -> onAnalysisReady(state, event, config)
+        is MixEvent.AnalysisUpgradeAvailable -> onAnalysisUpgradeAvailable(state, event, config)
         is MixEvent.PlanFrozen -> onPlanFrozen(state, event, config)
         is MixEvent.PlanUpgradeReady -> onPlanUpgradeReady(state, event, config)
         is MixEvent.RegionsReady -> onRegionsReady(state, event, config)
@@ -260,6 +261,32 @@ object MixMachine {
                 else if (isIn && event.level.ordinal > p.inAnalysisLevel.ordinal) event.level else p.inAnalysisLevel,
         ).toState()
         return emitUiIfChanged(state, next, config)
+    }
+
+    private fun onAnalysisUpgradeAvailable(
+        state: MixState,
+        event: MixEvent.AnalysisUpgradeAvailable,
+        config: MixMachineConfig,
+    ): Pair<MixState, List<MixEffect>> {
+        if (state !is MixState.Failed || state.plan != null || event.generation != state.generation ||
+            event.pair != state.pair || state.reason !in setOf(
+                RefusalReason.CHOREOGRAPHY_UNAVAILABLE, RefusalReason.WAITING_ON_ANALYSIS,
+            ) || event.outLevel == AnalysisLevel.NONE || event.inLevel == AnalysisLevel.NONE ||
+            event.outLevel.ordinal < state.outAnalysisLevel.ordinal || event.inLevel.ordinal < state.inAnalysisLevel.ordinal ||
+            (event.outLevel == state.outAnalysisLevel && event.inLevel == state.inAnalysisLevel) ||
+            event.positionMs < 0L || event.barDurationMs <= 0L ||
+            event.exitMs - event.positionMs <= config.commitLeadMs(event.barDurationMs) + FULL_UPGRADE_SAFETY_MARGIN_MS
+        ) return state to emptyList()
+
+        val (next, effects) = startPrep(
+            state, event.pair, state.djLevel, event.positionMs, isPlaying = !state.userPaused,
+            excludedRecipes = emptySet(), cancelExisting = false, retireIncoming = false,
+            telemetryType = TelemetryEventType.MIX_PREP_STARTED, config = config,
+            telemetryDetail = "replanned_on_analysis_upgrade|previousGeneration=${state.generation}|" +
+                "out=${state.outAnalysisLevel}->${event.outLevel}|in=${state.inAnalysisLevel}->${event.inLevel}",
+        )
+        // Seed the admitted evidence before StartPrepare runs, so a second refusal cannot retry it.
+        return (next as MixState.Preparing).copy(outAnalysisLevel = event.outLevel, inAnalysisLevel = event.inLevel) to effects
     }
 
     private fun onPlanFrozen(state: MixState, event: MixEvent.PlanFrozen, config: MixMachineConfig): Pair<MixState, List<MixEffect>> {
@@ -1072,6 +1099,8 @@ object MixMachine {
             btLatencyMs = p.btLatencyMs, thermalLevel = p.thermalLevel, backgrounded = p.backgrounded,
             userPaused = p.userPaused,
             floorAttempted = p.floorAttempted,
+            outAnalysisLevel = p.outAnalysisLevel,
+            inAnalysisLevel = p.inAnalysisLevel,
         )
         val effects = buildList {
             add(MixEffect.CancelPrepare(p.generation))
@@ -1334,6 +1363,7 @@ object MixMachine {
         telemetryType: TelemetryEventType,
         config: MixMachineConfig,
         resetFloorAttempt: Boolean = false,
+        telemetryDetail: String? = null,
     ): Pair<MixState, List<MixEffect>> {
         val newGen = previous.generation + 1
         val degrade = shouldDegradeStems(previous)
@@ -1348,7 +1378,7 @@ object MixMachine {
             if (cancelExisting) add(MixEffect.CancelPrepare(previous.generation))
             if (retireIncoming) add(MixEffect.Retire(DeckTarget.IN, previous.generation, preserveSurvivor = true))
             add(MixEffect.StartPrepare(newPair, newGen, newLevel, positionMs, null, degrade, excludedRecipes))
-            add(emitTelemetry(prep, telemetryType, timestampMs = positionMs))
+            add(emitTelemetry(prep, telemetryType, timestampMs = positionMs, detail = telemetryDetail))
             add(MixEffect.ShowUi(uiStateFor(prep, config)))
         }
         return prep to effects
