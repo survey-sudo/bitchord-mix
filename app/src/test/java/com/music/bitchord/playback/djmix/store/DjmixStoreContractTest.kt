@@ -105,15 +105,15 @@ class DjmixStoreContractTest {
     @Test
     fun oldPerceptionEvidenceRequiresReanalysisEvenWithoutModelChanges() {
         val models = mapOf("beat" to "v1")
-        for (version in listOf(0, 1)) {
+        for (version in listOf(0, 1, 2)) {
             val reason = DjmixAnalysisStore.staleReason(3, models, models, version)
             assertNotNull("perception $version must not be relabeled as current", reason)
             assertTrue(reason!!, reason.contains("perception"))
             assertNotNull(DjmixAnalysisStore.staleReason(3, models, emptyMap(), version))
         }
-        assertEquals(2, DjmixAnalysisStore.PERCEPTION_VERSION)
-        assertNull(DjmixAnalysisStore.staleReason(3, models, models, 2))
-        assertNull(DjmixAnalysisStore.staleReason(3, models, emptyMap(), 2))
+        assertEquals(3, DjmixAnalysisStore.PERCEPTION_VERSION)
+        assertNull(DjmixAnalysisStore.staleReason(3, models, models, 3))
+        assertNull(DjmixAnalysisStore.staleReason(3, models, emptyMap(), 3))
     }
 
     @Test
