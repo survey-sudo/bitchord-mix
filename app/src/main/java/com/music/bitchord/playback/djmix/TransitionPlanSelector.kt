@@ -63,6 +63,8 @@ data class PlanInput(
     val upcomingTracks: List<com.music.bitchord.djmix.core.planner.UpcomingTrackSummary> = emptyList(),
     val mixEnergy: Int = defaultEnergyFor(toCoreDjLevel(djLevel)),
     val floorFrom: TransitionPlanV1? = null,
+    /** Per-candidate "its stems are in hand" check; absent, the planner takes stems on faith. */
+    val stemReadiness: com.music.bitchord.djmix.core.planner.StemReadiness? = null,
 )
 
 /** Selected transition geometry, concrete `LoopMix.Plan`, and frozen V1 contract for [PairPreparer]. */
@@ -166,6 +168,7 @@ class DefaultTransitionPlanSelector(
                     pathHint = "floor-native", fallbackReason = "floor_after:${anchor.recipeId}",
                 )
                 is MixOutcome.Refused -> SelectedPlan(null, fallbackReason = floor.detail, refusalReason = floor.reason)
+            stemReadiness = input.stemReadiness,
                 is MixOutcome.Failed -> SelectedPlan(null, fallbackReason = floor.message, refusalReason = RefusalReason.RENDERER_UNAVAILABLE)
             }
         }

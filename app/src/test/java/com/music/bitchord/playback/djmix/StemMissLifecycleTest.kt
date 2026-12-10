@@ -36,32 +36,36 @@ import kotlin.math.ceil
 
 /** A forced selection isolates preparation lifecycle from ranking or recipe taste. No JNI needed. */
 class StemMissLifecycleTest {
-    @Test fun stemMissKeepsFrozenRecipeExitEntryAndRegionsWhenItsDryVariantCompiles() {
+    @Test fun aStemMoveWithoutItsStemsIsRankedAgainstNotRewrittenIntoADryCopyOfItself() {
         Rig().use { r ->
             r.run()
             val ready = r.pair
+            val failed = requireNotNull(r.original.transitionPlanV1)
             assertEquals(PrepState.PREPARED, ready.state)
-            assertEquals(1, r.inputs.size)
-            assertEquals(r.original.transitionPlanV1, ready.transitionPlanV1)
-            assertSame(r.original.plan, ready.plan)
-            assertSame(r.decoded.getValue("out"), ready.outRegion)
-            assertSame(r.decoded.getValue("in"), ready.inRegion)
-            assertTrue(ready.useNoStemVariant)
-            assertEquals("stem-miss-same-recipe-no-stem", ready.timings.path)
-            assertEquals(listOf("same_recipe_no_stem"), r.rungs())
-            val event = r.degradationEvents().single()
-            assertEquals(ready.transitionPlanV1?.frozenExitMs, event["exitMs"])
-            assertEquals(ready.transitionPlanV1?.frozenEntryMs, event["entryMs"])
-            assertEquals(2, r.decodeCalls)
+            // A fresh ranking among what can play: stems may still compete on their own readiness, the floor is not asked.
+            assertEquals(2, r.inputs.size)
+            assertNull(r.inputs[1].floorFrom)
+            assertFalse(r.inputs[1].preferNoStemVariant)
+            assertNotNull(r.inputs[1].stemReadiness)
+            val chosen = requireNotNull(ready.transitionPlanV1)
+            assertNotEquals("fresh plan id", failed.planId, chosen.planId)
+            assertFalse("a better stemless move exists, so the floor does not stand in", chosen.isFloor)
+            assertTrue(chosen.requiredStems.isEmpty())
+            assertNotEquals(DjTechnique.STEM_MASHUP_VOCAL_OVER, chosen.choreography?.technique)
+            assertFalse(ready.useNoStemVariant)
+            assertEquals("stems_unavailable_reranked", ready.timings.fallbackReason)
+            val event = r.events.single { it.first == "mix.plan.reranked" }.second
+            assertEquals(failed.planId, event["fromPlanId"])
+            assertEquals(false, event["stemlessOnly"])
+            assertEquals(0, r.separations)
         }
     }
 
-    @Test fun refusedSameRecipeDryCompileRequestsFloorAtFrozenExitAndCueBeforeAnyRerank() {
-        Rig(refuseDryCompile = true).use { r ->
+    @Test fun onlyWhenNothingBetterCanPlayDoesTheAnchoredFloorStandInAtTheMovesOwnExitAndEntry() {
+        Rig(rerank = Rerank.NOTHING).use { r ->
             r.run()
-            assertEquals(2, r.inputs.size)
-            val floorInput = r.inputs.last()
             val anchor = requireNotNull(r.original.transitionPlanV1)
+            val floorInput = r.inputs.last()
             assertEquals(anchor, floorInput.floorFrom)
             assertTrue(floorInput.preferNoStemVariant)
             assertFalse(floorInput.stemsExpected)
@@ -73,45 +77,39 @@ class StemMissLifecycleTest {
             assertNotEquals(anchor.planId, floor.planId)
             assertEquals(anchor.frozenExitMs, floor.frozenExitMs)
             assertEquals(anchor.frozenEntryMs, floor.frozenEntryMs)
-            assertEquals("stem-miss-floor-native", r.pair.timings.path)
-            assertEquals(listOf("anchored_floor"), r.rungs())
+            assertEquals("stem-rerank-floor-native", r.pair.timings.path)
         }
     }
 
-    @Test fun onlyAnUnavailableAnchoredFloorAllowsDryReselection() {
-        Rig(refuseDryCompile = true, refuseFloor = true).use { r ->
+    @Test fun aReRankedStemMoveThatAlsoMissesIsRankedAgainstStemlessSoTheLoopEnds() {
+        Rig(rerank = Rerank.STEM_AGAIN).use { r ->
             r.run()
             assertEquals(3, r.inputs.size)
-            assertNotNull(r.inputs[1].floorFrom)
-            assertNull(r.inputs[2].floorFrom)
-            assertTrue(r.inputs[2].preferNoStemVariant)
-            assertEquals(PrepState.PREPARED, r.pair.state)
-            assertEquals(listOf("anchored_floor", "reselect"), r.rungs())
+            assertFalse(r.inputs[1].preferNoStemVariant)
+            assertTrue("the second miss ranks stemless only", r.inputs[2].preferNoStemVariant)
+            assertTrue(requireNotNull(r.pair.transitionPlanV1).requiredStems.isEmpty())
+            assertEquals(listOf(false, true), r.events.filter { it.first == "mix.plan.reranked" }.map { it.second["stemlessOnly"] })
         }
     }
 
-    @Test fun dryPreparationRequestsDryRendererForSameIdentityAndStaleCompletionIsInert() {
-        Rig().use { r ->
-            r.run()
-            val plan = requireNotNull(r.pair.transitionPlanV1)
-            val preparing = MixState.Preparing(
-                PairKey("out", "in"), plan.generation, plan.djLevel,
-                plan = plan, regionsReady = true, stemsRequired = plan.requiredStems.size,
-            )
-            val event = MixEvent.StemsReady(plan.planId, plan.generation, 0, 0,
-                useNoStemVariant = r.pair.useNoStemVariant)
-            val (after, effects) = MixMachine.reduce(preparing, event)
-            assertTrue((after as MixState.Preparing).usingNoStemVariant)
-            assertEquals(listOf(MixEffect.PrepareRenderer(plan.planId, plan.generation, true)),
-                effects.filterIsInstance<MixEffect.PrepareRenderer>())
-            val stale = MixMachine.reduce(preparing, event.copy(generation = plan.generation - 1))
-            assertEquals(preparing, stale.first)
-            assertTrue(stale.second.isEmpty())
+    @Test fun aStemPlanHasNoDryVariantSoTheMachineNeverDegradesItInPlace() {
+        val frozen = Rig().use { r -> r.run(); requireNotNull(r.original.transitionPlanV1) }
+        fun effectsAtDegradeLead(plan: TransitionPlanV1): List<MixEffect.PrepareRenderer> {
+            val preparing = MixState.Preparing(PairKey("out", "in"), plan.generation, plan.djLevel, plan = plan,
+                regionsReady = true, stemsRequired = plan.requiredStems.size, lastPositionMs = 140_000)
+            // Inside the last six seconds before commit with the stems still missing.
+            return MixMachine.reduce(preparing, MixEvent.Tick(147_000, true)).second.filterIsInstance<MixEffect.PrepareRenderer>()
         }
+        assertTrue("control: a plan with a dry variant still degrades in place",
+            effectsAtDegradeLead(frozen.copy(hasNoStemVariant = true)).any { it.useNoStemVariant })
+        assertTrue("a stem move has none: it is ranked against, never played as a dry copy of itself",
+            effectsAtDegradeLead(frozen.copy(hasNoStemVariant = false)).none { it.useNoStemVariant })
     }
+
+    private enum class Rerank { STEMLESS, NOTHING, STEM_AGAIN }
 
     private class Rig(
-        private val refuseDryCompile: Boolean = false,
+        private val rerank: Rerank = Rerank.STEMLESS,
         private val refuseFloor: Boolean = false,
     ) : StemWindowHost, AutoCloseable {
         override val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
@@ -120,7 +118,8 @@ class StemMissLifecycleTest {
         override val stemLock = Any()
         val inputs = mutableListOf<PlanInput>()
         val decoded = mutableMapOf<String, LoopRegion>()
-        private val events = mutableListOf<Pair<String, Map<String, Any?>>>()
+        val events = mutableListOf<Pair<String, Map<String, Any?>>>()
+        var separations = 0
         var decodeCalls = 0
         private var position = 10.0
         val request = PrepRequest(PrepTrack("out", 240.0), PrepTrack("in", 240.0),
@@ -139,32 +138,42 @@ class StemMissLifecycleTest {
         override fun selectPlan(input: PlanInput): SelectedPlan? {
             inputs += input
             if (input.floorFrom != null) return if (refuseFloor) null else selector.select(input)
-            if (inputs.size > 1) {
-                // The final rung returns a different executable plan deterministically;
-                // only reaching this branch matters, not which technique a ranker likes today.
-                val anchor = requireNotNull(original.transitionPlanV1)
-                return selector.select(input.copy(floorFrom = anchor))
+            if (inputs.size == 1) {
+                assertTrue(input.stemsExpected)
+                return stemPlan(input, "forced-stem-move").also { original = it }
             }
-            assertTrue(input.stemsExpected)
-            val recipe = requireNotNull(RecipeRegistry.byId("F4"))
-            val frozen = TransitionPlanV1(
-                planId = "forced-stem-move", generation = input.machineGeneration,
+            // The re-rank. Which technique a ranker likes today is not under test: only how the lifecycle reacts.
+            return when (rerank) {
+                Rerank.NOTHING -> null
+                Rerank.STEMLESS -> stemlessPlan(input)
+                Rerank.STEM_AGAIN -> if (!input.preferNoStemVariant) stemPlan(input, "second-stem-move") else stemlessPlan(input)
+            }
+        }
+
+        private fun frozen(input: PlanInput, id: String, recipeId: String, move: Vc108Choreography, stems: Set<com.music.bitchord.djmix.core.contracts.DeckStemRequirement>): TransitionPlanV1 {
+            val recipe = requireNotNull(RecipeRegistry.byId(recipeId))
+            return TransitionPlanV1(
+                planId = id, generation = input.machineGeneration,
                 outTrackId = "out", inTrackId = "in", djLevel = DjLevel.FESTIVAL,
                 geometry = TransitionGeometry.STRAIGHT, frozenExitMs = 160_000, frozenEntryMs = 8_000,
                 swapDownbeatMs = 168_000, overlapDurationMs = 16_000, barDurationMs = 2_000,
-                recipeId = recipe.id, recipeName = recipe.name,
-                requiredStems = recipe.requirements.requiredStems, hasNoStemVariant = true,
-                recipeParams = mapOf("clubEngine" to 1.0, "incomingHoldSec" to 0.0),
-                choreography = Vc108Choreography(DjTechnique.STEM_MASHUP_VOCAL_OVER, beatMatched = true),
+                recipeId = recipe.id, recipeName = recipe.name, requiredStems = stems,
+                hasNoStemVariant = stems.isEmpty(),
+                recipeParams = mapOf("clubEngine" to 1.0, "incomingHoldSec" to 0.0), choreography = move,
             )
-            original = requireNotNull(selector.buildConcreteFromPlanV1(frozen, input, 240.0, 240.0)).let {
-                // Make the compiler genuinely refuse this frozen value (its own frozen_recipe_id_mismatch
-                // check); RecipeV2's constructor rejects malformed values before any compile.
-                if (refuseDryCompile) it.copy(frozenRecipe = recipe.copy(id = "${recipe.id}-refused")) else it
-            }
-            assertNotNull(original.plan)
-            return original
         }
+
+        private fun stemPlan(input: PlanInput, id: String): SelectedPlan {
+            val recipe = requireNotNull(RecipeRegistry.byId("F4"))
+            return requireNotNull(selector.buildConcreteFromPlanV1(
+                frozen(input, id, "F4", Vc108Choreography(DjTechnique.STEM_MASHUP_VOCAL_OVER, beatMatched = true),
+                    recipe.requirements.requiredStems), input, 240.0, 240.0)).also { assertNotNull(it.plan) }
+        }
+
+        private fun stemlessPlan(input: PlanInput): SelectedPlan =
+            requireNotNull(selector.buildConcreteFromPlanV1(
+                frozen(input, "reranked-stemless", "S2", Vc108Choreography(DjTechnique.PHRASE_BLEND, beatMatched = true), emptySet()),
+                input, 240.0, 240.0)).also { assertNotNull(it.plan) }
         override fun isAborted(gen: Long) = false
         override fun nowMs() = 100L
         override fun positionSec() = position
@@ -185,7 +194,7 @@ class StemMissLifecycleTest {
             return LoopRegion(FloatArray(frames), FloatArray(frames), fromSec).also { decoded[track.id] = it }
         }
         override fun separateStems(trackId: String, left: FloatArray, right: FloatArray, sampleRate: Int,
-            regionStartSec: Double, shouldAbort: () -> Boolean): StemSet? = error("CPU miss must not launch inference")
+            regionStartSec: Double, shouldAbort: () -> Boolean): StemSet? { separations++; error("a stem move must not wait on live separation") }
         override fun publishIfCurrent(gen: Long, transform: (PreparedPair) -> PreparedPair) { pair = transform(pair) }
         override fun mixExecutor(): MixExecutor? = null
         override fun onArtworkPrefetch(item: MediaItem) = Unit

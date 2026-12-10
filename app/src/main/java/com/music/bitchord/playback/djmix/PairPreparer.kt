@@ -49,6 +49,7 @@ import java.nio.ByteOrder
 import com.music.bitchord.playback.loopmix.LoopMixRenderer
 import com.music.bitchord.playback.loopmix.LoopMixSession
 import com.music.bitchord.playback.loopmix.LoopRegion
+import com.music.bitchord.djmix.core.planner.StemReadiness
 import com.music.bitchord.playback.smart.PortfolioCandidateRef
 import com.music.bitchord.playback.smart.TryAnotherMoveDecision
 import com.music.bitchord.playback.smart.TRY_ANOTHER_MOVE_MIN_LEAD_MS
@@ -477,7 +478,7 @@ class PairPreparer(
     private val setAnalysisPair: (String, String, String?) -> Unit = { _, _, _ -> },
     private val stemsEnabled: () -> Boolean = { true },
     private val cachedStemProvider: (String) -> com.music.bitchord.playback.smart.StemProvider? = { null },
-    private val cachedStemCoverage: (String, Int, Double, Double) -> Boolean = { _, _, _, _ -> false },
+    private val cachedStemCoverage: (String, Int, Double, Double, Boolean) -> Boolean = { _, _, _, _, _ -> false },
     private val requestPairStemPrefetch: (PrepRequest) -> Unit = {},
 ) {
     private val _state = MutableStateFlow<PreparedPair?>(null)
@@ -641,6 +642,8 @@ class PairPreparer(
             this@PairPreparer.publishIfCurrent(gen, transform)
         }
         override fun mixExecutor(): MixExecutor? = mixExecutor
+        override fun hasCachedStemKinds(trackId: String, sampleRate: Int, startSec: Double, endSec: Double, kinds: Collection<StemKind>): Boolean =
+            this@PairPreparer.hasCachedStemKinds(trackId, sampleRate, startSec, endSec, kinds)
         override fun onArtworkPrefetch(item: MediaItem) = this@PairPreparer.onArtworkPrefetch(item)
         override fun scheduleSafeTierBuild(gen: Long, planId: String) {
             if (!com.music.bitchord.playback.loopmix.LoopMixRenderer.available) return
@@ -1031,6 +1034,7 @@ class PairPreparer(
                     lyricsOut = request.lyricsOut.toCoreLyricSpans(),
                     lyricsIn = request.lyricsIn.toCoreLyricSpans(),
                     upcomingTracks = request.upcomingTracks,
+                    stemReadiness = if (liveStemsExpected(request)) stemReadinessFor(request) else null,
                 ),
             )
             if (probe !is MixOutcome.Ok) return false
@@ -1238,6 +1242,7 @@ class PairPreparer(
                     lyricsOut = request.lyricsOut.toCoreLyricSpans(),
                     lyricsIn = request.lyricsIn.toCoreLyricSpans(),
                     upcomingTracks = request.upcomingTracks,
+                    stemReadiness = if (liveStemsExpected(request)) stemReadinessFor(request) else null,
                 ),
             )
             portfolio.candidates
@@ -1634,7 +1639,27 @@ class PairPreparer(
     }
 
     private fun hasCachedStemsFor(id: String, rate: Int, start: Double, end: Double): Boolean =
-        stemsEnabled() && (canonicalResources.hasStems(id, rate, start, end) || cachedStemCoverage(id, rate, start, end))
+        stemsEnabled() && (canonicalResources.hasStems(id, rate, start, end) || cachedStemCoverage(id, rate, start, end, false))
+
+    /**
+     * Whether every one of [kinds] is cached for the whole of [start..end]. A two-stem result carries vocals
+     * and the residual only; drums or bass need the four-stem model's windows (the queue lane's Stage B).
+     */
+    private fun hasCachedStemKinds(id: String, rate: Int, start: Double, end: Double, kinds: Collection<StemKind>): Boolean {
+        if (!stemsEnabled() || kinds.isEmpty()) return false
+        val needsFour = kinds.any { it == StemKind.DRUMS || it == StemKind.BASS }
+        return canonicalResources.hasStems(id, rate, start, end, kinds) || cachedStemCoverage(id, rate, start, end, needsFour)
+    }
+
+    /** The check a candidate's own stems are ranked on: exact kinds, its own windows, its own tracks. */
+    private fun stemReadinessFor(request: PrepRequest): StemReadiness = StemWindowPlanner.stemReadiness(
+        sampleRate = request.sampleRate.coerceAtLeast(1),
+        durationSecOf = { id ->
+            val track = if (id == request.outTrack.id) request.outTrack else request.inTrack
+            track.durationSec.takeIf { it.isFinite() && it > 1.0 } ?: analysisFor(id).duration
+        },
+        hasKinds = ::hasCachedStemKinds,
+    )
 
     private fun cachedStemsFor(id: String, rate: Int, start: Double, end: Double): StemSet? {
         if (!stemsEnabled()) return null
@@ -1674,7 +1699,10 @@ class PairPreparer(
                 isOutgoing = false,
             )
         }.getOrDefault(false)
-        return stemsEnabled() && !request.preferNoStemVariant && (canUseStems() || holdsValidated || cachedProbe) &&
+        // Cached coverage (or stems this pair already holds) lets stem moves be generated at all. Device RAM and
+        // "a backend exists" do not: a phone that could compute stems has not computed them for this pair. Which
+        // generated stem move can actually play is decided per candidate, by [stemReadinessFor].
+        return stemsEnabled() && !request.preferNoStemVariant && (holdsValidated || cachedProbe) &&
             AutomixV2Choreo.useStems &&
             ChoreoCaps.has(capabilities(), ChoreoCaps.STEMS)
     }
@@ -1717,6 +1745,7 @@ class PairPreparer(
     }
 
     private fun updateIfPair(
+            stemReadiness = if (stemsExpected) stemReadinessFor(request) else null,
         outId: String,
         inId: String,
         transform: (PreparedPair) -> PreparedPair,
@@ -2196,6 +2225,7 @@ class PairPreparer(
                 lyricsOut = liveReq.lyricsOut.toCoreLyricSpans(),
                 lyricsIn = liveReq.lyricsIn.toCoreLyricSpans(),
                 upcomingTracks = liveReq.upcomingTracks,
+                stemReadiness = if (liveStemsExpected(liveReq)) stemReadinessFor(liveReq) else null,
             ),
         )
         val oldV1 = cur.transitionPlanV1

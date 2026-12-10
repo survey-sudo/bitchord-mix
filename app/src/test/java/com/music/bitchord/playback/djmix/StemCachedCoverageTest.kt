@@ -58,6 +58,8 @@ class StemCachedCoverageTest {
             analysisUpdates = MutableSharedFlow(),
             songMapFor = { id, a -> SongMaps.fromAnalysis(id, a) },
             canUseStems = { true },
+            // Some window is cached, so stem moves may be generated; the bed's own exact windows are not.
+            cachedStemCoverage = { _, _, _, _, _ -> true },
             planSelector = TransitionPlanSelector { input ->
                 if (input.preferNoStemVariant) {
                     replans.incrementAndGet()
@@ -90,12 +92,12 @@ class StemCachedCoverageTest {
             }
             assertNotNull(ready)
             assertEquals(PrepState.PREPARED, ready!!.state)
-            assertTrue(stemCalls.get() > 0)
+            assertEquals("a stem move never waits on live separation", 0, stemCalls.get())
             assertEquals(1, replans.get())
             assertEquals("S2", ready.transitionPlanV1?.recipeId)
             assertEquals(com.music.bitchord.djmix.core.contracts.DjTechnique.BASS_TRADE,
                 ready.transitionPlanV1?.choreography?.technique)
-            assertEquals("instrumental_bed_stems_unavailable_replanned", ready.timings.fallbackReason)
+            assertEquals("stems_unavailable_reranked", ready.timings.fallbackReason)
         } finally {
             preparer.release()
             scope.cancel()
@@ -103,21 +105,20 @@ class StemCachedCoverageTest {
     }
 
     @Test
-    fun cpuOnlyUsesCachedStemsWithoutLaunchingInference() {
+    fun aDeviceThatCouldComputeStemsStillPlansStemlessWhenNoneAreCached() {
         val scheduler = TestCoroutineScheduler()
         val dispatcher = StandardTestDispatcher(scheduler)
         val scope = CoroutineScope(SupervisorJob() + dispatcher)
         val analyses = mapOf("A" to usableAnalysis("A"), "B" to usableAnalysis("B"))
-        val allowStems = AtomicBoolean(true)
         val stemCalls = AtomicInteger(0)
         val expectedLog = ConcurrentHashMap<String, Boolean>()
-
         val preparer = PairPreparer(
             scope = scope,
             analysisFor = { analyses.getValue(it) },
             analysisUpdates = MutableSharedFlow(),
             songMapFor = { id, a -> SongMaps.fromAnalysis(id, a) },
-            canUseStems = { allowStems.get() },
+            // RAM and a backend are present; no stem window is cached for this pair.
+            canUseStems = { true },
             planSelector = TransitionPlanSelector { input ->
                 expectedLog[input.outTrack.id + "->" + input.inTrack.id] = input.stemsExpected
                 selectedPlan(input, testPlan(), "S2")
@@ -132,26 +133,11 @@ class StemCachedCoverageTest {
             fullPreferredWaitMs = 0L,
         )
         try {
-            // First prep with compute capacity populates canonical stem cache.
             preparer.trigger(PrepRequest(PrepTrack("A", 200.0), PrepTrack("B", 200.0), DjLevel.CLUB, 10.0, 8_000))
             val first = AtomicReferenceLatch().await { preparer.state.value?.takeIf { it.state == PrepState.PREPARED } }
             assertNotNull(first)
-            val callsAfterFirst = stemCalls.get()
-            assertTrue("first prep must separate", callsAfterFirst > 0)
-
-            // Now CPU-only (compute gate closed) but cache still holds validated stems.
-            allowStems.set(false)
-            stemCalls.set(0)
-            preparer.trigger(PrepRequest(PrepTrack("A", 200.0), PrepTrack("B", 200.0), DjLevel.CLUB, 10.0, 8_000), force = true)
-            val second = AtomicReferenceLatch().await {
-                preparer.state.value?.takeIf { it.state == PrepState.PREPARED && it.generation != first!!.generation }
-            }
-            assertNotNull(second)
-            // Selector must see stems expected from cache even though canUseStems is false.
-            assertTrue(expectedLog["A->B"] == true)
-            // No inference on the cached path; at least one side attached from cache/reuse.
-            assertEquals(0, stemCalls.get())
-            assertTrue(second!!.outStems != null || second.inStems != null)
+            assertEquals("capacity to compute is not stems being ready", false, expectedLog["A->B"])
+            assertEquals("no live separation inside a prep deadline", 0, stemCalls.get())
         } finally {
             preparer.release()
             scope.cancel()
@@ -213,7 +199,7 @@ class StemCachedCoverageTest {
             },
             decodeRegion = ::decodedRegion,
             separateStems = { _, _, _, _, _, _ -> error("CPU live prep must never compute") },
-            cachedStemCoverage = { id, _, start, end ->
+            cachedStemCoverage = { id, _, start, end, _ ->
                 if (id == "A") start >= 110.0 && end <= 200.0 else start >= 0.0 && end <= 90.0
             },
             cachedStemProvider = { _ -> com.music.bitchord.playback.smart.StemProvider { l, _, rate, start ->
@@ -252,6 +238,7 @@ class StemCachedCoverageTest {
             analysisUpdates = MutableSharedFlow(),
             songMapFor = { id, a -> SongMaps.fromAnalysis(id, a) },
             canUseStems = { allowStems.get() },
+            cachedStemCoverage = { id, _, _, _, _ -> id == "A" },
             planSelector = TransitionPlanSelector { input ->
                 if (!input.preferNoStemVariant && input.stemsExpected && input.inTrack.id == "B") {
                     // Simulate a stem-only recipe requiring both decks when stemsExpected=true.
@@ -285,12 +272,7 @@ class StemCachedCoverageTest {
             fullPreferredWaitMs = 0L,
         )
         try {
-            // Warm cache for A (via A->X), leaving B uncached.
-            preparer.trigger(PrepRequest(PrepTrack("A", 200.0), PrepTrack("X", 200.0), DjLevel.CLUB, 10.0, 8_000))
-            val first = AtomicReferenceLatch().await { preparer.state.value?.takeIf { it.state == PrepState.PREPARED } }
-            assertNotNull(first)
-
-            // Switch to CPU-only and prep A->B (single-deck cache hit on A, miss on B).
+            // CPU-only; prep A->B (single-deck coverage on A, miss on B).
             allowStems.set(false)
             stemCalls.set(0)
             preparer.trigger(PrepRequest(PrepTrack("A", 200.0), PrepTrack("B", 200.0), DjLevel.CLUB, 10.0, 8_000), force = true)

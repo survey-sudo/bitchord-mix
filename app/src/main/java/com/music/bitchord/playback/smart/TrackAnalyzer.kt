@@ -291,8 +291,8 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
 
     fun stemsEnabled(): Boolean = npuStemBridge.stemsEnabled()
 
-    fun hasCachedStems(trackId: String, rate: Int, start: Double, end: Double): Boolean =
-        stemsEnabled() && stemSeparator.hasCachedCoverage(trackId, rate, start, end)
+    fun hasCachedStems(trackId: String, rate: Int, start: Double, end: Double, requireFourStems: Boolean = false): Boolean =
+        stemsEnabled() && stemSeparator.hasCachedCoverage(trackId, rate, start, end, requireFourStems)
 
     /** AUTOMIX-V2(orch): per-deck provider; null when stems are not allowed on this device. */
     fun stemProviderFor(trackId: String, cachedOnly: Boolean): StemProvider? {

@@ -2392,7 +2392,7 @@ class PlaybackService : MediaLibraryService() {
             canUseStems = { trackAnalyzer.canUseStems() },
             stemsEnabled = trackAnalyzer::stemsEnabled,
             cachedStemProvider = { id -> trackAnalyzer.stemProviderFor(id, cachedOnly = true) },
-            cachedStemCoverage = trackAnalyzer::hasCachedStems,
+            cachedStemCoverage = { id, rate, start, end, fourStems -> trackAnalyzer.hasCachedStems(id, rate, start, end, fourStems) },
             requestPairStemPrefetch = { request ->
                 for (track in listOf(request.outTrack, request.inTrack)) {
                     val uri = (track.uri as? Uri) ?: track.mediaItem?.let(::analysisUriForItem)

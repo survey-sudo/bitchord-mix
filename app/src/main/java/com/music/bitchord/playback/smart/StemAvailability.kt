@@ -394,7 +394,10 @@ internal class NpuAndStemBridge(
     /** CPU is allowed on the queue lane, before a live preparation deadline exists. */
     fun canPrepareStems(): Boolean = canUseV2Stems() && !isStopped() && !isOverheated()
 
-    /** Fresh live computation only; pair-specific cached coverage is checked by PairPreparer. */
+    /**
+     * Fresh live computation only, and only capacity: device RAM and a backend. Not readiness; whether
+     * stems exist for a pair is cached coverage, checked per candidate by PairPreparer.
+     */
     fun canUseStems(): Boolean = canPrepareStems() &&
         liveStemBackendAvailable(selectInferenceBackend("stems"))
 
@@ -436,10 +439,11 @@ internal class NpuAndStemBridge(
 }
 
 /**
- * Any available inference backend (including CPU ORT) can plan live stem moves under the
- * upgrade ladder: early queue-lane separation warms windows ahead of time, and any stem
- * miss degrades cleanly to the same recipe dry or the beat-matched floor without failing
- * closed to Classic. Backend selection is cheap and opens no session.
+ * Whether a backend exists that could separate stems. Capability only: it says nothing about
+ * whether stems exist for any plan, so it is never a reason to rank or commit a stem move. That
+ * is decided per candidate, on its own windows and kinds, by `StemWindowPlanner.stemReadiness`;
+ * a stem move whose stems are missing is ranked against again, never rewritten into a dry copy.
+ * Backend selection is cheap and opens no session.
  */
 internal fun liveStemBackendAvailable(backend: InferenceBackend): Boolean =
     backend.isAvailable()

@@ -11,6 +11,9 @@ import com.music.bitchord.djmix.core.contracts.TimeRangeMs
 import com.music.bitchord.djmix.core.contracts.StemKind as CoreStemKind
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.machine.MixEvent
+import com.music.bitchord.djmix.core.planner.StemReadiness
+import com.music.bitchord.djmix.core.planner.maestro.isStemDependentMove
+import com.music.bitchord.djmix.core.planner.sourceSpanMs
 import com.music.bitchord.djmix.core.recipes.RecipeInterpreter
 import com.music.bitchord.playback.loopmix.LoopMixRenderer
 import com.music.bitchord.playback.loopmix.LoopMixSession
@@ -109,6 +112,12 @@ internal interface StemWindowHost {
     /** Zero-allocation cache containment check for provisional stem selection probes. */
     fun hasCachedStems(trackId: String, sampleRate: Int, startSec: Double, endSec: Double): Boolean =
         cachedStems(trackId, sampleRate, startSec, endSec) != null
+    /**
+     * Whether the cache holds every one of [kinds] for the whole of [startSec..endSec]. Cache-only; this is
+     * the "stems are in hand" truth a stem move is ranked on, not a hint that some window exists.
+     */
+    fun hasCachedStemKinds(trackId: String, sampleRate: Int, startSec: Double, endSec: Double, kinds: Collection<StemKind>): Boolean =
+        StemWindowPlanner.hasRequiredKinds(cachedStems(trackId, sampleRate, startSec, endSec), kinds)
     fun publishIfCurrent(gen: Long, transform: (PreparedPair) -> PreparedPair)
     fun mixExecutor(): MixExecutor?
     fun onArtworkPrefetch(item: MediaItem)
@@ -192,6 +201,8 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
         forceNoStem: Boolean = false,
         selectedOverride: SelectedPlan? = null,
         onFloorUnavailable: ((String) -> Unit)? = null,
+        /** Set when this is a fresh ranking because that plan's stems were not in hand. */
+        rerankedFrom: TransitionPlanV1? = null,
     ) {
         fun isAborted(): Boolean = host.isAborted(gen)
         if (!admitDecode(gen, request)) return
@@ -235,7 +246,10 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             hasCachedCoverage(host::hasCachedStems, request.outTrack.id, rate, outDur, outA, isOutgoing = true) ||
                 hasCachedCoverage(host::hasCachedStems, request.inTrack.id, rate, inDur, inA, isOutgoing = false)
         }.getOrDefault(false)
-        val stemsAllowed = host.stemsEnabled() && !forceNoStem && (host.canUseStems() || samePairHasStems || cachedProbe) &&
+        // Cached coverage (or stems this pair already holds) lets stem moves be generated. Device RAM and
+        // "a backend exists" do not: a phone that could compute stems has not computed them for this pair.
+        // Which generated stem move can actually play is decided per candidate by `stemReadiness`.
+        val stemsAllowed = host.stemsEnabled() && !forceNoStem && (samePairHasStems || cachedProbe) &&
             AutomixV2Choreo.useStems &&
             ChoreoCaps.has(caps, ChoreoCaps.STEMS) && !request.preferNoStemVariant
         val input = PlanInput(
@@ -269,6 +283,11 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             excludedRecipeIds = request.excludedRecipeIds,
             outDecodeRangeMs = if (request.floorFrom == null) null else reuseFrom?.outRegion?.decodedRangeMs(request.sampleRate),
             inDecodeRangeMs = if (request.floorFrom == null) null else reuseFrom?.inRegion?.decodedRangeMs(request.sampleRate),
+            stemReadiness = if (!stemsAllowed) null else stemReadiness(
+                sampleRate = request.sampleRate.coerceAtLeast(1),
+                durationSecOf = { id -> if (id == request.outTrack.id) outA.duration else inA.duration },
+                hasKinds = host::hasCachedStemKinds,
+            ),
         )
         val selected = selectedOverride ?: if (resumedFrom != null) {
             SelectedPlan(
@@ -293,6 +312,28 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
         }
         if (isAborted()) return
 
+        if (rerankedFrom != null && (selected == null || (selected.plan == null && selected.exitWindowSec == null)) &&
+            selectedOverride == null && reuseFrom?.outRegion != null && reuseFrom.inRegion != null) {
+            // Nothing better than the stem move can play. Only now does the floor stand in, at the move's own
+            // exit and entry on the PCM already decoded.
+            val floor = host.selectPlan(input.copy(
+                floorFrom = rerankedFrom, stemsExpected = false, preferNoStemVariant = true,
+                positionSec = host.positionSec().coerceAtLeast(input.positionSec),
+                outDecodeRangeMs = reuseFrom.outRegion.decodedRangeMs(request.sampleRate),
+                inDecodeRangeMs = reuseFrom.inRegion.decodedRangeMs(request.sampleRate),
+                stemReadiness = null,
+            ))
+            val floorV1 = floor?.transitionPlanV1
+            if (isAborted()) return
+            if (floor?.plan != null && floorV1?.isFloor == true &&
+                floorV1.frozenExitMs == rerankedFrom.frozenExitMs && floorV1.frozenEntryMs == rerankedFrom.frozenEntryMs) {
+                executePlan(gen, request.copy(preferNoStemVariant = true), initialTimings, rawOut, rawIn, reuseFrom,
+                    pcmRetryAttempt = 0, forceNoStem = true,
+                    selectedOverride = floor.copy(pathHint = "stem-rerank-floor-native",
+                        fallbackReason = "stems_unavailable_nothing_better_than_floor"))
+                return
+            }
+        }
         if (selected == null || (selected.plan == null && selected.exitWindowSec == null)) {
             val reason = selected?.fallbackReason?.ifBlank { "no-v2-plan" } ?: "no-v2-plan"
             // Placement/choreography refusals describe this geometry, not corrupt analysis.
@@ -675,10 +716,19 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
         // but must first try the same recipe and then the floor at its frozen exit/cue.
         var preparedRequest = request
         var preparedSelected = selected
-        if (!host.canUseStems() && (needSepOut || needSepIn) && !forceNoStem && !request.preferNoStemVariant) {
+        // A stem move cannot wait on live separation: its exact stems come from the queue lane or the plan
+        // was not executable to begin with. Anything else may still compute when the device can.
+        val stemDependent = planV1?.choreography?.technique?.isStemDependentMove == true
+        if ((stemDependent || !host.canUseStems()) && (needSepOut || needSepIn) && !forceNoStem && !request.preferNoStemVariant) {
             val partialStemsCanCompile = (effectiveOutStems != null || effectiveInStems != null) &&
                 compileVariant(noStem = false) is MixOutcome.Ok
             if (!partialStemsCanCompile) {
+                if (stemDependent && planV1 != null) {
+                    rankAgainstMissingStems(gen, request, initialTimings, rawOut, rawIn,
+                        plannedPair.copy(outRegion = outRegion, inRegion = inRegion), planV1,
+                        "stems_not_in_hand out=$needSepOut in=$needSepIn", alreadyReranked = rerankedFrom != null)
+                    return
+                }
                 fun recordRung(rung: String, detail: String = "") {
                     host.telemetryEvent("mix.stems.degraded", mapOf(
                         "generation" to gen, "planId" to planV1?.planId, "recipeId" to planV1?.recipeId,
@@ -790,6 +840,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                 analysisMs = analysisMs,
                 planMs = planMs,
                 windowStartSec = windowStartSec,
+                rerankedFrom = rerankedFrom,
             )
             return
         }
@@ -831,6 +882,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                 analysisMs = analysisMs,
                 planMs = planMs,
                 windowStartSec = windowStartSec,
+                rerankedFrom = rerankedFrom,
             )
             return
         }
@@ -900,6 +952,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                     analysisMs = analysisMs,
                     planMs = planMs,
                     windowStartSec = windowStartSec,
+                    rerankedFrom = rerankedFrom,
                 )
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -910,9 +963,41 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                     outA, inA, sungOut, sungIn, outRegion, inRegion, null, null,
                     stemMsOut = 0L, stemMsIn = 0L, stemsCompleted = 0,
                     stemsRequired = planV1?.requiredStems?.size ?: 1,
-                    analysisMs = analysisMs, planMs = planMs, windowStartSec = windowStartSec)
+                    analysisMs = analysisMs, planMs = planMs, windowStartSec = windowStartSec,
+                    rerankedFrom = rerankedFrom)
             }
         }
+    }
+
+    /**
+     * [failed]'s stems are not in hand, so it cannot play as the move that was ranked. Rank again, among
+     * arrangements that can: a fresh plan id and a fresh score, keeping the exit and entry only if they win.
+     * The anchored floor stands in only when nothing better can play (see [executePlan]).
+     */
+    private fun rankAgainstMissingStems(
+        gen: Long,
+        request: PrepRequest,
+        timings: PairTimings,
+        rawOut: TrackAnalysis,
+        rawIn: TrackAnalysis,
+        reuse: PreparedPair,
+        failed: TransitionPlanV1,
+        detail: String,
+        alreadyReranked: Boolean,
+    ) {
+        host.telemetryEvent("mix.plan.reranked", mapOf(
+            "generation" to gen, "fromPlanId" to failed.planId, "fromRecipeId" to failed.recipeId,
+            "fromTechnique" to failed.choreography?.technique?.name,
+            "fromScore" to failed.candidateEvidence?.executable?.firstOrNull()?.score,
+            "requiredStems" to failed.requiredStems.joinToString(",") { "${it.deck.name}/${it.stem.name}" },
+            "reason" to detail, "stemlessOnly" to alreadyReranked,
+        ))
+        if (host.isAborted(gen)) return
+        // The first re-rank still lets a stem move compete, on its own stems being in hand. If that pick also
+        // fails to attach, the next one is stemless: the loop ends in at most two passes.
+        executePlan(gen, request.copy(preferNoStemVariant = alreadyReranked),
+            timings.copy(fallbackReason = "stems_unavailable_reranked"), rawOut, rawIn, reuse,
+            pcmRetryAttempt = 0, forceNoStem = alreadyReranked, rerankedFrom = failed)
     }
 
     /** Await the dedicated worker without charging heavy-lock queueing against compute budget. */
@@ -1090,6 +1175,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
         analysisMs: Long,
         planMs: Long,
         windowStartSec: Double,
+        rerankedFrom: TransitionPlanV1? = null,
     ) {
         if (host.isAborted(gen)) return
         val effectiveCaps = if (request.preferNoStemVariant) {
@@ -1171,10 +1257,9 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
         val usedNoStemVariant = if (planV1 != null) {
             request.preferNoStemVariant || (rawPartialStemMissing && !partialStemsCanCompile)
         } else request.preferNoStemVariant || (script?.outUsesStems != true && script?.inUsesStems != true && stemsRequired > 0)
-        if (usedNoStemVariant && planV1?.choreography?.technique ==
-            com.music.bitchord.djmix.core.contracts.DjTechnique.INSTRUMENTAL_BED && !request.preferNoStemVariant) {
-            // C4 needs a real outgoing vocal split. Reuse the existing pre-commit
-            // dry replan, with a new technique/plan id, rather than call dry PCM a bed.
+        if (usedNoStemVariant && planV1?.choreography?.technique?.isStemDependentMove == true && !request.preferNoStemVariant) {
+            // A stem move without its stems is not that move. Rank again among what can play, with a new
+            // technique/plan id, rather than rewrite it into dry PCM that keeps the stem move's name and score.
             val timings = PairTimings(outId = request.outTrack.id, inId = request.inTrack.id,
                 prepStartMs = host.nowMs() - analysisMs, analysisMs = analysisMs, planMs = planMs,
                 stemMsOut = stemMsOut, stemMsIn = stemMsIn,
@@ -1185,8 +1270,8 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                 state = PrepState.PLANNED,
                 sampleRate = request.sampleRate, outRegion = outRegion, inRegion = inRegion,
                 outAnalysis = outA, inAnalysis = inA)
-            executePlan(gen, request.copy(preferNoStemVariant = true), timings, outA, inA, reuse,
-                pcmRetryAttempt = 0, forceNoStem = true)
+            rankAgainstMissingStems(gen, request, timings, outA, inA, reuse, planV1,
+                "stems_incomplete completed=$stemsCompleted required=$stemsRequired", alreadyReranked = rerankedFrom != null)
             return
         }
         if (usedNoStemVariant && (planV1?.hasNoStemVariant == false || canonicalRecipe?.noStemSteps?.isEmpty() == true)) {
@@ -1196,6 +1281,19 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
         val usedOutStems = if (request.preferNoStemVariant) null else outStems
         val usedInStems = if (request.preferNoStemVariant) null else inStems
         val stemsCount = if (usedNoStemVariant) 0 else maxOf(usedOutStems?.stemCount ?: 0, usedInStems?.stemCount ?: 0)
+        if (!usedNoStemVariant && (usedOutStems != null || usedInStems != null)) {
+            // Which plan this stem work served: the window, the kinds, and whether it was cached or computed here.
+            fun window(trackId: String, stems: StemSet?, start: Double?, end: Double?, computeMs: Long) = stems?.let {
+                "$trackId@${start ?: it.regionStartSec}-${end ?: (it.regionStartSec + it.frames.toDouble() / it.sampleRate)}" +
+                    " kinds=${it.left.keys.joinToString(",") { kind -> kind.name }} origin=${if (computeMs > 0L) "computed" else "cache"}"
+            }
+            host.telemetryEvent("mix.stems.consumed", mapOf(
+                "generation" to gen, "planId" to planV1?.planId, "recipeId" to planV1?.recipeId,
+                "technique" to planV1?.choreography?.technique?.name,
+                "out" to window(request.outTrack.id, usedOutStems, outStemWindowStartSec, outStemWindowEndSec, stemMsOut),
+                "in" to window(request.inTrack.id, usedInStems, inStemWindowStartSec, inStemWindowEndSec, stemMsIn),
+            ))
+        }
         val leadSec = (windowStartSec - host.positionSec()).coerceAtLeast(0.0)
         val readyAtMs = host.nowMs()
 
@@ -1597,6 +1695,35 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                 from = (to - STEM_WINDOW_MIN_SEC).coerceAtLeast(regionStart)
             }
             return if (to > from + 0.05) from to to else regionStart to regionEnd
+        }
+
+        /**
+         * The window a plan-time check asks the cache for. The exact window is fixed only once regions are decoded,
+         * so a plan-time claim of "in hand" asks for a second of margin on each side instead of guessing it exactly.
+         */
+        internal const val READINESS_MARGIN_SEC = 1.0
+
+        internal fun requiredStemWindowSec(plan: TransitionPlanV1, deck: CoreDeckTarget, durationSec: Double): Pair<Double, Double> {
+            val span = plan.sourceSpanMs(deck)
+            val (from, to) = exactStemWindow(0.0, durationSec, span.first / 1000.0, span.last / 1000.0)
+            return (from - READINESS_MARGIN_SEC).coerceAtLeast(0.0) to (to + READINESS_MARGIN_SEC).coerceAtMost(durationSec)
+        }
+
+        /**
+         * Ranks stems on what exists: every kind a candidate requires, for the windows it will play, on the tracks
+         * it will play them on. The cache check is [hasKinds]; nothing here computes anything.
+         */
+        internal fun stemReadiness(
+            sampleRate: Int,
+            durationSecOf: (trackId: String) -> Double,
+            hasKinds: (trackId: String, sampleRate: Int, startSec: Double, endSec: Double, kinds: Collection<StemKind>) -> Boolean,
+        ): StemReadiness = StemReadiness { plan ->
+            plan.requiredStems.map { it.deck }.distinct().all { deck ->
+                val trackId = if (deck == CoreDeckTarget.OUT) plan.outTrackId else plan.inTrackId
+                val duration = durationSecOf(trackId).takeIf { it.isFinite() && it > 0.0 } ?: return@all false
+                val (start, end) = requiredStemWindowSec(plan, deck, duration)
+                hasKinds(trackId, sampleRate, start, end, requiredSharedKinds(plan.requiredStems, deck))
+            }
         }
 
         internal const val STEM_OVERLAP_PAD_SEC = 2.0

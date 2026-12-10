@@ -904,6 +904,8 @@ class PairPreparerTest {
             analysisFor = { analyses.getValue(it) },
             analysisUpdates = MutableSharedFlow(),
             canUseStems = { stemmedUpgrade },
+            // Some window is cached, so stem moves may be generated; the exact windows are still computed here.
+            cachedStemCoverage = { _, _, _, _, _ -> stemmedUpgrade },
             capabilities = { if (stemmedUpgrade) ChoreoCaps.ALL else 0 },
             songMapFor = { id, a -> SongMaps.fromAnalysis(id, a) },
             positionSecProvider = { positionSec },
@@ -1184,6 +1186,8 @@ class PairPreparerTest {
             analysisRunningFor = { id -> !analyses.containsKey(id) },
             songMapFor = { id, a -> SongMaps.fromAnalysis(id, a) },
             canUseStems = { true },
+            // Some window is cached, so stem moves may be generated; the exact windows are still computed here.
+            cachedStemCoverage = { _, _, _, _, _ -> true },
             planSelector = TransitionPlanSelector { input ->
                 val plan = testPlan(outStart = if (input.positionSec > 165.0) 176.0 else 160.0)
                 val prep = ChoreoSessionGlue.Prep(
@@ -1249,6 +1253,11 @@ class PairPreparerTest {
             assertEquals("djmix-prep", threadNames.firstOrNull())
             assertTrue("Prep/decode work must stay on djmix-prep, stems on djmix-stems", threadNames.all { it == "djmix-prep" || it == "djmix-stems" })
             assertTrue("SCNet stems must run on dedicated djmix-stems thread (AE3 Part A 3.2)", "djmix-stems" in threadNames)
+            val consumed = emittedTimings.filter { it.first == "mix.stems.consumed" }.map { it.second }
+            assertTrue("stem work is attributed to the plan that consumed it", consumed.any {
+                it["planId"] == ready.transitionPlanV1?.planId && (it["out"] as? String)?.startsWith("A@") == true &&
+                    (it["out"] as String).contains("origin=computed")
+            })
             assertEquals(2, decodeCalls.get())
             assertTrue("Stems separated on CLUB", stemCalls.get() >= 1)
             assertNotNull(ready.outRegion)
@@ -1290,8 +1299,9 @@ class PairPreparerTest {
             assertEquals(PrepState.DONE, preparer.state.value?.state)
             val finalTimings = preparer.state.value!!.timings
             preparer.emitTiming(finalTimings)
-            assertEquals(1, emittedTimings.size)
-            val fields = emittedTimings.single().second
+            val timingEvents = emittedTimings.filter { it.first == "mix.timing" }
+            assertEquals(1, timingEvents.size)
+            val fields = timingEvents.single().second
             assertEquals(20, fields.size)
             assertEquals(410L, fields["buildMs"])
             assertEquals(3_200L, fields["armLeadMs"])
@@ -1384,6 +1394,8 @@ class PairPreparerTest {
             analysisFor = { analyses[it] ?: TrackAnalysis(trackId = it) },
             analysisUpdates = updates,
             songMapFor = { id, a -> SongMaps.fromAnalysis(id, a) },
+            // Some window is cached, so stem moves may be generated; the exact windows are still computed here.
+            cachedStemCoverage = { _, _, _, _, _ -> true },
             planSelector = TransitionPlanSelector { input ->
                 val plan = testPlan()
                 val prep = ChoreoSessionGlue.Prep(
@@ -1644,6 +1656,8 @@ class PairPreparerTest {
             analysisUpdates = MutableSharedFlow(),
             songMapFor = { id, a -> SongMaps.fromAnalysis(id, a) },
             canUseStems = { true },
+            // Some window is cached, so stem moves may be generated; the exact windows are still computed here.
+            cachedStemCoverage = { _, _, _, _, _ -> true },
             planSelector = TransitionPlanSelector { input ->
                 val plan = LoopMix.Plan(
                     out = LoopMix.Pick(160.0, 168.0, 4, 0.5, 120.0, 0.0, LoopMix.Check.MASK),
@@ -1719,6 +1733,8 @@ class PairPreparerTest {
             analysisUpdates = MutableSharedFlow(),
             songMapFor = { id, a -> SongMaps.fromAnalysis(id, a) },
             canUseStems = { true },
+            // Some window is cached, so stem moves may be generated; the exact windows are still computed here.
+            cachedStemCoverage = { _, _, _, _, _ -> true },
             planSelector = TransitionPlanSelector { input ->
                 val plan = testPlan()
                 val prep = ChoreoSessionGlue.Prep(
@@ -1774,6 +1790,8 @@ class PairPreparerTest {
             analysisFor = { analyses.getValue(it) },
             analysisUpdates = MutableSharedFlow(),
             canUseStems = { true },
+            // Some window is cached, so stem moves may be generated; the exact windows are still computed here.
+            cachedStemCoverage = { _, _, _, _, _ -> true },
             capabilities = { ChoreoCaps.ALL },
             songMapFor = { id, a -> SongMaps.fromAnalysis(id, a) },
             positionSecProvider = { 10.0 },
@@ -1855,20 +1873,28 @@ class PairPreparerTest {
             analysisFor = { analyses.getValue(it) },
             analysisUpdates = MutableSharedFlow(),
             canUseStems = { true },
+            // A's two-stem split is in the queue cache (what C4 needs); B has nothing. A stem move never waits on
+            // live separation, so the cache is where its vocal split comes from.
+            cachedStemCoverage = { id, _, _, _, _ -> id == "A" },
+            cachedStemProvider = { id -> com.music.bitchord.playback.smart.StemProvider { l, _, rate, start ->
+                if (id == "A") dummyStems(l.size, rate, start, count = 2) else null
+            } },
             capabilities = { ChoreoCaps.ALL },
             songMapFor = { id, a -> SongMaps.fromAnalysis(id, a) },
             planSelector = TransitionPlanSelector { input ->
                 val selected = selectedTestPlan(input, testPlan(), "C4")
                 selected.copy(transitionPlanV1 = requireNotNull(selected.transitionPlanV1).copy(
                     recipeParams = mapOf("clubEngine" to 1.0),
+                    // C4's own requirement: A's vocal split and its residual, nothing from B.
+                    requiredStems = setOf(
+                        com.music.bitchord.djmix.core.contracts.DeckStemRequirement(DeckTarget.OUT, com.music.bitchord.djmix.core.contracts.StemKind.VOCALS),
+                        com.music.bitchord.djmix.core.contracts.DeckStemRequirement(DeckTarget.OUT, com.music.bitchord.djmix.core.contracts.StemKind.OTHER)),
                     choreography = com.music.bitchord.djmix.core.contracts.Vc108Choreography(
                         com.music.bitchord.djmix.core.contracts.DjTechnique.ACAPELLA_RIDE, beatMatched = true),
                 ))
             },
             decodeRegion = ::decodedRegion,
-            separateStems = { trackId, left, _, rate, start, _ ->
-                if (trackId == "A") dummyStems(left.size, rate, start, count = 2) else null
-            },
+            separateStems = { _, _, _, _, _, _ -> error("a stem move never waits on live separation") },
             mainDispatcher = dispatcher,
             executor = worker,
             fullPreferredWaitMs = 0L,
@@ -1946,6 +1972,8 @@ class PairPreparerTest {
             analysisFor = { if (it == "A") outA else inA },
             analysisUpdates = MutableSharedFlow(),
             canUseStems = { true },
+            // Some window is cached, so stem moves may be generated; the exact windows are still computed here.
+            cachedStemCoverage = { _, _, _, _, _ -> true },
             capabilities = { ChoreoCaps.ALL },
             songMapFor = { id, a -> SongMaps.fromAnalysis(id, a) },
             planSelector = TransitionPlanSelector { input -> selectedTestPlan(input, plan, "C3") },
@@ -1992,6 +2020,8 @@ class PairPreparerTest {
             analysisFor = { analyses.getValue(it) },
             analysisUpdates = MutableSharedFlow(),
             canUseStems = { true },
+            // Some window is cached, so stem moves may be generated; the exact windows are still computed here.
+            cachedStemCoverage = { _, _, _, _, _ -> true },
             capabilities = { ChoreoCaps.ALL },
             songMapFor = { id, a -> SongMaps.fromAnalysis(id, a) },
             planSelector = TransitionPlanSelector { input -> selectedTestPlan(input, testPlan(), "C3") },
