@@ -56,6 +56,7 @@ internal interface PreparedSessionHost {
     /** Publish the exact verified script/geometry to the archival owner after the state CAS succeeds. */
     fun onSessionPublished(pair: PreparedPair) {}
     fun positionMs(): Long = 0L
+    fun telemetryEvent(name: String, fields: Map<String, Any?>) {}
     /** Already-ranked alternatives; the manager still checks exact PCM coverage and lead. */
     fun recoveryCandidates(pair: PreparedPair): List<TransitionPlanV1> = emptyList()
 }
@@ -166,7 +167,6 @@ internal class PreparedSessionManager(
         }
     }
 
-    /** Runs on Lane 0, before any renderer-ready event can be emitted. No envelope fallback. */
     /** Stems the built [session] really carries: its compiled script's, else the sets a legacy build was handed. */
     internal fun attachedStemsOf(frozen: PreparedPair, session: LoopMixSession, useNoStemVariant: Boolean): Set<DeckStemRequirement> {
         if (useNoStemVariant || session.canonicalNoStemVariant) return emptySet()
@@ -179,6 +179,7 @@ internal class PreparedSessionManager(
             kinds(com.music.bitchord.djmix.core.contracts.DeckTarget.IN, frozen.inStems)).toSet()
     }
 
+    /** Runs on Lane 0, before any renderer-ready event can be emitted. No envelope fallback. */
     internal fun verifyNativePair(
         frozen: PreparedPair,
         useNoStemVariant: Boolean,
@@ -197,15 +198,18 @@ internal class PreparedSessionManager(
             toV3ForPlanner(frozen.inId, it, null, frozen.inSongMap, it.duration)
         } ?: return null.also { onRefusal?.invoke("native_probe_in_analysis_missing") }
         val probeBase by lazy { downsampleForProbe(frozen) }
+        // Which branch returned no probe: an empty report alone cannot say why nothing was measured.
+        var emptyProbeBranch: String? = null
         val provider = nativeProbe ?: AcousticProbeProvider { _, candidate ->
-            if (shouldAbort()) return@AcousticProbeProvider null
+            if (shouldAbort()) return@AcousticProbeProvider null.also { emptyProbeBranch = "shouldAbort" }
             val prepared = materializeCandidate(probeBase, candidate, useNoStemVariant, recompile = true)
-                ?: return@AcousticProbeProvider null
+                ?: return@AcousticProbeProvider null.also { emptyProbeBranch = "materializeCandidate" }
             val session = buildUncheckedSession(prepared, useNoStemVariant, onRefusal, probeOnly = true, shouldAbort = shouldAbort)
-                ?: return@AcousticProbeProvider null
+                ?: return@AcousticProbeProvider null.also { emptyProbeBranch = "buildUncheckedSession" }
             session.renderer.use { renderer ->
                 val frames = candidate.overlapDurationMs * renderer.sampleRate / 1_000
                 renderer.renderAcousticProbe(0, frames)?.copy(finalGeometry = session.canonicalGeometry)
+                    ?: null.also { emptyProbeBranch = "renderAcousticProbe_null" }
             }
         }
         val request = PlannerRequest(frozen.generation, out, incoming, djLevel = plan.djLevel,
@@ -223,9 +227,10 @@ internal class PreparedSessionManager(
             onRefusal?.invoke("native_repair_geometry_unavailable")
             return null
         }
-        val verified = DjmixHeavyJobLock.withRenderLane {
+        val verifiedRaw = DjmixHeavyJobLock.withRenderLane {
             AcousticMixVerifier.verifyWithRepair(request, plan, provider)
         }
+        val verified = noProbeEvidence(verifiedRaw, emptyProbeBranch)
         if (shouldAbort()) return null
         val refusal = NativeSessionAdmission.refusal(verified.acousticVerification) ?:
             MusicalEventAlignment.nonGlideDoubleDropRefusal(request, verified, requireTransient = true)
@@ -237,6 +242,22 @@ internal class PreparedSessionManager(
         onRejectedPlan?.invoke(verified)
         onRefusal?.invoke(if (refusal == null) "native_repair_geometry_unavailable" else "native_acoustic_verification:$refusal")
         return null
+    }
+
+    /**
+     * An empty native probe keeps the planner's report (see [AcousticMixVerifier.verifyWithRepair]); say why it
+     * was empty, in the plan and in telemetry, so NO_PROBE is never read as a measured pass.
+     */
+    private fun noProbeEvidence(plan: TransitionPlanV1, branch: String?): TransitionPlanV1 {
+        val report = plan.acousticVerification ?: return plan
+        val note = report.probeNote?.takeIf { it.startsWith("no_probe:") } ?: return plan
+        val detailed = if (branch != null) "no_probe:$branch" else note
+        host.telemetryEvent("mix.probe.null", mapOf(
+            "generation" to plan.generation, "planId" to plan.planId, "recipeId" to plan.recipeId,
+            "branch" to detailed.removePrefix("no_probe:"), "keptReportSource" to report.source.name,
+            "keptReportVerdict" to report.verdict.name,
+        ))
+        return plan.copy(acousticVerification = report.copy(probeNote = detailed))
     }
 
     /** Integrate source sample cells so decimation filters energy above the probe Nyquist. */

@@ -87,6 +87,15 @@ data class SelectedPlan(
     val plannerInAnalysis: TrackAnalysisV3? = null,
 )
 
+/** One line of what the ranker saw, for telemetry; the full parts travel in the plan itself. */
+internal fun com.music.bitchord.djmix.core.contracts.CandidateEvidence.compact(): String {
+    fun one(c: com.music.bitchord.djmix.core.contracts.CandidateScoreSummary) =
+        "${c.technique.ifBlank { c.recipeId }}:${"%.3f".format(java.util.Locale.ROOT, c.score)}" +
+            (if (c.needsStems) "[stems=${c.stemsReady}]" else "")
+    return "readiness=$stemReadiness assumed=${assumed.joinToString(";", transform = ::one)} " +
+        "executable=${executable.joinToString(";", transform = ::one)} bestStemless=${bestStemless?.let(::one)}"
+}
+
 /** Strategy interface that selects and freezes a transition plan from [PlanInput]. */
 fun interface TransitionPlanSelector {
     fun select(input: PlanInput): SelectedPlan?
@@ -159,6 +168,7 @@ class DefaultTransitionPlanSelector(
             lyricsOut = input.lyricsOut.toCoreLyricSpans(),
             lyricsIn = input.lyricsIn.toCoreLyricSpans(),
             upcomingTracks = input.upcomingTracks,
+            stemReadiness = input.stemReadiness,
         )
 
         input.floorFrom?.let { anchor ->
@@ -168,7 +178,6 @@ class DefaultTransitionPlanSelector(
                     pathHint = "floor-native", fallbackReason = "floor_after:${anchor.recipeId}",
                 )
                 is MixOutcome.Refused -> SelectedPlan(null, fallbackReason = floor.detail, refusalReason = floor.reason)
-            stemReadiness = input.stemReadiness,
                 is MixOutcome.Failed -> SelectedPlan(null, fallbackReason = floor.message, refusalReason = RefusalReason.RENDERER_UNAVAILABLE)
             }
         }
@@ -205,6 +214,7 @@ class DefaultTransitionPlanSelector(
                         "excludedRecipes" to req.excludedRecipeIds.joinToString(","),
                         "tasteWeights" to req.tasteWeights.entries.joinToString(",") { "${it.key}=${"%.3f".format(java.util.Locale.ROOT, it.value)}" },
                         "candidates" to top,
+                        "evidence" to portfolio.winner?.candidateEvidence?.compact(),
                         "trace" to traceDetail,
                         "refusal" to (portfolio.refusalDetail ?: ""),
                     ))

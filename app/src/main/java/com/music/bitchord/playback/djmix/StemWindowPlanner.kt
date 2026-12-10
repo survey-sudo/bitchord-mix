@@ -1263,7 +1263,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             val timings = PairTimings(outId = request.outTrack.id, inId = request.inTrack.id,
                 prepStartMs = host.nowMs() - analysisMs, analysisMs = analysisMs, planMs = planMs,
                 stemMsOut = stemMsOut, stemMsIn = stemMsIn,
-                fallbackReason = "instrumental_bed_stems_unavailable_replanned")
+                fallbackReason = "stems_unavailable_reranked")
             val reuse = PreparedPair(outId = request.outTrack.id, inId = request.inTrack.id, generation = gen,
                 djLevel = request.djLevel, mixEnergy = request.mixEnergy,
                 energyMode = request.energyMode, autoEnergyDecision = request.autoEnergyDecision,

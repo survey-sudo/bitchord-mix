@@ -566,6 +566,7 @@ class PairPreparer(
                 warmVerifiedPortfolio(pair)
             }
             override fun positionMs(): Long = (positionSecProvider() * 1_000.0).roundToLong().coerceAtLeast(0L)
+            override fun telemetryEvent(name: String, fields: Map<String, Any?>) = this@PairPreparer.telemetryEvent(name, fields)
             override fun recoveryCandidates(pair: PreparedPair): List<TransitionPlanV1> = ensurePortfolio(pair)
         },
         resources = canonicalResources,
@@ -641,12 +642,12 @@ class PairPreparer(
             cachedStemsFor(trackId, sampleRate, startSec, endSec)
         override fun hasCachedStems(trackId: String, sampleRate: Int, startSec: Double, endSec: Double): Boolean =
             hasCachedStemsFor(trackId, sampleRate, startSec, endSec)
+        override fun hasCachedStemKinds(trackId: String, sampleRate: Int, startSec: Double, endSec: Double, kinds: Collection<StemKind>): Boolean =
+            this@PairPreparer.hasCachedStemKinds(trackId, sampleRate, startSec, endSec, kinds)
         override fun publishIfCurrent(gen: Long, transform: (PreparedPair) -> PreparedPair) {
             this@PairPreparer.publishIfCurrent(gen, transform)
         }
         override fun mixExecutor(): MixExecutor? = mixExecutor
-        override fun hasCachedStemKinds(trackId: String, sampleRate: Int, startSec: Double, endSec: Double, kinds: Collection<StemKind>): Boolean =
-            this@PairPreparer.hasCachedStemKinds(trackId, sampleRate, startSec, endSec, kinds)
         override fun onArtworkPrefetch(item: MediaItem) = this@PairPreparer.onArtworkPrefetch(item)
         override fun scheduleSafeTierBuild(gen: Long, planId: String) {
             if (!com.music.bitchord.playback.loopmix.LoopMixRenderer.available) return
@@ -1033,11 +1034,11 @@ class PairPreparer(
                     excludedRecipeIds = excludedCodes,
                     preferNoStemVariant = !liveStemsExpected(request),
                     stemsExpected = liveStemsExpected(request),
+                    stemReadiness = if (liveStemsExpected(request)) stemReadinessFor(request) else null,
                     tasteWeights = plannerWeightsFor(request.outTrack.id, outA, request.inTrack.id, inA),
                     lyricsOut = request.lyricsOut.toCoreLyricSpans(),
                     lyricsIn = request.lyricsIn.toCoreLyricSpans(),
                     upcomingTracks = request.upcomingTracks,
-                    stemReadiness = if (liveStemsExpected(request)) stemReadinessFor(request) else null,
                 ),
             )
             if (probe !is MixOutcome.Ok) return false
@@ -1241,11 +1242,11 @@ class PairPreparer(
                     excludedRecipeIds = request.excludedRecipeIds + request.excludedRecipes.map { it.code },
                     preferNoStemVariant = !liveStemsExpected(request),
                     stemsExpected = liveStemsExpected(request),
+                    stemReadiness = if (liveStemsExpected(request)) stemReadinessFor(request) else null,
                     tasteWeights = plannerWeightsFor(request.outTrack.id, outA, request.inTrack.id, inA),
                     lyricsOut = request.lyricsOut.toCoreLyricSpans(),
                     lyricsIn = request.lyricsIn.toCoreLyricSpans(),
                     upcomingTracks = request.upcomingTracks,
-                    stemReadiness = if (liveStemsExpected(request)) stemReadinessFor(request) else null,
                 ),
             )
             portfolio.candidates
@@ -1744,11 +1745,11 @@ class PairPreparer(
             tasteWeights = plannerWeightsFor(request.outTrack.id, outA, request.inTrack.id, inA),
             machineGeneration = current.generation,
             floorFrom = request.floorFrom,
+            stemReadiness = if (stemsExpected) stemReadinessFor(request) else null,
         )
     }
 
     private fun updateIfPair(
-            stemReadiness = if (stemsExpected) stemReadinessFor(request) else null,
         outId: String,
         inId: String,
         transform: (PreparedPair) -> PreparedPair,
@@ -2224,11 +2225,11 @@ class PairPreparer(
                 excludedRecipeIds = liveReq.excludedRecipeIds + liveReq.excludedRecipes.map { it.code },
                 preferNoStemVariant = !liveStemsExpected(liveReq),
                 stemsExpected = liveStemsExpected(liveReq),
+                stemReadiness = if (liveStemsExpected(liveReq)) stemReadinessFor(liveReq) else null,
                 tasteWeights = plannerWeightsFor(liveReq.outTrack.id, outA, liveReq.inTrack.id, inA),
                 lyricsOut = liveReq.lyricsOut.toCoreLyricSpans(),
                 lyricsIn = liveReq.lyricsIn.toCoreLyricSpans(),
                 upcomingTracks = liveReq.upcomingTracks,
-                stemReadiness = if (liveStemsExpected(liveReq)) stemReadinessFor(liveReq) else null,
             ),
         )
         val oldV1 = cur.transitionPlanV1
@@ -2588,6 +2589,16 @@ class PairPreparer(
             // all its geometry stay put; only validated inputs for the optional hero are attached.
             !released && generation.get() == ready.generation && activeRequest === request &&
                 _state.compareAndSet(current, staged.copy(variantRevision = acceptedRevision))
+        }
+        if (accepted) {
+            // Attribute the late stems to the plan they upgrade, window by window.
+            fun window(id: String, start: Double?, end: Double?) = if (start == null || end == null) null else "$id@$start-$end origin=late_cache"
+            telemetryEvent("mix.stems.consumed", mapOf(
+                "generation" to ready.generation, "planId" to ready.plan.planId, "recipeId" to ready.plan.recipeId,
+                "technique" to ready.plan.choreography?.technique?.name,
+                "out" to window(staged.outId, staged.outStemWindowStartSec, staged.outStemWindowEndSec),
+                "in" to window(staged.inId, staged.inStemWindowStartSec, staged.inStemWindowEndSec),
+            ))
         }
         return if (accepted) "hero_stems_staged" else "hero_unavailable"
     }
