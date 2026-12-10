@@ -80,6 +80,44 @@ class AutoMixEnergyEvidenceTest {
         assertNull(autoEnergyEvidence(restore(windowed), null, 70.0, null).bass)
     }
 
+    /** A PCM-style map: structure grid offset from the beat tracker's downbeats, measured section loudness and onsets. */
+    private fun measuredAnalysisAndMap(): Pair<TrackAnalysis, SongMap> {
+        val analysis = TrackAnalysis(status = TrackAnalysis.STATUS_READY, trackId = "t", duration = 120.0, bpm = 120.0,
+            beatConfidence = 0.9, quality = TrackAnalysis.QUALITY_FULL, beatsPerBar = 4,
+            downbeats = List(58) { it * 2.0 + 0.1 }, energyCurve = List(60) { EnergySample(it * 2.0, 0.3 + 0.01 * it) })
+        fun sec(a: Int, b: Int, fn: SectionFn, energy: Float, lufs: Float, onset: Float) = PhraseSection(
+            a, b, fn, SectionRole.GROOVE, 0.5f, 0, 0, energy, 5, 0f, 0f, 0.2f, 0.4f, false, lufs, onset)
+        val map = SongMap(trackKey = "t", durationSec = 120.0, bpm = 120.0, beatsPerBar = 4,
+            downbeats = DoubleArray(60) { it * 2.0 + 0.3 }, gridConfidence = 0.9f, tempoStable = true, phraseAnchor = 0,
+            phraseLen = 8, sections = listOf(sec(0, 20, SectionFn.INTRO, 0.3f, -20f, 1.5f), sec(20, 40, SectionFn.CHORUS, 0.8f, -8f, 5f)),
+            sungBars = BooleanArray(60), firstVocalBar = null, lastVocalBar = null, pickupBeats = 0f,
+            startKind = StartKind.INTRO_INSTRUMENTAL, endingKind = EndingKind.UNKNOWN, contentEndSec = 118.0,
+            labelConfidence = 0.6f, structMs = 800, structureVersion = 2)
+        return analysis to map
+    }
+
+    @Test fun cacheRestoreGivesAutoTheSameMeasuredMapEvidenceAsTheFreshMap() {
+        val (analysis, map) = measuredAnalysisAndMap()
+        val row = TrackAnalysisV3Mapper.toV3("t", "h", analysis, map, map, emptyMap())
+        val restored = TrackAnalysisV3Mapper.fromV3(row)
+        val restoredMap = requireNotNull(TrackAnalysisV3Mapper.toPhraseMap(row))
+        for (cue in listOf(8.0, 30.0, 75.0)) {
+            val fresh = autoEnergyEvidence(analysis, map, cue, null)
+            assertNotNull(fresh.percussion)
+            assertEquals("cue $cue", fresh, autoEnergyEvidence(restored, restoredMap, cue, null))
+        }
+    }
+
+    @Test fun rowsWithoutSectionAcousticsStillReadAsAnUnmeasuredMapNotAFabricatedOne() {
+        val (analysis, map) = measuredAnalysisAndMap()
+        val row = TrackAnalysisV3Mapper.toV3("t", "h", analysis, map, map, emptyMap())
+        val legacy = row.copy(structure = row.structure.copy(barGridMs = emptyList(),
+            sections = row.structure.sections.map { it.copy(lufs = -14f, onsetRate = 0f) }))
+        val evidence = autoEnergyEvidence(TrackAnalysisV3Mapper.fromV3(legacy), TrackAnalysisV3Mapper.toPhraseMap(legacy), 30.0, null)
+        assertNull(evidence.percussion)
+        assertNull(evidence.structureConfidence)
+    }
+
     @Test fun bpmFlowsIntoEvidenceOnlyWhenValidAndVc80SectionsAreRetained() {
         val sections = listOf(
             PhraseSection(0, 8, SectionFn.INTRO, SectionRole.GROOVE, 0.40f, 0, 0, 0.25f, 3, -0.1f, 0f, 0f, 0.12f, false, lufs = -16f, onsetRate = 0.8f),

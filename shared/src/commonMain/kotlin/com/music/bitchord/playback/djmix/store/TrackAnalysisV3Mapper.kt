@@ -16,6 +16,7 @@ import com.music.bitchord.playback.smart.SectionFn
 import com.music.bitchord.playback.smart.SectionKind
 import com.music.bitchord.playback.smart.SectionRole
 import com.music.bitchord.playback.smart.SongMap
+import com.music.bitchord.playback.smart.StoredStructureEvidence
 import com.music.bitchord.playback.smart.TrackAnalysis
 import com.music.bitchord.playback.smart.TrackAnalysisProvenance
 import com.music.bitchord.playback.smart.structure.StructureResult
@@ -35,11 +36,21 @@ import kotlin.math.roundToLong
  * folds whichever is present (preferring [songMap], then [phraseMap]).
  *
  * Lossy by design (documented, never silent):
- * - Mix candidates, per-region keys (`keyHead`/`keyTail`), low-energy curve,
- *   level windows, and `StructureResult` internals (chroma/timbre/nm) have no
- *   V3 field and are not persisted. [fromV3] restores empty/derived values.
- * - `integratedLufs` has no legacy source; it is the mean of the per-section
- *   LUFS when a map carries measured values, otherwise the -14 LUFS default.
+ * - Mix candidates, per-region keys (`keyHead`/`keyTail`), low-energy curve, level windows, and the
+ *   `StructureResult` internals that have no V3 field (novelty, timbre, edge info) are not persisted. [fromV3]
+ *   restores empty/derived values for them.
+ * - `integratedLufs` has no legacy source; it is the mean of the per-section LUFS when a map carries measured
+ *   values, otherwise the -14 LUFS default.
+ *
+ * What a restore does carry, so that planning from a restored map sees what the fresh analysis persisted:
+ * - The structure analyser's bar grid ([SongStructureV3.barGridMs]) becomes `SongMap.downbeats` again. Section and phrase
+ *   bar indices index that grid, not the beat tracker's downbeats, so rebuilding it from `downbeatsMs` moved every
+ *   section time. Rows without the field fall back to `downbeatsMs`, exactly as before.
+ * - Per-section measured loudness and onset rate ([StructureSectionV3.lufs]/`onsetRate`), so AUTO energy sees a
+ *   measured map. Unmeasured stays the -14 / 0 default; nothing is invented.
+ * - Per-boundary phrase confidence and re-anchors, per-bar chroma and the structure mode/mood ride along as
+ *   [StoredStructureEvidence] on the restored map and are written back verbatim: the legacy objects have no place
+ *   for them and re-deriving them from the map flattened every boundary to one confidence.
  *
  * Beat-grid coverage is explicit: [toV3] records [TrackAnalysisV3.beatsWholeTrack]
  * when the list it persisted is the measured whole-file grid, and [fromV3]
@@ -329,6 +340,8 @@ object TrackAnalysisV3Mapper {
                 vocal = section.vocal,
                 bass = section.bass,
                 loopable = section.loopable,
+                lufs = section.lufs,
+                onsetRate = section.onsetRate,
             )
         }
         val (sungBars, vocalEnergy) = vocalBarsOf(v3, barSec, barCount)
@@ -339,7 +352,8 @@ object TrackAnalysisV3Mapper {
             durationSec = durationSec,
             bpm = v3.bpm,
             beatsPerBar = bpb,
-            downbeats = v3.downbeatsMs.map { it / 1000.0 }.toDoubleArray(),
+            // The bar grid the stored section/phrase bar indices refer to; rows that predate it fall back to the downbeats.
+            downbeats = v3.structure.barGridMs.ifEmpty { v3.downbeatsMs }.map { it / 1000.0 }.toDoubleArray(),
             gridConfidence = v3.gridConfidence,
             tempoStable = v3.gridConfidence >= 0.45f,
             phraseAnchor = v3.structure.phraseAnchorBar,
@@ -378,6 +392,12 @@ object TrackAnalysisV3Mapper {
             phraseConfidence = v3.structure.phraseConfidence.toDouble(),
             structureVersion = 1,
             structure = null,
+            storedStructure = StoredStructureEvidence(
+                phrases = v3.structure.phrases,
+                barChroma12 = v3.structure.barChroma12,
+                mode = v3.structure.mode,
+                mood = v3.structure.mood,
+            ),
         )
     }
 
@@ -494,15 +514,18 @@ object TrackAnalysisV3Mapper {
         beatsPerBar: Int,
     ): SongStructureV3 {
         val v2: StructureResult? = map?.structure
+        // A restored map has no live v2 result: its persisted phrases/chroma/mode are carried, never re-derived.
+        val stored = map?.storedStructure.takeIf { v2 == null }
         val sections = sectionsOf(map, v2)
-        val phrases = phrasesOf(analysis, map, v2, downbeatsMs, bpm, beatsPerBar)
+        val phrases = stored?.phrases ?: phrasesOf(analysis, map, v2, downbeatsMs, bpm, beatsPerBar)
         val builds = rangesOf(map?.builds, v2?.builds?.map { barSpanToRange(it, v2) })
         val breakdowns = rangesOf(map?.breakdowns, v2?.breakdowns?.map { barSpanToRange(it, v2) })
         val drops = dropsOf(map, v2, downbeatsMs, sections, bpm, beatsPerBar)
         val chorusFamilies = chorusFamiliesOf(map, v2)
-        val barChroma12 = v2?.barChroma12
+        val barChroma12 = stored?.barChroma12 ?: v2?.barChroma12
             ?.map { bar -> List(12) { idx -> bar.getOrNull(idx)?.takeIf { it.isFinite() } ?: 0f } }
             .orEmpty()
+        val barGridMs = map?.downbeats?.map { (it * 1000.0).roundToLong().coerceAtLeast(0L) }.orEmpty()
         return SongStructureV3(
             sections = sections,
             phrases = phrases,
@@ -522,9 +545,11 @@ object TrackAnalysisV3Mapper {
                 v2 != null -> v2.labelConfidence.toFloat()
                 else -> 0f
             }.coerceIn(0f, 1f),
-            mode = v2?.mode?.name.orEmpty(),
-            mood = v2?.mood?.name.orEmpty(),
+            mode = stored?.mode ?: v2?.mode?.name.orEmpty(),
+            mood = stored?.mood ?: v2?.mood?.name.orEmpty(),
             barChroma12 = barChroma12,
+            // Only when it is not the downbeat list: empty keeps rows small and reads as "same as downbeatsMs".
+            barGridMs = barGridMs.takeIf { it != downbeatsMs }.orEmpty(),
         )
     }
 
@@ -546,6 +571,8 @@ object TrackAnalysisV3Mapper {
                     vocal = section.vocal,
                     bass = section.bass,
                     loopable = section.loopable,
+                    lufs = section.lufs,
+                    onsetRate = section.onsetRate,
                 )
             }
         }
