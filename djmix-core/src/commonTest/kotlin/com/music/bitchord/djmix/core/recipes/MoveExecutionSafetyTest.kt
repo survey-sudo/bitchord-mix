@@ -233,25 +233,27 @@ class MoveExecutionSafetyTest {
     fun compiledDubKeepsNativeDeckClocksAndNeutralHandoverWithBoundedReturns() {
         val f = CanonicalFixture(release = 12.0, hold = 2.0)
         val recipe = assertNotNull(RecipeRegistry.builtIn("C2"))
-        val plan = f.plan(recipe, DjLevel.FESTIVAL).copy(swapDownbeatMs = 69_500,
-            recipeParams = f.plan(recipe).recipeParams + mapOf("clubEngine" to 1.0, "incomingBeatSec" to .625),
-            choreography = Vc108Choreography(DjTechnique.DUB_ECHO_FREEZE, nativeDrop = true,
-                beatMatched = false, harmonicWash = true))
-        val geometry = RecipeInterpreter.freezeVc108DeckRates(plan, f.geometry, f.sr)
-        val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(RecipeInterpreter.compileFrozen(recipe, plan, geometry,
-            f.region(DeckTarget.OUT, geometry), f.region(DeckTarget.IN, geometry), useNoStemVariant = true)).value
-        val rack = assertNotNull(script.vc108Rack)
-        assertEquals(.625, rack.beatSec * rack.outgoing.echoBeats, 1e-6)
-        assertTrue(rack.outgoing.echoFeedback in .6f.. .8f && rack.outgoing.echoReturn in 0f.. .6f)
-        // C2 cannot legally beat-match this pair. Preserve the native source maps; lock the repeat, not two dry grooves.
-        assertEquals(geometry.out.knotFrames, assertNotNull(script.renderGeometry).out.knotFrames)
-        assertEquals(geometry.out.knotPositions, assertNotNull(script.renderGeometry).out.knotPositions)
-        assertEquals(geometry.inbound.knotFrames, assertNotNull(script.renderGeometry).inbound.knotFrames)
-        assertEquals(geometry.inbound.knotPositions, assertNotNull(script.renderGeometry).inbound.knotPositions)
-        assertIs<MixOutcome.Ok<TransitionScriptV1>>(ScriptExecutionGuard.validateFrozen(script, plan))
-        val handover = assertNotNull(rack.handoverFrame).toDouble() / f.sr
-        for (lane in rack.incoming.lanes.filter { it.kind in setOf(Vc109LaneKind.LR4_HIGH_MID_GAIN, Vc109LaneKind.LR4_AIR_GAIN) }) {
-            assertEquals(1f, at(lane, handover), 1e-5f)
+        for (nativeDrop in listOf(false, true)) {
+            val plan = f.plan(recipe, DjLevel.FESTIVAL).copy(swapDownbeatMs = 69_500,
+                recipeParams = f.plan(recipe).recipeParams + mapOf("clubEngine" to 1.0, "incomingBeatSec" to .625),
+                choreography = Vc108Choreography(DjTechnique.DUB_ECHO_FREEZE, nativeDrop = nativeDrop,
+                    beatMatched = false, harmonicWash = true))
+            val geometry = RecipeInterpreter.freezeVc108DeckRates(plan, f.geometry, f.sr)
+            val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(RecipeInterpreter.compileFrozen(recipe, plan, geometry,
+                f.region(DeckTarget.OUT, geometry), f.region(DeckTarget.IN, geometry), useNoStemVariant = true)).value
+            val rack = assertNotNull(script.vc108Rack)
+            assertEquals(.625, rack.beatSec * rack.outgoing.echoBeats, 1e-6)
+            assertTrue(rack.outgoing.echoFeedback in .6f.. .8f && rack.outgoing.echoReturn in 0f.. .6f)
+            // C2 cannot legally beat-match this pair. Preserve the native source maps; lock the repeat, not two dry grooves.
+            assertEquals(geometry.out.knotFrames, assertNotNull(script.renderGeometry).out.knotFrames)
+            assertEquals(geometry.out.knotPositions, assertNotNull(script.renderGeometry).out.knotPositions)
+            assertEquals(geometry.inbound.knotFrames, assertNotNull(script.renderGeometry).inbound.knotFrames)
+            assertEquals(geometry.inbound.knotPositions, assertNotNull(script.renderGeometry).inbound.knotPositions)
+            assertIs<MixOutcome.Ok<TransitionScriptV1>>(ScriptExecutionGuard.validateFrozen(script, plan))
+            val handover = assertNotNull(rack.handoverFrame).toDouble() / f.sr
+            for (lane in rack.incoming.lanes.filter { it.kind in setOf(Vc109LaneKind.LR4_HIGH_MID_GAIN, Vc109LaneKind.LR4_AIR_GAIN) }) {
+                assertEquals(1f, at(lane, handover), 1e-5f)
+            }
         }
     }
 

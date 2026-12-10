@@ -835,7 +835,7 @@ object RecipeInterpreter {
             outgoing = Vc108DeckConfig(
                 filterMode = when { splitSweep -> Vc108FilterMode.SPLIT_MID
                     curves?.grooveDry == true || curves?.harmonicRiser == true -> Vc108FilterMode.HPF
-                    curves?.arrivalContinuity == true || loopRide || curves?.phraseBlend == true || technique == DjTechnique.LR4_BASS_SWAP -> Vc108FilterMode.HPF
+                    curves?.arrivalContinuity == true || curves?.dubBridge == true || loopRide || curves?.phraseBlend == true || technique == DjTechnique.LR4_BASS_SWAP -> Vc108FilterMode.HPF
                     wash -> Vc108FilterMode.HPF; split -> Vc108FilterMode.SPLIT_MID; else -> Vc108FilterMode.BYPASS },
                 filterStartHz = if (loopRide) 80f else if (technique == DjTechnique.RISER_BUILD_DROP) 40f
                     else if (wash || muffle || technique == DjTechnique.LR4_BASS_SWAP) 20f else 420f,
@@ -870,7 +870,7 @@ object RecipeInterpreter {
             ),
             incoming = Vc108DeckConfig(tempoRamp = incomingRamp, vocalMatchDb = move.incomingVocalMatchDb,
                 filterMode = if (curves?.grooveDry == true || curves?.harmonicRiser == true) Vc108FilterMode.HPF
-                    else if (curves?.arrivalContinuity == true) Vc108FilterMode.LPF24 else Vc108FilterMode.BYPASS,
+                    else if (curves?.arrivalContinuity == true || curves?.dubBridge == true) Vc108FilterMode.LPF24 else Vc108FilterMode.BYPASS,
                 filterStartHz = when (technique) {
                     DjTechnique.HOOK_INTERPOLATION_TEASE -> 450f
                     DjTechnique.DOUBLE_DROP -> 900f
