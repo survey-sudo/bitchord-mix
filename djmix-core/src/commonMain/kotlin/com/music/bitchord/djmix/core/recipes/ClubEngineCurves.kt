@@ -85,6 +85,25 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     val arrivalImpact = maxOf(strike, audibleStart).coerceAtMost(release)
     private val dropSwapTease = dropSwap && !move.nativeDrop && arrivalStart - audibleStart >= 3 * beat
     val arrivalEnd = minOf(release, arrivalImpact + (if (doubleDrop || muffle || dropSwapTease) 4 else 2) * beat)
+
+    /**
+     * C2 on a tempo-mismatched pair: A and B keep their own tempos, so the echo is the one element that can sit
+     * on B's pulse. Its repeats are timed to B's beat, it is thrown as B arrives rather than while A is still
+     * alone on its own grid, and it peaks on the strike so A's downbeat (the one hit both grids share) repeats
+     * on B's beats 2, 3 and 4 instead of ringing out before B's groove starts.
+     */
+    val dubBridge = technique == DjTechnique.DUB_ECHO_FREEZE && !move.beatMatched
+
+    /** Echo time in A-beats whose repeats land on B's beat grid, or null when B's beat is unknown. */
+    val pulseLockedEchoBeats: Float? = if (!dubBridge) null else plan.recipeParams["incomingBeatSec"]
+        ?.takeIf { it in .15..2.0 }?.let { incomingBeat ->
+            var period = incomingBeat
+            // Whole B beats, long enough to read as an echo rather than a slap; halved to B's eighth only when
+            // the rack's 2-beat ceiling (in A beats) would otherwise be exceeded.
+            repeat(3) { if (period < .45) period += incomingBeat }
+            repeat(3) { if (period / beat > 2.0) period /= 2 }
+            (period / beat).toFloat().takeIf { it in .125f..2f }
+        }
     private val secondStage = approach + duration * .25
     private val thirdStage = approach + duration * .5
     private val fourthStage = approach + duration * .75
@@ -406,6 +425,12 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
             anchors = listOf(0.0 to 20f, riserStart to 20f,
                 (riserStart + buildSpan * .5) to 160f, strike to 320f,
                 arrivalEnd to tensionHz, release to tensionHz)
+        } else if (out && dubBridge && arrivalImpact - arrivalStart > .05) {
+            kind = EnvelopeKind.HIGH_PASS_HZ
+            // A recedes into the top end while B's body arrives: the low band already trades at the strike, so
+            // thin A's low-mids from B's entry instead of sweeping the whole way in the half beat after it.
+            anchors = listOf(0.0 to 20f, arrivalStart to 20f, arrivalImpact to 180f,
+                arrivalEnd to tensionHz, release to tensionHz)
         } else if (out && arrivalContinuity) {
             kind = EnvelopeKind.HIGH_PASS_HZ
             // Build tension above the sub without hollowing the only audible
@@ -696,14 +721,14 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                 ramp(strike, tail, amount, 0f)).toMap()
             return EnvelopeLane(DeckTarget.OUT, kind, points.keys.toList(), points.values.toList())
         }
-        if (technique == DjTechnique.DUB_ECHO_FREEZE && !move.beatMatched) {
-            val start = (strike - 4 * beat).coerceAtLeast(0.0)
-            val peak = (strike - beat).coerceAtLeast(start)
+        if (dubBridge) {
+            // Open with B's arrival (never more than a beat before the strike), peak on the strike, decay after.
+            val open = maxOf(approach, minOf(hold, strike - beat / 2), strike - beat)
+                .coerceAtMost(strike - .02).coerceAtLeast(0.0)
             val tail = minOf(release, strike + 4 * beat)
             val peakSend = if (kind == EnvelopeKind.ECHO_SEND) .78f else .22f
-            val strikeSend = if (kind == EnvelopeKind.ECHO_SEND) .68f else .18f
-            val points = (listOf(0.0 to 0f) + ramp(start, peak, 0f, peakSend) +
-                ramp(peak, strike, peakSend, strikeSend) + ramp(strike, tail, strikeSend, 0f)).toMap()
+            val points = (listOf(0.0 to 0f) + ramp(open, strike, 0f, peakSend) +
+                ramp(strike, tail, peakSend, 0f)).toMap()
             return EnvelopeLane(DeckTarget.OUT, kind, points.keys.toList(), points.values.toList())
         }
         val start = (strike - 4 * beat).coerceAtLeast(0.0)

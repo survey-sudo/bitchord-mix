@@ -31,7 +31,7 @@ import kotlin.test.assertTrue
 class MoveExecutionSafetyTest {
     private fun curves(technique: DjTechnique, release: Double = 32.0, hold: Double = 2.0,
         beatMatched: Boolean = technique != DjTechnique.DUB_ECHO_FREEZE,
-        strikeSec: Double = release / 2.0, liftDb: Double = 0.0,
+        strikeSec: Double = release / 2.0, liftDb: Double = 0.0, incomingBeatSec: Double? = null,
         nativeDrop: Boolean = technique in setOf(DjTechnique.DROP_SWAP, DjTechnique.RISER_BUILD_DROP, DjTechnique.DUB_ECHO_FREEZE)): ClubEngineCurves {
         val fixture = CanonicalFixture(release = release, hold = hold)
         val recipe = assertNotNull(RecipeRegistry.builtIn(technique.trueDjRecipeId))
@@ -41,7 +41,8 @@ class MoveExecutionSafetyTest {
             nativeDrop = nativeDrop)
         val plan = base.copy(swapDownbeatMs = base.frozenExitMs + (strikeSec * 1000.0).roundToLong(),
             choreography = move,
-            recipeParams = base.recipeParams + ("clubEngine" to 1.0) + ("incomingHoldSec" to hold) + (ARRIVAL_LIFT_DB to liftDb))
+            recipeParams = base.recipeParams + ("clubEngine" to 1.0) + ("incomingHoldSec" to hold) + (ARRIVAL_LIFT_DB to liftDb) +
+                (incomingBeatSec?.let { mapOf("incomingBeatSec" to it) } ?: emptyMap()))
         return ClubEngineCurves(plan, move)
     }
 
@@ -148,6 +149,40 @@ class MoveExecutionSafetyTest {
         val samples = (0..32).map { index -> at(echo, c.strike + (tail - c.strike) * index / 32.0) }
         assertTrue(samples.zipWithNext().all { (before, after) -> after <= before + 1e-5f },
             "echo send must decay without a strike-time cut")
+    }
+
+    @Test
+    fun tempoMismatchedDubEchoRepeatsOnTheIncomingPulseAndIsThrownWithB() {
+        // A is 120 BPM in the fixture; B at 150, 100 and 40 BPM.
+        for (incomingBeat in listOf(.4, .6, 1.5)) {
+            val c = curves(DjTechnique.DUB_ECHO_FREEZE, release = 12.0, hold = 8.9, strikeSec = 9.5,
+                beatMatched = false, incomingBeatSec = incomingBeat)
+            val echoBeats = assertNotNull(c.pulseLockedEchoBeats)
+            assertTrue(echoBeats in .125f..2f, "echo time $echoBeats A beats leaves the rack range")
+            val pulses = echoBeats * c.beat / incomingBeat
+            assertTrue(abs(pulses * 2 - kotlin.math.round(pulses * 2)) < 1e-3 && pulses >= .5,
+                "echo period is $pulses B beats at B beat $incomingBeat s")
+            for (kind in listOf(EnvelopeKind.ECHO_SEND, EnvelopeKind.REVERB_SEND)) {
+                val send = c.landingSend(kind)
+                assertEquals(0f, at(send, c.strike - c.beat - .01), "$kind open while A is still alone on its own grid")
+                assertTrue(at(send, c.strike) >= .2f, "$kind must be at its peak on the strike")
+                assertEquals(0f, at(send, c.release))
+                assertTrue(send.values.all { it in 0f..1f })
+            }
+        }
+        assertEquals(null, curves(DjTechnique.DUB_ECHO_FREEZE, beatMatched = true, incomingBeatSec = .5).pulseLockedEchoBeats)
+        assertEquals(null, curves(DjTechnique.DUB_ECHO_FREEZE, beatMatched = false).pulseLockedEchoBeats)
+    }
+
+    @Test
+    fun tempoMismatchedDubThinsADuringBsEntranceWithoutTouchingASoloPhrase() {
+        val c = curves(DjTechnique.DUB_ECHO_FREEZE, release = 12.0, hold = 8.9, strikeSec = 9.5, beatMatched = false)
+        val hpf = assertNotNull(c.filterLane(DeckTarget.OUT))
+        assertEquals(20f, at(hpf, c.arrivalStart - .01), 1e-3f)
+        assertTrue(at(hpf, c.arrivalImpact) in 150f..220f, "A should be thinned, not hollow, at the strike")
+        assertTrue(at(hpf, c.release) <= c.tensionHz + 1f)
+        val sweep = (0..400).map { at(hpf, c.release * it / 400.0) }
+        assertTrue(sweep.zipWithNext().all { (before, after) -> after >= before - 1e-3f }, "A's high-pass must only rise")
     }
 
     @Test

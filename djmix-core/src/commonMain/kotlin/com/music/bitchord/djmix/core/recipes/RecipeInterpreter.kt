@@ -851,7 +851,7 @@ object RecipeInterpreter {
                     technique == DjTechnique.STAGGERED_STEM_SHUFFLE -> .875f
                     technique == DjTechnique.ACAPELLA_RIDE -> .75f
                     landingTail && move.family != DjArchetypeFamily.TEMPO_BRIDGE -> move.echoBeats.coerceIn(.75f, 1f)
-                    else -> move.echoBeats
+                    else -> curves?.pulseLockedEchoBeats ?: move.echoBeats
                 },
                 echoFeedback = echoFeedback,
                 hallSend = if (landingTail) 1f else if (hall) .45f else 0f,
