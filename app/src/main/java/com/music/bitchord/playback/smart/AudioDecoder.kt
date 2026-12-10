@@ -53,6 +53,23 @@ import kotlin.math.roundToInt
  * already handles as its bottom rung.
  */
 object AudioDecoder {
+    /**
+     * A view of [source] that survives [MediaExtractor.release].
+     *
+     * Releasing an extractor closes the [MediaDataSource] it was given. A probe
+     * that is followed by another reader of the same source (the FFmpeg attempt
+     * before the MediaCodec fallback, the duration read before a decode) would
+     * otherwise hand that reader a closed file: on FLAC, which the bundled FFmpeg
+     * skips, MediaCodec then failed in a few milliseconds and analysis was lost.
+     * The caller still owns and closes [source].
+     */
+    private class KeepOpen(private val source: MediaDataSource) : MediaDataSource() {
+        override fun getSize(): Long = source.size
+        override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int =
+            source.readAt(position, buffer, offset, size)
+        override fun close() = Unit
+    }
+
 
     private const val TAG = "BitChordAudioDecoder"
     private const val TIMEOUT_US = 10_000L
@@ -66,7 +83,7 @@ object AudioDecoder {
     fun containerDurationSeconds(source: MediaDataSource): Double? {
         val extractor = MediaExtractor()
         return try {
-            extractor.setDataSource(source)
+            extractor.setDataSource(KeepOpen(source))
             (0 until extractor.trackCount)
                 .mapNotNull { index ->
                     val format = extractor.getTrackFormat(index)
@@ -534,7 +551,7 @@ object AudioDecoder {
         val extractor = MediaExtractor()
         var decoder: FfmpegAudioDecoder? = null
         try {
-            extractor.setDataSource(source)
+            extractor.setDataSource(KeepOpen(source))
             val trackIndex = (0 until extractor.trackCount).firstOrNull { index ->
                 extractor.getTrackFormat(index).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true
             } ?: run { attempt.reason = "no_audio_track"; return null }
