@@ -254,7 +254,7 @@ class MixMachinePropertyTest {
         return when {
             roll < 10 -> MixEvent.AnalysisUpgradeAvailable(
                 state.pair ?: PairKey("out-A", "in-A"), state.generation,
-                AnalysisLevel.FULL, AnalysisLevel.FULL, positionMs, positionMs + 60_000L, 2_000L),
+                AnalysisLevel.FULL, AnalysisLevel.FULL, positionMs, positionMs + 60_000L, 2_000L)
             roll < 60 -> makeNextKnown(rnd, positionMs)
             roll < 70 -> MixEvent.Tick(positionMs = positionMs, isPlaying = true)
             roll < 80 -> MixEvent.LevelChanged(level = randomLevel(rnd))
