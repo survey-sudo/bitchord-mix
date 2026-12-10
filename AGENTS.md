@@ -213,8 +213,10 @@ machine.
   `claudeAgent/claude-sonnet-5-5` at `xhigh`,
   `acpRegistry_freehand/xingchi-new/gpt-6.1-sol` at `max`, and
   `opencode/xingchiapi-new/gpt-6.1-sol` at `xhigh`.
-  Use `opencode/opencode/muse-ember-1.1-free` for cheap mechanical tasks (renders,
-  file moves, log pulls); keep the models above for reasoning-heavy work.
+  For cheap or fast mechanical work (phone driving, log pulls, renders, file moves) use
+  `acpRegistry_freehand/meta-muse/muse-ember-1.1`, `opencode/opencode/hy4-flash-free`,
+  `opencode/tokenharbor/deepseek-v4.1-flash:free` or `opencode/opencode/muse-ember-1.1-free`;
+  keep the models above for reasoning-heavy work.
   Verify the ID and effort with the orchestrator before use. Leave delegates
   already running at the time of this preference change alone.
 - Listening: the owner's ears decide. A model may pre-screen renders only after a
