@@ -865,7 +865,7 @@ class PairPreparer(
         if (durationSec < 1.0 || positionSec / durationSec < EARLY_STEM_PROGRESS) return
         if (AudioCriticalWindow.isActive()) return
         val request = activeRequest ?: return
-        // A terminal machine generation can only be re-admitted by NextKnown.
+        // A terminal machine generation can only be re-admitted by MixMachine.
         // Early-progress ticks must not restart it under the old ownership token.
         if (request.machineGeneration != null) return
         if (request.inTrack.id.isBlank()) return
@@ -1906,7 +1906,11 @@ class PairPreparer(
         val idleForGeneration = _state.value?.let { it.generation == gen && it.state == PrepState.IDLE } == true
         if ((abandoned || idleForGeneration) && generation.get() == gen) {
             cancelAnalysisWait(gen)
-            if (!keepAnalysis) setOf(request.outTrack.id, request.inTrack.id).forEach(cancelAnalysis)
+            // Machine-owned cancellation runs through CancelPrepare: it decides whether the
+            // planless refusal can still use an in-flight upgrade. Do not cancel it first here.
+            if (!keepAnalysis && (request.machineGeneration == null || mixExecutor == null)) {
+                setOf(request.outTrack.id, request.inTrack.id).forEach(cancelAnalysis)
+            }
             activeIsMachine.set(false)
         }
         if (abandoned && request.machineGeneration != null) {
