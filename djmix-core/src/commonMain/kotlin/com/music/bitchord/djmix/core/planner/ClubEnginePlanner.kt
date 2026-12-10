@@ -12,6 +12,7 @@ import com.music.bitchord.djmix.core.contracts.DjPhraseRole
 import com.music.bitchord.djmix.core.contracts.DjTechnique
 import com.music.bitchord.djmix.core.contracts.InstrumentalBedCarry
 import com.music.bitchord.djmix.core.contracts.LinkedBassEdge
+import com.music.bitchord.djmix.core.contracts.MixOutcome
 import com.music.bitchord.djmix.core.contracts.LyricPhraseSpan
 import com.music.bitchord.djmix.core.contracts.MIX_MAX_ENTRY_SKIP_SECONDS
 import com.music.bitchord.djmix.core.contracts.RefusalReason
@@ -271,7 +272,13 @@ internal object ClubEnginePlanner {
         // run Pass 2 soft-admission ONLY if Pass 1 finds zero legal candidates.
         val strict = collectPass(relaxedAdmission = false)
         val picked = strict.ifEmpty { collectPass(relaxedAdmission = true) }
-        return TransitionPortfolio(picked, RefusalReason.CHOREOGRAPHY_UNAVAILABLE, why.detail(request))
+        if (picked.isNotEmpty()) return TransitionPortfolio(picked, RefusalReason.CHOREOGRAPHY_UNAVAILABLE, why.detail(request))
+        // Creative placement needs measured landmarks; the prepared floor only
+        // needs a usable source clock. Keep it reachable with a partial head grid,
+        // without introducing guessed landmarks into any successful upgrade pool.
+        val floor = PairPlanner.planFloorAtAvailableBoundary(request, catalog)
+        return if (floor is MixOutcome.Ok) TransitionPortfolio(listOf(floor.value))
+        else TransitionPortfolio(emptyList(), RefusalReason.CHOREOGRAPHY_UNAVAILABLE, why.detail(request))
     }
 
     private fun PlanTrace.skip(technique: DjTechnique, cause: String): List<TransitionPlanV1> {

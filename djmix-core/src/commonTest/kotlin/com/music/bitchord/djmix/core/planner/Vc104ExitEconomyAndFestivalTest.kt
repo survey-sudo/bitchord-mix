@@ -246,16 +246,19 @@ class Vc104ExitEconomyAndFestivalTest {
     // ---- Law 3 festival / club audacity -------------------------------------------------------
 
     @Test
-    fun plainFadesAndHardEchoOutsAreUniversallyBannedButDubFreezeIsNot() {
+    fun hardEchoOutStaysRefusedButPreparedFloorAndDubFreezeRemainReachable() {
         val out = track("fest-out")
         val inn = track("fest-in")
 
         for (energy in listOf(0, 25, 50, 75, 100)) {
             val request = request(out, inn, DjLevel.FESTIVAL).copy(mixEnergy = energy)
-            for (id in listOf("S5", "S4")) {
-                val outcome = assertIs<MixOutcome.Refused>(PairPlanner.plan(request, listOf(recipe(id))))
-                assertEquals(RefusalReason.CHOREOGRAPHY_UNAVAILABLE, outcome.reason)
-            }
+            val outcome = assertIs<MixOutcome.Refused>(PairPlanner.plan(request, listOf(recipe("S4"))))
+            assertEquals(RefusalReason.CHOREOGRAPHY_UNAVAILABLE, outcome.reason)
+            // S5 also owns the native phrase-handover floor. A failed creative
+            // search must prepare that floor, not equate the recipe ID with Classic.
+            val floor = plan(PairPlanner.plan(request, listOf(recipe("S5"))))
+            assertTrue(floor.isFloor && !floor.isLastResort)
+            assertTrue(floor.requiredStems.isEmpty())
             val freeze = plan(PairPlanner.plan(request, listOf(recipe("C2"))))
             assertEquals(DjTechnique.DUB_ECHO_FREEZE, freeze.choreography?.technique)
             assertEquals(energy, freeze.mixEnergy)
@@ -267,12 +270,14 @@ class Vc104ExitEconomyAndFestivalTest {
             DjTechnique.PHRASE_BLEND))
         assertTrue(sculpted.choreography?.technique != DjTechnique.PHRASE_BLEND || sculpted.choreography?.beatMatched == true)
 
-        // Low grid confidence cannot unlock a passive Festival fallback.
+        // Low-confidence analysis still gets a prepared native floor, not Classic.
         val ambient = PairPlanner.plan(
             request(track("amb-out", gridConf = 0.25f), track("amb-in", gridConf = 0.25f), DjLevel.FESTIVAL),
             listOf(recipe("S5")),
         )
-        assertIs<MixOutcome.Refused>(ambient)
+        val ambientFloor = plan(ambient)
+        assertTrue(ambientFloor.isFloor && !ambientFloor.isLastResort)
+        assertTrue(ambientFloor.requiredStems.isEmpty())
     }
 
     @Test
@@ -289,7 +294,7 @@ class Vc104ExitEconomyAndFestivalTest {
     }
 
     @Test
-    fun balladWithinSixPercentKeepsANaturalBlendNeverAFade() {
+    fun balladWithinSixPercentKeepsNaturalBlendAndPreparedFloor() {
         val out = track("ballad-out", bpm = 120.0)
         val inn = track("ballad-in", bpm = 123.0)
         val req = request(out, inn, DjLevel.CLUB, outGenus = "BALLAD", inGenus = "POP")
@@ -299,12 +304,12 @@ class Vc104ExitEconomyAndFestivalTest {
         assertTrue(chosen.recipeId in setOf("S1", "S2"), "±3% ballad must take a clean blend, got ${chosen.recipeId}")
         assertTrue(recipe(chosen.recipeId).requiresBeatMatch)
 
-        // The fade itself is refused for the same close-tempo ballad pair.
-        val onlyFade = PairPlanner.plan(
+        // With only the floor recipe available, keep a prepared handover.
+        val onlyFloor = PairPlanner.plan(
             request(out, inn, DjLevel.FESTIVAL, outGenus = "BALLAD", inGenus = "POP"),
             listOf(recipe("S5")),
         )
-        assertIs<MixOutcome.Refused>(onlyFade)
+        assertTrue(plan(onlyFloor).isFloor)
     }
 
     // ---- EXIT_MID_VOCAL stem mitigation & vocal pocket ----------------------------------------

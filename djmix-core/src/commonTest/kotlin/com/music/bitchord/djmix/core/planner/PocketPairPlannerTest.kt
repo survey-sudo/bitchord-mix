@@ -213,7 +213,7 @@ class PocketPairPlannerTest {
     }
 
     @Test
-    fun earnedSkipAllowsPreChorusEntryWhenSynergyHighButBlocksForPlainFade() {
+    fun earnedSkipAllowsPreChorusEntryAndEmptyCreativePoolRetainsPreparedFloor() {
         val durationMs = 180_000L
         // Outgoing track has vocal phrase ending at 152_000L and climax/chorus ending at 160_000L.
         val outVocals = List((durationMs / 20L).toInt()) { i ->
@@ -262,8 +262,8 @@ class PocketPairPlannerTest {
             ),
         )
 
-        // vc103: plain fade (S5) is hard-banned on a beatmatchable CLUB pair — the planner
-        // must never chicken out into an unbeatmatched fade.
+        // The S5 catalog slot also owns the dry native floor. If no creative
+        // move is offered, prepare the floor rather than treating the slot as Classic.
         val plainFadeClub = PairPlanner.plan(
             PlannerRequest(
                 generation = 10L,
@@ -275,12 +275,12 @@ class PocketPairPlannerTest {
             ),
             listOf(BuiltInRecipeCatalog.S5),
         )
-        // The ladder may now hand a Club request a plan planned at (and labelled) SUBTLE instead of refusing; what
-        // must never happen is a plain fade labelled CLUB.
-        assertRefusedOrDegraded(plainFadeClub, DjLevel.CLUB, "S5 on a beatmatchable CLUB pair")
+        val clubFloor = assertIs<MixOutcome.Ok<TransitionPlanV1>>(plainFadeClub).value
+        assertTrue(clubFloor.isFloor && !clubFloor.isLastResort)
+        assertTrue(clubFloor.requiredStems.isEmpty())
 
-        // Plain volume fades are universally banned, including the quiet end of the dial.
-        assertIs<MixOutcome.Refused>(
+        // The energy dial changes ranking, not the legality of the prepared floor.
+        val quietFloor = assertIs<MixOutcome.Ok<TransitionPlanV1>>(
             PairPlanner.plan(
                 PlannerRequest(
                     generation = 10L,
@@ -292,7 +292,8 @@ class PocketPairPlannerTest {
                 ),
                 listOf(BuiltInRecipeCatalog.S5),
             ),
-        )
+        ).value
+        assertTrue(quietFloor.isFloor && !quietFloor.isLastResort)
 
         // Quiet energy uses the same qualified musical entry policy as higher energy.
         val subtlePlan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(

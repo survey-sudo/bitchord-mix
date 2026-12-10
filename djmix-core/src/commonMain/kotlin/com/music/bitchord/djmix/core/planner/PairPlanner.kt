@@ -10,7 +10,9 @@ import com.music.bitchord.djmix.core.contracts.TransitionGeometry
 import com.music.bitchord.djmix.core.contracts.Vc108Choreography
 import com.music.bitchord.djmix.core.contracts.BlendTempoClock
 import com.music.bitchord.djmix.core.contracts.DeckTarget
+import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import kotlin.math.floor
+import kotlin.math.ceil
 import kotlin.math.abs
 import kotlin.math.roundToLong
 import com.music.bitchord.djmix.core.planner.maestro.MaestroJointRanker
@@ -135,29 +137,78 @@ object PairPlanner {
     fun planLastResortMusicalExit(request: PlannerRequest): MixOutcome<TransitionPlanV1> {
         if (!request.outTrack.isUsable || !request.inTrack.isUsable) return MixOutcome.Refused(RefusalReason.WAITING_ON_ANALYSIS)
         val anchor = ClubEnginePlanner.generateCandidates(request, BuiltInRecipeCatalog.entries).candidates.firstOrNull()
-            ?: run {
-                // A musical floor must remain reachable even when every creative recipe was excluded.
-                val out = request.outTrack
-                val incoming = request.inTrack
-                val bar = TrackSignalOps.barDurationMs(out)
-                val minimum = maxOf(request.positionMs + TrackSignalOps.MIN_COMMIT_LEAD_MS,
-                    request.minExitMs ?: 0L, TrackSignalOps.exitFloorMs(out),
-                    (TrackSignalOps.safeOutEndMs(out) * .62).toLong(), request.outDecodeRangeMs?.startMs ?: 0L)
-                val end = minOf(TrackSignalOps.safeOutEndMs(out), request.outDecodeRangeMs?.endMs ?: Long.MAX_VALUE) - 550L - bar
-                val phrases = out.structure.phrases.map { it.timeMs }.filter { it in minimum..end }
-                val exit = phrases.ifEmpty { out.downbeatsMs.filter { it in minimum..end } }
-                    .minByOrNull { abs(it - out.durationMs * .82) }
-                    ?: return MixOutcome.Refused(RefusalReason.NO_ELIGIBLE_BOUNDARY, "floor_exit_unavailable")
-                val cueFloor = maxOf(incoming.silentIntroEndMs, incoming.recommendedCueInMs, request.inDecodeRangeMs?.startMs ?: 0L)
-                val entries = incoming.structure.phrases.map { it.timeMs } + incoming.downbeatsMs
-                val cue = entries.filter { it >= cueFloor && TrackSignalOps.entryAllowed(incoming, it, false) }.minOrNull()
-                    ?: return MixOutcome.Refused(RefusalReason.NO_ELIGIBLE_BOUNDARY, "floor_cue_unavailable")
-                TransitionPlanV1(planId = "floor-anchor-${request.generation}", generation = request.generation,
-                    outTrackId = out.trackId, inTrackId = incoming.trackId, outTitle = request.outTitle, inTitle = request.inTitle,
-                    djLevel = request.djLevel, mixEnergy = request.mixEnergy, geometry = TransitionGeometry.STRAIGHT,
-                    frozenExitMs = exit, frozenEntryMs = cue, swapDownbeatMs = exit + 8 * bar,
-                    overlapDurationMs = 16 * bar, barDurationMs = bar, recipeId = "S1", recipeName = "Floor anchor")
-            }
-        return planFloor(request, anchor)
+            ?: return planFloorAtAvailableBoundary(request)
+        return if (anchor.isFloor) MixOutcome.Ok(anchor) else planFloor(request, anchor)
+    }
+
+    /**
+     * The existing dry floor does not need a creative recipe's measured late landmark.
+     * HEAD_TAIL can supply a confident tempo/phase but only a few seconds of beat events.
+     * Prefer measured phrases/bars; when those do not cover the exit/cue window, continue
+     * their phase for the floor only. Never turn that continuation into upgrade evidence.
+     */
+    internal fun planFloorAtAvailableBoundary(
+        request: PlannerRequest,
+        catalog: List<RecipeCatalogEntry> = BuiltInRecipeCatalog.entries,
+    ): MixOutcome<TransitionPlanV1> {
+        val out = request.outTrack
+        val incoming = request.inTrack
+        if (!out.isUsable || !incoming.isUsable) return MixOutcome.Refused(RefusalReason.WAITING_ON_ANALYSIS)
+        val bar = TrackSignalOps.barDurationMs(out)
+        val minimum = maxOf(request.positionMs + TrackSignalOps.MIN_COMMIT_LEAD_MS,
+            request.minExitMs ?: 0L, TrackSignalOps.exitFloorMs(out),
+            (TrackSignalOps.safeOutEndMs(out) * .62).toLong(), request.outDecodeRangeMs?.startMs ?: 0L)
+        val end = minOf(TrackSignalOps.safeOutEndMs(out), request.outDecodeRangeMs?.endMs ?: Long.MAX_VALUE) - 550L - bar
+        val phrases = out.structure.phrases.map { it.timeMs }.filter { it in minimum..end }
+        val measuredExit = phrases.ifEmpty { out.downbeatsMs.filter { it in minimum..end } }
+            .minByOrNull { abs(it - out.durationMs * .82) }
+        val exit = measuredExit ?: continuedFloorBoundary(out, minimum, end, out.durationMs * .82, phrase = true)
+            ?: return MixOutcome.Refused(RefusalReason.HANDOFF_PCM_BEFORE_PROTECTED_EVENT, "floor_source_runway_unavailable")
+        val cueFloor = maxOf(incoming.silentIntroEndMs, incoming.recommendedCueInMs, request.inDecodeRangeMs?.startMs ?: 0L)
+        val cueEnd = minOf(TrackSignalOps.safeInEndMs(incoming), request.inDecodeRangeMs?.endMs ?: Long.MAX_VALUE) - 550L
+        val entries = incoming.structure.phrases.map { it.timeMs } + incoming.downbeatsMs
+        val measuredCue = entries.filter { it in cueFloor..cueEnd && TrackSignalOps.entryAllowed(incoming, it, false) }.minOrNull()
+        val cue = measuredCue ?: continuedFloorBoundary(incoming, cueFloor, cueEnd, cueFloor.toDouble(), phrase = false)
+            ?: return MixOutcome.Refused(RefusalReason.HANDOFF_PCM_BEFORE_PROTECTED_EVENT, "floor_source_runway_unavailable")
+        val anchor = TransitionPlanV1(planId = "floor-anchor-${request.generation}", generation = request.generation,
+            outTrackId = out.trackId, inTrackId = incoming.trackId, outTitle = request.outTitle, inTitle = request.inTitle,
+            djLevel = request.djLevel, mixEnergy = request.mixEnergy, geometry = TransitionGeometry.STRAIGHT,
+            frozenExitMs = exit, frozenEntryMs = cue, swapDownbeatMs = exit + 8 * bar,
+            overlapDurationMs = 16 * bar, barDurationMs = bar, recipeId = "S1", recipeName = "Floor anchor")
+        // Honor an explicit catalog/exclusion just as the creative pool does. A missing
+        // landmark degrades to this floor; unavailable analysis/PCM remains a real fault.
+        val allowedIds = catalog.filter { it.enabled }.map { it.id }.toSet()
+        val floorRequest = request.copy(excludedRecipeIds = request.excludedRecipeIds +
+            BuiltInRecipeCatalog.entries.map { it.id }.filter { it !in allowedIds })
+        return when (val floor = planFloor(floorRequest, anchor)) {
+            is MixOutcome.Ok -> MixOutcome.Ok(floor.value.copy(placementReasons = floor.value.placementReasons +
+                listOfNotNull("floor_grid:continued_out".takeIf { measuredExit == null },
+                    "floor_grid:continued_in".takeIf { measuredCue == null })))
+            else -> floor
+        }
+    }
+
+    /** Bound the phase continuation by source availability, not by the end of a partial event list. */
+    private fun continuedFloorBoundary(track: TrackAnalysisV3,
+        minimum: Long, maximum: Long, target: Double, phrase: Boolean): Long? {
+        if (maximum < minimum || !track.bpm.isFinite() || track.bpm <= 1.0) return null
+        val bar = 60_000.0 * track.beatsPerBar.coerceIn(2, 12) / track.bpm
+        val marks = track.downbeatsMs.ifEmpty {
+            track.beatsMs.filterIndexed { index, _ -> index % track.beatsPerBar.coerceIn(2, 12) == 0 }
+        }
+        val phaseIndex = marks.indices.minByOrNull { abs(marks[it] - target) } ?: return null
+        val phase = marks[phaseIndex].toDouble()
+        fun nearest(origin: Double, period: Double): Long? {
+            val first = ceil((minimum - origin) / period).toLong()
+            val last = floor((maximum - origin) / period).toLong()
+            if (last < first) return null
+            val index = ((target - origin) / period).roundToLong().coerceIn(first, last)
+            return (origin + index * period).roundToLong().takeIf { it in minimum..maximum }
+        }
+        if (phrase) {
+            nearest(phase + (track.structure.phraseAnchorBar.coerceAtLeast(0) - phaseIndex) * bar,
+                TrackSignalOps.phraseBars(track) * bar)?.let { return it }
+        }
+        return nearest(phase, bar)
     }
 }
