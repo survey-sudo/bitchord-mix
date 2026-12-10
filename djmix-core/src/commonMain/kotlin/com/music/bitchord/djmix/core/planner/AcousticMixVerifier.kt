@@ -278,8 +278,14 @@ object AcousticMixVerifier {
     ): AcousticVerificationReport {
         val probe = provider.probe(request, plan)
         if (probe == null || probe.sampleRateHz <= 0 || probe.windows.isEmpty()) {
+            val branch = when {
+                probe == null -> "provider_returned_null"
+                probe.sampleRateHz <= 0 -> "invalid_sample_rate"
+                else -> "empty_window_set"
+            }
             return AcousticVerificationReport(AcousticGate.entries.associateWith { false }, emptyMap(),
-                probe?.source ?: AcousticProbeSource.CUSTOM, AcousticGate.entries.toSet(), verdict = AcousticVerdict.NO_PROBE)
+                probe?.source ?: AcousticProbeSource.CUSTOM, AcousticGate.entries.toSet(), verdict = AcousticVerdict.NO_PROBE,
+                probeNote = "no_probe:$branch")
         }
         val duration = plan.overlapDurationMs.toDouble()
         val native = probe.source == AcousticProbeSource.NATIVE_PCM
@@ -604,8 +610,14 @@ object AcousticMixVerifier {
         // One calibration, then one final native measurement. A recommendation
         // is not evidence that the output which will play has been repaired.
         val report = verify(request, plan, provider)
+        // An empty probe says nothing about the audio. Keep the report the planner already holds, labelled
+        // with why the probe was empty, instead of overwriting measured-or-simulated evidence with NO_PROBE.
+        if (report.verdict == AcousticVerdict.NO_PROBE) {
+            val held = plan.acousticVerification?.takeIf { it.verdict != AcousticVerdict.NO_PROBE }
+            return plan.copy(acousticVerification = held?.copy(probeNote = report.probeNote) ?: report)
+        }
         val move = plan.choreography ?: return plan.copy(acousticVerification = report)
-        if (report.source != AcousticProbeSource.NATIVE_PCM || report.verdict == AcousticVerdict.NO_PROBE)
+        if (report.source != AcousticProbeSource.NATIVE_PCM)
             return plan.copy(acousticVerification = report)
         val trim = report.recommendedDeckBAutoTrimDb?.takeIf { abs(it - move.deckBAutoTrimDb) >= .25f } ?: move.deckBAutoTrimDb
         val gains = report.energyCorrection.ifEmpty { move.energyGain }

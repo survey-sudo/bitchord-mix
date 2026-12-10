@@ -4,6 +4,8 @@ import com.music.bitchord.djmix.core.contracts.AcousticGate
 import com.music.bitchord.djmix.core.contracts.AcousticHardDefect
 import com.music.bitchord.djmix.core.contracts.AcousticProbeSource
 import com.music.bitchord.djmix.core.contracts.AcousticVerdict
+import com.music.bitchord.djmix.core.contracts.CandidateEvidence
+import com.music.bitchord.djmix.core.contracts.CandidateScoreSummary
 import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.DjTechnique
 import com.music.bitchord.djmix.core.contracts.MIX_MAX_STRETCH
@@ -29,7 +31,8 @@ import kotlin.math.abs
 internal val DjTechnique.isVocalStemMove: Boolean
     get() = this == DjTechnique.ACAPELLA_RIDE || this == DjTechnique.STEM_MASHUP_VOCAL_OVER
 
-internal val DjTechnique.isStemDependentMove: Boolean
+/** Moves that cannot be played as themselves without their stems; a dry rendition is a different move. */
+val DjTechnique.isStemDependentMove: Boolean
     get() = isVocalStemMove || this == DjTechnique.STAGGERED_STEM_SHUFFLE ||
         this == DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE || this == DjTechnique.INSTRUMENTAL_BED
 
@@ -46,20 +49,74 @@ internal object MaestroJointRanker {
 
     private data class GrooveCredit(val sharedArrival: Boolean = false, val continuity: Double = 0.0)
 
-    /** [trace], when given, only records why a candidate was dropped; it never changes what is kept. */
+    /** The plans chosen, with the evidence of how they were chosen (kept separate so a plan stays what was ranked). */
+    internal data class Ranking(val plans: List<TransitionPlanV1>, val evidence: CandidateEvidence) {
+        /** The chosen plans, each carrying what was assumed, what could execute, and why this one won. */
+        fun withEvidence(): List<TransitionPlanV1> =
+            plans.map { it.copy(topScores = evidence.executable, candidateEvidence = evidence) }
+    }
+
+    /** [rankWithEvidence] without the evidence. */
     fun rank(request: PlannerRequest, candidates: List<TransitionPlanV1>, limit: Int,
-        trace: PlanTrace? = null): List<TransitionPlanV1> {
-        if (candidates.isEmpty() || limit <= 0) return emptyList()
+        trace: PlanTrace? = null): List<TransitionPlanV1> = rankWithEvidence(request, candidates, limit, trace)?.plans.orEmpty()
+
+    /**
+     * [trace], when given, only records why a candidate was dropped; it never changes what is kept.
+     *
+     * Candidates are scored with every stem move credited, then reduced to the arrangements that can
+     * execute: a stem move stays only when [PlannerRequest.stemReadiness] says its own stems are in
+     * hand. Both pools are returned as evidence.
+     */
+    internal fun rankWithEvidence(request: PlannerRequest, candidates: List<TransitionPlanV1>, limit: Int,
+        trace: PlanTrace? = null): Ranking? {
+        if (candidates.isEmpty() || limit <= 0) return null
         val recent = AcousticMixVerifier.recentSignatures(request)
         val ranked = scored(request, candidates, trace)
-        val distinct = ranked.distinctBy { it.first.choreography?.technique?.signatureMove }
+        val readiness = request.stemReadiness
+        val readyByPlan = if (readiness == null) emptyMap() else ranked.associate { (plan, _) ->
+            plan to (!needsStems(plan) || readiness.ready(plan))
+        }
+        val executable = if (readiness == null) ranked else ranked.filter { (plan, _) ->
+            val ok = readyByPlan.getValue(plan)
+            if (!ok) trace?.reject(plan, "stems-not-ready")
+            ok
+        }
+        val distinct = executable.distinctBy { it.first.choreography?.technique?.signatureMove }
         val bestFreshFit = distinct.filter { (plan, _) -> plan.choreography?.technique?.signatureMove !in recent }
             .maxOfOrNull { it.second.fit } ?: Double.NEGATIVE_INFINITY
-        return distinct.filterNot { (plan, candidateScore) ->
+        val kept = distinct.filterNot { (plan, candidateScore) ->
             plan.choreography?.technique?.signatureMove in recent &&
                 candidateScore.fit - bestFreshFit <= VARIETY_SCORE_TOLERANCE
-        }.ifEmpty { distinct }.take(limit).map { it.first }
+        }.ifEmpty { distinct }.take(limit)
+        if (kept.isEmpty()) return null
+        fun summarise(entries: List<Pair<TransitionPlanV1, CandidateScore>>) = entries
+            .distinctBy { it.first.choreography?.technique?.signatureMove ?: it.first.recipeId }
+            .take(3).map { (plan, score) -> summary(plan, score, readyByPlan[plan]) }
+        return Ranking(kept.map { it.first }, CandidateEvidence(
+            assumed = summarise(ranked),
+            executable = summarise(executable),
+            bestStemless = ranked.firstOrNull { !needsStems(it.first) }?.let { (plan, score) -> summary(plan, score, null) },
+            stemReadiness = if (readiness == null) "assumed" else "exact",
+        ))
     }
+
+    /** A plan whose own stems must exist before it can play as the move that was ranked. */
+    private fun needsStems(plan: TransitionPlanV1): Boolean =
+        plan.requiredStems.isNotEmpty() || plan.choreography?.technique?.isStemDependentMove == true
+
+    private fun summary(plan: TransitionPlanV1, score: CandidateScore, stemsReady: Boolean?) = CandidateScoreSummary(
+        recipeId = plan.recipeId,
+        recipeName = plan.recipeName,
+        score = score.total,
+        reason = plan.placementReasons.firstOrNull().orEmpty(),
+        technique = plan.choreography?.technique?.name.orEmpty(),
+        parts = score.parts.filterValues { it.isFinite() } + ("fit" to score.fit),
+        exitMs = plan.frozenExitMs,
+        entryMs = plan.frozenEntryMs,
+        overlapMs = plan.overlapDurationMs,
+        needsStems = needsStems(plan),
+        stemsReady = if (needsStems(plan)) stemsReady else null,
+    )
 
     /** Every admitted candidate with its score, best first (no variety filter). */
     internal fun scored(request: PlannerRequest, candidates: List<TransitionPlanV1>,

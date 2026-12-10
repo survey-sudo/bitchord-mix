@@ -541,11 +541,14 @@ object RecipeInterpreter {
                 move.copy(vocalFinishOffsetMs = (legacyOutVocalRelease * 1000).roundToLong())
             } else move
         }
-        val actualMove = if (vc108Move != null && !hasOutgoingVocalSplit &&
+        // A vocal-stem move without its vocal split is not that move. Rewriting it into a muffle or
+        // groove template kept the plan's name, recipe and score for audio nobody ranked; refuse, so the
+        // caller ranks again among arrangements that can play.
+        if (vc108Move != null && !hasOutgoingVocalSplit &&
             (vc108Move.requiresVocalStem || vc108Move.technique == DjTechnique.ACAPELLA_RIDE)) {
-            vc108Move.copy(technique = if (clubEngine) DjTechnique.MUFFLE_FILTER_OPEN else DjTechnique.GROOVE_TRADE,
-                requiresVocalStem = false, vocalFinishOffsetMs = null)
-        } else vc108Move
+            return MixOutcome.Refused(RefusalReason.STEM_DUCK_UNAVAILABLE, "vocal_stem_move_requires_outgoing_vocal_split")
+        }
+        val actualMove = vc108Move
         val grooveStemMode = DeckTarget.entries.all { deck -> StemKind.entries.all { kind ->
             effectiveStems.any { it.deck == deck && it.stem == kind }
         } }

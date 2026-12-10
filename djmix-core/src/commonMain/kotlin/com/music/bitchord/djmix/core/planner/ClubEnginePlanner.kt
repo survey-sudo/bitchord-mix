@@ -144,7 +144,7 @@ internal object ClubEnginePlanner {
     fun portfolio(request: PlannerRequest, catalog: List<RecipeCatalogEntry>, limit: Int,
         includeSubtle: Boolean = false): TransitionPortfolio {
         val generated = generateCandidates(request, catalog)
-        val ranked = MaestroJointRanker.rank(request, generated.candidates, limit)
+        val ranked = MaestroJointRanker.rankWithEvidence(request, generated.candidates, limit)?.withEvidence().orEmpty()
         return if (ranked.isNotEmpty()) TransitionPortfolio(ranked) else generated.copy(candidates = emptyList())
     }
 
@@ -928,7 +928,8 @@ internal object ClubEnginePlanner {
                     TempoKnot(planRelease, (exit + planLeadAndActive).roundToLong(),
                         if (tempoClock != null) out.bpm * move.outgoingRate else planBeatBpm)),
                 recipeId = recipe.id, recipeName = move.technique.displayName, recipeDescription = recipe.description,
-                hasNoStemVariant = move.technique != DjTechnique.INSTRUMENTAL_BED,
+                // A stem move has no dry rendition of itself: without its stems the planner ranks again.
+                hasNoStemVariant = !move.technique.isStemDependentMove,
                 recipeParams = mapOf("overlapBars" to bars.toDouble(), "incomingHoldSec" to planHold / 1000.0,
                     "clubEngine" to 1.0, "incomingBeatSec" to incomingNativeBeat / 1000.0),
                 incomingKeyCamelot = incoming.keyCamelot, lastPhraseDownbeatMs = (exit + planSourceBeforeStrike).roundToLong(),

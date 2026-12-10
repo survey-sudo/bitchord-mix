@@ -84,6 +84,11 @@ class SongALyricAndVc105RackTest {
                     assertEquals(modeRefusal, assertIs<MixOutcome.Refused>(result, "$id/noStem=$noStem").detail)
                     continue
                 }
+                if (noStem && technique == DjTechnique.ACAPELLA_RIDE) {
+                    // The ride has no dry rendition: refused, never rewritten into another move.
+                    assertEquals("vocal_stem_move_requires_outgoing_vocal_split", assertIs<MixOutcome.Refused>(result, id).detail)
+                    continue
+                }
                 val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(result, "$id/noStem=$noStem: $result").value
                 val rack = assertNotNull(script.vc108Rack, "$id/noStem=$noStem must compile the unified rack")
                 assertTrue(rack.unified)

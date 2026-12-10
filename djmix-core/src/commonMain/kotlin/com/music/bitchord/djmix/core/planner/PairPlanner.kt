@@ -50,7 +50,8 @@ object PairPlanner {
         if (limit == 0) return TransitionPortfolio(emptyList()) to ""
         val trace = PlanTrace()
         val generated = ClubEnginePlanner.generateCandidates(request, catalog, trace)
-        val candidates = MaestroJointRanker.rank(request, generated.candidates, limit, trace)
+        val ranking = MaestroJointRanker.rankWithEvidence(request, generated.candidates, limit, trace)
+        val candidates = ranking?.withEvidence().orEmpty()
         val detail = trace.detail(request)
         val portfolio = if (candidates.isNotEmpty()) TransitionPortfolio(candidates)
         else generated.copy(candidates = emptyList(), refusalDetail = generated.refusalDetail ?: detail)

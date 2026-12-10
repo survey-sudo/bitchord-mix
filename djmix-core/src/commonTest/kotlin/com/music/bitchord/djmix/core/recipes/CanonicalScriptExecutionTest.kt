@@ -185,13 +185,30 @@ class CanonicalScriptExecutionTest {
     }
 
     @Test
-    fun stemFreeVocalDegradationIsAcceptedWhileBannedSubtleAndStubScriptsAreRejected() {
+    fun aVocalStemMoveWithoutItsVocalSplitIsRefusedNotRewrittenIntoAnotherMove() {
         for ((level, move) in listOf(DjLevel.CLUB to DjTechnique.ACAPELLA_RIDE,
             DjLevel.FESTIVAL to DjTechnique.STEM_MASHUP_VOCAL_OVER)) {
             val fixture = CanonicalFixture()
             val recipe = requireNotNull(RecipeRegistry.builtIn(move.trueDjRecipeId))
             val plan = fixture.plan(recipe, level).copy(recipeParams = mapOf("clubEngine" to 1.0),
                 choreography = Vc108Choreography(move, requiresVocalStem = true))
+            val geometry = RecipeInterpreter.freezeVc108DeckRates(plan, fixture.geometry, fixture.sr)
+            val refused = assertIs<MixOutcome.Refused>(RecipeInterpreter.compileFrozen(recipe,
+                plan, geometry, fixture.region(DeckTarget.OUT, geometry), fixture.region(DeckTarget.IN, geometry),
+                useNoStemVariant = true))
+            assertEquals(RefusalReason.STEM_DUCK_UNAVAILABLE, refused.reason)
+            assertEquals("vocal_stem_move_requires_outgoing_vocal_split", refused.detail)
+        }
+    }
+
+    @Test
+    fun stemFreeBlendIsAcceptedWhileBannedSubtleAndStubScriptsAreRejected() {
+        // A move that never needed A's vocal split still compiles dry as itself; the guard is exercised on it.
+        for ((level, move) in listOf(DjLevel.FESTIVAL to DjTechnique.STEM_MASHUP_VOCAL_OVER)) {
+            val fixture = CanonicalFixture()
+            val recipe = requireNotNull(RecipeRegistry.builtIn(move.trueDjRecipeId))
+            val plan = fixture.plan(recipe, level).copy(recipeParams = mapOf("clubEngine" to 1.0),
+                choreography = Vc108Choreography(move))
             val geometry = RecipeInterpreter.freezeVc108DeckRates(plan, fixture.geometry, fixture.sr)
             val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(RecipeInterpreter.compileFrozen(recipe,
                 plan, geometry, fixture.region(DeckTarget.OUT, geometry), fixture.region(DeckTarget.IN, geometry),

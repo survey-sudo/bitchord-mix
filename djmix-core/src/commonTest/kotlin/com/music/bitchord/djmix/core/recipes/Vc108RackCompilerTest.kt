@@ -368,6 +368,11 @@ class Vc108RackCompilerTest {
                 assertEquals("instrumental-bed-outgoing-vocal-split-unavailable", assertIs<MixOutcome.Refused>(compiled).detail)
                 continue
             }
+            if (technique == DjTechnique.ACAPELLA_RIDE) {
+                // Without A's vocal split the ride is not the ride; it is refused, never rewritten into a muffle.
+                assertEquals("vocal_stem_move_requires_outgoing_vocal_split", assertIs<MixOutcome.Refused>(compiled).detail)
+                continue
+            }
             val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(compiled, "$technique/$settle: $compiled").value
             assertIs<MixOutcome.Ok<TransitionScriptV1>>(ScriptExecutionGuard.validateFrozen(script, plan), "$technique/$settle")
             val rack = assertNotNull(script.vc108Rack)

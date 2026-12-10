@@ -220,6 +220,12 @@ data class AcousticVerificationReport(
     val hardDefects: Set<AcousticHardDefect> = emptySet(),
     /** Source-aligned local arrival match, with p90 fallback when unavailable. */
     val recommendedDeckBAutoTrimDb: Float? = null,
+    /**
+     * Why this report is not a native measurement. Set when a native probe returned nothing
+     * (`no_probe:<branch>`) so the planner's own envelope report, kept in its place, is read as
+     * simulated evidence and never as a measured pass.
+     */
+    val probeNote: String? = null,
 ) {
     val passed: Boolean get() = verdict == AcousticVerdict.PASSED || verdict == AcousticVerdict.REPAIRED
 }

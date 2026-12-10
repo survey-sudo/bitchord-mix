@@ -15,13 +15,41 @@ data class TempoKnot(
     val exactTrackPosSec: Double? = null,
 )
 
-/** Summary of a scored candidate plan shown in the Mix Inspector (top 3). */
+/**
+ * Summary of a scored candidate plan: the Mix Inspector's top 3, and the evidence trail the flag report keeps.
+ * [parts] are the ranker's score components, so a close race can be re-read from the report alone.
+ */
 @Serializable
 data class CandidateScoreSummary(
     val recipeId: String,
     val recipeName: String,
     val score: Double,
     val reason: String = "",
+    val technique: String = "",
+    val parts: Map<String, Double> = emptyMap(),
+    val exitMs: Long = -1L,
+    val entryMs: Long = -1L,
+    val overlapMs: Long = -1L,
+    /** True when the candidate lists stems it cannot play without. */
+    val needsStems: Boolean = false,
+    /** Whether those stems were in hand when ranked; null when readiness was never consulted. */
+    val stemsReady: Boolean? = null,
+)
+
+/**
+ * What the ranker saw when it chose a plan, kept with the plan so a flag report explains the choice.
+ * [assumed] credits every stem move as if its stems existed; [executable] is the pool the plan was
+ * actually chosen from. A stem move that leads [assumed] but is absent from [executable] is the case
+ * where stems were taken on faith.
+ */
+@Serializable
+data class CandidateEvidence(
+    val assumed: List<CandidateScoreSummary> = emptyList(),
+    val executable: List<CandidateScoreSummary> = emptyList(),
+    /** Best candidate that needs no stems at all. */
+    val bestStemless: CandidateScoreSummary? = null,
+    /** "exact" when a stem-readiness check was consulted for each stem move, "assumed" when none was. */
+    val stemReadiness: String = "assumed",
 )
 
 /**
@@ -65,6 +93,13 @@ data class TransitionPlanV1(
     var mixEnergy: Int = defaultEnergyFor(djLevel),
     /** Native musical floor, distinguished from both creative upgrades and Classic faults. */
     val isFloor: Boolean = false,
+    /** Why this plan beat the others; set by the ranker, absent on plans that were never ranked. */
+    val candidateEvidence: CandidateEvidence? = null,
+    /**
+     * Stems the built session actually attached, set when its renderer is prepared. Null until a session
+     * exists, empty for a dry session. The single source for the published stem mode.
+     */
+    val attachedStems: Set<DeckStemRequirement>? = null,
 ) {
     init {
         mixEnergy = mixEnergy.coerceIn(0, 100)
