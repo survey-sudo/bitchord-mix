@@ -21,11 +21,14 @@ import com.music.bitchord.djmix.core.contracts.Vc105RackConfig
 import com.music.bitchord.djmix.core.machine.MixMachineConfig
 import com.music.bitchord.djmix.core.machine.MixState
 import com.music.bitchord.djmix.core.machine.PairKey
+import com.music.bitchord.djmix.core.machine.usesNoStemVariant
 import com.music.bitchord.playback.loopmix.LoopMixSession
 import com.music.bitchord.playback.smart.CommittedExecutionFacts
 import com.music.bitchord.playback.smart.CommittedPhase
 import com.music.bitchord.playback.smart.MixInspectorFeed
 import com.music.bitchord.playback.smart.describeCommitted
+import com.music.bitchord.playback.smart.attachedStemKinds
+import com.music.bitchord.playback.smart.plannedStemKinds
 import com.music.bitchord.playback.smart.MixInspectorPhase
 import com.music.bitchord.playback.smart.MixInspectorState
 import com.music.bitchord.playback.smart.choreo.ChoreoScript
@@ -173,14 +176,8 @@ internal class VisualFeedPublisher(private val host: VisualFeedPublisherHost) {
                 it.name == mState.djLevel.name
             }
             val pairSnap = pairPreparer?.snapshotFor(pair.outTrackId, pair.inTrackId, choreoDjLevel)
-            val usingNoStem = when (mState) {
-                is MixState.Preparing -> mState.usingNoStemVariant
-                is MixState.Moved -> mState.usingNoStemVariant
-                is MixState.Ready -> mState.usingNoStemVariant
-                is MixState.Armed -> mState.usingNoStemVariant
-                is MixState.Running -> mState.usingNoStemVariant
-                else -> false
-            } || pairSnap?.preparedSessionNoStem == true || pairSnap?.useNoStemVariant == true
+            val usingNoStem = mState.usesNoStemVariant ||
+                pairSnap?.preparedSessionNoStem == true || pairSnap?.useNoStemVariant == true
             val canonicalScript = liveSession?.canonicalScript ?: pairSnap?.let {
                 if (usingNoStem) it.canonicalNoStemScript else it.canonicalScript
             } ?: pairSnap?.canonicalScript
@@ -310,16 +307,17 @@ internal class VisualFeedPublisher(private val host: VisualFeedPublisherHost) {
                 pairSnap.timings.stems > 0 ||
                 (ui.readiness.stemsRequired > 0 && ui.readiness.stemsReady >= ui.readiness.stemsRequired)
             )
+        // What the built session attached decides; the plan's wish list never does.
         val outStemsAttached = stemsReadyInSnapshot && (
             pairSnap!!.outStems != null ||
                 canonicalScript?.stems?.any { it.deck == DeckTarget.OUT } == true ||
-                mPlan?.requiredStems?.any { it.deck == DeckTarget.OUT } == true ||
+                mPlan?.attachedStems?.any { it.deck == DeckTarget.OUT } == true ||
                 legacyScript?.outUsesStems == true
             )
         val inStemsAttached = stemsReadyInSnapshot && (
             pairSnap!!.inStems != null ||
                 canonicalScript?.stems?.any { it.deck == DeckTarget.IN } == true ||
-                mPlan?.requiredStems?.any { it.deck == DeckTarget.IN } == true ||
+                mPlan?.attachedStems?.any { it.deck == DeckTarget.IN } == true ||
                 legacyScript?.inUsesStems == true
             )
         val stemActivityAvailable = outStemsAttached || inStemsAttached
@@ -421,7 +419,8 @@ internal class VisualFeedPublisher(private val host: VisualFeedPublisherHost) {
             usingNoStemVariant = usingNoStem,
             rendererTier = tier,
             heroUpgradeOpen = heroOpen,
-            requiredStemKinds = plan?.requiredStems?.map { it.stem.name }?.toSet().orEmpty(),
+            attachedStemKinds = plan.attachedStemKinds(),
+            plannedStemKinds = plan.plannedStemKinds(),
             overlapMs = plan?.overlapDurationMs ?: -1L,
             overlapBars = plan?.let { (it.overlapDurationMs / it.barDurationMs.coerceAtLeast(1L)).toInt() } ?: 0,
             placementCleanHandover = plan?.recipeName?.contains("Clean Handover", ignoreCase = true) == true ||

@@ -1291,17 +1291,28 @@ object MixMachine {
             val ho = MixState.HandingOver(
                 updated.pair, updated.generation, updated.djLevel, updated.plan, event.positionMs, DeckTarget.IN,
                 updated.pendingNextLevel, updated.btLatencyMs, updated.thermalLevel, updated.backgrounded,
-                updated.userPaused, updated.focusPaused,
+                updated.userPaused, updated.focusPaused, usingNoStemVariant = updated.usingNoStemVariant,
             )
             return ho to listOf(
                 MixEffect.Handover(ho.plan.planId, ho.generation),
-                emitTelemetry(ho, TelemetryEventType.MIX_HANDOVER, timestampMs = event.positionMs),
+                emitTelemetry(ho, TelemetryEventType.MIX_HANDOVER, timestampMs = event.positionMs,
+                    detail = "stems=" + stemIdentity(ho.plan, ho.usingNoStemVariant)),
                 MixEffect.ShowUi(uiStateFor(ho, config)),
             )
         }
         val overlap = updated.plan.overlapDurationMs.coerceAtLeast(1L)
         val pct = (((event.positionMs - updated.startedAtMs).coerceAtLeast(0L) * 100L) / overlap).toInt().coerceIn(0, 100)
         return emitUiIfChanged(state, updated.copy(progressPct = pct), config)
+    }
+
+    /** The stems the committed session carried, in the words the status line and flag report use. */
+    private fun stemIdentity(plan: TransitionPlanV1, noStem: Boolean): String {
+        val attached = plan.attachedStems
+        return when {
+            noStem || attached?.isEmpty() == true -> "none"
+            attached == null -> "unbuilt"
+            else -> attached.joinToString("+") { "${it.deck.name}:${it.stem.name}" }
+        }
     }
 
     private fun fireReadyDirect(s: MixState.Ready, posMs: Long, cfg: MixMachineConfig) =

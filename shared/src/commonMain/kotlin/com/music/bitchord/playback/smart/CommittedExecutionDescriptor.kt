@@ -28,7 +28,13 @@ data class CommittedExecutionFacts(
     val rendererTier: RendererTier? = null,
     val heroUpgradeOpen: Boolean = false,
     val stemCount: Int? = null,
-    val requiredStemKinds: Set<String> = emptySet(),
+    /**
+     * Stem kinds the built session actually attached (`TransitionPlanV1.attachedStems`); null until a
+     * session exists. This, never the plan's wish list, decides the published stem mode.
+     */
+    val attachedStemKinds: Set<String>? = null,
+    /** The plan's own stem list, read only while no session exists yet and nothing is committed. */
+    val plannedStemKinds: Set<String> = emptySet(),
     val overlapMs: Long = -1L,
     val overlapBars: Int = 0,
     val placementCleanHandover: Boolean = false,
@@ -47,6 +53,12 @@ data class CommittedExecutionFacts(
     val emergencyNonOverlapping: Boolean = false,
     val barsRemaining: Int? = null,
 )
+
+/** Stem kinds the plan's built session attached; null before a session exists. The one place this is read. */
+fun TransitionPlanV1?.attachedStemKinds(): Set<String>? = this?.attachedStems?.map { it.stem.name }?.toSet()
+
+/** Stem kinds the plan lists as required. Intent only: say nothing about what a session attached. */
+fun TransitionPlanV1?.plannedStemKinds(): Set<String> = this?.requiredStems?.map { it.stem.name }?.toSet().orEmpty()
 
 data class CommittedExecutionDescriptor(
     val facts: CommittedExecutionFacts,
@@ -216,14 +228,11 @@ private fun resolveStemMode(facts: CommittedExecutionFacts): ActualStemMode {
             else -> ActualStemMode.FOUR
         }
     }
-    if (facts.rendererTier != RendererTier.HERO_TIER1 && facts.requiredStemKinds.isEmpty()) return ActualStemMode.NONE
-    val kinds = facts.requiredStemKinds
-    val vocalOnly = kinds.isNotEmpty() && kinds.all { it == "VOCALS" || it == "OTHER" }
-    return when {
-        vocalOnly && kinds.size <= 2 -> ActualStemMode.VOCAL
-        facts.rendererTier == RendererTier.HERO_TIER1 || kinds.any { it == "DRUMS" || it == "BASS" } -> ActualStemMode.FOUR
-        else -> ActualStemMode.NONE
-    }
+    // Once a session is built its attached stems are the truth, even when empty. Only before any session
+    // exists (nothing committed yet) does the plan's own list describe what is intended.
+    val kinds = facts.attachedStemKinds ?: if (facts.phase == CommittedPhase.OTHER) facts.plannedStemKinds else emptySet()
+    if (kinds.isEmpty()) return ActualStemMode.NONE
+    return if (kinds.all { it == "VOCALS" || it == "OTHER" }) ActualStemMode.VOCAL else ActualStemMode.FOUR
 }
 
 private fun honestMoveName(facts: CommittedExecutionFacts, stemMode: ActualStemMode, clean: Boolean): String {

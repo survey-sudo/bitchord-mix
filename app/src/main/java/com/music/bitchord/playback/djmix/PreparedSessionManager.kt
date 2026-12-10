@@ -11,6 +11,7 @@ import com.music.bitchord.playback.djmix.prep.performanceStamp
 import com.music.bitchord.playback.loopmix.LoopMixRenderer
 import com.music.bitchord.playback.loopmix.LoopMixSession
 import com.music.bitchord.playback.smart.LoopMix
+import com.music.bitchord.djmix.core.contracts.DeckStemRequirement
 import com.music.bitchord.djmix.core.contracts.FxCapability
 import com.music.bitchord.djmix.core.contracts.MixOutcome
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
@@ -158,11 +159,26 @@ internal class PreparedSessionManager(
             onRejectedPlan = onRejectedPlan, onRefusal = onRefusal) ?: return null
         if (shouldAbort()) return null
         return buildUncheckedSession(verified, useNoStemVariant, onRefusal, shouldAbort = shouldAbort)?.also {
-            it.acousticVerifiedPlan = verified.transitionPlanV1
+            // The built session, not the plan's wish list, says which stems this performance carries.
+            it.acousticVerifiedPlan = verified.transitionPlanV1?.copy(
+                attachedStems = attachedStemsOf(verified, it, useNoStemVariant),
+            )
         }
     }
 
     /** Runs on Lane 0, before any renderer-ready event can be emitted. No envelope fallback. */
+    /** Stems the built [session] really carries: its compiled script's, else the sets a legacy build was handed. */
+    internal fun attachedStemsOf(frozen: PreparedPair, session: LoopMixSession, useNoStemVariant: Boolean): Set<DeckStemRequirement> {
+        if (useNoStemVariant || session.canonicalNoStemVariant) return emptySet()
+        session.canonicalScript?.let { script -> return script.stems.map { DeckStemRequirement(it.deck, it.stem) }.toSet() }
+        fun kinds(deck: com.music.bitchord.djmix.core.contracts.DeckTarget, stems: StemSet?) = stems?.left?.keys.orEmpty().mapNotNull { kind ->
+            runCatching { com.music.bitchord.djmix.core.contracts.StemKind.valueOf(kind.name) }.getOrNull()
+                ?.let { DeckStemRequirement(deck, it) }
+        }
+        return (kinds(com.music.bitchord.djmix.core.contracts.DeckTarget.OUT, frozen.outStems) +
+            kinds(com.music.bitchord.djmix.core.contracts.DeckTarget.IN, frozen.inStems)).toSet()
+    }
+
     internal fun verifyNativePair(
         frozen: PreparedPair,
         useNoStemVariant: Boolean,

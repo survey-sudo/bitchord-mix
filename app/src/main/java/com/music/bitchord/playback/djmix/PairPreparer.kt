@@ -55,6 +55,8 @@ import com.music.bitchord.playback.smart.TryAnotherMoveDecision
 import com.music.bitchord.playback.smart.TRY_ANOTHER_MOVE_MIN_LEAD_MS
 import com.music.bitchord.playback.smart.decideTryAnotherMove
 import com.music.bitchord.playback.smart.describeCommitted
+import com.music.bitchord.playback.smart.attachedStemKinds
+import com.music.bitchord.playback.smart.plannedStemKinds
 import com.music.bitchord.playback.smart.distinctPortfolio
 import com.music.bitchord.playback.smart.CommittedExecutionFacts
 import com.music.bitchord.playback.smart.CommittedPhase
@@ -267,7 +269,8 @@ private fun executionDescriptor(pair: PreparedPair, plan: TransitionPlanV1?) = d
             pair.timings.stems > 0 -> pair.timings.stems
             else -> null
         },
-        requiredStemKinds = plan?.requiredStems?.map { it.stem.name }?.toSet().orEmpty(),
+        attachedStemKinds = plan.attachedStemKinds(),
+        plannedStemKinds = plan.plannedStemKinds(),
         overlapMs = plan?.overlapDurationMs ?: -1L,
         overlapBars = plan?.let { (it.overlapDurationMs / it.barDurationMs.coerceAtLeast(1L)).toInt() } ?: 0,
         placementCleanHandover = plan?.recipeName?.contains("Clean Handover", ignoreCase = true) == true ||

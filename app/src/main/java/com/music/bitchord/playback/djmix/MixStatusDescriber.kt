@@ -10,6 +10,8 @@ import com.music.bitchord.playback.smart.AutomixStatus
 import com.music.bitchord.playback.smart.CommittedExecutionFacts
 import com.music.bitchord.playback.smart.CommittedPhase
 import com.music.bitchord.playback.smart.describeCommitted
+import com.music.bitchord.playback.smart.attachedStemKinds
+import com.music.bitchord.playback.smart.plannedStemKinds
 import com.music.bitchord.playback.smart.mixEnergyLabel
 import com.music.bitchord.playback.smart.DjEffect
 import com.music.bitchord.playback.smart.splitUserFacingCopy
@@ -21,6 +23,7 @@ import com.music.bitchord.playback.TransitionFilterProcessor
 import com.music.bitchord.playback.loopmix.LoopMixSession
 import com.music.bitchord.playback.smart.LoopMix
 import com.music.bitchord.djmix.core.machine.MixState
+import com.music.bitchord.djmix.core.machine.usesNoStemVariant
 import com.music.bitchord.djmix.core.contracts.MixUiPhase
 import com.music.bitchord.playback.smart.TrackAnalysis
 import com.music.bitchord.playback.smart.TransitionPlan
@@ -429,14 +432,7 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
         diagnostics: String,
     ): CommittedExecutionFacts {
         val plan = mState.plan
-        val usingNoStem = when (mState) {
-            is MixState.Preparing -> mState.usingNoStemVariant
-            is MixState.Moved -> mState.usingNoStemVariant
-            is MixState.Ready -> mState.usingNoStemVariant
-            is MixState.Armed -> mState.usingNoStemVariant
-            is MixState.Running -> mState.usingNoStemVariant
-            else -> false
-        }
+        val usingNoStem = mState.usesNoStemVariant
         val tier = when (mState) {
             is MixState.Ready -> mState.rendererTier
             is MixState.Armed -> mState.rendererTier
@@ -454,7 +450,8 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
             usingNoStemVariant = usingNoStem,
             rendererTier = tier,
             heroUpgradeOpen = heroOpen,
-            requiredStemKinds = plan?.requiredStems?.map { it.stem.name }?.toSet().orEmpty(),
+            attachedStemKinds = plan.attachedStemKinds(),
+            plannedStemKinds = plan.plannedStemKinds(),
             overlapMs = plan?.overlapDurationMs ?: -1L,
             overlapBars = overlapBars,
             placementCleanHandover = placementClean,

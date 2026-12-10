@@ -288,6 +288,8 @@ sealed interface MixState {
         override val backgrounded: Boolean = false,
         override val userPaused: Boolean = false,
         val focusPaused: Boolean = false,
+        /** Carried from [Running]: the handover must not forget which session actually played. */
+        val usingNoStemVariant: Boolean = false,
     ) : MixState {
         init {
             require(survivingDeck == DeckTarget.IN) { "HandingOver survivingDeck must remain DeckTarget.IN" }
@@ -886,3 +888,18 @@ data class ReplayStep(
     val nextState: MixState,
     val effects: List<MixEffect>,
 )
+
+/**
+ * Whether the session this state describes plays without stems. The one reading for every consumer
+ * (status line, visual feed, telemetry): a state that has no such flag cannot say stems are in use.
+ */
+val MixState.usesNoStemVariant: Boolean
+    get() = when (this) {
+        is MixState.Preparing -> usingNoStemVariant
+        is MixState.Moved -> usingNoStemVariant
+        is MixState.Ready -> usingNoStemVariant
+        is MixState.Armed -> usingNoStemVariant
+        is MixState.Running -> usingNoStemVariant
+        is MixState.HandingOver -> usingNoStemVariant
+        else -> false
+    }

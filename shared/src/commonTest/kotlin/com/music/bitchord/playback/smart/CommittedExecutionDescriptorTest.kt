@@ -66,6 +66,23 @@ class CommittedExecutionDescriptorTest {
     }
 
     @Test
+    fun handoverNeverClaimsStemsTheSessionDidNotAttach() {
+        // The owner's frame: HANDING_OVER lost the dry flag and read "4-Stem" off the plan's required list.
+        val planned = setOf("VOCALS", "DRUMS", "BASS", "OTHER")
+        val base = dryFacts("C3", "Acapella Ride", technique = DjTechnique.ACAPELLA_RIDE).copy(
+            phase = CommittedPhase.HANDING_OVER, usingNoStemVariant = false, rendererTier = null,
+            stemCount = null, plannedStemKinds = planned,
+        )
+        assertEquals(ActualStemMode.NONE, describeCommitted(base.copy(attachedStemKinds = emptySet())).actualStemMode)
+        assertEquals(ActualStemMode.NONE, describeCommitted(base.copy(attachedStemKinds = null)).actualStemMode,
+            "once committed, the plan's wish list is never consulted")
+        assertEquals(ActualStemMode.FOUR, describeCommitted(base.copy(attachedStemKinds = planned)).actualStemMode)
+        assertEquals(ActualStemMode.VOCAL, describeCommitted(base.copy(attachedStemKinds = setOf("VOCALS", "OTHER"))).actualStemMode)
+        // Before any session exists nothing is committed; the plan's own list is the only description there is.
+        assertEquals(ActualStemMode.FOUR, describeCommitted(base.copy(phase = CommittedPhase.OTHER, attachedStemKinds = null)).actualStemMode)
+    }
+
+    @Test
     fun overlapCopyFollowsTheArmedDeckOverlap() {
         val overlapping = describeCommitted(dryFacts("S2", "Bass Swap").copy(overlapMs = 8_000L, overlapBars = 8))
         val line = automixStatusLine(
