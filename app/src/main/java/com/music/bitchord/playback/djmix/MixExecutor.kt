@@ -843,7 +843,6 @@ class MixExecutor(
             }
             terminalRecords += TerminalWrite(plan, pair, terminalState.djLevel, plan.generation, terminal, path, clockMs())
         }
-        if (event is MixEvent.HandoverComplete) recordMixOutcomeTaste(next, changes)
     }
 
     // ---- AE3 M8: telemetry / taste / "Flag this mix" helpers ---------------------
@@ -872,21 +871,6 @@ class MixExecutor(
                 if (!tasteSignalAllowed(recipeId)) return@synchronized
                 model.learningEnabled = true
                 model.applySignal(signal, recipeId, genreClass)
-                changes += TastePersistenceSnapshot(tasteEpochProvider(), model.toPreferenceMap())
-            }
-        }
-    }
-
-    /** A clean DONE is one full playthrough of its recipe (Part B8.1 streak logic). */
-    private fun recordMixOutcomeTaste(next: MixState, changes: MutableList<TastePersistenceSnapshot>) {
-        val model = tasteModel ?: return
-        if (next !is MixState.Done) return
-        val recipeId = next.plan?.recipeId ?: return
-        runCatching {
-            synchronized(model) {
-                if (!tasteSignalAllowed(recipeId)) return@synchronized
-                model.learningEnabled = true
-                model.noteFullPlaythrough(recipeId)
                 changes += TastePersistenceSnapshot(tasteEpochProvider(), model.toPreferenceMap())
             }
         }

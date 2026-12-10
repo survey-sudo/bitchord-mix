@@ -92,8 +92,9 @@ class R4ProductionCompositionTest {
             owner.flushAsync().await()
             assertEquals(3, persistence.records.size)
             assertTrue(persistence.records.values.all { it.outcome == "DONE" && it.timingsJson.contains("\"generation\":") })
-            assertEquals(0.20, owner.plannerWeights().getValue("S1"), 0.0)
-            assertEquals(0.20, persistence.preferences.getValue("S1"), 0.0)
+            // Plain completions teach nothing; only the explicit rating below moves S1.
+            assertFalse("S1" in owner.plannerWeights())
+            assertFalse("S1" in persistence.preferences)
             val retained = requireNotNull(owner.currentOrLastMix())
             val identity = requireNotNull(retained.ratingIdentity())
             assertEquals(epoch, retained.playerEpoch)
@@ -109,12 +110,12 @@ class R4ProductionCompositionTest {
             assertTrue(telemetry.recentRecords().any { it.planId == identity.planId && it.eventType.name == "MIX_DONE" })
             assertTrue(owner.recordExplicitRating(identity, true).await())
             assertEquals(1, persistence.records.getValue(identity.recordId).rating)
-            assertEquals(0.25, owner.plannerWeights().getValue("S1"), 0.0)
+            assertEquals(0.05, owner.plannerWeights().getValue("S1"), 0.0)
             assertFalse(owner.recordExplicitRating(identity.copy(generation = identity.generation - 1), false).await())
             owner.setUserLearningEnabled(false)
             assertTrue(owner.plannerWeights().isEmpty())
             assertTrue(owner.recordExplicitRating(identity, false).await())
-            assertEquals(0.25, owner.tasteModel.recipeWeights().getValue("S1"), 0.0)
+            assertEquals(0.05, owner.tasteModel.recipeWeights().getValue("S1"), 0.0)
             val report = requireNotNull(owner.flagCurrentOrLastMixAsync().await())
             ZipFile(report).use { zip ->
                 for (entry in listOf("plan.json", "recipe.json", "script.json", "render_geometry.json",

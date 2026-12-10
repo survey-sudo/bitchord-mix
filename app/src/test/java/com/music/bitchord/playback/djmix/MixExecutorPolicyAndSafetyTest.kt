@@ -257,16 +257,17 @@ class MixExecutorPolicyAndSafetyTest {
     }
 
     @Test
-    fun threeUniqueDoneGenerationsProduceOneBonusAndRepeatedDoneIsDeduplicated() {
+    fun completedMixesAloneTeachNoPreference() {
+        // A mix that simply plays through (often unattended) is not evidence the listener liked it;
+        // rewarding it made whatever won most often win more (owner phones: C2 pinned at +0.30).
         val model = TasteModel()
         val executor = MixExecutor(Adapter(), tasteModel = model)
         repeat(3) { completeMix(executor) }
-        assertEquals(0.20, model.recipeWeights().getValue("S1"), 0.0)
-        assertEquals(0, model.consecutivePlaythroughs("S1"))
+        assertEquals(0.0, model.adjustmentFor("S1"), 0.0)
         val state = executor.currentState()
         assertTrue(state is MixState.Done)
         executor.dispatch(MixEvent.HandoverComplete)
-        assertEquals(0.20, model.recipeWeights().getValue("S1"), 0.0)
+        assertEquals(0.0, model.adjustmentFor("S1"), 0.0)
         executor.close()
     }
 
