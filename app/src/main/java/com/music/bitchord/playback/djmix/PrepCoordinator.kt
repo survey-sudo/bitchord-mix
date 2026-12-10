@@ -6,6 +6,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
+import androidx.media3.common.util.StuckPlayerException
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import com.music.bitchord.data.listentogether.ListenTogether
@@ -119,6 +120,22 @@ internal interface PrepCoordinatorHost : CoordinatorCallbacks {
     val versionSwapActive: () -> Boolean
     var watchdogFired: Boolean
 }
+
+/**
+ * Where the ExoPlayer playback threads are right now, for a `mix.error` that
+ * carries a [StuckPlayerException]. That error says a deck reported playing
+ * while its position did not move for the whole timeout; the position cannot
+ * say whether the thread that feeds the sink was blocked on a lock, waiting for
+ * the sink to drain, or running flat out, and which of those it was decides
+ * where the fix belongs. Read only on that error, never on a healthy path.
+ */
+private fun playbackThreadStacks(): String =
+    Thread.getAllStackTraces().entries
+        .filter { it.key.name.startsWith("ExoPlayer:Playback") }
+        .joinToString(" || ") { (thread, frames) ->
+            "${thread.name} ${thread.state}: " + frames.take(14).joinToString(" < ")
+        }
+        .take(3000)
 
 /** Coordinates preparation requests and controller-thread player and executor callbacks. */
 @MainThread
@@ -763,6 +780,7 @@ internal class PrepCoordinator(
                 else -> true
             }
             val cause = error.cause
+            val stuck = cause as? StuckPlayerException
             AutomixTelemetry.event(
                 "mix.error",
                 mapOf(
@@ -773,6 +791,9 @@ internal class PrepCoordinator(
                     "errorCodeName" to error.errorCodeName,
                     "causeClass" to cause?.javaClass?.name,
                     "causeStackFrame" to cause?.stackTrace?.firstOrNull()?.toString(),
+                    "stuckType" to stuck?.stuckType,
+                    "stuckTimeoutMs" to stuck?.timeoutMs,
+                    "playbackThreads" to stuck?.let { playbackThreadStacks() },
                     "planId" to state.plan?.planId,
                     "generation" to state.generation,
                 ),
