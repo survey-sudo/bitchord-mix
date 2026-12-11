@@ -55,8 +55,16 @@ data class MixTelemetryV3(
     val armLeadMs: Long? = null,
     val reason: RefusalReason? = null,
     val detail: String? = null,
+    val scoreParts: Map<String, Double>? = null,
+    val personalization: PersonalizationDecision? = null,
 ) {
     init {
         require(schema == 3) { "MixTelemetryV3 requires schema == 3, got $schema" }
     }
 }
+
+/** Bind before enqueueing telemetry; asynchronous writers must not consult mutable current plans. */
+fun MixTelemetryV3.withFrozenScore(plan: TransitionPlanV1?): MixTelemetryV3 =
+    if (plan == null || planId != plan.planId || generation != plan.generation) this else copy(
+        scoreParts = plan.scoreParts.toMap(), personalization = plan.personalization.copy(
+            bandMemberIds = plan.personalization.bandMemberIds.toList()))

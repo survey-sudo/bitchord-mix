@@ -19,6 +19,22 @@ data class TempoKnot(
  * Summary of a scored candidate plan: the Mix Inspector's top 3, and the evidence trail the flag report keeps.
  * [parts] are the ranker's score components, so a close race can be re-read from the report alone.
  */
+/** Defaulted audit evidence; this revision has no production application switch. */
+@Serializable
+data class PersonalizationDecision(
+    val policyRevision: String = "r8-capture-v1",
+    val featureVersion: Int = 1,
+    val profileRevision: String? = null,
+    val reason: String = "legacy_bypassed",
+    val neutralWinnerId: String? = null,
+    val bandMargin: Double = .010,
+    val bandMemberIds: List<String> = emptyList(),
+    val supportCount: Double = 0.0,
+    val confidenceLow: Double? = null,
+    val confidenceHigh: Double? = null,
+    val scope: String = "executable",
+)
+
 @Serializable
 data class CandidateScoreSummary(
     val recipeId: String,
@@ -34,6 +50,7 @@ data class CandidateScoreSummary(
     val needsStems: Boolean = false,
     /** Whether those stems were in hand when ranked; null when readiness was never consulted. */
     val stemsReady: Boolean? = null,
+    val personalization: PersonalizationDecision = PersonalizationDecision(),
 )
 
 /**
@@ -82,6 +99,8 @@ data class TransitionPlanV1(
     val placementReasons: List<String> = emptyList(),
     val topScores: List<CandidateScoreSummary> = emptyList(),
     val tasteAdjustment: Double = 0.0,
+    val scoreParts: Map<String, Double> = emptyMap(),
+    val personalization: PersonalizationDecision = PersonalizationDecision(),
     val isLastResort: Boolean = false,
     val nextEligiblePhraseMs: Long? = null,
     val lastPhraseDownbeatMs: Long? = null,

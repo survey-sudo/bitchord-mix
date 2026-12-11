@@ -126,6 +126,7 @@ object PairPlanner {
                 "incomingHoldSec" to 0.0, "incomingBeatSec" to 60.0 / incoming.bpm),
             requiredStems = emptySet(), hasNoStemVariant = true, choreography = move.copy(blendTempoClock = tempoClock),
             acousticVerification = null, topScores = emptyList(), tasteAdjustment = 0.0,
+            scoreParts = emptyMap(), personalization = com.music.bitchord.djmix.core.contracts.PersonalizationDecision(reason = "disabled", scope = "floor"),
             candidateEvidence = null, attachedStems = null,
             outgoingPitchSemitones = 0, incomingPitchSemitones = 0, isFloor = true, isLastResort = false,
             placementReasons = listOf("floor_after:${anchor.recipeId}", "same_exit_and_entry"),

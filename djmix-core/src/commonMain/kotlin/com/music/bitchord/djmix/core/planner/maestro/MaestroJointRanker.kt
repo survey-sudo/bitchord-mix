@@ -6,6 +6,7 @@ import com.music.bitchord.djmix.core.contracts.AcousticProbeSource
 import com.music.bitchord.djmix.core.contracts.AcousticVerdict
 import com.music.bitchord.djmix.core.contracts.CandidateEvidence
 import com.music.bitchord.djmix.core.contracts.CandidateScoreSummary
+import com.music.bitchord.djmix.core.contracts.PersonalizationDecision
 import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.DjTechnique
 import com.music.bitchord.djmix.core.contracts.MIX_MAX_STRETCH
@@ -101,10 +102,14 @@ internal object MaestroJointRanker {
         // What was assumed: the stem-enabled pool when one was set aside, else the pool that was ranked.
         val assumedRanked = counterfactual?.let { scored(it.request, it.candidates) } ?: ranked
         val assumedReady = counterfactual?.request?.stemReadiness ?: readiness
-        return Ranking(kept.map { it.first }, CandidateEvidence(
-            assumed = summarise(afterVariety(assumedRanked)) { plan -> assumedReady?.takeIf { needsStems(plan) }?.ready(plan) },
+        val decision = PersonalizationDecision(neutralWinnerId = kept.first().first.planId)
+        return Ranking(kept.map { (plan, score) -> plan.copy(
+            scoreParts = score.parts.filterValues { it.isFinite() } + ("fit" to score.fit),
+            personalization = decision, tasteAdjustment = 0.0) }, CandidateEvidence(
+            assumed = summarise(afterVariety(assumedRanked)) { plan -> assumedReady?.takeIf { needsStems(plan) }?.ready(plan) }
+                .map { it.copy(personalization = decision.copy(reason = "disabled", scope = "assumed_non_executable")) },
             // The chosen move leads: this is the pool after the variety filter, not before it.
-            executable = summarise(finalRanking) { plan -> readyByPlan[plan] },
+            executable = summarise(finalRanking) { plan -> readyByPlan[plan] }.map { it.copy(personalization = decision) },
             bestStemless = ranked.firstOrNull { !needsStems(it.first) }?.let { (plan, score) -> summary(plan, score, null) },
             stemReadiness = readinessLabel ?: if (readiness == null) "assumed" else "exact",
         ))
@@ -375,6 +380,7 @@ internal object MaestroJointRanker {
             "harmonyCost" to -harmonyCost, "dualVocalCost" to -dualVocalCost,
             "lift" to (lift ?: Double.NaN), "liftCost" to -unearnedLift, "tilt" to tilt,
             "arrival" to arrivalCredit, "grooveContinuity" to groove.continuity,
+            "musical" to (fit + tilt), "taste" to 0.0,
             "overlapBars" to plan.overlapDurationMs / outBar.toDouble()))
     }
 

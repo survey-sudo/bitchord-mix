@@ -43,7 +43,7 @@ class MaestroSameGrooveRankingTest {
     fun bassEmergenceFromASparseLeadInStillEarnsTheRiser() {
         val request = request { if (it < LANDING) -41f else -11f }
         assertNeutral(request)
-        assertEquals(riser, MaestroJointRanker.rank(request, listOf(relay, riser), 1).single())
+        assertEquals(riser, MaestroJointRanker.rank(request, listOf(relay, riser), 1).single().withoutAudit())
     }
 
     @Test
@@ -57,7 +57,7 @@ class MaestroSameGrooveRankingTest {
             acousticVerification = blendReport.copy(qualityScore = .90))
         // The short Riser and the layered take resolve the same A attack, but
         // only the latter lets both tracks ride through the new bass phrase.
-        assertEquals(relay, MaestroJointRanker.rank(request, listOf(riser, relay), 1).single())
+        assertEquals(relay, MaestroJointRanker.rank(request, listOf(riser, relay), 1).single().withoutAudit())
         val candidates = listOf(riser, relay, doubleDrop)
         val ranked = MaestroJointRanker.scored(request, candidates)
         assertEquals(doubleDrop, ranked.first().first)
@@ -105,6 +105,9 @@ class MaestroSameGrooveRankingTest {
             inTrack = request.inTrack.copy(vocalPresence50fps = List(6400) { .8f }))
         assertNeutral(vocalClash)
     }
+
+    private fun TransitionPlanV1.withoutAudit() = copy(scoreParts = emptyMap(),
+        personalization = com.music.bitchord.djmix.core.contracts.PersonalizationDecision())
 
     private fun assertNeutral(request: PlannerRequest, blend: TransitionPlanV1 = relay) {
         val both = MaestroJointRanker.scored(request, listOf(riser, blend)).toMap()

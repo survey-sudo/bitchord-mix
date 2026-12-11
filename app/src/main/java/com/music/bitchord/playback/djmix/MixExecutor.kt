@@ -7,6 +7,7 @@ import com.music.bitchord.djmix.core.contracts.ENGINE_VERSION
 import com.music.bitchord.djmix.core.contracts.ExecutionPath
 import com.music.bitchord.djmix.core.contracts.FailureKind
 import com.music.bitchord.djmix.core.contracts.MixTelemetryV3
+import com.music.bitchord.djmix.core.contracts.withFrozenScore
 import com.music.bitchord.djmix.core.contracts.MixUiState
 import com.music.bitchord.djmix.core.contracts.TelemetryEventType
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
@@ -700,9 +701,13 @@ class MixExecutor(
                 // (and the 5-minute ring a flag bundle ships) in addition to the
                 // existing AutomixTelemetry logging. Writer failures must never
                 // break effect execution.
+                val frozen = listOfNotNull(state.plan, lastMixPlan).firstOrNull {
+                    it.planId == effect.telemetry.planId && it.generation == effect.telemetry.generation
+                }
+                val telemetry = effect.telemetry.withFrozenScore(frozen)
                 enqueueTelemetry {
-                    runCatching { telemetryWriter?.write(effect.telemetry) }
-                    logTelemetry(effect.telemetry)
+                    runCatching { telemetryWriter?.write(telemetry) }
+                    logTelemetry(telemetry)
                 }
             }
         }
@@ -968,6 +973,8 @@ class MixExecutor(
                 path = path,
                 recipeId = plan?.recipeId,
                 reason = (next as? MixState.Failed)?.reason,
+                scoreParts = plan?.scoreParts?.toMap(),
+                personalization = plan?.personalization,
                 detail = when (next) {
                     is MixState.Failed -> next.message.ifBlank { "outcome=failed kind=${next.kind.name}" }
                     else -> "outcome=${terminal.lowercase()}"

@@ -95,7 +95,7 @@ data class SelectedPlan(
 internal fun com.music.bitchord.djmix.core.contracts.CandidateEvidence.compact(): String {
     fun one(c: com.music.bitchord.djmix.core.contracts.CandidateScoreSummary) =
         "${c.technique.ifBlank { c.recipeId }}:${"%.3f".format(java.util.Locale.ROOT, c.score)}" +
-            "@${c.exitMs}/${c.entryMs}/${c.overlapMs}" +
+            "@${c.exitMs}/${c.entryMs}/${c.overlapMs}" + "[tasteReason=${c.personalization.reason}]" +
             (if (c.needsStems) "[stems=${c.stemsReady}]" else "") +
             c.parts.toSortedMap().entries.joinToString(",", "{", "}") { (name, value) ->
                 "$name=${"%.4f".format(java.util.Locale.ROOT, value)}"

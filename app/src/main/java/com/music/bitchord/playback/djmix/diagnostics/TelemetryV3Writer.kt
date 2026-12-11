@@ -1,5 +1,6 @@
 package com.music.bitchord.playback.djmix.diagnostics
 
+import com.music.bitchord.djmix.core.contracts.PersonalizationDecision
 import com.music.bitchord.djmix.core.contracts.DjLevel
 import com.music.bitchord.djmix.core.contracts.ExecutionPath
 import com.music.bitchord.djmix.core.contracts.MixTelemetryV3
@@ -118,6 +119,8 @@ class TelemetryV3Writer(
         armLeadMs: Long? = null,
         reason: RefusalReason? = null,
         detail: String? = null,
+        scoreParts: Map<String, Double>? = null,
+        personalization: PersonalizationDecision? = null,
     ): Boolean = write(
         MixTelemetryV3(
             timestampMs = timestampMs,
@@ -140,6 +143,8 @@ class TelemetryV3Writer(
             armLeadMs = armLeadMs,
             reason = reason,
             detail = detail,
+            scoreParts = scoreParts,
+            personalization = personalization,
         ),
     )
 

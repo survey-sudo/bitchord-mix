@@ -116,6 +116,7 @@ object MixFlagSummary {
             }
             appendLine("stems ${deck.name}: $detail")
         }
+        appendLine("score: musical=${plan.scoreParts["musical"]} taste=${plan.scoreParts["taste"] ?: plan.tasteAdjustment} reason=${plan.personalization.reason}")
         plan.candidateEvidence?.let { appendLine("ranked: ${it.compact()}") }
         plan.acousticVerification?.let { report ->
             appendLine("acoustic: ${report.source} ${report.verdict}" + (report.probeNote?.let { " | $it" } ?: ""))
