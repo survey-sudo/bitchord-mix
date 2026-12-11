@@ -27,7 +27,7 @@ class DevctlSecurityTest {
         val source = projectFile("src/devDebug/java/com/music/bitchord/devctl/DevctlProvider.kt").readText()
         assertTrue(source.indexOf("admit() // Before") < source.indexOf("Binder.clearCallingIdentity()"))
         for (entry in listOf("getType", "call", "insert", "delete", "update", "openFile", "bulkInsert", "applyBatch", "canonicalize", "uncanonicalize", "refresh", "getStreamTypes", "getTypeAnonymous", "openAssetFile", "openTypedAssetFile")) {
-            assertTrue(entry, Regex("override fun $entry\\([^\\n]+\\{ admit\\(\\)").containsMatchIn(source))
+            assertTrue(entry, Regex("override fun $entry\\([^\\{]+\\{\\s*admit\\(\\)").containsMatchIn(source))
         }
         assertTrue(source.contains("Binder.getCallingUid()"))
         assertFalse(source.contains("getQueryParameter(\"uid\")"))

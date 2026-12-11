@@ -18,7 +18,7 @@ tools/devctl/devctl.sh plan
 tools/devctl/devctl.sh scores
 tools/devctl/devctl.sh candidates
 tools/devctl/devctl.sh override --rank 2 --plan-id <plan-id>
-tools/devctl/devctl.sh override --recipe C2_DUB_ECHO_FREEZE --plan-id <plan-id>
+tools/devctl/devctl.sh override --recipe C2 --plan-id <plan-id>
 tools/devctl/devctl.sh override --technique <DjTechnique-name> --plan-id <plan-id>
 tools/devctl/devctl.sh log --limit 100
 tools/devctl/devctl.sh capture --output ./transition.wav
@@ -37,7 +37,9 @@ tools/devctl/devctl.sh reset-analysis --confirm
 |---|---|
 | `DjmixServices` retained mix context | `plan`, `scores`, and `log` read the detached active/last completed `RetainedMixContext`; the context already carries the frozen plan, canonical script, score evidence, events, telemetry, capture status, and provenance. |
 | `DiagnosticsBundler` / **Flag this mix** | `export` and `capture` call `flagSelectedMixAsync`; the existing bundle includes `plan.json`, `script.json`, `events_5min.jsonl`, `telemetry_5min.jsonl`, analysis summary, flags/taste snapshots, and `mix_capture.*` when available. |
-| `TelemetryV3Writer` and `AutomixTelemetry` | `log` returns the existing recent telemetry/event lines; seek origin is marked `devctl:<action>`, and overrides emit the existing telemetry writer path. |
+| `TelemetryV3Writer` and `AutomixTelemetry` | `log` returns the existing recent telemetry/event lines; seek origin is marked `devctl:<action>`, and overrides use `AutomixTelemetry.event` without creating a second event store. |
+| Existing debug tuning | `DevOverrides` already reads `dev_overrides.json` (splice offset, energy/stems); `DjmixFlags` has debug force-recipe flags. DEVCTL leaves those settings untouched and uses a one-transition portfolio override instead. |
+| Dev flavor extras | `src/dev` changes package/label and allows cleartext; existing launcher/song-share deep links and normal exported MediaSession service are unchanged. No existing general-purpose song/plan adb RPC was found. |
 | Existing debug adb hook | `DownloadTestReceiver` remains separate and DUMP-protected. DEVCTL does not widen or reuse its download-test actions. |
 | Media3 / `PlaybackService` | `pair`, `next`, `play`, `pause`, `seek`, and `seek-before` use the app's `MediaController`, `PlaybackService`, `Song.toMediaItem`, and queue tier metadata; no alternate player is created. |
 | Prepared portfolio and native admission | `candidates` calls `PairPreparer.ensurePortfolio`; `override` calls `buildPortfolioCandidate` and `promotePortfolioCandidate`, so it uses the existing executable/native-probe admission and lead/deadline checks. |
