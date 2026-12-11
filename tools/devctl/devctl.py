@@ -24,7 +24,7 @@ def parser():
         sub.add_parser(action)
     for action in ('seek', 'seek-before'):
         s = sub.add_parser(action); s.add_argument('seconds', type=float)
-        if action == 'seek-before': s.add_argument('--plan-id')
+        if action == 'seek-before': s.add_argument('--plan-id', required=True)
     s = sub.add_parser('log'); s.add_argument('--limit', type=int, default=100)
     s = sub.add_parser('override'); s.add_argument('--plan-id', required=True)
     g = s.add_mutually_exclusive_group(required=True)
