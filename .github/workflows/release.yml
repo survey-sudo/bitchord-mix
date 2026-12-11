@@ -242,8 +242,8 @@ jobs:
       - name: Pre-build disk check
         run: df -h
 
-      - name: assembleProdRelease
-        run: ./gradlew :app:assembleProdRelease -Pbitchord.bundleWear=false --max-workers=2 --no-daemon --stacktrace
+      - name: Assemble prodRelease and verify DEVCTL exclusion
+        run: ./gradlew :app:checkDevctlReleaseExclusion -Pbitchord.bundleWear=false --max-workers=2 --no-daemon --stacktrace
 
       # Mandatory full release audit: identity, ORT/model assets, signature
       # scheme/certs, 16 KiB alignment. No structural-only mode and no accepted

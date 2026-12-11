@@ -158,6 +158,10 @@ class LoopMixSession private constructor(
     private val retirementLock = Any()
     private var nativeRetirementHook: ((LoopMixRenderer) -> Boolean)? = null
 
+    /** Cache borrows never revive a retired renderer or take ownership back from playback. */
+    internal val isStillPrepared: Boolean
+        get() = synchronized(retirementLock) { !closed.get() && !preparedOwnershipClaimed.get() }
+
     /** A consumed session may still have a stale alias in the preparation publisher. */
     internal fun claimPreparedOwnership(): Boolean = synchronized(retirementLock) {
         !closed.get() && preparedOwnershipClaimed.compareAndSet(false, true)

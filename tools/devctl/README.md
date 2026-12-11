@@ -25,16 +25,15 @@ tools/devctl/devctl.sh log --limit 100
 tools/devctl/devctl.sh capture --output ./transition.wav
 tools/devctl/devctl.sh export --output ./flag-bundle.zip
 tools/devctl/devctl.sh reset-taste
-tools/devctl/devctl.sh reset-analysis --confirm
 ```
 
 `configure` explicitly enables/disables AutoMix and optionally selects Auto energy or a manual 0–100 value through the existing `AppSettings` setters. Nothing is enabled or changed merely by installing DEVCTL or reading status. A fresh app install defaults AutoMix off, so start with `configure --automix on --energy auto`. Search also requires the normal app audio-library permission (on Android 13+, grant with `adb shell pm grant com.dev.bitchord android.permission.READ_MEDIA_AUDIO`).
 
-`pair` puts exactly A then B into Media3's queue and prepares it; `next` inserts a user-queue item after the current item. `seek-before` is guarded by the plan id and seeks the current outgoing deck to `frozenExitMs - N seconds`; it refuses a stale pair. `override` selects only a prepared portfolio candidate that the existing ranker already produced. It does not change ranking weights, scores, or portfolio membership, requires native verification and the existing safe lead window, and adds a `DEVCTL_OVERRIDE ... rankingUnchanged=true` placement reason to the retained plan and subsequent flag export.
+`pair` requests A then B in Media3's queue and prepares it; `next` inserts a user-queue item after the current item. `seek-before` is guarded by the plan id and seeks the current outgoing deck to `frozenExitMs - N seconds`; it checks the retained plan ID and track pair (see live-generation limit below). `override` selects only a prepared portfolio candidate that the existing ranker already produced. It does not change ranking weights, scores, or portfolio membership, requires native verification and the existing safe lead window, and adds a `DEVCTL_OVERRIDE ... rankingUnchanged=true` placement reason to the retained plan and subsequent flag export.
 
 For A/B testing, queue and play the pair, wait for `status` to report `PREPARED`, read `candidates`, and apply any override **before** seeking near the transition (the normal safe promotion path needs at least 20 seconds of lead). Then read the accepted plan ID and use `seek-before`. Capture/export selects the active or last-completed transition once and reports missing capture rather than substituting another generation.
 
-`capture` uses the existing `DjmixServices.flagSelectedMixAsync` capture pin and returns the captured `mix_capture.wav`/`.flac` when the transition supplied one; `export` copies the complete `Flag this mix` zip. Both outputs are copied through `run-as` and checked by size and SHA-256. `reset-taste` calls the existing serialized `DjmixServices.resetLearnedPreferences` path. `reset-analysis` first force-stops the package, cancels analysis workers, deletes analysis DB rows and legacy/cache analysis files, and preserves taste/history, music, and model assets; it refuses to run after playback has rebound in the new process.
+`capture` uses the existing `DjmixServices.flagSelectedMixAsync` capture pin and returns the captured `mix_capture.wav`/`.flac` when the transition supplied one; `export` copies the complete `Flag this mix` zip. Both outputs are copied through `run-as` and checked by size and SHA-256. `reset-taste` calls the existing serialized `DjmixServices.resetLearnedPreferences` path.
 
 ## Inventory (built on existing app surfaces)
 
@@ -47,9 +46,9 @@ For A/B testing, queue and play the pair, wait for `status` to report `PREPARED`
 | Dev flavor extras | `src/dev` changes package/label and allows cleartext; existing launcher/song-share deep links and normal exported MediaSession service are unchanged. No existing general-purpose song/plan adb RPC was found. |
 | Existing debug adb hook | `DownloadTestReceiver` remains separate and DUMP-protected. DEVCTL does not widen or reuse its download-test actions. |
 | Media3 / `PlaybackService` | `pair`, `next`, `play`, `pause`, `seek`, and `seek-before` use the app's `MediaController`, `PlaybackService`, `Song.toMediaItem`, and queue tier metadata; no alternate player is created. |
-| Prepared portfolio and native admission | `candidates` calls `PairPreparer.ensurePortfolio`; `override` calls `buildPortfolioCandidate` and `promotePortfolioCandidate`, so it uses the existing executable/native-probe admission and lead/deadline checks. |
+| Prepared portfolio and native admission | `candidates` calls `PairPreparer.ensurePortfolio`; `override` borrows a live verified/prewarmed session from the preparer cache when available, builds only on a cache miss, and calls `promotePortfolioCandidate`. Rejected borrows stay cache-owned, and replacements retire displaced sessions through the existing retirement path. This uses the existing executable/native-probe admission and lead/deadline checks. |
 | Existing taste reset | `reset-taste` directly awaits `DjmixServices.resetLearnedPreferences`; no separate preference store exists. |
-| Analysis/cache stores | `reset-analysis` uses the existing `DjmixDatabase` tables (`track_analysis`, `stem_index`), `DjmixAnalysisStore` layout, and WorkManager names. `filesDir/stems` model assets are deliberately not deleted. |
+| Analysis/cache stores | Not exposed. The former `reset-analysis` command was removed because cold database recovery can delete taste/history too; see below. |
 | Existing capture | The retained context's capture owner supplies the existing ring capture; DEVCTL does not add a second recorder or alter audio. |
 
 ## Build and exclusion proof
@@ -57,3 +56,17 @@ For A/B testing, queue and play the pair, wait for `status` to report `PREPARED`
 Build the dev surface with `:app:assembleDevDebug`. `tools/devctl/check_release.py` is wired as `checkDevctlReleaseExclusion`; it checks every merged `prodRelease` manifest, the R8 mapping, and every DEX `class_def` in the actual release APK. It also has a positive devDebug control check. Release APKs are temporary verification artifacts and are deleted after the proof per arena policy.
 
 The provider is `exported=true` only in `src/devDebug/AndroidManifest.xml`; the UID gate is tested for root/shell and a broad set of application UIDs, and all inherited provider IPC entry points are gated. `DevctlProtocolTest` covers stale/invalid requests and no ranking mutation. Host tests in `tools/devctl/test_devctl.py` cover adb relay/serial propagation, encoded arguments, export integrity, errors, and release scanner failure-closed behavior.
+
+## Known limits
+
+- **Unpinned rank:** `candidates` and `override` independently read/recompute the ordinary portfolio. Rank 2 can change between calls even if the current plan ID is unchanged; no snapshot/candidate token is pinned. Prefer the recipe/technique selector when that distinction matters.
+- **Retained seek anchor:** `seek-before` validates a retained plan ID and the track IDs, not the live generation/epoch. Requeueing the same A→B while new prep is pending can accept an older exit point. Do not treat this as a live-generation guarantee.
+- **Timeouts and `ok:true`:** host/provider timeouts stop waiting, not necessarily the separately owned work. An override, taste reset or export can finish after a timeout. `ok:true` is command acceptance/returned state, not proof of audible playback or atomic completion; inspect status/plan/log rather than blindly retrying.
+- **Queue acknowledgement:** `pair` performs separate context/player operations without an applied-queue acknowledgement. Party locks can ignore `pair`/`next`; `ok:true` alone does not prove the requested queue applied or restore prior state after a partial operation.
+- **Multi-user:** the wrapper has no Android `--user` selector and follows `content query`'s default user. Device serial selection is not Android-user selection; multi-user operation is not supported.
+
+### Analysis reset removed; database follow-up
+
+`reset-analysis` is intentionally absent from both provider and wrapper. The pre-existing `DjmixDatabase.openOrNull` recovery can delete the entire database and sidecars after a failed writable open, including taste and transition history. Force-stop/cold-open could therefore erase more than analysis caches and could not guarantee the previously advertised preservation. That fallback is unchanged and is a separate follow-up: provide non-destructive database recovery before reconsidering any analysis-reset command. `reset-taste` remains available through the existing preference owner.
+
+The exclusion checker uses explicit validation errors, including under `python3 -O` / `PYTHONOPTIMIZE`. Both the release and Android CI workflows run `checkDevctlReleaseExclusion` (which depends on prodRelease assembly) before their audit and publication/upload steps. Manual prodRelease assembly alone does not run this verification; invoke the check before distributing an artifact.

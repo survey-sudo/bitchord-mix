@@ -32,7 +32,6 @@ def parser():
     g.add_argument('--rank', type=int, choices=(1, 2, 3)); g.add_argument('--recipe'); g.add_argument('--technique')
     for action in ('export', 'capture'):
         s = sub.add_parser(action); s.add_argument('--output', type=Path)
-    s = sub.add_parser('reset-analysis'); s.add_argument('--confirm', action='store_true', required=True)
     return p
 
 
@@ -66,9 +65,6 @@ def rpc(args):
             request.pop('energy')
             if args.energy == 'auto': request['energyAuto'] = True
             else: request['energy'] = int(args.energy)
-    if args.action == 'reset-analysis':
-        # Fresh process is required; stops live in-memory analysis without clearing app data.
-        run_adb(args, ['shell', 'am', 'force-stop', args.package])
     payload = base64.urlsafe_b64encode(json.dumps(request, allow_nan=False).encode()).decode().rstrip('=')
     uri = f'content://{args.package}.devctl/v1?request={payload}'
     raw = run_adb(args, ['shell', 'content', 'query', '--uri', shlex.quote(uri)])

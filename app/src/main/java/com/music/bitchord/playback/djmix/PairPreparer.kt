@@ -1149,12 +1149,21 @@ class PairPreparer(
             publishIfCurrent(current.generation) { promoted }
         }
         if (!accepted) return false
-        verifiedPortfolio[next.planId] = promoted
-        current.transitionPlanV1?.let { if (current.preparedSession != null) verifiedPortfolio[it.planId] = current }
+        // Replacing an already-warmed alternate must retire its displaced renderer too.
+        cacheVerifiedPair(promoted)
+        if (current.preparedSession != null) cacheVerifiedPair(current)
         retainedCursor.set(cursor)
         retainAcceptedPair(promoted)
         return true
     }
+
+    /** Borrowed from this cache: a refused dev override must not close or claim its session. */
+    internal fun verifiedPortfolioCandidate(base: PreparedPair, plan: TransitionPlanV1): PreparedPair? =
+        verifiedPortfolio[plan.planId]?.takeIf { cached ->
+            cached.generation == base.generation && cached.outId == base.outId && cached.inId == base.inId &&
+                cached.mixEnergy == base.mixEnergy && cached.sampleRate == base.sampleRate &&
+                cached.preparedSession?.isStillPrepared == true
+        }
 
     internal fun buildPortfolioCandidate(base: PreparedPair, candidate: TransitionPlanV1): PreparedPair? {
         if (released || generation.get() != base.generation || _state.value?.state in ACTIVE_EXECUTION_STATES) return null

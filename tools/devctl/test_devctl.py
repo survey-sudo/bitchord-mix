@@ -35,7 +35,7 @@ class HostProtocolTest(unittest.TestCase):
                     ['seek', '22'], ['seek-before', '10', '--plan-id', 'p'], ['status'], ['plan'], ['scores'],
                     ['log', '--limit', '99'], ['candidates'], ['override', '--rank', '2', '--plan-id', 'p'],
                     ['override', '--recipe', 'C2', '--plan-id', 'p'], ['override', '--technique', 'DROP_SWAP', '--plan-id', 'p'],
-                    ['capture'], ['export'], ['reset-taste'], ['reset-analysis', '--confirm']]
+                    ['capture'], ['export'], ['reset-taste']]
         for command in commands:
             calls = []
             def adb(args, cmd, binary=False):
@@ -47,9 +47,7 @@ class HostProtocolTest(unittest.TestCase):
                 payload = calls[-1][-1].strip("'").split('request=')[1]
                 request = json.loads(base64.urlsafe_b64decode(payload + '=' * (-len(payload) % 4)))
                 self.assertEqual(command[0], request['action'])
-                if command[0] == 'reset-analysis':
-                    self.assertEqual(['shell', 'am', 'force-stop', 'com.dev.bitchord'], calls[0])
-                else: self.assertEqual(1, len(calls))
+                self.assertEqual(1, len(calls))
 
     def test_export_uses_run_as_and_verifies_hash(self):
         content = b'RIFF real capture bytes'
@@ -112,15 +110,15 @@ class ReleaseScannerTest(unittest.TestCase):
             debug = apk('debug.apk', 'Lcom/music/bitchord/devctl/DevctlProvider;', b'com.dev.bitchord.devctl')
             self.assertFalse(check_release.scan_apk(release)['manifestContainsDevctl'])
             self.assertTrue(check_release.scan_apk(debug, True)['manifestContainsDevctl'])
-            with self.assertRaises(AssertionError): check_release.scan_apk(debug)
+            with self.assertRaises(ValueError): check_release.scan_apk(debug)
             hidden = apk('hidden.apk', 'Lcom/music/bitchord/devctl/DevctlCommands;', b'manifest')
-            with self.assertRaises(AssertionError): check_release.scan_apk(hidden)
+            with self.assertRaises(ValueError): check_release.scan_apk(hidden)
             manifest_only = apk('manifest.apk', 'Lcom/music/Player;', 'devctl'.encode('utf-16le'))
-            with self.assertRaises(AssertionError): check_release.scan_apk(manifest_only)
+            with self.assertRaises(ValueError): check_release.scan_apk(manifest_only)
 
     def test_missing_artifacts_fail_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaises(AssertionError): check_release.check(Path(tmp))
+            with self.assertRaises(ValueError): check_release.check(Path(tmp))
 
 
 if __name__ == '__main__':
