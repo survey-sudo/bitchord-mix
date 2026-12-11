@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""Prove DEVCTL is absent from the actual prodRelease manifest and APK class definitions."""
+import argparse
+import json
+from pathlib import Path
+import struct
+import zipfile
+
+
+def u32(data, offset):
+    return struct.unpack_from('<I', data, offset)[0]
+
+
+def dex_classes(data):
+    if not data.startswith(b'dex\n'):
+        raise ValueError('Not a DEX file')
+    strings_count, strings_offset = u32(data, 56), u32(data, 60)
+    types_count, types_offset = u32(data, 64), u32(data, 68)
+    classes_count, classes_offset = u32(data, 96), u32(data, 100)
+    for index in range(classes_count):
+        type_index = u32(data, classes_offset + index * 32)
+        assert type_index < types_count
+        string_index = u32(data, types_offset + type_index * 4)
+        assert string_index < strings_count
+        offset = u32(data, strings_offset + string_index * 4)
+        while data[offset] & 0x80:
+            offset += 1
+        offset += 1  # skip uleb128 UTF-16 length
+        yield data[offset:data.index(b'\0', offset)].decode('utf-8')
+
+
+def scan_apk(path, expect_devctl=False):
+    with zipfile.ZipFile(path) as apk:
+        names = [n for n in apk.namelist() if n.startswith('classes') and n.endswith('.dex')]
+        assert names, 'No DEX entries'
+        classes = [c for name in names for c in dex_classes(apk.read(name))]
+        matches = sorted(c for c in classes if 'devctl' in c.lower())
+        binary_manifest = apk.read('AndroidManifest.xml')
+        contains_manifest = b'devctl' in binary_manifest.lower() or 'devctl'.encode('utf-16le') in binary_manifest.lower()
+    if expect_devctl:
+        assert any(c.endswith('/DevctlProvider;') for c in matches), 'Positive control: devDebug lacks provider class'
+        assert contains_manifest, 'Positive control: devDebug lacks provider manifest'
+    else:
+        assert not matches, f'DEVCTL classes in release: {matches}'
+        assert not contains_manifest, 'DEVCTL component/authority in APK manifest'
+    return dict(apk=str(path), dexFiles=len(names), classes=len(classes), devctlClasses=matches, manifestContainsDevctl=contains_manifest)
+
+
+def check(build_dir, dev_apk=None):
+    manifests = sorted(build_dir.glob('intermediates/merged_manifest*/prodRelease/**/AndroidManifest.xml'))
+    assert manifests, 'No merged prodRelease manifest; assembleProdRelease first'
+    for manifest in manifests:
+        assert 'devctl' not in manifest.read_text().lower(), f'DEVCTL in {manifest}'
+    releases = sorted(build_dir.glob('outputs/apk/prod/release/*.apk'))
+    assert releases, 'No prodRelease APK'
+    result = {'ok': True, 'mergedManifests': [str(m) for m in manifests],
+              'prodRelease': [scan_apk(p) for p in releases]}
+    if dev_apk:
+        result['devDebugPositiveControl'] = scan_apk(dev_apk, expect_devctl=True)
+    return result
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--build-dir', type=Path, required=True)
+    p.add_argument('--dev-apk', type=Path)
+    p.add_argument('--output', type=Path)
+    args = p.parse_args()
+    result = check(args.build_dir, args.dev_apk)
+    text = json.dumps(result, indent=2)
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(text + '\n')
+    print(text)
+
+
+if __name__ == '__main__':
+    main()

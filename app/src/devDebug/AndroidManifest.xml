@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!-- Binder UID is checked on EVERY provider operation; no URI grants. -->
+        <provider
+            android:name="com.music.bitchord.devctl.DevctlProvider"
+            android:authorities="${applicationId}.devctl"
+            android:exported="true"
+            android:grantUriPermissions="false" />
+    </application>
+</manifest>
