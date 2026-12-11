@@ -188,7 +188,7 @@ class MaestroPlannerTest {
     }
 
     @Test
-    fun maestroVarietyFilterDropsCloseRecentTrickButPreservesClearBestFit() {
+    fun legacyCandidateInjectionCannotOverrideNeutralVariety() {
         val baseReq = PlannerRequest(
             1, track("var-out", 120.0), track("var-in", 120.0),
             djLevel = DjLevel.CLUB, positionMs = 20_000, preferNoStemVariant = true,
@@ -215,7 +215,8 @@ class MaestroPlannerTest {
             choreography = choreography.copy(technique = DjTechnique.LR4_BASS_SWAP),
         )
         val strongRanked = MaestroJointRanker.rank(recentReq, listOf(strongRecent, weakFresh), limit = 3)
-        assertEquals(DjTechnique.LR4_BASS_SWAP, strongRanked.firstOrNull()?.choreography?.technique)
+        assertEquals(DjTechnique.LOOP_EXTEND_RIDE, strongRanked.firstOrNull()?.choreography?.technique)
+        assertTrue(strongRanked.all { it.tasteAdjustment == 0.0 })
     }
 
     private fun track(id: String, bpm: Double): TrackAnalysisV3 {

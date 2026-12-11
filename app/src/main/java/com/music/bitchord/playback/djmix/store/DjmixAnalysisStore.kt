@@ -416,10 +416,15 @@ class DjmixAnalysisStore(private val db: DjmixDatabase) {
 
     /** Clears learned weights but keeps the legacy-migration marker row. */
     fun resetPreferences(): Boolean = runCatching {
-        db.writableDatabase.delete(
-            DjmixDatabase.TABLE_PREFERENCE,
-            "${DjmixDatabase.COL_PREF_KEY} != ?", arrayOf(MIGRATION_MARKER_KEY),
-        )
+        val sql = db.writableDatabase
+        sql.beginTransaction()
+        try {
+            sql.delete(DjmixDatabase.TABLE_PREFERENCE,
+                "${DjmixDatabase.COL_PREF_KEY} != ?", arrayOf(MIGRATION_MARKER_KEY))
+            sql.delete("context_feedback", null, null)
+            sql.execSQL("UPDATE context_profile_meta SET reset_epoch = reset_epoch + 1 WHERE singleton=1")
+            sql.setTransactionSuccessful()
+        } finally { sql.endTransaction() }
         true
     }.onFailure { AnalysisLog.warn("djmix store: resetPreferences failed", it) }
         .getOrDefault(false)

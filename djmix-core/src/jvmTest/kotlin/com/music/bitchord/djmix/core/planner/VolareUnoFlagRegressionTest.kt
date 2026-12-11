@@ -20,7 +20,7 @@ class VolareUnoFlagRegressionTest {
     private fun request() = PlannerRequest(5, fixture<TrackAnalysisV3>("analysis_out"),
         fixture<TrackAnalysisV3>("analysis_in"), djLevel = DjLevel.FESTIVAL,
         outTitle = "Volare", inTitle = "uno+1", positionMs = 20_000,
-        preferNoStemVariant = true, mixEnergy = 100, tasteWeights = mapOf("F1" to .3))
+        preferNoStemVariant = true, mixEnergy = 100)
 
     private fun flagged() = fixture<TransitionPlanV1>("plan")
 
@@ -103,10 +103,13 @@ class VolareUnoFlagRegressionTest {
 
     @Test fun plannedF1AndCompiledScriptKeepEnergyThroughTheExactPairLanding() {
         val request = request()
-        val portfolio = PairPlanner.planPortfolio(request)
-        val plan = assertNotNull(portfolio.candidates.firstOrNull {
+        // Execution regression, not a preference assertion: inspect the full admitted pool,
+        // never use a global recipe taste bonus to force this fixture into the exported top three.
+        val pool = ClubEnginePlanner.candidatePool(request, BuiltInRecipeCatalog.entries)
+        val options = com.music.bitchord.djmix.core.planner.maestro.MaestroJointRanker.scored(pool.request, pool.candidates).map { it.first }
+        val plan = assertNotNull(options.firstOrNull {
             it.choreography?.technique == DjTechnique.DROP_SWAP
-        }, "Exact flagged pair must retain F1 as a musical option; got=${portfolio.candidates.map { it.recipeId to it.choreography?.technique }}")
+        }, "Exact flagged pair must retain F1 as a musical option; got=${options.map { it.recipeId to it.choreography?.technique }}")
         val strike = (plan.swapDownbeatMs - plan.frozenExitMs).toDouble()
         assertEquals(27_642, plan.incomingAt(strike), "land on the audible bar-13 downbeat")
         val report = AcousticMixVerifier.verify(request, plan)

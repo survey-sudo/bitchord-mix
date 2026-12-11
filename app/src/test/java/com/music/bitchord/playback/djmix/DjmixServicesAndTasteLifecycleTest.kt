@@ -33,7 +33,8 @@ class DjmixServicesAndTasteLifecycleTest {
         assertFalse(services.recordTasteSignal(TasteSignal.ExplicitThumbsUp, "S1", "DANCE"))
         persistence.allowRead!!.countDown()
         assertEquals(HydrationState.Ready, withTimeout(2_000) { hydration.await() })
-        assertEquals(0.10, services.plannerWeights("DANCE").getValue("S1"), 1e-9)
+        assertTrue(services.plannerWeights("DANCE").isEmpty())
+        assertEquals(0.10, services.tasteModel.adjustmentFor("S1", "DANCE"), 1e-9)
         services.close()
     }
 
@@ -55,7 +56,7 @@ class DjmixServicesAndTasteLifecycleTest {
         val services = services(persistence, model)
         services.hydrateAsync().await()
         val staleEpoch = services.currentTasteEpoch()
-        assertTrue(services.recordTasteSignal(TasteSignal.ExplicitThumbsUp, "S2"))
+        assertFalse(services.recordTasteSignal(TasteSignal.ExplicitThumbsUp, "S2"))
         services.persistTasteStateAsync(mapOf("S1" to -0.3), staleEpoch)
         assertTrue(withTimeout(2_000) { services.resetLearnedPreferences().await() })
         withTimeout(2_000) { services.flushAsync().await() }
@@ -76,7 +77,7 @@ class DjmixServicesAndTasteLifecycleTest {
         assertTrue(withTimeout(2_000) { services.recordExplicitRating(identity, thumbsUp = true).await() })
         assertEquals(1, persistence.records.getValue(41L).rating)
         // vc104: TasteModel.applySignal writes recipe *and* genre evidence; adjustmentFor sums both.
-        assertEquals(0.10, services.tasteModel.adjustmentFor("S1", "DANCE"), 1e-9)
+        assertEquals(0.0, services.tasteModel.adjustmentFor("S1", "DANCE"), 1e-9)
         assertTrue(withTimeout(2_000) { services.resetLearnedPreferences().await() })
         assertTrue(services.tasteModel.toPreferenceMap().isEmpty())
         assertNull(persistence.preferences["S1"])
@@ -88,14 +89,14 @@ class DjmixServicesAndTasteLifecycleTest {
         val persistence = MemoryPersistence()
         val first = services(persistence)
         first.hydrateAsync().await()
-        assertTrue(first.recordTasteSignal(TasteSignal.ExplicitThumbsDown, "S5", "ROCK"))
+        assertFalse(first.recordTasteSignal(TasteSignal.ExplicitThumbsDown, "S5", "ROCK"))
         withTimeout(2_000) { first.flushAsync().await() }
         first.close()
 
         val restarted = services(persistence)
         assertEquals(HydrationState.Ready, withTimeout(2_000) { restarted.hydrateAsync().await() })
         // vc104: recipe + genre evidence both receive the -0.05 thumbs-down delta.
-        assertEquals(-0.10, restarted.tasteModel.adjustmentFor("S5", "ROCK"), 1e-9)
+        assertEquals(0.0, restarted.tasteModel.adjustmentFor("S5", "ROCK"), 1e-9)
         restarted.close()
     }
 

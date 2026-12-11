@@ -135,6 +135,8 @@ internal object MaestroJointRanker {
         val incomingArrivals = TrackSignalOps.musicalArrivals(request.inTrack)
         val outgoingBuildEnds = TrackSignalOps.effectiveBuilds(request.outTrack).map { it.endMs }
         val admitted = candidates.asSequence()
+            // Also neutralize direct candidate injection, not only PlannerRequest weights.
+            .map { if (it.tasteAdjustment == 0.0) it else it.copy(tasteAdjustment = 0.0) }
             .filter { plan ->
                 val dropped = if (plan.recipeId in request.excludedRecipeIds) "excluded" else
                     if (plan.planId in request.excludedPlanIds) "failed-before" else
@@ -357,7 +359,7 @@ internal object MaestroJointRanker {
             (cleanSectionArrival || landsOnDrop && resolvesBuild)) .04 else 0.0
         val fit = acoustic * .30 + phraseFit * .18 + vocalProtection * .20 + harmony * .12 +
             energyContinuity * .10 + tempoFit * .10 + songFit +
-            plan.tasteAdjustment - compactPenalty - entryCost - unearnedLift - openingCost -
+            0.0 - compactPenalty - entryCost - unearnedLift - openingCost -
             simulatedEnergyCost - harmonyCost - dualVocalCost + arrivalCredit + groove.continuity
         val otherPeakEvidence = (move == DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE) ||
             (move == DjTechnique.LOOP_ROLL_DROP_SLAM && choreography.nativeDrop) ||

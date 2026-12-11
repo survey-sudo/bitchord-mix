@@ -338,22 +338,22 @@ class TasteModelDeterminismTest {
     }
 
     @Test
-    fun threeThumbsDownChangeTheRealPairPlannersRecipePreference() {
+    fun threeLegacyThumbsDownCannotChangeRealPairPlanner() {
         val model = TasteModel()
         val baseline = planned(model)
         repeat(3) { model.applySignal(TasteSignal.ExplicitThumbsDown, baseline.recipeId) }
         assertEquals(-0.15, model.adjustmentFor(baseline.recipeId), EPS)
         val learned = planned(model)
-        assertTrue("Three dislikes must change recipe", baseline.recipeId != learned.recipeId)
+        assertEquals("Legacy recipe votes must be bypassed", baseline, learned)
         val penalized = planned(model, onlyRecipe = baseline.recipeId)
         assertEquals("Taste must not alter a recipe's exit", baseline.frozenExitMs, penalized.frozenExitMs)
         assertEquals("Taste must not alter a recipe's cue", baseline.frozenEntryMs, penalized.frozenEntryMs)
-        assertEquals(-0.15, penalized.tasteAdjustment, EPS)
+        assertEquals(0.0, penalized.tasteAdjustment, 0.0)
         assertEquals(0.0, learned.tasteAdjustment, 0.0)
     }
 
     @Test
-    fun threeThumbsDownAlsoChangePreferenceWithTheUnmodifiedBuiltInCatalog() {
+    fun legacyDislikesCannotChangeUnmodifiedBuiltInCatalog() {
         val model = TasteModel()
         val request = PlannerRequest(
             generation = 1L, outTrack = track("out"), inTrack = track("in"),
@@ -368,7 +368,7 @@ class TasteModelDeterminismTest {
         val baseline = choose()
         repeat(3) { model.applySignal(TasteSignal.ExplicitThumbsDown, baseline.recipeId) }
         val learned = choose()
-        assertTrue("Three dislikes must change this pair's recipe", baseline.recipeId != learned.recipeId)
+        assertEquals("Legacy recipe votes must be bypassed", baseline, learned)
         assertEquals(-0.15, model.recipeWeights().getValue(baseline.recipeId), EPS)
         model.reset()
         assertEquals(baseline, choose())
@@ -380,7 +380,7 @@ class TasteModelDeterminismTest {
         val baseline = planned(model)
         repeat(3) { model.applySignal(TasteSignal.ExplicitThumbsDown, baseline.recipeId) }
         val learned = planned(model)
-        assertTrue(baseline.recipeId != learned.recipeId)
+        assertEquals(baseline, learned)
         model.learningEnabled = false
         repeat(10) {
             model.applySignal(TasteSignal.ExplicitThumbsUp, learned.recipeId, "DANCE")
@@ -395,7 +395,7 @@ class TasteModelDeterminismTest {
         val model = TasteModel()
         val baseline = planned(model)
         repeat(3) { model.applySignal(TasteSignal.ExplicitThumbsDown, baseline.recipeId, "DANCE") }
-        assertTrue(baseline.recipeId != planned(model).recipeId)
+        assertEquals(baseline, planned(model))
         model.reset()
         repeat(10) { assertEquals(baseline, planned(model)) }
         val rehydrated = TasteModel()

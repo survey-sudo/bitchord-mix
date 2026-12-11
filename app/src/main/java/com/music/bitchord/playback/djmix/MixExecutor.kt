@@ -890,15 +890,8 @@ class MixExecutor(
 
     /** Model mutation and detached persistence snapshot share the owner's explicit monitor. */
     private fun applyTasteSignal(signal: TasteSignal, recipeId: String, genreClass: String? = null, changes: MutableList<TastePersistenceSnapshot>) {
-        val model = tasteModel ?: return
-        runCatching {
-            synchronized(model) {
-                if (!tasteSignalAllowed(recipeId)) return@synchronized
-                model.learningEnabled = true
-                model.applySignal(signal, recipeId, genreClass)
-                changes += TastePersistenceSnapshot(tasteEpochProvider(), model.toPreferenceMap())
-            }
-        }
+        // R8: never mutate recipe preferences. Context capture is wired separately.
+        Unit
     }
 
     /** Only an admitted clean handover establishes a post-completion skip window. */

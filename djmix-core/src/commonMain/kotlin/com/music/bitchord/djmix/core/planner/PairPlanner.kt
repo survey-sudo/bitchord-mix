@@ -20,9 +20,7 @@ import com.music.bitchord.djmix.core.planner.maestro.MaestroJointRanker
 /** Qualifies and ranks one musical move pool for every energy setting. */
 object PairPlanner {
     internal fun tasteAdjustment(request: PlannerRequest, recipeId: String): Double =
-        request.tasteWeights[recipeId]?.takeIf { it.isFinite() }
-            ?.coerceIn(-com.music.bitchord.djmix.core.learning.TasteModel.MAX_WEIGHT,
-                com.music.bitchord.djmix.core.learning.TasteModel.MAX_WEIGHT) ?: 0.0
+        0.0 // R8: historical technique weights have no trusted production provenance.
 
     fun plan(
         request: PlannerRequest,

@@ -41,6 +41,8 @@ class DjmixDatabase(context: Context) :
         db.execSQL(CREATE_STEM_INDEX)
         db.execSQL(CREATE_TRANSITION_HISTORY)
         db.execSQL(CREATE_PREFERENCE)
+        db.execSQL(CREATE_CONTEXT_PROFILE)
+        db.execSQL(CREATE_CONTEXT_FEEDBACK)
         db.execSQL(INDEX_TRACK_ANALYSIS_TRACK)
         db.execSQL(INDEX_STEM_LAST_USED)
         db.execSQL(INDEX_STEM_TRACK)
@@ -78,7 +80,7 @@ class DjmixDatabase(context: Context) :
 
     companion object {
         const val DB_NAME = "djmix.db"
-        const val SCHEMA_VERSION = 2
+        const val SCHEMA_VERSION = 3
 
         /** Blocking: call on an I/O worker before publishing the analysis store. */
         fun openOrNull(context: Context): DjmixDatabase? {
@@ -221,6 +223,19 @@ class DjmixDatabase(context: Context) :
               outcome TEXT NOT NULL,
               rating INTEGER NOT NULL DEFAULT 0,
               created_at INTEGER NOT NULL)
+        """.trimIndent()
+
+        val CREATE_CONTEXT_PROFILE = """
+            CREATE TABLE IF NOT EXISTS context_profile_meta(
+              singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+              profile_id TEXT NOT NULL, activated_at INTEGER NOT NULL, reset_epoch INTEGER NOT NULL)
+        """.trimIndent()
+
+        val CREATE_CONTEXT_FEEDBACK = """
+            CREATE TABLE IF NOT EXISTS context_feedback(
+              profile_id TEXT NOT NULL, reset_epoch INTEGER NOT NULL, transition_key TEXT NOT NULL,
+              created_at INTEGER NOT NULL, payload TEXT NOT NULL,
+              PRIMARY KEY(profile_id, reset_epoch, transition_key))
         """.trimIndent()
 
         val CREATE_PREFERENCE = """

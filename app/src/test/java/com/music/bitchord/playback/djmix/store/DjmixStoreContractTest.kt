@@ -23,7 +23,9 @@ class DjmixStoreContractTest {
     fun schemaConstantsDeclareFourTablesAndPrimaryKeys() {
         assertEquals("djmix.db", DjmixDatabase.DB_NAME)
         // vc108 Wave 1-C: schema 2 adds the perception marker column additively.
-        assertEquals(2, DjmixDatabase.SCHEMA_VERSION)
+        assertEquals(3, DjmixDatabase.SCHEMA_VERSION)
+        assertTrue(DjmixDatabase.CREATE_CONTEXT_PROFILE.contains("reset_epoch"))
+        assertTrue(DjmixDatabase.CREATE_CONTEXT_FEEDBACK.contains("PRIMARY KEY(profile_id, reset_epoch, transition_key)"))
         assertTrue(DjmixDatabase.CREATE_TRACK_ANALYSIS.contains("CREATE TABLE IF NOT EXISTS track_analysis"))
         assertTrue(DjmixDatabase.CREATE_TRACK_ANALYSIS.contains("PRIMARY KEY (track_id, content_hash)"))
         assertTrue(DjmixDatabase.CREATE_TRACK_ANALYSIS.contains("payload BLOB NOT NULL"))

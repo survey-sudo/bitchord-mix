@@ -140,6 +140,13 @@ interface TastePersistence {
     fun updateRating(recordId: Long, rating: Int): Boolean
 }
 
+/** Persistent reset tombstone, independent of the database transaction. */
+interface TasteResetJournal {
+    fun pending(): Boolean
+    fun markPending(): Boolean
+    fun clear(): Boolean
+}
+
 /**
  * One process owner. Inject [persistence] and flows for JVM tests; [create] supplies Android I/O.
  *
@@ -161,6 +168,7 @@ class DjmixServices(
     private val logger: (String, Throwable?) -> Unit = { message, error -> AnalysisLog.warn(message, error) },
     private val transitionRecorder: ((TerminalTransitionRecord) -> Long)? = null,
     private val captureDirectory: File? = null,
+    private val resetJournal: TasteResetJournal? = null,
 ) : AutoCloseable {
     private data class CacheState(
         val database: DjmixDatabase?,
@@ -185,6 +193,7 @@ class DjmixServices(
     private val userOverride = MutableStateFlow<Boolean?>(null)
     private var epoch = 0L
     private var resetCount = 0
+    private var resetFailed = resetJournal?.pending() == true
     private var generationCounter = 0L
     private var hydration: CompletableDeferred<HydrationState>? = null
     private val ratingIdentities = LinkedHashMap<Long, ExplicitRatingIdentity>()
@@ -290,10 +299,8 @@ class DjmixServices(
 
     /** Safe to inject into planner requests: detached, no storage access, no pre-hydration data. */
     fun plannerWeights(genreClass: String? = null): Map<String, Double> = synchronized(tasteModel) {
-        if (!canLearn()) return emptyMap()
-        tasteModel.learningEnabled = true
-        val snapshot = flagsSnapshot()
-        tasteModel.plannerWeights(genreClass).filterKeys(snapshot::isRecipeAllowed).toMap()
+        // Keep the archived profile for diagnosis; never expose it to production requests.
+        emptyMap()
     }
 
     fun tasteSnapshot(): TasteSnapshot = synchronized(tasteModel) {
@@ -304,27 +311,24 @@ class DjmixServices(
 
     /** Accept only the exact snapshot still held by the live model, from the matching reset epoch. */
     fun persistTasteStateAsync(weights: Map<String, Double>, expectedEpoch: Long = currentTasteEpoch()) {
-        synchronized(tasteModel) {
-            if (expectedEpoch != epoch || !hydrationComplete() || resetCount != 0) return
-            if (weights != tasteModel.toPreferenceMap()) return
-            if (commands.trySend(Command.Persist(expectedEpoch, weights.toMap())).isFailure) {
-                _persistenceFailure.value = "djmix preferences: worker unavailable"
-            }
-        }
+        // R8: no new technique learning, including callbacks from older executors.
+        Unit
     }
 
     /** Convenience signal path for non-executor consumers; persistence remains asynchronous. */
     fun recordTasteSignal(signal: TasteSignal, recipeId: String, genreClass: String? = null): Boolean = synchronized(tasteModel) {
-        if (!canLearn() || !flagsSnapshot().isRecipeAllowed(recipeId)) return false
-        tasteModel.learningEnabled = true
-        tasteModel.applySignal(signal, recipeId, genreClass)
-        commands.trySend(Command.Persist(epoch, tasteModel.toPreferenceMap())).isSuccess
+        false // Context feedback requires an exact frozen identity; recipe-only signals cannot teach.
     }
 
     /** Invalidates queued writes immediately; success means BOTH SQLite and the live model reset. */
     fun resetLearnedPreferences(): Deferred<Boolean> = synchronized(tasteModel) {
         hydrateAsync()
         epoch++
+        resetFailed = true
+        tasteModel.reset()
+        ratingIdentities.clear()
+        val journaled = resetJournal?.markPending() ?: true
+        if (!journaled) return CompletableDeferred(false)
         resetCount++
         val done = CompletableDeferred<Boolean>()
         if (commands.trySend(Command.Reset(epoch, done)).isFailure) {
@@ -562,9 +566,14 @@ class DjmixServices(
 
     private fun hydrationComplete(): Boolean = _hydratedState.value == HydrationState.Ready || _hydratedState.value is HydrationState.Failed
 
-    private fun canLearn(): Boolean = hydrationComplete() && resetCount == 0 && effectivePolicy()
+    private fun canLearn(): Boolean = _hydratedState.value == HydrationState.Ready && resetCount == 0 && !resetFailed && effectivePolicy()
 
     private fun hydrate(command: Command.Hydrate) {
+        if (resetFailed) {
+            val recovered = runCatching { persistence.resetPreferences() && (resetJournal?.clear() ?: true) }.getOrDefault(false)
+            synchronized(tasteModel) { resetFailed = !recovered }
+            if (!recovered) reportFailure("djmix preferences: reset pending", null)
+        }
         val result = runCatching { persistence.readPreferences() }
         finishHydration(command, result.getOrDefault(emptyMap()), result.exceptionOrNull())
     }
@@ -590,13 +599,14 @@ class DjmixServices(
 
     private fun reset(command: Command.Reset) {
         val success = try {
-            persistence.resetPreferences()
+            persistence.resetPreferences() && (resetJournal?.clear() ?: true)
         } catch (error: Exception) {
             reportFailure("djmix preferences: reset failed", error)
             false
         }
         synchronized(tasteModel) {
-            if (success) tasteModel.reset()
+            tasteModel.reset()
+            resetFailed = !success
             tasteModel.learningEnabled = effectivePolicy()
             resetCount--
             command.done.complete(success)
@@ -623,15 +633,7 @@ class DjmixServices(
             false
         }
         if (!ratingStored) { command.done.complete(false); return }
-        val weights = synchronized(tasteModel) {
-            if (command.epoch != epoch || !canLearn() || command.rating == 0 || !flagsSnapshot().isRecipeAllowed(identity.recipeId)) null
-            else {
-                tasteModel.learningEnabled = true
-                tasteModel.applySignal(if (command.rating > 0) TasteSignal.ExplicitThumbsUp else TasteSignal.ExplicitThumbsDown, identity.recipeId, identity.genreClass)
-                tasteModel.toPreferenceMap()
-            }
-        }
-        if (weights != null) persist(Command.Persist(command.epoch, weights))
+        // The history rating remains useful; legacy technique rows are immutable until reset.
         command.done.complete(true)
     }
 
@@ -725,6 +727,12 @@ class DjmixServices(
                     flags = DjmixFlags(app), telemetryWriter = TelemetryV3Writer(File(app.noBackupFilesDir, "djmix/telemetry")),
                     diagnosticsBundler = DiagnosticsBundler(File(app.getExternalFilesDir(null) ?: app.filesDir, "djmix-reports")),
                     captureDirectory = File(app.noBackupFilesDir, "djmix/captures"),
+                    resetJournal = object : TasteResetJournal {
+                        private val prefs = app.getSharedPreferences("djmix_context_reset", Context.MODE_PRIVATE)
+                        override fun pending() = prefs.getBoolean("pending", false)
+                        override fun markPending() = prefs.edit().putBoolean("pending", true).commit()
+                        override fun clear() = prefs.edit().putBoolean("pending", false).commit()
+                    },
                 )
                 owner.cacheInitializer = {
                     val database = DjmixDatabase.openOrNull(app)
