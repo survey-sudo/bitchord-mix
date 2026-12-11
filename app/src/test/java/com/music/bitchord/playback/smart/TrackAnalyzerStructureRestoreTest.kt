@@ -32,6 +32,8 @@ class TrackAnalyzerStructureRestoreTest {
     private lateinit var results: ConcurrentHashMap<String, TrackAnalysis>
     private lateinit var provisional: MutableSet<String>
     private lateinit var executor: ExecutorService
+    private lateinit var bridge: TrackStoreBridge
+    private lateinit var cache: AudioCache
 
     @Before fun setUp() {
         directory = Files.createTempDirectory("structure-restore").toFile()
@@ -49,7 +51,7 @@ class TrackAnalyzerStructureRestoreTest {
         every { uri.getQueryParameter(any()) } returns null
         every { uri.toString() } returns "https://example.test/track"
         val copy = AudioCache.Rendition("copy", 100, 100)
-        val cache = mockk<AudioCache>(relaxed = true)
+        cache = mockk<AudioCache>(relaxed = true)
         every { cache.renditionsOf(uri) } returns listOf(copy)
         every { cache.analysisSourceVersion(uri) } returns "source-v1"
         analyzer = TrackAnalyzer(context, cache)
@@ -61,7 +63,8 @@ class TrackAnalyzerStructureRestoreTest {
         val head = mockk<HeadAnalyzer>(relaxed = true)
         every { head.availableRenditions(uri) } returns listOf(copy)
         setField("headAnalyzer", head)
-        setField("storeBridge", mockk<TrackStoreBridge>(relaxed = true))
+        bridge = mockk(relaxed = true)
+        setField("storeBridge", bridge)
         results = field("results")
         provisional = field("provisional")
         executor = field("executor")
@@ -183,6 +186,49 @@ class TrackAnalyzerStructureRestoreTest {
         drain()
         verify(exactly = 1) { pipeline.enrichRestoredStructure(id, uri, any(), any()) }
         verify(exactly = 0) { pipeline.analyze(any(), any(), any(), any(), any()) }
+    }
+
+
+    @Test fun unchangedRestoreMissDoesNotReclaimTheWorkerOnEveryRequest() = runBlocking {
+        // A successful partial pass recorded its attempt, then its V3 write failed and the map was evicted.
+        results[id] = TrackAnalysisV3Mapper.fromV3(row())
+        field<ConcurrentHashMap<String, String>>("structureAttempts")[id] =
+            "$uri:${AutomixModels.availabilityGeneration.value}:source-v1"
+        repeat(25) { n -> PhraseMaps.put("miss-$n", requireNotNull(TrackAnalysisV3Mapper.toPhraseMap(row().copy(trackId = "miss-$n")))) }
+        assertNull(PhraseMaps.get(id))
+        repeat(12) {
+            assertTrue(withTimeout(5_000) { analyzer.ensureFullAnalysis(id) })
+            drain()
+        }
+        // One lookup finds nothing; the unchanged miss is then honoured, and no PCM work is invented.
+        verify(exactly = 1) { bridge.restoreFromDjmixStore(id) }
+        verify(exactly = 0) { pipeline.enrichRestoredStructure(any(), any(), any(), any()) }
+        verify(exactly = 0) { pipeline.analyze(any(), any(), any(), any(), any()) }
+
+        // A changed input invalidates the miss: exactly one more lookup, then quiet again.
+        every { cache.analysisSourceVersion(uri) } returns "source-v2"
+        repeat(3) { assertTrue(withTimeout(5_000) { analyzer.ensureFullAnalysis(id) }); drain() }
+        verify(exactly = 2) { bridge.restoreFromDjmixStore(id) }
+
+        // A pair change is an occurrence boundary and resets it too.
+        analyzer.setForegroundPair(id, "other", "occurrence")
+        repeat(3) { assertTrue(withTimeout(5_000) { analyzer.ensureFullAnalysis(id) }); drain() }
+        verify(exactly = 3) { bridge.restoreFromDjmixStore(id) }
+    }
+
+    @Test fun restoreMissIsDroppedWhenTheStoreIsWritten() = runBlocking {
+        results[id] = TrackAnalysisV3Mapper.fromV3(row())
+        field<ConcurrentHashMap<String, String>>("structureAttempts")[id] =
+            "$uri:${AutomixModels.availabilityGeneration.value}:source-v1"
+        repeat(25) { n -> PhraseMaps.put("miss2-$n", requireNotNull(TrackAnalysisV3Mapper.toPhraseMap(row().copy(trackId = "miss2-$n")))) }
+        repeat(3) { assertTrue(withTimeout(5_000) { analyzer.ensureFullAnalysis(id) }); drain() }
+        verify(exactly = 1) { bridge.restoreFromDjmixStore(id) }
+        // The analyzer's own store write may now supply the map the miss was missing.
+        val persist = TrackAnalyzer::class.java.getDeclaredMethod("persistAnalysis", String::class.java, TrackAnalysis::class.java)
+            .apply { isAccessible = true }
+        persist.invoke(analyzer, id, results.getValue(id))
+        repeat(3) { assertTrue(withTimeout(5_000) { analyzer.ensureFullAnalysis(id) }); drain() }
+        verify(exactly = 2) { bridge.restoreFromDjmixStore(id) }
     }
 
     private fun assertFullPromotion() {

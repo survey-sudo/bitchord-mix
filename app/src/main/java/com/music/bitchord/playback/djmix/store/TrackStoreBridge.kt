@@ -20,9 +20,11 @@ package com.music.bitchord.playback.djmix.store
 import android.content.Context
 import android.util.Log
 import com.music.bitchord.BitChordApplication
+import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.playback.smart.AnalysisSourceHashRole
 import com.music.bitchord.playback.smart.AutomixModels
 import com.music.bitchord.playback.smart.PhraseMaps
+import com.music.bitchord.playback.smart.StructureRestorePolicy
 import com.music.bitchord.playback.smart.TrackAnalysis
 import com.music.bitchord.playback.smart.TrackAnalysisProvenance
 import com.music.bitchord.playback.smart.structure.AutomixV2Structure
@@ -116,6 +118,9 @@ class TrackStoreBridge(
         triggerDjmixMigrationOnce()
         val activeStore = djmixStore ?: return false
         val expectedHash = runCatching { contentHashForTrack(trackId) }.getOrNull()?.takeIf { it.isNotBlank() }
+        // A source-bound completed witness written for a legacy scalar declares no models.
+        // It is readable only as that scalar's structure map, never as a measured grid.
+        var witnessOnlyRow: TrackAnalysisV3? = null
         val lookup = runCatching {
             fun read(hash: String?): AnalysisLookupResult {
                 // The map also transports reserved provenance metadata. Compare
@@ -132,11 +137,21 @@ class TrackStoreBridge(
                 val structureFresh = declared["structure_neural"] == currentAll["structure_neural"]
                 val current = if (compatibleBeatModel && structureFresh) emptyMap() else currentAll
                 val stale = DjmixAnalysisStore.staleReason(row.schema, declared, current)
+                if (stale != null && hash != null && declared.isEmpty() &&
+                    DjmixAnalysisStore.staleReason(row.schema, declared, emptyMap()) == null &&
+                    isSourceBoundCompleteWitness(row, hash)
+                ) {
+                    witnessOnlyRow = row
+                    return result
+                }
                 return if (stale == null) result else AnalysisLookupResult.Stale(reason = stale)
             }
             val exact = expectedHash?.let { read(it) } as? AnalysisLookupResult.Fresh
+            if (exact != null && exact.analysis === witnessOnlyRow) {
+                return@runCatching RestoreRow(exact.analysis, legacyCompatible = false, mapOnly = true)
+            }
             if (exact != null && exact.analysis.contentHash == expectedHash && exact.analysis.isUsable) {
-                return@runCatching exact.analysis to false
+                return@runCatching RestoreRow(exact.analysis, legacyCompatible = false)
             }
             val row = (read(null) as? AnalysisLookupResult.Fresh)?.analysis ?: return@runCatching null
             if (isRemoteTrack(trackId)) {
@@ -144,14 +159,16 @@ class TrackStoreBridge(
                 if (durationSec != null && abs(row.durationMs / 1000.0 - durationSec) > REMOTE_DURATION_TOLERANCE_SEC) {
                     return@runCatching null
                 }
-                row to true
+                RestoreRow(row, legacyCompatible = true)
             } else {
                 if (!isContentHashCompatible(row.contentHash, expectedHash)) return@runCatching null
-                row to (expectedHash == null || row.contentHash.isBlank())
+                RestoreRow(row, legacyCompatible = expectedHash == null || row.contentHash.isBlank())
             }
         }.onFailure { Log.w(TAG, "djmix store lookup failed for $trackId", it) }.getOrNull()
             ?: return false
-        val (fresh, legacyCompatible) = lookup
+        val fresh = lookup.row
+        val legacyCompatible = lookup.legacyCompatible
+        if (lookup.mapOnly) return restoreWitnessOnlyMap(trackId, fresh, expectedHash)
         if (!fresh.isUsable) return false
         val projected = TrackAnalysisV3Mapper.fromV3(fresh)
         val provenance = projected.provenance ?: TrackAnalysisProvenance.UNKNOWN
@@ -175,9 +192,12 @@ class TrackStoreBridge(
         }
         // Map eviction does not invalidate the resident scalar or the stored pass.
         // Rehydrate from the same fresh V3 row even when that scalar wins the restore.
+        // The unpinned fallback can return another rendition's row: never import its map
+        // into a resident scalar whose source is known to differ.
         val map = if (landed === restored ||
             (isFull && landed?.isUsable == true && landed.quality == TrackAnalysis.QUALITY_FULL &&
-                trackId !in provisional && PhraseMaps.get(trackId) == null)
+                trackId !in provisional && PhraseMaps.get(trackId) == null &&
+                rowMatchesSource(fresh, landed.provenance?.sourceHash?.takeIf { it.isNotBlank() } ?: expectedHash))
         ) TrackAnalysisV3Mapper.toPhraseMap(fresh) else null
         map?.let { PhraseMaps.put(trackId, it) }
         if (landed === restored) {
@@ -189,6 +209,38 @@ class TrackStoreBridge(
             onAnalysisUpdated(trackId)
         }
         return trackId !in provisional && results[trackId]?.isUsable == true
+    }
+
+
+    private class RestoreRow(val row: TrackAnalysisV3, val legacyCompatible: Boolean, val mapOnly: Boolean = false)
+
+    /** Publishes [row]'s structure map for the resident legacy FULL scalar; the scalar is kept as is. */
+    private fun restoreWitnessOnlyMap(trackId: String, row: TrackAnalysisV3, expectedHash: String?): Boolean {
+        val resident = results[trackId]
+        val residentHash = resident?.provenance?.sourceHash?.takeIf { it.isNotBlank() }
+        if (resident == null || !resident.isUsable || resident.quality != TrackAnalysis.QUALITY_FULL ||
+            trackId in provisional || (residentHash != null && residentHash != expectedHash)
+        ) return false
+        if (PhraseMaps.get(trackId) != null) return true
+        val map = TrackAnalysisV3Mapper.toPhraseMap(row) ?: return false
+        PhraseMaps.put(trackId, map)
+        onAnalysisUpdated(trackId)
+        return true
+    }
+
+    /** A known source hash must agree with the row key and its witness; an unknown one contradicts nothing. */
+    private fun rowMatchesSource(row: TrackAnalysisV3, knownHash: String?): Boolean {
+        if (knownHash.isNullOrBlank()) return true
+        val fingerprint = row.structure.structurePass?.inputFingerprint
+        return (row.contentHash.isBlank() || row.contentHash == knownHash) &&
+            (fingerprint.isNullOrBlank() || fingerprint == knownHash)
+    }
+
+    private fun isSourceBoundCompleteWitness(row: TrackAnalysisV3, sourceHash: String): Boolean {
+        val pass = row.structure.structurePass ?: return false
+        if (row.contentHash != sourceHash || pass.inputFingerprint != sourceHash) return false
+        val map = TrackAnalysisV3Mapper.toPhraseMap(row) ?: return false
+        return !StructureRestorePolicy.needsEnrichment(map, row.durationMs)
     }
 
     /**

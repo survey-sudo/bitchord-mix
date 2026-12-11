@@ -335,6 +335,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
     private val running = AnalysisWorkRegistry()
     private val transientRetries = AnalysisRetryGate()
     private val structureAttempts = ConcurrentHashMap<String, String>()
+    private val structureRestoreMisses = StructureRestoreMisses()
     private val passAbort = ThreadLocal<() -> Boolean>()
     private val loopDecodeRecovery = LoopDecodeRecovery()
     @Volatile private var foregroundOccurrence: String? = null
@@ -847,7 +848,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                     if (trackId !in provisional && trackId !in sourcePending) {
                         runCatching { store.save(trackId, refined) }
                             .onFailure { AnalysisLog.warn("SCNet legacy analysis save failed for $trackId", it) }
-                        runCatching { storeBridge.persistToDjmixStore(trackId, refined) }
+                        runCatching { persistAnalysis(trackId, refined) }
                             .onFailure { AnalysisLog.warn("SCNet djmix analysis save failed for $trackId", it) }
                     }
                     emitUpdate(trackId)
@@ -932,6 +933,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         if (trackId.isBlank() || stopped) return false
         running.cancel(trackId)
         transientRetries.reset(trackId)
+        structureRestoreMisses.reset(trackId)
         val hadAnalysis = results.remove(trackId) != null || store.load(trackId) != null
         provisional.remove(trackId)
         restoreAttempted.remove(trackId)
@@ -1114,6 +1116,12 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
 
     private fun elapsedNow(): Long = SystemClock.elapsedRealtime()
 
+    /** Every analyzer-side store write may supply the map a recorded restore miss was missing. */
+    private fun persistAnalysis(trackId: String, analysis: TrackAnalysis) {
+        storeBridge.persistToDjmixStore(trackId, analysis)
+        structureRestoreMisses.reset(trackId)
+    }
+
     private fun deadlineOf(usableComplete: Boolean): Long =
         if (usableComplete) WHOLE_TRACK_DEADLINE_MS else HEAD_DEADLINE_MS
 
@@ -1182,6 +1190,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         for (id in setOf(outId, inId)) {
             cancelled.remove(id)
             transientRetries.reset(id)
+            structureRestoreMisses.reset(id)
             stalled.remove(id)
         }
         AudioCriticalWindow.wakeWaiters()
@@ -1321,8 +1330,11 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             trackId !in provisional && trackId !in sourcePending && usableComplete &&
             // Eviction admits a store lookup even after a prior pass. Only the worker,
             // after restoring V3, can decide whether another PCM pass is missing.
-            (residentMap == null || (StructureRestorePolicy.needsEnrichment(residentMap, (recorded.duration * 1000).toLong()) &&
-                structureAttempts[trackId] != retryKey))
+            // An unchanged lookup that already found nothing is not re-claimed on every tick.
+            (residentMap == null && (structureAttempts[trackId] != retryKey ||
+                !structureRestoreMisses.recorded(trackId, retryKey, elapsedNow())) ||
+                (residentMap != null && StructureRestorePolicy.needsEnrichment(residentMap, (recorded.duration * 1000).toLong()) &&
+                    structureAttempts[trackId] != retryKey))
         if (recorded != null && !supersedable && !needsStructure) {
             if (trackId in provisional && !usableComplete) requestHeadAsync(analysisUri)
             return
@@ -1397,6 +1409,9 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                     // still absent after that has no PCM-enriched structure anywhere (e.g. a legacy
                     // AnalysisStore scalar FULL), which is exactly the missing pass to schedule.
                     val landedMap = PhraseMaps.get(trackId)
+                    if (!refreshing && landedMap == null && landed?.isUsable == true) {
+                        structureRestoreMisses.miss(trackId, retryKey, elapsedNow())
+                    }
                     if (!refreshing && landed?.isUsable == true && landed.quality == TrackAnalysis.QUALITY_FULL &&
                         trackId !in provisional && trackId !in sourcePending && usableComplete &&
                         StructureRestorePolicy.needsEnrichment(landedMap, (landed.duration * 1000).toLong()) &&
@@ -1419,7 +1434,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                             structureAttempts[trackId] = retryKey // including capped partial/skipped: never tight-loop
                             val provenance = enriched!!.provenance.copy(
                                 declaredModelVersions = landed.provenance?.declaredModelVersions.orEmpty())
-                            storeBridge.persistToDjmixStore(trackId, landed.copy(provenance = provenance))
+                            persistAnalysis(trackId, landed.copy(provenance = provenance))
                             transientRetries.reset(trackId)
                             emitUpdate(trackId)
                         } else if (!abort()) transientRetries.failed(trackId, retryKey, elapsedNow())
@@ -1477,7 +1492,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                                     )
                                 }
                                 try {
-                                    storeBridge.persistToDjmixStore(trackId, whole)
+                                    persistAnalysis(trackId, whole)
                                 } catch (error: Throwable) {
                                     recordAnalysisFailure(
                                         AnalysisFailure(AnalysisFailureStage.STORE, "djmix_save", trackId, error.javaClass.name), error,
@@ -1516,7 +1531,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                             results[trackId] = head
                         }) {
                             try {
-                                storeBridge.persistToDjmixStore(trackId, head)
+                                persistAnalysis(trackId, head)
                             } catch (error: Throwable) {
                                 recordAnalysisFailure(
                                     AnalysisFailure(AnalysisFailureStage.STORE, "head_save", trackId, error.javaClass.name), error,
