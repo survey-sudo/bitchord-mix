@@ -110,22 +110,42 @@ def build_fixture_script(pair: dict, requested: str, auto_picks: dict, rate_in: 
     release = start + fade
     out_stop = min(pair["outDurationSec"], start + stop)
     entry = float(pair.get("entrySec", 0.0))
+    # Source at the handover, and the host-derived cue that reaches it across the blend.
     handover_track = entry + fade * rate_in
+    incoming_start_track = max(0.0, handover_track - fade)
+    # The inbound deck must still be running through the 25 ms physical fade after handover.
+    in_stop = release + 0.025
     regions, setups = {}, {}
     for deck, label, duration in (("OUT", "out", pair["outDurationSec"]), ("IN", "in", pair["inDurationSec"])):
         count = int(pair.get(f"{label}FrameCount", round(duration * SR)))
         incoming = deck == "IN"
+        if incoming:
+            # Mix frames are inside the decoded region. Frame 0 is the render origin;
+            # a non-zero blend start is a held cue, and the last knot is the handover.
+            handover_frame = release * SR
+            entry_frame = entry * SR
+            advanced = entry_frame + fade * rate_in * SR
+            if start > 0.0 and start * SR < handover_frame:
+                knot_frames = [0.0, start * SR, handover_frame]
+                knot_positions = [entry_frame, entry_frame, advanced]
+            else:
+                knot_frames = [0.0, handover_frame]
+                knot_positions = [entry_frame, advanced]
+            stop_at = in_stop
+        else:
+            knot_frames = [0.0, duration * SR]
+            knot_positions = [0.0, duration * SR]
+            stop_at = out_stop
         regions[label] = {"deck": deck, "trackId": pair[f"{label}TrackId"], "startMs": 0,
                           "endMs": round(duration * 1000), "sampleRateHz": SR,
                           "pcmPath": str(Path(pair[f"{label}F32"]).resolve()), "prerollMs": 25,
-                          "stopAtMixMs": round((release if incoming else out_stop) * 1000),
+                          "stopAtMixMs": round(stop_at * 1000),
                           "fadeOutTrackMs": round(handover_track * 1000) if incoming else None,
                           "levelGain": 1.0, "runOn": incoming}
         setups[label] = {"regionStartSec": 0.0, "frameCount": count,
                          "loopStartFrame": 0, "loopEndFrame": 0, "releaseAtFrame": None,
-                         "knotFrames": [start * SR, (start + max(fade, duration / rate_in)) * SR] if incoming else [0.0, duration * SR],
-                         "knotPositions": [entry * SR, entry * SR + max(fade, duration / rate_in) * rate_in * SR] if incoming else [0.0, duration * SR],
-                         "runOn": incoming, "stopAtMixSec": release if incoming else out_stop,
+                         "knotFrames": knot_frames, "knotPositions": knot_positions,
+                         "runOn": incoming, "stopAtMixSec": stop_at,
                          "prerollSec": 0.025, "levelGain": 1.0,
                          "fadeOutTrackSec": handover_track if incoming else None}
     if "loop" in fx:
@@ -137,7 +157,7 @@ def build_fixture_script(pair: dict, requested: str, auto_picks: dict, rate_in: 
             "knots": [], "loopBounds": None, "renderGeometry": {
                 "out": setups["out"], "inbound": setups["in"], "handoverMixSec": release,
                 "handoverTrackSec": handover_track, "incomingStartMixSec": start,
-                "incomingStartTrackSec": entry, "highQuality": True},
+                "incomingStartTrackSec": incoming_start_track, "highQuality": True},
             "envelopes": envelopes, "fxParams": fx, "stems": [],
             "loudness": {"enabled": True, "targetLufs": -14.0, "truePeakLimiter": True,
                          "truePeakCeilingDbtp": -1.0, "dropBumpLu": 0.0},
