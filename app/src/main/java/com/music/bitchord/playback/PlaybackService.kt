@@ -2462,6 +2462,7 @@ class PlaybackService : MediaLibraryService() {
             preparer.noteSeparatedStem(trackId, stems, left, right, rate, start)
         }
         trackAnalyzer.onStemCacheUpdated = preparer::onStemCacheUpdated
+        DevelopmentHooks.bind(preparer)
         return preparer
     }
 

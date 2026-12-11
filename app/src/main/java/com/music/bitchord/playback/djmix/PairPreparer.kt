@@ -1133,7 +1133,7 @@ class PairPreparer(
         return decision
     }
 
-    private fun promotePortfolioCandidate(current: PreparedPair, candidate: PreparedPair, cursor: Int, mixNow: Boolean = false): Boolean {
+    internal fun promotePortfolioCandidate(current: PreparedPair, candidate: PreparedPair, cursor: Int, mixNow: Boolean = false): Boolean {
         val next = candidate.transitionPlanV1 ?: return false
         if (released || generation.get() != current.generation || _state.value?.state in ACTIVE_EXECUTION_STATES) return false
         val promoted = candidate.copy(portfolioCandidates = retainedPortfolio.get(), portfolioCursor = cursor)
@@ -1156,7 +1156,7 @@ class PairPreparer(
         return true
     }
 
-    private fun buildPortfolioCandidate(base: PreparedPair, candidate: TransitionPlanV1): PreparedPair? {
+    internal fun buildPortfolioCandidate(base: PreparedPair, candidate: TransitionPlanV1): PreparedPair? {
         if (released || generation.get() != base.generation || _state.value?.state in ACTIVE_EXECUTION_STATES) return null
         val noStem = base.preparedSessionNoStem || base.useNoStemVariant
         val materialized = sessionManager.materializeCandidate(
@@ -1253,7 +1253,7 @@ class PairPreparer(
         return promotePortfolioCandidate(current, compressed, current.portfolioCursor, mixNow = true)
     }
 
-    private fun ensurePortfolio(pair: PreparedPair): List<TransitionPlanV1> {
+    internal fun ensurePortfolio(pair: PreparedPair): List<TransitionPlanV1> {
         val cached = distinctPortfolio(null, (pair.portfolioCandidates + retainedPortfolio.get()).filter {
             it.outTrackId == pair.outId && it.inTrackId == pair.inId && it.generation == pair.generation &&
                 it.mixEnergy == (pair.transitionPlanV1?.mixEnergy ?: pair.mixEnergy)
