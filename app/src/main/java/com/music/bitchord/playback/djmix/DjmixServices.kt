@@ -900,7 +900,9 @@ private class InMemoryTastePersistence : TastePersistence {
 
     override fun resetPreferences(): Boolean {
         weights = emptyMap()
-        return true
+        // Session RAM is cleared, but the unavailable SQLite stores are untouched.
+        // Keep the reset journal pending until a durable backend can commit it.
+        return false
     }
 
     override fun readTransition(recordId: Long): TransitionRecord? = null

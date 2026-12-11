@@ -86,6 +86,42 @@ class ContextCaptureLifecycleTest {
             p.failReset = false; assertTrue(restarted.resetLearnedPreferences().await()); assertFalse(j.value)
         } finally { restarted.close(); restarted.awaitClosed() }
     }
+    @Test fun actualMemoryFallbackClearsSessionButKeepsResetPendingUntilDurableReopen() = runBlocking {
+        // Same production class and unavailable-DB/reopen sequence as ResetFallbackProbe.kt.
+        val fallback = Class.forName("com.music.bitchord.playback.djmix.InMemoryTastePersistence")
+            .getDeclaredConstructor().apply { isAccessible = true }.newInstance() as TastePersistence
+        fallback.replacePreferences(mapOf("C2" to .30))
+        val journal = Journal()
+        val durable = Persistence()
+        val first = DjmixServices(fallback, resetJournal = journal, logger = { _, _ -> })
+        try {
+            assertEquals(HydrationState.Ready, first.hydrateAsync().await())
+            assertEquals(.30, first.tasteSnapshot().recipeWeights["C2"]!!, 0.0)
+            assertFalse(first.resetLearnedPreferences().await())
+            assertTrue(journal.value)
+            assertTrue(fallback.readPreferences().isEmpty())
+            assertTrue(first.tasteSnapshot().recipeWeights.isEmpty())
+            assertTrue(first.plannerWeights().isEmpty())
+            assertEquals(.30, durable.weights["C2"]!!, 0.0) // Unavailable disk was not changed.
+        } finally { first.close(); first.awaitClosed() }
+
+        val stillUnavailable = DjmixServices(fallback, resetJournal = journal, logger = { _, _ -> })
+        try {
+            assertEquals(HydrationState.Ready, stillUnavailable.hydrateAsync().await())
+            assertTrue(journal.value) // Startup fallback recovery must not clear it either.
+            assertTrue(stillUnavailable.tasteSnapshot().recipeWeights.isEmpty())
+        } finally { stillUnavailable.close(); stillUnavailable.awaitClosed() }
+
+        val reopened = owner(durable, journal = journal)
+        try {
+            assertEquals(HydrationState.Ready, reopened.hydrateAsync().await())
+            assertFalse(journal.value)
+            assertEquals(setOf("__legacy_migration_v1_done"), durable.weights.keys)
+            assertEquals(1L, durable.profile.resetEpoch)
+            assertTrue(durable.rows.isEmpty())
+            assertTrue(reopened.tasteSnapshot().recipeWeights.isEmpty())
+        } finally { reopened.close(); reopened.awaitClosed() }
+    }
     @Test fun toggleEdgesInvalidateQueuedAndPreToggleContexts() = runBlocking {
         val p = Persistence(); val o = owner(p)
         try {

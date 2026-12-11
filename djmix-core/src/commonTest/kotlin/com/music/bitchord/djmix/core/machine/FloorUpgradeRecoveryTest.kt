@@ -5,6 +5,7 @@ import com.music.bitchord.djmix.core.planner.PairPlanner
 import com.music.bitchord.djmix.core.planner.PlannerRequest
 import com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard
 import kotlin.test.*
+import kotlinx.serialization.json.*
 
 class FloorUpgradeRecoveryTest {
     private val pair = PairKey("out", "in", "queue-slot-7")
@@ -55,6 +56,33 @@ class FloorUpgradeRecoveryTest {
         assertIs<MixState.Running>(running)
         assertTrue(fire.any { it is MixEffect.Start && it.planId == floor.planId })
         assertTrue(fire.filterIsInstance<MixEffect.Emit>().all { it.telemetry.eventType != TelemetryEventType.MIX_CLASSIC })
+    }
+
+    @Test fun unscoredFloorSerializesExplicitZeroTasteAndReasonWithoutInventingMusicalScore() {
+        val scoredAnchor = upgrade().copy(tasteAdjustment = .005,
+            scoreParts = mapOf("musical" to .8, "taste" to .005, "fit" to .8),
+            personalization = PersonalizationDecision(reason = "applied"))
+        val floor = assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.planFloor(
+            PlannerRequest(8, track("out"), track("in"), djLevel = DjLevel.FESTIVAL, positionMs = 20_000),
+            scoredAnchor)).value
+        val json = Json { encodeDefaults = true }
+        val planJson = json.encodeToJsonElement(TransitionPlanV1.serializer(), floor).jsonObject
+        val ready = MixTelemetryV3(timestampMs = 100, eventType = TelemetryEventType.MIX_READY,
+            state = "Ready", planId = floor.planId, generation = floor.generation).withFrozenScore(floor)
+        val readyJson = json.encodeToJsonElement(MixTelemetryV3.serializer(), ready).jsonObject
+        for (export in listOf(planJson, readyJson)) {
+            val parts = export.getValue("scoreParts").jsonObject
+            assertEquals(setOf("taste", "taste_reason_disabled"), parts.keys)
+            assertEquals(0.0, parts.getValue("taste").jsonPrimitive.double)
+            assertEquals(0.0, parts.getValue("taste_reason_disabled").jsonPrimitive.double)
+            assertFalse("musical" in parts)
+            val decision = export.getValue("personalization").jsonObject
+            assertEquals("disabled", decision.getValue("reason").jsonPrimitive.content)
+            assertEquals("floor", decision.getValue("scope").jsonPrimitive.content)
+        }
+        assertEquals(0.0, floor.tasteAdjustment)
+        assertTrue(floor.topScores.isEmpty())
+        assertEquals(floor, json.decodeFromString(TransitionPlanV1.serializer(), json.encodeToString(TransitionPlanV1.serializer(), floor)))
     }
 
     @Test fun floorIsLegalAtEveryEnergyAndLargeTempoGapUsesPhraseHandover() {
