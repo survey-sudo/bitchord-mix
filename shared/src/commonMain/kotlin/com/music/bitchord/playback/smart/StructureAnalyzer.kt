@@ -357,6 +357,7 @@ object StructureAnalyzer {
         downbeatsHint: DoubleArray? = null,
         stems: StemBars? = null,
         v2Vocal: FloatArray? = null,
+        inputFingerprint: String = "",
     ): SongMap {
         val mono = if (sampleRate == RATE) pcm else resample(pcm, sampleRate, RATE)
         val frames = frames(mono)
@@ -402,11 +403,17 @@ object StructureAnalyzer {
             startedMs = startedMs, now = now, v2Bars = v2Bars, stems = stems, v2Vocal = v2Vocal,
             v2GridConfidence = v2GridConfidence,
         )
-        return if (fullTrackDurationSec > pcmDurationSec + 1.0) {
-            map.copy(contentEndSec = effectiveDuration)
-        } else {
-            map
+        val outcome = when {
+            map.structure == null -> com.music.bitchord.djmix.core.contracts.StructurePassOutcome.SKIPPED
+            effectivePartial -> com.music.bitchord.djmix.core.contracts.StructurePassOutcome.PARTIAL
+            else -> com.music.bitchord.djmix.core.contracts.StructurePassOutcome.COMPLETE
         }
+        return map.copy(
+            contentEndSec = if (fullTrackDurationSec > pcmDurationSec + 1.0) effectiveDuration else map.contentEndSec,
+            structurePass = com.music.bitchord.djmix.core.contracts.StructurePassWitness(
+                AutomixV2Structure.VERSION, inputFingerprint, outcome, 0,
+                (pcmDurationSec * 1000).toLong(), (effectiveDuration * 1000).toLong()),
+        )
     }
 
     /**

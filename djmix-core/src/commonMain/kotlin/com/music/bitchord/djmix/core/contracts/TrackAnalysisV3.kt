@@ -87,6 +87,20 @@ data class StemBarChroma(
  * into [TrackAnalysisV3] per ADR 0009.
  */
 @Serializable
+enum class StructurePassOutcome { COMPLETE, PARTIAL, SKIPPED, FAILED }
+
+/** Attests actual structure execution and source coverage, never scalar FULL or event count. */
+@Serializable
+data class StructurePassWitness(
+    val algorithmVersion: Int,
+    val inputFingerprint: String,
+    val outcome: StructurePassOutcome,
+    val coveredStartMs: Long,
+    val coveredEndMs: Long,
+    val sourceDurationMs: Long,
+)
+
+@Serializable
 data class SongStructureV3(
     val sections: List<StructureSectionV3> = emptyList(),
     val phrases: List<PhraseBoundaryV3> = emptyList(),
@@ -110,6 +124,7 @@ data class SongStructureV3(
      * [TrackAnalysisV3.downbeatsMs]", which is also what every row written before this field holds.
      */
     val barGridMs: List<Long> = emptyList(),
+    val structurePass: StructurePassWitness? = null,
 )
 
 /**

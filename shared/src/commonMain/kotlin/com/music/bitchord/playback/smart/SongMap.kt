@@ -122,6 +122,7 @@ data class SongMap(
     val structure: StructureResult? = null,
     /** Persisted structure evidence of a cache-restored map; null when [structure] (or nothing) describes it. */
     val storedStructure: StoredStructureEvidence? = null,
+    val structurePass: com.music.bitchord.djmix.core.contracts.StructurePassWitness? = null,
 ) {
     val barSec: Double get() = if (bpm > 1.0) beatsPerBar * 60.0 / bpm else 0.0
 

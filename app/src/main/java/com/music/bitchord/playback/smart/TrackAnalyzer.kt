@@ -334,6 +334,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
     private val results = ConcurrentHashMap<String, TrackAnalysis>()
     private val running = AnalysisWorkRegistry()
     private val transientRetries = AnalysisRetryGate()
+    private val structureAttempts = ConcurrentHashMap<String, String>()
     private val passAbort = ThreadLocal<() -> Boolean>()
     private val loopDecodeRecovery = LoopDecodeRecovery()
     @Volatile private var foregroundOccurrence: String? = null
@@ -488,7 +489,15 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                 storeBridge.triggerDjmixMigrationOnce()
                 ensureQueuePrepRegistered()
                 npuStemBridge.scheduleNpuBridgeSetupOnce()
-                if (hasUsableFull(trackId)) return@withTimeoutOrNull true
+                if (hasUsableFull(trackId)) {
+                    // Scalar readiness remains true while a missing structure pass is queued.
+                    val source = BackgroundTrackResolver(context, cache).resolve(trackId,
+                        sourceAnalysisUris[trackId] ?: analysisUris[trackId], results[trackId]?.duration)
+                    if (source != null) {
+                        request(trackId, source.uri, source.durationSeconds, backgroundActive = { !backgroundRefused() })
+                    }
+                    return@withTimeoutOrNull true
+                }
                 val source = BackgroundTrackResolver(context, cache).resolve(
                     trackId, sourceAnalysisUris[trackId] ?: analysisUris[trackId],
                     analysisDurations[trackId] ?: results[trackId]?.duration,
@@ -932,6 +941,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         cancelled.remove(trackId)
         renditionInputVersions.remove(trackId)
         forceRefresh.add(trackId)
+        structureAttempts.remove(trackId)
         runCatching { store.invalidate(trackId) }
         Log.i(TAG, "Invalidated cached analysis for $trackId (hadAnalysis=$hadAnalysis)")
         return true
@@ -1306,7 +1316,10 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             trackId in provisional -> usableComplete
             else -> !recorded.isUsable && untried
         }
-        if (recorded != null && !supersedable) {
+        val needsStructure = recorded?.isUsable == true && usableComplete &&
+            StructureRestorePolicy.needsEnrichment(PhraseMaps.get(trackId), (recorded.duration * 1000).toLong()) &&
+            structureAttempts[trackId] != retryKey
+        if (recorded != null && !supersedable && !needsStructure) {
             if (trackId in provisional && !usableComplete) requestHeadAsync(analysisUri)
             return
         }
@@ -1365,8 +1378,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                 // unless this track was invalidated, in which case the stored row is exactly what
                 // must not be restored again.
                 val refreshing = trackId in forceRefresh
-                if (!refreshing && storeBridge.restoreFromDjmixStore(trackId) &&
-                    (!requireFull || hasUsableFull(trackId))) return@execute
+                if (!refreshing) storeBridge.restoreFromDjmixStore(trackId)
                 if (!refreshing && !usableComplete && trackId !in provisional && !results.containsKey(trackId)) {
                     loadFromDisk(trackId)?.let {
                         if (results.putIfAbsent(trackId, it) == null) {
@@ -1377,6 +1389,33 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                 }
                 try {
                     val landed = results[trackId]
+                    if (!refreshing && landed?.isUsable == true && usableComplete &&
+                        StructureRestorePolicy.needsEnrichment(PhraseMaps.get(trackId), (landed.duration * 1000).toLong()) &&
+                        structureAttempts[trackId] != retryKey
+                    ) {
+                        val enriched = DjmixHeavyJobLock.withHeavyJobLock(abort) {
+                            wholeTrackPipeline.enrichRestoredStructure(trackId, analysisUri, landed) {
+                                AudioCriticalWindow.awaitIfCritical(abort)
+                                abort() || overheated
+                            }
+                        }
+                        val currentInput = if (local) analysisUri.toString() else cache.analysisSourceVersion(analysisUri)
+                        val currentCopy = headAnalyzer.copyToRead(trackId, analysisUri, landed.duration)
+                        val matchingCopy = enriched != null && currentCopy?.key == enriched.copyKey &&
+                            currentCopy.provenance.sourceHash == enriched.provenance.sourceHash
+                        if (!abort() && currentInput == inputVersion && analysisUris[trackId] == analysisUri && matchingCopy &&
+                            results[trackId] === landed && running.publishIfCurrent(work) {
+                                PhraseMaps.put(trackId, enriched!!.map)
+                            }) {
+                            structureAttempts[trackId] = retryKey // including capped partial/skipped: never tight-loop
+                            val provenance = enriched!!.provenance.copy(
+                                declaredModelVersions = landed.provenance?.declaredModelVersions.orEmpty())
+                            storeBridge.persistToDjmixStore(trackId, landed.copy(provenance = provenance))
+                            transientRetries.reset(trackId)
+                            emitUpdate(trackId)
+                        } else if (!abort()) transientRetries.failed(trackId, retryKey, elapsedNow())
+                        return@execute // Never broaden this missing-only pass into whole analysis.
+                    }
                     if (landed?.isUsable == true &&
                         ((!requireFull && !usableComplete) ||
                             (trackId !in provisional && (!requireFull || hasUsableFull(trackId))))
