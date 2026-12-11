@@ -4,6 +4,7 @@ import com.music.bitchord.playback.djmix.PreparedPair
 import com.music.bitchord.playback.djmix.StemWindowPlanner.Companion.sliceLoopRegion
 import com.music.bitchord.playback.djmix.StemWindowPlanner.Companion.sliceStemSet
 import com.music.bitchord.playback.loopmix.LoopRegion
+import com.music.bitchord.playback.smart.StemMath
 import com.music.bitchord.playback.smart.StemKind
 import com.music.bitchord.playback.smart.StemSet
 import java.io.Closeable
@@ -16,18 +17,21 @@ import kotlin.math.roundToLong
  * closing the last lease immediately reapplies it.
  */
 internal class CanonicalResourceCache(private val maxBytes: Long = 128L * 1024L * 1024L) {
-    private data class Key(val trackId: String, val sampleRate: Int, val startFrame: Long, val endFrame: Long, val stems: Boolean)
-    private class Entry(val key: Key, val value: Any, val bytes: Long, var pins: Int = 0)
+    private data class Key(val trackId: String, val sampleRate: Int, val startFrame: Long, val endFrame: Long, val stems: Boolean,
+        val kinds: Set<StemKind> = emptySet(), val dryFingerprint: Long? = null)
+    private class Entry(val key: Key, val value: Any, val bytes: Long, val dry: LoopRegion?, var pins: Int = 0)
     private val entries = LinkedHashMap<Key, Entry>(16, .75f, true)
     private var bytes = 0L
 
     private fun pcmKey(id: String, rate: Int, pcm: LoopRegion) = Key(id, rate,
         (pcm.start * rate).roundToLong(), (pcm.start * rate).roundToLong() + pcm.left.size, false)
-    private fun stemKey(id: String, stems: StemSet) = Key(id, stems.sampleRate,
+    private fun stemKey(id: String, stems: StemSet, dry: LoopRegion? = null) = Key(id, stems.sampleRate,
         (stems.regionStartSec * stems.sampleRate).roundToLong(),
-        (stems.regionStartSec * stems.sampleRate).roundToLong() + stems.frames, true)
+        (stems.regionStartSec * stems.sampleRate).roundToLong() + stems.frames, true,
+        stems.left.keys.intersect(stems.right.keys), dry?.let { StemMath.fingerprint(it.left, it.right) })
 
-    private fun retain(key: Key, value: Any, size: Long): Entry = entries[key] ?: Entry(key, value, size).also {
+    private fun retain(key: Key, value: Any, size: Long, dry: LoopRegion? = null): Entry =
+        entries[key] ?: Entry(key, value, size, dry).also {
         entries[key] = it
         bytes += size
     }
@@ -47,18 +51,37 @@ internal class CanonicalResourceCache(private val maxBytes: Long = 128L * 1024L 
         return sliceLoopRegion(entry.value as LoopRegion, rate, start, end)
     }
 
-    @Synchronized fun putStems(id: String, stems: StemSet) {
-        retain(stemKey(id, stems), stems, stemBytes(stems))
+    @Synchronized fun putStems(id: String, stems: StemSet, dry: LoopRegion? = null) {
+        if (dry != null && (dry.left.size != stems.frames || dry.right.size != stems.frames ||
+                (dry.start * stems.sampleRate).roundToLong() != (stems.regionStartSec * stems.sampleRate).roundToLong())) return
+        retain(stemKey(id, stems, dry), stems, stemBytes(stems) + (dry?.left?.size?.toLong() ?: 0L) * 8, dry)
         trim()
     }
 
-    @Synchronized fun stems(id: String, rate: Int, start: Double, end: Double): StemSet? {
+    /** Only a matching dry asset and a complete set can supply the requested stereo window. */
+    @Synchronized fun stems(id: String, rate: Int, dry: LoopRegion, requiredKinds: Collection<StemKind>): StemSet? {
+        if (rate <= 0 || !dry.start.isFinite() || dry.left.isEmpty() || dry.left.size != dry.right.size) return null
+        val start = (dry.start * rate).roundToLong()
+        val end = start + dry.left.size
         val entry = entries.values.firstOrNull { e ->
-            e.key.stems && e.key.trackId == id && e.key.sampleRate == rate &&
-                (e.value as StemSet).let { it.regionStartSec <= start + 1e-9 && it.regionStartSec + it.frames.toDouble() / rate >= end - 1e-9 }
+            val key = e.key
+            val stored = e.dry
+            if (!key.stems || key.trackId != id || key.sampleRate != rate || stored == null ||
+                key.startFrame > start || key.endFrame < end || !key.kinds.containsAll(requiredKinds)) false
+            else {
+                val set = e.value as StemSet
+                val offset = (start - key.startFrame).toInt()
+                requiredKinds.all { set.left[it]?.size == set.frames && set.right[it]?.size == set.frames } &&
+                    dry.left.indices.all { i -> dry.left[i].toRawBits() == stored.left[offset + i].toRawBits() &&
+                        dry.right[i].toRawBits() == stored.right[offset + i].toRawBits() }
+            }
         } ?: return null
         entries[entry.key]
-        return sliceStemSet(entry.value as StemSet, start, end)
+        return sliceStemSet(entry.value as StemSet, dry.start, dry.start + dry.left.size.toDouble() / rate)
+    }
+
+    @Synchronized fun mayHaveStems(id: String, rate: Int, kinds: Collection<StemKind>): Boolean = entries.values.any {
+        it.dry != null && it.key.trackId == id && it.key.sampleRate == rate && it.key.kinds.containsAll(kinds)
     }
 
     /** Zero-allocation stem containment probe; does not slice arrays or mutate LRU order. */
@@ -125,7 +148,7 @@ internal class CanonicalResourceCache(private val maxBytes: Long = 128L * 1024L 
         trim()
         // A geometry-keyed cache entry may still be Stage A. The admitted snapshot, not that
         // entry, owns the exact stem buffers for this build.
-        return Lease(outEntry.value as LoopRegion, inEntry.value as LoopRegion, pair.outStems, pair.inStems) {
+        return Lease(out, incoming, pair.outStems, pair.inStems) {
             synchronized(this) { pinned.forEach { it.pins-- }; trim() }
         }
     }

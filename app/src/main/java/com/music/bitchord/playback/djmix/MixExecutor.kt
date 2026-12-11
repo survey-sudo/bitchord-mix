@@ -88,6 +88,11 @@ interface MixDeckAdapter {
         error("Native floor preparation is not wired on this adapter")
     }
 
+    fun startStemRecovery(request: MixEffect.StartPrepare) = startPrepare(
+        request.pair, request.generation, request.djLevel, request.positionMs, request.minExitMs,
+        request.preferNoStemVariant, request.excludedRecipeIds,
+    )
+
     fun prepareRendererOffThread(planId: String, generation: Long, useNoStemVariant: Boolean)
 
     /**
@@ -448,6 +453,25 @@ class MixExecutor(
         return accepted
     }
 
+    internal fun publishRendererIfAccepted(event: MixEvent.RendererPrepared, publish: () -> Boolean): Boolean {
+        var accepted = false
+        dispatchWithPublication(event) { next, _ ->
+            val rendererPrepared = when (next) {
+                is MixState.Preparing -> next.rendererPrepared
+                is MixState.Moved -> next.rendererPrepared
+                is MixState.Ready -> next.rendererPrepared
+                is MixState.Armed -> next.rendererPrepared
+                is MixState.LastResort -> next.rendererPrepared
+                is MixState.Running -> true // clock-only last-resort may fire immediately
+                else -> false
+            }
+            accepted = rendererPrepared && next.generation == event.generation && next.plan?.planId == event.planId &&
+                (event.variantRevision == null || next.variantRevision == event.variantRevision) && publish()
+            accepted
+        }
+        return accepted
+    }
+
     internal fun publishHeroRendererIfAccepted(
         event: MixEvent.RendererPrepared,
         positionMs: Long,
@@ -622,7 +646,8 @@ class MixExecutor(
 
     private fun execute(effect: MixEffect) {
         when (effect) {
-            is MixEffect.StartPrepare -> if (effect.floorFrom != null) deckAdapter.startFloorPrepare(effect) else deckAdapter.startPrepare(
+            is MixEffect.StartPrepare -> if (effect.stemRecoveryFrom != null) deckAdapter.startStemRecovery(effect)
+                else if (effect.floorFrom != null) deckAdapter.startFloorPrepare(effect) else deckAdapter.startPrepare(
                 pair = effect.pair,
                 generation = effect.generation,
                 djLevel = effect.djLevel,

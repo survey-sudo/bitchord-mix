@@ -319,7 +319,15 @@ class PairPreparerTest {
 
     @Test
     fun nativeDryPlansBypassCatalogStemGatesButRealStemRequirementsRemainBinding() {
-        for ((native, needsStems) in listOf(true to false, false to false, true to true)) {
+        // The first case is a genuine native dry arrangement. The second is an independently
+        // selected dry alternative; it must not be represented as an F1 stemless rewrite.
+        // The last case deliberately returns a required-stem arrangement even though the input
+        // asks for dry work. That arrangement is not executable and must be refused.
+        for ((native, needsStems, recipeId) in listOf(
+            Triple(true, false, "F1"),
+            Triple(false, false, "S2"),
+            Triple(true, true, "F1"),
+        )) {
             val scheduler = TestCoroutineScheduler()
             val dispatcher = StandardTestDispatcher(scheduler)
             val scope = CoroutineScope(SupervisorJob() + dispatcher)
@@ -336,10 +344,11 @@ class PairPreparerTest {
                     assertFalse(input.stemsExpected)
                     assertTrue(input.preferNoStemVariant)
                     selected.set(true)
-                    val selection = selectedTestPlan(input, testPlan(), "F1")
+                    val selection = selectedTestPlan(input, testPlan(), recipeId)
                     selection.copy(transitionPlanV1 = selection.transitionPlanV1!!.let { v1 ->
                         v1.copy(recipeParams = if (native) mapOf("clubEngine" to 1.0) else emptyMap(),
-                            requiredStems = if (needsStems) v1.requiredStems else emptySet())
+                            requiredStems = if (needsStems) v1.requiredStems else emptySet(),
+                            hasNoStemVariant = if (needsStems) false else v1.hasNoStemVariant)
                     })
                 },
                 decodeRegion = ::decodedRegion,
@@ -349,12 +358,23 @@ class PairPreparerTest {
             )
             try {
                 preparer.trigger(PrepRequest(PrepTrack("A", 200.0), PrepTrack("B", 200.0), DjLevel.FESTIVAL, 10.0, 8_000))
-                val ready = AtomicReferenceLatch().await { preparer.state.value?.takeIf { it.state == PrepState.PREPARED } }
+                val terminal = AtomicReferenceLatch().await {
+                    preparer.state.value?.takeIf { it.state == PrepState.PREPARED || it.lastRefusalReason != null }
+                }
                 assertTrue(selected.get())
-                assertNotNull("native=$native needsStems=$needsStems", ready)
-                assertEquals("native=$native needsStems=$needsStems", !native || needsStems, ready!!.useNoStemVariant)
-                assertEquals(0L, ready.timings.stemMsOut)
-                assertEquals(0L, ready.timings.stemMsIn)
+                assertNotNull("native=$native needsStems=$needsStems recipe=$recipeId", terminal)
+                if (native && needsStems) {
+                    assertEquals("required stems cannot be rewritten as dry work", PrepState.IDLE, terminal!!.state)
+                    assertEquals("the selected stem arrangement remains identified", recipeId, terminal.transitionPlanV1?.recipeId)
+                    assertTrue("required stems must produce a typed refusal", terminal.lastRefusalReason != null)
+                    assertFalse("a refused stem arrangement must not claim a dry session", terminal.useNoStemVariant)
+                } else {
+                    assertEquals("native=$native needsStems=$needsStems recipe=$recipeId", PrepState.PREPARED, terminal!!.state)
+                    assertEquals("native=$native needsStems=$needsStems recipe=$recipeId", !native, terminal.useNoStemVariant)
+                    assertEquals(recipeId, terminal.transitionPlanV1?.recipeId)
+                    assertEquals(0L, terminal.timings.stemMsOut)
+                    assertEquals(0L, terminal.timings.stemMsIn)
+                }
             } finally {
                 preparer.release()
                 scope.cancel()

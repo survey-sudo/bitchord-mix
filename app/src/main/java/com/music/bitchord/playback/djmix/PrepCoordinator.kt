@@ -230,10 +230,16 @@ internal class PrepCoordinator(
                 request.minExitMs, true, request.excludedRecipeIds, request.floorFrom)
         }
 
+        override fun startStemRecovery(request: com.music.bitchord.djmix.core.machine.MixEffect.StartPrepare) {
+            startPrepareRequest(request.pair, request.generation, request.djLevel, request.positionMs,
+                request.minExitMs, request.preferNoStemVariant, request.excludedRecipeIds, request.floorFrom, request.stemRecoveryFrom)
+        }
+
         private fun startPrepareRequest(
             pair: PairKey, generation: Long, djLevel: CoreDjLevel, positionMs: Long,
             minExitMs: Long?, preferNoStemVariant: Boolean, excludedRecipeIds: Set<String>,
             floorFrom: TransitionPlanV1?,
+            stemRecoveryFrom: TransitionPlanV1? = null,
         ) {
             activeMachineGeneration = generation
             classicFallbackReason = ""
@@ -276,7 +282,8 @@ internal class PrepCoordinator(
                     machineGeneration = generation,
                     occurrenceToken = pair.occurrenceToken,
                     floorFrom = floorFrom,
-                    mixEnergy = floorFrom?.mixEnergy ?: baseReq.mixEnergy,
+                    stemRecoveryFrom = stemRecoveryFrom,
+                    mixEnergy = (floorFrom ?: stemRecoveryFrom)?.mixEnergy ?: baseReq.mixEnergy,
                 ),
                 force = true,
             )

@@ -49,12 +49,12 @@ object PairPlanner {
         val limit = maxCandidates.coerceIn(0, 3)
         if (limit == 0) return TransitionPortfolio(emptyList()) to ""
         val trace = PlanTrace()
-        val generated = ClubEnginePlanner.generateCandidates(request, catalog, trace)
-        val ranking = MaestroJointRanker.rankWithEvidence(request, generated.candidates, limit, trace)
-        val candidates = ranking?.withEvidence().orEmpty()
+        val pool = ClubEnginePlanner.candidatePool(request, catalog, trace)
+        val candidates = MaestroJointRanker.rankWithEvidence(pool.request, pool.candidates, limit, trace,
+            pool.counterfactual, pool.readinessLabel)?.withEvidence().orEmpty()
         val detail = trace.detail(request)
         val portfolio = if (candidates.isNotEmpty()) TransitionPortfolio(candidates)
-        else generated.copy(candidates = emptyList(), refusalDetail = generated.refusalDetail ?: detail)
+        else pool.generated.copy(candidates = emptyList(), refusalDetail = pool.generated.refusalDetail ?: detail)
         return portfolio to detail
     }
 
@@ -128,6 +128,7 @@ object PairPlanner {
                 "incomingHoldSec" to 0.0, "incomingBeatSec" to 60.0 / incoming.bpm),
             requiredStems = emptySet(), hasNoStemVariant = true, choreography = move.copy(blendTempoClock = tempoClock),
             acousticVerification = null, topScores = emptyList(), tasteAdjustment = 0.0,
+            candidateEvidence = null, attachedStems = null,
             outgoingPitchSemitones = 0, incomingPitchSemitones = 0, isFloor = true, isLastResort = false,
             placementReasons = listOf("floor_after:${anchor.recipeId}", "same_exit_and_entry"),
         )

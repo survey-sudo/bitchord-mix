@@ -301,25 +301,11 @@ internal class VisualFeedPublisher(private val host: VisualFeedPublisherHost) {
             (if (abs(inSemi) >= abs(outSemi)) inSemi else outSemi).toFloat()
         }
 
-        val stemsReadyInSnapshot = pairSnap != null && !usingNoStem && (
-            pairSnap.outStems != null ||
-                pairSnap.inStems != null ||
-                pairSnap.timings.stems > 0 ||
-                (ui.readiness.stemsRequired > 0 && ui.readiness.stemsReady >= ui.readiness.stemsRequired)
-            )
-        // What the built session attached decides; the plan's wish list never does.
-        val outStemsAttached = stemsReadyInSnapshot && (
-            pairSnap!!.outStems != null ||
-                canonicalScript?.stems?.any { it.deck == DeckTarget.OUT } == true ||
-                mPlan?.attachedStems?.any { it.deck == DeckTarget.OUT } == true ||
-                legacyScript?.outUsesStems == true
-            )
-        val inStemsAttached = stemsReadyInSnapshot && (
-            pairSnap!!.inStems != null ||
-                canonicalScript?.stems?.any { it.deck == DeckTarget.IN } == true ||
-                mPlan?.attachedStems?.any { it.deck == DeckTarget.IN } == true ||
-                legacyScript?.inUsesStems == true
-            )
+        val attached = mPlan?.attachedStems.orEmpty()
+        val outStemKinds = attached.count { it.deck == DeckTarget.OUT }
+        val inStemKinds = attached.count { it.deck == DeckTarget.IN }
+        val outStemsAttached = outStemKinds > 0
+        val inStemsAttached = inStemKinds > 0
         val stemActivityAvailable = outStemsAttached || inStemsAttached
 
         val overlapSec = (mPlan?.overlapDurationMs ?: 0L) / 1000.0
@@ -336,7 +322,7 @@ internal class VisualFeedPublisher(private val host: VisualFeedPublisherHost) {
                 deckTarget = DeckTarget.OUT,
                 script = canonicalScript,
                 legacyScript = legacyScript,
-                stemCount = pairSnap?.outStems?.stemCount ?: 4,
+                stemCount = outStemKinds,
                 mixSec = mixSec,
             )
         } else {
@@ -347,7 +333,7 @@ internal class VisualFeedPublisher(private val host: VisualFeedPublisherHost) {
                 deckTarget = DeckTarget.IN,
                 script = canonicalScript,
                 legacyScript = legacyScript,
-                stemCount = pairSnap?.inStems?.stemCount ?: 4,
+                stemCount = inStemKinds,
                 mixSec = mixSec,
             )
         } else {

@@ -93,6 +93,13 @@ class MixFlagSummaryTest {
         pillLabel = pill, automixEvents = events, meter = meter,
     )
 
+    @Test fun queuedStemWorkDoesNotDescribeTheDryRenderer() {
+        val queued = """{"ts":$fireTs,"ev":"mix.stems","trackId":"out","stage":"window","status":"computed","elapsedMs":900}"""
+        val summary = MixFlagSummary.build(input(events = nativeEvents + queued))
+        assertTrue(summary.contains("stems OUT: none attached"))
+        assertFalse(summary.contains("stems OUT: computed"))
+    }
+
     @Test
     fun tenMillisecondCutIsFlaggedAbruptAndGentleLanesAreNot() {
         val reports = MixFlagSummary.laneReports(script(), plan(), strikeMix = 16.0).associateBy { it.label }

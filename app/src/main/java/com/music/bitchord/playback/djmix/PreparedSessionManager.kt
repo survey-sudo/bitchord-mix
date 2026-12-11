@@ -11,7 +11,6 @@ import com.music.bitchord.playback.djmix.prep.performanceStamp
 import com.music.bitchord.playback.loopmix.LoopMixRenderer
 import com.music.bitchord.playback.loopmix.LoopMixSession
 import com.music.bitchord.playback.smart.LoopMix
-import com.music.bitchord.djmix.core.contracts.DeckStemRequirement
 import com.music.bitchord.djmix.core.contracts.FxCapability
 import com.music.bitchord.djmix.core.contracts.MixOutcome
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
@@ -159,24 +158,15 @@ internal class PreparedSessionManager(
         val verified = verifyNativePair(frozen, useNoStemVariant, shouldAbort = shouldAbort,
             onRejectedPlan = onRejectedPlan, onRefusal = onRefusal) ?: return null
         if (shouldAbort()) return null
-        return buildUncheckedSession(verified, useNoStemVariant, onRefusal, shouldAbort = shouldAbort)?.also {
-            // The built session, not the plan's wish list, says which stems this performance carries.
-            it.acousticVerifiedPlan = verified.transitionPlanV1?.copy(
-                attachedStems = attachedStemsOf(verified, it, useNoStemVariant),
-            )
+        val session = buildUncheckedSession(verified, useNoStemVariant, onRefusal, shouldAbort = shouldAbort) ?: return null
+        val plan = verified.transitionPlanV1
+        if (plan?.recipeParams?.get("clubEngine") == 1.0 && !session.attachedRenderStems.containsAll(plan.requiredStems)) {
+            closeSessionAsync(session)
+            onRefusal?.invoke("ranked_stems_not_attached")
+            return null
         }
-    }
-
-    /** Stems the built [session] really carries: its compiled script's, else the sets a legacy build was handed. */
-    internal fun attachedStemsOf(frozen: PreparedPair, session: LoopMixSession, useNoStemVariant: Boolean): Set<DeckStemRequirement> {
-        if (useNoStemVariant || session.canonicalNoStemVariant) return emptySet()
-        session.canonicalScript?.let { script -> return script.stems.map { DeckStemRequirement(it.deck, it.stem) }.toSet() }
-        fun kinds(deck: com.music.bitchord.djmix.core.contracts.DeckTarget, stems: StemSet?) = stems?.left?.keys.orEmpty().mapNotNull { kind ->
-            runCatching { com.music.bitchord.djmix.core.contracts.StemKind.valueOf(kind.name) }.getOrNull()
-                ?.let { DeckStemRequirement(deck, it) }
-        }
-        return (kinds(com.music.bitchord.djmix.core.contracts.DeckTarget.OUT, frozen.outStems) +
-            kinds(com.music.bitchord.djmix.core.contracts.DeckTarget.IN, frozen.inStems)).toSet()
+        session.acousticVerifiedPlan = plan?.copy(attachedStems = session.attachedRenderStems)
+        return session
     }
 
     /** Runs on Lane 0, before any renderer-ready event can be emitted. No envelope fallback. */
@@ -201,6 +191,7 @@ internal class PreparedSessionManager(
         // Which branch returned no probe: an empty report alone cannot say why nothing was measured.
         var emptyProbeBranch: String? = null
         val provider = nativeProbe ?: AcousticProbeProvider { _, candidate ->
+            emptyProbeBranch = null
             if (shouldAbort()) return@AcousticProbeProvider null.also { emptyProbeBranch = "shouldAbort" }
             val prepared = materializeCandidate(probeBase, candidate, useNoStemVariant, recompile = true)
                 ?: return@AcousticProbeProvider null.also { emptyProbeBranch = "materializeCandidate" }
@@ -250,11 +241,13 @@ internal class PreparedSessionManager(
      */
     private fun noProbeEvidence(plan: TransitionPlanV1, branch: String?): TransitionPlanV1 {
         val report = plan.acousticVerification ?: return plan
-        val note = report.probeNote?.takeIf { it.startsWith("no_probe:") } ?: return plan
-        val detailed = if (branch != null) "no_probe:$branch" else note
+        val note = report.probeNote ?: return plan
+        val prefix = note.substringBefore(':')
+        if (prefix !in setOf("no_probe", "repair_no_probe")) return plan
+        val detailed = if (branch != null) "$prefix:$branch" else note
         host.telemetryEvent("mix.probe.null", mapOf(
             "generation" to plan.generation, "planId" to plan.planId, "recipeId" to plan.recipeId,
-            "branch" to detailed.removePrefix("no_probe:"), "keptReportSource" to report.source.name,
+            "attempt" to prefix, "branch" to detailed.substringAfter(':'), "keptReportSource" to report.source.name,
             "keptReportVerdict" to report.verdict.name,
         ))
         return plan.copy(acousticVerification = report.copy(probeNote = detailed))
@@ -628,10 +621,15 @@ internal class PreparedSessionManager(
                     closeSessionAsync(session)
                     return
                 }
-            } else {
-                if (!host.stateFlow.compareAndSet(s, next)) continue
-                execution?.dispatch(event)
-            }
+            } else if (execution != null) {
+                if (!execution.publishRendererIfAccepted(event) {
+                        !work.cancelled && isCurrent(stamp) && host.stateFlow.compareAndSet(s, next)
+                    }) {
+                    if (host.stateFlow.value !== s && !work.cancelled && isCurrent(stamp)) continue
+                    closeSessionAsync(session)
+                    return
+                }
+            } else if (!host.stateFlow.compareAndSet(s, next)) continue
             published.set(true)
             host.onSessionPublished(next)
             if (s.preparedSession !== next.safeSession && s.preparedSession !== session) closeSessionAsync(s.preparedSession)

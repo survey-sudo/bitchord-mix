@@ -170,6 +170,7 @@ sealed interface MixState {
         /** Refused upgrade whose exit/cue the pending floor must preserve. */
         val floorFrom: TransitionPlanV1? = null,
         override val floorAttempted: Boolean = floorFrom != null || plan?.isFloor == true,
+        val stemRecoveryFrom: TransitionPlanV1? = null,
     ) : MixState {
         override val stateKind: MixStateKind get() = MixStateKind.PREPARING
 
@@ -518,6 +519,8 @@ sealed interface MixEvent {
     data class RegionsReady(
         val planId: String,
         val generation: Long,
+        val stemCacheMiss: Boolean = false,
+        val variantRevision: Long? = null,
     ) : MixEvent {
         override val eventKind: MixEventKind get() = MixEventKind.REGIONS_READY
     }
@@ -767,6 +770,8 @@ sealed interface MixEffect {
         val excludedRecipeIds: Set<String> = emptySet(),
         /** Re-freeze a dry floor at this plan's exact exit and incoming cue. */
         val floorFrom: TransitionPlanV1? = null,
+        /** Re-rank alternatives to this failed stem placement, with this anchor as the final floor. */
+        val stemRecoveryFrom: TransitionPlanV1? = null,
     ) : MixEffect
 
     /** Cancels in-flight preparation tasks belonging to [generation]. */

@@ -2391,8 +2391,12 @@ class PlaybackService : MediaLibraryService() {
             sungFor = { id -> crossfade?.lyricSpansFor(id) },
             canUseStems = { trackAnalyzer.canUseStems() },
             stemsEnabled = trackAnalyzer::stemsEnabled,
-            cachedStemProvider = { id -> trackAnalyzer.stemProviderFor(id, cachedOnly = true) },
-            cachedStemCoverage = { id, rate, start, end, fourStems -> trackAnalyzer.hasCachedStems(id, rate, start, end, fourStems) },
+            lookupAnalyzerStems = trackAnalyzer::lookupCachedStems,
+            mayHaveAnalyzerStems = trackAnalyzer::mayHaveCachedStems,
+            pcmAssetVersion = { track ->
+                val uri = (track.uri as? Uri) ?: track.mediaItem?.localConfiguration?.uri
+                uri?.let { trackAnalyzer.loopAssetVersion(track.id, it) }
+            },
             requestPairStemPrefetch = { request ->
                 for (track in listOf(request.outTrack, request.inTrack)) {
                     val uri = (track.uri as? Uri) ?: track.mediaItem?.let(::analysisUriForItem)

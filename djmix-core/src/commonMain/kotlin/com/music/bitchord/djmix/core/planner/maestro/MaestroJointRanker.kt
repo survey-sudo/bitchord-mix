@@ -56,6 +56,9 @@ internal object MaestroJointRanker {
             plans.map { it.copy(topScores = evidence.executable, candidateEvidence = evidence) }
     }
 
+    /** The comparison pool scored as if every stem move could play, kept only as evidence of what was given up. */
+    internal class Counterfactual(val request: PlannerRequest, val candidates: List<TransitionPlanV1>)
+
     /** [rankWithEvidence] without the evidence. */
     fun rank(request: PlannerRequest, candidates: List<TransitionPlanV1>, limit: Int,
         trace: PlanTrace? = null): List<TransitionPlanV1> = rankWithEvidence(request, candidates, limit, trace)?.plans.orEmpty()
@@ -63,12 +66,12 @@ internal object MaestroJointRanker {
     /**
      * [trace], when given, only records why a candidate was dropped; it never changes what is kept.
      *
-     * Candidates are scored with every stem move credited, then reduced to the arrangements that can
-     * execute: a stem move stays only when [PlannerRequest.stemReadiness] says its own stems are in
-     * hand. Both pools are returned as evidence.
+     * Candidates are scored, then reduced to the arrangements that can execute: a stem move stays only when
+     * [PlannerRequest.stemReadiness] says its own stems are in hand. [counterfactual] is scored apart (so it can
+     * never move a decision) to show what the stem-enabled pool would have chosen.
      */
     internal fun rankWithEvidence(request: PlannerRequest, candidates: List<TransitionPlanV1>, limit: Int,
-        trace: PlanTrace? = null): Ranking? {
+        trace: PlanTrace? = null, counterfactual: Counterfactual? = null, readinessLabel: String? = null): Ranking? {
         if (candidates.isEmpty() || limit <= 0) return null
         val recent = AcousticMixVerifier.recentSignatures(request)
         val ranked = scored(request, candidates, trace)
@@ -81,22 +84,29 @@ internal object MaestroJointRanker {
             if (!ok) trace?.reject(plan, "stems-not-ready")
             ok
         }
-        val distinct = executable.distinctBy { it.first.choreography?.technique?.signatureMove }
-        val bestFreshFit = distinct.filter { (plan, _) -> plan.choreography?.technique?.signatureMove !in recent }
-            .maxOfOrNull { it.second.fit } ?: Double.NEGATIVE_INFINITY
-        val kept = distinct.filterNot { (plan, candidateScore) ->
-            plan.choreography?.technique?.signatureMove in recent &&
-                candidateScore.fit - bestFreshFit <= VARIETY_SCORE_TOLERANCE
-        }.ifEmpty { distinct }.take(limit)
+        fun afterVariety(entries: List<Pair<TransitionPlanV1, CandidateScore>>): List<Pair<TransitionPlanV1, CandidateScore>> {
+            val distinct = entries.distinctBy { it.first.choreography?.technique?.signatureMove ?: it.first.recipeId }
+            val bestFreshFit = distinct.filter { (plan, _) -> plan.choreography?.technique?.signatureMove !in recent }
+                .maxOfOrNull { it.second.fit } ?: Double.NEGATIVE_INFINITY
+            return distinct.filterNot { (plan, score) ->
+                plan.choreography?.technique?.signatureMove in recent && score.fit - bestFreshFit <= VARIETY_SCORE_TOLERANCE
+            }.ifEmpty { distinct }
+        }
+        val finalRanking = afterVariety(executable)
+        val kept = finalRanking.take(limit)
         if (kept.isEmpty()) return null
-        fun summarise(entries: List<Pair<TransitionPlanV1, CandidateScore>>) = entries
+        fun summarise(entries: List<Pair<TransitionPlanV1, CandidateScore>>, ready: (TransitionPlanV1) -> Boolean?) = entries
             .distinctBy { it.first.choreography?.technique?.signatureMove ?: it.first.recipeId }
-            .take(3).map { (plan, score) -> summary(plan, score, readyByPlan[plan]) }
+            .take(3).map { (plan, score) -> summary(plan, score, ready(plan)) }
+        // What was assumed: the stem-enabled pool when one was set aside, else the pool that was ranked.
+        val assumedRanked = counterfactual?.let { scored(it.request, it.candidates) } ?: ranked
+        val assumedReady = counterfactual?.request?.stemReadiness ?: readiness
         return Ranking(kept.map { it.first }, CandidateEvidence(
-            assumed = summarise(ranked),
-            executable = summarise(executable),
+            assumed = summarise(afterVariety(assumedRanked)) { plan -> assumedReady?.takeIf { needsStems(plan) }?.ready(plan) },
+            // The chosen move leads: this is the pool after the variety filter, not before it.
+            executable = summarise(finalRanking) { plan -> readyByPlan[plan] },
             bestStemless = ranked.firstOrNull { !needsStems(it.first) }?.let { (plan, score) -> summary(plan, score, null) },
-            stemReadiness = if (readiness == null) "assumed" else "exact",
+            stemReadiness = readinessLabel ?: if (readiness == null) "assumed" else "exact",
         ))
     }
 
@@ -127,6 +137,7 @@ internal object MaestroJointRanker {
         val admitted = candidates.asSequence()
             .filter { plan ->
                 val dropped = if (plan.recipeId in request.excludedRecipeIds) "excluded" else
+                    if (plan.planId in request.excludedPlanIds) "failed-before" else
                     ForbiddenFxGuard.transitionRefusal(plan.recipeId, plan.choreography?.technique)
                         ?.let { "guard:" + it.substringBefore(':') }
                 if (dropped != null) trace?.reject(plan, dropped)

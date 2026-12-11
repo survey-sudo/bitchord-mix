@@ -104,6 +104,18 @@ class StemSeparator(
             ?.takeIf { !requireFourStems || it.stemCount >= 4 }
     }
 
+    fun lookupCached(trackId: String, left: FloatArray, right: FloatArray, rate: Int, start: Double,
+        kinds: Collection<StemKind>): StemSet? = if (!AutomixV2Stems.enabled) null else
+        lookup(trackId, left, right, rate, start, allowTwoStem = true, requiredKinds = kinds)
+
+    fun mayHaveCachedStems(trackId: String, rate: Int, kinds: Collection<StemKind>): Boolean {
+        if (!AutomixV2Stems.enabled) return false
+        val tag = if (fourStemAllowed()) runCatching { engine()?.tag }.getOrNull() else null
+        return (tag != null && cache.mayHaveWindow(trackId, tag, rate)) ||
+            (kinds.none { it == StemKind.DRUMS || it == StemKind.BASS } && AutomixV2Stems.legacyFallbackEnabled &&
+                cache.mayHaveWindow(trackId, LEGACY_TAG, rate))
+    }
+
     /** Geometry-only planning hint; cachedOnly validates dry alignment before any stem is attached. */
     fun hasCachedCoverage(
         trackId: String,
@@ -187,17 +199,18 @@ class StemSeparator(
     fun fourStemAllowed(): Boolean =
         AutomixV2Stems.fourStemEnabled && fourStemFailures < MAX_FOUR_STEM_FAILURES
 
-    private fun lookup(id: String, left: FloatArray, right: FloatArray, rate: Int, start: Double, allowTwoStem: Boolean = false): StemSet? {
+    private fun lookup(id: String, left: FloatArray, right: FloatArray, rate: Int, start: Double, allowTwoStem: Boolean = false,
+        requiredKinds: Collection<StemKind> = emptyList()): StemSet? {
         if (fourStemAllowed()) {
             val tag = runCatching { engine()?.tag }.getOrNull()
             if (tag != null) {
-                cache.lookup(id, tag, left, right, rate, start)?.let { return it }
+                cache.lookup(id, tag, left, right, rate, start, requiredKinds)?.let { return it }
                 // A 4-stem model is installed: a cached 2-stem result is not good enough to skip it.
                 if (!allowTwoStem) return null
             }
         }
         if (!AutomixV2Stems.legacyFallbackEnabled) return null
-        return cache.lookup(id, LEGACY_TAG, left, right, rate, start)
+        return cache.lookup(id, LEGACY_TAG, left, right, rate, start, requiredKinds)
     }
 
     private fun compute(

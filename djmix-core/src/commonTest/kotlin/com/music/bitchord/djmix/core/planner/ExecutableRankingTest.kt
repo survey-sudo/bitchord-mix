@@ -116,6 +116,39 @@ class ExecutableRankingTest {
         assertEquals("no_probe:provider_returned_null", report.probeNote)
     }
 
+    @Test fun dryPortfolioDoesNotDependOnAnUnrelatedCacheHitAndRetainsTheCounterfactual() {
+        val wet = vocalRequest(nothingReady)
+        val cold = wet.copy(stemsExpected = false, preferNoStemVariant = true)
+        val a = assertNotNull(PairPlanner.planPortfolio(cold).winner)
+        val b = assertNotNull(PairPlanner.planPortfolio(wet).winner)
+        assertEquals(a.copy(candidateEvidence = null), b.copy(candidateEvidence = null))
+        val evidence = assertNotNull(a.candidateEvidence)
+        assertEquals("exact", evidence.stemReadiness)
+        assertTrue(evidence.assumed.any { it.needsStems && it.stemsReady == false })
+        assertEquals(a.choreography?.technique?.name, evidence.executable.first().technique)
+    }
+
+    @Test fun exactExclusionDoesNotKillOtherPlacementsOrTheDryArrangement() {
+        val (bed, dry) = candidates()
+        val alternative = bed.copy(planId = "other-placement", overlapDurationMs = bed.overlapDurationMs + 1000)
+        val ranked = MaestroJointRanker.rank(vocalRequest(everythingReady).copy(excludedPlanIds = setOf(bed.planId)),
+            listOf(bed, alternative, dry), 3)
+        assertTrue(ranked.any { it.planId == alternative.planId })
+        assertTrue(ranked.any { it.planId == dry.planId })
+        assertTrue(ranked.none { it.planId == bed.planId })
+    }
+
+    @Test fun aNullInitialProbeCannotInheritAnOldNativePass() {
+        val (_, dry) = candidates()
+        val native = AcousticVerificationReport(AcousticGate.entries.associateWith { true }, mapOf("truePeakDbtp" to -1.1),
+            source = AcousticProbeSource.NATIVE_PCM, verdict = AcousticVerdict.PASSED)
+        val outcome = AcousticMixVerifier.verifyWithRepair(vocalRequest(null), dry.copy(acousticVerification = native)) { _, _ -> null }
+        val report = assertNotNull(outcome.acousticVerification)
+        assertFalse(report.passed)
+        assertEquals(AcousticVerdict.NO_PROBE, report.verdict)
+        assertEquals("no_probe:provider_returned_null", report.probeNote)
+    }
+
     // ---- fixtures -------------------------------------------------------------------------------------
 
     /** The instrumental-bed candidate (needs A's vocal split) and a plan that needs no stems at all. */

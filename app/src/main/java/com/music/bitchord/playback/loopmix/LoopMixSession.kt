@@ -111,6 +111,8 @@ class LoopMixSession private constructor(
         private set
 
     /** Native probe and repairs for this exact prepared execution; set before publication. */
+    internal var attachedRenderStems: Set<com.music.bitchord.djmix.core.contracts.DeckStemRequirement> = emptySet()
+        private set
     var acousticVerifiedPlan: TransitionPlanV1? = null
         internal set
 
@@ -867,6 +869,9 @@ class LoopMixSession private constructor(
                 if (needsOut) v2OutStems = ChoreoRendererBridge.attachStems(renderer, LoopMixRenderer.OUT, preparedOutStems)
                 if (needsIn) v2InStems = ChoreoRendererBridge.attachStems(renderer, LoopMixRenderer.IN, preparedInStems)
                 if ((needsOut && !v2OutStems) || (needsIn && !v2InStems)) {
+                    if (canonicalPlan?.recipeParams?.get("clubEngine") == 1.0 && canonicalPlan.requiredStems.isNotEmpty()) {
+                        return refuse("ranked_stems_not_attached")
+                    }
                     if (!v2OutStems) ChoreoRendererBridge.detachStems(renderer, LoopMixRenderer.OUT)
                     if (!v2InStems) ChoreoRendererBridge.detachStems(renderer, LoopMixRenderer.IN)
                     val survivingStems = canonical.script.stems.filter {
@@ -1294,6 +1299,9 @@ class LoopMixSession private constructor(
                     it.choreoRecipeName = canonical.recipe.name
                     it.choreoFxNames = ChoreoScriptBuilder.canonicalFxNames(canonical.script)
                     it.choreoFxCount = it.choreoFxNames.size
+                    it.attachedRenderStems = canonical.script.stems.map { ref ->
+                        com.music.bitchord.djmix.core.contracts.DeckStemRequirement(ref.deck, ref.stem)
+                    }.toSet()
                     it.choreoStemsUsed = canonical.script.stems.groupBy { stem -> stem.deck }
                         .values.maxOfOrNull { stems -> stems.size } ?: 0
                     it.choreoLevel = requireNotNull(canonicalPlan).djLevel.name
@@ -1307,6 +1315,15 @@ class LoopMixSession private constructor(
                     it.choreoFxNames = (v2Final.outFx.activeFxNames + v2Final.inFx.activeFxNames).distinct()
                     val attachedOut = if (v2OutStems) v2?.outStems?.stemCount ?: 0 else 0
                     val attachedIn = if (v2InStems) v2?.inStems?.stemCount ?: 0 else 0
+                    fun attached(deck: com.music.bitchord.djmix.core.contracts.DeckTarget,
+                        count: Int): List<com.music.bitchord.djmix.core.contracts.DeckStemRequirement> {
+                        if (count == 0) return emptyList()
+                        return com.music.bitchord.djmix.core.contracts.StemKind.entries.filter { kind ->
+                            count >= 4 || kind.name in setOf("VOCALS", "OTHER")
+                        }.map { kind -> com.music.bitchord.djmix.core.contracts.DeckStemRequirement(deck, kind) }
+                    }
+                    it.attachedRenderStems = (attached(com.music.bitchord.djmix.core.contracts.DeckTarget.OUT, attachedOut) +
+                        attached(com.music.bitchord.djmix.core.contracts.DeckTarget.IN, attachedIn)).toSet()
                     it.choreoStemsUsed = maxOf(attachedOut, attachedIn)
                     it.choreoLevel = v2Final.level.name
                     it.choreoTopCandidates = v2Final.topCandidates.map { cand ->

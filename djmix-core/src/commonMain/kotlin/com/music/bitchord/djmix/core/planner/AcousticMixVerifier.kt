@@ -611,9 +611,12 @@ object AcousticMixVerifier {
         // is not evidence that the output which will play has been repaired.
         val report = verify(request, plan, provider)
         // An empty probe says nothing about the audio. Keep the report the planner already holds, labelled
-        // with why the probe was empty, instead of overwriting measured-or-simulated evidence with NO_PROBE.
+        // with why the probe was empty, instead of overwriting simulated evidence with NO_PROBE. A prior native verdict cannot
+        // speak for this build: it may have different PCM, stems, or a different script.
         if (report.verdict == AcousticVerdict.NO_PROBE) {
-            val held = plan.acousticVerification?.takeIf { it.verdict != AcousticVerdict.NO_PROBE }
+            val held = plan.acousticVerification?.takeIf {
+                it.source == AcousticProbeSource.ENVELOPE_SIMULATION && it.verdict != AcousticVerdict.NO_PROBE
+            }
             return plan.copy(acousticVerification = held?.copy(probeNote = report.probeNote) ?: report)
         }
         val move = plan.choreography ?: return plan.copy(acousticVerification = report)
@@ -632,7 +635,9 @@ object AcousticMixVerifier {
         // candidate. Never attach an old safe report to unmeasured new gains.
         if (final == null || final.source != AcousticProbeSource.NATIVE_PCM || final.verdict == AcousticVerdict.NO_PROBE ||
             AcousticGate.G4_ENERGY in final.unavailableEvidence) return plan.copy(acousticVerification = report.copy(
-            repairPasses = 1, repairsApplied = listOf("Calibration discarded: final native probe unavailable")))
+            repairPasses = 1, repairsApplied = listOf("Calibration discarded: final native probe unavailable"),
+            probeNote = "repair_no_probe:" + (final?.probeNote?.removePrefix("no_probe:")
+                ?: if (final == null) "provider_exception" else "no_native_energy_evidence")))
         return calibrated.copy(acousticVerification = final.copy(
             repairsApplied = listOf("Native arrival-source deck trim and bounded ENERGY_GAIN; final PCM remeasured"),
             repairPasses = 1,

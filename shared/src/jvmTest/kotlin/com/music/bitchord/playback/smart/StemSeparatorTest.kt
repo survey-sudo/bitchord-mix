@@ -227,6 +227,22 @@ class StemSeparatorTest {
     }
 
     @Test
+    fun cacheRejectsSameTrackAndBoundsWithADifferentRightChannelInMemoryAndOnDisk() {
+        val engine = FakeEngine(modelRate = 8_000)
+        val warm = newSeparator(engine, FakeLegacy())
+        val (left, right) = region(3.0, 8_000)
+        val (_, changedRight) = region(3.0, 8_000, phase = 1.1)
+        assertNotNull(warm.forTrack("stereo").separate(left, right, 8_000, 10.0))
+        val cold = newSeparator(engine, FakeLegacy())
+        for (separator in listOf(warm, cold)) {
+            assertTrue(separator.mayHaveCachedStems("stereo", 8_000, StemKind.entries))
+            assertNull(separator.lookupCached("stereo", left, changedRight, 8_000, 10.0, StemKind.entries))
+            assertNotNull(separator.lookupCached("stereo", left, right, 8_000, 10.0, StemKind.entries))
+        }
+        assertEquals(1, engine.calls, "cache-only lookup never starts inference")
+    }
+
+    @Test
     fun diskCacheSurvivesANewProcessAndStaysExactlyConsistent() {
         val (l, r) = region(4.0, 8_000)
         val firstEngine = FakeEngine(modelRate = 8_000)

@@ -1,5 +1,6 @@
 package com.music.bitchord.playback.djmix
 
+import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.djmix.core.contracts.MixEnergyMode
 import com.music.bitchord.djmix.core.contracts.AutoMixEnergyDecision
@@ -252,6 +253,7 @@ data class PrepRequest(
     val energyMode: MixEnergyMode = MixEnergyMode.MANUAL,
     val autoEnergyDecision: AutoMixEnergyDecision? = null,
     val floorFrom: TransitionPlanV1? = null,
+    val stemRecoveryFrom: TransitionPlanV1? = null,
 )
 
 private fun executionDescriptor(pair: PreparedPair, plan: TransitionPlanV1?) = describeCommitted(
@@ -264,11 +266,6 @@ private fun executionDescriptor(pair: PreparedPair, plan: TransitionPlanV1?) = d
         },
         usingNoStemVariant = pair.useNoStemVariant || pair.preparedSessionNoStem,
         rendererTier = pair.rendererTier,
-        stemCount = when {
-            pair.rendererTier == RendererTier.SAFE_TIER0 || pair.useNoStemVariant || pair.preparedSessionNoStem -> 0
-            pair.timings.stems > 0 -> pair.timings.stems
-            else -> null
-        },
         attachedStemKinds = plan.attachedStemKinds(),
         plannedStemKinds = plan.plannedStemKinds(),
         overlapMs = plan?.overlapDurationMs ?: -1L,
@@ -307,6 +304,8 @@ data class PreparedPair(
     val inStems: StemSet? = null,
     val outRegion: LoopRegion? = null,
     val inRegion: LoopRegion? = null,
+    val outPcmVersion: String? = null,
+    val inPcmVersion: String? = null,
     val sampleRate: Int = 48_000,
     val outAnalysis: TrackAnalysis? = null,
     val inAnalysis: TrackAnalysis? = null,
@@ -483,6 +482,9 @@ class PairPreparer(
     private val cachedStemProvider: (String) -> com.music.bitchord.playback.smart.StemProvider? = { null },
     private val cachedStemCoverage: (String, Int, Double, Double, Boolean) -> Boolean = { _, _, _, _, _ -> false },
     private val requestPairStemPrefetch: (PrepRequest) -> Unit = {},
+    private val lookupAnalyzerStems: ((String, LoopRegion, Int, Collection<StemKind>) -> StemSet?)? = null,
+    private val mayHaveAnalyzerStems: ((String, String, Int, Collection<StemKind>) -> Boolean)? = null,
+    private val pcmAssetVersion: (PrepTrack) -> String? = { it.uri?.toString() ?: it.id },
 ) {
     private val _state = MutableStateFlow<PreparedPair?>(null)
     val state: StateFlow<PreparedPair?> = _state.asStateFlow()
@@ -519,6 +521,8 @@ class PairPreparer(
     private val pinnedRecipeId = AtomicReference("")
     /** Tracks already re-analysed because no plan could be placed from the stored analysis. */
     private val reanalyzedTracks = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    /** Only the one current stem-recovery request may retain the original PCM for its final floor. */
+    @Volatile private var retainedStemAnchor: PreparedPair? = null
     @Volatile private var activeGeneration: Long = 0L
     @Volatile private var generationStartedElapsedMs: Long = 0L
     @Volatile private var released = false
@@ -542,6 +546,24 @@ class PairPreparer(
         retainedMixOwner?.retainPreparedPairAsync(pair, retainedPlayerEpoch)
     }
 
+    /** Log windows only after that exact renderer (including a hero) won publication. */
+    private fun recordAcceptedStemWindows(pair: PreparedPair) {
+        val plan = pair.preparedSession?.acousticVerifiedPlan ?: return
+        val kinds = plan.attachedStems?.takeIf { it.isNotEmpty() } ?: return
+        fun window(deck: DeckTarget, id: String, from: Double?, to: Double?, stemMs: Long): String? {
+            val attached = kinds.filter { it.deck == deck }.map { it.stem.name }.sorted()
+            if (attached.isEmpty() || from == null || to == null) return null
+            val origin = if (pair.cachedHeroInputs) "late_cache" else if (stemMs > 0L) "computed" else "cache"
+            return "$id@$from-$to kinds=${attached.joinToString(",")} origin=$origin"
+        }
+        telemetryEvent("mix.stems.consumed", mapOf(
+            "generation" to plan.generation, "planId" to plan.planId, "recipeId" to plan.recipeId,
+            "technique" to plan.choreography?.technique?.name,
+            "out" to window(DeckTarget.OUT, pair.outId, pair.outStemWindowStartSec, pair.outStemWindowEndSec, pair.timings.stemMsOut),
+            "in" to window(DeckTarget.IN, pair.inId, pair.inStemWindowStartSec, pair.inStemWindowEndSec, pair.timings.stemMsIn),
+        ))
+    }
+
     // Lane 0 session assembly owns LoopMixRenderer.acousticProbeProvider and
     // the three-pass native repair gate before READY_SAFE / READY_HERO.
     private val canonicalResources = CanonicalResourceCache()
@@ -553,7 +575,8 @@ class PairPreparer(
             override val publicationDispatcher: CoroutineDispatcher get() = mainDispatcher
             override fun isReleased(): Boolean = released
             override fun currentGeneration(): Long = generation.get()
-            override fun awaitPrepThermalBudget(gen: Long): Boolean = this@PairPreparer.awaitThermalBudget(gen)
+            override fun awaitPrepThermalBudget(gen: Long): Boolean = this@PairPreparer.awaitThermalBudget(gen) ||
+                (mayRecoverAtSevere(gen) && _state.value?.useNoStemVariant == true)
             override fun nowMs(): Long = this@PairPreparer.nowMs()
             override fun mixExecutor(): MixExecutor? = mixExecutor
             override fun inLevel(outId: String, inId: String): Float = inLevelProvider(outId, inId)
@@ -562,6 +585,8 @@ class PairPreparer(
                 this@PairPreparer.publishIfCurrent(gen, transform)
             }
             override fun onSessionPublished(pair: PreparedPair) {
+                if (activeRequest?.machineGeneration == pair.generation) retainedStemAnchor = null
+                recordAcceptedStemWindows(pair)
                 retainAcceptedPair(pair)
                 warmVerifiedPortfolio(pair)
             }
@@ -616,13 +641,15 @@ class PairPreparer(
             inA: TrackAnalysis,
             script: ChoreoScript?,
         ): TransitionPlanV1? = this@PairPreparer.resolveTransitionPlanV1(selected, request, gen, outA, inA, script)
+        override fun pcmVersion(track: PrepTrack): String? = pcmAssetVersion(track)
         override fun decodeRegion(track: PrepTrack, fromSec: Double, toSec: Double, sampleRate: Int): LoopRegion? =
-            // A required pair decode outranks background stem separation: the stem scheduler admits no
-            // new window while this runs (see PrepPriority).
             PrepPriority.decoding {
-                canonicalResources.pcm(track.id, sampleRate, fromSec, toSec)
+                val version = pcmVersion(track)
+                val key = version?.let { "${track.id}|$it" }
+                key?.let { canonicalResources.pcm(it, sampleRate, fromSec, toSec) }
                     ?: this@PairPreparer.decodeRegion(track, fromSec, toSec, sampleRate)?.also {
-                        canonicalResources.putPcm(track.id, sampleRate, it)
+                        if (key != null && version == pcmVersion(track) &&
+                            (lookupAnalyzerStems == null || it.assetVersion == version)) canonicalResources.putPcm(key, sampleRate, it)
                     }
             }
         override fun separateStems(
@@ -632,18 +659,27 @@ class PairPreparer(
             sampleRate: Int,
             regionStartSec: Double,
             shouldAbort: () -> Boolean,
-        ): StemSet? = canonicalResources.stems(trackId, sampleRate, regionStartSec, regionStartSec + left.size.toDouble() / sampleRate)
-            ?: this@PairPreparer.separateStems(trackId, left, right, sampleRate, regionStartSec, shouldAbort)?.also {
-                canonicalResources.putStems(trackId, it)
+        ): StemSet? {
+            val dry = LoopRegion(left, right, regionStartSec)
+            return canonicalResources.stems(trackId, sampleRate, dry, emptyList())
+                ?: this@PairPreparer.separateStems(trackId, left, right, sampleRate, regionStartSec, shouldAbort)?.also {
+                    canonicalResources.putStems(trackId, it, dry)
+                }
+        }
+        override fun lookupStems(id: String, dry: LoopRegion, rate: Int, kinds: Collection<StemKind>): StemSet? =
+            lookupExactStems(id, dry, rate, kinds)
+        override fun mayHaveStems(track: PrepTrack, analysis: TrackAnalysis, outgoing: Boolean,
+            rate: Int, kinds: Collection<StemKind>): Boolean {
+            if (canonicalResources.mayHaveStems(track.id, rate, kinds)) return true
+            val production = mayHaveAnalyzerStems
+            if (production != null) return pcmVersion(track)?.let { production(track.id, it, rate, kinds) } == true
+            val coarseCoverage: (String, Int, Double, Double) -> Boolean = { id, sr, from, to ->
+                cachedStemCoverage(id, sr, from, to, kinds.any { it == StemKind.DRUMS || it == StemKind.BASS })
             }
-        // P1 #8: cache-only (no inference). Validated coverage for exact required
-        // windows is counted by StemWindowPlanner before the CPU compute gate.
-        override fun cachedStems(trackId: String, sampleRate: Int, startSec: Double, endSec: Double): StemSet? =
-            cachedStemsFor(trackId, sampleRate, startSec, endSec)
-        override fun hasCachedStems(trackId: String, sampleRate: Int, startSec: Double, endSec: Double): Boolean =
-            hasCachedStemsFor(trackId, sampleRate, startSec, endSec)
-        override fun hasCachedStemKinds(trackId: String, sampleRate: Int, startSec: Double, endSec: Double, kinds: Collection<StemKind>): Boolean =
-            this@PairPreparer.hasCachedStemKinds(trackId, sampleRate, startSec, endSec, kinds)
+            return StemWindowPlanner.hasCachedCoverage(
+                coarseCoverage, track.id, rate, analysis.duration, analysis, outgoing,
+            )
+        }
         override fun publishIfCurrent(gen: Long, transform: (PreparedPair) -> PreparedPair) {
             this@PairPreparer.publishIfCurrent(gen, transform)
         }
@@ -818,7 +854,7 @@ class PairPreparer(
         refusedRequest = null
         activeGeneration = gen
         setAnalysisPair(outId, inId, request.occurrenceToken)
-        if (request.floorFrom == null) requestPairStemPrefetch(request)
+        if (request.floorFrom == null && request.stemRecoveryFrom == null) requestPairStemPrefetch(request)
 
         val initialTimings = PairTimings(
             outId = outId,
@@ -827,6 +863,12 @@ class PairPreparer(
             level = request.djLevel.name,
         )
         val previous = _state.value
+        val recovery = request.stemRecoveryFrom
+        if (recovery == null) retainedStemAnchor = null
+        else if (previous?.transitionPlanV1?.planId == recovery.planId && previous.generation == recovery.generation) {
+            retainedStemAnchor = previous.copy(preparedSession = null, safeSession = null, outStems = null, inStems = null)
+        }
+        val preparationInputs = if (request.floorFrom != null && recovery != null) retainedStemAnchor ?: previous else previous
         clearVerifiedPortfolio()
         sessionManager.retirePreparedPair(previous)
         val retained = if (request.energyMode == MixEnergyMode.AUTO && request.autoEnergyDecision == null) emptyList()
@@ -858,7 +900,7 @@ class PairPreparer(
 
         runCatching {
             executor.execute {
-                executePipeline(gen, request, initialTimings, reuseFrom = previous)
+                executePipeline(gen, request, initialTimings, reuseFrom = preparationInputs)
             }
         }.onFailure {
             abandonPreparation(gen, request, RefusalReason.WAITING_ON_ANALYSIS, "prep_executor_unavailable", FailureKind.ANALYSIS_ERROR)
@@ -1034,7 +1076,7 @@ class PairPreparer(
                     excludedRecipeIds = excludedCodes,
                     preferNoStemVariant = !liveStemsExpected(request),
                     stemsExpected = liveStemsExpected(request),
-                    stemReadiness = if (liveStemsExpected(request)) stemReadinessFor(request) else null,
+                    stemReadiness = stemReadinessFor(request, current),
                     tasteWeights = plannerWeightsFor(request.outTrack.id, outA, request.inTrack.id, inA),
                     lyricsOut = request.lyricsOut.toCoreLyricSpans(),
                     lyricsIn = request.lyricsIn.toCoreLyricSpans(),
@@ -1120,7 +1162,11 @@ class PairPreparer(
         val materialized = sessionManager.materializeCandidate(
             base.copy(transitionPlanV1 = candidate, preparedSession = null, safeSession = null), candidate, noStem, recompile = true,
         ) ?: return null
-        val session = sessionManager.buildShadowSession(materialized, noStem) ?: return null
+        val executable = if (candidate.recipeParams["clubEngine"] == 1.0 && candidate.requiredStems.isNotEmpty()) {
+            if (noStem) return null
+            StemWindowPlanner.attachFrozenCache(materialized, ::lookupExactStems) ?: return null
+        } else materialized
+        val session = sessionManager.buildShadowSession(executable, noStem) ?: return null
         val report = session.acousticVerifiedPlan?.acousticVerification
         // vc110: a portfolio alternative is admitted on the same rule as the winner —
         // measured safety only, never a soft gate or missing evidence.
@@ -1128,7 +1174,7 @@ class PairPreparer(
             sessionManager.closeSessionAsync(session)
             return null
         }
-        return materialized.withPreparedSession(session, noStem).copy(state = PrepState.PREPARED,
+        return executable.withPreparedSession(session, noStem).copy(state = PrepState.PREPARED,
             rendererTier = if (noStem) RendererTier.SAFE_TIER0 else RendererTier.HERO_TIER1)
     }
 
@@ -1242,7 +1288,7 @@ class PairPreparer(
                     excludedRecipeIds = request.excludedRecipeIds + request.excludedRecipes.map { it.code },
                     preferNoStemVariant = !liveStemsExpected(request),
                     stemsExpected = liveStemsExpected(request),
-                    stemReadiness = if (liveStemsExpected(request)) stemReadinessFor(request) else null,
+                    stemReadiness = stemReadinessFor(request, pair),
                     tasteWeights = plannerWeightsFor(request.outTrack.id, outA, request.inTrack.id, inA),
                     lyricsOut = request.lyricsOut.toCoreLyricSpans(),
                     lyricsIn = request.lyricsIn.toCoreLyricSpans(),
@@ -1642,79 +1688,38 @@ class PairPreparer(
         }
     }
 
-    private fun hasCachedStemsFor(id: String, rate: Int, start: Double, end: Double): Boolean =
-        stemsEnabled() && (canonicalResources.hasStems(id, rate, start, end) || cachedStemCoverage(id, rate, start, end, false))
-
-    /**
-     * Whether every one of [kinds] is cached for the whole of [start..end]. A two-stem result carries vocals
-     * and the residual only; drums or bass need the four-stem model's windows (the queue lane's Stage B).
-     */
-    private fun hasCachedStemKinds(id: String, rate: Int, start: Double, end: Double, kinds: Collection<StemKind>): Boolean {
-        if (!stemsEnabled() || kinds.isEmpty()) return false
-        val needsFour = kinds.any { it == StemKind.DRUMS || it == StemKind.BASS }
-        return canonicalResources.hasStems(id, rate, start, end, kinds) || cachedStemCoverage(id, rate, start, end, needsFour)
-    }
-
-    /** The check a candidate's own stems are ranked on: exact kinds, its own windows, its own tracks. */
-    private fun stemReadinessFor(request: PrepRequest): StemReadiness = StemWindowPlanner.stemReadiness(
-        sampleRate = request.sampleRate.coerceAtLeast(1),
-        durationSecOf = { id ->
-            val track = if (id == request.outTrack.id) request.outTrack else request.inTrack
-            track.durationSec.takeIf { it.isFinite() && it > 1.0 } ?: analysisFor(id).duration
-        },
-        hasKinds = ::hasCachedStemKinds,
-    )
-
-    private fun cachedStemsFor(id: String, rate: Int, start: Double, end: Double): StemSet? {
+    private fun lookupExactStems(id: String, dry: LoopRegion, rate: Int, kinds: Collection<StemKind>): StemSet? {
         if (!stemsEnabled()) return null
-        canonicalResources.stems(id, rate, start, end)?.let { return it }
-        val pcm = canonicalResources.pcm(id, rate, start, end) ?: return null
-        return cachedStemProvider(id)?.separate(pcm.left, pcm.right, rate, pcm.start)?.also {
-            canonicalResources.putStems(id, it)
-        }
+        // Try every qualifying RAM entry; a stale/missing-kind hit does not hide the analyzer cache.
+        return canonicalResources.stems(id, rate, dry, kinds)
+            ?: (lookupAnalyzerStems?.invoke(id, dry, rate, kinds)
+                ?: cachedStemProvider(id)?.separate(dry.left, dry.right, rate, dry.start))?.takeIf {
+                StemWindowPlanner.hasRequiredKinds(it, kinds) && it.sampleRate == rate &&
+                    it.frames == dry.left.size && kotlin.math.abs(it.regionStartSec - dry.start) <= 0.5 / rate
+            }
     }
 
-    /** The selector's view of an already-prepared pair, for a remix feasibility probe. */
-    private fun liveStemsExpected(request: PrepRequest, current: PreparedPair? = null): Boolean {
-        // P1 #8: validated cached coverage counts (cache-only, never inference),
-        // so CPU-only devices can reuse adjacent cached stems. The CPU compute
-        // gate applies strictly on cache misses; a miss keeps the dry fallback.
-        // The probe shares StemWindowPlanner's candidate-zone windows.
-        val holdsValidated = current != null && (current.outStems != null || current.inStems != null)
-        val cachedProbe = runCatching {
-            val rate = request.sampleRate.coerceAtLeast(1)
-            val outDur = request.outTrack.durationSec.takeIf { it.isFinite() && it > 1.0 }
-                ?: analysisFor(request.outTrack.id).duration
-            val inDur = request.inTrack.durationSec.takeIf { it.isFinite() && it > 1.0 }
-                ?: analysisFor(request.inTrack.id).duration
-            StemWindowPlanner.hasCachedCoverage(
-                hasCoverage = ::hasCachedStemsFor,
-                trackId = request.outTrack.id,
-                sampleRate = rate,
-                durationSec = outDur,
-                analysis = analysisFor(request.outTrack.id),
-                isOutgoing = true,
-            ) || StemWindowPlanner.hasCachedCoverage(
-                hasCoverage = ::hasCachedStemsFor,
-                trackId = request.inTrack.id,
-                sampleRate = rate,
-                durationSec = inDur,
-                analysis = analysisFor(request.inTrack.id),
-                isOutgoing = false,
-            )
-        }.getOrDefault(false)
-        // Cached coverage (or stems this pair already holds) lets stem moves be generated at all. Device RAM and
-        // "a backend exists" do not: a phone that could compute stems has not computed them for this pair. Which
-        // generated stem move can actually play is decided per candidate, by [stemReadinessFor].
-        return stemsEnabled() && !request.preferNoStemVariant && (holdsValidated || cachedProbe) &&
-            AutomixV2Choreo.useStems &&
-            ChoreoCaps.has(capabilities(), ChoreoCaps.STEMS)
+    private fun liveStemsExpected(request: PrepRequest): Boolean {
+        if (!stemsEnabled() || request.preferNoStemVariant || !AutomixV2Choreo.useStems ||
+            !ChoreoCaps.has(capabilities(), ChoreoCaps.STEMS)) return false
+        val out = analysisFor(request.outTrack.id)
+        val incoming = analysisFor(request.inTrack.id)
+        return stemWindowHost.mayHaveStems(request.outTrack, out, outgoing = true, rate = request.sampleRate, kinds = emptyList()) ||
+            stemWindowHost.mayHaveStems(request.inTrack, incoming, outgoing = false, rate = request.sampleRate, kinds = emptyList())
+    }
+
+    /** Non-executing feasibility/inspector probes may use retained versioned PCM, but never decode on the UI thread. */
+    private fun stemReadinessFor(request: PrepRequest, pair: PreparedPair): StemReadiness = StemReadiness { candidate ->
+        val input = planInput(request, pair)
+        val concrete = DefaultTransitionPlanSelector().buildConcreteFromPlanV1(candidate, input,
+            request.outTrack.durationSec, request.inTrack.durationSec, preview = false)
+        concrete != null && input.exactStemInputs?.invoke(concrete) == true
     }
 
     private fun planInput(request: PrepRequest, current: PreparedPair): PlanInput {
         val outA = current.outAnalysis ?: analysisFor(request.outTrack.id)
         val inA = current.inAnalysis ?: analysisFor(request.inTrack.id)
-        val stemsExpected = liveStemsExpected(request, current)
+        val stemsExpected = liveStemsExpected(request)
         return PlanInput(
             outTrack = request.outTrack,
             inTrack = request.inTrack,
@@ -1745,7 +1750,18 @@ class PairPreparer(
             tasteWeights = plannerWeightsFor(request.outTrack.id, outA, request.inTrack.id, inA),
             machineGeneration = current.generation,
             floorFrom = request.floorFrom,
-            stemReadiness = if (stemsExpected) stemReadinessFor(request) else null,
+            exactStemInputs = exact@{ selected ->
+                val plan = selected.v2Prep?.plan ?: selected.plan ?: return@exact false
+                if (current.outRegion == null || current.inRegion == null ||
+                    current.outPcmVersion != pcmAssetVersion(request.outTrack) ||
+                    current.inPcmVersion != pcmAssetVersion(request.inTrack) ||
+                    LoopMixSession.preparedCoverageRefusal(plan, current.sampleRate, current.outRegion, current.inRegion,
+                        outA, inA, selected.straightRateMode, request.djLevel) != null) return@exact false
+                StemWindowPlanner.attachFrozenCache(current.copy(
+                    plan = plan, transitionPlanV1 = selected.transitionPlanV1,
+                    frozenRecipe = selected.frozenRecipe, straightRateMode = selected.straightRateMode,
+                ), ::lookupExactStems) != null
+            },
         )
     }
 
@@ -1772,25 +1788,29 @@ class PairPreparer(
         reuseFrom: PreparedPair? = null,
     ) {
         runCatching {
-            if (!awaitThermalBudget(gen)) {
+            val recovery = request.stemRecoveryFrom
+            val reuseOnly = request.floorFrom != null || recovery != null
+            val canRecover = recovery != null && mayRecoverAtSevere(gen) &&
+                reuseFrom?.outRegion != null && reuseFrom.inRegion != null
+            if (!canRecover && !awaitThermalBudget(gen)) {
                 abandonPreparation(gen, request, RefusalReason.THERMAL_THROTTLED, "prep_thermal_throttled")
                 return
             }
 
-            if (request.floorFrom == null) requestAnalysis(request.outTrack)
-            if (!awaitThermalBudget(gen)) {
+            if (!reuseOnly) requestAnalysis(request.outTrack)
+            if (!canRecover && !awaitThermalBudget(gen)) {
                 abandonPreparation(gen, request, RefusalReason.THERMAL_THROTTLED, "prep_thermal_throttled")
                 return
             }
-            if (request.floorFrom == null) requestAnalysis(request.inTrack)
+            if (!reuseOnly) requestAnalysis(request.inTrack)
 
-            val retained = reuseFrom?.takeIf { request.floorFrom != null &&
+            val retained = reuseFrom?.takeIf { reuseOnly &&
                 it.outId == request.outTrack.id && it.inId == request.inTrack.id }
             val rawOut = retained?.outAnalysis ?: analysisFor(request.outTrack.id)
             val rawIn = retained?.inAnalysis ?: analysisFor(request.inTrack.id)
             mixExecutor?.dispatch(MixEvent.AnalysisReady(request.outTrack.id, analysisLevelOf(rawOut), gen, rawOut.isUsable))
             mixExecutor?.dispatch(MixEvent.AnalysisReady(request.inTrack.id, analysisLevelOf(rawIn), gen, rawIn.isUsable))
-            if (request.floorFrom != null && (!rawOut.isUsable || !rawIn.isUsable)) {
+            if (reuseOnly && (!rawOut.isUsable || !rawIn.isUsable)) {
                 abandonPreparation(gen, request, RefusalReason.WAITING_ON_ANALYSIS, "floor_analysis_unavailable", FailureKind.ANALYSIS_ERROR)
                 return
             }
@@ -1830,14 +1850,16 @@ class PairPreparer(
                 return
             }
 
-            if (request.floorFrom == null) requestLookaheadIfReady(gen, request)
-            if (request.floorFrom == null && shouldWaitForFullStructure(rawOut, rawIn, request, gen)) {
+            if (!reuseOnly) requestLookaheadIfReady(gen, request)
+            if (!reuseOnly && shouldWaitForFullStructure(rawOut, rawIn, request, gen)) {
                 scheduleAnalysisWait(gen, request, AnalysisWaitStage.FULL_STRUCTURE)
                 return
             }
             cancelAnalysisWait(gen)
-            val resolvedRequest = if (request.floorFrom != null) request.copy(
-                mixEnergy = request.floorFrom.mixEnergy,
+            val recoveryAnchor = request.floorFrom ?: recovery
+            val resolvedRequest = if (recoveryAnchor != null) request.copy(
+                mixEnergy = recoveryAnchor.mixEnergy,
+                preferNoStemVariant = request.preferNoStemVariant || (canRecover && !awaitThermalBudget(gen)),
                 autoEnergyDecision = request.autoEnergyDecision ?: retained?.autoEnergyDecision,
             ) else freezeAutoEnergy(gen, request, rawOut, rawIn) ?: return
             stemWindowPlanner.planDecodeAndLaunchStems(
@@ -2225,7 +2247,7 @@ class PairPreparer(
                 excludedRecipeIds = liveReq.excludedRecipeIds + liveReq.excludedRecipes.map { it.code },
                 preferNoStemVariant = !liveStemsExpected(liveReq),
                 stemsExpected = liveStemsExpected(liveReq),
-                stemReadiness = if (liveStemsExpected(liveReq)) stemReadinessFor(liveReq) else null,
+                stemReadiness = stemReadinessFor(liveReq, cur),
                 tasteWeights = plannerWeightsFor(liveReq.outTrack.id, outA, liveReq.inTrack.id, inA),
                 lyricsOut = liveReq.lyricsOut.toCoreLyricSpans(),
                 lyricsIn = liveReq.lyricsIn.toCoreLyricSpans(),
@@ -2540,6 +2562,7 @@ class PairPreparer(
             }
             if (accepted) {
                 dropReason = "accepted"
+                recordAcceptedStemWindows(upgraded)
                 retainAcceptedPair(upgraded)
             } else {
                 dropReason = "machine_rejected"
@@ -2571,14 +2594,9 @@ class PairPreparer(
     private fun stageLateStems(execution: MixExecutor, ready: MixState.Ready, current: PreparedPair, request: PrepRequest): String {
         fun positionMs() = (positionSecProvider().coerceAtLeast(request.positionSec) * 1000.0).roundToLong()
         if (!execution.canStageCachedHero(ready, positionMs())) return "hero_unavailable"
-        val staged = StemWindowPlanner.attachFrozenCache(current) { id, pcm, rate, kinds ->
-            val end = pcm.start + pcm.left.size.toDouble() / rate
-            // A local Stage A hit must not mask the queue's later Stage B result. Use the exact
-            // frozen PCM for the analyzer's cache validation, even if the PCM LRU evicted it.
-            cachedStemProvider(id)?.separate(pcm.left, pcm.right, rate, pcm.start)
-                ?.takeIf { StemWindowPlanner.hasRequiredKinds(it, kinds) }
-                ?: canonicalResources.stems(id, rate, pcm.start, end)
-        } ?: return "same_plan_stems_incomplete"
+        if (current.outPcmVersion != pcmAssetVersion(request.outTrack) ||
+            current.inPcmVersion != pcmAssetVersion(request.inTrack)) return "asset_changed"
+        val staged = StemWindowPlanner.attachFrozenCache(current, ::lookupExactStems) ?: return "same_plan_stems_incomplete"
         val required = ready.plan.requiredStems.size
         val accepted = execution.publishCachedHeroIfAccepted(MixEvent.StemsReady(
             planId = ready.plan.planId, generation = ready.generation,
@@ -2590,18 +2608,13 @@ class PairPreparer(
             !released && generation.get() == ready.generation && activeRequest === request &&
                 _state.compareAndSet(current, staged.copy(variantRevision = acceptedRevision))
         }
-        if (accepted) {
-            // Attribute the late stems to the plan they upgrade, window by window.
-            fun window(id: String, start: Double?, end: Double?) = if (start == null || end == null) null else "$id@$start-$end origin=late_cache"
-            telemetryEvent("mix.stems.consumed", mapOf(
-                "generation" to ready.generation, "planId" to ready.plan.planId, "recipeId" to ready.plan.recipeId,
-                "technique" to ready.plan.choreography?.technique?.name,
-                "out" to window(staged.outId, staged.outStemWindowStartSec, staged.outStemWindowEndSec),
-                "in" to window(staged.inId, staged.inStemWindowStartSec, staged.inStemWindowEndSec),
-            ))
-        }
         return if (accepted) "hero_stems_staged" else "hero_unavailable"
     }
+
+    /** At SEVERE allow only the already-admitted dry recovery to finish on retained PCM. */
+    private fun mayRecoverAtSevere(gen: Long): Boolean =
+        !released && generation.get() == gen && activeRequest?.stemRecoveryFrom != null &&
+            thermalStatus() == android.os.PowerManager.THERMAL_STATUS_SEVERE
 
     /** Refuse new work promptly; waiting for cooling has no finite prep deadline. */
     private fun awaitThermalBudget(gen: Long): Boolean =

@@ -1,5 +1,6 @@
 package com.music.bitchord.djmix.core.machine
 
+import com.music.bitchord.djmix.core.planner.maestro.isStemDependentMove
 import com.music.bitchord.djmix.core.contracts.AcousticProbeSource
 import com.music.bitchord.djmix.core.contracts.AnalysisLevel
 import com.music.bitchord.djmix.core.contracts.DeckTarget
@@ -134,6 +135,7 @@ object MixMachine {
         val movedReasonText: String? = null,
         val floorFrom: TransitionPlanV1? = null,
         val floorAttempted: Boolean = false,
+        val stemRecoveryFrom: TransitionPlanV1? = null,
     ) {
         fun toState(): MixState = if (movedNewExitMs != null && movedFromExitMs != null) {
             MixState.Moved(
@@ -159,6 +161,7 @@ object MixMachine {
                 variantRevision = variantRevision,
                 floorFrom = floorFrom,
                 floorAttempted = floorAttempted,
+                stemRecoveryFrom = stemRecoveryFrom,
             )
         }
     }
@@ -176,6 +179,7 @@ object MixMachine {
             null,
             state.floorFrom,
             state.floorAttempted,
+            state.stemRecoveryFrom,
         )
         is MixState.Moved -> PrepFields(
             state.pair, state.generation, state.djLevel, state.outAnalysisLevel, state.inAnalysisLevel,
@@ -295,7 +299,10 @@ object MixMachine {
         if (event.plan.outTrackId != pair.outTrackId || event.plan.inTrackId != pair.inTrackId) return state to emptyList()
         if (event.plan.planId == state.plan?.planId && event.variantRevision == state.variantRevision) return state to emptyList()
         val p = asPrep(state) ?: return state to emptyList()
-        if (event.plan.isFloor && p.floorAttempted && p.floorFrom == null && p.plan?.isFloor != true) {
+        if (event.plan.isFloor && p.stemRecoveryFrom?.let { anchor ->
+                event.plan.frozenExitMs != anchor.frozenExitMs || event.plan.frozenEntryMs != anchor.frozenEntryMs
+            } == true) return state to emptyList()
+        if (event.plan.isFloor && p.floorAttempted && p.floorFrom == null && p.stemRecoveryFrom == null && p.plan?.isFloor != true) {
             return refusePlan(p.copy(plan = event.plan), RefusalReason.CHOREOGRAPHY_UNAVAILABLE,
                 "floor_already_attempted", "floor-plan-refused", config)
         }
@@ -375,7 +382,10 @@ object MixMachine {
 
     private fun onRegionsReady(state: MixState, event: MixEvent.RegionsReady, config: MixMachineConfig): Pair<MixState, List<MixEffect>> {
         val p = matchingPrepPlan(state, event.planId, event.generation) ?: return state to emptyList()
-        return finalizePrepUpdate(p, p.copy(regionsReady = true), null, config)
+        if (event.variantRevision != null && event.variantRevision != p.variantRevision) return state to emptyList()
+        val ready = p.copy(regionsReady = true)
+        if (event.stemCacheMiss) startStemRecovery(ready, p.preferNoStemVariant, "cache_miss", config)?.let { return it }
+        return finalizePrepUpdate(p, ready, null, config)
     }
 
     private fun onStemsReady(state: MixState, event: MixEvent.StemsReady, config: MixMachineConfig): Pair<MixState, List<MixEffect>> {
@@ -902,8 +912,9 @@ object MixMachine {
             }
             // Hard wall-clock cap for every other prep shape (notably a frozen plan with no regions).
             if (prepSince != null && elapsed - prepSince >= config.prepWallClockDeadlineMs) {
+                startStemRecovery(updated, true, "prep_pending_stems", config)?.let { return it }
                 if (updated.regionsReady && !updated.stemsReady && !updated.usingNoStemVariant &&
-                    plan != null && plan.requiredStems.isNotEmpty() && plan.hasNoStemVariant &&
+                    plan != null && plan.requiredStems.isNotEmpty() && plan.hasNoStemVariant && !plan.requiresRankedStemRecovery() &&
                     !updated.rendererPrepared
                 ) {
                     val degraded = updated.copy(
@@ -921,7 +932,9 @@ object MixMachine {
                 // Renderer-eligible work has its own bounded budget. Once a decoded stem plan
                 // selects its no-stem variant, give that renderer its configured build window.
                 if (!isRendererEligible(updated)) {
-                    if (plan != null && !updated.regionsReady) tryLaterPhrase(updated, plan, config)?.let { return it }
+                    if (plan != null && !updated.regionsReady && updated.stemRecoveryFrom == null && !plan.requiresRankedStemRecovery()) {
+                        tryLaterPhrase(updated, plan, config)?.let { return it }
+                    }
                     return abandonPrep(
                         updated, RefusalReason.COMMIT_DEADLINE_MISSED,
                         "prep_wall_clock_deadline_ms=${config.prepWallClockDeadlineMs}", "prep-deadline", config,
@@ -1037,6 +1050,9 @@ object MixMachine {
             val reason = event.reason.ifBlank { "renderer_build_refused" }
             if (reason == "renderer_unavailable") return abandonPrep(prep, RefusalReason.RENDERER_UNAVAILABLE,
                 reason, "renderer-unavailable", config)
+            if (reason == "ranked_stems_not_attached") {
+                startStemRecovery(prep.copy(stemsReady = false), shouldDegradeStems(state), reason, config)?.let { return it }
+            }
             val rejected = event.rejectedPlan
             val plan = prep.plan
             // A refusal belongs to this upgrade; preserve the moment with the floor.
@@ -1111,9 +1127,53 @@ object MixMachine {
         return failed to effects
     }
 
+    /** A stem placement cannot be rewritten dry. This reducer owns its one replacement search. */
+    private fun startStemRecovery(p: PrepFields, dryOnly: Boolean, detail: String,
+        config: MixMachineConfig): Pair<MixState, List<MixEffect>>? {
+        val anchor = p.plan ?: return null
+        if (p.stemRecoveryFrom != null || p.rendererPrepared || !p.regionsReady || p.stemsReady ||
+            !anchor.requiresRankedStemRecovery() || p.lastPositionMs >= anchor.frozenExitMs + config.countdownToleranceMs) return null
+        val generation = p.generation + 1
+        val next = MixState.Preparing(p.pair, generation, p.djLevel, p.outAnalysisLevel, p.inAnalysisLevel,
+            preferNoStemVariant = dryOnly, excludedRecipeIds = p.excludedRecipeIds,
+            lastPositionMs = p.lastPositionMs, isPlaying = p.isPlaying, btLatencyMs = p.btLatencyMs,
+            thermalLevel = p.thermalLevel, backgrounded = p.backgrounded, userPaused = p.userPaused,
+            focusPaused = p.focusPaused, floorAttempted = p.floorAttempted, stemRecoveryFrom = anchor)
+        return next to listOf(
+            MixEffect.StartPrepare(p.pair, generation, p.djLevel, p.lastPositionMs, preferNoStemVariant = dryOnly,
+                excludedRecipeIds = p.excludedRecipeIds, stemRecoveryFrom = anchor),
+            emitTelemetry(next, TelemetryEventType.MIX_PREP_STARTED, detail = "route=STEM_RECOVERY|from=${anchor.planId}|$detail"),
+            MixEffect.ShowUi(uiStateFor(next, config)),
+        )
+    }
+
+    private fun TransitionPlanV1.requiresRankedStemRecovery(): Boolean =
+        choreography?.technique?.isStemDependentMove == true ||
+            (recipeParams["clubEngine"] == 1.0 && requiredStems.isNotEmpty())
+
     /** Script-specific failure: retained PCM floor once, then a fresh later placement, then fault. */
     private fun refusePlan(p: PrepFields, reason: RefusalReason, detail: String, telemetryDetail: String,
         config: MixMachineConfig): Pair<MixState, List<MixEffect>> {
+        p.stemRecoveryFrom?.let { anchor ->
+            // The replacement did not render. Try the one retained-PCM floor at the original
+            // moment, not a newly placed floor or later phrase. Explicit floor work never loops.
+            if (p.floorFrom == null && p.plan?.isFloor != true && p.regionsReady && !p.rendererPrepared &&
+                p.lastPositionMs < anchor.frozenExitMs - config.minArmFloorMs) {
+                val generation = p.generation + 1
+                val next = MixState.Preparing(p.pair, generation, p.djLevel, p.outAnalysisLevel, p.inAnalysisLevel,
+                    preferNoStemVariant = true, excludedRecipeIds = p.excludedRecipeIds, lastPositionMs = p.lastPositionMs,
+                    isPlaying = p.isPlaying, btLatencyMs = p.btLatencyMs, thermalLevel = p.thermalLevel,
+                    backgrounded = p.backgrounded, userPaused = p.userPaused, focusPaused = p.focusPaused,
+                    floorFrom = anchor, stemRecoveryFrom = anchor, floorAttempted = true)
+                return next to listOf(
+                    MixEffect.StartPrepare(p.pair, generation, p.djLevel, p.lastPositionMs, preferNoStemVariant = true,
+                        excludedRecipeIds = p.excludedRecipeIds, floorFrom = anchor, stemRecoveryFrom = anchor),
+                    emitTelemetry(next, TelemetryEventType.MIX_PREP_STARTED, detail = "route=STEM_RECOVERY_FLOOR|$telemetryDetail|$detail"),
+                    MixEffect.ShowUi(uiStateFor(next, config)),
+                )
+            }
+            return abandonPrep(p, reason, detail, telemetryDetail, config)
+        }
         tryFloor(p, "$telemetryDetail|$detail", config)?.let { return it }
         (p.floorFrom ?: p.plan)?.let { tryLaterPhrase(p, it, config)?.let { result -> return result } }
         return abandonPrep(p, reason, detail, telemetryDetail, config)
@@ -1165,7 +1225,14 @@ object MixMachine {
 
     private fun handleMissedCommit(p: PrepFields, plan: TransitionPlanV1, config: MixMachineConfig): Pair<MixState, List<MixEffect>> {
         val pos = p.lastPositionMs
-        // 1) Regions decoded, stems lagging, no-stem variant available before exit: build no-stem in place.
+        startStemRecovery(p, true, "commit_pending_stems", config)?.let { return it }
+        if (p.stemRecoveryFrom != null || (plan.requiresRankedStemRecovery() && !p.stemsReady && !p.rendererPrepared)) {
+            // Do not burn the original anchor on a later-phrase retry while the bounded
+            // stem recovery is still preparing (or just about to finish decoding its anchor).
+            if (pos < plan.frozenExitMs + config.countdownToleranceMs) return p.toState() to emptyList()
+            return abandonPrep(p, RefusalReason.COMMIT_DEADLINE_MISSED, "stem_recovery_missed_exit", "commit", config)
+        }
+        // Regions decoded, stems lagging, same-arrangement dry variant available before exit.
         if (p.regionsReady && (p.usingNoStemVariant || !p.stemsReady) && plan.hasNoStemVariant && !p.rendererPrepared &&
             pos < plan.frozenExitMs - config.countdownToleranceMs
         ) {
@@ -1309,9 +1376,9 @@ object MixMachine {
     private fun stemIdentity(plan: TransitionPlanV1, noStem: Boolean): String {
         val attached = plan.attachedStems
         return when {
-            noStem || attached?.isEmpty() == true -> "none"
-            attached == null -> "unbuilt"
-            else -> attached.joinToString("+") { "${it.deck.name}:${it.stem.name}" }
+            attached != null -> attached.joinToString("+") { "${it.deck.name}:${it.stem.name}" }.ifEmpty { "none" }
+            noStem -> "none"
+            else -> "unbuilt"
         }
     }
 
@@ -1446,7 +1513,8 @@ object MixMachine {
         if (p != null) {
             val degraded = p.copy(preferNoStemVariant = true)
             val plan = degraded.plan
-            if (plan != null && degraded.regionsReady && !degraded.stemsReady &&
+            startStemRecovery(degraded, true, detail, config)?.let { return it }
+            if (plan != null && !plan.requiresRankedStemRecovery() && degraded.regionsReady && !degraded.stemsReady &&
                 !degraded.rendererPrepared && plan.hasNoStemVariant && !degraded.usingNoStemVariant
             ) {
                 val noStem = degraded.copy(

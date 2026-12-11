@@ -163,7 +163,9 @@ fun describeCommitted(facts: CommittedExecutionFacts): CommittedExecutionDescrip
 }
 
 fun passedAcousticStamps(report: AcousticVerificationReport?): List<String> {
-    if (report?.source != AcousticProbeSource.NATIVE_PCM) return emptyList()
+    if (report?.source != AcousticProbeSource.NATIVE_PCM ||
+        report.verdict == com.music.bitchord.djmix.core.contracts.AcousticVerdict.NO_PROBE ||
+        report.probeNote?.startsWith("no_probe:") == true) return emptyList()
     fun passed(gate: AcousticGate): Boolean = report.gates[gate] == true && gate !in report.unavailableEvidence
     return buildList {
         if (passed(AcousticGate.G1_PHRASE) && passed(AcousticGate.G2_DUAL_VOCAL)) add("Phrase Safe")
@@ -219,6 +221,10 @@ fun decideTryAnotherMove(
 }
 
 private fun resolveStemMode(facts: CommittedExecutionFacts): ActualStemMode {
+    facts.attachedStemKinds?.let { kinds ->
+        if (kinds.isEmpty()) return ActualStemMode.NONE
+        return if (kinds.all { it == "VOCALS" || it == "OTHER" }) ActualStemMode.VOCAL else ActualStemMode.FOUR
+    }
     if (facts.usingNoStemVariant || facts.rendererTier == RendererTier.SAFE_TIER0) return ActualStemMode.NONE
     val counted = facts.stemCount
     if (counted != null) {
@@ -230,7 +236,7 @@ private fun resolveStemMode(facts: CommittedExecutionFacts): ActualStemMode {
     }
     // Once a session is built its attached stems are the truth, even when empty. Only before any session
     // exists (nothing committed yet) does the plan's own list describe what is intended.
-    val kinds = facts.attachedStemKinds ?: if (facts.phase == CommittedPhase.OTHER) facts.plannedStemKinds else emptySet()
+    val kinds = if (facts.phase == CommittedPhase.OTHER) facts.plannedStemKinds else emptySet()
     if (kinds.isEmpty()) return ActualStemMode.NONE
     return if (kinds.all { it == "VOCALS" || it == "OTHER" }) ActualStemMode.VOCAL else ActualStemMode.FOUR
 }

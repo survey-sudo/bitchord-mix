@@ -291,8 +291,17 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
 
     fun stemsEnabled(): Boolean = npuStemBridge.stemsEnabled()
 
-    fun hasCachedStems(trackId: String, rate: Int, start: Double, end: Double, requireFourStems: Boolean = false): Boolean =
-        stemsEnabled() && stemSeparator.hasCachedCoverage(trackId, rate, start, end, requireFourStems)
+    private fun stemAssetKey(trackId: String, version: String): String = "$trackId|$version"
+
+    fun mayHaveCachedStems(trackId: String, version: String, rate: Int, kinds: Collection<StemKind>): Boolean =
+        stemsEnabled() && stemSeparator.mayHaveCachedStems(stemAssetKey(trackId, version), rate, kinds)
+
+    fun lookupCachedStems(trackId: String, region: com.music.bitchord.playback.loopmix.LoopRegion,
+        rate: Int, kinds: Collection<StemKind>): StemSet? {
+        val version = region.assetVersion ?: return null
+        return if (!stemsEnabled()) null else stemSeparator.lookupCached(
+            stemAssetKey(trackId, version), region.left, region.right, rate, region.start, kinds)
+    }
 
     /** AUTOMIX-V2(orch): per-deck provider; null when stems are not allowed on this device. */
     fun stemProviderFor(trackId: String, cachedOnly: Boolean): StemProvider? {
@@ -609,7 +618,8 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             // Plan around what the cache already holds: tiles shift whenever the track's audible end is
             // refined or the prefetch is retried, and a shifted tile is not contained by an earlier one.
             val windows = stemPrefetchWindows(analysis.duration, analysis.contentEndTime, outgoing) { from, span ->
-                stemSeparator.cachedCoverageEndSec(id, sampleRate, from, span, requireFourStems)
+                val version = loopAssetVersion(id, source.uri)
+                version?.let { stemSeparator.cachedCoverageEndSec(stemAssetKey(id, it), sampleRate, from, span, requireFourStems) }
             }
             if (windows.isNotEmpty()) anyPlanned = true
             else if (stemPrefetchWindows(analysis.duration, analysis.contentEndTime, outgoing).isEmpty()) complete = false
@@ -630,7 +640,8 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             val wantFourForWindow = requireFourStems && stemSeparator.fourStemAllowed()
             val wanted = { stillWanted?.invoke() ?: (id !in cancelled) }
             // Already separated and cached: nothing to queue, no permit to take, no decode to pay.
-            if (stemSeparator.hasCachedCoverage(id, sampleRate, start, end, wantFourForWindow)) {
+            val version = loopAssetVersion(id, source.uri)
+            if (version != null && stemSeparator.hasCachedCoverage(stemAssetKey(id, version), sampleRate, start, end, wantFourForWindow)) {
                 stemTelemetry(outId, inId, id, start, "window", 0, "covered")
                 continue
             }
@@ -701,11 +712,14 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                                         sampleRate, start, end,
                                     )
                                 },
-                                cached = { pcm -> stemSeparator.cachedOnly(id,
-                                    requireFourStems = wantFourForWindow && stemSeparator.fourStemAllowed(),
-                                ).separate(pcm.left, pcm.right, sampleRate, pcm.start) },
+                                cached = { pcm -> pcm.assetVersion?.let { asset ->
+                                    stemSeparator.cachedOnly(stemAssetKey(id, asset),
+                                        requireFourStems = wantFourForWindow && stemSeparator.fourStemAllowed(),
+                                    ).separate(pcm.left, pcm.right, sampleRate, pcm.start)
+                                } },
                                 separate = { pcm -> separateTwoStage(id, pcm.left, pcm.right, sampleRate, pcm.start, abort,
                                     background = true,
+                                    cacheTrackId = pcm.assetVersion?.let { stemAssetKey(id, it) } ?: id,
                                     onStage = { stage, ms, status ->
                                         stemTelemetry(outId, inId, id, window.first, stage, ms, status,
                                             detail = abortCause.get())
@@ -888,7 +902,9 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
     private val loopCache = LoopRegionCache()
     /** Exposed for the controller's cold-lead budget gate. */
     fun loopRegionCached(trackId: String, sampleRate: Int, fromSec: Double, toSec: Double): Boolean =
-        loopCache.contains(trackId, sampleRate, fromSec, toSec)
+        (analysisUris[trackId] ?: sourceAnalysisUris[trackId])?.let { uri ->
+            loopAssetVersion(trackId, uri)?.let { loopCache.contains("$trackId|$it", sampleRate, fromSec, toSec) }
+        } == true
     /** The cache itself (tests + budget gate). */
     fun loopRegionCache(): LoopRegionCache = loopCache
 
@@ -1961,6 +1977,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         regionStartSec: Double,
         shouldAbort: () -> Boolean = { false },
         background: Boolean = false,
+        cacheTrackId: String = trackId,
         onStage: (String, Long, String) -> Unit = { _, _, _ -> },
     ): StemSet? {
         // The live gate continues to refuse fresh CPU inference. Only the queue lane opts in.
@@ -1969,7 +1986,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         val abort = { shouldAbort() || released || !npuStemBridge.canPrepareStems() ||
             Thread.currentThread().isInterrupted }
         val began = elapsedNow()
-        stemSeparator.cachedOnly(trackId, requireFourStems = true)
+        stemSeparator.cachedOnly(cacheTrackId, requireFourStems = true)
             .separate(left, right, sampleRate, regionStartSec)?.let {
                 onStage("scnet", elapsedNow() - began, "cached")
                 return it
@@ -1980,7 +1997,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         val stageAReady = stemModels.resolveTwoStage().stageA != null ||
             runCatching { AutomixModels.verifiedPathOrNull(AutomixModels.VOCALS) != null }.getOrDefault(false)
         val stageAStart = elapsedNow()
-        val cachedA = stemSeparator.cachedOnly(trackId).separate(left, right, sampleRate, regionStartSec)
+        val cachedA = stemSeparator.cachedOnly(cacheTrackId).separate(left, right, sampleRate, regionStartSec)
         val stageA = cachedA ?: if (stageAReady) {
             separateVocalResidual(left, right, sampleRate, regionStartSec, abort)
         } else {
@@ -1988,7 +2005,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         }
         onStage("umx", elapsedNow() - stageAStart, if (cachedA != null) "cached" else if (stageA != null) "computed" else "absent")
         if (stageA != null) {
-            if (cachedA == null && !abort()) stemSeparator.cacheVocalResidual(trackId, stageA, left, right)
+            if (cachedA == null && !abort()) stemSeparator.cacheVocalResidual(cacheTrackId, stageA, left, right)
             if (!background) runCatching { onSeparatedStem?.invoke(trackId, stageA, left, right, sampleRate, regionStartSec) }
         }
         AudioCriticalWindow.awaitIfCritical(abort)
@@ -2000,7 +2017,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         val stageBStart = elapsedNow()
         val stageB = if (fourStemWanted(background)) {
             runCatching {
-                stemSeparator.separateFor(trackId, left, right, sampleRate, regionStartSec) {
+                stemSeparator.separateFor(cacheTrackId, left, right, sampleRate, regionStartSec) {
                     // ORT polls between chunks. Playback gets the cores without losing completed stages.
                     playbackFirst()
                     abort()
@@ -2082,6 +2099,14 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             }
     }.getOrDefault("?")
 
+    /** PCM reuse is source-versioned. Unversioned providers must be decoded again, not keyed by media ID. */
+    fun loopAssetVersion(trackId: String, uri: Uri): String? {
+        if (LocalAudioSource.isLocal(uri)) return contentHashForUri(trackId, uri)?.let { "$uri|$it" }
+        val source = analysisUriFor(trackId, uri) ?: uri
+        return cache.analysisSourceVersion(source).takeIf { it.isNotBlank() && it != "uninitialised" }
+            ?.let { version -> "canonical:${source.getQueryParameter("v") ?: source}|$version" }
+    }
+
     /**
      * Stereo audio of [fromSeconds]..[toSeconds] of [trackId] at [sampleRate] for a loop mix deck.
      * Blocking — call off the main thread.
@@ -2095,9 +2120,11 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         sampleRate: Int,
         onStep: ((String) -> Unit)? = null,
     ): com.music.bitchord.playback.loopmix.LoopRegion? {
-        loopCache.get(trackId, sampleRate, max(0.0, fromSeconds), toSeconds)?.let { slice ->
+        val asset = loopAssetVersion(trackId, uri)
+        val pcmKey = asset?.let { "$trackId|$it" }
+        pcmKey?.let { loopCache.get(it, sampleRate, max(0.0, fromSeconds), toSeconds) }?.let { slice ->
             Log.d(TAG, "Loop region $trackId cache hit ${slice.startSec}s..${slice.endSec}s at ${sampleRate}Hz")
-            return com.music.bitchord.playback.loopmix.LoopRegion(slice.left, slice.right, slice.startSec)
+            return com.music.bitchord.playback.loopmix.LoopRegion(slice.left, slice.right, slice.startSec, asset)
         }
         val began = SystemClock.elapsedRealtime()
         onStep?.invoke("stream")
@@ -2190,10 +2217,15 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                 "got ${"%.3f".format(Locale.ROOT, startOut)}s + ${"%.2f".format(Locale.ROOT, left.size / rate)}s " +
                 "at ${stereo.sampleRate.toInt()}->$sampleRate Hz in ${SystemClock.elapsedRealtime() - began}ms",
         )
-        if (loopCopy.rendition?.isComplete != false || decodedEndSec >= toSeconds - 0.5) {
-            loopCache.put(trackId, sampleRate, startOut, decodedEndSec, left, right)
+        val stableAsset = asset?.takeIf { it == loopAssetVersion(trackId, uri) &&
+            (LocalAudioSource.isLocal(uri) || loopCopy.rendition?.let { rendition ->
+                AutomixAnalysisSource.isCanonicalYouTubeRendition((analysisUri ?: uri).getQueryParameter("v"), rendition.key)
+            } == true) }
+        if (stableAsset != null && pcmKey != null &&
+            (loopCopy.rendition?.isComplete != false || decodedEndSec >= toSeconds - 0.5)) {
+            loopCache.put(pcmKey, sampleRate, startOut, decodedEndSec, left, right)
         }
-        return com.music.bitchord.playback.loopmix.LoopRegion(left, right, startOut)
+        return com.music.bitchord.playback.loopmix.LoopRegion(left, right, startOut, stableAsset)
     }
 
     /**

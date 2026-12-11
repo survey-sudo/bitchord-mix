@@ -59,6 +59,10 @@ data class PlanInput(
     val outDecodeRangeMs: TimeRangeMs? = null,
     val inDecodeRangeMs: TimeRangeMs? = null,
     val excludedRecipeIds: Set<String> = emptySet(),
+    val excludedPlanIds: Set<String> = emptySet(),
+    /** A stem replacement must try only ranked upgrades here; the caller owns its anchored floor. */
+    val rankOnly: Boolean = false,
+    val exactStemInputs: ((SelectedPlan) -> Boolean)? = null,
     /** Up to three tracks after this pair, for the set-arc look-ahead. */
     val upcomingTracks: List<com.music.bitchord.djmix.core.planner.UpcomingTrackSummary> = emptyList(),
     val mixEnergy: Int = defaultEnergyFor(toCoreDjLevel(djLevel)),
@@ -91,7 +95,11 @@ data class SelectedPlan(
 internal fun com.music.bitchord.djmix.core.contracts.CandidateEvidence.compact(): String {
     fun one(c: com.music.bitchord.djmix.core.contracts.CandidateScoreSummary) =
         "${c.technique.ifBlank { c.recipeId }}:${"%.3f".format(java.util.Locale.ROOT, c.score)}" +
-            (if (c.needsStems) "[stems=${c.stemsReady}]" else "")
+            "@${c.exitMs}/${c.entryMs}/${c.overlapMs}" +
+            (if (c.needsStems) "[stems=${c.stemsReady}]" else "") +
+            c.parts.toSortedMap().entries.joinToString(",", "{", "}") { (name, value) ->
+                "$name=${"%.4f".format(java.util.Locale.ROOT, value)}"
+            }
     return "readiness=$stemReadiness assumed=${assumed.joinToString(";", transform = ::one)} " +
         "executable=${executable.joinToString(";", transform = ::one)} bestStemless=${bestStemless?.let(::one)}"
 }
@@ -160,6 +168,7 @@ class DefaultTransitionPlanSelector(
             recentRecipeIds = input.recentRecipeIds,
             transitionsSinceLastAbrupt = input.transitionsSinceLastAbrupt,
             excludedRecipeIds = excludedRecipeIds,
+            excludedPlanIds = input.excludedPlanIds,
             preferNoStemVariant = input.preferNoStemVariant || !effectiveStemsExpected,
             stemsExpected = effectiveStemsExpected,
             tasteWeights = input.tasteWeights,
@@ -168,7 +177,11 @@ class DefaultTransitionPlanSelector(
             lyricsOut = input.lyricsOut.toCoreLyricSpans(),
             lyricsIn = input.lyricsIn.toCoreLyricSpans(),
             upcomingTracks = input.upcomingTracks,
-            stemReadiness = input.stemReadiness,
+            stemReadiness = input.exactStemInputs?.let { exact ->
+                com.music.bitchord.djmix.core.planner.StemReadiness { candidate ->
+                    buildConcreteFromPlanV1(candidate, input, outDur, inDur, preview = false)?.let(exact) == true
+                }
+            } ?: input.stemReadiness,
         )
 
         input.floorFrom?.let { anchor ->
@@ -224,7 +237,7 @@ class DefaultTransitionPlanSelector(
                 portfolio.refusalReason ?: RefusalReason.CHOREOGRAPHY_UNAVAILABLE,
                 portfolio.refusalDetail ?: "No verified choreography",
             )
-            if (outcome is MixOutcome.Refused && outcome.reason !in setOf(RefusalReason.WAITING_ON_ANALYSIS, RefusalReason.TRACK_TOO_SHORT, RefusalReason.ALBUM_ORDER_EXCLUDED, RefusalReason.HANDOFF_PCM_BEFORE_PROTECTED_EVENT)) {
+            if (!input.rankOnly && outcome is MixOutcome.Refused && outcome.reason !in setOf(RefusalReason.WAITING_ON_ANALYSIS, RefusalReason.TRACK_TOO_SHORT, RefusalReason.ALBUM_ORDER_EXCLUDED, RefusalReason.HANDOFF_PCM_BEFORE_PROTECTED_EVENT)) {
                 val lastResort = PairPlanner.planLastResortMusicalExit(floorRequest(req))
                 if (lastResort is MixOutcome.Ok) {
                     outcome = lastResort
@@ -241,6 +254,7 @@ class DefaultTransitionPlanSelector(
 
             // Also enforce exclusions on the last-resort result: it must not revive
             // a recipe excluded by the current remix request or an earlier attempt.
+            if (input.rankOnly && (outcome.value.isFloor || outcome.value.isLastResort)) return null
             val recipeId = outcome.value.recipeId
             if (recipeId in req.excludedRecipeIds) return SelectedPlan(
                 plan = null, fallbackReason = "canonical_recipe_excluded:$recipeId",
@@ -253,6 +267,11 @@ class DefaultTransitionPlanSelector(
             )
             if (concrete?.plan != null) return concrete
             if (outcome.value.isFloor) return concrete
+            if (input.rankOnly) {
+                lastRefusal = concrete
+                excluded += recipeId
+                return@repeat
+            }
             // A failed concretization must not reroll the same creative geometry.
             val floor = PairPlanner.planFloor(floorRequest(req), outcome.value)
             if (floor is MixOutcome.Ok) {
@@ -273,6 +292,7 @@ class DefaultTransitionPlanSelector(
         input: PlanInput,
         outDur: Double,
         inDur: Double,
+        preview: Boolean = true,
     ): SelectedPlan? {
         val concrete = PlaybackPlanConcretizer.buildConcreteFromPlanV1(
             v1, input.toPlaybackInput(), outDur, inDur,
@@ -282,7 +302,7 @@ class DefaultTransitionPlanSelector(
         ) ?: return null
         val prep = concrete.v2Prep?.let(ChoreoSessionGlue::fromSharedPreparation)
         val plan = concrete.plan
-        val previewScript = concrete.previewRecipe?.let { legacyRecipe ->
+        val previewScript = concrete.previewRecipe?.takeIf { preview }?.let { legacyRecipe ->
             if (prep == null || plan == null) null else ChoreoSessionGlue.withoutStems(
                 prep, plan, LoopMix.Clock(plan), input.sampleRate, input.outAnalysis, input.inAnalysis,
                 input.sungOut, input.sungIn, legacyRecipe, requirePlannedRecipe = true,

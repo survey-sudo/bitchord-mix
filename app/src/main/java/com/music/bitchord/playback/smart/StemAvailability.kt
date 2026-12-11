@@ -441,7 +441,7 @@ internal class NpuAndStemBridge(
 /**
  * Whether a backend exists that could separate stems. Capability only: it says nothing about
  * whether stems exist for any plan, so it is never a reason to rank or commit a stem move. That
- * is decided per candidate, on its own windows and kinds, by `StemWindowPlanner.stemReadiness`;
+ * is decided per candidate, on its own windows and kinds, by `StemWindowPlanner` using decoded, versioned PCM;
  * a stem move whose stems are missing is ranked against again, never rewritten into a dry copy.
  * Backend selection is cheap and opens no session.
  */

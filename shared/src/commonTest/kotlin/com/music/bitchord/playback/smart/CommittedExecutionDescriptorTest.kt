@@ -73,7 +73,7 @@ class CommittedExecutionDescriptorTest {
             phase = CommittedPhase.HANDING_OVER, usingNoStemVariant = false, rendererTier = null,
             stemCount = null, plannedStemKinds = planned,
         )
-        assertEquals(ActualStemMode.NONE, describeCommitted(base.copy(attachedStemKinds = emptySet())).actualStemMode)
+        assertEquals(ActualStemMode.NONE, describeCommitted(base.copy(attachedStemKinds = emptySet(), stemCount = 4)).actualStemMode)
         assertEquals(ActualStemMode.NONE, describeCommitted(base.copy(attachedStemKinds = null)).actualStemMode,
             "once committed, the plan's wish list is never consulted")
         assertEquals(ActualStemMode.FOUR, describeCommitted(base.copy(attachedStemKinds = planned)).actualStemMode)

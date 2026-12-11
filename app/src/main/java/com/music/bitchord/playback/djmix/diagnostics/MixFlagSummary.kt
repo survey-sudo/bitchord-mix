@@ -1,5 +1,6 @@
 package com.music.bitchord.playback.djmix.diagnostics
 
+import com.music.bitchord.playback.djmix.compact
 import com.music.bitchord.djmix.core.contracts.DeckRenderSetupV1
 import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.ENGINE_VERSION
@@ -104,15 +105,20 @@ object MixFlagSummary {
         )
         appendLine(trackLine("OUT", plan.outTrackId, plan.outTitle, input.outAnalysis))
         appendLine(trackLine("IN ", plan.inTrackId, plan.inTitle, input.inAnalysis))
-        for ((tag, id) in listOf("OUT" to plan.outTrackId, "IN" to plan.inTrackId)) {
-            val events = input.automixEvents.mapNotNull { line -> runCatching { json.parseToJsonElement(line).jsonObject }.getOrNull() }
-                .filter { event -> event["ev"]?.let { (it as? JsonPrimitive)?.contentOrNull } == "mix.stems" &&
-                    (event["trackId"] as? JsonPrimitive)?.contentOrNull == id &&
-                    (event["stage"] as? JsonPrimitive)?.contentOrNull == "window" }
-            val last = events.lastOrNull()
-            val status = (last?.get("status") as? JsonPrimitive)?.contentOrNull ?: "absent (no cached/computed evidence)"
-            val seconds = (last?.get("elapsedMs") as? JsonPrimitive)?.contentOrNull?.toDoubleOrNull()?.div(1000.0)
-            appendLine("stems $tag: $status" + (seconds?.let { " in %.2fs".format(Locale.US, it) } ?: ""))
+        val attached = input.script?.stems?.map { it.deck to it.stem }?.toSet()
+            ?: plan.attachedStems?.map { it.deck to it.stem }?.toSet()
+        for (deck in listOf(DeckTarget.OUT, DeckTarget.IN)) {
+            val kinds = attached?.filter { it.first == deck }?.map { it.second.name }?.sorted()
+            val detail = when {
+                kinds == null -> "unknown (no committed renderer evidence)"
+                kinds.isEmpty() -> "none attached"
+                else -> kinds.joinToString(",") + " attached"
+            }
+            appendLine("stems ${deck.name}: $detail")
+        }
+        plan.candidateEvidence?.let { appendLine("ranked: ${it.compact()}") }
+        plan.acousticVerification?.let { report ->
+            appendLine("acoustic: ${report.source} ${report.verdict}" + (report.probeNote?.let { " | $it" } ?: ""))
         }
 
         val geometry = input.script?.renderGeometry

@@ -58,6 +58,11 @@ data class PlannerRequest(
     val recentRecipeIds: List<String> = emptyList(),
     val transitionsSinceLastAbrupt: Int = 999,
     val excludedRecipeIds: Set<String> = emptySet(),
+    /**
+     * Exact plans that already failed to execute for this pair, so a retry cannot hand the machine the same
+     * identity back. Narrower than [excludedRecipeIds]: other placements of the same move stay eligible.
+     */
+    val excludedPlanIds: Set<String> = emptySet(),
     val preferNoStemVariant: Boolean = false,
     val tasteWeights: Map<String, Double> = emptyMap(),
     val outDecodeRangeMs: TimeRangeMs? = null,

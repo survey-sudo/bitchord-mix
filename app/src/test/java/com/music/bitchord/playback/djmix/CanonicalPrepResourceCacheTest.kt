@@ -153,4 +153,25 @@ class CanonicalPrepResourceCacheTest {
         assertFalse(cache.hasStems("a", 1000, 10.01, 10.09))
         assertTrue(cache.hasStems("b", 1000, 20.01, 20.09, listOf(StemKind.VOCALS)))
     }
+    @Test fun exactLookupSkipsAStaleOrIncompleteFirstCoverAndKeepsSameBoundsFourStemResult() {
+        val rate = 1000
+        fun dry(start: Double, frames: Int, rightValue: Float = .3f) =
+            LoopRegion(FloatArray(frames) { .2f }, FloatArray(frames) { rightValue }, start)
+        fun put(cache: CanonicalResourceCache, region: LoopRegion, kinds: Set<StemKind>) {
+            val channels = kinds.associateWith { FloatArray(region.left.size) }
+            cache.putStems("a", StemSet(rate, region.left.size, region.start, channels, channels, kinds.size, 1f), region)
+        }
+        val cache = CanonicalResourceCache()
+        val two = setOf(StemKind.VOCALS, StemKind.OTHER)
+        val four = StemKind.entries.toSet()
+        put(cache, dry(10.0, 1000), two)
+        put(cache, dry(9.5, 2000, rightValue = .7f), four)
+        assertNull(cache.stems("a", rate, dry(10.0, 1000), four))
+        put(cache, dry(10.0, 1000), four)
+        assertEquals(four, cache.stems("a", rate, dry(10.0, 1000), four)?.left?.keys)
+        assertEquals(four, cache.stems("a", rate, dry(10.1, 800), four)?.left?.keys)
+        assertNull(cache.stems("b", rate, dry(10.0, 1000), four))
+        assertNull(cache.stems("a", 2000, dry(10.0, 1000), four))
+    }
+
 }

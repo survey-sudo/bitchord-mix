@@ -143,9 +143,40 @@ internal object ClubEnginePlanner {
     @Suppress("UNUSED_PARAMETER")
     fun portfolio(request: PlannerRequest, catalog: List<RecipeCatalogEntry>, limit: Int,
         includeSubtle: Boolean = false): TransitionPortfolio {
-        val generated = generateCandidates(request, catalog)
-        val ranked = MaestroJointRanker.rankWithEvidence(request, generated.candidates, limit)?.withEvidence().orEmpty()
-        return if (ranked.isNotEmpty()) TransitionPortfolio(ranked) else generated.copy(candidates = emptyList())
+        val pool = candidatePool(request, catalog)
+        val ranked = MaestroJointRanker.rankWithEvidence(pool.request, pool.candidates, limit,
+            counterfactual = pool.counterfactual, readinessLabel = pool.readinessLabel)?.withEvidence().orEmpty()
+        return if (ranked.isNotEmpty()) TransitionPortfolio(ranked) else pool.generated.copy(candidates = emptyList())
+    }
+
+    internal class CandidatePool(
+        val request: PlannerRequest,
+        val generated: TransitionPortfolio,
+        val candidates: List<TransitionPlanV1> = generated.candidates,
+        val counterfactual: MaestroJointRanker.Counterfactual? = null,
+        val readinessLabel: String? = null,
+    )
+
+    internal fun candidatePool(request: PlannerRequest, catalog: List<RecipeCatalogEntry>, trace: PlanTrace? = null): CandidatePool {
+        val readiness = request.stemReadiness
+            ?: return CandidatePool(request, generateCandidates(request, catalog, trace))
+        // Give the dry search its own placement budget and strict/soft admission. An unrelated
+        // cache entry cannot remove dry C1 or change which dry candidates were generated.
+        val dryRequest = request.copy(stemsExpected = false, preferNoStemVariant = true)
+        val dry = generateCandidates(dryRequest, catalog, trace)
+        val memo = mutableMapOf<String, Boolean>()
+        val checked = StemReadiness { plan ->
+            memo.getOrPut(plan.planId) {
+                request.stemsExpected && !request.preferNoStemVariant &&
+                    plan.planId !in request.excludedPlanIds && plan.requiredStems.isNotEmpty() && readiness.ready(plan)
+            }
+        }
+        val assumption = request.copy(stemsExpected = true, preferNoStemVariant = false, stemReadiness = checked)
+        val enabled = generateCandidates(assumption, catalog)
+        val stemCandidates = enabled.candidates.filter { it.requiredStems.isNotEmpty() && checked.ready(it) }
+        val candidates = if (stemCandidates.isEmpty()) dry.candidates else dry.candidates.filterNot { it.isFloor } + stemCandidates
+        return CandidatePool(if (stemCandidates.isEmpty()) dryRequest else assumption, dry, candidates,
+            MaestroJointRanker.Counterfactual(assumption, enabled.candidates), "exact")
     }
 
     fun generateCandidates(
@@ -918,7 +949,9 @@ internal object ClubEnginePlanner {
                 incomingLoopStartMixSec = extTeaser?.let { planApproach / 1000.0 },
                 incomingLoopReleaseMixSec = extTeaserReleaseMixMs?.plus(shift)?.div(1000.0) ?: extTeaser?.let { planHold / 1000.0 })
             val plan = TransitionPlanV1(
-                planId = "plan-${request.generation}-${recipe.id}-${move.technique}-$exit-$cue", generation = request.generation,
+                planId = "plan-${request.generation}-${recipe.id}-${move.technique}-$exit-$cue-$planRelease" +
+                    if (move.technique == DjTechnique.GROOVE_TRADE && request.stemsExpected && !request.preferNoStemVariant) "-stems" else "",
+                generation = request.generation,
                 outTrackId = out.trackId, inTrackId = incoming.trackId, outTitle = request.outTitle, inTitle = request.inTitle,
                 djLevel = legacyLevelForEnergy(request.mixEnergy), mixEnergy = request.mixEnergy,
                 geometry = TransitionGeometry.STRAIGHT, frozenExitMs = exit, frozenEntryMs = cue,
@@ -1062,7 +1095,7 @@ internal object ClubEnginePlanner {
             } else null
         }.distinctBy { it.mixMs }
         if (move.technique == DjTechnique.BASS_TRADE && bassEdges.isEmpty()) return null
-        return plan.copy(requiredStems = stemTargets,
+        return plan.copy(requiredStems = stemTargets, hasNoStemVariant = plan.hasNoStemVariant && stemTargets.isEmpty(),
             recipeParams = plan.recipeParams + (vocalEntry?.let { mapOf("vocalEntrySec" to it / 1000.0) } ?: emptyMap()),
             outgoingPitchSemitones = 0, choreography = move.copy(bassSwap = bassEdges.isNotEmpty(), bassEdges = bassEdges,
             melodySwap = harmony?.let { it.recommendMelodySwap || it.bestShiftSemitones != 0 } ?: run {

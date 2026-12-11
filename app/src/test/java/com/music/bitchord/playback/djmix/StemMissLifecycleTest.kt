@@ -10,6 +10,7 @@ import com.music.bitchord.djmix.core.machine.MixEffect
 import com.music.bitchord.djmix.core.machine.MixEvent
 import com.music.bitchord.djmix.core.machine.MixMachine
 import com.music.bitchord.djmix.core.machine.MixState
+import com.music.bitchord.djmix.core.contracts.ThermalLevel
 import com.music.bitchord.djmix.core.machine.PairKey
 import com.music.bitchord.djmix.core.recipes.RecipeRegistry
 import com.music.bitchord.playback.loopmix.LoopRegion
@@ -46,7 +47,7 @@ class StemMissLifecycleTest {
             assertEquals(2, r.inputs.size)
             assertNull(r.inputs[1].floorFrom)
             assertFalse(r.inputs[1].preferNoStemVariant)
-            assertNotNull(r.inputs[1].stemReadiness)
+            assertNotNull(r.inputs[1].exactStemInputs)
             val chosen = requireNotNull(ready.transitionPlanV1)
             assertNotEquals("fresh plan id", failed.planId, chosen.planId)
             assertFalse("a better stemless move exists, so the floor does not stand in", chosen.isFloor)
@@ -92,25 +93,61 @@ class StemMissLifecycleTest {
         }
     }
 
-    @Test fun aStemPlanHasNoDryVariantSoTheMachineNeverDegradesItInPlace() {
-        val frozen = Rig().use { r -> r.run(); requireNotNull(r.original.transitionPlanV1) }
-        fun effectsAtDegradeLead(plan: TransitionPlanV1): List<MixEffect.PrepareRenderer> {
-            val preparing = MixState.Preparing(PairKey("out", "in"), plan.generation, plan.djLevel, plan = plan,
-                regionsReady = true, stemsRequired = plan.requiredStems.size, lastPositionMs = 140_000)
-            // Inside the last six seconds before commit with the stems still missing.
-            return MixMachine.reduce(preparing, MixEvent.Tick(147_000, true)).second.filterIsInstance<MixEffect.PrepareRenderer>()
+    @Test fun rankAndAttachAskForTheSameConcretePcmAndKinds() {
+        Rig(cacheExact = true).use { r ->
+            r.run()
+            assertEquals(r.original.transitionPlanV1?.planId, r.pair.transitionPlanV1?.planId)
+            assertTrue(r.cacheQueries.size >= 2)
+            assertEquals(r.cacheQueries[0], r.cacheQueries[r.cacheQueries.size / 2])
+            assertEquals(r.cacheQueries[1], r.cacheQueries[r.cacheQueries.size / 2 + 1])
+            assertTrue(r.cacheQueries.first().second.contains(com.music.bitchord.playback.smart.StemKind.DRUMS))
+            assertNotNull(r.pair.outStems)
         }
-        assertTrue("control: a plan with a dry variant still degrades in place",
-            effectsAtDegradeLead(frozen.copy(hasNoStemVariant = true)).any { it.useNoStemVariant })
-        assertTrue("a stem move has none: it is ranked against, never played as a dry copy of itself",
-            effectsAtDegradeLead(frozen.copy(hasNoStemVariant = false)).none { it.useNoStemVariant })
     }
 
-    private enum class Rerank { STEMLESS, NOTHING, STEM_AGAIN }
+    @Test fun duplicatePlacementStillAdvancesToTheDryPass() {
+        Rig(rerank = Rerank.DUPLICATE).use { r ->
+            r.run()
+            assertTrue(r.original.transitionPlanV1!!.planId in r.inputs[1].excludedPlanIds)
+            assertTrue(r.inputs[2].preferNoStemVariant)
+            assertEquals(PrepState.PREPARED, r.pair.state)
+            assertTrue(requireNotNull(r.pair.transitionPlanV1).requiredStems.isEmpty())
+        }
+    }
+
+    @Test fun earlyBackgroundThermalOrCommitRequestsRankedDryRecoveryAndDoesNotMoveThePhrase() {
+        val frozen = Rig().use { r -> r.run(); requireNotNull(r.original.transitionPlanV1) }
+        val pending = MixState.Preparing(PairKey("out", "in"), frozen.generation, frozen.djLevel,
+            plan = frozen.copy(nextEligiblePhraseMs = frozen.frozenExitMs + 20_000),
+            regionsReady = true, stemsRequired = frozen.requiredStems.size, lastPositionMs = 140_000,
+            variantRevision = 12, floorAttempted = true)
+        val events = listOf(MixEvent.Backgrounded(true), MixEvent.ThermalChanged(
+            ThermalLevel.SEVERE), MixEvent.Tick(frozen.frozenExitMs - 1_000, true),
+            MixEvent.RegionsReady(frozen.planId, frozen.generation, stemCacheMiss = true, variantRevision = 12))
+        for (event in events) {
+            val (next, effects) = MixMachine.reduce(pending, event)
+            val attempt = effects.filterIsInstance<MixEffect.StartPrepare>().single()
+            assertEquals(pending.plan, attempt.stemRecoveryFrom)
+            assertEquals(frozen.generation + 1, attempt.generation)
+            assertEquals(event !is MixEvent.RegionsReady, attempt.preferNoStemVariant)
+            assertTrue(effects.none { it is MixEffect.PrepareRenderer || it is MixEffect.CancelPrepare })
+            assertEquals(next, MixMachine.reduce(next, MixEvent.PlanFrozen(frozen, frozen.generation, 12)).first)
+            val floor = frozen.copy(isFloor = true, planId = "anchored-floor", generation = attempt.generation,
+                requiredStems = emptySet(), hasNoStemVariant = true)
+            assertEquals(floor, MixMachine.reduce(next, MixEvent.PlanFrozen(floor, attempt.generation, 13)).first.plan)
+            assertNull(MixMachine.reduce(next, MixEvent.PlanFrozen(floor.copy(frozenExitMs = floor.frozenExitMs + 2000),
+                attempt.generation, 13)).first.plan)
+        }
+        val ready = pending.copy(stemsReady = true)
+        assertTrue(MixMachine.reduce(ready, MixEvent.Backgrounded(true)).second.none { it is MixEffect.StartPrepare })
+    }
+
+    private enum class Rerank { STEMLESS, NOTHING, STEM_AGAIN, DUPLICATE }
 
     private class Rig(
         private val rerank: Rerank = Rerank.STEMLESS,
         private val refuseFloor: Boolean = false,
+        private val cacheExact: Boolean = false,
     ) : StemWindowHost, AutoCloseable {
         override val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         override val mainDispatcher = Dispatchers.Unconfined
@@ -119,6 +156,7 @@ class StemMissLifecycleTest {
         val inputs = mutableListOf<PlanInput>()
         val decoded = mutableMapOf<String, LoopRegion>()
         val events = mutableListOf<Pair<String, Map<String, Any?>>>()
+        val cacheQueries = mutableListOf<Pair<Triple<String, Double, Int>, Set<com.music.bitchord.playback.smart.StemKind>>>()
         var separations = 0
         var decodeCalls = 0
         private var position = 10.0
@@ -140,12 +178,17 @@ class StemMissLifecycleTest {
             if (input.floorFrom != null) return if (refuseFloor) null else selector.select(input)
             if (inputs.size == 1) {
                 assertTrue(input.stemsExpected)
-                return stemPlan(input, "forced-stem-move").also { original = it }
+                return stemPlan(input, "forced-stem-move").also {
+                    original = it
+                    if (cacheExact) assertTrue(input.exactStemInputs?.invoke(it) == true)
+                }
             }
             // The re-rank. Which technique a ranker likes today is not under test: only how the lifecycle reacts.
             return when (rerank) {
-                Rerank.NOTHING -> null
+                // A generic selector returning a separately placed floor cannot consume the anchor fallback.
+                Rerank.NOTHING -> stemlessPlan(input).let { it.copy(transitionPlanV1 = it.transitionPlanV1?.copy(isFloor = true)) }
                 Rerank.STEMLESS -> stemlessPlan(input)
+                Rerank.DUPLICATE -> if (!input.preferNoStemVariant) original else stemlessPlan(input)
                 Rerank.STEM_AGAIN -> if (!input.preferNoStemVariant) stemPlan(input, "second-stem-move") else stemlessPlan(input)
             }
         }
@@ -183,8 +226,13 @@ class StemMissLifecycleTest {
         override fun capabilities() = ChoreoCaps.ALL
         override fun recentRecipeIdsSnapshot() = emptyList<String>()
         override fun currentTransitionsSinceLastAbrupt() = 999
-        // Provisional cache hit, exact-window miss: the CPU-only miss from the live session.
-        override fun hasCachedStems(trackId: String, sampleRate: Int, startSec: Double, endSec: Double) = true
+        override fun lookupStems(id: String, dry: LoopRegion, rate: Int,
+            kinds: Collection<com.music.bitchord.playback.smart.StemKind>): StemSet? {
+            if (!cacheExact) return null
+            cacheQueries += Triple(id, dry.start, dry.left.size) to kinds.toSet()
+            val channels = kinds.associateWith { FloatArray(dry.left.size) }
+            return StemSet(rate, dry.left.size, dry.start, channels, channels, kinds.size, 1f)
+        }
         override fun resolveTransitionPlanV1(selected: SelectedPlan, request: PrepRequest, gen: Long,
             outA: TrackAnalysis, inA: TrackAnalysis, script: ChoreoScript?) = selected.transitionPlanV1
         override fun decodeRegion(track: PrepTrack, fromSec: Double, toSec: Double, sampleRate: Int): LoopRegion {

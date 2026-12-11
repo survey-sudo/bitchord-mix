@@ -75,6 +75,7 @@ class StemCache(
         val scaleRight: FloatArray,
         val probeStride: Int,
         val probe: FloatArray,
+        val rightProbe: FloatArray,
     ) {
         val bytes: Long
             get() = (left.sumOf { it.size.toLong() } + right.sumOf { it.size.toLong() }) * 2L +
@@ -105,6 +106,15 @@ class StemCache(
         val key = Key(trackId, tag, stems.sampleRate, StemMath.samplesAt(stems.regionStartSec, stems.sampleRate), stems.frames)
         synchronized(memory) { memory.remove(key)?.let { memoryBytes -= it.bytes } }
         synchronized(diskLock) { runCatching { directory()?.let { fileFor(it, key).delete() } } }
+    }
+
+    /** Metadata-only work avoidance; not readiness. Never excludes an exact window by guessed geometry. */
+    fun mayHaveWindow(trackId: String, tag: String, rate: Int): Boolean {
+        synchronized(memory) {
+            if (memory.keys.any { it.trackId == trackId && it.tag == tag && it.sampleRate == rate }) return true
+        }
+        val head = prefix(trackId, tag, rate)
+        return directory()?.list { _, name -> name.startsWith(head) && name.endsWith(SUFFIX) }?.isNotEmpty() == true
     }
 
     /** Provisional planning probe. Exact reuse still verifies the caller's dry samples in [lookup]. */
@@ -197,6 +207,7 @@ class StemCache(
         right: FloatArray,
         sampleRate: Int,
         regionStartSec: Double,
+        requiredKinds: Collection<StemKind> = emptyList(),
     ): StemSet? {
         if (left.isEmpty() || left.size != right.size || sampleRate <= 0) return null
         val start = StemMath.samplesAt(regionStartSec, sampleRate)
@@ -205,13 +216,13 @@ class StemCache(
             memory.values.filter { it.key.trackId == trackId && it.key.tag == tag && it.key.sampleRate == sampleRate }
         }
         for (entry in candidates) {
-            if (!contains(entry.key, start, frames)) continue
+            if (!contains(entry.key, start, frames) || !entry.hasKinds(requiredKinds)) continue
             val offset = (start - entry.key.startSample).toInt()
-            if (!probeMatches(entry, offset, left)) continue
+            if (!probeMatches(entry, offset, left, right)) continue
             synchronized(memory) { memory[entry.key] } // touch (access order)
             return build(entry, offset, left, right, sampleRate, regionStartSec)
         }
-        val fromDisk = loadFromDisk(trackId, tag, sampleRate, start, frames, left) ?: return null
+        val fromDisk = loadFromDisk(trackId, tag, sampleRate, start, frames, left, right, requiredKinds) ?: return null
         remember(fromDisk)
         val offset = (start - fromDisk.key.startSample).toInt()
         return build(fromDisk, offset, left, right, sampleRate, regionStartSec)
@@ -239,6 +250,7 @@ class StemCache(
             FloatArray(quantizedRight.size) { quantizedRight[it].scale },
             stride,
             probe,
+            FloatArray(probe.size) { right[it * stride] },
         )
         remember(entry)
         runCatching { writeToDisk(entry) }.onFailure { AnalysisLog.warn("stem disk cache write failed", it) }
@@ -282,20 +294,25 @@ class StemCache(
         }
     }
 
+    private fun Entry.hasKinds(requiredKinds: Collection<StemKind>): Boolean = requiredKinds.all {
+        it == StemKind.OTHER || it in if (stemCount == 4) STORED_FOUR else STORED_TWO
+    }
+
     private fun contains(key: Key, start: Long, frames: Int): Boolean {
         if (frames <= 0 || key.frames < frames || start < key.startSample) return false
         val offset = start - key.startSample
         return offset >= 0L && offset <= (key.frames - frames).toLong()
     }
 
-    private fun probeMatches(entry: Entry, offset: Int, left: FloatArray): Boolean {
+    private fun probeMatches(entry: Entry, offset: Int, left: FloatArray, right: FloatArray): Boolean {
         val stride = entry.probeStride
         var index = (offset + stride - 1) / stride
         var checked = 0
         while (index < entry.probe.size) {
             val position = index * stride - offset
             if (position >= left.size) break
-            if (abs(left[position] - entry.probe[index]) > PROBE_TOLERANCE) return false
+            if (!(abs(left[position] - entry.probe[index]) <= PROBE_TOLERANCE) ||
+                !(abs(right[position] - entry.rightProbe[index]) <= PROBE_TOLERANCE)) return false
             checked++
             index++
         }
@@ -342,7 +359,7 @@ class StemCache(
         File(dir, prefix(key.trackId, key.tag, key.sampleRate) + "${key.startSample}_${key.frames}$SUFFIX")
 
     private fun diskBytes(frames: Int, stored: Int, probes: Int): Long =
-        HEADER_BYTES + probes * 4L + stored * 2L * (4L + frames * 2L)
+        HEADER_BYTES + probes * 8L + stored * 2L * (4L + frames * 2L)
 
     private fun writeToDisk(entry: Entry) {
         val dir = directory() ?: return
@@ -367,6 +384,7 @@ class StemCache(
                         out.writeInt(entry.probeStride)
                         out.writeInt(entry.probe.size)
                         for (value in entry.probe) out.writeFloat(value)
+                        for (value in entry.rightProbe) out.writeFloat(value)
                         // The in-RAM entry is already the exact int16 + per-channel scale form
                         // the disk cache wants: write it straight through, no re-quantisation.
                         val bytes = ByteArray(CHUNK * 2)
@@ -422,6 +440,8 @@ class StemCache(
         start: Long,
         frames: Int,
         left: FloatArray,
+        right: FloatArray,
+        requiredKinds: Collection<StemKind>,
     ): Entry? {
         val dir = directory() ?: return null
         val head = prefix(trackId, tag, sampleRate)
@@ -436,8 +456,8 @@ class StemCache(
             val file = File(dir, name)
             val entry = runCatching { read(file, key) }.getOrNull()
             // A failed read must not unlink a valid replacement from another cache instance.
-            if (entry == null) continue
-            if (!probeMatches(entry, (start - cachedStart).toInt(), left)) continue
+            if (entry == null || !entry.hasKinds(requiredKinds)) continue
+            if (!probeMatches(entry, (start - cachedStart).toInt(), left, right)) continue
             runCatching { file.setLastModified(System.currentTimeMillis()) }
             return entry
         }
@@ -465,6 +485,7 @@ class StemCache(
                 if (stride != probeStride(frames) || probeCount != (frames - 1) / stride + 1) return null
                 if (size != diskBytes(frames, stored, probeCount)) return null
                 val probe = FloatArray(probeCount) { input.readFloat() }
+                val rightProbe = FloatArray(probeCount) { input.readFloat() }
                 val bytes = ByteArray(CHUNK * 2)
                 val l = ArrayList<ShortArray>(stored)
                 val r = ArrayList<ShortArray>(stored)
@@ -493,14 +514,14 @@ class StemCache(
                         }
                     }
                 }
-                return Entry(key, if (stemCount >= 4) 4 else 2, confidence, l, r, scaleL, scaleR, stride, probe)
+                return Entry(key, if (stemCount >= 4) 4 else 2, confidence, l, r, scaleL, scaleR, stride, probe, rightProbe)
             }
         }
     }
 
     companion object {
         private const val MAGIC = 0x42435354 // "BCST"
-        private const val VERSION = 1
+        private const val VERSION = 2
         private const val SUFFIX = ".stm"
         private const val HEADER_BYTES = 44L
         private const val CHUNK = 1 shl 15

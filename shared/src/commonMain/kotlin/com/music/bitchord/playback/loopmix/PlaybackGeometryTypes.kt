@@ -1,7 +1,7 @@
 package com.music.bitchord.playback.loopmix
 
 /** A stretch of a song decoded for a deck: planar, at the renderer's rate, from track second [start]. */
-class LoopRegion(val left: FloatArray, val right: FloatArray, val start: Double)
+class LoopRegion(val left: FloatArray, val right: FloatArray, val start: Double, val assetVersion: String? = null)
 
 /** Bounded attribution; holds/tail/settle retain their existing clock geometry. */
 enum class GridSource(val telemetryValue: String) {
