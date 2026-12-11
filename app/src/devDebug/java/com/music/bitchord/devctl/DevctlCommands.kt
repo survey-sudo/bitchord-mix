@@ -13,10 +13,12 @@ import com.music.bitchord.BitChordApplication
 import com.music.bitchord.data.LocalMediaRepository
 import com.music.bitchord.data.model.QueueTier
 import com.music.bitchord.data.model.Song
+import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.playback.ACTION_CLEAR_BOUNDED_CONTEXT
 import com.music.bitchord.playback.AutomixTelemetry
 import com.music.bitchord.playback.DevelopmentHooks
 import com.music.bitchord.playback.PlaybackService
+import com.music.bitchord.playback.QueueShuffle
 import com.music.bitchord.playback.djmix.DjmixHeavyJobLock
 import com.music.bitchord.playback.djmix.PrepState
 import com.music.bitchord.playback.djmix.RetainedMixContext
@@ -45,6 +47,12 @@ internal class DevctlCommands(private val context: Context) {
     suspend fun execute(request: DevctlRequest): JsonObject {
         request.validate()
         val result: JsonElement = when (request.action) {
+            "configure" -> withContext(Dispatchers.Main) {
+                request.automix?.let(AppSettings::setSmartFadeEnabled)
+                request.energy?.let(AppSettings::setAutomixEnergy)
+                if (request.energyAuto) AppSettings.setAutomixEnergyAuto()
+                settingsJson()
+            }
             "search" -> {
                 val library = library()
                 val words = request.query.trim().split(Regex("\\s+")).filter(String::isNotEmpty)
@@ -93,6 +101,13 @@ internal class DevctlCommands(private val context: Context) {
         return buildJsonObject { put("ok", true); put("action", request.action); put("result", result) }
     }
 
+    private fun settingsJson(): JsonObject = buildJsonObject {
+        put("automix", AppSettings.smartFadeEnabled.value)
+        put("energyMode", AppSettings.automixEnergyMode.value.name)
+        put("manualEnergy", AppSettings.automixEnergy.value)
+        put("effectiveEnergy", AppSettings.effectiveMixEnergy())
+    }
+
     private suspend fun library(): List<Song> =
         (LocalMediaRepository.getDownloadedSongs(context) + LocalMediaRepository.getLocalMusic(context))
             .distinctBy { it.videoId }.sortedWith(compareBy<Song> { it.title.lowercase() }.thenBy { it.videoId })
@@ -113,9 +128,9 @@ internal class DevctlCommands(private val context: Context) {
     /** All Media3 access stays on its application looper. Uses the same service/queue APIs as UI. */
     private suspend fun playback(request: DevctlRequest): JsonObject {
         val songs = if (request.action in setOf("pair", "next")) library().associateBy { it.videoId } else emptyMap()
-        val pairItems = if (request.action == "pair") listOf(request.outId, request.inId).map { id ->
-            requireNotNull(songs[id]) { "Unknown library mediaId: $id (use search)" }
-                .copy(queueEntryId = UUID.randomUUID().toString(), queueTier = QueueTier.CONTEXT).toMediaItem()
+        val pairItems = if (request.action == "pair") listOf(request.outId, request.inId).mapIndexed { index, id ->
+            QueueShuffle.withQueueMetadata(requireNotNull(songs[id]) { "Unknown library mediaId: $id (use search)" }
+                .copy(queueEntryId = UUID.randomUUID().toString(), queueTier = QueueTier.CONTEXT).toMediaItem(), newCanonicalIndex = index)
         } else emptyList()
         val nextItem = if (request.action == "next") requireNotNull(songs[request.mediaId]) {
             "Unknown library mediaId: ${request.mediaId} (use search)"
@@ -134,6 +149,7 @@ internal class DevctlCommands(private val context: Context) {
                         controller.pause()
                         controller.repeatMode = Player.REPEAT_MODE_OFF
                         controller.shuffleModeEnabled = false
+                        QueueShuffle.setCanonicalContext(pairItems)
                         controller.setMediaItems(pairItems, 0, 0L)
                         controller.prepare()
                     }
@@ -156,6 +172,10 @@ internal class DevctlCommands(private val context: Context) {
                     }
                 }
                 buildJsonObject {
+                    put("settings", settingsJson())
+                    DevelopmentHooks.preparer()?.state?.value?.let { pair ->
+                        put("prepState", pair.state.name); put("planId", pair.transitionPlanV1?.planId); put("generation", pair.generation)
+                    }
                     put("currentIndex", controller.currentMediaItemIndex); put("positionMs", controller.currentPosition)
                     put("isPlaying", controller.isPlaying); put("playWhenReady", controller.playWhenReady)
                     put("playbackState", controller.playbackState)

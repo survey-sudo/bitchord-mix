@@ -7,6 +7,7 @@ The host wrapper prints one JSON object to stdout. It preserves `ADB_SERVER_SOCK
 ```sh
 export ANDROID_SERIAL=<m6-serial-or-relay-target>
 export ADB_SERVER_SOCKET=<as supplied by the PC relay>
+tools/devctl/devctl.sh configure --automix on --energy auto
 tools/devctl/devctl.sh search "song title" --limit 20
 tools/devctl/devctl.sh pair <out-media-id> <in-media-id>
 tools/devctl/devctl.sh next <media-id>
@@ -27,7 +28,11 @@ tools/devctl/devctl.sh reset-taste
 tools/devctl/devctl.sh reset-analysis --confirm
 ```
 
+`configure` explicitly enables/disables AutoMix and optionally selects Auto energy or a manual 0–100 value through the existing `AppSettings` setters. Nothing is enabled or changed merely by installing DEVCTL or reading status. A fresh app install defaults AutoMix off, so start with `configure --automix on --energy auto`. Search also requires the normal app audio-library permission (on Android 13+, grant with `adb shell pm grant com.dev.bitchord android.permission.READ_MEDIA_AUDIO`).
+
 `pair` puts exactly A then B into Media3's queue and prepares it; `next` inserts a user-queue item after the current item. `seek-before` is guarded by the plan id and seeks the current outgoing deck to `frozenExitMs - N seconds`; it refuses a stale pair. `override` selects only a prepared portfolio candidate that the existing ranker already produced. It does not change ranking weights, scores, or portfolio membership, requires native verification and the existing safe lead window, and adds a `DEVCTL_OVERRIDE ... rankingUnchanged=true` placement reason to the retained plan and subsequent flag export.
+
+For A/B testing, queue and play the pair, wait for `status` to report `PREPARED`, read `candidates`, and apply any override **before** seeking near the transition (the normal safe promotion path needs at least 20 seconds of lead). Then read the accepted plan ID and use `seek-before`. Capture/export selects the active or last-completed transition once and reports missing capture rather than substituting another generation.
 
 `capture` uses the existing `DjmixServices.flagSelectedMixAsync` capture pin and returns the captured `mix_capture.wav`/`.flac` when the transition supplied one; `export` copies the complete `Flag this mix` zip. Both outputs are copied through `run-as` and checked by size and SHA-256. `reset-taste` calls the existing serialized `DjmixServices.resetLearnedPreferences` path. `reset-analysis` first force-stops the package, cancels analysis workers, deletes analysis DB rows and legacy/cache analysis files, and preserves taste/history, music, and model assets; it refuses to run after playback has rebound in the new process.
 
