@@ -1393,11 +1393,12 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                 }
                 try {
                     val landed = results[trackId]
-                    // restoreFromDjmixStore above rehydrates an evicted V3 map. Only
-                    // an actual stored/resident map can attest a missing structure pass.
+                    // restoreFromDjmixStore above rehydrates an evicted V3 map first. A map that is
+                    // still absent after that has no PCM-enriched structure anywhere (e.g. a legacy
+                    // AnalysisStore scalar FULL), which is exactly the missing pass to schedule.
                     val landedMap = PhraseMaps.get(trackId)
                     if (!refreshing && landed?.isUsable == true && landed.quality == TrackAnalysis.QUALITY_FULL &&
-                        trackId !in provisional && trackId !in sourcePending && usableComplete && landedMap != null &&
+                        trackId !in provisional && trackId !in sourcePending && usableComplete &&
                         StructureRestorePolicy.needsEnrichment(landedMap, (landed.duration * 1000).toLong()) &&
                         structureAttempts[trackId] != retryKey
                     ) {

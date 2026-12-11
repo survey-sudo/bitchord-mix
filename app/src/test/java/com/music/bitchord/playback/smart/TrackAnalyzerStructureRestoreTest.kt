@@ -174,6 +174,17 @@ class TrackAnalyzerStructureRestoreTest {
         verify(exactly = 0) { pipeline.analyze(any(), any(), any(), any(), any()) }
     }
 
+    @Test fun legacyFullScalarWithNoMapAnywhereRunsOnlyEnrichment() = runBlocking {
+        // Legacy AnalysisStore restore: usable scalar FULL, no resident map and no V3 row.
+        results[id] = TrackAnalysisV3Mapper.fromV3(row())
+        repeat(25) { n -> PhraseMaps.put("legacy-$n", requireNotNull(TrackAnalysisV3Mapper.toPhraseMap(row().copy(trackId = "legacy-$n")))) }
+        assertNull(PhraseMaps.get(id))
+        assertTrue(withTimeout(5_000) { analyzer.ensureFullAnalysis(id) })
+        drain()
+        verify(exactly = 1) { pipeline.enrichRestoredStructure(id, uri, any(), any()) }
+        verify(exactly = 0) { pipeline.analyze(any(), any(), any(), any(), any()) }
+    }
+
     private fun assertFullPromotion() {
         assertEquals(TrackAnalysis.QUALITY_FULL, analyzer.analysisFor(id).quality)
         assertFalse(id in provisional)
