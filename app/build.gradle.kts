@@ -139,6 +139,12 @@ android {
         }
     }
 
+    // DEVCTL exists only in the intersection of the dev flavor and debug build type.
+    // Every other variant gets an empty lifecycle hook, not the control implementation.
+    listOf("prodDebug", "prodRelease", "devRelease", "prodBenchmark", "devBenchmark").forEach { variant ->
+        sourceSets.maybeCreate(variant).java.srcDir("src/withoutDevctl/java")
+    }
+
     externalNativeBuild {
         cmake {
             path = file("src/main/cpp/CMakeLists.txt")
@@ -625,3 +631,14 @@ if (providers.gradleProperty("bitchord.bundleWear").orNull != "false" && findPro
  */
 // FORK-HOOK(gradle-djmix): compileSdk 36 vs innertubex AAR minCompileSdk 37
 tasks.configureEach { if (name.endsWith("AarMetadata")) enabled = false }
+
+// Inspects the assembled artifact, not merely source-set intent or an R8 mapping.
+// Keep release APK cleanup with the operator after this proof has been recorded.
+tasks.register<Exec>("checkDevctlReleaseExclusion") {
+    group = "verification"
+    description = "Check prodRelease merged manifests and APK DEX class definitions exclude DEVCTL"
+    dependsOn("assembleProdRelease")
+    commandLine("python3", rootProject.file("tools/devctl/check_release.py").absolutePath,
+        "--build-dir", layout.buildDirectory.get().asFile.absolutePath,
+        "--output", layout.buildDirectory.file("reports/devctl-release-exclusion.json").get().asFile.absolutePath)
+}
