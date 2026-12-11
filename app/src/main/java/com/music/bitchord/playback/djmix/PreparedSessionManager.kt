@@ -686,15 +686,9 @@ internal class PreparedSessionManager(
 
 internal fun PreparedPair.withPreparedSession(session: LoopMixSession, useNoStemVariant: Boolean): PreparedPair {
     val useNoStem = useNoStemVariant || session.canonicalNoStemVariant
-    val installedScript = if (useNoStem) session.canonicalScript ?: canonicalNoStemScript
-        else session.canonicalScript ?: canonicalScript
-    val basePlan = session.acousticVerifiedPlan ?: transitionPlanV1
-    val handoff = installedScript?.terminalHandoff
-    val stampedPlan = if (basePlan != null && handoff != null && basePlan.terminalHandoff != handoff)
-        basePlan.copy(terminalHandoff = handoff) else basePlan
     return copy(
         plan = session.plan,
-        transitionPlanV1 = stampedPlan,
+        transitionPlanV1 = session.acousticVerifiedPlan ?: transitionPlanV1,
         frozenRecipe = session.acousticVerifiedPlan?.let { RecipeRegistry.byId(it.recipeId) } ?: frozenRecipe,
         plannedWindowStartSec = session.acousticVerifiedPlan?.frozenExitMs?.div(1000.0) ?: plannedWindowStartSec,
         plannedWindowEndSec = session.acousticVerifiedPlan?.let { (it.frozenExitMs + it.overlapDurationMs) / 1000.0 } ?: plannedWindowEndSec,

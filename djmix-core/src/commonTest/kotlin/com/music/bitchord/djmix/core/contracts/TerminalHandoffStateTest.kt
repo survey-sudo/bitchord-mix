@@ -86,6 +86,85 @@ class TerminalHandoffStateTest {
         assertEquals(script.terminalHandoff, json.decodeFromString(TransitionScriptV1.serializer(), encoded).terminalHandoff)
     }
 
+    @Test
+    fun loopedOutgoingDeckMapsToPhysicalSourceFramesWithinRegion() {
+        val sr = 48_000
+        val regionStartSec = 100.0
+        val loopStart = 897_600L
+        val loopEnd = 1_021_200L
+        val releaseAt = 2_751_600.0
+        val regionFrameCount = 2_200_000
+        // Unwrapped position advances past releaseAt to 3_624_583; physical = loopEnd + (3_624_583 - releaseAt) = 1_894_183.
+        val out = DeckRenderSetupV1(
+            regionStartSec = regionStartSec,
+            frameCount = regionFrameCount,
+            loopStartFrame = loopStart,
+            loopEndFrame = loopEnd,
+            releaseAtFrame = releaseAt,
+            knotFrames = listOf(0.0, 3_624_583.0),
+            knotPositions = listOf(0.0, 3_624_583.0),
+            runOn = false,
+            stopAtMixSec = 3_624_583.0 / sr,
+            prerollSec = 0.4,
+            levelGain = 1f,
+            fadeOutTrackSec = null,
+        )
+        val inbound = deck(regionStartSec = 5.0, seconds = 10.0, stopSec = 12.0, runOn = true, fade = 15.0)
+        val state = TerminalHandoffState.fromGeometry(
+            geometry(out, inbound, handoverSec = 10.0, handoverTrackSec = 15.0, incomingStartSec = 0.0, incomingStartTrackSec = 5.0),
+            sr,
+        )
+        val expectedPhysicalLocal = loopEnd + (3_624_583L - releaseAt.roundToLong())
+        assertEquals((regionStartSec * sr).roundToLong() + expectedPhysicalLocal, state.outConsumedEndFrame)
+        assertTrue(state.outConsumedEndFrame <= (regionStartSec * sr).roundToLong() + regionFrameCount)
+    }
+
+    @Test
+    fun loopedIncomingDeckUsesHandoverTrackSecWithoutLoopOvershoot() {
+        val sr = 48_000
+        val regionStartSec = 10.0
+        val loopStart = 48_000L
+        val loopEnd = 144_000L
+        val releaseAt = 336_000.0 // 2 extra loop repeats = 192_000 unwrapped frames
+        // At handover (8s = 384_000 mix frames), unwrapped knot is 384_000, physical local = 144_000 + (384_000 - 336_000) = 192_000 (= 4.0s local -> 14.0s track).
+        val inbound = DeckRenderSetupV1(
+            regionStartSec = regionStartSec,
+            frameCount = 480_000,
+            loopStartFrame = loopStart,
+            loopEndFrame = loopEnd,
+            releaseAtFrame = releaseAt,
+            knotFrames = listOf(0.0, 384_000.0),
+            knotPositions = listOf(0.0, 384_000.0),
+            runOn = true,
+            stopAtMixSec = 10.0,
+            prerollSec = 0.4,
+            levelGain = 1f,
+            fadeOutTrackSec = 14.0,
+        )
+        val out = deck(regionStartSec = 60.0, seconds = 8.0, stopSec = 8.0, runOn = false, fade = null)
+        val state = TerminalHandoffState.fromGeometry(
+            geometry(out, inbound, handoverSec = 8.0, handoverTrackSec = 14.0, incomingStartSec = 0.0, incomingStartTrackSec = 10.0),
+            sr,
+        )
+        assertEquals((14.0 * sr).roundToLong(), state.firstStillPlayableInFrame)
+        assertEquals(state.firstStillPlayableInFrame, state.inConsumedEndFrame)
+        assertTrue(state.firstStillPlayableInFrame < (regionStartSec * sr).roundToLong() + 384_000L)
+    }
+
+    @Test
+    fun extrapolationPastLastKnotMatchesHostRateRules() {
+        val outExtreme = DeckRenderSetupV1(
+            regionStartSec = 0.0, frameCount = 480_000,
+            loopStartFrame = 0, loopEndFrame = 0, releaseAtFrame = null,
+            knotFrames = listOf(0.0, 48_000.0), knotPositions = listOf(0.0, 62_400.0), // 1.30x > 1.15x clamp
+            runOn = false, stopAtMixSec = 2.0, prerollSec = 0.4, levelGain = 1f, fadeOutTrackSec = null,
+        )
+        val inRunOn = outExtreme.copy(runOn = true)
+        // 1s past last knot: non-runOn clamps to 1.15x (+55_200), runOn uses 1.0x (+48_000).
+        assertEquals(62_400.0 + 55_200.0, canonicalKnotPositionAt(outExtreme, 96_000.0))
+        assertEquals(62_400.0 + 48_000.0, canonicalKnotPositionAt(inRunOn, 96_000.0))
+    }
+
     private fun deck(
         regionStartSec: Double, seconds: Double, stopSec: Double, runOn: Boolean, fade: Double?,
     ): DeckRenderSetupV1 {
