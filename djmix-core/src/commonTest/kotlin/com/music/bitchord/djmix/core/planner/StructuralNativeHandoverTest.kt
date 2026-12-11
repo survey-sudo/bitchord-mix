@@ -23,8 +23,10 @@ class StructuralNativeHandoverTest {
             vocalPresence50fps = List(13_500) { .02f },
             structure = SongStructureV3(phraseLenBars = 8,
                 phrases = phrases.mapIndexed { i, at -> PhraseBoundaryV3(at, i * 8, .9f) },
-                // No instrumental/outro label: an ordinary closing phrase is still usable.
-                sections = phrases.zipWithNext { a, b -> StructureSectionV3(a, b, type = SectionType.VERSE, energy = .6f) }))
+                // No instrumental/outro label on A; B's later phrases include a strict-eligible CHORUS.
+                sections = phrases.zipWithNext().mapIndexed { idx, (a, b) ->
+                    StructureSectionV3(a, b, type = if (idx == 1 || idx == 2) SectionType.CHORUS else SectionType.VERSE, energy = .6f)
+                }))
     }
 
     @Test
