@@ -390,7 +390,8 @@ object TrackAnalysisV3Mapper {
             breakdowns = v3.structure.breakdowns.map { it.startMs / 1000.0..it.endMs / 1000.0 },
             chorusRepeats = v3.structure.chorusFamilies.map { it.occurrenceStartMs.map { ms -> ms / 1000.0 } },
             phraseConfidence = v3.structure.phraseConfidence.toDouble(),
-            structureVersion = 1,
+            structureVersion = v3.structure.structurePass?.algorithmVersion ?: 1,
+            structurePass = v3.structure.structurePass,
             structure = null,
             storedStructure = StoredStructureEvidence(
                 phrases = v3.structure.phrases,
@@ -550,6 +551,7 @@ object TrackAnalysisV3Mapper {
             barChroma12 = barChroma12,
             // Only when it is not the downbeat list: empty keeps rows small and reads as "same as downbeatsMs".
             barGridMs = barGridMs.takeIf { it != downbeatsMs }.orEmpty(),
+            structurePass = map?.structurePass,
         )
     }
 

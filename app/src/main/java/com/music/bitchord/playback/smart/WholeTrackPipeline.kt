@@ -226,6 +226,27 @@ internal class WholeTrackPipeline(
     private val copyToRead: (String, Uri, Double) -> AudioCopy?,
     private val structureModel: () -> OrtStructureModel? = { null },
 ) {
+    data class StructureEnrichment(val map: SongMap, val provenance: TrackAnalysisProvenance, val copyKey: String)
+
+    /** Restored usable scalar analysis keeps playing; only decode feature PCM and reuse its grid/vocals. */
+    fun enrichRestoredStructure(trackId: String, uri: Uri, analysis: TrackAnalysis, shouldAbort: () -> Boolean): StructureEnrichment? {
+        if (!analysis.isUsable || shouldAbort() || skipPhraseStructure()) return null
+        val copy = copyToRead(trackId, uri, analysis.duration) ?: return null
+        if (copy.rendition?.isComplete == false) return null
+        val oldHash = analysis.provenance?.sourceHash
+        val sourceHash = copy.provenance.sourceHash
+        if (!oldHash.isNullOrBlank() && !sourceHash.isNullOrBlank() && oldHash != sourceHash) return null
+        val audio = decodeWholeTrack(trackId, uri, copy, analysis.duration, shouldAbort, featureOnly = true)
+        val samples = audio.featureSamples ?: return null
+        if (audio.decodedShort || shouldAbort()) return null
+        val (map, _) = buildPhraseMap(trackId, samples, audio.structRate, analysis.bpm, analysis.duration,
+            analysis.contentEndTime.takeIf { it > 0 } ?: analysis.duration,
+            analysis.downbeats.toDoubleArray().takeIf { it.isNotEmpty() },
+            analysis.vocalPresence50fps.toFloatArray().takeIf { it.isNotEmpty() }, analysis.vocalActivityMask,
+            shouldAbort, inputFingerprint = sourceHash ?: copy.key, publish = false)
+        return map?.takeUnless { shouldAbort() }?.let { StructureEnrichment(it, copy.provenance, copy.key) }
+    }
+
     /** Optional enrichment runs only after the baseline FULL analysis has been published. */
     fun refineBoundaryVocals(trackId: String, uri: Uri, analysis: TrackAnalysis, shouldAbort: () -> Boolean): TrackAnalysis = runCatching {
         val allowed = !isStopped() && !isOverheated() && !shouldAbort() && canUseWindowedStems() &&
@@ -284,6 +305,7 @@ internal class WholeTrackPipeline(
         copy: AudioCopy,
         effectiveDuration: Double,
         shouldAbort: () -> Boolean,
+        featureOnly: Boolean = false,
     ): WholeTrackAudio {
         val structRate = TrackFeatures.sampleRate
         val decodeStarted = elapsedNow()
@@ -331,7 +353,7 @@ internal class WholeTrackPipeline(
             pcm.samples
         }
 
-        val wholeModelScope = decodedSeconds <= MAX_WHOLE_MODEL_SECONDS
+        val wholeModelScope = !featureOnly && decodedSeconds <= MAX_WHOLE_MODEL_SECONDS
         val modelSamples = if (wholeModelScope) {
             if (abs(pcm.sampleRate - MelSpectrogram.sampleRate) > 1.0) {
                 MelSpectrogram.resample(pcm.samples, pcm.sampleRate, MelSpectrogram.sampleRate)
@@ -368,6 +390,8 @@ internal class WholeTrackPipeline(
         presence50fps: FloatArray?,
         dspMask: List<Double>,
         shouldAbort: () -> Boolean,
+        inputFingerprint: String = "",
+        publish: Boolean = true,
     ): Pair<SongMap?, Long> {
         if (skipPhraseStructure()) return null to 0L
         val started = elapsedNow()
@@ -392,6 +416,7 @@ internal class WholeTrackPipeline(
         val map = runCatching {
             StructureAnalyzer.fromPcm(
                 trackKey = trackId,
+                inputFingerprint = inputFingerprint,
                 pcm = fullPcm,
                 sampleRate = structRate.toInt(),
                 bpm = bpm.coerceAtLeast(1.0),
@@ -410,7 +435,7 @@ internal class WholeTrackPipeline(
         val correctedMap = baseMap?.let { applyPcmFalseEndingsAndIntroSalience(it, fullPcm, structRate, audibleEndSec) }
         val structWallMs = elapsedNow() - started
         if (correctedMap != null && !shouldAbort()) {
-            PhraseMaps.put(trackId, correctedMap)
+            if (publish) PhraseMaps.put(trackId, correctedMap)
             val v2 = correctedMap.structure
             Log.i(
                 "BitChordPhrase",
@@ -728,6 +753,7 @@ internal class WholeTrackPipeline(
             featureSamples = featureSamples,
             structRate = audio.structRate,
             bpm = leading?.bpm ?: features.bpm,
+            inputFingerprint = copy.provenance.sourceHash ?: copy.key,
             effectiveDuration = effectiveDuration,
             audibleEndSec = audibleEndSec,
             downbeatsHint = downbeats.toDoubleArray().takeIf { it.isNotEmpty() },
