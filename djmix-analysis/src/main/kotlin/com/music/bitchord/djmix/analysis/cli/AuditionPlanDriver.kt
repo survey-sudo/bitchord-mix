@@ -289,7 +289,7 @@ object AuditionPlanDriver {
     internal fun materialize(
         frozen: TransitionPlanV1, recipe: RecipeV2, outAnalysis: TrackAnalysis, inAnalysis: TrackAnalysis,
         outMap: SongMap?, inMap: SongMap?, outAudio: WavReader.Stereo, inAudio: WavReader.Stereo,
-        positionMs: Long, stemsExpected: Boolean, freezeVc108Rates: Boolean = false,
+        positionMs: Long, stemsExpected: Boolean,
     ): Materialization {
         val level = PlaybackDjLevel.valueOf(frozen.djLevel.name)
         val configuration = PlaybackChoreoPreparation.Configuration(
@@ -348,12 +348,11 @@ object AuditionPlanDriver {
             plan, clock, knots, outPcm, inPcm, 48_000, inLevel,
             highQuality = true, outStopAtSec = PlaybackChoreoPreparation.outgoingStopAt(plan, clock),
         )
-        val geometry = if (freezeVc108Rates) RecipeInterpreter.freezeVc108DeckRates(runtimeFrozen, rawGeometry, 48_000)
-            else rawGeometry
+        val geometry = RecipeInterpreter.freezeVc108DeckRates(runtimeFrozen, rawGeometry, 48_000)
         val (outRef, inRef) = CanonicalGeometryBuilder.canonicalRegionRefs(
             runtimeFrozen.outTrackId, runtimeFrozen.inTrackId, outPcm, inPcm, 48_000, geometry,
         )
-        return Materialization(runtimeFrozen, geometry, outRef, inRef)
+        return Materialization(runtimeFrozen.stampTerminalHandoff(geometry, 48_000), geometry, outRef, inRef)
     }
 
     /** Host PCM I/O adapter: preserve actual frame origins and never pad absent source audio. */

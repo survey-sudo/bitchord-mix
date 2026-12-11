@@ -38,6 +38,7 @@ import com.music.bitchord.djmix.core.contracts.RollFxParams
 import com.music.bitchord.djmix.core.contracts.ScriptFxParams
 import com.music.bitchord.djmix.core.contracts.SpinbackFxParams
 import com.music.bitchord.djmix.core.contracts.StemKind
+import com.music.bitchord.djmix.core.contracts.TerminalHandoffState
 import com.music.bitchord.djmix.core.contracts.StemRegionRef
 import com.music.bitchord.djmix.core.contracts.StepTimeV2
 import com.music.bitchord.djmix.core.contracts.SweepFxParams
@@ -699,6 +700,7 @@ object RecipeInterpreter {
             archetypeTechnique = vc108Move?.technique?.takeIf { vc108Rack != null },
             djLevel = plan.djLevel.takeIf { geometry != null },
             recipeId = recipe.id.takeIf { geometry != null },
+            terminalHandoff = geometry?.let { TerminalHandoffState.fromGeometry(it, outRegion.sampleRateHz) },
         )
 
         if (geometry != null) return ScriptExecutionGuard.validateFrozen(script, plan, availableCapabilities)

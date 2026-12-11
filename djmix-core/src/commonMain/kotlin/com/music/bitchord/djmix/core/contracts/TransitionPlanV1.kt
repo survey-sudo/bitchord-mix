@@ -1,5 +1,7 @@
 package com.music.bitchord.djmix.core.contracts
 
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 
 /**
@@ -73,6 +75,7 @@ data class CandidateEvidence(
  * Frozen transition plan produced by `PairPreparer` (`schema = 1`).
  * Execution identity is strictly `(outTrackId, inTrackId, generation)` rather than structural equality.
  */
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class TransitionPlanV1(
     val schema: Int = 1,
@@ -119,6 +122,12 @@ data class TransitionPlanV1(
      * exists, empty for a dry session. The single source for the published stem mode.
      */
     val attachedStems: Set<DeckStemRequirement>? = null,
+    /**
+     * Source ranges this transition consumed, filled when canonical geometry is materialized.
+     * Null on ranked plans. Omitted from JSON while null so older documents stay unchanged.
+     */
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val terminalHandoff: TerminalHandoffState? = null,
 ) {
     init {
         mixEnergy = mixEnergy.coerceIn(0, 100)

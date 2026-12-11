@@ -498,6 +498,7 @@ data class Vc105RackConfig(
  * but complete execution must pass ScriptExecutionGuard before preparation/export/render/replay.
  * Shared contract between the device renderer, host CLI `--render`, replay, and audition.
  */
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class TransitionScriptV1(
     val schema: Int = 1,
@@ -519,6 +520,12 @@ data class TransitionScriptV1(
     val archetypeTechnique: DjTechnique? = null,
     val djLevel: DjLevel? = null,
     val recipeId: String? = null,
+    /**
+     * Source ranges consumed by this render, filled from [renderGeometry] at materialization.
+     * Null on scripts that have no canonical geometry. Omitted from JSON while null.
+     */
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val terminalHandoff: TerminalHandoffState? = null,
 ) {
     init {
         require(schema == 1) { "TransitionScriptV1 requires schema == 1, got $schema" }

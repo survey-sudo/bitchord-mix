@@ -8,6 +8,7 @@ import com.music.bitchord.playback.smart.LoopMix
 import com.music.bitchord.playback.smart.StemSet
 import com.music.bitchord.playback.smart.TrackAnalysis
 import com.music.bitchord.playback.smart.choreo.AutomixV2Choreo
+import com.music.bitchord.playback.smart.choreo.PlaybackChoreoPreparation
 import com.music.bitchord.playback.smart.choreo.Candidate
 import com.music.bitchord.playback.smart.choreo.ChoreoInputs
 import com.music.bitchord.playback.smart.choreo.ChoreoScript
@@ -27,6 +28,7 @@ import com.music.bitchord.djmix.core.contracts.TransitionScriptV1
 import com.music.bitchord.djmix.core.contracts.AudioRegionRef
 import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.RenderGeometryV1
+import com.music.bitchord.djmix.core.contracts.stampTerminalHandoff
 import com.music.bitchord.djmix.core.contracts.StemRegionRef
 import com.music.bitchord.djmix.core.contracts.Vc105RackConfig
 import com.music.bitchord.djmix.core.contracts.Vc108FilterMode
@@ -145,17 +147,9 @@ internal object ChoreoScriptBuilder {
             "frozen_recipe_id_mismatch",
         )
         val clock = LoopMix.Clock(effectivePlan)
-        val echoHold = if (effectivePlan.echoTail) effectivePlan.out.beatSec * 8 else 0.0
-        val outStop = clock.releaseAt + 0.05 + echoHold + effectivePlan.exitTailSeconds
-        val tailRate = if (clock.beats >= 1) {
-            val b0 = clock.beatTimes[clock.beats - 1]
-            val b1 = clock.beatTimes[clock.beats]
-            (effectivePlan.out.beatSec / (b1 - b0).coerceAtLeast(1e-6)).coerceIn(0.85, 1.15)
-        } else 1.0
-        val knots = LoopMixSession.buildDeckKnots(
-            effectivePlan, clock, sampleRate, outAnalysis, inAnalysis,
-            !effectivePlan.outLoops && outStop > clock.releaseAt + 1e-6,
-            outStop, tailRate, straightRateMode, level,
+        val outStop = PlaybackChoreoPreparation.outgoingStopAt(effectivePlan, clock)
+        val knots = PlaybackChoreoPreparation.knotsFor(
+            effectivePlan, clock, sampleRate, outAnalysis, inAnalysis, straightRateMode, level,
         )
         val originalGeometry = canonicalGeometry(
             effectivePlan, clock, knots, outRegion, inRegion, sampleRate,
@@ -186,7 +180,9 @@ internal object ChoreoScriptBuilder {
             return when (val guarded = ScriptExecutionGuard.validateFrozen(
                 frozenScript, frozenPlan, FxCapability.fromMask(caps),
             )) {
-                is MixOutcome.Ok -> MixOutcome.Ok(CanonicalCompilation(recipe, geometry, guarded.value))
+                is MixOutcome.Ok -> MixOutcome.Ok(CanonicalCompilation(
+                    recipe, geometry, guarded.value.stampTerminalHandoff(geometry, sampleRate),
+                ))
                 is MixOutcome.Refused -> guarded
                 is MixOutcome.Failed -> guarded
             }

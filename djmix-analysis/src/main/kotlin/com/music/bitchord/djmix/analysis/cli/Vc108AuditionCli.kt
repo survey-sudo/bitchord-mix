@@ -162,7 +162,7 @@ internal object Vc108AuditionCli {
         val material = AuditionPlanDriver.materialize(candidate, recipe,
             TrackAnalysisV3Mapper.fromV3(out.analysis), TrackAnalysisV3Mapper.fromV3(incoming.analysis),
             TrackAnalysisV3Mapper.toSongMap(out.analysis), TrackAnalysisV3Mapper.toSongMap(incoming.analysis),
-            out.pcm, incoming.pcm, request.positionMs, stemsExpected = out.stems.isNotEmpty(), freezeVc108Rates = true)
+            out.pcm, incoming.pcm, request.positionMs, stemsExpected = out.stems.isNotEmpty())
         val plan = material.plan
         writeJsonAtomically(File(dir, "geometry.json"), auditionJson.encodeToString(RenderGeometryV1.serializer(), material.geometry))
         val outPath = AuditionPlanDriver.writeSlice(out.pcm, material.geometry.out, File(dir, "out.f32"))
