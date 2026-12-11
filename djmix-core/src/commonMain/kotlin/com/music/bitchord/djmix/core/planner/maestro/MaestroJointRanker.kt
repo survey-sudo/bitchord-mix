@@ -255,7 +255,9 @@ internal object MaestroJointRanker {
         val resolvesBuild = outgoingBuildEnds.any { abs(TrackSignalOps.musicalArrivalAt(out, it) - outStrike) <= 40 }
         val strikePhrase = out.structure.phrases.any { it.confidence >= .65f && abs(it.timeMs - outStrike) <= 40 }
         val strikeBar = out.downbeatsMs.any { abs(it - outStrike) <= 40 }
-        val seam = if (request.r9SeamSearch) R9SeamSearch(request) else null
+        // Only the added move owns R9 evidence. Legacy candidates keep the exact released score.
+        val seam = if (request.r9SeamSearch && plan.choreography?.technique == DjTechnique.ROLE_HANDOFF)
+            R9SeamSearch(request) else null
         val phraseFit = when {
             seam != null -> if (seam.evidenced(plan.frozenEntryMs)) 1.0 else .30
             // The bridge is placed at a verified ending and an incoming downbeat, not at a guessed exit bar.
@@ -387,7 +389,7 @@ internal object MaestroJointRanker {
             "arrival" to arrivalCredit, "grooveContinuity" to groove.continuity,
             "musical" to (fit + tilt), "taste" to 0.0,
             "overlapBars" to plan.overlapDurationMs / outBar.toDouble()) +
-            if (seamFit != null) mapOf("seamFit" to seamFit, "seamTerm" to seamTerm) else emptyMap())
+            if (seamFit != null) mapOf("seamFit" to seamFit, "seamTerm" to seamTerm, "seamBed" to seam!!.bedFit(plan)) else emptyMap())
     }
 
     internal fun styleTilt(energy: Int, move: DjTechnique?, earnedPeak: Boolean, repeatedBlend: Boolean = false): Double {

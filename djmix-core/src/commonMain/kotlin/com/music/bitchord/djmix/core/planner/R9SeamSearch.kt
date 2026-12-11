@@ -50,40 +50,57 @@ internal class R9SeamSearch(private val request: PlannerRequest) {
 
     fun evidenced(at: Long): Boolean = at == opening || at in boundaries
 
-    /** Normalisation is local to this challenger; persisted curves and legacy energy semantics stay intact. */
-    fun fit(exit: Long, entry: Long, overlap: Long, aRate: Double = 1.0, bRate: Double = 1.0): Double {
-        val window = overlap.coerceIn(400L, 2 * minOf(aBar, bBar))
-        val ae = energy(a, exit, minOf(aEnd, exit + (window * aRate).roundToLong()), aEnergy)
-        val be = energy(b, entry, minOf(bEnd, entry + (window * bRate).roundToLong()), bEnergy)
-        val ad = density(a, exit, exit + window, aDensity)
-        val bd = density(b, entry, entry + window, bDensity)
+    private fun lineEndMs(plan: TransitionPlanV1): Long = plan.outgoingAt(
+        (plan.choreography?.outgoingCodaEndMs ?: plan.overlapDurationMs).toDouble())
+
+    private fun takeoverMs(plan: TransitionPlanV1): Long = plan.recipeParams[MusicalEventAlignment.IN_SOURCE_MS]
+        ?.roundToLong() ?: plan.incomingAt((plan.swapDownbeatMs - plan.frozenExitMs).toDouble())
+
+    /** Compare the resolving A line to B when B takes over, not its deliberately quiet entry. */
+    fun energyContinuity(plan: TransitionPlanV1): Double {
+        val end = lineEndMs(plan).coerceAtMost(aEnd)
+        val takeover = takeoverMs(plan)
+        val ae = energy(a, maxOf(plan.frozenExitMs, end - aBar), end, aEnergy)
+        val be = energy(b, takeover, minOf(bEnd, takeover + bBar), bEnergy)
+        return if (ae != null && be != null) 1.0 - abs(ae - be) else .5
+    }
+
+    /** B is a bed under the tail: a quieter entry is not an energy discontinuity. */
+    fun bedFit(plan: TransitionPlanV1): Double {
+        val end = minOf(lineEndMs(plan), plan.frozenExitMs + 2 * aBar)
+        val bEndOfBed = plan.incomingAt(minOf(plan.choreography?.outgoingCodaEndMs ?: plan.overlapDurationMs,
+            2 * aBar).toDouble())
+        val ae = energy(a, plan.frozenExitMs, end, aEnergy)
+        val be = energy(b, plan.frozenEntryMs, bEndOfBed, bEnergy)
+        val level = if (ae != null && be != null) 1.0 - (be - ae).coerceIn(0.0, 1.0) else .5
+        val vocal = if (b.lyricSpans.any { it.startMs < bEndOfBed && it.endMs > plan.frozenEntryMs }) 1.0 else
+            TrackSignalOps.meanVocalInWindow(b, plan.frozenEntryMs, bEndOfBed)?.toDouble() ?: .5
+        return level * (1.0 - vocal.coerceIn(0.0, 1.0))
+    }
+
+    /** Normalisation and role-specific evidence never change the legacy score path. */
+    fun fit(plan: TransitionPlanV1): Double {
+        val end = lineEndMs(plan).coerceAtMost(aEnd)
+        val takeover = takeoverMs(plan)
+        val ad = density(a, maxOf(plan.frozenExitMs, end - aBar), end, aDensity)
+        val bd = density(b, takeover, minOf(bEnd, takeover + bBar), bDensity)
         var collision = 0.0
         var observations = 0
-        for (time in 0L until overlap.coerceAtMost(24_000L) step 200L) {
-            val av = TrackSignalOps.meanVocalInWindow(a, exit + (time * aRate).roundToLong(), exit + ((time + 200) * aRate).roundToLong())
-            val bv = TrackSignalOps.meanVocalInWindow(b, entry + (time * bRate).roundToLong(), entry + ((time + 200) * bRate).roundToLong())
+        for (time in plan.approachMs.toLong() until plan.overlapDurationMs.coerceAtMost(24_000L) step 200L) {
+            val av = TrackSignalOps.meanVocalInWindow(a, plan.outgoingAt(time.toDouble()), plan.outgoingAt((time + 200).toDouble()))
+            val bv = TrackSignalOps.meanVocalInWindow(b, plan.incomingAt(time.toDouble()), plan.incomingAt((time + 200).toDouble()))
             if (av != null && bv != null) { collision += av * bv; observations++ }
         }
         val vocal = if (observations > 0) 1.0 - collision / observations else .5
-        val energyFit = if (ae != null && be != null) 1.0 - abs(ae - be) else .5
         val densityFit = if (ad != null && bd != null) 1.0 - abs(ad - bd).coerceAtMost(1.0) else .5
         val phrase = when {
-            b.structure.phrases.any { it.confidence > 0f && abs(it.timeMs - entry) <= 40 } -> 1.0
-            evidenced(entry) -> .8
+            b.structure.phrases.any { it.confidence > 0f && abs(it.timeMs - plan.frozenEntryMs) <= 40 } -> 1.0
+            evidenced(plan.frozenEntryMs) -> .8
             else -> 0.0
         }
-        return .35 * energyFit + .40 * vocal + .15 * densityFit + .10 * phrase
-    }
-
-    fun fit(plan: TransitionPlanV1): Double = fit(plan.outgoingAt(plan.approachMs), plan.frozenEntryMs,
-        plan.overlapDurationMs - plan.approachMs.toLong(), plan.choreography?.outgoingRate ?: 1.0,
-        plan.choreography?.incomingRate ?: 1.0)
-
-    fun energyContinuity(plan: TransitionPlanV1): Double {
-        val start = plan.outgoingAt(plan.approachMs)
-        val ae = energy(a, start, minOf(aEnd, start + 2 * aBar), aEnergy)
-        val be = energy(b, plan.frozenEntryMs, minOf(bEnd, plan.frozenEntryMs + 2 * bBar), bEnergy)
-        return if (ae != null && be != null) 1.0 - abs(ae - be) else .5
+        // Same seam-term scale as v1. Split its energy weight between takeover continuity and
+        // bed suitability; do not buy a quiet intro by penalising another candidate's energy.
+        return .35 * (.5 * energyContinuity(plan) + .5 * bedFit(plan)) + .40 * vocal + .15 * densityFit + .10 * phrase
     }
 
     /** Collision is simultaneous ownership, not the loudest B vocal anywhere after A has finished. */
