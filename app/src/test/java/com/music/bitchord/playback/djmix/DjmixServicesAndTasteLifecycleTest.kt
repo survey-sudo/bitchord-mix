@@ -129,7 +129,7 @@ class DjmixServicesAndTasteLifecycleTest {
         val nextEpoch = services.beginPlayerEpoch()
         assertTrue(nextEpoch > oldEpoch)
         assertFalse(services.retainActiveMix(context, oldEpoch))
-        assertEquals(context, services.currentOrLastMix())
+        assertEquals(context.copy(feedbackEpoch = services.currentTasteEpoch()), services.currentOrLastMix())
         assertTrue(services.completeRetainedMix(plan.planId, plan.generation, recordId = 7L))
         assertNull(services.retainedMixContexts.value.active)
         assertEquals(plan.planId, services.retainedMixContexts.value.lastCompleted?.planId)

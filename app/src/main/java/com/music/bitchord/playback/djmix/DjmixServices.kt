@@ -2,6 +2,9 @@ package com.music.bitchord.playback.djmix
 
 import android.content.ContentValues
 import android.content.Context
+import com.music.bitchord.djmix.core.learning.*
+import com.music.bitchord.playback.djmix.store.ContextFeedbackStore
+import java.util.UUID
 import com.music.bitchord.djmix.core.contracts.RecipeV2
 import com.music.bitchord.djmix.core.contracts.RenderGeometryV1
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
@@ -80,6 +83,8 @@ data class RetainedMixContext(
     val playerEpoch: Long? = null,
     val audioCaptureStatus: String = "unavailable:not_registered",
     val audioCaptureMetadata: CapturedAudioMetadata? = null,
+    /** Owner admission epoch, never inferred from a later terminal callback. */
+    val feedbackEpoch: Long? = null,
 ) {
     init {
         require(planId == transitionPlanV1.planId && generation == transitionPlanV1.generation)
@@ -111,7 +116,7 @@ data class RetainedMixContext(
     )
 
     companion object {
-        private val snapshotJson = Json { encodeDefaults = true; allowSpecialFloatingPointValues = true }
+        internal val snapshotJson = Json { encodeDefaults = true; allowSpecialFloatingPointValues = true }
         private inline fun <reified T> detachValue(value: T): T =
             snapshotJson.decodeFromString(snapshotJson.encodeToString(value))
     }
@@ -138,6 +143,9 @@ interface TastePersistence {
     fun resetPreferences(): Boolean
     fun readTransition(recordId: Long): TransitionRecord?
     fun updateRating(recordId: Long, rating: Int): Boolean
+    fun contextProfile(): ContextProfile? = null
+    fun contextRows(profile: ContextProfile, nowMs: Long): List<ContextFeedback> = emptyList()
+    fun putContext(row: ContextFeedback): Boolean = false
 }
 
 /** Persistent reset tombstone, independent of the database transaction. */
@@ -169,6 +177,9 @@ class DjmixServices(
     private val transitionRecorder: ((TerminalTransitionRecord) -> Long)? = null,
     private val captureDirectory: File? = null,
     private val resetJournal: TasteResetJournal? = null,
+    // Only the process factory assigns PRODUCTION; injected/test owners cannot inherit it from JSON.
+    private val feedbackOrigin: FeedbackOrigin = FeedbackOrigin.TEST,
+    private val feedbackClock: () -> Long = System::currentTimeMillis,
 ) : AutoCloseable {
     private data class CacheState(
         val database: DjmixDatabase?,
@@ -191,9 +202,13 @@ class DjmixServices(
     @Volatile private var closed = false
     private val commands = Channel<Command>(256)
     private val userOverride = MutableStateFlow<Boolean?>(null)
+    private var lastCapturePolicy = effectivePolicy()
     private var epoch = 0L
     private var resetCount = 0
     private var resetFailed = resetJournal?.pending() == true
+    private var contextProfile: ContextProfile? = null
+    private var feedbackResetGeneration = -1L
+    private val feedbackSession = UUID.randomUUID().toString()
     private var generationCounter = 0L
     private var hydration: CompletableDeferred<HydrationState>? = null
     private val ratingIdentities = LinkedHashMap<Long, ExplicitRatingIdentity>()
@@ -218,8 +233,7 @@ class DjmixServices(
             combine(flagsSource, userLearningSource, userOverride) { _, _, _ -> effectivePolicy() }
                 .collect { enabled ->
                     synchronized(tasteModel) {
-                        tasteModel.learningEnabled = enabled
-                        _effectiveLearning.value = enabled
+                        updateLearningPolicyLocked()
                     }
                 }
         }
@@ -235,6 +249,9 @@ class DjmixServices(
                     when (command) {
                         is Command.Hydrate -> hydrate(command)
                         is Command.Persist -> persist(command)
+                        is Command.ContextCapture -> captureContext(command)
+                        is Command.ContextSignal -> captureOutcome(command)
+                        is Command.ContextBind -> bindContextRecord(command)
                         is Command.Reset -> reset(command)
                         is Command.Rate -> rate(command)
                         is Command.Retain -> {
@@ -243,10 +260,18 @@ class DjmixServices(
                             val currentEpoch = isCurrentPlayerEpoch(command.playerEpoch)
                             val context = if (currentEpoch || terminal) retainedContextFor(command.pair, command.flags, command.taste) { samples ->
                                 pcmHashes.getOrPut(samples) { preparedPcmSha256(samples) }
-                            }?.copy(playerEpoch = command.playerEpoch) else null
+                            }?.copy(playerEpoch = command.playerEpoch, feedbackEpoch = command.epoch) else null
                             if (context != null) {
-                                if (terminal || command.pair.state == PrepState.DONE) retainCompletedMix(context, command.playerEpoch)
-                                else retainActiveMix(context, command.playerEpoch)
+                                val completed = terminal || command.pair.state == PrepState.DONE
+                                if (retain(context, command.playerEpoch, completed, captureAsync = false)) {
+                                    val frozen = synchronized(tasteModel) {
+                                        listOfNotNull(_retained.value.active, _retained.value.lastCompleted).firstOrNull {
+                                            it.planId == context.planId && it.generation == context.generation && it.playerEpoch == command.playerEpoch
+                                        }
+                                    }
+                                    // Capture before consuming the next queued skip/rating, not behind it.
+                                    if (frozen != null) captureContext(Command.ContextCapture(command.epoch, frozen, completed))
+                                }
                             }
                         }
                         is Command.RetainTerminal -> retainCompletedMix(command.context, command.playerEpoch)
@@ -267,7 +292,7 @@ class DjmixServices(
                         is Command.Rate -> command.done.complete(false)
                         is Command.Barrier -> command.done.completeExceptionally(error)
                         is Command.Persist -> Unit
-                        is Command.Retain, is Command.RetainTerminal -> Unit
+                        is Command.Retain, is Command.RetainTerminal, is Command.ContextCapture, is Command.ContextSignal, is Command.ContextBind -> Unit
                     }
                 }
             }
@@ -289,8 +314,7 @@ class DjmixServices(
 
     fun setUserLearningEnabled(enabled: Boolean) = synchronized(tasteModel) {
         userOverride.value = enabled
-        tasteModel.learningEnabled = effectivePolicy()
-        _effectiveLearning.value = effectivePolicy()
+        updateLearningPolicyLocked()
     }
 
     fun flagsSnapshot(): FlagsSnapshot = flagsSource.value.detached()
@@ -327,6 +351,8 @@ class DjmixServices(
         resetFailed = true
         tasteModel.reset()
         ratingIdentities.clear()
+        contextProfile = null
+        feedbackResetGeneration = generationCounter
         val journaled = resetJournal?.markPending() ?: true
         if (!journaled) return CompletableDeferred(false)
         resetCount++
@@ -397,7 +423,7 @@ class DjmixServices(
     /** Publication copies/maps/hashes only on the bounded process worker, never a player callback. */
     fun retainPreparedPairAsync(pair: PreparedPair, playerEpoch: Long): Boolean {
         if (pair.transitionPlanV1 == null || !isCurrentPlayerEpoch(playerEpoch)) return false
-        val accepted = commands.trySend(Command.Retain(pair, playerEpoch, flagsSnapshot(), tasteSnapshot())).isSuccess
+        val accepted = commands.trySend(Command.Retain(pair, playerEpoch, flagsSnapshot(), tasteSnapshot(), currentTasteEpoch())).isSuccess
         if (!accepted) reportFailure("djmix retention: worker unavailable", null)
         return accepted
     }
@@ -484,6 +510,12 @@ class DjmixServices(
         learningPolicyProvider = { synchronized(tasteModel) { isCurrentPlayerEpoch(playerEpoch) && canLearn() } },
         tasteEpochProvider = ::currentTasteEpoch,
         onTasteStateChangedForEpoch = { expected, weights -> persistTasteStateAsync(weights, expected) },
+        onContextFeedback = { planId, generation, signal, atMs, fromMs, toMs, expectedEpoch ->
+            synchronized(tasteModel) {
+                if (isCurrentPlayerEpoch(playerEpoch) && expectedEpoch == epoch && canLearn())
+                    commands.trySend(Command.ContextSignal(epoch, playerEpoch, planId, generation, signal, atMs, fromMs, toMs))
+            }
+        },
         tasteCallbackDispatcher = ioDispatcher,
         retainedMixContextProvider = ::currentOrLastMix,
         onTransitionRecorded = { identity -> bindTransitionRecord(identity); Unit },
@@ -537,6 +569,7 @@ class DjmixServices(
         }
         val actualIdentity = identity.copy(genreClass = identity.genreClass ?: matching?.genreClass)
         if (!bindRatingIdentity(actualIdentity)) return@synchronized
+        commands.trySend(Command.ContextBind(epoch, actualIdentity))
         fun withRecord(context: RetainedMixContext?): RetainedMixContext? = context?.takeIf {
             it.planId == identity.planId && it.generation == identity.generation && it.transitionPlanV1.recipeId == identity.recipeId
         }?.copy(recordId = actualIdentity.recordId, genreClass = actualIdentity.genreClass)
@@ -562,6 +595,16 @@ class DjmixServices(
 
     suspend fun awaitClosed() = workerJob.join()
 
+    private fun updateLearningPolicyLocked() {
+        val enabled = effectivePolicy()
+        if (enabled != lastCapturePolicy) {
+            epoch++ // invalidates queued capture and pending implicit windows on either toggle edge
+            lastCapturePolicy = enabled
+        }
+        tasteModel.learningEnabled = enabled
+        _effectiveLearning.value = enabled
+    }
+
     private fun effectivePolicy(): Boolean = !closed && (userOverride.value ?: userLearningSource.value) && flagsSource.value.learningEnabled
 
     private fun hydrationComplete(): Boolean = _hydratedState.value == HydrationState.Ready || _hydratedState.value is HydrationState.Failed
@@ -574,7 +617,12 @@ class DjmixServices(
             synchronized(tasteModel) { resetFailed = !recovered }
             if (!recovered) reportFailure("djmix preferences: reset pending", null)
         }
-        val result = runCatching { persistence.readPreferences() }
+        val result = runCatching {
+            val weights = persistence.readPreferences()
+            val profile = persistence.contextProfile()
+            synchronized(tasteModel) { if (command.epoch == epoch) contextProfile = profile }
+            weights
+        }
         finishHydration(command, result.getOrDefault(emptyMap()), result.exceptionOrNull())
     }
 
@@ -604,9 +652,11 @@ class DjmixServices(
             reportFailure("djmix preferences: reset failed", error)
             false
         }
+        val profile = if (success) persistence.contextProfile() else null
         synchronized(tasteModel) {
             tasteModel.reset()
             resetFailed = !success
+            contextProfile = profile
             tasteModel.learningEnabled = effectivePolicy()
             resetCount--
             command.done.complete(success)
@@ -633,11 +683,19 @@ class DjmixServices(
             false
         }
         if (!ratingStored) { command.done.complete(false); return }
-        // The history rating remains useful; legacy technique rows are immutable until reset.
+        // A stored history rating is not permission to reconstruct context after reset.
+        val profile = synchronized(tasteModel) { contextProfile.takeIf { command.epoch == epoch && canLearn() } }
+        if (profile != null) {
+            val rows = persistence.contextRows(profile, feedbackClock()).filter {
+                it.recordId == identity.recordId && it.planId == identity.planId && it.generation == identity.generation &&
+                    it.recipeId == identity.recipeId
+            }
+            if (rows.size == 1) check(persistence.putContext(rows.single().copy(outcome = rows.single().outcome.copy(explicit = command.rating))))
+        }
         command.done.complete(true)
     }
 
-    private fun retain(context: RetainedMixContext, playerEpoch: Long?, completed: Boolean): Boolean {
+    private fun retain(context: RetainedMixContext, playerEpoch: Long?, completed: Boolean, captureAsync: Boolean = true): Boolean {
         val detached = context.detached().let { if (it.playerEpoch == null && playerEpoch != null) it.copy(playerEpoch = playerEpoch) else it }
         return synchronized(tasteModel) {
             val previous = _retained.value
@@ -652,6 +710,7 @@ class DjmixServices(
             val recorded = ratingIdentities.values.firstOrNull { it.planId == detached.planId && it.generation == detached.generation }
             val merged = detached.copy(
                 recordId = detached.recordId ?: existing?.recordId ?: recorded?.recordId,
+                feedbackEpoch = existing?.feedbackEpoch ?: detached.feedbackEpoch ?: epoch,
                 frozenRecipe = detached.frozenRecipe ?: existing?.frozenRecipe,
                 renderGeometry = detached.renderGeometry ?: existing?.renderGeometry,
                 transitionScript = detached.transitionScript ?: existing?.transitionScript,
@@ -689,8 +748,71 @@ class DjmixServices(
                 active = previous.active?.takeUnless { it.planId == retained.planId && it.generation == retained.generation }, lastCompleted = retained,
             ) else previous.copy(active = retained)
             refreshCaptureRetentionLocked()
+            if (captureAsync && canLearn() && playerEpoch != null && retained.feedbackEpoch == epoch && retained.generation > feedbackResetGeneration)
+                commands.trySend(Command.ContextCapture(epoch, retained, terminal))
             true
         }
+    }
+
+    private fun captureContext(command: Command.ContextCapture) {
+        val retained = command.context
+        val profile = synchronized(tasteModel) { contextProfile.takeIf { command.epoch == epoch && canLearn() } } ?: return
+        val plan = retained.transitionPlanV1
+        val player = retained.playerEpoch ?: return
+        if (retained.feedbackEpoch != command.epoch || plan.generation <= synchronized(tasteModel) { feedbackResetGeneration }) return
+        val key = "$feedbackSession:$player:${plan.generation}:${plan.planId}"
+        val now = feedbackClock()
+        val old = persistence.contextRows(profile, now).firstOrNull { it.transitionKey == key }
+        // Capture only from the frozen snapshots on this retained identity, never current analysis.
+        // Feature extraction is deliberately incomplete this round: unknown != measured silence.
+        val values = buildMap {
+            plan.choreography?.let {
+                put("outRate", ContextValue(it.outgoingRate, 1.0, "frozen_controls", true))
+                put("inRate", ContextValue(it.incomingRate, 1.0, "frozen_controls", true))
+            }
+        }
+        val forced = retained.flagsSnapshot?.let { it.forceRecipeId != null || it.safeMode } ?: true
+        // Terminal archival alone is not proof the frozen route executed (it also archives failures).
+        val executed = false
+        val row = old?.copy(recordId = retained.recordId ?: old.recordId, executedFrozenMove = old.executedFrozenMove || executed)
+            ?: ContextFeedback(profileId = profile.profileId, resetEpoch = profile.resetEpoch, transitionKey = key,
+                sessionId = feedbackSession, origin = feedbackOrigin, createdAtMs = now,
+                pairKey = "${retained.analysisA?.contentHash ?: retained.outTrackId}->${retained.analysisB?.contentHash ?: retained.inTrackId}",
+                planId = plan.planId, generation = plan.generation, playerEpoch = player, recordId = retained.recordId,
+                recipeId = plan.recipeId, outFingerprint = retained.analysisA?.contentHash?.takeIf { it.isNotBlank() },
+                inFingerprint = retained.analysisB?.contentHash?.takeIf { it.isNotBlank() }, energy = plan.mixEnergy,
+                route = "PREPARER_FROZEN", context = TransitionContext(values = values),
+                executedFrozenMove = executed, diagnosticOnly = true, // incomplete features stay capture-only, even after activation
+                frozenPlanJson = RetainedMixContext.snapshotJson.encodeToString(plan),
+                frozenScriptJson = retained.transitionScript?.let { RetainedMixContext.snapshotJson.encodeToString(it) })
+        // Non-production namespaces are not admitted into the production table.
+        if (feedbackOrigin == FeedbackOrigin.PRODUCTION && !forced) check(persistence.putContext(row))
+    }
+
+    private fun bindContextRecord(command: Command.ContextBind) {
+        val profile = synchronized(tasteModel) { contextProfile.takeIf { command.epoch == epoch && canLearn() } } ?: return
+        val i = command.identity
+        val row = persistence.contextRows(profile, feedbackClock()).singleOrNull {
+            it.sessionId == feedbackSession && it.planId == i.planId && it.generation == i.generation && it.recipeId == i.recipeId
+        } ?: return
+        check(persistence.putContext(row.copy(recordId = i.recordId)))
+    }
+
+    private fun captureOutcome(command: Command.ContextSignal) {
+        val profile = synchronized(tasteModel) { contextProfile.takeIf { command.epoch == epoch && canLearn() } } ?: return
+        val row = persistence.contextRows(profile, feedbackClock()).singleOrNull {
+            it.sessionId == feedbackSession && it.playerEpoch == command.playerEpoch &&
+                it.planId == command.planId && it.generation == command.generation
+        } ?: return
+        val outcome = when (command.signal) {
+            TasteSignal.EarlySkipWithin15s -> row.outcome.copy(earlySkipAtMs = row.outcome.earlySkipAtMs ?: command.atMs)
+            TasteSignal.SeekBackDuringMix -> if (row.outcome.seekBackAtMs != null) row.outcome else row.outcome.copy(
+                seekBackAtMs = command.atMs, seekFromMs = command.fromMs, seekToMs = command.toMs)
+            TasteSignal.ExplicitThumbsUp -> row.outcome.copy(explicit = 1)
+            TasteSignal.ExplicitThumbsDown -> row.outcome.copy(explicit = -1)
+            else -> return // no passive rewards
+        }
+        check(persistence.putContext(row.copy(outcome = outcome)))
     }
 
     private fun reportFailure(message: String, error: Throwable?) {
@@ -699,11 +821,15 @@ class DjmixServices(
     }
 
     private sealed interface Command {
+        data class ContextCapture(val epoch: Long, val context: RetainedMixContext, val completed: Boolean) : Command
+        data class ContextBind(val epoch: Long, val identity: ExplicitRatingIdentity) : Command
+        data class ContextSignal(val epoch: Long, val playerEpoch: Long, val planId: String, val generation: Long,
+            val signal: TasteSignal, val atMs: Long, val fromMs: Long?, val toMs: Long?) : Command
         data class Hydrate(val epoch: Long, val done: CompletableDeferred<HydrationState>) : Command
         data class Persist(val epoch: Long, val weights: Map<String, Double>) : Command
         data class Reset(val epoch: Long, val done: CompletableDeferred<Boolean>) : Command
         data class Rate(val epoch: Long, val identity: ExplicitRatingIdentity, val rating: Int, val done: CompletableDeferred<Boolean>) : Command
-        data class Retain(val pair: PreparedPair, val playerEpoch: Long, val flags: FlagsSnapshot, val taste: TasteSnapshot) : Command
+        data class Retain(val pair: PreparedPair, val playerEpoch: Long, val flags: FlagsSnapshot, val taste: TasteSnapshot, val epoch: Long) : Command
         data class RetainTerminal(val context: RetainedMixContext, val playerEpoch: Long) : Command
         data class Barrier(val done: CompletableDeferred<Unit>) : Command
     }
@@ -727,6 +853,7 @@ class DjmixServices(
                     flags = DjmixFlags(app), telemetryWriter = TelemetryV3Writer(File(app.noBackupFilesDir, "djmix/telemetry")),
                     diagnosticsBundler = DiagnosticsBundler(File(app.getExternalFilesDir(null) ?: app.filesDir, "djmix-reports")),
                     captureDirectory = File(app.noBackupFilesDir, "djmix/captures"),
+                    feedbackOrigin = FeedbackOrigin.PRODUCTION,
                     resetJournal = object : TasteResetJournal {
                         private val prefs = app.getSharedPreferences("djmix_context_reset", Context.MODE_PRIVATE)
                         override fun pending() = prefs.getBoolean("pending", false)
@@ -786,6 +913,10 @@ private class InMemoryTastePersistence : TastePersistence {
  * performs full-map transactions rather than applying a learned delta twice.
  */
 private class SqliteTastePersistence(private val database: DjmixDatabase, private val store: DjmixAnalysisStore) : TastePersistence {
+    private val contextStore = ContextFeedbackStore(database)
+    override fun contextProfile() = contextStore.profile()
+    override fun contextRows(profile: ContextProfile, nowMs: Long) = contextStore.rows(profile, nowMs)
+    override fun putContext(row: ContextFeedback) = contextStore.put(row)
     override fun readPreferences(): Map<String, Double> {
         val weights = LinkedHashMap<String, Double>()
         database.readableDatabase.query(

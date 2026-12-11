@@ -170,6 +170,7 @@ class MixExecutor(
     private val flagsProvider: () -> FlagsSnapshot = { flags?.flags?.value ?: FlagsSnapshot.defaults() },
     private val learningPolicyProvider: () -> Boolean = { true },
     private val onTasteStateChanged: ((Map<String, Double>) -> Unit)? = null,
+    private val onContextFeedback: ((String, Long, TasteSignal, Long, Long?, Long?, Long) -> Unit)? = null,
     private val tasteEpochProvider: () -> Long = { 0L },
     private val onTasteStateChangedForEpoch: ((Long, Map<String, Double>) -> Unit)? = null,
     private val tasteCallbackDispatcher: CoroutineDispatcher = Dispatchers.IO,
@@ -890,8 +891,10 @@ class MixExecutor(
 
     /** Model mutation and detached persistence snapshot share the owner's explicit monitor. */
     private fun applyTasteSignal(signal: TasteSignal, recipeId: String, genreClass: String? = null, changes: MutableList<TastePersistenceSnapshot>) {
-        // R8: never mutate recipe preferences. Context capture is wired separately.
-        Unit
+        // R8: capture the exact frozen generation; never mutate recipe preferences.
+        val plan = state.plan ?: lastMixPlan ?: return
+        if (plan.recipeId != recipeId || !tasteSignalAllowed(recipeId)) return
+        onContextFeedback?.invoke(plan.planId, plan.generation, signal, clockMs(), null, null, tasteEpochProvider())
     }
 
     /** Only an admitted clean handover establishes a post-completion skip window. */
@@ -928,7 +931,8 @@ class MixExecutor(
                     learningAllowed = ::tasteSignalAllowed,
                     userSkip = event is MixEvent.UserSkip,
                 ) ?: return@synchronized
-                applyTasteSignal(TasteSignal.EarlySkipWithin15s, completed.recipeId, changes = changes)
+                onContextFeedback?.invoke(completed.planId, completed.generation, TasteSignal.EarlySkipWithin15s,
+                    clockMs(), null, null, completed.tasteEpoch)
             }
         }.onFailure { implicitTasteTracker.invalidate() }
     }
@@ -1000,7 +1004,9 @@ class MixExecutor(
                     }
                 }
                 if (event.toMs < positionMs) {
-                    applyTasteSignal(TasteSignal.SeekBackDuringMix, recipeId, changes = changes)
+                    if (signalPlan != null && tasteSignalAllowed(signalPlan.recipeId)) onContextFeedback?.invoke(
+                        signalPlan.planId, signalPlan.generation, TasteSignal.SeekBackDuringMix,
+                        clockMs(), positionMs, event.toMs, tasteEpochProvider())
                 }
             }
             else -> Unit
@@ -1118,7 +1124,7 @@ class MixExecutor(
             changes.forEach { tasteChanges.trySend(it) }
             true
         }
-        return accepted && changes.isNotEmpty()
+        return accepted && onContextFeedback != null
     }
 
     private companion object {

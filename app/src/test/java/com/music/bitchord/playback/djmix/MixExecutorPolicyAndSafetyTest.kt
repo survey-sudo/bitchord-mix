@@ -85,7 +85,7 @@ class MixExecutorPolicyAndSafetyTest {
     }
 
     @Test
-    fun concurrentTasteOverridesAndDispatchKeepModelMapsSerializedAndCallbacksOutsideStateLock() {
+    fun concurrentLegacyOverridesCannotMutateRecipeWeightsOrInvokeLegacyCallbacks() {
         val model = TasteModel()
         val callbacks = AtomicLong()
         val callbackLockFree = AtomicBoolean(true)
@@ -118,16 +118,9 @@ class MixExecutorPolicyAndSafetyTest {
         start.countDown()
         pool.shutdown()
         assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS))
-        val callbackDrain = CountDownLatch(1)
-        Thread {
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-            while (callbacks.get() < 60 && System.nanoTime() < deadline) Thread.yield()
-            callbackDrain.countDown()
-        }.start()
-        assertTrue(callbackDrain.await(6, TimeUnit.SECONDS))
-        assertTrue(callbackLockFree.get())
-        assertTrue(model.recipeWeights().getValue("S1") in -0.3..0.3)
-        assertTrue(model.genreWeights().values.all { it in -0.3..0.3 })
+        assertEquals(0L, callbacks.get())
+        assertTrue(model.recipeWeights().isEmpty())
+        assertTrue(model.genreWeights().isEmpty())
         executor.close()
     }
 
@@ -136,15 +129,18 @@ class MixExecutorPolicyAndSafetyTest {
         fun weight(delayAfterDoneMs: Long): Double {
             val clock = AtomicLong(1_000L)
             val model = TasteModel()
-            val executor = MixExecutor(Adapter(), tasteModel = model, clockMs = clock::get, monotonicClockMs = clock::get)
+            var signals = 0
+            val executor = MixExecutor(Adapter(), tasteModel = model, clockMs = clock::get, monotonicClockMs = clock::get,
+                onContextFeedback = { _, _, signal, _, _, _, _ -> if (signal == com.music.bitchord.djmix.core.learning.TasteSignal.EarlySkipWithin15s) signals++ })
             completeMix(executor)
             clock.addAndGet(delayAfterDoneMs)
             executor.dispatch(MixEvent.UserSkip)
-            val result = model.recipeWeights()["S1"] ?: 0.0
+            assertTrue(model.recipeWeights().isEmpty())
+            val result = signals.toDouble()
             executor.close()
             return result
         }
-        assertEquals(-0.05, weight(15_000L), 0.0)
+        assertEquals(1.0, weight(15_000L), 0.0)
         assertEquals(0.0, weight(15_001L), 0.0)
         assertEquals(0.0, weight(-1L), 0.0)
     }
@@ -235,11 +231,16 @@ class MixExecutorPolicyAndSafetyTest {
     @Test
     fun backwardsSeekDuringRunningBlendAddsOneNegativeSignal() {
         val model = TasteModel()
-        val executor = MixExecutor(Adapter(), tasteModel = model)
+        val signals = mutableListOf<String>()
+        val executor = MixExecutor(Adapter(), tasteModel = model, onContextFeedback = { id, generation, signal, _, from, to, _ ->
+            signals += "$id:$generation:$signal:$from:$to"
+        })
         startRunning(executor)
         assertTrue(executor.currentState() is MixState.Running)
         executor.dispatch(MixEvent.UserSeek(9_999L))
-        assertEquals(-0.05, model.adjustmentFor("S1"), 0.0)
+        assertEquals(0.0, model.adjustmentFor("S1"), 0.0)
+        assertEquals(1, signals.size)
+        assertTrue(signals.single().contains("SeekBackDuringMix:10000:9999"))
         assertEquals(0, model.consecutivePlaythroughs("S1"))
         assertTrue(executor.currentState() is MixState.Done)
         executor.close()
@@ -248,11 +249,13 @@ class MixExecutorPolicyAndSafetyTest {
     @Test
     fun skipWithinFifteenSecondsOfFrozenMixEndCountsOnce() {
         val model = TasteModel()
-        val executor = MixExecutor(Adapter(), tasteModel = model)
+        var signals = 0
+        val executor = MixExecutor(Adapter(), tasteModel = model, onContextFeedback = { _, _, _, _, _, _, _ -> signals++ })
         completeMix(executor)
         executor.dispatch(MixEvent.UserSkip)
         executor.dispatch(MixEvent.UserSkip)
-        assertEquals(-0.05, model.adjustmentFor("S1"), 0.0)
+        assertEquals(0.0, model.adjustmentFor("S1"), 0.0)
+        assertEquals(1, signals)
         executor.close()
     }
 
