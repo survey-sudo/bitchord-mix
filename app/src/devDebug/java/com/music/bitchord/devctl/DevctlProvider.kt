@@ -53,7 +53,7 @@ class DevctlProvider(private val callingUid: () -> Int = { Binder.getCallingUid(
 
     override fun getType(uri: Uri): String { admit(); return "application/json" }
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? { admit(); throw UnsupportedOperationException("Use query /v1") }
-    override fun call(method: String, arg: String?, authority: String, extras: Bundle?): Bundle? {
+    override fun call(authority: String, method: String, arg: String?, extras: Bundle?): Bundle? {
         admit(); throw UnsupportedOperationException("Use query /v1")
     }
     override fun insert(uri: Uri, values: ContentValues?): Uri? { admit(); throw UnsupportedOperationException() }
@@ -64,6 +64,9 @@ class DevctlProvider(private val callingUid: () -> Int = { Binder.getCallingUid(
     override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int { admit(); throw UnsupportedOperationException() }
     override fun bulkInsert(uri: Uri, values: Array<out ContentValues>): Int { admit(); throw UnsupportedOperationException() }
     override fun applyBatch(operations: ArrayList<ContentProviderOperation>): Array<ContentProviderResult> { admit(); throw UnsupportedOperationException() }
+    override fun applyBatch(authority: String, operations: ArrayList<ContentProviderOperation>): Array<ContentProviderResult> {
+        admit(); throw UnsupportedOperationException()
+    }
     override fun canonicalize(uri: Uri): Uri? { admit(); return null }
     override fun uncanonicalize(uri: Uri): Uri? { admit(); return null }
     override fun refresh(uri: Uri, args: Bundle?, cancellationSignal: CancellationSignal?): Boolean { admit(); return false }
