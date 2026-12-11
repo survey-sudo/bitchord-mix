@@ -84,12 +84,12 @@ class StructuralNativeHandoverTest {
         val a = track("a", 112.0)
         val b = track("b", 90.0, 1_150)
         val request = PlannerRequest(1, a, b, djLevel = DjLevel.CLUB, positionMs = 0, preferNoStemVariant = true,
-            inDecodeRangeMs = TimeRangeMs(20_000, 100_000), outDecodeRangeMs = TimeRangeMs(190_000, 240_000))
+            inDecodeRangeMs = TimeRangeMs(15_000, 100_000), outDecodeRangeMs = TimeRangeMs(190_000, 240_000))
         val structural = ClubEnginePlanner.generateCandidates(request, BuiltInRecipeCatalog.entries).candidates
             .filter { it.recipeParams["structuralPhraseExchange"] == 1.0 }
         assertTrue(structural.isNotEmpty())
         for (plan in structural) {
-            assertTrue(plan.frozenEntryMs >= 20_000)
+            assertTrue(plan.frozenEntryMs >= 15_000)
             assertTrue(plan.frozenExitMs >= 190_000)
             assertTrue(plan.outgoingAt(plan.overlapDurationMs.toDouble()) <= 240_000 - 550)
             assertTrue(plan.incomingAt(plan.overlapDurationMs.toDouble()) <= 100_000 - 550)
