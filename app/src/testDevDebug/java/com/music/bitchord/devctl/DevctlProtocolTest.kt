@@ -6,7 +6,7 @@ import org.junit.Test
 
 class DevctlProtocolTest {
     @Test fun allDocumentedActionsAreAccepted() {
-        for (action in DevctlRequest.ACTIONS - setOf("pair", "next", "override", "reset-analysis")) DevctlRequest(action).validate()
+        for (action in DevctlRequest.ACTIONS - setOf("pair", "next", "override", "reset-analysis", "seek-before")) DevctlRequest(action).validate()
         DevctlRequest("pair", outId = "A", inId = "B").validate()
         DevctlRequest("next", mediaId = "B").validate()
         DevctlRequest("reset-analysis", confirm = true).validate()
