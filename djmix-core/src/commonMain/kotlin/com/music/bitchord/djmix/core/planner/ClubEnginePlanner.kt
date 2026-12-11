@@ -302,7 +302,17 @@ internal object ClubEnginePlanner {
         // Two-pass admission: keep Pass 1 strict so healthy pairs are unchanged;
         // run Pass 2 soft-admission ONLY if Pass 1 finds zero legal candidates.
         val strict = collectPass(relaxedAdmission = false)
-        val picked = strict.ifEmpty { collectPass(relaxedAdmission = true) }
+        val existing = strict.ifEmpty { collectPass(relaxedAdmission = true) }
+        // Structural coverage is additive to the established strict/soft pool.
+        // Inserting it into Pass 1 could hide otherwise valid Pass 2 drops/rolls.
+        val structuralRecipe = recipes[DjTechnique.CLEAN_PHRASE_HANDOVER.trueDjRecipeId]
+        val structural = if (DjTechnique.CLEAN_PHRASE_HANDOVER in choices && structuralRecipe != null &&
+            ForbiddenFxGuard.transitionRefusal(structuralRecipe.id, DjTechnique.CLEAN_PHRASE_HANDOVER) == null &&
+            budget.remaining() > 0
+        ) structuralPhraseHandovers(request, context, structuralRecipe, budget).map { plan ->
+            (keys?.qualify(plan) ?: plan).copy(tasteAdjustment = PairPlanner.tasteAdjustment(request, structuralRecipe.id))
+        } else emptyList()
+        val picked = existing + structural
         if (picked.isNotEmpty()) return TransitionPortfolio(picked, RefusalReason.CHOREOGRAPHY_UNAVAILABLE, why.detail(request))
         // Creative placement needs measured landmarks; the prepared floor only
         // needs a usable source clock. Keep it reachable with a partial head grid,
@@ -459,6 +469,85 @@ internal object ClubEnginePlanner {
             val bStartsAt = strikeSource - (arrival - entry)
             val start = context.marks.lastOrNull { it <= bStartsAt && it >= exitFloor } ?: continue
             addBridge(start, releaseSource, entry, bStartsAt - start, strikeSource - start, DeckTarget.IN)
+            if (size >= 3) break
+        }
+    }
+
+    /**
+     * A native-rate exchange is not a drop with an eight-bar wait. Pair a measured
+     * outgoing closure with B's next structural event, playing its actual lead-in.
+     * Unlike the contained instrumental/outro placement, a closing phrase may cross
+     * a section label. These are alternatives, not replacements for drops or loops.
+     */
+    private fun structuralPhraseHandovers(request: PlannerRequest, context: PlacementContext,
+        recipe: RecipeCatalogEntry, budget: SearchBudget): List<TransitionPlanV1> = buildList {
+        val out = context.out
+        val incoming = context.incoming
+        val outBar = context.outBar
+        val inBar = context.incomingBar
+        val floor = maxOf(request.positionMs + TrackSignalOps.MIN_COMMIT_LEAD_MS, request.minExitMs ?: 0,
+            absoluteExitFloor(out), TrackSignalOps.exitFloorMs(out), request.outDecodeRangeMs?.startMs ?: 0)
+        val trim = (out.loudSectionP90Lufs - incoming.loudSectionP90Lufs)
+            .takeIf { it.isFinite() }?.coerceIn(-9f, 9f) ?: 0f
+        val move = Vc108Choreography(DjTechnique.CLEAN_PHRASE_HANDOVER, deckBAutoTrimDb = trim)
+        val inBeatSec = 60.0 / incoming.bpm
+        val runway = 1000 * maxOf(8 * inBeatSec, move.trimRecoverySeconds(inBeatSec))
+        val tail = minOf(outBar, inBar)
+        // Keep the audible opening itself, including a pickup before its first downbeat.
+        // A later section/phrase start is a separate source choice, never its substitute.
+        val inEvents = (incoming.structure.sections.map { it.startMs } +
+            incoming.structure.phrases.map { it.timeMs }).distinct().sorted()
+        val cues = (listOf(context.baseInFloor) + inEvents).distinct().filter { cue ->
+            cue in context.baseInFloor..minOf(context.inEnd, context.baseInFloor + context.entryLimit) &&
+                (cue == context.baseInFloor || cue - context.baseInFloor >= inBar) &&
+                TrackSignalOps.entryAllowed(incoming, cue, false)
+        }
+        val closures = (out.structure.sections.map { it.endMs } + out.structure.phrases.map { it.timeMs })
+            .distinct().filter { it in floor..(context.outEnd - tail) && !request.outgoingPhraseAt(it).exitBlocked }
+            .sortedBy { abs(it - out.durationMs * .82) }
+        var evaluated = 0
+        for (cue in cues) {
+            // Avoid near-duplicate detector marks. Give B at least one bar of its
+            // own phrase and no more than the existing eight-bar placement horizon.
+            val arrival = inEvents.firstOrNull { it - cue in inBar..8 * inBar } ?: continue
+            val leadIn = arrival - cue
+            if (arrival + tail + runway > context.inEnd) continue
+            for (closure in closures) {
+                if (evaluated >= NORMAL_PLACEMENTS_PER_MODE || !budget.tryAcquire()) return@buildList
+                evaluated++
+                val incomingStart = closure - leadIn
+                // A is already running. Start automation at its preceding measured
+                // bar, and hold B only for that alignment remainder (never a phrase).
+                val start = context.marks.lastOrNull { it <= incomingStart && it >= floor } ?: continue
+                val hold = incomingStart - start
+                if (hold !in 0..outBar) continue
+                val strike = closure - start
+                val release = strike + tail
+                if (cue + release - hold + runway > context.inEnd || start + release > context.outEnd ||
+                    request.outgoingPhraseAt(start + release).exitBlocked) continue
+                val plan = TransitionPlanV1(
+                    planId = "plan-${request.generation}-${recipe.id}-structural-$start-$cue-$closure",
+                    generation = request.generation, outTrackId = out.trackId, inTrackId = incoming.trackId,
+                    outTitle = request.outTitle, inTitle = request.inTitle,
+                    djLevel = legacyLevelForEnergy(request.mixEnergy), mixEnergy = request.mixEnergy,
+                    geometry = TransitionGeometry.STRAIGHT, frozenExitMs = start, frozenEntryMs = cue,
+                    swapDownbeatMs = closure, overlapDurationMs = release, barDurationMs = outBar,
+                    tempoKnots = listOf(TempoKnot(0, start, out.bpm), TempoKnot(release, start + release, out.bpm)),
+                    recipeId = recipe.id, recipeName = move.technique.displayName, recipeDescription = recipe.description,
+                    hasNoStemVariant = true, incomingKeyCamelot = incoming.keyCamelot,
+                    recipeParams = mapOf("clubEngine" to 1.0, "incomingHoldSec" to hold / 1000.0,
+                        "incomingBeatSec" to inBeatSec, "overlapBars" to release.toDouble() / outBar,
+                        "structuralPhraseExchange" to 1.0),
+                    choreography = move,
+                    placementReasons = listOf("Native structural phrase exchange",
+                        if (cue == context.baseInFloor) "Incoming opening preserved" else "Incoming structural phrase start"),
+                )
+                val frozen = MusicalEventAlignment.freeze(plan, out, incoming)
+                add(harmonicAndBass(request, frozen, move, strike, release) ?: continue)
+                // Cover different incoming phrases rather than filling the budget
+                // with every outgoing bar paired to the same opening.
+                break
+            }
             if (size >= 3) break
         }
     }
