@@ -23,9 +23,14 @@ class StructuralNativeHandoverTest {
             vocalPresence50fps = List(13_500) { .02f },
             structure = SongStructureV3(phraseLenBars = 8,
                 phrases = phrases.mapIndexed { i, at -> PhraseBoundaryV3(at, i * 8, .9f) },
-                // No instrumental/outro label on A; B's later phrases include a strict-eligible CHORUS.
+                // No instrumental/outro label on A; B has an INTRO followed by VERSE/CHORUS so strict entry admits opening + intro phrase.
                 sections = phrases.zipWithNext().mapIndexed { idx, (a, b) ->
-                    StructureSectionV3(a, b, type = if (idx == 1 || idx == 2) SectionType.CHORUS else SectionType.VERSE, energy = .6f)
+                    val type = when {
+                        idx <= 1 -> SectionType.INTRO
+                        idx == 2 -> SectionType.CHORUS
+                        else -> SectionType.VERSE
+                    }
+                    StructureSectionV3(a, b, type = type, energy = .6f)
                 }))
     }
 
