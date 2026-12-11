@@ -41,6 +41,7 @@ internal data class DevctlRequest(
             require(!planId.isNullOrBlank()) { "override requires the current planId (stale-pair guard)" }
         }
         if (action == "reset-analysis") require(confirm) { "reset-analysis requires confirm=true" }
+        if (action == "seek-before") require(!planId.isNullOrBlank()) { "seek-before requires the current planId (stale-pair guard)" }
     }
 
     companion object {
