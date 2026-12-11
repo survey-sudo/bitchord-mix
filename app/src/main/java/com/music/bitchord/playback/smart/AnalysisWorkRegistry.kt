@@ -70,3 +70,21 @@ internal class AnalysisRetryGate {
     }
     @Synchronized fun reset(trackId: String) { failures.remove(trackId) }
 }
+
+/**
+ * A V3 lookup that found no usable structure map for an unchanged input. Kept apart from the
+ * PCM attempt so an unchanged miss is not re-claimed on every idle tick: it is honoured for
+ * [recheckMs], and dropped when the input key changes, the store is written, or the pair changes.
+ */
+internal class StructureRestoreMisses(private val recheckMs: Long = 60_000L) {
+    private data class Miss(val key: String, val atMs: Long)
+    private val misses = HashMap<String, Miss>()
+
+    @Synchronized fun recorded(trackId: String, key: String, nowMs: Long): Boolean =
+        misses[trackId]?.let { it.key == key && nowMs - it.atMs < recheckMs } == true
+    @Synchronized fun miss(trackId: String, key: String, nowMs: Long) {
+        if (misses.size >= 512) misses.clear()
+        misses[trackId] = Miss(key, nowMs)
+    }
+    @Synchronized fun reset(trackId: String) { misses.remove(trackId) }
+}
