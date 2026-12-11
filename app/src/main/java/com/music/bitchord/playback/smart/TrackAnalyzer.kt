@@ -1316,9 +1316,13 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             trackId in provisional -> usableComplete
             else -> !recorded.isUsable && untried
         }
-        val needsStructure = recorded?.isUsable == true && usableComplete &&
-            StructureRestorePolicy.needsEnrichment(PhraseMaps.get(trackId), (recorded.duration * 1000).toLong()) &&
-            structureAttempts[trackId] != retryKey
+        val residentMap = PhraseMaps.get(trackId)
+        val needsStructure = recorded?.isUsable == true && recorded.quality == TrackAnalysis.QUALITY_FULL &&
+            trackId !in provisional && trackId !in sourcePending && usableComplete &&
+            // Eviction admits a store lookup even after a prior pass. Only the worker,
+            // after restoring V3, can decide whether another PCM pass is missing.
+            (residentMap == null || (StructureRestorePolicy.needsEnrichment(residentMap, (recorded.duration * 1000).toLong()) &&
+                structureAttempts[trackId] != retryKey))
         if (recorded != null && !supersedable && !needsStructure) {
             if (trackId in provisional && !usableComplete) requestHeadAsync(analysisUri)
             return
@@ -1389,8 +1393,12 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                 }
                 try {
                     val landed = results[trackId]
-                    if (!refreshing && landed?.isUsable == true && usableComplete &&
-                        StructureRestorePolicy.needsEnrichment(PhraseMaps.get(trackId), (landed.duration * 1000).toLong()) &&
+                    // restoreFromDjmixStore above rehydrates an evicted V3 map. Only
+                    // an actual stored/resident map can attest a missing structure pass.
+                    val landedMap = PhraseMaps.get(trackId)
+                    if (!refreshing && landed?.isUsable == true && landed.quality == TrackAnalysis.QUALITY_FULL &&
+                        trackId !in provisional && trackId !in sourcePending && usableComplete && landedMap != null &&
+                        StructureRestorePolicy.needsEnrichment(landedMap, (landed.duration * 1000).toLong()) &&
                         structureAttempts[trackId] != retryKey
                     ) {
                         val enriched = DjmixHeavyJobLock.withHeavyJobLock(abort) {

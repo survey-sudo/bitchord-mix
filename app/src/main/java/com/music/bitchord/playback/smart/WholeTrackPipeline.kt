@@ -236,7 +236,10 @@ internal class WholeTrackPipeline(
         val oldHash = analysis.provenance?.sourceHash
         val sourceHash = copy.provenance.sourceHash
         if (!oldHash.isNullOrBlank() && !sourceHash.isNullOrBlank() && oldHash != sourceHash) return null
-        val audio = decodeWholeTrack(trackId, uri, copy, analysis.duration, shouldAbort, featureOnly = true)
+        // Bound the optional PCM allocation at the structure scope, not after decoding.
+        // Keep the full duration below so a capped pass retains its partial witness.
+        val decodeDuration = minOf(analysis.duration, MAX_WHOLE_MODEL_SECONDS)
+        val audio = decodeWholeTrack(trackId, uri, copy, decodeDuration, shouldAbort, featureOnly = true)
         val samples = audio.featureSamples ?: return null
         if (audio.decodedShort || shouldAbort()) return null
         val (map, _) = buildPhraseMap(trackId, samples, audio.structRate, analysis.bpm, analysis.duration,
