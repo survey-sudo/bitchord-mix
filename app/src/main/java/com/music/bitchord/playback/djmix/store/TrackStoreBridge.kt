@@ -173,11 +173,19 @@ class TrackStoreBridge(
                 else -> existing
             }
         }
+        // Map eviction does not invalidate the resident scalar or the stored pass.
+        // Rehydrate from the same fresh V3 row even when that scalar wins the restore.
+        val map = if (landed === restored ||
+            (isFull && landed?.isUsable == true && landed.quality == TrackAnalysis.QUALITY_FULL &&
+                trackId !in provisional && PhraseMaps.get(trackId) == null)
+        ) TrackAnalysisV3Mapper.toPhraseMap(fresh) else null
+        map?.let { PhraseMaps.put(trackId, it) }
         if (landed === restored) {
             if (isFull) provisional.remove(trackId)
-            TrackAnalysisV3Mapper.toPhraseMap(fresh)?.let { PhraseMaps.put(trackId, it) }
             restoreAttempted.add(trackId)
             Log.d(TAG, "Restored djmix analysis for $trackId: bpm=${restored.bpm} conf=${restored.beatConfidence} level=${fresh.analysisLevel}")
+            onAnalysisUpdated(trackId)
+        } else if (map != null) {
             onAnalysisUpdated(trackId)
         }
         return trackId !in provisional && results[trackId]?.isUsable == true
