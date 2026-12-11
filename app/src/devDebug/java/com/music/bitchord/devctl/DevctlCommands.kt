@@ -17,7 +17,6 @@ import com.music.bitchord.playback.ACTION_CLEAR_BOUNDED_CONTEXT
 import com.music.bitchord.playback.AutomixTelemetry
 import com.music.bitchord.playback.DevelopmentHooks
 import com.music.bitchord.playback.PlaybackService
-import com.music.bitchord.playback.QueueShuffle
 import com.music.bitchord.playback.djmix.DjmixHeavyJobLock
 import com.music.bitchord.playback.djmix.PrepState
 import com.music.bitchord.playback.djmix.RetainedMixContext
@@ -120,7 +119,7 @@ internal class DevctlCommands(private val context: Context) {
         } else emptyList()
         val nextItem = if (request.action == "next") requireNotNull(songs[request.mediaId]) {
             "Unknown library mediaId: ${request.mediaId} (use search)"
-        }.copy(queueEntryId = UUID.randomUUID().toString(), queueTier = QueueTier.USER).toMediaItem() else null
+        }.copy(queueEntryId = UUID.randomUUID().toString(), queueTier = QueueTier.USER_QUEUE).toMediaItem() else null
         val anchor = if (request.action == "seek-before") selected().transitionPlanV1 else null
         return withContext(Dispatchers.Main) {
             val future = MediaController.Builder(context, SessionToken(context, ComponentName(context, PlaybackService::class.java))).buildAsync()

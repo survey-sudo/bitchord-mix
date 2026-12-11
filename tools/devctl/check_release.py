@@ -53,7 +53,12 @@ def check(build_dir, dev_apk=None):
         assert 'devctl' not in manifest.read_text().lower(), f'DEVCTL in {manifest}'
     releases = sorted(build_dir.glob('outputs/apk/prod/release/*.apk'))
     assert releases, 'No prodRelease APK'
+    mappings = sorted(build_dir.glob('outputs/mapping/prodRelease/mapping.txt'))
+    assert mappings, 'No release R8 mapping; cannot rule out obfuscated control classes'
+    for mapping in mappings:
+        assert 'com.music.bitchord.devctl.' not in mapping.read_text(), f'DEVCTL was obfuscated in {mapping}'
     result = {'ok': True, 'mergedManifests': [str(m) for m in manifests],
+              'r8Mappings': [str(m) for m in mappings],
               'prodRelease': [scan_apk(p) for p in releases]}
     if dev_apk:
         result['devDebugPositiveControl'] = scan_apk(dev_apk, expect_devctl=True)
