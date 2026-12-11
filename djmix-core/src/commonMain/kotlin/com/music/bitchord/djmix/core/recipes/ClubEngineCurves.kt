@@ -54,6 +54,8 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     val loopRide = technique == DjTechnique.LOOP_EXTEND_RIDE
     /** Beat-matched EQ blend: B in under A, bass swap over one beat at [strike], A high-passed out. */
     val phraseBlend = technique == DjTechnique.PHRASE_BLEND
+    private val structuralExchange = technique == DjTechnique.CLEAN_PHRASE_HANDOVER &&
+        plan.recipeParams["structuralPhraseExchange"] == 1.0
     /** Where A's closing high-pass starts: its last four bars, never before the bass swap. */
     private val blendHighPassStart = maxOf(strike, release - 16 * beat)
     /**
@@ -780,7 +782,9 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                     points += exchange(start, release, 0f, 1f)
                 }
             }
-            phraseBlend -> {
+            phraseBlend || structuralExchange -> {
+                // Native structural exchanges share the sustained phrase faders,
+                // but not the beat-matched clock, filters or drop/roll gestures.
                 // The faders meet at SWAP_LEVEL when the bass lines swap: B rises under A with its
                 // bass held off, A eases down to meet it; after the swap A falls away and B opens up.
                 val start = hold.coerceAtMost(strike)

@@ -276,8 +276,11 @@ private fun honestMoveName(facts: CommittedExecutionFacts, stemMode: ActualStemM
     val techniqueName = technique?.name.orEmpty()
     if (stemMode == ActualStemMode.NONE) {
         val dry = when {
-            id == "S2" || facts.bassSwap || technique == DjTechnique.LR4_BASS_SWAP || technique == DjTechnique.BASS_TRADE ->
-                "Bass Swap · LR4 EQ"
+            // S2 is a catalog key shared by several gestures. A committed technique
+            // is execution truth; only legacy facts without one may fall back to the id.
+            technique == DjTechnique.PHRASE_BLEND -> "Phrase Blend · LR4 EQ"
+            technique == DjTechnique.LR4_BASS_SWAP || technique == DjTechnique.BASS_TRADE ||
+                technique == null && (id == "S2" || facts.bassSwap) -> "Bass Swap · LR4 EQ"
             technique == DjTechnique.DUB_ECHO_FREEZE || technique == DjTechnique.POLYRHYTHMIC_ECHO_LOCK ||
                 techniqueName.contains("ECHO") || id == "F10" ->
                 "Dub-Echo Bridge · Native"
