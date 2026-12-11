@@ -42,6 +42,22 @@ class CommittedExecutionDescriptorTest {
     }
 
     @Test
+    fun dryS2NamesTheCommittedGestureRatherThanTheCatalogRow() {
+        val expected = mapOf(
+            DjTechnique.PHRASE_BLEND to "Phrase Blend · LR4 EQ",
+            DjTechnique.MUFFLE_FILTER_OPEN to "Muffle-In & Drop Open · LR4 EQ",
+            DjTechnique.LR4_BASS_SWAP to "Club Bass Swap · LR4 EQ",
+            DjTechnique.BASS_TRADE to "Bass & Drum Trade · LR4 EQ",
+        )
+        for ((technique, name) in expected) {
+            // The catalog name and even a planned bass swap must not rename a built gesture.
+            val described = describeCommitted(dryFacts("S2", "Bass swap", technique, bassSwap = true))
+            assertEquals(name, described.honestMoveName, technique.name)
+        }
+        assertEquals("Bass Swap · LR4 EQ", describeCommitted(dryFacts("S2", "Bass swap")).honestMoveName)
+    }
+
+    @Test
     fun heroStemSessionMayNameTheStemMove() {
         val described = describeCommitted(
             dryFacts("F3", "Stem Shuffle", technique = DjTechnique.STEM_SHUFFLE).copy(
