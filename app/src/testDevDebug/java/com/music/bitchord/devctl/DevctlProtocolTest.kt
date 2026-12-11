@@ -6,11 +6,22 @@ import org.junit.Test
 
 class DevctlProtocolTest {
     @Test fun allDocumentedActionsAreAccepted() {
-        for (action in DevctlRequest.ACTIONS - setOf("pair", "next", "override", "reset-analysis", "seek-before")) DevctlRequest(action).validate()
+        for (action in DevctlRequest.ACTIONS - setOf("pair", "next", "override", "reset-analysis", "seek-before", "configure")) DevctlRequest(action).validate()
         DevctlRequest("pair", outId = "A", inId = "B").validate()
         DevctlRequest("next", mediaId = "B").validate()
         DevctlRequest("reset-analysis", confirm = true).validate()
         DevctlRequest("seek-before", seconds = 5.0, planId = "p").validate()
+    }
+
+    @Test fun explicitConfigurationUsesBoundedSettingsWithoutImplicitDefaultChanges() {
+        DevctlRequest("configure", automix = true, energyAuto = true).validate()
+        DevctlRequest("configure", automix = false, energy = 85).validate()
+        assertNull(DevctlRequest("status").automix)
+        assertNull(DevctlRequest("pair", outId = "A", inId = "B").energy)
+        for (request in listOf(DevctlRequest("configure"), DevctlRequest("configure", energy = 101),
+            DevctlRequest("configure", energy = 40, energyAuto = true))) {
+            try { request.validate(); fail(request.toString()) } catch (_: IllegalArgumentException) { }
+        }
     }
 
     @Test fun badRequestsFailBeforeEffects() {

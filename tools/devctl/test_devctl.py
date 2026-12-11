@@ -31,7 +31,7 @@ class HostProtocolTest(unittest.TestCase):
                 self.assertNotIn('touch BAD', command[-1])
 
     def test_each_action_encodes_protocol_and_returns_json(self):
-        commands = [['search', 'LIMBO'], ['pair', 'content://a/1', 'content://a/2'], ['next', 'a'], ['play'], ['pause'],
+        commands = [['configure', '--automix', 'on', '--energy', 'auto'], ['configure', '--energy', '85'], ['search', 'LIMBO'], ['pair', 'content://a/1', 'content://a/2'], ['next', 'a'], ['play'], ['pause'],
                     ['seek', '22'], ['seek-before', '10', '--plan-id', 'p'], ['status'], ['plan'], ['scores'],
                     ['log', '--limit', '99'], ['candidates'], ['override', '--rank', '2', '--plan-id', 'p'],
                     ['override', '--recipe', 'C2', '--plan-id', 'p'], ['override', '--technique', 'DROP_SWAP', '--plan-id', 'p'],
