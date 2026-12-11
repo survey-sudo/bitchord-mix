@@ -258,7 +258,8 @@ internal class DevctlCommands(private val context: Context) {
             stemRows = database.delete(DjmixDatabase.TABLE_STEM_INDEX, null, null)
             database.setTransactionSuccessful()
         } finally { database.endTransaction() }
-        val dirs = listOf(File(context.filesDir, "smart_analysis"), File(context.filesDir, "stems"),
+        // filesDir/stems contains model assets (not analysis cache); never remove it.
+        val dirs = listOf(File(context.filesDir, "smart_analysis"),
             File(context.cacheDir, "stems"), File(context.noBackupFilesDir, "stems"))
         dirs.forEach { check(!it.exists() || it.deleteRecursively()) { "Could not clear ${it.name}" } }
         buildJsonObject {
