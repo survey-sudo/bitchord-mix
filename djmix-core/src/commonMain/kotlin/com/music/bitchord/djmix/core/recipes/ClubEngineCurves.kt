@@ -56,6 +56,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     val phraseBlend = technique == DjTechnique.PHRASE_BLEND
     private val structuralExchange = technique == DjTechnique.CLEAN_PHRASE_HANDOVER &&
         plan.recipeParams["structuralPhraseExchange"] == 1.0
+    private val briefStructuralRise = structuralExchange && plan.recipeParams["structuralBriefRise"] == 1.0
     /** Where A's closing high-pass starts: its last four bars, never before the bass swap. */
     private val blendHighPassStart = maxOf(strike, release - 16 * beat)
     /**
@@ -787,11 +788,15 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                 // but not the beat-matched clock, filters or drop/roll gestures.
                 // The faders meet at SWAP_LEVEL when the bass lines swap: B rises under A with its
                 // bass held off, A eases down to meet it; after the swap A falls away and B opens up.
+                // Unshared clocks with both decks sung/driving over the lead-in (no sparsity evidence
+                // from the planner): B is already playing, but only comes up over the last bar.
                 val start = hold.coerceAtMost(strike)
+                val rise = if (briefStructuralRise) maxOf(start, strike - 4 * beat) else start
+                if (rise > start) add(start, if (out) 1f else 0f)
                 for (index in 0..16) {
                     val u = index / 16.0
                     val gain = if (out) 1.0 - (1.0 - SWAP_LEVEL) * ease(u) else SWAP_LEVEL * sin(u * PI / 2)
-                    add(start + (strike - start) * u, gain.toFloat())
+                    add(rise + (strike - rise) * u, gain.toFloat())
                 }
                 for (index in 1..16) {
                     val u = index / 16.0

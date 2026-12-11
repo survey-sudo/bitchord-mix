@@ -302,25 +302,36 @@ internal object ClubEnginePlanner {
         // Two-pass admission: keep Pass 1 strict so healthy pairs are unchanged;
         // run Pass 2 soft-admission ONLY if Pass 1 finds zero legal candidates.
         val strict = collectPass(relaxedAdmission = false)
-        val existing = strict.ifEmpty { collectPass(relaxedAdmission = true) }
+        val soft = strict.isEmpty()
+        val existing = if (soft) collectPass(relaxedAdmission = true) else strict
         // Structural coverage is additive to the established strict/soft pool.
         // Inserting it into Pass 1 could hide otherwise valid Pass 2 drops/rolls.
         val structuralRecipe = recipes[DjTechnique.CLEAN_PHRASE_HANDOVER.trueDjRecipeId]
         val structural = if (DjTechnique.CLEAN_PHRASE_HANDOVER in choices && structuralRecipe != null &&
             ForbiddenFxGuard.transitionRefusal(structuralRecipe.id, DjTechnique.CLEAN_PHRASE_HANDOVER) == null &&
             budget.remaining() > 0
-        ) structuralPhraseHandovers(request, context, structuralRecipe, budget).map { plan ->
+        ) structuralPhraseHandovers(request, context, structuralRecipe, budget, relaxedAdmission = soft).map { plan ->
             (keys?.qualify(plan) ?: plan).copy(tasteAdjustment = PairPlanner.tasteAdjustment(request, structuralRecipe.id))
         } else emptyList()
-        val picked = existing + structural
-        if (picked.isNotEmpty()) return TransitionPortfolio(picked, RefusalReason.CHOREOGRAPHY_UNAVAILABLE, why.detail(request))
+        if (existing.isNotEmpty()) {
+            return TransitionPortfolio(existing + structural, RefusalReason.CHOREOGRAPHY_UNAVAILABLE, why.detail(request))
+        }
         // Creative placement needs measured landmarks; the prepared floor only
         // needs a usable source clock. Keep it reachable with a partial head grid,
         // without introducing guessed landmarks into any successful upgrade pool.
+        // Structural exchanges are upgrades over that floor, never a replacement for it.
         val floor = PairPlanner.planFloorAtAvailableBoundary(request, catalog)
-        return if (floor is MixOutcome.Ok) TransitionPortfolio(listOf(floor.value))
+        val floors = (floor as? MixOutcome.Ok)?.value?.let { listOf(it) }.orEmpty()
+        return if (structural.isNotEmpty() || floors.isNotEmpty()) TransitionPortfolio(structural + floors)
         else TransitionPortfolio(emptyList(), RefusalReason.CHOREOGRAPHY_UNAVAILABLE, why.detail(request))
     }
+
+    /** Pass-1 vocal-entry rule: a cue other than the opening may not land on a sung line. */
+    private fun safeVocalCue(request: PlannerRequest, incoming: TrackAnalysisV3, baseInFloor: Long, cue: Long,
+        relaxedAdmission: Boolean) = relaxedAdmission || !request.preferNoStemVariant ||
+        (TrackSignalOps.vocalAtMs(incoming, cue) ?: 0f) <= .4f ||
+        cue <= baseInFloor + 40 ||
+        incoming.lyricSpans.any { abs(it.startMs - cue) <= 40 }
 
     private fun PlanTrace.skip(technique: DjTechnique, cause: String): List<TransitionPlanV1> {
         reject(technique, cause)
@@ -480,7 +491,7 @@ internal object ClubEnginePlanner {
      * a section label. These are alternatives, not replacements for drops or loops.
      */
     private fun structuralPhraseHandovers(request: PlannerRequest, context: PlacementContext,
-        recipe: RecipeCatalogEntry, budget: SearchBudget): List<TransitionPlanV1> = buildList {
+        recipe: RecipeCatalogEntry, budget: SearchBudget, relaxedAdmission: Boolean): List<TransitionPlanV1> = buildList {
         val out = context.out
         val incoming = context.incoming
         val outBar = context.outBar
@@ -500,7 +511,11 @@ internal object ClubEnginePlanner {
         val cues = (listOf(context.baseInFloor) + inEvents).distinct().filter { cue ->
             cue in context.baseInFloor..minOf(context.inEnd, context.baseInFloor + context.entryLimit) &&
                 (cue == context.baseInFloor || cue - context.baseInFloor >= inBar) &&
-                TrackSignalOps.entryAllowed(incoming, cue, false)
+                // B's opening is the entry every pool already offers. Any later cue meets the same
+                // entry/vocal rules as the pool it is appended to, strict while Pass 1 is healthy.
+                (cue == context.baseInFloor || (if (relaxedAdmission) TrackSignalOps.entryAllowed(incoming, cue, false)
+                    else TrackSignalOps.entryStrictAllowed(incoming, cue, false)) &&
+                    safeVocalCue(request, incoming, context.baseInFloor, cue, relaxedAdmission))
         }
         val closures = (out.structure.sections.map { it.endMs } + out.structure.phrases.map { it.timeMs })
             .distinct().filter { it in floor..(context.outEnd - tail) && !request.outgoingPhraseAt(it).exitBlocked }
@@ -525,6 +540,10 @@ internal object ClubEnginePlanner {
                 val release = strike + tail
                 if (cue + release - hold + runway > context.inEnd || start + release > context.outEnd ||
                     request.outgoingPhraseAt(start + release).exitBlocked) continue
+                // Unshared clocks give no beat-matched blend. B may only rise slowly under A when a
+                // deck out of the way (sparse pulse, no sung line) is evidenced; otherwise the rise is
+                // brief and the long lead-in plays unheard rather than as two full grooves/vocals.
+                val longRise = quietLeadIn(out, start, closure, outBar, incoming, cue, arrival)
                 val plan = TransitionPlanV1(
                     planId = "plan-${request.generation}-${recipe.id}-structural-$start-$cue-$closure",
                     generation = request.generation, outTrackId = out.trackId, inTrackId = incoming.trackId,
@@ -537,10 +556,12 @@ internal object ClubEnginePlanner {
                     hasNoStemVariant = true, incomingKeyCamelot = incoming.keyCamelot,
                     recipeParams = mapOf("clubEngine" to 1.0, "incomingHoldSec" to hold / 1000.0,
                         "incomingBeatSec" to inBeatSec, "overlapBars" to release.toDouble() / outBar,
-                        "structuralPhraseExchange" to 1.0),
+                        "structuralPhraseExchange" to 1.0) +
+                        if (longRise) emptyMap() else mapOf("structuralBriefRise" to 1.0),
                     choreography = move,
                     placementReasons = listOf("Native structural phrase exchange",
-                        if (cue == context.baseInFloor) "Incoming opening preserved" else "Incoming structural phrase start"),
+                        if (cue == context.baseInFloor) "Incoming opening preserved" else "Incoming structural phrase start",
+                        if (longRise) "Sparse lead-in: sustained rise" else "Both decks active: brief rise"),
                 )
                 val frozen = MusicalEventAlignment.freeze(plan, out, incoming)
                 add(harmonicAndBass(request, frozen, move, strike, release) ?: continue)
@@ -550,6 +571,23 @@ internal object ClubEnginePlanner {
             }
             if (size >= 3) break
         }
+    }
+
+    /**
+     * Same evidence as [sparsePhraseBridges]: the deck that sits underneath must be vocal-free with a
+     * sparse pulse across the lead-in. Missing vocal or per-beat evidence is "not evidenced", which
+     * only shortens the rise; it never rejects the placement.
+     */
+    private fun quietLeadIn(out: TrackAnalysisV3, outFrom: Long, outTo: Long, outBar: Long,
+        incoming: TrackAnalysisV3, inFrom: Long, inTo: Long): Boolean {
+        fun quiet(track: TrackAnalysisV3, from: Long, to: Long, reference: Float?): Boolean {
+            val vocal = loopVocalEvidence(track, from, to) ?: return false
+            return vocal.peak < .4f && track.lyricSpans.none { it.startMs < to && it.endMs > from } &&
+                sparsePulse(track, from, to, reference)
+        }
+        // `out` already carries the request's external lyric spans (see generateCandidates).
+        return quiet(incoming, inFrom, inTo, incoming.bassAt(inTo + 40)?.toFloat()) ||
+            quiet(out, outFrom, outTo, pulseSamples(out, outFrom - 4 * outBar, outFrom).maxOrNull())
     }
 
     private fun pulseSamples(track: TrackAnalysisV3, from: Long, to: Long): List<Float> {
@@ -785,10 +823,7 @@ internal object ClubEnginePlanner {
                 ?: ((approach + beforeStrike - baseHold) * move.incomingRate)).roundToLong()
             val incomingAdvance = tempoClock?.advance(DeckTarget.IN, release / 1000.0)?.times(1000)
                 ?: ((release - baseHold) * move.incomingRate)
-            fun safeVocalCue(cue: Long) = relaxedAdmission || !request.preferNoStemVariant ||
-                (TrackSignalOps.vocalAtMs(incoming, cue) ?: 0f) <= .4f ||
-                cue <= baseInFloor + 40 ||
-                incoming.lyricSpans.any { abs(it.startMs - cue) <= 40 }
+            fun safeVocalCue(cue: Long) = safeVocalCue(request, incoming, baseInFloor, cue, relaxedAdmission)
             fun entryPermitted(atMs: Long, isDrop: Boolean) = if (relaxedAdmission) {
                 TrackSignalOps.entryAllowed(incoming, atMs, isDrop)
             } else {

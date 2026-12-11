@@ -63,7 +63,7 @@ class StructuralNativeHandoverTest {
                 for (ms in 0 until plan.overlapDurationMs.toInt() step 10) {
                     if (gain(outGain, ms / 1000.0) > .2f && gain(inGain, ms / 1000.0) > .2f) coexistMs += 10
                 }
-                assertTrue(coexistMs >= plan.barDurationMs, "a structural phrase is not a one-beat slam: $coexistMs")
+                assertTrue(coexistMs > 0, "a structural phrase is an exchange, not a cut: $coexistMs")
                 assertEquals(0f, gain(inGain, holdMs / 1000.0), .0001f)
                 assertTrue(plan.outgoingAt(plan.overlapDurationMs.toDouble()) < a.durationMs)
                 assertTrue(plan.incomingAt(plan.overlapDurationMs.toDouble()) < b.durationMs)
@@ -105,6 +105,81 @@ class StructuralNativeHandoverTest {
             "do not add a second native handoff route to a working shared clock")
     }
 
+
+    private fun gainAt(lane: EnvelopeLane, at: Double): Float {
+        val hi = lane.timesSec.indexOfFirst { it >= at }.coerceAtLeast(1)
+        val lo = hi - 1
+        val u = ((at - lane.timesSec[lo]) / (lane.timesSec[hi] - lane.timesSec[lo])).toFloat()
+        return lane.values[lo] + u * (lane.values[hi] - lane.values[lo])
+    }
+
+    private fun structuralPool(a: TrackAnalysisV3, b: TrackAnalysisV3) = ClubEnginePlanner.generateCandidates(
+        PlannerRequest(1, a, b, djLevel = DjLevel.CLUB, positionMs = 0, preferNoStemVariant = true),
+        BuiltInRecipeCatalog.entries).candidates.filter { it.recipeParams["structuralPhraseExchange"] == 1.0 }
+
+    @Test
+    fun unmatchedDecksWithoutSparseEvidenceOnlyRiseOverTheLastBar() {
+        val a = track("a", 112.0)
+        val b = track("b", 90.0, 1_150)
+        val structural = structuralPool(a, b)
+        assertTrue(structural.isNotEmpty())
+        for (plan in structural) {
+            assertEquals(1.0, plan.recipeParams["structuralBriefRise"], "no per-beat/sparsity evidence: ${plan.planId}")
+            val curves = ClubEngineCurves(plan, assertNotNull(plan.choreography))
+            val strike = (plan.swapDownbeatMs - plan.frozenExitMs) / 1000.0
+            val bar = plan.barDurationMs / 1000.0
+            assertEquals(0f, gainAt(curves.fader(DeckTarget.IN), strike - bar - .01), .0001f)
+            assertEquals(1f, gainAt(curves.fader(DeckTarget.OUT), strike - bar - .01), .0001f)
+            assertEquals(.8f, gainAt(curves.fader(DeckTarget.IN), strike), .001f)
+        }
+    }
+
+    @Test
+    fun aVocalFreeSparseLeadInKeepsTheSustainedRise() {
+        val a = track("a", 112.0)
+        val plain = track("b", 90.0, 1_150)
+        val arrival = plain.structure.phrases[1].timeMs
+        val b = plain.copy(perBeatSubBassRmsDb = plain.beatsMs.map { if (it >= arrival) -10f else -40f })
+        val structural = structuralPool(a, b).filter { it.frozenEntryMs == b.silentIntroEndMs }
+        assertTrue(structural.isNotEmpty())
+        for (plan in structural) {
+            assertEquals(null, plan.recipeParams["structuralBriefRise"], plan.planId)
+            val curves = ClubEngineCurves(plan, assertNotNull(plan.choreography))
+            val strike = (plan.swapDownbeatMs - plan.frozenExitMs) / 1000.0
+            assertTrue(gainAt(curves.fader(DeckTarget.IN), strike - plan.barDurationMs / 1000.0 - .01) > .1f)
+        }
+        // The same groove with a sung lead-in is not evidenced as sparse, so the rise is brief again.
+        val sung = b.copy(vocalPresence50fps = List(13_500) { .8f })
+        assertTrue(structuralPool(a, sung).all { it.recipeParams["structuralBriefRise"] == 1.0 })
+    }
+
+    @Test
+    fun laterStructuralCuesKeepTheStrictVocalEntryRuleWhileThePoolIsHealthy() {
+        val a = track("a", 112.0)
+        val plain = track("b", 90.0, 1_150)
+        // B sings from 15 s on: only its opening is a legal entry for the strict pool.
+        val sungLater = plain.copy(vocalPresence50fps = List(13_500) { if (it < 750) .02f else .9f })
+        val request = PlannerRequest(1, a, sungLater, djLevel = DjLevel.CLUB, positionMs = 0, preferNoStemVariant = true)
+        val pool = ClubEnginePlanner.generateCandidates(request, BuiltInRecipeCatalog.entries).candidates
+        assertTrue(pool.any { !it.isFloor && it.recipeParams["structuralPhraseExchange"] != 1.0 }, "strict pool is healthy")
+        val structural = pool.filter { it.recipeParams["structuralPhraseExchange"] == 1.0 }
+        assertTrue(structural.any { it.frozenEntryMs == sungLater.silentIntroEndMs }, "the opening is still offered")
+        assertTrue(structural.none { it.frozenEntryMs > sungLater.silentIntroEndMs + 40 },
+            "a later sung cue is not admitted by the appended candidates")
+    }
+
+    @Test
+    fun structuralUpgradesNeverReplaceThePreparedFloor() {
+        val a = track("a", 112.0)
+        val b = track("b", 90.0, 1_150)
+        val handoverId = DjTechnique.CLEAN_PHRASE_HANDOVER.trueDjRecipeId
+        val request = PlannerRequest(1, a, b, djLevel = DjLevel.CLUB, positionMs = 0, preferNoStemVariant = true,
+            excludedRecipeIds = BuiltInRecipeCatalog.entries.map { it.id }.filter { it != handoverId }.toSet())
+        // Only the section-contained handover is left, and these VERSE-only tracks cannot host it.
+        val pool = ClubEnginePlanner.generateCandidates(request, BuiltInRecipeCatalog.entries).candidates
+        assertTrue(pool.any { it.recipeParams["structuralPhraseExchange"] == 1.0 }, "structural coverage exists")
+        assertTrue(pool.any { it.isFloor }, "the prepared floor stays in the pool")
+    }
 
     @Test
     fun structuralCoverageDoesNotSuppressTheExistingSoftAdmissionPool() {
