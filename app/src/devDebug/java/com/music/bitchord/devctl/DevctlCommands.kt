@@ -8,7 +8,6 @@ import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionToken
-import androidx.work.WorkManager
 import com.music.bitchord.BitChordApplication
 import com.music.bitchord.data.LocalMediaRepository
 import com.music.bitchord.data.model.QueueTier
@@ -20,12 +19,11 @@ import com.music.bitchord.playback.DevelopmentHooks
 import com.music.bitchord.playback.PlaybackService
 import com.music.bitchord.playback.QueueShuffle
 import com.music.bitchord.playback.djmix.DjmixHeavyJobLock
+import com.music.bitchord.playback.djmix.PairPreparer
+import com.music.bitchord.playback.djmix.PreparedPair
+import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.playback.djmix.PrepState
 import com.music.bitchord.playback.djmix.RetainedMixContext
-import com.music.bitchord.playback.djmix.store.DjmixDatabase
-import com.music.bitchord.playback.djmix.work.LibraryAnalysisWorker
-import com.music.bitchord.playback.djmix.work.QueueAnalysisWorker
-import com.music.bitchord.playback.djmix.work.QueuePrepRegistry
 import com.music.bitchord.playback.toMediaItem
 import com.music.bitchord.playback.toSong
 import kotlinx.coroutines.CompletableDeferred
@@ -95,7 +93,6 @@ internal class DevctlCommands(private val context: Context) {
                 check(services.resetLearnedPreferences().await()) { "Taste reset failed; see persistenceFailure" }
                 buildJsonObject { put("reset", true); put("tasteEpoch", services.currentTasteEpoch()) }
             }
-            "reset-analysis" -> resetAnalysis()
             else -> error("Unknown action")
         }
         return buildJsonObject { put("ok", true); put("action", request.action); put("result", result) }
@@ -200,21 +197,10 @@ internal class DevctlCommands(private val context: Context) {
                 val plans = preparer.ensurePortfolio(current).take(3)
                 val candidate = selectDevctlCandidate(plans, request)
                 check(candidate.planId != current.transitionPlanV1?.planId) { "Candidate is already current; no override applied" }
-                val built = requireNotNull(preparer.buildPortfolioCandidate(current, candidate)) { "Candidate is not executable with this pair's prepared audio/stems" }
-                var promoted = false
-                try {
-                    val verified = requireNotNull(built.transitionPlanV1)
-                    val marked = markDevctlOverride(verified, request, System.currentTimeMillis())
-                    built.preparedSession?.acousticVerifiedPlan = marked
-                    check(done.isActive) { "Request cancelled" }
-                    promoted = preparer.promotePortfolioCandidate(current, built.copy(transitionPlanV1 = marked), plans.indexOf(candidate))
-                    check(promoted) { "Override refused: stale pair, transition starting, insufficient lead, or no native verification (need at least 20s)" }
-                    AutomixTelemetry.event("mix.devctl.override", mapOf("planId" to marked.planId, "generation" to marked.generation,
-                        "outId" to marked.outTrackId, "inId" to marked.inTrackId, "marker" to marked.placementReasons.last()))
-                    done.complete(buildJsonObject { put("plan", json.encodeToJsonElement(marked)); put("rankingChanged", false) })
-                } finally {
-                    if (!promoted) built.preparedSession?.close()
-                }
+                val marked = promoteDevctlCandidate(preparer, current, candidate, plans.indexOf(candidate), request) { done.isActive }
+                AutomixTelemetry.event("mix.devctl.override", mapOf("planId" to marked.planId, "generation" to marked.generation,
+                    "outId" to marked.outTrackId, "inId" to marked.inTrackId, "marker" to marked.placementReasons.last()))
+                done.complete(buildJsonObject { put("plan", json.encodeToJsonElement(marked)); put("rankingChanged", false) })
             } catch (error: Exception) { done.completeExceptionally(error) }
         }
         return try { done.await() } finally { if (!done.isCompleted) { done.cancel(); work.cancel(false) } }
@@ -259,41 +245,42 @@ internal class DevctlCommands(private val context: Context) {
         }
     }
 
-    /** Only a fresh process with no analyzer/preparer ever bound can clear these caches. */
-    private suspend fun resetAnalysis(): JsonObject = withContext(Dispatchers.IO) {
-        check(!DevelopmentHooks.wasBound && QueuePrepRegistry.delegate == null) {
-            "Force-stop the app first (host reset-analysis does this); a live analyzer could repopulate caches"
-        }
-        services.hydrateAsync().await()
-        val work = WorkManager.getInstance(context)
-        for (name in listOf(QueueAnalysisWorker.UNIQUE_WORK_NAME, LibraryAnalysisWorker.UNIQUE_ONCE_WORK_NAME,
-            LibraryAnalysisWorker.UNIQUE_PERIODIC_WORK_NAME)) work.cancelUniqueWork(name).result.await()
-        check(!DevelopmentHooks.wasBound && QueuePrepRegistry.delegate == null) { "Playback started during reset; retry after force-stop" }
-        val database = requireNotNull(services.database) { "Analysis database unavailable" }.writableDatabase
-        database.beginTransaction()
-        val analysisRows: Int
-        val stemRows: Int
-        try {
-            analysisRows = database.delete(DjmixDatabase.TABLE_TRACK_ANALYSIS, null, null)
-            stemRows = database.delete(DjmixDatabase.TABLE_STEM_INDEX, null, null)
-            database.setTransactionSuccessful()
-        } finally { database.endTransaction() }
-        // filesDir/stems contains model assets (not analysis cache); never remove it.
-        val dirs = listOf(File(context.filesDir, "smart_analysis"),
-            File(context.cacheDir, "stems"), File(context.noBackupFilesDir, "stems"))
-        dirs.forEach { check(!it.exists() || it.deleteRecursively()) { "Could not clear ${it.name}" } }
-        buildJsonObject {
-            put("analysisRows", analysisRows); put("stemRows", stemRows)
-            put("clearedDirectories", JsonArray(dirs.map { JsonPrimitive(it.absolutePath) }))
-            put("tasteAndHistoryPreserved", true); put("modelsAndMusicPreserved", true)
-        }
-    }
-
     private fun sha256(file: File): String {
         val digest = MessageDigest.getInstance("SHA-256")
         file.inputStream().use { input -> val buffer = ByteArray(65536); while (true) {
             val n = input.read(buffer); if (n < 0) break; digest.update(buffer, 0, n)
         } }
         return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+}
+
+/** Borrow prewarmed sessions; only an uncached build is owned by this request until promotion. */
+internal fun promoteDevctlCandidate(
+    preparer: PairPreparer,
+    current: PreparedPair,
+    candidate: TransitionPlanV1,
+    cursor: Int,
+    request: DevctlRequest,
+    isActive: () -> Boolean,
+): TransitionPlanV1 {
+    val cached = preparer.verifiedPortfolioCandidate(current, candidate)
+    val prepared = cached ?: requireNotNull(preparer.buildPortfolioCandidate(current, candidate)) {
+        "Candidate is not executable with this pair's prepared audio/stems"
+    }
+    val session = requireNotNull(prepared.preparedSession)
+    val previousVerified = session.acousticVerifiedPlan
+    var promoted = false
+    try {
+        val marked = markDevctlOverride(requireNotNull(prepared.transitionPlanV1), request, System.currentTimeMillis())
+        session.acousticVerifiedPlan = marked
+        check(isActive()) { "Request cancelled" }
+        promoted = preparer.promotePortfolioCandidate(current, prepared.copy(transitionPlanV1 = marked), cursor)
+        check(promoted) { "Override refused: stale pair, transition starting, insufficient lead, or no native verification (need at least 20s)" }
+        return marked
+    } finally {
+        if (!promoted) {
+            session.acousticVerifiedPlan = previousVerified
+            if (cached == null) session.closeIfStillPrepared()
+        }
     }
 }

@@ -24,7 +24,6 @@ internal data class DevctlRequest(
     val recipe: String? = null,
     val technique: String? = null,
     val planId: String? = null,
-    val confirm: Boolean = false,
     val automix: Boolean? = null,
     val energy: Int? = null,
     val energyAuto: Boolean = false,
@@ -46,13 +45,12 @@ internal data class DevctlRequest(
             require(technique == null || technique.isNotBlank()) { "technique must not be blank" }
             require(!planId.isNullOrBlank()) { "override requires the current planId (stale-pair guard)" }
         }
-        if (action == "reset-analysis") require(confirm) { "reset-analysis requires confirm=true" }
         if (action == "seek-before") require(!planId.isNullOrBlank()) { "seek-before requires the current planId (stale-pair guard)" }
     }
 
     companion object {
         val ACTIONS = setOf("configure", "status", "search", "pair", "next", "play", "pause", "seek", "seek-before",
-            "plan", "scores", "log", "candidates", "override", "capture", "export", "reset-taste", "reset-analysis")
+            "plan", "scores", "log", "candidates", "override", "capture", "export", "reset-taste")
         val json = Json { encodeDefaults = true; ignoreUnknownKeys = false }
     }
 }

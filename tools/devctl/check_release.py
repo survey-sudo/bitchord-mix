@@ -19,9 +19,11 @@ def dex_classes(data):
     classes_count, classes_offset = u32(data, 96), u32(data, 100)
     for index in range(classes_count):
         type_index = u32(data, classes_offset + index * 32)
-        assert type_index < types_count
+        if type_index >= types_count:
+            raise ValueError("DEX class has an invalid type index")
         string_index = u32(data, types_offset + type_index * 4)
-        assert string_index < strings_count
+        if string_index >= strings_count:
+            raise ValueError("DEX type has an invalid string index")
         offset = u32(data, strings_offset + string_index * 4)
         while data[offset] & 0x80:
             offset += 1
@@ -32,31 +34,41 @@ def dex_classes(data):
 def scan_apk(path, expect_devctl=False):
     with zipfile.ZipFile(path) as apk:
         names = [n for n in apk.namelist() if n.startswith('classes') and n.endswith('.dex')]
-        assert names, 'No DEX entries'
+        if not names:
+            raise ValueError('No DEX entries')
         classes = [c for name in names for c in dex_classes(apk.read(name))]
         matches = sorted(c for c in classes if 'devctl' in c.lower())
         binary_manifest = apk.read('AndroidManifest.xml')
         contains_manifest = b'devctl' in binary_manifest.lower() or 'devctl'.encode('utf-16le') in binary_manifest.lower()
     if expect_devctl:
-        assert any(c.endswith('/DevctlProvider;') for c in matches), 'Positive control: devDebug lacks provider class'
-        assert contains_manifest, 'Positive control: devDebug lacks provider manifest'
+        if not any(c.endswith('/DevctlProvider;') for c in matches):
+            raise ValueError('Positive control: devDebug lacks provider class')
+        if not contains_manifest:
+            raise ValueError('Positive control: devDebug lacks provider manifest')
     else:
-        assert not matches, f'DEVCTL classes in release: {matches}'
-        assert not contains_manifest, 'DEVCTL component/authority in APK manifest'
+        if matches:
+            raise ValueError(f'DEVCTL classes in release: {matches}')
+        if contains_manifest:
+            raise ValueError('DEVCTL component/authority in APK manifest')
     return dict(apk=str(path), dexFiles=len(names), classes=len(classes), devctlClasses=matches, manifestContainsDevctl=contains_manifest)
 
 
 def check(build_dir, dev_apk=None):
     manifests = sorted(build_dir.glob('intermediates/merged_manifest*/prodRelease/**/AndroidManifest.xml'))
-    assert manifests, 'No merged prodRelease manifest; assembleProdRelease first'
+    if not manifests:
+        raise ValueError('No merged prodRelease manifest; assembleProdRelease first')
     for manifest in manifests:
-        assert 'devctl' not in manifest.read_text().lower(), f'DEVCTL in {manifest}'
+        if 'devctl' in manifest.read_text().lower():
+            raise ValueError(f'DEVCTL in {manifest}')
     releases = sorted(build_dir.glob('outputs/apk/prod/release/*.apk'))
-    assert releases, 'No prodRelease APK'
+    if not releases:
+        raise ValueError('No prodRelease APK')
     mappings = sorted(build_dir.glob('outputs/mapping/prodRelease/mapping.txt'))
-    assert mappings, 'No release R8 mapping; cannot rule out obfuscated control classes'
+    if not mappings:
+        raise ValueError('No release R8 mapping; cannot rule out obfuscated control classes')
     for mapping in mappings:
-        assert 'com.music.bitchord.devctl.' not in mapping.read_text(), f'DEVCTL was obfuscated in {mapping}'
+        if 'com.music.bitchord.devctl.' in mapping.read_text():
+            raise ValueError(f'DEVCTL was obfuscated in {mapping}')
     result = {'ok': True, 'mergedManifests': [str(m) for m in manifests],
               'r8Mappings': [str(m) for m in mappings],
               'prodRelease': [scan_apk(p) for p in releases]}
