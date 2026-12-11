@@ -81,6 +81,8 @@ data class PlannerRequest(
      * faith. [stemsExpected] says stem moves may be generated; this says which of them can play.
      */
     @kotlinx.serialization.Transient val stemReadiness: StemReadiness? = null,
+    /** Audition-only challenger. Absent/false preserves the released placement and score path. */
+    val r9SeamSearch: Boolean = false,
 ) {
     init {
         mixEnergy = mixEnergy.coerceIn(0, 100)

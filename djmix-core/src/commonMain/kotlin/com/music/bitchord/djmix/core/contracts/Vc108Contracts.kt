@@ -55,6 +55,7 @@ enum class DjTechnique(val family: DjArchetypeFamily, val displayName: String) {
      * has one), and A thins out with a rising high-pass over its last bars. No stems.
      */
     PHRASE_BLEND(DjArchetypeFamily.CLEAN_PHRASE_HANDOVER, "Phrase Blend"),
+    ROLE_HANDOFF(DjArchetypeFamily.CLEAN_PHRASE_HANDOVER, "Seam-Searched Role Handoff"),
     ;
 
     val festivalRecipeId: String? get() = when (this) {
@@ -94,7 +95,7 @@ enum class DjTechnique(val family: DjArchetypeFamily, val displayName: String) {
         SPLIT_MID_SWEEP -> "C2"
         CALL_RESPONSE_BASS_DRUM_TRADE -> if (this == BASS_TRADE) "S2" else "F12"
         VELVET_BLEND -> "S1"
-        BREATH_CROSSFADE, CLEAN_PHRASE_HANDOVER -> "S5"
+        BREATH_CROSSFADE, CLEAN_PHRASE_HANDOVER, ROLE_HANDOFF -> "S5"
         else -> "C2"
     }
 }

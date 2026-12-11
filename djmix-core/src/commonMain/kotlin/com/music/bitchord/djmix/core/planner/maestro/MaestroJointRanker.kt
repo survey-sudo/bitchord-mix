@@ -20,6 +20,7 @@ import com.music.bitchord.djmix.core.planner.LayeringHarmony
 import com.music.bitchord.djmix.core.planner.MusicalEventAlignment
 import com.music.bitchord.djmix.core.planner.PlanTrace
 import com.music.bitchord.djmix.core.planner.PlannerRequest
+import com.music.bitchord.djmix.core.planner.R9SeamSearch
 import com.music.bitchord.djmix.core.planner.TempoBridgePlanner
 import com.music.bitchord.djmix.core.planner.TrackSignalOps
 import com.music.bitchord.djmix.core.planner.approachMs
@@ -254,7 +255,9 @@ internal object MaestroJointRanker {
         val resolvesBuild = outgoingBuildEnds.any { abs(TrackSignalOps.musicalArrivalAt(out, it) - outStrike) <= 40 }
         val strikePhrase = out.structure.phrases.any { it.confidence >= .65f && abs(it.timeMs - outStrike) <= 40 }
         val strikeBar = out.downbeatsMs.any { abs(it - outStrike) <= 40 }
+        val seam = if (request.r9SeamSearch) R9SeamSearch(request) else null
         val phraseFit = when {
+            seam != null -> if (seam.evidenced(plan.frozenEntryMs)) 1.0 else .30
             // The bridge is placed at a verified ending and an incoming downbeat, not at a guessed exit bar.
             plan.choreography?.sparseBridgeDeck != null -> 1.0
             landsOnDrop && resolvesBuild -> 1.0
@@ -286,7 +289,7 @@ internal object MaestroJointRanker {
             ) ?: 0f
             else -> maxOf(outVocal, inVocal)
         }
-        val vocalProtection = (1.0 - vocalRisk.coerceIn(0f, 1f) * .72 - if (lyricInterruption && !ridesVocal && !mutesOutVocal) .28 else 0.0)
+        val vocalProtection = seam?.vocalProtection(plan) ?: (1.0 - vocalRisk.coerceIn(0f, 1f) * .72 - if (lyricInterruption && !ridesVocal && !mutesOutVocal) .28 else 0.0)
             .coerceIn(0.0, 1.0)
 
         val shiftedHarmony = keys?.takeIf { plan.outgoingPitchSemitones != 0 || plan.incomingPitchSemitones != 0 }?.let {
@@ -305,7 +308,7 @@ internal object MaestroJointRanker {
         val inEnergyStart = if (plan.choreography?.nativeDrop == true) inStrike.toLong() else plan.frozenEntryMs
         val inEnergy = TrackSignalOps.meanEnergyInWindow(incoming, inEnergyStart,
             minOf(TrackSignalOps.safeInEndMs(incoming), inEnergyStart + 4 * inBar))
-        val energyContinuity = if (outEnergy == null || inEnergy == null) .5 else (1.0 - abs(outEnergy - inEnergy)).coerceIn(0.0, 1.0)
+        val energyContinuity = seam?.energyContinuity(plan) ?: if (outEnergy == null || inEnergy == null) .5 else (1.0 - abs(outEnergy - inEnergy)).coerceIn(0.0, 1.0)
 
         val rate = plan.choreography?.outgoingRate ?: 1.0
         // A move that leaves both decks at native rate fits the tempo only when the tempos
@@ -329,7 +332,7 @@ internal object MaestroJointRanker {
         }
         val acoustic = plan.acousticVerification?.qualityScore ?: .5
         val compactPenalty = .10 * (1.0 - ((plan.overlapDurationMs - plan.approachMs) / (4 * outBar)).coerceIn(0.0, 1.0))
-        val laterVocalEntry = inVocal > .55f && !landsOnDrop &&
+        val laterVocalEntry = move != DjTechnique.ROLE_HANDOFF && inVocal > .55f && !landsOnDrop &&
             plan.frozenEntryMs > maxOf(incoming.silentIntroEndMs, incoming.recommendedCueInMs)
         val entryCost = if (laterVocalEntry) .12 * (TrackSignalOps.vocalAtMs(incoming,
             plan.frozenEntryMs + 2 * inBar) ?: 0f) else 0.0
@@ -362,10 +365,12 @@ internal object MaestroJointRanker {
         val distinctCleanCue = cleanSectionArrival && abs(plan.frozenEntryMs - inStrike) > 40
         val arrivalCredit = if (distinctCleanCue || !groove.sharedArrival &&
             (cleanSectionArrival || landsOnDrop && resolvesBuild)) .04 else 0.0
+        val seamFit = seam?.fit(plan)
+        val seamTerm = seamFit?.let { .20 * (it - .5) } ?: 0.0
         val fit = acoustic * .30 + phraseFit * .18 + vocalProtection * .20 + harmony * .12 +
             energyContinuity * .10 + tempoFit * .10 + songFit +
             0.0 - compactPenalty - entryCost - unearnedLift - openingCost -
-            simulatedEnergyCost - harmonyCost - dualVocalCost + arrivalCredit + groove.continuity
+            simulatedEnergyCost - harmonyCost - dualVocalCost + arrivalCredit + groove.continuity + seamTerm
         val otherPeakEvidence = (move == DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE) ||
             (move == DjTechnique.LOOP_ROLL_DROP_SLAM && choreography.nativeDrop) ||
             ((move?.isStemDependentMove == true || move == DjTechnique.GROOVE_TRADE) && plan.requiredStems.isNotEmpty())
@@ -381,7 +386,8 @@ internal object MaestroJointRanker {
             "lift" to (lift ?: Double.NaN), "liftCost" to -unearnedLift, "tilt" to tilt,
             "arrival" to arrivalCredit, "grooveContinuity" to groove.continuity,
             "musical" to (fit + tilt), "taste" to 0.0,
-            "overlapBars" to plan.overlapDurationMs / outBar.toDouble()))
+            "overlapBars" to plan.overlapDurationMs / outBar.toDouble()) +
+            if (seamFit != null) mapOf("seamFit" to seamFit, "seamTerm" to seamTerm) else emptyMap())
     }
 
     internal fun styleTilt(energy: Int, move: DjTechnique?, earnedPeak: Boolean, repeatedBlend: Boolean = false): Double {

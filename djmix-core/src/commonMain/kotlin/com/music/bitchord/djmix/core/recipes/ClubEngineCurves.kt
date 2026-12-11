@@ -32,6 +32,8 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     val beat = plan.barDurationMs / 4000.0
     val hold = plan.recipeParams["incomingHoldSec"] ?: approach
     private val duration = release - approach
+    val roleHandoff = move.technique == DjTechnique.ROLE_HANDOFF
+    private val roleStems = roleHandoff && plan.recipeParams["r9RoleStems"] == 1.0
     val codaEnd = move.outgoingCodaEndMs?.let { it / 1000.0 }?.takeIf { it > approach && it <= release }
     // signatureMove groups history only. These gestures now have their own audio.
     private val technique = if (move.technique in setOf(DjTechnique.BASS_TRADE, DjTechnique.HARMONIC_RISER))
@@ -48,7 +50,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     val dropArrival = tensionDrop || dropSwap
     private val doubleDrop = technique == DjTechnique.DOUBLE_DROP
     private val hookTease = technique == DjTechnique.HOOK_INTERPOLATION_TEASE
-    val landingTail = technique !in setOf(DjTechnique.BREATH_CROSSFADE, DjTechnique.CLEAN_PHRASE_HANDOVER)
+    val landingTail = technique !in setOf(DjTechnique.BREATH_CROSSFADE, DjTechnique.CLEAN_PHRASE_HANDOVER, DjTechnique.ROLE_HANDOFF)
     val incomingHallReturn = if (landingTail) .12f + .08f * energy else 0f
     val tensionHz = if (doubleDrop) 700f else if (dropSwap) 900f + 450f * energy else if (dropArrival) 1500f + 500f * energy else 750f + 250f * energy
     val loopRide = technique == DjTechnique.LOOP_EXTEND_RIDE
@@ -152,6 +154,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
 
     /** Modulation carries through the strike and retires over the landing; gates release before the drop. */
     fun creativeFxLanes(): List<EnvelopeLane> {
+        if (roleHandoff) return emptyList()
         val end = strike - minOf(.040, beat / 8)
         val retireEnd = minOf(release, strike + 4 * beat)
         if (end <= approach || energy <= 0f) return emptyList()
@@ -229,8 +232,8 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     private fun low(deck: DeckTarget): Vc109AutomationLane {
         val out = deck == DeckTarget.OUT
         val low = Vc109LaneKind.LR4_LOW_GAIN
-        if (move.sparseBridgeDeck == DeckTarget.IN) {
-            val start = strike - beat / 2
+        if (roleHandoff || move.sparseBridgeDeck == DeckTarget.IN) {
+            val start = if (roleHandoff) maxOf(hold, strike - beat / 2) else strike - beat / 2
             return band(low, 0.0 to if (out) 1f else 0f,
                 *exchange(start, strike, if (out) 1f else 0f, if (out) 0f else 1f).toTypedArray(),
                 release to if (out) 0f else 1f)
@@ -286,6 +289,12 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     }
 
     fun drumTrade(deck: DeckTarget): EnvelopeLane? {
+        if (roleStems) {
+            val end = maxOf(hold + .05, minOf(strike, codaEnd ?: strike))
+            val points = if (deck == DeckTarget.OUT) listOf(0.0 to 1f) + ramp(hold, end, 1f, .20f) + ramp(end, release, .20f, 0f)
+                else listOf(0.0 to .25f) + ramp(hold, strike, .25f, 1f) + (release to 1f)
+            return EnvelopeLane(deck, EnvelopeKind.STEM_DRUMS, points.map { it.first }, points.map { it.second })
+        }
         if (technique == DjTechnique.GROOVE_TRADE && grooveStemMode) {
             val points = if (deck == DeckTarget.OUT) listOf(0.0 to 1f) + swapPoints(drumSwap, .12, 1f, 0f) + (release to 0f)
                 else listOf(0.0 to 1f, release to 1f)
@@ -319,6 +328,11 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     }
 
     fun vocalRideBacking(): List<EnvelopeLane> {
+        if (roleStems) {
+            val end = codaEnd ?: strike
+            val points = listOf(0.0 to 1f, end to 1f) + ramp(end, release, 1f, 0f)
+            return listOf(EnvelopeLane(DeckTarget.OUT, EnvelopeKind.STEM_OTHER, points.map { it.first }, points.map { it.second }))
+        }
         if (technique !in setOf(DjTechnique.ACAPELLA_RIDE, DjTechnique.STEM_MASHUP_VOCAL_OVER)) return emptyList()
         val end = minOf(strike, approach + 8 * beat)
         val start = minOf(end, approach)
@@ -336,7 +350,14 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
         if (out && technique == DjTechnique.SPLIT_MID_SWEEP) return null
         val anchors: List<Pair<Double, Float>>
         val kind: EnvelopeKind
-        if (out && phraseBlend) {
+        if (roleHandoff) {
+            // Keep the last lead uncoloured. B is a quiet, filtered texture until that lead
+            // resolves; the opening percussion can foreshadow without two full-band beats.
+            kind = if (out) EnvelopeKind.HIGH_PASS_HZ else EnvelopeKind.LOW_PASS_HZ
+            val leadEnd = codaEnd ?: strike
+            anchors = if (out) listOf(0.0 to 20f, leadEnd to 20f, release to 480f)
+                else listOf(0.0 to 1600f, leadEnd to 2400f, maxOf(leadEnd, strike) to 9000f, handover to 20000f)
+        } else if (out && phraseBlend) {
             kind = EnvelopeKind.HIGH_PASS_HZ
             anchors = listOf(0.0 to 20f, blendHighPassStart to 20f, release to 700f)
         } else if (grooveDry || harmonicRiser) {
@@ -455,6 +476,17 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
             val center = if (out && move.melodySwap) maxOf(shuffleDownbeat(fourthStage), melodyStart + beat / 2)
                 else shuffleDownbeat(fourthStage)
             return band(kind, 0.0 to from, *swapPoints(center, 1.0, from, to).toTypedArray(), release to end)
+        }
+        if (roleHandoff) {
+            val rhythmEnd = maxOf(hold + .05, minOf(strike, codaEnd ?: strike))
+            // Stemless version: the air/percussion band yields separately from the lead body.
+            // Stems refine rhythm timing; these are the same existing LR4 lanes in either case.
+            return listOf(low(deck),
+                band(Vc109LaneKind.LR4_LOW_MID_GAIN, 0.0 to 1f, release to 1f),
+                band(Vc109LaneKind.LR4_HIGH_MID_GAIN, 0.0 to 1f, release to 1f),
+                band(Vc109LaneKind.LR4_AIR_GAIN, 0.0 to if (out) 1f else .35f,
+                    *ramp(hold, rhythmEnd, if (out) 1f else .35f, if (out) .35f else .75f).toTypedArray(),
+                    release to if (out) 0f else 1f))
         }
         if (phraseBlend) return phraseBlendBands(deck)
         if (codaEnd != null) return listOf(low(deck),
@@ -632,6 +664,16 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     }
 
     fun landingSend(kind: EnvelopeKind): EnvelopeLane {
+        if (roleHandoff) {
+            // Never repeat the line while it is being sung. A small optional tail starts only
+            // after the measured line end; it does not disguise a tempo bridge as an echo.
+            val start = codaEnd ?: release
+            val peak = minOf(release, start + minOf(.12, beat / 2))
+            val amount = if (kind == EnvelopeKind.ECHO_SEND) .18f else 0f
+            val points = (listOf(0.0 to 0f, start to 0f) + ramp(start, peak, 0f, amount) +
+                ramp(peak, release, amount, 0f)).toMap()
+            return EnvelopeLane(DeckTarget.OUT, kind, points.keys.toList(), points.values.toList())
+        }
         if (codaEnd != null) {
             val start = maxOf(approach, codaEnd - 2 * beat)
             val peak = (codaEnd - beat / 2).coerceAtLeast(start)
@@ -714,7 +756,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     }
 
     fun incomingLandingSend(handover: Double): EnvelopeLane? {
-        if (incomingHallReturn == 0f) return null
+        if (roleHandoff || incomingHallReturn == 0f) return null
         val start = maxOf(move.incomingLoopStartMixSec ?: hold,
             if (technique == DjTechnique.RISER_BUILD_DROP) strike else strike - beat)
         val end = minOf(strike + 2 * beat, handover - 4 * beat)
@@ -730,6 +772,13 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
         val points = mutableListOf(0.0 to if (out) 1f else 0f)
         fun add(time: Double, gain: Float) { points += time.coerceIn(0.0, release) to gain }
         when {
+            roleHandoff -> {
+                val end = codaEnd ?: strike
+                val bedGain = (.28 * 10.0.pow(-move.deckBAutoTrimDb / 20.0)).coerceIn(.16, .42).toFloat()
+                val riseEnd = minOf(end, hold + 2 * beat)
+                val incoming = ramp(hold, riseEnd, 0f, bedGain) + listOf(end to bedGain) + exchange(end, release, bedGain, 1f)
+                points += if (out) incoming.map { (time, gain) -> time to sqrt((1f - gain * gain).coerceAtLeast(0f)) } else incoming
+            }
             move.sparseBridgeDeck == DeckTarget.IN -> {
                 val exchangeStart = maxOf(hold, strike - 2 * beat)
                 val bed = (.48 * 10.0.pow(-move.deckBAutoTrimDb / 20.0)).coerceIn(.25, .65).toFloat()

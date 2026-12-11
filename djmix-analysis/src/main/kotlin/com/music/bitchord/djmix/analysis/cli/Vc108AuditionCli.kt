@@ -24,11 +24,11 @@ internal object Vc108AuditionCli {
     private const val RATE = 48_000
 
     fun run(args: Array<String>, output: PrintStream, errors: PrintStream): Int = try {
-        val options = cliOptions(args, setOf("help"))
+        val options = cliOptions(args, setOf("help", "r9"))
         if ("help" in options) {
             output.println("AuditionPlanDriver --vc108 --pair-id ID [--mix-energy 0..100 | --style SUBTLE|CLUB|FESTIVAL] " +
                 "--out-analysis A.json --in-analysis B.json --out-wav A.wav --in-wav B.wav --out-dir DIR " +
-                "[--renderer BIN] [--candidate-rank N] [--position-ms MS] [--out-genre GENRE --in-genre GENRE]")
+                "[--r9] [--renderer BIN] [--candidate-rank N] [--position-ms MS] [--out-genre GENRE --in-genre GENRE]")
             output.println("--candidate-rank renders the Nth plan from the unchanged planner shortlist (one-based; default: 1).")
         } else {
             export(options)
@@ -68,7 +68,7 @@ internal object Vc108AuditionCli {
     private fun export(options: Map<String, String>) {
         val allowed = setOf("pair-id", "style", "mix-energy", "out-analysis", "in-analysis", "out-wav", "in-wav", "out-dir",
             "renderer", "candidate-rank", "position-ms", "out-genre", "in-genre", "out-synthetic-stems", "in-synthetic-stems",
-            "generation", "recent-techniques")
+            "generation", "recent-techniques", "r9")
         require(options.keys.all { it in allowed }) { "Unknown vc108 options: ${options.keys - allowed}" }
         val pairId = options.required("pair-id")
         val candidateRank = (options["candidate-rank"] ?: "1").toIntOrNull()
@@ -103,7 +103,7 @@ internal object Vc108AuditionCli {
         require(out.stems.isEmpty() == incoming.stems.isEmpty()) { "Fixture stems must be supplied for both decks" }
         val request = PlannerRequest(options["generation"]?.toLong() ?: 1, out.analysis, incoming.analysis, djLevel = level,
             positionMs = options["position-ms"]?.toLong() ?: 0, outGenus = options["out-genre"], inGenus = options["in-genre"],
-            preferNoStemVariant = out.stems.isEmpty(), mixEnergy = energy,
+            preferNoStemVariant = out.stems.isEmpty(), mixEnergy = energy, r9SeamSearch = "r9" in options,
             recentTechniques = options["recent-techniques"]?.split(',')?.map { DjTechnique.valueOf(it) }.orEmpty())
         val portfolio = PairPlanner.planPortfolio(request, BuiltInRecipeCatalog.mergeOverrides(RecipeRegistry.all()))
         writeJsonAtomically(File(dir, "portfolio.json"), auditionJson.encodeToString(TransitionPortfolio.serializer(), portfolio))

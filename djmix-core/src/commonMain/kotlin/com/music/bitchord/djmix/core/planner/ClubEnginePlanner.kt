@@ -92,14 +92,15 @@ internal object ClubEnginePlanner {
         val outgoingBuildEnds = TrackSignalOps.effectiveBuilds(out).map { it.endMs }
         val incomingArrivals = TrackSignalOps.musicalArrivals(incoming)
         val openingFloor = maxOf(incoming.silentIntroEndMs, request.inDecodeRangeMs?.startMs ?: 0)
-        val baseInFloor = maxOf(openingFloor, incoming.recommendedCueInMs)
+        val baseInFloor = if (request.r9SeamSearch) openingFloor else maxOf(openingFloor, incoming.recommendedCueInMs)
         val entryLimit = (MIX_MAX_ENTRY_SKIP_SECONDS * 1000).roundToLong()
         val headBuildupStart = TrackSignalOps.headBuildup(incoming)?.startMs
         val candidateGroove = TrackSignalOps.firstGrooveArrivalMs(incoming, incomingBar, entryLimit)
             ?: headBuildupStart?.takeIf {
                 (TrackSignalOps.meanEnergyInWindow(incoming, baseInFloor, baseInFloor + 2 * incomingBar) ?: 1.0) < .48
             }
-        val openingCue = inPhraseMarks.firstOrNull { it >= openingFloor }
+        val seams = if (request.r9SeamSearch) R9SeamSearch(request.copy(outTrack = out, inTrack = incoming)) else null
+        val openingCue = seams?.entries?.firstOrNull() ?: inPhraseMarks.firstOrNull { it >= openingFloor }
             ?: incomingMarks.firstOrNull { it >= openingFloor }
             ?: openingFloor
         val openingTeaser = if (openingCue - openingFloor <= incomingBar) {
@@ -196,7 +197,8 @@ internal object ClubEnginePlanner {
         if (!out.isUsable || !incoming.isUsable) return TransitionPortfolio(emptyList(), RefusalReason.WAITING_ON_ANALYSIS)
         val earliestExit = maxOf(request.positionMs + TrackSignalOps.MIN_COMMIT_LEAD_MS, request.minExitMs ?: 0,
             absoluteExitFloor(out))
-        val earliestEntry = maxOf(incoming.silentIntroEndMs, incoming.recommendedCueInMs)
+        val earliestEntry = if (request.r9SeamSearch) incoming.silentIntroEndMs else
+            maxOf(incoming.silentIntroEndMs, incoming.recommendedCueInMs)
         if (request.outDecodeRangeMs?.let { it.endMs <= maxOf(it.startMs, earliestExit) + 550 } == true ||
             request.inDecodeRangeMs?.let { it.endMs <= maxOf(it.startMs, earliestEntry) + 550 } == true) {
             return TransitionPortfolio(emptyList(), RefusalReason.HANDOFF_PCM_BEFORE_PROTECTED_EVENT,
@@ -302,7 +304,12 @@ internal object ClubEnginePlanner {
         // Two-pass admission: keep Pass 1 strict so healthy pairs are unchanged;
         // run Pass 2 soft-admission ONLY if Pass 1 finds zero legal candidates.
         val strict = collectPass(relaxedAdmission = false)
-        val picked = strict.ifEmpty { collectPass(relaxedAdmission = true) }
+        val ordinary = strict.ifEmpty { collectPass(relaxedAdmission = true) }
+        val handoffs = context.seams?.roleHandoffs(
+            (context.outPhraseMarks + context.marks + out.structure.sections.map { it.startMs }).distinct(),
+            recipes[DjTechnique.ROLE_HANDOFF.trueDjRecipeId],
+        ).orEmpty()
+        val picked = ordinary + handoffs
         if (picked.isNotEmpty()) return TransitionPortfolio(picked, RefusalReason.CHOREOGRAPHY_UNAVAILABLE, why.detail(request))
         // Creative placement needs measured landmarks; the prepared floor only
         // needs a usable source clock. Keep it reachable with a partial head grid,
@@ -403,7 +410,8 @@ internal object ClubEnginePlanner {
         }
 
         // A's closing vocal over B's real opening (which may already have a groove).
-        val opening = context.incomingMarks.firstOrNull { it >= context.baseInFloor }
+        val entryMarks = context.seams?.entries ?: context.incomingMarks
+        val opening = entryMarks.firstOrNull { it >= context.baseInFloor }
         val beat = aBar / 4
         val sung = (aEnd / TrackSignalOps.VOCAL_FRAME_MS * TrackSignalOps.VOCAL_FRAME_MS downTo aEnd - aBar
             step TrackSignalOps.VOCAL_FRAME_MS).firstOrNull { at ->
@@ -452,7 +460,7 @@ internal object ClubEnginePlanner {
         if (cadence != null && request.outgoingPhraseAt(strikeSource).exitBlocked) return@buildList
         val releaseSource = cadence?.plus(80) ?: aEnd
         val impact = b.bassAt(arrival + 40)?.toFloat()
-        val entries = context.incomingMarks.filter { it >= context.baseInFloor &&
+        val entries = entryMarks.filter { it >= context.baseInFloor &&
             arrival - it in (3 * bBar - 40)..(6 * bBar + 40) }.sortedBy { abs(it - (arrival - 4 * bBar)) }
         for (entry in entries) {
             if (!sparsePulse(b, entry, arrival, impact, allowFills = leadInLabel)) continue
@@ -526,6 +534,8 @@ internal object ClubEnginePlanner {
         } else requestedMove
         val shared = originalMove.tempoGlide
         val duringBlend = blendClock && !extendLoops && shared != null && originalMove.beatMatched &&
+            (!request.r9SeamSearch || maxOf(abs(shared.outgoingRate / shared.incomingRate - 1.0),
+                abs(shared.incomingRate / shared.outgoingRate - 1.0)) <= .08) &&
             originalMove.family != DjArchetypeFamily.TEMPO_BRIDGE &&
             abs(shared.outgoingRate / shared.incomingRate - 1.0) > 1e-6 && originalMove.outgoingLoopStartSec == null &&
             originalMove.incomingLoopStartSec == null && originalMove.bedCarry == null && !originalMove.splitTimelineLoopCarry
@@ -708,6 +718,15 @@ internal object ClubEnginePlanner {
             val fitLimit = inEnd - (incomingAdvance + settleRunwayMs)
 
             fun cuesForExit(energeticExit: Boolean): List<Long> {
+                context.seams?.let { seams ->
+                    // Evidence competes before any energy/vocal/structural preference. In particular,
+                    // neither an energetic A nor B's recommended deep cue can erase the real opening.
+                    return seams.entries.filter { cue ->
+                        cue >= openingFloor && cue <= fitLimit &&
+                            cue + incomingAdvance + settleRunwayMs <= inEnd &&
+                            (!needsArrival || dropsAll.any { abs(it - (cue + strikeInAdvance)) <= 40 })
+                    }
+                }
                 val effectiveGroove = if (energeticExit && !relaxedAdmission) candidateGroove else null
                 val inFloor = maxOf(baseInFloor, effectiveGroove ?: 0L)
                 val dropCues = dropsAll.mapNotNull { drop ->
@@ -797,7 +816,14 @@ internal object ClubEnginePlanner {
             var chosenEnergetic = true
             var chosenRunwayEnd = outEnd
 
-            val exit = allStarts.firstOrNull { start ->
+            val searchedStarts = context.seams?.let { seams ->
+                allStarts.sortedByDescending { start ->
+                    (if (sectionHandover) introCues else calmCues).maxOfOrNull { cue ->
+                        seams.fit((start + lead).roundToLong(), cue, active, move.outgoingRate, move.incomingRate)
+                    } ?: -1.0
+                }
+            } ?: allStarts
+            val exit = searchedStarts.firstOrNull { start ->
                 if (checksInBar >= perBarCap || checksInMode >= modeCap || budget.remaining() <= 0) {
                     return@firstOrNull false
                 }
@@ -827,7 +853,11 @@ internal object ClubEnginePlanner {
                     else -> calmCues
                 }
                 if (startCues.isEmpty()) { gates.cue++; return@firstOrNull false }
-                val cueCandidate = if (!sectionHandover && !energeticExit && !relaxedAdmission && localExitEnergy != null) {
+                val cueCandidate = if (context.seams != null) {
+                    startCues.filter { (start to it) !in rejected }.maxByOrNull { cue ->
+                        context.seams.fit((start + lead).roundToLong(), cue, active, move.outgoingRate, move.incomingRate)
+                    }
+                } else if (!sectionHandover && !energeticExit && !relaxedAdmission && localExitEnergy != null) {
                     startCues.filter { (start to it) !in rejected }
                         .minWithOrNull(compareBy<Long> { next -> rejected.count { it.second == next } }
                             .thenBy { next -> abs((context.inLocalEnergy(next) ?: .5) - localExitEnergy) })
@@ -967,7 +997,7 @@ internal object ClubEnginePlanner {
                     "clubEngine" to 1.0, "incomingBeatSec" to incomingNativeBeat / 1000.0),
                 incomingKeyCamelot = incoming.keyCamelot, lastPhraseDownbeatMs = (exit + planSourceBeforeStrike).roundToLong(),
                 choreography = localMove, placementReasons = listOfNotNull(move.technique.displayName,
-                    CandidateGenerator.ENTRY_GROOVE_TAG.takeIf { !relaxedAdmission && chosenEnergetic && candidateGroove != null },
+                    CandidateGenerator.ENTRY_GROOVE_TAG.takeIf { !request.r9SeamSearch && !relaxedAdmission && chosenEnergetic && candidateGroove != null },
                     CandidateGenerator.ENTRY_BUILDUP_TAG.takeIf { context.headBuildupStart == cue },
                     "Outro energy rescue".takeIf { bed != null },
                     "Auto-outro ${usableOutro?.beats?.div(4)}-bar rhythmic loop".takeIf { usableOutro != null },
@@ -976,7 +1006,13 @@ internal object ClubEnginePlanner {
             // Freeze source/event identity as well as a wall-clock timestamp.
             // Final render geometry can then prove that it plays the chosen
             // musical event, including native-rate/open-format arrivals.
-            val eventPlan = MusicalEventAlignment.freeze(plan, out, incoming)
+            val frozenEvents = MusicalEventAlignment.freeze(plan, out, incoming)
+            val eventPlan = if (request.r9SeamSearch && localMove.outgoingLoopStartSec != null) {
+                // A released loop already has an exact physical clock. Snapping its post-release
+                // source to a nearby beat can declare the previous loop end (ap5: 25 ms early).
+                frozenEvents.copy(recipeParams = frozenEvents.recipeParams +
+                    (MusicalEventAlignment.OUT_SOURCE_MS to plan.outgoingRhythmAt(swap.toDouble()).toDouble()))
+            } else frozenEvents
             val safePlan = if (roll || move.technique == DjTechnique.HARMONIC_RISER) {
                 val curves = ClubEngineCurves(eventPlan, localMove)
                 val startMs = eventPlan.outgoingRhythmAt(curves.rollStart * 1000.0)
