@@ -1,0 +1,52 @@
+# DEVCTL (devDebug only)
+
+DEVCTL is a small, adb-driven control surface for the BitChord development build. It is **not** in `prodDebug`, `devRelease`, `prodRelease`, or benchmark variants. The Android entry point is an exported `ContentProvider` only because Android's adb shell needs an IPC target; every provider operation checks the actual Binder calling UID and accepts only root (`0`) or adb shell (`2000`). It has no URI grants, and it never trusts a UID supplied in a request. `adb` is the only intended caller.
+
+The host wrapper prints one JSON object to stdout. It preserves `ADB_SERVER_SOCKET` by using the caller's adb binary/server, and honors `ANDROID_SERIAL` for the PC relay/M6 route. The default package is `com.dev.bitchord` (override with `DEVCTL_PACKAGE`).
+
+```sh
+export ANDROID_SERIAL=<m6-serial-or-relay-target>
+export ADB_SERVER_SOCKET=<as supplied by the PC relay>
+tools/devctl/devctl.sh search "song title" --limit 20
+tools/devctl/devctl.sh pair <out-media-id> <in-media-id>
+tools/devctl/devctl.sh next <media-id>
+tools/devctl/devctl.sh play
+tools/devctl/devctl.sh pause
+tools/devctl/devctl.sh seek 30
+tools/devctl/devctl.sh seek-before 8 --plan-id <plan-id>
+tools/devctl/devctl.sh plan
+tools/devctl/devctl.sh scores
+tools/devctl/devctl.sh candidates
+tools/devctl/devctl.sh override --rank 2 --plan-id <plan-id>
+tools/devctl/devctl.sh override --recipe C2_DUB_ECHO_FREEZE --plan-id <plan-id>
+tools/devctl/devctl.sh override --technique <DjTechnique-name> --plan-id <plan-id>
+tools/devctl/devctl.sh log --limit 100
+tools/devctl/devctl.sh capture --output ./transition.wav
+tools/devctl/devctl.sh export --output ./flag-bundle.zip
+tools/devctl/devctl.sh reset-taste
+tools/devctl/devctl.sh reset-analysis --confirm
+```
+
+`pair` puts exactly A then B into Media3's queue and prepares it; `next` inserts a user-queue item after the current item. `seek-before` is guarded by the plan id and seeks the current outgoing deck to `frozenExitMs - N seconds`; it refuses a stale pair. `override` selects only a prepared portfolio candidate that the existing ranker already produced. It does not change ranking weights, scores, or portfolio membership, requires native verification and the existing safe lead window, and adds a `DEVCTL_OVERRIDE ... rankingUnchanged=true` placement reason to the retained plan and subsequent flag export.
+
+`capture` uses the existing `DjmixServices.flagSelectedMixAsync` capture pin and returns the captured `mix_capture.wav`/`.flac` when the transition supplied one; `export` copies the complete `Flag this mix` zip. Both outputs are copied through `run-as` and checked by size and SHA-256. `reset-taste` calls the existing serialized `DjmixServices.resetLearnedPreferences` path. `reset-analysis` first force-stops the package, cancels analysis workers, deletes analysis DB rows and legacy/cache analysis files, and preserves taste/history, music, and model assets; it refuses to run after playback has rebound in the new process.
+
+## Inventory (built on existing app surfaces)
+
+| Existing surface | How DEVCTL reuses it |
+|---|---|
+| `DjmixServices` retained mix context | `plan`, `scores`, and `log` read the detached active/last completed `RetainedMixContext`; the context already carries the frozen plan, canonical script, score evidence, events, telemetry, capture status, and provenance. |
+| `DiagnosticsBundler` / **Flag this mix** | `export` and `capture` call `flagSelectedMixAsync`; the existing bundle includes `plan.json`, `script.json`, `events_5min.jsonl`, `telemetry_5min.jsonl`, analysis summary, flags/taste snapshots, and `mix_capture.*` when available. |
+| `TelemetryV3Writer` and `AutomixTelemetry` | `log` returns the existing recent telemetry/event lines; seek origin is marked `devctl:<action>`, and overrides emit the existing telemetry writer path. |
+| Existing debug adb hook | `DownloadTestReceiver` remains separate and DUMP-protected. DEVCTL does not widen or reuse its download-test actions. |
+| Media3 / `PlaybackService` | `pair`, `next`, `play`, `pause`, `seek`, and `seek-before` use the app's `MediaController`, `PlaybackService`, `Song.toMediaItem`, and queue tier metadata; no alternate player is created. |
+| Prepared portfolio and native admission | `candidates` calls `PairPreparer.ensurePortfolio`; `override` calls `buildPortfolioCandidate` and `promotePortfolioCandidate`, so it uses the existing executable/native-probe admission and lead/deadline checks. |
+| Existing taste reset | `reset-taste` directly awaits `DjmixServices.resetLearnedPreferences`; no separate preference store exists. |
+| Analysis/cache stores | `reset-analysis` uses the existing `DjmixDatabase` tables (`track_analysis`, `stem_index`), `DjmixAnalysisStore` layout, and WorkManager names. `filesDir/stems` model assets are deliberately not deleted. |
+| Existing capture | The retained context's capture owner supplies the existing ring capture; DEVCTL does not add a second recorder or alter audio. |
+
+## Build and exclusion proof
+
+Build the dev surface with `:app:assembleDevDebug`. `tools/devctl/check_release.py` is wired as `checkDevctlReleaseExclusion`; it checks every merged `prodRelease` manifest, the R8 mapping, and every DEX `class_def` in the actual release APK. It also has a positive devDebug control check. Release APKs are temporary verification artifacts and are deleted after the proof per arena policy.
+
+The provider is `exported=true` only in `src/devDebug/AndroidManifest.xml`; the UID gate is tested for root/shell and a broad set of application UIDs, and all inherited provider IPC entry points are gated. `DevctlProtocolTest` covers stale/invalid requests and no ranking mutation. Host tests in `tools/devctl/test_devctl.py` cover adb relay/serial propagation, encoded arguments, export integrity, errors, and release scanner failure-closed behavior.

@@ -10,12 +10,13 @@ class DevctlProtocolTest {
         DevctlRequest("pair", outId = "A", inId = "B").validate()
         DevctlRequest("next", mediaId = "B").validate()
         DevctlRequest("reset-analysis", confirm = true).validate()
+        DevctlRequest("seek-before", seconds = 5.0, planId = "p").validate()
     }
 
     @Test fun badRequestsFailBeforeEffects() {
         for (request in listOf(DevctlRequest("unknown"), DevctlRequest("search", limit = 501),
             DevctlRequest("pair"), DevctlRequest("next"), DevctlRequest("seek", seconds = Double.NaN),
-            DevctlRequest("seek-before", seconds = -1.0), DevctlRequest("reset-analysis"),
+            DevctlRequest("seek-before", seconds = -1.0, planId = "p"), DevctlRequest("reset-analysis"),
             DevctlRequest("override", rank = 2), DevctlRequest("override", rank = 0, planId = "a"),
             DevctlRequest("override", rank = 2, recipe = "S1", planId = "a"))) {
             try { request.validate(); fail(request.toString()) } catch (_: IllegalArgumentException) { }
