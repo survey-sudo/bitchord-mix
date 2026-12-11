@@ -1,15 +1,20 @@
 package com.music.bitchord.devctl
 
 import android.content.ContentProvider
+import android.content.ContentProviderOperation
+import android.content.ContentProviderResult
 import android.content.ContentValues
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
 import android.os.Binder
 import android.os.Bundle
+import android.os.CancellationSignal
 import android.os.ParcelFileDescriptor
 import android.util.Base64
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -32,7 +37,7 @@ class DevctlProvider(private val callingUid: () -> Int = { Binder.getCallingUid(
                 require(encoded.length <= 16_384) { "Request is too large" }
                 val text = Base64.decode(encoded, Base64.URL_SAFE or Base64.NO_WRAP).toString(Charsets.UTF_8)
                 val request = DevctlRequest.json.decodeFromString(DevctlRequest.serializer(), text).also { it.validate() }
-                runBlocking { withTimeout(90_000L) { DevctlCommands(requireNotNull(context)).execute(request) } }
+                runBlocking { withTimeout(90_000L) { commandLock.withLock { DevctlCommands(requireNotNull(context)).execute(request) } } }
             } catch (error: Exception) {
                 buildJsonObject {
                     put("ok", false); put("error", error.javaClass.simpleName)
@@ -50,5 +55,14 @@ class DevctlProvider(private val callingUid: () -> Int = { Binder.getCallingUid(
     override fun insert(uri: Uri, values: ContentValues?): Uri? { admit(); throw UnsupportedOperationException() }
     override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int { admit(); throw UnsupportedOperationException() }
     override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int { admit(); throw UnsupportedOperationException() }
+    override fun bulkInsert(uri: Uri, values: Array<out ContentValues>): Int { admit(); throw UnsupportedOperationException() }
+    override fun applyBatch(operations: ArrayList<ContentProviderOperation>): Array<ContentProviderResult> { admit(); throw UnsupportedOperationException() }
+    override fun canonicalize(uri: Uri): Uri? { admit(); return null }
+    override fun uncanonicalize(uri: Uri): Uri? { admit(); return null }
+    override fun refresh(uri: Uri, args: Bundle?, cancellationSignal: CancellationSignal?): Boolean { admit(); return false }
+    override fun getStreamTypes(uri: Uri, mimeTypeFilter: String): Array<String>? { admit(); return null }
+    // API 34+ otherwise allows anonymous MIME discovery without entering getType().
+    override fun getTypeAnonymous(uri: Uri): String? { admit(); return null }
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor { admit(); throw FileNotFoundException("Use adb run-as to export") }
+    companion object { private val commandLock = Mutex() }
 }
