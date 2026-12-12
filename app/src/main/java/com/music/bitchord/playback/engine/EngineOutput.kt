@@ -1,0 +1,223 @@
+package com.music.bitchord.playback.engine
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioRouting
+import android.media.AudioTrack
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.os.Process
+import com.music.bitchord.playback.audio.AudioBlock
+import com.music.bitchord.playback.audio.DspChain
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
+
+/** Main looper only. A transient focus loss is resumable, explicit pause never is. */
+internal class EngineFocus(private val context: Context, private val change: (Boolean) -> Unit) {
+    private val manager = context.getSystemService(AudioManager::class.java)
+    private val wake = context.getSystemService(PowerManager::class.java)
+        .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BitChord:AutoMix")
+    private var held = false
+    private var transient = false
+    private val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+        .setAudioAttributes(attributes).setWillPauseWhenDucked(true)
+        .setOnAudioFocusChangeListener({ event ->
+            if (held) when (event) {
+                AudioManager.AUDIOFOCUS_GAIN -> if (transient) { transient = false; change(true) }
+                AudioManager.AUDIOFOCUS_LOSS -> { release(); change(false) }
+                else -> { transient = true; if (wake.isHeld) wake.release(); change(false) }
+            }
+        }, Handler(Looper.getMainLooper())).build()
+    private val noisy = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) { release(); change(false) }
+    }
+    fun acquire(): Boolean {
+        if (!held) {
+            if (manager.requestAudioFocus(request) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) return false
+            context.registerReceiver(noisy, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
+            held = true
+        }
+        if (!wake.isHeld) wake.acquire()
+        return true
+    }
+    fun release() {
+        if (!held) return
+        held = false
+        transient = false
+        manager.abandonAudioFocusRequest(request)
+        context.unregisterReceiver(noisy)
+        if (wake.isHeld) wake.release()
+    }
+    companion object {
+        val attributes: AudioAttributes = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build()
+    }
+}
+
+/** One native producer and one nonblocking writer. Only the serial control worker
+ * starts, joins or destroys them. Nothing calls Java from the native render loop. */
+internal class EngineOutput(private val dsp: DspChain, private val failed: (Throwable) -> Unit) {
+    val handle = NativeEngine.create().also { check(it != 0L) }
+    @Volatile var playing = false
+    @Volatile var volume = 1f
+    @Volatile var head = 0L
+        private set
+    @Volatile var source = 0L
+        private set
+    @Volatile var underruns = 0
+        private set
+    @Volatile var routes = 0
+        private set
+    @Volatile private var stopping = true
+    private var writer: Thread? = null
+    private var renderer: Thread? = null
+    private var track: AudioTrack? = null
+    private val changed = AtomicBoolean()
+    private val route = AudioRouting.OnRoutingChangedListener { if (it == track) changed.set(true) }
+    private val capture = FloatArray(30 * 48000 * 2)
+    @Volatile private var written = 0L
+
+    fun move(tape: Tape, frame: Long, skip: Boolean): Long {
+        halt()
+        val start = NativeEngine.move(handle, tape.path, frame, skip)
+        check(start >= 0) { "Tape move rejected" }
+        head = start
+        source = frame
+        written = start
+        val device = track ?: newTrack().also { track = it }
+        device.flush()
+        dsp.configure(48000, 2)
+        stopping = false
+        renderer = thread(name = "AutoMix-render") {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+            NativeEngine.run(handle)
+        }
+        writer = thread(name = "AutoMix-output") {
+            try { write(start) } catch (error: Exception) { if (!stopping) failed(error) }
+        }
+        return start
+    }
+
+    private fun newTrack(): AudioTrack {
+        val mask = AudioFormat.CHANNEL_OUT_STEREO
+        val format = AudioFormat.ENCODING_PCM_FLOAT
+        return AudioTrack.Builder().setAudioAttributes(EngineFocus.attributes)
+            .setAudioFormat(AudioFormat.Builder().setEncoding(format).setSampleRate(48000).setChannelMask(mask).build())
+            .setBufferSizeInBytes(maxOf(38400, AudioTrack.getMinBufferSize(48000, mask, format)))
+            .setTransferMode(AudioTrack.MODE_STREAM).build().also {
+                it.addOnRoutingChangedListener(route, Handler(Looper.getMainLooper()))
+            }
+    }
+
+    private fun write(start: Long) {
+        Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+        val block = AudioBlock(2, 480)
+        // Retain post-DSP samples as well: a route replacement must not run the
+        // EQ or spatial history twice over frames that were queued but not heard.
+        val pending = FloatArray(14400 * 2)
+        var device = checkNotNull(track)
+        var base = start
+        var cursor = start
+        var last = 0L
+        var running = false
+        var gain = -1f
+        var routedId = 0
+        var drops = 0
+        var dead = false
+        while (!stopping) {
+            if (running && !playing && !dead) { device.pause(); running = false }
+            val low = device.playbackHeadPosition.toLong() and 0xffffffffL
+            if (low < last && last - low > 0x80000000L) base += 0x100000000L
+            last = low
+            val played = (base + low).coerceIn(head, cursor)
+            source = NativeEngine.advance(handle, played)
+            head = played
+            val count = device.underrunCount
+            if (count > drops) underruns += count - drops
+            drops = count
+            if (dead || changed.getAndSet(false)) {
+                val id = device.routedDevice?.id ?: 0
+                if (dead || (routedId != 0 && id != 0 && id != routedId)) {
+                    device.removeOnRoutingChangedListener(route)
+                    if (!dead) device.pause()
+                    device.release()
+                    device = newTrack()
+                    track = device
+                    base = head
+                    cursor = head
+                    last = 0
+                    drops = 0
+                    running = false
+                    gain = -1f
+                    dead = false
+                    routes++
+                }
+                routedId = id
+            }
+            if (gain != volume) { gain = volume; device.setVolume(gain) }
+            if (!playing) { Thread.sleep(5); continue }
+            if (cursor == written) {
+                val n = NativeEngine.read(handle, cursor, block.samples)
+                if (n == 0) { Thread.sleep(2); continue }
+                val offset = (cursor * 2 % capture.size).toInt()
+                block.samples.copyInto(capture, offset, 0, n * 2)
+                block.reset(n)
+                dsp.process(block, holdMixLimiter = true)
+                block.samples.copyInto(pending, (cursor * 2 % pending.size).toInt(), 0, n * 2)
+                written += n
+            }
+            val offset = (cursor * 2 % pending.size).toInt()
+            val n = minOf(((written - cursor) * 2).toInt(), pending.size - offset)
+            val sent = device.write(pending, offset, n, AudioTrack.WRITE_NON_BLOCKING)
+            when {
+                sent == AudioTrack.ERROR_DEAD_OBJECT -> dead = true
+                sent < 0 -> error("AudioTrack.write: $sent")
+                sent == 0 -> Thread.sleep(2)
+                else -> {
+                    cursor += sent / 2
+                    if (!running) { device.play(); running = true }
+                }
+            }
+        }
+        if (running) device.pause()
+    }
+
+    fun capture(file: File, since: Long): Long {
+        val end = minOf(written, head)
+        val start = maxOf(since, written - capture.size / 2 + 48000)
+        val bytes = ByteBuffer.allocate(8192).order(ByteOrder.LITTLE_ENDIAN)
+        file.outputStream().buffered().use { out ->
+            for (sample in start * 2 until end * 2) {
+                bytes.putFloat(capture[(sample % capture.size).toInt()])
+                if (!bytes.hasRemaining()) { out.write(bytes.array()); bytes.clear() }
+            }
+            out.write(bytes.array(), 0, bytes.position())
+        }
+        return (end - start).coerceAtLeast(0)
+    }
+
+    fun halt() {
+        stopping = true
+        NativeEngine.stop(handle)
+        renderer?.join()
+        writer?.join()
+        renderer = null
+        writer = null
+    }
+    fun close() {
+        halt()
+        track?.removeOnRoutingChangedListener(route)
+        track?.release()
+        NativeEngine.destroy(handle)
+    }
+}
