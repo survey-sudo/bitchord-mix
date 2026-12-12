@@ -10,7 +10,6 @@ import com.music.bitchord.djmix.core.contracts.CandidateScoreSummary
 import com.music.bitchord.djmix.core.contracts.PersonalizationDecision
 import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.DjTechnique
-import com.music.bitchord.djmix.core.contracts.MIX_MAX_PER_DECK_STRETCH
 import com.music.bitchord.djmix.core.contracts.MIX_MAX_STRETCH
 import com.music.bitchord.djmix.core.contracts.NativeSessionAdmissionDecision
 import com.music.bitchord.djmix.core.contracts.StemKind
@@ -324,10 +323,11 @@ internal object MaestroJointRanker {
             maxOf(abs(outRate - 1.0), abs(inRate - 1.0))
         }
         val stretch = maxOf(activeStretch, if (plan.choreography?.beatMatched == true) 0.0 else nativeGap)
-        val stretchCeiling = if (clock != null || plan.choreography?.tempoGlide != null) MIX_MAX_PER_DECK_STRETCH else MIX_MAX_STRETCH
         // Only the groove-carrying deck supplies a pulse during this overlap.
+        // Normalize all moves on the same MIX_MAX_STRETCH scale so 12-16% continuous BlendTempoClock
+        // glides (~7-8.5% per-deck strike stretch) remain cleanly ahead of unmatched native drops.
         val tempoFit = if (plan.choreography?.sparseBridgeDeck != null) 1.0
-            else (1.0 - stretch / stretchCeiling).coerceIn(0.0, 1.0)
+            else (1.0 - stretch / MIX_MAX_STRETCH).coerceIn(0.0, 1.0)
         val choreography = plan.choreography
         val move = choreography?.technique
         val songFit = when {
