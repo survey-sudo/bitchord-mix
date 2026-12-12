@@ -9,7 +9,7 @@ internal object NativeEngine {
     external fun next(handle: Long, path: String, source: Long, gain: Float): Boolean
     external fun withdraw(handle: Long, generation: Long): Boolean
     external fun arm(handle: Long, renderer: Long, id: String, generation: Long, base: Long,
-                     handover: Double, incoming: Double, a: String, b: String, outGain: Float): Boolean
+                     handover: Double, incoming: Double, a: String, b: String, outGain: Float, inGain: Float): Boolean
     external fun stop(handle: Long)
     external fun run(handle: Long)
     external fun incoming(handle: Long): Long

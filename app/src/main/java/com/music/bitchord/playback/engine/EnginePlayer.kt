@@ -298,7 +298,7 @@ internal class EnginePlayer(
                                 if (gen != generation) return@withContext false
                                 val renderer = session.renderer.takeForEngine()
                                 renderer != 0L && NativeEngine.arm(out.handle, renderer, target?.planId.orEmpty(),
-                                    gen, origin, session.handoverMixSec, session.handoverTrack, a.path, b.path, loudness(a.id))
+                                    gen, origin, session.handoverMixSec, session.handoverTrack, a.path, b.path, loudness(a.id), loudness(b.id))
                             }
                             if (sent) break
                         } finally { session.close() }

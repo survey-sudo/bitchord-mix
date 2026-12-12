@@ -147,6 +147,7 @@ struct PreparedScript {
   // Loudness scale of the mix: the legacy path runs the whole mix through the outgoing track's
   // loudness stage, and the renderer's incoming level already holds loudIn/loudOut.
   float outGain = 1.f;
+  float inGain = 1.f;  // loudness of the incoming track on its own: where its post-handover level settles
   bool firstInEmitted = false;
   // Samples [0, primedHeadFrames) already rendered by the uniform 1024-frame preroll block crossing frame 0.
   std::vector<float> primedHead;
@@ -166,7 +167,7 @@ struct PreparedScript {
 std::shared_ptr<PreparedScript> prepareContinuousScript(std::unique_ptr<Renderer> renderer,
     const std::string& id, int64_t generation, int64_t origin, double handoverSec,
     double handoverTrackSec, std::shared_ptr<TapeSource> out, std::shared_ptr<TapeSource> in,
-    std::string& error, float outGain = 1.f);
+    std::string& error, float outGain = 1.f, float inGain = 1.f);
 
 class ContinuousEngine {
  public:
@@ -221,7 +222,13 @@ class ContinuousEngine {
     Resource* owner = nullptr;
     int64_t sourceFrame = 0;
     float gain = 1.0f;
+    // Level settling after a handover: hold glideFrom until glideStart, then a smoothstep to glideTo
+    // over glideLen frames, as the legacy sink does for the incoming player.
+    bool glide = false;
+    float glideFrom = 1.f, glideTo = 1.f;
+    int64_t glideStart = 0, glideLen = 0;
   };
+  float soloGain(DeckSlot& deck, int64_t engineFrame);
 
   void emit(EngineEvent ev);
   void release(Resource* resource);

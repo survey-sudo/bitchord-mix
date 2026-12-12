@@ -60,13 +60,13 @@ JNIEXPORT jboolean JNICALL ENGINE(withdraw)(JNIEnv*, jobject, jlong h, jlong gen
   return stream(h).engine.withdrawScript(generation);
 }
 JNIEXPORT jboolean JNICALL ENGINE(arm)(JNIEnv* env, jobject, jlong h, jlong renderer, jstring id,
-    jlong gen, jlong base, jdouble handover, jdouble incoming, jstring a, jstring b, jfloat outGain) {
+    jlong gen, jlong base, jdouble handover, jdouble incoming, jstring a, jstring b, jfloat outGain, jfloat inGain) {
   // Ownership is unconditional, including stale-generation and invalid-tape failures.
   std::unique_ptr<Renderer> r(reinterpret_cast<Renderer*>(renderer));
   try {
     std::string error;
     auto ps = prepareContinuousScript(std::move(r), text(env,id), gen, 0, handover, incoming,
-                                      tape(env,a), tape(env,b), error, outGain);
+                                      tape(env,a), tape(env,b), error, outGain, inGain);
     if (!ps) return false;
     ps->originEngineFrame = base + ps->outStartSourceFrame;
     ps->horizonEngineFrame += ps->originEngineFrame;
