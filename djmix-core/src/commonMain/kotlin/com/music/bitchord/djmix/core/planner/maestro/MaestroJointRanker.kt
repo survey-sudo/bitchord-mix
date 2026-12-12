@@ -510,7 +510,7 @@ internal object MaestroJointRanker {
             ?: CamelotKey.compatibilityScore(
                 out.keyCamelot, incoming.keyCamelot, out.keyConfidence, incoming.keyConfidence,
             )
-        // Measure energy continuity across the strike/arrival ([max(activeStart, strike-2bar), strike]
+        // Measure energy continuity across the strike/arrival ([max(frozenExitMs, strike-2bar), strike]
         // vs [strike, strike+2bar]), while preserving full-window overlap continuity on fading codas so
         // strike-2bar never reaches backward into a loud pre-outro chorus.
         val overlapOutEnergy = TrackSignalOps.meanEnergyInWindow(
@@ -521,7 +521,7 @@ internal object MaestroJointRanker {
         )
         val overlapEnergy = if (overlapOutEnergy == null || overlapInEnergy == null) null
             else (1.0 - abs(overlapOutEnergy - overlapInEnergy)).coerceIn(0.0, 1.0)
-        val outStrikeStart = (outStrike.toLong() - 2 * outBar).coerceAtLeast(activeStart)
+        val outStrikeStart = (outStrike.toLong() - 2 * outBar).coerceAtLeast(plan.frozenExitMs)
         val outStrikeEnd = minOf(TrackSignalOps.safeOutEndMs(out), outStrike.toLong())
         val strikeOutEnergy = if (outStrikeEnd > outStrikeStart) {
             TrackSignalOps.meanEnergyInWindow(out, outStrikeStart, outStrikeEnd)
