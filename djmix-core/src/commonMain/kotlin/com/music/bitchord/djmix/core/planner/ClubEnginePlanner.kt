@@ -31,9 +31,11 @@ import com.music.bitchord.djmix.core.planner.maestro.isStemDependentMove
 import com.music.bitchord.djmix.core.planner.maestro.isVocalStemMove
 import com.music.bitchord.djmix.core.recipes.ClubEngineCurves
 import com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard
+import com.music.bitchord.djmix.core.recipes.MuffleWindow
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
+import kotlin.math.pow
 import kotlin.math.roundToLong
 
 internal object ClubEnginePlanner {
@@ -1130,6 +1132,7 @@ internal object ClubEnginePlanner {
                 if (safe) eventPlan.copy(recipeParams = eventPlan.recipeParams + ("beatRollSafe" to 1.0)) else eventPlan
             } else eventPlan
             val placed = harmonicAndBass(request, safePlan, localMove, swap, planRelease)
+                ?.let { arrangeMuffle(it, context) }
                 ?.let { stampAudibleExposure(it, request, baseInFloor, incomingBar) } ?: continue
             // A long native hold may span a real outgoing breakdown or fade.
             // Try the next shorter phrase here, rather than spending every
@@ -1279,6 +1282,65 @@ internal object ClubEnginePlanner {
             incomingVocalDelayMs = if (bed || move.technique == DjTechnique.GROOVE_TRADE) 0 else
                 maxOf(finish ?: 0, release.takeIf { (move.tempoGlide?.settleSeconds ?: 0.0) > 0 } ?: 0),
             outgoingVocalMatchDb = (-vocalDelta).coerceIn(-8f, 0f), incomingVocalMatchDb = vocalDelta.coerceIn(-8f, 0f)))
+    }
+
+    /** Let B answer a dip in A's line, not just the drop. Freeze the windows before scoring so the
+     * verifier, preview and player all hear the same arrangement. No inferred silence in missing data. */
+    private fun arrangeMuffle(plan: TransitionPlanV1, context: PlacementContext): TransitionPlanV1 {
+        val move = plan.choreography ?: return plan
+        if (move.technique != DjTechnique.MUFFLE_FILTER_OPEN || !move.beatMatched || move.nativeDrop ||
+            move.outgoingLoopStartSec != null || move.incomingLoopStartSec != null || move.bedCarry != null ||
+            context.out.beatsPerBar != 4 || context.incoming.beatsPerBar != 4 ||
+            minOf(context.out.gridConfidence, context.incoming.gridConfidence) < TempoBridgePlanner.MIN_BRIDGE_GRID_CONFIDENCE
+        ) return plan
+        val clock = BlendTempoClock.from(plan)
+        val strike = (plan.swapDownbeatMs - plan.frozenExitMs).toDouble()
+        val beat = plan.barDurationMs / 4.0
+        val start = maxOf(plan.approachMs, (plan.recipeParams["incomingHoldSec"] ?: 0.0) * 1000)
+        val sourceBeat = plan.recipeParams["incomingBeatSec"] ?: return plan
+        val advance = clock?.advance(DeckTarget.IN, strike / 1000) ?: 0.0
+        // Count half-bars back from the frozen downbeat, including the changing tempo of a glide.
+        fun at(beats: Int) = clock?.mixTimeAtAdvance(DeckTarget.IN, advance - beats * sourceBeat)?.times(1000)
+            ?: (strike - beats * beat)
+        data class Cell(val from: Double, val to: Double, val a: LoopVocalEvidence, val b: LoopVocalEvidence,
+            val aLine: Boolean, val bLine: Boolean, val match: Double) {
+            fun window(end: Double = to) = MuffleWindow(from / 1000, end / 1000, match)
+        }
+        val cells = (4..24 step 2).mapNotNull { beats ->
+            val from = at(beats)
+            val to = at(beats - 2)
+            if (from < start + beat || to > strike - beat || to - from < beat) return@mapNotNull null
+            val a0 = plan.outgoingAt(from); val a1 = plan.outgoingAt(to)
+            val b0 = plan.incomingAt(from); val b1 = plan.incomingAt(to)
+            val a = loopVocalEvidence(context.out, a0, a1) ?: return@mapNotNull null
+            val b = loopVocalEvidence(context.incoming, b0, b1) ?: return@mapNotNull null
+            val aDb = context.out.shortTermLufsAt((a0 + a1) / 2) ?: return@mapNotNull null
+            val bDb = context.incoming.shortTermLufsAt((b0 + b1) / 2) ?: return@mapNotNull null
+            if (bDb < context.incoming.loudSectionP90Lufs - 12) return@mapNotNull null
+            Cell(from, to, a, b, context.out.lyricSpans.any { it.startMs < a1 && it.endMs > a0 },
+                context.incoming.lyricSpans.any { it.startMs < b1 && it.endMs > b0 },
+                10.0.pow((aDb - bDb) / 20))
+        }
+        // A sustained change relative to the preceding line, not a single low vocal frame.
+        fun Cell.room() = !aLine && a.mean < .39f && a.peak < .60f
+        val reply = cells.filter { it.room() && it.from >= strike - 16 * beat }.mapNotNull { cell ->
+            val prior = cells.firstOrNull { it.to == cell.from } ?: return@mapNotNull null
+            val dip = prior.a.mean - cell.a.mean
+            if (dip < .08f) null else cell to dip
+        }.maxByOrNull { it.second }?.first ?: return plan
+        var end = reply.to
+        for (cell in cells.asReversed()) if (cell.from == end && cell.room()) end = cell.to
+        // Where B is less sung, give its rhythm the top band underneath A's preceding line.
+        val rhythm = cells.filter { !it.bLine && it.to + 2 * beat <= reply.from && it.b.mean < .30f &&
+            it.b.peak < .60f && it.a.mean > it.b.mean + .10f }
+        val backing = rhythm.maxByOrNull { it.a.mean - it.b.mean }?.let { bed ->
+            var tail = bed.to
+            for (cell in rhythm.asReversed()) if (cell.from == tail) tail = cell.to
+            bed.window(tail)
+        }
+        val params = reply.window(end).params(MuffleWindow.REPLY) + backing?.params(MuffleWindow.BED).orEmpty()
+        return plan.copy(recipeParams = plan.recipeParams + params,
+            placementReasons = plan.placementReasons + "Incoming reply under outgoing bass")
     }
 
     private fun stampAudibleExposure(

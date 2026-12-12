@@ -23,6 +23,22 @@ import kotlin.math.round
 import kotlin.math.sin
 import kotlin.math.sqrt
 
+/** One measured phrase in mix seconds, carried in the existing frozen recipe parameters. */
+internal data class MuffleWindow(val start: Double, val end: Double, val levelMatch: Double) {
+    fun params(key: String) = mapOf("${key}StartSec" to start, "${key}EndSec" to end, "${key}LevelMatch" to levelMatch)
+
+    companion object {
+        const val BED = "muffleBed"
+        const val REPLY = "muffleReply"
+        fun read(params: Map<String, Double>, key: String): MuffleWindow? {
+            val start = params["${key}StartSec"] ?: return null
+            val end = params["${key}EndSec"] ?: return null
+            val match = params["${key}LevelMatch"] ?: return null
+            return MuffleWindow(start, end, match).takeIf { end > start && match.isFinite() && match > 0 }
+        }
+    }
+}
+
 internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val move: Vc108Choreography,
     private val grooveStemMode: Boolean = false) {
     val approach = move.approachSeconds
@@ -88,6 +104,29 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     val arrivalImpact = maxOf(strike, audibleStart).coerceAtMost(release)
     private val dropSwapTease = dropSwap && !move.nativeDrop && arrivalStart - audibleStart >= 3 * beat
     val arrivalEnd = minOf(release, arrivalImpact + (if (doubleDrop || muffle || dropSwapTease) 4 else 2) * beat)
+    private val reply = if (technique == DjTechnique.MUFFLE_FILTER_OPEN)
+        MuffleWindow.read(plan.recipeParams, MuffleWindow.REPLY)?.takeIf {
+            it.start >= audibleStart && it.end <= arrivalStart
+        } else null
+    private val bedWindow = reply?.let { answer ->
+        MuffleWindow.read(plan.recipeParams, MuffleWindow.BED)?.takeIf {
+            it.start >= audibleStart && it.end < answer.start
+        }
+    }
+
+    // Native calibration may revise B's trim after planning. Preserve the local level relationship,
+    // not a fader value computed against the tentative trim. Keep A carrying the bass through both.
+    private fun MuffleWindow.inGain(backing: Boolean): Float {
+        val ratio = if (backing) .39 else .62
+        val limit = if (backing) .43 else .65
+        return (levelMatch * ratio * 10.0.pow(-move.deckBAutoTrimDb / 20.0)).coerceIn(.18, limit).toFloat()
+    }
+
+    private fun MuffleWindow.pulse(rest: Float, level: Float): List<Pair<Double, Float>> {
+        val edge = minOf(beat * .5, (end - start) / 3)
+        return ramp(start, start + edge, rest, level) + ramp(end - edge, end, level, rest)
+    }
+
     private val secondStage = approach + duration * .25
     private val thirdStage = approach + duration * .5
     private val fourthStage = approach + duration * .75
@@ -369,6 +408,15 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                 runway > .02 -> listOf(0.0 to 1800f, start to 1800f, strike to 20000f, handover to 20000f)
                 else -> listOf(0.0 to 1800f, minOf(handover, start + beat * .5) to 20000f, handover to 20000f)
             }
+        } else if (!out && reply != null) {
+            kind = EnvelopeKind.LOW_PASS_HZ
+            fun open(window: MuffleWindow, hz: Float) = with(window) {
+                val edge = minOf(beat * .5, (end - start) / 3)
+                listOf(start to 1500f, start + edge to hz, end - edge to hz, end to 1800f)
+            }
+            anchors = listOf(0.0 to 450f, audibleStart to 450f) +
+                bedWindow?.let { open(it, 8500f) }.orEmpty() + open(reply, 8000f) +
+                listOf(arrivalStart to 1800f, arrivalImpact to 12000f, arrivalEnd to 20000f, handover to 20000f)
         } else if (!out && arrivalContinuity) {
             kind = EnvelopeKind.LOW_PASS_HZ
             val startHz = if (muffle) 450f else if (dropSwapTease) 2200f else 2000f
@@ -458,6 +506,18 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
             val center = if (out && move.melodySwap) maxOf(shuffleDownbeat(fourthStage), melodyStart + beat / 2)
                 else shuffleDownbeat(fourthStage)
             return band(kind, 0.0 to from, *swapPoints(center, 1.0, from, to).toTypedArray(), release to end)
+        }
+        if (reply != null) {
+            // B lends A the top rhythm, then A yields the melodic band for B's reply.
+            // A remains the bass owner and neither voice is treated as an isolated stem.
+            fun trade(kind: Vc109LaneKind, backing: Float, answer: Float): Vc109AutomationLane {
+                val points = bedWindow?.pulse(1f, backing).orEmpty() + reply.pulse(1f, answer)
+                return band(kind, 0.0 to 1f, *points.toTypedArray(), release to 1f)
+            }
+            return listOf(low(deck),
+                trade(Vc109LaneKind.LR4_LOW_MID_GAIN, if (out) 1f else .45f, if (out) .80f else .85f),
+                trade(Vc109LaneKind.LR4_HIGH_MID_GAIN, if (out) 1f else .34f, if (out) .26f else 1f),
+                trade(Vc109LaneKind.LR4_AIR_GAIN, if (out) .78f else 1f, if (out) .70f else 1f))
         }
         if (phraseBlend) return phraseBlendBands(deck)
         if (codaEnd != null) return listOf(low(deck),
@@ -635,6 +695,13 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     }
 
     fun landingSend(kind: EnvelopeKind): EnvelopeLane {
+        if (reply != null) {
+            // Accentuate A's final beat instead of echoing the entire reply back over B.
+            val peak = if (kind == EnvelopeKind.ECHO_SEND) .24f else .16f
+            val points = listOf(0.0 to 0f) + ramp(arrivalStart, strike - beat / 2, 0f, peak) +
+                ramp(strike - beat / 2, strike, peak, 0f).drop(1)
+            return EnvelopeLane(DeckTarget.OUT, kind, points.map { it.first }, points.map { it.second })
+        }
         if (codaEnd != null) {
             val start = maxOf(approach, codaEnd - 2 * beat)
             val peak = (codaEnd - beat / 2).coerceAtLeast(start)
@@ -851,7 +918,19 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                 val preGain = arrivalPreGain
                 if (!out) {
                     add(start, 0f)
-                    add(maxOf(secondStage, start + beat).coerceAtMost(buildStart ?: arrivalStart), preGain)
+                    val first = bedWindow?.start ?: reply?.start ?: buildStart ?: arrivalStart
+                    add(maxOf(secondStage, start + beat).coerceAtMost(first), preGain)
+                }
+                if (reply != null) {
+                    // Trade power, not two full bodies on top of each other.
+                    fun share(window: MuffleWindow, backing: Boolean) {
+                        val levels = window.pulse(preGain, window.inGain(backing))
+                        points += if (!out) levels else levels.map { (time, gain) ->
+                            time to sqrt(((1f - gain * gain) / (1f - preGain * preGain)).coerceIn(0f, 1f))
+                        }
+                    }
+                    bedWindow?.let { share(it, true) }
+                    share(reply, false)
                 }
                 val impactGain = if (doubleDrop) .64f else if (muffle) .74f else .80f
                 val launch = if (buildStart != null) buildGain else preGain
