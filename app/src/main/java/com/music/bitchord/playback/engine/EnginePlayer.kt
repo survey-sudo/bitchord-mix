@@ -34,7 +34,9 @@ internal class EnginePlayer(
     private val dsp: DspChain,
     private val telemetry: TelemetryV3Writer?,
     private val enabled: () -> Boolean,
-    private val fallback: (Int, Long) -> Unit,
+    /** Hand playback back to ExoPlayer at (index, positionMs). The id, if any, is an item whose tape
+     * could not be produced, so the service stops offering it to the engine. */
+    private val fallback: (Int, Long, String?) -> Unit,
 ) : SimpleBasePlayer(Looper.getMainLooper()) {
     private class Entry(val item: MediaItem, var frames: Long = 0)
     private val items = mutableListOf<Entry>()
@@ -175,8 +177,7 @@ internal class EnginePlayer(
     private suspend fun decode(entry: Entry, token: Long, gen: Long? = null): Tape? = withContext(decode) {
         val item = entry.item
         val uri = item.localConfiguration?.uri ?: return@withContext null
-        val duration = item.mediaMetadata.durationMs?.takeIf { it > 0 }?.div(1000.0)
-            ?: runCatching { uri.getQueryParameter("d")?.toDoubleOrNull() }.getOrNull() ?: 0.0
+        val duration = tapeDurationSeconds(item)
         withContext(Dispatchers.Main) { analyzer.request(item.mediaId, uri, duration) }
         runCatching { store.get(item.mediaId, uri, duration) {
             epoch != token || (gen != null && gen != generation)
@@ -205,20 +206,20 @@ internal class EnginePlayer(
             if (epoch != token) return@launch
             val tape = decode(entry, token)
             if (epoch != token) return@launch
-            if (tape == null) { holding = false; log("TAPE_STARVED", "active"); fallback(index, targetMs); return@launch }
+            if (tape == null) { holding = false; log("TAPE_STARVED", "active"); fallback(index, targetMs, entry.item.mediaId); return@launch }
             val frame = (exactFrame ?: (targetMs * 48)).coerceIn(0, tape.frames)
             val start = runCatching {
                 withContext(serial) {
                     if (epoch != token) return@withContext -1L
                     val out = output ?: EngineOutput(dsp) { error ->
                         // The writer thread is gone, so pausing would leave a zombie player.
-                        scope.launch { log("ENGINE_ERROR", error.toString()); fallback(index, position()) }
+                        scope.launch { log("ENGINE_ERROR", error.toString()); fallback(index, position(), null) }
                     }.also { output = it }
                     out.move(tape, frame, skip)
                 }
             }.getOrElse { log("ENGINE_ERROR", it.toString()); -1L }
             if (epoch != token) return@launch
-            if (start < 0) { holding = false; fallback(index, targetMs); return@launch }
+            if (start < 0) { holding = false; fallback(index, targetMs, entry.item.mediaId); return@launch }
             active = tape
             entry.frames = tape.frames
             base = start - frame
@@ -344,7 +345,7 @@ internal class EnginePlayer(
         val handover = v[0] == 5L
         if (b == null || v[0] == 8L || !enabled()) {
             output?.playing = false
-            fallback(next, if (handover) v[7] / 48 else 0)
+            fallback(next, if (handover) v[7] / 48 else 0, items.getOrNull(next)?.item?.mediaId.takeIf { enabled() })
             return
         }
         committed = false

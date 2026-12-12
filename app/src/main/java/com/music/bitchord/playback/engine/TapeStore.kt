@@ -1,6 +1,7 @@
 package com.music.bitchord.playback.engine
 
 import android.net.Uri
+import androidx.media3.common.MediaItem
 import com.music.bitchord.playback.loopmix.LoopRegion
 import com.music.bitchord.playback.smart.AudioDecoder
 import com.music.bitchord.playback.smart.MelSpectrogram
@@ -139,4 +140,18 @@ internal class TapeStore(cache: File, private val analyzer: TrackAnalyzer) {
             file.write(bytes.array())
         }
     }
+}
+
+/** Seconds the tape decoder should expect for [item]: its metadata, else the `d` query hint, else unknown. */
+internal fun tapeDurationSeconds(item: MediaItem): Double {
+    val uri = item.localConfiguration?.uri
+    return item.mediaMetadata.durationMs?.takeIf { it > 0 }?.div(1000.0)
+        ?: runCatching { uri?.getQueryParameter("d")?.toDoubleOrNull() }.getOrNull() ?: 0.0
+}
+
+/** Whether a tape can be produced for [item] now: a local file or a completely cached rendition.
+ * Blocking (hashes and cache lookups): call off the main thread. */
+internal fun TrackAnalyzer.canTape(item: MediaItem): Boolean {
+    val uri = item.localConfiguration?.uri ?: return false
+    return loopAssetVersion(item.mediaId, uri) != null && tapeCopy(item.mediaId, uri, tapeDurationSeconds(item)) != null
 }
