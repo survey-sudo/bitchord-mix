@@ -175,6 +175,55 @@ object AudioDecoder {
      * information it uses to tell a centred vocal from the instruments
      * around it.
      */
+    fun decodeTape(source: MediaDataSource, id: String, seconds: Double, abort: () -> Boolean,
+                   reset: () -> Unit, sink: (FloatArray, FloatArray, Int) -> Unit): Boolean {
+        val telemetry = DecodeTelemetry(id, "engine_tape", 0.0, seconds)
+        val left = ArrayList<FloatArray>()
+        val right = ArrayList<FloatArray>()
+        var first: Double? = null
+        var origin = 0.0
+        fun emit(rate: Int) {
+            if (left.isEmpty()) return
+            if (first == null) {
+                // Retain enough samples to trim a negative decoder timestamp across packets.
+                if (left.sumOf { it.size } <= -origin * rate) return
+                val aligned = alignTimeline(listOf(flatten(left), flatten(right)), 0.0, origin, rate.toDouble())
+                    ?: error("invalid tape origin")
+                require(aligned.second == 0.0)
+                first = origin
+                sink(aligned.first[0], aligned.first[1], rate)
+            } else sink(left.single(), right.single(), rate)
+            left.clear()
+            right.clear()
+        }
+        try {
+            var attempt = telemetry.begin("ffmpeg", "preferred")
+            try {
+                decodeRawFfmpeg(source, 0.0, seconds + 1, abort, attempt, { origin = it }) { buffer, channels, rate ->
+                    toStereoFloat(buffer, channels, left, right)
+                    emit(rate)
+                }
+            } finally { telemetry.ended(attempt) } ?: run {
+                if (abort()) return false
+                reset()
+                first = null
+                left.clear()
+                right.clear()
+                attempt = telemetry.begin("mediacodec", "ffmpeg_${attempt.reason}")
+                try {
+                    decodeRaw(source, 0.0, seconds + 1, abort, attempt) { buffer, info, channels, rate ->
+                        if (left.isEmpty() && first == null) origin = info.presentationTimeUs / 1_000_000.0
+                        toStereo(buffer, info, channels, left, right)
+                        emit(rate)
+                    }
+                } finally { telemetry.ended(attempt) }
+            } ?: return false
+            telemetry.selected(attempt)
+            telemetry.returnedPcm()
+            return first != null && !abort()
+        } finally { telemetry.finish() }
+    }
+
     fun decodeRegionStereo(
         source: MediaDataSource,
         startSeconds: Double,
@@ -535,6 +584,7 @@ object AudioDecoder {
         endSeconds: Double,
         abort: () -> Boolean,
         attempt: DecodeTelemetry.Attempt,
+        firstTimestamp: ((Double) -> Unit)? = null,
         onFloatBuffer: (ByteBuffer, Int, Int) -> Unit,
     ): Pair<Double, Double>? {
         if (endSeconds <= startSeconds) {
@@ -656,6 +706,7 @@ object AudioDecoder {
                             if (outData != null && outData.remaining() > 0) {
                                 if (!sawFirstSample) {
                                     actualStartSeconds = outBuf.timeUs / 1_000_000.0
+                                    firstTimestamp?.invoke(actualStartSeconds)
                                     sawFirstSample = true
                                 }
                                 val rate = decoder.sampleRate.takeIf { it > 0 } ?: outputRate

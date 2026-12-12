@@ -2163,6 +2163,12 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
     }.getOrDefault("?")
 
     /** PCM reuse is source-versioned. Unversioned providers must be decoded again, not keyed by media ID. */
+    internal fun tapeCopy(id: String, uri: Uri, duration: Double): AudioCopy? {
+        val local = LocalAudioSource.isLocal(uri)
+        val resolved = if (local) uri else analysisUriFor(id, uri) ?: uri
+        return headAnalyzer.copyToRead(id, resolved, duration)?.takeIf { local || it.rendition?.isComplete == true }
+    }
+
     fun loopAssetVersion(trackId: String, uri: Uri): String? {
         if (LocalAudioSource.isLocal(uri)) return contentHashForUri(trackId, uri)?.let { "$uri|$it" }
         val source = analysisUriFor(trackId, uri) ?: uri
