@@ -151,7 +151,7 @@ class ContinuousEngine {
   int sampleRate() const { return sampleRate_; }
   int64_t engineFrame() const { return engineFrame_; }
   int64_t currentSourceFrame() const { return decks_[activeDeck_].sourceFrame; }
-  int limiterLatencyFrames() const { return 144; }  // vc108::LookaheadTruePeakLimiter::kLookaheadSamples
+  int limiterLatencyFrames() const { return limiter_.latencyFrames(); }
 
   /** Load initial active deck tape (before rendering starts). */
   void loadActiveDeck(std::shared_ptr<TapeSource> tape, int64_t startSourceFrame = 0, float gain = 1.0f);

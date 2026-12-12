@@ -130,6 +130,14 @@ bool ContinuousEngine::armScript(std::shared_ptr<PreparedScript> script) {
                      script ? script->scriptId : "", "", "", "null_script", false, {}});
     return false;
   }
+  if (armedScript_ && scriptCommitted_) {
+    emit(EngineEvent{EngineEvent::Type::SWAP_REFUSED, engineFrame_, script->generation,
+                     script->scriptId,
+                     script->outTape ? script->outTape->id() : "",
+                     script->inTape ? script->inTape->id() : "",
+                     "already_committed", false, {}});
+    return false;
+  }
   if (script->horizonEngineFrame <= engineFrame_ || script->originEngineFrame < engineFrame_) {
     emit(EngineEvent{EngineEvent::Type::SWAP_REFUSED, engineFrame_, script->generation,
                      script->scriptId,
