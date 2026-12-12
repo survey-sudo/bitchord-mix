@@ -410,14 +410,8 @@ internal class LoopMixDriver(
                     "playerDriftMs" to playerDriftMs,
                 ),
             )
-            host.internalHandoverSeek = true
-            host.suppressScrubUntilMs = host.nowMs() + 1_200L
             AutomixTelemetry.noteSeekOrigin("app:finishLoop-$reason")
-            try {
-                into.seekTo(targetMs.coerceAtLeast(0L))
-            } finally {
-                host.internalHandoverSeek = false
-            }
+            into.seekTo(targetMs.coerceAtLeast(0L))
         }
         if (!wasIncomingStarted) {
             state.loopIncomingStarted = true

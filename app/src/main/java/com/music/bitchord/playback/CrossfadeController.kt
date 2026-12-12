@@ -609,9 +609,6 @@ class CrossfadeController(
             override var initiatingExitReason: String?
                 get() = this@CrossfadeController.initiatingExitReason
                 set(value) { this@CrossfadeController.initiatingExitReason = value }
-            override var internalHandoverSeek: Boolean
-                get() = this@CrossfadeController.internalHandoverSeek
-                set(value) { this@CrossfadeController.internalHandoverSeek = value }
             override var lastArmDeathKey: String?
                 get() = this@CrossfadeController.lastArmDeathKey
                 set(value) { this@CrossfadeController.lastArmDeathKey = value }
@@ -898,9 +895,6 @@ class CrossfadeController(
             override var straightPreparedPair: com.music.bitchord.playback.djmix.PreparedPair?
                 get() = this@CrossfadeController.straightPreparedPair
                 set(value) { this@CrossfadeController.straightPreparedPair = value }
-            override var suppressScrubUntilMs: Long
-                get() = this@CrossfadeController.suppressScrubUntilMs
-                set(value) { this@CrossfadeController.suppressScrubUntilMs = value }
             override var survivorRecoveryPending: Boolean
                 get() = this@CrossfadeController.survivorRecoveryPending
                 set(value) { this@CrossfadeController.survivorRecoveryPending = value }
@@ -1425,16 +1419,6 @@ class CrossfadeController(
      * session player for a moment *after* a blend as well as during one.
      */
     private var settledAt = 0L
-
-    /**
-     * djmix18 (Bug 2): a seek issued by the loop-mix handover itself ([finishLoop]'s
-     * corrective seek) must never be read as a user scrub. While [internalHandoverSeek]
-     * is true (or within [suppressScrubUntilMs] after it), [listener]'s
-     * `onPositionDiscontinuity` is ignored so `resetPlansForScrub` never tears down a
-     * just-completed mix or fires a second seek after unmuting.
-     */
-    @Volatile private var internalHandoverSeek = false
-    @Volatile private var suppressScrubUntilMs = 0L
 
     /** Exact handover telemetry captured in [finishLoop], emitted on `mix.complete`. */
     private var handoverExpectedMs = 0L

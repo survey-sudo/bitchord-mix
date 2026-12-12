@@ -27,6 +27,15 @@ class StableSessionDispatchTest {
     /** Three items, all commands, nothing else. */
     private class Queue(looper: Looper) : SimpleBasePlayer(looper) {
         var index = 1
+        private var position = 0L
+        private var reportJump = false
+
+        fun jumpTo(ms: Long) {
+            position = ms
+            reportJump = true
+            invalidateState()
+            reportJump = false
+        }
         var items = List(3) { MediaItem.Builder().setMediaId("t$it").build() }
 
         override fun getState(): State = State.Builder()
@@ -34,7 +43,10 @@ class StableSessionDispatchTest {
             .setPlaybackState(if (items.isEmpty()) Player.STATE_IDLE else Player.STATE_READY)
             .setPlaylist(items.map { MediaItemData.Builder(it.mediaId).setMediaItem(it).build() })
             .setCurrentMediaItemIndex(if (items.isEmpty()) 0 else index.coerceIn(0, items.lastIndex))
-            .setContentPositionMs(0L)
+            .setContentPositionMs(position)
+            .apply {
+                if (reportJump) setPositionDiscontinuity(Player.DISCONTINUITY_REASON_INTERNAL, position)
+            }
             .build()
 
         override fun handleSeek(mediaItemIndex: Int, positionMs: Long, seekCommand: Int): ListenableFuture<*> {
@@ -77,6 +89,36 @@ class StableSessionDispatchTest {
         InstrumentationRegistry.getInstrumentation().runOnMainSync { result = block() }
         @Suppress("UNCHECKED_CAST")
         return result as T
+    }
+
+    @Test
+    fun onlyCurrentDeckCanReanchorTheControllerAfterHandoff() {
+        val first = onMain { Queue(Looper.getMainLooper()) }
+        val next = onMain { Queue(Looper.getMainLooper()).also { it.jumpTo(5_000L) } }
+        val jumps = mutableListOf<Pair<Long, Long>>()
+        val facade = onMain {
+            StableSessionPlayer(first).apply {
+                switchTo(next)
+                addListener(object : Player.Listener {
+                    override fun onPositionDiscontinuity(
+                        oldPosition: Player.PositionInfo,
+                        newPosition: Player.PositionInfo,
+                        reason: Int,
+                    ) {
+                        if (reason == Player.DISCONTINUITY_REASON_INTERNAL) {
+                            jumps += oldPosition.positionMs to newPosition.positionMs
+                        }
+                    }
+                })
+            }
+        }
+        onMain {
+            first.jumpTo(4_000L)
+            facade.currentDelegate?.jumpTo(1_000L)
+        }
+        InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+        assertEquals(listOf(5_000L to 1_000L), jumps)
+        assertEquals(1_000L, onMain { facade.currentPosition })
     }
 
     @Test

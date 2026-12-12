@@ -31,7 +31,7 @@ import java.util.concurrent.TimeUnit
 class StableSessionControllerTest {
 
     private lateinit var context: Context
-    private lateinit var facade: StableSessionPlayer
+    private lateinit var facade: StableSessionPlayer<FakeDelegate>
     private lateinit var session: MediaSession
     private lateinit var controller: MediaController
     private lateinit var first: FakeDelegate
