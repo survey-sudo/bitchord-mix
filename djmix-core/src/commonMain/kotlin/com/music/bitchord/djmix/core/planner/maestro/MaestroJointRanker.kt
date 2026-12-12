@@ -447,7 +447,7 @@ internal object MaestroJointRanker {
         val audOutVoc = if (audStartMix != null && audEndMix != null) {
             TrackSignalOps.maxVocalInWindow(out, plan.outgoingRhythmAt(audStartMix), plan.outgoingRhythmAt(audEndMix))
         } else {
-            TrackSignalOps.maxVocalInWindow(out, (outStrike.toLong() - 2 * outBar).coerceAtLeast(0L),
+            TrackSignalOps.maxVocalInWindow(out, (outStrike.toLong() - 2 * outBar).coerceAtLeast(plan.frozenExitMs),
                 minOf(TrackSignalOps.safeOutEndMs(out), outStrike.toLong() + outBar))
         } ?: outVocalObserved
         val audInVoc = if (audStartMix != null && audEndMix != null) {
