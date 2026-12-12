@@ -18,6 +18,8 @@ def parser():
     p.add_argument('--timeout', type=float, default=100, help='adb command timeout in seconds')
     sub = p.add_subparsers(dest='action', required=True)
     s = sub.add_parser('configure'); s.add_argument('--automix', choices=('on', 'off')); s.add_argument('--energy', help='auto or an integer 0..100')
+    s.add_argument('--engine-automix', choices=('on', 'off'), help='debug-only continuous native engine; off keeps ExoPlayer')
+    s = sub.add_parser('engine'); s.add_argument('query', choices=('status', 'events', 'capture'))
     s = sub.add_parser('search'); s.add_argument('query', nargs='?', default=''); s.add_argument('--limit', type=int, default=50)
     s = sub.add_parser('pair'); s.add_argument('out_id'); s.add_argument('in_id')
     s = sub.add_parser('next'); s.add_argument('media_id')
@@ -61,6 +63,9 @@ def rpc(args):
     if args.action == 'configure':
         if args.automix is not None:
             request['automix'] = args.automix == 'on'
+        if args.engine_automix is not None:
+            request.pop('engine_automix')
+            request['engineAutomix'] = args.engine_automix == 'on'
         if args.energy is not None:
             request.pop('energy')
             if args.energy == 'auto': request['energyAuto'] = True
