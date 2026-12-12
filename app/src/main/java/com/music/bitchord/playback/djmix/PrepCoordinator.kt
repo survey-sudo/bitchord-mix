@@ -1197,7 +1197,8 @@ internal class PrepCoordinator(
             val outDurMs = player.duration.takeIf { it != C.TIME_UNSET && it > 0L }
                 ?: queuedDurationMs(currentItem).takeIf { it > 0L }
                 ?: (analysisFor(currentItem).duration * 1000.0).roundToLong().coerceAtLeast(0L)
-            val inDurMs = nextItemDurationMs(nextIndex, nextItem).coerceAtLeast(0L)
+            val inDurMs = if (player is ExoPlayer) nextItemDurationMs(nextIndex, nextItem).coerceAtLeast(0L)
+            else player.currentTimeline.getWindow(nextIndex, androidx.media3.common.Timeline.Window()).durationMs.coerceAtLeast(0L)
             val sampleRate = (player as? ExoPlayer)?.let(loopPortOf)?.sampleRate?.takeIf { it > 0 } ?: 48_000
             val currentMetadata = currentItem.mediaMetadata
             val nextMetadata = nextItem.mediaMetadata

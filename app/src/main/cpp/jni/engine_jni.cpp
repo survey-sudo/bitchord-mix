@@ -88,6 +88,9 @@ JNIEXPORT void JNICALL ENGINE(run)(JNIEnv*, jobject, jlong h) {
 JNIEXPORT jlong JNICALL ENGINE(advance)(JNIEnv*, jobject, jlong h, jlong head) {
   return stream(h).advance(head);
 }
+JNIEXPORT jlong JNICALL ENGINE(incoming)(JNIEnv*, jobject, jlong h) {
+  return stream(h).incomingPosition();
+}
 JNIEXPORT jint JNICALL ENGINE(read)(JNIEnv* env, jobject, jlong h, jlong cursor, jfloatArray dest) {
   auto& s = stream(h);
   if (cursor < s.played.load() || cursor >= s.ready.load()) return 0;

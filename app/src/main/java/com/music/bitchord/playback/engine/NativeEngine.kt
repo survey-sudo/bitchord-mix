@@ -12,6 +12,7 @@ internal object NativeEngine {
                      handover: Double, incoming: Double, a: String, b: String): Boolean
     external fun stop(handle: Long)
     external fun run(handle: Long)
+    external fun incoming(handle: Long): Long
     external fun advance(handle: Long, head: Long): Long
     external fun read(handle: Long, cursor: Long, dest: FloatArray): Int
     external fun collect(handle: Long): Int

@@ -67,6 +67,8 @@ internal class EnginePlayer(
     private var since = 0L
     private var closed = false
     private var committed = false
+    private var entryFrame = 0L
+    private var analysisChanged = false
     private var preparing = false
     private var armed = false
     private var attempt = EngineStep.UPGRADE
@@ -88,7 +90,8 @@ internal class EnginePlayer(
     init {
         scope.launch {
             analyzer.analysisUpdates.collect { id ->
-                if (!committed && !preparing && !armed && id in listOf(active?.id, incoming?.id)) {
+                if (!committed && !armed && (id == active?.id || id == incoming?.id)) {
+                    if (preparing) { analysisChanged = true; return@collect }
                     attempt = EngineStep.UPGRADE
                     plan()
                 }
@@ -112,9 +115,9 @@ internal class EnginePlayer(
                 }
                 if (epoch != token) continue
                 for ((data, info) in records.first) onEvent(data, info)
-                if (records.second > 0) log("BLOCK_LATE", "ms=${records.second}")
+                if (records.second > 0) log("RENDER_LATE", "ms=${records.second}")
                 if (out.underruns != lastDrops) { lastDrops = out.underruns; log("UNDERRUN", "count=$lastDrops") }
-                if (out.routes != lastRoutes) { lastRoutes = out.routes; log("ROUTE_RESET", "count=$lastRoutes") }
+                if (out.routes != lastRoutes) { lastRoutes = out.routes; log("ROUTE_REWRITE", "count=$lastRoutes") }
                 boundary?.takeIf { out.head >= it[1] + LATENCY }?.let { cross(it) }
             }
         }
@@ -157,13 +160,15 @@ internal class EnginePlayer(
     private suspend fun decode(entry: Entry, token: Long, gen: Long? = null): Tape? = withContext(decode) {
         val item = entry.item
         val uri = item.localConfiguration?.uri ?: return@withContext null
-        analyzer.request(item.mediaId, uri, (item.mediaMetadata.durationMs ?: 0) / 1000.0)
-        runCatching { store.get(item.mediaId, uri, (item.mediaMetadata.durationMs ?: 0) / 1000.0) {
+        val duration = item.mediaMetadata.durationMs?.takeIf { it > 0 }?.div(1000.0)
+            ?: runCatching { uri.getQueryParameter("d")?.toDoubleOrNull() }.getOrNull() ?: 0.0
+        withContext(Dispatchers.Main) { analyzer.request(item.mediaId, uri, duration) }
+        runCatching { store.get(item.mediaId, uri, duration) {
             epoch != token || (gen != null && gen != generation)
         } }.onFailure { android.util.Log.w("Engine", "Tape ${item.mediaId}", it) }.getOrNull()
     }
 
-    private fun move(to: Int, ms: Long, skip: Boolean) {
+    private fun move(to: Int, ms: Long, skip: Boolean, exactFrame: Long? = null) {
         val token = ++epoch
         ++generation
         index = to.coerceIn(0, items.lastIndex.coerceAtLeast(0))
@@ -185,16 +190,16 @@ internal class EnginePlayer(
             val tape = decode(entry, token)
             if (epoch != token) return@launch
             if (tape == null) { log("TAPE_STARVED", "active"); fallback(index, targetMs); return@launch }
-            val frame = (targetMs * 48).coerceIn(0, tape.frames)
+            val frame = (exactFrame ?: (targetMs * 48)).coerceIn(0, tape.frames)
             val start = runCatching {
                 withContext(serial) {
                     if (epoch != token) return@withContext -1L
                     val out = output ?: EngineOutput(dsp) { error ->
-                        scope.launch { log("OUTPUT_FAILURE", error.toString()); pause() }
+                        scope.launch { log("ENGINE_ERROR", error.toString()); pause() }
                     }.also { output = it }
                     out.move(tape, frame, skip)
                 }
-            }.getOrElse { log("OUTPUT_FAILURE", it.toString()); -1L }
+            }.getOrElse { log("ENGINE_ERROR", it.toString()); -1L }
             if (epoch != token) return@launch
             if (start < 0) { fallback(index, targetMs); return@launch }
             active = tape
@@ -216,6 +221,7 @@ internal class EnginePlayer(
         val old = generation
         val gen = ++generation
         val next = items.getOrNull(nextIndex())
+        entryFrame = 0L
         successor = next
         incoming = null
         armed = false
@@ -252,6 +258,7 @@ internal class EnginePlayer(
         val request = controller.engineRequest(this)?.copy(machineGeneration = gen, sampleRate = 48000) ?: return
         if (request.outTrack.id != a.id || request.inTrack.id != b.id) return
         preparing = true
+        analysisChanged = false
         val prior = terminal
         val origin = base
         val initial = attempt
@@ -283,7 +290,9 @@ internal class EnginePlayer(
             anchor = selected
             attempt = step
             preparing = false
-            if (step == EngineStep.GAPLESS) log("GAPLESS_READY")
+            if (step == EngineStep.GAPLESS) {
+                if (analysisChanged) { attempt = EngineStep.UPGRADE; plan() } else log("GAPLESS_READY")
+            }
         }
     }
 
@@ -292,7 +301,7 @@ internal class EnginePlayer(
         log(name, "fingerprint=$info kind=$attempt origin=${v[3]} horizon=${v[4]} FAC=${v[5]} " +
             "source=${v[6]} terminal=${v.drop(7)}", v[1], v[2].takeIf { it != 0L } ?: generation)
         when (name) {
-            "SCRIPT_ARMED" -> armed = true
+            "SCRIPT_ARMED" -> if (v[2] == generation) { armed = true; entryFrame = v[6] }
             "SWAP_REFUSED" -> if (v[2] == generation && !committed && !armed) {
                 attempt = MixMachine.engineStep(true, null, attempt)
                 plan()
@@ -370,7 +379,10 @@ internal class EnginePlayer(
     }
     override fun handleSeek(mediaItemIndex: Int, positionMs: Long, seekCommand: Int): ListenableFuture<*> {
         positionEvent = Player.DISCONTINUITY_REASON_SEEK
-        move(mediaItemIndex, positionMs, mediaItemIndex != index && committed)
+        val skip = mediaItemIndex == nextIndex() && mediaItemIndex != index &&
+            seekCommand in listOf(Player.COMMAND_SEEK_TO_NEXT, Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+        val source = if (!skip) null else if (committed) output?.incoming?.takeIf { it >= 0 } ?: entryFrame else entryFrame
+        move(mediaItemIndex, positionMs, skip && committed, source)
         return done()
     }
     override fun handleSetMediaItems(mediaItems: List<MediaItem>, startIndex: Int, startPositionMs: Long): ListenableFuture<*> {
@@ -386,7 +398,17 @@ internal class EnginePlayer(
         if (now < 0) move(index, 0, committed) else {
             index = now
             if (successor !== items.getOrNull(nextIndex())) {
-                if (committed) move(index, position(), true) else stage()
+                if (committed) {
+                    // Keep an already audible occurrence even if a queue replacement
+                    // removed it. New items follow it rather than cutting the mix.
+                    successor?.let { item ->
+                        if (item !== current) {
+                            items.remove(item)
+                            index = items.indexOf(current)
+                            items.add(index + 1, item)
+                        }
+                    }
+                } else stage()
             }
         }
         return done()

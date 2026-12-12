@@ -18,7 +18,7 @@ class OutputRing {
     if (first + kBlock > played.load(std::memory_order_acquire) + kFrames) return false;
     const auto slot = first % kFrames;
     auto* dst = pcm_.data() + 2 * slot;
-    engine.renderBlock(dst, kBlock, nullptr, source_.data() + slot);
+    engine.renderBlock(dst, kBlock, nullptr, source_.data() + slot, incoming_.data() + slot);
     for (int i = 0; i < kBlock && fadePos_ < fadeFrames_; ++i, ++fadePos_) {
       const float theta = 1.570796327f * fadePos_ / (fadeFrames_ - 1);
       for (int ch = 0; ch < 2; ++ch)
@@ -37,11 +37,15 @@ class OutputRing {
     head = std::clamp(head, previous, ready.load(std::memory_order_acquire));
     for (auto f = previous; f < head; ++f) {
       position_ = history_[f % latency];
+      incomingPosition_ = incomingHistory_[f % latency];
+      incomingHistory_[f % latency] = incoming_[f % kFrames];
       history_[f % latency] = source_[f % kFrames];
     }
     played.store(head, std::memory_order_release);
     return position_;
   }
+
+  int64_t incomingPosition() const { return incomingPosition_; }
 
   // Control thread only, both producers stopped. Coalesce rapid scrubs without
   // consuming publication slots; keep the target until successfully delivered.
@@ -57,6 +61,7 @@ class OutputRing {
     if (fadeFrames_ < 2) fadeFrames_ = 0;
     for (int i = 0; i < fadeFrames_; ++i) std::copy_n(data(head+i), 2, tail_.data()+2*i);
     fadePos_ = 0;
+    incomingPosition_ = -1; incomingHistory_.fill(-1);
     position_ = target_; history_.fill(target_);
     played.store(ready.load());
     engine.drainStopped();
@@ -66,8 +71,9 @@ class OutputRing {
  private:
   std::array<float, kFrames * 2> pcm_{};
   std::array<float, kSkip * 2> tail_{};
-  std::array<int64_t, kFrames> source_{};
-  std::array<int64_t, kBlock> history_{};
+  std::array<int64_t, kFrames> source_{}, incoming_{};
+  std::array<int64_t, kBlock> history_{}, incomingHistory_{};
+  int64_t incomingPosition_ = -1;
   int64_t position_ = 0, target_ = 0;
   int fadeFrames_ = 0, fadePos_ = 0;
   bool skip_ = false;

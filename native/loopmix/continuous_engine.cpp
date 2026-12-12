@@ -82,6 +82,9 @@ bool TapeSource::openMmap(const std::string& path, int sampleRate, std::string& 
   const bool tapeHeader = bytes >= 4096 && std::memcmp(header, "BCTAPE01", 8) == 0;
   size_t offset = tapeHeader ? 4096 : 0;
   if (tapeHeader) {
+    if (*reinterpret_cast<const int64_t*>(header + 24) != int64_t((bytes - offset) / 8)) {
+      close(); err = "truncated tape"; return false;
+    }
     const auto* words = reinterpret_cast<const int32_t*>(header + 8);
     if (words[0] != 1 || words[1] != sampleRate || words[2] != 2 || words[3] != 32) {
       munmap(ptr, bytes); ::close(fd); mapped_ = nullptr; mappedBytes_ = 0; fd_ = -1;
@@ -251,6 +254,7 @@ void ContinuousEngine::applyCommands() {
         scriptCommitted_ = false;
         EngineEvent event{EngineEvent::Type::SCRIPT_ARMED, engineFrame_, script->generation, script->scriptId,
               tapeId(script->outTape.get()), tapeId(script->inTape.get()), "", false, {}};
+        event.inSourceFrame = script->inStartSourceFrame;
         event.origin = script->originEngineFrame; event.horizon = script->horizonEngineFrame;
         event.firstAudibleChange = script->originEngineFrame;
         emit(event);
@@ -353,10 +357,11 @@ void renderFromPreparedScript(PreparedScript& s, int64_t localFrame, float* dst,
 }  // namespace
 
 bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* preLimiterInterleaved,
-                                  int64_t* sourceFrames) {
+                                  int64_t* sourceFrames, int64_t* incomingFrames) {
   if (frames <= 0 || outInterleaved == nullptr) return !finished_;
   [[maybe_unused]] const vc108::ScopedFtz ftz;
   applyCommands();
+  if (incomingFrames) std::fill_n(incomingFrames, frames, int64_t(-1));
 
   int offset = 0;
   while (offset < frames) {
@@ -412,7 +417,9 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
         ObservedTerminalHandoff term{};
         term.firstStillPlayableInFrame = done->handoverInSourceFrame;
         term.outConsumedStartFrame = done->outStartSourceFrame;
-        term.outConsumedEndFrame = done->outEndSourceFrame;
+        const auto& outgoing = done->renderer->deck(0);
+        term.outConsumedEndFrame = int64_t(std::llround(outgoing.trackSecondsAt(
+            outgoing.playbackPosition(done->handoverMixFrame), sampleRate_) * sampleRate_));
         term.inConsumedStartFrame = done->inStartSourceFrame;
         term.inConsumedEndFrame = done->handoverInSourceFrame;
         term.handoverRenderFrame = done->handoverMixFrame;
@@ -461,6 +468,11 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
       const bool doOriginFade = runningScript_->outUsesStretch && localFrame < joinFadeFrames_;
       DeckSlot& outDeck = decks_[activeDeck_];
       for (int i = 0; i < sub; ++i) {
+        if (incomingFrames) {
+          const auto& b = runningScript_->renderer->deck(1);
+          incomingFrames[offset + i] = int64_t(std::llround(b.trackSecondsAt(
+              b.playbackPosition(localFrame + i), sampleRate_) * sampleRate_));
+        }
         if (sourceFrames) {
           const auto& deck = runningScript_->renderer->deck(0);
           sourceFrames[offset + i] = int64_t(std::llround(deck.trackSecondsAt(

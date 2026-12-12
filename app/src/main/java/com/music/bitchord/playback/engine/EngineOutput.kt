@@ -74,6 +74,8 @@ internal class EngineOutput(private val dsp: DspChain, private val failed: (Thro
         private set
     @Volatile var source = 0L
         private set
+    @Volatile var incoming = -1L
+        private set
     @Volatile var underruns = 0
         private set
     @Volatile var routes = 0
@@ -81,7 +83,7 @@ internal class EngineOutput(private val dsp: DspChain, private val failed: (Thro
     @Volatile private var stopping = true
     private var writer: Thread? = null
     private var renderer: Thread? = null
-    private var track: AudioTrack? = null
+    @Volatile private var track: AudioTrack? = null
     private val changed = AtomicBoolean()
     private val route = AudioRouting.OnRoutingChangedListener { if (it == track) changed.set(true) }
     private val capture = FloatArray(30 * 48000 * 2)
@@ -141,6 +143,7 @@ internal class EngineOutput(private val dsp: DspChain, private val failed: (Thro
             last = low
             val played = (base + low).coerceIn(head, cursor)
             source = NativeEngine.advance(handle, played)
+            incoming = NativeEngine.incoming(handle)
             head = played
             val count = device.underrunCount
             if (count > drops) underruns += count - drops

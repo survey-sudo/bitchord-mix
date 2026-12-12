@@ -199,7 +199,7 @@ class ContinuousEngine {
    * Returns true while audio remains (false once active deck reaches EOF with no next deck).
    */
   bool renderBlock(float* outInterleaved, int frames, float* preLimiterInterleaved = nullptr,
-                   int64_t* sourceFrames = nullptr);
+                   int64_t* sourceFrames = nullptr, int64_t* incomingFrames = nullptr);
 
   bool popEvent(EngineEvent& event) { return events_.pop(event); }
   uint64_t lostEvents() const { return lostEvents_.load(); }
