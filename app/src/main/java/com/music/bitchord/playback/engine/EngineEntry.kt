@@ -7,11 +7,10 @@ internal data class EngineEntryState(
     val bitPerfectOff: Boolean,
     val engineActive: Boolean,
     val refusedEarlier: Boolean,
-    /** The item the boundary was for, by id and queue index (never by object identity). */
+    /** The item the boundary was for and the one current now, by id (never by object identity). A
+     * queue index that moved under the same item (a reorder) does not change which item it is. */
     val targetMediaId: String,
-    val targetIndex: Int,
     val currentMediaId: String?,
-    val currentIndex: Int,
     val controllerReady: Boolean,
     /** Name of the legacy crossfade phase, or null when none is in flight. */
     val legacyPhase: String?,
@@ -38,8 +37,7 @@ internal fun engineEntryVerdict(s: EngineEntryState): EngineEntryVerdict {
         !s.bitPerfectOff -> no("bit_perfect")
         s.engineActive -> no("engine_active")
         s.refusedEarlier -> no("tape_refused_earlier")
-        s.currentMediaId != s.targetMediaId || s.currentIndex != s.targetIndex ->
-            no("item_changed(now=${s.currentMediaId}@${s.currentIndex})")
+        s.currentMediaId != s.targetMediaId -> no("item_changed(now=${s.currentMediaId})")
         !s.controllerReady -> no("no_crossfade_controller", transient = true)
         s.legacyPhase != null -> no("legacy_transition(${s.legacyPhase})", transient = true)
         s.versionSwapActive -> no("version_swap", transient = true)

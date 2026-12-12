@@ -678,7 +678,7 @@ class PlaybackService : MediaLibraryService() {
     private val engineEntryToken = Any()
 
     /** One boundary the engine may take: the item and its queue slot when the boundary happened. */
-    private class EngineEntryTarget(val mediaId: String, val index: Int, val deadlineMs: Long) {
+    private class EngineEntryTarget(val mediaId: String, var index: Int, val deadlineMs: Long) {
         var lastReason: String? = null
         var attempts = 0
     }
@@ -710,9 +710,7 @@ class PlaybackService : MediaLibraryService() {
             engineActive = engine != null,
             refusedEarlier = target.mediaId in engineRefused,
             targetMediaId = target.mediaId,
-            targetIndex = target.index,
             currentMediaId = exo?.currentMediaItem?.mediaId,
-            currentIndex = exo?.currentMediaItemIndex ?: -1,
             controllerReady = exo != null && controller != null,
             legacyPhase = controller?.legacyPhaseName(),
             versionSwapActive = versionSwapJob?.isActive == true,
@@ -722,6 +720,7 @@ class PlaybackService : MediaLibraryService() {
 
     private fun attemptEngineEntry(target: EngineEntryTarget) {
         target.attempts++
+        player?.takeIf { it.currentMediaItem?.mediaId == target.mediaId }?.let { target.index = it.currentMediaItemIndex }
         val verdict = engineEntryVerdictFor(target)
         if (verdict.reason != null) {
             if (verdict.transient && SystemClock.uptimeMillis() < target.deadlineMs) {
