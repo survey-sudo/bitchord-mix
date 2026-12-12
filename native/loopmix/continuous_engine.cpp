@@ -16,6 +16,7 @@
 namespace bitchord::loopmix {
 
 namespace {
+constexpr float kHalfPi = 1.5707963267948966f;
 constexpr int kMaxBlockFrames = 1024;
 std::string_view tapeId(const TapeSource* tape) { return tape ? std::string_view(tape->id()) : std::string_view{}; }
 template<size_t N> void copyText(char (&dst)[N], std::string_view src) {
@@ -487,8 +488,8 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
           soloL *= outDeck.gain;
           soloR *= outDeck.gain;
           const float u = static_cast<float>(localFrame + i) / static_cast<float>(joinFadeFrames_);
-          const float wSolo = 1.f - u;
-          const float wScript = u;
+          const float wSolo = std::cos(u * kHalfPi);
+          const float wScript = std::sin(u * kHalfPi);
           preL = wSolo * soloL + wScript * preL;
           preR = wSolo * soloR + wScript * preR;
         }
@@ -567,8 +568,8 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
       if (i < fadeSub) {
         const int doneF = postScriptFadeTotal_ - postScriptFadeRemaining_;
         const float u = static_cast<float>(doneF) / static_cast<float>(postScriptFadeTotal_);
-        const float wScript = 1.f - u;
-        const float wSolo = u;
+        const float wScript = std::cos(u * kHalfPi);
+        const float wSolo = std::sin(u * kHalfPi);
         preL = wScript * scriptBuf_[static_cast<size_t>(i) * 2] + wSolo * preL;
         preR = wScript * scriptBuf_[static_cast<size_t>(i) * 2 + 1] + wSolo * preR;
         postScriptFadeRemaining_--;
