@@ -148,10 +148,12 @@ class MixClockAcousticTruthTest {
 
     @Test
     fun honestExposureTelemetryReplacesMisleadingOpeningPreservedOnBriefRise() {
-        // Wide tempo gap (>18%) with active bass/vocals on both decks -> triggers briefStructuralRise.
-        val activeVoc = List(9_000) { .8f }
-        val a = track("wide-a", bpm = 112.0, vocals = activeVoc)
-        val b = track("wide-b", bpm = 90.0, vocals = activeVoc)
+        // Wide tempo gap (>18%) with active bass/vocals during the lead-in and a clean vocal phrase finish
+        // at the 144s chorus->outro boundary -> triggers structuralBriefRise without blocking exit.
+        val outVoc = List(9_000) { i -> val ms = i * 20L; if (ms < 143_500L) .8f else 0f }
+        val inVoc = List(9_000) { .8f }
+        val a = track("wide-a", bpm = 112.0, vocals = outVoc)
+        val b = track("wide-b", bpm = 90.0, vocals = inVoc)
         val req = PlannerRequest(1, a, b, djLevel = DjLevel.CLUB, positionMs = 0, preferNoStemVariant = true)
         val candidates = ClubEnginePlanner.generateCandidates(req, BuiltInRecipeCatalog.entries).candidates
         val structural = assertNotNull(
