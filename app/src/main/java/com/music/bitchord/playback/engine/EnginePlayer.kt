@@ -1,0 +1,433 @@
+package com.music.bitchord.playback.engine
+
+import android.content.Context
+import android.os.Looper
+import androidx.annotation.OptIn
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import androidx.media3.common.SimpleBasePlayer
+import androidx.media3.common.util.UnstableApi
+import com.google.common.util.concurrent.Futures
+import com.google.common.util.concurrent.ListenableFuture
+import com.music.bitchord.djmix.core.contracts.TelemetryEventType
+import com.music.bitchord.djmix.core.contracts.TerminalHandoffState
+import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
+import com.music.bitchord.djmix.core.machine.MixMachine
+import com.music.bitchord.djmix.core.machine.MixMachine.EngineStep
+import com.music.bitchord.playback.CrossfadeController
+import com.music.bitchord.playback.audio.DspChain
+import com.music.bitchord.playback.djmix.diagnostics.TelemetryV3Writer
+import com.music.bitchord.playback.smart.TrackAnalyzer
+import java.io.File
+import java.util.concurrent.Executors
+import kotlinx.coroutines.*
+
+/** Main owns the queue. One serial control worker owns native publications, moves and
+ * reclamation. Long-running decode and preparation never block that worker. */
+@OptIn(UnstableApi::class)
+internal class EnginePlayer(
+    private val context: Context,
+    private val analyzer: TrackAnalyzer,
+    private val controller: CrossfadeController,
+    private val dsp: DspChain,
+    private val telemetry: TelemetryV3Writer?,
+    private val enabled: () -> Boolean,
+    private val fallback: (Int, Long) -> Unit,
+) : SimpleBasePlayer(Looper.getMainLooper()) {
+    private class Entry(val item: MediaItem, var frames: Long = 0)
+    private val items = mutableListOf<Entry>()
+    private var index = 0
+    private var state = Player.STATE_IDLE
+    private var repeat = Player.REPEAT_MODE_OFF
+    private var shuffle = false
+    private var gain = 1f
+    private var play = false
+    private var intentReason = Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST
+    private var targetMs = 0L
+    private var positionEvent: Int? = null
+    private val focus = EngineFocus(context) { ready ->
+        intentReason = Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS
+        play = ready
+        syncPlay()
+        invalidateState()
+    }
+    private val scope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
+    private val serial = Executors.newSingleThreadExecutor { Thread(it, "AutoMix-control") }.asCoroutineDispatcher()
+    private val store = TapeStore(context.cacheDir, analyzer)
+    private val decode = Dispatchers.IO.limitedParallelism(1)
+    @Volatile private var epoch = 0L
+    @Volatile private var generation = 0L
+    @Volatile private var output: EngineOutput? = null
+    private var active: Tape? = null
+    private var incoming: Tape? = null
+    private var successor: Entry? = null
+    private var terminal: TerminalHandoffState? = null
+    private var base = 0L
+    private var since = 0L
+    private var closed = false
+    private var committed = false
+    private var preparing = false
+    private var armed = false
+    private var attempt = EngineStep.UPGRADE
+    private var anchor: TransitionPlanV1? = null
+    private var boundary: LongArray? = null
+    private var lastDrops = 0
+    private var lastRoutes = 0
+    private val events = ArrayDeque<String>()
+    private val commands = Player.Commands.Builder().addAll(
+        Player.COMMAND_PLAY_PAUSE, Player.COMMAND_PREPARE, Player.COMMAND_STOP, Player.COMMAND_RELEASE,
+        Player.COMMAND_GET_CURRENT_MEDIA_ITEM, Player.COMMAND_GET_TIMELINE, Player.COMMAND_GET_METADATA,
+        Player.COMMAND_SET_MEDIA_ITEM, Player.COMMAND_CHANGE_MEDIA_ITEMS, Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM,
+        Player.COMMAND_SEEK_TO_MEDIA_ITEM, Player.COMMAND_SEEK_TO_DEFAULT_POSITION, Player.COMMAND_SEEK_TO_NEXT,
+        Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM, Player.COMMAND_SEEK_TO_PREVIOUS, Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM,
+        Player.COMMAND_SEEK_BACK, Player.COMMAND_SEEK_FORWARD, Player.COMMAND_SET_REPEAT_MODE,
+        Player.COMMAND_SET_SHUFFLE_MODE, Player.COMMAND_GET_VOLUME, Player.COMMAND_SET_VOLUME,
+    ).build()
+
+    init {
+        scope.launch {
+            analyzer.analysisUpdates.collect { id ->
+                if (!committed && !preparing && !armed && id in listOf(active?.id, incoming?.id)) {
+                    attempt = EngineStep.UPGRADE
+                    plan()
+                }
+            }
+        }
+        scope.launch {
+            while (isActive) {
+                delay(20)
+                val out = output ?: continue
+                if (state != Player.STATE_READY) continue
+                val token = epoch
+                val records = withContext(serial) {
+                    val batch = mutableListOf<Pair<LongArray, String>>()
+                    while (true) {
+                        val data = LongArray(13)
+                        val info = NativeEngine.poll(out.handle, data) ?: break
+                        batch.add(data to info)
+                    }
+                    val late = NativeEngine.collect(out.handle)
+                    batch to late
+                }
+                if (epoch != token) continue
+                for ((data, info) in records.first) onEvent(data, info)
+                if (records.second > 0) log("BLOCK_LATE", "ms=${records.second}")
+                if (out.underruns != lastDrops) { lastDrops = out.underruns; log("UNDERRUN", "count=$lastDrops") }
+                if (out.routes != lastRoutes) { lastRoutes = out.routes; log("ROUTE_RESET", "count=$lastRoutes") }
+                boundary?.takeIf { out.head >= it[1] + LATENCY }?.let { cross(it) }
+            }
+        }
+    }
+
+    private fun position() = if (state == Player.STATE_READY) output?.source?.div(48) ?: targetMs else targetMs
+    private fun nextIndex() = when {
+        items.isEmpty() -> -1
+        repeat == Player.REPEAT_MODE_ONE -> index
+        index < items.lastIndex -> index + 1
+        repeat == Player.REPEAT_MODE_ALL -> 0
+        else -> -1
+    }
+    private fun syncPlay() {
+        if (play && state == Player.STATE_READY && !focus.acquire()) play = false
+        output?.playing = play && state == Player.STATE_READY
+    }
+    private fun log(name: String, detail: String = "", frame: Long = output?.head ?: 0, gen: Long = generation) {
+        val a = items.getOrNull(index)?.item?.mediaId
+        val b = successor?.item?.mediaId
+        val line = "$name frame=$frame generation=$gen out=$a in=$b $detail"
+        if (events.size == 64) events.removeFirst()
+        events.addLast(line)
+        scope.launch(Dispatchers.IO) { telemetry?.emit(TelemetryEventType.MIX_TIMING, state = name,
+            generation = gen, outId = a.orEmpty(), inId = b.orEmpty(), detail = line) }
+    }
+    fun status() = "engine=true state=$state index=$index head=${output?.head} source=${output?.source} " +
+        "generation=$generation armed=$armed committed=$committed step=$attempt underruns=$lastDrops"
+    fun recent() = events.toList()
+    fun capture(): String {
+        val out = output ?: return "not ready"
+        val file = File(context.filesDir, "engine-before-dsp.f32")
+        val start = since
+        scope.launch(serial) { runCatching { out.capture(file, start) }.onSuccess { frames ->
+            withContext(Dispatchers.Main) { log("CAPTURE", "frames=$frames path=${file.path}") }
+        } }
+        return "queued ${file.path} f32le 48000 stereo"
+    }
+
+    private suspend fun decode(entry: Entry, token: Long, gen: Long? = null): Tape? = withContext(decode) {
+        val item = entry.item
+        val uri = item.localConfiguration?.uri ?: return@withContext null
+        analyzer.request(item.mediaId, uri, (item.mediaMetadata.durationMs ?: 0) / 1000.0)
+        runCatching { store.get(item.mediaId, uri, (item.mediaMetadata.durationMs ?: 0) / 1000.0) {
+            epoch != token || (gen != null && gen != generation)
+        } }.onFailure { android.util.Log.w("Engine", "Tape ${item.mediaId}", it) }.getOrNull()
+    }
+
+    private fun move(to: Int, ms: Long, skip: Boolean) {
+        val token = ++epoch
+        ++generation
+        index = to.coerceIn(0, items.lastIndex.coerceAtLeast(0))
+        targetMs = ms.coerceAtLeast(0)
+        terminal = null
+        boundary = null
+        committed = false
+        active = null
+        successor = null
+        incoming = null
+        state = if (items.isEmpty()) Player.STATE_IDLE else Player.STATE_BUFFERING
+        syncPlay()
+        if (items.isEmpty()) { focus.release(); return }
+        val entry = items[index]
+        scope.launch {
+            // A burst of scrubs leaves only its newest target eligible for delivery.
+            yield()
+            if (epoch != token) return@launch
+            val tape = decode(entry, token)
+            if (epoch != token) return@launch
+            if (tape == null) { log("TAPE_STARVED", "active"); fallback(index, targetMs); return@launch }
+            val frame = (targetMs * 48).coerceIn(0, tape.frames)
+            val start = runCatching {
+                withContext(serial) {
+                    if (epoch != token) return@withContext -1L
+                    val out = output ?: EngineOutput(dsp) { error ->
+                        scope.launch { log("OUTPUT_FAILURE", error.toString()); pause() }
+                    }.also { output = it }
+                    out.move(tape, frame, skip)
+                }
+            }.getOrElse { log("OUTPUT_FAILURE", it.toString()); -1L }
+            if (epoch != token) return@launch
+            if (start < 0) { fallback(index, targetMs); return@launch }
+            active = tape
+            entry.frames = tape.frames
+            base = start - frame
+            since = start
+            state = Player.STATE_READY
+            output?.volume = gain
+            syncPlay()
+            invalidateState()
+            log(if (skip) "USER_SKIP" else "USER_SEEK", "source=$frame")
+            stage()
+        }
+    }
+
+    private fun stage() {
+        if (active == null || committed || closed) return
+        val token = epoch
+        val old = generation
+        val gen = ++generation
+        val next = items.getOrNull(nextIndex())
+        successor = next
+        incoming = null
+        armed = false
+        preparing = false
+        anchor = null
+        attempt = EngineStep.UPGRADE
+        val out = output ?: return
+        scope.launch {
+            withContext(serial) { NativeEngine.withdraw(out.handle, old) }
+            if (gen != generation || next == null) return@launch
+            val b = decode(next, token, gen)
+            if (gen != generation) return@launch
+            if (b == null || !withContext(serial) { gen == generation && NativeEngine.next(out.handle, b.path, 0) }) {
+                if (gen == generation) {
+                    attempt = EngineStep.EXO_BOUNDARY
+                    log("TAPE_STARVED", "incoming")
+                }
+                return@launch
+            }
+            if (gen != generation) return@launch
+            next.frames = b.frames
+            incoming = b
+            invalidateState()
+            plan()
+        }
+    }
+
+    private fun plan() {
+        val a = active ?: return
+        val b = incoming ?: return
+        val out = output ?: return
+        val prep = controller.enginePreparer() ?: return
+        val gen = generation
+        val request = controller.engineRequest(this)?.copy(machineGeneration = gen, sampleRate = 48000) ?: return
+        if (request.outTrack.id != a.id || request.inTrack.id != b.id) return
+        preparing = true
+        val prior = terminal
+        val origin = base
+        val initial = attempt
+        val seed = anchor
+        scope.launch {
+            val (step, selected) = withContext(Dispatchers.Default) {
+                var current = initial
+                var target = seed
+                while (gen == generation && current != EngineStep.GAPLESS) {
+                    val session = runCatching {
+                        prep.engineSession(request, a, b, prior, current, target, { target = it }) { gen != generation }
+                    }.onFailure { android.util.Log.w("Engine", "Prepare $current", it) }.getOrNull()
+                    if (session != null) {
+                        try {
+                            val sent = withContext(serial) {
+                                if (gen != generation) return@withContext false
+                                val renderer = session.renderer.takeForEngine()
+                                renderer != 0L && NativeEngine.arm(out.handle, renderer, target?.planId.orEmpty(),
+                                    gen, origin, session.handoverMixSec, session.handoverTrack, a.path, b.path)
+                            }
+                            if (sent) break
+                        } finally { session.close() }
+                    }
+                    current = MixMachine.engineStep(true, null, current)
+                }
+                current to target
+            }
+            if (gen != generation) return@launch
+            anchor = selected
+            attempt = step
+            preparing = false
+            if (step == EngineStep.GAPLESS) log("GAPLESS_READY")
+        }
+    }
+
+    private fun onEvent(v: LongArray, info: String) {
+        val name = NAMES[v[0].toInt()]
+        log(name, "fingerprint=$info kind=$attempt origin=${v[3]} horizon=${v[4]} FAC=${v[5]} " +
+            "source=${v[6]} terminal=${v.drop(7)}", v[1], v[2].takeIf { it != 0L } ?: generation)
+        when (name) {
+            "SCRIPT_ARMED" -> armed = true
+            "SWAP_REFUSED" -> if (v[2] == generation && !committed && !armed) {
+                attempt = MixMachine.engineStep(true, null, attempt)
+                plan()
+            }
+            "SCRIPT_COMMITTED" -> committed = true
+            "HANDOVER", "GAPLESS_BOUNDARY", "QUEUE_ENDED" -> boundary = v
+        }
+    }
+
+    private fun cross(v: LongArray) {
+        boundary = null
+        val next = nextIndex()
+        if (next < 0) {
+            targetMs = position()
+            state = Player.STATE_ENDED
+            focus.release()
+            syncPlay()
+            invalidateState()
+            return
+        }
+        val b = incoming
+        val handover = v[0] == 5L
+        if (b == null || v[0] == 8L || !enabled()) {
+            output?.playing = false
+            fallback(next, if (handover) v[7] / 48 else 0)
+            return
+        }
+        committed = false
+        armed = false
+        active = b
+        terminal = if (handover) TerminalHandoffState(v[7], v[8], v[9], v[10], v[11], v[12]) else null
+        base = v[1] - if (handover) v[7] else v[6]
+        index = items.indexOf(successor).takeIf { it >= 0 } ?: next
+        positionEvent = Player.DISCONTINUITY_REASON_AUTO_TRANSITION
+        invalidateState()
+        stage()
+    }
+
+    override fun getState(): State {
+        val builder = State.Builder().setAvailableCommands(commands)
+            .setPlaylist(items.map { e -> MediaItemData.Builder(e).setMediaItem(e.item).setIsSeekable(true)
+                .setDurationUs(if (e.frames > 0) e.frames * 1000 / 48 else e.item.mediaMetadata.durationMs?.times(1000) ?: C.TIME_UNSET)
+                .build() })
+            .setCurrentMediaItemIndex(index).setContentPositionMs { position() }
+            .setPlayWhenReady(play, intentReason).setPlaybackState(state).setRepeatMode(repeat)
+            .setShuffleModeEnabled(shuffle).setVolume(gain)
+        positionEvent?.let { builder.setPositionDiscontinuity(it, position()); positionEvent = null }
+        return builder.build()
+    }
+    private fun done(): ListenableFuture<*> = Futures.immediateVoidFuture()
+    override fun handleSetPlayWhenReady(playWhenReady: Boolean): ListenableFuture<*> {
+        play = playWhenReady
+        intentReason = Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST
+        if (!play) focus.release()
+        syncPlay()
+        return done()
+    }
+    override fun handlePrepare(): ListenableFuture<*> {
+        if (state == Player.STATE_IDLE) move(index, targetMs, false)
+        return done()
+    }
+    override fun handleSetVolume(volume: Float): ListenableFuture<*> {
+        gain = volume
+        output?.volume = volume
+        return done()
+    }
+    override fun handleSetRepeatMode(repeatMode: Int): ListenableFuture<*> {
+        repeat = repeatMode
+        stage()
+        return done()
+    }
+    override fun handleSetShuffleModeEnabled(enabled: Boolean): ListenableFuture<*> {
+        shuffle = enabled // SessionPlayer owns physical queue order.
+        return done()
+    }
+    override fun handleSeek(mediaItemIndex: Int, positionMs: Long, seekCommand: Int): ListenableFuture<*> {
+        positionEvent = Player.DISCONTINUITY_REASON_SEEK
+        move(mediaItemIndex, positionMs, mediaItemIndex != index && committed)
+        return done()
+    }
+    override fun handleSetMediaItems(mediaItems: List<MediaItem>, startIndex: Int, startPositionMs: Long): ListenableFuture<*> {
+        items.clear()
+        items.addAll(mediaItems.map { Entry(it) })
+        move(startIndex, startPositionMs, committed)
+        return done()
+    }
+    private fun edit(change: () -> Unit): ListenableFuture<*> {
+        val current = items.getOrNull(index)
+        change()
+        val now = items.indexOf(current)
+        if (now < 0) move(index, 0, committed) else {
+            index = now
+            if (successor !== items.getOrNull(nextIndex())) {
+                if (committed) move(index, position(), true) else stage()
+            }
+        }
+        return done()
+    }
+    override fun handleAddMediaItems(index: Int, mediaItems: List<MediaItem>) = edit {
+        items.addAll(index, mediaItems.map { Entry(it) })
+    }
+    override fun handleMoveMediaItems(fromIndex: Int, toIndex: Int, newIndex: Int) = edit {
+        val moved = items.subList(fromIndex, toIndex).toList()
+        items.subList(fromIndex, toIndex).clear()
+        items.addAll(newIndex, moved)
+    }
+    override fun handleReplaceMediaItems(fromIndex: Int, toIndex: Int, mediaItems: List<MediaItem>) = edit {
+        items.subList(fromIndex, toIndex).clear()
+        items.addAll(fromIndex, mediaItems.map { Entry(it) })
+    }
+    override fun handleRemoveMediaItems(fromIndex: Int, toIndex: Int) = edit { items.subList(fromIndex, toIndex).clear() }
+    override fun handleStop(): ListenableFuture<*> {
+        epoch++
+        generation++
+        targetMs = position()
+        state = Player.STATE_IDLE
+        active = null
+        syncPlay()
+        focus.release()
+        scope.launch(serial) { output?.halt() }
+        return done()
+    }
+    override fun handleRelease(): ListenableFuture<*> {
+        closed = true
+        epoch++
+        generation++
+        output?.playing = false
+        focus.release()
+        scope.cancel()
+        serial.executor.execute { output?.close(); serial.close() }
+        return done()
+    }
+    private companion object {
+        const val LATENCY = 144L // 3 ms at the fixed engine rate
+        val NAMES = listOf("SCRIPT_ARMED", "SWAP_REFUSED", "SCRIPT_COMMITTED", "SCRIPT_STARTED",
+            "FIRST_IN_AUDIBLE", "HANDOVER", "SCRIPT_ENDED", "DECK_ROLES_SWAPPED", "QUEUE_ENDED", "GAPLESS_BOUNDARY", "TAPE_STARVED")
+    }
+}
