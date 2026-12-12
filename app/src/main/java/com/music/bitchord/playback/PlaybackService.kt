@@ -10453,24 +10453,21 @@ class PlaybackService : MediaLibraryService() {
             mediaSession: MediaSession,
             controller: MediaSession.ControllerInfo,
         ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> = scope.future(Dispatchers.IO) {
-            // 1. If player currently holds items in its queue, resume from it
-            val activePlayer = player
-            if (activePlayer != null && activePlayer.mediaItemCount > 0) {
-                // A head unit gets the same bounded window used for queue
-                // restoration, not a multi-megabyte Binder payload of thousands
-                // of fully-described MediaItems.
+            // Capture a single, bounded queue window on the session player's
+            // application looper. Don't hold a deck across a handoff or do any
+            // of the fallback library/network lookups on the main thread.
+            withContext(Dispatchers.Main.immediate) {
+                val activePlayer = mediaSession.player
                 val count = activePlayer.mediaItemCount
+                if (count == 0) return@withContext null
                 val currentIndex = activePlayer.currentMediaItemIndex.coerceIn(0, count - 1)
                 val window = LastPlayed.window(count, currentIndex)
-                val currentItems = window.map { activePlayer.getMediaItemAt(it) }
-                val startIndex = currentIndex - window.first
-                val startPositionMs = activePlayer.currentPosition.coerceAtLeast(0L)
-                return@future MediaSession.MediaItemsWithStartPosition(
-                    ImmutableList.copyOf(currentItems),
-                    startIndex,
-                    startPositionMs,
+                MediaSession.MediaItemsWithStartPosition(
+                    ImmutableList.copyOf(window.map { activePlayer.getMediaItemAt(it) }),
+                    currentIndex - window.first,
+                    activePlayer.currentPosition.coerceAtLeast(0L),
                 )
-            }
+            }?.let { return@future it }
 
             // 2. Fallback to local downloaded songs (offline-ready). Capped, as is
             // the device library below: this answers a headset's play button
