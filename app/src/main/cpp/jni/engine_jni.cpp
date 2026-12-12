@@ -41,32 +41,32 @@ JNIEXPORT jboolean JNICALL ENGINE(evict)(JNIEnv* env, jobject, jstring path) {
   close(fd);
   return ok;
 }
-JNIEXPORT jlong JNICALL ENGINE(move)(JNIEnv* env, jobject, jlong h, jstring path, jlong source, jboolean skip) {
+JNIEXPORT jlong JNICALL ENGINE(move)(JNIEnv* env, jobject, jlong h, jstring path, jlong source, jboolean skip, jfloat gain) {
   auto& s = stream(h);
   auto t = tape(env, path);
   if (!t) return -1;
-  s.requestMove(t, source, skip);
+  s.requestMove(t, source, skip, gain);
   if (!s.flushMove()) return -1;
   EngineEvent stale;
   while (s.engine.popEvent(stale)) {}
   s.stop.store(false);
   return s.played.load();
 }
-JNIEXPORT jboolean JNICALL ENGINE(next)(JNIEnv* env, jobject, jlong h, jstring path, jlong source) {
+JNIEXPORT jboolean JNICALL ENGINE(next)(JNIEnv* env, jobject, jlong h, jstring path, jlong source, jfloat gain) {
   auto t = tape(env, path);
-  return t && stream(h).engine.loadNextDeck(t, source);
+  return t && stream(h).engine.loadNextDeck(t, source, gain);
 }
 JNIEXPORT jboolean JNICALL ENGINE(withdraw)(JNIEnv*, jobject, jlong h, jlong generation) {
   return stream(h).engine.withdrawScript(generation);
 }
 JNIEXPORT jboolean JNICALL ENGINE(arm)(JNIEnv* env, jobject, jlong h, jlong renderer, jstring id,
-    jlong gen, jlong base, jdouble handover, jdouble incoming, jstring a, jstring b) {
+    jlong gen, jlong base, jdouble handover, jdouble incoming, jstring a, jstring b, jfloat outGain, jfloat inGain) {
   // Ownership is unconditional, including stale-generation and invalid-tape failures.
   std::unique_ptr<Renderer> r(reinterpret_cast<Renderer*>(renderer));
   try {
     std::string error;
     auto ps = prepareContinuousScript(std::move(r), text(env,id), gen, 0, handover, incoming,
-                                      tape(env,a), tape(env,b), error);
+                                      tape(env,a), tape(env,b), error, outGain, inGain);
     if (!ps) return false;
     ps->originEngineFrame = base + ps->outStartSourceFrame;
     ps->horizonEngineFrame += ps->originEngineFrame;

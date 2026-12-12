@@ -13,6 +13,8 @@ import java.io.File
  */
 object DevOverrides {
     internal var engine: java.lang.ref.WeakReference<com.music.bitchord.playback.engine.EnginePlayer>? = null
+    /** Last engine-entry verdict (entered, refused with the reason, or returned to ExoPlayer), for `engine status`. */
+    @Volatile internal var engineEntry: String = "none"
     @Volatile private var engineOverride: Boolean? = null
     val engineAutomix get() = BuildConfig.DEBUG && (engineOverride ?: snapshot().engineAutomix)
     internal fun setEngine(enabled: Boolean) { if (BuildConfig.DEBUG) engineOverride = enabled }

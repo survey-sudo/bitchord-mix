@@ -89,9 +89,10 @@ internal class EngineOutput(private val dsp: DspChain, private val failed: (Thro
     private val capture = FloatArray(30 * 48000 * 2)
     @Volatile private var written = 0L
 
-    fun move(tape: Tape, frame: Long, skip: Boolean): Long {
+    /** [gain] is the track's loudness-normalization gain, the one the ExoPlayer path applies. */
+    fun move(tape: Tape, frame: Long, skip: Boolean, gain: Float): Long {
         halt()
-        val start = NativeEngine.move(handle, tape.path, frame, skip)
+        val start = NativeEngine.move(handle, tape.path, frame, skip, gain)
         check(start >= 0) { "Tape move rejected" }
         head = start
         source = frame
@@ -132,12 +133,16 @@ internal class EngineOutput(private val dsp: DspChain, private val failed: (Thro
         var cursor = start
         var last = 0L
         var running = false
+        // A device that has already taken data and was only paused restarts here. A fresh or
+        // rebuilt one starts after its first accepted write, so it never counts a startup underrun.
+        var primed = false
         var gain = -1f
         var routedId = 0
         var drops = 0
         var dead = false
-        while (!stopping) {
-            if (running && !playing && !dead) { device.pause(); running = false }
+        // Publish what the device has actually played. Everything that maps the playback head to a
+        // source position (skips, seeks, route rewrites, the next handover) reads what this stored.
+        fun account() {
             val low = device.playbackHeadPosition.toLong() and 0xffffffffL
             if (low < last && last - low > 0x80000000L) base += 0x100000000L
             last = low
@@ -145,6 +150,12 @@ internal class EngineOutput(private val dsp: DspChain, private val failed: (Thro
             source = NativeEngine.advance(handle, played)
             incoming = NativeEngine.incoming(handle)
             head = played
+        }
+        while (!stopping) {
+            if (running && !playing && !dead) { device.pause(); running = false }
+            // A paused device with a full buffer accepts no write, so resume cannot wait for one.
+            if (primed && playing && !running && !dead) { device.play(); running = true }
+            account()
             val count = device.underrunCount
             if (count > drops) underruns += count - drops
             drops = count
@@ -161,6 +172,7 @@ internal class EngineOutput(private val dsp: DspChain, private val failed: (Thro
                     last = 0
                     drops = 0
                     running = false
+                    primed = false
                     gain = -1f
                     dead = false
                     routes++
@@ -175,7 +187,10 @@ internal class EngineOutput(private val dsp: DspChain, private val failed: (Thro
                 val offset = (cursor * 2 % capture.size).toInt()
                 block.samples.copyInto(capture, offset, 0, n * 2)
                 block.reset(n)
-                dsp.process(block, holdMixLimiter = true)
+                // Normalization is applied per deck inside the engine and the native true-peak limiter
+                // already sits in front of this chain, so the end-of-chain limiter stays off unless
+                // EQ, spatial or transition filtering needs it (the same rule as the ExoPlayer path).
+                dsp.process(block, holdMixLimiter = false)
                 block.samples.copyInto(pending, (cursor * 2 % pending.size).toInt(), 0, n * 2)
                 written += n
             }
@@ -188,11 +203,24 @@ internal class EngineOutput(private val dsp: DspChain, private val failed: (Thro
                 sent == 0 -> Thread.sleep(2)
                 else -> {
                     cursor += sent / 2
+                    primed = true
                     if (!running) { device.play(); running = true }
                 }
             }
         }
-        if (running) device.pause()
+        if (!dead) {
+            if (running) device.pause()
+            // The device keeps consuming for a few ms after pause(), so the read above is stale and
+            // the next flush would crossfade from a point already heard and replay it. Wait until the
+            // head holds still (two reads 5 ms apart agree; bounded) and account for the rest.
+            var previous = -1L
+            for (i in 0 until 20) {
+                account()
+                if (head == previous) break
+                previous = head
+                Thread.sleep(5)
+            }
+        }
     }
 
     fun capture(file: File, since: Long): Long {

@@ -17,6 +17,9 @@ namespace bitchord::loopmix {
 
 namespace {
 constexpr float kHalfPi = 1.5707963267948966f;
+// PrecisionAudioSink HANDOVER_SECONDS / HANDOVER_GAIN_GLIDE_SECONDS.
+constexpr double kHandoverHoldSec = 0.025;
+constexpr double kHandoverGlideSec = 2.0;
 constexpr int kMaxBlockFrames = 1024;
 std::string_view tapeId(const TapeSource* tape) { return tape ? std::string_view(tape->id()) : std::string_view{}; }
 template<size_t N> void copyText(char (&dst)[N], std::string_view src) {
@@ -206,6 +209,17 @@ void ContinuousEngine::release(Resource* resource) {
   }
 }
 
+float ContinuousEngine::soloGain(DeckSlot& d, int64_t frame) {
+  if (!d.glide) return d.gain;
+  const int64_t into = frame - d.glideStart;
+  if (into <= 0) return d.gain;
+  if (into >= d.glideLen) { d.glide = false; d.gain = d.glideTo; return d.gain; }
+  const double position = double(into) / double(d.glideLen);
+  const double eased = position * position * (3.0 - 2.0 * position);
+  d.gain = float(d.glideFrom + (d.glideTo - d.glideFrom) * eased);
+  return d.gain;
+}
+
 void ContinuousEngine::clearDeck(DeckSlot& deck) {
   release(deck.owner);
   deck = {};
@@ -267,7 +281,7 @@ void ContinuousEngine::applyCommands() {
 std::shared_ptr<PreparedScript> prepareContinuousScript(std::unique_ptr<Renderer> renderer,
     const std::string& id, int64_t generation, int64_t origin, double handoverSec,
     double handoverTrackSec, std::shared_ptr<TapeSource> out, std::shared_ptr<TapeSource> in,
-    std::string& error) {
+    std::string& error, float outGain, float inGain) {
   if (!renderer || !out || !in || !renderer->setExternalLimiter(true)) {
     error = "continuous renderer requires the club bus and two tapes"; return {};
   }
@@ -277,6 +291,8 @@ std::shared_ptr<PreparedScript> prepareContinuousScript(std::unique_ptr<Renderer
     error = "invalid continuous renderer timing"; return {};
   }
   auto script = std::make_shared<PreparedScript>();
+  script->outGain = outGain;
+  script->inGain = inGain;
   script->scriptId = id; script->generation = generation; script->originEngineFrame = origin;
   script->horizonEngineFrame = origin - rate * 35 / 100;
   script->handoverMixFrame = int64_t(std::llround(handoverSec * rate));
@@ -410,7 +426,16 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
           decks_[nextDeck].owner = owner; ++owner->readers;
         }
         decks_[nextDeck].sourceFrame = done->handoverInSourceFrame;
-        decks_[nextDeck].gain = done->inDeckEndGain;
+        decks_[nextDeck].gain = done->outGain * done->inDeckEndGain;
+        if (decks_[nextDeck].gain != done->inGain) {
+          // PrecisionAudioSink.applyIncomingHandoverLevel: the incoming player plays at the mix's
+          // matched level for the 25 ms song<->mix crossing, then spends 2 s returning to its own.
+          // postHandoverTrimGlideSec only shapes the trim value at this instant; it never plays after.
+          auto& d = decks_[nextDeck];
+          d.glide = true; d.glideFrom = d.gain; d.glideTo = done->inGain;
+          d.glideStart = engineFrame_ + int64_t(std::llround(kHandoverHoldSec * sampleRate_));
+          d.glideLen = int64_t(std::llround(kHandoverGlideSec * sampleRate_));
+        }
         // Release outgoing deck slot.
         clearDeck(decks_[activeDeck_]);
         activeDeck_ = nextDeck;
@@ -466,7 +491,10 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
       }
 
       // Optional 10 ms complementary unity -> script crossfade at origin if outgoing deck uses stretch.
-      const bool doOriginFade = runningScript_->outUsesStretch && localFrame < joinFadeFrames_;
+      // The fade also covers a solo deck still settling its level: otherwise the script's own level
+      // would step in under it.
+      const bool doOriginFade = (runningScript_->outUsesStretch || decks_[activeDeck_].glide) &&
+                                localFrame < joinFadeFrames_;
       DeckSlot& outDeck = decks_[activeDeck_];
       for (int i = 0; i < sub; ++i) {
         if (incomingFrames) {
@@ -479,14 +507,15 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
           sourceFrames[offset + i] = int64_t(std::llround(deck.trackSecondsAt(
               deck.playbackPosition(localFrame + i), sampleRate_) * sampleRate_));
         }
-        float preL = scriptBuf_[static_cast<size_t>(i) * 2];
-        float preR = scriptBuf_[static_cast<size_t>(i) * 2 + 1];
+        float preL = scriptBuf_[static_cast<size_t>(i) * 2] * runningScript_->outGain;
+        float preR = scriptBuf_[static_cast<size_t>(i) * 2 + 1] * runningScript_->outGain;
         if (doOriginFade && (localFrame + i) < joinFadeFrames_ && outDeck.tape) {
           float soloL = 0.f, soloR = 0.f;
           bool starved = false;
           outDeck.tape->readFrame(outDeck.sourceFrame, soloL, soloR, starved);
-          soloL *= outDeck.gain;
-          soloR *= outDeck.gain;
+          const float soloLevel = soloGain(outDeck, engineFrame_ + i);
+          soloL *= soloLevel;
+          soloR *= soloLevel;
           const float u = static_cast<float>(localFrame + i) / static_cast<float>(joinFadeFrames_);
           const float wSolo = std::cos(u * kHalfPi);
           const float wScript = std::sin(u * kHalfPi);
@@ -561,8 +590,9 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
       if (sourceFrames) sourceFrames[offset + i] = cur.sourceFrame;
       float preL = 0.f, preR = 0.f;
       cur.tape->readFrame(cur.sourceFrame, preL, preR, starvedBlock);
-      preL *= cur.gain;
-      preR *= cur.gain;
+      const float gain = soloGain(cur, engineFrame_ + i);
+      preL *= gain;
+      preR *= gain;
       cur.sourceFrame++;
 
       if (i < fadeSub) {
@@ -570,8 +600,8 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
         const float u = static_cast<float>(doneF) / static_cast<float>(postScriptFadeTotal_);
         const float wScript = std::cos(u * kHalfPi);
         const float wSolo = std::sin(u * kHalfPi);
-        preL = wScript * scriptBuf_[static_cast<size_t>(i) * 2] + wSolo * preL;
-        preR = wScript * scriptBuf_[static_cast<size_t>(i) * 2 + 1] + wSolo * preR;
+        preL = wScript * (scriptBuf_[static_cast<size_t>(i) * 2] * fadingOutScript_->outGain) + wSolo * preL;
+        preR = wScript * (scriptBuf_[static_cast<size_t>(i) * 2 + 1] * fadingOutScript_->outGain) + wSolo * preR;
         postScriptFadeRemaining_--;
         if (postScriptFadeRemaining_ == 0) {
           fadingOutScript_ = nullptr; release(fadingOwner_); fadingOwner_ = nullptr;

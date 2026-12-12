@@ -5,11 +5,11 @@ internal object NativeEngine {
     external fun create(): Long
     external fun destroy(handle: Long)
     external fun evict(path: String): Boolean
-    external fun move(handle: Long, path: String, source: Long, skip: Boolean): Long
-    external fun next(handle: Long, path: String, source: Long): Boolean
+    external fun move(handle: Long, path: String, source: Long, skip: Boolean, gain: Float): Long
+    external fun next(handle: Long, path: String, source: Long, gain: Float): Boolean
     external fun withdraw(handle: Long, generation: Long): Boolean
     external fun arm(handle: Long, renderer: Long, id: String, generation: Long, base: Long,
-                     handover: Double, incoming: Double, a: String, b: String): Boolean
+                     handover: Double, incoming: Double, a: String, b: String, outGain: Float, inGain: Float): Boolean
     external fun stop(handle: Long)
     external fun run(handle: Long)
     external fun incoming(handle: Long): Long

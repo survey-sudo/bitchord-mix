@@ -2,6 +2,7 @@ package com.music.bitchord.playback.engine
 
 import android.content.Context
 import android.os.Looper
+import android.os.SystemClock
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -32,8 +33,12 @@ internal class EnginePlayer(
     private val controller: CrossfadeController,
     private val dsp: DspChain,
     private val telemetry: TelemetryV3Writer?,
+    /** Linear loudness-normalization gain for a track: the figure the ExoPlayer path's LoudnessProcessor reads. */
+    private val loudness: (String) -> Float,
     private val enabled: () -> Boolean,
-    private val fallback: (Int, Long) -> Unit,
+    /** Hand playback back to ExoPlayer at (index, positionMs). The id, if any, is an item whose tape
+     * could not be produced, so the service stops offering it to the engine. */
+    private val fallback: (Int, Long, String?) -> Unit,
 ) : SimpleBasePlayer(Looper.getMainLooper()) {
     private class Entry(val item: MediaItem, var frames: Long = 0)
     private val items = mutableListOf<Entry>()
@@ -131,9 +136,23 @@ internal class EnginePlayer(
         repeat == Player.REPEAT_MODE_ALL -> 0
         else -> -1
     }
+    // A skip or seek keeps the old audio sounding while the new tape is looked up, so the
+    // output's own 30/60 ms crossfade has something to fade out. Bounded: if the tape is not
+    // ready by [holdUntil] the output pauses rather than run its ring dry.
+    private var holding = false
+    private var holdUntil = 0L
     private fun syncPlay() {
         if (play && state == Player.STATE_READY && !focus.acquire()) play = false
-        output?.playing = play && state == Player.STATE_READY
+        output?.playing = play && (state == Player.STATE_READY || holding)
+    }
+    private fun hold(token: Long) {
+        if (output?.playing != true) { holding = false; return }
+        if (!holding) { holding = true; holdUntil = SystemClock.uptimeMillis() + HOLD_MS }
+        val wait = holdUntil - SystemClock.uptimeMillis()
+        scope.launch {
+            delay(wait.coerceAtLeast(0))
+            if (holding && SystemClock.uptimeMillis() >= holdUntil) { holding = false; syncPlay() }
+        }
     }
     private fun log(name: String, detail: String = "", frame: Long = output?.head ?: 0, gen: Long = generation) {
         val a = items.getOrNull(index)?.item?.mediaId
@@ -160,8 +179,7 @@ internal class EnginePlayer(
     private suspend fun decode(entry: Entry, token: Long, gen: Long? = null): Tape? = withContext(decode) {
         val item = entry.item
         val uri = item.localConfiguration?.uri ?: return@withContext null
-        val duration = item.mediaMetadata.durationMs?.takeIf { it > 0 }?.div(1000.0)
-            ?: runCatching { uri.getQueryParameter("d")?.toDoubleOrNull() }.getOrNull() ?: 0.0
+        val duration = tapeDurationSeconds(item)
         withContext(Dispatchers.Main) { analyzer.request(item.mediaId, uri, duration) }
         runCatching { store.get(item.mediaId, uri, duration) {
             epoch != token || (gen != null && gen != generation)
@@ -180,6 +198,7 @@ internal class EnginePlayer(
         successor = null
         incoming = null
         state = if (items.isEmpty()) Player.STATE_IDLE else Player.STATE_BUFFERING
+        if (items.isEmpty()) holding = false else hold(token)
         syncPlay()
         if (items.isEmpty()) { focus.release(); return }
         val entry = items[index]
@@ -189,23 +208,25 @@ internal class EnginePlayer(
             if (epoch != token) return@launch
             val tape = decode(entry, token)
             if (epoch != token) return@launch
-            if (tape == null) { log("TAPE_STARVED", "active"); fallback(index, targetMs); return@launch }
+            if (tape == null) { holding = false; log("TAPE_STARVED", "active"); fallback(index, targetMs, entry.item.mediaId); return@launch }
             val frame = (exactFrame ?: (targetMs * 48)).coerceIn(0, tape.frames)
             val start = runCatching {
                 withContext(serial) {
                     if (epoch != token) return@withContext -1L
                     val out = output ?: EngineOutput(dsp) { error ->
-                        scope.launch { log("ENGINE_ERROR", error.toString()); pause() }
+                        // The writer thread is gone, so pausing would leave a zombie player.
+                        scope.launch { log("ENGINE_ERROR", error.toString()); fallback(index, position(), null) }
                     }.also { output = it }
-                    out.move(tape, frame, skip)
+                    out.move(tape, frame, skip, loudness(entry.item.mediaId))
                 }
             }.getOrElse { log("ENGINE_ERROR", it.toString()); -1L }
             if (epoch != token) return@launch
-            if (start < 0) { fallback(index, targetMs); return@launch }
+            if (start < 0) { holding = false; fallback(index, targetMs, entry.item.mediaId); return@launch }
             active = tape
             entry.frames = tape.frames
             base = start - frame
             since = start
+            holding = false
             state = Player.STATE_READY
             output?.volume = gain
             syncPlay()
@@ -234,7 +255,7 @@ internal class EnginePlayer(
             if (gen != generation || next == null) return@launch
             val b = decode(next, token, gen)
             if (gen != generation) return@launch
-            if (b == null || !withContext(serial) { gen == generation && NativeEngine.next(out.handle, b.path, 0) }) {
+            if (b == null || !withContext(serial) { gen == generation && NativeEngine.next(out.handle, b.path, 0, loudness(next.item.mediaId)) }) {
                 if (gen == generation) {
                     attempt = EngineStep.EXO_BOUNDARY
                     log("TAPE_STARVED", "incoming")
@@ -277,7 +298,7 @@ internal class EnginePlayer(
                                 if (gen != generation) return@withContext false
                                 val renderer = session.renderer.takeForEngine()
                                 renderer != 0L && NativeEngine.arm(out.handle, renderer, target?.planId.orEmpty(),
-                                    gen, origin, session.handoverMixSec, session.handoverTrack, a.path, b.path)
+                                    gen, origin, session.handoverMixSec, session.handoverTrack, a.path, b.path, loudness(a.id), loudness(b.id))
                             }
                             if (sent) break
                         } finally { session.close() }
@@ -326,7 +347,7 @@ internal class EnginePlayer(
         val handover = v[0] == 5L
         if (b == null || v[0] == 8L || !enabled()) {
             output?.playing = false
-            fallback(next, if (handover) v[7] / 48 else 0)
+            fallback(next, if (handover) v[7] / 48 else 0, items.getOrNull(next)?.item?.mediaId.takeIf { enabled() })
             return
         }
         committed = false
@@ -432,6 +453,7 @@ internal class EnginePlayer(
         targetMs = position()
         state = Player.STATE_IDLE
         active = null
+        holding = false
         syncPlay()
         focus.release()
         scope.launch(serial) { output?.halt() }
@@ -441,6 +463,7 @@ internal class EnginePlayer(
         closed = true
         epoch++
         generation++
+        holding = false
         output?.playing = false
         focus.release()
         scope.cancel()
@@ -449,6 +472,7 @@ internal class EnginePlayer(
     }
     private companion object {
         const val LATENCY = 144L // 3 ms at the fixed engine rate
+        const val HOLD_MS = 120L
         val NAMES = listOf("SCRIPT_ARMED", "SWAP_REFUSED", "SCRIPT_COMMITTED", "SCRIPT_STARTED",
             "FIRST_IN_AUDIBLE", "HANDOVER", "SCRIPT_ENDED", "DECK_ROLES_SWAPPED", "QUEUE_ENDED", "GAPLESS_BOUNDARY", "TAPE_STARVED")
     }

@@ -1,6 +1,7 @@
 package com.music.bitchord.playback.engine
 
 import android.net.Uri
+import androidx.media3.common.MediaItem
 import com.music.bitchord.playback.loopmix.LoopRegion
 import com.music.bitchord.playback.smart.AudioDecoder
 import com.music.bitchord.playback.smart.MelSpectrogram
@@ -38,6 +39,7 @@ internal class TapeStore(cache: File, private val analyzer: TrackAnalyzer) {
 
     fun get(id: String, uri: Uri, duration: Double, abort: () -> Boolean): Tape? {
         if (abort()) return null
+        sweepPartials(dir)
         val asset = analyzer.loopAssetVersion(id, uri) ?: return null
         val copy = analyzer.tapeCopy(id, uri, duration) ?: return null
         val key = MessageDigest.getInstance("SHA-256").digest("v1:AudioDecoder1:48000:$id:$asset:${copy.key}".toByteArray())
@@ -71,6 +73,18 @@ internal class TapeStore(cache: File, private val analyzer: TrackAnalyzer) {
         }
         target.setLastModified(System.currentTimeMillis())
         return Tape(id, target.path, asset, (target.length() - 4096) / 8)
+    }
+
+    private companion object {
+        private var swept = false
+
+        /** First use in this process: no decode of ours can be running yet, so every `.part` is
+         * left over from a crash and would otherwise count against the cap forever. */
+        @Synchronized fun sweepPartials(dir: File) {
+            if (swept) return
+            swept = true
+            dir.listFiles { file -> file.extension == "part" }?.forEach { it.delete() }
+        }
     }
 
     private fun reserve(bytes: Long, temp: File): Boolean {
@@ -126,4 +140,20 @@ internal class TapeStore(cache: File, private val analyzer: TrackAnalyzer) {
             file.write(bytes.array())
         }
     }
+}
+
+/** Seconds the tape decoder should expect for [item]: its metadata, else the `d` query hint, else unknown. */
+internal fun tapeDurationSeconds(item: MediaItem): Double {
+    val uri = item.localConfiguration?.uri
+    return item.mediaMetadata.durationMs?.takeIf { it > 0 }?.div(1000.0)
+        ?: runCatching { uri?.getQueryParameter("d")?.toDoubleOrNull() }.getOrNull() ?: 0.0
+}
+
+/** Why a tape cannot be produced for [item] now, or null when it can: a local file or a completely
+ * cached rendition. Blocking (hashes and cache lookups): call off the main thread. */
+internal fun TrackAnalyzer.tapeRefusal(item: MediaItem): String? {
+    val uri = item.localConfiguration?.uri ?: return "no_uri"
+    if (loopAssetVersion(item.mediaId, uri) == null) return "no_asset_version"
+    if (tapeCopy(item.mediaId, uri, tapeDurationSeconds(item)) == null) return "no_complete_source"
+    return null
 }
