@@ -654,6 +654,7 @@ class Renderer {
   /** 4x oversampled true-peak detection with 3 ms of lookahead. */
   void setTruePeak(bool on) { truePeakExplicit_ = on; }
   /** Bypass internal vc108 limiter when hosted inside ContinuousEngine's persistent bus limiter. */
+  float matchedIncomingGain(double time) const;
   bool setExternalLimiter(bool enabled) {
     if (enabled && !clubConfigured()) return false;
     externalLimiter_ = enabled; return true;

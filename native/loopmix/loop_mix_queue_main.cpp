@@ -83,19 +83,6 @@ bool writeWavStereo16(const std::string& path, const std::vector<float>& samples
 using render_script::JsonParser;
 using render_script::JsonVal;
 
-bool deckUsesStretch(const render_script::CanonicalDeckSetup& setup) {
-  if (setup.knotFrames.size() < 2) return false;
-  for (size_t i = 1; i < setup.knotFrames.size(); ++i) {
-    const double df = setup.knotFrames[i] - setup.knotFrames[i - 1];
-    const double dp = setup.knotPositions[i] - setup.knotPositions[i - 1];
-    if (df > 1.0) {
-      const double rate = dp / df;
-      if (std::abs(rate - 1.0) > 1e-4) return true;
-    }
-  }
-  return false;
-}
-
 std::shared_ptr<PreparedScript> prepareScriptFromTapes(
     const std::string& scriptPath,
     int sr,
@@ -188,51 +175,9 @@ std::shared_ptr<PreparedScript> prepareScriptFromTapes(
   }
   render_script::installCanonicalFx(*r, root);
   r->prepare();
-  // Prime stretcher/DSP preroll [firstFrame(), 0) in uniform 1024-frame blocks off the render thread,
-  // preserving any [0, tail) samples from the block crossing frame 0 so block phase matches loopmix_ab.
-  std::vector<float> primedHead;
-  int primedHeadFrames = 0;
-  const int64_t firstF = r->firstFrame();
-  if (firstF < 0) {
-    std::vector<float> primeBuf(1024 * 2, 0.f);
-    for (int64_t f = firstF; f < 0; f += 1024) {
-      r->render(f, primeBuf.data(), 1024);
-      if (f + 1024 > 0) {
-        const int skip = int(-f);
-        primedHeadFrames = 1024 - skip;
-        primedHead.assign(primeBuf.begin() + skip * 2, primeBuf.end());
-      }
-    }
-  }
-
-  const double handoverMixSec = geometry->numField("handoverMixSec", outSetup.stopAtMixSec);
-  const double handoverTrackSec = geometry->numField("handoverTrackSec", inSetup.regionStartSec);
-  const int64_t handoverMixFrame = int64_t(std::llround(handoverMixSec * sr));
-  const int64_t handoverInSourceFrame = int64_t(std::llround(handoverTrackSec * sr));
-  const int64_t outStartSourceFrame = outRegionStartFrame + int64_t(std::llround(outSetup.knotPositions.front()));
-  const int64_t outEndSourceFrame = outRegionStartFrame + int64_t(std::llround(outSetup.knotPositions.back()));
-  const int64_t inStartSourceFrame = inRegionStartFrame + int64_t(std::llround(inSetup.knotPositions.front()));
-
-  auto ps = std::make_shared<PreparedScript>();
-  ps->scriptId = root.strField("planId", scriptPath);
-  ps->generation = generation;
-  ps->originEngineFrame = originEngineFrame;
-  // Commit horizon: 350 ms before origin (renderAhead 300 ms + 50 ms guard), clamped >= 0.
-  ps->horizonEngineFrame = std::max<int64_t>(0, originEngineFrame - int64_t(sr * 35 / 100));
-  ps->endEngineFrame = originEngineFrame + handoverMixFrame;
-  ps->outStartSourceFrame = outStartSourceFrame;
-  ps->outEndSourceFrame = outEndSourceFrame;
-  ps->inStartSourceFrame = inStartSourceFrame;
-  ps->handoverInSourceFrame = handoverInSourceFrame;
-  ps->handoverMixFrame = handoverMixFrame;
-  ps->outUsesStretch = deckUsesStretch(outSetup);
-  ps->inUsesStretch = deckUsesStretch(inSetup);
-  ps->primedHead = std::move(primedHead);
-  ps->primedHeadFrames = primedHeadFrames;
-  ps->outTape = std::move(outTape);
-  ps->inTape = std::move(inTape);
-  ps->renderer = std::move(r);
-  return ps;
+  return prepareContinuousScript(std::move(r), root.strField("planId", scriptPath), generation,
+      originEngineFrame, geometry->numField("handoverMixSec", outSetup.stopAtMixSec),
+      geometry->numField("handoverTrackSec", inSetup.regionStartSec), outTape, inTape, err);
 }
 
 const char* eventTypeName(EngineEvent::Type t) {
@@ -246,6 +191,7 @@ const char* eventTypeName(EngineEvent::Type t) {
     case EngineEvent::Type::SCRIPT_ENDED: return "SCRIPT_ENDED";
     case EngineEvent::Type::DECK_ROLES_SWAPPED: return "DECK_ROLES_SWAPPED";
     case EngineEvent::Type::GAPLESS_BOUNDARY: return "GAPLESS_BOUNDARY";
+    case EngineEvent::Type::QUEUE_ENDED: return "QUEUE_ENDED";
     case EngineEvent::Type::TAPE_STARVED: return "TAPE_STARVED";
   }
   return "UNKNOWN";

@@ -27,7 +27,7 @@ internal class NativeRendererLifetime(
     private val signal: () -> Unit,
     private val destroy: (Long) -> Unit,
 ) {
-    private val users = AtomicInteger(0)
+    private val users = AtomicLong(0L)
     private val destroyed = AtomicBoolean(false)
     val isOpen: Boolean get() = handle != 0L && users.get() >= 0
 
@@ -35,21 +35,21 @@ internal class NativeRendererLifetime(
         if (handle == 0L) return 0L
         while (true) {
             val current = users.get()
-            if (current < 0 || current == Int.MAX_VALUE) return 0L
+            if (current < 0 || current == Long.MAX_VALUE) return 0L
             if (users.compareAndSet(current, current + 1)) return handle
         }
     }
 
     fun release() {
-        if (users.decrementAndGet() == Int.MIN_VALUE) signal()
+        if (users.decrementAndGet() == Long.MIN_VALUE) signal()
     }
 
     fun retire() {
         while (true) {
             val current = users.get()
             if (current < 0) return
-            if (users.compareAndSet(current, current or Int.MIN_VALUE)) {
-                if (current == 0) signal()
+            if (users.compareAndSet(current, current or Long.MIN_VALUE)) {
+                if (current == 0L) signal()
                 return
             }
         }
@@ -57,10 +57,19 @@ internal class NativeRendererLifetime(
 
     /** Only the retirement worker calls this; never from a JNI user's finally block. */
     fun destroyIfQuiescent(): Boolean {
-        if (users.get() != Int.MIN_VALUE || !destroyed.compareAndSet(false, true)) return false
+        if (users.get() == TRANSFERRED) return true
+        if (users.get() != Long.MIN_VALUE || !destroyed.compareAndSet(false, true)) return false
         if (handle != 0L) destroy(handle)
         return true
     }
+
+    /** A prepared, unborrowed renderer moves to the engine; Kotlin can never acquire it again. */
+    fun take(): Long {
+        if (!users.compareAndSet(0L, TRANSFERRED)) return 0L
+        signal()
+        return handle
+    }
+    private companion object { const val TRANSFERRED = Long.MIN_VALUE + (1L shl 62) }
 }
 
 /** Bounded slots reserve retirement capacity BEFORE native creation; no per-close tasks or threads. */
@@ -175,6 +184,7 @@ class LoopMixRenderer internal constructor(
     @Volatile private var captureConfigurationFrozen = false
 
     val isValid: Boolean get() = readout == null && lifetime.isOpen
+    internal fun takeForEngine(): Long = if (readout == null) lifetime.take() else 0L
 
     /** Inline so render acquires/releases without a lease or capturing-lambda allocation. */
     private inline fun <T> withHandle(ifClosed: T, use: (Long) -> T): T {

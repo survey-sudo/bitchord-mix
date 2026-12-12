@@ -3253,6 +3253,10 @@ float Renderer::clubVocalTrim(int index, double time) const {
   return std::exp2(db * .1660964f);
 }
 
+float Renderer::matchedIncomingGain(double time) const {
+  return decks_[1].level * (clubInputGain(1, time) / kClubHeadroom);
+}
+
 float Renderer::clubInputGain(int index, double time) const {
   const float trim = index == 1 ? std::clamp(vc108Config_.deckBAutoTrimDb, -9.f, 9.f) : 0.f;
   if (trim == 0.f) return kClubHeadroom;

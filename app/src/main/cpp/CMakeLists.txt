@@ -64,7 +64,9 @@ target_link_options(bitchord_analysis PRIVATE "-Wl,-z,max-page-size=16384")
 # host CLI renders for SHA-256 bit-identity.
 add_library(bitchord_loopmix SHARED
     ${BITCHORD_NATIVE_DIR}/loopmix/loop_mix_renderer.cpp
+    ${BITCHORD_NATIVE_DIR}/loopmix/continuous_engine.cpp
     jni/loopmix_jni.cpp
+    jni/engine_jni.cpp
 )
 set_property(TARGET bitchord_loopmix PROPERTY CXX_STANDARD 20)
 set_property(TARGET bitchord_loopmix PROPERTY CXX_STANDARD_REQUIRED ON)

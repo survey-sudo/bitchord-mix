@@ -160,6 +160,11 @@ struct PreparedScript {
   std::unique_ptr<Renderer> renderer;
 };
 
+std::shared_ptr<PreparedScript> prepareContinuousScript(std::unique_ptr<Renderer> renderer,
+    const std::string& id, int64_t generation, int64_t origin, double handoverSec,
+    double handoverTrackSec, std::shared_ptr<TapeSource> out, std::shared_ptr<TapeSource> in,
+    std::string& error);
+
 class ContinuousEngine {
  public:
   explicit ContinuousEngine(int sampleRate = 48000, float ceilingDbtp = -1.0f);
@@ -173,7 +178,7 @@ class ContinuousEngine {
   /** Load initial active deck tape (before rendering starts). */
   void loadActiveDeck(std::shared_ptr<TapeSource> tape, int64_t startSourceFrame = 0, float gain = 1.0f);
   /** Load standby/next deck tape for gapless or script handoff. */
-  void loadNextDeck(std::shared_ptr<TapeSource> tape, int64_t startSourceFrame = 0, float gain = 1.0f);
+  bool loadNextDeck(std::shared_ptr<TapeSource> tape, int64_t startSourceFrame = 0, float gain = 1.0f);
 
   /**
    * Arm a worker-prepared script. Succeeds only if horizon > engineFrame_.
