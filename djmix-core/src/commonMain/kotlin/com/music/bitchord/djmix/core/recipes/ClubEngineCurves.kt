@@ -275,10 +275,12 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
             .filter { it > 0.0 && it < release }.distinct().sorted()
         val points = mutableListOf(0.0 to if (out) 1f else 0f)
         var aOwns = true
+        val smoothSingleSwap = exchanges.size == 1 && technique == DjTechnique.VELVET_BLEND
         for ((index, center) in exchanges.withIndex()) {
             val before = exchanges.getOrNull(index - 1) ?: 0.0
             val after = exchanges.getOrNull(index + 1) ?: release
-            val halfWidth = minOf(beat / 8, (center - before) / 2, (after - center) / 2)
+            val maxHalf = if (smoothSingleSwap) beat * .375 else beat / 8
+            val halfWidth = minOf(maxHalf, (center - before) / 2, (after - center) / 2)
             points += swapPoints(center, 2 * halfWidth / beat, if (out == aOwns) 1f else 0f, if (out == aOwns) 0f else 1f)
             aOwns = !aOwns
         }
