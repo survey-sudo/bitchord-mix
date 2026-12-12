@@ -642,6 +642,8 @@ class Renderer {
   void setLoudnessDropWindow(double exemptStartSec, double exemptEndSec, float dropBumpLu);
   /** 4x oversampled true-peak detection with 3 ms of lookahead. */
   void setTruePeak(bool on) { truePeakExplicit_ = on; }
+  /** Bypass internal vc108 limiter when hosted inside ContinuousEngine's persistent bus limiter. */
+  void setExternalLimiter(bool enabled) { externalLimiter_ = enabled; }
   void setVc105Rack(const vc105::RackConfig& config);
   /** Setup only, before prepare(). vc105 and vc108 are alternative racks. */
   bool setVc108Rack(const Vc108RackSettings& config);
@@ -729,6 +731,7 @@ class Renderer {
   };
   Vc108RackSettings vc108Config_;
   bool vc108Active_ = false;
+  bool externalLimiter_ = false;
   bool probeActive_ = false;
   bool rampActive_ = false;
   double vc108BeatSec_ = .5;

@@ -1334,9 +1334,10 @@ void Renderer::render(int64_t frame, float* interleaved, int frames) {
     if (loudnessOn_ && !vc108Active_) loudnessGuard(frame + offset, chunk);
     if (vc108Active_) {
       for (int i = 0; i < chunk; ++i) {
-        const auto limited = vc108Limiter_.process(vc108::Stereo{mixLeft_[i], mixRight_[i]} * (1.f / kClubHeadroom));
-        mixLeft_[i] = limited.left;
-        mixRight_[i] = limited.right;
+        const auto scaled = vc108::Stereo{mixLeft_[i], mixRight_[i]} * (1.f / kClubHeadroom);
+        const auto out = externalLimiter_ ? scaled : vc108Limiter_.process(scaled);
+        mixLeft_[i] = out.left;
+        mixRight_[i] = out.right;
       }
     } else if (rack_ || truePeakExplicit_ || loudnessOn_) limitTruePeak(chunk);
     else limit(chunk);
