@@ -33,7 +33,11 @@ object TempoBridgePlanner {
         if (gap > MIX_MAX_STRETCH + 1e-9 && (!minGridConfidence.isFinite() || minGridConfidence < MIN_BRIDGE_GRID_CONFIDENCE)) {
             return null
         }
-        val bpm = if (gap < .03 - 1e-9) out else sqrt(out * aligned)
+        val bpm = when {
+            gap < .03 - 1e-9 -> out
+            gap <= MIX_MAX_STRETCH + 1e-9 -> (out + aligned) / 2
+            else -> sqrt(out * aligned)
+        }
         val outRate = bpm / out
         val inRate = bpm / aligned
         if (maxOf(abs(outRate - 1), abs(inRate - 1)) > MIX_MAX_PER_DECK_STRETCH + 1e-9) return null

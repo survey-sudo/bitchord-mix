@@ -173,17 +173,16 @@ class Vc108ChoreographyTest {
     @Test
     fun midpointUsesHalfPercentPerBarAndRespectsUnifiedStretchLimit() {
         val glide = assertNotNull(TempoBridgePlanner.sharedGlide(140.0, 150.0, DjLevel.FESTIVAL))
-        val expected140 = sqrt(140.0 * 150.0)
-        assertEquals(expected140, glide.overlapBpm, 1e-9)
-        assertEquals(expected140 / 140, glide.outgoingRate, 1e-9)
-        assertEquals(expected140 / 150, glide.incomingRate, 1e-9)
+        assertEquals(145.0, glide.overlapBpm)
+        assertEquals(145.0 / 140, glide.outgoingRate, 1e-9)
+        assertEquals(145.0 / 150, glide.incomingRate, 1e-9)
         assertEquals(.005, (glide.outgoingRate - 1) / (glide.approachSeconds / (240.0 / 140)), 1e-9)
         assertEquals(.005, (1 - glide.incomingRate) / (glide.settleSeconds / (240.0 / 150)), 1e-9)
         for (level in DjLevel.entries) {
-            assertEquals(sqrt(100.0 * 112.0), TempoBridgePlanner.sharedGlide(100.0, 112.0, level)?.overlapBpm!!, 1e-9)
+            assertEquals(106.0, TempoBridgePlanner.sharedGlide(100.0, 112.0, level)?.overlapBpm)
             assertEquals(sqrt(100.0 * 116.0), TempoBridgePlanner.sharedGlide(100.0, 116.0, level)?.overlapBpm!!, 1e-9)
             assertEquals(null, TempoBridgePlanner.sharedGlide(100.0, 117.0, level))
-            assertEquals(sqrt(100.0 * 105.0), TempoBridgePlanner.sharedGlide(100.0, 105.0, level)?.overlapBpm!!, 1e-9)
+            assertEquals(102.5, TempoBridgePlanner.sharedGlide(100.0, 105.0, level)?.overlapBpm)
         }
         // Symmetric 12-16% glide requires bridge grid confidence >= 0.65; <= 12% preserves lower blend floor.
         val drop175 = assertNotNull(TempoBridgePlanner.sharedGlide(175.0, 152.0, minGridConfidence = .80f))
