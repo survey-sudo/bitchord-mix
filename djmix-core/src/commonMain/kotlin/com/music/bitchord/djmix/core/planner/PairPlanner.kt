@@ -67,7 +67,7 @@ object PairPlanner {
         fun allowed(technique: DjTechnique): Boolean = BuiltInRecipeCatalog.byId(technique.trueDjRecipeId)?.let {
             it.enabled && it.id !in request.excludedRecipeIds
         } == true
-        val shared = TempoBridgePlanner.sharedGlide(out.bpm, incoming.bpm)
+        val shared = TempoBridgePlanner.sharedGlide(out.bpm, incoming.bpm, minOf(out.gridConfidence, incoming.gridConfidence))
         val technique = when {
             shared != null && allowed(DjTechnique.PHRASE_BLEND) -> DjTechnique.PHRASE_BLEND
             allowed(DjTechnique.CLEAN_PHRASE_HANDOVER) -> DjTechnique.CLEAN_PHRASE_HANDOVER

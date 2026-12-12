@@ -1,6 +1,8 @@
 package com.music.bitchord.djmix.core.contracts
 
 const val MIX_MAX_STRETCH = 0.12
+/** Max symmetric per-deck stretch (covers folded BPM ratios up to ~16.6% with geometric pivot). */
+const val MIX_MAX_PER_DECK_STRETCH = 0.08
 const val MIX_MAX_ENTRY_SKIP_SECONDS = 64.0
 
 /** AUTO follows this pair; MANUAL preserves the owner's 0..100 override. */

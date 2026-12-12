@@ -15,6 +15,7 @@ import com.music.bitchord.djmix.core.contracts.LinkedBassEdge
 import com.music.bitchord.djmix.core.contracts.MixOutcome
 import com.music.bitchord.djmix.core.contracts.LyricPhraseSpan
 import com.music.bitchord.djmix.core.contracts.MIX_MAX_ENTRY_SKIP_SECONDS
+import com.music.bitchord.djmix.core.contracts.MIX_MAX_STRETCH
 import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.contracts.SectionType
 import com.music.bitchord.djmix.core.contracts.StemKind
@@ -73,6 +74,8 @@ internal object ClubEnginePlanner {
     private val glideMoves = listOf(DjTechnique.PHRASE_BLEND, DjTechnique.VELVET_BLEND, DjTechnique.LR4_BASS_SWAP,
         DjTechnique.LOOP_EXTEND_RIDE, DjTechnique.HOOK_INTERPOLATION_TEASE, DjTechnique.ACAPELLA_RIDE,
         DjTechnique.STEM_MASHUP_VOCAL_OVER, DjTechnique.STAGGERED_STEM_SHUFFLE, DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE)
+    private val wideGlideClockMoves = setOf(DjTechnique.PHRASE_BLEND, DjTechnique.VELVET_BLEND,
+        DjTechnique.LR4_BASS_SWAP, DjTechnique.BASS_TRADE)
     private val loopExtendableMoves = setOf(DjTechnique.PHRASE_BLEND, DjTechnique.VELVET_BLEND,
         DjTechnique.LR4_BASS_SWAP, DjTechnique.LOOP_EXTEND_RIDE, DjTechnique.HOOK_INTERPOLATION_TEASE,
         DjTechnique.MUFFLE_FILTER_OPEN)
@@ -190,7 +193,7 @@ internal object ClubEnginePlanner {
         val why = trace ?: PlanTrace()
         val keys = LayeringHarmony.forPair(request)
         val grid = minOf(out.gridConfidence, incoming.gridConfidence)
-        val sharedGlide = TempoBridgePlanner.sharedGlide(out.bpm, incoming.bpm)
+        val sharedGlide = TempoBridgePlanner.sharedGlide(out.bpm, incoming.bpm, grid)
         val glide = sharedGlide.takeIf { grid >= MIN_BLEND_GRID_CONFIDENCE }
         val fading = fadingStart(out)
         if (!out.isUsable || !incoming.isUsable) return TransitionPortfolio(emptyList(), RefusalReason.WAITING_ON_ANALYSIS)
@@ -652,14 +655,23 @@ internal object ClubEnginePlanner {
         // seed from the track tempos; dividing its endpoint rates would square
         // the intended gap on every re-placement.
         val originalMove = if (requestedMove.blendTempoClock != null) {
-            val legacy = TempoBridgePlanner.sharedGlide(request.outTrack.bpm, request.inTrack.bpm, request.djLevel) ?: return null
+            val grid = minOf(request.outTrack.gridConfidence, request.inTrack.gridConfidence)
+            val legacy = TempoBridgePlanner.sharedGlide(request.outTrack.bpm, request.inTrack.bpm, grid) ?: return null
             requestedMove.copy(outgoingRate = legacy.outgoingRate, incomingRate = legacy.incomingRate,
                 approachSeconds = legacy.approachSeconds, tempoGlide = legacy, blendTempoClock = null)
         } else requestedMove
         val shared = originalMove.tempoGlide
+        val endRate = shared?.let { it.outgoingRate / it.incomingRate } ?: 1.0
+        val startRate = if (endRate > 0.0) 1.0 / endRate else 1.0
+        val alignedGap = abs(endRate - 1.0)
+        // Above 12% folded gap, only gradual fader blends use the moving clock (masking extreme start/end rates)
+        // and only while both endpoints stay safely inside native active/tail-clamp bounds.
+        val wideClockAllowed = alignedGap <= MIX_MAX_STRETCH + 1e-9 ||
+            (originalMove.technique in wideGlideClockMoves &&
+                endRate in 0.855..1.17 && startRate in 0.855..1.17)
         val duringBlend = blendClock && !extendLoops && shared != null && originalMove.beatMatched &&
             originalMove.family != DjArchetypeFamily.TEMPO_BRIDGE &&
-            abs(shared.outgoingRate / shared.incomingRate - 1.0) > 1e-6 && originalMove.outgoingLoopStartSec == null &&
+            alignedGap > 1e-6 && wideClockAllowed && originalMove.outgoingLoopStartSec == null &&
             originalMove.incomingLoopStartSec == null && originalMove.bedCarry == null && !originalMove.splitTimelineLoopCarry
         // Protect loop/teaser choices before changing geometry. Their source cycles
         // and releases stay on exactly the placement they already used.
@@ -670,8 +682,6 @@ internal object ClubEnginePlanner {
                 establishedMove.incomingLoopStartSec != null || establishedMove.bedCarry != null ||
                 establishedMove.splitTimelineLoopCarry || established?.recipeParams?.get("beatRollSafe") == 1.0)) return established
         val move = if (duringBlend && shared != null) {
-            val endRate = shared.outgoingRate / shared.incomingRate
-            val startRate = 1.0 / endRate
             originalMove.copy(outgoingRate = endRate, incomingRate = startRate, approachSeconds = 0.0,
                 tempoGlide = shared.copy(overlapBpm = request.outTrack.bpm * (1.0 + endRate) / 2.0,
                     outgoingRate = endRate, incomingRate = startRate, approachSeconds = 0.0, settleSeconds = 0.0))

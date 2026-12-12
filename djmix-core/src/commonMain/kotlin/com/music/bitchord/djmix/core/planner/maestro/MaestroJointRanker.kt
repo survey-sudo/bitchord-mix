@@ -4,11 +4,13 @@ import com.music.bitchord.djmix.core.contracts.AcousticGate
 import com.music.bitchord.djmix.core.contracts.AcousticHardDefect
 import com.music.bitchord.djmix.core.contracts.AcousticProbeSource
 import com.music.bitchord.djmix.core.contracts.AcousticVerdict
+import com.music.bitchord.djmix.core.contracts.BlendTempoClock
 import com.music.bitchord.djmix.core.contracts.CandidateEvidence
 import com.music.bitchord.djmix.core.contracts.CandidateScoreSummary
 import com.music.bitchord.djmix.core.contracts.PersonalizationDecision
 import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.DjTechnique
+import com.music.bitchord.djmix.core.contracts.MIX_MAX_PER_DECK_STRETCH
 import com.music.bitchord.djmix.core.contracts.MIX_MAX_STRETCH
 import com.music.bitchord.djmix.core.contracts.NativeSessionAdmissionDecision
 import com.music.bitchord.djmix.core.contracts.StemKind
@@ -307,16 +309,25 @@ internal object MaestroJointRanker {
             minOf(TrackSignalOps.safeInEndMs(incoming), inEnergyStart + 4 * inBar))
         val energyContinuity = if (outEnergy == null || inEnergy == null) .5 else (1.0 - abs(outEnergy - inEnergy)).coerceIn(0.0, 1.0)
 
-        val rate = plan.choreography?.outgoingRate ?: 1.0
+        val clock = BlendTempoClock.from(plan)
         // A move that leaves both decks at native rate fits the tempo only when the tempos
         // (folded for half/double time) already agree; scoring it as a perfect fit regardless
         // let unmatched slams outrank beat-matched moves.
         val fold = TempoBridgePlanner.octaveFold(out.bpm, incoming.bpm)
         val nativeGap = if (out.bpm > 1 && incoming.bpm > 1) abs(incoming.bpm * fold / out.bpm - 1) else 0.0
-        val stretch = maxOf(abs(rate - 1.0), if (plan.choreography?.beatMatched == true) 0.0 else nativeGap)
+        val activeStretch = if (clock != null) {
+            val strikeSec = (plan.swapDownbeatMs - plan.frozenExitMs) / 1000.0
+            maxOf(abs(clock.rate(DeckTarget.OUT, strikeSec) - 1.0), abs(clock.rate(DeckTarget.IN, strikeSec) - 1.0))
+        } else {
+            val outRate = plan.choreography?.outgoingRate ?: 1.0
+            val inRate = plan.choreography?.incomingRate ?: 1.0
+            maxOf(abs(outRate - 1.0), abs(inRate - 1.0))
+        }
+        val stretch = maxOf(activeStretch, if (plan.choreography?.beatMatched == true) 0.0 else nativeGap)
+        val stretchCeiling = if (clock != null || plan.choreography?.tempoGlide != null) MIX_MAX_PER_DECK_STRETCH else MIX_MAX_STRETCH
         // Only the groove-carrying deck supplies a pulse during this overlap.
         val tempoFit = if (plan.choreography?.sparseBridgeDeck != null) 1.0
-            else (1.0 - stretch / MIX_MAX_STRETCH).coerceIn(0.0, 1.0)
+            else (1.0 - stretch / stretchCeiling).coerceIn(0.0, 1.0)
         val choreography = plan.choreography
         val move = choreography?.technique
         val songFit = when {

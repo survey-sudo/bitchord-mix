@@ -17,7 +17,9 @@ import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.djmix.core.contracts.Vc108Choreography
 import com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard
 import kotlin.random.Random
+import kotlin.math.abs
 import kotlin.math.roundToLong
+import kotlin.math.sqrt
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -171,17 +173,51 @@ class Vc108ChoreographyTest {
     @Test
     fun midpointUsesHalfPercentPerBarAndRespectsUnifiedStretchLimit() {
         val glide = assertNotNull(TempoBridgePlanner.sharedGlide(140.0, 150.0, DjLevel.FESTIVAL))
-        assertEquals(145.0, glide.overlapBpm)
-        assertEquals(145.0 / 140, glide.outgoingRate, 1e-9)
-        assertEquals(145.0 / 150, glide.incomingRate, 1e-9)
+        val expected140 = sqrt(140.0 * 150.0)
+        assertEquals(expected140, glide.overlapBpm, 1e-9)
+        assertEquals(expected140 / 140, glide.outgoingRate, 1e-9)
+        assertEquals(expected140 / 150, glide.incomingRate, 1e-9)
         assertEquals(.005, (glide.outgoingRate - 1) / (glide.approachSeconds / (240.0 / 140)), 1e-9)
         assertEquals(.005, (1 - glide.incomingRate) / (glide.settleSeconds / (240.0 / 150)), 1e-9)
         for (level in DjLevel.entries) {
-            assertEquals(106.0, TempoBridgePlanner.sharedGlide(100.0, 112.0, level)?.overlapBpm)
-            assertEquals(null, TempoBridgePlanner.sharedGlide(100.0, 112.01, level))
-            assertEquals(102.5, TempoBridgePlanner.sharedGlide(100.0, 105.0, level)?.overlapBpm)
+            assertEquals(sqrt(100.0 * 112.0), TempoBridgePlanner.sharedGlide(100.0, 112.0, level)?.overlapBpm!!, 1e-9)
+            assertEquals(sqrt(100.0 * 116.0), TempoBridgePlanner.sharedGlide(100.0, 116.0, level)?.overlapBpm!!, 1e-9)
+            assertEquals(null, TempoBridgePlanner.sharedGlide(100.0, 117.0, level))
+            assertEquals(sqrt(100.0 * 105.0), TempoBridgePlanner.sharedGlide(100.0, 105.0, level)?.overlapBpm!!, 1e-9)
         }
+        // Symmetric 12-16% glide requires bridge grid confidence >= 0.65; <= 12% preserves lower blend floor.
+        val drop175 = assertNotNull(TempoBridgePlanner.sharedGlide(175.0, 152.0, minGridConfidence = .80f))
+        assertEquals(sqrt(175.0 * 152.0), drop175.overlapBpm, 1e-9)
+        assertTrue(maxOf(abs(drop175.outgoingRate - 1.0), abs(drop175.incomingRate - 1.0)) <= .08 + 1e-9)
+        assertEquals(null, TempoBridgePlanner.sharedGlide(175.0, 152.0, minGridConfidence = .50f))
+        assertNotNull(TempoBridgePlanner.sharedGlide(100.0, 110.0, minGridConfidence = .50f))
         assertEquals(0.0, TempoBridgePlanner.sharedGlide(78.0, 80.0, DjLevel.SUBTLE)?.approachSeconds)
+    }
+
+    @Test
+    fun wideSymmetricGlideUsesMovingClockForGradualBlendsAndStrikeRateTempoScoring() {
+        val out = track("go-hard", 175.0)
+        val inn = track("pinky-up", 152.0)
+        val req = request(DjLevel.CLUB, out, inn)
+        val candidates = ClubEnginePlanner.generateCandidates(req, BuiltInRecipeCatalog.entries).candidates
+        val blend = assertNotNull(candidates.firstOrNull { it.choreography?.technique == DjTechnique.PHRASE_BLEND })
+        val blendMove = assertNotNull(blend.choreography)
+        val clock = assertNotNull(blendMove.blendTempoClock, "PHRASE_BLEND should keep moving BlendTempoClock on 13.1% gap")
+        assertTrue(clock.outgoingEndRate in 0.855..1.17 && clock.incomingStartRate in 0.855..1.17)
+        assertEquals(0.0, blendMove.approachSeconds)
+        assertEquals(0.0, blendMove.tempoGlide?.settleSeconds)
+
+        // Non-gradual moves above 12% keep steady geometric-pivot SharedTempoGlide (<= 8%/deck) instead of moving clock.
+        val muffle = assertNotNull(candidates.firstOrNull { it.choreography?.technique == DjTechnique.MUFFLE_FILTER_OPEN })
+        val muffleMove = assertNotNull(muffle.choreography)
+        assertEquals(null, muffleMove.blendTempoClock)
+        assertTrue(maxOf(abs(muffleMove.outgoingRate - 1.0), abs(muffleMove.incomingRate - 1.0)) <= .08 + 1e-9)
+
+        // MaestroJointRanker evaluates BlendTempoClock at strike rather than its silent exit rate (~13.1%),
+        // giving positive tempoFit on a 13.1% glide instead of collapsing to 0.0.
+        val ranked = PairPlanner.planPortfolio(req, maxCandidates = 3)
+        val rankedBlend = assertNotNull(ranked.candidates.firstOrNull { it.choreography?.technique == DjTechnique.PHRASE_BLEND })
+        assertTrue((rankedBlend.scoreParts["tempo"] ?: 0.0) > 0.0, "expected strike-rate tempoFit > 0, got ${rankedBlend.scoreParts}")
     }
 
     @Test

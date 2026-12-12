@@ -101,7 +101,8 @@ class UnifiedMixEnergyTest {
         for (level in DjLevel.entries) {
             assertNotNull(TempoBridgePlanner.sharedGlide(120.0, 134.4, level))
             assertNotNull(TempoBridgePlanner.sharedGlide(120.0, 67.2, level))
-            assertNull(TempoBridgePlanner.sharedGlide(120.0, 135.0, level))
+            assertNotNull(TempoBridgePlanner.sharedGlide(120.0, 135.0, level))
+            assertNull(TempoBridgePlanner.sharedGlide(120.0, 141.0, level))
         }
         assertEquals(0, base.copy(mixEnergy = -1).mixEnergy)
         assertEquals(100, base.copy(mixEnergy = 101).mixEnergy)

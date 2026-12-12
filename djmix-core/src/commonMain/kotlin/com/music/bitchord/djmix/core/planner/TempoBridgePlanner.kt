@@ -2,11 +2,13 @@ package com.music.bitchord.djmix.core.planner
 
 import com.music.bitchord.djmix.core.contracts.DjLevel
 import com.music.bitchord.djmix.core.contracts.DjTechnique
+import com.music.bitchord.djmix.core.contracts.MIX_MAX_PER_DECK_STRETCH
 import com.music.bitchord.djmix.core.contracts.MIX_MAX_STRETCH
 import com.music.bitchord.djmix.core.contracts.Vc108Choreography
 import com.music.bitchord.djmix.core.contracts.SharedTempoGlide
 import kotlin.math.abs
 import kotlin.math.roundToLong
+import kotlin.math.sqrt
 
 object TempoBridgePlanner {
     const val RATE_PER_BAR = .005
@@ -23,16 +25,18 @@ object TempoBridgePlanner {
     @Suppress("UNUSED_PARAMETER")
     fun sharedGlide(out: Double, incoming: Double, level: DjLevel): SharedTempoGlide? = sharedGlide(out, incoming)
 
-    fun sharedGlide(out: Double, incoming: Double): SharedTempoGlide? {
+    fun sharedGlide(out: Double, incoming: Double, minGridConfidence: Float = 1f): SharedTempoGlide? {
         if (!out.isFinite() || !incoming.isFinite() || minOf(out, incoming) <= 1.0) return null
         val fold = octaveFold(out, incoming)
         val aligned = incoming * fold
         val gap = abs(aligned / out - 1)
-        if (gap > MIX_MAX_STRETCH + 1e-9) return null
-        val bpm = if (gap < .03 - 1e-9) out else (out + aligned) / 2
+        if (gap > MIX_MAX_STRETCH + 1e-9 && (!minGridConfidence.isFinite() || minGridConfidence < MIN_BRIDGE_GRID_CONFIDENCE)) {
+            return null
+        }
+        val bpm = if (gap < .03 - 1e-9) out else sqrt(out * aligned)
         val outRate = bpm / out
         val inRate = bpm / aligned
-        if (maxOf(abs(outRate - 1), abs(inRate - 1)) > MIX_MAX_STRETCH + 1e-9) return null
+        if (maxOf(abs(outRate - 1), abs(inRate - 1)) > MIX_MAX_PER_DECK_STRETCH + 1e-9) return null
         return SharedTempoGlide(bpm, outRate, inRate,
             abs(outRate - 1) / RATE_PER_BAR * 240 / out,
             abs(inRate - 1) / RATE_PER_BAR * 240 / incoming)
@@ -64,9 +68,9 @@ object TempoBridgePlanner {
         val out = request.outTrack.bpm
         val incoming = request.inTrack.bpm
         if (out <= 1.0 || incoming <= 1.0) return emptyList()
-        if (octaveFold(out, incoming) != 1.0 && sharedGlide(out, incoming) != null) return emptyList()
-        val grid = minOf(request.outTrack.gridConfidence, request.inTrack.gridConfidence) >=
-            MIN_BRIDGE_GRID_CONFIDENCE
+        val gridConfidence = minOf(request.outTrack.gridConfidence, request.inTrack.gridConfidence)
+        if (octaveFold(out, incoming) != 1.0 && sharedGlide(out, incoming, gridConfidence) != null) return emptyList()
+        val grid = gridConfidence >= MIN_BRIDGE_GRID_CONFIDENCE
         if (isWideGap(out, incoming)) {
             return listOfNotNull(ratioBridge(out, incoming)?.takeIf { grid }?.copy(nativeDrop = true, harmonicWash = true),
                 Vc108Choreography(DjTechnique.LOOP_ROLL_DROP_SLAM, nativeDrop = true))
