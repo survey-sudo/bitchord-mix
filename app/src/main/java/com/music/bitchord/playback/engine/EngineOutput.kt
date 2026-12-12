@@ -132,12 +132,17 @@ internal class EngineOutput(private val dsp: DspChain, private val failed: (Thro
         var cursor = start
         var last = 0L
         var running = false
+        // A device that has already taken data and was only paused restarts here. A fresh or
+        // rebuilt one starts after its first accepted write, so it never counts a startup underrun.
+        var primed = false
         var gain = -1f
         var routedId = 0
         var drops = 0
         var dead = false
         while (!stopping) {
             if (running && !playing && !dead) { device.pause(); running = false }
+            // A paused device with a full buffer accepts no write, so resume cannot wait for one.
+            if (primed && playing && !running && !dead) { device.play(); running = true }
             val low = device.playbackHeadPosition.toLong() and 0xffffffffL
             if (low < last && last - low > 0x80000000L) base += 0x100000000L
             last = low
@@ -161,6 +166,7 @@ internal class EngineOutput(private val dsp: DspChain, private val failed: (Thro
                     last = 0
                     drops = 0
                     running = false
+                    primed = false
                     gain = -1f
                     dead = false
                     routes++
@@ -188,6 +194,7 @@ internal class EngineOutput(private val dsp: DspChain, private val failed: (Thro
                 sent == 0 -> Thread.sleep(2)
                 else -> {
                     cursor += sent / 2
+                    primed = true
                     if (!running) { device.play(); running = true }
                 }
             }
