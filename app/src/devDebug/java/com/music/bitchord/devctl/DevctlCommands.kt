@@ -51,6 +51,7 @@ internal class DevctlCommands(private val context: Context) {
                 buildJsonObject {
                     put("enabled", DevOverrides.engineAutomix)
                     put("status", engine?.status() ?: "ExoPlayer")
+                    put("lastEntry", DevOverrides.engineEntry)
                     if (request.query == "events") put("events", JsonArray(engine?.recent().orEmpty().map(::JsonPrimitive)))
                     if (request.query == "capture") put("capture", engine?.capture() ?: "inactive")
                 }

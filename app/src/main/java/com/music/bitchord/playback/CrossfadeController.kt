@@ -1482,6 +1482,9 @@ class CrossfadeController(
 
     fun isTransitioning(): Boolean = phase != Phase.IDLE
 
+    /** The legacy phase in flight, or null when idle; for the engine-entry verdict. */
+    internal fun legacyPhaseName(): String? = phase.takeIf { it != Phase.IDLE }?.name
+
     /** Applies the listener's speed without exposing AudioTrack's parameter-change click. */
     fun applyPlaybackSpeed(speed: Float) {
         if (isTransitioning()) return

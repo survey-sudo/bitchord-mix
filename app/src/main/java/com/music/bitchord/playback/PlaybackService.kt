@@ -80,7 +80,10 @@ import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.guava.future
 import com.music.bitchord.playback.audio.DspChain
 import com.music.bitchord.playback.engine.EnginePlayer
-import com.music.bitchord.playback.engine.canTape
+import com.music.bitchord.playback.engine.EngineEntryState
+import com.music.bitchord.playback.engine.EngineEntryVerdict
+import com.music.bitchord.playback.engine.engineEntryVerdict
+import com.music.bitchord.playback.engine.tapeRefusal
 import com.music.bitchord.playback.djmix.DevOverrides
 import com.music.bitchord.playback.cast.CastController
 import com.music.bitchord.playback.cast.CastPlayback
@@ -120,6 +123,7 @@ import com.music.bitchord.data.lyrics.LrcLib
 import com.music.bitchord.data.lyrics.LyricsRepository
 import com.music.bitchord.djmix.core.analysis.VocalPhraseTracker
 import com.music.bitchord.djmix.core.contracts.LyricPhraseSpan
+import com.music.bitchord.djmix.core.contracts.TelemetryEventType
 import com.music.bitchord.data.lyrics.LyricsSource
 import com.music.bitchord.data.model.NOTIFICATION_ART_PX
 import com.music.bitchord.data.model.PlaybackSourceType
@@ -671,27 +675,93 @@ class PlaybackService : MediaLibraryService() {
     /** Items whose tape could not be produced after the engine took them (bounded, main thread only). */
     private val engineRefused = LinkedHashSet<String>()
     private var engineEntryJob: Job? = null
+    private val engineEntryToken = Any()
 
+    /** One boundary the engine may take: the item and its queue slot when the boundary happened. */
+    private class EngineEntryTarget(val mediaId: String, val index: Int, val deadlineMs: Long) {
+        var lastReason: String? = null
+        var attempts = 0
+    }
+
+    /**
+     * A new current item: a user-started boundary (new queue, seek to an item, skip) or ExoPlayer
+     * advancing by itself. A blended legacy advance never reaches here — [adoptPlayer] books it — so
+     * entry never happens mid-crossfade. A refusal that can clear within moments (a legacy phase
+     * winding down after a queue replace, a version swap finishing) is retried for a short window;
+     * every verdict is logged and exported through `engine status`.
+     */
     private fun enterEngineAtBoundary(exo: ExoPlayer, item: MediaItem) {
-        if (!wantsEngine() || item.mediaId in engineRefused) return
-        // Entering costs a hard cut and a whole-file decode, so only enter for an item the engine
-        // can actually tape. An item that failed once is not offered again: otherwise an uncached
-        // track flips Exo -> engine -> Exo, with a gap and a full re-prepare, at every transition.
+        // Flag off: no state, no log, no telemetry — exactly the pre-engine behaviour.
+        if (!DevOverrides.engineAutomix) return
         engineEntryJob?.cancel()
+        mainHandler.removeCallbacksAndMessages(engineEntryToken)
+        val target = EngineEntryTarget(item.mediaId, exo.currentMediaItemIndex,
+            SystemClock.uptimeMillis() + ENGINE_ENTRY_WINDOW_MS)
+        attemptEngineEntry(target)
+    }
+
+    private fun engineEntryVerdictFor(target: EngineEntryTarget): EngineEntryVerdict {
+        val exo = player
+        val controller = crossfade
+        return engineEntryVerdict(EngineEntryState(
+            flagOn = DevOverrides.engineAutomix,
+            automixOn = AppSettings.smartFadeEnabled.value,
+            bitPerfectOff = AppSettings.bitPerfectMode.value == BitPerfectMode.OFF,
+            engineActive = engine != null,
+            refusedEarlier = target.mediaId in engineRefused,
+            targetMediaId = target.mediaId,
+            targetIndex = target.index,
+            currentMediaId = exo?.currentMediaItem?.mediaId,
+            currentIndex = exo?.currentMediaItemIndex ?: -1,
+            controllerReady = exo != null && controller != null,
+            legacyPhase = controller?.legacyPhaseName(),
+            versionSwapActive = versionSwapJob?.isActive == true,
+            speakersActive = speakers.active,
+        ))
+    }
+
+    private fun attemptEngineEntry(target: EngineEntryTarget) {
+        target.attempts++
+        val verdict = engineEntryVerdictFor(target)
+        if (verdict.reason != null) {
+            if (verdict.transient && SystemClock.uptimeMillis() < target.deadlineMs) {
+                if (target.lastReason != verdict.reason) noteEngineEntry(target, "refused ${verdict.reason}, retrying")
+                target.lastReason = verdict.reason
+                mainHandler.postAtTime({ attemptEngineEntry(target) }, engineEntryToken,
+                    SystemClock.uptimeMillis() + ENGINE_ENTRY_RETRY_MS)
+            } else noteEngineEntry(target, "refused ${verdict.reason}")
+            return
+        }
+        val item = player?.currentMediaItem ?: return
+        // Entering costs a hard cut and a whole-file decode, so only enter for an item the engine can
+        // actually tape. An item that failed once is not offered again: otherwise an uncached track
+        // flips Exo -> engine -> Exo, with a gap and a full re-prepare, at every transition.
         engineEntryJob = scope.launch {
-            if (!withContext(Dispatchers.IO) { trackAnalyzer.canTape(item) }) return@launch
-            mainHandler.post { enterEngine(exo, item) }
+            val refusal = withContext(Dispatchers.IO) { trackAnalyzer.tapeRefusal(item) }
+            mainHandler.post {
+                if (refusal != null) { noteEngineEntry(target, "refused not_tapeable($refusal)"); return@post }
+                // The check above took time: re-run the whole verdict before switching.
+                val again = engineEntryVerdictFor(target)
+                if (again.reason != null) { noteEngineEntry(target, "refused ${again.reason} after tape check"); return@post }
+                enterEngine(player ?: return@post)
+                noteEngineEntry(target, "entered")
+            }
         }
     }
 
-    // Post out of the listener batch: a legacy adopt can exchange active and spare
-    // before the batch completes. Revalidate both identity and phase at the switch,
-    // which also covers the time the tape check above took.
-    private fun enterEngine(exo: ExoPlayer, item: MediaItem) {
+    private fun noteEngineEntry(target: EngineEntryTarget, outcome: String) {
+        val line = "$outcome item=${target.mediaId} index=${target.index} attempts=${target.attempts}"
+        DevOverrides.engineEntry = line
+        android.util.Log.i("BitChordEngine", "entry $line")
+        scope.launch(Dispatchers.IO) {
+            processDjmixServices?.telemetryWriter?.emit(TelemetryEventType.MIX_TIMING,
+                state = if (outcome == "entered") "ENGINE_ENTERED" else "ENGINE_ENTRY_REFUSED",
+                outId = target.mediaId, detail = line)
+        }
+    }
+
+    private fun enterEngine(exo: ExoPlayer) {
         val controller = crossfade ?: return
-        if (engine != null || player !== exo || controller.isTransitioning() || speakers.active ||
-            versionSwapJob?.isActive == true || exo.currentMediaItem !== item || !wantsEngine() ||
-            item.mediaId in engineRefused) return
         val queue = (0 until exo.mediaItemCount).map(exo::getMediaItemAt)
         val index = exo.currentMediaItemIndex
         val position = exo.currentPosition
@@ -727,6 +797,8 @@ class PlaybackService : MediaLibraryService() {
      * wait for the controller to settle rather than swap the session under it, and never throw
      * from the engine's coroutine. After the bound the hand-back goes ahead: silence is worse. */
     private fun returnToExo(index: Int, position: Long, refused: String?) {
+        DevOverrides.engineEntry = "returned_to_exo index=$index positionMs=$position refused=${refused ?: "none"}"
+        android.util.Log.i("BitChordEngine", "entry ${DevOverrides.engineEntry}")
         if (refused != null) {
             engineRefused.add(refused)
             if (engineRefused.size > ENGINE_REFUSED_MAX) engineRefused.remove(engineRefused.first())
@@ -11209,6 +11281,8 @@ class PlaybackService : MediaLibraryService() {
         const val RETURN_TO_EXO_RETRIES = 40
         const val RETURN_TO_EXO_RETRY_MS = 50L
         const val ENGINE_REFUSED_MAX = 64
+        const val ENGINE_ENTRY_WINDOW_MS = 5_000L
+        const val ENGINE_ENTRY_RETRY_MS = 100L
 
         /** How often [driveDirectWindow] checks whether the next track's window has opened. */
         const val DIRECT_WINDOW_STEP_MS = 500L

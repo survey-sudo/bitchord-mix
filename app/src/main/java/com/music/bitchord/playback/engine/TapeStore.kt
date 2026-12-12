@@ -149,9 +149,11 @@ internal fun tapeDurationSeconds(item: MediaItem): Double {
         ?: runCatching { uri?.getQueryParameter("d")?.toDoubleOrNull() }.getOrNull() ?: 0.0
 }
 
-/** Whether a tape can be produced for [item] now: a local file or a completely cached rendition.
- * Blocking (hashes and cache lookups): call off the main thread. */
-internal fun TrackAnalyzer.canTape(item: MediaItem): Boolean {
-    val uri = item.localConfiguration?.uri ?: return false
-    return loopAssetVersion(item.mediaId, uri) != null && tapeCopy(item.mediaId, uri, tapeDurationSeconds(item)) != null
+/** Why a tape cannot be produced for [item] now, or null when it can: a local file or a completely
+ * cached rendition. Blocking (hashes and cache lookups): call off the main thread. */
+internal fun TrackAnalyzer.tapeRefusal(item: MediaItem): String? {
+    val uri = item.localConfiguration?.uri ?: return "no_uri"
+    if (loopAssetVersion(item.mediaId, uri) == null) return "no_asset_version"
+    if (tapeCopy(item.mediaId, uri, tapeDurationSeconds(item)) == null) return "no_complete_source"
+    return null
 }
