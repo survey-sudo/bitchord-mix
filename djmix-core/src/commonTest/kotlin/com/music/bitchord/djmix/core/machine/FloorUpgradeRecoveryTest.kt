@@ -217,7 +217,7 @@ class FloorUpgradeRecoveryTest {
             planId = "plan-8-S2-PHRASE_BLEND-202435-62772-25449",
             frozenExitMs = 202_435L,
             barDurationMs = 1_585L,
-            requiredStems = emptyList(),
+            requiredStems = emptySet(),
         )
         val pending = preparing(dryPlan).copy(
             rendererSinceMs = 1_000L,
@@ -230,7 +230,7 @@ class FloorUpgradeRecoveryTest {
         assertEquals(dryPlan, kept.plan)
         assertTrue(tickEffects.none { it is MixEffect.StartPrepare || it is MixEffect.CancelPrepare })
         // Once the dry build finishes inside the commit window, it promotes straight to Armed.
-        val (armed, armEffects) = MixMachine.reduce(kept, MixEvent.RendererPrepared(dryPlan.planId, dryPlan.generation, useNoStemVariant = false))
+        val (armed, armEffects) = MixMachine.reduce(kept, MixEvent.RendererPrepared(dryPlan.planId, dryPlan.generation, usedNoStemVariant = false))
         assertIs<MixState.Armed>(armed)
         assertEquals(dryPlan.planId, armed.plan.planId)
         assertTrue(armEffects.any { it is MixEffect.Arm })
