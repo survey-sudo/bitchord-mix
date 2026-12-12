@@ -616,7 +616,16 @@ object AcousticMixVerifier {
         val localA = meanLufs(near(referencesA.values, maxOf(0.0, strike - 4 * beatMs), strike))
         val localB = meanLufs(near(referencesB.values, strike, strike + 4 * beatMs))
         val measuredTrim = if (localA != null && localB != null && localA > -45 && localB > -45) localA - localB else null
-        val trim = (measuredTrim ?: (request.outTrack.loudSectionP90Lufs - request.inTrack.loudSectionP90Lufs).toDouble())
+        // A reply can land over a quiet pickup. Its boost outlives the overlap: a loud first
+        // solo bar would drive the limiter into sustained reduction. Match across both bars
+        // when available, never increasing the original boost or turning it into attenuation.
+        val arrivalTrim = if (curves?.hasMuffleReply == true && localA != null && measuredTrim != null && measuredTrim > 0) {
+            val solo = near(referencesB.values, duration, duration + 4 * beatMs)
+            val throughSolo = if (solo.sumOf { it.frameCount.toLong() } * scale >= 3 * beatMs)
+                meanLufs(near(referencesB.values, strike, duration + 4 * beatMs)) else null
+            throughSolo?.let { (localA - it).coerceIn(0.0, measuredTrim) } ?: measuredTrim
+        } else measuredTrim
+        val trim = (arrivalTrim ?: (request.outTrack.loudSectionP90Lufs - request.inTrack.loudSectionP90Lufs).toDouble())
             .takeIf { it.isFinite() }?.coerceIn(-9.0, 9.0)?.toFloat()
         if (measuredTrim != null) {
             metrics["arrivalSourceLevelDeltaLu"] = -measuredTrim

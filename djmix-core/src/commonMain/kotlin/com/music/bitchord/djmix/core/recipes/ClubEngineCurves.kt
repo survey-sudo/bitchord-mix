@@ -108,6 +108,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
         MuffleWindow.read(plan.recipeParams, MuffleWindow.REPLY)?.takeIf {
             it.start >= audibleStart && it.end <= arrivalStart
         } else null
+    val hasMuffleReply: Boolean get() = reply != null
     private val bedWindow = reply?.let { answer ->
         MuffleWindow.read(plan.recipeParams, MuffleWindow.BED)?.takeIf {
             it.start >= audibleStart && it.end < answer.start
