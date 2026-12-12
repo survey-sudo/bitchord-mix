@@ -456,6 +456,19 @@ internal class LoopMixDriver(
         // Completion releases transport ownership, not the surviving B envelope. A
         // cancellation still uses disarm(), which must never carry gain into a new item.
         session.completeIncomingHandover()
+        into.currentMediaItem?.mediaId?.let { survivingInId ->
+            val sr = 48_000
+            val actualInEndFrame = ((alignedNow ?: targetSec).coerceAtLeast(session.handoverTrack) * sr).roundToLong()
+            val handoff = com.music.bitchord.djmix.core.contracts.TerminalHandoffState(
+                firstStillPlayableInFrame = actualInEndFrame,
+                outConsumedStartFrame = (session.plan.out.loopStart * sr).roundToLong(),
+                outConsumedEndFrame = ((session.plan.out.loopStart + session.clock.releaseAt) * sr).roundToLong(),
+                inConsumedStartFrame = (session.plan.inn.loopStart * sr).roundToLong(),
+                inConsumedEndFrame = actualInEndFrame,
+                handoverRenderFrame = (session.handoverMixSec * sr).roundToLong(),
+            )
+            host.pairPreparer?.recordCompletedHandoff(survivingInId, handoff)
+        }
         state.loopSession = null
         AutomixTelemetry.event("mix.exit.gate", mapOf("violations" to violations))
         runCatching {

@@ -195,7 +195,7 @@ internal object ClubEnginePlanner {
         val fading = fadingStart(out)
         if (!out.isUsable || !incoming.isUsable) return TransitionPortfolio(emptyList(), RefusalReason.WAITING_ON_ANALYSIS)
         val earliestExit = maxOf(request.positionMs + TrackSignalOps.MIN_COMMIT_LEAD_MS, request.minExitMs ?: 0,
-            absoluteExitFloor(out))
+            previousHandoffExitFloorMs(request), absoluteExitFloor(out))
         val earliestEntry = maxOf(incoming.silentIntroEndMs, incoming.recommendedCueInMs)
         if (request.outDecodeRangeMs?.let { it.endMs <= maxOf(it.startMs, earliestExit) + 550 } == true ||
             request.inDecodeRangeMs?.let { it.endMs <= maxOf(it.startMs, earliestEntry) + 550 } == true) {
@@ -340,6 +340,11 @@ internal object ClubEnginePlanner {
 
     private fun absoluteExitFloor(track: TrackAnalysisV3): Long = (TrackSignalOps.safeOutEndMs(track) * .62).toLong()
 
+    private fun previousHandoffExitFloorMs(request: PlannerRequest): Long {
+        val frame = request.previousHandoff?.firstStillPlayableInFrame ?: return 0L
+        return if (frame <= 0L) 0L else (frame * 1_000L) / 48_000L
+    }
+
     /** An instrumental outro label can end before a final sung line. Keep the piano entrance
      * and the planned bass exchange; offer the natural ending as a second possible release. */
     private fun vocalCodaOverIntro(request: PlannerRequest, context: PlacementContext, plan: TransitionPlanV1): TransitionPlanV1? {
@@ -393,7 +398,7 @@ internal object ClubEnginePlanner {
             a.breathPocketsMs.any { it.startMs in aEnd - aBar / 2..aEnd - 80 && it.endMs >= aEnd }
         if (!endingLabel && !measuredEnding) return@buildList
         val exitFloor = maxOf(request.positionMs + TrackSignalOps.MIN_COMMIT_LEAD_MS, request.minExitMs ?: 0,
-            absoluteExitFloor(a), TrackSignalOps.exitFloorMs(a), request.outDecodeRangeMs?.startMs ?: 0)
+            previousHandoffExitFloorMs(request), absoluteExitFloor(a), TrackSignalOps.exitFloorMs(a), request.outDecodeRangeMs?.startMs ?: 0)
         val bBeatSec = 60.0 / b.bpm
         val trim = (a.loudSectionP90Lufs - b.loudSectionP90Lufs).takeIf { it.isFinite() }?.coerceIn(-9f, 9f) ?: 0f
         val native = Vc108Choreography(DjTechnique.CLEAN_PHRASE_HANDOVER, deckBAutoTrimDb = trim)
@@ -497,7 +502,7 @@ internal object ClubEnginePlanner {
         val outBar = context.outBar
         val inBar = context.incomingBar
         val floor = maxOf(request.positionMs + TrackSignalOps.MIN_COMMIT_LEAD_MS, request.minExitMs ?: 0,
-            absoluteExitFloor(out), TrackSignalOps.exitFloorMs(out), request.outDecodeRangeMs?.startMs ?: 0)
+            previousHandoffExitFloorMs(request), absoluteExitFloor(out), TrackSignalOps.exitFloorMs(out), request.outDecodeRangeMs?.startMs ?: 0)
         val trim = (out.loudSectionP90Lufs - incoming.loudSectionP90Lufs)
             .takeIf { it.isFinite() }?.coerceIn(-9f, 9f) ?: 0f
         val move = Vc108Choreography(DjTechnique.CLEAN_PHRASE_HANDOVER, deckBAutoTrimDb = trim)
@@ -701,7 +706,7 @@ internal object ClubEnginePlanner {
         // minSafeExitMs is an integrity floor that must never outrank having room for a blend, or a song that
         // ends on its final chorus could not be mixed out (see TrackSignalOps.exitFloorMs).
         val hardFloor = maxOf(request.positionMs + TrackSignalOps.MIN_COMMIT_LEAD_MS, request.minExitMs ?: 0,
-            absoluteExitFloor(out),
+            previousHandoffExitFloorMs(request), absoluteExitFloor(out),
             TrackSignalOps.exitFloorMs(out, lead.roundToLong()), request.outDecodeRangeMs?.startMs ?: 0,
             (structurelessFloor - lead).roundToLong())
         val modern = out.durationMs < RADIO_EDIT_DURATION_MS

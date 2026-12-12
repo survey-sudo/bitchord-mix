@@ -205,4 +205,25 @@ class StructuralNativeHandoverTest {
         assertTrue(expanded.containsAll(original), "new structural coverage adds choices; it cannot hide existing ones")
     }
 
+    @Test
+    fun previousHandoffConstrainsOutgoingExitFloor() {
+        val a = track("a", 112.0)
+        val b = track("b", 90.0, 1_150)
+        val consumedEndMs = 210_000L
+        val handoff = com.music.bitchord.djmix.core.contracts.TerminalHandoffState(
+            firstStillPlayableInFrame = consumedEndMs * 48L,
+            outConsumedStartFrame = 0L,
+            outConsumedEndFrame = 480_000L,
+            inConsumedStartFrame = 48_000L,
+            inConsumedEndFrame = consumedEndMs * 48L,
+            handoverRenderFrame = 480_000L,
+        )
+        val request = PlannerRequest(1, a, b, djLevel = DjLevel.CLUB, positionMs = 0,
+            preferNoStemVariant = true, previousHandoff = handoff)
+        val pool = ClubEnginePlanner.generateCandidates(request, BuiltInRecipeCatalog.entries).candidates
+        assertTrue(pool.isNotEmpty(), "candidates remain available after consumed span")
+        assertTrue(pool.all { it.frozenExitMs >= consumedEndMs },
+            "no candidate may exit before previousHandoff.firstStillPlayableInFrame ($consumedEndMs ms): ${pool.map { it.frozenExitMs }}")
+    }
+
 }

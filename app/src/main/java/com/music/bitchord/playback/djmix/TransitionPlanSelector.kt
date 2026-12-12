@@ -69,6 +69,8 @@ data class PlanInput(
     val floorFrom: TransitionPlanV1? = null,
     /** Per-candidate "its stems are in hand" check; absent, the planner takes stems on faith. */
     val stemReadiness: com.music.bitchord.djmix.core.planner.StemReadiness? = null,
+    /** Terminal handoff state from the immediately preceding transition, when outTrack was its incoming deck. */
+    val previousHandoff: com.music.bitchord.djmix.core.contracts.TerminalHandoffState? = null,
 )
 
 /** Selected transition geometry, concrete `LoopMix.Plan`, and frozen V1 contract for [PairPreparer]. */
@@ -182,6 +184,7 @@ class DefaultTransitionPlanSelector(
                     buildConcreteFromPlanV1(candidate, input, outDur, inDur, preview = false)?.let(exact) == true
                 }
             } ?: input.stemReadiness,
+            previousHandoff = input.previousHandoff,
         )
 
         input.floorFrom?.let { anchor ->

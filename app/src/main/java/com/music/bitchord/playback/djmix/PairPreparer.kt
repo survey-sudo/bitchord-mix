@@ -1725,6 +1725,18 @@ class PairPreparer(
         concrete != null && input.exactStemInputs?.invoke(concrete) == true
     }
 
+    @Volatile private var lastCompletedHandoff: Pair<String, com.music.bitchord.djmix.core.contracts.TerminalHandoffState>? = null
+
+    fun recordCompletedHandoff(
+        inTrackId: String,
+        state: com.music.bitchord.djmix.core.contracts.TerminalHandoffState,
+    ) {
+        lastCompletedHandoff = inTrackId to state
+    }
+
+    private fun previousHandoffFor(outTrackId: String): com.music.bitchord.djmix.core.contracts.TerminalHandoffState? =
+        lastCompletedHandoff?.takeIf { it.first == outTrackId }?.second
+
     private fun planInput(request: PrepRequest, current: PreparedPair): PlanInput {
         val outA = current.outAnalysis ?: analysisFor(request.outTrack.id)
         val inA = current.inAnalysis ?: analysisFor(request.inTrack.id)
@@ -1759,6 +1771,7 @@ class PairPreparer(
             tasteWeights = plannerWeightsFor(request.outTrack.id, outA, request.inTrack.id, inA),
             machineGeneration = current.generation,
             floorFrom = request.floorFrom,
+            previousHandoff = previousHandoffFor(request.outTrack.id),
             exactStemInputs = exact@{ selected ->
                 val plan = selected.v2Prep?.plan ?: selected.plan ?: return@exact false
                 if (current.outRegion == null || current.inRegion == null ||
