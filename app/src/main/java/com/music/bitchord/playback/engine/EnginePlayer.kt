@@ -195,7 +195,8 @@ internal class EnginePlayer(
                 withContext(serial) {
                     if (epoch != token) return@withContext -1L
                     val out = output ?: EngineOutput(dsp) { error ->
-                        scope.launch { log("ENGINE_ERROR", error.toString()); pause() }
+                        // The writer thread is gone, so pausing would leave a zombie player.
+                        scope.launch { log("ENGINE_ERROR", error.toString()); fallback(index, position()) }
                     }.also { output = it }
                     out.move(tape, frame, skip)
                 }
