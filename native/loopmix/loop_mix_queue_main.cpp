@@ -187,14 +187,20 @@ std::shared_ptr<PreparedScript> prepareScriptFromTapes(
   }
   render_script::installCanonicalFx(*r, root);
   r->prepare();
-  // Prime stretcher/DSP preroll [firstFrame(), 0) off the render thread, matching loop_mix_host_render.h.
+  // Prime stretcher/DSP preroll [firstFrame(), 0) in uniform 1024-frame blocks off the render thread,
+  // preserving any [0, tail) samples from the block crossing frame 0 so block phase matches loopmix_ab.
+  std::vector<float> primedHead;
+  int primedHeadFrames = 0;
   const int64_t firstF = r->firstFrame();
   if (firstF < 0) {
-    std::vector<float> primeDiscard(1024 * 2, 0.f);
-    for (int64_t f = firstF; f < 0; ) {
-      const int chunk = int(std::min<int64_t>(1024, -f));
-      r->render(f, primeDiscard.data(), chunk);
-      f += chunk;
+    std::vector<float> primeBuf(1024 * 2, 0.f);
+    for (int64_t f = firstF; f < 0; f += 1024) {
+      r->render(f, primeBuf.data(), 1024);
+      if (f + 1024 > 0) {
+        const int skip = int(-f);
+        primedHeadFrames = 1024 - skip;
+        primedHead.assign(primeBuf.begin() + skip * 2, primeBuf.end());
+      }
     }
   }
 
@@ -220,6 +226,8 @@ std::shared_ptr<PreparedScript> prepareScriptFromTapes(
   ps->handoverMixFrame = handoverMixFrame;
   ps->outUsesStretch = deckUsesStretch(outSetup);
   ps->inUsesStretch = deckUsesStretch(inSetup);
+  ps->primedHead = std::move(primedHead);
+  ps->primedHeadFrames = primedHeadFrames;
   ps->outTape = std::move(outTape);
   ps->inTape = std::move(inTape);
   ps->renderer = std::move(r);

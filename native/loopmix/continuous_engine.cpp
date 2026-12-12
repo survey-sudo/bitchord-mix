@@ -236,7 +236,14 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
 
     if (runningScript_) {
       const int64_t localFrame = engineFrame_ - runningScript_->originEngineFrame;
-      runningScript_->renderer->render(localFrame, scriptBuf_.data(), sub);
+      if (localFrame < runningScript_->primedHeadFrames) {
+        sub = std::min(sub, int(runningScript_->primedHeadFrames - localFrame));
+        std::memcpy(scriptBuf_.data(),
+                    runningScript_->primedHead.data() + static_cast<size_t>(localFrame) * 2,
+                    static_cast<size_t>(sub) * 2 * sizeof(float));
+      } else {
+        runningScript_->renderer->render(localFrame, scriptBuf_.data(), sub);
+      }
 
       // Optional 10 ms equal-power unity -> script crossfade at origin if outgoing deck uses stretch.
       const bool doOriginFade = runningScript_->outUsesStretch && localFrame < joinFadeFrames_;

@@ -128,6 +128,9 @@ struct PreparedScript {
   int64_t handoverMixFrame = 0;
   bool outUsesStretch = false;
   bool inUsesStretch = false;
+  // Samples [0, primedHeadFrames) already rendered by the uniform 1024-frame preroll block crossing frame 0.
+  std::vector<float> primedHead;
+  int primedHeadFrames = 0;
   std::shared_ptr<TapeSource> outTape;
   std::shared_ptr<TapeSource> inTape;
   std::unique_ptr<Renderer> renderer;
