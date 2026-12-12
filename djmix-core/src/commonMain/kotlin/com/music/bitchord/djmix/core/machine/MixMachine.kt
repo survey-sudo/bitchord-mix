@@ -989,7 +989,8 @@ object MixMachine {
         elapsed: Long,
         config: MixMachineConfig,
     ): RendererRefusal? {
-        val commitAt = if (plan.isFloor) plan.frozenExitMs else plan.frozenExitMs - config.commitLeadMs(plan.barDurationMs)
+        val dryBuild = plan.isFloor || plan.requiredStems.isEmpty() || updated.usingNoStemVariant
+        val commitAt = if (dryBuild) plan.frozenExitMs else plan.frozenExitMs - config.commitLeadMs(plan.barDurationMs)
         val remainingLead = (commitAt - positionMs).coerceAtLeast(0L)
         val buildElapsed = updated.buildStartMs?.let { (elapsed - it).coerceAtLeast(0L) }
         val queuedSince = updated.rendererSinceMs

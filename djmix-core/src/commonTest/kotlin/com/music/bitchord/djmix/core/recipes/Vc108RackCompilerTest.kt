@@ -822,4 +822,20 @@ class Vc108RackCompilerTest {
             }
         }
     }
+
+    @Test fun harmonicRiserRollDoesNotStopDryOnDownbeatWhileSlamDoes() {
+        val fixture = CanonicalFixture(release = 20.0, hold = 8.0)
+        for (technique in listOf(DjTechnique.HARMONIC_RISER, DjTechnique.LOOP_ROLL_DROP_SLAM)) {
+            val recipe = assertNotNull(RecipeRegistry.builtIn(technique.trueDjRecipeId))
+            val base = fixture.plan(recipe, DjLevel.FESTIVAL)
+            val plan = base.copy(
+                mixEnergy = 100,
+                swapDownbeatMs = base.frozenExitMs + 16_000,
+                recipeParams = mapOf("clubEngine" to 1.0, "incomingHoldSec" to 8.0, "beatRollSafe" to 1.0),
+                choreography = Vc108Choreography(technique),
+            )
+            val roll = assertNotNull(ClubEngineCurves(plan, assertNotNull(plan.choreography)).loopFx())
+            assertEquals(technique == DjTechnique.LOOP_ROLL_DROP_SLAM, roll.stopOnDownbeat, technique.name)
+        }
+    }
 }

@@ -913,7 +913,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
         harmonicRiser && plan.recipeParams["beatRollSafe"] == 1.0 && strike - rollStart > .1 -> RollFxParams(
             enabled = true, startMixSec = rollStart, releaseMixSec = strike, beatSec = beat,
             totalBeats = (strike - rollStart) / beat, scheduleBeats = listOf(4.0, 2.0, 1.0, .5),
-            hpfStartHz = 20f, hpfEndHz = 20f, boostDb = 0f)
+            hpfStartHz = 20f, hpfEndHz = 20f, boostDb = 0f, stopOnDownbeat = false)
         technique == DjTechnique.LOOP_ROLL_DROP_SLAM && plan.recipeParams["beatRollSafe"] == 1.0 &&
             strike - rollStart > .1 -> RollFxParams(
             enabled = true, startMixSec = rollStart, releaseMixSec = strike, beatSec = beat,
