@@ -271,6 +271,24 @@ internal object ClubEnginePlanner {
                     add(placed)
                     if (sectionHandover) vocalCodaOverIntro(request, context, placed)?.let { add(it) }
                 }
+                // place() returns the first viable phrase length. Preserve its existing
+                // placements, then offer shorter ordinary blends to the same ranker.
+                // A different length at the same exit/cue is a different realization;
+                // the longer placement's rejected pair must not hide it here.
+                if (technique == DjTechnique.PHRASE_BLEND) {
+                    for (bars in listOf(8, 4)) {
+                        if (budget.remaining() <= 0) break
+                        val plan = place(request, recipe, move, context, compact = false,
+                            gates = gates, budget = budget, relaxedAdmission = relaxedAdmission,
+                            placementBars = bars)
+                            ?: place(request, recipe, move, context, compact = true,
+                                gates = gates, budget = budget, relaxedAdmission = relaxedAdmission,
+                                placementBars = bars)
+                            ?: continue
+                        val qualified = keys?.qualify(plan) ?: plan
+                        add(qualified.copy(tasteAdjustment = PairPlanner.tasteAdjustment(request, id)))
+                    }
+                }
             }
             val extended = if (!relaxedAdmission && context.canExtendRadioEditLoops &&
                 technique in loopExtendableMoves && budget.remaining() > 0
@@ -651,6 +669,7 @@ internal object ClubEnginePlanner {
         relaxedAdmission: Boolean = false,
         budget: SearchBudget = SearchBudget(null),
         sectionHandover: Boolean = false,
+        placementBars: Int? = null,
     ): TransitionPlanV1? {
         // A pivot may hand us an already frozen blend. Reconstruct its legacy
         // seed from the track tempos; dividing its endpoint rates would square
@@ -677,7 +696,8 @@ internal object ClubEnginePlanner {
         // Protect loop/teaser choices before changing geometry. Their source cycles
         // and releases stay on exactly the placement they already used.
         val established = if (duringBlend) place(request, recipe, originalMove, context, rejected, compact,
-            PlacementGates(), blendClock = false, extendLoops = false, relaxedAdmission = relaxedAdmission, budget = budget) else null
+            PlacementGates(), blendClock = false, extendLoops = false, relaxedAdmission = relaxedAdmission,
+            budget = budget, placementBars = placementBars) else null
         val establishedMove = established?.choreography
         if (establishedMove != null && (establishedMove.outgoingLoopStartSec != null ||
                 establishedMove.incomingLoopStartSec != null || establishedMove.bedCarry != null ||
@@ -762,11 +782,11 @@ internal object ClubEnginePlanner {
         val maxBars = if (phraseBlend || move.technique in setOf(DjTechnique.STAGGERED_STEM_SHUFFLE,
                 DjTechnique.LOOP_EXTEND_RIDE, DjTechnique.INSTRUMENTAL_BED, DjTechnique.GROOVE_TRADE)) 16 else 8
         val longest = if (openingTeaser != null && move.nativeDrop) minOf(maxBars, 8) else maxBars
-        val lengths = when {
+        val lengths = (when {
             sectionHandover -> if (compact) listOf(2, 1) else listOf(4, 2)
             extendLoops -> listOf(longest, 8).distinct()
             else -> listOf(longest, 8, 4).distinct() + if (compact) listOf(2, 1) else emptyList()
-        }
+        }).filter { placementBars == null || it == placementBars }
         val modeCap = if (compact) COMPACT_PLACEMENTS_PER_MODE else NORMAL_PLACEMENTS_PER_MODE
         var checksInMode = 0
 

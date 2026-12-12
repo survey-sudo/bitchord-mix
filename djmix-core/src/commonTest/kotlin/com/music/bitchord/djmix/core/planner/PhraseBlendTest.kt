@@ -30,6 +30,20 @@ import kotlin.test.assertTrue
 /** The everyday DJ move: a beat-matched phrase blend with a mid-blend bass swap and no stems. */
 class PhraseBlendTest {
     @Test
+    fun distinctPhraseLengthsReachRankingWithoutDuplicatingTheSameRealization() {
+        val request = PlannerRequest(1, track("a", 120.0), track("b", 120.0),
+            djLevel = DjLevel.CLUB, positionMs = 20_000, preferNoStemVariant = true)
+        val blends = ClubEnginePlanner.generateCandidates(request, listOf(BuiltInRecipeCatalog.S2)).candidates
+            .filter { it.choreography?.technique == DjTechnique.PHRASE_BLEND }
+        assertEquals(setOf(4.0, 8.0, 16.0), blends.map { it.recipeParams.getValue("overlapBars") }.toSet())
+        val distinct = blends.distinctBy { it.recipeParams.getValue("overlapBars") }
+        val ranked = MaestroJointRanker.rank(request,
+            distinct + distinct.map { it.copy(planId = "duplicate-${it.planId}") }, 10)
+        assertEquals(setOf(4.0, 8.0, 16.0), ranked.map { it.recipeParams.getValue("overlapBars") }.toSet())
+        assertEquals(distinct.size, ranked.size)
+    }
+
+    @Test
     fun knownClashesSwapMelodyWithoutTransposingEitherDeck() {
         val out = track("a", 124.0)
         for (key in listOf("1B", "6B", "9B")) {

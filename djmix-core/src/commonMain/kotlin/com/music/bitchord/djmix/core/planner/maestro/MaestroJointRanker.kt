@@ -256,7 +256,7 @@ internal object MaestroJointRanker {
             ok
         }
         fun afterVariety(entries: List<Pair<TransitionPlanV1, CandidateScore>>): List<Pair<TransitionPlanV1, CandidateScore>> {
-            val distinct = entries.distinctBy { it.first.choreography?.technique?.signatureMove ?: it.first.recipeId }
+            val distinct = entries.distinctBy { it.first.realizationKey() }
             val bestFreshFit = distinct.filter { (plan, _) -> plan.choreography?.technique?.signatureMove !in recent }
                 .maxOfOrNull { it.second.fit } ?: Double.NEGATIVE_INFINITY
             return distinct.filterNot { (plan, score) ->
@@ -267,7 +267,7 @@ internal object MaestroJointRanker {
         val kept = finalRanking.take(limit)
         if (kept.isEmpty()) return null
         fun summarise(entries: List<Pair<TransitionPlanV1, CandidateScore>>, ready: (TransitionPlanV1) -> Boolean?) = entries
-            .distinctBy { it.first.choreography?.technique?.signatureMove ?: it.first.recipeId }
+            .distinctBy { it.first.realizationKey() }
             .take(3).map { (plan, score) -> summary(plan, score, ready(plan)) }
         // What was assumed: the stem-enabled pool when one was set aside, else the pool that was ranked.
         val assumedRanked = counterfactual?.let { scored(it.request, it.candidates) } ?: ranked
@@ -288,6 +288,15 @@ internal object MaestroJointRanker {
     /** A plan whose own stems must exist before it can play as the move that was ranked. */
     private fun needsStems(plan: TransitionPlanV1): Boolean =
         plan.requiredStems.isNotEmpty() || plan.choreography?.technique?.isStemDependentMove == true
+
+    // Frozen transport and processing determine the outcome. A technique name
+    // cannot identify it: different lengths, source events and role transfers
+    // must survive reduction; different IDs for the same outcome need not.
+    private fun TransitionPlanV1.realizationKey(): List<Any?> = listOf(
+        outTrackId, inTrackId, geometry, frozenExitMs, frozenEntryMs, swapDownbeatMs,
+        overlapDurationMs, barDurationMs, tempoKnots, recipeId, recipeParams,
+        choreography, outgoingPitchSemitones, incomingPitchSemitones, requiredStems,
+    )
 
     private fun summary(plan: TransitionPlanV1, score: CandidateScore, stemsReady: Boolean?) = CandidateScoreSummary(
         recipeId = plan.recipeId,
@@ -326,9 +335,7 @@ internal object MaestroJointRanker {
                 if (dropped) trace?.reject(plan, "stem-pref")
                 dropped
             }
-            .distinctBy { plan ->
-                listOf(plan.recipeId, plan.choreography, plan.frozenExitMs, plan.frozenEntryMs, plan.overlapDurationMs)
-            }
+            .distinctBy { it.realizationKey() }
             .map { plan ->
                 keys?.qualify(plan) ?: plan
             }
