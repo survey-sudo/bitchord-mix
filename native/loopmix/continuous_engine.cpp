@@ -16,7 +16,7 @@ namespace bitchord::loopmix {
 
 namespace {
 constexpr float kHalfPi = 1.5707963267948966f;
-constexpr int kMaxBlockFrames = 4096;
+constexpr int kMaxBlockFrames = 1024;
 }  // namespace
 
 TapeSource::~TapeSource() { close(); }
