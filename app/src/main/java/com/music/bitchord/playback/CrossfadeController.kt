@@ -1477,6 +1477,9 @@ class CrossfadeController(
      * blend rather than merely delaying it, so such a caller should wait for
      * this to clear rather than proceed anyway.
      */
+    internal fun engineRequest(owner: Player) = prepCoordinator.prepRequestFor(owner)
+    internal fun enginePreparer() = pairPreparer
+
     fun isTransitioning(): Boolean = phase != Phase.IDLE
 
     /** Applies the listener's speed without exposing AudioTrack's parameter-change click. */

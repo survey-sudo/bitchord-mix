@@ -22,6 +22,19 @@ import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
  * thermal status, route latency, and async preparation completions arrive solely as [MixEvent]s.
  */
 object MixMachine {
+    /** Execution only. The selector still owns every placement including later exits.
+     * An armed slot is never withdrawn merely because an upgrade failed. */
+    enum class EngineStep { UPGRADE, FLOOR, LATER_FLOOR, GAPLESS, EXO_BOUNDARY }
+
+    fun engineStep(hasTape: Boolean, armed: EngineStep?, failed: EngineStep?): EngineStep = when {
+        !hasTape -> EngineStep.EXO_BOUNDARY
+        armed != null -> armed
+        failed == null -> EngineStep.UPGRADE
+        failed == EngineStep.UPGRADE -> EngineStep.FLOOR
+        failed == EngineStep.FLOOR -> EngineStep.LATER_FLOOR
+        else -> EngineStep.GAPLESS
+    }
+
     private const val FULL_UPGRADE_SAFETY_MARGIN_MS = 15_000L
 
     /** Latest position (exclusive) at which a FULL analysis plan can replace a ready plan. */

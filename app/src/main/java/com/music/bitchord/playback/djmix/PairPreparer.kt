@@ -1917,6 +1917,21 @@ class PairPreparer(
         if (released || generation.get() != gen) return null
         if (request.energyMode != MixEnergyMode.AUTO || request.autoEnergyDecision != null) return request
         activeRequest?.takeIf { activeGeneration == gen && it.autoEnergyDecision != null }?.let { return it }
+        val (resolved, exitSec, entrySec) = autoEnergyInputs(gen, request, out, into)
+        val decision = checkNotNull(resolved.autoEnergyDecision)
+        if (released || generation.get() != gen) return null
+        activeRequest = resolved
+        publishIfCurrent(gen) { it.copy(mixEnergy = resolved.mixEnergy, djLevel = resolved.djLevel,
+            autoEnergyDecision = decision, transitionPlanV1 = null, portfolioCandidates = emptyList(),
+            timings = it.timings.copy(level = resolved.djLevel.name)) }
+        telemetryEvent("mix.energy.resolved", mapOf("generation" to gen, "mode" to "AUTO",
+            "mixEnergy" to decision.energy, "signals" to decision.signals,
+            "exitSec" to exitSec, "entrySec" to entrySec,
+            "outGenre" to request.outTrack.genre, "inGenre" to request.inTrack.genre))
+        return resolved
+    }
+
+    private fun autoEnergyInputs(gen: Long, request: PrepRequest, out: TrackAnalysis, into: TrackAnalysis): Triple<PrepRequest, Double, Double> {
         val outMap = songMapFor(request.outTrack.id, out)
         val inMap = songMapFor(request.inTrack.id, into)
         val outV3 = toV3ForPlanner(request.outTrack.id, out, PhraseMaps.get(request.outTrack.id), outMap, request.outTrack.durationSec)
@@ -1943,16 +1958,70 @@ class PairPreparer(
         )
         val resolved = request.copy(mixEnergy = decision.energy,
             djLevel = DjLevel.valueOf(legacyLevelForEnergy(decision.energy).name), autoEnergyDecision = decision)
-        if (released || generation.get() != gen) return null
-        activeRequest = resolved
-        publishIfCurrent(gen) { it.copy(mixEnergy = resolved.mixEnergy, djLevel = resolved.djLevel,
-            autoEnergyDecision = decision, transitionPlanV1 = null, portfolioCandidates = emptyList(),
-            timings = it.timings.copy(level = resolved.djLevel.name)) }
-        telemetryEvent("mix.energy.resolved", mapOf("generation" to gen, "mode" to "AUTO",
-            "mixEnergy" to decision.energy, "signals" to decision.signals,
-            "exitSec" to exitSec, "entrySec" to entrySec,
-            "outGenre" to request.outTrack.genre, "inGenre" to request.inTrack.genre))
-        return resolved
+        return Triple(resolved, exitSec, entrySec)
+    }
+
+    /** Isolated publication target, like a shadow upgrade. All selection, stem windows,
+     * canonical compilation, acoustic verification and installation remain shared. */
+    internal suspend fun engineSession(
+        request: PrepRequest,
+        a: com.music.bitchord.playback.engine.Tape,
+        b: com.music.bitchord.playback.engine.Tape,
+        previous: com.music.bitchord.djmix.core.contracts.TerminalHandoffState?,
+        step: MixMachine.EngineStep,
+        anchor: TransitionPlanV1?,
+        selected: (TransitionPlanV1) -> Unit,
+        aborted: () -> Boolean,
+    ): LoopMixSession? {
+        val gen = checkNotNull(request.machineGeneration)
+        val out = analysisFor(a.id)
+        val into = analysisFor(b.id)
+        val resolved = if (request.energyMode == MixEnergyMode.AUTO && request.autoEnergyDecision == null)
+            autoEnergyInputs(gen, request, out, into).first else request
+        val shadow = AtomicReference(PreparedPair(a.id, b.id, djLevel = resolved.djLevel,
+            state = PrepState.ANALYZING, generation = gen, sampleRate = 48000))
+        kotlinx.coroutines.coroutineScope {
+            val workers = this
+            val engineHost = object : StemWindowHost by stemWindowHost {
+                override val scope = workers
+                override fun mixExecutor(): MixExecutor? = null
+                override fun isAborted(gen: Long) = released || aborted()
+                override fun awaitPrepThermalBudget(gen: Long) = !isAborted(gen) && !PrepThermalGate.shouldPause(thermalStatus())
+                override fun forceReanalysis(track: PrepTrack) = false
+                override fun scheduleSafeTierBuild(gen: Long, planId: String) = Unit
+                override fun schedulePcmRetry(gen: Long, request: PrepRequest, reason: String, nextAttempt: Int, delayMs: Long) = false
+                override fun prepareRendererIfCurrent(gen: Long, useNoStemVariant: Boolean) = Unit
+                override fun publishIfCurrent(gen: Long, transform: (PreparedPair) -> PreparedPair) {
+                    if (!isAborted(gen)) shadow.updateAndGet(transform)
+                }
+                private fun tape(track: PrepTrack) = if (track === resolved.outTrack) a else b
+                override fun pcmVersion(track: PrepTrack) = tape(track).asset
+                override fun decodeRegion(track: PrepTrack, fromSec: Double, toSec: Double, sampleRate: Int) =
+                    tape(track).region(fromSec to toSec)
+                override fun selectPlan(input: PlanInput): SelectedPlan? {
+                    val covered = input.copy(previousHandoff = previous, machineGeneration = gen,
+                        outDecodeRangeMs = TimeRangeMs(0, a.frames / 48), inDecodeRangeMs = TimeRangeMs(0, b.frames / 48))
+                    val target = when (step) {
+                        MixMachine.EngineStep.FLOOR -> anchor ?: return null
+                        MixMachine.EngineStep.LATER_FLOOR -> {
+                            // planFloor is anchored. Ask the unchanged ranker for a later
+                            // legal placement, then ask for its floor, never slide a script.
+                            val earliest = maxOf((anchor?.frozenExitMs ?: 0) + 1, (positionSec() * 1000).toLong())
+                            planSelector.select(covered.copy(minExitMs = earliest))?.transitionPlanV1
+                                ?.takeIf { it.frozenExitMs >= earliest } ?: return null
+                        }
+                        else -> input.floorFrom
+                    }
+                    return planSelector.select(covered.copy(floorFrom = target))?.also { pick ->
+                        pick.transitionPlanV1?.let(selected)
+                    }
+                }
+            }
+            StemWindowPlanner(engineHost).planDecodeAndLaunchStems(gen, resolved,
+                PairTimings(a.id, b.id, nowMs()), out, into, reuseFrom = null)
+        }
+        val ready = shadow.get().takeIf { it.state == PrepState.PREPARED && it.transitionPlanV1 != null } ?: return null
+        return sessionManager.buildShadowSession(ready, ready.useNoStemVariant, shouldAbort = aborted)
     }
 
     private fun abandonPreparation(

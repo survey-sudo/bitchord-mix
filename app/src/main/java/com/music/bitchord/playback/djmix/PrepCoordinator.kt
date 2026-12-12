@@ -1180,7 +1180,7 @@ internal class PrepCoordinator(
 
     /** The one request shape both ordinary preparation and a remix use for the shown pair. */
     fun prepRequestFor(
-        player: ExoPlayer,
+        player: Player,
         djLevelOverride: com.music.bitchord.playback.smart.choreo.DjLevel? = null,
     ): com.music.bitchord.playback.djmix.PrepRequest? {
         with(host) {
@@ -1198,7 +1198,7 @@ internal class PrepCoordinator(
                 ?: queuedDurationMs(currentItem).takeIf { it > 0L }
                 ?: (analysisFor(currentItem).duration * 1000.0).roundToLong().coerceAtLeast(0L)
             val inDurMs = nextItemDurationMs(nextIndex, nextItem).coerceAtLeast(0L)
-            val sampleRate = loopPortOf(player)?.sampleRate?.takeIf { it > 0 } ?: 48_000
+            val sampleRate = (player as? ExoPlayer)?.let(loopPortOf)?.sampleRate?.takeIf { it > 0 } ?: 48_000
             val currentMetadata = currentItem.mediaMetadata
             val nextMetadata = nextItem.mediaMetadata
             val albumOrder = runCatching {
