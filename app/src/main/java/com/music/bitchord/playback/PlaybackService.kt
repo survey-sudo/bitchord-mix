@@ -9213,6 +9213,8 @@ class PlaybackService : MediaLibraryService() {
             // Both, or a swipe-away mid-crossfade leaves the outgoing track
             // playing on its own out of a service that is on its way out.
             eachPlayer { it.stop() }
+            // The engine owns the audio when it is on; ExoPlayer is idle then.
+            engine?.stop()
             stopSelf()
         }
     }
