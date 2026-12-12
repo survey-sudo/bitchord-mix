@@ -89,9 +89,10 @@ internal class EngineOutput(private val dsp: DspChain, private val failed: (Thro
     private val capture = FloatArray(30 * 48000 * 2)
     @Volatile private var written = 0L
 
-    fun move(tape: Tape, frame: Long, skip: Boolean): Long {
+    /** [gain] is the track's loudness-normalization gain, the one the ExoPlayer path applies. */
+    fun move(tape: Tape, frame: Long, skip: Boolean, gain: Float): Long {
         halt()
-        val start = NativeEngine.move(handle, tape.path, frame, skip)
+        val start = NativeEngine.move(handle, tape.path, frame, skip, gain)
         check(start >= 0) { "Tape move rejected" }
         head = start
         source = frame
@@ -186,7 +187,10 @@ internal class EngineOutput(private val dsp: DspChain, private val failed: (Thro
                 val offset = (cursor * 2 % capture.size).toInt()
                 block.samples.copyInto(capture, offset, 0, n * 2)
                 block.reset(n)
-                dsp.process(block, holdMixLimiter = true)
+                // Normalization is applied per deck inside the engine and the native true-peak limiter
+                // already sits in front of this chain, so the end-of-chain limiter stays off unless
+                // EQ, spatial or transition filtering needs it (the same rule as the ExoPlayer path).
+                dsp.process(block, holdMixLimiter = false)
                 block.samples.copyInto(pending, (cursor * 2 % pending.size).toInt(), 0, n * 2)
                 written += n
             }

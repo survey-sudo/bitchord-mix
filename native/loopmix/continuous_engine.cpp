@@ -267,7 +267,7 @@ void ContinuousEngine::applyCommands() {
 std::shared_ptr<PreparedScript> prepareContinuousScript(std::unique_ptr<Renderer> renderer,
     const std::string& id, int64_t generation, int64_t origin, double handoverSec,
     double handoverTrackSec, std::shared_ptr<TapeSource> out, std::shared_ptr<TapeSource> in,
-    std::string& error) {
+    std::string& error, float outGain) {
   if (!renderer || !out || !in || !renderer->setExternalLimiter(true)) {
     error = "continuous renderer requires the club bus and two tapes"; return {};
   }
@@ -277,6 +277,7 @@ std::shared_ptr<PreparedScript> prepareContinuousScript(std::unique_ptr<Renderer
     error = "invalid continuous renderer timing"; return {};
   }
   auto script = std::make_shared<PreparedScript>();
+  script->outGain = outGain;
   script->scriptId = id; script->generation = generation; script->originEngineFrame = origin;
   script->horizonEngineFrame = origin - rate * 35 / 100;
   script->handoverMixFrame = int64_t(std::llround(handoverSec * rate));
@@ -410,7 +411,7 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
           decks_[nextDeck].owner = owner; ++owner->readers;
         }
         decks_[nextDeck].sourceFrame = done->handoverInSourceFrame;
-        decks_[nextDeck].gain = done->inDeckEndGain;
+        decks_[nextDeck].gain = done->outGain * done->inDeckEndGain;
         // Release outgoing deck slot.
         clearDeck(decks_[activeDeck_]);
         activeDeck_ = nextDeck;
@@ -479,8 +480,8 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
           sourceFrames[offset + i] = int64_t(std::llround(deck.trackSecondsAt(
               deck.playbackPosition(localFrame + i), sampleRate_) * sampleRate_));
         }
-        float preL = scriptBuf_[static_cast<size_t>(i) * 2];
-        float preR = scriptBuf_[static_cast<size_t>(i) * 2 + 1];
+        float preL = scriptBuf_[static_cast<size_t>(i) * 2] * runningScript_->outGain;
+        float preR = scriptBuf_[static_cast<size_t>(i) * 2 + 1] * runningScript_->outGain;
         if (doOriginFade && (localFrame + i) < joinFadeFrames_ && outDeck.tape) {
           float soloL = 0.f, soloR = 0.f;
           bool starved = false;
@@ -570,8 +571,8 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
         const float u = static_cast<float>(doneF) / static_cast<float>(postScriptFadeTotal_);
         const float wScript = std::cos(u * kHalfPi);
         const float wSolo = std::sin(u * kHalfPi);
-        preL = wScript * scriptBuf_[static_cast<size_t>(i) * 2] + wSolo * preL;
-        preR = wScript * scriptBuf_[static_cast<size_t>(i) * 2 + 1] + wSolo * preR;
+        preL = wScript * (scriptBuf_[static_cast<size_t>(i) * 2] * fadingOutScript_->outGain) + wSolo * preL;
+        preR = wScript * (scriptBuf_[static_cast<size_t>(i) * 2 + 1] * fadingOutScript_->outGain) + wSolo * preR;
         postScriptFadeRemaining_--;
         if (postScriptFadeRemaining_ == 0) {
           fadingOutScript_ = nullptr; release(fadingOwner_); fadingOwner_ = nullptr;

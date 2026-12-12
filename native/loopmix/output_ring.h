@@ -49,13 +49,13 @@ class OutputRing {
 
   // Control thread only, both producers stopped. Coalesce rapid scrubs without
   // consuming publication slots; keep the target until successfully delivered.
-  void requestMove(std::shared_ptr<TapeSource> tape, int64_t source, bool skip) {
-    pending_ = std::move(tape); target_ = source; skip_ = skip;
+  void requestMove(std::shared_ptr<TapeSource> tape, int64_t source, bool skip, float gain = 1.f) {
+    pending_ = std::move(tape); target_ = source; skip_ = skip; gain_ = gain;
   }
   bool flushMove() {
     if (!pending_) return false;
     engine.drainStopped();
-    if (!engine.moveTo(pending_, target_)) return false;
+    if (!engine.moveTo(pending_, target_, gain_)) return false;
     const auto head = played.load();
     fadeFrames_ = int(std::min<int64_t>(skip_ ? kSkip : kSeek, ready.load() - head));
     if (fadeFrames_ < 2) fadeFrames_ = 0;
@@ -77,6 +77,7 @@ class OutputRing {
   int64_t position_ = 0, target_ = 0;
   int fadeFrames_ = 0, fadePos_ = 0;
   bool skip_ = false;
+  float gain_ = 1.f;
   std::shared_ptr<TapeSource> pending_;
 };
 }  // namespace bitchord::loopmix

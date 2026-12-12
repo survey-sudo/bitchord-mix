@@ -144,6 +144,9 @@ struct PreparedScript {
   bool outUsesStretch = false;
   bool inUsesStretch = false;
   float inDeckEndGain = 1.f;
+  // Loudness scale of the mix: the legacy path runs the whole mix through the outgoing track's
+  // loudness stage, and the renderer's incoming level already holds loudIn/loudOut.
+  float outGain = 1.f;
   bool firstInEmitted = false;
   // Samples [0, primedHeadFrames) already rendered by the uniform 1024-frame preroll block crossing frame 0.
   std::vector<float> primedHead;
@@ -163,7 +166,7 @@ struct PreparedScript {
 std::shared_ptr<PreparedScript> prepareContinuousScript(std::unique_ptr<Renderer> renderer,
     const std::string& id, int64_t generation, int64_t origin, double handoverSec,
     double handoverTrackSec, std::shared_ptr<TapeSource> out, std::shared_ptr<TapeSource> in,
-    std::string& error);
+    std::string& error, float outGain = 1.f);
 
 class ContinuousEngine {
  public:

@@ -33,6 +33,8 @@ internal class EnginePlayer(
     private val controller: CrossfadeController,
     private val dsp: DspChain,
     private val telemetry: TelemetryV3Writer?,
+    /** Linear loudness-normalization gain for a track: the figure the ExoPlayer path's LoudnessProcessor reads. */
+    private val loudness: (String) -> Float,
     private val enabled: () -> Boolean,
     /** Hand playback back to ExoPlayer at (index, positionMs). The id, if any, is an item whose tape
      * could not be produced, so the service stops offering it to the engine. */
@@ -215,7 +217,7 @@ internal class EnginePlayer(
                         // The writer thread is gone, so pausing would leave a zombie player.
                         scope.launch { log("ENGINE_ERROR", error.toString()); fallback(index, position(), null) }
                     }.also { output = it }
-                    out.move(tape, frame, skip)
+                    out.move(tape, frame, skip, loudness(entry.item.mediaId))
                 }
             }.getOrElse { log("ENGINE_ERROR", it.toString()); -1L }
             if (epoch != token) return@launch
@@ -253,7 +255,7 @@ internal class EnginePlayer(
             if (gen != generation || next == null) return@launch
             val b = decode(next, token, gen)
             if (gen != generation) return@launch
-            if (b == null || !withContext(serial) { gen == generation && NativeEngine.next(out.handle, b.path, 0) }) {
+            if (b == null || !withContext(serial) { gen == generation && NativeEngine.next(out.handle, b.path, 0, loudness(next.item.mediaId)) }) {
                 if (gen == generation) {
                     attempt = EngineStep.EXO_BOUNDARY
                     log("TAPE_STARVED", "incoming")
@@ -296,7 +298,7 @@ internal class EnginePlayer(
                                 if (gen != generation) return@withContext false
                                 val renderer = session.renderer.takeForEngine()
                                 renderer != 0L && NativeEngine.arm(out.handle, renderer, target?.planId.orEmpty(),
-                                    gen, origin, session.handoverMixSec, session.handoverTrack, a.path, b.path)
+                                    gen, origin, session.handoverMixSec, session.handoverTrack, a.path, b.path, loudness(a.id))
                             }
                             if (sent) break
                         } finally { session.close() }

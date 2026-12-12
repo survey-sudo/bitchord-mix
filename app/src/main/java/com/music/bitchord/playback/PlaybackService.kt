@@ -768,7 +768,7 @@ class PlaybackService : MediaLibraryService() {
         val play = exo.playWhenReady
         val dsp = DspChain()
         val next = EnginePlayer(this, trackAnalyzer, controller, dsp, processDjmixServices?.telemetryWriter,
-            ::wantsEngine, ::returnToExo)
+            ::loudnessGainFor, ::wantsEngine, ::returnToExo)
         engineDsp = dsp
         applyEqualizer()
         applySpatialAudioEnabled()
