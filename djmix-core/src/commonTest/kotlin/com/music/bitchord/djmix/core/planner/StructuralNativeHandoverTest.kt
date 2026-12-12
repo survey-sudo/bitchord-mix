@@ -209,7 +209,15 @@ class StructuralNativeHandoverTest {
     fun previousHandoffConstrainsOutgoingExitFloor() {
         val a = track("a", 112.0)
         val b = track("b", 90.0, 1_150)
-        val consumedEndMs = 210_000L
+        val baseline = ClubEnginePlanner.generateCandidates(
+            PlannerRequest(1, a, b, djLevel = DjLevel.CLUB, positionMs = 0, preferNoStemVariant = true),
+            BuiltInRecipeCatalog.entries,
+        ).candidates
+        assertTrue(baseline.isNotEmpty(), "baseline pool is non-empty")
+        val earliestBaselineExit = baseline.minOf { it.frozenExitMs }
+        val consumedEndMs = earliestBaselineExit + 15_000L
+        assertTrue(baseline.any { it.frozenExitMs < consumedEndMs },
+            "control check: baseline must have candidates before $consumedEndMs ms")
         val handoff = com.music.bitchord.djmix.core.contracts.TerminalHandoffState(
             firstStillPlayableInFrame = consumedEndMs * 48L,
             outConsumedStartFrame = 0L,
@@ -224,6 +232,9 @@ class StructuralNativeHandoverTest {
         assertTrue(pool.isNotEmpty(), "candidates remain available after consumed span")
         assertTrue(pool.all { it.frozenExitMs >= consumedEndMs },
             "no candidate may exit before previousHandoff.firstStillPlayableInFrame ($consumedEndMs ms): ${pool.map { it.frozenExitMs }}")
+        val floor = PairPlanner.planFloorAtAvailableBoundary(request)
+        assertTrue(floor is com.music.bitchord.djmix.core.contracts.MixOutcome.Ok && floor.value.frozenExitMs >= consumedEndMs,
+            "floor path must also respect previousHandoff ($consumedEndMs ms): $floor")
     }
 
 }

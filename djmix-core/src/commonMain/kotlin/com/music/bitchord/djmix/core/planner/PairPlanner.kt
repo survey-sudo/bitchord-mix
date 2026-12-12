@@ -156,8 +156,9 @@ object PairPlanner {
         val incoming = request.inTrack
         if (!out.isUsable || !incoming.isUsable) return MixOutcome.Refused(RefusalReason.WAITING_ON_ANALYSIS)
         val bar = TrackSignalOps.barDurationMs(out)
+        val handoffFloorMs = request.previousHandoff?.firstStillPlayableInFrame?.takeIf { it > 0L }?.let { (it * 1_000L) / 48_000L } ?: 0L
         val minimum = maxOf(request.positionMs + TrackSignalOps.MIN_COMMIT_LEAD_MS,
-            request.minExitMs ?: 0L, TrackSignalOps.exitFloorMs(out),
+            request.minExitMs ?: 0L, handoffFloorMs, TrackSignalOps.exitFloorMs(out),
             (TrackSignalOps.safeOutEndMs(out) * .62).toLong(), request.outDecodeRangeMs?.startMs ?: 0L)
         val end = minOf(TrackSignalOps.safeOutEndMs(out), request.outDecodeRangeMs?.endMs ?: Long.MAX_VALUE) - 550L - bar
         val phrases = out.structure.phrases.map { it.timeMs }.filter { it in minimum..end }
