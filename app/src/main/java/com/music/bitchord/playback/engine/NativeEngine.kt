@@ -5,6 +5,15 @@ internal object NativeEngine {
     external fun create(): Long
     external fun destroy(handle: Long)
     external fun evict(path: String): Boolean
+    /** Progressive tape writer: only the decode thread that created a handle may use it. */
+    external fun tapeCreate(path: String, capacityFrames: Long, key: ByteArray): Long
+    external fun tapeAppend(handle: Long, interleaved: FloatArray, frames: Int): Boolean
+    external fun tapeFinish(handle: Long, actualFrames: Long): Boolean
+    external fun tapeClose(handle: Long, keep: Boolean)
+    /** Frames of a complete tape at [path]; 0 when missing, still being written or not a tape. */
+    external fun tapeComplete(path: String): Long
+    /** Deletes a tape whose writer died; true when it was one. */
+    external fun tapeReap(path: String): Boolean
     external fun move(handle: Long, path: String, source: Long, skip: Boolean, gain: Float): Long
     external fun next(handle: Long, path: String, source: Long, gain: Float): Boolean
     external fun withdraw(handle: Long, generation: Long): Boolean

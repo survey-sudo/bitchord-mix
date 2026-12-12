@@ -2,10 +2,14 @@
 #include <jni.h>
 #include <chrono>
 #include <thread>
+#include <new>
+#include <cstring>
+#include <sys/stat.h>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <unistd.h>
 #include "loopmix/output_ring.h"
+#include "loopmix/tape_file.h"
 
 namespace {
 using namespace bitchord::loopmix;
@@ -20,10 +24,17 @@ std::string text(JNIEnv* env, jstring value) {
   env->ReleaseStringUTFChars(value, raw);
   return result;
 }
-std::shared_ptr<TapeSource> tape(JNIEnv* env, jstring path) {
+// Frames a tape must already cover before the engine starts playing from it: half a second.
+constexpr int64_t kPrebufferFrames = 24000;
+
+// Opens a tape that may still be decoding. [needFrames] is how much of it must be decoded already;
+// a tape shorter than that only has to be complete. Zero asks for nothing beyond a valid mapping:
+// a script checks its own spans against the watermark when it is prepared.
+std::shared_ptr<TapeSource> tape(JNIEnv* env, jstring path, int64_t needFrames = 0) {
   auto t = std::make_shared<TapeSource>();
   std::string err;
-  if (!t->openMmap(text(env, path), 48000, err) || !t->valid() || t->decodedFrames() != t->totalFrames()) return {};
+  if (!t->openMmap(text(env, path), 48000, err) || !t->valid()) return {};
+  if (t->decodedFrames() < std::min(t->totalFrames(), needFrames)) return {};
   return t;
 }
 }  // namespace
@@ -41,9 +52,58 @@ JNIEXPORT jboolean JNICALL ENGINE(evict)(JNIEnv* env, jobject, jstring path) {
   close(fd);
   return ok;
 }
+// ---- Progressive tape writer. One handle per tape being decoded; only its decode thread calls these.
+JNIEXPORT jlong JNICALL ENGINE(tapeCreate)(JNIEnv* env, jobject, jstring path, jlong capacityFrames, jbyteArray key) {
+  uint8_t digest[32] = {};
+  if (key && env->GetArrayLength(key) >= 32) env->GetByteArrayRegion(key, 0, 32, reinterpret_cast<jbyte*>(digest));
+  auto* writer = new (std::nothrow) TapeFileWriter();
+  std::string err;
+  if (!writer || !writer->create(text(env, path), capacityFrames, digest, 48000, err)) { delete writer; return 0; }
+  return reinterpret_cast<jlong>(writer);
+}
+JNIEXPORT jboolean JNICALL ENGINE(tapeAppend)(JNIEnv* env, jobject, jlong h, jfloatArray data, jint frames) {
+  auto* writer = reinterpret_cast<TapeFileWriter*>(h);
+  if (!writer || frames < 0 || env->GetArrayLength(data) < frames * 2) return false;
+  jfloat* samples = env->GetFloatArrayElements(data, nullptr);
+  if (!samples) return false;
+  const bool ok = writer->append(samples, frames);
+  env->ReleaseFloatArrayElements(data, samples, JNI_ABORT);
+  return ok;
+}
+JNIEXPORT jboolean JNICALL ENGINE(tapeFinish)(JNIEnv*, jobject, jlong h, jlong actualFrames) {
+  auto* writer = reinterpret_cast<TapeFileWriter*>(h);
+  return writer && writer->finish(actualFrames);
+}
+JNIEXPORT void JNICALL ENGINE(tapeClose)(JNIEnv*, jobject, jlong h, jboolean keep) {
+  auto* writer = reinterpret_cast<TapeFileWriter*>(h);
+  if (!writer) return;
+  writer->close(keep);
+  delete writer;
+}
+// Frames of a complete tape on disk, 0 when the file is missing, still being written or not a tape.
+JNIEXPORT jlong JNICALL ENGINE(tapeComplete)(JNIEnv* env, jobject, jstring path) {
+  const int fd = open(text(env, path).c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return 0;
+  unsigned char head[kTapeCapacityOffset + 8] = {};
+  int64_t total = 0, watermark = 0;
+  struct stat st {};
+  const bool ok = pread(fd, head, sizeof(head), 0) == static_cast<ssize_t>(sizeof(head)) &&
+                  std::memcmp(head, "BCTAPE01", 8) == 0 && fstat(fd, &st) == 0;
+  if (ok) {
+    std::memcpy(&total, head + kTapeTotalOffset, 8);
+    std::memcpy(&watermark, head + kTapeWatermarkOffset, 8);
+  }
+  close(fd);
+  return ok && total > 0 && watermark == total && int64_t(st.st_size) >= kTapeHeaderBytes + total * 8 ? total : 0;
+}
+// A tape whose writer died (watermark short of total, no lease held): deleted, true when it was.
+JNIEXPORT jboolean JNICALL ENGINE(tapeReap)(JNIEnv* env, jobject, jstring path) {
+  return tapeIsStale(text(env, path), true);
+}
+
 JNIEXPORT jlong JNICALL ENGINE(move)(JNIEnv* env, jobject, jlong h, jstring path, jlong source, jboolean skip, jfloat gain) {
   auto& s = stream(h);
-  auto t = tape(env, path);
+  auto t = tape(env, path, source + kPrebufferFrames);
   if (!t) return -1;
   s.requestMove(t, source, skip, gain);
   if (!s.flushMove()) return -1;
@@ -53,7 +113,7 @@ JNIEXPORT jlong JNICALL ENGINE(move)(JNIEnv* env, jobject, jlong h, jstring path
   return s.played.load();
 }
 JNIEXPORT jboolean JNICALL ENGINE(next)(JNIEnv* env, jobject, jlong h, jstring path, jlong source, jfloat gain) {
-  auto t = tape(env, path);
+  auto t = tape(env, path, source + kPrebufferFrames);
   return t && stream(h).engine.loadNextDeck(t, source, gain);
 }
 JNIEXPORT jboolean JNICALL ENGINE(withdraw)(JNIEnv*, jobject, jlong h, jlong generation) {

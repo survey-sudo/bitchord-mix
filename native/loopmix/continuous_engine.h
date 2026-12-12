@@ -37,7 +37,10 @@ class TapeSource {
   void openOwned(std::vector<float> interleaved, int sampleRate, const std::string& id = "");
 
   const float* data() const { return data_; }
-  int64_t totalFrames() const { return totalFrames_; }
+  /** Real frame count; for a tape still being written, the capacity until the writer finishes. */
+  int64_t totalFrames() const {
+    return sharedTotal_ ? sharedTotal_->load(std::memory_order_acquire) : totalFrames_;
+  }
   int64_t decodedFrames() const {
     return sharedDecoded_ ? sharedDecoded_->load(std::memory_order_acquire) : decodedFrames_.load(std::memory_order_acquire);
   }
@@ -46,24 +49,22 @@ class TapeSource {
   const std::string& id() const { return id_; }
   bool valid() const { return data_ != nullptr && totalFrames_ > 0; }
 
-  /** Read one stereo frame safely against coverage watermark; returns false if starved/EOF. */
+  /** Read one stereo frame safely against the coverage watermark; false if starved (decode behind) or past
+   * the end. The watermark is loaded first with acquire ordering: only frames below it are ever touched. */
   inline bool readFrame(int64_t frame, float& outL, float& outR, bool& starved) const {
-    if (frame < 0 || frame >= totalFrames_) {
-      outL = 0.f;
-      outR = 0.f;
-      return false;
+    if (frame >= 0) {
+      const int64_t cov = decodedFrames();
+      if (frame < cov) {
+        const size_t idx = static_cast<size_t>(frame) * 2;
+        outL = data_[idx];
+        outR = data_[idx + 1];
+        return true;
+      }
+      if (frame < totalFrames()) starved = true;
     }
-    const int64_t cov = decodedFrames();
-    if (frame >= cov) {
-      outL = 0.f;
-      outR = 0.f;
-      starved = true;
-      return false;
-    }
-    const size_t idx = static_cast<size_t>(frame) * 2;
-    outL = data_[idx];
-    outR = data_[idx + 1];
-    return true;
+    outL = 0.f;
+    outR = 0.f;
+    return false;
   }
 
   /** Slice planar stereo window [startFrame, startFrame + count) for a prepared script renderer. */
@@ -82,6 +83,7 @@ class TapeSource {
   size_t mappedBytes_ = 0;
   std::vector<float> owned_;
   const std::atomic<int64_t>* sharedDecoded_ = nullptr;
+  const std::atomic<int64_t>* sharedTotal_ = nullptr;
 };
 
 /** Exact observed terminal state emitted by ContinuousEngine at HANDOVER. */
@@ -245,6 +247,7 @@ class ContinuousEngine {
   SpscRing<Resource*, 129> retired_;
   // Only touched by the control worker; bounded to 64 outstanding publications.
   std::vector<std::unique_ptr<Resource>> resources_;
+  bool starvedReported_ = false;
   std::atomic<int64_t> publishedFrame_{0}, publishedSource_{0};
   std::atomic<bool> publishedFinished_{false};
 

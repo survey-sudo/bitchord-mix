@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Kushagra Singh. GPL-3.0-or-later, with the rest of BitChord.
 
 #include "loopmix/continuous_engine.h"
+#include "loopmix/tape_file.h"
 
 #include <fcntl.h>
 #include <sys/file.h>
@@ -50,6 +51,7 @@ void TapeSource::close() {
   }
   data_ = nullptr;
   sharedDecoded_ = nullptr;
+  sharedTotal_ = nullptr;
   totalFrames_ = 0;
   decodedFrames_.store(0, std::memory_order_release);
 }
@@ -71,35 +73,55 @@ bool TapeSource::openMmap(const std::string& path, int sampleRate, std::string& 
     err = "invalid tape file size (must be non-empty stereo float32): " + path;
     return false;
   }
-  const size_t bytes = static_cast<size_t>(st.st_size);
-  void* ptr = mmap(nullptr, bytes, PROT_READ, MAP_SHARED, fd, 0);
+  const size_t fileBytes = static_cast<size_t>(st.st_size);
+  unsigned char head[kTapeCapacityOffset + 8] = {};
+  const bool tapeHeader = fileBytes >= size_t(kTapeHeaderBytes) &&
+      ::pread(fd, head, sizeof(head), 0) == static_cast<ssize_t>(sizeof(head)) &&
+      std::memcmp(head, "BCTAPE01", 8) == 0;
+  size_t offset = 0, mapBytes = fileBytes;
+  if (tapeHeader) {
+    int32_t words[4];
+    int64_t total = 0, watermark = 0, capacity = 0;
+    std::memcpy(words, head + 8, sizeof(words));
+    std::memcpy(&total, head + kTapeTotalOffset, 8);
+    std::memcpy(&watermark, head + kTapeWatermarkOffset, 8);
+    std::memcpy(&capacity, head + kTapeCapacityOffset, 8);
+    const int64_t onDisk = (int64_t(fileBytes) - kTapeHeaderBytes) / 8;
+    if (words[0] != 1 || words[1] != sampleRate || words[2] != 2 || words[3] != 32) {
+      ::close(fd); err = "unsupported tape header"; return false;
+    }
+    // A tape from the whole-file writer has no capacity word and is exactly its declared size. A
+    // progressive one is mapped at its capacity, but its watermark can only cover bytes that exist.
+    const bool progressive = capacity != 0;
+    if (!progressive) capacity = total;
+    if (total <= 0 || total > capacity || watermark < 0 || watermark > total || watermark > onDisk ||
+        (!progressive && onDisk != total)) {
+      ::close(fd); err = "truncated tape"; return false;
+    }
+    offset = size_t(kTapeHeaderBytes);
+    mapBytes = size_t(kTapeHeaderBytes) + size_t(capacity) * 8;
+  }
+  void* ptr = mmap(nullptr, mapBytes, PROT_READ, MAP_SHARED, fd, 0);
   if (ptr == MAP_FAILED) {
     ::close(fd);
     err = "mmap failed for tape: " + path;
     return false;
   }
-  madvise(ptr, bytes, MADV_SEQUENTIAL);
+  if (tapeHeader && flock(fd, LOCK_SH | LOCK_NB) != 0) {
+    munmap(ptr, mapBytes); ::close(fd); err = "evicting tape"; return false;
+  }
+  madvise(ptr, std::min(mapBytes, fileBytes), MADV_SEQUENTIAL);
   fd_ = fd;
   mapped_ = ptr;
-  mappedBytes_ = bytes;
+  mappedBytes_ = mapBytes;
   const auto* header = static_cast<const uint8_t*>(ptr);
-  const bool tapeHeader = bytes >= 4096 && std::memcmp(header, "BCTAPE01", 8) == 0;
-  size_t offset = tapeHeader ? 4096 : 0;
   if (tapeHeader) {
-    if (*reinterpret_cast<const int64_t*>(header + 24) != int64_t((bytes - offset) / 8)) {
-      close(); err = "truncated tape"; return false;
-    }
-    const auto* words = reinterpret_cast<const int32_t*>(header + 8);
-    if (words[0] != 1 || words[1] != sampleRate || words[2] != 2 || words[3] != 32) {
-      munmap(ptr, bytes); ::close(fd); mapped_ = nullptr; mappedBytes_ = 0; fd_ = -1;
-      err = "unsupported tape header"; return false;
-    }
-    if (flock(fd, LOCK_SH | LOCK_NB) != 0) { close(); err = "evicting tape"; return false; }
-    sharedDecoded_ = reinterpret_cast<const std::atomic<int64_t>*>(header + 64);
+    sharedTotal_ = reinterpret_cast<const std::atomic<int64_t>*>(header + kTapeTotalOffset);
+    sharedDecoded_ = reinterpret_cast<const std::atomic<int64_t>*>(header + kTapeWatermarkOffset);
   }
   data_ = reinterpret_cast<const float*>(header + offset);
-  totalFrames_ = static_cast<int64_t>((bytes - offset) / (2 * sizeof(float)));
-  decodedFrames_.store(totalFrames_, std::memory_order_release);
+  totalFrames_ = static_cast<int64_t>((mapBytes - offset) / (2 * sizeof(float)));
+  if (!tapeHeader) decodedFrames_.store(totalFrames_, std::memory_order_release);
   sampleRate_ = sampleRate;
   id_ = path;
   return true;
@@ -123,7 +145,7 @@ bool TapeSource::slicePlanar(int64_t startFrame, int count,
   const int64_t cov = decodedFrames();
   for (int i = 0; i < count; ++i) {
     const int64_t f = startFrame + i;
-    if (f >= 0 && f < totalFrames_ && f < cov) {
+    if (f >= 0 && f < cov) {
       const size_t idx = static_cast<size_t>(f) * 2;
       left[static_cast<size_t>(i)] = data_[idx];
       right[static_cast<size_t>(i)] = data_[idx + 1];
@@ -616,10 +638,14 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
       outInterleaved[2 * (offset + i)] = limited.left;
       outInterleaved[2 * (offset + i) + 1] = limited.right;
     }
+    // A decode that is behind starves block after block: say so once per episode, not 100 times a second.
     if (starvedBlock) {
-      emit(EngineEvent{EngineEvent::Type::TAPE_STARVED, engineFrame_, 0, "",
-                       tapeId(cur.tape), "", "read_past_watermark", false, {}});
-    }
+      if (!starvedReported_) {
+        starvedReported_ = true;
+        emit(EngineEvent{EngineEvent::Type::TAPE_STARVED, engineFrame_, 0, "",
+                         tapeId(cur.tape), "", "read_past_watermark", false, {}});
+      }
+    } else starvedReported_ = false;
     engineFrame_ += sub;
     offset += sub;
   }

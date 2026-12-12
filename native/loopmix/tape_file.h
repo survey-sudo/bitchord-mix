@@ -1,0 +1,139 @@
+// Progressive tape file: header, then interleaved float32 stereo frames at the engine rate.
+//
+//   0   "BCTAPE01"           8   int32 version = 1     12  int32 rate     16  int32 channels = 2
+//   20  int32 bits = 32      24  int64 totalFrames     32  32-byte content key
+//   64  int64 decodedFrames  72  int64 capacityFrames  (rest of the 4096-byte header is zero)
+//
+// While a tape is being written totalFrames is the capacity (an upper bound the mapping is sized
+// for) and decodedFrames, the watermark, grows. finish() sets totalFrames to the real count and the
+// watermark to the same value, which is also what a complete tape from the whole-file writer looks like.
+//
+// Writer protocol, the reason a reader mapping the file can never fault:
+//   * frames are only ever appended with write() at the current end, never with ftruncate or a seek
+//     past it, so every page up to the file size has real data;
+//   * the watermark is stored (pwrite) only after the frames it covers have been written;
+//   * the watermark never exceeds the file size and never decreases.
+// Readers map capacity bytes read-only (pages past EOF fault only if touched, and a reader only
+// touches frames below the watermark it loaded with acquire ordering).
+//
+// Both the writer and every reader hold flock(LOCK_SH) on the file, so eviction (LOCK_EX|LOCK_NB)
+// can never remove a tape that is being written or played.
+#pragma once
+
+#include <cerrno>
+#include <cstdint>
+#include <cstring>
+#include <string>
+
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace bitchord::loopmix {
+
+constexpr int64_t kTapeHeaderBytes = 4096;
+constexpr int64_t kTapeTotalOffset = 24;
+constexpr int64_t kTapeKeyOffset = 32;
+constexpr int64_t kTapeWatermarkOffset = 64;
+constexpr int64_t kTapeCapacityOffset = 72;
+
+class TapeFileWriter {
+ public:
+  TapeFileWriter() = default;
+  ~TapeFileWriter() { close(true); }
+  TapeFileWriter(const TapeFileWriter&) = delete;
+  TapeFileWriter& operator=(const TapeFileWriter&) = delete;
+
+  /** Creates the file exclusively, writes the header with a zero watermark, takes the shared lease. */
+  bool create(const std::string& path, int64_t capacityFrames, const uint8_t* key32, int sampleRate,
+              std::string& err) {
+    close(true);
+    if (capacityFrames <= 0 || sampleRate <= 0) { err = "invalid tape capacity"; return false; }
+    fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd_ < 0) { err = "cannot create tape"; return false; }
+    if (flock(fd_, LOCK_SH | LOCK_NB) != 0) { err = "cannot lease tape"; abandon(path); return false; }
+    unsigned char header[kTapeHeaderBytes] = {};
+    std::memcpy(header, "BCTAPE01", 8);
+    const int32_t words[4] = {1, sampleRate, 2, 32};
+    std::memcpy(header + 8, words, sizeof(words));
+    std::memcpy(header + kTapeTotalOffset, &capacityFrames, 8);
+    if (key32) std::memcpy(header + kTapeKeyOffset, key32, 32);
+    std::memcpy(header + kTapeCapacityOffset, &capacityFrames, 8);
+    if (!writeAll(header, kTapeHeaderBytes, 0)) { err = "cannot write tape header"; abandon(path); return false; }
+    path_ = path;
+    capacity_ = capacityFrames;
+    written_ = 0;
+    return true;
+  }
+
+  /** Appends [frames] interleaved stereo frames at the end, then publishes the new watermark. */
+  bool append(const float* interleaved, int64_t frames) {
+    if (fd_ < 0 || frames < 0 || written_ + frames > capacity_) return false;
+    if (frames == 0) return true;
+    if (!writeAll(interleaved, frames * 8, kTapeHeaderBytes + written_ * 8)) return false;
+    written_ += frames;
+    return storeWord(kTapeWatermarkOffset, written_);
+  }
+
+  /** The real frame count is known: shrink the total (readers see end-of-tape there), publish all of it. */
+  bool finish(int64_t actualFrames) {
+    if (fd_ < 0 || actualFrames != written_) return false;
+    if (actualFrames != capacity_ && !storeWord(kTapeTotalOffset, actualFrames)) return false;
+    return storeWord(kTapeWatermarkOffset, actualFrames);
+  }
+
+  int64_t written() const { return written_; }
+  int64_t capacity() const { return capacity_; }
+
+  /** Releases the lease. keep=false also unlinks, for a tape that must never be reused. */
+  void close(bool keep) {
+    if (fd_ < 0) return;
+    if (!keep && !path_.empty()) ::unlink(path_.c_str());
+    ::close(fd_);
+    fd_ = -1;
+    path_.clear();
+  }
+
+ private:
+  void abandon(const std::string& path) { ::close(fd_); fd_ = -1; ::unlink(path.c_str()); }
+
+  bool writeAll(const void* data, int64_t bytes, int64_t offset) {
+    const auto* p = static_cast<const unsigned char*>(data);
+    while (bytes > 0) {
+      const ssize_t n = ::pwrite(fd_, p, static_cast<size_t>(bytes), offset);
+      if (n < 0) { if (errno == EINTR) continue; return false; }
+      if (n == 0) return false;
+      p += n; offset += n; bytes -= n;
+    }
+    return true;
+  }
+  // The frame counts stay far below 2^32, so the upper word is always zero and an 8-byte store is
+  // never observed torn in a way that could overstate the watermark.
+  bool storeWord(int64_t offset, int64_t value) { return writeAll(&value, 8, offset); }
+
+  int fd_ = -1;
+  std::string path_;
+  int64_t capacity_ = 0, written_ = 0;
+};
+
+/** A tape left behind by a writer that died: complete header but watermark below total, and nobody
+ * holds a lease. Deleted when [remove]. Returns true when it was stale. */
+inline bool tapeIsStale(const std::string& path, bool remove) {
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  unsigned char header[kTapeCapacityOffset + 8] = {};
+  const ssize_t n = ::pread(fd, header, sizeof(header), 0);
+  bool stale = false;
+  if (n == static_cast<ssize_t>(sizeof(header)) && std::memcmp(header, "BCTAPE01", 8) == 0) {
+    int64_t total = 0, watermark = 0;
+    std::memcpy(&total, header + kTapeTotalOffset, 8);
+    std::memcpy(&watermark, header + kTapeWatermarkOffset, 8);
+    stale = watermark < total && flock(fd, LOCK_EX | LOCK_NB) == 0;
+    if (stale && remove) ::unlink(path.c_str());
+  }
+  ::close(fd);
+  return stale;
+}
+
+}  // namespace bitchord::loopmix
