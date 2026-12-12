@@ -7,6 +7,7 @@
 // Copyright (C) 2026 Kushagra Singh. GPL-3.0-or-later, with the rest of BitChord.
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -131,6 +132,13 @@ struct PreparedScript {
   // Samples [0, primedHeadFrames) already rendered by the uniform 1024-frame preroll block crossing frame 0.
   std::vector<float> primedHead;
   int primedHeadFrames = 0;
+  // Fixed 1024-frame staging buffer so Renderer::render() always sees uniform 1024-frame
+  // blocks regardless of callback buffer size or originEngineFrame alignment.
+  static constexpr int kRenderChunkFrames = 1024;
+  std::array<float, kRenderChunkFrames * 2> chunkBuf{};
+  int64_t nextRenderFrame = 0;
+  int chunkReadPos = 0;
+  int chunkValidFrames = 0;
   std::shared_ptr<TapeSource> outTape;
   std::shared_ptr<TapeSource> inTape;
   std::unique_ptr<Renderer> renderer;

@@ -138,6 +138,9 @@ bool ContinuousEngine::armScript(std::shared_ptr<PreparedScript> script) {
                      "past_horizon", false, {}});
     return false;
   }
+  script->nextRenderFrame = script->primedHeadFrames;
+  script->chunkReadPos = 0;
+  script->chunkValidFrames = 0;
   armedScript_ = std::move(script);
   scriptCommitted_ = false;
   emit(EngineEvent{EngineEvent::Type::SCRIPT_ARMED, engineFrame_, armedScript_->generation,
@@ -155,6 +158,40 @@ bool ContinuousEngine::withdrawScript(int64_t generation) {
   armedScript_.reset();
   return true;
 }
+
+namespace {
+
+void renderFromPreparedScript(PreparedScript& s, int64_t localFrame, float* dst, int count) {
+  int done = 0;
+  int64_t cur = localFrame;
+  while (done < count) {
+    if (cur < s.primedHeadFrames) {
+      const int take = std::min(count - done, static_cast<int>(s.primedHeadFrames - cur));
+      std::memcpy(dst + static_cast<size_t>(done) * 2,
+                  s.primedHead.data() + static_cast<size_t>(cur) * 2,
+                  static_cast<size_t>(take) * 2 * sizeof(float));
+      done += take;
+      cur += take;
+      continue;
+    }
+    if (s.chunkReadPos >= s.chunkValidFrames) {
+      s.renderer->render(s.nextRenderFrame, s.chunkBuf.data(), PreparedScript::kRenderChunkFrames);
+      s.nextRenderFrame += PreparedScript::kRenderChunkFrames;
+      s.chunkReadPos = 0;
+      s.chunkValidFrames = PreparedScript::kRenderChunkFrames;
+    }
+    const int avail = s.chunkValidFrames - s.chunkReadPos;
+    const int take = std::min(count - done, avail);
+    std::memcpy(dst + static_cast<size_t>(done) * 2,
+                s.chunkBuf.data() + static_cast<size_t>(s.chunkReadPos) * 2,
+                static_cast<size_t>(take) * 2 * sizeof(float));
+    s.chunkReadPos += take;
+    done += take;
+    cur += take;
+  }
+}
+
+}  // namespace
 
 bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* preLimiterInterleaved) {
   if (frames <= 0 || outInterleaved == nullptr) return !finished_;
@@ -236,14 +273,7 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
 
     if (runningScript_) {
       const int64_t localFrame = engineFrame_ - runningScript_->originEngineFrame;
-      if (localFrame < runningScript_->primedHeadFrames) {
-        sub = std::min(sub, int(runningScript_->primedHeadFrames - localFrame));
-        std::memcpy(scriptBuf_.data(),
-                    runningScript_->primedHead.data() + static_cast<size_t>(localFrame) * 2,
-                    static_cast<size_t>(sub) * 2 * sizeof(float));
-      } else {
-        runningScript_->renderer->render(localFrame, scriptBuf_.data(), sub);
-      }
+      renderFromPreparedScript(*runningScript_, localFrame, scriptBuf_.data(), sub);
 
       // Optional 10 ms equal-power unity -> script crossfade at origin if outgoing deck uses stretch.
       const bool doOriginFade = runningScript_->outUsesStretch && localFrame < joinFadeFrames_;
@@ -316,7 +346,7 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
     int fadeSub = 0;
     if (postScriptFadeRemaining_ > 0 && fadingOutScript_) {
       fadeSub = std::min(sub, postScriptFadeRemaining_);
-      fadingOutScript_->renderer->render(fadingOutScriptNextFrame_, scriptBuf_.data(), fadeSub);
+      renderFromPreparedScript(*fadingOutScript_, fadingOutScriptNextFrame_, scriptBuf_.data(), fadeSub);
       fadingOutScriptNextFrame_ += fadeSub;
     }
 
