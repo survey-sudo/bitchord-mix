@@ -61,6 +61,8 @@ internal object MaestroJointRanker {
 
     private data class MixClockEvidence(
         val audibleOverlapSec: Double,
+        val firstAudibleOverlapMixMs: Double?,
+        val lastAudibleOverlapMixMs: Double?,
         val dualVocalClashSec: Double,
         val dualBassClashSec: Double,
         val audibleLyricClash: Boolean,
@@ -86,6 +88,8 @@ internal object MaestroJointRanker {
         val hold = (plan.recipeParams["incomingHoldSec"] ?: 0.0) * 1000
         val stepMs = 200.0
         var audibleOverlapSec = 0.0
+        var firstAudibleOverlapMixMs: Double? = null
+        var lastAudibleOverlapMixMs: Double? = null
         var dualVocalClashSec = 0.0
         var dualBassClashSec = 0.0
         var vocalUnknownSec = 0.0
@@ -111,6 +115,8 @@ internal object MaestroJointRanker {
             })
             if (outDry > 0.15) outDryCutMixMs = startMs + spanMs
             if (minOf(outDry, inDry) > 0.15) {
+                if (firstAudibleOverlapMixMs == null) firstAudibleOverlapMixMs = startMs
+                lastAudibleOverlapMixMs = startMs + spanMs
                 audibleOverlapSec += dtSec
                 val aAt = plan.outgoingRhythmAt(t)
                 val bAt = plan.incomingAt(t)
@@ -187,8 +193,9 @@ internal object MaestroJointRanker {
             startMs += stepMs
         }
         val vocalState = when {
-            audibleOverlapSec <= 0.05 -> if (out.vocalPresence50fps.isNotEmpty() || incoming.vocalPresence50fps.isNotEmpty() ||
-                outLyrics.isNotEmpty() || inLyrics.isNotEmpty()) SignalEvidenceState.OBSERVED_QUIET else SignalEvidenceState.UNKNOWN
+            audibleOverlapSec <= 0.05 -> if ((out.vocalPresence50fps.isNotEmpty() || outLyrics.isNotEmpty()) &&
+                (incoming.vocalPresence50fps.isNotEmpty() || inLyrics.isNotEmpty())
+            ) SignalEvidenceState.OBSERVED_QUIET else SignalEvidenceState.UNKNOWN
             vocalUnknownSec >= audibleOverlapSec * 0.5 -> SignalEvidenceState.UNKNOWN
             anyVocalActive -> SignalEvidenceState.OBSERVED_ACTIVE
             else -> SignalEvidenceState.OBSERVED_QUIET
@@ -201,6 +208,8 @@ internal object MaestroJointRanker {
         val hasBassCarve = audibleOverlapSec <= 0.05 || bassCarvedSec >= audibleOverlapSec * 0.75
         return MixClockEvidence(
             audibleOverlapSec = audibleOverlapSec,
+            firstAudibleOverlapMixMs = firstAudibleOverlapMixMs,
+            lastAudibleOverlapMixMs = lastAudibleOverlapMixMs,
             dualVocalClashSec = dualVocalClashSec,
             dualBassClashSec = dualBassClashSec,
             audibleLyricClash = audibleLyricClash,
@@ -431,6 +440,22 @@ internal object MaestroJointRanker {
         val mixEvidence = evaluateMixClock(request, plan)
         val outVocalObserved = TrackSignalOps.maxVocalInWindow(out, activeStart, outEnd)
         val inVocalObserved = TrackSignalOps.maxVocalInWindow(incoming, plan.frozenEntryMs, inEnd)
+        // Evaluate single-deck vocal exposure on the actual audible overlap (or +-2 bars across strike for cut drops),
+        // keeping protected codas/vocal rides cleanly ahead of aggressive drops that cut through sung verses.
+        val audStartMix = mixEvidence.firstAudibleOverlapMixMs?.takeIf { mixEvidence.audibleOverlapSec >= 2.0 }
+        val audEndMix = mixEvidence.lastAudibleOverlapMixMs?.takeIf { mixEvidence.audibleOverlapSec >= 2.0 }
+        val audOutVoc = if (audStartMix != null && audEndMix != null) {
+            TrackSignalOps.maxVocalInWindow(out, plan.outgoingRhythmAt(audStartMix), plan.outgoingRhythmAt(audEndMix))
+        } else {
+            TrackSignalOps.maxVocalInWindow(out, (outStrike.toLong() - 2 * outBar).coerceAtLeast(0L),
+                minOf(TrackSignalOps.safeOutEndMs(out), outStrike.toLong() + outBar))
+        } ?: outVocalObserved
+        val audInVoc = if (audStartMix != null && audEndMix != null) {
+            TrackSignalOps.maxVocalInWindow(incoming, plan.incomingAt(audStartMix), plan.incomingAt(audEndMix))
+        } else {
+            TrackSignalOps.maxVocalInWindow(incoming, inStrike.toLong().coerceAtLeast(0L),
+                minOf(TrackSignalOps.safeInEndMs(incoming), inStrike.toLong() + 2 * inBar))
+        } ?: inVocalObserved
         val ridesVocal = plan.choreography?.requiresVocalStem == true &&
             (outVocalObserved ?: 0f) > .55f && inVocalObserved != null && inVocalObserved < .4f
         val mutesOutVocal = plan.choreography?.technique == DjTechnique.INSTRUMENTAL_BED &&
@@ -440,19 +465,34 @@ internal object MaestroJointRanker {
         val outCutSourceMs = plan.outgoingRhythmAt(mixEvidence.outDryCutMixMs)
         val outLyricCut = out.lyricSpans.any { outCutSourceMs in (it.startMs + 80L) until (it.endMs - 80L) } ||
             request.lyricsOut.any { outCutSourceMs in (it.startMs + 80L) until (it.endMs - 80L) }
-        // Mix-clock audible vocal protection: sequential call/response incurs zero clash penalty;
-        // simultaneous lead-over-lead incurs a steep continuous penalty; UNKNOWN is never mapped to .25 neutral.
+        val singleVocalRisk = when {
+            plan.choreography?.outgoingCodaEndMs != null -> audInVoc ?: 0f
+            ridesVocal -> audInVoc ?: 0f
+            mutesOutVocal -> TrackSignalOps.maxVocalInWindow(
+                incoming,
+                plan.frozenEntryMs,
+                minOf(inEnd, plan.incomingAt(plan.choreography!!.outgoingVocalMuteMs!!.toDouble())),
+            ) ?: 0f
+            else -> maxOf(audOutVoc ?: 0f, audInVoc ?: 0f)
+        }
+        // Mix-clock audible vocal protection: instrumental pockets and protected codas score highest;
+        // sequential call/response incurs zero dual-clash penalty; simultaneous lead-over-lead incurs a
+        // steep continuous penalty; UNKNOWN evidence is never mapped to .25 neutral.
         val vocalProtection = when (mixEvidence.vocalState) {
             SignalEvidenceState.UNKNOWN -> {
                 val unknownSpanCost = 0.15 * ((mixEvidence.audibleOverlapSec - 4.0) / 16.0).coerceIn(0.0, 1.0)
                 (0.55 - unknownSpanCost).coerceIn(0.35, 0.55)
             }
             else -> {
-                val clashPenalty = (mixEvidence.dualVocalClashSec / 2.5).coerceIn(0.0, 1.0) * 0.85
+                val singlePenalty = singleVocalRisk.coerceIn(0f, 1f) * 0.65
+                val clashPenalty = (mixEvidence.dualVocalClashSec / 2.5).coerceIn(0.0, 1.0) * 0.55
                 val lyricPenalty = if ((mixEvidence.audibleLyricClash || outLyricCut) && !ridesVocal && !mutesOutVocal) 0.20 else 0.0
-                (1.0 - clashPenalty - lyricPenalty).coerceIn(0.0, 1.0)
+                (1.0 - singlePenalty - clashPenalty - lyricPenalty).coerceIn(0.0, 1.0)
             }
         }
+        val mixDualVocalClashCost = if (mixEvidence.dualVocalClashSec > 0.2) {
+            ((mixEvidence.dualVocalClashSec - 0.2) / 2.5).coerceIn(0.0, 1.0) * 0.22
+        } else 0.0
         val bassCollisionCost = when {
             mixEvidence.dualBassClashSec > 0.4 ->
                 ((mixEvidence.dualBassClashSec - 0.4) / 3.0).coerceIn(0.0, 1.0) * 0.20
@@ -546,10 +586,17 @@ internal object MaestroJointRanker {
         val distinctCleanCue = cleanSectionArrival && abs(plan.frozenEntryMs - inStrike) > 40
         val arrivalCredit = if (distinctCleanCue || !groove.sharedArrival &&
             (cleanSectionArrival || landsOnDrop && resolvesBuild)) .04 else 0.0
+        val highMidHoleSec = report?.metrics?.get("highMidHoleSec") ?: 0.0
+        // Penalize multi-second high-mid band ownership holes as ranking evidence (preventing hollow
+        // melodySwap sweeps from gaming vocal clash), while keeping owner-approved briefStructuralRise protected.
+        val highMidHoleCost = if (highMidHoleSec > 1.0 && plan.recipeParams["structuralBriefRise"] != 1.0) {
+            ((highMidHoleSec - 1.0) / 4.0).coerceIn(0.0, 1.0) * 0.12
+        } else 0.0
         val fit = acoustic * .30 + phraseFit * .18 + vocalProtection * .20 + harmony * .12 +
             energyContinuity * .10 + tempoFit * .10 + songFit +
             0.0 - compactPenalty - entryCost - unearnedLift - openingCost -
-            simulatedEnergyCost - harmonyCost - dualVocalCost - bassCollisionCost + arrivalCredit + groove.continuity
+            simulatedEnergyCost - harmonyCost - dualVocalCost - mixDualVocalClashCost -
+            bassCollisionCost - highMidHoleCost + arrivalCredit + groove.continuity
         val otherPeakEvidence = (move == DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE) ||
             (move == DjTechnique.LOOP_ROLL_DROP_SLAM && choreography.nativeDrop) ||
             ((move?.isStemDependentMove == true || move == DjTechnique.GROOVE_TRADE) && plan.requiredStems.isNotEmpty())
@@ -561,12 +608,14 @@ internal object MaestroJointRanker {
             "acoustic" to acoustic, "phrase" to phraseFit, "vocal" to vocalProtection, "harmony" to harmony,
             "energy" to energyContinuity, "tempo" to tempoFit, "song" to songFit, "compact" to -compactPenalty,
             "entry" to -entryCost, "opening" to -openingCost, "simulatedEnergyCost" to -simulatedEnergyCost,
-            "harmonyCost" to -harmonyCost, "dualVocalCost" to -dualVocalCost, "bassCollisionCost" to -bassCollisionCost,
+            "harmonyCost" to -harmonyCost, "dualVocalCost" to -dualVocalCost,
+            "mixDualVocalClashCost" to -mixDualVocalClashCost, "bassCollisionCost" to -bassCollisionCost,
+            "highMidHoleCost" to -highMidHoleCost,
             "audibleOverlapSec" to mixEvidence.audibleOverlapSec, "dualVocalClashSec" to mixEvidence.dualVocalClashSec,
             "dualBassClashSec" to mixEvidence.dualBassClashSec,
             "vocalUnknown" to if (mixEvidence.vocalState == SignalEvidenceState.UNKNOWN) 1.0 else 0.0,
             "bassUnknown" to if (mixEvidence.bassState == SignalEvidenceState.UNKNOWN) 1.0 else 0.0,
-            "highMidHoleSec" to (report?.metrics?.get("highMidHoleSec") ?: 0.0),
+            "highMidHoleSec" to highMidHoleSec,
             "lift" to (lift ?: Double.NaN), "liftCost" to -unearnedLift, "tilt" to tilt,
             "arrival" to arrivalCredit, "grooveContinuity" to groove.continuity,
             "musical" to (fit + tilt), "taste" to 0.0,

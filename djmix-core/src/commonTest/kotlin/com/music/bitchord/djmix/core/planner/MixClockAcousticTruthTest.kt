@@ -134,10 +134,11 @@ class MixClockAcousticTruthTest {
         val unknownScore = assertNotNull(MaestroJointRanker.rank(unknownReq, listOf(plan), 1).firstOrNull())
 
         assertEquals(0.0, seqScore.scoreParts["dualVocalClashSec"] ?: -1.0, 1e-6)
+        assertEquals(0.0, seqScore.scoreParts["mixDualVocalClashCost"] ?: -1.0, 1e-6)
         assertTrue((clashScore.scoreParts["dualVocalClashSec"] ?: 0.0) >= 4.0, "got ${clashScore.scoreParts}")
         assertTrue(
-            (seqScore.scoreParts["vocal"] ?: 0.0) > (clashScore.scoreParts["vocal"] ?: 1.0) + 0.5,
-            "sequential call/response should strongly outscore dual vocal clash: seq=${seqScore.scoreParts["vocal"]} clash=${clashScore.scoreParts["vocal"]}",
+            (seqScore.scoreParts["musical"] ?: 0.0) > (clashScore.scoreParts["musical"] ?: 1.0) + 0.25,
+            "sequential call/response should strongly outscore dual vocal clash: seq=${seqScore.scoreParts} clash=${clashScore.scoreParts}",
         )
         assertEquals(1.0, unknownScore.scoreParts["vocalUnknown"])
         assertTrue(
