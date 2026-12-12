@@ -354,8 +354,8 @@ int main(int argc, char** argv) {
       while (!handedOver) {
         const int64_t srcBefore = engine.currentSourceFrame();
         const int64_t efBefore = engine.engineFrame();
-        const bool isPureSolo = efBefore + 4096 <= origin && efBefore >= (b == 0 ? 0 : (efBefore + 1));
-        const int chunk = (efBefore < origin) ? int(std::min<int64_t>(4096, origin - efBefore)) : 4096;
+        const bool isPureSolo = efBefore + 1024 <= origin && efBefore >= (b == 0 ? 0 : (efBefore + 1));
+        const int chunk = (efBefore < origin) ? int(std::min<int64_t>(1024, origin - efBefore)) : 1024;
         engine.renderBlock(blockOut.data(), chunk, blockPre.data());
         allOut.insert(allOut.end(), blockOut.begin(), blockOut.begin() + chunk * 2);
 
