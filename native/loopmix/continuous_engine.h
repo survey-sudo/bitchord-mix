@@ -12,10 +12,12 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "loopmix/club_dsp_rack.h"
 #include "loopmix/loop_mix_renderer.h"
+#include "loopmix/spsc_ring.h"
 
 namespace bitchord::loopmix {
 
@@ -36,7 +38,9 @@ class TapeSource {
 
   const float* data() const { return data_; }
   int64_t totalFrames() const { return totalFrames_; }
-  int64_t decodedFrames() const { return decodedFrames_.load(std::memory_order_acquire); }
+  int64_t decodedFrames() const {
+    return sharedDecoded_ ? sharedDecoded_->load(std::memory_order_acquire) : decodedFrames_.load(std::memory_order_acquire);
+  }
   void setDecodedFrames(int64_t frames) { decodedFrames_.store(frames, std::memory_order_release); }
   int sampleRate() const { return sampleRate_; }
   const std::string& id() const { return id_; }
@@ -49,7 +53,7 @@ class TapeSource {
       outR = 0.f;
       return false;
     }
-    const int64_t cov = decodedFrames_.load(std::memory_order_acquire);
+    const int64_t cov = decodedFrames();
     if (frame >= cov) {
       outL = 0.f;
       outR = 0.f;
@@ -77,6 +81,7 @@ class TapeSource {
   void* mapped_ = nullptr;
   size_t mappedBytes_ = 0;
   std::vector<float> owned_;
+  const std::atomic<int64_t>* sharedDecoded_ = nullptr;
 };
 
 /** Exact observed terminal state emitted by ContinuousEngine at HANDOVER. */
@@ -95,7 +100,10 @@ struct EngineEvent {
     SWAP_REFUSED,
     SCRIPT_COMMITTED,
     SCRIPT_STARTED,
+    FIRST_IN_AUDIBLE,
     HANDOVER,
+    SCRIPT_ENDED,
+    DECK_ROLES_SWAPPED,
     GAPLESS_BOUNDARY,
     TAPE_STARVED,
   };
@@ -103,12 +111,17 @@ struct EngineEvent {
   Type type = Type::SCRIPT_STARTED;
   int64_t engineFrame = 0;
   int64_t generation = 0;
-  std::string scriptId;
-  std::string trackOutId;
-  std::string trackInId;
-  std::string detail;
+  char scriptId[160]{};
+  char trackOutId[256]{};
+  char trackInId[256]{};
+  char detail[64]{};
   bool hasTerminal = false;
   ObservedTerminalHandoff terminal;
+  int64_t origin = 0, horizon = 0, firstAudibleChange = 0, inSourceFrame = 0;
+  EngineEvent() = default;
+  EngineEvent(Type type, int64_t frame, int64_t gen, std::string_view script,
+              std::string_view out, std::string_view in, const char* detail,
+              bool terminalPresent, ObservedTerminalHandoff terminalState);
 };
 
 /**
@@ -129,6 +142,8 @@ struct PreparedScript {
   int64_t handoverMixFrame = 0;
   bool outUsesStretch = false;
   bool inUsesStretch = false;
+  float inDeckEndGain = 1.f;
+  bool firstInEmitted = false;
   // Samples [0, primedHeadFrames) already rendered by the uniform 1024-frame preroll block crossing frame 0.
   std::vector<float> primedHead;
   int primedHeadFrames = 0;
@@ -147,10 +162,11 @@ struct PreparedScript {
 class ContinuousEngine {
  public:
   explicit ContinuousEngine(int sampleRate = 48000, float ceilingDbtp = -1.0f);
+  ~ContinuousEngine();
 
   int sampleRate() const { return sampleRate_; }
-  int64_t engineFrame() const { return engineFrame_; }
-  int64_t currentSourceFrame() const { return decks_[activeDeck_].sourceFrame; }
+  int64_t engineFrame() const { return publishedFrame_.load(std::memory_order_acquire); }
+  int64_t currentSourceFrame() const { return publishedSource_.load(std::memory_order_acquire); }
   int limiterLatencyFrames() const { return limiter_.latencyFrames(); }
 
   /** Load initial active deck tape (before rendering starts). */
@@ -175,24 +191,51 @@ class ContinuousEngine {
    */
   bool renderBlock(float* outInterleaved, int frames, float* preLimiterInterleaved = nullptr);
 
-  const std::vector<EngineEvent>& events() const { return events_; }
-  bool isFinished() const { return finished_; }
+  bool popEvent(EngineEvent& event) { return events_.pop(event); }
+  uint64_t lostEvents() const { return lostEvents_.load(); }
+  bool isFinished() const { return publishedFinished_.load(std::memory_order_acquire); }
+  /** Sole control-worker call. All resource destruction occurs here or after render has stopped. */
+  void collectRetired();
 
  private:
-  struct DeckSlot {
+  struct Resource {
     std::shared_ptr<TapeSource> tape;
+    std::shared_ptr<PreparedScript> script;
+    int readers = 1;  // render-thread only, never a shared_ptr on that thread
+  };
+  struct DeckSlot {
+    TapeSource* tape = nullptr;
+    Resource* owner = nullptr;
     int64_t sourceFrame = 0;
     float gain = 1.0f;
   };
 
   void emit(EngineEvent ev);
+  void release(Resource* resource);
+  void clearDeck(DeckSlot& deck);
+  void applyCommands();
+  Resource* retain(std::shared_ptr<TapeSource> tape, std::shared_ptr<PreparedScript> script = {});
+  struct Command {
+    enum Kind { ACTIVE, NEXT, ARM, WITHDRAW } kind = ACTIVE;
+    Resource* resource = nullptr;
+    int64_t frame = 0;
+    float gain = 1.f;
+  };
+  SpscRing<Command, 65> commands_;
+  SpscRing<Resource*, 129> retired_;
+  // Only touched by the control worker; bounded to 64 outstanding publications.
+  std::vector<std::unique_ptr<Resource>> resources_;
+  std::atomic<int64_t> publishedFrame_{0}, publishedSource_{0};
+  std::atomic<bool> publishedFinished_{false};
 
   int sampleRate_;
   int64_t engineFrame_ = 0;
   int activeDeck_ = 0;
   DeckSlot decks_[2];
-  std::shared_ptr<PreparedScript> armedScript_;
-  std::shared_ptr<PreparedScript> runningScript_;
+  PreparedScript* armedScript_ = nullptr;
+  PreparedScript* runningScript_ = nullptr;
+  Resource* armedOwner_ = nullptr;
+  Resource* runningOwner_ = nullptr;
   bool scriptCommitted_ = false;
   bool finished_ = false;
 
@@ -200,13 +243,15 @@ class ContinuousEngine {
   vc108::LookaheadTruePeakLimiter limiter_;
   // Pre-allocated scratch buffers (never allocated on render path).
   std::vector<float> scriptBuf_;
-  std::vector<EngineEvent> events_;
+  SpscRing<EngineEvent, 1025> events_;
+  std::atomic<uint64_t> lostEvents_{0};
 
-  // 10 ms equal-power unity <-> script join crossfade when stretch is active.
+  // Complementary gains preserve amplitude for coherent, same-source joins.
   int joinFadeFrames_ = 480;
   int postScriptFadeRemaining_ = 0;
   int postScriptFadeTotal_ = 0;
-  std::shared_ptr<PreparedScript> fadingOutScript_;
+  PreparedScript* fadingOutScript_ = nullptr;
+  Resource* fadingOwner_ = nullptr;
   int64_t fadingOutScriptNextFrame_ = 0;
 };
 

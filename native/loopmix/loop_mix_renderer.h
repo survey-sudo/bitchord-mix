@@ -335,6 +335,17 @@ struct Deck {
   std::vector<float> right;
   /** Track seconds of region sample 0. */
   double regionStart = 0;
+  // Optional read-only tape window. Its lifetime belongs to the engine script.
+  const float* tapeStereo = nullptr;
+  int64_t tapeFrames = 0;
+  size_t frames() const { return tapeStereo ? static_cast<size_t>(tapeFrames) : std::min(left.size(), right.size()); }
+  float sample(int64_t frame, int channel) const {
+    return tapeStereo ? tapeStereo[frame * 2 + channel] : (channel == 0 ? left[frame] : right[frame]);
+  }
+  void bindTape(const float* interleaved, int64_t count) {
+    tapeStereo = interleaved; tapeFrames = count;
+    std::vector<float>().swap(left); std::vector<float>().swap(right);
+  }
 
   /** Loop bounds in region samples, and where the loop lets go (unwrapped samples; huge = never). */
   int64_t loopStart = 0;
@@ -643,7 +654,10 @@ class Renderer {
   /** 4x oversampled true-peak detection with 3 ms of lookahead. */
   void setTruePeak(bool on) { truePeakExplicit_ = on; }
   /** Bypass internal vc108 limiter when hosted inside ContinuousEngine's persistent bus limiter. */
-  void setExternalLimiter(bool enabled) { externalLimiter_ = enabled; }
+  bool setExternalLimiter(bool enabled) {
+    if (enabled && !clubConfigured()) return false;
+    externalLimiter_ = enabled; return true;
+  }
   void setVc105Rack(const vc105::RackConfig& config);
   /** Setup only, before prepare(). vc105 and vc108 are alternative racks. */
   bool setVc108Rack(const Vc108RackSettings& config);

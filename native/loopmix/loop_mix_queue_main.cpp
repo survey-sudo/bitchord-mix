@@ -135,7 +135,7 @@ std::shared_ptr<PreparedScript> prepareScriptFromTapes(
     err = "vc105/vc108 conflict in " + scriptPath;
     return nullptr;
   }
-  r->setExternalLimiter(true);
+  if (!r->setExternalLimiter(true)) { err = "continuous engine requires the club bus"; return nullptr; }
 
   const int64_t outRegionStartFrame = int64_t(std::llround(outSetup.regionStartSec * sr));
   const int64_t inRegionStartFrame = int64_t(std::llround(inSetup.regionStartSec * sr));
@@ -145,10 +145,11 @@ std::shared_ptr<PreparedScript> prepareScriptFromTapes(
     const auto& tape = index == 0 ? outTape : inTape;
     const int64_t regionStart = index == 0 ? outRegionStartFrame : inRegionStartFrame;
     auto& d = r->deck(index);
-    if (!tape->slicePlanar(regionStart, setup.frameCount, d.left, d.right)) {
+    if (regionStart < 0 || regionStart + setup.frameCount > tape->decodedFrames()) {
       err = "failed to slice tape for deck " + std::to_string(index);
       return nullptr;
     }
+    d.bindTape(tape->data() + regionStart * 2, setup.frameCount);
     d.regionStart = setup.regionStartSec;
     d.loopStart = setup.loopStartFrame;
     d.loopEnd = setup.loopEndFrame;
@@ -240,7 +241,10 @@ const char* eventTypeName(EngineEvent::Type t) {
     case EngineEvent::Type::SWAP_REFUSED: return "SWAP_REFUSED";
     case EngineEvent::Type::SCRIPT_COMMITTED: return "SCRIPT_COMMITTED";
     case EngineEvent::Type::SCRIPT_STARTED: return "SCRIPT_STARTED";
+    case EngineEvent::Type::FIRST_IN_AUDIBLE: return "FIRST_IN_AUDIBLE";
     case EngineEvent::Type::HANDOVER: return "HANDOVER";
+    case EngineEvent::Type::SCRIPT_ENDED: return "SCRIPT_ENDED";
+    case EngineEvent::Type::DECK_ROLES_SWAPPED: return "DECK_ROLES_SWAPPED";
     case EngineEvent::Type::GAPLESS_BOUNDARY: return "GAPLESS_BOUNDARY";
     case EngineEvent::Type::TAPE_STARVED: return "TAPE_STARVED";
   }
@@ -309,6 +313,12 @@ int main(int argc, char** argv) {
 
   ContinuousEngine engine(sr, -1.0f);
   engine.loadActiveDeck(tapes[0], 0, 1.0f);
+  std::vector<EngineEvent> events;
+  auto drainEvents = [&] {
+    EngineEvent event;
+    while (engine.popEvent(event)) events.push_back(event);
+    engine.collectRetired();
+  };
 
   std::vector<float> allOut;
   std::vector<float> blockOut(4096 * 2, 0.f);
@@ -349,7 +359,7 @@ int main(int argc, char** argv) {
       }
 
       // Render solo + script until HANDOVER event for this boundary arrives.
-      const size_t prevEvents = engine.events().size();
+      const size_t prevEvents = events.size();
       bool handedOver = false;
       while (!handedOver) {
         const int64_t srcBefore = engine.currentSourceFrame();
@@ -357,11 +367,12 @@ int main(int argc, char** argv) {
         const bool isPureSolo = efBefore + 1024 <= origin && efBefore >= (b == 0 ? 0 : (efBefore + 1));
         const int chunk = (efBefore < origin) ? int(std::min<int64_t>(1024, origin - efBefore)) : 1024;
         engine.renderBlock(blockOut.data(), chunk, blockPre.data());
+        drainEvents();
         allOut.insert(allOut.end(), blockOut.begin(), blockOut.begin() + chunk * 2);
 
         // Verify bit-for-bit solo transparency before the limiter on pure solo blocks
         // (outside the 10 ms post-script crossfade).
-        if (efBefore < origin && (b == 0 || efBefore - engine.events().back().engineFrame > sr / 50)) {
+        if (efBefore < origin && (b == 0 || (!events.empty() && efBefore - events.back().engineFrame > sr / 50))) {
           const float* td = tapes[b]->data();
           for (int i = 0; i < chunk; ++i) {
             const int64_t sf = srcBefore + i;
@@ -377,8 +388,8 @@ int main(int argc, char** argv) {
           }
         }
 
-        for (size_t ei = prevEvents; ei < engine.events().size(); ++ei) {
-          if (engine.events()[ei].type == EngineEvent::Type::HANDOVER) {
+        for (size_t ei = prevEvents; ei < events.size(); ++ei) {
+          if (events[ei].type == EngineEvent::Type::HANDOVER) {
             handedOver = true;
             break;
           }
@@ -388,13 +399,14 @@ int main(int argc, char** argv) {
     } else {
       // Gapless boundary.
       engine.loadNextDeck(tapes[b + 1], 0, 1.0f);
-      const size_t prevEvents = engine.events().size();
+      const size_t prevEvents = events.size();
       bool crossed = false;
       while (!crossed && !engine.isFinished()) {
         engine.renderBlock(blockOut.data(), 4096, blockPre.data());
+        drainEvents();
         allOut.insert(allOut.end(), blockOut.begin(), blockOut.end());
-        for (size_t ei = prevEvents; ei < engine.events().size(); ++ei) {
-          if (engine.events()[ei].type == EngineEvent::Type::GAPLESS_BOUNDARY) {
+        for (size_t ei = prevEvents; ei < events.size(); ++ei) {
+          if (events[ei].type == EngineEvent::Type::GAPLESS_BOUNDARY) {
             crossed = true;
             break;
           }
@@ -406,6 +418,7 @@ int main(int argc, char** argv) {
   // Render remaining solo of final track through EOF + 144-frame limiter flush.
   while (!engine.isFinished()) {
     engine.renderBlock(blockOut.data(), 4096, blockPre.data());
+    drainEvents();
     allOut.insert(allOut.end(), blockOut.begin(), blockOut.end());
   }
   const int tailFrames = engine.limiterLatencyFrames();
@@ -430,8 +443,8 @@ int main(int argc, char** argv) {
        << ",\n  \"soloFramesBitExact\": " << soloFramesBitExact
        << ",\n  \"soloMaxAbsDiff\": " << soloMaxAbsDiff
        << ",\n  \"events\": [\n";
-    for (size_t i = 0; i < engine.events().size(); ++i) {
-      const auto& ev = engine.events()[i];
+    for (size_t i = 0; i < events.size(); ++i) {
+      const auto& ev = events[i];
       ef << "    {\"type\": \"" << eventTypeName(ev.type)
          << "\", \"engineFrame\": " << ev.engineFrame
          << ", \"generation\": " << ev.generation
@@ -449,7 +462,7 @@ int main(int argc, char** argv) {
            << ", \"handoverRenderFrame\": " << ev.terminal.handoverRenderFrame
            << "}";
       }
-      ef << "}" << (i + 1 < engine.events().size() ? "," : "") << "\n";
+      ef << "}" << (i + 1 < events.size() ? "," : "") << "\n";
     }
     ef << "  ]\n}\n";
   }
@@ -461,7 +474,7 @@ int main(int argc, char** argv) {
     jf << "event_type,script_id,engine_frame,output_frame,join_step,local_max_step_10ms,ratio,rms_before_10ms_db,rms_after_10ms_db,rms_delta_db,pass\n";
     const int win = sr / 100;  // 10 ms
     const int lat = engine.limiterLatencyFrames();
-    for (const auto& ev : engine.events()) {
+    for (const auto& ev : events) {
       if (ev.type != EngineEvent::Type::SCRIPT_STARTED &&
           ev.type != EngineEvent::Type::HANDOVER &&
           ev.type != EngineEvent::Type::GAPLESS_BOUNDARY) continue;

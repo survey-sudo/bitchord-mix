@@ -506,7 +506,7 @@ int64_t Deck::sampleAtEffective(int64_t unwrapped) const {
   int64_t effEnd = effectiveLoopEnd;
   if (effEnd <= loopStart) effEnd = loopEnd;
   if (effEnd <= loopStart) {
-    return (unwrapped >= 0 && unwrapped < int64_t(left.size())) ? unwrapped : -1;
+    return (unwrapped >= 0 && unwrapped < int64_t(frames())) ? unwrapped : -1;
   }
   int64_t index = unwrapped;
   const int64_t length = effEnd - loopStart;
@@ -517,7 +517,7 @@ int64_t Deck::sampleAtEffective(int64_t unwrapped) const {
       index = effEnd + (unwrapped - int64_t(releaseAt));
     }
   }
-  return (index >= 0 && index < int64_t(std::min(left.size(), right.size()))) ? index : -1;
+  return (index >= 0 && index < int64_t(frames())) ? index : -1;
 }
 
 int64_t Deck::loopEndAt(double mixSec) const {
@@ -534,7 +534,7 @@ int64_t Deck::loopEndAt(double mixSec) const {
 }
 
 vc108::Stereo Deck::stemAt(int kind, int64_t position) const {
-  if (!v2.stemsOn || !v2.stemHas[kind] || position < 0 || position >= int64_t(left.size())) return {};
+  if (!v2.stemsOn || !v2.stemHas[kind] || position < 0 || position >= int64_t(frames())) return {};
   return {v2.stemQL[kind][position] * v2.stemScale[kind], v2.stemQR[kind][position] * v2.stemScale[kind]};
 }
 
@@ -555,11 +555,11 @@ void Deck::readEffective(int64_t unwrapped, int seamSamples, double mixSec, floa
     leftOut = rightOut = 0;
     return;
   }
-  leftOut = left[head] * headGain;
-  rightOut = right[head] * headGain;
+  leftOut = sample(head, 0) * headGain;
+  rightOut = sample(head, 1) * headGain;
   if (tail >= 0) {
-    leftOut += left[tail] * tailGain;
-    rightOut += right[tail] * tailGain;
+    leftOut += sample(tail, 0) * tailGain;
+    rightOut += sample(tail, 1) * tailGain;
   }
 }
 
@@ -574,11 +574,11 @@ int64_t Deck::sampleAt(int64_t unwrapped) const {
       index = loopEnd + (unwrapped - int64_t(releaseAt));
     }
   }
-  return (index >= 0 && index < int64_t(std::min(left.size(), right.size()))) ? index : -1;
+  return (index >= 0 && index < int64_t(frames())) ? index : -1;
 }
 
 double Deck::inputEnd() const {
-  const double size = double(std::min(left.size(), right.size()));
+  const double size = double(frames());
   // Only a fully decoded loop body can repeat. Truncated/malformed loops
   // retain their real physical EOF instead of manufacturing available music.
   if (loopStart >= 0 && loopEnd > loopStart && loopEnd <= size && releaseAt >= loopEnd) {
@@ -595,8 +595,8 @@ void Deck::read(int64_t unwrapped, int seamSamples, float& leftOut, float& right
     rightOut = 0;
     return;
   }
-  leftOut = left[index];
-  rightOut = right[index];
+  leftOut = sample(index, 0);
+  rightOut = sample(index, 1);
   const int64_t length = loopEnd - loopStart;
   if (length <= 2 || seamSamples <= 1) return;
   const int seamEff = std::min(seamSamples, std::max(1, int(length / 2)));
@@ -605,12 +605,12 @@ void Deck::read(int64_t unwrapped, int seamSamples, float& leftOut, float& right
   const int64_t pos = (unwrapped - loopStart) % length;
   if (pos < 0 || pos >= seamEff) return;
   const int64_t tail = loopEnd + pos;
-  if (tail < 0 || tail >= int64_t(left.size()) || tail >= int64_t(right.size())) return;
+  if (tail < 0 || tail >= int64_t(frames())) return;
   const float t = float(pos) / float(seamEff);
   const float intoLoop = std::sin(t * float(kPi / 2.0));
   const float fromTail = std::cos(t * float(kPi / 2.0));
-  leftOut = left[index] * intoLoop + left[tail] * fromTail;
-  rightOut = right[index] * intoLoop + right[tail] * fromTail;
+  leftOut = sample(index, 0) * intoLoop + sample(tail, 0) * fromTail;
+  rightOut = sample(index, 1) * intoLoop + sample(tail, 1) * fromTail;
 }
 
 double Deck::trackSecondsAt(double unwrapped, double sampleRate) const {
@@ -967,7 +967,7 @@ void Renderer::prepareVc108() {
     if (deck.clubRoll) {
       const double startFrame = deck.rollStartMixSec * sampleRate_;
       const double position = deck.playbackPosition(startFrame);
-      deck.clubRollLimit = int64_t(deck.left.size());
+      deck.clubRollLimit = int64_t(deck.frames());
       deck.clubRollSource = int64_t(std::clamp(position, 0., double(deck.clubRollLimit)));
       deck.clubRollBeatSamples = deck.rollBeatSec * sampleRate_ * deck.playbackRate(startFrame);
       deck.clubRoll = deck.clubRollSource < deck.clubRollLimit;
@@ -1115,7 +1115,7 @@ void Renderer::prepare() {
     else if (highQuality_) deck.activeStretch().presetDefault(2, float(sampleRate_), true);
     else deck.activeStretch().presetCheaper(2, float(sampleRate_), true);
     deck.started = false;
-    deck.finished = deck.left.empty() || deck.left.size() != deck.right.size() || deck.knotTimes.size() < 2;
+    deck.finished = deck.frames() == 0 || (!deck.tapeStereo && deck.left.size() != deck.right.size()) || deck.knotTimes.size() < 2;
     deck.activeStartFrame = 0.0;
     deck.heldStartup = false;
     deck.heldPrimed = false;
@@ -1657,7 +1657,7 @@ std::vector<AcousticProbeWindow> Renderer::renderAcousticProbe(int64_t startFram
     const int64_t wanted = std::llround(sampleRate_ * (std::max(clubHandoverSec(), clubTrimStartSec() + recovery) + 4 * vc108BeatSec_));
     const int64_t last = incoming.knotTimes.empty() ? endFrame : std::llround(incoming.knotTimes.back());
     const int64_t available = last + std::max<int64_t>(0,
-        int64_t(std::min(incoming.left.size(), incoming.right.size())) - referenceEdge(1, last));
+        int64_t(incoming.frames()) - referenceEdge(1, last));
     const int64_t stop = int64_t(std::min(incoming.stopAt * sampleRate_, double(maxFrame)));
     const int64_t bounded = std::min({wanted, available, stop, int64_t(sampleRate_) * 180});
     endFrame = std::max(endFrame, bounded);
@@ -1665,11 +1665,11 @@ std::vector<AcousticProbeWindow> Renderer::renderAcousticProbe(int64_t startFram
   // Reference evidence must contain decoded source, never zero-filled absent
   // pre-roll/tail. A short actual reference remains explicit; missing context
   // produces no reference windows and therefore cannot pass native verification.
-  const int64_t outFrames = int64_t(std::min(decks_[0].left.size(), decks_[0].right.size()));
+  const int64_t outFrames = int64_t(decks_[0].frames());
   const int64_t outEdge = referenceEdge(0, startFrame);
   const int64_t preFrames = outEdge >= 0 && outEdge <= outFrames ? std::min(outEdge, contextFrames) : 0;
   const int64_t preStart = startFrame - preFrames;
-  const int64_t inFrames = int64_t(std::min(decks_[1].left.size(), decks_[1].right.size()));
+  const int64_t inFrames = int64_t(decks_[1].frames());
   const int64_t inEdge = referenceEdge(1, endFrame);
   const int64_t postFrames = inEdge >= 0 && inEdge < inFrames ? std::min(inFrames - inEdge, contextFrames) : 0;
   const int64_t first = std::min(startFrame, firstFrame());
@@ -1766,8 +1766,8 @@ std::vector<AcousticProbeWindow> Renderer::renderAcousticProbe(int64_t startFram
       const auto position = trackEdge + (frame - edge);
       std::array<vc108::Stereo, 2> dry{}, vocal{};
       std::array<bool, 2> stem{};
-      if (trackEdge >= 0 && position >= 0 && position < int64_t(std::min(deck.left.size(), deck.right.size()))) {
-        dry[index] = {deck.left[position], deck.right[position]};
+      if (trackEdge >= 0 && position >= 0 && position < int64_t(deck.frames())) {
+        dry[index] = {deck.sample(position, 0), deck.sample(position, 1)};
         stem[index] = deck.v2.stemsOn && deck.v2.stemHas[0];
         if (stem[index]) vocal[index] = deck.stemAt(0, position);
       }
@@ -1799,8 +1799,8 @@ std::vector<AcousticProbeWindow> Renderer::renderAcousticProbe(int64_t startFram
       for (int n = 0; n < reference.frameCount; ++n) {
         const int64_t position = referenceEdge(index, reference.startFrame + n);
         vc108::Stereo raw{};
-        if (position >= 0 && position < int64_t(std::min(deck.left.size(), deck.right.size())))
-          raw = vc108::Stereo{deck.left[position], deck.right[position]} * deck.level;
+        if (position >= 0 && position < int64_t(deck.frames()))
+          raw = vc108::Stereo{deck.sample(position, 0), deck.sample(position, 1)} * deck.level;
         else complete = false;
         const double left = weighting.tick(0, raw.left), right = weighting.tick(1, raw.right);
         reference.summedLufs += left * left + right * right;
@@ -1995,7 +1995,7 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
       const double loopBeats = rollLoopBeatsNative(beatsInto, deck.rollTotalBeats, deck.rollScheduleBeats);
       const double effSamples = loopBeats * deck.rollBeatSec * sr;
       deck.effectiveLoopEnd = deck.loopStart + int64_t(std::llround(effSamples));
-      if (deck.effectiveLoopEnd > int64_t(deck.left.size()) && deck.effectiveLoopEnd > deck.loopEnd) {
+      if (deck.effectiveLoopEnd > int64_t(deck.frames()) && deck.effectiveLoopEnd > deck.loopEnd) {
         deck.effectiveLoopEnd = deck.loopEnd;
       }
       if (deck.effectiveLoopEnd <= deck.loopStart) deck.effectiveLoopEnd = -1;
@@ -2700,7 +2700,7 @@ bool Deck::tapsPlain(int64_t unwrapped, int seamSamples, int64_t& index, int64_t
   const int64_t pos = (unwrapped - loopStart) % length;
   if (pos < 0 || pos >= seamEff) return true;
   const int64_t t = loopEnd + pos;
-  if (t < 0 || t >= int64_t(left.size()) || t >= int64_t(right.size())) return true;
+  if (t < 0 || t >= int64_t(frames())) return true;
   const float u = float(pos) / float(seamEff);
   wIndex = std::sin(u * float(kPi / 2.0));
   wTail = std::cos(u * float(kPi / 2.0));
@@ -2722,7 +2722,7 @@ bool Deck::tapsEffective(int64_t unwrapped, int seamSamples, double mixSec, int6
     if (rolling || unwrapped < int64_t(releaseAt)) index = start + (unwrapped - start) % (effEnd - start);
     else index = effEnd + (unwrapped - int64_t(releaseAt));
   }
-  if (index < 0 || index >= int64_t(left.size()) || index >= int64_t(right.size())) return false;
+  if (index < 0 || index >= int64_t(frames())) return false;
   const int64_t useLen = effEnd - start;
   if (useLen <= 2 || seamSamples <= 1) return true;
   const int seamEff = std::min(seamSamples, std::max(1, int(useLen / 2)));
@@ -2731,7 +2731,7 @@ bool Deck::tapsEffective(int64_t unwrapped, int seamSamples, double mixSec, int6
   const int64_t pos = (unwrapped - start) % useLen;
   if (pos < 0 || pos >= seamEff) return true;
   const int64_t t = effEnd + pos;
-  if (t < 0 || t >= int64_t(left.size()) || t >= int64_t(right.size())) return true;
+  if (t < 0 || t >= int64_t(frames())) return true;
   const float u = float(pos) / float(seamEff);
   wIndex = std::sin(u * float(kPi / 2.0));
   wTail = std::cos(u * float(kPi / 2.0));
@@ -2800,8 +2800,8 @@ void Deck::readStems(int64_t unwrapped, int seamSamples, double mixSec, const fl
   // gO * dry + sum_k (g_k - gO) * stem_k  ==  sum_k g_k * stem_k  with OTHER = dry - V - D - B.
   auto mixAt = [&](int64_t at, float& l, float& r) {
     const size_t s = size_t(at);
-    float sl = gO * left[s];
-    float sr = gO * right[s];
+    float sl = gO * sample(s, 0);
+    float sr = gO * sample(s, 1);
     for (int k = 0; k < 3; ++k) {
       if (c[k] == 0.f) continue;
       sl += c[k] * v2.stemScale[k] * float(v2.stemQL[k][s]);
@@ -3085,7 +3085,7 @@ void Renderer::prepareV2() {
     for (int k = 0; k < 3; ++k) {
       if (!v.stemHas[k]) continue;
       any = true;
-      if (v.stemQL[k].size() != deck.left.size() || v.stemQR[k].size() != deck.left.size()) sizesOk = false;
+      if (v.stemQL[k].size() != deck.frames() || v.stemQR[k].size() != deck.frames()) sizesOk = false;
     }
     // A mismatched stem set falls back to the dry deck, never to silence.
     v.stemsOn = any && sizesOk && !deck.finished;

@@ -15,9 +15,21 @@
 namespace bitchord::loopmix {
 
 namespace {
-constexpr float kHalfPi = 1.5707963267948966f;
 constexpr int kMaxBlockFrames = 1024;
+std::string_view tapeId(const TapeSource* tape) { return tape ? std::string_view(tape->id()) : std::string_view{}; }
+template<size_t N> void copyText(char (&dst)[N], std::string_view src) {
+  const size_t count = std::min(src.size(), N - 1);
+  if (count) std::memcpy(dst, src.data(), count);
+  dst[count] = 0;
+}
 }  // namespace
+
+EngineEvent::EngineEvent(Type eventType, int64_t frame, int64_t gen, std::string_view script,
+                         std::string_view out, std::string_view in, const char* why,
+                         bool terminalPresent, ObservedTerminalHandoff terminalState)
+    : type(eventType), engineFrame(frame), generation(gen), hasTerminal(terminalPresent), terminal(terminalState) {
+  copyText(scriptId, script); copyText(trackOutId, out); copyText(trackInId, in); copyText(detail, why);
+}
 
 TapeSource::~TapeSource() { close(); }
 
@@ -32,6 +44,7 @@ void TapeSource::close() {
     fd_ = -1;
   }
   data_ = nullptr;
+  sharedDecoded_ = nullptr;
   totalFrames_ = 0;
   decodedFrames_.store(0, std::memory_order_release);
 }
@@ -54,7 +67,7 @@ bool TapeSource::openMmap(const std::string& path, int sampleRate, std::string& 
     return false;
   }
   const size_t bytes = static_cast<size_t>(st.st_size);
-  void* ptr = mmap(nullptr, bytes, PROT_READ, MAP_PRIVATE, fd, 0);
+  void* ptr = mmap(nullptr, bytes, PROT_READ, MAP_SHARED, fd, 0);
   if (ptr == MAP_FAILED) {
     ::close(fd);
     err = "mmap failed for tape: " + path;
@@ -64,8 +77,19 @@ bool TapeSource::openMmap(const std::string& path, int sampleRate, std::string& 
   fd_ = fd;
   mapped_ = ptr;
   mappedBytes_ = bytes;
-  data_ = reinterpret_cast<const float*>(ptr);
-  totalFrames_ = static_cast<int64_t>(bytes / (2 * sizeof(float)));
+  const auto* header = static_cast<const uint8_t*>(ptr);
+  const bool tapeHeader = bytes >= 4096 && std::memcmp(header, "BCTAPE01", 8) == 0;
+  size_t offset = tapeHeader ? 4096 : 0;
+  if (tapeHeader) {
+    const auto* words = reinterpret_cast<const int32_t*>(header + 8);
+    if (words[0] != 1 || words[1] != sampleRate || words[2] != 2 || words[3] != 32) {
+      munmap(ptr, bytes); ::close(fd); mapped_ = nullptr; mappedBytes_ = 0; fd_ = -1;
+      err = "unsupported tape header"; return false;
+    }
+    sharedDecoded_ = reinterpret_cast<const std::atomic<int64_t>*>(header + 64);
+  }
+  data_ = reinterpret_cast<const float*>(header + offset);
+  totalFrames_ = static_cast<int64_t>((bytes - offset) / (2 * sizeof(float)));
   decodedFrames_.store(totalFrames_, std::memory_order_release);
   sampleRate_ = sampleRate;
   id_ = path;
@@ -87,7 +111,7 @@ bool TapeSource::slicePlanar(int64_t startFrame, int count,
   if (!valid() || count <= 0) return false;
   left.assign(static_cast<size_t>(count), 0.f);
   right.assign(static_cast<size_t>(count), 0.f);
-  const int64_t cov = decodedFrames_.load(std::memory_order_acquire);
+  const int64_t cov = decodedFrames();
   for (int i = 0; i < count; ++i) {
     const int64_t f = startFrame + i;
     if (f >= 0 && f < totalFrames_ && f < cov) {
@@ -107,64 +131,104 @@ ContinuousEngine::ContinuousEngine(int sampleRate, float /*ceilingDbtp*/)
 }
 
 void ContinuousEngine::loadActiveDeck(std::shared_ptr<TapeSource> tape, int64_t startSourceFrame, float gain) {
-  decks_[activeDeck_].tape = std::move(tape);
-  decks_[activeDeck_].sourceFrame = startSourceFrame;
-  decks_[activeDeck_].gain = gain;
-  finished_ = false;
+  auto* resource = retain(std::move(tape));
+  if (resource && !commands_.push({Command::ACTIVE, resource, startSourceFrame, gain})) resources_.pop_back();
 }
 
 void ContinuousEngine::loadNextDeck(std::shared_ptr<TapeSource> tape, int64_t startSourceFrame, float gain) {
-  const int next = 1 - activeDeck_;
-  decks_[next].tape = std::move(tape);
-  decks_[next].sourceFrame = startSourceFrame;
-  decks_[next].gain = gain;
+  auto* resource = retain(std::move(tape));
+  if (resource && !commands_.push({Command::NEXT, resource, startSourceFrame, gain})) resources_.pop_back();
 }
 
 void ContinuousEngine::emit(EngineEvent ev) {
-  events_.push_back(std::move(ev));
+  if (!events_.push(ev)) lostEvents_.fetch_add(1, std::memory_order_relaxed);
 }
 
 bool ContinuousEngine::armScript(std::shared_ptr<PreparedScript> script) {
-  if (!script || !script->renderer) {
-    emit(EngineEvent{EngineEvent::Type::SWAP_REFUSED, engineFrame_, script ? script->generation : 0,
-                     script ? script->scriptId : "", "", "", "null_script", false, {}});
-    return false;
-  }
-  if (armedScript_ && scriptCommitted_) {
-    emit(EngineEvent{EngineEvent::Type::SWAP_REFUSED, engineFrame_, script->generation,
-                     script->scriptId,
-                     script->outTape ? script->outTape->id() : "",
-                     script->inTape ? script->inTape->id() : "",
-                     "already_committed", false, {}});
-    return false;
-  }
-  if (script->horizonEngineFrame <= engineFrame_ || script->originEngineFrame < engineFrame_) {
-    emit(EngineEvent{EngineEvent::Type::SWAP_REFUSED, engineFrame_, script->generation,
-                     script->scriptId,
-                     script->outTape ? script->outTape->id() : "",
-                     script->inTape ? script->inTape->id() : "",
-                     "past_horizon", false, {}});
-    return false;
-  }
+  if (!script || !script->renderer || script->horizonEngineFrame <= engineFrame() ||
+      script->originEngineFrame < engineFrame()) return false;
   script->nextRenderFrame = script->primedHeadFrames;
   script->chunkReadPos = 0;
   script->chunkValidFrames = 0;
-  armedScript_ = std::move(script);
-  scriptCommitted_ = false;
-  emit(EngineEvent{EngineEvent::Type::SCRIPT_ARMED, engineFrame_, armedScript_->generation,
-                   armedScript_->scriptId,
-                   armedScript_->outTape ? armedScript_->outTape->id() : "",
-                   armedScript_->inTape ? armedScript_->inTape->id() : "",
-                   "", false, {}});
-  return true;
+  auto* resource = retain({}, std::move(script));
+  if (!resource) return false;
+  if (commands_.push({Command::ARM, resource})) return true;
+  resources_.pop_back();
+  return false;
 }
 
 bool ContinuousEngine::withdrawScript(int64_t generation) {
-  if (!armedScript_) return false;
-  if (scriptCommitted_ || engineFrame_ >= armedScript_->horizonEngineFrame) return false;
-  if (armedScript_->generation != generation) return false;
-  armedScript_.reset();
-  return true;
+  return commands_.push({Command::WITHDRAW, nullptr, generation});
+}
+
+ContinuousEngine::~ContinuousEngine() = default;  // caller joins render before destruction
+
+ContinuousEngine::Resource* ContinuousEngine::retain(std::shared_ptr<TapeSource> tape,
+                                                    std::shared_ptr<PreparedScript> script) {
+  collectRetired();
+  if (resources_.size() >= 64) return nullptr;
+  auto resource = std::make_unique<Resource>();
+  resource->tape = std::move(tape); resource->script = std::move(script);
+  auto* raw = resource.get();
+  resources_.push_back(std::move(resource));
+  return raw;
+}
+
+void ContinuousEngine::collectRetired() {
+  Resource* resource;
+  while (retired_.pop(resource)) {
+    const auto found = std::find_if(resources_.begin(), resources_.end(),
+        [resource](const auto& item) { return item.get() == resource; });
+    if (found != resources_.end()) resources_.erase(found);
+  }
+}
+
+void ContinuousEngine::release(Resource* resource) {
+  if (resource && --resource->readers == 0) {
+    // At most 64 resources can exist, so this 128-slot retirement ring cannot fill.
+    retired_.push(resource);
+  }
+}
+
+void ContinuousEngine::clearDeck(DeckSlot& deck) {
+  release(deck.owner);
+  deck = {};
+}
+
+void ContinuousEngine::applyCommands() {
+  Command command;
+  while (commands_.pop(command)) {
+    if (command.kind == Command::ACTIVE || command.kind == Command::NEXT) {
+      auto& deck = decks_[command.kind == Command::ACTIVE ? activeDeck_ : 1 - activeDeck_];
+      clearDeck(deck);
+      deck.owner = command.resource;
+      deck.tape = command.resource->tape.get();
+      deck.sourceFrame = command.frame; deck.gain = command.gain;
+      finished_ = false;
+    } else if (command.kind == Command::WITHDRAW) {
+      if (armedScript_ && armedScript_->generation == command.frame && !scriptCommitted_ &&
+          engineFrame_ < armedScript_->horizonEngineFrame) {
+        armedScript_ = nullptr; release(armedOwner_); armedOwner_ = nullptr;
+      }
+    } else {
+      auto* script = command.resource->script.get();
+      const char* refused = runningScript_ || (armedScript_ && scriptCommitted_) ? "already_committed"
+          : script->horizonEngineFrame <= engineFrame_ || script->originEngineFrame < engineFrame_ ? "past_horizon" : nullptr;
+      if (refused) {
+        emit({EngineEvent::Type::SWAP_REFUSED, engineFrame_, script->generation, script->scriptId,
+              tapeId(script->outTape.get()), tapeId(script->inTape.get()), refused, false, {}});
+        release(command.resource);
+      } else {
+        release(armedOwner_); armedOwner_ = command.resource; armedScript_ = script;
+        scriptCommitted_ = false;
+        EngineEvent event{EngineEvent::Type::SCRIPT_ARMED, engineFrame_, script->generation, script->scriptId,
+              tapeId(script->outTape.get()), tapeId(script->inTape.get()), "", false, {}};
+        event.origin = script->originEngineFrame; event.horizon = script->horizonEngineFrame;
+        event.firstAudibleChange = script->originEngineFrame;
+        emit(event);
+      }
+    }
+  }
 }
 
 namespace {
@@ -204,6 +268,7 @@ void renderFromPreparedScript(PreparedScript& s, int64_t localFrame, float* dst,
 bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* preLimiterInterleaved) {
   if (frames <= 0 || outInterleaved == nullptr) return !finished_;
   [[maybe_unused]] const vc108::ScopedFtz ftz;
+  applyCommands();
 
   int offset = 0;
   while (offset < frames) {
@@ -214,8 +279,8 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
       scriptCommitted_ = true;
       emit(EngineEvent{EngineEvent::Type::SCRIPT_COMMITTED, engineFrame_, armedScript_->generation,
                        armedScript_->scriptId,
-                       armedScript_->outTape ? armedScript_->outTape->id() : "",
-                       armedScript_->inTape ? armedScript_->inTape->id() : "",
+                        tapeId(armedScript_->outTape.get()),
+                        tapeId(armedScript_->inTape.get()),
                        "", false, {}});
     }
 
@@ -227,12 +292,13 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
         if (toOrigin < sub) sub = static_cast<int>(toOrigin);
       } else {
         // Start script at exact originEngineFrame.
-        runningScript_ = std::move(armedScript_);
+        runningScript_ = armedScript_; armedScript_ = nullptr;
+        runningOwner_ = armedOwner_; armedOwner_ = nullptr;
         scriptCommitted_ = true;
         emit(EngineEvent{EngineEvent::Type::SCRIPT_STARTED, engineFrame_, runningScript_->generation,
                          runningScript_->scriptId,
-                         runningScript_->outTape ? runningScript_->outTape->id() : "",
-                         runningScript_->inTape ? runningScript_->inTape->id() : "",
+                          tapeId(runningScript_->outTape.get()),
+                          tapeId(runningScript_->inTape.get()),
                          "", false, {}});
       }
     }
@@ -241,16 +307,18 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
       const int64_t remaining = runningScript_->endEngineFrame - engineFrame_;
       if (remaining <= 0) {
         // Complete script & swap active deck to B at exact handoverInSourceFrame.
-        auto done = std::move(runningScript_);
+        auto* done = runningScript_; runningScript_ = nullptr;
+        auto* owner = runningOwner_; runningOwner_ = nullptr;
         const int nextDeck = 1 - activeDeck_;
+        clearDeck(decks_[nextDeck]);
         if (done->inTape) {
-          decks_[nextDeck].tape = done->inTape;
+          decks_[nextDeck].tape = done->inTape.get();
+          decks_[nextDeck].owner = owner; ++owner->readers;
         }
         decks_[nextDeck].sourceFrame = done->handoverInSourceFrame;
-        decks_[nextDeck].gain = 1.0f;
+        decks_[nextDeck].gain = done->inDeckEndGain;
         // Release outgoing deck slot.
-        decks_[activeDeck_].tape.reset();
-        decks_[activeDeck_].sourceFrame = 0;
+        clearDeck(decks_[activeDeck_]);
         activeDeck_ = nextDeck;
 
         ObservedTerminalHandoff term{};
@@ -263,17 +331,22 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
 
         emit(EngineEvent{EngineEvent::Type::HANDOVER, engineFrame_, done->generation,
                          done->scriptId,
-                         done->outTape ? done->outTape->id() : "",
-                         done->inTape ? done->inTape->id() : "",
-                         "", true, term});
+                          tapeId(done->outTape.get()),
+                          tapeId(done->inTape.get()),
+                          "", true, term});
+        emit({EngineEvent::Type::DECK_ROLES_SWAPPED, engineFrame_, done->generation, done->scriptId,
+              tapeId(done->outTape.get()), tapeId(done->inTape.get()), "", false, {}});
+        emit({EngineEvent::Type::SCRIPT_ENDED, engineFrame_, done->generation, done->scriptId,
+              tapeId(done->outTape.get()), tapeId(done->inTape.get()), "", false, {}});
 
         // If Deck B was stretched, keep a 10 ms equal-power crossfade back to kUnity.
         if (done->inUsesStretch && joinFadeFrames_ > 0) {
-          fadingOutScript_ = std::move(done);
+          release(fadingOwner_);
+          fadingOutScript_ = done; fadingOwner_ = owner;
           fadingOutScriptNextFrame_ = fadingOutScript_->handoverMixFrame;
           postScriptFadeTotal_ = joinFadeFrames_;
           postScriptFadeRemaining_ = joinFadeFrames_;
-        }
+        } else release(owner);
         continue;
       }
       if (remaining < sub) sub = static_cast<int>(remaining);
@@ -296,8 +369,8 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
           soloL *= outDeck.gain;
           soloR *= outDeck.gain;
           const float u = static_cast<float>(localFrame + i) / static_cast<float>(joinFadeFrames_);
-          const float wSolo = std::cos(u * kHalfPi);
-          const float wScript = std::sin(u * kHalfPi);
+          const float wSolo = 1.f - u;
+          const float wScript = u;
           preL = wSolo * soloL + wScript * preL;
           preR = wSolo * soloR + wScript * preR;
         }
@@ -322,10 +395,9 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
       // Check gapless handoff to standby deck.
       const int nextDeck = 1 - activeDeck_;
       if (decks_[nextDeck].tape && decks_[nextDeck].sourceFrame < decks_[nextDeck].tape->totalFrames()) {
-        const std::string outId = cur.tape ? cur.tape->id() : "";
-        const std::string inId = decks_[nextDeck].tape->id();
-        cur.tape.reset();
-        cur.sourceFrame = 0;
+        const auto outId = tapeId(cur.tape);
+        const auto inId = tapeId(decks_[nextDeck].tape);
+        clearDeck(cur);
         activeDeck_ = nextDeck;
         emit(EngineEvent{EngineEvent::Type::GAPLESS_BOUNDARY, engineFrame_, 0, "", outId, inId, "gapless", false, {}});
         continue;
@@ -369,13 +441,13 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
       if (i < fadeSub) {
         const int doneF = postScriptFadeTotal_ - postScriptFadeRemaining_;
         const float u = static_cast<float>(doneF) / static_cast<float>(postScriptFadeTotal_);
-        const float wScript = std::cos(u * kHalfPi);
-        const float wSolo = std::sin(u * kHalfPi);
+        const float wScript = 1.f - u;
+        const float wSolo = u;
         preL = wScript * scriptBuf_[static_cast<size_t>(i) * 2] + wSolo * preL;
         preR = wScript * scriptBuf_[static_cast<size_t>(i) * 2 + 1] + wSolo * preR;
         postScriptFadeRemaining_--;
         if (postScriptFadeRemaining_ == 0) {
-          fadingOutScript_.reset();
+          fadingOutScript_ = nullptr; release(fadingOwner_); fadingOwner_ = nullptr;
         }
       }
 
@@ -389,11 +461,14 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
     }
     if (starvedBlock) {
       emit(EngineEvent{EngineEvent::Type::TAPE_STARVED, engineFrame_, 0, "",
-                       cur.tape ? cur.tape->id() : "", "", "read_past_watermark", false, {}});
+                       tapeId(cur.tape), "", "read_past_watermark", false, {}});
     }
     engineFrame_ += sub;
     offset += sub;
   }
+  publishedSource_.store(decks_[activeDeck_].sourceFrame, std::memory_order_release);
+  publishedFinished_.store(finished_, std::memory_order_release);
+  publishedFrame_.store(engineFrame_, std::memory_order_release);
   return !finished_;
 }
 
