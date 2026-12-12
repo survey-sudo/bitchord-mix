@@ -64,8 +64,24 @@ bool writeStereoPcm16Wav(const std::string& path, int sr, const float* interleav
   return out.good();
 }
 
+uint16_t readU16(const uint8_t* p) { return uint16_t(p[0]) | (uint16_t(p[1]) << 8); }
+uint32_t readU32(const uint8_t* p) {
+  return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+}
+bool readWavAtRate(const std::string&, std::vector<float>&, std::vector<float>&, int, std::string& err) {
+  err = "wav_unused_in_queue_cli";
+  return false;
+}
+bool writeWavStereo16(const std::string& path, const std::vector<float>& samples, size_t frames, int sr, std::string& err) {
+  if (!writeStereoPcm16Wav(path, sr, samples.data(), int64_t(frames))) { err = "write_failed"; return false; }
+  return true;
+}
+
 #include "loopmix/loop_mix_host_script.h"
 #include "loopmix/loop_mix_host_render.h"
+
+using render_script::JsonParser;
+using render_script::JsonVal;
 
 bool deckUsesStretch(const render_script::CanonicalDeckSetup& setup) {
   if (setup.knotFrames.size() < 2) return false;
@@ -146,15 +162,26 @@ std::shared_ptr<PreparedScript> prepareScriptFromTapes(
   }
 
   if (const JsonVal* envs = root.get("envelopes")) {
-    for (const auto& e : envs->arr) {
-      std::vector<double> t;
-      std::vector<float> v;
-      if (const JsonVal* ts = e.get("timesSec")) for (const auto& x : ts->arr) t.push_back(x.num);
-      if (const JsonVal* vs = e.get("values")) for (const auto& x : vs->arr) v.push_back(float(x.num));
-      const int kind = render_script::parseEnvelopeKind(e.get("kind"));
-      if (kind >= 0 && !t.empty() && t.size() == v.size()) {
-        r->setEnvelope(render_script::canonicalDeckIndex(e.get("deck")), kind,
-                       t.data(), v.data(), int(t.size()), e.boolField("exponential"));
+    for (const auto& lane : envs->arr) {
+      const int kind = render_script::parseEnvelopeKind(lane.get("kind"));
+      auto* slot = render_script::envelopeSlot(r->deck(render_script::canonicalDeckIndex(lane.get("deck"))), kind);
+      if (!slot) continue;
+      if (const JsonVal* ts = lane.get("timesSec")) for (const auto& t : ts->arr) slot->times.push_back(t.num);
+      if (const JsonVal* vs = lane.get("values")) for (const auto& v : vs->arr) slot->values.push_back(float(v.num));
+      slot->exponential = lane.boolField("exponential", kind == 2 || kind == 3);
+    }
+  }
+  if (const auto* rackNode = root.get("vc108Rack")) {
+    if (const auto* decks = rackNode->get("decks")) {
+      for (int deck = 0; deck < 2 && deck < int(decks->arr.size()); ++deck) {
+        if (const auto* lanes = decks->arr[deck].get("lanes")) {
+          for (const auto& lane : lanes->arr) {
+            auto* slot = render_script::envelopeSlot(r->deck(deck), render_script::parseEnvelopeKind(lane.get("kind")));
+            if (!slot) continue;
+            if (const JsonVal* ts = lane.get("timesSec")) for (const auto& t : ts->arr) slot->times.push_back(t.num);
+            if (const JsonVal* vs = lane.get("values")) for (const auto& v : vs->arr) slot->values.push_back(float(v.num));
+          }
+        }
       }
     }
   }
