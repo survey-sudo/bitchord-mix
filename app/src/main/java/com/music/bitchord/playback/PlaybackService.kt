@@ -663,7 +663,9 @@ class PlaybackService : MediaLibraryService() {
     private var engine: EnginePlayer? = null
     private var engineDsp: DspChain? = null
     private val activePlayer: Player? get() = engine ?: player
-    private fun wantsEngine() = DevOverrides.engineAutomix && AppSettings.smartFadeEnabled.value
+    // Bit-perfect and USB-direct modes bypass the mixer's own output path (spec §2.6).
+    private fun wantsEngine() = DevOverrides.engineAutomix && AppSettings.smartFadeEnabled.value &&
+        AppSettings.bitPerfectMode.value == BitPerfectMode.OFF
 
     // Post out of the listener batch: a legacy adopt can exchange active and spare
     // before the batch completes. Revalidate both identity and phase at the switch.
