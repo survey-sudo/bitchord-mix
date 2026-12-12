@@ -215,6 +215,7 @@ class FloorUpgradeRecoveryTest {
     @Test fun inFlightDryBuildNearCommitLeadIsNotCancelledForReactiveFloor() {
         val dryPlan = upgrade().copy(
             planId = "plan-8-S2-PHRASE_BLEND-202435-62772-25449",
+            recipeId = "S2",
             frozenExitMs = 202_435L,
             barDurationMs = 1_585L,
             requiredStems = emptySet(),
@@ -229,8 +230,11 @@ class FloorUpgradeRecoveryTest {
         assertIs<MixState.Preparing>(kept)
         assertEquals(dryPlan, kept.plan)
         assertTrue(tickEffects.none { it is MixEffect.StartPrepare || it is MixEffect.CancelPrepare })
-        // Once the dry build finishes inside the commit window, it promotes straight to Armed.
-        val (armed, armEffects) = MixMachine.reduce(kept, MixEvent.RendererPrepared(dryPlan.planId, dryPlan.generation, usedNoStemVariant = false))
+        // Once the dry build finishes before commitAt it promotes to Ready, and arms cleanly on the commit tick.
+        val (ready, _) = MixMachine.reduce(kept, MixEvent.RendererPrepared(dryPlan.planId, dryPlan.generation, usedNoStemVariant = false))
+        assertIs<MixState.Ready>(ready)
+        assertEquals(dryPlan.planId, ready.plan.planId)
+        val (armed, armEffects) = MixMachine.reduce(ready, MixEvent.Tick(196_500L, true, elapsedMs = 2_600L))
         assertIs<MixState.Armed>(armed)
         assertEquals(dryPlan.planId, armed.plan.planId)
         assertTrue(armEffects.any { it is MixEffect.Arm })
