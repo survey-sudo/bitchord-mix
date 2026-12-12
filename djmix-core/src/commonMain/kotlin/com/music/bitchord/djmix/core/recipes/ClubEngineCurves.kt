@@ -267,11 +267,11 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                 *exchange(start, arrivalImpact, if (out) 1f else 0f, if (out) 0f else 1f).toTypedArray(),
                 release to if (out) 0f else 1f)
         }
-        val exchanges = (move.bassEdges?.map { it.mixMs / 1000.0 } ?: if (move.bassSwap || muffle || loopRide ||
-            technique in setOf(DjTechnique.LR4_BASS_SWAP, DjTechnique.STAGGERED_STEM_SHUFFLE, DjTechnique.ACAPELLA_RIDE,
-                DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE)) bassEdges else emptyList())
-            .ifEmpty { if (technique in setOf(DjTechnique.STAGGERED_STEM_SHUFFLE, DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE))
-                bassEdges else emptyList() }
+        val explicitEdges = move.bassEdges.orEmpty().map { it.mixMs / 1000.0 }
+        val fallbackBassSwap = move.bassSwap || muffle || loopRide ||
+            technique in setOf(DjTechnique.LR4_BASS_SWAP, DjTechnique.STAGGERED_STEM_SHUFFLE,
+                DjTechnique.ACAPELLA_RIDE, DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE)
+        val exchanges = explicitEdges.ifEmpty { if (fallbackBassSwap) bassEdges else emptyList() }
             .filter { it > 0.0 && it < release }.distinct().sorted()
         val points = mutableListOf(0.0 to if (out) 1f else 0f)
         var aOwns = true
