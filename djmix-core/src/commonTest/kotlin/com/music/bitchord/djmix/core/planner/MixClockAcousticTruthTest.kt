@@ -123,10 +123,10 @@ class MixClockAcousticTruthTest {
             recipeParams = mapOf("clubEngine" to 1.0, "incomingHoldSec" to 0.0),
             choreography = Vc108Choreography(DjTechnique.PHRASE_BLEND, beatMatched = true, bassSwap = true),
         )
-        val seqReq = PlannerRequest(1, track("a", vocals = aVoc), track("b", vocals = bVocSeq), djLevel = DjLevel.CLUB)
-        val clashReq = PlannerRequest(1, track("a", vocals = aVoc), track("b", vocals = bVocClash), djLevel = DjLevel.CLUB)
+        val seqReq = PlannerRequest(1, track("a", vocals = aVoc), track("b", vocals = bVocSeq), djLevel = DjLevel.CLUB, positionMs = 0)
+        val clashReq = PlannerRequest(1, track("a", vocals = aVoc), track("b", vocals = bVocClash), djLevel = DjLevel.CLUB, positionMs = 0)
         val unknownReq = PlannerRequest(
-            1, track("a", vocals = emptyList()), track("b", vocals = emptyList()), djLevel = DjLevel.CLUB,
+            1, track("a", vocals = emptyList()), track("b", vocals = emptyList()), djLevel = DjLevel.CLUB, positionMs = 0,
         )
 
         val seqScore = assertNotNull(MaestroJointRanker.rank(seqReq, listOf(plan), 1).firstOrNull())
