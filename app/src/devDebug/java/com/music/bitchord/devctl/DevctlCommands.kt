@@ -33,6 +33,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
 import java.io.File
+import com.music.bitchord.playback.djmix.DevOverrides
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.zip.ZipFile
@@ -45,7 +46,17 @@ internal class DevctlCommands(private val context: Context) {
     suspend fun execute(request: DevctlRequest): JsonObject {
         request.validate()
         val result: JsonElement = when (request.action) {
+            "engine" -> withContext(Dispatchers.Main) {
+                val engine = DevOverrides.engine?.get()
+                buildJsonObject {
+                    put("enabled", DevOverrides.engineAutomix)
+                    put("status", engine?.status() ?: "ExoPlayer")
+                    if (request.query == "events") put("events", JsonArray(engine?.recent().orEmpty().map(::JsonPrimitive)))
+                    if (request.query == "capture") put("capture", engine?.capture() ?: "inactive")
+                }
+            }
             "configure" -> withContext(Dispatchers.Main) {
+                request.engineAutomix?.let(DevOverrides::setEngine)
                 request.automix?.let(AppSettings::setSmartFadeEnabled)
                 request.energy?.let(AppSettings::setAutomixEnergy)
                 if (request.energyAuto) AppSettings.setAutomixEnergyAuto()

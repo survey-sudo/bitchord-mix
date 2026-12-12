@@ -12,7 +12,13 @@ import java.io.File
  * Strictly no-op in release builds (`BuildConfig.DEBUG == false`) and lock-free on the audio thread.
  */
 object DevOverrides {
+    internal var engine: java.lang.ref.WeakReference<com.music.bitchord.playback.engine.EnginePlayer>? = null
+    @Volatile private var engineOverride: Boolean? = null
+    val engineAutomix get() = BuildConfig.DEBUG && (engineOverride ?: snapshot().engineAutomix)
+    internal fun setEngine(enabled: Boolean) { if (BuildConfig.DEBUG) engineOverride = enabled }
+
     data class Snapshot(
+        val engineAutomix: Boolean = false,
         val spliceOffsetFrames: Long = 0L,
         val forceMixEnergy: Int? = null,
         val stemsEnabledOverride: Boolean? = null,
@@ -57,6 +63,7 @@ object DevOverrides {
         runCatching {
             val json = JSONObject(file.readText())
             cached = Snapshot(
+                engineAutomix = json.optBoolean("engineAutomix", false),
                 spliceOffsetFrames = json.optLong("spliceOffsetFrames", 0L).coerceIn(-4800L, 4800L),
                 forceMixEnergy = if (json.has("forceMixEnergy") && !json.isNull("forceMixEnergy")) {
                     json.optInt("forceMixEnergy").coerceIn(0, 100)

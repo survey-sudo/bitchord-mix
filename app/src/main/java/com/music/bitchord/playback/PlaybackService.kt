@@ -79,6 +79,8 @@ import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.guava.future
 import com.music.bitchord.playback.audio.DspChain
+import com.music.bitchord.playback.engine.EnginePlayer
+import com.music.bitchord.playback.djmix.DevOverrides
 import com.music.bitchord.playback.cast.CastController
 import com.music.bitchord.playback.cast.CastPlayback
 import com.music.bitchord.playback.cast.CastSink
@@ -658,6 +660,76 @@ class PlaybackService : MediaLibraryService() {
      * capturing it.
      */
     private var player: ExoPlayer? = null
+    private var engine: EnginePlayer? = null
+    private var engineDsp: DspChain? = null
+    private val activePlayer: Player? get() = engine ?: player
+    private fun wantsEngine() = DevOverrides.engineAutomix && AppSettings.smartFadeEnabled.value
+
+    // Post out of the listener batch: a legacy adopt can exchange active and spare
+    // before the batch completes. Revalidate both identity and phase at the switch.
+    private fun enterEngineAtBoundary(exo: ExoPlayer, item: MediaItem) {
+        if (!wantsEngine()) return
+        mainHandler.post {
+            val controller = crossfade ?: return@post
+            if (engine != null || player !== exo || controller.isTransitioning() || speakers.active ||
+                versionSwapJob?.isActive == true || exo.currentMediaItem !== item || !wantsEngine()) return@post
+            val queue = (0 until exo.mediaItemCount).map(exo::getMediaItemAt)
+            val index = exo.currentMediaItemIndex
+            val position = exo.currentPosition
+            val play = exo.playWhenReady
+            val dsp = DspChain()
+            val next = EnginePlayer(this, trackAnalyzer, controller, dsp, processDjmixServices?.telemetryWriter,
+                ::wantsEngine, ::returnToExo)
+            engineDsp = dsp
+            applyEqualizer()
+            applySpatialAudioEnabled()
+            upgradeJob?.cancel()
+            exo.removeListener(playbackListener)
+            exo.removeAnalyticsListener(formatListener)
+            exo.pause()
+            exo.stop()
+            exo.clearMediaItems()
+            closeAudioEffectSession()
+            engine = next
+            DevOverrides.engine = java.lang.ref.WeakReference(next)
+            next.repeatMode = exo.repeatMode
+            next.volume = exo.volume
+            next.setMediaItems(queue, index, position)
+            next.addListener(playbackListener)
+            switchSessionPlayer(next, controller)
+            next.prepare()
+            next.playWhenReady = play
+        }
+    }
+
+    private var returningToExo = false
+    private fun returnToExo(index: Int, position: Long) {
+        val current = engine ?: return
+        val exo = player ?: return
+        val controller = crossfade ?: return
+        check(!controller.isTransitioning())
+        val queue = (0 until current.mediaItemCount).map(current::getMediaItemAt)
+        val play = current.playWhenReady
+        val advanced = index != current.currentMediaItemIndex
+        current.removeListener(playbackListener)
+        exo.repeatMode = current.repeatMode
+        exo.volume = current.volume
+        exo.setMediaItems(queue, index, position)
+        engine = null
+        engineDsp = null
+        DevOverrides.engine = null
+        exo.addListener(playbackListener)
+        exo.addAnalyticsListener(formatListener)
+        switchSessionPlayer(exo, controller)
+        current.release()
+        if (advanced) {
+            returningToExo = true
+            try { playbackListener.onMediaItemTransition(exo.currentMediaItem, Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) }
+            finally { returningToExo = false }
+        } else controller.onTrackChanged()
+        exo.prepare()
+        exo.playWhenReady = play
+    }
 
     /**
      * The idle player. Between transitions it holds nothing; to arm one,
@@ -702,7 +774,7 @@ class PlaybackService : MediaLibraryService() {
      * old provider's `(player?.currentPosition ?: 0L)` fallback.
      */
     private fun refreshPlayerPositionSnapshot() {
-        val posMs = runCatching { player?.currentPosition ?: 0L }.getOrElse {
+        val posMs = runCatching { activePlayer?.currentPosition ?: 0L }.getOrElse {
             Log.w("BitChord", "player position snapshot read failed; keeping previous", it)
             return
         }
@@ -901,7 +973,7 @@ class PlaybackService : MediaLibraryService() {
             if (snapshot.contextToken != boundedContextToken) return@launch
             window.extendTo(snapshot.songs.size)
             boundedContextRequest?.let { BoundedContextRequests.publish(it, snapshot) }
-            player?.let(::saveBoundedContextSnapshot)
+            activePlayer?.let(::saveBoundedContextSnapshot)
             scheduleBoundedContextTopUp()
         }
     }
@@ -936,7 +1008,7 @@ class PlaybackService : MediaLibraryService() {
      */
     private val castPlayback = CastPlayback(
         scope = scope,
-        localPlayer = { player },
+        localPlayer = { activePlayer },
         resolve = ::resolveForCast,
         say = { message -> Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).show() },
     )
@@ -947,7 +1019,7 @@ class PlaybackService : MediaLibraryService() {
      * [WearBridge.createSpeaker].
      */
     private val watchSpeaker by lazy {
-        WearBridge.createSpeaker(this, scope, localPlayer = { player }, onChanged = { publishWidgetState() })
+        WearBridge.createSpeaker(this, scope, localPlayer = { activePlayer }, onChanged = { publishWidgetState() })
     }
 
     /** Every remote speaker, as the one the session player reports. */
@@ -984,7 +1056,7 @@ class PlaybackService : MediaLibraryService() {
     private val queueUndoCommand = SessionCommand(ACTION_QUEUE_UNDO, Bundle.EMPTY)
 
     private data class QueueUndoFingerprint(
-        val player: ExoPlayer,
+        val player: Player,
         val items: List<MediaItem>,
         val currentIndex: Int,
         val repeatMode: Int,
@@ -1018,10 +1090,10 @@ class PlaybackService : MediaLibraryService() {
     )
 
     /** Only a matching restoration event batch may bypass pruning/cursor advancement. */
-    private data class QueueUndoRestoreBatch(val player: ExoPlayer, val items: List<MediaItem>, val index: Int) {
+    private data class QueueUndoRestoreBatch(val player: Player, val items: List<MediaItem>, val index: Int) {
         var applying = true
         val settled = CompletableDeferred<Unit>()
-        fun matches(active: ExoPlayer): Boolean = player === active &&
+        fun matches(active: Player): Boolean = player === active &&
             active.currentMediaItemIndex == index && active.mediaItemCount == items.size &&
             items.indices.all { active.getMediaItemAt(it) === items[it] }
     }
@@ -1099,8 +1171,8 @@ class PlaybackService : MediaLibraryService() {
      */
     private val playbackListener = object : Player.Listener {
         override fun onEvents(player: Player, events: Player.Events) {
-            val activePlayer = this@PlaybackService.player ?: return
-            if (player === activePlayer) updateAudioEffectSession(activePlayer)
+            val activePlayer = this@PlaybackService.activePlayer ?: return
+            if (player === activePlayer && activePlayer is ExoPlayer) updateAudioEffectSession(activePlayer)
             if (player === activePlayer) {
                 queueUndoMutationSettled?.complete(Unit)
                 queueUndoRestoreBatch?.takeIf { it.matches(activePlayer) }?.settled?.complete(Unit)
@@ -1111,7 +1183,7 @@ class PlaybackService : MediaLibraryService() {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             // The player this fired on, which is by definition the one the
             // session is currently pointed at.
-            val exoPlayer = player ?: return
+            val exoPlayer = activePlayer ?: return
             // The only number that describes what a listener actually
             // waits through. Every other timing in this app measures one
             // leg of getting a track started — a resolve, a client walk, an
@@ -1138,7 +1210,7 @@ class PlaybackService : MediaLibraryService() {
             // Nothing to read ahead for while paused, and a pause is often
             // the last thing that happens before the process goes idle.
             if (isPlaying) prefetchAround(exoPlayer) else cancelPrefetch()
-            if (isPlaying) lookForBetterCopy(exoPlayer)
+            if (isPlaying && exoPlayer is ExoPlayer) lookForBetterCopy(exoPlayer)
             savePlaybackState(exoPlayer)
             // Not strictly needed for the glyph — onPlayWhenReadyChanged has
             // already flipped that — but this is where hasNext/hasPrevious and
@@ -1202,7 +1274,7 @@ class PlaybackService : MediaLibraryService() {
             // speaker — an internal path, since the session player's door
             // already sends a listener's play to the receiver. The phone goes
             // quiet again and the receiver is asked instead.
-            if (playWhenReady) player?.let(speakers::onLocalStartedPlaying)
+            if (playWhenReady) activePlayer?.let(speakers::onLocalStartedPlaying)
             publishWidgetState(playing = playWhenReady)
             // The only place the *reason* can be read. A party has to tell a
             // pause the listener asked for from one another app imposed, and
@@ -1234,7 +1306,7 @@ class PlaybackService : MediaLibraryService() {
                     focusHeld = focusSwapFocusHeld,
                 )
             ) {
-                player?.play()
+                activePlayer?.play()
             }
         }
 
@@ -1250,7 +1322,7 @@ class PlaybackService : MediaLibraryService() {
             newPosition: Player.PositionInfo,
             reason: Int,
         ) {
-            val exoPlayer = player ?: return
+            val exoPlayer = activePlayer ?: return
             if (reason == Player.DISCONTINUITY_REASON_SEEK) {
                 invalidateQueueUndo()
                 lastSeekAt = SystemClock.elapsedRealtime()
@@ -1264,9 +1336,10 @@ class PlaybackService : MediaLibraryService() {
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             invalidateQueueUndo()
+            if (mediaItem != null && engine == null && !returningToExo) player?.let { enterEngineAtBoundary(it, mediaItem) }
             // The player this fired on, which is by definition the one the
             // session is currently pointed at.
-            val exoPlayer = player ?: return
+            val exoPlayer = activePlayer ?: return
             // A quality swap replaces the playing item, which Media3
             // reports here as a playlist change — indistinguishable, from
             // this callback's point of view, from the queue moving on. It
@@ -1345,7 +1418,7 @@ class PlaybackService : MediaLibraryService() {
             if (state == Player.STATE_IDLE) crossfade?.cancelAutoMixVisual()
             // The player this fired on, which is by definition the one the
             // session is currently pointed at.
-            val exoPlayer = player ?: return
+            val exoPlayer = activePlayer ?: return
             if (state == Player.STATE_ENDED) {
                 SleepTimer.cancel()
                 // The queue ran dry, so no transition will ever close the last
@@ -1380,9 +1453,9 @@ class PlaybackService : MediaLibraryService() {
             val previous = lastRepeatMode
             lastRepeatMode = repeatMode
             speakers.onLocalRepeatChanged(repeatMode)
-            player?.let { WearBridge.republish(this@PlaybackService, it) }
+            activePlayer?.let { WearBridge.republish(this@PlaybackService, it) }
             // Repeat-one makes the "next" track this one again.
-            player?.let { activeLoudness().nextMediaId = nextMediaIdOf(it) }
+            activePlayer?.let { activeLoudness().nextMediaId = nextMediaIdOf(it) }
             // Repeat-all loops the queue as it stands; AutoPlay's tracks are the
             // opposite of that — an endless supply of new ones — so they come
             // back out first, and native REPEAT_MODE_ALL then wraps a plain
@@ -1420,7 +1493,7 @@ class PlaybackService : MediaLibraryService() {
         override fun onTimelineChanged(timeline: Timeline, reason: Int) {
             // The player this fired on, which is by definition the one the
             // session is currently pointed at.
-            val exoPlayer = player ?: return
+            val exoPlayer = activePlayer ?: return
             checkQueueUndoValidity()
             // Whether or not it is playing: a held video buffers until this answers.
             convertVideosAround(exoPlayer)
@@ -1429,7 +1502,7 @@ class PlaybackService : MediaLibraryService() {
             // stage switches to that track on its own at the boundary.
             activeLoudness().nextMediaId = nextMediaIdOf(exoPlayer)
             if (reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) {
-                crossfade?.checkAutoMixVisualTimeline(exoPlayer)
+                if (exoPlayer is ExoPlayer) crossfade?.checkAutoMixVisualTimeline(exoPlayer)
                 speakers.onLocalQueueChanged()
                 saveQueueSnapshot(exoPlayer)
                 refreshCustomLayouts()
@@ -1657,7 +1730,7 @@ class PlaybackService : MediaLibraryService() {
         }
         scope.launch {
             LikeState.overrides
-                .map { it[player?.currentMediaItem?.mediaId] }
+                .map { it[activePlayer?.currentMediaItem?.mediaId] }
                 .distinctUntilChanged()
                 .collectLatest {
                     refreshCustomLayouts()
@@ -1667,7 +1740,7 @@ class PlaybackService : MediaLibraryService() {
         // A device file's heart, liked from the app, the notification or a widget.
         scope.launch {
             OfflinePlaylists.liked
-                .map { liked -> player?.currentMediaItem?.toSong()?.localUri?.let { it in liked } }
+                .map { liked -> activePlayer?.currentMediaItem?.toSong()?.localUri?.let { it in liked } }
                 .distinctUntilChanged()
                 .collectLatest {
                     refreshCustomLayouts()
@@ -2128,7 +2201,7 @@ class PlaybackService : MediaLibraryService() {
         exoPlayer.addListener(playbackListener)
         // After the player exists and before the session is built: the
         // session's wrapper reports the user's actions to it.
-        partySync = PartySync(scope) { player }.also { it.start() }
+        partySync = PartySync(scope) { activePlayer }.also { it.start() }
         // AutoPlay has one shared supplier in a party. The host supplies it
         // while connected; if they disappear, the lowest stable connected member
         // ID takes over. That election is deterministic on every phone, so two
@@ -2343,7 +2416,7 @@ class PlaybackService : MediaLibraryService() {
     private fun lyricPhraseSpansFor(trackId: String, durationMs: Long): List<LyricPhraseSpan> {
         val cached = lyricLinesByTrack[trackId]
         val lines = cached ?: run {
-            val item = player?.let { exo ->
+            val item = activePlayer?.let { exo ->
                 (0 until exo.mediaItemCount).firstOrNull { exo.getMediaItemAt(it).mediaId == trackId }
                     ?.let { exo.getMediaItemAt(it) }
             } ?: return emptyList()
@@ -2687,11 +2760,11 @@ class PlaybackService : MediaLibraryService() {
 
     /** Favorite and Shuffle: the only actions shown on the phone notification. */
     private fun notificationButtons(): List<CommandButton> {
-        val liked = isLiked(player?.currentMediaItem)
+        val liked = isLiked(activePlayer?.currentMediaItem)
         // The icon constant tells controllers like Android Auto what the button
         // means; the custom drawable swaps Material's sharp star for the
         // player's rounded one on the notification itself.
-        val favorite = if (!canLike(player?.currentMediaItem)) null else CommandButton.Builder(
+        val favorite = if (!canLike(activePlayer?.currentMediaItem)) null else CommandButton.Builder(
             if (liked) CommandButton.ICON_STAR_FILLED else CommandButton.ICON_STAR_UNFILLED,
         )
             .setCustomIconResId(if (liked) R.drawable.ic_notification_star_filled else R.drawable.ic_notification_star)
@@ -2719,7 +2792,7 @@ class PlaybackService : MediaLibraryService() {
 
     /** Adds Radio/Revert for controllers with room for them, e.g. Android Auto. */
     private fun carButtons(): List<CommandButton> {
-        val current = player?.currentMediaItem?.toSong()
+        val current = activePlayer?.currentMediaItem?.toSong()
         val station = current
             ?.takeIf { it.canStartStation() }
             ?.let {
@@ -2774,7 +2847,7 @@ class PlaybackService : MediaLibraryService() {
      * does not restart the song or lose the current position.
      */
     private fun startStationFromSession() {
-        val originalPlayer = player ?: return
+        val originalPlayer = activePlayer ?: return
         val currentItem = originalPlayer.currentMediaItem ?: return
         val seed = currentItem.toSong().takeIf { it.canStartStation() } ?: return
         val originalManualQueue = (0 until originalPlayer.mediaItemCount)
@@ -2799,7 +2872,7 @@ class PlaybackService : MediaLibraryService() {
             }
             if (related.isEmpty()) return@launch
 
-            val activePlayer = player ?: return@launch
+            val activePlayer = this@PlaybackService.activePlayer ?: return@launch
             val activeManualQueue = (0 until activePlayer.mediaItemCount)
                 .map { activePlayer.getMediaItemAt(it) }
                 .filterNot { it.fromAutoplay }
@@ -3298,7 +3371,7 @@ class PlaybackService : MediaLibraryService() {
 
     /** Reopens the current song through YouTube and remembers that choice. */
     private fun revertCurrentToOriginal() {
-        val activePlayer = player ?: return
+        val activePlayer = this@PlaybackService.activePlayer ?: return
         val index = activePlayer.currentMediaItemIndex
         if (index !in 0 until activePlayer.mediaItemCount) return
         val song = activePlayer.currentMediaItem?.toSong() ?: return
@@ -3325,7 +3398,8 @@ class PlaybackService : MediaLibraryService() {
      * video and audio versions of a track.
      */
     private fun swapCurrentToVersion(args: Bundle) {
-        val activePlayer = player ?: return
+        if (engine != null) return
+        val activePlayer = this@PlaybackService.activePlayer ?: return
         val index = activePlayer.currentMediaItemIndex
         if (index !in 0 until activePlayer.mediaItemCount) return
         val song = activePlayer.currentMediaItem?.toSong() ?: return
@@ -3356,7 +3430,7 @@ class PlaybackService : MediaLibraryService() {
     }
 
     private fun queueUndoFingerprint(): QueueUndoFingerprint? {
-        val raw = player ?: return null
+        val raw = activePlayer ?: return null
         val party = ListenTogether.state.value
         val context = boundedContextRegistry.snapshot()
         return QueueUndoFingerprint(
@@ -3401,7 +3475,7 @@ class PlaybackService : MediaLibraryService() {
         ) invalidateQueueUndo()
     }
 
-    private fun isQueueUndoRestoring(raw: ExoPlayer): Boolean = queueUndoRestoreBatch?.let {
+    private fun isQueueUndoRestoring(raw: Player): Boolean = queueUndoRestoreBatch?.let {
         it.player === raw && (it.applying || it.matches(raw))
     } == true
 
@@ -3482,7 +3556,7 @@ class PlaybackService : MediaLibraryService() {
 
     private suspend fun finishQueueUndoRemoval(
         before: QueueUndoFingerprint,
-        raw: ExoPlayer,
+        raw: Player,
         oldPosition: Long,
         removedCurrent: Boolean,
         mutationSettled: CompletableDeferred<Unit>,
@@ -3644,7 +3718,7 @@ class PlaybackService : MediaLibraryService() {
         if (!settleQueueUndoEdit()) return false
         checkQueueUndoValidity()
         if (queueUndoEdit !== edit) return false
-        val raw = player ?: return false
+        val raw = activePlayer ?: return false
         val before = edit.before
         val restoredWindow = before.window?.let { QueueWindow.restore(it) }
         val reinsertOnly = !edit.removedCurrent &&
@@ -3684,7 +3758,7 @@ class PlaybackService : MediaLibraryService() {
             batch.applying = false
             val settled = withTimeoutOrNull(1_000L) { batch.settled.await(); true } ?: false
             if (!settled) return false
-            if (!batch.matches(raw) || player !== raw) return false
+            if (!batch.matches(raw) || activePlayer !== raw) return false
             saveQueueSnapshotImmediately(raw)
             partySync?.onLocalIntent()
             return true
@@ -3727,7 +3801,7 @@ class PlaybackService : MediaLibraryService() {
         val from = (0 until activePlayer.mediaItemCount)
             .filter { activePlayer.getMediaItemAt(it) === original }.singleOrNull() ?: return false
         if (!activePlayer.replayFromHistory(from)) return false
-        player?.let(::saveQueueSnapshotImmediately)
+        activePlayer?.let(::saveQueueSnapshotImmediately)
         return true
     }
 
@@ -3814,7 +3888,7 @@ class PlaybackService : MediaLibraryService() {
         // Retiering the first context row can leave its index unchanged; that
         // still counts as an explicit queue edit for a listening party.
         partySync?.onLocalIntent()
-        player?.let(::saveQueueSnapshotImmediately)
+        activePlayer?.let(::saveQueueSnapshotImmediately)
         return true
     }
 
@@ -3834,7 +3908,7 @@ class PlaybackService : MediaLibraryService() {
         // A stale canonical order would let turning shuffle off splice that
         // album back in whenever the party plays one of its tracks.
         if (ListenTogether.state.value.inParty) QueueShuffle.clearCanonicalContext()
-        player?.let(QueueShuffle::toggle)
+        activePlayer?.let(QueueShuffle::toggle)
         refreshCustomLayouts()
     }
 
@@ -3844,7 +3918,7 @@ class PlaybackService : MediaLibraryService() {
      * queues cannot be based on different generations of the logical order.
      */
     private fun applyDeferredBoundedQueueEdit() {
-        val exoPlayer = player ?: return
+        val exoPlayer = activePlayer ?: return
         val window = boundedContextWindow ?: return
         if (ListenTogether.state.value.inParty || crossfade?.isTransitioning() == true) return
         val settlement = BoundedQueueEdits.settle(
@@ -3870,7 +3944,7 @@ class PlaybackService : MediaLibraryService() {
     }
 
     /** Replace only the bounded upcoming tail, retaining current/history and tiers. */
-    private fun replaceBoundedUpcoming(exoPlayer: ExoPlayer, window: QueueWindow) {
+    private fun replaceBoundedUpcoming(exoPlayer: Player, window: QueueWindow) {
         val snapshot = boundedContextRegistry.snapshot() ?: return
         if (snapshot.contextToken != boundedContextToken) return
         window.extendTo(snapshot.songs.size)
@@ -3904,7 +3978,7 @@ class PlaybackService : MediaLibraryService() {
         val requestToken = args.getString(EXTRA_BOUNDED_CONTEXT_SONGS) ?: return
         val request = BoundedContextRequests.take(requestToken) ?: return
         val result = prepareBoundedContext(request) ?: return
-        val exoPlayer = player ?: return
+        val exoPlayer = activePlayer ?: return
         crossfade?.cancelAutoMixVisual()
         exoPlayer.setMediaItems(result.mediaItems, result.startIndex, result.startPositionMs)
         saveBoundedContextSnapshot(exoPlayer)
@@ -3916,7 +3990,7 @@ class PlaybackService : MediaLibraryService() {
     private fun prepareBoundedContext(
         request: BoundedContextRequests.Request,
     ): MediaSession.MediaItemsWithStartPosition? {
-        val exoPlayer = player ?: return null
+        val exoPlayer = activePlayer ?: return null
         if (CastController.state.value.casting || castPlayback.active) {
             request.handoffToken?.let(BoundedContextRequests::discard)
             return null
@@ -4077,7 +4151,7 @@ class PlaybackService : MediaLibraryService() {
     }
 
     private fun scheduleBoundedContextTopUp() {
-        if (player?.let(::isQueueUndoRestoring) == true) return
+        if (activePlayer?.let(::isQueueUndoRestoring) == true) return
         if (boundedContextWindow == null || boundedContextToken == null) return
         boundedEditState = BoundedQueueEdits.requestTopUp(boundedEditState)
         if (boundedTopUpJob?.isActive == true) return
@@ -4092,7 +4166,7 @@ class PlaybackService : MediaLibraryService() {
     }
 
     private fun applyBoundedContextTopUp() {
-        val exoPlayer = player ?: return
+        val exoPlayer = activePlayer ?: return
         val window = boundedContextWindow ?: return
         val snapshot = boundedContextRegistry.snapshot() ?: return
         if (snapshot.contextToken != boundedContextToken) return
@@ -4128,7 +4202,7 @@ class PlaybackService : MediaLibraryService() {
         exoPlayer.addMediaItems(autoplayIndex, items)
     }
 
-    private fun boundedContextAnchor(exoPlayer: ExoPlayer): Int? {
+    private fun boundedContextAnchor(exoPlayer: Player): Int? {
         val current = exoPlayer.currentMediaItem
         if (current?.queueTier == QueueTier.CONTEXT) {
             QueueShuffle.getCanonicalIndex(current)?.let { return it }
@@ -4143,7 +4217,7 @@ class PlaybackService : MediaLibraryService() {
         return null
     }
 
-    private fun syncBoundedContextCursor(exoPlayer: ExoPlayer, mediaItem: MediaItem?) {
+    private fun syncBoundedContextCursor(exoPlayer: Player, mediaItem: MediaItem?) {
         if (isQueueUndoRestoring(exoPlayer)) return
         val window = boundedContextWindow ?: return
         if (ListenTogether.state.value.inParty) return
@@ -4159,7 +4233,7 @@ class PlaybackService : MediaLibraryService() {
 
     /** Re-establishes the local bounded projection after PartySync gives up ownership. */
     private fun rebuildBoundedContextAfterParty() {
-        val exoPlayer = player ?: return
+        val exoPlayer = activePlayer ?: return
         val window = boundedContextWindow ?: return
         val snapshot = boundedContextRegistry.snapshot() ?: return
         if (snapshot.contextToken != boundedContextToken) return
@@ -4255,7 +4329,7 @@ class PlaybackService : MediaLibraryService() {
      * everything arriving in one burst at the end of the queue.
      */
     private fun loadAutoplayForCurrentTrack() {
-        val exoPlayer = player ?: return
+        val exoPlayer = activePlayer ?: return
         if (isQueueUndoRestoring(exoPlayer)) return
         val party = ListenTogether.state.value
         if (!autoplayEnabled(party) ||
@@ -4288,7 +4362,7 @@ class PlaybackService : MediaLibraryService() {
             // time, as the web player's watchdog does.
             var seedBack = 0
             while (isActive) {
-                val activePlayer = player ?: return@launch
+                val activePlayer = this@PlaybackService.activePlayer ?: return@launch
                 val activeParty = ListenTogether.state.value
                 if (!autoplayEnabled(activeParty) ||
                     activePlayer.repeatMode == Player.REPEAT_MODE_ALL ||
@@ -4320,7 +4394,7 @@ class PlaybackService : MediaLibraryService() {
                     )
                     emptyList()
                 }
-                val latestPlayer = player ?: return@launch
+                val latestPlayer = this@PlaybackService.activePlayer ?: return@launch
                 val latestParty = ListenTogether.state.value
                 if (!autoplayEnabled(latestParty) ||
                     latestPlayer.repeatMode == Player.REPEAT_MODE_ALL ||
@@ -4381,7 +4455,7 @@ class PlaybackService : MediaLibraryService() {
                 } else {
                     delay(AUTOPLAY_WATCHDOG_MS)
                     // Paused: wait for play rather than asking on behalf of nobody.
-                    while (isActive && player?.playWhenReady == false) delay(AUTOPLAY_WATCHDOG_MS)
+                    while (isActive && this@PlaybackService.activePlayer?.playWhenReady == false) delay(AUTOPLAY_WATCHDOG_MS)
                     // This song's radio came back with nothing new: seed from an earlier one.
                     seedBack = if (at - (seedBack + 1) >= 0) seedBack + 1 else 0
                 }
@@ -4441,7 +4515,7 @@ class PlaybackService : MediaLibraryService() {
 
     /** Re-arms AutoPlay when an external queue edit empties or shrinks its tail. */
     private fun refreshAutoplayIfQueueEmpty() {
-        val exoPlayer = player ?: return
+        val exoPlayer = activePlayer ?: return
         if (isQueueUndoRestoring(exoPlayer)) return
         val aheadNow = (exoPlayer.currentMediaItemIndex + 1 until exoPlayer.mediaItemCount)
             .count { exoPlayer.getMediaItemAt(it).fromAutoplay }
@@ -4467,7 +4541,7 @@ class PlaybackService : MediaLibraryService() {
         loadAutoplayForCurrentTrack()
     }
 
-    private fun boundedAutoplayEligible(exoPlayer: ExoPlayer): Boolean {
+    private fun boundedAutoplayEligible(exoPlayer: Player): Boolean {
         val window = boundedContextWindow ?: return true
         val snapshot = boundedContextRegistry.snapshot() ?: return false
         if (snapshot.contextToken != boundedContextToken) return false
@@ -4493,7 +4567,7 @@ class PlaybackService : MediaLibraryService() {
      * in again.
      */
     private fun dropAutoplayTracksFromQueue(): List<MediaItem> {
-        val exoPlayer = player ?: return emptyList()
+        val exoPlayer = activePlayer ?: return emptyList()
         val dropped = mutableListOf<MediaItem>()
         for (index in exoPlayer.mediaItemCount - 1 downTo exoPlayer.currentMediaItemIndex + 1) {
             val item = exoPlayer.getMediaItemAt(index)
@@ -4506,7 +4580,7 @@ class PlaybackService : MediaLibraryService() {
 
     /** Clears the queue's AutoPlay tail for the duration of repeat-all, keeping it to put back. */
     private fun stashAutoplayTracks() {
-        val exoPlayer = player ?: return
+        val exoPlayer = activePlayer ?: return
         // Only ever taken once per stretch of repeat-all: cycling
         // OFF -> ALL -> ONE -> OFF sets the mode three times, and the second
         // and third of those must not overwrite a full stash with the empty
@@ -4527,7 +4601,7 @@ class PlaybackService : MediaLibraryService() {
      * [loadAutoplayForCurrentTrack] to fill the queue the ordinary way.
      */
     private fun restoreAutoplayTracks() {
-        val exoPlayer = player ?: return
+        val exoPlayer = activePlayer ?: return
         val stashed = repeatAllStash
         val seed = repeatAllStashSeed
         repeatAllStash = emptyList()
@@ -4816,7 +4890,7 @@ class PlaybackService : MediaLibraryService() {
     )
 
     private fun registerCurrentPlay() {
-        player?.currentMediaItem?.mediaId?.let(PlaybackTracker::onPlaying)
+        activePlayer?.currentMediaItem?.mediaId?.let(PlaybackTracker::onPlaying)
     }
 
     /**
@@ -4845,7 +4919,7 @@ class PlaybackService : MediaLibraryService() {
         reason: Int,
         alreadyAudible: Boolean = false,
     ) {
-        val exoPlayer = player ?: return
+        val exoPlayer = activePlayer ?: return
         syncBoundedContextCursor(exoPlayer, mediaItem)
         if (boundedContextWindow != null && !ListenTogether.state.value.inParty) {
             saveBoundedContextSnapshot(exoPlayer)
@@ -5034,13 +5108,13 @@ class PlaybackService : MediaLibraryService() {
         // it is pending by now; the ones that aren't are picked up by
         // the sampler in [reportProgress].
         cancelStaleUpgradeJob()
-        lookForBetterCopy(exoPlayer)
+        if (exoPlayer is ExoPlayer) lookForBetterCopy(exoPlayer)
         // Covers crossfades too: a blended advance never reaches
         // onMediaItemTransition, and [adoptPlayer] calls this handler by hand.
         publishWidgetState()
         loadLyricsForCurrentTrack()
         if (exoPlayer.isPlaying) startLyricsTicker()
-        crossfade?.onTrackChanged()
+        if (engine == null) crossfade?.onTrackChanged()
     }
 
     /** The background hunt for a better copy of whatever is playing. */
@@ -5762,6 +5836,7 @@ class PlaybackService : MediaLibraryService() {
      * instead — see [adoptCachedTrack] and [QualityUpgrade.adoptUnresolved].
      */
     private fun lookForBetterCopy(player: ExoPlayer) {
+        if (engine != null) return
         val item = player.currentMediaItem ?: return
         val mediaId = item.mediaId
         val uri = item.localConfiguration?.uri
@@ -5885,6 +5960,7 @@ class PlaybackService : MediaLibraryService() {
      * listener hears one cut, for the change they asked for.
      */
     private fun upgradeQualityNow() {
+        if (engine != null) return
         val player = player ?: return
         val mediaId = player.currentMediaItem?.mediaId ?: return
         // Do not charge the manual cooldown for a command that merely arrived
@@ -6040,6 +6116,7 @@ class PlaybackService : MediaLibraryService() {
      * and quietly keep playing the old stream.
      */
     private suspend fun swapIn(mediaId: String, stream: SourceStream) {
+        if (engine != null) return
         // A search or a shelved proof can outlive the ceiling it was made
         // under — see [onCeilingLowered]. Asked again here, where it decides
         // whether the audio is cut, rather than only where it was found.
@@ -6271,6 +6348,7 @@ class PlaybackService : MediaLibraryService() {
 
     /** Main thread. Null unless [mediaId] is still current and has another upgrade slot. */
     private fun swapPointFor(mediaId: String): SwapPoint? {
+        if (engine != null) return null
         val player = player ?: return null
         val item = player.currentMediaItem ?: return null
         if (item.mediaId != mediaId) return null
@@ -7188,7 +7266,7 @@ class PlaybackService : MediaLibraryService() {
             if (kbps != null && kbps > 0) {
                 localBitrateCache[mediaId] = kbps
                 withContext(Dispatchers.Main) {
-                    if (player?.currentMediaItem?.mediaId == mediaId) {
+                    if (activePlayer?.currentMediaItem?.mediaId == mediaId) {
                         publishNerdStats()
                     }
                 }
@@ -7197,6 +7275,7 @@ class PlaybackService : MediaLibraryService() {
     }
 
     private fun publishNerdStats() {
+        if (engine != null) return
         val player = player ?: return
         val format = player.audioFormat
         val mediaId = player.currentMediaItem?.mediaId
@@ -7280,7 +7359,7 @@ class PlaybackService : MediaLibraryService() {
     }
 
     /** Serialize only the bounded window needed for a future cold-start resume. */
-    private fun saveQueueSnapshot(player: ExoPlayer) {
+    private fun saveQueueSnapshot(player: Player) {
         if (ListenTogether.state.value.inParty) return
         if (player.mediaItemCount == 0) {
             persistedQueueStart = 0
@@ -7300,7 +7379,7 @@ class PlaybackService : MediaLibraryService() {
     }
 
     /** Make the newly installed radio queue the durable cold-start boundary. */
-    private fun saveQueueSnapshotImmediately(player: ExoPlayer) {
+    private fun saveQueueSnapshotImmediately(player: Player) {
         if (ListenTogether.state.value.inParty) return
         if (player.mediaItemCount == 0) {
             persistedQueueStart = 0
@@ -7319,7 +7398,7 @@ class PlaybackService : MediaLibraryService() {
     }
 
     /** Capture logical state and only the materialized bounded projection. */
-    private fun saveBoundedContextSnapshot(player: ExoPlayer, immediately: Boolean = false) {
+    private fun saveBoundedContextSnapshot(player: Player, immediately: Boolean = false) {
         if (ListenTogether.state.value.inParty) return
         val window = boundedContextWindow ?: return
         val context = boundedContextRegistry.snapshot() ?: return
@@ -7362,7 +7441,7 @@ class PlaybackService : MediaLibraryService() {
     }
 
     /** Persist index and position without touching or serializing queue contents. */
-    private fun savePlaybackState(player: ExoPlayer) {
+    private fun savePlaybackState(player: Player) {
         if (player.mediaItemCount == 0) return
         if (boundedContextWindow != null && !ListenTogether.state.value.inParty) {
             BoundedContextPersistence.savePlaybackState(
@@ -7494,7 +7573,7 @@ class PlaybackService : MediaLibraryService() {
      * play right up to the moment it is released.
      */
     private fun publishWidgetState(playing: Boolean? = null) {
-        val exoPlayer = player
+        val exoPlayer = activePlayer
         val song = exoPlayer?.currentMediaItem?.toSong()
         if (song == null) {
             // Clearing the queue is a real state: do not leave the launcher
@@ -7548,7 +7627,7 @@ class PlaybackService : MediaLibraryService() {
         foreignCachePurgeJob?.cancel()
         foreignCachePurgeJob = scope.launch {
             delay(FOREIGN_CACHE_PURGE_DELAY_MS)
-            val exoPlayer = player ?: return@launch
+            val exoPlayer = activePlayer ?: return@launch
             val keep = buildSet {
                 exoPlayer.currentMediaItem?.mediaId?.let(::add)
                 val current = exoPlayer.currentMediaItemIndex
@@ -7585,7 +7664,7 @@ class PlaybackService : MediaLibraryService() {
      * the player has started loading it, for the same reason.
      */
     private fun onCeilingLowered(ceiling: AudioQuality, lost: List<SourceKind>) {
-        val exoPlayer = player ?: return
+        val exoPlayer = activePlayer ?: return
         val keep = buildSet {
             exoPlayer.currentMediaItem?.mediaId?.let(::add)
             spare?.currentMediaItem?.mediaId?.let(::add)
@@ -7609,14 +7688,14 @@ class PlaybackService : MediaLibraryService() {
         QualityUpgrade.onCeilingLowered(keep, permitted)
         AudioCache.dropForeignEntries(keep, keepAnalysis = true)
         prefetchAround(exoPlayer)
-        lookForBetterCopy(exoPlayer)
+        if (exoPlayer is ExoPlayer) lookForBetterCopy(exoPlayer)
     }
 
     /**
      * Hands the cache the queue ahead of the one playing: [AudioCache.QUEUE_DEPTH]
      * tracks is more than it does anything with, but it decides that, not this.
      */
-    private fun prefetchAround(player: ExoPlayer) {
+    private fun prefetchAround(player: Player) {
         if (AppSettings.smartFadeEnabled.value) {
             val current = player.currentMediaItem
             val next = player.nextMediaItemIndex.takeIf { it in 0 until player.mediaItemCount }
@@ -7680,7 +7759,7 @@ class PlaybackService : MediaLibraryService() {
      * Not mid-blend or mid-swap, which both copy this queue onto the standby
      * player. Both end in [onTrackBecameCurrent], which comes back here.
      */
-    private fun convertVideosAround(exoPlayer: ExoPlayer) {
+    private fun convertVideosAround(exoPlayer: Player) {
         if (!MusicOnlyPlayback.isActive()) return
         if (crossfade?.isTransitioning() == true || versionSwapJob?.isActive == true) return
         val rows = listOf(exoPlayer.currentMediaItemIndex, exoPlayer.nextMediaItemIndex)
@@ -7717,13 +7796,13 @@ class PlaybackService : MediaLibraryService() {
                 TrackLog.d("BitChord", "music-only: no audio version, playing the video's own audio", about = video.videoId)
                 MusicOnlyPlayback.settle(video.videoId)
             }
-            val live = player ?: return@launch
+            val live = activePlayer ?: return@launch
             convertVideosAround(live)
             if (live.isPlaying) prefetchAround(live)
         }
     }
 
-    private fun applyMusicOnly(exoPlayer: ExoPlayer, index: Int, item: MediaItem, video: Song, audio: Song) {
+    private fun applyMusicOnly(exoPlayer: Player, index: Int, item: MediaItem, video: Song, audio: Song) {
         TrackLog.d("BitChord", "music-only: playing '${audio.title}' (${audio.videoId})", about = video.videoId)
         YtMusicRepository.rememberVideoVersion(audio.videoId, video)
         val replacement = QueueShuffle.withQueueMetadata(
@@ -7779,7 +7858,7 @@ class PlaybackService : MediaLibraryService() {
      * Stream is on: an addon that wins the ordinary race plays without an
      * audition too.
      */
-    private fun checkSubstituteLength(exoPlayer: ExoPlayer) {
+    private fun checkSubstituteLength(exoPlayer: Player) {
         val item = exoPlayer.currentMediaItem ?: return
         val uri = item.localConfiguration?.uri ?: return
         // A track picked from an addon is that addon's or nothing, an upgrade
@@ -7850,7 +7929,7 @@ class PlaybackService : MediaLibraryService() {
      * track or skipping through a queue never fetches anything ahead.
      */
     private fun driveDirectWindow() {
-        val exoPlayer = player ?: return
+        val exoPlayer = activePlayer ?: return
         checkSubstituteLength(exoPlayer)
         val audible = buildSet {
             exoPlayer.currentMediaItem?.mediaId?.let(::add)
@@ -7902,7 +7981,7 @@ class PlaybackService : MediaLibraryService() {
                 // moves between two players, and a sampler pinned to the one
                 // that happened to be first would go on reporting a player that
                 // has been silent since the last crossfade.
-                val player = this@PlaybackService.player
+                val player = this@PlaybackService.activePlayer
                 if (player != null && player.isPlaying) {
                     lastPositionSeconds = player.currentPosition / 1000
                     player.currentMediaItem?.mediaId?.let {
@@ -7929,7 +8008,7 @@ class PlaybackService : MediaLibraryService() {
                     // is after its own transition has been and gone. Cheap to
                     // repeat: it returns immediately unless the track is
                     // pending and nothing is already looking.
-                    lookForBetterCopy(player)
+                    if (player is ExoPlayer) lookForBetterCopy(player)
                 } else if (speakers.active) {
                     // On a speaker (Cast, the watch) the phone's player is held paused on
                     // purpose and the receiver owns the clock, so the branch above never runs and
@@ -7979,7 +8058,7 @@ class PlaybackService : MediaLibraryService() {
                 // is turned back up: the crossfade owns both players' volume
                 // the rest of the time, and resetting it whenever a timer is
                 // cancelled or reset would cut into a fade it is running.
-                var faded: ExoPlayer? = null
+                var faded: Player? = null
                 try {
                     val fadeDurationMs = if (AppSettings.sleepTimerFadeOut.value) SleepTimer.FADE_OUT_DURATION_MS else 0L
                     val totalRemaining = deadline - SystemClock.elapsedRealtime()
@@ -7993,7 +8072,7 @@ class PlaybackService : MediaLibraryService() {
                         while (true) {
                             val elapsed = SystemClock.elapsedRealtime() - fadeStart
                             val remaining = (actualDuration - elapsed).coerceAtLeast(0L)
-                            player?.let {
+                            activePlayer?.let {
                                 it.volume = SleepTimer.calculateFadeVolume(remaining, actualDuration, true)
                                 faded = it
                             }
@@ -8398,6 +8477,7 @@ class PlaybackService : MediaLibraryService() {
      * MediaSession points at the new one.
      */
     private fun rebuildPlayersForOutput(enableFloat: Boolean) {
+        if (engine != null) return
         val oldActive = player ?: return
         val oldSpare = spare ?: return
         val items = List(oldActive.mediaItemCount) { oldActive.getMediaItemAt(it) }
@@ -8545,7 +8625,7 @@ class PlaybackService : MediaLibraryService() {
             AppSettings.preferMusicOnly.drop(1).collect {
                 MusicOnlyPlayback.reset()
                 cancelPrefetch()
-                player?.let { live ->
+                activePlayer?.let { live ->
                     convertVideosAround(live)
                     if (live.isPlaying) prefetchAround(live)
                 }
@@ -8633,7 +8713,7 @@ class PlaybackService : MediaLibraryService() {
         }
         scope.launch {
             AppSettings.loudnessNormalization.collect {
-                setupLoudness(player?.currentMediaItem?.mediaId)
+                setupLoudness(activePlayer?.currentMediaItem?.mediaId)
             }
         }
         scope.launch {
@@ -8645,7 +8725,7 @@ class PlaybackService : MediaLibraryService() {
             ) { off, onSpeaker -> off && onSpeaker }
                 .distinctUntilChanged()
                 .drop(1)
-                .collect { setupLoudness(player?.currentMediaItem?.mediaId) }
+                .collect { setupLoudness(activePlayer?.currentMediaItem?.mediaId) }
         }
         scope.launch {
             // Explicit <Any, _>: these flows have mixed element types, and
@@ -8692,6 +8772,7 @@ class PlaybackService : MediaLibraryService() {
         val balance = AppSettings.equalizerBalance.value
         equalizerProcessorA.setTuning(enabled, curve, balance)
         equalizerProcessorB.setTuning(enabled, curve, balance)
+        engineDsp?.equalizer?.setTuning(enabled, curve, balance)
     }
 
     /**
@@ -8705,6 +8786,7 @@ class PlaybackService : MediaLibraryService() {
         val enabled = AppSettings.spatialAudio.value && !activeTrackIsDolbyAtmos
         spatialAudioProcessorA.enabled = enabled
         spatialAudioProcessorB.enabled = enabled
+        engineDsp?.spatial?.enabled = enabled
     }
 
     /**
@@ -8745,13 +8827,13 @@ class PlaybackService : MediaLibraryService() {
      * is the whole point of the stage being per player.
      */
     private fun setupLoudness(mediaId: String?) {
-        val exoPlayer = player ?: return
+        val exoPlayer = activePlayer ?: return
         activeLoudness().track(mediaId, nextMediaIdOf(exoPlayer))
         publishLoudnessFor(mediaId)
     }
 
     /** The track [exoPlayer] will move onto gaplessly, if any. */
-    private fun nextMediaIdOf(exoPlayer: ExoPlayer): String? {
+    private fun nextMediaIdOf(exoPlayer: Player): String? {
         val next = exoPlayer.nextMediaItemIndex
         if (next == C.INDEX_UNSET || next !in 0 until exoPlayer.mediaItemCount) return null
         return exoPlayer.getMediaItemAt(next).mediaId
@@ -8782,7 +8864,7 @@ class PlaybackService : MediaLibraryService() {
         if (StreamResolver.loudnessDbFor(id) != null) return
         loudnessRetryJob = scope.launch {
             delay(LOUDNESS_RETRY_MS)
-            if (player?.currentMediaItem?.mediaId == id) publishLoudnessFor(id)
+            if (activePlayer?.currentMediaItem?.mediaId == id) publishLoudnessFor(id)
         }
     }
 
@@ -8847,7 +8929,7 @@ class PlaybackService : MediaLibraryService() {
                 manager.useNowPlaying = snapshot.nowPlaying
                 manager.usePrimaryArtistOnly = snapshot.primaryArtistOnly
 
-                player?.let { exoPlayer ->
+                activePlayer?.let { exoPlayer ->
                     if (exoPlayer.isPlaying) {
                         manager.onPlayerStateChanged(
                             isPlaying = true,
@@ -8928,7 +9010,7 @@ class PlaybackService : MediaLibraryService() {
                     // A presence that only appeared at the next track change
                     // would make turning the switch on look like it had done
                     // nothing for the length of a song.
-                    player?.takeIf { it.isPlaying }?.let(::pushDiscordPresence)
+                    activePlayer?.takeIf { it.isPlaying }?.let(::pushDiscordPresence)
                 }
         }
 
@@ -8957,7 +9039,7 @@ class PlaybackService : MediaLibraryService() {
                 // change the user made.
                 .drop(1)
                 .collect {
-                    player?.takeIf { p -> p.isPlaying }?.let(::pushDiscordPresence)
+                    activePlayer?.takeIf { p -> p.isPlaying }?.let(::pushDiscordPresence)
                 }
         }
 
@@ -8976,7 +9058,7 @@ class PlaybackService : MediaLibraryService() {
                 .distinctUntilChanged()
                 .drop(1)
                 .collect {
-                    player?.takeIf { p -> p.isPlaying }?.let(::pushDiscordPresence)
+                    activePlayer?.takeIf { p -> p.isPlaying }?.let(::pushDiscordPresence)
                 }
         }
 
@@ -9001,7 +9083,7 @@ class PlaybackService : MediaLibraryService() {
                     // it believes it is still connected: the push is what makes
                     // it prove otherwise.
                     if (discordPresenceUp) {
-                        player?.takeIf { p -> p.isPlaying }?.let(::pushDiscordPresence)
+                        activePlayer?.takeIf { p -> p.isPlaying }?.let(::pushDiscordPresence)
                     }
                 }
         }
@@ -9014,7 +9096,7 @@ class PlaybackService : MediaLibraryService() {
      * never connect an account, and this is called from the middle of every
      * track change.
      */
-    private fun pushDiscordPresence(exoPlayer: ExoPlayer) {
+    private fun pushDiscordPresence(exoPlayer: Player) {
         val rpc = discordRpc ?: return
         val song = exoPlayer.currentMediaItem?.toSong() ?: return
         // Read on the main thread, before the push is handed to IO: by the time
@@ -9152,7 +9234,7 @@ class PlaybackService : MediaLibraryService() {
         audioManager?.unregisterAudioDeviceCallback(outputDeviceCallback)
         partySync?.stop()
         partySync = null
-        player?.let {
+        activePlayer?.let {
             saveQueueSnapshot(it)
             savePlaybackState(it)
         }
@@ -9166,6 +9248,11 @@ class PlaybackService : MediaLibraryService() {
         serviceLyricsJob = null
         serviceLyrics = null
         cancelPrefetch()
+        engine?.removeListener(playbackListener)
+        engine?.release()
+        engine = null
+        engineDsp = null
+        DevOverrides.engine = null
         trackAnalyzer.release()
         loudnessRetryJob?.cancel()
         // The YouTube Music history entry for whatever was playing, closed out
@@ -9173,7 +9260,7 @@ class PlaybackService : MediaLibraryService() {
         // fires STATE_ENDED, and the tracker's own scope outlives this service,
         // so the ping still goes out after the service scope is cancelled.
         PlaybackTracker.onPlaybackFinished(
-            player?.currentPosition?.div(1000) ?: lastPositionSeconds,
+            activePlayer?.currentPosition?.div(1000) ?: lastPositionSeconds,
         )
         // Also the last chance to close out the track that was playing — a
         // swipe-away or stop never fires STATE_ENDED, so the session would
@@ -9187,7 +9274,7 @@ class PlaybackService : MediaLibraryService() {
             val lbToken = AppSettings.listenBrainzToken.value
             if (lbEnabled && lbToken.isNotBlank()) {
                 val lastStart = listenBrainzStartMs
-                val lastDuration = player?.duration?.takeIf { it > 0 }
+                val lastDuration = activePlayer?.duration?.takeIf { it > 0 }
                 CoroutineScope(Dispatchers.IO).launch {
                     ScrobbleRetry.submitListenBrainz(
                         song = lastSong,
@@ -9242,7 +9329,7 @@ class PlaybackService : MediaLibraryService() {
     }
 
     private fun loadLyricsForCurrentTrack() {
-        val currentSong = player?.currentMediaItem?.toSong() ?: run {
+        val currentSong = activePlayer?.currentMediaItem?.toSong() ?: run {
             serviceLyrics = null
             stopLyricsTicker()
             return
@@ -9254,7 +9341,7 @@ class PlaybackService : MediaLibraryService() {
             return
         }
 
-        val trackDurationMs = (player?.duration ?: 0L).takeIf { it > 0 } ?: 0L
+        val trackDurationMs = (activePlayer?.duration ?: 0L).takeIf { it > 0 } ?: 0L
 
         serviceLyricsJob?.cancel()
         serviceLyricsJob = scope.launch(Dispatchers.IO) {
@@ -9278,7 +9365,7 @@ class PlaybackService : MediaLibraryService() {
             }
             withContext(Dispatchers.Main) {
                 serviceLyrics = lines
-                if (player?.isPlaying == true) {
+                if (activePlayer?.isPlaying == true) {
                     updateLyricSubtitle()
                 }
             }
@@ -9302,7 +9389,7 @@ class PlaybackService : MediaLibraryService() {
     }
 
     private fun updateLyricSubtitle() {
-        val exoPlayer = player ?: return
+        val exoPlayer = activePlayer ?: return
         val currentSong = exoPlayer.currentMediaItem?.toSong() ?: return
         val lines = serviceLyrics
         val pos = crossfade?.loopPositionMs() ?: exoPlayer.currentPosition
@@ -9482,10 +9569,10 @@ class PlaybackService : MediaLibraryService() {
         // playhead is the mix's own, not the player's: the seek bar, the
         // lyrics and every controller read it here.
         override fun getCurrentPosition() =
-            if (cast.active) cast.positionMs else crossfade.loopPositionMs() ?: super.getCurrentPosition()
+            if (cast.active) cast.positionMs else if (wrappedPlayer is EnginePlayer) wrappedPlayer.currentPosition else crossfade.loopPositionMs() ?: super.getCurrentPosition()
 
         override fun getContentPosition() =
-            if (cast.active) cast.positionMs else crossfade.loopPositionMs() ?: super.getContentPosition()
+            if (cast.active) cast.positionMs else if (wrappedPlayer is EnginePlayer) wrappedPlayer.currentPosition else crossfade.loopPositionMs() ?: super.getContentPosition()
 
         private var lastMixPositionMs = C.TIME_UNSET
 
@@ -9933,7 +10020,7 @@ class PlaybackService : MediaLibraryService() {
             }
             AutomixTelemetry.noteSeekOrigin("session:seekTo(index)")
             onUserIntent()
-            crossfade.onSkipRequested()
+            if (wrappedPlayer !is EnginePlayer) crossfade.onSkipRequested()
             if (mediaItemIndex < wrappedPlayer.currentMediaItemIndex) {
                 wrappedPlayer.seekTo(mediaItemIndex, positionMs)
                 return
@@ -9964,7 +10051,7 @@ class PlaybackService : MediaLibraryService() {
             if (locked()) return false
             if (index !in 0 until wrappedPlayer.currentMediaItemIndex) return false
             onUserIntent()
-            crossfade.onSkipRequested()
+            if (wrappedPlayer !is EnginePlayer) crossfade.onSkipRequested()
             return QueueCoordinator.replayFromHistory(wrappedPlayer, index)
         }
 
@@ -9972,7 +10059,7 @@ class PlaybackService : MediaLibraryService() {
             if (locked()) return
             AutomixTelemetry.noteSeekOrigin("session:seekToPreviousMediaItem")
             onUserIntent()
-            crossfade.onSkipRequested()
+            if (wrappedPlayer !is EnginePlayer) crossfade.onSkipRequested()
             if (cast.active) {
                 castPrevious()
                 return
@@ -9984,7 +10071,7 @@ class PlaybackService : MediaLibraryService() {
             if (locked()) return
             AutomixTelemetry.noteSeekOrigin("session:seekToNextMediaItem")
             onUserIntent()
-            crossfade.onSkipRequested()
+            if (wrappedPlayer !is EnginePlayer) crossfade.onSkipRequested()
             wrappedPlayer.seekToNextMediaItem()
         }
 
@@ -9992,7 +10079,7 @@ class PlaybackService : MediaLibraryService() {
             if (locked()) return
             AutomixTelemetry.noteSeekOrigin("session:seekToNext")
             onUserIntent()
-            crossfade.onSkipRequested()
+            if (wrappedPlayer !is EnginePlayer) crossfade.onSkipRequested()
             wrappedPlayer.seekToNext()
         }
     }
@@ -10110,7 +10197,7 @@ class PlaybackService : MediaLibraryService() {
                 ACTION_REVERT_TO_ORIGINAL -> revertCurrentToOriginal()
                 ACTION_SWAP_TO_VERSION -> swapCurrentToVersion(args)
                 ACTION_BEGIN_RADIO_QUEUE -> beginRadioQueue()
-                ACTION_COMMIT_RADIO_QUEUE -> player?.let(::saveQueueSnapshotImmediately)
+                ACTION_COMMIT_RADIO_QUEUE -> activePlayer?.let(::saveQueueSnapshotImmediately)
                 ACTION_UPGRADE_QUALITY -> upgradeQualityNow()
                 ACTION_SWAP_VERSION -> {
                     val bundle = args.getBundle(EXTRA_SWAP_MEDIA_ITEM)

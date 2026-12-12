@@ -24,6 +24,7 @@ internal data class DevctlRequest(
     val recipe: String? = null,
     val technique: String? = null,
     val planId: String? = null,
+    val engineAutomix: Boolean? = null,
     val automix: Boolean? = null,
     val energy: Int? = null,
     val energyAuto: Boolean = false,
@@ -35,7 +36,8 @@ internal data class DevctlRequest(
         require(seconds.isFinite() && seconds in 0.0..86_400.0) { "seconds must be finite and 0..86400" }
         require(energy == null || energy in 0..100) { "energy must be 0..100" }
         require(!energyAuto || energy == null) { "Choose manual energy or Auto, not both" }
-        if (action == "configure") require(automix != null || energy != null || energyAuto) { "configure needs automix or energy" }
+        if (action == "engine") require(query in setOf("status", "events", "capture"))
+        if (action == "configure") require(engineAutomix != null || automix != null || energy != null || energyAuto) { "configure needs automix or energy" }
         if (action == "pair") require(!outId.isNullOrBlank() && !inId.isNullOrBlank()) { "pair needs outId and inId" }
         if (action == "next") require(!mediaId.isNullOrBlank()) { "next needs mediaId" }
         if (action == "override") {
@@ -49,7 +51,7 @@ internal data class DevctlRequest(
     }
 
     companion object {
-        val ACTIONS = setOf("configure", "status", "search", "pair", "next", "play", "pause", "seek", "seek-before",
+        val ACTIONS = setOf("engine", "configure", "status", "search", "pair", "next", "play", "pause", "seek", "seek-before",
             "plan", "scores", "log", "candidates", "override", "capture", "export", "reset-taste")
         val json = Json { encodeDefaults = true; ignoreUnknownKeys = false }
     }

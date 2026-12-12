@@ -53,7 +53,6 @@ import com.music.bitchord.playback.toMediaItem
 import com.music.bitchord.playback.toSong
 import android.os.SystemClock
 import androidx.media3.common.MediaItem
-import androidx.media3.exoplayer.ExoPlayer
 import com.music.bitchord.playback.cast.CastSink
 import com.music.bitchord.playback.cast.RemoteSpeaker
 import kotlin.math.roundToInt
@@ -304,7 +303,7 @@ object WearBridge {
     fun createSpeaker(
         context: Context,
         scope: CoroutineScope,
-        localPlayer: () -> ExoPlayer?,
+        localPlayer: () -> Player?,
         onChanged: () -> Unit,
     ): RemoteSpeaker = WatchSpeaker(context.applicationContext, localPlayer, onChanged).also { speaker = it }
 
@@ -806,7 +805,7 @@ class WearCommandService : WearableListenerService() {
  */
 internal class WatchSpeaker(
     private val app: Context,
-    private val localPlayer: () -> ExoPlayer?,
+    private val localPlayer: () -> Player?,
     private val onChanged: () -> Unit,
 ) : RemoteSpeaker {
 

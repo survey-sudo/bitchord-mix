@@ -6,7 +6,6 @@ import android.util.Log
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
-import androidx.media3.exoplayer.ExoPlayer
 import com.google.android.gms.cast.MediaInfo
 import com.google.android.gms.cast.MediaLoadRequestData
 import com.google.android.gms.cast.MediaMetadata
@@ -77,7 +76,7 @@ interface CastSink {
  */
 class CastPlayback(
     private val scope: CoroutineScope,
-    private val localPlayer: () -> ExoPlayer?,
+    private val localPlayer: () -> Player?,
     private val resolve: suspend (MediaItem) -> CastStream?,
     private val say: (Int) -> Unit,
 ) : RemoteSpeaker {
