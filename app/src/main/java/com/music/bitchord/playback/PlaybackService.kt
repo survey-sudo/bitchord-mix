@@ -705,11 +705,26 @@ class PlaybackService : MediaLibraryService() {
     }
 
     private var returningToExo = false
-    private fun returnToExo(index: Int, position: Long) {
+    private val returnToExoToken = Any()
+
+    /** The idle ExoPlayer should never be mid-crossfade while the engine owns playback. If it is,
+     * wait for the controller to settle rather than swap the session under it, and never throw
+     * from the engine's coroutine. After the bound the hand-back goes ahead: silence is worse. */
+    private fun returnToExo(index: Int, position: Long) = returnToExo(index, position, 0)
+
+    private fun returnToExo(index: Int, position: Long, attempt: Int) {
         val current = engine ?: return
         val exo = player ?: return
         val controller = crossfade ?: return
-        check(!controller.isTransitioning())
+        mainHandler.removeCallbacksAndMessages(returnToExoToken)
+        if (controller.isTransitioning()) {
+            if (attempt < RETURN_TO_EXO_RETRIES) {
+                mainHandler.postAtTime({ returnToExo(index, position, attempt + 1) }, returnToExoToken,
+                    SystemClock.uptimeMillis() + RETURN_TO_EXO_RETRY_MS)
+                return
+            }
+            android.util.Log.w("BitChord", "returnToExo: legacy crossfade still in progress; handing back anyway")
+        }
         val queue = (0 until current.mediaItemCount).map(current::getMediaItemAt)
         val play = current.playWhenReady
         val advanced = index != current.currentMediaItemIndex
@@ -11169,6 +11184,8 @@ class PlaybackService : MediaLibraryService() {
          * enough that the tick costs one cached position read per interval.
          */
         const val PLAYER_POSITION_SNAPSHOT_INTERVAL_MS = 250L
+        const val RETURN_TO_EXO_RETRIES = 40
+        const val RETURN_TO_EXO_RETRY_MS = 50L
 
         /** How often [driveDirectWindow] checks whether the next track's window has opened. */
         const val DIRECT_WINDOW_STEP_MS = 500L
