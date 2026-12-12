@@ -351,7 +351,7 @@ class PlaybackService : MediaLibraryService() {
 
     private var mediaSession: MediaLibrarySession? = null
     /** Stable identity exposed to every MediaController; delegates change on handoff. */
-    private var sessionFacade: StableSessionPlayer? = null
+    private var sessionFacade: StableSessionPlayer<SessionPlayer>? = null
     private val searchResults = ConcurrentHashMap<String, List<Song>>()
     private val searchBrowseResults = ConcurrentHashMap<String, List<BrowseItem>>()
     private val songCache = ConcurrentHashMap<String, Song>()
@@ -1632,7 +1632,7 @@ class PlaybackService : MediaLibraryService() {
                 .collectLatest { enabled ->
                     refreshCustomLayouts()
                     publishWidgetState()
-                    (mediaSession?.player as? SessionPlayer)?.onShuffleChanged(enabled)
+                    sessionFacade?.currentDelegate?.onShuffleChanged(enabled)
                 }
         }
         // While the watch is the speaker this process serves its audio, and a
@@ -2638,7 +2638,7 @@ class PlaybackService : MediaLibraryService() {
             djmixServices = requireNotNull(processDjmixServices) { "Process DjmixServices must precede playback" },
             syncedLines = ::loopMixLyrics,
             loudnessGain = ::loudnessGainFor,
-            onMixPositionJump = { wrapped -> (mediaSession?.player as? SessionPlayer)?.announceMixPosition(wrapped) },
+            onMixPositionJump = { wrapped -> sessionFacade?.currentDelegate?.announceMixPosition(wrapped) },
         )
 
     /**
@@ -3703,7 +3703,7 @@ class PlaybackService : MediaLibraryService() {
      */
     private suspend fun replayFromHistory(args: Bundle): Boolean {
         if (ListenTogether.state.value.controlsLocked || ListenTogether.state.value.inParty) return false
-        val before = mediaSession?.player ?: return false
+        val before = sessionFacade?.currentDelegate ?: return false
         val requestedIndex = args.getInt(EXTRA_QUEUE_MOVE_INDEX, -1)
         val entryId = args.getString(EXTRA_QUEUE_MOVE_ENTRY)
         val mediaId = args.getString(EXTRA_QUEUE_MOVE_MEDIA)
@@ -3723,7 +3723,7 @@ class PlaybackService : MediaLibraryService() {
         if (!settleQueueUndoEdit() || ListenTogether.state.value.controlsLocked ||
             ListenTogether.state.value.inParty || boundedEditState.contextGeneration != contextGeneration
         ) return false
-        val activePlayer = mediaSession?.player as? SessionPlayer ?: return false
+        val activePlayer = sessionFacade?.currentDelegate ?: return false
         val from = (0 until activePlayer.mediaItemCount)
             .filter { activePlayer.getMediaItemAt(it) === original }.singleOrNull() ?: return false
         if (!activePlayer.replayFromHistory(from)) return false
@@ -8569,7 +8569,7 @@ class PlaybackService : MediaLibraryService() {
             var available = false
             DacVolume.level.collect { level ->
                 val now = level != null
-                (mediaSession?.player as? SessionPlayer)?.onDacVolumeChanged(routeChanged = now != available)
+                sessionFacade?.currentDelegate?.onDacVolumeChanged(routeChanged = now != available)
                 available = now
             }
         }
@@ -9225,6 +9225,7 @@ class PlaybackService : MediaLibraryService() {
         crossfade = null
         mediaSession?.release()
         mediaSession = null
+        sessionFacade = null
         player?.removeListener(playbackListener)
         player?.removeAnalyticsListener(formatListener)
         player?.release()
