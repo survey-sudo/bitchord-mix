@@ -137,8 +137,8 @@ std::shared_ptr<PreparedScript> prepareScriptFromTapes(
   }
   r->setExternalLimiter(true);
 
-  const int64_t outRegionStartFrame = int64_t(std::llround(outSetup.regionStartSec * sr));
-  const int64_t inRegionStartFrame = int64_t(std::llround(inSetup.regionStartSec * sr));
+  const int64_t outRegionStartFrame = int64_t(std::llround(root.get("outRegion")->numField("startMs") * sr / 1000.0));
+  const int64_t inRegionStartFrame = int64_t(std::llround(root.get("inRegion")->numField("startMs") * sr / 1000.0));
 
   for (int index = 0; index < 2; ++index) {
     const auto& setup = index == 0 ? outSetup : inSetup;
@@ -187,6 +187,16 @@ std::shared_ptr<PreparedScript> prepareScriptFromTapes(
   }
   render_script::installCanonicalFx(*r, root);
   r->prepare();
+  // Prime stretcher/DSP preroll [firstFrame(), 0) off the render thread, matching loop_mix_host_render.h.
+  const int64_t firstF = r->firstFrame();
+  if (firstF < 0) {
+    std::vector<float> primeDiscard(4096 * 2, 0.f);
+    for (int64_t f = firstF; f < 0; ) {
+      const int chunk = int(std::min<int64_t>(4096, -f));
+      r->render(f, primeDiscard.data(), chunk);
+      f += chunk;
+    }
+  }
 
   const double handoverMixSec = geometry->numField("handoverMixSec", outSetup.stopAtMixSec);
   const double handoverTrackSec = geometry->numField("handoverTrackSec", inSetup.regionStartSec);
