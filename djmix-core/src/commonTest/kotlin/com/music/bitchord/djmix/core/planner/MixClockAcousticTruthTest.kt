@@ -168,4 +168,26 @@ class MixClockAcousticTruthTest {
         assertFalse("Incoming opening preserved" in structural.placementReasons)
         assertTrue(structural.placementReasons.any { it.startsWith("Late fader rise at ") }, "${structural.placementReasons}")
     }
+
+    @Test
+    fun codaEnergyContinuityDoesNotReachBackIntoPreOutroChorus() {
+        // Outgoing chorus is loud (0.95) until 144s, then decays softly (0.20) across its outro coda;
+        // incoming track opens softly (0.20). Strike at 146s (1 bar into coda) must not reach back into 142s chorus.
+        val outEnergy = List(180) { sec -> if (sec < 144) .95f else .20f }
+        val inEnergy = List(180) { sec -> if (sec < 20) .20f else .85f }
+        val a = track("coda-a").copy(energyCurve = outEnergy)
+        val b = track("coda-b").copy(energyCurve = inEnergy)
+        val req = PlannerRequest(1, a, b, djLevel = DjLevel.CLUB, positionMs = 0)
+        val codaPlan = TransitionPlanV1(
+            planId = "p-coda", generation = 1, outTrackId = "coda-a", inTrackId = "coda-b",
+            djLevel = DjLevel.CLUB, geometry = TransitionGeometry.STRAIGHT,
+            frozenExitMs = 144_000, frozenEntryMs = 0, swapDownbeatMs = 146_000,
+            overlapDurationMs = 8_000, barDurationMs = 2_000, recipeId = "S5", recipeName = "Coda",
+            recipeParams = mapOf("clubEngine" to 1.0, "incomingHoldSec" to 0.0),
+            choreography = Vc108Choreography(DjTechnique.CLEAN_PHRASE_HANDOVER, outgoingCodaEndMs = 8_000L),
+        )
+        val ranked = assertNotNull(MaestroJointRanker.rank(req, listOf(codaPlan), 1).firstOrNull())
+        val energyScore = ranked.scoreParts["energy"] ?: 0.0
+        assertTrue(energyScore >= 0.90, "fading coda matching soft intro should score >= 0.90 energy, got $energyScore")
+    }
 }

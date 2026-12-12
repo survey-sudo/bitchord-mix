@@ -510,16 +510,38 @@ internal object MaestroJointRanker {
             ?: CamelotKey.compatibilityScore(
                 out.keyCamelot, incoming.keyCamelot, out.keyConfidence, incoming.keyConfidence,
             )
-        // Measure energy continuity immediately across the strike/arrival ([strike-2bar, strike] vs [strike, strike+2bar]).
-        val outStrikeStart = (outStrike.toLong() - 2 * outBar).coerceAtLeast(0L)
+        // Measure both overlap-window energy match and strike-boundary energy continuity
+        // ([max(activeStart, strike-2bar), strike] vs [strike, strike+2bar]), never reaching before activeStart.
+        val overlapOutEnergy = TrackSignalOps.meanEnergyInWindow(
+            out, activeStart, minOf(TrackSignalOps.safeOutEndMs(out), activeStart + 4 * outBar),
+        )
+        val overlapInEnergy = TrackSignalOps.meanEnergyInWindow(
+            incoming, plan.frozenEntryMs, minOf(TrackSignalOps.safeInEndMs(incoming), plan.frozenEntryMs + 4 * inBar),
+        )
+        val overlapEnergy = if (overlapOutEnergy == null || overlapInEnergy == null) null
+            else (1.0 - abs(overlapOutEnergy - overlapInEnergy)).coerceIn(0.0, 1.0)
+        val outStrikeStart = (outStrike.toLong() - 2 * outBar).coerceAtLeast(activeStart)
         val outStrikeEnd = minOf(TrackSignalOps.safeOutEndMs(out), outStrike.toLong())
-        val outEnergy = TrackSignalOps.meanEnergyInWindow(out, outStrikeStart, outStrikeEnd)
-            ?: TrackSignalOps.meanEnergyInWindow(out, activeStart, minOf(TrackSignalOps.safeOutEndMs(out), activeStart + 4 * outBar))
+        val strikeOutEnergy = if (outStrikeEnd > outStrikeStart) {
+            TrackSignalOps.meanEnergyInWindow(out, outStrikeStart, outStrikeEnd)
+        } else null
         val inStrikeStart = inStrike.toLong().coerceAtLeast(0L)
         val inStrikeEnd = minOf(TrackSignalOps.safeInEndMs(incoming), inStrikeStart + 2 * inBar)
-        val inEnergy = TrackSignalOps.meanEnergyInWindow(incoming, inStrikeStart, inStrikeEnd)
-            ?: TrackSignalOps.meanEnergyInWindow(incoming, plan.frozenEntryMs, minOf(TrackSignalOps.safeInEndMs(incoming), plan.frozenEntryMs + 4 * inBar))
-        val energyContinuity = if (outEnergy == null || inEnergy == null) .5 else (1.0 - abs(outEnergy - inEnergy)).coerceIn(0.0, 1.0)
+        val strikeInEnergy = if (inStrikeEnd > inStrikeStart) {
+            TrackSignalOps.meanEnergyInWindow(incoming, inStrikeStart, inStrikeEnd)
+        } else null
+        val strikeEnergy = if (strikeOutEnergy == null || strikeInEnergy == null) null
+            else (1.0 - abs(strikeOutEnergy - strikeInEnergy)).coerceIn(0.0, 1.0)
+        val energyContinuity = when {
+            plan.choreography?.outgoingCodaEndMs != null -> overlapEnergy ?: strikeEnergy ?: .5
+            strikeEnergy != null && overlapEnergy != null ->
+                if (landsOnDrop || plan.choreography?.technique in ARRIVAL_MOVES) {
+                    0.65 * strikeEnergy + 0.35 * overlapEnergy
+                } else {
+                    0.50 * overlapEnergy + 0.50 * strikeEnergy
+                }
+            else -> strikeEnergy ?: overlapEnergy ?: .5
+        }
 
         val clock = BlendTempoClock.from(plan)
         // A move that leaves both decks at native rate fits the tempo only when the tempos
