@@ -139,10 +139,9 @@ internal class EngineOutput(private val dsp: DspChain, private val failed: (Thro
         var routedId = 0
         var drops = 0
         var dead = false
-        while (!stopping) {
-            if (running && !playing && !dead) { device.pause(); running = false }
-            // A paused device with a full buffer accepts no write, so resume cannot wait for one.
-            if (primed && playing && !running && !dead) { device.play(); running = true }
+        // Publish what the device has actually played. Everything that maps the playback head to a
+        // source position (skips, seeks, route rewrites, the next handover) reads what this stored.
+        fun account() {
             val low = device.playbackHeadPosition.toLong() and 0xffffffffL
             if (low < last && last - low > 0x80000000L) base += 0x100000000L
             last = low
@@ -150,6 +149,12 @@ internal class EngineOutput(private val dsp: DspChain, private val failed: (Thro
             source = NativeEngine.advance(handle, played)
             incoming = NativeEngine.incoming(handle)
             head = played
+        }
+        while (!stopping) {
+            if (running && !playing && !dead) { device.pause(); running = false }
+            // A paused device with a full buffer accepts no write, so resume cannot wait for one.
+            if (primed && playing && !running && !dead) { device.play(); running = true }
+            account()
             val count = device.underrunCount
             if (count > drops) underruns += count - drops
             drops = count
@@ -199,7 +204,19 @@ internal class EngineOutput(private val dsp: DspChain, private val failed: (Thro
                 }
             }
         }
-        if (running) device.pause()
+        if (!dead) {
+            if (running) device.pause()
+            // The device keeps consuming for a few ms after pause(), so the read above is stale and
+            // the next flush would crossfade from a point already heard and replay it. Wait until the
+            // head holds still (two reads 5 ms apart agree; bounded) and account for the rest.
+            var previous = -1L
+            for (i in 0 until 20) {
+                account()
+                if (head == previous) break
+                previous = head
+                Thread.sleep(5)
+            }
+        }
     }
 
     fun capture(file: File, since: Long): Long {
