@@ -415,7 +415,7 @@ internal object ClubEnginePlanner {
                 entry < context.baseInFloor || entry + release - hold + runway > context.inEnd ||
                 !TrackSignalOps.entryStrictAllowed(b, entry, false)) return
             val move = native.copy(sparseBridgeDeck = sparse, outgoingCodaEndMs = sungUntil?.minus(start))
-            add(MusicalEventAlignment.freeze(TransitionPlanV1(
+            add(stampAudibleExposure(MusicalEventAlignment.freeze(TransitionPlanV1(
                 planId = "plan-${request.generation}-${recipe.id}-sparse-bridge-$start-$entry",
                 generation = request.generation, outTrackId = a.trackId, inTrackId = b.trackId,
                 outTitle = request.outTitle, inTitle = request.inTitle, djLevel = legacyLevelForEnergy(request.mixEnergy),
@@ -428,7 +428,7 @@ internal object ClubEnginePlanner {
                 recipeParams = mapOf("clubEngine" to 1.0, "incomingHoldSec" to hold / 1000.0,
                     "incomingBeatSec" to bBeatSec, "overlapBars" to release.toDouble() / aBar),
                 choreography = move, placementReasons = listOf("Sparse ${sparse.name.lowercase()} phrase bridge"),
-            ), a, b))
+            ), a, b), request, context.baseInFloor, bBar))
         }
 
         // A's closing vocal over B's real opening (which may already have a groove).
@@ -572,7 +572,8 @@ internal object ClubEnginePlanner {
                         if (longRise) "Sparse lead-in: sustained rise" else "Both decks active: brief rise"),
                 )
                 val frozen = MusicalEventAlignment.freeze(plan, out, incoming)
-                add(harmonicAndBass(request, frozen, move, strike, release) ?: continue)
+                val shaped = harmonicAndBass(request, frozen, move, strike, release) ?: continue
+                add(stampAudibleExposure(shaped, request, context.baseInFloor, inBar))
                 // Cover different incoming phrases rather than filling the budget
                 // with every outgoing bar paired to the same opening.
                 break
@@ -1128,7 +1129,8 @@ internal object ClubEnginePlanner {
                 if (safe && duringBlend) return legacyPlacement()
                 if (safe) eventPlan.copy(recipeParams = eventPlan.recipeParams + ("beatRollSafe" to 1.0)) else eventPlan
             } else eventPlan
-            val placed = harmonicAndBass(request, safePlan, localMove, swap, planRelease) ?: continue
+            val placed = harmonicAndBass(request, safePlan, localMove, swap, planRelease)
+                ?.let { stampAudibleExposure(it, request, baseInFloor, incomingBar) } ?: continue
             // A long native hold may span a real outgoing breakdown or fade.
             // Try the next shorter phrase here, rather than spending every
             // placement attempt on eight bars that cannot carry their energy.
@@ -1222,12 +1224,42 @@ internal object ClubEnginePlanner {
             DjTechnique.STAGGERED_STEM_SHUFFLE -> listOf(approach + (release - approach) / 4 to DeckTarget.IN)
             else -> listOf(swap to DeckTarget.IN)
         }.filter { (time, _) -> time in (incomingHoldMs.roundToLong() + 20)..(release - 20) }.sortedBy { it.first }
+        fun windowedBassP75(track: TrackAnalysisV3, fromMixMs: Double, toMixMs: Double, sourceAt: (Double) -> Long): Double? {
+            if (track.perBeatSubBassRmsDb.isEmpty() || track.beatsMs.isEmpty()) return null
+            val stepMs = beatMs.coerceAtLeast(150.0)
+            val samples = mutableListOf<Double>()
+            var t = fromMixMs
+            while (t <= toMixMs + 1.0) {
+                track.bassAt(sourceAt(t))?.let { samples += it }
+                t += stepMs
+            }
+            if (samples.isEmpty()) return null
+            samples.sort()
+            val idx = ((samples.size - 1) * 0.75).roundToLong().toInt().coerceIn(0, samples.lastIndex)
+            return samples[idx]
+        }
         var bassOwner = DeckTarget.OUT
         val bassEdges = if (move.nativeDrop) emptyList() else swaps.mapNotNull { (time, target) ->
-            val outgoingBass = out.bassAt(plan.outgoingAt(time.toDouble()))
-            val incomingBass = incoming.bassAt(plan.incomingAt(time.toDouble()))
+            // Beat-matched overlaps use windowed P75 sub-bass presence across +-2 bars so a single-beat
+            // kick rest never leaves dual basslines uncarved; non-beatmatched structural handovers keep
+            // the instant check to preserve owner-approved Take 1B/AP5/AP8 curves.
+            val (outgoingBass, incomingBass, maxDeltaDb) = if (move.beatMatched) {
+                val winStart = maxOf(incomingHoldMs, time - 2.0 * plan.barDurationMs)
+                val winEnd = minOf(release.toDouble(), time + 2.0 * plan.barDurationMs)
+                Triple(
+                    windowedBassP75(out, winStart, winEnd) { plan.outgoingRhythmAt(it) },
+                    windowedBassP75(incoming, winStart, winEnd) { plan.incomingAt(it) },
+                    14.0,
+                )
+            } else {
+                Triple(
+                    out.bassAt(plan.outgoingAt(time.toDouble())),
+                    incoming.bassAt(plan.incomingAt(time.toDouble())),
+                    12.0,
+                )
+            }
             if (target != bassOwner && outgoingBass != null && incomingBass != null &&
-                minOf(outgoingBass, incomingBass) > -55 && abs(outgoingBass - incomingBass) <= 12
+                minOf(outgoingBass, incomingBass) > -55 && abs(outgoingBass - incomingBass) <= maxDeltaDb
             ) {
                 bassOwner = target
                 LinkedBassEdge(time, target)
@@ -1247,6 +1279,35 @@ internal object ClubEnginePlanner {
             incomingVocalDelayMs = if (bed || move.technique == DjTechnique.GROOVE_TRADE) 0 else
                 maxOf(finish ?: 0, release.takeIf { (move.tempoGlide?.settleSeconds ?: 0.0) > 0 } ?: 0),
             outgoingVocalMatchDb = (-vocalDelta).coerceIn(-8f, 0f), incomingVocalMatchDb = vocalDelta.coerceIn(-8f, 0f)))
+    }
+
+    private fun stampAudibleExposure(
+        plan: TransitionPlanV1,
+        request: PlannerRequest,
+        baseInFloor: Long,
+        incomingBar: Long,
+    ): TransitionPlanV1 {
+        val move = plan.choreography ?: return plan
+        if (plan.recipeParams["clubEngine"] != 1.0) return plan
+        val curves = ClubEngineCurves(plan, move, hasFullGrooveStems(request, plan))
+        val firstAudibleMixSec = curves.firstAudibleInMixSec(0.15f)
+        val firstAudibleSourceMs = plan.incomingAt(firstAudibleMixSec * 1000.0)
+        val silentAdvanceMs = (firstAudibleSourceMs - plan.frozenEntryMs).coerceAtLeast(0L)
+        val reasons = if ("Incoming opening preserved" in plan.placementReasons &&
+            firstAudibleSourceMs > baseInFloor + incomingBar
+        ) {
+            plan.placementReasons.map {
+                if (it == "Incoming opening preserved") "Late fader rise at ${firstAudibleSourceMs}ms source" else it
+            }
+        } else plan.placementReasons
+        return plan.copy(
+            recipeParams = plan.recipeParams + mapOf(
+                "firstAudibleInMixSec" to firstAudibleMixSec,
+                "firstAudibleInSourceMs" to firstAudibleSourceMs.toDouble(),
+                "silentAdvanceMs" to silentAdvanceMs.toDouble(),
+            ),
+            placementReasons = reasons,
+        )
     }
 
     private fun fadingStart(track: TrackAnalysisV3): Long? {

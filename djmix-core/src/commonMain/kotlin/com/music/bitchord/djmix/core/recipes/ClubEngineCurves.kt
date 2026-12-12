@@ -267,18 +267,20 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                 *exchange(start, arrivalImpact, if (out) 1f else 0f, if (out) 0f else 1f).toTypedArray(),
                 release to if (out) 0f else 1f)
         }
-        val exchanges = (move.bassEdges?.map { it.mixMs / 1000.0 } ?: if (move.bassSwap || muffle || loopRide ||
-            technique in setOf(DjTechnique.LR4_BASS_SWAP, DjTechnique.STAGGERED_STEM_SHUFFLE, DjTechnique.ACAPELLA_RIDE,
-                DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE)) bassEdges else emptyList())
-            .ifEmpty { if (technique in setOf(DjTechnique.STAGGERED_STEM_SHUFFLE, DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE))
-                bassEdges else emptyList() }
+        val explicitEdges = move.bassEdges.orEmpty().map { it.mixMs / 1000.0 }
+        val fallbackBassSwap = move.bassSwap || muffle || loopRide ||
+            technique in setOf(DjTechnique.LR4_BASS_SWAP, DjTechnique.STAGGERED_STEM_SHUFFLE,
+                DjTechnique.ACAPELLA_RIDE, DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE)
+        val exchanges = explicitEdges.ifEmpty { if (fallbackBassSwap) bassEdges else emptyList() }
             .filter { it > 0.0 && it < release }.distinct().sorted()
         val points = mutableListOf(0.0 to if (out) 1f else 0f)
         var aOwns = true
+        val smoothSingleSwap = exchanges.size == 1 && technique == DjTechnique.VELVET_BLEND
         for ((index, center) in exchanges.withIndex()) {
             val before = exchanges.getOrNull(index - 1) ?: 0.0
             val after = exchanges.getOrNull(index + 1) ?: release
-            val halfWidth = minOf(beat / 8, (center - before) / 2, (after - center) / 2)
+            val maxHalf = if (smoothSingleSwap) beat * .375 else beat / 8
+            val halfWidth = minOf(maxHalf, (center - before) / 2, (after - center) / 2)
             points += swapPoints(center, 2 * halfWidth / beat, if (out == aOwns) 1f else 0f, if (out == aOwns) 0f else 1f)
             aOwns = !aOwns
         }
@@ -903,6 +905,114 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
             else (gain * 10.0.pow(move.energyCompensationDb * sin(PI * phase) / 20)).toFloat()
         })
     }
+
+    /** Exact first mix second where deck IN's fader reaches [threshold] (linearly interpolated on the lane). */
+    fun firstAudibleInMixSec(threshold: Float = 0.15f): Double {
+        val lane = fader(DeckTarget.IN)
+        val ts = lane.timesSec
+        val vs = lane.values
+        if (ts.isEmpty()) return hold.coerceIn(0.0, release)
+        if (vs.first() >= threshold) return ts.first().coerceIn(0.0, release)
+        for (i in 1 until ts.size) {
+            val v0 = vs[i - 1]
+            val v1 = vs[i]
+            if (v1 >= threshold) {
+                val dv = v1 - v0
+                val t = if (dv <= 1e-6f) ts[i] else ts[i - 1] + (ts[i] - ts[i - 1]) * ((threshold - v0) / dv).toDouble()
+                return t.coerceIn(0.0, release)
+            }
+        }
+        return release
+    }
+
+    internal class CompiledLanes(curves: ClubEngineCurves) {
+        val outFader: EnvelopeLane = curves.fader(DeckTarget.OUT)
+        val inFader: EnvelopeLane = curves.fader(DeckTarget.IN)
+        private val outRack = curves.rackLanes(DeckTarget.OUT).associateBy { it.kind }
+        private val inRack = curves.rackLanes(DeckTarget.IN).associateBy { it.kind }
+        private val outLow = outRack[Vc109LaneKind.LR4_LOW_GAIN]
+        private val inLow = inRack[Vc109LaneKind.LR4_LOW_GAIN]
+        private val outHighMid = outRack[Vc109LaneKind.LR4_HIGH_MID_GAIN]
+        private val inHighMid = inRack[Vc109LaneKind.LR4_HIGH_MID_GAIN]
+        val outFilter: EnvelopeLane? = curves.filterLane(DeckTarget.OUT)
+        val inFilter: EnvelopeLane? = curves.filterLane(DeckTarget.IN)
+
+        fun outDryGain(tSec: Double): Double = ChoreoGuard.evaluateLaneAt(outFader, tSec).toDouble().coerceIn(0.0, 4.0)
+        fun inDryGain(tSec: Double): Double = ChoreoGuard.evaluateLaneAt(inFader, tSec).toDouble().coerceIn(0.0, 4.0)
+
+        fun outBassGain(tSec: Double): Double {
+            val lowGain = evalRack(outLow, tSec)
+            val hpfHz = outFilter?.takeIf { it.kind == EnvelopeKind.HIGH_PASS_HZ }
+                ?.let { ChoreoGuard.evaluateLaneAt(it, tSec).toDouble() } ?: 20.0
+            return (lowGain * hpfSubAtten(hpfHz)).coerceIn(0.0, 1.0)
+        }
+
+        fun inBassGain(tSec: Double): Double {
+            val lowGain = evalRack(inLow, tSec)
+            val hpfHz = inFilter?.takeIf { it.kind == EnvelopeKind.HIGH_PASS_HZ }
+                ?.let { ChoreoGuard.evaluateLaneAt(it, tSec).toDouble() } ?: 20.0
+            return (lowGain * hpfSubAtten(hpfHz)).coerceIn(0.0, 1.0)
+        }
+
+        fun outHighMidGain(tSec: Double): Double {
+            val hm = evalRack(outHighMid, tSec)
+            val hpfHz = outFilter?.takeIf { it.kind == EnvelopeKind.HIGH_PASS_HZ }
+                ?.let { ChoreoGuard.evaluateLaneAt(it, tSec).toDouble() } ?: 20.0
+            return (hm * hpfMidAtten(hpfHz)).coerceIn(0.0, 1.0)
+        }
+
+        fun inHighMidGain(tSec: Double): Double {
+            val hm = evalRack(inHighMid, tSec)
+            val hpfHz = inFilter?.takeIf { it.kind == EnvelopeKind.HIGH_PASS_HZ }
+                ?.let { ChoreoGuard.evaluateLaneAt(it, tSec).toDouble() } ?: 20.0
+            val lpfHz = inFilter?.takeIf { it.kind == EnvelopeKind.LOW_PASS_HZ }
+                ?.let { ChoreoGuard.evaluateLaneAt(it, tSec).toDouble() } ?: 20_000.0
+            return (hm * hpfMidAtten(hpfHz) * lpfMidAtten(lpfHz)).coerceIn(0.0, 1.0)
+        }
+
+        companion object {
+            private fun evalRack(lane: Vc109AutomationLane?, tSec: Double): Double {
+                if (lane == null || lane.timesSec.isEmpty() || lane.values.isEmpty()) return 1.0
+                val ts = lane.timesSec
+                val vs = lane.values
+                if (tSec <= ts.first()) return vs.first().toDouble()
+                if (tSec >= ts.last()) return vs.last().toDouble()
+                var lo = 0
+                var hi = ts.lastIndex
+                while (hi - lo > 1) {
+                    val mid = (lo + hi) ushr 1
+                    if (ts[mid] <= tSec) lo = mid else hi = mid
+                }
+                val dt = ts[hi] - ts[lo]
+                if (dt <= 1e-12) return vs[hi].toDouble()
+                val u = ((tSec - ts[lo]) / dt).coerceIn(0.0, 1.0)
+                return vs[lo] + (vs[hi] - vs[lo]) * u
+            }
+
+            /** 2nd-order Butterworth HPF magnitude at sub-bass center (~85 Hz). */
+            fun hpfSubAtten(hpfHz: Double): Double {
+                if (!hpfHz.isFinite() || hpfHz <= 20.0) return 1.0
+                val r = hpfHz / 85.0
+                return 1.0 / sqrt(1.0 + r * r * r * r)
+            }
+
+            /** 2nd-order Butterworth HPF magnitude at vocal/high-mid center (~1500 Hz). */
+            fun hpfMidAtten(hpfHz: Double): Double {
+                if (!hpfHz.isFinite() || hpfHz <= 20.0) return 1.0
+                val r = hpfHz / 1500.0
+                return 1.0 / sqrt(1.0 + r * r * r * r)
+            }
+
+            /** 2nd-order Butterworth LPF magnitude at vocal/high-mid center (~1500 Hz). */
+            fun lpfMidAtten(lpfHz: Double): Double {
+                if (!lpfHz.isFinite() || lpfHz >= 18_000.0) return 1.0
+                val r = 1500.0 / lpfHz.coerceAtLeast(20.0)
+                return 1.0 / sqrt(1.0 + r * r * r * r)
+            }
+        }
+    }
+
+    internal fun compiledLanes(): CompiledLanes = CompiledLanes(this)
 
     private companion object {
         /** Fader level both decks meet at for the bass swap (about +1 dB combined, both clearly present). */

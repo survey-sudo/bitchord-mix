@@ -31,6 +31,9 @@ import kotlin.math.roundToLong
 import kotlin.math.sin
 import kotlin.math.sqrt
 
+/** Tri-state signal evidence: unknown is never silently treated as quiet or neutral. */
+enum class SignalEvidenceState { OBSERVED_ACTIVE, OBSERVED_QUIET, UNKNOWN }
+
 data class AcousticProbeWindow(
     val startFrame: Long,
     val frameCount: Int,
@@ -196,20 +199,20 @@ object EnvelopeAcousticProbeProvider : AcousticProbeProvider {
         val bLevel = request.inTrack.integratedLufs.toDouble()
         val targetLevel = minOf(aLevel, bLevel)
         // The unified engine holds A at full level until the authored arrival.
-        // A generic cosine fade predicted a 25 LU hole while B was still held.
+        // Evaluate actual compiled fader, LR4 isolator, and filter lanes instead of boolean guesses.
         val curves = move?.takeIf { plan.recipeParams["clubEngine"] == 1.0 }
             ?.let { ClubEngineCurves(plan, it, hasFullGrooveStems(request, plan)) }
-        val outFader = curves?.fader(DeckTarget.OUT)
-        val inFader = curves?.fader(DeckTarget.IN)
+        val lanes = curves?.compiledLanes()
         val windows = (-1_000L until duration + 1_000L step 100).map { start ->
             val t = start + 50.0
+            val tSec = t / 1000.0
             val progress = ((t - plan.approachMs) / (duration - plan.approachMs).coerceAtLeast(1.0)).coerceIn(0.0, 1.0)
-            val outGain = outFader?.let { ChoreoGuard.evaluateLaneAt(it, t / 1000.0).toDouble() } ?: cos(progress * PI / 2)
+            val outGain = lanes?.outDryGain(tSec) ?: cos(progress * PI / 2)
             val teaserStart = move?.incomingLoopStartMixSec?.times(1000)
             val teaserRelease = move?.incomingLoopReleaseMixSec?.times(1000)
             val teaserActive = teaserStart != null && teaserRelease != null && t >= teaserStart && t < teaserRelease
             val hold = (plan.recipeParams["incomingHoldSec"] ?: 0.0) * 1000
-            val inGain = inFader?.let { ChoreoGuard.evaluateLaneAt(it, t / 1000.0).toDouble() } ?: (sin(progress * PI / 2) * when {
+            val inGain = lanes?.inDryGain(tSec) ?: (sin(progress * PI / 2) * when {
                 teaserActive -> .45
                 t < hold -> 0.0
                 else -> 1.0
@@ -219,16 +222,21 @@ object EnvelopeAcousticProbeProvider : AcousticProbeProvider {
             val dryA = amp(request.outTrack.shortTermLufsAt(aAt) ?: aLevel) * outGain
             val dryB = amp(request.inTrack.shortTermLufsAt(bAt) ?: bLevel) * inGain
             val keptVocal = move?.vocalFinishOffsetMs?.let { (1.0 - (t - it) / 450.0).coerceIn(0.0, 1.0) }
+            val outVocalBand = lanes?.outHighMidGain(tSec) ?: 1.0
+            val inVocalBand = lanes?.inHighMidGain(tSec) ?: 1.0
             val aVocal = vocal(request.outTrack, aAt) * when {
                 move?.outgoingVocalMuteMs?.let { t >= it } == true -> 0.0
-                keptVocal != null -> maxOf(outGain, keptVocal)
-                else -> outGain
+                keptVocal != null -> maxOf(outGain * outVocalBand, keptVocal)
+                else -> outGain * outVocalBand
             }
-            val bVocal = if (teaserActive || t < (move?.incomingVocalDelayMs ?: 0)) 0.0 else vocal(request.inTrack, bAt) * inGain
-            val aBassGain = if (move?.bassSwap == true && t >= swap) .025 else 1.0
-            val bBassGain = if (move?.bassSwap == true && t < swap) .025 else 1.0
+            val bVocal = if (teaserActive || t < (move?.incomingVocalDelayMs ?: 0)) 0.0
+                else vocal(request.inTrack, bAt) * inGain * inVocalBand
+            val aBassGain = lanes?.outBassGain(tSec) ?: if (move?.bassSwap == true && t >= swap) .025 else 1.0
+            val bBassGain = lanes?.inBassGain(tSec) ?: if (move?.bassSwap == true && t < swap) .025 else 1.0
             val wash = move?.harmonicWash == true && t >= plan.approachMs
-            val aBass = amp(request.outTrack.bassAt(aAt) ?: -120.0) * outGain * aBassGain * if (wash) .08 else 1.0
+            // Only apply coarse wash attenuation when native filter isn't represented as an EnvelopeLane (e.g. SPLIT_MID_SWEEP).
+            val washAtten = if (wash && lanes?.outFilter == null) .08 else 1.0
+            val aBass = amp(request.outTrack.bassAt(aAt) ?: -120.0) * outGain * aBassGain * washAtten
             val bBass = if (teaserActive) 0.0 else amp(request.inTrack.bassAt(bAt) ?: -120.0) * inGain * bBassGain
             val energy = db(sqrt(dryA * dryA + dryB * dryB)) +
                 (if (curves == null) move?.energyCompensationDb ?: 0.0 else 0.0) * sin(progress * PI)
@@ -249,7 +257,7 @@ object EnvelopeAcousticProbeProvider : AcousticProbeProvider {
 
 private fun amp(db: Double): Double = 10.0.pow(db / 20.0)
 private fun db(amp: Double): Double = 20 * log10(amp.coerceAtLeast(1e-6))
-private fun hasFullGrooveStems(request: PlannerRequest, plan: TransitionPlanV1): Boolean =
+internal fun hasFullGrooveStems(request: PlannerRequest, plan: TransitionPlanV1): Boolean =
     !request.preferNoStemVariant && DeckTarget.entries.all { deck ->
         StemKind.entries.all { kind -> plan.requiredStems.any { it.deck == deck && it.stem == kind } }
     }
@@ -542,6 +550,24 @@ object AcousticMixVerifier {
             metrics["minimumOutputScopeComplete"] = if (energyDuration + scale >= minimumEnd) 1.0 else 0.0
         }
         if (lag != null) metrics["kickLagMs"] = lag
+        if (curves != null && duration > 0.0) {
+            val compiled = curves.compiledLanes()
+            var holeMs = 0.0
+            var sampleMs = 50.0
+            while (sampleMs < duration) {
+                val tSec = sampleMs / 1000.0
+                val outDry = compiled.outDryGain(tSec)
+                val inDry = compiled.inDryGain(tSec)
+                if (maxOf(outDry, inDry) >= 0.15 &&
+                    outDry * compiled.outHighMidGain(tSec) < 0.15 &&
+                    inDry * compiled.inHighMidGain(tSec) < 0.15
+                ) {
+                    holeMs += minOf(100.0, duration - (sampleMs - 50.0))
+                }
+                sampleMs += 100.0
+            }
+            metrics["highMidHoleSec"] = holeMs / 1000.0
+        }
         val gates = mapOf(
             AcousticGate.G1_PHRASE to (!blocked || phraseEnd || isolatedVocals && (cutPeak <= -20 || breath)),
             AcousticGate.G2_DUAL_VOCAL to (longestVocal <= 400),

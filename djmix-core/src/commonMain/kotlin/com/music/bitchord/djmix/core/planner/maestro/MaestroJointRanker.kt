@@ -21,14 +21,22 @@ import com.music.bitchord.djmix.core.planner.LayeringHarmony
 import com.music.bitchord.djmix.core.planner.MusicalEventAlignment
 import com.music.bitchord.djmix.core.planner.PlanTrace
 import com.music.bitchord.djmix.core.planner.PlannerRequest
+import com.music.bitchord.djmix.core.planner.SignalEvidenceState
 import com.music.bitchord.djmix.core.planner.TempoBridgePlanner
 import com.music.bitchord.djmix.core.planner.TrackSignalOps
 import com.music.bitchord.djmix.core.planner.approachMs
+import com.music.bitchord.djmix.core.planner.bassAt
+import com.music.bitchord.djmix.core.planner.hasFullGrooveStems
 import com.music.bitchord.djmix.core.planner.incomingAt
 import com.music.bitchord.djmix.core.planner.outgoingAt
 import com.music.bitchord.djmix.core.planner.outgoingRhythmAt
+import com.music.bitchord.djmix.core.recipes.ClubEngineCurves
 import com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.log10
+import kotlin.math.sin
 
 internal val DjTechnique.isVocalStemMove: Boolean
     get() = this == DjTechnique.ACAPELLA_RIDE || this == DjTechnique.STEM_MASHUP_VOCAL_OVER
@@ -50,6 +58,158 @@ internal object MaestroJointRanker {
     internal data class CandidateScore(val total: Double, val fit: Double, val parts: Map<String, Double> = emptyMap())
 
     private data class GrooveCredit(val sharedArrival: Boolean = false, val continuity: Double = 0.0)
+
+    private data class MixClockEvidence(
+        val audibleOverlapSec: Double,
+        val dualVocalClashSec: Double,
+        val dualBassClashSec: Double,
+        val audibleLyricClash: Boolean,
+        val outDryCutMixMs: Double,
+        val vocalState: SignalEvidenceState,
+        val bassState: SignalEvidenceState,
+        val hasBassCarve: Boolean,
+    )
+
+    private fun evaluateMixClock(request: PlannerRequest, plan: TransitionPlanV1): MixClockEvidence {
+        val out = request.outTrack
+        val incoming = request.inTrack
+        val move = plan.choreography
+        val duration = plan.overlapDurationMs.toDouble().coerceAtLeast(1.0)
+        val strike = (plan.swapDownbeatMs - plan.frozenExitMs).toDouble().coerceIn(0.0, duration)
+        val curves = move?.takeIf { plan.recipeParams["clubEngine"] == 1.0 }
+            ?.let { ClubEngineCurves(plan, it, hasFullGrooveStems(request, plan)) }
+        val lanes = curves?.compiledLanes()
+        val outLyrics = out.lyricSpans + request.lyricsOut.map { com.music.bitchord.djmix.core.contracts.LyricPhraseSpan(it.startMs, it.endMs) }
+        val inLyrics = incoming.lyricSpans + request.lyricsIn.map { com.music.bitchord.djmix.core.contracts.LyricPhraseSpan(it.startMs, it.endMs) }
+        val teaserStart = move?.incomingLoopStartMixSec?.times(1000)
+        val teaserRelease = move?.incomingLoopReleaseMixSec?.times(1000)
+        val hold = (plan.recipeParams["incomingHoldSec"] ?: 0.0) * 1000
+        val stepMs = 200.0
+        var audibleOverlapSec = 0.0
+        var dualVocalClashSec = 0.0
+        var dualBassClashSec = 0.0
+        var vocalUnknownSec = 0.0
+        var bassUnknownSec = 0.0
+        var bassCarvedSec = 0.0
+        var anyVocalActive = false
+        var anyDualBassActive = false
+        var audibleLyricClash = false
+        var outDryCutMixMs = 0.0
+        var startMs = 0.0
+        while (startMs < duration) {
+            val spanMs = minOf(stepMs, duration - startMs)
+            val t = startMs + spanMs * 0.5
+            val tSec = t / 1000.0
+            val dtSec = spanMs / 1000.0
+            val progress = ((t - plan.approachMs) / (duration - plan.approachMs).coerceAtLeast(1.0)).coerceIn(0.0, 1.0)
+            val outDry = lanes?.outDryGain(tSec) ?: cos(progress * PI / 2)
+            val teaserActive = teaserStart != null && teaserRelease != null && t >= teaserStart && t < teaserRelease
+            val inDry = lanes?.inDryGain(tSec) ?: (sin(progress * PI / 2) * when {
+                teaserActive -> .45
+                t < hold -> 0.0
+                else -> 1.0
+            })
+            if (outDry > 0.15) outDryCutMixMs = startMs + spanMs
+            if (minOf(outDry, inDry) > 0.15) {
+                audibleOverlapSec += dtSec
+                val aAt = plan.outgoingRhythmAt(t)
+                val bAt = plan.incomingAt(t)
+                val keptVocal = move?.vocalFinishOffsetMs?.let { (1.0 - (t - it) / 450.0).coerceIn(0.0, 1.0) }
+                val outMid = when {
+                    move?.outgoingVocalMuteMs?.let { t >= it } == true -> 0.0
+                    keptVocal != null -> maxOf(outDry * (lanes?.outHighMidGain(tSec) ?: 1.0), keptVocal)
+                    else -> outDry * (lanes?.outHighMidGain(tSec) ?: 1.0)
+                }
+                val inMid = if (teaserActive || t < (move?.incomingVocalDelayMs ?: 0)) 0.0
+                    else inDry * (lanes?.inHighMidGain(tSec) ?: 1.0)
+                val outLyric = outLyrics.any { it.contains(aAt) }
+                val inLyric = inLyrics.any { it.contains(bAt) }
+                val outVocVal = TrackSignalOps.vocalAtMs(out, aAt)
+                val inVocVal = TrackSignalOps.vocalAtMs(incoming, bAt)
+                val outVocState = when {
+                    outLyric -> SignalEvidenceState.OBSERVED_ACTIVE
+                    outVocVal == null -> SignalEvidenceState.UNKNOWN
+                    outVocVal >= 0.42f -> SignalEvidenceState.OBSERVED_ACTIVE
+                    else -> SignalEvidenceState.OBSERVED_QUIET
+                }
+                val inVocState = when {
+                    inLyric -> SignalEvidenceState.OBSERVED_ACTIVE
+                    inVocVal == null -> SignalEvidenceState.UNKNOWN
+                    inVocVal >= 0.42f -> SignalEvidenceState.OBSERVED_ACTIVE
+                    else -> SignalEvidenceState.OBSERVED_QUIET
+                }
+                if (outVocState == SignalEvidenceState.UNKNOWN || inVocState == SignalEvidenceState.UNKNOWN) {
+                    vocalUnknownSec += dtSec
+                }
+                if (outVocState == SignalEvidenceState.OBSERVED_ACTIVE || inVocState == SignalEvidenceState.OBSERVED_ACTIVE) {
+                    anyVocalActive = true
+                }
+                if (outVocState == SignalEvidenceState.OBSERVED_ACTIVE &&
+                    inVocState == SignalEvidenceState.OBSERVED_ACTIVE &&
+                    outMid > 0.25 && inMid > 0.25
+                ) {
+                    dualVocalClashSec += dtSec
+                    if (outLyric && inLyric) audibleLyricClash = true
+                }
+
+                val wash = move?.harmonicWash == true && t >= plan.approachMs && lanes?.outFilter == null
+                val outSub = outDry * (lanes?.outBassGain(tSec) ?: if (move?.bassSwap == true && t >= strike) .025 else 1.0) *
+                    (if (wash) .08 else 1.0)
+                val inSub = if (teaserActive) 0.0
+                    else inDry * (lanes?.inBassGain(tSec) ?: if (move?.bassSwap == true && t < strike) .025 else 1.0)
+                if (minOf(outSub, inSub) <= 0.25) bassCarvedSec += dtSec
+                val outBassDb = out.bassAt(aAt)
+                val inBassDb = incoming.bassAt(bAt)
+                val outBassState = when {
+                    outBassDb == null -> SignalEvidenceState.UNKNOWN
+                    outBassDb > -55.0 -> SignalEvidenceState.OBSERVED_ACTIVE
+                    else -> SignalEvidenceState.OBSERVED_QUIET
+                }
+                val inBassState = when {
+                    inBassDb == null -> SignalEvidenceState.UNKNOWN
+                    inBassDb > -55.0 -> SignalEvidenceState.OBSERVED_ACTIVE
+                    else -> SignalEvidenceState.OBSERVED_QUIET
+                }
+                if (outBassState == SignalEvidenceState.UNKNOWN || inBassState == SignalEvidenceState.UNKNOWN) {
+                    bassUnknownSec += dtSec
+                }
+                if (outBassState == SignalEvidenceState.OBSERVED_ACTIVE && inBassState == SignalEvidenceState.OBSERVED_ACTIVE) {
+                    anyDualBassActive = true
+                    if (outSub > 0.25 && inSub > 0.25) {
+                        val audOutDb = outBassDb!! + 20.0 * log10(outSub)
+                        val audInDb = inBassDb!! + 20.0 * log10(inSub)
+                        if (minOf(audOutDb, audInDb) > -55.0 && abs(audOutDb - audInDb) <= 14.0) {
+                            dualBassClashSec += dtSec
+                        }
+                    }
+                }
+            }
+            startMs += stepMs
+        }
+        val vocalState = when {
+            audibleOverlapSec <= 0.05 -> if (out.vocalPresence50fps.isNotEmpty() || incoming.vocalPresence50fps.isNotEmpty() ||
+                outLyrics.isNotEmpty() || inLyrics.isNotEmpty()) SignalEvidenceState.OBSERVED_QUIET else SignalEvidenceState.UNKNOWN
+            vocalUnknownSec >= audibleOverlapSec * 0.5 -> SignalEvidenceState.UNKNOWN
+            anyVocalActive -> SignalEvidenceState.OBSERVED_ACTIVE
+            else -> SignalEvidenceState.OBSERVED_QUIET
+        }
+        val bassState = when {
+            audibleOverlapSec > 0.05 && bassUnknownSec >= audibleOverlapSec * 0.5 -> SignalEvidenceState.UNKNOWN
+            anyDualBassActive -> SignalEvidenceState.OBSERVED_ACTIVE
+            else -> SignalEvidenceState.OBSERVED_QUIET
+        }
+        val hasBassCarve = audibleOverlapSec <= 0.05 || bassCarvedSec >= audibleOverlapSec * 0.75
+        return MixClockEvidence(
+            audibleOverlapSec = audibleOverlapSec,
+            dualVocalClashSec = dualVocalClashSec,
+            dualBassClashSec = dualBassClashSec,
+            audibleLyricClash = audibleLyricClash,
+            outDryCutMixMs = outDryCutMixMs,
+            vocalState = vocalState,
+            bassState = bassState,
+            hasBassCarve = hasBassCarve,
+        )
+    }
 
     /** The plans chosen, with the evidence of how they were chosen (kept separate so a plan stays what was ranked). */
     internal data class Ranking(val plans: List<TransitionPlanV1>, val evidence: CandidateEvidence) {
@@ -268,27 +428,39 @@ internal object MaestroJointRanker {
 
         val outEnd = minOf(TrackSignalOps.safeOutEndMs(out), plan.frozenExitMs + plan.overlapDurationMs)
         val inEnd = minOf(TrackSignalOps.safeInEndMs(incoming), plan.frozenEntryMs + plan.overlapDurationMs)
-        val outVocal = TrackSignalOps.maxVocalInWindow(out, plan.frozenExitMs, outEnd) ?: .25f
-        val inVocal = TrackSignalOps.maxVocalInWindow(incoming, plan.frozenEntryMs, inEnd) ?: .25f
-        val lyricInterruption = out.lyricSpans.any { it.startMs < outEnd && it.endMs > plan.frozenExitMs } ||
-            incoming.lyricSpans.any { it.startMs < inEnd && it.endMs > plan.frozenEntryMs }
-        val ridesVocal = plan.choreography?.requiresVocalStem == true && outVocal > .55f && inVocal < .4f
+        val mixEvidence = evaluateMixClock(request, plan)
+        val outVocalObserved = TrackSignalOps.maxVocalInWindow(out, activeStart, outEnd)
+        val inVocalObserved = TrackSignalOps.maxVocalInWindow(incoming, plan.frozenEntryMs, inEnd)
+        val ridesVocal = plan.choreography?.requiresVocalStem == true &&
+            (outVocalObserved ?: 0f) > .55f && inVocalObserved != null && inVocalObserved < .4f
         val mutesOutVocal = plan.choreography?.technique == DjTechnique.INSTRUMENTAL_BED &&
             plan.choreography.outgoingVocalMuteMs != null && !request.preferNoStemVariant &&
             plan.requiredStems.any { it.deck == DeckTarget.OUT && it.stem == StemKind.VOCALS }
-        val clearsVocalBed = mutesOutVocal && outVocal > .45f
-        val vocalRisk = when {
-            plan.choreography?.outgoingCodaEndMs != null -> inVocal
-            ridesVocal -> inVocal
-            mutesOutVocal -> TrackSignalOps.maxVocalInWindow(
-                incoming,
-                plan.frozenEntryMs,
-                minOf(inEnd, plan.incomingAt(plan.choreography!!.outgoingVocalMuteMs!!.toDouble())),
-            ) ?: 0f
-            else -> maxOf(outVocal, inVocal)
+        val clearsVocalBed = mutesOutVocal && (outVocalObserved ?: 0f) > .45f
+        val outCutSourceMs = plan.outgoingRhythmAt(mixEvidence.outDryCutMixMs)
+        val outLyricCut = out.lyricSpans.any { outCutSourceMs in (it.startMs + 80L) until (it.endMs - 80L) } ||
+            request.lyricsOut.any { outCutSourceMs in (it.startMs + 80L) until (it.endMs - 80L) }
+        // Mix-clock audible vocal protection: sequential call/response incurs zero clash penalty;
+        // simultaneous lead-over-lead incurs a steep continuous penalty; UNKNOWN is never mapped to .25 neutral.
+        val vocalProtection = when (mixEvidence.vocalState) {
+            SignalEvidenceState.UNKNOWN -> {
+                val unknownSpanCost = 0.15 * ((mixEvidence.audibleOverlapSec - 4.0) / 16.0).coerceIn(0.0, 1.0)
+                (0.55 - unknownSpanCost).coerceIn(0.35, 0.55)
+            }
+            else -> {
+                val clashPenalty = (mixEvidence.dualVocalClashSec / 2.5).coerceIn(0.0, 1.0) * 0.85
+                val lyricPenalty = if ((mixEvidence.audibleLyricClash || outLyricCut) && !ridesVocal && !mutesOutVocal) 0.20 else 0.0
+                (1.0 - clashPenalty - lyricPenalty).coerceIn(0.0, 1.0)
+            }
         }
-        val vocalProtection = (1.0 - vocalRisk.coerceIn(0f, 1f) * .72 - if (lyricInterruption && !ridesVocal && !mutesOutVocal) .28 else 0.0)
-            .coerceIn(0.0, 1.0)
+        val bassCollisionCost = when {
+            mixEvidence.dualBassClashSec > 0.4 ->
+                ((mixEvidence.dualBassClashSec - 0.4) / 3.0).coerceIn(0.0, 1.0) * 0.20
+            mixEvidence.bassState == SignalEvidenceState.UNKNOWN &&
+                !mixEvidence.hasBassCarve && mixEvidence.audibleOverlapSec > 4.0 ->
+                0.04 * ((mixEvidence.audibleOverlapSec - 4.0) / 12.0).coerceIn(0.0, 1.0)
+            else -> 0.0
+        }
 
         val shiftedHarmony = keys?.takeIf { plan.outgoingPitchSemitones != 0 || plan.incomingPitchSemitones != 0 }?.let {
             it.outgoing.transpose(plan.outgoingPitchSemitones).compatibilityScore(it.incoming.transpose(plan.incomingPitchSemitones))
@@ -298,14 +470,15 @@ internal object MaestroJointRanker {
             ?: CamelotKey.compatibilityScore(
                 out.keyCamelot, incoming.keyCamelot, out.keyConfidence, incoming.keyConfidence,
             )
-        // Measure the 4-bar handover energy at the actual arrival/overlap instead of solo approach prep.
-        val outEnergyStart = if (plan.choreography?.nativeDrop == true)
-            (outStrike.toLong() - 2 * outBar).coerceAtLeast(0L) else activeStart
-        val outEnergy = TrackSignalOps.meanEnergyInWindow(out, outEnergyStart,
-            minOf(TrackSignalOps.safeOutEndMs(out), outEnergyStart + 4 * outBar))
-        val inEnergyStart = if (plan.choreography?.nativeDrop == true) inStrike.toLong() else plan.frozenEntryMs
-        val inEnergy = TrackSignalOps.meanEnergyInWindow(incoming, inEnergyStart,
-            minOf(TrackSignalOps.safeInEndMs(incoming), inEnergyStart + 4 * inBar))
+        // Measure energy continuity immediately across the strike/arrival ([strike-2bar, strike] vs [strike, strike+2bar]).
+        val outStrikeStart = (outStrike.toLong() - 2 * outBar).coerceAtLeast(0L)
+        val outStrikeEnd = minOf(TrackSignalOps.safeOutEndMs(out), outStrike.toLong())
+        val outEnergy = TrackSignalOps.meanEnergyInWindow(out, outStrikeStart, outStrikeEnd)
+            ?: TrackSignalOps.meanEnergyInWindow(out, activeStart, minOf(TrackSignalOps.safeOutEndMs(out), activeStart + 4 * outBar))
+        val inStrikeStart = inStrike.toLong().coerceAtLeast(0L)
+        val inStrikeEnd = minOf(TrackSignalOps.safeInEndMs(incoming), inStrikeStart + 2 * inBar)
+        val inEnergy = TrackSignalOps.meanEnergyInWindow(incoming, inStrikeStart, inStrikeEnd)
+            ?: TrackSignalOps.meanEnergyInWindow(incoming, plan.frozenEntryMs, minOf(TrackSignalOps.safeInEndMs(incoming), plan.frozenEntryMs + 4 * inBar))
         val energyContinuity = if (outEnergy == null || inEnergy == null) .5 else (1.0 - abs(outEnergy - inEnergy)).coerceIn(0.0, 1.0)
 
         val clock = BlendTempoClock.from(plan)
@@ -340,7 +513,7 @@ internal object MaestroJointRanker {
         }
         val acoustic = plan.acousticVerification?.qualityScore ?: .5
         val compactPenalty = .10 * (1.0 - ((plan.overlapDurationMs - plan.approachMs) / (4 * outBar)).coerceIn(0.0, 1.0))
-        val laterVocalEntry = inVocal > .55f && !landsOnDrop &&
+        val laterVocalEntry = (inVocalObserved ?: 0f) > .55f && !landsOnDrop &&
             plan.frozenEntryMs > maxOf(incoming.silentIntroEndMs, incoming.recommendedCueInMs)
         val entryCost = if (laterVocalEntry) .12 * (TrackSignalOps.vocalAtMs(incoming,
             plan.frozenEntryMs + 2 * inBar) ?: 0f) else 0.0
@@ -376,7 +549,7 @@ internal object MaestroJointRanker {
         val fit = acoustic * .30 + phraseFit * .18 + vocalProtection * .20 + harmony * .12 +
             energyContinuity * .10 + tempoFit * .10 + songFit +
             0.0 - compactPenalty - entryCost - unearnedLift - openingCost -
-            simulatedEnergyCost - harmonyCost - dualVocalCost + arrivalCredit + groove.continuity
+            simulatedEnergyCost - harmonyCost - dualVocalCost - bassCollisionCost + arrivalCredit + groove.continuity
         val otherPeakEvidence = (move == DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE) ||
             (move == DjTechnique.LOOP_ROLL_DROP_SLAM && choreography.nativeDrop) ||
             ((move?.isStemDependentMove == true || move == DjTechnique.GROOVE_TRADE) && plan.requiredStems.isNotEmpty())
@@ -388,7 +561,12 @@ internal object MaestroJointRanker {
             "acoustic" to acoustic, "phrase" to phraseFit, "vocal" to vocalProtection, "harmony" to harmony,
             "energy" to energyContinuity, "tempo" to tempoFit, "song" to songFit, "compact" to -compactPenalty,
             "entry" to -entryCost, "opening" to -openingCost, "simulatedEnergyCost" to -simulatedEnergyCost,
-            "harmonyCost" to -harmonyCost, "dualVocalCost" to -dualVocalCost,
+            "harmonyCost" to -harmonyCost, "dualVocalCost" to -dualVocalCost, "bassCollisionCost" to -bassCollisionCost,
+            "audibleOverlapSec" to mixEvidence.audibleOverlapSec, "dualVocalClashSec" to mixEvidence.dualVocalClashSec,
+            "dualBassClashSec" to mixEvidence.dualBassClashSec,
+            "vocalUnknown" to if (mixEvidence.vocalState == SignalEvidenceState.UNKNOWN) 1.0 else 0.0,
+            "bassUnknown" to if (mixEvidence.bassState == SignalEvidenceState.UNKNOWN) 1.0 else 0.0,
+            "highMidHoleSec" to (report?.metrics?.get("highMidHoleSec") ?: 0.0),
             "lift" to (lift ?: Double.NaN), "liftCost" to -unearnedLift, "tilt" to tilt,
             "arrival" to arrivalCredit, "grooveContinuity" to groove.continuity,
             "musical" to (fit + tilt), "taste" to 0.0,
