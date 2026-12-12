@@ -55,7 +55,6 @@ internal interface CoordinatorBindingsHost : CoordinatorCallbacks {
     var incomingAnalysis: TrackAnalysis
     var incomingCueTimeMs: Long
     var initiatingExitReason: String?
-    var internalHandoverSeek: Boolean
     var lastArmDeathKey: String?
     var lastCompleteReason: String?
     var lastEmittedPlanVerdict: String?
@@ -138,7 +137,6 @@ internal interface CoordinatorBindingsHost : CoordinatorCallbacks {
     var smartFadeActive: Boolean
     val standby: () -> ExoPlayer
     var straightPreparedPair: com.music.bitchord.playback.djmix.PreparedPair?
-    var suppressScrubUntilMs: Long
     var tailDurationMs: Long
     var tailLoopSession: LoopMixSession?
     var tailTarget: ExoPlayer?
@@ -375,12 +373,6 @@ internal class CoordinatorBindings(private val host: CoordinatorBindingsHost) {
         override var handoverTargetMs: Long
             get() = host.handoverTargetMs
             set(v) { host.handoverTargetMs = v }
-        override var internalHandoverSeek: Boolean
-            get() = host.internalHandoverSeek
-            set(v) { host.internalHandoverSeek = v }
-        override var suppressScrubUntilMs: Long
-            get() = host.suppressScrubUntilMs
-            set(v) { host.suppressScrubUntilMs = v }
         override var inFallbackReplan: Boolean
             get() = host.inFallbackReplan
             set(v) { host.inFallbackReplan = v }

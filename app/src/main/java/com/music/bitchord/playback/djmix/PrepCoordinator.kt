@@ -70,7 +70,6 @@ internal interface PrepCoordinatorHost : CoordinatorCallbacks {
     var hardWatchdogTriggeredPair: String?
     var heldAtEnd: ExoPlayer?
     var incoming: ExoPlayer?
-    var internalHandoverSeek: Boolean
     var lastArmDeathKey: String?
     var lastDispatchedPairKey: PairKey?
     var lastEmittedPlanVerdict: String?
@@ -114,7 +113,6 @@ internal interface PrepCoordinatorHost : CoordinatorCallbacks {
     var smartFadeActive: Boolean
     val standby: () -> ExoPlayer
     var straightPreparedPair: com.music.bitchord.playback.djmix.PreparedPair?
-    var suppressScrubUntilMs: Long
     val tempoEngine: EaseTempoEngine
     var terminalRecorded: Boolean
     val versionSwapActive: () -> Boolean
@@ -613,21 +611,13 @@ internal class PrepCoordinator(
             val incomingPort = listeningTo?.let { loopPortOf(it) }
             val sameOccurrence = oldPosition.mediaItemIndex == newPosition.mediaItemIndex &&
                 oldPosition.windowUid == newPosition.windowUid && reason != Player.DISCONTINUITY_REASON_AUTO_TRANSITION
-            // Completed native transfers outlive loopSession. Cancel them on a real
-            // user seek/occurrence change, including inside the scrub-suppression window.
-            if (reason == Player.DISCONTINUITY_REASON_SEEK) {
-                incomingPort?.onIncomingSeek(newPosition.positionMs * 1000L, sameOccurrence)
-            } else if (!sameOccurrence) {
+            if (!sameOccurrence && reason != Player.DISCONTINUITY_REASON_SEEK) {
                 incomingPort?.cancelCompletedIncomingHandover()
             }
-            // The listener moving the playhead. djmix13: never silently
-            // fire a stale plan or double-fire the incoming deck.
             if (reason == Player.DISCONTINUITY_REASON_SEEK) {
-                // djmix18 (Bug 2): the loop-mix handover's own corrective seek is not a
-                // scrub. Ignore it entirely — no resetPlansForScrub, no second seek.
-                val nowMs0 = nowMs()
-                if (internalHandoverSeek || nowMs0 < suppressScrubUntilMs) {
-                    internalHandoverSeek = false
+                // The port already tracks the exact, single-use correction for
+                // this deck. A real scrub immediately afterwards must replan.
+                if (incomingPort?.onIncomingSeek(newPosition.positionMs * 1000L, sameOccurrence) == true) {
                     AutomixTelemetry.event(
                         "mix.seek",
                         mapOf(
@@ -635,7 +625,7 @@ internal class PrepCoordinator(
                             "positionBeforeMs" to oldPosition.positionMs,
                             "positionAfterMs" to newPosition.positionMs,
                             "action" to "handover-suppressed",
-                            "planAgeMs" to planAgeMs(nowMs0),
+                            "planAgeMs" to planAgeMs(nowMs()),
                             "origin" to AutomixTelemetry.recentSeekOrigin(),
                         ),
                     )
