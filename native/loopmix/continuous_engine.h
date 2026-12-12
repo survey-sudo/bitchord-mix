@@ -104,6 +104,7 @@ struct EngineEvent {
     HANDOVER,
     SCRIPT_ENDED,
     DECK_ROLES_SWAPPED,
+    QUEUE_ENDED,
     GAPLESS_BOUNDARY,
     TAPE_STARVED,
   };
@@ -182,6 +183,9 @@ class ContinuousEngine {
 
   /** Withdraw armed script if before horizon; returns false if already committed/running. */
   bool withdrawScript(int64_t generation);
+  // Control thread, only after joining render. Drain before retrying a saturated move.
+  void drainStopped() { applyCommands(); collectRetired(); }
+  bool moveTo(std::shared_ptr<TapeSource> tape, int64_t sourceFrame, float gain = 1.f);
 
   /**
    * Render [frames] stereo frames continuously on the single engine clock.
@@ -189,7 +193,8 @@ class ContinuousEngine {
    * samples (for Acceptance #2 solo bit-transparency verification).
    * Returns true while audio remains (false once active deck reaches EOF with no next deck).
    */
-  bool renderBlock(float* outInterleaved, int frames, float* preLimiterInterleaved = nullptr);
+  bool renderBlock(float* outInterleaved, int frames, float* preLimiterInterleaved = nullptr,
+                   int64_t* sourceFrames = nullptr);
 
   bool popEvent(EngineEvent& event) { return events_.pop(event); }
   uint64_t lostEvents() const { return lostEvents_.load(); }
@@ -216,7 +221,7 @@ class ContinuousEngine {
   void applyCommands();
   Resource* retain(std::shared_ptr<TapeSource> tape, std::shared_ptr<PreparedScript> script = {});
   struct Command {
-    enum Kind { ACTIVE, NEXT, ARM, WITHDRAW } kind = ACTIVE;
+    enum Kind { ACTIVE, NEXT, ARM, WITHDRAW, MOVE } kind = ACTIVE;
     Resource* resource = nullptr;
     int64_t frame = 0;
     float gain = 1.f;

@@ -161,6 +161,14 @@ bool ContinuousEngine::withdrawScript(int64_t generation) {
   return commands_.push({Command::WITHDRAW, nullptr, generation});
 }
 
+bool ContinuousEngine::moveTo(std::shared_ptr<TapeSource> tape, int64_t frame, float gain) {
+  auto* resource = retain(std::move(tape));
+  if (!resource) return false;
+  if (commands_.push({Command::MOVE, resource, frame, gain})) return true;
+  resources_.pop_back();
+  return false;
+}
+
 ContinuousEngine::~ContinuousEngine() = default;  // caller joins render before destruction
 
 ContinuousEngine::Resource* ContinuousEngine::retain(std::shared_ptr<TapeSource> tape,
@@ -198,6 +206,20 @@ void ContinuousEngine::clearDeck(DeckSlot& deck) {
 void ContinuousEngine::applyCommands() {
   Command command;
   while (commands_.pop(command)) {
+    if (command.kind == Command::MOVE) {
+      // Discard only delayed PCM on a transport discontinuity. Preserve gain history;
+      // unlike prepare(), processing zeroes requires no allocation.
+      for (int i = 0; i < limiter_.latencyFrames(); ++i) limiter_.process({});
+      clearDeck(decks_[0]); clearDeck(decks_[1]); activeDeck_ = 0;
+      release(armedOwner_); armedOwner_ = nullptr; armedScript_ = nullptr;
+      release(runningOwner_); runningOwner_ = nullptr; runningScript_ = nullptr;
+      release(fadingOwner_); fadingOwner_ = nullptr; fadingOutScript_ = nullptr;
+      postScriptFadeRemaining_ = 0; scriptCommitted_ = false;
+      decks_[0].owner = command.resource; decks_[0].tape = command.resource->tape.get();
+      decks_[0].sourceFrame = command.frame; decks_[0].gain = command.gain;
+      finished_ = false;
+      continue;
+    }
     if (command.kind == Command::ACTIVE || command.kind == Command::NEXT) {
       auto& deck = decks_[command.kind == Command::ACTIVE ? activeDeck_ : 1 - activeDeck_];
       clearDeck(deck);
@@ -265,7 +287,8 @@ void renderFromPreparedScript(PreparedScript& s, int64_t localFrame, float* dst,
 
 }  // namespace
 
-bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* preLimiterInterleaved) {
+bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* preLimiterInterleaved,
+                                  int64_t* sourceFrames) {
   if (frames <= 0 || outInterleaved == nullptr) return !finished_;
   [[maybe_unused]] const vc108::ScopedFtz ftz;
   applyCommands();
@@ -339,7 +362,7 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
         emit({EngineEvent::Type::SCRIPT_ENDED, engineFrame_, done->generation, done->scriptId,
               tapeId(done->outTape.get()), tapeId(done->inTape.get()), "", false, {}});
 
-        // If Deck B was stretched, keep a 10 ms equal-power crossfade back to kUnity.
+        // If Deck B was stretched, keep a 10 ms complementary crossfade back to kUnity.
         if (done->inUsesStretch && joinFadeFrames_ > 0) {
           release(fadingOwner_);
           fadingOutScript_ = done; fadingOwner_ = owner;
@@ -355,11 +378,29 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
     if (runningScript_) {
       const int64_t localFrame = engineFrame_ - runningScript_->originEngineFrame;
       renderFromPreparedScript(*runningScript_, localFrame, scriptBuf_.data(), sub);
+      if (!runningScript_->firstInEmitted) {
+        const auto& incoming = runningScript_->renderer->deck(1);
+        for (int i = 0; i < sub; ++i) {
+          if (incoming.gain.at(double(localFrame + i) / sampleRate_) * incoming.level > 1.e-4f) {
+            EngineEvent event{EngineEvent::Type::FIRST_IN_AUDIBLE, engineFrame_ + i,
+                runningScript_->generation, runningScript_->scriptId, tapeId(runningScript_->outTape.get()),
+                tapeId(runningScript_->inTape.get()), "", false, {}};
+            event.inSourceFrame = int64_t(std::llround(incoming.trackSecondsAt(
+                incoming.playbackPosition(localFrame + i), sampleRate_) * sampleRate_));
+            emit(event); runningScript_->firstInEmitted = true; break;
+          }
+        }
+      }
 
-      // Optional 10 ms equal-power unity -> script crossfade at origin if outgoing deck uses stretch.
+      // Optional 10 ms complementary unity -> script crossfade at origin if outgoing deck uses stretch.
       const bool doOriginFade = runningScript_->outUsesStretch && localFrame < joinFadeFrames_;
       DeckSlot& outDeck = decks_[activeDeck_];
       for (int i = 0; i < sub; ++i) {
+        if (sourceFrames) {
+          const auto& deck = runningScript_->renderer->deck(0);
+          sourceFrames[offset + i] = int64_t(std::llround(deck.trackSecondsAt(
+              deck.playbackPosition(localFrame + i), sampleRate_) * sampleRate_));
+        }
         float preL = scriptBuf_[static_cast<size_t>(i) * 2];
         float preR = scriptBuf_[static_cast<size_t>(i) * 2 + 1];
         if (doOriginFade && (localFrame + i) < joinFadeFrames_ && outDeck.tape) {
@@ -395,16 +436,23 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
       // Check gapless handoff to standby deck.
       const int nextDeck = 1 - activeDeck_;
       if (decks_[nextDeck].tape && decks_[nextDeck].sourceFrame < decks_[nextDeck].tape->totalFrames()) {
-        const auto outId = tapeId(cur.tape);
-        const auto inId = tapeId(decks_[nextDeck].tape);
+        // clearDeck publishes retirement: copy both IDs before the worker can unmap either.
+        EngineEvent gap{EngineEvent::Type::GAPLESS_BOUNDARY, engineFrame_, 0, "",
+                        tapeId(cur.tape), tapeId(decks_[nextDeck].tape), "gapless", false, {}};
+        gap.inSourceFrame = decks_[nextDeck].sourceFrame;
+        gap.terminal.outConsumedEndFrame = cur.sourceFrame;
         clearDeck(cur);
         activeDeck_ = nextDeck;
-        emit(EngineEvent{EngineEvent::Type::GAPLESS_BOUNDARY, engineFrame_, 0, "", outId, inId, "gapless", false, {}});
+        emit(gap);
+        gap.type = EngineEvent::Type::DECK_ROLES_SWAPPED;
+        emit(gap);
         continue;
       }
       // End of queue: render zeros through persistent limiter so tail flushes cleanly.
+      if (!finished_) emit({EngineEvent::Type::QUEUE_ENDED, engineFrame_, 0, "", tapeId(cur.tape), "", "", false, {}});
       finished_ = true;
       for (int i = 0; i < sub; ++i) {
+        if (sourceFrames) sourceFrames[offset + i] = cur.sourceFrame;
         if (preLimiterInterleaved != nullptr) {
           preLimiterInterleaved[2 * (offset + i)] = 0.f;
           preLimiterInterleaved[2 * (offset + i) + 1] = 0.f;
@@ -422,7 +470,7 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
     const int64_t tapeRem = cur.tape->totalFrames() - cur.sourceFrame;
     if (tapeRem < sub) sub = static_cast<int>(tapeRem);
 
-    // Optional post-script 10 ms equal-power crossfade back to kUnity.
+    // Optional post-script 10 ms complementary crossfade back to kUnity.
     int fadeSub = 0;
     if (postScriptFadeRemaining_ > 0 && fadingOutScript_) {
       fadeSub = std::min(sub, postScriptFadeRemaining_);
@@ -432,6 +480,7 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
 
     bool starvedBlock = false;
     for (int i = 0; i < sub; ++i) {
+      if (sourceFrames) sourceFrames[offset + i] = cur.sourceFrame;
       float preL = 0.f, preR = 0.f;
       cur.tape->readFrame(cur.sourceFrame, preL, preR, starvedBlock);
       preL *= cur.gain;
