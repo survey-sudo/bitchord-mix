@@ -544,7 +544,7 @@ internal object ClubEnginePlanner {
                 val leadIn = arrival - cue
                 var addedCoincident = 0
                 for (closure in closures) {
-                    if (evaluated >= NORMAL_PLACEMENTS_PER_MODE || !budget.tryAcquire()) return@buildList
+                    if (evaluated >= NORMAL_PLACEMENTS_PER_MODE * 2 || !budget.tryAcquire()) return@buildList
                     evaluated++
                     val incomingStart = closure - leadIn
                     // A is already running. Start automation at its preceding measured
@@ -588,7 +588,7 @@ internal object ClubEnginePlanner {
                     val frozen = MusicalEventAlignment.freeze(plan, out, incoming)
                     val shaped = harmonicAndBass(request, frozen, move, strike, release) ?: continue
                     add(stampAudibleExposure(shaped, request, context.baseInFloor, inBar))
-                    if (++addedCoincident >= 3) break
+                    if (++addedCoincident >= 2) break
                 }
             }
 
@@ -609,7 +609,7 @@ internal object ClubEnginePlanner {
                 val targetSpan = minOf(2 * outBar, leadIn).coerceAtLeast(outBar / 2)
                 var addedPickup = 0
                 for (closure in closures) {
-                    if (evaluated >= NORMAL_PLACEMENTS_PER_MODE || !budget.tryAcquire()) return@buildList
+                    if (evaluated >= NORMAL_PLACEMENTS_PER_MODE * 2 || !budget.tryAcquire()) return@buildList
                     evaluated++
                     val start = context.marks.lastOrNull { it <= closure - targetSpan && it >= floor }
                         ?: context.marks.lastOrNull { it <= closure - outBar && it >= floor }
@@ -646,9 +646,10 @@ internal object ClubEnginePlanner {
                     val frozen = MusicalEventAlignment.freeze(plan, out, incoming)
                     val shaped = harmonicAndBass(request, frozen, move, strike, release) ?: continue
                     add(stampAudibleExposure(shaped, request, context.baseInFloor, inBar))
-                    if (++addedPickup >= 3) break
+                    if (++addedPickup >= 2) break
                 }
             }
+            if (size >= 8) break
         }
     }
 

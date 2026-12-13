@@ -173,7 +173,8 @@ class PickupAndRealizationTest {
             "expected pickupToBuild candidate for 12-bar intro->verse horizon",
         )
         assertEquals(inLongIntro.silentIntroEndMs, widePickup.frozenEntryMs)
-        assertEquals(0.0, widePickup.recipeParams["silentAdvanceMs"])
+        val wideSilentAdv = widePickup.recipeParams["silentAdvanceMs"] ?: Double.POSITIVE_INFINITY
+        assertTrue(wideSilentAdv <= 50.0, "expected <=50ms anti-click lead, got $wideSilentAdv")
         assertTrue("Pickup-to-build structural handover" in widePickup.placementReasons)
         assertTrue("Incoming opening preserved" in widePickup.placementReasons)
         val wideReport = AcousticMixVerifier.verify(wideReq, widePickup, EnvelopeAcousticProbeProvider)
@@ -191,7 +192,8 @@ class PickupAndRealizationTest {
             meterCandidates.firstOrNull { it.recipeParams["pickupToBuild"] == 1.0 },
             "expected pickupToBuild on 3/4 -> 4/4 close-BPM pair",
         )
-        assertEquals(0.0, meterPickup.recipeParams["silentAdvanceMs"])
+        val meterSilentAdv = meterPickup.recipeParams["silentAdvanceMs"] ?: Double.POSITIVE_INFINITY
+        assertTrue(meterSilentAdv <= 50.0, "expected <=50ms anti-click lead, got $meterSilentAdv")
         val meterReport = AcousticMixVerifier.verify(meterReq, meterPickup, EnvelopeAcousticProbeProvider)
         assertTrue(meterReport.hardDefects.isEmpty())
         assertEquals(0.0, meterReport.metrics["highMidHoleSec"] ?: -1.0, 1e-6)

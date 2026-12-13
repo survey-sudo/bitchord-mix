@@ -866,12 +866,21 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                 val start = hold.coerceAtMost(strike)
                 val rise = if (briefStructuralRise) maxOf(start, strike - 4 * beat) else start
                 if (rise > start) add(start, if (out) 1f else 0f)
-                val inRiseFloor = if (pickupToBuild && !briefStructuralRise && rise <= 0.0) 0.18 else 0.0
+                val rampSec = if (pickupToBuild && !briefStructuralRise && !out && rise <= 0.0) {
+                    minOf(0.025, (strike - rise) * 0.25)
+                } else 0.0
+                if (rampSec > 0.0) {
+                    add(rise, 0f)
+                    add(rise + rampSec, 0.18f)
+                }
                 for (index in 0..16) {
                     val u = index / 16.0
+                    val t = rise + (strike - rise) * u
+                    if (rampSec > 0.0 && t <= rise + rampSec) continue
                     val gain = if (out) 1.0 - (1.0 - SWAP_LEVEL) * ease(u)
-                    else inRiseFloor + (SWAP_LEVEL - inRiseFloor) * sin(u * PI / 2)
-                    add(rise + (strike - rise) * u, gain.toFloat())
+                    else if (rampSec > 0.0) 0.18 + (SWAP_LEVEL - 0.18) * sin(u * PI / 2)
+                    else SWAP_LEVEL * sin(u * PI / 2)
+                    add(t, gain.toFloat())
                 }
                 for (index in 1..16) {
                     val u = index / 16.0
