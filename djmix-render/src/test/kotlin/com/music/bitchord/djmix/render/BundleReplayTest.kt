@@ -24,10 +24,9 @@ class BundleReplayTest {
         val f = FlagFixture()
         val region = f.script.outRegion
         val script = f.script.copy(
+            // Legacy sweeps are refused on geometry-carrying scripts since vc126 (ForbiddenFxGuard
+            // "forbidden_legacy_filter"), so the fixture round-trips the FX fields that are still legal.
             fxParams = ScriptFxParams(
-                sweep = SweepFxParams(enabled = true, startMixSec = 0.0, endMixSec = 8.125),
-                incomingSweep = SweepFxParams(enabled = true, deck = DeckTarget.IN,
-                    isHighPass = false, startHz = 20_000f, endHz = 20f, startMixSec = 1.25, endMixSec = 12.5),
                 outSvfQ = 0.9234567f, inSvfQ = 1.1234567f,
             ),
             stems = listOf(StemRegionRef(DeckTarget.OUT, StemKind.VOCALS, "out", region.startMs,

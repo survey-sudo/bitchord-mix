@@ -450,8 +450,9 @@ class DjRecipeCatalogPolishTest {
 
     @Test
     fun f12TradesBassAcrossDropClockWhenSharedGlideExceedsItsLimit() {
+        // P5 lets a shared glide stretch each deck up to 8% (about a 16.6% gap), so the gap must exceed that.
         val out = dropSectionTrack("out-unmatched", 100.0)
-        val inn = dropSectionTrack("in-unmatched", 115.0)
+        val inn = dropSectionTrack("in-unmatched", 120.0)
         val catalogs = listOf(
             listOf(BuiltInRecipeCatalog.F12),
             listOf(BuiltInRecipeCatalog.fromRecipeV2(requireNotNull(RecipeRegistry.builtIn("F12")))),
