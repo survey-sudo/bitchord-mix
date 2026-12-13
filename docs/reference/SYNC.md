@@ -1,5 +1,7 @@
 # AE3 Upstream Sync
 
+> Documentation status: upstream-sync playbook (`tools/upstream-sync/sync.sh` references this path). AE3/M10 gate references and the `1.10.1-mix+17` example below are historical (`build.gradle.kts` on `ship-integration` is `1.10.1-mix+39` / versionCode `134`); for the AutoMix plan of record, see [`/home/boxes/handoff/automix-mixer-is-the-player-spec-20261212.md`](/home/boxes/handoff/automix-mixer-is-the-player-spec-20261212.md).
+
 This is the AE3 (Part B10) upstream-sync playbook. The historical bootstrap
 playbook is archived at
 [archive/docs/UPSTREAM_SYNC_PLAYBOOK.md](../../archive/docs/UPSTREAM_SYNC_PLAYBOOK.md);

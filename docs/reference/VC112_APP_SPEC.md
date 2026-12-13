@@ -1,5 +1,7 @@
 # BitChord Mix vc112 — version-bound application and AutoMix specification
 
+> **Historical release snapshot (2026-12-05):** Bound to `vc112` (`1.10.1-mix+17`); superseded as current state and plan of record by [`/home/boxes/handoff/automix-mixer-is-the-player-spec-20261212.md`](/home/boxes/handoff/automix-mixer-is-the-player-spec-20261212.md) and `ship-integration`.
+
 **Artifact:** `bitchord-mix-vc112-prod-release.apk`  
 **Version:** `1.10.1-mix+17` / Android versionCode `112`  
 **Application ID:** `com.music.bitchord.loopfix`  

@@ -1,5 +1,7 @@
 # ADR 0001: One brain — PairPreparer decides, controller executes
 
+> Superseded for AutoMix execution by [`/home/boxes/handoff/automix-mixer-is-the-player-spec-20261212.md`](/home/boxes/handoff/automix-mixer-is-the-player-spec-20261212.md) (§2.1, §2.8: Classic does not exist on the engine path).
+
 ## Context
 djmix52 planned in two places: PairPreparer and CrossfadeController
 (`planLoop` → `straightPreparedFor` → `nativeBridge` → `nativePlanAfterCrown`).

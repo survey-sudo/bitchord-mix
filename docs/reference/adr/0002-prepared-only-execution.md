@@ -1,5 +1,7 @@
 # ADR 0002: Prepared-only execution — countdown only when READY or ARMED
 
+> Superseded for AutoMix execution by [`/home/boxes/handoff/automix-mixer-is-the-player-spec-20261212.md`](/home/boxes/handoff/automix-mixer-is-the-player-spec-20261212.md) (§2.7–§2.9: upgrade ladder with floor/gapless instead of `MOVED`/`LAST_RESORT`).
+
 ## Context
 djmix52 showed the countdown as soon as a plan existed, then fired a
 +1.2 s watchdog (`checkShownWatchdog`) and `straightRescue` starting at

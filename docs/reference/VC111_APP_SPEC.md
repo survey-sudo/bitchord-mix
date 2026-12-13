@@ -1,5 +1,7 @@
 # BitChord Mix vc111 — version-bound application and AutoMix specification
 
+> **Historical release snapshot (2026-12-05):** Bound to `vc111` (`1.10.1-mix+16`); superseded as current state and plan of record by [`/home/boxes/handoff/automix-mixer-is-the-player-spec-20261212.md`](/home/boxes/handoff/automix-mixer-is-the-player-spec-20261212.md) and `ship-integration`.
+
 **Artifact:** `bitchord-mix-vc111-prod-release.apk`  
 **Version:** `1.10.1-mix+16` / Android versionCode `111`  
 **APK SHA-256:** `558aba9214cf322cab169809977a0c41b1a119fc07f76dc41dcb3acbed922e22`  

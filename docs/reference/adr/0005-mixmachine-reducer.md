@@ -1,5 +1,7 @@
 # ADR 0005: MixMachine — transition state as a pure reducer
 
+> Superseded for engine-mode lifecycle by [`/home/boxes/handoff/automix-mixer-is-the-player-spec-20261212.md`](/home/boxes/handoff/automix-mixer-is-the-player-spec-20261212.md) (§2.7: reduced engine states without `LAST_RESORT`/`FAILED`).
+
 ## Context
 CrossfadeController.kt is 9,835 lines with 255 functions and 178 mutable
 fields. Every transition decision, fallback, countdown, watchdog and
