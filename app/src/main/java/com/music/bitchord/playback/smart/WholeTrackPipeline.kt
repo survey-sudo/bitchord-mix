@@ -334,9 +334,11 @@ internal class WholeTrackPipeline(
         fun openSource() = copy.open() ?: throw java.io.IOException("Analysis source unavailable: $trackId")
 
         val decodeStarted = elapsedNow()
-        val fast = openSource().use {
-            AudioDecoder.decodeWholeTrackDualRate(it, effectiveDuration, trackId, structRate.toInt(), modelRate, abort)
-        }
+        val fast = if (NativeFastDecoder.isAvailable) {
+            openSource().use {
+                AudioDecoder.decodeWholeTrackDualRate(it, effectiveDuration, trackId, structRate.toInt(), modelRate, abort)
+            }
+        } else null
         var decodeMs = elapsedNow() - decodeStarted
         if (isStopped() || shouldAbort()) return WholeTrackAudio()
         val decoded = if (fast != null) null else {

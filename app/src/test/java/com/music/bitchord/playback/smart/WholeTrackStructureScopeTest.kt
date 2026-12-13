@@ -34,10 +34,9 @@ class WholeTrackStructureScopeTest {
         AutomixV2Structure.enabled = true
         mockkObject(AudioDecoder)
         var calls = 0
-        every { AudioDecoder.decodeRegion(source, any(), any(), "hour", "whole_analysis", any()) } answers {
+        every { AudioDecoder.decodeWholeTrackLegacy(source, any(), "hour", any()) } answers {
             calls++
-            assertEquals(0.0, secondArg<Double>(), 0.0)
-            val end = thirdArg<Double>()
+            val end = secondArg<Double>()
             // This assertion happens BEFORE the fake allocates PCM, reproducing the resource boundary.
             assertEquals(cap, end, 0.0)
             val rate = TrackFeatures.sampleRate
