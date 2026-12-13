@@ -1607,6 +1607,7 @@ object AudioCache {
      */
     private suspend fun fetchWhole(videoId: String) {
         repeat(MAX_ATTEMPTS) {
+            if (isLiveTapeWriting(videoId)) return
             // The race this retry loop exists to cover is the *queue's own*:
             // cancelling [job] tells a blocking network read to stop, but that
             // takes until its next checkpoint, not instantly — so the walk
@@ -2354,7 +2355,9 @@ object AudioCache {
             .setCache(cache)
             .setUpstreamDataSourceFactory(upstream)
             .setCacheKeyFactory { cacheKey }
-            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+            // Never stamp an uncached retry after an error with another copy's identity.
+            // Don't block indefinitely on a cache lock: a seek must stay cancellable.
+            .setFlags(0)
             .createDataSource()
         val videoId = uri.getQueryParameter("v")
         enterLiveTape(cacheKey)
@@ -2510,7 +2513,7 @@ object AudioCache {
         length: Long,
         pinKey: Boolean = false,
     ) {
-        if (upstreamFactory == null) return
+        if (upstreamFactory == null || isLiveTapeWriting(cacheKey)) return
         if (cache.getCachedBytes(cacheKey, position, length) >= length) return
 
         // A cheap first knock rather than the whole range on the door.
@@ -2534,7 +2537,7 @@ object AudioCache {
         pull(cacheKey, uri, position, length, pinKey)
     }
 
-    /** The actual network pull behind [fetch], unconditional and unchecked. */
+    /** Recheck ownership between the lock probe and the full read-ahead pull. */
     private suspend fun pull(cacheKey: String, uri: Uri, position: Long, length: Long, pinKey: Boolean) {
         val upstream = upstreamFactory ?: return
 
@@ -2563,6 +2566,7 @@ object AudioCache {
 
         runCatching {
             withContext(Dispatchers.IO) {
+                if (isLiveTapeWriting(cacheKey)) return@withContext
                 // CacheWriter blocks in a read loop and checks this flag between
                 // reads; cancelling the coroutine alone would leave it running.
                 val handle = coroutineContext.job.invokeOnCompletion { writer.cancel() }
