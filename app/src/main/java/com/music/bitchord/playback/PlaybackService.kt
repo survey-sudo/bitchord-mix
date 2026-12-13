@@ -732,7 +732,7 @@ class PlaybackService : MediaLibraryService() {
             return
         }
         val item = player?.currentMediaItem ?: return
-        // Entering costs a hard cut and a whole-file decode, so only enter for an item the engine can
+        // Entering stops the legacy player, so only enter for an item the engine can
         // actually tape. An item that failed once is not offered again: otherwise an uncached track
         // flips Exo -> engine -> Exo, with a gap and a full re-prepare, at every transition.
         engineEntryJob = scope.launch {

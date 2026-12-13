@@ -11,7 +11,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AudioCacheLifecycleTest {
-    private class Source {
+    private class Source(retainProbe: Boolean = false) {
         var opened = false
         var opens = 0
         var closes = 0
@@ -20,6 +20,7 @@ class AudioCacheLifecycleTest {
         var failRead = false
         var eof = false
         val reader = CachedReadSession(
+            retainProbe = retainProbe,
             openAt = {
                 check(!opened) { "a source was opened twice without closing" }
                 opened = true
@@ -34,6 +35,29 @@ class AudioCacheLifecycleTest {
             },
             closeSource = { check(opened); opened = false; closes++ },
         )
+    }
+
+    @Test fun tapeSizeProbesDoNotReopenOrRewindTheStream() {
+        val source = Source(retainProbe = true)
+        val bytes = ByteArray(8)
+        repeat(3) { assertEquals(100L, source.reader.size()) }
+        assertEquals(8, source.reader.readAt(0L, bytes, 0, 8))
+        assertEquals(100L, source.reader.size())
+        assertEquals(8, source.reader.readAt(8L, bytes, 0, 8))
+        assertEquals(1, source.opens)
+        source.reader.close()
+        assertEquals(1, source.closes)
+    }
+
+    @Test fun failedTapeProbeReleasesTheSourceAndCanRetry() {
+        val source = Source(retainProbe = true)
+        source.failOpen = true
+        assertEquals(-1L, source.reader.size())
+        assertFalse(source.opened)
+        source.failOpen = false
+        assertEquals(100L, source.reader.size())
+        source.reader.close()
+        assertEquals(source.opens, source.closes)
     }
 
     @Test fun sizeBeforeReadAndRepeatedSizeProbesAlwaysCloseTheirSource() {

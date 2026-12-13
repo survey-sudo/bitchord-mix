@@ -2162,11 +2162,21 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             }
     }.getOrDefault("?")
 
-    /** PCM reuse is source-versioned. Unversioned providers must be decoded again, not keyed by media ID. */
-    internal fun tapeCopy(id: String, uri: Uri, duration: Double): AudioCopy? {
+    internal data class TapeInput(val copy: AudioCopy, val asset: String, val streaming: Boolean)
+
+    /** A growing cache has no stable byte identity. Never reuse a live decode by media id:
+     * the next request can use the completed rendition through the existing versioned path. */
+    internal fun tapeInput(id: String, uri: Uri, duration: Double, abort: () -> Boolean = { false }): TapeInput? {
         val local = LocalAudioSource.isLocal(uri)
         val resolved = if (local) uri else analysisUriFor(id, uri) ?: uri
-        return headAnalyzer.copyToRead(id, resolved, duration)?.takeIf { local || it.rendition?.isComplete == true }
+        val copy = headAnalyzer.copyToRead(id, resolved, duration)
+        if (copy != null && (local || copy.rendition?.isComplete == true)) {
+            val asset = loopAssetVersion(id, uri)
+            if (asset != null) return TapeInput(copy, asset, false)
+        }
+        if (local || !cache.canStreamTape(uri)) return null
+        val live = AudioCopy(cache.cacheKeyOf(uri), null) { cache.tapeMediaDataSource(uri, abort) }
+        return TapeInput(live, "live:${java.util.UUID.randomUUID()}", true)
     }
 
     fun loopAssetVersion(trackId: String, uri: Uri): String? {

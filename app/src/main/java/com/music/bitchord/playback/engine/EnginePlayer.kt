@@ -17,6 +17,8 @@ import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.machine.MixMachine
 import com.music.bitchord.djmix.core.machine.MixMachine.EngineStep
 import com.music.bitchord.playback.CrossfadeController
+import com.music.bitchord.playback.DirectSourceGate
+import com.music.bitchord.playback.mediaIdIn
 import com.music.bitchord.playback.audio.DspChain
 import com.music.bitchord.playback.djmix.diagnostics.TelemetryV3Writer
 import com.music.bitchord.playback.smart.TrackAnalyzer
@@ -74,6 +76,7 @@ internal class EnginePlayer(
     private var active: Tape? = null
     private var incoming: Tape? = null
     private var successor: Entry? = null
+    private var staging: Job? = null
     private var terminal: TerminalHandoffState? = null
     private var base = 0L
     private var since = 0L
@@ -189,6 +192,13 @@ internal class EnginePlayer(
         val item = entry.item
         val uri = item.localConfiguration?.uri ?: return@withContext null
         val duration = tapeDurationSeconds(item)
+        if (uri.scheme == "bitchord") {
+            val id = mediaIdIn(uri) ?: item.mediaId
+            // A standby can wait for the direct-source window without occupying a thread.
+            // A new transport intent cancels that wait; active entry has a short bound.
+            if (gen != null) DirectSourceGate.awaitOpen(id)
+            else if (withTimeoutOrNull(3000) { DirectSourceGate.awaitOpen(id); true } != true) return@withContext null
+        }
         withContext(Dispatchers.Main) { analyzer.request(item.mediaId, uri, duration) }
         runCatching { store.get(item.mediaId, uri, duration, startFrame, ready) {
             epoch != token || (gen != null && gen != generation)
@@ -196,6 +206,7 @@ internal class EnginePlayer(
     }
 
     private fun move(to: Int, ms: Long, skip: Boolean, exactFrame: Long? = null) {
+        staging?.cancel()
         val token = ++epoch
         ++generation
         index = to.coerceIn(0, items.lastIndex.coerceAtLeast(0))
@@ -265,6 +276,7 @@ internal class EnginePlayer(
     private fun stage() {
         if (active == null || committed || closed) return
         val token = epoch
+        staging?.cancel()
         val old = generation
         val gen = ++generation
         val next = items.getOrNull(nextIndex())
@@ -276,7 +288,7 @@ internal class EnginePlayer(
         anchor = null
         attempt = EngineStep.UPGRADE
         val out = output ?: return
-        scope.launch {
+        staging = scope.launch {
             withContext(serial) { NativeEngine.withdraw(out.handle, old) }
             if (gen != generation || next == null) return@launch
             val b = decode(next, token, gen)
@@ -477,6 +489,7 @@ internal class EnginePlayer(
     }
     override fun handleRemoveMediaItems(fromIndex: Int, toIndex: Int) = edit { items.subList(fromIndex, toIndex).clear() }
     override fun handleStop(): ListenableFuture<*> {
+        staging?.cancel()
         epoch++
         generation++
         targetMs = position()

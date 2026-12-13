@@ -2296,6 +2296,16 @@ object AudioCache {
             uri,
         )
 
+    /** Eligibility is local. A tape uses the actual playback URI, not the analysis-only Opus URI. */
+    internal fun canStreamTape(uri: Uri): Boolean = ::cache.isInitialized && upstreamFactory != null &&
+        uri.scheme in setOf("bitchord", "https", "http", "smb") && !isOffline()
+
+    internal fun tapeMediaDataSource(uri: Uri, abort: () -> Boolean): MediaDataSource? {
+        val upstream = upstreamFactory ?: return null
+        val source = playbackFactory(upstream).createDataSource()
+        return CacheMediaDataSource(source, uri, abort)
+    }
+
     /**
      * Recovery after a cached loop decode failed. This must read the resolving upstream,
      * not SimpleCache again: a fully cached but undecodable file otherwise wins every
@@ -2372,11 +2382,19 @@ object AudioCache {
     private class CacheMediaDataSource(
         private val dataSource: DataSource,
         private val uri: Uri,
+        private val tapeAbort: (() -> Boolean)? = null,
     ) : MediaDataSource() {
+        private fun <T> access(block: () -> T): T {
+            if (tapeAbort == null) return block()
+            if (tapeAbort()) throw java.io.InterruptedIOException("Tape superseded")
+            return DirectSourceGate.tapeRead(block)
+        }
+
         private val reader = CachedReadSession(
-            openAt = { position -> dataSource.open(DataSpec.Builder().setUri(uri).setPosition(position).build()) },
-            read = dataSource::read,
+            openAt = { position -> access { dataSource.open(DataSpec.Builder().setUri(uri).setPosition(position).build()) } },
+            read = { buffer, offset, size -> access { dataSource.read(buffer, offset, size) } },
             closeSource = dataSource::close,
+            retainProbe = tapeAbort != null,
         )
 
         override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int =
@@ -2523,7 +2541,9 @@ internal class CachedReadSession(
     private val openAt: (Long) -> Long,
     private val read: (ByteArray, Int, Int) -> Int,
     private val closeSource: () -> Unit,
+    private val retainProbe: Boolean = false,
 ) : AutoCloseable {
+    private var probedLength: Long? = null
     private var opened = false
     private var position = -1L
 
@@ -2531,7 +2551,10 @@ internal class CachedReadSession(
         close()
         // DataSource.open may allocate a file/HTTP handle and then throw.
         opened = true
-        return openAt(at).also { position = at }
+        return openAt(at).also { remaining ->
+            position = at
+            if (retainProbe && remaining >= 0) probedLength = at + remaining
+        }
     }
 
     @Synchronized fun readAt(at: Long, buffer: ByteArray, offset: Int, size: Int): Int {
@@ -2553,12 +2576,24 @@ internal class CachedReadSession(
         }
     }
 
-    @Synchronized fun size(): Long = try {
-        open(0L)
-    } catch (_: IOException) {
-        -1L
-    } finally {
-        close()
+    @Synchronized fun size(): Long {
+        // MediaExtractor probes size before reading and mid-stream. A network probe
+        // must neither discard the first response nor rewind a sequential reader.
+        if (retainProbe) {
+            probedLength?.let { return it }
+            if (opened) return -1L
+        }
+        return try {
+            open(0L)
+        } catch (_: IOException) {
+            close()
+            -1L
+        } catch (error: Throwable) {
+            close()
+            throw error
+        } finally {
+            if (!retainProbe) close()
+        }
     }
 
     @Synchronized override fun close() {

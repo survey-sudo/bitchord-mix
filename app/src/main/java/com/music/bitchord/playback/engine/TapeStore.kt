@@ -42,8 +42,7 @@ internal class TapeStore(cache: File, private val analyzer: TrackAnalyzer) {
     ): Tape? {
         if (abort()) return null
         sweepPartials(dir)
-        val asset = analyzer.loopAssetVersion(id, uri) ?: return null
-        val copy = analyzer.tapeCopy(id, uri, duration) ?: return null
+        val (copy, asset, streaming) = analyzer.tapeInput(id, uri, duration, abort) ?: return null
         val key = MessageDigest.getInstance("SHA-256").digest("v1:AudioDecoder1:48000:$id:$asset:${copy.key}".toByteArray())
         dir.mkdirs()
         // The path is also the deck identity. Do not rename or truncate a published mapping.
@@ -59,7 +58,8 @@ internal class TapeStore(cache: File, private val analyzer: TrackAnalyzer) {
         }
         val input = copy.open() ?: return null
         return input.use {
-            val seconds = AudioDecoder.containerDurationSeconds(input) ?: duration
+            // An extra MediaExtractor pass over a live source would open the network twice.
+            val seconds = if (streaming && duration > 0) duration else AudioDecoder.containerDurationSeconds(input) ?: duration
             if (!seconds.isFinite() || seconds <= 0 || seconds > cap / 384000.0) return null
             val expected = (seconds * 48000).toLong()
             // decodeTape asks for one second beyond the container length. Reserve that
@@ -96,7 +96,7 @@ internal class TapeStore(cache: File, private val analyzer: TrackAnalyzer) {
                 if (!ok || abort()) return null
                 pcm.finish()
                 if (written <= 0 || written < expected - 12000 || abort() ||
-                    analyzer.loopAssetVersion(id, uri) != asset || !NativeEngine.tapeFinish(handle, written)) return null
+                    (!streaming && analyzer.loopAssetVersion(id, uri) != asset) || !NativeEngine.tapeFinish(handle, written)) return null
                 keep = true
                 Tape(id, path, asset, written)
             } finally {
@@ -197,11 +197,9 @@ internal fun tapeDurationSeconds(item: MediaItem): Double {
         ?: runCatching { uri?.getQueryParameter("d")?.toDoubleOrNull() }.getOrNull() ?: 0.0
 }
 
-/** Why a tape cannot be produced for [item] now, or null when it can: a local file or a completely
- * cached rendition. Blocking (hashes and cache lookups): call off the main thread. */
+/** No network access during entry checks. Cached and local sources remain preferred. */
 internal fun TrackAnalyzer.tapeRefusal(item: MediaItem): String? {
     val uri = item.localConfiguration?.uri ?: return "no_uri"
-    if (loopAssetVersion(item.mediaId, uri) == null) return "no_asset_version"
-    if (tapeCopy(item.mediaId, uri, tapeDurationSeconds(item)) == null) return "no_complete_source"
+    if (tapeInput(item.mediaId, uri, tapeDurationSeconds(item)) == null) return "no_playable_source"
     return null
 }

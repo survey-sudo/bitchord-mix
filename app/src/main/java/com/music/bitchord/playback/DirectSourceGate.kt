@@ -124,6 +124,9 @@ object DirectSourceGate {
      */
     suspend fun awaitOpen(mediaId: String) {
         if (bypass.get() == true || !isActive() || open.value.admits(mediaId)) return
+        // A tape has already waited for admission in a cancellable coroutine. If
+        // the window closed during a seek, don't park the decoder in runBlocking.
+        if (readingTape.get() == true) throw java.io.InterruptedIOException("Tape window closed")
         TrackLog.d(TAG, "holding $mediaId until it is within ${WINDOW_MS / 1000}s of playing", about = mediaId)
         combine(open, AppSettings.directSourceStream, ListenTogether.state) { state, on, party ->
             !on || party.inParty || state.admits(mediaId)
@@ -164,6 +167,12 @@ object DirectSourceGate {
         val ready = AudioCache.cachedPrefixBytes(uri) >= READY_BYTES || AudioCache.isFullyCached(uri)
         readyCheck = Triple(item.mediaId, ready, now)
         return ready
+    }
+
+    private val readingTape = ThreadLocal<Boolean>()
+    internal fun <T> tapeRead(block: () -> T): T {
+        readingTape.set(true)
+        return try { block() } finally { readingTape.remove() }
     }
 
     private val bypass = ThreadLocal<Boolean>()
