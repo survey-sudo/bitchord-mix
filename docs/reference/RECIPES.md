@@ -3,6 +3,7 @@
 > Documentation status: AE3-era recipe reference. The catalog count, enabled
 > effects, and examples below can differ from current assets and guards. See
 > ../../AGENTS.md; inspect the actual executed variant.
+> **Superseded for planner/ranking direction (2026-12-12):** See [`/home/boxes/handoff/automix-mixer-is-the-player-spec-20261212.md`](/home/boxes/handoff/automix-mixer-is-the-player-spec-20261212.md) (§3); check `ForbiddenFxGuard.kt` and `ship-integration` planner code for current guards and P4–P6/phrase-reply changes.
 
 Recipes are data: each recipe is a JSON document with `schema = 2`, bundled in the APK from
 `djmix-core/src/commonMain/resources/recipes/*.json`, loaded by `RecipeRegistry` and interpreted by

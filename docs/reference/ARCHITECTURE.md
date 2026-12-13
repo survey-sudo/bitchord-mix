@@ -3,6 +3,7 @@
 > Documentation status: AE3-era reference with known stale version, module, and
 > implementation details. See ../../AGENTS.md for project instructions and verify
 > relevant source. This document is not current capability or release proof.
+> **Superseded (2026-12-12):** For the current target architecture and plan of record, see [`/home/boxes/handoff/automix-mixer-is-the-player-spec-20261212.md`](/home/boxes/handoff/automix-mixer-is-the-player-spec-20261212.md) (E1 exists on `ship-integration` behind `DevOverrides.engineAutomix`; `build.gradle.kts` is now `1.10.1-mix+39` / versionCode `134`).
 
 BitChord Automix Engine 3 (AE 3.0.0); current release `1.10.1-mix+17` / versionCode 112
 (`build.gradle.kts`). This document is the B12 architecture reference: modules, data flow, thread model,

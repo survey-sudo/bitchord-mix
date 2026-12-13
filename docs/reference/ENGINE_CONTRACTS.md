@@ -3,6 +3,7 @@
 > Documentation status: version-bound contract reference. Field lists and old
 > release references require comparison with current Kotlin source. See
 > ../../AGENTS.md; this is not a fresh work order.
+> **Superseded for target execution contracts (2026-12-12):** See [`/home/boxes/handoff/automix-mixer-is-the-player-spec-20261212.md`](/home/boxes/handoff/automix-mixer-is-the-player-spec-20261212.md) (§2.7–§2.10) for the engine plan of record; `build.gradle.kts` on `ship-integration` is now `1.10.1-mix+39` / versionCode `134`.
 
 All versioned data contracts live in `djmix-core/src/commonMain/kotlin/com/music/bitchord/djmix/core/contracts/`
 (kotlinx.serialization, each with a `schema` int). Source of truth for sizes and field lists: the Kotlin files;

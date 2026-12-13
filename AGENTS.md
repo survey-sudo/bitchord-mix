@@ -39,6 +39,23 @@ History is reference only: `docs/reference/` on demand, `archive/` non-binding.
   two-player splice); the phone capture in a flag report (`mix_capture.wav`) is the
   truth.
 
+## Tests are guardrails, not the product (standing owner direction, 2026-12-11)
+
+The owner has said this repeatedly and is frustrated that it keeps being ignored.
+- Progress means a mix that sounds better to the owner, delivered as before/after
+  audio. A test count, a new harness, a passed gate or a benchmark is not progress
+  and is never reported as a musical achievement.
+- Keep the essential regression coverage: playback safety, no stutter or crash,
+  known regressions, and the protected good mixes. Run checks proportionate to the
+  change.
+- Do not add or expand test suites, harnesses, gates or research phases by default.
+  Add one only when a concrete failure needs it.
+- Build one meaningful, bounded musical capability through the general planner and
+  audition it promptly. If it does not audibly improve the mix, rethink it instead
+  of accumulating tests around it.
+- A per-pair patch, or a clean fade relabelled as creativity, is not a new
+  capability.
+
 ## Reading owner feedback — the most violated rule here
 
 The owner's complaints describe what they heard. Fix the mechanism that produced
@@ -103,12 +120,17 @@ that sound, in the narrowest layer that owns it. Everything else is protected.
   audible purpose is not a release.
 - After a fix, re-run the reference pairs. If unrelated pairs change technique, route
   or sound, treat it as a regression, not progress.
-- Every commit pushed to `ae3` must compile on the arena. `e4455ef8` was pushed broken.
+- Every commit pushed to the active integration branch (`ship-integration` / `ae3`)
+  must compile on the arena. `e4455ef8` was pushed broken.
 - Tests protect crashes, timing, lifecycle and audio-safety invariants. Do not write
   tests that pin recipe choice or mirror implementation, and never present test
   counts as evidence of quality.
-- Current diagnosis and plan: `docs/UNTANGLE_2026-12-07.md`. It is reference like
-  `docs/reference/`; check it against source.
+- Current plan of record: `/home/boxes/handoff/automix-mixer-is-the-player-spec-20261212.md`
+  ("the mixer is the player", owner-approved 2026-12-12; E0 is done and owner-approved
+  by ear, E1 is in phone testing behind `DevOverrides.engineAutomix` on
+  `ship-integration`, P8a is superseded, and P8b stems fold into the engine after E3).
+  `docs/UNTANGLE_2026-12-07.md` is superseded for execution and kept as history; check
+  details against source.
 
 ## Working method
 
@@ -155,7 +177,12 @@ the owner's latest request decide what is actually built.
 ## Repository and environment
 
 - Only repository: `https://github.com/survey-sudo/bitchord-mix.git`. Fork
-  fetch/push remote is `origin`; default development branch is `ae3`.
+  fetch/push remote is `origin`; default branch (`origin/HEAD`) is `ae3`, and
+  `origin/ship-integration` holds all current approved work (E1 engine off by
+  default, R10 progressive tapes, reliability fixes, P4/P5/P6, and phrase-reply
+  Muffle-In; the `ae3` vc132/vc133 and vc134 release commits are recorded there).
+  Parked, unapproved experiments stay on their branches (`p6b-velvet-bass-crossover`,
+  `p7-placement-length`, `r9-planner`, `c2-dub-echo-blend`).
   `bitchord-unified` is a former name; do not recreate it or push to the archived
   `bitchord-mix-legacy`.
 - All Android building happens on `dvb` — the boxes.dev build arena, project
@@ -167,9 +194,14 @@ the owner's latest request decide what is actually built.
   `build/` or populates `~/.gradle` / `android-sdk`. This machine is
   research/analysis only (specs, evidence, Anytype, reviews, host Python
   tools); if the arena is unavailable, stop and report — do not fall back to a
-  local Gradle run. One branch owner at a time: land work on `origin/ae3` and
-  let the arena fetch it; do not copy build outputs between machines except the
-  final audited APK for install/retention.
+  local Gradle run. One branch owner at a time: land work on the active
+  integration branch (`origin/ship-integration` / `origin/ae3`) and let the
+  arena fetch it; do not copy build outputs between machines except the final
+  audited APK for install/retention.
+- M6 test phone: reached through the owner's PC adb bridge
+  (`ADB_SERVER_SOCKET=tcp:100.66.220.22:8443`). Because Xiaomi pauses `AudioTrack`
+  after ~60 s of silent music when the screen is off, run M6 phone sessions at
+  volume 1 with the screen on.
 - **Be efficient with `dvb` (box-hours cost money):**
   - During experimentation, run the narrowest verification that tests your
     change (`:djmix-core:jvmTest --tests "..."` or `:app:testDevDebugUnitTest --tests "..."`),
@@ -209,13 +241,12 @@ machine.
 
 ## Model preference
 
-- Owner's list for new subagents and delegates (2026-12-09, until changed):
-  `claudeAgent/claude-sonnet-5-5` at `xhigh`,
-  `acpRegistry_freehand/xingchi-new/gpt-6.1-sol` at `max`, and
-  `opencode/xingchiapi-new/gpt-6.1-sol` at `xhigh`.
-  For cheap or fast mechanical work (phone driving, log pulls, renders, file moves) use
-  `acpRegistry_freehand/meta-muse/muse-ember-1.1`, `opencode/opencode/hy4-flash-free`,
-  `opencode/tokenharbor/deepseek-v4.1-flash:free` or `opencode/opencode/muse-ember-1.1-free`;
+- Owner's list for new subagents and delegates (2026-12-13, until changed):
+  `antigravity/gemini-4-neon` (the powerful worker),
+  `antigravity/gemini-4-hydrogen`, and
+  `claudeAgent/claude-sonnet-5-5`.
+  For light/mechanical work (phone driving, log pulls, renders, file moves) use
+  `acpRegistry_freehand/meta-muse/muse-ember-1.1` at `max`;
   keep the models above for reasoning-heavy work.
   Verify the ID and effort with the orchestrator before use. Leave delegates
   already running at the time of this preference change alone.

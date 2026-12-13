@@ -3,6 +3,7 @@
 > Documentation status: AE3-era state-machine reference. Event/state counts and
 > lifecycle descriptions may lag current source. See ../../AGENTS.md before
 > treating this as current behaviour.
+> **Superseded for engine-mode lifecycle (2026-12-12):** See [`/home/boxes/handoff/automix-mixer-is-the-player-spec-20261212.md`](/home/boxes/handoff/automix-mixer-is-the-player-spec-20261212.md) (§2.7) for the plan of record (no `LAST_RESORT`/`FAILED` on the engine path; `MixContract.kt` on `ship-integration` also includes `ANALYSIS_UPGRADE_AVAILABLE` and `EngineStep`).
 
 `MixMachine` is the transition state machine as a **pure reducer** in `djmix-core`
 (`djmix-core/src/commonMain/kotlin/com/music/bitchord/djmix/core/machine/MixMachine.kt`),
