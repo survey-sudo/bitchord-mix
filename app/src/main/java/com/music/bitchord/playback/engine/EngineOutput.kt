@@ -20,6 +20,7 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.LockSupport
 import kotlin.concurrent.thread
 
 /** Main looper only. A transient focus loss is resumable, explicit pause never is. */
@@ -69,6 +70,10 @@ internal class EngineFocus(private val context: Context, private val change: (Bo
 internal class EngineOutput(private val dsp: DspChain, private val failed: (Throwable) -> Unit) {
     val handle = NativeEngine.create().also { check(it != 0L) }
     @Volatile var playing = false
+        set(value) {
+            field = value
+            LockSupport.unpark(writer)
+        }
     @Volatile var volume = 1f
     @Volatile var head = 0L
         private set
@@ -81,11 +86,16 @@ internal class EngineOutput(private val dsp: DspChain, private val failed: (Thro
     @Volatile var routes = 0
         private set
     @Volatile private var stopping = true
-    private var writer: Thread? = null
+    @Volatile private var writer: Thread? = null
     private var renderer: Thread? = null
     @Volatile private var track: AudioTrack? = null
     private val changed = AtomicBoolean()
-    private val route = AudioRouting.OnRoutingChangedListener { if (it == track) changed.set(true) }
+    private val route = AudioRouting.OnRoutingChangedListener {
+        if (it == track) {
+            changed.set(true)
+            LockSupport.unpark(writer)
+        }
+    }
     private val capture = FloatArray(30 * 48000 * 2)
     @Volatile private var written = 0L
 
@@ -105,9 +115,10 @@ internal class EngineOutput(private val dsp: DspChain, private val failed: (Thro
             Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
             NativeEngine.run(handle)
         }
-        writer = thread(name = "AutoMix-output") {
+        writer = thread(start = false, name = "AutoMix-output") {
             try { write(start) } catch (error: Exception) { if (!stopping) failed(error) }
         }
+        writer!!.start()
         return start
     }
 
@@ -151,6 +162,12 @@ internal class EngineOutput(private val dsp: DspChain, private val failed: (Thro
             incoming = NativeEngine.incoming(handle)
             head = played
         }
+        // Wait at most one block, and at most a quarter of the queued device audio
+        // (48 frames/ms). Transport and route changes can wake us sooner.
+        fun waitForAudio() {
+            val ms = ((cursor - head) / (48 * 4)).coerceIn(1L, 10L)
+            LockSupport.parkNanos(ms * 1_000_000L)
+        }
         while (!stopping) {
             if (running && !playing && !dead) { device.pause(); running = false }
             // A paused device with a full buffer accepts no write, so resume cannot wait for one.
@@ -180,10 +197,10 @@ internal class EngineOutput(private val dsp: DspChain, private val failed: (Thro
                 routedId = id
             }
             if (gain != volume) { gain = volume; device.setVolume(gain) }
-            if (!playing) { Thread.sleep(5); continue }
+            if (!playing) { LockSupport.park(); continue }
             if (cursor == written) {
                 val n = NativeEngine.read(handle, cursor, block.samples)
-                if (n == 0) { Thread.sleep(2); continue }
+                if (n == 0) { waitForAudio(); continue }
                 val offset = (cursor * 2 % capture.size).toInt()
                 block.samples.copyInto(capture, offset, 0, n * 2)
                 block.reset(n)
@@ -200,7 +217,7 @@ internal class EngineOutput(private val dsp: DspChain, private val failed: (Thro
             when {
                 sent == AudioTrack.ERROR_DEAD_OBJECT -> dead = true
                 sent < 0 -> error("AudioTrack.write: $sent")
-                sent == 0 -> Thread.sleep(2)
+                sent == 0 -> waitForAudio()
                 else -> {
                     cursor += sent / 2
                     primed = true
@@ -239,6 +256,7 @@ internal class EngineOutput(private val dsp: DspChain, private val failed: (Thro
 
     fun halt() {
         stopping = true
+        LockSupport.unpark(writer)
         NativeEngine.stop(handle)
         renderer?.join()
         writer?.join()

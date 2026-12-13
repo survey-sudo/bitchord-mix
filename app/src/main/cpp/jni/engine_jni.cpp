@@ -1,7 +1,8 @@
 // All JNI work except run() belongs to the control worker or AudioTrack writer.
 #include <jni.h>
 #include <chrono>
-#include <thread>
+#include <condition_variable>
+#include <mutex>
 #include <new>
 #include <cstring>
 #include <sys/stat.h>
@@ -15,6 +16,21 @@ namespace {
 using namespace bitchord::loopmix;
 struct Stream : OutputRing {
   std::atomic<int> lateMs{0};
+  std::mutex spaceMutex;
+  std::condition_variable space;
+
+  // Only a full producer waits. Never hold a lock across rendering or a device write.
+  void waitForSpace() {
+    std::unique_lock<std::mutex> lock(spaceMutex);
+    space.wait(lock, [this] {
+      return stop.load() || ready.load() + kBlock <= played.load() + kFrames;
+    });
+  }
+  void wakeProducer() {
+    // Pair with the predicate check even when the producer hasn't parked yet.
+    std::lock_guard<std::mutex> lock(spaceMutex);
+    space.notify_one();
+  }
 };
 Stream& stream(jlong h) { return *reinterpret_cast<Stream*>(h); }
 std::string text(JNIEnv* env, jstring value) {
@@ -134,19 +150,26 @@ JNIEXPORT jboolean JNICALL ENGINE(arm)(JNIEnv* env, jobject, jlong h, jlong rend
     return stream(h).engine.armScript(std::move(ps));
   } catch (...) { return false; }
 }
-JNIEXPORT void JNICALL ENGINE(stop)(JNIEnv*, jobject, jlong h) { stream(h).stop.store(true); }
+JNIEXPORT void JNICALL ENGINE(stop)(JNIEnv*, jobject, jlong h) {
+  stream(h).stop.store(true);
+  stream(h).wakeProducer();
+}
 JNIEXPORT void JNICALL ENGINE(run)(JNIEnv*, jobject, jlong h) {
   using namespace std::chrono;
   auto& s = stream(h);
   while (!s.stop.load()) {
     const auto start = steady_clock::now();
-    if (!s.produce()) { std::this_thread::sleep_for(milliseconds(2)); continue; }
+    if (!s.produce()) { s.waitForSpace(); continue; }
     const auto ms = duration_cast<milliseconds>(steady_clock::now()-start).count();
     if (ms > 10) s.lateMs.store(int(ms));
   }
 }
 JNIEXPORT jlong JNICALL ENGINE(advance)(JNIEnv*, jobject, jlong h, jlong head) {
-  return stream(h).advance(head);
+  auto& s = stream(h);
+  const auto previousBlock = s.played.load() / OutputRing::kBlock;
+  const auto position = s.advance(head);
+  if (s.played.load() / OutputRing::kBlock != previousBlock) s.wakeProducer();
+  return position;
 }
 JNIEXPORT jlong JNICALL ENGINE(incoming)(JNIEnv*, jobject, jlong h) {
   return stream(h).incomingPosition();
