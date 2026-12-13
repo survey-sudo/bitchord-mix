@@ -937,9 +937,10 @@ internal object ClubEnginePlanner {
                     val cue = if (move.nativeDrop) rawCue else snapToBeatGrid(incoming, rawCue, incomingNativeBeat)
                     val quietPreroll = !relaxedAdmission && effectiveGroove != null && cue < effectiveGroove &&
                         (TrackSignalOps.meanEnergyInWindow(incoming, cue, cue + 4 * incomingBar) ?: 1.0) < .58
+                    // Soft admission relaxes the vocal/structural tests only. B's opening window (and its
+                    // Festival paired-arrival and verified-ambient-intro exceptions) holds in both passes.
                     val festivalDropBudget = openingFloor + (MIX_MAX_ENTRY_SKIP_SECONDS * 1000).roundToLong()
                     val cueCeiling = when {
-                        relaxedAdmission -> inEnd
                         pairedArrival && request.djLevel == DjLevel.FESTIVAL -> minOf(inEnd, maxOf(entryCueCeiling, festivalDropBudget))
                         else -> entryCueCeiling
                     }
@@ -948,10 +949,8 @@ internal object ClubEnginePlanner {
                         entryPermitted(cue, true)
                     ) cue else null
                 }
-                fun eligibleOtherCue(atMs: Long): Boolean {
-                    val ceiling = if (relaxedAdmission) fitLimit.toLong() else entryCueCeiling
-                    return atMs in inFloor..ceiling && safeVocalCue(atMs) && entryPermitted(atMs, false)
-                }
+                fun eligibleOtherCue(atMs: Long): Boolean =
+                    atMs in inFloor..entryCueCeiling && safeVocalCue(atMs) && entryPermitted(atMs, false)
                 fun cueForMark(mark: Long): Long = if (move.nativeDrop) mark - strikeInAdvance
                     else snapToBeatGrid(incoming, mark, incomingNativeBeat)
                 val otherCues = inPhraseMarks.map(::cueForMark).filter(::eligibleOtherCue)
