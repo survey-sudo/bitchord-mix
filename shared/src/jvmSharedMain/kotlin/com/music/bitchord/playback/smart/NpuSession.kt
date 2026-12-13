@@ -239,7 +239,7 @@ object NpuSession {
         legacyVocalOk: Boolean = false,
     ): OrtSession {
         val fileName = File(modelPath).name
-        if (!legacyVocalOk && AutomixV2Stems.qualityStemModelReady && isLegacyVocalModel(fileName)) {
+        if (!legacyVocalOk && AutomixV2Stems.legacyVocalSuppressed && isLegacyVocalModel(fileName)) {
             throw IllegalStateException("vocals_umxhq suppressed; SCNet is the resolved stem model")
         }
         val plan = resolveExecutionPlan(modelPath, threads, allowUnverifiedNnapi = allowUnverifiedNnapi)

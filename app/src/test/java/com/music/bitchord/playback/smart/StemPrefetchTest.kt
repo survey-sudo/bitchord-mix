@@ -1,5 +1,6 @@
 package com.music.bitchord.playback.smart
 
+import com.music.bitchord.playback.djmix.PrepPriority
 import com.music.bitchord.playback.loopmix.LoopRegion
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
@@ -80,6 +81,45 @@ class StemPrefetchTest {
         assertEquals("analysis", stemYieldReason(mixCritical = false, renderBuilding = false, analysisPending = true, decodePending = true))
         assertEquals("decode", stemYieldReason(mixCritical = false, renderBuilding = false, analysisPending = false, decodePending = true))
         assertNull("nothing pair-critical pending: stems run", stemYieldReason(false, false, false, false))
+    }
+
+    @Test fun aPendingFloorHoldsStemsAfterAnalysisAndBeforePlanningAndDecode() {
+        assertEquals("floor", stemYieldReason(mixCritical = false, renderBuilding = false, analysisPending = false,
+            decodePending = true, planningPending = true, floorPending = true))
+        assertEquals("analysis", stemYieldReason(mixCritical = false, renderBuilding = false, analysisPending = true,
+            decodePending = false, floorPending = true))
+        assertNull("a floor that is PREPARED no longer holds stems", stemYieldReason(false, false, false, false, floorPending = false))
+    }
+
+    @Test fun floorPreparationIsNeverQueuedBehindAStemWindow() {
+        // Reserved when the pair is admitted, released at PREPARED: in between no window is admitted, so
+        // none holds the lane or the heavy-job permit, and the floor's own heavy work runs at once.
+        val owner = Any()
+        PrepPriority.reserveFloor(owner, 1L)
+        val windowsAdmitted = AtomicInteger(0)
+        try {
+            runBlocking {
+                val admitted = async {
+                    val ok = awaitStemAdmission(
+                        yieldReason = { stemYieldReason(false, false, false, false, floorPending = PrepPriority.floorReservedBy(owner)) },
+                        giveUp = { false },
+                        pollMs = 5L,
+                    )
+                    if (ok) windowsAdmitted.incrementAndGet()
+                    ok
+                }
+                delay(60L)
+                assertFalse("no stem window is admitted while the floor is pending", admitted.isCompleted)
+                // The floor's render-lane work is not behind anything.
+                com.music.bitchord.playback.djmix.DjmixHeavyJobLock.submitRender { }.get(500L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                assertEquals(0, windowsAdmitted.get())
+                PrepPriority.releaseFloor(owner)
+                assertTrue("stems resume as soon as the floor is PREPARED", withTimeout(2_000L) { admitted.await() })
+            }
+        } finally {
+            PrepPriority.releaseFloor(owner)
+        }
+        assertEquals(1, windowsAdmitted.get())
     }
 
     @Test fun admissionHoldsWhileAnalysisIsPendingThenOpensWithoutGivingUp() {

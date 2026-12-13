@@ -176,6 +176,35 @@ class StemSeparatorTest {
     }
 
     @Test
+    fun aStopThatEndsTheEngineIsAStopEvenIfItsCauseHasClearedByTheTimeItIsAskedAgain() {
+        // A preempted chunk ends the engine early with null while the stop cause (an analysis blip) is
+        // true, and it may be gone a moment later. That is a yield, not a 4-stem failure: it must not
+        // count toward the latch and must not fall through to the 2-stem fallback.
+        val cause = java.util.concurrent.atomic.AtomicBoolean(false)
+        val engine = object : StemEngine {
+            override val modelRate = 8_000
+            override val tag = "fake4"
+            override val baseConfidence = 0.9f
+            var calls = 0
+            override fun separate(left: FloatArray, right: FloatArray, shouldStop: () -> Boolean): RawStems? {
+                calls++
+                cause.set(true)
+                shouldStop()
+                cause.set(false)
+                return null
+            }
+            override fun release() {}
+        }
+        val legacy = FakeLegacy()
+        val separator = newSeparator(engine, legacy)
+        val (l, r) = region(2.0, 8_000)
+        repeat(4) { assertNull(separator.forTrack("yield$it") { cause.get() }.separate(l, r, 8_000, 0.0)) }
+        assertEquals(4, engine.calls)
+        assertEquals("a yield never reaches the legacy fallback", 0, legacy.calls)
+        assertTrue("yields do not count as 4-stem failures", separator.fourStemAllowed())
+    }
+
+    @Test
     fun repeatedGenuineFourStemFailuresLatchItOffSoCoverageStopsDemandingIt() {
         val engine = FakeEngine(modelRate = 8_000, fail = true)
         val separator = newSeparator(engine, FakeLegacy())

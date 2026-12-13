@@ -510,6 +510,7 @@ class PairPreparer(
 
     @Volatile private var collectorJob: Job? = null
     @Volatile private var inspectorCollectorJob: Job? = null
+    @Volatile private var floorCollectorJob: Job? = null
     @Volatile private var activeRequest: PrepRequest? = null
     /** Identity only: cancelled work stays cancelled until MixMachine admits a new generation. */
     @Volatile private var refusedRequest: PrepRequest? = null
@@ -766,7 +767,22 @@ class PairPreparer(
             combineInspectorPolicy(_state, inspectorLearningEnabled)
                 .collect { (pair, learningEnabled) -> publishInspectorSnapshot(pair, learningEnabled) }
         }
+        // The floor reservation follows the pair's own state, so it is released by whichever path
+        // ends a preparation (PREPARED, refusal, abandon, release) and no path can forget to.
+        // Unconfined: the release must not wait on a dispatcher the stems are waiting behind.
+        floorCollectorJob = scope.launch(Dispatchers.Unconfined) {
+            _state.collect { pair ->
+                if (!released && pair != null && pair.state in FLOOR_PENDING_STATES) {
+                    PrepPriority.reserveFloor(this@PairPreparer, pair.generation)
+                } else {
+                    PrepPriority.releaseFloor(this@PairPreparer)
+                }
+            }
+        }
     }
+
+    /** True while this preparer's current pair has not reached PREPARED (the floor is still being secured). */
+    internal fun floorReserved(): Boolean = PrepPriority.floorReservedBy(this)
 
     /** Trigger preparation when next track is known (track start, queue edit, skip, seek past window, remix). */
     fun trigger(incomingRequest: PrepRequest, force: Boolean = false) {
@@ -854,6 +870,10 @@ class PairPreparer(
         refusedRequest = null
         activeGeneration = gen
         setAnalysisPair(outId, inId, request.occurrenceToken)
+        // Reserved before anything can start stem work for this pair: the prefetch below may find the
+        // analysis already cached and ask for admission within milliseconds, ahead of the pipeline's
+        // own first step.
+        PrepPriority.reserveFloor(this, gen)
         if (request.floorFrom == null && request.stemRecoveryFrom == null) requestPairStemPrefetch(request)
 
         val initialTimings = PairTimings(
@@ -1609,6 +1629,9 @@ class PairPreparer(
         publishInspectorSnapshot(null)
         inspectorCollectorJob?.cancel()
         inspectorCollectorJob = null
+        floorCollectorJob?.cancel()
+        floorCollectorJob = null
+        PrepPriority.releaseFloor(this)
         if (ownsExecutor) {
             runCatching { executor.shutdownNow() }
             runCatching { stemExecutor.shutdownNow() }
@@ -3015,6 +3038,9 @@ class PairPreparer(
         private const val RECIPE_HISTORY_CAP = 12
         private val ABRUPT_RECIPE_IDS = setOf("F2", "F7", "F9")
         private val COMMITTED_EXECUTION_STATES = setOf(PrepState.ARMED, PrepState.RUNNING)
+
+        /** States before the floor is PREPARED: the span in which stem work must not take the cores. */
+        private val FLOOR_PENDING_STATES = setOf(PrepState.ANALYZING, PrepState.PLANNED, PrepState.STEMMING)
         private val ACTIVE_EXECUTION_STATES = setOf(
             PrepState.BUILDING,
             PrepState.ARMED,

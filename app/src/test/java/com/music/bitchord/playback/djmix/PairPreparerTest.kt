@@ -318,6 +318,62 @@ class PairPreparerTest {
     }
 
     @Test
+    fun floorIsReservedBeforeTheStemPrefetchAndHeldThroughPlanningUntilPrepared() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val worker = Executors.newSingleThreadExecutor()
+        val planning = CountDownLatch(1)
+        val finishPlanning = CountDownLatch(1)
+        val reservedAtPrefetch = AtomicBoolean(false)
+        lateinit var preparer: PairPreparer
+        preparer = PairPreparer(
+            scope = scope, analysisFor = { usableAnalysis(it) }, analysisUpdates = MutableSharedFlow(),
+            requestPairStemPrefetch = { reservedAtPrefetch.set(preparer.floorReserved()) },
+            planSelector = TransitionPlanSelector { input ->
+                planning.countDown()
+                assertTrue(finishPlanning.await(4, TimeUnit.SECONDS))
+                selectedTestPlan(input, testPlan(), "S5")
+            },
+            canUseStems = { false }, capabilities = { 0 },
+            decodeRegion = ::decodedRegion, separateStems = { _, _, _, _, _, _ -> null },
+            executor = worker, mainDispatcher = Dispatchers.Unconfined, fullStructureWaitMs = 0L,
+        )
+        try {
+            preparer.trigger(PrepRequest(PrepTrack("A", 200.0), PrepTrack("B", 200.0), DjLevel.CLUB,
+                10.0, 8_000, machineGeneration = 1L, occurrenceToken = "slot-1"))
+            assertTrue(planning.await(4, TimeUnit.SECONDS))
+            assertTrue("the stem prefetch is requested only after the floor is reserved", reservedAtPrefetch.get())
+            assertTrue("planning is inside the span stems must stay out of", preparer.floorReserved())
+            finishPlanning.countDown()
+            assertNotNull(AtomicReferenceLatch().await { preparer.state.value?.takeIf { it.state == PrepState.PREPARED } })
+            assertFalse("a PREPARED floor releases the cores to stems", preparer.floorReserved())
+        } finally { finishPlanning.countDown(); preparer.release(); scope.cancel() }
+        assertFalse(preparer.floorReserved())
+    }
+
+    @Test
+    fun anAbandonedPreparationDoesNotHoldStemsOff() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val worker = Executors.newSingleThreadExecutor()
+        val preparer = PairPreparer(
+            scope = scope,
+            analysisFor = { TrackAnalysis(trackId = it) },
+            analysisUpdates = MutableSharedFlow(),
+            analysisRunningFor = { false },
+            planSelector = TransitionPlanSelector { input -> selectedTestPlan(input, testPlan(), "S5") },
+            canUseStems = { false }, capabilities = { 0 },
+            decodeRegion = ::decodedRegion, separateStems = { _, _, _, _, _, _ -> null },
+            executor = worker, mainDispatcher = Dispatchers.Unconfined,
+            fullStructureWaitMs = 0L, analysisWaitTimeoutMs = 30L,
+        )
+        try {
+            preparer.trigger(PrepRequest(PrepTrack("A", 200.0), PrepTrack("B", 200.0), DjLevel.CLUB,
+                10.0, 8_000, machineGeneration = 1L, occurrenceToken = "slot-1"))
+            assertNotNull(AtomicReferenceLatch().await { preparer.state.value?.takeIf { it.state == PrepState.IDLE } })
+            assertFalse("a refused or timed-out preparation must not silence stems", preparer.floorReserved())
+        } finally { preparer.release(); scope.cancel() }
+    }
+
+    @Test
     fun nativeDryPlansBypassCatalogStemGatesButRealStemRequirementsRemainBinding() {
         // The first case is a genuine native dry arrangement. The second is an independently
         // selected dry alternative; it must not be represented as an F1 stemless rewrite.
