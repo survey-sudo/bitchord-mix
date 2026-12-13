@@ -742,7 +742,9 @@ class PlaybackService : MediaLibraryService() {
                 // The check above took time: re-run the whole verdict before switching.
                 val again = engineEntryVerdictFor(target)
                 if (again.reason != null) { noteEngineEntry(target, "refused ${again.reason} after tape check"); return@post }
-                enterEngine(player ?: return@post)
+                // Not remembered in [engineRefused]: focus is the app's state, not the item's. The
+                // next boundary asks again; this one stays on ExoPlayer, untouched.
+                if (!enterEngine(player ?: return@post)) { noteEngineEntry(target, "refused focus_unavailable"); return@post }
                 noteEngineEntry(target, "entered")
             }
         }
@@ -759,8 +761,9 @@ class PlaybackService : MediaLibraryService() {
         }
     }
 
-    private fun enterEngine(exo: ExoPlayer) {
-        val controller = crossfade ?: return
+    /** False when the engine could not take audio focus and playback is left exactly as it was. */
+    private fun enterEngine(exo: ExoPlayer): Boolean {
+        val controller = crossfade ?: return true
         val queue = (0 until exo.mediaItemCount).map(exo::getMediaItemAt)
         val index = exo.currentMediaItemIndex
         val position = exo.currentPosition
@@ -768,6 +771,14 @@ class PlaybackService : MediaLibraryService() {
         val dsp = DspChain()
         val next = EnginePlayer(this, trackAnalyzer, controller, dsp, processDjmixServices?.telemetryWriter,
             ::loudnessGainFor, ::wantsEngine, ::returnToExo)
+        // A playing entry takes the engine's focus while ExoPlayer is still the audible player and
+        // the session still has the foreground state it earned by playing. Once ExoPlayer is
+        // stopped, a refusal (Android 15+ ignores focus requests from an app that is not
+        // foreground) would leave nothing playing. A paused entry asks later, on play, as ExoPlayer does.
+        if (play && !next.acquireFocus()) {
+            next.release()
+            return false
+        }
         engineDsp = dsp
         applyEqualizer()
         applySpatialAudioEnabled()
@@ -787,6 +798,7 @@ class PlaybackService : MediaLibraryService() {
         switchSessionPlayer(next, controller)
         next.prepare()
         next.playWhenReady = play
+        return true
     }
 
     private var returningToExo = false

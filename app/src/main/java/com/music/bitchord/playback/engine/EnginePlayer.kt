@@ -4,6 +4,9 @@ import android.content.Context
 import android.os.Looper
 import android.os.SystemClock
 import androidx.annotation.OptIn
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.ProcessLifecycleOwner
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
@@ -156,6 +159,18 @@ internal class EnginePlayer(
     private var base = 0L
     private var since = 0L
     private var closed = false
+    /** A play was refused audio focus and nothing has since changed the listener's intent. The app
+     * is retried when it next comes to the foreground; ExoPlayer would simply stay paused. */
+    private var focusRefused = false
+    private val foreground = object : DefaultLifecycleObserver {
+        override fun onStart(owner: LifecycleOwner) {
+            if (!focusRefused || closed) return
+            focusRefused = false
+            play = true
+            syncPlay()
+            invalidateState()
+        }
+    }
     private var committed = false
     private var entryFrame = 0L
     private var analysisChanged = false
@@ -178,6 +193,7 @@ internal class EnginePlayer(
     ).build()
 
     init {
+        ProcessLifecycleOwner.get().lifecycle.addObserver(foreground)
         scope.launch {
             analyzer.analysisUpdates.collect { id ->
                 if (!committed && !armed && (id == active?.id || id == incoming?.id)) {
@@ -226,11 +242,18 @@ internal class EnginePlayer(
     // ready by [holdUntil] the output pauses rather than run its ring dry.
     private var holding = false
     private var holdUntil = 0L
+    /** The service takes the engine's focus before it lets go of ExoPlayer, while ExoPlayer still
+     * holds the session's foreground state, so a refusal leaves playback where it was. */
+    fun acquireFocus(): Boolean = focus.acquire()
+
     private fun syncPlay() {
-        if (play && state == Player.STATE_READY && !focus.acquire()) {
+        // Asked for at play time, as ExoPlayer does, not once the tape is ready: by then the app
+        // may no longer be allowed to ask. A refusal is reported as the pause it is.
+        if (play && (state == Player.STATE_READY || state == Player.STATE_BUFFERING) && !focus.acquire()) {
             play = false
             intentReason = Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS
-            log("FOCUS_DENIED")
+            if (!focusRefused) log("FOCUS_DENIED")
+            focusRefused = true
         }
         output?.playing = play && (state == Player.STATE_READY || holding)
     }
@@ -542,6 +565,7 @@ internal class EnginePlayer(
     }
     private fun done(): ListenableFuture<*> = Futures.immediateVoidFuture()
     override fun handleSetPlayWhenReady(playWhenReady: Boolean): ListenableFuture<*> {
+        focusRefused = false
         play = playWhenReady
         intentReason = Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST
         if (!play) focus.release()
@@ -616,6 +640,7 @@ internal class EnginePlayer(
     }
     override fun handleRemoveMediaItems(fromIndex: Int, toIndex: Int) = edit { items.subList(fromIndex, toIndex).clear() }
     override fun handleStop(): ListenableFuture<*> {
+        focusRefused = false
         loading?.cancel()
         staging?.cancel()
         epoch++
@@ -631,6 +656,7 @@ internal class EnginePlayer(
     }
     override fun handleRelease(): ListenableFuture<*> {
         closed = true
+        ProcessLifecycleOwner.get().lifecycle.removeObserver(foreground)
         epoch++
         generation++
         holding = false
