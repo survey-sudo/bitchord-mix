@@ -34,7 +34,7 @@ object NpuSession {
     @Volatile var preferXnnpack: Boolean = true
 
     /** Threads for one analysis model. Two each when Nirovi and Syvenu run together; four when one runs alone. */
-    internal fun analysisIntraOpThreads(concurrentSibling: Boolean): Int =
+    fun analysisIntraOpThreads(concurrentSibling: Boolean): Int =
         if (concurrentSibling) CONCURRENT_INTRA_OP_THREADS else SOLO_INTRA_OP_THREADS
 
     internal fun isAndroidRuntime(
