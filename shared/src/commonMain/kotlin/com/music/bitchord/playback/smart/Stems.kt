@@ -132,6 +132,13 @@ object AutomixV2Stems {
      */
     @Volatile var qualityStemModelReady: Boolean = false
 
+    /**
+     * True while `vocals_umxhq_int8.onnx` (Stage A) is refused because SCNet is the resolved stem
+     * model. The one predicate behind that refusal in [NpuSession] and behind callers deciding
+     * whether to ask for Stage A at all, so the refusal is never raised just to be swallowed.
+     */
+    val legacyVocalSuppressed: Boolean get() = qualityStemModelReady
+
     /** Accept model files whose SHA-256 is not pinned in StemModels (debug builds only). */
     @Volatile var allowUnpinnedModels: Boolean = false
 }

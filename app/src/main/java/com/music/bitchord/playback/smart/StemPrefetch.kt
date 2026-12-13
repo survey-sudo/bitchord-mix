@@ -87,8 +87,9 @@ internal fun prefetchStemWindows(
 /**
  * Why background stem separation must hold off right now, or null when the cores and the shared
  * heavy-job permit are free for it. Stems are opportunistic: analysis of the pair, the pair's
- * required decodes, a native session build and a mix that is rendering all come first, in that
- * order of precedence. The caller decides what to do about it; this never disables stems.
+ * floor preparation (reserved from admission until PREPARED), its required decodes, a native
+ * session build and a mix that is rendering all come first, in that order of precedence. The
+ * caller decides what to do about it; this never disables stems.
  */
 internal fun stemYieldReason(
     mixCritical: Boolean,
@@ -96,10 +97,12 @@ internal fun stemYieldReason(
     analysisPending: Boolean,
     decodePending: Boolean,
     planningPending: Boolean = false,
+    floorPending: Boolean = false,
 ): String? = when {
     mixCritical -> "mix"
     renderBuilding -> "render"
     analysisPending -> "analysis"
+    floorPending -> "floor"
     planningPending -> "planning"
     decodePending -> "decode"
     else -> null

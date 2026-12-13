@@ -26,6 +26,7 @@ import java.nio.ByteOrder
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * The native DSP around a stem network (native/analyzer/stem_dsp.h), implemented on Android by
@@ -201,9 +202,26 @@ class OrtStemEngine(
     ): Boolean {
         val inName = session.inputNames.first()
         val outName = session.outputNames.first()
+        val preempted = AtomicBoolean(false)
         val pinnedFailure = OnnxTensor.createTensor(environment, output.asFloatBuffer(), shape).use { target ->
-            runCatching { session.run(mapOf(inName to input), mapOf(outName to target)).close() }.exceptionOrNull()
+            runCatching {
+                OrtSession.RunOptions().use { options ->
+                    // One SCNet chunk is a single 12-22 s native call that polls nothing, so a stop
+                    // raised during it would otherwise wait the whole chunk out. Terminating the run
+                    // hands the cores back within one graph node; the partial chunk is discarded.
+                    preemptibleRun(
+                        isCancelled = isCancelled,
+                        terminate = { preempted.set(true); options.setTerminate(true) },
+                    ) {
+                        session.run(mapOf(inName to input), emptySet(), mapOf(outName to target), options).close()
+                    }
+                }
+            }.exceptionOrNull()
         } ?: return true
+        if (preempted.get() || isCancelled()) {
+            if (preempted.get()) AnalysisLog.warn("stem chunk preempted (${spec.id}): the cores go back to the stop request")
+            return false
+        }
         val runtime = Runtime.getRuntime()
         val headroom = runtime.maxMemory() - (runtime.totalMemory() - runtime.freeMemory())
         if (headroom < floats.toLong() * 4L * 2L) {
@@ -327,6 +345,45 @@ class OrtStemEngine(
 
         private val idleScheduler = Executors.newSingleThreadScheduledExecutor { runnable ->
             Thread(runnable, "BitChord-stem-idle").apply { isDaemon = true }
+        }
+
+        private val preemptScheduler = Executors.newSingleThreadScheduledExecutor { runnable ->
+            Thread(runnable, "BitChord-stem-preempt").apply { isDaemon = true }
+        }
+
+        /** How often a running chunk looks for a stop request. A node finishes well within this. */
+        internal const val PREEMPT_POLL_MS = 100L
+
+        /**
+         * Runs [body], and calls [terminate] once if [isCancelled] turns true while it is still running.
+         * [terminate] must make the blocked call return (for ORT, `RunOptions.setTerminate`). The check
+         * rides one shared timer thread, so a chunk costs no thread of its own.
+         */
+        internal fun <T> preemptibleRun(
+            isCancelled: () -> Boolean,
+            terminate: () -> Unit,
+            pollMs: Long = PREEMPT_POLL_MS,
+            body: () -> T,
+        ): T {
+            val gate = Any()
+            var finished = false
+            var fired = false
+            val watch = preemptScheduler.scheduleWithFixedDelay({
+                if (!fired && runCatching(isCancelled).getOrDefault(false)) synchronized(gate) {
+                    // Under the gate so [terminate] can never run once the call has returned and its
+                    // RunOptions are being closed.
+                    if (!finished && !fired) {
+                        fired = true
+                        runCatching(terminate)
+                    }
+                }
+            }, pollMs, pollMs, TimeUnit.MILLISECONDS)
+            try {
+                return body()
+            } finally {
+                watch.cancel(false)
+                synchronized(gate) { finished = true }
+            }
         }
 
         /**
