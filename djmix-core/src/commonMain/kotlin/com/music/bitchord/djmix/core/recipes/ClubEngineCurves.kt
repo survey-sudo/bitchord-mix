@@ -844,7 +844,8 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                     points += exchange(strike, release, peak, 1f)
                 }
             }
-            technique == DjTechnique.DUB_ECHO_FREEZE && !move.beatMatched -> {
+            technique == DjTechnique.DUB_ECHO_FREEZE && !move.beatMatched &&
+                !(arrivalContinuity && arrivalStart == arrivalImpact) -> {
                 // DUB uses a phrase-sized handover around its strike. The planner
                 // gives B a four-beat runway and the outgoing echo a four-beat tail;
                 // keep the decks exchanging across that whole landing window.
@@ -943,11 +944,13 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                 val incoming = build + ramp(arrivalStart, arrivalImpact, launch, impactGain) +
                     exchange(arrivalImpact, arrivalEnd, impactGain, 1f).drop(1)
                 if (arrivalStart == arrivalImpact) {
-                    // The incoming transport is held until this onset. There is no
-                    // earlier audible B material to fade in, so place its onset gain
-                    // at the impact and let the ordinary landing curve carry it onward.
+                    // The incoming transport is held until this onset. Hold Deck B
+                    // silent until 1 ms before the impact (48-sample anti-click fade-in,
+                    // avoiding both a 1 us hard step and pre-strike bleed), then let the
+                    // ordinary landing curve carry it onward.
                     if (out) points += exchange(arrivalImpact, arrivalEnd, 1f, 0f)
                     else {
+                        add((arrivalImpact - .001).coerceAtLeast(0.0), 0f)
                         add(arrivalImpact, impactGain)
                         points += exchange(arrivalImpact, arrivalEnd, impactGain, 1f).drop(1)
                     }

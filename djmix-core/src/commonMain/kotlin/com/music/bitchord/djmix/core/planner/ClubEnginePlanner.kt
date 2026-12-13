@@ -14,6 +14,7 @@ import com.music.bitchord.djmix.core.contracts.InstrumentalBedCarry
 import com.music.bitchord.djmix.core.contracts.LinkedBassEdge
 import com.music.bitchord.djmix.core.contracts.MixOutcome
 import com.music.bitchord.djmix.core.contracts.LyricPhraseSpan
+import com.music.bitchord.djmix.core.contracts.MIX_MAX_ENTRY_SKIP_SECONDS
 import com.music.bitchord.djmix.core.contracts.MIX_MAX_STRETCH
 import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.contracts.SectionType
@@ -368,15 +369,17 @@ internal object ClubEnginePlanner {
         safeEnd: Long,
     ): Long? {
         val minimumEnd = openingFloor + MAX_OPENING_CUE_SKIP_MS
+        val maxEnd = openingFloor + (MIX_MAX_ENTRY_SKIP_SECONDS * 1000).roundToLong()
         val intro = track.structure.sections.asSequence()
-            .filter { it.type == SectionType.INTRO && it.confidence >= .6f }
+            .filter { it.type == SectionType.INTRO && (it.confidence == 0f || it.confidence >= .5f) }
             .firstOrNull { it.startMs <= openingFloor + barMs && it.endMs > minimumEnd }
             ?: return null
-        val end = minOf(intro.endMs, safeEnd)
+        val end = minOf(intro.endMs, safeEnd, maxEnd)
         if (end <= minimumEnd) return null
-        val energy = TrackSignalOps.meanEnergyInWindow(track, openingFloor, end) ?: return null
-        val vocal = TrackSignalOps.maxVocalInWindow(track, openingFloor, end) ?: return null
-        if (energy >= .48 || vocal >= .35f || track.lyricSpans.any { it.startMs < end && it.endMs > openingFloor }) {
+        val energy = TrackSignalOps.meanEnergyInWindow(track, openingFloor, end) ?: intro.energy.toDouble()
+        val vocal = TrackSignalOps.maxVocalInWindow(track, openingFloor, end) ?: intro.vocal
+        if (intro.energy >= .48f || energy >= .48 || vocal >= .35f ||
+            track.lyricSpans.any { it.startMs < end && it.endMs > openingFloor }) {
             return null
         }
         return end
@@ -816,13 +819,13 @@ internal object ClubEnginePlanner {
             var checksInBar = 0
 
             val active = (bars * 4 * beat + when {
-                move.technique == DjTechnique.DUB_ECHO_FREEZE -> maxOf(incomingBeat, 4 * beat)
+                move.technique == DjTechnique.DUB_ECHO_FREEZE && move.nativeDrop -> maxOf(incomingBeat, 4 * beat)
                 move.nativeDrop -> incomingBeat
                 bars == 4 && needsArrival -> 4 * beat
                 else -> 0.0
             }).roundToLong()
             val tail = when {
-                move.technique == DjTechnique.DUB_ECHO_FREEZE ->
+                move.technique == DjTechnique.DUB_ECHO_FREEZE && move.nativeDrop ->
                     maxOf(incomingBeat, 4 * beat).roundToLong()
                 move.nativeDrop -> active - (bars * 4 * beat).roundToLong()
                 phraseBlend -> active - (bars * 2 * beat).roundToLong()
