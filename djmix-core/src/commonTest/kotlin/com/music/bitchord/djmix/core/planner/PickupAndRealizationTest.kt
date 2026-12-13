@@ -237,8 +237,10 @@ class PickupAndRealizationTest {
         assertTrue(unknownStructural.all { "Lead-in evidence unknown: brief rise" in it.placementReasons })
         assertTrue(unknownStructural.none { "Both decks active: brief rise" in it.placementReasons })
 
-        // Complete active vocal + active sub-bass -> OBSERVED_ACTIVE, emits "Both decks active: brief rise".
-        val aActive = meteredTrack("a-act", bpm = 112.0, measuredBeatsPerBar = 4, vocalLevel = 0.8f)
+        // Complete active vocal/sub-bass evidence (aActive keeps quiet phrase closures so closures pass
+        // exitBlocked, while strong sub-bass across both decks makes both decks OBSERVED_ACTIVE) ->
+        // emits "Both decks active: brief rise".
+        val aActive = meteredTrack("a-act", bpm = 112.0, measuredBeatsPerBar = 4, vocalLevel = 0.02f)
         val bActive = meteredTrack("b-act", bpm = 90.0, measuredBeatsPerBar = 4, openingMs = 1_150L, vocalLevel = 0.8f)
         val activeReq = PlannerRequest(2L, aActive, bActive, djLevel = DjLevel.CLUB, positionMs = 0L, preferNoStemVariant = true)
         val activeStructural = ClubEnginePlanner.generateCandidates(activeReq, BuiltInRecipeCatalog.entries).candidates
