@@ -29,6 +29,7 @@ import android.os.Build
 import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
+import android.provider.MediaStore
 import android.util.Log
 import androidx.media3.common.util.UnstableApi
 import com.music.bitchord.data.YtMusicRepository
@@ -947,6 +948,13 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             try {
                 // AE3 djmix.db first: a fresh HEAD_TAIL/FULL row restores without ORT.
                 if (storeBridge.restoreFromDjmixStore(trackId) || results.containsKey(trackId)) return@execute
+                // Legacy JSON has no source hash. If this MediaStore row can be versioned,
+                // a DB miss must earn a source-bound row instead of reviving an unbound grid.
+                // Keep the legacy fallback when the DB or provider metadata is unavailable.
+                val uri = analysisUris[trackId]
+                if (uri != null && uri.authority == MediaStore.AUTHORITY && storeBridge.djmixStore != null &&
+                    contentHashForUri(trackId, uri) != null
+                ) return@execute
                 val stored = store.load(trackId)?.let {
                     it.copy(provenance = it.provenance?.detached() ?: TrackAnalysisProvenance.UNKNOWN)
                 } ?: return@execute
@@ -1726,16 +1734,14 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             TrackStoreBridge.contentHashFromFingerprint(trackId, "rendition:${it.key}:${it.contentLength}")
         }
 
-    private fun contentHashForUri(trackId: String, uri: Uri, forTape: Boolean = false): String? {
-        val path = uri.path
-        val file = path?.let(::File)?.takeIf { it.isFile }
-        val fingerprint = if (file != null) {
-            "file:${file.canonicalPath}:${file.length()}:${file.lastModified()}"
-        } else if (uri.scheme == "content") {
-            // Keep ordinary analysis/provenance keys unchanged during the E1 trial.
-            ContentSourceFingerprint.of(resolver, uri, forTape) ?: return null
-        } else {
-            return null // No local file/content metadata: never guess a remote cache rendition.
+    private fun contentHashForUri(trackId: String, uri: Uri): String? {
+        val fingerprint = when (uri.scheme) {
+            "content" -> ContentSourceFingerprint.of(resolver, uri) ?: return null
+            "file" -> {
+                val file = uri.path?.let(::File)?.takeIf { it.isFile } ?: return null
+                "file:${file.canonicalPath}:${file.length()}:${file.lastModified()}"
+            }
+            else -> return null // No local metadata: never guess a remote cache rendition.
         }
         return TrackStoreBridge.contentHashFromFingerprint(trackId, fingerprint)
     }
@@ -1943,15 +1949,13 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         return sourceAnalysisUris[trackId] ?: playbackUri
     }
 
-    // Tapes alone opt into the MediaStore version. Do not widen loopAssetVersion:
-    // that changes analysis restoration and P4 planner/stem eligibility.
     private fun tapeAssetVersionFor(
         trackId: String,
         resolvedUri: Uri,
         rendition: AudioCache.Rendition? = null,
     ): String? {
         if (LocalAudioSource.isLocal(resolvedUri)) {
-            return contentHashForUri(trackId, resolvedUri, forTape = true)?.let { "$resolvedUri|$it" }
+            return contentHashForUri(trackId, resolvedUri)?.let { "$resolvedUri|$it" }
         }
         val version = if (rendition != null) {
             cache.renditionSourceVersion(rendition)

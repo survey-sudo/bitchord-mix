@@ -137,12 +137,11 @@ object AudioDecoder {
      * Decodes [startSeconds] to [endSeconds] of [source], downmixed to mono at
      * the container's native rate.
      *
-     * The extractor seeks to the closest sync sample at or before the
-     * requested start, so a little more audio than asked for may come back at
-     * the front; the caller is given the real start via the returned offset
-     * so frame indices still map to true track times.
+     * Native AVIO trims to the requested interval. The fallback extractor
+     * can return sync preroll instead, so keep the real offset in both cases
+     * to map frame indices to track times.
      *
-     * [abort] is polled once per pass of the decode loop; answering true
+     * [abort] is polled during the decode loop; answering true
      * abandons the decode as if it had failed. A whole-track decode is the
      * longest single thing analysis does, and it holds tens of megabytes of
      * PCM while it runs, so the caller that no longer wants the answer wants
@@ -155,6 +154,34 @@ object AudioDecoder {
         trackId: String? = null,
         decodeKind: String = "mono_region",
         abort: () -> Boolean = { false },
+    ): Pair<Pcm, Double>? = decodeRegion(source, startSeconds, endSeconds, trackId, decodeKind, true, abort)
+
+    // The whole-track pipeline already attempted dual-rate JNI. Do not repeat it as
+    // a full-rate JNI decode if the source/library declined.
+    internal fun decodeWholeTrackLegacy(
+        source: MediaDataSource, endSeconds: Double, trackId: String, abort: () -> Boolean,
+    ): Pair<Pcm, Double>? = decodeRegion(source, 0.0, endSeconds, trackId, "whole_analysis", false, abort)
+
+    internal fun decodeWholeTrackDualRate(
+        source: MediaDataSource, endSeconds: Double, trackId: String,
+        featureRate: Int, modelRate: Int, abort: () -> Boolean,
+    ): NativeFastDecoder.Result? {
+        val telemetry = DecodeTelemetry(trackId, "whole_analysis", 0.0, endSeconds)
+        try {
+            val native = NativeFastDecoder.wholeTrack(source, endSeconds, featureRate, modelRate, abort, telemetry)
+            val decoded = native.result ?: return null
+            if (modelRate > 0 && decoded.secondary == null) return null
+            telemetry.selected(native.telemetry)
+            telemetry.returnedPcm()
+            return decoded
+        } finally {
+            telemetry.finish()
+        }
+    }
+
+    private fun decodeRegion(
+        source: MediaDataSource, startSeconds: Double, endSeconds: Double, trackId: String?,
+        decodeKind: String, preferNative: Boolean, abort: () -> Boolean,
     ): Pair<Pcm, Double>? = decodeMonoRegion(
         startSeconds, abort, DecodeTelemetry(trackId, decodeKind, startSeconds, endSeconds),
         ffmpeg = { attempt, chunks ->
@@ -167,6 +194,7 @@ object AudioDecoder {
                 chunks += toMono(buffer, info, channels)
             }
         },
+        native = if (preferNative) ({ NativeFastDecoder.monoWindow(source, startSeconds, endSeconds, abort, it) }) else null,
     )
 
     /** Same accumulator, fallback and alignment for production and the focused routing test. */
@@ -176,10 +204,21 @@ object AudioDecoder {
         telemetry: DecodeTelemetry,
         ffmpeg: (DecodeTelemetry.Attempt, MutableList<FloatArray>) -> Pair<Double, Double>?,
         mediaCodec: (DecodeTelemetry.Attempt, MutableList<FloatArray>) -> Pair<Double, Double>?,
+        native: ((DecodeTelemetry) -> NativeFastDecoder.Attempt)? = null,
     ): Pair<Pcm, Double>? {
         val chunks = ArrayList<FloatArray>()
         try {
-            var attempt = telemetry.begin("ffmpeg", "preferred")
+            val fast = native?.invoke(telemetry)
+            fast?.result?.let { decoded ->
+                val rate = decoded.sampleRate.toDouble()
+                alignTimeline(listOf(decoded.primary), startSeconds, decoded.actualStartSeconds, rate)?.let { aligned ->
+                    telemetry.selected(fast.telemetry)
+                    telemetry.returnedPcm()
+                    return Pcm(aligned.first.single(), rate) to aligned.second
+                }
+            }
+            if (fast != null && (fast.telemetry.outcome == "aborted" || abort() || Thread.currentThread().isInterrupted)) return null
+            var attempt = telemetry.begin("ffmpeg", fast?.let { "native_${it.telemetry.reason}" } ?: "preferred")
             val decoded = try { ffmpeg(attempt, chunks) } finally { telemetry.ended(attempt) } ?: run {
                 if (abort() || Thread.currentThread().isInterrupted) return null
                 chunks.clear()
@@ -311,7 +350,30 @@ object AudioDecoder {
         val decodeEnd = endSeconds + 0.25
         val telemetry = DecodeTelemetry(trackId, decodeKind, startSeconds, endSeconds)
         try {
-            var attempt = telemetry.begin("ffmpeg", "preferred")
+            val fast = NativeFastDecoder.stereoRegion(source, startSeconds, endSeconds, abort, telemetry)
+            fast.result?.let { decoded ->
+                val rightPcm = decoded.secondary
+                if (rightPcm != null) {
+                    val rate = decoded.sampleRate.toDouble()
+                    val start = decoded.actualStartSeconds
+                    // Native samples already cover the region on the source clock, to
+                    // within one sample. Only align for the existing priming/half-frame
+                    // coverage contract; don't re-copy a pair that already meets it.
+                    if (startSeconds > 0.05 && start <= startSeconds + 0.5 / rate) {
+                        telemetry.selected(fast.telemetry)
+                        telemetry.returnedPcm()
+                        return StereoPcm(decoded.primary, rightPcm, rate) to start
+                    }
+                    val aligned = alignTimeline(listOf(decoded.primary, rightPcm), startSeconds, start, rate)
+                    if (aligned != null) {
+                        telemetry.selected(fast.telemetry)
+                        telemetry.returnedPcm()
+                        return StereoPcm(aligned.first[0], aligned.first[1], rate) to aligned.second
+                    }
+                }
+            }
+            if (fast.telemetry.outcome == "aborted" || abort() || Thread.currentThread().isInterrupted) return null
+            var attempt = telemetry.begin("ffmpeg", "native_${fast.telemetry.reason}")
             val decoded = try {
                 decodeRawFfmpeg(source, seekStart, decodeEnd, abort, attempt) { buffer, channels, _ ->
                     toStereoFloat(buffer, channels, left, right)
@@ -841,12 +903,13 @@ object AudioDecoder {
             floats.get(mono, 0, frames)
             return mono
         }
-        val frame = FloatArray(safeChannels)
-        val inv = 1f / safeChannels.toFloat()
+        val interleaved = FloatArray(frames * safeChannels)
+        floats.get(interleaved)
+        val inv = 1f / safeChannels
         for (index in 0 until frames) {
-            floats.get(frame, 0, safeChannels)
+            val base = index * safeChannels
             var sum = 0f
-            for (v in frame) sum += v
+            for (channel in 0 until safeChannels) sum += interleaved[base + channel]
             mono[index] = sum * inv
         }
         return mono
@@ -864,11 +927,17 @@ object AudioDecoder {
         val frames = floats.remaining() / safeChannels
         val leftChunk = FloatArray(frames)
         val rightChunk = FloatArray(frames)
-        val frame = FloatArray(safeChannels)
-        for (index in 0 until frames) {
-            floats.get(frame, 0, safeChannels)
-            leftChunk[index] = frame[0]
-            rightChunk[index] = if (safeChannels > 1) frame[1] else frame[0]
+        if (safeChannels == 1) {
+            floats.get(leftChunk)
+            leftChunk.copyInto(rightChunk)
+        } else {
+            val interleaved = FloatArray(frames * safeChannels)
+            floats.get(interleaved)
+            for (index in 0 until frames) {
+                val base = index * safeChannels
+                leftChunk[index] = interleaved[base]
+                rightChunk[index] = interleaved[base + 1]
+            }
         }
         left += leftChunk
         right += rightChunk
