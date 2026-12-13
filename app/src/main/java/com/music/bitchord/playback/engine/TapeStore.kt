@@ -11,6 +11,7 @@ import java.io.File
 import java.io.RandomAccessFile
 import java.nio.ByteOrder
 import java.nio.channels.FileChannel
+import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToInt
@@ -366,9 +367,23 @@ internal fun finalizeLiveTape(
             evict(ephemeralFile.path)
             return FinalizedLiveTape(stableTarget.path, stableIdentity.asset, existing, stableIdentity.sourceHash)
         }
-        tapeReap(stableTarget.path)
+        if (!tapeReap(stableTarget.path)) {
+            // The current path can still belong to another decoder or reader.
+            return FinalizedLiveTape(ephemeralFile.path, stableIdentity.asset, written, stableIdentity.sourceHash)
+        }
     }
-    if (ephemeralFile.renameTo(stableTarget)) {
+    // renameTo can overwrite a reader's path if a concurrent creator wins the race.
+    // A same-directory link publishes atomically only if the stable name is free.
+    val linked = try {
+        Files.createLink(stableTarget.toPath(), ephemeralFile.toPath())
+        true
+    } catch (_: java.io.IOException) {
+        false
+    } catch (_: UnsupportedOperationException) {
+        false
+    }
+    if (linked) {
+        ephemeralFile.delete()
         stableTarget.setLastModified(System.currentTimeMillis())
         return FinalizedLiveTape(stableTarget.path, stableIdentity.asset, written, stableIdentity.sourceHash)
     }

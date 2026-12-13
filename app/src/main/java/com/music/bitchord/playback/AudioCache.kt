@@ -2627,9 +2627,8 @@ internal class CachedReadSession(
     private var opened = false
     private var position = -1L
     @Volatile private var readFailure: Throwable? = null
-    @Volatile private var probeFailure: Throwable? = null
 
-    fun failure(): Throwable? = readFailure ?: probeFailure
+    fun failure(): Throwable? = readFailure
 
     private fun open(at: Long): Long {
         close()
@@ -2637,7 +2636,6 @@ internal class CachedReadSession(
         opened = true
         return openAt(at).also { remaining ->
             position = at
-            if (at == 0L) probeFailure = null
             if (probedLength == null && (retainProbe || strictIo) && remaining >= 0) probedLength = at + remaining
         }
     }
@@ -2693,6 +2691,9 @@ internal class CachedReadSession(
     }
 
     @Synchronized fun size(): Long {
+        // A strict reader cannot establish a new response after an I/O failure.
+        // Unknown length (-1 from a successful open) is still valid for chunked streams.
+        if (strictIo && readFailure != null) return -1L
         // MediaExtractor probes size before reading and mid-stream. A network probe
         // must neither discard the first response nor rewind a sequential reader.
         if (retainProbe) {
@@ -2705,11 +2706,11 @@ internal class CachedReadSession(
             open(0L)
         } catch (error: IOException) {
             close()
-            if (strictIo && probeFailure == null) probeFailure = error
+            if (strictIo && readFailure == null) readFailure = error
             -1L
         } catch (error: Throwable) {
             close()
-            if (strictIo && probeFailure == null) probeFailure = error
+            if (strictIo && readFailure == null) readFailure = error
             throw error
         } finally {
             if (!retainProbe) close()

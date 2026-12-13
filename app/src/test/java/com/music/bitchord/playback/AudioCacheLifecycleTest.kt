@@ -200,6 +200,21 @@ class AudioCacheLifecycleTest {
         assertEquals(1L, version.epoch.get())
     }
 
+    @Test fun strictTapeProbeFailureCannotBeErasedByAnotherOpen() {
+        val source = Source(retainProbe = true, strictIo = true)
+        source.failOpen = true
+        assertEquals(-1L, source.reader.size())
+        val failure = source.reader.failure()
+        assertTrue(failure is IOException)
+        source.failOpen = false
+        assertEquals(-1L, source.reader.size())
+        val retry = runCatching { source.reader.readAt(0L, ByteArray(1), 0, 1) }
+        assertSame(failure, retry.exceptionOrNull())
+        assertSame(failure, source.reader.failure())
+        assertEquals(1, source.opens)
+        assertEquals(1, source.closes)
+    }
+
     @Test fun strictTapeReadLatchesIoAndInterruptedFailuresWithoutReopening() {
         val source = Source(retainProbe = true, strictIo = true)
         val bytes = ByteArray(8)

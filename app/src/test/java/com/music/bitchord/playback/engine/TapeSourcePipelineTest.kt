@@ -404,6 +404,36 @@ class TapeSourcePipelineTest {
         }
     }
 
+    @Test fun livePromotionNeverReplacesALeasedOrConcurrentlyCreatedTarget() {
+        val dir = Files.createTempDirectory("tape-lease").toFile()
+        try {
+            val identity = TrackAnalyzer.CompletedTapeIdentity("canonical:one", "hash")
+            val key = tapeKeyHex(tapeKeyBytes("one", identity.asset, "one"))
+            val stable = File(dir, "$key.pcm")
+            for (race in listOf(false, true)) {
+                stable.writeText("leased")
+                val live = File(dir, "live-test.pcm").apply { writeText("new") }
+                val tape = finalizeLiveTape(
+                    dir, "one", "one", live, "live:one", 1L, false, identity, ConcurrentHashMap(),
+                    tapeComplete = { 0L },
+                    tapeReap = {
+                        if (race) {
+                            assertTrue(stable.delete())
+                            stable.writeText("other writer")
+                        }
+                        race
+                    },
+                    evict = { error("No completed duplicate to evict") },
+                )
+                assertEquals(if (race) "other writer" else "leased", stable.readText())
+                assertEquals(live.path, tape.path)
+                assertEquals("new", live.readText())
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     @Test fun reapEphemeralTapesDeletesUnleasedOrphansAndSparesReferencedOrLeasedFiles() {
         val dir = Files.createTempDirectory("tape-reap-test").toFile()
         try {
