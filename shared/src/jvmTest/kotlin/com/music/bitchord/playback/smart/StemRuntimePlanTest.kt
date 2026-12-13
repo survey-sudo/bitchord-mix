@@ -55,14 +55,14 @@ class StemRuntimePlanTest {
         worker.start()
         assertTrue(running.await(2, TimeUnit.SECONDS))
         Thread.sleep(40L)
-        assertEquals("no stop, no preemption", 0, terminations.get())
+        assertEquals(0, terminations.get(), "no stop, no preemption")
         val raised = System.nanoTime()
         stop.set(true)
         worker.join(2_000L)
         val latencyMs = (System.nanoTime() - raised) / 1_000_000L
-        assertTrue("the chunk was ended by the stop, not by its own 10 s", returned && latencyMs < 1_000L)
+        assertTrue(returned && latencyMs < 1_000L, "the chunk was ended by the stop, not by its own 10 s")
         Thread.sleep(40L)
-        assertEquals("one stop terminates once", 1, terminations.get())
+        assertEquals(1, terminations.get(), "one stop terminates once")
     }
 
     @Test
@@ -73,6 +73,6 @@ class StemRuntimePlanTest {
         assertEquals(42, value)
         stop.set(true)
         Thread.sleep(60L)
-        assertFalse("the run is over; terminate would touch closed RunOptions", terminations.get() > 0)
+        assertFalse(terminations.get() > 0, "the run is over; terminate would touch closed RunOptions")
     }
 }

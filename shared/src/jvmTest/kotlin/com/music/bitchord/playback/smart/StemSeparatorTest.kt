@@ -200,8 +200,8 @@ class StemSeparatorTest {
         val (l, r) = region(2.0, 8_000)
         repeat(4) { assertNull(separator.forTrack("yield$it") { cause.get() }.separate(l, r, 8_000, 0.0)) }
         assertEquals(4, engine.calls)
-        assertEquals("a yield never reaches the legacy fallback", 0, legacy.calls)
-        assertTrue("yields do not count as 4-stem failures", separator.fourStemAllowed())
+        assertEquals(0, legacy.calls, "a yield never reaches the legacy fallback")
+        assertTrue(separator.fourStemAllowed(), "yields do not count as 4-stem failures")
     }
 
     @Test
