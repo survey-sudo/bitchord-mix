@@ -36,13 +36,19 @@ import com.google.common.util.concurrent.ListenableFuture
  * metadata, commands and position remain those of the active deck.
  */
 @OptIn(UnstableApi::class)
-internal class StableSessionPlayer(
-    initial: Player,
+internal class StableSessionPlayer<T : Player>(
+    initial: T,
     looper: Looper = Looper.getMainLooper(),
 ) : SimpleBasePlayer(looper) {
 
-    @Volatile private var delegate: Player = initial
+    @Volatile private var delegate: T = initial
     @Volatile private var released = false
+
+    /** Resolve at the time of the command, never across a suspending handoff. */
+    val currentDelegate: T? get() = if (released) null else delegate
+
+    private var contentPosition = LivePositionSupplier { delegate.currentPosition }
+    private var pendingInternalPositionMs = C.TIME_UNSET
 
     /**
      * Why playWhenReady last changed on the delegate. Controllers act on it
@@ -56,6 +62,20 @@ internal class StableSessionPlayer(
             playWhenReadyReason = reason
         }
 
+        override fun onPositionDiscontinuity(
+            oldPosition: Player.PositionInfo,
+            newPosition: Player.PositionInfo,
+            reason: Int,
+        ) {
+            // Loop wraps and ramp corrections don't change the timeline. Without
+            // disconnecting, both snapshots read the *new* playhead. Ordinary
+            // seeks already get a discontinuity from SimpleBasePlayer.handleSeek.
+            if (reason != Player.DISCONTINUITY_REASON_INTERNAL) return
+            contentPosition.disconnect(oldPosition.contentPositionMs)
+            contentPosition = LivePositionSupplier { delegate.currentPosition }
+            pendingInternalPositionMs = newPosition.positionMs
+        }
+
         override fun onEvents(player: Player, events: Player.Events) {
             invalidateState()
         }
@@ -65,9 +85,10 @@ internal class StableSessionPlayer(
         delegate.addListener(relay)
     }
 
-    fun switchTo(next: Player) {
+    fun switchTo(next: T) {
         if (released || next === delegate) return
         delegate.removeListener(relay)
+        pendingInternalPositionMs = C.TIME_UNSET
         delegate = next
         next.addListener(relay)
         invalidateState()
@@ -114,7 +135,13 @@ internal class StableSessionPlayer(
             )
             .setPlaylistMetadata(p.playlistMetadata)
             .setCurrentMediaItemIndex(p.currentMediaItemIndex)
-            .setContentPositionMs { delegate.currentPosition }
+            .setContentPositionMs(contentPosition)
+            .apply {
+                if (pendingInternalPositionMs != C.TIME_UNSET) {
+                    setPositionDiscontinuity(Player.DISCONTINUITY_REASON_INTERNAL, pendingInternalPositionMs)
+                    pendingInternalPositionMs = C.TIME_UNSET
+                }
+            }
             .setContentBufferedPositionMs { delegate.bufferedPosition }
             .setTotalBufferedDurationMs { delegate.totalBufferedDuration }
             .build()
