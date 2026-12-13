@@ -2211,6 +2211,17 @@ object AudioCache {
             .filter { AutomixAnalysisSource.isCanonicalYouTubeRendition(uri.getQueryParameter("v"), it.key) }
             .sortedBy { it.key }.joinToString(";", transform = ::renditionSourceVersion)
 
+    /**
+     * Identity of the canonical renditions PCM is decoded from. Unlike [analysisSourceVersion]
+     * it does not move while a rendition is still downloading: appending bytes never changes
+     * PCM already decoded from bytes that were present. Only a removal or replacement (the
+     * epoch) or a different set of canonical renditions does. No network or file reads.
+     */
+    fun pcmSourceVersion(uri: Uri): String =
+        if (!::cache.isInitialized) "uninitialised" else renditionsOf(uri)
+            .filter { AutomixAnalysisSource.isCanonicalYouTubeRendition(uri.getQueryParameter("v"), it.key) }
+            .sortedBy { it.key }.joinToString(";") { "${it.key}:${observeBytes(it.key).epoch.get()}" }
+
     private val sourceRevisions = ConcurrentHashMap<String, CachedByteRevision>()
 
     private fun observeBytes(key: String): CachedByteRevision = sourceRevisions.computeIfAbsent(key) {

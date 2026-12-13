@@ -2321,7 +2321,10 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
     fun loopAssetVersion(trackId: String, uri: Uri): String? {
         if (LocalAudioSource.isLocal(uri)) return contentHashForUri(trackId, uri)?.let { "$uri|$it" }
         val source = analysisUriFor(trackId, uri) ?: uri
-        return cache.analysisSourceVersion(source).takeIf { it.isNotBlank() && it != "uninitialised" }
+        // PCM identity must not track download progress. The byte-snapshot version moved every
+        // few seconds while a streamed song cached, so prepared pairs read as "asset_changed",
+        // decoded overlaps were never cached, and prep looped between decoding and planning.
+        return cache.pcmSourceVersion(source).takeIf { it.isNotBlank() && it != "uninitialised" }
             ?.let { version -> "canonical:${source.getQueryParameter("v") ?: source}|$version" }
     }
 
