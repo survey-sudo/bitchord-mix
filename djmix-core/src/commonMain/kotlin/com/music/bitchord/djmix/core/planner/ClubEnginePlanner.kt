@@ -887,12 +887,11 @@ internal object ClubEnginePlanner {
                         .filter { eligibleOtherCue(it) && it <= fitLimit }
                 }
                 if (!relaxedAdmission) return resolved
-                return resolved.sortedWith(
-                    compareBy<Long> { cue ->
-                        TrackSignalOps.entryPreferencePenalty(incoming, cue, needsArrival) +
-                            TrackSignalOps.vocalEntryPenalty(incoming, cue)
-                    }.thenBy { it }
-                )
+                // Score each cue once; a comparator would re-run the structural-entry scan per comparison.
+                return resolved.map { cue ->
+                    cue to (TrackSignalOps.entryPreferencePenalty(incoming, cue, needsArrival) +
+                        TrackSignalOps.vocalEntryPenalty(incoming, cue))
+                }.sortedWith(compareBy<Pair<Long, Double>> { it.second }.thenBy { it.first }).map { it.first }
             }
 
             val energeticCues by lazy(LazyThreadSafetyMode.NONE) { cuesForExit(energeticExit = true) }
