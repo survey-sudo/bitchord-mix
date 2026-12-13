@@ -211,7 +211,8 @@ object AudioDecoder {
      * failures from clean EOF even when [MediaExtractor] swallows exceptions.
      */
     fun decodeTape(source: MediaDataSource, id: String, seconds: Double, abort: () -> Boolean,
-                   reset: () -> Unit, sink: (FloatArray, FloatArray, Int) -> Unit): Boolean {
+                   reset: () -> Unit, containerDuration: (Double) -> Unit,
+                   sink: (FloatArray, FloatArray, Int) -> Unit): Boolean {
         val tracked = TapeSourceTracker(source)
         val hint = seconds.takeIf { it.isFinite() && it > 0.0 } ?: Double.NaN
         val telemetry = DecodeTelemetry(id, "engine_tape", 0.0, hint)
@@ -245,13 +246,13 @@ object AudioDecoder {
                 right.clear()
             },
             ffmpeg = { attempt ->
-                decodeRawFfmpeg(tracked, 0.0, Double.POSITIVE_INFINITY, abort, attempt, { origin = it }) { buffer, channels, rate ->
+                decodeRawFfmpeg(tracked, 0.0, Double.POSITIVE_INFINITY, abort, attempt, { origin = it }, containerDuration) { buffer, channels, rate ->
                     toStereoFloat(buffer, channels, left, right)
                     emit(rate)
                 }
             },
             mediaCodec = { attempt ->
-                decodeRaw(tracked, 0.0, Double.POSITIVE_INFINITY, abort, attempt) { buffer, info, channels, rate ->
+                decodeRaw(tracked, 0.0, Double.POSITIVE_INFINITY, abort, attempt, containerDuration) { buffer, info, channels, rate ->
                     if (left.isEmpty() && first == null) origin = info.presentationTimeUs / 1_000_000.0
                     toStereo(buffer, info, channels, left, right)
                     emit(rate)
@@ -457,6 +458,7 @@ object AudioDecoder {
         endSeconds: Double,
         abort: () -> Boolean,
         attempt: DecodeTelemetry.Attempt,
+        containerDuration: ((Double) -> Unit)? = null,
         onBuffer: (ByteBuffer, MediaCodec.BufferInfo, Int, Int) -> Unit,
     ): Pair<Double, Double>? {
         if (endSeconds <= startSeconds) {
@@ -473,6 +475,10 @@ object AudioDecoder {
             } ?: run { attempt.reason = "no_audio_track"; return null }
             extractor.selectTrack(trackIndex)
             val format = extractor.getTrackFormat(trackIndex)
+            if (containerDuration != null && format.containsKey(MediaFormat.KEY_DURATION)) {
+                val us = format.getLong(MediaFormat.KEY_DURATION)
+                if (us > 0) containerDuration(us / 1_000_000.0)
+            }
             val mime = format.getString(MediaFormat.KEY_MIME) ?: run { attempt.reason = "missing_mime"; return null }
 
             val startUs = (startSeconds * 1_000_000).toLong()
@@ -656,6 +662,7 @@ object AudioDecoder {
         abort: () -> Boolean,
         attempt: DecodeTelemetry.Attempt,
         firstTimestamp: ((Double) -> Unit)? = null,
+        containerDuration: ((Double) -> Unit)? = null,
         onFloatBuffer: (ByteBuffer, Int, Int) -> Unit,
     ): Pair<Double, Double>? {
         if (endSeconds <= startSeconds) {
@@ -678,6 +685,10 @@ object AudioDecoder {
             } ?: run { attempt.reason = "no_audio_track"; return null }
             extractor.selectTrack(trackIndex)
             val format = extractor.getTrackFormat(trackIndex)
+            if (containerDuration != null && format.containsKey(MediaFormat.KEY_DURATION)) {
+                val us = format.getLong(MediaFormat.KEY_DURATION)
+                if (us > 0) containerDuration(us / 1_000_000.0)
+            }
             val mime = format.getString(MediaFormat.KEY_MIME) ?: run { attempt.reason = "missing_mime"; return null }
             if (!runCatching { FfmpegLibrary.supportsFormat(mime) }.getOrDefault(false)) {
                 attempt.outcome = "skipped"

@@ -93,7 +93,8 @@ internal class TapeStore(cache: File, private val analyzer: TrackAnalyzer) {
         var inputClosed = false
         try {
             // An extra MediaExtractor pass over a live source would open the network twice.
-            val hintSeconds = if (streaming) duration else AudioDecoder.containerDurationSeconds(input) ?: duration
+            var containerSeconds = if (streaming) null else AudioDecoder.containerDurationSeconds(input)
+            val hintSeconds = containerSeconds ?: duration
             val capacity = reserveCapacity(hintSeconds, streaming, target) ?: return null
             val expected = if (hintSeconds.isFinite() && hintSeconds > 0.0) (hintSeconds * TAPE_SAMPLE_RATE).toLong() else 0L
             if (abort()) return null
@@ -124,7 +125,7 @@ internal class TapeStore(cache: File, private val analyzer: TrackAnalyzer) {
                 check(handle != 0L)
                 written = 0L
                 pcm = writer()
-            }) { l, r, rate -> pcm.append(l, r, rate) }
+            }, containerDuration = { containerSeconds = it }) { l, r, rate -> pcm.append(l, r, rate) }
             if (!ok || overflowed || abort()) return null
             try {
                 pcm.finish()
@@ -137,7 +138,11 @@ internal class TapeStore(cache: File, private val analyzer: TrackAnalyzer) {
             inputClosed = true
             input.close()
             val readFailed = (input as? TapeReadStatus)?.readFailure != null
-            if (readFailed || overflowed || written <= 0 || abort() ||
+            if (!validTapeLength(written, containerSeconds, duration)) {
+                android.util.Log.w("BitChordEngine", "short_tape frames=$written container=$containerSeconds hint=$duration")
+                return null
+            }
+            if (readFailed || overflowed || abort() ||
                 (!streaming && !analyzer.assetVersionStillMatches(id, tapeInput)) ||
                 !NativeEngine.tapeFinish(handle, written)
             ) return null
@@ -280,6 +285,16 @@ internal const val TAPE_HEADER_BYTES = 4096L
 internal const val TAPE_FRAME_BYTES = 8L
 internal const val TAPE_CACHE_CAP_BYTES = 600_000_000L
 internal const val TAPE_LIVE_PREFIX = "live-"
+
+/** A positive sample rate is not proof that the extractor reached the real end.
+ * Allow 250 ms of container padding. When only a queue hint exists, reject gross
+ * truncation but tolerate ordinary metadata drift. Never cap longer decodes. */
+internal fun validTapeLength(frames: Long, containerSeconds: Double?, hintSeconds: Double): Boolean {
+    if (frames <= 0) return false
+    val exact = containerSeconds?.takeIf { it.isFinite() && it > 0.0 }
+    if (exact != null) return frames >= (exact * TAPE_SAMPLE_RATE).toLong() - 12000L
+    return !hintSeconds.isFinite() || hintSeconds <= 0.0 || frames >= (hintSeconds * 0.9 * TAPE_SAMPLE_RATE).toLong()
+}
 
 internal class TapeOverflowException : RuntimeException("Tape capacity exceeded")
 

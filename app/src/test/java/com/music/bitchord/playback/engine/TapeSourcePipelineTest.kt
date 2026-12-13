@@ -149,6 +149,19 @@ class TapeSourcePipelineTest {
         assertNull(planTapeCapacityFrames(Double.POSITIVE_INFINITY, streaming = true, availableBytes = TAPE_CACHE_CAP_BYTES))
     }
 
+    @Test fun aCleanEarlyDecoderEofIsNotProofOfACompleteTrack() {
+        val short = 14_400L * 48
+        val full = 153L * 48000
+        assertFalse(validTapeLength(short, 153.0, 14.4))
+        assertFalse(validTapeLength(short, null, 153.0))
+        assertFalse(validTapeLength(full - 12001, 153.0, 0.0))
+        assertTrue(validTapeLength(full - 12000, 153.0, 200.0))
+        assertTrue(validTapeLength(full, null, 155.0))
+        assertTrue(validTapeLength(full, 153.0, 10.0))
+        assertTrue(validTapeLength(full, null, Double.NaN))
+        assertFalse(validTapeLength(0L, null, 0.0))
+    }
+
     @Test fun runTapeDecodeRejectsSwallowedIoFailureAndSkipsMediaCodecFallback() {
         var readFailed = true
         var resets = 0
