@@ -8,6 +8,7 @@ import androidx.media3.common.Timeline
 import androidx.media3.exoplayer.ExoPlayer
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.settings.TrackAnalysisState
+import com.music.bitchord.playback.loopmix.LoopMixPort
 import com.music.bitchord.playback.smart.EnergySample
 import com.music.bitchord.playback.smart.TrackAnalysis
 import com.music.bitchord.playback.smart.TransitionEvidenceCache
@@ -108,6 +109,42 @@ class AutomixReplanLifecycleTest {
         r.assertOriginalTicker()
     }
 
+    @Test
+    fun onlyTheCorrectiveSeekIsSuppressedWhenTheListenerScrubsImmediatelyAfterIt() = withRig { r ->
+        r.start()
+        val deck = r.activeDeck
+        val epoch = r.get("scrubEpoch") as Long
+        // Delivery of the seek callback can lag transport cleanup. Use a real
+        // completed arm and the real player listener, without advancing time.
+        val port = LoopMixPort()
+        deck.loopPort = port
+        val recovery = LoopMixPort.InArm(18_000_000L, startOnFirstFrame = true)
+        port.armIncoming(recovery)
+        assertTrue(port.completeIncomingHandover(recovery))
+        deck.player.seekTo(18_000L)
+        assertSame(recovery, port.incomingHandover)
+        assertEquals(epoch, r.get("scrubEpoch"))
+
+        deck.player.pause()
+        deck.player.seekTo(0L)
+        assertNull(port.incomingHandover)
+        assertEquals(epoch + 1, r.get("scrubEpoch"))
+        assertEquals(0L, deck.position)
+        assertFalse(deck.playWhenReady)
+        deck.player.play()
+
+        // As in the IDLE scrub case above, the local SystemClock stays at
+        // zero. Exercise the normal near-end bypass on both subsequent pairs.
+        for ((outId, inId) in listOf("A" to "B", "B" to "C")) {
+            r.activeDeck.position = DURATION_MS - 5_000L
+            r.pulse()
+            r.assertPlannedPair(outId, inId, allowArmed = true)
+            r.completePlannedTransition(outId, inId)
+        }
+        assertEquals(listOf("A->B", "B->C"), r.handoffs)
+        r.assertOriginalTicker()
+    }
+
     private class Rig(val scheduler: TestCoroutineScheduler) : AutoCloseable {
         private val failures = Collections.synchronizedList(mutableListOf<Throwable>())
         private val scope = CoroutineScope(
@@ -131,6 +168,7 @@ class AutomixReplanLifecycleTest {
             scope = scope,
             active = { activeDeck.player },
             standby = { spareDeck.player },
+            loopPortOf = { if (it === activeDeck.player) activeDeck.loopPort else spareDeck.loopPort },
             onHandoff = { outgoing, incoming ->
                 assertSame(activeDeck.player, outgoing)
                 assertSame(spareDeck.player, incoming)
@@ -254,6 +292,7 @@ class AutomixReplanLifecycleTest {
         var position: Long = 0L,
         var playWhenReady: Boolean = false,
     ) {
+        var loopPort: LoopMixPort? = null
         val items = initialItems.toMutableList()
         private var index = if (items.isEmpty()) C.INDEX_UNSET else 0
         private var state = if (items.isEmpty()) Player.STATE_IDLE else Player.STATE_READY

@@ -102,8 +102,6 @@ internal interface LoopDriverHost {
     var handoverExpectedMs: Long
     var handoverHeardMs: Long
     var handoverTargetMs: Long
-    var internalHandoverSeek: Boolean
-    var suppressScrubUntilMs: Long
     var inFallbackReplan: Boolean
     var routingFallback: Boolean
     var tailLoopSession: LoopMixSession?

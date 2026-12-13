@@ -3,6 +3,7 @@
 > Documentation status: historical tuning reference. A symptom-to-knob entry is
 > not an approved fix for a new report. Establish the failure class and check
 > protected behaviours; see ../../AGENTS.md.
+> **Superseded for planner/execution direction (2026-12-12):** See [`/home/boxes/handoff/automix-mixer-is-the-player-spec-20261212.md`](/home/boxes/handoff/automix-mixer-is-the-player-spec-20261212.md) (§3–§4) and current `ship-integration` source.
 
 Find the symptom, turn the named knob. After any tuning change, re-run the `djmix-core` tests and the
 audition (`tools/audition/audition_render.py`) — tuning is verified by [QUALITY.md](QUALITY.md) gates,

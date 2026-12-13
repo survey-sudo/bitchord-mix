@@ -1,4 +1,7 @@
 # ADR 0012 — Shared production geometry, not a second audition materializer
+
+> Historical AE3 record; for current engine and audition direction, see [`/home/boxes/handoff/automix-mixer-is-the-player-spec-20261212.md`](/home/boxes/handoff/automix-mixer-is-the-player-spec-20261212.md) (§2.11, §4).
+
 Status: accepted; extraction follows the current frozen R2 review and validation gates.
 Context: headless audition duplicates geometry, while recompiling app/shared sources creates conflicting ownership.
 Decision: use existing `:shared` as the temporary pure production geometry owner; add only `:shared → :djmix-core`.

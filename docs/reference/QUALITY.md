@@ -3,6 +3,7 @@
 > Documentation status: historical quality-system design, not a record that every
 > corpus, listening, soak, or device gate below ran. See ../../AGENTS.md before
 > citing acceptance.
+> **Superseded for release/verification rules (2026-12-12):** See [`/home/boxes/handoff/automix-mixer-is-the-player-spec-20261212.md`](/home/boxes/handoff/automix-mixer-is-the-player-spec-20261212.md) (§2.11, §4–§5) and `../../AGENTS.md` ("Tests are guardrails, not the product"; M6 runs use volume 1 with screen on).
 
 How we know AE3 is good: corpus + objective gates (`tools/mixq`), listening gate (`tools/audition`),
 performance macrobenchmarks, the 2-hour soak, and CI synthetic gates. Spec: Part B6.

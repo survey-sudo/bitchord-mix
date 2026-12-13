@@ -155,11 +155,15 @@ class LoopMixPort {
         completedIncomingHandover.compareAndSet(expected, null)
     }
 
-    /** A completed transfer is still owned by its occurrence, even after the controller is idle. */
-    internal fun onIncomingSeek(positionUs: Long, sameOccurrence: Boolean) {
-        val arm = incomingHandover ?: return
-        if (sameOccurrence && arm.acceptRecoverySeek(positionUs)) return
+    /**
+     * True only for the one corrective seek issued for this occurrence. The
+     * controller and the sink must agree even if transport has already settled.
+     */
+    internal fun onIncomingSeek(positionUs: Long, sameOccurrence: Boolean): Boolean {
+        val arm = incomingHandover ?: return false
+        if (sameOccurrence && arm.acceptRecoverySeek(positionUs)) return true
         cancelCompletedIncomingHandover()
+        return false
     }
 
     internal fun cancelCompletedIncomingHandover() {

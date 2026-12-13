@@ -3,6 +3,7 @@
 > Documentation status: historical release reference. Its vc94/vc95 versioning
 > examples and old checklist do not authorize a new release. Check current
 > `build.gradle.kts` and ../../AGENTS.md.
+> **Superseded for current release plan (2026-12-12):** See [`/home/boxes/handoff/automix-mixer-is-the-player-spec-20261212.md`](/home/boxes/handoff/automix-mixer-is-the-player-spec-20261212.md) (§4–§5) and `../../AGENTS.md`; `build.gradle.kts` on `ship-integration` is `1.10.1-mix+39` / versionCode `134`.
 
 Release pipeline, versioning, signing, and rollback. Spec: Part B11, checklist C3, ADR 0004.
 

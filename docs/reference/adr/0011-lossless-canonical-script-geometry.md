@@ -1,5 +1,7 @@
 # Freeze lossless renderer geometry in TransitionScript v1
 
+> Superseded as an active release gate by [`/home/boxes/handoff/automix-mixer-is-the-player-spec-20261212.md`](/home/boxes/handoff/automix-mixer-is-the-player-spec-20261212.md) (`1.10-djmix53`/95 is historical).
+
 Status: accepted for implementation before the first accepted AE3 release.
 Context: draft schema 1 cannot represent the live renderer's two exact deck setups.
 Decision: complete unreleased schema 1; retain AE 3.0.0 and release 1.10-djmix53/versionCode 95.
