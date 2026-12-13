@@ -218,7 +218,11 @@ internal class EnginePlayer(
     private var holding = false
     private var holdUntil = 0L
     private fun syncPlay() {
-        if (play && state == Player.STATE_READY && !focus.acquire()) play = false
+        if (play && state == Player.STATE_READY && !focus.acquire()) {
+            play = false
+            intentReason = Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS
+            log("FOCUS_DENIED")
+        }
         output?.playing = play && (state == Player.STATE_READY || holding)
     }
     private fun hold(token: Long) {

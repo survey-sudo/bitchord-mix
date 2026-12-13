@@ -2171,6 +2171,8 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         return sourceAnalysisUris[trackId] ?: playbackUri
     }
 
+    // Tapes alone opt into the MediaStore version. Do not widen loopAssetVersion:
+    // that changes analysis restoration and P4 planner/stem eligibility.
     private fun tapeAssetVersionFor(
         trackId: String,
         resolvedUri: Uri,
@@ -2311,12 +2313,6 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         provisionalKey = sourceProvisionalKeys[trackId],
         hasCanonicalSourceMatch = sourceAnalysisUris.containsKey(trackId),
     )
-
-    // Only engine inputs opt into MediaStore metadata. Enabling new PCM keys for
-    // legacy mixes would change planner eligibility and restored analyses on P4.
-    internal fun tapeAssetVersion(trackId: String, uri: Uri): String? =
-        if (LocalAudioSource.isLocal(uri)) contentHashForUri(trackId, uri, forTape = true)?.let { "$uri|$it" }
-        else loopAssetVersion(trackId, uri)
 
     fun loopAssetVersion(trackId: String, uri: Uri): String? {
         if (LocalAudioSource.isLocal(uri)) return contentHashForUri(trackId, uri)?.let { "$uri|$it" }
