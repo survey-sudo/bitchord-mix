@@ -8,6 +8,7 @@ import com.music.bitchord.djmix.core.contracts.BlendTempoClock
 import com.music.bitchord.djmix.core.contracts.DeckStemRequirement
 import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.DjArchetypeFamily
+import com.music.bitchord.djmix.core.contracts.DjLevel
 import com.music.bitchord.djmix.core.contracts.DjPhraseRole
 import com.music.bitchord.djmix.core.contracts.DjTechnique
 import com.music.bitchord.djmix.core.contracts.InstrumentalBedCarry
