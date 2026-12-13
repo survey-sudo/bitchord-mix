@@ -183,12 +183,14 @@ internal class EnginePlayer(
         return "queued ${file.path} f32le 48000 stereo"
     }
 
-    private suspend fun decode(entry: Entry, token: Long, gen: Long? = null): Tape? = withContext(decode) {
+    private suspend fun decode(
+        entry: Entry, token: Long, gen: Long? = null, startFrame: Long = 0, ready: ((Tape) -> Unit)? = null,
+    ): Tape? = withContext(decode) {
         val item = entry.item
         val uri = item.localConfiguration?.uri ?: return@withContext null
         val duration = tapeDurationSeconds(item)
         withContext(Dispatchers.Main) { analyzer.request(item.mediaId, uri, duration) }
-        runCatching { store.get(item.mediaId, uri, duration) {
+        runCatching { store.get(item.mediaId, uri, duration, startFrame, ready) {
             epoch != token || (gen != null && gen != generation)
         } }.onFailure { android.util.Log.w("Engine", "Tape ${item.mediaId}", it) }.getOrNull()
     }
@@ -213,10 +215,16 @@ internal class EnginePlayer(
             // A burst of scrubs leaves only its newest target eligible for delivery.
             yield()
             if (epoch != token) return@launch
-            val tape = decode(entry, token)
+            val requested = (exactFrame ?: (targetMs * 48)).coerceAtLeast(0)
+            val playable = CompletableDeferred<Tape?>()
+            val completed = async {
+                decode(entry, token, startFrame = requested, ready = { playable.complete(it) })
+                    .also { playable.complete(it) } // cache hit, short track, or failure
+            }
+            val tape = playable.await()
             if (epoch != token) return@launch
             if (tape == null) { holding = false; log("TAPE_STARVED", "active"); fallback(index, targetMs, entry.item.mediaId); return@launch }
-            val frame = (exactFrame ?: (targetMs * 48)).coerceIn(0, tape.frames)
+            val frame = requested.coerceAtMost(tape.frames)
             val start = runCatching {
                 withContext(serial) {
                     if (epoch != token) return@withContext -1L
@@ -229,7 +237,6 @@ internal class EnginePlayer(
             }.getOrElse { log("ENGINE_ERROR", it.toString()); -1L }
             if (epoch != token) return@launch
             if (start < 0) { holding = false; fallback(index, targetMs, entry.item.mediaId); return@launch }
-            active = tape
             entry.frames = tape.frames
             base = start - frame
             since = start
@@ -239,6 +246,18 @@ internal class EnginePlayer(
             syncPlay()
             invalidateState()
             log(if (skip) "USER_SKIP" else "USER_SEEK", "source=$frame")
+            // The deck plays the shared mapping while its producer finishes. Keep the
+            // planner away from partial spans; its planar reads require complete coverage.
+            val finalTape = completed.await()
+            if (epoch != token) return@launch
+            if (finalTape == null) {
+                log("TAPE_STARVED", "decode failed after start")
+                fallback(index, position(), entry.item.mediaId)
+                return@launch
+            }
+            active = finalTape
+            entry.frames = finalTape.frames
+            invalidateState()
             stage()
         }
     }
