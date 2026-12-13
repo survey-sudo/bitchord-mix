@@ -52,6 +52,12 @@ import kotlin.math.roundToInt
  * and the caller falls back to no analysis, which the transition policy
  * already handles as its bottom rung.
  */
+/** Optional IO/interruption status on a [MediaDataSource], so whole-tape decodes can
+ * distinguish a swallowed read failure from clean EOF. */
+internal interface TapeReadStatus {
+    val readFailure: Throwable?
+}
+
 object AudioDecoder {
     /**
      * A view of [source] that survives [MediaExtractor.release].
@@ -67,6 +73,30 @@ object AudioDecoder {
         override fun getSize(): Long = source.size
         override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int =
             source.readAt(position, buffer, offset, size)
+        override fun close() = Unit
+    }
+
+    /** Survives [MediaExtractor.release] and latches any read/size exception even if
+     * native MediaExtractor swallows it and surfaces -1 as end of stream. */
+    private class TapeSourceTracker(private val source: MediaDataSource) : MediaDataSource() {
+        @Volatile private var thrown: Throwable? = null
+
+        fun readFailure(): Throwable? = thrown ?: (source as? TapeReadStatus)?.readFailure
+
+        override fun getSize(): Long = try {
+            source.size
+        } catch (error: Throwable) {
+            if (thrown == null) thrown = error
+            throw error
+        }
+
+        override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int = try {
+            source.readAt(position, buffer, offset, size)
+        } catch (error: Throwable) {
+            if (thrown == null) thrown = error
+            throw error
+        }
+
         override fun close() = Unit
     }
 
@@ -175,9 +205,16 @@ object AudioDecoder {
      * information it uses to tell a centred vocal from the instruments
      * around it.
      */
+    /**
+     * Decodes a whole tape from track origin to true EOF (duration metadata is only a
+     * telemetry hint, never an artificial cutoff). Distinguishes IO/interrupted read
+     * failures from clean EOF even when [MediaExtractor] swallows exceptions.
+     */
     fun decodeTape(source: MediaDataSource, id: String, seconds: Double, abort: () -> Boolean,
                    reset: () -> Unit, sink: (FloatArray, FloatArray, Int) -> Unit): Boolean {
-        val telemetry = DecodeTelemetry(id, "engine_tape", 0.0, seconds)
+        val tracked = TapeSourceTracker(source)
+        val hint = seconds.takeIf { it.isFinite() && it > 0.0 } ?: Double.NaN
+        val telemetry = DecodeTelemetry(id, "engine_tape", 0.0, hint)
         val left = ArrayList<FloatArray>()
         val right = ArrayList<FloatArray>()
         var first: Double? = null
@@ -196,32 +233,66 @@ object AudioDecoder {
             left.clear()
             right.clear()
         }
-        try {
-            var attempt = telemetry.begin("ffmpeg", "preferred")
-            try {
-                decodeRawFfmpeg(source, 0.0, seconds + 1, abort, attempt, { origin = it }) { buffer, channels, rate ->
-                    toStereoFloat(buffer, channels, left, right)
-                    emit(rate)
-                }
-            } finally { telemetry.ended(attempt) } ?: run {
-                if (abort()) return false
+        return runTapeDecode(
+            abort = abort,
+            readFailed = { tracked.readFailure() != null },
+            telemetry = telemetry,
+            hasOutput = { first != null },
+            reset = {
                 reset()
                 first = null
                 left.clear()
                 right.clear()
+            },
+            ffmpeg = { attempt ->
+                decodeRawFfmpeg(tracked, 0.0, Double.POSITIVE_INFINITY, abort, attempt, { origin = it }) { buffer, channels, rate ->
+                    toStereoFloat(buffer, channels, left, right)
+                    emit(rate)
+                }
+            },
+            mediaCodec = { attempt ->
+                decodeRaw(tracked, 0.0, Double.POSITIVE_INFINITY, abort, attempt) { buffer, info, channels, rate ->
+                    if (left.isEmpty() && first == null) origin = info.presentationTimeUs / 1_000_000.0
+                    toStereo(buffer, info, channels, left, right)
+                    emit(rate)
+                }
+            },
+        )
+    }
+
+    /** Shared fallback, EOF and read-failure verdict for production and focused JVM tests. */
+    internal fun runTapeDecode(
+        abort: () -> Boolean,
+        readFailed: () -> Boolean,
+        telemetry: DecodeTelemetry,
+        hasOutput: () -> Boolean,
+        reset: () -> Unit,
+        ffmpeg: (DecodeTelemetry.Attempt) -> Pair<Double, Double>?,
+        mediaCodec: (DecodeTelemetry.Attempt) -> Pair<Double, Double>?,
+    ): Boolean {
+        try {
+            var attempt = telemetry.begin("ffmpeg", "preferred")
+            val decoded = try {
+                ffmpeg(attempt)
+            } finally {
+                telemetry.ended(attempt)
+            } ?: run {
+                if (abort() || readFailed() || Thread.currentThread().isInterrupted) return false
+                reset()
                 attempt = telemetry.begin("mediacodec", "ffmpeg_${attempt.reason}")
                 try {
-                    decodeRaw(source, 0.0, seconds + 1, abort, attempt) { buffer, info, channels, rate ->
-                        if (left.isEmpty() && first == null) origin = info.presentationTimeUs / 1_000_000.0
-                        toStereo(buffer, info, channels, left, right)
-                        emit(rate)
-                    }
-                } finally { telemetry.ended(attempt) }
+                    mediaCodec(attempt)
+                } finally {
+                    telemetry.ended(attempt)
+                }
             } ?: return false
+            if (readFailed() || abort() || Thread.currentThread().isInterrupted) return false
             telemetry.selected(attempt)
             telemetry.returnedPcm()
-            return first != null && !abort()
-        } finally { telemetry.finish() }
+            return hasOutput() && decoded.first > 0.0
+        } finally {
+            telemetry.finish()
+        }
     }
 
     fun decodeRegionStereo(
@@ -405,7 +476,7 @@ object AudioDecoder {
             val mime = format.getString(MediaFormat.KEY_MIME) ?: run { attempt.reason = "missing_mime"; return null }
 
             val startUs = (startSeconds * 1_000_000).toLong()
-            val endUs = (endSeconds * 1_000_000).toLong()
+            val endUs = if (endSeconds.isFinite()) (endSeconds * 1_000_000).toLong() else Long.MAX_VALUE
             extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
 
             codec = runCatching { MediaCodec.createDecoderByType(mime) }
@@ -648,7 +719,7 @@ object AudioDecoder {
                 .build()
 
             val startUs = (startSeconds * 1_000_000).toLong()
-            val endUs = (endSeconds * 1_000_000).toLong()
+            val endUs = if (endSeconds.isFinite()) (endSeconds * 1_000_000).toLong() else Long.MAX_VALUE
             extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
 
             decoder = FfmpegAudioDecoder(media3Format, 8, 8, maxInput, /* outputFloat = */ true)

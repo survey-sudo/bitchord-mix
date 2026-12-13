@@ -5,15 +5,25 @@ import androidx.media3.common.MediaItem
 import com.music.bitchord.playback.loopmix.LoopRegion
 import com.music.bitchord.playback.smart.AudioDecoder
 import com.music.bitchord.playback.smart.MelSpectrogram
+import com.music.bitchord.playback.smart.TapeReadStatus
 import com.music.bitchord.playback.smart.TrackAnalyzer
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.ByteOrder
 import java.nio.channels.FileChannel
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToInt
 
-internal data class Tape(val id: String, val path: String, val asset: String, val frames: Long) {
+internal data class Tape(
+    val id: String,
+    val path: String,
+    val asset: String,
+    val frames: Long,
+    val sourceKey: String = "",
+    val sourceHash: String? = null,
+    val canonical: Boolean = true,
+) {
     val seconds get() = frames / 48000.0
 
     // Only the existing installer/acoustic verifier needs planar arrays. Playback
@@ -34,7 +44,8 @@ internal data class Tape(val id: String, val path: String, val asset: String, va
  * take shared flock leases; the evictor must acquire an exclusive lease before unlink. */
 internal class TapeStore(cache: File, private val analyzer: TrackAnalyzer) {
     private val dir = File(cache, "automix/tapes")
-    private val cap = 600_000_000L
+    private val cap = TAPE_CACHE_CAP_BYTES
+    private val completedPaths = ConcurrentHashMap<String, String>()
 
     fun get(
         id: String, uri: Uri, duration: Double, startFrame: Long,
@@ -42,91 +53,150 @@ internal class TapeStore(cache: File, private val analyzer: TrackAnalyzer) {
     ): Tape? {
         if (abort()) return null
         sweepPartials(dir)
-        val (copy, asset, streaming) = analyzer.tapeInput(id, uri, duration, abort) ?: return null
-        val key = MessageDigest.getInstance("SHA-256").digest("v1:AudioDecoder1:48000:$id:$asset:${copy.key}".toByteArray())
+        reapEphemeralTapes(dir, completedPaths, NativeEngine::tapeComplete, NativeEngine::tapeReap, NativeEngine::evict)
+        val tapeInput = analyzer.tapeInput(id, uri, duration, abort) ?: return null
+        val (copy, asset, streaming) = tapeInput
         dir.mkdirs()
+
+        val key = tapeKeyBytes(id, asset, copy.key)
+        val keyHex = tapeKeyHex(key)
         // The path is also the deck identity. Do not rename or truncate a published mapping.
-        val target = File(dir, key.joinToString("") { "%02x".format(it) } + ".pcm")
-        val path = target.path
-        if (target.exists()) {
-            val complete = NativeEngine.tapeComplete(path)
-            if (complete > 0) {
-                target.setLastModified(System.currentTimeMillis())
-                return Tape(id, path, asset, complete)
+        val target = if (streaming) File(dir, "$TAPE_LIVE_PREFIX$keyHex.pcm") else File(dir, "$keyHex.pcm")
+        if (!streaming) {
+            if (target.exists()) {
+                val complete = NativeEngine.tapeComplete(target.path)
+                if (complete > 0) {
+                    target.setLastModified(System.currentTimeMillis())
+                    return Tape(id, target.path, asset, complete, copy.key, tapeInput.sourceHash, tapeInput.canonical)
+                }
+                if (!NativeEngine.tapeReap(target.path)) return null
             }
-            if (!NativeEngine.tapeReap(path)) return null
+            completedPaths[keyHex]?.let { aliasPath ->
+                val alias = File(aliasPath)
+                val complete = if (alias.exists()) NativeEngine.tapeComplete(alias.path) else 0L
+                if (complete > 0) {
+                    alias.setLastModified(System.currentTimeMillis())
+                    return Tape(id, alias.path, asset, complete, copy.key, tapeInput.sourceHash, tapeInput.canonical)
+                }
+                completedPaths.remove(keyHex, aliasPath)
+            }
         }
+
+        val path = target.path
         val input = copy.open() ?: return null
-        return input.use {
+        var handle = 0L
+        var keep = false
+        var published = false
+        var written = 0L
+        var overflowed = false
+        var inputClosed = false
+        try {
             // An extra MediaExtractor pass over a live source would open the network twice.
-            val seconds = if (streaming && duration > 0) duration else AudioDecoder.containerDurationSeconds(input) ?: duration
-            if (!seconds.isFinite() || seconds <= 0 || seconds > cap / 384000.0) return null
-            val expected = (seconds * 48000).toLong()
-            // decodeTape asks for one second beyond the container length. Reserve that
-            // space plus a packet of headroom; this is a mapping limit, not a sparse file.
-            val capacity = expected + 96000L
-            if (abort() || !reserve(4096 + capacity * 8, target)) return null
-            var handle = NativeEngine.tapeCreate(path, capacity, key)
+            val hintSeconds = if (streaming) duration else AudioDecoder.containerDurationSeconds(input) ?: duration
+            val capacity = reserveCapacity(hintSeconds, streaming, target) ?: return null
+            val expected = if (hintSeconds.isFinite() && hintSeconds > 0.0) (hintSeconds * TAPE_SAMPLE_RATE).toLong() else 0L
+            if (abort()) return null
+            handle = NativeEngine.tapeCreate(path, capacity, key)
             if (handle == 0L) return null
-            var keep = false
-            var published = false
-            var written = 0L
+            val decodeAbort = { abort() || overflowed }
             fun writer() = TapePcmWriter { stereo ->
                 val n = stereo.size / 2
-                check(NativeEngine.tapeAppend(handle, stereo, n))
+                if (n <= 0) return@TapePcmWriter
+                if (overflowed || n.toLong() > capacity - written || !NativeEngine.tapeAppend(handle, stereo, n)) {
+                    overflowed = true
+                    throw TapeOverflowException()
+                }
                 written += n
-                if (!published && ready != null && written - startFrame >= 24000 && !abort()) {
+                if (!published && ready != null && written - startFrame >= 24000 && !decodeAbort()) {
                     published = true
-                    ready(Tape(id, path, asset, maxOf(expected, written)))
+                    ready(Tape(id, path, asset, maxOf(expected, written), copy.key, tapeInput.sourceHash, tapeInput.canonical))
                 }
             }
+            var pcm = writer()
+            val ok = AudioDecoder.decodeTape(input, id, hintSeconds, decodeAbort, {
+                // A second decoder can have different timestamps/samples. Never splice
+                // it onto a prefix already delivered to the speakers.
+                check(!published) { "decoder changed after tape publication" }
+                NativeEngine.tapeClose(handle, false)
+                handle = 0L
+                handle = NativeEngine.tapeCreate(path, capacity, key)
+                check(handle != 0L)
+                written = 0L
+                pcm = writer()
+            }) { l, r, rate -> pcm.append(l, r, rate) }
+            if (!ok || overflowed || abort()) return null
             try {
-                var pcm = writer()
-                val ok = AudioDecoder.decodeTape(input, id, seconds, abort, {
-                    // A second decoder can have different timestamps/samples. Never splice
-                    // it onto a prefix already delivered to the speakers.
-                    check(!published) { "decoder changed after tape publication" }
-                    NativeEngine.tapeClose(handle, false)
-                    handle = 0L
-                    handle = NativeEngine.tapeCreate(path, capacity, key)
-                    check(handle != 0L)
-                    written = 0L
-                    pcm = writer()
-                }) { l, r, rate -> pcm.append(l, r, rate) }
-                if (!ok || abort()) return null
                 pcm.finish()
-                if (written <= 0 || written < expected - 12000 || abort() ||
-                    (!streaming && analyzer.tapeAssetVersion(id, uri) != asset) || !NativeEngine.tapeFinish(handle, written)) return null
-                keep = true
-                Tape(id, path, asset, written)
-            } finally {
-                if (handle != 0L) NativeEngine.tapeClose(handle, keep)
+            } catch (_: TapeOverflowException) {
+                overflowed = true
+                return null
             }
+            // Close before inspecting cache completion so CacheDataSource commits its final
+            // span and content length, then verify no IO/interrupted failure occurred.
+            inputClosed = true
+            input.close()
+            val readFailed = (input as? TapeReadStatus)?.readFailure != null
+            if (readFailed || overflowed || written <= 0 || abort() ||
+                (!streaming && !analyzer.assetVersionStillMatches(id, tapeInput)) ||
+                !NativeEngine.tapeFinish(handle, written)
+            ) return null
+            keep = true
+            // Release writer lease before promoting an unpublished live file.
+            NativeEngine.tapeClose(handle, true)
+            handle = 0L
+            if (!streaming) {
+                return Tape(id, path, asset, written, copy.key, tapeInput.sourceHash, tapeInput.canonical)
+            }
+            val finalized = finalizeLiveTape(
+                dir = dir,
+                id = id,
+                copyKey = copy.key,
+                ephemeralFile = target,
+                ephemeralAsset = asset,
+                written = written,
+                published = published,
+                stableIdentity = analyzer.completedTapeIdentity(id, tapeInput),
+                completedPaths = completedPaths,
+                tapeComplete = NativeEngine::tapeComplete,
+                tapeReap = NativeEngine::tapeReap,
+                evict = NativeEngine::evict,
+            )
+            return Tape(id, finalized.path, finalized.asset, finalized.frames, copy.key, finalized.sourceHash, tapeInput.canonical)
+        } finally {
+            if (!inputClosed) runCatching { input.close() }
+            if (handle != 0L) NativeEngine.tapeClose(handle, keep)
         }
     }
 
     private companion object {
         private var swept = false
 
-        /** First use in this process: no decode of ours can be running yet, so every `.part` is
-         * left over from a crash and would otherwise count against the cap forever. */
+        /** First use in this process: no decode of ours can be running yet, so every `.part`
+         * and prior-process `live-*.pcm` is orphaned and would otherwise count against the cap. */
         @Synchronized fun sweepPartials(dir: File) {
             if (swept) return
             swept = true
-            dir.listFiles { file -> file.extension == "part" }?.forEach { it.delete() }
+            dir.listFiles { file ->
+                file.extension == "part" || (file.name.startsWith(TAPE_LIVE_PREFIX) && file.extension == "pcm")
+            }?.forEach { it.delete() }
         }
     }
 
-    private fun reserve(bytes: Long, temp: File): Boolean {
-        if (bytes > cap) return false
-        val files = dir.listFiles().orEmpty().filter { it != temp }.sortedBy { it.lastModified() }
+    private fun reserveCapacity(hintSeconds: Double, streaming: Boolean, exclude: File): Long? {
+        val desiredCap = planTapeCapacityFrames(hintSeconds, streaming, cap, cap) ?: return null
+        val desiredBytes = TAPE_HEADER_BYTES + desiredCap * TAPE_FRAME_BYTES
+        val files = dir.listFiles().orEmpty().filter { it != exclude }.sortedBy { it.lastModified() }
         var used = files.sumOf { it.length() }
         for (file in files) {
-            if (used + bytes <= cap) break
+            if (used + desiredBytes <= cap) break
             val size = file.length()
-            if (file.extension == "pcm" && NativeEngine.evict(file.path)) used -= size
+            if (file.extension == "pcm" && NativeEngine.evict(file.path)) {
+                used -= size
+                completedPaths.entries.removeIf { it.value == file.path }
+            }
         }
-        return used + bytes <= cap
+        val available = (cap - used).coerceAtLeast(0L)
+        return planTapeCapacityFrames(hintSeconds, streaming, available, cap)
     }
 
 }
@@ -200,6 +270,126 @@ internal fun tapeDurationSeconds(item: MediaItem): Double {
 /** No network access during entry checks. Cached and local sources remain preferred. */
 internal fun TrackAnalyzer.tapeRefusal(item: MediaItem): String? {
     val uri = item.localConfiguration?.uri ?: return "no_uri"
-    if (tapeInput(item.mediaId, uri, tapeDurationSeconds(item)) == null) return "no_playable_source"
+    if (tapeInput(item.mediaId, uri, tapeDurationSeconds(item), forPreflight = true) == null) return "no_playable_source"
     return null
+}
+
+internal const val TAPE_SAMPLE_RATE = 48_000L
+internal const val TAPE_HEADER_BYTES = 4096L
+internal const val TAPE_FRAME_BYTES = 8L
+internal const val TAPE_CACHE_CAP_BYTES = 600_000_000L
+internal const val TAPE_LIVE_PREFIX = "live-"
+
+internal class TapeOverflowException : RuntimeException("Tape capacity exceeded")
+
+internal fun tapeKeyBytes(id: String, asset: String, copyKey: String): ByteArray =
+    MessageDigest.getInstance("SHA-256")
+        .digest("v1:AudioDecoder1:48000:$id:$asset:$copyKey".toByteArray())
+
+internal fun tapeKeyHex(key: ByteArray): String = key.joinToString("") { "%02x".format(it) }
+
+/**
+ * Computes a bounded non-sparse capacity for a tape decode within [capBytes].
+ * Duration metadata is only a hint: reserves headroom beyond the hint (or a bounded
+ * default when missing) clamped to [availableBytes] after LRU eviction of unlocked tapes.
+ */
+internal fun planTapeCapacityFrames(
+    hintSeconds: Double,
+    streaming: Boolean,
+    availableBytes: Long,
+    capBytes: Long = TAPE_CACHE_CAP_BYTES,
+): Long? {
+    if (hintSeconds.isInfinite()) return null
+    val maxCapFrames = ((capBytes - TAPE_HEADER_BYTES) / TAPE_FRAME_BYTES).coerceAtLeast(0L)
+    val maxAvailFrames = (minOf(availableBytes, capBytes) - TAPE_HEADER_BYTES) / TAPE_FRAME_BYTES
+    if (maxAvailFrames <= 0L) return null
+    val validHint = hintSeconds.isFinite() && hintSeconds > 0.0
+    val desiredFrames: Long
+    val minFrames: Long
+    if (validHint) {
+        val hintFramesDouble = hintSeconds * TAPE_SAMPLE_RATE
+        if (!hintFramesDouble.isFinite() || hintFramesDouble > maxCapFrames.toDouble()) return null
+        val hintFrames = hintFramesDouble.toLong().coerceAtLeast(1L)
+        val headroom = if (streaming) {
+            maxOf(hintFrames / 2L, 120L * TAPE_SAMPLE_RATE)
+        } else {
+            maxOf(hintFrames / 10L, 30L * TAPE_SAMPLE_RATE)
+        }
+        desiredFrames = minOf(maxCapFrames, hintFrames + headroom)
+        minFrames = minOf(maxCapFrames, hintFrames + 2L * TAPE_SAMPLE_RATE)
+    } else {
+        desiredFrames = minOf(maxCapFrames, 12L * 60L * TAPE_SAMPLE_RATE)
+        minFrames = minOf(maxCapFrames, 4L * 60L * TAPE_SAMPLE_RATE)
+    }
+    if (maxAvailFrames < minFrames) return null
+    return minOf(desiredFrames, maxAvailFrames)
+}
+
+internal data class FinalizedLiveTape(
+    val path: String,
+    val asset: String,
+    val frames: Long,
+    val sourceHash: String?,
+)
+
+/**
+ * Transitions a cleanly finished live tape to its stable versioned identity without ever
+ * renaming a published deck path or aliasing an incomplete/evicted cache revision.
+ */
+internal fun finalizeLiveTape(
+    dir: File,
+    id: String,
+    copyKey: String,
+    ephemeralFile: File,
+    ephemeralAsset: String,
+    written: Long,
+    published: Boolean,
+    stableIdentity: TrackAnalyzer.CompletedTapeIdentity?,
+    completedPaths: ConcurrentHashMap<String, String>,
+    tapeComplete: (String) -> Long,
+    tapeReap: (String) -> Boolean,
+    evict: (String) -> Boolean,
+): FinalizedLiveTape {
+    if (stableIdentity == null) {
+        return FinalizedLiveTape(ephemeralFile.path, ephemeralAsset, written, null)
+    }
+    val stableKeyHex = tapeKeyHex(tapeKeyBytes(id, stableIdentity.asset, copyKey))
+    if (published) {
+        completedPaths[stableKeyHex] = ephemeralFile.path
+        return FinalizedLiveTape(ephemeralFile.path, stableIdentity.asset, written, stableIdentity.sourceHash)
+    }
+    val stableTarget = File(dir, "$stableKeyHex.pcm")
+    if (stableTarget.exists()) {
+        val existing = tapeComplete(stableTarget.path)
+        if (existing > 0) {
+            stableTarget.setLastModified(System.currentTimeMillis())
+            evict(ephemeralFile.path)
+            return FinalizedLiveTape(stableTarget.path, stableIdentity.asset, existing, stableIdentity.sourceHash)
+        }
+        tapeReap(stableTarget.path)
+    }
+    if (ephemeralFile.renameTo(stableTarget)) {
+        stableTarget.setLastModified(System.currentTimeMillis())
+        return FinalizedLiveTape(stableTarget.path, stableIdentity.asset, written, stableIdentity.sourceHash)
+    }
+    completedPaths[stableKeyHex] = ephemeralFile.path
+    return FinalizedLiveTape(ephemeralFile.path, stableIdentity.asset, written, stableIdentity.sourceHash)
+}
+
+internal fun reapEphemeralTapes(
+    dir: File,
+    completedPaths: ConcurrentHashMap<String, String>,
+    tapeComplete: (String) -> Long,
+    tapeReap: (String) -> Boolean,
+    evict: (String) -> Boolean,
+) {
+    val referenced = completedPaths.values.toSet()
+    dir.listFiles { file -> file.name.startsWith(TAPE_LIVE_PREFIX) && file.extension == "pcm" }
+        ?.forEach { file ->
+            if (file.path !in referenced) {
+                if (!evict(file.path)) tapeReap(file.path)
+            } else if (tapeComplete(file.path) <= 0) {
+                if (tapeReap(file.path)) completedPaths.entries.removeIf { it.value == file.path }
+            }
+        }
 }

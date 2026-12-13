@@ -113,6 +113,10 @@ object DirectSourceGate {
 
     private fun Open.admits(mediaId: String) = mediaId in playing || mediaId == next
 
+    /** Whether [mediaId] can open right now without waiting at the gate. */
+    internal fun isAdmitted(mediaId: String): Boolean =
+        bypass.get() == true || !isActive() || open.value.admits(mediaId)
+
     /**
      * Blocks a resolve for [mediaId] until it is playing or next inside the
      * window. Returns at once when the gate is off, the track is already
@@ -123,7 +127,7 @@ object DirectSourceGate {
      * leaves a loader parked here.
      */
     suspend fun awaitOpen(mediaId: String) {
-        if (bypass.get() == true || !isActive() || open.value.admits(mediaId)) return
+        if (isAdmitted(mediaId)) return
         // A tape has already waited for admission in a cancellable coroutine. If
         // the window closed during a seek, don't park the decoder in runBlocking.
         if (readingTape.get() == true) throw java.io.InterruptedIOException("Tape window closed")
@@ -171,8 +175,13 @@ object DirectSourceGate {
 
     private val readingTape = ThreadLocal<Boolean>()
     internal fun <T> tapeRead(block: () -> T): T {
+        val was = readingTape.get()
         readingTape.set(true)
-        return try { block() } finally { readingTape.remove() }
+        return try {
+            block()
+        } finally {
+            if (was == null) readingTape.remove() else readingTape.set(was)
+        }
     }
 
     private val bypass = ThreadLocal<Boolean>()

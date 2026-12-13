@@ -1,6 +1,7 @@
 package com.music.bitchord.playback
 
 import java.io.IOException
+import java.io.InterruptedIOException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -11,16 +12,23 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AudioCacheLifecycleTest {
-    private class Source(retainProbe: Boolean = false) {
+    private class Source(
+        retainProbe: Boolean = false,
+        strictIo: Boolean = false,
+        knownLength: Long? = null,
+    ) {
         var opened = false
         var opens = 0
         var closes = 0
         var available = 100L
         var failOpen = false
         var failRead = false
+        var readException: IOException? = null
         var eof = false
         val reader = CachedReadSession(
             retainProbe = retainProbe,
+            strictIo = strictIo,
+            knownLength = knownLength,
             openAt = {
                 check(!opened) { "a source was opened twice without closing" }
                 opened = true
@@ -30,6 +38,7 @@ class AudioCacheLifecycleTest {
             },
             read = { _, _, size ->
                 check(opened)
+                readException?.let { throw it }
                 if (failRead) throw IOException("read failed")
                 if (eof) -1 else size
             },
@@ -189,6 +198,69 @@ class AudioCacheLifecycleTest {
         version.added()
         assertEquals("same-size replacement must invalidate a refusal", 3L, version.revision.get())
         assertEquals(1L, version.epoch.get())
+    }
+
+    @Test fun strictTapeReadLatchesIoAndInterruptedFailuresWithoutReopening() {
+        val source = Source(retainProbe = true, strictIo = true)
+        val bytes = ByteArray(8)
+        assertEquals(100L, source.reader.size())
+        assertEquals(8, source.reader.readAt(0L, bytes, 0, 8))
+        assertNull(source.reader.failure())
+
+        source.readException = InterruptedIOException("Tape window closed")
+        val thrown = runCatching { source.reader.readAt(8L, bytes, 0, 8) }.exceptionOrNull()
+        assertTrue(thrown is InterruptedIOException)
+        assertSame(thrown, source.reader.failure())
+        assertFalse(source.opened)
+
+        // Even if the caller tries to read again after an IO failure, the error stays latched
+        // and never reopens upstream.
+        val opensBeforeRetry = source.opens
+        source.readException = null
+        assertTrue(runCatching { source.reader.readAt(0L, bytes, 0, 8) }.exceptionOrNull() is InterruptedIOException)
+        assertEquals(opensBeforeRetry, source.opens)
+        assertSame(thrown, source.reader.failure())
+        assertEquals(source.opens, source.closes)
+    }
+
+    @Test fun strictTapeReadFlagsPrematureEofBeforeKnownLength() {
+        val source = Source(retainProbe = true, strictIo = true)
+        val bytes = ByteArray(8)
+        assertEquals(100L, source.reader.size())
+        assertEquals(8, source.reader.readAt(0L, bytes, 0, 8))
+        source.eof = true
+        val thrown = runCatching { source.reader.readAt(8L, bytes, 0, 8) }.exceptionOrNull()
+        assertTrue(thrown is IOException)
+        assertSame(thrown, source.reader.failure())
+        assertFalse(source.opened)
+        assertEquals(source.opens, source.closes)
+    }
+
+    @Test fun strictTapeReadTreatsAtOrPastKnownLengthAsCleanEof() {
+        val source = Source(strictIo = true, knownLength = 16L)
+        val bytes = ByteArray(8)
+        assertEquals(16L, source.reader.size())
+        assertEquals(0, source.opens)
+        assertEquals(8, source.reader.readAt(0L, bytes, 0, 8))
+        assertEquals(8, source.reader.readAt(8L, bytes, 0, 8))
+        assertEquals(-1, source.reader.readAt(16L, bytes, 0, 8))
+        assertEquals(-1, source.reader.readAt(32L, bytes, 0, 8))
+        assertNull(source.reader.failure())
+        assertEquals(1, source.opens)
+        source.reader.close()
+        assertEquals(1, source.closes)
+    }
+
+    @Test fun strictTapeChunkedStreamAllowsCleanEofWhenLengthIsUnknown() {
+        val source = Source(retainProbe = true, strictIo = true)
+        source.available = -1L
+        val bytes = ByteArray(8)
+        assertEquals(-1L, source.reader.size())
+        assertEquals(8, source.reader.readAt(0L, bytes, 0, 8))
+        source.eof = true
+        assertEquals(-1, source.reader.readAt(8L, bytes, 0, 8))
+        assertNull(source.reader.failure())
+        assertEquals(source.opens, source.closes)
     }
 
 }

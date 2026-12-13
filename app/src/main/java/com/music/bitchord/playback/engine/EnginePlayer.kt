@@ -18,19 +18,79 @@ import com.music.bitchord.djmix.core.machine.MixMachine
 import com.music.bitchord.djmix.core.machine.MixMachine.EngineStep
 import com.music.bitchord.playback.CrossfadeController
 import com.music.bitchord.playback.DirectSourceGate
-import com.music.bitchord.playback.mediaIdIn
 import com.music.bitchord.playback.audio.DspChain
 import com.music.bitchord.playback.djmix.diagnostics.TelemetryV3Writer
 import com.music.bitchord.playback.smart.TrackAnalyzer
 import java.io.File
 import java.util.concurrent.Executors
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.selects.select
 import kotlin.math.roundToLong
 
 /** A gapless join trims measured silence only. A beat marker is not a silence measurement. */
 internal fun gaplessStartFrame(audibleStart: Double?, frames: Long): Long {
     if (audibleStart == null || !audibleStart.isFinite() || audibleStart <= 0.0) return 0L
     return (audibleStart * 48000).roundToLong().takeIf { it in 0L until frames } ?: 0L
+}
+
+/** Suspends without holding a worker until DirectSourceGate admits or an analysis update wakes revalidation. */
+internal suspend fun awaitTapeGateOrUpdate(
+    timeoutMs: Long?,
+    awaitGate: suspend () -> Unit,
+    awaitUpdate: suspend () -> Unit,
+): Boolean {
+    val wait: suspend () -> Unit = {
+        coroutineScope {
+            val gate = launch { awaitGate() }
+            val update = launch { awaitUpdate() }
+            try {
+                select<Unit> {
+                    gate.onJoin {}
+                    update.onJoin {}
+                }
+            } finally {
+                gate.cancel()
+                update.cancel()
+            }
+        }
+    }
+    return if (timeoutMs != null) withTimeoutOrNull(timeoutMs) { wait(); true } == true
+    else { wait(); true }
+}
+
+/**
+ * Only genuinely live, gated inputs wait at DirectSourceGate, outside the decode worker.
+ * After any wakeup (gate open or source match landing), revalidates staleness and whether
+ * the input still needs the gate before entering [runDecode].
+ */
+internal suspend fun <T> decodeWithGate(
+    activeTimeoutMs: Long?,
+    aborted: () -> Boolean,
+    resolveGateId: suspend () -> String?,
+    isAdmitted: (String) -> Boolean,
+    awaitOpen: suspend (String) -> Unit,
+    awaitUpdate: suspend () -> Unit,
+    nowMs: () -> Long,
+    runDecode: suspend () -> T?,
+): T? {
+    val deadline = activeTimeoutMs?.let { nowMs() + it }
+    while (true) {
+        if (aborted()) return null
+        val gateId = resolveGateId()
+        if (gateId == null || isAdmitted(gateId)) {
+            if (aborted()) return null
+            return runDecode()
+        }
+        val remaining = deadline?.let { it - nowMs() }
+        if (remaining != null && remaining <= 0L) return null
+        val woke = awaitTapeGateOrUpdate(
+            timeoutMs = remaining,
+            awaitGate = { awaitOpen(gateId) },
+            awaitUpdate = awaitUpdate,
+        )
+        if (!woke || aborted()) return null
+    }
 }
 
 /** Main owns the queue. One serial control worker owns native publications, moves and
@@ -76,6 +136,7 @@ internal class EnginePlayer(
     private var active: Tape? = null
     private var incoming: Tape? = null
     private var successor: Entry? = null
+    private var loading: Job? = null
     private var staging: Job? = null
     private var terminal: TerminalHandoffState? = null
     private var base = 0L
@@ -107,6 +168,11 @@ internal class EnginePlayer(
             analyzer.analysisUpdates.collect { id ->
                 if (!committed && !armed && (id == active?.id || id == incoming?.id)) {
                     if (preparing) { analysisChanged = true; return@collect }
+                    val staged = incoming
+                    if (staged != null && id == staged.id && !staged.canonical && !matchesAnalysis(staged)) {
+                        stage()
+                        return@collect
+                    }
                     attempt = EngineStep.UPGRADE
                     plan()
                 }
@@ -186,26 +252,51 @@ internal class EnginePlayer(
         return "queued ${file.path} f32le 48000 stereo"
     }
 
+    private fun matchesAnalysis(tape: Tape): Boolean =
+        analyzer.analysisMatchesSource(tape.id, tape.sourceKey, tape.sourceHash, tape.canonical)
+
     private suspend fun decode(
         entry: Entry, token: Long, gen: Long? = null, startFrame: Long = 0, ready: ((Tape) -> Unit)? = null,
-    ): Tape? = withContext(decode) {
+    ): Tape? {
         val item = entry.item
-        val uri = item.localConfiguration?.uri ?: return@withContext null
+        val uri = item.localConfiguration?.uri ?: return null
         val duration = tapeDurationSeconds(item)
-        if (uri.scheme == "bitchord") {
-            val id = mediaIdIn(uri) ?: item.mediaId
-            // A standby can wait for the direct-source window without occupying a thread.
-            // A new transport intent cancels that wait; active entry has a short bound.
-            if (gen != null) DirectSourceGate.awaitOpen(id)
-            else if (withTimeoutOrNull(3000) { DirectSourceGate.awaitOpen(id); true } != true) return@withContext null
+        val aborted = { epoch != token || (gen != null && gen != generation) }
+        val deferAnalysisRequest = withContext(Dispatchers.IO) {
+            !aborted() && analyzer.shouldDeferAnalysisForLiveTape(item.mediaId, uri, duration)
         }
-        withContext(Dispatchers.Main) { analyzer.request(item.mediaId, uri, duration) }
-        runCatching { store.get(item.mediaId, uri, duration, startFrame, ready) {
-            epoch != token || (gen != null && gen != generation)
-        } }.onFailure { android.util.Log.w("Engine", "Tape ${item.mediaId}", it) }.getOrNull()
+        if (aborted()) return null
+        if (!deferAnalysisRequest) {
+            withContext(Dispatchers.Main) { analyzer.request(item.mediaId, uri, duration) }
+        }
+        val tape = decodeWithGate(
+            activeTimeoutMs = if (gen == null) DIRECT_GATE_ACTIVE_TIMEOUT_MS else null,
+            aborted = aborted,
+            resolveGateId = {
+                if (uri.scheme != "bitchord") null
+                else withContext(Dispatchers.IO) { analyzer.tapeGateMediaId(item.mediaId, uri, duration) }
+            },
+            isAdmitted = DirectSourceGate::isAdmitted,
+            awaitOpen = DirectSourceGate::awaitOpen,
+            awaitUpdate = { analyzer.analysisUpdates.first { it == item.mediaId } },
+            nowMs = SystemClock::uptimeMillis,
+            runDecode = {
+                withContext(decode) {
+                    if (aborted()) return@withContext null
+                    runCatching {
+                        store.get(item.mediaId, uri, duration, startFrame, ready, aborted)
+                    }.onFailure { android.util.Log.w("Engine", "Tape ${item.mediaId}", it) }.getOrNull()
+                }
+            },
+        )
+        if (tape != null && !aborted() && (deferAnalysisRequest || uri.authority == "source")) {
+            withContext(Dispatchers.Main) { analyzer.request(item.mediaId, uri, duration) }
+        }
+        return tape
     }
 
     private fun move(to: Int, ms: Long, skip: Boolean, exactFrame: Long? = null) {
+        loading?.cancel()
         staging?.cancel()
         val token = ++epoch
         ++generation
@@ -222,7 +313,7 @@ internal class EnginePlayer(
         syncPlay()
         if (items.isEmpty()) { focus.release(); return }
         val entry = items[index]
-        scope.launch {
+        loading = scope.launch {
             // A burst of scrubs leaves only its newest target eligible for delivery.
             yield()
             if (epoch != token) return@launch
@@ -293,7 +384,8 @@ internal class EnginePlayer(
             if (gen != generation || next == null) return@launch
             val b = decode(next, token, gen)
             if (gen != generation) return@launch
-            val trim = b?.let { gaplessStartFrame(analyzer.analysisFor(it.id).audibleStartTime, it.frames) } ?: 0L
+            val trim = b?.takeIf(::matchesAnalysis)
+                ?.let { gaplessStartFrame(analyzer.analysisFor(it.id).audibleStartTime, it.frames) } ?: 0L
             if (b == null || !withContext(serial) {
                     gen == generation && NativeEngine.next(out.handle, b.path, trim, loudness(next.item.mediaId))
                 }) {
@@ -315,6 +407,7 @@ internal class EnginePlayer(
         val a = active ?: return
         val b = incoming ?: return
         val out = output ?: return
+        if (!matchesAnalysis(a) || !matchesAnalysis(b)) return
         val prep = controller.enginePreparer() ?: return
         val gen = generation
         val request = controller.engineRequest(this)?.copy(machineGeneration = gen, sampleRate = 48000) ?: return
@@ -353,7 +446,15 @@ internal class EnginePlayer(
             attempt = step
             preparing = false
             if (step == EngineStep.GAPLESS) {
-                if (analysisChanged) { attempt = EngineStep.UPGRADE; plan() } else log("GAPLESS_READY")
+                if (analysisChanged) {
+                    val staged = incoming
+                    if (staged != null && !committed && !armed && !staged.canonical && !matchesAnalysis(staged)) {
+                        stage()
+                    } else {
+                        attempt = EngineStep.UPGRADE
+                        plan()
+                    }
+                } else log("GAPLESS_READY")
             }
         }
     }
@@ -489,6 +590,7 @@ internal class EnginePlayer(
     }
     override fun handleRemoveMediaItems(fromIndex: Int, toIndex: Int) = edit { items.subList(fromIndex, toIndex).clear() }
     override fun handleStop(): ListenableFuture<*> {
+        loading?.cancel()
         staging?.cancel()
         epoch++
         generation++
@@ -515,6 +617,7 @@ internal class EnginePlayer(
     private companion object {
         const val LATENCY = 144L // 3 ms at the fixed engine rate
         const val HOLD_MS = 120L
+        const val DIRECT_GATE_ACTIVE_TIMEOUT_MS = 3000L
         val NAMES = listOf("SCRIPT_ARMED", "SWAP_REFUSED", "SCRIPT_COMMITTED", "SCRIPT_STARTED",
             "FIRST_IN_AUDIBLE", "HANDOVER", "SCRIPT_ENDED", "DECK_ROLES_SWAPPED", "QUEUE_ENDED", "GAPLESS_BOUNDARY", "TAPE_STARVED")
     }

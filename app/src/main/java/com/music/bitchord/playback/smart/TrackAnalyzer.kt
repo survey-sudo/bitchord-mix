@@ -46,6 +46,7 @@ import com.music.bitchord.djmix.core.analysis.VocalPhraseTracker
 import com.music.bitchord.djmix.core.contracts.LyricPhraseSpan
 import com.music.bitchord.playback.AudioCache
 import com.music.bitchord.playback.AutomixTelemetry
+import com.music.bitchord.playback.mediaIdIn
 import com.music.bitchord.playback.djmix.DjmixHeavyJobLock
 import com.music.bitchord.playback.djmix.PrepPriority
 import com.music.bitchord.playback.djmix.PrepThermalGate
@@ -2146,22 +2147,170 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             }
     }.getOrDefault("?")
 
-    internal data class TapeInput(val copy: AudioCopy, val asset: String, val streaming: Boolean)
+    internal data class TapeInput(
+        val copy: AudioCopy,
+        val asset: String,
+        val streaming: Boolean,
+        val resolvedUri: Uri,
+        val cacheKey: String,
+        val gateMediaId: String?,
+        val sourceHash: String?,
+        val canonical: Boolean,
+        val cacheEpochBefore: Long = -1L,
+    )
 
-    /** A growing cache has no stable byte identity. Never reuse a live decode by media id:
-     * the next request can use the completed rendition through the existing versioned path. */
-    internal fun tapeInput(id: String, uri: Uri, duration: Double, abort: () -> Boolean = { false }): TapeInput? {
+    internal data class CompletedTapeIdentity(
+        val asset: String,
+        val sourceHash: String?,
+    )
+
+    /** Read-only analysis URI lookup; never triggers network matching or mutates sourcePending. */
+    private fun peekAnalysisUri(trackId: String, playbackUri: Uri): Uri {
+        if (playbackUri.getQueryParameter("v") != null || playbackUri.authority != "source") return playbackUri
+        if (SourceResolver.isPickedAddonRow(playbackUri)) return playbackUri
+        return sourceAnalysisUris[trackId] ?: playbackUri
+    }
+
+    private fun tapeAssetVersionFor(
+        trackId: String,
+        resolvedUri: Uri,
+        rendition: AudioCache.Rendition? = null,
+    ): String? {
+        if (LocalAudioSource.isLocal(resolvedUri)) {
+            return contentHashForUri(trackId, resolvedUri, forTape = true)?.let { "$resolvedUri|$it" }
+        }
+        val version = if (rendition != null) {
+            cache.renditionSourceVersion(rendition)
+        } else {
+            cache.analysisSourceVersion(resolvedUri).takeIf { it.isNotBlank() && it != "uninitialised" }
+        }
+        return version?.let { "canonical:${resolvedUri.getQueryParameter("v") ?: resolvedUri}|$it" }
+    }
+
+    /**
+     * Reconciles tape playback with the analysis source and cache key.
+     * Completed local/cached copies keep their versioned identity; uncached remote tracks
+     * stream through the exact canonical cache entry (never `#alt` or a mismatched source row).
+     * Network-free: callers that want asynchronous source matching call [request].
+     */
+    internal fun tapeInput(
+        id: String,
+        uri: Uri,
+        duration: Double,
+        abort: () -> Boolean = { false },
+        forPreflight: Boolean = false,
+    ): TapeInput? {
         val local = LocalAudioSource.isLocal(uri)
-        val resolved = if (local) uri else analysisUriFor(id, uri) ?: uri
+        val resolved = if (local) uri else peekAnalysisUri(id, uri)
+        val isPendingSource = !local && uri.authority == "source" && uri.getQueryParameter("v") == null &&
+            !SourceResolver.isPickedAddonRow(uri) && sourceAnalysisUris[id] == null
         val copy = headAnalyzer.copyToRead(id, resolved, duration)
         if (copy != null && (local || copy.rendition?.isComplete == true)) {
-            val asset = tapeAssetVersion(id, uri)
-            if (asset != null) return TapeInput(copy, asset, false)
+            val rendition = copy.rendition
+            val asset = tapeAssetVersionFor(id, resolved, rendition)
+            if (asset != null) {
+                val tapeCopy = if (rendition != null) {
+                    AudioCopy(copy.key, rendition, copy.provenance) {
+                        cache.tapeRenditionDataSource(resolved, rendition)
+                    }
+                } else {
+                    copy
+                }
+                return TapeInput(
+                    copy = tapeCopy,
+                    asset = asset,
+                    streaming = false,
+                    resolvedUri = resolved,
+                    cacheKey = copy.key,
+                    gateMediaId = null,
+                    sourceHash = copy.provenance.sourceHash,
+                    canonical = !isPendingSource,
+                )
+            }
         }
-        if (local || !cache.canStreamTape(uri)) return null
-        val live = AudioCopy(cache.cacheKeyOf(uri), null) { cache.tapeMediaDataSource(uri, abort) }
-        return TapeInput(live, "live:${java.util.UUID.randomUUID()}", true)
+        if (local) return null
+        val videoId = resolved.getQueryParameter("v")
+        val route = resolveLiveTapeRoute(
+            trackId = id,
+            resolvedUriString = resolved.toString(),
+            scheme = resolved.scheme,
+            videoId = videoId,
+            sourceMediaId = mediaIdIn(resolved),
+            playbackCacheKey = if (videoId != null) videoId else cache.cacheKeyOf(resolved),
+        )
+        val streamUri = if (videoId != null) Uri.parse(route.streamUri) else resolved
+        if (!cache.canStreamTape(streamUri)) return null
+        val epochBefore = if (forPreflight) -1L else cache.cacheKeyEpoch(route.cacheKey)
+        val live = AudioCopy(route.cacheKey, null) {
+            cache.tapeMediaDataSource(streamUri, route.cacheKey, abort)
+        }
+        return TapeInput(
+            copy = live,
+            asset = "live:${java.util.UUID.randomUUID()}",
+            streaming = true,
+            resolvedUri = resolved,
+            cacheKey = route.cacheKey,
+            gateMediaId = route.gateMediaId,
+            sourceHash = null,
+            canonical = !isPendingSource,
+            cacheEpochBefore = epochBefore,
+        )
     }
+
+    /** True when live tape decode will itself fill the canonical YouTube cache key, so
+     * starting an analysis-head fetch first would race on that key and duplicate bytes. */
+    internal fun shouldDeferAnalysisForLiveTape(id: String, uri: Uri, duration: Double): Boolean {
+        if (LocalAudioSource.isLocal(uri)) return false
+        val resolved = peekAnalysisUri(id, uri)
+        val videoId = resolved.getQueryParameter("v") ?: return false
+        if (cache.completedRendition(videoId) != null) return false
+        return cache.canStreamTape(Uri.parse(AutomixAnalysisSource.opusUri(videoId)))
+    }
+
+    /** DirectSourceGate id only when [uri] genuinely needs a live gated stream. Network-free. */
+    internal fun tapeGateMediaId(id: String, uri: Uri, duration: Double): String? {
+        if (uri.scheme != "bitchord") return null
+        val resolved = peekAnalysisUri(id, uri)
+        if (resolved.getQueryParameter("v") != null) return null
+        return tapeInput(id, uri, duration, forPreflight = true)?.gateMediaId
+    }
+
+    internal fun assetVersionStillMatches(id: String, input: TapeInput): Boolean {
+        if (LocalAudioSource.isLocal(input.resolvedUri)) {
+            return tapeAssetVersionFor(id, input.resolvedUri) == input.asset
+        }
+        val rendition = cache.completedRendition(input.cacheKey) ?: return false
+        return tapeAssetVersionFor(id, input.resolvedUri, rendition) == input.asset
+    }
+
+    /**
+     * Resolves a completed live tape's stable versioned identity only when its exact
+     * cache key completed cleanly without span eviction/replacement during the decode.
+     */
+    internal fun completedTapeIdentity(id: String, input: TapeInput): CompletedTapeIdentity? {
+        if (!input.streaming) return CompletedTapeIdentity(input.asset, input.sourceHash)
+        if (input.cacheEpochBefore < 0L) return null
+        if (cache.cacheKeyEpoch(input.cacheKey) != input.cacheEpochBefore) return null
+        val rendition = cache.completedRendition(input.cacheKey) ?: return null
+        val asset = tapeAssetVersionFor(id, input.resolvedUri, rendition) ?: return null
+        return CompletedTapeIdentity(asset, contentHashForRendition(id, rendition))
+    }
+
+    internal fun analysisMatchesSource(
+        trackId: String,
+        sourceKey: String,
+        sourceHash: String?,
+        canonical: Boolean,
+    ): Boolean = tapeMatchesAnalysis(
+        tapeSourceKey = sourceKey,
+        tapeSourceHash = sourceHash,
+        tapeCanonical = canonical,
+        analysis = results[trackId],
+        analysisIsSourcePending = trackId in sourcePending,
+        analysisIsProvisional = trackId in provisional,
+        provisionalKey = sourceProvisionalKeys[trackId],
+        hasCanonicalSourceMatch = sourceAnalysisUris.containsKey(trackId),
+    )
 
     // Only engine inputs opt into MediaStore metadata. Enabling new PCM keys for
     // legacy mixes would change planner eligibility and restored analyses on P4.
@@ -2435,4 +2584,67 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         /** vc108 Wave 1-C: perception runs only on normal-length tracks; longer ones keep the plain analysis. */
         const val MAX_PERCEPTION_TRACK_MS = 600_000L
     }
+}
+
+internal data class LiveTapeRoute(
+    val streamUri: String,
+    val cacheKey: String,
+    val gateMediaId: String?,
+)
+
+/**
+ * Reconciles a live tape's stream URI, pinned cache key, and DirectSourceGate requirement
+ * against the resolved analysis URI so live playback and analysis read/write the same
+ * recording without duplicate downloads or `#alt` substitution drift.
+ */
+internal fun resolveLiveTapeRoute(
+    trackId: String,
+    resolvedUriString: String,
+    scheme: String?,
+    videoId: String?,
+    sourceMediaId: String?,
+    playbackCacheKey: String,
+): LiveTapeRoute {
+    if (videoId != null) {
+        return LiveTapeRoute(
+            streamUri = AutomixAnalysisSource.opusUri(videoId),
+            cacheKey = videoId,
+            gateMediaId = null,
+        )
+    }
+    return LiveTapeRoute(
+        streamUri = resolvedUriString,
+        cacheKey = playbackCacheKey,
+        gateMediaId = if (scheme == "bitchord") (sourceMediaId ?: trackId) else null,
+    )
+}
+
+/**
+ * Guards against mixing beat grid, stems, or audibleStartTime trim across renditions
+ * (e.g. a pending source row tape vs a canonical YouTube match analysis, or vice versa).
+ */
+internal fun tapeMatchesAnalysis(
+    tapeSourceKey: String,
+    tapeSourceHash: String?,
+    tapeCanonical: Boolean,
+    analysis: TrackAnalysis?,
+    analysisIsSourcePending: Boolean,
+    analysisIsProvisional: Boolean,
+    provisionalKey: String?,
+    hasCanonicalSourceMatch: Boolean,
+): Boolean {
+    if (analysis == null || (!analysis.isUsable && analysis.audibleStartTime == null)) return true
+    val analysisHash = analysis.provenance?.sourceHash?.takeIf { it.isNotBlank() }
+    if (analysisHash != null) {
+        return tapeSourceHash != null && analysisHash == tapeSourceHash
+    }
+    if (analysisIsSourcePending) {
+        return !tapeCanonical && provisionalKey != null && tapeSourceKey == provisionalKey
+    }
+    if (provisionalKey != null && analysisIsProvisional && tapeSourceKey != provisionalKey) {
+        return false
+    }
+    if (!tapeCanonical) return false
+    if (hasCanonicalSourceMatch && tapeSourceKey == provisionalKey) return false
+    return true
 }

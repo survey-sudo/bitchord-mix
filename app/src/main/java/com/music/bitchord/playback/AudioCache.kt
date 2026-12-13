@@ -10,6 +10,7 @@ import com.music.bitchord.R
 import com.music.bitchord.data.TrackLog
 import com.music.bitchord.playback.djmix.DjmixHeavyJobLock
 import com.music.bitchord.playback.smart.AutomixAnalysisSource
+import com.music.bitchord.playback.smart.TapeReadStatus
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
@@ -52,6 +53,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
 
@@ -1935,6 +1937,7 @@ object AudioCache {
             return
         }
         val videoId = uri.getQueryParameter("v") ?: return
+        if (isLiveTapeWriting(videoId)) return
         val ready = analysisHeadWant[videoId]?.let { want ->
             (renditionFor(videoId)?.cachedPrefix ?: 0L) >= want
         } == true
@@ -2055,6 +2058,7 @@ object AudioCache {
      *   cleared, in which case writing would create the very seam this avoids.
      */
     private fun clearPartialHead(videoId: String, want: Long): Boolean {
+        if (isLiveTapeWriting(videoId)) return false
         val held = cache.getCachedBytes(videoId, 0, want)
         if (held <= 0L) return true
         if (held >= want) return false
@@ -2223,6 +2227,27 @@ object AudioCache {
 
     fun renditionEpoch(rendition: Rendition): Long = observeBytes(rendition.key).epoch.get()
 
+    /** Current removal epoch for [cacheKey]; registers listener so mid-decode eviction/replacement is observed. */
+    internal fun cacheKeyEpoch(cacheKey: String): Long =
+        if (!::cache.isInitialized) -1L else observeBytes(cacheKey).epoch.get()
+
+    /** Complete rendition for [cacheKey] directly from disk index, bypassing [renditionKeys] TTL memo. */
+    internal fun completedRendition(cacheKey: String): Rendition? =
+        if (!::cache.isInitialized) null else renditionFor(cacheKey)?.takeIf { it.isComplete }
+
+    private val liveTapeWriters = ConcurrentHashMap<String, Int>()
+
+    private fun enterLiveTape(key: String) {
+        liveTapeWriters.compute(key) { _, count -> (count ?: 0) + 1 }
+    }
+
+    private fun exitLiveTape(key: String, videoId: String?) {
+        liveTapeWriters.computeIfPresent(key) { _, count -> (count - 1).takeIf { it > 0 } }
+        if (videoId != null) renditionKeys.remove(videoId)
+    }
+
+    internal fun isLiveTapeWriting(key: String): Boolean = (liveTapeWriters[key] ?: 0) > 0
+
     fun renditionSourceVersion(rendition: Rendition): String {
         val revision = observeBytes(rendition.key).revision.get()
         return "${rendition.key}:${rendition.contentLength}:${rendition.cachedPrefix}:$revision"
@@ -2296,14 +2321,53 @@ object AudioCache {
             uri,
         )
 
-    /** Eligibility is local. A tape uses the actual playback URI, not the analysis-only Opus URI. */
+    /** Strict-IO reader over a complete cached rendition for whole-tape decoding. */
+    internal fun tapeRenditionDataSource(uri: Uri, rendition: Rendition): MediaDataSource =
+        CacheMediaDataSource(
+            dataSource = CacheDataSource.Factory()
+                .setCache(cache)
+                .setUpstreamDataSourceFactory(NoUpstream)
+                .setCacheKeyFactory { rendition.key }
+                .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+                .createDataSource(),
+            uri = uri,
+            strictIo = true,
+            knownLength = rendition.contentLength,
+        )
+
+    /** Eligibility is local and network-free. */
     internal fun canStreamTape(uri: Uri): Boolean = ::cache.isInitialized && upstreamFactory != null &&
         uri.scheme in setOf("bitchord", "https", "http", "smb") && !isOffline()
 
-    internal fun tapeMediaDataSource(uri: Uri, abort: () -> Boolean): MediaDataSource? {
+    /**
+     * Live write-through source for a tape decode, pinned to [cacheKey] so bytes land
+     * in the exact cache entry analysis and completed-source reads consume.
+     */
+    internal fun tapeMediaDataSource(
+        uri: Uri,
+        cacheKey: String,
+        abort: () -> Boolean,
+    ): MediaDataSource? {
+        if (!::cache.isInitialized) return null
         val upstream = upstreamFactory ?: return null
-        val source = playbackFactory(upstream).createDataSource()
-        return CacheMediaDataSource(source, uri, abort)
+        val source = CacheDataSource.Factory()
+            .setCache(cache)
+            .setUpstreamDataSourceFactory(upstream)
+            .setCacheKeyFactory { cacheKey }
+            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+            .createDataSource()
+        val videoId = uri.getQueryParameter("v")
+        enterLiveTape(cacheKey)
+        val released = AtomicBoolean(false)
+        return CacheMediaDataSource(
+            dataSource = source,
+            uri = uri,
+            tapeAbort = abort,
+            strictIo = true,
+            onClose = {
+                if (released.compareAndSet(false, true)) exitLiveTape(cacheKey, videoId)
+            },
+        )
     }
 
     /**
@@ -2383,7 +2447,10 @@ object AudioCache {
         private val dataSource: DataSource,
         private val uri: Uri,
         private val tapeAbort: (() -> Boolean)? = null,
-    ) : MediaDataSource() {
+        strictIo: Boolean = false,
+        knownLength: Long? = null,
+        private val onClose: (() -> Unit)? = null,
+    ) : MediaDataSource(), TapeReadStatus {
         private fun <T> access(block: () -> T): T {
             if (tapeAbort == null) return block()
             if (tapeAbort()) throw java.io.InterruptedIOException("Tape superseded")
@@ -2395,14 +2462,25 @@ object AudioCache {
             read = { buffer, offset, size -> access { dataSource.read(buffer, offset, size) } },
             closeSource = dataSource::close,
             retainProbe = tapeAbort != null,
+            strictIo = strictIo,
+            knownLength = knownLength,
         )
+
+        override val readFailure: Throwable?
+            get() = reader.failure()
 
         override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int =
             reader.readAt(position, buffer, offset, size)
 
         override fun getSize(): Long = reader.size()
 
-        override fun close() = reader.close()
+        override fun close() {
+            try {
+                reader.close()
+            } finally {
+                onClose?.invoke()
+            }
+        }
     }
 
     /**
@@ -2542,10 +2620,16 @@ internal class CachedReadSession(
     private val read: (ByteArray, Int, Int) -> Int,
     private val closeSource: () -> Unit,
     private val retainProbe: Boolean = false,
+    private val strictIo: Boolean = false,
+    knownLength: Long? = null,
 ) : AutoCloseable {
-    private var probedLength: Long? = null
+    private var probedLength: Long? = knownLength?.takeIf { it > 0L }
     private var opened = false
     private var position = -1L
+    @Volatile private var readFailure: Throwable? = null
+    @Volatile private var probeFailure: Throwable? = null
+
+    fun failure(): Throwable? = readFailure ?: probeFailure
 
     private fun open(at: Long): Long {
         close()
@@ -2553,25 +2637,57 @@ internal class CachedReadSession(
         opened = true
         return openAt(at).also { remaining ->
             position = at
-            if (retainProbe && remaining >= 0) probedLength = at + remaining
+            if (at == 0L) probeFailure = null
+            if (probedLength == null && (retainProbe || strictIo) && remaining >= 0) probedLength = at + remaining
         }
     }
 
     @Synchronized fun readAt(at: Long, buffer: ByteArray, offset: Int, size: Int): Int {
         if (size == 0) return 0
+        if (at < 0L) return -1
+        if (strictIo) {
+            readFailure?.let { throw (it as? IOException) ?: IOException("Read failed", it) }
+            probedLength?.let { length -> if (at >= length) return -1 }
+        }
         try {
             if (!opened || at != position) {
-                if (open(at) == 0L) { close(); return -1 }
+                if (open(at) == 0L) {
+                    close()
+                    if (strictIo) {
+                        probedLength?.takeIf { at < it }?.let { length ->
+                            val error = IOException("Unexpected empty open at $at of $length")
+                            readFailure = error
+                            throw error
+                        }
+                    }
+                    return -1
+                }
             }
             val count = read(buffer, offset, size)
-            if (count <= 0) { close(); return -1 }
+            if (count <= 0) {
+                val atPos = position
+                close()
+                if (strictIo) {
+                    probedLength?.takeIf { atPos < it }?.let { length ->
+                        val error = IOException("Unexpected EOF at $atPos of $length")
+                        readFailure = error
+                        throw error
+                    }
+                }
+                return -1
+            }
             position += count
             return count
-        } catch (_: IOException) {
+        } catch (error: IOException) {
             close()
+            if (strictIo) {
+                if (readFailure == null) readFailure = error
+                throw error
+            }
             return -1
         } catch (error: Throwable) {
             close()
+            if (strictIo && readFailure == null) readFailure = error
             throw error
         }
     }
@@ -2582,14 +2698,18 @@ internal class CachedReadSession(
         if (retainProbe) {
             probedLength?.let { return it }
             if (opened) return -1L
+        } else if (strictIo) {
+            probedLength?.let { return it }
         }
         return try {
             open(0L)
-        } catch (_: IOException) {
+        } catch (error: IOException) {
             close()
+            if (strictIo && probeFailure == null) probeFailure = error
             -1L
         } catch (error: Throwable) {
             close()
+            if (strictIo && probeFailure == null) probeFailure = error
             throw error
         } finally {
             if (!retainProbe) close()
