@@ -1,5 +1,6 @@
 package com.music.bitchord.djmix.core.analysis
 
+import kotlin.concurrent.Volatile
 import kotlin.math.PI
 import kotlin.math.ln
 import kotlin.math.log10
@@ -54,6 +55,18 @@ object PerBeatFeatures {
 
     private val silenceFloorDb = -120.0
 
+    /** Optional stateless accelerator, installed by the app before analysis starts. */
+    interface PcmBackend {
+        fun chroma(pcm: FloatArray, rate: Int, beatsMs: List<Long>): List<FloatArray>?
+        fun bandFrames(pcm: FloatArray, rate: Int, size: Int, hop: Int, bands: List<HzBand>): Array<FloatArray>?
+    }
+
+    @Volatile private var pcmBackend: PcmBackend? = null
+
+    fun installPcmBackend(backend: PcmBackend) {
+        pcmBackend = backend
+    }
+
     /**
      * Per-beat sub-bass RMS in dBFS, one value per beat in [beatsMs].
      *
@@ -89,6 +102,7 @@ object PerBeatFeatures {
      */
     fun perBeatChroma(pcm: FloatArray, sampleRate: Int, beatsMs: List<Long>): List<FloatArray> {
         if (pcm.isEmpty() || sampleRate <= 0 || beatsMs.isEmpty()) return emptyList()
+        pcmBackend?.chroma(pcm, sampleRate, beatsMs)?.let { return it }
         val windows = beatWindows(beatsMs, pcm.size, sampleRate)
         val out = ArrayList<FloatArray>(beatsMs.size)
         val window = Dsp.hann(CHROMA_FRAME_SIZE)
@@ -146,8 +160,9 @@ object PerBeatFeatures {
             return Array(bands.size) { FloatArray(0) }
         }
         val frameCount = if (pcm.size < frameSize) 0 else (pcm.size - frameSize) / hopSamples + 1
+        if (frameCount == 0) return Array(bands.size) { FloatArray(0) }
+        pcmBackend?.bandFrames(pcm, sampleRate, frameSize, hopSamples, bands)?.let { return it }
         val out = Array(bands.size) { FloatArray(frameCount) }
-        if (frameCount == 0) return out
         val window = Dsp.hann(frameSize)
         val re = DoubleArray(frameSize)
         val im = DoubleArray(frameSize)
@@ -327,8 +342,10 @@ object PerBeatFeatures {
      * 3-second windows, 1-second hop, ITU-R BS.1770 K-weighting. A quiet intro
      * or outro cannot pull this down: the percentile sits on the loud section.
      */
-    fun computeLoudSectionP90Lufs(pcm: FloatArray, sampleRate: Int): Float {
-        val curve = shortTermLufsCurve(pcm, sampleRate)
+    fun computeLoudSectionP90Lufs(pcm: FloatArray, sampleRate: Int): Float =
+        loudSectionP90Lufs(shortTermLufsCurve(pcm, sampleRate))
+
+    fun loudSectionP90Lufs(curve: List<Float>): Float {
         if (curve.isEmpty()) return Float.NaN
         val sorted = curve.sorted()
         val rank = (sorted.size - 1) * 0.90

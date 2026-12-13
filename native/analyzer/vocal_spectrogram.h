@@ -82,7 +82,7 @@ VocalSpectrogram ComputeVocalSpectrogram(
  * target_mag_bin_major[(c * kVocalSpectrogramBins + b) * target_frames + f].
  * Applies Wiener gain w = r^2 / (r^2 + (1-r)^2 + 1e-8) with
  * r = clamp(voc_mag / mix_mag, 0, 1), keeps keep_vocals (w) or complement
- * (1-w), mirrors Hermitian conjugate, inverse-FFTs and overlap-adds with the
+ * (1-w), inverse-transforms the real spectrum and overlap-adds with the
  * same Hann window for exact input-length outputs. On mismatch both outputs
  * are left empty. Caller runs this on a worker thread only.
  */

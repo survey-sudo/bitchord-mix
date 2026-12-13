@@ -17,10 +17,11 @@
 # Usage:
 #   tools/audition/build_host_renderer.sh [-o OUT_BIN]
 # Env:
-#   CXX (default g++), JOBS (unused; single translation pair)
+#   CC (default cc), CXX (default g++)
 set -euo pipefail
 
 REPO_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+CC=${CC:-cc}
 CXX=${CXX:-g++}
 OUT=${1:-}
 if [ "${OUT:-}" = "-o" ]; then OUT=${2:-}; fi
@@ -29,6 +30,7 @@ OUT=${OUT:-${TMPDIR:-/tmp}/opencode/mix1-bin/loop_mix_renderer_ab_main}
 NATIVE="$REPO_ROOT/native"
 SRC_MAIN="$NATIVE/loopmix/loop_mix_renderer_ab_main.cpp"
 SRC_RENDERER="$NATIVE/loopmix/loop_mix_renderer.cpp"
+PFFFT="$NATIVE/third_party/pffft"
 
 for f in "$SRC_MAIN" "$SRC_RENDERER" \
          "$NATIVE/loopmix/loop_mix_renderer.h" \
@@ -49,10 +51,16 @@ echo "CXX      = $CXX ($("$CXX" -dumpversion 2>/dev/null || echo '?'))"
 echo "REPO     = $REPO_ROOT"
 echo "OUT      = $OUT"
 
+objects=$(mktemp -d)
+trap 'rm -rf -- "$objects"' EXIT
+
 set -x
+for src in pffft pffft_common; do
+  "$CC" -std=c99 -O3 -fno-fast-math -ffp-contract=off -c "$PFFFT/$src.c" -o "$objects/$src.o"
+done
 "$CXX" -std=c++20 -O3 -fno-fast-math -ffp-contract=off -Wall -Wextra \
-  -I "$NATIVE" -I "$NATIVE/third_party" \
-  "$SRC_MAIN" "$SRC_RENDERER" \
+  -DSIGNALSMITH_USE_PFFFT -I "$NATIVE" -I "$NATIVE/third_party" \
+  "$SRC_MAIN" "$SRC_RENDERER" "$objects/pffft.o" "$objects/pffft_common.o" \
   -o "$OUT" -lpthread
 set +x
 

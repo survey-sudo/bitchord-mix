@@ -44,27 +44,52 @@ object BarFeatureExtractor {
     private const val MEL = 24
     private const val MFCC = 12
 
-    fun frames(pcm: FloatArray, sampleRate: Int): Frames {
-        var rate = sampleRate.coerceAtLeast(1)
-        var mono = pcm
-        if (rate > 24_000) {
-            val factor = rate / 22_050
-            if (factor >= 2) {
-                val outN = mono.size / factor
-                val dec = FloatArray(outN)
-                for (i in 0 until outN) {
-                    var acc = 0f
-                    for (k in 0 until factor) acc += mono[i * factor + k]
-                    dec[i] = acc / factor
-                }
-                mono = dec
-                rate /= factor
-            }
+    private fun decimationFactor(rate: Int) = if (rate > 24_000) (rate / 22_050).coerceAtLeast(1) else 1
+    private fun frameSize(rate: Int) = if (rate <= 16_000) 1024 else 2048
+    private fun frameCount(samples: Int, n: Int) = if (samples < n) 0 else 1 + (samples - n) / (n / 2)
+
+    /** Unpack native frame features; grid and onset policy stay in this common implementation. */
+    fun framesFromNative(rows: DoubleArray, pcmSize: Int, sampleRate: Int): Frames? {
+        val factor = decimationFactor(sampleRate)
+        val rate = sampleRate.coerceAtLeast(1) / factor
+        val n = frameSize(rate)
+        val hop = n / 2
+        val count = frameCount(pcmSize / factor, n)
+        val stride = 5 + MFCC + 12
+        if (rows.size.toLong() != count.toLong() * stride) return null
+        val total = DoubleArray(count)
+        val low = DoubleArray(count)
+        val high = DoubleArray(count)
+        val flux = DoubleArray(count)
+        val lowFlux = DoubleArray(count)
+        val mfcc = FloatArray(count * MFCC)
+        val chroma = FloatArray(count * 12)
+        for (t in 0 until count) {
+            val i = t * stride
+            total[t] = rows[i]
+            low[t] = rows[i + 1]
+            high[t] = rows[i + 2]
+            flux[t] = rows[i + 3]
+            lowFlux[t] = rows[i + 4]
+            for (k in 0 until MFCC) mfcc[t * MFCC + k] = rows[i + 5 + k].toFloat()
+            for (k in 0 until 12) chroma[t * 12 + k] = rows[i + 5 + MFCC + k].toFloat()
         }
-        val n = if (rate <= 16_000) 1024 else 2048
+        return Frames(rate, n, hop, count, total, low, high, mfcc, chroma, flux, lowFlux,
+            pickOnsets(flux, rate.toDouble() / hop))
+    }
+
+    fun frames(pcm: FloatArray, sampleRate: Int): Frames {
+        val factor = decimationFactor(sampleRate)
+        val rate = sampleRate.coerceAtLeast(1) / factor
+        val mono = if (factor == 1) pcm else FloatArray(pcm.size / factor) { i ->
+            var acc = 0f
+            for (k in 0 until factor) acc += pcm[i * factor + k]
+            acc / factor
+        }
+        val n = frameSize(rate)
         val hop = n / 2
         val bins = n / 2
-        val count = if (mono.size < n) 0 else 1 + (mono.size - n) / hop
+        val count = frameCount(mono.size, n)
         val total = DoubleArray(count)
         val low = DoubleArray(count)
         val high = DoubleArray(count)

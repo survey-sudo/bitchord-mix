@@ -20,6 +20,7 @@
  */
 
 #include "audio_analysis.h"
+#include "k_weighting.h"
 
 #include <algorithm>
 #include <array>
@@ -57,59 +58,11 @@ double ToDb(double value) {
   return value > 1e-9 ? 20.0 * std::log10(value) : -70.0;
 }
 
-struct Biquad {
-  double b0 = 1.0;
-  double b1 = 0.0;
-  double b2 = 0.0;
-  double a1 = 0.0;
-  double a2 = 0.0;
-  double z1 = 0.0;
-  double z2 = 0.0;
-
-  double Process(double input) {
-    const double output = b0 * input + z1;
-    z1 = b1 * input - a1 * output + z2;
-    z2 = b2 * input - a2 * output;
-    return output;
-  }
-};
-
-Biquad MakeKWeightingPreFilter(double sample_rate) {
-  constexpr double f0 = 1681.974450955533;
-  constexpr double gain_db = 3.999843853973347;
-  constexpr double q = 0.7071752369554196;
-  const double vh = std::pow(10.0, gain_db / 20.0);
-  const double vb = std::pow(vh, 0.4996667741545416);
-  const double k = std::tan(kPi * f0 / sample_rate);
-  const double a0 = 1.0 + k / q + k * k;
-  Biquad filter;
-  filter.b0 = (vh + vb * k / q + k * k) / a0;
-  filter.b1 = 2.0 * (k * k - vh) / a0;
-  filter.b2 = (vh - vb * k / q + k * k) / a0;
-  filter.a1 = 2.0 * (k * k - 1.0) / a0;
-  filter.a2 = (1.0 - k / q + k * k) / a0;
-  return filter;
-}
-
-Biquad MakeKWeightingRlbFilter(double sample_rate) {
-  constexpr double f0 = 38.13547087602444;
-  constexpr double q = 0.5003270373238773;
-  const double k = std::tan(kPi * f0 / sample_rate);
-  const double a0 = 1.0 + k / q + k * k;
-  Biquad filter;
-  filter.b0 = 1.0 / a0;
-  filter.b1 = -2.0 / a0;
-  filter.b2 = 1.0 / a0;
-  filter.a1 = 2.0 * (k * k - 1.0) / a0;
-  filter.a2 = (1.0 - k / q + k * k) / a0;
-  return filter;
-}
-
 double IntegratedLufs(const std::vector<float>& samples, double sample_rate) {
   if (samples.empty() || !std::isfinite(sample_rate) || sample_rate <= 0.0) return -70.0;
 
-  Biquad pre_filter = MakeKWeightingPreFilter(sample_rate);
-  Biquad rlb_filter = MakeKWeightingRlbFilter(sample_rate);
+  auto pre_filter = dsp::MakeKWeightingPreFilter(sample_rate);
+  auto rlb_filter = dsp::MakeKWeightingRlbFilter(sample_rate);
   std::vector<double> weighted(samples.size());
   for (size_t index = 0; index < samples.size(); ++index) {
     const double input = std::isfinite(samples[index])

@@ -61,6 +61,8 @@ struct BeatSpectrogram {
   // it straight to an ONNX tensor of that shape.
   std::vector<float> values;
   size_t frames = 0;
+  // 250 Hz–4 kHz absolute RMS dBFS on the same 50 fps frame clock.
+  std::vector<float> mid_band_rms_db;
 };
 
 /**
