@@ -44,7 +44,11 @@ internal class EngineFocus(private val context: Context, private val change: (Bo
     }
     fun acquire(): Boolean {
         if (!held) {
-            if (manager.requestAudioFocus(request) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) return false
+            val result = manager.requestAudioFocus(request)
+            if (result != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                android.util.Log.w("BitChordEngine", "focus_denied result=$result")
+                return false
+            }
             context.registerReceiver(noisy, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
             held = true
         }

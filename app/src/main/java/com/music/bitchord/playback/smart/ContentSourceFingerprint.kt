@@ -11,7 +11,8 @@ import java.util.concurrent.ConcurrentHashMap
 
 /**
  * The version of a `content://` audio source, read from the metadata its own provider publishes.
- * [TrackAnalyzer] hashes it into analysis provenance, the loop/stem PCM keys and the tape asset version.
+ * [TrackAnalyzer] uses the MediaStore-specific version only for engine tapes.
+ * Analysis provenance and loop/stem PCM keys keep their legacy metadata query.
  *
  * Providers do not share a column set, and a strict provider rejects a projection that names a
  * column it lacks instead of leaving the column out. MediaStore is strict: asked for
@@ -20,10 +21,10 @@ import java.util.concurrent.ConcurrentHashMap
  * M6 MediaStore track queried that way had no tape version. During the E1 trial,
  * only tapes switch projections; non-tape callers retain their previous identity.
  *
- *  - MediaStore: `_size` and `date_modified` (seconds). These are the file's size and modification
- *    time as MediaStore records them, and they change when the file is rewritten and rescanned.
+ *  - MediaStore tapes: `_size` and `date_modified` (seconds). A same-size rewrite within
+ *    the same second cannot be distinguished using these columns.
  *    Both are required. A row without them has no version, so nothing is guessed.
- *  - Any other provider (documents, FileProvider, ...): the original `_size` + `last_modified`
+ *  - All other cases: the original `_size` + `last_modified`
  *    query and fingerprint, byte for byte, so versions recorded before this change stay valid.
  */
 internal object ContentSourceFingerprint {
