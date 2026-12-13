@@ -39,10 +39,10 @@ class TapeSource {
   const float* data() const { return data_; }
   /** Real frame count; for a tape still being written, the capacity until the writer finishes. */
   int64_t totalFrames() const {
-    return sharedTotal_ ? sharedTotal_->load(std::memory_order_acquire) : totalFrames_;
+    return sharedTotal_ ? __atomic_load_n(sharedTotal_, __ATOMIC_ACQUIRE) : totalFrames_;
   }
   int64_t decodedFrames() const {
-    return sharedDecoded_ ? sharedDecoded_->load(std::memory_order_acquire) : decodedFrames_.load(std::memory_order_acquire);
+    return sharedDecoded_ ? __atomic_load_n(sharedDecoded_, __ATOMIC_ACQUIRE) : decodedFrames_.load(std::memory_order_acquire);
   }
   void setDecodedFrames(int64_t frames) { decodedFrames_.store(frames, std::memory_order_release); }
   int sampleRate() const { return sampleRate_; }
@@ -82,8 +82,8 @@ class TapeSource {
   void* mapped_ = nullptr;
   size_t mappedBytes_ = 0;
   std::vector<float> owned_;
-  const std::atomic<int64_t>* sharedDecoded_ = nullptr;
-  const std::atomic<int64_t>* sharedTotal_ = nullptr;
+  const int64_t* sharedDecoded_ = nullptr;
+  const int64_t* sharedTotal_ = nullptr;
 };
 
 /** Exact observed terminal state emitted by ContinuousEngine at HANDOVER. */

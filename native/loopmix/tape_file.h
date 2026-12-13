@@ -11,7 +11,7 @@
 // Writer protocol, the reason a reader mapping the file can never fault:
 //   * frames are only ever appended with write() at the current end, never with ftruncate or a seek
 //     past it, so every page up to the file size has real data;
-//   * the watermark is stored (pwrite) only after the frames it covers have been written;
+//   * the watermark is release-stored in the shared header only after the frames it covers have been written;
 //   * the watermark never exceeds the file size and never decreases.
 // Readers map capacity bytes read-only (pages past EOF fault only if touched, and a reader only
 // touches frames below the watermark it loaded with acquire ordering).
@@ -27,6 +27,7 @@
 
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -49,7 +50,7 @@ class TapeFileWriter {
   bool create(const std::string& path, int64_t capacityFrames, const uint8_t* key32, int sampleRate,
               std::string& err) {
     close(true);
-    if (capacityFrames <= 0 || sampleRate <= 0) { err = "invalid tape capacity"; return false; }
+    if (capacityFrames <= 0 || capacityFrames > (INT64_MAX - kTapeHeaderBytes) / 8 || sampleRate <= 0) { err = "invalid tape capacity"; return false; }
     fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd_ < 0) { err = "cannot create tape"; return false; }
     if (flock(fd_, LOCK_SH | LOCK_NB) != 0) { err = "cannot lease tape"; abandon(path); return false; }
@@ -61,6 +62,9 @@ class TapeFileWriter {
     if (key32) std::memcpy(header + kTapeKeyOffset, key32, 32);
     std::memcpy(header + kTapeCapacityOffset, &capacityFrames, 8);
     if (!writeAll(header, kTapeHeaderBytes, 0)) { err = "cannot write tape header"; abandon(path); return false; }
+    void* mapping = ::mmap(nullptr, kTapeHeaderBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
+    if (mapping == MAP_FAILED) { err = "cannot map tape header"; abandon(path); return false; }
+    header_ = static_cast<uint8_t*>(mapping);
     path_ = path;
     capacity_ = capacityFrames;
     written_ = 0;
@@ -69,18 +73,21 @@ class TapeFileWriter {
 
   /** Appends [frames] interleaved stereo frames at the end, then publishes the new watermark. */
   bool append(const float* interleaved, int64_t frames) {
-    if (fd_ < 0 || frames < 0 || written_ + frames > capacity_) return false;
+    if (fd_ < 0 || finished_ || frames < 0 || frames > capacity_ - written_) return false;
     if (frames == 0) return true;
     if (!writeAll(interleaved, frames * 8, kTapeHeaderBytes + written_ * 8)) return false;
     written_ += frames;
-    return storeWord(kTapeWatermarkOffset, written_);
+    storeWord(kTapeWatermarkOffset, written_);
+    return true;
   }
 
   /** The real frame count is known: shrink the total (readers see end-of-tape there), publish all of it. */
   bool finish(int64_t actualFrames) {
-    if (fd_ < 0 || actualFrames != written_) return false;
-    if (actualFrames != capacity_ && !storeWord(kTapeTotalOffset, actualFrames)) return false;
-    return storeWord(kTapeWatermarkOffset, actualFrames);
+    if (fd_ < 0 || finished_ || actualFrames <= 0 || actualFrames != written_) return false;
+    // append has already published the last samples. Only the end position changes.
+    storeWord(kTapeTotalOffset, actualFrames);
+    finished_ = true;
+    return true;
   }
 
   int64_t written() const { return written_; }
@@ -90,6 +97,9 @@ class TapeFileWriter {
   void close(bool keep) {
     if (fd_ < 0) return;
     if (!keep && !path_.empty()) ::unlink(path_.c_str());
+    ::munmap(header_, kTapeHeaderBytes);
+    header_ = nullptr;
+    finished_ = false;
     ::close(fd_);
     fd_ = -1;
     path_.clear();
@@ -108,10 +118,14 @@ class TapeFileWriter {
     }
     return true;
   }
-  // The frame counts stay far below 2^32, so the upper word is always zero and an 8-byte store is
-  // never observed torn in a way that could overstate the watermark.
-  bool storeWord(int64_t offset, int64_t value) { return writeAll(&value, 8, offset); }
+  // Match TapeSource's acquire loads. pwrite alone does not guarantee atomic publication
+  // to concurrent mmap readers, even for a single naturally aligned header word.
+  void storeWord(int64_t offset, int64_t value) {
+    __atomic_store_n(reinterpret_cast<int64_t*>(header_ + offset), value, __ATOMIC_RELEASE);
+  }
 
+  uint8_t* header_ = nullptr;
+  bool finished_ = false;
   int fd_ = -1;
   std::string path_;
   int64_t capacity_ = 0, written_ = 0;
@@ -122,6 +136,9 @@ class TapeFileWriter {
 inline bool tapeIsStale(const std::string& path, bool remove) {
   const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
   if (fd < 0) return false;
+  // Take the lease before taking the snapshot. Otherwise a writer can finish and
+  // close between pread and flock, making a just-completed tape look abandoned.
+  if (flock(fd, LOCK_EX | LOCK_NB) != 0) { ::close(fd); return false; }
   unsigned char header[kTapeCapacityOffset + 8] = {};
   const ssize_t n = ::pread(fd, header, sizeof(header), 0);
   bool stale = false;
@@ -129,7 +146,7 @@ inline bool tapeIsStale(const std::string& path, bool remove) {
     int64_t total = 0, watermark = 0;
     std::memcpy(&total, header + kTapeTotalOffset, 8);
     std::memcpy(&watermark, header + kTapeWatermarkOffset, 8);
-    stale = watermark < total && flock(fd, LOCK_EX | LOCK_NB) == 0;
+    stale = watermark < total;
     if (stale && remove) ::unlink(path.c_str());
   }
   ::close(fd);

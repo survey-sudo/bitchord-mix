@@ -67,17 +67,20 @@ bool TapeSource::openMmap(const std::string& path, int sampleRate, std::string& 
     err = "cannot open tape: " + path;
     return false;
   }
+  // Read the published watermark BEFORE the file size. An append between fstat and
+  // pread would otherwise reject a healthy growing tape as truncated.
+  unsigned char head[kTapeCapacityOffset + 8] = {};
+  const auto headerBytes = ::pread(fd, head, sizeof(head), 0);
+  const bool tapeHeader = headerBytes == static_cast<ssize_t>(sizeof(head)) &&
+      std::memcmp(head, "BCTAPE01", 8) == 0;
   struct stat st {};
-  if (fstat(fd, &st) != 0 || st.st_size <= 0 || (st.st_size % (2 * sizeof(float))) != 0) {
+  if (headerBytes < 0 || fstat(fd, &st) != 0 || st.st_size <= 0 ||
+      (!tapeHeader && (st.st_size % (2 * sizeof(float))) != 0)) {
     ::close(fd);
     err = "invalid tape file size (must be non-empty stereo float32): " + path;
     return false;
   }
   const size_t fileBytes = static_cast<size_t>(st.st_size);
-  unsigned char head[kTapeCapacityOffset + 8] = {};
-  const bool tapeHeader = fileBytes >= size_t(kTapeHeaderBytes) &&
-      ::pread(fd, head, sizeof(head), 0) == static_cast<ssize_t>(sizeof(head)) &&
-      std::memcmp(head, "BCTAPE01", 8) == 0;
   size_t offset = 0, mapBytes = fileBytes;
   if (tapeHeader) {
     int32_t words[4];
@@ -94,7 +97,9 @@ bool TapeSource::openMmap(const std::string& path, int sampleRate, std::string& 
     // progressive one is mapped at its capacity, but its watermark can only cover bytes that exist.
     const bool progressive = capacity != 0;
     if (!progressive) capacity = total;
-    if (total <= 0 || total > capacity || watermark < 0 || watermark > total || watermark > onDisk ||
+    if (fileBytes < size_t(kTapeHeaderBytes) || total <= 0 || total > capacity ||
+        uint64_t(capacity) > (SIZE_MAX - kTapeHeaderBytes) / 8 ||
+        watermark < 0 || watermark > total || watermark > onDisk ||
         (!progressive && onDisk != total)) {
       ::close(fd); err = "truncated tape"; return false;
     }
@@ -116,8 +121,8 @@ bool TapeSource::openMmap(const std::string& path, int sampleRate, std::string& 
   mappedBytes_ = mapBytes;
   const auto* header = static_cast<const uint8_t*>(ptr);
   if (tapeHeader) {
-    sharedTotal_ = reinterpret_cast<const std::atomic<int64_t>*>(header + kTapeTotalOffset);
-    sharedDecoded_ = reinterpret_cast<const std::atomic<int64_t>*>(header + kTapeWatermarkOffset);
+    sharedTotal_ = reinterpret_cast<const int64_t*>(header + kTapeTotalOffset);
+    sharedDecoded_ = reinterpret_cast<const int64_t*>(header + kTapeWatermarkOffset);
   }
   data_ = reinterpret_cast<const float*>(header + offset);
   totalFrames_ = static_cast<int64_t>((mapBytes - offset) / (2 * sizeof(float)));
@@ -262,6 +267,7 @@ void ContinuousEngine::applyCommands() {
       decks_[0].owner = command.resource; decks_[0].tape = command.resource->tape.get();
       decks_[0].sourceFrame = command.frame; decks_[0].gain = command.gain;
       finished_ = false;
+      starvedReported_ = false;
       continue;
     }
     if (command.kind == Command::ACTIVE || command.kind == Command::NEXT) {
@@ -561,7 +567,10 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
 
     // SOLO mode (kUnity): bit-exact tape * gain before the single persistent limiter.
     DeckSlot& cur = decks_[activeDeck_];
-    if (!cur.tape || cur.sourceFrame >= cur.tape->totalFrames()) {
+    // finish() can shrink the total concurrently, even behind a starved cursor. Use
+    // one snapshot for both the EOF decision and the sub-block length.
+    const int64_t endFrame = cur.tape ? cur.tape->totalFrames() : 0;
+    if (!cur.tape || cur.sourceFrame >= endFrame) {
       // Check gapless handoff to standby deck.
       const int nextDeck = 1 - activeDeck_;
       if (decks_[nextDeck].tape && decks_[nextDeck].sourceFrame < decks_[nextDeck].tape->totalFrames()) {
@@ -572,6 +581,7 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
         gap.terminal.outConsumedEndFrame = cur.sourceFrame;
         clearDeck(cur);
         activeDeck_ = nextDeck;
+        starvedReported_ = false;
         emit(gap);
         gap.type = EngineEvent::Type::DECK_ROLES_SWAPPED;
         emit(gap);
@@ -596,7 +606,7 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
     }
 
     // Limit sub-chunk to remaining frames in current tape.
-    const int64_t tapeRem = cur.tape->totalFrames() - cur.sourceFrame;
+    const int64_t tapeRem = endFrame - cur.sourceFrame;
     if (tapeRem < sub) sub = static_cast<int>(tapeRem);
 
     // Optional post-script 10 ms complementary crossfade back to kUnity.
