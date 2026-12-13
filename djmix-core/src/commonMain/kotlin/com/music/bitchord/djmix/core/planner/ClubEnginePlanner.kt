@@ -41,7 +41,7 @@ import kotlin.math.roundToLong
 internal object ClubEnginePlanner {
     const val NORMAL_PLACEMENTS_PER_MODE = 12
     const val COMPACT_PLACEMENTS_PER_MODE = 6
-    const val MAX_TECHNIQUES = 20
+    const val MAX_TECHNIQUES = 24
     const val MAX_EVALUATED_PLACEMENTS = 720
     private const val RADIO_EDIT_DURATION_MS = 195_000L
     private const val MIN_BLEND_GRID_CONFIDENCE = .45f
@@ -231,7 +231,9 @@ internal object ClubEnginePlanner {
             addAll(arrivalMoves)
             add(DjTechnique.LOOP_ROLL_DROP_SLAM)
             add(DjTechnique.HARMONIC_RISER)
-            if (sharedGlide == null) add(DjTechnique.CLEAN_PHRASE_HANDOVER)
+            if (sharedGlide == null || TrackSignalOps.meterDisagreement(out, incoming)) {
+                add(DjTechnique.CLEAN_PHRASE_HANDOVER)
+            }
         }.take(MAX_TECHNIQUES)
         val context = PlacementContext(request, fading)
         val budget = SearchBudget(searchStats)
@@ -530,75 +532,166 @@ internal object ClubEnginePlanner {
         val closures = (out.structure.sections.map { it.endMs } + out.structure.phrases.map { it.timeMs })
             .distinct().filter { it in floor..(context.outEnd - tail) && !request.outgoingPhraseAt(it).exitBlocked }
             .sortedBy { abs(it - out.durationMs * .82) }
+        val majorArrivals = (incoming.structure.sections.filter {
+            it.type in setOf(SectionType.VERSE, SectionType.CHORUS, SectionType.DROP, SectionType.HOOK)
+        }.map { it.startMs } + TrackSignalOps.effectiveDrops(incoming).map { it.timeMs }).distinct().sorted()
         var evaluated = 0
         for (cue in cues) {
             // Avoid near-duplicate detector marks. Give B at least one bar of its
             // own phrase and no more than the existing eight-bar placement horizon.
-            val arrival = inEvents.firstOrNull { it - cue in inBar..8 * inBar } ?: continue
-            val leadIn = arrival - cue
-            if (arrival + tail + runway > context.inEnd) continue
-            for (closure in closures) {
-                if (evaluated >= NORMAL_PLACEMENTS_PER_MODE || !budget.tryAcquire()) return@buildList
-                evaluated++
-                val incomingStart = closure - leadIn
-                // A is already running. Start automation at its preceding measured
-                // bar, and hold B only for that alignment remainder (never a phrase).
-                val start = context.marks.lastOrNull { it <= incomingStart && it >= floor } ?: continue
-                val hold = incomingStart - start
-                if (hold !in 0..outBar) continue
-                val strike = closure - start
-                val release = strike + tail
-                if (cue + release - hold + runway > context.inEnd || start + release > context.outEnd ||
-                    request.outgoingPhraseAt(start + release).exitBlocked) continue
-                // Unshared clocks give no beat-matched blend. B may only rise slowly under A when a
-                // deck out of the way (sparse pulse, no sung line) is evidenced; otherwise the rise is
-                // brief and the long lead-in plays unheard rather than as two full grooves/vocals.
-                val longRise = quietLeadIn(out, start, closure, outBar, incoming, cue, arrival)
-                val plan = TransitionPlanV1(
-                    planId = "plan-${request.generation}-${recipe.id}-structural-$start-$cue-$closure",
-                    generation = request.generation, outTrackId = out.trackId, inTrackId = incoming.trackId,
-                    outTitle = request.outTitle, inTitle = request.inTitle,
-                    djLevel = legacyLevelForEnergy(request.mixEnergy), mixEnergy = request.mixEnergy,
-                    geometry = TransitionGeometry.STRAIGHT, frozenExitMs = start, frozenEntryMs = cue,
-                    swapDownbeatMs = closure, overlapDurationMs = release, barDurationMs = outBar,
-                    tempoKnots = listOf(TempoKnot(0, start, out.bpm), TempoKnot(release, start + release, out.bpm)),
-                    recipeId = recipe.id, recipeName = move.technique.displayName, recipeDescription = recipe.description,
-                    hasNoStemVariant = true, incomingKeyCamelot = incoming.keyCamelot,
-                    recipeParams = mapOf("clubEngine" to 1.0, "incomingHoldSec" to hold / 1000.0,
-                        "incomingBeatSec" to inBeatSec, "overlapBars" to release.toDouble() / outBar,
-                        "structuralPhraseExchange" to 1.0) +
-                        if (longRise) emptyMap() else mapOf("structuralBriefRise" to 1.0),
-                    choreography = move,
-                    placementReasons = listOf("Native structural phrase exchange",
-                        if (cue == context.baseInFloor) "Incoming opening preserved" else "Incoming structural phrase start",
-                        if (longRise) "Sparse lead-in: sustained rise" else "Both decks active: brief rise"),
-                )
-                val frozen = MusicalEventAlignment.freeze(plan, out, incoming)
-                val shaped = harmonicAndBass(request, frozen, move, strike, release) ?: continue
-                add(stampAudibleExposure(shaped, request, context.baseInFloor, inBar))
-                // Cover different incoming phrases rather than filling the budget
-                // with every outgoing bar paired to the same opening.
-                break
+            val arrival = inEvents.firstOrNull { it - cue in inBar..8 * inBar }
+            if (arrival != null && arrival + tail + runway <= context.inEnd) {
+                val leadIn = arrival - cue
+                var addedCoincident = 0
+                for (closure in closures) {
+                    if (evaluated >= NORMAL_PLACEMENTS_PER_MODE || !budget.tryAcquire()) return@buildList
+                    evaluated++
+                    val incomingStart = closure - leadIn
+                    // A is already running. Start automation at its preceding measured
+                    // bar, and hold B only for that alignment remainder (never a phrase).
+                    val start = context.marks.lastOrNull { it <= incomingStart && it >= floor } ?: continue
+                    val hold = incomingStart - start
+                    if (hold !in 0..outBar) continue
+                    val strike = closure - start
+                    val release = strike + tail
+                    if (cue + release - hold + runway > context.inEnd || start + release > context.outEnd ||
+                        request.outgoingPhraseAt(start + release).exitBlocked) continue
+                    // Unshared clocks give no beat-matched blend. B may only rise slowly under A when a
+                    // deck out of the way (sparse pulse, no sung line) is evidenced; otherwise the rise is
+                    // brief and the long lead-in plays unheard rather than as two full grooves/vocals.
+                    val evidence = leadInEvidence(out, start, closure, outBar, incoming, cue, arrival)
+                    val longRise = evidence == LeadInEvidence.OBSERVED_QUIET
+                    val riseReason = when (evidence) {
+                        LeadInEvidence.OBSERVED_QUIET -> "Sparse lead-in: sustained rise"
+                        LeadInEvidence.UNKNOWN -> "Lead-in evidence unknown: brief rise"
+                        LeadInEvidence.OBSERVED_ACTIVE -> "Both decks active: brief rise"
+                    }
+                    val plan = TransitionPlanV1(
+                        planId = "plan-${request.generation}-${recipe.id}-structural-$start-$cue-$closure",
+                        generation = request.generation, outTrackId = out.trackId, inTrackId = incoming.trackId,
+                        outTitle = request.outTitle, inTitle = request.inTitle,
+                        djLevel = legacyLevelForEnergy(request.mixEnergy), mixEnergy = request.mixEnergy,
+                        geometry = TransitionGeometry.STRAIGHT, frozenExitMs = start, frozenEntryMs = cue,
+                        swapDownbeatMs = closure, overlapDurationMs = release, barDurationMs = outBar,
+                        tempoKnots = listOf(TempoKnot(0, start, out.bpm), TempoKnot(release, start + release, out.bpm)),
+                        recipeId = recipe.id, recipeName = move.technique.displayName, recipeDescription = recipe.description,
+                        hasNoStemVariant = true, incomingKeyCamelot = incoming.keyCamelot,
+                        recipeParams = mapOf("clubEngine" to 1.0, "incomingHoldSec" to hold / 1000.0,
+                            "incomingBeatSec" to inBeatSec, "overlapBars" to release.toDouble() / outBar,
+                            "structuralPhraseExchange" to 1.0) +
+                            if (longRise) emptyMap() else mapOf("structuralBriefRise" to 1.0),
+                        choreography = move,
+                        placementReasons = listOf("Native structural phrase exchange",
+                            if (cue == context.baseInFloor) "Incoming opening preserved" else "Incoming structural phrase start",
+                            riseReason),
+                    )
+                    val frozen = MusicalEventAlignment.freeze(plan, out, incoming)
+                    val shaped = harmonicAndBass(request, frozen, move, strike, release) ?: continue
+                    add(stampAudibleExposure(shaped, request, context.baseInFloor, inBar))
+                    if (++addedCoincident >= 3) break
+                }
             }
-            if (size >= 3) break
+
+            // Non-coincident pickup-to-build placement: when B's cue is its opening or an INTRO/BUILD
+            // start with a payoff in 1..16 bars (e.g. >8 bar intro->verse or multi-bar build lead-in),
+            // hand over immediately over A's closing 1..2 bars with silentAdvanceMs == 0 so B enters
+            // audibly on its pickup/build and reaches its own payoff naturally on its own clock.
+            val cueSection = TrackSignalOps.sectionAt(incoming, cue)
+            val isPickupCue = cue == context.baseInFloor ||
+                cueSection?.type in setOf(SectionType.INTRO, SectionType.BUILD)
+            val pickupArrival = if (isPickupCue) {
+                majorArrivals.firstOrNull { it - cue in (8 * inBar + 1)..16 * inBar }
+                    ?: majorArrivals.firstOrNull { it - cue in inBar..16 * inBar }
+                    ?: inEvents.firstOrNull { it - cue in inBar..16 * inBar }
+            } else null
+            if (pickupArrival != null && pickupArrival <= context.inEnd) {
+                val leadIn = pickupArrival - cue
+                val targetSpan = minOf(2 * outBar, leadIn).coerceAtLeast(outBar / 2)
+                var addedPickup = 0
+                for (closure in closures) {
+                    if (evaluated >= NORMAL_PLACEMENTS_PER_MODE || !budget.tryAcquire()) return@buildList
+                    evaluated++
+                    val start = context.marks.lastOrNull { it <= closure - targetSpan && it >= floor }
+                        ?: context.marks.lastOrNull { it <= closure - outBar && it >= floor }
+                        ?: continue
+                    val strike = closure - start
+                    if (strike !in (outBar / 2)..(4 * outBar)) continue
+                    val release = strike + tail
+                    if (cue + release + runway > context.inEnd || start + release > context.outEnd ||
+                        request.outgoingPhraseAt(start + release).exitBlocked) continue
+                    val plan = TransitionPlanV1(
+                        planId = "plan-${request.generation}-${recipe.id}-pickup-$start-$cue-$closure",
+                        generation = request.generation, outTrackId = out.trackId, inTrackId = incoming.trackId,
+                        outTitle = request.outTitle, inTitle = request.inTitle,
+                        djLevel = legacyLevelForEnergy(request.mixEnergy), mixEnergy = request.mixEnergy,
+                        geometry = TransitionGeometry.STRAIGHT, frozenExitMs = start, frozenEntryMs = cue,
+                        swapDownbeatMs = closure, overlapDurationMs = release, barDurationMs = outBar,
+                        tempoKnots = listOf(TempoKnot(0, start, out.bpm), TempoKnot(release, start + release, out.bpm)),
+                        recipeId = recipe.id, recipeName = move.technique.displayName, recipeDescription = recipe.description,
+                        hasNoStemVariant = true, incomingKeyCamelot = incoming.keyCamelot,
+                        recipeParams = mapOf(
+                            "clubEngine" to 1.0,
+                            "incomingHoldSec" to 0.0,
+                            "incomingBeatSec" to inBeatSec,
+                            "overlapBars" to release.toDouble() / outBar,
+                            "structuralPhraseExchange" to 1.0,
+                            "pickupToBuild" to 1.0,
+                        ),
+                        choreography = move,
+                        placementReasons = listOf(
+                            "Pickup-to-build structural handover",
+                            if (cue == context.baseInFloor) "Incoming opening preserved" else "Incoming structural phrase start",
+                        ),
+                    )
+                    val frozen = MusicalEventAlignment.freeze(plan, out, incoming)
+                    val shaped = harmonicAndBass(request, frozen, move, strike, release) ?: continue
+                    add(stampAudibleExposure(shaped, request, context.baseInFloor, inBar))
+                    if (++addedPickup >= 3) break
+                }
+            }
         }
     }
 
+    private enum class LeadInEvidence { OBSERVED_QUIET, OBSERVED_ACTIVE, UNKNOWN }
+
     /**
      * Same evidence as [sparsePhraseBridges]: the deck that sits underneath must be vocal-free with a
-     * sparse pulse across the lead-in. Missing vocal or per-beat evidence is "not evidenced", which
-     * only shortens the rise; it never rejects the placement.
+     * sparse pulse across the lead-in. Missing vocal or per-beat evidence is [LeadInEvidence.UNKNOWN]
+     * rather than active; both shorten the rise safely without rejecting the placement.
      */
-    private fun quietLeadIn(out: TrackAnalysisV3, outFrom: Long, outTo: Long, outBar: Long,
-        incoming: TrackAnalysisV3, inFrom: Long, inTo: Long): Boolean {
-        fun quiet(track: TrackAnalysisV3, from: Long, to: Long, reference: Float?): Boolean {
-            val vocal = loopVocalEvidence(track, from, to) ?: return false
-            return vocal.peak < .4f && track.lyricSpans.none { it.startMs < to && it.endMs > from } &&
-                sparsePulse(track, from, to, reference)
-        }
+    private fun deckLeadInEvidence(
+        track: TrackAnalysisV3,
+        from: Long,
+        to: Long,
+        reference: Float?,
+    ): LeadInEvidence {
+        val vocal = loopVocalEvidence(track, from, to)
+        val missingBass = track.beatsMs.isEmpty() || track.perBeatSubBassRmsDb.size != track.beatsMs.size
+        if (vocal == null || missingBass) return LeadInEvidence.UNKNOWN
+        val quietVocal = vocal.peak < .4f && track.lyricSpans.none { it.startMs < to && it.endMs > from }
+        return if (quietVocal && sparsePulse(track, from, to, reference)) LeadInEvidence.OBSERVED_QUIET
+        else LeadInEvidence.OBSERVED_ACTIVE
+    }
+
+    private fun leadInEvidence(
+        out: TrackAnalysisV3,
+        outFrom: Long,
+        outTo: Long,
+        outBar: Long,
+        incoming: TrackAnalysisV3,
+        inFrom: Long,
+        inTo: Long,
+    ): LeadInEvidence {
         // `out` already carries the request's external lyric spans (see generateCandidates).
-        return quiet(incoming, inFrom, inTo, incoming.bassAt(inTo + 40)?.toFloat()) ||
-            quiet(out, outFrom, outTo, pulseSamples(out, outFrom - 4 * outBar, outFrom).maxOrNull())
+        val inState = deckLeadInEvidence(incoming, inFrom, inTo, incoming.bassAt(inTo + 40)?.toFloat())
+        val outState = deckLeadInEvidence(out, outFrom, outTo, pulseSamples(out, outFrom - 4 * outBar, outFrom).maxOrNull())
+        return when {
+            inState == LeadInEvidence.OBSERVED_QUIET || outState == LeadInEvidence.OBSERVED_QUIET ->
+                LeadInEvidence.OBSERVED_QUIET
+            inState == LeadInEvidence.UNKNOWN || outState == LeadInEvidence.UNKNOWN ->
+                LeadInEvidence.UNKNOWN
+            else -> LeadInEvidence.OBSERVED_ACTIVE
+        }
     }
 
     private fun pulseSamples(track: TrackAnalysisV3, from: Long, to: Long): List<Float> {

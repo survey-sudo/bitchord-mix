@@ -199,9 +199,10 @@ class DefaultTransitionPlanSelector(
         }
 
         var excluded = excludedRecipeIds
+        var excludedPlans = input.excludedPlanIds
         var lastRefusal: SelectedPlan? = null
         repeat(3) { attempt ->
-            val req = plannerReq.copy(excludedRecipeIds = excluded)
+            val req = plannerReq.copy(excludedRecipeIds = excluded, excludedPlanIds = excludedPlans)
             val (portfolio, traceDetail) = PairPlanner.planPortfolioWithTrace(req, maxCandidates = 3)
             if (attempt == 0) {
                 runCatching {
@@ -270,9 +271,17 @@ class DefaultTransitionPlanSelector(
             )
             if (concrete?.plan != null) return concrete
             if (outcome.value.isFloor) return concrete
+            fun excludeFailedPlacement() {
+                val failedPlanId = outcome.value.planId
+                if (failedPlanId.isBlank() || failedPlanId in excludedPlans) {
+                    excluded = excluded + recipeId
+                } else {
+                    excludedPlans = excludedPlans + failedPlanId
+                }
+            }
             if (input.rankOnly) {
                 lastRefusal = concrete
-                excluded += recipeId
+                excludeFailedPlacement()
                 return@repeat
             }
             // A failed concretization must not reroll the same creative geometry.
@@ -285,7 +294,7 @@ class DefaultTransitionPlanSelector(
                 )
             }
             lastRefusal = concrete
-            excluded = excluded + recipeId
+            excludeFailedPlacement()
         }
         return lastRefusal
     }

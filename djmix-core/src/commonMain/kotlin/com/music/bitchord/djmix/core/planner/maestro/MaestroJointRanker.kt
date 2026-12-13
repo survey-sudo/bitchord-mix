@@ -36,6 +36,7 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.log10
+import kotlin.math.roundToLong
 import kotlin.math.sin
 
 internal val DjTechnique.isVocalStemMove: Boolean
@@ -65,12 +66,28 @@ internal object MaestroJointRanker {
         val lastAudibleOverlapMixMs: Double?,
         val dualVocalClashSec: Double,
         val dualBassClashSec: Double,
+        val unwarpedPulseClashSec: Double,
         val audibleLyricClash: Boolean,
         val outDryCutMixMs: Double,
         val vocalState: SignalEvidenceState,
         val bassState: SignalEvidenceState,
         val hasBassCarve: Boolean,
     )
+
+    private fun nearestBeatMs(beats: List<Long>, sourceMs: Long): Long? {
+        if (beats.isEmpty()) return null
+        val idx = beats.binarySearch(sourceMs)
+        if (idx >= 0) return beats[idx]
+        val ins = -idx - 1
+        val before = beats.getOrNull(ins - 1)
+        val after = beats.getOrNull(ins)
+        return when {
+            before == null -> after
+            after == null -> before
+            sourceMs - before <= after - sourceMs -> before
+            else -> after
+        }
+    }
 
     private fun evaluateMixClock(request: PlannerRequest, plan: TransitionPlanV1): MixClockEvidence {
         val out = request.outTrack
@@ -86,12 +103,16 @@ internal object MaestroJointRanker {
         val teaserStart = move?.incomingLoopStartMixSec?.times(1000)
         val teaserRelease = move?.incomingLoopReleaseMixSec?.times(1000)
         val hold = (plan.recipeParams["incomingHoldSec"] ?: 0.0) * 1000
+        val unwarped = move?.beatMatched != true && out.beatsMs.isNotEmpty() && incoming.beatsMs.isNotEmpty()
+        val outRate = (move?.outgoingRate ?: 1.0).takeIf { it.isFinite() && it > 0.0 } ?: 1.0
+        val inRate = (move?.incomingRate ?: 1.0).takeIf { it.isFinite() && it > 0.0 } ?: 1.0
         val stepMs = 200.0
         var audibleOverlapSec = 0.0
         var firstAudibleOverlapMixMs: Double? = null
         var lastAudibleOverlapMixMs: Double? = null
         var dualVocalClashSec = 0.0
         var dualBassClashSec = 0.0
+        var unwarpedPulseClashSec = 0.0
         var vocalUnknownSec = 0.0
         var bassUnknownSec = 0.0
         var bassCarvedSec = 0.0
@@ -189,6 +210,25 @@ internal object MaestroJointRanker {
                         }
                     }
                 }
+                if (unwarped && outSub >= 0.25 && inSub >= 0.25 &&
+                    outBassDb != null && inBassDb != null && outBassDb > -24.0 && inBassDb > -24.0
+                ) {
+                    val outBeatSrc = nearestBeatMs(out.beatsMs, aAt)
+                    val inBeatSrc = nearestBeatMs(incoming.beatsMs, bAt)
+                    if (outBeatSrc != null && inBeatSrc != null) {
+                        val outBeatMixMs = t + (outBeatSrc - aAt) / outRate
+                        val inNearOutSrc = nearestBeatMs(incoming.beatsMs, bAt + ((outBeatMixMs - t) * inRate).roundToLong())
+                            ?: inBeatSrc
+                        val lagFromOut = abs(outBeatMixMs - (t + (inNearOutSrc - bAt) / inRate))
+                        val inBeatMixMs = t + (inBeatSrc - bAt) / inRate
+                        val outNearInSrc = nearestBeatMs(out.beatsMs, aAt + ((inBeatMixMs - t) * outRate).roundToLong())
+                            ?: outBeatSrc
+                        val lagFromIn = abs(inBeatMixMs - (t + (outNearInSrc - aAt) / outRate))
+                        if (minOf(lagFromOut, lagFromIn) > 35.0) {
+                            unwarpedPulseClashSec += dtSec
+                        }
+                    }
+                }
             }
             startMs += stepMs
         }
@@ -212,6 +252,7 @@ internal object MaestroJointRanker {
             lastAudibleOverlapMixMs = lastAudibleOverlapMixMs,
             dualVocalClashSec = dualVocalClashSec,
             dualBassClashSec = dualBassClashSec,
+            unwarpedPulseClashSec = unwarpedPulseClashSec,
             audibleLyricClash = audibleLyricClash,
             outDryCutMixMs = outDryCutMixMs,
             vocalState = vocalState,
@@ -256,7 +297,7 @@ internal object MaestroJointRanker {
             ok
         }
         fun afterVariety(entries: List<Pair<TransitionPlanV1, CandidateScore>>): List<Pair<TransitionPlanV1, CandidateScore>> {
-            val distinct = entries.distinctBy { it.first.choreography?.technique?.signatureMove ?: it.first.recipeId }
+            val distinct = entries.distinctBy { it.first.realizationFingerprint() }
             val bestFreshFit = distinct.filter { (plan, _) -> plan.choreography?.technique?.signatureMove !in recent }
                 .maxOfOrNull { it.second.fit } ?: Double.NEGATIVE_INFINITY
             return distinct.filterNot { (plan, score) ->
@@ -267,7 +308,7 @@ internal object MaestroJointRanker {
         val kept = finalRanking.take(limit)
         if (kept.isEmpty()) return null
         fun summarise(entries: List<Pair<TransitionPlanV1, CandidateScore>>, ready: (TransitionPlanV1) -> Boolean?) = entries
-            .distinctBy { it.first.choreography?.technique?.signatureMove ?: it.first.recipeId }
+            .distinctBy { it.first.realizationFingerprint() }
             .take(3).map { (plan, score) -> summary(plan, score, ready(plan)) }
         // What was assumed: the stem-enabled pool when one was set aside, else the pool that was ranked.
         val assumedRanked = counterfactual?.let { scored(it.request, it.candidates) } ?: ranked
@@ -327,7 +368,7 @@ internal object MaestroJointRanker {
                 dropped
             }
             .distinctBy { plan ->
-                listOf(plan.recipeId, plan.choreography, plan.frozenExitMs, plan.frozenEntryMs, plan.overlapDurationMs)
+                plan.realizationFingerprint()
             }
             .map { plan ->
                 keys?.qualify(plan) ?: plan
@@ -609,11 +650,21 @@ internal object MaestroJointRanker {
         val highMidHoleCost = if (highMidHoleSec > 1.0 && plan.recipeParams["structuralBriefRise"] != 1.0) {
             ((highMidHoleSec - 1.0) / 4.0).coerceIn(0.0, 1.0) * 0.12
         } else 0.0
+        val outBarSec = outBar / 1000.0
+        val meterClashCost = if (TrackSignalOps.meterDisagreement(out, incoming) &&
+            plan.choreography?.beatMatched == true && mixEvidence.audibleOverlapSec > outBarSec
+        ) {
+            (0.06 + 0.04 * ((mixEvidence.audibleOverlapSec / outBarSec - 1.0).coerceIn(0.0, 4.0))).coerceAtMost(0.22)
+        } else 0.0
+        val unwarpedPulseClashCost = if (mixEvidence.unwarpedPulseClashSec > 0.6) {
+            ((mixEvidence.unwarpedPulseClashSec - 0.6) / 2.0).coerceAtMost(0.14)
+        } else 0.0
         val fit = acoustic * .30 + phraseFit * .18 + vocalProtection * .20 + harmony * .12 +
             energyContinuity * .10 + tempoFit * .10 + songFit +
             0.0 - compactPenalty - entryCost - unearnedLift - openingCost -
             simulatedEnergyCost - harmonyCost - dualVocalCost - mixDualVocalClashCost -
-            bassCollisionCost - highMidHoleCost + arrivalCredit + groove.continuity
+            bassCollisionCost - highMidHoleCost - meterClashCost - unwarpedPulseClashCost +
+            arrivalCredit + groove.continuity
         val otherPeakEvidence = (move == DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE) ||
             (move == DjTechnique.LOOP_ROLL_DROP_SLAM && choreography.nativeDrop) ||
             ((move?.isStemDependentMove == true || move == DjTechnique.GROOVE_TRADE) && plan.requiredStems.isNotEmpty())
@@ -636,7 +687,10 @@ internal object MaestroJointRanker {
             "lift" to (lift ?: Double.NaN), "liftCost" to -unearnedLift, "tilt" to tilt,
             "arrival" to arrivalCredit, "grooveContinuity" to groove.continuity,
             "musical" to (fit + tilt), "taste" to 0.0,
-            "overlapBars" to plan.overlapDurationMs / outBar.toDouble()))
+            "overlapBars" to plan.overlapDurationMs / outBar.toDouble()) +
+            (if (meterClashCost > 0.0) mapOf("meterClashCost" to -meterClashCost) else emptyMap()) +
+            (if (mixEvidence.unwarpedPulseClashSec > 0.0) mapOf("unwarpedPulseClashSec" to mixEvidence.unwarpedPulseClashSec) else emptyMap()) +
+            (if (unwarpedPulseClashCost > 0.0) mapOf("unwarpedPulseClashCost" to -unwarpedPulseClashCost) else emptyMap()))
     }
 
     internal fun styleTilt(energy: Int, move: DjTechnique?, earnedPeak: Boolean, repeatedBlend: Boolean = false): Double {

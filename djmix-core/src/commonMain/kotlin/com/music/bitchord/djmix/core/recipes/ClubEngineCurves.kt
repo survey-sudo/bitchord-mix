@@ -73,6 +73,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     private val structuralExchange = technique == DjTechnique.CLEAN_PHRASE_HANDOVER &&
         plan.recipeParams["structuralPhraseExchange"] == 1.0
     private val briefStructuralRise = structuralExchange && plan.recipeParams["structuralBriefRise"] == 1.0
+    private val pickupToBuild = structuralExchange && plan.recipeParams["pickupToBuild"] == 1.0
     /** Where A's closing high-pass starts: its last four bars, never before the bass swap. */
     private val blendHighPassStart = maxOf(strike, release - 16 * beat)
     /**
@@ -322,8 +323,12 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
             points += swapPoints(center, 2 * halfWidth / beat, if (out == aOwns) 1f else 0f, if (out == aOwns) 0f else 1f)
             aOwns = !aOwns
         }
-        if (aOwns) points += exchange(maxOf(points.last().first, hold, release - 4 * beat), release,
-            if (out) 1f else 0f, if (out) 0f else 1f)
+        if (aOwns) {
+            val fallbackStart = if (pickupToBuild) maxOf(points.last().first, hold, strike, release - 4 * beat)
+                else maxOf(points.last().first, hold, release - 4 * beat)
+            points += exchange(fallbackStart, release,
+                if (out) 1f else 0f, if (out) 0f else 1f)
+        }
         points += release to if (out) 0f else 1f
         return band(low, *points.toTypedArray())
     }
@@ -861,9 +866,11 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                 val start = hold.coerceAtMost(strike)
                 val rise = if (briefStructuralRise) maxOf(start, strike - 4 * beat) else start
                 if (rise > start) add(start, if (out) 1f else 0f)
+                val inRiseFloor = if (pickupToBuild && !briefStructuralRise && rise <= 0.0) 0.18 else 0.0
                 for (index in 0..16) {
                     val u = index / 16.0
-                    val gain = if (out) 1.0 - (1.0 - SWAP_LEVEL) * ease(u) else SWAP_LEVEL * sin(u * PI / 2)
+                    val gain = if (out) 1.0 - (1.0 - SWAP_LEVEL) * ease(u)
+                    else inRiseFloor + (SWAP_LEVEL - inRiseFloor) * sin(u * PI / 2)
                     add(rise + (strike - rise) * u, gain.toFloat())
                 }
                 for (index in 1..16) {
