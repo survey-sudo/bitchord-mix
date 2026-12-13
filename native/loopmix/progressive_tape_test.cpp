@@ -99,5 +99,10 @@ int main() {
     assert(!tapeIsStale(path, true));
   }
   assert(tapeIsStale(path, true));
+  const int broken = ::open(path.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+  assert(broken >= 0 && ::flock(broken, LOCK_SH) == 0);
+  assert(!tapeIsStale(path, true));
+  ::close(broken);
+  assert(tapeIsStale(path, true));
   assert(::rmdir(temp) == 0);
 }

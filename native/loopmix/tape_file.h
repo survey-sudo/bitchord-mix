@@ -131,24 +131,33 @@ class TapeFileWriter {
   int64_t capacity_ = 0, written_ = 0;
 };
 
-/** A tape left behind by a writer that died: complete header but watermark below total, and nobody
- * holds a lease. Deleted when [remove]. Returns true when it was stale. */
+/** Zero for an incomplete or malformed 48 kHz cache entry. Negative means an I/O
+ * error: a transient read failure is not a reason to delete the file. */
+inline int64_t completedTapeFrames(int fd) {
+  uint8_t header[kTapeCapacityOffset + 8] = {};
+  const auto n = ::pread(fd, header, sizeof(header), 0);
+  struct stat st {};
+  if (n < 0 || ::fstat(fd, &st) != 0) return -1;
+  const int32_t format[] = {1, 48000, 2, 32};
+  if (n != static_cast<ssize_t>(sizeof(header)) || std::memcmp(header, "BCTAPE01", 8) ||
+      std::memcmp(header + 8, format, sizeof(format))) return 0;
+  int64_t total, watermark, capacity;
+  std::memcpy(&total, header + kTapeTotalOffset, 8);
+  std::memcpy(&watermark, header + kTapeWatermarkOffset, 8);
+  std::memcpy(&capacity, header + kTapeCapacityOffset, 8);
+  if (total <= 0 || watermark != total || (capacity && capacity < total) ||
+      st.st_size < kTapeHeaderBytes || (st.st_size - kTapeHeaderBytes) % 8 != 0 ||
+      (st.st_size - kTapeHeaderBytes) / 8 != total) return 0;
+  return total;
+}
+
+/** Only for the tape cache. An interrupted create can leave even the header short. */
 inline bool tapeIsStale(const std::string& path, bool remove) {
   const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
   if (fd < 0) return false;
-  // Take the lease before taking the snapshot. Otherwise a writer can finish and
-  // close between pread and flock, making a just-completed tape look abandoned.
-  if (flock(fd, LOCK_EX | LOCK_NB) != 0) { ::close(fd); return false; }
-  unsigned char header[kTapeCapacityOffset + 8] = {};
-  const ssize_t n = ::pread(fd, header, sizeof(header), 0);
-  bool stale = false;
-  if (n == static_cast<ssize_t>(sizeof(header)) && std::memcmp(header, "BCTAPE01", 8) == 0) {
-    int64_t total = 0, watermark = 0;
-    std::memcpy(&total, header + kTapeTotalOffset, 8);
-    std::memcpy(&watermark, header + kTapeWatermarkOffset, 8);
-    stale = watermark < total;
-    if (stale && remove) ::unlink(path.c_str());
-  }
+  // Take the lease before reading, so a writer cannot finish between the two.
+  const bool stale = flock(fd, LOCK_EX | LOCK_NB) == 0 && completedTapeFrames(fd) == 0 &&
+                     (!remove || ::unlink(path.c_str()) == 0);
   ::close(fd);
   return stale;
 }

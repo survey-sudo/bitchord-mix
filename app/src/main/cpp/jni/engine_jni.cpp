@@ -100,17 +100,9 @@ JNIEXPORT void JNICALL ENGINE(tapeClose)(JNIEnv*, jobject, jlong h, jboolean kee
 JNIEXPORT jlong JNICALL ENGINE(tapeComplete)(JNIEnv* env, jobject, jstring path) {
   const int fd = open(text(env, path).c_str(), O_RDONLY | O_CLOEXEC);
   if (fd < 0) return 0;
-  unsigned char head[kTapeCapacityOffset + 8] = {};
-  int64_t total = 0, watermark = 0;
-  struct stat st {};
-  const bool ok = pread(fd, head, sizeof(head), 0) == static_cast<ssize_t>(sizeof(head)) &&
-                  std::memcmp(head, "BCTAPE01", 8) == 0 && fstat(fd, &st) == 0;
-  if (ok) {
-    std::memcpy(&total, head + kTapeTotalOffset, 8);
-    std::memcpy(&watermark, head + kTapeWatermarkOffset, 8);
-  }
+  const auto frames = completedTapeFrames(fd);
   close(fd);
-  return ok && total > 0 && watermark == total && int64_t(st.st_size) >= kTapeHeaderBytes + total * 8 ? total : 0;
+  return frames > 0 ? frames : 0;
 }
 // A tape whose writer died (watermark short of total, no lease held): deleted, true when it was.
 JNIEXPORT jboolean JNICALL ENGINE(tapeReap)(JNIEnv* env, jobject, jstring path) {
