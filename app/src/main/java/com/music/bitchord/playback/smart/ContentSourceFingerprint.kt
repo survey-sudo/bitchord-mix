@@ -17,8 +17,8 @@ import java.util.concurrent.ConcurrentHashMap
  * column it lacks instead of leaving the column out. MediaStore is strict: asked for
  * DocumentsContract's `last_modified`, it throws `IllegalArgumentException: Invalid column
  * last_modified` (MediaProvider.queryInternal -> SQLiteQueryBuilder.enforceStrictColumns). Every
- * library track therefore had no version, so it got no tape, no PCM cache and no persisted
- * analysis. Each provider family is asked only for columns it defines:
+ * M6 MediaStore track queried that way had no tape version. During the E1 trial,
+ * only tapes switch projections; non-tape callers retain their previous identity.
  *
  *  - MediaStore: `_size` and `date_modified` (seconds). These are the file's size and modification
  *    time as MediaStore records them, and they change when the file is rewritten and rescanned.
@@ -37,11 +37,11 @@ internal object ContentSourceFingerprint {
     private val reportedAuthorities = ConcurrentHashMap.newKeySet<String>()
 
     /** Fingerprint of [uri], or null when its provider publishes no usable version. Blocking IPC. */
-    fun of(resolver: ContentResolver, uri: Uri): String? =
-        of(uri.authority) { projection -> resolver.query(uri, projection, null, null, null) }
+    fun of(resolver: ContentResolver, uri: Uri, forTape: Boolean): String? =
+        of(uri.authority, forTape) { projection -> resolver.query(uri, projection, null, null, null) }
 
-    internal fun of(authority: String?, query: (projection: Array<String>) -> Cursor?): String? {
-        if (authority == MediaStore.AUTHORITY) {
+    internal fun of(authority: String?, forTape: Boolean, query: (projection: Array<String>) -> Cursor?): String? {
+        if (forTape && authority == MediaStore.AUTHORITY) {
             val (size, modifiedSec) = firstRow(authority, MEDIA_STORE_PROJECTION, query) ?: return null
             if (size == null || size <= 0L || modifiedSec == null || modifiedSec <= 0L) return null
             return "content:$authority:$size:${modifiedSec}s"

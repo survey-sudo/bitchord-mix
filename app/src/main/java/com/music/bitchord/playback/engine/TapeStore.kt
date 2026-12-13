@@ -96,7 +96,7 @@ internal class TapeStore(cache: File, private val analyzer: TrackAnalyzer) {
                 if (!ok || abort()) return null
                 pcm.finish()
                 if (written <= 0 || written < expected - 12000 || abort() ||
-                    (!streaming && analyzer.loopAssetVersion(id, uri) != asset) || !NativeEngine.tapeFinish(handle, written)) return null
+                    (!streaming && analyzer.tapeAssetVersion(id, uri) != asset) || !NativeEngine.tapeFinish(handle, written)) return null
                 keep = true
                 Tape(id, path, asset, written)
             } finally {

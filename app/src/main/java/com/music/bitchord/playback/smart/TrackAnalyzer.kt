@@ -30,8 +30,6 @@ import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
-import android.provider.DocumentsContract
-import android.provider.OpenableColumns
 import androidx.media3.common.util.UnstableApi
 import com.music.bitchord.data.YtMusicRepository
 import com.music.bitchord.data.listentogether.ListenTogether
@@ -1955,28 +1953,14 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             TrackStoreBridge.contentHashFromFingerprint(trackId, "rendition:${it.key}:${it.contentLength}")
         }
 
-    private fun contentHashForUri(trackId: String, uri: Uri): String? {
+    private fun contentHashForUri(trackId: String, uri: Uri, forTape: Boolean = false): String? {
         val path = uri.path
         val file = path?.let(::File)?.takeIf { it.isFile }
         val fingerprint = if (file != null) {
             "file:${file.canonicalPath}:${file.length()}:${file.lastModified()}"
         } else if (uri.scheme == "content") {
-            val contentMetadata = runCatching {
-                resolver.query(
-                    uri,
-                    arrayOf(OpenableColumns.SIZE, DocumentsContract.Document.COLUMN_LAST_MODIFIED),
-                    null, null, null,
-                )?.use { cursor ->
-                    if (!cursor.moveToFirst()) null else {
-                        val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
-                        val modifiedIndex = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
-                        val size = if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) cursor.getLong(sizeIndex) else -1L
-                        val modified = if (modifiedIndex >= 0 && !cursor.isNull(modifiedIndex)) cursor.getLong(modifiedIndex) else -1L
-                        if (size < 0L && modified < 0L) null else "$size:$modified"
-                    }
-                }
-            }.getOrNull()
-            "content:${uri.authority}:${contentMetadata ?: return null}"
+            // Keep ordinary analysis/provenance keys unchanged during the E1 trial.
+            ContentSourceFingerprint.of(resolver, uri, forTape) ?: return null
         } else {
             return null // No local file/content metadata: never guess a remote cache rendition.
         }
@@ -2171,13 +2155,19 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         val resolved = if (local) uri else analysisUriFor(id, uri) ?: uri
         val copy = headAnalyzer.copyToRead(id, resolved, duration)
         if (copy != null && (local || copy.rendition?.isComplete == true)) {
-            val asset = loopAssetVersion(id, uri)
+            val asset = tapeAssetVersion(id, uri)
             if (asset != null) return TapeInput(copy, asset, false)
         }
         if (local || !cache.canStreamTape(uri)) return null
         val live = AudioCopy(cache.cacheKeyOf(uri), null) { cache.tapeMediaDataSource(uri, abort) }
         return TapeInput(live, "live:${java.util.UUID.randomUUID()}", true)
     }
+
+    // Only engine inputs opt into MediaStore metadata. Enabling new PCM keys for
+    // legacy mixes would change planner eligibility and restored analyses on P4.
+    internal fun tapeAssetVersion(trackId: String, uri: Uri): String? =
+        if (LocalAudioSource.isLocal(uri)) contentHashForUri(trackId, uri, forTape = true)?.let { "$uri|$it" }
+        else loopAssetVersion(trackId, uri)
 
     fun loopAssetVersion(trackId: String, uri: Uri): String? {
         if (LocalAudioSource.isLocal(uri)) return contentHashForUri(trackId, uri)?.let { "$uri|$it" }
