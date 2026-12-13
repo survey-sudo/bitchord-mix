@@ -23,6 +23,13 @@ import com.music.bitchord.playback.smart.TrackAnalyzer
 import java.io.File
 import java.util.concurrent.Executors
 import kotlinx.coroutines.*
+import kotlin.math.roundToLong
+
+/** A gapless join trims measured silence only. A beat marker is not a silence measurement. */
+internal fun gaplessStartFrame(audibleStart: Double?, frames: Long): Long {
+    if (audibleStart == null || !audibleStart.isFinite() || audibleStart <= 0.0) return 0L
+    return (audibleStart * 48000).roundToLong().takeIf { it in 0L until frames } ?: 0L
+}
 
 /** Main owns the queue. One serial control worker owns native publications, moves and
  * reclamation. Long-running decode and preparation never block that worker. */
@@ -255,7 +262,10 @@ internal class EnginePlayer(
             if (gen != generation || next == null) return@launch
             val b = decode(next, token, gen)
             if (gen != generation) return@launch
-            if (b == null || !withContext(serial) { gen == generation && NativeEngine.next(out.handle, b.path, 0, loudness(next.item.mediaId)) }) {
+            val trim = b?.let { gaplessStartFrame(analyzer.analysisFor(it.id).audibleStartTime, it.frames) } ?: 0L
+            if (b == null || !withContext(serial) {
+                    gen == generation && NativeEngine.next(out.handle, b.path, trim, loudness(next.item.mediaId))
+                }) {
                 if (gen == generation) {
                     attempt = EngineStep.EXO_BOUNDARY
                     log("TAPE_STARVED", "incoming")
