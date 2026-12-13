@@ -179,6 +179,9 @@ class ContinuousEngine {
   int sampleRate() const { return sampleRate_; }
   int64_t engineFrame() const { return publishedFrame_.load(std::memory_order_acquire); }
   int64_t currentSourceFrame() const { return publishedSource_.load(std::memory_order_acquire); }
+  // Output frames spent waiting for the current song. The engine clock keeps
+  // ticking through silence, but the source position and musical cues must not.
+  int64_t bufferedSilence() const { return bufferedSilence_.load(std::memory_order_acquire); }
   int limiterLatencyFrames() const { return limiter_.latencyFrames(); }
 
   /** Load initial active deck tape (before rendering starts). */
@@ -248,6 +251,7 @@ class ContinuousEngine {
   // Only touched by the control worker; bounded to 64 outstanding publications.
   std::vector<std::unique_ptr<Resource>> resources_;
   bool starvedReported_ = false;
+  std::atomic<int64_t> bufferedSilence_{0};
   std::atomic<int64_t> publishedFrame_{0}, publishedSource_{0};
   std::atomic<bool> publishedFinished_{false};
 

@@ -35,10 +35,22 @@ int main() {
   }
   assert(writer.append(pcm.data(), 24000));
   assert(reader->decodedFrames() == 24000);
+  {
+    ContinuousEngine engine;
+    engine.loadActiveDeck(reader, 23999);
+    float out[8], pre[8];
+    assert(engine.renderBlock(out, 4, pre));
+    assert(pre[0] == pcm[47998] && pre[2] == 0);
+    assert(engine.currentSourceFrame() == 24000 && engine.bufferedSilence() == 3);
+    assert(writer.append(pcm.data() + 48000, 125));
+    assert(engine.renderBlock(out, 4, pre));
+    assert(pre[0] == pcm[48000] && pre[1] == pcm[48001]);
+    assert(engine.currentSourceFrame() == 24004 && engine.bufferedSilence() == 3);
+  }
   assert(!writer.append(pcm.data(), kCapacity));
   assert(!writer.finish(kFrames));
   std::thread producer([&] {
-    for (int i = 24000; i < kFrames; i += 125) assert(writer.append(pcm.data() + i * 2, 125));
+    for (int i = 24125; i < kFrames; i += 125) assert(writer.append(pcm.data() + i * 2, 125));
     assert(writer.finish(kFrames));
     assert(!writer.append(pcm.data(), 1));
     writer.close(true);

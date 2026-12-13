@@ -144,7 +144,7 @@ JNIEXPORT jboolean JNICALL ENGINE(arm)(JNIEnv* env, jobject, jlong h, jlong rend
     auto ps = prepareContinuousScript(std::move(r), text(env,id), gen, 0, handover, incoming,
                                       tape(env,a), tape(env,b), error, outGain, inGain);
     if (!ps) return false;
-    ps->originEngineFrame = base + ps->outStartSourceFrame;
+    ps->originEngineFrame = base + ps->outStartSourceFrame + stream(h).engine.bufferedSilence();
     ps->horizonEngineFrame += ps->originEngineFrame;
     ps->endEngineFrame += ps->originEngineFrame;
     return stream(h).engine.armScript(std::move(ps));

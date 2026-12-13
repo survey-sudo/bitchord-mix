@@ -268,6 +268,7 @@ void ContinuousEngine::applyCommands() {
       decks_[0].sourceFrame = command.frame; decks_[0].gain = command.gain;
       finished_ = false;
       starvedReported_ = false;
+      bufferedSilence_.store(0);
       continue;
     }
     if (command.kind == Command::ACTIVE || command.kind == Command::NEXT) {
@@ -467,6 +468,7 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
         // Release outgoing deck slot.
         clearDeck(decks_[activeDeck_]);
         activeDeck_ = nextDeck;
+        bufferedSilence_.store(0);
 
         ObservedTerminalHandoff term{};
         term.firstStillPlayableInFrame = done->handoverInSourceFrame;
@@ -581,6 +583,7 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
         gap.terminal.outConsumedEndFrame = cur.sourceFrame;
         clearDeck(cur);
         activeDeck_ = nextDeck;
+        bufferedSilence_.store(0);
         starvedReported_ = false;
         emit(gap);
         gap.type = EngineEvent::Type::DECK_ROLES_SWAPPED;
@@ -618,14 +621,16 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
     }
 
     bool starvedBlock = false;
+    int held = 0;
     for (int i = 0; i < sub; ++i) {
       if (sourceFrames) sourceFrames[offset + i] = cur.sourceFrame;
       float preL = 0.f, preR = 0.f;
-      cur.tape->readFrame(cur.sourceFrame, preL, preR, starvedBlock);
+      const bool available = cur.tape->readFrame(cur.sourceFrame, preL, preR, starvedBlock);
       const float gain = soloGain(cur, engineFrame_ + i);
       preL *= gain;
       preR *= gain;
-      cur.sourceFrame++;
+      if (available) ++cur.sourceFrame;
+      else ++held;
 
       if (i < fadeSub) {
         const int doneF = postScriptFadeTotal_ - postScriptFadeRemaining_;
@@ -648,6 +653,7 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
       outInterleaved[2 * (offset + i)] = limited.left;
       outInterleaved[2 * (offset + i) + 1] = limited.right;
     }
+    if (held) bufferedSilence_.fetch_add(held, std::memory_order_release);
     // A decode that is behind starves block after block: say so once per episode, not 100 times a second.
     if (starvedBlock) {
       if (!starvedReported_) {

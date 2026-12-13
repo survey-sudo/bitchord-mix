@@ -170,8 +170,6 @@ internal class EngineOutput(private val dsp: DspChain, private val failed: (Thro
         }
         while (!stopping) {
             if (running && !playing && !dead) { device.pause(); running = false }
-            // A paused device with a full buffer accepts no write, so resume cannot wait for one.
-            if (primed && playing && !running && !dead) { device.play(); running = true }
             account()
             val count = device.underrunCount
             if (count > drops) underruns += count - drops
@@ -198,6 +196,9 @@ internal class EngineOutput(private val dsp: DspChain, private val failed: (Thro
             }
             if (gain != volume) { gain = volume; device.setVolume(gain) }
             if (!playing) { LockSupport.park(); continue }
+            // Apply the latest volume before restarting a primed device. Its full
+            // buffer won't accept a write until playback resumes.
+            if (primed && !running) { device.play(); running = true }
             if (cursor == written) {
                 val n = NativeEngine.read(handle, cursor, block.samples)
                 if (n == 0) { waitForAudio(); continue }
