@@ -20,16 +20,29 @@ get_filename_component(BITCHORD_NATIVE_DIR
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# Pinned PFFFT float backend for analysis and the two Signalsmith renderers.
+set(PFFFT_DIR "${BITCHORD_NATIVE_DIR}/third_party/pffft")
+add_library(bitchord_pffft STATIC
+    ${PFFFT_DIR}/pffft.c
+    ${PFFFT_DIR}/pffft_common.c)
+set_target_properties(bitchord_pffft PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_compile_options(bitchord_pffft PRIVATE -O3 -fno-fast-math -ffp-contract=off -fvisibility=hidden)
+# Signalsmith's platform/fft-pffft.h looks for pffft/pffft.h.
+target_include_directories(bitchord_pffft PUBLIC ${BITCHORD_NATIVE_DIR}/third_party)
+
 add_library(bitchord_analysis SHARED
     ${BITCHORD_NATIVE_DIR}/analyzer/audio_analysis.cpp
     ${BITCHORD_NATIVE_DIR}/analyzer/tempo_analysis.cpp
     ${BITCHORD_NATIVE_DIR}/analyzer/resampler.cpp
     ${BITCHORD_NATIVE_DIR}/analyzer/mel_spectrogram.cpp
     ${BITCHORD_NATIVE_DIR}/analyzer/vocal_spectrogram.cpp
+    ${BITCHORD_NATIVE_DIR}/analyzer/structure_frames.cpp
+    ${BITCHORD_NATIVE_DIR}/analyzer/perception.cpp
     # AUTOMIX-V2(B): 4-stem separation DSP (STFT/Wiener/iSTFT/chunking) + JNI.
     ${BITCHORD_NATIVE_DIR}/analyzer/stem_dsp.cpp
     jni/analysis_jni.cpp
     jni/mel_jni.cpp
+    jni/structure_perception_jni.cpp
     jni/vocal_jni.cpp
     jni/npu_jni.cpp
     # AUTOMIX-V2(A): dlopen bridge to the Orchard NPU add-on runtime. Opened by
@@ -45,12 +58,14 @@ target_include_directories(bitchord_analysis PRIVATE
 )
 
 # ADR 0008: Deterministic FP across analyzer, loopmix, and stretch (no -ffast-math,
-# contraction off) so device and host CLI renders match bit-for-bit, with -Wall -Wextra.
+# contraction off), with -Wall -Wextra. PFFFT uses distinct SIMD kernels on
+# AArch64 and x86-64; compare across architectures with a sample tolerance.
 target_compile_options(bitchord_analysis PRIVATE -O3 -fno-fast-math -ffp-contract=off -Wall -Wextra -fvisibility=hidden)
 
 find_library(log-lib log)
 find_library(dl-lib dl)
-target_link_libraries(bitchord_analysis ${log-lib} ${dl-lib})
+target_compile_definitions(bitchord_analysis PRIVATE SIGNALSMITH_USE_PFFFT)
+target_link_libraries(bitchord_analysis PRIVATE bitchord_pffft ${log-lib} ${dl-lib})
 
 # 16KB page-size support (Android 15+ 16KB kernels, Play requirement): align
 # LOAD segments to 16KB. A superset of 4KB alignment, so 4KB devices are
@@ -60,8 +75,7 @@ target_link_options(bitchord_analysis PRIVATE "-Wl,-z,max-page-size=16384")
 # Automix's loop mix: two Signalsmith Stretch decks looping whole bars on a
 # ramping tempo, rendered inside the outgoing player's audio sink. Signalsmith
 # Stretch and its FFT (signalsmith-linear) are MIT and header-only, vendored
-# under native/third_party. ADR 0008: -fno-fast-math -ffp-contract=off matches
-# host CLI renders for SHA-256 bit-identity.
+# under native/third_party. The host CLI mirrors the PFFFT backend and FP flags.
 add_library(bitchord_loopmix SHARED
     ${BITCHORD_NATIVE_DIR}/loopmix/loop_mix_renderer.cpp
     ${BITCHORD_NATIVE_DIR}/loopmix/continuous_engine.cpp
@@ -75,6 +89,8 @@ target_include_directories(bitchord_loopmix PRIVATE
     ${BITCHORD_NATIVE_DIR}/third_party
 )
 target_compile_options(bitchord_loopmix PRIVATE -O3 -fno-fast-math -ffp-contract=off -Wall -Wextra -fvisibility=hidden)
+target_compile_definitions(bitchord_loopmix PRIVATE SIGNALSMITH_USE_PFFFT)
+target_link_libraries(bitchord_loopmix PRIVATE bitchord_pffft)
 target_link_options(bitchord_loopmix PRIVATE "-Wl,-z,max-page-size=16384")
 
 # Pitch correction for a beat-matched blend. Same Signalsmith Stretch the loop
@@ -91,7 +107,8 @@ target_include_directories(bitchord_stretch PRIVATE
 target_compile_options(bitchord_stretch PRIVATE -O3 -fno-fast-math -ffp-contract=off -Wall -Wextra -fvisibility=hidden)
 target_link_options(bitchord_stretch PRIVATE "-Wl,-z,max-page-size=16384")
 find_library(stretch-log log)
-target_link_libraries(bitchord_stretch ${stretch-log})
+target_compile_definitions(bitchord_stretch PRIVATE SIGNALSMITH_USE_PFFFT)
+target_link_libraries(bitchord_stretch PRIVATE bitchord_pffft ${stretch-log})
 
 # DSD playback (DSF/DFF). The decimator turns 1-bit DSD into float PCM for
 # DsdExtractor; DST is the lossless compression SACD rips use inside DFF.

@@ -35,6 +35,13 @@ object StructureAnalyzer {
         val bass: Float,
     )
 
+    /** Optional per-call accelerator. A missing result leaves the common front ends in charge. */
+    fun interface FrameProvider {
+        fun extract(pcm: FloatArray, sampleRate: Int, includeV2: Boolean): FrameBatch?
+    }
+
+    class FrameBatch(val legacyRows: FloatArray, val v2: BarFeatureExtractor.Frames?)
+
     fun analyseBars(
         trackKey: String,
         durationSec: Double,
@@ -358,25 +365,28 @@ object StructureAnalyzer {
         stems: StemBars? = null,
         v2Vocal: FloatArray? = null,
         inputFingerprint: String = "",
+        frameProvider: FrameProvider? = null,
     ): SongMap {
-        val mono = if (sampleRate == RATE) pcm else resample(pcm, sampleRate, RATE)
-        val frames = frames(mono)
+        fun v2HasBudget() = startedMs <= 0L || now() <= 0L || now() - startedMs < PhraseConfig.STRUCT_TIMEOUT_MS / 2
+        val monoSize = resampledSize(pcm.size, sampleRate, RATE)
+        val batch = frameProvider?.extract(pcm, sampleRate, AutomixV2Structure.enabled && v2HasBudget())
+        val frames = batch?.let { unpackLegacyFrames(it.legacyRows, monoSize) }
+            ?: frames(if (sampleRate == RATE) pcm else resample(pcm, sampleRate, RATE))
         checkTime(startedMs, now)
-        val pcmDurationSec = mono.size / RATE.toDouble()
+        val pcmDurationSec = monoSize / RATE.toDouble()
         val effectiveDuration = if (fullTrackDurationSec > 0.0) maxOf(pcmDurationSec, fullTrackDurationSec) else pcmDurationSec
         val effectivePartial = partial || (fullTrackDurationSec > pcmDurationSec + 1.0)
         val beatSec = 60.0 / bpm.coerceAtLeast(1.0)
         val barSec = beatSec * 4.0
         val barsN = max(1, (pcmDurationSec / barSec).toInt())
         var downbeats = DoubleArray(barsN) { it * barSec }
-        // AUTOMIX-V2(D): own front end at the caller's rate + bar-phase repair. Skipped
-        // (vc80 path untouched) when disabled or when half the time budget is gone.
+        // AUTOMIX-V2(D): own frame geometry at the caller's rate + bar-phase repair.
+        // Only start a fallback frame extraction if half the time budget remains.
         var v2Bars: List<V2Bar>? = null
         var v2GridConfidence: Float? = null
-        val budgetLeft = startedMs <= 0L || now() <= 0L || now() - startedMs < PhraseConfig.STRUCT_TIMEOUT_MS / 2
-        if (AutomixV2Structure.enabled && budgetLeft) {
+        if (AutomixV2Structure.enabled && (batch?.v2 != null || v2HasBudget())) {
             runCatching {
-                val v2Frames = BarFeatureExtractor.frames(pcm, sampleRate)
+                val v2Frames = batch?.v2 ?: BarFeatureExtractor.frames(pcm, sampleRate)
                 val hinted = gridFromHint(downbeatsHint, barSec, pcmDurationSec)
                 val est = if (hinted == null && AutomixV2Structure.estimateGrid) {
                     BarFeatureExtractor.estimateGrid(v2Frames, bpm, pcmDurationSec)
@@ -1016,8 +1026,23 @@ object StructureAnalyzer {
 
     private class Frame(val mfcc: FloatArray, val chroma: FloatArray, val rmsDb: Float, val low: Float, val flux: Float)
 
+    private fun silentFrame() = Frame(FloatArray(13), FloatArray(12), -80f, 0f, 0f)
+
+    private fun unpackLegacyFrames(rows: FloatArray, monoSize: Int): List<Frame>? {
+        // Native layout: c0..c12, chroma x12, time-domain dBFS, bass ratio, log-mel flux.
+        val count = if (monoSize < FRAME) 0 else 1 + (monoSize - FRAME) / HOP
+        val stride = 28
+        if (rows.size.toLong() != count.toLong() * stride) return null
+        if (count == 0) return listOf(silentFrame())
+        return List(count) { frame ->
+            val i = frame * stride
+            Frame(rows.copyOfRange(i, i + 13), rows.copyOfRange(i + 13, i + 25),
+                rows[i + 25], rows[i + 26], rows[i + 27])
+        }
+    }
+
     private fun frames(mono: FloatArray): List<Frame> {
-        if (mono.size < FRAME) return listOf(Frame(FloatArray(13), FloatArray(12), -80f, 0f, 0f))
+        if (mono.size < FRAME) return listOf(silentFrame())
         val fft = Fft(FRAME)
         val window = FloatArray(FRAME) { (0.5f - 0.5f * cos(2.0 * PI * it / (FRAME - 1))).toFloat() }
         val mel = melBankCache
@@ -1083,7 +1108,7 @@ object StructureAnalyzer {
             val t0 = downbeats[b]
             val t1 = if (b + 1 < downbeats.size) downbeats[b + 1] else t0 + beatSec * 4
             val from = (t0 * RATE / HOP).toInt().coerceIn(0, frames.size)
-            val to = (t1 * RATE / HOP).toInt().coerceIn(from + 1, frames.size)
+            val to = (t1 * RATE / HOP).toInt().coerceIn(min(from + 1, frames.size), frames.size)
             val slice = frames.subList(from, to.coerceAtMost(frames.size))
             if (slice.isEmpty()) {
                 bars.add(Bar(FloatArray(13), FloatArray(12), -80f, 0f, 0f, 0f))
@@ -1178,9 +1203,12 @@ object StructureAnalyzer {
         return bank
     }
 
+    private fun resampledSize(size: Int, from: Int, to: Int): Int =
+        if (size == 0 || from <= 0 || from == to) size else (size.toLong() * to / from).toInt().coerceAtLeast(1)
+
     private fun resample(input: FloatArray, from: Int, to: Int): FloatArray {
         if (from <= 0 || input.isEmpty()) return input
-        val n = (input.size.toLong() * to / from).toInt().coerceAtLeast(1)
+        val n = resampledSize(input.size, from, to)
         val out = FloatArray(n)
         val ratio = from.toDouble() / to
         for (i in 0 until n) {

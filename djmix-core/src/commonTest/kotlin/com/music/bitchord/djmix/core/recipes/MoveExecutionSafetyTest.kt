@@ -166,11 +166,12 @@ class MoveExecutionSafetyTest {
 
 
     @Test
-    fun beatMatchedDubEchoKeepsItsFavouredStrikeLanding() {
+    fun beatMatchedDubEchoBloomsAcrossStrikeAndDecaysCleanly() {
         val c = curves(DjTechnique.DUB_ECHO_FREEZE, beatMatched = true)
         val echo = c.landingSend(EnvelopeKind.ECHO_SEND)
         assertTrue(at(echo, c.strike - c.beat) > .5f)
-        assertEquals(0f, at(echo, c.strike))
+        assertTrue(at(echo, c.strike) > .4f, "dub echo must carry through the strike instead of vanishing before payoff")
+        assertEquals(0f, at(echo, c.release))
     }
 
     @Test

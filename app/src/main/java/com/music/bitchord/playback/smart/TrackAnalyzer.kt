@@ -29,6 +29,7 @@ import android.os.Build
 import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
+import android.provider.MediaStore
 import android.util.Log
 import androidx.media3.common.util.UnstableApi
 import com.music.bitchord.data.YtMusicRepository
@@ -38,11 +39,9 @@ import com.music.bitchord.data.model.SearchResult
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.sources.SourceResolver
 import com.music.bitchord.data.sources.TrackMatcher
-import com.music.bitchord.djmix.core.analysis.BeatGridSnap
 import com.music.bitchord.djmix.core.analysis.BeatGridVerifier
 import com.music.bitchord.djmix.core.analysis.BeatVerificationRequest
-import com.music.bitchord.djmix.core.analysis.PerBeatFeatures
-import com.music.bitchord.djmix.core.analysis.VocalPhraseTracker
+import com.music.bitchord.djmix.core.analysis.BeatVerificationResult
 import com.music.bitchord.djmix.core.contracts.LyricPhraseSpan
 import com.music.bitchord.playback.AudioCache
 import com.music.bitchord.playback.AutomixTelemetry
@@ -59,8 +58,6 @@ import com.music.bitchord.playback.djmix.work.QueuePrepDelegate
 import com.music.bitchord.playback.djmix.work.QueuePrepRegistry
 import com.music.bitchord.playback.smart.structure.AutomixV2Structure
 import com.music.bitchord.playback.smart.structure.OrtStructureModel
-import com.music.bitchord.playback.smart.structure.TrackStructureAnalyzer
-import com.music.bitchord.playback.smart.structure.TrackStructureRequest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -94,7 +91,6 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
-import kotlin.math.roundToLong
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -478,6 +474,8 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         elapsedNow = ::elapsedNow,
         copyToRead = { trackId, uri, durationSeconds -> headAnalyzer.copyToRead(trackId, uri, durationSeconds) },
         structureModel = { structureModel },
+        verifyBeatGrid = ::verifyBeatGrid,
+        lyricSpansSource = { trackId, durationMs -> lyricPhraseSpansSource?.invoke(trackId, durationMs).orEmpty() },
     )
 
     /** ID-only workers resolve disk-backed sources on IO and await real FULL/terminal updates. */
@@ -582,6 +580,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         renderBuilding = DjmixHeavyJobLock.renderBuildActive,
         analysisPending = running.isNotEmpty(),
         decodePending = PrepPriority.decodePending,
+        planningPending = PrepPriority.planningPending,
     )
 
     /**
@@ -685,6 +684,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                             // waiting for bytes or cores. Render/mix only gate admission of the next window.
                             val analysisPending = running.isNotEmpty()
                             val decodeStalled = PrepPriority.decodeStalled(STEM_DECODE_GRACE_MS)
+                            val planningStalled = PrepPriority.planningStalled(STEM_DECODE_GRACE_MS)
                             val cause = when {
                                 !continuation.isActive -> "cancelled"
                                 released || stopped -> "stopped"
@@ -694,13 +694,14 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                                 token.isCancelled -> "token_cancelled"
                                 thermalPause -> "thermal"
                                 analysisPending -> "yield_analysis"
+                                planningStalled -> "yield_planning"
                                 decodeStalled -> "yield_decode"
                                 !stemMemorySufficient(32L * 1024 * 1024) -> "low_memory"
                                 else -> null
                             }
                             if (cause != null) {
                                 abortCause.compareAndSet(null, cause)
-                                if (cause == "yield_analysis" || cause == "yield_decode") yielded.set(true)
+                                if (cause == "yield_analysis" || cause == "yield_decode" || cause == "yield_planning") yielded.set(true)
                             }
                             cause != null
                         }
@@ -831,17 +832,10 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                         elapsedNow() >= optionalDeadline ||
                         running.any { it != trackId } ||
                         (foregroundTrackA != null && trackId != foregroundTrackA && trackId != foregroundTrackB) }
-                    if (abort()) return@runCatching
-                    // Optional stages never queue for the foreground memory permit. They
-                    // release it only after the actual stage returns, including native work.
-                    val perceived = DjmixHeavyJobLock.tryWithHeavyJobLock {
-                        enrichPassWithPerception(trackId, uri, WholeTrack(baseline), abort).analysis
-                    } ?: baseline
-                    val refined = if (npuStemBridge.canRefineBoundaryVocals()) {
-                        wholeTrackPipeline.refineBoundaryVocals(trackId, uri, perceived, {
-                            abort() || !npuStemBridge.canRefineBoundaryVocals()
-                        })
-                    } else perceived
+                    if (abort() || !npuStemBridge.canRefineBoundaryVocals()) return@runCatching
+                    val refined = wholeTrackPipeline.refineBoundaryVocals(trackId, uri, baseline) {
+                        abort() || !npuStemBridge.canRefineBoundaryVocals()
+                    }
                     if (refined === baseline || abort() || !results.replace(trackId, baseline, refined)) return@runCatching
                     PhraseMaps.get(trackId)?.let { map -> PhraseMaps.put(trackId, SongMapEnrichment.enrich(map, refined)) }
                     if (trackId !in provisional && trackId !in sourcePending) {
@@ -957,6 +951,13 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             try {
                 // AE3 djmix.db first: a fresh HEAD_TAIL/FULL row restores without ORT.
                 if (storeBridge.restoreFromDjmixStore(trackId) || results.containsKey(trackId)) return@execute
+                // Legacy JSON has no source hash. If this MediaStore row can be versioned,
+                // a DB miss must earn a source-bound row instead of reviving an unbound grid.
+                // Keep the legacy fallback when the DB or provider metadata is unavailable.
+                val uri = analysisUris[trackId]
+                if (uri != null && uri.authority == MediaStore.AUTHORITY && storeBridge.djmixStore != null &&
+                    contentHashForUri(trackId, uri) != null
+                ) return@execute
                 val stored = store.load(trackId)?.let {
                     it.copy(provenance = it.provenance?.detached() ?: TrackAnalysisProvenance.UNKNOWN)
                 } ?: return@execute
@@ -1613,6 +1614,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             modelPath = {
                 AutomixModels.verifiedPathOrNull(AutomixModels.BEAT) ?: beatVerifierModelPath()
             },
+            inferenceThreads = { NpuSession.analysisIntraOpThreads(concurrentSibling = false) },
         )
     }
 
@@ -1631,231 +1633,13 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         )
     }.getOrNull()?.takeIf { it.isFile }?.absolutePath
 
-    /**
-     * Enriches one whole-track pass in place under the same heavy-job lock.
-     * Any failure degrades to the unenriched baseline: perception adds
-     * evidence, it never gates the analysis.
-     */
-    private fun enrichPassWithPerception(trackId: String, analysisUri: Uri, pass: WholeTrack, shouldAbort: () -> Boolean): WholeTrack {
-        val baseline = pass.analysis ?: return pass
-        if (pass.aborted || baseline.quality != TrackAnalysis.QUALITY_FULL || !baseline.isUsable) return pass
-        val enriched = runCatching { computePerception(trackId, analysisUri, baseline, shouldAbort) }
-            .onFailure { AnalysisLog.warn("Perception enrichment skipped for $trackId", it) }
-            .getOrDefault(baseline)
-        return if (enriched === baseline) pass else WholeTrack(enriched, pass.decodedShort, pass.aborted)
-    }
-
-    /**
-     * The perception pass over one FULL analysis: kick-transient micro-snap,
-     * per-beat sub-bass RMS and
-     * 12-bin chroma, DJ phrase roles, and the anti-butchering integrity
-     * window — all over a fresh mono decode of the same copy the pipeline
-     * analysed (the pipeline's own buffer is released before this runs).
-     */
-    private fun computePerception(trackId: String, analysisUri: Uri, baseline: TrackAnalysis, shouldAbort: () -> Boolean): TrackAnalysis {
-        if (stopped || released || overheated || shouldAbort()) return baseline
-        val durationMs = (baseline.duration * 1000.0).roundToLong()
-        if (durationMs <= 0L || durationMs > MAX_PERCEPTION_TRACK_MS) return baseline
-        val beatsPerBar = baseline.beatsPerBar.coerceIn(2, 12)
-        val beatsSec = baseline.wholeTrackBeats.ifEmpty {
-            (baseline.headBeats?.beats.orEmpty() + baseline.tailBeats?.beats.orEmpty())
-                .filter { it.isFinite() && it >= 0.0 }
-        }.ifEmpty {
-            if (baseline.bpm > 1.0 && baseline.downbeats.isNotEmpty()) {
-                // Expand each downbeat into its bar beats, as the V3 mapper does.
-                val beatSec = 60.0 / baseline.bpm
-                baseline.downbeats.flatMapIndexed { index, down ->
-                    val next = baseline.downbeats.getOrNull(index + 1) ?: (down + beatSec * beatsPerBar)
-                    (0 until beatsPerBar).map { step -> down + step * beatSec }.filter { it < next }
-                }
-            } else {
-                emptyList()
-            }
-        }.filter { it.isFinite() && it >= 0.0 }.distinct().sorted()
-        if (beatsSec.isEmpty()) return baseline
-
-        AudioCriticalWindow.awaitIfCritical(shouldAbort)
-        if (shouldAbort()) return baseline
-        val copy = headAnalyzer.copyToRead(trackId, analysisUri, baseline.duration) ?: return baseline
-        val decoded = runCatching {
-            copy.open()?.use {
-                AudioDecoder.decodeRegion(it, 0.0, baseline.duration, trackId, "perception") { shouldAbort() || yieldOrStopped() }
-            }
-        }.getOrNull() ?: return baseline
-        val (decodedPcm, actualStart) = decoded
-        // Comb fitting and the per-beat DSP below take global beat timestamps
-        // but no PCM offset. Honour a genuinely late first PTS here as well.
-        val pcm = AudioDecoder.atTrackOrigin(decodedPcm, actualStart) ?: return baseline
-        val rate = pcm.sampleRate.toInt()
-        if (rate < 8_000 || pcm.samples.size < rate) return baseline
-        val samples = pcm.samples
-        if (stopped || released || overheated) return baseline
-
-        val beatsMs = beatsSec.map { (it * 1000.0).roundToLong() }.distinct().sorted()
-        val downbeatsMs = baseline.downbeats.filter { it.isFinite() && it >= 0.0 }
-            .map { (it * 1000.0).roundToLong() }.distinct().sorted()
-
-        AudioCriticalWindow.awaitIfCritical(shouldAbort)
-        if (shouldAbort()) return baseline
-        // Syvenu is already RMS-gated/calibrated by WholeTrackPipeline before
-        // baseline publication. Recalibration here would subtract its floor twice.
-        // 2. Beat This! replaces a weak or 2:3-ambiguous grid, then a 1 ms comb
-        //    fit locks beats to kick onsets. Downbeats are indices of that beat array.
-        val verified = consultBeatGridVerifier(trackId, baseline, beatsMs, downbeatsMs, samples, rate, shouldAbort)
-        if (shouldAbort()) return baseline
-        var gridBeatsMs = verified?.beatsMs ?: beatsMs
-        var gridBpm = verified?.bpm ?: baseline.bpm
-        var gridConfidence = verified?.confidence ?: baseline.beatConfidence
-        val fit = BeatGridSnap.snapBeatsWithCombFit(gridBeatsMs, samples, rate, beatsPerBar,
-            downbeatsMs = verified?.downbeatsMs ?: downbeatsMs)
-        if (shouldAbort()) return baseline
-        val snappedBeatsMs = fit.beatsMs
-        val snappedDownbeatsMs = fit.downbeatsMs
-
-        // 3. Per-beat sub-bass (<120 Hz) RMS and 12-bin chroma.
-        val perBeatSubBass = PerBeatFeatures.perBeatSubBassRmsDb(samples, rate, snappedBeatsMs)
-        if (shouldAbort()) return baseline
-        val perBeatChroma = PerBeatFeatures.perBeatChroma(samples, rate, snappedBeatsMs)
-
-        AudioCriticalWindow.awaitIfCritical(shouldAbort)
-        if (shouldAbort()) return baseline
-        // 4. Phrase roles + the anti-butchering integrity window. The neural
-        //    structure model is consulted through its existing StructureModel
-        //    slot only when it is already available.
-        val structure = TrackStructureAnalyzer(
-            neural = { runCatching { structureModel }.getOrNull()?.takeIf { it.isModelAvailable() } },
-        ).analyze(
-            TrackStructureRequest(
-                pcm = samples,
-                sampleRate = rate,
-                durationMs = durationMs,
-                bpm = baseline.bpm,
-                beatsMs = snappedBeatsMs,
-                downbeatsMs = snappedDownbeatsMs,
-                beatsPerBar = beatsPerBar,
-                vocalPresence50fps = baseline.vocalPresence50fps.toFloatArray(),
-                audibleEndMs = (baseline.contentEndTime.takeIf { it > 0.0 } ?: baseline.duration)
-                    .let { (it * 1000.0).roundToLong() },
-            ),
-        )
-
-        // 5. Synced LRC / word spans, then snap each edge onto a real breath pocket.
-        val rawLyricSpans = lyricPhraseSpansSource?.let { source ->
-            runCatching { source(trackId, durationMs) }.getOrNull()
-        }.orEmpty().filter { it.endMs > it.startMs }
-        if (shouldAbort()) return baseline
-        val breathPockets = VocalPhraseTracker.detectBreathPockets(samples, rate)
-        val loudP90 = PerBeatFeatures.computeLoudSectionP90Lufs(samples, rate)
-        val shortTermLufs = PerBeatFeatures.shortTermLufsCurve(samples, rate)
-        val lyricSpans = rawLyricSpans.map { span ->
-            val resolution = VocalPhraseTracker.resolveVocalPhraseFinishMs(
-                exitMs = (span.endMs - 1L).coerceAtLeast(span.startMs),
-                lyricSpans = listOf(span),
-                breathPocketsMs = breathPockets,
-                barMs = if (gridBpm > 1.0) (60_000.0 / gridBpm * beatsPerBar).roundToLong() else 2_000L,
-            )
-            val entryPocket = VocalPhraseTracker.nearestBreathPocket(span.startMs, breathPockets)
-            val finishPocket = VocalPhraseTracker.nearestBreathPocket(span.endMs, breathPockets)
-            val entry = (if (entryPocket != null) resolution.snappedEntryMs else null) ?: span.startMs
-            val finish = (if (finishPocket != null) resolution.phraseFinishMs else null) ?: span.endMs
-            com.music.bitchord.djmix.core.contracts.LyricPhraseSpan(
-                entry.coerceAtLeast(0L),
-                finish.coerceAtLeast(entry),
-            )
-        }
-
-        val snappedBeatsSec = snappedBeatsMs.map { it / 1000.0 }
-        val seamed = SeamedBeats(
-            snappedBeatsSec,
-            snappedDownbeatsMs.map { it / 1000.0 },
-            gridConfidence,
-            beatsPerBar,
-        )
-        val midSec = baseline.duration / 2.0
-        val headSide = AudioMath.beatSide(seamed, 0.0, midSec)
-        val tailSide = AudioMath.beatSide(seamed, midSec, baseline.duration)
-
-        return baseline.copy(
-            bpm = if (gridBpm.isFinite() && gridBpm > 0.0) gridBpm else baseline.bpm,
-            beatInterval = if (gridBpm.isFinite() && gridBpm > 1.0) 60.0 / gridBpm else baseline.beatInterval,
-            beatConfidence = gridConfidence.coerceIn(0.0, 1.0),
-            wholeTrackBeats = snappedBeatsSec,
-            downbeats = seamed.downbeats,
-            headBeats = headSide ?: baseline.headBeats,
-            tailBeats = tailSide ?: baseline.tailBeats,
-            perBeatSubBassRmsDb = perBeatSubBass,
-            perBeatChroma = perBeatChroma.map { it.toList() },
-            phraseSpans = structure.phraseSpans,
-            lyricSpans = lyricSpans,
-            minSafeExitMs = structure.minSafeExitMs,
-            recommendedCueInMs = structure.recommendedCueInMs,
-            breathPocketsMs = breathPockets,
-            loudSectionP90Lufs = loudP90.takeIf { it.isFinite() },
-            shortTermLufsCurve = shortTermLufs,
-        )
-    }
-
-    private data class ReplacedGrid(
-        val beatsMs: List<Long>,
-        val downbeatsMs: List<Long>,
-        val bpm: Double?,
-        val confidence: Double,
-    )
-
-    /**
-     * When confidence is under 0.85, BPM is outside 70–180, or the meter is
-     * ambiguous, a successful Beat This! grid replaces [beatsMs] and the downbeats.
-     * A missing model leaves the nirovi grid unchanged.
-     */
-    private fun consultBeatGridVerifier(
-        trackId: String,
-        baseline: TrackAnalysis,
-        beatsMs: List<Long>,
-        downbeatsMs: List<Long>,
-        pcmMono: FloatArray,
-        sampleRate: Int,
-        shouldAbort: () -> Boolean,
-    ): ReplacedGrid? {
-        if (!BeatGridSnap.shouldConsultVerifier(baseline.beatConfidence, baseline.bpm, baseline.beatsPerBar)) return null
-        val verifier = beatGridVerifier
-        if (verifier == null || !runCatching { verifier.isAvailable() }.getOrDefault(false)) {
-            Log.d(
-                TAG,
-                "Beat grid for $trackId weak (conf=${baseline.beatConfidence} bpm=${baseline.bpm}); " +
-                    "keeping nirovi grid, no verifier installed",
-            )
-            return null
-        }
-        val result = runCatching {
-            val request = BeatVerificationRequest(
-                    beatsMs = beatsMs,
-                    downbeatsMs = downbeatsMs,
-                    bpm = baseline.bpm,
-                    beatsPerBar = baseline.beatsPerBar,
-                    gridConfidence = baseline.beatConfidence.toFloat(),
-                    pcmMono = pcmMono,
-                    sampleRate = sampleRate,
-                )
+    /** Verification is optional; the inline producer still owns the grid if the model declines. */
+    private fun verifyBeatGrid(request: BeatVerificationRequest, shouldAbort: () -> Boolean): BeatVerificationResult? {
+        val verifier = beatGridVerifier ?: return null
+        if (shouldAbort() || !runCatching { verifier.isAvailable() }.getOrDefault(false)) return null
+        return runCatching {
             if (verifier is BeatThisGridVerifier) verifier.verify(request, shouldAbort) else verifier.verify(request)
-        }.getOrNull() ?: return null
-        if (!result.trusted || result.adjustedBeatsMs.size < 4) {
-            Log.d(
-                TAG,
-                "Beat grid for $trackId kept nirovi grid after ${verifier.id}: trusted=${result.trusted} ${result.note}",
-            )
-            return null
-        }
-        Log.d(
-            TAG,
-            "Beat grid for $trackId replaced by ${verifier.id}: beats=${result.adjustedBeatsMs.size} " +
-                "bpm=${result.adjustedBpm} conf=${result.confidence} ${result.note}",
-        )
-        return ReplacedGrid(
-            beatsMs = result.adjustedBeatsMs,
-            downbeatsMs = result.adjustedDownbeatsMs.ifEmpty { result.adjustedBeatsMs },
-            bpm = result.adjustedBpm,
-            confidence = result.confidence.toDouble().coerceIn(0.0, 1.0),
-        )
+        }.getOrNull()
     }
 
     private fun rememberAnalysisSource(trackId: String, uri: Uri, durationSeconds: Double) {
@@ -1954,16 +1738,14 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             TrackStoreBridge.contentHashFromFingerprint(trackId, "rendition:${it.key}:${it.contentLength}")
         }
 
-    private fun contentHashForUri(trackId: String, uri: Uri, forTape: Boolean = false): String? {
-        val path = uri.path
-        val file = path?.let(::File)?.takeIf { it.isFile }
-        val fingerprint = if (file != null) {
-            "file:${file.canonicalPath}:${file.length()}:${file.lastModified()}"
-        } else if (uri.scheme == "content") {
-            // Keep ordinary analysis/provenance keys unchanged during the E1 trial.
-            ContentSourceFingerprint.of(resolver, uri, forTape) ?: return null
-        } else {
-            return null // No local file/content metadata: never guess a remote cache rendition.
+    private fun contentHashForUri(trackId: String, uri: Uri): String? {
+        val fingerprint = when (uri.scheme) {
+            "content" -> ContentSourceFingerprint.of(resolver, uri) ?: return null
+            "file" -> {
+                val file = uri.path?.let(::File)?.takeIf { it.isFile } ?: return null
+                "file:${file.canonicalPath}:${file.length()}:${file.lastModified()}"
+            }
+            else -> return null // No local metadata: never guess a remote cache rendition.
         }
         return TrackStoreBridge.contentHashFromFingerprint(trackId, fingerprint)
     }
@@ -2171,15 +1953,13 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         return sourceAnalysisUris[trackId] ?: playbackUri
     }
 
-    // Tapes alone opt into the MediaStore version. Do not widen loopAssetVersion:
-    // that changes analysis restoration and P4 planner/stem eligibility.
     private fun tapeAssetVersionFor(
         trackId: String,
         resolvedUri: Uri,
         rendition: AudioCache.Rendition? = null,
     ): String? {
         if (LocalAudioSource.isLocal(resolvedUri)) {
-            return contentHashForUri(trackId, resolvedUri, forTape = true)?.let { "$resolvedUri|$it" }
+            return contentHashForUri(trackId, resolvedUri)?.let { "$resolvedUri|$it" }
         }
         val version = if (rendition != null) {
             cache.renditionSourceVersion(rendition)
@@ -2321,7 +2101,10 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
     fun loopAssetVersion(trackId: String, uri: Uri): String? {
         if (LocalAudioSource.isLocal(uri)) return contentHashForUri(trackId, uri)?.let { "$uri|$it" }
         val source = analysisUriFor(trackId, uri) ?: uri
-        return cache.analysisSourceVersion(source).takeIf { it.isNotBlank() && it != "uninitialised" }
+        // PCM identity must not track download progress. The byte-snapshot version moved every
+        // few seconds while a streamed song cached, so prepared pairs read as "asset_changed",
+        // decoded overlaps were never cached, and prep looped between decoding and planning.
+        return cache.pcmSourceVersion(source).takeIf { it.isNotBlank() && it != "uninitialised" }
             ?.let { version -> "canonical:${source.getQueryParameter("v") ?: source}|$version" }
     }
 
@@ -2580,9 +2363,6 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
 
         /** Upper bound on pending readiness resubmissions. */
         const val MODEL_RESUBMIT_CAP = 64
-
-        /** vc108 Wave 1-C: perception runs only on normal-length tracks; longer ones keep the plain analysis. */
-        const val MAX_PERCEPTION_TRACK_MS = 600_000L
     }
 }
 

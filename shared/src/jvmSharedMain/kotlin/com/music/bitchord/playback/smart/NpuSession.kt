@@ -1,6 +1,7 @@
 package com.music.bitchord.playback.smart
 
 import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtException
 import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
 import ai.onnxruntime.providers.NNAPIFlags
@@ -23,6 +24,19 @@ import kotlinx.coroutines.CancellationException
  * Session creation belongs on the analysis/preparation worker, never on the audio thread.
  */
 object NpuSession {
+    /**
+     * Try the XNNPACK execution provider before the CPU EP. The official
+     * `onnxruntime-android:1.31.0` AAR ships XNNPACK, but it stays idle until
+     * [OrtSession.SessionOptions.addXnnpack] is called. JVM unit tests use the CPU-only
+     * Maven jar, where that call throws; [openCpu] then stays on the CPU EP.
+     * Set false to A/B the same graph on CPU versus CPU+XNNPACK.
+     */
+    @Volatile var preferXnnpack: Boolean = true
+
+    /** Threads for one analysis model. Two each when Nirovi and Syvenu run together; four when one runs alone. */
+    fun analysisIntraOpThreads(concurrentSibling: Boolean): Int =
+        if (concurrentSibling) CONCURRENT_INTRA_OP_THREADS else SOLO_INTRA_OP_THREADS
+
     internal fun isAndroidRuntime(
         vmName: String? = System.getProperty("java.vm.name"),
         vendor: String? = System.getProperty("java.vendor"),
@@ -80,53 +94,68 @@ object NpuSession {
         }
         val fileName = File(modelPath).name
         val capped = requestedThreads.coerceIn(1, 4)
-        // vc103: cap verified background analysis models to 2 intra-op threads on CPU (~50 ms,
-        // still >600x real-time) so background ML never starves big cores during audio callbacks.
-        // The cap is reported: requestedThreads stays the caller's value, effectiveThreads is 2.
+        val provider = cpuProviderLabel(useXnnpackFor(fileName))
+        // Verified CNN analysis models (Nirovi, Syvenu) take the caller's thread count, up to 4.
+        // The old hard cap of 2 assumed ~50 ms; on a Helio G99 each model is ~1.3–1.5 s.
         if (VERIFIED_CPU_MODELS.any { it.equals(fileName, ignoreCase = true) }) {
             return ExecutionPlan(
                 useNnapi = false,
-                threads = 2,
-                description = "CPU (ORT 2T; verified)",
+                threads = capped,
+                description = "$provider (ORT ${capped}T; verified)",
                 requestedThreads = asked,
-                effectiveThreads = 2,
-                executionProvider = "CPU",
+                effectiveThreads = capped,
+                executionProvider = provider,
             )
         }
         if (NpuRuntime.isCpuOnlyModel(fileName)) {
             return ExecutionPlan(
                 useNnapi = false,
                 threads = capped,
-                description = "CPU (recurrent/LSTM model)",
+                description = "$provider (recurrent/LSTM model)",
                 requestedThreads = asked,
                 effectiveThreads = capped,
-                executionProvider = "CPU",
+                executionProvider = provider,
             )
         }
         if (androidRuntime) {
-            val description = if (capped == 4) {
-                "CPU (ORT 4T; verified)"
-            } else {
-                "CPU (ORT ${capped}T; verified)"
-            }
             return ExecutionPlan(
                 useNnapi = false,
                 threads = capped,
-                description = description,
+                description = "$provider (ORT ${capped}T; verified)",
                 requestedThreads = asked,
                 effectiveThreads = capped,
-                executionProvider = "CPU",
+                executionProvider = provider,
             )
         }
         return ExecutionPlan(
             useNnapi = false,
             threads = capped,
-            description = "CPU (non-Android JVM)",
+            description = "$provider (non-Android JVM)",
             requestedThreads = asked,
             effectiveThreads = capped,
-            executionProvider = "CPU",
+            executionProvider = provider,
         )
     }
+
+    internal fun cpuProviderLabel(xnnpack: Boolean = preferXnnpack): String =
+        if (xnnpack) PROVIDER_CPU_XNNPACK else PROVIDER_CPU
+
+    /**
+     * Measured on POCO M6 Pro (Helio G99, ORT 1.31.0): FP32 CNNs (`syvenu.ort`) run ~2x faster
+     * on XNNPACK (0.9-1.9 s), whereas int8/q8 models (`nirovi_int8.ort`, `beat_this_final0_q8.onnx`)
+     * execute their quantized kernels on ORT's MLAS CPU EP and ran 2-4x slower when XNNPACK left
+     * ORT's intra-op pool at 1 thread (30-53 s on `beat_this`). Recurrent/LSTM stem models
+     * (`scnet.int8.onnx`) also stay on pure MLAS CPU EP so two 4-thread pools do not fight for
+     * big.LITTLE cores.
+     */
+    internal fun isXnnpackModel(fileName: String): Boolean {
+        if (fileName.isBlank()) return false
+        if (NpuRuntime.isCpuOnlyModel(fileName)) return false
+        val lower = fileName.lowercase()
+        return !lower.contains("int8") && !lower.contains("_q8") && !lower.contains(".q8")
+    }
+
+    internal fun useXnnpackFor(fileName: String): Boolean = preferXnnpack && isXnnpackModel(fileName)
 
     /** Providers a device may expose. A failed or slower probe is blacklisted and never reused. */
     internal enum class GpuExecutionProvider { XNNPACK, QNN_GPU, VULKAN, OPENCL, FP16 }
@@ -179,6 +208,11 @@ object NpuSession {
 
     private val VERIFIED_CPU_MODELS = listOf("nirovi_int8.ort", "syvenu.ort")
 
+    internal const val PROVIDER_CPU = "CPU"
+    internal const val PROVIDER_CPU_XNNPACK = "CPU+XNNPACK"
+    internal const val CONCURRENT_INTRA_OP_THREADS = 2
+    internal const val SOLO_INTRA_OP_THREADS = 4
+
     private val sessionEp: MutableMap<OrtSession, String> =
         Collections.synchronizedMap(WeakHashMap())
     private val lastByModel = ConcurrentHashMap<String, String>()
@@ -202,19 +236,26 @@ object NpuSession {
         socModel: String? = null,
         acceptsFixedShape: Boolean = false,
         allowUnverifiedNnapi: Boolean = false,
+        legacyVocalOk: Boolean = false,
     ): OrtSession {
         val fileName = File(modelPath).name
+        if (!legacyVocalOk && AutomixV2Stems.qualityStemModelReady && isLegacyVocalModel(fileName)) {
+            throw IllegalStateException("vocals_umxhq suppressed; SCNet is the resolved stem model")
+        }
         val plan = resolveExecutionPlan(modelPath, threads, allowUnverifiedNnapi = allowUnverifiedNnapi)
+        val useXnnpack = useXnnpackFor(fileName)
         val (session, description) = if (plan.useNnapi) {
             try {
                 openNnapi(modelPath, plan.threads) to plan.description
             } catch (failure: Throwable) {
                 if (failure is CancellationException) throw failure
                 warnSafely("BitChordNPU NNAPI open failed for $fileName; falling back to CPU", failure)
-                openCpu(modelPath, plan.threads) to "CPU (NNAPI fallback: ${failure.javaClass.simpleName})"
+                val opened = openCpuResolved(modelPath, plan.threads, useXnnpack)
+                opened.session to "${opened.providerLabel} (NNAPI fallback: ${failure.javaClass.simpleName})"
             }
         } else {
-            openCpu(modelPath, plan.threads) to plan.description
+            val opened = openCpuResolved(modelPath, plan.threads, useXnnpack)
+            opened.session to opened.providerLabel
         }
         sessionEp[session] = description
         lastByModel[fileName] = describePlan(plan).let { honest ->
@@ -255,21 +296,72 @@ object NpuSession {
     }
 
     /** One CPU EP, up to four intra-op workers, one inter-op worker, no NNAPI/delegate. */
-    fun openCpu(modelPath: String, threads: Int): OrtSession {
+    fun openCpu(modelPath: String, threads: Int): OrtSession =
+        openCpuResolved(modelPath, threads, useXnnpack = false).session
+
+    /**
+     * Opens on XNNPACK when [useXnnpack] is set and this build has the EP, otherwise the CPU EP.
+     * CNN graphs (Nirovi, Syvenu) keep the ORT intra-op pool at 1 so it does not fight XNNPACK's
+     * own pool of [threads] workers. Recurrent graphs (SCNet, UMX) keep that same worker count on
+     * the ORT pool, because LSTM is not an XNNPACK op, and still offer XNNPACK the convs it can take.
+     */
+    internal fun openCpuResolved(modelPath: String, threads: Int, useXnnpack: Boolean): OpenedCpu {
+        val workers = threads.coerceIn(1, 4)
+        val recurrent = NpuRuntime.isCpuOnlyModel(File(modelPath).name)
+        if (useXnnpack) {
+            val ortThreads = if (recurrent) workers else 1
+            try {
+                val session = createSession(modelPath, ortThreads, xnnThreads = workers)
+                return OpenedCpu(session, PROVIDER_CPU_XNNPACK)
+            } catch (failure: Throwable) {
+                if (failure is CancellationException || (failure is Error && failure !is NoSuchMethodError)) throw failure
+                if (!isXnnpackUnavailable(failure)) throw failure
+                warnSafely("XNNPACK unavailable for ${File(modelPath).name}; CPU EP", failure)
+            }
+        }
+        return OpenedCpu(createSession(modelPath, workers, xnnThreads = null), PROVIDER_CPU)
+    }
+
+    internal data class OpenedCpu(val session: OrtSession, val providerLabel: String)
+
+    internal fun isLegacyVocalModel(fileName: String): Boolean =
+        fileName.startsWith("vocals_umx", ignoreCase = true)
+
+    private fun createSession(modelPath: String, ortThreads: Int, xnnThreads: Int?): OrtSession {
         val options = OrtSession.SessionOptions()
         try {
-            options.setIntraOpNumThreads(threads.coerceIn(1, 4))
+            options.setIntraOpNumThreads(ortThreads.coerceIn(1, 4))
             options.setInterOpNumThreads(1)
             options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
             options.setCPUArenaAllocator(true)
             options.setMemoryPatternOptimization(true)
+            try {
+                options.addConfigEntry("session.intra_op.allow_spinning", "0")
+            } catch (failure: Throwable) {
+                if (failure is CancellationException) throw failure
+            }
+            if (xnnThreads != null) {
+                options.addXnnpack(mapOf("intra_op_num_threads" to xnnThreads.coerceIn(1, 4).toString()))
+            }
             val session = OrtEnvironment.getEnvironment().createSession(modelPath, options)
             retainOptions(session, options)
+            if (File(modelPath).name.startsWith("scnet", ignoreCase = true)) {
+                AutomixV2Stems.qualityStemModelReady = true
+            }
             return session
         } catch (failure: Throwable) {
             runCatching { options.close() }
             throw failure
         }
+    }
+
+    private fun isXnnpackUnavailable(failure: Throwable): Boolean {
+        if (failure is UnsupportedOperationException || failure is NoSuchMethodError || failure is OrtException) {
+            return true
+        }
+        val message = failure.message.orEmpty()
+        return message.contains("XNNPACK", ignoreCase = true) ||
+            message.contains("not supported", ignoreCase = true)
     }
 
     /** Closes a session opened here, then releases the options retained for its lifetime. */

@@ -620,17 +620,17 @@ class PairPreparer(
             inTrackId: String,
             inAnalysis: TrackAnalysis,
         ): Map<String, Double> = this@PairPreparer.plannerWeightsFor(outTrackId, outAnalysis, inTrackId, inAnalysis)
-        override fun selectPlan(input: PlanInput): SelectedPlan? {
+        override fun selectPlan(input: PlanInput): SelectedPlan? = PrepPriority.planning {
             val floorFrom = input.floorFrom ?: activeRequest?.takeIf { it.machineGeneration == input.machineGeneration }?.floorFrom
-            val selected = planSelector.select(input.copy(floorFrom = floorFrom)) ?: return null
-            if (floorFrom != null || selected.transitionPlanV1?.isFloor == true) return selected
+            val selected = planSelector.select(input.copy(floorFrom = floorFrom)) ?: return@planning null
+            if (floorFrom != null || selected.transitionPlanV1?.isFloor == true) return@planning selected
             val pin = pinnedRecipeId.getAndSet("")
-            if (pin.isBlank()) return selected
+            if (pin.isBlank()) return@planning selected
             val pinned = retainedPortfolio.get().firstOrNull {
                 it.recipeId == pin && it.outTrackId == input.outTrack.id && it.inTrackId == input.inTrack.id &&
                     pin !in input.excludedRecipeIds && input.excludedRecipes.none { recipe -> recipe.code == pin }
-            } ?: return selected
-            return selected.copy(transitionPlanV1 = pinned)
+            } ?: return@planning selected
+            selected.copy(transitionPlanV1 = pinned)
         }
         override fun telemetryEvent(name: String, fields: Map<String, Any?>) = this@PairPreparer.telemetryEvent(name, fields)
         override fun resolveTransitionPlanV1(
@@ -1998,21 +1998,21 @@ class PairPreparer(
                 override fun pcmVersion(track: PrepTrack) = tape(track).asset
                 override fun decodeRegion(track: PrepTrack, fromSec: Double, toSec: Double, sampleRate: Int) =
                     tape(track).region(fromSec to toSec)
-                override fun selectPlan(input: PlanInput): SelectedPlan? {
+                override fun selectPlan(input: PlanInput): SelectedPlan? = PrepPriority.planning {
                     val covered = input.copy(previousHandoff = previous, machineGeneration = gen,
                         outDecodeRangeMs = TimeRangeMs(0, a.frames / 48), inDecodeRangeMs = TimeRangeMs(0, b.frames / 48))
                     val target = when (step) {
-                        MixMachine.EngineStep.FLOOR -> anchor ?: return null
+                        MixMachine.EngineStep.FLOOR -> anchor ?: return@planning null
                         MixMachine.EngineStep.LATER_FLOOR -> {
                             // planFloor is anchored. Ask the unchanged ranker for a later
                             // legal placement, then ask for its floor, never slide a script.
                             val earliest = maxOf((anchor?.frozenExitMs ?: 0) + 1, (positionSec() * 1000).toLong())
                             planSelector.select(covered.copy(minExitMs = earliest))?.transitionPlanV1
-                                ?.takeIf { it.frozenExitMs >= earliest } ?: return null
+                                ?.takeIf { it.frozenExitMs >= earliest } ?: return@planning null
                         }
                         else -> input.floorFrom
                     }
-                    return planSelector.select(covered.copy(floorFrom = target))?.also { pick ->
+                    planSelector.select(covered.copy(floorFrom = target))?.also { pick ->
                         pick.transitionPlanV1?.let(selected)
                     }
                 }

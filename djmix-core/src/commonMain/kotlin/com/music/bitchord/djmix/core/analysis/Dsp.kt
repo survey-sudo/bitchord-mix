@@ -3,6 +3,7 @@ package com.music.bitchord.djmix.core.analysis
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.log10
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
@@ -15,46 +16,49 @@ import kotlin.math.sqrt
  */
 internal object Dsp {
 
+    private class FftPlan(n: Int) {
+        val reverse = IntArray(n).also { rev ->
+            for (i in 1 until n) rev[i] = (rev[i shr 1] shr 1) or ((i and 1) * (n shr 1))
+        }
+        val real = DoubleArray(n / 2) { cos(-2.0 * PI * it / n) }
+        val imag = DoubleArray(n / 2) { sin(-2.0 * PI * it / n) }
+    }
+
+    // One immutable, thread-safe lazy plan per analysis size. Don't retain unbounded scratch
+    // for unusually large caller-selected transforms.
+    private val fftPlans = Array(17) { logSize -> lazy { FftPlan(1 shl logSize) } }
+
     /** In-place iterative radix-2 FFT. [re]/[im] must have equal power-of-two lengths. */
     fun fft(re: DoubleArray, im: DoubleArray) {
         val n = re.size
-        require(n != 0 && (n and (n - 1)) == 0) { "FFT size must be a power of two, got $n" }
-        // Bit-reversal permutation.
-        var j = 0
+        require(n != 0 && (n and (n - 1)) == 0 && im.size == n) { "Invalid FFT sizes $n/${im.size}" }
+        val plan = fftPlans.getOrNull(n.countTrailingZeroBits())?.value ?: FftPlan(n)
         for (i in 1 until n) {
-            var bit = n shr 1
-            while (j and bit != 0) {
-                j = j xor bit
-                bit = bit shr 1
-            }
-            j = j or bit
+            val j = plan.reverse[i]
             if (i < j) {
                 val tRe = re[i]; re[i] = re[j]; re[j] = tRe
                 val tIm = im[i]; im[i] = im[j]; im[j] = tIm
             }
         }
-        // Butterflies.
-        var len = 2
-        while (len <= n) {
-            val half = len shr 1
-            val step = -2.0 * PI / len
+        var half = 1
+        while (half < n) {
+            val len = half shl 1
+            val stride = n / len
             for (base in 0 until n step len) {
-                var k = 0.0
                 for (off in 0 until half) {
                     val i = base + off
-                    val kIdx = base + off + half
-                    val wr = cos(k)
-                    val wi = kotlin.math.sin(k)
-                    val tr = re[kIdx] * wr - im[kIdx] * wi
-                    val ti = re[kIdx] * wi + im[kIdx] * wr
-                    re[kIdx] = re[i] - tr
-                    im[kIdx] = im[i] - ti
+                    val j = i + half
+                    val wr = plan.real[off * stride]
+                    val wi = plan.imag[off * stride]
+                    val tr = re[j] * wr - im[j] * wi
+                    val ti = re[j] * wi + im[j] * wr
+                    re[j] = re[i] - tr
+                    im[j] = im[i] - ti
                     re[i] += tr
                     im[i] += ti
-                    k += step
                 }
             }
-            len = len shl 1
+            half = len
         }
     }
 

@@ -6,18 +6,28 @@ import android.net.Uri
 import android.os.PowerManager
 import android.util.Log
 import androidx.media3.common.util.UnstableApi
+import com.music.bitchord.djmix.core.analysis.BeatGridSnap
+import com.music.bitchord.djmix.core.analysis.BeatVerificationRequest
+import com.music.bitchord.djmix.core.analysis.BeatVerificationResult
+import com.music.bitchord.djmix.core.analysis.HzBand
 import com.music.bitchord.djmix.core.analysis.PerBeatFeatures
 import com.music.bitchord.djmix.core.analysis.VocalPhraseTracker
+import com.music.bitchord.djmix.core.contracts.LyricPhraseSpan
+import com.music.bitchord.djmix.core.contracts.TimeRangeMs
 import com.music.bitchord.playback.AudioCache
 import com.music.bitchord.playback.djmix.DjmixHeavyJobLock
 import com.music.bitchord.playback.smart.AudioMath.toGrid
 import com.music.bitchord.playback.smart.structure.AutomixV2Structure
+import com.music.bitchord.playback.smart.structure.BarFeatureExtractor
 import com.music.bitchord.playback.smart.structure.FalseEndingRange
 import com.music.bitchord.playback.smart.structure.IntroSalience
 import com.music.bitchord.playback.smart.structure.IntroSalienceKind
 import com.music.bitchord.playback.smart.structure.OrtStructureModel
 import com.music.bitchord.playback.smart.structure.StructureTuning
 import com.music.bitchord.playback.smart.structure.StructureV2
+import com.music.bitchord.playback.smart.structure.TrackStructureAnalyzer
+import com.music.bitchord.playback.smart.structure.TrackStructureRequest
+import com.music.bitchord.playback.smart.structure.TrackStructureResult
 import com.music.bitchord.playback.smart.structure.V2Section
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -31,6 +41,7 @@ import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 import kotlin.math.sqrt
 
 /**
@@ -62,10 +73,10 @@ internal class WholeTrackAudio(
 
 /** Mandatory Syvenu output transform, before any curve, mask, map or cache sees it. */
 internal object SyvenuVocalCalibration {
-    fun beforePublication(raw: FloatArray, modelSamples: FloatArray): FloatArray =
+    fun beforePublication(raw: FloatArray, modelSamples: FloatArray, midBandRmsDb: FloatArray? = null): FloatArray =
         VocalPhraseTracker.calibrateVocalPresence(
             raw,
-            VocalPhraseTracker.midBandRmsDb(modelSamples, MelSpectrogram.sampleRate.toInt()),
+            midBandRmsDb ?: VocalPhraseTracker.midBandRmsDb(modelSamples, MelSpectrogram.sampleRate.toInt()),
         )
 }
 
@@ -190,12 +201,13 @@ internal class AnalysisStageTimings(val trackId: String? = null) {
     var melMs = 0L
     var niroviMs = 0L
     var syvenuMs = 0L
+    var perceptionMs = 0L
 
     fun log(trackId: String, level: String, structureMs: Long = 0L, totalMs: Long) {
         Log.i(
             "BitChordTrackAnalyzer",
             "analysis.stage track=$trackId level=$level decode=$decodeMs mel=$melMs " +
-                "nirovi=$niroviMs syvenu=$syvenuMs structure=$structureMs total=$totalMs",
+                "nirovi=$niroviMs syvenu=$syvenuMs structure=$structureMs total=$totalMs perception=$perceptionMs",
         )
     }
 }
@@ -225,6 +237,8 @@ internal class WholeTrackPipeline(
     private val elapsedNow: () -> Long,
     private val copyToRead: (String, Uri, Double) -> AudioCopy?,
     private val structureModel: () -> OrtStructureModel? = { null },
+    private val verifyBeatGrid: (BeatVerificationRequest, () -> Boolean) -> BeatVerificationResult? = { _, _ -> null },
+    private val lyricSpansSource: (String, Long) -> List<LyricPhraseSpan> = { _, _ -> emptyList() },
 ) {
     data class StructureEnrichment(val map: SongMap, val provenance: TrackAnalysisProvenance, val copyKey: String)
 
@@ -309,22 +323,40 @@ internal class WholeTrackPipeline(
         effectiveDuration: Double,
         shouldAbort: () -> Boolean,
         featureOnly: Boolean = false,
+        beforeLegacyDecode: () -> Unit = {},
     ): WholeTrackAudio {
         val structRate = TrackFeatures.sampleRate
+        // Model scope is based on actual decoded length, not just the duration hint.
+        // Above this bound, a <=480 s decode would be rejected as short anyway.
+        val mayUseWholeModel = !featureOnly && effectiveDuration <= MAX_WHOLE_MODEL_SECONDS / MIN_DECODED_FRACTION
+        val modelRate = if (mayUseWholeModel) MelSpectrogram.sampleRate.toInt() else 0
+        val abort = { shouldAbort() || yieldOrStopped() }
+        fun openSource() = copy.open() ?: throw java.io.IOException("Analysis source unavailable: $trackId")
+
         val decodeStarted = elapsedNow()
-        val source = copy.open() ?: throw java.io.IOException("Analysis source unavailable: $trackId")
-        val decoded = source.use {
-            AudioDecoder.decodeRegion(it, 0.0, effectiveDuration, trackId, "whole_analysis") { shouldAbort() || yieldOrStopped() }
+        val fast = openSource().use {
+            AudioDecoder.decodeWholeTrackDualRate(it, effectiveDuration, trackId, structRate.toInt(), modelRate, abort)
         }
-            ?: return WholeTrackAudio()
-        val (decodedPcm, actualStart) = decoded
+        var decodeMs = elapsedNow() - decodeStarted
+        if (isStopped() || shouldAbort()) return WholeTrackAudio()
+        val decoded = if (fast != null) null else {
+            beforeLegacyDecode()
+            if (isStopped() || shouldAbort()) return WholeTrackAudio()
+            val legacyStarted = elapsedNow()
+            val legacy = openSource().use { AudioDecoder.decodeWholeTrackLegacy(it, effectiveDuration, trackId, abort) }
+                ?: return WholeTrackAudio()
+            decodeMs += elapsedNow() - legacyStarted
+            legacy
+        }
         if (shouldAbort()) return WholeTrackAudio()
-        val decodeMs = elapsedNow() - decodeStarted
 
         // A decode that stops early is indistinguishable downstream from trailing silence;
-        // refuse rather than publishing false mix-out anchors.
-        val decodedSeconds = if (decodedPcm.sampleRate > 0) decodedPcm.samples.size / decodedPcm.sampleRate else 0.0
+        // refuse rather than publishing false mix-out anchors. Count real PCM, not priming padding.
+        val decodedSeconds = fast?.decodedSeconds ?: checkNotNull(decoded).first.let { it.samples.size / it.sampleRate }
         if (decodedSeconds < effectiveDuration * MIN_DECODED_FRACTION) {
+            // Keep the useful interim head on a short local decode, as on the legacy path.
+            if (fast != null) beforeLegacyDecode()
+            if (shouldAbort()) return WholeTrackAudio()
             Log.w(
                 TAG,
                 "Analysis of $trackId refused: ${copy.key} decoded " +
@@ -346,6 +378,19 @@ internal class WholeTrackPipeline(
             return WholeTrackAudio(decodedShort = true)
         }
 
+        if (fast != null) {
+            val wholeModelScope = mayUseWholeModel && decodedSeconds <= MAX_WHOLE_MODEL_SECONDS
+            return WholeTrackAudio(
+                decodedSeconds = decodedSeconds,
+                structRate = structRate,
+                featureSamples = fast.primary,
+                modelSamples = if (wholeModelScope) fast.secondary else null,
+                levelWindow = if (wholeModelScope) fast.levelWindow() else null,
+                onsets = if (wholeModelScope) fast.onsets() else emptyList(),
+                decodeMs = decodeMs,
+            )
+        }
+        val (decodedPcm, actualStart) = checkNotNull(decoded)
         // Feature/structure APIs have no offset argument. Re-anchor explicitly so
         // every derived time (including grid/curves) stays on the source clock.
         // Completeness above uses real decoded length, not this missing prefix.
@@ -430,6 +475,7 @@ internal class WholeTrackPipeline(
                 fullTrackDurationSec = effectiveDuration,
                 downbeatsHint = downbeatsHint,
                 v2Vocal = syvenuMask ?: dspV2Vocal,
+                frameProvider = NativeTrackDsp,
             )
         }.onFailure { Log.i("BitChordPhrase", "structure skipped: ${it.message}") }.getOrNull()
         val baseMap = if (map != null && !map.partial && effectiveDuration > (fullPcm.size / structRate) + 1.0) {
@@ -576,9 +622,9 @@ internal class WholeTrackPipeline(
     /**
      * The whole-track pass.
      *
-     * Pass-1 (high priority): a Nirovi grid + lightweight DSP on the opening mono
-     * window so [onGridReady] publishes a usable intermediate in under a second.
-     * Pass-2 (low priority): single mono decode for whole-track [TrackFeatures],
+     * For slow sources, Pass-1 publishes an opening grid + lightweight DSP via
+     * [onGridReady]. A successful fast local whole-model decode skips that pass.
+     * Pass-2 uses one mono decode for whole-track [TrackFeatures],
      * shared [MelSpectrogram] into Nirovi ([BeatTracker]) and Syvenu ([VocalPresence]),
      * and [StructureAnalyzer] / [StructureV2] enrichment. Zero UMX work runs here.
      */
@@ -612,19 +658,25 @@ internal class WholeTrackPipeline(
         val headEnd = minOf(effectiveDuration, HEAD_MODEL_WINDOWS * span - (HEAD_MODEL_WINDOWS - 1) * AudioMath.WINDOW_OVERLAP_SECONDS)
         val tailStart = max(0.0, effectiveDuration - (TAIL_MODEL_WINDOWS * span - (TAIL_MODEL_WINDOWS - 1) * AudioMath.WINDOW_OVERLAP_SECONDS))
 
-        // Pass-1 before whole-track Pass-2: mono opening grid + light DSP (no vocal pass).
-        if (!isStopped() && !shouldAbort()) {
+        fun publishOpeningWindow() {
+            if (isStopped() || shouldAbort()) return
             playbackFirst()
             val preHead = analyzeMonoWindow(openSource, 0.0, minOf(effectiveDuration, span), deriveFeatures = true, timings = timings, shouldAbort = shouldAbort)
             if (preHead != null) {
                 onGridReady(effectiveDuration, preHead.grid, preHead.features, preHead.levelWindow, copy.provenance)
             }
         }
+
+        // Keep the early grid for streamed/long tracks. For a local whole-model
+        // track, skip it only after dual-rate JNI succeeds, not from library presence.
+        val tryWholeFirst = LocalAudioSource.isLocal(uri) && effectiveDuration <= MAX_WHOLE_MODEL_SECONDS
+        if (!tryWholeFirst) publishOpeningWindow()
         if (isStopped()) return WholeTrack(null)
         if (shouldAbort()) return WholeTrack(null, aborted = true)
 
         playbackFirst()
-        val audio = decodeWholeTrack(trackId, uri, copy, effectiveDuration, shouldAbort)
+        val audio = decodeWholeTrack(trackId, uri, copy, effectiveDuration, shouldAbort,
+            beforeLegacyDecode = { if (tryWholeFirst) publishOpeningWindow() })
         timings.decodeMs += audio.decodeMs
         if (shouldAbort()) return WholeTrack(null, aborted = true)
         if (isStopped()) return WholeTrack(null)
@@ -649,8 +701,8 @@ internal class WholeTrackPipeline(
 
         val modelPcm = audio.modelSamples
         if (modelPcm != null) {
-            // Whole-track single pass (<= 480 s): compute 50 fps mel spectrogram once and
-            // drop the 22.05 kHz PCM buffer before Nirovi + Syvenu run on the same spectrogram.
+            // Whole-track single pass (<= 480 s): Nirovi and Syvenu share one STFT.
+            // Retain this PCM only through inline perception, not through structure.
             val specStarted = elapsedNow()
             val spec = MelSpectrogram.compute(modelPcm)
             melMs = elapsedNow() - specStarted
@@ -660,24 +712,29 @@ internal class WholeTrackPipeline(
             if (isStopped()) return WholeTrack(null)
             if (shouldAbort()) return WholeTrack(null, aborted = true)
 
-            val rawGrid = spec?.let {
-                synchronized(beatLock) {
-                    if (yieldOrStopped()) null else {
-                        val inferStarted = elapsedNow()
-                        tracker.track(it, offsetSeconds = 0.0, melMs = melMs, shouldAbort = shouldAbort).also {
-                            timings.niroviMs += elapsedNow() - inferStarted
-                        }
-                    }
-                }
+            val parallel = spec?.let { spectrogram ->
+                SharedSpectrogramInference.infer(
+                    spectrogram = spectrogram,
+                    tracker = tracker,
+                    vocalPresence = vocalPresence,
+                    runVocals = true,
+                    offsetSeconds = 0.0,
+                    melMs = melMs,
+                    shouldAbort = shouldAbort,
+                    yield = { yieldOrStopped() },
+                    beatLock = beatLock,
+                    vocalLock = presenceLock,
+                    publishPresence = { raw -> SyvenuVocalCalibration.beforePublication(raw, modelPcm, spectrogram.midBandRmsDb) },
+                )
             }
-            fullGrid = rawGrid?.let { AudioMath.snapGrid(it, audio.onsets) }
+            timings.niroviMs += parallel?.niroviMs ?: 0L
+            timings.syvenuMs += parallel?.syvenuMs ?: 0L
+            fullGrid = parallel?.grid?.let { AudioMath.snapGrid(it, audio.onsets) }
 
             if (isStopped()) return WholeTrack(null)
             if (shouldAbort()) return WholeTrack(null, aborted = true)
 
-            presence50fps = spec?.let { inferVocals(it, modelPcm, timings, shouldAbort) }
-            if (isStopped()) return WholeTrack(null)
-            if (shouldAbort()) return WholeTrack(null, aborted = true)
+            presence50fps = parallel?.presence
 
             allBeats = fullGrid?.let { SeamedBeats(it.beats, it.downbeats, it.beatConfidence, it.beatsPerBar) }
                 ?: SeamedBeats(emptyList(), emptyList(), 0.0)
@@ -744,18 +801,55 @@ internal class WholeTrackPipeline(
             }
         }
 
-        val headSide = AudioMath.beatSide(allBeats, 0.0, headEnd)
-        val tailSide = AudioMath.beatSide(allBeats, tailStart, effectiveDuration)
-        val leading = fullGrid ?: tailSide?.toGrid() ?: headSide?.toGrid()
-        val downbeats = allBeats.downbeats.ifEmpty { features.downbeats }.sorted()
-
+        val baseHead = AudioMath.beatSide(allBeats, 0.0, headEnd)
+        val baseTail = AudioMath.beatSide(allBeats, tailStart, effectiveDuration)
+        val leading = fullGrid ?: baseTail?.toGrid() ?: baseHead?.toGrid()
+        val baseDownbeats = allBeats.downbeats.ifEmpty { features.downbeats }.sorted()
         val audibleEndSec = features.contentEndTime.takeIf { it > 0.0 && it <= effectiveDuration } ?: effectiveDuration
+
+        // Before building the map or publishing FULL, put the spectral evidence
+        // on the exact grid that will be persisted. No reopen/decode can race this.
+        playbackFirst()
         if (shouldAbort()) return WholeTrack(null, aborted = true)
+        if (isStopped()) return WholeTrack(null)
+        val perceptionStarted = elapsedNow()
+        val perception = runCatching {
+            measurePerception(
+                trackId, modelPcm ?: featureSamples,
+                if (modelPcm != null) MelSpectrogram.sampleRate.toInt() else audio.structRate.toInt(),
+                effectiveDuration, audibleEndSec, leading?.bpm ?: features.bpm,
+                leading?.beatConfidence ?: features.beatConfidence, leading?.beatsPerBar ?: 4,
+                fullGrid?.beats.orEmpty(), (baseHead?.beats.orEmpty() + baseTail?.beats.orEmpty()),
+                baseDownbeats, vocalPresence50fps, shouldAbort,
+            )
+        }.onFailure { Log.w(TAG, "Inline perception unavailable for $trackId", it) }.getOrNull()
+        timings.perceptionMs += elapsedNow() - perceptionStarted
+        if (shouldAbort()) return WholeTrack(null, aborted = true)
+        if (isStopped()) return WholeTrack(null)
+
+        // For windowed grids the store uses the head/tail union. Retain each
+        // beat's original side membership even when it snaps across a boundary.
+        val windowedSnaps = perception?.let { it.windowedSourceBeats?.zip(it.grid.beats)?.toMap() }
+        fun refinedSide(base: BeatSide?, from: Double, to: Double): BeatSide? {
+            val pass = perception ?: return base
+            if (windowedSnaps == null) return AudioMath.beatSide(pass.grid, from, to) ?: base
+            if (base == null) return null
+            val snapped = base.beats.mapNotNull { windowedSnaps[(it * 1000.0).roundToLong()] }.distinct()
+            val low = minOf(from, snapped.firstOrNull() ?: from)
+            val high = maxOf(to, snapped.lastOrNull() ?: to)
+            return base.copy(beats = snapped, downbeats = pass.grid.downbeats.filter { it in low..high })
+        }
+        val headSide = refinedSide(baseHead, 0.0, headEnd)
+        val tailSide = refinedSide(baseTail, tailStart, effectiveDuration)
+        val downbeats = perception?.grid?.downbeats?.takeIf { it.isNotEmpty() } ?: baseDownbeats
+        val bpm = perception?.bpm ?: leading?.bpm ?: features.bpm
+        val wholeBeats = perception?.let { if (it.windowedSourceBeats == null) it.grid.beats else emptyList() }
+            ?: fullGrid?.beats.orEmpty()
         val (structureMap, structWallMs) = buildPhraseMap(
             trackId = trackId,
             featureSamples = featureSamples,
             structRate = audio.structRate,
-            bpm = leading?.bpm ?: features.bpm,
+            bpm = bpm,
             inputFingerprint = copy.provenance.sourceHash ?: copy.key,
             effectiveDuration = effectiveDuration,
             audibleEndSec = audibleEndSec,
@@ -797,8 +891,8 @@ internal class WholeTrackPipeline(
         }
         Log.d(
             TAG,
-            "Analysed $trackId: bpm=${leading?.bpm ?: features.bpm} " +
-                "conf=${leading?.beatConfidence ?: features.beatConfidence} " +
+            "Analysed $trackId: bpm=$bpm " +
+                "conf=${perception?.grid?.confidence ?: leading?.beatConfidence ?: features.beatConfidence} " +
                 "key=${features.key} contentEnd=${features.contentEndTime} " +
                 "mixOutCandidates=${filteredMixOutCandidates.size} " +
                 "grid=${if (leading != null) tracker.lastModelTag else "dsp"} " +
@@ -807,24 +901,17 @@ internal class WholeTrackPipeline(
                 "vocalMask=$vocalMode vocalWindows=${vocalWindows.size}",
         )
 
-        // Cheap K-weighted curve over the already-decoded feature buffer so
-        // the baseline carries loudness evidence even before the perception
-        // pass re-measures it at native rate in TrackAnalyzer.
-        val shortTermLufs = runCatching {
-            PerBeatFeatures.shortTermLufsCurve(featureSamples, audio.structRate.toInt())
-        }.getOrDefault(emptyList())
-
         val analysis = TrackAnalysis(
             status = TrackAnalysis.STATUS_READY,
             trackId = trackId,
             duration = effectiveDuration,
             quality = TrackAnalysis.QUALITY_FULL,
             contentEndTime = features.contentEndTime.takeIf { it > 0 } ?: effectiveDuration,
-            bpm = leading?.bpm ?: features.bpm,
-            beatInterval = leading?.beatInterval ?: features.beatInterval,
-            beatConfidence = leading?.beatConfidence ?: features.beatConfidence,
+            bpm = bpm,
+            beatInterval = if (perception != null && bpm > 1.0) 60.0 / bpm else leading?.beatInterval ?: features.beatInterval,
+            beatConfidence = perception?.grid?.confidence ?: leading?.beatConfidence ?: features.beatConfidence,
             downbeats = downbeats,
-            firstBeat = leading?.firstBeat ?: headSide?.beats?.firstOrNull() ?: features.firstBeat,
+            firstBeat = perception?.grid?.beats?.firstOrNull() ?: leading?.firstBeat ?: features.firstBeat,
             phraseBoundaries = features.phraseBoundaries,
             key = features.key,
             keyConfidence = features.keyConfidence,
@@ -852,9 +939,19 @@ internal class WholeTrackPipeline(
             instrumentalWindows = instrumentalWindows,
             vocalPresence50fps = vocalPresence50fps,
             provenance = copy.provenance,
-            wholeTrackBeats = fullGrid?.beats.orEmpty(),
+            wholeTrackBeats = wholeBeats,
             beatsPerBar = leading?.beatsPerBar ?: 4,
-            shortTermLufsCurve = shortTermLufs,
+            perBeatSubBassRmsDb = perception?.features?.bass.orEmpty(),
+            perBeatChroma = perception?.features?.chroma.orEmpty(),
+            shortTermLufsCurve = perception?.features?.shortTermLufs ?: runCatching {
+                PerBeatFeatures.shortTermLufsCurve(featureSamples, audio.structRate.toInt())
+            }.getOrDefault(emptyList()),
+            loudSectionP90Lufs = perception?.features?.loudP90,
+            phraseSpans = perception?.structure?.phraseSpans.orEmpty(),
+            minSafeExitMs = perception?.structure?.minSafeExitMs ?: 0L,
+            recommendedCueInMs = perception?.structure?.recommendedCueInMs ?: 0L,
+            lyricSpans = perception?.lyricSpans.orEmpty(),
+            breathPocketsMs = perception?.breathPockets.orEmpty(),
         )
         if (structureMap != null) {
             val enriched = SongMapEnrichment.enrich(structureMap, analysis)
@@ -868,6 +965,122 @@ internal class WholeTrackPipeline(
         }
         timings.log(trackId, "FULL", structureMs = structWallMs, totalMs = elapsedNow() - started)
         return WholeTrack(analysis)
+    }
+
+    private class InlinePerception(
+        val features: NativeTrackDsp.Perception,
+        val grid: SeamedBeats,
+        val bpm: Double,
+        val windowedSourceBeats: List<Long>?,
+        val structure: TrackStructureResult?,
+        val lyricSpans: List<LyricPhraseSpan>,
+        val breathPockets: List<TimeRangeMs>,
+    )
+
+    private fun measurePerception(
+        trackId: String,
+        pcm: FloatArray,
+        rate: Int,
+        duration: Double,
+        audibleEnd: Double,
+        bpm: Double,
+        confidence: Double,
+        meter: Int,
+        fullBeats: List<Double>,
+        sideBeats: List<Double>,
+        downbeats: List<Double>,
+        vocals: List<Float>,
+        shouldAbort: () -> Boolean,
+    ): InlinePerception? {
+        if (pcm.isEmpty() || rate < 8_000 || yieldOrStopped() || shouldAbort()) return null
+        val durationMs = (duration * 1000.0).roundToLong()
+        fun List<Double>.asBeatMs() = mapNotNull { t ->
+            if (t.isFinite() && t in 0.0..duration) (t * 1000.0).roundToLong() else null
+        }.distinct().sorted()
+        val beatsPerBar = meter.coerceIn(2, 12)
+        val downs = downbeats.asBeatMs()
+        val measuredBeats = fullBeats.ifEmpty { sideBeats }.asBeatMs()
+        val beats = measuredBeats.ifEmpty {
+            // Same fallback grid the store would otherwise derive from DSP downbeats.
+            if (bpm <= 1.0 || !bpm.isFinite()) downs else {
+                val beatMs = (60_000.0 / bpm).roundToLong().coerceAtLeast(250L)
+                downs.flatMapIndexed { index, down ->
+                    val next = downs.getOrNull(index + 1) ?: (durationMs + 1)
+                    (0 until beatsPerBar).map { down + it * beatMs }.filter { it < next }
+                }
+            }
+        }
+        // Keep verification optional, and keep the original cap for the extra
+        // verifier/phrase classifier. Cheap PCM perception itself has no cap.
+        val extraEvidence = durationMs in 1L..600_000L
+        val verified = if (extraEvidence && beats.isNotEmpty() &&
+            BeatGridSnap.shouldConsultVerifier(confidence, bpm, beatsPerBar)) {
+            verifyBeatGrid(
+                BeatVerificationRequest(beats, downs, bpm, beatsPerBar, confidence.toFloat(), pcm, rate),
+                shouldAbort,
+            )?.takeIf { it.trusted && it.adjustedBeatsMs.size >= 4 }
+        } else null
+        if (shouldAbort()) return null
+        val verifiedBeats = verified?.adjustedBeatsMs.orEmpty().filter { it in 0L..durationMs }.distinct().sorted()
+        val replaced = verified != null && verifiedBeats.size >= 4
+        val gridBeats = if (replaced) verifiedBeats else beats
+        val gridDownbeats = if (replaced) {
+            verified!!.adjustedDownbeatsMs.ifEmpty { downs }.filter { it in 0L..durationMs }.distinct().sorted()
+        } else downs
+        val gridBpm = if (replaced) verified?.adjustedBpm?.takeIf { it.isFinite() && it > 0.0 } ?: bpm else bpm
+        val gridConf = if (replaced) verified!!.confidence.toDouble().coerceIn(0.0, 1.0) else confidence
+        val windowedSource = gridBeats.takeIf { !replaced && fullBeats.isEmpty() && measuredBeats.isNotEmpty() }
+
+        if (yieldOrStopped() || shouldAbort()) return null
+        if (NativeAnalysisLibrary.available) PerBeatFeatures.installPcmBackend(NativeTrackDsp)
+        val features = NativeTrackDsp.perception(pcm, rate, gridBeats, gridDownbeats, beatsPerBar, windowedSource == null)
+            ?: run {
+                val fit = BeatGridSnap.snapBeatsWithCombFit(gridBeats, pcm, rate, beatsPerBar, gridDownbeats)
+                val snapped = fit.beatsMs.takeIf { snapped -> snapped.zipWithNext().all { (a, b) -> a < b } } ?: gridBeats
+                val snappedDowns = if (windowedSource != null || snapped === gridBeats) gridDownbeats
+                    else fit.downbeatsMs.ifEmpty { gridDownbeats }
+                val lufs = PerBeatFeatures.shortTermLufsCurve(pcm, rate)
+                NativeTrackDsp.Perception(
+                    snapped, snappedDowns,
+                    PerBeatFeatures.perBeatSubBassRmsDb(pcm, rate, snapped),
+                    PerBeatFeatures.perBeatChroma(pcm, rate, snapped).map { it.toList() },
+                    lufs, PerBeatFeatures.loudSectionP90Lufs(lufs).takeIf { it.isFinite() },
+                )
+            }
+        if (shouldAbort()) return null
+        val grid = SeamedBeats(features.beatsMs.map { it / 1000.0 }, features.downbeatsMs.map { it / 1000.0 },
+            gridConf, beatsPerBar)
+        if (!extraEvidence || features.beatsMs.isEmpty()) {
+            return InlinePerception(features, grid, gridBpm, windowedSource, null, emptyList(), emptyList())
+        }
+
+        if (yieldOrStopped() || shouldAbort()) return null
+        // Keep the existing phrase integrity / breath-pocket logic, but its
+        // frame-band and chroma helpers now also use the native backend.
+        val structure = runCatching {
+            TrackStructureAnalyzer(neural = { structureModel()?.takeIf { it.isModelAvailable() } }).analyze(
+                TrackStructureRequest(pcm, rate, durationMs, gridBpm, features.beatsMs, features.downbeatsMs,
+                    beatsPerBar, vocals.toFloatArray(), (audibleEnd * 1000.0).roundToLong()),
+            )
+        }.getOrNull()
+        if (shouldAbort()) return null
+        val breathPockets = runCatching { VocalPhraseTracker.detectBreathPockets(pcm, rate) }.getOrDefault(emptyList())
+        val lyrics = runCatching { lyricSpansSource(trackId, durationMs) }.getOrDefault(emptyList())
+            .filter { it.endMs > it.startMs }
+            .map { span ->
+                val resolution = VocalPhraseTracker.resolveVocalPhraseFinishMs(
+                    exitMs = span.endMs - 1L,
+                    lyricSpans = listOf(span),
+                    breathPocketsMs = breathPockets,
+                    barMs = if (gridBpm > 1.0) (60_000.0 / gridBpm * beatsPerBar).roundToLong() else 2_000L,
+                )
+                val entry = resolution.snappedEntryMs ?: span.startMs
+                val finish = if (VocalPhraseTracker.nearestBreathPocket(span.endMs, breathPockets) != null) {
+                    resolution.phraseFinishMs ?: span.endMs
+                } else span.endMs
+                LyricPhraseSpan(entry.coerceAtLeast(0L), finish.coerceAtLeast(entry))
+            }
+        return InlinePerception(features, grid, gridBpm, windowedSource, structure, lyrics, breathPockets)
     }
 
     /**
@@ -965,7 +1178,7 @@ internal class WholeTrackPipeline(
             if (yieldOrStopped() || shouldAbort()) null else vocalPresence.track(spec, shouldAbort = shouldAbort)
         } ?: return null
         if (shouldAbort() || yieldOrStopped()) return null
-        return SyvenuVocalCalibration.beforePublication(raw, modelSamples).also {
+        return SyvenuVocalCalibration.beforePublication(raw, modelSamples, spec.midBandRmsDb).also {
             timings?.let { it.syvenuMs += elapsedNow() - inferStarted }
         }
     }
@@ -998,4 +1211,69 @@ internal class WholeTrackPipeline(
         const val MIN_DECODED_FRACTION = 0.95
         const val MAX_RENDITION_DISCARDS = 1
     }
+}
+
+/** Android adapter; common and host-JVM callers retain their original pure Kotlin implementations. */
+internal object NativeTrackDsp : StructureAnalyzer.FrameProvider, PerBeatFeatures.PcmBackend {
+    class Perception(
+        val beatsMs: List<Long>,
+        val downbeatsMs: List<Long>,
+        val bass: List<Float>,
+        val chroma: List<List<Float>>,
+        val shortTermLufs: List<Float>,
+        val loudP90: Float?,
+    )
+
+    override fun extract(pcm: FloatArray, sampleRate: Int, includeV2: Boolean): StructureAnalyzer.FrameBatch? {
+        if (!NativeAnalysisLibrary.available) return null
+        val result = runCatching { nativeStructure(pcm, sampleRate, includeV2) }.getOrNull() ?: return null
+        val legacy = result.getOrNull(0) as? FloatArray ?: return null
+        val v2 = if (includeV2) (result.getOrNull(1) as? DoubleArray)?.let {
+            BarFeatureExtractor.framesFromNative(it, pcm.size, sampleRate)
+        } else null
+        return StructureAnalyzer.FrameBatch(legacy, v2)
+    }
+
+    fun perception(
+        pcm: FloatArray, rate: Int, beats: List<Long>, downbeats: List<Long>, meter: Int, contiguous: Boolean,
+    ): Perception? {
+        if (!NativeAnalysisLibrary.available) return null
+        val out = runCatching {
+            nativePerception(pcm, rate, beats.toLongArray(), downbeats.toLongArray(), meter, contiguous)
+        }.getOrNull() ?: return null
+        val snapped = out.getOrNull(0) as? LongArray ?: return null
+        val downs = out.getOrNull(1) as? LongArray ?: return null
+        val bass = out.getOrNull(2) as? FloatArray ?: return null
+        val chroma = out.getOrNull(3) as? FloatArray ?: return null
+        val lufs = out.getOrNull(4) as? FloatArray ?: return null
+        val p90 = (out.getOrNull(5) as? FloatArray)?.singleOrNull()?.takeIf { it.isFinite() }
+        val width = PerBeatFeatures.CHROMA_BINS
+        if (snapped.size != beats.size || bass.size != beats.size || chroma.size.toLong() != beats.size.toLong() * width) return null
+        return Perception(snapped.asList(), downs.asList(), bass.asList(), chroma.asList().chunked(width), lufs.asList(), p90)
+    }
+
+    override fun chroma(pcm: FloatArray, rate: Int, beatsMs: List<Long>): List<FloatArray>? {
+        val flat = runCatching { nativeChroma(pcm, rate, beatsMs.toLongArray()) }.getOrNull() ?: return null
+        val width = PerBeatFeatures.CHROMA_BINS
+        if (flat.size.toLong() != beatsMs.size.toLong() * width) return null
+        return List(beatsMs.size) { i -> flat.copyOfRange(i * width, (i + 1) * width) }
+    }
+
+    override fun bandFrames(pcm: FloatArray, rate: Int, size: Int, hop: Int, bands: List<HzBand>): Array<FloatArray>? {
+        val edges = DoubleArray(bands.size * 2)
+        bands.forEachIndexed { i, band -> edges[2 * i] = band.loHz; edges[2 * i + 1] = band.hiHz }
+        val flat = runCatching { nativeBandFrames(pcm, rate, size, hop, edges) }.getOrNull() ?: return null
+        val frames = 1 + (pcm.size - size) / hop
+        if (flat.size.toLong() != frames.toLong() * bands.size) return null
+        return Array(bands.size) { band -> flat.copyOfRange(band * frames, (band + 1) * frames) }
+    }
+
+    @JvmStatic private external fun nativeStructure(pcm: FloatArray, rate: Int, includeV2: Boolean): Array<Any?>?
+    @JvmStatic private external fun nativePerception(
+        pcm: FloatArray, rate: Int, beatsMs: LongArray, downbeatsMs: LongArray, meter: Int, contiguous: Boolean,
+    ): Array<Any?>?
+    @JvmStatic private external fun nativeChroma(pcm: FloatArray, rate: Int, beatsMs: LongArray): FloatArray?
+    @JvmStatic private external fun nativeBandFrames(
+        pcm: FloatArray, rate: Int, size: Int, hop: Int, bandEdges: DoubleArray,
+    ): FloatArray?
 }

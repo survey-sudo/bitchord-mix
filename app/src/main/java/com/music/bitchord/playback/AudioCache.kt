@@ -1415,6 +1415,13 @@ object AudioCache {
         // typically a good deal closer than googlevideo anyway.
         //
         val videoIds = mediaIds.filter { SourceRegistry.parseTrackKey(it) == null }
+            // Local device files (content://, file://, raw paths) are already on disk; passing
+            // them to StreamResolver triggers futile YouTube/NewPipe extraction retries.
+            .filterNot {
+                it.startsWith("content://", ignoreCase = true) ||
+                    it.startsWith("file://", ignoreCase = true) ||
+                    it.startsWith("/")
+            }
             // A track already on disk needs no reading ahead, and read-ahead
             // speaks only to googlevideo: warming one would spend mobile data
             // fetching a second copy of a file the listener deliberately saved,
@@ -2210,6 +2217,17 @@ object AudioCache {
         if (!::cache.isInitialized) "uninitialised" else renditionsOf(uri)
             .filter { AutomixAnalysisSource.isCanonicalYouTubeRendition(uri.getQueryParameter("v"), it.key) }
             .sortedBy { it.key }.joinToString(";", transform = ::renditionSourceVersion)
+
+    /**
+     * Identity of the canonical renditions PCM is decoded from. Unlike [analysisSourceVersion]
+     * it does not move while a rendition is still downloading: appending bytes never changes
+     * PCM already decoded from bytes that were present. Only a removal or replacement (the
+     * epoch) or a different set of canonical renditions does. No network or file reads.
+     */
+    fun pcmSourceVersion(uri: Uri): String =
+        if (!::cache.isInitialized) "uninitialised" else renditionsOf(uri)
+            .filter { AutomixAnalysisSource.isCanonicalYouTubeRendition(uri.getQueryParameter("v"), it.key) }
+            .sortedBy { it.key }.joinToString(";") { "${it.key}:${observeBytes(it.key).epoch.get()}" }
 
     private val sourceRevisions = ConcurrentHashMap<String, CachedByteRevision>()
 

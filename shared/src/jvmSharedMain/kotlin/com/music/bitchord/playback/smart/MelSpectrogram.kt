@@ -59,9 +59,9 @@ object MelSpectrogram {
      */
     fun compute(samples: FloatArray, sampleRate: Double = this.sampleRate): Spectrogram? {
         if (!available || samples.isEmpty()) return null
-        val values = nativeCompute(samples, sampleRate)
-        if (values.isEmpty()) return null
-        return Spectrogram(values = values, frames = values.size / mels, mels = mels)
+        val (values, band) = nativeComputeWithBand(samples, sampleRate) ?: return null
+        if (values.isEmpty() || values.size % mels != 0 || band.size != values.size / mels) return null
+        return Spectrogram(values, band.size, mels, midBandRmsDb = band)
     }
 
     /**
@@ -69,16 +69,23 @@ object MelSpectrogram {
      * `f * mels + b`. Flat because the only consumer hands it straight to an ONNX tensor of
      * shape `[1, frames, mels]`.
      */
-    data class Spectrogram(val values: FloatArray, val frames: Int, val mels: Int) {
+    data class Spectrogram(
+        val values: FloatArray,
+        val frames: Int,
+        val mels: Int,
+        /** Optional 250 Hz–4 kHz RMS dBFS on the same centered 50 fps frame clock. */
+        val midBandRmsDb: FloatArray? = null,
+    ) {
         /** Seconds covered, useful for turning frame indices back into track times. */
         val durationSeconds: Double get() = frames / (sampleRate / hop)
 
         override fun equals(other: Any?): Boolean =
             this === other ||
                 (other is Spectrogram && frames == other.frames && mels == other.mels &&
-                    values.contentEquals(other.values))
+                    values.contentEquals(other.values) && midBandRmsDb.contentEquals(other.midBandRmsDb))
 
-        override fun hashCode(): Int = 31 * (31 * values.contentHashCode() + frames) + mels
+        override fun hashCode(): Int = 31 * (31 * (31 * values.contentHashCode() + frames) + mels) +
+            midBandRmsDb.contentHashCode()
     }
 
     /**
@@ -96,7 +103,7 @@ object MelSpectrogram {
         return nativeResample(samples, inputRate, outputRate).takeIf { it.isNotEmpty() }
     }
 
-    @JvmStatic private external fun nativeCompute(samples: FloatArray, sampleRate: Double): FloatArray
+    @JvmStatic private external fun nativeComputeWithBand(samples: FloatArray, sampleRate: Double): Array<FloatArray>?
     @JvmStatic private external fun nativeResample(
         samples: FloatArray,
         inputRate: Double,

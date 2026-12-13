@@ -62,10 +62,11 @@ class VocalPresence(
 
     @Volatile private var session: OpenedSession? = null
     @Volatile private var sessionThreads = 0
+    @Volatile private var callThreads: Int? = null
     private val lock = Any()
 
     private fun session(): OpenedSession? {
-        val threads = inferenceThreads().coerceIn(1, 4)
+        val threads = (callThreads ?: inferenceThreads()).coerceIn(1, 4)
         session?.takeIf { sessionThreads == threads }?.let { return it }
         synchronized(lock) {
             session?.takeIf { sessionThreads == threads }?.let { return it }
@@ -95,14 +96,21 @@ class VocalPresence(
     }
 
     /**
-     * Runs Syvenu over [spectrogram] in 1500-frame chunks with [BORDER_FRAMES] (250-frame) inner borders.
+     * Runs Syvenu over [spectrogram]. The graph's frame axis is dynamic (`mel: [1, frames, 128]`).
+     * A 1500-frame chunk with a 250-frame border on each side throws away a third of every interior
+     * chunk; the border matches the measured receptive field (~249 frames) and is not tightened.
+     * Dynamic graphs use [CHUNK_FRAMES] (6000) so a whole-track pass is a few forwards instead of
+     * one per 20 seconds. A fixed-shape session still uses its declared frame count.
      *
      * Inspected contract for `syvenu.ort`:
-     * - Input: `mel` float32`[1, frames, 128]`
-     * - Output: `presence` float32`[1, frames]` (probabilities already sigmoid-normalized in `0..1` at 50 fps).
+     * - Input: `mel` float32`[1, frames, 128]` (dynamic frames)
+     * - Output: `presence` float32`[frames]` (probabilities already sigmoid-normalized in `0..1` at 50 fps).
      */
-    fun track(spectrogram: MelSpectrogram.Spectrogram, shouldAbort: () -> Boolean = { false }): FloatArray? =
-        trackObserved(spectrogram, null, shouldAbort)
+    fun track(
+        spectrogram: MelSpectrogram.Spectrogram,
+        shouldAbort: () -> Boolean = { false },
+        intraOpThreads: Int? = null,
+    ): FloatArray? = trackObserved(spectrogram, null, shouldAbort, intraOpThreads)
 
     /** Reports the successful session together with coverage from this invocation only. */
     fun trackWithExecution(
@@ -114,8 +122,12 @@ class VocalPresence(
         spectrogram: MelSpectrogram.Spectrogram,
         onExecution: ((Execution) -> Unit)?,
         shouldAbort: () -> Boolean = { false },
+        intraOpThreads: Int? = null,
     ): FloatArray? {
         synchronized(lock) {
+        val previousThreads = callThreads
+        if (intraOpThreads != null) callThreads = intraOpThreads.coerceIn(1, 4)
+        try {
         if (shouldAbort()) return null
         if (spectrogram.frames <= 0 || spectrogram.mels <= 0) return null
         val expectedSize = spectrogram.frames.toLong() * spectrogram.mels.toLong()
@@ -131,6 +143,9 @@ class VocalPresence(
         )
         onExecution?.invoke(Execution("syvenu", active.modelPath, NpuSession.describe(active.session), spectrogram.frames, coveredFrames))
         return presence
+        } finally {
+            callThreads = previousThreads
+        }
         }
     }
 
@@ -240,7 +255,13 @@ class VocalPresence(
 
     companion object {
         const val MODEL_ASSET = "syvenu.ort"
-        const val CHUNK_FRAMES = 1500
+        /**
+         * Dynamic-frame chunk. 6000 frames is 120 s at 50 fps. The kept interior is
+         * `CHUNK_FRAMES - 2 * BORDER_FRAMES`, so redundant border work drops from ~33% (1500-frame
+         * chunks) to ~8%. An impulse through `syvenu.ort` moved output frames 238 left and 249
+         * right of the spike, so [BORDER_FRAMES] stays at the receptive-field radius.
+         */
+        const val CHUNK_FRAMES = 6_000
         const val BORDER_FRAMES = 250
         const val DEFAULT_INTRA_OP_THREADS = 2
 

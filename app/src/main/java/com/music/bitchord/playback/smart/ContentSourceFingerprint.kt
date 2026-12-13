@@ -10,22 +10,11 @@ import android.util.Log
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * The version of a `content://` audio source, read from the metadata its own provider publishes.
- * [TrackAnalyzer] uses the MediaStore-specific version only for engine tapes.
- * Analysis provenance and loop/stem PCM keys keep their legacy metadata query.
- *
- * Providers do not share a column set, and a strict provider rejects a projection that names a
- * column it lacks instead of leaving the column out. MediaStore is strict: asked for
- * DocumentsContract's `last_modified`, it throws `IllegalArgumentException: Invalid column
- * last_modified` (MediaProvider.queryInternal -> SQLiteQueryBuilder.enforceStrictColumns). Every
- * M6 MediaStore track queried that way had no tape version. During the E1 trial,
- * only tapes switch projections; non-tape callers retain their previous identity.
- *
- *  - MediaStore tapes: `_size` and `date_modified` (seconds). A same-size rewrite within
- *    the same second cannot be distinguished using these columns.
- *    Both are required. A row without them has no version, so nothing is guessed.
- *  - All other cases: the original `_size` + `last_modified`
- *    query and fingerprint, byte for byte, so versions recorded before this change stay valid.
+ * Version a content URI using columns its provider actually defines. MediaStore
+ * rejects DocumentsContract's `last_modified` column, so all consumers use its
+ * `_size` and `date_modified` (seconds). Both MediaStore values are required;
+ * a same-size rewrite in the same second cannot be detected with these columns.
+ * Other providers retain the original document fingerprint.
  */
 internal object ContentSourceFingerprint {
 
@@ -38,11 +27,11 @@ internal object ContentSourceFingerprint {
     private val reportedAuthorities = ConcurrentHashMap.newKeySet<String>()
 
     /** Fingerprint of [uri], or null when its provider publishes no usable version. Blocking IPC. */
-    fun of(resolver: ContentResolver, uri: Uri, forTape: Boolean): String? =
-        of(uri.authority, forTape) { projection -> resolver.query(uri, projection, null, null, null) }
+    fun of(resolver: ContentResolver, uri: Uri): String? =
+        of(uri.authority) { projection -> resolver.query(uri, projection, null, null, null) }
 
-    internal fun of(authority: String?, forTape: Boolean, query: (projection: Array<String>) -> Cursor?): String? {
-        if (forTape && authority == MediaStore.AUTHORITY) {
+    internal fun of(authority: String?, query: (projection: Array<String>) -> Cursor?): String? {
+        if (authority == MediaStore.AUTHORITY) {
             val (size, modifiedSec) = firstRow(authority, MEDIA_STORE_PROJECTION, query) ?: return null
             if (size == null || size <= 0L || modifiedSec == null || modifiedSec <= 0L) return null
             return "content:$authority:$size:${modifiedSec}s"

@@ -1,0 +1,393 @@
+#include "perception.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <functional>
+#include <limits>
+#include <utility>
+
+#include "analysis_fft.h"
+#include "k_weighting.h"
+
+namespace bitchord::smart {
+namespace {
+
+constexpr int kBandSize = 2048;
+constexpr int kBandHop = kBandSize / 2;
+constexpr int kChromaSize = 4096;
+constexpr int kPitchClasses = 12;
+constexpr double kSubBassHz = 120.0;
+constexpr double kKickHz = 150.0;
+constexpr int64_t kSnapMs = 25;
+constexpr double kEvidenceFloor = 1e-8;
+
+double LowPass(double cutoff, int rate) { return 1.0 - std::exp(-2.0 * dsp::kPi * cutoff / rate); }
+float RmsDb(double rms) { return static_cast<float>(20.0 * std::log10(rms + 1e-9)); }
+int64_t Round(double x) { return static_cast<int64_t>(std::floor(x + 0.5)); }
+
+double Power(const float* packed, int k) {
+  const double re = packed[2 * k], im = packed[2 * k + 1];
+  return re * re + im * im;
+}
+
+size_t SampleAt(int64_t ms, size_t samples, int rate) {
+  if (ms <= 0) return 0;
+  if (uint64_t(ms) > uint64_t(samples) * 1000 / rate) return samples;
+  return std::min(samples, static_cast<size_t>(uint64_t(ms) * rate / 1000));
+}
+
+std::vector<std::pair<size_t, size_t>> BeatWindows(
+    const std::vector<int64_t>& beats, size_t samples, int rate, bool contiguous_grid) {
+  std::vector<std::pair<size_t, size_t>> windows;
+  if (beats.empty()) return windows;
+  windows.reserve(beats.size());
+  int64_t final_span = 500;
+  if (beats.size() > 1) {
+    std::vector<int64_t> gaps;
+    for (size_t i = 1; i < beats.size(); ++i) {
+      gaps.push_back(std::max<int64_t>(0, beats[i]) - std::max<int64_t>(0, beats[i - 1]));
+    }
+    auto median = gaps.begin() + (gaps.size() - 1) / 2;
+    std::nth_element(gaps.begin(), median, gaps.end());
+    final_span = std::max<int64_t>(250, *median);
+  }
+  for (size_t i = 0; i < beats.size(); ++i) {
+    const auto beat = std::max<int64_t>(0, beats[i]);
+    const auto nominal_end = beat + std::min(final_span, std::numeric_limits<int64_t>::max() - beat);
+    const auto next_beat = i + 1 < beats.size() ? std::max(beat, beats[i + 1]) : nominal_end;
+    // The gap between measured head/tail windows is not one very long beat.
+    const auto next = contiguous_grid || (next_beat - beat) / 2 <= final_span ? next_beat : nominal_end;
+    const auto from = SampleAt(beat, samples, rate);
+    windows.emplace_back(from, std::max(from, SampleAt(next, samples, rate)));
+  }
+  return windows;
+}
+
+std::vector<float> SubBass(const float* pcm, size_t samples, int rate, const std::vector<int64_t>& beats,
+                           bool contiguous_grid) {
+  if (beats.empty()) return {};
+  const auto frames = ComputeFrameBandDb(pcm, samples, rate, kBandSize, kBandHop, {20.0, kSubBassHz});
+  const double alpha = LowPass(kSubBassHz, rate);
+  std::vector<float> out;
+  out.reserve(beats.size());
+  for (const auto& [from, until] : BeatWindows(beats, samples, rate, contiguous_grid)) {
+    if (until <= from) {
+      out.push_back(-120.0f);
+      continue;
+    }
+    // Match PerBeatFeatures: centres in [from, until), energy-mean in linear space.
+    const auto centre = static_cast<int64_t>(from) - kBandSize / 2;
+    const auto first = centre > 0 ? (centre + kBandHop - 1) / kBandHop : 0;
+    const auto last_centre = static_cast<int64_t>(until) - kBandSize / 2 - 1;
+    if (!frames.empty() && last_centre >= 0 && last_centre / kBandHop >= first) {
+      const auto a = std::min(static_cast<size_t>(first), frames.size() - 1);
+      const auto b = std::min(static_cast<size_t>(last_centre / kBandHop), frames.size() - 1);
+      double energy = 0.0;
+      for (size_t i = a; i <= b; ++i) energy += std::pow(10.0, frames[i] / 10.0);
+      out.push_back(static_cast<float>(10.0 * std::log10(energy / (b - a + 1))));
+    } else {
+      double y = 0.0, sum = 0.0;
+      for (size_t i = from; i < until; ++i) {
+        y += alpha * (pcm[i] - y);
+        sum += y * y;
+      }
+      out.push_back(RmsDb(std::sqrt(sum / (until - from))));
+    }
+  }
+  return out;
+}
+
+// One continuous low-pass; RMS per rounded 1 ms bucket, then positive rise.
+std::vector<float> KickOnsets(const float* pcm, size_t size, int rate) {
+  const double samples_per_ms = rate / 1000.0;
+  const auto count = static_cast<size_t>(size / samples_per_ms);
+  if (count < 2) return {};
+  const double alpha = LowPass(kKickHz, rate);
+  std::vector<float> onset(count);
+  double y = 0.0;
+  float previous = 0.0f;
+  size_t pos = 0;
+  for (size_t ms = 0; ms < count; ++ms) {
+    const size_t end = std::min(size, static_cast<size_t>(Round((ms + 1) * samples_per_ms)));
+    const size_t n = end - pos;
+    double sum = 0.0;
+    for (; pos < end; ++pos) {
+      y += alpha * (pcm[pos] - y);
+      sum += y * y;
+    }
+    const float rms = n > 0 ? static_cast<float>(std::sqrt(sum / n)) : 0.0f;
+    if (ms > 0) onset[ms] = std::max(0.0f, rms - previous);
+    previous = rms;
+  }
+  return onset;
+}
+
+double OnsetAt(const std::vector<float>& onset, int64_t at) {
+  return at >= 0 && static_cast<uint64_t>(at) < onset.size() ? onset[at] : 0.0;
+}
+
+int64_t Snap(int64_t beat, const std::vector<float>& onset, int64_t radius) {
+  if (beat < 0 || onset.empty() || static_cast<uint64_t>(beat) > onset.size() + radius) return beat;
+  int64_t chosen = beat;
+  double best = 0.0;
+  for (int64_t ms = std::max(int64_t(0), beat - radius); ms <= beat + radius; ++ms) {
+    const double score = OnsetAt(onset, ms);
+    if (score > best || (score == best && std::abs(ms - beat) < std::abs(chosen - beat))) {
+      best = score;
+      chosen = ms;
+    }
+  }
+  return best > kEvidenceFloor ? chosen : beat;
+}
+
+double MedianInterval(const int64_t* beats, size_t count) {
+  std::vector<double> gaps;
+  for (size_t i = 1; i < count; ++i) if (beats[i] - beats[i - 1] > 1) gaps.push_back(beats[i] - beats[i - 1]);
+  if (gaps.empty()) return 500.0;
+  auto median = gaps.begin() + gaps.size() / 2;
+  std::nth_element(gaps.begin(), median, gaps.end());
+  return *median;
+}
+
+int64_t SearchInterval(int64_t anchor, double seed, const int64_t* original, size_t count,
+                       const std::vector<float>& onset) {
+  int64_t chosen = Round(seed);
+  double best = 0.0;
+  for (int64_t interval = Round(seed * 0.96); interval <= Round(seed * 1.04); ++interval) {
+    double score = 0.0;
+    int observations = 0;
+    for (size_t i = 0; i < count; ++i) {
+      const auto at = anchor + static_cast<int64_t>(i) * interval;
+      if (std::abs(at - original[i]) > kSnapMs) continue;
+      const double evidence = OnsetAt(onset, at);
+      score += evidence;
+      if (evidence > kEvidenceFloor) ++observations;
+    }
+    if (observations >= 2 && (score > best + kEvidenceFloor ||
+        (std::abs(score - best) <= kEvidenceFloor && std::abs(interval - seed) < std::abs(chosen - seed)))) {
+      chosen = interval;
+      best = score;
+    }
+  }
+  return chosen;
+}
+
+size_t NearestBeat(const std::vector<int64_t>& beats, int64_t downbeat) {
+  auto at = std::lower_bound(beats.begin(), beats.end(), downbeat);
+  if (at != beats.begin() && (at == beats.end() || downbeat - at[-1] <= *at - downbeat)) --at;
+  return at - beats.begin();
+}
+
+// Port of BeatGridSnap.snapBeatsWithCombFit. Nothing in the FFTs changes
+// meter/tempo policy: this step just relocates the existing beat indices.
+void SnapGrid(const float* pcm, size_t samples, int rate, const std::vector<int64_t>& beats,
+              const std::vector<int64_t>& downbeats, int meter, bool contiguous, Perception& out) {
+  out.beats_ms = beats;
+  out.downbeats_ms = downbeats;
+  if (beats.empty()) return;
+  auto onset = beats.size() > 1 ? KickOnsets(pcm, samples, rate) : std::vector<float>{};
+  if (std::none_of(onset.begin(), onset.end(), [](float v) { return v > kEvidenceFloor; })) onset.clear();
+  meter = std::clamp(meter, 2, 12);
+  if (!onset.empty()) {
+    const double nominal = std::clamp(MedianInterval(beats.data(), beats.size()), 80.0, 1500.0);
+    for (size_t bar = 0; bar < beats.size();) {
+      size_t count = std::min(static_cast<size_t>(meter), beats.size() - bar);
+      // Head and tail model windows are separate observations. Don't fit a
+      // bar through the unmeasured interval or project meter across that gap.
+      if (!contiguous) {
+        for (size_t i = 1; i < count; ++i) {
+          if (beats[bar + i] - beats[bar + i - 1] > 2 * nominal) { count = i; break; }
+        }
+      }
+      const auto anchor = Snap(beats[bar], onset, kSnapMs);
+      out.beats_ms[bar] = anchor;
+      if (count > 1) {
+        const double raw_seed = MedianInterval(beats.data() + bar, count);
+        const double seed = raw_seed >= 80.0 && raw_seed <= 1500.0 ? raw_seed : nominal;
+        const auto interval = SearchInterval(anchor, seed, beats.data() + bar, count, onset);
+        for (size_t i = 0; i < count; ++i) {
+          const auto original = beats[bar + i];
+          const auto candidate = Snap(anchor + static_cast<int64_t>(i) * interval, onset, 8);
+          out.beats_ms[bar + i] = std::abs(candidate - original) <= kSnapMs && OnsetAt(onset, candidate) > kEvidenceFloor
+                                 ? candidate : Snap(original, onset, kSnapMs);
+        }
+      }
+      bar += count;
+    }
+    auto& snapped = out.beats_ms;
+    for (size_t i = 1; i < snapped.size(); ++i) if (snapped[i] - snapped[i - 1] < 60) snapped[i] = beats[i];
+    // A very tight/non-musical candidate grid can still collide after reversion.
+    if (std::adjacent_find(snapped.begin(), snapped.end(), std::greater_equal<int64_t>()) != snapped.end()) snapped = beats;
+  }
+
+  if (!contiguous) {
+    for (auto& down : out.downbeats_ms) {
+      const size_t index = NearestBeat(beats, down);
+      if (std::abs(beats[index] - down) <= kSnapMs) down = out.beats_ms[index];
+    }
+    std::sort(out.downbeats_ms.begin(), out.downbeats_ms.end());
+    out.downbeats_ms.erase(std::unique(out.downbeats_ms.begin(), out.downbeats_ms.end()), out.downbeats_ms.end());
+    return;
+  }
+
+  std::array<int, 12> votes{};
+  for (int64_t down : downbeats) {
+    const size_t index = NearestBeat(beats, down);
+    if (std::abs(beats[index] - down) <= kSnapMs) ++votes[index % meter];
+  }
+  const auto winner = std::max_element(votes.begin(), votes.begin() + meter);
+  size_t phase = winner - votes.begin();
+  if (*winner == 0) {
+    if (onset.empty()) return;
+    double best = -1.0;
+    for (int i = 0; i < meter; ++i) {
+      double sum = 0.0;
+      int count = 0;
+      for (size_t b = i; b < beats.size(); b += meter) { sum += OnsetAt(onset, out.beats_ms[b]); ++count; }
+      const double score = sum / std::max(1, count);
+      if (score > best) { best = score; phase = i; }
+    }
+  }
+  out.downbeats_ms.clear();
+  for (size_t b = phase; b < beats.size(); b += meter) out.downbeats_ms.push_back(out.beats_ms[b]);
+}
+
+// K-weight once, then build 3 s windows from 1 s energy blocks. The source
+// may end between blocks; like Kotlin, only a short (<3 s) track uses that tail.
+std::vector<float> ShortTermLufs(const float* pcm, size_t samples, int rate) {
+  auto shelf = dsp::MakeKWeightingPreFilter(rate);
+  auto high_pass = dsp::MakeKWeightingRlbFilter(rate);
+  const auto block = static_cast<size_t>(rate);
+  const auto energy = [&](size_t a, size_t b) {
+    double sum = 0.0;
+    for (size_t i = a; i < b; ++i) {
+      const float weighted = static_cast<float>(high_pass.Process(shelf.Process(pcm[i])));
+      sum += static_cast<double>(weighted) * weighted;
+    }
+    return sum;
+  };
+  const auto lufs = [](double mean) {
+    return !std::isfinite(mean) || mean <= 1e-12 ? -70.0f : static_cast<float>(-0.691 + 10.0 * std::log10(mean));
+  };
+  if (samples < 3 * block) return {lufs(energy(0, samples) / samples)};
+  std::vector<float> out;
+  out.reserve(samples / block - 2);
+  double a = energy(0, block), b = energy(block, 2 * block);
+  for (size_t i = 2 * block; i + block <= samples; i += block) {
+    const double c = energy(i, i + block);
+    out.push_back(lufs((a + b + c) / (3 * block)));
+    a = b;
+    b = c;
+  }
+  return out;
+}
+
+float P90(std::vector<float> curve) {
+  if (curve.empty()) return -70.0f;
+  std::sort(curve.begin(), curve.end());
+  const double rank = (curve.size() - 1) * 0.9;
+  const auto lo = static_cast<size_t>(rank), hi = std::min(lo + 1, curve.size() - 1);
+  return static_cast<float>(curve[lo] * (1.0 - (rank - lo)) + curve[hi] * (rank - lo));
+}
+
+}  // namespace
+
+std::vector<float> ComputeFrameBandDb(const float* pcm, size_t samples, int rate, int n, int hop,
+                                      const std::vector<double>& band_edges) {
+  if (!pcm || rate < 8000 || n < 32 || n > 65536 || (n & (n - 1)) || hop <= 0 ||
+      band_edges.empty() || band_edges.size() % 2 || samples < static_cast<size_t>(n)) return {};
+  const int max_bin = n / 2 - 1;
+  const double bin_hz = static_cast<double>(rate) / n;
+  const auto to_bin = [&](double hz) {
+    return static_cast<int>(Round(std::clamp(hz / bin_hz, 1.0, double(max_bin))));
+  };
+  std::vector<std::pair<int, int>> ranges;
+  for (size_t i = 0; i < band_edges.size(); i += 2) {
+    if (!std::isfinite(band_edges[i]) || !std::isfinite(band_edges[i + 1])) return {};
+    const int low = to_bin(band_edges[i]);
+    ranges.emplace_back(low, std::max(low, to_bin(band_edges[i + 1])));
+  }
+  const size_t count = 1 + (samples - n) / hop;
+  std::vector<float> out(count * ranges.size());
+  const auto window = dsp::HannWindow(n, true);
+  dsp::RealFft fft(n);
+  std::vector<double> power(n / 2);
+  for (size_t frame = 0; frame < count; ++frame) {
+    const float* frame_pcm = pcm + frame * hop;
+    dsp::FillWindow(fft.Input(), frame_pcm, window);
+    fft.Forward();
+    double total = 0.0, square = 0.0;
+    for (int k = 1; k <= max_bin; ++k) {
+      power[k] = Power(fft.Packed(), k);
+      total += power[k];
+    }
+    for (int k = 0; k < n; ++k) square += static_cast<double>(frame_pcm[k]) * frame_pcm[k];
+    const double rms = std::sqrt(square / n);
+    for (size_t i = 0; i < ranges.size(); ++i) {
+      double energy = 0.0;
+      const auto [lo, hi] = ranges[i];
+      for (int k = lo; k <= hi; ++k) energy += power[k];
+      const double fraction = total > 0.0 ? std::clamp(energy / total, 0.0, 1.0) : 0.0;
+      out[i * count + frame] = RmsDb(rms * std::sqrt(fraction));
+    }
+  }
+  return out;
+}
+
+std::vector<float> ComputeBeatChroma(const float* pcm, size_t samples, int rate,
+                                    const std::vector<int64_t>& beats, bool contiguous_grid) {
+  if (!pcm || samples == 0 || rate < 8000 || beats.empty()) return {};
+  constexpr int n = kChromaSize;
+  constexpr int hop = n / 2;
+  const double bin_hz = static_cast<double>(rate) / n;
+  const auto to_note = [](double hz) { return Round(69.0 + 12.0 * std::log(hz / 440.0) / std::log(2.0)); };
+  struct Note { int lo; int hi; int pc; };
+  std::vector<Note> notes;
+  for (auto note = to_note(60.0); note <= to_note(2200.0); ++note) {
+    const auto bin = [&](double edge) { return static_cast<int>(Round(440.0 * std::pow(2.0, (edge - 69.0) / 12.0) / bin_hz)); };
+    const int low = std::clamp(bin(note - 0.5), 1, n / 2 - 1);
+    notes.push_back({low, std::clamp(bin(note + 0.5), low, n / 2 - 1), static_cast<int>((note % 12 + 12) % 12)});
+  }
+  const auto window = dsp::HannWindow(n, true);
+  dsp::RealFft fft(n);
+  const auto windows = BeatWindows(beats, samples, rate, contiguous_grid);
+  std::vector<float> out(beats.size() * kPitchClasses);
+  for (size_t beat = 0; beat < beats.size(); ++beat) {
+    const auto [from, until] = windows[beat];
+    float* chroma = out.data() + beat * kPitchClasses;
+    for (size_t at = from; at < until && at + n <= samples; at += hop) {
+      dsp::FillWindow(fft.Input(), pcm + at, window);
+      fft.Forward();
+      // Average each semitone before folding so wide treble semitones do not
+      // dominate the constant-width bins at the bass end.
+      for (const auto& note : notes) {
+        double e = 0.0;
+        for (int k = note.lo; k <= note.hi; ++k) e += Power(fft.Packed(), k);
+        chroma[note.pc] += static_cast<float>(e / (note.hi - note.lo + 1));
+      }
+    }
+    double norm = 0.0;
+    for (int pc = 0; pc < kPitchClasses; ++pc) norm += static_cast<double>(chroma[pc]) * chroma[pc];
+    if (norm > 1e-12) {
+      const float scale = static_cast<float>(std::sqrt(norm));
+      for (int pc = 0; pc < kPitchClasses; ++pc) chroma[pc] /= scale;
+    }
+  }
+  return out;
+}
+
+Perception ComputePerception(const float* pcm, size_t samples, int rate,
+                             const std::vector<int64_t>& beats, const std::vector<int64_t>& downbeats,
+                             int meter, bool contiguous_grid) {
+  Perception result;
+  if (!pcm || samples == 0 || rate < 8000) return result;
+  SnapGrid(pcm, samples, rate, beats, downbeats, meter, contiguous_grid, result);
+  result.sub_bass_db = SubBass(pcm, samples, rate, result.beats_ms, contiguous_grid);
+  result.chroma = ComputeBeatChroma(pcm, samples, rate, result.beats_ms, contiguous_grid);
+  result.short_term_lufs = ShortTermLufs(pcm, samples, rate);
+  result.loud_section_p90_lufs = P90(result.short_term_lufs);
+  return result;
+}
+
+}  // namespace bitchord::smart
