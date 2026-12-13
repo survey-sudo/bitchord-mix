@@ -305,9 +305,18 @@ object RecipeInterpreter {
         val teaserRelease = move.incomingLoopReleaseMixSec?.let { (it * sampleRate).roundToLong().toDouble() }
         val teaserSpan = teaserRelease?.minus(hold)
         val teaserLength = if (inLoopStart != null && inLoopEnd != null) inLoopEnd - inLoopStart else 0L
-        val teaserAdvance = if (teaserLength > 0 && teaserSpan != null && teaserSpan > 0) {
-            (teaserSpan * move.incomingRate / teaserLength).roundToLong().coerceAtLeast(1) * teaserLength
+        val teaserAdvance = if (teaserLength > 0 && teaserSpan != null && teaserSpan > 0.0 &&
+            move.incomingRate.isFinite() && move.incomingRate > 0.0) {
+            val cycles = (teaserSpan * move.incomingRate / teaserLength).roundToLong().coerceAtLeast(1)
+            val advance = cycles.toDouble() * teaserLength
+            val realizedRate = advance / teaserSpan
+            // A loop must reach its wrap boundary without asking the renderer to
+            // clamp the implied source rate. Planner-selected teaser slices should
+            // satisfy this; legacy or malformed geometry falls through to straight
+            // source playback instead of creating a pitch/rate discontinuity.
+            advance.takeIf { realizedRate.isFinite() && realizedRate in .75..1.35 }
         } else null
+        val hasTeaserLoop = inLoopStart != null && inLoopEnd != null && teaserAdvance != null
         val nudgeFrames = if (teaserAdvance == null) move.incomingSourceNudgeMs * sampleRate / 1000.0 else 0.0
         val nudgeRamp = maxOf(sampleRate * .020, kotlin.math.abs(nudgeFrames) * 10 / move.incomingRate)
         val inClockFrames = blendClock?.knotTimes(geometry.inbound.knotFrames.last() / sampleRate)?.map { it * sampleRate }.orEmpty()
@@ -343,8 +352,11 @@ object RecipeInterpreter {
         val outLoopStart = move.outgoingLoopStartSec?.let { ((it - geometry.out.regionStartSec) * sampleRate).roundToLong() }
         val outLoopEnd = move.outgoingLoopEndSec?.let { ((it - geometry.out.regionStartSec) * sampleRate).roundToLong() }
         val outRelease = move.outgoingLoopReleaseMixSec?.let { positionAt(outFrames, outPositions, it) }
-        val inRelease = if (teaserAdvance != null) (inLoopStart!! + teaserAdvance).toDouble()
-            else move.incomingLoopReleaseMixSec?.let { positionAt(inFrames, inPositions, it) }
+        val inRelease = when {
+            hasTeaserLoop -> inLoopStart!! + teaserAdvance!!
+            inLoopStart == null -> move.incomingLoopReleaseMixSec?.let { positionAt(inFrames, inPositions, it) }
+            else -> null
+        }
         // Native keeps an advancing, unwrapped source clock; wrapping and release
         // affect only its physical read position, never the frozen source anchor.
         val inHandover = if (inLoopEnd != null && inRelease != null)
@@ -364,9 +376,21 @@ object RecipeInterpreter {
                 knotPositions = inPositions,
                 trackedBeatKnots = blendClock == null && geometry.inbound.trackedBeatKnots,
                 fadeOutTrackSec = handoverTrackSec,
-                loopStartFrame = inLoopStart ?: geometry.inbound.loopStartFrame,
-                loopEndFrame = inLoopEnd ?: geometry.inbound.loopEndFrame,
-                releaseAtFrame = inRelease ?: geometry.inbound.releaseAtFrame),
+                loopStartFrame = when {
+                    inLoopStart == null -> geometry.inbound.loopStartFrame
+                    hasTeaserLoop -> inLoopStart
+                    else -> 0L
+                },
+                loopEndFrame = when {
+                    inLoopEnd == null -> geometry.inbound.loopEndFrame
+                    hasTeaserLoop -> inLoopEnd
+                    else -> 0L
+                },
+                releaseAtFrame = when {
+                    inLoopStart == null -> inRelease ?: geometry.inbound.releaseAtFrame
+                    hasTeaserLoop -> inRelease
+                    else -> null
+                }),
             handoverTrackSec = handoverTrackSec,
             incomingStartTrackSec = (handoverTrackSec - (geometry.handoverMixSec - geometry.incomingStartMixSec)).coerceAtLeast(0.0),
         ))
