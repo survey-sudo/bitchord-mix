@@ -28,7 +28,7 @@ internal object NativeFastDecoder {
         runCatching { FfmpegLibrary.isAvailable() }.getOrDefault(false)
     }
 
-    private val isAvailable: Boolean get() = !missingSymbols && libraryAvailable
+    internal val isAvailable: Boolean get() = !missingSymbols && libraryAvailable
 
     @Keep // Constructed by name and JVM descriptor in fast_decoder_jni.cc.
     class Result(
