@@ -22,12 +22,12 @@
 // JNI bridge to the mel front end.
 //
 // Kept as thin as a bridge can be: it copies the sample array in, calls
-// ComputeBeatSpectrogram, and hands back a flat float[]. No policy, no
-// buffering, no threading -- all of that belongs on the Kotlin side where it
-// can be cancelled and tested.
+// ComputeBeatSpectrogram, and returns the model tensor and its RMS sidecar.
 
 #include <jni.h>
 
+#include <limits>
+#include <new>
 #include <vector>
 
 #include "analyzer/mel_spectrogram.h"
@@ -66,35 +66,39 @@ Java_com_music_bitchord_playback_smart_MelSpectrogram_nativeResample(
   return result;
 }
 
-// Returns the flattened [frames][kBeatSpectrogramMels] spectrogram, or an
-// empty array when the front end declined the input (wrong rate, or shorter
-// than one padded frame). The caller derives the frame count by dividing, so
-// no second return value is needed.
-JNIEXPORT jfloatArray JNICALL
-Java_com_music_bitchord_playback_smart_MelSpectrogram_nativeCompute(
+// Returns { flattened [frames][mels], mid-band RMS dBFS [frames] }.
+JNIEXPORT jobjectArray JNICALL
+Java_com_music_bitchord_playback_smart_MelSpectrogram_nativeComputeWithBand(
     JNIEnv* env,
     jclass /* clazz */,
     jfloatArray samples,
     jdouble sample_rate) {
   if (samples == nullptr) return nullptr;
-  const jsize count = env->GetArrayLength(samples);
-  std::vector<float> input(static_cast<size_t>(count));
-  if (count > 0) {
-    env->GetFloatArrayRegion(samples, 0, count, input.data());
-  }
+  try {
+    const jsize count = env->GetArrayLength(samples);
+    std::vector<float> input(static_cast<size_t>(count));
+    if (count > 0) env->GetFloatArrayRegion(samples, 0, count, input.data());
+    if (env->ExceptionCheck()) return nullptr;
+    const auto spec = bitchord::smart::ComputeBeatSpectrogram(input, sample_rate);
+    if (spec.frames == 0 || spec.values.size() > std::numeric_limits<jsize>::max()) return nullptr;
 
-  const bitchord::smart::BeatSpectrogram spectrogram =
-      bitchord::smart::ComputeBeatSpectrogram(input, sample_rate);
-
-  const jsize produced = static_cast<jsize>(spectrogram.values.size());
-  jfloatArray result = env->NewFloatArray(produced);
-  if (result == nullptr) {
-    return nullptr;  // OOM; the exception is already pending.
+    jfloatArray values = env->NewFloatArray(static_cast<jsize>(spec.values.size()));
+    if (values == nullptr) return nullptr;
+    jfloatArray band = env->NewFloatArray(static_cast<jsize>(spec.frames));
+    if (band == nullptr) return nullptr;
+    env->SetFloatArrayRegion(values, 0, static_cast<jsize>(spec.values.size()), spec.values.data());
+    env->SetFloatArrayRegion(band, 0, static_cast<jsize>(spec.frames), spec.mid_band_rms_db.data());
+    if (env->ExceptionCheck()) return nullptr;
+    jclass float_array = env->GetObjectClass(values);
+    if (float_array == nullptr) return nullptr;
+    jobjectArray result = env->NewObjectArray(2, float_array, nullptr);
+    if (result == nullptr) return nullptr;
+    env->SetObjectArrayElement(result, 0, values);
+    env->SetObjectArrayElement(result, 1, band);
+    return result;
+  } catch (const std::bad_alloc&) {
+    return nullptr;  // Analysis is optional; absence takes the existing DSP path.
   }
-  if (produced > 0) {
-    env->SetFloatArrayRegion(result, 0, produced, spectrogram.values.data());
-  }
-  return result;
 }
 
 // The mel band count is part of the model contract rather than a choice, so

@@ -118,17 +118,17 @@ object VocalPhraseTracker {
 
     /**
      * Mid-band (250 Hz - 4 kHz) RMS in dBFS, one frame per `1000 / fps` ms.
-     * Frames past the end of the PCM read at the silence floor.
+     * Unpadded legacy/PCM-only analysis: trailing partial frames are dropped.
+     * The model producer can supply a band curve on its own centered frame clock instead.
      */
     fun midBandRmsDb(pcm: FloatArray, sampleRate: Int, fps: Int = FRAME_RATE): FloatArray {
         if (pcm.isEmpty() || sampleRate <= 0 || fps <= 0) return FloatArray(0)
-        val hop = (sampleRate + fps - 1) / fps
-        // FFT needs a power of two; 1024 covers a 20 ms frame at 44.1/48 kHz.
-        var frameSize = hop.coerceAtLeast(256)
-        var power = 1
-        while (power < frameSize) power = power shl 1
-        frameSize = power
-        val frames = PerBeatFeatures.bandRmsDbByFrame(
+        val hop = (sampleRate - 1) / fps + 1
+        if (hop > pcm.size || hop > (1 shl 30)) return FloatArray(0)
+        // FFT needs a power of two: 512 at 22.05 kHz, 1024 at 44.1/48 kHz.
+        var frameSize = 256
+        while (frameSize < hop) frameSize = frameSize shl 1
+        return PerBeatFeatures.bandRmsDbByFrame(
             pcm,
             sampleRate,
             frameSize,
@@ -137,7 +137,6 @@ object VocalPhraseTracker {
                 HzBand(PerBeatFeatures.MID_BAND_LOW_HZ, PerBeatFeatures.MID_BAND_HIGH_HZ),
             ),
         )[0]
-        return frames
     }
 
     /**
@@ -157,7 +156,8 @@ object VocalPhraseTracker {
         // Per-track adaptive noise floor inside active music frames.
         val active = ArrayList<Double>(n)
         for (i in 0 until n) {
-            if (midBandRmsDb[i] > ACTIVE_MUSIC_DBFS) {
+            val level = midBandRmsDb[i]
+            if (level.isFinite() && level > ACTIVE_MUSIC_DBFS) {
                 val p = presence[i]
                 if (p.isFinite()) active += p.toDouble()
             }
@@ -173,7 +173,8 @@ object VocalPhraseTracker {
                 out[i] = 0f
                 continue
             }
-            if (midBandRmsDb[i] <= SILENCE_GATE_DBFS) {
+            val level = midBandRmsDb[i]
+            if (!level.isFinite() || level <= SILENCE_GATE_DBFS) {
                 out[i] = 0f
                 continue
             }
