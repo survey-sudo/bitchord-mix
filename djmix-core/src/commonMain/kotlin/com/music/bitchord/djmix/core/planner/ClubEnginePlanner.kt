@@ -45,7 +45,7 @@ internal object ClubEnginePlanner {
     const val MAX_EVALUATED_PLACEMENTS = 720
     private const val RADIO_EDIT_DURATION_MS = 195_000L
     private const val MIN_BLEND_GRID_CONFIDENCE = .45f
-    private const val MAX_OPENING_CUE_SKIP_MS = 30_000L
+    private const val MAX_OPENING_CUE_SKIP_MS = 32_000L
 
     internal class SearchStats {
         var evaluatedPlacements: Int = 0
@@ -101,20 +101,18 @@ internal object ClubEnginePlanner {
         val baseInFloor = maxOf(openingFloor, incoming.recommendedCueInMs)
         val longAmbientIntroEnd = verifiedLongAmbientIntroEnd(incoming, openingFloor, incomingBar, inEnd)
         val longIntroCueCeiling = longAmbientIntroEnd?.plus(incomingBar) ?: 0L
+        val openingWindowMs = maxOf(MAX_OPENING_CUE_SKIP_MS, 16 * incomingBar).coerceAtMost(36_000L)
         val entryCueCeiling = maxOf(baseInFloor, minOf(inEnd,
-            maxOf(baseInFloor + incomingBar, openingFloor + MAX_OPENING_CUE_SKIP_MS,
+            maxOf(baseInFloor + incomingBar, openingFloor + openingWindowMs,
                 longIntroCueCeiling)))
         val headBuildupStart = TrackSignalOps.headBuildup(incoming)?.startMs
-        val maySkipMellowOpening = longAmbientIntroEnd != null ||
-            incoming.recommendedCueInMs > openingFloor + MAX_OPENING_CUE_SKIP_MS
         val introStart = TrackSignalOps.firstIntroDownbeatMs(incoming)
-        val candidateGroove = if (maySkipMellowOpening) {
-            TrackSignalOps.firstGrooveArrivalMs(incoming, incomingBar,
-                (entryCueCeiling - introStart).coerceAtLeast(0L)) ?: headBuildupStart?.takeIf {
+        val grooveBudget = (entryCueCeiling - introStart).coerceAtLeast(0L)
+        val candidateGroove = TrackSignalOps.firstGrooveArrivalMs(incoming, incomingBar, grooveBudget)
+            ?: headBuildupStart?.takeIf {
                 it <= entryCueCeiling &&
                     (TrackSignalOps.meanEnergyInWindow(incoming, baseInFloor, baseInFloor + 2 * incomingBar) ?: 1.0) < .48
             }
-        } else null
         val openingCue = inPhraseMarks.firstOrNull { it >= openingFloor }
             ?: incomingMarks.firstOrNull { it >= openingFloor }
             ?: openingFloor
@@ -371,7 +369,7 @@ internal object ClubEnginePlanner {
         val minimumEnd = openingFloor + MAX_OPENING_CUE_SKIP_MS
         val maxEnd = openingFloor + (MIX_MAX_ENTRY_SKIP_SECONDS * 1000).roundToLong()
         val intro = track.structure.sections.asSequence()
-            .filter { it.type == SectionType.INTRO && (it.confidence == 0f || it.confidence >= .5f) }
+            .filter { it.type == SectionType.INTRO && (it.confidence == 0f || it.confidence >= .35f) }
             .firstOrNull { it.startMs <= openingFloor + barMs && it.endMs > minimumEnd }
             ?: return null
         val end = minOf(intro.endMs, safeEnd, maxEnd)
@@ -920,7 +918,12 @@ internal object ClubEnginePlanner {
                     val cue = if (move.nativeDrop) rawCue else snapToBeatGrid(incoming, rawCue, incomingNativeBeat)
                     val quietPreroll = !relaxedAdmission && effectiveGroove != null && cue < effectiveGroove &&
                         (TrackSignalOps.meanEnergyInWindow(incoming, cue, cue + 4 * incomingBar) ?: 1.0) < .58
-                    val cueCeiling = if (relaxedAdmission) inEnd else entryCueCeiling
+                    val festivalDropBudget = openingFloor + (MIX_MAX_ENTRY_SKIP_SECONDS * 1000).roundToLong()
+                    val cueCeiling = when {
+                        relaxedAdmission -> inEnd
+                        pairedArrival && request.djLevel == DjLevel.FESTIVAL -> minOf(inEnd, maxOf(entryCueCeiling, festivalDropBudget))
+                        else -> entryCueCeiling
+                    }
                     if (cue in baseInFloor..cueCeiling && !quietPreroll && cue + incomingAdvance < inEnd &&
                         safeVocalCue(if (move.nativeDrop) drop else cue) &&
                         entryPermitted(cue, true)
