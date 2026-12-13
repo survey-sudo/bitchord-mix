@@ -34,6 +34,9 @@ internal fun gaplessStartFrame(audibleStart: Double?, frames: Long): Long {
     return (audibleStart * 48000).roundToLong().takeIf { it in 0L until frames } ?: 0L
 }
 
+/** A stale analysis alone is not a reason to download the same provisional tape again. */
+internal fun Tape.needsCanonicalRestage(hasMatch: (String) -> Boolean): Boolean = !canonical && hasMatch(id)
+
 /** Suspends without holding a worker until DirectSourceGate admits or an analysis update wakes revalidation. */
 internal suspend fun awaitTapeGateOrUpdate(
     timeoutMs: Long?,
@@ -168,11 +171,6 @@ internal class EnginePlayer(
             analyzer.analysisUpdates.collect { id ->
                 if (!committed && !armed && (id == active?.id || id == incoming?.id)) {
                     if (preparing) { analysisChanged = true; return@collect }
-                    val staged = incoming
-                    if (staged != null && id == staged.id && !staged.canonical && !matchesAnalysis(staged)) {
-                        stage()
-                        return@collect
-                    }
                     attempt = EngineStep.UPGRADE
                     plan()
                 }
@@ -388,6 +386,9 @@ internal class EnginePlayer(
             if (gen != generation || next == null) return@launch
             val b = decode(next, token, gen)
             if (gen != generation) return@launch
+            // A source match can land while incoming is null, before any update can
+            // be observed for this standby. Never publish the obsolete copy in that case.
+            if (b != null && restageIfSuperseded(b)) return@launch
             val trim = b?.takeIf(::matchesAnalysis)
                 ?.let { gaplessStartFrame(analyzer.analysisFor(it.id).audibleStartTime, it.frames) } ?: 0L
             if (b == null || !withContext(serial) {
@@ -407,11 +408,25 @@ internal class EnginePlayer(
         }
     }
 
+    private fun restageIfSuperseded(tape: Tape): Boolean {
+        if (committed || armed || !tape.needsCanonicalRestage(analyzer::hasCanonicalTapeSource)) return false
+        log("STANDBY_SOURCE_CHANGED")
+        stage()
+        return true
+    }
+
     private fun plan() {
         val a = active ?: return
         val b = incoming ?: return
         val out = output ?: return
-        if (!matchesAnalysis(a) || !matchesAnalysis(b)) return
+        // Recheck after the asynchronous native publication and on every later update.
+        if (restageIfSuperseded(b)) return
+        val activeMatches = matchesAnalysis(a)
+        if (!activeMatches || !matchesAnalysis(b)) {
+            // Never replace the track already being heard with another rendition.
+            log("ANALYSIS_MISMATCH", if (activeMatches) "incoming" else "active")
+            return
+        }
         val prep = controller.enginePreparer() ?: return
         val gen = generation
         val request = controller.engineRequest(this)?.copy(machineGeneration = gen, sampleRate = 48000) ?: return
@@ -433,7 +448,8 @@ internal class EnginePlayer(
                     if (session != null) {
                         try {
                             val sent = withContext(serial) {
-                                if (gen != generation) return@withContext false
+                                if (gen != generation || b.needsCanonicalRestage(analyzer::hasCanonicalTapeSource) ||
+                                    !matchesAnalysis(a) || !matchesAnalysis(b)) return@withContext false
                                 val renderer = session.renderer.takeForEngine()
                                 renderer != 0L && NativeEngine.arm(out.handle, renderer, target?.planId.orEmpty(),
                                     gen, origin, session.handoverMixSec, session.handoverTrack, a.path, b.path, loudness(a.id), loudness(b.id))
@@ -450,14 +466,10 @@ internal class EnginePlayer(
             attempt = step
             preparing = false
             if (step == EngineStep.GAPLESS) {
+                if (restageIfSuperseded(b)) return@launch
                 if (analysisChanged) {
-                    val staged = incoming
-                    if (staged != null && !committed && !armed && !staged.canonical && !matchesAnalysis(staged)) {
-                        stage()
-                    } else {
-                        attempt = EngineStep.UPGRADE
-                        plan()
-                    }
+                    attempt = EngineStep.UPGRADE
+                    plan()
                 } else log("GAPLESS_READY")
             }
         }

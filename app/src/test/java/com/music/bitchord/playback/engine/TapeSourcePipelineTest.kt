@@ -69,6 +69,17 @@ class TapeSourcePipelineTest {
         assertEquals("saavn:42", route.gateMediaId)
     }
 
+    @Test fun standbyRechecksSourceMatchEvenWhenTheUpdatePrecededPublication() {
+        val pending = Tape("source:1", "path", "asset", 48000, canonical = false)
+        val matches = mutableSetOf<String>()
+        assertFalse(pending.needsCanonicalRestage(matches::contains))
+        matches += "source:2"
+        assertFalse(pending.needsCanonicalRestage(matches::contains))
+        matches += pending.id // No incoming tape was registered when the update fired.
+        assertTrue(pending.needsCanonicalRestage(matches::contains))
+        assertFalse(pending.copy(canonical = true).needsCanonicalRestage(matches::contains))
+    }
+
     @Test fun tapeMatchesAnalysisBlocksCrossRenditionGridStemsAndTrim() {
         val ytAnalysis = TrackAnalysis(
             status = TrackAnalysis.STATUS_READY,

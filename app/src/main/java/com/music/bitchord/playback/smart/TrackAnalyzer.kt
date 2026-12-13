@@ -2204,8 +2204,10 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
     ): TapeInput? {
         val local = LocalAudioSource.isLocal(uri)
         val resolved = if (local) uri else peekAnalysisUri(id, uri)
-        val isPendingSource = !local && uri.authority == "source" && uri.getQueryParameter("v") == null &&
-            !SourceResolver.isPickedAddonRow(uri) && sourceAnalysisUris[id] == null
+        // Use the same snapshot that selected the bytes. A match can land immediately
+        // after peekAnalysisUri; rereading the map here would mislabel the original copy.
+        val isPendingSource = !local && resolved == uri && uri.authority == "source" &&
+            uri.getQueryParameter("v") == null && !SourceResolver.isPickedAddonRow(uri)
         val copy = headAnalyzer.copyToRead(id, resolved, duration)
         if (copy != null && (local || copy.rendition?.isComplete == true)) {
             val rendition = copy.rendition
@@ -2297,6 +2299,8 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         val asset = tapeAssetVersionFor(id, input.resolvedUri, rendition) ?: return null
         return CompletedTapeIdentity(asset, contentHashForRendition(id, rendition))
     }
+
+    internal fun hasCanonicalTapeSource(id: String): Boolean = sourceAnalysisUris.containsKey(id)
 
     internal fun analysisMatchesSource(
         trackId: String,
