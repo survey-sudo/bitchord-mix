@@ -82,6 +82,7 @@ internal interface CoordinatorBindingsHost : CoordinatorCallbacks {
     var loopInAnalysis: TrackAnalysis?
     var loopInDurationMs: Long
     var loopInItem: MediaItem?
+    var loopIncomingPrepared: Boolean
     var loopIncomingStarted: Boolean
     var loopOutAnalysis: TrackAnalysis?
     var loopOutDurationMs: Long
@@ -238,6 +239,9 @@ internal class CoordinatorBindings(private val host: CoordinatorBindingsHost) {
         override var lastLoopVerdict: String
             get() = host.lastLoopVerdict
             set(v) { host.lastLoopVerdict = v }
+        override var loopIncomingPrepared: Boolean
+            get() = host.loopIncomingPrepared
+            set(v) { host.loopIncomingPrepared = v }
         override var loopIncomingStarted: Boolean
             get() = host.loopIncomingStarted
             set(v) { host.loopIncomingStarted = v }
