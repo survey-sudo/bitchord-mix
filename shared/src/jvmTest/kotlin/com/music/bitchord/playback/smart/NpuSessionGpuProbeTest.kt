@@ -9,19 +9,25 @@ class NpuSessionGpuProbeTest {
 
     @Test
     fun verifiedCpuCapReportsRequestedAndEffectiveThreads() {
-        val plan = NpuSession.resolveExecutionPlan(
-            modelPath = "/models/nirovi_int8.ort",
-            requestedThreads = 4,
-            androidRuntime = true,
-        )
-        assertEquals(4, plan.requestedThreads)
-        assertEquals(2, plan.effectiveThreads)
-        assertEquals(2, plan.threads)
-        assertEquals("CPU", plan.executionProvider)
-        assertEquals("CPU (ORT 2T; verified)", plan.description)
-        val described = NpuSession.describePlan(plan)
-        assertTrue(described.contains("requestedThreads=4"), described)
-        assertTrue(described.contains("effectiveThreads=2"), described)
+        val saved = NpuSession.preferXnnpack
+        try {
+            NpuSession.preferXnnpack = true
+            val plan = NpuSession.resolveExecutionPlan(
+                modelPath = "/models/nirovi_int8.ort",
+                requestedThreads = 4,
+                androidRuntime = true,
+            )
+            assertEquals(4, plan.requestedThreads)
+            assertEquals(4, plan.effectiveThreads)
+            assertEquals(4, plan.threads)
+            assertEquals("CPU+XNNPACK", plan.executionProvider)
+            assertEquals("CPU+XNNPACK (ORT 4T; verified)", plan.description)
+            val described = NpuSession.describePlan(plan)
+            assertTrue(described.contains("requestedThreads=4"), described)
+            assertTrue(described.contains("effectiveThreads=4"), described)
+        } finally {
+            NpuSession.preferXnnpack = saved
+        }
     }
 
     @Test

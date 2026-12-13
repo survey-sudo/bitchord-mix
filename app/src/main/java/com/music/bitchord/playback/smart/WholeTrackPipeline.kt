@@ -660,24 +660,29 @@ internal class WholeTrackPipeline(
             if (isStopped()) return WholeTrack(null)
             if (shouldAbort()) return WholeTrack(null, aborted = true)
 
-            val rawGrid = spec?.let {
-                synchronized(beatLock) {
-                    if (yieldOrStopped()) null else {
-                        val inferStarted = elapsedNow()
-                        tracker.track(it, offsetSeconds = 0.0, melMs = melMs, shouldAbort = shouldAbort).also {
-                            timings.niroviMs += elapsedNow() - inferStarted
-                        }
-                    }
-                }
+            val parallel = spec?.let { spectrogram ->
+                SharedSpectrogramInference.infer(
+                    spectrogram = spectrogram,
+                    tracker = tracker,
+                    vocalPresence = vocalPresence,
+                    runVocals = true,
+                    offsetSeconds = 0.0,
+                    melMs = melMs,
+                    shouldAbort = shouldAbort,
+                    yield = { yieldOrStopped() },
+                    beatLock = beatLock,
+                    vocalLock = presenceLock,
+                    publishPresence = { raw -> SyvenuVocalCalibration.beforePublication(raw, modelPcm) },
+                )
             }
-            fullGrid = rawGrid?.let { AudioMath.snapGrid(it, audio.onsets) }
+            timings.niroviMs += parallel?.niroviMs ?: 0L
+            timings.syvenuMs += parallel?.syvenuMs ?: 0L
+            fullGrid = parallel?.grid?.let { AudioMath.snapGrid(it, audio.onsets) }
 
             if (isStopped()) return WholeTrack(null)
             if (shouldAbort()) return WholeTrack(null, aborted = true)
 
-            presence50fps = spec?.let { inferVocals(it, modelPcm, timings, shouldAbort) }
-            if (isStopped()) return WholeTrack(null)
-            if (shouldAbort()) return WholeTrack(null, aborted = true)
+            presence50fps = parallel?.presence
 
             allBeats = fullGrid?.let { SeamedBeats(it.beats, it.downbeats, it.beatConfidence, it.beatsPerBar) }
                 ?: SeamedBeats(emptyList(), emptyList(), 0.0)

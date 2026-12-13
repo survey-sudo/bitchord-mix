@@ -63,6 +63,28 @@ class StemWindowExactTest {
     }
 
     @Test
+    fun stemRegionStaysInsideTheOverlapInsteadOfTheDecodedTile() {
+        val sampleRate = 44_100
+        val tileSec = 48.0
+        val frames = (tileSec * sampleRate).toInt()
+        val region = LoopRegion(FloatArray(frames), FloatArray(frames), 100.0)
+        val overlap = StemWindowPlanner.stemRegionForSeparation(region, sampleRate, 120.0, 136.0)
+        val overlapSec = overlap!!.left.size.toDouble() / sampleRate
+        assertEquals(16.0, overlapSec, 0.05)
+        assertTrue(overlap.left.size < frames / 2)
+
+        val wholeTile = StemWindowPlanner.stemRegionForSeparation(region, sampleRate, 100.0, 148.0)
+        val cap = StemWindowPlanner.STEM_WINDOW_MAX_SEC + StemWindowPlanner.GRACEFUL_RELEASE_EXTRA_SEC
+        val wholeSec = wholeTile!!.left.size.toDouble() / sampleRate
+        assertTrue(wholeSec <= cap + 0.1)
+        assertTrue(wholeSec < 40.0)
+
+        val collapsed = StemWindowPlanner.exactStemWindow(0.0, tileSec, 100.0, 110.0)
+        assertTrue(collapsed.second - collapsed.first <= StemWindowPlanner.STEM_WINDOW_MAX_SEC + 1e-6)
+        assertTrue(collapsed.second - collapsed.first < tileSec)
+    }
+
+    @Test
     fun vocalFreeIntroSkipsSongBAndDryMovesSkipSeparation() {
         val vocalOnly = StemWindowPlanner.selectiveStemSides(
             separateOut = true,

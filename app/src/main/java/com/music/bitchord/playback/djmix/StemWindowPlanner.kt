@@ -676,10 +676,10 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             outExtraSec = gracefulStemExtra(recipeLabel ?: planV1?.recipeName, rawOutStems),
         )
         val outStemInput = if (needOutStems && outRegion != null && outStemBounds != null) {
-            sliceLoopRegion(outRegion, request.sampleRate, outStemBounds.first, outStemBounds.second) ?: outRegion
+            stemRegionForSeparation(outRegion, request.sampleRate, outStemBounds.first, outStemBounds.second)
         } else null
         val inStemInput = if (needInStems && inRegion != null && inStemBounds != null) {
-            sliceLoopRegion(inRegion, request.sampleRate, inStemBounds.first, inStemBounds.second) ?: inRegion
+            stemRegionForSeparation(inRegion, request.sampleRate, inStemBounds.first, inStemBounds.second)
         } else null
         val outStemStartSec = outStemInput?.start ?: 0.0
         val outStemEndSec = outStemInput?.let { it.start + it.left.size.toDouble() / request.sampleRate } ?: 0.0
@@ -1540,6 +1540,31 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             return needOut to needIn
         }
 
+        /**
+         * PCM handed to SCNet. Never the whole decoded region: a missed slice used to separate
+         * the prefetch tile (48 s, 5 chunks, 2,116,800 frames at 44.1 kHz) when the mix only
+         * needs the overlap plus [STEM_OVERLAP_PAD_SEC].
+         */
+        internal fun stemRegionForSeparation(
+            region: LoopRegion,
+            sampleRate: Int,
+            fromSec: Double,
+            toSec: Double,
+        ): LoopRegion? {
+            val rate = sampleRate.coerceAtLeast(1)
+            val regionEnd = region.start + region.left.size.toDouble() / rate
+            val from = fromSec.coerceIn(region.start, regionEnd)
+            val to = toSec.coerceIn(from, regionEnd)
+            val sliced = sliceLoopRegion(region, rate, from, to) ?: return null
+            val maxSec = STEM_WINDOW_MAX_SEC + GRACEFUL_RELEASE_EXTRA_SEC
+            val dur = sliced.left.size.toDouble() / rate
+            if (dur <= maxSec + 0.05) return sliced
+            val mid = sliced.start + dur / 2.0
+            val cappedFrom = (mid - maxSec / 2.0).coerceAtLeast(sliced.start)
+            val cappedTo = (cappedFrom + maxSec).coerceAtMost(sliced.start + dur)
+            return sliceLoopRegion(sliced, rate, cappedFrom, cappedTo)
+        }
+
         /** Slices an already-decoded [LoopRegion] if it strictly covers `[fromSec, toSec]`. */
         internal fun sliceLoopRegion(
             region: LoopRegion?,
@@ -1715,7 +1740,16 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                 to = (from + STEM_WINDOW_MIN_SEC).coerceAtMost(regionEnd)
                 from = (to - STEM_WINDOW_MIN_SEC).coerceAtLeast(regionStart)
             }
-            return if (to > from + 0.05) from to to else regionStart to regionEnd
+            if (to > from + 0.05) return from to to
+            val mid = ((overlapStart + overlapEnd) / 2.0).coerceIn(regionStart, regionEnd)
+            val half = STEM_WINDOW_MIN_SEC / 2.0
+            val fallbackFrom = (mid - half).coerceAtLeast(regionStart)
+            val fallbackTo = (fallbackFrom + STEM_WINDOW_MIN_SEC).coerceAtMost(regionEnd)
+            return if (fallbackTo > fallbackFrom + 0.05) {
+                fallbackFrom to fallbackTo
+            } else {
+                regionStart to minOf(regionEnd, regionStart + STEM_WINDOW_MAX_SEC)
+            }
         }
 
         internal const val STEM_OVERLAP_PAD_SEC = 2.0

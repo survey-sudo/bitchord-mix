@@ -239,9 +239,18 @@ class StemSeparator(
                 AnalysisLog.warn("4-stem separation failed ($fourStemFailures); trying the 2-stem fallback")
             }
             if (!AutomixV2Stems.legacyFallbackEnabled || stopCheck()) return null
-            val two = twoStem(left, right, rate, start, stopCheck) ?: return null
-            cache.put(id, LEGACY_TAG, two, left, right)
-            return two
+            // Stage A is refused while SCNet is the resolved model. Drop that refusal only for
+            // this fallback so a failed 4-stem run can still open vocals_umxhq, then restore it
+            // while SCNet is still allowed so the next tile does not load UMX again.
+            val suppressLegacy = AutomixV2Stems.qualityStemModelReady
+            if (suppressLegacy) AutomixV2Stems.qualityStemModelReady = false
+            try {
+                val two = twoStem(left, right, rate, start, stopCheck) ?: return null
+                cache.put(id, LEGACY_TAG, two, left, right)
+                return two
+            } finally {
+                if (fourStemAllowed()) AutomixV2Stems.qualityStemModelReady = suppressLegacy
+            }
         }
     }
 

@@ -23,6 +23,9 @@ import ai.onnxruntime.TensorInfo
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 
 /**
  * The native DSP around a stem network (native/analyzer/stem_dsp.h), implemented on Android by
@@ -98,6 +101,7 @@ class OrtStemEngine(
     @Volatile private var sessions: List<OrtSession>? = null
     private var inFlight = 0
     @Volatile private var releasePending = false
+    private var idleClose: ScheduledFuture<*>? = null
 
     override fun separate(left: FloatArray, right: FloatArray, shouldStop: () -> Boolean): RawStems? {
         if (shouldStop() || releasePending || Thread.currentThread().isInterrupted ||
@@ -222,17 +226,20 @@ class OrtStemEngine(
     private fun acquireSessions(): List<OrtSession>? {
         synchronized(lock) {
             sessions?.let { existing ->
+                cancelIdleCloseLocked()
                 inFlight++
                 return existing
             }
             val opened = ArrayList<OrtSession>(files.size)
+            val workers = stemWorkerThreads(inferenceThreads())
             try {
                 for ((index, file) in files.withIndex()) {
                     val vendor = if (AutomixV2Stems.allowNpu) npuVendor() else NpuSupport.Vendor.NONE
                     // NpuSession caches its QNN context as <cacheDir>/ctx.onnx: one dir per graph.
                     val cache = npuCacheDir()?.let { File(it, "stems_${spec.cacheTag}_$index").apply { mkdirs() } }
                     val session = NpuSession.open(
-                        file.absolutePath, inferenceThreads().coerceIn(1, 2), npuConfig(), vendor, npuBackendPath(), cache,
+                        file.absolutePath, workers, npuConfig(), vendor, npuBackendPath(), cache,
+                        legacyVocalOk = true,
                     )
                     opened += session
                     if (!shapeMatches(session)) {
@@ -255,15 +262,39 @@ class OrtStemEngine(
         val toClose: List<OrtSession>? = synchronized(lock) {
             if (inFlight > 0) inFlight--
             if (inFlight == 0 && (releasePending || closeAfterUse)) {
+                cancelIdleCloseLocked()
                 val active = sessions
                 sessions = null
                 releasePending = false
                 active
+            } else if (inFlight == 0 && sessions != null) {
+                armIdleCloseLocked()
+                null
             } else {
                 null
             }
         }
         toClose?.forEach { runCatching { NpuSession.close(it) } }
+    }
+
+    private fun armIdleCloseLocked() {
+        cancelIdleCloseLocked()
+        val delay = AutomixV2Stems.sessionIdleMillis.coerceAtLeast(1L)
+        idleClose = idleScheduler.schedule({
+            val closing = synchronized(lock) {
+                if (inFlight > 0 || releasePending) return@synchronized null
+                val active = sessions
+                sessions = null
+                idleClose = null
+                active
+            }
+            closing?.forEach { runCatching { NpuSession.close(it) } }
+        }, delay, TimeUnit.MILLISECONDS)
+    }
+
+    private fun cancelIdleCloseLocked() {
+        idleClose?.cancel(false)
+        idleClose = null
     }
 
     /** The graph must have this spec's static [1, *, 2049, frames] input. */
@@ -275,6 +306,7 @@ class OrtStemEngine(
 
     override fun release() {
         val toClose: List<OrtSession>? = synchronized(lock) {
+            cancelIdleCloseLocked()
             if (inFlight > 0) {
                 // Defer native OrtSession.close() until active OrtSession.run() finishes;
                 // closing mid-run triggers FORTIFY pthread_mutex_lock on a destroyed mutex (SIGABRT).
@@ -292,6 +324,24 @@ class OrtStemEngine(
 
     companion object {
         const val MODEL_RATE = 44_100
+
+        private val idleScheduler = Executors.newSingleThreadScheduledExecutor { runnable ->
+            Thread(runnable, "BitChord-stem-idle").apply { isDaemon = true }
+        }
+
+        /**
+         * SCNet workers. A caller still passing the old hard cap of 2 is raised to the device
+         * ceiling (2..4) so an 8-core phone is not stuck on the outdated 2-thread limit.
+         * An explicit request above 2 is kept and clamped to 4.
+         */
+        internal fun stemWorkerThreads(
+            requested: Int,
+            processors: Int = Runtime.getRuntime().availableProcessors(),
+        ): Int {
+            val ceiling = processors.coerceIn(2, 4)
+            val asked = if (requested <= 2) ceiling else requested
+            return asked.coerceIn(2, 4)
+        }
     }
 }
 
@@ -318,6 +368,9 @@ class StemEngines(
         val native = runCatching { dsp() }.getOrNull() ?: return null
         if (!native.available) return null
         val (spec, files) = store.firstReady() ?: return null
+        if (spec.files.any { it.fileName.startsWith("scnet", ignoreCase = true) }) {
+            AutomixV2Stems.qualityStemModelReady = true
+        }
         val key = spec.id + "|" + files.joinToString("|") { it.absolutePath }
         synchronized(lock) {
             if (key == engineKey) engine?.let { return it }
