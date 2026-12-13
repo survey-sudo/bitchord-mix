@@ -56,7 +56,7 @@ class BeatTracker(
      * Where the primary model lives, resolved lazily (bundled `nirovi_int8.ort` by default).
      */
     private val modelPath: () -> String,
-    /** How many threads inference may use (Nirovi uses 2 intra-op threads). */
+    /** How many threads inference may use. Concurrent whole-track passes pass 2; a solo pass passes 4. */
     private val inferenceThreads: () -> Int = { DEFAULT_INTRA_OP_THREADS },
     /** NPU (vc69): QNN configuration, vendor detection, backend path, and context cache dir. Defaults are CPU-safe. */
     private val npuConfig: () -> NpuSupport.NpuConfig = { NpuSupport.NpuConfig() },
@@ -91,6 +91,7 @@ class BeatTracker(
 
     @Volatile private var session: OpenedSession? = null
     @Volatile private var sessionThreads = 0
+    @Volatile private var callThreads: Int? = null
 
     /** Model tag recorded on the last session open / inference (`"nirovi"` or `"beat_this"`). */
     @Volatile var lastModelTag: String = MODEL_TAG_NIROVI
@@ -108,7 +109,7 @@ class BeatTracker(
 
     /** Parsing the graph is far too expensive to repeat per track, so one session is kept. */
     private fun session(forceFallback: Boolean = false): OpenedSession? {
-        val threads = inferenceThreads().coerceIn(1, 4)
+        val threads = (callThreads ?: inferenceThreads()).coerceIn(1, 4)
         if (!forceFallback) {
             session?.takeIf { sessionThreads == threads }?.let { return it }
         }
@@ -179,7 +180,11 @@ class BeatTracker(
         offsetSeconds: Double = 0.0,
         melMs: Long = 0L,
         shouldAbort: () -> Boolean = { false },
-    ): Grid? = trackObserved(spectrogram, offsetSeconds, melMs, null, shouldAbort = shouldAbort)
+        intraOpThreads: Int? = null,
+    ): Grid? = trackObserved(
+        spectrogram, offsetSeconds, melMs, null,
+        shouldAbort = shouldAbort, intraOpThreads = intraOpThreads,
+    )
 
     /** Reports only the session that produced this call's usable raw grid. */
     fun trackWithExecution(
@@ -201,8 +206,12 @@ class BeatTracker(
         onExecution: ((Execution) -> Unit)?,
         onInference: ((Execution, List<Double>) -> Unit)? = null,
         shouldAbort: () -> Boolean = { false },
+        intraOpThreads: Int? = null,
     ): Grid? {
         synchronized(lock) {
+        val previousThreads = callThreads
+        if (intraOpThreads != null) callThreads = intraOpThreads.coerceIn(1, 4)
+        try {
         if (shouldAbort()) return null
         if (spectrogram.frames <= 0 || spectrogram.mels <= 0) return null
         var active = session() ?: return null
@@ -267,6 +276,9 @@ class BeatTracker(
         ) return null
         onExecution?.invoke(Execution(active.tag, active.modelPath, NpuSession.describe(active.session), spectrogram.frames, coveredFrames))
         return grid
+        } finally {
+            callThreads = previousThreads
+        }
         }
     }
 

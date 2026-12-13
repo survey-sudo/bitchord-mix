@@ -93,7 +93,13 @@ object AutomixV2Stems {
     /** UMX-4 fallback post-filter: true = Wiener EM1 (open-unmix default niter=1). */
     @Volatile var umxWiener: Boolean = true
 
-    /** Regions longer than this are refused (null), bounding native memory (~4 MB per second). */
+    /**
+     * Longest region [com.music.bitchord.playback.smart.StemSeparator] will run, and the tile
+     * size background prefetch uses. 48 s at 44.1 kHz is 2,116,800 frames: SCNet's 485,100-sample
+     * chunk at 12% overlap is exactly 5 chunks (~13–16 s each on a Helio G99). Shrinking the tile
+     * without shrinking the outro zone multiplies tiles, so the live planner caps the *requested*
+     * overlap instead of lowering this.
+     */
     @Volatile var maxRegionSeconds: Double = 48.0
 
     /** Memory LRU budget for separated regions (bounded to prevent ART heap OOM alongside PreparedPair). */
@@ -109,8 +115,22 @@ object AutomixV2Stems {
      */
     @Volatile var allowNpu: Boolean = false
 
-    /** Close ORT sessions after each separation (frees ~50-100 MB between transitions). */
-    @Volatile var releaseSessionsAfterUse: Boolean = true
+    /**
+     * Close ORT sessions after each separation. Off: a warm session is kept and dropped
+     * [sessionIdleMillis] after the last use, or immediately from [com.music.bitchord.playback.smart.StemSeparator.trim]
+     * (`onTrimMemory`). Re-opening `scnet.int8.onnx` measured ~8 s on a Helio G99.
+     */
+    @Volatile var releaseSessionsAfterUse: Boolean = false
+
+    /** How long a warm stem session may sit idle before it is closed. */
+    @Volatile var sessionIdleMillis: Long = 90_000L
+
+    /**
+     * Set once a pinned SCNet graph is the resolved 4-stem model. [NpuSession] then refuses
+     * `vocals_umxhq_int8.onnx` unless the caller is the stem engine itself. TrackAnalyzer still
+     * asks for Stage A before Stage B; the refusal skips that redundant load.
+     */
+    @Volatile var qualityStemModelReady: Boolean = false
 
     /** Accept model files whose SHA-256 is not pinned in StemModels (debug builds only). */
     @Volatile var allowUnpinnedModels: Boolean = false
