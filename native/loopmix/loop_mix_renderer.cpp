@@ -1095,10 +1095,9 @@ void Renderer::prepare() {
     }
   }
   for (Deck& deck : decks_) {
-    // Default quality outside efficient mode: the mix is written ahead of the
-    // speaker, so the longer window costs nothing on the playback thread.
-    // Efficient mode keeps the cheaper preset. Either way the work is spread
-    // across the block so one callback doesn't take the whole window.
+    // The renderer calls process in short chunks. Do not spread a spectrum
+    // across later callbacks: the stretcher then interprets those ordinary
+    // blocks as a large time-ratio change.
     if (probeActive_) {
       std::destroy_at(&deck.stretch);
       std::construct_at(&deck.stretch, 100 + (&deck - decks_));
@@ -1108,12 +1107,14 @@ void Renderer::prepare() {
       // against a 1152/1536-frame window left the STFT barely overlapped: on
       // real songs a x1.04 round trip came back 6-9 dB RMS off in magnitude
       // versus ~2-3.5 dB at window/4, heard as grainy "radio static" over
-      // every stretched blend. The extra FFTs are spread by split computation.
+      // every stretched blend. Keep each calculation inside the current
+      // render call: this renderer may submit 256 frames, less than the 384-frame
+      // STFT interval, and split computation can misread that as a time-ratio jump.
       const int window = int(std::llround(sampleRate_ * (highQuality_ ? .032 : .024)));
-      deck.stretch.configure(2, window, std::max(1, window / 4), true);
+      deck.stretch.configure(2, window, std::max(1, window / 4), false);
     }
-    else if (highQuality_) deck.activeStretch().presetDefault(2, float(sampleRate_), true);
-    else deck.activeStretch().presetCheaper(2, float(sampleRate_), true);
+    else if (highQuality_) deck.activeStretch().presetDefault(2, float(sampleRate_), false);
+    else deck.activeStretch().presetCheaper(2, float(sampleRate_), false);
     deck.started = false;
     deck.finished = deck.frames() == 0 || (!deck.tapeStereo && deck.left.size() != deck.right.size()) || deck.knotTimes.size() < 2;
     deck.activeStartFrame = 0.0;
