@@ -770,7 +770,7 @@ class PlaybackService : MediaLibraryService() {
         val play = exo.playWhenReady
         val dsp = DspChain()
         val next = EnginePlayer(this, trackAnalyzer, controller, dsp, processDjmixServices?.telemetryWriter,
-            ::loudnessGainFor, ::wantsEngine, ::returnToExo)
+            ::loudnessGainFor, ::wantsEngine, ::returnToExo, processDjmixServices?.let { it::nextMixGeneration })
         // A playing entry takes the engine's focus while ExoPlayer is still the audible player and
         // the session still has the foreground state it earned by playing. Once ExoPlayer is
         // stopped, a refusal (Android 15+ ignores focus requests from an app that is not

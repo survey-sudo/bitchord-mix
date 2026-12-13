@@ -22,6 +22,8 @@ import com.music.bitchord.djmix.core.machine.MixMachine.EngineStep
 import com.music.bitchord.playback.CrossfadeController
 import com.music.bitchord.playback.DirectSourceGate
 import com.music.bitchord.playback.audio.DspChain
+import com.music.bitchord.playback.djmix.PreparedPair
+import com.music.bitchord.playback.djmix.PrepState
 import com.music.bitchord.playback.djmix.diagnostics.TelemetryV3Writer
 import com.music.bitchord.playback.smart.TrackAnalyzer
 import java.io.File
@@ -125,6 +127,9 @@ internal class EnginePlayer(
     /** Hand playback back to ExoPlayer at (index, positionMs). The id, if any, is an item whose tape
      * could not be produced, so the service stops offering it to the engine. */
     private val fallback: (Int, Long, String?) -> Unit,
+    /** The process-wide mix generation counter. The engine draws its generations from it so a retained
+     * engine mix is always newer than anything the legacy executor retained before the engine took over. */
+    private val nextGeneration: (() -> Long)? = null,
 ) : SimpleBasePlayer(Looper.getMainLooper()) {
     private class Entry(val item: MediaItem, var frames: Long = 0)
     private val items = mutableListOf<Entry>()
@@ -149,6 +154,7 @@ internal class EnginePlayer(
     private val decode = Dispatchers.IO.limitedParallelism(1)
     @Volatile private var epoch = 0L
     @Volatile private var generation = 0L
+    private fun newGeneration(): Long = maxOf(nextGeneration?.invoke() ?: 0L, generation + 1).also { generation = it }
     @Volatile private var output: EngineOutput? = null
     private var active: Tape? = null
     private var incoming: Tape? = null
@@ -276,7 +282,22 @@ internal class EnginePlayer(
             generation = gen, outId = a.orEmpty(), inId = b.orEmpty(), detail = line) }
     }
     fun status() = "engine=true state=$state index=$index head=${output?.head} source=${output?.source} " +
-        "generation=$generation armed=$armed committed=$committed step=$attempt underruns=$lastDrops"
+        "generation=$generation armed=$armed committed=$committed step=$attempt underruns=$lastDrops " +
+        "prep=${prepState().name} plan=${planId()}"
+    /** The plan the native engine actually holds armed (or is mixing); null until one is. Main thread. */
+    fun planId(): String? = anchor?.takeIf { armed || committed }?.planId
+    fun generationNow(): Long = generation
+    fun stepName(): String = attempt.name
+    /** The engine's preparation state in the vocabulary devctl and the inspector already read. Main thread. */
+    fun prepState(): PrepState = when {
+        successor == null || state == Player.STATE_IDLE || state == Player.STATE_ENDED -> PrepState.IDLE
+        committed -> PrepState.RUNNING
+        armed -> PrepState.ARMED
+        preparing -> PrepState.BUILDING
+        incoming == null -> PrepState.ANALYZING
+        attempt == EngineStep.GAPLESS -> PrepState.IDLE
+        else -> PrepState.PLANNED
+    }
     fun recent() = events.toList()
     fun capture(): String {
         val out = output ?: return "not ready"
@@ -286,6 +307,13 @@ internal class EnginePlayer(
             withContext(Dispatchers.Main) { log("CAPTURE", "frames=$frames path=${file.path}") }
         } }
         return "queued ${file.path} f32le 48000 stereo"
+    }
+
+    /** Writes the engine's last ~29 s of pre-DSP output (f32le, 48 kHz, stereo) and returns its frame count,
+     * or -1 when no output exists yet. The one capture path devctl uses while the engine owns playback. */
+    suspend fun captureTo(file: File): Long = withContext(Dispatchers.Main.immediate) {
+        val start = since
+        withContext(serial) { output?.capture(file, start) ?: -1L }
     }
 
     private fun matchesAnalysis(tape: Tape): Boolean =
@@ -333,7 +361,7 @@ internal class EnginePlayer(
         loading?.cancel()
         staging?.cancel()
         val token = ++epoch
-        ++generation
+        newGeneration()
         index = to.coerceIn(0, items.lastIndex.coerceAtLeast(0))
         targetMs = ms.coerceAtLeast(0)
         terminal = null
@@ -404,7 +432,7 @@ internal class EnginePlayer(
         val token = epoch
         staging?.cancel()
         val old = generation
-        val gen = ++generation
+        val gen = newGeneration()
         val next = items.getOrNull(nextIndex())
         entryFrame = 0L
         successor = next
@@ -475,8 +503,10 @@ internal class EnginePlayer(
                 var current = initial
                 var target = seed
                 while (gen == generation && current != EngineStep.GAPLESS) {
+                    var frozen: PreparedPair? = null
                     val session = runCatching {
-                        prep.engineSession(request, a, b, prior, current, target, { target = it }) { gen != generation }
+                        prep.engineSession(request, a, b, prior, current, target, { target = it },
+                            aborted = { gen != generation }, ready = { frozen = it })
                     }.onFailure { android.util.Log.w("Engine", "Prepare $current", it) }.getOrNull()
                     if (session != null) {
                         try {
@@ -487,7 +517,11 @@ internal class EnginePlayer(
                                 renderer != 0L && NativeEngine.arm(out.handle, renderer, target?.planId.orEmpty(),
                                     gen, origin, session.handoverMixSec, session.handoverTrack, a.path, b.path, loudness(a.id), loudness(b.id))
                             }
-                            if (sent) break
+                            if (sent) {
+                                // Armed: publish it where devctl, flag reports and the inspector read mixes.
+                                frozen?.let(prep::retainEngineMix)
+                                break
+                            }
                         } finally { session.close() }
                     }
                     current = MixMachine.engineStep(true, null, current)
@@ -536,6 +570,7 @@ internal class EnginePlayer(
         }
         val b = incoming
         val handover = v[0] == 5L
+        if (handover) anchor?.takeIf { armed || committed }?.let { controller.enginePreparer()?.completeEngineMix(it.planId, it.generation) }
         if (b == null || v[0] == 8L || !enabled()) {
             output?.playing = false
             fallback(next, if (handover) v[7] / 48 else 0, items.getOrNull(next)?.item?.mediaId.takeIf { enabled() })
@@ -644,7 +679,7 @@ internal class EnginePlayer(
         loading?.cancel()
         staging?.cancel()
         epoch++
-        generation++
+        newGeneration()
         targetMs = position()
         state = Player.STATE_IDLE
         active = null
@@ -658,7 +693,7 @@ internal class EnginePlayer(
         closed = true
         ProcessLifecycleOwner.get().lifecycle.removeObserver(foreground)
         epoch++
-        generation++
+        newGeneration()
         holding = false
         output?.playing = false
         focus.release()

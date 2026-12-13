@@ -39,6 +39,8 @@ import java.util.UUID
 import java.util.zip.ZipFile
 import kotlin.math.roundToLong
 
+private const val ENGINE_NO_PORTFOLIO = "The engine owns playback; it plans one mix per pair and keeps no ranked portfolio to list or override"
+
 internal class DevctlCommands(private val context: Context) {
     private val services get() = (context.applicationContext as BitChordApplication).djmixServices
     private val json = DevctlRequest.json
@@ -52,6 +54,10 @@ internal class DevctlCommands(private val context: Context) {
                     put("enabled", DevOverrides.engineAutomix)
                     put("status", engine?.status() ?: "ExoPlayer")
                     put("lastEntry", DevOverrides.engineEntry)
+                    if (engine != null) {
+                        put("prepState", engine.prepState().name); put("planId", engine.planId())
+                        put("generation", engine.generationNow()); put("engineStep", engine.stepName())
+                    }
                     if (request.query == "events") put("events", JsonArray(engine?.recent().orEmpty().map(::JsonPrimitive)))
                     if (request.query == "capture") put("capture", engine?.capture() ?: "inactive")
                 }
@@ -91,6 +97,7 @@ internal class DevctlCommands(private val context: Context) {
             } }
             "log" -> log(request.limit)
             "candidates" -> withContext(Dispatchers.Default) {
+                check(DevOverrides.engine?.get() == null) { ENGINE_NO_PORTFOLIO }
                 val preparer = requireNotNull(DevelopmentHooks.preparer()) { "No playback preparation; queue a pair first" }
                 val pair = requireNotNull(preparer.state.value) { "No prepared pair yet" }
                 buildJsonObject {
@@ -182,7 +189,14 @@ internal class DevctlCommands(private val context: Context) {
                 }
                 buildJsonObject {
                     put("settings", settingsJson())
-                    DevelopmentHooks.preparer()?.state?.value?.let { pair ->
+                    val engine = DevOverrides.engine?.get()
+                    if (engine != null) {
+                        // The engine owns playback and keeps no PairPreparer state of its own: report what it
+                        // actually holds. The same plan is retained process-wide, which is what plan/capture read.
+                        put("engine", true)
+                        put("prepState", engine.prepState().name); put("planId", engine.planId())
+                        put("generation", engine.generationNow()); put("engineStep", engine.stepName())
+                    } else DevelopmentHooks.preparer()?.state?.value?.let { pair ->
                         put("prepState", pair.state.name); put("planId", pair.transitionPlanV1?.planId); put("generation", pair.generation)
                     }
                     put("currentIndex", controller.currentMediaItemIndex); put("positionMs", controller.currentPosition)
@@ -198,6 +212,7 @@ internal class DevctlCommands(private val context: Context) {
     }
 
     private suspend fun overrideCandidate(request: DevctlRequest): JsonObject {
+        check(DevOverrides.engine?.get() == null) { ENGINE_NO_PORTFOLIO }
         val preparer = requireNotNull(DevelopmentHooks.preparer()) { "No playback preparation" }
         val current = requireNotNull(preparer.state.value) { "No prepared pair" }
         check(current.transitionPlanV1?.planId == request.planId) { "Stale planId; read candidates again" }
@@ -244,15 +259,26 @@ internal class DevctlCommands(private val context: Context) {
             val exports = File(context.filesDir, "devctl-exports").apply { check(isDirectory || mkdirs()) }
             // Keep bounded copies; the original flag archive remains owned by DiagnosticsBundler.
             exports.listFiles()?.sortedByDescending { it.lastModified() }?.drop(7)?.forEach { it.delete() }
+            val engine = withContext(Dispatchers.Main) { DevOverrides.engine?.get() }
+            var format = "wav"
             val file = if (audioOnly) ZipFile(bundle).use { zip ->
                 val entry = zip.entries().asSequence().firstOrNull { it.name in setOf("mix_capture.wav", "mix_capture.flac") }
-                    ?: error("No captured audio in flag bundle: ${selected.audioCaptureStatus}; only a played native transition has capture")
-                File(exports, "${UUID.randomUUID()}-${entry.name}").also { out -> zip.getInputStream(entry).use { input -> out.outputStream().use(input::copyTo) } }
+                if (entry != null) File(exports, "${UUID.randomUUID()}-${entry.name}").also { out -> zip.getInputStream(entry).use { input -> out.outputStream().use(input::copyTo) } }
+                else {
+                    // The engine renders the mix itself, so there is no LoopMix renderer capture. Its own
+                    // output ring is the capture: the last ~29 s before the DSP chain, i.e. the mix as planned.
+                    checkNotNull(engine) { "No captured audio in flag bundle: ${selected.audioCaptureStatus}; only a played native transition has capture" }
+                    format = "f32le 48000 Hz stereo (engine output before DSP, last ~29 s)"
+                    File(exports, "${UUID.randomUUID()}-engine-before-dsp.f32").also { out ->
+                        check(engine.captureTo(out) >= 0) { "Engine has no output yet; play first" }
+                    }
+                }
             } else File(exports, "${UUID.randomUUID()}.zip").also { bundle.copyTo(it) }
             buildJsonObject {
                 put("planId", selected.planId); put("generation", selected.generation)
                 put("path", file.absolutePath); put("bytes", file.length())
                 put("sha256", sha256(file)); put("bundlePath", bundle.absolutePath)
+                if (audioOnly) put("format", format)
             }
         }
     }

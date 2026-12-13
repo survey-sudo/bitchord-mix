@@ -1972,6 +1972,7 @@ class PairPreparer(
         anchor: TransitionPlanV1?,
         selected: (TransitionPlanV1) -> Unit,
         aborted: () -> Boolean,
+        ready: (PreparedPair) -> Unit = {},
     ): LoopMixSession? {
         val gen = checkNotNull(request.machineGeneration)
         val out = analysisFor(a.id)
@@ -2020,8 +2021,28 @@ class PairPreparer(
             StemWindowPlanner(engineHost).planDecodeAndLaunchStems(gen, resolved,
                 PairTimings(a.id, b.id, nowMs()), out, into, reuseFrom = null)
         }
-        val ready = shadow.get().takeIf { it.state == PrepState.PREPARED && it.transitionPlanV1 != null } ?: return null
-        return sessionManager.buildShadowSession(ready, ready.useNoStemVariant, shouldAbort = aborted)
+        val prepared = shadow.get().takeIf { it.state == PrepState.PREPARED && it.transitionPlanV1 != null } ?: return null
+        val session = sessionManager.buildShadowSession(prepared, prepared.useNoStemVariant, shouldAbort = aborted) ?: return null
+        // The engine never publishes to [_state] (that is the legacy executor's), so hand the frozen
+        // pair, with this renderer's script, back for retention once the caller has actually armed it.
+        ready(prepared.withPreparedSession(session, prepared.useNoStemVariant).copy(preparedSession = null, safeSession = null))
+        return session
+    }
+
+    /**
+     * The engine's armed mix goes through the same process retention the legacy path uses, so devctl
+     * (`plan`, `capture`, `seek-before`), flag reports and the inspector read the engine's mixes
+     * exactly as they read a legacy one. [pair] is the value [engineSession] handed to `ready`.
+     */
+    internal fun retainEngineMix(pair: PreparedPair) {
+        if (released) return
+        retainedMixOwner?.retainPreparedPairAsync(pair.copy(state = PrepState.ARMED), retainedPlayerEpoch)
+    }
+
+    /** The engine reached the handover: the retained mix becomes the last completed one. */
+    internal fun completeEngineMix(planId: String, generation: Long) {
+        if (released) return
+        retainedMixOwner?.completeRetainedMix(planId, generation, playerEpoch = retainedPlayerEpoch)
     }
 
     private fun abandonPreparation(
