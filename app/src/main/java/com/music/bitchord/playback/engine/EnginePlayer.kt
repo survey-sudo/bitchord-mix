@@ -34,6 +34,17 @@ internal fun gaplessStartFrame(audibleStart: Double?, frames: Long): Long {
     return (audibleStart * 48000).roundToLong().takeIf { it in 0L until frames } ?: 0L
 }
 
+/** A provider/probe failure is a tape miss. Don't convert transport cancellation to fallback. */
+internal suspend inline fun <T> tapeOrMiss(block: () -> T?): T? = try {
+    block()
+} catch (e: Exception) {
+    // A cancelled loading/staging job must not hand back to Exo. Provider calls can
+    // also throw CancellationException independently while our own job is active.
+    currentCoroutineContext().ensureActive()
+    android.util.Log.w("BitChordEngine", "Tape source unavailable", e)
+    null
+}
+
 /** A stale analysis alone is not a reason to download the same provisional tape again. */
 internal fun Tape.needsCanonicalRestage(hasMatch: (String) -> Boolean): Boolean = !canonical && hasMatch(id)
 
@@ -259,15 +270,15 @@ internal class EnginePlayer(
 
     private suspend fun decode(
         entry: Entry, token: Long, gen: Long? = null, startFrame: Long = 0, ready: ((Tape) -> Unit)? = null,
-    ): Tape? {
+    ): Tape? = tapeOrMiss {
         val item = entry.item
-        val uri = item.localConfiguration?.uri ?: return null
+        val uri = item.localConfiguration?.uri ?: return@tapeOrMiss null
         val duration = tapeDurationSeconds(item)
         val aborted = { epoch != token || (gen != null && gen != generation) }
         val deferAnalysisRequest = withContext(Dispatchers.IO) {
             !aborted() && analyzer.shouldDeferAnalysisForLiveTape(item.mediaId, uri, duration)
         }
-        if (aborted()) return null
+        if (aborted()) return@tapeOrMiss null
         if (!deferAnalysisRequest) {
             withContext(Dispatchers.Main) { analyzer.request(item.mediaId, uri, duration) }
         }
@@ -285,16 +296,14 @@ internal class EnginePlayer(
             runDecode = {
                 withContext(decode) {
                     if (aborted()) return@withContext null
-                    runCatching {
-                        store.get(item.mediaId, uri, duration, startFrame, ready, aborted)
-                    }.onFailure { android.util.Log.w("Engine", "Tape ${item.mediaId}", it) }.getOrNull()
+                    store.get(item.mediaId, uri, duration, startFrame, ready, aborted)
                 }
             },
         )
         if (tape != null && !aborted() && (deferAnalysisRequest || uri.authority == "source")) {
             withContext(Dispatchers.Main) { analyzer.request(item.mediaId, uri, duration) }
         }
-        return tape
+        tape
     }
 
     private fun move(to: Int, ms: Long, skip: Boolean, exactFrame: Long? = null) {
@@ -325,6 +334,7 @@ internal class EnginePlayer(
                 decode(entry, token, startFrame = requested, ready = { playable.complete(it) })
                     .also { playable.complete(it) } // cache hit, short track, or failure
             }
+            completed.invokeOnCompletion { cause -> if (cause != null) playable.complete(null) }
             val tape = playable.await()
             if (epoch != token) return@launch
             if (tape == null) { holding = false; log("TAPE_STARVED", "active"); fallback(index, targetMs, entry.item.mediaId); return@launch }

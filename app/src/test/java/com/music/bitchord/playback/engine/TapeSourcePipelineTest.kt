@@ -69,6 +69,35 @@ class TapeSourcePipelineTest {
         assertEquals("saavn:42", route.gateMediaId)
     }
 
+    @Test fun providerFailureDuringGateProbeIsATapeMiss() = runBlocking {
+        val result = tapeOrMiss<String> {
+            decodeWithGate(
+                activeTimeoutMs = 3000, aborted = { false },
+                resolveGateId = { throw SecurityException("permission changed") },
+                isAdmitted = { error("must not bypass gate") }, awaitOpen = {}, awaitUpdate = {},
+                nowMs = { 0L }, runDecode = { error("must not decode") },
+            )
+        }
+        assertNull(result)
+    }
+
+    @Test fun callerCancellationDuringProbeNeverReturnsAMiss() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        var fellBack = false
+        val task = async {
+            tapeOrMiss<String> {
+                started.complete(Unit)
+                kotlinx.coroutines.awaitCancellation()
+            }
+            fellBack = true
+        }
+        started.await()
+        task.cancel()
+        task.join()
+        assertTrue(task.isCancelled)
+        assertFalse(fellBack)
+    }
+
     @Test fun standbyRechecksSourceMatchEvenWhenTheUpdatePrecededPublication() {
         val pending = Tape("source:1", "path", "asset", 48000, canonical = false)
         val matches = mutableSetOf<String>()

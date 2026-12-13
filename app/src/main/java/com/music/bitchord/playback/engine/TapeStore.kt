@@ -276,8 +276,13 @@ internal fun tapeDurationSeconds(item: MediaItem): Double {
 /** No network access during entry checks. Cached and local sources remain preferred. */
 internal fun TrackAnalyzer.tapeRefusal(item: MediaItem): String? {
     val uri = item.localConfiguration?.uri ?: return "no_uri"
-    if (tapeInput(item.mediaId, uri, tapeDurationSeconds(item), forPreflight = true) == null) return "no_playable_source"
-    return null
+    return try {
+        val input = tapeInput(item.mediaId, uri, tapeDurationSeconds(item), forPreflight = true)
+        if (input != null) null else "no_playable_source"
+    } catch (e: Exception) {
+        android.util.Log.w("BitChordEngine", "Tape preflight failed", e)
+        "source_probe_failed"
+    }
 }
 
 internal const val TAPE_SAMPLE_RATE = 48_000L
