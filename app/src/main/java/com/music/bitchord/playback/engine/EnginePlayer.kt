@@ -186,6 +186,7 @@ internal class EnginePlayer(
     private var anchor: TransitionPlanV1? = null
     private var boundary: LongArray? = null
     private var lastDrops = 0
+    private var lastLead = -1
     private var lastRoutes = 0
     private val events = ArrayDeque<String>()
     private val commands = Player.Commands.Builder().addAll(
@@ -223,11 +224,14 @@ internal class EnginePlayer(
                         batch.add(data to info)
                     }
                     val late = NativeEngine.collect(out.handle)
+                    // Always read, so the minimum never spans an uneventful stretch into the next late block.
+                    lastLead = NativeEngine.lead(out.handle)
                     batch to late
                 }
                 if (epoch != token) continue
                 for ((data, info) in records.first) onEvent(data, info)
-                if (records.second > 0) log("RENDER_LATE", "ms=${records.second}")
+                // A slow call is only a risk when it eats the render-ahead: lead_ms is the headroom left.
+                if (records.second > 0) log("RENDER_LATE", "ms=${records.second} lead_ms=$lastLead")
                 if (out.underruns != lastDrops) { lastDrops = out.underruns; log("UNDERRUN", "count=$lastDrops") }
                 if (out.routes != lastRoutes) { lastRoutes = out.routes; log("ROUTE_REWRITE", "count=$lastRoutes") }
                 boundary?.takeIf { out.head >= it[1] + LATENCY }?.let { cross(it) }

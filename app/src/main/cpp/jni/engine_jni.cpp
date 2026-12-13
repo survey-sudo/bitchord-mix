@@ -1,6 +1,7 @@
 // All JNI work except run() belongs to the control worker or AudioTrack writer.
 #include <jni.h>
 #include <chrono>
+#include <cstdint>
 #include <condition_variable>
 #include <mutex>
 #include <new>
@@ -16,6 +17,9 @@ namespace {
 using namespace bitchord::loopmix;
 struct Stream : OutputRing {
   std::atomic<int> lateMs{0};
+  // Smallest render-ahead (frames the producer had in hand but the device had not yet played) seen at
+  // the start of any block since the last lead() read. This, not one slow call, is what decides an underrun.
+  std::atomic<int64_t> minLeadFrames{INT64_MAX};
   std::mutex spaceMutex;
   std::condition_variable space;
 
@@ -151,6 +155,8 @@ JNIEXPORT void JNICALL ENGINE(run)(JNIEnv*, jobject, jlong h) {
   auto& s = stream(h);
   while (!s.stop.load()) {
     const auto start = steady_clock::now();
+    const int64_t lead = s.ready.load(std::memory_order_acquire) - s.played.load(std::memory_order_acquire);
+    if (lead < s.minLeadFrames.load(std::memory_order_relaxed)) s.minLeadFrames.store(lead, std::memory_order_relaxed);
     if (!s.produce()) { s.waitForSpace(); continue; }
     const auto ms = duration_cast<milliseconds>(steady_clock::now()-start).count();
     if (ms > 10) s.lateMs.store(int(ms));
@@ -178,6 +184,12 @@ JNIEXPORT jint JNICALL ENGINE(collect)(JNIEnv*, jobject, jlong h) {
   auto& s = stream(h);
   s.engine.collectRetired();
   return s.lateMs.exchange(0);
+}
+// Milliseconds of audio the producer had in hand ahead of the device at its tightest block since the
+// last call, or -1 when no block was produced. Reading it resets it.
+JNIEXPORT jint JNICALL ENGINE(lead)(JNIEnv*, jobject, jlong h) {
+  const auto frames = stream(h).minLeadFrames.exchange(INT64_MAX);
+  return frames == INT64_MAX ? -1 : int(frames * 1000 / 48000);
 }
 JNIEXPORT jstring JNICALL ENGINE(poll)(JNIEnv* env, jobject, jlong h, jlongArray values) {
   EngineEvent e;

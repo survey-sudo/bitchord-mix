@@ -25,5 +25,7 @@ internal object NativeEngine {
     external fun advance(handle: Long, head: Long): Long
     external fun read(handle: Long, cursor: Long, dest: FloatArray): Int
     external fun collect(handle: Long): Int
+    /** Tightest render-ahead in ms since the last call (-1 if none); resets on read. */
+    external fun lead(handle: Long): Int
     external fun poll(handle: Long, data: LongArray): String?
 }
