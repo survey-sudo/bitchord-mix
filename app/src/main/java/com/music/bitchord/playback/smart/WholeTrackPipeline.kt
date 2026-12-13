@@ -724,7 +724,7 @@ internal class WholeTrackPipeline(
                     yield = { yieldOrStopped() },
                     beatLock = beatLock,
                     vocalLock = presenceLock,
-                    publishPresence = { raw -> SyvenuVocalCalibration.beforePublication(raw, modelPcm) },
+                    publishPresence = { raw -> SyvenuVocalCalibration.beforePublication(raw, modelPcm, spectrogram.midBandRmsDb) },
                 )
             }
             timings.niroviMs += parallel?.niroviMs ?: 0L
