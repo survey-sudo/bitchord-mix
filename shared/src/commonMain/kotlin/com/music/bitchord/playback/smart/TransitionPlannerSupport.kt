@@ -72,41 +72,6 @@ private val KEY_INDEX = mapOf(
     "A♭" to 8, "A" to 9, "A♯" to 10, "B♭" to 10, "B" to 11,
 )
 
-/** Spoken word, in any of a track's title, artist or album: mixing it is never wanted. */
-private val SPOKEN_TEXT = Regex(
-    """\b(podcast|episode|audiobook|concert)\b""",
-    RegexOption.IGNORE_CASE,
-)
-
-/**
- * A live recording, read off a title or album. Only the way a release *labels*
- * one counts — "(Live)", "[Live at Wembley]", "Song - Live", an album called
- * "Live at …" or "Live: …" — because the bare word was matching ordinary song
- * titles: "Live It Up", "Live Your Life", "Live While We're Young" were all
- * refused a mix, and a refused pair gets no seek-bar marker either.
- */
-private val LIVE_TEXT = Regex(
-    // A bracketed tag: "(Live)", "(Acoustic Live)", "[Live at Wembley]", "(Live Version)".
-    """[(\[]\s*(?:[^)\]]*\s)?live(?:\s+(?:at|from|in|on|version|session|recording|performance|edit)\b[^)\]]*)?\s*[)\]]""" +
-        // A dash suffix: "Song - Live", "Song – Live from the Garden".
-        """|[-–—]\s*live(?:\s+(?:at|from|in|on|version|session|recording|performance|edit)\b.*)?\s*$""" +
-        // A live album: "Live at Wembley", "Live: At The Hall".
-        """|^\s*live\s*(?::|\s(?:at|from|in|on)\b)""",
-    RegexOption.IGNORE_CASE,
-)
-
-/** Whether [track] is spoken word or a live recording, which a transition leaves alone. */
-internal fun plannerIsSpokenOrLive(track: TransitionTrackInfo?): Boolean {
-    if (track == null) return false
-    if (SPOKEN_TEXT.containsMatchIn(itemText(track))) return true
-    // Not the artist: there is a band called Live.
-    return LIVE_TEXT.containsMatchIn(track.title) || LIVE_TEXT.containsMatchIn(track.album)
-}
-
-/** For tests: whether a pair would be refused as spoken word or live. */
-internal fun isSpokenOrLiveForTest(title: String, artist: String = "", album: String = ""): Boolean =
-    plannerIsSpokenOrLive(TransitionTrackInfo(id = "t", durationMs = 0L, title = title, artist = artist, album = album))
-
 internal fun plannerBlocked(reason: String, transitionStart: Double = 0.0, transitionEnd: Double = 0.0) =
     TransitionPlan(
         blocked = true,
@@ -117,11 +82,6 @@ internal fun plannerBlocked(reason: String, transitionStart: Double = 0.0, trans
 
 internal fun plannerTrackDurationSeconds(track: TransitionTrackInfo?): Double =
     if (track == null || track.durationMs <= 0) 0.0 else track.durationMs / 1000.0
-
-private fun itemText(track: TransitionTrackInfo?): String =
-    if (track == null) "" else listOf(track.title, track.artist, track.album)
-        .filter { it.isNotBlank() }
-        .joinToString(" ")
 
 /**
  * djmix20 decline-to-mix predicate (Apple parity, conservative). Scalars only:
