@@ -30,23 +30,33 @@ class NpuSessionNnapiTest {
     }
 
     @Test
-    fun verifiedCnnModelsTakeTheRequestedThreadsAndPreferXnnpack() {
+    fun verifiedCnnModelsTakeTheRequestedThreadsAndRouteFp32ToXnnpack() {
         val saved = NpuSession.preferXnnpack
         try {
             NpuSession.preferXnnpack = true
-            for (model in listOf("nirovi_int8.ort", "syvenu.ort")) {
-                assertFalse(NpuSession.isNnapiEligible("/models/$model", androidRuntime = true), model)
-                val plan = NpuSession.resolveExecutionPlan(
-                    modelPath = "/models/$model",
-                    requestedThreads = 4,
-                    androidRuntime = true,
-                )
-                assertFalse(plan.useNnapi, model)
-                assertEquals(4, plan.threads, model)
-                assertEquals(4, plan.effectiveThreads, model)
-                assertEquals("CPU+XNNPACK", plan.executionProvider, model)
-                assertEquals("CPU+XNNPACK (ORT 4T; verified)", plan.description, model)
-            }
+            val syvenu = NpuSession.resolveExecutionPlan(
+                modelPath = "/models/syvenu.ort",
+                requestedThreads = 4,
+                androidRuntime = true,
+            )
+            assertFalse(syvenu.useNnapi)
+            assertEquals(4, syvenu.threads)
+            assertEquals(4, syvenu.effectiveThreads)
+            assertEquals("CPU+XNNPACK", syvenu.executionProvider)
+            assertEquals("CPU+XNNPACK (ORT 4T; verified)", syvenu.description)
+
+            // Quantized INT8/Q8 models stay on pure ORT MLAS CPU EP with full threads.
+            val nirovi = NpuSession.resolveExecutionPlan(
+                modelPath = "/models/nirovi_int8.ort",
+                requestedThreads = 4,
+                androidRuntime = true,
+            )
+            assertFalse(nirovi.useNnapi)
+            assertEquals(4, nirovi.threads)
+            assertEquals(4, nirovi.effectiveThreads)
+            assertEquals("CPU", nirovi.executionProvider)
+            assertEquals("CPU (ORT 4T; verified)", nirovi.description)
+
             assertEquals(2, NpuSession.analysisIntraOpThreads(concurrentSibling = true))
             assertEquals(4, NpuSession.analysisIntraOpThreads(concurrentSibling = false))
             NpuSession.preferXnnpack = false
@@ -116,8 +126,8 @@ class NpuSessionNnapiTest {
             )
             assertFalse(recurrent.useNnapi)
             assertEquals(3, recurrent.threads)
-            assertEquals("CPU+XNNPACK", recurrent.executionProvider)
-            assertEquals("CPU+XNNPACK (recurrent/LSTM model)", recurrent.description)
+            assertEquals("CPU", recurrent.executionProvider)
+            assertEquals("CPU (recurrent/LSTM model)", recurrent.description)
 
             NpuSession.preferXnnpack = false
             val recurrentCpu = NpuSession.resolveExecutionPlan(

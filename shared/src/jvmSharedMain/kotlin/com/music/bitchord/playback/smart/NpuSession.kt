@@ -94,7 +94,7 @@ object NpuSession {
         }
         val fileName = File(modelPath).name
         val capped = requestedThreads.coerceIn(1, 4)
-        val provider = cpuProviderLabel(preferXnnpack)
+        val provider = cpuProviderLabel(useXnnpackFor(fileName))
         // Verified CNN analysis models (Nirovi, Syvenu) take the caller's thread count, up to 4.
         // The old hard cap of 2 assumed ~50 ms; on a Helio G99 each model is ~1.3–1.5 s.
         if (VERIFIED_CPU_MODELS.any { it.equals(fileName, ignoreCase = true) }) {
@@ -139,6 +139,23 @@ object NpuSession {
 
     internal fun cpuProviderLabel(xnnpack: Boolean = preferXnnpack): String =
         if (xnnpack) PROVIDER_CPU_XNNPACK else PROVIDER_CPU
+
+    /**
+     * Measured on POCO M6 Pro (Helio G99, ORT 1.31.0): FP32 CNNs (`syvenu.ort`) run ~2x faster
+     * on XNNPACK (0.9-1.9 s), whereas int8/q8 models (`nirovi_int8.ort`, `beat_this_final0_q8.onnx`)
+     * execute their quantized kernels on ORT's MLAS CPU EP and ran 2-4x slower when XNNPACK left
+     * ORT's intra-op pool at 1 thread (30-53 s on `beat_this`). Recurrent/LSTM stem models
+     * (`scnet.int8.onnx`) also stay on pure MLAS CPU EP so two 4-thread pools do not fight for
+     * big.LITTLE cores.
+     */
+    internal fun isXnnpackModel(fileName: String): Boolean {
+        if (fileName.isBlank()) return false
+        if (NpuRuntime.isCpuOnlyModel(fileName)) return false
+        val lower = fileName.lowercase()
+        return !lower.contains("int8") && !lower.contains("_q8") && !lower.contains(".q8")
+    }
+
+    internal fun useXnnpackFor(fileName: String): Boolean = preferXnnpack && isXnnpackModel(fileName)
 
     /** Providers a device may expose. A failed or slower probe is blacklisted and never reused. */
     internal enum class GpuExecutionProvider { XNNPACK, QNN_GPU, VULKAN, OPENCL, FP16 }
@@ -226,17 +243,18 @@ object NpuSession {
             throw IllegalStateException("vocals_umxhq suppressed; SCNet is the resolved stem model")
         }
         val plan = resolveExecutionPlan(modelPath, threads, allowUnverifiedNnapi = allowUnverifiedNnapi)
+        val useXnnpack = useXnnpackFor(fileName)
         val (session, description) = if (plan.useNnapi) {
             try {
                 openNnapi(modelPath, plan.threads) to plan.description
             } catch (failure: Throwable) {
                 if (failure is CancellationException) throw failure
                 warnSafely("BitChordNPU NNAPI open failed for $fileName; falling back to CPU", failure)
-                val opened = openCpuResolved(modelPath, plan.threads, preferXnnpack)
+                val opened = openCpuResolved(modelPath, plan.threads, useXnnpack)
                 opened.session to "${opened.providerLabel} (NNAPI fallback: ${failure.javaClass.simpleName})"
             }
         } else {
-            val opened = openCpuResolved(modelPath, plan.threads, preferXnnpack)
+            val opened = openCpuResolved(modelPath, plan.threads, useXnnpack)
             opened.session to opened.providerLabel
         }
         sessionEp[session] = description

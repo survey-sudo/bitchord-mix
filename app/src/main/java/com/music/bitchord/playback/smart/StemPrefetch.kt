@@ -95,10 +95,12 @@ internal fun stemYieldReason(
     renderBuilding: Boolean,
     analysisPending: Boolean,
     decodePending: Boolean,
+    planningPending: Boolean = false,
 ): String? = when {
     mixCritical -> "mix"
     renderBuilding -> "render"
     analysisPending -> "analysis"
+    planningPending -> "planning"
     decodePending -> "decode"
     else -> null
 }

@@ -580,6 +580,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         renderBuilding = DjmixHeavyJobLock.renderBuildActive,
         analysisPending = running.isNotEmpty(),
         decodePending = PrepPriority.decodePending,
+        planningPending = PrepPriority.planningPending,
     )
 
     /**
@@ -683,6 +684,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                             // waiting for bytes or cores. Render/mix only gate admission of the next window.
                             val analysisPending = running.isNotEmpty()
                             val decodeStalled = PrepPriority.decodeStalled(STEM_DECODE_GRACE_MS)
+                            val planningStalled = PrepPriority.planningStalled(STEM_DECODE_GRACE_MS)
                             val cause = when {
                                 !continuation.isActive -> "cancelled"
                                 released || stopped -> "stopped"
@@ -692,13 +694,14 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                                 token.isCancelled -> "token_cancelled"
                                 thermalPause -> "thermal"
                                 analysisPending -> "yield_analysis"
+                                planningStalled -> "yield_planning"
                                 decodeStalled -> "yield_decode"
                                 !stemMemorySufficient(32L * 1024 * 1024) -> "low_memory"
                                 else -> null
                             }
                             if (cause != null) {
                                 abortCause.compareAndSet(null, cause)
-                                if (cause == "yield_analysis" || cause == "yield_decode") yielded.set(true)
+                                if (cause == "yield_analysis" || cause == "yield_decode" || cause == "yield_planning") yielded.set(true)
                             }
                             cause != null
                         }
@@ -1611,6 +1614,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             modelPath = {
                 AutomixModels.verifiedPathOrNull(AutomixModels.BEAT) ?: beatVerifierModelPath()
             },
+            inferenceThreads = { NpuSession.analysisIntraOpThreads(concurrentSibling = false) },
         )
     }
 

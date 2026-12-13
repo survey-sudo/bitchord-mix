@@ -19,8 +19,18 @@ object PrepPriority {
     @PublishedApi
     internal val decodingSinceNs = AtomicLong(0L)
 
+    @PublishedApi
+    internal val plans = AtomicInteger(0)
+
+    /** Monotonic start of the outermost pair planning call in flight, 0 when none. */
+    @PublishedApi
+    internal val planningSinceNs = AtomicLong(0L)
+
     /** True while a required pair PCM decode is running. */
     val decodePending: Boolean get() = decodes.get() > 0
+
+    /** True while active pair planning/ranking is running. */
+    val planningPending: Boolean get() = plans.get() > 0
 
     /**
      * True when a required decode has been in flight for at least [graceMs]. A quick decode never
@@ -32,6 +42,12 @@ object PrepPriority {
         return decodes.get() > 0 && since != 0L && System.nanoTime() - since >= graceMs * 1_000_000L
     }
 
+    /** True when pair planning has been in flight for at least [graceMs] and needs cores back from stems. */
+    fun planningStalled(graceMs: Long): Boolean {
+        val since = planningSinceNs.get()
+        return plans.get() > 0 && since != 0L && System.nanoTime() - since >= graceMs * 1_000_000L
+    }
+
     /** Marks [block] as a required decode for the pair being prepared. Reentrant and exception-safe. */
     inline fun <T> decoding(block: () -> T): T {
         if (decodes.incrementAndGet() == 1) decodingSinceNs.set(System.nanoTime())
@@ -39,6 +55,16 @@ object PrepPriority {
             return block()
         } finally {
             if (decodes.decrementAndGet() == 0) decodingSinceNs.set(0L)
+        }
+    }
+
+    /** Marks [block] as active pair planning so background stems yield cores until the floor plan lands. */
+    inline fun <T> planning(block: () -> T): T {
+        if (plans.incrementAndGet() == 1) planningSinceNs.set(System.nanoTime())
+        try {
+            return block()
+        } finally {
+            if (plans.decrementAndGet() == 0) planningSinceNs.set(0L)
         }
     }
 }
