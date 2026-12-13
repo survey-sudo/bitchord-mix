@@ -89,7 +89,9 @@ internal object LocalAudioSource {
     private class Source(
         private val descriptor: ParcelFileDescriptor,
         private val length: Long,
-    ) : MediaDataSource() {
+    ) : MediaDataSource(), NativeAudioFileDescriptor {
+
+        override val audioFileDescriptor: Int get() = descriptor.fd
 
         override fun getSize(): Long = length
 

@@ -47,35 +47,26 @@ class ContentSourceFingerprintTest {
     fun mediaStoreItemIsVersionedFromTheColumnsMediaStoreDefines() {
         val provider = mediaStore(size = 7_234_816L, modifiedSec = 1_765_600_123L)
 
-        assertEquals("content:media:7234816:1765600123s", ContentSourceFingerprint.of("media", true, provider::query))
+        assertEquals("content:media:7234816:1765600123s", ContentSourceFingerprint.of("media", provider::query))
         assertEquals(listOf(listOf("_size", "date_modified")), provider.projections)
         verify { provider.cursors.single().close() }
     }
 
     @Test
-    fun tapeVersionDoesNotChangeLegacyAnalysisKeys() {
-        val strict = mediaStore(7_234_816L, 1_765_600_123L)
-        assertNull(ContentSourceFingerprint.of("media", false, strict::query))
-        assertEquals(listOf(listOf("_size", "last_modified")), strict.projections)
-        val legacy = FakeProvider(mapOf("_size" to 123L, "last_modified" to 999L), strict = true)
-        assertEquals("content:media:123:999", ContentSourceFingerprint.of("media", false, legacy::query))
-    }
-
-    @Test
     fun mediaStoreVersionChangesWhenTheFileIsRewritten() {
-        val original = ContentSourceFingerprint.of("media", true, mediaStore(7_234_816L, 1_765_600_123L)::query)
+        val original = ContentSourceFingerprint.of("media", mediaStore(7_234_816L, 1_765_600_123L)::query)
 
-        assertEquals(original, ContentSourceFingerprint.of("media", true, mediaStore(7_234_816L, 1_765_600_123L)::query))
-        assertNotEquals(original, ContentSourceFingerprint.of("media", true, mediaStore(7_234_900L, 1_765_600_123L)::query))
-        assertNotEquals(original, ContentSourceFingerprint.of("media", true, mediaStore(7_234_816L, 1_765_700_000L)::query))
+        assertEquals(original, ContentSourceFingerprint.of("media", mediaStore(7_234_816L, 1_765_600_123L)::query))
+        assertNotEquals(original, ContentSourceFingerprint.of("media", mediaStore(7_234_900L, 1_765_600_123L)::query))
+        assertNotEquals(original, ContentSourceFingerprint.of("media", mediaStore(7_234_816L, 1_765_700_000L)::query))
     }
 
     @Test
     fun mediaStoreRowWithoutSizeOrTimeHasNoVersion() {
-        assertNull(ContentSourceFingerprint.of("media", true, mediaStore(size = 0L, modifiedSec = 1_765_600_123L)::query))
-        assertNull(ContentSourceFingerprint.of("media", true, mediaStore(size = 7_234_816L, modifiedSec = null)::query))
-        assertNull(ContentSourceFingerprint.of("media", true, mediaStore(7_234_816L, 1_765_600_123L, hasRow = false)::query))
-        assertNull(ContentSourceFingerprint.of("media", true) { null })
+        assertNull(ContentSourceFingerprint.of("media", mediaStore(size = 0L, modifiedSec = 1_765_600_123L)::query))
+        assertNull(ContentSourceFingerprint.of("media", mediaStore(size = 7_234_816L, modifiedSec = null)::query))
+        assertNull(ContentSourceFingerprint.of("media", mediaStore(7_234_816L, 1_765_600_123L, hasRow = false)::query))
+        assertNull(ContentSourceFingerprint.of("media") { null })
     }
 
     @Test
@@ -84,7 +75,7 @@ class ContentSourceFingerprintTest {
 
         assertEquals(
             "content:com.android.externalstorage.documents:7234816:1765600123456",
-            ContentSourceFingerprint.of("com.android.externalstorage.documents", true, provider::query),
+            ContentSourceFingerprint.of("com.android.externalstorage.documents", provider::query),
         )
         assertEquals(listOf(listOf("_size", "last_modified")), provider.projections)
     }
@@ -93,14 +84,14 @@ class ContentSourceFingerprintTest {
     fun providerWithoutModifiedTimeKeepsItsSizeOnlyVersion() {
         val fileProvider = FakeProvider(mapOf("_display_name" to null, "_size" to 7_234_816L), strict = false)
 
-        assertEquals("content:com.example.files:7234816:-1", ContentSourceFingerprint.of("com.example.files", true, fileProvider::query))
+        assertEquals("content:com.example.files:7234816:-1", ContentSourceFingerprint.of("com.example.files", fileProvider::query))
     }
 
     @Test
     fun refusedQueryHasNoVersionRatherThanAGuessedOne() {
         val strictWithoutModified = FakeProvider(mapOf("_size" to 7_234_816L), strict = true)
 
-        assertNull(ContentSourceFingerprint.of("com.example.strict", true, strictWithoutModified::query))
+        assertNull(ContentSourceFingerprint.of("com.example.strict", strictWithoutModified::query))
         assertEquals(1, strictWithoutModified.projections.size)
     }
 }

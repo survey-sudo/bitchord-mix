@@ -309,22 +309,40 @@ internal class WholeTrackPipeline(
         effectiveDuration: Double,
         shouldAbort: () -> Boolean,
         featureOnly: Boolean = false,
+        beforeLegacyDecode: () -> Unit = {},
     ): WholeTrackAudio {
         val structRate = TrackFeatures.sampleRate
+        // Model scope is based on actual decoded length, not just the duration hint.
+        // Above this bound, a <=480 s decode would be rejected as short anyway.
+        val mayUseWholeModel = !featureOnly && effectiveDuration <= MAX_WHOLE_MODEL_SECONDS / MIN_DECODED_FRACTION
+        val modelRate = if (mayUseWholeModel) MelSpectrogram.sampleRate.toInt() else 0
+        val abort = { shouldAbort() || yieldOrStopped() }
+        fun openSource() = copy.open() ?: throw java.io.IOException("Analysis source unavailable: $trackId")
+
         val decodeStarted = elapsedNow()
-        val source = copy.open() ?: throw java.io.IOException("Analysis source unavailable: $trackId")
-        val decoded = source.use {
-            AudioDecoder.decodeRegion(it, 0.0, effectiveDuration, trackId, "whole_analysis") { shouldAbort() || yieldOrStopped() }
+        val fast = openSource().use {
+            AudioDecoder.decodeWholeTrackDualRate(it, effectiveDuration, trackId, structRate.toInt(), modelRate, abort)
         }
-            ?: return WholeTrackAudio()
-        val (decodedPcm, actualStart) = decoded
+        var decodeMs = elapsedNow() - decodeStarted
+        if (isStopped() || shouldAbort()) return WholeTrackAudio()
+        val decoded = if (fast != null) null else {
+            beforeLegacyDecode()
+            if (isStopped() || shouldAbort()) return WholeTrackAudio()
+            val legacyStarted = elapsedNow()
+            val legacy = openSource().use { AudioDecoder.decodeWholeTrackLegacy(it, effectiveDuration, trackId, abort) }
+                ?: return WholeTrackAudio()
+            decodeMs += elapsedNow() - legacyStarted
+            legacy
+        }
         if (shouldAbort()) return WholeTrackAudio()
-        val decodeMs = elapsedNow() - decodeStarted
 
         // A decode that stops early is indistinguishable downstream from trailing silence;
-        // refuse rather than publishing false mix-out anchors.
-        val decodedSeconds = if (decodedPcm.sampleRate > 0) decodedPcm.samples.size / decodedPcm.sampleRate else 0.0
+        // refuse rather than publishing false mix-out anchors. Count real PCM, not priming padding.
+        val decodedSeconds = fast?.decodedSeconds ?: checkNotNull(decoded).first.let { it.samples.size / it.sampleRate }
         if (decodedSeconds < effectiveDuration * MIN_DECODED_FRACTION) {
+            // Keep the useful interim head on a short local decode, as on the legacy path.
+            if (fast != null) beforeLegacyDecode()
+            if (shouldAbort()) return WholeTrackAudio()
             Log.w(
                 TAG,
                 "Analysis of $trackId refused: ${copy.key} decoded " +
@@ -346,6 +364,19 @@ internal class WholeTrackPipeline(
             return WholeTrackAudio(decodedShort = true)
         }
 
+        if (fast != null) {
+            val wholeModelScope = mayUseWholeModel && decodedSeconds <= MAX_WHOLE_MODEL_SECONDS
+            return WholeTrackAudio(
+                decodedSeconds = decodedSeconds,
+                structRate = structRate,
+                featureSamples = fast.primary,
+                modelSamples = if (wholeModelScope) fast.secondary else null,
+                levelWindow = if (wholeModelScope) fast.levelWindow() else null,
+                onsets = if (wholeModelScope) fast.onsets() else emptyList(),
+                decodeMs = decodeMs,
+            )
+        }
+        val (decodedPcm, actualStart) = checkNotNull(decoded)
         // Feature/structure APIs have no offset argument. Re-anchor explicitly so
         // every derived time (including grid/curves) stays on the source clock.
         // Completeness above uses real decoded length, not this missing prefix.
@@ -576,9 +607,9 @@ internal class WholeTrackPipeline(
     /**
      * The whole-track pass.
      *
-     * Pass-1 (high priority): a Nirovi grid + lightweight DSP on the opening mono
-     * window so [onGridReady] publishes a usable intermediate in under a second.
-     * Pass-2 (low priority): single mono decode for whole-track [TrackFeatures],
+     * For slow sources, Pass-1 publishes an opening grid + lightweight DSP via
+     * [onGridReady]. A successful fast local whole-model decode skips that pass.
+     * Pass-2 uses one mono decode for whole-track [TrackFeatures],
      * shared [MelSpectrogram] into Nirovi ([BeatTracker]) and Syvenu ([VocalPresence]),
      * and [StructureAnalyzer] / [StructureV2] enrichment. Zero UMX work runs here.
      */
@@ -612,19 +643,25 @@ internal class WholeTrackPipeline(
         val headEnd = minOf(effectiveDuration, HEAD_MODEL_WINDOWS * span - (HEAD_MODEL_WINDOWS - 1) * AudioMath.WINDOW_OVERLAP_SECONDS)
         val tailStart = max(0.0, effectiveDuration - (TAIL_MODEL_WINDOWS * span - (TAIL_MODEL_WINDOWS - 1) * AudioMath.WINDOW_OVERLAP_SECONDS))
 
-        // Pass-1 before whole-track Pass-2: mono opening grid + light DSP (no vocal pass).
-        if (!isStopped() && !shouldAbort()) {
+        fun publishOpeningWindow() {
+            if (isStopped() || shouldAbort()) return
             playbackFirst()
             val preHead = analyzeMonoWindow(openSource, 0.0, minOf(effectiveDuration, span), deriveFeatures = true, timings = timings, shouldAbort = shouldAbort)
             if (preHead != null) {
                 onGridReady(effectiveDuration, preHead.grid, preHead.features, preHead.levelWindow, copy.provenance)
             }
         }
+
+        // Keep the early grid for streamed/long tracks. For a local whole-model
+        // track, skip it only after dual-rate JNI succeeds, not from library presence.
+        val tryWholeFirst = LocalAudioSource.isLocal(uri) && effectiveDuration <= MAX_WHOLE_MODEL_SECONDS
+        if (!tryWholeFirst) publishOpeningWindow()
         if (isStopped()) return WholeTrack(null)
         if (shouldAbort()) return WholeTrack(null, aborted = true)
 
         playbackFirst()
-        val audio = decodeWholeTrack(trackId, uri, copy, effectiveDuration, shouldAbort)
+        val audio = decodeWholeTrack(trackId, uri, copy, effectiveDuration, shouldAbort,
+            beforeLegacyDecode = { if (tryWholeFirst) publishOpeningWindow() })
         timings.decodeMs += audio.decodeMs
         if (shouldAbort()) return WholeTrack(null, aborted = true)
         if (isStopped()) return WholeTrack(null)
