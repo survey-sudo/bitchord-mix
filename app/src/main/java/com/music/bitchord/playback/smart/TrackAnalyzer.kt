@@ -572,8 +572,9 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
     }
 
     /**
-     * Why background stems must hold off right now, or null. Analysis of the pair, its required
-     * decodes, a native session build and a rendering mix all outrank stem separation.
+     * Why background stems must hold off right now, or null. Analysis of the pair, the pair's floor
+     * preparation (analysis restore through PREPARED), its required decodes, a native session build
+     * and a rendering mix all outrank stem separation.
      */
     private fun currentStemYieldReason(): String? = stemYieldReason(
         mixCritical = AudioCriticalWindow.isActive(),
@@ -581,15 +582,17 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         analysisPending = running.isNotEmpty(),
         decodePending = PrepPriority.decodePending,
         planningPending = PrepPriority.planningPending,
+        floorPending = PrepPriority.floorPending(),
     )
 
     /**
      * Queue-worker pair prep warms actual CPU stems after FULL analysis.
      *
-     * Priority: next-pair analysis and decode always beat stems. A window is only admitted while
-     * nothing pair-critical is pending (the wait holds no permit and no lane), and a window that is
-     * running when analysis arrives stops at its next chunk boundary, releases the shared heavy-job
-     * permit and is resumed afterwards. Nothing here disables stems or shortens a window.
+     * Priority: next-pair analysis, floor preparation and decode always beat stems. A window is only
+     * admitted while nothing pair-critical is pending (the wait holds no permit and no lane), and a
+     * window that is running when analysis or a floor preparation arrives stops at once (a chunk in
+     * flight is preempted, see [OrtStemEngine]), releases the shared heavy-job permit and is resumed
+     * afterwards. Nothing here disables stems or shortens a window.
      *
      * [stillWanted] says whether the pair that asked for these stems is still the one that matters;
      * by default a track the analyzer has cancelled stops being wanted.
@@ -669,7 +672,10 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                             released || stopped || !stemsEnabled() || !wanted() ||
                                 memoryGeneration != stemMemoryGeneration.get()
                         },
-                        onWaiting = { reason -> stemTelemetry(outId, inId, id, start, "yield", 0, reason) },
+                        onWaiting = { reason ->
+                            Log.i(TAG, "stem window held: reason=$reason track=$id start=${"%.1f".format(Locale.ROOT, start)}s")
+                            stemTelemetry(outId, inId, id, start, "yield", 0, reason)
+                        },
                     )) return false
                 if (!stemMemorySufficient(128L * 1024 * 1024)) return false
                 // One process-wide stem lane + shared analysis memory permit. No 18 s live wrapper.
@@ -679,10 +685,12 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                         val abort = {
                             val thermalPause = PrepThermalGate.shouldPause(PrepThermalGate.currentStatus(context))
                             if (thermalPause) thermalInterrupted.set(true)
-                            // Pair-critical work arriving mid-window stops it at the next chunk boundary:
-                            // analysis queues for the permit this job holds, and a decode that lingers is
-                            // waiting for bytes or cores. Render/mix only gate admission of the next window.
+                            // Pair-critical work arriving mid-window stops it: analysis queues for the
+                            // permit this job holds, a floor preparation (analysis restore through PREPARED)
+                            // needs every core, and a decode that lingers is waiting for bytes or cores.
+                            // Render/mix only gate admission of the next window.
                             val analysisPending = running.isNotEmpty()
+                            val floorPending = PrepPriority.floorPending()
                             val decodeStalled = PrepPriority.decodeStalled(STEM_DECODE_GRACE_MS)
                             val planningStalled = PrepPriority.planningStalled(STEM_DECODE_GRACE_MS)
                             val cause = when {
@@ -694,6 +702,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                                 token.isCancelled -> "token_cancelled"
                                 thermalPause -> "thermal"
                                 analysisPending -> "yield_analysis"
+                                floorPending -> "yield_floor"
                                 planningStalled -> "yield_planning"
                                 decodeStalled -> "yield_decode"
                                 !stemMemorySufficient(32L * 1024 * 1024) -> "low_memory"
@@ -701,7 +710,8 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                             }
                             if (cause != null) {
                                 abortCause.compareAndSet(null, cause)
-                                if (cause == "yield_analysis" || cause == "yield_decode" || cause == "yield_planning") yielded.set(true)
+                                if (cause == "yield_analysis" || cause == "yield_floor" ||
+                                    cause == "yield_decode" || cause == "yield_planning") yielded.set(true)
                             }
                             cause != null
                         }
@@ -1824,8 +1834,11 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         AudioCriticalWindow.awaitIfCritical(abort)
         playbackFirst()
         if (abort()) return null
-        val stageAReady = stemModels.resolveTwoStage().stageA != null ||
-            runCatching { AutomixModels.verifiedPathOrNull(AutomixModels.VOCALS) != null }.getOrDefault(false)
+        // Stage A is not attempted while SCNet is the resolved model: NpuSession refuses vocals_umxhq
+        // then, so asking only raised, logged and discarded that refusal for every window.
+        val stageAReady = !AutomixV2Stems.legacyVocalSuppressed &&
+            (stemModels.resolveTwoStage().stageA != null ||
+                runCatching { AutomixModels.verifiedPathOrNull(AutomixModels.VOCALS) != null }.getOrDefault(false))
         val stageAStart = elapsedNow()
         val cachedA = stemSeparator.cachedOnly(cacheTrackId).separate(left, right, sampleRate, regionStartSec)
         val stageA = cachedA ?: if (stageAReady) {

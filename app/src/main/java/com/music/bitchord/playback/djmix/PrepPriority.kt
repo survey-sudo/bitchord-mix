@@ -1,5 +1,6 @@
 package com.music.bitchord.playback.djmix
 
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -10,8 +11,25 @@ import java.util.concurrent.atomic.AtomicLong
  * computed when the cores are free, never a reason for a pair to miss its floor blend. This only
  * records that such work is in flight; the stem scheduler decides how to yield (hold off, or
  * stop at a chunk boundary and resume later). It never disables or shortens stems.
+ *
+ * The coarse fact is the floor reservation: a pair preparation is pending from the moment it is
+ * admitted until its floor (the prepared, playable blend) is PREPARED. Everything inside that
+ * span, analysis restore, planning, decoding, the renderer build, is pair-critical, so stems are
+ * neither admitted nor kept running for it. The finer planning/decoding markers below cover
+ * pair-critical work that happens outside a pending floor (an upgrade re-plan on a ready pair).
  */
 object PrepPriority {
+    /**
+     * A reservation that has outlived this is treated as stale and stops holding stems off. The
+     * machine abandons a prep long before (planless 90 s), so this only guards a lifecycle bug
+     * from silencing stems for good.
+     */
+    const val FLOOR_RESERVATION_MAX_MS = 120_000L
+
+    private class Reservation(val generation: Long, val sinceNs: Long)
+
+    private val floors = ConcurrentHashMap<Any, Reservation>()
+
     @PublishedApi
     internal val decodes = AtomicInteger(0)
 
@@ -67,4 +85,29 @@ object PrepPriority {
             if (plans.decrementAndGet() == 0) planningSinceNs.set(0L)
         }
     }
+
+    /**
+     * Records that [owner]'s preparation for [generation] has not reached PREPARED yet. Idempotent
+     * per generation (a repeat does not extend the hold), and a new generation starts a fresh one.
+     */
+    fun reserveFloor(owner: Any, generation: Long) {
+        floors.compute(owner) { _, held ->
+            if (held != null && held.generation == generation) held else Reservation(generation, System.nanoTime())
+        }
+    }
+
+    /** The floor of [owner]'s pair is PREPARED, or its preparation ended. Stems may run again. */
+    fun releaseFloor(owner: Any) {
+        floors.remove(owner)
+    }
+
+    /** True while any preparation holds an unexpired floor reservation. */
+    fun floorPending(maxHoldMs: Long = FLOOR_RESERVATION_MAX_MS): Boolean {
+        if (floors.isEmpty()) return false
+        val now = System.nanoTime()
+        return floors.values.any { now - it.sinceNs < maxHoldMs * 1_000_000L }
+    }
+
+    /** True while [owner] itself holds a floor reservation, expired or not. */
+    fun floorReservedBy(owner: Any): Boolean = floors.containsKey(owner)
 }

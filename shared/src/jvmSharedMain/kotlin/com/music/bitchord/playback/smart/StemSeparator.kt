@@ -188,7 +188,14 @@ class StemSeparator(
         val id = trackId ?: ("fp:" + java.lang.Long.toHexString(StemMath.fingerprint(left, right)))
         lookup(id, left, right, sampleRate, regionStartSec)?.let { return it }
         if (onPlaybackThread()) return null
-        val stopCheck = { shouldStop() || shouldAbort() }
+        // A stop request is sticky for this separation. A preempted ORT chunk returns null through the
+        // engine, and [compute] asks again whether that was a stop or a failure: a cause that clears
+        // in between (an analysis blip) must not be recorded as a 4-stem failure.
+        val stopLatched = java.util.concurrent.atomic.AtomicBoolean(false)
+        val stopCheck: () -> Boolean = {
+            if (!stopLatched.get() && (shouldStop() || shouldAbort())) stopLatched.set(true)
+            stopLatched.get()
+        }
         if (stopCheck()) return null
         return runCatching { compute(id, left, right, sampleRate, regionStartSec, stopCheck) }
             .onFailure { AnalysisLog.warn("stem separation failed", it) }

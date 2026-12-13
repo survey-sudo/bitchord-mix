@@ -148,7 +148,13 @@ internal class LoopMixDriver(
                 return
             }
         }
+        if (!state.loopIncomingPrepared &&
+            com.music.bitchord.playback.loopmix.PlaybackIncomingStart.shouldPrepareIncoming(session.inStartAt - m)
+        ) {
+            armDriver.ensureIncomingPrepared(into)
+        }
         if (!state.loopIncomingStarted && m >= session.inStartAt) {
+            armDriver.ensureIncomingPrepared(into)
             into.playWhenReady = true
             state.loopIncomingStarted = true
             host.yieldAnalysis()
@@ -412,10 +418,12 @@ internal class LoopMixDriver(
             )
             AutomixTelemetry.noteSeekOrigin("app:finishLoop-$reason")
             into.seekTo(targetMs.coerceAtLeast(0L))
+            armDriver.ensureIncomingPrepared(into)
         }
         if (!wasIncomingStarted) {
+            armDriver.ensureIncomingPrepared(into!!)
             state.loopIncomingStarted = true
-            into!!.playWhenReady = true
+            into.playWhenReady = true
         }
         if (!host.handedOff) host.handOff(out!!, into!!, m, session.clock.releaseAt)
         if (state.loopSession !== session) return
@@ -464,6 +472,7 @@ internal class LoopMixDriver(
             host.pairPreparer?.recordCompletedHandoff(survivingInId, handoff)
         }
         state.loopSession = null
+        state.loopIncomingPrepared = false
         AutomixTelemetry.event("mix.exit.gate", mapOf("violations" to violations))
         runCatching {
             val aligned = session.alignedErrorMs
@@ -562,6 +571,7 @@ internal class LoopMixDriver(
             else -> null
         }
         state.loopSession = null
+        state.loopIncomingPrepared = false
         host.finish()
         if (!defer) {
             session?.renderer?.let(::closeLater)
