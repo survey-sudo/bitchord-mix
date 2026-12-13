@@ -208,6 +208,7 @@ internal interface LoopDriverState {
 
     var loopRefusal: String?
     var lastLoopVerdict: String
+    var loopIncomingPrepared: Boolean
     var loopIncomingStarted: Boolean
     var deferredHandoffLogged: Boolean
     var lastLoopPositionMs: Long
@@ -255,6 +256,7 @@ internal class DefaultLoopDriverState(
 
     override var loopRefusal: String? = null
     override var lastLoopVerdict = ""
+    override var loopIncomingPrepared = false
     override var loopIncomingStarted = false
     override var deferredHandoffLogged = false
     override var lastLoopPositionMs = -1L
@@ -892,6 +894,7 @@ internal class LoopArmDriver(
             mixDriver?.closeLater(session.renderer)
         }
         state.loopSession = null
+        state.loopIncomingPrepared = false
         state.primeJob?.cancel()
         state.primeJob = null
         state.loopBuildJob = null
@@ -973,6 +976,14 @@ internal class LoopArmDriver(
         into.volume = 1f
         out.volume = 1f
         host.onBlendHeadroom(1f)
+        val secUntilInStart = (session.plan.out.loopStart + session.inStartAt) -
+            (out.currentPosition.coerceAtLeast(0L) / 1000.0)
+        val prepareNow = com.music.bitchord.playback.loopmix.PlaybackIncomingStart.shouldPrepareIncoming(secUntilInStart)
+        if (!prepareNow) {
+            // Release any prior standby AudioTrack before positioning so a reused STATE_READY
+            // player does not pre-buffer silent PCM into AudioTrack 30+ s before inStartAt.
+            into.stop()
+        }
         StandbyQueueTransfer.prepare(out, into, nextIndex, (session.inStartTrack * 1000).roundToLong(), items)
         items.getOrNull(nextIndex)?.let { item ->
             val after = into.nextMediaItemIndex
@@ -982,8 +993,8 @@ internal class LoopArmDriver(
         into.playWhenReady = false
         host.mixExecutor.admitCaptureSession(session)
         session.armIncoming(inPort, host.loudnessGain(session.outId), host.loudnessGain(session.inId))
-        state.deckTiming.begin("incoming prepare")
-        into.prepare()
+        state.loopIncomingPrepared = false
+        if (prepareNow) ensureIncomingPrepared(into)
         session.attach(outPort, inPort)
         state.loopSession = session
         host.loopBuildStartedAtMs = 0L
@@ -1007,6 +1018,14 @@ internal class LoopArmDriver(
                 "${"%.3f".format(Locale.ROOT, session.handoverTrack)}s, mix ${"%.1f".format(Locale.ROOT, session.handoverMixSec)}s",
         )
         items.getOrNull(nextIndex)?.let(host::onArmAutoMixIncoming)
+    }
+
+    /** Calls `into.prepare()` once for the armed session, close enough to `inStartAt` to avoid idle zero-data AudioTracks. */
+    fun ensureIncomingPrepared(into: ExoPlayer) {
+        if (state.loopIncomingPrepared) return
+        state.deckTiming.begin("incoming prepare")
+        into.prepare()
+        state.loopIncomingPrepared = true
     }
 
     /** Waits for the outgoing sink to splice over to the renderer. */
@@ -1094,6 +1113,13 @@ internal class LoopArmDriver(
                 }
             }
             return
+        }
+        if (!state.loopIncomingPrepared) {
+            val secUntilInStart = (session.plan.out.loopStart + session.inStartAt) -
+                (out.currentPosition.coerceAtLeast(0L) / 1000.0)
+            if (com.music.bitchord.playback.loopmix.PlaybackIncomingStart.shouldPrepareIncoming(secUntilInStart)) {
+                host.incoming?.let(::ensureIncomingPrepared)
+            }
         }
         if (host.incoming?.playbackState == Player.STATE_READY) state.deckTiming.endOpenIf("incoming prepare")
         if (session.outPort?.interrupted == true) {

@@ -10,6 +10,29 @@ object PlaybackIncomingStart {
     const val STARTUP_LEAD = 0.5
 
     /**
+     * Upper bound on how long the standby incoming player may run silently before
+     * [LoopMix.Clock.elementAt]. Vendor audio watchdogs (Xiaomi/HyperOS AudioTrackImpl
+     * `isLongTimeZeroData`) pause any AudioTrack that writes 60 s of zero PCM, which
+     * froze the standby deck 5.3 s before handover (-4.5 s late entry in m6-smoke).
+     * 40 s keeps total zero-data AudioTrack lifetime (prepare lead + silent run) well
+     * below 60 s while leaving every mix <= 40.5 s untouched.
+     */
+    const val MAX_SILENT_RUN_SECONDS = 40.0
+
+    /**
+     * Seconds before [inStartAt] at which the standby player calls `prepare()`.
+     * Deferring `prepare()` prevents ExoPlayer from pre-buffering zero PCM into a
+     * fresh AudioTrack 30+ s before the standby deck is due to start.
+     */
+    const val INCOMING_PREPARE_LEAD_SECONDS = 4.0
+
+    /** True when the standby player should call `prepare()` now rather than idling a silent AudioTrack. */
+    fun shouldPrepareIncoming(
+        secondsUntilStart: Double,
+        leadSeconds: Double = INCOMING_PREPARE_LEAD_SECONDS,
+    ): Boolean = !secondsUntilStart.isFinite() || secondsUntilStart <= leadSeconds
+
+    /**
      * The incoming player's start, computed from a plan clock alone:
      * startAt into the mix, at track position startTrack. The hold
      * branch can land the start after handoffAt (the vc64 freeze); the
@@ -28,11 +51,11 @@ object PlaybackIncomingStart {
         } else {
             STARTUP_LEAD
         }
-        val tBase = handoverTrack - (element - base)
-        var inStartAt = if (tBase < 0.0 && handoverTrack >= 2.5) {
-            max(base, (element - handoverTrack).coerceAtLeast(STARTUP_LEAD))
-        } else {
-            base
+        val silentFloor = max(STARTUP_LEAD, element - MAX_SILENT_RUN_SECONDS)
+        var inStartAt = max(base, silentFloor)
+        val tBase = handoverTrack - (element - inStartAt)
+        if (tBase < 0.0 && handoverTrack >= 2.5) {
+            inStartAt = max(inStartAt, (element - handoverTrack).coerceAtLeast(STARTUP_LEAD))
         }
         inStartAt = clampIncomingStartAt(inStartAt, element, STARTUP_LEAD)
         val inStartTrack = max(0.0, handoverTrack - (element - inStartAt))
