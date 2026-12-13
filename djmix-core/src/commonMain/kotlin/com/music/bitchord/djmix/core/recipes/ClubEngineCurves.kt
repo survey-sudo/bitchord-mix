@@ -297,6 +297,13 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                 *exchange(maxOf(openingEnd, release - 4 * beat), release, owned, if (out) 0f else 1f).toTypedArray())
         }
         if (arrivalContinuity) {
+            if (technique == DjTechnique.DUB_ECHO_FREEZE && !move.beatMatched) {
+                val start = maxOf(hold, strike - 2 * beat).coerceAtMost(strike)
+                val end = minOf(release, strike + 2 * beat).coerceAtLeast(start)
+                return band(low, 0.0 to if (out) 1f else 0f,
+                    *exchange(start, end, if (out) 1f else 0f, if (out) 0f else 1f).toTypedArray(),
+                    release to if (out) 0f else 1f)
+            }
             if (audibleStart >= strike) {
                 if (!out) return band(low, 0.0 to 1f)
                 return band(low, 0.0 to 1f, arrivalImpact to 1f,
@@ -767,7 +774,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                 ramp(strike, tail, amount, 0f)).toMap()
             return EnvelopeLane(DeckTarget.OUT, kind, points.keys.toList(), points.values.toList())
         }
-        if (technique == DjTechnique.DUB_ECHO_FREEZE && !move.beatMatched) {
+        if (technique == DjTechnique.DUB_ECHO_FREEZE) {
             val start = (strike - 4 * beat).coerceAtLeast(0.0)
             val peak = (strike - beat).coerceAtLeast(start)
             val tail = minOf(release, strike + 4 * beat)
@@ -839,12 +846,10 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
             }
             technique == DjTechnique.DUB_ECHO_FREEZE && !move.beatMatched &&
                 !(arrivalContinuity && arrivalStart == arrivalImpact) -> {
-                // A held native cue has no pre-strike runway: preserve its beat-one
-                // attack in the arrival branch below, with A carrying the landing.
-                // Tempo-mismatched dub bridges do not snap A down on the echo strike. Start
-                // from the audible cue (or at most two beats ahead) and let B take over through
-                // the remaining overlap while A's post-fader echo carries the phrase ending.
-                val start = maxOf(approach, hold, strike - 2 * beat).coerceAtMost(release)
+                // DUB uses a phrase-sized handover around its strike. The planner
+                // gives B a four-beat runway and the outgoing echo a four-beat tail;
+                // keep the decks exchanging across that whole landing window.
+                val start = maxOf(approach, audibleStart, strike - 4 * beat).coerceAtMost(release)
                 if (out) points += exchange(start, release, 1f, 0f)
                 else {
                     add(start, 0f)
@@ -939,14 +944,15 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                 val incoming = build + ramp(arrivalStart, arrivalImpact, launch, impactGain) +
                     exchange(arrivalImpact, arrivalEnd, impactGain, 1f).drop(1)
                 if (arrivalStart == arrivalImpact) {
-                    // (No pre-gain layer, hence no build, on this path.)
-                    // The cue itself supplies a beat-one attack. Do not soften
-                    // or delay it with a fade from silence. A carries behind the
-                    // reduced impact level, then retires over the landing.
+                    // The incoming transport is held until this onset. Hold Deck B
+                    // silent until 1 ms before the impact (48-sample anti-click fade-in,
+                    // avoiding both a 1 us hard step and pre-strike bleed), then let the
+                    // ordinary landing curve carry it onward.
                     if (out) points += exchange(arrivalImpact, arrivalEnd, 1f, 0f)
                     else {
-                        add((arrivalImpact - .000001).coerceAtLeast(0.0), 0f)
-                        points += incoming
+                        add((arrivalImpact - .001).coerceAtLeast(0.0), 0f)
+                        add(arrivalImpact, impactGain)
+                        points += exchange(arrivalImpact, arrivalEnd, impactGain, 1f).drop(1)
                     }
                 } else points += incoming.map { (time, gain) -> time to if (out)
                     sqrt(((1f - gain * gain) / (1f - preGain * preGain)).coerceAtLeast(0f)) else gain }
