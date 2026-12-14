@@ -11,6 +11,7 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRouting
 import android.media.AudioTrack
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
@@ -187,15 +188,24 @@ internal class EngineOutput(
             .setTransferMode(AudioTrack.MODE_STREAM).build().also {
                 ledger.newDevice()
                 preferred?.let { device -> it.setPreferredDevice(device) }
+                val limit = OutputBuffering.maxStartFrames(ringFrames)
+                val threshold = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    if (it.startThresholdInFrames > limit) it.setStartThresholdInFrames(limit)
+                    it.startThresholdInFrames
+                } else {
+                    // Older tracks use the effective buffer size as their start threshold.
+                    if (it.bufferSizeInFrames > limit) it.setBufferSizeInFrames(limit)
+                    null
+                }
                 it.addOnRoutingChangedListener(route, Handler(Looper.getMainLooper()))
                 android.util.Log.i("BitChordEngine", "track buffer=${it.bufferSizeInFrames} capacity=${it.bufferCapacityInFrames} " +
-                    "ring=$ringFrames")
+                    "ring=$ringFrames startThreshold=${threshold ?: "implicit"}")
             }
     }
 
     private fun write(start: Long) {
         Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
-        val block = AudioBlock(2, 480)
+        val block = AudioBlock(2, OutputBuffering.BLOCK_FRAMES)
         // Retain post-DSP samples as well: a route replacement must not run the
         // EQ or spatial history twice over frames that were queued but not heard.
         val pending = FloatArray(OutputBuffering.retainedFloats(ringFrames))

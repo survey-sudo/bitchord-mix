@@ -17,6 +17,18 @@ class OutputBufferingTest {
         assertEquals(38_400, OutputBuffering.deviceBufferBytes(1_000, 0))
     }
 
+    @Test fun restartFitsEveryPausedHeadWithoutLosingMoreThanOneBlockOfBuffer() {
+        val ring = 24_000
+        val block = 480
+        val limit = OutputBuffering.maxStartFrames(ring)
+        // The FOCUS pause left 23,616 frames available. Cover every other alignment as well.
+        val paused = 114_085_824
+        for (head in paused until paused + block) {
+            val ready = (head + ring) / block * block
+            assertTrue("head=$head limit=$limit ready=$ready", limit in (ring - block)..(ready - head))
+        }
+    }
+
     @Test fun retainedWindowCoversEverythingQueuedButNotHeard() {
         assertEquals(24_000 * 2, OutputBuffering.retainedFloats(24_000))
     }

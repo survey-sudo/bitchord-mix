@@ -3,14 +3,14 @@ package com.music.bitchord.playback.engine
 /**
  * Sizes for the AudioTrack the engine writes to. The device format is fixed: 48 kHz, stereo, float.
  *
- * The device buffer is the only thing that rides out a late writer thread, so it holds the whole native render
- * ring (see `OutputRing::kFrames`): every frame the renderer has produced past the playhead can already be
- * inside the device. A 100 ms buffer, the platform's minimum for the deep-buffer output, drained whenever the
+ * The device buffer is the only thing that rides out a late writer thread, so request room for the whole native
+ * render ring (see `OutputRing::kFrames`). A 100 ms buffer, the platform's minimum for the deep-buffer output, drained whenever the
  * writer or the audio server was held up for longer than that, and a screen-off phone does hold threads up.
  */
 internal object OutputBuffering {
     private const val RATE = 48_000
     private const val FRAME_BYTES = 8
+    const val BLOCK_FRAMES = 480 // OutputRing::kBlock
 
     /** AudioTrack.Builder only places a plain track on the deep-buffer output when asked for at least this much. */
     const val DEEP_BUFFER_MIN_FRAMES = RATE / 10
@@ -18,6 +18,10 @@ internal object OutputBuffering {
     /** The buffer to request: all of the render ring, never under the deep-buffer threshold or the platform minimum. */
     fun deviceBufferBytes(ringFrames: Int, platformMinBytes: Int): Int =
         maxOf(maxOf(ringFrames, DEEP_BUFFER_MIN_FRAMES) * FRAME_BYTES, platformMinBytes)
+
+    /** The head can pause mid-block. The producer publishes only whole blocks and needs the head to move
+     * before it can fill the last partial block of space. Never require that block to restart playback. */
+    fun maxStartFrames(ringFrames: Int): Int = (ringFrames - BLOCK_FRAMES).coerceAtLeast(1)
 
     /** Post-DSP samples kept for a route rewrite: everything queued but not yet heard, which is at most one ring. */
     fun retainedFloats(ringFrames: Int): Int = ringFrames * 2
