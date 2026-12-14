@@ -1348,8 +1348,8 @@ class PlaybackService : MediaLibraryService() {
     private val playbackListener = object : Player.Listener {
         override fun onEvents(player: Player, events: Player.Events) {
             val activePlayer = this@PlaybackService.activePlayer ?: return
-            if (player === activePlayer && activePlayer is ExoPlayer) updateAudioEffectSession(activePlayer, activePlayer.audioSessionId)
-            if (player === activePlayer && activePlayer is EnginePlayer) updateAudioEffectSession(activePlayer, activePlayer.audioSessionId)
+            // ExoPlayer's session, or the engine's: whichever AudioTrack is sounding is what effects attach to.
+            if (player === activePlayer) updateAudioEffectSession(activePlayer, activePlayer.audioSessionId)
             if (player === activePlayer) {
                 queueUndoMutationSettled?.complete(Unit)
                 queueUndoRestoreBatch?.takeIf { it.matches(activePlayer) }?.settled?.complete(Unit)

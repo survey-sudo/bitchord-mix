@@ -266,8 +266,9 @@ internal class EnginePlayer(
     fun acquireFocus(): Boolean = focus.acquire()
 
     /** The platform audio session of every AudioTrack the engine opens: what a system equalizer or an
-     * OEM sound-effect app attaches to, and what the service advertises while the engine plays. */
-    val audioSessionId: Int = context.getSystemService(AudioManager::class.java)
+     * OEM sound-effect app attaches to. Reported as [Player.getAudioSessionId], which the service
+     * advertises while the engine plays. */
+    private val sessionId: Int = context.getSystemService(AudioManager::class.java)
         .generateAudioSessionId().takeIf { it > 0 } ?: 0
 
     /** The output the listener picked (or the preferred USB DAC); null follows the system. Main thread. */
@@ -429,7 +430,7 @@ internal class EnginePlayer(
             val start = runCatching {
                 withContext(serial) {
                     if (epoch != token) return@withContext -1L
-                    val out = output ?: EngineOutput(dsp, preferredDevice, audioSessionId) { error ->
+                    val out = output ?: EngineOutput(dsp, preferredDevice, sessionId) { error ->
                         // The writer thread is gone, so pausing would leave a zombie player.
                         scope.launch { log("ENGINE_ERROR", error.toString()); fallback(index, position(), null, true) }
                     }.also { output = it }
@@ -666,7 +667,7 @@ internal class EnginePlayer(
                 .build() })
             .setCurrentMediaItemIndex(index).setContentPositionMs { position() }
             .setPlayWhenReady(play, intentReason).setPlaybackState(state).setRepeatMode(repeat)
-            .setShuffleModeEnabled(shuffle).setVolume(gain)
+            .setShuffleModeEnabled(shuffle).setVolume(gain).setAudioSessionId(sessionId)
         positionEvent?.let { builder.setPositionDiscontinuity(it, position()); positionEvent = null }
         return builder.build()
     }
