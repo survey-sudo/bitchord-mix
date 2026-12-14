@@ -172,6 +172,43 @@ internal object TrackSignalOps {
         return 2_000L
     }
 
+    /**
+     * Measures effective beats per bar from consecutive [TrackAnalysisV3.downbeatsMs] intervals
+     * and [TrackAnalysisV3.beatsMs] counts inside `[db[i] - 30, db[i+1] - 30)`.
+     * Returns `null` when fewer than 4 valid intervals (`2..7` beats) exist or fewer than 70% agree.
+     */
+    fun beatsPerBar(track: TrackAnalysisV3): Int? {
+        val dbs = track.downbeatsMs
+        val beats = track.beatsMs
+        if (dbs.size < 5 || beats.isEmpty()) return null
+        val counts = ArrayList<Int>(dbs.size - 1)
+        var beatIdx = 0
+        for (i in 0 until dbs.size - 1) {
+            val lo = dbs[i] - 30L
+            val hi = dbs[i + 1] - 30L
+            if (hi <= lo) continue
+            if (beatIdx > 0 && beats[beatIdx - 1] >= lo) beatIdx = 0
+            while (beatIdx < beats.size && beats[beatIdx] < lo) beatIdx++
+            var j = beatIdx
+            var count = 0
+            while (j < beats.size && beats[j] < hi) {
+                count++
+                j++
+            }
+            if (count in 2..7) counts += count
+        }
+        if (counts.size < 4) return null
+        val median = counts.sorted()[counts.size / 2]
+        return median.takeIf { counts.count { it == median } * 10 >= counts.size * 7 }
+    }
+
+    /** True only when both tracks have consistent measured meters that disagree (e.g. 3/4 vs 4/4). */
+    fun meterDisagreement(out: TrackAnalysisV3, incoming: TrackAnalysisV3): Boolean {
+        val outBpb = beatsPerBar(out) ?: return false
+        val inBpb = beatsPerBar(incoming) ?: return false
+        return outBpb != inBpb
+    }
+
     fun phraseBars(track: TrackAnalysisV3): Int = when (track.structure.phraseLenBars) {
         4, 8, 16 -> track.structure.phraseLenBars
         else -> 8

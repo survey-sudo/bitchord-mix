@@ -43,7 +43,9 @@ class StructuralNativeHandoverTest {
                 preferNoStemVariant = true)
             val stats = ClubEnginePlanner.SearchStats()
             val pool = ClubEnginePlanner.generateCandidates(request, BuiltInRecipeCatalog.entries, searchStats = stats)
-            val structural = pool.candidates.filter { it.recipeParams["structuralPhraseExchange"] == 1.0 }
+            val structural = pool.candidates.filter {
+                it.recipeParams["structuralPhraseExchange"] == 1.0 && it.recipeParams["pickupToBuild"] != 1.0
+            }
             assertTrue(structural.size >= 2, pool.refusalDetail)
             assertTrue(structural.any { it.frozenEntryMs == b.silentIntroEndMs }, "the opening is not replaced by a later cue")
             assertTrue(structural.map { it.frozenExitMs to it.frozenEntryMs }.distinct().size >= 2)
@@ -122,7 +124,9 @@ class StructuralNativeHandoverTest {
 
     private fun structuralPool(a: TrackAnalysisV3, b: TrackAnalysisV3) = ClubEnginePlanner.generateCandidates(
         PlannerRequest(1, a, b, djLevel = DjLevel.CLUB, positionMs = 0, preferNoStemVariant = true),
-        BuiltInRecipeCatalog.entries).candidates.filter { it.recipeParams["structuralPhraseExchange"] == 1.0 }
+        BuiltInRecipeCatalog.entries).candidates.filter {
+            it.recipeParams["structuralPhraseExchange"] == 1.0 && it.recipeParams["pickupToBuild"] != 1.0
+        }
 
     @Test
     fun unmatchedDecksWithoutSparseEvidenceOnlyRiseOverTheLastBar() {
