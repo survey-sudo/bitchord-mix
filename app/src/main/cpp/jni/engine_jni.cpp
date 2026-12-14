@@ -46,6 +46,8 @@ std::string text(JNIEnv* env, jstring value) {
 }
 // Frames a tape must already cover before the engine starts playing from it: half a second.
 constexpr int64_t kPrebufferFrames = 24000;
+// The renderer runs up to a full ring ahead of the playhead: the decode watermark must already cover that.
+static_assert(kPrebufferFrames >= OutputRing::kFrames, "tape prebuffer must cover the render-ahead ring");
 
 // Opens a tape that may still be decoding. [needFrames] is how much of it must be decoded already;
 // a tape shorter than that only has to be complete. Zero asks for nothing beyond a valid mapping:
@@ -60,6 +62,8 @@ std::shared_ptr<TapeSource> tape(JNIEnv* env, jstring path, int64_t needFrames =
 }  // namespace
 #define ENGINE(name) Java_com_music_bitchord_playback_engine_NativeEngine_##name
 extern "C" {
+// The render ring's depth in frames: the AudioTrack buffer and the writer's retained-audio window are sized from it.
+JNIEXPORT jint JNICALL ENGINE(ringFrames)(JNIEnv*, jobject) { return OutputRing::kFrames; }
 JNIEXPORT jlong JNICALL ENGINE(create)(JNIEnv*, jobject) {
   try { return reinterpret_cast<jlong>(new Stream()); } catch (...) { return 0; }
 }

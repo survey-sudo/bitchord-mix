@@ -1,0 +1,47 @@
+package com.music.bitchord.playback.engine
+
+/**
+ * Sizes for the AudioTrack the engine writes to. The device format is fixed: 48 kHz, stereo, float.
+ *
+ * The device buffer is the only thing that rides out a late writer thread, so it holds the whole native render
+ * ring (see `OutputRing::kFrames`): every frame the renderer has produced past the playhead can already be
+ * inside the device. A 100 ms buffer, the platform's minimum for the deep-buffer output, drained whenever the
+ * writer or the audio server was held up for longer than that, and a screen-off phone does hold threads up.
+ */
+internal object OutputBuffering {
+    private const val RATE = 48_000
+    private const val FRAME_BYTES = 8
+
+    /** AudioTrack.Builder only places a plain track on the deep-buffer output when asked for at least this much. */
+    const val DEEP_BUFFER_MIN_FRAMES = RATE / 10
+
+    /** The buffer to request: all of the render ring, never under the deep-buffer threshold or the platform minimum. */
+    fun deviceBufferBytes(ringFrames: Int, platformMinBytes: Int): Int =
+        maxOf(maxOf(ringFrames, DEEP_BUFFER_MIN_FRAMES) * FRAME_BYTES, platformMinBytes)
+
+    /** Post-DSP samples kept for a route rewrite: everything queued but not yet heard, which is at most one ring. */
+    fun retainedFloats(ringFrames: Int): Int = ringFrames * 2
+}
+
+/**
+ * Underruns heard on the engine's AudioTrack. The track outlives its writer thread (a seek or skip starts a new
+ * writer on the same track), and [android.media.AudioTrack.getUnderrunCount] counts since the track was created,
+ * so the baseline belongs here and not to the writer loop: a restarted writer must not count the track's earlier
+ * underruns again. A rebuilt track starts again from zero.
+ */
+internal class UnderrunLedger {
+    @Volatile var total = 0
+        private set
+    private var seen = 0
+
+    /** [deviceCount] is the track's cumulative count; returns how many underruns are new since the last call. */
+    fun observe(deviceCount: Int): Int {
+        val fresh = (deviceCount - seen).coerceAtLeast(0)
+        seen = deviceCount
+        total += fresh
+        return fresh
+    }
+
+    /** A new AudioTrack replaced the old one; its count starts at zero. */
+    fun newDevice() { seen = 0 }
+}

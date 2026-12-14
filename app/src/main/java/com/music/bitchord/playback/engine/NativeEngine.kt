@@ -2,6 +2,8 @@ package com.music.bitchord.playback.engine
 
 internal object NativeEngine {
     init { System.loadLibrary("bitchord_loopmix") }
+    /** Frames the renderer may run ahead of the playhead (the native ring depth, 48 kHz). */
+    external fun ringFrames(): Int
     external fun create(): Long
     external fun destroy(handle: Long)
     external fun evict(path: String): Boolean

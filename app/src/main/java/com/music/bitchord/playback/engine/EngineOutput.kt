@@ -15,6 +15,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.os.Process
+import android.os.SystemClock
 import androidx.media3.common.Player
 import com.music.bitchord.playback.audio.AudioBlock
 import com.music.bitchord.playback.audio.DspChain
@@ -111,6 +112,9 @@ internal class EngineOutput(
             runCatching { track?.setPreferredDevice(value) }
         }
     val handle = NativeEngine.create().also { check(it != 0L) }
+    /** How far the renderer may run ahead of the playhead; the device buffer and the retained window hold all of it. */
+    private val ringFrames = NativeEngine.ringFrames()
+    private val ledger = UnderrunLedger()
     @Volatile var playing = false
         set(value) {
             field = value
@@ -123,7 +127,14 @@ internal class EngineOutput(
         private set
     @Volatile var incoming = -1L
         private set
-    @Volatile var underruns = 0
+    /** Underruns of the engine's AudioTrack, counted once however many writer threads have come and gone. */
+    val underruns: Int get() = ledger.total
+    /** What the writer saw the last time it found a new underrun: ms since its previous pass, and ms of audio the
+     * device was holding at that pass. A gap longer than the fill means the writer was held up; a short gap with
+     * audio in the device means the audio server or HAL was; no fill at all means the renderer had nothing to give. */
+    @Volatile var underrunGapMs = -1L
+        private set
+    @Volatile var underrunFillMs = -1L
         private set
     @Volatile var routes = 0
         private set
@@ -170,10 +181,15 @@ internal class EngineOutput(
         return AudioTrack.Builder().setAudioAttributes(EngineFocus.attributes)
             .apply { if (sessionId > 0) setSessionId(sessionId) }
             .setAudioFormat(AudioFormat.Builder().setEncoding(format).setSampleRate(48000).setChannelMask(mask).build())
-            .setBufferSizeInBytes(maxOf(38400, AudioTrack.getMinBufferSize(48000, mask, format)))
+            .setBufferSizeInBytes(OutputBuffering.deviceBufferBytes(ringFrames, AudioTrack.getMinBufferSize(48000, mask, format)))
+            // Playback, not a call or a game: the deep-buffer output with its long mixer period, never the fast mixer.
+            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_POWER_SAVING)
             .setTransferMode(AudioTrack.MODE_STREAM).build().also {
+                ledger.newDevice()
                 preferred?.let { device -> it.setPreferredDevice(device) }
                 it.addOnRoutingChangedListener(route, Handler(Looper.getMainLooper()))
+                android.util.Log.i("BitChordEngine", "track buffer=${it.bufferSizeInFrames} capacity=${it.bufferCapacityInFrames} " +
+                    "ring=$ringFrames")
             }
     }
 
@@ -182,7 +198,7 @@ internal class EngineOutput(
         val block = AudioBlock(2, 480)
         // Retain post-DSP samples as well: a route replacement must not run the
         // EQ or spatial history twice over frames that were queued but not heard.
-        val pending = FloatArray(14400 * 2)
+        val pending = FloatArray(OutputBuffering.retainedFloats(ringFrames))
         var device = checkNotNull(track)
         var base = start
         var cursor = start
@@ -193,8 +209,10 @@ internal class EngineOutput(
         var primed = false
         var gain = -1f
         var routedId = 0
-        var drops = 0
         var dead = false
+        // For the underrun report: when this pass began, and how much audio the device held after the last one.
+        var passNs = SystemClock.elapsedRealtimeNanos()
+        var previousFill = 0L
         // Publish what the device has actually played. Everything that maps the playback head to a
         // source position (skips, seeks, route rewrites, the next handover) reads what this stored.
         fun account() {
@@ -214,11 +232,16 @@ internal class EngineOutput(
         }
         while (!stopping) {
             com.music.bitchord.playback.DevelopmentHooks.checkWriter(sessionId)
+            val nowNs = SystemClock.elapsedRealtimeNanos()
+            val gapMs = (nowNs - passNs) / 1_000_000L
+            passNs = nowNs
             if (running && !playing && !dead) { device.pause(); running = false }
             account()
-            val count = device.underrunCount
-            if (count > drops) underruns += count - drops
-            drops = count
+            if (ledger.observe(device.underrunCount) > 0) {
+                underrunGapMs = gapMs
+                underrunFillMs = previousFill / 48
+            }
+            previousFill = cursor - head
             if (dead || changed.getAndSet(false)) {
                 val id = device.routedDevice?.id ?: 0
                 if (dead || (routedId != 0 && id != 0 && id != routedId)) {
@@ -230,7 +253,6 @@ internal class EngineOutput(
                     base = head
                     cursor = head
                     last = 0
-                    drops = 0
                     running = false
                     primed = false
                     gain = -1f

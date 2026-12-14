@@ -6,9 +6,16 @@
 namespace bitchord::loopmix {
 // Single producer (render), single consumer (AudioTrack). Only the playback head
 // releases PCM; the write cursor can be rewound to it after a route change.
+//
+// kFrames is how far the renderer may run ahead of what the speaker has played, and so the longest stall of
+// either the renderer or the AudioTrack writer that the output rides out (the writer hands the whole ring to
+// a device buffer at least this big). It must not exceed kPrebufferFrames in engine_jni.cpp (static_assert
+// there): a tape is only started once it is decoded that far past the start, so a ring this deep never
+// reads past the decode watermark on a tape that is still being written.
 class OutputRing {
  public:
-  static constexpr int kFrames = 14400, kBlock = 480, kSkip = 2880, kSeek = 1440;
+  static constexpr int kFrames = 24000, kBlock = 480, kSkip = 2880, kSeek = 1440;
+  static_assert(kFrames % kBlock == 0, "the ring holds whole render blocks");
   ContinuousEngine engine;
   std::atomic<int64_t> played{0}, ready{0};
   std::atomic<bool> stop{false};

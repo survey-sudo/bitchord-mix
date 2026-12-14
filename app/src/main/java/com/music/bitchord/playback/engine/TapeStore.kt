@@ -109,6 +109,7 @@ internal class TapeStore(cache: File, private val analyzer: TrackAnalyzer) {
                     throw TapeOverflowException()
                 }
                 written += n
+                // Keep equal to kPrebufferFrames (engine_jni.cpp), which must cover the native render-ahead ring.
                 if (!published && ready != null && written - startFrame >= 24000 && !decodeAbort()) {
                     published = true
                     ready(Tape(id, path, asset, maxOf(expected, written), copy.key, tapeInput.sourceHash, tapeInput.canonical))

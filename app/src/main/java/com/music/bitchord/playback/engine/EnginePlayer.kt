@@ -242,7 +242,10 @@ internal class EnginePlayer(
                 for ((data, info) in records.first) onEvent(data, info)
                 // A slow call is only a risk when it eats the render-ahead: lead_ms is the headroom left.
                 if (records.second > 0) log("RENDER_LATE", "ms=${records.second} lead_ms=$lastLead")
-                if (out.underruns != lastDrops) { lastDrops = out.underruns; log("UNDERRUN", "count=$lastDrops") }
+                if (out.underruns != lastDrops) {
+                    lastDrops = out.underruns
+                    log("UNDERRUN", "count=$lastDrops writerGapMs=${out.underrunGapMs} deviceFillMs=${out.underrunFillMs} leadMs=$lastLead")
+                }
                 if (out.routes != lastRoutes) { lastRoutes = out.routes; log("ROUTE_REWRITE", "count=$lastRoutes") }
                 boundary?.takeIf { out.head >= it[1] + LATENCY }?.let { cross(it) }
             }
