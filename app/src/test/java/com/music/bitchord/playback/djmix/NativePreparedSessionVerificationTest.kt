@@ -87,6 +87,22 @@ class NativePreparedSessionVerificationTest {
         assertEquals("floor-native", selected.pathHint)
     }
 
+    @Test fun coldUpgradeWaitsOnlyForDecksNeededByTheRankedPlacement() {
+        val dry = requireNotNull(pair().transitionPlanV1).copy(requiredStems = emptySet(), isFloor = false)
+        fun windows(vararg decks: DeckTarget): Pair<Pair<Double, Double>?, Pair<Double, Double>?> {
+            val hint = CandidateScoreSummary("candidate", "Mix", 1.0, exitMs = 140_000, entryMs = 8_000,
+                overlapMs = 16_000, needsStems = true, stemsReady = false, requiredStemDecks = decks.toSet())
+            val plan = dry.copy(candidateEvidence = CandidateEvidence(assumed = listOf(hint)))
+            return requireNotNull(EngineStemTarget.from(plan, dryVariant = false)).estimatedWindows(180.0, 180.0)
+        }
+        val both = windows(DeckTarget.OUT, DeckTarget.IN)
+        assertNotNull(both.first)
+        assertNotNull(both.second)
+        assertEquals(both.first to null, windows(DeckTarget.OUT))
+        assertEquals(null to both.second, windows(DeckTarget.IN))
+        assertEquals(both, windows()) // Legacy evidence lacked a deck list.
+    }
+
     @Test fun lateStemVariantKeepsTheArmedIdentityAndRequiresEveryAttachment() {
         val vocals = DeckStemRequirement(DeckTarget.OUT, StemKind.VOCALS)
         val drums = DeckStemRequirement(DeckTarget.IN, StemKind.DRUMS)

@@ -73,6 +73,7 @@ class ExecutableRankingTest {
         assertTrue(evidence.assumed.any { it.needsStems }, "the assumed pool still shows the stem move that could not play")
         assertTrue(evidence.executable.none { it.needsStems })
         assertTrue(evidence.assumed.first { it.needsStems }.stemsReady == false)
+        assertEquals(bed.requiredStems.map { it.deck }.toSet(), evidence.assumed.first { it.needsStems }.requiredStemDecks)
         assertNotNull(evidence.bestStemless)
         assertTrue(evidence.assumed.all { it.parts.isNotEmpty() && it.parts.values.all(Double::isFinite) })
         assertTrue(evidence.executable.size <= 3)

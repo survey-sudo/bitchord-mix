@@ -670,14 +670,8 @@ internal class EnginePlayer(
         val cutoff = hint.deadlineMs()
         fun expired() = generation != gen || committed || out.source / 48 >= cutoff
         if (expired()) return
-        fun bounds(startMs: Long, duration: Double): Pair<Double, Double> {
-            val start = startMs / 1000.0
-            val span = StemWindowPlanner.exactStemWindow(0.0, duration, start, start + hint.overlapMs / 1000.0)
-            // Evidence is in mix time. Allow for tempo interpolation; exact source knots are
-            // checked again by the regular planner, not inferred from this estimate.
-            return maxOf(0.0, span.first - 2.0) to minOf(duration, span.second + 2.0)
-        }
-        log("STEM_TARGET", "recipe=${hint.recipeId} exit=${hint.exitMs} cue=${hint.entryMs} samePlan=${hint.samePlan}")
+        log("STEM_TARGET", "recipe=${hint.recipeId} exit=${hint.exitMs} cue=${hint.entryMs} samePlan=${hint.samePlan} " +
+            "decks=${hint.requiredStemDecks.joinToString(",")}")
         scope.launch {
             try {
                 val targeted = withContext(Dispatchers.Default) {
@@ -685,7 +679,7 @@ internal class EnginePlayer(
                         if (frozen.outPcmVersion != a.asset || frozen.inPcmVersion != b.asset ||
                             frozen.outRegion?.assetVersion != a.asset || frozen.inRegion?.assetVersion != b.asset) return@withContext false
                         StemWindowPlanner.frozenStemWindows(frozen) ?: return@withContext false
-                    } else bounds(hint.exitMs, a.seconds) to bounds(hint.entryMs, b.seconds)
+                    } else hint.estimatedWindows(a.seconds, b.seconds)
                     analyzer.prepareEngineStems(a, b, outgoing, incoming) { !expired() }
                     true
                 }

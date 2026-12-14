@@ -53,6 +53,8 @@ data class CandidateScoreSummary(
     /** Whether those stems were in hand when ranked; null when readiness was never consulted. */
     val stemsReady: Boolean? = null,
     val personalization: PersonalizationDecision = PersonalizationDecision(),
+    /** Decks to separate for this placement. Older evidence has no deck information. */
+    val requiredStemDecks: Set<DeckTarget> = emptySet(),
 )
 
 /**

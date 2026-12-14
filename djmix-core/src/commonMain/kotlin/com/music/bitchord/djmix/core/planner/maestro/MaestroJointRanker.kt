@@ -301,6 +301,7 @@ internal object MaestroJointRanker {
         overlapMs = plan.overlapDurationMs,
         needsStems = needsStems(plan),
         stemsReady = if (needsStems(plan)) stemsReady else null,
+        requiredStemDecks = plan.requiredStems.map { it.deck }.toSet(),
     )
 
     /** Every admitted candidate with its score, best first (no variety filter). */
