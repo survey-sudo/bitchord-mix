@@ -1,6 +1,8 @@
 package com.music.bitchord.playback.engine
 
 import android.content.Context
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.os.Looper
 import android.os.SystemClock
 import androidx.annotation.OptIn
@@ -126,8 +128,11 @@ internal class EnginePlayer(
     private val loudness: (String) -> Float,
     private val enabled: () -> Boolean,
     /** Hand playback back to ExoPlayer at (index, positionMs). The id, if any, is an item whose tape
-     * could not be produced, so the service stops offering it to the engine. */
-    private val fallback: (Int, Long, String?) -> Unit,
+     * could not be produced, so the service stops offering it to the engine. [failure] is true when the
+     * engine itself broke (no active tape, output error), false for an ordinary boundary hand-back
+     * (the next track has no tape, the queue ended, a setting the engine cannot honour was turned on);
+     * the service counts failures and stops offering the engine after a cluster of them. */
+    private val fallback: (Int, Long, String?, Boolean) -> Unit,
     /** The process-wide mix generation counter. The engine draws its generations from it so a retained
      * engine mix is always newer than anything the legacy executor retained before the engine took over. */
     private val nextGeneration: (() -> Long)? = null,
@@ -143,8 +148,10 @@ internal class EnginePlayer(
     private var intentReason = Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST
     private var targetMs = 0L
     private var positionEvent: Int? = null
-    private val focus = EngineFocus(context) { ready ->
-        intentReason = Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS
+    /** The ducking factor a "may duck" focus request asked for (1 = none); multiplies the listener's volume. */
+    private var ducking = 1f
+    private val focus = EngineFocus(context, duck = { factor -> ducking = factor; output?.volume = gain * ducking }) { ready, reason ->
+        intentReason = reason
         play = ready
         syncPlay()
         invalidateState()
@@ -258,6 +265,15 @@ internal class EnginePlayer(
      * holds the session's foreground state, so a refusal leaves playback where it was. */
     fun acquireFocus(): Boolean = focus.acquire()
 
+    /** The platform audio session of every AudioTrack the engine opens: what a system equalizer or an
+     * OEM sound-effect app attaches to, and what the service advertises while the engine plays. */
+    val audioSessionId: Int = context.getSystemService(AudioManager::class.java)
+        .generateAudioSessionId().takeIf { it > 0 } ?: 0
+
+    /** The output the listener picked (or the preferred USB DAC); null follows the system. Main thread. */
+    fun setPreferredDevice(device: AudioDeviceInfo?) { preferredDevice = device; output?.preferred = device }
+    private var preferredDevice: AudioDeviceInfo? = null
+
     private fun syncPlay() {
         // Asked for at play time, as ExoPlayer does, not once the tape is ready: by then the app
         // may no longer be allowed to ask. A refusal is reported as the pause it is.
@@ -320,6 +336,13 @@ internal class EnginePlayer(
     suspend fun captureTo(file: File): Long = withContext(Dispatchers.Main.immediate) {
         val start = since
         withContext(serial) { output?.capture(file, start) ?: -1L }
+    }
+
+    /** [captureTo] as a playable IEEE-float WAV, for the flag bundle's `mix_capture.wav` (the last ~29 s
+     * before the user DSP chain, ending at what the speaker has played when the flag was raised). */
+    suspend fun captureWavTo(file: File): Long = withContext(Dispatchers.Main.immediate) {
+        val start = since
+        withContext(serial) { output?.capture(file, start, wav = true) ?: -1L }
     }
 
     private fun matchesAnalysis(tape: Tape): Boolean =
@@ -401,26 +424,26 @@ internal class EnginePlayer(
             completed.invokeOnCompletion { cause -> if (cause != null) playable.complete(null) }
             val tape = playable.await()
             if (epoch != token) return@launch
-            if (tape == null) { holding = false; log("TAPE_STARVED", "active"); fallback(index, targetMs, entry.item.mediaId); return@launch }
+            if (tape == null) { holding = false; log("TAPE_STARVED", "active"); fallback(index, targetMs, entry.item.mediaId, true); return@launch }
             val frame = requested.coerceAtMost(tape.frames)
             val start = runCatching {
                 withContext(serial) {
                     if (epoch != token) return@withContext -1L
-                    val out = output ?: EngineOutput(dsp) { error ->
+                    val out = output ?: EngineOutput(dsp, preferredDevice, audioSessionId) { error ->
                         // The writer thread is gone, so pausing would leave a zombie player.
-                        scope.launch { log("ENGINE_ERROR", error.toString()); fallback(index, position(), null) }
+                        scope.launch { log("ENGINE_ERROR", error.toString()); fallback(index, position(), null, true) }
                     }.also { output = it }
                     out.move(tape, frame, skip, loudness(entry.item.mediaId))
                 }
             }.getOrElse { log("ENGINE_ERROR", it.toString()); -1L }
             if (epoch != token) return@launch
-            if (start < 0) { holding = false; fallback(index, targetMs, entry.item.mediaId); return@launch }
+            if (start < 0) { holding = false; fallback(index, targetMs, entry.item.mediaId, true); return@launch }
             entry.frames = tape.frames
             base = start - frame
             since = start
             holding = false
             state = Player.STATE_READY
-            output?.volume = gain
+            output?.volume = gain * ducking
             syncPlay()
             invalidateState()
             log(if (skip) "USER_SKIP" else "USER_SEEK", "source=$frame")
@@ -430,7 +453,7 @@ internal class EnginePlayer(
             if (epoch != token) return@launch
             if (finalTape == null) {
                 log("TAPE_STARVED", "decode failed after start")
-                fallback(index, position(), entry.item.mediaId)
+                fallback(index, position(), entry.item.mediaId, true)
                 return@launch
             }
             active = finalTape
@@ -622,7 +645,7 @@ internal class EnginePlayer(
         if (handover) anchor?.takeIf { armed || committed }?.let { controller.enginePreparer()?.completeEngineMix(it.planId, it.generation) }
         if (b == null || v[0] == 8L || !enabled()) {
             output?.playing = false
-            fallback(next, if (handover) v[7] / 48 else 0, items.getOrNull(next)?.item?.mediaId.takeIf { enabled() })
+            fallback(next, if (handover) v[7] / 48 else 0, items.getOrNull(next)?.item?.mediaId.takeIf { enabled() }, false)
             return
         }
         committed = false
@@ -662,7 +685,7 @@ internal class EnginePlayer(
     }
     override fun handleSetVolume(volume: Float): ListenableFuture<*> {
         gain = volume
-        output?.volume = volume
+        output?.volume = volume * ducking
         return done()
     }
     override fun handleSetRepeatMode(repeatMode: Int): ListenableFuture<*> {

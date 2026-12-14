@@ -668,9 +668,33 @@ class PlaybackService : MediaLibraryService() {
     private var engine: EnginePlayer? = null
     private var engineDsp: DspChain? = null
     private val activePlayer: Player? get() = engine ?: player
-    // Bit-perfect and USB-direct modes bypass the mixer's own output path (spec §2.6).
-    private fun wantsEngine() = DevOverrides.engineAutomix && AppSettings.smartFadeEnabled.value &&
-        AppSettings.bitPerfectMode.value == BitPerfectMode.OFF
+    /** The remote `flags.json` or Developer-sheet `engine` kill switch. Read at every boundary, never cached. */
+    private fun engineKilled() = processDjmixServices?.flagsSnapshot()?.isEngineKilled() == true
+
+    /**
+     * The settings the engine cannot honour. It plays at unity speed, leaves silences alone and bypasses
+     * the bit-perfect sinks, so each of those keeps playback on ExoPlayer (spec §2.6). The engine asks
+     * this at every boundary; a user who changes one mid-queue is handed back at the next track change.
+     */
+    private fun wantsEngine() = DevOverrides.engineAutomix && !engineKilled() && AppSettings.smartFadeEnabled.value &&
+        AppSettings.bitPerfectMode.value == BitPerfectMode.OFF &&
+        AppSettings.playbackSpeed.value == 1f && !AppSettings.skipSilence.value && !engineBreakerOpen()
+
+    /** Engine failures after entry, newest last (uptime ms). Main thread only. */
+    private val engineFailures = ArrayDeque<Long>()
+
+    /**
+     * A device whose engine cannot start (AudioTrack refused, tape decode failing every track) would
+     * otherwise flip ExoPlayer -> engine -> ExoPlayer, with a gap and a re-prepare, at every track.
+     * After [ENGINE_BREAKER_FAILURES] failures within [ENGINE_BREAKER_WINDOW_MS] the engine is declined
+     * (verdict `engine_faulted`) until the oldest of them ages out of the window; meanwhile the legacy
+     * path plays exactly as it did before the engine existed.
+     */
+    private fun engineBreakerOpen(): Boolean {
+        val now = SystemClock.uptimeMillis()
+        while (engineFailures.isNotEmpty() && now - engineFailures.first() > ENGINE_BREAKER_WINDOW_MS) engineFailures.removeFirst()
+        return engineFailures.size >= ENGINE_BREAKER_FAILURES
+    }
 
     /** Items whose tape could not be produced after the engine took them (bounded, main thread only). */
     private val engineRefused = LinkedHashSet<String>()
@@ -691,8 +715,9 @@ class PlaybackService : MediaLibraryService() {
      * every verdict is logged and exported through `engine status`.
      */
     private fun enterEngineAtBoundary(exo: ExoPlayer, item: MediaItem) {
-        // Flag off: no state, no log, no telemetry — exactly the pre-engine behaviour.
-        if (!DevOverrides.engineAutomix) return
+        // A debug build that opted out, or AutoMix off: no state, no log, no telemetry. Plain playback
+        // (and the plain gapless/crossfade settings) is ExoPlayer's, exactly as before the engine existed.
+        if (!DevOverrides.engineAutomix || !AppSettings.smartFadeEnabled.value) return
         engineEntryJob?.cancel()
         mainHandler.removeCallbacksAndMessages(engineEntryToken)
         val target = EngineEntryTarget(item.mediaId, exo.currentMediaItemIndex,
@@ -705,7 +730,11 @@ class PlaybackService : MediaLibraryService() {
         val controller = crossfade
         return engineEntryVerdict(EngineEntryState(
             flagOn = DevOverrides.engineAutomix,
+            killSwitch = engineKilled(),
             automixOn = AppSettings.smartFadeEnabled.value,
+            speedUnity = AppSettings.playbackSpeed.value == 1f,
+            skipSilenceOff = !AppSettings.skipSilence.value,
+            breakerOpen = engineBreakerOpen(),
             bitPerfectOff = AppSettings.bitPerfectMode.value == BitPerfectMode.OFF,
             engineActive = engine != null,
             refusedEarlier = target.mediaId in engineRefused,
@@ -780,6 +809,7 @@ class PlaybackService : MediaLibraryService() {
             return false
         }
         engineDsp = dsp
+        audioManager?.let { next.setPreferredDevice(preferredOutputDevice(it)) }
         applyEqualizer()
         applySpatialAudioEnabled()
         upgradeJob?.cancel()
@@ -791,6 +821,10 @@ class PlaybackService : MediaLibraryService() {
         closeAudioEffectSession()
         engine = next
         DevOverrides.engine = java.lang.ref.WeakReference(next)
+        // System equalizers and the Equalizer/Output screens follow the AudioTrack that is sounding.
+        if (next.audioSessionId > 0) AppSettings.audioSessionId.value = next.audioSessionId
+        // The engine renders the mix itself, so a Flag raised while it plays takes its audio from the engine.
+        processDjmixServices?.engineAudioCapture = { file -> next.captureWavTo(file) }
         next.repeatMode = exo.repeatMode
         next.volume = exo.volume
         next.setMediaItems(queue, index, position)
@@ -807,9 +841,23 @@ class PlaybackService : MediaLibraryService() {
     /** The idle ExoPlayer should never be mid-crossfade while the engine owns playback. If it is,
      * wait for the controller to settle rather than swap the session under it, and never throw
      * from the engine's coroutine. After the bound the hand-back goes ahead: silence is worse. */
-    private fun returnToExo(index: Int, position: Long, refused: String?) {
-        DevOverrides.engineEntry = "returned_to_exo index=$index positionMs=$position refused=${refused ?: "none"}"
+    private fun returnToExo(index: Int, position: Long, refused: String?, failure: Boolean) {
+        val why = when {
+            failure -> "engine_failure"
+            !wantsEngine() -> "engine_not_wanted(${if (engineKilled()) "kill_switch" else if (engineBreakerOpen()) "engine_faulted" else "setting"})"
+            refused != null -> "next_tape_unavailable"
+            else -> "queue_end_or_no_incoming"
+        }
+        DevOverrides.engineEntry = "returned_to_exo reason=$why index=$index positionMs=$position refused=${refused ?: "none"}"
         android.util.Log.i("BitChordEngine", "entry ${DevOverrides.engineEntry}")
+        scope.launch(Dispatchers.IO) {
+            processDjmixServices?.telemetryWriter?.emit(TelemetryEventType.MIX_TIMING,
+                state = "ENGINE_RETURNED_TO_EXO", outId = refused.orEmpty(), detail = DevOverrides.engineEntry)
+        }
+        if (failure) {
+            engineFailures.addLast(SystemClock.uptimeMillis())
+            while (engineFailures.size > ENGINE_BREAKER_FAILURES) engineFailures.removeFirst()
+        }
         if (refused != null) {
             engineRefused.add(refused)
             if (engineRefused.size > ENGINE_REFUSED_MAX) engineRefused.remove(engineRefused.first())
@@ -840,6 +888,9 @@ class PlaybackService : MediaLibraryService() {
         engine = null
         engineDsp = null
         DevOverrides.engine = null
+        closeAudioEffectSession()
+        AppSettings.audioSessionId.value = exo.audioSessionId
+        processDjmixServices?.engineAudioCapture = null
         exo.addListener(playbackListener)
         exo.addAnalyticsListener(formatListener)
         switchSessionPlayer(exo, controller)
@@ -851,6 +902,9 @@ class PlaybackService : MediaLibraryService() {
         } else controller.onTrackChanged()
         exo.prepare()
         exo.playWhenReady = play
+        // Output changes made while the engine owned the audio (device, precision, route) were applied to
+        // the engine's own track or skipped for ExoPlayer; judge them again now that ExoPlayer is back.
+        requestOutputReconfiguration()
     }
 
     /**
@@ -1294,7 +1348,8 @@ class PlaybackService : MediaLibraryService() {
     private val playbackListener = object : Player.Listener {
         override fun onEvents(player: Player, events: Player.Events) {
             val activePlayer = this@PlaybackService.activePlayer ?: return
-            if (player === activePlayer && activePlayer is ExoPlayer) updateAudioEffectSession(activePlayer)
+            if (player === activePlayer && activePlayer is ExoPlayer) updateAudioEffectSession(activePlayer, activePlayer.audioSessionId)
+            if (player === activePlayer && activePlayer is EnginePlayer) updateAudioEffectSession(activePlayer, activePlayer.audioSessionId)
             if (player === activePlayer) {
                 queueUndoMutationSettled?.complete(Unit)
                 queueUndoRestoreBatch?.takeIf { it.matches(activePlayer) }?.settled?.complete(Unit)
@@ -4952,8 +5007,7 @@ class PlaybackService : MediaLibraryService() {
      * preparing as well as while it is audible, so an effect can attach before
      * the first decoded buffer reaches the output device.
      */
-    private fun updateAudioEffectSession(activePlayer: ExoPlayer) {
-        val sessionId = activePlayer.audioSessionId
+    private fun updateAudioEffectSession(activePlayer: Player, sessionId: Int) {
         val shouldAdvertise = activePlayer.playWhenReady &&
             (activePlayer.playbackState == Player.STATE_BUFFERING ||
                 activePlayer.playbackState == Player.STATE_READY) &&
@@ -8434,10 +8488,11 @@ class PlaybackService : MediaLibraryService() {
      */
     private fun applyOutputRoute() {
         val manager = audioManager ?: return
-        val usb = preferredUsbDevice()
-        val chosen = AudioRouting.infoFor(manager, AudioRouting.selectedId.value)
-        val preferred = chosen ?: usb.takeIf { AppSettings.preferUsbDac.value }
+        val preferred = preferredOutputDevice(manager)
         eachPlayer { it.setPreferredAudioDevice(preferred) }
+        // The engine owns the only live AudioTrack while it plays; the picker and the USB-DAC
+        // preference have to reach it too, or choosing a speaker would silently do nothing.
+        engine?.setPreferredDevice(preferred)
 
         val activeDevice = resolveActiveOutputDevice()
         val routeKind = resolveActiveRouteKind(activeDevice)
@@ -8583,6 +8638,9 @@ class PlaybackService : MediaLibraryService() {
             // Replacing two renderers during a blend would cut one half of it.
             // Wait for the short transition to settle, then swap the engine.
             while (crossfade?.isTransitioning() == true) delay(50)
+            // The engine's AudioTrack is its own (float, 48 kHz, the platform resamples); only the
+            // chosen device can change under it. Nothing to rebuild.
+            if (engine != null) { applyOutputRoute(); return@launch }
             val requestedFloat = shouldEnableFloatOutput()
             if (requestedFloat == configuredFloatOutput && !rebuild) {
                 applyOutputRoute()
@@ -8667,6 +8725,11 @@ class PlaybackService : MediaLibraryService() {
             about = newActive.currentMediaItem?.mediaId,
         )
     }
+
+    /** The output the listener asked for: the picker's choice, else the USB DAC when that is preferred. */
+    private fun preferredOutputDevice(manager: AudioManager): AudioDeviceInfo? =
+        AudioRouting.infoFor(manager, AudioRouting.selectedId.value)
+            ?: preferredUsbDevice().takeIf { AppSettings.preferUsbDac.value }
 
     private fun preferredUsbDevice(): AudioDeviceInfo? = audioManager
         ?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
@@ -9376,6 +9439,7 @@ class PlaybackService : MediaLibraryService() {
         engine?.release()
         engine = null
         engineDsp = null
+        processDjmixServices?.engineAudioCapture = null
         DevOverrides.engine = null
         trackAnalyzer.release()
         loudnessRetryJob?.cancel()
@@ -11292,6 +11356,8 @@ class PlaybackService : MediaLibraryService() {
         const val ENGINE_REFUSED_MAX = 64
         const val ENGINE_ENTRY_WINDOW_MS = 5_000L
         const val ENGINE_ENTRY_RETRY_MS = 100L
+        const val ENGINE_BREAKER_FAILURES = 3
+        const val ENGINE_BREAKER_WINDOW_MS = 10 * 60_000L
 
         /** How often [driveDirectWindow] checks whether the next track's window has opened. */
         const val DIRECT_WINDOW_STEP_MS = 500L

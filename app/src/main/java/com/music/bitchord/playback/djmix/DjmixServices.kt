@@ -438,6 +438,24 @@ class DjmixServices(
         return flagSelectedMixAsync(selected)
     }
 
+    /**
+     * Set by the service while the continuous engine owns playback: writes the engine's last ~29 s of
+     * pre-DSP output to the file as a float WAV and returns its frame count (<= 0: nothing to give).
+     * The engine renders the mix itself, so no LoopMix renderer was ever admitted for capture; this is
+     * the flag bundle's only source of `mix_capture.wav` for an engine mix.
+     */
+    @Volatile var engineAudioCapture: (suspend (File) -> Long)? = null
+
+    private suspend fun captureEngineAudio(): File? {
+        val capture = engineAudioCapture ?: return null
+        val dir = captureDirectory ?: return null
+        return runCatching {
+            check(dir.isDirectory || dir.mkdirs())
+            val file = File(dir, "engine-flag-${UUID.randomUUID()}.wav")
+            if (capture(file) > 0) file else { file.delete(); null }
+        }.onFailure { AnalysisLog.warn("djmix flag: engine capture failed", it) }.getOrNull()
+    }
+
     /** Both real Flag callers pass their exact selected archival context to this process owner. */
     fun flagSelectedMixAsync(selected: RetainedMixContext, pillLabel: String? = null): Deferred<File?> {
         if (closed) return CompletableDeferred<File?>().apply { complete(null) }
@@ -455,13 +473,17 @@ class DjmixServices(
             if (enriched.audioCaptureRef != null && enriched.audioCaptureRef?.isFile != true) enriched = enriched.copy(
                 audioCaptureRef = null, audioCaptureMetadata = null, audioCaptureStatus = "unavailable:file_missing",
             )
-            diagnosticsBundler?.bundle(
-                retainedContext = enriched,
-                flagsSnapshot = selected.flagsSnapshot ?: flagsSnapshot(),
-                tasteSnapshot = selected.tasteSnapshot ?: tasteSnapshot(),
-                telemetry5min = telemetryWriter?.recentLines().orEmpty() + selected.telemetryLines,
-                pillLabel = pillLabel,
-            )
+            val engineAudio = if (enriched.audioCaptureRef == null) captureEngineAudio() else null
+            try {
+                diagnosticsBundler?.bundle(
+                    retainedContext = enriched,
+                    audioCapture = engineAudio,
+                    flagsSnapshot = selected.flagsSnapshot ?: flagsSnapshot(),
+                    tasteSnapshot = selected.tasteSnapshot ?: tasteSnapshot(),
+                    telemetry5min = telemetryWriter?.recentLines().orEmpty() + selected.telemetryLines,
+                    pillLabel = pillLabel,
+                )
+            } finally { engineAudio?.delete() }
         }
         // Also release pins when a cancelled parent prevents LAZY work from ever entering its body.
         work.invokeOnCompletion { if (pinned && identity != null) owner?.unpinSelected(identity) }

@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -14,6 +15,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.os.Process
+import androidx.media3.common.Player
 import com.music.bitchord.playback.audio.AudioBlock
 import com.music.bitchord.playback.audio.DspChain
 import java.io.File
@@ -23,24 +25,42 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.LockSupport
 import kotlin.concurrent.thread
 
-/** Main looper only. A transient focus loss is resumable, explicit pause never is. */
-internal class EngineFocus(private val context: Context, private val change: (Boolean) -> Unit) {
+/** Main looper only. A transient focus loss is resumable, explicit pause never is. [change] gets the new
+ * intent and the Media3 reason a listener would see for it (focus loss, or headphones coming out); [duck]
+ * gets the volume factor a "may duck" request (navigation voice, a notification) asks for, 1 when it ends.
+ * Ducking is the app's job, as with ExoPlayer: the music keeps playing, quieter, rather than stopping. */
+internal class EngineFocus(
+    private val context: Context,
+    private val duck: (Float) -> Unit = {},
+    private val change: (Boolean, Int) -> Unit,
+) {
     private val manager = context.getSystemService(AudioManager::class.java)
     private val wake = context.getSystemService(PowerManager::class.java)
         .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BitChord:AutoMix")
     private var held = false
     private var transient = false
     private val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-        .setAudioAttributes(attributes).setWillPauseWhenDucked(true)
+        .setAudioAttributes(attributes)
         .setOnAudioFocusChangeListener({ event ->
             if (held) when (event) {
-                AudioManager.AUDIOFOCUS_GAIN -> if (transient) { transient = false; change(true) }
-                AudioManager.AUDIOFOCUS_LOSS -> { release(); change(false) }
-                else -> { transient = true; if (wake.isHeld) wake.release(); change(false) }
+                AudioManager.AUDIOFOCUS_GAIN -> {
+                    duck(1f)
+                    if (transient) { transient = false; change(true, Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS) }
+                }
+                AudioManager.AUDIOFOCUS_LOSS -> { release(); change(false, Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS) }
+                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> duck(DUCK_VOLUME)
+                else -> {
+                    transient = true
+                    if (wake.isHeld) wake.release()
+                    change(false, Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS)
+                }
             }
         }, Handler(Looper.getMainLooper())).build()
     private val noisy = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) { release(); change(false) }
+        override fun onReceive(context: Context, intent: Intent) {
+            release()
+            change(false, Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY)
+        }
     }
     fun acquire(): Boolean {
         if (!held) {
@@ -59,11 +79,14 @@ internal class EngineFocus(private val context: Context, private val change: (Bo
         if (!held) return
         held = false
         transient = false
+        duck(1f)
         manager.abandonAudioFocusRequest(request)
         context.unregisterReceiver(noisy)
         if (wake.isHeld) wake.release()
     }
     companion object {
+        /** ExoPlayer's own duck level, so a navigation prompt sounds the same on either path. */
+        const val DUCK_VOLUME = 0.2f
         val attributes: AudioAttributes = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
             .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build()
     }
@@ -71,7 +94,22 @@ internal class EngineFocus(private val context: Context, private val change: (Bo
 
 /** One native producer and one nonblocking writer. Only the serial control worker
  * starts, joins or destroys them. Nothing calls Java from the native render loop. */
-internal class EngineOutput(private val dsp: DspChain, private val failed: (Throwable) -> Unit) {
+internal class EngineOutput(
+    private val dsp: DspChain,
+    /** The output the listener picked (or the preferred USB DAC); null follows the system. */
+    preferredDevice: AudioDeviceInfo?,
+    /** One session id for every AudioTrack this output builds, so a system equalizer or sound-effect app
+     * attached to it survives a route replacement. 0 lets the platform pick (then it is not stable). */
+    private val sessionId: Int,
+    private val failed: (Throwable) -> Unit,
+) {
+    /** Applied to the live AudioTrack at once and to every AudioTrack built after a route replacement. */
+    @Volatile var preferred: AudioDeviceInfo? = preferredDevice
+        set(value) {
+            field = value
+            // A track the writer thread is releasing right now just declines.
+            runCatching { track?.setPreferredDevice(value) }
+        }
     val handle = NativeEngine.create().also { check(it != 0L) }
     @Volatile var playing = false
         set(value) {
@@ -130,9 +168,11 @@ internal class EngineOutput(private val dsp: DspChain, private val failed: (Thro
         val mask = AudioFormat.CHANNEL_OUT_STEREO
         val format = AudioFormat.ENCODING_PCM_FLOAT
         return AudioTrack.Builder().setAudioAttributes(EngineFocus.attributes)
+            .apply { if (sessionId > 0) setSessionId(sessionId) }
             .setAudioFormat(AudioFormat.Builder().setEncoding(format).setSampleRate(48000).setChannelMask(mask).build())
             .setBufferSizeInBytes(maxOf(38400, AudioTrack.getMinBufferSize(48000, mask, format)))
             .setTransferMode(AudioTrack.MODE_STREAM).build().also {
+                preferred?.let { device -> it.setPreferredDevice(device) }
                 it.addOnRoutingChangedListener(route, Handler(Looper.getMainLooper()))
             }
     }
@@ -245,11 +285,14 @@ internal class EngineOutput(private val dsp: DspChain, private val failed: (Thro
         }
     }
 
-    fun capture(file: File, since: Long): Long {
+    /** The last ~29 s the engine rendered before the user DSP chain, as raw f32le 48 kHz stereo, or as an
+     * IEEE-float WAV when [wav] is set (the flag bundle's `mix_capture.wav`). Returns the frame count. */
+    fun capture(file: File, since: Long, wav: Boolean = false): Long {
         val end = minOf(written, head)
         val start = maxOf(since, written - capture.size / 2 + 48000)
         val bytes = ByteBuffer.allocate(8192).order(ByteOrder.LITTLE_ENDIAN)
         file.outputStream().buffered().use { out ->
+            if (wav) out.write(wavHeader((end - start).coerceAtLeast(0)))
             for (sample in start * 2 until end * 2) {
                 bytes.putFloat(capture[(sample % capture.size).toInt()])
                 if (!bytes.hasRemaining()) { out.write(bytes.array()); bytes.clear() }
@@ -257,6 +300,16 @@ internal class EngineOutput(private val dsp: DspChain, private val failed: (Thro
             out.write(bytes.array(), 0, bytes.position())
         }
         return (end - start).coerceAtLeast(0)
+    }
+
+    private fun wavHeader(frames: Long): ByteArray {
+        val data = (frames * 8).toInt()
+        return ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put("RIFF".toByteArray()); putInt(36 + data); put("WAVE".toByteArray())
+            put("fmt ".toByteArray()); putInt(16); putShort(3); putShort(2); putInt(48000); putInt(48000 * 8)
+            putShort(8); putShort(32)
+            put("data".toByteArray()); putInt(data)
+        }.array()
     }
 
     fun halt() {

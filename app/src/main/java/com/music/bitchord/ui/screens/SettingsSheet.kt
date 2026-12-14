@@ -2721,6 +2721,9 @@ fun SettingsScreen(
                 }
             },
             onSafeMode = djmixFlags::setSafeMode,
+            onContinuousEngine = { on ->
+                djmixFlags.setKillSwitch(com.music.bitchord.playback.djmix.diagnostics.FlagsSnapshot.KILL_SWITCH_ENGINE, !on)
+            },
             onDismiss = { showDjmixDeveloper = false },
         )
     }

@@ -72,6 +72,13 @@ data class FlagsSnapshot(
     fun isNpuKilled(): Boolean = isKilled(KILL_SWITCH_NPU_QNN)
 
     /**
+     * True when the continuous AutoMix engine is killed via the `"engine"` switch. The engine
+     * then declines every boundary (the verdict says `kill_switch`) and, if it already owns
+     * playback, hands back to the legacy two-player path at its next track boundary.
+     */
+    fun isEngineKilled(): Boolean = isKilled(KILL_SWITCH_ENGINE)
+
+    /**
      * Effective recipe allow-list check: safe mode allows only [SAFE_MODE_RECIPE_IDS]
      * (`S1`, `S5`) straight blends; otherwise [forceRecipeId] pins the recipe when
      * set (only that id is allowed); otherwise every recipe is allowed.
@@ -114,6 +121,7 @@ data class FlagsSnapshot(
         const val KILL_SWITCH_ANALYSIS: String = "analysis"
         const val KILL_SWITCH_RECIPE_LAB: String = "recipe_lab"
         const val KILL_SWITCH_NPU_QNN: String = "npu_qnn"
+        const val KILL_SWITCH_ENGINE: String = "engine"
         const val KILL_SWITCH_RECIPE_PREFIX: String = "recipe:"
     }
 }

@@ -50,7 +50,7 @@ import com.music.bitchord.playback.smart.NpuRuntime
  * - Mix Energy (Smooth to Wild)
  * - Force recipe (Auto + 26 built-in recipe ids)
  * - Switches: show grid on seekbar, show Inspector Details, Safe mode
- *   (S1/S5 straight blends only)
+ *   (S1/S5 straight blends only), continuous engine (the `engine` kill switch)
  * - Recipe Lab 30 s preview trigger
  * - NPU self-test + backend status ([npuStatusText])
  * - Clear stem cache, Export diagnostics (share the last Flag bundle)
@@ -72,6 +72,7 @@ fun DjmixDeveloperSettingsSheet(
     onClearStemCache: () -> Unit,
     onExportDiagnostics: () -> Unit,
     onSafeMode: (Boolean) -> Unit,
+    onContinuousEngine: (Boolean) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
     autoEnergy: Boolean = false,
@@ -149,6 +150,11 @@ fun DjmixDeveloperSettingsSheet(
                 label = "Safe mode (S1/S5 straight blends only)",
                 checked = flags.safeMode,
                 onCheckedChange = onSafeMode,
+            )
+            DevSwitchRow(
+                label = "Continuous engine plays AutoMix (off = two-player path, from the next track)",
+                checked = !flags.isEngineKilled(),
+                onCheckedChange = onContinuousEngine,
             )
 
             HorizontalDivider()

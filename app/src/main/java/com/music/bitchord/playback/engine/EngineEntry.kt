@@ -2,8 +2,17 @@ package com.music.bitchord.playback.engine
 
 /** What the service sees at the moment it considers handing the queue to the engine. */
 internal data class EngineEntryState(
+    /** False only when a debug build opted out (devctl or `dev_overrides.json`); release is always true. */
     val flagOn: Boolean,
+    /** The remote or developer `engine` kill switch in `DjmixFlags`. */
+    val killSwitch: Boolean,
     val automixOn: Boolean,
+    /** The user's playback speed is 1.0. The engine plays at unity only; any other speed stays on ExoPlayer. */
+    val speedUnity: Boolean,
+    /** Skip-silence is off. The engine plays tapes straight through and cannot honour it. */
+    val skipSilenceOff: Boolean,
+    /** Too many engine failures lately; the service keeps playback on ExoPlayer until they age out of the window. */
+    val breakerOpen: Boolean,
     val bitPerfectOff: Boolean,
     val engineActive: Boolean,
     val refusedEarlier: Boolean,
@@ -28,13 +37,18 @@ internal data class EngineEntryVerdict(val reason: String?, val transient: Boole
 }
 
 /** The one place that decides whether the engine may take playback now, in a fixed order, and says
- * why not. It never allows entry while a legacy crossfade is in flight. */
+ * why not. It never allows entry while a legacy crossfade is in flight. Every refusal leaves playback on
+ * the legacy ExoPlayer path, untouched; the service logs the reason. */
 internal fun engineEntryVerdict(s: EngineEntryState): EngineEntryVerdict {
     fun no(reason: String, transient: Boolean = false) = EngineEntryVerdict(reason, transient)
     return when {
         !s.flagOn -> no("flag_off")
+        s.killSwitch -> no("kill_switch")
         !s.automixOn -> no("automix_off")
         !s.bitPerfectOff -> no("bit_perfect")
+        !s.speedUnity -> no("playback_speed")
+        !s.skipSilenceOff -> no("skip_silence")
+        s.breakerOpen -> no("engine_faulted")
         s.engineActive -> no("engine_active")
         s.refusedEarlier -> no("tape_refused_earlier")
         s.currentMediaId != s.targetMediaId -> no("item_changed(now=${s.currentMediaId})")
