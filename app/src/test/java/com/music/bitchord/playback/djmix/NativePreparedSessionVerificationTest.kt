@@ -3,6 +3,7 @@ package com.music.bitchord.playback.djmix
 import com.music.bitchord.djmix.core.contracts.*
 import com.music.bitchord.djmix.core.machine.*
 import com.music.bitchord.djmix.core.planner.*
+import com.music.bitchord.playback.engine.EngineStemTarget
 import com.music.bitchord.playback.engine.Tape
 import com.music.bitchord.playback.smart.BeatSide
 import com.music.bitchord.playback.smart.TrackAnalysis
@@ -84,6 +85,25 @@ class NativePreparedSessionVerificationTest {
         assertEquals(original.frozenEntryMs, floor.frozenEntryMs)
         assertNotEquals(original.planId, floor.planId)
         assertEquals("floor-native", selected.pathHint)
+    }
+
+    @Test fun lateStemVariantKeepsTheArmedIdentityAndRequiresEveryAttachment() {
+        val vocals = DeckStemRequirement(DeckTarget.OUT, StemKind.VOCALS)
+        val drums = DeckStemRequirement(DeckTarget.IN, StemKind.DRUMS)
+        val dry = requireNotNull(pair().transitionPlanV1).copy(requiredStems = setOf(vocals, drums),
+            attachedStems = emptySet(), candidateEvidence = null)
+        val target = requireNotNull(EngineStemTarget.from(dry, dryVariant = true))
+        assertTrue(target.samePlan)
+        assertEquals(dry.frozenExitMs - MixMachineConfig.DEFAULT.commitLeadMs(dry.barDurationMs), target.deadlineMs())
+        assertFalse(target.accepts(dry))
+        assertFalse(target.accepts(dry.copy(attachedStems = setOf(vocals))))
+        val wet = dry.copy(attachedStems = dry.requiredStems)
+        assertTrue(target.accepts(wet))
+        assertNull(EngineStemTarget.from(wet, dryVariant = false))
+        assertFalse(target.accepts(wet.copy(planId = "other")))
+        assertFalse(target.accepts(wet.copy(generation = dry.generation + 1)))
+        assertFalse(target.accepts(wet.copy(frozenEntryMs = dry.frozenEntryMs + 1)))
+        assertFalse(target.accepts(wet.copy(frozenExitMs = dry.frozenExitMs + 1)))
     }
 
     @Test fun seekReusesOnlyTheSameFuturePlacementAndBuildsFreshExecutionState() {

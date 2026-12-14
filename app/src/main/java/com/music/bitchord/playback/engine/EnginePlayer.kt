@@ -165,9 +165,13 @@ internal class EnginePlayer(
     private val decode = Dispatchers.IO.limitedParallelism(1)
     @Volatile private var epoch = 0L
     @Volatile private var generation = 0L
+    private var afterDryArm: (() -> Unit)? = null
     private var pendingStemMix: PreparedPair? = null
+    private var dryVariant = false
     private fun newGeneration(): Long {
+        afterDryArm = null
         pendingStemMix = null
+        dryVariant = false
         return maxOf(nextGeneration?.invoke() ?: 0L, generation + 1).also { generation = it }
     }
     @Volatile private var output: EngineOutput? = null
@@ -562,6 +566,7 @@ internal class EnginePlayer(
         val seed = anchor
         scope.launch {
             var nextAssets: EngineSeekAssets? = null
+            var dryPair: PreparedPair? = null
             var reused = false
             val (step, selected) = withContext(Dispatchers.Default) {
                 var current = initial
@@ -604,6 +609,7 @@ internal class EnginePlayer(
                                 // Armed: publish it where devctl, flag reports and the inspector read mixes.
                                 frozen?.let {
                                     target = it.transitionPlanV1 ?: target
+                                    if (it.preparedSessionNoStem) dryPair = it
                                     prep.retainEngineMix(it)
                                 }
                                 break
@@ -632,8 +638,16 @@ internal class EnginePlayer(
             anchor = selected
             attempt = step
             preparing = false
-            if (!reused && step == EngineStep.UPGRADE && selected != null) {
-                tryStemUpgrade(request, selected, a, b, out, origin, prior)
+            dryVariant = dryPair != null
+            if (!committed && selected != null && (dryVariant || (!reused && step == EngineStep.UPGRADE))) {
+                val hint = EngineStemTarget.from(selected, dryVariant)
+                if (hint != null && (hint.samePlan || !reused)) {
+                    // arm() only queues the command. With a hot cache the dry receipt can arrive
+                    // after preparation, so consume it before queuing a same-ID replacement.
+                    val frozen = dryPair.takeIf { hint.samePlan }
+                    val start = { tryStemUpgrade(request, selected, hint, frozen, a, b, out, origin, prior) }
+                    if (armed) start() else afterDryArm = start
+                }
             }
             if (step == EngineStep.GAPLESS) {
                 if (restageIfSuperseded(b)) return@launch
@@ -647,15 +661,12 @@ internal class EnginePlayer(
 
     /** The ranker's assumed winner is a prefetch hint, never permission to play it. Keep the
      * working dry renderer installed while the ordinary exact-cache planner and verifier run. */
-    private fun tryStemUpgrade(request: PrepRequest, dry: TransitionPlanV1, a: Tape, b: Tape,
-        out: EngineOutput, origin: Long, prior: TerminalHandoffState?) {
-        if (dry.isFloor || dry.requiredStems.isNotEmpty() || request.preferNoStemVariant || !analyzer.stemsEnabled()) return
-        val hint = dry.candidateEvidence?.assumed?.firstOrNull()?.takeIf {
-            it.needsStems && it.stemsReady == false && it.exitMs >= 0 && it.entryMs >= 0 && it.overlapMs > 0
-        } ?: return
+    private fun tryStemUpgrade(request: PrepRequest, dry: TransitionPlanV1, hint: EngineStemTarget,
+        frozen: PreparedPair?, a: Tape, b: Tape, out: EngineOutput, origin: Long, prior: TerminalHandoffState?) {
+        if (request.preferNoStemVariant || !analyzer.stemsEnabled()) return
         val prep = controller.enginePreparer() ?: return
         val gen = dry.generation
-        val cutoff = MixMachine.fullUpgradeDeadlineMs(dry, dry.copy(frozenExitMs = hint.exitMs))
+        val cutoff = hint.deadlineMs()
         fun expired() = generation != gen || committed || out.source / 48 >= cutoff
         if (expired()) return
         fun bounds(startMs: Long, duration: Double): Pair<Double, Double> {
@@ -665,30 +676,35 @@ internal class EnginePlayer(
             // checked again by the regular planner, not inferred from this estimate.
             return maxOf(0.0, span.first - 2.0) to minOf(duration, span.second + 2.0)
         }
-        val outgoing = bounds(hint.exitMs, a.seconds)
-        val incoming = bounds(hint.entryMs, b.seconds)
-        log("STEM_TARGET", "recipe=${hint.recipeId} exit=${hint.exitMs} cue=${hint.entryMs}")
+        log("STEM_TARGET", "recipe=${hint.recipeId} exit=${hint.exitMs} cue=${hint.entryMs} samePlan=${hint.samePlan}")
         scope.launch {
             try {
-                withContext(Dispatchers.Default) {
+                val targeted = withContext(Dispatchers.Default) {
+                    val (outgoing, incoming) = if (frozen != null) {
+                        if (frozen.outPcmVersion != a.asset || frozen.inPcmVersion != b.asset ||
+                            frozen.outRegion?.assetVersion != a.asset || frozen.inRegion?.assetVersion != b.asset) return@withContext false
+                        StemWindowPlanner.frozenStemWindows(frozen) ?: return@withContext false
+                    } else bounds(hint.exitMs, a.seconds) to bounds(hint.entryMs, b.seconds)
                     analyzer.prepareEngineStems(a, b, outgoing, incoming) { !expired() }
+                    true
                 }
+                if (!targeted) return@launch
                 if (expired() || !armed || anchor !== dry || !analyzer.stemsEnabled()) return@launch
                 val live = controller.engineRequest(this@EnginePlayer)?.copy(machineGeneration = gen, sampleRate = 48000)
                     ?: return@launch
                 if (live.copy(positionSec = request.positionSec) != request) return@launch
                 withContext(Dispatchers.Default) {
                     var built: PreparedPair? = null
-                    val session = prep.engineSession(live, a, b, prior, EngineStep.UPGRADE, null, {},
-                        aborted = ::expired, ready = { built = it }) ?: return@withContext
+                    val session = if (frozen != null) prep.engineStemSession(frozen, ::expired) { built = it }
+                        else prep.engineSession(live, a, b, prior, EngineStep.UPGRADE, null, {},
+                            aborted = ::expired, ready = { built = it })
+                    if (session == null) return@withContext
                     try {
                         val pair = built ?: return@withContext
                         val plan = pair.transitionPlanV1 ?: return@withContext
-                        if (plan.requiredStems.isEmpty() || pair.preparedSessionNoStem ||
-                            !session.attachedRenderStems.containsAll(plan.requiredStems) || plan.planId == dry.planId ||
-                            plan.recipeId != hint.recipeId || plan.frozenExitMs != hint.exitMs ||
-                            plan.frozenEntryMs != hint.entryMs || plan.overlapDurationMs != hint.overlapMs) return@withContext
-                        val deadline = MixMachine.fullUpgradeDeadlineMs(dry, plan)
+                        if (pair.preparedSessionNoStem || !hint.accepts(plan) ||
+                            !session.attachedRenderStems.containsAll(plan.requiredStems)) return@withContext
+                        val deadline = hint.deadlineMs(plan)
                         withContext(Dispatchers.Main.immediate) publish@{
                             if (expired() || !armed || anchor !== dry || !analyzer.stemsEnabled() ||
                                 controller.engineRequest(this@EnginePlayer)?.copy(machineGeneration = gen,
@@ -722,6 +738,7 @@ internal class EnginePlayer(
                 pendingStemMix = null
                 if (name == "SCRIPT_ARMED") {
                     anchor = pair.transitionPlanV1
+                    dryVariant = false
                     seekAssets = null
                     controller.enginePreparer()?.retainEngineMix(pair)
                     log("STEM_UPGRADE_ARMED", "plan=${anchor?.planId} attached=${anchor?.attachedStems?.size}")
@@ -729,11 +746,24 @@ internal class EnginePlayer(
             }
         }
         val attached = anchor?.takeIf { it.generation == v[2] && it.planId == info.substringBefore('|') }?.attachedStems
-        log(name, "fingerprint=$info kind=$attempt attached=${attached?.size ?: "unknown"} origin=${v[3]} horizon=${v[4]} FAC=${v[5]} " +
+        val variant = when {
+            attached == null -> "unknown"
+            dryVariant -> "dry"
+            attached.isNotEmpty() -> "stems"
+            else -> "stemless"
+        }
+        log(name, "fingerprint=$info kind=$attempt variant=$variant attached=${attached?.size ?: "unknown"} origin=${v[3]} horizon=${v[4]} FAC=${v[5]} " +
             "source=${v[6]} terminal=${v.drop(7)}", v[1], v[2].takeIf { it != 0L } ?: generation)
         when (name) {
-            "SCRIPT_ARMED" -> if (v[2] == generation) { armed = true; entryFrame = v[6] }
+            "SCRIPT_ARMED" -> if (v[2] == generation) {
+                armed = true
+                entryFrame = v[6]
+                val start = afterDryArm
+                afterDryArm = null
+                if (anchor?.planId == info.substringBefore('|')) start?.invoke()
+            }
             "SWAP_REFUSED" -> if (v[2] == generation && !committed && !armed) {
+                afterDryArm = null
                 attempt = MixMachine.engineStep(true, null, attempt)
                 plan()
             }

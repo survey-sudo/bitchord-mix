@@ -1847,11 +1847,8 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             }
         }
 
-        /** Attach only complete, aligned cache windows to the admitted geometry. Keep the dry session untouched. */
-        internal fun attachFrozenCache(
-            pair: PreparedPair,
-            lookup: (String, LoopRegion, Int, Collection<StemKind>) -> StemSet?,
-        ): PreparedPair? {
+        /** Prefetch and attachment must use the same frozen source clocks, including release tails. */
+        internal fun frozenStemWindows(pair: PreparedPair): Pair<Pair<Double, Double>?, Pair<Double, Double>?>? {
             val plan = pair.plan ?: return null
             val frozen = pair.transitionPlanV1 ?: return null
             val out = pair.outRegion ?: return null
@@ -1866,6 +1863,21 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                 pair.plannedWindowStartSec, pair.plannedWindowEndSec, pair.entryCueSec,
                 outExtraSec = gracefulStemExtra(pair.frozenRecipe?.name ?: frozen.recipeName, outKinds.isNotEmpty()),
             )
+            return outBounds.takeIf { outKinds.isNotEmpty() } to inBounds.takeIf { inKinds.isNotEmpty() }
+        }
+
+        /** Attach only complete, aligned cache windows to the admitted geometry. Keep the dry session untouched. */
+        internal fun attachFrozenCache(
+            pair: PreparedPair,
+            lookup: (String, LoopRegion, Int, Collection<StemKind>) -> StemSet?,
+        ): PreparedPair? {
+            val frozen = pair.transitionPlanV1 ?: return null
+            val out = pair.outRegion ?: return null
+            val incoming = pair.inRegion ?: return null
+            val rate = pair.sampleRate
+            val outKinds = requiredSharedKinds(frozen.requiredStems, CoreDeckTarget.OUT)
+            val inKinds = requiredSharedKinds(frozen.requiredStems, CoreDeckTarget.IN)
+            val (outBounds, inBounds) = frozenStemWindows(pair) ?: return null
             val a = if (outKinds.isEmpty()) null else loadExactWindow(pair.outId, out, outBounds, rate, outKinds, lookup) ?: return null
             val b = if (inKinds.isEmpty()) null else loadExactWindow(pair.inId, incoming, inBounds, rate, inKinds, lookup) ?: return null
             return pair.copy(

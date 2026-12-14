@@ -2073,6 +2073,18 @@ class PairPreparer(
         return buildEngineSession(prepared, aborted, ready)
     }
 
+    /** Recompile the armed recipe from its own versioned PCM, never from a new selection. */
+    internal fun engineStemSession(dry: PreparedPair, aborted: () -> Boolean, ready: (PreparedPair) -> Unit): LoopMixSession? {
+        val plan = dry.transitionPlanV1 ?: return null
+        if (released || aborted() || !stemsEnabled() || !AutomixV2Choreo.useStems ||
+            !ChoreoCaps.has(capabilities(), ChoreoCaps.STEMS) || PrepThermalGate.shouldPause(thermalStatus()) ||
+            !memorySufficientForShadowUpgrade() || !dry.preparedSessionNoStem || plan.requiredStems.isEmpty()) return null
+        val staged = StemWindowPlanner.attachFrozenCache(dry, ::lookupExactStems) ?: return null
+        return buildEngineSession(staged.copy(useNoStemVariant = false, preparedSessionNoStem = false,
+            canonicalScript = null, variantRevision = dry.variantRevision + 1,
+            transitionPlanV1 = plan.copy(attachedStems = null, acousticVerification = null)), aborted, ready)
+    }
+
     private fun buildEngineSession(prepared: PreparedPair, aborted: () -> Boolean, ready: (PreparedPair) -> Unit): LoopMixSession? {
         val session = sessionManager.buildShadowSession(prepared, prepared.useNoStemVariant, shouldAbort = aborted) ?: return null
         // The engine never publishes to [_state] (that is the legacy executor's), so hand the frozen

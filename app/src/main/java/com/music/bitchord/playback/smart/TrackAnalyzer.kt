@@ -552,15 +552,17 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
     private val liveStemRequests = AtomicLong()
 
     internal suspend fun prepareEngineStems(
-        a: Tape, b: Tape, outBounds: Pair<Double, Double>, inBounds: Pair<Double, Double>,
+        a: Tape, b: Tape, outBounds: Pair<Double, Double>?, inBounds: Pair<Double, Double>?,
         stillWanted: () -> Boolean,
     ) {
         if (!stemsEnabled() || !stillWanted()) return
         fun window(tape: Tape, bounds: Pair<Double, Double>) = PendingStemWindow(
             tape.id, bounds.first, bounds.second, { tape.asset }, { tape.region(bounds) })
+        val windows = listOfNotNull(outBounds?.let { window(a, it) }, inBounds?.let { window(b, it) })
+        if (windows.isEmpty()) return
         liveStemRequests.incrementAndGet()
         try {
-            runStemWindows(a.id, b.id, 48_000, listOf(window(a, outBounds), window(b, inBounds)),
+            runStemWindows(a.id, b.id, 48_000, windows,
                 stemMemoryGeneration.get(), fourStemWanted(background = true), stillWanted, live = true)
         } finally {
             liveStemRequests.decrementAndGet()
