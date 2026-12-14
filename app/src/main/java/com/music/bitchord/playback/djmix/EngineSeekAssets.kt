@@ -30,6 +30,7 @@ internal class EngineSeekAssets private constructor(
         fun capture(request: PrepRequest, a: Tape, b: Tape, pair: PreparedPair): EngineSeekAssets? {
             val plan = pair.transitionPlanV1 ?: return null
             if (request.occurrenceToken == null || request.machineGeneration != pair.generation ||
+                request.outTrack.id != a.id || request.inTrack.id != b.id || pair.sampleRate != request.sampleRate ||
                 plan.generation != pair.generation || plan.outTrackId != a.id || plan.inTrackId != b.id ||
                 pair.outPcmVersion != a.asset || pair.inPcmVersion != b.asset ||
                 pair.outRegion?.assetVersion != a.asset || pair.inRegion?.assetVersion != b.asset) return null
@@ -55,9 +56,10 @@ internal class EngineSeekAssets private constructor(
         val exit = placement.frozenExitMs
         val cue = placement.frozenEntryMs
         val now = maxOf(sourceMs, (request.positionSec * 1000).toLong())
-        if (exit - now < MixMachineConfig.DEFAULT.commitLeadMs(placement.barDurationMs) ||
-            exit < maxOf(request.minExitMs ?: 0, out.minSafeExitMs) || exit >= a.frames / 48 ||
-            cue < maxOf(into.silentIntroEndMs, into.recommendedCueInMs) || cue >= b.frames / 48) return null
+        // The club planner requires minimum lead, not the legacy four-bar READY cutoff.
+        // Integrity floors and opening pickups were already resolved on this exact evidence.
+        if (exit - now < MixMachineConfig.DEFAULT.minCommitLeadMs || exit < (request.minExitMs ?: 0) ||
+            exit >= a.frames / 48 || cue >= b.frames / 48) return null
         val prefix = if (placement.isFloor) "floor" else "plan"
         return placement.copy(generation = gen, planId = "$prefix-$gen-${placement.recipeId}-seek-$exit-$cue")
     }
@@ -80,12 +82,16 @@ internal class EngineSeekAssets private constructor(
         val selected = DefaultTransitionPlanSelector().buildConcreteFromPlanV1(placement, input,
             input.outAnalysis.duration, input.inAnalysis.duration, preview = false) ?: return null
         return PreparedPair(a.id, b.id, djLevel = level, state = PrepState.PREPARED,
+            outTitle = request.outTrack.title, outArtist = request.outTrack.artist,
+            inTitle = request.inTrack.title, inArtist = request.inTrack.artist,
             generation = placement.generation, sampleRate = request.sampleRate, albumOrder = request.albumOrder,
             mixEnergy = energy, energyMode = request.energyMode, autoEnergyDecision = decision,
             outAnalysis = input.outAnalysis, inAnalysis = input.inAnalysis, outSongMap = outMap, inSongMap = inMap,
             sungOut = input.sungOut, sungIn = input.sungIn, frozenOutAnalysisV3 = outV3, frozenInAnalysisV3 = inV3,
             plan = selected.plan ?: return null, transitionPlanV1 = selected.transitionPlanV1 ?: return null,
             phraseScript = selected.phraseScript, v2Prep = selected.v2Prep, frozenRecipe = selected.frozenRecipe,
+            plannedWindowStartSec = placement.frozenExitMs / 1000.0,
+            plannedWindowEndSec = (placement.frozenExitMs + placement.overlapDurationMs) / 1000.0,
             straightRateMode = selected.straightRateMode, entryCueSec = placement.frozenEntryMs / 1000.0,
             outRegion = outRegion, inRegion = inRegion, outPcmVersion = a.asset, inPcmVersion = b.asset,
             outStems = outStems, inStems = inStems, useNoStemVariant = dry)

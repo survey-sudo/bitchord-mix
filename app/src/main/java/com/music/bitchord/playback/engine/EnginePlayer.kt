@@ -180,7 +180,7 @@ internal class EnginePlayer(
     }
     private var committed = false
     private var entryFrame = 0L
-    private var analysisChanged = false
+    @Volatile private var analysisChanged = false
     private var preparing = false
     private var armed = false
     private var seekAssets: EngineSeekAssets? = null
@@ -519,6 +519,7 @@ internal class EnginePlayer(
                 var current = initial
                 var target = seed
                 var retry = reuse
+                var liveRequest = request
                 while (gen == generation && current != EngineStep.GAPLESS) {
                     val started = SystemClock.elapsedRealtime()
                     var frozen: PreparedPair? = null
@@ -527,7 +528,7 @@ internal class EnginePlayer(
                     val session = runCatching {
                         if (cached != null) prep.seekSession(request, a, b, cached, { out.source / 48 },
                             aborted = { gen != generation }, ready = { frozen = it; target = it.transitionPlanV1 })
-                        else prep.engineSession(request, a, b, prior, current, target, { target = it },
+                        else prep.engineSession(liveRequest, a, b, prior, current, target, { target = it },
                             aborted = { gen != generation }, ready = { frozen = it })
                     }.onFailure { android.util.Log.w("Engine", "Prepare $current", it) }.getOrNull()
                     val elapsed = SystemClock.elapsedRealtime() - started
@@ -537,8 +538,11 @@ internal class EnginePlayer(
                             val sent = withContext(serial) {
                                 if (gen != generation || b.needsCanonicalRestage(analyzer::hasCanonicalTapeSource) ||
                                     !matchesAnalysis(a) || !matchesAnalysis(b)) return@withContext false
-                                if (cached != null && (target ?: return@withContext false).frozenExitMs <= out.source / 48)
-                                    return@withContext false
+                                if (cached != null) {
+                                    val rebuilt = target ?: return@withContext false
+                                    if (analysisChanged || rebuilt.generation != gen || rebuilt.frozenExitMs <= out.source / 48)
+                                        return@withContext false
+                                }
                                 val renderer = session.renderer.takeForEngine()
                                 renderer != 0L && NativeEngine.arm(out.handle, renderer, target?.planId.orEmpty(),
                                     gen, origin, session.handoverMixSec, session.handoverTrack, a.path, b.path, loudness(a.id), loudness(b.id))
@@ -558,6 +562,7 @@ internal class EnginePlayer(
                     if (cached != null) {
                         // A stale placement is not a failed upgrade. Start the normal search at the live position.
                         target = seed
+                        liveRequest = request.copy(positionSec = out.source / 48000.0)
                         continue
                     }
                     val failedStep = current
@@ -571,7 +576,7 @@ internal class EnginePlayer(
                 current to target
             }
             if (gen != generation) return@launch
-            seekAssets = nextAssets
+            seekAssets = nextAssets.takeUnless { committed }
             if (reused) log("SEEK_REBUILT", "plan=${selected?.planId}")
             anchor = selected
             attempt = step

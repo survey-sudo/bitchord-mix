@@ -112,6 +112,10 @@ class NativePreparedSessionVerificationTest {
         assertEquals(plan.overlapDurationMs, rebound.overlapDurationMs)
         assertNull(rebound.acousticVerification)
         assertNull(fresh.canonicalScript)
+        // The armed placement can still fit inside the legacy four-bar preparation deadline.
+        val minLead = MixMachineConfig.DEFAULT.minCommitLeadMs
+        assertNotNull(rebuild(now = plan.frozenExitMs - minLead))
+        assertNull(rebuild(now = plan.frozenExitMs - minLead + 1))
         assertNull(rebuild(now = plan.frozenExitMs))
         assertNull(rebuild(now = plan.frozenExitMs - 1))
         assertNull(rebuild(next = b.copy(asset = "b-v2")))
