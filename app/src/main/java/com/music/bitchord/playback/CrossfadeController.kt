@@ -705,6 +705,9 @@ class CrossfadeController(
             override var loopInItem: MediaItem?
                 get() = this@CrossfadeController.loopInItem
                 set(value) { this@CrossfadeController.loopInItem = value }
+            override var loopIncomingPrepared: Boolean
+                get() = this@CrossfadeController.loopIncomingPrepared
+                set(value) { this@CrossfadeController.loopIncomingPrepared = value }
             override var loopIncomingStarted: Boolean
                 get() = this@CrossfadeController.loopIncomingStarted
                 set(value) { this@CrossfadeController.loopIncomingStarted = value }
@@ -1574,6 +1577,7 @@ class CrossfadeController(
             closeLater(it.renderer)
         }
         loopSession = null
+        loopIncomingPrepared = false
         loopBuildStartedAtMs = 0L
         disarmTailLoopSession()
         tempoEngine.endEase(clickless = false)
@@ -1855,6 +1859,7 @@ class CrossfadeController(
     private var watchdogFired: Boolean = false
     private var loopRefusal: String? = null
     private var lastLoopVerdict: String = ""
+    private var loopIncomingPrepared: Boolean = false
     private var loopIncomingStarted: Boolean = false
     private var deferredHandoffLogged: Boolean = false
     private var lastLoopPositionMs: Long = -1L

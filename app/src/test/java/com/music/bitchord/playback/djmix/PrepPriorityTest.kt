@@ -40,4 +40,35 @@ class PrepPriorityTest {
             assertTrue("a decode in flight past the grace yields the stem window", PrepPriority.decodeStalled(10L))
         }
     }
+
+    @Test
+    fun aFloorReservationHoldsFromAdmissionUntilReleasedAndNeverOutlivesItsCeiling() {
+        val owner = Any()
+        PrepPriority.reserveFloor(owner, 7L)
+        try {
+            assertTrue(PrepPriority.floorReservedBy(owner))
+            assertTrue("a pair whose floor is not PREPARED holds stems off", PrepPriority.floorPending())
+            Thread.sleep(30L)
+            assertFalse("a reservation past its ceiling is stale and stops holding stems", PrepPriority.floorPending(maxHoldMs = 10L))
+            PrepPriority.releaseFloor(owner)
+            assertFalse(PrepPriority.floorReservedBy(owner))
+        } finally {
+            PrepPriority.releaseFloor(owner)
+        }
+    }
+
+    @Test
+    fun reservingTheSameGenerationAgainDoesNotExtendTheHoldButANewGenerationStartsOne() {
+        val owner = Any()
+        try {
+            PrepPriority.reserveFloor(owner, 1L)
+            Thread.sleep(30L)
+            PrepPriority.reserveFloor(owner, 1L)
+            assertFalse("a repeat must not keep a stuck preparation alive", PrepPriority.floorPending(maxHoldMs = 10L))
+            PrepPriority.reserveFloor(owner, 2L)
+            assertTrue("the next generation reserves its own floor", PrepPriority.floorPending(maxHoldMs = 10L))
+        } finally {
+            PrepPriority.releaseFloor(owner)
+        }
+    }
 }
