@@ -24,7 +24,6 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlin.math.roundToLong
 import androidx.annotation.MainThread
 import androidx.annotation.OptIn
-import com.music.bitchord.playback.isVideoOrigin
 
 
 /** State observed or updated by [PrepAnalysisCoordinator]; all access stays on the controller thread. */
@@ -150,7 +149,6 @@ internal class PrepAnalysisCoordinator(private val host: PrepAnalysisCoordinator
             val nextIndex = player.nextMediaItemIndex
             if (nextIndex == C.INDEX_UNSET) return
             val nextItem = player.getMediaItemAt(nextIndex)
-            if (currentItem.isVideoOrigin || nextItem.isVideoOrigin) return
             requestAnalysis(currentItem, duration)
             // Admit both halves of the playing pair immediately. The next+1 track waits until
             // these whole-track passes drain so it cannot evict either foreground slot.
@@ -160,14 +158,12 @@ internal class PrepAnalysisCoordinator(private val host: PrepAnalysisCoordinator
             val after = nextIndex + 1
             if (after < player.mediaItemCount) {
                 val later = player.getMediaItemAt(after)
-                if (!later.isVideoOrigin) {
-                    val laterDuration = this@PrepAnalysisCoordinator.nextItemDurationMs(after, later)
-                    this@PrepAnalysisCoordinator.askLyrics(later, laterDuration)
-                    if (analysisFor(currentItem).isUsable && analysisFor(nextItem).isUsable &&
-                        !analysisRunningFor(currentItem) && !analysisRunningFor(nextItem)
-                    ) {
-                        requestLookaheadAnalysis(later, laterDuration)
-                    }
+                val laterDuration = this@PrepAnalysisCoordinator.nextItemDurationMs(after, later)
+                this@PrepAnalysisCoordinator.askLyrics(later, laterDuration)
+                if (analysisFor(currentItem).isUsable && analysisFor(nextItem).isUsable &&
+                    !analysisRunningFor(currentItem) && !analysisRunningFor(nextItem)
+                ) {
+                    requestLookaheadAnalysis(later, laterDuration)
                 }
             }
         }

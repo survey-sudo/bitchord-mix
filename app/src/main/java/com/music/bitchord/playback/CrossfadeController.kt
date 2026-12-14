@@ -2195,7 +2195,6 @@ class CrossfadeController(
         if (nextIndex !in 0 until player.mediaItemCount || isSelfTransition(player.currentMediaItemIndex, nextIndex)) return
         val currentItem = player.currentMediaItem ?: return
         val nextItem = player.getMediaItemAt(nextIndex)
-        if (currentItem.isVideoOrigin || nextItem.isVideoOrigin) return
         val duration = player.duration
         if (duration == C.TIME_UNSET || duration <= 0L) return
 

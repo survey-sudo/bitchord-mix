@@ -7810,7 +7810,7 @@ class PlaybackService : MediaLibraryService() {
             val current = player.currentMediaItem
             val next = player.nextMediaItemIndex.takeIf { it in 0 until player.mediaItemCount }
                 ?.let(player::getMediaItemAt)
-            if (current != null && next != null && !current.isVideoOrigin && !next.isVideoOrigin) {
+            if (current != null && next != null) {
                 trackAnalyzer.requestStemPrefetch(current.mediaId, next.mediaId,
                     activeFilter.loop.sampleRate.takeIf { it > 0 } ?: 48_000)
             }
