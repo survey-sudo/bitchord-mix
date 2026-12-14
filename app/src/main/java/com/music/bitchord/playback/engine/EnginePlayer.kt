@@ -371,6 +371,11 @@ internal class EnginePlayer(
         terminal = null
         boundary = null
         committed = false
+        // The old plan no longer belongs to this generation, even during progressive decode.
+        armed = false
+        preparing = false
+        anchor = null
+        entryFrame = 0L
         active = null
         successor = null
         incoming = null
@@ -507,11 +512,14 @@ internal class EnginePlayer(
                 var current = initial
                 var target = seed
                 while (gen == generation && current != EngineStep.GAPLESS) {
+                    val started = SystemClock.elapsedRealtime()
                     var frozen: PreparedPair? = null
                     val session = runCatching {
                         prep.engineSession(request, a, b, prior, current, target, { target = it },
                             aborted = { gen != generation }, ready = { frozen = it })
                     }.onFailure { android.util.Log.w("Engine", "Prepare $current", it) }.getOrNull()
+                    val elapsed = SystemClock.elapsedRealtime() - started
+                    val lead = target?.let { it.frozenExitMs - out.source / 48 }
                     if (session != null) {
                         try {
                             val sent = withContext(serial) {
@@ -527,6 +535,12 @@ internal class EnginePlayer(
                                 break
                             }
                         } finally { session.close() }
+                    }
+                    val failedStep = current
+                    val reason = if (session == null) "prepare" else "arm"
+                    scope.launch {
+                        if (gen == generation) log("ENGINE_ATTEMPT_MISSED",
+                            "step=$failedStep phase=$reason prepMs=$elapsed exitLeadMs=$lead", gen = gen)
                     }
                     current = MixMachine.engineStep(true, null, current)
                 }
