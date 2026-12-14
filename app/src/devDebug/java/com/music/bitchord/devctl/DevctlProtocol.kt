@@ -43,7 +43,7 @@ internal data class DevctlRequest(
         require(seconds.isFinite() && seconds in 0.0..86_400.0) { "seconds must be finite and 0..86400" }
         require(energy == null || energy in 0..100) { "energy must be 0..100" }
         require(!energyAuto || energy == null) { "Choose manual energy or Auto, not both" }
-        if (action == "engine") require(query in setOf("status", "events", "capture"))
+        if (action == "engine") require(query in setOf("status", "events", "capture", "fail-writer"))
         require(speed == null || (speed.isFinite() && speed in 0.25..3.0)) { "speed must be 0.25..3" }
         if (action == "configure") require(engineAutomix != null || automix != null || energy != null || energyAuto ||
             speed != null || skipSilence != null) { "configure needs automix, energy, speed or skip-silence" }

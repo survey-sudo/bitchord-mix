@@ -24,7 +24,7 @@ import org.junit.Test
 class DevctlProtocolTest {
     @Test fun allDocumentedActionsAreAccepted() {
         for (action in DevctlRequest.ACTIONS - setOf("pair", "next", "override", "seek-before", "configure", "engine", "shuffle", "queue-remove", "queue-stream")) DevctlRequest(action).validate()
-        for (query in listOf("status", "events", "capture")) DevctlRequest("engine", query = query).validate()
+        for (query in listOf("status", "events", "capture", "fail-writer")) DevctlRequest("engine", query = query).validate()
         DevctlRequest("pair", outId = "A", inId = "B").validate()
         DevctlRequest("next", mediaId = "B").validate()
         DevctlRequest("seek-before", seconds = 5.0, planId = "p").validate()

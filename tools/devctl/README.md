@@ -41,6 +41,8 @@ For A/B testing, queue and play the pair, wait for `status` to report `PREPARED`
 
 `capture` uses the existing `DjmixServices.flagSelectedMixAsync` capture pin and returns the captured `mix_capture.wav`/`.flac` when the transition supplied one; `export` copies the complete `Flag this mix` zip. Both outputs are copied through `run-as` and checked by size and SHA-256. `reset-taste` calls the existing serialized `DjmixServices.resetLearnedPreferences` path.
 
+`engine fail-writer` (devDebug only) requests one failure on the active writer outside a committed mix. The reply confirms the request only. Check `engine status` for `engine_failure`, then verify `status` still shows the same song playing with advancing position on ExoPlayer.
+
 ## Inventory (built on existing app surfaces)
 
 | Existing surface | How DEVCTL reuses it |

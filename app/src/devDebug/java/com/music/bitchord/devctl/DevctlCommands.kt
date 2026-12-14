@@ -57,6 +57,13 @@ internal class DevctlCommands(private val context: Context) {
             "engine" -> withContext(Dispatchers.Main) {
                 val engine = DevOverrides.engine?.get()
                 buildJsonObject {
+                    if (request.query == "fail-writer") {
+                        check(engine != null && engine.isPlaying && !engine.transitionCommitted()) {
+                            "Requires a playing engine outside a committed mix"
+                        }
+                        DevelopmentHooks.requestWriterFailure(engine.audioSessionId)
+                        put("requestedSession", engine.audioSessionId)
+                    }
                     put("enabled", DevOverrides.engineAutomix)
                     put("status", engine?.status() ?: "ExoPlayer")
                     put("lastEntry", DevOverrides.engineEntry)

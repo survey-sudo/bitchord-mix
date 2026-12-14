@@ -213,6 +213,7 @@ internal class EngineOutput(
             LockSupport.parkNanos(ms * 1_000_000L)
         }
         while (!stopping) {
+            com.music.bitchord.playback.DevelopmentHooks.checkWriter(sessionId)
             if (running && !playing && !dead) { device.pause(); running = false }
             account()
             val count = device.underrunCount

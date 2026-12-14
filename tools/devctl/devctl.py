@@ -26,7 +26,7 @@ def parser():
     s = sub.add_parser('queue-stream'); s.add_argument('media_id', help='YouTube video id')
     s.add_argument('--title'); s.add_argument('--artist')
     s.add_argument('--mode', choices=('next', 'end', 'replace'), help='default next; replace starts a new queue (then use play)')
-    s = sub.add_parser('engine'); s.add_argument('query', choices=('status', 'events', 'capture'))
+    s = sub.add_parser('engine'); s.add_argument('query', choices=('status', 'events', 'capture', 'fail-writer'))
     s = sub.add_parser('search'); s.add_argument('query', nargs='?', default=''); s.add_argument('--limit', type=int, default=50)
     s = sub.add_parser('pair'); s.add_argument('out_id'); s.add_argument('in_id')
     s = sub.add_parser('next'); s.add_argument('media_id')
