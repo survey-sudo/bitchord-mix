@@ -206,6 +206,9 @@ class OrtStemEngine(
         val pinnedFailure = OnnxTensor.createTensor(environment, output.asFloatBuffer(), shape).use { target ->
             runCatching {
                 OrtSession.RunOptions().use { options ->
+                    // Release SCNet's ~2.2 GB CPU arena scratch back to the OS after each chunk
+                    // instead of retaining it across the 90 s warm idle window (prevents LMK kills).
+                    options.addRunConfigEntry("memory.enable_memory_arena_shrinkage", "cpu:0")
                     // One SCNet chunk is a single 12-22 s native call that polls nothing, so a stop
                     // raised during it would otherwise wait the whole chunk out. Terminating the run
                     // hands the cores back within one graph node; the partial chunk is discarded.
@@ -231,12 +234,15 @@ class OrtStemEngine(
         AnalysisLog.warn("pinned stem output failed; copying output", pinnedFailure)
         AudioCriticalWindow.awaitIfCritical(isCancelled)
         if (isCancelled() || Thread.currentThread().isInterrupted) return false
-        session.run(mapOf(inName to input)).use { result ->
-            val tensor = result.get(0) as? OnnxTensor ?: return false
-            val source = tensor.floatBuffer
-            val destination = output.asFloatBuffer()
-            if (source.remaining() != destination.remaining()) return false
-            destination.put(source)
+        OrtSession.RunOptions().use { options ->
+            options.addRunConfigEntry("memory.enable_memory_arena_shrinkage", "cpu:0")
+            session.run(mapOf(inName to input), options).use { result ->
+                val tensor = result.get(0) as? OnnxTensor ?: return false
+                val source = tensor.floatBuffer
+                val destination = output.asFloatBuffer()
+                if (source.remaining() != destination.remaining()) return false
+                destination.put(source)
+            }
         }
         return true
     }
