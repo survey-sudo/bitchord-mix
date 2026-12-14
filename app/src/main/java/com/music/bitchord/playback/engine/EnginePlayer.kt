@@ -315,6 +315,7 @@ internal class EnginePlayer(
         val line = "$name frame=$frame generation=$gen out=$a in=$b $detail"
         if (events.size == 64) events.removeFirst()
         events.addLast(line)
+        if (name in LOGCAT_EVENTS) android.util.Log.i("BitChordEngine", line)
         scope.launch(Dispatchers.IO) { telemetry?.emit(TelemetryEventType.MIX_TIMING, state = name,
             generation = gen, outId = a.orEmpty(), inId = b.orEmpty(), detail = line) }
     }
@@ -639,9 +640,9 @@ internal class EnginePlayer(
             attempt = step
             preparing = false
             dryVariant = dryPair != null
-            if (!committed && selected != null && (dryVariant || (!reused && step == EngineStep.UPGRADE))) {
+            if (!committed && selected != null && (dryVariant || step == EngineStep.UPGRADE)) {
                 val hint = EngineStemTarget.from(selected, dryVariant)
-                if (hint != null && (hint.samePlan || !reused)) {
+                if (hint != null) {
                     // arm() only queues the command. With a hot cache the dry receipt can arrive
                     // after preparation, so consume it before queuing a same-ID replacement.
                     val frozen = dryPair.takeIf { hint.samePlan }
@@ -929,5 +930,9 @@ internal class EnginePlayer(
         const val DIRECT_GATE_ACTIVE_TIMEOUT_MS = 3000L
         val NAMES = listOf("SCRIPT_ARMED", "SWAP_REFUSED", "SCRIPT_COMMITTED", "SCRIPT_STARTED",
             "FIRST_IN_AUDIBLE", "HANDOVER", "SCRIPT_ENDED", "DECK_ROLES_SWAPPED", "QUEUE_ENDED", "GAPLESS_BOUNDARY", "TAPE_STARVED")
+        val LOGCAT_EVENTS = setOf(
+            "STEM_TARGET", "STEM_UPGRADE_ARMED", "STEM_UPGRADE_MISSED",
+            "SCRIPT_ARMED", "SCRIPT_COMMITTED", "SCRIPT_STARTED", "HANDOVER", "SWAP_REFUSED",
+        )
     }
 }

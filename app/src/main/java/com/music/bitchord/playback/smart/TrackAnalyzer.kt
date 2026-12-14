@@ -607,6 +607,17 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         floorPending = PrepPriority.floorPending(),
     )
 
+    /** Targeted stems for an already-armed pair yield only to the audio path, an active
+     * render build, or analysis of their own pair — never to later tracks or other pairs. */
+    private fun liveStemYieldReason(outId: String, inId: String): String? = stemYieldReason(
+        mixCritical = AudioCriticalWindow.isActive(),
+        renderBuilding = DjmixHeavyJobLock.renderBuildActive,
+        analysisPending = outId in running || inId in running,
+        decodePending = false,
+        planningPending = false,
+        floorPending = false,
+    )
+
     /**
      * Queue-worker pair prep warms actual CPU stems after FULL analysis.
      *
@@ -702,9 +713,12 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                 if (!PrepThermalGate.awaitReady({ PrepThermalGate.currentStatus(context) }) {
                         released || stopped || !stemsEnabled() || !wanted() || memoryGeneration != stemMemoryGeneration.get()
                     }) return false
-                // Hold off, holding nothing, while the pair's analysis/decode, a session build or a mix needs the cores.
+                // Hold off, holding nothing, while higher-priority work needs the cores.
                 if (!awaitStemAdmission(
-                        yieldReason = { currentStemYieldReason() ?: if (yieldToLive()) "live_stems" else null },
+                        yieldReason = {
+                            if (live) liveStemYieldReason(outId, inId)
+                            else currentStemYieldReason() ?: if (yieldToLive()) "live_stems" else null
+                        },
                         giveUp = {
                             released || stopped || !stemsEnabled() || !wanted() ||
                                 memoryGeneration != stemMemoryGeneration.get()
@@ -726,10 +740,10 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                             // permit this job holds, a floor preparation (analysis restore through PREPARED)
                             // needs every core, and a decode that lingers is waiting for bytes or cores.
                             // Render/mix only gate admission of the next window.
-                            val analysisPending = running.isNotEmpty()
-                            val floorPending = PrepPriority.floorPending()
-                            val decodeStalled = PrepPriority.decodeStalled(STEM_DECODE_GRACE_MS)
-                            val planningStalled = PrepPriority.planningStalled(STEM_DECODE_GRACE_MS)
+                            val analysisPending = if (live) (outId in running || inId in running) else running.isNotEmpty()
+                            val floorPending = !live && PrepPriority.floorPending()
+                            val decodeStalled = !live && PrepPriority.decodeStalled(STEM_DECODE_GRACE_MS)
+                            val planningStalled = !live && PrepPriority.planningStalled(STEM_DECODE_GRACE_MS)
                             val cause = when {
                                 !continuation.isActive -> "cancelled"
                                 released || stopped -> "stopped"
