@@ -708,10 +708,6 @@ private fun planTransitionInner(
         )
     }
 
-    if (plannerIsSpokenOrLive(currentTrack) || plannerIsSpokenOrLive(nextTrack)) {
-        return plannerBlocked("blocked-speech-or-live")
-    }
-
     if (!plannerAnalysisReadyForTrack(analysis, currentTrack, requireFull = true, durationSec = length, currentSec = playbackTime) ||
         !plannerAnalysisReadyForTrack(nextAnalysis, nextTrack)
     ) {

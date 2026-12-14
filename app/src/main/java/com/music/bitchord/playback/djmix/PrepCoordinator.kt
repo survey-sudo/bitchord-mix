@@ -50,7 +50,6 @@ import com.music.bitchord.playback.AutomixTelemetry
 import com.music.bitchord.playback.isSelfTransition
 import com.music.bitchord.playback.shouldBailOnTransition
 import com.music.bitchord.playback.MixDebug
-import com.music.bitchord.playback.isVideoOrigin
 
 
 /** State observed or updated by [PrepCoordinator]; all access stays on the controller thread. */
@@ -256,7 +255,7 @@ internal class PrepCoordinator(
             }
             val baseReq = this@PrepCoordinator.prepRequestFor(player, djLevelOverride = this@PrepCoordinator.toChoreoLevel(djLevel))
             if (baseReq == null) {
-                // `prepRequestFor` refuses self-pairs, repeat-one, party, bit-perfect, video pairs and
+                // `prepRequestFor` refuses self-pairs, repeat-one, party, bit-perfect and
                 // version swaps. The machine has already entered PREPARING for this generation, so a
                 // silent return here is exactly how a self-pair stayed "Preparing" for 89s until the
                 // near-EOF watchdog. Terminate it truthfully instead.
@@ -1183,7 +1182,6 @@ internal class PrepCoordinator(
             if (nextIndex !in 0 until player.mediaItemCount || isSelfTransition(player.currentMediaItemIndex, nextIndex)) return null
             val nextItem = player.getMediaItemAt(nextIndex)
             val sameMediaDistinctOccurrence = nextItem.mediaId == currentItem.mediaId
-            if (currentItem.isVideoOrigin || nextItem.isVideoOrigin) return null
             val outDurMs = player.duration.takeIf { it != C.TIME_UNSET && it > 0L }
                 ?: queuedDurationMs(currentItem).takeIf { it > 0L }
                 ?: (analysisFor(currentItem).duration * 1000.0).roundToLong().coerceAtLeast(0L)
@@ -1256,7 +1254,6 @@ internal class PrepCoordinator(
                 lookaheadTrack = (nextIndex + 1)
                     .takeIf { it < player.mediaItemCount }
                     ?.let { index -> player.getMediaItemAt(index) }
-                    ?.takeIf { !it.isVideoOrigin }
                     ?.let { item ->
                         com.music.bitchord.playback.djmix.PrepTrack(
                             id = item.mediaId,
@@ -1365,7 +1362,6 @@ internal class PrepCoordinator(
                 val index = nextIndex + step
                 if (index !in 0 until player.mediaItemCount) break
                 val item = player.getMediaItemAt(index)
-                if (item.isVideoOrigin) continue
                 val analysis = analysisFor(item)
                 val energy = analysis.energyCurve.maxOfOrNull { it.energy.toFloat() }
                 out += UpcomingTrackSummary(

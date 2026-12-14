@@ -44,7 +44,7 @@ internal object StraightMixGeometry {
 
     fun policyExcluded(classic: TransitionPlan, albumOrder: Boolean): Boolean =
         albumOrder || classic.transitionStyle == TransitionStyle.GAPLESS ||
-            (classic.blocked && classic.reason in setOf("blocked-speech-or-live", "short-duration-guard", "no-duration"))
+            (classic.blocked && classic.reason in setOf("short-duration-guard", "no-duration"))
 
     fun select(input: PlanInput, caps: Int, classic: TransitionPlan = classicPlan(input)): SelectedPlan? {
         if (policyExcluded(classic, input.albumOrder)) return null

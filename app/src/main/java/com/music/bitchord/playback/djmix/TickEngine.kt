@@ -541,15 +541,6 @@ internal class TickEngine(private val host: TickEngineHost) {
             }
             val nextItem = player.getMediaItemAt(nextIndex)
             ensureOpportunity(currentItem.mediaId, nextItem.mediaId)
-            if (currentItem.isVideoOrigin || nextItem.isVideoOrigin) {
-                val mState = mixExecutor.currentState()
-                if (mState.pair != null && mState.stateKind in activePrepStates) {
-                    mixExecutor.dispatch(MixEvent.QueueEdited(null, player.currentPosition.coerceAtLeast(0L)))
-                }
-                AppSettings.smartTransitionWindow.value = null
-                AppSettings.smartMixInProgress.value = false
-                return
-            }
             val nextDuration = nextItemDurationMs(nextIndex, nextItem)
             val posMs = player.currentPosition.coerceAtLeast(0L)
             if (earlyStemNextId != nextItem.mediaId) {

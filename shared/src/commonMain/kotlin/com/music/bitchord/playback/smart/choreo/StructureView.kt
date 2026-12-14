@@ -81,7 +81,9 @@ class StructureView(
 
         /** Best available view: D v2 fields > SongMap sections > analysis sections. */
         fun best(map: SongMap?, analysis: TrackAnalysis?): StructureView {
-            val base = fromAnalysis(analysis)
+            // The analysis view is only the fallback. Labelling scans the whole energy curve per section,
+            // and the planner asks for this once per candidate, so build it only when the map cannot answer.
+            val base by lazy(LazyThreadSafetyMode.NONE) { fromAnalysis(analysis) }
             if (map == null) return base
             val fromMap = runCatching { fromSongMapSections(map) }.getOrNull() ?: return base
             val v2 = runCatching { StructureAdapterD.overlay(map, fromMap) }.getOrNull()
