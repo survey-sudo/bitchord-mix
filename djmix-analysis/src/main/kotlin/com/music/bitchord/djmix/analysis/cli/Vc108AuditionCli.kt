@@ -30,6 +30,7 @@ internal object Vc108AuditionCli {
                 "--out-analysis A.json --in-analysis B.json --out-wav A.wav --in-wav B.wav --out-dir DIR " +
                 "[--renderer BIN] [--candidate-rank N] [--position-ms MS] [--out-genre GENRE --in-genre GENRE]")
             output.println("--candidate-rank renders the Nth plan from the unchanged planner shortlist (one-based; default: 1).")
+            output.println("--plan-id-contains TEXT walks the ranking past the shortlist and renders the best plan whose id contains TEXT.")
         } else {
             export(options)
             output.println("Wrote vc108 audition to ${options.required("out-dir")}")
@@ -68,7 +69,7 @@ internal object Vc108AuditionCli {
     private fun export(options: Map<String, String>) {
         val allowed = setOf("pair-id", "style", "mix-energy", "out-analysis", "in-analysis", "out-wav", "in-wav", "out-dir",
             "renderer", "candidate-rank", "position-ms", "out-genre", "in-genre", "out-synthetic-stems", "in-synthetic-stems",
-            "generation", "recent-techniques")
+            "generation", "recent-techniques", "plan-id-contains")
         require(options.keys.all { it in allowed }) { "Unknown vc108 options: ${options.keys - allowed}" }
         val pairId = options.required("pair-id")
         val candidateRank = (options["candidate-rank"] ?: "1").toIntOrNull()
@@ -108,8 +109,27 @@ internal object Vc108AuditionCli {
         val portfolio = PairPlanner.planPortfolio(request, BuiltInRecipeCatalog.mergeOverrides(RecipeRegistry.all()))
         writeJsonAtomically(File(dir, "portfolio.json"), auditionJson.encodeToString(TransitionPortfolio.serializer(), portfolio))
         check(portfolio.candidates.isNotEmpty()) { "Portfolio refused ${portfolio.refusalReason}: ${portfolio.refusalDetail}" }
-        val selected = portfolio.candidates.getOrNull(candidateRank - 1)
-            ?: error("Portfolio has ${portfolio.candidates.size} candidates; cannot audition rank $candidateRank")
+        // Audition only: walk the ranking three plans at a time (excluding plans already offered)
+        // until one matches, so a candidate ranked below the shortlist can still be heard.
+        val wanted = options["plan-id-contains"]
+        var walkedRank = candidateRank
+        val selected = if (wanted == null) {
+            portfolio.candidates.getOrNull(candidateRank - 1)
+                ?: error("Portfolio has ${portfolio.candidates.size} candidates; cannot audition rank $candidateRank")
+        } else {
+            val offered = mutableListOf<TransitionPlanV1>()
+            var page = portfolio
+            while (offered.none { wanted in it.planId } && page.candidates.isNotEmpty() && offered.size < 60) {
+                offered += page.candidates
+                page = PairPlanner.planPortfolio(request.copy(excludedPlanIds = offered.map { it.planId }.toSet()),
+                    BuiltInRecipeCatalog.mergeOverrides(RecipeRegistry.all()))
+            }
+            val index = offered.indexOfFirst { wanted in it.planId }
+            check(index >= 0) { "No ranked plan id contains '$wanted' among ${offered.size} offered" }
+            walkedRank = index + 1
+            writeJsonAtomically(File(dir, "walked-ranking.json"), JsonArray(offered.map { JsonPrimitive(it.planId) }).toString())
+            offered[index]
+        }
         // One fast native loudness-calibration pass on the auditioned candidate: p90 deck
         // auto-trim, gentle ENERGY_GAIN and the -1 dBTP ceiling are locked into the plan
         // that is then compiled and rendered. Advisory gates never veto the render.
@@ -138,7 +158,7 @@ internal object Vc108AuditionCli {
             put("engineTier", if (script.vc108Rack != null) "VC108_DRY" else if (script.vc105Rack != null) "VC105_DRY" else "CANONICAL_DRY")
             put("overlapDurationMs", plan.overlapDurationMs); put("hasVc108Rack", script.vc108Rack != null)
             put("classicFallback", script.vc108Rack == null || actualTechnique == null || plan.isLastResort)
-            put("portfolioCandidateCount", portfolio.candidates.size); put("portfolioRank", candidateRank)
+            put("portfolioCandidateCount", portfolio.candidates.size); put("portfolioRank", walkedRank)
             put("stemCount", script.stems.size); put("stemMode", if (script.stems.isEmpty()) "dry" else "synthetic-separated")
             put("recentTechniques", buildJsonArray { request.recentTechniques.forEach { add(it.name) } })
             put("beatMatched", selected.choreography?.beatMatched == true)
