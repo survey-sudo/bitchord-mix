@@ -244,6 +244,16 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
         val stemsAllowed = host.stemsEnabled() && !forceNoStem && !retainedOnly &&
             AutomixV2Choreo.useStems && ChoreoCaps.has(caps, ChoreoCaps.STEMS) && !request.preferNoStemVariant &&
             (possible(true, emptyList()) || possible(false, emptyList()))
+        // A cache hit on one deck enables the search, not every arrangement. Reject
+        // impossible deck/kind combinations before projecting clocks and decode windows.
+        fun mayHaveInputs(v1: TransitionPlanV1): Boolean {
+            if (!stemsAllowed || isAborted() || v1.outTrackId != request.outTrack.id ||
+                v1.inTrackId != request.inTrack.id) return false
+            val outKinds = requiredSharedKinds(v1.requiredStems, CoreDeckTarget.OUT)
+            val inKinds = requiredSharedKinds(v1.requiredStems, CoreDeckTarget.IN)
+            return (outKinds.isEmpty() || possible(true, outKinds)) &&
+                (inKinds.isEmpty() || possible(false, inKinds))
+        }
         fun concreteStems(considered: SelectedPlan): Boolean {
             if (!stemsAllowed || isAborted() || !host.awaitPrepThermalBudget(gen)) return false
             val v1 = considered.transitionPlanV1 ?: return false
@@ -251,9 +261,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             val rate = request.sampleRate
             val outKinds = requiredSharedKinds(v1.requiredStems, CoreDeckTarget.OUT)
             val inKinds = requiredSharedKinds(v1.requiredStems, CoreDeckTarget.IN)
-            if (v1.outTrackId != request.outTrack.id || v1.inTrackId != request.inTrack.id ||
-                (outKinds.isNotEmpty() && !possible(true, outKinds)) ||
-                (inKinds.isNotEmpty() && !possible(false, inKinds))) return false
+            if (!mayHaveInputs(v1)) return false
             val (outBounds, inBounds) = computeDecodeWindows(plan, considered.exitWindowSec, plan.inn.loopStart,
                 outA.duration, inA.duration, outA, inA, rate, considered.straightRateMode, request.djLevel,
                 landingTailEndSec = RecipeInterpreter.landingTailEndSec(v1))
@@ -306,6 +314,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             rankOnly = rerankedFrom != null,
             outDecodeRangeMs = if (request.floorFrom == null && !retainedOnly) null else retained?.outRegion?.decodedRangeMs(request.sampleRate),
             inDecodeRangeMs = if (request.floorFrom == null && !retainedOnly) null else retained?.inRegion?.decodedRangeMs(request.sampleRate),
+            mayHaveStemInputs = ::mayHaveInputs,
             exactStemInputs = ::concreteStems,
         )
         val picked = selectedOverride ?: if (resumedFrom != null) {
