@@ -10455,6 +10455,14 @@ class PlaybackService : MediaLibraryService() {
             customCommand: SessionCommand,
             args: Bundle,
         ): ListenableFuture<SessionResult> {
+            // A version/quality request targets the outgoing song. Never cut a committed mix or
+            // replay the request against its successor; tell the controller it was not accepted.
+            if (engine?.transitionCommitted() == true) {
+                when (customCommand.customAction) {
+                    ACTION_SWAP_TO_VERSION, ACTION_SWAP_VERSION, ACTION_UPGRADE_QUALITY, ACTION_REVERT_TO_ORIGINAL ->
+                        return Futures.immediateFuture(SessionResult(SessionError.ERROR_INVALID_STATE))
+                }
+            }
             when (customCommand.customAction) {
                 ACTION_QUEUE_REMOVE_WITH_UNDO, ACTION_QUEUE_REMOVE_ENTRIES_WITH_UNDO,
                 ACTION_QUEUE_CLEAR_WITH_UNDO, ACTION_QUEUE_UNDO -> {
