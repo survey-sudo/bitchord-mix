@@ -665,14 +665,13 @@ internal object MaestroJointRanker {
         ) {
             (0.06 + 0.04 * ((mixEvidence.audibleOverlapSec / outBarSec - 1.0).coerceIn(0.0, 4.0))).coerceAtMost(0.22)
         } else 0.0
-        val unwarpedPulseClashCost = if (mixEvidence.unwarpedPulseClashSec > 0.6) {
-            ((mixEvidence.unwarpedPulseClashSec - 0.6) / 2.0).coerceAtMost(0.14)
-        } else 0.0
+        // Unwarped bass-on-bass time is reported as evidence only: the owner-approved
+        // WA-R-R -> DASH take carries 0.8 s of it, so it is not charged until heard otherwise.
         val fit = acoustic * .30 + phraseFit * .18 + vocalProtection * .20 + harmony * .12 +
             energyContinuity * .10 + tempoFit * .10 + songFit +
             0.0 - compactPenalty - entryCost - unearnedLift - openingCost -
             simulatedEnergyCost - harmonyCost - dualVocalCost - mixDualVocalClashCost -
-            bassCollisionCost - highMidHoleCost - meterClashCost - unwarpedPulseClashCost +
+            bassCollisionCost - highMidHoleCost - meterClashCost +
             arrivalCredit + groove.continuity
         val otherPeakEvidence = (move == DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE) ||
             (move == DjTechnique.LOOP_ROLL_DROP_SLAM && choreography.nativeDrop) ||
@@ -698,8 +697,7 @@ internal object MaestroJointRanker {
             "musical" to (fit + tilt), "taste" to 0.0,
             "overlapBars" to plan.overlapDurationMs / outBar.toDouble()) +
             (if (meterClashCost > 0.0) mapOf("meterClashCost" to -meterClashCost) else emptyMap()) +
-            (if (mixEvidence.unwarpedPulseClashSec > 0.0) mapOf("unwarpedPulseClashSec" to mixEvidence.unwarpedPulseClashSec) else emptyMap()) +
-            (if (unwarpedPulseClashCost > 0.0) mapOf("unwarpedPulseClashCost" to -unwarpedPulseClashCost) else emptyMap()))
+            (if (mixEvidence.unwarpedPulseClashSec > 0.0) mapOf("unwarpedPulseClashSec" to mixEvidence.unwarpedPulseClashSec) else emptyMap()))
     }
 
     internal fun styleTilt(energy: Int, move: DjTechnique?, earnedPeak: Boolean, repeatedBlend: Boolean = false): Double {

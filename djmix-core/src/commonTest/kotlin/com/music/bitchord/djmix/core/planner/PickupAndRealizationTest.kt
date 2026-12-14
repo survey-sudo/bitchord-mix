@@ -281,9 +281,8 @@ class PickupAndRealizationTest {
         val flamReq = PlannerRequest(3L, out120, in100, djLevel = DjLevel.CLUB, positionMs = 0L)
         val flamRanked = MaestroJointRanker.rank(flamReq, listOf(uncarved, carved), limit = 3)
         val scoredUncarved = flamRanked.first { it.planId == "unwarped-uncarved" }
-        val scoredCarved = flamRanked.first { it.planId == "unwarped-carved" }
         assertTrue((scoredUncarved.scoreParts["unwarpedPulseClashSec"] ?: 0.0) > 0.6, "${scoredUncarved.scoreParts}")
-        assertTrue((scoredUncarved.scoreParts["unwarpedPulseClashCost"] ?: 0.0) < 0.0, "${scoredUncarved.scoreParts}")
-        assertNull(scoredCarved.scoreParts["unwarpedPulseClashCost"], "carved bass swap must not incur flam penalty")
+        // Measured as evidence, never charged (owner-approved WA-R-R take carries 0.8 s of it).
+        assertNull(scoredUncarved.scoreParts["unwarpedPulseClashCost"], "${scoredUncarved.scoreParts}")
     }
 }
