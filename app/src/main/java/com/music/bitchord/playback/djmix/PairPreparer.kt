@@ -47,6 +47,7 @@ import com.music.bitchord.djmix.core.learning.TasteSnapshot
 import java.security.MessageDigest
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import com.music.bitchord.playback.engine.Tape
 import com.music.bitchord.playback.loopmix.LoopMixRenderer
 import com.music.bitchord.playback.loopmix.LoopMixSession
 import com.music.bitchord.playback.loopmix.LoopRegion
@@ -1984,12 +1985,31 @@ class PairPreparer(
         return Triple(resolved, exitSec, entrySec)
     }
 
+    /** Rebuild only the previously admitted musical placement. All native checks still run. */
+    internal fun seekSession(
+        request: PrepRequest, a: Tape, b: Tape, assets: EngineSeekAssets,
+        sourceMs: () -> Long, aborted: () -> Boolean, ready: (PreparedPair) -> Unit,
+    ): LoopMixSession? {
+        if (released || aborted() || PrepThermalGate.shouldPause(thermalStatus())) return null
+        val out = analysisFor(a.id)
+        val into = analysisFor(b.id)
+        val outMap = if (out.isUsable) songMapFor(a.id, out) else null
+        val inMap = if (into.isUsable) songMapFor(b.id, into) else null
+        val prepared = assets.rebuild(request, a, b, sourceMs(), out, into, outMap, inMap,
+            sungFor(a.id), sungFor(b.id), capabilities(), stemsEnabled() && canUseStems()) ?: return null
+        val exit = prepared.transitionPlanV1?.frozenExitMs ?: return null
+        return buildEngineSession(prepared, {
+            released || aborted() || sourceMs() >= exit ||
+                analysisFor(a.id) !== out || analysisFor(b.id) !== into
+        }, ready)
+    }
+
     /** Isolated publication target, like a shadow upgrade. All selection, stem windows,
      * canonical compilation, acoustic verification and installation remain shared. */
     internal suspend fun engineSession(
         request: PrepRequest,
-        a: com.music.bitchord.playback.engine.Tape,
-        b: com.music.bitchord.playback.engine.Tape,
+        a: Tape,
+        b: Tape,
         previous: com.music.bitchord.djmix.core.contracts.TerminalHandoffState?,
         step: MixMachine.EngineStep,
         anchor: TransitionPlanV1?,
@@ -2045,6 +2065,10 @@ class PairPreparer(
                 PairTimings(a.id, b.id, nowMs()), out, into, reuseFrom = null)
         }
         val prepared = shadow.get().takeIf { it.state == PrepState.PREPARED && it.transitionPlanV1 != null } ?: return null
+        return buildEngineSession(prepared, aborted, ready)
+    }
+
+    private fun buildEngineSession(prepared: PreparedPair, aborted: () -> Boolean, ready: (PreparedPair) -> Unit): LoopMixSession? {
         val session = sessionManager.buildShadowSession(prepared, prepared.useNoStemVariant, shouldAbort = aborted) ?: return null
         // The engine never publishes to [_state] (that is the legacy executor's), so hand the frozen
         // pair, with this renderer's script, back for retention once the caller has actually armed it.

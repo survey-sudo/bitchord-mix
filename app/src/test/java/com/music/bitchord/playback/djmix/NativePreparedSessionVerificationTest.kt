@@ -3,6 +3,7 @@ package com.music.bitchord.playback.djmix
 import com.music.bitchord.djmix.core.contracts.*
 import com.music.bitchord.djmix.core.machine.*
 import com.music.bitchord.djmix.core.planner.*
+import com.music.bitchord.playback.engine.Tape
 import com.music.bitchord.playback.smart.BeatSide
 import com.music.bitchord.playback.smart.TrackAnalysis
 import com.music.bitchord.playback.loopmix.LoopRegion
@@ -83,6 +84,39 @@ class NativePreparedSessionVerificationTest {
         assertEquals(original.frozenEntryMs, floor.frozenEntryMs)
         assertNotEquals(original.planId, floor.planId)
         assertEquals("floor-native", selected.pathHint)
+    }
+
+    @Test fun seekReusesOnlyTheSameFuturePlacementAndBuildsFreshExecutionState() {
+        fun tape(id: String) = Tape(id, id, "$id-v1", 180L * 48000)
+        fun pcm(t: Tape) = LoopRegion(FloatArray(1), FloatArray(1), 0.0, t.asset)
+        val a = tape("a")
+        val b = tape("b")
+        val original = pair().copy(outRegion = pcm(a), inRegion = pcm(b), outPcmVersion = a.asset, inPcmVersion = b.asset)
+        val plan = requireNotNull(original.transitionPlanV1)
+        val request = PrepRequest(PrepTrack("a", 180.0), PrepTrack("b", 180.0), RuntimeLevel.CLUB,
+            positionSec = 0.0, machineGeneration = 4, occurrenceToken = "visit")
+        val assets = requireNotNull(EngineSeekAssets.capture(request, a, b, original))
+        fun rebuild(now: Long = plan.frozenExitMs - 12_000, next: Tape = b, visit: String = "visit",
+            evidence: TrackAnalysis = analysis("b")) = assets.rebuild(
+            request.copy(machineGeneration = 6, positionSec = now / 1000.0, occurrenceToken = visit),
+            a, next, now, analysis("a"), evidence, null, null, null, null, 0, false)
+        val fresh = requireNotNull(rebuild())
+        val rebound = requireNotNull(fresh.transitionPlanV1)
+        assertSame(original.outRegion, fresh.outRegion)
+        assertSame(original.inRegion, fresh.inRegion)
+        assertNotSame(original.plan, fresh.plan)
+        assertEquals(6L, rebound.generation)
+        assertNotEquals(plan.planId, rebound.planId)
+        assertEquals(plan.frozenExitMs, rebound.frozenExitMs)
+        assertEquals(plan.frozenEntryMs, rebound.frozenEntryMs)
+        assertEquals(plan.overlapDurationMs, rebound.overlapDurationMs)
+        assertNull(rebound.acousticVerification)
+        assertNull(fresh.canonicalScript)
+        assertNull(rebuild(now = plan.frozenExitMs))
+        assertNull(rebuild(now = plan.frozenExitMs - 1))
+        assertNull(rebuild(next = b.copy(asset = "b-v2")))
+        assertNull(rebuild(visit = "repeat"))
+        assertNull(rebuild(evidence = analysis("b").copy(recommendedCueInMs = plan.frozenEntryMs + 1)))
     }
 
     @Test fun laneZeroCalibratesOnceBeforeEitherTierBecomesReady() {

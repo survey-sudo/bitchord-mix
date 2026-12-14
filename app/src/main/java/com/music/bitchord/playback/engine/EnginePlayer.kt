@@ -22,6 +22,7 @@ import com.music.bitchord.djmix.core.machine.MixMachine.EngineStep
 import com.music.bitchord.playback.CrossfadeController
 import com.music.bitchord.playback.DirectSourceGate
 import com.music.bitchord.playback.audio.DspChain
+import com.music.bitchord.playback.djmix.EngineSeekAssets
 import com.music.bitchord.playback.djmix.PreparedPair
 import com.music.bitchord.playback.djmix.PrepState
 import com.music.bitchord.playback.djmix.diagnostics.TelemetryV3Writer
@@ -182,6 +183,7 @@ internal class EnginePlayer(
     private var analysisChanged = false
     private var preparing = false
     private var armed = false
+    private var seekAssets: EngineSeekAssets? = null
     private var attempt = EngineStep.UPGRADE
     private var anchor: TransitionPlanV1? = null
     private var boundary: LongArray? = null
@@ -361,7 +363,9 @@ internal class EnginePlayer(
         tape
     }
 
-    private fun move(to: Int, ms: Long, skip: Boolean, exactFrame: Long? = null) {
+    private fun move(to: Int, ms: Long, skip: Boolean, exactFrame: Long? = null,
+        reuse: EngineSeekAssets? = null) {
+        seekAssets = null
         loading?.cancel()
         staging?.cancel()
         val token = ++epoch
@@ -432,12 +436,13 @@ internal class EnginePlayer(
             active = finalTape
             entry.frames = finalTape.frames
             invalidateState()
-            stage()
+            stage(reuse)
         }
     }
 
-    private fun stage() {
+    private fun stage(reuse: EngineSeekAssets? = null) {
         if (active == null || committed || closed) return
+        seekAssets = null
         val token = epoch
         staging?.cancel()
         val old = generation
@@ -474,7 +479,7 @@ internal class EnginePlayer(
             next.frames = b.frames
             incoming = b
             invalidateState()
-            plan()
+            plan(reuse)
         }
     }
 
@@ -485,7 +490,7 @@ internal class EnginePlayer(
         return true
     }
 
-    private fun plan() {
+    private fun plan(reuse: EngineSeekAssets? = null) {
         val a = active ?: return
         val b = incoming ?: return
         val out = output ?: return
@@ -508,14 +513,21 @@ internal class EnginePlayer(
         val initial = attempt
         val seed = anchor
         scope.launch {
+            var nextAssets: EngineSeekAssets? = null
+            var reused = false
             val (step, selected) = withContext(Dispatchers.Default) {
                 var current = initial
                 var target = seed
+                var retry = reuse
                 while (gen == generation && current != EngineStep.GAPLESS) {
                     val started = SystemClock.elapsedRealtime()
                     var frozen: PreparedPair? = null
+                    val cached = retry
+                    retry = null
                     val session = runCatching {
-                        prep.engineSession(request, a, b, prior, current, target, { target = it },
+                        if (cached != null) prep.seekSession(request, a, b, cached, { out.source / 48 },
+                            aborted = { gen != generation }, ready = { frozen = it; target = it.transitionPlanV1 })
+                        else prep.engineSession(request, a, b, prior, current, target, { target = it },
                             aborted = { gen != generation }, ready = { frozen = it })
                     }.onFailure { android.util.Log.w("Engine", "Prepare $current", it) }.getOrNull()
                     val elapsed = SystemClock.elapsedRealtime() - started
@@ -525,16 +537,28 @@ internal class EnginePlayer(
                             val sent = withContext(serial) {
                                 if (gen != generation || b.needsCanonicalRestage(analyzer::hasCanonicalTapeSource) ||
                                     !matchesAnalysis(a) || !matchesAnalysis(b)) return@withContext false
+                                if (cached != null && (target ?: return@withContext false).frozenExitMs <= out.source / 48)
+                                    return@withContext false
                                 val renderer = session.renderer.takeForEngine()
                                 renderer != 0L && NativeEngine.arm(out.handle, renderer, target?.planId.orEmpty(),
                                     gen, origin, session.handoverMixSec, session.handoverTrack, a.path, b.path, loudness(a.id), loudness(b.id))
                             }
-                            if (sent) {
+                            if (sent && gen == generation) {
+                                reused = cached != null
+                                if (reused && target?.isFloor == true) current = EngineStep.FLOOR
+                                // A user seek resets terminal continuity. Never carry a placement
+                                // that depended on a different incoming handoff into that context.
+                                if (prior == null) nextAssets = frozen?.let { EngineSeekAssets.capture(request, a, b, it) }
                                 // Armed: publish it where devctl, flag reports and the inspector read mixes.
                                 frozen?.let(prep::retainEngineMix)
                                 break
                             }
                         } finally { session.close() }
+                    }
+                    if (cached != null) {
+                        // A stale placement is not a failed upgrade. Start the normal search at the live position.
+                        target = seed
+                        continue
                     }
                     val failedStep = current
                     val reason = if (session == null) "prepare" else "arm"
@@ -547,6 +571,8 @@ internal class EnginePlayer(
                 current to target
             }
             if (gen != generation) return@launch
+            seekAssets = nextAssets
+            if (reused) log("SEEK_REBUILT", "plan=${selected?.planId}")
             anchor = selected
             attempt = step
             preparing = false
@@ -570,7 +596,7 @@ internal class EnginePlayer(
                 attempt = MixMachine.engineStep(true, null, attempt)
                 plan()
             }
-            "SCRIPT_COMMITTED" -> committed = true
+            "SCRIPT_COMMITTED" -> { committed = true; seekAssets = null }
             "HANDOVER", "GAPLESS_BOUNDARY", "QUEUE_ENDED" -> boundary = v
         }
     }
@@ -648,7 +674,11 @@ internal class EnginePlayer(
         val skip = mediaItemIndex == nextIndex() && mediaItemIndex != index &&
             seekCommand in listOf(Player.COMMAND_SEEK_TO_NEXT, Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
         val source = if (!skip) null else if (committed) output?.incoming?.takeIf { it >= 0 } ?: entryFrame else entryFrame
-        move(mediaItemIndex, positionMs, skip && committed, source)
+        val reuse = seekAssets?.takeIf {
+            mediaItemIndex == index && armed && !committed && boundary == null && terminal == null &&
+                successor != null && successor === items.getOrNull(nextIndex())
+        }
+        move(mediaItemIndex, positionMs, skip && committed, source, reuse)
         return done()
     }
     override fun handleSetMediaItems(mediaItems: List<MediaItem>, startIndex: Int, startPositionMs: Long): ListenableFuture<*> {
@@ -693,6 +723,7 @@ internal class EnginePlayer(
     }
     override fun handleRemoveMediaItems(fromIndex: Int, toIndex: Int) = edit { items.subList(fromIndex, toIndex).clear() }
     override fun handleStop(): ListenableFuture<*> {
+        seekAssets = null
         focusRefused = false
         loading?.cancel()
         staging?.cancel()
@@ -709,6 +740,7 @@ internal class EnginePlayer(
     }
     override fun handleRelease(): ListenableFuture<*> {
         closed = true
+        seekAssets = null
         ProcessLifecycleOwner.get().lifecycle.removeObserver(foreground)
         epoch++
         newGeneration()
