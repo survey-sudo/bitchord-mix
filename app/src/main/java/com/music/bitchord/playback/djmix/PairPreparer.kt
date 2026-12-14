@@ -2040,6 +2040,11 @@ class PairPreparer(
                 }
                 private fun tape(track: PrepTrack) = if (track === resolved.outTrack) a else b
                 override fun pcmVersion(track: PrepTrack) = tape(track).asset
+                // Delegated mayHaveStems resolves the legacy URI version, not the playing tape.
+                override fun mayHaveStems(track: PrepTrack, analysis: TrackAnalysis, outgoing: Boolean,
+                    rate: Int, kinds: Collection<StemKind>): Boolean =
+                    mayHaveAnalyzerStems?.invoke(track.id, tape(track).asset, rate, kinds) == true ||
+                        stemWindowHost.mayHaveStems(track, analysis, outgoing, rate, kinds)
                 override fun decodeRegion(track: PrepTrack, fromSec: Double, toSec: Double, sampleRate: Int) =
                     tape(track).region(fromSec to toSec)
                 override fun selectPlan(input: PlanInput): SelectedPlan? = PrepPriority.planning {

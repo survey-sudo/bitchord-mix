@@ -26,7 +26,9 @@ import com.music.bitchord.playback.DirectSourceGate
 import com.music.bitchord.playback.audio.DspChain
 import com.music.bitchord.playback.djmix.EngineSeekAssets
 import com.music.bitchord.playback.djmix.PreparedPair
+import com.music.bitchord.playback.djmix.PrepRequest
 import com.music.bitchord.playback.djmix.PrepState
+import com.music.bitchord.playback.djmix.StemWindowPlanner
 import com.music.bitchord.playback.djmix.diagnostics.TelemetryV3Writer
 import com.music.bitchord.playback.smart.TrackAnalyzer
 import java.io.File
@@ -163,7 +165,11 @@ internal class EnginePlayer(
     private val decode = Dispatchers.IO.limitedParallelism(1)
     @Volatile private var epoch = 0L
     @Volatile private var generation = 0L
-    private fun newGeneration(): Long = maxOf(nextGeneration?.invoke() ?: 0L, generation + 1).also { generation = it }
+    private var pendingStemMix: PreparedPair? = null
+    private fun newGeneration(): Long {
+        pendingStemMix = null
+        return maxOf(nextGeneration?.invoke() ?: 0L, generation + 1).also { generation = it }
+    }
     @Volatile private var output: EngineOutput? = null
     private var active: Tape? = null
     private var incoming: Tape? = null
@@ -186,7 +192,7 @@ internal class EnginePlayer(
             invalidateState()
         }
     }
-    private var committed = false
+    @Volatile private var committed = false
     private var entryFrame = 0L
     @Volatile private var analysisChanged = false
     private var preparing = false
@@ -596,7 +602,10 @@ internal class EnginePlayer(
                                 // that depended on a different incoming handoff into that context.
                                 if (prior == null) nextAssets = frozen?.let { EngineSeekAssets.capture(request, a, b, it) }
                                 // Armed: publish it where devctl, flag reports and the inspector read mixes.
-                                frozen?.let(prep::retainEngineMix)
+                                frozen?.let {
+                                    target = it.transitionPlanV1 ?: target
+                                    prep.retainEngineMix(it)
+                                }
                                 break
                             }
                         } finally { session.close() }
@@ -623,6 +632,9 @@ internal class EnginePlayer(
             anchor = selected
             attempt = step
             preparing = false
+            if (!reused && step == EngineStep.UPGRADE && selected != null) {
+                tryStemUpgrade(request, selected, a, b, out, origin, prior)
+            }
             if (step == EngineStep.GAPLESS) {
                 if (restageIfSuperseded(b)) return@launch
                 if (analysisChanged) {
@@ -633,9 +645,91 @@ internal class EnginePlayer(
         }
     }
 
+    /** The ranker's assumed winner is a prefetch hint, never permission to play it. Keep the
+     * working dry renderer installed while the ordinary exact-cache planner and verifier run. */
+    private fun tryStemUpgrade(request: PrepRequest, dry: TransitionPlanV1, a: Tape, b: Tape,
+        out: EngineOutput, origin: Long, prior: TerminalHandoffState?) {
+        if (dry.isFloor || dry.requiredStems.isNotEmpty() || request.preferNoStemVariant || !analyzer.stemsEnabled()) return
+        val hint = dry.candidateEvidence?.assumed?.firstOrNull()?.takeIf {
+            it.needsStems && it.stemsReady == false && it.exitMs >= 0 && it.entryMs >= 0 && it.overlapMs > 0
+        } ?: return
+        val prep = controller.enginePreparer() ?: return
+        val gen = dry.generation
+        val cutoff = MixMachine.fullUpgradeDeadlineMs(dry, dry.copy(frozenExitMs = hint.exitMs))
+        fun expired() = generation != gen || committed || out.source / 48 >= cutoff
+        if (expired()) return
+        fun bounds(startMs: Long, duration: Double): Pair<Double, Double> {
+            val start = startMs / 1000.0
+            val span = StemWindowPlanner.exactStemWindow(0.0, duration, start, start + hint.overlapMs / 1000.0)
+            // Evidence is in mix time. Allow for tempo interpolation; exact source knots are
+            // checked again by the regular planner, not inferred from this estimate.
+            return maxOf(0.0, span.first - 2.0) to minOf(duration, span.second + 2.0)
+        }
+        val outgoing = bounds(hint.exitMs, a.seconds)
+        val incoming = bounds(hint.entryMs, b.seconds)
+        log("STEM_TARGET", "recipe=${hint.recipeId} exit=${hint.exitMs} cue=${hint.entryMs}")
+        scope.launch {
+            try {
+                withContext(Dispatchers.Default) {
+                    analyzer.prepareEngineStems(a, b, outgoing, incoming) { !expired() }
+                }
+                if (expired() || !armed || anchor !== dry || !analyzer.stemsEnabled()) return@launch
+                val live = controller.engineRequest(this@EnginePlayer)?.copy(machineGeneration = gen, sampleRate = 48000)
+                    ?: return@launch
+                if (live.copy(positionSec = request.positionSec) != request) return@launch
+                withContext(Dispatchers.Default) {
+                    var built: PreparedPair? = null
+                    val session = prep.engineSession(live, a, b, prior, EngineStep.UPGRADE, null, {},
+                        aborted = ::expired, ready = { built = it }) ?: return@withContext
+                    try {
+                        val pair = built ?: return@withContext
+                        val plan = pair.transitionPlanV1 ?: return@withContext
+                        if (plan.requiredStems.isEmpty() || pair.preparedSessionNoStem ||
+                            !session.attachedRenderStems.containsAll(plan.requiredStems) || plan.planId == dry.planId ||
+                            plan.recipeId != hint.recipeId || plan.frozenExitMs != hint.exitMs ||
+                            plan.frozenEntryMs != hint.entryMs || plan.overlapDurationMs != hint.overlapMs) return@withContext
+                        val deadline = MixMachine.fullUpgradeDeadlineMs(dry, plan)
+                        withContext(Dispatchers.Main.immediate) publish@{
+                            if (expired() || !armed || anchor !== dry || !analyzer.stemsEnabled() ||
+                                controller.engineRequest(this@EnginePlayer)?.copy(machineGeneration = gen,
+                                    sampleRate = 48000, positionSec = request.positionSec) != request) return@publish
+                            // Install the receipt before submitting: the render thread may acknowledge
+                            // the swap before the control coroutine resumes. Never withdraw the dry slot.
+                            pendingStemMix = pair
+                            val sent = withContext(serial) submit@{
+                                if (expired() || out.source / 48 >= deadline || !matchesAnalysis(a) || !matchesAnalysis(b) ||
+                                    b.needsCanonicalRestage(analyzer::hasCanonicalTapeSource)) return@submit false
+                                val renderer = session.renderer.takeForEngine()
+                                renderer != 0L && NativeEngine.arm(out.handle, renderer, plan.planId, gen, origin,
+                                    session.handoverMixSec, session.handoverTrack, a.path, b.path, loudness(a.id), loudness(b.id))
+                            }
+                            if (!sent && pendingStemMix === pair) pendingStemMix = null
+                        }
+                    } finally { session.close() }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (generation == gen) log("STEM_UPGRADE_MISSED", e.javaClass.simpleName)
+            }
+        }
+    }
+
     private fun onEvent(v: LongArray, info: String) {
         val name = NAMES[v[0].toInt()]
-        log(name, "fingerprint=$info kind=$attempt origin=${v[3]} horizon=${v[4]} FAC=${v[5]} " +
+        if (v[2] == generation && (name == "SCRIPT_ARMED" || name == "SWAP_REFUSED")) {
+            pendingStemMix?.takeIf { it.transitionPlanV1?.planId == info.substringBefore('|') }?.let { pair ->
+                pendingStemMix = null
+                if (name == "SCRIPT_ARMED") {
+                    anchor = pair.transitionPlanV1
+                    seekAssets = null
+                    controller.enginePreparer()?.retainEngineMix(pair)
+                    log("STEM_UPGRADE_ARMED", "plan=${anchor?.planId} attached=${anchor?.attachedStems?.size}")
+                }
+            }
+        }
+        val attached = anchor?.takeIf { it.generation == v[2] && it.planId == info.substringBefore('|') }?.attachedStems
+        log(name, "fingerprint=$info kind=$attempt attached=${attached?.size ?: "unknown"} origin=${v[3]} horizon=${v[4]} FAC=${v[5]} " +
             "source=${v[6]} terminal=${v.drop(7)}", v[1], v[2].takeIf { it != 0L } ?: generation)
         when (name) {
             "SCRIPT_ARMED" -> if (v[2] == generation) { armed = true; entryFrame = v[6] }
@@ -643,7 +737,7 @@ internal class EnginePlayer(
                 attempt = MixMachine.engineStep(true, null, attempt)
                 plan()
             }
-            "SCRIPT_COMMITTED" -> { committed = true; seekAssets = null }
+            "SCRIPT_COMMITTED" -> { committed = true; seekAssets = null; pendingStemMix = null }
             "HANDOVER", "GAPLESS_BOUNDARY", "QUEUE_ENDED" -> boundary = v
         }
     }

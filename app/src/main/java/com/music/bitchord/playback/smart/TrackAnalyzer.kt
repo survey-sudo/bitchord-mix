@@ -26,6 +26,7 @@ package com.music.bitchord.playback.smart
 import android.content.Context
 import android.net.Uri
 import android.os.Build
+import com.music.bitchord.playback.engine.Tape
 import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
@@ -544,8 +545,27 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
     private val stemMemoryGeneration = AtomicLong(0)
     @Volatile var onStemCacheUpdated: ((String) -> Unit)? = null
 
-    private data class PendingStemWindow(val trackId: String, val source: BackgroundTrackResolver.Source,
-        val start: Double, val end: Double)
+    private data class PendingStemWindow(val trackId: String, val start: Double, val end: Double,
+        val version: () -> String?, val read: () -> com.music.bitchord.playback.loopmix.LoopRegion?)
+
+    // Speculative tiles yield to the current renderer's specific, versioned tape spans.
+    private val liveStemRequests = AtomicLong()
+
+    internal suspend fun prepareEngineStems(
+        a: Tape, b: Tape, outBounds: Pair<Double, Double>, inBounds: Pair<Double, Double>,
+        stillWanted: () -> Boolean,
+    ) {
+        if (!stemsEnabled() || !stillWanted()) return
+        fun window(tape: Tape, bounds: Pair<Double, Double>) = PendingStemWindow(
+            tape.id, bounds.first, bounds.second, { tape.asset }, { tape.region(bounds) })
+        liveStemRequests.incrementAndGet()
+        try {
+            runStemWindows(a.id, b.id, 48_000, listOf(window(a, outBounds), window(b, inBounds)),
+                stemMemoryGeneration.get(), fourStemWanted(background = true), stillWanted, live = true)
+        } finally {
+            liveStemRequests.decrementAndGet()
+        }
+    }
 
     /** Current/next queue entry, independent of the live pair preparation deadline. */
     @Synchronized
@@ -640,18 +660,33 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             }
             // Warm the likely exit and first incoming cue before filling either deck's remaining span.
             deckWindows += (if (outgoing) windows.reversed() else windows).map { (start, end) ->
-                PendingStemWindow(id, source, start, end)
+                PendingStemWindow(id, start, end, { loopAssetVersion(id, source.uri) }) {
+                    StemWindowPlanner.sliceLoopRegion(
+                        loopRegion(id, source.uri, source.durationSeconds, start, end, sampleRate),
+                        sampleRate, start, end,
+                    )
+                }
             }
         }
         val pending = (0 until (deckWindows.maxOfOrNull { it.size } ?: 0)).flatMap { index ->
             deckWindows.mapNotNull { it.getOrNull(index) }
         }
-        for ((id, source, start, end) in pending) {
+        val ready = runStemWindows(outId, inId, sampleRate, pending, memoryGeneration, requireFourStems, stillWanted)
+        return complete && anyPlanned && ready
+    }
+
+    private suspend fun runStemWindows(
+        outId: String, inId: String, sampleRate: Int, pending: List<PendingStemWindow>,
+        memoryGeneration: Long, requireFourStems: Boolean, stillWanted: (() -> Boolean)?, live: Boolean = false,
+    ): Boolean {
+        var complete = true
+        fun yieldToLive() = !live && liveStemRequests.get() > 0
+        for ((id, start, end, assetVersion, read) in pending) {
             val window = start to end
             val wantFourForWindow = requireFourStems && stemSeparator.fourStemAllowed()
             val wanted = { stillWanted?.invoke() ?: (id !in cancelled) }
             // Already separated and cached: nothing to queue, no permit to take, no decode to pay.
-            val version = loopAssetVersion(id, source.uri)
+            val version = assetVersion()
             if (version != null && stemSeparator.hasCachedCoverage(stemAssetKey(id, version), sampleRate, start, end, wantFourForWindow)) {
                 stemTelemetry(outId, inId, id, start, "window", 0, "covered")
                 continue
@@ -663,11 +698,11 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                 thermalInterrupted.set(false)
                 yielded.set(false)
                 if (!PrepThermalGate.awaitReady({ PrepThermalGate.currentStatus(context) }) {
-                        released || stopped || !stemsEnabled() || memoryGeneration != stemMemoryGeneration.get()
+                        released || stopped || !stemsEnabled() || !wanted() || memoryGeneration != stemMemoryGeneration.get()
                     }) return false
                 // Hold off, holding nothing, while the pair's analysis/decode, a session build or a mix needs the cores.
                 if (!awaitStemAdmission(
-                        yieldReason = ::currentStemYieldReason,
+                        yieldReason = { currentStemYieldReason() ?: if (yieldToLive()) "live_stems" else null },
                         giveUp = {
                             released || stopped || !stemsEnabled() || !wanted() ||
                                 memoryGeneration != stemMemoryGeneration.get()
@@ -701,6 +736,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                                 !npuStemBridge.canPrepareStems() -> "stems_unavailable"
                                 token.isCancelled -> "token_cancelled"
                                 thermalPause -> "thermal"
+                                yieldToLive() -> "yield_live_stems"
                                 analysisPending -> "yield_analysis"
                                 floorPending -> "yield_floor"
                                 planningStalled -> "yield_planning"
@@ -710,8 +746,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                             }
                             if (cause != null) {
                                 abortCause.compareAndSet(null, cause)
-                                if (cause == "yield_analysis" || cause == "yield_floor" ||
-                                    cause == "yield_decode" || cause == "yield_planning") yielded.set(true)
+                                if (cause.startsWith("yield_")) yielded.set(true)
                             }
                             cause != null
                         }
@@ -724,13 +759,10 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                             var began = elapsedNow()
                             prefetchStemWindows(
                                 windows = listOf(window), enabled = ::stemsEnabled, shouldAbort = abort,
-                                decode = { start, end ->
+                                decode = { _, _ ->
                                     began = elapsedNow()
                                     AudioCriticalWindow.awaitIfCritical(abort)
-                                    if (abort()) null else StemWindowPlanner.sliceLoopRegion(
-                                        loopRegion(id, source.uri, source.durationSeconds, start, end, sampleRate),
-                                        sampleRate, start, end,
-                                    )
+                                    if (abort()) null else read()
                                 },
                                 cached = { pcm -> pcm.assetVersion?.let { asset ->
                                     stemSeparator.cachedOnly(stemAssetKey(id, asset),
@@ -774,7 +806,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             } while (thermalInterrupted.get() || yielded.get())
             complete = complete && windowReady.get()
         }
-        return complete && anyPlanned
+        return complete
     }
 
     private fun stemMemorySufficient(heapReserveBytes: Long): Boolean = runCatching {
