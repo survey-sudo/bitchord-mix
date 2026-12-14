@@ -127,6 +127,7 @@ internal class EnginePlayer(
     /** Linear loudness-normalization gain for a track: the figure the ExoPlayer path's LoudnessProcessor reads. */
     private val loudness: (String) -> Float,
     private val enabled: () -> Boolean,
+    private val needsExoSource: (MediaItem) -> Boolean,
     /** Hand playback back to ExoPlayer at (index, positionMs). The id, if any, is an item whose tape
      * could not be produced, so the service stops offering it to the engine. [failure] is true when the
      * engine itself broke (no active tape, output error), false for an ordinary boundary hand-back
@@ -310,6 +311,9 @@ internal class EnginePlayer(
     /** The plan the native engine actually holds armed (or is mixing); null until one is. Main thread. */
     fun planId(): String? = anchor?.takeIf { armed || committed }?.planId
     fun generationNow(): Long = generation
+    /** True from the native commit horizon (350 ms before a mix starts) until its handover: a mix that
+     * must not be cut. An armed script that has not reached the horizon is still withdrawable. Main thread. */
+    fun transitionCommitted(): Boolean = committed
     fun stepName(): String = attempt.name
     /** The engine's preparation state in the vocabulary devctl and the inspector already read. Main thread. */
     fun prepState(): PrepState = when {
@@ -416,6 +420,12 @@ internal class EnginePlayer(
             // A burst of scrubs leaves only its newest target eligible for delivery.
             yield()
             if (epoch != token) return@launch
+            // A skip or queue replacement can bypass the service's initial entry checks.
+            if (needsExoSource(entry.item)) {
+                holding = false
+                fallback(index, targetMs, null, false)
+                return@launch
+            }
             val requested = (exactFrame ?: (targetMs * 48)).coerceAtLeast(0)
             val playable = CompletableDeferred<Tape?>()
             val completed = async {
@@ -483,6 +493,11 @@ internal class EnginePlayer(
         staging = scope.launch {
             withContext(serial) { NativeEngine.withdraw(out.handle, old) }
             if (gen != generation || next == null) return@launch
+            if (needsExoSource(next.item)) {
+                attempt = EngineStep.EXO_BOUNDARY
+                log("EXO_BOUNDARY", "source_upgrade")
+                return@launch
+            }
             val b = decode(next, token, gen)
             if (gen != generation) return@launch
             // A source match can land while incoming is null, before any update can
@@ -644,9 +659,10 @@ internal class EnginePlayer(
         val b = incoming
         val handover = v[0] == 5L
         if (handover) anchor?.takeIf { armed || committed }?.let { controller.enginePreparer()?.completeEngineMix(it.planId, it.generation) }
-        if (b == null || v[0] == 8L || !enabled()) {
+        val needsResolver = needsExoSource(items[next].item)
+        if (b == null || v[0] == 8L || !enabled() || needsResolver) {
             output?.playing = false
-            fallback(next, if (handover) v[7] / 48 else 0, items.getOrNull(next)?.item?.mediaId.takeIf { enabled() }, false)
+            fallback(next, if (handover) v[7] / 48 else 0, items[next].item.mediaId.takeIf { enabled() && !needsResolver }, false)
             return
         }
         committed = false

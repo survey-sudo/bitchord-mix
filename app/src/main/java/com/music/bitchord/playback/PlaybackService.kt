@@ -82,7 +82,10 @@ import com.music.bitchord.playback.audio.DspChain
 import com.music.bitchord.playback.engine.EnginePlayer
 import com.music.bitchord.playback.engine.EngineEntryState
 import com.music.bitchord.playback.engine.EngineEntryVerdict
+import com.music.bitchord.playback.engine.SettingsYield
 import com.music.bitchord.playback.engine.engineEntryVerdict
+import com.music.bitchord.playback.engine.engineSettingsRefusal
+import com.music.bitchord.playback.engine.engineSettingsYield
 import com.music.bitchord.playback.engine.tapeRefusal
 import com.music.bitchord.playback.djmix.DevOverrides
 import com.music.bitchord.playback.cast.CastController
@@ -674,7 +677,8 @@ class PlaybackService : MediaLibraryService() {
     /**
      * The settings the engine cannot honour. It plays at unity speed, leaves silences alone and bypasses
      * the bit-perfect sinks, so each of those keeps playback on ExoPlayer (spec §2.6). The engine asks
-     * this at every boundary; a user who changes one mid-queue is handed back at the next track change.
+     * this at every boundary; AutoMix off, a speed other than 1 and skip-silence are also acted on the
+     * moment they change, see [yieldEngineForSettings].
      */
     private fun wantsEngine() = DevOverrides.engineAutomix && !engineKilled() && AppSettings.smartFadeEnabled.value &&
         AppSettings.bitPerfectMode.value == BitPerfectMode.OFF &&
@@ -718,8 +722,6 @@ class PlaybackService : MediaLibraryService() {
         // A debug build that opted out, or AutoMix off: no state, no log, no telemetry. Plain playback
         // (and the plain gapless/crossfade settings) is ExoPlayer's, exactly as before the engine existed.
         if (!DevOverrides.engineAutomix || !AppSettings.smartFadeEnabled.value) return
-        engineEntryJob?.cancel()
-        mainHandler.removeCallbacksAndMessages(engineEntryToken)
         val target = EngineEntryTarget(item.mediaId, exo.currentMediaItemIndex,
             SystemClock.uptimeMillis() + ENGINE_ENTRY_WINDOW_MS)
         attemptEngineEntry(target)
@@ -744,6 +746,12 @@ class PlaybackService : MediaLibraryService() {
             legacyPhase = controller?.legacyPhaseName(),
             versionSwapActive = versionSwapJob?.isActive == true,
             speakersActive = speakers.active,
+            // Entering stops ExoPlayer and then waits for the tape to decode (the first audio came 1.4 s
+            // after entry in the M6 soak), so over audible playback it would cut the music and leave
+            // silence. Only an item nobody is hearing yet is taken over; see [EngineEntryState.itemAudibleMs].
+            itemAudibleMs = exo?.takeIf { it.isPlaying }?.currentPosition,
+            needsExoSource = exo?.currentMediaItem?.let(::needsExoSource) == true ||
+                (exo != null && exo.nextMediaItemIndex != C.INDEX_UNSET && needsExoSource(exo.getMediaItemAt(exo.nextMediaItemIndex))),
         ))
     }
 
@@ -766,7 +774,8 @@ class PlaybackService : MediaLibraryService() {
         // flips Exo -> engine -> Exo, with a gap and a full re-prepare, at every transition.
         engineEntryJob = scope.launch {
             val refusal = withContext(Dispatchers.IO) { trackAnalyzer.tapeRefusal(item) }
-            mainHandler.post {
+            mainHandler.postAtTime(post@{
+                if (player?.currentMediaItem != item) return@post
                 if (refusal != null) { noteEngineEntry(target, "refused not_tapeable($refusal)"); return@post }
                 // The check above took time: re-run the whole verdict before switching.
                 val again = engineEntryVerdictFor(target)
@@ -775,7 +784,7 @@ class PlaybackService : MediaLibraryService() {
                 // next boundary asks again; this one stays on ExoPlayer, untouched.
                 if (!enterEngine(player ?: return@post)) { noteEngineEntry(target, "refused focus_unavailable"); return@post }
                 noteEngineEntry(target, "entered")
-            }
+            }, engineEntryToken, SystemClock.uptimeMillis())
         }
     }
 
@@ -799,7 +808,7 @@ class PlaybackService : MediaLibraryService() {
         val play = exo.playWhenReady
         val dsp = DspChain()
         val next = EnginePlayer(this, trackAnalyzer, controller, dsp, processDjmixServices?.telemetryWriter,
-            ::loudnessGainFor, ::wantsEngine, ::returnToExo, processDjmixServices?.let { it::nextMixGeneration })
+            ::loudnessGainFor, ::wantsEngine, ::needsExoSource, ::returnToExo, processDjmixServices?.let { it::nextMixGeneration })
         // A playing entry takes the engine's focus while ExoPlayer is still the audible player and
         // the session still has the foreground state it earned by playing. Once ExoPlayer is
         // stopped, a refusal (Android 15+ ignores focus requests from an app that is not
@@ -838,6 +847,18 @@ class PlaybackService : MediaLibraryService() {
     private var returningToExo = false
     private val returnToExoToken = Any()
 
+    // Tape playback pins a YouTube id to its analysis rendition. Leave the resolver, the second
+    // look and any already-selected alternate rendition together on ExoPlayer instead of playing
+    // the canonical tape over a better copy. This is a routing decision, not a failed decode.
+    private fun needsExoSource(item: MediaItem): Boolean {
+        val uri = item.localConfiguration?.uri ?: return false
+        if (!uri.isHierarchical || uri.scheme != "bitchord" || uri.getQueryParameter("v") == null) return false
+        val id = item.mediaId
+        return QualityUpgrade.cacheTag(uri) != null || QualityUpgrade.isPending(id) ||
+            QualityUpgrade.shelvedFor(id) != null || (upgradeFor == id && upgradeJob?.isActive == true) ||
+            QualityUpgrade.couldStillUpgrade(id, uri)
+    }
+
     /** The idle ExoPlayer should never be mid-crossfade while the engine owns playback. If it is,
      * wait for the controller to settle rather than swap the session under it, and never throw
      * from the engine's coroutine. After the bound the hand-back goes ahead: silence is worse. */
@@ -846,14 +867,10 @@ class PlaybackService : MediaLibraryService() {
             failure -> "engine_failure"
             !wantsEngine() -> "engine_not_wanted(${if (engineKilled()) "kill_switch" else if (engineBreakerOpen()) "engine_faulted" else "setting"})"
             refused != null -> "next_tape_unavailable"
+            engine?.let { index in 0 until it.mediaItemCount && needsExoSource(it.getMediaItemAt(index)) } == true -> "source_upgrade"
             else -> "queue_end_or_no_incoming"
         }
-        DevOverrides.engineEntry = "returned_to_exo reason=$why index=$index positionMs=$position refused=${refused ?: "none"}"
-        android.util.Log.i("BitChordEngine", "entry ${DevOverrides.engineEntry}")
-        scope.launch(Dispatchers.IO) {
-            processDjmixServices?.telemetryWriter?.emit(TelemetryEventType.MIX_TIMING,
-                state = "ENGINE_RETURNED_TO_EXO", outId = refused.orEmpty(), detail = DevOverrides.engineEntry)
-        }
+        announceReturnToExo(why, index, position, refused)
         if (failure) {
             engineFailures.addLast(SystemClock.uptimeMillis())
             while (engineFailures.size > ENGINE_BREAKER_FAILURES) engineFailures.removeFirst()
@@ -865,14 +882,88 @@ class PlaybackService : MediaLibraryService() {
         handBackToExo(index, position, 0)
     }
 
-    private fun handBackToExo(index: Int, position: Long, attempt: Int) {
-        val current = engine ?: return
+    private fun announceReturnToExo(why: String, index: Int, position: Long, refused: String?) {
+        DevOverrides.engineEntry = "returned_to_exo reason=$why index=$index positionMs=$position refused=${refused ?: "none"}"
+        android.util.Log.i("BitChordEngine", "entry ${DevOverrides.engineEntry}")
+        scope.launch(Dispatchers.IO) {
+            processDjmixServices?.telemetryWriter?.emit(TelemetryEventType.MIX_TIMING,
+                state = "ENGINE_RETURNED_TO_EXO", outId = refused.orEmpty(), detail = DevOverrides.engineEntry)
+        }
+    }
+
+    /**
+     * Hands playback from the engine to ExoPlayer at the engine's own position, for something only
+     * ExoPlayer does (a version swap, a manual quality upgrade) or something the engine cannot honour
+     * (a setting changed mid-track). The reason is logged as `ENGINE_RETURNED_TO_EXO`. Not a failure, so
+     * the breaker does not count it, and the item stays eligible: the engine re-enters at a later
+     * boundary the listener starts. Everything the engine had armed ends with it: [EnginePlayer] bumps
+     * its generation and closes the native engine, so no prepared script can run against whatever
+     * source ExoPlayer plays next. [then] runs once ExoPlayer owns playback, immediately if it already does.
+     */
+    private fun yieldEngineToExo(reason: String, then: (() -> Unit)? = null) {
+        val live = engine
+        if (live == null) { then?.invoke(); return }
+        val index = live.currentMediaItemIndex
+        val position = live.currentPosition
+        val item = live.currentMediaItem
+        announceReturnToExo(reason, index, position, null)
+        handBackToExo(index, position, 0) {
+            if (player?.currentMediaItem == item) then?.invoke()
+        }
+    }
+
+    /**
+     * A listener setting the engine cannot honour changed while it plays. Speed other than 1 and
+     * skip-silence cannot be heard through the tape, and AutoMix off means the plain ExoPlayer playback
+     * the listener chose, so the engine yields now rather than at the next track boundary: an armed mix
+     * is withdrawn with it. A mix already past its commit horizon finishes first; the boundary hand-back
+     * then takes over at its handover point with nothing cut.
+     */
+    private fun yieldEngineForSettings() {
+        val live = engine ?: return
+        val refusal = engineSettingsRefusal(
+            automixOn = AppSettings.smartFadeEnabled.value,
+            bitPerfectOff = AppSettings.bitPerfectMode.value == BitPerfectMode.OFF,
+            speedUnity = AppSettings.playbackSpeed.value == 1f,
+            skipSilenceOff = !AppSettings.skipSilence.value,
+        )
+        when (engineSettingsYield(refusal, live.transitionCommitted())) {
+            SettingsYield.STAY -> Unit
+            SettingsYield.AT_BOUNDARY ->
+                android.util.Log.i("BitChordEngine", "settings yield deferred to handover reason=$refusal")
+            SettingsYield.NOW -> yieldEngineToExo("setting_changed($refusal)")
+        }
+    }
+
+    /** Runs [block] once ExoPlayer, just handed the queue, has prepared it (the smooth version swap
+     * needs a READY player to crossfade with). Bounded: after [ENGINE_HANDBACK_READY_MS] it runs anyway,
+     * because the swap's own direct-replace branch is the right answer for a player that is not ready. */
+    private fun afterExoReady(item: MediaItem, block: () -> Unit) {
+        val exo = player ?: return
+        versionSwapJob?.cancel()
+        versionSwapJob = scope.launch {
+            withTimeoutOrNull(ENGINE_HANDBACK_READY_MS) {
+                while (exo.playbackState != Player.STATE_READY && exo.currentMediaItem == item) delay(20)
+            }
+            // A skip, queue replacement or another swap wins over this delayed request.
+            if (engine == null && player === exo && exo.currentMediaItem == item) block()
+        }
+    }
+
+    private fun handBackToExo(index: Int, position: Long, attempt: Int, then: (() -> Unit)? = null) {
+        val current = engine ?: run { then?.invoke(); return }
         val exo = player ?: return
         val controller = crossfade ?: return
         mainHandler.removeCallbacksAndMessages(returnToExoToken)
         if (controller.isTransitioning()) {
             if (attempt < RETURN_TO_EXO_RETRIES) {
-                mainHandler.postAtTime({ handBackToExo(index, position, attempt + 1) }, returnToExoToken,
+                val item = current.currentMediaItem
+                mainHandler.postAtTime({
+                    if (engine === current && (then == null || current.currentMediaItem == item)) {
+                        if (then == null) handBackToExo(index, position, attempt + 1)
+                        else handBackToExo(current.currentMediaItemIndex, current.currentPosition, attempt + 1, then)
+                    }
+                }, returnToExoToken,
                     SystemClock.uptimeMillis() + RETURN_TO_EXO_RETRY_MS)
                 return
             }
@@ -905,6 +996,7 @@ class PlaybackService : MediaLibraryService() {
         // Output changes made while the engine owned the audio (device, precision, route) were applied to
         // the engine's own track or skipped for ExoPlayer; judge them again now that ExoPlayer is back.
         requestOutputReconfiguration()
+        then?.invoke()
     }
 
     /**
@@ -1513,7 +1605,8 @@ class PlaybackService : MediaLibraryService() {
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             invalidateQueueUndo()
-            if (mediaItem != null && engine == null && !returningToExo) player?.let { enterEngineAtBoundary(it, mediaItem) }
+            engineEntryJob?.cancel()
+            mainHandler.removeCallbacksAndMessages(engineEntryToken)
             // The player this fired on, which is by definition the one the
             // session is currently pointed at.
             val exoPlayer = activePlayer ?: return
@@ -1534,6 +1627,7 @@ class PlaybackService : MediaLibraryService() {
                 return
             }
 
+            if (mediaItem != null && engine == null && !returningToExo) player?.let { enterEngineAtBoundary(it, mediaItem) }
             // A receiver, if it is the speaker, is put on whatever became
             // current — or it is the one that moved, and this is the phone
             // catching up, which [CastPlayback] tells apart by track.
@@ -3087,7 +3181,9 @@ class PlaybackService : MediaLibraryService() {
         targetMediaItem: MediaItem,
         onSwapCommitted: (() -> Unit)? = null,
     ) {
-        val activePlayer = player ?: return
+        // Crossfades two ExoPlayers; the engine owns neither. Hand back at the current position, let
+        // ExoPlayer prepare the queue so there is a READY player to fade from, then swap as before.
+        val activePlayer = activePlayer ?: return
         val currentIndex = activePlayer.currentMediaItemIndex
         if (currentIndex !in 0 until activePlayer.mediaItemCount) return
         val currentItem = activePlayer.currentMediaItem ?: return
@@ -3116,6 +3212,14 @@ class PlaybackService : MediaLibraryService() {
             return
         }
 
+        if (activePlayer is EnginePlayer) {
+            if (activePlayer.transitionCommitted()) return
+            yieldEngineToExo("version_swap") {
+                afterExoReady(currentItem) { smoothSwapCurrentTrackVersion(targetMediaItem, onSwapCommitted) }
+            }
+            return
+        }
+        if (activePlayer !is ExoPlayer) return
         val sourceSong = currentItem.toSong()
         val targetSong = targetMediaItem.toSong()
         // YouTube's own map for an officially paired cut, which needs nothing
@@ -3575,7 +3679,8 @@ class PlaybackService : MediaLibraryService() {
      * video and audio versions of a track.
      */
     private fun swapCurrentToVersion(args: Bundle) {
-        if (engine != null) return
+        // The swap replaces the playing item, which only ExoPlayer plays from a different source than
+        // the engine's tape. Hand playback back at the current position, then swap as before.
         val activePlayer = this@PlaybackService.activePlayer ?: return
         val index = activePlayer.currentMediaItemIndex
         if (index !in 0 until activePlayer.mediaItemCount) return
@@ -3585,6 +3690,7 @@ class PlaybackService : MediaLibraryService() {
         val targetIsVideo = args.getBoolean("targetIsVideo", false)
 
         if (targetVideoId == null || targetVideoId == song.videoId) return
+        if (engine != null) { yieldEngineToExo("version_swap") { swapCurrentToVersion(args) }; return }
 
         val position = activePlayer.currentPosition
         val wasPlaying = activePlayer.isPlaying
@@ -6136,7 +6242,10 @@ class PlaybackService : MediaLibraryService() {
      * listener hears one cut, for the change they asked for.
      */
     private fun upgradeQualityNow() {
-        if (engine != null) return
+        // The listener asked for a better copy of what is playing. The engine's tape is the track's
+        // analysis rendition and cannot be re-sourced under a plan, so the request is served by
+        // ExoPlayer: hand back at the current position, then look as before.
+        if (engine != null) { yieldEngineToExo("quality_upgrade_requested") { upgradeQualityNow() }; return }
         val player = player ?: return
         val mediaId = player.currentMediaItem?.mediaId ?: return
         // Do not charge the manual cooldown for a command that merely arrived
@@ -8805,6 +8914,15 @@ class PlaybackService : MediaLibraryService() {
             AppSettings.skipSilence.collect { on -> eachPlayer { it.skipSilenceEnabled = on } }
         }
         scope.launch {
+            // The engine plays tapes at unity speed with silences intact and is not the plain playback
+            // AutoMix-off means, so each of these is acted on when it changes, not at the next boundary.
+            // The idle ExoPlayers have taken the new values by the time it is handed the queue (the
+            // collectors above and below set them whether or not the engine owns playback).
+            combine(AppSettings.smartFadeEnabled, AppSettings.playbackSpeed, AppSettings.skipSilence,
+                AppSettings.bitPerfectMode) { _, _, _, _ -> Unit }
+                .collect { yieldEngineForSettings() }
+        }
+        scope.launch {
             // The queue as it stands is re-judged at once, rather than at the
             // next track, and read-ahead may have been warming a video.
             AppSettings.preferMusicOnly.drop(1).collect {
@@ -11353,6 +11471,7 @@ class PlaybackService : MediaLibraryService() {
         const val PLAYER_POSITION_SNAPSHOT_INTERVAL_MS = 250L
         const val RETURN_TO_EXO_RETRIES = 40
         const val RETURN_TO_EXO_RETRY_MS = 50L
+        const val ENGINE_HANDBACK_READY_MS = 3_000L
         const val ENGINE_REFUSED_MAX = 64
         const val ENGINE_ENTRY_WINDOW_MS = 5_000L
         const val ENGINE_ENTRY_RETRY_MS = 100L

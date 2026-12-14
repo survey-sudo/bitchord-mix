@@ -56,6 +56,35 @@ class EngineEntryVerdictTest {
         assertEquals("item_changed(now=b)", verdict.reason)
     }
 
+    @Test fun anItemExoPlayerIsAudiblyPlayingIsNotTakenOver() {
+        // Entry stops ExoPlayer and then waits for the tape: over audible playback it cuts the music and
+        // leaves silence. Final for this boundary (retrying only finds the item further in), and it
+        // reports where the music was so the log shows what entry would have cut.
+        val verdict = engineEntryVerdict(ready().copy(itemAudibleMs = 4200))
+        assertEquals("exo_audible(positionMs=4200)", verdict.reason)
+        assertEquals(false, verdict.transient)
+        // An item nobody is hearing yet (paused, buffering) is still taken over.
+        assertNull(engineEntryVerdict(ready().copy(itemAudibleMs = null)).reason)
+    }
+
+    @Test fun theEntryVerdictAndTheMidTrackYieldReadTheSameSettings() {
+        val automix = engineSettingsRefusal(automixOn = false, bitPerfectOff = true, speedUnity = true, skipSilenceOff = true)
+        val speed = engineSettingsRefusal(automixOn = true, bitPerfectOff = true, speedUnity = false, skipSilenceOff = true)
+        val silence = engineSettingsRefusal(automixOn = true, bitPerfectOff = true, speedUnity = true, skipSilenceOff = false)
+        assertEquals(listOf("automix_off", "playback_speed", "skip_silence"), listOf(automix, speed, silence))
+        assertEquals(automix, engineEntryVerdict(ready().copy(automixOn = false)).reason)
+        assertEquals(speed, engineEntryVerdict(ready().copy(speedUnity = false)).reason)
+        assertEquals(silence, engineEntryVerdict(ready().copy(skipSilenceOff = false)).reason)
+        assertNull(engineSettingsRefusal(automixOn = true, bitPerfectOff = true, speedUnity = true, skipSilenceOff = true))
+    }
+
+    @Test fun aSettingChangeWithdrawsAnArmedMixAtOnceButNeverCutsOneThatIsPlaying() {
+        assertEquals(SettingsYield.STAY, engineSettingsYield(refusal = null, transitionCommitted = false))
+        assertEquals(SettingsYield.STAY, engineSettingsYield(refusal = null, transitionCommitted = true))
+        assertEquals(SettingsYield.NOW, engineSettingsYield("automix_off", transitionCommitted = false))
+        assertEquals(SettingsYield.AT_BOUNDARY, engineSettingsYield("playback_speed", transitionCommitted = true))
+    }
+
     @Test fun theKillSwitchBeatsEveryOtherReasonThatWouldAlsoApply() {
         // A killed engine must read as killed in telemetry even while a legacy phase is winding down.
         val verdict = engineEntryVerdict(ready().copy(killSwitch = true, legacyPhase = "FADING", controllerReady = false))
