@@ -19,6 +19,13 @@ def parser():
     sub = p.add_subparsers(dest='action', required=True)
     s = sub.add_parser('configure'); s.add_argument('--automix', choices=('on', 'off')); s.add_argument('--energy', help='auto or an integer 0..100')
     s.add_argument('--engine-automix', choices=('on', 'off'), help='debug-only continuous native engine; off keeps ExoPlayer')
+    s.add_argument('--speed', type=float, help='playback speed 0.25..3 (AppSettings.playbackSpeed)')
+    s.add_argument('--skip-silence', choices=('on', 'off'), help='AppSettings.skipSilence')
+    s = sub.add_parser('shuffle'); s.add_argument('state', choices=('on', 'off'))
+    s = sub.add_parser('queue-remove'); s.add_argument('index', type=int, help='absolute queue index (see status.queue)')
+    s = sub.add_parser('queue-stream'); s.add_argument('media_id', help='YouTube video id')
+    s.add_argument('--title'); s.add_argument('--artist')
+    s.add_argument('--mode', choices=('next', 'end', 'replace'), help='default next; replace starts a new queue (then use play)')
     s = sub.add_parser('engine'); s.add_argument('query', choices=('status', 'events', 'capture'))
     s = sub.add_parser('search'); s.add_argument('query', nargs='?', default=''); s.add_argument('--limit', type=int, default=50)
     s = sub.add_parser('pair'); s.add_argument('out_id'); s.add_argument('in_id')
@@ -60,7 +67,12 @@ def rpc(args):
     keys = {'out_id': 'outId', 'in_id': 'inId', 'media_id': 'mediaId', 'plan_id': 'planId'}
     request = {keys.get(k, k): v for k, v in vars(args).items()
                if k not in ('package', 'timeout', 'output') and v is not None}
+    if args.action == 'shuffle':
+        request['shuffle'] = request.pop('state') == 'on'
     if args.action == 'configure':
+        if args.skip_silence is not None:
+            request.pop('skip_silence')
+            request['skipSilence'] = args.skip_silence == 'on'
         if args.automix is not None:
             request['automix'] = args.automix == 'on'
         if args.engine_automix is not None:

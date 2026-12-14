@@ -23,11 +23,26 @@ import org.junit.Test
 
 class DevctlProtocolTest {
     @Test fun allDocumentedActionsAreAccepted() {
-        for (action in DevctlRequest.ACTIONS - setOf("pair", "next", "override", "seek-before", "configure", "engine")) DevctlRequest(action).validate()
+        for (action in DevctlRequest.ACTIONS - setOf("pair", "next", "override", "seek-before", "configure", "engine", "shuffle", "queue-remove", "queue-stream")) DevctlRequest(action).validate()
         for (query in listOf("status", "events", "capture")) DevctlRequest("engine", query = query).validate()
         DevctlRequest("pair", outId = "A", inId = "B").validate()
         DevctlRequest("next", mediaId = "B").validate()
         DevctlRequest("seek-before", seconds = 5.0, planId = "p").validate()
+    }
+
+    @Test fun playerControlActionsValidateTheirArguments() {
+        DevctlRequest("configure", speed = 1.25).validate()
+        DevctlRequest("configure", skipSilence = true).validate()
+        DevctlRequest("shuffle", shuffle = false).validate()
+        DevctlRequest("queue-remove", index = 1).validate()
+        DevctlRequest("queue-stream", mediaId = "dQw4w9WgXcQ").validate()
+        for (mode in DevctlRequest.STREAM_MODES) DevctlRequest("queue-stream", mediaId = "dQw4w9WgXcQ", mode = mode, title = "T").validate()
+        for (request in listOf(DevctlRequest("configure", speed = 0.1), DevctlRequest("configure", speed = 3.5),
+            DevctlRequest("configure", speed = Double.NaN), DevctlRequest("shuffle"), DevctlRequest("queue-remove"),
+            DevctlRequest("queue-remove", index = -1), DevctlRequest("queue-stream"), DevctlRequest("queue-stream", mediaId = "a b"),
+            DevctlRequest("queue-stream", mediaId = "abc", mode = "front"))) {
+            try { request.validate(); fail(request.toString()) } catch (_: IllegalArgumentException) { }
+        }
     }
 
     @Test fun explicitConfigurationUsesBoundedSettingsWithoutImplicitDefaultChanges() {

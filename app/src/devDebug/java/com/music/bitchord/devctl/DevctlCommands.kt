@@ -17,7 +17,11 @@ import com.music.bitchord.playback.ACTION_CLEAR_BOUNDED_CONTEXT
 import com.music.bitchord.playback.AutomixTelemetry
 import com.music.bitchord.playback.DevelopmentHooks
 import com.music.bitchord.playback.PlaybackService
+import com.music.bitchord.playback.QueueCoordinator
+import com.music.bitchord.playback.QueueCoordinator.asQueueEntry
 import com.music.bitchord.playback.QueueShuffle
+import com.music.bitchord.playback.removeQueueItemWithUndo
+import com.music.bitchord.playback.toggleShuffle
 import com.music.bitchord.playback.djmix.DjmixHeavyJobLock
 import com.music.bitchord.playback.djmix.PairPreparer
 import com.music.bitchord.playback.djmix.PreparedPair
@@ -28,6 +32,7 @@ import com.music.bitchord.playback.toMediaItem
 import com.music.bitchord.playback.toSong
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
@@ -39,6 +44,7 @@ import java.util.UUID
 import java.util.zip.ZipFile
 import kotlin.math.roundToLong
 
+private const val STREAM_DEFAULT_MODE = "next"
 private const val ENGINE_NO_PORTFOLIO = "The engine owns playback; it plans one mix per pair and keeps no ranked portfolio to list or override"
 
 internal class DevctlCommands(private val context: Context) {
@@ -67,6 +73,9 @@ internal class DevctlCommands(private val context: Context) {
                 request.automix?.let(AppSettings::setSmartFadeEnabled)
                 request.energy?.let(AppSettings::setAutomixEnergy)
                 if (request.energyAuto) AppSettings.setAutomixEnergyAuto()
+                // The app's own settings: PlaybackService collects both flows and applies them to the players.
+                request.speed?.let { AppSettings.setPlaybackSpeed(it.toFloat()) }
+                request.skipSilence?.let(AppSettings::setSkipSilence)
                 settingsJson()
             }
             "search" -> {
@@ -81,7 +90,8 @@ internal class DevctlCommands(private val context: Context) {
                     put("songs", JsonArray(hits.take(request.limit).map(::songJson)))
                 }
             }
-            "pair", "next", "play", "pause", "seek", "seek-before", "status" -> playback(request)
+            "pair", "next", "play", "pause", "seek", "seek-before", "status",
+            "shuffle", "queue-remove", "queue-stream" -> playback(request)
             "plan" -> selected().let { selected -> buildJsonObject {
                 put("plan", json.encodeToJsonElement(selected.transitionPlanV1))
                 put("captureStatus", selected.audioCaptureStatus)
@@ -122,6 +132,8 @@ internal class DevctlCommands(private val context: Context) {
         put("energyMode", AppSettings.automixEnergyMode.value.name)
         put("manualEnergy", AppSettings.automixEnergy.value)
         put("effectiveEnergy", AppSettings.effectiveMixEnergy())
+        put("playbackSpeed", AppSettings.playbackSpeed.value)
+        put("skipSilence", AppSettings.skipSilence.value)
     }
 
     private suspend fun library(): List<Song> =
@@ -151,6 +163,11 @@ internal class DevctlCommands(private val context: Context) {
         val nextItem = if (request.action == "next") requireNotNull(songs[request.mediaId]) {
             "Unknown library mediaId: ${request.mediaId} (use search)"
         }.copy(queueEntryId = UUID.randomUUID().toString(), queueTier = QueueTier.USER_QUEUE).toMediaItem() else null
+        // A streamed track as a search result queues it: a bare Song keyed by its YouTube video id; toMediaItem()
+        // turns that into the bitchord://watch?v=<id> item the resolver streams.
+        val streamSong = if (request.action == "queue-stream") Song(
+            videoId = requireNotNull(request.mediaId), title = request.title ?: request.mediaId, artist = request.artist.orEmpty(), thumbnailUrl = null,
+        ) else null
         val anchor = if (request.action == "seek-before") selected().transitionPlanV1 else null
         return withContext(Dispatchers.Main) {
             val future = MediaController.Builder(context, SessionToken(context, ComponentName(context, PlaybackService::class.java))).buildAsync()
@@ -172,6 +189,40 @@ internal class DevctlCommands(private val context: Context) {
                     "next" -> {
                         check(controller.currentMediaItem != null) { "No current track" }
                         controller.addMediaItem(controller.currentMediaItemIndex + 1, requireNotNull(nextItem))
+                    }
+                    "shuffle" -> {
+                        val wanted = requireNotNull(request.shuffle)
+                        // The same command the player's shuffle button sends; the service reorders the queue with it.
+                        if (controller.shuffleModeEnabled != wanted) controller.toggleShuffle()
+                        repeat(30) { if (controller.shuffleModeEnabled != wanted) delay(100) }
+                        check(controller.shuffleModeEnabled == wanted) { "Shuffle did not change to $wanted (party lock or bounded-queue edit pending?)" }
+                    }
+                    "queue-remove" -> {
+                        val index = requireNotNull(request.index)
+                        check(index < controller.mediaItemCount) { "No queue item at index $index (queue has ${controller.mediaItemCount})" }
+                        // The queue screen's remove action: service-side removal with Undo history.
+                        check(controller.removeQueueItemWithUndo(index, controller.getMediaItemAt(index).toSong())) {
+                            "Service refused removing queue item $index (stale queue or party lock)"
+                        }
+                    }
+                    "queue-stream" -> {
+                        val song = requireNotNull(streamSong)
+                        val mode = request.mode ?: STREAM_DEFAULT_MODE
+                        if (mode == "replace") {
+                            check(controller.sendCustomCommand(SessionCommand(ACTION_CLEAR_BOUNDED_CONTEXT, Bundle.EMPTY), Bundle.EMPTY).await().resultCode == 0) {
+                                "Could not clear bounded queue context"
+                            }
+                            val item = QueueShuffle.withQueueMetadata(
+                                song.copy(queueEntryId = UUID.randomUUID().toString(), queueTier = QueueTier.CONTEXT).toMediaItem(), newCanonicalIndex = 0)
+                            QueueShuffle.setCanonicalContext(listOf(item))
+                            controller.setMediaItems(listOf(item), 0, 0L)
+                            controller.prepare()
+                        } else {
+                            // The queue screen's "play next" / "add to queue": user-queue tier at the coordinator's index.
+                            val timeline = (0 until controller.mediaItemCount).map { controller.getMediaItemAt(it).toSong() }
+                            val at = QueueCoordinator.findUserQueueInsertionIndex(timeline, controller.currentMediaItemIndex, isNext = mode == "next")
+                            controller.addMediaItem(at, song.asQueueEntry(QueueTier.USER_QUEUE).toMediaItem())
+                        }
                     }
                     "play" -> { controller.prepare(); controller.play() }
                     "pause" -> controller.pause()
@@ -200,6 +251,7 @@ internal class DevctlCommands(private val context: Context) {
                         put("prepState", pair.state.name); put("planId", pair.transitionPlanV1?.planId); put("generation", pair.generation)
                     }
                     put("currentIndex", controller.currentMediaItemIndex); put("positionMs", controller.currentPosition)
+                    put("shuffle", controller.shuffleModeEnabled)
                     put("isPlaying", controller.isPlaying); put("playWhenReady", controller.playWhenReady)
                     put("playbackState", controller.playbackState)
                     put("durationMs", controller.duration.takeIf { it >= 0 }?.let(::JsonPrimitive) ?: JsonNull)

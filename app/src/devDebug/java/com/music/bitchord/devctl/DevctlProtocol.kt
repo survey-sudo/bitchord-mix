@@ -28,6 +28,13 @@ internal data class DevctlRequest(
     val automix: Boolean? = null,
     val energy: Int? = null,
     val energyAuto: Boolean = false,
+    val speed: Double? = null,
+    val skipSilence: Boolean? = null,
+    val shuffle: Boolean? = null,
+    val index: Int? = null,
+    val title: String? = null,
+    val artist: String? = null,
+    val mode: String? = null,
 ) {
     fun validate() {
         require(action in ACTIONS) { "Unknown action: $action" }
@@ -37,7 +44,16 @@ internal data class DevctlRequest(
         require(energy == null || energy in 0..100) { "energy must be 0..100" }
         require(!energyAuto || energy == null) { "Choose manual energy or Auto, not both" }
         if (action == "engine") require(query in setOf("status", "events", "capture"))
-        if (action == "configure") require(engineAutomix != null || automix != null || energy != null || energyAuto) { "configure needs automix or energy" }
+        require(speed == null || (speed.isFinite() && speed in 0.25..3.0)) { "speed must be 0.25..3" }
+        if (action == "configure") require(engineAutomix != null || automix != null || energy != null || energyAuto ||
+            speed != null || skipSilence != null) { "configure needs automix, energy, speed or skip-silence" }
+        if (action == "shuffle") require(shuffle != null) { "shuffle needs on or off" }
+        if (action == "queue-remove") require(index != null && index >= 0) { "queue-remove needs a queue index >= 0" }
+        if (action == "queue-stream") {
+            require(!mediaId.isNullOrBlank() && mediaId.length <= 64 && mediaId.none { it.isWhitespace() }) { "queue-stream needs a video id" }
+            require((mode ?: STREAM_MODES.first()) in STREAM_MODES) { "mode must be one of $STREAM_MODES" }
+            require((title?.length ?: 0) <= 256 && (artist?.length ?: 0) <= 256) { "title/artist too long" }
+        }
         if (action == "pair") require(!outId.isNullOrBlank() && !inId.isNullOrBlank()) { "pair needs outId and inId" }
         if (action == "next") require(!mediaId.isNullOrBlank()) { "next needs mediaId" }
         if (action == "override") {
@@ -52,7 +68,9 @@ internal data class DevctlRequest(
 
     companion object {
         val ACTIONS = setOf("engine", "configure", "status", "search", "pair", "next", "play", "pause", "seek", "seek-before",
-            "plan", "scores", "log", "candidates", "override", "capture", "export", "reset-taste")
+            "plan", "scores", "log", "candidates", "override", "capture", "export", "reset-taste",
+            "shuffle", "queue-remove", "queue-stream")
+        val STREAM_MODES = listOf("next", "end", "replace")
         val json = Json { encodeDefaults = true; ignoreUnknownKeys = false }
     }
 }

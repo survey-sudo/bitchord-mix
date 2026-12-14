@@ -11,6 +11,10 @@ tools/devctl/devctl.sh configure --automix on --energy auto
 tools/devctl/devctl.sh search "song title" --limit 20
 tools/devctl/devctl.sh pair <out-media-id> <in-media-id>
 tools/devctl/devctl.sh next <media-id>
+tools/devctl/devctl.sh configure --speed 1.25 --skip-silence on   # AppSettings.playbackSpeed / skipSilence
+tools/devctl/devctl.sh shuffle on|off
+tools/devctl/devctl.sh queue-remove <queue-index>
+tools/devctl/devctl.sh queue-stream <youtube-video-id> [--title T] [--artist A] [--mode next|end|replace]
 tools/devctl/devctl.sh play
 tools/devctl/devctl.sh pause
 tools/devctl/devctl.sh seek 30
@@ -28,6 +32,8 @@ tools/devctl/devctl.sh reset-taste
 ```
 
 `configure` explicitly enables/disables AutoMix and optionally selects Auto energy or a manual 0–100 value through the existing `AppSettings` setters. Nothing is enabled or changed merely by installing DEVCTL or reading status. A fresh app install defaults AutoMix off, so start with `configure --automix on --energy auto`. Search also requires the normal app audio-library permission (on Android 13+, grant with `adb shell pm grant com.dev.bitchord android.permission.READ_MEDIA_AUDIO`).
+
+`configure --speed/--skip-silence` set the user-facing playback speed (0.25–3) and skip-silence, which `PlaybackService` applies to the players (and which the engine entry gate reads). `shuffle` sends the player's shuffle-button command and waits for it to take effect. `queue-remove` is the queue screen's service-side remove (with Undo history) of the item at an absolute queue index. `queue-stream` queues a streamed track as a search result does (`Song(videoId)` → `toMediaItem()`, `bitchord://watch?v=`): `next`/`end` use the user-queue insertion index; `replace` starts a fresh one-item queue (call `play`). Pass `--title/--artist` when source matching matters.
 
 `pair` requests A then B in Media3's queue and prepares it; `next` inserts a user-queue item after the current item. `seek-before` is guarded by the plan id and seeks the current outgoing deck to `frozenExitMs - N seconds`; it checks the retained plan ID and track pair (see live-generation limit below). `override` selects only a prepared portfolio candidate that the existing ranker already produced. It does not change ranking weights, scores, or portfolio membership, requires native verification and the existing safe lead window, and adds a `DEVCTL_OVERRIDE ... rankingUnchanged=true` placement reason to the retained plan and subsequent flag export.
 
