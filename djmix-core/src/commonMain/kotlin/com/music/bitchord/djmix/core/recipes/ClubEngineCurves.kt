@@ -1,6 +1,7 @@
 package com.music.bitchord.djmix.core.recipes
 
 import com.music.bitchord.djmix.core.contracts.DeckTarget
+import com.music.bitchord.djmix.core.contracts.DjArchetypeFamily
 import com.music.bitchord.djmix.core.contracts.DjTechnique
 import com.music.bitchord.djmix.core.contracts.EnvelopeKind
 import com.music.bitchord.djmix.core.contracts.EnvelopeLane
@@ -17,6 +18,7 @@ import com.music.bitchord.djmix.core.contracts.Vc109LaneKind
 import com.music.bitchord.djmix.core.contracts.energyFraction
 import com.music.bitchord.djmix.core.planner.MusicalEventAlignment.ARRIVAL_LIFT_DB
 import kotlin.math.PI
+import kotlin.math.roundToInt
 import kotlin.math.cos
 import kotlin.math.pow
 import kotlin.math.round
@@ -322,11 +324,19 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
             .filter { it > 0.0 && it < release }.distinct().sorted()
         val points = mutableListOf(0.0 to if (out) 1f else 0f)
         var aOwns = true
+        // A straight blend's single bass swap breathes, the way Apple's AutoMix hands over (owner's
+        // reference clips 2 and 7): A's low end leaves about 2 s (2-4 whole beats) before the strike
+        // and B's bass lands on it into a clean low end, instead of the two basses trading in a
+        // quarter beat. Peak moves, loops, stem and isolator moves keep their exchange as authored.
+        val breath = if (exchanges.size == 1 && technique.family == DjArchetypeFamily.CLEAN_PHRASE_HANDOVER) {
+            (2.0 / beat).roundToInt().coerceIn(2, 4) * beat
+        } else 0.0
         for ((index, center) in exchanges.withIndex()) {
             val before = exchanges.getOrNull(index - 1) ?: 0.0
             val after = exchanges.getOrNull(index + 1) ?: release
             val halfWidth = minOf(beat / 8, (center - before) / 2, (after - center) / 2)
-            points += swapPoints(center, 2 * halfWidth / beat, if (out == aOwns) 1f else 0f, if (out == aOwns) 0f else 1f)
+            val at = if (out && breath > 0.0) (center - breath).coerceAtLeast(maxOf(hold, before) + halfWidth) else center
+            points += swapPoints(at, 2 * halfWidth / beat, if (out == aOwns) 1f else 0f, if (out == aOwns) 0f else 1f)
             aOwns = !aOwns
         }
         if (aOwns) points += exchange(maxOf(points.last().first, hold, release - 4 * beat), release,
