@@ -244,7 +244,8 @@ class VocalTracker(
     @Volatile private var sessionThreads = 0
     private val lock = Any()
 
-    private fun session(): OrtSession? {
+    /** [legacyVocalOk]: this call is the 2-stem fallback, which may open umxhq even while SCNet is the resolved model. */
+    private fun session(legacyVocalOk: Boolean = false): OrtSession? {
         val threads = inferenceThreads()
         session?.takeIf { sessionThreads == threads }?.let { return it }
         synchronized(lock) {
@@ -254,11 +255,13 @@ class VocalTracker(
             return runCatching {
                 val file = File(modelPath())
                 // vc69 NPU: QNN when supported, CPU otherwise (automatic CPU fallback inside NpuSession).
-                NpuSession.open(file.absolutePath, threads, npuConfig(), npuVendor(), npuBackendPath(), npuCacheDir())
-                    .also {
-                        session = it
-                        sessionThreads = threads
-                    }
+                NpuSession.open(
+                    file.absolutePath, threads, npuConfig(), npuVendor(), npuBackendPath(), npuCacheDir(),
+                    legacyVocalOk = legacyVocalOk,
+                ).also {
+                    session = it
+                    sessionThreads = threads
+                }
             }.onFailure { AnalysisLog.warn("Vocal model unavailable; no mask will be produced", it) }
                 .getOrNull()
         }
@@ -456,6 +459,7 @@ class VocalTracker(
         left: FloatArray,
         right: FloatArray,
         rate: Double,
+        legacyVocalOk: Boolean = false,
     ): Pair<Pair<FloatArray, FloatArray>, Pair<FloatArray, FloatArray>>? {
         if (!VocalSpectrogram.available || left.isEmpty() || left.size != right.size) return null
         val sr = VocalSpectrogram.sampleRate
@@ -465,7 +469,7 @@ class VocalTracker(
         if (spec.frames > FIXED_FRAMES) return null
         val bins = spec.bins
         val frames = spec.frames
-        val active = session() ?: return null
+        val active = session(legacyVocalOk) ?: return null
         return runCatching {
             val backing = java.nio.ByteBuffer
                 .allocateDirect(VocalSpectrogram.CHANNELS * bins * FIXED_FRAMES * Float.SIZE_BYTES)

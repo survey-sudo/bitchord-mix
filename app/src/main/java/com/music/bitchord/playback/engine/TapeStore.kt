@@ -274,12 +274,20 @@ internal fun tapeDurationSeconds(item: MediaItem): Double {
         ?: runCatching { uri?.getQueryParameter("d")?.toDoubleOrNull() }.getOrNull() ?: 0.0
 }
 
-/** No network access during entry checks. Cached and local sources remain preferred. */
-internal fun TrackAnalyzer.tapeRefusal(item: MediaItem): String? {
+/**
+ * No network access during entry checks. Cached and local sources remain preferred.
+ * [streamAllowed] false accepts only a complete local or cached copy: used for an item whose tape
+ * already failed after entry, so its stream is not tried again until the copy has finished caching.
+ */
+internal fun TrackAnalyzer.tapeRefusal(item: MediaItem, streamAllowed: Boolean = true): String? {
     val uri = item.localConfiguration?.uri ?: return "no_uri"
     return try {
         val input = tapeInput(item.mediaId, uri, tapeDurationSeconds(item), forPreflight = true)
-        if (input != null) null else "no_playable_source"
+        when {
+            input == null -> "no_playable_source"
+            input.streaming && !streamAllowed -> "stream_failed_earlier"
+            else -> null
+        }
     } catch (e: Exception) {
         android.util.Log.w("BitChordEngine", "Tape preflight failed", e)
         "source_probe_failed"

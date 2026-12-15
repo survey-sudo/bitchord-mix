@@ -700,7 +700,11 @@ class PlaybackService : MediaLibraryService() {
         return engineFailures.size >= ENGINE_BREAKER_FAILURES
     }
 
-    /** Items whose tape could not be produced after the engine took them (bounded, main thread only). */
+    /**
+     * Items whose tape could not be produced after the engine took them (bounded, main thread only).
+     * Not a ban: the entry preflight offers such an item again once it has a complete local or cached
+     * copy, and declines it only while it would still stream (the stream that already failed).
+     */
     private val engineRefused = LinkedHashSet<String>()
     private var engineEntryJob: Job? = null
     private val engineEntryToken = Any()
@@ -739,7 +743,6 @@ class PlaybackService : MediaLibraryService() {
             breakerOpen = engineBreakerOpen(),
             bitPerfectOff = AppSettings.bitPerfectMode.value == BitPerfectMode.OFF,
             engineActive = engine != null,
-            refusedEarlier = target.mediaId in engineRefused,
             targetMediaId = target.mediaId,
             currentMediaId = exo?.currentMediaItem?.mediaId,
             controllerReady = exo != null && controller != null,
@@ -769,11 +772,15 @@ class PlaybackService : MediaLibraryService() {
             return
         }
         val item = player?.currentMediaItem ?: return
-        // Entering stops the legacy player, so only enter for an item the engine can
-        // actually tape. An item that failed once is not offered again: otherwise an uncached track
-        // flips Exo -> engine -> Exo, with a gap and a full re-prepare, at every transition.
+        // Entering stops the legacy player, so only enter for an item the engine can actually tape.
+        // An item whose tape failed after an earlier entry (usually a stream that stalled or arrived
+        // too slowly) is not offered its stream again: that would flip Exo -> engine -> Exo, with a
+        // gap and a full re-prepare, each time it comes round. It is offered again at the first
+        // boundary where a complete local or cached copy exists, so it is not kept off the engine
+        // for the rest of the session.
+        val streamAllowed = item.mediaId !in engineRefused
         engineEntryJob = scope.launch {
-            val refusal = withContext(Dispatchers.IO) { trackAnalyzer.tapeRefusal(item) }
+            val refusal = withContext(Dispatchers.IO) { trackAnalyzer.tapeRefusal(item, streamAllowed) }
             mainHandler.postAtTime(post@{
                 if (player?.currentMediaItem != item) return@post
                 if (refusal != null) { noteEngineEntry(target, "refused not_tapeable($refusal)"); return@post }
@@ -782,7 +789,11 @@ class PlaybackService : MediaLibraryService() {
                 if (again.reason != null) { noteEngineEntry(target, "refused ${again.reason} after tape check"); return@post }
                 // Not remembered in [engineRefused]: focus is the app's state, not the item's. The
                 // next boundary asks again; this one stays on ExoPlayer, untouched.
-                if (!enterEngine(player ?: return@post)) { noteEngineEntry(target, "refused focus_unavailable"); return@post }
+                if (!enterEngine(player ?: return@post)) {
+                    noteEngineEntry(target, if (crossfade == null) "refused controller_missing" else "refused focus_unavailable")
+                    return@post
+                }
+                engineRefused.remove(item.mediaId)
                 noteEngineEntry(target, "entered")
             }, engineEntryToken, SystemClock.uptimeMillis())
         }
@@ -799,9 +810,10 @@ class PlaybackService : MediaLibraryService() {
         }
     }
 
-    /** False when the engine could not take audio focus and playback is left exactly as it was. */
+    /** False when the engine did not take over (no crossfade controller, or audio focus refused) and
+     *  playback is left exactly as it was, so the entry is never counted as entered. */
     private fun enterEngine(exo: ExoPlayer): Boolean {
-        val controller = crossfade ?: return true
+        val controller = crossfade ?: return false
         val queue = (0 until exo.mediaItemCount).map(exo::getMediaItemAt)
         val index = exo.currentMediaItemIndex
         val position = exo.currentPosition
@@ -833,7 +845,7 @@ class PlaybackService : MediaLibraryService() {
         // System equalizers and the Equalizer/Output screens follow the AudioTrack that is sounding.
         if (next.audioSessionId > 0) AppSettings.audioSessionId.value = next.audioSessionId
         // The engine renders the mix itself, so a Flag raised while it plays takes its audio from the engine.
-        processDjmixServices?.engineAudioCapture = { file -> next.captureWavTo(file) }
+        processDjmixServices?.engineAudioCapture = { file, planId, generation -> next.captureWavTo(file, planId, generation) }
         next.repeatMode = exo.repeatMode
         next.volume = exo.volume
         next.setMediaItems(queue, index, position)
@@ -875,7 +887,9 @@ class PlaybackService : MediaLibraryService() {
             engineFailures.addLast(SystemClock.uptimeMillis())
             while (engineFailures.size > ENGINE_BREAKER_FAILURES) engineFailures.removeFirst()
         }
+        // Remembered only until the item has a complete copy: see [engineRefused] and the entry preflight.
         if (refused != null) {
+            engineRefused.remove(refused)
             engineRefused.add(refused)
             if (engineRefused.size > ENGINE_REFUSED_MAX) engineRefused.remove(engineRefused.first())
         }

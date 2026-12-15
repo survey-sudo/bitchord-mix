@@ -38,6 +38,7 @@ object SharedSpectrogramInference {
         var vocalFailure: Throwable? = null
 
         val vocalWorker = if (!both) null else Thread({
+            lowerToBackgroundPriority()
             val started = System.currentTimeMillis()
             try {
                 synchronized(vocalLock) {
@@ -55,7 +56,7 @@ object SharedSpectrogramInference {
             } finally {
                 syvenuMs = System.currentTimeMillis() - started
             }
-        }, "BitChord-syvenu")
+        }, "BitChord-syvenu").apply { priority = Thread.MIN_PRIORITY }
 
         vocalWorker?.start()
         val beatStarted = System.currentTimeMillis()
@@ -77,5 +78,19 @@ object SharedSpectrogramInference {
         }
         vocalFailure?.let { throw it }
         return Outcome(grid, presence, niroviMs, syvenuMs)
+    }
+
+    /**
+     * Analysis must not compete with audio or UI. The worker used to run on the background-priority
+     * analysis thread; a bare Thread does not inherit that. This module has no Android dependency,
+     * so THREAD_PRIORITY_BACKGROUND is set reflectively (as OrtStructureModel does); the Java
+     * MIN_PRIORITY set at creation is the JVM fallback.
+     */
+    private fun lowerToBackgroundPriority() {
+        runCatching {
+            Class.forName("android.os.Process")
+                .getMethod("setThreadPriority", Int::class.javaPrimitiveType)
+                .invoke(null, 10) // THREAD_PRIORITY_BACKGROUND
+        }
     }
 }

@@ -12,7 +12,7 @@ import org.junit.Test
 class EngineEntryVerdictTest {
     private fun ready() = EngineEntryState(
         flagOn = true, killSwitch = false, automixOn = true, speedUnity = true, skipSilenceOff = true,
-        breakerOpen = false, bitPerfectOff = true, engineActive = false, refusedEarlier = false,
+        breakerOpen = false, bitPerfectOff = true, engineActive = false,
         targetMediaId = "a", currentMediaId = "a", controllerReady = true, legacyPhase = null,
         versionSwapActive = false, speakersActive = false,
     )
@@ -31,7 +31,6 @@ class EngineEntryVerdictTest {
             ready().copy(skipSilenceOff = false) to "skip_silence",
             ready().copy(breakerOpen = true) to "engine_faulted",
             ready().copy(engineActive = true) to "engine_active",
-            ready().copy(refusedEarlier = true) to "tape_refused_earlier",
             ready().copy(speakersActive = true) to "speakers_active",
         )
         for ((state, reason) in declines) {
