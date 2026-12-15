@@ -700,7 +700,11 @@ class PlaybackService : MediaLibraryService() {
         return engineFailures.size >= ENGINE_BREAKER_FAILURES
     }
 
-    /** Items whose tape could not be produced after the engine took them (bounded, main thread only). */
+    /**
+     * Items whose tape could not be produced after the engine took them (bounded, main thread only).
+     * Not a ban: the entry preflight offers such an item again once it has a complete local or cached
+     * copy, and declines it only while it would still stream (the stream that already failed).
+     */
     private val engineRefused = LinkedHashSet<String>()
     private var engineEntryJob: Job? = null
     private val engineEntryToken = Any()
@@ -739,7 +743,6 @@ class PlaybackService : MediaLibraryService() {
             breakerOpen = engineBreakerOpen(),
             bitPerfectOff = AppSettings.bitPerfectMode.value == BitPerfectMode.OFF,
             engineActive = engine != null,
-            refusedEarlier = target.mediaId in engineRefused,
             targetMediaId = target.mediaId,
             currentMediaId = exo?.currentMediaItem?.mediaId,
             controllerReady = exo != null && controller != null,
@@ -769,11 +772,15 @@ class PlaybackService : MediaLibraryService() {
             return
         }
         val item = player?.currentMediaItem ?: return
-        // Entering stops the legacy player, so only enter for an item the engine can
-        // actually tape. An item that failed once is not offered again: otherwise an uncached track
-        // flips Exo -> engine -> Exo, with a gap and a full re-prepare, at every transition.
+        // Entering stops the legacy player, so only enter for an item the engine can actually tape.
+        // An item whose tape failed after an earlier entry (usually a stream that stalled or arrived
+        // too slowly) is not offered its stream again: that would flip Exo -> engine -> Exo, with a
+        // gap and a full re-prepare, each time it comes round. It is offered again at the first
+        // boundary where a complete local or cached copy exists, so it is not kept off the engine
+        // for the rest of the session.
+        val streamAllowed = item.mediaId !in engineRefused
         engineEntryJob = scope.launch {
-            val refusal = withContext(Dispatchers.IO) { trackAnalyzer.tapeRefusal(item) }
+            val refusal = withContext(Dispatchers.IO) { trackAnalyzer.tapeRefusal(item, streamAllowed) }
             mainHandler.postAtTime(post@{
                 if (player?.currentMediaItem != item) return@post
                 if (refusal != null) { noteEngineEntry(target, "refused not_tapeable($refusal)"); return@post }
@@ -783,6 +790,7 @@ class PlaybackService : MediaLibraryService() {
                 // Not remembered in [engineRefused]: focus is the app's state, not the item's. The
                 // next boundary asks again; this one stays on ExoPlayer, untouched.
                 if (!enterEngine(player ?: return@post)) { noteEngineEntry(target, "refused focus_unavailable"); return@post }
+                engineRefused.remove(item.mediaId)
                 noteEngineEntry(target, "entered")
             }, engineEntryToken, SystemClock.uptimeMillis())
         }
@@ -875,7 +883,9 @@ class PlaybackService : MediaLibraryService() {
             engineFailures.addLast(SystemClock.uptimeMillis())
             while (engineFailures.size > ENGINE_BREAKER_FAILURES) engineFailures.removeFirst()
         }
+        // Remembered only until the item has a complete copy: see [engineRefused] and the entry preflight.
         if (refused != null) {
+            engineRefused.remove(refused)
             engineRefused.add(refused)
             if (engineRefused.size > ENGINE_REFUSED_MAX) engineRefused.remove(engineRefused.first())
         }

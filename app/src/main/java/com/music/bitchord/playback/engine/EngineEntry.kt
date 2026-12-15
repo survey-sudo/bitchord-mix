@@ -15,7 +15,6 @@ internal data class EngineEntryState(
     val breakerOpen: Boolean,
     val bitPerfectOff: Boolean,
     val engineActive: Boolean,
-    val refusedEarlier: Boolean,
     /** The item the boundary was for and the one current now, by id (never by object identity). A
      * queue index that moved under the same item (a reorder) does not change which item it is. */
     val targetMediaId: String,
@@ -86,7 +85,6 @@ internal fun engineEntryVerdict(s: EngineEntryState): EngineEntryVerdict {
         setting != null -> no(setting)
         s.breakerOpen -> no("engine_faulted")
         s.engineActive -> no("engine_active")
-        s.refusedEarlier -> no("tape_refused_earlier")
         s.currentMediaId != s.targetMediaId -> no("item_changed(now=${s.currentMediaId})")
         // Final for this boundary: ExoPlayer does not stop being audible within moments, and a retry
         // would only find it further into the track. The next boundary the listener starts asks again.
