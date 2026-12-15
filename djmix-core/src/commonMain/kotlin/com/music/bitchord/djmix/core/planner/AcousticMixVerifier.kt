@@ -3,6 +3,7 @@ package com.music.bitchord.djmix.core.planner
 import com.music.bitchord.djmix.core.analysis.PerBeatFeatures
 import com.music.bitchord.djmix.core.analysis.VocalPhraseTracker
 import com.music.bitchord.djmix.core.contracts.AcousticGate
+import com.music.bitchord.djmix.core.contracts.DjArchetypeFamily
 import com.music.bitchord.djmix.core.contracts.AcousticHardDefect
 import com.music.bitchord.djmix.core.contracts.AcousticProbeSource
 import com.music.bitchord.djmix.core.contracts.AcousticVerdict
@@ -588,11 +589,24 @@ object AcousticMixVerifier {
         val verdict = if (hardDefects.isNotEmpty()) AcousticVerdict.FAILED else AcousticVerdict.PASSED
         // Preserve intentional breakdowns/builds up to 5 LU. Broad, bounded gain
         // balancing fixes actual holes/jumps without flattening musical tension.
-        val energyCorrection = if (native && !nonFinitePcm && AcousticGate.G4_ENERGY !in unavailable && (dip > 5.0 || spike > 1.5))
+        // A straight crossfade (clean handover / velvet families) carries no intentional dip:
+        // the owner's Apple AutoMix reference clips hold blend loudness within about 2 LU, while
+        // every straight blend in the 2026-12-15 host set dipped 3.6-8.1 dB mid-blend uncorrected,
+        // because this correction only ran on native probes with a 5 LU tolerance. Straight blends
+        // now compensate from 2 LU on the first (simulated) verification as well, so the audition
+        // path and the phone's first pass are covered too; every other family keeps the native-only
+        // 5 LU behaviour, so breakdown/build tension is untouched.
+        val straightBlend = move?.family == DjArchetypeFamily.CLEAN_PHRASE_HANDOVER ||
+            move?.family == DjArchetypeFamily.VELVET_ORGANIC_FLOW
+        val dipTolerance = if (straightBlend) 2.0 else 5.0
+        val dipFloor = if (straightBlend) -1.0 else -3.5
+        val dipBound = if (straightBlend) 4.5 else 3.0
+        val energyCorrection = if ((native || straightBlend) && !nonFinitePcm &&
+            AcousticGate.G4_ENERGY !in unavailable && (dip > dipTolerance || spike > 1.5))
              rollingEnergy.map { (time, delta) -> EnergyGainPoint(time.roundToLong().coerceAtLeast(0),
                 when {
                     delta > 1.5 -> (1.0 - delta).coerceAtLeast(-6.0)
-                    delta < -5.0 -> (-3.5 - delta).coerceAtMost(3.0)
+                    delta < -dipTolerance -> (dipFloor - delta).coerceAtMost(dipBound)
                     else -> 0.0
                 }) }.distinctBy { it.mixMs }
              else emptyList()
