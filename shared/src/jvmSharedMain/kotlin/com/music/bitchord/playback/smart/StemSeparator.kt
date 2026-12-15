@@ -243,21 +243,18 @@ class StemSeparator(
                 }
                 if (stopCheck()) return null
                 fourStemFailures++
+                // Once 4-stem is latched off SCNet is no longer the resolved model, so the Stage A refusal
+                // lifts for good (the old fallback also left it cleared in exactly this case).
+                if (!fourStemAllowed()) AutomixV2Stems.qualityStemModelReady = false
                 AnalysisLog.warn("4-stem separation failed ($fourStemFailures); trying the 2-stem fallback")
             }
             if (!AutomixV2Stems.legacyFallbackEnabled || stopCheck()) return null
-            // Stage A is refused while SCNet is the resolved model. Drop that refusal only for
-            // this fallback so a failed 4-stem run can still open vocals_umxhq, then restore it
-            // while SCNet is still allowed so the next tile does not load UMX again.
-            val suppressLegacy = AutomixV2Stems.qualityStemModelReady
-            if (suppressLegacy) AutomixV2Stems.qualityStemModelReady = false
-            try {
-                val two = twoStem(left, right, rate, start, stopCheck) ?: return null
-                cache.put(id, LEGACY_TAG, two, left, right)
-                return two
-            } finally {
-                if (fourStemAllowed()) AutomixV2Stems.qualityStemModelReady = suppressLegacy
-            }
+            // Stage A is refused while SCNet is the resolved model. This fallback is the one caller that
+            // may still open vocals_umxhq, and it says so on its own call (the `legacy` splitter opts in
+            // when it opens the session), so no process-wide flag is ever dropped for other threads.
+            val two = twoStem(left, right, rate, start, stopCheck) ?: return null
+            cache.put(id, LEGACY_TAG, two, left, right)
+            return two
         }
     }
 

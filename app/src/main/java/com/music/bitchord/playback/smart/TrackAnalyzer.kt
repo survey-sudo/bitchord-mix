@@ -259,7 +259,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
     val stemSeparator by lazy {
         StemSeparator(
             engine = { stemEngines.current() },
-            legacy = LegacyTwoStem { l, r, rate -> vocals.separateBothWindows(l, r, rate) },
+            legacy = LegacyTwoStem { l, r, rate -> vocals.separateBothWindows(l, r, rate, legacyVocalOk = true) },
             cache = StemCache({ File(context.cacheDir, "stems") }),
             modelLock = stemLock,
             shouldStop = { stopped || overheated },
