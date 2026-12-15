@@ -433,7 +433,12 @@ int runLoopDomainProbe() {
     }
     check(beforeEOF>.05,"straight/held material survives startup");
     check(lastPeak<1e-5,"true EOF drains to silence");
-    check(d.readPos>d.inputEnd(),"EOF advances in source domain while padding");
+    // The source clock is heardPos for a unity deck (749029317 added the
+    // direct transport for untransposed rate-1 material; it has no stretch
+    // latency and never reads through readPos) and readPos for a stretch deck.
+    const double sourceClock = d.transportMode == decltype(d.transportMode)::kUnity
+        ? d.heardPos : d.readPos;
+    check(sourceClock>d.inputEnd(),"EOF advances in source domain while padding");
   }
   for(bool roll : {false,true}) {
     Renderer r(kSampleRate);auto& d=r.deck(0);

@@ -7,6 +7,7 @@ Real audio must arrive as a JVM compileFrozen export (recipe_catalog.py).
 from __future__ import annotations
 
 from copy import deepcopy
+import math
 from pathlib import Path
 import sys
 
@@ -16,6 +17,15 @@ import lint_recipes as lint  # noqa: E402
 from recipe_catalog import resolve_recipe
 
 SR = 48_000
+
+
+def millis(seconds: float) -> int:
+    """Seconds to whole ms, half up, as the app (Kotlin roundToLong) and the native host
+    validator (std::round) project them. Python's round() is half-to-even, so an exact .5 ms
+    stop (e.g. 23462.5) came out 1 ms short and the renderer refused the script."""
+    value = seconds * 1000.0
+    whole = math.floor(value)
+    return int(whole) + (1 if value - whole >= 0.5 else 0)
 # These defaults are only fixture parameter filling; authored RecipeV2 params win.
 FX = {
     "LOOP": ("loop", {"bars": 4, "seamCrossfadeMs": 8.0, "holdPhrases": 0}),
@@ -137,10 +147,10 @@ def build_fixture_script(pair: dict, requested: str, auto_picks: dict, rate_in: 
             knot_positions = [0.0, duration * SR]
             stop_at = out_stop
         regions[label] = {"deck": deck, "trackId": pair[f"{label}TrackId"], "startMs": 0,
-                          "endMs": round(duration * 1000), "sampleRateHz": SR,
+                          "endMs": millis(duration), "sampleRateHz": SR,
                           "pcmPath": str(Path(pair[f"{label}F32"]).resolve()), "prerollMs": 25,
-                          "stopAtMixMs": round(stop_at * 1000),
-                          "fadeOutTrackMs": round(handover_track * 1000) if incoming else None,
+                          "stopAtMixMs": millis(stop_at),
+                          "fadeOutTrackMs": millis(handover_track) if incoming else None,
                           "levelGain": 1.0, "runOn": incoming}
         setups[label] = {"regionStartSec": 0.0, "frameCount": count,
                          "loopStartFrame": 0, "loopEndFrame": 0, "releaseAtFrame": None,
