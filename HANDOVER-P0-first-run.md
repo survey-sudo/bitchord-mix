@@ -41,3 +41,18 @@ logcat-all.txt, device-state.txt).
   PlaybackService.engineRefused (never cleared) and the engine breaker (3 failures in 10 min).
 - Next: find out which device and what "errors" looked like (a screenshot or a Flag report from the failing
   run). For an M6 repro: owner unlocks it, then force-stop, launch from the launcher, tap a song, capture.
+
+## Owner symptom (00:05 UTC Dec 15; owner played on their own phone, the M6 is fully ours)
+1. After a fresh launch, the song you play shows a 0:00 duration bar, and no analysis ever starts. Skipping
+   to another song shows its duration; going back to the first song still shows 0:00.
+2. Even once durations show, no AutoMix analysis happens at all until a force-close and relaunch.
+- An M6 repro is delegated to opencode meta/muse-ember-1.1. Evidence goes to
+  /home/boxes/handoff/p0-first-run/repro (runs A/A2 cold, run B force-close control).
+- Source suspects, unverified:
+  a. TrackAnalyzer.request gives up when the models are not ready: resubmitWhenModelsReady waits 30 s
+     (MODEL_RESUBMIT_TIMEOUT_MS) for the next availability generation, then drops the request. Nothing
+     re-asks, so analysis can be lost for the rest of the process.
+  b. EnginePlayer duration = Entry.frames if > 0, else mediaMetadata.durationMs, else TIME_UNSET (0:00).
+     TapeStore publishes a progressive tape with frames = max(expected, written). If there is no container
+     or hint duration, that is about 0.5 s until the decode completes. A decode that never completes keeps
+     the item at 0:00.
