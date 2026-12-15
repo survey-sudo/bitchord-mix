@@ -149,7 +149,9 @@ internal class LoopMixDriver(
             }
         }
         if (!state.loopIncomingPrepared &&
-            com.music.bitchord.playback.loopmix.PlaybackIncomingStart.shouldPrepareIncoming(session.inStartAt - m)
+            com.music.bitchord.playback.loopmix.PlaybackIncomingStart.shouldPrepareIncoming(
+                session.inStartAt - m, armDriver.incomingPrepareLeadSeconds(state.loopInItem),
+            )
         ) {
             armDriver.ensureIncomingPrepared(into)
         }

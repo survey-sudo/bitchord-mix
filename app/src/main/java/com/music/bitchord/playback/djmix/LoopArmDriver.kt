@@ -16,6 +16,7 @@ import com.music.bitchord.djmix.core.contracts.DjLevel as CoreDjLevel
 import com.music.bitchord.djmix.core.machine.MixState
 import com.music.bitchord.playback.AutomixTelemetry
 import com.music.bitchord.playback.AutoMixVisualFeed
+import com.music.bitchord.playback.DirectSourceGate
 import com.music.bitchord.playback.loopmix.LoopMixPort
 import com.music.bitchord.playback.MixDebug
 import com.music.bitchord.playback.TransitionFilters
@@ -978,7 +979,9 @@ internal class LoopArmDriver(
         host.onBlendHeadroom(1f)
         val secUntilInStart = (session.plan.out.loopStart + session.inStartAt) -
             (out.currentPosition.coerceAtLeast(0L) / 1000.0)
-        val prepareNow = com.music.bitchord.playback.loopmix.PlaybackIncomingStart.shouldPrepareIncoming(secUntilInStart)
+        val prepareNow = com.music.bitchord.playback.loopmix.PlaybackIncomingStart.shouldPrepareIncoming(
+            secUntilInStart, incomingPrepareLeadSeconds(inItem),
+        )
         if (!prepareNow) {
             // Release any prior standby AudioTrack before positioning so a reused STATE_READY
             // player does not pre-buffer silent PCM into AudioTrack 30+ s before inStartAt.
@@ -1019,6 +1022,16 @@ internal class LoopArmDriver(
         )
         items.getOrNull(nextIndex)?.let(host::onArmAutoMixIncoming)
     }
+
+    /**
+     * Prepare lead for the armed incoming item. A local file or cached stream keeps the
+     * short window against idle zero-data AudioTracks; a remote source that still has to
+     * resolve gets the longer lead so a slow stream does not enter the blend late.
+     */
+    internal fun incomingPrepareLeadSeconds(item: MediaItem?): Double =
+        com.music.bitchord.playback.loopmix.PlaybackIncomingStart.prepareLeadSeconds(
+            item != null && DirectSourceGate.isStreamReady(item),
+        )
 
     /** Calls `into.prepare()` once for the armed session, close enough to `inStartAt` to avoid idle zero-data AudioTracks. */
     fun ensureIncomingPrepared(into: ExoPlayer) {
@@ -1117,7 +1130,10 @@ internal class LoopArmDriver(
         if (!state.loopIncomingPrepared) {
             val secUntilInStart = (session.plan.out.loopStart + session.inStartAt) -
                 (out.currentPosition.coerceAtLeast(0L) / 1000.0)
-            if (com.music.bitchord.playback.loopmix.PlaybackIncomingStart.shouldPrepareIncoming(secUntilInStart)) {
+            if (com.music.bitchord.playback.loopmix.PlaybackIncomingStart.shouldPrepareIncoming(
+                    secUntilInStart, incomingPrepareLeadSeconds(state.loopInItem),
+                )
+            ) {
                 host.incoming?.let(::ensureIncomingPrepared)
             }
         }

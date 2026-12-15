@@ -14,8 +14,8 @@ object PlaybackIncomingStart {
      * [LoopMix.Clock.elementAt]. Vendor audio watchdogs (Xiaomi/HyperOS AudioTrackImpl
      * `isLongTimeZeroData`) pause any AudioTrack that writes 60 s of zero PCM, which
      * froze the standby deck 5.3 s before handover (-4.5 s late entry in m6-smoke).
-     * 40 s keeps total zero-data AudioTrack lifetime (prepare lead + silent run) well
-     * below 60 s while leaving every mix <= 40.5 s untouched.
+     * 40 s keeps total zero-data AudioTrack lifetime (longest prepare lead 15 s + silent
+     * run 40 s = 55 s) below 60 s while leaving every mix <= 40.5 s untouched.
      */
     const val MAX_SILENT_RUN_SECONDS = 40.0
 
@@ -25,6 +25,19 @@ object PlaybackIncomingStart {
      * fresh AudioTrack 30+ s before the standby deck is due to start.
      */
     const val INCOMING_PREPARE_LEAD_SECONDS = 4.0
+
+    /**
+     * Seconds before [inStartAt] for an incoming source that is neither on the
+     * device nor cached: resolving a stream can take longer than [INCOMING_PREPARE_LEAD_SECONDS],
+     * and a late prepare enters the blend late. Together with [MAX_SILENT_RUN_SECONDS]
+     * this keeps the standby AudioTrack's zero-data lifetime (55 s) below the 60 s
+     * vendor watchdog.
+     */
+    const val STREAMING_PREPARE_LEAD_SECONDS = 15.0
+
+    /** Prepare lead for [localOrCached] versus a source that still needs a network resolve. */
+    fun prepareLeadSeconds(localOrCached: Boolean): Double =
+        if (localOrCached) INCOMING_PREPARE_LEAD_SECONDS else STREAMING_PREPARE_LEAD_SECONDS
 
     /** True when the standby player should call `prepare()` now rather than idling a silent AudioTrack. */
     fun shouldPrepareIncoming(
