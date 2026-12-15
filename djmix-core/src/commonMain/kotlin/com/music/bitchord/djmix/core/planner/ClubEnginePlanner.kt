@@ -255,7 +255,7 @@ internal object ClubEnginePlanner {
             }
             val id = technique.trueDjRecipeId
             val recipe = recipes[id] ?: return@flatMap if (relaxedAdmission) emptyList() else why.skip(technique, "no-recipe")
-            ForbiddenFxGuard.transitionRefusal(id, technique)?.let {
+            ForbiddenFxGuard.modeRefusal(request.djLevel, id, technique)?.let {
                 return@flatMap if (relaxedAdmission) emptyList() else why.skip(technique, "guard:" + it.substringBefore(':'))
             }
             val sectionHandover = technique == DjTechnique.CLEAN_PHRASE_HANDOVER
@@ -323,7 +323,7 @@ internal object ClubEnginePlanner {
         // Inserting it into Pass 1 could hide otherwise valid Pass 2 drops/rolls.
         val structuralRecipe = recipes[DjTechnique.CLEAN_PHRASE_HANDOVER.trueDjRecipeId]
         val structural = if (DjTechnique.CLEAN_PHRASE_HANDOVER in choices && structuralRecipe != null &&
-            ForbiddenFxGuard.transitionRefusal(structuralRecipe.id, DjTechnique.CLEAN_PHRASE_HANDOVER) == null &&
+            ForbiddenFxGuard.modeRefusal(request.djLevel, structuralRecipe.id, DjTechnique.CLEAN_PHRASE_HANDOVER) == null &&
             budget.remaining() > 0
         ) structuralPhraseHandovers(request, context, structuralRecipe, budget, relaxedAdmission = soft).map { plan ->
             (keys?.qualify(plan) ?: plan).copy(tasteAdjustment = PairPlanner.tasteAdjustment(request, structuralRecipe.id))

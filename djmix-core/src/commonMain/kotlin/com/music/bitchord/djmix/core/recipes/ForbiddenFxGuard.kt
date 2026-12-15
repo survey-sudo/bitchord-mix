@@ -49,17 +49,21 @@ object ForbiddenFxGuard {
     fun recipeRefusal(recipeId: String?): String? =
         if (banned(recipeId)) "forbidden_effect_family:brake_spinback:$recipeId" else null
 
-    @Suppress("UNUSED_PARAMETER")
-    fun modeRefusal(level: DjLevel, recipeId: String?, move: DjTechnique?): String? = transitionRefusal(recipeId, move)
-
-    fun transitionRefusal(recipeId: String?, move: DjTechnique?): String? {
-        recipeRefusal(recipeId)?.let { return it }
+    /**
+     * The refusal that applies at [level]. The owner's "echo out hard no" was about Festival
+     * (vc94 never picked S4 there either), so the hard echo-out (`S4`) is refused only at
+     * [DjLevel.FESTIVAL]; Subtle and Club keep it as a planned musical exit. An unknown level
+     * (a legacy script without `djLevel`) gets only the mode-independent refusals.
+     */
+    fun modeRefusal(level: DjLevel?, recipeId: String?, move: DjTechnique?): String? {
+        transitionRefusal(recipeId, move)?.let { return it }
         val id = recipeId?.trim()?.uppercase()
-        return when {
-            id == "S4" -> "forbidden_hard_echo_out:$id"
-            else -> null
-        }
+        return if (level == DjLevel.FESTIVAL && id == "S4") "forbidden_hard_echo_out:$id" else null
     }
+
+    /** Mode-independent refusals only (the brake/spinback family). Use [modeRefusal] when the level is known. */
+    @Suppress("UNUSED_PARAMETER")
+    fun transitionRefusal(recipeId: String?, move: DjTechnique?): String? = recipeRefusal(recipeId)
 
     /** First banned [RecipeFxType] in [types], if any. */
     fun bannedType(types: Iterable<RecipeFxType>): RecipeFxType? = types.firstOrNull { it in bannedTypes }
@@ -101,7 +105,7 @@ object ForbiddenFxGuard {
         recipeRefusal(script.recipeId)?.let { return it }
         refusal(script.fxParams)?.let { return it }
         if (script.renderGeometry != null || script.djLevel != null) {
-            transitionRefusal(script.recipeId, script.archetypeTechnique)?.let { return it }
+            modeRefusal(script.djLevel, script.recipeId, script.archetypeTechnique)?.let { return it }
             val rack = script.vc108Rack
             val fx = script.fxParams
             if (fx.sweep?.enabled == true || fx.incomingSweep?.enabled == true || fx.isolate ||
