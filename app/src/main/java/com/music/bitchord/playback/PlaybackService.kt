@@ -803,6 +803,7 @@ class PlaybackService : MediaLibraryService() {
         val line = "$outcome item=${target.mediaId} index=${target.index} attempts=${target.attempts}"
         DevOverrides.engineEntry = line
         android.util.Log.i("BitChordEngine", "entry $line")
+        AutomixTelemetry.event("engine.entry", mapOf("outcome" to outcome, "item" to target.mediaId, "attempts" to target.attempts))
         scope.launch(Dispatchers.IO) {
             processDjmixServices?.telemetryWriter?.emit(TelemetryEventType.MIX_TIMING,
                 state = if (outcome == "entered") "ENGINE_ENTERED" else "ENGINE_ENTRY_REFUSED",
@@ -898,6 +899,7 @@ class PlaybackService : MediaLibraryService() {
 
     private fun announceReturnToExo(why: String, index: Int, position: Long, refused: String?) {
         DevOverrides.engineEntry = "returned_to_exo reason=$why index=$index positionMs=$position refused=${refused ?: "none"}"
+        AutomixTelemetry.event("engine.returned_to_exo", mapOf("reason" to why, "index" to index, "positionMs" to position, "refused" to refused))
         android.util.Log.i("BitChordEngine", "entry ${DevOverrides.engineEntry}")
         scope.launch(Dispatchers.IO) {
             processDjmixServices?.telemetryWriter?.emit(TelemetryEventType.MIX_TIMING,

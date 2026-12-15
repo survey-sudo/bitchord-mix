@@ -16,6 +16,7 @@ import androidx.media3.common.SimpleBasePlayer
 import androidx.media3.common.util.UnstableApi
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
+import com.music.bitchord.playback.AutomixTelemetry
 import com.music.bitchord.djmix.core.contracts.TelemetryEventType
 import com.music.bitchord.djmix.core.contracts.TerminalHandoffState
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
@@ -328,8 +329,14 @@ internal class EnginePlayer(
         if (events.size == 64) events.removeFirst()
         events.addLast(line)
         if (name in LOGCAT_EVENTS) android.util.Log.i("BitChordEngine", line)
-        scope.launch(Dispatchers.IO) { telemetry?.emit(TelemetryEventType.MIX_TIMING, state = name,
-            generation = gen, outId = a.orEmpty(), inId = b.orEmpty(), detail = line) }
+        scope.launch(Dispatchers.IO) {
+            telemetry?.emit(TelemetryEventType.MIX_TIMING, state = name,
+                generation = gen, outId = a.orEmpty(), inId = b.orEmpty(), detail = line)
+            // The pullable automix-telemetry.jsonl is where route health is counted; logcat rotates
+            // within minutes on the phone and the V3 file is internal-only.
+            if (name in ROUTE_EVENTS) AutomixTelemetry.event("engine.${name.lowercase()}",
+                mapOf("generation" to gen, "outId" to a, "inId" to b, "step" to attempt.name, "detail" to detail))
+        }
     }
     fun status() = "engine=true state=$state index=$index head=${output?.head} source=${output?.source} " +
         "generation=$generation armed=$armed committed=$committed step=$attempt underruns=$lastDrops " +
@@ -986,6 +993,11 @@ internal class EnginePlayer(
         val LOGCAT_EVENTS = setOf(
             "STEM_TARGET", "STEM_UPGRADE_ARMED", "STEM_UPGRADE_MISSED",
             "SCRIPT_ARMED", "SCRIPT_COMMITTED", "SCRIPT_STARTED", "HANDOVER", "SWAP_REFUSED",
+        )
+        /** What a transition did (armed/refused/started/handed over/fell to gapless or Exo), for route health. */
+        val ROUTE_EVENTS = LOGCAT_EVENTS + setOf(
+            "GAPLESS_BOUNDARY", "QUEUE_ENDED", "TAPE_STARVED", "EXO_BOUNDARY", "GAPLESS_READY",
+            "ENGINE_ATTEMPT_MISSED", "ENGINE_ERROR", "SEEK_REBUILT",
         )
     }
 }
