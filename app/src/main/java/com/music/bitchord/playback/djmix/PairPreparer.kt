@@ -2108,9 +2108,10 @@ class PairPreparer(
     }
 
     /** The engine reached the handover: the retained mix becomes the last completed one. */
-    internal fun completeEngineMix(planId: String, generation: Long) {
+    internal fun completeEngineMix(plan: TransitionPlanV1) {
         if (released) return
-        retainedMixOwner?.completeRetainedMix(planId, generation, playerEpoch = retainedPlayerEpoch)
+        retainedMixOwner?.completeRetainedMix(plan.planId, plan.generation, playerEpoch = retainedPlayerEpoch)
+        mixExecutor?.recordEngineMix(plan)
     }
 
     private fun abandonPreparation(

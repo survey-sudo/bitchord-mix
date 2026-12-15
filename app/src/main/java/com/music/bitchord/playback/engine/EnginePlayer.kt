@@ -825,7 +825,7 @@ internal class EnginePlayer(
         val handover = v[0] == 5L
         if (handover) anchor?.takeIf { armed || committed }?.let {
             handedOver = Triple(it.planId, it.generation, v[1])
-            controller.enginePreparer()?.completeEngineMix(it.planId, it.generation)
+            controller.enginePreparer()?.completeEngineMix(it)
         }
         val needsResolver = needsExoSource(items[next].item)
         if (b == null || v[0] == 8L || !enabled() || needsResolver) {
