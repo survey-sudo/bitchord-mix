@@ -606,7 +606,7 @@ object AcousticMixVerifier {
             (1 - maxOf(0.0, dip - 5.0) / 7.5 - spike / 9).coerceIn(0.0, 1.0)
         val technique = move?.technique?.signatureMove
         val diversity = if (technique in recentSignatures(request)) .1 else 1.0
-        val excitement = if (ForbiddenFxGuard.transitionRefusal(plan.recipeId, move?.technique) != null) 0.0
+        val excitement = if (ForbiddenFxGuard.modeRefusal(request.djLevel, plan.recipeId, move?.technique) != null) 0.0
         else if (move?.beatMatched == true || move?.nativeDrop == true) 1.0 else .6
         val quality = (.18 * smoothness + .17 * harmony + .17 * phrase + .16 * vocals + .18 * loudness + .08 * diversity + .06 * excitement)
             .takeIf { it.isFinite() }?.coerceIn(0.0, 1.0) ?: 0.0
