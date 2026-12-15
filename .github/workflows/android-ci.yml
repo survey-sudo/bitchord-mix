@@ -66,7 +66,7 @@ jobs:
           # host CLI renders bit-identically to the device renderer (B1.3),
           # matching bitchord_dsd in app/src/main/cpp/CMakeLists.txt.
           if [ -f native/loopmix/loop_mix_renderer_ab_main.cpp ]; then
-            g++ -std=c++17 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -I native -I native/third_party \
+            g++ -std=c++20 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -I native -I native/third_party \
                 native/loopmix/loop_mix_renderer.cpp \
                 native/loopmix/loop_mix_renderer_ab_main.cpp \
                 -o /tmp/loop_mix_renderer_ab_main
@@ -87,7 +87,7 @@ jobs:
           fi
           echo "--- loopmix startup probe ---"
           if [ -f native/loopmix/loop_mix_renderer_startup_probe.cpp ]; then
-            g++ -std=c++17 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -I native -I native/third_party \
+            g++ -std=c++20 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -I native -I native/third_party \
                 native/loopmix/loop_mix_renderer.cpp \
                 native/loopmix/loop_mix_renderer_startup_probe.cpp \
                 -o /tmp/loopmix_startup_probe
@@ -95,7 +95,7 @@ jobs:
           fi
           echo "--- loopmix dj_fx tests (A sec 5) ---"
           if [ -f native/loopmix/dj_fx_test.cpp ]; then
-            g++ -std=c++17 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -I native -I native/third_party \
+            g++ -std=c++20 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -I native -I native/third_party \
                 native/loopmix/loop_mix_renderer.cpp \
                 native/loopmix/dj_fx_test.cpp \
                 -o /tmp/dj_fx_test
@@ -126,7 +126,7 @@ jobs:
       - name: Native loopmix sanitizer tests
         run: |
           set -euo pipefail
-          CXXFLAGS="-std=c++17 -O1 -g -fsanitize=address,undefined -fno-fast-math -ffp-contract=off -Wall -Wextra"
+          CXXFLAGS="-std=c++20 -O1 -g -fsanitize=address,undefined -fno-fast-math -ffp-contract=off -Wall -Wextra"
           if [ -f native/loopmix/loop_mix_renderer_ab_main.cpp ]; then
             g++ $CXXFLAGS -I native -I native/third_party \
                 native/loopmix/loop_mix_renderer.cpp \
@@ -168,7 +168,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m pip install --quiet numpy
-          g++ -std=c++17 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -I native -I native/third_party \
+          g++ -std=c++20 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -I native -I native/third_party \
               native/loopmix/loop_mix_renderer.cpp \
               native/loopmix/loop_mix_renderer_ab_main.cpp \
               -o /tmp/loop_mix_renderer_ab_main
@@ -267,7 +267,7 @@ jobs:
           # host CLI renders bit-identically to the device renderer (B1.3),
           # matching bitchord_dsd in app/src/main/cpp/CMakeLists.txt.
           if [ -f native/loopmix/loop_mix_renderer_ab_main.cpp ]; then
-            g++ -std=c++17 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -I native -I native/third_party \
+            g++ -std=c++20 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -I native -I native/third_party \
                 native/loopmix/loop_mix_renderer.cpp \
                 native/loopmix/loop_mix_renderer_ab_main.cpp \
                 -o /tmp/loop_mix_renderer_ab_main
@@ -288,7 +288,7 @@ jobs:
           fi
           echo "--- loopmix startup probe ---"
           if [ -f native/loopmix/loop_mix_renderer_startup_probe.cpp ]; then
-            g++ -std=c++17 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -I native -I native/third_party \
+            g++ -std=c++20 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -I native -I native/third_party \
                 native/loopmix/loop_mix_renderer.cpp \
                 native/loopmix/loop_mix_renderer_startup_probe.cpp \
                 -o /tmp/loopmix_startup_probe
@@ -296,7 +296,7 @@ jobs:
           fi
           echo "--- loopmix dj_fx tests (A sec 5) ---"
           if [ -f native/loopmix/dj_fx_test.cpp ]; then
-            g++ -std=c++17 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -I native -I native/third_party \
+            g++ -std=c++20 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -I native -I native/third_party \
                 native/loopmix/loop_mix_renderer.cpp \
                 native/loopmix/dj_fx_test.cpp \
                 -o /tmp/dj_fx_test
