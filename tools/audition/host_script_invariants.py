@@ -9,6 +9,14 @@ from __future__ import annotations
 import math
 
 
+def _millis(seconds: float) -> int:
+    """Half up, as the native validator's std::round and the app's roundToLong (not Python's
+    half-to-even round())."""
+    value = seconds * 1000.0
+    whole = math.floor(value)
+    return int(whole) + (1 if value - whole >= 0.5 else 0)
+
+
 def validate_host_script(script: dict) -> None:
     if script.get("schema") != 1 or not isinstance(script.get("generation"), int) or script.get("generation") < 0:
         raise ValueError("canonical script requires schema=1, non-negative generation, and non-empty planId")
@@ -145,7 +153,7 @@ def _match_region(script, geometry, setup_key, region_key, deck, sample_rate, se
     expected_end = (setup["regionStartSec"] + setup["frameCount"] / sample_rate) * 1000.0
     if abs(region.get("endMs", -1) - expected_end) > 0.500001:
         raise ValueError(f"renderGeometry.{setup_key} deck setup does not match its AudioRegionRef projections")
-    expected_stop = round(setup["stopAtMixSec"] * 1000.0)
+    expected_stop = _millis(setup["stopAtMixSec"])
     if abs(region.get("stopAtMixMs", 0) - expected_stop) > 0.5:
         raise ValueError(f"renderGeometry.{setup_key} deck setup does not match its AudioRegionRef projections")
 
