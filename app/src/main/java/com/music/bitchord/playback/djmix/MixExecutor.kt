@@ -183,6 +183,12 @@ class MixExecutor(
     private val playerEpoch: Long? = null,
     private val callbackAdmission: () -> Boolean = { true },
     private val onGenerationChanged: (Long) -> Unit = {},
+    /**
+     * Highest mix generation minted anywhere in the process (the continuous engine mints its own while it
+     * owns playback). An Idle machine is lifted to it before reducing, so the next pair it opens outranks
+     * every engine mix; otherwise retention refuses it as stale and the flag finds no context.
+     */
+    private val generationFloor: () -> Long = { 0L },
     private val onTerminalEntered: (TransitionPlanV1) -> Unit = {},
     private val onDebugEvent: (String, Long, String) -> Unit = { _, _, _ -> },
     private val transitionRecorder: ((TerminalTransitionRecord) -> Long)? = null,
@@ -325,7 +331,11 @@ class MixExecutor(
                 asyncWorkFailures.incrementAndGet()
                 return state to emptyList()
             }
-            val previous = state
+            val current = state
+            val previous = if (current is MixState.Idle) {
+                val floor = generationFloor()
+                if (floor > current.generation) current.copy(generation = floor).also { state = it } else current
+            } else current
             val timedEvent = if (event is MixEvent.Tick && event.elapsedMs == null) {
                 event.copy(elapsedMs = monotonicClockMs())
             } else event

@@ -549,6 +549,7 @@ class DjmixServices(
         playerEpoch = playerEpoch,
         callbackAdmission = { isCurrentPlayerEpoch(playerEpoch) },
         onGenerationChanged = { value -> synchronized(tasteModel) { generationCounter = maxOf(generationCounter, value) } },
+        generationFloor = { synchronized(tasteModel) { generationCounter } },
         onTerminalEntered = { plan ->
             synchronized(tasteModel) {
                 if (isCurrentPlayerEpoch(playerEpoch)) {
