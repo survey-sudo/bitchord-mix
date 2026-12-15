@@ -17,3 +17,27 @@ only works after the app is force-closed. P0, ahead of P7.
 force-stop, then launch from the launcher, start a song with AutoMix on, and capture
 `logcat -b all` from process start, BitChordEngine and BitChordTrackAnalyzer lines, plus the error the owner
 sees. Then force-stop, relaunch, play again, and diff the two runs.
+
+## Evidence pulled 2026-12-15 00:00 UTC (M6 back on the bridge, serial adb-usxcqweyugtc9ljr-ItFcew._adb-tls-connect._tcp)
+Copies: /home/boxes/handoff/p0-first-run/ on the research host (exit-info.txt, tel-v3.jsonl, prefs.txt,
+logcat-all.txt, device-state.txt).
+- `dumpsys activity exit-info com.dev.bitchord`: the newest BitChord process on the M6 is pid 7764 (the
+  vc141 soak), force-stopped by the harness at 2026-12-14 20:47:57 WIB. No BitChord process has started on
+  the M6 since then (pidof is empty, and there is no later exit record).
+- v3 telemetry, last_played and tapes were last written 20:47:57 WIB Dec 14. Nothing came from a 05:xx session.
+- The only owner-time trace is `removetask ... com.dev.bitchord` at 05:24:56 WIB, which removed a recents card
+  with no process behind it.
+- Conclusion (evidence): the owner's failing "first run" did not run on the M6. The other candidate is the F6,
+  which is off-limits and has been offline on Tailscale for 4 days. vc141's M6 history shows no first-run
+  failure.
+- The M6 is now locked (keyguard showing, dozing), and no PIN is available, so an adb-started play would be
+  focus-denied. A fresh-launch repro on the M6 needs the owner to unlock it with BitChord on screen.
+
+## Hypotheses (not evidence)
+- H1: the first launch after a vc141 update (on the owner's device) runs one-time work: re-analysis of
+  analysis-cache rows written before the faithful restore (6c4ac7a6), model verification, or tape-cache
+  rebuilds. The first AutoMix attempt fails or stalls during it. After a force-close that work is done.
+- H2: a per-process latch that only process death clears, triggered by first-play tape failures:
+  PlaybackService.engineRefused (never cleared) and the engine breaker (3 failures in 10 min).
+- Next: find out which device and what "errors" looked like (a screenshot or a Flag report from the failing
+  run). For an M6 repro: owner unlocks it, then force-stop, launch from the launcher, tap a song, capture.
