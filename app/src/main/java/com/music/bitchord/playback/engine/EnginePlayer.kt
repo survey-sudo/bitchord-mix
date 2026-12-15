@@ -225,6 +225,8 @@ internal class EnginePlayer(
         ProcessLifecycleOwner.get().lifecycle.addObserver(foreground)
         scope.launch {
             analyzer.analysisUpdates.collect { id ->
+                // A landed analysis can supply the length the bar shows; see [durationUs].
+                if (items.any { it.item.mediaId == id }) invalidateState()
                 if (!committed && !armed && (id == active?.id || id == incoming?.id)) {
                     if (preparing) { analysisChanged = true; return@collect }
                     attempt = EngineStep.UPGRADE
@@ -812,13 +814,26 @@ internal class EnginePlayer(
     override fun getState(): State {
         val builder = State.Builder().setAvailableCommands(commands)
             .setPlaylist(items.map { e -> MediaItemData.Builder(e).setMediaItem(e.item).setIsSeekable(true)
-                .setDurationUs(if (e.frames > 0) e.frames * 1000 / 48 else e.item.mediaMetadata.durationMs?.times(1000) ?: C.TIME_UNSET)
+                .setDurationUs(durationUs(e))
                 .build() })
             .setCurrentMediaItemIndex(index).setContentPositionMs { position() }
             .setPlayWhenReady(play, intentReason).setPlaybackState(state).setRepeatMode(repeat)
             .setShuffleModeEnabled(shuffle).setVolume(gain).setAudioSessionId(sessionId)
         positionEvent?.let { builder.setPositionDiscontinuity(it, position()); positionEvent = null }
         return builder.build()
+    }
+    /** A tape still decoding reports only what it has written so far (about 0.5 s when the source
+     * gave no length up front), and an online item usually carries no length in its metadata. Either
+     * alone left the bar at 0:00 until the whole tape was decoded, and for good when that decode never
+     * finished. The longest of what is known is right in every case: a partial tape never exceeds the
+     * song, and a complete one is the song. */
+    private fun durationUs(e: Entry): Long {
+        val tapeMs = if (e.frames > 0) e.frames / 48 else 0L
+        val knownMs = e.item.mediaMetadata.durationMs?.takeIf { it > 0 }
+            ?: (analyzer.analysisFor(e.item.mediaId).duration * 1000).toLong().takeIf { it > 0 }
+            ?: 0L
+        val ms = maxOf(tapeMs, knownMs)
+        return if (ms > 0) ms * 1000 else C.TIME_UNSET
     }
     private fun done(): ListenableFuture<*> = Futures.immediateVoidFuture()
     override fun handleSetPlayWhenReady(playWhenReady: Boolean): ListenableFuture<*> {

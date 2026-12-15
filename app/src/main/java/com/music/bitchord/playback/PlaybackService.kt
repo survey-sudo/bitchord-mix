@@ -2997,7 +2997,7 @@ class PlaybackService : MediaLibraryService() {
             syncedLines = ::loopMixLyrics,
             loudnessGain = ::loudnessGainFor,
             onMixPositionJump = { wrapped -> sessionFacade?.currentDelegate?.announceMixPosition(wrapped) },
-        )
+        ).also { it.enginePlayer = { engine } }
 
     /**
      * A track's synced lyrics for the loop mix, which lets a loop be vouched

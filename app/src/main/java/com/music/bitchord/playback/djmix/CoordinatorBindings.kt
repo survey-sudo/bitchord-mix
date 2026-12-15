@@ -1,5 +1,6 @@
 package com.music.bitchord.playback.djmix
 
+import androidx.media3.common.Player
 import androidx.media3.common.MediaItem
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
@@ -477,6 +478,7 @@ internal class CoordinatorBindings(private val host: CoordinatorBindingsHost) {
 
     val mixStatusHost: MixStatusHost = with(host) { object : MixStatusHost {
         override fun active(): ExoPlayer = host.active()
+        override fun enginePlayer(): Player? = host.enginePlayer()
         override val outgoing: ExoPlayer? get() = host.outgoing
         override val incoming: ExoPlayer? get() = host.incoming
         override val tailTarget: ExoPlayer? get() = host.tailTarget

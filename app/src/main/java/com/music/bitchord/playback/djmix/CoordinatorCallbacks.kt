@@ -1,5 +1,6 @@
 package com.music.bitchord.playback.djmix
 
+import androidx.media3.common.Player
 import androidx.media3.common.MediaItem
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
@@ -100,6 +101,9 @@ internal interface CoordinatorCallbacks {
     fun preparedRoute(fields: Map<String, Any?>, context: Opportunity? = opportunity, revision: Int = planRevision, generation: Int? = null): Unit
     fun primeKey(plan: LoopMix.Plan, outItem: MediaItem, inItem: MediaItem, sampleRate: Int): String
     fun publishAnalysisState(): Unit
+    /** The continuous engine while it owns playback, else null. It holds the queue then; the
+     * ExoPlayer [active] names was emptied when the engine took over. */
+    fun enginePlayer(): Player? = null
     fun publishAutomixDetail(): Unit
     fun publishBlend(out: ExoPlayer, into: ExoPlayer, force: Boolean = false): Unit
     fun publishMixPreview(currentItem: MediaItem, nextItem: MediaItem, duration: Long, nextDuration: Long, currentAnalysis: TrackAnalysis, nextAnalysis: TrackAnalysis, state: SmartAnalysis, plan: TransitionPlan, advanced: Boolean): Unit
@@ -111,7 +115,7 @@ internal interface CoordinatorCallbacks {
     fun releaseHold(): Unit
     fun rememberLoopPair(outItem: MediaItem, inItem: MediaItem, outAnalysis: TrackAnalysis, inAnalysis: TrackAnalysis, durationMs: Long, nextDurationMs: Long): Unit
     fun renderFor(plan: TransitionPlan, advanced: Boolean): RideSpec
-    fun requestAnalysisAround(player: ExoPlayer, duration: Long): Unit
+    fun requestAnalysisAround(player: Player, duration: Long): Unit
     fun reviseRoute(plan: Any): Int
     fun routeRefusal(name: String, reason: String, stage: String, technique: String, destination: String? = null, context: Opportunity? = opportunity, revision: Int = planRevision, generation: Int? = null, coarseDecline: Boolean? = null): Unit
     fun sameVisualQueueItem(expected: MediaItem, actual: MediaItem?): Boolean

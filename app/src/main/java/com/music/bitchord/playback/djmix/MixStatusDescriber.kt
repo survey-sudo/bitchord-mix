@@ -1,5 +1,6 @@
 package com.music.bitchord.playback.djmix
 
+import androidx.media3.common.Player
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.exoplayer.ExoPlayer
@@ -87,6 +88,8 @@ internal fun vc105MoveProfile(
  */
 internal interface MixStatusHost {
     fun active(): ExoPlayer
+    /** See [CoordinatorCallbacks.enginePlayer]. */
+    fun enginePlayer(): Player? = null
     val outgoing: ExoPlayer?
     val incoming: ExoPlayer?
     val tailTarget: ExoPlayer?
@@ -119,7 +122,8 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
         // Best-effort UI detail: this runs from the uiState collector on every emission, and
         // a transient player-getter failure (ticker recovery probe, re-buffer) must not kill
         // that collector child. The ticker owns error reporting and recovery.
-        val player = runCatching { host.active() }.getOrNull() ?: return
+        // The engine holds the queue while it plays; the ExoPlayer it took over from is empty.
+        val player = runCatching { host.enginePlayer() ?: host.active() }.getOrNull() ?: return
         val item = runCatching { player.currentMediaItem }.getOrNull()
         val status = when {
             !AppSettings.smartFadeEnabled.value || item == null || ListenTogether.state.value.inParty -> null
@@ -174,10 +178,10 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
     )
 
     /** Seconds until [startMs] on the player clock, never negative. */
-    fun shownSeconds(player: ExoPlayer, startMs: Long): Double =
+    fun shownSeconds(player: Player, startMs: Long): Double =
         ((startMs - player.currentPosition) / 1000.0).coerceIn(0.0, 3600.0)
 
-    fun describeAutomix(player: ExoPlayer, item: MediaItem): AutomixStatus {
+    fun describeAutomix(player: Player, item: MediaItem): AutomixStatus {
         val ui = host.mixExecutor.uiState.value
         val mState = host.mixExecutor.currentState()
         val nextIndex = player.nextMediaItemIndex
@@ -335,7 +339,7 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
         val plan = host.lastSmartPlan
         val fading = host.isFading()
         if (plan != null && !plan.blocked && (fading || (next != null && AppSettings.smartTransitionWindow.value != null)) &&
-            (fading || !host.isNativeRendererAvailable(player) || mState is MixState.Failed)
+            (fading || !host.isNativeRendererAvailable(host.active()) || mState is MixState.Failed)
         ) {
             val inSeconds = if (fading) 0.0 else ((host.lastSmartPlanStartMs - player.currentPosition) / 1000.0).coerceAtLeast(0.0)
             val bars = if (plan.beatSeconds > 0) (plan.fadeSeconds / (4 * plan.beatSeconds)).roundToInt() else 0
