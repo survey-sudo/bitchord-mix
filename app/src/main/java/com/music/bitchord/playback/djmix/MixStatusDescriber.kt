@@ -7,6 +7,8 @@ import androidx.media3.exoplayer.ExoPlayer
 import com.music.bitchord.data.listentogether.ListenTogether
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.djmix.core.machine.RendererTier
+import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
+import com.music.bitchord.playback.engine.EnginePlayer
 import com.music.bitchord.playback.smart.AutomixStatus
 import com.music.bitchord.playback.smart.CommittedExecutionFacts
 import com.music.bitchord.playback.smart.CommittedPhase
@@ -191,6 +193,8 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
         val outBpm = host.analysisFor(item).bpm
         val inBpm = next?.let { host.analysisFor(it).bpm } ?: 0.0
         val tempoMatchPct = tempoPct(outBpm, inBpm)
+        // While the continuous engine owns playback the executor stays idle: describe the engine's own mix.
+        (player as? EnginePlayer)?.upcomingMix?.let { return engineStatus(player, it, outBpm, inBpm, tempoMatchPct) }
         val liveSession = host.loopSession?.takeIf { it.outPort?.tookOver == true }
         val session = liveSession ?: host.loopSession?.takeIf { it.preparationGeneration == mState.generation }
         val sessionFx = session?.choreoFxNames.orEmpty()
@@ -426,6 +430,33 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
         )
     }
 
+    /** The engine's prepared [plan]: a countdown to its exit, then "Mixing" once the outgoing track reaches it. */
+    private fun engineStatus(player: Player, plan: TransitionPlanV1, outBpm: Double, inBpm: Double, tempoPct: Float): AutomixStatus {
+        val bars = (plan.overlapDurationMs / plan.barDurationMs.coerceAtLeast(1L)).toInt()
+        val leftSec = (plan.frozenExitMs - player.currentPosition) / 1000.0
+        val mixing = leftSec <= 0.0
+        val sec = if (mixing) null else ceil(leftSec).toInt().coerceAtLeast(1)
+        val described = describeCommitted(planFacts(plan, if (mixing) CommittedPhase.RUNNING else CommittedPhase.READY,
+            bars, sec, outBpm, inBpm, ""))
+        return status(
+            headline = described.headline,
+            detail = described.tempoKeyStrategy.ifBlank { described.honestMoveName },
+            style = plan.geometry.name.lowercase(),
+            progress = if (mixing) 1f else countdownProgress(leftSec),
+            state = if (mixing) "mixing" else "ready",
+            planType = described.honestMoveName,
+            bars = bars,
+            tempoPct = tempoPct,
+            rung = described.honestMoveName,
+            overlapBars = bars,
+            actualDeckOverlapMs = described.facts.overlapMs,
+            cleanHandover = described.overlapCopy == "Clean Handover",
+            technicalDetail = described.technicalDiagnostics,
+            honestMove = described.honestMoveName,
+            engineTierLabel = described.engineTierLabel,
+        )
+    }
+
     private fun committedFacts(
         mState: MixState,
         phase: CommittedPhase,
@@ -434,19 +465,33 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
         outBpm: Double,
         inBpm: Double,
         diagnostics: String,
-    ): CommittedExecutionFacts {
-        val plan = mState.plan
-        val usingNoStem = mState.usesNoStemVariant
-        val tier = when (mState) {
+    ): CommittedExecutionFacts = planFacts(
+        mState.plan, phase, overlapBars, secondsLeft, outBpm, inBpm, diagnostics,
+        usingNoStem = mState.usesNoStemVariant,
+        tier = when (mState) {
             is MixState.Ready -> mState.rendererTier
             is MixState.Armed -> mState.rendererTier
             else -> null
-        }
-        val heroOpen = when (mState) {
+        },
+        heroOpen = when (mState) {
             is MixState.Ready -> mState.heroUpgradeOpen
             is MixState.Armed -> mState.heroUpgradeOpen
             else -> false
-        }
+        },
+    )
+
+    private fun planFacts(
+        plan: TransitionPlanV1?,
+        phase: CommittedPhase,
+        overlapBars: Int,
+        secondsLeft: Int?,
+        outBpm: Double,
+        inBpm: Double,
+        diagnostics: String,
+        usingNoStem: Boolean = false,
+        tier: RendererTier? = null,
+        heroOpen: Boolean = false,
+    ): CommittedExecutionFacts {
         val placementClean = plan?.recipeName?.contains("Clean Handover", ignoreCase = true) == true ||
             plan?.placementReasons?.any { it.contains("clean_handover") } == true
         return CommittedExecutionFacts(

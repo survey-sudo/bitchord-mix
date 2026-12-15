@@ -202,6 +202,12 @@ internal class EnginePlayer(
     @Volatile private var analysisChanged = false
     private var preparing = false
     private var armed = false
+
+    /**
+     * The mix the engine has prepared for the coming boundary, for the Automix line and its flag: the
+     * frozen plan the engine will play. Null between a handover and the next plan. Main thread.
+     */
+    internal val upcomingMix: TransitionPlanV1? get() = anchor
     private var seekAssets: EngineSeekAssets? = null
     private var attempt = EngineStep.UPGRADE
     private var anchor: TransitionPlanV1? = null
