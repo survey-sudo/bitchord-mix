@@ -180,6 +180,7 @@ internal class EnginePlayer(
     private var successor: Entry? = null
     private var loading: Job? = null
     private var staging: Job? = null
+    private var warming: Job? = null
     private var terminal: TerminalHandoffState? = null
     private var base = 0L
     private var since = 0L
@@ -267,10 +268,11 @@ internal class EnginePlayer(
     }
 
     private fun position() = if (state == Player.STATE_READY) output?.source?.div(48) ?: targetMs else targetMs
-    private fun nextIndex() = when {
+    private fun nextIndex() = indexAfter(index)
+    private fun indexAfter(at: Int) = when {
         items.isEmpty() -> -1
-        repeat == Player.REPEAT_MODE_ONE -> index
-        index < items.lastIndex -> index + 1
+        repeat == Player.REPEAT_MODE_ONE -> at
+        at < items.lastIndex -> at + 1
         repeat == Player.REPEAT_MODE_ALL -> 0
         else -> -1
     }
@@ -543,6 +545,31 @@ internal class EnginePlayer(
             incoming = b
             invalidateState()
             plan(reuse)
+            warmFollowing(token, items.indexOf(next))
+        }
+    }
+
+    /**
+     * Decodes the tape after [after] while [after] is still the incoming track. A short incoming track
+     * (or a landing deep into it) can otherwise reach its end before its successor's tape is decoded:
+     * staging only starts that decode at the handover, and with 14 s left on the M6 (vc142) the boundary
+     * found no tape and handed playback back to ExoPlayer for the rest of the session. Local or fully
+     * cached copies only (a stream is never fetched ahead), on the same serial [decode] lane, so the
+     * staging decode that later asks for the same tape finds it complete instead of decoding it twice.
+     */
+    private fun warmFollowing(token: Long, after: Int) {
+        if (after < 0) return
+        val target = items.getOrNull(indexAfter(after))?.takeIf { it !== items[after] } ?: return
+        if (needsExoSource(target.item)) return
+        val uri = target.item.localConfiguration?.uri ?: return
+        warming?.cancel()
+        warming = scope.launch {
+            val aborted = { epoch != token || closed }
+            withContext(decode) {
+                if (aborted() || analyzer.tapeRefusal(target.item, streamAllowed = false) != null) return@withContext
+                runCatching { store.get(target.item.mediaId, uri, tapeDurationSeconds(target.item), 0L, null, aborted) }
+                    .onFailure { android.util.Log.w("BitChordEngine", "Tape warm failed", it) }
+            }
         }
     }
 
