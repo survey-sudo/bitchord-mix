@@ -100,7 +100,8 @@ object AutomixTelemetry {
         }
     }
 
-    private val FLAG_EVENTS = listOf("mix.fire", "mix.failed", "mix.classic.reason", "mix.watchdog", "mix.complete", "mix.stems")
+    private val FLAG_EVENTS = listOf("mix.fire", "mix.failed", "mix.classic.reason", "mix.floor.reason", "mix.watchdog", "mix.complete", "mix.stems",
+        "engine.script_started", "engine.engine_attempt_missed", "engine.tape_starved")
 
     /**
      * Route-deciding events of the pair `outId -> inId` since [sinceMs] (epoch ms), oldest first, at

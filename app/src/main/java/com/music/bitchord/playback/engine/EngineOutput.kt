@@ -20,6 +20,8 @@ import android.os.SystemClock
 import androidx.media3.common.Player
 import com.music.bitchord.playback.audio.AudioBlock
 import com.music.bitchord.playback.audio.DspChain
+import com.music.bitchord.playback.audio.OutputMeter
+import com.music.bitchord.playback.audio.OutputMeters
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -206,6 +208,9 @@ internal class EngineOutput(
     private fun write(start: Long) {
         Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
         val block = AudioBlock(2, OutputBuffering.BLOCK_FRAMES)
+        // The flag bundle's output meter (and its landing-window drop check) reads the sinks' meters;
+        // the engine's own output is metered here, post-DSP like a sink, on this writer thread.
+        val meter = OutputMeters.engine.also { it.configure(48000, 2, "engine") }
         // Retain post-DSP samples as well: a route replacement must not run the
         // EQ or spatial history twice over frames that were queued but not heard.
         val pending = FloatArray(OutputBuffering.retainedFloats(ringFrames))
@@ -286,6 +291,7 @@ internal class EngineOutput(
                 // already sits in front of this chain, so the end-of-chain limiter stays off unless
                 // EQ, spatial or transition filtering needs it (the same rule as the ExoPlayer path).
                 dsp.process(block, holdMixLimiter = false)
+                meter.onBlock(block.samples, n, OutputMeter.NO_POSITION, true)
                 block.samples.copyInto(pending, (cursor * 2 % pending.size).toInt(), 0, n * 2)
                 written += n
             }

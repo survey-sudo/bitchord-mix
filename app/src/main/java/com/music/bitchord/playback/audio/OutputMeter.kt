@@ -237,9 +237,11 @@ class OutputMeter(
 object OutputMeters {
     val deckA = OutputMeter("A")
     val deckB = OutputMeter("B")
+    /** The continuous engine's single output (it renders both decks itself). */
+    val engine = OutputMeter("E")
 
     fun forDeck(a: Boolean): OutputMeter = if (a) deckA else deckB
 
     /** Both decks' rows, oldest first. */
-    fun snapshot(): List<OutputMeter.Row> = (deckA.snapshot() + deckB.snapshot()).sortedBy { it.wallMs }
+    fun snapshot(): List<OutputMeter.Row> = (deckA.snapshot() + deckB.snapshot() + engine.snapshot()).sortedBy { it.wallMs }
 }

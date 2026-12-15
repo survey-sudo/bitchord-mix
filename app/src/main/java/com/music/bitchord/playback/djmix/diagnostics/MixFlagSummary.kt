@@ -355,6 +355,10 @@ object MixFlagSummary {
                     runCatching { json.decodeFromString(MixTelemetryV3.serializer(), line) }.getOrNull()
                 }.filter { it.planId == plan.planId }
                 val fires = events.filter { it.name == "mix.fire" && it.fields["stage"] == "executed" }
+                // The continuous engine logs its own route: the script it started (with its ladder step)
+                // and any return to ExoPlayer. Its start stands in for mix.fire on the meter's clock.
+                val engineStarts = events.filter { it.name == "engine.script_started" }
+                val engineMissed = events.filter { it.name == "engine.engine_attempt_missed" || it.name == "engine.tape_starved" }
                 val classicReasons = events.filter { it.name == "mix.classic.reason" }
                 val floorReasons = events.filter { it.name == "mix.floor.reason" }
                 val watchdogs = events.filter { it.name == "mix.watchdog" }
@@ -376,7 +380,10 @@ object MixFlagSummary {
                     if (e.fields["outcome"].let { it != null && it != "ok" && it != "completed" && it != "handoff" })
                         e.fields["reason"]?.takeIf { it.isNotBlank() && it != "null" }?.let { reasons += "complete: $it" }
                 }
+                engineMissed.forEach { e -> reasons += "engine: ${e.name.removePrefix("engine.")} ${e.fields["detail"].orEmpty()}".trim() }
                 val route = when {
+                    engineStarts.isNotEmpty() && fires.isEmpty() && !classicFire ->
+                        "ENGINE (${engineStarts.last().fields["step"] ?: "?"})"
                     nativeFire && !classicFire && (fires.any { it.fields["route"] == "FLOOR" } || plan.isFloor) -> "FLOOR"
                     failed.isNotEmpty() -> "FAILED"
                     watchdogs.isNotEmpty() -> "WATCHDOG" + if (nativeFire && !classicFire) "(native)" else if (classicFire) "(classic)" else ""
@@ -387,12 +394,17 @@ object MixFlagSummary {
                 }
                 val origin = events.firstOrNull()?.ts ?: 0L
                 val lines = ArrayList<String>()
-                for (e in (fires + classicReasons + floorReasons + watchdogs + completes).sortedBy { it.ts }.take(8)) {
+                for (e in (fires + engineStarts + engineMissed + classicReasons + floorReasons + watchdogs + completes).sortedBy { it.ts }.take(8)) {
                     lines += "  ${e.name} t+%.1fs ".format(Locale.US, (e.ts - origin) / 1000.0) + describe(e)
                 }
                 for (e in failed.take(3)) lines += "  v3 ${e.eventType.wireName} state=${e.state} reason=${e.reason ?: "-"} detail=${e.detail ?: "-"}"
                 if (lines.isEmpty()) lines += "  (no mix.fire / mix.classic.reason / mix.watchdog / mix.complete / mix.failed events matched this pair)"
                 val fire = fires.lastOrNull()
+                if (fire == null && engineStarts.isNotEmpty()) {
+                    // The engine starts its script at the plan's exit; its log time leads the speaker by the
+                    // output ring, so the landing estimate is coarser than a sink's mix.fire.
+                    return Execution(route, reasons.toList(), lines, engineStarts.last().ts, null)
+                }
                 return Execution(route, reasons.toList(), lines, fire?.ts, fire?.fields?.get("actualStartMs")?.toDoubleOrNull()?.toLong())
             }
 
