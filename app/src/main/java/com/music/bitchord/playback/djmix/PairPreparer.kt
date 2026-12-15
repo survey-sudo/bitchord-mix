@@ -2101,6 +2101,10 @@ class PairPreparer(
     internal fun retainEngineMix(pair: PreparedPair) {
         if (released) return
         retainedMixOwner?.retainPreparedPairAsync(pair.copy(state = PrepState.ARMED), retainedPlayerEpoch)
+        // The engine never drives [_state], so the Inspector would keep showing the pair the legacy
+        // path was preparing when the engine took over, and its flag/thumbs would match no retained
+        // mix. Show the mix the engine will actually play: the same pair, identity and generation.
+        publishInspectorSnapshot(pair.copy(state = PrepState.ARMED))
     }
 
     /** The engine reached the handover: the retained mix becomes the last completed one. */
