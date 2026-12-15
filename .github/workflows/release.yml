@@ -121,7 +121,7 @@ jobs:
           set -euo pipefail
           # ADR 0008: -fno-fast-math -ffp-contract=off -Wall -Wextra so the
           # host CLI renders bit-identically to the device renderer (B1.3).
-          CXXFLAGS="-std=c++17 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra"
+          CXXFLAGS="-std=c++20 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra"
           g++ $CXXFLAGS -I native -I native/third_party \
               native/loopmix/loop_mix_renderer.cpp \
               native/loopmix/loop_mix_renderer_ab_main.cpp \
@@ -146,7 +146,7 @@ jobs:
       - name: Native probes under ASan/UBSan
         run: |
           set -euo pipefail
-          CXXFLAGS="-std=c++17 -O1 -g -fsanitize=address,undefined -fno-fast-math -ffp-contract=off -Wall -Wextra"
+          CXXFLAGS="-std=c++20 -O1 -g -fsanitize=address,undefined -fno-fast-math -ffp-contract=off -Wall -Wextra"
           g++ $CXXFLAGS -I native -I native/third_party \
               native/loopmix/loop_mix_renderer.cpp \
               native/loopmix/loop_mix_renderer_ab_main.cpp \
@@ -170,7 +170,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m pip install --quiet numpy
-          CXXFLAGS="-std=c++17 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra"
+          CXXFLAGS="-std=c++20 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra"
           g++ $CXXFLAGS -I native -I native/third_party \
               native/loopmix/loop_mix_renderer.cpp \
               native/loopmix/loop_mix_renderer_ab_main.cpp \
