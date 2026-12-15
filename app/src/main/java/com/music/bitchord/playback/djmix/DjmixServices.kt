@@ -444,15 +444,16 @@ class DjmixServices(
      * The engine renders the mix itself, so no LoopMix renderer was ever admitted for capture; this is
      * the flag bundle's only source of `mix_capture.wav` for an engine mix.
      */
-    @Volatile var engineAudioCapture: (suspend (File) -> Long)? = null
+    @Volatile var engineAudioCapture: (suspend (File, String, Long) -> Long)? = null
 
-    private suspend fun captureEngineAudio(): File? {
+    /** The engine's ring holds its latest audio, so it is attached only for the mix ([planId], [generation]) it still contains. */
+    private suspend fun captureEngineAudio(planId: String, generation: Long): File? {
         val capture = engineAudioCapture ?: return null
         val dir = captureDirectory ?: return null
         return runCatching {
             check(dir.isDirectory || dir.mkdirs())
             val file = File(dir, "engine-flag-${UUID.randomUUID()}.wav")
-            if (capture(file) > 0) file else { file.delete(); null }
+            if (capture(file, planId, generation) > 0) file else { file.delete(); null }
         }.onFailure { AnalysisLog.warn("djmix flag: engine capture failed", it) }.getOrNull()
     }
 
@@ -473,7 +474,10 @@ class DjmixServices(
             if (enriched.audioCaptureRef != null && enriched.audioCaptureRef?.isFile != true) enriched = enriched.copy(
                 audioCaptureRef = null, audioCaptureMetadata = null, audioCaptureStatus = "unavailable:file_missing",
             )
-            val engineAudio = if (enriched.audioCaptureRef == null) captureEngineAudio() else null
+            val engineAudio = if (enriched.audioCaptureRef == null) captureEngineAudio(selected.planId, selected.generation) else null
+            // Say what the bundle holds: the engine's audio is this mix's, or it no longer has this mix.
+            if (engineAudio != null) enriched = enriched.copy(audioCaptureStatus = "available")
+            else if (enriched.audioCaptureRef == null && engineAudioCapture != null) enriched = enriched.copy(audioCaptureStatus = "unavailable:engine_capture_declined")
             try {
                 diagnosticsBundler?.bundle(
                     retainedContext = enriched,

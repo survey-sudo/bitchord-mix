@@ -319,10 +319,12 @@ internal class EngineOutput(
     }
 
     /** The last ~29 s the engine rendered before the user DSP chain, as raw f32le 48 kHz stereo, or as an
-     * IEEE-float WAV when [wav] is set (the flag bundle's `mix_capture.wav`). Returns the frame count. */
-    fun capture(file: File, since: Long, wav: Boolean = false): Long {
+     * IEEE-float WAV when [wav] is set (the flag bundle's `mix_capture.wav`). Returns the frame count, or -1
+     * (no file written) when [includes], an output frame the caller needs in the window, has already left the ring. */
+    fun capture(file: File, since: Long, wav: Boolean = false, includes: Long? = null): Long {
         val end = minOf(written, head)
         val start = maxOf(since, written - capture.size / 2 + 48000)
+        if (includes != null && includes < start) return -1L
         val bytes = ByteBuffer.allocate(8192).order(ByteOrder.LITTLE_ENDIAN)
         file.outputStream().buffered().use { out ->
             if (wav) out.write(wavHeader((end - start).coerceAtLeast(0)))

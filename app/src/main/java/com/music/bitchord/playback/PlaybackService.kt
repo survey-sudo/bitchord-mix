@@ -845,7 +845,7 @@ class PlaybackService : MediaLibraryService() {
         // System equalizers and the Equalizer/Output screens follow the AudioTrack that is sounding.
         if (next.audioSessionId > 0) AppSettings.audioSessionId.value = next.audioSessionId
         // The engine renders the mix itself, so a Flag raised while it plays takes its audio from the engine.
-        processDjmixServices?.engineAudioCapture = { file -> next.captureWavTo(file) }
+        processDjmixServices?.engineAudioCapture = { file, planId, generation -> next.captureWavTo(file, planId, generation) }
         next.repeatMode = exo.repeatMode
         next.volume = exo.volume
         next.setMediaItems(queue, index, position)

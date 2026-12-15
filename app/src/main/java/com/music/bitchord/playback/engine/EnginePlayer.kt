@@ -204,6 +204,8 @@ internal class EnginePlayer(
     private var seekAssets: EngineSeekAssets? = null
     private var attempt = EngineStep.UPGRADE
     private var anchor: TransitionPlanV1? = null
+    /** The last mix that handed over (plan, generation, output frame) while its audio can still be in the capture ring. */
+    private var handedOver: Triple<String, Long, Long>? = null
     private var boundary: LongArray? = null
     private var lastDrops = 0
     private var lastLead = -1
@@ -358,10 +360,15 @@ internal class EnginePlayer(
     }
 
     /** [captureTo] as a playable IEEE-float WAV, for the flag bundle's `mix_capture.wav` (the last ~29 s
-     * before the user DSP chain, ending at what the speaker has played when the flag was raised). */
-    suspend fun captureWavTo(file: File): Long = withContext(Dispatchers.Main.immediate) {
+     * before the user DSP chain, ending at what the speaker has played when the flag was raised).
+     * The ring only ever holds the latest audio, so this answers -1 unless that audio is the mix
+     * ([planId], [generation]): it is crossing now, or it handed over and its handover frame is still in the window. */
+    suspend fun captureWavTo(file: File, planId: String, generation: Long): Long = withContext(Dispatchers.Main.immediate) {
         val start = since
-        withContext(serial) { output?.capture(file, start, wav = true) ?: -1L }
+        val live = committed && anchor?.let { it.planId == planId && it.generation == generation } == true
+        val ended = handedOver?.takeIf { it.first == planId && it.second == generation }?.third
+        if (!live && ended == null) return@withContext -1L
+        withContext(serial) { output?.capture(file, start, wav = true, includes = ended.takeUnless { live }) ?: -1L }
     }
 
     private fun matchesAnalysis(tape: Tape): Boolean =
@@ -421,6 +428,7 @@ internal class EnginePlayer(
         armed = false
         preparing = false
         anchor = null
+        handedOver = null
         entryFrame = 0L
         active = null
         successor = null
@@ -780,7 +788,10 @@ internal class EnginePlayer(
         }
         val b = incoming
         val handover = v[0] == 5L
-        if (handover) anchor?.takeIf { armed || committed }?.let { controller.enginePreparer()?.completeEngineMix(it.planId, it.generation) }
+        if (handover) anchor?.takeIf { armed || committed }?.let {
+            handedOver = Triple(it.planId, it.generation, v[1])
+            controller.enginePreparer()?.completeEngineMix(it.planId, it.generation)
+        }
         val needsResolver = needsExoSource(items[next].item)
         if (b == null || v[0] == 8L || !enabled() || needsResolver) {
             output?.playing = false
