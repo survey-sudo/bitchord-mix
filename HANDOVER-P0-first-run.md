@@ -56,3 +56,27 @@ logcat-all.txt, device-state.txt).
      TapeStore publishes a progressive tape with frames = max(expected, written). If there is no container
      or hint duration, that is about 0.5 s until the decode completes. A decode that never completes keeps
      the item at 0:00.
+
+## Fix candidate (2026-12-15 ~01:30 UTC) - NOT phone-verified
+- Branch origin/fix/p0-first-run-engine-ui-duration: 0718c475 + 82556b8b, on vc141 4ebffab5. P7 is untouched
+  (origin/p7-vc141 e5517049).
+- Cause, confirmed in source: when the engine takes a boundary, PlaybackService.enterEngine empties the
+  ExoPlayer (stop + clearMediaItems). PrepAnalysisCoordinator.publishAnalysisState, the MixStatusDescriber
+  AutoMix status, and the tick's requestAnalysisAround still read that ExoPlayer, so they published and
+  requested nothing for the whole engine session. A relaunch restores on ExoPlayer and the engine never
+  enters, which is why a force-close "fixed" it. In the M6 cold local run no BitChordEngine entry was logged
+  and analysis started within 3 s.
+- Fix:
+  - CrossfadeController.enginePlayer is set by the service to the live engine. The status, analysis and
+    tick-request readers use it while it plays.
+  - EnginePlayer duration is max(tape so far, metadata, analysed duration), so an online item no longer
+    sits at 0:00 while its tape decodes. State is invalidated when analysis lands.
+- Arena: :app:compileDevDebugKotlin plus the MixStatusDescriber*, EnginePlayer* and EngineEntry* tests pass.
+  No new regression test was added.
+- APK: devDebug vc141 label, sha256 97321e68bde5d62a0c3620449e2fdded186952f9862e823947357ff2159d28fe.
+  - Arena copy: ~/handoff/p0-first-run-82556b8b/BitChord-p0fix-82556b8b-dev-debug.apk (+ SHA256SUMS).
+  - Research host copy: /home/boxes/handoff/p0-first-run/apk/app.apk.
+- M6 install over Tailscale failed with a transport error. The M6 is back on the PC bridge as serial
+  usxcqweyugtc9ljr. The install was not retried because no install authorization was given.
+- Owner action: authorize (or do) the install, then from a fresh launch tap an ONLINE song. Expect a real
+  duration and the AutoMix analysis line with no force-close. Check logcat for "BitChordEngine: entry entered".
