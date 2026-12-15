@@ -1,5 +1,6 @@
 package com.music.bitchord.playback.djmix
 
+import androidx.media3.common.Player
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Timeline
@@ -143,7 +144,7 @@ internal class PrepAnalysisCoordinator(private val host: PrepAnalysisCoordinator
      * on repeat-one, which will hand over to this same next track as soon as
      * the loop is switched off.
      */
-    fun requestAnalysisAround(player: ExoPlayer, duration: Long) {
+    fun requestAnalysisAround(player: Player, duration: Long) {
         with(host) {
             val currentItem = player.currentMediaItem ?: return
             val nextIndex = player.nextMediaItemIndex
@@ -178,7 +179,8 @@ internal class PrepAnalysisCoordinator(private val host: PrepAnalysisCoordinator
      */
     fun publishAnalysisState() {
         with(host) {
-            val player = active()
+            // The engine holds the queue while it plays; the ExoPlayer it took over from is empty.
+            val player: Player = enginePlayer() ?: active()
             val currentItem = player.currentMediaItem
             val nextIndex = player.nextMediaItemIndex
             val nextItem = if (nextIndex == C.INDEX_UNSET) null else player.getMediaItemAt(nextIndex)

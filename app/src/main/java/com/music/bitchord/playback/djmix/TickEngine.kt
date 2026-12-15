@@ -252,6 +252,13 @@ internal class TickEngine(private val host: TickEngineHost) {
             // ticking resumed.
             publishAnalysisState()
             publishAutomixDetail()
+            // While the engine plays, the planning branch below sees only the emptied ExoPlayer,
+            // so the pair it is mixing must be asked for here (a cheap no-op once measured).
+            enginePlayer()?.takeIf { AppSettings.smartFadeEnabled.value && it.currentMediaItem != null }?.let { e ->
+                val known = e.duration.takeIf { it != C.TIME_UNSET && it > 0L }
+                    ?: e.currentMediaItem?.let(::queuedDurationMs)?.takeIf { it > 0L }
+                if (known != null) requestAnalysisAround(e, known)
+            }
             expireMixPreview()
             this@TickEngine.checkHandoffPauseWatch()
             val loopRunning = isLoopRunning()

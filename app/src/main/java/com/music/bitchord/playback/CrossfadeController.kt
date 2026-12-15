@@ -1042,7 +1042,8 @@ class CrossfadeController(
             override fun releaseHold(): Unit = this@CrossfadeController.releaseHold()
             override fun rememberLoopPair(outItem: MediaItem, inItem: MediaItem, outAnalysis: TrackAnalysis, inAnalysis: TrackAnalysis, durationMs: Long, nextDurationMs: Long): Unit = this@CrossfadeController.rememberLoopPair(outItem, inItem, outAnalysis, inAnalysis, durationMs, nextDurationMs)
             override fun renderFor(plan: TransitionPlan, advanced: Boolean): RideSpec = this@CrossfadeController.renderFor(plan, advanced).rideSpec
-            override fun requestAnalysisAround(player: ExoPlayer, duration: Long): Unit = this@CrossfadeController.requestAnalysisAround(player, duration)
+            override fun requestAnalysisAround(player: Player, duration: Long): Unit = this@CrossfadeController.requestAnalysisAround(player, duration)
+            override fun enginePlayer(): Player? = this@CrossfadeController.enginePlayer()
             override fun reviseRoute(plan: Any): Int = this@CrossfadeController.reviseRoute(plan)
             override fun routeRefusal(name: String, reason: String, stage: String, technique: String, destination: String?, context: Opportunity?, revision: Int, generation: Int?, coarseDecline: Boolean?): Unit = this@CrossfadeController.routeRefusal(name, reason, stage, technique, destination, context, revision, generation, coarseDecline)
             override fun sameVisualQueueItem(expected: MediaItem, actual: MediaItem?): Boolean = this@CrossfadeController.sameVisualQueueItem(expected, actual)
@@ -1465,6 +1466,9 @@ class CrossfadeController(
      * this to clear rather than proceed anyway.
      */
     internal fun engineRequest(owner: Player) = prepCoordinator.prepRequestFor(owner)
+    /** Set by the service: the engine while it owns playback, else null. The status and analysis
+     * publishers read the queue from it then, since the ExoPlayer it took over from is empty. */
+    internal var enginePlayer: () -> Player? = { null }
     internal fun enginePreparer() = pairPreparer
 
     fun isTransitioning(): Boolean = phase != Phase.IDLE
@@ -1669,7 +1673,7 @@ class CrossfadeController(
         vocalDepthCurve = plan.vocalDepthCurve,
     ))
 
-    private fun requestAnalysisAround(player: ExoPlayer, duration: Long) = prepAnalysisCoordinator.requestAnalysisAround(player, duration)
+    private fun requestAnalysisAround(player: Player, duration: Long) = prepAnalysisCoordinator.requestAnalysisAround(player, duration)
 
     private fun publishAnalysisState() = prepAnalysisCoordinator.publishAnalysisState()
 
