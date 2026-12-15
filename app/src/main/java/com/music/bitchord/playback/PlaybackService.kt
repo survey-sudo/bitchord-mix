@@ -789,7 +789,10 @@ class PlaybackService : MediaLibraryService() {
                 if (again.reason != null) { noteEngineEntry(target, "refused ${again.reason} after tape check"); return@post }
                 // Not remembered in [engineRefused]: focus is the app's state, not the item's. The
                 // next boundary asks again; this one stays on ExoPlayer, untouched.
-                if (!enterEngine(player ?: return@post)) { noteEngineEntry(target, "refused focus_unavailable"); return@post }
+                if (!enterEngine(player ?: return@post)) {
+                    noteEngineEntry(target, if (crossfade == null) "refused controller_missing" else "refused focus_unavailable")
+                    return@post
+                }
                 engineRefused.remove(item.mediaId)
                 noteEngineEntry(target, "entered")
             }, engineEntryToken, SystemClock.uptimeMillis())
@@ -807,9 +810,10 @@ class PlaybackService : MediaLibraryService() {
         }
     }
 
-    /** False when the engine could not take audio focus and playback is left exactly as it was. */
+    /** False when the engine did not take over (no crossfade controller, or audio focus refused) and
+     *  playback is left exactly as it was, so the entry is never counted as entered. */
     private fun enterEngine(exo: ExoPlayer): Boolean {
-        val controller = crossfade ?: return true
+        val controller = crossfade ?: return false
         val queue = (0 until exo.mediaItemCount).map(exo::getMediaItemAt)
         val index = exo.currentMediaItemIndex
         val position = exo.currentPosition
