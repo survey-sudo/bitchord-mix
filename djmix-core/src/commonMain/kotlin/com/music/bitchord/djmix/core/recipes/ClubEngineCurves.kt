@@ -105,7 +105,13 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     val arrivalStart = maxOf(approach, audibleStart, strike - beat).coerceAtMost(release)
     val arrivalImpact = maxOf(strike, audibleStart).coerceAtMost(release)
     private val dropSwapTease = dropSwap && !move.nativeDrop && arrivalStart - audibleStart >= 3 * beat
-    val arrivalEnd = minOf(release, arrivalImpact + (if (doubleDrop || muffle || dropSwapTease) 4 else 2) * beat)
+    /**
+     * A muffle between unrelated tempos lands B on the strike with A's dry groove gone within a beat
+     * (its echo carries the tail): four beats of a 130 BPM groove over a 77 BPM one read as a
+     * train wreck (CRAZY -> Kerosene, vc145 flag). Beat-matched muffles keep their four-beat landing.
+     */
+    private val unmatchedMuffle = technique == DjTechnique.MUFFLE_FILTER_OPEN && !move.beatMatched
+    val arrivalEnd = minOf(release, arrivalImpact + (if (unmatchedMuffle) 1 else if (doubleDrop || muffle || dropSwapTease) 4 else 2) * beat)
     private val reply = if (technique == DjTechnique.MUFFLE_FILTER_OPEN)
         MuffleWindow.read(plan.recipeParams, MuffleWindow.REPLY)?.takeIf {
             it.start >= audibleStart && it.end <= arrivalStart
