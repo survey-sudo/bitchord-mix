@@ -854,11 +854,11 @@ object RecipeInterpreter {
         // clash, which squeezed B's whole low-pass open into that last half second: B arrived from
         // silence to full band at once (vc150 owner flag, 85->120 BPM C2 "jumpscare"). A is gone
         // after the strike, so B finishes opening over one of its own bars there instead. Drop arrivals
-        // (drop swap, double drop, riser, roll slam) keep their full-band strike.
+        // (drop swap, double drop, riser, roll slam) keep their full-band strike; muffle moves keep theirs.
         val inHoldSec = move.incomingLoopStartMixSec ?: ctxHold(plan)
         val inBarSec = 4 * nativeBBeat
         val inOpenEndSec = if (!move.beatMatched && move.nativeDrop && curves?.dropArrival != true &&
-            swapSec - inHoldSec < inBarSec)
+            curves?.muffle != true && swapSec - inHoldSec < inBarSec)
             minOf(inHoldSec + inBarSec, geometry.handoverMixSec).coerceAtLeast(swapSec) else swapSec
         return Vc108RackConfig(
             beatSec = beatSec.coerceIn(.1, 4.0),
