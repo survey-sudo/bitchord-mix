@@ -146,7 +146,7 @@ internal class EnginePlayer(
     private class Entry(val item: MediaItem, var frames: Long = 0)
     private val items = mutableListOf<Entry>()
     /** Lengths ExoPlayer had already learned from the stream before the engine took over (main thread). */
-    private val handedLengthMs = HashMap<String, Long>()
+    private val handedLengthMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
     /** Remember a length ExoPlayer knew at entry: an online item carries none in its metadata. */
     fun rememberLength(mediaId: String, ms: Long) {
@@ -436,7 +436,13 @@ internal class EnginePlayer(
             runDecode = {
                 withContext(decode) {
                     if (aborted()) return@withContext null
-                    store.get(item.mediaId, uri, duration, startFrame, ready, aborted, progress)
+                    // The container's length, the moment the decoder reads it. Without it a streamed item
+                    // with no metadata length showed only the decoded part as its length, growing as the
+                    // tape filled, so the bar's total and handle kept jumping.
+                    store.get(item.mediaId, uri, duration, startFrame, ready, aborted, progress) { seconds ->
+                        val ms = (seconds * 1000).toLong()
+                        if (ms > 0 && handedLengthMs.put(item.mediaId, ms) != ms) scope.launch { invalidateState() }
+                    }
                 }
             },
         )
