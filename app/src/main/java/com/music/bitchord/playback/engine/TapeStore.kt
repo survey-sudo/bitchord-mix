@@ -52,6 +52,7 @@ internal class TapeStore(cache: File, private val analyzer: TrackAnalyzer) {
         id: String, uri: Uri, duration: Double, startFrame: Long,
         ready: ((Tape) -> Unit)?, abort: () -> Boolean,
         progress: ((Long) -> Unit)? = null,
+        length: ((Double) -> Unit)? = null,
     ): Tape? {
         if (abort()) return null
         sweepPartials(dir)
@@ -95,6 +96,7 @@ internal class TapeStore(cache: File, private val analyzer: TrackAnalyzer) {
         try {
             // An extra MediaExtractor pass over a live source would open the network twice.
             var containerSeconds = if (streaming) null else AudioDecoder.containerDurationSeconds(input)
+            containerSeconds?.let { length?.invoke(it) }
             val hintSeconds = containerSeconds ?: duration
             val capacity = reserveCapacity(hintSeconds, streaming, target) ?: return null
             val expected = if (hintSeconds.isFinite() && hintSeconds > 0.0) (hintSeconds * TAPE_SAMPLE_RATE).toLong() else 0L
@@ -128,7 +130,7 @@ internal class TapeStore(cache: File, private val analyzer: TrackAnalyzer) {
                 check(handle != 0L)
                 written = 0L
                 pcm = writer()
-            }, containerDuration = { containerSeconds = it }) { l, r, rate -> pcm.append(l, r, rate) }
+            }, containerDuration = { containerSeconds = it; length?.invoke(it) }) { l, r, rate -> pcm.append(l, r, rate) }
             if (!ok || overflowed || abort()) return null
             try {
                 pcm.finish()
