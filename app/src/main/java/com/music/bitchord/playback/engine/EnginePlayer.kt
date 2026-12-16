@@ -31,6 +31,7 @@ import com.music.bitchord.playback.djmix.PrepRequest
 import com.music.bitchord.playback.djmix.PrepState
 import com.music.bitchord.playback.djmix.StemWindowPlanner
 import com.music.bitchord.playback.djmix.diagnostics.TelemetryV3Writer
+import com.music.bitchord.playback.smart.TrackAnalysis
 import com.music.bitchord.playback.smart.TrackAnalyzer
 import java.io.File
 import java.util.concurrent.Executors
@@ -168,10 +169,17 @@ internal class EnginePlayer(
     @Volatile private var generation = 0L
     private var afterDryArm: (() -> Unit)? = null
     private var pendingStemMix: PreparedPair? = null
+    /** A re-plan on whole-track analysis awaiting its SCRIPT_ARMED receipt, with the analysis it was built on. */
+    private var pendingReplan: Pair<PreparedPair, Pair<String, String>>? = null
+    /** The analysis quality (out, in) [anchor] was planned on. */
+    private var plannedQuality: Pair<String, String>? = null
+    private var replanGeneration = -1L
     private var dryVariant = false
     private fun newGeneration(): Long {
         afterDryArm = null
         pendingStemMix = null
+        pendingReplan = null
+        plannedQuality = null
         dryVariant = false
         return maxOf(nextGeneration?.invoke() ?: 0L, generation + 1).also { generation = it }
     }
@@ -239,7 +247,7 @@ internal class EnginePlayer(
                     if (preparing) { analysisChanged = true; return@collect }
                     attempt = EngineStep.UPGRADE
                     plan()
-                }
+                } else if (armed && (id == active?.id || id == incoming?.id)) replanOnFullAnalysis()
             }
         }
         scope.launch {
@@ -611,6 +619,7 @@ internal class EnginePlayer(
         if (request.outTrack.id != a.id || request.inTrack.id != b.id) return
         preparing = true
         analysisChanged = false
+        val planned = quality(a.id) to quality(b.id)
         val prior = terminal
         val origin = base
         val initial = attempt
@@ -687,8 +696,10 @@ internal class EnginePlayer(
             seekAssets = nextAssets.takeUnless { committed }
             if (reused) log("SEEK_REBUILT", "plan=${selected?.planId}")
             anchor = selected
+            plannedQuality = planned.takeIf { selected != null }
             attempt = step
             preparing = false
+            if (armed) replanOnFullAnalysis()
             dryVariant = dryPair != null
             if (!committed && selected != null && (dryVariant || step == EngineStep.UPGRADE)) {
                 val hint = EngineStemTarget.from(selected, dryVariant)
@@ -707,6 +718,78 @@ internal class EnginePlayer(
                     plan()
                 } else log("GAPLESS_READY")
             }
+        }
+    }
+
+    private fun quality(id: String): String = analyzer.analysisFor(id).takeIf { it.isUsable }?.quality.orEmpty()
+
+    /**
+     * Re-plans an armed mix once when it was planned before the whole-track analysis of either deck and
+     * that analysis has since landed, while the script is still withdrawable with room to prepare. A
+     * stream's analysis is only requested after its tape decodes, and staging plans straight after that
+     * decode, so B was planned on its head and tail alone: CRAZY -> Kerosene (vc145 flag) armed 120 s
+     * early on 34 beats, struck on the last downbeat it knew and never saw the breakdown and drop.
+     * The armed script keeps playing until the native engine accepts the replacement (its SCRIPT_ARMED
+     * receipt); a failed, late or refused re-plan leaves it exactly as it was. A stem plan is kept.
+     */
+    private fun replanOnFullAnalysis() {
+        val gen = generation
+        val old = anchor ?: return
+        val planned = plannedQuality ?: return
+        if (!armed || committed || preparing || closed || replanGeneration == gen || pendingStemMix != null ||
+            pendingReplan != null || old.generation != gen || !old.attachedStems.isNullOrEmpty()) return
+        val a = active ?: return
+        val b = incoming ?: return
+        val out = output ?: return
+        val now = quality(a.id) to quality(b.id)
+        val full = TrackAnalysis.QUALITY_FULL
+        if ((planned.first == full || now.first != full) && (planned.second == full || now.second != full)) return
+        if (!matchesAnalysis(a) || !matchesAnalysis(b)) return
+        val lead = old.frozenExitMs - out.source / 48
+        if (lead < REPLAN_MIN_LEAD_MS) return
+        val prep = controller.enginePreparer() ?: return
+        val request = controller.engineRequest(this)
+            ?.copy(machineGeneration = gen, sampleRate = 48000, positionSec = out.source / 48000.0) ?: return
+        if (request.outTrack.id != a.id || request.inTrack.id != b.id) return
+        replanGeneration = gen
+        val prior = terminal
+        val origin = base
+        fun expired() = generation != gen || committed || closed || anchor !== old
+        log("ANALYSIS_REPLAN", "plan=${old.planId} planned=${planned.first}/${planned.second} " +
+            "now=${now.first}/${now.second} exitLeadMs=$lead")
+        scope.launch {
+            val missed = try {
+                withContext(Dispatchers.Default) {
+                    var built: PreparedPair? = null
+                    val session = prep.engineSession(request, a, b, prior, EngineStep.UPGRADE, null, {},
+                        aborted = ::expired, ready = { built = it }) ?: return@withContext "prepare"
+                    try {
+                        val pair = built ?: return@withContext "prepare"
+                        val plan = pair.transitionPlanV1 ?: return@withContext "prepare"
+                        withContext(Dispatchers.Main.immediate) publish@{
+                            if (expired() || pendingStemMix != null) return@publish "superseded"
+                            if (plan.frozenExitMs - out.source / 48 < REPLAN_ARM_MARGIN_MS) return@publish "late"
+                            // Install the receipt before submitting: the render thread may acknowledge first.
+                            val pending = pair to now
+                            pendingReplan = pending
+                            val sent = withContext(serial) submit@{
+                                if (expired() || !matchesAnalysis(a) || !matchesAnalysis(b) ||
+                                    b.needsCanonicalRestage(analyzer::hasCanonicalTapeSource)) return@submit false
+                                val renderer = session.renderer.takeForEngine()
+                                renderer != 0L && NativeEngine.arm(out.handle, renderer, plan.planId, gen, origin,
+                                    session.handoverMixSec, session.handoverTrack, a.path, b.path, loudness(a.id), loudness(b.id))
+                            }
+                            if (!sent && pendingReplan === pending) pendingReplan = null
+                            if (sent) null else "arm"
+                        }
+                    } finally { session.close() }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                e.javaClass.simpleName
+            }
+            if (missed != null && generation == gen) log("ANALYSIS_REPLAN_MISSED", "reason=$missed")
         }
     }
 
@@ -779,6 +862,17 @@ internal class EnginePlayer(
     private fun onEvent(v: LongArray, info: String) {
         val name = NAMES[v[0].toInt()]
         if (v[2] == generation && (name == "SCRIPT_ARMED" || name == "SWAP_REFUSED")) {
+            pendingReplan?.takeIf { it.first.transitionPlanV1?.planId == info.substringBefore('|') }?.let { (pair, quality) ->
+                pendingReplan = null
+                if (name == "SCRIPT_ARMED") {
+                    anchor = pair.transitionPlanV1
+                    plannedQuality = quality
+                    dryVariant = false
+                    seekAssets = null
+                    controller.enginePreparer()?.retainEngineMix(pair)
+                    log("ANALYSIS_REPLAN_ARMED", "plan=${anchor?.planId} technique=${anchor?.choreography?.technique}")
+                }
+            }
             pendingStemMix?.takeIf { it.transitionPlanV1?.planId == info.substringBefore('|') }?.let { pair ->
                 pendingStemMix = null
                 if (name == "SCRIPT_ARMED") {
@@ -806,13 +900,14 @@ internal class EnginePlayer(
                 val start = afterDryArm
                 afterDryArm = null
                 if (anchor?.planId == info.substringBefore('|')) start?.invoke()
+                replanOnFullAnalysis()
             }
             "SWAP_REFUSED" -> if (v[2] == generation && !committed && !armed) {
                 afterDryArm = null
                 attempt = MixMachine.engineStep(true, null, attempt)
                 plan()
             }
-            "SCRIPT_COMMITTED" -> { committed = true; seekAssets = null; pendingStemMix = null }
+            "SCRIPT_COMMITTED" -> { committed = true; seekAssets = null; pendingStemMix = null; pendingReplan = null }
             "HANDOVER", "GAPLESS_BOUNDARY", "QUEUE_ENDED" -> boundary = v
         }
     }
@@ -988,10 +1083,14 @@ internal class EnginePlayer(
         const val LATENCY = 144L // 3 ms at the fixed engine rate
         const val HOLD_MS = 120L
         const val DIRECT_GATE_ACTIVE_TIMEOUT_MS = 3000L
+        /** Lead before the armed exit needed to start a re-plan on whole-track analysis, and to arm its result. */
+        const val REPLAN_MIN_LEAD_MS = 20_000L
+        const val REPLAN_ARM_MARGIN_MS = 5_000L
         val NAMES = listOf("SCRIPT_ARMED", "SWAP_REFUSED", "SCRIPT_COMMITTED", "SCRIPT_STARTED",
             "FIRST_IN_AUDIBLE", "HANDOVER", "SCRIPT_ENDED", "DECK_ROLES_SWAPPED", "QUEUE_ENDED", "GAPLESS_BOUNDARY", "TAPE_STARVED")
         val LOGCAT_EVENTS = setOf(
             "STEM_TARGET", "STEM_UPGRADE_ARMED", "STEM_UPGRADE_MISSED",
+            "ANALYSIS_REPLAN", "ANALYSIS_REPLAN_ARMED", "ANALYSIS_REPLAN_MISSED",
             "SCRIPT_ARMED", "SCRIPT_COMMITTED", "SCRIPT_STARTED", "HANDOVER", "SWAP_REFUSED",
         )
         /** What a transition did (armed/refused/started/handed over/fell to gapless or Exo), for route health. */
