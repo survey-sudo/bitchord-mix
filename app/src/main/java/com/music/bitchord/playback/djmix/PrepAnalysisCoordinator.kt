@@ -154,7 +154,8 @@ internal class PrepAnalysisCoordinator(private val host: PrepAnalysisCoordinator
             // Admit both halves of the playing pair immediately. The next+1 track waits until
             // these whole-track passes drain so it cannot evict either foreground slot.
             requestAnalysis(nextItem, this@PrepAnalysisCoordinator.nextItemDurationMs(nextIndex, nextItem))
-            this@PrepAnalysisCoordinator.askLyrics(currentItem, duration)
+            // Lyrics are asked once per item; an unknown length (0) is resolved by a later tick.
+            if (duration > 0L) this@PrepAnalysisCoordinator.askLyrics(currentItem, duration)
             this@PrepAnalysisCoordinator.askLyrics(nextItem, this@PrepAnalysisCoordinator.nextItemDurationMs(nextIndex, nextItem))
             val after = nextIndex + 1
             if (after < player.mediaItemCount) {
