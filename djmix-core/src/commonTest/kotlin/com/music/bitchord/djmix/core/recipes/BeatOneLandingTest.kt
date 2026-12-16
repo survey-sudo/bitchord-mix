@@ -76,6 +76,46 @@ class BeatOneLandingTest {
     }
 
     @Test
+    fun unmatchedDropSwapGetsItsBarRunwayWithoutLosingBeatOneImpact() {
+        val fixture = CanonicalFixture(release = 16.091)
+        val recipe = assertNotNull(RecipeRegistry.builtIn("F1"))
+        val base = fixture.plan(recipe, DjLevel.CLUB)
+        val inBeat = 0.5707661287688913
+        val strikeMs = 15_520L
+        val holdSec = strikeMs / 1000.0 - 4 * inBeat
+        val move = Vc108Choreography(DjTechnique.DROP_SWAP, nativeDrop = true, beatMatched = false)
+        val plan = base.copy(
+            swapDownbeatMs = base.frozenExitMs + strikeMs,
+            overlapDurationMs = 16_091,
+            barDurationMs = 1940,
+            recipeParams = mapOf("clubEngine" to 1.0, "incomingBeatSec" to inBeat, "incomingHoldSec" to holdSec),
+            choreography = move,
+        )
+        val curves = ClubEngineCurves(plan, move)
+        val b = curves.fader(DeckTarget.IN)
+        val a = curves.fader(DeckTarget.OUT)
+        val lpf = assertNotNull(curves.filterLane(DeckTarget.IN))
+        fun at(lane: com.music.bitchord.djmix.core.contracts.EnvelopeLane, t: Double) =
+            ChoreoGuard.evaluateLaneAt(lane, t)
+
+        assertEquals(holdSec, curves.arrivalStart, 1e-6)
+        assertTrue(curves.strike - curves.arrivalStart >= 3 * curves.beat)
+        assertTrue(at(b, curves.arrivalStart) < .02f)
+        assertTrue(at(b, curves.strike - 2 * curves.beat) > .25f, "B must climb before the last two beats")
+        val preStrike = at(b, curves.strike - curves.beat)
+        val atStrike = at(b, curves.strike)
+        assertTrue(atStrike in .70f.. .81f, "strike impact must remain: $atStrike")
+        assertTrue(atStrike - preStrike < .20f, "one-beat cliff: ${atStrike - preStrike}")
+        assertEquals(1f, at(a, curves.arrivalStart), 1e-4f)
+        assertTrue(at(a, curves.strike) in .55f.. .65f, "A must yield inside the runway: ${at(a, curves.strike)}")
+        assertEquals(1f, at(b, curves.arrivalEnd), 1e-4f)
+        assertEquals(0f, at(a, curves.arrivalEnd), 1e-4f)
+        assertEquals(12000f, at(lpf, curves.strike), 1f)
+        assertEquals(20000f, at(lpf, curves.arrivalEnd), 1f)
+        assertTrue(at(lpf, curves.strike - curves.beat) > 8500f, "filter opens across the runway")
+    }
+
+    @Test
     fun hookTeaseCompilesAQualifiedIncomingLoopWithoutLegacyRoll() {
         val fixture = CanonicalFixture(release = 16.0)
         val recipe = assertNotNull(RecipeRegistry.builtIn("C8"))

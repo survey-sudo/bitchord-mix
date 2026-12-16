@@ -102,7 +102,10 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     // accent inside an ownership exchange, not a 35 ms full-band handover.
     val arrivalContinuity = !phraseBlend && !harmonicRiser && (dropArrival || hookTease || move.nativeDrop || muffle)
     private val audibleStart = (move.incomingLoopStartMixSec ?: hold).coerceIn(0.0, release)
-    val arrivalStart = maxOf(approach, audibleStart, strike - beat).coerceAtMost(release)
+    val arrivalStart = maxOf(approach, audibleStart,
+        if (dropSwap && move.nativeDrop && !move.beatMatched &&
+            move.incomingLoopStartSec == null && move.incomingLoopStartMixSec == null) approach else strike - beat
+    ).coerceAtMost(release)
     val arrivalImpact = maxOf(strike, audibleStart).coerceAtMost(release)
     private val dropSwapTease = dropSwap && !move.nativeDrop && arrivalStart - audibleStart >= 3 * beat
     val arrivalEnd = minOf(release, arrivalImpact + (if (doubleDrop || muffle || dropSwapTease) 4 else 2) * beat)

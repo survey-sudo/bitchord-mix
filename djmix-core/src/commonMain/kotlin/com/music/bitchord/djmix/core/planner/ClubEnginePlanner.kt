@@ -869,16 +869,40 @@ internal object ClubEnginePlanner {
                     .takeIf { it > 0 && it < active } ?: rawBeforeStrike
             } else rawBeforeStrike
             val baseTeaserHold = baseTeaser?.let { (approach + 16 * beat).roundToLong() }
+            val release = approach + active
+            fun safeVocalCue(cue: Long) = safeVocalCue(request, incoming, baseInFloor, cue, relaxedAdmission)
+            fun entryPermitted(atMs: Long, isDrop: Boolean) = if (relaxedAdmission) {
+                TrackSignalOps.entryAllowed(incoming, atMs, isDrop)
+            } else {
+                TrackSignalOps.entryStrictAllowed(incoming, atMs, isDrop)
+            }
+            fun nativeDropLeadFits(arrivalLead: Long): Boolean {
+                val candidateHold = approach + (candidateBeforeStrike - arrivalLead).coerceAtLeast(0)
+                val strikeAdvance = ((approach + candidateBeforeStrike - candidateHold) * move.incomingRate).roundToLong()
+                val advance = (release - candidateHold) * move.incomingRate
+                val limit = inEnd - (advance + settleRunwayMs)
+                return dropsAll.any { drop ->
+                    val cue = drop - strikeAdvance
+                    cue in baseInFloor..entryCueCeiling && cue <= limit &&
+                        entryPermitted(cue, true) && safeVocalCue(drop)
+                }
+            }
             val baseHold = when {
                 baseTeaserHold != null -> if (move.nativeDrop || hook) approach + candidateBeforeStrike else baseTeaserHold
                 move.nativeDrop -> {
-                    val arrivalLead = if (move.technique == DjTechnique.DUB_ECHO_FREEZE && !move.beatMatched) tail
-                        else incomingBeat.roundToLong()
+                    val beatLead = incomingBeat.roundToLong()
+                    val arrivalLead = when {
+                        move.technique == DjTechnique.DUB_ECHO_FREEZE && !move.beatMatched -> tail
+                        move.technique == DjTechnique.DROP_SWAP && !move.beatMatched -> {
+                            val barLead = (4.0 * incomingBeat).roundToLong()
+                            barLead.takeIf { it > beatLead && it <= candidateBeforeStrike && nativeDropLeadFits(it) } ?: beatLead
+                        }
+                        else -> beatLead
+                    }
                     approach + (candidateBeforeStrike - arrivalLead).coerceAtLeast(0)
                 }
                 else -> approach
             }
-            val release = approach + active
             val tempoClock = if (duringBlend) BlendTempoClock.create(baseHold / 1000.0, release / 1000.0,
                 move.outgoingRate, move.incomingRate) ?: return legacyPlacement() else null
             val beforeStrike = if (tempoClock != null && !move.nativeDrop) {
@@ -903,12 +927,6 @@ internal object ClubEnginePlanner {
                 ?: ((approach + beforeStrike - baseHold) * move.incomingRate)).roundToLong()
             val incomingAdvance = tempoClock?.advance(DeckTarget.IN, release / 1000.0)?.times(1000)
                 ?: ((release - baseHold) * move.incomingRate)
-            fun safeVocalCue(cue: Long) = safeVocalCue(request, incoming, baseInFloor, cue, relaxedAdmission)
-            fun entryPermitted(atMs: Long, isDrop: Boolean) = if (relaxedAdmission) {
-                TrackSignalOps.entryAllowed(incoming, atMs, isDrop)
-            } else {
-                TrackSignalOps.entryStrictAllowed(incoming, atMs, isDrop)
-            }
             val fitLimit = inEnd - (incomingAdvance + settleRunwayMs)
 
             fun cuesForExit(energeticExit: Boolean): List<Long> {
