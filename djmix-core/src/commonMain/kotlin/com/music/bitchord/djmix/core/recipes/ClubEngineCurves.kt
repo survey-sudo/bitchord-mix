@@ -266,6 +266,14 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
             (start + (end - start) * phase) to gain
         }
 
+    /**
+     * A straight blend's single bass swap breathes, the way Apple's AutoMix hands over (owner's
+     * reference clips 2 and 7): A's low end leaves about 2 s (2-4 whole beats) before the strike and
+     * B's bass lands on it into a clean low end, instead of the two basses trading at the strike.
+     * Peak moves, loops, stem and isolator moves keep their exchange as authored.
+     */
+    private val bassBreath get() = (2.0 / beat).roundToInt().coerceIn(2, 4) * beat
+
     private fun swapPoints(center: Double, widthBeats: Double, from: Float, to: Float) = exchange(
         (center - beat * widthBeats / 2).coerceAtLeast(0.0),
         (center + beat * widthBeats / 2).coerceAtMost(release), from, to,
@@ -281,10 +289,12 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                 release to if (out) 0f else 1f)
         }
         if (phraseBlend) {
-            // One bass line at a time: B's bass is held off until the swap, then the two trade
-            // over a single beat centred on the strike (B's drop or main section, when it has one).
+            // One bass line at a time: B's bass is held off until the swap and arrives over a beat
+            // centred on the strike (B's drop or main section, when it has one). A's bass leaves a
+            // breath earlier (see [bassBreath]), never before B is audible.
+            val at = if (out) (strike - bassBreath).coerceAtLeast(hold.coerceAtMost(strike) + beat / 2) else strike
             return band(low, 0.0 to if (out) 1f else 0f,
-                *swapPoints(strike, 1.0, if (out) 1f else 0f, if (out) 0f else 1f).toTypedArray(),
+                *swapPoints(at, 1.0, if (out) 1f else 0f, if (out) 0f else 1f).toTypedArray(),
                 release to if (out) 0f else 1f)
         }
         if (bed || technique == DjTechnique.BASS_TRADE || technique == DjTechnique.GROOVE_TRADE) {
@@ -324,13 +334,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
             .filter { it > 0.0 && it < release }.distinct().sorted()
         val points = mutableListOf(0.0 to if (out) 1f else 0f)
         var aOwns = true
-        // A straight blend's single bass swap breathes, the way Apple's AutoMix hands over (owner's
-        // reference clips 2 and 7): A's low end leaves about 2 s (2-4 whole beats) before the strike
-        // and B's bass lands on it into a clean low end, instead of the two basses trading in a
-        // quarter beat. Peak moves, loops, stem and isolator moves keep their exchange as authored.
-        val breath = if (exchanges.size == 1 && technique.family == DjArchetypeFamily.CLEAN_PHRASE_HANDOVER) {
-            (2.0 / beat).roundToInt().coerceIn(2, 4) * beat
-        } else 0.0
+        val breath = if (exchanges.size == 1 && technique.family == DjArchetypeFamily.CLEAN_PHRASE_HANDOVER) bassBreath else 0.0
         for ((index, center) in exchanges.withIndex()) {
             val before = exchanges.getOrNull(index - 1) ?: 0.0
             val after = exchanges.getOrNull(index + 1) ?: release
