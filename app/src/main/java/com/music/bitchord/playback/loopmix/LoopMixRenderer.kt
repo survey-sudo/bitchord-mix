@@ -631,6 +631,21 @@ class LoopMixRenderer internal constructor(
         }
     }
 
+    /**
+     * [renderAcousticProbe] for a probe-only renderer that will never play. Every session build ends in
+     * [prepare], which freezes capture, so the guarded probe returned null on every device mix (vc144 M6:
+     * 53/53 renderAcousticProbe_null). The native probe prepares and resets itself; only a renderer that is
+     * live or attached to a readout must not be probed.
+     */
+    @PrepThread
+    internal fun renderDetachedAcousticProbe(startFrame: Long, frameCount: Long): AcousticProbe? = withHandle(null) { handle ->
+        synchronized(captureSetupLock) {
+            if (readout != null || frameCount <= 0) return@synchronized null
+            nativeRenderAcousticProbe(handle, startFrame, frameCount)?.let(AcousticProbeWindow::decodeNative)
+                ?.takeIf { it.isNotEmpty() }?.let { AcousticProbe(sampleRate, it, AcousticProbeSource.NATIVE_PCM) }
+        }
+    }
+
     /** Configures the vc105 DJ FX rack (profile, timing, pitch morph, wet levels, unmasking, 4-band isolator, optional graceful phrase release). */
     @PrepThread
     fun setVc105Rack(

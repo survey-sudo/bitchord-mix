@@ -199,7 +199,7 @@ internal class PreparedSessionManager(
                 ?: return@AcousticProbeProvider null.also { emptyProbeBranch = "buildUncheckedSession" }
             session.renderer.use { renderer ->
                 val frames = candidate.overlapDurationMs * renderer.sampleRate / 1_000
-                renderer.renderAcousticProbe(0, frames)?.copy(finalGeometry = session.canonicalGeometry)
+                renderer.renderDetachedAcousticProbe(0, frames)?.copy(finalGeometry = session.canonicalGeometry)
                     ?: null.also { emptyProbeBranch = "renderAcousticProbe_null" }
             }
         }
