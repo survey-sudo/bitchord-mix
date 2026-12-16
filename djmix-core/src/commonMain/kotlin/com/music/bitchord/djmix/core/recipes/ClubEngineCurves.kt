@@ -447,7 +447,19 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
             val openHz = if (muffle) 1800f else 4000f
             // A building arrival opens B's filter with its fader (classic filter build).
             val builtHz = if (dropSwapTease) 6800f + 3700f * climb else startHz + (if (muffle) 3500f else 5000f) * climb
-            anchors = listOf(0.0 to startHz, minOf(audibleStart, arrivalStart) to startHz) +
+            // A wide-tempo native handover holds B silent until just before the strike so two beats never
+            // clash, and its overlap releases right after it, so B opened from silence to full band within
+            // about half a second (vc150 owner flag, 85->120 BPM Split-Mid Filter Sweep "jumpscare"). A is
+            // gone after the strike: B arrives muffled there and opens over one of its own bars instead.
+            // Drop arrivals and muffle moves keep their own openings.
+            val inBar = 4 * (plan.recipeParams["incomingBeatSec"] ?: beat)
+            val squeezed = !move.beatMatched && move.nativeDrop && !dropArrival && !muffle && buildStart == null &&
+                reply == null && arrivalImpact - minOf(audibleStart, arrivalStart) < inBar
+            val openedAt = (arrivalImpact + inBar).coerceAtMost(handover)
+            anchors = if (squeezed && openedAt > arrivalImpact + .02) {
+                listOf(0.0 to startHz, minOf(audibleStart, arrivalStart) to startHz, arrivalImpact to openHz,
+                    openedAt to 20000f) + (if (handover > openedAt + 1e-6) listOf(handover to 20000f) else emptyList())
+            } else listOf(0.0 to startHz, minOf(audibleStart, arrivalStart) to startHz) +
                 (buildStart?.let { listOf(it to startHz) } ?: emptyList()) + listOf(
                 arrivalStart to if (buildStart != null) maxOf(openHz, builtHz) else openHz,
                 arrivalImpact to 12000f, arrivalEnd to 20000f, handover to 20000f)
