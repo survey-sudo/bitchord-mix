@@ -850,6 +850,14 @@ object RecipeInterpreter {
             else -> .50f + .20f * (energy - .5f)
         }
         val hallBase = if (bridge) (.24f + .16f * energy).coerceAtMost(.45f) else .14f + .12f * energy
+        // An unmatched-tempo move keeps B silent until just before the strike so two beats never
+        // clash, which squeezed B's whole low-pass open into that last half second: B arrived from
+        // silence to full band at once (vc150 owner flag, 85->120 BPM C2 "jumpscare"). A is gone
+        // after the strike, so B finishes opening over one of its own bars there instead.
+        val inHoldSec = move.incomingLoopStartMixSec ?: ctxHold(plan)
+        val inBarSec = 4 * nativeBBeat
+        val inOpenEndSec = if (!move.beatMatched && swapSec - inHoldSec < inBarSec)
+            minOf(inHoldSec + inBarSec, geometry.handoverMixSec).coerceAtLeast(swapSec) else swapSec
         return Vc108RackConfig(
             beatSec = beatSec.coerceIn(.1, 4.0),
             vocalUnmaskAmount = if (hasOutgoingVocalSplit && hasIncomingVocalSplit && (vocalFinish != null ||
@@ -905,8 +913,8 @@ object RecipeInterpreter {
                     DjTechnique.DOUBLE_DROP -> 900f
                     else -> 700f
                 },
-                filterEndHz = 18000f, filterStartFrame = frame(move.incomingLoopStartMixSec ?: ctxHold(plan)),
-                filterEndFrame = frame(swapSec), filterResonance = .707f,
+                filterEndHz = 18000f, filterStartFrame = frame(inHoldSec),
+                filterEndFrame = frame(inOpenEndSec), filterResonance = .707f,
                 muffleWarmth = if (muffle) 1f else 0f,
                 hallSend = if ((curves?.incomingHallReturn ?: 0f) > 0f) 1f else 0f,
                 hallReturn = (curves?.incomingHallReturn ?: 0f) * wetGain,
