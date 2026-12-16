@@ -371,8 +371,6 @@ internal object NativeSessionAdmission {
             NativeSessionAdmissionDecision.NonFinitePcm -> "native_pcm_non_finite"
             is NativeSessionAdmissionDecision.PeakClipping ->
                 "native_peak_clipping:${decision.truePeakDbtp?.let { "%.2f".format(java.util.Locale.ROOT, it) }}"
-            is NativeSessionAdmissionDecision.EnergyDiscontinuity ->
-                "native_energy_discontinuity:${decision.defects.sortedBy { it.name }.joinToString(",") { it.name }}"
         }
 
     fun shipSafe(report: AcousticVerificationReport?): Boolean = refusal(report) == null

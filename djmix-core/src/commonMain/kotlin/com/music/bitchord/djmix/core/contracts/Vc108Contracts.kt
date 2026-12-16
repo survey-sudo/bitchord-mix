@@ -234,9 +234,12 @@ data class AcousticVerificationReport(
  * Single measured-safety admission decision shared by planning, native preparation and
  * every report-bearing readiness/upgrade callback.
  *
- * Only measured output defects refuse a candidate. Energy defects require
- * source-aligned controls; broad raw before/after context cannot justify a veto.
- * The verifier remeasures its single calibration before attaching a safe result.
+ * Only measured output faults refuse a candidate: non-finite PCM and clipping. A measured
+ * energy hole or jump is repaired by the verifier's bounded `ENERGY_GAIN` and ranked, never
+ * vetoed: its controls are the raw, unfiltered sources weighted by fader alone, so every planned
+ * filter, isolator or bass carve reads as missing energy. On vc149, the first build whose phone
+ * probe measured at all, that veto refused ordinary plans and then their floor, ending in the
+ * Classic matched-loudness crossfade.
  *
  * An absent measurement — no report at all, no probe windows (`NO_PROBE`), or a
  * simulated (non-native) probe — is evidence *about the diagnostic probe*, not
@@ -249,23 +252,17 @@ sealed interface NativeSessionAdmissionDecision {
     data object Admitted : NativeSessionAdmissionDecision
     data object NonFinitePcm : NativeSessionAdmissionDecision
     data class PeakClipping(val truePeakDbtp: Double?) : NativeSessionAdmissionDecision
-    data class EnergyDiscontinuity(val defects: Set<AcousticHardDefect>) : NativeSessionAdmissionDecision
 
     val admitted: Boolean get() = this is Admitted
 
     companion object {
         val SAFETY_DEFECTS: Set<AcousticHardDefect> =
-            AcousticHardDefect.entries.toSet()
+            setOf(AcousticHardDefect.NON_FINITE_PCM, AcousticHardDefect.CLIPPING)
 
         fun of(report: AcousticVerificationReport?): NativeSessionAdmissionDecision = when {
             report == null -> Admitted
             AcousticHardDefect.NON_FINITE_PCM in report.hardDefects -> NonFinitePcm
             AcousticHardDefect.CLIPPING in report.hardDefects -> PeakClipping(report.metrics["truePeakDbtp"])
-            report.source == AcousticProbeSource.NATIVE_PCM &&
-                (report.metrics["sourceAlignedEnergyWindows"] ?: 0.0) > 0 &&
-                AcousticGate.G4_ENERGY !in report.unavailableEvidence &&
-                report.hardDefects.any { it == AcousticHardDefect.ENERGY_HOLE || it == AcousticHardDefect.ENERGY_JUMP } ->
-                EnergyDiscontinuity(report.hardDefects.intersect(setOf(AcousticHardDefect.ENERGY_HOLE, AcousticHardDefect.ENERGY_JUMP)))
             else -> Admitted
         }
 
@@ -273,7 +270,6 @@ sealed interface NativeSessionAdmissionDecision {
             Admitted -> emptySet()
             NonFinitePcm -> setOf(AcousticHardDefect.NON_FINITE_PCM)
             is PeakClipping -> setOf(AcousticHardDefect.CLIPPING)
-            is EnergyDiscontinuity -> decision.defects
         }
     }
 }

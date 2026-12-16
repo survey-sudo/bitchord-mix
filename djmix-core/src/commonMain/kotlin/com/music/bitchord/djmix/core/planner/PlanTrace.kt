@@ -101,8 +101,6 @@ internal class PlanTrace {
             is NativeSessionAdmissionDecision.PeakClipping ->
                 "verifier:clipping" + (decision.truePeakDbtp?.takeIf { it.isFinite() }
                     ?.let { "@" + (it * 10).roundToLong() / 10.0 + "dBTP" } ?: "")
-            is NativeSessionAdmissionDecision.EnergyDiscontinuity ->
-                "verifier:energy-discontinuity:${decision.defects.joinToString()}"
         }
     }
 }

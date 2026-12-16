@@ -347,7 +347,7 @@ class NativePreparedSessionVerificationTest {
         }
     }
 
-    @Test fun productionVerifierAdmitsUnalignedEnergyWarningsAndRefusesAlignedDiscontinuities() {
+    @Test fun productionVerifierAdmitsMeasuredEnergyDiscontinuitiesWithTheirReport() {
         for ((defect, mixLufs) in listOf(
             AcousticHardDefect.ENERGY_HOLE to -23.0,
             AcousticHardDefect.ENERGY_JUMP to -6.0,
@@ -394,7 +394,9 @@ class NativePreparedSessionVerificationTest {
                     assertTrue(fireEffects.none { it is MixEffect.Arm })
                 }
 
-                // With source-aligned context 2/3 controls proving the hole/jump, admission refuses the defect.
+                // Source-aligned 2/3 controls are raw, unfiltered sources: a planned filter carve reads
+                // as a hole. The measured defect stays in the report for repair and ranking; it never
+                // refuses the session (vc149 phone: this veto refused plans and floors into Classic).
                 val refusals = mutableListOf<String>()
                 val alignedManager = PreparedSessionManager(host, AcousticProbeProvider { _, p ->
                     val base = native(p, spike = false, mixLufs = mixLufs)
@@ -406,9 +408,9 @@ class NativePreparedSessionVerificationTest {
                     }
                     base.copy(windows = base.windows + controls)
                 })
-                assertNull(alignedManager.verifyNativePair(pair, useNoStemVariant = true) { refusals += it })
-                assertTrue("expected energy discontinuity refusal for $defect, got $refusals",
-                    refusals.any { it.contains("native_energy_discontinuity") && it.contains(defect.name) })
+                val aligned = requireNotNull(alignedManager.verifyNativePair(pair, useNoStemVariant = true) { refusals += it })
+                assertTrue("$defect must stay reported", defect in aligned.transitionPlanV1!!.acousticVerification!!.hardDefects)
+                assertTrue("$defect must not refuse, got $refusals", refusals.isEmpty())
             }
         }
     }

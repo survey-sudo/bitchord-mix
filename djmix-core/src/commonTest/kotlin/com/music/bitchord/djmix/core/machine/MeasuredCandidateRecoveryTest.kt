@@ -12,8 +12,8 @@ class MeasuredCandidateRecoveryTest {
         overlapDurationMs = 16_000L, barDurationMs = 2_000L, recipeId = "F1", recipeName = "Blend",
         requiredStems = emptySet(), hasNoStemVariant = true,
         acousticVerification = AcousticVerificationReport(emptyMap(),
-            mapOf("sourceAlignedEnergyWindows" to 8.0), AcousticProbeSource.NATIVE_PCM,
-            verdict = AcousticVerdict.FAILED, hardDefects = setOf(AcousticHardDefect.ENERGY_HOLE)),
+            mapOf("truePeakDbtp" to -.2), AcousticProbeSource.NATIVE_PCM,
+            verdict = AcousticVerdict.FAILED, hardDefects = setOf(AcousticHardDefect.CLIPPING)),
     )
 
     private fun preparing(plan: TransitionPlanV1 = plan(), positionMs: Long = 20_000L,
@@ -27,7 +27,7 @@ class MeasuredCandidateRecoveryTest {
         val state = preparing()
         val rejected = requireNotNull(state.plan)
         val (next, effects) = MixMachine.reduce(state,
-            MixEvent.RendererBuildRefused(7L, "native-energy-hole", rejected.planId, rejectedPlan = rejected))
+            MixEvent.RendererBuildRefused(7L, "native-peak-clipping", rejected.planId, rejectedPlan = rejected))
         val prep = assertIs<MixState.Preparing>(next)
         assertEquals(8L, prep.generation)
         assertEquals(pair, prep.pair)
