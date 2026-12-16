@@ -116,6 +116,49 @@ class BeatOneLandingTest {
     }
 
     @Test
+    fun unmatchedNativeMuffleStartsItsRevealAtTheAvailableCueWithoutMovingTheStrike() {
+        val fixture = CanonicalFixture(release = 19.584)
+        val base = fixture.plan()
+        val inBeat = 0.7150000000000034
+        val holdSec = 18.154
+        val strikeMs = 18_869L
+        val move = Vc108Choreography(DjTechnique.MUFFLE_FILTER_OPEN, nativeDrop = true, beatMatched = false)
+        val plan = base.copy(
+            swapDownbeatMs = base.frozenExitMs + strikeMs,
+            overlapDurationMs = 19_584,
+            barDurationMs = 2_359,
+            recipeParams = mapOf("clubEngine" to 1.0, "incomingBeatSec" to inBeat, "incomingHoldSec" to holdSec),
+            choreography = move,
+        )
+        val curves = ClubEngineCurves(plan, move)
+        val b = curves.fader(DeckTarget.IN)
+        val lpf = assertNotNull(curves.filterLane(DeckTarget.IN))
+        fun at(lane: com.music.bitchord.djmix.core.contracts.EnvelopeLane, t: Double) =
+            ChoreoGuard.evaluateLaneAt(lane, t)
+
+        assertEquals(strikeMs / 1000.0, curves.strike, 1e-6)
+        assertEquals(holdSec, curves.arrivalStart, 1e-6)
+        assertTrue(curves.arrivalStart < curves.strike - curves.beat, "reveal uses available cue time")
+        assertTrue(at(b, curves.strike - curves.beat) > .02f, "B is audible before the last outgoing beat")
+        assertEquals(.74f, at(b, curves.strike), .01f, "downbeat impact is preserved")
+        assertEquals(12000f, at(lpf, curves.strike), 1f)
+        assertEquals(20000f, at(lpf, curves.arrivalEnd), 1f)
+        assertEquals(1800f, at(lpf, holdSec), 1f)
+
+        val controlMove = move.copy(beatMatched = true)
+        val controlPlan = plan.copy(choreography = controlMove)
+        val control = ClubEngineCurves(controlPlan, controlMove)
+        val controlB = control.fader(DeckTarget.IN)
+        val controlLpf = assertNotNull(control.filterLane(DeckTarget.IN))
+        assertEquals(control.strike - control.beat, control.arrivalStart, 1e-6)
+        assertEquals(0f, at(controlB, holdSec), 1e-4f)
+        assertEquals(450f, at(controlLpf, holdSec), 1f)
+        assertEquals(1800f, at(controlLpf, control.arrivalStart), 1f)
+        assertEquals(.74f, at(controlB, control.strike), .01f)
+        assertEquals(12000f, at(controlLpf, control.strike), 1f)
+    }
+
+    @Test
     fun hookTeaseCompilesAQualifiedIncomingLoopWithoutLegacyRoll() {
         val fixture = CanonicalFixture(release = 16.0)
         val recipe = assertNotNull(RecipeRegistry.builtIn("C8"))

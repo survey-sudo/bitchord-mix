@@ -102,9 +102,12 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     // accent inside an ownership exchange, not a 35 ms full-band handover.
     val arrivalContinuity = !phraseBlend && !harmonicRiser && (dropArrival || hookTease || move.nativeDrop || muffle)
     private val audibleStart = (move.incomingLoopStartMixSec ?: hold).coerceIn(0.0, release)
+    private val unmatchedNativeMuffle = technique == DjTechnique.MUFFLE_FILTER_OPEN && move.nativeDrop && !move.beatMatched &&
+        move.incomingLoopStartSec == null && move.incomingLoopStartMixSec == null &&
+        plan.recipeParams["${MuffleWindow.REPLY}StartSec"] == null
     val arrivalStart = maxOf(approach, audibleStart,
-        if (dropSwap && move.nativeDrop && !move.beatMatched &&
-            move.incomingLoopStartSec == null && move.incomingLoopStartMixSec == null) approach else strike - beat
+        if (unmatchedNativeMuffle || (dropSwap && move.nativeDrop && !move.beatMatched &&
+            move.incomingLoopStartSec == null && move.incomingLoopStartMixSec == null)) approach else strike - beat
     ).coerceAtMost(release)
     val arrivalImpact = maxOf(strike, audibleStart).coerceAtMost(release)
     private val dropSwapTease = dropSwap && !move.nativeDrop && arrivalStart - audibleStart >= 3 * beat
