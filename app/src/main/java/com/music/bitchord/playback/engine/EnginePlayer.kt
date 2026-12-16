@@ -36,6 +36,7 @@ import com.music.bitchord.playback.smart.TrackAnalyzer
 import java.io.File
 import java.util.concurrent.Executors
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.selects.select
 import kotlin.math.roundToLong
@@ -408,11 +409,12 @@ internal class EnginePlayer(
 
     private suspend fun decode(
         entry: Entry, token: Long, gen: Long? = null, startFrame: Long = 0, ready: ((Tape) -> Unit)? = null,
+        progress: ((Long) -> Unit)? = null, abortOverride: (() -> Boolean)? = null,
     ): Tape? = tapeOrMiss {
         val item = entry.item
         val uri = item.localConfiguration?.uri ?: return@tapeOrMiss null
         val duration = tapeDurationSeconds(item)
-        val aborted = { epoch != token || (gen != null && gen != generation) }
+        val aborted = abortOverride ?: { epoch != token || (gen != null && gen != generation) }
         val deferAnalysisRequest = withContext(Dispatchers.IO) {
             !aborted() && analyzer.shouldDeferAnalysisForLiveTape(item.mediaId, uri, duration)
         }
@@ -434,7 +436,7 @@ internal class EnginePlayer(
             runDecode = {
                 withContext(decode) {
                     if (aborted()) return@withContext null
-                    store.get(item.mediaId, uri, duration, startFrame, ready, aborted)
+                    store.get(item.mediaId, uri, duration, startFrame, ready, aborted, progress)
                 }
             },
         )
@@ -468,8 +470,10 @@ internal class EnginePlayer(
         state = if (items.isEmpty()) Player.STATE_IDLE else Player.STATE_BUFFERING
         if (items.isEmpty()) holding = false else hold(token)
         syncPlay()
-        if (items.isEmpty()) { focus.release(); return }
+        if (items.isEmpty()) { focus.release(); live?.cancel(); live = null; return }
         val entry = items[index]
+        // Another item's decode is no longer wanted; one for this item is kept for the seek below.
+        if (live?.entry !== entry) { live?.cancel(); live = null }
         loading = scope.launch {
             // A burst of scrubs leaves only its newest target eligible for delivery.
             yield()
@@ -481,14 +485,17 @@ internal class EnginePlayer(
                 return@launch
             }
             val requested = (exactFrame ?: (targetMs * 48)).coerceAtLeast(0)
-            val playable = CompletableDeferred<Tape?>()
-            val completed = async {
-                decode(entry, token, startFrame = requested, ready = { playable.complete(it) })
-                    .also { playable.complete(it) } // cache hit, short track, or failure
-            }
-            completed.invokeOnCompletion { cause -> if (cause != null) playable.complete(null) }
-            val tape = playable.await()
+            // A seek inside the item still being decoded reads that decode as it passes the target.
+            // Each seek used to abort it and decode again from 0:00, so on a long or streamed item a
+            // seek waited in silence, and every further tap or drag started over.
+            val decoding = live?.takeIf { it.entry === entry && !it.cancelled && it.job?.isActive == true }
+                ?: startLiveDecode(entry, token)
+            val published = decoding.playable.await()
+            decoding.written.first { it >= requested + LIVE_PREBUFFER_FRAMES }
             if (epoch != token) return@launch
+            val completed = decoding.job!!
+            val tape = if (completed.isCompleted) runCatching { completed.getCompleted() }.getOrNull()
+                else published?.let { it.copy(frames = maxOf(it.frames, decoding.written.value)) }
             if (tape == null) { holding = false; log("TAPE_STARVED", "active"); fallback(index, targetMs, entry.item.mediaId, true); return@launch }
             val frame = requested.coerceAtMost(tape.frames)
             val start = runCatching {
@@ -526,6 +533,34 @@ internal class EnginePlayer(
             invalidateState()
             stage(reuse)
         }
+    }
+
+    /** The current item's decode while it writes its tape; it outlives seeks within that item. */
+    private class LiveDecode(val entry: Entry) {
+        @Volatile var cancelled = false
+        val playable = CompletableDeferred<Tape?>()
+        /** Frames written so far; [Long.MAX_VALUE] once the decode has ended either way. */
+        val written = MutableStateFlow(0L)
+        var job: Deferred<Tape?>? = null
+        fun cancel() { cancelled = true; job?.cancel() }
+    }
+    private var live: LiveDecode? = null
+
+    private fun startLiveDecode(entry: Entry, token: Long): LiveDecode {
+        live?.cancel()
+        val decoding = LiveDecode(entry)
+        live = decoding
+        decoding.job = scope.async {
+            decode(entry, token, startFrame = 0, ready = { decoding.playable.complete(it) },
+                progress = { decoding.written.value = it }, abortOverride = { decoding.cancelled || closed })
+                .also { decoding.playable.complete(it) } // cache hit, short track, or failure
+        }.also { job ->
+            job.invokeOnCompletion { cause ->
+                if (cause != null) decoding.playable.complete(null)
+                decoding.written.value = Long.MAX_VALUE
+            }
+        }
+        return decoding
     }
 
     private fun stage(reuse: EngineSeekAssets? = null) {
@@ -1061,6 +1096,8 @@ internal class EnginePlayer(
     override fun handleStop(): ListenableFuture<*> {
         seekAssets = null
         focusRefused = false
+        live?.cancel()
+        live = null
         loading?.cancel()
         staging?.cancel()
         epoch++
@@ -1090,6 +1127,8 @@ internal class EnginePlayer(
     private companion object {
         const val LATENCY = 144L // 3 ms at the fixed engine rate
         const val HOLD_MS = 120L
+        /** Frames written past a seek target before it plays: TapeStore's publish threshold (kPrebufferFrames). */
+        const val LIVE_PREBUFFER_FRAMES = 24_000L
         const val DIRECT_GATE_ACTIVE_TIMEOUT_MS = 3000L
         /** Lead before the armed exit needed to start a re-plan on whole-track analysis, and to arm its result. */
         const val REPLAN_MIN_LEAD_MS = 20_000L

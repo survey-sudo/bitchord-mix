@@ -51,6 +51,7 @@ internal class TapeStore(cache: File, private val analyzer: TrackAnalyzer) {
     fun get(
         id: String, uri: Uri, duration: Double, startFrame: Long,
         ready: ((Tape) -> Unit)?, abort: () -> Boolean,
+        progress: ((Long) -> Unit)? = null,
     ): Tape? {
         if (abort()) return null
         sweepPartials(dir)
@@ -109,6 +110,7 @@ internal class TapeStore(cache: File, private val analyzer: TrackAnalyzer) {
                     throw TapeOverflowException()
                 }
                 written += n
+                progress?.invoke(written)
                 // Keep equal to kPrebufferFrames (engine_jni.cpp), which must cover the native render-ahead ring.
                 if (!published && ready != null && written - startFrame >= 24000 && !decodeAbort()) {
                     published = true
