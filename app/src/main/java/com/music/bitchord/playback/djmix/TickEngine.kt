@@ -17,6 +17,7 @@ import com.music.bitchord.djmix.core.machine.PairKey
 import com.music.bitchord.playback.djmix.prep.QueueOccurrence
 import com.music.bitchord.playback.audio.bitperfect.BitPerfectOutput
 import com.music.bitchord.data.settings.TransitionWindow
+import com.music.bitchord.playback.engine.EnginePlayer
 import com.music.bitchord.playback.loopmix.LoopMixSession
 import com.music.bitchord.playback.smart.LoopMix
 import com.music.bitchord.playback.smart.TrackAnalysis
@@ -360,6 +361,12 @@ internal class TickEngine(private val host: TickEngineHost) {
      */
     fun considerAutoTransition() {
         with(host) {
+            // The engine plans and plays its own mixes; the ExoPlayer below was emptied when it took
+            // over and has no next item, so the legacy path cleared the bar's mix window every tick.
+            enginePlayer()?.let { engine ->
+                this@TickEngine.publishEngineWindow(engine)
+                return
+            }
             val player = active()
             // Paused or buffering: the transition is no nearer, and a hold already
             // in place is still exactly as right as it was. The seek bar's marker
@@ -385,6 +392,21 @@ internal class TickEngine(private val host: TickEngineHost) {
      * or held, and anything that would clear the marker while
      * playing is left for the playing path to decide.
      */
+    /** The seek bar's AutoMix window for the mix the engine has prepared, or none. */
+    private fun publishEngineWindow(engine: Player) {
+        val plan = (engine as? EnginePlayer)?.upcomingMix
+        val duration = engine.duration
+        AppSettings.smartTransitionWindow.value =
+            if (plan != null && duration > 0L && plan.outTrackId == engine.currentMediaItem?.mediaId &&
+                plan.frozenExitMs in 0 until duration
+            ) {
+                val start = (plan.frozenExitMs.toDouble() / duration).toFloat().coerceIn(0f, 1f)
+                val end = ((plan.frozenExitMs + plan.overlapDurationMs.coerceAtLeast(1_000L)).toDouble() / duration)
+                    .toFloat().coerceIn(start, 1f)
+                TransitionWindow(start = start, end = end)
+            } else null
+    }
+
     fun refreshMarkerWhilePaused(player: ExoPlayer) {
         with(host) {
             if (!AppSettings.smartFadeEnabled.value) return
