@@ -822,7 +822,7 @@ internal class PrepCoordinator(
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
-            if (!callbackAdmission()) return
+            if (!callbackAdmission() || enginePlayer() != null) return
             if (!playWhenReady) tempoEngine.cancelPendingSpeedChange()
             lastPlayWhenReadyChangeReason = reason
             when {

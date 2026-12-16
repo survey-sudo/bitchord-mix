@@ -70,7 +70,7 @@ internal class PrepAnalysisCoordinator(private val host: PrepAnalysisCoordinator
             analysisCollectorJob?.cancel()
             analysisCollectorJob = scope.launch {
                 analysisUpdates.collect { trackId ->
-                    if (trackId.isBlank()) return@collect
+                    if (trackId.isBlank() || enginePlayer() != null) return@collect
                     val pair = runCatching {
                         val p = active()
                         val cur = p.currentMediaItem?.mediaId
@@ -93,7 +93,7 @@ internal class PrepAnalysisCoordinator(private val host: PrepAnalysisCoordinator
      */
     fun onPairAnalysisChanged(trackId: String) {
         with(host) {
-            if (!isIdle()) return
+            if (!isIdle() || enginePlayer() != null) return
             if (versionSwapActive() || ListenTogether.state.value.inParty) return
             // When MixExecutor + PairPreparer own planning, PairPreparer handles analysisUpdates directly.
             if (pairPreparer != null && runCatching { isNativeRendererAvailable(active()) }.getOrDefault(false)) return

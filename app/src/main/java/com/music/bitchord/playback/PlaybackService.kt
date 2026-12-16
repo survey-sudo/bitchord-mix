@@ -751,8 +751,9 @@ class PlaybackService : MediaLibraryService() {
             speakersActive = speakers.active,
             // Entering stops ExoPlayer and then waits for the tape to decode (the first audio came 1.4 s
             // after entry in the M6 soak), so over audible playback it would cut the music and leave
-            // silence. Only an item nobody is hearing yet is taken over; see [EngineEntryState.itemAudibleMs].
-            itemAudibleMs = exo?.takeIf { it.isPlaying }?.currentPosition,
+            // silence. Only an item already past its startup grace (not a fresh boundary racing with the
+            // async tape preflight at positionMs=0) is treated as audible; see [EngineEntryState.itemAudibleMs].
+            itemAudibleMs = exo?.takeIf { it.isPlaying && it.currentPosition >= ENGINE_ENTRY_AUDIBLE_GRACE_MS }?.currentPosition,
             needsExoSource = exo?.currentMediaItem?.let(::needsExoSource) == true ||
                 (exo != null && exo.nextMediaItemIndex != C.INDEX_UNSET && needsExoSource(exo.getMediaItemAt(exo.nextMediaItemIndex))),
         ))
@@ -821,7 +822,9 @@ class PlaybackService : MediaLibraryService() {
         val play = exo.playWhenReady
         val dsp = DspChain()
         val next = EnginePlayer(this, trackAnalyzer, controller, dsp, processDjmixServices?.telemetryWriter,
-            ::loudnessGainFor, ::wantsEngine, ::needsExoSource, ::returnToExo, processDjmixServices?.let { it::nextMixGeneration })
+            ::loudnessGainFor, ::wantsEngine, ::needsExoSource, ::returnToExo, processDjmixServices?.let { it::nextMixGeneration },
+            stopAfterTrack = { SleepTimer.afterTrack.value },
+            onBoundaryFallback = ::returnToExoBoundary)
         // Until its tape finishes or it is analysed, the engine knew no length for an online item: the
         // bar sat at 0:00 and the scrubber refused to seek (it needs a length). ExoPlayer already had it.
         val timeline = exo.currentTimeline
@@ -841,14 +844,16 @@ class PlaybackService : MediaLibraryService() {
         applyEqualizer()
         applySpatialAudioEnabled()
         upgradeJob?.cancel()
+        // Mark engine active before pausing/stopping ExoPlayer so PrepCoordinator's listener ignores
+        // the teardown callbacks instead of dispatching a bogus MixEvent.UserPause.
+        engine = next
+        DevOverrides.engine = java.lang.ref.WeakReference(next)
         exo.removeListener(playbackListener)
         exo.removeAnalyticsListener(formatListener)
         exo.pause()
         exo.stop()
         exo.clearMediaItems()
         closeAudioEffectSession()
-        engine = next
-        DevOverrides.engine = java.lang.ref.WeakReference(next)
         // System equalizers and the Equalizer/Output screens follow the AudioTrack that is sounding.
         if (next.audioSessionId > 0) AppSettings.audioSessionId.value = next.audioSessionId
         // The engine renders the mix itself, so a Flag raised while it plays takes its audio from the engine.
@@ -856,6 +861,7 @@ class PlaybackService : MediaLibraryService() {
         next.repeatMode = exo.repeatMode
         next.volume = exo.volume
         next.setMediaItems(queue, index, position)
+        snapshotQueuedMediaItems(next)
         next.addListener(playbackListener)
         switchSessionPlayer(next, controller)
         next.prepare()
@@ -881,7 +887,10 @@ class PlaybackService : MediaLibraryService() {
     /** The idle ExoPlayer should never be mid-crossfade while the engine owns playback. If it is,
      * wait for the controller to settle rather than swap the session under it, and never throw
      * from the engine's coroutine. After the bound the hand-back goes ahead: silence is worse. */
-    private fun returnToExo(index: Int, position: Long, refused: String?, failure: Boolean) {
+    private fun returnToExo(index: Int, position: Long, refused: String?, failure: Boolean) =
+        returnToExoBoundary(index, position, refused, failure, ended = false)
+
+    private fun returnToExoBoundary(index: Int, position: Long, refused: String?, failure: Boolean, ended: Boolean) {
         val why = when {
             failure -> "engine_failure"
             !wantsEngine() -> "engine_not_wanted(${if (engineKilled()) "kill_switch" else if (engineBreakerOpen()) "engine_faulted" else "setting"})"
@@ -900,7 +909,7 @@ class PlaybackService : MediaLibraryService() {
             engineRefused.add(refused)
             if (engineRefused.size > ENGINE_REFUSED_MAX) engineRefused.remove(engineRefused.first())
         }
-        handBackToExo(index, position, 0)
+        handBackToExo(index, position, 0, ended = ended)
     }
 
     private fun announceReturnToExo(why: String, index: Int, position: Long, refused: String?) {
@@ -972,7 +981,7 @@ class PlaybackService : MediaLibraryService() {
         }
     }
 
-    private fun handBackToExo(index: Int, position: Long, attempt: Int, then: (() -> Unit)? = null) {
+    private fun handBackToExo(index: Int, position: Long, attempt: Int, ended: Boolean = false, then: (() -> Unit)? = null) {
         val current = engine ?: run { then?.invoke(); return }
         val exo = player ?: return
         val controller = crossfade ?: return
@@ -982,8 +991,8 @@ class PlaybackService : MediaLibraryService() {
                 val item = current.currentMediaItem
                 mainHandler.postAtTime({
                     if (engine === current && (then == null || current.currentMediaItem == item)) {
-                        if (then == null) handBackToExo(index, position, attempt + 1)
-                        else handBackToExo(current.currentMediaItemIndex, current.currentPosition, attempt + 1, then)
+                        if (then == null) handBackToExo(index, position, attempt + 1, ended = ended)
+                        else handBackToExo(current.currentMediaItemIndex, current.currentPosition, attempt + 1, ended = ended, then = then)
                     }
                 }, returnToExoToken,
                     SystemClock.uptimeMillis() + RETURN_TO_EXO_RETRY_MS)
@@ -993,11 +1002,12 @@ class PlaybackService : MediaLibraryService() {
         }
         val queue = (0 until current.mediaItemCount).map(current::getMediaItemAt)
         val play = current.playWhenReady
-        val advanced = index != current.currentMediaItemIndex
+        val advanced = ended || index != current.currentMediaItemIndex
         current.removeListener(playbackListener)
         exo.repeatMode = current.repeatMode
         exo.volume = current.volume
         exo.setMediaItems(queue, index, position)
+        snapshotQueuedMediaItems(exo)
         engine = null
         engineDsp = null
         DevOverrides.engine = null
@@ -1007,14 +1017,19 @@ class PlaybackService : MediaLibraryService() {
         exo.addListener(playbackListener)
         exo.addAnalyticsListener(formatListener)
         switchSessionPlayer(exo, controller)
-        current.release()
-        if (advanced) {
-            returningToExo = true
-            try { playbackListener.onMediaItemTransition(exo.currentMediaItem, Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) }
-            finally { returningToExo = false }
-        } else controller.onTrackChanged()
-        exo.prepare()
-        exo.playWhenReady = play
+        // Start ExoPlayer before releasing the engine (which abandons audio focus) so Android 15+
+        // keeps foreground focus continuously across the hand-back, and playbackListener sees playWhenReady.
+        returningToExo = true
+        try {
+            exo.prepare()
+            exo.playWhenReady = play
+            current.release()
+            if (advanced) {
+                playbackListener.onMediaItemTransition(exo.currentMediaItem, Player.MEDIA_ITEM_TRANSITION_REASON_AUTO)
+            } else controller.onTrackChanged()
+        } finally {
+            returningToExo = false
+        }
         // Output changes made while the engine owned the audio (device, precision, route) were applied to
         // the engine's own track or skipped for ExoPlayer; judge them again now that ExoPlayer is back.
         requestOutputReconfiguration()
@@ -1157,6 +1172,17 @@ class PlaybackService : MediaLibraryService() {
      */
     // FORK-HOOK(service-wiring): remember mediaId -> URI across MediaItem rebuilds
     private val analysisUris = ConcurrentHashMap<String, Uri>()
+
+    /** Main-thread snapshot of queued MediaItems by mediaId so background analysis workers never touch Player. */
+    private val queuedMediaItems = ConcurrentHashMap<String, MediaItem>()
+
+    private fun snapshotQueuedMediaItems(p: Player) {
+        val count = p.mediaItemCount
+        for (i in 0 until count) {
+            val item = p.getMediaItemAt(i)
+            if (item.mediaId.isNotBlank()) queuedMediaItems[item.mediaId] = item
+        }
+    }
 
     /**
      * The most honest URI available for [item], in order:
@@ -1632,6 +1658,7 @@ class PlaybackService : MediaLibraryService() {
             // The player this fired on, which is by definition the one the
             // session is currently pointed at.
             val exoPlayer = activePlayer ?: return
+            mediaItem?.takeIf { it.mediaId.isNotBlank() }?.let { queuedMediaItems[it.mediaId] = it }
             // A quality swap replaces the playing item, which Media3
             // reports here as a playlist change — indistinguishable, from
             // this callback's point of view, from the queue moving on. It
@@ -1698,6 +1725,7 @@ class PlaybackService : MediaLibraryService() {
          * broken app looks like from the outside.
          */
         override fun onPlayerError(error: PlaybackException) {
+            if (engine != null) return
             crossfade?.cancelAutoMixVisual()
             // The player this fired on, which is by definition the one the
             // session is currently pointed at.
@@ -1787,6 +1815,7 @@ class PlaybackService : MediaLibraryService() {
             // The player this fired on, which is by definition the one the
             // session is currently pointed at.
             val exoPlayer = activePlayer ?: return
+            snapshotQueuedMediaItems(exoPlayer)
             checkQueueUndoValidity()
             // Whether or not it is playing: a held video buffers until this answers.
             convertVideosAround(exoPlayer)
@@ -2556,6 +2585,8 @@ class PlaybackService : MediaLibraryService() {
             .setSessionExtras(transportSlotReservations())
             .build()
         refreshCustomLayouts()
+        snapshotQueuedMediaItems(exoPlayer)
+        exoPlayer.currentMediaItem?.let { enterEngineAtBoundary(exoPlayer, it) }
 
         // Last, so a receiver that outlived the app is adopted by a service
         // whose queue is already restored.
@@ -2709,10 +2740,7 @@ class PlaybackService : MediaLibraryService() {
     private fun lyricPhraseSpansFor(trackId: String, durationMs: Long): List<LyricPhraseSpan> {
         val cached = lyricLinesByTrack[trackId]
         val lines = cached ?: run {
-            val item = activePlayer?.let { exo ->
-                (0 until exo.mediaItemCount).firstOrNull { exo.getMediaItemAt(it).mediaId == trackId }
-                    ?.let { exo.getMediaItemAt(it) }
-            } ?: return emptyList()
+            val item = queuedMediaItems[trackId] ?: return emptyList()
             val fetched = runBlocking(Dispatchers.IO) {
                 kotlinx.coroutines.withTimeoutOrNull(LOOP_MIX_LYRICS_TIMEOUT_MS) {
                     loopMixLyrics(item, durationMs)
@@ -3674,6 +3702,12 @@ class PlaybackService : MediaLibraryService() {
 
     /** Reopens the current song through YouTube and remembers that choice. */
     private fun revertCurrentToOriginal() {
+        val liveEngine = engine
+        if (liveEngine != null) {
+            if (liveEngine.transitionCommitted()) return
+            yieldEngineToExo("revert_to_original") { revertCurrentToOriginal() }
+            return
+        }
         val activePlayer = this@PlaybackService.activePlayer ?: return
         val index = activePlayer.currentMediaItemIndex
         if (index !in 0 until activePlayer.mediaItemCount) return
@@ -8124,6 +8158,16 @@ class PlaybackService : MediaLibraryService() {
             smoothSwapCurrentTrackVersion(replacement)
             return
         }
+        if (isCurrent && engine != null) {
+            if (engine?.transitionCommitted() == true) return
+            yieldEngineToExo("music_only") {
+                player?.let { p ->
+                    val idx = p.currentMediaItemIndex
+                    if (idx in 0 until p.mediaItemCount) applyMusicOnly(p, idx, p.getMediaItemAt(idx), video, audio)
+                }
+            }
+            return
+        }
         val position = if (isCurrent) exoPlayer.currentPosition else 0L
         exoPlayer.replaceMediaItem(index, replacement)
         // A queue restored paused part-way through a video resumes where it was.
@@ -8392,6 +8436,10 @@ class PlaybackService : MediaLibraryService() {
                     SleepTimer.cancel()
                 } finally {
                     faded?.volume = 1f
+                    if (faded != null) {
+                        activePlayer?.volume = 1f
+                        player?.volume = 1f
+                    }
                 }
             }
         }
@@ -8930,6 +8978,11 @@ class PlaybackService : MediaLibraryService() {
         scope.launch {
             AppSettings.smartFadeEnabled.collect { enabled ->
                 if (!enabled) crossfade?.cancelAutoMixVisual()
+            }
+        }
+        scope.launch {
+            SleepTimer.afterTrack.collect { after ->
+                engine?.onStopAfterTrackChanged(after)
             }
         }
         scope.launch {
@@ -9561,6 +9614,8 @@ class PlaybackService : MediaLibraryService() {
         audioManager?.unregisterAudioDeviceCallback(outputDeviceCallback)
         partySync?.stop()
         partySync = null
+        val finalPositionSec = activePlayer?.currentPosition?.div(1000) ?: lastPositionSeconds
+        val finalDurationMs = activePlayer?.duration?.takeIf { it > 0 }
         activePlayer?.let {
             saveQueueSnapshot(it)
             savePlaybackState(it)
@@ -9587,9 +9642,7 @@ class PlaybackService : MediaLibraryService() {
         // on the same terms as the ListenBrainz submit below: a swipe-away never
         // fires STATE_ENDED, and the tracker's own scope outlives this service,
         // so the ping still goes out after the service scope is cancelled.
-        PlaybackTracker.onPlaybackFinished(
-            activePlayer?.currentPosition?.div(1000) ?: lastPositionSeconds,
-        )
+        PlaybackTracker.onPlaybackFinished(finalPositionSec)
         // Also the last chance to close out the track that was playing — a
         // swipe-away or stop never fires STATE_ENDED, so the session would
         // otherwise end with an un-scrobbled song. This must not ride on the
@@ -9602,7 +9655,7 @@ class PlaybackService : MediaLibraryService() {
             val lbToken = AppSettings.listenBrainzToken.value
             if (lbEnabled && lbToken.isNotBlank()) {
                 val lastStart = listenBrainzStartMs
-                val lastDuration = activePlayer?.duration?.takeIf { it > 0 }
+                val lastDuration = finalDurationMs ?: listenBrainzDurationMs
                 CoroutineScope(Dispatchers.IO).launch {
                     ScrobbleRetry.submitListenBrainz(
                         song = lastSong,
@@ -11505,6 +11558,8 @@ class PlaybackService : MediaLibraryService() {
         const val ENGINE_REFUSED_MAX = 64
         const val ENGINE_ENTRY_WINDOW_MS = 5_000L
         const val ENGINE_ENTRY_RETRY_MS = 100L
+        /** Fresh-boundary grace so an async tapeRefusal check does not lose to ExoPlayer reaching positionMs=0. */
+        const val ENGINE_ENTRY_AUDIBLE_GRACE_MS = 250L
         const val ENGINE_BREAKER_FAILURES = 3
         const val ENGINE_BREAKER_WINDOW_MS = 10 * 60_000L
 

@@ -144,6 +144,7 @@ internal class VisualFeedPublisher(private val host: VisualFeedPublisherHost) {
 
     fun syncInspectorWithUiState(ui: MixUiState) {
         with(host) {
+            if (enginePlayer() != null) return
             // A terminal refusal must not look like "no mix was planned". Say why once, on
             // the player, so the exact decode/geometry reason is visible without logcat.
             if (ui.phase == MixUiPhase.FAILED) {

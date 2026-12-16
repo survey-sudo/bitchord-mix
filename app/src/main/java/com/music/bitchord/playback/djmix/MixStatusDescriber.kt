@@ -193,8 +193,12 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
         val outBpm = host.analysisFor(item).bpm
         val inBpm = next?.let { host.analysisFor(it).bpm } ?: 0.0
         val tempoMatchPct = tempoPct(outBpm, inBpm)
-        // While the continuous engine owns playback the executor stays idle: describe the engine's own mix.
-        (player as? EnginePlayer)?.upcomingMix?.let { return engineStatus(player, it, outBpm, inBpm, tempoMatchPct) }
+        // While the continuous engine owns playback the executor stays idle: describe the engine's own mix
+        // (or its waiting/preparing state), never falling through to stale legacy executor/classic state.
+        if (player is EnginePlayer) {
+            player.upcomingMix?.let { return engineStatus(player, it, outBpm, inBpm, tempoMatchPct) }
+            return engineWaitingStatus(player, item, next, tempoMatchPct)
+        }
         val liveSession = host.loopSession?.takeIf { it.outPort?.tookOver == true }
         val session = liveSession ?: host.loopSession?.takeIf { it.preparationGeneration == mState.generation }
         val sessionFx = session?.choreoFxNames.orEmpty()
@@ -457,6 +461,46 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
             technicalDetail = described.technicalDiagnostics,
             honestMove = described.honestMoveName,
             engineTierLabel = described.engineTierLabel,
+        )
+    }
+
+    /** Waiting/analyzing/preparing status while the continuous engine owns playback without an armed plan yet. */
+    private fun engineWaitingStatus(
+        player: EnginePlayer,
+        item: MediaItem,
+        next: MediaItem?,
+        tempoPct: Float,
+    ): AutomixStatus {
+        fun label(target: MediaItem?, outgoing: Boolean): String {
+            if (target == null) return "none"
+            val analysis = host.analysisFor(target)
+            val state = host.stateOf(target, analysis)
+            if (state == TrackAnalysisState.ANALYSING) return "analysing"
+            if (state == TrackAnalysisState.WAITING) return "waiting"
+            if (state == TrackAnalysisState.FAILED || !analysis.isUsable) return "failed"
+            val side = if (outgoing) analysis.tailBeats else analysis.headBeats
+            val bpm = side?.bpm ?: analysis.bpm
+            val confidence = side?.confidence ?: analysis.beatConfidence
+            val key = analysis.key.takeIf { it.isNotBlank() }?.let { " $it" }.orEmpty()
+            val grid = if (side != null) "model grid" else "dsp grid"
+            val refining = if (state == TrackAnalysisState.REFINING) ", refining" else ""
+            return "${bpm.roundToInt()} BPM$key, $grid ${"%.2f".format(Locale.ROOT, confidence)}$refining"
+        }
+        val prep = player.prepState()
+        val nextLabel = label(next, false)
+        val headline = when {
+            next == null -> "Next none"
+            prep == PrepState.BUILDING || prep == PrepState.PLANNED -> "Preparing mix"
+            else -> "Next $nextLabel".take(42)
+        }
+        return status(
+            headline = headline,
+            detail = "This song: ${label(item, true)}. Next: $nextLabel.",
+            style = if (prep == PrepState.BUILDING) "preparing" else "wait",
+            progress = -1f,
+            state = if (prep == PrepState.BUILDING) "preparing" else "",
+            tempoPct = tempoPct,
+            technicalDetail = "engine:${prep.name}",
         )
     }
 

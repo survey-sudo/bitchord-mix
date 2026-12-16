@@ -192,7 +192,7 @@ internal class TickEngine(private val host: TickEngineHost) {
 
     fun publishTickState() {
         with(host) {
-            val player = active()
+            val player: Player = enginePlayer() ?: active()
             val current = player.currentMediaItem
             val next = player.nextMediaItemIndex.takeIf { it != C.INDEX_UNSET }?.let { player.getMediaItemAt(it) }
             val enabled = AppSettings.smartFadeEnabled.value
@@ -394,6 +394,10 @@ internal class TickEngine(private val host: TickEngineHost) {
      */
     /** The seek bar's AutoMix window for the mix the engine has prepared, or none. */
     private fun publishEngineWindow(engine: Player) {
+        if (SleepTimer.afterTrack.value || ListenTogether.state.value.inParty || BitPerfectOutput.status.value.active) {
+            AppSettings.smartTransitionWindow.value = null
+            return
+        }
         val plan = (engine as? EnginePlayer)?.upcomingMix
         val duration = engine.duration
         AppSettings.smartTransitionWindow.value =
@@ -426,6 +430,12 @@ internal class TickEngine(private val host: TickEngineHost) {
                 ?: queuedDurationMs(item).takeIf { it > 0L }
                 ?: (analysisFor(item).duration * 1000).roundToLong().takeIf { it > 0L }
                 ?: return
+            // An unprepared restored ExoPlayer has not configured its AudioSink yet; running
+            // considerSmartTransition on it reports a bogus "this output can't take it" CLASSIC plan.
+            if (player.playbackState == Player.STATE_IDLE && !isNativeRendererAvailable(player)) {
+                requestAnalysisAround(player, duration)
+                return
+            }
             this@TickEngine.considerSmartTransition(duration, markerOnly = true)
         }
     }
