@@ -1355,8 +1355,12 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         val modelGeneration = AutomixModels.availabilityGeneration.value
         val inputVersion = if (LocalAudioSource.isLocal(analysisUri)) analysisUri.toString()
             else cache.analysisSourceVersion(analysisUri)
+        // A pass without a length is deferred, not failed (WholeTrackPipeline): learning the length
+        // later is a new input, so its retries are not spent on the attempts made without it.
         val retryKey = "$analysisUri:$modelGeneration:$inputVersion"
-        if (!transientRetries.allow(trackId, retryKey, elapsedNow())) return
+        val lengthKnown = durationSeconds.isFinite() && durationSeconds > 0
+        val gateKey = "$retryKey:${if (lengthKnown) "len" else "nolen"}"
+        if (!transientRetries.allow(trackId, gateKey, elapsedNow())) return
 
         val local = LocalAudioSource.isLocal(analysisUri)
 
@@ -1495,7 +1499,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                             persistAnalysis(trackId, landed.copy(provenance = provenance))
                             transientRetries.reset(trackId)
                             emitUpdate(trackId)
-                        } else if (!abort()) transientRetries.failed(trackId, retryKey, elapsedNow())
+                        } else if (!abort()) transientRetries.failed(trackId, gateKey, elapsedNow())
                         return@execute // Never broaden this missing-only pass into whole analysis.
                     }
                     if (landed?.isUsable == true &&
@@ -1577,7 +1581,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                             rememberTerminal(failed, trackId)
                             emitUpdate(trackId)
                         } else if (!outcome.decodedShort && !abort()) {
-                            transientRetries.failed(trackId, retryKey, elapsedNow())
+                            transientRetries.failed(trackId, gateKey, elapsedNow())
                         }
                     } else {
                         if (abort()) return@execute
@@ -1605,7 +1609,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                     Log.w(TAG, "Analysis of $trackId failed", error)
                     // Infrastructure/model/decode failures are transient; never replace a
                     // usable cache/intermediate with empty READY or poison this rendition.
-                    transientRetries.failed(trackId, retryKey, elapsedNow())
+                    transientRetries.failed(trackId, gateKey, elapsedNow())
                     headRendition?.let { headAnalyzer.headAttempts.remove(it.key) }
                     emitUpdate(trackId)
                 }
@@ -1614,14 +1618,14 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                 val stage = if (usableComplete) AnalysisFailureStage.WHOLE else AnalysisFailureStage.HEAD
                 recordAnalysisFailure(AnalysisFailure(stage, "worker", trackId, error.javaClass.name), error)
                 Log.w(TAG, "Analysis of $trackId failed", error)
-                transientRetries.failed(trackId, retryKey, elapsedNow())
+                transientRetries.failed(trackId, gateKey, elapsedNow())
                 emitUpdate(trackId)
             } finally {
                 if (work.cancelled || (requireFull && backgroundActive?.invoke() != true)) {
                     if (headRendition != null && headAttempt != null) headAnalyzer.headAttempts.remove(headRendition.key, headAttempt)
                 }
                 if (work.expired(elapsedNow(), deadlineOf(usableComplete)) && running.isCurrent(work)) {
-                    transientRetries.failed(trackId, retryKey, elapsedNow())
+                    transientRetries.failed(trackId, gateKey, elapsedNow())
                     headRendition?.let { headAnalyzer.headAttempts.remove(it.key) }
                 }
                 Log.i(TAG, "analysis.work.end track=$trackId task=$seqAtQueue cancelled=${work.cancelled} deadline=${work.expired(elapsedNow(), deadlineOf(usableComplete))}")
