@@ -144,6 +144,13 @@ internal class EnginePlayer(
 ) : SimpleBasePlayer(Looper.getMainLooper()) {
     private class Entry(val item: MediaItem, var frames: Long = 0)
     private val items = mutableListOf<Entry>()
+    /** Lengths ExoPlayer had already learned from the stream before the engine took over (main thread). */
+    private val handedLengthMs = HashMap<String, Long>()
+
+    /** Remember a length ExoPlayer knew at entry: an online item carries none in its metadata. */
+    fun rememberLength(mediaId: String, ms: Long) {
+        if (ms > 0) handedLengthMs[mediaId] = ms
+    }
     private var index = 0
     private var state = Player.STATE_IDLE
     private var repeat = Player.REPEAT_MODE_OFF
@@ -965,6 +972,7 @@ internal class EnginePlayer(
     private fun durationUs(e: Entry): Long {
         val tapeMs = if (e.frames > 0) e.frames / 48 else 0L
         val knownMs = e.item.mediaMetadata.durationMs?.takeIf { it > 0 }
+            ?: handedLengthMs[e.item.mediaId]
             ?: (analyzer.analysisFor(e.item.mediaId).duration * 1000).toLong().takeIf { it > 0 }
             ?: 0L
         val ms = maxOf(tapeMs, knownMs)

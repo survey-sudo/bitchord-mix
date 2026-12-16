@@ -822,6 +822,12 @@ class PlaybackService : MediaLibraryService() {
         val dsp = DspChain()
         val next = EnginePlayer(this, trackAnalyzer, controller, dsp, processDjmixServices?.telemetryWriter,
             ::loudnessGainFor, ::wantsEngine, ::needsExoSource, ::returnToExo, processDjmixServices?.let { it::nextMixGeneration })
+        // Until its tape finishes or it is analysed, the engine knew no length for an online item: the
+        // bar sat at 0:00 and the scrubber refused to seek (it needs a length). ExoPlayer already had it.
+        val timeline = exo.currentTimeline
+        if (timeline.windowCount == queue.size) queue.forEachIndexed { i, item ->
+            next.rememberLength(item.mediaId, timeline.getWindow(i, Timeline.Window()).durationMs)
+        }
         // A playing entry takes the engine's focus while ExoPlayer is still the audible player and
         // the session still has the foreground state it earned by playing. Once ExoPlayer is
         // stopped, a refusal (Android 15+ ignores focus requests from an app that is not
