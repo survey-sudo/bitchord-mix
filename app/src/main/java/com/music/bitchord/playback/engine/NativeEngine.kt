@@ -18,7 +18,7 @@ internal object NativeEngine {
     external fun tapeReap(path: String): Boolean
     external fun move(handle: Long, path: String, source: Long, skip: Boolean, gain: Float): Long
     external fun next(handle: Long, path: String, source: Long, gain: Float): Boolean
-    external fun withdraw(handle: Long, generation: Long): Boolean
+    external fun withdraw(handle: Long, generation: Long, clearNext: Boolean): Boolean
     external fun arm(handle: Long, renderer: Long, id: String, generation: Long, base: Long,
                      handover: Double, incoming: Double, a: String, b: String, outGain: Float, inGain: Float): Boolean
     external fun stop(handle: Long)

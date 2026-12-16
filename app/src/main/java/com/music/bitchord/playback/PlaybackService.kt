@@ -1178,10 +1178,15 @@ class PlaybackService : MediaLibraryService() {
 
     private fun snapshotQueuedMediaItems(p: Player) {
         val count = p.mediaItemCount
+        val activeIds = HashSet<String>(count)
         for (i in 0 until count) {
             val item = p.getMediaItemAt(i)
-            if (item.mediaId.isNotBlank()) queuedMediaItems[item.mediaId] = item
+            if (item.mediaId.isNotBlank()) {
+                activeIds.add(item.mediaId)
+                queuedMediaItems[item.mediaId] = item
+            }
         }
+        queuedMediaItems.keys.retainAll(activeIds)
     }
 
     /**

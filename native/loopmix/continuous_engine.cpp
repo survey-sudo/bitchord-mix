@@ -195,8 +195,8 @@ bool ContinuousEngine::armScript(std::shared_ptr<PreparedScript> script) {
   return false;
 }
 
-bool ContinuousEngine::withdrawScript(int64_t generation) {
-  return commands_.push({Command::WITHDRAW, nullptr, generation});
+bool ContinuousEngine::withdrawScript(int64_t generation, bool clearNext) {
+  return commands_.push({Command::WITHDRAW, nullptr, generation, 1.f, clearNext});
 }
 
 bool ContinuousEngine::moveTo(std::shared_ptr<TapeSource> tape, int64_t frame, float gain) {
@@ -280,8 +280,9 @@ void ContinuousEngine::applyCommands() {
       finished_ = false;
     } else if (command.kind == Command::WITHDRAW) {
       if (!runningScript_ && !scriptCommitted_ && (!armedScript_ ||
-          (armedScript_->generation == command.frame && engineFrame_ < armedScript_->horizonEngineFrame))) {
+          (armedScript_->generation <= command.frame && engineFrame_ < armedScript_->horizonEngineFrame))) {
         armedScript_ = nullptr; release(armedOwner_); armedOwner_ = nullptr;
+        if (command.clearNext) clearDeck(decks_[1 - activeDeck_]);
       }
     } else {
       auto* script = command.resource->script.get();

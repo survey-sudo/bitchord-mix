@@ -222,7 +222,18 @@ internal class EngineOutput(
         // Size to cover the live device buffer plus one prefetch block so a full
         // device buffer never aliases an unplayed slot before a route rebuild.
         var device = checkNotNull(track)
-        var pendingFrames = maxOf(ringFrames, device.bufferSizeInFrames) + OutputBuffering.BLOCK_FRAMES
+        fun alignedPendingFrames(deviceBufferFrames: Int): Int {
+            val blk = OutputBuffering.BLOCK_FRAMES
+            val minFrames = maxOf(ringFrames, deviceBufferFrames) + blk
+            return ((minFrames + blk - 1) / blk) * blk
+        }
+        fun copyIntoRing(src: FloatArray, dst: FloatArray, startFloat: Long, countFloats: Int) {
+            val off = (startFloat % dst.size).toInt()
+            val first = minOf(countFloats, dst.size - off)
+            src.copyInto(dst, off, 0, first)
+            if (first < countFloats) src.copyInto(dst, 0, first, countFloats)
+        }
+        var pendingFrames = alignedPendingFrames(device.bufferSizeInFrames)
         var pending = FloatArray(pendingFrames * 2)
         var base = start
         var cursor = start
@@ -274,7 +285,7 @@ internal class EngineOutput(
                     device.release()
                     device = newTrack()
                     track = device
-                    val neededFrames = maxOf(ringFrames, device.bufferSizeInFrames) + OutputBuffering.BLOCK_FRAMES
+                    val neededFrames = alignedPendingFrames(device.bufferSizeInFrames)
                     if (neededFrames > pendingFrames) {
                         val grown = FloatArray(neededFrames * 2)
                         val keepFrom = maxOf(head, written - pendingFrames)
@@ -316,8 +327,7 @@ internal class EngineOutput(
                 }
                 val n = NativeEngine.read(handle, cursor, block.samples)
                 if (n == 0) { waitForAudio(); continue }
-                val offset = (cursor * 2 % capture.size).toInt()
-                block.samples.copyInto(capture, offset, 0, n * 2)
+                copyIntoRing(block.samples, capture, cursor * 2, n * 2)
                 block.reset(n)
                 // Normalization is applied per deck inside the engine and the native true-peak limiter
                 // already sits in front of this chain, so the end-of-chain limiter stays off unless
@@ -325,7 +335,7 @@ internal class EngineOutput(
                 dsp.process(block, holdMixLimiter = false)
                 meter.onBlock(block.samples, n, OutputMeter.NO_POSITION, true)
                 lastBlockWallMs = System.currentTimeMillis()
-                block.samples.copyInto(pending, (cursor * 2 % pending.size).toInt(), 0, n * 2)
+                copyIntoRing(block.samples, pending, cursor * 2, n * 2)
                 written += n
             }
             val offset = (cursor * 2 % pending.size).toInt()

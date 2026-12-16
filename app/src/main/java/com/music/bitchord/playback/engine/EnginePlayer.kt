@@ -413,11 +413,12 @@ internal class EnginePlayer(
                 val old = generation
                 staging?.cancel()
                 newGeneration()
+                incoming = null
                 armed = false
                 preparing = false
                 anchor = null
                 seekAssets = null
-                if (out != null) scope.launch(serial) { NativeEngine.withdraw(out.handle, old) }
+                if (out != null) scope.launch(serial) { NativeEngine.withdraw(out.handle, old, clearNext = true) }
                 invalidateState()
             }
         } else if (state == Player.STATE_READY && this.active != null && !committed && !armed && !preparing) {
@@ -570,13 +571,13 @@ internal class EnginePlayer(
             // seek waited in silence, and every further tap or drag started over.
             val decoding = live?.takeIf { it.entry === entry && !it.cancelled && it.job?.isActive == true }
                 ?: startLiveDecode(entry, token)
-            val publishedResult = withTimeoutOrNull(LIVE_START_TIMEOUT_MS) {
+            val publishedBox = withTimeoutOrNull(LIVE_START_TIMEOUT_MS) {
                 val p = decoding.playable.await()
-                decoding.written.first { it >= requested + LIVE_PREBUFFER_FRAMES }
-                p
+                if (p != null) decoding.written.first { it >= requested + LIVE_PREBUFFER_FRAMES }
+                listOf(p)
             }
             if (epoch != token) return@launch
-            if (publishedResult == null) {
+            if (publishedBox == null) {
                 decoding.cancel()
                 if (live === decoding) live = null
                 holding = false
@@ -584,7 +585,14 @@ internal class EnginePlayer(
                 fallback(index, targetMs, entry.item.mediaId, true)
                 return@launch
             }
-            val published = publishedResult
+            val published = publishedBox[0]
+            if (published == null) {
+                if (live === decoding) live = null
+                holding = false
+                log("TAPE_STARVED", "active")
+                fallback(index, targetMs, entry.item.mediaId, true)
+                return@launch
+            }
             val completed = decoding.job!!
             val tape = if (completed.isCompleted) runCatching { completed.getCompleted() }.getOrNull()
                 else published.copy(frames = maxOf(published.frames, decoding.written.value))
@@ -672,17 +680,20 @@ internal class EnginePlayer(
         staging?.cancel()
         val old = generation
         val gen = newGeneration()
+        val prevSuccessor = successor
         val next = items.getOrNull(nextIndex())
+        val keepStandby = next != null && next === prevSuccessor && incoming != null &&
+            !stopAfterTrack() && !needsExoSource(next.item)
         entryFrame = 0L
         successor = next
-        incoming = null
+        if (!keepStandby) incoming = null
         armed = false
         preparing = false
         anchor = null
         attempt = EngineStep.UPGRADE
         val out = output ?: return
         staging = scope.launch {
-            withContext(serial) { NativeEngine.withdraw(out.handle, old) }
+            withContext(serial) { NativeEngine.withdraw(out.handle, old, clearNext = !keepStandby) }
             if (gen != generation || next == null || stopAfterTrack()) return@launch
             if (needsExoSource(next.item)) {
                 attempt = EngineStep.EXO_BOUNDARY
@@ -1109,6 +1120,8 @@ internal class EnginePlayer(
         terminal = if (handover) TerminalHandoffState(v[7], v[8], v[9], v[10], v[11], v[12]) else null
         base = v[1] - if (handover) v[7] else v[6]
         index = items.indexOf(successor).takeIf { it >= 0 } ?: next
+        successor = null
+        incoming = null
         positionEvent = Player.DISCONTINUITY_REASON_AUTO_TRANSITION
         invalidateState()
         stage()
@@ -1173,7 +1186,7 @@ internal class EnginePlayer(
     }
     override fun handleSetRepeatMode(repeatMode: Int): ListenableFuture<*> {
         repeat = repeatMode
-        stage()
+        if (successor !== items.getOrNull(nextIndex())) stage()
         return done()
     }
     override fun handleSetShuffleModeEnabled(enabled: Boolean): ListenableFuture<*> {

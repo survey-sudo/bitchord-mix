@@ -132,8 +132,8 @@ JNIEXPORT jboolean JNICALL ENGINE(next)(JNIEnv* env, jobject, jlong h, jstring p
   auto t = tape(env, path, source + kPrebufferFrames);
   return t && stream(h).engine.loadNextDeck(t, source, gain);
 }
-JNIEXPORT jboolean JNICALL ENGINE(withdraw)(JNIEnv*, jobject, jlong h, jlong generation) {
-  return stream(h).engine.withdrawScript(generation);
+JNIEXPORT jboolean JNICALL ENGINE(withdraw)(JNIEnv*, jobject, jlong h, jlong generation, jboolean clearNext) {
+  return stream(h).engine.withdrawScript(generation, clearNext != JNI_FALSE);
 }
 JNIEXPORT jboolean JNICALL ENGINE(arm)(JNIEnv* env, jobject, jlong h, jlong renderer, jstring id,
     jlong gen, jlong base, jdouble handover, jdouble incoming, jstring a, jstring b, jfloat outGain, jfloat inGain) {
