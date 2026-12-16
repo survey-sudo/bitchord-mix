@@ -350,6 +350,9 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
             val length = if (bars > 0) "$bars bars" else "${"%.1f".format(Locale.ROOT, plan.fadeSeconds)} s"
             val style = mixStyle(plan)
             val styleTitle = when {
+                // The fault-path crossfade rides a filter decline; naming it "Filter Sweep" made every
+                // refused planned mix look like a broken Filter Sweep (vc149 owner report).
+                MatchedLoudnessHandover.MODE_FLAG in plan.policyReasons -> "Fallback Crossfade"
                 plan.transitionStyle == TransitionStyle.DJ_FILTER -> "Filter Sweep"
                 plan.bassSwap && plan.djEffect == DjEffect.NONE -> "Bass Swap"
                 else -> style.replaceFirstChar { it.uppercase() }
