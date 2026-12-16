@@ -448,9 +448,17 @@ private fun UpcomingTransitionChip(mixing: Boolean) {
             }
         }
     }
+    // If the user sought back out of a running mix on the same pair (no handover happened),
+    // clear the recent-mix pill so the live countdown returns instead of "Mixed".
+    val samePairUpcoming = recentMix != null && !isMixing &&
+        inspector != null && inspector?.key == recentMix.inspector.key &&
+        status?.state in COUNTDOWN_CHIP_STATES
+    LaunchedEffect(samePairUpcoming) {
+        if (samePairUpcoming) RecentMixPill.value = null
+    }
     // Within the window the finished blend's pill outranks the next pair's preparation chip.
     val recent = recentMix.takeIf {
-        !isMixing && it?.endedAtMs?.let { ended -> System.currentTimeMillis() - ended < RECENT_MIX_FLAG_WINDOW_MS } != false
+        !isMixing && !samePairUpcoming && it?.endedAtMs?.let { ended -> System.currentTimeMillis() - ended < RECENT_MIX_FLAG_WINDOW_MS } != false
     }
     val shownLabel = if (isMixing) label else recent?.let { r -> r.move?.let { "Mixed · $it" } ?: "Mixed" } ?: label
     val flagHandler = rememberMixFlagAction()

@@ -203,6 +203,7 @@ internal class EnginePlayer(
     private var successor: Entry? = null
     private var loading: Job? = null
     private var seeking: Job? = null
+    private var inPlaceSeeking = false
     @Volatile private var seekEpoch = 0L
     private var staging: Job? = null
     private class WarmDecode {
@@ -281,6 +282,7 @@ internal class EnginePlayer(
                 val out = output ?: continue
                 if (state != Player.STATE_READY) continue
                 val token = epoch
+                val sToken = seekEpoch
                 val records = withContext(serial) {
                     val batch = mutableListOf<Pair<LongArray, String>>()
                     while (true) {
@@ -294,7 +296,11 @@ internal class EnginePlayer(
                     batch to late
                 }
                 if (epoch != token) continue
-                for ((data, info) in records.first) onEvent(data, info)
+                val seekStale = seekEpoch != sToken
+                for ((data, info) in records.first) {
+                    if (seekStale && NAMES[data[0].toInt()] in SEEK_INVALIDATED_EVENTS) continue
+                    onEvent(data, info)
+                }
                 // A slow call is only a risk when it eats the render-ahead: lead_ms is the headroom left.
                 if (records.second > 0) log("RENDER_LATE", "ms=${records.second} lead_ms=$lastLead")
                 if (out.underruns != lastDrops) {
@@ -307,7 +313,11 @@ internal class EnginePlayer(
         }
     }
 
-    private fun position() = if (state == Player.STATE_READY) output?.source?.div(48) ?: targetMs else targetMs
+    private fun position() = when {
+        state != Player.STATE_READY -> targetMs
+        inPlaceSeeking -> targetMs
+        else -> output?.source?.div(48) ?: targetMs
+    }
     private fun nextIndex() = indexAfter(index)
     private fun indexAfter(at: Int) = when {
         items.isEmpty() -> -1
@@ -543,6 +553,7 @@ internal class EnginePlayer(
         seekAssets = null
         loading?.cancel()
         seeking?.cancel()
+        inPlaceSeeking = false
         seekEpoch++
         staging?.cancel()
         warming?.cancel()
@@ -1068,7 +1079,7 @@ internal class EnginePlayer(
                 attempt = MixMachine.engineStep(true, null, attempt)
                 plan()
             }
-            "SCRIPT_COMMITTED" -> { committed = true; seekAssets = null; pendingStemMix = null; pendingReplan = null }
+            "SCRIPT_COMMITTED" -> if (v[2] == generation) { committed = true; seekAssets = null; pendingStemMix = null; pendingReplan = null }
             "HANDOVER", "GAPLESS_BOUNDARY", "QUEUE_ENDED" -> boundary = v
         }
     }
@@ -1076,6 +1087,7 @@ internal class EnginePlayer(
     private fun cross(v: LongArray) {
         boundary = null
         seeking?.cancel()
+        inPlaceSeeking = false
         seekEpoch++
         live?.cancel()
         live = null
@@ -1207,8 +1219,12 @@ internal class EnginePlayer(
         val token = epoch
         val sToken = ++seekEpoch
         val clampedMs = ms.coerceAtLeast(0L)
-        targetMs = clampedMs
         val frame = (clampedMs * 48L).coerceIn(0L, tape.frames)
+        targetMs = frame / 48L
+        // Report the landed target synchronously to SimpleBasePlayer/StableSessionPlayer so
+        // MediaController, PlayerScrub and LyricClock anchor on the real seek target immediately.
+        inPlaceSeeking = true
+        positionEvent = Player.DISCONTINUITY_REASON_SEEK
         seeking = scope.launch {
             yield()
             if (epoch != token || seekEpoch != sToken || closed) return@launch
@@ -1229,6 +1245,7 @@ internal class EnginePlayer(
                 -1L to false
             }
             if (epoch != token || seekEpoch != sToken || closed) return@launch
+            inPlaceSeeking = false
             if (start < 0L) {
                 move(index, targetMs, false)
                 return@launch
@@ -1236,13 +1253,12 @@ internal class EnginePlayer(
             base = start - frame
             since = start
             targetMs = frame / 48L
-            terminal = null
+            committed = false
             output?.volume = gain * ducking
             syncPlay()
-            positionEvent = Player.DISCONTINUITY_REASON_SEEK
             if (!keptArmed && (armed || anchor != null)) {
-                // User sought past the armed mix's exit point: drop only the expired script,
-                // keep the standby deck loaded, and re-plan from the new position.
+                // User sought past the armed mix's exit point (or out of an already-running mix):
+                // drop only the expired script, keep the standby deck loaded, and re-plan.
                 newGeneration()
                 armed = false
                 preparing = false
@@ -1263,7 +1279,7 @@ internal class EnginePlayer(
         val skip = mediaItemIndex == nextIndex() && mediaItemIndex != index &&
             seekCommand in listOf(Player.COMMAND_SEEK_TO_NEXT, Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
         if (!skip && mediaItemIndex == index && state == Player.STATE_READY &&
-            active != null && output != null && !committed && boundary == null
+            active != null && output != null && boundary == null
         ) {
             seekInPlace(positionMs)
             return done()
@@ -1325,6 +1341,7 @@ internal class EnginePlayer(
         live = null
         loading?.cancel()
         seeking?.cancel()
+        inPlaceSeeking = false
         seekEpoch++
         staging?.cancel()
         warming?.cancel()
@@ -1345,6 +1362,7 @@ internal class EnginePlayer(
         closed = true
         seekAssets = null
         seeking?.cancel()
+        inPlaceSeeking = false
         seekEpoch++
         live?.cancel()
         live = null
@@ -1384,6 +1402,10 @@ internal class EnginePlayer(
         val ROUTE_EVENTS = LOGCAT_EVENTS + setOf(
             "GAPLESS_BOUNDARY", "QUEUE_ENDED", "TAPE_STARVED", "EXO_BOUNDARY", "GAPLESS_READY",
             "ENGINE_ATTEMPT_MISSED", "ENGINE_ERROR", "SEEK_REBUILT",
+        )
+        val SEEK_INVALIDATED_EVENTS = setOf(
+            "SCRIPT_COMMITTED", "SCRIPT_STARTED", "FIRST_IN_AUDIBLE", "HANDOVER",
+            "SCRIPT_ENDED", "DECK_ROLES_SWAPPED", "GAPLESS_BOUNDARY", "QUEUE_ENDED", "TAPE_STARVED",
         )
     }
 }

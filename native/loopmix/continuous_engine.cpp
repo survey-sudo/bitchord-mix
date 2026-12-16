@@ -296,7 +296,7 @@ void ContinuousEngine::applyCommands() {
       if (armedScript_) {
         const int64_t newOrigin = engineFrame_ + (armedScript_->outStartSourceFrame - cur.sourceFrame);
         const int64_t newHorizon = newOrigin - sampleRate_ * 35 / 100;
-        if (newHorizon > engineFrame_ && newOrigin >= engineFrame_) {
+        if (newOrigin > engineFrame_) {
           armedScript_->originEngineFrame = newOrigin;
           armedScript_->horizonEngineFrame = newHorizon;
           armedScript_->endEngineFrame = newOrigin + armedScript_->handoverMixFrame;

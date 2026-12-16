@@ -2705,7 +2705,8 @@ private fun BitChordApp(
                     // previous song's length. Fall back to the state's
                     // known duration if the controller momentarily
                     // reports TIME_UNSET while the bar is active.
-                    val duration = ctrl.duration.takeIf { it > 0 } ?: player.durationMs
+                    val sameSongDuration = player.durationMs.takeIf { ctrl.currentMediaItem?.mediaId == player.song?.videoId } ?: 0L
+                    val duration = ctrl.duration.takeIf { it > 0 } ?: sameSongDuration
                     if (duration > 0) {
                         ctrl.seekTo(
                             (fraction * duration).toLong()
@@ -2728,7 +2729,8 @@ private fun BitChordApp(
                     // final millisecond, which ends the track and starts
                     // the next one: tapping the last line of a song
                     // skipped it.
-                    val duration = ctrl.duration.takeIf { it > 0 } ?: player.durationMs
+                    val sameSongDuration = player.durationMs.takeIf { ctrl.currentMediaItem?.mediaId == player.song?.videoId } ?: 0L
+                    val duration = ctrl.duration.takeIf { it > 0 } ?: sameSongDuration
                     ctrl.seekTo(
                         if (duration > 0) {
                             target.coerceIn(0L, (duration - SEEK_END_GUARD_MS).coerceAtLeast(0L))
