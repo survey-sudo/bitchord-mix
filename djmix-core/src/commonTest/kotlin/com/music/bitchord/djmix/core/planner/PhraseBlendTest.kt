@@ -150,7 +150,8 @@ class PhraseBlendTest {
         val lowOut = curves.rackLanes(DeckTarget.OUT).first { it.kind == Vc109LaneKind.LR4_LOW_GAIN }
         assertEquals(0f, at(lowIn.timesSec, lowIn.values, curves.strike - curves.beat * .6))
         assertEquals(1f, at(lowIn.timesSec, lowIn.values, curves.strike + curves.beat * .6))
-        assertEquals(1f, at(lowOut.timesSec, lowOut.values, curves.strike - curves.beat * .6))
+        // A's bass has already breathed out before B's lands: the two never sound together.
+        assertEquals(0f, at(lowOut.timesSec, lowOut.values, curves.strike - curves.beat * .6))
         assertEquals(0f, at(lowOut.timesSec, lowOut.values, curves.strike + curves.beat * .6))
     }
 
