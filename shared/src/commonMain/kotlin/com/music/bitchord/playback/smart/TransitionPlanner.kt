@@ -550,6 +550,7 @@ private fun tieredFallback(
         }
     }
     // 3. A carve/muffle/drop/bridge gesture, only for a pair nothing can mix.
+    val alternativePolicyNotes = mutableListOf<String>()
     if (PLANNER_UNMIXABLE_VETO_ENABLED && plannerIsUnmixablePair(analysis, nextAnalysis)) {
         TransitionAlternatives.select(
             out = analysis,
@@ -572,6 +573,10 @@ private fun tieredFallback(
                 nextAnalysis, nextLength,
             )
         }
+        val gateStatus = TransitionAlternatives.energyGateStatus(analysis, nextAnalysis, length, beatSeconds)
+        if (gateStatus != "measured") {
+            alternativePolicyNotes += "energy-drop:$gateStatus"
+        }
     }
     // 4. A selective echo out. Below the DJ confidence floor the honest answer is
     // the handoff below: an echo on a grid we do not trust is a guess, not a
@@ -591,7 +596,7 @@ private fun tieredFallback(
             incomingCueTime = plannerIncomingStartPoint(nextAnalysis),
             beatSeconds = beatSeconds,
             echoSeconds = echoSeconds,
-            policyReasons = (decorated.policyReasons + "fallback-echo").distinct(),
+            policyReasons = (decorated.policyReasons + alternativePolicyNotes + "fallback-echo").distinct(),
             reason = if (started) "smart-echo-fallback" else "before-smart-echo-fallback-window",
             mixSummary = "selective echo out",
         )
@@ -600,7 +605,7 @@ private fun tieredFallback(
     // controller's provisional NATURAL re-plan keys on it, and dropping it would
     // latch the handoff for the rest of the song.
     return naturalHandoffPlan(max(length, decorated.transitionEnd), decorated.reason).copy(
-        policyReasons = (decorated.policyReasons + "natural-handoff-no-overlap" + "tiered-fallback-exhausted")
+        policyReasons = (decorated.policyReasons + alternativePolicyNotes + "natural-handoff-no-overlap" + "tiered-fallback-exhausted")
             .distinct(),
     )
 }

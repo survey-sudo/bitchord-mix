@@ -170,6 +170,15 @@ object TransitionAlternatives {
 
     // -- muffle --
 
+    /** Honest availability of the low-energy gate for [out] -> [inn] without changing move selection. */
+    fun energyGateStatus(out: TrackAnalysis, inn: TrackAnalysis, outAnchor: Double, beatSec: Double): String {
+        if (out.lowEnergyCurve.isEmpty() || inn.lowEnergyCurve.isEmpty() || beatSec <= 0.0) return "unavailable"
+        val cue = incomingCueOf(inn)
+        val beforeRaw = BeatFlow.meanCurve(out.lowEnergyCurve, outAnchor - 8.0, outAnchor)
+        val afterRaw = BeatFlow.meanCurve(inn.lowEnergyCurve, cue, cue + 8.0)
+        return if (beforeRaw == null || afterRaw == null || beforeRaw <= 0.0 || afterRaw <= 0.0) "unmeasured" else "measured"
+    }
+
     /**
      * Muffle gates, shared by the TransitionPlan path and LoopMix. Returns
      * the verdict map plus the lead beats on fit, null when nothing fits.
@@ -181,7 +190,10 @@ object TransitionAlternatives {
         beatSec: Double,
     ): Pair<Map<String, String>, Int>? {
         val gates = mutableMapOf<String, String>()
-        if (out.lowEnergyCurve.isEmpty() || inn.lowEnergyCurve.isEmpty() || beatSec <= 0.0) return null
+        if (out.lowEnergyCurve.isEmpty() || inn.lowEnergyCurve.isEmpty() || beatSec <= 0.0) {
+            gates["energy-drop"] = "unavailable"
+            return null
+        }
         if (out.beatConfidence < MIN_BEATMATCH_CONFIDENCE || inn.beatConfidence < MIN_BEATMATCH_CONFIDENCE) {
             gates["beat-confidence"] = "below " + MIN_BEATMATCH_CONFIDENCE
             return null

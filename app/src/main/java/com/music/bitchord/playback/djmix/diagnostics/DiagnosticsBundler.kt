@@ -149,6 +149,10 @@ class DiagnosticsBundler(
         retainedContext: RetainedMixContext? = null,
         /** What the player's pill said when the owner flagged, so the summary names the move the same way. */
         pillLabel: String? = null,
+        /** What initiated this bundle ("Flag" for explicit user flag, "MainStall" for automatic stall dump). */
+        trigger: String = "Flag",
+        /** Additional UTF-8 text entries to embed (e.g. `threads.txt`, `engine_status.txt`). */
+        extraTextEntries: Map<String, String> = emptyMap(),
     ): File? {
         var temporary: File? = null
         return runCatching {
@@ -235,7 +239,11 @@ class DiagnosticsBundler(
                         actualAudio != null -> "capture_file_missing:${actualAudio.name}"
                         else -> retainedContext?.audioCaptureStatus?.takeIf { it.isNotBlank() && it != "available" } ?: "not_supplied"
                     })
+                    for ((entryName, text) in extraTextEntries) {
+                        if (entryName.isNotBlank()) write(entryName, text)
+                    }
                     val manifest = DiagnosticsManifest(
+                        trigger = trigger,
                         createdAtMs = clock(), planId = actualPlan?.planId, generation = actualPlan?.generation,
                         outTrackId = actualPlan?.outTrackId, inTrackId = actualPlan?.inTrackId,
                         entries = statuses.toMap(), assetSha256 = assets, modelSha256 = models,
@@ -249,6 +257,7 @@ class DiagnosticsBundler(
             }
             check(pending.renameTo(zipFile)) { "Atomic bundle publication failed" }
             temporary = null
+            pruneOldBundles()
             zipFile
         }.onFailure { error -> runCatching { AnalysisLog.warn("djmix bundle: write failed", error) } }
             .also { temporary?.delete() }.getOrNull()
@@ -269,6 +278,16 @@ class DiagnosticsBundler(
             ?.sortedByDescending { it.lastModified() } ?: emptyList()
     }.onFailure { error -> runCatching { AnalysisLog.warn("djmix bundle: list failed", error) } }
         .getOrDefault(emptyList())
+
+    /** Keep at most [MAX_RETAINED_BUNDLES] newest zips so automatic stall dumps cannot fill storage. */
+    private fun pruneOldBundles() {
+        runCatching {
+            val bundles = listBundles()
+            if (bundles.size > MAX_RETAINED_BUNDLES) {
+                bundles.drop(MAX_RETAINED_BUNDLES).forEach { it.delete() }
+            }
+        }
+    }
 
     private fun timestamp(): String =
         SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date(clock()))
@@ -304,6 +323,7 @@ class DiagnosticsBundler(
 
     companion object {
         private const val AUTOMIX_EVENT_WINDOW_MS = 15L * 60L * 1000L
+        private const val MAX_RETAINED_BUNDLES = 20
 
         /**
          * `ACTION_SEND` intent for sharing [zipFile] (e.g. to Drive), via the app's

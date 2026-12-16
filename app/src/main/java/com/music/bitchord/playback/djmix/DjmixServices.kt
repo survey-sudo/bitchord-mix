@@ -198,6 +198,7 @@ class DjmixServices(
     private val workerJob: CompletableJob = SupervisorJob()
     private val scope = CoroutineScope(workerJob + ioDispatcher)
     private var policyJob: Job? = null
+    private var stallMonitor: com.music.bitchord.playback.djmix.diagnostics.MainThreadStallMonitor? = null
     private var releaseFlagsJob: Job? = null
     @Volatile private var closed = false
     private val commands = Channel<Command>(256)
@@ -478,14 +479,26 @@ class DjmixServices(
             // Say what the bundle holds: the engine's audio is this mix's, or it no longer has this mix.
             if (engineAudio != null) enriched = enriched.copy(audioCaptureStatus = "available")
             else if (enriched.audioCaptureRef == null && engineAudioCapture != null) enriched = enriched.copy(audioCaptureStatus = "unavailable:engine_capture_declined")
+            val engine = DevOverrides.engine?.get()
+            val engineEvents = if (selected.recentEvents.isEmpty()) engine?.recentSnapshot().orEmpty() else emptyList()
+            val extraEntries = buildMap {
+                if (engine != null) {
+                    put("engine_status.txt", buildString {
+                        appendLine("engine_entry=${DevOverrides.engineEntry}")
+                        append(engine.volatileDiagnosticsSnapshot())
+                    })
+                }
+            }
             try {
                 diagnosticsBundler?.bundle(
                     retainedContext = enriched,
+                    events5min = engineEvents,
                     audioCapture = engineAudio,
                     flagsSnapshot = selected.flagsSnapshot ?: flagsSnapshot(),
                     tasteSnapshot = selected.tasteSnapshot ?: tasteSnapshot(),
                     telemetry5min = telemetryWriter?.recentLines().orEmpty() + selected.telemetryLines,
                     pillLabel = pillLabel,
+                    extraTextEntries = extraEntries,
                 )
             } finally { engineAudio?.delete() }
         }
@@ -616,6 +629,8 @@ class DjmixServices(
         }
         releaseFlagsJob?.cancel()
         policyJob?.cancel()
+        stallMonitor?.close()
+        stallMonitor = null
         captureOwner?.close()
         workerJob.complete()
     }
@@ -901,6 +916,14 @@ class DjmixServices(
                 }
                 owner.releaseFlagsJob = owner.scope.launch {
                     ReleaseFlagsUpdater(app, checkNotNull(owner.flags)).refresh()
+                }
+                owner.diagnosticsBundler?.let { bundler ->
+                    owner.stallMonitor = com.music.bitchord.playback.djmix.diagnostics.MainThreadStallMonitor(
+                        bundler = bundler,
+                        retainedProvider = owner::currentOrLastMix,
+                        telemetryProvider = { owner.telemetryWriter?.recentLines().orEmpty() },
+                        flagsProvider = owner::flagsSnapshot,
+                    ).also { it.start() }
                 }
                 processInstance = owner
                 owner.hydrateAsync()
