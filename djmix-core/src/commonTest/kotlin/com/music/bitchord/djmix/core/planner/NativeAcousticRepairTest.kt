@@ -222,16 +222,15 @@ class NativeAcousticRepairTest {
         }
     }
 
-    @Test fun admissionVetoRequiresMeasuredSourceAlignedEnergyEvidence() {
+    @Test fun measuredEnergyHoleIsReportedButNeverVetoesAdmission() {
+        // Controls are raw, unfiltered sources, so a planned filter carve reads as a hole; vc149 phones
+        // refused planned mixes and their floors on it. The defect stays reported for repair and ranking.
         val p = plan()
         val measured = AcousticMixVerifier.verify(request(), p, AcousticProbeProvider { _, _ ->
             probe(p) { _, row -> row[13] = -23.0 }
         })
-        assertFalse(NativeSessionAdmissionDecision.of(measured).admitted)
-        assertTrue(NativeSessionAdmissionDecision.of(measured.copy(metrics = emptyMap())).admitted)
-        assertTrue(NativeSessionAdmissionDecision.of(measured.copy(source = AcousticProbeSource.ENVELOPE_SIMULATION)).admitted)
-        assertTrue(NativeSessionAdmissionDecision.of(measured.copy(
-            unavailableEvidence = measured.unavailableEvidence + AcousticGate.G4_ENERGY)).admitted)
+        assertTrue(AcousticHardDefect.ENERGY_HOLE in measured.hardDefects)
+        assertTrue(NativeSessionAdmissionDecision.of(measured).admitted)
     }
 
     @Test fun calibrationCannotClaimRepairWhenFinalEnergyControlsDisappear() {
