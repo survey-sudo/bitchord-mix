@@ -17,6 +17,7 @@ internal object NativeEngine {
     /** Deletes a tape whose writer died; true when it was one. */
     external fun tapeReap(path: String): Boolean
     external fun move(handle: Long, path: String, source: Long, skip: Boolean, gain: Float): Long
+    external fun seekActive(handle: Long, expectedPath: String, source: Long, gain: Float, keptArmed: BooleanArray): Long
     external fun next(handle: Long, path: String, source: Long, gain: Float): Boolean
     external fun withdraw(handle: Long, generation: Long, clearNext: Boolean): Boolean
     external fun arm(handle: Long, renderer: Long, id: String, generation: Long, base: Long,

@@ -2696,16 +2696,18 @@ private fun BitChordApp(
             currentPlaybackSong = { controller?.currentMediaItem?.toSong() },
             onBlockedControl = showHostOnlyNotice,
             onSeekFraction = { fraction ->
-                controller?.let { player ->
+                controller?.let { ctrl ->
                     // Read at the moment of the seek, not from the
                     // polled snapshot the screen draws with: a track
                     // change updates the current item before it updates
                     // the duration, so a fraction dropped seconds after
                     // a transition would otherwise be scaled by the
-                    // previous song's length.
-                    val duration = player.duration
+                    // previous song's length. Fall back to the state's
+                    // known duration if the controller momentarily
+                    // reports TIME_UNSET while the bar is active.
+                    val duration = ctrl.duration.takeIf { it > 0 } ?: player.durationMs
                     if (duration > 0) {
-                        player.seekTo(
+                        ctrl.seekTo(
                             (fraction * duration).toLong()
                                 .coerceIn(0L, (duration - SEEK_END_GUARD_MS).coerceAtLeast(0L)),
                         )
@@ -2713,7 +2715,7 @@ private fun BitChordApp(
                 }
             },
             onSeek = { target ->
-                controller?.let { player ->
+                controller?.let { ctrl ->
                     // Clamped here rather than at each caller because
                     // not every caller can clamp. The scrubber's target
                     // is a fraction of the duration and cannot overrun,
@@ -2726,8 +2728,8 @@ private fun BitChordApp(
                     // final millisecond, which ends the track and starts
                     // the next one: tapping the last line of a song
                     // skipped it.
-                    val duration = player.duration
-                    player.seekTo(
+                    val duration = ctrl.duration.takeIf { it > 0 } ?: player.durationMs
+                    ctrl.seekTo(
                         if (duration > 0) {
                             target.coerceIn(0L, (duration - SEEK_END_GUARD_MS).coerceAtLeast(0L))
                         } else {

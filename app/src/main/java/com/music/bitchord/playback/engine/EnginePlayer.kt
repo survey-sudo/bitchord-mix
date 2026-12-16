@@ -202,6 +202,8 @@ internal class EnginePlayer(
     private var incoming: Tape? = null
     private var successor: Entry? = null
     private var loading: Job? = null
+    private var seeking: Job? = null
+    @Volatile private var seekEpoch = 0L
     private var staging: Job? = null
     private class WarmDecode {
         @Volatile var cancelled = false
@@ -540,6 +542,8 @@ internal class EnginePlayer(
         reuse: EngineSeekAssets? = null) {
         seekAssets = null
         loading?.cancel()
+        seeking?.cancel()
+        seekEpoch++
         staging?.cancel()
         warming?.cancel()
         warming = null
@@ -1071,6 +1075,8 @@ internal class EnginePlayer(
 
     private fun cross(v: LongArray) {
         boundary = null
+        seeking?.cancel()
+        seekEpoch++
         live?.cancel()
         live = null
         if (stopAfterTrack()) {
@@ -1193,10 +1199,76 @@ internal class EnginePlayer(
         shuffle = enabled // SessionPlayer owns physical queue order.
         return done()
     }
+    private fun seekInPlace(ms: Long) {
+        val tape = active ?: run { move(index, ms, false); return }
+        val out = output ?: run { move(index, ms, false); return }
+        val entry = items.getOrNull(index) ?: return
+        seeking?.cancel()
+        val token = epoch
+        val sToken = ++seekEpoch
+        val clampedMs = ms.coerceAtLeast(0L)
+        targetMs = clampedMs
+        val frame = (clampedMs * 48L).coerceIn(0L, tape.frames)
+        seeking = scope.launch {
+            yield()
+            if (epoch != token || seekEpoch != sToken || closed) return@launch
+            val (start, keptArmed) = try {
+                withContext(serial) {
+                    if (epoch != token || seekEpoch != sToken || closed) return@withContext -1L to false
+                    val result = out.seekActive(tape, frame, loudness(entry.item.mediaId))
+                    if (epoch != token || closed) {
+                        out.halt()
+                        return@withContext -1L to false
+                    }
+                    result
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log("ENGINE_ERROR", e.toString())
+                -1L to false
+            }
+            if (epoch != token || seekEpoch != sToken || closed) return@launch
+            if (start < 0L) {
+                move(index, targetMs, false)
+                return@launch
+            }
+            base = start - frame
+            since = start
+            targetMs = frame / 48L
+            terminal = null
+            output?.volume = gain * ducking
+            syncPlay()
+            positionEvent = Player.DISCONTINUITY_REASON_SEEK
+            if (!keptArmed && (armed || anchor != null)) {
+                // User sought past the armed mix's exit point: drop only the expired script,
+                // keep the standby deck loaded, and re-plan from the new position.
+                newGeneration()
+                armed = false
+                preparing = false
+                anchor = null
+                seekAssets = null
+                attempt = EngineStep.UPGRADE
+                log("USER_SEEK", "source=$frame keptArmed=false replan=true")
+                invalidateState()
+                if (incoming != null && !stopAfterTrack()) plan()
+            } else {
+                log("USER_SEEK", "source=$frame keptArmed=$keptArmed plan=${anchor?.planId}")
+                invalidateState()
+            }
+        }
+    }
+
     override fun handleSeek(mediaItemIndex: Int, positionMs: Long, seekCommand: Int): ListenableFuture<*> {
-        positionEvent = Player.DISCONTINUITY_REASON_SEEK
         val skip = mediaItemIndex == nextIndex() && mediaItemIndex != index &&
             seekCommand in listOf(Player.COMMAND_SEEK_TO_NEXT, Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+        if (!skip && mediaItemIndex == index && state == Player.STATE_READY &&
+            active != null && output != null && !committed && boundary == null
+        ) {
+            seekInPlace(positionMs)
+            return done()
+        }
+        positionEvent = Player.DISCONTINUITY_REASON_SEEK
         val source = if (!skip) null else if (committed) output?.incoming?.takeIf { it >= 0 } ?: entryFrame else entryFrame
         val reuse = seekAssets?.takeIf {
             mediaItemIndex == index && armed && !committed && boundary == null && terminal == null &&
@@ -1252,6 +1324,8 @@ internal class EnginePlayer(
         live?.cancel()
         live = null
         loading?.cancel()
+        seeking?.cancel()
+        seekEpoch++
         staging?.cancel()
         warming?.cancel()
         warming = null
@@ -1270,6 +1344,8 @@ internal class EnginePlayer(
     override fun handleRelease(): ListenableFuture<*> {
         closed = true
         seekAssets = null
+        seeking?.cancel()
+        seekEpoch++
         live?.cancel()
         live = null
         warming?.cancel()

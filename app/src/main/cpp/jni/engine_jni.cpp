@@ -6,6 +6,7 @@
 #include <mutex>
 #include <new>
 #include <cstring>
+#include <vector>
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <sys/file.h>
@@ -128,6 +129,23 @@ JNIEXPORT jlong JNICALL ENGINE(move)(JNIEnv* env, jobject, jlong h, jstring path
   s.stop.store(false);
   return s.played.load();
 }
+JNIEXPORT jlong JNICALL ENGINE(seekActive)(JNIEnv* env, jobject, jlong h, jstring expectedPath, jlong source, jfloat gain, jbooleanArray keptArmedOut) {
+  auto& s = stream(h);
+  if (!s.flushSeekActive(text(env, expectedPath), source, gain)) return -1;
+  const bool hasArmed = s.engine.hasArmedScript();
+  if (keptArmedOut && env->GetArrayLength(keptArmedOut) >= 1) {
+    jboolean val = hasArmed ? JNI_TRUE : JNI_FALSE;
+    env->SetBooleanArrayRegion(keptArmedOut, 0, 1, &val);
+  }
+  EngineEvent ev;
+  std::vector<EngineEvent> kept;
+  while (s.engine.popEvent(ev)) {
+    if (hasArmed && ev.type == EngineEvent::Type::SCRIPT_ARMED) kept.push_back(ev);
+  }
+  for (const auto& k : kept) s.engine.requeueEvent(k);
+  s.stop.store(false);
+  return s.played.load();
+}
 JNIEXPORT jboolean JNICALL ENGINE(next)(JNIEnv* env, jobject, jlong h, jstring path, jlong source, jfloat gain) {
   auto t = tape(env, path, source + kPrebufferFrames);
   return t && stream(h).engine.loadNextDeck(t, source, gain);
@@ -144,6 +162,7 @@ JNIEXPORT jboolean JNICALL ENGINE(arm)(JNIEnv* env, jobject, jlong h, jlong rend
     auto ps = prepareContinuousScript(std::move(r), text(env,id), gen, 0, handover, incoming,
                                       tape(env,a), tape(env,b), error, outGain, inGain);
     if (!ps) return false;
+    ps->anchorToActiveDeck = true;
     ps->originEngineFrame = base + ps->outStartSourceFrame + stream(h).engine.bufferedSilence();
     ps->horizonEngineFrame += ps->originEngineFrame;
     ps->endEngineFrame += ps->originEngineFrame;

@@ -183,8 +183,9 @@ void ContinuousEngine::emit(EngineEvent ev) {
 }
 
 bool ContinuousEngine::armScript(std::shared_ptr<PreparedScript> script) {
-  if (!script || !script->renderer || script->horizonEngineFrame <= engineFrame() ||
-      script->originEngineFrame < engineFrame()) return false;
+  if (!script || !script->renderer) return false;
+  if (!script->anchorToActiveDeck &&
+      (script->horizonEngineFrame <= engineFrame() || script->originEngineFrame < engineFrame())) return false;
   script->nextRenderFrame = script->primedHeadFrames;
   script->chunkReadPos = 0;
   script->chunkValidFrames = 0;
@@ -205,6 +206,10 @@ bool ContinuousEngine::moveTo(std::shared_ptr<TapeSource> tape, int64_t frame, f
   if (commands_.push({Command::MOVE, resource, frame, gain})) return true;
   resources_.pop_back();
   return false;
+}
+
+bool ContinuousEngine::seekActiveDeck(int64_t sourceFrame, float gain) {
+  return commands_.push({Command::SEEK_ACTIVE, nullptr, sourceFrame, gain, false});
 }
 
 ContinuousEngine::~ContinuousEngine() = default;  // caller joins render before destruction
@@ -271,6 +276,36 @@ void ContinuousEngine::applyCommands() {
       bufferedSilence_.store(0);
       continue;
     }
+    if (command.kind == Command::SEEK_ACTIVE) {
+      for (int i = 0; i < limiter_.latencyFrames(); ++i) limiter_.process({});
+      release(runningOwner_); runningOwner_ = nullptr; runningScript_ = nullptr;
+      release(fadingOwner_); fadingOwner_ = nullptr; fadingOutScript_ = nullptr;
+      postScriptFadeRemaining_ = 0; scriptCommitted_ = false;
+      auto& cur = decks_[activeDeck_];
+      if (cur.tape) {
+        const int64_t maxFrame = std::max<int64_t>(0, cur.tape->totalFrames());
+        cur.sourceFrame = std::clamp<int64_t>(command.frame, 0, maxFrame);
+      } else {
+        cur.sourceFrame = std::max<int64_t>(0, command.frame);
+      }
+      cur.gain = command.gain;
+      cur.glide = false;
+      finished_ = false;
+      starvedReported_ = false;
+      bufferedSilence_.store(0);
+      if (armedScript_) {
+        const int64_t newOrigin = engineFrame_ + (armedScript_->outStartSourceFrame - cur.sourceFrame);
+        const int64_t newHorizon = newOrigin - sampleRate_ * 35 / 100;
+        if (newHorizon > engineFrame_ && newOrigin >= engineFrame_) {
+          armedScript_->originEngineFrame = newOrigin;
+          armedScript_->horizonEngineFrame = newHorizon;
+          armedScript_->endEngineFrame = newOrigin + armedScript_->handoverMixFrame;
+        } else {
+          armedScript_ = nullptr; release(armedOwner_); armedOwner_ = nullptr;
+        }
+      }
+      continue;
+    }
     if (command.kind == Command::ACTIVE || command.kind == Command::NEXT) {
       auto& deck = decks_[command.kind == Command::ACTIVE ? activeDeck_ : 1 - activeDeck_];
       clearDeck(deck);
@@ -286,6 +321,13 @@ void ContinuousEngine::applyCommands() {
       }
     } else {
       auto* script = command.resource->script.get();
+      if (script->anchorToActiveDeck && decks_[activeDeck_].tape &&
+          tapeId(decks_[activeDeck_].tape) == tapeId(script->outTape.get()) && !runningScript_) {
+        const int64_t liveOrigin = engineFrame_ + (script->outStartSourceFrame - decks_[activeDeck_].sourceFrame);
+        script->originEngineFrame = liveOrigin;
+        script->horizonEngineFrame = liveOrigin - sampleRate_ * 35 / 100;
+        script->endEngineFrame = liveOrigin + script->handoverMixFrame;
+      }
       const char* refused = !decks_[activeDeck_].tape || tapeId(decks_[activeDeck_].tape) != tapeId(script->outTape.get())
           ? "out_changed" : runningScript_ || (armedScript_ && scriptCommitted_) ? "already_committed"
           : script->horizonEngineFrame <= engineFrame_ || script->originEngineFrame < engineFrame_ ? "past_horizon" : nullptr;

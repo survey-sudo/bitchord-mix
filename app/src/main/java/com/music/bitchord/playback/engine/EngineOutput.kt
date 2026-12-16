@@ -166,6 +166,19 @@ internal class EngineOutput(
         halt()
         val start = NativeEngine.move(handle, tape.path, frame, skip, gain)
         check(start >= 0) { "Tape move rejected" }
+        return startOutput(start, frame)
+    }
+
+    /** Same-track seek preserving the standby deck and any armed script still ahead of the new playhead. */
+    fun seekActive(tape: Tape, frame: Long, gain: Float): Pair<Long, Boolean> {
+        halt()
+        val kept = BooleanArray(1)
+        val start = NativeEngine.seekActive(handle, tape.path, frame, gain, kept)
+        if (start < 0) return -1L to false
+        return startOutput(start, frame) to kept[0]
+    }
+
+    private fun startOutput(start: Long, frame: Long): Long {
         head = start
         source = frame
         written = start

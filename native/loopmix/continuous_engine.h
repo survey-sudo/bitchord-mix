@@ -143,6 +143,9 @@ struct PreparedScript {
   int64_t inStartSourceFrame = 0;
   int64_t handoverInSourceFrame = 0;
   int64_t handoverMixFrame = 0;
+  // When true, applyCommands() anchors originEngineFrame/horizon/end to the active deck's live
+  // sourceFrame on the render thread so an in-place seek while arming never misaligns the mix.
+  bool anchorToActiveDeck = false;
   bool outUsesStretch = false;
   bool inUsesStretch = false;
   float inDeckEndGain = 1.f;
@@ -200,6 +203,13 @@ class ContinuousEngine {
   // Control thread, only after joining render. Drain before retrying a saturated move.
   void drainStopped() { applyCommands(); collectRetired(); }
   bool moveTo(std::shared_ptr<TapeSource> tape, int64_t sourceFrame, float gain = 1.f);
+  /** In-place seek within the active deck: preserves the standby deck and re-anchors any still-valid armed script. */
+  bool seekActiveDeck(int64_t sourceFrame, float gain = 1.f);
+  /** Control thread only, while render is stopped. */
+  int64_t activeDeckFrames() const { return decks_[activeDeck_].tape ? decks_[activeDeck_].tape->totalFrames() : -1; }
+  std::string_view activeDeckId() const { return decks_[activeDeck_].tape ? std::string_view(decks_[activeDeck_].tape->id()) : std::string_view{}; }
+  bool hasArmedScript() const { return armedScript_ != nullptr; }
+  void requeueEvent(const EngineEvent& ev) { emit(ev); }
 
   /**
    * Render [frames] stereo frames continuously on the single engine clock.
@@ -241,7 +251,7 @@ class ContinuousEngine {
   void applyCommands();
   Resource* retain(std::shared_ptr<TapeSource> tape, std::shared_ptr<PreparedScript> script = {});
   struct Command {
-    enum Kind { ACTIVE, NEXT, ARM, WITHDRAW, MOVE } kind = ACTIVE;
+    enum Kind { ACTIVE, NEXT, ARM, WITHDRAW, MOVE, SEEK_ACTIVE } kind = ACTIVE;
     Resource* resource = nullptr;
     int64_t frame = 0;
     float gain = 1.f;

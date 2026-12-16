@@ -75,6 +75,24 @@ class OutputRing {
     pending_.reset();
     return true;
   }
+  bool flushSeekActive(std::string_view expectedPath, int64_t source, float gain = 1.f) {
+    engine.drainStopped();
+    if (engine.activeDeckId() != expectedPath) return false;
+    const int64_t total = engine.activeDeckFrames();
+    if (total <= 0) return false;
+    const int64_t clamped = std::clamp<int64_t>(source, 0, total);
+    if (!engine.seekActiveDeck(clamped, gain)) return false;
+    const auto head = played.load();
+    fadeFrames_ = int(std::min<int64_t>(kSeek, ready.load() - head));
+    if (fadeFrames_ < 2) fadeFrames_ = 0;
+    for (int i = 0; i < fadeFrames_; ++i) std::copy_n(data(head + i), 2, tail_.data() + 2 * i);
+    fadePos_ = 0;
+    incomingPosition_ = -1; incomingHistory_.fill(-1);
+    position_ = clamped; history_.fill(clamped);
+    played.store(ready.load());
+    engine.drainStopped();
+    return true;
+  }
  private:
   std::array<float, kFrames * 2> pcm_{};
   std::array<float, kSkip * 2> tail_{};

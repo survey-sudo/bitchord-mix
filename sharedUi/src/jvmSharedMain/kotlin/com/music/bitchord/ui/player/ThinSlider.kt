@@ -183,6 +183,10 @@ fun ThinSlider(
     }
     val fraction = value.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
     val morphDuration = if (reducedMotion) 0 else MORPH_MS
+    // pointerInput(Unit) stays alive across recompositions (e.g. while MediaController connects or
+    // reconnects). Keep the callbacks current so a tap/drag never invokes a stale null controller.
+    val latestOnValueChange by rememberUpdatedState(onValueChange)
+    val latestOnValueChangeFinished by rememberUpdatedState(onValueChangeFinished)
 
     Box(
         modifier = modifier
@@ -208,8 +212,8 @@ fun ThinSlider(
                     if (!target.isFinite()) return@setProgress false
                     val next = target.coerceIn(0f, 1f)
                     if (next == fraction) return@setProgress false
-                    onValueChange(next)
-                    onValueChangeFinished?.invoke()
+                    latestOnValueChange(next)
+                    latestOnValueChangeFinished?.invoke()
                     true
                 }
             }
@@ -221,7 +225,7 @@ fun ThinSlider(
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     dragging = true
-                    onValueChange((down.position.x / size.width).coerceIn(0f, 1f))
+                    latestOnValueChange((down.position.x / size.width).coerceIn(0f, 1f))
 
                     while (true) {
                         val event = awaitPointerEvent()
@@ -231,13 +235,13 @@ fun ThinSlider(
                             break
                         }
                         if (pointer.positionChanged()) {
-                            onValueChange((pointer.position.x / size.width).coerceIn(0f, 1f))
+                            latestOnValueChange((pointer.position.x / size.width).coerceIn(0f, 1f))
                             pointer.consume()
                         }
                     }
 
                     dragging = false
-                    onValueChangeFinished?.invoke()
+                    latestOnValueChangeFinished?.invoke()
                 }
             },
         contentAlignment = Alignment.Center,
