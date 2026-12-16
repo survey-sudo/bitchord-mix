@@ -238,6 +238,22 @@ internal class PrepCoordinator(
             floorFrom: TransitionPlanV1?,
             stemRecoveryFrom: TransitionPlanV1? = null,
         ) {
+            // The machine can emit StartPrepare from an event dispatched on a worker lane (a floor or stem
+            // recovery after a render-lane refusal). prepRequestFor reads the player, so that threw
+            // "Player is accessed on the wrong thread" (vc144 M6, gen 7, thread djmix-render-build) and the
+            // prepare was lost. Run it on the player's thread; a generation that moved on meanwhile drops it.
+            this@PrepCoordinator.onControllerThread {
+                startPrepareOnPlayerThread(pair, generation, djLevel, positionMs, minExitMs, preferNoStemVariant,
+                    excludedRecipeIds, floorFrom, stemRecoveryFrom)
+            }
+        }
+
+        private fun startPrepareOnPlayerThread(
+            pair: PairKey, generation: Long, djLevel: CoreDjLevel, positionMs: Long,
+            minExitMs: Long?, preferNoStemVariant: Boolean, excludedRecipeIds: Set<String>,
+            floorFrom: TransitionPlanV1?,
+            stemRecoveryFrom: TransitionPlanV1?,
+        ) {
             activeMachineGeneration = generation
             classicFallbackReason = ""
             lastSmartPlan = null
