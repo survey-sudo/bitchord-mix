@@ -295,14 +295,14 @@ class MixExecutor(
      * Settings -> History had no row to rate or flag. Records the mix the engine just handed over through
      * the same writer and rating binding as this machine's own terminal mixes (path ENGINE).
      */
-    fun recordEngineMix(plan: TransitionPlanV1) {
+    fun recordEngineMix(plan: TransitionPlanV1, outcome: String = "DONE") {
         synchronized(lock) {
             if (closed) return
             if (!completedMixes.add("${plan.planId}:${plan.generation}")) return
             while (completedMixes.size > TERMINAL_DEDUPE_LIMIT) completedMixes.remove(completedMixes.first())
         }
         val write = TerminalWrite(plan, PairKey(plan.outTrackId, plan.inTrackId), plan.djLevel, plan.generation,
-            "DONE", "ENGINE", clockMs())
+            outcome, "ENGINE", clockMs())
         pendingTerminalWrites.incrementAndGet()
         if (terminalWrites.trySend(write).isFailure) {
             pendingTerminalWrites.decrementAndGet()

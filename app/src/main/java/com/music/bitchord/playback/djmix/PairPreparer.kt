@@ -2107,11 +2107,11 @@ class PairPreparer(
         publishInspectorSnapshot(pair.copy(state = PrepState.ARMED))
     }
 
-    /** The engine reached the handover: the retained mix becomes the last completed one. */
-    internal fun completeEngineMix(plan: TransitionPlanV1) {
+    /** The engine reached the handover (or fell back after arming): the retained mix becomes the last completed one. */
+    internal fun completeEngineMix(plan: TransitionPlanV1, outcome: String = "DONE") {
         if (released) return
         retainedMixOwner?.completeRetainedMix(plan.planId, plan.generation, playerEpoch = retainedPlayerEpoch)
-        mixExecutor?.recordEngineMix(plan)
+        mixExecutor?.recordEngineMix(plan, outcome = outcome)
     }
 
     private fun abandonPreparation(

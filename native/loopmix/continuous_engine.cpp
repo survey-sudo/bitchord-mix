@@ -281,7 +281,6 @@ void ContinuousEngine::applyCommands() {
     } else if (command.kind == Command::WITHDRAW) {
       if (!runningScript_ && !scriptCommitted_ && (!armedScript_ ||
           (armedScript_->generation == command.frame && engineFrame_ < armedScript_->horizonEngineFrame))) {
-        clearDeck(decks_[1-activeDeck_]);
         armedScript_ = nullptr; release(armedOwner_); armedOwner_ = nullptr;
       }
     } else {

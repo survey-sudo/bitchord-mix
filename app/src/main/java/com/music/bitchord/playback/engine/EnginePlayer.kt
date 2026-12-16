@@ -11,6 +11,7 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.common.SimpleBasePlayer
 import androidx.media3.common.util.UnstableApi
@@ -142,6 +143,10 @@ internal class EnginePlayer(
     /** The process-wide mix generation counter. The engine draws its generations from it so a retained
      * engine mix is always newer than anything the legacy executor retained before the engine took over. */
     private val nextGeneration: (() -> Long)? = null,
+    /** True when the sleep timer asks playback to pause at the end of the current track rather than mix into the next. */
+    private val stopAfterTrack: () -> Boolean = { false },
+    /** Optional notification that the track finished before a fallback (for REPEAT_MODE_ONE end-of-track hooks). */
+    private val onBoundaryFallback: ((Int, Long, String?, Boolean, Boolean) -> Unit)? = null,
 ) : SimpleBasePlayer(Looper.getMainLooper()) {
     private class Entry(val item: MediaItem, var frames: Long = 0)
     private val items = mutableListOf<Entry>()
@@ -158,6 +163,7 @@ internal class EnginePlayer(
     private var shuffle = false
     private var gain = 1f
     private var play = false
+    private var playlistMeta: MediaMetadata = MediaMetadata.EMPTY
     private var intentReason = Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST
     private var targetMs = 0L
     private var positionEvent: Int? = null
@@ -197,7 +203,12 @@ internal class EnginePlayer(
     private var successor: Entry? = null
     private var loading: Job? = null
     private var staging: Job? = null
-    private var warming: Job? = null
+    private class WarmDecode {
+        @Volatile var cancelled = false
+        var job: Job? = null
+        fun cancel() { cancelled = true; job?.cancel() }
+    }
+    private var warming: WarmDecode? = null
     private var terminal: TerminalHandoffState? = null
     private var base = 0L
     private var since = 0L
@@ -235,9 +246,13 @@ internal class EnginePlayer(
     private var lastLead = -1
     private var lastRoutes = 0
     private val events = ArrayDeque<String>()
+    @Volatile private var lastEventWallMs = 0L
+    @Volatile private var lastEventName = ""
+    @Volatile private var volatileStatusLine = "engine=true state=IDLE"
     private val commands = Player.Commands.Builder().addAll(
         Player.COMMAND_PLAY_PAUSE, Player.COMMAND_PREPARE, Player.COMMAND_STOP, Player.COMMAND_RELEASE,
         Player.COMMAND_GET_CURRENT_MEDIA_ITEM, Player.COMMAND_GET_TIMELINE, Player.COMMAND_GET_METADATA,
+        Player.COMMAND_SET_PLAYLIST_METADATA,
         Player.COMMAND_SET_MEDIA_ITEM, Player.COMMAND_CHANGE_MEDIA_ITEMS, Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM,
         Player.COMMAND_SEEK_TO_MEDIA_ITEM, Player.COMMAND_SEEK_TO_DEFAULT_POSITION, Player.COMMAND_SEEK_TO_NEXT,
         Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM, Player.COMMAND_SEEK_TO_PREVIOUS, Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM,
@@ -342,8 +357,13 @@ internal class EnginePlayer(
         val a = items.getOrNull(index)?.item?.mediaId
         val b = successor?.item?.mediaId
         val line = "$name frame=$frame generation=$gen out=$a in=$b $detail"
-        if (events.size == 64) events.removeFirst()
-        events.addLast(line)
+        lastEventWallMs = System.currentTimeMillis()
+        lastEventName = name
+        synchronized(events) {
+            if (events.size == 64) events.removeFirst()
+            events.addLast(line)
+        }
+        refreshVolatileStatus()
         if (name in LOGCAT_EVENTS) android.util.Log.i("BitChordEngine", line)
         scope.launch(Dispatchers.IO) {
             telemetry?.emit(TelemetryEventType.MIX_TIMING, state = name,
@@ -354,9 +374,56 @@ internal class EnginePlayer(
                 mapOf("generation" to gen, "outId" to a, "inId" to b, "step" to attempt.name, "detail" to detail))
         }
     }
-    fun status() = "engine=true state=$state index=$index head=${output?.head} source=${output?.source} " +
-        "generation=$generation armed=$armed committed=$committed step=$attempt underruns=$lastDrops " +
-        "prep=${prepState().name} plan=${planId()}"
+    private fun refreshVolatileStatus() {
+        volatileStatusLine = status()
+    }
+    fun status(): String {
+        val out = output
+        return "engine=true state=$state index=$index head=${out?.head} source=${out?.source} " +
+            "generation=$generation armed=$armed committed=$committed step=$attempt underruns=$lastDrops " +
+            "prep=${prepState().name} plan=${planId()} lastEvent=$lastEventName@$lastEventWallMs " +
+            "lastBlockMs=${out?.lastBlockWallMs ?: 0L} writerParked=${out?.writerParked ?: true}"
+    }
+    /** Safe to call from any thread (including the main-thread stall monitor while main is wedged). */
+    fun volatileDiagnosticsSnapshot(): String {
+        val now = System.currentTimeMillis()
+        val out = output
+        val lastBlock = out?.lastBlockWallMs ?: 0L
+        val blockAge = if (lastBlock > 0L) "${now - lastBlock}ms" else "none"
+        val eventAge = if (lastEventWallMs > 0L) "${now - lastEventWallMs}ms" else "none"
+        return buildString {
+            appendLine(volatileStatusLine)
+            appendLine("live_volatile head=${out?.head} source=${out?.source} playing=${out?.playing} " +
+                "writerParked=${out?.writerParked} lastBlockAge=$blockAge lastEvent=$lastEventName($eventAge) " +
+                "generation=$generation epoch=$epoch committed=$committed")
+            val recentLines = recentSnapshot()
+            if (recentLines.isNotEmpty()) {
+                appendLine("recent_events (${recentLines.size}):")
+                recentLines.takeLast(24).forEach { appendLine("  $it") }
+            }
+        }
+    }
+    /** Main-thread notification when SleepTimer.afterTrack toggles: withdraw any uncommitted mix so the
+     * current track stops cleanly at its end instead of crossing into the next song. */
+    fun onStopAfterTrackChanged(active: Boolean) {
+        if (closed) return
+        if (active) {
+            if (!committed) {
+                val out = output
+                val old = generation
+                staging?.cancel()
+                newGeneration()
+                armed = false
+                preparing = false
+                anchor = null
+                seekAssets = null
+                if (out != null) scope.launch(serial) { NativeEngine.withdraw(out.handle, old) }
+                invalidateState()
+            }
+        } else if (state == Player.STATE_READY && this.active != null && !committed && !armed && !preparing) {
+            stage()
+        }
+    }
     /** The plan the native engine actually holds armed (or is mixing); null until one is. Main thread. */
     fun planId(): String? = anchor?.takeIf { armed || committed }?.planId
     fun generationNow(): Long = generation
@@ -374,7 +441,8 @@ internal class EnginePlayer(
         attempt == EngineStep.GAPLESS -> PrepState.IDLE
         else -> PrepState.PLANNED
     }
-    fun recent() = events.toList()
+    fun recent(): List<String> = recentSnapshot()
+    fun recentSnapshot(): List<String> = synchronized(events) { events.toList() }
     fun capture(): String {
         val out = output ?: return "not ready"
         val file = File(context.filesDir, "engine-before-dsp.f32")
@@ -423,7 +491,7 @@ internal class EnginePlayer(
             withContext(Dispatchers.Main) { analyzer.request(item.mediaId, uri, duration) }
         }
         val tape = decodeWithGate(
-            activeTimeoutMs = if (gen == null) DIRECT_GATE_ACTIVE_TIMEOUT_MS else null,
+            activeTimeoutMs = if (gen == null) DIRECT_GATE_ACTIVE_TIMEOUT_MS else DIRECT_GATE_STANDBY_TIMEOUT_MS,
             aborted = aborted,
             resolveGateId = {
                 if (uri.scheme != "bitchord") null
@@ -452,15 +520,7 @@ internal class EnginePlayer(
         tape
     }
 
-    private fun move(to: Int, ms: Long, skip: Boolean, exactFrame: Long? = null,
-        reuse: EngineSeekAssets? = null) {
-        seekAssets = null
-        loading?.cancel()
-        staging?.cancel()
-        val token = ++epoch
-        newGeneration()
-        index = to.coerceIn(0, items.lastIndex.coerceAtLeast(0))
-        targetMs = ms.coerceAtLeast(0)
+    private fun clearTransitionState() {
         terminal = null
         boundary = null
         committed = false
@@ -473,6 +533,20 @@ internal class EnginePlayer(
         active = null
         successor = null
         incoming = null
+    }
+
+    private fun move(to: Int, ms: Long, skip: Boolean, exactFrame: Long? = null,
+        reuse: EngineSeekAssets? = null) {
+        seekAssets = null
+        loading?.cancel()
+        staging?.cancel()
+        warming?.cancel()
+        warming = null
+        val token = ++epoch
+        newGeneration()
+        index = to.coerceIn(0, items.lastIndex.coerceAtLeast(0))
+        targetMs = ms.coerceAtLeast(0)
+        clearTransitionState()
         state = if (items.isEmpty()) Player.STATE_IDLE else Player.STATE_BUFFERING
         if (items.isEmpty()) holding = false else hold(token)
         syncPlay()
@@ -496,25 +570,47 @@ internal class EnginePlayer(
             // seek waited in silence, and every further tap or drag started over.
             val decoding = live?.takeIf { it.entry === entry && !it.cancelled && it.job?.isActive == true }
                 ?: startLiveDecode(entry, token)
-            val published = decoding.playable.await()
-            decoding.written.first { it >= requested + LIVE_PREBUFFER_FRAMES }
+            val publishedResult = withTimeoutOrNull(LIVE_START_TIMEOUT_MS) {
+                val p = decoding.playable.await()
+                decoding.written.first { it >= requested + LIVE_PREBUFFER_FRAMES }
+                p
+            }
             if (epoch != token) return@launch
+            if (publishedResult == null) {
+                decoding.cancel()
+                if (live === decoding) live = null
+                holding = false
+                log("TAPE_STARVED", "active_start_timeout")
+                fallback(index, targetMs, entry.item.mediaId, true)
+                return@launch
+            }
+            val published = publishedResult
             val completed = decoding.job!!
             val tape = if (completed.isCompleted) runCatching { completed.getCompleted() }.getOrNull()
-                else published?.let { it.copy(frames = maxOf(it.frames, decoding.written.value)) }
+                else published.copy(frames = maxOf(published.frames, decoding.written.value))
             if (tape == null) { holding = false; log("TAPE_STARVED", "active"); fallback(index, targetMs, entry.item.mediaId, true); return@launch }
             val frame = requested.coerceAtMost(tape.frames)
-            val start = runCatching {
+            val start = try {
                 withContext(serial) {
-                    if (epoch != token) return@withContext -1L
+                    if (epoch != token || closed) return@withContext -1L
                     val out = output ?: EngineOutput(dsp, preferredDevice, sessionId) { error ->
                         // The writer thread is gone, so pausing would leave a zombie player.
                         scope.launch { log("ENGINE_ERROR", error.toString()); fallback(index, position(), null, true) }
                     }.also { output = it }
-                    out.move(tape, frame, skip, loudness(entry.item.mediaId))
+                    val moved = out.move(tape, frame, skip, loudness(entry.item.mediaId))
+                    if (epoch != token || closed) {
+                        out.halt()
+                        return@withContext -1L
+                    }
+                    moved
                 }
-            }.getOrElse { log("ENGINE_ERROR", it.toString()); -1L }
-            if (epoch != token) return@launch
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log("ENGINE_ERROR", e.toString())
+                -1L
+            }
+            if (epoch != token || closed) return@launch
             if (start < 0) { holding = false; fallback(index, targetMs, entry.item.mediaId, true); return@launch }
             entry.frames = tape.frames
             base = start - frame
@@ -587,7 +683,7 @@ internal class EnginePlayer(
         val out = output ?: return
         staging = scope.launch {
             withContext(serial) { NativeEngine.withdraw(out.handle, old) }
-            if (gen != generation || next == null) return@launch
+            if (gen != generation || next == null || stopAfterTrack()) return@launch
             if (needsExoSource(next.item)) {
                 attempt = EngineStep.EXO_BOUNDARY
                 log("EXO_BOUNDARY", "source_upgrade")
@@ -632,8 +728,10 @@ internal class EnginePlayer(
         if (needsExoSource(target.item)) return
         val uri = target.item.localConfiguration?.uri ?: return
         warming?.cancel()
-        warming = scope.launch {
-            val aborted = { epoch != token || closed }
+        val warm = WarmDecode()
+        warming = warm
+        warm.job = scope.launch {
+            val aborted = { warm.cancelled || !isActive || epoch != token || closed }
             withContext(decode) {
                 if (aborted() || analyzer.tapeRefusal(target.item, streamAllowed = false) != null) return@withContext
                 runCatching { store.get(target.item.mediaId, uri, tapeDurationSeconds(target.item), 0L, null, aborted) }
@@ -962,6 +1060,18 @@ internal class EnginePlayer(
 
     private fun cross(v: LongArray) {
         boundary = null
+        live?.cancel()
+        live = null
+        if (stopAfterTrack()) {
+            play = false
+            intentReason = Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST
+            targetMs = position()
+            state = Player.STATE_ENDED
+            focus.release()
+            syncPlay()
+            invalidateState()
+            return
+        }
         val next = nextIndex()
         if (next < 0) {
             targetMs = position()
@@ -973,14 +1083,24 @@ internal class EnginePlayer(
         }
         val b = incoming
         val handover = v[0] == 5L
-        if (handover) anchor?.takeIf { armed || committed }?.let {
+        val activePlan = anchor?.takeIf { armed || committed }
+        if (handover) activePlan?.let {
             handedOver = Triple(it.planId, it.generation, v[1])
             controller.enginePreparer()?.completeEngineMix(it)
         }
         val needsResolver = needsExoSource(items[next].item)
         if (b == null || v[0] == 8L || !enabled() || needsResolver) {
+            if (!handover) activePlan?.let {
+                controller.enginePreparer()?.completeEngineMix(it, outcome = "FALLBACK")
+            }
             output?.playing = false
-            fallback(next, if (handover) v[7] / 48 else 0, items[next].item.mediaId.takeIf { enabled() && !needsResolver }, false)
+            val pos = if (handover) v[7] / 48 else 0L
+            val refused = items[next].item.mediaId.takeIf { enabled() && !needsResolver }
+            if (onBoundaryFallback != null) {
+                onBoundaryFallback.invoke(next, pos, refused, false, true)
+            } else {
+                fallback(next, pos, refused, false)
+            }
             return
         }
         committed = false
@@ -994,12 +1114,20 @@ internal class EnginePlayer(
         stage()
     }
 
+    private fun bufferedPositionMs(): Long {
+        val pos = position()
+        val frames = items.getOrNull(index)?.frames ?: 0L
+        return if (frames > 0L) maxOf(pos, frames / 48L) else pos
+    }
+
     override fun getState(): State {
         val builder = State.Builder().setAvailableCommands(commands)
             .setPlaylist(items.map { e -> MediaItemData.Builder(e).setMediaItem(e.item).setIsSeekable(true)
                 .setDurationUs(durationUs(e))
                 .build() })
+            .setPlaylistMetadata(playlistMeta)
             .setCurrentMediaItemIndex(index).setContentPositionMs { position() }
+            .setContentBufferedPositionMs { bufferedPositionMs() }
             .setPlayWhenReady(play, intentReason).setPlaybackState(state).setRepeatMode(repeat)
             .setShuffleModeEnabled(shuffle).setVolume(gain).setAudioSessionId(sessionId)
         positionEvent?.let { builder.setPositionDiscontinuity(it, position()); positionEvent = null }
@@ -1015,11 +1143,17 @@ internal class EnginePlayer(
         val knownMs = e.item.mediaMetadata.durationMs?.takeIf { it > 0 }
             ?: handedLengthMs[e.item.mediaId]
             ?: (analyzer.analysisFor(e.item.mediaId).duration * 1000).toLong().takeIf { it > 0 }
+            ?: runCatching { e.item.localConfiguration?.uri?.getQueryParameter("d")?.toDoubleOrNull() }
+                .getOrNull()?.takeIf { it.isFinite() && it > 0.0 }?.let { (it * 1000.0).toLong() }
             ?: 0L
         val ms = maxOf(tapeMs, knownMs)
         return if (ms > 0) ms * 1000 else C.TIME_UNSET
     }
     private fun done(): ListenableFuture<*> = Futures.immediateVoidFuture()
+    override fun handleSetPlaylistMetadata(playlistMetadata: MediaMetadata): ListenableFuture<*> {
+        playlistMeta = playlistMetadata
+        return done()
+    }
     override fun handleSetPlayWhenReady(playWhenReady: Boolean): ListenableFuture<*> {
         focusRefused = false
         play = playWhenReady
@@ -1106,26 +1240,35 @@ internal class EnginePlayer(
         live = null
         loading?.cancel()
         staging?.cancel()
+        warming?.cancel()
+        warming = null
         epoch++
         newGeneration()
         targetMs = position()
+        clearTransitionState()
         state = Player.STATE_IDLE
-        active = null
         holding = false
         syncPlay()
         focus.release()
+        refreshVolatileStatus()
         scope.launch(serial) { output?.halt() }
         return done()
     }
     override fun handleRelease(): ListenableFuture<*> {
         closed = true
         seekAssets = null
+        live?.cancel()
+        live = null
+        warming?.cancel()
+        warming = null
         ProcessLifecycleOwner.get().lifecycle.removeObserver(foreground)
         epoch++
         newGeneration()
+        clearTransitionState()
         holding = false
         output?.playing = false
         focus.release()
+        refreshVolatileStatus()
         scope.cancel()
         serial.executor.execute { output?.close(); serial.close() }
         return done()
@@ -1136,6 +1279,8 @@ internal class EnginePlayer(
         /** Frames written past a seek target before it plays: TapeStore's publish threshold (kPrebufferFrames). */
         const val LIVE_PREBUFFER_FRAMES = 24_000L
         const val DIRECT_GATE_ACTIVE_TIMEOUT_MS = 3000L
+        const val DIRECT_GATE_STANDBY_TIMEOUT_MS = 15_000L
+        const val LIVE_START_TIMEOUT_MS = 25_000L
         /** Lead before the armed exit needed to start a re-plan on whole-track analysis, and to arm its result. */
         const val REPLAN_MIN_LEAD_MS = 20_000L
         const val REPLAN_ARM_MARGIN_MS = 5_000L

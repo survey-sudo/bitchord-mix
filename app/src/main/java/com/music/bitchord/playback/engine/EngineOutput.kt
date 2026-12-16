@@ -141,6 +141,12 @@ internal class EngineOutput(
         private set
     @Volatile var routes = 0
         private set
+    /** Wall-clock ms when the writer last consumed a rendered audio block (0 before first block). */
+    @Volatile var lastBlockWallMs = 0L
+        private set
+    /** True while the writer is legitimately parked because playback is paused. */
+    @Volatile var writerParked = true
+        private set
     @Volatile private var stopping = true
     @Volatile private var writer: Thread? = null
     private var renderer: Thread? = null
@@ -213,8 +219,11 @@ internal class EngineOutput(
         val meter = OutputMeters.engine.also { it.configure(48000, 2, "engine") }
         // Retain post-DSP samples as well: a route replacement must not run the
         // EQ or spatial history twice over frames that were queued but not heard.
-        val pending = FloatArray(OutputBuffering.retainedFloats(ringFrames))
+        // Size to cover the live device buffer plus one prefetch block so a full
+        // device buffer never aliases an unplayed slot before a route rebuild.
         var device = checkNotNull(track)
+        var pendingFrames = maxOf(ringFrames, device.bufferSizeInFrames) + OutputBuffering.BLOCK_FRAMES
+        var pending = FloatArray(pendingFrames * 2)
         var base = start
         var cursor = start
         var last = 0L
@@ -265,6 +274,19 @@ internal class EngineOutput(
                     device.release()
                     device = newTrack()
                     track = device
+                    val neededFrames = maxOf(ringFrames, device.bufferSizeInFrames) + OutputBuffering.BLOCK_FRAMES
+                    if (neededFrames > pendingFrames) {
+                        val grown = FloatArray(neededFrames * 2)
+                        val keepFrom = maxOf(head, written - pendingFrames)
+                        for (f in keepFrom until written) {
+                            val srcOff = (f * 2 % pending.size).toInt()
+                            val dstOff = (f * 2 % grown.size).toInt()
+                            grown[dstOff] = pending[srcOff]
+                            grown[dstOff + 1] = pending[srcOff + 1]
+                        }
+                        pending = grown
+                        pendingFrames = neededFrames
+                    }
                     base = head
                     cursor = head
                     last = 0
@@ -274,14 +296,24 @@ internal class EngineOutput(
                     dead = false
                     routes++
                 }
-                routedId = id
+                // Never wipe a known routedId when a transient callback reports null routedDevice.
+                if (id != 0) routedId = id
             }
             if (gain != volume) { gain = volume; device.setVolume(gain) }
-            if (!playing) { LockSupport.park(); continue }
+            if (!playing) {
+                writerParked = true
+                LockSupport.park()
+                writerParked = false
+                continue
+            }
+            writerParked = false
             // Apply the latest volume before restarting a primed device. Its full
             // buffer won't accept a write until playback resumes.
             if (primed && !running) { device.play(); running = true }
             if (cursor == written) {
+                if (written - head + OutputBuffering.BLOCK_FRAMES > pendingFrames) {
+                    waitForAudio(); continue
+                }
                 val n = NativeEngine.read(handle, cursor, block.samples)
                 if (n == 0) { waitForAudio(); continue }
                 val offset = (cursor * 2 % capture.size).toInt()
@@ -292,6 +324,7 @@ internal class EngineOutput(
                 // EQ, spatial or transition filtering needs it (the same rule as the ExoPlayer path).
                 dsp.process(block, holdMixLimiter = false)
                 meter.onBlock(block.samples, n, OutputMeter.NO_POSITION, true)
+                lastBlockWallMs = System.currentTimeMillis()
                 block.samples.copyInto(pending, (cursor * 2 % pending.size).toInt(), 0, n * 2)
                 written += n
             }
@@ -355,6 +388,7 @@ internal class EngineOutput(
 
     fun halt() {
         stopping = true
+        writerParked = true
         LockSupport.unpark(writer)
         NativeEngine.stop(handle)
         renderer?.join()
