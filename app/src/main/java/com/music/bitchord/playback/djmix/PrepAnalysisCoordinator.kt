@@ -268,8 +268,10 @@ internal class PrepAnalysisCoordinator(private val host: PrepAnalysisCoordinator
      */
     fun nextItemDurationMs(nextIndex: Int, item: MediaItem): Long {
         with(host) {
-            val timeline = active().currentTimeline
-            if (!timeline.isEmpty) {
+            // The engine holds the queue while it plays; the ExoPlayer it took over from is empty, so
+            // reading only that left every next item at length 0 under the engine.
+            val timeline = (enginePlayer() ?: active()).currentTimeline
+            if (!timeline.isEmpty && nextIndex < timeline.windowCount) {
                 timeline.getWindow(nextIndex, Timeline.Window()).durationMs
                     .takeIf { it != C.TIME_UNSET && it > 0 }
                     ?.let { return it }

@@ -652,8 +652,11 @@ internal class WholeTrackPipeline(
             effectiveDuration = openSource()?.use(AudioDecoder::containerDurationSeconds) ?: 0.0
         }
         if (effectiveDuration <= 0) {
-            Log.d(TAG, "Skipping $trackId: ${copy.key} has no readable duration")
-            return WholeTrack(empty(trackId, 0.0, copy.provenance))
+            // Not a verdict on the audio: a length is learned later (the queue row, the player, the
+            // engine's tape). Recording ready-but-empty here wrote the track off for the session and
+            // the Automix line read "Next failed" right after every engine handover.
+            Log.d(TAG, "Deferring $trackId: ${copy.key} has no readable duration yet")
+            return WholeTrack(null)
         }
 
         val span = BeatTracker.WINDOW_SECONDS
