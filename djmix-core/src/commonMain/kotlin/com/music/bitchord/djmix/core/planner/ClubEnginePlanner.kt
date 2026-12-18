@@ -956,7 +956,21 @@ internal object ClubEnginePlanner {
                     else snapToBeatGrid(incoming, mark, incomingNativeBeat)
                 val otherCues = inPhraseMarks.map(::cueForMark).filter(::eligibleOtherCue)
                     .ifEmpty { incomingMarks.map(::cueForMark).filter(::eligibleOtherCue) }
-                val primary = (if (needsArrival) dropCues else otherCues + dropCues).distinct().filter { it <= fitLimit }
+                // Entry and bass handoff are separate events. For beat-matched phrase blends,
+                // work backward from real B phrase downbeats as well as trying the existing
+                // entry cues. Keep original candidates and all entry/runway admission checks.
+                val phraseLandings = if (phraseBlend && move.beatMatched && baseTeaser == null &&
+                    incoming.gridConfidence >= MIN_BLEND_GRID_CONFIDENCE) {
+                    (inPhraseMarks + context.incomingArrivals).mapNotNull { mark ->
+                        incoming.downbeatsMs.minByOrNull { abs(it - mark) }?.takeIf { abs(it - mark) <= 40L }
+                    }.distinct().sorted()
+                } else emptyList()
+                val anchoredCues = phraseLandings.asSequence().map { it - strikeInAdvance }
+                    .filter { cue -> cue <= fitLimit && eligibleOtherCue(cue) &&
+                        incoming.beatsMs.any { abs(it - cue) <= 40L } }
+                    .take(3).toList()
+                val existing = if (needsArrival) dropCues else otherCues + dropCues
+                val primary = (anchoredCues + existing).distinct().filter { it <= fitLimit }
                 if (baseTeaser != null) {
                     return if (baseTeaser.endMs <= fitLimit &&
                         baseTeaser.endMs + incomingAdvance + settleRunwayMs <= inEnd &&
