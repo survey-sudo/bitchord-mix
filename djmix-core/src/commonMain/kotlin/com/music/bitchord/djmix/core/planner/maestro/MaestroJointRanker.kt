@@ -443,6 +443,9 @@ internal object MaestroJointRanker {
             else -> .30
         }
         val phraseFit = if (inLandsOnBar) phraseFitRaw else phraseFitRaw * .5
+        // Touchdown on B's phrase start (the offline sets' ENTRY rule), not merely on any downbeat.
+        val inLandsOnPhrase = inLandsOnBar && (landsOnDrop ||
+            incoming.structure.phrases.any { it.confidence >= .5f && abs(it.timeMs - inStrike) <= 60 })
 
         val outEnd = minOf(TrackSignalOps.safeOutEndMs(out), plan.frozenExitMs + plan.overlapDurationMs)
         val inEnd = minOf(TrackSignalOps.safeInEndMs(incoming), plan.frozenEntryMs + plan.overlapDurationMs)
@@ -623,8 +626,9 @@ internal object MaestroJointRanker {
         val audibleBars = mixEvidence.audibleOverlapSec * 1000.0 / outBar.coerceAtLeast(1L)
         val marriage = if (plan.choreography?.beatMatched == true && inLandsOnBar)
             .12 * (audibleBars / 16.0).coerceIn(0.0, 1.0) else 0.0
+        val touchdown = if (inLandsOnPhrase) .03 else 0.0
         val fit = acoustic * .30 + phraseFit * .18 + vocalProtection * .20 + harmony * .12 +
-            energyContinuity * .10 + tempoFit * .10 + songFit + marriage +
+            energyContinuity * .10 + tempoFit * .10 + songFit + marriage + touchdown +
             0.0 - compactPenalty - entryCost - unearnedLift - openingCost -
             simulatedEnergyCost - harmonyCost - dualVocalCost - mixDualVocalClashCost -
             bassCollisionCost - highMidHoleCost + arrivalCredit + groove.continuity
@@ -648,7 +652,7 @@ internal object MaestroJointRanker {
             "highMidHoleSec" to highMidHoleSec,
             "lift" to (lift ?: Double.NaN), "liftCost" to -unearnedLift, "tilt" to tilt,
             "arrival" to arrivalCredit, "grooveContinuity" to groove.continuity, "marriage" to marriage,
-            "inLandsOnBar" to if (inLandsOnBar) 1.0 else 0.0,
+            "inLandsOnBar" to if (inLandsOnBar) 1.0 else 0.0, "touchdown" to touchdown,
             "musical" to (fit + tilt), "taste" to 0.0,
             "overlapBars" to plan.overlapDurationMs / outBar.toDouble()))
     }
