@@ -55,6 +55,8 @@ internal object MaestroJointRanker {
 
     /** Score margin within which a recent trick is filtered for variety; beyond this, the stronger fit wins. */
     private const val VARIETY_SCORE_TOLERANCE = 0.06
+    private const val RECIPE_VARIETY_WINDOW = 3
+    private const val BAR_ALIGNED_LANDING_FIT = .72
 
     internal data class CandidateScore(val total: Double, val fit: Double, val parts: Map<String, Double> = emptyMap())
 
@@ -262,14 +264,18 @@ internal object MaestroJointRanker {
             if (!ok) trace?.reject(plan, "stems-not-ready")
             ok
         }
+        val recentRecipes = request.recentRecipeIds.ifEmpty {
+            request.recentTechniques.map { it.trueDjRecipeId }
+        }.mapNotNull { it.trim().uppercase().takeIf(String::isNotEmpty) }.takeLast(RECIPE_VARIETY_WINDOW).toSet()
         fun afterVariety(entries: List<Pair<TransitionPlanV1, CandidateScore>>): List<Pair<TransitionPlanV1, CandidateScore>> {
             val distinct = entries.distinctBy { it.first.choreography?.technique?.signatureMove ?: it.first.recipeId }
             val bestFreshFit = distinct.filter { (plan, _) -> plan.choreography?.technique?.signatureMove !in recent }
                 .maxOfOrNull { it.second.fit } ?: Double.NEGATIVE_INFINITY
-            return distinct.filterNot { (plan, score) ->
+            val afterTricks = distinct.filterNot { (plan, score) ->
                 score.parts["defaultLongBlend"] != 1.0 &&
                     plan.choreography?.technique?.signatureMove in recent && score.fit - bestFreshFit <= VARIETY_SCORE_TOLERANCE
             }.ifEmpty { distinct }
+            return avoidRecentRecipes(afterTricks, recentRecipes, request.mixEnergy)
         }
         val finalRanking = afterVariety(executable)
         val kept = finalRanking.take(limit)
@@ -291,6 +297,29 @@ internal object MaestroJointRanker {
             bestStemless = ranked.firstOrNull { !needsStems(it.first) }?.let { (plan, score) -> summary(plan, score, null) },
             stemReadiness = readinessLabel ?: if (readiness == null) "assumed" else "exact",
         ))
+    }
+
+    /**
+     * Soft recipe-history filter on already admitted, best-first candidates. Playback
+     * records completed recipe IDs, not gestures. An everyday blend doesn't spend a
+     * trick slot, but a recipe without a confirmed sustained blend needn't monopolize
+     * the queue when another executable recipe fits both songs almost as well.
+     */
+    internal fun avoidRecentRecipes(
+        entries: List<Pair<TransitionPlanV1, CandidateScore>>,
+        recentRecipes: Set<String>,
+        mixEnergy: Int,
+    ): List<Pair<TransitionPlanV1, CandidateScore>> {
+        val tolerance = VARIETY_SCORE_TOLERANCE * energyFraction(mixEnergy)
+        if (recentRecipes.isEmpty() || tolerance <= 0.0) return entries
+        val (fresh, freshScore) = entries.firstOrNull { (plan, _) -> plan.recipeId !in recentRecipes } ?: return entries
+        // The first fresh candidate could become the winner: require at least
+        // a real bar on both sides, not a weak B cue or an emergency floor mix.
+        if (fresh.isFloor || (freshScore.parts["phrase"] ?: 0.0) < BAR_ALIGNED_LANDING_FIT) return entries
+        return entries.filterNot { (plan, score) ->
+            plan.recipeId in recentRecipes && score.parts["defaultLongBlend"] != 1.0 &&
+                score.fit - freshScore.fit <= tolerance
+        }
     }
 
     /** A plan whose own stems must exist before it can play as the move that was ranked. */
@@ -443,7 +472,7 @@ internal object MaestroJointRanker {
             strikePhrase && landsOnDrop -> 1.0
             strikeBar && landsOnDrop -> .85
             out.structure.phrases.any { it.confidence >= .65f && abs(it.timeMs - activeStart) <= phraseTolerance } -> 1.0
-            out.downbeatsMs.any { abs(it - activeStart) <= phraseTolerance } -> .72
+            out.downbeatsMs.any { abs(it - activeStart) <= phraseTolerance } -> BAR_ALIGNED_LANDING_FIT
             else -> .30
         }
 
@@ -460,7 +489,7 @@ internal object MaestroJointRanker {
             incoming.structure.phrases.any { it.confidence >= .65f && abs(it.timeMs - inStrike) <= landingTol } -> 1.0
             incoming.structure.sections.any { it.confidence >= .65f && abs(it.startMs - inStrike) <= landingTol &&
                 it.type !in setOf(SectionType.OUTRO, SectionType.FADE_OUT, SectionType.SILENCE) } -> 1.0
-            incoming.gridConfidence >= .65f && incoming.downbeatsMs.any { abs(it - inStrike) <= landingTol } -> .72
+            incoming.gridConfidence >= .65f && incoming.downbeatsMs.any { abs(it - inStrike) <= landingTol } -> BAR_ALIGNED_LANDING_FIT
             else -> .45 // unknown is not proof of a clash, nor an established phrase landing
         }
         val phraseFit = minOf(outgoingPhraseFit, incomingLandingFit)
@@ -625,7 +654,7 @@ internal object MaestroJointRanker {
             // groove/phrase; don't double-promote a dry key-clash blend or a missing scan.
             move == DjTechnique.PHRASE_BLEND &&
                 (groove.continuity > 0.0 ||
-                 (sustainedBlendCredit > 0.0 && incomingLandingFit >= .72 && harmony >= .5)) -> .04
+                 (sustainedBlendCredit > 0.0 && incomingLandingFit >= BAR_ALIGNED_LANDING_FIT && harmony >= .5)) -> .04
             else -> 0.0
         }
         val acoustic = plan.acousticVerification?.qualityScore ?: .5
