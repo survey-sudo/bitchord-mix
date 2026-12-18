@@ -2508,7 +2508,7 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
           risOn = true;
         }
         if (v2s.impactActive) {
-          v2s.impact.tick(tMix, impOutL, impOutR);
+          v2s.impact.tickWithProgram(tMix, l, r, impOutL, impOutR);
           impOn = true;
         }
       }

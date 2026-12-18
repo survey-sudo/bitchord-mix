@@ -66,6 +66,27 @@ class MixqGateTest(unittest.TestCase):
         self.assertEqual(0.0, exempt)
         self.assertEqual(1, detail["windowsExempted"])
 
+    def test_runon_phase_stays_in_physical_milliseconds_and_rejects_wrong_audio(self):
+        # Inputs prescribe the clock independently; onsets are the data under test.
+        swap = 8.0
+        hold_period = .5
+        for native in (.4, .6):
+            for after in (0, 2):
+                handover = swap + after * hold_period
+                pre = np.arange(swap - 8 * hold_period, swap, hold_period)
+                inside = np.arange(swap, handover, hold_period)
+                post = handover + np.arange(8) * native
+                fixed_clock = (handover, native)
+                correct = np.concatenate((pre, inside, post))
+                self.assertLess(max(mixq.beat_phase_error_ms(correct, .5, swap, hold_period, fixed_clock)), 1e-8)
+                # Shift all B observations while the prescribed handover/grid stays frozen.
+                erroneous = np.concatenate((pre, inside + .040, post + .040))
+                med, p95 = mixq.beat_phase_error_ms(erroneous, .5, swap, hold_period, fixed_clock)
+                self.assertAlmostEqual(med, 40., places=6)
+                self.assertAlmostEqual(p95, 40., places=6)
+                self.assertGreater(med, 10)
+                self.assertGreater(p95, 25)
+
     def test_shifted_post_swap_beats_fail_phase_continuity_budget(self):
         period = 0.5
         before = np.arange(0.0, 10.0, period)

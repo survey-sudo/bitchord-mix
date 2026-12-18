@@ -875,6 +875,11 @@ struct Impact {
   double triggerMixSec = 0.0;
   float peakLin = 0.501187f;  // -6 dBFS max
   float lowThumpHz = 55.f;
+  // Absolute authoring peak is a ceiling, not a target. Track the *song* envelope
+  // independently of its deck fader, otherwise a quiet cue gets a full-scale accent.
+  float programPeak = 0.f;
+  float programRelease = 1.f;
+  float bassCoeff = 0.f, bassL = 0.f, bassR = 0.f, bassPeak = 0.f;
   double noiseBurstSec = 0.180;
   double phase = 0.0;
   uint32_t seedL = 0x517CC1B7u, seedR = 0x85EBCA6Bu;
@@ -889,12 +894,17 @@ struct Impact {
     peakLin = std::clamp(float(std::pow(10.0, double(safeDb) / 20.0)), 0.01f, 0.501187f);
     lowThumpHz = std::clamp(std::isfinite(thumpHz) ? thumpHz : 55.f, 28.f, 140.f);
     noiseBurstSec = std::clamp(std::isfinite(burstMs) ? burstMs * 0.001 : 0.18, 0.03, 1.5);
+    programRelease = float(std::exp(-1.0 / (0.15 * sr)));
+    // Same <120 Hz musical sub band used by the analysis stage. The live
+    // signal, not the presence/absence of analysis metadata, decides.
+    bassCoeff = float(1.0 - std::exp(-2.0 * kPi * 120.0 / sr));
     enabled = true;
     reset();
   }
 
   void reset() {
     phase = 0.0;
+    programPeak = bassPeak = bassL = bassR = 0.f;
     seedL = 0x517CC1B7u;
     seedR = 0x85EBCA6Bu;
     noiseLp.reset();
@@ -907,6 +917,29 @@ struct Impact {
     const double hz = 8000.0 * std::pow(700.0 / 8000.0, u);
     noiseLp.set(sr, hz, 0.7071);
     noiseLp.flush();
+  }
+
+  // Additive, optional effect: at most -6 dB relative to the source's local
+  // stereo peak, never above the authored limit. Causal peak hold, no allocation,
+  // coefficients computed in setup; silence cannot manufacture a landing.
+  // A synthesized thump can also shift the heard kick even below this level
+  // cap. Yield to the song whenever its local sub-band already occupies the
+  // -12 dB headroom reserved for an accent. With no low end the accent remains.
+  inline void tickWithProgram(double tSec, float sourceL, float sourceR,
+                              float& outL, float& outR) {
+    const float left = std::isfinite(sourceL) ? sourceL : 0.f;
+    const float right = std::isfinite(sourceR) ? sourceR : 0.f;
+    const float source = std::max(std::abs(left), std::abs(right));
+    programPeak = std::max(source, flushTiny(programPeak * programRelease));
+    bassL = flushTiny(bassL + bassCoeff * (left - bassL));
+    bassR = flushTiny(bassR + bassCoeff * (right - bassR));
+    bassPeak = std::max(std::max(std::abs(bassL), std::abs(bassR)),
+                        flushTiny(bassPeak * programRelease));
+    tick(tSec, outL, outR);
+    const float room = std::max(0.f, programPeak - 4.f * bassPeak);
+    const float gain = std::min(1.f, 0.5f * room / peakLin);
+    outL *= gain;
+    outR *= gain;
   }
 
   inline void tick(double tSec, float& outL, float& outR) {

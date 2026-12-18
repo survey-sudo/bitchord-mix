@@ -20,12 +20,6 @@ val signing = Properties().apply {
     if (file.exists()) file.inputStream().use { load(it) }
 }
 
-// Only the named Android CI test build may fall back to an Android debug
-// certificate. A distinct package lets it coexist with signed BitChord.
-val ciLandingPreview = System.getenv("GITHUB_WORKFLOW") == "Android CI" &&
-    System.getenv("GITHUB_REF_NAME") == "test/automix-landing-vc156" &&
-    signing.getProperty("storeFile")?.let { rootProject.file(it).isFile } != true
-
 val localProps = Properties().apply {
     val file = rootProject.file("local.properties")
     if (file.exists()) file.inputStream().use { load(it) }
@@ -171,8 +165,7 @@ android {
         create("prod") {
             dimension = "env"
             // FORK-HOOK(gradle-djmix): fork launcher label for side-by-side install
-            if (ciLandingPreview) applicationId = "com.music.bitchord.loopfix.landingpreview"
-            resValue("string", "app_name", if (ciLandingPreview) "BitChord Landing Test" else "Bitchord Mix")
+            resValue("string", "app_name", "Bitchord Mix")
             // Matches defaultConfig: com.music.bitchord.loopfix, so this build
             // installs beside the official com.music.bitchord package.
         }
@@ -235,8 +228,7 @@ android {
             )
             // Null without a keystore to sign with: the build then produces
             // app-release-unsigned.apk instead of failing outright.
-            signingConfig = if (ciLandingPreview) signingConfigs.getByName("debug")
-                else signingConfigs.findByName("release")
+            signingConfig = signingConfigs.findByName("release")
         }
         /*
          * The release build, installable next to the dev and prod apps: same R8,
