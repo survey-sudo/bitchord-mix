@@ -717,11 +717,33 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
      * than on top of it) and is fully open by the swap. A keeps its mids and highs until the swap,
      * then gives them up gradually. Clashing keys move A's melody band out earlier.
      */
+    fun phraseDrumLead(): List<EnvelopeLane> {
+        if (!phraseBlend || plan.recipeParams["phraseDrumLead"] != 1.0 || release <= strike) return emptyList()
+        val open = minOf(release, strike + beat)
+        return listOf(EnvelopeKind.STEM_VOCALS, EnvelopeKind.STEM_OTHER, EnvelopeKind.STEM_BASS).map { kind ->
+            EnvelopeLane(DeckTarget.IN, kind, listOf(0.0, strike, open), listOf(0f, 0f, 1f))
+        }
+    }
+
     private fun phraseBlendBands(deck: DeckTarget): List<Vc109AutomationLane> {
         val out = deck == DeckTarget.OUT
         val start = hold.coerceAtMost(strike)
         val firstHalf = start + (strike - start) * .5
         val melodyOut = if (move.melodySwap) .30f else .55f
+        if (plan.recipeParams["phraseKeyClash"] == 1.0) {
+            // Same overlap duration. With no separately available stems this is EQ,
+            // not fake drums-only isolation. Drop A's tonal mids as B opens.
+            val open = minOf(release, strike + beat)
+            val confirmedDrums = plan.recipeParams["phraseDrumLead"] == 1.0
+            val mid = if (confirmedDrums) 1f else .18f
+            return listOf(low(deck),
+                band(Vc109LaneKind.LR4_LOW_MID_GAIN, 0.0 to if (out) 1f else mid,
+                    strike to if (out) .78f else mid, open to if (out) .2f else 1f, release to if (out) 0f else 1f),
+                band(Vc109LaneKind.LR4_HIGH_MID_GAIN, 0.0 to if (out) 1f else mid,
+                    strike to if (out) .78f else mid, open to if (out) .2f else 1f, release to if (out) 0f else 1f),
+                band(Vc109LaneKind.LR4_AIR_GAIN, 0.0 to if (out) 1f else .8f, strike to if (out) .9f else .8f,
+                    release to if (out) .5f else 1f))
+        }
         return listOf(
             low(deck),
             if (out) band(Vc109LaneKind.LR4_LOW_MID_GAIN, 0.0 to 1f, strike to .85f, release to .45f)

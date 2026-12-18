@@ -126,7 +126,8 @@ internal object MaestroJointRanker {
                     keptVocal != null -> maxOf(outDry * (lanes?.outHighMidGain(tSec) ?: 1.0), keptVocal)
                     else -> outDry * (lanes?.outHighMidGain(tSec) ?: 1.0)
                 }
-                val inMid = if (teaserActive || t < (move?.incomingVocalDelayMs ?: 0)) 0.0
+                val drumOnly = plan.recipeParams["phraseDrumLead"] == 1.0 && t <= strike
+                val inMid = if (teaserActive || drumOnly || t < (move?.incomingVocalDelayMs ?: 0)) 0.0
                     else inDry * (lanes?.inHighMidGain(tSec) ?: 1.0)
                 val outLyric = outLyrics.any { it.contains(aAt) }
                 val inLyric = inLyrics.any { it.contains(bAt) }
@@ -161,7 +162,7 @@ internal object MaestroJointRanker {
                 val wash = move?.harmonicWash == true && t >= plan.approachMs && lanes?.outFilter == null
                 val outSub = outDry * (lanes?.outBassGain(tSec) ?: if (move?.bassSwap == true && t >= strike) .025 else 1.0) *
                     (if (wash) .08 else 1.0)
-                val inSub = if (teaserActive) 0.0
+                val inSub = if (teaserActive || drumOnly) 0.0
                     else inDry * (lanes?.inBassGain(tSec) ?: if (move?.bassSwap == true && t < strike) .025 else 1.0)
                 if (minOf(outSub, inSub) <= 0.25) bassCarvedSec += dtSec
                 val outBassDb = out.bassAt(aAt)
@@ -260,7 +261,8 @@ internal object MaestroJointRanker {
             val bestFreshFit = distinct.filter { (plan, _) -> plan.choreography?.technique?.signatureMove !in recent }
                 .maxOfOrNull { it.second.fit } ?: Double.NEGATIVE_INFINITY
             return distinct.filterNot { (plan, score) ->
-                plan.choreography?.technique?.signatureMove in recent && score.fit - bestFreshFit <= VARIETY_SCORE_TOLERANCE
+                score.parts["defaultLongBlend"] != 1.0 &&
+                    plan.choreography?.technique?.signatureMove in recent && score.fit - bestFreshFit <= VARIETY_SCORE_TOLERANCE
             }.ifEmpty { distinct }
         }
         val finalRanking = afterVariety(executable)
@@ -439,6 +441,33 @@ internal object MaestroJointRanker {
         val outEnd = minOf(TrackSignalOps.safeOutEndMs(out), plan.frozenExitMs + plan.overlapDurationMs)
         val inEnd = minOf(TrackSignalOps.safeInEndMs(incoming), plan.frozenEntryMs + plan.overlapDurationMs)
         val mixEvidence = evaluateMixClock(request, plan)
+        val mixBarSec = plan.barDurationMs.coerceAtLeast(1L) / 1000.0
+        val audibleBars = mixEvidence.audibleOverlapSec / mixBarSec
+        val modeledBlendBars = plan.recipeParams["overlapBars"] ?: 0.0
+        val longBlend = plan.choreography?.let {
+            it.technique == DjTechnique.PHRASE_BLEND && it.beatMatched && !it.nativeDrop
+        } == true && modeledBlendBars >= 8.0
+        // The solo approach is not a blend. Reward simultaneous audibility on both sides of
+        // the handoff, not the planned length or effect name. Don't reward competing leads.
+        val beforeBars = mixEvidence.firstAudibleOverlapMixMs?.let {
+            ((strike - it) / 1000.0 / mixBarSec).coerceAtLeast(0.0)
+        } ?: 0.0
+        val afterBars = mixEvidence.lastAudibleOverlapMixMs?.let {
+            ((it - strike) / 1000.0 / mixBarSec).coerceAtLeast(0.0)
+        } ?: 0.0
+        val clashFree = !mixEvidence.audibleLyricClash &&
+            mixEvidence.dualVocalClashSec <= .2 && mixEvidence.dualBassClashSec <= .4
+        val defaultLongBlend = longBlend && clashFree && audibleBars >= 8.0 &&
+            minOf(beforeBars, afterBars) >= 3.0 && modeledBlendBars >= 15.5
+        val sustainedBlendCredit = if (longBlend && clashFree && minOf(beforeBars, afterBars) >= 2.0) {
+            if (defaultLongBlend) .15 + .03 * ((audibleBars - 8) / 8).coerceIn(0.0, 1.0)
+            else .04 * (audibleBars / 8).coerceIn(0.0, 1.0)
+        } else 0.0
+        // Scale short collisions to a common audition window; long sustained collisions
+        // still saturate the safety cost. Preserve raw seconds in the scorecard.
+        val comparableClashScale = if (longBlend) (8.0 / audibleBars.coerceAtLeast(8.0)) else 1.0
+        val mixedVocalClash = mixEvidence.dualVocalClashSec * comparableClashScale
+        val mixedBassClash = mixEvidence.dualBassClashSec * comparableClashScale
         val outVocalObserved = TrackSignalOps.maxVocalInWindow(out, activeStart, outEnd)
         val inVocalObserved = TrackSignalOps.maxVocalInWindow(incoming, plan.frozenEntryMs, inEnd)
         // Evaluate single-deck vocal exposure on the actual audible overlap (or +-2 bars across strike for cut drops),
@@ -486,17 +515,17 @@ internal object MaestroJointRanker {
             }
             else -> {
                 val singlePenalty = singleVocalRisk.coerceIn(0f, 1f) * 0.65
-                val clashPenalty = (mixEvidence.dualVocalClashSec / 2.5).coerceIn(0.0, 1.0) * 0.55
+                val clashPenalty = (mixedVocalClash / 2.5).coerceIn(0.0, 1.0) * 0.55
                 val lyricPenalty = if ((mixEvidence.audibleLyricClash || outLyricCut) && !ridesVocal && !mutesOutVocal) 0.20 else 0.0
                 (1.0 - singlePenalty - clashPenalty - lyricPenalty).coerceIn(0.0, 1.0)
             }
         }
-        val mixDualVocalClashCost = if (mixEvidence.dualVocalClashSec > 0.2) {
-            ((mixEvidence.dualVocalClashSec - 0.2) / 2.5).coerceIn(0.0, 1.0) * 0.22
+        val mixDualVocalClashCost = if (mixedVocalClash > 0.2) {
+            ((mixedVocalClash - 0.2) / 2.5).coerceIn(0.0, 1.0) * 0.22
         } else 0.0
         val bassCollisionCost = when {
-            mixEvidence.dualBassClashSec > 0.4 ->
-                ((mixEvidence.dualBassClashSec - 0.4) / 3.0).coerceIn(0.0, 1.0) * 0.20
+            mixedBassClash > 0.4 ->
+                ((mixedBassClash - 0.4) / 3.0).coerceIn(0.0, 1.0) * 0.20
             mixEvidence.bassState == SignalEvidenceState.UNKNOWN &&
                 !mixEvidence.hasBassCarve && mixEvidence.audibleOverlapSec > 4.0 ->
                 0.04 * ((mixEvidence.audibleOverlapSec - 4.0) / 12.0).coerceIn(0.0, 1.0)
@@ -614,7 +643,7 @@ internal object MaestroJointRanker {
             energyContinuity * .10 + tempoFit * .10 + songFit +
             0.0 - compactPenalty - entryCost - unearnedLift - openingCost -
             simulatedEnergyCost - harmonyCost - dualVocalCost - mixDualVocalClashCost -
-            bassCollisionCost - highMidHoleCost + arrivalCredit + groove.continuity
+            bassCollisionCost - highMidHoleCost + arrivalCredit + groove.continuity + sustainedBlendCredit
         val otherPeakEvidence = (move == DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE) ||
             (move == DjTechnique.LOOP_ROLL_DROP_SLAM && choreography.nativeDrop) ||
             ((move?.isStemDependentMove == true || move == DjTechnique.GROOVE_TRADE) && plan.requiredStems.isNotEmpty())
@@ -636,6 +665,9 @@ internal object MaestroJointRanker {
             "highMidHoleSec" to highMidHoleSec,
             "lift" to (lift ?: Double.NaN), "liftCost" to -unearnedLift, "tilt" to tilt,
             "arrival" to arrivalCredit, "grooveContinuity" to groove.continuity,
+            "defaultLongBlend" to if (defaultLongBlend) 1.0 else 0.0,
+            "sustainedBlendCredit" to sustainedBlendCredit, "bothAudibleBars" to audibleBars,
+            "stitch" to if (audibleBars < 8.0) 1.0 else 0.0,
             "musical" to (fit + tilt), "taste" to 0.0,
             "overlapBars" to plan.overlapDurationMs / outBar.toDouble()))
     }
@@ -644,7 +676,7 @@ internal object MaestroJointRanker {
         val setting = energyFraction(energy)
         val bias = .055 * (2 * setting - 1)
         return when (move) {
-            DjTechnique.PHRASE_BLEND -> .070 - .080 * setting - if (repeatedBlend) .030 * setting else 0.0
+            DjTechnique.PHRASE_BLEND -> .055 - .035 * setting - if (repeatedBlend) .008 * setting else 0.0
             DjTechnique.VELVET_BLEND, DjTechnique.LR4_BASS_SWAP, DjTechnique.MUFFLE_FILTER_OPEN,
             DjTechnique.LOOP_EXTEND_RIDE, DjTechnique.HOOK_INTERPOLATION_TEASE,
             DjTechnique.BASS_TRADE -> -bias * .8

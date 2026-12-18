@@ -1167,6 +1167,9 @@ internal object ClubEnginePlanner {
             val planSourceBeforeStrike = if (outroLock != null) planLead + beforeStrike * planRate else sourceBeforeStrike
             val planBeatBpm = if (outroLock != null) 60_000 / beat * planRate / move.outgoingRate else 60_000 / beat
             val swap = planApproach + beforeStrike
+            // A loop/hold that ends after the handoff cannot execute this candidate.
+            // Reject it here without aborting the entire portfolio.
+            if (planHold > swap) continue
             val bed = body?.takeIf { !roll && usableOutro == null }?.let { slice ->
                 val start = approach + (slice.startMs - exit - lead) / move.outgoingRate
                 val cycle = slice.beats * beat
@@ -1291,8 +1294,15 @@ internal object ClubEnginePlanner {
                 ?.times(1000)?.roundToLong() ?: (swap + (finishAt - outAt) / move.outgoingRate).roundToLong())
                 .takeIf { it in 0..(release - 450) }
         }
+        val keyClashBlend = move.technique == DjTechnique.PHRASE_BLEND && move.beatMatched && !move.nativeDrop &&
+            out.keyConfidence >= .65f && incoming.keyConfidence >= .65f &&
+            CamelotKey.compatibilityScore(out.keyCamelot, incoming.keyCamelot, out.keyConfidence, incoming.keyConfidence) < .5
+        val drumsOnlyLead = keyClashBlend && request.stemsExpected && !request.preferNoStemVariant
         val stemTargets = if (request.preferNoStemVariant) emptySet() else buildSet {
             when (move.technique) {
+                DjTechnique.PHRASE_BLEND -> if (drumsOnlyLead) {
+                    StemKind.entries.forEach { add(DeckStemRequirement(DeckTarget.IN, it)) }
+                }
                 DjTechnique.INSTRUMENTAL_BED -> {
                     add(DeckStemRequirement(DeckTarget.OUT, StemKind.VOCALS))
                     add(DeckStemRequirement(DeckTarget.OUT, StemKind.OTHER))
@@ -1367,8 +1377,11 @@ internal object ClubEnginePlanner {
             } else null
         }.distinctBy { it.mixMs }
         if (move.technique == DjTechnique.BASS_TRADE && bassEdges.isEmpty()) return null
-        return plan.copy(requiredStems = stemTargets, hasNoStemVariant = plan.hasNoStemVariant && stemTargets.isEmpty(),
-            recipeParams = plan.recipeParams + (vocalEntry?.let { mapOf("vocalEntrySec" to it / 1000.0) } ?: emptyMap()),
+        return plan.copy(planId = if (drumsOnlyLead) plan.planId + "-drumlead" else plan.planId,
+            requiredStems = stemTargets, hasNoStemVariant = plan.hasNoStemVariant && stemTargets.isEmpty(),
+            recipeParams = plan.recipeParams + (vocalEntry?.let { mapOf("vocalEntrySec" to it / 1000.0) } ?: emptyMap()) +
+                (if (keyClashBlend) mapOf("phraseKeyClash" to 1.0, "phraseDrumLead" to if (drumsOnlyLead) 1.0 else 0.0)
+                    else emptyMap()),
             outgoingPitchSemitones = 0, choreography = move.copy(bassSwap = bassEdges.isNotEmpty(), bassEdges = bassEdges,
             melodySwap = harmony?.let { it.recommendMelodySwap || it.bestShiftSemitones != 0 } ?: run {
                 val a = CamelotKey.parse(out.keyCamelot)

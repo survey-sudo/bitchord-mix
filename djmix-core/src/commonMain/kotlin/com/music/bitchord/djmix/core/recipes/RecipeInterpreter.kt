@@ -1057,6 +1057,9 @@ object RecipeInterpreter {
                 }
             }
             curves?.grooveBacking()?.forEach { lane -> lanes[lane.deck to lane.kind] = lane }
+            if (StemKind.entries.all { kind -> stems.any { it.deck == DeckTarget.IN && it.stem == kind } }) {
+                curves?.phraseDrumLead()?.forEach { lane -> lanes[lane.deck to lane.kind] = lane }
+            }
             if (rack.outgoing.filterMode != Vc108FilterMode.BYPASS) {
                 for (deck in DeckTarget.entries) for (kind in listOf(EnvelopeKind.HIGH_PASS_HZ, EnvelopeKind.LOW_PASS_HZ,
                     EnvelopeKind.FILTER_KNOB, EnvelopeKind.FILTER_RES)) lanes.remove(deck to kind)
