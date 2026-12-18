@@ -116,8 +116,8 @@ class UnifiedMixEnergyTest {
         assertTrue(tilts.zipWithNext().all { (previous, next) -> previous < next })
         assertTrue(tilts.first() < 0.0 && tilts.last() > 0.0)
         assertEquals(0.0, MaestroJointRanker.styleTilt(100, peak, false))
-        assertTrue(MaestroJointRanker.styleTilt(100, smooth, false, repeatedBlend = true) <
-            MaestroJointRanker.styleTilt(100, smooth, false))
+        // The long blend is the floor: it stays a positive choice at every energy.
+        assertTrue(energies.all { MaestroJointRanker.styleTilt(it, smooth, false) > 0.0 })
         val base = request()
         val candidates = ClubEnginePlanner.generateCandidates(base, catalog).candidates
         val plans = listOf(

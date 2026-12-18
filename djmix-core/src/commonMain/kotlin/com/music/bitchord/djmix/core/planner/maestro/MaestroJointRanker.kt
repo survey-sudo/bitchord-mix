@@ -150,9 +150,11 @@ internal object MaestroJointRanker {
                 if (outVocState == SignalEvidenceState.OBSERVED_ACTIVE || inVocState == SignalEvidenceState.OBSERVED_ACTIVE) {
                     anyVocalActive = true
                 }
+                // Two voices only fight when both are up front: a voice held 6 dB or more under the
+                // other is a bed (how a long blend marries two songs), not a clash.
                 if (outVocState == SignalEvidenceState.OBSERVED_ACTIVE &&
                     inVocState == SignalEvidenceState.OBSERVED_ACTIVE &&
-                    outMid > 0.25 && inMid > 0.25
+                    outMid > 0.25 && inMid > 0.25 && minOf(outMid, inMid) >= 0.5 * maxOf(outMid, inMid)
                 ) {
                     dualVocalClashSec += dtSec
                     if (outLyric && inLyric) audibleLyricClash = true
@@ -260,7 +262,8 @@ internal object MaestroJointRanker {
             val bestFreshFit = distinct.filter { (plan, _) -> plan.choreography?.technique?.signatureMove !in recent }
                 .maxOfOrNull { it.second.fit } ?: Double.NEGATIVE_INFINITY
             return distinct.filterNot { (plan, score) ->
-                plan.choreography?.technique?.signatureMove in recent && score.fit - bestFreshFit <= VARIETY_SCORE_TOLERANCE
+                plan.choreography?.technique != DjTechnique.PHRASE_BLEND &&
+                    plan.choreography?.technique?.signatureMove in recent && score.fit - bestFreshFit <= VARIETY_SCORE_TOLERANCE
             }.ifEmpty { distinct }
         }
         val finalRanking = afterVariety(executable)
@@ -425,7 +428,11 @@ internal object MaestroJointRanker {
         val resolvesBuild = outgoingBuildEnds.any { abs(TrackSignalOps.musicalArrivalAt(out, it) - outStrike) <= 40 }
         val strikePhrase = out.structure.phrases.any { it.confidence >= .65f && abs(it.timeMs - outStrike) <= 40 }
         val strikeBar = out.downbeatsMs.any { abs(it - outStrike) <= 40 }
-        val phraseFit = when {
+        // B's takeover must land on one of B's downbeats, not just wherever the cue arithmetic put it.
+        val inGridConfident = incoming.gridConfidence >= .45f && incoming.downbeatsMs.isNotEmpty()
+        val inLandsOnBar = !inGridConfident || plan.choreography?.beatMatched != true ||
+            plan.choreography?.nativeDrop == true || incoming.downbeatsMs.any { abs(it - inStrike) <= 60 }
+        val phraseFitRaw = when {
             // The bridge is placed at a verified ending and an incoming downbeat, not at a guessed exit bar.
             plan.choreography?.sparseBridgeDeck != null -> 1.0
             landsOnDrop && resolvesBuild -> 1.0
@@ -435,6 +442,7 @@ internal object MaestroJointRanker {
             out.downbeatsMs.any { abs(it - activeStart) <= phraseTolerance } -> .72
             else -> .30
         }
+        val phraseFit = if (inLandsOnBar) phraseFitRaw else phraseFitRaw * .5
 
         val outEnd = minOf(TrackSignalOps.safeOutEndMs(out), plan.frozenExitMs + plan.overlapDurationMs)
         val inEnd = minOf(TrackSignalOps.safeInEndMs(incoming), plan.frozenEntryMs + plan.overlapDurationMs)
@@ -610,16 +618,20 @@ internal object MaestroJointRanker {
         val highMidHoleCost = if (highMidHoleSec > 1.0 && plan.recipeParams["structuralBriefRise"] != 1.0) {
             ((highMidHoleSec - 1.0) / 4.0).coerceIn(0.0, 1.0) * 0.12
         } else 0.0
+        // Time both songs are heard together, up to a 16-bar phrase: two songs married, not stitched.
+        // Earned only by a beat-matched move whose landing sits on both grids.
+        val audibleBars = mixEvidence.audibleOverlapSec * 1000.0 / outBar.coerceAtLeast(1L)
+        val marriage = if (plan.choreography?.beatMatched == true && inLandsOnBar)
+            .12 * (audibleBars / 16.0).coerceIn(0.0, 1.0) else 0.0
         val fit = acoustic * .30 + phraseFit * .18 + vocalProtection * .20 + harmony * .12 +
-            energyContinuity * .10 + tempoFit * .10 + songFit +
+            energyContinuity * .10 + tempoFit * .10 + songFit + marriage +
             0.0 - compactPenalty - entryCost - unearnedLift - openingCost -
             simulatedEnergyCost - harmonyCost - dualVocalCost - mixDualVocalClashCost -
             bassCollisionCost - highMidHoleCost + arrivalCredit + groove.continuity
         val otherPeakEvidence = (move == DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE) ||
             (move == DjTechnique.LOOP_ROLL_DROP_SLAM && choreography.nativeDrop) ||
             ((move?.isStemDependentMove == true || move == DjTechnique.GROOVE_TRADE) && plan.requiredStems.isNotEmpty())
-        val repeatedBlend = request.recentTechniques.lastOrNull() == DjTechnique.PHRASE_BLEND
-        val tilt = styleTilt(request.mixEnergy, move, landsOnDrop || otherPeakEvidence, repeatedBlend).let {
+        val tilt = styleTilt(request.mixEnergy, move, landsOnDrop || otherPeakEvidence).let {
             if (groove.sharedArrival && !otherPeakEvidence) it.coerceAtMost(0.0) else it
         }
         return CandidateScore(total = fit + tilt, fit = fit, parts = mapOf(
@@ -635,16 +647,19 @@ internal object MaestroJointRanker {
             "bassUnknown" to if (mixEvidence.bassState == SignalEvidenceState.UNKNOWN) 1.0 else 0.0,
             "highMidHoleSec" to highMidHoleSec,
             "lift" to (lift ?: Double.NaN), "liftCost" to -unearnedLift, "tilt" to tilt,
-            "arrival" to arrivalCredit, "grooveContinuity" to groove.continuity,
+            "arrival" to arrivalCredit, "grooveContinuity" to groove.continuity, "marriage" to marriage,
+            "inLandsOnBar" to if (inLandsOnBar) 1.0 else 0.0,
             "musical" to (fit + tilt), "taste" to 0.0,
             "overlapBars" to plan.overlapDurationMs / outBar.toDouble()))
     }
 
-    internal fun styleTilt(energy: Int, move: DjTechnique?, earnedPeak: Boolean, repeatedBlend: Boolean = false): Double {
+    internal fun styleTilt(energy: Int, move: DjTechnique?, earnedPeak: Boolean): Double {
         val setting = energyFraction(energy)
         val bias = .055 * (2 * setting - 1)
         return when (move) {
-            DjTechnique.PHRASE_BLEND -> .070 - .080 * setting - if (repeatedBlend) .030 * setting else 0.0
+            // The long blend is the floor every pair gets; energy makes peak moves bolder, it never
+            // turns the floor into a penalty, and a second blend in a row is not a repeat trick.
+            DjTechnique.PHRASE_BLEND -> .060 - .030 * setting
             DjTechnique.VELVET_BLEND, DjTechnique.LR4_BASS_SWAP, DjTechnique.MUFFLE_FILTER_OPEN,
             DjTechnique.LOOP_EXTEND_RIDE, DjTechnique.HOOK_INTERPOLATION_TEASE,
             DjTechnique.BASS_TRADE -> -bias * .8

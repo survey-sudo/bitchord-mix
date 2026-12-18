@@ -722,6 +722,23 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
         val start = hold.coerceAtMost(strike)
         val firstHalf = start + (strike - start) * .5
         val melodyOut = if (move.melodySwap) .30f else .55f
+        if (move.melodySwap) {
+            // Key clash: the same long blend, layered so the clash is never heard. Before the swap B
+            // brings only its drums and hats (low and high mids held right down, air open); after it A's
+            // harmony leaves within a bar while its groove fades with the fader.
+            val thin = minOf(release, strike + 4 * beat)
+            return listOf(
+                low(deck),
+                if (out) band(Vc109LaneKind.LR4_LOW_MID_GAIN, 0.0 to 1f, strike to .9f, thin to .30f, release to .20f)
+                else band(Vc109LaneKind.LR4_LOW_MID_GAIN, 0.0 to .12f, start to .12f, (strike - beat).coerceAtLeast(start) to .2f,
+                    strike to 1f, release to 1f),
+                if (out) band(Vc109LaneKind.LR4_HIGH_MID_GAIN, 0.0 to 1f, start to 1f, strike to .8f, thin to .15f, release to .10f)
+                else band(Vc109LaneKind.LR4_HIGH_MID_GAIN, 0.0 to .10f, start to .10f, (strike - beat).coerceAtLeast(start) to .2f,
+                    strike to 1f, release to 1f),
+                if (out) band(Vc109LaneKind.LR4_AIR_GAIN, 0.0 to 1f, strike to .85f, release to .5f)
+                else band(Vc109LaneKind.LR4_AIR_GAIN, 0.0 to .85f, start to .85f, strike to 1f, release to 1f),
+            )
+        }
         return listOf(
             low(deck),
             if (out) band(Vc109LaneKind.LR4_LOW_MID_GAIN, 0.0 to 1f, strike to .85f, release to .45f)

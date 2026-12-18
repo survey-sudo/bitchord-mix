@@ -1202,7 +1202,7 @@ internal object ClubEnginePlanner {
             // Freeze source/event identity as well as a wall-clock timestamp.
             // Final render geometry can then prove that it plays the chosen
             // musical event, including native-rate/open-format arrivals.
-            val eventPlan = MusicalEventAlignment.freeze(plan, out, incoming)
+            val eventPlan = MusicalEventAlignment.freeze(snapIncomingLanding(plan, incoming, swap.toDouble()), out, incoming)
             val safePlan = if (roll || move.technique == DjTechnique.HARMONIC_RISER) {
                 val curves = ClubEngineCurves(eventPlan, localMove)
                 val startMs = eventPlan.outgoingRhythmAt(curves.rollStart * 1000.0)
@@ -1474,6 +1474,30 @@ internal object ClubEnginePlanner {
             return track.beatsMs.getOrNull(dropout)
         }
         return null
+    }
+
+    /**
+     * Put B's takeover on B's own grid. The cue is chosen on a bar, but tempo glides and joint-bar
+     * rounding can carry the strike up to a couple of beats off B's downbeat (West End -> Fig Leaf
+     * landed 806 ms off while every check passed). Shift B's source by the residual so the strike
+     * lands on B's nearest phrase start, else its nearest downbeat, within half a bar. Moves with an
+     * incoming loop or a native-rate drop own their own landing and are left alone.
+     */
+    internal fun snapIncomingLanding(plan: TransitionPlanV1, incoming: TrackAnalysisV3, strikeMixMs: Double): TransitionPlanV1 {
+        val move = plan.choreography ?: return plan
+        if (!move.beatMatched || move.nativeDrop || move.incomingLoopStartSec != null ||
+            move.incomingLoopStartMixSec != null || incoming.gridConfidence < .45f || incoming.downbeatsMs.isEmpty()) return plan
+        val source = plan.incomingAt(strikeMixMs).toDouble()
+        val halfBar = TrackSignalOps.barDurationMs(incoming) / 2.0
+        val phrase = incoming.structure.phrases.asSequence().filter { it.confidence >= .5f }.map { it.timeMs.toDouble() }
+            .filter { abs(it - source) <= halfBar }.minByOrNull { abs(it - source) }
+        val target = phrase ?: incoming.downbeatsMs.asSequence().map { it.toDouble() }
+            .filter { abs(it - source) <= halfBar }.minByOrNull { abs(it - source) } ?: return plan
+        val delta = (target - source).roundToLong()
+        if (abs(delta) <= 15) return plan
+        val entry = plan.frozenEntryMs + delta
+        if (entry < 0 || entry >= incoming.durationMs) return plan
+        return plan.copy(frozenEntryMs = entry)
     }
 
     private fun snapToBeatGrid(track: TrackAnalysisV3, targetMs: Long, beatMs: Double): Long {
