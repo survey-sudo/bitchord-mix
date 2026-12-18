@@ -20,6 +20,13 @@ val signing = Properties().apply {
     if (file.exists()) file.inputStream().use { load(it) }
 }
 
+// Only this branch's Android CI build may fall back to the Android debug certificate when the
+// repository has no release keystore secrets. A distinct package lets it install beside the signed
+// BitChord (and beside other vc156 test builds) so the two can be compared by ear.
+val ciClaudePreview = System.getenv("GITHUB_WORKFLOW") == "Android CI" &&
+    System.getenv("GITHUB_REF_NAME") == "claude/vc156-long-blend-s4z5c5" &&
+    signing.getProperty("storeFile")?.let { rootProject.file(it).isFile } != true
+
 val localProps = Properties().apply {
     val file = rootProject.file("local.properties")
     if (file.exists()) file.inputStream().use { load(it) }
@@ -165,7 +172,8 @@ android {
         create("prod") {
             dimension = "env"
             // FORK-HOOK(gradle-djmix): fork launcher label for side-by-side install
-            resValue("string", "app_name", "Bitchord Mix")
+            if (ciClaudePreview) applicationId = "com.music.bitchord.loopfix.claude156"
+            resValue("string", "app_name", if (ciClaudePreview) "BitChord vc156 Claude" else "Bitchord Mix")
             // Matches defaultConfig: com.music.bitchord.loopfix, so this build
             // installs beside the official com.music.bitchord package.
         }
@@ -228,7 +236,8 @@ android {
             )
             // Null without a keystore to sign with: the build then produces
             // app-release-unsigned.apk instead of failing outright.
-            signingConfig = signingConfigs.findByName("release")
+            signingConfig = if (ciClaudePreview) signingConfigs.getByName("debug")
+                else signingConfigs.findByName("release")
         }
         /*
          * The release build, installable next to the dev and prod apps: same R8,
