@@ -45,8 +45,8 @@ buildscript {
 // Release identity is `<actual upstream version>-mix+<fork iteration>`; the
 // plus sign is literal user-facing identity, not SemVer metadata, so it is
 // never stripped or re-encoded as a space.
-extra["bitchordVersionCode"] = 160
-extra["bitchordVersionName"] = "1.11.1-mix+65"
+extra["bitchordVersionCode"] = 161
+extra["bitchordVersionName"] = "1.11.1-mix+66"
 extra["bitchordUpstreamBase"] = "v1.11.1"
 
 /*

@@ -3,6 +3,24 @@
 One short section per build (Part B11.3). Install with `adb install -r`
 only — never uninstall, never clear data. versionCode only goes up.
 
+## 1.11.1-mix+66 (vc161 / AE 4)
+
+Screen only: the mixes themselves are unchanged from vc160.
+
+- **The screen reads the engine's live mix, not a message.** A seek kept the planned mix but
+  threw away the engine's update of its moments, so the countdown, glow, cover dissolve and the
+  switch to B all ran on the moments from before the first seek (the countdown ticked down
+  whatever the position; B played about 36 s before the screen showed it). The native engine now
+  keeps the current mix as state (armed / committed / running / safety net, start, B first heard,
+  takeover, A gone, handover) that the player reads every 20 ms.
+- **One AutoMix screen state.** `AutomixScreen` derives countdown, mixing, landed and done from
+  that state and the heard frame; the "Mix in" text, the glow, the cover dissolve, the seek-bar
+  marker and the title change all read it and nothing else. A scrub that cancelled the cover feed
+  re-arms it on the next tick; a stale ExoPlayer mix view no longer feeds the chip.
+- **Fewer collisions with upstream.** The countdown chip and status line moved out of upstream's
+  `PlayerControls.kt` into the fork's `AutomixPlayerViews.kt`; hook points are listed in
+  `docs/AUTOMIX_UI_HOOKS.md`.
+
 ## 1.11.1-mix+65 (vc160 / AE 4)
 
 One base: vc158 and Gemini's vc159 merged, upstream BitChord v1.11.1 merged in,
