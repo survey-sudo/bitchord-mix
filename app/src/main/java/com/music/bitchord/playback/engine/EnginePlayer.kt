@@ -1546,15 +1546,7 @@ internal class EnginePlayer(
         const val LIVE_RUNNING = 3
         const val LIVE_FALLBACK_ARMED = 4
         const val LIVE_FALLBACK_RUNNING = 5
-        /** FNV-1a 64 of [id]'s UTF-8 bytes, as the native engine hashes a script id. */
-        fun scriptIdHash(id: String): Long {
-            var hash = -0x340d631b7bdddcdbL // 14695981039346656037
-            for (byte in id.toByteArray(Charsets.UTF_8)) {
-                hash = hash xor (byte.toLong() and 0xff)
-                hash *= 0x100000001b3L
-            }
-            return hash
-        }
+
         val NAMES = listOf("SCRIPT_ARMED", "SWAP_REFUSED", "SCRIPT_COMMITTED", "SCRIPT_STARTED",
             "FIRST_IN_AUDIBLE", "HANDOVER", "SCRIPT_ENDED", "DECK_ROLES_SWAPPED", "QUEUE_ENDED", "GAPLESS_BOUNDARY", "TAPE_STARVED",
             "FALLBACK_ARMED", "FALLBACK_STARTED", "FALLBACK_REFUSED", "SCRIPT_TIMELINE")

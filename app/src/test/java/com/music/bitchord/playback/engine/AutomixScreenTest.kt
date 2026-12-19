@@ -50,6 +50,6 @@ class AutomixScreenTest {
 
     @Test fun theScriptIdHashMatchesTheNativeOne() {
         // FNV-1a 64 of "a" is 0xaf63dc4c8601ec8c.
-        assertEquals(0xaf63dc4c8601ec8cuL.toLong(), EnginePlayer.scriptIdHash("a"))
+        assertEquals(0xaf63dc4c8601ec8cuL.toLong(), scriptIdHash("a"))
     }
 }

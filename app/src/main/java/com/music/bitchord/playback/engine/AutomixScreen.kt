@@ -63,3 +63,13 @@ internal object AutomixScreen {
         return AutomixScreenState(t.id, t.outId, t.inId, t.safetyNet, phase, toMix, takeover, end, t.barMs)
     }
 }
+
+/** FNV-1a 64 of [id]'s UTF-8 bytes, as the native engine hashes a script id (LiveMix.idHash). */
+internal fun scriptIdHash(id: String): Long {
+    var hash = -0x340d631b7bdddcdbL // 14695981039346656037
+    for (byte in id.toByteArray(Charsets.UTF_8)) {
+        hash = hash xor (byte.toLong() and 0xff)
+        hash *= 0x100000001b3L
+    }
+    return hash
+}
