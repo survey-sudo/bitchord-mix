@@ -42,6 +42,8 @@ import com.music.bitchord.playback.isVideoOrigin
 @OptIn(UnstableApi::class)
 internal interface TickEngineHost : CoordinatorCallbacks {
     val active: () -> ExoPlayer
+    /** Prepares B's artwork for the cover dissolve once the visual feed is armed (shared with the legacy path). */
+    val onArmAutoMixIncoming: (MediaItem) -> Unit
     val analysisFor: (MediaItem) -> TrackAnalysis
     var classicFallbackReason: String
     var classicHandledGeneration: Long
@@ -86,7 +88,7 @@ internal class TickEngine(private val host: TickEngineHost) {
     private var lastAnalysisRecoveryScrubSettledAtMs = 0L
     private var lastLoopTickPosMs = -1L
     /** "Mixing", the bar's beat glow and the cover dissolve for the engine's own mixes. */
-    private val engineMixVisuals = EngineMixVisuals()
+    private val engineMixVisuals by lazy(LazyThreadSafetyMode.NONE) { EngineMixVisuals { item -> host.onArmAutoMixIncoming(item) } }
     private var earlyStemNextId: String? = null
     private var earlyStemConfirmed = false
 
@@ -128,6 +130,10 @@ internal class TickEngine(private val host: TickEngineHost) {
                         }
                         when {
                             nearTarget -> 20L
+                            // An engine mix on screen: the cover dissolve and glow extrapolate at most 120 ms,
+                            // so tick at fade rate, not the 250 ms idle rate (a 4 fps dissolve otherwise).
+                            (enginePlayer() as? EnginePlayer)?.let(engineMixVisuals::wantsFastTick) == true ->
+                                minOf(base, FADE_STEP_MS)
                             tempoEngine.needsFastTick(isArming(), outgoing) -> minOf(base, EaseTempoEngine.GLIDE_TICK_MS)
                             else -> base
                         }
