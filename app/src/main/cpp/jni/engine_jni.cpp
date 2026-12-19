@@ -222,10 +222,12 @@ JNIEXPORT jstring JNICALL ENGINE(poll)(JNIEnv* env, jobject, jlong h, jlongArray
   EngineEvent e;
   if (!stream(h).engine.popEvent(e)) return nullptr;
   const auto& t = e.terminal;
+  const auto& m = e.timeline;
   jlong data[] = {int(e.type),e.engineFrame,e.generation,e.origin,e.horizon,e.firstAudibleChange,e.inSourceFrame,
                   t.firstStillPlayableInFrame,t.outConsumedStartFrame,t.outConsumedEndFrame,t.inConsumedStartFrame,
-                  t.inConsumedEndFrame,t.handoverRenderFrame};
-  env->SetLongArrayRegion(values,0,13,data);
+                  t.inConsumedEndFrame,t.handoverRenderFrame,
+                  m.firstIn,m.takeover,m.outSilent,m.takeoverInSource};
+  env->SetLongArrayRegion(values,0,17,data);
   return env->NewStringUTF((std::string(e.scriptId)+"|"+e.detail).c_str());
 }
 }

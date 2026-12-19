@@ -196,6 +196,7 @@ const char* eventTypeName(EngineEvent::Type t) {
     case EngineEvent::Type::FALLBACK_ARMED: return "FALLBACK_ARMED";
     case EngineEvent::Type::FALLBACK_STARTED: return "FALLBACK_STARTED";
     case EngineEvent::Type::FALLBACK_REFUSED: return "FALLBACK_REFUSED";
+    case EngineEvent::Type::SCRIPT_TIMELINE: return "SCRIPT_TIMELINE";
   }
   return "UNKNOWN";
 }
@@ -410,6 +411,13 @@ int main(int argc, char** argv) {
            << ", \"inConsumedEndFrame\": " << ev.terminal.inConsumedEndFrame
            << ", \"handoverRenderFrame\": " << ev.terminal.handoverRenderFrame
            << "}";
+      }
+      if (ev.type == EngineEvent::Type::SCRIPT_TIMELINE) {
+        ef << ", \"origin\": " << ev.origin << ", \"handoverMixFrame\": " << ev.horizon
+           << ", \"timeline\": {\"firstIn\": " << ev.timeline.firstIn
+           << ", \"takeover\": " << ev.timeline.takeover
+           << ", \"outSilent\": " << ev.timeline.outSilent
+           << ", \"takeoverInSource\": " << ev.timeline.takeoverInSource << "}";
       }
       ef << "}" << (i + 1 < events.size() ? "," : "") << "\n";
     }

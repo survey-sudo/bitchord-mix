@@ -440,7 +440,16 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
     /** The engine's prepared [plan]: a countdown to its exit, then "Mixing" once the outgoing track reaches it. */
     private fun engineStatus(player: Player, plan: TransitionPlanV1, outBpm: Double, inBpm: Double, tempoPct: Float): AutomixStatus {
         val bars = (plan.overlapDurationMs / plan.barDurationMs.coerceAtLeast(1L)).toInt()
-        val leftSec = (plan.frozenExitMs - player.currentPosition) / 1000.0
+        // The engine's own timeline when it holds one for this plan: "mixing" from B's first sound, the
+        // countdown to it. Past the takeover the player already names B, so A's exit means nothing there.
+        val engine = player as? com.music.bitchord.playback.engine.EnginePlayer
+        val timeline = engine?.mixTimeline?.takeIf { it.id == plan.planId }
+        val heard = engine?.heardFrame
+        val leftSec = when {
+            timeline != null && heard != null -> (timeline.firstIn - heard) / 48_000.0
+            player.currentMediaItem?.mediaId != plan.outTrackId -> 0.0
+            else -> (plan.frozenExitMs - player.currentPosition) / 1000.0
+        }
         val mixing = leftSec <= 0.0
         val sec = if (mixing) null else ceil(leftSec).toInt().coerceAtLeast(1)
         val described = describeCommitted(planFacts(plan, if (mixing) CommittedPhase.RUNNING else CommittedPhase.READY,

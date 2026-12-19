@@ -183,10 +183,8 @@ internal class EnginePlayer(
     @Volatile private var generation = 0L
     private var afterDryArm: (() -> Unit)? = null
     private var pendingStemMix: PreparedPair? = null
-    private var pendingStemClock: Pair<Long, Long>? = null
     /** A re-plan on whole-track analysis awaiting its SCRIPT_ARMED receipt, with the analysis it was built on. */
     private var pendingReplan: Pair<PreparedPair, Pair<String, String>>? = null
-    private var pendingReplanClock: Pair<Long, Long>? = null
     /** The analysis quality (out, in) [anchor] was planned on. */
     private var plannedQuality: Pair<String, String>? = null
     private var replanGeneration = -1L
@@ -198,6 +196,9 @@ internal class EnginePlayer(
         plannedQuality = null
         dryVariant = false
         safetyFade = null
+        timeline = null
+        presented = null
+        shownScriptMs = -1L
         return maxOf(nextGeneration?.invoke() ?: 0L, generation + 1).also { generation = it }
     }
     @Volatile private var output: EngineOutput? = null
@@ -242,12 +243,27 @@ internal class EnginePlayer(
      * frozen plan the engine will play. Null between a handover and the next plan. Main thread.
      */
     internal val upcomingMix: TransitionPlanV1? get() = anchor?.takeIf { armed || committed }
-    /** Actual native handover axis for the armed mix (mix-axis end ms and B-track frame ms). Main thread. */
-    internal data class MixClock(val plan: TransitionPlanV1, val handoverMs: Long, val handoverTrackMs: Long)
-    internal val upcomingMixClock: MixClock? get() = anchor?.takeIf { armed || committed }?.let {
-        val (hMs, hTrackMs) = armedClock ?: (it.overlapDurationMs to (it.frozenEntryMs + it.overlapDurationMs))
-        MixClock(it, maxOf(it.overlapDurationMs, hMs), hTrackMs)
-    }
+
+    /**
+     * The one timeline of the transition the native engine is about to play or is playing, in engine
+     * frames as the speaker hears them minus [LATENCY]: read off the armed script's own lanes
+     * (SCRIPT_TIMELINE) or the safety-net fade (FALLBACK_ARMED). [firstIn] is B's first sound,
+     * [takeover] the moment B is at least as present as A, [outSilent] A gone, [handover] the end of
+     * the script. The player shows B as playing from [takeover], and the cover and glow follow the
+     * same frames, so what is planned, what plays and what the screen shows are one clock.
+     */
+    internal data class MixTimeline(val id: String, val generation: Long, val outId: String, val inId: String,
+        val firstIn: Long, val takeover: Long, val outSilent: Long, val handover: Long,
+        val takeoverInSource: Long, val barMs: Long, val safetyNet: Boolean)
+    /** The timeline of the mix for the playing pair, or null. Main thread. */
+    internal val mixTimeline: MixTimeline? get() = timeline?.takeIf { it.generation == generation }
+    /** The engine frame the listener hears now, on [MixTimeline]'s axis; null without output. */
+    internal val heardFrame: Long? get() = output?.head?.minus(LATENCY)
+    private var timeline: MixTimeline? = null
+    /** B, shown as the current item from the mix's takeover until the engine's handover; see [present]. */
+    private var presented: Entry? = null
+    /** The highest A position shown while a script runs: A's loops and freezes never run the bar back. */
+    private var shownScriptMs = -1L
 
     /** The safety-net fade the native engine holds for this pair (see [fallbackFadeFor]), shown as a
      * mix only while no planned mix is armed; null otherwise. Main thread. */
@@ -258,7 +274,6 @@ internal class EnginePlayer(
     private var seekAssets: EngineSeekAssets? = null
     private var attempt = EngineStep.UPGRADE
     private var anchor: TransitionPlanV1? = null
-    private var armedClock: Pair<Long, Long>? = null
     /** The last mix that handed over (plan, generation, output frame) while its audio can still be in the capture ring. */
     private var handedOver: Triple<String, Long, Long>? = null
     private var boundary: LongArray? = null
@@ -303,7 +318,7 @@ internal class EnginePlayer(
                 val records = withContext(serial) {
                     val batch = mutableListOf<Pair<LongArray, String>>()
                     while (true) {
-                        val data = LongArray(13)
+                        val data = LongArray(17)
                         val info = NativeEngine.poll(out.handle, data) ?: break
                         batch.add(data to info)
                     }
@@ -325,6 +340,9 @@ internal class EnginePlayer(
                     log("UNDERRUN", "count=$lastDrops writerGapMs=${out.underrunGapMs} deviceFillMs=${out.underrunFillMs} leadMs=$lastLead")
                 }
                 if (out.routes != lastRoutes) { lastRoutes = out.routes; log("ROUTE_REWRITE", "count=$lastRoutes") }
+                timeline?.takeIf { presented == null && boundary == null && it.generation == generation &&
+                    out.head >= it.takeover + LATENCY &&
+                    (committed || (it.safetyNet && !armed && safetyFade != null)) }?.let { present(it) }
                 boundary?.takeIf { out.head >= it[1] + LATENCY }?.let { cross(it) }
             }
         }
@@ -335,6 +353,34 @@ internal class EnginePlayer(
         inPlaceSeeking -> targetMs
         else -> output?.source?.div(48) ?: targetMs
     }
+
+    /**
+     * What controllers are shown: [position] on the engine's own deck, except across a mix. From the
+     * takeover it is B's heard position (B is the item shown); while a script runs before that, A's
+     * position never runs back when the script loops or freezes A. Internal bookkeeping keeps reading
+     * [position], which is the active deck's true source frame.
+     */
+    private fun shownPosition(): Long {
+        if (state != Player.STATE_READY || inPlaceSeeking) return targetMs
+        val out = output ?: return targetMs
+        presented?.let {
+            // B is the current item from the takeover: its own heard position, never A's.
+            val heard = out.incoming.takeIf { it >= 0 } ?: timeline?.let { t ->
+                t.takeoverInSource + (out.head - LATENCY - t.takeover).coerceAtLeast(0L)
+            } ?: return targetMs
+            return heard / 48
+        }
+        val sourceMs = out.source / 48
+        val running = timeline?.takeIf { it.generation == generation && !it.safetyNet && committed }
+        if (running == null || out.head - LATENCY < running.firstIn) {
+            shownScriptMs = -1L
+            return sourceMs
+        }
+        // A script can loop or freeze A: show the song's time standing still, not running back.
+        shownScriptMs = maxOf(shownScriptMs, sourceMs)
+        return shownScriptMs
+    }
+    private fun shownIndex(): Int = presented?.let { items.indexOf(it).takeIf { i -> i >= 0 } } ?: index
     private fun nextIndex() = indexAfter(index)
     private fun indexAfter(at: Int) = when {
         items.isEmpty() -> -1
@@ -446,7 +492,6 @@ internal class EnginePlayer(
                 armed = false
                 preparing = false
                 anchor = null
-                armedClock = null
                 seekAssets = null
                 if (out != null) scope.launch(serial) { NativeEngine.withdraw(out.handle, old, clearNext = true) }
                 invalidateState()
@@ -559,7 +604,6 @@ internal class EnginePlayer(
         armed = false
         preparing = false
         anchor = null
-        armedClock = null
         handedOver = null
         entryFrame = 0L
         active = null
@@ -724,7 +768,6 @@ internal class EnginePlayer(
         armed = false
         preparing = false
         anchor = null
-        armedClock = null
         attempt = EngineStep.UPGRADE
         val out = output ?: return
         staging = scope.launch {
@@ -821,12 +864,11 @@ internal class EnginePlayer(
             var nextAssets: EngineSeekAssets? = null
             var dryPair: PreparedPair? = null
             var reused = false
-            val (step, selected, sentClock) = withContext(Dispatchers.Default) {
+            val (step, selected) = withContext(Dispatchers.Default) {
                 var current = initial
                 var target = seed
                 var retry = reuse
                 var liveRequest = request
-                var clock: Pair<Long, Long>? = null
                 while (gen == generation && current != EngineStep.GAPLESS) {
                     val started = SystemClock.elapsedRealtime()
                     var frozen: PreparedPair? = null
@@ -859,7 +901,6 @@ internal class EnginePlayer(
                                     gen, origin, session.handoverMixSec, session.handoverTrack, a.path, b.path, loudness(a.id), loudness(b.id))
                             }
                             if (sent && gen == generation) {
-                                clock = Math.round(session.handoverMixSec * 1000.0) to Math.round(session.handoverTrack * 1000.0)
                                 reused = cached != null
                                 if (reused && target?.isFloor == true) current = EngineStep.FLOOR
                                 // A user seek resets terminal continuity. Never carry a placement
@@ -889,13 +930,12 @@ internal class EnginePlayer(
                     }
                     current = MixMachine.engineStep(true, null, current)
                 }
-                Triple(current, target, clock)
+                current to target
             }
             if (gen != generation) return@launch
             seekAssets = nextAssets.takeUnless { committed }
             if (reused) log("SEEK_REBUILT", "plan=${selected?.planId}")
             anchor = selected
-            armedClock = sentClock
             plannedQuality = planned.takeIf { selected != null }
             attempt = step
             preparing = false
@@ -991,7 +1031,6 @@ internal class EnginePlayer(
                             // Install the receipt before submitting: the render thread may acknowledge first.
                             val pending = pair to now
                             pendingReplan = pending
-                            pendingReplanClock = Math.round(session.handoverMixSec * 1000.0) to Math.round(session.handoverTrack * 1000.0)
                             val sent = withContext(serial) submit@{
                                 if (expired() || !matchesAnalysis(a) || !matchesAnalysis(b) ||
                                     b.needsCanonicalRestage(analyzer::hasCanonicalTapeSource)) return@submit false
@@ -999,7 +1038,7 @@ internal class EnginePlayer(
                                 renderer != 0L && NativeEngine.arm(out.handle, renderer, plan.planId, gen, origin,
                                     session.handoverMixSec, session.handoverTrack, a.path, b.path, loudness(a.id), loudness(b.id))
                             }
-                            if (!sent && pendingReplan === pending) { pendingReplan = null; pendingReplanClock = null }
+                            if (!sent && pendingReplan === pending) pendingReplan = null
                             if (sent) null else "arm"
                         }
                     } finally { session.close() }
@@ -1060,7 +1099,6 @@ internal class EnginePlayer(
                             // Install the receipt before submitting: the render thread may acknowledge
                             // the swap before the control coroutine resumes. Never withdraw the dry slot.
                             pendingStemMix = pair
-                            pendingStemClock = Math.round(session.handoverMixSec * 1000.0) to Math.round(session.handoverTrack * 1000.0)
                             val sent = withContext(serial) submit@{
                                 if (expired() || out.source / 48 >= deadline || !matchesAnalysis(a) || !matchesAnalysis(b) ||
                                     b.needsCanonicalRestage(analyzer::hasCanonicalTapeSource)) return@submit false
@@ -1068,7 +1106,7 @@ internal class EnginePlayer(
                                 renderer != 0L && NativeEngine.arm(out.handle, renderer, plan.planId, gen, origin,
                                     session.handoverMixSec, session.handoverTrack, a.path, b.path, loudness(a.id), loudness(b.id))
                             }
-                            if (!sent && pendingStemMix === pair) { pendingStemMix = null; pendingStemClock = null }
+                            if (!sent && pendingStemMix === pair) pendingStemMix = null
                         }
                     } finally { session.close() }
                 }
@@ -1084,12 +1122,9 @@ internal class EnginePlayer(
         val name = NAMES[v[0].toInt()]
         if (v[2] == generation && (name == "SCRIPT_ARMED" || name == "SWAP_REFUSED")) {
             pendingReplan?.takeIf { it.first.transitionPlanV1?.planId == info.substringBefore('|') }?.let { (pair, quality) ->
-                val clock = pendingReplanClock
                 pendingReplan = null
-                pendingReplanClock = null
                 if (name == "SCRIPT_ARMED") {
                     anchor = pair.transitionPlanV1
-                    armedClock = clock
                     plannedQuality = quality
                     dryVariant = false
                     seekAssets = null
@@ -1098,12 +1133,9 @@ internal class EnginePlayer(
                 }
             }
             pendingStemMix?.takeIf { it.transitionPlanV1?.planId == info.substringBefore('|') }?.let { pair ->
-                val clock = pendingStemClock
                 pendingStemMix = null
-                pendingStemClock = null
                 if (name == "SCRIPT_ARMED") {
                     anchor = pair.transitionPlanV1
-                    armedClock = clock
                     dryVariant = false
                     seekAssets = null
                     controller.enginePreparer()?.retainEngineMix(pair)
@@ -1134,7 +1166,7 @@ internal class EnginePlayer(
                 attempt = MixMachine.engineStep(true, null, attempt)
                 plan()
             }
-            "SCRIPT_COMMITTED" -> if (v[2] == generation) { committed = true; seekAssets = null; pendingStemMix = null; pendingStemClock = null; pendingReplan = null; pendingReplanClock = null }
+            "SCRIPT_COMMITTED" -> if (v[2] == generation) { committed = true; seekAssets = null; pendingStemMix = null; pendingReplan = null }
             "FALLBACK_ARMED" -> if (v[2] == generation) {
                 val a = active
                 val b = incoming
@@ -1142,11 +1174,45 @@ internal class EnginePlayer(
                     val bpm = analyzer.analysisFor(a.id).takeIf { it.isUsable }?.bpm?.takeIf { it in 60.0..200.0 }
                     safetyFade = FallbackMix(generation, a.id, b.id, exitMs = v[3] / 48, entryMs = v[6] / 48,
                         lengthMs = v[4] / 48, barMs = bpm?.let { (240_000 / it).toLong() } ?: 0L)
+                    // The fade is equal-power: B overtakes A halfway through it.
+                    if (!armed && !committed && v[5] > 0) timeline = MixTimeline("fallback-${v[2]}-${v[3]}", generation,
+                        a.id, b.id, firstIn = v[5], takeover = v[5] + v[4] / 2, outSilent = v[5] + v[4],
+                        handover = v[5] + v[4], takeoverInSource = v[6] + v[4] / 2,
+                        barMs = bpm?.let { (240_000 / it).toLong() } ?: 0L, safetyNet = true)
+                }
+            }
+
+            "SCRIPT_TIMELINE" -> if (v[2] == generation && presented == null) {
+                val a = active
+                val b = incoming
+                val origin = v[3]
+                if (a != null && b != null && v[14] >= 0) {
+                    val bpm = analyzer.analysisFor(a.id).takeIf { it.isUsable }?.bpm?.takeIf { it in 60.0..200.0 }
+                    timeline = MixTimeline(info.substringBefore('|'), generation, a.id, b.id,
+                        firstIn = origin + v[13].coerceAtLeast(0L), takeover = origin + v[14],
+                        outSilent = origin + v[15].coerceAtLeast(v[14]), handover = origin + v[4],
+                        takeoverInSource = v[16], barMs = bpm?.let { (240_000 / it).toLong() } ?: 0L, safetyNet = false)
                 }
             }
 
             "HANDOVER", "GAPLESS_BOUNDARY", "QUEUE_ENDED" -> boundary = v
         }
+    }
+
+    /**
+     * B has taken the room: from here the player names B, shows B's cover and B's own position, while
+     * the native engine goes on rendering A's tail to its handover. [cross] then only moves the engine's
+     * own bookkeeping; the listener saw the change where they heard it.
+     */
+    private fun present(t: MixTimeline) {
+        if (stopAfterTrack()) return
+        val next = successor?.takeIf { items.contains(it) } ?: items.getOrNull(nextIndex()) ?: return
+        if (next.item.mediaId != t.inId) return
+        presented = next
+        positionEvent = Player.DISCONTINUITY_REASON_AUTO_TRANSITION
+        log("TAKEOVER_SHOWN", "plan=${t.id} safetyNet=${t.safetyNet} in=${t.inId} source=${t.takeoverInSource}",
+            output?.head ?: 0L, t.generation)
+        invalidateState()
     }
 
     private fun cross(v: LongArray) {
@@ -1206,14 +1272,19 @@ internal class EnginePlayer(
         index = items.indexOf(successor).takeIf { it >= 0 } ?: next
         successor = null
         incoming = null
-        positionEvent = Player.DISCONTINUITY_REASON_AUTO_TRANSITION
+        // Shown at the takeover already: the item and its position carry on without a second transition.
+        val shown = presented != null && shownIndex() == index
+        presented = null
+        timeline = null
+        shownScriptMs = -1L
+        if (!shown) positionEvent = Player.DISCONTINUITY_REASON_AUTO_TRANSITION
         invalidateState()
         stage()
     }
 
     private fun bufferedPositionMs(): Long {
-        val pos = position()
-        val frames = items.getOrNull(index)?.frames ?: 0L
+        val pos = shownPosition()
+        val frames = items.getOrNull(shownIndex())?.frames ?: 0L
         return if (frames > 0L) maxOf(pos, frames / 48L) else pos
     }
 
@@ -1223,11 +1294,11 @@ internal class EnginePlayer(
                 .setDurationUs(durationUs(e))
                 .build() })
             .setPlaylistMetadata(playlistMeta)
-            .setCurrentMediaItemIndex(index).setContentPositionMs { position() }
+            .setCurrentMediaItemIndex(shownIndex()).setContentPositionMs { shownPosition() }
             .setContentBufferedPositionMs { bufferedPositionMs() }
             .setPlayWhenReady(play, intentReason).setPlaybackState(state).setRepeatMode(repeat)
             .setShuffleModeEnabled(shuffle).setVolume(gain).setAudioSessionId(sessionId)
-        positionEvent?.let { builder.setPositionDiscontinuity(it, position()); positionEvent = null }
+        positionEvent?.let { builder.setPositionDiscontinuity(it, shownPosition()); positionEvent = null }
         return builder.build()
     }
     /** A tape still decoding reports only what it has written so far (about 0.5 s when the source
@@ -1329,7 +1400,6 @@ internal class EnginePlayer(
                 armed = false
                 preparing = false
                 anchor = null
-                armedClock = null
                 seekAssets = null
                 attempt = EngineStep.UPGRADE
                 log("USER_SEEK", "source=$frame keptArmed=false replan=true")
@@ -1462,7 +1532,7 @@ internal class EnginePlayer(
         const val REPLAN_ARM_MARGIN_MS = 5_000L
         val NAMES = listOf("SCRIPT_ARMED", "SWAP_REFUSED", "SCRIPT_COMMITTED", "SCRIPT_STARTED",
             "FIRST_IN_AUDIBLE", "HANDOVER", "SCRIPT_ENDED", "DECK_ROLES_SWAPPED", "QUEUE_ENDED", "GAPLESS_BOUNDARY", "TAPE_STARVED",
-            "FALLBACK_ARMED", "FALLBACK_STARTED", "FALLBACK_REFUSED")
+            "FALLBACK_ARMED", "FALLBACK_STARTED", "FALLBACK_REFUSED", "SCRIPT_TIMELINE")
         val LOGCAT_EVENTS = setOf(
             "STEM_TARGET", "STEM_UPGRADE_ARMED", "STEM_UPGRADE_MISSED",
             "ANALYSIS_REPLAN", "ANALYSIS_REPLAN_ARMED", "ANALYSIS_REPLAN_MISSED",

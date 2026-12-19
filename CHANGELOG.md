@@ -3,6 +3,25 @@
 One short section per build (Part B11.3). Install with `adb install -r`
 only — never uninstall, never clear data. versionCode only goes up.
 
+## 1.11.1-mix+65 (vc160 / AE 4)
+
+One base: vc158 and Gemini's vc159 merged, upstream BitChord v1.11.1 merged in,
+and one transition timeline for the mix.
+
+- **Upstream v1.11.1.** Merged from `kushagrasinghx/BitChord` (merge base
+  recorded as v1.10.1): Karaoke (vocal removal; AutoMix yields to it while it
+  is on), car/Android Auto queue fixes, the web Last.fm sign-in, the new queue
+  sections, InnerTubeX 0.14 (Kotlin 2.4.21). The updater still reads this
+  fork's releases; the fork's AutoMix engine, landing rules and signing stay.
+- **One transition timeline.** The native engine reads the moments of the mix
+  off the armed script itself: B's first sound, the takeover (B at least as
+  present as A), A gone, and the handover. The player names B and shows B's
+  cover and B's own position from the takeover, not from the end of A's
+  extended tail; the "Mixing" chip, the beat glow, the cover dissolve and the
+  "Mix in" countdown all read that same timeline. A loop or freeze on A no
+  longer runs the seek bar backwards. This replaces vc159's handover-window
+  arithmetic for the visuals. The safety-net crossfade stays as the floor.
+
 ## 1.10.1-mix+64 (vc159 / AE 4)
 
 Fixes the three defects surfaced in the vc158 `SUPERSTAR` -> `Woo` flag bundle

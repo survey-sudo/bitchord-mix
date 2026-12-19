@@ -96,6 +96,18 @@ struct ObservedTerminalHandoff {
   int64_t handoverRenderFrame = 0;
 };
 
+/**
+ * The moments of one transition, read off the script it plays (local mix frames from the script's
+ * origin; -1 when the script has no such moment). One timeline for every consumer: the player shows
+ * B as playing from [takeover], the cover lands there, the glow runs from [firstIn] to [outSilent].
+ */
+struct ScriptTimeline {
+  int64_t firstIn = -1;           // B's first audible frame
+  int64_t takeover = -1;          // first frame where B is at least as present as A
+  int64_t outSilent = -1;         // first frame after the takeover where A is below -60 dB
+  int64_t takeoverInSource = -1;  // B's own track frame at the takeover
+};
+
 struct EngineEvent {
   enum class Type {
     SCRIPT_ARMED,
@@ -113,6 +125,8 @@ struct EngineEvent {
     FALLBACK_ARMED,
     FALLBACK_STARTED,
     FALLBACK_REFUSED,
+    // The armed script's moments ([ScriptTimeline]); follows its SCRIPT_ARMED.
+    SCRIPT_TIMELINE,
   };
 
   Type type = Type::SCRIPT_STARTED;
@@ -125,6 +139,7 @@ struct EngineEvent {
   bool hasTerminal = false;
   ObservedTerminalHandoff terminal;
   int64_t origin = 0, horizon = 0, firstAudibleChange = 0, inSourceFrame = 0;
+  ScriptTimeline timeline;
   EngineEvent() = default;
   EngineEvent(Type type, int64_t frame, int64_t gen, std::string_view script,
               std::string_view out, std::string_view in, const char* detail,
@@ -158,6 +173,7 @@ struct PreparedScript {
   float outGain = 1.f;
   float inGain = 1.f;  // loudness of the incoming track on its own: where its post-handover level settles
   bool firstInEmitted = false;
+  ScriptTimeline timeline;
   // Samples [0, primedHeadFrames) already rendered by the uniform 1024-frame preroll block crossing frame 0.
   std::vector<float> primedHead;
   int primedHeadFrames = 0;
@@ -172,6 +188,9 @@ struct PreparedScript {
   std::shared_ptr<TapeSource> inTape;
   std::unique_ptr<Renderer> renderer;
 };
+
+/** The script's moments, read off its own fader and band lanes. */
+ScriptTimeline readScriptTimeline(const Renderer& renderer, int64_t handoverMixFrame, int sampleRate);
 
 std::shared_ptr<PreparedScript> prepareContinuousScript(std::unique_ptr<Renderer> renderer,
     const std::string& id, int64_t generation, int64_t origin, double handoverSec,

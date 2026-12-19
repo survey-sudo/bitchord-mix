@@ -404,13 +404,19 @@ private fun UpcomingTransitionChip(mixing: Boolean) {
         inspector?.phase == MixInspectorPhase.RUNNING
     val inactiveInspector = !isMixing && inspector != null && inspector?.phase in INACTIVE_CHIP_PHASES
     val activeView = mixView ?: mixPreview
-    val moveName = preferredAutomixMove(
+    val liveMoveName = preferredAutomixMove(
         mixView?.vc105RackProfile,
         status?.planType,
         activeView?.vc105RackProfile,
         inspector?.takeUnless { it.phase in INACTIVE_CHIP_PHASES }?.recipeName,
         activeView?.activeFxLabel,
     )
+    // One name per mix: the one it carried when it started. Partway through, the player already
+    // names B and the status moves on to the next pair, which left only the plan's catalogue
+    // recipe name to fall back on ("Dub-Echo Bridge" became "Filter wash + echo" mid-mix).
+    val mixName = remember { arrayOfNulls<String>(1) }
+    if (!isMixing) mixName[0] = null else if (mixName[0] == null && liveMoveName != null) mixName[0] = liveMoveName
+    val moveName = if (isMixing) mixName[0] ?: liveMoveName else liveMoveName
 
     val fallbackChip = rememberAutomixChipLabel(status, inspector)
     val label = when {

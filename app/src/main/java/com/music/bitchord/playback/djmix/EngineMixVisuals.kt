@@ -5,6 +5,7 @@ import androidx.media3.common.C
 import com.music.bitchord.data.model.QueueEntryIdentity
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.settings.MixBlend
+import com.music.bitchord.playback.AutoMixArtworkTuning
 import com.music.bitchord.playback.AutoMixVisualFeed
 import com.music.bitchord.playback.AutoMixVisualTrack
 import com.music.bitchord.playback.engine.EnginePlayer
@@ -15,18 +16,14 @@ import kotlin.math.abs
  * What the player draws while the continuous engine mixes: "Mixing", the seek bar's
  * beat glow ([AppSettings.smartMixBlend]) and the cover dissolve ([AutoMixVisualFeed]).
  *
- * The engine has played every AutoMix by default since vc140, but only the legacy
- * two-player path ever published these, and [VisualFeedPublisher] returns early while
- * the engine plays. So under the engine the mix ran with the player still showing A
- * as if nothing were happening, until the engine's handover at the end of the overlap
- * switched the title to B with no cover transition and no glow. This reads the
- * engine's frozen plan and its position once per tick and publishes the same feeds on
- * the mix's own clock: mix second 0 is A's frozen exit, the cover swaps on the plan's
- * swap downbeat (the middle of the overlap when that is not inside it), and the mix
- * ends at the overlap's end on B's timeline.
+ * All of it runs on the one timeline the native engine read off the script it plays
+ * ([EnginePlayer.MixTimeline]), against the frame the listener hears ([EnginePlayer.heardFrame]):
+ * the glow starts with B's first sound and ends when A is gone, and the cover dissolve lands
+ * exactly at the takeover, the frame where B becomes at least as present as A, which is also
+ * where [EnginePlayer] starts naming B as the current item. So the screen changes where the ear
+ * does, for a planned mix and for the safety-net fade alike. Nothing here reads a plan's own
+ * overlap, swap or handover numbers: those are planner intentions, not what was rendered.
  *
- * It shows a mix only once the native engine holds it (an armed or running plan, or the safety-net
- * fade), never a plan that was chosen but failed to arm: that showed the glow over A playing out.
  * When it arms the cover feed it also asks for B's artwork ([prefetchIncoming]); the dissolve draws
  * nothing without the prepared incoming cover.
  *
@@ -34,33 +31,13 @@ import kotlin.math.abs
  */
 @MainThread
 internal class EngineMixVisuals(private val prefetchIncoming: (androidx.media3.common.MediaItem) -> Unit = {}) {
-    /** The mix being shown, from a frozen plan or the engine's safety-net fade, on A's and B's own clocks. */
-    private data class Window(val id: String, val outTrackId: String, val inTrackId: String, val exitMs: Long,
-        val entryMs: Long, val startMs: Long, val endMs: Long, val handoverTrackMs: Long,
-        val swapMs: Long, val barMs: Long)
-
-    private fun EnginePlayer.MixClock.window(): Window {
-        val p = plan
-        val endMs = maxOf(p.overlapDurationMs, handoverMs).coerceAtLeast(1_000L)
-        val swapOffset = (p.swapDownbeatMs - p.frozenExitMs).coerceAtLeast(0L)
-        val firstAudibleMs = ((p.recipeParams["firstAudibleInMixSec"] ?: 0.0) * 1000.0).toLong()
-        val startMs = firstAudibleMs.coerceIn(0L, swapOffset.coerceAtMost(endMs))
-        return Window(p.planId, p.outTrackId, p.inTrackId, p.frozenExitMs, p.frozenEntryMs,
-            startMs, endMs, handoverTrackMs, p.swapDownbeatMs, p.barDurationMs)
-    }
-
-    private fun EnginePlayer.FallbackMix.window(): Window {
-        val endMs = lengthMs.coerceAtLeast(1_000L)
-        return Window("fallback-$generation-$exitMs", outId, inId, exitMs, entryMs,
-            0L, endMs, entryMs + endMs, exitMs + endMs / 2, barMs)
-    }
-
-    private var plan: Window? = null
+    private var shown: EnginePlayer.MixTimeline? = null
     private var generation: Long? = null
-    /** The last plan whose visual finished normally, so a late handover cannot re-arm it every tick. */
-    private var endedPlanId: String? = null
+    /** The last timeline whose visual finished normally, so a late tick cannot re-arm it. */
+    private var endedId: String? = null
     private var mixing = false
     private var swapped = false
+    private var landed = false
     private var blend: MixBlend? = null
 
     fun publish(engine: EnginePlayer) {
@@ -68,50 +45,53 @@ internal class EngineMixVisuals(private val prefetchIncoming: (androidx.media3.c
             end(cancel = true, markEnded = false)
             return
         }
-        val currentId = engine.currentMediaItem?.mediaId
-        val upcoming = engine.upcomingMixClock?.window() ?: engine.fallbackMix?.window()
-        if (upcoming != null && upcoming.outTrackId == currentId &&
-            upcoming.id != plan?.id && upcoming.id != endedPlanId
+        val heard = engine.heardFrame
+        val timeline = engine.mixTimeline
+        if (timeline != null && timeline.id != shown?.id && timeline.id != endedId &&
+            engine.currentMediaItem?.mediaId == timeline.outId
         ) {
-            // A new (or re-planned) mix for the playing track replaces whatever was armed.
+            // A new (or re-armed) mix for the playing track replaces whatever was shown.
             end(cancel = true, markEnded = false)
-            arm(engine, upcoming)
+            arm(engine, timeline)
         }
-        val p = plan ?: return
-        if (upcoming == null) {
-            // Handover just flipped to B: complete and promote B's cover. If the plan was dropped
-            // while still on A (e.g. a seek past it), cancel without blocking a later re-arm.
-            if (currentId == p.inTrackId && mixing) end(cancel = false)
-            else end(cancel = true, markEnded = false)
+        val t = shown ?: return
+        if (heard == null) return
+        if (timeline?.id != t.id) {
+            // The engine let go of this mix. Past the takeover the cover has already landed on B
+            // and only the glow is left to finish; before it, the mix never reached the listener.
+            end(cancel = !landed, markEnded = landed)
             return
         }
-        val startSec = p.startMs / 1000.0
-        val endSec = p.endMs.coerceAtLeast(1_000L) / 1000.0
-        val position = engine.currentPosition
-        val mixSec = when (currentId) {
-            p.outTrackId -> (position - p.exitMs) / 1000.0
-            p.inTrackId -> (p.endMs + (position - p.handoverTrackMs)) / 1000.0
-            else -> {
-                // Skipped, seeked to another track or the queue changed under the pair.
-                end(cancel = true, markEnded = false)
-                return
-            }
-        }
+        val sec = (heard - t.firstIn) / RATE
+        val takeoverSec = ((t.takeover - t.firstIn) / RATE).coerceAtLeast(0.0)
+        val endSec = ((t.outSilent - t.firstIn) / RATE).coerceAtLeast(takeoverSec)
         when {
-            mixSec < startSec -> if (mixing) end(cancel = true, markEnded = false) // seeked back before B enters
-            mixSec >= endSec -> end(cancel = !mixing, markEnded = true)
+            sec < 0.0 -> if (mixing) end(cancel = true, markEnded = false) // sought back before B enters
+            sec >= endSec && landed -> end(cancel = false, markEnded = true)
             else -> {
                 if (!mixing) {
                     mixing = true
-                    AutoMixVisualFeed.start(generation, audioSeconds = mixSec)
+                    AutoMixVisualFeed.start(generation, audioSeconds = sec)
                     AppSettings.smartMixInProgress.value = true
                 }
-                if (!swapped && mixSec >= swapSeconds(p, startSec, endSec)) {
-                    swapped = true
-                    AutoMixVisualFeed.swap(generation, mixSec, endSec)
+                if (!landed) {
+                    // The dissolve runs into the takeover: it starts early enough to finish there.
+                    val swapAt = (takeoverSec - AutoMixArtworkTuning.START_LAG_AFTER_SWAP -
+                        AutoMixArtworkTuning.WINDOW_SECONDS).coerceAtLeast(0.0)
+                    if (!swapped && sec >= swapAt) {
+                        swapped = true
+                        AutoMixVisualFeed.swap(generation, sec, takeoverSec)
+                    }
+                    AutoMixVisualFeed.advance(generation, sec, takeoverSec)
+                    if (sec >= takeoverSec) {
+                        landed = true
+                        if (!swapped) AutoMixVisualFeed.swap(generation, sec, takeoverSec)
+                        swapped = true
+                        AutoMixVisualFeed.complete(generation)
+                    }
                 }
-                AutoMixVisualFeed.advance(generation, mixSec, endSec)
-                publishBlend(p, mixSec - startSec, engine.isPlaying)
+                publishBlend(t, sec, engine.isPlaying)
+                if (sec >= endSec) end(cancel = false, markEnded = true)
             }
         }
     }
@@ -119,11 +99,12 @@ internal class EngineMixVisuals(private val prefetchIncoming: (androidx.media3.c
     /** The engine handed back to ExoPlayer or AutoMix stopped: let go of everything this published. */
     fun clear() = end(cancel = true, markEnded = false)
 
-    private fun arm(engine: EnginePlayer, p: Window) {
+    private fun arm(engine: EnginePlayer, t: EnginePlayer.MixTimeline) {
         val from = trackAt(engine, engine.currentMediaItemIndex) ?: return
         val nextIndex = engine.nextMediaItemIndex.takeIf { it != C.INDEX_UNSET } ?: return
-        val to = trackAt(engine, nextIndex)?.takeIf { it.identity.mediaId == p.inTrackId } ?: return
-        plan = p
+        val to = trackAt(engine, nextIndex)?.takeIf { it.identity.mediaId == t.inId } ?: return
+        shown = t
+        landed = false
         generation = AutoMixVisualFeed.arm(from, to)
         // The feed is ARMED now, which is what the artwork prefetch waits for.
         prefetchIncoming(engine.getMediaItemAt(nextIndex))
@@ -131,31 +112,32 @@ internal class EngineMixVisuals(private val prefetchIncoming: (androidx.media3.c
 
     /** True while a mix is on screen or about to start: the tick should run at fade rate, not idle rate. */
     fun wantsFastTick(engine: EnginePlayer): Boolean {
-        val p = plan ?: return false
+        val t = shown ?: return false
         if (mixing) return true
-        return engine.currentMediaItem?.mediaId == p.outTrackId &&
-            (p.exitMs + p.startMs - engine.currentPosition) in 0..1_500
+        val heard = engine.heardFrame ?: return false
+        return (t.firstIn - heard) in 0L..(RATE * 1.5).toLong()
     }
 
-    private fun end(cancel: Boolean, markEnded: Boolean = true) {
-        val p = plan
-        if (p == null && !mixing) return
-        if (cancel) AutoMixVisualFeed.cancel(generation) else AutoMixVisualFeed.complete(generation)
+    private fun end(cancel: Boolean, markEnded: Boolean) {
+        val t = shown
+        if (t == null && !mixing) return
+        if (cancel) AutoMixVisualFeed.cancel(generation) else if (!landed) AutoMixVisualFeed.complete(generation)
         if (mixing) {
             AppSettings.smartMixInProgress.value = false
             AppSettings.smartMixBlend.value = null
         }
-        if (markEnded) endedPlanId = p?.id
-        plan = null
+        if (markEnded) endedId = t?.id
+        shown = null
         generation = null
         mixing = false
         swapped = false
+        landed = false
         blend = null
     }
 
-    /** The beat the glow pulses on: the plan's bar, four beats to it, counted from B's audible entry. */
-    private fun publishBlend(p: Window, mixSec: Double, playing: Boolean) {
-        val beatMs = (p.barMs / 4.0).toFloat().takeIf { it > 0f } ?: 0f
+    /** The beat the glow pulses on: the pair's bar, four beats to it, counted from B's first sound. */
+    private fun publishBlend(t: EnginePlayer.MixTimeline, mixSec: Double, playing: Boolean) {
+        val beatMs = (t.barMs / 4.0).toFloat().takeIf { it > 0f } ?: 0f
         val anchor = System.nanoTime() - (mixSec * 1e9).toLong()
         val last = blend
         val drifted = last == null || last.playing != playing || last.beatMs != beatMs ||
@@ -164,11 +146,6 @@ internal class EngineMixVisuals(private val prefetchIncoming: (androidx.media3.c
         val next = MixBlend(beatMs = beatMs, beatAnchorNanos = anchor, playing = playing)
         blend = next
         AppSettings.smartMixBlend.value = next
-    }
-
-    private fun swapSeconds(p: Window, startSec: Double, endSec: Double): Double {
-        val swap = (p.swapMs - p.exitMs) / 1000.0
-        return if (swap > startSec && swap < endSec) swap else (startSec + endSec) / 2.0
     }
 
     private fun trackAt(engine: EnginePlayer, index: Int): AutoMixVisualTrack? {
@@ -189,5 +166,7 @@ internal class EngineMixVisuals(private val prefetchIncoming: (androidx.media3.c
     private companion object {
         /** A tick's own jitter; a real seek or stall moves the anchor much further. */
         const val DRIFT_NANOS = 40_000_000L
+        /** The engine's fixed rate: frames per second on [EnginePlayer.MixTimeline]'s axis. */
+        const val RATE = 48_000.0
     }
 }

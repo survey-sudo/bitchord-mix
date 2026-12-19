@@ -530,6 +530,7 @@ class Renderer {
   void reset();
 
   Deck& deck(int index) { return decks_[index]; }
+  const Deck& deck(int index) const { return decks_[index]; }
   int sampleRate() const { return sampleRate_; }
 
   /** [high] selects Signalsmith's default preset; otherwise the cheaper one. Call before [prepare]. */

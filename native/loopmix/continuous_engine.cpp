@@ -320,6 +320,14 @@ void ContinuousEngine::applyCommands() {
           armedScript_->originEngineFrame = newOrigin;
           armedScript_->horizonEngineFrame = newHorizon;
           armedScript_->endEngineFrame = newOrigin + armedScript_->handoverMixFrame;
+          // The script's moments moved with it: the player reads them from this event, not from a plan.
+          EngineEvent moments{EngineEvent::Type::SCRIPT_TIMELINE, engineFrame_, armedScript_->generation,
+                armedScript_->scriptId, tapeId(armedScript_->outTape.get()), tapeId(armedScript_->inTape.get()),
+                "", false, {}};
+          moments.origin = newOrigin;
+          moments.horizon = armedScript_->handoverMixFrame;
+          moments.timeline = armedScript_->timeline;
+          emit(moments);
         } else {
           armedScript_ = nullptr; release(armedOwner_); armedOwner_ = nullptr;
         }
@@ -346,6 +354,8 @@ void ContinuousEngine::applyCommands() {
           engineFrame_, command.generation, "", tapeId(cur.tape), tapeId(standby.tape), refused ? refused : "", false, {}};
       event.origin = command.frame; event.horizon = command.length;
       event.inSourceFrame = standby.sourceFrame;
+      // The engine frame the fade starts on: a solo deck advances one source frame per engine frame.
+      event.firstAudibleChange = refused ? 0 : engineFrame_ + (command.frame - cur.sourceFrame);
       if (!refused) {
         fallbackStart_ = command.frame; fallbackLength_ = command.length;
         fallbackGeneration_ = command.generation; fallbackRunning_ = false;
@@ -384,6 +394,12 @@ void ContinuousEngine::applyCommands() {
         event.origin = script->originEngineFrame; event.horizon = script->horizonEngineFrame;
         event.firstAudibleChange = script->originEngineFrame;
         emit(event);
+        EngineEvent moments{EngineEvent::Type::SCRIPT_TIMELINE, engineFrame_, script->generation, script->scriptId,
+              tapeId(script->outTape.get()), tapeId(script->inTape.get()), "", false, {}};
+        moments.origin = script->originEngineFrame;
+        moments.horizon = script->handoverMixFrame;
+        moments.timeline = script->timeline;
+        emit(moments);
       }
     }
   }
@@ -446,8 +462,55 @@ std::shared_ptr<PreparedScript> prepareContinuousScript(std::unique_ptr<Renderer
       script->primedHead.assign(prime.begin() + int(-frame) * 2, prime.end());
     }
   }
+  script->timeline = readScriptTimeline(*renderer, script->handoverMixFrame, rate);
   script->outTape = std::move(out); script->inTape = std::move(in); script->renderer = std::move(renderer);
   return script;
+}
+
+namespace {
+// How much of a deck reaches the mix at [time]: its fader, its level and, on a club bus with
+// band lanes, the mean power of its four LR4 bands. Not loudness, ownership: who the ear follows.
+float deckPresence(const Deck& deck, double time) {
+  if (time >= deck.stopAt) return 0.f;
+  const float fader = deck.gain.empty() ? 1.f : deck.gain.at(time);
+  float bands = 1.f;
+  if (deck.dynamicLr4) {
+    float power = 0.f;
+    for (const auto& band : deck.lr4Gain) {
+      const float g = band.empty() ? 1.f : band.clubGainAt(time);
+      power += g * g;
+    }
+    bands = std::sqrt(power / float(deck.lr4Gain.size()));
+  }
+  return std::max(0.f, fader) * deck.level * bands;
+}
+}  // namespace
+
+ScriptTimeline readScriptTimeline(const Renderer& renderer, int64_t handoverMixFrame, int sampleRate) {
+  ScriptTimeline timeline;
+  if (sampleRate <= 0 || handoverMixFrame <= 0) return timeline;
+  const auto& out = renderer.deck(0);
+  const auto& in = renderer.deck(1);
+  const int64_t step = std::max<int64_t>(1, sampleRate / 200);  // 5 ms
+  for (int64_t frame = 0; frame <= handoverMixFrame; frame += step) {
+    const double time = double(frame) / sampleRate;
+    const float a = deckPresence(out, time), b = deckPresence(in, time);
+    if (timeline.firstIn < 0 && b > 1.e-4f) timeline.firstIn = frame;
+    if (timeline.firstIn >= 0 && timeline.takeover < 0 && b > 1.e-4f && b >= a) {
+      timeline.takeover = frame;
+      timeline.takeoverInSource = int64_t(std::llround(
+          in.trackSecondsAt(in.playbackPosition(double(frame)), sampleRate) * sampleRate));
+    }
+    if (timeline.takeover >= 0 && a < 1.e-3f) { timeline.outSilent = frame; break; }
+  }
+  // A script whose A never drops below B hands over at its end: that is where B takes the room.
+  if (timeline.takeover < 0) {
+    timeline.takeover = handoverMixFrame;
+    timeline.takeoverInSource = int64_t(std::llround(
+        in.trackSecondsAt(in.playbackPosition(double(handoverMixFrame)), sampleRate) * sampleRate));
+  }
+  if (timeline.outSilent < 0) timeline.outSilent = handoverMixFrame;
+  return timeline;
 }
 
 namespace {
