@@ -1539,7 +1539,12 @@ void acousticLandingScopeAndAlignedSources(int rate) {
   config.deckBAutoTrimDb = -.5f;
   config.postHandoverTrimGlideSec = 2;
   assert(renderer.setVc108Rack(config));
+  // Mirror LoopMixSession.kt:1273, which arms IN's handover fadeOutAt before probing.
+  renderer.deck(1).runOn = true;
+  const double handoverFadeAt = renderer.deck(1).releasedPositionOf(2.0, rate);
+  renderer.deck(1).fadeOutAt.store(handoverFadeAt, std::memory_order_relaxed);
   const auto windows = renderer.renderAcousticProbe(0, rate);
+  assert(renderer.deck(1).fadeOutAt.load(std::memory_order_relaxed) == handoverFadeAt);
   auto at = [&](int flag, int tenth) -> const AcousticProbeWindow& {
     const auto found = std::find_if(windows.begin(), windows.end(), [&](const auto& window) {
       return window.contextFlag == flag && window.startFrame == int64_t(tenth) * (rate / 10);
