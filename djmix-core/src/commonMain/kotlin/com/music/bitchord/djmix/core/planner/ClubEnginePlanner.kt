@@ -1218,7 +1218,7 @@ internal object ClubEnginePlanner {
             // Freeze source/event identity as well as a wall-clock timestamp.
             // Final render geometry can then prove that it plays the chosen
             // musical event, including native-rate/open-format arrivals.
-            val eventPlan = MusicalEventAlignment.freeze(snapIncomingLanding(plan, incoming, swap.toDouble()), out, incoming)
+            val eventPlan = MusicalEventAlignment.freeze(plan, out, incoming)
             val safePlan = if (roll || move.technique == DjTechnique.HARMONIC_RISER) {
                 val curves = ClubEngineCurves(eventPlan, localMove)
                 val startMs = eventPlan.outgoingRhythmAt(curves.rollStart * 1000.0)
