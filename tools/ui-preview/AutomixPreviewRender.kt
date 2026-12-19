@@ -28,6 +28,10 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.sin
 import kotlin.test.Test
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.fillMaxSize
+
+private fun androidx.compose.ui.Modifier.fillMaxSizeCompat() = this.fillMaxSize()
 
 /**
  * Design preview only, not a test of behaviour: draws the AutoMix mix view with
@@ -79,16 +83,33 @@ class AutomixPreviewRender {
             val registry = LifecycleRegistry.createUnsafe(this).apply { currentState = Lifecycle.State.RESUMED }
             override val lifecycle: Lifecycle get() = registry
         }
-        val scene = ImageComposeScene(width = 1080, height = 2400, density = Density(2.625f)) {
+        val scene = ImageComposeScene(
+            width = 1080, height = 2400, density = Density(2.625f),
+            coroutineContext = kotlinx.coroutines.Dispatchers.Unconfined,
+        ) {
             CompositionLocalProvider(LocalLifecycleOwner provides owner) {
-                MaterialTheme(colorScheme = darkColorScheme()) { content() }
+                MaterialTheme(colorScheme = darkColorScheme()) {
+                    androidx.compose.foundation.layout.Box(
+                        androidx.compose.ui.Modifier.fillMaxSizeCompat()
+                            .then(androidx.compose.ui.Modifier.background(androidx.compose.ui.graphics.Color(0xFF15161A))),
+                    ) { content() }
+                }
             }
         }
         try {
             var frame = 0L
-            repeat(12) { scene.render(frame); frame += 100_000_000L }
+            repeat(30) {
+                androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+                scene.render(frame)
+                Thread.sleep(30)
+                frame += 50_000_000L
+            }
+            androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
             val image = scene.render(frame)
             file.writeBytes(image.encodeToData(EncodedImageFormat.PNG)!!.bytes)
+        } catch (t: Throwable) {
+            File(file.parentFile, file.nameWithoutExtension + "-error.txt").writeText(t.stackTraceToString())
+            throw t
         } finally {
             scene.close()
         }
