@@ -159,11 +159,9 @@ internal object MaestroJointRanker {
                 if (outVocState == SignalEvidenceState.OBSERVED_ACTIVE || inVocState == SignalEvidenceState.OBSERVED_ACTIVE) {
                     anyVocalActive = true
                 }
-                // Two voices only fight when both are up front: a voice held 6 dB or more under the
-                // other is a bed (how a long blend marries two songs), not a clash.
                 if (outVocState == SignalEvidenceState.OBSERVED_ACTIVE &&
                     inVocState == SignalEvidenceState.OBSERVED_ACTIVE &&
-                    outMid > 0.25 && inMid > 0.25 && minOf(outMid, inMid) >= 0.5 * maxOf(outMid, inMid)
+                    outMid > 0.25 && inMid > 0.25
                 ) {
                     dualVocalClashSec += dtSec
                     if (outLyric && inLyric) audibleLyricClash = true
@@ -744,8 +742,9 @@ internal object MaestroJointRanker {
         val bias = .055 * (2 * setting - 1)
         return when (move) {
             // The long blend is the floor every pair gets; energy makes peak moves bolder, it never
-            // turns the floor into a penalty, and a second blend in a row is not a repeat trick.
-            DjTechnique.PHRASE_BLEND -> .060 - .030 * setting
+            // turns the floor into a penalty, and a second blend in a row is not a repeat trick
+            // (recipe rotation handles variety). Fork A's slope: at Festival an earned peak still wins.
+            DjTechnique.PHRASE_BLEND -> .055 - .035 * setting
             DjTechnique.VELVET_BLEND, DjTechnique.LR4_BASS_SWAP, DjTechnique.MUFFLE_FILTER_OPEN,
             DjTechnique.LOOP_EXTEND_RIDE, DjTechnique.HOOK_INTERPOLATION_TEASE,
             DjTechnique.BASS_TRADE -> -bias * .8
