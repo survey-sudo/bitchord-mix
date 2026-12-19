@@ -3,6 +3,29 @@
 One short section per build (Part B11.3). Install with `adb install -r`
 only — never uninstall, never clear data. versionCode only goes up.
 
+## 1.10.1-mix+63 (vc158 / AE 4)
+
+AE 4 is the continuous engine (one player for every AutoMix, since vc140) with
+the vc150 to vc157 work merged into one line.
+
+- **No more "A to its end, then B".** Every pair gets a safety-net crossfade
+  over A's last four bars the moment B is loaded. A planned mix always replaces
+  it; it only sounds when the planned mix failed to arm. Each miss now says why
+  in the flag report (ENGINE_ATTEMPT_MISSED why=..., FALLBACK_* events).
+- **The player shows the real mix.** "Mixing", the beat glow and the cover
+  dissolve follow what the engine actually plays, B's cover is prepared in
+  time, and the dissolve ticks at fade rate.
+- **One planner.** The two vc156 forks are merged: phrase-anchored B landings
+  with a residual snap, one measured blend credit, one variety policy, one
+  key-clash curve (drums-only lead with stems; A's harmony leaves within a
+  beat when dry). B's opening window holds under soft admission.
+- **vc150 to vc155 playback fixes** (cold launch, seek bar window, streamed
+  lengths, unmatched-tempo arrivals, stability) and the vc157 AutoMix screens.
+- Not in this build, for their own auditions: the straight-blend loudness
+  hold, the unmatched muffle one-beat landing, C2 dub echo, P6b, P7, R9, and
+  the Festival hard echo-out refusal (PR #1). Upstream BitChord 1.11.1 is a
+  separate sync.
+
 ## 1.10-djmix53 (vc95 / AE 3.0.0)
 
 The AE3 baseline: automix rebuilt around one decision-maker, an honest
