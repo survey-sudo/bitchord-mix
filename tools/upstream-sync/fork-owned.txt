@@ -62,6 +62,13 @@ native/stretch
 native/third_party
 app/src/main/cpp
 
+# --- AutoMix on the player screen (fork-only; upstream player files call them only at FORK-HOOK lines,
+#     see docs/AUTOMIX_UI_HOOKS.md) ---
+app/src/main/java/com/music/bitchord/playback/engine
+sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/player/AutomixPlayerViews.kt
+sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/player/AutomixMotion.kt
+sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/player/AutomixUiFormatting.kt
+
 # --- fork-only tooling, docs, assets ---
 app/src/main/assets/scnet.int8.onnx
 app/src/main/assets/licenses

@@ -17,7 +17,7 @@ proguard-npu|app/proguard-rules.pro|1
 crash-handler|app/src/main/java/com/music/bitchord/BitChordApplication.kt|1
 official-import|app/src/main/java/com/music/bitchord/MainActivity.kt|1
 official-import|app/src/main/java/com/music/bitchord/ui/onboarding/OnboardingScreen.kt|1
-player-status|sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/player/PlayerControls.kt|1
+player-status|sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/player/PlayerControls.kt|2
 player-status|sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/player/MixViewPopup.kt|1
 player-status|sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/player/PlayerHost.kt|1
 player-status|app/src/main/java/com/music/bitchord/ui/player/AndroidPlayerHost.kt|1
