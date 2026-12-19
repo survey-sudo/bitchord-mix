@@ -1182,8 +1182,6 @@ internal class EnginePlayer(
                 }
             }
 
-            }
-
             "HANDOVER", "GAPLESS_BOUNDARY", "QUEUE_ENDED" -> boundary = v
         }
     }
