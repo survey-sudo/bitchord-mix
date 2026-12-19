@@ -32,3 +32,12 @@ tasks.register<JavaExec>("lintRecipes") {
     mainClass.set("com.music.bitchord.djmix.core.recipes.cli.RecipeLintMainKt")
     args("--all")
 }
+
+// A failing assertion's own message (e.g. which recipes won) belongs in the CI log, not only in the report.
+tasks.withType<Test>().configureEach {
+    testLogging {
+        events("failed")
+        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+        showStackTraces = false
+    }
+}
