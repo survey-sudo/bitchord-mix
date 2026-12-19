@@ -1634,7 +1634,18 @@ std::vector<AcousticProbeWindow> Renderer::renderAcousticProbe(int64_t startFram
   const int64_t contextFrames = std::llround(3.2 * sampleRate_);
   // Probe time zero is the mix boundary, not the beginning of the source.
   // Negative context windows read the decoded outgoing pre-roll below.
-  const auto resetProbe = [this](bool*) { probeActive_ = false; reset(); };
+  // In live playback setFadeOut(IN, handoverTrackSec) retires the native deck
+  // once the external player takes over. The probe has no external player and
+  // extends past handover to measure recovery and the first solo bar.
+  const bool suspendInHandoverFade =
+      vc108Config_.unified && vc108Config_.handoverFrame >= 0 && decks_[1].runOn;
+  const double savedInFadeOut = suspendInHandoverFade
+      ? decks_[1].fadeOutAt.exchange(-1.0, std::memory_order_relaxed) : -1.0;
+  const auto resetProbe = [this, suspendInHandoverFade, savedInFadeOut](bool*) {
+    if (suspendInHandoverFade) decks_[1].fadeOutAt.store(savedInFadeOut, std::memory_order_relaxed);
+    probeActive_ = false;
+    reset();
+  };
   std::unique_ptr<bool, decltype(resetProbe)> scope(&probeActive_, resetProbe);
   probeActive_ = true;
   prepare();
