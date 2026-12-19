@@ -183,8 +183,10 @@ internal class EnginePlayer(
     @Volatile private var generation = 0L
     private var afterDryArm: (() -> Unit)? = null
     private var pendingStemMix: PreparedPair? = null
+    private var pendingStemClock: Pair<Long, Long>? = null
     /** A re-plan on whole-track analysis awaiting its SCRIPT_ARMED receipt, with the analysis it was built on. */
     private var pendingReplan: Pair<PreparedPair, Pair<String, String>>? = null
+    private var pendingReplanClock: Pair<Long, Long>? = null
     /** The analysis quality (out, in) [anchor] was planned on. */
     private var plannedQuality: Pair<String, String>? = null
     private var replanGeneration = -1L
@@ -240,6 +242,12 @@ internal class EnginePlayer(
      * frozen plan the engine will play. Null between a handover and the next plan. Main thread.
      */
     internal val upcomingMix: TransitionPlanV1? get() = anchor?.takeIf { armed || committed }
+    /** Actual native handover axis for the armed mix (mix-axis end ms and B-track frame ms). Main thread. */
+    internal data class MixClock(val plan: TransitionPlanV1, val handoverMs: Long, val handoverTrackMs: Long)
+    internal val upcomingMixClock: MixClock? get() = anchor?.takeIf { armed || committed }?.let {
+        val (hMs, hTrackMs) = armedClock ?: (it.overlapDurationMs to (it.frozenEntryMs + it.overlapDurationMs))
+        MixClock(it, maxOf(it.overlapDurationMs, hMs), hTrackMs)
+    }
 
     /** The safety-net fade the native engine holds for this pair (see [fallbackFadeFor]), shown as a
      * mix only while no planned mix is armed; null otherwise. Main thread. */
@@ -250,6 +258,7 @@ internal class EnginePlayer(
     private var seekAssets: EngineSeekAssets? = null
     private var attempt = EngineStep.UPGRADE
     private var anchor: TransitionPlanV1? = null
+    private var armedClock: Pair<Long, Long>? = null
     /** The last mix that handed over (plan, generation, output frame) while its audio can still be in the capture ring. */
     private var handedOver: Triple<String, Long, Long>? = null
     private var boundary: LongArray? = null
@@ -437,6 +446,7 @@ internal class EnginePlayer(
                 armed = false
                 preparing = false
                 anchor = null
+                armedClock = null
                 seekAssets = null
                 if (out != null) scope.launch(serial) { NativeEngine.withdraw(out.handle, old, clearNext = true) }
                 invalidateState()
@@ -549,6 +559,7 @@ internal class EnginePlayer(
         armed = false
         preparing = false
         anchor = null
+        armedClock = null
         handedOver = null
         entryFrame = 0L
         active = null
@@ -713,6 +724,7 @@ internal class EnginePlayer(
         armed = false
         preparing = false
         anchor = null
+        armedClock = null
         attempt = EngineStep.UPGRADE
         val out = output ?: return
         staging = scope.launch {
@@ -809,11 +821,12 @@ internal class EnginePlayer(
             var nextAssets: EngineSeekAssets? = null
             var dryPair: PreparedPair? = null
             var reused = false
-            val (step, selected) = withContext(Dispatchers.Default) {
+            val (step, selected, sentClock) = withContext(Dispatchers.Default) {
                 var current = initial
                 var target = seed
                 var retry = reuse
                 var liveRequest = request
+                var clock: Pair<Long, Long>? = null
                 while (gen == generation && current != EngineStep.GAPLESS) {
                     val started = SystemClock.elapsedRealtime()
                     var frozen: PreparedPair? = null
@@ -846,6 +859,7 @@ internal class EnginePlayer(
                                     gen, origin, session.handoverMixSec, session.handoverTrack, a.path, b.path, loudness(a.id), loudness(b.id))
                             }
                             if (sent && gen == generation) {
+                                clock = Math.round(session.handoverMixSec * 1000.0) to Math.round(session.handoverTrack * 1000.0)
                                 reused = cached != null
                                 if (reused && target?.isFloor == true) current = EngineStep.FLOOR
                                 // A user seek resets terminal continuity. Never carry a placement
@@ -875,12 +889,13 @@ internal class EnginePlayer(
                     }
                     current = MixMachine.engineStep(true, null, current)
                 }
-                current to target
+                Triple(current, target, clock)
             }
             if (gen != generation) return@launch
             seekAssets = nextAssets.takeUnless { committed }
             if (reused) log("SEEK_REBUILT", "plan=${selected?.planId}")
             anchor = selected
+            armedClock = sentClock
             plannedQuality = planned.takeIf { selected != null }
             attempt = step
             preparing = false
@@ -976,6 +991,7 @@ internal class EnginePlayer(
                             // Install the receipt before submitting: the render thread may acknowledge first.
                             val pending = pair to now
                             pendingReplan = pending
+                            pendingReplanClock = Math.round(session.handoverMixSec * 1000.0) to Math.round(session.handoverTrack * 1000.0)
                             val sent = withContext(serial) submit@{
                                 if (expired() || !matchesAnalysis(a) || !matchesAnalysis(b) ||
                                     b.needsCanonicalRestage(analyzer::hasCanonicalTapeSource)) return@submit false
@@ -983,7 +999,7 @@ internal class EnginePlayer(
                                 renderer != 0L && NativeEngine.arm(out.handle, renderer, plan.planId, gen, origin,
                                     session.handoverMixSec, session.handoverTrack, a.path, b.path, loudness(a.id), loudness(b.id))
                             }
-                            if (!sent && pendingReplan === pending) pendingReplan = null
+                            if (!sent && pendingReplan === pending) { pendingReplan = null; pendingReplanClock = null }
                             if (sent) null else "arm"
                         }
                     } finally { session.close() }
@@ -1044,6 +1060,7 @@ internal class EnginePlayer(
                             // Install the receipt before submitting: the render thread may acknowledge
                             // the swap before the control coroutine resumes. Never withdraw the dry slot.
                             pendingStemMix = pair
+                            pendingStemClock = Math.round(session.handoverMixSec * 1000.0) to Math.round(session.handoverTrack * 1000.0)
                             val sent = withContext(serial) submit@{
                                 if (expired() || out.source / 48 >= deadline || !matchesAnalysis(a) || !matchesAnalysis(b) ||
                                     b.needsCanonicalRestage(analyzer::hasCanonicalTapeSource)) return@submit false
@@ -1051,7 +1068,7 @@ internal class EnginePlayer(
                                 renderer != 0L && NativeEngine.arm(out.handle, renderer, plan.planId, gen, origin,
                                     session.handoverMixSec, session.handoverTrack, a.path, b.path, loudness(a.id), loudness(b.id))
                             }
-                            if (!sent && pendingStemMix === pair) pendingStemMix = null
+                            if (!sent && pendingStemMix === pair) { pendingStemMix = null; pendingStemClock = null }
                         }
                     } finally { session.close() }
                 }
@@ -1067,9 +1084,12 @@ internal class EnginePlayer(
         val name = NAMES[v[0].toInt()]
         if (v[2] == generation && (name == "SCRIPT_ARMED" || name == "SWAP_REFUSED")) {
             pendingReplan?.takeIf { it.first.transitionPlanV1?.planId == info.substringBefore('|') }?.let { (pair, quality) ->
+                val clock = pendingReplanClock
                 pendingReplan = null
+                pendingReplanClock = null
                 if (name == "SCRIPT_ARMED") {
                     anchor = pair.transitionPlanV1
+                    armedClock = clock
                     plannedQuality = quality
                     dryVariant = false
                     seekAssets = null
@@ -1078,9 +1098,12 @@ internal class EnginePlayer(
                 }
             }
             pendingStemMix?.takeIf { it.transitionPlanV1?.planId == info.substringBefore('|') }?.let { pair ->
+                val clock = pendingStemClock
                 pendingStemMix = null
+                pendingStemClock = null
                 if (name == "SCRIPT_ARMED") {
                     anchor = pair.transitionPlanV1
+                    armedClock = clock
                     dryVariant = false
                     seekAssets = null
                     controller.enginePreparer()?.retainEngineMix(pair)
@@ -1111,7 +1134,7 @@ internal class EnginePlayer(
                 attempt = MixMachine.engineStep(true, null, attempt)
                 plan()
             }
-            "SCRIPT_COMMITTED" -> if (v[2] == generation) { committed = true; seekAssets = null; pendingStemMix = null; pendingReplan = null }
+            "SCRIPT_COMMITTED" -> if (v[2] == generation) { committed = true; seekAssets = null; pendingStemMix = null; pendingStemClock = null; pendingReplan = null; pendingReplanClock = null }
             "FALLBACK_ARMED" -> if (v[2] == generation) {
                 val a = active
                 val b = incoming
@@ -1306,6 +1329,7 @@ internal class EnginePlayer(
                 armed = false
                 preparing = false
                 anchor = null
+                armedClock = null
                 seekAssets = null
                 attempt = EngineStep.UPGRADE
                 log("USER_SEEK", "source=$frame keptArmed=false replan=true")
