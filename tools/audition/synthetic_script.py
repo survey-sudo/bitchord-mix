@@ -45,6 +45,16 @@ FX = {
 }
 
 
+def fixture_geometry(pair: dict, recipe: dict) -> tuple[float, float, float, bool]:
+    """Place the authored bass/drop swap on the fixture's independently generated A grid."""
+    fade = float(pair.get("fadeSec", 4.0))
+    drop = bool(recipe["placementPrefs"].get("preferDropEntry", False)
+                or recipe["placementPrefs"].get("swapRule", "").startswith("DROP"))
+    swap = fade if drop else fade / 2
+    start = max(0.0, float(pair["exitSec"]) - swap)
+    return start, fade, swap, drop
+
+
 def build_fixture_script(pair: dict, requested: str, auto_picks: dict, rate_in: float) -> dict:
     if not pair.get("synthetic"):
         raise ValueError("Python fixture compilation requires synthetic=true; use a canonical JVM export for real audio")
@@ -52,12 +62,23 @@ def build_fixture_script(pair: dict, requested: str, auto_picks: dict, rate_in: 
     if not pair.get("outF32") or not pair.get("inF32"):
         raise ValueError("Synthetic script export requires raw f32 PCM; decode WAVs before rendering")
     bar = 240.0 / pair["bpmOut"]
-    fade = float(pair.get("fadeSec", 4.0))
-    start = max(0.0, pair["exitSec"] - fade / 2)
-    drop = recipe["placementPrefs"].get("preferDropEntry", False) or recipe["placementPrefs"].get("swapRule", "").startswith("DROP")
-    swap = fade if drop else fade / 2
+    start, fade, swap, drop = fixture_geometry(pair, recipe)
+    # Keep B's original entry source sample and native tempo where beatmatching is
+    # disallowed. Cue B on an integer number of its own beats before A's fixed swap:
+    # starting both at time zero in a 105→128 passage does not align their arrivals.
+    # Synths have grid origin zero; non-zero source entries are handled explicitly.
+    entry = float(pair.get("entrySec", 0.0))
+    source_beat = 60.0 / pair["bpmIn"]
+    if abs(pair["bpmIn"] * rate_in - pair["bpmOut"]) > 1e-5:
+        beat_n = math.floor((entry + swap * rate_in) / source_beat + 1e-9)
+        source_at_swap = beat_n * source_beat
+        delay = (swap - (source_at_swap - entry) / rate_in
+                 if source_at_swap >= entry else 0.0)
+    else:
+        delay = 0.0
+    cue_start = start + max(0.0, delay)
     stop = fade + 0.2
-    ctx = lint.Context(fade, swap, 0.0, stop, bar)
+    ctx = lint.Context(fade, swap, cue_start - start, stop, bar)
     missing = frozenset(pair.get("missingCapabilities", []))
     # Synthetic tracks carry no separated stems. Exercise the same ID's EQ variant.
     lanes, _ = lint.compile_lanes(recipe, "noStemSteps", ctx, missing)
@@ -119,10 +140,9 @@ def build_fixture_script(pair: dict, requested: str, auto_picks: dict, rate_in: 
 
     release = start + fade
     out_stop = min(pair["outDurationSec"], start + stop)
-    entry = float(pair.get("entrySec", 0.0))
     # Source at the handover, and the host-derived cue that reaches it across the blend.
-    handover_track = entry + fade * rate_in
-    incoming_start_track = max(0.0, handover_track - fade)
+    handover_track = entry + (release - cue_start) * rate_in
+    incoming_start_track = max(0.0, handover_track - (release - cue_start))
     # The inbound deck must still be running through the 25 ms physical fade after handover.
     in_stop = release + 0.025
     regions, setups = {}, {}
@@ -134,9 +154,9 @@ def build_fixture_script(pair: dict, requested: str, auto_picks: dict, rate_in: 
             # a non-zero blend start is a held cue, and the last knot is the handover.
             handover_frame = release * SR
             entry_frame = entry * SR
-            advanced = entry_frame + fade * rate_in * SR
-            if start > 0.0 and start * SR < handover_frame:
-                knot_frames = [0.0, start * SR, handover_frame]
+            advanced = handover_track * SR
+            if cue_start > 0.0 and cue_start * SR < handover_frame:
+                knot_frames = [0.0, cue_start * SR, handover_frame]
                 knot_positions = [entry_frame, entry_frame, advanced]
             else:
                 knot_frames = [0.0, handover_frame]
@@ -162,11 +182,11 @@ def build_fixture_script(pair: dict, requested: str, auto_picks: dict, rate_in: 
         loop_end = min(round(pair["exitSec"] * SR), setups["out"]["frameCount"])
         setups["out"].update(loopStartFrame=max(0, loop_end - round(fx["loop"]["bars"] * bar * SR)),
                              loopEndFrame=loop_end, releaseAtFrame=release * SR)
-    return {"schema": 1, "planId": f"synthetic-{pair['pairId']}-{rid}", "generation": 1,
+    return {"schema": 1, "standaloneAudition": True, "planId": f"synthetic-{pair['pairId']}-{rid}", "generation": 1,
             "sampleRateHz": SR, "outRegion": regions["out"], "inRegion": regions["in"],
             "knots": [], "loopBounds": None, "renderGeometry": {
                 "out": setups["out"], "inbound": setups["in"], "handoverMixSec": release,
-                "handoverTrackSec": handover_track, "incomingStartMixSec": start,
+                "handoverTrackSec": handover_track, "incomingStartMixSec": cue_start,
                 "incomingStartTrackSec": incoming_start_track, "highQuality": True},
             "envelopes": envelopes, "fxParams": fx, "stems": [],
             "loudness": {"enabled": True, "targetLufs": -14.0, "truePeakLimiter": True,

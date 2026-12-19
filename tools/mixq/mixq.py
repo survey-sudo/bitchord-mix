@@ -403,6 +403,7 @@ def beat_phase_error_ms(
     period_before: float,
     swap_sec: float,
     period_after: float,
+    player_clock: tuple[float, float] | None = None,
 ) -> tuple[float, float]:
     """Phase error (ms) of the measured beat trains across ``swap_sec``.
 
@@ -438,7 +439,7 @@ def beat_phase_error_ms(
             if abs(med_w) <= 20.0 and mad_w <= 4.0:
                 anchor_ms = med_w
 
-    def side_stats(times: np.ndarray, period: float) -> tuple[float, float] | None:
+    def side_stats(times: np.ndarray, period: float, native_clock=None) -> tuple[float, float] | None:
         if times.size == 0:
             return None
         sel = None
@@ -452,13 +453,33 @@ def beat_phase_error_ms(
                 return None
             order = np.argsort(np.abs(times - swap_sec))
             sel = np.sort(times[order[: min(6, times.size)]])
-        ms = np.abs(wrap_signed(sel, period, anchor_ms))
+        if native_clock is None:
+            ms = np.abs(wrap_signed(sel, period, anchor_ms))
+        else:
+            # The temporary stretched deck runs at 'period' until its frozen handover;
+            # the standalone player then advances B at its native rate. Project each
+            # *measured* onset to its nearest independently prescribed physical tick.
+            # Never synthesize onset observations or move an anchor to improve a residual.
+            handover, native_period = native_clock
+            if not (math.isfinite(handover) and math.isfinite(native_period) and
+                    handover >= swap_sec and native_period > 0):
+                raise ValueError("invalid fixture player beat-clock handover/period")
+            n_at_handover = (handover - swap_sec) / period
+            physical = sel - anchor_ms / 1000.0
+            idx = np.where(physical <= handover, (physical - swap_sec) / period,
+                           n_at_handover + (physical - handover) / native_period)
+            def tick(k):
+                return np.where(k <= n_at_handover, swap_sec + k * period,
+                                handover + (k - n_at_handover) * native_period)
+            ms = 1000.0 * np.minimum(np.abs(physical - tick(np.floor(idx))),
+                                     np.abs(physical - tick(np.ceil(idx))))
+
         core = ms[ms <= cutoff_ms]
         vals = core if core.size >= 2 else ms
         return float(np.median(vals)), float(np.percentile(vals, 95))
 
     pre_stat = side_stats(pre, period_before)
-    post_stat = side_stats(post, period_after)
+    post_stat = side_stats(post, period_after, player_clock)
     stats = [s for s in (pre_stat, post_stat) if s is not None]
     if not stats:
         return 0.0, 0.0
@@ -932,7 +953,22 @@ def analyze_file(path: str, meta: dict | None) -> dict:
             period_after = 60.0 / float(bpm_in if bpm_in is not None else (bpm_out or 120.0))
             period_before = 60.0 / float(bpm_out if bpm_out is not None else 120.0)
     beat_sec = max(period_after, period_before)
-    med, p95 = beat_phase_error_ms(onset_times, period_before, grading, period_after)
+    player_clock = None
+    declared = meta.get("syntheticPlayerRunOnSec")
+    if declared is not None:
+        if (not isinstance(declared, (float, int)) or isinstance(declared, bool) or
+                not str(meta.get("provenance", "")).startswith("synthetic-fixture;") or
+                "beatTimesMix" in meta or methods["beatPhase"] not in
+                {"metadata-bpm-grid-vs-kick-peaks", "metadata-bpm-grid-vs-onsets"}):
+            raise ValueError("synthetic player clock may only grade waveform-detected fixture beats")
+        end = float(declared)
+        native = float(meta["bpmInNative"])
+        if not (math.isfinite(end) and abs(end - trans_end) <= .001 and end >= swap_sec and
+                math.isfinite(native) and native > 0):
+            raise ValueError("fixture player clock disagrees with the declared handover")
+        player_clock = (end, 60.0 / native)
+        methods["beatPhase"] += "+native-player-run-on"
+    med, p95 = beat_phase_error_ms(onset_times, period_before, grading, period_after, player_clock)
     metrics["beatPhaseMedianMs"] = round(med, 2)
     metrics["beatPhaseP95Ms"] = round(p95, 2)
     gates["beatPhase"] = bool(med <= 10.0 and p95 <= 25.0)

@@ -5,10 +5,9 @@ name: Android CI
 # `-Pbitchord.bundleWear=false`, and the exact NDK/CMake versions the release
 # was verified against are not on the runner image. All three are fixed here.
 #
-# Signing is deliberately optional: app/build.gradle.kts nulls the release
-# signingConfig when the keystore is absent, so this workflow produces
-# app-release-unsigned.apk with no secrets configured. Add the four signing
-# secrets and it produces the signed APK instead, with no workflow change.
+# With the four signing secrets present, the release APK must carry the production
+# application ID and the original vc155 signing certificate (tools/audit-apk.sh).
+# Without them it builds unsigned for diagnosis, with a warning and no enforcement.
 
 on:
   push:
@@ -160,31 +159,6 @@ jobs:
              /tmp/dj_fx_test_asan
            fi
 
-      # B6.6: 10-pair synthetic host render + mixq gate. Generated in-repo
-      # (no copyrighted audio); a representative S1/C2/F1 subset per pair
-      # renders in CI, the full 8-recipe render runs on the devbox via
-      # tools/audition/audition_render.py.
-      - name: Synthetic host render + mixq gate (B6.6)
-        run: |
-          set -euo pipefail
-          python3 -m pip install --quiet numpy
-          g++ -std=c++20 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -I native -I native/third_party \
-              native/loopmix/loop_mix_renderer.cpp \
-              native/loopmix/loop_mix_renderer_ab_main.cpp \
-              -o /tmp/loop_mix_renderer_ab_main
-          rm -rf /tmp/synthetic-pairs /tmp/synthetic-renders
-          python3 tools/audition/generate_synthetic_pairs.py \
-              --out /tmp/synthetic-pairs --recipes S1,C2,F1
-          mkdir -p /tmp/synthetic-renders
-          for script in /tmp/synthetic-pairs/pair*_*.script.json; do
-            base="$(basename "$script" .script.json)"
-            echo "render $base"
-            /tmp/loop_mix_renderer_ab_main --render "$script" --out "/tmp/synthetic-renders/${base}.wav"
-            cp "/tmp/synthetic-pairs/${base}.meta.json" "/tmp/synthetic-renders/${base}.meta.json"
-          done
-          python3 tools/mixq/mixq.py check /tmp/synthetic-renders \
-              -o /tmp/synthetic-renders/mixq-results.json
-
       # B10/B13: fork hooks must survive merges; no allocation/logging on
       # the audio thread.
       - name: Fork hooks + @AudioThread alloc lint
@@ -239,14 +213,54 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  mixq:
+    name: Native synthetic audio quality
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      # B6.6: 10-pair synthetic host render + mixq gate. Generated in-repo
+      # (no copyrighted audio); a representative S1/C2/F1 subset per pair
+      # renders in CI, the full 8-recipe render runs on the devbox via
+      # tools/audition/audition_render.py.
+      - name: Synthetic host render + mixq gate (B6.6)
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet numpy
+          g++ -std=c++20 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -I native -I native/third_party \
+              native/loopmix/loop_mix_renderer.cpp \
+              native/loopmix/loop_mix_renderer_ab_main.cpp \
+              -o /tmp/loop_mix_renderer_ab_main
+          rm -rf /tmp/synthetic-pairs /tmp/synthetic-renders
+          python3 tools/audition/generate_synthetic_pairs.py \
+              --out /tmp/synthetic-pairs --recipes S1,C2,F1
+          mkdir -p /tmp/synthetic-renders
+          for script in /tmp/synthetic-pairs/pair*_*.script.json; do
+            base="$(basename "$script" .script.json)"
+            echo "render $base"
+            /tmp/loop_mix_renderer_ab_main --render "$script" --out "/tmp/synthetic-renders/${base}.wav"
+            cp "/tmp/synthetic-pairs/${base}.meta.json" "/tmp/synthetic-renders/${base}.meta.json"
+          done
+          python3 tools/audition/test_synthetic_knots.py
+          python3 tools/mixq/test_mixq.py
+          python3 tools/audition/check_runon_tail.py /tmp/synthetic-pairs /tmp/synthetic-renders
+          python3 tools/mixq/mixq.py check /tmp/synthetic-renders \
+              -o /tmp/synthetic-renders/mixq-results.json
+
+      - name: Retain measured MixQ evidence (no audio)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mixq-diagnostics
+          path: /tmp/synthetic-renders/mixq-results.json
+          if-no-files-found: ignore
+
   release:
     name: Release APK (arm64)
     runs-on: ubuntu-latest
     timeout-minutes: 120
-    # Non-blocking until two consecutive green runs confirm stability: run
-    # 43847603785 lost runner communication at 51m1s during assembleProdRelease
-    # (Unit tests passed in 8m24s). Reduced heap (-Xmx3g) and
-    # --max-workers=2 --no-daemon leave headroom on 7 GiB runners.
+    # The APK still builds when a test job fails, so a phone can check a candidate; the test and
+    # mixq jobs stay red on the run and a release is never promoted from a red run.
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
@@ -408,6 +422,23 @@ jobs:
             echo "| size | $(stat -c %s "$APK") bytes |"
             echo "| sha256 | \`$(sha256sum "$APK" | cut -d' ' -f1)\` |"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Enforce the production audit and original certificate before APK publication
+        env:
+          HAS_KEYSTORE: ${{ secrets.KEYSTORE_BASE64 != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$HAS_KEYSTORE" != "true" ]; then
+            # No signing secrets on this repository or fork: the APK is unsigned or debug-signed and
+            # cannot carry the release certificate. Say so loudly instead of failing the build.
+            echo "::warning::Release signing secrets are absent; certificate not enforced on this run"
+            exit 0
+          fi
+          mapfile -t apks < <(find app/build/outputs/apk/prod/release -maxdepth 1 -type f -name '*.apk')
+          [[ ${#apks[@]} -eq 1 ]] || { echo "::error::Expected exactly one production APK"; exit 1; }
+          # Shared with release.yml; this pins package, version, signer count, original
+          # vc155 certificate SHA-256 and the rest of the existing audit. No debug fallback.
+          bash tools/audit-apk.sh "${apks[0]}"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4

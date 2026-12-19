@@ -209,6 +209,40 @@ static void test_pingpong() {
 // ---------------------------------------------------------------------------
 // A§5.6 Riser + Impact: finite, peak bound, params.
 // ---------------------------------------------------------------------------
+static void test_optional_impact_respects_source_level() {
+  using namespace bitchord::loopmix::v2;
+  Impact silent, soft, loud, authored, occupied;
+  for (auto* p : {&silent, &soft, &loud, &authored, &occupied}) p->setup(48000., .05, -6.f, 55.f, 180.);
+  float peak = 0.f;
+  for (int i = 0; i < 30000; ++i) {
+    const double t = i / 48000.;
+    float zl, zr, sl, sr, ll, lr, al, ar;
+    silent.tickWithProgram(t, 0.f, 0.f, zl, zr);
+    // Equal input peak, different content: the treble signal has room for
+    // the optional accent, while the existing bass note keeps its true attack.
+    const float treble = float(std::sin(2.0 * 3.141592653589793 * 1500.0 * t));
+    const float bass = float(std::sin(2.0 * 3.141592653589793 * 60.0 * t));
+    soft.tickWithProgram(t, .01f * treble, -.02f * treble, sl, sr);
+    loud.tickWithProgram(t, .04f * treble, -.08f * treble, ll, lr);
+    float lowL, lowR;
+    occupied.tickWithProgram(t, .01f * bass, -.02f * bass, lowL, lowR);
+    CHECK(lowL == 0.f && lowR == 0.f, "do not double an existing sub-bass landing");
+    authored.tick(t, al, ar);
+    CHECK(zl == 0.f && zr == 0.f, "silent incoming source has no generated impact");
+    CHECK(std::max(std::abs(sl),std::abs(sr)) <= .010001f, "quiet source sets impact ceiling");
+    CHECK(std::abs(ll - 4.f * sl) + std::abs(lr - 4.f * sr) < 1e-5f,
+          "source-relative effect follows actual level; no hot fixed-amplitude overlay");
+    CHECK(std::abs(ll) <= std::abs(al) + 1e-6f && std::abs(lr) <= std::abs(ar) + 1e-6f,
+          "relative level never boosts over the authored impact");
+    peak = std::max(peak,std::max(std::abs(sl),std::abs(sr)));
+  }
+  CHECK(peak > .0001f, "accent survives on audible music");
+  soft.reset();
+  float a, b;
+  soft.tickWithProgram(.06, 0.f, 0.f, a, b);
+  CHECK(a == 0.f && b == 0.f, "new source has no inherited loudness");
+}
+
 static void test_riser_impact() {
   v2::Riser riser;
   riser.setupEx(48000.0, 0.5, 16.0, 300.f, 8000.f, 0.7f, 1.0f, true, 1.0, 0.0);
@@ -549,6 +583,7 @@ int main() {
   test_gate();
   test_pingpong();
   test_riser_impact();
+  test_optional_impact_respects_source_level();
   test_brake();
   test_roll_pump();
   test_loop();

@@ -696,11 +696,16 @@ def main() -> int:
                 with open(script_path, "w", encoding="utf-8") as f:
                     json.dump(script, f, indent=2, allow_nan=False)
             resolved_id, recipe_meta = resolve_recipe(rid, AUTO_PICKS)
+            from synthetic_script import fixture_geometry
+            mix_start, mix_fade, mix_swap, _ = fixture_geometry(pair, recipe_meta)
             meta = {
                 "file": f"{pair_id}_{rid}.wav",
-                "transitionStartSec": round(max(exit_sec - fade_sec / 2.0, 0.0), 3),
-                "transitionEndSec": round(exit_sec + fade_sec / 2.0, 3),
-                "swapSec": round(swap_sec, 3),
+                "transitionStartSec": round(mix_start, 3),
+                "transitionEndSec": round(mix_start + mix_fade, 3),
+                "swapSec": round(mix_start + mix_swap, 3),
+                # Planned, independent of the rendered WAV. At handover the native host's
+                # run-on player advances B at its physical BPM, not its temporary stretch.
+                "syntheticPlayerRunOnSec": round(mix_start + mix_fade, 3),
                 "bpmOut": bpm_out, "bpmIn": round(bpm_in_eff, 3), "bpmInNative": bpm_in,
                 "level": recipe_meta["level"],
                 "abruptness": recipe_meta["abruptness"],

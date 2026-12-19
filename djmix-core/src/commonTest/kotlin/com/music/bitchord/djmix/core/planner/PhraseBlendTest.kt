@@ -282,6 +282,69 @@ class PhraseBlendTest {
             DjTechnique.STEM_MASHUP_VOCAL_OVER, DjTechnique.STAGGERED_STEM_SHUFFLE, DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE) })
     }
 
+    @Test
+    fun rankerUsesBothSidesOfTheActualLandingNotBEntryOrJustA() {
+        val a = track("a", 120.0)
+        val b = track("b", 120.0)
+        val initial = PlannerRequest(1, a, b, djLevel = DjLevel.CLUB, positionMs = 20_000)
+        val plan = ClubEnginePlanner.generateCandidates(initial, listOf(BuiltInRecipeCatalog.S2)).candidates
+            .first { it.choreography?.technique == DjTechnique.PHRASE_BLEND }
+        val aStart = plan.outgoingAt(plan.approachMs)
+        val bStrike = plan.recipeParams[MusicalEventAlignment.IN_SOURCE_MS]?.roundToLong()
+            ?: plan.incomingAt((plan.swapDownbeatMs - plan.frozenExitMs).toDouble())
+        assertTrue(abs(bStrike - plan.frozenEntryMs) > 500, "Need a nontrivial source clock")
+        val markedA = a.copy(structure = a.structure.copy(phrases = listOf(PhraseBoundaryV3(aStart))))
+        fun parts(mark: Long, role: SectionType? = null, confidence: Float = 1f): Map<String, Double> {
+            val sections = role?.let { listOf(StructureSectionV3(bStrike, b.durationMs, type = it, confidence = .95f)) }
+                ?: emptyList()
+            val input = initial.copy(outTrack = markedA, inTrack = b.copy(structure = SongStructureV3(
+                phrases = listOf(PhraseBoundaryV3(mark, confidence = confidence)), sections = sections)))
+            return MaestroJointRanker.scored(input, listOf(plan)).single().second.parts
+        }
+        val joint = parts(bStrike)
+        assertEquals(1.0, joint["phrase"])
+        assertEquals(1.0, joint["incomingLandingFit"])
+        for (unearned in listOf(parts(plan.frozenEntryMs), parts(bStrike, confidence = .2f),
+                parts(bStrike, role = SectionType.OUTRO), parts(bStrike, role = SectionType.SILENCE))) {
+            assertEquals(1.0, unearned["outgoingPhraseFit"])
+            assertTrue(unearned.getValue("phrase") < joint.getValue("phrase"))
+        }
+    }
+
+    @Test
+    fun dryAndReadyDrumLeadAreDifferentExecutableCandidatesAtSameCue() {
+        val request = PlannerRequest(1, track("a", 120.0), track("b", 120.0).copy(keyCamelot = "2B"),
+            djLevel = DjLevel.CLUB, positionMs = 20_000, stemsExpected = true, stemReadiness = StemReadiness { true })
+        val pool = ClubEnginePlanner.candidatePool(request, listOf(BuiltInRecipeCatalog.S2))
+        val pair = pool.candidates.filter { it.choreography?.technique == DjTechnique.PHRASE_BLEND }
+            .groupBy { listOf(it.frozenExitMs, it.frozenEntryMs, it.overlapDurationMs) }.values
+            .first { rows -> rows.any { it.requiredStems.isEmpty() } && rows.any { it.requiredStems.isNotEmpty() } }
+        val dry = pair.first { it.requiredStems.isEmpty() }
+        val wet = pair.first { it.requiredStems.isNotEmpty() }
+        assertEquals(dry.choreography, wet.choreography)
+        assertEquals(StemKind.entries.map { DeckStemRequirement(DeckTarget.IN, it) }.toSet(), wet.requiredStems)
+        for (order in listOf(listOf(dry, wet), listOf(wet, dry))) {
+            assertEquals(setOf(dry.planId, wet.planId),
+                MaestroJointRanker.scored(pool.request, order).map { it.first.planId }.toSet())
+        }
+        val unavailable = ClubEnginePlanner.candidatePool(request.copy(stemReadiness = StemReadiness { false }),
+            listOf(BuiltInRecipeCatalog.S2))
+        assertTrue(unavailable.candidates.any { it.choreography?.technique == DjTechnique.PHRASE_BLEND })
+        assertTrue(unavailable.candidates.all { it.requiredStems.isEmpty() })
+    }
+
+    @Test
+    fun absentVocalEvidenceDoesNotEarnClashFreeSustainedBonus() {
+        val request = PlannerRequest(1, track("a", 120.0).copy(vocalPresence50fps = emptyList()),
+            track("b", 120.0).copy(vocalPresence50fps = emptyList()), djLevel = DjLevel.CLUB, positionMs = 20_000)
+        val candidates = ClubEnginePlanner.generateCandidates(request, listOf(BuiltInRecipeCatalog.S2)).candidates
+            .filter { it.choreography?.technique == DjTechnique.PHRASE_BLEND && (it.recipeParams["overlapBars"] ?: 0.0) >= 15.5 }
+        val scores = MaestroJointRanker.scored(request, candidates)
+        assertTrue(scores.isNotEmpty())
+        assertTrue(scores.all { it.second.parts["vocalUnknown"] == 1.0 &&
+            it.second.parts["sustainedBlendCredit"] == 0.0 && it.second.parts["defaultLongBlend"] == 0.0 })
+    }
+
     private fun track(id: String, bpm: Double): TrackAnalysisV3 {
         val duration = 220_000L
         val beatMs = 60_000.0 / bpm

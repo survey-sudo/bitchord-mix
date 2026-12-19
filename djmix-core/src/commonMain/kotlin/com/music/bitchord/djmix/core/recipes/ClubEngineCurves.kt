@@ -717,27 +717,34 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
      * than on top of it) and is fully open by the swap. A keeps its mids and highs until the swap,
      * then gives them up gradually. Clashing keys move A's melody band out earlier.
      */
+    fun phraseDrumLead(): List<EnvelopeLane> {
+        if (!phraseBlend || plan.recipeParams["phraseDrumLead"] != 1.0 || release <= strike) return emptyList()
+        val open = minOf(release, strike + beat)
+        return listOf(EnvelopeKind.STEM_VOCALS, EnvelopeKind.STEM_OTHER, EnvelopeKind.STEM_BASS).map { kind ->
+            EnvelopeLane(DeckTarget.IN, kind, listOf(0.0, strike, open), listOf(0f, 0f, 1f))
+        }
+    }
+
     private fun phraseBlendBands(deck: DeckTarget): List<Vc109AutomationLane> {
         val out = deck == DeckTarget.OUT
         val start = hold.coerceAtMost(strike)
         val firstHalf = start + (strike - start) * .5
         val melodyOut = if (move.melodySwap) .30f else .55f
-        if (move.melodySwap) {
-            // Key clash: the same long blend, layered so the clash is never heard. Before the swap B
-            // brings only its drums and hats (low and high mids held right down, air open); after it A's
-            // harmony leaves within a bar while its groove fades with the fader.
-            val thin = minOf(release, strike + 4 * beat)
-            return listOf(
-                low(deck),
-                if (out) band(Vc109LaneKind.LR4_LOW_MID_GAIN, 0.0 to 1f, strike to .9f, thin to .30f, release to .20f)
-                else band(Vc109LaneKind.LR4_LOW_MID_GAIN, 0.0 to .12f, start to .12f, (strike - beat).coerceAtLeast(start) to .2f,
-                    strike to 1f, release to 1f),
-                if (out) band(Vc109LaneKind.LR4_HIGH_MID_GAIN, 0.0 to 1f, start to 1f, strike to .8f, thin to .15f, release to .10f)
-                else band(Vc109LaneKind.LR4_HIGH_MID_GAIN, 0.0 to .10f, start to .10f, (strike - beat).coerceAtLeast(start) to .2f,
-                    strike to 1f, release to 1f),
-                if (out) band(Vc109LaneKind.LR4_AIR_GAIN, 0.0 to 1f, strike to .85f, release to .5f)
-                else band(Vc109LaneKind.LR4_AIR_GAIN, 0.0 to .85f, start to .85f, strike to 1f, release to 1f),
-            )
+        if (plan.recipeParams["phraseKeyClash"] == 1.0) {
+            // Verified key clash: the same long blend, layered so the clash is never heard. With B's
+            // stems ready, B leads with its drums only (phraseDrumLead mutes the rest until the strike);
+            // dry, B's tonal mids stay under A until the strike. A's harmony leaves within one beat of
+            // it, so the two keys barely overlap. Unconfident keys keep the ordinary melody-swap bands below.
+            val open = minOf(release, strike + beat)
+            val confirmedDrums = plan.recipeParams["phraseDrumLead"] == 1.0
+            val mid = if (confirmedDrums) 1f else .18f
+            return listOf(low(deck),
+                band(Vc109LaneKind.LR4_LOW_MID_GAIN, 0.0 to if (out) 1f else mid,
+                    strike to if (out) .78f else mid, open to if (out) .2f else 1f, release to if (out) 0f else 1f),
+                band(Vc109LaneKind.LR4_HIGH_MID_GAIN, 0.0 to if (out) 1f else mid,
+                    strike to if (out) .78f else mid, open to if (out) .2f else 1f, release to if (out) 0f else 1f),
+                band(Vc109LaneKind.LR4_AIR_GAIN, 0.0 to if (out) 1f else .8f, strike to if (out) .9f else .8f,
+                    release to if (out) .5f else 1f))
         }
         return listOf(
             low(deck),
