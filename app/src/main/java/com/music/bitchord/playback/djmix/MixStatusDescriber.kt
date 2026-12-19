@@ -128,7 +128,7 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
         val player = runCatching { host.enginePlayer() ?: host.active() }.getOrNull() ?: return
         val item = runCatching { player.currentMediaItem }.getOrNull()
         val status = when {
-            !AppSettings.smartFadeEnabled.value || item == null || ListenTogether.state.value.inParty -> null
+            !AppSettings.smartFadeEnabled.value || item == null || mixingHeld() -> null
             else -> runCatching { describeAutomix(player, item) }.getOrNull()
         }
         if (AppSettings.automixStatus.value != status) AppSettings.automixStatus.value = status

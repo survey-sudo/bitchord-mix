@@ -81,8 +81,15 @@ internal fun modelNetworkAllowed(metered: Boolean?, allowMetered: Boolean): Bool
  * applies only to the current batch, and is cleared on completion, failure or delete.
  */
 object AutomixModels : StemModelCoordinator {
-    class Model(val fileName: String, val bytes: Long, val sha256: String, val bundled: Boolean = false) {
-        val url: String get() = RELEASE_URL + fileName
+    class Model(
+        val fileName: String,
+        val bytes: Long,
+        val sha256: String,
+        val bundled: Boolean = false,
+        /** Where it is fetched from when it isn't in the fork's models-v1 release. */
+        private val source: String? = null,
+    ) {
+        val url: String get() = source ?: (RELEASE_URL + fileName)
     }
 
     /**
@@ -116,9 +123,34 @@ object AutomixModels : StemModelCoordinator {
         "scnet.int8.onnx", 12_900_277L,
         "98228931494151762a1c4ab1ec7899a894b1f81fd4a509921a9d2f9bacc50845",
     )
+    /**
+     * Karaoke's stem separator (upstream BitChord 1.11.1): SCNet as exported by
+     * demixr/scnet-executorch v0.1.2, constant-folded, LSTM weights in int8. A different
+     * export from [SCNET], which AutoMix's own stems use. Fetched only when Karaoke is on
+     * and this phone may run it, from the upstream release it shipped in, pinned by hash.
+     */
+    val STEMS = Model(
+        "stems_scnet_q8.onnx", 26_844_182L,
+        "2b7ea1b451dc18a4c51d25ffbd4e4b3d4570bd9a1798425ba421f05b29abede5",
+        source = "https://github.com/kushagrasinghx/BitChord/releases/download/v1.11.1/model_stems_scnet_q8.onnx",
+    )
     private val BUNDLED = listOf(NIROVI, SYVENU)
     private val ALL = listOf(BEAT, VOCALS, SCNET)
-    val totalBytes: Long = ALL.sumOf { it.bytes } // 45,093,299 B; models-v1 downloadable pack.
+    private val KARAOKE = listOf(STEMS)
+    private val EVERY = ALL + KARAOKE
+
+    /** The models this phone has a use for: Karaoke's only once it is on in Settings, and only where it may run. */
+    private fun wanted(): List<Model> =
+        if (AppSettings.karaokeFeature.value && com.music.bitchord.playback.karaoke.KaraokeDevice.mayRun) EVERY else ALL
+
+    /** The wanted downloadable models together (45,093,299 B for AutoMix's models-v1 pack alone). */
+    val totalBytes: Long get() = wanted().sumOf { it.bytes }
+
+    /** What a Download in settings would fetch now. */
+    val missingBytes: Long get() = synchronized(lock) { wanted().filter { trustedLocked(it) == null }.sumOf { it.bytes } }
+
+    /** What the verified downloadable models on disk take up. */
+    val presentBytes: Long get() = synchronized(lock) { EVERY.filter { trustedLocked(it) != null }.sumOf { it.bytes } }
 
     sealed interface State {
         data object Ready : State
@@ -159,7 +191,9 @@ object AutomixModels : StemModelCoordinator {
     private var failedAt = 0L
     private var activeCall: Call? = null
 
-    private class Batch(downloadRequested: Boolean, allowMetered: Boolean) {
+    private class Batch(downloadRequested: Boolean, allowMetered: Boolean, models: List<Model>) {
+        /** What this batch prepares: AutoMix's pack, Karaoke's model, or both. */
+        @Volatile var models: List<Model> = models
         @Volatile var downloadRequested = downloadRequested
         @Volatile var allowMetered = allowMetered
         @Volatile var interrupted = false
@@ -191,17 +225,21 @@ object AutomixModels : StemModelCoordinator {
 
     /** No hashing here. A changed/missing file is refused and queued for IO verification. */
     fun path(model: Model): String {
-        if (model !in BUNDLED && model !in ALL) {
+        if (model !in BUNDLED && model !in EVERY) {
             throw FileNotFoundException("Not a managed Automix model: ${model.fileName}")
         }
         synchronized(lock) { trustedLocked(model)?.let { return it.absolutePath } }
-        if (model in BUNDLED) ensureBundledAsync() else request(force = false)
+        when (model) {
+            in BUNDLED -> ensureBundledAsync()
+            in KARAOKE -> request(force = false, models = KARAOKE)
+            else -> request(force = false)
+        }
         throw FileNotFoundException("${model.fileName} is not verified yet (Preparing models)")
     }
 
     /** Non-throwing lookup for optional/fallback weights without triggering a download batch. */
     fun verifiedPathOrNull(model: Model): String? {
-        if (model !in BUNDLED && model !in ALL) return null
+        if (model !in BUNDLED && model !in EVERY) return null
         return synchronized(lock) { trustedLocked(model)?.absolutePath }
     }
 
@@ -228,8 +266,20 @@ object AutomixModels : StemModelCoordinator {
         request(force = true, allowMetered = allowMetered)
     }
 
-    /** Deletes only the downloadable models-v1 filenames and partials; bundled analysis assets stay ready. */
-    fun delete(): Boolean = deleteModels(ALL)
+    /** Karaoke switched on: its model now, whatever a recent failure says. Metered data still needs consent. */
+    fun downloadKaraoke() = request(force = true, models = KARAOKE)
+
+    /**
+     * Karaoke's model only, once this phone has turned out too slow for it: the space goes
+     * back and nothing fetches it again. Left alone while a download is running.
+     */
+    fun deleteKaraoke() {
+        synchronized(lock) { if (working) return }
+        deleteModels(KARAOKE, settle = true)
+    }
+
+    /** Deletes every downloadable model and its partials; bundled analysis assets stay ready. */
+    fun delete(): Boolean = deleteModels(EVERY)
 
     // Every independent Android stem store entry delegates here; there is no second HTTP installer.
     override fun resolve(model: StemModelFile): File? {
@@ -269,7 +319,7 @@ object AutomixModels : StemModelCoordinator {
 
     private fun analysisTrustedLocked(): Boolean = bundledTrustedLocked() || trustedLocked(BEAT) != null
 
-    private fun allTrustedLocked(): Boolean = ALL.map { trustedLocked(it) != null }.all { it }
+    private fun allTrustedLocked(models: List<Model> = wanted()): Boolean = models.map { trustedLocked(it) != null }.all { it }
 
     private fun analysisReadyLocked() {
         if (analysisReadyRevision != verifiedRevision) {
@@ -286,20 +336,20 @@ object AutomixModels : StemModelCoordinator {
         }
         failedAt = 0L
         pending = null // Consent is never carried into another request/retry.
-        _state.value = State.Ready
+        _state.value = if (allTrustedLocked()) State.Ready else State.Missing
     }
 
     private fun observeLocked() {
-        for (model in ALL) for (file in copies(model)) observed[file.absolutePath] = modelFileIdentity(file)
+        for (model in EVERY) for (file in copies(model)) observed[file.absolutePath] = modelFileIdentity(file)
     }
 
-    private fun localFilesChangedLocked(): Boolean = ALL.any { model ->
+    private fun localFilesChangedLocked(): Boolean = EVERY.any { model ->
         copies(model).any { file ->
             file.absolutePath !in observed || observed[file.absolutePath] != modelFileIdentity(file)
         }
     }
 
-    private fun deleteModels(models: List<Model>): Boolean {
+    private fun deleteModels(models: List<Model>, settle: Boolean = false): Boolean {
         synchronized(lock) {
             // A hashing/transfer worker must not publish after a delete. Waiting batches
             // have no active worker, so Delete can cancel them and revoke their consent.
@@ -317,8 +367,8 @@ object AutomixModels : StemModelCoordinator {
             }
             observeLocked()
             failedAt = 0L
-            _state.value = State.Missing
-            Log.i(TAG, "Automix model delete completed=$removed")
+            _state.value = if (settle && allTrustedLocked()) State.Ready else State.Missing
+            Log.i(TAG, "Model delete completed=$removed (${models.joinToString { it.fileName }})")
             return removed
         }
     }
@@ -424,17 +474,23 @@ object AutomixModels : StemModelCoordinator {
         }
     }
 
-    private fun request(force: Boolean, allowMetered: Boolean = false, downloadMissing: Boolean = true) {
+    private fun request(
+        force: Boolean,
+        allowMetered: Boolean = false,
+        downloadMissing: Boolean = true,
+        models: List<Model> = wanted(),
+    ) {
         synchronized(lock) {
             if (filesDir == null) return
-            if (!working && allTrustedLocked()) {
+            if (!working && allTrustedLocked(models)) {
                 readyLocked()
                 return
             }
             if (!force && pending == null && failedAt != 0L &&
                 SystemClock.elapsedRealtime() - failedAt < RETRY_AFTER_MS && !localFilesChangedLocked()
             ) return
-            val batch = pending ?: Batch(downloadMissing, allowMetered).also { pending = it }
+            val batch = pending ?: Batch(downloadMissing, allowMetered, models).also { pending = it }
+            batch.models = (batch.models + models).distinct()
             if (downloadMissing) batch.downloadRequested = true
             if (allowMetered) batch.allowMetered = true // Only download(true) reaches this assignment.
             if (working) return
@@ -479,7 +535,7 @@ object AutomixModels : StemModelCoordinator {
         var resumeWhenAuthorized = false
         try {
             prepareBundled()
-            for (model in ALL) {
+            for (model in EVERY) {
                 if (synchronized(lock) { trustedLocked(model) } != null) continue
                 for (file in copies(model)) {
                     val before = modelFileIdentity(file) ?: continue
@@ -500,7 +556,7 @@ object AutomixModels : StemModelCoordinator {
             synchronized(lock) {
                 observeLocked()
                 if (analysisTrustedLocked()) analysisReadyLocked()
-                if (allTrustedLocked()) {
+                if (allTrustedLocked(batch.models)) {
                     readyLocked()
                     return
                 }
@@ -511,7 +567,7 @@ object AutomixModels : StemModelCoordinator {
                 }
             }
             ensureNetwork(batch)
-            val missing = synchronized(lock) { ALL.filter { trustedLocked(it) == null } }
+            val missing = synchronized(lock) { batch.models.filter { trustedLocked(it) == null } }
             val total = missing.sumOf { it.bytes }.toFloat()
             var done = 0L
             for (model in missing) {
@@ -524,10 +580,10 @@ object AutomixModels : StemModelCoordinator {
             }
             synchronized(lock) {
                 observeLocked()
-                if (!allTrustedLocked()) throw IOException("A model changed before preparation completed")
+                if (!allTrustedLocked(batch.models)) throw IOException("A model changed before preparation completed")
                 readyLocked()
             }
-            Log.i(TAG, "All three models-v1 Automix models verified")
+            Log.i(TAG, "Models verified: ${batch.models.joinToString { it.fileName }}")
         } catch (failure: Exception) {
             synchronized(lock) {
                 observeLocked()

@@ -34,6 +34,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import com.music.bitchord.data.listentogether.ListenTogether
 import com.music.bitchord.data.settings.AppSettings
+import com.music.bitchord.playback.djmix.mixingHeld
 import com.music.bitchord.data.settings.MixBlend
 import com.music.bitchord.djmix.core.contracts.DjLevel as CoreDjLevel
 import com.music.bitchord.djmix.core.contracts.MixUiState
@@ -2195,7 +2196,7 @@ class CrossfadeController(
     private fun checkHardWatchdog() {
         val player = runCatching { active() }.getOrNull() ?: return
         if (!AppSettings.smartFadeEnabled.value) return
-        if (versionSwapActive() || ListenTogether.state.value.inParty ||
+        if (versionSwapActive() || mixingHeld() ||
             BitPerfectOutput.status.value.active || SleepTimer.afterTrack.value
         ) return
         if (!player.isPlaying || !player.playWhenReady) return
@@ -2403,7 +2404,7 @@ class CrossfadeController(
         override fun nowMs(): Long = this@CrossfadeController.nowMs()
         override fun positionMs(player: ExoPlayer): Double = this@CrossfadeController.positionMs(player)
         override fun userPlaybackSpeed(): Float = AppSettings.playbackSpeed.value
-        override fun inParty(): Boolean = ListenTogether.state.value.inParty
+        override fun inParty(): Boolean = mixingHeld()
     })
 
     private val mixViewHost: MixViewHost = coordinatorBindings.mixViewHost

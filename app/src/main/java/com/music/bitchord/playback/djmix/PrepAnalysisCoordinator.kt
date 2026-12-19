@@ -94,7 +94,7 @@ internal class PrepAnalysisCoordinator(private val host: PrepAnalysisCoordinator
     fun onPairAnalysisChanged(trackId: String) {
         with(host) {
             if (!isIdle() || enginePlayer() != null) return
-            if (versionSwapActive() || ListenTogether.state.value.inParty) return
+            if (versionSwapActive() || mixingHeld()) return
             // When MixExecutor + PairPreparer own planning, PairPreparer handles analysisUpdates directly.
             if (pairPreparer != null && runCatching { isNativeRendererAvailable(active()) }.getOrDefault(false)) return
             if (fallbackNaturalGeneration >= 0L) {

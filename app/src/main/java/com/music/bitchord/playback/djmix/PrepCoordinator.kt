@@ -468,7 +468,7 @@ internal class PrepCoordinator(
 
     fun armFromExecutor(planId: String, generation: Long, atMs: Long) = with(host) {
         onControllerThread {
-            if (!AppSettings.smartFadeEnabled.value || ListenTogether.state.value.inParty ||
+            if (!AppSettings.smartFadeEnabled.value || mixingHeld() ||
                 BitPerfectOutput.status.value.active || versionSwapActive()
             ) return@onControllerThread
             val retainedSession = loopSession?.takeIf { it.preparationGeneration == generation && it.planId == planId }
@@ -1189,7 +1189,7 @@ internal class PrepCoordinator(
         djLevelOverride: com.music.bitchord.playback.smart.choreo.DjLevel? = null,
     ): com.music.bitchord.playback.djmix.PrepRequest? {
         with(host) {
-            if (!AppSettings.smartFadeEnabled.value || ListenTogether.state.value.inParty ||
+            if (!AppSettings.smartFadeEnabled.value || mixingHeld() ||
                 BitPerfectOutput.status.value.active || versionSwapActive()
             ) return null
             if (player.repeatMode == Player.REPEAT_MODE_ONE) return null
