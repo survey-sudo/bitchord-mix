@@ -322,6 +322,8 @@ interface PlayerSettingsSource {
     val automixEnergyMode: StateFlow<com.music.bitchord.djmix.core.contracts.MixEnergyMode> get() = defaultMixEnergyMode
     val automixEffectiveEnergy: StateFlow<Int?> get() = noEffectiveMixEnergy
     val canSetMixEnergy: Boolean get() = false
+    /** Whether the mix view offers its Technical details section (Settings > AutoMix > Technical details). */
+    val automixTechnicalDetails: StateFlow<Boolean> get() = defaultTechnicalDetails
     fun setAutomixEnergy(value: Int) = Unit
     fun setAutomixEnergyAuto() = Unit
     val smartFadeEnabled: StateFlow<Boolean>
@@ -356,6 +358,7 @@ private val defaultAutoMixArtwork: StateFlow<AutoMixArtworkPreferences> = Mutabl
 private val defaultMixEnergy: StateFlow<Int> = MutableStateFlow(0)
 private val defaultMixEnergyMode = MutableStateFlow(com.music.bitchord.djmix.core.contracts.MixEnergyMode.AUTO)
 private val noEffectiveMixEnergy = MutableStateFlow<Int?>(null)
+private val defaultTechnicalDetails: StateFlow<Boolean> = MutableStateFlow(true)
 private val noMixInspector: StateFlow<MixInspectorState?> = MutableStateFlow<MixInspectorState?>(null).asStateFlow()
 
 /** The lyric offset sheet's range, in milliseconds either way. */

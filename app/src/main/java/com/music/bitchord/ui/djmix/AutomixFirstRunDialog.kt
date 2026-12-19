@@ -21,6 +21,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.res.stringResource
+import com.music.bitchord.R
 import com.music.bitchord.ui.player.MixEnergySlider
 
 /**
@@ -48,11 +50,11 @@ fun AutomixFirstRunDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Automix") },
+        title = { Text(stringResource(R.string.automix_first_run_title)) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 Text(
-                    "Auto matches each mix to the songs. Move the slider to choose a manual intensity:",
+                    stringResource(R.string.automix_first_run_body),
                     style = MaterialTheme.typography.bodyMedium,
                 )
                 MixEnergySlider(selected, { selected = it; auto = false }, auto = auto,
@@ -67,9 +69,9 @@ fun AutomixFirstRunDialog(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Learn my taste", style = MaterialTheme.typography.titleSmall)
+                        Text(stringResource(R.string.automix_learn), style = MaterialTheme.typography.titleSmall)
                         Text(
-                            "Thumbs up/down and listening patterns shape future picks",
+                            stringResource(R.string.automix_learn_subtitle),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -80,7 +82,7 @@ fun AutomixFirstRunDialog(
                     )
                 }
                 Text(
-                    "One small chip in the player shows the mix — tap it for details.",
+                    stringResource(R.string.automix_first_run_footer),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -93,7 +95,7 @@ fun AutomixFirstRunDialog(
                     onDismiss()
                 },
             ) {
-                Text("Start mixing")
+                Text(stringResource(R.string.automix_first_run_start))
             }
         },
     )

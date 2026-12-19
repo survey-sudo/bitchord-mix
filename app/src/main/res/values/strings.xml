@@ -52,7 +52,7 @@
     <string name="shuffle">Shuffle</string>
     <string name="more">More</string>
     <string name="lyrics_offset">Lyrics offset</string>
-    <string name="automix_overview">Automix overview</string>
+    <string name="automix_overview">AutoMix details</string>
     <string name="auto_quick_picks">Quick picks</string>
     <string name="auto_recents">Recent</string>
     <string name="auto_liked">Liked songs</string>
@@ -274,13 +274,13 @@
     <string name="blocking">Blocking</string>
     <string name="crossfade">Crossfade</string>
     <string name="crossfade_subtitle">Blends one track into the next</string>
-    <string name="automix">Automix [BETA]</string>
+    <string name="automix">AutoMix (beta)</string>
     <string name="automix_art_transition">Art transition</string>
     <string name="automix_art_transition_subtitle">Smoothly blends cover art between tracks during AutoMix.</string>
     <string name="automix_mini_art_transition">Mini-player art transition</string>
     <string name="automix_mini_art_transition_subtitle">Shows artwork transitions in the mini-player during AutoMix.</string>
-    <string name="automix_performance">Automix performance</string>
-    <string name="automix_performance_subtitle">Sets how much CPU background analysis may use</string>
+    <string name="automix_performance">Analysis speed</string>
+    <string name="automix_performance_subtitle">How much of the phone AutoMix may use to study upcoming songs</string>
     <string name="automix_performance_warning">Higher performance analyses tracks faster, but can use more battery and make the phone warmer.</string>
     <string name="automix_mode_efficient">Efficient</string>
     <string name="automix_mode_efficient_subtitle">1 thread · lowest heat and battery use · analysis may take longer</string>
@@ -300,7 +300,7 @@
     <string name="square_video_thumbnails">Square video thumbnails</string>
     <string name="square_video_thumbnails_subtitle">Show music videos as squares everywhere, including the player</string>
     <string name="prefer_music_only">Prefer music-only version</string>
-    <string name="prefer_music_only_subtitle">Music videos play as their audio version, and the next track in the queue is converted ahead of time so Automix and crossfade work</string>
+    <string name="prefer_music_only_subtitle">Music videos play as their audio version, and the next track in the queue is converted ahead of time so AutoMix and crossfade work</string>
     <string name="smart_version_alignment">Smart audio alignment</string>
     <string name="smart_version_alignment_subtitle">Analyze audio waveforms to match the exact corresponding playback moment</string>
     <string name="equalizer">Equalizer</string>
@@ -933,15 +933,15 @@
     <string name="version_cut_aligned">aligned</string>
     <string name="automix_enabled_subtitle">Times and blends every transition from the tracks themselves. Turn it off if the phone gets hot or playback stutters.</string>
     <string name="automix_disabled_subtitle">Times and blends transitions automatically, without a slider. Performance may vary on slower devices.</string>
-    <string name="automix_models_downloading">Downloading Automix (%1$d MB)… %2$d%%. Songs crossfade normally until it finishes.</string>
-    <string name="automix_model">Automix model</string>
-    <string name="automix_model_missing">Not downloaded. Automix fetches it when you turn it on, or download it now.</string>
+    <string name="automix_models_downloading">Downloading AutoMix (%1$d MB)… %2$d%%. Songs crossfade normally until it finishes.</string>
+    <string name="automix_model">AutoMix model</string>
+    <string name="automix_model_missing">Not downloaded. AutoMix fetches it when you turn it on, or download it now.</string>
     <string name="automix_model_download">Download (%1$d MB)</string>
     <string name="automix_model_ready">Downloaded, using %1$d MB on this device.</string>
     <string name="automix_models_failed">Couldn\'t download the model. Check your connection and retry.</string>
-    <string name="automix_model_delete_title">Delete Automix model?</string>
-    <string name="automix_model_delete_warning">This frees %1$d MB and turns Automix off. Turning Automix on again downloads the model again.</string>
-    <string name="advanced_automix">Advanced Automix</string>
+    <string name="automix_model_delete_title">Delete AutoMix model?</string>
+    <string name="automix_model_delete_warning">This frees %1$d MB and turns AutoMix off. Turning AutoMix on again downloads the model again.</string>
+    <string name="advanced_automix">Advanced AutoMix</string>
     <string name="advanced_automix_subtitle">Mixes like a DJ: keeps the beats locked, makes each move on the beat, and cuts between songs that won\'t blend. No extra processing.</string>
     <string name="no_lyrics_sources_enabled">None. Lyrics will not be fetched.</string>
     <string name="song_cache_large_subtitle">Keeps up to %1$s of downloaded audio on disk. This can take a noticeable share of your free space.</string>
@@ -1114,7 +1114,7 @@
 
     <string name="bit_perfect_output">Bit-perfect output</string>
     <string name="bit_perfect_bypassed_footer">Bit-perfect output is ready, so the faded settings are bypassed and Dolby Atmos versions aren\'t requested. They work again when the DAC is disconnected or the mode is off.</string>
-    <string name="bit_perfect_sheet_warning">Sends the track to the DAC unchanged. The equalizer, loudness normalization, crossfade, Automix, playback speed and BitChord\'s volume are bypassed.</string>
+    <string name="bit_perfect_sheet_warning">Sends the track to the DAC unchanged. The equalizer, loudness normalization, crossfade, AutoMix, playback speed and BitChord\'s volume are bypassed.</string>
     <string name="bit_perfect_mode_off_subtitle">Audio goes through Android\'s mixer and BitChord\'s effects.</string>
     <string name="bit_perfect_mode_usb_android">USB DAC</string>
     <string name="bit_perfect_mode_usb_android_subtitle">Android 14 opens the DAC at each track\'s own rate and bit depth, without mixing or resampling.</string>

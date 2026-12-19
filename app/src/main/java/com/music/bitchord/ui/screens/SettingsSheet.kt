@@ -59,6 +59,7 @@ import androidx.compose.material.icons.rounded.Gradient
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.ThumbUp
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -1062,11 +1063,15 @@ fun SettingsScreen(
                     }
                 }
             }
+            // AutoMix's own controls sit directly under its switch and only while it
+            // is on: one group, one icon each, sentence-case titles. History stays
+            // reachable with AutoMix off, so a past mix can still be rated or flagged.
+            if (smartFade) {
             val automixPerformanceTitle = stringResource(R.string.automix_performance)
-            row(automixPerformanceTitle, "cpu", "battery") {
+            row(automixPerformanceTitle, "automix", "cpu", "battery", "performance", "analysis") {
                 BypassedByBitPerfect(bitPerfectReady) {
                     SettingsRow(
-                        icon = SfIcons.Tune,
+                        icon = SfIcons.Performance,
                         title = automixPerformanceTitle,
                         subtitle = stringResource(R.string.automix_performance_subtitle),
                         value = automixPerformance.localizedLabel(),
@@ -1075,23 +1080,26 @@ fun SettingsScreen(
                 }
             }
             // FORK-HOOK(settings-section): DJ level, 4-stem mixing and NPU.
-            val automixDjLevelTitle = "Mix Energy"
-            row(automixDjLevelTitle, "dj", "mix", "intensity") {
+            val automixEnergyTitle = stringResource(R.string.automix_energy)
+            row(automixEnergyTitle, "automix", "dj", "mix", "intensity", "energy") {
                 BypassedByBitPerfect(bitPerfectReady) {
                     SettingsRow(
                         icon = SfIcons.GraphicEq,
-                        title = automixDjLevelTitle,
-                        subtitle = "Smooth blends to wild peak moments",
-                        value = if (automixEnergyMode == com.music.bitchord.djmix.core.contracts.MixEnergyMode.AUTO)
-                            automixEffectiveEnergy?.let { "Auto · ${com.music.bitchord.playback.smart.mixEnergyLabel(it)} · $it" }
-                                ?: "Auto · Matching songs"
-                            else "${com.music.bitchord.playback.smart.mixEnergyLabel(automixEnergy)} · $automixEnergy",
+                        title = automixEnergyTitle,
+                        subtitle = stringResource(R.string.automix_energy_subtitle),
+                        value = if (automixEnergyMode == com.music.bitchord.djmix.core.contracts.MixEnergyMode.AUTO) {
+                            automixEffectiveEnergy
+                                ?.let { stringResource(R.string.automix_energy_auto, com.music.bitchord.playback.smart.mixEnergyLabel(it)) }
+                                ?: stringResource(R.string.automix_energy_auto_pending)
+                        } else {
+                            "${com.music.bitchord.playback.smart.mixEnergyLabel(automixEnergy)} · $automixEnergy"
+                        },
                         onClick = { onOpenChoice(SettingsChoiceKind.AUTOMIX_DJ_LEVEL) },
                     )
                 }
             }
             val automixStemsTitle = stringResource(R.string.automix_stems)
-            row(automixStemsTitle, "stems", "vocals", "bass", "drums") {
+            row(automixStemsTitle, "automix", "stems", "vocals", "bass", "drums") {
                 BypassedByBitPerfect(bitPerfectReady) {
                     SettingsRow(
                         icon = SfIcons.Waves,
@@ -1113,7 +1121,7 @@ fun SettingsScreen(
                 val automixNpuTitle = stringResource(R.string.automix_npu)
                 row(automixNpuTitle, "npu", "snapdragon", "hexagon", "ai") {
                     SettingsRow(
-                        icon = SfIcons.Performance,
+                        icon = SfIcons.Sliders,
                         title = automixNpuTitle,
                         // AE3 (M7): the measured/self-tested NPU line
                         // ("NPU: Ready (Hexagon V73)" / CPU status / add-on
@@ -1129,14 +1137,14 @@ fun SettingsScreen(
                     )
                 }
             }
-            // AE3 (M7): learning gate, reset, history, inspector switch, and
-            // safe mode (dev-unlocked only). Hardcoded labels — strings.xml
-            // is outside this worker's ownership.
-            row("Learn from my reactions", "learning", "taste", "thumbs up", "thumbs down") {
+            // AE3 (M7): learning gate, reset, history, technical details switch,
+            // and safe mode (dev-unlocked only).
+            val automixLearnTitle = stringResource(R.string.automix_learn)
+            row(automixLearnTitle, "automix", "learning", "taste", "thumbs up", "thumbs down") {
                 SettingsRow(
-                    icon = SfIcons.AutoAwesome,
-                    title = "Learn from my reactions",
-                    subtitle = "Thumbs up/down and listening patterns shape future picks",
+                    icon = Icons.Rounded.ThumbUp,
+                    title = automixLearnTitle,
+                    subtitle = stringResource(R.string.automix_learn_subtitle),
                     trailing = {
                         IosSwitch(
                             checked = automixLearn,
@@ -1155,36 +1163,32 @@ fun SettingsScreen(
                     },
                 )
             }
-            row("Reset learned preferences", "learning", "reset", "taste") {
+            val automixResetTitle = stringResource(R.string.automix_learn_reset)
+            val automixResetDone = stringResource(R.string.automix_learn_reset_done)
+            val automixResetFailed = stringResource(R.string.automix_learn_reset_failed)
+            row(automixResetTitle, "automix", "learning", "reset", "taste") {
                 SettingsRow(
                     icon = Icons.Rounded.Cached,
-                    title = "Reset learned preferences",
-                    subtitle = "Clear everything Automix learned from your reactions",
+                    title = automixResetTitle,
+                    subtitle = stringResource(R.string.automix_learn_reset_subtitle),
                     onClick = {
                         backupScope.launch {
                             val cleared = djmixServices.resetLearnedPreferences().await()
                             Toast.makeText(
                                 context,
-                                if (cleared) "Learned preferences cleared" else "Could not clear preferences",
+                                if (cleared) automixResetDone else automixResetFailed,
                                 Toast.LENGTH_SHORT,
                             ).show()
                         }
                     },
                 )
             }
-            row("History", "mix", "transitions", "past") {
-                SettingsRow(
-                    icon = Icons.Rounded.History,
-                    title = "History",
-                    subtitle = "Last 100 transitions",
-                    onClick = { showMixHistory = true },
-                )
-            }
-            row("Inspector", "mix", "details") {
+            val automixTechnicalTitle = stringResource(R.string.automix_technical)
+            row(automixTechnicalTitle, "automix", "inspector", "mix", "details", "diagnostics") {
                 SettingsRow(
                     icon = SfIcons.BarChart,
-                    title = "Inspector",
-                    subtitle = "Show mix details from the player chip",
+                    title = automixTechnicalTitle,
+                    subtitle = stringResource(R.string.automix_technical_subtitle),
                     trailing = {
                         IosSwitch(
                             checked = automixInspectorOn,
@@ -1195,11 +1199,12 @@ fun SettingsScreen(
                 )
             }
             if (automixDevUnlocked) {
-                row("Safe mode", "developer", "safe") {
+                val automixSafeModeTitle = stringResource(R.string.automix_safe_mode)
+                row(automixSafeModeTitle, "automix", "developer", "safe") {
                     SettingsRow(
                         icon = Icons.Rounded.Shield,
-                        title = "Safe mode",
-                        subtitle = "S1/S5 straight blends only",
+                        title = automixSafeModeTitle,
+                        subtitle = stringResource(R.string.automix_safe_mode_subtitle),
                         trailing = {
                             IosSwitch(
                                 checked = developerFlags.safeMode,
@@ -1209,6 +1214,16 @@ fun SettingsScreen(
                         onClick = { djmixFlags.setSafeMode(!developerFlags.safeMode) },
                     )
                 }
+            }
+            }
+            val automixHistoryTitle = stringResource(R.string.automix_history)
+            row(automixHistoryTitle, "automix", "mix", "transitions", "past", "history") {
+                SettingsRow(
+                    icon = Icons.Rounded.History,
+                    title = automixHistoryTitle,
+                    subtitle = stringResource(R.string.automix_history_subtitle),
+                    onClick = { showMixHistory = true },
+                )
             }
             val skipSilenceTitle = stringResource(R.string.skip_silence)
             row(skipSilenceTitle, "silence") {
@@ -2641,7 +2656,7 @@ fun SettingsScreen(
                         val identity = record?.let { djmixServices.ratingIdentityFor(it) }
                         val saved = identity?.let { djmixServices.recordExplicitRating(it, rating).await() } == true
                         if (saved) mixHistoryTick++ else {
-                            Toast.makeText(context, "Rating not saved", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, context.getString(R.string.automix_history_rating_failed), Toast.LENGTH_SHORT).show()
                         }
                     }
                 },

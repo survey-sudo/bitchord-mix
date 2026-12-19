@@ -1,12 +1,12 @@
 <resources>
     <string name="import_official_title" translatable="false">Import from official BitChord backup</string>
     <string name="import_official_subtitle" translatable="false">Settings and listening history from the official app</string>
-    <string name="import_official_steps" translatable="false">In the official BitChord app, open Settings, then Your data, then Export data, and save the JSON file. Choose that file here.\n\nSettings, Automix, crossfade, lyrics sources, and listening history are restored. Sign-in, addon configuration, passwords, and the download checklist are not in that file, so they stay in the official app. Tracks already saved to Music/BitChord still show under Local music. If you had picked a local-music folder, pick it again so this app can read it.</string>
+    <string name="import_official_steps" translatable="false">In the official BitChord app, open Settings, then Your data, then Export data, and save the JSON file. Choose that file here.\n\nSettings, AutoMix, crossfade, lyrics sources, and listening history are restored. Sign-in, addon configuration, passwords, and the download checklist are not in that file, so they stay in the official app. Tracks already saved to Music/BitChord still show under Local music. If you had picked a local-music folder, pick it again so this app can read it.</string>
     <string name="import_official_succeeded" translatable="false">Restored %1$d settings and %2$d months of listening from BitChord %3$s. Sign in again for your library.</string>
     <string name="onboarding_import_official" translatable="false">Import from official BitChord backup</string>
     <!-- AUTOMIX-V2(orch) -->
     <string name="automix_dj_level" translatable="false">DJ level</string>
-    <string name="automix_dj_level_subtitle" translatable="false">How much DJ Automix plays between songs</string>
+    <string name="automix_dj_level_subtitle" translatable="false">How much DJ AutoMix plays between songs</string>
     <string name="automix_dj_level_footer" translatable="false">Every level beat-matches on the phrase and keeps one bassline at a time. Higher levels add stem tricks and effects, and fall back to a clean fade when a pair doesn\'t suit them.</string>
     <string name="automix_dj_subtle" translatable="false">Subtle</string>
     <string name="automix_dj_subtle_subtitle" translatable="false">Smooth blends and bass swaps, one light effect at most</string>
@@ -18,4 +18,31 @@
     <string name="automix_stems_subtitle" translatable="false">Splits vocals, drums, bass and other on the phone for cleaner swaps</string>
     <string name="automix_npu" translatable="false">Use the NPU</string>
     <string name="automix_npu_subtitle" translatable="false">Runs analysis on the Snapdragon neural engine when the QNN add-on is installed, with CPU fallback</string>
+    <!-- AutoMix settings group and its sheets -->
+    <string name="automix_energy" translatable="false">Mix energy</string>
+    <string name="automix_energy_subtitle" translatable="false">From smooth blends to big peak moments</string>
+    <string name="automix_energy_auto" translatable="false">Auto · %1$s</string>
+    <string name="automix_energy_auto_pending" translatable="false">Auto</string>
+    <string name="automix_learn" translatable="false">Learn from my reactions</string>
+    <string name="automix_learn_subtitle" translatable="false">Your thumbs up and down shape future mixes</string>
+    <string name="automix_learn_reset" translatable="false">Reset what AutoMix learned</string>
+    <string name="automix_learn_reset_subtitle" translatable="false">Forget every reaction so far</string>
+    <string name="automix_learn_reset_done" translatable="false">AutoMix forgot your reactions</string>
+    <string name="automix_learn_reset_failed" translatable="false">Couldn\'t reset. Try again.</string>
+    <string name="automix_history" translatable="false">Mix history</string>
+    <string name="automix_history_subtitle" translatable="false">Your last 100 transitions, to rate or flag</string>
+    <string name="automix_history_empty" translatable="false">No mixes yet. Transitions show up here after AutoMix plays them.</string>
+    <string name="automix_history_hint" translatable="false">Tap ⋮ or long-press a mix to rate or flag it.</string>
+    <string name="automix_history_rate_up" translatable="false">Sounded good</string>
+    <string name="automix_history_rate_down" translatable="false">Sounded off</string>
+    <string name="automix_history_flag" translatable="false">Flag for a report</string>
+    <string name="automix_history_rating_failed" translatable="false">Couldn\'t save the rating</string>
+    <string name="automix_technical" translatable="false">Technical details</string>
+    <string name="automix_technical_subtitle" translatable="false">Readiness, timings and move scores in the mix view</string>
+    <string name="automix_safe_mode" translatable="false">Safe mode</string>
+    <string name="automix_safe_mode_subtitle" translatable="false">Plain blends only (developer)</string>
+    <string name="automix_first_run_title" translatable="false">Meet AutoMix</string>
+    <string name="automix_first_run_body" translatable="false">AutoMix beat-matches each song into the next. Auto picks the energy for every pair, or drag the slider to set it yourself.</string>
+    <string name="automix_first_run_footer" translatable="false">Tap the AutoMix label in the player to see each mix.</string>
+    <string name="automix_first_run_start" translatable="false">Start mixing</string>
 </resources>

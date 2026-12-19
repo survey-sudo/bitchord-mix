@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
@@ -46,14 +47,15 @@ fun MixEnergySlider(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(Modifier.weight(1f)) {
-                Text("Mix Energy", style = MaterialTheme.typography.titleSmall)
+                Text("Mix energy", style = MaterialTheme.typography.titleSmall)
                 Text(
                     text = if (auto && !dragged) {
-                        effectiveEnergy?.let { "Auto · ${mixEnergyLabel(it)} · $it" } ?: "Auto · Matching songs"
+                        effectiveEnergy?.let { "Auto · ${mixEnergyLabel(it)} · $it" } ?: "Auto · matched to each pair"
                     } else {
                         "${mixEnergyLabel(value)} · $value"
                     },
                     style = MaterialTheme.typography.labelLarge,
+                    color = LocalContentColor.current.copy(alpha = 0.72f),
                 )
             }
             if (onAuto != null && !auto) {
@@ -63,7 +65,7 @@ fun MixEnergySlider(
                         onAuto()
                     },
                     modifier = Modifier.semantics {
-                        contentDescription = "Reset Mix Energy to Auto"
+                        contentDescription = "Set mix energy back to Auto"
                     },
                 ) {
                     Text("Auto")
@@ -87,13 +89,13 @@ fun MixEnergySlider(
             valueRange = 0f..100f,
             steps = 99,
             modifier = Modifier.fillMaxWidth().semantics {
-                contentDescription = "Mix Energy"
+                contentDescription = "Mix energy"
                 stateDescription = "${mixEnergyLabel(value)}, $value of 100"
             },
         )
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text("Smooth", style = MaterialTheme.typography.bodySmall)
-            Text("Wild", style = MaterialTheme.typography.bodySmall)
+            Text("Smooth", style = MaterialTheme.typography.bodySmall, color = LocalContentColor.current.copy(alpha = 0.6f))
+            Text("Wild", style = MaterialTheme.typography.bodySmall, color = LocalContentColor.current.copy(alpha = 0.6f))
         }
     }
 }

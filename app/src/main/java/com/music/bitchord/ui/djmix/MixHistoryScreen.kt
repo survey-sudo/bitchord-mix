@@ -36,10 +36,22 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
+import android.text.format.DateUtils
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import com.music.bitchord.R
 import com.music.bitchord.playback.djmix.store.TransitionRecord
-import java.text.SimpleDateFormat
-import java.util.Date
+import com.music.bitchord.playback.djmix.vc105MoveProfile
 import java.util.Locale
+
+/** "Bass Swap" for "S2": the name the player showed, never the catalog key. */
+internal fun mixHistoryMoveName(record: TransitionRecord): String =
+    vc105MoveProfile(record.recipe, null) ?: record.recipe
+
+/** "FESTIVAL" → "Festival". */
+internal fun mixHistoryLevelName(level: String): String =
+    level.trim().lowercase(Locale.ROOT).replaceFirstChar { it.titlecase(Locale.ROOT) }
 
 /**
  * Automix history (Part B9.3 / M7): last 100 transitions, newest first.
@@ -65,21 +77,44 @@ fun MixHistoryScreen(
     onFlag: (TransitionRecord) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val timeFormat = remember {
-        SimpleDateFormat("MM-dd HH:mm", Locale.US)
+    val context = LocalContext.current
+    fun whenPlayed(ms: Long): String = DateUtils.formatDateTime(
+        context, ms,
+        DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_SHOW_TIME or DateUtils.FORMAT_ABBREV_MONTH,
+    )
+    Column(modifier = modifier.fillMaxSize()) {
+        Text(
+            text = stringResource(R.string.automix_history),
+            style = MaterialTheme.typography.titleLarge,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 4.dp),
+        )
+        Text(
+            text = stringResource(if (records.isEmpty()) R.string.automix_history_empty else R.string.automix_history_hint),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 8.dp),
+        )
+        if (records.isNotEmpty()) MixHistoryList(records, ::whenPlayed, onRecordClick, onRate, onFlag)
     }
-    if (records.isEmpty()) {
-        Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Text("No mixes yet", style = MaterialTheme.typography.bodyMedium)
-        }
-        return
-    }
+}
+
+@Composable
+private fun MixHistoryList(
+    records: List<TransitionRecord>,
+    whenPlayed: (Long) -> String,
+    onRecordClick: (TransitionRecord) -> Unit,
+    onRate: (recordId: Long, rating: Int) -> Unit,
+    onFlag: (TransitionRecord) -> Unit,
+) {
     LazyColumn(
-        modifier = modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
-        contentPadding = PaddingValues(vertical = 8.dp),
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(bottom = 24.dp),
     ) {
         items(records, key = { it.id }) { record ->
+            val move = mixHistoryMoveName(record)
+            val level = mixHistoryLevelName(record.level)
+            val played = whenPlayed(record.createdAt)
             var menuExpanded by remember(record.id) { mutableStateOf(false) }
             Row(
                 modifier = Modifier
@@ -92,25 +127,24 @@ fun MixHistoryScreen(
                         onLongClick = { menuExpanded = true },
                     )
                     .semantics(mergeDescendants = true) {
-                        contentDescription = "Mix ${record.recipe}, ${record.level}, " +
-                            timeFormat.format(Date(record.createdAt))
+                        contentDescription = "$move, $level, $played"
                         stateDescription = when (record.rating) {
                             1 -> "Rated up"
                             -1 -> "Rated down"
                             else -> "Not rated"
                         }
                     }
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                    .padding(start = 20.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "${record.recipe} · ${record.level}",
+                        text = move,
                         style = MaterialTheme.typography.titleSmall,
                     )
                     Text(
-                        text = timeFormat.format(Date(record.createdAt)),
+                        text = "$level · $played",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -141,7 +175,7 @@ fun MixHistoryScreen(
                         onDismissRequest = { menuExpanded = false },
                     ) {
                         DropdownMenuItem(
-                            text = { Text("👍 Rate up") },
+                            text = { Text(stringResource(R.string.automix_history_rate_up)) },
                             modifier = Modifier.semantics { selected = record.rating == 1 },
                             leadingIcon = {
                                 Icon(
@@ -158,7 +192,7 @@ fun MixHistoryScreen(
                             },
                         )
                         DropdownMenuItem(
-                            text = { Text("👎 Rate down") },
+                            text = { Text(stringResource(R.string.automix_history_rate_down)) },
                             modifier = Modifier.semantics { selected = record.rating == -1 },
                             leadingIcon = {
                                 Icon(
@@ -175,7 +209,7 @@ fun MixHistoryScreen(
                             },
                         )
                         DropdownMenuItem(
-                            text = { Text("Flag this mix") },
+                            text = { Text(stringResource(R.string.automix_history_flag)) },
                             leadingIcon = {
                                 Icon(Icons.Rounded.Flag, contentDescription = null)
                             },

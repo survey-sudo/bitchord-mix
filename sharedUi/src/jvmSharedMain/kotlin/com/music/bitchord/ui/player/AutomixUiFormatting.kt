@@ -35,11 +35,29 @@ private val TASTE_SUFFIX = Regex("(?:\\s*·\\s*)?your taste: [+-]\\d+\\.\\d{2}\\
 
 internal fun preferredAutomixMove(vararg labels: String?): String? {
     val candidates = labels.mapNotNull { it?.trim()?.takeIf(String::isNotEmpty) }
-    return candidates.firstOrNull {
-        !it.equals("crossfade", true) && !it.startsWith("classic crossfade", true) &&
-            !it.startsWith("recovery crossfade", true)
-    }
+    return automixMoveTitle(
+        candidates.firstOrNull {
+            !it.equals("crossfade", true) && !it.startsWith("classic crossfade", true) &&
+                !it.startsWith("recovery crossfade", true)
+        },
+    )
 }
+
+/**
+ * The name a listener sees for a move. The execution descriptor appends the
+ * engine that rendered it ("Phrase Blend · LR4 EQ", "Dub-Echo Bridge · Native");
+ * that says how the mix was built, not what it sounds like, so the chip and the
+ * popup headline drop it and Technical details keeps it. Every other part of a
+ * name ("Filter Wash · Echo") is kept as it is.
+ */
+fun automixMoveTitle(raw: String?): String? {
+    val parts = raw?.split(" · ")?.map(String::trim)?.filter(String::isNotEmpty) ?: return null
+    val kept = parts.filterIndexed { index, part -> index == 0 || part !in ENGINE_TIER_SUFFIXES }
+        .map { if (it.startsWith("FDN ")) "Reverb " + it.removePrefix("FDN ") else it }
+    return kept.joinToString(" · ").takeIf(String::isNotEmpty)
+}
+
+private val ENGINE_TIER_SUFFIXES = setOf("LR4 EQ", "Native", "Organic", "4-Stem", "Vocal-Stem")
 
 /** The single player label. Diagnostic headlines never escape into the chip. */
 fun automixChipLabel(

@@ -67,6 +67,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
@@ -179,7 +181,10 @@ private val RatedDownColor = Color(0xFFFF5252)
 private const val UnknownMeasurement = "—"
 
 /** Short "why this rung" line shared by the player status and the mix popup. */
-internal fun automixReasonLine(status: AutomixStatus?): String = com.music.bitchord.playback.smart.automixStatusLine(status)
+internal fun automixReasonLine(status: AutomixStatus?): String = com.music.bitchord.playback.smart.automixStatusLine(
+    // The move as the listener names it: the engine tier stays under Technical details.
+    status?.let { it.copy(honestMove = automixMoveTitle(it.honestMove.ifBlank { it.rung }).orEmpty()) },
+)
 
 internal fun mixNowActionReady(canMixNow: Boolean, state: MixInspectorState): Boolean =
     state.phase < MixInspectorPhase.ARMED && (canMixNow || state.nativeSessionReady)
@@ -345,15 +350,21 @@ internal fun MixViewPopup(
                 }
                 // One bounded scroll area: every measurement remains reachable on a
                 // phone or a short landscape window, with close/remix kept in reach.
+                // The card is always dark, so un-tinted text (the energy slider, button
+                // labels) takes white ink instead of the theme's near-black content colour.
                 Column(
                     modifier = Modifier
                         .weight(1f, fill = false)
                         .verticalScroll(rememberScrollState())
                         .padding(bottom = 16.dp),
                 ) {
-                    // AE3 (M7) order (Part A §7 / B9.2): header → dual-waveform
-                    // timeline → readiness → why → actions → Details.
+                CompositionLocalProvider(LocalContentColor provides Color.White) {
+                    // Order: the pair and the move (with its effects) → dual-waveform
+                    // timeline → energy → why → actions → Technical details.
                     if (inspector != null) InspectorHeader(inspector, inspectorHeld, view)
+                    if (inspector != null && inspector.effects.isNotEmpty()) {
+                        InspectorFxChips(inspector.effects)
+                    }
                     if (view != null || inspector == null) {
                         if (inspector != null) {
                             Spacer(Modifier.height(12.dp))
@@ -369,6 +380,8 @@ internal fun MixViewPopup(
                             live = live && view != null,
                             showStatusReason = inspector == null,
                             reduceMotion = reduceAnimation,
+                            // The inspector header already names the move and lists the effects.
+                            showMoveAndFx = inspector == null,
                         )
                     }
                     if (PlayerSettings.canSetMixEnergy) {
@@ -378,10 +391,6 @@ internal fun MixViewPopup(
                         MixEnergySlider(energy, PlayerSettings::setAutomixEnergy, Modifier.padding(16.dp),
                             auto = mode == com.music.bitchord.djmix.core.contracts.MixEnergyMode.AUTO,
                             effectiveEnergy = effective, onAuto = PlayerSettings::setAutomixEnergyAuto)
-                    }
-                    if (inspector != null && inspector.effects.isNotEmpty()) {
-                        Spacer(Modifier.height(8.dp))
-                        InspectorFxChips(inspector.effects)
                     }
                     if (inspector != null) {
                         Spacer(Modifier.height(16.dp))
@@ -412,6 +421,7 @@ internal fun MixViewPopup(
                             modifier = Modifier.padding(horizontal = 16.dp),
                         )
                     }
+                }
                 }
             }
         }
@@ -456,7 +466,7 @@ private fun InspectorHeader(state: MixInspectorState, held: Boolean, view: MixTr
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             InspectorStatus(
-                label = "Mix Energy",
+                label = stringResource(Res.string.mix_inspector_energy),
                 value = "${mixEnergyLabel(state.mixEnergy)} · ${state.mixEnergy}",
                 modifier = Modifier.weight(0.38f).fillMaxHeight(),
             )
@@ -470,7 +480,7 @@ private fun InspectorHeader(state: MixInspectorState, held: Boolean, view: MixTr
         InspectorSectionTitle(stringResource(Res.string.mix_inspector_recipe))
         Spacer(Modifier.height(6.dp))
         Text(
-            text = state.honestMoveName.takeIf { it.isNotBlank() }
+            text = automixMoveTitle(state.honestMoveName)
                 ?: preferredAutomixMove(view?.vc105RackProfile, state.recipeName, view?.activeFxLabel)
                 ?: stringResource(Res.string.mix_inspector_recipe_pending),
             style = MaterialTheme.typography.titleLarge,
@@ -485,13 +495,12 @@ private fun InspectorHeader(state: MixInspectorState, held: Boolean, view: MixTr
                 color = InspectorText,
             )
         }
-        if (state.engineTierLabel.isNotBlank() || state.acousticPassed.isNotEmpty()) {
+        // What the phone measured on the real audio. The engine tier that built the
+        // mix is a technical detail and lives under Technical details.
+        if (state.acousticPassed.isNotEmpty()) {
             Spacer(Modifier.height(8.dp))
             Text(
-                text = buildList {
-                    if (state.engineTierLabel.isNotBlank()) add(state.engineTierLabel)
-                    state.acousticPassed.forEach { add("$it ✓") }
-                }.joinToString("   "),
+                text = state.acousticPassed.joinToString(" · ") { "$it ✓" },
                 style = MaterialTheme.typography.labelLarge,
                 color = HighColor,
             )
@@ -525,29 +534,22 @@ private fun MixInspectorDetailsContent(
 ) {
     var detailsExpanded by remember(state.key) { mutableStateOf(false) }
     val technicalStatus by PlayerSettings.automixStatus.collectAsStateWithLifecycle()
+    val showTechnical by PlayerSettings.automixTechnicalDetails.collectAsStateWithLifecycle()
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-        // Readiness bar (Part A §7): stage completion at a glance.
-        Text(
-            text = inspectorReadinessText(state),
-            style = MaterialTheme.typography.labelLarge,
-            color = Color.White,
-            modifier = Modifier.clearAndSetSemantics {
-                contentDescription = inspectorReadinessContentDescription(state)
-            },
-        )
-        Spacer(Modifier.height(6.dp))
         // The reason and frozen delta stay separate until presentation.
         val why = com.music.bitchord.playback.smart.splitUserFacingCopy(
             state.reason?.takeIf { it.isNotBlank() }
                 ?: stringResource(Res.string.mix_inspector_reason_pending),
         ).first.ifBlank { stringResource(Res.string.mix_inspector_reason_pending) }
+        InspectorSectionTitle(stringResource(Res.string.mix_inspector_why))
+        Spacer(Modifier.height(4.dp))
         Text(
             text = inspectorWhyText(why, state.tasteAdjustment, state.learningEnabled),
             style = MaterialTheme.typography.bodyMedium,
             color = InspectorText,
         )
-        Spacer(Modifier.height(8.dp))
-        // Director actions: "Try another mix", "Mix Now (Next 4 Bars)", thumbs, flag.
+        Spacer(Modifier.height(12.dp))
+        // Director actions: "Try another move", "Mix now", thumbs, flag.
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -556,14 +558,15 @@ private fun MixInspectorDetailsContent(
             FlowRow(
                 modifier = Modifier.weight(1f),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 if (state.remixAvailable && onRemix != null) {
                     val remixRejected = stringResource(Res.string.mix_inspector_remix_rejected)
-                    TextButton(
+                    InspectorActionButton(
+                        text = stringResource(Res.string.mix_inspector_try_another),
+                        enabled = true,
                         onClick = { if (!onRemix()) PlayerPlatform.host.showMessage(remixRejected) },
-                        modifier = Modifier.semantics { contentDescription = "Try Another Move" },
-                    ) { Text("Try Another Move") }
+                    )
                 }
                 if (onMixNow != null && !live && state.phase < MixInspectorPhase.ARMED) {
                     MixNowActionButton(
@@ -602,42 +605,51 @@ private fun MixInspectorDetailsContent(
         if (onMixNow != null && !live && state.phase < MixInspectorPhase.ARMED && !mixNowActionReady(view?.canMixNow == true, state)) {
             Spacer(Modifier.height(4.dp))
             Text(
-                text = "Mix Now unlocks once preparation is ready with >4 bars remaining.",
+                text = stringResource(Res.string.mix_inspector_mix_now_waiting),
                 style = MaterialTheme.typography.bodySmall,
                 color = SecondaryText,
             )
         }
         if (!state.remixAvailable && !state.remixUnavailableReason.isNullOrBlank()) {
+            Spacer(Modifier.height(4.dp))
             Text(
                 text = state.remixUnavailableReason.orEmpty(),
                 style = MaterialTheme.typography.bodySmall,
                 color = SecondaryText,
             )
         }
-        Spacer(Modifier.height(4.dp))
-        // Collapsible Details, collapsed by default: raw scores table,
-        // timings, execution path, fallback reason.
+        if (showTechnical) {
+        Spacer(Modifier.height(12.dp))
+        // Collapsible Technical details, collapsed by default: readiness, ids,
+        // execution path, raw scores, timings and the fallback reason.
+        val detailsLabel = stringResource(Res.string.mix_inspector_technical)
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .clickable(
+                    role = androidx.compose.ui.semantics.Role.Button,
+                    onClickLabel = if (detailsExpanded) "Hide details" else "Show details",
+                ) { detailsExpanded = !detailsExpanded }
+                .semantics {
+                    heading()
+                    stateDescription = if (detailsExpanded) "Expanded" else "Collapsed"
+                }
+                .padding(vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "DJ Technical Inspector",
+                text = detailsLabel,
                 style = MaterialTheme.typography.titleSmall,
-                modifier = Modifier.weight(1f).semantics { heading() },
+                fontWeight = FontWeight.SemiBold,
+                color = InspectorText,
+                modifier = Modifier.weight(1f),
             )
-            IconButton(
-                onClick = { detailsExpanded = !detailsExpanded },
-                modifier = Modifier.semantics {
-                    stateDescription = if (detailsExpanded) "Expanded" else "Collapsed"
-                },
-            ) {
-                Icon(
-                    if (detailsExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                    contentDescription = if (detailsExpanded) "Hide details" else "Show details",
-                    tint = InspectorText,
-                )
-            }
+            Icon(
+                if (detailsExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                contentDescription = null,
+                tint = InspectorText,
+            )
         }
         if (detailsExpanded) {
             Column(
@@ -647,6 +659,12 @@ private fun MixInspectorDetailsContent(
                     .background(PanelColor.copy(alpha = 0.65f))
                     .padding(horizontal = 12.dp, vertical = 4.dp),
             ) {
+                InspectorDetailRow(stringResource(Res.string.mix_inspector_readiness), inspectorReadinessText(state))
+                InspectorDetailRow(stringResource(Res.string.mix_inspector_current), inspectorTrackIdentity(state.current))
+                InspectorDetailRow(stringResource(Res.string.mix_inspector_next), inspectorTrackIdentity(state.next))
+                if (state.engineTierLabel.isNotBlank()) {
+                    InspectorDetailRow(stringResource(Res.string.mix_inspector_engine), state.engineTierLabel)
+                }
                 val technical = listOf(state.technicalDiagnostics, technicalStatus?.technicalDetail.orEmpty())
                     .filter { it.isNotBlank() }
                     .distinct()
@@ -660,7 +678,7 @@ private fun MixInspectorDetailsContent(
                 // The recipe id stays behind Details (raw debug value).
                 if (!state.recipeId.isNullOrBlank() && state.recipeId != state.recipeName) {
                     InspectorDetailRow(
-                        stringResource(Res.string.mix_inspector_recipe),
+                        stringResource(Res.string.mix_inspector_move_id),
                         state.recipeId.orEmpty(),
                     )
                 }
@@ -843,6 +861,7 @@ private fun MixInspectorDetailsContent(
             }
         }
         }
+        }
     }
 }
 
@@ -860,30 +879,22 @@ private fun InspectorTrack(track: MixInspectorTrack, label: String, color: Color
             if (track.artist.isNotBlank()) {
                 Text(text = track.artist, style = MaterialTheme.typography.bodySmall, color = InspectorText)
             }
-            Spacer(Modifier.height(4.dp))
-            Text(
-                text = stringResource(Res.string.mix_inspector_track_id, track.mediaId),
-                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                color = SecondaryText,
-            )
-            track.identity?.let { identity ->
-                identity.queueEntryId?.takeIf { it.isNotBlank() }?.let {
-                    Text(
-                        text = stringResource(Res.string.mix_inspector_queue_entry, it),
-                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                        color = SecondaryText,
-                    )
-                }
-                Text(
-                    // Human-readable occurrence number; the contract retains the zero-based identity.
-                    text = stringResource(Res.string.mix_inspector_queue_occurrence, identity.occurrence + 1),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = SecondaryText,
-                )
-            }
         }
     }
 }
+
+/** Track id, queue entry and occurrence: what a flag report names, kept under Technical details. */
+@Composable
+private fun inspectorTrackIdentity(track: MixInspectorTrack): String = buildList {
+    add(stringResource(Res.string.mix_inspector_track_id, track.mediaId))
+    track.identity?.let { identity ->
+        identity.queueEntryId?.takeIf { it.isNotBlank() }?.let {
+            add(stringResource(Res.string.mix_inspector_queue_entry, it))
+        }
+        // Human-readable occurrence number; the contract retains the zero-based identity.
+        add(stringResource(Res.string.mix_inspector_queue_occurrence, identity.occurrence + 1))
+    }
+}.joinToString("\n")
 
 @Composable
 private fun InspectorStatus(label: String, value: String, modifier: Modifier = Modifier) {
@@ -969,21 +980,21 @@ private fun InspectorFxChips(effects: List<String>) {
     FlowRow(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+        modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 10.dp),
     ) {
         effects.forEachIndexed { index, effect ->
             val color = palette[index % palette.size]
             Text(
-                text = effect.uppercase(),
+                text = effect,
                 style = MaterialTheme.typography.labelSmall,
-                fontWeight = FontWeight.Bold,
+                fontWeight = FontWeight.SemiBold,
                 color = color,
                 maxLines = 1,
                 modifier = Modifier
                     .clip(RoundedCornerShape(6.dp))
-                    .background(color.copy(alpha = 0.18f))
-                    .border(0.5.dp, color.copy(alpha = 0.5f), RoundedCornerShape(6.dp))
-                    .padding(horizontal = 7.dp, vertical = 3.dp)
+                    .background(color.copy(alpha = 0.14f))
+                    .border(0.5.dp, color.copy(alpha = 0.35f), RoundedCornerShape(6.dp))
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
                     .semantics { contentDescription = "Effect: $effect" },
             )
         }
@@ -1023,6 +1034,7 @@ internal fun MixViewContent(
     live: Boolean = true,
     showStatusReason: Boolean = true,
     reduceMotion: Boolean = false,
+    showMoveAndFx: Boolean = true,
 ) {
     val sweep = rememberSkeletonSweep(
         active = (view.outgoing.analysing || view.incoming.analysing ||
@@ -1034,7 +1046,7 @@ internal fun MixViewContent(
         MixDecks(view, progress, live, sweep, reduceMotion)
         Spacer(Modifier.height(12.dp))
         DeckHeader(view.incoming, sweep, Modifier.padding(horizontal = 14.dp))
-        LiveTransitionDeckHud(view = view, progress = progress, live = live)
+        LiveTransitionDeckHud(view = view, progress = progress, live = live, showMoveAndFx = showMoveAndFx)
         // FORK-HOOK(player-status): one-line "why" footer matching player status
         val status by PlayerSettings.automixStatus.collectAsStateWithLifecycle()
         val why = automixReasonLine(status)
@@ -1057,30 +1069,56 @@ private fun MixNowActionButton(
     onMixNow: () -> Boolean,
     modifier: Modifier = Modifier,
 ) {
-    val containerColor = if (canMixNow) FrameColor.copy(alpha = 0.22f) else ChipColor.copy(alpha = 0.55f)
-    val contentColor = if (canMixNow) Color.White else SecondaryText
-    val borderColor = if (canMixNow) FrameColor.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.14f)
+    val unavailable = stringResource(Res.string.mix_inspector_mix_now_unavailable)
+    InspectorActionButton(
+        text = stringResource(Res.string.mix_inspector_mix_now),
+        enabled = canMixNow,
+        onClick = {
+            if (!canMixNow || !onMixNow()) PlayerPlatform.host.showMessage(unavailable)
+        },
+        contentDescription = if (canMixNow) {
+            stringResource(Res.string.mix_inspector_mix_now_description)
+        } else {
+            unavailable
+        },
+        modifier = modifier,
+    )
+}
+
+/**
+ * The popup's one button style: a quiet outlined pill, lit when it can act. A dimmed
+ * button still takes the tap so it can say why it is waiting.
+ */
+@Composable
+private fun InspectorActionButton(
+    text: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    contentDescription: String? = null,
+) {
+    val containerColor = if (enabled) FrameColor.copy(alpha = 0.22f) else ChipColor.copy(alpha = 0.55f)
+    val contentColor = if (enabled) Color.White else SecondaryText
+    val borderColor = if (enabled) FrameColor.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.14f)
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(10.dp))
+            .heightIn(min = 36.dp)
+            .clip(RoundedCornerShape(18.dp))
             .background(containerColor)
-            .border(1.dp, borderColor, RoundedCornerShape(10.dp))
-            .clickable {
-                if (!canMixNow || !onMixNow()) {
-                    PlayerPlatform.host.showMessage("Mix Now unavailable until transition prep is ready")
-                }
-            }
-            .padding(horizontal = 12.dp, vertical = 8.dp)
-            .semantics {
-                contentDescription = if (canMixNow) {
-                    "Mix Now in next 4 bars"
+            .border(1.dp, borderColor, RoundedCornerShape(18.dp))
+            .clickable(role = androidx.compose.ui.semantics.Role.Button, onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 8.dp)
+            .then(
+                if (contentDescription != null) {
+                    Modifier.semantics { this.contentDescription = contentDescription }
                 } else {
-                    "Mix Now unavailable until transition prep is ready"
-                }
-            },
+                    Modifier
+                },
+            ),
+        contentAlignment = Alignment.Center,
     ) {
         Text(
-            text = "Mix Now (Next 4 Bars)",
+            text = text,
             style = MaterialTheme.typography.labelLarge,
             fontWeight = FontWeight.SemiBold,
             color = contentColor,
@@ -1095,6 +1133,7 @@ private fun LiveTransitionDeckHud(
     view: MixTransitionView,
     progress: State<Float>,
     live: Boolean,
+    showMoveAndFx: Boolean = true,
 ) {
     val showBpmGlide = !view.outgoing.analysing && !view.incoming.analysing &&
         view.outgoing.bpm > 0.0 && view.incoming.bpm > 0.0
@@ -1102,8 +1141,8 @@ private fun LiveTransitionDeckHud(
     val countdownSec = view.countdownSec
     val showCountdown = countdownSec != null && countdownSec > 0 && !live
     val move = preferredAutomixMove(view.vc105RackProfile, view.activeFxLabel)
-    val showMove = move != null
-    val showFx = !view.activeFxLabel.isNullOrBlank()
+    val showMove = move != null && showMoveAndFx
+    val showFx = !view.activeFxLabel.isNullOrBlank() && showMoveAndFx
 
     Spacer(Modifier.height(12.dp))
     Column(
@@ -1129,7 +1168,7 @@ private fun LiveTransitionDeckHud(
                 )
             } else if (live) {
                 DeckHudBadge(
-                    text = "Live Mix",
+                    text = "Mixing now",
                     tint = Color(0xFF00C853),
                 )
             }
@@ -1165,14 +1204,14 @@ private fun LiveTransitionDeckHud(
                     String.format(Locale.ROOT, "%+.1f", semi)
                 }
                 DeckHudBadge(
-                    text = "$semiStr st Formant-Locked",
+                    text = "Key shift $semiStr st",
                     tint = Color(0xFFE040FB),
                     tabular = true,
                 )
             }
             if (!view.stemActivityAvailable) {
                 DeckHudBadge(
-                    text = "EQ / Filter Mode (No Stems)",
+                    text = "EQ blend · no stems",
                     tint = SecondaryText,
                 )
             }
@@ -1180,7 +1219,7 @@ private fun LiveTransitionDeckHud(
 
         if (showFx) {
             Text(
-                text = "FX · ${view.activeFxLabel}",
+                text = "Effects · ${view.activeFxLabel}",
                 style = MaterialTheme.typography.labelMedium,
                 color = InspectorText,
                 maxLines = 2,
@@ -1191,7 +1230,7 @@ private fun LiveTransitionDeckHud(
         if (view.stemActivityAvailable && (view.outStemLanes.isNotEmpty() || view.inStemLanes.isNotEmpty())) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "4-Stem Activity",
+                    text = "Stems",
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.SemiBold,
                     color = Color.White,
@@ -1261,7 +1300,7 @@ private fun StemDeckColumn(
         )
         if (lanes.isEmpty()) {
             Text(
-                text = "Full Mix (Dry)",
+                text = "Full track",
                 style = MaterialTheme.typography.labelSmall,
                 color = SecondaryText,
             )
@@ -1282,7 +1321,7 @@ private fun StemLaneRow(lane: StemLaneView) {
         else -> Color(0xFF00C853)
     }
     val pct = (lane.level.coerceIn(0f, 1f) * 100f).roundToInt()
-    val stateLabel = if (lane.muted) "MUTED" else "$pct%"
+    val stateLabel = if (lane.muted) "Muted" else "$pct%"
     Column(
         verticalArrangement = Arrangement.spacedBy(2.dp),
         modifier = Modifier.semantics(mergeDescendants = true) {

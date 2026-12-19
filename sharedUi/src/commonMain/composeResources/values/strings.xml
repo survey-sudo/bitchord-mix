@@ -6,11 +6,11 @@
     <string name="audio_output">Audio output</string>
     <string name="audio_output_playing">Playing here</string>
     <string name="audio_pipeline">Audio Pipeline</string>
-    <string name="automix_analysis_status">Automix · this song: %1$s · next: %2$s</string>
-    <string name="automix_not_supported_video">Automix not supported on video songs</string>
+    <string name="automix_analysis_status">AutoMix · this song: %1$s · next: %2$s</string>
+    <string name="automix_not_supported_video">AutoMix doesn\'t work on music videos</string>
     <string name="best_part">Best Part</string>
     <string name="best_part_description">Skip to the best part</string>
-    <string name="automix_stopped_in_party">Automix: stopped in listen together</string>
+    <string name="automix_stopped_in_party">AutoMix is off during Listen Together</string>
     <string name="autoplay">AutoPlay</string>
     <string name="autoplay_empty_description">Similar music will keep playing</string>
     <string name="autoplay_off">AutoPlay off</string>
@@ -282,7 +282,7 @@
     <string name="mix_view_one_bar">1 Bar</string>
     <string name="mix_view_seconds">%1$d sec</string>
     <string name="mix_view_bpm">%1$d bpm</string>
-    <string name="automix_overview_unavailable">No Automix transition coming up</string>
+    <string name="automix_overview_unavailable">No AutoMix transition coming up</string>
     <string name="queue_selected_count">%1$d selected</string>
     <string name="queue_select_all">Select all</string>
     <string name="queue_select">Select</string>

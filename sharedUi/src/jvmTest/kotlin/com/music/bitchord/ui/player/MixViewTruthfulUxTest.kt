@@ -20,6 +20,6 @@ class MixViewTruthfulUxTest {
         val reason = automixReasonLine(AutomixStatus("Mix in 0:18 · 8 bars · Drop Swap", "", "mix", .2f,
             honestMove = "Drop Swap · LR4 EQ", reason = "renderMs=20 kickLagMs=2 lufsDelta=0 cpuUs=300 tier=SAFE_TIER0 NATIVE_PCM",
             actualDeckOverlapMs = 16_000, overlapBars = 8))
-        assertEquals("Drop Swap · LR4 EQ, 8 bars", reason)
+        assertEquals("Drop Swap, 8 bars", reason)
     }
 }

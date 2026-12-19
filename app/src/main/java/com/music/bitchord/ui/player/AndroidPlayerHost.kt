@@ -503,6 +503,7 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
         override val automixEnergyMode get() = AppSettings.automixEnergyMode
         override val automixEffectiveEnergy get() = AppSettings.automixEffectiveEnergy
         override val canSetMixEnergy get() = true
+        override val automixTechnicalDetails get() = AppSettings.automixInspectorEnabled
         override fun setAutomixEnergy(value: Int) = AppSettings.setAutomixEnergy(value)
         override fun setAutomixEnergyAuto() = AppSettings.setAutomixEnergyAuto()
         override val smartFadeEnabled get() = AppSettings.smartFadeEnabled
