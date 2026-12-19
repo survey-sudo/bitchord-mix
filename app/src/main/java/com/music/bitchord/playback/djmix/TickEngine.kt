@@ -85,6 +85,8 @@ internal class TickEngine(private val host: TickEngineHost) {
     private var lastAnalysisRecoveryPositionMs: Long = Long.MIN_VALUE
     private var lastAnalysisRecoveryScrubSettledAtMs = 0L
     private var lastLoopTickPosMs = -1L
+    /** "Mixing", the bar's beat glow and the cover dissolve for the engine's own mixes. */
+    private val engineMixVisuals = EngineMixVisuals()
     private var earlyStemNextId: String? = null
     private var earlyStemConfirmed = false
 
@@ -365,8 +367,11 @@ internal class TickEngine(private val host: TickEngineHost) {
             // over and has no next item, so the legacy path cleared the bar's mix window every tick.
             enginePlayer()?.let { engine ->
                 this@TickEngine.publishEngineWindow(engine)
+                (engine as? EnginePlayer)?.let(engineMixVisuals::publish)
                 return
             }
+            // Back on ExoPlayer: anything the engine's mix put on screen goes with it.
+            engineMixVisuals.clear()
             val player = active()
             // Paused or buffering: the transition is no nearer, and a hold already
             // in place is still exactly as right as it was. The seek bar's marker
