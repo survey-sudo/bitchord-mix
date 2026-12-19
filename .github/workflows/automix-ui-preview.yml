@@ -1,0 +1,43 @@
+name: AutoMix UI preview
+
+# Design preview for the vc157 AutoMix UI pass: draws the mix view with sample
+# data, before (vc156) and after, on the desktop JVM. No Android build, no gate.
+on:
+  push:
+    branches: ['claude/automix-ui-preview']
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx3g -Dorg.gradle.daemon=false"
+      BEFORE: 86487d80
+      AFTER: b5797042
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: tool
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: temurin
+      - name: Render before and after
+        run: |
+          set -euo pipefail
+          unset ANDROID_HOME ANDROID_SDK_ROOT
+          for side in before after; do
+            ref=$BEFORE; [ "$side" = after ] && ref=$AFTER
+            git clone --quiet --no-checkout "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" "$side"
+            git -C "$side" checkout --quiet "$ref"
+            cp tool/tools/ui-preview/AutomixPreviewRender.kt "$side/sharedUi/src/jvmTest/kotlin/com/music/bitchord/ui/player/"
+            printf '\nkotlin { sourceSets { jvmTest.dependencies { implementation("org.jetbrains.skiko:skiko-awt-runtime-linux-x64:0.150.1") } } }\n' >> "$side/sharedUi/build.gradle.kts"
+            mkdir -p "out/$side"
+            (cd "$side" && AUTOMIX_PREVIEW_OUT="$GITHUB_WORKSPACE/out/$side" ./gradlew :sharedUi:jvmTest --tests "*AutomixPreviewRender*" --no-daemon --stacktrace -Djava.awt.headless=true) || echo "render failed for $side"
+          done
+          ls -la out/*
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: automix-ui-preview
+          path: out/
