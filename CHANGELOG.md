@@ -3,6 +3,24 @@
 One short section per build (Part B11.3). Install with `adb install -r`
 only — never uninstall, never clear data. versionCode only goes up.
 
+## 1.10.1-mix+64 (vc159 / AE 4)
+
+Fixes the three defects surfaced in the vc158 `SUPERSTAR` -> `Woo` flag bundle
+(PRs #3, #4, #5).
+
+- **Cover dissolve and glow on the real handover clock (PR #3).** The player
+  now tracks the engine's actual `handoverMixSec` / `firstAudibleInMixSec`
+  window instead of `overlapDurationMs`, so the cover dissolves through the
+  transition instead of being suppressed when `release - strike < 0.8 s`.
+- **Accurate post-handover native probe (PR #4).** `renderAcousticProbe`
+  temporarily suspends deck 1's live handover `fadeOutAt` while measuring
+  recovery and the first solo bar, eliminating the bogus post-handover
+  `ENERGY_HOLE` / `NATIVE_PCM FAILED` verdict and `+3.0 dB` tail boost.
+- **One-bar runway for unmatched native `RISER_BUILD_DROP` (PR #5).** Mirrors
+  commit `987ff5b` for `DROP_SWAP` so wide-tempo `F1` transitions give B a
+  full incoming bar to enter and open its low-pass instead of jumping in over
+  a single beat (`0.334 s` at `180 BPM`).
+
 ## 1.10.1-mix+63 (vc158 / AE 4)
 
 AE 4 is the continuous engine (one player for every AutoMix, since vc140) with
