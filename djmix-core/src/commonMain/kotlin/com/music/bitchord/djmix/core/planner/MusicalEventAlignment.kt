@@ -18,6 +18,10 @@ object MusicalEventAlignment {
      * auto-trim applied. Positive when a mellow A meets a loud B arrival.
      */
     const val ARRIVAL_LIFT_DB = "arrivalLiftDb"
+    private const val MAX_EVENT_ERROR_MS = 15.0
+    private const val EVENT_SNAP_MS = 40.0
+    /** Below [MAX_EVENT_ERROR_MS] so frame rounding in the built geometry cannot cross it. */
+    private const val LOOPED_EVENT_SNAP_MS = 12.0
 
     /** The loudness step a listener hears at the strike, or null without loudness curves. */
     internal fun arrivalLiftDb(plan: TransitionPlanV1, out: TrackAnalysisV3, incoming: TrackAnalysisV3,
@@ -59,15 +63,20 @@ object MusicalEventAlignment {
         return if (abs(lag) > 15) "double-drop-transient-misalignment" else null
     }
 
-    /** Keep a nearby analyzed beat exact; a genuine off-grid pickup remains explicit. */
+    /**
+     * Keep a nearby analyzed beat exact; a genuine off-grid pickup remains explicit. The build bends a straight
+     * deck onto that beat, but a looping deck keeps its cycle and is only checked. Naming a beat a looping deck
+     * cannot reach made the build refuse the plan and play the floor, so there the event is where the plan lands.
+     */
     internal fun freeze(plan: TransitionPlanV1, out: TrackAnalysisV3, incoming: TrackAnalysisV3): TransitionPlanV1 {
         val strike = (plan.swapDownbeatMs - plan.frozenExitMs).toDouble()
-        fun event(track: TrackAnalysisV3, source: Long): Double {
+        fun event(track: TrackAnalysisV3, source: Long, looped: Boolean): Double {
+            val reach = if (looped) LOOPED_EVENT_SNAP_MS else EVENT_SNAP_MS
             val beat = track.beatsMs.minByOrNull { abs(it - source) }
-            return (beat?.takeIf { track.gridConfidence >= .45f && abs(it - source) <= 40 } ?: source).toDouble()
+            return (beat?.takeIf { track.gridConfidence >= .45f && abs(it - source) <= reach } ?: source).toDouble()
         }
-        val outEvent = event(out, plan.outgoingRhythmAt(strike))
-        val inEvent = event(incoming, plan.incomingAt(strike))
+        val outEvent = event(out, plan.outgoingRhythmAt(strike), plan.choreography?.outgoingLoopStartSec != null)
+        val inEvent = event(incoming, plan.incomingAt(strike), plan.choreography?.incomingLoopStartSec != null)
         return plan.copy(recipeParams = plan.recipeParams + listOfNotNull(
             OUT_SOURCE_MS to outEvent,
             IN_SOURCE_MS to inEvent,
@@ -82,7 +91,7 @@ object MusicalEventAlignment {
     ) {
         /** Event identity also applies to native drops; continuous kick-lock need not. */
         val aligned: Boolean get() = !declared || outgoingErrorMs != null && incomingErrorMs != null &&
-            abs(outgoingErrorMs) <= 15.0 && abs(incomingErrorMs) <= 15.0
+            abs(outgoingErrorMs) <= MAX_EVENT_ERROR_MS && abs(incomingErrorMs) <= MAX_EVENT_ERROR_MS
     }
 
     /** Call on the FINAL frozen geometry, after deck-rate/loop/nudge transforms. */
@@ -92,8 +101,15 @@ object MusicalEventAlignment {
         if (out == null && incoming == null) return Report(false, null, null)
         val strikeMs = (plan.swapDownbeatMs - plan.frozenExitMs).toDouble()
         return Report(true,
-            sourceAt(geometry.out, strikeMs, sampleRate)?.let { source -> out?.let { source - it } },
+            sourceAt(geometry.out, strikeMs, sampleRate)?.let { source -> out?.let { withinLoop(plan, source - it) } },
             sourceAt(geometry.inbound, strikeMs, sampleRate)?.let { source -> incoming?.let { source - it } })
+    }
+
+    /** A looping A wraps from its loop end to its loop start on one beat, so both ends are the same event. */
+    private fun withinLoop(plan: TransitionPlanV1, errorMs: Double): Double {
+        val move = plan.choreography ?: return errorMs
+        val length = ((move.outgoingLoopEndSec ?: return errorMs) - (move.outgoingLoopStartSec ?: return errorMs)) * 1000
+        return listOf(errorMs, errorMs - length, errorMs + length).minBy { abs(it) }
     }
 
     /** Beat-lock observations from installed source maps, never the planner's average-BPM clock. */

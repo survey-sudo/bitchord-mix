@@ -63,6 +63,42 @@ class MusicalEventAlignmentTest {
     }
 
     @Test
+    fun filterPointsARoundingErrorApartStayOneMoment() {
+        val move = com.music.bitchord.djmix.core.contracts.Vc108Choreography(DjTechnique.DUB_ECHO_FREEZE,
+            nativeDrop = true, harmonicWash = true)
+        val plan = com.music.bitchord.djmix.core.contracts.TransitionPlanV1(planId = "freeze", generation = 1,
+            outTrackId = "out", inTrackId = "in", djLevel = DjLevel.CLUB,
+            geometry = com.music.bitchord.djmix.core.contracts.TransitionGeometry.STRAIGHT, frozenExitMs = 101_825,
+            frozenEntryMs = 1_060, swapDownbeatMs = 113_265, overlapDurationMs = 14_300, barDurationMs = 2_860,
+            recipeId = "C2", recipeName = "Echo freeze", choreography = move,
+            recipeParams = mapOf("clubEngine" to 1.0, "incomingHoldSec" to 11.44))
+        val times = assertNotNull(com.music.bitchord.djmix.core.recipes.ClubEngineCurves(plan, move)
+            .filterLane(com.music.bitchord.djmix.core.contracts.DeckTarget.OUT)).timesSec
+        assertTrue(times.zipWithNext().all { (a, b) -> b > a }, "$times")
+    }
+
+    @Test
+    fun loopingDeckIsNeverHeldToABeatItCannotReach() {
+        val out = track("out", 500)
+        val incoming = track("in", 500)
+        val straight = ClubEnginePlanner.generateCandidates(PlannerRequest(1, out, incoming, djLevel = DjLevel.CLUB,
+            positionMs = 120_000, preferNoStemVariant = true), BuiltInRecipeCatalog.entries).candidates
+            .first { it.choreography?.technique == DjTechnique.PHRASE_BLEND && it.choreography?.outgoingLoopStartSec == null }
+        val strike = (straight.swapDownbeatMs - straight.frozenExitMs).toDouble()
+        val strikeSource = straight.outgoingRhythmAt(strike)
+        // Every analyzed beat sits 25 ms late, the wobble real beat trackers show around a steady tempo.
+        val wobbly = out.copy(beatsMs = out.beatsMs.map { it + 25 })
+        fun event(plan: com.music.bitchord.djmix.core.contracts.TransitionPlanV1) =
+            MusicalEventAlignment.freeze(plan, wobbly, incoming).recipeParams.getValue(MusicalEventAlignment.OUT_SOURCE_MS)
+        assertEquals(strikeSource + 25.0, event(straight), "the build bends a straight deck onto its beat")
+        // A holds a loop that begins after the strike, so the strike itself stays where the clock puts it.
+        val looping = straight.copy(choreography = straight.choreography!!.copy(
+            outgoingLoopStartSec = (strikeSource + 2_000) / 1000.0, outgoingLoopEndSec = (strikeSource + 4_000) / 1000.0,
+            outgoingLoopReleaseMixSec = straight.overlapDurationMs / 1000.0))
+        assertEquals(strikeSource.toDouble(), event(looping), "a looping deck is only checked, never bent")
+    }
+
+    @Test
     fun nativeAndMatchedArrivalsMapTheActualStrikeOntoOutgoingMusicalEndpoints() {
         for ((outBeat, inBeat) in listOf(650L to 555L, 500L to 500L, 500L to 490L,
             500L to 1000L, 500L to 250L)) {

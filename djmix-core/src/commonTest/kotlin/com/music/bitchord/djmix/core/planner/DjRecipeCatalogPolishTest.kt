@@ -309,7 +309,8 @@ class DjRecipeCatalogPolishTest {
                 listOf(BuiltInRecipeCatalog.S2),
             )).value
             assertTrue(plan.frozenEntryMs <= 64_000)
-            assertEquals(introBars * barMs, plan.frozenEntryMs)
+            // vc162: the groove is where B takes over. B may run up to it underneath a loud A.
+            assertEquals(introBars * barMs, plan.incomingAt((plan.swapDownbeatMs - plan.frozenExitMs).toDouble()).toLong())
             assertTrue(plan.placementReasons.any { CandidateGenerator.ENTRY_GROOVE_TAG in it })
         }
     }

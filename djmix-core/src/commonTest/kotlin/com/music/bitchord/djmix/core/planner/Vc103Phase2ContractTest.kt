@@ -191,16 +191,18 @@ class Vc103Phase2ContractTest {
                 ),
             ),
         ).value
+        // vc162: B may start in its quiet intro, but it must take over on the groove, while A still carries
+        // the music. What stays forbidden is B being in charge of the mix during the quiet opening.
+        val takeoverMs = chosen.incomingAt((chosen.swapDownbeatMs - chosen.frozenExitMs).toDouble()).toLong()
         assertTrue(
-            chosen.frozenEntryMs >= 24_000L,
-            "must never land inside the quiet 0..24000ms intro, got ${chosen.frozenEntryMs}ms (${chosen.recipeId})",
+            takeoverMs >= 24_000L,
+            "must never take over inside the quiet 0..24000ms intro, got ${takeoverMs}ms (${chosen.recipeId})",
         )
-        val entryEnergy = TrackSignalOps.meanEnergyInWindow(
-            inn, chosen.frozenEntryMs, chosen.frozenEntryMs + 4L * barMs,
-        ) ?: error("No measured entry energy for ${chosen.frozenEntryMs}ms")
+        val takeoverEnergy = TrackSignalOps.meanEnergyInWindow(inn, takeoverMs, takeoverMs + 4L * barMs)
+            ?: error("No measured takeover energy for ${takeoverMs}ms")
         assertTrue(
-            entryEnergy >= 0.58,
-            "entry at ${chosen.frozenEntryMs}ms must carry >= 0.58 energy, got $entryEnergy (${chosen.recipeId})",
+            takeoverEnergy >= 0.58,
+            "takeover at ${takeoverMs}ms must carry >= 0.58 energy, got $takeoverEnergy (${chosen.recipeId})",
         )
         assertTrue(
             chosen.placementReasons.none { "cliff" in it },

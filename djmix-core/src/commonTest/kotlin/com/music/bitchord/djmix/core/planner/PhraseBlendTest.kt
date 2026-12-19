@@ -15,6 +15,7 @@ import com.music.bitchord.djmix.core.contracts.SongStructureV3
 import com.music.bitchord.djmix.core.contracts.StemKind
 import com.music.bitchord.djmix.core.contracts.StructureSectionV3
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
+import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.contracts.Vc109LaneKind
 import com.music.bitchord.djmix.core.planner.maestro.MaestroJointRanker
 import com.music.bitchord.djmix.core.recipes.ClubEngineCurves
@@ -343,6 +344,28 @@ class PhraseBlendTest {
         assertTrue(scores.isNotEmpty())
         assertTrue(scores.all { it.second.parts["vocalUnknown"] == 1.0 &&
             it.second.parts["sustainedBlendCredit"] == 0.0 && it.second.parts["defaultLongBlend"] == 0.0 })
+    }
+
+    @Test
+    fun longBlendFinishesOnTheGrooveWhenAHoldsThroughTheQuietIntro() {
+        // 120 BPM, 2 s bars. B is quiet for 16 bars, then its groove arrives at 32 s.
+        val groove = 32_000L
+        val incoming = track("b", 120.0).copy(energyCurve = List(220) { if (it < 32) .1f else .85f })
+        fun blends(out: TrackAnalysisV3) = ClubEnginePlanner.generateCandidates(
+            PlannerRequest(1, out, incoming, djLevel = DjLevel.CLUB, positionMs = 20_000, preferNoStemVariant = true),
+            BuiltInRecipeCatalog.entries,
+        ).candidates.filter { it.choreography?.technique == DjTechnique.PHRASE_BLEND }
+        fun quietEntry(plan: TransitionPlanV1) = plan.frozenEntryMs < groove - 2_000
+        fun takeover(plan: TransitionPlanV1) = plan.incomingAt((plan.swapDownbeatMs - plan.frozenExitMs).toDouble())
+
+        val steady = blends(track("a", 120.0)).filter(::quietEntry)
+        assertTrue(steady.isNotEmpty(), "a steady A must offer a blend that starts in B's intro")
+        assertTrue(steady.all { abs(takeover(it) - groove) <= 40 }, "takeovers ${steady.map(::takeover)}")
+
+        // A is loud when the blend starts but falls away before the landing: nobody would carry the intro.
+        val falling = track("a", 120.0).copy(energyCurve = List(220) { if (it < 172) .75f else .1f })
+        val exposed = blends(falling).filter { quietEntry(it) && it.frozenExitMs in 156_000..164_000 && it.swapDownbeatMs > 172_000 }
+        assertTrue(exposed.isEmpty(), "exposed ${exposed.map { Triple(it.frozenExitMs, it.frozenEntryMs, it.swapDownbeatMs) }}")
     }
 
     private fun track(id: String, bpm: Double): TrackAnalysisV3 {

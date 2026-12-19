@@ -14,6 +14,7 @@ import com.music.bitchord.djmix.core.contracts.MIX_MAX_STRETCH
 import com.music.bitchord.djmix.core.contracts.NativeSessionAdmissionDecision
 import com.music.bitchord.djmix.core.contracts.SectionType
 import com.music.bitchord.djmix.core.contracts.StemKind
+import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.contracts.energyFraction
 import com.music.bitchord.djmix.core.planner.AcousticMixVerifier
@@ -694,6 +695,15 @@ internal object MaestroJointRanker {
         val distinctCleanCue = cleanSectionArrival && abs(plan.frozenEntryMs - inStrike) > 40
         val arrivalCredit = if (distinctCleanCue || !groove.sharedArrival &&
             (cleanSectionArrival || landsOnDrop && resolvesBuild)) .04 else 0.0
+        // The payoff of a long blend is B lifting as it takes over. The entry credit above only sees where
+        // B starts, so a blend that lands on B's arrival out of a quiet intro earned nothing for it.
+        val landingLiftDb = if (move == DjTechnique.PHRASE_BLEND && choreography?.beatMatched == true &&
+            incomingLandingFit >= BAR_ALIGNED_LANDING_FIT && (strikeOutEnergy ?: 0.0) >= .50) {
+            val before = meanLufs(incoming, inStrikeStart - 4 * inBar, inStrikeStart)
+            val after = meanLufs(incoming, inStrikeStart, inStrikeStart + 4 * inBar)
+            if (before != null && after != null && after >= incoming.loudSectionP90Lufs - 8f) after - before else 0.0
+        } else 0.0
+        val landingCredit = .06 * ((landingLiftDb - 2.0) / 4.0).coerceIn(0.0, 1.0)
         val highMidHoleSec = report?.metrics?.get("highMidHoleSec") ?: 0.0
         // Penalize multi-second high-mid band ownership holes as ranking evidence (preventing hollow
         // melodySwap sweeps from gaming vocal clash), while keeping owner-approved briefStructuralRise protected.
@@ -704,7 +714,7 @@ internal object MaestroJointRanker {
             energyContinuity * .10 + tempoFit * .10 + songFit +
             0.0 - compactPenalty - entryCost - unearnedLift - openingCost -
             simulatedEnergyCost - harmonyCost - dualVocalCost - mixDualVocalClashCost -
-            bassCollisionCost - highMidHoleCost + arrivalCredit + groove.continuity + sustainedBlendCredit
+            bassCollisionCost - highMidHoleCost + arrivalCredit + landingCredit + groove.continuity + sustainedBlendCredit
         val otherPeakEvidence = (move == DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE) ||
             (move == DjTechnique.LOOP_ROLL_DROP_SLAM && choreography.nativeDrop) ||
             ((move?.isStemDependentMove == true || move == DjTechnique.GROOVE_TRADE) && plan.requiredStems.isNotEmpty())
@@ -728,13 +738,21 @@ internal object MaestroJointRanker {
             "bassUnknown" to if (mixEvidence.bassState == SignalEvidenceState.UNKNOWN) 1.0 else 0.0,
             "highMidHoleSec" to highMidHoleSec,
             "lift" to (lift ?: Double.NaN), "liftCost" to -unearnedLift, "tilt" to tilt,
-            "arrival" to arrivalCredit, "grooveContinuity" to groove.continuity,
+            "arrival" to arrivalCredit, "landingLift" to landingCredit, "grooveContinuity" to groove.continuity,
             "defaultLongBlend" to if (defaultLongBlend) 1.0 else 0.0,
             "sustainedBlendCredit" to sustainedBlendCredit, "bothAudibleBars" to audibleBars,
             "stitch" to if (audibleBars < 8.0) 1.0 else 0.0,
             "inLandsOnBar" to if (landsOnBGrid) 1.0 else 0.0,
             "musical" to (fit + tilt), "taste" to 0.0,
             "overlapBars" to plan.overlapDurationMs / outBar.toDouble()))
+    }
+
+    private fun meanLufs(track: TrackAnalysisV3, fromMs: Long, toMs: Long): Double? {
+        val curve = track.shortTermLufsCurve
+        if (curve.isEmpty() || track.durationMs <= 0L || toMs <= fromMs) return null
+        val from = (maxOf(0L, fromMs) * curve.size / track.durationMs).toInt()
+        val until = (minOf(track.durationMs, toMs) * curve.size / track.durationMs).toInt().coerceAtMost(curve.size)
+        return if (until > from) curve.subList(from, until).filter { it.isFinite() }.takeIf { it.isNotEmpty() }?.average() else null
     }
 
     internal fun styleTilt(energy: Int, move: DjTechnique?, earnedPeak: Boolean): Double {

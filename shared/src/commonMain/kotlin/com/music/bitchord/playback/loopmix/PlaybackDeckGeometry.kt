@@ -292,9 +292,13 @@ object PlaybackDeckGeometry {
         val inStep = pulse * incomingPulses
         val inTracked = tracked(blendClock == null && timing.trackIncomingBeats && timing.incomingLoopSource == null, inAnalysis,
             false, hold, inStep, plan.inn.beatSec, inCue)
-        fun times(original: List<Double>, tracked: Map<Double, Double>, start: Double): List<Double> =
-            ((if (tracked.isEmpty()) original else original.filter { it <= start || it >= release }) +
-                tracked.keys + listOf(start, release)).distinct().sorted()
+        fun times(original: List<Double>, tracked: Map<Double, Double>, start: Double): List<Double> {
+            // A beat computed a rounding error away from the hold or release is that same moment. Keeping both
+            // repeats a sample frame, and the whole mix is then refused as out of order.
+            val anchors = tracked.keys + listOf(start, release)
+            return (original.filter { time -> (tracked.isEmpty() || time <= start || time >= release) &&
+                anchors.none { it != time && kotlin.math.abs(it - time) < 1e-9 } } + anchors).distinct().sorted()
+        }
         // Frozen event anchors are installed after the final rate/loop transforms
         // in RecipeInterpreter, independently of tracked-grid qualification.
         fun blendTimes(original: List<Double>): List<Double> {

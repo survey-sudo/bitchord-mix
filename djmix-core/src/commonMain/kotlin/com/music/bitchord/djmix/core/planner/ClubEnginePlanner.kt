@@ -284,6 +284,21 @@ internal object ClubEnginePlanner {
                     if (sectionHandover) vocalCodaOverIntro(request, context, placed)?.let { add(it) }
                 }
             }
+            // Extra candidates only: the established search above keeps its own attempts and entries.
+            val landed = if (technique == DjTechnique.PHRASE_BLEND && glide != null && !relaxedAdmission) {
+                buildList {
+                    val tried = mutableSetOf<Pair<Long, Long>>()
+                    for (attempt in 0 until 3) {
+                        if (budget.remaining() <= 0) break
+                        val plan = place(request, recipe, move, context, tried, compact = false,
+                            gates = PlacementGates(), budget = budget, landOnArrival = true) ?: break
+                        tried += plan.frozenExitMs to plan.frozenEntryMs
+                        if (straight.any { it.frozenExitMs == plan.frozenExitMs && it.frozenEntryMs == plan.frozenEntryMs &&
+                                it.overlapDurationMs == plan.overlapDurationMs }) continue
+                        add((keys?.qualify(plan) ?: plan).copy(tasteAdjustment = PairPlanner.tasteAdjustment(request, id)))
+                    }
+                }
+            } else emptyList()
             val extended = if (!relaxedAdmission && context.canExtendRadioEditLoops &&
                 technique in loopExtendableMoves && budget.remaining() > 0
             ) {
@@ -306,7 +321,7 @@ internal object ClubEnginePlanner {
                         tasteAdjustment = PairPlanner.tasteAdjustment(request, id))
                 }
             } else emptyList()
-            val placed = straight + extended + bridge
+            val placed = straight + landed + extended + bridge
             if (!relaxedAdmission) {
                 if (placed.isEmpty()) why.reject(technique, "place-null:" + (gates.dominant() ?: "none"))
                 why.gates.add(gates)
@@ -692,6 +707,7 @@ internal object ClubEnginePlanner {
         relaxedAdmission: Boolean = false,
         budget: SearchBudget = SearchBudget(null),
         sectionHandover: Boolean = false,
+        landOnArrival: Boolean = false,
     ): TransitionPlanV1? {
         // A pivot may hand us an already frozen blend. Reconstruct its legacy
         // seed from the track tempos; dividing its endpoint rates would square
@@ -718,7 +734,8 @@ internal object ClubEnginePlanner {
         // Protect loop/teaser choices before changing geometry. Their source cycles
         // and releases stay on exactly the placement they already used.
         val established = if (duringBlend) place(request, recipe, originalMove, context, rejected, compact,
-            PlacementGates(), blendClock = false, extendLoops = false, relaxedAdmission = relaxedAdmission, budget = budget) else null
+            PlacementGates(), blendClock = false, extendLoops = false, relaxedAdmission = relaxedAdmission, budget = budget,
+            landOnArrival = landOnArrival) else null
         val establishedMove = established?.choreography
         if (establishedMove != null && (establishedMove.outgoingLoopStartSec != null ||
                 establishedMove.incomingLoopStartSec != null || establishedMove.bedCarry != null ||
@@ -931,6 +948,18 @@ internal object ClubEnginePlanner {
 
             fun cuesForExit(energeticExit: Boolean): List<Long> {
                 val effectiveGroove = if (energeticExit && !relaxedAdmission) candidateGroove else null
+                // B's arrival is where the handover should finish, not where B should start. With a loud A the
+                // groove floor below keeps B out of its quiet intro, which spends the arrival underneath A.
+                // This pass counts back from the arrival instead, and the exit search requires A to hold until then.
+                if (landOnArrival) {
+                    if (effectiveGroove == null || baseTeaser != null ||
+                        incoming.gridConfidence < TempoBridgePlanner.MIN_BRIDGE_GRID_CONFIDENCE) return emptyList()
+                    return landingArrivals(incoming, effectiveGroove, context.incomingArrivals, incomingBar)
+                        .map { it - strikeInAdvance }
+                        .filter { cue -> cue in baseInFloor..entryCueCeiling && cue <= fitLimit &&
+                            safeVocalCue(cue) && entryPermitted(cue, false) &&
+                            incoming.beatsMs.any { abs(it - cue) <= 40L } }
+                }
                 val inFloor = maxOf(baseInFloor, effectiveGroove ?: 0L)
                 val dropCues = dropsAll.mapNotNull { drop ->
                     val rawCue = drop - strikeInAdvance
@@ -1066,6 +1095,8 @@ internal object ClubEnginePlanner {
                     else -> calmCues
                 }
                 if (startCues.isEmpty()) { gates.cue++; return@firstOrNull false }
+                if (landOnArrival && !holdsUntilLanding(out, (start + lead).roundToLong(),
+                        (start + sourceBeforeStrike).roundToLong(), outBar)) { gates.cue++; return@firstOrNull false }
                 val cueCandidate = if (!sectionHandover && !energeticExit && !relaxedAdmission && localExitEnergy != null) {
                     startCues.filter { (start to it) !in rejected }
                         .minWithOrNull(compareBy<Long> { next -> rejected.count { it.second == next } }
@@ -1480,6 +1511,27 @@ internal object ClubEnginePlanner {
             ),
             placementReasons = reasons,
         )
+    }
+
+    /** Places worth finishing a handover on: B's groove, its strong arrivals and confident loud section starts. */
+    private fun landingArrivals(track: TrackAnalysisV3, grooveMs: Long, arrivals: List<Long>, barMs: Long): List<Long> {
+        val closing = setOf(SectionType.OUTRO, SectionType.FADE_OUT, SectionType.SILENCE)
+        val sections = track.structure.sections.filter { section ->
+            section.confidence >= .65f && section.type !in closing &&
+                (TrackSignalOps.meanEnergyInWindow(track, section.startMs, section.startMs + 4 * barMs) ?: 0.0) >= .60
+        }.map { it.startMs }
+        // The groove detector reacts once the music is already loud, up to two bars after the event that started it.
+        val onset = arrivals.filter { it in (grooveMs - 2 * barMs)..grooveMs }.minOrNull() ?: grooveMs
+        return (listOf(onset) + arrivals + sections).filter { it >= onset }
+            .map { TrackSignalOps.snapToDownbeat(track, it, barMs) }.distinct().sorted()
+    }
+
+    /** A carries B's quiet run-up only if none of its two-bar windows drops away before the landing. */
+    private fun holdsUntilLanding(track: TrackAnalysisV3, fromMs: Long, landingMs: Long, barMs: Long): Boolean {
+        if (track.energyCurve.isEmpty() || barMs <= 0L || landingMs <= fromMs) return false
+        return generateSequence(fromMs) { it + 2 * barMs }.takeWhile { it < landingMs }.all { at ->
+            (TrackSignalOps.meanEnergyInWindow(track, at, minOf(landingMs, at + 2 * barMs)) ?: 0.0) >= .50
+        }
     }
 
     private fun fadingStart(track: TrackAnalysisV3): Long? {

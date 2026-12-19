@@ -521,8 +521,13 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
             anchors = listOf(0.0 to 20f, from.coerceIn(minOf(end, beat / 2), end) to bottom, end to tensionHz) +
                 (if (doubleDrop) listOf(strike to 90f) else emptyList()) + (release to tensionHz)
         } else return null
+        // Two anchors a rounding error apart are one moment. Subdividing that gap repeats a time, and the
+        // build refuses the whole mix for it.
         val sorted = anchors.associate { it.first.coerceIn(0.0, if (out) release else handover) to it.second }
-            .toList().sortedBy { it.first }
+            .toList().sortedBy { it.first }.fold(emptyList<Pair<Double, Float>>()) { kept, next ->
+                if (kept.isNotEmpty() && next.first - kept.last().first < 1e-6)
+                    kept.dropLast(1) + (kept.last().first to next.second) else kept + next
+            }
         val points = mutableListOf(sorted.first())
         for ((a, b) in sorted.zipWithNext()) for (step in 1..16) {
             val t = step / 16.0

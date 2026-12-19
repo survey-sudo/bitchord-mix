@@ -3,6 +3,25 @@
 One short section per build (Part B11.3). Install with `adb install -r`
 only — never uninstall, never clear data. versionCode only goes up.
 
+## 1.11.1-mix+67 (vc162 / AE 4)
+
+Long blends land on B's arrival, and planned mixes stop being swapped for the plain one.
+
+- **Long beat-matched blends finish on B's arrival.** With a loud A the planner would not start B
+  before its groove, so the arrival was spent underneath A. An extra search pass for
+  `PHRASE_BLEND` now counts back from the arrival: B's quiet intro runs under A and B takes over
+  as it opens up. It applies only while A stays up until the takeover. Every older candidate is
+  still there with its old score, and a clear lift in B at the takeover earns a small bonus.
+- **Looping decks no longer lose their mix.** When A was looping, the planner named an analyzed
+  beat up to 40 ms away as the takeover, the build accepted 15 ms, and the app played the plain
+  floor blend instead. The event is now where a looping deck really lands, and the loop's end and
+  start count as the same beat.
+- **Echo and freeze mixes that could not be built now build.** Two moments a rounding error apart
+  counted as one repeated moment, once in a filter curve and once in B's timeline, and the app
+  played the plain floor blend instead. They are now merged.
+- **Two tests follow the first change.** They required B to *start* after its quiet intro; they now
+  require B to *take over* after it.
+
 ## 1.11.1-mix+66 (vc161 / AE 4)
 
 Screen only: the mixes themselves are unchanged from vc160.

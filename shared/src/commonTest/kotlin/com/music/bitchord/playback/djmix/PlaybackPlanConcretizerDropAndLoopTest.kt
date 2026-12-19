@@ -311,6 +311,21 @@ class PlaybackPlanConcretizerDropAndLoopTest {
             1000.0 / sampleRate)
     }
 
+    @Test fun aHoldThatRoundsOntoABeatIsOneKnot() {
+        // Nine 1.84 s bars: beat 28 is 12.879999999999999 s and the hold is 12.88 s.
+        fun pick(cue: Double, beat: Double) = LoopMix.Pick(cue, cue, 0, beat, 60 / beat, 0.0, LoopMix.Check.MASK)
+        val plan = LoopMix.Plan(pick(160.0, .46), pick(40.0, .57), 1.0, 1, 7, 1, 9,
+            outLoops = false, inLoops = false, nativeIncoming = true, targetBpmOverride = 60 / .46,
+            incomingHoldSec = 12.88, vc108Timing = LoopMix.Vc108Timing(16.56, 1.0, 0.0, incomingSettleSeconds = 1.0))
+        val clock = LoopMix.Clock(plan)
+        assertTrue(clock.beatTimes.any { it != 12.88 && kotlin.math.abs(it - 12.88) < 1e-9 }, "fixture must round")
+        val knots = PlaybackDeckGeometry.buildDeckKnots(plan, clock, sampleRate, legacyTrack("out", 60 / .46),
+            legacyTrack("in", 60 / .57), true, 16.61, 1.0, StraightRateMode.RATE_ONE, SharedDjLevel.CLUB)
+        assertTrue(knots.inFrames.toList().zipWithNext().all { (a, b) -> b > a }, knots.inFrames.toList().toString())
+        assertNotNull(PlaybackGeometryQualification.knotSourceAt(
+            knots.inFrames, knots.inPositionsSec, clock.releaseAt, sampleRate))
+    }
+
     @Test fun decodeIncludesExtendedLandingAndClampsAtIncomingEof() {
         val release = 16.0
         val cue = 10.0
