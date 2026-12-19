@@ -195,6 +195,7 @@ internal class EnginePlayer(
         pendingReplan = null
         plannedQuality = null
         dryVariant = false
+        fallback = null
         return maxOf(nextGeneration?.invoke() ?: 0L, generation + 1).also { generation = it }
     }
     @Volatile private var output: EngineOutput? = null
@@ -238,7 +239,14 @@ internal class EnginePlayer(
      * The mix the engine has prepared for the coming boundary, for the Automix line and its flag: the
      * frozen plan the engine will play. Null between a handover and the next plan. Main thread.
      */
-    internal val upcomingMix: TransitionPlanV1? get() = anchor
+    internal val upcomingMix: TransitionPlanV1? get() = anchor?.takeIf { armed || committed }
+
+    /** The safety-net fade the native engine holds for this pair (see [fallbackFadeFor]), shown as a
+     * mix only while no planned mix is armed; null otherwise. Main thread. */
+    internal data class FallbackMix(val generation: Long, val outId: String, val inId: String,
+        val exitMs: Long, val entryMs: Long, val lengthMs: Long, val barMs: Long)
+    internal val fallbackMix: FallbackMix? get() = fallback?.takeIf { !armed && !committed && it.generation == generation }
+    private var fallback: FallbackMix? = null
     private var seekAssets: EngineSeekAssets? = null
     private var attempt = EngineStep.UPGRADE
     private var anchor: TransitionPlanV1? = null
@@ -777,6 +785,7 @@ internal class EnginePlayer(
         val a = active ?: return
         val b = incoming ?: return
         val out = output ?: return
+        armFallback(a, out)
         // Recheck after the asynchronous native publication and on every later update.
         if (restageIfSuperseded(b)) return
         val activeMatches = matchesAnalysis(a)
@@ -808,14 +817,18 @@ internal class EnginePlayer(
                 while (gen == generation && current != EngineStep.GAPLESS) {
                     val started = SystemClock.elapsedRealtime()
                     var frozen: PreparedPair? = null
+                    var why: String? = null
                     val cached = retry
                     retry = null
                     val session = runCatching {
                         if (cached != null) prep.seekSession(request, a, b, cached, { out.source / 48 },
                             aborted = { gen != generation }, ready = { frozen = it; target = it.transitionPlanV1 })
                         else prep.engineSession(liveRequest, a, b, prior, current, target, { target = it },
-                            aborted = { gen != generation }, ready = { frozen = it })
-                    }.onFailure { android.util.Log.w("Engine", "Prepare $current", it) }.getOrNull()
+                            aborted = { gen != generation }, ready = { frozen = it }, refused = { why = it })
+                    }.onFailure {
+                        why = it.javaClass.simpleName + ":" + it.message?.take(80)
+                        android.util.Log.w("Engine", "Prepare $current", it)
+                    }.getOrNull()
                     val elapsed = SystemClock.elapsedRealtime() - started
                     val lead = target?.let { it.frozenExitMs - out.source / 48 }
                     if (session != null) {
@@ -858,7 +871,7 @@ internal class EnginePlayer(
                     val reason = if (session == null) "prepare" else "arm"
                     scope.launch {
                         if (gen == generation) log("ENGINE_ATTEMPT_MISSED",
-                            "step=$failedStep phase=$reason prepMs=$elapsed exitLeadMs=$lead", gen = gen)
+                            "step=$failedStep phase=$reason why=${why ?: "unknown"} prepMs=$elapsed exitLeadMs=$lead", gen = gen)
                     }
                     current = MixMachine.engineStep(true, null, current)
                 }
@@ -894,6 +907,25 @@ internal class EnginePlayer(
     }
 
     private fun quality(id: String): String = analyzer.analysisFor(id).takeIf { it.isUsable }?.quality.orEmpty()
+
+    /**
+     * Gives the native engine this pair's safety-net fade (see [fallbackFadeFor]) the moment B is loaded,
+     * and again whenever the pair is re-planned or sought in. It only sounds when no planned mix is armed
+     * at A's end, so a planned mix always replaces it, and its receipt (FALLBACK_ARMED) is what the
+     * player then shows as the mix. Without it the floor was the gapless join: A to its end, then B.
+     */
+    private fun armFallback(a: Tape, out: EngineOutput) {
+        if (committed || closed || stopAfterTrack() || incoming == null) return
+        val gen = generation
+        val analysis = analyzer.analysisFor(a.id).takeIf { it.isUsable }
+        val fade = fallbackFadeFor(analysis, a.frames, out.source, NativeEngine.ringFrames() + 24_000L)
+        if (fade == null) { log("FALLBACK_SKIPPED", "no_room"); return }
+        scope.launch {
+            withContext(serial) {
+                if (gen == generation && !committed && !closed) NativeEngine.fallbackFade(out.handle, gen, fade.startFrame, fade.lengthFrames)
+            }
+        }
+    }
 
     /**
      * Re-plans an armed mix once when it was planned before the whole-track analysis of either deck and
@@ -1080,12 +1112,23 @@ internal class EnginePlayer(
                 plan()
             }
             "SCRIPT_COMMITTED" -> if (v[2] == generation) { committed = true; seekAssets = null; pendingStemMix = null; pendingReplan = null }
+            "FALLBACK_ARMED" -> if (v[2] == generation) {
+                val a = active
+                val b = incoming
+                if (a != null && b != null) {
+                    val bpm = analyzer.analysisFor(a.id).takeIf { it.isUsable }?.bpm?.takeIf { it in 60.0..200.0 }
+                    fallback = FallbackMix(generation, a.id, b.id, exitMs = v[3] / 48, entryMs = v[6] / 48,
+                        lengthMs = v[4] / 48, barMs = bpm?.let { (240_000 / it).toLong() } ?: 0L)
+                }
+            }
+
             "HANDOVER", "GAPLESS_BOUNDARY", "QUEUE_ENDED" -> boundary = v
         }
     }
 
     private fun cross(v: LongArray) {
         boundary = null
+        fallback = null
         seeking?.cancel()
         inPlaceSeeking = false
         seekEpoch++
@@ -1271,6 +1314,8 @@ internal class EnginePlayer(
             } else {
                 log("USER_SEEK", "source=$frame keptArmed=$keptArmed plan=${anchor?.planId}")
                 invalidateState()
+                // The seek cleared the native safety-net fade; give it back from the new position.
+                active?.let { armFallback(it, out) }
             }
         }
     }
@@ -1392,11 +1437,13 @@ internal class EnginePlayer(
         const val REPLAN_MIN_LEAD_MS = 20_000L
         const val REPLAN_ARM_MARGIN_MS = 5_000L
         val NAMES = listOf("SCRIPT_ARMED", "SWAP_REFUSED", "SCRIPT_COMMITTED", "SCRIPT_STARTED",
-            "FIRST_IN_AUDIBLE", "HANDOVER", "SCRIPT_ENDED", "DECK_ROLES_SWAPPED", "QUEUE_ENDED", "GAPLESS_BOUNDARY", "TAPE_STARVED")
+            "FIRST_IN_AUDIBLE", "HANDOVER", "SCRIPT_ENDED", "DECK_ROLES_SWAPPED", "QUEUE_ENDED", "GAPLESS_BOUNDARY", "TAPE_STARVED",
+            "FALLBACK_ARMED", "FALLBACK_STARTED", "FALLBACK_REFUSED")
         val LOGCAT_EVENTS = setOf(
             "STEM_TARGET", "STEM_UPGRADE_ARMED", "STEM_UPGRADE_MISSED",
             "ANALYSIS_REPLAN", "ANALYSIS_REPLAN_ARMED", "ANALYSIS_REPLAN_MISSED",
             "SCRIPT_ARMED", "SCRIPT_COMMITTED", "SCRIPT_STARTED", "HANDOVER", "SWAP_REFUSED",
+            "ENGINE_ATTEMPT_MISSED", "FALLBACK_ARMED", "FALLBACK_STARTED", "FALLBACK_REFUSED", "FALLBACK_SKIPPED",
         )
         /** What a transition did (armed/refused/started/handed over/fell to gapless or Exo), for route health. */
         val ROUTE_EVENTS = LOGCAT_EVENTS + setOf(

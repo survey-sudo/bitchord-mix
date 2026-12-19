@@ -169,6 +169,10 @@ JNIEXPORT jboolean JNICALL ENGINE(arm)(JNIEnv* env, jobject, jlong h, jlong rend
     return stream(h).engine.armScript(std::move(ps));
   } catch (...) { return false; }
 }
+// The ladder's bottom rung: an equal-power fade from A's [start] over [length] frames into the standby deck.
+JNIEXPORT jboolean JNICALL ENGINE(fallbackFade)(JNIEnv*, jobject, jlong h, jlong generation, jlong start, jlong length) {
+  return stream(h).engine.armFallbackFade(generation, start, length);
+}
 JNIEXPORT void JNICALL ENGINE(stop)(JNIEnv*, jobject, jlong h) {
   stream(h).stop.store(true);
   stream(h).wakeProducer();

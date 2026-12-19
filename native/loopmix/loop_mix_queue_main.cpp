@@ -193,6 +193,9 @@ const char* eventTypeName(EngineEvent::Type t) {
     case EngineEvent::Type::GAPLESS_BOUNDARY: return "GAPLESS_BOUNDARY";
     case EngineEvent::Type::QUEUE_ENDED: return "QUEUE_ENDED";
     case EngineEvent::Type::TAPE_STARVED: return "TAPE_STARVED";
+    case EngineEvent::Type::FALLBACK_ARMED: return "FALLBACK_ARMED";
+    case EngineEvent::Type::FALLBACK_STARTED: return "FALLBACK_STARTED";
+    case EngineEvent::Type::FALLBACK_REFUSED: return "FALLBACK_REFUSED";
   }
   return "UNKNOWN";
 }

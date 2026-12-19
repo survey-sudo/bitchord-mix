@@ -2016,6 +2016,8 @@ class PairPreparer(
         selected: (TransitionPlanV1) -> Unit,
         aborted: () -> Boolean,
         ready: (PreparedPair) -> Unit = {},
+        /** Why no session came back, for the engine's ENGINE_ATTEMPT_MISSED line and the flag report. */
+        refused: (String) -> Unit = {},
     ): LoopMixSession? {
         val gen = checkNotNull(request.machineGeneration)
         val out = analysisFor(a.id)
@@ -2069,8 +2071,15 @@ class PairPreparer(
             StemWindowPlanner(engineHost).planDecodeAndLaunchStems(gen, resolved,
                 PairTimings(a.id, b.id, nowMs()), out, into, reuseFrom = null)
         }
-        val prepared = shadow.get().takeIf { it.state == PrepState.PREPARED && it.transitionPlanV1 != null } ?: return null
-        return buildEngineSession(prepared, aborted, ready)
+        val prepared = shadow.get().takeIf { it.state == PrepState.PREPARED && it.transitionPlanV1 != null } ?: run {
+            val last = shadow.get()
+            refused(if (released || aborted()) "aborted" else "prep_${last.state.name.lowercase()}" +
+                (last.lastRefusalReason?.let { ":${it.name.lowercase()}" } ?: "") +
+                (last.timings.fallbackReason.takeIf { it.isNotBlank() }?.let { ":" + it.take(80) } ?: "") +
+                (if (last.transitionPlanV1 == null) ":no_plan" else ""))
+            return null
+        }
+        return buildEngineSession(prepared, aborted, ready, refused)
     }
 
     /** Recompile the armed recipe from its own versioned PCM, never from a new selection. */
@@ -2085,8 +2094,14 @@ class PairPreparer(
             transitionPlanV1 = plan.copy(attachedStems = null, acousticVerification = null)), aborted, ready)
     }
 
-    private fun buildEngineSession(prepared: PreparedPair, aborted: () -> Boolean, ready: (PreparedPair) -> Unit): LoopMixSession? {
-        val session = sessionManager.buildShadowSession(prepared, prepared.useNoStemVariant, shouldAbort = aborted) ?: return null
+    private fun buildEngineSession(prepared: PreparedPair, aborted: () -> Boolean, ready: (PreparedPair) -> Unit,
+        refused: (String) -> Unit = {}): LoopMixSession? {
+        var why: String? = null
+        val session = sessionManager.buildShadowSession(prepared, prepared.useNoStemVariant, shouldAbort = aborted,
+            onRefusal = { why = it }) ?: run {
+            refused(why ?: if (released || aborted()) "aborted" else "session_unbuilt")
+            return null
+        }
         // The engine never publishes to [_state] (that is the legacy executor's), so hand the frozen
         // pair, with this renderer's script, back for retention once the caller has actually armed it.
         ready(prepared.withPreparedSession(session, prepared.useNoStemVariant).copy(preparedSession = null, safeSession = null))

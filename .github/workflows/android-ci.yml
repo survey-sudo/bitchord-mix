@@ -158,6 +158,11 @@ jobs:
                  -o /tmp/dj_fx_test_asan
              /tmp/dj_fx_test_asan
            fi
+           echo "--- continuous engine: the safety-net fade lets B in during A (ASan/UBSan) ---"
+           g++ $CXXFLAGS -pthread -I native -I native/third_party \
+               native/loopmix/loop_mix_renderer.cpp native/loopmix/continuous_engine.cpp \
+               native/loopmix/fallback_fade_test.cpp -o /tmp/fallback_fade_test_asan
+           /tmp/fallback_fade_test_asan
 
       # B10/B13: fork hooks must survive merges; no allocation/logging on
       # the audio thread.

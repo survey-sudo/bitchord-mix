@@ -22,6 +22,8 @@ internal object NativeEngine {
     external fun withdraw(handle: Long, generation: Long, clearNext: Boolean): Boolean
     external fun arm(handle: Long, renderer: Long, id: String, generation: Long, base: Long,
                      handover: Double, incoming: Double, a: String, b: String, outGain: Float, inGain: Float): Boolean
+    /** Safety-net fade from A's [start] over [length] frames into the standby deck; a planned mix always wins. */
+    external fun fallbackFade(handle: Long, generation: Long, start: Long, length: Long): Boolean
     external fun stop(handle: Long)
     external fun run(handle: Long)
     external fun incoming(handle: Long): Long

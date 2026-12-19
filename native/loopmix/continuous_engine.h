@@ -109,6 +109,10 @@ struct EngineEvent {
     QUEUE_ENDED,
     GAPLESS_BOUNDARY,
     TAPE_STARVED,
+    // Safety-net crossfade (no planned mix armed): accepted, begun, refused.
+    FALLBACK_ARMED,
+    FALLBACK_STARTED,
+    FALLBACK_REFUSED,
   };
 
   Type type = Type::SCRIPT_STARTED;
@@ -200,6 +204,15 @@ class ContinuousEngine {
 
   /** Withdraw armed script if before horizon; optionally clear the standby deck when successor changes or stops. */
   bool withdrawScript(int64_t generation, bool clearNext = false);
+  /**
+   * The bottom rung of the mix ladder. When no planned mix is armed, fade the active deck out and the
+   * standby deck in, equal-power, from [startSourceFrame] on the active deck over [lengthFrames], then
+   * hand over to the standby deck at the point it reached (a GAPLESS_BOUNDARY with detail
+   * "fallback_fade"). A planned script always wins: the fade never starts while one is armed or running,
+   * and a script cannot arm once the fade has begun. Without this the ladder's floor was the gapless
+   * join, which plays A to its end and only then starts B.
+   */
+  bool armFallbackFade(int64_t generation, int64_t startSourceFrame, int64_t lengthFrames);
   // Control thread, only after joining render. Drain before retrying a saturated move.
   void drainStopped() { applyCommands(); collectRetired(); }
   bool moveTo(std::shared_ptr<TapeSource> tape, int64_t sourceFrame, float gain = 1.f);
@@ -251,12 +264,21 @@ class ContinuousEngine {
   void applyCommands();
   Resource* retain(std::shared_ptr<TapeSource> tape, std::shared_ptr<PreparedScript> script = {});
   struct Command {
-    enum Kind { ACTIVE, NEXT, ARM, WITHDRAW, MOVE, SEEK_ACTIVE } kind = ACTIVE;
+    enum Kind { ACTIVE, NEXT, ARM, WITHDRAW, MOVE, SEEK_ACTIVE, FALLBACK } kind = ACTIVE;
     Resource* resource = nullptr;
     int64_t frame = 0;
     float gain = 1.f;
     bool clearNext = false;
+    int64_t length = 0;
+    int64_t generation = 0;
   };
+  // Safety-net crossfade state (render thread). Start is a source frame on the active deck; -1 = none.
+  int64_t fallbackStart_ = -1;
+  int64_t fallbackLength_ = 0;
+  int64_t fallbackGeneration_ = 0;
+  int64_t fallbackInStart_ = 0;
+  bool fallbackRunning_ = false;
+  void clearFallback(bool restoreStandby);
   SpscRing<Command, 65> commands_;
   SpscRing<Resource*, 129> retired_;
   // Only touched by the control worker; bounded to 64 outstanding publications.

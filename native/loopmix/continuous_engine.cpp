@@ -200,6 +200,23 @@ bool ContinuousEngine::withdrawScript(int64_t generation, bool clearNext) {
   return commands_.push({Command::WITHDRAW, nullptr, generation, 1.f, clearNext});
 }
 
+bool ContinuousEngine::armFallbackFade(int64_t generation, int64_t startSourceFrame, int64_t lengthFrames) {
+  if (startSourceFrame < 0 || lengthFrames <= 0) return false;
+  Command command{Command::FALLBACK, nullptr, startSourceFrame, 1.f, false};
+  command.length = lengthFrames;
+  command.generation = generation;
+  return commands_.push(command);
+}
+
+void ContinuousEngine::clearFallback(bool restoreStandby) {
+  if (restoreStandby && fallbackRunning_) {
+    // The standby deck had started under the fade: put it back where the join would have begun it.
+    auto& standby = decks_[1 - activeDeck_];
+    if (standby.tape) standby.sourceFrame = fallbackInStart_;
+  }
+  fallbackStart_ = -1; fallbackLength_ = 0; fallbackRunning_ = false;
+}
+
 bool ContinuousEngine::moveTo(std::shared_ptr<TapeSource> tape, int64_t frame, float gain) {
   auto* resource = retain(std::move(tape));
   if (!resource) return false;
@@ -269,6 +286,7 @@ void ContinuousEngine::applyCommands() {
       release(runningOwner_); runningOwner_ = nullptr; runningScript_ = nullptr;
       release(fadingOwner_); fadingOwner_ = nullptr; fadingOutScript_ = nullptr;
       postScriptFadeRemaining_ = 0; scriptCommitted_ = false;
+      clearFallback(false);
       decks_[0].owner = command.resource; decks_[0].tape = command.resource->tape.get();
       decks_[0].sourceFrame = command.frame; decks_[0].gain = command.gain;
       finished_ = false;
@@ -278,6 +296,8 @@ void ContinuousEngine::applyCommands() {
     }
     if (command.kind == Command::SEEK_ACTIVE) {
       for (int i = 0; i < limiter_.latencyFrames(); ++i) limiter_.process({});
+      // A seek re-plans from the new position; a fade already sounding goes with the old one.
+      clearFallback(true);
       release(runningOwner_); runningOwner_ = nullptr; runningScript_ = nullptr;
       release(fadingOwner_); fadingOwner_ = nullptr; fadingOutScript_ = nullptr;
       postScriptFadeRemaining_ = 0; scriptCommitted_ = false;
@@ -308,12 +328,31 @@ void ContinuousEngine::applyCommands() {
     }
     if (command.kind == Command::ACTIVE || command.kind == Command::NEXT) {
       auto& deck = decks_[command.kind == Command::ACTIVE ? activeDeck_ : 1 - activeDeck_];
+      // A new deck is a new pair: whatever fade was set up for the old one no longer applies.
+      clearFallback(false);
       clearDeck(deck);
       deck.owner = command.resource;
       deck.tape = command.resource->tape.get();
       deck.sourceFrame = command.frame; deck.gain = command.gain;
       finished_ = false;
+    } else if (command.kind == Command::FALLBACK) {
+      const auto& cur = decks_[activeDeck_];
+      const auto& standby = decks_[1 - activeDeck_];
+      const char* refused = !cur.tape || !standby.tape ? "no_standby"
+          : runningScript_ ? "script_running"
+          : fallbackRunning_ ? "already_fading"
+          : command.frame <= cur.sourceFrame ? "past_start" : nullptr;
+      EngineEvent event{refused ? EngineEvent::Type::FALLBACK_REFUSED : EngineEvent::Type::FALLBACK_ARMED,
+          engineFrame_, command.generation, "", tapeId(cur.tape), tapeId(standby.tape), refused ? refused : "", false, {}};
+      event.origin = command.frame; event.horizon = command.length;
+      event.inSourceFrame = standby.sourceFrame;
+      if (!refused) {
+        fallbackStart_ = command.frame; fallbackLength_ = command.length;
+        fallbackGeneration_ = command.generation; fallbackRunning_ = false;
+      }
+      emit(event);
     } else if (command.kind == Command::WITHDRAW) {
+      if (!fallbackRunning_ && fallbackStart_ >= 0 && fallbackGeneration_ <= command.frame) clearFallback(false);
       if (!runningScript_ && !scriptCommitted_ && (!armedScript_ ||
           (armedScript_->generation <= command.frame && engineFrame_ < armedScript_->horizonEngineFrame))) {
         armedScript_ = nullptr; release(armedOwner_); armedOwner_ = nullptr;
@@ -330,6 +369,7 @@ void ContinuousEngine::applyCommands() {
       }
       const char* refused = !decks_[activeDeck_].tape || tapeId(decks_[activeDeck_].tape) != tapeId(script->outTape.get())
           ? "out_changed" : runningScript_ || (armedScript_ && scriptCommitted_) ? "already_committed"
+          : fallbackRunning_ ? "fallback_fading"
           : script->horizonEngineFrame <= engineFrame_ || script->originEngineFrame < engineFrame_ ? "past_horizon" : nullptr;
       if (refused) {
         emit({EngineEvent::Type::SWAP_REFUSED, engineFrame_, script->generation, script->scriptId,
@@ -476,6 +516,7 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
         runningScript_ = armedScript_; armedScript_ = nullptr;
         runningOwner_ = armedOwner_; armedOwner_ = nullptr;
         scriptCommitted_ = true;
+        clearFallback(false);  // the planned mix plays; the safety net for this pair is spent
         emit(EngineEvent{EngineEvent::Type::SCRIPT_STARTED, engineFrame_, runningScript_->generation,
                          runningScript_->scriptId,
                           tapeId(runningScript_->outTape.get()),
@@ -614,13 +655,28 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
     // finish() can shrink the total concurrently, even behind a starved cursor. Use
     // one snapshot for both the EOF decision and the sub-block length.
     const int64_t endFrame = cur.tape ? cur.tape->totalFrames() : 0;
-    if (!cur.tape || cur.sourceFrame >= endFrame) {
-      // Check gapless handoff to standby deck.
+    DeckSlot& standby = decks_[1 - activeDeck_];
+    // Safety-net crossfade: only with no planned mix armed or running, and only with a standby deck.
+    if (fallbackStart_ >= 0 && !fallbackRunning_ && !armedScript_ && cur.tape && standby.tape &&
+        cur.sourceFrame >= fallbackStart_ && cur.sourceFrame < endFrame) {
+      fallbackRunning_ = true;
+      fallbackInStart_ = standby.sourceFrame;
+      EngineEvent started{EngineEvent::Type::FALLBACK_STARTED, engineFrame_, fallbackGeneration_, "",
+                          tapeId(cur.tape), tapeId(standby.tape), "", false, {}};
+      started.origin = fallbackStart_; started.horizon = fallbackLength_;
+      started.inSourceFrame = standby.sourceFrame;
+      emit(started);
+    }
+    const bool fadeDone = fallbackRunning_ && cur.sourceFrame >= fallbackStart_ + fallbackLength_;
+    if (!cur.tape || cur.sourceFrame >= endFrame || fadeDone) {
+      // Check gapless handoff to standby deck (or the end of the safety-net fade).
       const int nextDeck = 1 - activeDeck_;
+      const bool viaFade = fallbackRunning_;
+      clearFallback(false);
       if (decks_[nextDeck].tape && decks_[nextDeck].sourceFrame < decks_[nextDeck].tape->totalFrames()) {
         // clearDeck publishes retirement: copy both IDs before the worker can unmap either.
         EngineEvent gap{EngineEvent::Type::GAPLESS_BOUNDARY, engineFrame_, 0, "",
-                        tapeId(cur.tape), tapeId(decks_[nextDeck].tape), "gapless", false, {}};
+                        tapeId(cur.tape), tapeId(decks_[nextDeck].tape), viaFade ? "fallback_fade" : "gapless", false, {}};
         gap.inSourceFrame = decks_[nextDeck].sourceFrame;
         gap.terminal.outConsumedEndFrame = cur.sourceFrame;
         clearDeck(cur);
@@ -653,6 +709,13 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
     // Limit sub-chunk to remaining frames in current tape.
     const int64_t tapeRem = endFrame - cur.sourceFrame;
     if (tapeRem < sub) sub = static_cast<int>(tapeRem);
+    // Start and finish the safety-net fade on its exact frames.
+    if (fallbackStart_ >= 0 && !fallbackRunning_ && !armedScript_ && cur.sourceFrame < fallbackStart_ &&
+        fallbackStart_ - cur.sourceFrame < sub) sub = static_cast<int>(fallbackStart_ - cur.sourceFrame);
+    if (fallbackRunning_) {
+      const int64_t fadeRem = fallbackStart_ + fallbackLength_ - cur.sourceFrame;
+      if (fadeRem > 0 && fadeRem < sub) sub = static_cast<int>(fadeRem);
+    }
 
     // Optional post-script 10 ms complementary crossfade back to kUnity.
     int fadeSub = 0;
@@ -671,6 +734,19 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
       const float gain = soloGain(cur, engineFrame_ + i);
       preL *= gain;
       preR *= gain;
+      if (fallbackRunning_ && available) {
+        // Equal-power: A leaves on cos while B (from its loaded start, at its own level) rises on sin.
+        const float u = std::clamp(static_cast<float>(cur.sourceFrame - fallbackStart_) /
+                                   static_cast<float>(fallbackLength_), 0.f, 1.f);
+        float inL = 0.f, inR = 0.f;
+        bool inStarved = false;
+        if (standby.tape->readFrame(standby.sourceFrame, inL, inR, inStarved)) ++standby.sourceFrame;
+        const float inLevel = soloGain(standby, engineFrame_ + i);
+        const float wOut = std::cos(u * kHalfPi), wIn = std::sin(u * kHalfPi);
+        preL = wOut * preL + wIn * inL * inLevel;
+        preR = wOut * preR + wIn * inR * inLevel;
+        if (incomingFrames) incomingFrames[offset + i] = standby.sourceFrame;
+      }
       if (available) ++cur.sourceFrame;
       else ++held;
 
