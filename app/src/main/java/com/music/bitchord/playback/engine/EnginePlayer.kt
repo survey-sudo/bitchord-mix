@@ -195,7 +195,7 @@ internal class EnginePlayer(
         pendingReplan = null
         plannedQuality = null
         dryVariant = false
-        fallback = null
+        safetyFade = null
         return maxOf(nextGeneration?.invoke() ?: 0L, generation + 1).also { generation = it }
     }
     @Volatile private var output: EngineOutput? = null
@@ -245,8 +245,8 @@ internal class EnginePlayer(
      * mix only while no planned mix is armed; null otherwise. Main thread. */
     internal data class FallbackMix(val generation: Long, val outId: String, val inId: String,
         val exitMs: Long, val entryMs: Long, val lengthMs: Long, val barMs: Long)
-    internal val fallbackMix: FallbackMix? get() = fallback?.takeIf { !armed && !committed && it.generation == generation }
-    private var fallback: FallbackMix? = null
+    internal val fallbackMix: FallbackMix? get() = safetyFade?.takeIf { !armed && !committed && it.generation == generation }
+    private var safetyFade: FallbackMix? = null
     private var seekAssets: EngineSeekAssets? = null
     private var attempt = EngineStep.UPGRADE
     private var anchor: TransitionPlanV1? = null
@@ -1117,7 +1117,7 @@ internal class EnginePlayer(
                 val b = incoming
                 if (a != null && b != null) {
                     val bpm = analyzer.analysisFor(a.id).takeIf { it.isUsable }?.bpm?.takeIf { it in 60.0..200.0 }
-                    fallback = FallbackMix(generation, a.id, b.id, exitMs = v[3] / 48, entryMs = v[6] / 48,
+                    safetyFade = FallbackMix(generation, a.id, b.id, exitMs = v[3] / 48, entryMs = v[6] / 48,
                         lengthMs = v[4] / 48, barMs = bpm?.let { (240_000 / it).toLong() } ?: 0L)
                 }
             }
@@ -1128,7 +1128,7 @@ internal class EnginePlayer(
 
     private fun cross(v: LongArray) {
         boundary = null
-        fallback = null
+        safetyFade = null
         seeking?.cancel()
         inPlaceSeeking = false
         seekEpoch++
