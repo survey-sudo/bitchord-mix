@@ -893,7 +893,7 @@ internal object ClubEnginePlanner {
                     val beatLead = incomingBeat.roundToLong()
                     val arrivalLead = when {
                         move.technique == DjTechnique.DUB_ECHO_FREEZE && !move.beatMatched -> tail
-                        move.technique == DjTechnique.DROP_SWAP && !move.beatMatched -> {
+                        move.technique in setOf(DjTechnique.DROP_SWAP, DjTechnique.RISER_BUILD_DROP) && !move.beatMatched -> {
                             val barLead = (4.0 * incomingBeat).roundToLong()
                             barLead.takeIf { it > beatLead && it <= candidateBeforeStrike && nativeDropLeadFits(it) } ?: beatLead
                         }

@@ -105,9 +105,11 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     private val unmatchedNativeMuffle = technique == DjTechnique.MUFFLE_FILTER_OPEN && move.nativeDrop && !move.beatMatched &&
         move.incomingLoopStartSec == null && move.incomingLoopStartMixSec == null &&
         plan.recipeParams["${MuffleWindow.REPLY}StartSec"] == null
+    private val unmatchedNativeArrival = technique in setOf(DjTechnique.DROP_SWAP, DjTechnique.RISER_BUILD_DROP) &&
+        move.nativeDrop && !move.beatMatched &&
+        move.incomingLoopStartSec == null && move.incomingLoopStartMixSec == null
     val arrivalStart = maxOf(approach, audibleStart,
-        if (unmatchedNativeMuffle || (dropSwap && move.nativeDrop && !move.beatMatched &&
-            move.incomingLoopStartSec == null && move.incomingLoopStartMixSec == null)) approach else strike - beat
+        if (unmatchedNativeMuffle || unmatchedNativeArrival) approach else strike - beat
     ).coerceAtMost(release)
     val arrivalImpact = maxOf(strike, audibleStart).coerceAtMost(release)
     private val dropSwapTease = dropSwap && !move.nativeDrop && arrivalStart - audibleStart >= 3 * beat
