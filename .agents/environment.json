@@ -1,0 +1,3 @@
+{
+  "install": "set -euo pipefail; SUDO=\"\"; if [ \"$(id -u)\" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO=\"sudo\"; fi; if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then $SUDO env DEBIAN_FRONTEND=noninteractive apt-get update -qq && $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ffmpeg; fi; if ! python3 -c \"import numpy, scipy, soundfile, yaml\" >/dev/null 2>&1; then python3 -m pip install --no-input --quiet \"numpy>=1.24\" \"scipy>=1.10\" \"soundfile>=0.12\" \"pyyaml>=6\"; fi"
+}
