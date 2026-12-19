@@ -371,6 +371,8 @@ jobs:
           # sed, not head: with `pipefail` aapt2 gets SIGPIPE when head exits
           # early, and the audit step would fail after a successful build.
           "$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS/aapt2" dump badging "$APK" | sed -n '1,2p'
+          # Public signer certificate digest, so a build can be checked against the release key.
+          "$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS/apksigner" verify --print-certs "$APK" | sed -n '1,4p' || true
           # AUTOMIX-V2(A): onnxruntime-android-qnn + qnn-runtime. Exactly one
           # libonnxruntime.so (a second copy means a stale CPU AAR or npu-addon crept back),
           # and the QNN HTP stack for Hexagon v73 (SM8635) must be present.
