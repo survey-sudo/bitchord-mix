@@ -116,6 +116,50 @@ class BeatOneLandingTest {
     }
 
     @Test
+    fun unmatchedRiserBuildDropGetsItsBarRunwayWithoutLosingBeatOneImpact() {
+        val fixture = CanonicalFixture(release = 9.054)
+        val recipe = assertNotNull(RecipeRegistry.builtIn("F1"))
+        val base = fixture.plan(recipe, DjLevel.CLUB)
+        val inBeat = 0.33416667373700903
+        val strikeMs = 8_720L
+        val holdSec = strikeMs / 1000.0 - 4 * inBeat
+        val move = Vc108Choreography(DjTechnique.RISER_BUILD_DROP, nativeDrop = true, beatMatched = false, harmonicWash = true)
+        val plan = base.copy(
+            mixEnergy = 59,
+            swapDownbeatMs = base.frozenExitMs + strikeMs,
+            overlapDurationMs = 9_054,
+            barDurationMs = 2_180,
+            recipeParams = mapOf("clubEngine" to 1.0, "incomingBeatSec" to inBeat, "incomingHoldSec" to holdSec),
+            choreography = move,
+        )
+        val curves = ClubEngineCurves(plan, move)
+        val b = curves.fader(DeckTarget.IN)
+        val a = curves.fader(DeckTarget.OUT)
+        val lpf = assertNotNull(curves.filterLane(DeckTarget.IN))
+        val outHpf = assertNotNull(curves.filterLane(DeckTarget.OUT))
+        fun at(lane: com.music.bitchord.djmix.core.contracts.EnvelopeLane, t: Double) =
+            ChoreoGuard.evaluateLaneAt(lane, t)
+
+        assertTrue(!curves.nativeBridge, "RISER_BUILD_DROP stays off nativeBridge")
+        assertEquals(holdSec, curves.arrivalStart, 1e-6)
+        assertTrue(curves.strike - curves.arrivalStart >= 4 * inBeat - 1e-6)
+        assertTrue(at(b, curves.arrivalStart) < .02f)
+        assertTrue(at(b, curves.strike - 2 * inBeat) > .25f, "B must climb before the final half-bar")
+        val preStrike = at(b, curves.strike - inBeat)
+        val atStrike = at(b, curves.strike)
+        assertTrue(atStrike in .70f.. .81f, "strike impact must remain: $atStrike")
+        assertTrue(atStrike - preStrike < .20f, "one-beat cliff: ${atStrike - preStrike}")
+        assertEquals(1f, at(a, curves.arrivalStart), 1e-4f)
+        assertTrue(at(a, curves.strike) in .55f.. .65f, "A must yield inside the runway: ${at(a, curves.strike)}")
+        assertEquals(1f, at(b, curves.arrivalEnd), 1e-4f)
+        assertEquals(0f, at(a, curves.arrivalEnd), 1e-4f)
+        assertEquals(12000f, at(lpf, curves.strike), 1f)
+        assertEquals(20000f, at(lpf, curves.arrivalEnd), 1f)
+        assertTrue(at(lpf, curves.strike - inBeat) > 8500f, "filter opens across the runway")
+        assertEquals(320f, at(outHpf, curves.strike), 1f)
+    }
+
+    @Test
     fun unmatchedNativeMuffleStartsItsRevealAtTheAvailableCueWithoutMovingTheStrike() {
         val fixture = CanonicalFixture(release = 19.584)
         val base = fixture.plan()
