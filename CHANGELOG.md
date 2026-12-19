@@ -15,10 +15,11 @@ the vc150 to vc157 work merged into one line.
 - **The player shows the real mix.** "Mixing", the beat glow and the cover
   dissolve follow what the engine actually plays, B's cover is prepared in
   time, and the dissolve ticks at fade rate.
-- **One planner.** The two vc156 forks are merged: phrase-anchored B landings
-  with a residual snap, one measured blend credit, one variety policy, one
-  key-clash curve (drums-only lead with stems; A's harmony leaves within a
-  beat when dry). B's opening window holds under soft admission.
+- **One planner.** The two vc156 forks are merged: B cues anchored on B's own
+  phrase downbeats, one measured blend credit (needs B landing on its grid),
+  one variety policy, one key-clash curve (drums-only lead with stems; A's
+  harmony leaves within a beat when dry). The strict two-vocal clash check
+  stays. B's opening window holds under soft admission.
 - **vc150 to vc155 playback fixes** (cold launch, seek bar window, streamed
   lengths, unmatched-tempo arrivals, stability) and the vc157 AutoMix screens.
 - Not in this build, for their own auditions: the straight-blend loudness
