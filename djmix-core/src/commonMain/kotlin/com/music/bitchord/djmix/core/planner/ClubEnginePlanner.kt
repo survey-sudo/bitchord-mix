@@ -1514,6 +1514,10 @@ internal object ClubEnginePlanner {
         if (!move.beatMatched || move.nativeDrop || move.incomingLoopStartSec != null ||
             move.incomingLoopStartMixSec != null || incoming.gridConfidence < .45f || incoming.downbeatsMs.isEmpty()) return plan
         val source = plan.incomingAt(strikeMixMs).toDouble()
+        // A landing already on one of B's own arrivals (a drop or a section start) is the event the move
+        // was built for; snapping it to a grid line would pull the strike off the drop.
+        if (incoming.structure.drops.any { abs(it.timeMs - source) <= 60 } ||
+            incoming.structure.sections.any { abs(it.startMs - source) <= 60 }) return plan
         val halfBar = TrackSignalOps.barDurationMs(incoming) / 2.0
         val phrase = incoming.structure.phrases.asSequence().filter { it.confidence >= .5f }.map { it.timeMs.toDouble() }
             .filter { abs(it - source) <= halfBar }.minByOrNull { abs(it - source) }
