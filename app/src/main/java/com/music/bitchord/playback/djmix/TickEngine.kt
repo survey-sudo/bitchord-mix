@@ -372,6 +372,10 @@ internal class TickEngine(private val host: TickEngineHost) {
             // The engine plans and plays its own mixes; the ExoPlayer below was emptied when it took
             // over and has no next item, so the legacy path cleared the bar's mix window every tick.
             enginePlayer()?.let { engine ->
+                // The legacy mix views are ExoPlayer's; one left from before the engine took over
+                // would put its own countdown on the chip.
+                if (AppSettings.smartMixPreview.value != null) AppSettings.smartMixPreview.value = null
+                if (AppSettings.smartMixView.value != null) AppSettings.smartMixView.value = null
                 this@TickEngine.publishEngineWindow(engine)
                 (engine as? EnginePlayer)?.let(engineMixVisuals::publish)
                 return
@@ -409,17 +413,23 @@ internal class TickEngine(private val host: TickEngineHost) {
             AppSettings.smartTransitionWindow.value = null
             return
         }
-        val plan = (engine as? EnginePlayer)?.upcomingMix
+        // The same screen state the countdown and the glow read: the marker sits where B will be heard.
+        val player = engine as? EnginePlayer
+        val screen = player?.automixScreen?.takeIf { !it.safetyNet || player.upcomingMix == null }
+        // While B is heard the marker stays where it was: A's own clock may loop or freeze in a mix.
+        if (screen?.phase == com.music.bitchord.playback.engine.AutomixScreenState.Phase.MIXING &&
+            AppSettings.smartTransitionWindow.value != null) return
         val duration = engine.duration
-        AppSettings.smartTransitionWindow.value =
-            if (plan != null && duration > 0L && plan.outTrackId == engine.currentMediaItem?.mediaId &&
-                plan.frozenExitMs in 0 until duration
-            ) {
-                val start = (plan.frozenExitMs.toDouble() / duration).toFloat().coerceIn(0f, 1f)
-                val end = ((plan.frozenExitMs + plan.overlapDurationMs.coerceAtLeast(1_000L)).toDouble() / duration)
-                    .toFloat().coerceIn(start, 1f)
-                TransitionWindow(start = start, end = end)
-            } else null
+        val marker = screen?.takeIf { it.outId == engine.currentMediaItem?.mediaId }?.markerOnOutgoing(engine.currentPosition)
+        val window = if (marker != null && duration > 0L && marker.first in 0 until duration) {
+            val start = (marker.first.toDouble() / duration).toFloat().coerceIn(0f, 1f)
+            TransitionWindow(start = start, end = (marker.last.toDouble() / duration).toFloat().coerceIn(start, 1f))
+        } else null
+        // Unchanged unless it moved a visible amount: the marker is re-derived on every tick.
+        val shown = AppSettings.smartTransitionWindow.value
+        if (window == null || shown == null || kotlin.math.abs(shown.start - window.start) * duration > 250f ||
+            kotlin.math.abs(shown.end - window.end) * duration > 250f
+        ) AppSettings.smartTransitionWindow.value = window
     }
 
     fun refreshMarkerWhilePaused(player: ExoPlayer) {

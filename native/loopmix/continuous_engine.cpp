@@ -320,14 +320,7 @@ void ContinuousEngine::applyCommands() {
           armedScript_->originEngineFrame = newOrigin;
           armedScript_->horizonEngineFrame = newHorizon;
           armedScript_->endEngineFrame = newOrigin + armedScript_->handoverMixFrame;
-          // The script's moments moved with it: the player reads them from this event, not from a plan.
-          EngineEvent moments{EngineEvent::Type::SCRIPT_TIMELINE, engineFrame_, armedScript_->generation,
-                armedScript_->scriptId, tapeId(armedScript_->outTape.get()), tapeId(armedScript_->inTape.get()),
-                "", false, {}};
-          moments.origin = newOrigin;
-          moments.horizon = armedScript_->handoverMixFrame;
-          moments.timeline = armedScript_->timeline;
-          emit(moments);
+          // The script's moments moved with it; the player reads them from [LiveMix], not an event.
         } else {
           armedScript_ = nullptr; release(armedOwner_); armedOwner_ = nullptr;
         }
@@ -403,6 +396,7 @@ void ContinuousEngine::applyCommands() {
       }
     }
   }
+  publishLiveMix();
 }
 
 std::shared_ptr<PreparedScript> prepareContinuousScript(std::unique_ptr<Renderer> renderer,
@@ -463,6 +457,7 @@ std::shared_ptr<PreparedScript> prepareContinuousScript(std::unique_ptr<Renderer
     }
   }
   script->timeline = readScriptTimeline(*renderer, script->handoverMixFrame, rate);
+  script->idHash = scriptIdHash(script->scriptId);
   script->outTape = std::move(out); script->inTape = std::move(in); script->renderer = std::move(renderer);
   return script;
 }
@@ -849,7 +844,68 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
   publishedSource_.store(decks_[activeDeck_].sourceFrame, std::memory_order_release);
   publishedFinished_.store(finished_, std::memory_order_release);
   publishedFrame_.store(engineFrame_, std::memory_order_release);
+  publishLiveMix();
   return !finished_;
+}
+
+int64_t scriptIdHash(std::string_view text) {
+  uint64_t hash = 14695981039346656037ULL;  // FNV-1a 64 offset basis
+  for (const unsigned char c : text) { hash ^= c; hash *= 1099511628211ULL; }
+  return static_cast<int64_t>(hash);
+}
+
+void ContinuousEngine::publishLiveMix() {
+  LiveMix m;
+  const PreparedScript* script = runningScript_ ? runningScript_ : armedScript_;
+  const auto& cur = decks_[activeDeck_];
+  if (script) {
+    m.state = runningScript_ ? LiveMix::RUNNING : scriptCommitted_ ? LiveMix::COMMITTED : LiveMix::ARMED;
+    m.generation = script->generation;
+    m.idHash = script->idHash;
+    m.origin = script->originEngineFrame;
+    m.end = script->endEngineFrame;
+    const auto& t = script->timeline;
+    m.firstIn = script->originEngineFrame + std::max<int64_t>(0, t.firstIn);
+    m.takeover = script->originEngineFrame + (t.takeover >= 0 ? t.takeover : script->handoverMixFrame);
+    m.outSilent = script->originEngineFrame + std::max(t.outSilent, t.takeover >= 0 ? t.takeover : script->handoverMixFrame);
+    m.takeoverInSource = t.takeoverInSource;
+  } else if (fallbackStart_ >= 0 && cur.tape && fallbackLength_ > 0) {
+    // The safety net is defined on A's own frames, and a solo deck moves one frame per engine frame.
+    const auto& standby = decks_[1 - activeDeck_];
+    m.state = fallbackRunning_ ? LiveMix::FALLBACK_RUNNING : LiveMix::FALLBACK_ARMED;
+    m.generation = fallbackGeneration_;
+    m.origin = engineFrame_ + (fallbackStart_ - cur.sourceFrame);
+    m.end = m.origin + fallbackLength_;
+    m.firstIn = m.origin;
+    m.takeover = m.origin + fallbackLength_ / 2;  // equal-power: B overtakes A halfway
+    m.outSilent = m.end;
+    m.takeoverInSource = (fallbackRunning_ ? fallbackInStart_ : standby.sourceFrame) + fallbackLength_ / 2;
+  }
+  const int64_t fields[LiveMix::kFields] = {m.state, m.generation, m.idHash, m.origin, m.end,
+                                            m.firstIn, m.takeover, m.outSilent, m.takeoverInSource, 0};
+  const uint64_t seq = liveSeq_.load(std::memory_order_relaxed);
+  liveSeq_.store(seq + 1, std::memory_order_relaxed);
+  std::atomic_thread_fence(std::memory_order_release);
+  for (int i = 0; i < LiveMix::kFields; ++i) live_[i].store(fields[i], std::memory_order_relaxed);
+  liveSeq_.store(seq + 2, std::memory_order_release);
+}
+
+LiveMix ContinuousEngine::liveMix() const {
+  int64_t fields[LiveMix::kFields];
+  for (int attempt = 0; attempt < 64; ++attempt) {
+    const uint64_t before = liveSeq_.load(std::memory_order_acquire);
+    if (before & 1) continue;
+    for (int i = 0; i < LiveMix::kFields; ++i) fields[i] = live_[i].load(std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (liveSeq_.load(std::memory_order_relaxed) == before) {
+      LiveMix m;
+      m.state = fields[0]; m.generation = fields[1]; m.idHash = fields[2]; m.origin = fields[3];
+      m.end = fields[4]; m.firstIn = fields[5]; m.takeover = fields[6]; m.outSilent = fields[7];
+      m.takeoverInSource = fields[8];
+      return m;
+    }
+  }
+  return {};
 }
 
 }  // namespace bitchord::loopmix

@@ -108,6 +108,28 @@ struct ScriptTimeline {
   int64_t takeoverInSource = -1;  // B's own track frame at the takeover
 };
 
+/**
+ * The mix the engine holds right now, in engine frames (the one clock the output plays on), as the
+ * render thread last left it. It is state, not a message: a seek, a re-plan or a withdrawal changes
+ * it in place, so a reader polling it can never be left on moments the engine no longer plays.
+ */
+struct LiveMix {
+  enum State : int64_t { NONE = 0, ARMED = 1, COMMITTED = 2, RUNNING = 3, FALLBACK_ARMED = 4, FALLBACK_RUNNING = 5 };
+  int64_t state = NONE;
+  int64_t generation = 0;
+  int64_t idHash = 0;       // FNV-1a 64 of the script id (0 for the safety-net fade)
+  int64_t origin = -1;      // first frame of the mix
+  int64_t end = -1;         // the handover: the engine moves to B's deck here
+  int64_t firstIn = -1;     // B first heard
+  int64_t takeover = -1;    // B at least as present as A
+  int64_t outSilent = -1;   // A gone
+  int64_t takeoverInSource = -1;  // B's own track frame at the takeover
+  static constexpr int kFields = 10;
+};
+
+/** FNV-1a 64 of [text]; the player computes the same for a plan id. */
+int64_t scriptIdHash(std::string_view text);
+
 struct EngineEvent {
   enum class Type {
     SCRIPT_ARMED,
@@ -174,6 +196,7 @@ struct PreparedScript {
   float inGain = 1.f;  // loudness of the incoming track on its own: where its post-handover level settles
   bool firstInEmitted = false;
   ScriptTimeline timeline;
+  int64_t idHash = 0;
   // Samples [0, primedHeadFrames) already rendered by the uniform 1024-frame preroll block crossing frame 0.
   std::vector<float> primedHead;
   int primedHeadFrames = 0;
@@ -253,6 +276,8 @@ class ContinuousEngine {
                    int64_t* sourceFrames = nullptr, int64_t* incomingFrames = nullptr);
 
   bool popEvent(EngineEvent& event) { return events_.pop(event); }
+  /** Any thread: the mix as the render thread last published it (see [LiveMix]). */
+  LiveMix liveMix() const;
   uint64_t lostEvents() const { return lostEvents_.load(); }
   bool isFinished() const { return publishedFinished_.load(std::memory_order_acquire); }
   /** Sole control-worker call. All resource destruction occurs here or after render has stopped. */
@@ -306,6 +331,11 @@ class ContinuousEngine {
   std::atomic<int64_t> bufferedSilence_{0};
   std::atomic<int64_t> publishedFrame_{0}, publishedSource_{0};
   std::atomic<bool> publishedFinished_{false};
+  // [LiveMix] under a sequence lock: odd while the single writer (render thread, or the control
+  // thread while render is stopped) rewrites it.
+  std::atomic<uint64_t> liveSeq_{0};
+  std::atomic<int64_t> live_[LiveMix::kFields]{};
+  void publishLiveMix();
 
   int sampleRate_;
   int64_t engineFrame_ = 0;

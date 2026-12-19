@@ -33,4 +33,11 @@ internal object NativeEngine {
     /** Tightest render-ahead in ms since the last call (-1 if none); resets on read. */
     external fun lead(handle: Long): Int
     external fun poll(handle: Long, data: LongArray): String?
+    /**
+     * The mix the native engine holds right now, into [data] (9 values): state (0 none, 1 armed,
+     * 2 committed, 3 running, 4 safety-net armed, 5 safety-net running), generation, FNV-1a 64 of the
+     * script id, then origin, end, B first heard, takeover, A gone (engine frames) and B's own frame at
+     * the takeover. State, not an event: a seek or re-plan moves it in place.
+     */
+    external fun live(handle: Long, data: LongArray)
 }

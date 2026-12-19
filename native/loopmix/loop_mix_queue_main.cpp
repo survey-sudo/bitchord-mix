@@ -34,6 +34,7 @@ namespace {
 
 using bitchord::loopmix::ContinuousEngine;
 using bitchord::loopmix::EngineEvent;
+using bitchord::loopmix::LiveMix;
 using bitchord::loopmix::PreparedScript;
 using bitchord::loopmix::Renderer;
 using bitchord::loopmix::TapeSource;
@@ -221,6 +222,8 @@ int main(int argc, char** argv) {
   std::string eventsJsonPath;
   std::string joinsCsvPath;
   std::string soloCheckPath;
+  std::string liveCsvPath;          // [LiveMix] after every block, to check a seek moves the moments
+  int64_t seekAtFrame = -1, seekToSource = -1;
 
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -235,6 +238,9 @@ int main(int argc, char** argv) {
     else if (arg == "--events") eventsJsonPath = next();
     else if (arg == "--joins-csv") joinsCsvPath = next();
     else if (arg == "--solo-check") soloCheckPath = next();
+    else if (arg == "--live-csv") liveCsvPath = next();
+    else if (arg == "--seek-at-frame") seekAtFrame = std::stoll(next());
+    else if (arg == "--seek-to-source") seekToSource = std::stoll(next());
     else {
       std::fprintf(stderr, "unknown argument: %s\n", arg.c_str());
       return 2;
@@ -245,7 +251,8 @@ int main(int argc, char** argv) {
     std::fprintf(stderr,
         "Usage: loopmix_queue --rate <Hz> --tape t1.f32 --tape t2.f32 [...] "
         "[--script s12.json ...] --out queue.wav --events events.json "
-        "[--joins-csv joins.csv] [--solo-check solo.json]\n");
+        "[--joins-csv joins.csv] [--solo-check solo.json] [--live-csv live.csv] "
+        "[--seek-at-frame F --seek-to-source S]\n");
     return 2;
   }
 
@@ -278,6 +285,9 @@ int main(int argc, char** argv) {
   int64_t soloFramesChecked = 0;
   int64_t soloFramesBitExact = 0;
   float soloMaxAbsDiff = 0.f;
+
+  std::FILE* live = liveCsvPath.empty() ? nullptr : std::fopen(liveCsvPath.c_str(), "w");
+  if (live) std::fprintf(live, "engineFrame,state,generation,origin,end,firstIn,takeover,outSilent,takeoverInSource,source\n");
 
   // Render across all boundaries: track k -> track k+1.
   for (size_t b = 0; b + 1 < tapes.size(); ++b) {
@@ -316,9 +326,20 @@ int main(int argc, char** argv) {
         const int64_t efBefore = engine.engineFrame();
         const bool isPureSolo = efBefore + 1024 <= origin && efBefore >= (b == 0 ? 0 : (efBefore + 1));
         const int chunk = (efBefore < origin) ? int(std::min<int64_t>(1024, origin - efBefore)) : 1024;
+        if (seekAtFrame >= 0 && efBefore >= seekAtFrame) {
+          engine.seekActiveDeck(seekToSource);  // an in-place user seek, as the player sends it
+          seekAtFrame = -1;
+        }
         engine.renderBlock(blockOut.data(), chunk, blockPre.data());
         drainEvents();
         allOut.insert(allOut.end(), blockOut.begin(), blockOut.begin() + chunk * 2);
+        if (live) {
+          const LiveMix m = engine.liveMix();
+          std::fprintf(live, "%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld\n",
+              (long long)engine.engineFrame(), (long long)m.state, (long long)m.generation,
+              (long long)m.origin, (long long)m.end, (long long)m.firstIn, (long long)m.takeover,
+              (long long)m.outSilent, (long long)m.takeoverInSource, (long long)engine.currentSourceFrame());
+        }
 
         // Verify bit-for-bit solo transparency before the limiter on pure solo blocks
         // (outside the 10 ms post-script crossfade).
@@ -364,6 +385,8 @@ int main(int argc, char** argv) {
       }
     }
   }
+
+  if (live) std::fclose(live);
 
   // Render remaining solo of final track through EOF + 144-frame limiter flush.
   while (!engine.isFinished()) {

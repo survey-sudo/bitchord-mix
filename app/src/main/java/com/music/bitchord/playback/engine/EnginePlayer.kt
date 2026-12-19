@@ -246,19 +246,22 @@ internal class EnginePlayer(
 
     /**
      * The one timeline of the transition the native engine is about to play or is playing, in engine
-     * frames as the speaker hears them minus [LATENCY]: read off the armed script's own lanes
-     * (SCRIPT_TIMELINE) or the safety-net fade (FALLBACK_ARMED). [firstIn] is B's first sound,
-     * [takeover] the moment B is at least as present as A, [outSilent] A gone, [handover] the end of
-     * the script. The player shows B as playing from [takeover], and the cover and glow follow the
-     * same frames, so what is planned, what plays and what the screen shows are one clock.
+     * frames ([heardFrame]'s axis). It is copied from the engine's live state ([NativeEngine.live]) on
+     * every poll, never from a one-off event, so a seek, a re-plan, a withdrawal or the safety-net fade
+     * moves it the moment the engine moves. [firstIn] is B's first sound, [takeover] the moment B is at
+     * least as present as A, [outSilent] A gone, [handover] where the engine moves to B's deck. The
+     * player shows B as playing from [takeover]; every AutoMix visual reads [automixScreen], which is
+     * derived from this and nothing else.
      */
     internal data class MixTimeline(val id: String, val generation: Long, val outId: String, val inId: String,
         val firstIn: Long, val takeover: Long, val outSilent: Long, val handover: Long,
-        val takeoverInSource: Long, val barMs: Long, val safetyNet: Boolean)
+        val takeoverInSource: Long, val barMs: Long, val safetyNet: Boolean, val running: Boolean)
     /** The timeline of the mix for the playing pair, or null. Main thread. */
     internal val mixTimeline: MixTimeline? get() = timeline?.takeIf { it.generation == generation }
     /** The engine frame the listener hears now, on [MixTimeline]'s axis; null without output. */
     internal val heardFrame: Long? get() = output?.head?.minus(LATENCY)
+    /** What the screen shows of AutoMix right now; see [AutomixScreen]. Main thread. */
+    internal val automixScreen: AutomixScreenState? get() = AutomixScreen.derive(mixTimeline, heardFrame)
     private var timeline: MixTimeline? = null
     /** B, shown as the current item from the mix's takeover until the engine's handover; see [present]. */
     private var presented: Entry? = null
@@ -325,7 +328,9 @@ internal class EnginePlayer(
                     val late = NativeEngine.collect(out.handle)
                     // Always read, so the minimum never spans an uneventful stretch into the next late block.
                     lastLead = NativeEngine.lead(out.handle)
-                    batch to late
+                    // After the events: the state they led to, as the render thread left it.
+                    val live = LongArray(9).also { NativeEngine.live(out.handle, it) }
+                    Triple(batch, late, live)
                 }
                 if (epoch != token) continue
                 val seekStale = seekEpoch != sToken
@@ -333,6 +338,7 @@ internal class EnginePlayer(
                     if (seekStale && NAMES[data[0].toInt()] in SEEK_INVALIDATED_EVENTS) continue
                     onEvent(data, info)
                 }
+                if (!seekStale && !inPlaceSeeking) adopt(records.third)
                 // A slow call is only a risk when it eats the render-ahead: lead_ms is the headroom left.
                 if (records.second > 0) log("RENDER_LATE", "ms=${records.second} lead_ms=$lastLead")
                 if (out.underruns != lastDrops) {
@@ -341,8 +347,7 @@ internal class EnginePlayer(
                 }
                 if (out.routes != lastRoutes) { lastRoutes = out.routes; log("ROUTE_REWRITE", "count=$lastRoutes") }
                 timeline?.takeIf { presented == null && boundary == null && it.generation == generation &&
-                    out.head >= it.takeover + LATENCY &&
-                    (committed || (it.safetyNet && !armed && safetyFade != null)) }?.let { present(it) }
+                    it.running && out.head >= it.takeover + LATENCY }?.let { present(it) }
                 boundary?.takeIf { out.head >= it[1] + LATENCY }?.let { cross(it) }
             }
         }
@@ -371,7 +376,7 @@ internal class EnginePlayer(
             return heard / 48
         }
         val sourceMs = out.source / 48
-        val running = timeline?.takeIf { it.generation == generation && !it.safetyNet && committed }
+        val running = timeline?.takeIf { it.generation == generation && !it.safetyNet && it.running }
         if (running == null || out.head - LATENCY < running.firstIn) {
             shownScriptMs = -1L
             return sourceMs
@@ -1174,29 +1179,37 @@ internal class EnginePlayer(
                     val bpm = analyzer.analysisFor(a.id).takeIf { it.isUsable }?.bpm?.takeIf { it in 60.0..200.0 }
                     safetyFade = FallbackMix(generation, a.id, b.id, exitMs = v[3] / 48, entryMs = v[6] / 48,
                         lengthMs = v[4] / 48, barMs = bpm?.let { (240_000 / it).toLong() } ?: 0L)
-                    // The fade is equal-power: B overtakes A halfway through it.
-                    if (!armed && !committed && v[5] > 0) timeline = MixTimeline("fallback-${v[2]}-${v[3]}", generation,
-                        a.id, b.id, firstIn = v[5], takeover = v[5] + v[4] / 2, outSilent = v[5] + v[4],
-                        handover = v[5] + v[4], takeoverInSource = v[6] + v[4] / 2,
-                        barMs = bpm?.let { (240_000 / it).toLong() } ?: 0L, safetyNet = true)
                 }
             }
 
-            "SCRIPT_TIMELINE" -> if (v[2] == generation && presented == null) {
-                val a = active
-                val b = incoming
-                val origin = v[3]
-                if (a != null && b != null && v[14] >= 0) {
-                    val bpm = analyzer.analysisFor(a.id).takeIf { it.isUsable }?.bpm?.takeIf { it in 60.0..200.0 }
-                    timeline = MixTimeline(info.substringBefore('|'), generation, a.id, b.id,
-                        firstIn = origin + v[13].coerceAtLeast(0L), takeover = origin + v[14],
-                        outSilent = origin + v[15].coerceAtLeast(v[14]), handover = origin + v[4],
-                        takeoverInSource = v[16], barMs = bpm?.let { (240_000 / it).toLong() } ?: 0L, safetyNet = false)
-                }
             }
 
             "HANDOVER", "GAPLESS_BOUNDARY", "QUEUE_ENDED" -> boundary = v
         }
+    }
+
+    /**
+     * Copies the engine's live mix ([NativeEngine.live]) into [timeline]: the only writer. Once B is
+     * shown ([presented]) the timeline stays as it was until [cross] moves the engine's own bookkeeping.
+     */
+    private fun adopt(v: LongArray) {
+        if (presented != null) return
+        val state = v[0].toInt()
+        val a = active
+        val b = incoming
+        if (state == LIVE_NONE || v[1] != generation || a == null || b == null || v[5] < 0 || v[6] < 0) {
+            timeline = null
+            return
+        }
+        val safetyNet = state == LIVE_FALLBACK_ARMED || state == LIVE_FALLBACK_RUNNING
+        val id = if (safetyNet) "fallback-${v[1]}" else
+            listOfNotNull(anchor?.planId, pendingStemMix?.transitionPlanV1?.planId, pendingReplan?.first?.transitionPlanV1?.planId)
+                .firstOrNull { scriptIdHash(it) == v[2] } ?: "script-${v[2]}"
+        val bpm = analyzer.analysisFor(a.id).takeIf { it.isUsable }?.bpm?.takeIf { it in 60.0..200.0 }
+        val next = MixTimeline(id, generation, a.id, b.id, firstIn = v[5], takeover = v[6], outSilent = maxOf(v[7], v[6]),
+            handover = v[4], takeoverInSource = v[8], barMs = bpm?.let { (240_000 / it).toLong() } ?: 0L,
+            safetyNet = safetyNet, running = state == LIVE_RUNNING || state == LIVE_FALLBACK_RUNNING)
+        if (next != timeline) timeline = next
     }
 
     /**
@@ -1530,6 +1543,20 @@ internal class EnginePlayer(
         /** Lead before the armed exit needed to start a re-plan on whole-track analysis, and to arm its result. */
         const val REPLAN_MIN_LEAD_MS = 20_000L
         const val REPLAN_ARM_MARGIN_MS = 5_000L
+        // [NativeEngine.live] states.
+        const val LIVE_NONE = 0
+        const val LIVE_RUNNING = 3
+        const val LIVE_FALLBACK_ARMED = 4
+        const val LIVE_FALLBACK_RUNNING = 5
+        /** FNV-1a 64 of [id]'s UTF-8 bytes, as the native engine hashes a script id. */
+        fun scriptIdHash(id: String): Long {
+            var hash = -0x340d631b7bdddcdbL // 14695981039346656037
+            for (byte in id.toByteArray(Charsets.UTF_8)) {
+                hash = hash xor (byte.toLong() and 0xff)
+                hash *= 0x100000001b3L
+            }
+            return hash
+        }
         val NAMES = listOf("SCRIPT_ARMED", "SWAP_REFUSED", "SCRIPT_COMMITTED", "SCRIPT_STARTED",
             "FIRST_IN_AUDIBLE", "HANDOVER", "SCRIPT_ENDED", "DECK_ROLES_SWAPPED", "QUEUE_ENDED", "GAPLESS_BOUNDARY", "TAPE_STARVED",
             "FALLBACK_ARMED", "FALLBACK_STARTED", "FALLBACK_REFUSED", "SCRIPT_TIMELINE")

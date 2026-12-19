@@ -218,6 +218,14 @@ JNIEXPORT jint JNICALL ENGINE(lead)(JNIEnv*, jobject, jlong h) {
   const auto frames = stream(h).minLeadFrames.exchange(INT64_MAX);
   return frames == INT64_MAX ? -1 : int(frames * 1000 / 48000);
 }
+// The mix the engine holds now (state, generation, id hash, origin, end, first-in, takeover, A gone,
+// B's frame at the takeover), read without stopping the render thread. See LiveMix.
+JNIEXPORT void JNICALL ENGINE(live)(JNIEnv* env, jobject, jlong h, jlongArray values) {
+  const LiveMix m = stream(h).engine.liveMix();
+  jlong data[] = {m.state, m.generation, m.idHash, m.origin, m.end, m.firstIn, m.takeover, m.outSilent,
+                  m.takeoverInSource};
+  env->SetLongArrayRegion(values, 0, 9, data);
+}
 JNIEXPORT jstring JNICALL ENGINE(poll)(JNIEnv* env, jobject, jlong h, jlongArray values) {
   EngineEvent e;
   if (!stream(h).engine.popEvent(e)) return nullptr;
