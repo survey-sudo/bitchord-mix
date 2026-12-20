@@ -76,4 +76,5 @@
     <string name="mix_inspector_readiness">Readiness</string>
     <string name="mix_inspector_engine">Engine</string>
     <string name="mix_inspector_move_id">Move ID</string>
+    <string name="mix_inspector_last_mix">Last mix</string>
 </resources>

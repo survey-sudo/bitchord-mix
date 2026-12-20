@@ -1081,7 +1081,7 @@ void Renderer::prepareVc108() {
   wetFollow_ = vc108::follow(.025, sampleRate_);
   wetRelease_ = vc108::follow(.15, sampleRate_);
   wetKickRelease_ = vc108::follow(.09, sampleRate_);
-  if (vc108Active_) vc108Limiter_.prepare(sampleRate_);
+  if (vc108Active_) vc108Limiter_.prepare(sampleRate_, truePeakCeilingDbtp_);
 }
 
 void Renderer::prepareTransportModes() {
@@ -3106,7 +3106,9 @@ void Renderer::setSweep(int index, bool isHighPass, float startHz, float endHz,
 void Renderer::setTruePeakCeilingDb(float ceilingDbtp) {
   if (!std::isfinite(ceilingDbtp)) return;
   const float db = std::clamp(ceilingDbtp, -12.0f, -0.1f);
+  truePeakCeilingDbtp_ = db;
   truePeakCeiling_ = float(std::pow(10.0, double(db) / 20.0));
+  vc108Limiter_.setCeilingDbtp(db);
 }
 
 void Renderer::setCaptureEnabled(bool enabled) {

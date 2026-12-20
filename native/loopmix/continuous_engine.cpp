@@ -159,11 +159,15 @@ bool TapeSource::slicePlanar(int64_t startFrame, int count,
   return true;
 }
 
-ContinuousEngine::ContinuousEngine(int sampleRate, float /*ceilingDbtp*/)
+ContinuousEngine::ContinuousEngine(int sampleRate, float ceilingDbtp)
     : sampleRate_(sampleRate),
       joinFadeFrames_(std::max(1, sampleRate / 100)) {
-  limiter_.prepare(sampleRate_);
+  limiter_.prepare(sampleRate_, ceilingDbtp);
   scriptBuf_.resize(static_cast<size_t>(kMaxBlockFrames) * 2, 0.f);
+}
+
+void ContinuousEngine::setLimiterCeilingDbtp(float ceilingDbtp) {
+  limiter_.setCeilingDbtp(ceilingDbtp);
 }
 
 void ContinuousEngine::loadActiveDeck(std::shared_ptr<TapeSource> tape, int64_t startSourceFrame, float gain,

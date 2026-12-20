@@ -236,6 +236,8 @@ class ContinuousEngine {
   // ticking through silence, but the source position and musical cues must not.
   int64_t bufferedSilence() const { return bufferedSilence_.load(std::memory_order_acquire); }
   int limiterLatencyFrames() const { return limiter_.latencyFrames(); }
+  /** Live bus-limiter ceiling; -1.0 dBTP is the default and bit-identical to the old constant. */
+  void setLimiterCeilingDbtp(float ceilingDbtp);
 
   /**
    * Load initial active deck tape (before rendering starts). [token] is the caller's monotonic id of this

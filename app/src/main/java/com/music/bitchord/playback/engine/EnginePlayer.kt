@@ -17,6 +17,7 @@ import androidx.media3.common.SimpleBasePlayer
 import androidx.media3.common.util.UnstableApi
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
+import com.music.bitchord.playback.AudioOutputStatus
 import com.music.bitchord.playback.AutomixTelemetry
 import com.music.bitchord.djmix.core.contracts.DjLevel as CoreDjLevel
 import com.music.bitchord.djmix.core.contracts.TelemetryEventType
@@ -1085,6 +1086,7 @@ internal class EnginePlayer(
      * That join is still right for an album played in order: those two songs belong together as recorded.
      */
     private fun armFallback(a: Tape, out: EngineOutput) {
+        out.setLimiterCeiling(AudioOutputStatus.mixLimiterCeilingDb())
         if (committed || fading || closed || stopAfterTrack() || incoming == null) return
         // One song on repeat would fade into itself; with no request the planner has no pair to mix; an
         // album played in order is two songs that belong together as recorded.

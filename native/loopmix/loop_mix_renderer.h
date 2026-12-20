@@ -762,6 +762,7 @@ class Renderer {
   bool highQuality_ = true;
   float limitGain_ = 1;
   float truePeakCeiling_ = 0.89125094f;  // -1.0 dBTP default
+  float truePeakCeilingDbtp_ = -1.0f;
   Deck decks_[2];
   std::atomic<int> exitGateViolations_{0};
   std::vector<float> inLeft_, inRight_, outLeft_, outRight_;

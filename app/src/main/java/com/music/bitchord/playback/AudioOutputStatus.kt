@@ -96,6 +96,8 @@ object AudioOutputStatus {
          * Audio earbuds and hearing aids as A2DP.
          */
         val bluetoothProfile: String? = null,
+        /** The active Bluetooth device type, when the route is Bluetooth; null otherwise. */
+        val bluetoothDeviceType: Int? = null,
         val negotiationResult: OutputNegotiationResult? = null,
         /**
          * Whether the output encoding carries the decoder's samples intact.
@@ -152,6 +154,7 @@ object AudioOutputStatus {
                 usbEndpointFormat == other.usbEndpointFormat &&
                 bluetoothTelemetry == other.bluetoothTelemetry &&
                 bluetoothProfile == other.bluetoothProfile &&
+                bluetoothDeviceType == other.bluetoothDeviceType &&
                 negotiationResult == other.negotiationResult &&
                 outputExact == other.outputExact &&
                 outputExactDetail == other.outputExactDetail &&
@@ -193,6 +196,7 @@ object AudioOutputStatus {
             result = 31 * result + (usbEndpointFormat?.hashCode() ?: 0)
             result = 31 * result + (bluetoothTelemetry?.hashCode() ?: 0)
             result = 31 * result + (bluetoothProfile?.hashCode() ?: 0)
+            result = 31 * result + (bluetoothDeviceType ?: 0)
             result = 31 * result + (negotiationResult?.hashCode() ?: 0)
             result = 31 * result + outputExact.hashCode()
             result = 31 * result + (outputExactDetail?.hashCode() ?: 0)
@@ -203,6 +207,28 @@ object AudioOutputStatus {
     }
 
     val current = MutableStateFlow(Snapshot())
+
+    private const val DEFAULT_MIX_CEILING_DBTP = -1.0f
+    private const val BLUETOOTH_MIX_CEILING_DBTP = -1.5f
+    private val BLUETOOTH_MIX_PROFILES = setOf("A2DP", "LE Audio")
+
+    /**
+     * Ceiling for the mix limiter: Bluetooth headsets and speakers (A2DP, BLE headset/speaker)
+     * get extra headroom for their codec/AGC stage; every other, unknown or offline route stays -1.0.
+     */
+    fun mixLimiterCeilingDb(snapshot: Snapshot = current.value): Float = when {
+        snapshot.routeKind == AudioRouting.Kind.BLUETOOTH &&
+            snapshot.isBluetoothHeadsetOrSpeaker() -> BLUETOOTH_MIX_CEILING_DBTP
+        else -> DEFAULT_MIX_CEILING_DBTP
+    }
+
+    private fun Snapshot.isBluetoothHeadsetOrSpeaker(): Boolean = when (bluetoothDeviceType) {
+        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+        AudioDeviceInfo.TYPE_BLE_HEADSET,
+        AudioDeviceInfo.TYPE_BLE_SPEAKER -> true
+        null -> bluetoothProfile in BLUETOOTH_MIX_PROFILES
+        else -> false
+    }
 
     fun publish(
         manager: AudioManager,
@@ -283,6 +309,7 @@ object AudioOutputStatus {
             encodings = device?.encodings ?: IntArray(0),
             isUsb = isUsbDevice,
             bluetoothProfile = bluetoothProfile,
+            bluetoothDeviceType = if (computedRouteKind == AudioRouting.Kind.BLUETOOTH) device?.type else null,
             routeKind = computedRouteKind,
             requestedTransportType = transport,
             transportType = transport,
@@ -324,6 +351,7 @@ object AudioOutputStatus {
                 current.value.encodings
             },
             bluetoothProfile = if (result.route.kind == AudioRouting.Kind.BLUETOOTH) current.value.bluetoothProfile else null,
+            bluetoothDeviceType = if (result.route.kind == AudioRouting.Kind.BLUETOOTH) current.value.bluetoothDeviceType else null,
             bluetoothTelemetry = if (result.route.kind == AudioRouting.Kind.BLUETOOTH) result.route.bluetoothTelemetry else null,
             fallbackReason = result.output.fallbackReason,
             fallbackDetail = result.output.fallbackDetail,

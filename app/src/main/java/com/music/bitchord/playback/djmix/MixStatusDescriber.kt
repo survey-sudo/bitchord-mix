@@ -524,6 +524,13 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
             prep == PrepState.BUILDING || prep == PrepState.PLANNED -> "Preparing mix"
             else -> "Next $nextLabel".take(42)
         }
+        val noMixReason = when {
+            next == null -> ""
+            player.deferredByHeat() -> "Phone is too hot"
+            thisLabel == "failed" || nextLabel == "failed" -> "No clear beat"
+            prep == PrepState.IDLE && player.stepName() == EngineStep.GAPLESS.name -> "Straight into the next track"
+            else -> ""
+        }
         return status(
             headline = headline,
             detail = "This song: $thisLabel. Next: $nextLabel.",
@@ -531,6 +538,7 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
             progress = -1f,
             state = if (prep == PrepState.BUILDING) "preparing" else "",
             tempoPct = tempoPct,
+            reason = noMixReason,
             technicalDetail = "engine:${prep.name}",
         )
     }

@@ -11,6 +11,7 @@ import com.music.bitchord.djmix.core.contracts.MixOutcome
 import com.music.bitchord.djmix.core.contracts.DeckTarget as CoreDeckTarget
 import com.music.bitchord.djmix.core.recipes.RecipeInterpreter
 import com.music.bitchord.djmix.core.recipes.ScriptExecutionGuard
+import com.music.bitchord.playback.AudioOutputStatus
 import com.music.bitchord.playback.djmix.PreparedPair
 import com.music.bitchord.playback.djmix.ChoreoScriptBuilder
 import com.music.bitchord.playback.djmix.StraightRateMode
@@ -1270,6 +1271,7 @@ class LoopMixSession private constructor(
             renderer.setHighQuality(canonical?.geometry?.highQuality ?: highQuality)
             if (captureEnabled) renderer.setCaptureEnabled(true)
             renderer.prepare()
+            renderer.setTruePeakCeilingDb(AudioOutputStatus.mixLimiterCeilingDb())
             renderer.setFadeOut(
                 LoopMixRenderer.IN,
                 canonical?.geometry?.inbound?.fadeOutTrackSec ?: handoverTrackSec,

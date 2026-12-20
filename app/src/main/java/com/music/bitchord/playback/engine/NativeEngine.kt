@@ -6,6 +6,8 @@ internal object NativeEngine {
     external fun ringFrames(): Int
     external fun create(): Long
     external fun destroy(handle: Long)
+    /** Sets the persistent bus limiter ceiling in dBTP; -1.0 is the default. */
+    external fun setLimiterCeiling(handle: Long, ceilingDbtp: Float)
     external fun evict(path: String): Boolean
     /** Progressive tape writer: only the decode thread that created a handle may use it. */
     external fun tapeCreate(path: String, capacityFrames: Long, key: ByteArray): Long

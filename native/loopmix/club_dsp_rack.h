@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <vector>
@@ -685,6 +686,7 @@ class TruePeakDetector {
     threshold_ = skipBelow / 2.38f;
     active_ = 0;
   }
+  void setSkipBelow(float level) { threshold_ = level / 2.38f; }
   int delayFrames() const { return kDelay; }
 
   float process(Stereo sample) {
@@ -723,9 +725,19 @@ class LookaheadTruePeakLimiter {
   static int latencyForRate(double rate) { return std::max(16, int(std::lround(.003 * rate))); }
   int latencyFrames() const { return latency_; }
 
-  void prepare(double rate) {
+  /** -1.0 dBTP keeps the exact legacy constant so default output stays bit-identical. */
+  static float ceilingLinear(float ceilingDbtp) {
+    if (ceilingDbtp == -1.0f) return kCeiling;
+    if (!std::isfinite(ceilingDbtp)) return kCeiling;
+    const float db = std::clamp(ceilingDbtp, -12.0f, -0.1f);
+    return float(std::pow(10.0, double(db) / 20.0));
+  }
+
+  void prepare(double rate, float ceilingDbtp = -1.0f) {
     latency_ = latencyForRate(rate);
-    detector_.prepare(std::min(TruePeakDetector::kDelay, (latency_ - 2) * 3 / 8), kCeiling);
+    const float ceiling = ceilingLinear(ceilingDbtp);
+    ceiling_.store(ceiling, std::memory_order_relaxed);
+    detector_.prepare(std::min(TruePeakDetector::kDelay, (latency_ - 2) * 3 / 8), ceiling);
     delay_.prepare(latency_ + 2);
     peakQueue_.resize(latency_ + 3);
     gainHistory_.assign(std::max(1, (latency_ - 2 * detector_.delayFrames()) / 2), 1.f);
@@ -736,9 +748,17 @@ class LookaheadTruePeakLimiter {
     release_ = follow(.075, rate);
   }
 
+  void setCeilingDbtp(float ceilingDbtp) {
+    if (!std::isfinite(ceilingDbtp)) return;
+    ceiling_.store(ceilingLinear(ceilingDbtp), std::memory_order_relaxed);
+  }
+
   Stereo process(Stereo input) {
     const auto output = delay_.read(latency_);
     delay_.push(input);
+    const float ceiling = ceiling_.load(std::memory_order_relaxed);
+    // Follow a route change on the audio thread without resetting the detector history.
+    detector_.setSkipBelow(ceiling);
     const float peak = detector_.process(input);
     const int queueSize = int(peakQueue_.size());
     while (head_ != tail_ && peakQueue_[head_].frame < sampleIndex_ - latency_) {
@@ -751,7 +771,7 @@ class LookaheadTruePeakLimiter {
     }
     peakQueue_[tail_] = {sampleIndex_++, peak};
     if (++tail_ == queueSize) tail_ = 0;
-    const float target = kCeiling / std::max(kCeiling, peakQueue_[head_].level);
+    const float target = ceiling / std::max(ceiling, peakQueue_[head_].level);
     heldGain_ = std::min(target, heldGain_ + release_ * (1 - heldGain_));
     gainSum_ += double(heldGain_) - gainHistory_[gainPos_];
     gainHistory_[gainPos_] = heldGain_;
@@ -763,6 +783,7 @@ class LookaheadTruePeakLimiter {
   // -1 dBTP: same nominal ceiling as the player; the native detector also sees intersample peaks.
   static constexpr float kCeiling = .89125094f;
   struct Peak { int64_t frame; float level; };
+  std::atomic<float> ceiling_{kCeiling};
   TruePeakDetector detector_;
   Delay<Stereo> delay_;
   std::vector<Peak> peakQueue_;

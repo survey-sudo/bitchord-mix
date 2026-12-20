@@ -129,9 +129,13 @@ import com.music.bitchord.data.settings.MixDeck
 import com.music.bitchord.data.settings.MixTransitionView
 import com.music.bitchord.data.settings.StemLaneView
 import com.music.bitchord.playback.smart.AutomixStatus
+import com.music.bitchord.playback.smart.LastMixFeed
+import com.music.bitchord.playback.smart.LastMixHeard
 import com.music.bitchord.playback.smart.MixInspectorPhase
 import com.music.bitchord.playback.smart.MixInspectorState
 import com.music.bitchord.playback.smart.MixInspectorTrack
+import com.music.bitchord.playback.smart.lastMixHeardAccessible
+import com.music.bitchord.playback.smart.lastMixHeardLine
 import com.music.bitchord.playback.smart.mixEnergyLabel
 import com.music.bitchord.sharedui.resources.*
 import com.music.bitchord.ui.components.optimizedHazeEffect
@@ -257,6 +261,7 @@ internal fun MixViewPopup(
     onMixNow: (() -> Boolean)? = null,
 ) {
     val progress = PlayerSettings.smartMixProgress.collectAsStateWithLifecycle()
+    val lastMix by LastMixFeed.state.collectAsStateWithLifecycle()
     var shown by remember { mutableStateOf(false) }
     LaunchedEffect(visible) { shown = visible }
     val reduceAnimation = rememberAutomixReducedMotion()
@@ -365,6 +370,12 @@ internal fun MixViewPopup(
                     if (inspector != null && inspector.effects.isNotEmpty()) {
                         InspectorFxChips(inspector.effects)
                     }
+                    lastMix?.let { heard ->
+                        LastMixSummaryRow(
+                            heard,
+                            Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp),
+                        )
+                    }
                     if (view != null || inspector == null) {
                         if (inspector != null) {
                             Spacer(Modifier.height(12.dp))
@@ -425,6 +436,41 @@ internal fun MixViewPopup(
                 }
             }
         }
+    }
+}
+
+/** Compact "Last mix" row from the engine's actual heard receipt, never from the next plan. */
+@Composable
+private fun LastMixSummaryRow(last: LastMixHeard, modifier: Modifier = Modifier) {
+    val display = remember(last) {
+        last.copy(moveHeard = automixMoveTitle(last.moveHeard) ?: last.moveHeard)
+    }
+    val line = lastMixHeardLine(display)
+    val accessible = lastMixHeardAccessible(display)
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(PanelColor.copy(alpha = 0.75f))
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+            .semantics(mergeDescendants = true) { contentDescription = accessible },
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = stringResource(Res.string.mix_inspector_last_mix),
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = SecondaryText,
+        )
+        Text(
+            text = line,
+            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+            color = InspectorText,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
     }
 }
 

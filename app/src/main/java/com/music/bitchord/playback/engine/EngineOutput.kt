@@ -120,6 +120,12 @@ internal class EngineOutput(
             runCatching { track?.setPreferredDevice(value) }
         }
     val handle = NativeEngine.create().also { check(it != 0L) }
+    private var limiterCeiling = -1f
+    fun setLimiterCeiling(ceilingDbtp: Float) {
+        if (limiterCeiling == ceilingDbtp) return
+        limiterCeiling = ceilingDbtp
+        NativeEngine.setLimiterCeiling(handle, ceilingDbtp)
+    }
     /** How far the renderer may run ahead of the playhead; the device buffer and the retained window hold all of it. */
     private val ringFrames = NativeEngine.ringFrames()
     private val ledger = UnderrunLedger()

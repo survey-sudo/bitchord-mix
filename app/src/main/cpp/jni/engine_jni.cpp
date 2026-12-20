@@ -68,6 +68,9 @@ JNIEXPORT jint JNICALL ENGINE(ringFrames)(JNIEnv*, jobject) { return OutputRing:
 JNIEXPORT jlong JNICALL ENGINE(create)(JNIEnv*, jobject) {
   try { return reinterpret_cast<jlong>(new Stream()); } catch (...) { return 0; }
 }
+JNIEXPORT void JNICALL ENGINE(setLimiterCeiling)(JNIEnv*, jobject, jlong h, jfloat ceilingDbtp) {
+  if (h != 0) stream(h).engine.setLimiterCeilingDbtp(ceilingDbtp);
+}
 JNIEXPORT void JNICALL ENGINE(destroy)(JNIEnv*, jobject, jlong h) { delete &stream(h); }
 JNIEXPORT jboolean JNICALL ENGINE(evict)(JNIEnv* env, jobject, jstring path) {
   auto p = text(env, path);

@@ -26,6 +26,12 @@ import com.music.bitchord.djmix.core.machine.MixMachineConfig
 import com.music.bitchord.djmix.core.machine.MixState
 import com.music.bitchord.djmix.core.machine.PairKey
 import com.music.bitchord.playback.AutomixTelemetry
+import com.music.bitchord.playback.smart.CommittedExecutionFacts
+import com.music.bitchord.playback.smart.CommittedPhase
+import com.music.bitchord.playback.smart.LastMixHeard
+import com.music.bitchord.playback.smart.attachedStemKinds
+import com.music.bitchord.playback.smart.describeCommitted
+import com.music.bitchord.playback.smart.plannedStemKinds
 import com.music.bitchord.playback.djmix.diagnostics.DiagnosticsBundler
 import com.music.bitchord.playback.djmix.diagnostics.DjmixFlags
 import com.music.bitchord.playback.djmix.diagnostics.FlagsSnapshot
@@ -83,6 +89,53 @@ data class EngineMixReceipt(
                 0L
             }
     }
+}
+
+/**
+ * Builds the popup's Last mix row from the engine's actual receipt. A fallback or safety-net
+ * receipt names the crossfade that was heard, never the move that was only planned.
+ */
+internal fun lastMixHeardFrom(plan: TransitionPlanV1, receipt: EngineMixReceipt): LastMixHeard {
+    val fallback = receipt.outcome == "FALLBACK" || receipt.safetyNet
+    val fallbackPlan = plan.recipeId == "FALLBACK_FADE"
+    val moveHeard = if (fallback) {
+        if (receipt.safetyNet || fallbackPlan) "Safety-net crossfade" else "Fallback crossfade"
+    } else if (plan.choreography?.craft != null) {
+        plan.recipeName
+    } else {
+        describeCommitted(
+            CommittedExecutionFacts(
+                phase = CommittedPhase.HANDING_OVER,
+                attachedStemKinds = plan.attachedStemKinds(),
+                plannedStemKinds = plan.plannedStemKinds(),
+                overlapMs = plan.overlapDurationMs,
+                overlapBars = (plan.overlapDurationMs / plan.barDurationMs.coerceAtLeast(1L)).toInt(),
+                recipeId = plan.recipeId,
+                recipeName = plan.recipeName,
+                technique = plan.choreography?.technique,
+                bassSwap = plan.choreography?.bassSwap == true,
+                djLevel = plan.djLevel,
+            ),
+        ).honestMoveName.ifBlank { plan.recipeName.ifBlank { "Mix" } }
+    }
+    val measured = receipt.firstInFrame >= 0L && receipt.handoverFrame >= receipt.firstInFrame
+    val durationMs = if (measured) receipt.actualHeardOverlapMs else null
+    val plannedMs = receipt.plannedOverlapMs
+    val durationMismatch = durationMs != null && plannedMs > 0L && durationMs != plannedMs
+    val moveMismatch = fallback && !fallbackPlan
+    val mismatchReason = when {
+        fallback && fallbackPlan && durationMismatch -> "Safety-net crossfade played"
+        fallback && !fallbackPlan && (durationMismatch || moveMismatch) -> "Planned mix fell back to a crossfade"
+        else -> null
+    }
+    return LastMixHeard(
+        planId = plan.planId,
+        generation = plan.generation,
+        moveHeard = moveHeard,
+        durationMs = durationMs,
+        plannedDurationMs = plannedMs,
+        mismatchReason = mismatchReason,
+    )
 }
 
 /** Detached history payload shared by the Android store adapter and deterministic integration tests. */

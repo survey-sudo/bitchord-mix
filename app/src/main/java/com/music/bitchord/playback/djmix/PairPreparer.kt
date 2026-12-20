@@ -64,6 +64,7 @@ import com.music.bitchord.playback.smart.CommittedExecutionFacts
 import com.music.bitchord.playback.smart.CommittedPhase
 import com.music.bitchord.playback.smart.LoopMix
 import com.music.bitchord.playback.smart.LyricCue
+import com.music.bitchord.playback.smart.LastMixFeed
 import com.music.bitchord.playback.smart.MixInspectorFeed
 import com.music.bitchord.playback.smart.MixInspectorPhase
 import com.music.bitchord.playback.smart.MixInspectorRecipeScore
@@ -2154,6 +2155,7 @@ class PairPreparer(
                 heardReceipts[plan.planId to plan.generation] = receipt
                 while (heardReceipts.size > 64) heardReceipts.remove(heardReceipts.keys.first())
             }
+            LastMixFeed.publish(lastMixHeardFrom(plan, receipt))
         }
         retainedMixOwner?.completeRetainedMix(plan.planId, plan.generation, playerEpoch = retainedPlayerEpoch)
         mixExecutor?.recordEngineMix(plan, outcome = outcome, receipt = receipt)

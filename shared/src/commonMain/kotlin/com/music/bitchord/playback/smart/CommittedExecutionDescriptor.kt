@@ -113,9 +113,10 @@ fun overlapUserCopy(overlapMs: Long, overlapBars: Int, cleanHandover: Boolean): 
 fun automixStatusLine(status: AutomixStatus?): String {
     if (status == null) return ""
     val rung = splitUserFacingCopy(status.honestMove.ifBlank { status.rung }).first
-    if (rung.isBlank()) return ""
-    val overlap = overlapUserCopy(status.actualDeckOverlapMs, status.overlapBars, status.cleanHandover)
     val reason = splitUserFacingCopy(status.reason).first
+    // Waiting / no-mix states have no move rung yet but still carry a plain reason.
+    if (rung.isBlank()) return reason
+    val overlap = overlapUserCopy(status.actualDeckOverlapMs, status.overlapBars, status.cleanHandover)
     return when {
         overlap.isBlank() && reason.isBlank() -> rung
         overlap.isBlank() -> "$rung — $reason"
