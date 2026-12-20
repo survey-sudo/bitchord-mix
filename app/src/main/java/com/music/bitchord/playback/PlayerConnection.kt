@@ -607,6 +607,11 @@ fun rememberPlayerState(controller: MediaController?): PlayerState {
             delay(500)
         }
     }
+    // FORK-HOOK(shown-track): a landed cover dissolve waits until this track is composed, not just heard of.
+    val shownId = state.song?.videoId
+    androidx.compose.runtime.SideEffect {
+        com.music.bitchord.playback.djmix.ShownTrack.report(shownId, android.os.SystemClock.elapsedRealtime())
+    }
     return state
 }
 

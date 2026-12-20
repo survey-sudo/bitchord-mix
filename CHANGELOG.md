@@ -3,6 +3,16 @@
 One short section per build (Part B11.3). Install with `adb install -r`
 only — never uninstall, never clear data. versionCode only goes up.
 
+## 1.11.1-mix+68 (vc163 / AE 4)
+
+Screen only: the mixes themselves are unchanged from vc162.
+
+- **The old cover no longer flashes at the end of a mix.** The cover dissolve ended the moment B
+  took over, but the player screen hears about B a little later (about 0.2 s). In between it dropped
+  the finished dissolve and drew its own track, still A: cover and backdrop jumped back to A, then to
+  B again. The finished dissolve now stays up until the screen itself shows B (1.5 s at most). A mix
+  that cuts straight to B is treated the same way. "Mixing" and the glow end when they did before.
+
 ## 1.11.1-mix+67 (vc162 / AE 4)
 
 Long blends land on B's arrival, and planned mixes stop being swapped for the plain one.

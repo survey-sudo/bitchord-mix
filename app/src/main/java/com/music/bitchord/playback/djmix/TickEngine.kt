@@ -381,7 +381,7 @@ internal class TickEngine(private val host: TickEngineHost) {
                 return
             }
             // Back on ExoPlayer: anything the engine's mix put on screen goes with it.
-            engineMixVisuals.clear()
+            engineMixVisuals.clear { active().currentMediaItem?.mediaId }
             val player = active()
             // Paused or buffering: the transition is no nearer, and a hold already
             // in place is still exactly as right as it was. The seek bar's marker

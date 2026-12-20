@@ -71,6 +71,24 @@ class AutoMixCoverTest {
     }
 
     @Test
+    fun aDissolveHeldJustShortOfItsEndNeverShowsTheOutgoingCoverAgain() {
+        val base = cover()
+        val next = cover()
+        val state = AutoMixCoverState({ base }, { next })
+        state.bind(outgoing, null, visual)
+        state.update(visual)
+        // The engine took over, the screen still names A: the pair must stay up, on B's picture.
+        val held = visual.copy(audioSeconds = 2.9995, artworkProgress = 0.99975f)
+        state.update(held)
+        assertSame(next, state.framesFor(outgoing)?.incoming)
+        assertEquals(0.99975f, state.framesFor(outgoing)?.progress())
+        state.bind(incoming, null, held)
+        assertSame(next, state.framesFor(incoming)?.incoming)
+        state.update(held.copy(phase = AutoMixVisualPhase.COMPLETED))
+        assertSame(next, state.framesFor(incoming)?.base)
+    }
+
+    @Test
     fun missingDeadlineOrCancellationCannotStartTheSameGenerationLater() {
         val base = cover()
         var prepared: DecodedAutoMixCover? = null

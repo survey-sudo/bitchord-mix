@@ -35,6 +35,7 @@ Each is a `FORK-HOOK(<id>)` line, counted by `tools/upstream-sync/hooks-check.sh
 | `sharedUi/.../ui/player/PlayerHost.kt` | `player-status`, `mix-inspector` | status and inspector flows (defaults for desktop) |
 | `app/.../ui/player/AndroidPlayerHost.kt` | `player-status`, `mix-inspector` | exposes `AppSettings.automixStatus`; its scrub intent cancels the feed, and `EngineMixVisuals` re-arms from the live state on the next tick |
 | `sharedUi/.../ui/player/MixViewPopup.kt` | `player-status`, `mix-inspector` | the Mix View popup (still about 1,300 fork lines inside the upstream file: the next one to move out) |
+| `app/.../playback/PlayerConnection.kt` | `shown-track` | `ShownTrack.report`: the track the screen has composed, so a landed dissolve completes only once the screen shows B |
 
 Fork-owned files (kept as ours on a sync, `fork-owned.txt`): `playback/engine/`,
 `playback/djmix/`, `ui/player/AutomixPlayerViews.kt`, `AutomixMotion.kt`, `AutomixUiFormatting.kt`.

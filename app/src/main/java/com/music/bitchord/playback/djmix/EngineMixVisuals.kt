@@ -1,7 +1,9 @@
 package com.music.bitchord.playback.djmix
 
+import android.os.SystemClock
 import androidx.annotation.MainThread
 import androidx.media3.common.C
+import androidx.media3.common.Player
 import com.music.bitchord.data.model.QueueEntryIdentity
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.settings.MixBlend
@@ -27,18 +29,31 @@ import kotlin.math.abs
  * When it arms the cover feed it also asks for B's artwork ([prefetchIncoming]); the dissolve draws
  * nothing without the prepared incoming cover.
  *
+ * The dissolve ends at the takeover, but the player screen names B a moment later; [landing] keeps
+ * the finished picture up until it does.
+ *
  * Presentation only: it reads the engine, never drives it.
  */
 @MainThread
-internal class EngineMixVisuals(private val prefetchIncoming: (androidx.media3.common.MediaItem) -> Unit = {}) {
+internal class EngineMixVisuals(
+    private val nowMs: () -> Long = SystemClock::elapsedRealtime,
+    private val prefetchIncoming: (androidx.media3.common.MediaItem) -> Unit = {},
+) {
     private var shownId: String? = null
     private var generation: Long? = null
     private var mixing = false
     private var swapped = false
     private var landed = false
+    private var landing: MixLanding? = null
+    internal val holdsLanding get() = landing != null
+    private var shownOutId: String? = null
+    private var shownInId: String? = null
+    private var takeoverSec = 0.0
     private var blend: MixBlend? = null
 
-    fun publish(engine: EnginePlayer) {
+    fun publish(engine: EnginePlayer) = publish(engine, engine.automixScreen)
+
+    fun publish(engine: Player, screen: AutomixScreenState?) {
         if (!AppSettings.smartFadeEnabled.value) {
             end(cancel = true)
             return
@@ -47,7 +62,10 @@ internal class EngineMixVisuals(private val prefetchIncoming: (androidx.media3.c
         if (shownId != null && AutoMixVisualFeed.state.value?.let {
                 it.generation != generation || it.phase == AutoMixVisualPhase.CANCELLED } != false
         ) forget()
-        val screen = engine.automixScreen
+        if (screen == null || screen.phase == AutomixScreenState.Phase.DONE || screen.mixId != shownId) {
+            // Nothing else may take the feed while the landed picture waits for the screen.
+            if (mixOver(engine.currentMediaItem?.mediaId)) return
+        }
         if (screen == null || screen.phase == AutomixScreenState.Phase.DONE) {
             // No mix, or A is gone: a dissolve that landed is complete, one that never did is cancelled.
             end(cancel = !landed)
@@ -63,7 +81,7 @@ internal class EngineMixVisuals(private val prefetchIncoming: (androidx.media3.c
         val sec = screen.mixSeconds
         if (screen.phase == AutomixScreenState.Phase.UPCOMING) {
             // Sought back before B enters: start this mix's visuals over from its new moments.
-            if (mixing) end(cancel = true)
+            if (mixing) letGo()
             return
         }
         if (!mixing) {
@@ -71,8 +89,13 @@ internal class EngineMixVisuals(private val prefetchIncoming: (androidx.media3.c
             AutoMixVisualFeed.start(generation, audioSeconds = sec)
             AppSettings.smartMixInProgress.value = true
         }
-        val takeoverSec = screen.takeoverSeconds
-        if (!landed) {
+        takeoverSec = screen.takeoverSeconds
+        if (landed) {
+            holding(engine.currentMediaItem?.mediaId)
+            if (!mixing) return // Back on A: let go of.
+        } else if (screen.phase == AutomixScreenState.Phase.LANDED) {
+            land()
+        } else {
             // The dissolve runs into the takeover: it starts early enough to finish there.
             val swapAt = (takeoverSec - AutoMixArtworkTuning.START_LAG_AFTER_SWAP -
                 AutoMixArtworkTuning.WINDOW_SECONDS).coerceAtLeast(0.0)
@@ -80,22 +103,63 @@ internal class EngineMixVisuals(private val prefetchIncoming: (androidx.media3.c
                 swapped = true
                 AutoMixVisualFeed.swap(generation, sec, takeoverSec)
             }
-            AutoMixVisualFeed.advance(generation, sec, takeoverSec)
-            if (screen.phase == AutomixScreenState.Phase.LANDED) {
-                landed = true
-                if (!swapped) AutoMixVisualFeed.swap(generation, sec, takeoverSec)
-                swapped = true
-                AutoMixVisualFeed.complete(generation)
-            }
+            advance(sec)
         }
         publishBlend(screen, sec, engine.isPlaying)
     }
 
-    private fun arm(engine: EnginePlayer, screen: AutomixScreenState): Boolean {
+    /** Moves the dissolve, but never to its very end: there the player drops the pair for the screen's own track. */
+    private fun advance(sec: Double) {
+        val end = minOf(AutoMixVisualFeed.pending(generation)?.artworkWindow?.endSeconds ?: takeoverSec, takeoverSec)
+        AutoMixVisualFeed.advance(generation, minOf(sec, end - HELD_SHORT_SECONDS), takeoverSec)
+    }
+
+    private fun dissolving() = AutoMixVisualFeed.pending(generation)?.artworkWindow != null
+
+    /** B has taken over: finish the dissolve, and hold it there until the screen shows B ([holding]). */
+    private fun land() {
+        landed = true
+        if (!swapped) AutoMixVisualFeed.swap(generation, takeoverSec, takeoverSec)
+        swapped = true
+        advance(takeoverSec)
+        val outId = shownOutId
+        val inId = shownInId
+        if (outId == null || inId == null || !dissolving()) {
+            AutoMixVisualFeed.complete(generation) // No dissolve to hold.
+        } else {
+            landing = MixLanding(outId, inId, nowMs())
+        }
+    }
+
+    /** The shown mix has nothing left to sound. True while its landed dissolve still waits for the screen. */
+    private fun mixOver(playingId: String?): Boolean {
+        // A can be gone in the very tick B takes over (a cut, a skip to B): that dissolve landed too.
+        if (mixing && !landed && playingId == shownInId && dissolving()) land()
+        stopGlow()
+        return holding(playingId)
+    }
+
+    /** True while a landed dissolve still waits for the screen; completes it once the screen has B. */
+    private fun holding(playingId: String?): Boolean {
+        val held = landing ?: return false
+        when (held.next(playingId, ShownTrack.mediaId, ShownTrack.sinceMs, nowMs())) {
+            MixLanding.Step.HOLD -> return true
+            MixLanding.Step.COMPLETE -> {
+                landing = null
+                AutoMixVisualFeed.complete(generation)
+            }
+            MixLanding.Step.CANCEL -> letGo()
+        }
+        return false
+    }
+
+    private fun arm(engine: Player, screen: AutomixScreenState): Boolean {
         val from = trackAt(engine, engine.currentMediaItemIndex) ?: return false
         val nextIndex = engine.nextMediaItemIndex.takeIf { it != C.INDEX_UNSET } ?: return false
         val to = trackAt(engine, nextIndex)?.takeIf { it.identity.mediaId == screen.inId } ?: return false
         shownId = screen.mixId
+        shownOutId = screen.outId
+        shownInId = screen.inId
         landed = false
         generation = AutoMixVisualFeed.arm(from, to)
         // The feed is ARMED now, which is what the artwork prefetch waits for.
@@ -105,6 +169,7 @@ internal class EngineMixVisuals(private val prefetchIncoming: (androidx.media3.c
 
     /** True while a mix is on screen or about to start: the tick should run at fade rate, not idle rate. */
     fun wantsFastTick(engine: EnginePlayer): Boolean {
+        if (holdsLanding) return true
         val screen = engine.automixScreen ?: return false
         return when (screen.phase) {
             AutomixScreenState.Phase.UPCOMING -> screen.secondsToMix <= 1.5
@@ -113,26 +178,41 @@ internal class EngineMixVisuals(private val prefetchIncoming: (androidx.media3.c
         }
     }
 
-    /** The engine handed back to ExoPlayer or AutoMix stopped: let go of everything this published. */
-    fun clear() = end(cancel = true)
+    /** The engine handed back to ExoPlayer: let go of everything this published, a landed dissolve once the screen has B. */
+    fun clear(playingId: () -> String?) {
+        if (shownId != null && !mixOver(playingId())) end(cancel = true)
+    }
 
     private fun end(cancel: Boolean) {
         if (shownId == null && !mixing) return
-        if (cancel) AutoMixVisualFeed.cancel(generation) else if (!landed) AutoMixVisualFeed.complete(generation)
+        // Landed: B is right whoever asks, and completing twice does nothing.
+        if (cancel && !landed) AutoMixVisualFeed.cancel(generation) else AutoMixVisualFeed.complete(generation)
+        forget()
+    }
+
+    /** Back on A: whatever was shown of B goes, landed or not. */
+    private fun letGo() {
+        AutoMixVisualFeed.cancel(generation)
         forget()
     }
 
     /** Drops what this showed without touching the feed (someone else already let go of it). */
     private fun forget() {
-        if (mixing) {
-            AppSettings.smartMixInProgress.value = false
-            AppSettings.smartMixBlend.value = null
-        }
+        stopGlow()
         shownId = null
         generation = null
         mixing = false
         swapped = false
         landed = false
+        landing = null
+        shownOutId = null
+        shownInId = null
+    }
+
+    private fun stopGlow() {
+        if (!mixing) return
+        AppSettings.smartMixInProgress.value = false
+        AppSettings.smartMixBlend.value = null
         blend = null
     }
 
@@ -149,7 +229,7 @@ internal class EngineMixVisuals(private val prefetchIncoming: (androidx.media3.c
         AppSettings.smartMixBlend.value = next
     }
 
-    private fun trackAt(engine: EnginePlayer, index: Int): AutoMixVisualTrack? {
+    private fun trackAt(engine: Player, index: Int): AutoMixVisualTrack? {
         if (index !in 0 until engine.mediaItemCount) return null
         val item = engine.getMediaItemAt(index)
         val entryId = item.queueEntryId
@@ -167,5 +247,6 @@ internal class EngineMixVisuals(private val prefetchIncoming: (androidx.media3.c
     private companion object {
         /** A tick's own jitter; a real seek or stall moves the anchor much further. */
         const val DRIFT_NANOS = 40_000_000L
+        const val HELD_SHORT_SECONDS = 0.0005
     }
 }

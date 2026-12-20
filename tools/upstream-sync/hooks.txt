@@ -33,3 +33,4 @@ automix-model-consent|app/src/main/java/com/music/bitchord/ui/screens/SettingsSh
 djmix-modules|settings.gradle.kts|1
 app-djmix-deps|app/build.gradle.kts|1
 djmix-queue-worker|app/src/main/java/com/music/bitchord/playback/PlaybackService.kt|1
+shown-track|app/src/main/java/com/music/bitchord/playback/PlayerConnection.kt|1
