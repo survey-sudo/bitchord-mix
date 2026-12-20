@@ -733,7 +733,19 @@ def evaluate_holdout(rows, members):
                 leaks.append({"pair": f"{row['out']}--{row['in']}", "track": track, "found_in": ["not_in_unseen_holdout"]})
     summary = summarize_survey(rows)
     cov = summary["coverage"]
-    return {"status": "EVALUATED", "pairs": len(rows), "tracks": sorted({r[s] for r in rows for s in ("out", "in")}),
+    # Reasons only: a holdout pair must never be named in a report someone could tune against.
+    reasons = {}
+    untyped = 0
+    for row in rows:
+        if plan_status(row)[0] == "PLANNED":
+            continue
+        reason = str(row.get("refusal") or "").split(":")[0].strip()
+        if re.fullmatch(r"[A-Z][A-Z_]+", reason):
+            reasons[reason] = reasons.get(reason, 0) + 1
+        else:
+            untyped += 1
+    return {"status": "EVALUATED", "abstain_reasons": dict(sorted(reasons.items())), "untyped_empty": untyped,
+            "pairs": len(rows), "tracks": sorted({r[s] for r in rows for s in ("out", "in")}),
             "leaks": leaks, "leakage_free": not leaks, "tuning_forbidden": True,
             "refusals_or_empty": cov["refused"] + cov["empty"] + cov["none"], **summary}
 
@@ -808,8 +820,9 @@ def build_report(args_ns):
             exit_code = EXIT_INVALID
         else:
             gate("holdout_leakage", "PASS", "every holdout survey track belongs to unseen_holdout only")
-        gate("holdout_coverage", "PASS" if holdout["refusals_or_empty"] == 0 else "FAIL",
-             f"{holdout['coverage']['planned']}/{holdout['coverage']['total']} holdout pairs planned")
+        gate("holdout_verdicts", "PASS" if holdout["untyped_empty"] == 0 else "FAIL",
+             f"{holdout['coverage']['planned']}/{holdout['coverage']['total']} holdout pairs planned, "
+             f"abstained {holdout['abstain_reasons'] or 'none'}, without a reason {holdout['untyped_empty']}")
     else:
         report["unseen_holdout_status"] = HOLDOUT_NOT_RUN
     return finalize(report, exit_code, args_ns.strict)

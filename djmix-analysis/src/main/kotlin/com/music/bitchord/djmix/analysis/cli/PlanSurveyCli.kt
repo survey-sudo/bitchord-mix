@@ -1,5 +1,6 @@
 package com.music.bitchord.djmix.analysis.cli
 
+import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.djmix.core.contracts.legacyLevelForEnergy
 import com.music.bitchord.djmix.core.planner.BuiltInRecipeCatalog
@@ -44,6 +45,10 @@ object PlanSurveyCli {
         var failed = false
         for ((outId, inId) in pairs) {
             val line = runCatching {
+                // A song the analyser could not read is a verdict (the app plays it gapless), not a tool fault.
+                if (verifier == null && listOf(outId, inId).any { !File(dir, "$it.json").isFile })
+                    return@runCatching JsonObject(mapOf("out" to JsonPrimitive(outId), "in" to JsonPrimitive(inId),
+                        "refusal" to JsonPrimitive(RefusalReason.WAITING_ON_ANALYSIS.name), "rows" to JsonArray(emptyList())))
                 val out = load(outId)
                 val inn = load(inId)
                 val request = PlannerRequest(

@@ -25,6 +25,7 @@ import com.music.bitchord.playback.TransitionFilters
 import com.music.bitchord.playback.TransitionFilterProcessor
 import com.music.bitchord.playback.loopmix.LoopMixSession
 import com.music.bitchord.playback.smart.LoopMix
+import com.music.bitchord.djmix.core.machine.MixMachine.EngineStep
 import com.music.bitchord.djmix.core.machine.MixState
 import com.music.bitchord.djmix.core.machine.usesNoStemVariant
 import com.music.bitchord.djmix.core.contracts.MixUiPhase
@@ -513,15 +514,19 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
             return "${bpm.roundToInt()} BPM$key, $grid ${"%.2f".format(Locale.ROOT, confidence)}$refining"
         }
         val prep = player.prepState()
+        val thisLabel = label(item, true)
         val nextLabel = label(next, false)
         val headline = when {
             next == null -> "Next none"
+            player.deferredByHeat() -> "No mix · phone is hot"
+            thisLabel == "failed" || nextLabel == "failed" -> "No mix · no clear beat"
+            prep == PrepState.IDLE && player.stepName() == EngineStep.GAPLESS.name -> "No mix · straight into the next"
             prep == PrepState.BUILDING || prep == PrepState.PLANNED -> "Preparing mix"
             else -> "Next $nextLabel".take(42)
         }
         return status(
             headline = headline,
-            detail = "This song: ${label(item, true)}. Next: $nextLabel.",
+            detail = "This song: $thisLabel. Next: $nextLabel.",
             style = if (prep == PrepState.BUILDING) "preparing" else "wait",
             progress = -1f,
             state = if (prep == PrepState.BUILDING) "preparing" else "",

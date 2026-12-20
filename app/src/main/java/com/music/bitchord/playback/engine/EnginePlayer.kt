@@ -303,6 +303,7 @@ internal class EnginePlayer(
 
     private var seekAssets: EngineSeekAssets? = null
     private var attempt = EngineStep.UPGRADE
+    private var heatDeferredGeneration = -1L
     private var anchor: TransitionPlanV1? = null
     /** The last mix that handed over (plan, generation, output frame) while its audio can still be in the capture ring. */
     private var handedOver: Triple<String, Long, Long>? = null
@@ -583,6 +584,8 @@ internal class EnginePlayer(
      * Main thread. */
     fun transitionCommitted(): Boolean = sounding()
     fun stepName(): String = attempt.name
+    /** This pair plays gapless because the phone is too hot to prepare a mix. Main thread. */
+    fun deferredByHeat(): Boolean = heatDeferredGeneration == generation && attempt == EngineStep.GAPLESS
     /** The engine's preparation state in the vocabulary devctl and the inspector already read. Main thread. */
     fun prepState(): PrepState = when {
         successor == null || state == Player.STATE_IDLE || state == Player.STATE_ENDED -> PrepState.IDLE
@@ -1027,6 +1030,7 @@ internal class EnginePlayer(
                     scope.launch {
                         if (gen == generation) {
                             if (thermalDeferred) {
+                                heatDeferredGeneration = gen
                                 log("ENGINE_THERMAL_DEFERRED",
                                     "step=$failedStep prepMs=$elapsed exitLeadMs=$lead", gen = gen)
                             } else {
