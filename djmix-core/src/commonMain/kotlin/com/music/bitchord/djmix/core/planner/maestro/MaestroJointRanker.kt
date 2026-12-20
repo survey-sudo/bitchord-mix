@@ -465,9 +465,14 @@ internal object MaestroJointRanker {
         }
         val floors = ranked.filter { it.first.isMarried }
         val best = ordinary.firstOrNull()
+        fun aligned(plan: TransitionPlanV1): Boolean {
+            val lag = plan.acousticVerification?.metrics?.get("kickLagMs") ?: return false
+            return abs(lag) <= if (plan.choreography?.outgoingLoopStartSec != null) 15.0 else 20.0
+        }
         val safe = floors.filter { clean(it) && (fadeStartMs == null ||
             it.first.outgoingRhythmAt(it.first.overlapDurationMs.toDouble()) <= fadeStartMs ||
             best == null || best.first.outgoingRhythmAt(best.first.overlapDurationMs.toDouble()) > fadeStartMs) }
+            .sortedByDescending { aligned(it.first) }
         if (safe.isEmpty() || best != null && !replaceable(best.first, best.second)) return ordinary + floors
         val spaced = CraftPlanner.spaced(request)
         // A verified arrival or prepared stem move within the existing variety margin
@@ -495,7 +500,7 @@ internal object MaestroJointRanker {
                 else -> .125
             }
         }
-        return upgrades + earned + safe + ordinary.filter { it !in earned } + floors.filter { it !in safe }
+        return upgrades.sortedByDescending { aligned(it.first) } + earned + safe + ordinary.filter { it !in earned } + floors.filter { it !in safe }
     }
 
     /** B lands on its own grid, nothing clashes or drops out, and both are heard for at least half the blend. */

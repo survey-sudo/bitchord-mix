@@ -248,7 +248,8 @@ internal object ChoreoRendererBridge {
         script.vc108Rack?.let { rack ->
             check(renderer.setVc108Rack(rack.copy(unified = true))) { "Native renderer rejected ClubEngine rack or lanes" }
             listOf(rack.outgoing, rack.incoming).forEachIndexed { index, deck ->
-                check(applyVc110SoundDesign(renderer, index, deck.riserImpactEnabled, deck.riserImpactFrame, deck.muffleWarmth)) {
+                check(applyVc110SoundDesign(renderer, index, deck.riserImpactEnabled, deck.riserImpactFrame, deck.muffleWarmth,
+                    lowCutSkirt = deck.lowCutSkirt)) {
                     "Native renderer rejected ClubEngine deck sound"
                 }
             }
@@ -311,9 +312,10 @@ internal object ChoreoRendererBridge {
         loopStartFrame: Long = -1L,
         loopEndFrame: Long = -1L,
         loopReleaseFrame: Long = -1L,
+        lowCutSkirt: Boolean = false,
     ): Boolean = renderer.setVc110DeckSound(
         index, riserImpactEnabled, riserImpactFrame, muffleWarmth, microCrossfadeMs,
-        loopStartFrame, loopEndFrame, loopReleaseFrame,
+        loopStartFrame, loopEndFrame, loopReleaseFrame, lowCutSkirt,
     )
 
     /** Static normalisation reference for the loudness guard's bump cap (streaming-typical). */

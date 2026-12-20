@@ -72,6 +72,8 @@ struct Vc108DeckSettings {
   int64_t riserImpactFrame = -1;
   /** vc110: 0..1 depth of the +1.5 dB mid-sweep warmth on the 24 dB/oct muffle. */
   float muffleWarmth = 1.f;
+  /** Craft-only: clear the 150 Hz LR4 crossover skirt from low-mid when low band is cut. */
+  bool lowCutSkirt = false;
   /** vc110: 5 ms equal-power loop-wrap micro-crossfade for Auto-Outro / Auto-Intro tease loops. */
   double microCrossfadeMs = 5.0;
   /** vc110 optional loop geometry override in region samples; -1 keeps the deck's geometry. */

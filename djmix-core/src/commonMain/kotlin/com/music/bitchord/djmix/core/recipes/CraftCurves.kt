@@ -138,7 +138,7 @@ internal object CraftCurves {
         val carry = (release - strike).coerceAtLeast(1e-6)
         val carryBar = carry / craft.carryBars.coerceAtLeast(1)
         val critical = mutableListOf(
-            0.0, release, strike, strike * .5, strike * .25,
+            0.0, release, strike, swapStart(t, craft), strike * .5, strike * .25,
             (strike - t.bar * .5).coerceIn(0.0, release),
             (strike + t.bar * .5).coerceIn(0.0, release),
             (strike + carry * CARRY_OPEN_FRACTION).coerceIn(0.0, release),
@@ -173,33 +173,21 @@ internal object CraftCurves {
         return out
     }
 
-    /** B's bass is full exactly on the landing downbeat; the two lows always sum to one. */
-    fun low(deck: DeckTarget, t: CraftTiming, craft: CraftBlend): List<Pair<Double, Float>> {
-        val out = deck == DeckTarget.OUT
-        if (craft.move == CraftMove.HOOK_BUILD_DROP) {
-            // B has no bass under the build; it takes the lows on the drop beat as A cuts.
-            val cutStart = (t.strike - minOf(HOOK_CUT_SEC, t.strike)).coerceIn(0.0, t.strike)
-            val points = mutableListOf<Pair<Double, Float>>()
-            points += 0.0 to if (out) 1f else 0f
-            if (cutStart > 0.0) points += cutStart to if (out) 1f else 0f
-            for (step in 1..16) {
-                val u = step / 16.0
-                points += (cutStart + (t.strike - cutStart) * u) to (if (out) 1.0 - u else u).toFloat()
-            }
-            if (t.release > t.strike + 1e-9) points += t.release to if (out) 0f else 1f
-            return clean(points, t.release)
-        }
-        val swapStart = (t.strike - t.beat).coerceIn(0.0, t.strike)
-        val points = mutableListOf<Pair<Double, Float>>()
-        points += 0.0 to if (out) 1f else 0f
-        if (swapStart > 0.0) points += swapStart to if (out) 1f else 0f
-        for (step in 1..16) {
-            val u = step / 16.0
-            points += (swapStart + (t.strike - swapStart) * u) to (if (out) 1.0 - u else u).toFloat()
-        }
-        points += t.release to if (out) 0f else 1f
-        return clean(points, t.release)
+    // Finish inside the landing beat. Cap the shared interval even at slow tempos.
+    private fun swapStart(t: CraftTiming, craft: CraftBlend): Double =
+        (t.strike - if (craft.move == CraftMove.HOOK_BUILD_DROP) HOOK_CUT_SEC else minOf(t.beat, .18))
+            .coerceAtLeast(0.0)
+
+    private fun bassShare(deck: DeckTarget, time: Double, t: CraftTiming, craft: CraftBlend): Double {
+        val start = swapStart(t, craft)
+        val incoming = if (time >= t.strike) 1.0 else ((time - start) / (t.strike - start)).coerceAtLeast(0.0)
+        return if (deck == DeckTarget.OUT) 1.0 - incoming else incoming
     }
+
+    fun low(deck: DeckTarget, t: CraftTiming, craft: CraftBlend): List<Pair<Double, Float>> =
+        clean(listOf(0.0, swapStart(t, craft), t.strike, t.release).distinct().map {
+            it to bassShare(deck, it, t, craft).toFloat()
+        }, t.release)
 
     private fun aBandValue(
         kind: Vc109LaneKind, time: Double, t: CraftTiming, craft: CraftBlend, fg: Foreground,
@@ -229,8 +217,8 @@ internal object CraftCurves {
         val key = craft.mask.keyClash && !drumLead
         val groove = craft.mask.grooveClash
         val base = if (effectiveMove(craft) == CraftMove.CROSSING_FILTERS) 1.0
-            else if (time <= t.strike) .35 + (.78 - .35) * ease((time / t.strike.coerceAtLeast(1e-9)).coerceIn(0.0, 1.0))
-            else if (time < carryOpenEnd) .78 + .22 * ease(((time - t.strike) /
+            else if (time <= t.strike) .55 + (.98 - .55) * ease((time / t.strike.coerceAtLeast(1e-9)).coerceIn(0.0, 1.0))
+            else if (time < carryOpenEnd) .98 + .02 * ease(((time - t.strike) /
                 (carryOpenEnd - t.strike).coerceAtLeast(1e-9)).coerceIn(0.0, 1.0))
             else 1.0
         var value = base
@@ -281,8 +269,8 @@ internal object CraftCurves {
     ): Double {
         val carry = (t.release - t.strike).coerceAtLeast(1e-9)
         val carryOpenEnd = t.strike + carry * CARRY_OPEN_FRACTION
-        val base = if (time <= t.strike) .35 + (.78 - .35) * ease((time / t.strike.coerceAtLeast(1e-9)).coerceIn(0.0, 1.0))
-            else if (time < carryOpenEnd) .78 + .22 * ease(((time - t.strike) /
+        val base = if (time <= t.strike) .58 + (.89 - .58) * ease((time / t.strike.coerceAtLeast(1e-9)).coerceIn(0.0, 1.0))
+            else if (time < carryOpenEnd) .89 + .11 * ease(((time - t.strike) /
                 (carryOpenEnd - t.strike).coerceAtLeast(1e-9)).coerceIn(0.0, 1.0))
             else 1.0
         var value = base
@@ -357,7 +345,12 @@ internal object CraftCurves {
                     else -> if (deck == DeckTarget.OUT) aBandValue(kind, time, t, craft, fg)
                     else bBandValue(kind, time, t, craft, fg, drumLead)
                 }
-                time to value.toFloat()
+                // Deck A's carry low-pass concentrates energy near 150-400 Hz, so retire its low-mid
+                // with its bass at landing. Deck B keeps its low-mid body during tease; LR4Isolator's
+                // low-cut sub-kill removes the <150 Hz crossover skirt without hollowing 350-650 Hz.
+                val share = if (deck == DeckTarget.OUT && kind == Vc109LaneKind.LR4_LOW_MID_GAIN)
+                    bassShare(deck, time, t, craft) else 1.0
+                time to (value * share).toFloat()
             }, t.release)
         }
     }
@@ -389,12 +382,12 @@ internal object CraftCurves {
         val strike = t.strike.coerceIn(0.0, release)
         val edge = minOf(LOOP_EDGE_SEC, strike * .25)
         if (deck == DeckTarget.OUT) {
-            val points = curveTimes(release, 0.0, edge, strike, release).map { time ->
+            val points = curveTimes(release, 0.0, edge, swapStart(t, craft), strike, release).map { time ->
                 val hz = when {
                     time <= 0.0 -> CLOSED_HZ
                     time <= edge -> CLOSED_HZ * (PHRASE_LOOP_HPF_START / CLOSED_HZ).pow(time / edge.coerceAtLeast(1e-9))
                     time <= strike -> PHRASE_LOOP_HPF_START * (PHRASE_LOOP_HPF_STRIKE / PHRASE_LOOP_HPF_START)
-                        .pow(((time - edge) / (strike - edge).coerceAtLeast(1e-9)).coerceIn(0.0, 1.0))
+                        .pow(bassShare(DeckTarget.IN, time, t, craft))
                     else -> PHRASE_LOOP_HPF_STRIKE * (PHRASE_LOOP_HPF_END / PHRASE_LOOP_HPF_STRIKE)
                         .pow(((time - strike) / (release - strike).coerceAtLeast(1e-9)).coerceIn(0.0, 1.0))
                 }

@@ -19,7 +19,6 @@ import com.music.bitchord.djmix.core.contracts.Vc108Choreography
 import com.music.bitchord.djmix.core.contracts.Vc109AutomationLane
 import com.music.bitchord.djmix.core.contracts.Vc109LaneKind
 import com.music.bitchord.djmix.core.planner.TeaseMaskResolver
-import kotlinx.serialization.json.Json
 import kotlin.math.abs
 import kotlin.math.ln
 import kotlin.math.log10
@@ -490,39 +489,22 @@ class CraftCurvesTest {
     }
 
     @Test
-    fun marriedAndCrossingScriptsStayByteIdentical() {
-        fun fnv(text: String): String {
-            var hash = 0xcbf29ce484222325uL
-            for (byte in text.encodeToByteArray()) {
-                hash = hash xor byte.toUByte().toULong()
-                hash *= 0x100000001b3uL
+    fun outgoingLowMidRetiresWithBassAcrossMasksWhileIncomingKeepsBody() {
+        for (move in listOf(CraftMove.MARRIED, CraftMove.CROSSING_FILTERS)) for (mask in masks) {
+            val p = plan(4, 4, 120.0, CraftBlend(move, 4, 4, mask))
+            val curves = ClubEngineCurves(p, p.choreography!!)
+            val outLanes = curves.rackLanes(DeckTarget.OUT)
+            val outBass = outLanes.single { it.kind == Vc109LaneKind.LR4_LOW_GAIN }
+            val outBody = outLanes.single { it.kind == Vc109LaneKind.LR4_LOW_MID_GAIN }
+            for (step in 0..1600) {
+                val t = step * curves.release / 1600
+                assertTrue(at(outBody, t) <= at(outBass, t) + .001, "$move $mask OUT at $t")
             }
-            return hash.toString(16)
-        }
-        val recipe = assertNotNull(RecipeRegistry.builtIn("S2"))
-        val expected = listOf(
-            Triple(CraftBlend(CraftMove.MARRIED, 4, 4), "361856f9bad8c0b7", 29_490),
-            Triple(CraftBlend(CraftMove.MARRIED, 4, 4, TeaseMask(keyClash = true)), "7b67c51b33be074d", 27_933),
-            Triple(CraftBlend(CraftMove.MARRIED, 4, 4, TeaseMask(grooveClash = true)), "f5b9f62dd88b6182", 31_972),
-            Triple(CraftBlend(CraftMove.MARRIED, 4, 4, TeaseMask(vocalClash = true)), "a96077a86a7558cd", 32_754),
-            Triple(CraftBlend(CraftMove.CROSSING_FILTERS, 4, 4), "4d22c3773d68d405", 25_795),
-        )
-        val json = Json { encodeDefaults = true }
-        for ((blend, hash, length) in expected) {
-            val fixture = CanonicalFixture(release = 16.0)
-            val base = fixture.plan(recipe, DjLevel.FESTIVAL)
-            val p = base.copy(mixEnergy = 50,
-                recipeParams = base.recipeParams + mapOf("clubEngine" to 1.0),
-                choreography = Vc108Choreography(DjTechnique.PHRASE_BLEND, bassSwap = true, beatMatched = true,
-                    craft = blend))
-            val geometry = RecipeInterpreter.freezeVc108DeckRates(p, fixture.geometry, fixture.sr)
-            val compiled = RecipeInterpreter.compileFrozen(recipe, p, geometry,
-                fixture.region(DeckTarget.OUT, geometry), fixture.region(DeckTarget.IN, geometry),
-                useNoStemVariant = true)
-            val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(compiled, "$blend: $compiled").value
-            val encoded = json.encodeToString(TransitionScriptV1.serializer(), script)
-            assertEquals(length, encoded.length, "$blend length")
-            assertEquals(hash, fnv(encoded), "$blend bytes")
+            assertEquals(1.0, at(outBody, 0.0), .001)
+            val inLanes = curves.rackLanes(DeckTarget.IN)
+            val inBody = inLanes.single { it.kind == Vc109LaneKind.LR4_LOW_MID_GAIN }
+            assertEquals(1.0, at(inBody, curves.release), .001)
+            if (!mask.keyClash) assertTrue(at(inBody, curves.strike * .5) >= .4, "$move $mask IN body kept")
         }
     }
 

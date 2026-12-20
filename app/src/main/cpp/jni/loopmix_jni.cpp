@@ -657,7 +657,7 @@ JNIEXPORT jboolean JNICALL
 Java_com_music_bitchord_playback_loopmix_LoopMixRenderer_nativeSetVc110Deck(
     JNIEnv*, jclass, jlong handle, jint index, jboolean riserImpactEnabled, jlong riserImpactFrame,
     jfloat muffleWarmth, jdouble microCrossfadeMs, jlong loopStartFrame, jlong loopEndFrame,
-    jlong loopReleaseFrame) {
+    jlong loopReleaseFrame, jboolean lowCutSkirt) {
   if (handle == 0 || index < 0 || index > 1) return JNI_FALSE;
   auto* renderer = From(handle);
   auto config = renderer->vc108RackSettings();
@@ -669,6 +669,7 @@ Java_com_music_bitchord_playback_loopmix_LoopMixRenderer_nativeSetVc110Deck(
   deck.loopStartFrame = loopStartFrame;
   deck.loopEndFrame = loopEndFrame;
   deck.loopReleaseFrame = loopReleaseFrame;
+  deck.lowCutSkirt = lowCutSkirt == JNI_TRUE;
   return renderer->setVc108Rack(config) ? JNI_TRUE : JNI_FALSE;
 }
 

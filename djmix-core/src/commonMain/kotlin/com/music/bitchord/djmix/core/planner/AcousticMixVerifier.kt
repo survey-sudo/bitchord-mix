@@ -905,7 +905,7 @@ object AcousticMixVerifier {
         }
     }
 
-    private fun gridKickLags(request: PlannerRequest, plan: TransitionPlanV1): List<Double> {
+    internal fun gridKickLags(request: PlannerRequest, plan: TransitionPlanV1): List<Double> {
         val move = plan.choreography ?: return emptyList()
         val incomingBeat = 60_000.0 / (request.inTrack.bpm * move.incomingRate)
         if (!incomingBeat.isFinite() || incomingBeat <= 0) return emptyList()

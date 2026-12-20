@@ -2595,7 +2595,7 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
         for (size_t band = 0; band < gains.size(); ++band)
           if (!deck.lr4Gain[band].empty()) gains[band] = deck.lr4Gain[band].clubGainAt(tMix) *
               (bandCorrection0[band] + (bandCorrection1[band] - bandCorrection0[band]) * frac);
-        const auto isolated = clubFx.isolator.process({l, r}, gains);
+        const auto isolated = clubFx.isolator.process({l, r}, gains, club.lowCutSkirt);
         l = isolated.left;
         r = isolated.right;
       }

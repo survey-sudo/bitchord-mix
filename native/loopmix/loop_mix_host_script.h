@@ -910,6 +910,7 @@ bool parseVc108Rack(const JsonVal& root, bitchord::loopmix::Vc108RackSettings& c
           !boolean(obj,"riserImpactEnabled",deck.riserImpactEnabled) ||
           !frame(obj,"riserImpactFrame",deck.riserImpactFrame) ||
           !number(obj,"muffleWarmth",deck.muffleWarmth) ||
+          !boolean(obj,"lowCutSkirt",deck.lowCutSkirt) ||
           !number(obj,"microCrossfadeMs",deck.microCrossfadeMs) ||
           !boolean(obj,"splitTimelineLoopCarry",deck.splitTimelineLoopCarry) ||
           !frame(obj,"hallFreezeFrame",deck.hallFreezeFrame)) return false;

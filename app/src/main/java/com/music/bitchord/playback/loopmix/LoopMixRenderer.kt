@@ -615,6 +615,7 @@ class LoopMixRenderer internal constructor(
         loopStartFrame: Long = -1L,
         loopEndFrame: Long = -1L,
         loopReleaseFrame: Long = -1L,
+        lowCutSkirt: Boolean = false,
     ): Boolean = withHandle(false) { handle ->
         synchronized(captureSetupLock) {
             if (captureConfigurationFrozen || index !in 0..1) return@synchronized false
@@ -626,7 +627,7 @@ class LoopMixRenderer internal constructor(
             }
             nativeSetVc110Deck(
                 handle, index, riserImpactEnabled, riserImpactFrame, muffleWarmth, microCrossfadeMs,
-                loopStartFrame, loopEndFrame, loopReleaseFrame,
+                loopStartFrame, loopEndFrame, loopReleaseFrame, lowCutSkirt,
             )
         }
     }
@@ -1032,6 +1033,7 @@ class LoopMixRenderer internal constructor(
             handle: Long, index: Int, riserImpactEnabled: Boolean, riserImpactFrame: Long,
             muffleWarmth: Float, microCrossfadeMs: Double,
             loopStartFrame: Long, loopEndFrame: Long, loopReleaseFrame: Long,
+            lowCutSkirt: Boolean,
         ): Boolean
         @JvmStatic private external fun nativeRenderAcousticProbe(handle: Long, startFrame: Long, frameCount: Long): DoubleArray?
 

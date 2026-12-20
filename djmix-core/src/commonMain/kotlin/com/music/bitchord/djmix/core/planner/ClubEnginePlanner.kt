@@ -643,7 +643,9 @@ internal object ClubEnginePlanner {
         for (blend in floors + CraftPlanner.upgrades(request, gap)) {
             val (kind, tease, carry) = blend
             val floor = kind == CraftMove.MARRIED
-            if (floor != result.isEmpty()) continue
+            val floorCount = result.count { it.choreography?.craft?.move == CraftMove.MARRIED }
+            if (floor && floorCount >= 2) continue
+            if (!floor && floorCount == 0) continue
             val hooks = CraftPlanner.hooks(out, kind)
             val looping = kind == CraftMove.PHRASE_LOOP_CARRY || kind == CraftMove.HOOK_BUILD_DROP
             if (looping && hooks.isEmpty()) continue
@@ -652,35 +654,53 @@ internal object ClubEnginePlanner {
             val move = Vc108Choreography(DjTechnique.PHRASE_BLEND, beatMatched = true, deckBAutoTrimDb = trim,
                 craft = blend)
             val runway = (1000 * maxOf(8 * inBeatSec, move.trimRecoverySeconds(inBeatSec))).roundToLong()
-            // A goes after the carry, never before its landing floor; before its recorded fade where possible.
-            val outAnchors = if (looping) hooks.filter {
-                it.startMs >= maxOf(exitFloor, routineFloor, landingFloor) && it.endMs <= context.outEnd
-            }.map { CraftAnchors.Anchor(it.startBar, it.startMs, it.score.toDouble()) }
-            else CraftAnchors.outgoing(out, tease, carry, context.outEnd, landingFloor - carry * context.outBar)
-                .filter { it.startMs - typical.outLeadMs >= exitFloor }
-                .let { all -> all.filter { it.startMs >= routineFloor }.ifEmpty { all } }
-                .let { all -> all.filter { beforeFade(it.startMs + carry * context.outBar) }.ifEmpty { all } }
-                .take(MARRIED_ANCHORS)
+            // A held grid can still contain isolated bad beats. Require max jitter within spec over
+            // the full overlap (<= 15 ms looped, <= 20 ms unlooped) BEFORE soft floor/fade preferences
+            // so a clean phrase is never dropped in favour of a late phrase with a stray beat.
+            val limit = if (looping) 15.0 else MARRIED_MAX_JITTER_MS
+            fun SongPulse.At.usable(requirePeak: Boolean = true) =
+                evidence == SongPulse.Evidence.HELD && jitterMs <= limit && (!requirePeak || peakJitterMs <= limit)
+            val pulsesOut = if (looping) {
+                hooks.filter {
+                    it.startMs >= maxOf(exitFloor, routineFloor, landingFloor) && it.endMs <= context.outEnd
+                }.mapNotNull { hook ->
+                    val anchor = CraftAnchors.Anchor(hook.startBar, hook.startMs, hook.score.toDouble())
+                    // Only the looped hook slice repeats; check its beats without including unplayed lead-in bars.
+                    val pulse = songA.at(hook.startMs, hook.startMs - 50, hook.endMs + 50).let {
+                        if (it.evidence == SongPulse.Evidence.TOO_FEW_BEATS)
+                            songA.at(hook.startMs, hook.startMs - typical.outLeadMs, hook.endMs)
+                        else it
+                    }
+                    pulse.takeIf { it.usable(requirePeak = false) && (!it.peakJitterMs.isFinite() || it.peakJitterMs <= limit) }
+                        ?.let { anchor to it }
+                }.take(MARRIED_ANCHORS)
+            } else {
+                CraftAnchors.outgoing(out, tease, carry, context.outEnd, absoluteExitFloor(out) - carry * context.outBar)
+                    .filter { it.startMs - typical.outLeadMs >= exitFloor }
+                    .mapNotNull { a ->
+                        songA.at(a.startMs, a.startMs - typical.outLeadMs, a.startMs + carry * context.outBar)
+                            .takeIf { it.usable() }?.let { a to it }
+                    }
+                    .let { all -> all.filter { it.first.startMs >= landingFloor - carry * context.outBar }.ifEmpty { all } }
+                    .let { all -> all.filter { it.first.startMs >= routineFloor }.ifEmpty { all } }
+                    .let { all -> all.filter { beforeFade(it.first.startMs + carry * context.outBar) }.ifEmpty { all } }
+                    .take(MARRIED_ANCHORS)
+            }
             // The tease start keeps today's opening rules: recommended cue, silent intro and decode start.
-            val inAnchors = CraftAnchors.incoming(incoming, tease)
-                .filter { it.startMs - typical.inLeadMs >= context.baseInFloor && CraftPlanner.landing(incoming, it, kind) }.take(MARRIED_ANCHORS)
-            val pulsesOut = outAnchors.map { a ->
-                val hook = hooks.firstOrNull { it.startMs == a.startMs }
-                a to songA.at(a.startMs, a.startMs - typical.outLeadMs, hook?.endMs ?: (a.startMs + carry * context.outBar))
-                    .takeIf { it.evidence == SongPulse.Evidence.HELD && it.jitterMs <= (if (looping) 15.0 else MARRIED_MAX_JITTER_MS) }
-            }
-            val pulsesIn = inAnchors.map { b ->
-                b to songB.at(b.startMs, b.startMs - typical.inLeadMs, b.startMs + carry * context.incomingBar)
-                    .takeIf { it.evidence == SongPulse.Evidence.HELD && it.jitterMs <= (if (looping) 15.0 else MARRIED_MAX_JITTER_MS) }
-            }
-            val blocked = outAnchors.associateWith { request.outgoingPhraseAt(it.startMs + carry * context.outBar).exitBlocked }
+            val pulsesIn = CraftAnchors.incoming(incoming, tease)
+                .filter { it.startMs - typical.inLeadMs >= context.baseInFloor && CraftPlanner.landing(incoming, it, kind) }
+                .mapNotNull { b ->
+                    songB.at(b.startMs, b.startMs - typical.inLeadMs, b.startMs + carry * context.incomingBar)
+                        .takeIf { it.usable() }?.let { b to it }
+                }.take(MARRIED_ANCHORS)
+            val blocked = pulsesOut.associate { (a, _) -> a to request.outgoingPhraseAt(a.startMs + carry * context.outBar).exitBlocked }
             val plans = buildList {
                 val pairs = pulsesOut.flatMap { (a, pulseA) -> pulsesIn.map { (b, pulseB) -> Triple(a, b, pulseA to pulseB) } }
                     .sortedByDescending { (a, b, _) -> a.score + b.score - if (blocked[a] == true) .3 else 0.0 }
                 for ((a, b, pulses) in pairs) {
                     if (size >= MARRIED_PLANS || budget.remaining() <= 0) break
-                    val pulseA = pulses.first ?: continue
-                    val pulseB = pulses.second ?: continue
+                    val pulseA = pulses.first
+                    val pulseB = pulses.second
                     val hook = hooks.firstOrNull { it.startMs == a.startMs }
                     val bpmA = hook?.let { 240000.0 * it.bars / (it.endMs - it.startMs) } ?: pulseA.bpm
                     val timing = MarriedTiming.of(bpmA, pulseB.bpm, tease, carry, shortMask) ?: continue
@@ -726,6 +746,8 @@ internal object ClubEnginePlanner {
                             CandidateGenerator.ENTRY_GROOVE_TAG.takeIf { groove != null && abs(pulseB.beatAtMs - groove) <= 40 }))
                     // Same key, vocal and bass handling as every other blend.
                     val frozen = MusicalEventAlignment.freeze(plan, out, incoming)
+                    val worstBeatLag = AcousticMixVerifier.gridKickLags(request, frozen).maxOfOrNull { abs(it) }
+                    if (worstBeatLag != null && worstBeatLag > limit) continue
                     val mask = TeaseMaskResolver.resolve(out, incoming, frozen)
                     if (!floor && (mask.keyClash || mask.grooveClash || mask.vocalClash)) continue
                     if (mask.keyClash && mask.grooveClash && tease > 4) {

@@ -90,12 +90,16 @@ class LR4Isolator {
     alignLowMid_.prepare(rate, 650, Biquad::Allpass);
     alignLowAir_.prepare(rate, 3500, Biquad::Allpass);
     alignMidAir_.prepare(rate, 3500, Biquad::Allpass);
+    // When low band is cut, clear the 150 Hz crossover skirt from low-mid so sub-bass (<150 Hz)
+    // stays isolated while 400-650 Hz body remains intact. Bit-exact bypass when gain_[0] >= 1.
+    for (auto& stage : subKill_) stage.prepare(rate, 400, Biquad::High);
     gain_ = initial;
     edgeStep_ = 1.f / float(.020 * rate);
     wet_ = unity(initial) ? 0.f : 1.f;
   }
 
-  Stereo process(Stereo input, const std::array<float, 4>& target = {1, 1, 1, 1}) {
+  Stereo process(Stereo input, const std::array<float, 4>& target = {1, 1, 1, 1},
+                 bool lowCutSkirt = false) {
     const bool neutral = unity(target);
     if (neutral && unity(gain_) && wet_ <= 0.f) {
       return input;
@@ -109,6 +113,11 @@ class LR4Isolator {
     band[3] = input;
     band[0] = alignLowAir_.process(alignLowMid_.process(band[0]));
     band[1] = alignMidAir_.process(band[1]);
+    if (lowCutSkirt) {
+      const auto band1Clean = subKill_[1].process(subKill_[0].process(band[1]));
+      const float subKeep = std::clamp(gain_[0], 0.f, 1.f);
+      band[1] = band1Clean + (band[1] - band1Clean) * subKeep;
+    }
     Stereo output{};
     for (int lane = 0; lane < 4; ++lane) {
       output = output + band[lane] * gain_[lane];
@@ -124,6 +133,7 @@ class LR4Isolator {
  private:
   std::array<std::array<Biquad, 2>, 3> low_{}, high_{};
   Biquad alignLowMid_, alignLowAir_, alignMidAir_;
+  std::array<Biquad, 2> subKill_{};
   std::array<float, 4> gain_{1, 1, 1, 1};
   static bool unity(const std::array<float, 4>& gain) {
     return std::abs(gain[0] - 1.f) < 1e-4f && std::abs(gain[1] - 1.f) < 1e-4f &&
