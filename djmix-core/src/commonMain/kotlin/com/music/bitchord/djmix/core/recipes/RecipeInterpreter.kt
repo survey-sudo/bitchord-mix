@@ -61,6 +61,7 @@ import com.music.bitchord.djmix.core.contracts.VocalForegroundSpan
 import com.music.bitchord.djmix.core.contracts.WaypointV2
 import com.music.bitchord.djmix.core.planner.CamelotKey
 import com.music.bitchord.djmix.core.planner.CamelotMode
+import com.music.bitchord.djmix.core.planner.maestro.isStemDependentMove
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -85,6 +86,30 @@ private const val VOCAL_FOREGROUND_AMOUNT = .6f
 private const val VOCAL_FOREGROUND_RAMP_SEC = .300
 /** Soft level for an incoming vocal stem under a vocal-clashing craft tease; opens to 1 by the strike. */
 private const val CRAFT_VOCAL_DUCK_GAIN = .35f
+
+/**
+ * 8C contract constants mirroring `StemMath` in `shared` (`djmix-core` does not depend on
+ * `shared`). Keep these values in sync with `StemMath.ERB_UNMASK_RESIDUAL_THRESHOLD` and
+ * `StemMath.MIN_USABLE_STEM_CONFIDENCE`.
+ */
+internal const val STEM_ERB_FALLBACK_RESIDUAL_THRESHOLD: Double = 0.25
+internal const val STEM_MIN_USABLE_CONFIDENCE: Float = 0.55f
+
+/** 8C fallback amount for the dry ERB vocal unmasker when stems are too degraded to play. */
+private const val STEM_ERB_FALLBACK_UNMASK_AMOUNT: Float = 0.45f
+
+/**
+ * Pure 8C quality gate over declared stem regions. Returns true when any matching stem has a
+ * non-finite or >= [STEM_ERB_FALLBACK_RESIDUAL_THRESHOLD] residual ratio, or a non-finite or
+ * < [STEM_MIN_USABLE_CONFIDENCE] confidence. When [deck] is non-null only that deck's stems are
+ * checked; otherwise every stem is checked. Defaults (0.0 residual, 1.0 confidence) are clean.
+ */
+internal fun hasDegradedStemQuality(stems: List<StemRegionRef>, deck: DeckTarget? = null): Boolean =
+    stems.any { stem ->
+        (deck == null || stem.deck == deck) &&
+            (!stem.residualRatio.isFinite() || stem.residualRatio >= STEM_ERB_FALLBACK_RESIDUAL_THRESHOLD ||
+                !stem.confidence.isFinite() || stem.confidence < STEM_MIN_USABLE_CONFIDENCE)
+    }
 
 internal fun vocalForegroundLane(spans: List<VocalForegroundSpan>, deck: DeckTarget, releaseSec: Double): Vc109AutomationLane? {
     val times = mutableListOf(0.0)
@@ -555,7 +580,17 @@ object RecipeInterpreter {
             return MixOutcome.Refused(reason, "Recipe '${recipe.id}' has empty step list (noStem=$useNoStemVariant)")
         }
 
-        val effectiveStems = if (useNoStemVariant) emptyList() else stems
+        // 8C: degraded stem sets on non-stem-dependent moves fall back to the dry deck plus the
+        // ERB vocal unmasker instead of playing leaky/artifacted stem lanes. Clean stems (including
+        // legacy defaults 0.0 residual / 1.0 confidence) keep the exact previous path.
+        val choreo = plan.choreography
+        val stemDependentMove = choreo?.technique?.isStemDependentMove == true || choreo?.requiresVocalStem == true
+        val degradedDecks = if (useNoStemVariant) emptySet() else
+            DeckTarget.entries.filterTo(mutableSetOf()) { hasDegradedStemQuality(stems, it) }
+        val erbFallbackDecks = if (!stemDependentMove) degradedDecks else emptySet()
+        val erbStemFallback = erbFallbackDecks.isNotEmpty()
+        val effectiveStems = if (useNoStemVariant) emptyList() else
+            stems.filterNot { it.deck in erbFallbackDecks }
         val clubBed = clubEngine && plan.choreography?.technique == DjTechnique.INSTRUMENTAL_BED
         val isC4OutSplitTier = !useNoStemVariant &&
             recipe.id.equals("C4", ignoreCase = true) &&
@@ -596,6 +631,16 @@ object RecipeInterpreter {
             return MixOutcome.Refused(RefusalReason.STEM_DUCK_UNAVAILABLE, "vocal_stem_move_requires_outgoing_vocal_split")
         }
         val actualMove = vc108Move
+        // Activate the dry ERB vocal unmasker when degraded stems replaced a vocal treatment:
+        // vocal masking/clash/finish, or any vocal stem was attached (even if now dropped).
+        val erbVocalFallback = erbStemFallback && actualMove != null && (
+            actualMove.requiresVocalStem || actualMove.vocalFinishOffsetMs != null ||
+                choreo?.vocalFinishOffsetMs != null || legacyOutVocalRelease != null ||
+                actualMove.outgoingVocalMuteMs != null || actualMove.incomingVocalDelayMs > 0 ||
+                actualMove.hardVocalCut || actualMove.craft?.mask?.vocalClash == true ||
+                plan.recipeParams["craftVocalDuck"] == 1.0 || actualMove.vocalForeground.isNotEmpty() ||
+                stems.any { it.stem == StemKind.VOCALS }
+        )
         val grooveStemMode = DeckTarget.entries.all { deck -> StemKind.entries.all { kind ->
             effectiveStems.any { it.deck == deck && it.stem == kind }
         } }
@@ -611,6 +656,7 @@ object RecipeInterpreter {
             stepList = if (synthesizeFaders) emptyList() else stepList,
             geometry = geometry,
             catalogDrop = catalogDrop && !synthesizeFaders,
+            droppedStemDecks = erbFallbackDecks,
         )
         if (!synthesizeFaders) for (step in stepList) compiler.apply(step)
         compiler.refusal?.let { return it }
@@ -622,7 +668,8 @@ object RecipeInterpreter {
         val safeOutEndSec = if (geometry != null) compiler.maxCoveredOutGainSec() else compiler.ctx.rSec
         val vc108Rack = if (geometry != null && actualMove != null) {
             val result = buildVc108Rack(plan, geometry, actualMove, outRegion.sampleRateHz, hasOutgoingVocalSplit,
-                effectiveStems.any { it.deck == DeckTarget.IN && it.stem == StemKind.VOCALS }, curves)
+                effectiveStems.any { it.deck == DeckTarget.IN && it.stem == StemKind.VOCALS }, curves,
+                erbVocalFallback)
             result ?: return MixOutcome.Refused(RefusalReason.HANDOFF_RENDER_BUDGET, "vc108_preroll_or_vocal_pcm_unavailable")
         } else null
         val rackConfig = if (geometry != null && vc108Rack == null) {
@@ -806,6 +853,7 @@ object RecipeInterpreter {
         hasOutgoingVocalSplit: Boolean,
         hasIncomingVocalSplit: Boolean,
         curves: ClubEngineCurves?,
+        erbVocalFallback: Boolean = false,
     ): Vc108RackConfig? {
         val out = geometry.out
         val releaseSec = plan.overlapDurationMs / 1000.0
@@ -884,12 +932,16 @@ object RecipeInterpreter {
         val inOpenEndSec = if (!move.beatMatched && move.nativeDrop && curves?.dropArrival != true &&
             curves?.muffle != true && swapSec - inHoldSec < inBarSec)
             minOf(inHoldSec + inBarSec, geometry.handoverMixSec).coerceAtLeast(swapSec) else swapSec
-        return Vc108RackConfig(
-            beatSec = beatSec.coerceIn(.1, 4.0),
-            vocalUnmaskAmount = if (hasOutgoingVocalSplit && hasIncomingVocalSplit && (vocalFinish != null ||
+        val vocalUnmaskAmount = if (
+            (hasOutgoingVocalSplit && hasIncomingVocalSplit && (vocalFinish != null ||
                 craft?.mask?.vocalClash == true || plan.recipeParams["craftVocalDuck"] == 1.0 ||
                 technique in setOf(DjTechnique.ACAPELLA_RIDE, DjTechnique.STEM_MASHUP_VOCAL_OVER,
-                    DjTechnique.STAGGERED_STEM_SHUFFLE))) .45f else 0f,
+                    DjTechnique.STAGGERED_STEM_SHUFFLE))) ||
+            erbVocalFallback
+        ) STEM_ERB_FALLBACK_UNMASK_AMOUNT else 0f
+        return Vc108RackConfig(
+            beatSec = beatSec.coerceIn(.1, 4.0),
+            vocalUnmaskAmount = vocalUnmaskAmount,
             vocalReleaseEndFrame = vocalFinish,
             unified = true,
             deckBAutoTrimDb = move.deckBAutoTrimDb,
@@ -983,6 +1035,7 @@ object RecipeInterpreter {
         stepList: List<RecipeStepV2>,
         private val geometry: RenderGeometryV1?,
         private val catalogDrop: Boolean,
+        private val droppedStemDecks: Set<DeckTarget> = emptySet(),
     ) {
         val ctx: AnchorContext
         var fxParams: ScriptFxParams = ScriptFxParams()
@@ -1183,6 +1236,14 @@ object RecipeInterpreter {
                     }
                 }
             }
+            // 8C: degraded stem decks stay dry and unmasked by the ERB vocal unmasker.
+            if (droppedStemDecks.isNotEmpty()) {
+                val iterator = lanes.entries.iterator()
+                while (iterator.hasNext()) {
+                    val key = iterator.next().key
+                    if (key.first in droppedStemDecks && key.second.isStem) iterator.remove()
+                }
+            }
         }
 
         fun apply(step: RecipeStepV2) {
@@ -1199,6 +1260,7 @@ object RecipeInterpreter {
 
         private fun applyLaneCurve(step: RecipeStepV2.LaneCurve) {
             if (step.kind.isStem) {
+                if (step.deck in droppedStemDecks) return
                 val stemKind = ChoreoGuard.stemKindFor(step.kind) ?: return
                 if (useNoStemVariant || stems.none { it.deck == step.deck && it.stem == stemKind }) {
                     if (allowPartialStemLanes && !useNoStemVariant) {

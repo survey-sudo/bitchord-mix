@@ -8,6 +8,7 @@ import com.music.bitchord.djmix.core.contracts.MixOutcome
 import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.contracts.FailureKind
 import com.music.bitchord.djmix.core.contracts.TimeRangeMs
+import com.music.bitchord.djmix.core.contracts.StemRegionRef
 import com.music.bitchord.djmix.core.contracts.StemKind as CoreStemKind
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.machine.MixEvent
@@ -19,7 +20,9 @@ import com.music.bitchord.playback.loopmix.LoopRegion
 import com.music.bitchord.playback.smart.LoopMix
 import com.music.bitchord.playback.smart.SongMap
 import com.music.bitchord.playback.smart.StemKind
+import com.music.bitchord.playback.smart.StemMath
 import com.music.bitchord.playback.smart.StemSet
+import com.music.bitchord.playback.smart.shouldFallbackToErbUnmasker
 import com.music.bitchord.playback.smart.TrackAnalysis
 import com.music.bitchord.playback.smart.choreo.AutomixV2Choreo
 import com.music.bitchord.playback.smart.choreo.ChoreoCaps
@@ -1620,7 +1623,70 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                 right = stems.right.mapValues { (_, arr) -> arr.copyOfRange(startOffset, endOffset) },
                 stemCount = stems.stemCount,
                 confidence = stems.confidence,
+                residualRatio = stems.residualRatio,
             )
+        }
+
+        /** 8C: true when these stems are too degraded/low-confidence to play and should use ERB. */
+        internal fun shouldFallbackStemsToErbUnmasker(stems: StemSet?): Boolean =
+            stems != null && stems.shouldFallbackToErbUnmasker()
+
+        /**
+         * 8C: fixed 20 s stem window centred on [centerSec], clamped inside the decoded region
+         * `[regionStartSec, regionEndSec]`. Delegates edge-shifting and short-track behaviour to
+         * [StemMath.fixedWindowBounds]; invalid/empty regions collapse to a finite empty point.
+         */
+        internal fun boundedTwentySecStemWindow(
+            centerSec: Double,
+            regionStartSec: Double,
+            regionEndSec: Double,
+        ): Pair<Double, Double> {
+            if (!regionStartSec.isFinite() || !regionEndSec.isFinite() || regionEndSec <= regionStartSec) {
+                val point = if (regionStartSec.isFinite()) regionStartSec
+                    else if (regionEndSec.isFinite()) regionEndSec else 0.0
+                return point to point
+            }
+            val (relStart, relEnd) = StemMath.fixedWindowBounds(
+                centerSec = centerSec - regionStartSec,
+                trackDurationSec = regionEndSec - regionStartSec,
+                windowSec = StemMath.FIXED_WINDOW_SECONDS,
+            )
+            val start = (regionStartSec + relStart).coerceIn(regionStartSec, regionEndSec)
+            val end = (regionStartSec + relEnd).coerceIn(start, regionEndSec)
+            return start to end
+        }
+
+        /** 8C: builds stem refs carrying the source [StemSet]'s confidence and residual ratio. */
+        internal fun stemRegionRefs(
+            trackId: String,
+            deck: CoreDeckTarget,
+            region: LoopRegion,
+            stems: StemSet?,
+            sampleRate: Int,
+        ): List<StemRegionRef> {
+            if (stems == null || sampleRate <= 0 || stems.sampleRate != sampleRate ||
+                !stems.regionStartSec.isFinite() || abs(stems.regionStartSec - region.start) > 0.5 / sampleRate ||
+                stems.frames != region.left.size || stems.frames != region.right.size ||
+                stems.left.keys != stems.right.keys ||
+                stems.left.values.any { it.size != stems.frames } ||
+                stems.right.values.any { it.size != stems.frames }
+            ) return emptyList()
+            fun kind(value: StemKind): CoreStemKind = when (value) {
+                StemKind.VOCALS -> CoreStemKind.VOCALS
+                StemKind.DRUMS -> CoreStemKind.DRUMS
+                StemKind.BASS -> CoreStemKind.BASS
+                StemKind.OTHER -> CoreStemKind.OTHER
+            }
+            val endMs = ((stems.regionStartSec + stems.frames.toDouble() / sampleRate) * 1000.0).roundToLong()
+            return stems.left.keys.mapNotNull { stem ->
+                if (stems.right[stem] == null) null else StemRegionRef(
+                    deck = deck, stem = kind(stem), trackId = trackId,
+                    startMs = (stems.regionStartSec * 1000.0).roundToLong(), endMs = endMs,
+                    sampleRateHz = sampleRate,
+                    confidence = stems.confidence,
+                    residualRatio = stems.residualRatio,
+                )
+            }
         }
 
         /** Computes 4-beat bar duration in seconds from [bpm] or a positive [fallbackBeatSec]. */
@@ -1974,8 +2040,16 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                 right = rightMap,
                 stemCount = overlapStems.stemCount,
                 confidence = overlapStems.confidence,
+                residualRatio = overlapStems.residualRatio,
             )
         }
+
+        /** 8C alias for [compositeStemSetForRegion]: pads overlap stems onto the full region. */
+        internal fun padOverlapStems(
+            region: LoopRegion,
+            overlapStems: StemSet,
+            sampleRate: Int,
+        ): StemSet = compositeStemSetForRegion(region, overlapStems, sampleRate)
 
         /** Counts completed vs. required stems under either V1 contract or heuristic fallback. */
         internal fun countCompletedAndRequiredStems(

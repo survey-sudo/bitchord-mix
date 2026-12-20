@@ -334,6 +334,18 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         // that used to run here is replaced by the add-on bridge above. It is
         // deliberately NOT armed in <init>: this analyzer is constructed
         // before the service's base context is attached (vc70).
+        // 9B: bind CPU/XNNPACK accelerator certification on startup so persisted
+        // device/model decisions are loaded before the first ORT session opens.
+        // Guarded: Robolectric or an unattached service context may lack cacheDir.
+        runCatching {
+            val certificationFile = runCatching { context.cacheDir }
+                .getOrNull()
+                ?.let { File(it, "ort-accelerator-cert.txt") }
+            NpuSession.configureAcceleratorCertification(
+                Build.FINGERPRINT ?: "unknown",
+                certificationFile,
+            )
+        }.onFailure { Log.w(TAG, "accelerator certification setup skipped", it) }
     }
 
     /**

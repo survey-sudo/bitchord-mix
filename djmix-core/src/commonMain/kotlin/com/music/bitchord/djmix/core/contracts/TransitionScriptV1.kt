@@ -223,6 +223,18 @@ data class StemRegionRef(
     val pcmPath: String? = null,
     /** Actual resampled PCM rate; execution requires the owning deck's rate. */
     val sampleRateHz: Int = 48_000,
+    /**
+     * 8C stem quality contract: separator confidence in 0..1 (1.0 when legacy/unknown). Values
+     * below 0.55 defer the deck to the ERB vocal unmasker instead of playing leaky stems.
+     * Defaulted for 100% backwards-compatible deserialization of scripts without this field.
+     */
+    val confidence: Float = 1.0f,
+    /**
+     * 8C stem quality contract: worst spectral/fold residual ratio (0.0 when legacy/unknown).
+     * Values at or above 0.25 defer the deck to the ERB vocal unmasker.
+     * Defaulted for 100% backwards-compatible deserialization of scripts without this field.
+     */
+    val residualRatio: Double = 0.0,
 ) {
     init {
         require(startMs >= 0L) { "Stem startMs must be non-negative, got $startMs" }
