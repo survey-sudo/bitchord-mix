@@ -263,7 +263,10 @@ internal fun hasFullGrooveStems(request: PlannerRequest, plan: TransitionPlanV1)
     }
 
 object AcousticMixVerifier {
-    const val MAX_REPAIR_PASSES = 1
+    /** One calibration for every mix; the rest only for a mix whose loudness is still outside the limits. */
+    const val MAX_REPAIR_PASSES = 3
+    private const val MAX_ENERGY_BOOST_DB = 6.0
+    private const val MAX_ENERGY_CUT_DB = -9.0
     private const val MAX_LOCAL_RISE_LU = 4.5
     private const val MAX_LOCAL_FALL_LU = -7.5
     private const val STEP_REPAIR_FLOOR_LU = -3.0
@@ -609,7 +612,8 @@ object AcousticMixVerifier {
         val usableEnergy = native && !nonFinitePcm && AcousticGate.G4_ENERGY !in unavailable
         // A phrase blend takes A's bass away before B's lands. On a bass-led song that is most of the
         // level: what is missing there is bass, and master gain would only push the rest into the limiter.
-        // Power left without it is p, so keeping g of it measures p + g^2 (1 - p).
+        // Power left without it is p, so keeping g of it measures p + g^2 (1 - p). What a later
+        // pass still finds missing is B's held bass, which keeping more of A's cannot replace.
         val breathMs = curves?.breathWindow?.takeIf {
             usableEnergy && move?.bassBreathFloor == 0f && (stepFailed || dip > 7.5)
         }?.let { it.start * 1000..it.endInclusive * 1000 }
@@ -719,10 +723,47 @@ object AcousticMixVerifier {
                 repairPasses = 1,
                 repairsApplied = listOf("Calibration discarded: native regression ${final.hardDefects.joinToString()}")))
         }
-        return calibrated.copy(acousticVerification = final.copy(
+        // The first calibration is computed on audio it then changes: the limiter, the trim and the kept
+        // bass all move what it measured. Correct what is still left over, from what was rendered last.
+        var best = calibrated
+        var measured: AcousticVerificationReport = final
+        var passes = 1
+        while (passes < MAX_REPAIR_PASSES && measured.hardDefects.any { it in ENERGY_DEFECTS }) {
+            val current = best.choreography ?: break
+            val next = best.copy(choreography = current.copy(
+                energyGain = composedGain(current.energyGain, measured.energyCorrection),
+                bassBreathFloor = measured.recommendedBassBreathFloor ?: current.bassBreathFloor))
+            if (next == best) break
+            passes++
+            val again = try { verify(request, next, provider) }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { break }
+            if (again.source != AcousticProbeSource.NATIVE_PCM || again.verdict == AcousticVerdict.NO_PROBE ||
+                AcousticGate.G4_ENERGY in again.unavailableEvidence) break
+            val broke = again.gates.any { (gate, ok) -> !ok && measured.gates[gate] == true } ||
+                (again.hardDefects - measured.hardDefects - ENERGY_DEFECTS).isNotEmpty()
+            if (broke || !again.passed && energyExcess(again) >= energyExcess(measured)) break
+            best = next
+            measured = again
+        }
+        return best.copy(acousticVerification = measured.copy(
             repairsApplied = listOf("Native arrival-source deck trim and bounded ENERGY_GAIN; final PCM remeasured"),
-            repairPasses = 1,
-            verdict = if (final.passed) AcousticVerdict.REPAIRED else final.verdict))
+            repairPasses = passes,
+            verdict = if (measured.passed) AcousticVerdict.REPAIRED else measured.verdict))
+    }
+
+    /** [correction] was measured with [applied] already playing, so it adds to it. */
+    private fun composedGain(applied: List<EnergyGainPoint>, correction: List<EnergyGainPoint>): List<EnergyGainPoint> {
+        if (applied.isEmpty() || correction.isEmpty()) return correction.ifEmpty { applied }
+        var right = 0
+        return correction.map { point ->
+            while (right < applied.size && applied[right].mixMs < point.mixMs) right++
+            val b = applied.getOrElse(right) { applied.last() }
+            val a = applied[maxOf(0, right - 1)]
+            val now = if (a.mixMs >= b.mixMs || point.mixMs >= b.mixMs) b.gainDb else
+                a.gainDb + (b.gainDb - a.gainDb) * ((point.mixMs - a.mixMs).toDouble() / (b.mixMs - a.mixMs)).coerceIn(0.0, 1.0)
+            EnergyGainPoint(point.mixMs, (now + point.gainDb).coerceIn(MAX_ENERGY_CUT_DB, MAX_ENERGY_BOOST_DB))
+        }
     }
 
     private fun gridKickLags(request: PlannerRequest, plan: TransitionPlanV1): List<Double> {

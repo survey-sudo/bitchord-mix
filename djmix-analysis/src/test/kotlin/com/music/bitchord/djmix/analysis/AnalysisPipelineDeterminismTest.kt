@@ -5,6 +5,7 @@ import com.music.bitchord.playback.smart.AnalysisRegion
 import com.music.bitchord.playback.smart.BeatTracker
 import com.music.bitchord.playback.smart.MelSpectrogram
 import com.music.bitchord.playback.smart.NativeTrackDsp
+import com.music.bitchord.playback.smart.SteadyTempo
 import kotlin.test.*
 
 class AnalysisPipelineDeterminismTest {
@@ -84,8 +85,10 @@ class AnalysisPipelineDeterminismTest {
         val pcm = audio()
         val direct = assertNotNull(NativeTrackDsp.perception(pcm, rate, beats, downs, 4, true))
         val shared = NativeTrackDsp.measure(pcm, rate, beats, downs, 4, true)
-        assertEquals(direct.beatsMs, shared.beatsMs)
-        assertEquals(direct.downbeatsMs, shared.downbeatsMs)
+        // Playback and host both take the native beats through the same steadying, and nothing else changes.
+        val steady = SteadyTempo.steady(direct.beatsMs, BeatTracker.tempoFromBeats(direct.beatsMs.map { it / 1000.0 }))
+        assertEquals(steady, shared.beatsMs)
+        assertEquals(SteadyTempo.follow(direct.downbeatsMs, direct.beatsMs, steady), shared.downbeatsMs)
         assertEquals(direct.chroma, shared.chroma)
         assertEquals(direct.bass, shared.bass)
         assertEquals(direct.shortTermLufs, shared.shortTermLufs)

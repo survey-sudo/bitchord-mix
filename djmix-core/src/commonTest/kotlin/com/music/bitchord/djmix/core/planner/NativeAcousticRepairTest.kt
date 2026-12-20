@@ -350,7 +350,7 @@ class NativeAcousticRepairTest {
         }
     }
 
-    @Test fun g4NativeHoleUsesOneGainCalibrationWithoutChangingSourceGeometry() {
+    @Test fun g4NativeHoleThatIgnoresGainKeepsTheFirstCalibrationAndItsSourceGeometry() {
         val initial = plan()
         var probes = 0
         val result = AcousticMixVerifier.verifyWithRepair(request(), initial, AcousticProbeProvider { _, candidate ->
@@ -360,13 +360,48 @@ class NativeAcousticRepairTest {
         })
         val report = assertNotNull(result.acousticVerification)
         val move = assertNotNull(result.choreography)
-        assertEquals(2, probes)
-        assertEquals(1, report.repairPasses)
+        // The second correction changes nothing that was measured, so it is not stacked on the first.
+        assertEquals(3, probes)
+        assertEquals(2, report.repairPasses)
         assertTrue(AcousticHardDefect.ENERGY_HOLE in report.hardDefects)
         assertFalse(report.passed, "Gain calibration is not fresh PCM evidence")
         assertTrue(move.energyGain.any { it.mixMs in 1_000..2_000 && it.gainDb > 0 })
         assertTrue(move.energyGain.all { it.gainDb <= 3.0 })
         assertEquals(initial, result.copy(choreography = initial.choreography, acousticVerification = null))
+    }
+
+    /** A hole where only [yield] of the makeup gain is heard, as when the limiter takes the rest. */
+    private fun stubbornHole(yield: (pass: Int) -> Double): Pair<AcousticProbeProvider, () -> Int> {
+        var probes = 0
+        return AcousticProbeProvider { _, candidate ->
+            probes++
+            val gains = candidate.choreography!!.energyGain
+            probe(candidate) { time, row ->
+                val lift = gains.minByOrNull { kotlin.math.abs(it.mixMs - (time + 100)) }?.gainDb ?: 0.0
+                if (time in 1_000..2_400) row[13] = -20.5 + lift * yield(probes)
+            }
+        } to { probes }
+    }
+
+    @Test fun whatTheFirstCalibrationLeavesIsCorrectedOnTopOfIt() {
+        val (provider, probes) = stubbornHole { .6 }
+        val result = AcousticMixVerifier.verifyWithRepair(request(), plan(), provider)
+        val report = result.acousticVerification!!
+        assertEquals(AcousticVerdict.REPAIRED, report.verdict)
+        assertEquals(3, probes())
+        assertEquals(2, report.repairPasses)
+        assertTrue(result.choreography!!.energyGain.maxOf { it.gainDb } in 3.1..6.0)
+        // The report is the measurement of exactly the gains that will play.
+        assertEquals(AcousticMixVerifier.verify(request(), result, provider).metrics, report.metrics)
+    }
+
+    @Test fun aLaterCorrectionThatMakesItWorseIsDropped() {
+        val (provider, _) = stubbornHole { if (it < 3) .6 else -1.0 }
+        val (once, _) = stubbornHole { .6 }
+        val result = AcousticMixVerifier.verifyWithRepair(request(), plan(), provider)
+        assertEquals(AcousticVerdict.FAILED, result.acousticVerification!!.verdict)
+        assertTrue(result.choreography!!.energyGain.all { it.gainDb <= 3.0 })
+        assertEquals(AcousticMixVerifier.verify(request(), result, once).metrics, result.acousticVerification!!.metrics)
     }
 
     @Test fun failedCalibrationRestoresPassingGainsAndTheirOwnMeasurement() {

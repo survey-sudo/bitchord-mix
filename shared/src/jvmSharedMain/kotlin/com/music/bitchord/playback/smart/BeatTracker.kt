@@ -660,7 +660,7 @@ class BeatTracker(
             return if (chooseThree) res3.downbeatIndices to 3 else res4.downbeatIndices to 4
         }
 
-        /** Median inter-beat interval as a tempo, or 0 when it is not a plausible one. */
+        /** The steady inter-beat interval as a tempo (see [SteadyTempo]), or 0 when it is not a plausible one. */
         fun tempoFromBeats(beats: List<Double>): Double {
             if (beats.size < MIN_BEATS) return 0.0
             val gaps = beats.zipWithNext { left, right -> right - left }
@@ -671,7 +671,7 @@ class BeatTracker(
             val kept = gaps.filter { abs(it - rough) <= rough * 0.2 }
             val interval = median(if (kept.size >= 4) kept else gaps)
             if (interval <= 0) return 0.0
-            val bpm = 60 / interval
+            val bpm = 60 / SteadyTempo.interval(beats, interval)
             return if (bpm in MIN_TEMPO..MAX_TEMPO) bpm else 0.0
         }
 

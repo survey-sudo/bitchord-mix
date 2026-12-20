@@ -75,7 +75,7 @@ class MixClockAcousticTruthTest {
         assertTrue(beforeSwap.incomingSubBassRms < 1e-4, "expected B sub-bass carved pre-strike, got ${beforeSwap.incomingSubBassRms}")
         assertTrue(afterSwap.outgoingSubBassRms < 1e-4, "expected A sub-bass carved post-strike, got ${afterSwap.outgoingSubBassRms}")
 
-        // Brief structural rise with melodySwap=true creates a measurable high-mid band hole without killing the plan.
+        // Brief structural rise with melodySwap=true hands the melody over at the strike: A keeps its high-mid band until B is there.
         val briefHole = TransitionPlanV1(
             planId = "p-hole", generation = 1, outTrackId = "a", inTrackId = "b",
             djLevel = DjLevel.CLUB, geometry = TransitionGeometry.STRAIGHT,
@@ -89,7 +89,7 @@ class MixClockAcousticTruthTest {
         )
         val report = AcousticMixVerifier.verify(req, briefHole, EnvelopeAcousticProbeProvider)
         val holeSec = report.metrics["highMidHoleSec"] ?: 0.0
-        assertTrue(holeSec > 5.0, "expected diagnostic highMidHoleSec > 5s, got $holeSec")
+        assertTrue(holeSec < 1.0, "the melody band must not sit empty for bars before the strike, got $holeSec")
     }
 
     @Test

@@ -5,6 +5,7 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.playback.smart.AnalysisLog
+import com.music.bitchord.playback.smart.SteadyTempo
 import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
@@ -105,7 +106,11 @@ class DjmixAnalysisStore(private val db: DjmixDatabase) {
         }
         // A version stamp cannot manufacture beat/breath/loudness evidence. Stale
         // rows stay intact until the analyzer recomputes and putAnalysis replaces them.
-        return AnalysisLookupResult.Fresh(analysis = analysis)
+        // Tempo and beat positions are different: the stored beats hold them, so no model has to run again.
+        val bpm = SteadyTempo.refine(analysis.bpm, analysis.beatsMs.map { it / 1000.0 })
+        val beats = SteadyTempo.steady(analysis.beatsMs, bpm)
+        return AnalysisLookupResult.Fresh(analysis = analysis.copy(bpm = bpm, beatsMs = beats,
+            downbeatsMs = SteadyTempo.follow(analysis.downbeatsMs, analysis.beatsMs, beats)))
     }
 
     private fun readAnalysisRow(trackId: String, expectedContentHash: String?): AnalysisRow? {

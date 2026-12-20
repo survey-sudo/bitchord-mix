@@ -327,6 +327,12 @@ void ContinuousEngine::applyCommands() {
       }
       continue;
     }
+    if (command.kind == Command::NEXT && fallbackRunning_) {
+      // B is already sounding under the safety-net fade. Swapping the tape under it would cut to another
+      // song mid-fade: the fade finishes into the B it began with and the boundary event names it.
+      release(command.resource);
+      continue;
+    }
     if (command.kind == Command::ACTIVE || command.kind == Command::NEXT) {
       auto& deck = decks_[command.kind == Command::ACTIVE ? activeDeck_ : 1 - activeDeck_];
       // A new deck is a new pair: whatever fade was set up for the old one no longer applies.
@@ -355,7 +361,10 @@ void ContinuousEngine::applyCommands() {
       }
       emit(event);
     } else if (command.kind == Command::WITHDRAW) {
-      if (!fallbackRunning_ && fallbackStart_ >= 0 && fallbackGeneration_ <= command.frame) clearFallback(false);
+      // A fade that has begun is heard, like a running script: it is never withdrawn, and its standby
+      // deck is never taken from under it (clearing that deck here crashed the render thread).
+      if (fallbackRunning_) continue;
+      if (fallbackStart_ >= 0 && fallbackGeneration_ <= command.frame) clearFallback(false);
       if (!runningScript_ && !scriptCommitted_ && (!armedScript_ ||
           (armedScript_->generation <= command.frame && engineFrame_ < armedScript_->horizonEngineFrame))) {
         armedScript_ = nullptr; release(armedOwner_); armedOwner_ = nullptr;
@@ -798,7 +807,7 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
                                    static_cast<float>(fallbackLength_), 0.f, 1.f);
         float inL = 0.f, inR = 0.f;
         bool inStarved = false;
-        if (standby.tape->readFrame(standby.sourceFrame, inL, inR, inStarved)) ++standby.sourceFrame;
+        if (standby.tape && standby.tape->readFrame(standby.sourceFrame, inL, inR, inStarved)) ++standby.sourceFrame;
         const float inLevel = soloGain(standby, engineFrame_ + i);
         const float wOut = std::cos(u * kHalfPi), wIn = std::sin(u * kHalfPi);
         preL = wOut * preL + wIn * inL * inLevel;

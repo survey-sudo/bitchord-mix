@@ -3,6 +3,30 @@
 One short section per build (Part B11.3). Install with `adb install -r`
 only — never uninstall, never clear data. versionCode only goes up.
 
+## 1.11.1-mix+69 (vc164 / AE 4)
+
+Playback no longer breaks when the queue, the position or the sleep timer changes around a mix.
+
+- **No more crash from a queue edit during the plain fade.** "Play next", a queue edit or the sleep
+  timer could clear the next song while the safety-net fade was already playing it, and the app closed.
+  The engine now refuses to take a song away while it is sounding.
+- **The player shows the song you hear.** An edit that arrives when the next song is already coming in
+  lands on that song and then follows the new queue. Before, the old name and cover could stay up, or
+  the position could freeze.
+- **Seeks and skips are clean.** Every one had a faint tick, and two quick ones in a row cut hard.
+- **An album played in order is never faded.** The planner already left those songs alone, but the
+  safety-net fade did not. They now join as recorded.
+- **Beats stay together for the whole blend.** Tempos were read in coarse steps (130.00 became 130.43),
+  so two matched songs slid apart bar by bar. Tempo and beat positions now come from a line through many
+  beats. On the test pairs the typical slide during a blend went from 33 ms to 3 ms, and blends that
+  slide more than 40 ms from 75 of 171 to 8 of 175. Songs already analyzed are corrected when they are
+  read; nothing is analyzed again.
+- **Steadier loudness in mixes.** The melody hands over in the last beat before B's arrival instead of
+  leaving a gap, and a mix that is still outside the loudness limits after its first correction is
+  measured and corrected up to twice more. On the 420 test pairs, misses went from 43 to 10.
+- **New tests** run the real player on the real engine with a listener who skips, seeks and edits the
+  queue at random, and check every sample that reaches the speaker.
+
 ## 1.11.1-mix+68 (vc163 / AE 4)
 
 Screen only: the mixes themselves are unchanged from vc162.

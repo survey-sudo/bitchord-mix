@@ -297,6 +297,37 @@ android {
     }
 }
 
+// FORK-HOOK(engine-stress): the engine's native library for this computer, for the tests that drive the real
+// EnginePlayer. They get a JVM of their own: the rest of the suite is written for a JVM without that library,
+// and one JVM cannot load it twice. Runs after :app:testProdDebugUnitTest, or alone as :app:testEngineTransport.
+val hostEngineDir = layout.buildDirectory.dir("host-engine")
+val configureHostEngine by tasks.registering(Exec::class) {
+    commandLine("cmake", "-S", file("src/test/native").absolutePath, "-B", hostEngineDir.get().asFile.absolutePath,
+        "-DCMAKE_BUILD_TYPE=Release")
+}
+val buildHostEngine by tasks.registering(Exec::class) {
+    dependsOn(configureHostEngine)
+    commandLine("cmake", "--build", hostEngineDir.get().asFile.absolutePath, "--parallel", "2")
+}
+val engineTransportTests = "**/EngineTransportStressTest*"
+val testEngineTransport by tasks.registering(Test::class) {
+    group = "verification"
+    description = "Drives the real EnginePlayer and native engine through random listening."
+    val unit = tasks.named<Test>("testProdDebugUnitTest").get()
+    testClassesDirs = unit.testClassesDirs
+    classpath = unit.classpath
+    include(engineTransportTests)
+    dependsOn(buildHostEngine)
+    systemProperty("java.library.path", hostEngineDir.get().asFile.absolutePath)
+    listOf("bitchord.stress.seeds", "bitchord.stress.first").forEach { key ->
+        providers.gradleProperty(key).orNull?.let { systemProperty(key, it) }
+    }
+}
+tasks.withType<Test>().matching { it.name.endsWith("UnitTest") }.configureEach {
+    exclude(engineTransportTests)
+    if (name == "testProdDebugUnitTest") finalizedBy(testEngineTransport)
+}
+
 kotlin {
     compilerOptions {
         jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
@@ -528,6 +559,8 @@ dependencies {
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("io.mockk:mockk:1.13.16")
+    // The looper, clock and system services EnginePlayer lives on, so its transport can be tested for real.
+    testImplementation("org.robolectric:robolectric:4.16")
     // A real HTTP server for the addon tests. The addon protocol is entirely
     // "what does this app send, and what does it do with what comes back", and
     // a hand-rolled fake of the client would be a test of the fake. Pinned to

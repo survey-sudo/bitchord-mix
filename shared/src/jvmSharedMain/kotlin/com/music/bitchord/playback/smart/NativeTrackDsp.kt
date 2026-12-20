@@ -46,6 +46,17 @@ object NativeTrackDsp : StructureAnalyzer.FrameProvider, PerBeatFeatures.PcmBack
         pcm: FloatArray, rate: Int, gridBeats: List<Long>, gridDownbeats: List<Long>,
         beatsPerBar: Int, contiguous: Boolean,
     ): Perception {
+        val raw = measureAsDetected(pcm, rate, gridBeats, gridDownbeats, beatsPerBar, contiguous)
+        // Onset snapping follows single hits. The mix needs the pulse they belong to.
+        val beats = SteadyTempo.steady(raw.beatsMs, BeatTracker.tempoFromBeats(raw.beatsMs.map { it / 1000.0 }))
+        return Perception(beats, SteadyTempo.follow(raw.downbeatsMs, raw.beatsMs, beats),
+            raw.bass, raw.chroma, raw.shortTermLufs, raw.loudP90)
+    }
+
+    private fun measureAsDetected(
+        pcm: FloatArray, rate: Int, gridBeats: List<Long>, gridDownbeats: List<Long>,
+        beatsPerBar: Int, contiguous: Boolean,
+    ): Perception {
         if (NativeAnalysisLibrary.available) PerBeatFeatures.installPcmBackend(NativeTrackDsp)
         return perception(pcm, rate, gridBeats, gridDownbeats, beatsPerBar, contiguous)
             ?: run {

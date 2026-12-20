@@ -196,6 +196,7 @@ internal class EnginePlayer(
         plannedQuality = null
         dryVariant = false
         safetyFade = null
+        fading = false
         timeline = null
         presented = null
         shownScriptMs = -1L
@@ -233,6 +234,13 @@ internal class EnginePlayer(
         }
     }
     @Volatile private var committed = false
+    /** The safety-net fade into B has begun. It is as audible as a committed mix and is protected like one. */
+    private var fading = false
+    /** The song the native engine says it moved to at [boundary] (its tape path); null when it names none. */
+    private var boundaryIn: String? = null
+    /** The last few songs given to the engine as next. An edit can arrive after the mix into an earlier one
+     * is already committed; that mix still plays, and [cross] must then land on the song that is heard. */
+    private val staged = ArrayDeque<Pair<Entry, Tape>>()
     private var entryFrame = 0L
     @Volatile private var analysisChanged = false
     private var preparing = false
@@ -393,6 +401,24 @@ internal class EnginePlayer(
     }
     private fun shownIndex(): Int = presented?.let { items.indexOf(it).takeIf { i -> i >= 0 } } ?: index
     private fun nextIndex() = indexAfter(index)
+    /**
+     * Whether B is already promised to the listener: a mix past its commit horizon, or a fade or mix that
+     * has begun. Events reach the main thread up to a poll late, so this asks the engine itself; a queue
+     * edit or the sleep timer in that gap used to take B away from under a mix that was already playing.
+     */
+    private fun sounding(): Boolean {
+        if (committed || fading) return true
+        val out = output ?: return false
+        if (closed || state != Player.STATE_READY || incoming == null) return false
+        val v = LongArray(9).also { NativeEngine.live(out.handle, it) }
+        if (v[1] != generation) return false
+        when (v[0].toInt()) {
+            LIVE_COMMITTED, LIVE_RUNNING -> committed = true
+            LIVE_FALLBACK_RUNNING -> fading = true
+            else -> return false
+        }
+        return true
+    }
     private fun indexAfter(at: Int) = when {
         items.isEmpty() -> -1
         repeat == Player.REPEAT_MODE_ONE -> at
@@ -497,7 +523,7 @@ internal class EnginePlayer(
     fun onStopAfterTrackChanged(active: Boolean) {
         if (closed) return
         if (active) {
-            if (!committed) {
+            if (!sounding()) {
                 val out = output
                 val old = generation
                 staging?.cancel()
@@ -510,7 +536,7 @@ internal class EnginePlayer(
                 if (out != null) scope.launch(serial) { NativeEngine.withdraw(out.handle, old, clearNext = true) }
                 invalidateState()
             }
-        } else if (state == Player.STATE_READY && this.active != null && !committed && !armed && !preparing) {
+        } else if (state == Player.STATE_READY && this.active != null && !committed && !fading && !armed && !preparing) {
             stage()
         }
     }
@@ -613,6 +639,8 @@ internal class EnginePlayer(
     private fun clearTransitionState() {
         terminal = null
         boundary = null
+        boundaryIn = null
+        staged.clear()
         committed = false
         // The old plan no longer belongs to this generation, even during progressive decode.
         armed = false
@@ -766,7 +794,7 @@ internal class EnginePlayer(
     }
 
     private fun stage(reuse: EngineSeekAssets? = null) {
-        if (active == null || committed || closed) return
+        if (active == null || closed || sounding()) return
         seekAssets = null
         val token = epoch
         staging?.cancel()
@@ -811,6 +839,8 @@ internal class EnginePlayer(
             if (gen != generation) return@launch
             next.frames = b.frames
             incoming = b
+            staged.addLast(next to b)
+            if (staged.size > 8) staged.removeFirst()
             invalidateState()
             plan(reuse)
             warmFollowing(token, items.indexOf(next))
@@ -844,7 +874,7 @@ internal class EnginePlayer(
     }
 
     private fun restageIfSuperseded(tape: Tape): Boolean {
-        if (committed || armed || !tape.needsCanonicalRestage(analyzer::hasCanonicalTapeSource)) return false
+        if (committed || fading || armed || !tape.needsCanonicalRestage(analyzer::hasCanonicalTapeSource)) return false
         log("STANDBY_SOURCE_CHANGED")
         stage()
         return true
@@ -982,9 +1012,11 @@ internal class EnginePlayer(
      * and again whenever the pair is re-planned or sought in. It only sounds when no planned mix is armed
      * at A's end, so a planned mix always replaces it, and its receipt (FALLBACK_ARMED) is what the
      * player then shows as the mix. Without it the floor was the gapless join: A to its end, then B.
+     * That join is still right for an album played in order: those two songs belong together as recorded.
      */
     private fun armFallback(a: Tape, out: EngineOutput) {
-        if (committed || closed || stopAfterTrack() || incoming == null) return
+        if (committed || fading || closed || stopAfterTrack() || incoming == null) return
+        if (controller.engineRequest(this)?.albumOrder == true) { log("FALLBACK_SKIPPED", "album_order"); return }
         val gen = generation
         val analysis = analyzer.analysisFor(a.id).takeIf { it.isUsable }
         val fade = fallbackFadeFor(analysis, a.frames, out.source, NativeEngine.ringFrames() + 24_000L)
@@ -1132,8 +1164,11 @@ internal class EnginePlayer(
         }
     }
 
-    private fun onEvent(v: LongArray, info: String) {
+    private fun onEvent(v: LongArray, text: String) {
         val name = NAMES[v[0].toInt()]
+        // A boundary names the tape it moved to after a third bar; the rest is the script id and detail.
+        val info = text.split('|').take(2).joinToString("|")
+        val heardIn = text.split('|').getOrNull(2)?.takeIf { it.isNotEmpty() }
         if (v[2] == generation && (name == "SCRIPT_ARMED" || name == "SWAP_REFUSED")) {
             pendingReplan?.takeIf { it.first.transitionPlanV1?.planId == info.substringBefore('|') }?.let { (pair, quality) ->
                 pendingReplan = null
@@ -1191,7 +1226,15 @@ internal class EnginePlayer(
                 }
             }
 
-            "HANDOVER", "GAPLESS_BOUNDARY", "QUEUE_ENDED" -> boundary = v
+            "FALLBACK_STARTED" -> if (v[2] == generation) fading = true
+            "FALLBACK_REFUSED" -> if (v[2] == generation && info.endsWith("no_standby") && incoming != null && !armed) {
+                // The engine moved on to B's deck under a seek that still named the old one (the same song
+                // twice in a row): what stood by is gone. Load it again rather than reach the end with nothing.
+                incoming = null
+                stage()
+            }
+
+            "HANDOVER", "GAPLESS_BOUNDARY", "QUEUE_ENDED" -> { boundary = v; boundaryIn = heardIn }
         }
     }
 
@@ -1239,8 +1282,11 @@ internal class EnginePlayer(
     }
 
     private fun cross(v: LongArray) {
+        val heardIn = boundaryIn
         boundary = null
+        boundaryIn = null
         safetyFade = null
+        fading = false
         seeking?.cancel()
         inPlaceSeeking = false
         seekEpoch++
@@ -1256,7 +1302,24 @@ internal class EnginePlayer(
             invalidateState()
             return
         }
-        val next = nextIndex()
+        if (heardIn != null && heardIn != incoming?.path) {
+            // The queue changed too late to change the mix. The song that is sounding is the current one, and
+            // the edited queue follows it, as [edit] does for a mix it knows is committed.
+            val late = staged.lastOrNull { it.second.path == heardIn }
+            log("LATE_EDIT_LANDED", "heard=${late?.first?.item?.mediaId} expected=${incoming?.id}")
+            if (late != null) {
+                val playing = items.getOrNull(index)
+                if (late.first !== playing) {
+                    items.remove(late.first)
+                    index = items.indexOf(playing).coerceAtLeast(0)
+                    items.add(minOf(index + 1, items.size), late.first)
+                }
+                successor = late.first
+                incoming = late.second
+            }
+        }
+        staged.clear()
+        val next = successor?.let { items.indexOf(it) }?.takeIf { it >= 0 && heardIn != null } ?: nextIndex()
         if (next < 0) {
             targetMs = position()
             state = Player.STATE_ENDED
@@ -1415,6 +1478,11 @@ internal class EnginePlayer(
             since = start
             targetMs = frame / 48L
             committed = false
+            fading = false
+            // Back on A's own deck: a B that was already shown (one song on repeat) is no longer current.
+            presented = null
+            timeline = null
+            shownScriptMs = -1L
             output?.volume = gain * ducking
             syncPlay()
             if (!keptArmed && (armed || anchor != null)) {
@@ -1448,12 +1516,12 @@ internal class EnginePlayer(
             return done()
         }
         positionEvent = Player.DISCONTINUITY_REASON_SEEK
-        val source = if (!skip) null else if (committed) output?.incoming?.takeIf { it >= 0 } ?: entryFrame else entryFrame
+        val source = if (!skip) null else if (sounding()) output?.incoming?.takeIf { it >= 0 } ?: entryFrame else entryFrame
         val reuse = seekAssets?.takeIf {
             mediaItemIndex == index && armed && !committed && boundary == null && terminal == null &&
                 successor != null && successor === items.getOrNull(nextIndex())
         }
-        move(mediaItemIndex, positionMs, skip && committed, source, reuse)
+        move(mediaItemIndex, positionMs, skip && (committed || fading), source, reuse)
         return done()
     }
     override fun handleSetMediaItems(mediaItems: List<MediaItem>, startIndex: Int, startPositionMs: Long): ListenableFuture<*> {
@@ -1464,12 +1532,13 @@ internal class EnginePlayer(
     }
     private fun edit(change: () -> Unit): ListenableFuture<*> {
         val current = items.getOrNull(index)
+        val promised = sounding()
         change()
         val now = items.indexOf(current)
         if (now < 0) move(index, 0, committed) else {
             index = now
             if (successor !== items.getOrNull(nextIndex())) {
-                if (committed) {
+                if (promised) {
                     // Keep an already audible occurrence even if a queue replacement
                     // removed it. New items follow it rather than cutting the mix.
                     successor?.let { item ->
@@ -1556,6 +1625,7 @@ internal class EnginePlayer(
         const val REPLAN_ARM_MARGIN_MS = 5_000L
         // [NativeEngine.live] states.
         const val LIVE_NONE = 0
+        const val LIVE_COMMITTED = 2
         const val LIVE_RUNNING = 3
         const val LIVE_FALLBACK_ARMED = 4
         const val LIVE_FALLBACK_RUNNING = 5
@@ -1572,12 +1642,13 @@ internal class EnginePlayer(
         /** What a transition did (armed/refused/started/handed over/fell to gapless or Exo), for route health. */
         val ROUTE_EVENTS = LOGCAT_EVENTS + setOf(
             "TAKEOVER_SHOWN", "HANDOVER_WITHOUT_PRESENT", "FIRST_IN_AUDIBLE", "UNDERRUN",
-            "GAPLESS_BOUNDARY", "QUEUE_ENDED", "TAPE_STARVED", "EXO_BOUNDARY", "GAPLESS_READY",
+            "GAPLESS_BOUNDARY", "QUEUE_ENDED", "TAPE_STARVED", "EXO_BOUNDARY", "GAPLESS_READY", "LATE_EDIT_LANDED",
             "ENGINE_ATTEMPT_MISSED", "ENGINE_ERROR", "SEEK_REBUILT",
         )
         val SEEK_INVALIDATED_EVENTS = setOf(
             "SCRIPT_COMMITTED", "SCRIPT_STARTED", "FIRST_IN_AUDIBLE", "HANDOVER",
             "SCRIPT_ENDED", "DECK_ROLES_SWAPPED", "GAPLESS_BOUNDARY", "QUEUE_ENDED", "TAPE_STARVED",
+            "FALLBACK_STARTED",
         )
     }
 }

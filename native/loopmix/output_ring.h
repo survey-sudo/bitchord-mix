@@ -26,10 +26,16 @@ class OutputRing {
     const auto slot = first % kFrames;
     auto* dst = pcm_.data() + 2 * slot;
     engine.renderBlock(dst, kBlock, nullptr, source_.data() + slot, incoming_.data() + slot);
+    // The new audio leaves the limiter's delay line [latency] frames after the move. Its fade-in starts
+    // there, not at the move: started at the move it was already 16% up when the first sample arrived,
+    // a faint tick on every seek and skip.
+    const int latency = std::min(engine.limiterLatencyFrames(), fadeFrames_ / 2);
     for (int i = 0; i < kBlock && fadePos_ < fadeFrames_; ++i, ++fadePos_) {
-      const float theta = 1.570796327f * fadePos_ / (fadeFrames_ - 1);
+      constexpr float kHalfPi = 1.570796327f;
+      const float out = std::cos(kHalfPi * fadePos_ / (fadeFrames_ - 1));
+      const float in = std::sin(kHalfPi * std::max(0, fadePos_ - latency) / (fadeFrames_ - 1 - latency));
       for (int ch = 0; ch < 2; ++ch)
-        dst[2*i+ch] = tail_[2*fadePos_+ch] * std::cos(theta) + dst[2*i+ch] * std::sin(theta);
+        dst[2*i+ch] = tail_[2*fadePos_+ch] * out + dst[2*i+ch] * in;
     }
     ready.store(first + kBlock, std::memory_order_release);
     return true;
@@ -64,10 +70,7 @@ class OutputRing {
     engine.drainStopped();
     if (!engine.moveTo(pending_, target_, gain_)) return false;
     const auto head = played.load();
-    fadeFrames_ = int(std::min<int64_t>(skip_ ? kSkip : kSeek, ready.load() - head));
-    if (fadeFrames_ < 2) fadeFrames_ = 0;
-    for (int i = 0; i < fadeFrames_; ++i) std::copy_n(data(head+i), 2, tail_.data()+2*i);
-    fadePos_ = 0;
+    keepTail(head, skip_ ? kSkip : kSeek);
     incomingPosition_ = -1; incomingHistory_.fill(-1);
     position_ = target_; history_.fill(target_);
     played.store(ready.load());
@@ -83,10 +86,7 @@ class OutputRing {
     const int64_t clamped = std::clamp<int64_t>(source, 0, total);
     if (!engine.seekActiveDeck(clamped, gain)) return false;
     const auto head = played.load();
-    fadeFrames_ = int(std::min<int64_t>(kSeek, ready.load() - head));
-    if (fadeFrames_ < 2) fadeFrames_ = 0;
-    for (int i = 0; i < fadeFrames_; ++i) std::copy_n(data(head + i), 2, tail_.data() + 2 * i);
-    fadePos_ = 0;
+    keepTail(head, kSeek);
     incomingPosition_ = -1; incomingHistory_.fill(-1);
     position_ = clamped; history_.fill(clamped);
     played.store(ready.load());
@@ -94,6 +94,16 @@ class OutputRing {
     return true;
   }
  private:
+  // What the speaker would have played next, faded out under the new audio. A second move before the
+  // renderer has produced anything has nothing new to keep: what the listener last heard is still the
+  // tail the first move kept, and dropping it cut the sound dead.
+  void keepTail(int64_t head, int wanted) {
+    const int ahead = int(std::min<int64_t>(wanted, ready.load() - head));
+    if (ahead < 2 && fadePos_ == 0 && fadeFrames_ > 0) return;
+    fadeFrames_ = ahead < 2 ? 0 : ahead;
+    for (int i = 0; i < fadeFrames_; ++i) std::copy_n(data(head + i), 2, tail_.data() + 2 * i);
+    fadePos_ = 0;
+  }
   std::array<float, kFrames * 2> pcm_{};
   std::array<float, kSkip * 2> tail_{};
   std::array<int64_t, kFrames> source_{}, incoming_{};

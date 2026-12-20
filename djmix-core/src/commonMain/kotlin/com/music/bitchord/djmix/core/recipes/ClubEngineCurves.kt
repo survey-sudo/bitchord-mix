@@ -689,8 +689,14 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
             // A low-passed teaser cannot replace the outgoing melody yet. Exchange
             // its owner when the incoming filter opens, not at teaser approach.
             else if (out && move.melodySwap) band(Vc109LaneKind.LR4_HIGH_MID_GAIN, 0.0 to 1f,
-                *ramp(if (muffle) maxOf(melodyStart, strike - beat / 2) else melodyStart,
-                    if (muffle) minOf(release, strike + beat / 2) else minOf(release, melodyStart + beat), 1f, 0f).toTypedArray(),
+                *when {
+                    muffle -> ramp(maxOf(melodyStart, strike - beat / 2), minOf(release, strike + beat / 2), 1f, 0f)
+                    // B only rises to the strike here. Taking A's melody at B's first sound left neither deck
+                    // with one; it changes hands over the last beat instead.
+                    technique == DjTechnique.CLEAN_PHRASE_HANDOVER && strike - melodyStart > beat ->
+                        ramp(strike - beat, strike, 1f, 0f)
+                    else -> ramp(melodyStart, minOf(release, melodyStart + beat), 1f, 0f)
+                }.toTypedArray(),
                 release to 0f)
             else if (out) band(Vc109LaneKind.LR4_HIGH_MID_GAIN, 0.0 to 1f, approach to 1f,
                 early to if (vocal) 1f else .75f,

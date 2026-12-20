@@ -163,6 +163,11 @@ jobs:
                native/loopmix/loop_mix_renderer.cpp native/loopmix/continuous_engine.cpp \
                native/loopmix/fallback_fade_test.cpp -o /tmp/fallback_fade_test_asan
            /tmp/fallback_fade_test_asan
+           echo "--- continuous engine: skips, seeks and queue edits at any moment of a mix (ASan/UBSan) ---"
+           g++ $CXXFLAGS -pthread -I native -I native/third_party \
+               native/loopmix/loop_mix_renderer.cpp native/loopmix/continuous_engine.cpp \
+               native/loopmix/engine_stress_test.cpp -o /tmp/engine_stress_test_asan
+           /tmp/engine_stress_test_asan 200
 
       # B10/B13: fork hooks must survive merges; no allocation/logging on
       # the audio thread.

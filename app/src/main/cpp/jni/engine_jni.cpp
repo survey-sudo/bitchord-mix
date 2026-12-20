@@ -236,6 +236,10 @@ JNIEXPORT jstring JNICALL ENGINE(poll)(JNIEnv* env, jobject, jlong h, jlongArray
                   t.inConsumedEndFrame,t.handoverRenderFrame,
                   m.firstIn,m.takeover,m.outSilent,m.takeoverInSource};
   env->SetLongArrayRegion(values,0,17,data);
-  return env->NewStringUTF((std::string(e.scriptId)+"|"+e.detail).c_str());
+  std::string info = std::string(e.scriptId) + "|" + e.detail;
+  // Which song is sounding now. After a queue edit that came too late it is not the one the player expects.
+  if (e.type == EngineEvent::Type::HANDOVER || e.type == EngineEvent::Type::GAPLESS_BOUNDARY)
+    info += std::string("|") + e.trackInId;
+  return env->NewStringUTF(info.c_str());
 }
 }

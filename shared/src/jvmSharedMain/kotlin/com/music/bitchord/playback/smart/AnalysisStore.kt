@@ -229,12 +229,18 @@ class AnalysisStore(
         // field; [toAnalysis] infers it from full-analysis markers.
         val quality: String = "",
     ) {
-        fun toAnalysis(trackId: String) = TrackAnalysis(
+        fun toAnalysis(trackId: String): TrackAnalysis {
+            // Files written before [SteadyTempo] hold the frame-stepped tempo. Their beats give the exact one.
+            val bpm = SteadyTempo.refine(bpm, headBeats?.beats.orEmpty() + tailBeats?.beats.orEmpty())
+            return analysis(trackId, bpm)
+        }
+
+        private fun analysis(trackId: String, bpm: Double) = TrackAnalysis(
             status = TrackAnalysis.STATUS_READY,
             trackId = trackId,
             duration = duration,
             bpm = bpm,
-            beatInterval = beatInterval,
+            beatInterval = if (bpm == this.bpm) beatInterval else 60.0 / bpm,
             beatConfidence = beatConfidence,
             firstBeat = firstBeat,
             downbeats = downbeats,
@@ -331,7 +337,7 @@ class AnalysisStore(
         val bpm: Double,
         val confidence: Double,
     ) {
-        fun toSide() = BeatSide(beats, downbeats, bpm, confidence)
+        fun toSide() = BeatSide(beats, downbeats, SteadyTempo.refine(bpm, beats), confidence)
 
         companion object {
             fun of(side: BeatSide) = StoredBeats(
