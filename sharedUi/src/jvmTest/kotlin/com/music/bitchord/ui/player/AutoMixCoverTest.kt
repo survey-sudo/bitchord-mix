@@ -89,6 +89,48 @@ class AutoMixCoverTest {
     }
 
     @Test
+    fun nextMixKeepsTheCoverAlreadyRevealedWhenCompletionWasConflated() {
+        val a = cover()
+        val b = cover()
+        val c = cover()
+        val state = AutoMixCoverState({ a }, { generation -> if (generation == 1L) b else c })
+        val held = visual.copy(audioSeconds = 2.9995, artworkProgress = 0.99975f)
+        state.bind(outgoing, null, visual)
+        state.update(held)
+        val oldFrame = assertNotNull(state.framesFor(outgoing))
+        state.bind(incoming, null, held)
+
+        // The producer finished A->B and armed B->C in the same tick. StateFlow
+        // may only deliver the new value. B's own painter was never mounted.
+        val last = QueueEntryIdentity("c", null, 0)
+        val armed = AutoMixVisualState(
+            2L, visual.incoming, AutoMixVisualTrack(last, 2, null),
+            previousArtworkGeneration = 1L,
+        )
+        state.update(armed)
+        assertSame(b, state.framesFor(incoming)?.base)
+        assertEquals(1f, oldFrame.progress(), "a pending draw must not re-expose A")
+        state.update(armed.copy(phase = AutoMixVisualPhase.MIXING))
+        assertSame(b, state.framesFor(incoming)?.base, "the next reveal must start from B")
+        state.bind(outgoing, null, armed)
+        assertNull(state.framesFor(outgoing), "back to A must not reuse B")
+    }
+
+    @Test
+    fun unconnectedOccurrenceDoesNotCarryItsCover() {
+        val cold = cover()
+        val state = AutoMixCoverState({ cold }, { cover() })
+        state.bind(outgoing, null, visual)
+        state.update(visual.copy(audioSeconds = 2.9995, artworkProgress = 0.99975f))
+        state.bind(incoming, null, visual)
+        val other = QueueEntryIdentity("b", "other-occurrence", 0)
+        state.update(AutoMixVisualState(
+            2L, AutoMixVisualTrack(other, 1, null), visual.outgoing, previousArtworkGeneration = 1L,
+        ))
+        assertNull(state.framesFor(incoming))
+    }
+
+    @Test
     fun missingDeadlineOrCancellationCannotStartTheSameGenerationLater() {
         val base = cover()
         var prepared: DecodedAutoMixCover? = null

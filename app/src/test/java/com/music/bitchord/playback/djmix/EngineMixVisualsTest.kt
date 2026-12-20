@@ -3,10 +3,12 @@ package com.music.bitchord.playback.djmix
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
+import com.music.bitchord.data.model.QueueEntryIdentity
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.playback.AutoMixVisualFeed
 import com.music.bitchord.playback.AutoMixVisualPhase
 import com.music.bitchord.playback.AutoMixVisualState
+import com.music.bitchord.playback.AutoMixVisualTrack
 import com.music.bitchord.playback.engine.AutomixScreen
 import com.music.bitchord.playback.engine.EnginePlayer
 import java.lang.reflect.Proxy
@@ -117,10 +119,31 @@ class EngineMixVisualsTest {
         tick(next, 110_070L)
         assertHeldOnB()
         assertFalse(glowing)
+        val firstGeneration = feed.generation
+        val b = feed.incoming.identity
         ShownTrack.report("b", 110_100L)
         tick(next, 110_210L)
         assertEquals(AutoMixVisualPhase.ARMED, feed.phase)
         assertEquals("c", feed.incoming.identity.mediaId)
+        assertTrue("the final A->B sample may be conflated", feed.followsArtwork(firstGeneration, b))
+    }
+
+    @Test fun newArmCannotCarryCancelledArtworkOrTheWrongOccurrence() {
+        fun track(id: String, index: Int, occurrence: Int = 0) =
+            AutoMixVisualTrack(QueueEntryIdentity(id, null, occurrence), index, null)
+        val a = track("a", 0)
+        val b = track("b", 1)
+        val c = track("c", 2)
+        fun settle(cancel: Boolean, nextOutgoing: AutoMixVisualTrack) {
+            val generation = AutoMixVisualFeed.arm(a, b)
+            AutoMixVisualFeed.start(generation, 0.0)
+            AutoMixVisualFeed.swap(generation, 0.0, 5.0)
+            if (cancel) AutoMixVisualFeed.cancel(generation) else AutoMixVisualFeed.complete(generation)
+            AutoMixVisualFeed.arm(nextOutgoing, c)
+            assertEquals(null, feed.previousArtworkGeneration)
+        }
+        settle(cancel = true, nextOutgoing = b)
+        settle(cancel = false, nextOutgoing = track("b", 1, occurrence = 1))
     }
 
     @Test fun goingBackToTheOldTrackDuringTheHoldCancels() {

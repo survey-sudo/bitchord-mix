@@ -64,6 +64,7 @@ private class AmbientArtworkHistory {
     var direct: Pair<Long, QueueEntryIdentity>? = null
     var lastEntry: QueueEntryIdentity? = null
     var mixingGeneration: Long? = null
+    var mixingPrepared: PreparedAutoMixAmbient? = null
     var closedGeneration: Long? = null
 
     fun note(entry: QueueEntryIdentity, url: String) {
@@ -107,6 +108,18 @@ internal fun directAutoMixAmbientSelection(
     return previous?.takeIf { it.second == entry }
 }
 
+/** Reuse the decoded backdrop of the same occurrence when the new mix subsumes COMPLETED. */
+internal fun continuedArtworkAmbient(
+    visual: AutoMixVisualState?,
+    entry: QueueEntryIdentity?,
+    resolvedUrl: String?,
+    gate: AutoMixArtworkGate,
+    prepared: PreparedAutoMixAmbient?,
+): PreparedAutoMixAmbient? = prepared?.takeIf {
+    entry != null && gate.allows(it.generation) && visual?.followsArtwork(it.generation, entry) == true &&
+        (resolvedUrl == null || resolvedUrl == it.resolvedUrl)
+}
+
 /** Only lifecycle boundaries invalidate composition; the audio sample itself is read in drawing. */
 @Composable
 internal fun rememberAutoMixAmbient(entry: QueueEntryIdentity?, resolvedUrl: String?, gate: AutoMixArtworkGate): AutoMixAmbient {
@@ -147,6 +160,7 @@ internal fun rememberAutoMixAmbient(entry: QueueEntryIdentity?, resolvedUrl: Str
                 val observed = sample.value
                 val live = feed.value
                 when {
+                    live?.followsArtwork(visual.generation, visual.incoming.identity) == true -> 1f
                     live == null || live.generation != visual.generation -> 0f
                     live.phase == AutoMixVisualPhase.CANCELLED ->
                         if (currentEntry.value == visual.incoming.identity) 1f else 0f
@@ -170,13 +184,25 @@ internal fun rememberAutoMixAmbient(entry: QueueEntryIdentity?, resolvedUrl: Str
         direct == null && ambient.settled?.let { gate.allows(it.first) } == true &&
             owner == entry && (preparedUrl == null || resolvedUrl == null || preparedUrl == resolvedUrl)
     }?.second
-    val settled = if (stage != null && entry != null && (cancelled || promoted)) {
-        AutoMixAmbient(settled = stage.generation to entry, incoming = target, cancelled = cancelled)
-    } else retained
+    val continued = continuedArtworkAmbient(visual, entry, resolvedUrl, gate, history.mixingPrepared)
+    val settled = when {
+        stage != null && entry != null && (cancelled || promoted) ->
+            AutoMixAmbient(settled = stage.generation to entry, incoming = target, cancelled = cancelled)
+        entry != null && continued != null ->
+            AutoMixAmbient(settled = continued.generation to entry, incoming = continued)
+        else -> retained
+    }
     SideEffect {
         history.direct = direct
         history.lastEntry = entry
-        if (holdsPair && (outgoing || incoming)) history.mixingGeneration = stage.generation
+        if (holdsPair && (outgoing || incoming)) {
+            history.mixingGeneration = stage.generation
+            if (prepared != null || history.mixingPrepared?.generation != stage.generation) {
+                history.mixingPrepared = prepared
+            }
+        } else if (continued == null) {
+            history.mixingPrepared = null
+        }
         // The feed can retain a terminal sample across ordinary queue navigation. Consume it
         // once, rather than treating a later visit to either occurrence as part of that mix.
         if (promoted || stage?.phase == AutoMixVisualPhase.COMPLETED ||

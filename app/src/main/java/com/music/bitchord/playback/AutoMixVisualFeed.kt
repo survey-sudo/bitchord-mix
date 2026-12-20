@@ -15,7 +15,14 @@ internal object AutoMixVisualFeed {
     fun arm(outgoing: AutoMixVisualTrack, incoming: AutoMixVisualTrack): Long {
         val id = ++generation
         armedAtMs = SystemClock.elapsedRealtime()
-        mutableState.value = AutoMixVisualState(id, outgoing, incoming)
+        // Settling A->B and arming B->C can happen within one tick; a collector
+        // of StateFlow need not see COMPLETED. Carry the settled occurrence,
+        // not the prior visual run or its progress, into the next snapshot.
+        val previous = mutableState.value?.takeIf {
+            it.phase == AutoMixVisualPhase.COMPLETED && it.artworkWindow != null &&
+                it.incoming.identity == outgoing.identity
+        }
+        mutableState.value = AutoMixVisualState(id, outgoing, incoming, previousArtworkGeneration = previous?.generation)
         return id
     }
 
