@@ -168,6 +168,12 @@ std::unique_ptr<Renderer> makeCrossfadeRenderer(const StereoTrack& outTrack,
     deck.runOn = true;
     deck.level = 1.0f;
     deck.stopAt = d == 0 ? overlapSec : 1e9;
+    if (d == 0) {
+      // vc108 extended flanger lanes: same path in probe and continuous playback.
+      deck.flangerLaneWet = {{0, overlapSec * .25, overlapSec * .75, overlapSec}, {0, .25f, .45f, 0}};
+      deck.flangerFeedback = {{0, overlapSec}, {.45f, .72f}};
+      deck.flangerLfoPeriod = {{0, overlapSec * .5, overlapSec}, {4.0f, 4.0f, 2.0f}};
+    }
     constexpr int kSteps = 32;
     deck.gain.times.reserve(kSteps + 1);
     deck.gain.values.reserve(kSteps + 1);

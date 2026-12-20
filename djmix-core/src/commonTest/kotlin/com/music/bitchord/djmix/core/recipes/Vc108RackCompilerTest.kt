@@ -14,6 +14,7 @@ import com.music.bitchord.djmix.core.contracts.StemRegionRef
 import com.music.bitchord.djmix.core.contracts.TempoGlideCurve
 import com.music.bitchord.djmix.core.contracts.TransitionScriptV1
 import com.music.bitchord.djmix.core.contracts.Vc108Choreography
+import com.music.bitchord.djmix.core.contracts.Vc109AutomationLane
 import com.music.bitchord.djmix.core.contracts.Vc109LaneKind
 import com.music.bitchord.djmix.core.planner.TempoBridgePlanner
 import kotlin.math.roundToLong
@@ -22,6 +23,7 @@ import kotlin.math.abs
 import kotlin.math.sin
 import com.music.bitchord.djmix.core.contracts.InstrumentalBedCarry
 import com.music.bitchord.djmix.core.contracts.FxCapability
+import kotlinx.serialization.json.Json
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -852,5 +854,42 @@ class Vc108RackCompilerTest {
             val roll = assertNotNull(ClubEngineCurves(plan, assertNotNull(plan.choreography)).loopFx())
             assertEquals(technique == DjTechnique.LOOP_ROLL_DROP_SLAM, roll.stopOnDownbeat, technique.name)
         }
+    }
+
+    @Test fun flangerLanesSerializeWithNativeIdsAndBoundedValues() {
+        assertEquals(listOf(27, 28, 29), listOf(Vc109LaneKind.FLANGER_LANE_WET, Vc109LaneKind.FLANGER_LANE_FEEDBACK,
+            Vc109LaneKind.FLANGER_LANE_PERIOD).map { it.nativeId })
+        val fixture = CanonicalFixture()
+        val recipe = assertNotNull(RecipeRegistry.builtIn("C5"))
+        val base = fixture.plan(recipe, DjLevel.FESTIVAL)
+        val flangerLanes = listOf(
+            Vc109AutomationLane(Vc109LaneKind.FLANGER_LANE_WET, listOf(0.0, 1.0, 2.0), listOf(0f, 0.55f, 0f)),
+            Vc109AutomationLane(Vc109LaneKind.FLANGER_LANE_FEEDBACK, listOf(0.0, 2.0), listOf(0.45f, 0.72f)),
+            Vc109AutomationLane(Vc109LaneKind.FLANGER_LANE_PERIOD, listOf(0.0, 1.0, 2.0), listOf(4f, 4f, 2f)),
+        )
+        val plan = base.copy(recipeParams = base.recipeParams + ("clubEngine" to 1.0),
+            choreography = Vc108Choreography(DjTechnique.LOOP_EXTEND_RIDE, bassSwap = true, flangerLanes = flangerLanes))
+        val geometry = RecipeInterpreter.freezeVc108DeckRates(plan, fixture.geometry, fixture.sr)
+        val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(RecipeInterpreter.compileFrozen(recipe, plan, geometry,
+            fixture.region(DeckTarget.OUT, geometry), fixture.region(DeckTarget.IN, geometry))).value
+        val rack = assertNotNull(script.vc108Rack)
+        assertEquals(listOf(27, 28, 29), rack.outgoing.lanes.filter { it.kind.name.startsWith("FLANGER_LANE_") }.map { it.kind.nativeId })
+        val withFlanger = script
+        assertIs<MixOutcome.Ok<TransitionScriptV1>>(ScriptExecutionGuard.validateFrozen(withFlanger, plan))
+        val json = Json { encodeDefaults = true }
+        val encoded = json.encodeToString(TransitionScriptV1.serializer(), withFlanger)
+        assertTrue(encoded.contains("FLANGER_LANE_WET") && encoded.contains("FLANGER_LANE_FEEDBACK") &&
+            encoded.contains("FLANGER_LANE_PERIOD"))
+        val decoded = json.decodeFromString(TransitionScriptV1.serializer(), encoded)
+        val lanes = assertNotNull(decoded.vc108Rack).outgoing.lanes.filter { it.kind.name.startsWith("FLANGER_LANE_") }
+        assertEquals(listOf(27, 28, 29), lanes.map { it.kind.nativeId })
+        val bad = withFlanger.copy(vc108Rack = rack.copy(outgoing = rack.outgoing.copy(lanes = rack.outgoing.lanes +
+            Vc109AutomationLane(Vc109LaneKind.FLANGER_LANE_FEEDBACK, listOf(0.0, 2.0), listOf(0.45f, 0.73f)))))
+        val refused = assertIs<MixOutcome.Refused>(ScriptExecutionGuard.validateFrozen(bad, plan))
+        assertEquals("clubengine_automation_values", refused.detail)
+        val badWet = withFlanger.copy(vc108Rack = rack.copy(outgoing = rack.outgoing.copy(lanes = rack.outgoing.lanes +
+            Vc109AutomationLane(Vc109LaneKind.FLANGER_LANE_WET, listOf(0.0, 2.0), listOf(0.1f, 0f)))))
+        assertEquals("clubengine_automation_values",
+            assertIs<MixOutcome.Refused>(ScriptExecutionGuard.validateFrozen(badWet, plan)).detail)
     }
 }

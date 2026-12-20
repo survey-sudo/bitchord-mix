@@ -313,12 +313,20 @@ object ScriptExecutionGuard {
                 config.riserStartFrame !in 0..config.riserEndFrame || config.riserEndFrame > deck.stopAtMixSec * sampleRate + 1 ||
                 config.lanes.map { it.kind }.distinct().size != config.lanes.size || config.lanes.any { lane ->
                     lane.timesSec.isEmpty() || lane.timesSec.size != lane.values.size ||
-                        (lane.kind == com.music.bitchord.djmix.core.contracts.Vc109LaneKind.ENERGY_GAIN &&
+                        (lane.kind == Vc109LaneKind.ENERGY_GAIN &&
                             (config !== rack.outgoing || lane.values.any { it < .125f })) ||
+                        (lane.kind == Vc109LaneKind.FLANGER_LANE_WET &&
+                            (lane.values.first() > .02f || lane.values.last() > .02f)) ||
                         lane.timesSec.any { it !in 0.0..if (lane.kind == com.music.bitchord.djmix.core.contracts.Vc109LaneKind.ENERGY_GAIN)
                             maxOf(geometry.out.stopAtMixSec, geometry.inbound.stopAtMixSec) else deck.stopAtMixSec } ||
                         lane.timesSec.zipWithNext().any { (first, second) -> first >= second } ||
-                        lane.values.any { it !in 0f..4f }
+                        lane.values.any { value -> when (lane.kind) {
+                            Vc109LaneKind.FLANGER_LANE_WET -> value !in 0f..Vc109LaneKind.FLANGER_MAX_WET
+                            Vc109LaneKind.FLANGER_LANE_FEEDBACK -> value !in 0f..Vc109LaneKind.FLANGER_MAX_FEEDBACK
+                            Vc109LaneKind.FLANGER_LANE_PERIOD ->
+                                value !in Vc109LaneKind.FLANGER_MIN_PERIOD_SEC..Vc109LaneKind.FLANGER_MAX_PERIOD_SEC
+                            else -> value !in 0f..4f
+                        } }
                 }
             ) return choreography("clubengine_automation_values")
             config.tempoRamp?.let { ramp ->

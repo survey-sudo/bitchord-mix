@@ -931,7 +931,7 @@ object RecipeInterpreter {
                 riserEndFrame = if (tension && curves != null) frame(curves.riserEnd) else 0,
                 riserImpactEnabled = tension,
                 riserImpactFrame = if (tension) frame(swapSec) else -1,
-                lanes = curves?.rackLanes(DeckTarget.OUT).orEmpty() +
+                lanes = curves?.rackLanes(DeckTarget.OUT).orEmpty() + move.flangerLanes +
                     listOfNotNull(energyGainLane(move.energyGain, geometry.handoverMixSec),
                         vocalForegroundLane(move.vocalForeground, DeckTarget.OUT, releaseSec)),
             ),

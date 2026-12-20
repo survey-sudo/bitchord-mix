@@ -7,6 +7,7 @@
 #include <ctime>
 #include <new>
 
+namespace lm = bitchord::loopmix;
 using namespace bitchord::loopmix::vc108;
 using bitchord::loopmix::Renderer;
 using bitchord::loopmix::Vc108RackSettings;
@@ -1683,6 +1684,178 @@ void benchmark(int rate) {
 
 }  // namespace
 
+// vc108 rack flanger lanes: bypass, full-scale feedback bound, continuous LFO phase,
+// comb notch spacing, zero allocations and per-1024-frame cost.
+void flangerLanes(int rate) {
+  using lm::Flanger;
+  const double sr = double(rate);
+  {
+    Flanger f;
+    f.setupLane(rate);
+    assert(f.enabled && f.extended);
+    assert(int(f.left.size()) == lm::kFlangerLaneBufferSamples);
+    assert(int(f.right.size()) == lm::kFlangerLaneBufferSamples);
+    assert(std::fabs(f.centerDelaySec - 0.00365) < 1e-9);
+    assert(std::fabs(double(f.depthSeconds) - 0.0057) < 1e-6);
+    assert(std::fabs(f.stereoOffsetDeg - 45.f) < 1e-6f);
+    float l = 0, r = 0;
+    for (int i = 0; i < 20000; ++i) f.applyLane(.1f, .1f, 5.f, 5.f, 1000.0, l, r, sr);
+    assert(f.smoothedWet <= lm::kFlangerMaxWet + 1e-5f);
+    assert(f.smoothedFeedback <= lm::kFlangerMaxFeedback + 1e-5f);
+    assert(f.smoothedPeriod <= lm::kFlangerMaxPeriodSec + 1e-3);
+  }
+
+  const auto renderDeck = [&](bool lanes, bool zeroWet, bool& enabled) {
+    Renderer renderer(rate);
+    setStraightDeck(renderer, 0, 3);
+    auto& deck = renderer.deck(0);
+    for (int frame = 0; frame < int(deck.left.size()); ++frame) {
+      deck.left[frame] = sine(frame, 110, rate, .25f) + sine(frame, 440, rate, .2f) + sine(frame, 2300, rate, .1f);
+      deck.right[frame] = .8f * deck.left[frame] + sine(frame, 730, rate, .12f);
+    }
+    Vc108RackSettings config;
+    config.unified = true;
+    config.beatSec = .5;
+    config.handoverFrame = 2 * rate;
+    assert(renderer.setVc108Rack(config));
+    if (lanes) {
+      deck.flangerLaneWet = zeroWet ? bitchord::loopmix::Envelope{{0, 2.0}, {0.f, 0.f}}
+          : bitchord::loopmix::Envelope{{0, .4, 1.0, 1.6, 2.0}, {0, 0, .45f, .35f, 0}};
+      deck.flangerFeedback = {{0, 2.0}, {.45f, .72f}};
+      deck.flangerLfoPeriod = {{0, 1.0, 2.0}, {2.0f, 2.0f, 1.0f}};
+    }
+    renderer.prepare();
+    enabled = deck.flanger.enabled;
+    assert(deck.flanger.extended == enabled);
+    return render(renderer, 2 * rate);
+  };
+  bool bypassEnabled = true, zeroEnabled = true;
+  const auto bypass = renderDeck(false, false, bypassEnabled);
+  const auto zeroWet = renderDeck(true, true, zeroEnabled);
+  assert(!bypassEnabled && zeroEnabled);
+  assert(bypass == zeroWet);
+
+  // Full-scale input at the feedback ceiling: finite and bounded, with tanh in the feedback path.
+  {
+    Flanger f;
+    f.setupLane(rate);
+    float maxWet = 0, maxOut = 0;
+    for (int i = 0; i < 2 * rate; ++i) {
+      const float inL = (i & 1) ? 1.f : -1.f;
+      const float inR = -inL;
+      float wl = 0, wr = 0;
+      f.applyLane(inL, inR, lm::kFlangerMaxWet, lm::kFlangerMaxFeedback, .5, wl, wr, sr);
+      assert(std::isfinite(wl) && std::isfinite(wr));
+      maxWet = std::max({maxWet, std::abs(wl), std::abs(wr)});
+      maxOut = std::max({maxOut, std::abs(inL + wl), std::abs(inR + wr)});
+    }
+    assert(std::isfinite(maxWet) && std::isfinite(maxOut));
+    assert(maxWet <= 1.3f && maxOut <= 2.3f);
+    std::printf("%d Hz flanger feedback %.2f full-scale: max wet %.5f, max out %.5f\n",
+        rate, double(lm::kFlangerMaxFeedback), maxWet, maxOut);
+  }
+
+  // Changing the LFO period from 4 bars to 2 bars must not step the phase or waveform.
+  {
+    Flanger f;
+    f.setupLane(rate);
+    const double changeAt = 1.0;
+    double maxPre = 0, maxPost = 0;
+    float prev = 0;
+    for (int i = 0; i < 2 * rate; ++i) {
+      const double t = double(i) / sr;
+      const float input = sine(i, 110, rate, .4f);
+      float wl = 0, wr = 0;
+      f.applyLane(input, input, .55f, .72f, t < changeAt ? 8.0 : 4.0, wl, wr, sr);
+      if (i > 0) {
+        const double delta = std::abs(double(wl) - double(prev));
+        if (t > changeAt - .2 && t < changeAt) maxPre = std::max(maxPre, delta);
+        if (t >= changeAt && t < changeAt + .2) maxPost = std::max(maxPost, delta);
+      }
+      prev = wl;
+    }
+    assert(maxPre > 0 && maxPost < 1.6 * maxPre + 1e-3);
+    std::printf("%d Hz flanger period 4->2 bars max step before %.6f after %.6f\n", rate, maxPre, maxPost);
+  }
+
+  // Notch spacing of dry + wet delayed comb equals 1 / delay.
+  {
+    const double d = 0.00365;
+    const double expectedSpacing = 1.0 / d;
+    std::vector<double> notches, gains;
+    const int settle = rate / 20, measure = rate / 10;
+    for (int hz = 400; hz <= 2000; ++hz) {
+      Flanger f;
+      f.setupLane(rate);
+      f.depthSeconds = 0.f;
+      f.wetHpf.bypass();
+      double inPower = 0, outPower = 0;
+      for (int i = 0; i < settle + measure; ++i) {
+        const float input = sine(i, float(hz), rate, .2f);
+        float wl = 0, wr = 0;
+        f.applyLane(input, input, .55f, 0.f, 30.0, wl, wr, sr);
+        if (i >= settle) {
+          inPower += double(input) * input;
+          const double out = double(input) + wl;
+          outPower += out * out;
+        }
+      }
+      gains.push_back(std::sqrt(outPower / inPower));
+    }
+    for (size_t k = 1; k + 1 < gains.size(); ++k) {
+      if (gains[k] < gains[k - 1] && gains[k] <= gains[k + 1] && gains[k] < 0.80) {
+        notches.push_back(400.0 + double(k));
+      }
+    }
+    assert(notches.size() >= 4);
+    for (size_t k = 1; k < notches.size(); ++k) {
+      const double spacing = notches[k] - notches[k - 1];
+      assert(std::fabs(spacing - expectedSpacing) < expectedSpacing * .03);
+    }
+    std::printf("%d Hz flanger notch spacing %.2f Hz (expected %.2f Hz), %zu notches\n",
+        rate, notches.size() > 1 ? notches[1] - notches[0] : 0.0, expectedSpacing, notches.size());
+  }
+
+  // Extended lanes in the renderer: zero audio-thread allocations and cost per 1024 frames.
+  {
+    const auto run = [&](bool lanes) {
+      Renderer renderer(rate);
+      setStraightDeck(renderer, 0, 4);
+      auto& deck = renderer.deck(0);
+      for (int frame = 0; frame < int(deck.left.size()); ++frame) {
+        deck.left[frame] = sine(frame, 110, rate, .2f) + sine(frame, 880, rate, .15f);
+        deck.right[frame] = deck.left[frame];
+      }
+      Vc108RackSettings config;
+      config.unified = true;
+      config.beatSec = .5;
+      config.handoverFrame = 3 * rate;
+      assert(renderer.setVc108Rack(config));
+      if (lanes) {
+        deck.flangerLaneWet = {{0, .5, 1.0, 1.5, 2.0, 2.5}, {0, .2f, .5f, .55f, .4f, 0}};
+        deck.flangerFeedback = {{0, 2.5}, {.45f, .72f}};
+        deck.flangerLfoPeriod = {{0, 1.5, 2.5}, {2.0f, 2.0f, 1.0f}};
+      }
+      renderer.prepare();
+      constexpr int frames = 1024, blocks = 120;
+      std::array<float, 2 * frames> pcm{};
+      int64_t now = renderer.firstFrame();
+      for (int warm = 0; warm < 16; ++warm, now += frames) renderer.render(now, pcm.data(), frames);
+      allocations = 0;
+      countAllocations = true;
+      const auto started = std::chrono::steady_clock::now();
+      for (int block = 0; block < blocks; ++block, now += frames) renderer.render(now, pcm.data(), frames);
+      const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+      countAllocations = false;
+      assert(allocations == 0);
+      return ms / blocks;
+    };
+    const double bypassMs = run(false);
+    const double activeMs = run(true);
+    std::printf("%d Hz flanger lanes per 1024 frames: bypass %.6f ms, active %.6f ms\n", rate, bypassMs, activeMs);
+  }
+}
+
 // One crossover split between the decks: A keeps the low tone, B takes the high one. With both faders open the
 // level must not move when B joins, because nothing is heard twice.
 void splitSpectrumKeepsLevel(int rate) {
@@ -1731,6 +1904,7 @@ int main() {
     hall(rate);
     unmask(rate);
     limiter(rate);
+    flangerLanes(rate);
     splitSpectrumKeepsLevel(rate);
     limiterIndependentPeak(rate);
     gracefulLoopCarry(rate, false);

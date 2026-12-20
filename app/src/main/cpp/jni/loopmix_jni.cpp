@@ -132,13 +132,21 @@ Java_com_music_bitchord_playback_loopmix_LoopMixRenderer_nativeSetEnvelope(
     env->GetFloatArrayRegion(values, 0, points, curveValues.data());
     if (env->ExceptionCheck()) return;
   }
-  if (kind >= bitchord::loopmix::LR4_LOW_GAIN && kind <= bitchord::loopmix::VOCAL_FOREGROUND) {
+  if (kind >= bitchord::loopmix::LR4_LOW_GAIN && kind <= bitchord::loopmix::FLANGER_LANE_PERIOD) {
     const float maximum = kind == bitchord::loopmix::HARMONIC_RISER_LEVEL ||
-        kind == bitchord::loopmix::VOCAL_FOREGROUND ? 1.f : 4.f;
+        kind == bitchord::loopmix::VOCAL_FOREGROUND ? 1.f
+        : kind == bitchord::loopmix::FLANGER_LANE_WET ? bitchord::loopmix::kFlangerMaxWet
+        : kind == bitchord::loopmix::FLANGER_LANE_FEEDBACK ? bitchord::loopmix::kFlangerMaxFeedback
+        : kind == bitchord::loopmix::FLANGER_LANE_PERIOD
+            ? static_cast<float>(bitchord::loopmix::kFlangerMaxPeriodSec) : 4.f;
+    const float minimum = kind == bitchord::loopmix::FLANGER_LANE_PERIOD
+        ? static_cast<float>(bitchord::loopmix::kFlangerMinPeriodSec) : 0.f;
     if (env->GetArrayLength(times) != env->GetArrayLength(values) ||
         !std::is_sorted(curveTimes.begin(), curveTimes.end()) ||
         !std::all_of(curveTimes.begin(), curveTimes.end(), [](double value) { return std::isfinite(value); }) ||
-        !std::all_of(curveValues.begin(), curveValues.end(), [maximum](float value) { return value >= 0.f && value <= maximum; })) return;
+        !std::all_of(curveValues.begin(), curveValues.end(), [minimum, maximum](float value) {
+          return value >= minimum && value <= maximum;
+        })) return;
   }
   envelope->times.swap(curveTimes);
   envelope->values.swap(curveValues);

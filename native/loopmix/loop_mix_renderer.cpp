@@ -405,10 +405,13 @@ void Flanger::setup(double sampleRate, double lfoHzIn, double depthSecondsIn,
 void Flanger::setupEx(double sampleRate, double lfoHzIn, double depthSecondsIn, float feedbackGain,
                       float wetGain, float stereoOffsetDegIn, bool throughZeroIn) {
   enabled = false;
+  extended = false;
   left.clear();
   right.clear();
   pos = 0;
   dampL = dampR = 0.f;
+  phase = 0.0;
+  smoothInit = false;
   wetHpf.reset();
   if (!(sampleRate > 0) || !(lfoHzIn > 0) || !(depthSecondsIn >= 0.0002) || !(wetGain > 0.f)) return;
   centerDelaySec = 0.0025;
@@ -428,8 +431,84 @@ void Flanger::setupEx(double sampleRate, double lfoHzIn, double depthSecondsIn, 
   enabled = true;
 }
 
+void Flanger::setupLane(double sampleRate) {
+  enabled = false;
+  extended = true;
+  left.assign(kFlangerLaneBufferSamples, 0.f);
+  right.assign(kFlangerLaneBufferSamples, 0.f);
+  pos = 0;
+  dampL = dampR = 0.f;
+  wetHpf.reset();
+  phase = 0.0;
+  smoothedPeriod = 4.0;
+  smoothedWet = smoothedFeedback = 0.f;
+  smoothInit = false;
+  centerDelaySec = 0.00365;
+  depthSeconds = 0.0057f;
+  stereoOffsetDeg = 45.f;
+  throughZero = false;
+  if (!(sampleRate > 0)) return;
+  wetHpf.highPass(sampleRate, 250.0, kWetHpfQ);
+  wetHpf.reset();
+  dampA = float(1.0 - std::exp(-2.0 * kPi * 10000.0 / sampleRate));
+  enabled = true;
+}
+
 void Flanger::apply(float inL, float inR, float& wetL, float& wetR, double frameTimeSec, double sampleRate) {
   applyEnv(inL, inR, 1.f, wetL, wetR, frameTimeSec, sampleRate);
+}
+
+void Flanger::applyLane(float inL, float inR, float wetLane, float feedbackLane, double periodSec,
+                        float& wetL, float& wetR, double sampleRate) {
+  wetL = 0.f;
+  wetR = 0.f;
+  if (!enabled || !extended || left.empty() || !(sampleRate > 0)) return;
+  const int size = int(left.size());
+  const float wetTarget = std::isfinite(wetLane) ? std::clamp(wetLane, 0.f, kFlangerMaxWet) : 0.f;
+  const float feedbackTarget = std::isfinite(feedbackLane)
+      ? std::clamp(feedbackLane, -kFlangerMaxFeedback, kFlangerMaxFeedback) : 0.f;
+  const double periodTarget = std::isfinite(periodSec)
+      ? std::clamp(periodSec, kFlangerMinPeriodSec, kFlangerMaxPeriodSec) : 4.0;
+  const float smoothA = float(1.0 - std::exp(-1.0 / (0.004 * sampleRate)));
+  if (!smoothInit) {
+    smoothedWet = wetTarget;
+    smoothedFeedback = feedbackTarget;
+    smoothedPeriod = periodTarget;
+    smoothInit = true;
+  } else {
+    smoothedWet = v2::flushTiny(smoothedWet + smoothA * (wetTarget - smoothedWet));
+    smoothedFeedback = v2::flushTiny(smoothedFeedback + smoothA * (feedbackTarget - smoothedFeedback));
+    smoothedPeriod = v2::flushTiny(smoothedPeriod + smoothA * (periodTarget - smoothedPeriod));
+  }
+  const double phaseL = phase;
+  const double phaseR = phaseL + double(stereoOffsetDeg) * (kPi / 180.0);
+  const double halfSweep = 0.5 * double(depthSeconds);
+  auto readTap = [&](const std::vector<float>& buf, double delaySmp) -> float {
+    double fpos = std::fmod(double(pos) - std::clamp(delaySmp, 1.0, double(size - 2)), double(size));
+    if (fpos < 0.0) fpos += double(size);
+    const int i0 = int(fpos);
+    const int i1 = (i0 + 1) % size;
+    const float frac = float(fpos - double(i0));
+    return buf[i0] * (1.f - frac) + buf[i1] * frac;
+  };
+  const float rawL = readTap(left, (centerDelaySec + halfSweep * std::sin(phaseL)) * sampleRate);
+  const float rawR = readTap(right, (centerDelaySec + halfSweep * std::sin(phaseR)) * sampleRate);
+  const float a = dampA > 0.f ? dampA : float(1.0 - std::exp(-2.0 * kPi * 10000.0 / sampleRate));
+  dampL = v2::flushTiny(dampL + a * (rawL - dampL));
+  dampR = v2::flushTiny(dampR + a * (rawR - dampR));
+  const float fbL = std::tanh(v2::flushTiny(dampL * smoothedFeedback));
+  const float fbR = std::tanh(v2::flushTiny(dampR * smoothedFeedback));
+  const float hpInL = wetHpf.tick(0, inL);
+  const float hpInR = wetHpf.tick(1, inR);
+  left[pos] = v2::flushTiny(hpInL + fbL);
+  right[pos] = v2::flushTiny(hpInR + fbR);
+  pos++;
+  if (pos >= size) pos = 0;
+  // Advance phase from the smoothed period so a 4-bar -> 2-bar change never jumps the LFO.
+  phase += 2.0 * kPi / (smoothedPeriod * sampleRate);
+  if (phase >= 2.0 * kPi) phase -= 2.0 * kPi;
+  wetL = v2::flushTiny(rawL * smoothedWet);
+  wetR = v2::flushTiny(rawR * smoothedWet);
 }
 
 void Flanger::applyEnv(float inL, float inR, float wetMul, float& wetL, float& wetR, double frameTimeSec, double sampleRate) {
@@ -985,6 +1064,13 @@ void Renderer::prepareVc108() {
     }
     if (config.echoReturn > 0) fx.echo.prepare(sampleRate_, vc108BeatSec_ * config.echoBeats);
     if (config.hallReturn > 0) fx.hall.prepare(sampleRate_);
+    const bool hasFlangerLanes = !deck.flangerLaneWet.empty() || !deck.flangerFeedback.empty() ||
+        !deck.flangerLfoPeriod.empty();
+    if (hasFlangerLanes) deck.flanger.setupLane(sampleRate_);
+    else if (deck.flanger.extended) {
+      deck.flanger.enabled = false;
+      deck.flanger.extended = false;
+    }
   }
   vc108Kick_.prepare(sampleRate_, 150, vc108::Biquad::Low);
   vc108Presence_.prepare(sampleRate_, 2200, vc108::Biquad::Band, .7);
@@ -1147,6 +1233,10 @@ void Renderer::prepare() {
     std::fill(deck.flanger.right.begin(), deck.flanger.right.end(), 0.f);
     deck.flanger.pos = 0;
     deck.flanger.dampL = deck.flanger.dampR = 0.f;
+    deck.flanger.phase = 0.0;
+    deck.flanger.smoothedPeriod = 4.0;
+    deck.flanger.smoothedWet = deck.flanger.smoothedFeedback = 0.f;
+    deck.flanger.smoothInit = false;
     deck.flanger.wetHpf.reset();
     deck.echo.wetHpf.reset();
     if (probeActive_) {
@@ -2562,9 +2652,16 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
       }
       float flangeL = 0.f, flangeR = 0.f;
       if (deck.flanger.enabled) {
-        float wetMul = 1.f;
-        if (!deck.flangerWet.empty()) wetMul = deck.flangerWet.at(tMix);
-        deck.flanger.applyEnv(l, r, wetMul, flangeL, flangeR, tMix, sr);
+        if (deck.flanger.extended) {
+          const float wetLane = deck.flangerLaneWet.empty() ? 0.f : deck.flangerLaneWet.at(tMix);
+          const float feedbackLane = deck.flangerFeedback.empty() ? 0.f : deck.flangerFeedback.at(tMix);
+          const double periodLane = deck.flangerLfoPeriod.empty() ? 4.0 : double(deck.flangerLfoPeriod.at(tMix));
+          deck.flanger.applyLane(l, r, wetLane, feedbackLane, periodLane, flangeL, flangeR, sr);
+        } else {
+          float wetMul = 1.f;
+          if (!deck.flangerWet.empty()) wetMul = deck.flangerWet.at(tMix);
+          deck.flanger.applyEnv(l, r, wetMul, flangeL, flangeR, tMix, sr);
+        }
       }
       if (vc108Active_ || probeActive_) {
         auto& sample = vc108Deck_[index][n];

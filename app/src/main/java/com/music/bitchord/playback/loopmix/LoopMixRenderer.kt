@@ -552,11 +552,20 @@ class LoopMixRenderer internal constructor(
             val decks = listOf(rack.outgoing, rack.incoming)
             if (decks.any { deck ->
                     deck.lanes.map { it.kind }.distinct().size != deck.lanes.size || deck.lanes.any { lane ->
-                        val maximum = if (lane.kind == Vc109LaneKind.HARMONIC_RISER_LEVEL) 1f else 4f
+                        val validValues = when (lane.kind) {
+                            Vc109LaneKind.FLANGER_LANE_WET -> lane.values.all { it in 0f..Vc109LaneKind.FLANGER_MAX_WET }
+                            Vc109LaneKind.FLANGER_LANE_FEEDBACK -> lane.values.all { it in 0f..Vc109LaneKind.FLANGER_MAX_FEEDBACK }
+                            Vc109LaneKind.FLANGER_LANE_PERIOD -> lane.values.all {
+                                it in Vc109LaneKind.FLANGER_MIN_PERIOD_SEC..Vc109LaneKind.FLANGER_MAX_PERIOD_SEC
+                            }
+                            Vc109LaneKind.HARMONIC_RISER_LEVEL, Vc109LaneKind.VOCAL_FOREGROUND ->
+                                lane.values.all { it in 0f..1f }
+                            else -> lane.values.all { it in 0f..4f }
+                        }
                         lane.timesSec.isEmpty() || lane.timesSec.size != lane.values.size ||
                             lane.timesSec.any { !it.isFinite() } ||
                             lane.timesSec.zipWithNext().any { (left, right) -> left > right } ||
-                            lane.values.any { it !in 0f..maximum }
+                            !validValues
                     }
                 }) return@synchronized false
             if (readout != null) return@synchronized readout.setVc108Rack(rack)

@@ -238,11 +238,23 @@ struct PingPong {
   void tap(float inL, float inR, float send, float& wetL, float& wetR, double sampleRate);
 };
 
+// vc108 rack flanger lanes: 1024 samples (21.3 ms at 48 kHz) covers the 6.5 ms sweep.
+constexpr int kFlangerLaneBufferSamples = 1024;
+constexpr float kFlangerMaxWet = 0.55f;
+constexpr float kFlangerMaxFeedback = 0.72f;
+constexpr double kFlangerMinPeriodSec = 0.05;
+constexpr double kFlangerMaxPeriodSec = 30.0;
+
 /**
  * Tempo-synced through-zero-style stereo jet flanger:
  * fixed center reference delay crossed twice per LFO cycle by the swept tap,
  * stereo quadrature offset (default 90 deg), damped resonant feedback,
  * denormal-flushed and clamped [-0.35, 0.35] feedback / [0, 0.38] wet.
+ *
+ * Lane mode (setupLane/applyLane) extends the same DSP for vc108 rack lanes:
+ * classic 0.8-6.5 ms swept comb, +45 deg right channel, 1024-sample buffer,
+ * tanh feedback clip, continuous-phase LFO with a seconds period, smoothed
+ * wet/feedback/period and clamped [0, 0.55] wet / [-0.72, 0.72] feedback.
  */
 struct Flanger {
   std::vector<float> left;
@@ -259,14 +271,25 @@ struct Flanger {
   bool throughZero = true;
   bool enabled = false;
   float dampL = 0.f, dampR = 0.f;
+  // Lane mode state; inert in legacy setupEx.
+  bool extended = false;
+  double phase = 0.0;
+  double smoothedPeriod = 4.0;
+  float smoothedWet = 0.f, smoothedFeedback = 0.f;
+  bool smoothInit = false;
 
   void setup(double sampleRate, double lfoHzIn, double depthSecondsIn, float feedbackGain, float wetGain);
   void setupEx(double sampleRate, double lfoHzIn, double depthSecondsIn, float feedbackGain,
                float wetGain, float stereoOffsetDegIn, bool throughZeroIn = true);
+  /** Lane-driven mode: activates the extended flanger with a fixed 1024-sample buffer. */
+  void setupLane(double sampleRate);
   /** Wet comb output for one frame pair, given absolute mix-frame time. */
   void apply(float inL, float inR, float& wetL, float& wetR, double frameTimeSec, double sampleRate);
   /** Wet with envelope multiplier (KIND_FLANGER_WET) + tail ring. */
   void applyEnv(float inL, float inR, float wetMul, float& wetL, float& wetR, double frameTimeSec, double sampleRate);
+  /** Extended lane mode: wet/feedback values and LFO period in seconds, phase continuous. */
+  void applyLane(float inL, float inR, float wetLane, float feedbackLane, double periodSec,
+                 float& wetL, float& wetR, double sampleRate);
 };
 
 /** Automatic HPF/LPF resonant filter sweep curve over mix seconds. */
@@ -385,6 +408,10 @@ struct Deck {
   Envelope echoSend;
   /** djmix24 0..1 multiplier on flanger wet (rising ramp into releaseAt + tail). */
   Envelope flangerWet;
+  /** vc108 rack flanger lanes (27..29): active only when one of these lanes is present. */
+  Envelope flangerLaneWet;
+  Envelope flangerFeedback;
+  Envelope flangerLfoPeriod;
   /** djmix24 0..1 send into the reverb wash. */
   Envelope reverbSend;
   std::array<Envelope, 4> lr4Gain;
@@ -503,6 +530,7 @@ struct Deck {
 /** AUTOMIX-V2(C): the v2 envelope for [kind] (9..19), or nullptr. */
 enum ClubLaneKind {
   LR4_LOW_GAIN = 20, LR4_LOW_MID_GAIN = 21, LR4_HIGH_MID_GAIN = 22, LR4_AIR_GAIN = 23, HARMONIC_RISER_LEVEL = 24, ENERGY_GAIN = 25, VOCAL_FOREGROUND = 26,
+  FLANGER_LANE_WET = 27, FLANGER_LANE_FEEDBACK = 28, FLANGER_LANE_PERIOD = 29,
 };
 
 inline Envelope* v2Envelope(Deck& d, int kind) {
@@ -512,6 +540,9 @@ inline Envelope* v2Envelope(Deck& d, int kind) {
     case HARMONIC_RISER_LEVEL: return &d.harmonicRiserLevel;
     case ENERGY_GAIN: return &d.energyGain;
     case VOCAL_FOREGROUND: return &d.vocalForeground;
+    case FLANGER_LANE_WET: return &d.flangerLaneWet;
+    case FLANGER_LANE_FEEDBACK: return &d.flangerFeedback;
+    case FLANGER_LANE_PERIOD: return &d.flangerLfoPeriod;
     case v2::KIND_STEM_VOCALS: return &d.v2.stemGain[0];
     case v2::KIND_STEM_DRUMS: return &d.v2.stemGain[1];
     case v2::KIND_STEM_BASS: return &d.v2.stemGain[2];

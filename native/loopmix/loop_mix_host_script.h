@@ -296,6 +296,9 @@ int parseEnvelopeKind(const JsonVal* v) {
   if (u == "LR4_AIR_GAIN") return 23;
   if (u == "ENERGY_GAIN") return 25;
   if (u == "VOCAL_FOREGROUND") return 26;
+  if (u == "FLANGER_LANE_WET") return 27;
+  if (u == "FLANGER_LANE_FEEDBACK") return 28;
+  if (u == "FLANGER_LANE_PERIOD") return 29;
   if (u == "HARMONIC_RISER_LEVEL") return 24;
   return -1;
 }
@@ -322,6 +325,9 @@ bitchord::loopmix::Envelope* envelopeSlot(bitchord::loopmix::Deck& d, int kind) 
     case 6: return &d.highDb;
     case 7: return &d.flangerWet;
     case 8: return &d.reverbSend;
+    case 27: return &d.flangerLaneWet;
+    case 28: return &d.flangerFeedback;
+    case 29: return &d.flangerLfoPeriod;
     default: return bitchord::loopmix::v2Envelope(d, kind);
   }
 }
@@ -1224,7 +1230,7 @@ bool validateCanonicalContent(const JsonVal& root, int sr, const CanonicalDeckSe
       err = "canonical stem track, region, sample rate or PCM path is misaligned"; return false;
     }
   }
-  constexpr int laneCount = bitchord::loopmix::VOCAL_FOREGROUND + 1;
+  constexpr int laneCount = bitchord::loopmix::FLANGER_LANE_PERIOD + 1;
   bitchord::loopmix::Envelope lanes[2][laneCount];
   bool seen[2][laneCount] = {};
   const JsonVal* envs = root.get("envelopes");
@@ -1262,6 +1268,10 @@ bool validateCanonicalContent(const JsonVal& root, int sr, const CanonicalDeckSe
       else if (kind >= 20 && kind <= 23) valid = v >= 0 && v <= 4;
       else if (kind == 24 || kind == 26) valid = v >= 0 && v <= 1;
       else if (kind == 25) valid = v >= .125 && v <= 4;
+      else if (kind == 27) valid = v >= 0 && v <= bitchord::loopmix::kFlangerMaxWet;
+      else if (kind == 28) valid = v >= 0 && v <= bitchord::loopmix::kFlangerMaxFeedback;
+      else if (kind == 29) valid = v >= bitchord::loopmix::kFlangerMinPeriodSec &&
+          v <= bitchord::loopmix::kFlangerMaxPeriodSec;
       else if (kind == 4 || kind == 7 || kind == 8 || (kind >= 14 && kind <= 18)) valid = v >= 0 && v <= 1;
       if (!valid) { err = "canonical envelope value is outside lane bounds"; return false; }
       e.times.push_back(t); e.values.push_back(static_cast<float>(v));
@@ -1281,10 +1291,15 @@ bool validateCanonicalContent(const JsonVal& root, int sr, const CanonicalDeckSe
         }
         auto& envelope = lanes[deck][kind];
         seen[deck][kind] = true;
+        const double laneMin = kind == 29 ? bitchord::loopmix::kFlangerMinPeriodSec : 0.0;
+        const double laneMax = kind == 27 ? bitchord::loopmix::kFlangerMaxWet
+            : kind == 28 ? bitchord::loopmix::kFlangerMaxFeedback
+            : kind == 29 ? bitchord::loopmix::kFlangerMaxPeriodSec
+            : (kind == 24 || kind == 26 ? 1.0 : 4.0);
         for (size_t point = 0; point < times->arr.size(); ++point) {
           double time = 0, value = 0;
           if (!canonicalNumber(&times->arr[point], time) || !canonicalNumber(&values->arr[point], value) ||
-              value < 0 || value > (kind == 24 || kind == 26 ? 1 : 4) || (point && time < envelope.times.back())) {
+              value < laneMin || value > laneMax || (point && time < envelope.times.back())) {
             err = "ClubEngine deck lane has invalid time or gain"; return false;
           }
           if (kind == 25 && (deck != 0 || time < 0 || time > in.stopAtMixSec || value < .125)) {
@@ -1350,6 +1365,8 @@ bool validateCanonicalContent(const JsonVal& root, int sr, const CanonicalDeckSe
     if (kind == 3) return v >= 19000.f;
     if (kind == 13) return std::abs(v-1.f) <= .05f;
     if (kind == 19) return std::abs(v) <= .02f;
+    // Feedback and LFO period are inert while the wet lane is shut.
+    if (kind == 28 || kind == 29) return true;
     return v >= -1e-4f && v <= .02f;
   };
   const JsonVal* fx = root.get("fxParams");
@@ -1373,7 +1390,7 @@ bool validateCanonicalContent(const JsonVal& root, int sr, const CanonicalDeckSe
       err = "forbidden_effect_family:brake_spinback:BRAKE_envelope";
       return false;
     }
-    if (deck == 0 && (k == 4 || k == 7 || k == 8 || (k >= 14 && k <= 17)) &&
+    if (deck == 0 && (k == 4 || k == 7 || k == 8 || k == 27 || (k >= 14 && k <= 17)) &&
         (e.at(out.stopAtMixSec) > .02 || e.values.back() > .02)) { err = "OUT wet lane is not retired by stop"; return false; }
   }
   if (lanes[0][0].at(handover) > .001 || lanes[0][0].values.back() > .001 || lanes[1][0].at(0) > .001) {

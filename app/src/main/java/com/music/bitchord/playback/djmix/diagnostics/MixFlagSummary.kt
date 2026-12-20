@@ -243,6 +243,9 @@ object MixFlagSummary {
         Vc109LaneKind.HARMONIC_RISER_LEVEL -> "harmonic riser"
         Vc109LaneKind.ENERGY_GAIN -> "energy"
         Vc109LaneKind.VOCAL_FOREGROUND -> "vocal foreground"
+        Vc109LaneKind.FLANGER_LANE_WET -> "flanger wet"
+        Vc109LaneKind.FLANGER_LANE_FEEDBACK -> "flanger feedback"
+        Vc109LaneKind.FLANGER_LANE_PERIOD -> "flanger period"
     }
 
     /** Piecewise-linear lane value at [t], held before the first and after the last point. */

@@ -162,6 +162,8 @@ data class Vc108Choreography(
     val vocalForeground: List<VocalForegroundSpan> = emptyList(),
     /** A three-phase blend (tease, landing, carry) with its own curves; null for every other move. */
     val craft: CraftBlend? = null,
+    /** Outgoing-deck extended flanger automation (kinds 27..29); empty leaves the flanger bypassed. */
+    val flangerLanes: List<Vc109AutomationLane> = emptyList(),
 ) {
     val family: DjArchetypeFamily get() = technique.family
 
@@ -308,6 +310,20 @@ enum class Vc109LaneKind(val nativeId: Int) {
     LR4_LOW_GAIN(20), LR4_LOW_MID_GAIN(21), LR4_HIGH_MID_GAIN(22), LR4_AIR_GAIN(23), HARMONIC_RISER_LEVEL(24), ENERGY_GAIN(25),
     /** 0..1 while this deck has the only voice; the other deck dips where it would mask it. */
     VOCAL_FOREGROUND(26),
+    /** 0..0.55 extended flanger wet; any flanger lane on a deck activates the native flanger. */
+    FLANGER_LANE_WET(27),
+    /** 0..0.72 flanger feedback (tanh soft-clipped and clamped natively). */
+    FLANGER_LANE_FEEDBACK(28),
+    /** LFO period in seconds (0.05..30); the LFO phase stays continuous when the period changes. */
+    FLANGER_LANE_PERIOD(29),
+    ;
+
+    companion object {
+        const val FLANGER_MAX_WET = 0.55f
+        const val FLANGER_MAX_FEEDBACK = 0.72f
+        const val FLANGER_MIN_PERIOD_SEC = 0.05f
+        const val FLANGER_MAX_PERIOD_SEC = 30.0f
+    }
 }
 
 @Serializable
