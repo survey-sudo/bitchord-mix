@@ -1,0 +1,93 @@
+package com.music.bitchord.djmix.core.analysis
+
+import com.music.bitchord.djmix.core.contracts.PayoffKind
+import kotlin.math.PI
+import kotlin.math.exp
+import kotlin.math.sin
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class CraftFeatureExtractorTest {
+
+    private val rate = 22_050
+    private val barSamples = 2 * rate // 120 BPM
+    private val chords = listOf(
+        listOf(261.6, 329.6, 392.0), listOf(349.2, 440.0, 523.3), listOf(392.0, 493.9, 587.3),
+        listOf(220.0, 261.6, 329.6), listOf(293.7, 370.0, 440.0), listOf(329.6, 415.3, 493.9),
+    )
+
+    private class Bar(val chord: Int, val kick: Double, val hats: Double, val pad: Double = 1.0)
+
+    private fun render(bars: List<Bar>): FloatArray {
+        val pcm = FloatArray(bars.size * barSamples)
+        var seed = 1
+        var last = 0.0
+        for ((bar, spec) in bars.withIndex()) for (i in 0 until barSamples) {
+            val t = (bar * barSamples + i) / rate.toDouble()
+            var x = 0.0
+            for (f in chords[spec.chord % chords.size]) x += spec.pad * .08 * sin(2 * PI * f * t)
+            x += spec.kick * exp(-(i % (rate / 2)) / (.05 * rate)) * sin(2 * PI * 55 * t)
+            seed = seed * 1664525 + 1013904223
+            val in16 = i % (rate / 8)
+            // High-passed noise burst: a hat has no bass.
+            val noise = (seed ushr 8) / 8388608.0 - 1.0
+            if (in16 < rate / 100) x += spec.hats * (noise - last) * (1.0 - in16 / (rate / 100.0))
+            last = noise
+            pcm[bar * barSamples + i] = x.toFloat()
+        }
+        return pcm
+    }
+
+    private fun extract(
+        pcm: FloatArray, vocal: FloatArray = FloatArray(0), marks: List<CraftFeatureExtractor.Mark> = emptyList(),
+        beatsPerBar: Int = 4,
+    ) = CraftFeatureExtractor.extract(
+        pcm, rate, beatsMs = (0 until pcm.size / (rate / 2)).map { it * 500L },
+        downbeatsMs = (0 until pcm.size / barSamples).map { it * 2000L },
+        beatsPerBar = beatsPerBar, perBeatChroma = emptyList(), vocal50 = vocal, marks = marks,
+    )
+
+    @Test
+    fun phrasePhaseAndDropLandOnTheBarLine() {
+        // Chords change every four bars from bar 2; the pads thin out and the hats rise for eight bars, then the bass lands on bar 18 for sixteen bars.
+        val song = List(64) { bar ->
+            Bar(
+                chord = (bar + 2) / 4,
+                kick = if (bar in 18..33) .6 else 0.0,
+                pad = if (bar in 10..17) .25 else 1.0,
+                hats = when { bar < 2 -> 0.0; bar < 10 -> .05; bar < 18 -> .05 + (bar - 10) * .05; bar < 34 -> .4; else -> .1 },
+            )
+        }
+        val craft = assertNotNull(extract(render(song), marks = listOf(CraftFeatureExtractor.Mark(36_000, CraftFeatureExtractor.Hint.DROP))))
+        assertEquals(64, craft.bars)
+        assertEquals(2, craft.phraseOffset)
+        assertEquals(2, craft.phraseOffset8)
+        assertTrue(craft.phraseConfidence > 0f)
+        val drop = craft.payoffs.single { it.kind == PayoffKind.DROP }
+        assertEquals(18, drop.bar)
+        assertEquals(36_000L, drop.timeMs)
+    }
+
+    @Test
+    fun aVoiceCrossingTheBarLineKillsThatLoop() {
+        // A quiet half, then a steady groove that repeats exactly: every start in the loud half is a fair loop.
+        val song = List(48) { bar -> Bar(chord = 0, kick = if (bar >= 24) .5 else 0.0, hats = if (bar >= 24) .2 else .02) }
+        val pcm = render(song)
+        val free = assertNotNull(extract(pcm)).loops
+        assertTrue(free.isNotEmpty())
+        val best = free.first()
+        val vocal = FloatArray(pcm.size * 50 / rate) { if (it * 20L in (best.endMs - 400)..(best.endMs + 400)) .9f else 0f }
+        val sung = assertNotNull(extract(pcm, vocal)).loops
+        assertTrue(sung.none { it.endMs == best.endMs })
+    }
+
+    @Test
+    fun shortOrNotFourFourGivesNothing() {
+        val song = List(48) { Bar(0, .5, .1) }
+        assertNull(extract(render(song), beatsPerBar = 3))
+        assertNull(extract(render(song.take(12))))
+    }
+}

@@ -12,6 +12,7 @@ import com.music.bitchord.playback.smart.TrackFeatures
 import com.music.bitchord.playback.smart.VocalPresence
 import com.music.bitchord.playback.smart.PcmSongMap
 import com.music.bitchord.playback.smart.NativeTrackDsp
+import com.music.bitchord.playback.smart.CraftMeasure
 import com.music.bitchord.playback.smart.RefinedBeatSides
 import com.music.bitchord.playback.smart.SyvenuVocalCalibration
 import com.music.bitchord.playback.smart.structure.TrackStructureAnalyzer
@@ -152,6 +153,8 @@ class WholeTrackPipeline(
             TrackStructureRequest(perceptionPcm, rate, durationMs, leading.bpm, refined.beatsMs,
                 refined.downbeatsMs, meter, presence ?: FloatArray(0), (audibleEnd * 1000.0).roundToLong(), heard = heard),
         ) else null
+        // The perception copy is the highest-rate whole-track PCM still held; only a whole-file grid has bars to read.
+        val craft = if (fullGrid != null) CraftMeasure.measure(perceptionPcm, rate, refined, meter, presence ?: FloatArray(0), heard, structure) else null
         val breathPockets = if (extra) VocalPhraseTracker.detectBreathPockets(perceptionPcm, rate) else emptyList()
         val mask = VocalPresence.toVocalActivityMask(windows = vocalWindows, energyCurve = features.energyCurve, neutralValue = 0.2)
         // Export must surface a failed map instead of silently publishing partial evidence.
@@ -184,6 +187,7 @@ class WholeTrackPipeline(
             minSafeExitMs = structure?.minSafeExitMs ?: 0L,
             recommendedCueInMs = structure?.recommendedCueInMs ?: 0L,
             breathPocketsMs = breathPockets,
+            craft = craft,
         )
         val vocalSource = measured?.execution?.modelTag ?: "syvenu-fallback"
         logSink?.info("analysis.ms=${nowMs() - started} model=nirovi vocals=$vocalSource vocalFrames=${presence?.size ?: 0} track=$trackId")

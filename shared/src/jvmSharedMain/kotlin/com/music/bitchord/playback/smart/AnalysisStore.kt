@@ -407,8 +407,11 @@ class AnalysisStore(
          * vc166 sections1: invalidates vc163-vc165 JSON entries that hold
          * scalar analyses with empty wholeTrackBeats so tracks re-analyse
          * with sections_int8.ort instead of reviving stale legacy rows.
+         *
+         * vc168 craft1: rows written before the bar-level craft features
+         * (CraftFeaturesV1) re-analyse so every 4/4 song carries them.
          */
-        const val PIPELINE_PROVENANCE = "full-ort-1.31.0-cpu-vc166-sections1"
+        const val PIPELINE_PROVENANCE = "full-ort-1.31.0-cpu-vc168-craft1"
 
         /** A few thousand tracks' worth, at tens of kilobytes each. */
         const val MAX_ENTRIES = 2_000

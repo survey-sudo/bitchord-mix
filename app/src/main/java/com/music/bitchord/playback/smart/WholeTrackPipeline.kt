@@ -10,6 +10,7 @@ import com.music.bitchord.djmix.core.analysis.BeatGridSnap
 import com.music.bitchord.djmix.core.analysis.BeatVerificationRequest
 import com.music.bitchord.djmix.core.analysis.BeatVerificationResult
 import com.music.bitchord.djmix.core.analysis.PerBeatFeatures
+import com.music.bitchord.djmix.core.contracts.CraftFeaturesV1
 import com.music.bitchord.djmix.core.analysis.VocalPhraseTracker
 import com.music.bitchord.djmix.core.contracts.LyricPhraseSpan
 import com.music.bitchord.djmix.core.contracts.TimeRangeMs
@@ -903,6 +904,7 @@ internal class WholeTrackPipeline(
             recommendedCueInMs = perception?.structure?.recommendedCueInMs ?: 0L,
             lyricSpans = perception?.lyricSpans.orEmpty(),
             breathPocketsMs = perception?.breathPockets.orEmpty(),
+            craft = perception?.craft,
         )
         if (structureMap != null) {
             val enriched = SongMapEnrichment.enrich(structureMap, analysis)
@@ -1168,6 +1170,7 @@ internal class WholeTrackPipeline(
         val breathPockets: List<TimeRangeMs>,
         val heard: SectionMap?,
         val sectionsMissed: Boolean = false,
+        val craft: CraftFeaturesV1? = null,
     )
 
     private fun measurePerception(
@@ -1247,8 +1250,12 @@ internal class WholeTrackPipeline(
             null
         }
         val sectionsMissed = sectionsEligible && heard == null
+        // PCM is only held here, so the bar-level craft is measured now; head-and-tail grids have no whole song to read.
+        fun craft(structure: TrackStructureResult?) = if (windowedSource == null) {
+            CraftMeasure.measure(pcm, rate, features, beatsPerBar, vocals.toFloatArray(), heard, structure)
+        } else null
         if (!extraEvidence || features.beatsMs.isEmpty()) {
-            return InlinePerception(features, grid, gridBpm, windowedSource, null, emptyList(), emptyList(), heard, sectionsMissed)
+            return InlinePerception(features, grid, gridBpm, windowedSource, null, emptyList(), emptyList(), heard, sectionsMissed, craft(null))
         }
 
         if (yieldOrStopped() || shouldAbort()) return null
@@ -1277,7 +1284,7 @@ internal class WholeTrackPipeline(
                 } else span.endMs
                 LyricPhraseSpan(entry.coerceAtLeast(0L), finish.coerceAtLeast(entry))
             }
-        return InlinePerception(features, grid, gridBpm, windowedSource, structure, lyrics, breathPockets, heard, sectionsMissed)
+        return InlinePerception(features, grid, gridBpm, windowedSource, structure, lyrics, breathPockets, heard, sectionsMissed, craft(structure))
     }
 
     /**

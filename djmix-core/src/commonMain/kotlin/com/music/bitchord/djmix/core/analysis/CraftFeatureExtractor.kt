@@ -1,0 +1,603 @@
+package com.music.bitchord.djmix.core.analysis
+
+import com.music.bitchord.djmix.core.contracts.CraftFeaturesV1
+import com.music.bitchord.djmix.core.contracts.HookLoop
+import com.music.bitchord.djmix.core.contracts.PayoffBar
+import com.music.bitchord.djmix.core.contracts.PayoffKind
+import com.music.bitchord.djmix.core.contracts.SectionType
+import com.music.bitchord.djmix.core.contracts.SongStructureV3
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
+
+/**
+ * What a DJ would mark on a 4/4 song, measured once from PCM the perception stage already holds plus the grid,
+ * chroma, voice curve and section evidence it already produced. Pure; returns null when there is nothing to say.
+ *
+ * One FFT pass (two frames per transform) feeds the band, flux and brightness numbers. The pass runs at the rate
+ * the caller has: the pipelines hand over their 22,050 Hz model copy, so the top band is 4-11 kHz; at 11,025 Hz it
+ * is 4-5.5 kHz, which still holds the hats' body.
+ */
+object CraftFeatureExtractor {
+
+    enum class Hint { CHORUS, DROP, HOOK }
+
+    /** Structure evidence: a boundary at [ms] of strength [weight] 0..1, and the kind of part that starts there if any. */
+    class Mark(val ms: Long, val hint: Hint? = null, val weight: Float = 1f)
+
+    /** Evidence from a saved structure: section starts (with their kind), drops and phrase boundaries by confidence. */
+    fun marksOf(structure: SongStructureV3): List<Mark> =
+        structure.sections.map { section ->
+            Mark(section.startMs, when (section.type) {
+                SectionType.CHORUS -> Hint.CHORUS
+                SectionType.DROP -> Hint.DROP
+                SectionType.HOOK -> Hint.HOOK
+                else -> null
+            }, 1f)
+        } + structure.drops.map { Mark(it.timeMs, Hint.DROP, 1f) } +
+            structure.phrases.map { Mark(it.timeMs, null, it.confidence * .5f) }
+
+    const val MIN_BARS = 16
+
+    // Fine bands (lower edges, Hz) whose sums give the four contract bands, the >2 kHz brightness and the >4 kHz hats.
+    private val EDGES = doubleArrayOf(
+        20.0, 60.0, 100.0, 150.0, 220.0, 320.0, 500.0, 700.0, 1000.0, 1400.0, 2000.0, 2500.0,
+        3200.0, 4000.0, 5000.0, 6300.0, 8000.0,
+    )
+    private const val BANDS = 17
+    private const val SUB_END = 3
+    private const val LOWMID_END = 6
+    private const val MID_END = 11
+    private const val BRIGHT_FROM = 10
+    private const val DIM = 16
+    private const val FLOOR_DB = -80f
+    private const val LAST_MS = 150L
+    private const val MAX_LOOPS = 4
+
+    fun extract(
+        pcm: FloatArray,
+        rate: Int,
+        beatsMs: List<Long>,
+        downbeatsMs: List<Long>,
+        beatsPerBar: Int,
+        perBeatChroma: List<List<Float>>,
+        vocal50: FloatArray,
+        marks: List<Mark>,
+    ): CraftFeaturesV1? {
+        if (beatsPerBar != 4 || rate < 8_000 || pcm.size < rate * 8) return null
+        val pcmEndMs = pcm.size * 1000L / rate
+        val downs = downbeatsMs.filter { it in 0 until pcmEndMs }.distinct().sorted()
+        if (downs.size < MIN_BARS) return null
+        val medianBar = downs.zipWithNext { a, b -> b - a }.sorted().let { it[it.size / 2] }
+        if (medianBar < 600L) return null
+        // A trailing sliver is not a bar.
+        val starts = downs.filter { it + medianBar * 6 / 10 <= pcmEndMs }
+        val bars = starts.size
+        if (bars < MIN_BARS) return null
+        val endMs = min(pcmEndMs, starts.last() + medianBar)
+        val s = Song(bars, starts.toLongArray(), endMs)
+
+        val frames = analyseFrames(pcm, rate)
+        aggregate(s, frames, rate, vocal50, beatsMs, perBeatChroma, pcm)
+        s.core = coreRms(s.rms)
+        phrase(s, marks, medianBar)
+        payoffs(s, marks, medianBar)
+        loops(s, beatsMs, vocal50)
+        groove(s, pcm, rate)
+        s.percussive = percussiveShare(frames)
+        return s.toFeatures()
+    }
+
+    // ---- spectral pass -------------------------------------------------------------------------------------
+
+    private class Frames(val size: Int, val count: Int) {
+        /** Mean-square contribution of each fine band, `count * BANDS`. */
+        val ms = FloatArray(count * BANDS)
+        val ssq = FloatArray(count)
+        val flux = FloatArray(count)
+    }
+
+    private fun analyseFrames(pcm: FloatArray, rate: Int): Frames {
+        val n = if (rate >= 16_000) 1024 else 512
+        val count = pcm.size / n
+        val out = Frames(n, count)
+        // Tukey window: flat in the middle so frames that do not overlap still count every sample.
+        val taper = n / 4
+        val window = DoubleArray(n) { i ->
+            val d = min(i, n - 1 - i)
+            if (d >= taper) 1.0 else 0.5 - 0.5 * kotlin.math.cos(PI * d / taper)
+        }
+        var meanSq = 0.0
+        for (w in window) meanSq += w * w
+        meanSq /= n
+        val scale = 2.0 / (n.toDouble() * n * meanSq)
+        val binHz = rate.toDouble() / n
+        val half = n / 2
+        val lo = IntArray(BANDS) { min(half, max(1, (EDGES[it] / binHz).roundToInt())) }
+        val hi = IntArray(BANDS) { if (it == BANDS - 1) half else min(half, max(lo[it], (EDGES[it + 1] / binHz).roundToInt())) }
+        val re = DoubleArray(n)
+        val im = DoubleArray(n)
+        val pa = DoubleArray(half)
+        val pb = DoubleArray(half)
+        val previous = FloatArray(BANDS) { FLOOR_DB }
+        var f = 0
+        while (f < count) {
+            val second = f + 1 < count
+            var sa = 0.0
+            var sb = 0.0
+            val offA = f * n
+            val offB = offA + n
+            for (i in 0 until n) {
+                val a = pcm[offA + i].toDouble()
+                sa += a * a
+                re[i] = a * window[i]
+                if (second) {
+                    val b = pcm[offB + i].toDouble()
+                    sb += b * b
+                    im[i] = b * window[i]
+                } else im[i] = 0.0
+            }
+            out.ssq[f] = sa.toFloat()
+            if (second) out.ssq[f + 1] = sb.toFloat()
+            Dsp.fft(re, im)
+            // Two real frames in one complex transform: split the spectra by symmetry.
+            for (k in 1 until half) {
+                val ar = 0.5 * (re[k] + re[n - k])
+                val ai = 0.5 * (im[k] - im[n - k])
+                val br = 0.5 * (im[k] + im[n - k])
+                val bi = 0.5 * (re[n - k] - re[k])
+                pa[k] = ar * ar + ai * ai
+                pb[k] = br * br + bi * bi
+            }
+            band(out, f, pa, lo, hi, scale, previous)
+            if (second) band(out, f + 1, pb, lo, hi, scale, previous)
+            f += 2
+        }
+        return out
+    }
+
+    /** Sums one frame's power into the fine bands and its positive flux against the frame before. */
+    private fun band(out: Frames, f: Int, p: DoubleArray, lo: IntArray, hi: IntArray, scale: Double, previous: FloatArray) {
+        var flux = 0f
+        for (b in 0 until BANDS) {
+            var sum = 0.0
+            for (k in lo[b] until hi[b]) sum += p[k]
+            val ms = (sum * scale).toFloat()
+            out.ms[f * BANDS + b] = ms
+            val db = max(FLOOR_DB, 10f * kotlin.math.log10(ms + 1e-12f))
+            if (db > previous[b]) flux += db - previous[b]
+            previous[b] = db
+        }
+        out.flux[f] = flux
+    }
+
+    // ---- per-bar numbers -----------------------------------------------------------------------------------
+
+    private class Song(val bars: Int, val start: LongArray, val endMs: Long) {
+        val sub = FloatArray(bars); val lowMid = FloatArray(bars); val mid = FloatArray(bars); val high = FloatArray(bars)
+        val rms = FloatArray(bars); val onset = FloatArray(bars); val vocal = FloatArray(bars); val vocalEnd = FloatArray(bars)
+        val bright = FloatArray(bars); val flux = FloatArray(bars); val cont = FloatArray(bars)
+        /** Strongest spectral flux in the first beat of the bar: the hit on the downbeat. */
+        val hit = FloatArray(bars)
+        val chroma = Array(bars) { FloatArray(PerBeatFeatures.CHROMA_BINS) }
+        val vec = FloatArray(bars * DIM)
+        val payoff = FloatArray(bars); val subTerm = FloatArray(bars); val tension = FloatArray(bars); val subRise = FloatArray(bars)
+        var core = 0f
+        var phrase = 0; var phrase8 = 0; var confidence = 0f
+        var payoffs: List<PayoffBar> = emptyList()
+        var loops: List<HookLoop> = emptyList()
+        var hats16: List<Float> = emptyList(); var swing = .5f; var percussive = 0f
+
+        fun barEnd(b: Int): Long = if (b + 1 < bars) start[b + 1] else endMs
+        fun dbOf(ms: Double): Float = max(-100f, 10f * kotlin.math.log10(ms + 1e-10).toFloat())
+
+        fun sim(i: Int, j: Int): Float {
+            var d = 0f
+            for (k in 0 until DIM) d += vec[i * DIM + k] * vec[j * DIM + k]
+            return d * .5f
+        }
+        fun chromaCos(i: Int, j: Int): Float {
+            var d = 0f
+            for (k in 0 until PerBeatFeatures.CHROMA_BINS) d += chroma[i][k] * chroma[j][k]
+            return d
+        }
+        /** Chroma agreement and band-level agreement of two bars, 0..1. */
+        fun alike(i: Int, j: Int): Float {
+            val gap = (abs(sub[i] - sub[j]) + abs(lowMid[i] - lowMid[j]) + abs(mid[i] - mid[j]) + abs(high[i] - high[j])) / 4f
+            return .5f * chromaCos(i, j).coerceIn(0f, 1f) + .5f * (1f - gap / 9f).coerceIn(0f, 1f)
+        }
+
+        fun toFeatures() = CraftFeaturesV1(
+            barStartMs = start.toList(), endMs = endMs, phraseOffset = phrase, phraseOffset8 = phrase8,
+            phraseConfidence = r2(confidence), subDb = sub.rounded(), lowMidDb = lowMid.rounded(), midDb = mid.rounded(),
+            highDb = high.rounded(), rmsDb = rms.rounded(), onsetRate = onset.rounded(), vocal = vocal.rounded(),
+            payoff = payoff.rounded(), coreRmsDb = r2(core), payoffs = payoffs, loops = loops,
+            hats16 = hats16, swing = r2(swing), percussive = r2(percussive),
+        )
+    }
+
+    private fun r2(x: Float): Float = (x * 100f).roundToInt() / 100f
+    private fun FloatArray.rounded(): List<Float> = map { r2(it) }
+
+    private fun aggregate(
+        s: Song, fr: Frames, rate: Int, vocal50: FloatArray, beatsMs: List<Long>,
+        perBeatChroma: List<List<Float>>, pcm: FloatArray,
+    ) {
+        val bars = s.bars
+        val sub = DoubleArray(bars); val lowMid = DoubleArray(bars); val mid = DoubleArray(bars); val high = DoubleArray(bars)
+        val bright = DoubleArray(bars); val total = DoubleArray(bars); val ssq = DoubleArray(bars); val flux = DoubleArray(bars)
+        val frameCount = IntArray(bars)
+        val quarters = DoubleArray(bars * 4)
+        var bar = 0
+        for (f in 0 until fr.count) {
+            val t = (f * fr.size + fr.size / 2) * 1000.0 / rate
+            if (t < s.start[0]) continue
+            if (t >= s.endMs) break
+            while (bar + 1 < bars && t >= s.start[bar + 1]) bar++
+            var subMs = 0.0; var lowMs = 0.0; var midMs = 0.0; var highMs = 0.0; var brightMs = 0.0
+            for (b in 0 until BANDS) {
+                val v = fr.ms[f * BANDS + b].toDouble()
+                when {
+                    b < SUB_END -> subMs += v
+                    b < LOWMID_END -> lowMs += v
+                    b < MID_END -> midMs += v
+                    else -> highMs += v
+                }
+                if (b >= BRIGHT_FROM) brightMs += v
+            }
+            sub[bar] += subMs; lowMid[bar] += lowMs; mid[bar] += midMs; high[bar] += highMs
+            bright[bar] += brightMs; total[bar] += subMs + lowMs + midMs + highMs
+            ssq[bar] += fr.ssq[f].toDouble(); flux[bar] += fr.flux[f].toDouble(); frameCount[bar]++
+            val len = (s.barEnd(bar) - s.start[bar]).toDouble()
+            val quarter = ((t - s.start[bar]) / len * 4).toInt().coerceIn(0, 3)
+            quarters[bar * 4 + quarter] += subMs
+            if (quarter == 0) s.hit[bar] = max(s.hit[bar], fr.flux[f])
+        }
+        for (b in 0 until bars) {
+            val n = max(1, frameCount[b])
+            s.sub[b] = s.dbOf(sub[b] / n); s.lowMid[b] = s.dbOf(lowMid[b] / n)
+            s.mid[b] = s.dbOf(mid[b] / n); s.high[b] = s.dbOf(high[b] / n)
+            s.rms[b] = s.dbOf(ssq[b] / (n.toDouble() * fr.size))
+            s.bright[b] = if (total[b] > 0.0) (bright[b] / total[b]).toFloat() else 0f
+            s.flux[b] = (flux[b] / n).toFloat()
+            val peak = max(quarters[b * 4], max(quarters[b * 4 + 1], max(quarters[b * 4 + 2], quarters[b * 4 + 3])))
+            var steady = 0
+            // Within 6 dB of the bar's loudest beat.
+            for (q in 0 until 4) if (peak > 1e-9 && quarters[b * 4 + q] >= peak * .2512) steady++
+            s.cont[b] = steady / 4f
+            val seconds = (s.barEnd(b) - s.start[b]) / 1000f
+            s.vocal[b] = mean(vocal50, s.start[b] / 20, s.barEnd(b) / 20)
+            s.vocalEnd[b] = mean(vocal50, (s.barEnd(b) - LAST_MS) / 20, s.barEnd(b) / 20)
+            s.onset[b] = onsets(fr, rate, s.start[b], s.barEnd(b)) / seconds
+        }
+        barChroma(s, beatsMs, perBeatChroma, pcm, rate)
+        // Similarity vectors: chroma plus the four band levels as z-scores, each half unit length.
+        val z = Array(4) { zscores(arrayOf(s.sub, s.lowMid, s.mid, s.high)[it]) }
+        for (b in 0 until bars) {
+            var norm = 0f
+            for (k in 0 until 4) norm += z[k][b] * z[k][b]
+            norm = sqrt(norm)
+            for (k in 0 until PerBeatFeatures.CHROMA_BINS) s.vec[b * DIM + k] = s.chroma[b][k]
+            for (k in 0 until 4) s.vec[b * DIM + 12 + k] = if (norm > 1e-6f) z[k][b] / norm else 0f
+        }
+    }
+
+    private fun mean(a: FloatArray, from: Long, until: Long): Float {
+        val lo = from.toInt().coerceIn(0, a.size)
+        val hi = until.toInt().coerceIn(lo, a.size)
+        if (hi <= lo) return 0f
+        var sum = 0f
+        for (i in lo until hi) sum += a[i]
+        return sum / (hi - lo)
+    }
+
+    /** Peaks of the frame flux above their neighbourhood inside [fromMs, untilMs). */
+    private fun onsets(fr: Frames, rate: Int, fromMs: Long, untilMs: Long): Float {
+        val first = max(2, (fromMs * rate / 1000 / fr.size).toInt())
+        val last = min(fr.count - 2, (untilMs * rate / 1000 / fr.size).toInt())
+        var count = 0
+        for (f in first until last) {
+            val v = fr.flux[f]
+            if (v < fr.flux[f - 1] || v <= fr.flux[f + 1] || v < 6f) continue
+            // Local level over +-6 frames, so a busy passage needs bigger peaks than a sparse one.
+            var level = 0f
+            val a = max(0, f - 6)
+            val b = min(fr.count - 1, f + 6)
+            for (i in a..b) level += fr.flux[i]
+            if (v > 1.5f * level / (b - a + 1)) count++
+        }
+        return count.toFloat()
+    }
+
+    /** Bar chroma: the mean of the per-beat chroma already measured, else measured here. */
+    private fun barChroma(s: Song, beatsMs: List<Long>, given: List<List<Float>>, pcm: FloatArray, rate: Int) {
+        val perBeat: List<FloatArray> = if (given.size == beatsMs.size && given.isNotEmpty()) {
+            given.map { v -> FloatArray(PerBeatFeatures.CHROMA_BINS) { v.getOrNull(it) ?: 0f } }
+        } else PerBeatFeatures.perBeatChroma(pcm, rate, beatsMs)
+        var beat = 0
+        for (b in 0 until s.bars) {
+            while (beat < beatsMs.size && beatsMs[beat] < s.start[b]) beat++
+            var i = beat
+            while (i < beatsMs.size && beatsMs[i] < s.barEnd(b)) {
+                for (k in 0 until PerBeatFeatures.CHROMA_BINS) s.chroma[b][k] += perBeat[i].getOrElse(k) { 0f }
+                i++
+            }
+            PerBeatFeatures.normalizeChromaInPlace(s.chroma[b])
+        }
+    }
+
+    private fun zscores(a: FloatArray): FloatArray {
+        val mean = a.average().toFloat()
+        var v = 0f
+        for (x in a) v += (x - mean) * (x - mean)
+        val sd = max(sqrt(v / a.size), 1e-3f)
+        return FloatArray(a.size) { (a[it] - mean) / sd }
+    }
+
+    /** Median level of the bars within 6 dB of the loud end: the body of the song, not its intro or outro. */
+    private fun coreRms(rms: FloatArray): Float {
+        val sorted = rms.sortedArray()
+        val top = sorted[((sorted.size - 1) * .9f).toInt()]
+        val body = sorted.filter { it >= top - 6f }
+        return body[body.size / 2]
+    }
+
+    // ---- phrase phase --------------------------------------------------------------------------------------
+
+    private fun phrase(s: Song, marks: List<Mark>, medianBar: Long) {
+        val n4 = novelty(s, 4)
+        val n8 = novelty(s, 8)
+        val evidence = FloatArray(s.bars)
+        for (m in marks) {
+            val b = nearestBar(s, m.ms, medianBar / 3) ?: continue
+            evidence[b] = min(1f, evidence[b] + m.weight)
+        }
+        val score = FloatArray(s.bars) { n4[it] + n8[it] + evidence[it] }
+        fun phaseMean(offset: Int, period: Int): Float {
+            var sum = 0f
+            var count = 0
+            var b = offset.mod(period)
+            if (b == 0) b = period
+            while (b < s.bars) { sum += score[b]; count++; b += period }
+            return if (count == 0) 0f else sum / count
+        }
+        val phases = FloatArray(4) { phaseMean(it, 4) }
+        val order = phases.indices.sortedByDescending { phases[it] }
+        s.phrase = if (phases[order[0]] > 1e-4f) order[0] else 0
+        s.confidence = if (phases[order[0]] > 1e-4f) ((phases[order[0]] - phases[order[1]]) / phases[order[0]]).coerceIn(0f, 1f) else 0f
+        s.phrase8 = if (phaseMean(s.phrase + 4, 8) > phaseMean(s.phrase, 8)) s.phrase + 4 else s.phrase
+    }
+
+    /** Foote checkerboard novelty at each bar line, scaled to 0..1 over the song. */
+    private fun novelty(s: Song, half: Int): FloatArray {
+        val out = FloatArray(s.bars)
+        for (b in 2 until s.bars) {
+            val w = min(half, min(b, s.bars - b))
+            if (w < 2) continue
+            var sum = 0f
+            for (i in 1..w) for (j in 1..w) {
+                sum += s.sim(b - i, b - j) + s.sim(b + i - 1, b + j - 1) - s.sim(b - i, b + j - 1) - s.sim(b + i - 1, b - j)
+            }
+            out[b] = max(0f, sum / (w * w))
+        }
+        val top = out.max()
+        if (top > 1e-6f) for (i in out.indices) out[i] /= top
+        return out
+    }
+
+    private fun nearestBar(s: Song, ms: Long, within: Long): Int? {
+        var best = 0
+        for (b in 1 until s.bars) if (abs(s.start[b] - ms) < abs(s.start[best] - ms)) best = b
+        return best.takeIf { abs(s.start[it] - ms) <= within }
+    }
+
+    // ---- payoff bars -----------------------------------------------------------------------------------------
+
+    private fun clamp01(x: Float) = x.coerceIn(0f, 1f)
+
+    private fun payoffs(s: Song, marks: List<Mark>, medianBar: Long) {
+        val fluxZ = zscores(s.hit)
+        val build = run {
+            val zh = zscores(s.high); val zo = zscores(s.onset); val zs = zscores(s.sub)
+            FloatArray(s.bars) { zh[it] + zo[it] - .5f * zs[it] }
+        }
+        val hinted = HashMap<Int, Hint>()
+        for (m in marks) {
+            val h = m.hint ?: continue
+            nearestBar(s, m.ms, medianBar / 3)?.let { hinted[it] = h }
+        }
+        fun avg(a: FloatArray, from: Int, until: Int): Float {
+            var sum = 0f
+            for (i in from until until) sum += a[i]
+            return sum / (until - from)
+        }
+        // Next four bars against the four before, but only where bar b itself carries the step and the bar before
+        // had not already made it: otherwise the three bars ahead of a landing score the same as the landing.
+        fun step(a: FloatArray, b: Int): Float {
+            val pre = avg(a, b - 4, b)
+            val post = avg(a, b, b + 4)
+            return min(post - pre, min(a[b] - pre, post - a[b - 1]))
+        }
+        val brightDb = FloatArray(s.bars) { 10f * kotlin.math.log10(s.bright[it] + 1e-6f) }
+        val liftedChorus = BooleanArray(s.bars)
+        for (b in 4..(s.bars - 4)) {
+            val subRise = step(s.sub, b)
+            val sub = clamp01((subRise - 2f) / 8f)
+            // Slope of the build over the eight bars before: more highs and onsets with less bass.
+            val n = min(8, b)
+            var sx = 0f; var sy = 0f; var sxy = 0f; var sxx = 0f
+            for (i in 0 until n) {
+                val y = build[b - n + i]
+                sx += i; sy += y; sxy += i * y; sxx += i * i
+            }
+            val slope = (n * sxy - sx * sy) / max(1e-6f, n * sxx - sx * sx)
+            val tension = clamp01(slope * 8f / 3f)
+            val flux = clamp01(fluxZ[b] / 3f)
+            val rise = step(s.rms, b)
+            val loud = clamp01((rise - 1.5f) / 4.5f)
+            val jump = step(brightDb, b)
+            val bright = clamp01((jump - 1f) / 5f)
+            val prior = if (hinted[b] != null) 1f else 0f
+            s.payoff[b] = clamp01(.30f * sub + .20f * tension + .18f * flux + .12f * loud + .10f * bright + .10f * prior)
+            s.subTerm[b] = sub; s.tension[b] = tension; s.subRise[b] = subRise
+            liftedChorus[b] = hinted[b] == Hint.CHORUS && rise >= 1.5f
+        }
+        val picked = ArrayList<PayoffBar>()
+        for (b in (4..(s.bars - 4)).sortedByDescending { s.payoff[it] }) {
+            val kind = when {
+                s.payoff[b] >= .70f && s.subTerm[b] >= .45f && avg(s.cont, b, b + 4) >= .60f -> PayoffKind.DROP
+                // A drop that cuts in with no build before it: the section model hears one here and the bass proves it.
+                s.payoff[b] >= .45f && hinted[b] == Hint.DROP && s.subTerm[b] >= .45f &&
+                    avg(s.cont, b, b + 4) >= .60f -> PayoffKind.DROP
+                s.payoff[b] >= .55f || liftedChorus[b] -> PayoffKind.CHORUS_PAYOFF
+                else -> continue
+            }
+            if (picked.any { abs(it.bar - b) < 4 }) continue
+            picked += PayoffBar(b, s.start[b], kind, r2(s.payoff[b]), r2(s.subRise[b]), r2(s.tension[b]))
+        }
+        s.payoffs = picked.sortedBy { it.bar }
+    }
+
+    // ---- hook loops ------------------------------------------------------------------------------------------
+
+    private fun loops(s: Song, beatsMs: List<Long>, vocal50: FloatArray) {
+        val found = ArrayList<HookLoop>()
+        for (len in 1..2) for (start in s.bars / 2 until s.bars - len) {
+            if ((start - s.phrase).mod(2) != 0) continue
+            val from = s.start[start]
+            val until = s.barEnd(start + len - 1)
+            if (!steadyBeats(beatsMs, from, until)) continue
+            if ((start until start + len).any { s.rms[it] < s.core - 6f }) continue
+            val end = mean(vocal50, (until - LAST_MS) / 20, until / 20)
+            var peak = 0f
+            for (i in (from / 20).toInt().coerceIn(0, vocal50.size) until (until / 20).toInt().coerceIn(0, vocal50.size)) peak = max(peak, vocal50[i])
+            if (end > .60f && end > .75f * peak) continue
+            val repetition = max(sliceSim(s, start, start + len, len), sliceSim(s, start, start - len, len))
+            val seam = if (len == 2) s.alike(start, start + 1) else (s.alike(start, start - 1) + s.alike(start, start + 1)) / 2f
+            val closure = 1f - clamp01(end)
+            var matches = 0
+            for (j in 0..(s.bars - len)) if (abs(j - start) >= len && sliceSim(s, start, j, len) >= .85f) matches++
+            var level = 0f
+            for (b in start until start + len) level += s.rms[b]
+            val loud = clamp01((level / len - s.core + 6f) / 6f)
+            val salience = clamp01(matches / 4f) * loud
+            val score = .35f * repetition + .25f * seam + .20f * closure + .20f * salience
+            if (score < .65f) continue
+            found += HookLoop(start, len, from, until, r2(score), r2(closure), r2(salience), r2(mean(s.vocal, start, start + len)))
+        }
+        val kept = ArrayList<HookLoop>()
+        for (l in found.sortedByDescending { it.score }) {
+            if (kept.size < MAX_LOOPS && kept.none { l.startBar < it.startBar + it.bars && it.startBar < l.startBar + l.bars }) kept += l
+        }
+        s.loops = kept
+    }
+
+    private fun mean(a: FloatArray, from: Int, until: Int): Float {
+        var sum = 0f
+        for (i in from until until) sum += a[i]
+        return sum / (until - from)
+    }
+
+    private fun sliceSim(s: Song, a: Int, b: Int, len: Int): Float {
+        if (a < 0 || b < 0 || a + len > s.bars || b + len > s.bars) return 0f
+        var sum = 0f
+        for (i in 0 until len) sum += s.sim(a + i, b + i).coerceIn(0f, 1f)
+        return sum / len
+    }
+
+    /** Beats inside the cut are evenly spaced: no interval strays more than 15 ms from the median. */
+    private fun steadyBeats(beatsMs: List<Long>, from: Long, until: Long): Boolean {
+        val inside = beatsMs.filter { it in (from - 10)..(until + 10) }
+        if (inside.size < 4) return false
+        val gaps = inside.zipWithNext { a, b -> b - a }
+        val median = gaps.sorted()[gaps.size / 2]
+        return gaps.all { abs(it - median) <= 15L }
+    }
+
+    // ---- groove --------------------------------------------------------------------------------------------
+
+    /** Hat positions on the sixteenth grid and the lean of the off-sixteenths, over the loud bars. */
+    private fun groove(s: Song, pcm: FloatArray, rate: Int) {
+        val block = if (rate >= 16_000) 128 else 64
+        val count = pcm.size / block
+        // A third difference keeps only the very top of the spectrum, where hats live.
+        val env = FloatArray(count)
+        var x1 = 0f; var x2 = 0f; var x3 = 0f
+        for (b in 0 until count) {
+            var acc = 0f
+            for (i in b * block until (b + 1) * block) {
+                val x = pcm[i]
+                val y = x - 3f * x1 + 3f * x2 - x3
+                acc += y * y
+                x3 = x2; x2 = x1; x1 = x
+            }
+            env[b] = sqrt(acc / block)
+        }
+        val hist = FloatArray(16)
+        var used = 0
+        // Where the onsets fall inside an eighth, in 1/20ths of a sixteenth.
+        val inEighths = FloatArray(40)
+        val perBar = FloatArray(16)
+        for (bar in 0 until s.bars) {
+            if (s.rms[bar] < s.core - 6f) continue
+            perBar.fill(0f)
+            val length = (s.barEnd(bar) - s.start[bar]).toDouble()
+            val first = max(2, (s.start[bar] * rate / 1000 / block).toInt())
+            val last = min(count, (s.barEnd(bar) * rate / 1000 / block).toInt())
+            var barTotal = 0f
+            for (b in first until last) {
+                val onset = env[b] - max(env[b - 1], env[b - 2])
+                if (onset <= 0f) continue
+                val phase = ((b * block + block / 2) * 1000.0 / rate - s.start[bar]) / length * 16.0
+                perBar[phase.roundToInt().mod(16)] += onset
+                barTotal += onset
+                inEighths[(phase.mod(2.0) * 20).toInt().coerceIn(0, 39)] += onset
+            }
+            if (barTotal <= 0f) continue
+            for (i in 0 until 16) hist[i] += perBar[i] / barTotal
+            used++
+        }
+        if (used < 4) return
+        s.hats16 = hist.map { (it / used * 1000f).roundToInt() / 1000f }
+        s.swing = swing(inEighths)
+    }
+
+    /**
+     * Swing from where the off-sixteenth hats sit between two eighth-note hits, measured from the hits themselves so
+     * a grid that runs a few ms early or late does not lean it. 1.0 sixteenth after the hit is straight (.5), 1.33 is
+     * triplet swing (.67). Anything without a clear off-sixteenth peak reads straight.
+     */
+    private fun swing(h: FloatArray): Float {
+        fun at(i: Int) = h[i.mod(h.size)]
+        fun mass(c: Int): Float { var m = 0f; for (k in -4..4) m += at(c + k); return m }
+        fun centre(c: Int): Float { var m = 0f; var w = 0f; for (k in -4..4) { m += k * at(c + k); w += at(c + k) }; return c + m / w }
+        val hit = h.indices.maxByOrNull { mass(it) } ?: return .5f
+        // The off-sixteenth lies 16-31 bins (.8-1.55 sixteenths) after the hit, clear of the next one.
+        val off = (hit + 16..hit + 31).maxByOrNull { mass(it) } ?: return .5f
+        val floor = h.sortedArray()[h.size / 2]
+        if (mass(off) < .15f * mass(hit) || mass(off) / 9f < 2.5f * floor) return .5f
+        return ((centre(off) - centre(hit)) / 20f / 2f).coerceIn(.5f, .72f)
+    }
+
+    /** Share of the energy that is not held over about nine frames: what a median filter along time takes out as tone. */
+    private fun percussiveShare(fr: Frames): Float {
+        val tmp = FloatArray(9)
+        var hit = 0.0
+        var all = 0.0
+        for (b in 0 until BANDS) for (f in 0 until fr.count) {
+            for (i in 0 until 9) {
+                val v = fr.ms[(f + i - 4).coerceIn(0, fr.count - 1) * BANDS + b]
+                var j = i
+                while (j > 0 && tmp[j - 1] > v) { tmp[j] = tmp[j - 1]; j-- }
+                tmp[j] = v
+            }
+            val v = fr.ms[f * BANDS + b]
+            hit += max(0f, v - tmp[4])
+            all += v
+        }
+        return if (all > 0.0) (hit / all).toFloat().coerceIn(0f, 1f) else 0f
+    }
+}

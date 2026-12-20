@@ -97,7 +97,7 @@ class Vc167CacheAndSectionsTest {
         val legacyDir = File(dir, "smart_analysis")
         val vc165File = legacyDir.listFiles()!!.single { it.name.endsWith(".json") }
         val vc165Text = vc165File.readText()
-            .replace("full-ort-1.31.0-cpu-vc166-sections1", "full-ort-1.31.0-cpu-keyfix1")
+            .replace("full-ort-1.31.0-cpu-vc168-craft1", "full-ort-1.31.0-cpu-keyfix1")
         assertTrue(vc165Text.contains("full-ort-1.31.0-cpu-keyfix1"))
         vc165File.writeText(vc165Text)
 

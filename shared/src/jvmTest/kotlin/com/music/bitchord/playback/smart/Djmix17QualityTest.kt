@@ -100,28 +100,28 @@ class Djmix17QualityTest {
         val currentText = file.readText()
         assertTrue(currentText.contains("\"version\":5"), "expected schema v5: $currentText")
         assertTrue(
-            currentText.contains("full-ort-1.31.0-cpu-vc166-sections1"),
-            "expected vc166-sections1 provenance: $currentText",
+            currentText.contains("full-ort-1.31.0-cpu-vc168-craft1"),
+            "expected vc168-craft1 provenance: $currentText",
         )
 
         // Stale v4 entry with old provenance must be discarded.
         val v4Text = currentText
             .replace("\"version\":5", "\"version\":4")
-            .replace("full-ort-1.31.0-cpu-vc166-sections1", "full-ort-1.31.0-cpu")
+            .replace("full-ort-1.31.0-cpu-vc168-craft1", "full-ort-1.31.0-cpu")
         file.writeText(v4Text)
         assertNull(store.load("bubble-tea"), "v4 entry must be discarded")
         assertTrue(!file.exists(), "stale v4 file must be deleted")
 
         // Re-save, then downgrade provenance to vc165 keyfix1: must be discarded.
         store.save("bubble-tea", fullAnalysis().copy(trackId = "bubble-tea", key = "Ab major", keyConfidence = 0.9))
-        val vc165Text = file.readText().replace("full-ort-1.31.0-cpu-vc166-sections1", "full-ort-1.31.0-cpu-keyfix1")
+        val vc165Text = file.readText().replace("full-ort-1.31.0-cpu-vc168-craft1", "full-ort-1.31.0-cpu-keyfix1")
         file.writeText(vc165Text)
         assertNull(store.load("bubble-tea"), "vc165 keyfix1 entry must be discarded")
         assertTrue(!file.exists(), "stale vc165 provenance file must be deleted")
 
         // Re-save, then downgrade provenance only: must still be discarded.
         store.save("bubble-tea", fullAnalysis().copy(trackId = "bubble-tea", key = "Ab major", keyConfidence = 0.9))
-        val oldProvText = file.readText().replace("full-ort-1.31.0-cpu-vc166-sections1", "full-ort-1.31.0-cpu")
+        val oldProvText = file.readText().replace("full-ort-1.31.0-cpu-vc168-craft1", "full-ort-1.31.0-cpu")
         file.writeText(oldProvText)
         assertNull(store.load("bubble-tea"), "old provenance entry must be discarded")
         assertTrue(!file.exists(), "stale provenance file must be deleted")

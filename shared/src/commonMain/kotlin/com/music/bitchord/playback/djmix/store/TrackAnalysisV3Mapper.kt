@@ -197,6 +197,7 @@ object TrackAnalysisV3Mapper {
             pickupTimeMs = analysis.pickupTime?.takeIf { it.isFinite() && it >= 0.0 && it <= durationSec }
                 ?.let { (it * 1000.0).roundToLong() },
             beatsWholeTrack = wholeTrackBeatsOf(analysis).isNotEmpty(),
+            craft = analysis.craft,
         )
     }
 
@@ -333,6 +334,7 @@ object TrackAnalysisV3Mapper {
             shortTermLufsCurve = v3.shortTermLufsCurve.map {
                 if (it.isFinite() || provenance.boundedHeadTail && it.isNaN()) it else -70f
             },
+            craft = v3.craft,
         )
     }
 

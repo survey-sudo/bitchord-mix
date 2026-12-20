@@ -189,6 +189,8 @@ data class TrackAnalysis(
      * the perception pass did not run; drives level-aware planning.
      */
     val shortTermLufsCurve: List<Float> = emptyList(),
+    /** Bar-level landing, loop and groove evidence of a 4/4 song; null when it could not be measured. */
+    val craft: com.music.bitchord.djmix.core.contracts.CraftFeaturesV1? = null,
 ) {
     /**
      * Whether this analysis actually describes a track, as opposed to standing
