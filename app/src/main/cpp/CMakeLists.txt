@@ -38,6 +38,7 @@ add_library(bitchord_analysis SHARED
     ${BITCHORD_NATIVE_DIR}/analyzer/vocal_spectrogram.cpp
     ${BITCHORD_NATIVE_DIR}/analyzer/structure_frames.cpp
     ${BITCHORD_NATIVE_DIR}/analyzer/perception.cpp
+    ${BITCHORD_NATIVE_DIR}/analyzer/section_features.cpp
     # AUTOMIX-V2(B): 4-stem separation DSP (STFT/Wiener/iSTFT/chunking) + JNI.
     ${BITCHORD_NATIVE_DIR}/analyzer/stem_dsp.cpp
     jni/analysis_jni.cpp

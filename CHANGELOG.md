@@ -3,6 +3,27 @@
 One short section per build (Part B11.3). Install with `adb install -r`
 only — never uninstall, never clear data. versionCode only goes up.
 
+## 1.11.1-mix+71 (vc166 / AE 4)
+
+Songs are split into their real parts by a bundled section model, transitions line up with those parts,
+and green signed builds publish themselves to GitHub Releases for in-app updates.
+
+- **Bundled section model (`sections_int8.ort`, 3.3 MB, offline CPU).** Runs once per full song on
+  beat-half mel features (`section_features.cpp`) matching the Harmonix Set training front end, then
+  feeds that one map into both structure analyzers so they no longer disagree.
+- **Steadier downbeat counting.** The bar tracker now steps over missed beats instead of drifting off
+  beat one for the rest of a phrase (75% vs 68% on well-tracked held-out songs).
+- **Section-to-section blend placement and scoring.** The planner now tries blends that leave at the
+  end of A's section and hand over at the start of B's, scores boundaries by model confidence, and
+  penalizes cutting mid-chorus. Across all 423 test pairs, handovers within 0.6 s of A's section end
+  rose from 12.1% to 36.2%, B's section start from 11.1% to 48.0%, both together from 1.4% to 26.0%,
+  and mid-chorus cuts dropped from 124 to 71.
+- **Automatic in-app updates.** `android-ci.yml` now publishes every green, signed, audited VC bump to
+  GitHub Releases (`tools/release/publish-release.sh`) with idempotency and monotonic `versionCode`
+  guards, `release.yml` attaches the CI synthetic MixQ report when no devbox HTML report is committed,
+  and the app re-checks on foreground return (3 h success / 10 min error cooldown).
+- **Audit fixture fix.** `tools/test_audit_apk.py` now checks all three bundled `.ort` model hashes.
+
 ## 1.11.1-mix+70 (vc165 / AE 4)
 
 Songs far apart in tempo are blended instead of cut.

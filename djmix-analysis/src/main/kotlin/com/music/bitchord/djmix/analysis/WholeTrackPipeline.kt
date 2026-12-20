@@ -7,6 +7,7 @@ import com.music.bitchord.playback.smart.AnalysisRegion
 import com.music.bitchord.playback.smart.BeatTracker
 import com.music.bitchord.playback.smart.MelSpectrogram
 import com.music.bitchord.playback.smart.SeamedBeats
+import com.music.bitchord.playback.smart.SectionModel
 import com.music.bitchord.playback.smart.TrackFeatures
 import com.music.bitchord.playback.smart.VocalPresence
 import com.music.bitchord.playback.smart.PcmSongMap
@@ -27,6 +28,7 @@ class WholeTrackPipeline(
     private val logSink: LogSink? = null,
     private val nowMs: () -> Long = { System.currentTimeMillis() },
     private val stemVocal: (() -> VocalExecutionResult?)? = null,
+    private val sectionModel: SectionModel? = null,
 ) {
     data class WholeTrack(
         val analysis: TrackAnalysis?, val decodedShort: Boolean = false, val aborted: Boolean = false,
@@ -144,16 +146,18 @@ class WholeTrackPipeline(
         val durationMs = (duration * 1000.0).roundToLong()
         val audibleEnd = features.contentEndTime.takeIf { it > 0.0 && it <= duration } ?: duration
         val extra = durationMs in 1L..600_000L && refined.beatsMs.isNotEmpty()
+        val heard = if (fullGrid != null) sectionModel?.analyze(perceptionPcm, rate, refined.beatsMs, refined.downbeatsMs,
+            meter, (audibleEnd * 1000.0).roundToLong()) else null
         val structure = if (extra) TrackStructureAnalyzer().analyze(
             TrackStructureRequest(perceptionPcm, rate, durationMs, leading.bpm, refined.beatsMs,
-                refined.downbeatsMs, meter, presence ?: FloatArray(0), (audibleEnd * 1000.0).roundToLong()),
+                refined.downbeatsMs, meter, presence ?: FloatArray(0), (audibleEnd * 1000.0).roundToLong(), heard = heard),
         ) else null
         val breathPockets = if (extra) VocalPhraseTracker.detectBreathPockets(perceptionPcm, rate) else emptyList()
         val mask = VocalPresence.toVocalActivityMask(windows = vocalWindows, energyCurve = features.energyCurve, neutralValue = 0.2)
         // Export must surface a failed map instead of silently publishing partial evidence.
         val map = PcmSongMap.analyze(trackId, featurePcm, TrackFeatures.sampleRate, leading.bpm, duration,
             audibleEnd, downs.toDoubleArray().takeIf { it.isNotEmpty() }, presence, features.vocalActivityMask,
-            "", AnalysisConfig.MAX_WHOLE_MODEL_SECONDS.toDouble(), nowMs(), nowMs)
+            "", AnalysisConfig.MAX_WHOLE_MODEL_SECONDS.toDouble(), nowMs(), nowMs, heard, meter)
         val exit = PcmSongMap.exitPoints(features, map, audibleEnd)
         val analysis = TrackAnalysis(
             status = TrackAnalysis.STATUS_READY, trackId = trackId, duration = duration, quality = TrackAnalysis.QUALITY_FULL,

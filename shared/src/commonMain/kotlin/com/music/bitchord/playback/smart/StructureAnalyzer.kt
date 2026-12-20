@@ -2,6 +2,7 @@ package com.music.bitchord.playback.smart
 
 import com.music.bitchord.playback.smart.structure.AutomixV2Structure
 import com.music.bitchord.playback.smart.structure.BarFeatureExtractor
+import com.music.bitchord.playback.smart.structure.SectionMap
 import com.music.bitchord.playback.smart.structure.StemBars
 import com.music.bitchord.playback.smart.structure.StructureResult
 import com.music.bitchord.playback.smart.structure.StructureV2
@@ -65,6 +66,7 @@ object StructureAnalyzer {
         v2Vocal: FloatArray? = null,
         /** V2 beat-grid confidence measured by [BarFeatureExtractor]; null falls back to [gridConfidence]. */
         v2GridConfidence: Float? = null,
+        heard: SectionMap? = null,
     ): SongMap {
         checkTime(startedMs, now)
         val n = bars.size
@@ -128,6 +130,7 @@ object StructureAnalyzer {
                 lyricPrior = lyricPrior,
                 gridConfidence = v2GridConfidence ?: gridConfidence,
                 stems = stems,
+                heard = heard,
             )
         }.getOrNull() ?: return base
         return runCatching { mergeV2(base, v2, bars, sung, contentEnd, gridConfidence) }.getOrElse { base }
@@ -152,7 +155,7 @@ object StructureAnalyzer {
         val builds = v2.builds.map { v2.barTime(it.startBar)..v2.barTime(it.endBar) }
         val breakdowns = v2.breakdowns.map { v2.barTime(it.startBar)..v2.barTime(it.endBar) }
         val repeats = v2.families.map { fam -> fam.map { v2.barTime(it) } }
-        val apply = v2.labelConfidence >= AutomixV2Structure.minLabelConfidence &&
+        val apply = (v2.heard && v2.sections.isNotEmpty()) || v2.labelConfidence >= AutomixV2Structure.minLabelConfidence &&
             v2.phraseConfidence >= AutomixV2Structure.minPhraseConfidence &&
             (v2.hasChorusFamily || v2.drops.isNotEmpty()) && v2.sections.isNotEmpty()
         if (!apply) {
@@ -206,7 +209,7 @@ object StructureAnalyzer {
         }
         var tag = v2.sections.size
         // vc80 pre-chorus / build that lands on a v2 chorus or drop.
-        for (old in base.sections) {
+        if (!v2.heard) for (old in base.sections) {
             if (old.fn != SectionFn.PRE_CHORUS && old.fn != SectionFn.BUILD) continue
             val landing = v2.sections.firstOrNull {
                 (it.kind == SectionKind.CHORUS || it.kind == SectionKind.DROP) && abs(it.startBar - old.endBar) <= 1
@@ -366,7 +369,12 @@ object StructureAnalyzer {
         v2Vocal: FloatArray? = null,
         inputFingerprint: String = "",
         frameProvider: FrameProvider? = null,
+        /** The song's parts from the section model; null keeps the DSP estimate. */
+        heard: SectionMap? = null,
+        /** The song's meter. Only read together with [heard]: without it this pass has always counted in fours. */
+        beatsPerBar: Int = 4,
     ): SongMap {
+        val meter = if (heard != null) beatsPerBar.coerceIn(2, 12) else 4
         fun v2HasBudget() = startedMs <= 0L || now() <= 0L || now() - startedMs < PhraseConfig.STRUCT_TIMEOUT_MS / 2
         val monoSize = resampledSize(pcm.size, sampleRate, RATE)
         val batch = frameProvider?.extract(pcm, sampleRate, AutomixV2Structure.enabled && v2HasBudget())
@@ -377,7 +385,7 @@ object StructureAnalyzer {
         val effectiveDuration = if (fullTrackDurationSec > 0.0) maxOf(pcmDurationSec, fullTrackDurationSec) else pcmDurationSec
         val effectivePartial = partial || (fullTrackDurationSec > pcmDurationSec + 1.0)
         val beatSec = 60.0 / bpm.coerceAtLeast(1.0)
-        val barSec = beatSec * 4.0
+        val barSec = beatSec * meter
         val barsN = max(1, (pcmDurationSec / barSec).toInt())
         var downbeats = DoubleArray(barsN) { it * barSec }
         // AUTOMIX-V2(D): own frame geometry at the caller's rate + bar-phase repair.
@@ -387,7 +395,7 @@ object StructureAnalyzer {
         if (AutomixV2Structure.enabled && (batch?.v2 != null || v2HasBudget())) {
             runCatching {
                 val v2Frames = batch?.v2 ?: BarFeatureExtractor.frames(pcm, sampleRate)
-                val hinted = gridFromHint(downbeatsHint, barSec, pcmDurationSec)
+                val hinted = heard?.let { measuredBars(downbeatsHint, barSec, pcmDurationSec) } ?: gridFromHint(downbeatsHint, barSec, pcmDurationSec)
                 val est = if (hinted == null && AutomixV2Structure.estimateGrid) {
                     BarFeatureExtractor.estimateGrid(v2Frames, bpm, pcmDurationSec)
                 } else {
@@ -395,9 +403,9 @@ object StructureAnalyzer {
                 }
                 val grid = hinted ?: est?.downbeats
                 val chosen = if (grid != null && grid.isNotEmpty() && (hinted != null || grid[0] > 1e-9)) grid else downbeats
-                v2Bars = BarFeatureExtractor.bars(v2Frames, chosen, 4, barSec)
+                v2Bars = BarFeatureExtractor.bars(v2Frames, chosen, meter, barSec)
                 downbeats = chosen
-                v2GridConfidence = est?.confidence ?: BarFeatureExtractor.gridConfidence(v2Frames, chosen, 4, barSec)
+                v2GridConfidence = est?.confidence ?: BarFeatureExtractor.gridConfidence(v2Frames, chosen, meter, barSec)
             }.onFailure {
                 v2Bars = null
                 v2GridConfidence = null
@@ -407,11 +415,11 @@ object StructureAnalyzer {
         val fluxPeak = frames.maxOfOrNull { it.flux } ?: 0f
         val activation = if (fluxPeak <= 1e-6f) 0f else (frames.map { it.flux }.average() / fluxPeak).toFloat()
         val map = analyseBars(
-            trackKey, effectiveDuration, bpm, 4, downbeats, bars,
+            trackKey, effectiveDuration, bpm, meter, downbeats, bars,
             mask, lyricPrior, gridConfidence = if (activation < PhraseConfig.ACTIVATION_FLOOR) 0.3f else 0.8f,
             tempoStable = true, activation = activation, speechLike = false, partial = effectivePartial,
             startedMs = startedMs, now = now, v2Bars = v2Bars, stems = stems, v2Vocal = v2Vocal,
-            v2GridConfidence = v2GridConfidence,
+            v2GridConfidence = v2GridConfidence, heard = heard,
         )
         val outcome = when {
             map.structure == null -> com.music.bitchord.djmix.core.contracts.StructurePassOutcome.SKIPPED
@@ -424,6 +432,31 @@ object StructureAnalyzer {
                 AutomixV2Structure.VERSION, inputFingerprint, outcome, 0,
                 (pcmDurationSec * 1000).toLong(), (effectiveDuration * 1000).toLong()),
         )
+    }
+
+    /**
+     * Every bar of the song, from the bars that were measured: holes are filled evenly and both ends are
+     * extended, but a measured bar is never moved. [gridFromHint] gives up on the whole song at the first
+     * odd gap and counts from the tempo instead, which is bars off by the end of a hand-played one.
+     */
+    internal fun measuredBars(hint: DoubleArray?, barSec: Double, pcmDurationSec: Double): DoubleArray? {
+        if (hint == null || barSec <= 0.0) return null
+        val d = hint.filter { it.isFinite() && it >= 0.0 && it < pcmDurationSec }.distinct().sorted()
+        if (d.size < 8) return null
+        val typical = d.zipWithNext { a, b -> b - a }.sorted().let { it[it.size / 2] }
+        if (abs(typical - barSec) / barSec > 0.04) return null
+        val out = ArrayList<Double>()
+        var t = d.first() - typical
+        while (t >= 0.0) { out.add(0, t); t -= typical }
+        for ((a, b) in d.zipWithNext()) {
+            out += a
+            val count = ((b - a) / typical).roundToInt()
+            for (k in 1 until count) out += a + (b - a) * k / count
+        }
+        out += d.last()
+        t = d.last() + typical
+        while (t + typical <= pcmDurationSec) { out += t; t += typical }
+        return out.toDoubleArray()
     }
 
     /**

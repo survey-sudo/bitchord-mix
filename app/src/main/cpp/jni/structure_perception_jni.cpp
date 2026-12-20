@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "analyzer/perception.h"
+#include "analyzer/section_features.h"
 #include "analyzer/structure_frames.h"
 
 namespace {
@@ -156,6 +157,22 @@ Java_com_music_bitchord_playback_smart_NativeTrackDsp_nativeChroma(
     const auto beats = ReadTimes(env, beats_ms);
     if (env->ExceptionCheck()) return nullptr;
     return Floats(env, bitchord::smart::ComputeBeatChroma(input.data, input.size, rate, beats));
+  } catch (const std::bad_alloc&) {
+    return nullptr;
+  }
+}
+
+JNIEXPORT jfloatArray JNICALL
+Java_com_music_bitchord_playback_smart_NativeTrackDsp_nativeSectionFeatures(
+    JNIEnv* env, jclass, jfloatArray pcm, jint rate, jlongArray beats_ms) {
+  try {
+    const PcmRead input(env, pcm);
+    if (!input.data) return nullptr;
+    const auto times = ReadTimes(env, beats_ms);
+    if (env->ExceptionCheck()) return nullptr;
+    std::vector<double> beats(times.size());
+    for (size_t i = 0; i < times.size(); ++i) beats[i] = static_cast<double>(times[i]) / 1000.0;
+    return Floats(env, bitchord::smart::SectionFeatures(input.data, input.size, rate, beats));
   } catch (const std::bad_alloc&) {
     return nullptr;
   }

@@ -2,6 +2,7 @@ package com.music.bitchord.playback.smart
 
 import com.music.bitchord.playback.smart.structure.IntroSalience
 import com.music.bitchord.playback.smart.structure.IntroSalienceKind
+import com.music.bitchord.playback.smart.structure.SectionMap
 import com.music.bitchord.playback.smart.structure.StructureTuning
 import com.music.bitchord.playback.smart.structure.StructureV2
 import com.music.bitchord.playback.smart.structure.V2Section
@@ -18,6 +19,7 @@ object PcmSongMap {
         effectiveDuration: Double, audibleEndSec: Double, downbeatsHint: DoubleArray?,
         presence50fps: FloatArray?, dspMask: List<Double>, inputFingerprint: String,
         maxSeconds: Double, started: Long, nowMs: () -> Long,
+        heard: SectionMap? = null, beatsPerBar: Int = 4,
     ): SongMap {
         val fullCap = (structRate * maxSeconds).toInt().coerceAtLeast(1)
         val fullPcm = if (featureSamples.size > fullCap) featureSamples.copyOf(fullCap) else featureSamples
@@ -48,6 +50,8 @@ object PcmSongMap {
                 downbeatsHint = downbeatsHint,
                 v2Vocal = syvenuMask ?: dspV2Vocal,
                 frameProvider = NativeTrackDsp,
+                heard = heard,
+                beatsPerBar = beatsPerBar,
             )
         val baseMap = if (!map.partial && effectiveDuration > fullPcmDuration + 1.0) map.copy(partial = true) else map
         return applyPcmFalseEndingsAndIntroSalience(baseMap, fullPcm, structRate, audibleEndSec)

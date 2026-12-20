@@ -45,6 +45,7 @@ def make_zip(path: Path, payload: bytes) -> None:
             archive.writestr(f"lib/arm64-v8a/libbitchord_{name}.so", payload)
         archive.writestr("assets/nirovi_int8.ort", b"n" * 7948784, compress_type=zipfile.ZIP_DEFLATED)
         archive.writestr("assets/syvenu.ort", b"s" * 2349304, compress_type=zipfile.ZIP_DEFLATED)
+        archive.writestr("assets/sections_int8.ort", b"p" * 3357712, compress_type=zipfile.ZIP_DEFLATED)
         archive.writestr("assets/models.json", b"{}")
         for index in range(28):
             archive.writestr(f"assets/recipes/r{index:02d}.json", b"{}")
@@ -73,7 +74,14 @@ def run_case(temp: Path, name: str, payload: bytes, readelf_output: str | None, 
     # process so fixtures stay tiny and deterministic.
     (fake_bin / "sha256sum").write_text(
         "#!/bin/sh\ncase \"$1\" in\n"
-        "*bitchord-ort-asset*) if [ -e \"$SHA_STATE\" ]; then n=\"1866a5955ed6b0e80f807cb49f56af530121064b8ea5322026566126eb3cd4f3\"; else touch \"$SHA_STATE\"; n=\"7454d98ab6a88c0b7fe5e91c556b4766ebfabfe3d31ebd61187a033fed489387\"; fi;;\n"
+        "*bitchord-ort-asset*) "
+        "c=0; [ -f \"$SHA_STATE\" ] && c=$(cat \"$SHA_STATE\"); "
+        "echo $((c + 1)) > \"$SHA_STATE\"; "
+        "case \"$c\" in "
+        "0) n=\"7454d98ab6a88c0b7fe5e91c556b4766ebfabfe3d31ebd61187a033fed489387\";; "
+        "1) n=\"1866a5955ed6b0e80f807cb49f56af530121064b8ea5322026566126eb3cd4f3\";; "
+        "*) n=\"4012ef53cfbd1815f32805cb061c38c234d91cea7466aca5fdf98f8163bc799f\";; "
+        "esac;;\n"
         "*bitchord-ort-core*) n=\"fcec92f4ef56964a2ba312cfcadbdbe03070a3165069712a41b4ce7115efa61f\";;\n"
         "*) n=fixture;;\nesac\nprintf '%s  %s\\n' \"$n\" \"$1\"\n",
         encoding="utf-8",

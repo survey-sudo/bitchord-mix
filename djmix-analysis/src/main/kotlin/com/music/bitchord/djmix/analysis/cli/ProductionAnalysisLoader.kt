@@ -7,6 +7,7 @@ import com.music.bitchord.djmix.analysis.NoOpThermalPolicy
 import com.music.bitchord.djmix.analysis.StemSeparatorJvm
 import com.music.bitchord.djmix.analysis.VocalPresence
 import com.music.bitchord.djmix.analysis.asBackend
+import com.music.bitchord.playback.smart.SectionModel
 import com.music.bitchord.playback.smart.StemModels
 import java.io.File
 
@@ -20,6 +21,8 @@ object ProductionAnalysisLoader {
     ): AnalysisPipeline.ProductionAnalysis {
         val beatModel = verifiedModel(modelDirectory, "nirovi_int8.ort", 7_948_784L,
             "7454d98ab6a88c0b7fe5e91c556b4766ebfabfe3d31ebd61187a033fed489387")
+        val sectionFile = verifiedModel(modelDirectory, SectionModel.MODEL_ASSET, 3_357_712L,
+            "4012ef53cfbd1815f32805cb061c38c234d91cea7466aca5fdf98f8163bc799f")
         val fallbackModel by lazy {
             verifiedModel(modelDirectory, "syvenu.ort", 2_349_304L,
                 "1866a5955ed6b0e80f807cb49f56af530121064b8ea5322026566126eb3cd4f3")
@@ -30,13 +33,16 @@ object ProductionAnalysisLoader {
         val activeCache = cacheDir.takeIf { useCache }
         val beatBackend = BeatTracker(modelPath = { beatModel.file.absolutePath }).asBackend()
         val vocalBackend = VocalPresence(modelPath = { fallbackModel.file.absolutePath }).asBackend()
+        val sectionModel = SectionModel(modelPath = { sectionFile.file.absolutePath })
         try {
             val result = AnalysisPipeline.analyzeProduction(
                 trackId = trackId, pcm = audio.mono(), sampleRate = audio.sampleRate,
                 durationSeconds = audio.frames.toDouble() / audio.sampleRate,
                 beatBackend = beatBackend, vocalBackend = vocalBackend, thermalPolicy = NoOpThermalPolicy,
                 modelVersions = mapOf("beat" to "${beatModel.file.name}:sha256=${beatModel.sha256}",
+                    "sections" to "${sectionFile.file.name}:sha256=${sectionFile.sha256}",
                     "structure" to "playback-StructureV2"),
+                sectionModel = sectionModel,
                 contentHash = contentHash,
                 stemVocal = {
                     if (!stemFile.isFile) null else try {
@@ -82,6 +88,7 @@ object ProductionAnalysisLoader {
         } finally {
             beatBackend.release()
             vocalBackend.release()
+            sectionModel.release()
         }
     }
 

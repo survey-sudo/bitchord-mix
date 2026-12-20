@@ -191,10 +191,11 @@ check_ort_asset() {
 }
 check_ort_asset "nirovi_int8.ort" "7948784" "7454d98ab6a88c0b7fe5e91c556b4766ebfabfe3d31ebd61187a033fed489387"
 check_ort_asset "syvenu.ort" "2349304" "1866a5955ed6b0e80f807cb49f56af530121064b8ea5322026566126eb3cd4f3"
+check_ort_asset "sections_int8.ort" "3357712" "4012ef53cfbd1815f32805cb061c38c234d91cea7466aca5fdf98f8163bc799f"
 
 # Any other .ort asset is stray (stems/vocal fallback models ship via
 # the models-v1 release, not the APK).
-extra_ort=$(printf '%s\n' "$listing" | grep -iE '^[[:space:]]*[0-9]+[[:space:]].*assets/[^[:space:]]*\.ort$' | grep -vE 'assets/(nirovi_int8|syvenu)\.ort$' || true)
+extra_ort=$(printf '%s\n' "$listing" | grep -iE '^[[:space:]]*[0-9]+[[:space:]].*assets/[^[:space:]]*\.ort$' | grep -vE 'assets/(nirovi_int8|syvenu|sections_int8)\.ort$' || true)
 if [ -n "$extra_ort" ]; then
   bad "unexpected .ort asset(s) under assets/:"
   printf '%s\n' "$extra_ort" | sed 's/^/        /'

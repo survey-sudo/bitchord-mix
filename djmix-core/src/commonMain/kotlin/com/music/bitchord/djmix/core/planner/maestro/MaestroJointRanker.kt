@@ -38,6 +38,7 @@ import com.music.bitchord.djmix.core.recipes.ClubEngineCurves
 import com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.roundToLong
 import kotlin.math.cos
 import kotlin.math.log10
 import kotlin.math.sin
@@ -60,6 +61,14 @@ internal object MaestroJointRanker {
     private const val VARIETY_SCORE_TOLERANCE = 0.06
     private const val RECIPE_VARIETY_WINDOW = 3
     private const val BAR_ALIGNED_LANDING_FIT = .72
+    private const val CUT_PEAK_FIT = .50
+    private val PEAK_SECTIONS = setOf(SectionType.CHORUS, SectionType.POST_CHORUS, SectionType.HOOK, SectionType.DROP)
+
+    /** Between a plain bar and a certain section start, as sure as the analysis is. 0 when nothing is marked there. */
+    private fun markFit(track: TrackAnalysisV3, atMs: Long, toleranceMs: Long): Double {
+        val confidence = TrackSignalOps.boundaryConfidence(track, atMs, toleranceMs)?.takeIf { it > 0f } ?: return 0.0
+        return BAR_ALIGNED_LANDING_FIT + (1 - BAR_ALIGNED_LANDING_FIT) * (confidence / .65).coerceAtMost(1.0)
+    }
 
     internal data class CandidateScore(val total: Double, val fit: Double, val parts: Map<String, Double> = emptyMap())
 
@@ -425,7 +434,7 @@ internal object MaestroJointRanker {
         }
     }
 
-    private fun TransitionPlanV1.incomingStrikeMs(): Double = recipeParams[MusicalEventAlignment.IN_SOURCE_MS]
+    internal fun TransitionPlanV1.incomingStrikeMs(): Double = recipeParams[MusicalEventAlignment.IN_SOURCE_MS]
         ?: incomingAt((swapDownbeatMs - frozenExitMs).toDouble()).toDouble()
 
     // Compare only already admitted alternatives, at the same resolved B landmark. A relay is
@@ -483,7 +492,11 @@ internal object MaestroJointRanker {
         val resolvesBuild = outgoingBuildEnds.any { abs(TrackSignalOps.musicalArrivalAt(out, it) - outStrike) <= 40 }
         val strikePhrase = out.structure.phrases.any { it.confidence >= .65f && abs(it.timeMs - outStrike) <= 40 }
         val strikeBar = out.downbeatsMs.any { abs(it - outStrike) <= 40 }
-        val outgoingPhraseFit = when {
+        // A handover inside A's chorus cuts it short. Halfway, after a whole eight bars, is where choruses repeat.
+        val cutsPeak = out.structure.sections.any { it.type in PEAK_SECTIONS && it.confidence >= .5f &&
+            outStrike > it.startMs + 1.5 * outBar && outStrike < it.endMs - 1.5 * outBar &&
+            abs((outStrike - it.startMs) / outBar - 8 * ((outStrike - it.startMs) / outBar / 8).roundToLong()) > .25 }
+        val outgoingMarkFit = maxOf(markFit(out, outStrike.roundToLong(), phraseTolerance), when {
             // The bridge is placed at a verified ending and an incoming downbeat, not at a guessed exit bar.
             plan.choreography?.sparseBridgeDeck != null -> 1.0
             landsOnDrop && resolvesBuild -> 1.0
@@ -492,7 +505,9 @@ internal object MaestroJointRanker {
             out.structure.phrases.any { it.confidence >= .65f && abs(it.timeMs - activeStart) <= phraseTolerance } -> 1.0
             out.downbeatsMs.any { abs(it - activeStart) <= phraseTolerance } -> BAR_ALIGNED_LANDING_FIT
             else -> .30
-        }
+        })
+        val outgoingPhraseFit = if (cutsPeak && plan.choreography?.sparseBridgeDeck == null && !landsOnDrop)
+            minOf(outgoingMarkFit, CUT_PEAK_FIT) else outgoingMarkFit
 
         // A good exit is not proof that B takes over at a phrase. Evaluate B on its
         // source clock at the actual strike, not frozenEntryMs or an envelope start.
@@ -507,7 +522,8 @@ internal object MaestroJointRanker {
             incoming.structure.phrases.any { it.confidence >= .65f && abs(it.timeMs - inStrike) <= landingTol } -> 1.0
             incoming.structure.sections.any { it.confidence >= .65f && abs(it.startMs - inStrike) <= landingTol &&
                 it.type !in setOf(SectionType.OUTRO, SectionType.FADE_OUT, SectionType.SILENCE) } -> 1.0
-            incoming.gridConfidence >= .65f && incoming.downbeatsMs.any { abs(it - inStrike) <= landingTol } -> BAR_ALIGNED_LANDING_FIT
+            incoming.gridConfidence >= .65f && incoming.downbeatsMs.any { abs(it - inStrike) <= landingTol } ->
+                maxOf(BAR_ALIGNED_LANDING_FIT, markFit(incoming, inStrike.roundToLong(), landingTol))
             else -> .45 // unknown is not proof of a clash, nor an established phrase landing
         }
         val phraseFit = minOf(outgoingPhraseFit, incomingLandingFit)

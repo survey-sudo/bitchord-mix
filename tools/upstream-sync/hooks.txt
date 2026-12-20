@@ -11,6 +11,7 @@ settings-init|app/src/main/java/com/music/bitchord/data/settings/AppSettings.kt|
 settings-section|app/src/main/java/com/music/bitchord/ui/screens/SettingsSheet.kt|1
 manifest-npu|app/src/main/AndroidManifest.xml|1
 updater|app/src/main/java/com/music/bitchord/data/AppUpdateChecker.kt|1
+updater|app/src/main/java/com/music/bitchord/BitChordApplication.kt|1
 backup-remap|app/src/main/java/com/music/bitchord/data/stats/Backup.kt|1
 backup-remap|app/src/main/java/com/music/bitchord/data/settings/AppSettings.kt|1
 proguard-npu|app/proguard-rules.pro|1

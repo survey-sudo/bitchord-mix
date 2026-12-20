@@ -33,6 +33,8 @@ class TrackStructureRequest(
     val audibleEndMs: Long = 0L,
     /** Explicit Festival earned drop-swap override: relaxes the 65% exit floor. */
     val earnedDropSwapOverride: Boolean = false,
+    /** The song's parts from the section model; null keeps this pass's own cuts and names. */
+    val heard: SectionMap? = null,
 )
 
 /**
@@ -99,12 +101,14 @@ class TrackStructureAnalyzer(private val neural: (() -> StructureModel?)? = null
         val trackMeanOnset = features.map { it.onsetRate.toDouble() }.average().let { if (it.isFinite()) it else 0.0 }
 
         val ssm = selfSimilarity(features)
-        val boundaries = detectBoundaries(features, ssm)
+        val parts = request.heard?.onBars(LongArray(bars.size) { bars[it].first }).orEmpty()
+        val boundaries = if (parts.size >= 2) withClosingFade(parts.map { it.startBar }, features) else detectBoundaries(features, ssm)
         val segments = boundariesToSegments(boundaries, bars.size)
-        val neuralLabels = neuralLabels(request, features)
+        val neuralLabels = if (parts.size >= 2) null else neuralLabels(request, features)
 
         val spans = segments.map { (fromBar, toBar) ->
-            classifySpan(fromBar, toBar, features, ssm, trackRmsP90, trackMeanOnset, neuralLabels)
+            classifySpan(fromBar, toBar, features, ssm, trackRmsP90, trackMeanOnset, neuralLabels,
+                parts.takeIf { it.size >= 2 }?.last { it.startBar <= fromBar }?.span)
         }
 
         val durationMs = max(1L, request.durationMs)
@@ -424,6 +428,7 @@ class TrackStructureAnalyzer(private val neural: (() -> StructureModel?)? = null
         trackRmsP90: Float,
         trackMeanOnset: Double,
         neural: StructureModelOutput?,
+        heard: SectionSpan? = null,
     ): DjPhraseSpan {
         val span = features.subList(fromBar, toBar)
         val meanRms = span.map { it.fullDb }.average().toFloat()
@@ -471,6 +476,11 @@ class TrackStructureAnalyzer(private val neural: (() -> StructureModel?)? = null
                 mapped == role -> confidence = (confidence + 0.2f).coerceAtMost(0.95f)
             }
         }
+        if (heard != null && role != DjPhraseRole.DEAD_SILENCE && role != DjPhraseRole.OUTRO_FADING) {
+            role = roleOf(heard.kind, role, sung = meanVocal >= VOCAL_GATE, highEnergy = highEnergy,
+                beatless = meanOnset < trackMeanOnset * 0.4)
+            confidence = heard.confidence
+        }
         return DjPhraseSpan(
             startMs = span.first().startMs,
             endMs = span.last().endMs,
@@ -479,6 +489,36 @@ class TrackStructureAnalyzer(private val neural: (() -> StructureModel?)? = null
             role = role,
             confidence = confidence.coerceIn(0f, 1f),
         )
+    }
+
+    /** The model says which part this is; the sound says how it can be mixed. */
+    private fun roleOf(kind: SectionKind, measured: DjPhraseRole, sung: Boolean, highEnergy: Boolean, beatless: Boolean): DjPhraseRole =
+        when (kind) {
+            SectionKind.INTRO -> when {
+                sung -> DjPhraseRole.VERSE_VOCAL
+                measured == DjPhraseRole.INTRO_SPARSE || beatless -> DjPhraseRole.INTRO_SPARSE
+                else -> DjPhraseRole.INTRO_PERCUSSIVE
+            }
+            SectionKind.VERSE -> DjPhraseRole.VERSE_VOCAL
+            SectionKind.PRE_CHORUS, SectionKind.BUILD -> DjPhraseRole.BUILDUP_RISING
+            SectionKind.CHORUS, SectionKind.HOOK, SectionKind.DROP ->
+                if (!sung && highEnergy) DjPhraseRole.DROP_PEAK else DjPhraseRole.CHORUS_VOCAL
+            SectionKind.BRIDGE, SectionKind.BREAKDOWN, SectionKind.INST -> when {
+                beatless -> DjPhraseRole.BREAKDOWN_BEATLESS
+                // Loud and sung alone made it a chorus to the old rules. The model heard otherwise.
+                sung -> DjPhraseRole.VERSE_VOCAL
+                else -> measured
+            }
+            SectionKind.OUTRO -> DjPhraseRole.OUTRO_GROOVE
+        }
+
+    /** The model has no word for a fade, so the last part is split where the level starts to fall for good. */
+    private fun withClosingFade(starts: List<Int>, features: List<BarFeatures>): List<Int> {
+        var from = features.lastIndex
+        while (from > starts.last() && features[from].fullDb - features[from - 1].fullDb <= FADE_MONOTONIC_TOLERANCE_DB) from--
+        val fades = from > starts.last() && from >= features.size * TAIL_FRACTION &&
+            isMonotonicFade(features.subList(from, features.size))
+        return if (fades) starts + from else starts
     }
 
     private fun neuralMajority(

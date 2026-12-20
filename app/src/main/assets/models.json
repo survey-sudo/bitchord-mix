@@ -60,6 +60,28 @@
       "minEngine": "3.0.0"
     },
     {
+      "id": "sections-cpu",
+      "version": "int8-1",
+      "fileName": "sections_int8.ort",
+      "bytes": 3357712,
+      "sha256": "4012ef53cfbd1815f32805cb061c38c234d91cea7466aca5fdf98f8163bc799f",
+      "source": "asset:sections_int8.ort",
+      "frontend": "beat-halves-22k-2048-1024-80",
+      "io": {
+        "inputs": [
+          { "name": "beats", "shape": [1, -1, 160], "type": "FLOAT" },
+          { "name": "bar_position", "shape": [1, -1, 5], "type": "FLOAT" }
+        ],
+        "outputs": [
+          { "name": "boundary", "shape": [1, -1], "type": "FLOAT" },
+          { "name": "label", "shape": [1, -1, 9], "type": "FLOAT" }
+        ]
+      },
+      "backends": ["cpu-ort"],
+      "role": "sections",
+      "minEngine": "3.0.0"
+    },
+    {
       "id": "syvenu-qnn",
       "version": "a8w8-1",
       "fileName": "syvenu_qnn.onnx",

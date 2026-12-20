@@ -607,6 +607,13 @@ class BeatTracker(
                 return if (phase == 0) logit else -0.5 * max(0.0, logit)
             }
 
+            // A beat the tracker missed still took its time: across a hole the count moves on by the beats that fit in it.
+            val gaps = DoubleArray(n - 1) { beatFrames[it + 1] - beatFrames[it] }
+            val typical = if (gaps.isEmpty()) 0.0 else median(gaps.asList())
+            val advance = IntArray(n) { i ->
+                if (i == 0 || typical <= 0.0) 1 else max(1, (gaps[i - 1] / typical).roundToInt())
+            }
+
             data class MeterResult(val downbeatIndices: List<Int>, val normScore: Double)
 
             fun solveMeter(m: Int): MeterResult {
@@ -619,7 +626,7 @@ class BeatTracker(
                         var bestVal = Double.NEGATIVE_INFINITY
                         var bestPrev = 0
                         for (prev in 0 until m) {
-                            val trans = if ((prev + 1) % m == p) 0.0 else -6.0
+                            val trans = if ((prev + advance[i]) % m == p) 0.0 else -6.0
                             val candidate = dpPrev[prev] + trans + em
                             if (candidate > bestVal) {
                                 bestVal = candidate

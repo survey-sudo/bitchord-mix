@@ -30,6 +30,8 @@ object PlanSurvey {
             // audible handover; flags measure real loop geometry, not its name.
             val geometry = mapOf(
                 "activeOutMs" to plan.outgoingAt(plan.approachMs).toDouble(),
+                "outStrikeMs" to (plan.recipeParams[MusicalEventAlignment.OUT_SOURCE_MS] ?: plan.outgoingRhythmAt(strike).toDouble()),
+                "inStrikeMs" to with(MaestroJointRanker) { plan.incomingStrikeMs() },
                 "outFinishMs" to finish.toDouble(),
                 "outLoop" to (if (move?.outgoingLoopStartSec != null) 1.0 else 0.0),
                 "inLoop" to (if (move?.incomingLoopStartSec != null) 1.0 else 0.0),

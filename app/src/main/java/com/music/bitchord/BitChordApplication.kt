@@ -273,6 +273,14 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
         // what lets it read a record that is already loaded rather than racing
         // the decode.
         PlaylistSync.init(this)
+        // FORK-HOOK(updater): re-check GitHub Releases on foreground return (throttled)
+        androidx.lifecycle.ProcessLifecycleOwner.get().lifecycle.addObserver(
+            object : androidx.lifecycle.DefaultLifecycleObserver {
+                override fun onStart(owner: androidx.lifecycle.LifecycleOwner) {
+                    com.music.bitchord.data.AppUpdateChecker.checkIfStale()
+                }
+            },
+        )
         // Before anything could run a scheduled backup: its worker reads the
         // account and the schedule this loads.
         com.music.bitchord.data.backup.DriveBackup.init(this)

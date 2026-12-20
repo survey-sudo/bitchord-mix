@@ -172,6 +172,23 @@ internal object TrackSignalOps {
         return 2_000L
     }
 
+    private val CLOSING_SECTIONS = setOf(SectionType.OUTRO, SectionType.FADE_OUT, SectionType.SILENCE)
+    private const val MIN_SECTION_START_CONFIDENCE = .4f
+
+    /** How sure the analysis is that a section changes at [atMs]; null when it marked no phrase there. */
+    fun boundaryConfidence(track: TrackAnalysisV3, atMs: Long, toleranceMs: Long = 40L): Float? =
+        track.structure.phrases.filter { abs(it.timeMs - atMs) <= toleranceMs }.maxOfOrNull { it.confidence }
+
+    /** Starts of the song's sections that are likely real ones, apart from its first and its closing ones. */
+    fun sectionStarts(track: TrackAnalysisV3): List<Long> = track.structure.sections.drop(1)
+        .filter { it.type !in CLOSING_SECTIONS && (boundaryConfidence(track, it.startMs) ?: 1f) >= MIN_SECTION_START_CONFIDENCE }
+        .map { it.startMs }
+
+    /** Ends of the song's sections that are likely real ones. */
+    fun sectionEnds(track: TrackAnalysisV3): List<Long> = track.structure.sections
+        .filter { it.type != SectionType.SILENCE && (boundaryConfidence(track, it.endMs) ?: 1f) >= MIN_SECTION_START_CONFIDENCE }
+        .map { it.endMs }
+
     fun phraseBars(track: TrackAnalysisV3): Int = when (track.structure.phraseLenBars) {
         4, 8, 16 -> track.structure.phraseLenBars
         else -> 8

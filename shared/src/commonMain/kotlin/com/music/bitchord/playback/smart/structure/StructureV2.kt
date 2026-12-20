@@ -5,6 +5,7 @@ import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToLong
 import kotlin.math.sqrt
 
 /** AUTOMIX-V2(D): every number StructureV2 tunes on, in one place. */
@@ -70,6 +71,8 @@ object StructureV2 {
         gridConfidence: Float = 0.8f,
         stems: StemBars? = null,
         model: StructureModel? = AutomixV2Structure.model,
+        /** The song's parts as [SectionMap] heard them. They replace this pass's own cuts and names. */
+        heard: SectionMap? = null,
     ): StructureResult? {
         val n = bars.size
         if (n < StructureTuning.MIN_BARS || n > StructureTuning.MAX_BARS) return null
@@ -141,14 +144,17 @@ object StructureV2 {
             val avg = (es + ls + os + vs) / (if (vm) 4.0 else 3.0)
             nov[b] = 0.55 * ssm + 0.25 * mx + 0.20 * avg
         }
-        val modelOut = runCatching { model?.predict(bars, stems, bpm) }.getOrNull()
+        val barStartsMs = LongArray(n) { (barTimeAt(downbeats, barSec, it) * 1000.0).roundToLong() }
+        val parts = heard?.onBars(barStartsMs)?.takeIf { it.size >= 2 }
+        val modelOut = if (parts != null) null else runCatching { model?.predict(bars, stems, bpm) }.getOrNull()
         if (modelOut != null && modelOut.boundary.size == n + 1) {
             for (b in 1 until n) nov[b] = 0.5 * nov[b] + 0.5 * modelOut.boundary[b].toDouble().coerceIn(0.0, 1.0)
         }
 
         // ---- 4. boundaries
         val tau = threshold(nov, n)
-        var bounds = phraseDp(nov, n, tau)
+        val phraseBounds = phraseDp(nov, n, tau)
+        var bounds = if (parts == null) phraseBounds else IntArray(parts.size + 1) { parts.getOrNull(it)?.startBar ?: n }
 
         // ---- 5. events
         val drops = findDrops(e, l, n)
@@ -160,7 +166,7 @@ object StructureV2 {
         val breakdownsRaw = findBreakdowns(e, l, inBuild, n)
         val breakdowns = breakdownsRaw.map { BarSpan(snap(it.startBar, bounds), snap(it.endBar, bounds), it.confidence) }
             .filter { it.endBar - it.startBar >= 4 }
-        bounds = withEvents(bounds, drops, builds, breakdowns, n)
+        if (parts == null) bounds = withEvents(bounds, drops, builds, breakdowns, n)
 
         // ---- 6. families
         val segStart = IntArray(bounds.size - 1) { bounds[it] }
@@ -479,6 +485,17 @@ object StructureV2 {
             applyModelLabels(modelOut, kind, conf, segStart, segEnd, n)
             syncChorusFamilyAfterModel(kind, famSet, families)
         }
+        if (parts != null) {
+            for (i in 0 until m) {
+                val span = parts[i].span
+                // The model has no words for a drop or a riser; it calls them chorus and pre-chorus.
+                val finer = (kind[i] == SectionKind.DROP && span.kind in DROP_LIKE) ||
+                    (kind[i] == SectionKind.BUILD && span.kind == SectionKind.PRE_CHORUS)
+                if (!finer) kind[i] = span.kind
+                conf[i] = span.confidence.toDouble()
+            }
+            syncChorusFamilyAfterModel(kind, famSet, families)
+        }
 
         // ---- 7b. False-Ending Blacklister & outro/exit exclusion
         val barStartsSec = DoubleArray(n) { barTimeAt(downbeats, barSec, it) }
@@ -515,6 +532,9 @@ object StructureV2 {
         val bconfAt = DoubleArray(n + 1)
         for (b in 1 until n) bconfAt[b] = ((nov[b] - tau * 0.5) / strengthSpan).coerceIn(0.0, 1.0)
         for (d in drops) bconfAt[d.bar] = max(bconfAt[d.bar], d.strength.toDouble())
+        // A phrase inside a part is a fair place, not a section change: it stays well below any real start.
+        if (parts != null) for (b in 1 until n) bconfAt[b] = min(bconfAt[b], 0.2)
+        if (parts != null) for (part in parts) bconfAt[part.startBar] = part.span.startConfidence.toDouble()
         bconfAt[0] = 1.0
         bconfAt[n] = 1.0
 
@@ -525,7 +545,7 @@ object StructureV2 {
         while (i < m) {
             var j = i + 1
             var c = conf[i]
-            while (j < m && kinds[j] == kinds[i] && (cid[j] == cid[i] || mergeable(kinds[i]) || nov[segStart[j]] < tau * 1.5)) {
+            while (parts == null && j < m && kinds[j] == kinds[i] && (cid[j] == cid[i] || mergeable(kinds[i]) || nov[segStart[j]] < tau * 1.5)) {
                 c = max(c, conf[j])
                 j++
             }
@@ -566,8 +586,10 @@ object StructureV2 {
         var lc = 0.0
         for (k in 0 until m) lc += conf[k] * (segEnd[k] - segStart[k])
         lc /= n
-        lc *= 0.6 + 0.4 * strength
-        if (famSet.isEmpty() && drops.isEmpty()) lc *= 0.7
+        if (parts == null) {
+            lc *= 0.6 + 0.4 * strength
+            if (famSet.isEmpty() && drops.isEmpty()) lc *= 0.7
+        }
 
         val reanchors = ArrayList<Int>()
         var local = 0
@@ -579,7 +601,11 @@ object StructureV2 {
         }
 
         val familyStarts = families.map { f -> IntArray(f.size) { segStart[f[it]] } }
-        val boundsArr = bounds
+        // Phrases inside a part stay useful: keep those that count whole fours from where the part starts.
+        val boundsArr = if (parts == null) bounds else (bounds.toList() + phraseBounds.filter { b ->
+            val part = bounds.indexOfLast { it <= b }
+            b in 1 until n && part + 1 < bounds.size && (b - bounds[part]) % 4 == 0 && bounds[part + 1] - b >= 4
+        }).distinct().sorted().toIntArray()
         val bconf = FloatArray(boundsArr.size) { bconfAt[boundsArr[it]].toFloat() }
         val mood = moodOf(mode, bpm, onset, l)
         val intro = edgeInfo(sections, true, n, vm, vv, onset, l, e, bars, stems)
@@ -616,8 +642,11 @@ object StructureV2 {
             barChroma12 = barChroma12,
             falseEndingRangesMs = falseEndings,
             introSalience = introSalience,
+            heard = parts != null,
         )
     }
+
+    private val DROP_LIKE = setOf(SectionKind.CHORUS, SectionKind.HOOK, SectionKind.INST)
 
     /**
      * Recompute the intro/outro edge info with new vocal evidence (Pass 2

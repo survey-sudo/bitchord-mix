@@ -28,6 +28,7 @@ import okhttp3.Request
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * BitChord ships as a sideloaded APK off GitHub Releases rather than through
@@ -66,6 +67,8 @@ object AppUpdateChecker {
     private const val PARTIAL_SUFFIX = ".part"
     private const val MAX_RETRIES = 5
     private const val RETRY_BASE_DELAY_MS = 1_000L
+    private const val CHECK_SUCCESS_COOLDOWN_MS = 3L * 60L * 60L * 1000L
+    private const val CHECK_FAILURE_COOLDOWN_MS = 10L * 60L * 1000L
 
     // FORK-HOOK(updater): point update checks at the fork repo and rank fork
     // iterations (`mix+N`, and legacy `djmixN`) above clean upstream releases
@@ -113,6 +116,14 @@ object AppUpdateChecker {
     @Volatile
     private var downloadCancelled = false
 
+    @Volatile
+    private var lastCheckAttemptMs = 0L
+
+    @Volatile
+    private var lastCheckSuccessMs = 0L
+
+    private val checkInFlight = AtomicBoolean(false)
+
     /** The release this app would update to, and the version it would get from it. */
     internal data class Candidate(
         val release: JsonObject,
@@ -120,14 +131,56 @@ object AppUpdateChecker {
         val asset: UpdateAsset?,
     )
 
+    internal fun shouldCheck(
+        nowMs: Long,
+        lastAttemptMs: Long,
+        lastSuccessMs: Long,
+        inFlight: Boolean,
+    ): Boolean {
+        if (inFlight) return false
+        if (lastAttemptMs <= 0L || nowMs < lastAttemptMs) return true
+        return if (lastSuccessMs > 0L && lastSuccessMs >= lastAttemptMs) {
+            nowMs - lastSuccessMs >= CHECK_SUCCESS_COOLDOWN_MS
+        } else {
+            nowMs - lastAttemptMs >= CHECK_FAILURE_COOLDOWN_MS
+        }
+    }
+
+    /**
+     * Re-checks on foreground return when enough time has passed since the last
+     * attempt (3 h after a successful check, 10 min after an offline/error result),
+     * so long-lived app processes still pick up newly published releases.
+     */
+    fun checkIfStale() {
+        val nowMs = System.currentTimeMillis()
+        if (!shouldCheck(nowMs, lastCheckAttemptMs, lastCheckSuccessMs, checkInFlight.get())) return
+        downloadScope.launch { check() }
+    }
+
     suspend fun check() = withContext(Dispatchers.IO) {
-        runCatching {
-            val request = Request.Builder().url(LATEST_RELEASE_URL).build()
-            val body = Http.client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) null else response.body?.string()
-            } ?: return@runCatching
-            val release = json.parseToJsonElement(body) as? JsonObject ?: return@runCatching
-            selectUpdateFromRelease(release, BuildConfig.VERSION_NAME)?.let { _available.value = it }
+        if (!checkInFlight.compareAndSet(false, true)) return@withContext
+        val nowMs = System.currentTimeMillis()
+        lastCheckAttemptMs = nowMs
+        try {
+            runCatching {
+                val request = Request.Builder()
+                    .url(LATEST_RELEASE_URL)
+                    .header("Accept", "application/vnd.github+json")
+                    .build()
+                val body = Http.client.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) null else response.body?.string()
+                } ?: return@runCatching
+                val release = json.parseToJsonElement(body) as? JsonObject ?: return@runCatching
+                lastCheckSuccessMs = nowMs
+                selectUpdateFromRelease(release, BuildConfig.VERSION_NAME)?.let { candidate ->
+                    val current = _available.value
+                    if (current == null || isNewer(candidate.version, current.version)) {
+                        _available.value = candidate
+                    }
+                }
+            }
+        } finally {
+            checkInFlight.set(false)
         }
     }
 

@@ -102,6 +102,13 @@ object NativeTrackDsp : StructureAnalyzer.FrameProvider, PerBeatFeatures.PcmBack
         return Perception(snapped.asList(), downs.asList(), bass.asList(), chroma.asList().chunked(width), lufs.asList(), p90)
     }
 
+    /** [beatsMs] by [SectionModel.WIDTH] levels, the section model's input. Null away from 22,050 Hz. */
+    fun sectionFeatures(pcm: FloatArray, rate: Int, beatsMs: List<Long>): FloatArray? {
+        if (!NativeAnalysisLibrary.available) return null
+        val out = runCatching { nativeSectionFeatures(pcm, rate, beatsMs.toLongArray()) }.getOrNull() ?: return null
+        return out.takeIf { beatsMs.isNotEmpty() && it.size.toLong() == beatsMs.size.toLong() * SectionModel.WIDTH }
+    }
+
     override fun chroma(pcm: FloatArray, rate: Int, beatsMs: List<Long>): List<FloatArray>? {
         val flat = runCatching { nativeChroma(pcm, rate, beatsMs.toLongArray()) }.getOrNull() ?: return null
         val width = PerBeatFeatures.CHROMA_BINS
@@ -122,6 +129,7 @@ object NativeTrackDsp : StructureAnalyzer.FrameProvider, PerBeatFeatures.PcmBack
     @JvmStatic private external fun nativePerception(
         pcm: FloatArray, rate: Int, beatsMs: LongArray, downbeatsMs: LongArray, meter: Int, contiguous: Boolean,
     ): Array<Any?>?
+    @JvmStatic private external fun nativeSectionFeatures(pcm: FloatArray, rate: Int, beatsMs: LongArray): FloatArray?
     @JvmStatic private external fun nativeChroma(pcm: FloatArray, rate: Int, beatsMs: LongArray): FloatArray?
     @JvmStatic private external fun nativeBandFrames(
         pcm: FloatArray, rate: Int, size: Int, hop: Int, bandEdges: DoubleArray,

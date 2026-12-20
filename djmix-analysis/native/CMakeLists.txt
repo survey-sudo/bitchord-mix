@@ -5,6 +5,7 @@ get_filename_component(REPO "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 # Read-only reuse of exactly the phone DSP and JNI entrypoints. No host DSP fork.
 add_library(bitchord_analysis SHARED
     ${REPO}/native/analyzer/perception.cpp
+    ${REPO}/native/analyzer/section_features.cpp
     ${REPO}/native/analyzer/structure_frames.cpp
     ${REPO}/app/src/main/cpp/jni/structure_perception_jni.cpp
     ${REPO}/native/analyzer/audio_analysis.cpp

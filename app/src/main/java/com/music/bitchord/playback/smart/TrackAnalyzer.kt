@@ -237,6 +237,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         npuBackendPath = { npuStemBridge.npuBackendPath },
         npuCacheDir = { npuStemBridge.npuCacheDir },
     )
+    private val sectionModel = SectionModel(modelPath = { AutomixModels.path(AutomixModels.SECTIONS) })
     private val structureModelDelegate = lazy {
         OrtStructureModel.fromDirectory(
             filesDir = { runCatching { context.applicationContext.filesDir }.getOrNull() },
@@ -424,7 +425,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         expectedDurationSec = { analysisDurations[it] },
         structureNeuralVersion = {
             val tag = structureModel.activeModelVersionTag()
-            if (tag != null) "${AutomixV2Structure.NEURAL_VERSION}:$tag" else AutomixV2Structure.NEURAL_VERSION
+            listOfNotNull(AutomixV2Structure.NEURAL_VERSION, AutomixModels.SECTIONS.sha256.take(8), tag).joinToString(":")
         },
     )
 
@@ -488,6 +489,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         structureModel = { structureModel },
         verifyBeatGrid = ::verifyBeatGrid,
         lyricSpansSource = { trackId, durationMs -> lyricPhraseSpansSource?.invoke(trackId, durationMs).orEmpty() },
+        sectionModel = sectionModel,
     )
 
     /** ID-only workers resolve disk-backed sources on IO and await real FULL/terminal updates. */
@@ -1160,6 +1162,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                             try {
                                 tracker.release()
                                 vocalPresence.release()
+                                sectionModel.release()
                                 vocals.release()
                                 if (structureModelDelegate.isInitialized()) structureModel.release()
                             } catch (error: Throwable) {
@@ -2377,6 +2380,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         _analysisUpdates.tryEmit("") // best-effort terminal signal (buffered, non-blocking)
         tracker.release()
         vocalPresence.release()
+        sectionModel.release()
         vocals.release()
         if (structureModelDelegate.isInitialized()) structureModel.release()
         runCatching { stemSeparator.trim() } // AUTOMIX-V2(orch)

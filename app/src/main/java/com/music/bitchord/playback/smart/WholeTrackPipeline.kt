@@ -22,6 +22,7 @@ import com.music.bitchord.playback.smart.structure.OrtStructureModel
 import com.music.bitchord.playback.smart.structure.StructureV2
 import com.music.bitchord.playback.smart.structure.TrackStructureAnalyzer
 import com.music.bitchord.playback.smart.structure.TrackStructureRequest
+import com.music.bitchord.playback.smart.structure.SectionMap
 import com.music.bitchord.playback.smart.structure.TrackStructureResult
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -224,6 +225,7 @@ internal class WholeTrackPipeline(
     private val structureModel: () -> OrtStructureModel? = { null },
     private val verifyBeatGrid: (BeatVerificationRequest, () -> Boolean) -> BeatVerificationResult? = { _, _ -> null },
     private val lyricSpansSource: (String, Long) -> List<LyricPhraseSpan> = { _, _ -> emptyList() },
+    private val sectionModel: SectionModel? = null,
 ) {
     data class StructureEnrichment(val map: SongMap, val provenance: TrackAnalysisProvenance, val copyKey: String)
 
@@ -238,14 +240,24 @@ internal class WholeTrackPipeline(
         // Bound the optional PCM allocation at the structure scope, not after decoding.
         // Keep the full duration below so a capped pass retains its partial witness.
         val decodeDuration = minOf(analysis.duration, MAX_WHOLE_MODEL_SECONDS)
-        val audio = decodeWholeTrack(trackId, uri, copy, decodeDuration, shouldAbort, featureOnly = true)
+        // The section model listens at the model rate, so ask for that copy only when it will run.
+        val listens = sectionModel != null && analysis.wholeTrackBeats.isNotEmpty() && analysis.duration <= MAX_WHOLE_MODEL_SECONDS
+        val audio = decodeWholeTrack(trackId, uri, copy, decodeDuration, shouldAbort, featureOnly = !listens)
         val samples = audio.featureSamples ?: return null
         if (audio.decodedShort || shouldAbort()) return null
+        val heard = audio.modelSamples?.takeIf { listens }?.let { pcm ->
+            fun List<Double>.millis() = map { (it * 1000.0).roundToLong() }
+            sectionModel?.analyze(pcm, MelSpectrogram.sampleRate.toInt(), analysis.wholeTrackBeats.millis(),
+                analysis.downbeats.millis(), analysis.beatsPerBar, (analysis.duration * 1000.0).roundToLong())
+        }
+        audio.modelSamples = null
+        if (shouldAbort()) return null
         val (map, _) = buildPhraseMap(trackId, samples, audio.structRate, analysis.bpm, analysis.duration,
             analysis.contentEndTime.takeIf { it > 0 } ?: analysis.duration,
             analysis.downbeats.toDoubleArray().takeIf { it.isNotEmpty() },
             analysis.vocalPresence50fps.toFloatArray().takeIf { it.isNotEmpty() }, analysis.vocalActivityMask,
-            shouldAbort, inputFingerprint = sourceHash ?: copy.key, publish = false)
+            shouldAbort, inputFingerprint = sourceHash ?: copy.key, publish = false,
+            heard = heard, beatsPerBar = analysis.beatsPerBar)
         return map?.takeUnless { shouldAbort() }?.let { StructureEnrichment(it, copy.provenance, copy.key) }
     }
 
@@ -427,6 +439,8 @@ internal class WholeTrackPipeline(
         shouldAbort: () -> Boolean,
         inputFingerprint: String = "",
         publish: Boolean = true,
+        heard: SectionMap? = null,
+        beatsPerBar: Int = 4,
     ): Pair<SongMap?, Long> {
         if (skipPhraseStructure()) return null to 0L
         val started = elapsedNow()
@@ -437,7 +451,7 @@ internal class WholeTrackPipeline(
         val correctedMap = runCatching {
             PcmSongMap.analyze(trackId, featureSamples, structRate, bpm, effectiveDuration, audibleEndSec,
                 downbeatsHint, presence50fps, dspMask, inputFingerprint, MAX_WHOLE_MODEL_SECONDS.toDouble(),
-                started, { elapsedNow() })
+                started, { elapsedNow() }, heard, beatsPerBar)
         }.onFailure { Log.i("BitChordPhrase", "structure skipped: ${it.message}") }.getOrNull()
         val structWallMs = elapsedNow() - started
         if (correctedMap != null && !shouldAbort()) {
@@ -691,6 +705,8 @@ internal class WholeTrackPipeline(
             presence50fps = presence50fps,
             dspMask = features.vocalActivityMask,
             shouldAbort = shouldAbort,
+            heard = perception?.heard,
+            beatsPerBar = leading?.beatsPerBar ?: 4,
         )
 
         if (shouldAbort()) return WholeTrack(null, aborted = true)
@@ -788,6 +804,7 @@ internal class WholeTrackPipeline(
         val structure: TrackStructureResult?,
         val lyricSpans: List<LyricPhraseSpan>,
         val breathPockets: List<TimeRangeMs>,
+        val heard: SectionMap?,
     )
 
     private fun measurePerception(
@@ -849,8 +866,12 @@ internal class WholeTrackPipeline(
         if (shouldAbort()) return null
         val grid = SeamedBeats(features.beatsMs.map { it / 1000.0 }, features.downbeatsMs.map { it / 1000.0 },
             gridConf, beatsPerBar)
+        // One answer to "where are the parts", read by the phrase spans below and by the song map.
+        // It needs every beat of the song, so head-and-tail analysis goes without.
+        val heard = if (windowedSource == null) sectionModel?.analyze(pcm, rate, features.beatsMs, features.downbeatsMs,
+            beatsPerBar, (audibleEnd * 1000.0).roundToLong()) else null
         if (!extraEvidence || features.beatsMs.isEmpty()) {
-            return InlinePerception(features, grid, gridBpm, windowedSource, null, emptyList(), emptyList())
+            return InlinePerception(features, grid, gridBpm, windowedSource, null, emptyList(), emptyList(), heard)
         }
 
         if (yieldOrStopped() || shouldAbort()) return null
@@ -859,7 +880,7 @@ internal class WholeTrackPipeline(
         val structure = runCatching {
             TrackStructureAnalyzer(neural = { structureModel()?.takeIf { it.isModelAvailable() } }).analyze(
                 TrackStructureRequest(pcm, rate, durationMs, gridBpm, features.beatsMs, features.downbeatsMs,
-                    beatsPerBar, vocals.toFloatArray(), (audibleEnd * 1000.0).roundToLong()),
+                    beatsPerBar, vocals.toFloatArray(), (audibleEnd * 1000.0).roundToLong(), heard = heard),
             )
         }.getOrNull()
         if (shouldAbort()) return null
@@ -879,7 +900,7 @@ internal class WholeTrackPipeline(
                 } else span.endMs
                 LyricPhraseSpan(entry.coerceAtLeast(0L), finish.coerceAtLeast(entry))
             }
-        return InlinePerception(features, grid, gridBpm, windowedSource, structure, lyrics, breathPockets)
+        return InlinePerception(features, grid, gridBpm, windowedSource, structure, lyrics, breathPockets, heard)
     }
 
     /**

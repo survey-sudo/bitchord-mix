@@ -76,6 +76,7 @@ app/src/main/assets/recipes/
 app/src/main/assets/models.json
 app/src/main/assets/nirovi_int8.ort
 app/src/main/assets/syvenu.ort
+app/src/main/assets/sections_int8.ort
 tools/npu
 tools/models
 tools/upstream-sync
@@ -105,8 +106,10 @@ archive/docs/ae3-b12-12/DJMIX52_BASELINE.md
 docs/tools
 docs/validation
 .github/workflows/android-ci.yml
+.github/workflows/release.yml
 .github/workflows/upstream-sync.yml
 .github/workflows/npu-addon.yml
+tools/release/
 README.md
 archive/docs/ae3-b12-12/BUILD_IN_GITHUB_ACTIONS.md
 THIRD_PARTY_NOTICES.md

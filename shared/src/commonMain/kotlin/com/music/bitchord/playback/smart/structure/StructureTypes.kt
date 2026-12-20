@@ -170,6 +170,8 @@ class StructureResult(
     val falseEndingRangesMs: List<FalseEndingRange> = emptyList(),
     /** Intro salience classification (dead silence vs mellow skippable vs salient melodic riff). */
     val introSalience: IntroSalience? = null,
+    /** True when [sections] are the section model's own ([SectionMap]), not this pass's estimate. */
+    val heard: Boolean = false,
 ) {
     val bars: Int get() = novelty.size - 1
 
@@ -183,13 +185,13 @@ class StructureResult(
     fun withApplied(value: Boolean): StructureResult = StructureResult(
         version, downbeats, barSec, sections, boundaries, boundaryConfidence, novelty, drops, builds,
         breakdowns, families, reanchors, phraseConfidence, labelConfidence, mode, mood, intro, outro,
-        vocalMeasured, hasChorusFamily, value, barChroma12, falseEndingRangesMs, introSalience,
+        vocalMeasured, hasChorusFamily, value, barChroma12, falseEndingRangesMs, introSalience, heard,
     )
 
     fun withEdges(intro: EdgeInfo, outro: EdgeInfo): StructureResult = StructureResult(
         version, downbeats, barSec, sections, boundaries, boundaryConfidence, novelty, drops, builds,
         breakdowns, families, reanchors, phraseConfidence, labelConfidence, mode, mood, intro, outro,
-        vocalMeasured, hasChorusFamily, applied, barChroma12, falseEndingRangesMs, introSalience,
+        vocalMeasured, hasChorusFamily, applied, barChroma12, falseEndingRangesMs, introSalience, heard,
     )
 
     fun withPostAnalysis(
@@ -200,7 +202,7 @@ class StructureResult(
     ): StructureResult = StructureResult(
         version, downbeats, barSec, sections, boundaries, boundaryConfidence, novelty, drops, builds,
         breakdowns, families, reanchors, phraseConfidence, labelConfidence, mode, mood, intro, outro,
-        vocalMeasured, hasChorusFamily, applied, barChroma12, falseEndingRangesMs, introSalience,
+        vocalMeasured, hasChorusFamily, applied, barChroma12, falseEndingRangesMs, introSalience, heard,
     )
 }
 

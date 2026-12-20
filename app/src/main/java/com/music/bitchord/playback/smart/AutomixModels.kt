@@ -72,7 +72,7 @@ internal fun modelNetworkAllowed(metered: Boolean?, allowMetered: Boolean): Bool
 
 /**
  * Android delivery coordinator for Automix weights:
- * - Bundled offline APK assets (`nirovi_int8.ort`, `syvenu.ort`) unpacked to `filesDir` and
+ * - Bundled offline APK assets (`nirovi_int8.ort`, `syvenu.ort`, `sections_int8.ort`) unpacked to `filesDir` and
  *   SHA-256 verified so the first mix works completely offline without waiting for downloads.
  * - Optional `models-v1` on-demand downloads (`scnet.int8.onnx` for 4-stem mixing,
  *   `beat_this_final0_q8.onnx` fallback, and `vocals_umxhq_int8.onnx` 2-stem render fallback).
@@ -111,6 +111,12 @@ object AutomixModels : StemModelCoordinator {
         "1866a5955ed6b0e80f807cb49f56af530121064b8ea5322026566126eb3cd4f3",
         bundled = true,
     )
+    /** Hears where a song's parts start and what they are. Ours, trained on the Harmonix Set. */
+    val SECTIONS = Model(
+        SectionModel.MODEL_ASSET, 3_357_712L,
+        "4012ef53cfbd1815f32805cb061c38c234d91cea7466aca5fdf98f8163bc799f",
+        bundled = true,
+    )
     val BEAT = Model(
         "beat_this_final0_q8.onnx", 23_138_816L,
         "7801f9c1adfd5ff193f37ececa3320bf1fda1ddee2bf7de341cea4c25ffd0acd",
@@ -134,7 +140,7 @@ object AutomixModels : StemModelCoordinator {
         "2b7ea1b451dc18a4c51d25ffbd4e4b3d4570bd9a1798425ba421f05b29abede5",
         source = "https://github.com/kushagrasinghx/BitChord/releases/download/v1.11.1/model_stems_scnet_q8.onnx",
     )
-    private val BUNDLED = listOf(NIROVI, SYVENU)
+    private val BUNDLED = listOf(NIROVI, SYVENU, SECTIONS)
     private val ALL = listOf(BEAT, VOCALS, SCNET)
     private val KARAOKE = listOf(STEMS)
     private val EVERY = ALL + KARAOKE

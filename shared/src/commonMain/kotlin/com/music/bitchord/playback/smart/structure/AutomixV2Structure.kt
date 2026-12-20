@@ -30,8 +30,8 @@ object AutomixV2Structure {
     const val VERSION: Int = 2
 
     /**
-     * Cache-invalidation tag for vc105 StructureV2 upgrades (neural label override,
-     * self-similarity chorus clustering, false-ending blacklister, intro salience).
+     * Cache-invalidation tag. Raise it when stored songs must be analysed again: vc166 brought the
+     * section model, one map of a song's parts for every later step, and bars that survive a missed beat.
      */
-    const val NEURAL_VERSION: String = "vc105-v1"
+    const val NEURAL_VERSION: String = "vc166-v1"
 }
