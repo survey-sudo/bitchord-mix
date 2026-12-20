@@ -275,13 +275,17 @@ jobs:
           python3 tools/audition/check_runon_tail.py /tmp/synthetic-pairs /tmp/synthetic-renders
           python3 tools/mixq/mixq.py check /tmp/synthetic-renders \
               -o /tmp/synthetic-renders/mixq-results.json
+          python3 tools/mixq/mixq.py report /tmp/synthetic-renders/mixq-results.json \
+              --out /tmp/synthetic-renders/ci-mixq-report.html
 
       - name: Retain measured MixQ evidence (no audio)
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: mixq-diagnostics
-          path: /tmp/synthetic-renders/mixq-results.json
+          path: |
+            /tmp/synthetic-renders/mixq-results.json
+            /tmp/synthetic-renders/ci-mixq-report.html
           if-no-files-found: ignore
 
   release:
@@ -573,9 +577,7 @@ jobs:
         run: |
           set -euo pipefail
           QUALITY_HTML=""
-          if [ -f /tmp/mixq-evidence/mixq-results.json ]; then
-            python3 tools/mixq/mixq.py report /tmp/mixq-evidence/mixq-results.json \
-              --out /tmp/mixq-evidence/ci-mixq-report.html
+          if [ -f /tmp/mixq-evidence/ci-mixq-report.html ]; then
             QUALITY_HTML=/tmp/mixq-evidence/ci-mixq-report.html
           fi
           QUALITY_HTML="$QUALITY_HTML" bash tools/release/publish-release.sh
