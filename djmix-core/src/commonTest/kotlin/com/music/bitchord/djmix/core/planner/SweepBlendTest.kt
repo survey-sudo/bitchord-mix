@@ -27,7 +27,7 @@ class SweepBlendTest {
         for ((outBpm, inBpm) in listOf(100.0 to 120.0, 155.14 to 95.24, 95.24 to 151.9, 128.0 to 100.0)) {
             val out = track("a", outBpm)
             val incoming = track("b", inBpm)
-            val plan = winner(out, incoming, DjLevel.CLUB)
+            val plan = sweep(out, incoming)
             val move = assertNotNull(plan.choreography)
             assertTrue(move.longSweep && move.beatMatched, "$outBpm → $inBpm: ${plan.planId}")
             val clock = assertNotNull(BlendTempoClock.from(plan))
@@ -80,7 +80,7 @@ class SweepBlendTest {
 
     @Test fun theTwoFiltersAlwaysAddUpToOneSong() {
         for (inBpm in listOf(120.0, 136.0)) {
-            val plan = winner(track("a", 100.0), track("b", inBpm), DjLevel.CLUB)
+            val plan = sweep(track("a", 100.0), track("b", inBpm))
             val curves = ClubEngineCurves(plan, assertNotNull(plan.choreography))
             val a = assertNotNull(curves.filterLane(DeckTarget.OUT))
             val b = assertNotNull(curves.filterLane(DeckTarget.IN))
@@ -132,6 +132,13 @@ class SweepBlendTest {
         assertEquals(60_000 / 101.8, near.beatMs, 1.0)
         val loose = pushed.mapIndexed { i, ms -> ms + if (i % 3 == 0) 90 else -60 }
         assertEquals(SongPulse.Evidence.UNSTEADY, SongPulse(loose, 102.0).at(loose[180], loose[148], loose[184]).evidence)
+    }
+
+    /** The sweep the planner offers: a married blend now wins where one fits, so the sweep is read from the candidates. */
+    private fun sweep(out: TrackAnalysisV3, incoming: TrackAnalysisV3): TransitionPlanV1 {
+        val request = PlannerRequest(1, out, incoming, djLevel = DjLevel.CLUB, positionMs = 20_000)
+        return assertNotNull(ClubEnginePlanner.generateCandidates(request, BuiltInRecipeCatalog.entries).candidates
+            .firstOrNull { it.choreography?.longSweep == true })
     }
 
     private fun winner(out: TrackAnalysisV3, incoming: TrackAnalysisV3, level: DjLevel): TransitionPlanV1 {

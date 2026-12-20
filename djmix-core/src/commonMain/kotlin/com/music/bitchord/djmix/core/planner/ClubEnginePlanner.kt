@@ -5,6 +5,8 @@ import com.music.bitchord.djmix.core.contracts.AcousticGate
 import com.music.bitchord.djmix.core.contracts.AcousticHardDefect
 import com.music.bitchord.djmix.core.contracts.AcousticVerdict
 import com.music.bitchord.djmix.core.contracts.BlendTempoClock
+import com.music.bitchord.djmix.core.contracts.CraftBlend
+import com.music.bitchord.djmix.core.contracts.CraftMove
 import com.music.bitchord.djmix.core.contracts.SharedTempoGlide
 import com.music.bitchord.djmix.core.contracts.DeckStemRequirement
 import com.music.bitchord.djmix.core.contracts.DeckTarget
@@ -51,6 +53,10 @@ internal object ClubEnginePlanner {
     private const val MIN_BLEND_GRID_CONFIDENCE = .45f
     private const val LONG_SWEEP_ANCHORS = 4
     private const val SOFT_SWEEP_MS = 4_500.0
+    private const val MARRIED_MIN_GRID_CONFIDENCE = .55f
+    private const val MARRIED_MAX_JITTER_MS = 20.0
+    private const val MARRIED_ANCHORS = 4
+    private const val MARRIED_PLANS = 6
     private const val MAX_OPENING_CUE_SKIP_MS = 32_000L
     private const val NATURAL_FADE_MIN_DROP_DB = 6.0
     private const val NATURAL_FADE_FALL_STEP_DB = 0.25
@@ -394,8 +400,13 @@ internal object ClubEnginePlanner {
         ) naturalFadeOuts(request, context, sweepRecipe).map { plan ->
             plan.copy(tasteAdjustment = PairPlanner.tasteAdjustment(request, sweepRecipe.id))
         } else emptyList()
-        if (existing.isNotEmpty() || sweeps.isNotEmpty() || naturalFades.isNotEmpty()) {
-            return TransitionPortfolio(naturalFades + sweeps + existing + structural, RefusalReason.CHOREOGRAPHY_UNAVAILABLE, why.detail(request))
+        // Every pair that can share a beat also gets the married blend; the ranker decides whether it replaces anything.
+        val married = if (sweepRecipe != null && ForbiddenFxGuard.modeRefusal(request.djLevel, sweepRecipe.id) == null
+        ) marriedBlends(request, context, sweepRecipe, budget).map { plan ->
+            (keys?.qualify(plan) ?: plan).copy(tasteAdjustment = PairPlanner.tasteAdjustment(request, sweepRecipe.id))
+        } else emptyList()
+        if (existing.isNotEmpty() || sweeps.isNotEmpty() || naturalFades.isNotEmpty() || married.isNotEmpty()) {
+            return TransitionPortfolio(naturalFades + sweeps + existing + structural + married, RefusalReason.CHOREOGRAPHY_UNAVAILABLE, why.detail(request))
         }
         // Creative placement needs measured landmarks; the prepared floor only
         // needs a usable source clock. Keep it reachable with a partial head grid,
@@ -511,7 +522,7 @@ internal object ClubEnginePlanner {
         val out = context.out
         val incoming = context.incoming
         if (minOf(out.gridConfidence, incoming.gridConfidence) < MIN_BLEND_GRID_CONFIDENCE ||
-            out.beatsPerBar != incoming.beatsPerBar) return emptyList()
+            out.beatsPerBar != 4 || incoming.beatsPerBar != 4) return emptyList()
         val typical = LongSweepTiming.of(out.bpm, incoming.bpm) ?: return emptyList()
         val outLead = typical.outLeadMs
         val outSpan = typical.outSpanMs
@@ -597,6 +608,115 @@ internal object ClubEnginePlanner {
                 choreography = move, placementReasons = listOf("Soft sweep: each song keeps its own speed"))
             stampAudibleExposure(MusicalEventAlignment.freeze(plan, out, incoming), request, context.baseInFloor, context.incomingBar)
         } }
+    }
+
+    /**
+     * The blend a DJ marries two songs with: B plays under A for a tease, lands on a phrase of its own, and A carries
+     * under it before it goes (see [MarriedTiming]). Tried for every pair whose beats can be shared, longest first:
+     * 8+8 bars, then 8+4 and 4+4 when the runway is too short. Never with a loop to make up the runway.
+     */
+    private fun marriedBlends(request: PlannerRequest, context: PlacementContext, recipe: RecipeCatalogEntry,
+        budget: SearchBudget): List<TransitionPlanV1> {
+        val out = context.out
+        val incoming = context.incoming
+        if (minOf(out.gridConfidence, incoming.gridConfidence) < MARRIED_MIN_GRID_CONFIDENCE ||
+            out.beatsPerBar != 4 || incoming.beatsPerBar != 4) return emptyList()
+        val gap = MarriedTiming.gap(out.bpm, incoming.bpm) ?: return emptyList()
+        val songA = SongPulse(out.beatsMs, out.bpm)
+        val songB = SongPulse(incoming.beatsMs, incoming.bpm)
+        val inBeatSec = 60.0 / incoming.bpm
+        val trim = (out.loudSectionP90Lufs - incoming.loudSectionP90Lufs).takeIf { it.isFinite() }?.coerceIn(-9f, 9f) ?: 0f
+        val exitFloor = maxOf(request.positionMs + TrackSignalOps.MIN_COMMIT_LEAD_MS, request.minExitMs ?: 0,
+            previousHandoffExitFloorMs(request), request.outDecodeRangeMs?.startMs ?: 0)
+        // A's landing floor as for the sweeps: its last bars play at full level and belong to the song.
+        val landingFloor = maxOf(absoluteExitFloor(out), TrackSignalOps.exitFloorMs(out))
+        val routineFloor = PlacementEvaluator.routineTier1FloorMs(out)
+        val fading = context.fading
+        fun beforeFade(at: Long) = fading == null || at <= fading + 2 * context.outBar
+        // A song with no measured structure at all is not left before its material is finished.
+        val structurelessFloor = if (fading == null && out.craft == null &&
+            out.structure.sections.isEmpty() && out.structure.phrases.isEmpty())
+            PlacementEvaluator.finishedMaterialFromMs(out, context.outBar, context.outBar * TrackSignalOps.phraseBars(out)) else 0L
+        var shortMask = false
+        for ((tease, carry) in (MarriedTiming.lengths(gap) + (4 to 4)).distinct()) {
+            if (tease == 4 && gap > MarriedTiming.TIGHT_GAP && !shortMask) continue
+            val typical = MarriedTiming.of(out.bpm, incoming.bpm, tease, carry, shortMask) ?: continue
+            val move = Vc108Choreography(DjTechnique.PHRASE_BLEND, beatMatched = true, deckBAutoTrimDb = trim,
+                craft = CraftBlend(CraftMove.MARRIED, tease, carry))
+            val runway = (1000 * maxOf(8 * inBeatSec, move.trimRecoverySeconds(inBeatSec))).roundToLong()
+            // A goes after the carry, never before its landing floor; before its recorded fade where possible.
+            val outAnchors = CraftAnchors.outgoing(out, tease, carry, context.outEnd, landingFloor - carry * context.outBar)
+                .filter { it.startMs - typical.outLeadMs >= exitFloor && it.startMs >= routineFloor }
+                .let { all -> all.filter { beforeFade(it.startMs + carry * context.outBar) }.ifEmpty { all } }
+                .take(MARRIED_ANCHORS)
+            // The tease start keeps today's opening rules: recommended cue, silent intro and decode start.
+            val inAnchors = CraftAnchors.incoming(incoming, tease)
+                .filter { it.startMs - typical.inLeadMs >= context.baseInFloor }.take(MARRIED_ANCHORS)
+            val pulsesOut = outAnchors.map { a ->
+                a to songA.at(a.startMs, a.startMs - typical.outLeadMs, a.startMs + carry * context.outBar)
+                    .takeIf { it.evidence == SongPulse.Evidence.HELD && it.jitterMs <= MARRIED_MAX_JITTER_MS }
+            }
+            val pulsesIn = inAnchors.map { b ->
+                b to songB.at(b.startMs, b.startMs - typical.inLeadMs, b.startMs + carry * context.incomingBar)
+                    .takeIf { it.evidence == SongPulse.Evidence.HELD && it.jitterMs <= MARRIED_MAX_JITTER_MS }
+            }
+            val blocked = outAnchors.associateWith { request.outgoingPhraseAt(it.startMs + carry * context.outBar).exitBlocked }
+            val plans = buildList {
+                val pairs = pulsesOut.flatMap { (a, pulseA) -> pulsesIn.map { (b, pulseB) -> Triple(a, b, pulseA to pulseB) } }
+                    .sortedByDescending { (a, b, _) -> a.score + b.score - if (blocked[a] == true) .3 else 0.0 }
+                for ((a, b, pulses) in pairs) {
+                    if (size >= MARRIED_PLANS || budget.remaining() <= 0) break
+                    val pulseA = pulses.first ?: continue
+                    val pulseB = pulses.second ?: continue
+                    val timing = MarriedTiming.of(pulseA.bpm, pulseB.bpm, tease, carry, shortMask) ?: continue
+                    val exit = pulseA.beatAtMs.roundToLong() - timing.outLeadMs
+                    val cue = pulseB.beatAtMs.roundToLong() - timing.inLeadMs
+                    // Under a loud A, B does not start from a mellow intro: it is teased from its groove, as in a blend.
+                    val groove = context.candidateGroove
+                    val mellowStart = groove != null && cue < minOf(groove, context.baseInFloor + 4 * context.incomingBar) &&
+                        (context.outLocalEnergy(exit) ?: .7) >= .55
+                    if (exit < maxOf(exitFloor, structurelessFloor) || exit + timing.outSpanMs > context.outEnd ||
+                        cue < context.baseInFloor || mellowStart ||
+                        cue + timing.inSpanMs + runway > context.inEnd ||
+                        !budget.tryAcquire()) continue
+                    val clock = timing.clock
+                    val tempo = move.copy(outgoingRate = timing.ratio, incomingRate = 1 / timing.ratio,
+                        blendTempoClock = clock, tempoGlide = timing.glide)
+                    val plan = TransitionPlanV1(
+                        planId = "plan-${request.generation}-${recipe.id}-married-$exit-$cue-${timing.releaseMs}",
+                        generation = request.generation, outTrackId = out.trackId, inTrackId = incoming.trackId,
+                        outTitle = request.outTitle, inTitle = request.inTitle, djLevel = legacyLevelForEnergy(request.mixEnergy),
+                        mixEnergy = request.mixEnergy, geometry = TransitionGeometry.STRAIGHT,
+                        frozenExitMs = exit, frozenEntryMs = cue, swapDownbeatMs = exit + timing.strikeMs,
+                        overlapDurationMs = timing.releaseMs, barDurationMs = timing.barMs,
+                        tempoKnots = listOf(TempoKnot(0, exit, pulseA.bpm),
+                            TempoKnot(timing.strikeMs, exit + timing.outLeadMs, pulseA.bpm * clock.rate(DeckTarget.OUT, timing.strikeMs / 1000.0)),
+                            TempoKnot(timing.releaseMs, exit + timing.outSpanMs, pulseA.bpm * clock.rate(DeckTarget.OUT, timing.releaseMs / 1000.0))),
+                        recipeId = recipe.id, recipeName = move.technique.displayName, recipeDescription = recipe.description,
+                        hasNoStemVariant = true, incomingKeyCamelot = incoming.keyCamelot,
+                        lastPhraseDownbeatMs = pulseA.beatAtMs.roundToLong(),
+                        recipeParams = mapOf("clubEngine" to 1.0, "incomingHoldSec" to 0.0, "incomingBeatSec" to inBeatSec,
+                            "overlapBars" to (tease + carry).toDouble(), "teaseBars" to tease.toDouble(), "carryBars" to carry.toDouble()),
+                        choreography = tempo,
+                        placementReasons = listOfNotNull("Married blend: B teased $tease bars, lands on its phrase, A carried $carry bars",
+                            CandidateGenerator.ENTRY_GROOVE_TAG.takeIf { groove != null && abs(pulseB.beatAtMs - groove) <= 40 }))
+                    // Same key, vocal and bass handling as every other blend.
+                    val frozen = MusicalEventAlignment.freeze(plan, out, incoming)
+                    val mask = TeaseMaskResolver.resolve(out, incoming, frozen)
+                    if (mask.keyClash && mask.grooveClash && tease > 4) {
+                        shortMask = true
+                        continue
+                    }
+                    if (tease == 4 && gap > MarriedTiming.TIGHT_GAP && !(mask.keyClash && mask.grooveClash)) continue
+                    val masked = requireNotNull(frozen.choreography).copy(craft = requireNotNull(tempo.craft).copy(mask = mask))
+                    val shaped = harmonicAndBass(request, frozen.copy(choreography = masked), masked,
+                        timing.strikeMs, timing.releaseMs) ?: continue
+                    add(stampAudibleExposure(shaped, request, context.baseInFloor, context.incomingBar))
+                }
+            }
+            if (plans.isNotEmpty()) return plans
+        }
+        return emptyList()
     }
 
     /** Runway shortfall at a collapse that is rounding, not music: under half a beat and never above 250 ms. */
@@ -1033,7 +1153,7 @@ internal object ClubEnginePlanner {
             DjTechnique.LOOP_ROLL_DROP_SLAM -> Vc108Choreography(technique, nativeDrop = true)
             DjTechnique.DUB_ECHO_FREEZE -> Vc108Choreography(technique, harmonicWash = true, nativeDrop = true)
             DjTechnique.CLEAN_PHRASE_HANDOVER -> Vc108Choreography(technique)
-            else -> (plan.choreography ?: return null).copy(technique = technique)
+            else -> (plan.choreography ?: return null).copy(technique = technique, craft = null)
         }
         val context = PlacementContext(request, fadingStart(request.outTrack))
         val budget = SearchBudget(null)

@@ -13,8 +13,9 @@ import kotlin.math.roundToInt
  */
 internal class SongPulse(private val beatsMs: List<Long>, private val bpm: Double) {
     /** @property beatAtMs the beat nearest the requested moment, on the line.
-     *  @property evidence how sure the beats around that moment make us. */
-    data class At(val beatAtMs: Double, val beatMs: Double, val evidence: Evidence) {
+     *  @property evidence how sure the beats around that moment make us.
+     *  @property jitterMs the stray that most of those beats stay within, NaN when no line was fitted. */
+    data class At(val beatAtMs: Double, val beatMs: Double, val evidence: Evidence, val jitterMs: Double = Double.NaN) {
         val bpm: Double get() = 60_000 / beatMs
     }
 
@@ -37,13 +38,20 @@ internal class SongPulse(private val beatsMs: List<Long>, private val bpm: Doubl
                 held >= HELD_SHARE * near.size -> Evidence.HELD
                 else -> Evidence.UNSTEADY
             }
-            return At(song.nearest(atMs), song.beatMs, evidence)
+            return At(song.nearest(atMs), song.beatMs, evidence, jitter(song, near))
         }
         if (near.size < MIN_BEATS) return At(atMs.toDouble(), nominal, Evidence.UNSTEADY)
         val line = around(near, atMs)?.takeIf { abs(it.beatMs / nominal - 1) <= MAX_TEMPO_SHIFT }
             ?: return At(atMs.toDouble(), nominal, Evidence.UNSTEADY)
         val held = near.count { line.stray(it) <= MAX_STRAY_MS }
-        return At(line.nearest(atMs), line.beatMs, if (held >= HELD_SHARE * near.size) Evidence.HELD else Evidence.UNSTEADY)
+        return At(line.nearest(atMs), line.beatMs, if (held >= HELD_SHARE * near.size) Evidence.HELD else Evidence.UNSTEADY,
+            jitter(line, near))
+    }
+
+    /** The stray that [HELD_SHARE] of the beats stay within. */
+    private fun jitter(line: Line, near: List<Long>): Double {
+        val stray = near.map { line.stray(it) }.sorted()
+        return stray.getOrNull(((stray.size - 1) * HELD_SHARE).toInt()) ?: Double.NaN
     }
 
     /** Numbered outward from the moment itself, so that one missed beat far away moves nothing here. */

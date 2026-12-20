@@ -238,7 +238,9 @@ class Vc104ExitEconomyAndFestivalTest {
         val result = plan(PairPlanner.plan(request(out, inn), listOf(recipe("S2"))))
         assertEquals("S2", result.recipeId)
         assertTrue(
-            result.frozenExitMs >= PlacementEvaluator.routineTier1FloorMs(out),
+            // The tease keeps A in front. Check A's actual handoff against the floor.
+            (if (result.choreography?.craft != null) result.lastPhraseDownbeatMs ?: result.frozenExitMs
+             else result.frozenExitMs) >= PlacementEvaluator.routineTier1FloorMs(out),
             "routine exit ${result.frozenExitMs}ms must clear the Tier-1 floor",
         )
     }

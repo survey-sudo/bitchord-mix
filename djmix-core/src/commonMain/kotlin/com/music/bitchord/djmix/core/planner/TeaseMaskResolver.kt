@@ -33,7 +33,9 @@ object TeaseMaskResolver {
         val lowConfidence = out.keyConfidence < CamelotKey.MIN_KEY_CONFIDENCE ||
             incoming.keyConfidence < CamelotKey.MIN_KEY_CONFIDENCE
         return when {
-            lowConfidence -> roughness != null && roughness >= ROUGHNESS_THRESHOLD
+            // Uniform chroma scores 0.40 on this interval scale. Without reliable keys,
+            // require at least tritone-level evidence rather than masking broadband audio.
+            lowConfidence -> roughness != null && roughness >= .50
             outKey == null || inKey == null -> false // unknown key is never a clash
             else -> outKey.circularDistance(inKey) >= 2 && roughness != null && roughness >= ROUGHNESS_THRESHOLD
         }

@@ -9,6 +9,7 @@ import com.music.bitchord.djmix.core.contracts.AcousticVerdict
 import com.music.bitchord.djmix.core.contracts.BlendTempoClock
 import com.music.bitchord.djmix.core.contracts.CandidateEvidence
 import com.music.bitchord.djmix.core.contracts.CandidateScoreSummary
+import com.music.bitchord.djmix.core.contracts.CraftMove
 import com.music.bitchord.djmix.core.contracts.PersonalizationDecision
 import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.DjTechnique
@@ -63,6 +64,7 @@ internal object MaestroJointRanker {
     private const val VARIETY_SCORE_TOLERANCE = 0.06
     private const val RECIPE_VARIETY_WINDOW = 3
     private const val BAR_ALIGNED_LANDING_FIT = .72
+    private const val MARRIED_AUDIBLE_SHARE = .5
     private const val CUT_PEAK_FIT = .50
     private val PEAK_SECTIONS = setOf(SectionType.CHORUS, SectionType.POST_CHORUS, SectionType.HOOK, SectionType.DROP)
 
@@ -311,9 +313,9 @@ internal object MaestroJointRanker {
         // puts first, so the order between tiers is the one the neutral ranking gave.
         val fadeStartMs = ClubEnginePlanner.naturalFade(request.outTrack)?.startMs
         val tiers = finalRanking.associate { (plan, score) -> plan.planId to sweepTier(request, plan, score, fadeStartMs) }
-        val ranking = if (applied) adjustedRanking.sortedWith(
+        val ranking = if (applied) marriedFirst(adjustedRanking.sortedWith(
             compareByDescending<Pair<TransitionPlanV1, CandidateScore>> { tiers[it.first.planId] }
-                .thenByDescending { it.second.total }) else finalRanking
+                .thenByDescending { it.second.total }), fadeStartMs) else finalRanking
         val kept = ranking.take(limit)
         if (kept.isEmpty()) return null
         fun summarise(entries: List<Pair<TransitionPlanV1, CandidateScore>>, ready: (TransitionPlanV1) -> Boolean?) = entries
@@ -441,11 +443,57 @@ internal object MaestroJointRanker {
             .toList()
         val groove = sameLandmarkCredits(request, admitted, incomingArrivals)
         val fadeStartMs = ClubEnginePlanner.naturalFade(request.outTrack)?.startMs
-        return admitted.mapIndexed { index, plan ->
+        val ranked = admitted.mapIndexed { index, plan ->
             plan to score(request, plan, keys, incomingArrivals, outgoingBuildEnds, groove[index] ?: GrooveCredit())
         }.sortedWith(compareByDescending<Pair<TransitionPlanV1, CandidateScore>> { sweepTier(request, it.first, it.second, fadeStartMs) }
             .thenByDescending { it.second.total }
             .thenByDescending { it.first.overlapDurationMs })
+        return marriedFirst(ranked, fadeStartMs)
+    }
+
+    private val TransitionPlanV1.isMarried get() =
+        choreography?.craft?.move == CraftMove.MARRIED && choreography.technique == DjTechnique.PHRASE_BLEND
+
+    /**
+     * A policy, not a score: a married blend with a clean landing takes the place of what a DJ would call a stopgap,
+     * and of nothing else. It replaces a long or soft sweep, a short stitch (under 8 bars heard together) and a
+     * blend that loops A's outro to make up runway. Whatever else wins today keeps winning: an earned peak (drop
+     * swap, double drop, riser, loop roll, stem move, echo, muffle), A's own verified fade-out, and an ordinary blend
+     * that already plays 8 bars on each side of its landing on a phrase of B. The married plans stay in the list behind it.
+     */
+    private fun marriedFirst(ranked: List<Pair<TransitionPlanV1, CandidateScore>>, fadeStartMs: Long?):
+        List<Pair<TransitionPlanV1, CandidateScore>> {
+        val married = ranked.filter { it.first.isMarried && clean(it) }
+        val ordinary = ranked.filterNot { it.first.isMarried }
+        if (married.isEmpty()) return ordinary + ranked.filter { it.first.isMarried }
+        val today = ranked.firstOrNull { !it.first.isMarried } ?: return married + ranked.filter { it !in married }
+        if (!replaceable(today.first, today.second)) return listOf(today) + ranked.filter { it !== today }
+        // A blend that lets A go before its recorded fade is never replaced by one that plays over it.
+        fun touchesFade(entry: Pair<TransitionPlanV1, CandidateScore>) = fadeStartMs != null &&
+            entry.first.outgoingRhythmAt(entry.first.overlapDurationMs.toDouble()) > fadeStartMs
+        val usable = married.filter { !touchesFade(it) || touchesFade(today) }
+        return usable + ordinary + ranked.filter { it.first.isMarried && it !in usable }
+    }
+
+    /** B lands on its own grid, nothing clashes or drops out, and both are heard for at least half the blend. */
+    private fun clean(entry: Pair<TransitionPlanV1, CandidateScore>): Boolean {
+        val (plan, score) = entry
+        val craft = plan.choreography?.craft ?: return false
+        return score.parts["simulatedEnergyCost"] == 0.0 && score.parts["dualVocalCost"] == 0.0 &&
+            score.parts["inLandsOnBar"] == 1.0 &&
+            (score.parts["bothAudibleBars"] ?: 0.0) >= MARRIED_AUDIBLE_SHARE * (craft.teaseBars + craft.carryBars)
+    }
+
+    private fun replaceable(plan: TransitionPlanV1, score: CandidateScore): Boolean {
+        val move = plan.choreography ?: return false
+        if (plan.recipeParams["naturalFadeOut"] == 1.0) return false
+        if (move.longSweep) return true
+        val plainBlend = move.technique in setOf(DjTechnique.PHRASE_BLEND, DjTechnique.VELVET_BLEND, DjTechnique.LR4_BASS_SWAP) &&
+            plan.requiredStems.isEmpty() && !move.technique.isStemDependentMove && move.incomingLoopStartSec == null
+        // An ordinary blend that plays 8 bars on each side of a landing on a phrase of B is the blend a DJ would make.
+        val sixteen = (score.parts["beforeBars"] ?: 0.0) >= 8.0 && (score.parts["afterBars"] ?: 0.0) >= 8.0 &&
+            (score.parts["incomingLandingFit"] ?: 0.0) >= 1.0
+        return plainBlend && (score.parts["stitch"] == 1.0 || move.outgoingLoopStartSec != null || !sixteen)
     }
 
     /**
@@ -593,7 +641,8 @@ internal object MaestroJointRanker {
         val landsOnBGrid = incomingLandingFit >= BAR_ALIGNED_LANDING_FIT
         // The long sweep is the everyday blend for a wide tempo gap: its crossover keeps voices and basses apart.
         val longSweep = plan.choreography?.longSweep == true
-        val defaultLongBlend = longSweep || longBlend && clashFree && landsOnBGrid && audibleBars >= 8.0 &&
+        val married = plan.isMarried
+        val defaultLongBlend = longSweep || married || longBlend && clashFree && landsOnBGrid && audibleBars >= 8.0 &&
             minOf(beforeBars, afterBars) >= 3.0 && modeledBlendBars >= 15.5
         val sustainedBlendCredit = if (longBlend && clashFree && landsOnBGrid && minOf(beforeBars, afterBars) >= 2.0) {
             if (defaultLongBlend) .15 + .03 * ((audibleBars - 8) / 8).coerceIn(0.0, 1.0)
@@ -819,7 +868,7 @@ internal object MaestroJointRanker {
             "arrival" to arrivalCredit, "landingLift" to landingCredit, "grooveContinuity" to groove.continuity,
             "defaultLongBlend" to if (defaultLongBlend) 1.0 else 0.0,
             "sustainedBlendCredit" to sustainedBlendCredit, "bothAudibleBars" to audibleBars,
-            "stitch" to if (audibleBars < 8.0) 1.0 else 0.0,
+            "stitch" to if (audibleBars < 8.0) 1.0 else 0.0, "beforeBars" to beforeBars, "afterBars" to afterBars,
             "inLandsOnBar" to if (landsOnBGrid) 1.0 else 0.0,
             "musical" to (fit + tilt), "taste" to 0.0,
             "overlapBars" to plan.overlapDurationMs / outBar.toDouble()))

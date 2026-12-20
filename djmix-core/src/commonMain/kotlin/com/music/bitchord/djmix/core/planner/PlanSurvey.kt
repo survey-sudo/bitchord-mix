@@ -35,6 +35,13 @@ object PlanSurvey {
                 "outFinishMs" to finish.toDouble(),
                 "outLoop" to (if (move?.outgoingLoopStartSec != null) 1.0 else 0.0),
                 "inLoop" to (if (move?.incomingLoopStartSec != null) 1.0 else 0.0),
+                "naturalFade" to (if (plan.recipeParams["naturalFadeOut"] == 1.0) 1.0 else 0.0),
+                "longSweep" to (if (move?.longSweep == true) 1.0 else 0.0),
+                "keyMask" to if (move?.craft?.mask?.keyClash == true) 1.0 else 0.0,
+                "grooveMask" to if (move?.craft?.mask?.grooveClash == true) 1.0 else 0.0,
+                "vocalMask" to if (move?.craft?.mask?.vocalClash == true) 1.0 else 0.0,
+                "teaseBars" to (move?.craft?.teaseBars?.toDouble() ?: 0.0),
+                "carryBars" to (move?.craft?.carryBars?.toDouble() ?: 0.0),
             )
             Row(move?.technique?.name ?: plan.recipeId, plan.recipeId, score.total, score.fit, score.parts + geometry,
                 plan.frozenExitMs, plan.frozenEntryMs, plan.overlapDurationMs)
