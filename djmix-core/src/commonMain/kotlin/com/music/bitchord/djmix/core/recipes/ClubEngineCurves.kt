@@ -594,12 +594,16 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     fun rackLanes(deck: DeckTarget): List<Vc109AutomationLane> {
         val out = deck == DeckTarget.OUT
         // The crossover does all of the spectral work; the bands stay open.
-        if (naturalFadeOut && !longSweep && !out && release - hold > .1) {
-            // A is never coloured. B's sub-bass is not beat-matched to A's recorded tail, so it stays tucked while
-            // A's fade is still loud and eases in over at most 2.5 s; every other band is open from the start.
-            val lowOpen = minOf(release, hold + minOf(2.5, (release - hold).coerceAtLeast(0.0) * 0.50))
-            val lowPoints = (if (hold > 0.0) listOf(0.0 to .15f) else emptyList()) +
-                ramp(hold, lowOpen, .15f, 1f) + (release to 1f)
+        if (naturalFadeOut && !longSweep && release > NATURAL_BASS_SWAP_SEC) {
+            // A fades exactly as recorded and B is not beat-matched to it, so two basses would only beat against each
+            // other: B's stays tucked until A's is gone, then the bass changes hands once. Every other band is open.
+            val swap = (plan.recipeParams["naturalFadeBassSwapSec"] ?: (release / 2)).coerceIn(0.0, release - NATURAL_BASS_SWAP_SEC)
+            val low = (0..8).map { step ->
+                val angle = step / 8.0 * PI / 2
+                swap + NATURAL_BASS_SWAP_SEC * step / 8 to
+                    (if (out) cos(angle) else maxOf(NATURAL_BASS_TUCKED.toDouble(), sin(angle))).toFloat()
+            }
+            val lowPoints = listOf(0.0 to if (out) 1f else NATURAL_BASS_TUCKED) + low + (release to if (out) 0f else 1f)
             return listOf(band(Vc109LaneKind.LR4_LOW_GAIN, *lowPoints.toTypedArray())) +
                 listOf(Vc109LaneKind.LR4_LOW_MID_GAIN, Vc109LaneKind.LR4_HIGH_MID_GAIN, Vc109LaneKind.LR4_AIR_GAIN)
                     .map { band(it, 0.0 to 1f, release to 1f) }
@@ -1278,6 +1282,9 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
         const val NATURAL_REVERB_SEND = .75f
         /** The only gain change A ever gets in a natural fade-out: the last 50 ms. */
         const val NATURAL_EDGE_SEC = .05
+        const val NATURAL_BASS_SWAP_SEC = .25
+        /** -24 dB. */
+        const val NATURAL_BASS_TUCKED = .063f
     }
 
     fun loopFx(): RollFxParams? = when {

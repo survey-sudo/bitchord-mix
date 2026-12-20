@@ -13,6 +13,7 @@ import com.music.bitchord.djmix.core.contracts.SongStructureV3
 import com.music.bitchord.djmix.core.contracts.StructureSectionV3
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
+import com.music.bitchord.djmix.core.contracts.TransitionPortfolio
 import com.music.bitchord.djmix.core.contracts.TransitionScriptV1
 import com.music.bitchord.djmix.core.contracts.Vc108Choreography
 import com.music.bitchord.djmix.core.contracts.Vc108FilterMode
@@ -104,8 +105,10 @@ class NaturalFadeOutTest {
         assertTrue(curves.incomingLandingSend(plan.overlapDurationMs / 1000.0) == null)
     }
 
-    @Test fun aFastShortTailFadeLikeFailureIsDetectedAndLeadsThePortfolio() {
-        val out = failureTrack()
+    @Test fun aFastShortTailFadeIsDetectedAndRespected() {
+        // A last chord that rings out and then drops is an ending, not a fade.
+        assertNull(ClubEnginePlanner.naturalFade(shortTailTrack(listOf(-16.6f, -17.2f, -20.5f, -29.9f, -43.5f, -57.6f))))
+        val out = shortTailTrack(listOf(-16.6f, -17.2f, -26.5f, -36.0f, -45.5f, -55.0f))
         val fade = assertNotNull(ClubEnginePlanner.naturalFade(out))
         // The fall starts at the centre of the last plateau window, with no extra one-second lag.
         assertEquals(342_500L, fade.startMs)
@@ -144,10 +147,7 @@ class NaturalFadeOutTest {
         assertTrue(script.envelopes.none { it.kind == EnvelopeKind.ECHO_SEND })
 
         val portfolio = PairPlanner.planPortfolio(request(out, incoming))
-        val winner = assertNotNull(portfolio.winner, portfolio.refusalDetail)
-        assertEquals(1.0, winner.recipeParams["naturalFadeOut"])
-        assertEquals(1.0, winner.recipeParams["naturalFadeShortTail"])
-        assertNull(winner.choreography?.outgoingLoopStartSec)
+        assertWinnerRespectsTheFade(portfolio, fade.startMs)
     }
 
     @Test fun mildThreeSecondChordDecaysAreNotNaturalFades() {
@@ -214,19 +214,20 @@ class NaturalFadeOutTest {
         assertEquals(8_000L, risingIn.overlapDurationMs)
     }
 
-    @Test fun aVerifiedNaturalFadeLeadsTheRankingOverFilteredBlends() {
-        val portfolio = PairPlanner.planPortfolio(request(track("a", 120.0, longFade()), track("b", 122.0, FLAT)))
-        val winner = assertNotNull(portfolio.winner, portfolio.refusalDetail)
-        assertEquals(1.0, winner.recipeParams["naturalFadeOut"])
-        assertNull(winner.choreography?.outgoingLoopStartSec)
-        assertTrue(portfolio.candidates.any { it.recipeParams["naturalFadeOut"] != 1.0 },
-            "Portfolio should keep a non-natural fallback candidate")
-
+    @Test fun theWinnerPlaysTheFadeOrIsGoneBeforeItBegins() {
+        val out = track("a", 120.0, longFade())
+        val fadeStart = assertNotNull(ClubEnginePlanner.naturalFade(out)).startMs
         val rising = FLAT.mapIndexed { i, _ -> if (i < 7) -30f else -14f }
-        val risingPortfolio = PairPlanner.planPortfolio(request(track("a", 120.0, longFade()), track("b", 122.0, rising)))
-        val risingWinner = assertNotNull(risingPortfolio.winner, risingPortfolio.refusalDetail)
-        assertEquals(1.0, risingWinner.recipeParams["naturalFadeOut"])
-        assertEquals(0.0, risingWinner.recipeParams["naturalFadeInB"])
+        for (incoming in listOf(FLAT, rising)) {
+            val portfolio = PairPlanner.planPortfolio(request(out, track("b", 122.0, incoming)))
+            assertWinnerRespectsTheFade(portfolio, fadeStart)
+        }
+    }
+
+    private fun assertWinnerRespectsTheFade(portfolio: TransitionPortfolio, fadeStartMs: Long) {
+        val winner = assertNotNull(portfolio.winner, portfolio.refusalDetail)
+        assertTrue(winner.recipeParams["naturalFadeOut"] == 1.0 ||
+            winner.outgoingRhythmAt(winner.overlapDurationMs.toDouble()) <= fadeStartMs, winner.planId)
     }
 
     @Test fun naturalFadeCompilesWithOpenFiltersAndReverbOnlyUnderAShortTail() {
@@ -291,20 +292,24 @@ class NaturalFadeOutTest {
         assertEquals(0f, a.values.last())
         assertNull(curves.filterLane(DeckTarget.OUT))
         assertNull(curves.filterLane(DeckTarget.IN))
-        // A is never coloured: every band stays at unity from t=0 to the release.
-        for (lane in curves.rackLanes(DeckTarget.OUT)) assertTrue(lane.values.all { it == 1f }, "OUT ${lane.kind}")
-        // B keeps every band but the sub-bass open; its sub-bass eases in so un-beatmatched basses do not collide
-        // under the loud start of A's fade, and is at unity by the handover.
-        val inLanes = curves.rackLanes(DeckTarget.IN)
-        for (lane in inLanes.filter { it.kind != Vc109LaneKind.LR4_LOW_GAIN }) {
-            assertTrue(lane.values.all { it == 1f }, "IN ${lane.kind}")
+        // Above the bass neither deck is coloured.
+        fun low(deck: DeckTarget) = curves.rackLanes(deck).also { lanes ->
+            for (lane in lanes.filter { it.kind != Vc109LaneKind.LR4_LOW_GAIN }) {
+                assertTrue(lane.values.all { it == 1f }, "$deck ${lane.kind}")
+            }
+        }.single { it.kind == Vc109LaneKind.LR4_LOW_GAIN }
+        // One bass at a time: B's stays 24 dB down until A's is handed over, once, within 250 ms.
+        val bassA = low(DeckTarget.OUT)
+        val bassB = low(DeckTarget.IN)
+        assertEquals(1f, bassA.values.first())
+        assertEquals(0f, bassA.values.last(), 1e-5f)
+        assertEquals(.063f, bassB.values.first(), 1e-5f)
+        assertEquals(1f, bassB.values.last(), 1e-5f)
+        val swap = bassA.timesSec[bassA.values.indexOfLast { it == 1f }]
+        for (i in bassB.timesSec.indices) {
+            if (bassB.timesSec[i] <= swap) assertEquals(.063f, bassB.values[i], 1e-5f)
+            if (bassB.timesSec[i] >= swap + .2501) assertEquals(1f, bassB.values[i], 1e-5f)
         }
-        val low = inLanes.single { it.kind == Vc109LaneKind.LR4_LOW_GAIN }
-        assertEquals(1f, low.values.last(), "IN low band must be neutral at the handover")
-        assertTrue(low.timesSec.last() <= release + 1e-9, "IN low band must not extend past the handover")
-        assertTrue(low.values.all { it in .15f..1f }, "IN low band ${low.values}")
-        assertTrue(low.values.zipWithNext().all { (a, b) -> b >= a - 1e-6f }, "IN low band eases up monotonically")
-        if (release - curves.hold > .1) assertEquals(.15f, low.values.min(), 1e-5f)
         assertTrue(!curves.landingTail)
     }
 
@@ -332,9 +337,8 @@ class NaturalFadeOutTest {
     /** Falls 3.5 dB a second from 205 s to the end. */
     private fun longFade(): List<Float> = List(CURVE) { i -> if (i <= 205) -14f else (-14f - 3.5f * (i - 205)) }
 
-    /** failure: dur 349.9 s, audible end 345.75 s, p90 -13.2; falls 341 s -> 346 s and ends 44 dB under the body. */
-    private fun failureTrack(): TrackAnalysisV3 {
-        val tail = listOf(-16.6f, -17.2f, -20.5f, -29.9f, -43.5f, -57.6f)
+    /** Falls over the last seconds of a 349.9 s song whose audible end is 345.75 s. */
+    private fun shortTailTrack(tail: List<Float>): TrackAnalysisV3 {
         return track("failure", 120.0, List(341) { -16.5f } + tail, durationMs = 349_900L, audibleEndMs = 345_750L, p90 = -13.2f)
     }
 

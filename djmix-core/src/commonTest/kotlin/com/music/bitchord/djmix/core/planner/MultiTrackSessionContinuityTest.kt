@@ -104,20 +104,20 @@ class MultiTrackSessionContinuityTest {
         val curves = ClubEngineCurves(plan, move)
         val release = curves.release
 
-        for (lane in curves.rackLanes(DeckTarget.OUT)) assertTrue(lane.values.all { it == 1f }, "A ${lane.kind} is never coloured")
-        val inLanes = curves.rackLanes(DeckTarget.IN)
-        for (lane in inLanes.filter { it.kind != Vc109LaneKind.LR4_LOW_GAIN }) {
-            assertTrue(lane.values.all { it == 1f }, "B ${lane.kind} stays open")
+        for (deck in listOf(DeckTarget.OUT, DeckTarget.IN)) {
+            for (lane in curves.rackLanes(deck).filter { it.kind != Vc109LaneKind.LR4_LOW_GAIN }) {
+                assertTrue(lane.values.all { it == 1f }, "$deck ${lane.kind} stays open")
+            }
         }
-        val low = inLanes.single { it.kind == Vc109LaneKind.LR4_LOW_GAIN }
-        assertEquals(1f, low.values.last(), "B's low band is neutral at the handover")
-        assertTrue(low.timesSec.last() <= release + 1e-9)
-        assertTrue(low.values.zipWithNext().all { (a, b) -> b >= a - 1e-6f }, "B's sub-bass only ever eases up: ${low.values}")
-        if (release - curves.hold > .1) assertEquals(.15f, low.values.min(), 1e-5f)
-        // A's gain curve itself is untouched: natural fade still carries the handover.
+        // One bass at a time, and exactly one handoff.
         val lowLanes = curves.compiledLanes()
-        assertEquals(1.0, lowLanes.outBassGain(release / 2), 1e-9)
-        assertTrue(lowLanes.inBassGain(curves.hold + .05) <= .25, "B's bass is tucked under the loud opening of A's fade")
+        assertEquals(1.0, lowLanes.outBassGain(0.0), 1e-6)
+        assertTrue(lowLanes.inBassGain(.05) <= .07, "B's bass is tucked under the loud opening of A's fade")
+        for (t in 0..100) {
+            val at = release * t / 100
+            assertTrue(minOf(lowLanes.outBassGain(at), lowLanes.inBassGain(at)) <= .72, "two basses at $at")
+        }
+        assertEquals(0.0, lowLanes.outBassGain(release), 1e-6)
         assertEquals(1.0, lowLanes.inBassGain(release), 1e-6)
 
         // Percussion stops during the fade: the last detected beat of A is just after the exit.
@@ -238,11 +238,9 @@ class MultiTrackSessionContinuityTest {
             when (i) {
                 // A song with no fade: an ordinary blend, never a natural fade.
                 0 -> assertTrue(plan.recipeParams["naturalFadeOut"] != 1.0, label)
-                // A song that really fades hands over under its own fade, unlooped.
-                1 -> {
-                    assertEquals(1.0, plan.recipeParams["naturalFadeOut"], label)
-                    assertNull(plan.choreography?.outgoingLoopStartSec, label)
-                }
+                // A song that really fades hands over under its own fade, or has gone before the fade begins.
+                1 -> assertTrue(plan.recipeParams["naturalFadeOut"] == 1.0 ||
+                    plan.outgoingRhythmAt(plan.overlapDurationMs.toDouble()) <= ClubEnginePlanner.naturalFade(out)!!.startMs, label)
                 // Into a radio edit: B's consumed span still fits inside its 150 s.
                 3 -> assertTrue(plan.incomingAt(plan.overlapDurationMs.toDouble()) <= 150_000L, label)
             }

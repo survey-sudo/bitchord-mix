@@ -60,8 +60,14 @@ internal object ClubEnginePlanner {
     private const val NATURAL_FADE_AUDIBLE_LUFS = -60.0
     /** A fast short-tail fade must be a real fall: a 3 s chord decay (about 7 dB) is not. */
     private const val NATURAL_FADE_SHORT_MIN_DROP_DB = 10.0
+    private const val NATURAL_FADE_LONG_MIN_DROP_DB = 12.0
+    private const val NATURAL_FADE_MAX_CLOSING_LUFS = -24.0
+    private const val NATURAL_FADE_MIN_SLOPE_DB = 0.30
+    private const val NATURAL_FADE_MIN_LINEARITY = 0.85
     private const val NATURAL_FADE_SHORT_MIN_CLOSING_DROP_DB = 12.0
     /** The decoder keeps this much PCM back from the safe end (see [PlacementContext.outEnd]). */
+    private const val NATURAL_BASS_EARLIEST_MS = 1_500L
+    private const val NATURAL_BASS_LATEST_BEFORE_END_MS = 2_500L
     private const val NATURAL_FADE_PCM_RESERVE_MS = 550L
     /** [TrackAnalysisV3.shortTermLufsCurve] entry i is the 3 s window centred at 1.5 s + i s. */
     private const val LUFS_WINDOW_CENTRE_MS = 1_500L
@@ -641,9 +647,18 @@ internal object ClubEnginePlanner {
             safeEnd - NATURAL_FADE_PCM_RESERVE_MS - start < NATURAL_FADE_MIN_TAIL_MS) return null
         // Under 5 s of tail only a steep, deep fall counts; a mild 3 s chord decay is not a fade.
         val short = tail < NATURAL_FADE_SHORT_TAIL_MS
-        val minDrop = if (short) NATURAL_FADE_SHORT_MIN_DROP_DB else NATURAL_FADE_MIN_DROP_DB
+        val minDrop = if (short) NATURAL_FADE_SHORT_MIN_DROP_DB else NATURAL_FADE_LONG_MIN_DROP_DB
         val minClosingDrop = if (short) NATURAL_FADE_SHORT_MIN_CLOSING_DROP_DB else NATURAL_FADE_MIN_DROP_DB
-        if (drop < minDrop || closing > body - minClosingDrop) return null
+        if (drop < minDrop || closing > minOf(body - minClosingDrop, NATURAL_FADE_MAX_CLOSING_LUFS)) return null
+        // A fade falls in a line. A last chord that rings out holds its level and then drops: the song ends, and the
+        // blend belongs before it.
+        val n = last - first + 1
+        val midX = (n - 1) / 2.0
+        val midY = (first..last).sumOf { level(it) } / n
+        val xy = (first..last).sumOf { (it - first - midX) * (level(it) - midY) }
+        val xx = (0 until n).sumOf { (it - midX) * (it - midX) }
+        val yy = (first..last).sumOf { (level(it) - midY) * (level(it) - midY) }
+        if (xy / xx > -NATURAL_FADE_MIN_SLOPE_DB || xy * xy / (xx * yy) < NATURAL_FADE_MIN_LINEARITY) return null
         return NaturalFade(start, tail)
     }
 
@@ -708,6 +723,14 @@ internal object ClubEnginePlanner {
         if (cue + overlap + runway > context.inEnd) return emptyList()
         val shortTail = fade.audibleTailMs < NATURAL_FADE_SHORT_TAIL_MS
         val risesAlone = risesNaturally(incoming, cue, edge.takeIf { landsOnEdge })
+        // One bass at a time: it changes hands where A's has faded to the level of B's, so the low end never drops out,
+        // and 2.5 s before the end if it never gets there.
+        val latestSwap = maxOf(NATURAL_BASS_EARLIEST_MS, overlap - NATURAL_BASS_LATEST_BEFORE_END_MS).coerceAtMost(overlap)
+        val bassSwap = (NATURAL_BASS_EARLIEST_MS..latestSwap step 100L).firstOrNull { at ->
+            val bassA = out.bassAt(exit + at) ?: return@firstOrNull false
+            val bassB = incoming.bassAt(cue + at) ?: return@firstOrNull false
+            bassA <= bassB + trim
+        } ?: latestSwap
         // The strike must sit strictly inside the overlap: B's first section edge, or B's first moments.
         val strikeMs = if (landsOnEdge) overlap - 100L else 100L
         val plan = TransitionPlanV1(
@@ -724,6 +747,7 @@ internal object ClubEnginePlanner {
                 "overlapBars" to overlap.toDouble() / context.outBar,
                 "naturalFadeOut" to 1.0,
                 "naturalFadeShortTail" to (if (shortTail) 1.0 else 0.0),
+                "naturalFadeBassSwapSec" to bassSwap / 1000.0,
                 "naturalFadeInB" to (if (risesAlone) 0.0 else 1.0)),
             choreography = move,
             placementReasons = listOf("Natural fade-out: A's own fade plays untouched, B enters under it"))

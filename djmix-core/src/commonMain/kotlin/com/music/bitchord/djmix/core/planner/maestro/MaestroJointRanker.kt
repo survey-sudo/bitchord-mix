@@ -21,6 +21,7 @@ import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.contracts.energyFraction
 import com.music.bitchord.djmix.core.planner.AcousticMixVerifier
 import com.music.bitchord.djmix.core.planner.CamelotKey
+import com.music.bitchord.djmix.core.planner.ClubEnginePlanner
 import com.music.bitchord.djmix.core.planner.LayeringHarmony
 import com.music.bitchord.djmix.core.planner.MusicalEventAlignment
 import com.music.bitchord.djmix.core.planner.PlanTrace
@@ -418,9 +419,10 @@ internal object MaestroJointRanker {
             }
             .toList()
         val groove = sameLandmarkCredits(request, admitted, incomingArrivals)
+        val fadeStartMs = ClubEnginePlanner.naturalFade(request.outTrack)?.startMs
         return admitted.mapIndexed { index, plan ->
             plan to score(request, plan, keys, incomingArrivals, outgoingBuildEnds, groove[index] ?: GrooveCredit())
-        }.sortedWith(compareByDescending<Pair<TransitionPlanV1, CandidateScore>> { sweepTier(request, it.first, it.second) }
+        }.sortedWith(compareByDescending<Pair<TransitionPlanV1, CandidateScore>> { sweepTier(request, it.first, it.second, fadeStartMs) }
             .thenByDescending { it.second.total }
             .thenByDescending { it.first.overlapDurationMs })
     }
@@ -429,9 +431,15 @@ internal object MaestroJointRanker {
      * A policy, not a score: when two songs can share a gradual speed change, no cut replaces it; and when they
      * cannot, a listener below festival energy gets the gentle handover before any drop, riser or echo.
      */
-    private fun sweepTier(request: PlannerRequest, plan: TransitionPlanV1, score: CandidateScore): Int {
+    private fun sweepTier(request: PlannerRequest, plan: TransitionPlanV1, score: CandidateScore, fadeStartMs: Long?): Int {
         val move = plan.choreography
+        val beforeFade = fadeStartMs != null && score.parts["simulatedEnergyCost"] == 0.0 &&
+            plan.outgoingRhythmAt(plan.overlapDurationMs.toDouble()) <= fadeStartMs
         return when {
+            // A blend that lets A go before its fade begins never touches the fade. A long sweep stays first, and the
+            // rest are weighed against the fade on their score.
+            beforeFade && move?.longSweep == true && move.beatMatched -> 4
+            beforeFade -> 3
             // A's own verified fade-out leads every blend that would have to filter or loop over it. The planner
             // only builds this plan for a fade that measured loudness proves, so every other pair is unchanged.
             // A naturally rising quiet B (naturalFadeInB == 0.0) dips in envelope simulation purely from B's own
