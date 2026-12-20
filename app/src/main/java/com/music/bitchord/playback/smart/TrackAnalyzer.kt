@@ -201,9 +201,32 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         AppSettings.automixCooling.value = status >= PowerManager.THERMAL_STATUS_SEVERE
     }
 
+    private val acceleratorCertConfigured = AtomicBoolean(false)
+
+    /**
+     * 9B: bind CPU/XNNPACK accelerator certification lazily once the Service has an attached
+     * base context (never in `<init>`, where `context.cacheDir` is null). Latches true only
+     * once a non-null `cacheDir` is observed so persisted decisions are always loaded.
+     */
+    internal fun ensureAcceleratorCertificationConfigured() {
+        if (acceleratorCertConfigured.get()) return
+        val cacheDir = runCatching { context.cacheDir }.getOrNull() ?: return
+        if (!acceleratorCertConfigured.compareAndSet(false, true)) return
+        runCatching {
+            NpuSession.configureAcceleratorCertification(
+                Build.FINGERPRINT ?: "unknown",
+                File(cacheDir, "ort-accelerator-cert.txt"),
+            )
+        }.onFailure {
+            acceleratorCertConfigured.set(false)
+            Log.w(TAG, "accelerator certification setup skipped", it)
+        }
+    }
+
     private val overheated: Boolean
         get() {
             thermalWatch
+            ensureAcceleratorCertificationConfigured()
             return thermalStatus >= PowerManager.THERMAL_STATUS_SEVERE
         }
 
@@ -334,18 +357,8 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         // that used to run here is replaced by the add-on bridge above. It is
         // deliberately NOT armed in <init>: this analyzer is constructed
         // before the service's base context is attached (vc70).
-        // 9B: bind CPU/XNNPACK accelerator certification on startup so persisted
-        // device/model decisions are loaded before the first ORT session opens.
-        // Guarded: Robolectric or an unattached service context may lack cacheDir.
-        runCatching {
-            val certificationFile = runCatching { context.cacheDir }
-                .getOrNull()
-                ?.let { File(it, "ort-accelerator-cert.txt") }
-            NpuSession.configureAcceleratorCertification(
-                Build.FINGERPRINT ?: "unknown",
-                certificationFile,
-            )
-        }.onFailure { Log.w(TAG, "accelerator certification setup skipped", it) }
+        // 9B accelerator certification is configured lazily via
+        // [ensureAcceleratorCertificationConfigured] once the base context is attached.
     }
 
     /**

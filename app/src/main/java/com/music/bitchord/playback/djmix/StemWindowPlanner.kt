@@ -1685,6 +1685,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                     sampleRateHz = sampleRate,
                     confidence = stems.confidence,
                     residualRatio = stems.residualRatio,
+                    stemCount = stems.stemCount,
                 )
             }
         }

@@ -9543,6 +9543,7 @@ class PlaybackService : MediaLibraryService() {
             // this readout naming a bit depth that was never written.
             delegateSupportsPcm24 = false,
             knownSystemMixerRateHz = if (routeKind == AudioRouting.Kind.USB) 48000 else null,
+            isBuiltInSpeaker = activeDevice?.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
         )
 
         AudioOutputStatus.publishNegotiation(negotiation)

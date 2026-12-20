@@ -235,6 +235,8 @@ data class StemRegionRef(
      * Defaulted for 100% backwards-compatible deserialization of scripts without this field.
      */
     val residualRatio: Double = 0.0,
+    /** Model stem count (2 = vocal/instrumental umxhq2, 4 = full SCNet/UMX4). */
+    val stemCount: Int = 4,
 ) {
     init {
         require(startMs >= 0L) { "Stem startMs must be non-negative, got $startMs" }

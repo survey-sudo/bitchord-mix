@@ -81,7 +81,7 @@ val StemSet.regionEndSec: Double get() = regionStartSec + frames.toDouble() / sa
  * mask, and the ERB unmasker should take over.
  */
 fun StemSet.shouldFallbackToErbUnmasker(): Boolean =
-    StemMath.shouldFallbackToErbUnmasker(residualRatio, confidence)
+    StemMath.shouldFallbackToErbUnmasker(residualRatio, confidence, stemCount)
 
 /**
  * Stream B's feature flags. Every default keeps vc80 behaviour on failure: a missing model,
@@ -173,18 +173,30 @@ object StemMath {
     /** 8C contract: residual ratio at or above which stems defer to the ERB unmasker. */
     const val ERB_UNMASK_RESIDUAL_THRESHOLD: Double = 0.25
 
-    /** 8C contract: stem confidence below which stems defer to the ERB unmasker. */
+    /** 8C contract: 4-stem confidence below which stems defer to the ERB unmasker. */
     const val MIN_USABLE_STEM_CONFIDENCE: Float = 0.55f
 
     /**
-     * 8C contract: true when stems must fall back to the ERB unmasker. Triggers on a non-finite
-     * or >= [ERB_UNMASK_RESIDUAL_THRESHOLD] residual ratio, or a non-finite or
-     * < [MIN_USABLE_STEM_CONFIDENCE] confidence. Clean stems (0.0 residual, 1.0 confidence) stay
-     * on the separated-stem path.
+     * 8C contract: 2-stem (`umxhq2`, baseline confidence 0.5) confidence below which stems defer
+     * to the ERB unmasker. Distinguishes lower 2-stem model capability from measured degradation.
      */
-    fun shouldFallbackToErbUnmasker(residualRatio: Double, confidence: Float = 1.0f): Boolean =
-        !residualRatio.isFinite() || residualRatio >= ERB_UNMASK_RESIDUAL_THRESHOLD ||
-            !confidence.isFinite() || confidence < MIN_USABLE_STEM_CONFIDENCE
+    const val MIN_USABLE_TWO_STEM_CONFIDENCE: Float = 0.35f
+
+    /**
+     * 8C contract: true when stems must fall back to the ERB unmasker. Triggers on a non-finite
+     * or >= [ERB_UNMASK_RESIDUAL_THRESHOLD] residual ratio, or a non-finite or below-threshold
+     * confidence (calibrated by [stemCount]: [MIN_USABLE_TWO_STEM_CONFIDENCE] for 2-stem models,
+     * [MIN_USABLE_STEM_CONFIDENCE] for 4-stem models). Clean stems stay on the separated path.
+     */
+    fun shouldFallbackToErbUnmasker(
+        residualRatio: Double,
+        confidence: Float = 1.0f,
+        stemCount: Int = 4,
+    ): Boolean {
+        val minConfidence = if (stemCount <= 2) MIN_USABLE_TWO_STEM_CONFIDENCE else MIN_USABLE_STEM_CONFIDENCE
+        return !residualRatio.isFinite() || residualRatio >= ERB_UNMASK_RESIDUAL_THRESHOLD ||
+            !confidence.isFinite() || confidence < minConfidence
+    }
 
     /**
      * 8C contract: clamps a fixed [windowSec] (20 s by default) window centred on [centerSec]

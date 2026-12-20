@@ -43,6 +43,42 @@ class AudioOutputTransducerTrimTest {
         // Before AudioManager publishes a real route, unknown/offline snapshots stay untrimmed.
         val defaultTrim = AudioOutputStatus.mixTransducerTrim(AudioOutputStatus.Snapshot())
         assertEquals(AudioOutputStatus.TransducerTrim(150f, 0f), defaultTrim)
+
+        // An OutputNegotiationResult with PHONE but isBuiltInSpeaker=false (unknown/null device) stays untrimmed.
+        val original = AudioOutputStatus.current.value
+        try {
+            val unknownPhone = com.music.bitchord.playback.audio.OutputNegotiator.negotiate(
+                source = com.music.bitchord.playback.audio.SourceDescriptor("PCM_16", 48_000, 2, 16),
+                decoderName = null,
+                sampleRateHz = 48_000,
+                channelCount = 2,
+                routeKind = AudioRouting.Kind.PHONE,
+                deviceName = "System default",
+                advertisedEncodings = emptyList(),
+                advertisedSampleRates = emptyList(),
+                requestedMode = com.music.bitchord.data.settings.OutputPcmMode.PCM_16,
+                isBuiltInSpeaker = false,
+            )
+            AudioOutputStatus.publishNegotiation(unknownPhone)
+            assertEquals(AudioOutputStatus.TransducerTrim(150f, 0f), AudioOutputStatus.mixTransducerTrim())
+
+            val confirmedSpeaker = com.music.bitchord.playback.audio.OutputNegotiator.negotiate(
+                source = com.music.bitchord.playback.audio.SourceDescriptor("PCM_16", 48_000, 2, 16),
+                decoderName = null,
+                sampleRateHz = 48_000,
+                channelCount = 2,
+                routeKind = AudioRouting.Kind.PHONE,
+                deviceName = "Built-in Speaker",
+                advertisedEncodings = emptyList(),
+                advertisedSampleRates = emptyList(),
+                requestedMode = com.music.bitchord.data.settings.OutputPcmMode.PCM_16,
+                isBuiltInSpeaker = true,
+            )
+            AudioOutputStatus.publishNegotiation(confirmedSpeaker)
+            assertEquals(AudioOutputStatus.TransducerTrim(240f, 160f), AudioOutputStatus.mixTransducerTrim())
+        } finally {
+            AudioOutputStatus.current.value = original
+        }
     }
 
     @Test

@@ -911,10 +911,12 @@ internal class WholeTrackPipeline(
                 audio.pcm16 = null
                 pcm16 = null
             } else {
-                // 196-480 s tracks: drop the spectrogram, decimate 2:1 to 11,025 Hz for legacy
-                // perception/structure, and retain compactPcm only through SectionModel.analyzePcm16
-                // so vc166 neural sections never regress without materializing a 42 MiB float copy.
-                verifierSpectrogram = null
+                // 196-480 s tracks: keep verifierSpectrogram ONLY when Beat This! will actually
+                // consult it (avoids resampling 11 kHz back to 40.4 MiB 22.05 kHz float), otherwise
+                // drop spec immediately. Decimate 2:1 to 11,025 Hz for legacy perception/structure,
+                // and retain compactPcm only through SectionModel.analyzePcm16 so vc166 neural
+                // sections never regress without materializing a 42 MiB float copy.
+                if (verifierWillConsult) verifierSpectrogram = spec
                 spec = null
                 val decimated = decimatePcm16To11k(compactPcm, audio.pcm16Count)
                 perceptionPcm = decimated

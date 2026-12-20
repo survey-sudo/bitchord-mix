@@ -3,6 +3,7 @@ package com.music.bitchord.playback.smart
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.sqrt
 import kotlinx.coroutines.CancellationException
 
@@ -63,6 +64,8 @@ object AcceleratorCertifier {
 
     private val lock = Any()
     private val records = LinkedHashMap<String, CertificationRecord>()
+    private val inFlightLocks = ConcurrentHashMap<String, Any>()
+    private var configGeneration: Long = 0L
 
     @Volatile private var activeFingerprint: String = ""
     @Volatile private var storageFile: File? = null
@@ -80,6 +83,7 @@ object AcceleratorCertifier {
      */
     fun configure(fingerprint: String, storageFile: File?) {
         synchronized(lock) {
+            configGeneration++
             activeFingerprint = fingerprint
             this.storageFile = storageFile
             records.clear()
@@ -177,20 +181,27 @@ object AcceleratorCertifier {
     ): CertificationRecord {
         val normalized = normalizeModelKey(modelKey)
         val key = cacheKey(fingerprint, normalized)
-        synchronized(lock) {
-            records[key]?.let { return it }
-            val file = storageFile
-            if (file != null) {
-                loadLocked(file)
+        val keyLock = inFlightLocks.computeIfAbsent(key) { Any() }
+        synchronized(keyLock) {
+            val capturedGeneration = synchronized(lock) {
                 records[key]?.let { return it }
+                val file = storageFile
+                if (file != null) {
+                    loadLocked(file)
+                    records[key]?.let { return it }
+                }
+                configGeneration
             }
-        }
-        val fresh = evaluate(fingerprint, normalized, runProbe())
-        synchronized(lock) {
-            records[key]?.let { return it }
-            records[key] = fresh
-            persistLocked()
-            return fresh
+            val fresh = evaluate(fingerprint, normalized, runProbe())
+            synchronized(lock) {
+                // If configure() changed the active destination while the probe ran, do not write
+                // this probe into the new configuration's cache or storage file.
+                if (configGeneration != capturedGeneration) return fresh
+                records[key]?.let { return it }
+                records[key] = fresh
+                persistLocked()
+                return fresh
+            }
         }
     }
 

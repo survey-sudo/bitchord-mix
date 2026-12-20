@@ -14,21 +14,16 @@ import com.music.bitchord.playback.smart.LoopMix
 import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.FxCapability
 import com.music.bitchord.djmix.core.contracts.MixOutcome
-import com.music.bitchord.djmix.core.contracts.RenderGeometryV1
 import com.music.bitchord.djmix.core.contracts.StemRegionRef
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
-import com.music.bitchord.djmix.core.contracts.TransitionScriptV1
 import com.music.bitchord.djmix.core.planner.AcousticMixVerifier
 import com.music.bitchord.djmix.core.planner.AcousticProbeProvider
 import com.music.bitchord.djmix.core.planner.PlannerRequest
 import com.music.bitchord.djmix.core.planner.MusicalEventAlignment
 import com.music.bitchord.djmix.core.planner.maestro.isStemDependentMove
-import com.music.bitchord.djmix.core.recipes.RecipeInterpreter
 import com.music.bitchord.djmix.core.recipes.RecipeRegistry
-import com.music.bitchord.playback.loopmix.LoopQualification
-import com.music.bitchord.playback.smart.choreo.ChoreoRendererBridge
+import com.music.bitchord.playback.smart.StemKind
 import com.music.bitchord.playback.smart.choreo.ChoreoSessionGlue
-import com.music.bitchord.playback.smart.choreo.PlaybackChoreoPreparation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineDispatcher
@@ -164,14 +159,34 @@ internal class PreparedSessionManager(
         onRefusal: ((String) -> Unit)? = null,
     ): LoopMixSession? {
         if (shouldAbort()) return null
-        val verified = verifyNativePair(frozen, useNoStemVariant, shouldAbort = shouldAbort,
+        val effectiveFrozen = applyErbFallbackToPair(frozen, useNoStemVariant) { decks ->
+            val planId = frozen.transitionPlanV1?.planId.orEmpty()
+            host.telemetryEvent("mix.stems.degraded", mapOf(
+                "reason" to "stem_residual_erb_fallback",
+                "generation" to frozen.generation,
+                "planId" to planId,
+                "outId" to frozen.outId,
+                "inId" to frozen.inId,
+                "decks" to decks.joinToString(",") { it.name },
+                "outResidualRatio" to frozen.outStems?.residualRatio,
+                "outConfidence" to frozen.outStems?.confidence,
+                "inResidualRatio" to frozen.inStems?.residualRatio,
+                "inConfidence" to frozen.inStems?.confidence,
+            ))
+            Log.w(
+                "BitChordMix",
+                "stem_residual_erb_fallback gen=${frozen.generation} plan=$planId " +
+                    "decks=${decks.joinToString(",")} outResidual=${frozen.outStems?.residualRatio} " +
+                    "outConfidence=${frozen.outStems?.confidence} inResidual=${frozen.inStems?.residualRatio} " +
+                    "inConfidence=${frozen.inStems?.confidence}",
+            )
+        }
+        val verified = verifyNativePair(effectiveFrozen, useNoStemVariant, shouldAbort = shouldAbort,
             onRejectedPlan = onRejectedPlan, onRefusal = onRefusal) ?: return null
         if (shouldAbort()) return null
         val session = buildUncheckedSession(verified, useNoStemVariant, onRefusal, shouldAbort = shouldAbort) ?: return null
         val plan = verified.transitionPlanV1
-        val erbDecks = erbFallbackDecks(plan, verified.outStems, verified.inStems)
-        val requiredStems = plan?.requiredStems?.filterNot { it.deck in erbDecks }.orEmpty()
-        if (plan?.recipeParams?.get("clubEngine") == 1.0 && !session.attachedRenderStems.containsAll(requiredStems)) {
+        if (plan?.recipeParams?.get("clubEngine") == 1.0 && !session.attachedRenderStems.containsAll(plan.requiredStems)) {
             closeSessionAsync(session)
             onRefusal?.invoke("ranked_stems_not_attached")
             return null
@@ -317,96 +332,37 @@ internal class PreparedSessionManager(
         probeOnly: Boolean = false,
         shouldAbort: () -> Boolean = { false },
     ): LoopMixSession? {
-        val plan = frozen.plan ?: return null.also { onRefusal?.invoke("prepared_plan_missing") }
-        val sampleRate = frozen.sampleRate
+        val effective = applyErbFallbackToPair(frozen, useNoStemVariant)
+        val plan = effective.plan ?: return null.also { onRefusal?.invoke("prepared_plan_missing") }
+        val sampleRate = effective.sampleRate
         if (sampleRate <= 0) return null.also { onRefusal?.invoke("invalid_sample_rate") }
-        val inLevel = runCatching { host.inLevel(frozen.outId, frozen.inId) }
+        val inLevel = runCatching { host.inLevel(effective.outId, effective.inId) }
             .getOrDefault(1f).takeIf { it.isFinite() && it > 0f } ?: 1f
         val highQuality = runCatching { host.highQuality() }.getOrDefault(true)
-        val planId = frozen.transitionPlanV1?.planId.orEmpty()
-        val erbDecks = if (useNoStemVariant) emptySet() else
-            erbFallbackDecks(frozen.transitionPlanV1, frozen.outStems, frozen.inStems)
-        val outStemsForBuild = if (useNoStemVariant || DeckTarget.OUT in erbDecks) null else frozen.outStems
-        val inStemsForBuild = if (useNoStemVariant || DeckTarget.IN in erbDecks) null else frozen.inStems
-        if (erbDecks.isNotEmpty()) {
-            host.telemetryEvent("mix.stems.degraded", mapOf(
-                "reason" to "stem_residual_erb_fallback",
-                "generation" to frozen.generation,
-                "planId" to planId,
-                "outId" to frozen.outId,
-                "inId" to frozen.inId,
-                "decks" to erbDecks.joinToString(",") { it.name },
-                "outResidualRatio" to frozen.outStems?.residualRatio,
-                "outConfidence" to frozen.outStems?.confidence,
-                "inResidualRatio" to frozen.inStems?.residualRatio,
-                "inConfidence" to frozen.inStems?.confidence,
-            ))
-            Log.w(
-                "BitChordMix",
-                "stem_residual_erb_fallback gen=${frozen.generation} plan=$planId " +
-                    "decks=${erbDecks.joinToString(",")} outResidual=${frozen.outStems?.residualRatio} " +
-                    "outConfidence=${frozen.outStems?.confidence} inResidual=${frozen.inStems?.residualRatio} " +
-                    "inConfidence=${frozen.inStems?.confidence}",
-            )
-        }
-        // 8C: keep degraded stem buffers off the renderer and compile the canonical script from
-        // the original quality metadata so RecipeInterpreter drops their lanes and enables the
-        // dry ERB vocal unmasker instead. Clean stems keep the historical compile path untouched.
-        val fallbackCompilation = if (erbDecks.isNotEmpty() && !useNoStemVariant &&
-            frozen.outRegion != null && frozen.inRegion != null
-        ) runCatching {
-            compileErbFallbackScript(
-                frozen = frozen,
-                sourceOutStems = frozen.outStems,
-                sourceInStems = frozen.inStems,
-                buildOutStems = outStemsForBuild,
-                buildInStems = inStemsForBuild,
-                outRegion = frozen.outRegion,
-                inRegion = frozen.inRegion,
-                sampleRate = sampleRate,
-                inLevel = inLevel,
-                highQuality = highQuality,
-                straightRateMode = frozen.straightRateMode,
-            )
-        }.getOrNull() else null
-        if (erbDecks.isNotEmpty() && fallbackCompilation == null && !useNoStemVariant) {
-            host.telemetryEvent("mix.stems.degraded", mapOf(
-                "reason" to "stem_residual_erb_fallback_compile_unavailable",
-                "generation" to frozen.generation,
-                "planId" to planId,
-                "decks" to erbDecks.joinToString(",") { it.name },
-            ))
-        }
-        val preparedCanonicalScript = fallbackCompilation?.first
-            ?: if (erbDecks.isEmpty()) {
-                if (useNoStemVariant) frozen.canonicalNoStemScript else frozen.canonicalScript
-            } else null
-        val preparedCanonicalGeometry = fallbackCompilation?.second
-            ?: if (erbDecks.isEmpty()) frozen.renderGeometry else null
-        val preparedForStraight = if (erbDecks.isEmpty()) frozen else frozen.copy(
-            outStems = outStemsForBuild,
-            inStems = inStemsForBuild,
-            canonicalScript = preparedCanonicalScript,
-            renderGeometry = preparedCanonicalGeometry,
-        )
+        val planId = effective.transitionPlanV1?.planId.orEmpty()
+        val outStemsForBuild = if (useNoStemVariant) null else effective.outStems
+        val inStemsForBuild = if (useNoStemVariant) null else effective.inStems
+        val preparedCanonicalScript = if (useNoStemVariant) effective.canonicalNoStemScript else effective.canonicalScript
+        val preparedCanonicalGeometry = effective.renderGeometry
+        val preparedForStraight = effective
         val capturePlayerEpoch = if (probeOnly) null else host.mixExecutor()?.capturePreparationEpoch()
         val captureEnabled = capturePlayerEpoch != null
         var refusal: String? = null
         val lockWaitStartedMs = host.nowMs()
         // Lane 0 holds the reserved render permit only. A Lane 2 SCNet job on the shared
-        // budget must not delay Tier-0 assembly. The decoded LoopRegion buffers on [frozen]
+        // budget must not delay Tier-0 assembly. The decoded LoopRegion buffers on [effective]
         // are passed through by reference, so a later Tier-1 build does not copy PCM.
         val session = DjmixHeavyJobLock.withRenderLane {
             if (shouldAbort()) return@withRenderLane null
             val lockWaitMs = (host.nowMs() - lockWaitStartedMs).coerceAtLeast(0L)
             if (lockWaitMs > 500L) {
-                Log.w("BitChordMix", "renderer lane waited ${lockWaitMs}ms gen=${frozen.generation} plan=$planId")
+                Log.w("BitChordMix", "renderer lane waited ${lockWaitMs}ms gen=${effective.generation} plan=$planId")
             }
-            if (frozen.straightRateMode != null) {
+            if (effective.straightRateMode != null) {
                 LoopMixSession.buildStraight(
                     prepared = preparedForStraight,
-                    outId = frozen.outId,
-                    inId = frozen.inId,
+                    outId = effective.outId,
+                    inId = effective.inId,
                     sampleRate = sampleRate,
                     inLevel = inLevel,
                     highQuality = highQuality,
@@ -419,39 +375,39 @@ internal class PreparedSessionManager(
             } else {
                 LoopMixSession.build(
                     plan = plan,
-                    outId = frozen.outId,
-                    inId = frozen.inId,
+                    outId = effective.outId,
+                    inId = effective.inId,
                     sampleRate = sampleRate,
                     inLevel = inLevel,
                     highQuality = highQuality,
-                    script = frozen.phraseScript,
-                    outAnalysis = frozen.outAnalysis,
-                    inAnalysis = frozen.inAnalysis,
-                    sungOut = frozen.sungOut,
-                    sungIn = frozen.sungIn,
+                    script = effective.phraseScript,
+                    outAnalysis = effective.outAnalysis,
+                    inAnalysis = effective.inAnalysis,
+                    sungOut = effective.sungOut,
+                    sungIn = effective.sungIn,
                     onRefusal = { refusal = it },
-                    outSongMap = frozen.outSongMap,
-                    inSongMap = frozen.inSongMap,
-                    djLevel = frozen.djLevel,
-                    albumOrder = frozen.albumOrder,
-                    preparedPrep = frozen.v2Prep,
+                    outSongMap = effective.outSongMap,
+                    inSongMap = effective.inSongMap,
+                    djLevel = effective.djLevel,
+                    albumOrder = effective.albumOrder,
+                    preparedPrep = effective.v2Prep,
                     preparedOutStems = outStemsForBuild,
                     preparedInStems = inStemsForBuild,
-                    preparedScript = frozen.script,
+                    preparedScript = effective.script,
                     preparedCanonicalScript = preparedCanonicalScript,
                     preparedCanonicalGeometry = preparedCanonicalGeometry,
-                    preparedOutRegion = frozen.outRegion,
-                    preparedInRegion = frozen.inRegion,
+                    preparedOutRegion = effective.outRegion,
+                    preparedInRegion = effective.inRegion,
                     preparedOnly = true,
                     preparedSampleRate = sampleRate,
                     straightRateMode = null,
-                    preparationGeneration = frozen.generation,
+                    preparationGeneration = effective.generation,
                     useNoStemVariant = useNoStemVariant,
                     planId = planId,
-                    preparedGeneration = frozen.generation,
+                    preparedGeneration = effective.generation,
                     preparedPlanId = planId,
-                    canonicalPlan = frozen.transitionPlanV1,
-                    canonicalRecipe = frozen.frozenRecipe,
+                    canonicalPlan = effective.transitionPlanV1,
+                    canonicalRecipe = effective.frozenRecipe,
                     captureEnabled = captureEnabled,
                     capturePlayerEpoch = capturePlayerEpoch,
                     decode = { _, _, _ -> null },
@@ -788,67 +744,55 @@ internal fun stemRegionRefsWithQuality(
 ): List<StemRegionRef> = StemWindowPlanner.stemRegionRefs(trackId, deck, region, stems, sampleRate)
 
 /**
- * Compiles the canonical script from the original (quality-carrying) stems so RecipeInterpreter
- * drops degraded deck lanes and enables the ERB vocal unmasker. The returned script's stem list
- * is normalized to exactly what `LoopMixSession` rebuilds from the clean [buildOutStems] /
- * [buildInStems], keeping the prepared-script identity check intact.
+ * 8C single-owner ERB fallback rewrite: drops degraded deck stem buffers from [pair], removes
+ * those decks from [TransitionPlanV1.requiredStems] so probe verification, preparation, and
+ * EnginePlayer upgrade admission all agree on exact surviving attachments, sets
+ * `erbVocalFallback = 1.0` when vocal masking applies so `LoopMixSession`'s single canonical
+ * compiler enables the dry ERB vocal unmasker after region normalization, and clears any stale
+ * pre-compiled canonical script/geometry so `LoopMixSession` compiles once.
  */
-private fun compileErbFallbackScript(
-    frozen: PreparedPair,
-    sourceOutStems: StemSet?,
-    sourceInStems: StemSet?,
-    buildOutStems: StemSet?,
-    buildInStems: StemSet?,
-    outRegion: LoopRegion,
-    inRegion: LoopRegion,
-    sampleRate: Int,
-    inLevel: Float,
-    highQuality: Boolean,
-    straightRateMode: StraightRateMode?,
-): Pair<TransitionScriptV1, RenderGeometryV1>? {
-    val planV1 = frozen.transitionPlanV1 ?: return null
-    val recipe = frozen.frozenRecipe ?: return null
-    val runtimePlan = frozen.v2Prep?.plan ?: frozen.plan ?: return null
-    if (runtimePlan.handoff != null) return null
-    val effectiveHoldSec = planV1.recipeParams["incomingHoldSec"] ?: runtimePlan.incomingHoldSec
-    val effectivePlan = if (effectiveHoldSec != runtimePlan.incomingHoldSec) {
-        runtimePlan.copy(incomingHoldSec = effectiveHoldSec)
-    } else runtimePlan
-    val clock = LoopMix.Clock(effectivePlan)
-    val level = if (planV1.recipeParams["clubEngine"] == 1.0) 1f else
-        LoopQualification.regionalIncomingLevel(runtimePlan, outRegion, inRegion, sampleRate, inLevel)
-    val outStop = PlaybackChoreoPreparation.outgoingStopAt(effectivePlan, clock)
-    val knots = PlaybackChoreoPreparation.knotsFor(
-        effectivePlan, clock, sampleRate, frozen.outAnalysis, frozen.inAnalysis,
-        straightRateMode, frozen.djLevel,
+internal fun applyErbFallbackToPair(
+    pair: PreparedPair,
+    useNoStemVariant: Boolean,
+    onDegraded: ((Set<DeckTarget>) -> Unit)? = null,
+): PreparedPair {
+    if (useNoStemVariant) return pair
+    val erbDecks = erbFallbackDecks(pair.transitionPlanV1, pair.outStems, pair.inStems)
+    if (erbDecks.isEmpty()) return pair
+    onDegraded?.invoke(erbDecks)
+    val effectivePlan = applyErbFallbackPlan(pair.transitionPlanV1, erbDecks, pair.outStems, pair.inStems)
+    return pair.copy(
+        transitionPlanV1 = effectivePlan,
+        outStems = if (DeckTarget.OUT in erbDecks) null else pair.outStems,
+        inStems = if (DeckTarget.IN in erbDecks) null else pair.inStems,
+        canonicalScript = null,
+        renderGeometry = null,
     )
-    val originalGeometry = ChoreoScriptBuilder.canonicalGeometry(
-        effectivePlan, clock, knots, outRegion, inRegion, sampleRate, level, highQuality, outStop,
+}
+
+internal fun applyErbFallbackPlan(
+    plan: TransitionPlanV1?,
+    erbDecks: Set<DeckTarget>,
+    outStems: StemSet?,
+    inStems: StemSet?,
+): TransitionPlanV1? {
+    if (plan == null || erbDecks.isEmpty()) return plan
+    val move = plan.choreography
+    val hadVocalMasking = move?.craft?.mask?.vocalClash == true ||
+        plan.recipeParams["craftVocalDuck"] == 1.0 ||
+        move?.vocalFinishOffsetMs != null ||
+        move?.outgoingVocalMuteMs != null ||
+        (move?.incomingVocalDelayMs ?: 0) > 0 ||
+        move?.hardVocalCut == true ||
+        move?.vocalForeground?.isNotEmpty() == true ||
+        (DeckTarget.OUT in erbDecks && outStems?.left?.containsKey(StemKind.VOCALS) == true) ||
+        (DeckTarget.IN in erbDecks && inStems?.left?.containsKey(StemKind.VOCALS) == true)
+    val survivingRequired = plan.requiredStems.filterNot { it.deck in erbDecks }.toSet()
+    val updatedParams = if (hadVocalMasking) plan.recipeParams + ("erbVocalFallback" to 1.0) else plan.recipeParams
+    return plan.copy(
+        requiredStems = survivingRequired,
+        recipeParams = updatedParams,
     )
-    val geometry = RecipeInterpreter.freezeVc108DeckRates(planV1, originalGeometry, sampleRate)
-    val (outRef, inRef) = ChoreoScriptBuilder.canonicalRegionRefs(
-        planV1.outTrackId, planV1.inTrackId, outRegion, inRegion, sampleRate, geometry,
-    )
-    val qualityStems =
-        stemRegionRefsWithQuality(planV1.outTrackId, DeckTarget.OUT, outRegion, sourceOutStems, sampleRate) +
-            stemRegionRefsWithQuality(planV1.inTrackId, DeckTarget.IN, inRegion, sourceInStems, sampleRate)
-    val outcome = RecipeInterpreter.compileFrozen(
-        recipe = recipe,
-        plan = planV1,
-        geometry = geometry,
-        outRegion = outRef,
-        inRegion = inRef,
-        stems = qualityStems,
-        useNoStemVariant = false,
-        availableCapabilities = FxCapability.fromMask(ChoreoRendererBridge.capabilities()),
-    )
-    if (outcome !is MixOutcome.Ok) return null
-    val rebuiltStems = ChoreoScriptBuilder.canonicalStemRefs(
-        planV1.outTrackId, DeckTarget.OUT, outRegion, buildOutStems, sampleRate,
-    ) + ChoreoScriptBuilder.canonicalStemRefs(
-        planV1.inTrackId, DeckTarget.IN, inRegion, buildInStems, sampleRate,
-    )
-    return outcome.value.copy(stems = rebuiltStems) to geometry
 }
 
 internal fun PreparedPair.withPreparedSession(session: LoopMixSession, useNoStemVariant: Boolean): PreparedPair {

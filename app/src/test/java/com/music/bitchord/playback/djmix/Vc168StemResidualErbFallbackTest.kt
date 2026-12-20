@@ -26,7 +26,7 @@ class Vc168StemResidualErbFallbackTest {
         startSec: Double,
         residualRatio: Double,
         confidence: Float,
-        kinds: List<StemKind> = listOf(StemKind.VOCALS, StemKind.OTHER),
+        kinds: List<StemKind> = StemKind.entries,
     ): StemSet {
         val left = kinds.associateWith { FloatArray(frames) { 0.01f } }
         val right = kinds.associateWith { FloatArray(frames) { 0.01f } }
@@ -97,6 +97,17 @@ class Vc168StemResidualErbFallbackTest {
         assertTrue(StemWindowPlanner.shouldFallbackStemsToErbUnmasker(stemSet(rate, 0.0, 0.0, 0.5499f)))
         assertTrue(StemWindowPlanner.shouldFallbackStemsToErbUnmasker(stemSet(rate, 0.0, Double.NaN, 1.0f)))
         assertTrue(StemWindowPlanner.shouldFallbackStemsToErbUnmasker(stemSet(rate, 0.0, 0.0, Float.NaN)))
+        // Valid 2-stem umxhq2 (confidence 0.5, residual 0.0) stays usable; degraded 2-stem falls back.
+        assertFalse(
+            StemWindowPlanner.shouldFallbackStemsToErbUnmasker(
+                stemSet(rate, 0.0, 0.0, 0.5f, kinds = listOf(StemKind.VOCALS, StemKind.OTHER)),
+            ),
+        )
+        assertTrue(
+            StemWindowPlanner.shouldFallbackStemsToErbUnmasker(
+                stemSet(rate, 0.0, 0.0, 0.30f, kinds = listOf(StemKind.VOCALS, StemKind.OTHER)),
+            ),
+        )
         // Mirrors StemSet.shouldFallbackToErbUnmasker.
         for ((residual, confidence) in listOf(
             0.05 to 0.9f, 0.25 to 0.9f, 0.05 to 0.45f, 0.05 to 0.55f, Double.POSITIVE_INFINITY to 0.9f,
@@ -174,5 +185,18 @@ class Vc168StemResidualErbFallbackTest {
         // Stem-dependent moves keep their stems; a dry rendition would be a different move.
         assertTrue(erbFallbackDecks(plan(DjTechnique.ACAPELLA_RIDE), noisy, noisy).isEmpty())
         assertTrue(erbFallbackDecks(plan(DjTechnique.PHRASE_BLEND, requiresVocalStem = true), noisy, null).isEmpty())
+
+        // Single-owner plan rewrite: one-deck ERB fallback drops only the degraded deck from
+        // requiredStems, keeps the surviving clean deck, and marks erbVocalFallback=1.0.
+        val outReq = com.music.bitchord.djmix.core.contracts.DeckStemRequirement(
+            DeckTarget.OUT, com.music.bitchord.djmix.core.contracts.StemKind.VOCALS,
+        )
+        val inReq = com.music.bitchord.djmix.core.contracts.DeckStemRequirement(
+            DeckTarget.IN, com.music.bitchord.djmix.core.contracts.StemKind.VOCALS,
+        )
+        val twoDeckPlan = plan().copy(requiredStems = setOf(outReq, inReq))
+        val effective = requireNotNull(applyErbFallbackPlan(twoDeckPlan, setOf(DeckTarget.OUT), noisy, clean))
+        assertEquals(setOf(inReq), effective.requiredStems)
+        assertEquals(1.0, effective.recipeParams["erbVocalFallback"])
     }
 }

@@ -89,11 +89,12 @@ private const val CRAFT_VOCAL_DUCK_GAIN = .35f
 
 /**
  * 8C contract constants mirroring `StemMath` in `shared` (`djmix-core` does not depend on
- * `shared`). Keep these values in sync with `StemMath.ERB_UNMASK_RESIDUAL_THRESHOLD` and
- * `StemMath.MIN_USABLE_STEM_CONFIDENCE`.
+ * `shared`). Keep these values in sync with `StemMath.ERB_UNMASK_RESIDUAL_THRESHOLD`,
+ * `StemMath.MIN_USABLE_STEM_CONFIDENCE`, and `StemMath.MIN_USABLE_TWO_STEM_CONFIDENCE`.
  */
 internal const val STEM_ERB_FALLBACK_RESIDUAL_THRESHOLD: Double = 0.25
 internal const val STEM_MIN_USABLE_CONFIDENCE: Float = 0.55f
+internal const val STEM_MIN_USABLE_TWO_STEM_CONFIDENCE: Float = 0.35f
 
 /** 8C fallback amount for the dry ERB vocal unmasker when stems are too degraded to play. */
 private const val STEM_ERB_FALLBACK_UNMASK_AMOUNT: Float = 0.45f
@@ -101,14 +102,17 @@ private const val STEM_ERB_FALLBACK_UNMASK_AMOUNT: Float = 0.45f
 /**
  * Pure 8C quality gate over declared stem regions. Returns true when any matching stem has a
  * non-finite or >= [STEM_ERB_FALLBACK_RESIDUAL_THRESHOLD] residual ratio, or a non-finite or
- * < [STEM_MIN_USABLE_CONFIDENCE] confidence. When [deck] is non-null only that deck's stems are
- * checked; otherwise every stem is checked. Defaults (0.0 residual, 1.0 confidence) are clean.
+ * below-threshold confidence (calibrated by [StemRegionRef.stemCount]: 0.35 for 2-stem umxhq2,
+ * 0.55 for 4-stem models). When [deck] is non-null only that deck's stems are checked; otherwise
+ * every stem is checked. Defaults (0.0 residual, 1.0 confidence, 4 stems) are clean.
  */
 internal fun hasDegradedStemQuality(stems: List<StemRegionRef>, deck: DeckTarget? = null): Boolean =
     stems.any { stem ->
-        (deck == null || stem.deck == deck) &&
-            (!stem.residualRatio.isFinite() || stem.residualRatio >= STEM_ERB_FALLBACK_RESIDUAL_THRESHOLD ||
-                !stem.confidence.isFinite() || stem.confidence < STEM_MIN_USABLE_CONFIDENCE)
+        (deck == null || stem.deck == deck) && run {
+            val minConfidence = if (stem.stemCount <= 2) STEM_MIN_USABLE_TWO_STEM_CONFIDENCE else STEM_MIN_USABLE_CONFIDENCE
+            !stem.residualRatio.isFinite() || stem.residualRatio >= STEM_ERB_FALLBACK_RESIDUAL_THRESHOLD ||
+                !stem.confidence.isFinite() || stem.confidence < minConfidence
+        }
     }
 
 internal fun vocalForegroundLane(spans: List<VocalForegroundSpan>, deck: DeckTarget, releaseSec: Double): Vc109AutomationLane? {
@@ -937,7 +941,7 @@ object RecipeInterpreter {
                 craft?.mask?.vocalClash == true || plan.recipeParams["craftVocalDuck"] == 1.0 ||
                 technique in setOf(DjTechnique.ACAPELLA_RIDE, DjTechnique.STEM_MASHUP_VOCAL_OVER,
                     DjTechnique.STAGGERED_STEM_SHUFFLE))) ||
-            erbVocalFallback
+            erbVocalFallback || plan.recipeParams["erbVocalFallback"] == 1.0
         ) STEM_ERB_FALLBACK_UNMASK_AMOUNT else 0f
         return Vc108RackConfig(
             beatSec = beatSec.coerceIn(.1, 4.0),

@@ -64,6 +64,8 @@ data class RouteDescriptor(
     val advertisedSampleRates: List<Int> = emptyList(),
     val directSupport: DirectAudioProbe.DirectSupport = DirectAudioProbe.DirectSupport.NONE,
     val bluetoothTelemetry: BluetoothTelemetry? = null,
+    /** True only when the active Android AudioDeviceInfo was positively identified as TYPE_BUILTIN_SPEAKER. */
+    val isBuiltInSpeaker: Boolean = false,
 )
 
 data class OutputDescriptor(
@@ -132,6 +134,7 @@ object OutputNegotiator {
         delegateSupportsFloat: Boolean = true,
         delegateSupportsPcm24: Boolean = true,
         knownSystemMixerRateHz: Int? = null,
+        isBuiltInSpeaker: Boolean = false,
     ): OutputNegotiationResult {
         val decoder = DecoderDescriptor(
             name = decoderName,
@@ -153,6 +156,7 @@ object OutputNegotiator {
             advertisedSampleRates = advertisedSampleRates,
             directSupport = directSupport,
             bluetoothTelemetry = bluetoothTelemetry,
+            isBuiltInSpeaker = isBuiltInSpeaker,
         )
 
         // Evaluate Best Output

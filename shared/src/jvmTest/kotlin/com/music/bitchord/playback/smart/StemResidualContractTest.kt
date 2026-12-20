@@ -156,13 +156,23 @@ class StemResidualContractTest {
         assertEquals(0.0, coerced.residualRatio, 1e-9)
 
         // Legacy 2-stem defines OTHER := dry - VOCALS (no separate OTHER estimate -> 0.0 residual).
+        // Confidence 0.5 is normal for 2-stem umxhq2 (above MIN_USABLE_TWO_STEM_CONFIDENCE = 0.35),
+        // so valid 2-stem vocal splits stay usable instead of being systematically discarded.
         val two = assertNotNull(
             separator(null, HalfLegacy()).forTrack("legacy").separate(l, r, rate, 0.0),
         )
         assertEquals(2, two.stemCount)
         assertEquals(0.0, two.residualRatio, 1e-9)
         assertTrue(maxMixtureError(two, l, r) < 1e-5)
-        assertTrue(two.shouldFallbackToErbUnmasker(), "legacy confidence 0.5 is below the 0.55 threshold")
+        assertFalse(two.shouldFallbackToErbUnmasker(), "valid 2-stem umxhq2 (conf 0.5, residual 0.0) stays usable")
+        assertTrue(
+            StemMath.shouldFallbackToErbUnmasker(residualRatio = 0.0, confidence = 0.30f, stemCount = 2),
+            "degraded 2-stem confidence (< 0.35) falls back to ERB unmasker",
+        )
+        assertTrue(
+            StemMath.shouldFallbackToErbUnmasker(residualRatio = 0.30, confidence = 0.5f, stemCount = 2),
+            "high-residual 2-stem (>= 0.25) falls back to ERB unmasker",
+        )
     }
 
     @Test

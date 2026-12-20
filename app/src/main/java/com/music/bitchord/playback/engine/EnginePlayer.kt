@@ -327,11 +327,21 @@ internal class EnginePlayer(
         Player.COMMAND_SET_SHUFFLE_MODE, Player.COMMAND_GET_VOLUME, Player.COMMAND_SET_VOLUME,
     ).build()
 
+    private var armedBassSwapHz: Float = AudioOutputStatus.DEFAULT_BASS_SWAP_HZ
+
     init {
         ProcessLifecycleOwner.get().lifecycle.addObserver(foreground)
         scope.launch {
-            // Route-dependent output trims: limiter ceiling and phone-speaker high-pass.
-            AudioOutputStatus.current.collect { snapshot -> output?.let { applyOutputTrims(it, snapshot) } }
+            // Route-dependent output trims: limiter ceiling, phone-speaker high-pass, and
+            // refreshing an uncommitted armed script when the bass-swap crossover changes (150 <-> 240 Hz).
+            AudioOutputStatus.current.collect { snapshot ->
+                output?.let { applyOutputTrims(it, snapshot) }
+                if (armed && !committed && !fading && !closed && !preparing && pendingReplan == null &&
+                    pendingStemMix == null && AudioOutputStatus.mixTransducerTrim(snapshot).bassSwapHz != armedBassSwapHz
+                ) {
+                    replanForRouteTrim()
+                }
+            }
         }
         scope.launch {
             analyzer.analysisUpdates.collect { id ->
@@ -1013,6 +1023,7 @@ internal class EnginePlayer(
                                     outToken, inToken)
                             }
                             if (sent && gen == generation) {
+                                armedBassSwapHz = AudioOutputStatus.mixTransducerTrim().bassSwapHz
                                 reused = cached != null
                                 if (reused && target?.isFloor == true) current = EngineStep.FLOOR
                                 // A user seek resets terminal continuity. Never carry a placement
@@ -1184,7 +1195,10 @@ internal class EnginePlayer(
                                     outToken, inToken)
                             }
                             if (!sent && pendingReplan === pending) pendingReplan = null
-                            if (sent) null else "arm"
+                            if (sent) {
+                                armedBassSwapHz = AudioOutputStatus.mixTransducerTrim().bassSwapHz
+                                null
+                            } else "arm"
                         }
                     } finally { session.close() }
                 }
@@ -1194,6 +1208,63 @@ internal class EnginePlayer(
                 e.javaClass.simpleName
             }
             if (missed != null && generation == gen) log("ANALYSIS_REPLAN_MISSED", "reason=$missed")
+        }
+    }
+
+    /** Re-prepares an uncommitted armed script when switching between phone speaker (240 Hz) and other routes (150 Hz). */
+    private fun replanForRouteTrim() {
+        val gen = generation
+        val old = anchor ?: return
+        val planned = plannedQuality ?: return
+        if (!armed || committed || fading || preparing || closed || pendingStemMix != null ||
+            pendingReplan != null || old.generation != gen) return
+        val a = active ?: return
+        val b = incoming ?: return
+        val out = output ?: return
+        val lead = old.frozenExitMs - out.source / 48
+        if (lead < REPLAN_MIN_LEAD_MS) return
+        val prep = controller.enginePreparer() ?: return
+        val request = controller.engineRequest(this)
+            ?.copy(machineGeneration = gen, sampleRate = 48000, positionSec = out.source / 48000.0) ?: return
+        if (request.outTrack.id != a.id || request.inTrack.id != b.id) return
+        val targetBassSwapHz = AudioOutputStatus.mixTransducerTrim().bassSwapHz
+        val prior = terminal
+        val origin = base
+        val outToken = activeToken
+        val inToken = incomingToken
+        fun expired() = generation != gen || committed || fading || closed || anchor !== old
+        log("ROUTE_TRIM_REPLAN", "plan=${old.planId} fromHz=$armedBassSwapHz toHz=$targetBassSwapHz exitLeadMs=$lead")
+        scope.launch {
+            try {
+                withContext(Dispatchers.Default) {
+                    var built: PreparedPair? = null
+                    val session = prep.engineSession(request, a, b, prior, EngineStep.UPGRADE, null, {},
+                        aborted = ::expired, ready = { built = it }) ?: return@withContext
+                    try {
+                        val pair = built ?: return@withContext
+                        val plan = pair.transitionPlanV1 ?: return@withContext
+                        withContext(Dispatchers.Main.immediate) publish@{
+                            if (expired() || pendingStemMix != null) return@publish
+                            if (plan.frozenExitMs - out.source / 48 < REPLAN_ARM_MARGIN_MS) return@publish
+                            val pending = pair to planned
+                            pendingReplan = pending
+                            val sent = withContext(serial) submit@{
+                                if (expired() || !matchesAnalysis(a) || !matchesAnalysis(b)) return@submit false
+                                val renderer = session.renderer.takeForEngine()
+                                renderer != 0L && NativeEngine.arm(out.handle, renderer, plan.planId, gen, origin,
+                                    session.handoverMixSec, session.handoverTrack, a.path, b.path, loudness(a.id), loudness(b.id),
+                                    outToken, inToken)
+                            }
+                            if (sent) armedBassSwapHz = targetBassSwapHz
+                            else if (pendingReplan === pending) pendingReplan = null
+                        }
+                    } finally { session.close() }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Leave the existing armed script untouched if route-trim re-preparation fails.
+            }
         }
     }
 

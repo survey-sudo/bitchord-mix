@@ -340,7 +340,12 @@ object AudioOutputStatus {
             bluetoothProfile = bluetoothProfile,
             bluetoothDeviceType = if (computedRouteKind == AudioRouting.Kind.BLUETOOTH) device?.type else null,
             routeKind = computedRouteKind,
-            routeConfirmed = true,
+            // Require a non-null device, and for PHONE require positive TYPE_BUILTIN_SPEAKER so
+            // unresolved/unknown routes never engage phone-speaker HPF or 240 Hz crossover.
+            routeConfirmed = device != null && (
+                computedRouteKind != AudioRouting.Kind.PHONE ||
+                    device.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                ),
             requestedTransportType = transport,
             transportType = transport,
             floatFallback = fallback,
@@ -362,7 +367,7 @@ object AudioOutputStatus {
         val baseSnapshot = current.value.copy(
             negotiationResult = result,
             routeKind = result.route.kind,
-            routeConfirmed = true,
+            routeConfirmed = result.route.kind != AudioRouting.Kind.PHONE || result.route.isBuiltInSpeaker,
             requestedTransportType = result.output.transport,
             transportType = result.output.transport,
             directPlaybackSupported = result.route.directSupport.isDirectSupported,

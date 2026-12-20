@@ -75,6 +75,7 @@ class VocalPresence(
             return runCatching {
                 val file = File(modelPath())
                 if (!file.isFile || file.length() <= 0L) return@runCatching null
+                certifySyvenuIfNeeded(file, threads)
                 NpuSession.open(
                     file.absolutePath, threads, npuConfig(), npuVendor(), npuBackendPath(), npuCacheDir(),
                 ).let { OpenedSession(it, file.absolutePath) }.also {
@@ -86,6 +87,40 @@ class VocalPresence(
                 warnSafely("Syvenu vocal presence model unavailable", it)
             }
                 .getOrNull()
+        }
+    }
+
+    /**
+     * 9B: on the first worker-thread open for a device fingerprint, certify CPU vs CPU+XNNPACK
+     * using a tiny 100-frame synthetic mel tensor (~2 s) and persist the winner so subsequent
+     * launches reuse it without re-benchmarking. Never runs on an audio thread.
+     */
+    private fun certifySyvenuIfNeeded(file: File, threads: Int) {
+        val fingerprint = AcceleratorCertifier.activeFingerprint()
+        if (fingerprint.isBlank() || !NpuSession.preferXnnpack || !NpuSession.isXnnpackModel(file.name)) return
+        if (AcceleratorCertifier.activeRecordFor(file.name) != null) return
+        runCatching {
+            val probeFrames = 100
+            val mels = MelSpectrogram.mels
+            val probeValues = FloatArray(probeFrames * mels) { idx -> ((idx % 37) * 0.05f) }
+            val probeSpec = MelSpectrogram.Spectrogram(probeValues, probeFrames, mels)
+            NpuSession.certifyModelXnnpack(
+                modelPath = file.absolutePath,
+                fingerprint = fingerprint,
+                storageFile = AcceleratorCertifier.configuredStorageFile(),
+                threads = threads,
+                warmupRuns = 1,
+            ) { probeSession ->
+                val out = FloatArray(probeFrames)
+                if (!infer(probeSession, probeSpec, out)) {
+                    FloatArray(probeFrames) { Float.NaN }
+                } else {
+                    out
+                }
+            }
+        }.onFailure {
+            if (it is CancellationException) throw it
+            warnSafely("Syvenu XNNPACK certification skipped", it)
         }
     }
 
