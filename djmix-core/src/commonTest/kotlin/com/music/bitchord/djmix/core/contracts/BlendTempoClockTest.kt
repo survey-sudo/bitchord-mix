@@ -9,6 +9,23 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class BlendTempoClockTest {
+    @Test fun aStraightLineGlideWithALateEntryKeepsOneTempoAndInvertsExactly() {
+        val clock = assertNotNull(BlendTempoClock.create(0.0, 32.0, 1.2, 1 / 1.2)).copy(linear = true, incomingEntrySeconds = 8.5)
+        assertEquals(1.1, clock.rate(DeckTarget.OUT, 16.0), 1e-12)
+        assertEquals(0.0, clock.advance(DeckTarget.IN, 8.5))
+        assertEquals(0.0, clock.advance(DeckTarget.IN, 3.0))
+        for (deck in DeckTarget.entries) {
+            var sum = 0.0
+            val from = if (deck == DeckTarget.IN) 8.5 else 0.0
+            val step = .001
+            for (i in 0 until ((40 - from) / step).toInt()) sum += clock.rate(deck, from + (i + .5) * step) * step
+            assertEquals(sum, clock.advance(deck, 40.0), 1e-6)
+            for (time in listOf(9.0, 16.0, 31.9, 32.0, 38.0))
+                assertEquals(time, clock.mixTimeAtAdvance(deck, clock.advance(deck, time)), 1e-9)
+        }
+        assertTrue(8.5 in clock.knotTimes(40.0))
+    }
+
     @Test fun unsupportedClockEndpointsDeclineWithoutThrowing() {
         assertNull(BlendTempoClock.create(0.0, 20.0, 2.0, .5))
         assertNull(BlendTempoClock.create(0.0, 20.0, 1.1, 1.1))

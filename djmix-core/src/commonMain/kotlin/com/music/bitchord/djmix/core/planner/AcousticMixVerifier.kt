@@ -25,6 +25,7 @@ import kotlin.coroutines.cancellation.CancellationException
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.ln
 import kotlin.math.log10
 import kotlin.math.pow
 import kotlin.math.roundToLong
@@ -219,8 +220,11 @@ object EnvelopeAcousticProbeProvider : AcousticProbeProvider {
             })
             val aAt = plan.outgoingRhythmAt(t)
             val bAt = plan.incomingAt(t)
-            val dryA = amp(request.outTrack.shortTermLufsAt(aAt) ?: aLevel) * outGain
-            val dryB = amp(request.inTrack.shortTermLufsAt(bAt) ?: bLevel) * inGain
+            // One sliding crossover splits a long sweep's spectrum, so its two decks share the power of one song.
+            val below = lanes?.takeIf { move?.longSweep == true }?.outFilter?.let { powerShareBelow(ChoreoGuard.evaluateLaneAt(it, tSec)) }
+            val dryA = amp(request.outTrack.shortTermLufsAt(aAt) ?: aLevel) * outGain * sqrt(below ?: 1.0)
+            val dryB = amp(request.inTrack.shortTermLufsAt(bAt) ?: bLevel) * inGain *
+                sqrt(if (below == null || t >= swap) 1.0 else 1 - below)
             val keptVocal = move?.vocalFinishOffsetMs?.let { (1.0 - (t - it) / 450.0).coerceIn(0.0, 1.0) }
             val outVocalBand = lanes?.outHighMidGain(tSec) ?: 1.0
             val inVocalBand = lanes?.inHighMidGain(tSec) ?: 1.0
@@ -248,6 +252,10 @@ object EnvelopeAcousticProbeProvider : AcousticProbeProvider {
         }
         return AcousticProbe(1_000, windows, AcousticProbeSource.ENVELOPE_SIMULATION)
     }
+
+    /** Rough share of a song's loudness below [hz]: equal power per octave from 40 Hz to 16 kHz. */
+    private fun powerShareBelow(hz: Float): Double =
+        (ln(hz.coerceAtLeast(40f) / 40.0) / ln(16_000.0 / 40.0)).coerceIn(0.0, 1.0)
 
     private fun vocal(track: TrackAnalysisV3, ms: Long): Double =
         if (ms !in 0 until track.durationMs) 0.0

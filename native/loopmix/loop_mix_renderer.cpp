@@ -1387,7 +1387,12 @@ void Renderer::render(int64_t frame, float* interleaved, int frames) {
 void Renderer::mixVc108Returns(int64_t frame, int frames) {
   double beat = vc108BeatSec_;
   float downbeat = 0;
-  const bool automateFaders = !decks_[0].gain.empty() && !decks_[1].gain.empty() && !decks_[0].gracefulVocal;
+  // A low-pass on A under a high-pass on B is one crossover split between two decks: together they carry the
+  // power of a single song, so two open faders are not two songs' worth of level and must not be turned down.
+  const bool splitSpectrum = vc108Config_.decks[0].filterMode == vc108::FilterMode::LPF24 &&
+      vc108Config_.decks[1].filterMode == vc108::FilterMode::HPF;
+  const bool automateFaders = !decks_[0].gain.empty() && !decks_[1].gain.empty() && !decks_[0].gracefulVocal &&
+      !splitSpectrum;
   const auto& incomingDeck = decks_[1];
   const double beatOne = incomingDeck.knotTimes.empty() ? 0 :
       (incomingDeck.heldStartup ? incomingDeck.activeStartFrame : incomingDeck.knotTimes.front()) / sampleRate_;

@@ -11,36 +11,55 @@ data class BlendTempoClock(
     val releaseSeconds: Double,
     val outgoingEndRate: Double,
     val incomingStartRate: Double,
+    /**
+     * When B's deck starts, if that is after the shared tempo has begun to move: A changes speed alone first.
+     * Null starts B with the glide, at [holdSeconds].
+     */
+    val incomingEntrySeconds: Double? = null,
+    /** A straight-line speed change, for long blends where an S-curve would crowd it into the overlap. */
+    val linear: Boolean = false,
 ) {
     init {
         require(valid(holdSeconds, releaseSeconds, outgoingEndRate, incomingStartRate))
+        require(incomingEntrySeconds == null || incomingEntrySeconds >= holdSeconds && incomingEntrySeconds < releaseSeconds)
     }
 
-    fun rate(deck: DeckTarget, mixSeconds: Double): Double = TempoGlideCurve.rate(
-        if (deck == DeckTarget.OUT) 1.0 else incomingStartRate,
-        if (deck == DeckTarget.OUT) outgoingEndRate else 1.0,
-        (mixSeconds - holdSeconds) / (releaseSeconds - holdSeconds),
-    )
+    private val incomingEntry: Double get() = incomingEntrySeconds ?: holdSeconds
+
+    fun rate(deck: DeckTarget, mixSeconds: Double): Double {
+        val start = if (deck == DeckTarget.OUT) 1.0 else incomingStartRate
+        val end = if (deck == DeckTarget.OUT) outgoingEndRate else 1.0
+        val progress = (mixSeconds - holdSeconds) / (releaseSeconds - holdSeconds)
+        return if (linear) start + (end - start) * progress.coerceIn(0.0, 1.0)
+            else TempoGlideCurve.rate(start, end, progress)
+    }
+
+    private fun glideAdvance(start: Double, end: Double, elapsed: Double): Double {
+        val duration = releaseSeconds - holdSeconds
+        if (!linear) return TempoGlideCurve.advance(start, end, duration, elapsed)
+        val u = (elapsed / duration).coerceIn(0.0, 1.0)
+        return duration * (start * u + (end - start) * u * u / 2.0)
+    }
 
     /** Source seconds since the frozen cue; B is held until its audible entry. */
     fun advance(deck: DeckTarget, mixSeconds: Double): Double {
         val outgoing = deck == DeckTarget.OUT
         val start = if (outgoing) 1.0 else incomingStartRate
         val end = if (outgoing) outgoingEndRate else 1.0
-        val duration = releaseSeconds - holdSeconds
-        return (if (outgoing) minOf(mixSeconds, holdSeconds) else 0.0) +
-            TempoGlideCurve.advance(start, end, duration, mixSeconds - holdSeconds) +
+        if (!outgoing && mixSeconds <= incomingEntry) return 0.0
+        return (if (outgoing) minOf(mixSeconds, holdSeconds) else -glideAdvance(start, end, incomingEntry - holdSeconds)) +
+            glideAdvance(start, end, mixSeconds - holdSeconds) +
             (mixSeconds - releaseSeconds).coerceAtLeast(0.0) * end
     }
 
     /** Monotone inverse for projecting analyzed source beats onto the shared clock. */
     fun mixTimeAtAdvance(deck: DeckTarget, sourceSeconds: Double): Double {
         val initial = if (deck == DeckTarget.OUT) holdSeconds else 0.0
-        if (sourceSeconds <= initial) return if (deck == DeckTarget.OUT) sourceSeconds else holdSeconds
+        if (sourceSeconds <= initial) return if (deck == DeckTarget.OUT) sourceSeconds else incomingEntry
         val released = advance(deck, releaseSeconds)
         if (sourceSeconds >= released) return releaseSeconds + (sourceSeconds - released) /
             (if (deck == DeckTarget.OUT) outgoingEndRate else 1.0)
-        var lo = holdSeconds
+        var lo = if (deck == DeckTarget.OUT) holdSeconds else incomingEntry
         var hi = releaseSeconds
         repeat(48) {
             val mid = (lo + hi) / 2.0
@@ -61,7 +80,7 @@ data class BlendTempoClock(
     fun knotTimes(endSeconds: Double): List<Double> {
         val duration = releaseSeconds - holdSeconds
         val count = maxOf(256, ceil(duration / .020).toInt())
-        return (listOf(0.0, endSeconds) + (0..count).map { holdSeconds + duration * it / count })
+        return (listOfNotNull(0.0, endSeconds, incomingEntrySeconds) + (0..count).map { holdSeconds + duration * it / count })
             .filter { it in 0.0..endSeconds }.distinct().sorted()
     }
 

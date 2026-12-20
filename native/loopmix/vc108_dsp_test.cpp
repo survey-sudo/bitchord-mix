@@ -1681,6 +1681,38 @@ void benchmark(int rate) {
 
 }  // namespace
 
+// One crossover split between the decks: A keeps the low tone, B takes the high one. With both faders open the
+// level must not move when B joins, because nothing is heard twice.
+void splitSpectrumKeepsLevel(int rate) {
+  const auto level = [&](bool withB) {
+    Renderer renderer(rate);
+    setStraightDeck(renderer, 0, 6);
+    setStraightDeck(renderer, 1, 6);
+    auto& a = renderer.deck(0);
+    auto& b = renderer.deck(1);
+    for (int frame = 0; frame < int(a.left.size()); ++frame) {
+      a.left[frame] = a.right[frame] = sine(frame, 110, rate, .25f);
+      b.left[frame] = b.right[frame] = sine(frame, 110, rate, .25f);
+    }
+    a.gain = {{0}, {1}};
+    b.gain = {{0, 2, 2.3}, {0, 0, withB ? 1.f : 0.f}};
+    a.lowPassHz = {{0}, {4000}};
+    b.highPassHz = {{0}, {4000}};
+    Vc108RackSettings config;
+    config.unified = true;
+    config.beatSec = .5;
+    config.handoverFrame = 6 * int64_t(rate);
+    config.decks[0].filterMode = FilterMode::LPF24;
+    config.decks[1].filterMode = FilterMode::HPF;
+    assert(renderer.setVc108Rack(config));
+    renderer.prepare();
+    return rms(render(renderer, 6 * rate), 3 * rate, rate);
+  };
+  const double step = db(level(true) / level(false));
+  assert(std::abs(step) < .1);
+  std::printf("%d Hz split spectrum: %.3f dB when B joins\n", rate, step);
+}
+
 int main() {
   for (int rate : {44100, 48000}) {
     dropKickAndDenseGain(rate);
@@ -1697,6 +1729,7 @@ int main() {
     hall(rate);
     unmask(rate);
     limiter(rate);
+    splitSpectrumKeepsLevel(rate);
     limiterIndependentPeak(rate);
     gracefulLoopCarry(rate, false);
     gracefulLoopCarry(rate, true);

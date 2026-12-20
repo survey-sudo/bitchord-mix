@@ -1,5 +1,7 @@
 package com.music.bitchord.djmix.core.planner.maestro
 
+import com.music.bitchord.djmix.core.contracts.DjLevel
+import com.music.bitchord.djmix.core.contracts.legacyLevelForEnergy
 import com.music.bitchord.djmix.core.contracts.AcousticGate
 import com.music.bitchord.djmix.core.contracts.AcousticHardDefect
 import com.music.bitchord.djmix.core.contracts.AcousticProbeSource
@@ -404,8 +406,23 @@ internal object MaestroJointRanker {
         val groove = sameLandmarkCredits(request, admitted, incomingArrivals)
         return admitted.mapIndexed { index, plan ->
             plan to score(request, plan, keys, incomingArrivals, outgoingBuildEnds, groove[index] ?: GrooveCredit())
-        }.sortedWith(compareByDescending<Pair<TransitionPlanV1, CandidateScore>> { it.second.total }
+        }.sortedWith(compareByDescending<Pair<TransitionPlanV1, CandidateScore>> { sweepTier(request, it.first, it.second) }
+            .thenByDescending { it.second.total }
             .thenByDescending { it.first.overlapDurationMs })
+    }
+
+    /**
+     * A policy, not a score: when two songs can share a gradual speed change, no cut replaces it; and when they
+     * cannot, a listener below festival energy gets the gentle handover before any drop, riser or echo.
+     */
+    private fun sweepTier(request: PlannerRequest, plan: TransitionPlanV1, score: CandidateScore): Int {
+        val move = plan.choreography
+        return when {
+            move?.longSweep != true || score.parts["simulatedEnergyCost"] != 0.0 -> 0
+            move.beatMatched -> 2
+            legacyLevelForEnergy(request.mixEnergy) != DjLevel.FESTIVAL -> 1
+            else -> 0
+        }
     }
 
     private fun TransitionPlanV1.incomingStrikeMs(): Double = recipeParams[MusicalEventAlignment.IN_SOURCE_MS]
@@ -515,7 +532,9 @@ internal object MaestroJointRanker {
             mixEvidence.dualVocalClashSec <= .2 && mixEvidence.dualBassClashSec <= .4
         // One blend credit, earned only when B takes over on its own grid (a bar or phrase start).
         val landsOnBGrid = incomingLandingFit >= BAR_ALIGNED_LANDING_FIT
-        val defaultLongBlend = longBlend && clashFree && landsOnBGrid && audibleBars >= 8.0 &&
+        // The long sweep is the everyday blend for a wide tempo gap: its crossover keeps voices and basses apart.
+        val longSweep = plan.choreography?.longSweep == true
+        val defaultLongBlend = longSweep || longBlend && clashFree && landsOnBGrid && audibleBars >= 8.0 &&
             minOf(beforeBars, afterBars) >= 3.0 && modeledBlendBars >= 15.5
         val sustainedBlendCredit = if (longBlend && clashFree && landsOnBGrid && minOf(beforeBars, afterBars) >= 2.0) {
             if (defaultLongBlend) .15 + .03 * ((audibleBars - 8) / 8).coerceIn(0.0, 1.0)

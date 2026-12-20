@@ -7,6 +7,7 @@ import com.music.bitchord.djmix.core.contracts.MIX_MAX_STRETCH
 import com.music.bitchord.djmix.core.contracts.Vc108Choreography
 import com.music.bitchord.djmix.core.contracts.SharedTempoGlide
 import kotlin.math.abs
+import kotlin.math.ln
 import kotlin.math.roundToLong
 import kotlin.math.sqrt
 
@@ -21,6 +22,16 @@ object TempoBridgePlanner {
     internal fun octaveFold(out: Double, incoming: Double): Double =
         if (!out.isFinite() || !incoming.isFinite() || minOf(out, incoming) <= 1.0) 1.0
         else listOf(1.0, 2.0, .5).minBy { abs(out / (incoming * it) - 1) }
+
+    /** Widest folded tempo gap the long sweep may bridge: about 33% faster or 25% slower, inside the deck's rate window. */
+    const val LONG_SWEEP_MAX_GAP = .287
+
+    /** B's half/normal/double-time tempo on A's scale over A's own, or null beyond [LONG_SWEEP_MAX_GAP]. */
+    fun longSweepRatio(out: Double, incoming: Double): Double? {
+        if (!out.isFinite() || !incoming.isFinite() || minOf(out, incoming) <= 1.0) return null
+        return listOf(1.0, 2.0, .5).map { incoming * it / out }.minBy { abs(ln(it)) }
+            .takeIf { abs(ln(it)) <= LONG_SWEEP_MAX_GAP }
+    }
 
     @Suppress("UNUSED_PARAMETER")
     fun sharedGlide(out: Double, incoming: Double, level: DjLevel): SharedTempoGlide? = sharedGlide(out, incoming)

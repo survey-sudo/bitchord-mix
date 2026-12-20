@@ -194,10 +194,11 @@ class PhraseBlendTest {
             assertTrue(winner.choreography?.technique != DjTechnique.LOOP_ROLL_DROP_SLAM,
                 "dry=$dry: ${winner.choreography?.technique} won a matchable pair")
         }
-        // 100 vs 124: neither a shared glide nor a ratio bridge exists, so Festival still plans, with the slam.
-        assertNull(TempoBridgePlanner.sharedGlide(100.0, 124.0, DjLevel.FESTIVAL))
-        assertNull(TempoBridgePlanner.ratioBridge(100.0, 124.0))
-        val wide = PlannerRequest(1, track("a", 100.0), track("b", 124.0), djLevel = DjLevel.FESTIVAL, positionMs = 20_000)
+        // 100 vs 140: no shared glide, long sweep or ratio bridge reaches, so Festival still plans, with the slam.
+        assertNull(TempoBridgePlanner.sharedGlide(100.0, 140.0, DjLevel.FESTIVAL))
+        assertNull(TempoBridgePlanner.longSweepRatio(100.0, 140.0))
+        assertNull(TempoBridgePlanner.ratioBridge(100.0, 140.0))
+        val wide = PlannerRequest(1, track("a", 100.0), track("b", 140.0), djLevel = DjLevel.FESTIVAL, positionMs = 20_000)
         val widePortfolio = PairPlanner.planPortfolio(wide)
         val slam = assertNotNull(widePortfolio.winner, widePortfolio.refusalDetail)
         assertEquals(DjLevel.FESTIVAL, slam.djLevel)
@@ -227,7 +228,8 @@ class PhraseBlendTest {
     @Test
     fun farTemposDoNotPhraseBlend() {
         val request = PlannerRequest(1, track("a", 100.0), track("b", 128.0), djLevel = DjLevel.CLUB, positionMs = 20_000)
-        assertTrue(PairPlanner.planPortfolio(request).candidates.none { it.choreography?.technique == DjTechnique.PHRASE_BLEND })
+        assertTrue(PairPlanner.planPortfolio(request).candidates.none {
+            it.choreography?.technique == DjTechnique.PHRASE_BLEND && it.choreography?.longSweep != true })
     }
 
     @Test

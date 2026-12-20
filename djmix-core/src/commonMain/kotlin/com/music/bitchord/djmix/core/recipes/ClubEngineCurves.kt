@@ -66,7 +66,9 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     val dropArrival = tensionDrop || dropSwap
     private val doubleDrop = technique == DjTechnique.DOUBLE_DROP
     private val hookTease = technique == DjTechnique.HOOK_INTERPOLATION_TEASE
-    val landingTail = technique !in setOf(DjTechnique.BREATH_CROSSFADE, DjTechnique.CLEAN_PHRASE_HANDOVER)
+    /** The whole handover is one crossover sliding down the spectrum, dry: see [Vc108Choreography.longSweep]. */
+    val longSweep = move.longSweep
+    val landingTail = !longSweep && technique !in setOf(DjTechnique.BREATH_CROSSFADE, DjTechnique.CLEAN_PHRASE_HANDOVER)
     val incomingHallReturn = if (landingTail) .12f + .08f * energy else 0f
     val tensionHz = if (doubleDrop) 700f else if (dropSwap) 900f + 450f * energy else if (dropArrival) 1500f + 500f * energy else 750f + 250f * energy
     val loopRide = technique == DjTechnique.LOOP_EXTEND_RIDE
@@ -287,7 +289,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
 
     /** Mix seconds where a phrase blend has no bass of its own, or null when there is no breath. */
     internal val breathWindow: ClosedFloatingPointRange<Double>?
-        get() = if (phraseBlend && move.sparseBridgeDeck != DeckTarget.IN && strike - breathStart >= beat)
+        get() = if (phraseBlend && !longSweep && move.sparseBridgeDeck != DeckTarget.IN && strike - breathStart >= beat)
             breathStart..strike else null
 
     private fun swapPoints(center: Double, widthBeats: Double, from: Float, to: Float) = exchange(
@@ -417,6 +419,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     /** Dense smoothstep points survive the renderer's linear envelope interpolation. */
     fun filterLane(deck: DeckTarget, handover: Double = tailEnd): EnvelopeLane? {
         val out = deck == DeckTarget.OUT
+        if (longSweep) return crossoverLane(out, handover)
         // SPLIT_MID owns its native sweep. An HPF envelope would overwrite that
         // gesture (or be refused for disagreeing with the declared filter mode).
         if (out && technique == DjTechnique.SPLIT_MID_SWEEP) return null
@@ -552,8 +555,38 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
         return EnvelopeLane(deck, kind, points.map { it.first }, points.map { it.second })
     }
 
+    /**
+     * A's low-pass and B's high-pass follow the same cutoff from 20 kHz down, so the pair always adds up to one
+     * full-range song: B's hats come in first, then its voice and chords, while A darkens underneath. The cutoff
+     * falls quickly at first and slowly near the end, leaving A's bass line alone until the last beat, when it
+     * changes hands for B's landing.
+     */
+    private fun crossoverLane(out: Boolean, handover: Double): EnvelopeLane {
+        val start = hold.coerceAtMost(strike)
+        val swap = (strike - beat).coerceAtLeast(start)
+        val end = if (out) release else maxOf(handover, strike)
+        val points = mutableListOf(0.0 to OPEN_HZ)
+        for (step in 0..CROSSOVER_STEPS) {
+            val u = step / CROSSOVER_STEPS.toDouble()
+            val hz = OPEN_HZ + (CROSSOVER_FLOOR_HZ - OPEN_HZ) * (1 - (1 - u) * (1 - u)).toFloat()
+            points += (start + (swap - start) * u) to hz
+        }
+        if (out) points += end to CROSSOVER_FLOOR_HZ
+        else {
+            for (step in 1..16) points += (swap + (strike - swap) * step / 16) to
+                (CROSSOVER_FLOOR_HZ * (20f / CROSSOVER_FLOOR_HZ).toDouble().pow(step / 16.0)).toFloat()
+            points += end to 20f
+        }
+        val lane = points.toMap().toList().sortedBy { it.first }
+        return EnvelopeLane(if (out) DeckTarget.OUT else DeckTarget.IN,
+            if (out) EnvelopeKind.LOW_PASS_HZ else EnvelopeKind.HIGH_PASS_HZ, lane.map { it.first }, lane.map { it.second })
+    }
+
     fun rackLanes(deck: DeckTarget): List<Vc109AutomationLane> {
         val out = deck == DeckTarget.OUT
+        // The crossover does all of the spectral work; the bands stay open.
+        if (longSweep) return listOf(Vc109LaneKind.LR4_LOW_GAIN, Vc109LaneKind.LR4_LOW_MID_GAIN,
+            Vc109LaneKind.LR4_HIGH_MID_GAIN, Vc109LaneKind.LR4_AIR_GAIN).map { band(it, 0.0 to 1f, release to 1f) }
         val shuffle = technique == DjTechnique.STAGGERED_STEM_SHUFFLE
         val vocal = shuffle || technique == DjTechnique.STEM_MASHUP_VOCAL_OVER || technique == DjTechnique.ACAPELLA_RIDE
         val early = if (shuffle) secondStage else (approach + duration * .25).coerceAtLeast(hold)
@@ -891,6 +924,8 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
         val points = mutableListOf(0.0 to if (out) 1f else 0f)
         fun add(time: Double, gain: Float) { points += time.coerceIn(0.0, release) to gain }
         when {
+            longSweep -> if (out) points += exchange((strike - beat).coerceAtLeast(hold), strike, 1f, 0f)
+                else points += ramp(hold, minOf(strike, hold + .3), 0f, 1f)
             move.sparseBridgeDeck == DeckTarget.IN -> {
                 val exchangeStart = maxOf(hold, strike - 2 * beat)
                 val bed = (.48 * 10.0.pow(-move.deckBAutoTrimDb / 20.0)).coerceIn(.25, .65).toFloat()
@@ -1125,7 +1160,9 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
             val hm = evalRack(outHighMid, tSec)
             val hpfHz = outFilter?.takeIf { it.kind == EnvelopeKind.HIGH_PASS_HZ }
                 ?.let { ChoreoGuard.evaluateLaneAt(it, tSec).toDouble() } ?: 20.0
-            return (hm * hpfMidAtten(hpfHz)).coerceIn(0.0, 1.0)
+            val lpfHz = outFilter?.takeIf { it.kind == EnvelopeKind.LOW_PASS_HZ }
+                ?.let { ChoreoGuard.evaluateLaneAt(it, tSec).toDouble() } ?: 20_000.0
+            return (hm * hpfMidAtten(hpfHz) * lpfMidAtten(lpfHz)).coerceIn(0.0, 1.0)
         }
 
         fun inHighMidGain(tSec: Double): Double {
@@ -1184,6 +1221,10 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     private companion object {
         /** Fader level both decks meet at for the bass swap (about +1 dB combined, both clearly present). */
         const val SWAP_LEVEL = .8
+        const val OPEN_HZ = 20_000f
+        /** Where the crossover rests until the bass changes hands: A keeps its bass line, B everything above. */
+        const val CROSSOVER_FLOOR_HZ = 180f
+        const val CROSSOVER_STEPS = 64
     }
 
     fun loopFx(): RollFxParams? = when {

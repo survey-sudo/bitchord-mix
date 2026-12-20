@@ -5,6 +5,7 @@ import com.music.bitchord.djmix.core.contracts.AcousticGate
 import com.music.bitchord.djmix.core.contracts.AcousticHardDefect
 import com.music.bitchord.djmix.core.contracts.AcousticVerdict
 import com.music.bitchord.djmix.core.contracts.BlendTempoClock
+import com.music.bitchord.djmix.core.contracts.SharedTempoGlide
 import com.music.bitchord.djmix.core.contracts.DeckStemRequirement
 import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.DjArchetypeFamily
@@ -36,6 +37,7 @@ import com.music.bitchord.djmix.core.recipes.MuffleWindow
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
+import kotlin.math.ln
 import kotlin.math.pow
 import kotlin.math.roundToLong
 
@@ -46,6 +48,8 @@ internal object ClubEnginePlanner {
     const val MAX_EVALUATED_PLACEMENTS = 720
     private const val RADIO_EDIT_DURATION_MS = 195_000L
     private const val MIN_BLEND_GRID_CONFIDENCE = .45f
+    private const val LONG_SWEEP_ANCHORS = 4
+    private const val SOFT_SWEEP_MS = 4_500.0
     private const val MAX_OPENING_CUE_SKIP_MS = 32_000L
 
     internal class SearchStats {
@@ -343,8 +347,14 @@ internal object ClubEnginePlanner {
         ) structuralPhraseHandovers(request, context, structuralRecipe, budget, relaxedAdmission = soft).map { plan ->
             (keys?.qualify(plan) ?: plan).copy(tasteAdjustment = PairPlanner.tasteAdjustment(request, structuralRecipe.id))
         } else emptyList()
-        if (existing.isNotEmpty()) {
-            return TransitionPortfolio(existing + structural, RefusalReason.CHOREOGRAPHY_UNAVAILABLE, why.detail(request))
+        val sweepRecipe = recipes[DjTechnique.PHRASE_BLEND.trueDjRecipeId]
+        val sweeps = if (glide == null && sweepRecipe != null && ForbiddenFxGuard.transitionRefusal(
+                sweepRecipe.id, DjTechnique.PHRASE_BLEND) == null
+        ) (longSweeps(request, context, sweepRecipe) + softSweeps(request, context, sweepRecipe)).map { plan ->
+            plan.copy(tasteAdjustment = PairPlanner.tasteAdjustment(request, sweepRecipe.id))
+        } else emptyList()
+        if (existing.isNotEmpty() || sweeps.isNotEmpty()) {
+            return TransitionPortfolio(sweeps + existing + structural, RefusalReason.CHOREOGRAPHY_UNAVAILABLE, why.detail(request))
         }
         // Creative placement needs measured landmarks; the prepared floor only
         // needs a usable source clock. Keep it reachable with a partial head grid,
@@ -402,6 +412,147 @@ internal object ClubEnginePlanner {
     private fun previousHandoffExitFloorMs(request: PlannerRequest): Long {
         val frame = request.previousHandoff?.firstStillPlayableInFrame ?: return 0L
         return if (frame <= 0L) 0L else (frame * 1_000L) / 48_000L
+    }
+
+    /** B's landing has to hold the floor alone: not a spot where its own arrangement stops or drops back. */
+    private fun fallsAwayAfter(track: TrackAnalysisV3, at: Long): Boolean {
+        val before = track.shortTermLufsAt(at - 1_500) ?: return false
+        val after = (1_500L..7_500L step 1_000).mapNotNull { track.shortTermLufsAt(at + it) }
+        return after.isNotEmpty() && (after.min() < track.loudSectionP90Lufs - 14 || after.average() < before - 4)
+    }
+
+    /** Where a sweep may hand over: A's phrase and section ends, and the starts of B's sections, best first. */
+    private class SweepLandings(val out: List<Long>, val incoming: List<Long>, val exitFloor: Long)
+
+    private fun sweepLandings(request: PlannerRequest, context: PlacementContext,
+        outLead: Long, outSpan: Long, inLead: Long, inSpan: Long, runway: Long): SweepLandings {
+        val out = context.out
+        val incoming = context.incoming
+        val exitFloor = maxOf(request.positionMs + TrackSignalOps.MIN_COMMIT_LEAD_MS, request.minExitMs ?: 0,
+            previousHandoffExitFloorMs(request), request.outDecodeRangeMs?.startMs ?: 0)
+        // A's landing floor, not its start: its last twelve bars play at full level and belong to the song.
+        val landingFloor = maxOf(absoluteExitFloor(out), TrackSignalOps.exitFloorMs(out))
+        val preferred = out.durationMs * .86
+        fun beforeFade(at: Long) = context.fading == null || at <= context.fading + 2 * context.outBar
+        /** A has already faded to a murmur: a handover there leaves a hole before it. */
+        fun spent(at: Long) = listOf(6_500L, 3_500L, 1_500L).mapNotNull { out.shortTermLufsAt(at - it) }
+            .let { it.isNotEmpty() && it.min() < out.loudSectionP90Lufs - 9 }
+        val outSections = out.structure.sections.map { it.endMs }
+        val landingsOut = (context.outPhraseMarks + context.marks.filter { mark -> outSections.any { abs(it - mark) <= 60 } })
+            .distinct().filter { it >= landingFloor && it - outLead >= exitFloor && it - outLead + outSpan <= context.outEnd }
+            .sortedWith(compareBy<Long> { if (beforeFade(it) && !spent(it)) 0 else 1 }
+                .thenBy { if (request.outgoingPhraseAt(it).exitBlocked) 1 else 0 }
+                .thenBy { at -> if (outSections.any { abs(it - at) <= 60 }) 0 else 1 }
+                .thenBy { abs(it - preferred) })
+            .let { all -> all.filter { it >= out.durationMs * .74 && !spent(it) }.ifEmpty { all } }
+        val latest = minOf(60_000L, (incoming.durationMs - 30_000L) / 2).coerceAtLeast(context.baseInFloor + inLead)
+        fun landsInB(at: Long) = at - inLead >= context.baseInFloor && at <= latest + context.incomingBar &&
+            at - inLead + inSpan + runway <= context.inEnd
+        val boundaries = incoming.structure.sections.drop(1).filter { it.type != SectionType.OUTRO &&
+            it.type != SectionType.FADE_OUT && it.type != SectionType.SILENCE }.map { it.startMs } + context.incomingArrivals
+        val landingsIn = boundaries.mapNotNull { mark -> context.incomingMarks.minByOrNull { abs(it - mark) }
+            ?.takeIf { abs(it - mark) <= context.incomingBar / 2 } }.distinct().filter(::landsInB).sorted()
+            .ifEmpty { context.inPhraseMarks.filter(::landsInB).sorted() }
+            .ifEmpty { context.incomingMarks.filter(::landsInB).sorted().take(1) }
+            .let { all -> all.filter { !fallsAwayAfter(incoming, it) }.ifEmpty { all } }
+        return SweepLandings(landingsOut, landingsIn, exitFloor)
+    }
+
+    /**
+     * Songs too far apart in tempo for an ordinary blend but within [TempoBridgePlanner.LONG_SWEEP_MAX_GAP]: both
+     * change speed together over 16 bars. A drops out at the end of one of its phrases, twelve bars in, exactly as
+     * one of B's sections starts; B has four more bars to ease to its own speed.
+     */
+    private fun longSweeps(request: PlannerRequest, context: PlacementContext, recipe: RecipeCatalogEntry): List<TransitionPlanV1> {
+        val out = context.out
+        val incoming = context.incoming
+        if (minOf(out.gridConfidence, incoming.gridConfidence) < MIN_BLEND_GRID_CONFIDENCE ||
+            out.beatsPerBar != incoming.beatsPerBar) return emptyList()
+        val typical = LongSweepTiming.of(out.bpm, incoming.bpm) ?: return emptyList()
+        val outLead = typical.outLeadMs
+        val outSpan = typical.outSpanMs
+        val inLead = typical.inLeadMs
+        val inSpan = typical.inSpanMs
+        val inBeatSec = 60.0 / incoming.bpm
+        val trim = (out.loudSectionP90Lufs - incoming.loudSectionP90Lufs).takeIf { it.isFinite() }?.coerceIn(-9f, 9f) ?: 0f
+        val base = Vc108Choreography(DjTechnique.PHRASE_BLEND, beatMatched = true, deckBAutoTrimDb = trim, longSweep = true)
+        val runway = (1000 * maxOf(8 * inBeatSec, base.trimRecoverySeconds(inBeatSec))).roundToLong()
+
+        val landings = sweepLandings(request, context, outLead, outSpan, inLead, inSpan, runway)
+        // Both songs are heard together for the eight bars before the landing: that is where their beats must hold.
+        // A landing where too few beats were found to tell is used only when no other is left.
+        fun proven(marks: List<Long>, pulse: (Long) -> SongPulse.At): List<Pair<Long, SongPulse.At>> {
+            val all = marks.map { it to pulse(it) }
+            return all.filter { it.second.evidence == SongPulse.Evidence.HELD }
+                .ifEmpty { all.filter { it.second.evidence == SongPulse.Evidence.TOO_FEW_BEATS } }.take(LONG_SWEEP_ANCHORS)
+        }
+        val songA = SongPulse(out.beatsMs, out.bpm)
+        val songB = SongPulse(incoming.beatsMs, incoming.bpm)
+        val pulsesIn = proven(landings.incoming) { songB.at(it, it - inLead, it + context.incomingBar) }
+        return proven(landings.out) { songA.at(it, it - 8 * context.outBar, it + context.outBar) }
+            .flatMap { (markA, pulseA) -> pulsesIn.mapNotNull { (_, pulseB) ->
+            val timing = LongSweepTiming.of(pulseA.bpm, pulseB.bpm) ?: return@mapNotNull null
+            val clock = timing.clock
+            val exit = pulseA.beatAtMs.roundToLong() - timing.outLeadMs
+            val cue = pulseB.beatAtMs.roundToLong() - timing.inLeadMs
+            if (exit < landings.exitFloor || exit + timing.outSpanMs > context.outEnd || cue < context.baseInFloor ||
+                cue + timing.inSpanMs + runway > context.inEnd) return@mapNotNull null
+            val move = base.copy(outgoingRate = timing.ratio, incomingRate = 1 / timing.ratio, blendTempoClock = clock,
+                tempoGlide = timing.glide)
+            val plan = TransitionPlanV1(
+                planId = "plan-${request.generation}-${recipe.id}-long-sweep-$exit-$cue-${timing.releaseMs}",
+                generation = request.generation, outTrackId = out.trackId, inTrackId = incoming.trackId,
+                outTitle = request.outTitle, inTitle = request.inTitle, djLevel = legacyLevelForEnergy(request.mixEnergy),
+                mixEnergy = request.mixEnergy, geometry = TransitionGeometry.STRAIGHT,
+                frozenExitMs = exit, frozenEntryMs = cue, swapDownbeatMs = exit + timing.strikeMs,
+                overlapDurationMs = timing.releaseMs, barDurationMs = timing.overlapBarMs,
+                tempoKnots = listOf(TempoKnot(0, exit, pulseA.bpm),
+                    TempoKnot(timing.strikeMs, exit + timing.outLeadMs, pulseA.bpm * clock.rate(DeckTarget.OUT, timing.strikeMs / 1000.0)),
+                    TempoKnot(timing.releaseMs, exit + timing.outSpanMs, pulseA.bpm * clock.rate(DeckTarget.OUT, timing.releaseMs / 1000.0))),
+                recipeId = recipe.id, recipeName = move.technique.displayName, recipeDescription = recipe.description,
+                hasNoStemVariant = true, incomingKeyCamelot = incoming.keyCamelot, lastPhraseDownbeatMs = markA,
+                recipeParams = mapOf("clubEngine" to 1.0, "incomingHoldSec" to timing.entrySec, "incomingBeatSec" to inBeatSec,
+                    "overlapBars" to LongSweepTiming.OUT_BARS.toDouble()),
+                choreography = move, placementReasons = listOf("Long sweep: both songs change speed together"))
+            stampAudibleExposure(MusicalEventAlignment.freeze(plan, out, incoming), request, context.baseInFloor, context.incomingBar)
+        } }
+    }
+
+    /**
+     * Songs that cannot share a beat: too far apart in tempo, or one of them keeps no steady one. The same sliding
+     * crossover hands over in a few seconds, both at their own speed. Two drum parts are never both in full, and
+     * B's section still starts where A's phrase ends.
+     */
+    private fun softSweeps(request: PlannerRequest, context: PlacementContext, recipe: RecipeCatalogEntry): List<TransitionPlanV1> {
+        val out = context.out
+        val incoming = context.incoming
+        val outBeat = context.outBar / 4.0
+        val inBeatSec = 60.0 / incoming.bpm
+        val beats = listOf(4, 8, 16).minBy { abs(ln(it * outBeat / SOFT_SWEEP_MS)) }
+        val lead = (beats * outBeat).roundToLong()
+        val release = lead + context.outBar
+        val trim = (out.loudSectionP90Lufs - incoming.loudSectionP90Lufs).takeIf { it.isFinite() }?.coerceIn(-9f, 9f) ?: 0f
+        val move = Vc108Choreography(DjTechnique.PHRASE_BLEND, deckBAutoTrimDb = trim, longSweep = true)
+        val runway = (1000 * maxOf(8 * inBeatSec, move.trimRecoverySeconds(inBeatSec))).roundToLong()
+        val landings = sweepLandings(request, context, lead, release, lead, release, runway)
+        return landings.out.take(LONG_SWEEP_ANCHORS).flatMap { a -> landings.incoming.take(LONG_SWEEP_ANCHORS).map { b ->
+            val exit = a - lead
+            val cue = b - lead
+            val plan = TransitionPlanV1(
+                planId = "plan-${request.generation}-${recipe.id}-soft-sweep-$exit-$cue-$release",
+                generation = request.generation, outTrackId = out.trackId, inTrackId = incoming.trackId,
+                outTitle = request.outTitle, inTitle = request.inTitle, djLevel = legacyLevelForEnergy(request.mixEnergy),
+                mixEnergy = request.mixEnergy, geometry = TransitionGeometry.STRAIGHT,
+                frozenExitMs = exit, frozenEntryMs = cue, swapDownbeatMs = a, overlapDurationMs = release,
+                barDurationMs = context.outBar,
+                tempoKnots = listOf(TempoKnot(0, exit, out.bpm), TempoKnot(release, exit + release, out.bpm)),
+                recipeId = recipe.id, recipeName = move.technique.displayName, recipeDescription = recipe.description,
+                hasNoStemVariant = true, incomingKeyCamelot = incoming.keyCamelot, lastPhraseDownbeatMs = a,
+                recipeParams = mapOf("clubEngine" to 1.0, "incomingBeatSec" to inBeatSec,
+                    "overlapBars" to release.toDouble() / context.outBar),
+                choreography = move, placementReasons = listOf("Soft sweep: each song keeps its own speed"))
+            stampAudibleExposure(MusicalEventAlignment.freeze(plan, out, incoming), request, context.baseInFloor, context.incomingBar)
+        } }
     }
 
     /** An instrumental outro label can end before a final sung line. Keep the piano entrance

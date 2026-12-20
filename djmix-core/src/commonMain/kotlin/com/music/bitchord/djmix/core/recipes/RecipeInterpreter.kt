@@ -874,7 +874,8 @@ object RecipeInterpreter {
             handoverFrame = frame(geometry.handoverMixSec),
             dryReleaseFrame = frame(releaseSec),
             outgoing = Vc108DeckConfig(
-                filterMode = when { splitSweep -> Vc108FilterMode.SPLIT_MID
+                filterMode = when { curves?.longSweep == true -> Vc108FilterMode.LPF24
+                    splitSweep -> Vc108FilterMode.SPLIT_MID
                     curves?.grooveDry == true || curves?.harmonicRiser == true -> Vc108FilterMode.HPF
                     curves?.arrivalContinuity == true || loopRide || curves?.phraseBlend == true || technique == DjTechnique.LR4_BASS_SWAP -> Vc108FilterMode.HPF
                     wash -> Vc108FilterMode.HPF; split -> Vc108FilterMode.SPLIT_MID; else -> Vc108FilterMode.BYPASS },
@@ -910,7 +911,7 @@ object RecipeInterpreter {
                     listOfNotNull(energyGainLane(move.energyGain, geometry.handoverMixSec)),
             ),
             incoming = Vc108DeckConfig(tempoRamp = incomingRamp, vocalMatchDb = move.incomingVocalMatchDb,
-                filterMode = if (curves?.grooveDry == true || curves?.harmonicRiser == true) Vc108FilterMode.HPF
+                filterMode = if (curves?.longSweep == true || curves?.grooveDry == true || curves?.harmonicRiser == true) Vc108FilterMode.HPF
                     else if (curves?.arrivalContinuity == true) Vc108FilterMode.LPF24 else Vc108FilterMode.BYPASS,
                 filterStartHz = when (technique) {
                     DjTechnique.HOOK_INTERPOLATION_TEASE -> 450f

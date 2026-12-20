@@ -3,6 +3,25 @@
 One short section per build (Part B11.3). Install with `adb install -r`
 only — never uninstall, never clear data. versionCode only goes up.
 
+## 1.11.1-mix+70 (vc165 / AE 4)
+
+Songs far apart in tempo are blended instead of cut.
+
+- **A 16-bar blend for wide tempo gaps.** Both songs change speed together in a straight line. One
+  crossover slides down the spectrum, so the next song comes in from the highs and the two never play the
+  same range at once. Its new section lands as the old song leaves, and it eases to its own speed over the
+  last four bars. Before, these pairs got a drop, riser or echo cut.
+- **A soft handover when no shared beat exists.** Past that range, or when a song keeps no steady beat,
+  the same crossover takes 4 to 6 seconds with each song at its own speed. From mix energy 67 up, the
+  dramatic moves still compete for these pairs.
+- **One beat line per song.** These blends follow a line through the whole song, so a beat detector that
+  slips in a quiet passage cannot pull two songs apart. On the test pairs most now lock within 10 ms.
+- **No dip when the next song joins.** The engine lowered the mix by 3 dB whenever two songs overlapped,
+  also when a crossover already kept them apart.
+- **Better landings.** A hands over before it has faded away, and B does not land just before its own gap.
+- On the 423 test pairs, all 197 with a wide tempo gap now get one of the two blends. The other 226 keep
+  the moves they had.
+
 ## 1.11.1-mix+69 (vc164 / AE 4)
 
 Playback no longer breaks when the queue, the position or the sleep timer changes around a mix.

@@ -152,6 +152,12 @@ data class Vc108Choreography(
     val sparseBridgeDeck: DeckTarget? = null,
     /** How much of A's bass a phrase blend keeps through the breath before B's bass lands; 0 is a full breath. */
     val bassBreathFloor: Float = 0f,
+    /**
+     * A 16-bar blend for songs too far apart in tempo for an ordinary one: both change speed together, gradually.
+     * A plays alone for four bars, one sliding crossover hands the sound over in the middle eight, and B's new
+     * section lands as A leaves, with four bars left to settle at its own speed.
+     */
+    val longSweep: Boolean = false,
 ) {
     val family: DjArchetypeFamily get() = technique.family
 

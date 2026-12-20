@@ -276,8 +276,12 @@ class EngineTransportStressTest {
             if (playing) {
                 // Give the render threads real time to keep up with this faster-than-life clock, also while
                 // the output refills after a seek. Sound that never comes still runs into [stallMs].
+                // A seek also pauses the speaker while the engine moves, with old sound still queued in it.
                 val until = System.nanoTime() + 1_000_000_000L
-                while (Speaker.queued() < 960 && System.nanoTime() < until) Thread.sleep(0, 200_000)
+                while ((!Speaker.isPlaying() || Speaker.queued() < 960) && player.isPlaying && System.nanoTime() < until) {
+                    Thread.sleep(0, 200_000)
+                    looper.idle()
+                }
                 worst = 0f
                 val n = Speaker.advance(960)
                 stallMs = if (n < 960) stallMs + TICK_MS.toInt() else 0
