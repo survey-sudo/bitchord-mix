@@ -52,6 +52,11 @@ internal interface TickEngineHost : CoordinatorCallbacks {
     var incomingAnalysis: TrackAnalysis
     var handedOff: Boolean
     var holdWanted: Boolean
+    /**
+     * True when the continuous engine is the only mixer: ExoPlayer is plain playback and the legacy
+     * planners must not run. Defaults to false so legacy-driver hosts and test doubles are unchanged.
+     */
+    val legacyMixingRetired: Boolean get() = false
     var incoming: ExoPlayer?
     var lastHandoffCompleteAtMs: Long
     var lastPlayWhenReadyChangeReason: Int
@@ -388,6 +393,22 @@ internal class TickEngine(private val host: TickEngineHost) {
             // Back on ExoPlayer: anything the engine's mix put on screen goes with it.
             markerRun = null
             engineMixVisuals.clear { active().currentMediaItem?.mediaId }
+            if (legacyMixingRetired) {
+                // Legacy ExoPlayer mixing is retired: plain playback only. Never plan, mark or hold.
+                if (AppSettings.smartTransitionWindow.value != null) AppSettings.smartTransitionWindow.value = null
+                if (AppSettings.smartMixPreview.value != null) AppSettings.smartMixPreview.value = null
+                if (AppSettings.smartMixView.value != null) AppSettings.smartMixView.value = null
+                // A landed cover dissolve still owns the in-progress/blend flags until it settles.
+                if (!engineMixVisuals.holdsLanding) {
+                    if (AppSettings.smartMixInProgress.value) AppSettings.smartMixInProgress.value = false
+                    if (AppSettings.smartMixBlend.value != null) AppSettings.smartMixBlend.value = null
+                }
+                if (!isIdle() || holdWanted) {
+                    releaseHold()
+                    holdWanted = false
+                }
+                return
+            }
             val player = active()
             // Paused or buffering: the transition is no nearer, and a hold already
             // in place is still exactly as right as it was. The seek bar's marker

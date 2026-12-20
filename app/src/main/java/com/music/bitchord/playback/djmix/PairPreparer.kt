@@ -2019,6 +2019,10 @@ class PairPreparer(
         /** Why no session came back, for the engine's ENGINE_ATTEMPT_MISSED line and the flag report. */
         refused: (String) -> Unit = {},
     ): LoopMixSession? {
+        if (PrepThermalGate.shouldPause(thermalStatus())) {
+            refused(THERMAL_DEFERRED_REASON)
+            return null
+        }
         val gen = checkNotNull(request.machineGeneration)
         val out = analysisFor(a.id)
         val into = analysisFor(b.id)
@@ -2073,10 +2077,14 @@ class PairPreparer(
         }
         val prepared = shadow.get().takeIf { it.state == PrepState.PREPARED && it.transitionPlanV1 != null } ?: run {
             val last = shadow.get()
-            refused(if (released || aborted()) "aborted" else "prep_${last.state.name.lowercase()}" +
-                (last.lastRefusalReason?.let { ":${it.name.lowercase()}" } ?: "") +
-                (last.timings.fallbackReason.takeIf { it.isNotBlank() }?.let { ":" + it.take(80) } ?: "") +
-                (if (last.transitionPlanV1 == null) ":no_plan" else ""))
+            refused(when {
+                released || aborted() -> "aborted"
+                PrepThermalGate.shouldPause(thermalStatus()) -> THERMAL_DEFERRED_REASON
+                else -> "prep_${last.state.name.lowercase()}" +
+                    (last.lastRefusalReason?.let { ":${it.name.lowercase()}" } ?: "") +
+                    (last.timings.fallbackReason.takeIf { it.isNotBlank() }?.let { ":" + it.take(80) } ?: "") +
+                    (if (last.transitionPlanV1 == null) ":no_plan" else "")
+            })
             return null
         }
         return buildEngineSession(prepared, aborted, ready, refused)
@@ -3083,6 +3091,9 @@ class PairPreparer(
     }
 
     companion object {
+        /** Refusal reason emitted when thermal throttling defers preparation instead of failing a step. */
+        const val THERMAL_DEFERRED_REASON = "thermal_deferred"
+
         /**
          * Analysis-stage budget for one admitted generation. The reducer's planless deadline
          * (`MixMachineConfig.planlessPrepDeadlineMs`) is what actually terminalizes the generation

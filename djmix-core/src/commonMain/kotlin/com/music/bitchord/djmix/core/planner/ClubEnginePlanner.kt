@@ -58,6 +58,11 @@ internal object ClubEnginePlanner {
     private const val NATURAL_FADE_MAX_OVERLAP_MS = 16_000L
     private const val NATURAL_FADE_SHORT_TAIL_MS = 5_000L
     private const val NATURAL_FADE_AUDIBLE_LUFS = -60.0
+    /** A fast short-tail fade must be a real fall: a 3 s chord decay (about 7 dB) is not. */
+    private const val NATURAL_FADE_SHORT_MIN_DROP_DB = 10.0
+    private const val NATURAL_FADE_SHORT_MIN_CLOSING_DROP_DB = 12.0
+    /** The decoder keeps this much PCM back from the safe end (see [PlacementContext.outEnd]). */
+    private const val NATURAL_FADE_PCM_RESERVE_MS = 550L
     /** [TrackAnalysisV3.shortTermLufsCurve] entry i is the 3 s window centred at 1.5 s + i s. */
     private const val LUFS_WINDOW_CENTRE_MS = 1_500L
 
@@ -596,9 +601,10 @@ internal object ClubEnginePlanner {
     /**
      * A song's own closing fade, only when measured loudness proves it. The short-term LUFS curve has to fall
      * every second from one point all the way to the end of the audible part, finish at least 6 dB under the
-     * song's loud body, and have dropped at least 6 dB on the way. Labels alone never qualify (flat endings
-     * with a late dip, mid-song dips and plain quiet outros are not fades). The returned start is the earliest
-     * second of that unbroken fall, strictly inside the audible end, with at least 2 s of tail after it.
+     * song's loud body, and have dropped at least 6 dB on the way (10 dB and 12 dB when the audible tail is
+     * under 5 s). Labels alone never qualify (flat endings with a late dip, mid-song dips and plain quiet outros
+     * are not fades). The returned start is the centre of the last plateau window before that unbroken fall,
+     * strictly inside the audible end, with at least 2 s of tail after it and before the 550 ms PCM reserve.
      */
     internal fun naturalFade(track: TrackAnalysisV3): NaturalFade? {
         val curve = track.shortTermLufsCurve
@@ -614,13 +620,20 @@ internal object ClubEnginePlanner {
         while (first > 0 && level(first - 1).isFinite() && level(first - 1) - level(first) >= NATURAL_FADE_FALL_STEP_DB) first--
         if (last - first < 2) return null
         val closing = level(last)
-        if (closing > body - NATURAL_FADE_MIN_DROP_DB || level(first) - closing < NATURAL_FADE_MIN_DROP_DB) return null
-        // The plateau window ends 1.5 s past its centre; the fall begins just after it.
-        val start = LUFS_WINDOW_CENTRE_MS + 1_000L * first + 1_000L
+        val drop = level(first) - closing
+        // The fall starts at the centre of the last plateau window [first, first + 3 s].
+        val start = LUFS_WINDOW_CENTRE_MS + 1_000L * first
         if (start < track.durationMs / 2) return null
         val audibleEnd = minOf(safeEnd, 1_000L * last + 3_000L)
         val tail = audibleEnd - start
-        if (start >= safeEnd || tail < NATURAL_FADE_MIN_TAIL_MS || safeEnd - start < NATURAL_FADE_MIN_TAIL_MS) return null
+        // naturalFadeOuts() ends at safeEnd - PCM reserve; never return a fade it would silently drop.
+        if (start >= safeEnd || tail < NATURAL_FADE_MIN_TAIL_MS ||
+            safeEnd - NATURAL_FADE_PCM_RESERVE_MS - start < NATURAL_FADE_MIN_TAIL_MS) return null
+        // Under 5 s of tail only a steep, deep fall counts; a mild 3 s chord decay is not a fade.
+        val short = tail < NATURAL_FADE_SHORT_TAIL_MS
+        val minDrop = if (short) NATURAL_FADE_SHORT_MIN_DROP_DB else NATURAL_FADE_MIN_DROP_DB
+        val minClosingDrop = if (short) NATURAL_FADE_SHORT_MIN_CLOSING_DROP_DB else NATURAL_FADE_MIN_DROP_DB
+        if (drop < minDrop || closing > body - minClosingDrop) return null
         return NaturalFade(start, tail)
     }
 

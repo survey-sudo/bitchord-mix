@@ -103,6 +103,77 @@ class NaturalFadeOutTest {
         assertTrue(curves.incomingLandingSend(plan.overlapDurationMs / 1000.0) == null)
     }
 
+    @Test fun aFastShortTailFadeLikeFailureIsDetectedAndLeadsThePortfolio() {
+        val out = failureTrack()
+        val fade = assertNotNull(ClubEnginePlanner.naturalFade(out))
+        // The fall starts at the centre of the last plateau window, with no extra one-second lag.
+        assertEquals(342_500L, fade.startMs)
+        assertTrue(fade.audibleTailMs in 2_000L..4_999L, "${fade.audibleTailMs}")
+        // naturalFadeOuts() ends 550 ms before the safe end: the fade must survive that reserve.
+        assertTrue(TrackSignalOps.safeOutEndMs(out) - 550L - fade.startMs >= 2_000L)
+
+        val incoming = track("b", 122.0, FLAT)
+        val plan = naturalPlan(out, incoming)
+        assertEquals(1.0, plan.recipeParams["naturalFadeShortTail"])
+        val move = assertNotNull(plan.choreography)
+        assertNull(move.outgoingLoopStartSec)
+        assertNull(move.outgoingLoopEndSec)
+        assertTrue(plan.overlapDurationMs >= 2_000L)
+        assertTrue(plan.frozenExitMs + plan.overlapDurationMs <= TrackSignalOps.safeOutEndMs(out))
+        val curves = ClubEngineCurves(plan, move)
+        assertAUntouchedAndFiltersOpen(curves)
+        val reverb = curves.landingSend(EnvelopeKind.REVERB_SEND)
+        assertEquals(0f, ChoreoGuard.evaluateLaneAt(reverb, 0.0))
+        assertEquals(.75f, ChoreoGuard.evaluateLaneAt(reverb, 2.0), 1e-4f)
+        assertEquals(0f, reverb.values.last())
+        assertAllZero(curves.landingSend(EnvelopeKind.ECHO_SEND))
+
+        // The planner's own parameters compile cleanly with open filters and an A-only reverb.
+        val fixture = CanonicalFixture()
+        val recipe = assertNotNull(RecipeRegistry.builtIn("S2"))
+        val base = fixture.plan(recipe, DjLevel.CLUB)
+        val compiled = base.copy(recipeParams = base.recipeParams + plan.recipeParams.filterKeys {
+            it == "clubEngine" || it.startsWith("naturalFade") }, choreography = plan.choreography)
+        val geometry = RecipeInterpreter.freezeVc108DeckRates(compiled, fixture.geometry, fixture.sr)
+        val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(RecipeInterpreter.compileFrozen(recipe, compiled, geometry,
+            fixture.region(DeckTarget.OUT, geometry), fixture.region(DeckTarget.IN, geometry))).value
+        val rack = assertNotNull(script.vc108Rack)
+        assertEquals(Vc108FilterMode.BYPASS, rack.outgoing.filterMode)
+        assertTrue(rack.outgoing.hallReturn > 0f)
+        assertTrue(script.envelopes.none { it.kind == EnvelopeKind.ECHO_SEND })
+
+        val portfolio = PairPlanner.planPortfolio(request(out, incoming))
+        val winner = assertNotNull(portfolio.winner, portfolio.refusalDetail)
+        assertEquals(1.0, winner.recipeParams["naturalFadeOut"])
+        assertEquals(1.0, winner.recipeParams["naturalFadeShortTail"])
+        assertNull(winner.choreography?.outgoingLoopStartSec)
+    }
+
+    @Test fun mildThreeSecondChordDecaysAreNotNaturalFades() {
+        val cases = listOf(
+            // tromonia: -16.0 body, -19.6 -> -27.1 over 3 s
+            Triple("tromonia", fadeTrack("tromonia", 340_000L, -16f, 335, listOf(-19.6f, -22.0f, -24.5f, -27.1f), -19.5f), 7.5),
+            // chainreaktion: -17.7 body, -22.7 -> -29.9
+            Triple("chainreaktion", fadeTrack("chainreaktion", 336_000L, -17.7f, 331, listOf(-22.7f, -25.1f, -27.5f, -29.9f), -22.6f), 7.2),
+            // translate: -14.3 body, -15.0 -> -22.4
+            Triple("translate", fadeTrack("translate", 194_000L, -14.3f, 189, listOf(-15.0f, -17.2f, -19.8f, -22.4f), -14.9f), 7.4),
+        )
+        for ((name, out, expectedDrop) in cases) {
+            val curve = out.shortTermLufsCurve
+            val first = curve.lastIndex - 3
+            assertEquals(expectedDrop, (curve[first] - curve.last()).toDouble(), .05, name)
+            // Without the short-tail guard these would pass the 6 dB thresholds with room for the PCM reserve.
+            val start = 1_500L + 1_000L * first
+            assertTrue(TrackSignalOps.safeOutEndMs(out) - 550L - start >= 2_000L, "$name must clear the reserve")
+            assertNull(ClubEnginePlanner.naturalFade(out), name)
+            val candidates = ClubEnginePlanner.generateCandidates(
+                request(out, track("b", 122.0, FLAT)), BuiltInRecipeCatalog.entries).candidates
+            assertTrue(candidates.none { it.recipeParams["naturalFadeOut"] == 1.0 }, name)
+            val portfolio = PairPlanner.planPortfolio(request(out, track("b", 122.0, FLAT)))
+            assertTrue(portfolio.candidates.none { it.recipeParams["naturalFadeOut"] == 1.0 }, name)
+        }
+    }
+
     @Test fun aLongFadeNeedsNoReverbAndNoEcho() {
         val out = track("a", 120.0, longFade())
         val fade = assertNotNull(ClubEnginePlanner.naturalFade(out))
@@ -249,24 +320,35 @@ class NaturalFadeOutTest {
     /** Falls 3.5 dB a second from 205 s to the end. */
     private fun longFade(): List<Float> = List(CURVE) { i -> if (i <= 205) -14f else (-14f - 3.5f * (i - 205)) }
 
-    private fun structure(extra: List<StructureSectionV3> = emptyList()) = SongStructureV3(
+    /** failure: dur 349.9 s, audible end 345.75 s, p90 -13.2; falls 341 s -> 346 s and ends 44 dB under the body. */
+    private fun failureTrack(): TrackAnalysisV3 {
+        val tail = listOf(-16.6f, -17.2f, -20.5f, -29.9f, -43.5f, -57.6f)
+        return track("failure", 120.0, List(341) { -16.5f } + tail, durationMs = 349_900L, audibleEndMs = 345_750L, p90 = -13.2f)
+    }
+
+    /** A flat plateau, then [fall] starting at curve index [firstIndex]; the curve ends with the fall. */
+    private fun fadeTrack(id: String, durationMs: Long, p90: Float, firstIndex: Int, fall: List<Float>, plateau: Float) =
+        track(id, 120.0, List(firstIndex) { plateau } + fall, durationMs = durationMs, p90 = p90)
+
+    private fun structure(extra: List<StructureSectionV3> = emptyList(), durationMs: Long = DURATION) = SongStructureV3(
         sections = listOf(
             StructureSectionV3(0, 8_000, type = SectionType.INTRO, energy = .4f, confidence = .8f),
-            StructureSectionV3(8_000, DURATION, type = SectionType.VERSE, energy = .7f, confidence = .8f),
+            StructureSectionV3(8_000, durationMs, type = SectionType.VERSE, energy = .7f, confidence = .8f),
         ) + extra,
     )
 
-    private fun track(id: String, bpm: Double, curve: List<Float>): TrackAnalysisV3 {
+    private fun track(id: String, bpm: Double, curve: List<Float>, durationMs: Long = DURATION,
+        audibleEndMs: Long = durationMs, p90: Float = -14f): TrackAnalysisV3 {
         val beatMs = 60_000.0 / bpm
-        val beats = (0 until (DURATION / beatMs).toInt()).map { (it * beatMs).roundToLong() }
+        val beats = (0 until (durationMs / beatMs).toInt()).map { (it * beatMs).roundToLong() }
         val downbeats = beats.filterIndexed { index, _ -> index % 4 == 0 }
         return TrackAnalysisV3(
-            trackId = id, durationMs = DURATION, analysisLevel = AnalysisLevel.FULL, bpm = bpm,
+            trackId = id, durationMs = durationMs, audibleEndMs = audibleEndMs, analysisLevel = AnalysisLevel.FULL, bpm = bpm,
             gridConfidence = .95f, beatsMs = beats, downbeatsMs = downbeats,
-            vocalPresence50fps = List((DURATION / 20).toInt()) { 0f },
+            vocalPresence50fps = List((durationMs / 20).toInt()) { 0f },
             energyCurve = List(128) { .7f },
-            shortTermLufsCurve = curve, integratedLufs = -14f, loudSectionP90Lufs = -14f,
-            structure = structure().copy(phrases = downbeats.filterIndexed { index, _ -> index % 8 == 0 }
+            shortTermLufsCurve = curve, integratedLufs = -14f, loudSectionP90Lufs = p90,
+            structure = structure(durationMs = durationMs).copy(phrases = downbeats.filterIndexed { index, _ -> index % 8 == 0 }
                 .mapIndexed { index, ms -> PhraseBoundaryV3(ms, index * 8) }),
             keyCamelot = "8A", keyConfidence = .9f,
         )

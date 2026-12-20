@@ -30,6 +30,7 @@ import com.music.bitchord.playback.DirectSourceGate
 import com.music.bitchord.playback.audio.DspChain
 import com.music.bitchord.playback.djmix.EngineMixReceipt
 import com.music.bitchord.playback.djmix.EngineSeekAssets
+import com.music.bitchord.playback.djmix.PairPreparer
 import com.music.bitchord.playback.djmix.PreparedPair
 import com.music.bitchord.playback.djmix.PrepRequest
 import com.music.bitchord.playback.djmix.PrepState
@@ -502,9 +503,13 @@ internal class EnginePlayer(
                 generation = gen, outId = a.orEmpty(), inId = b.orEmpty(), detail = line)
             // The pullable automix-telemetry.jsonl is where route health is counted; logcat rotates
             // within minutes on the phone and the V3 file is internal-only.
-            if (name in ROUTE_EVENTS) AutomixTelemetry.event("engine.${name.lowercase()}",
-                mapOf("generation" to gen, "outId" to a, "inId" to b, "step" to step, "frame" to frame,
-                    "takeoverLagFrames" to takeoverLagFrames, "detail" to detail))
+            if (name in ROUTE_EVENTS) {
+                val telemetryName = if (name == "ENGINE_THERMAL_DEFERRED") "engine.thermal_deferred"
+                    else "engine.${name.lowercase()}"
+                AutomixTelemetry.event(telemetryName,
+                    mapOf("generation" to gen, "outId" to a, "inId" to b, "step" to step, "frame" to frame,
+                        "takeoverLagFrames" to takeoverLagFrames, "detail" to detail))
+            }
         }
     }
     private fun refreshVolatileStatus() {
@@ -1006,14 +1011,22 @@ internal class EnginePlayer(
                         continue
                     }
                     val failedStep = current
+                    val thermalDeferred = why == PairPreparer.THERMAL_DEFERRED_REASON
                     val reason = if (session == null) "prepare" else if (tooLate) "late" else "arm"
                     scope.launch {
-                        if (gen == generation) log("ENGINE_ATTEMPT_MISSED",
-                            "step=$failedStep phase=$reason why=${why ?: "unknown"} prepMs=$elapsed exitLeadMs=$lead", gen = gen)
+                        if (gen == generation) {
+                            if (thermalDeferred) {
+                                log("ENGINE_THERMAL_DEFERRED",
+                                    "step=$failedStep prepMs=$elapsed exitLeadMs=$lead", gen = gen)
+                            } else {
+                                log("ENGINE_ATTEMPT_MISSED",
+                                    "step=$failedStep phase=$reason why=${why ?: "unknown"} prepMs=$elapsed exitLeadMs=$lead", gen = gen)
+                            }
+                        }
                     }
-                    // Every lower step would be prepared against the same exit: the blend is given up whole.
-                    if (tooLate) target = null
-                    current = if (tooLate) EngineStep.GAPLESS else MixMachine.engineStep(true, null, current)
+                    // Every lower step would be prepared against the same exit or thermal ceiling: the blend is given up whole.
+                    if (tooLate || thermalDeferred) target = null
+                    current = nextEngineStepAfterMiss(current, tooLate, thermalDeferred)
                 }
                 current to target
             }
@@ -1775,10 +1788,17 @@ internal class EnginePlayer(
         val ROUTE_EVENTS = LOGCAT_EVENTS + setOf(
             "TAKEOVER_SHOWN", "HANDOVER_WITHOUT_PRESENT", "FIRST_IN_AUDIBLE", "UNDERRUN",
             "GAPLESS_BOUNDARY", "QUEUE_ENDED", "TAPE_STARVED", "EXO_BOUNDARY", "GAPLESS_READY", "LATE_EDIT_LANDED",
-            "ENGINE_ATTEMPT_MISSED", "ENGINE_ERROR", "SEEK_REBUILT",
+            "ENGINE_ATTEMPT_MISSED", "ENGINE_THERMAL_DEFERRED", "ENGINE_ERROR", "SEEK_REBUILT",
         )
     }
 }
+
+/** Next engine step after a missed attempt; late exits and thermal deferrals break straight to gapless. */
+internal fun nextEngineStepAfterMiss(
+    current: EngineStep,
+    tooLate: Boolean,
+    thermalDeferred: Boolean,
+): EngineStep = if (tooLate || thermalDeferred) EngineStep.GAPLESS else MixMachine.engineStep(true, null, current)
 
 /** What a seek makes stale: a native event about the old position. */
 private val SEEK_INVALIDATED_EVENTS = setOf(

@@ -101,7 +101,7 @@ object AutomixTelemetry {
     }
 
     private val FLAG_EVENTS = listOf("mix.fire", "mix.failed", "mix.classic.reason", "mix.floor.reason", "mix.watchdog", "mix.complete", "mix.stems",
-        "engine.script_started", "engine.handover", "engine.returned_to_exo", "engine.engine_attempt_missed", "engine.tape_starved",
+        "engine.script_started", "engine.handover", "engine.returned_to_exo", "engine.engine_attempt_missed", "engine.thermal_deferred", "engine.tape_starved",
         "engine.fallback_armed", "engine.fallback_started", "engine.fallback_refused", "engine.fallback_skipped",
         "engine.gapless_boundary", "engine.gapless_ready",
         "diagnostics.main_stall")

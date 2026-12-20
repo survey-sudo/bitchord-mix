@@ -3415,6 +3415,8 @@ class PlaybackService : MediaLibraryService() {
             syncedLines = ::loopMixLyrics,
             loudnessGain = ::loudnessGainFor,
             onMixPositionJump = { wrapped -> sessionFacade?.currentDelegate?.announceMixPosition(wrapped) },
+            // The continuous engine is the only mixer; ExoPlayer is plain playback in production.
+            legacyMixingRetired = true,
         ).also { it.enginePlayer = { engine } }
 
     /**
@@ -3911,10 +3913,6 @@ class PlaybackService : MediaLibraryService() {
             // Smooth equal-power crossfade transition (~550ms audio morph)
             val swapCrossfadeMs = 550L
             val fadeStart = SystemClock.elapsedRealtime()
-            if (!holdsSwitchBar) {
-                AppSettings.smartMixInProgress.value = true
-            }
-
             try {
                 while (isActive) {
                     val elapsed = SystemClock.elapsedRealtime() - fadeStart
@@ -3954,9 +3952,6 @@ class PlaybackService : MediaLibraryService() {
             } finally {
                 loudnessA.setBlendTrim(1f)
                 loudnessB.setBlendTrim(1f)
-                if (!holdsSwitchBar) {
-                    AppSettings.smartMixInProgress.value = false
-                }
             }
             } finally {
                 if (generation == versionSwapGeneration) {

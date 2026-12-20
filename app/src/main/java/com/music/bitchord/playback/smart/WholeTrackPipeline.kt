@@ -593,13 +593,14 @@ internal class WholeTrackPipeline(
         val vocalActivityMask: List<Double>
         val vocalPresence50fps: List<Float>
 
-        val modelPcm = audio.modelSamples
+        var modelPcm = audio.modelSamples
         var verifierSpectrogram: MelSpectrogram.Spectrogram? = null
         if (modelPcm != null) {
+            val pcmForModel = modelPcm
             // Whole-track single pass (<= 480 s): Nirovi and Syvenu share one STFT.
             // Retain this PCM only through inline perception, not through structure.
             val specStarted = elapsedNow()
-            val spec = MelSpectrogram.compute(modelPcm)
+            val spec = MelSpectrogram.compute(pcmForModel)
             melMs = elapsedNow() - specStarted
             timings.melMs += melMs
             audio.modelSamples = null
@@ -619,7 +620,7 @@ internal class WholeTrackPipeline(
                     yield = { yieldOrStopped() },
                     beatLock = beatLock,
                     vocalLock = presenceLock,
-                    publishPresence = { raw -> SyvenuVocalCalibration.beforePublication(raw, modelPcm, spectrogram.midBandRmsDb) },
+                    publishPresence = { raw -> SyvenuVocalCalibration.beforePublication(raw, pcmForModel, spectrogram.midBandRmsDb) },
                 )
             }
             timings.niroviMs += parallel?.niroviMs ?: 0L
@@ -719,6 +720,8 @@ internal class WholeTrackPipeline(
         if (shouldAbort()) return WholeTrack(null, aborted = true)
         if (isStopped()) return WholeTrack(null)
         val perceptionStarted = elapsedNow()
+        var pendingVerifierSpec = verifierSpectrogram
+        verifierSpectrogram = null
         val perception = runCatching {
             measurePerception(
                 trackId, modelPcm ?: featureSamples,
@@ -728,10 +731,11 @@ internal class WholeTrackPipeline(
                 fullGrid?.beats.orEmpty(), (baseHead?.beats.orEmpty() + baseTail?.beats.orEmpty()),
                 baseDownbeats, vocalPresence50fps, shouldAbort,
                 hasModelPcm = modelPcm != null,
-                verifierSpectrogram = verifierSpectrogram,
+                consumeVerifierSpectrogram = { pendingVerifierSpec.also { pendingVerifierSpec = null } },
             )
         }.onFailure { Log.w(TAG, "Inline perception unavailable for $trackId", it) }.getOrNull()
-        verifierSpectrogram = null
+        pendingVerifierSpec = null
+        modelPcm = null
         timings.perceptionMs += elapsedNow() - perceptionStarted
         if (shouldAbort()) return WholeTrack(null, aborted = true)
         if (isStopped()) return WholeTrack(null)
@@ -878,7 +882,7 @@ internal class WholeTrackPipeline(
         vocals: List<Float>,
         shouldAbort: () -> Boolean,
         hasModelPcm: Boolean = false,
-        verifierSpectrogram: MelSpectrogram.Spectrogram? = null,
+        consumeVerifierSpectrogram: (() -> MelSpectrogram.Spectrogram?)? = null,
     ): InlinePerception? {
         if (pcm.isEmpty() || rate < 8_000 || yieldOrStopped() || shouldAbort()) return null
         val durationMs = (duration * 1000.0).roundToLong()
@@ -905,10 +909,13 @@ internal class WholeTrackPipeline(
             BeatGridSnap.shouldConsultVerifier(confidence, bpm, beatsPerBar)) {
             verifyBeatGrid(
                 BeatVerificationRequest(beats, downs, bpm, beatsPerBar, confidence.toFloat(), pcm, rate),
-                verifierSpectrogram,
+                consumeVerifierSpectrogram?.invoke(),
                 shouldAbort,
             )?.takeIf { it.trusted && it.adjustedBeatsMs.size >= 4 }
-        } else null
+        } else {
+            consumeVerifierSpectrogram?.invoke()
+            null
+        }
         if (shouldAbort()) return null
         val verifiedBeats = verified?.adjustedBeatsMs.orEmpty().filter { it in 0L..durationMs }.distinct().sorted()
         val replaced = verified != null && verifiedBeats.size >= 4

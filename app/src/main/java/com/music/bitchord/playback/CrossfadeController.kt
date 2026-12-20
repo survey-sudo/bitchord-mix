@@ -462,6 +462,11 @@ class CrossfadeController(
      * hosts that do not wire the analyser.
      */
     private val analysisUpdates: SharedFlow<String> = MutableSharedFlow(extraBufferCapacity = 1),
+    /**
+     * Production Android retires legacy ExoPlayer mixing: the continuous engine is the only mixer and
+     * ExoPlayer is plain playback. False keeps the legacy drivers for direct-construction tests.
+     */
+    private val legacyMixingRetired: Boolean = false,
 ) {
 
     private val coordinatorHost by lazy(LazyThreadSafetyMode.NONE) {
@@ -961,6 +966,8 @@ class CrossfadeController(
             override fun cancelArming(reason: String): Unit = this@CrossfadeController.cancelArming(reason)
             override fun cancelAutoMixVisual(): Unit = this@CrossfadeController.cancelAutoMixVisual()
             override fun captureLoopExitObservation(session: LoopMixSession): Unit = this@CrossfadeController.captureLoopExitObservation(session)
+            override val legacyMixingRetired: Boolean
+                get() = this@CrossfadeController.legacyMixingRetired
             override fun checkHardWatchdog(): Unit = this@CrossfadeController.checkHardWatchdog()
             override fun classicActiveFxNames(r: RideSpec): List<String> = this@CrossfadeController.classicActiveFxNames(Render(r))
             override fun classicFallbackOnRendererUnavailable(player: ExoPlayer, currentItem: MediaItem, nextItem: MediaItem, duration: Long, nextDuration: Long, reason: String, markerOnly: Boolean, failedPlan: TransitionPlanV1?): Unit = this@CrossfadeController.classicFallbackOnRendererUnavailable(player, currentItem, nextItem, duration, nextDuration, reason, markerOnly, failedPlan)
@@ -1975,7 +1982,10 @@ class CrossfadeController(
     internal val loopArmDriver = LoopArmDriver(loopDriverHost, loopState)
     internal val loopMixDriver = LoopMixDriver(loopDriverHost, loopState, loopArmDriver)
 
-    private val mixStatusHost: MixStatusHost = coordinatorBindings.mixStatusHost
+    private val mixStatusHost: MixStatusHost = object : MixStatusHost by coordinatorBindings.mixStatusHost {
+        override val legacyMixingRetired: Boolean
+            get() = this@CrossfadeController.legacyMixingRetired
+    }
 
     internal val mixStatusDescriber = MixStatusDescriber(mixStatusHost)
 
@@ -2202,6 +2212,8 @@ class CrossfadeController(
      *    `mix.watchdog`.
      */
     private fun checkHardWatchdog() {
+        // Retired legacy mixing: never fire the legacy emergency crossfade on ExoPlayer.
+        if (legacyMixingRetired) return
         val player = runCatching { active() }.getOrNull() ?: return
         if (!AppSettings.smartFadeEnabled.value) return
         if (versionSwapActive() || mixingHeld() ||
