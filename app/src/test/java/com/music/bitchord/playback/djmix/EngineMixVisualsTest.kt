@@ -4,6 +4,7 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import com.music.bitchord.data.settings.AppSettings
+import com.music.bitchord.data.settings.MixVisualState
 import com.music.bitchord.playback.AutoMixVisualFeed
 import com.music.bitchord.playback.AutoMixVisualPhase
 import com.music.bitchord.playback.AutoMixVisualState
@@ -49,8 +50,7 @@ class EngineMixVisualsTest {
     @After fun tearDown() {
         AutoMixVisualFeed.cancel()
         AppSettings.smartFadeEnabled.value = savedFade
-        AppSettings.smartMixInProgress.value = false
-        AppSettings.smartMixBlend.value = null
+        AppSettings.mixVisual.value = MixVisualState()
         ShownTrack.report(null, 0L)
     }
 

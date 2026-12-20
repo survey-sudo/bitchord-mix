@@ -1199,7 +1199,7 @@ class DeclineOverlapRenderTest {
             preserve(AppSettings.smartFadeEnabled), preserve(AppSettings.crossfadeSeconds),
             preserve(AppSettings.playbackSpeed), preserve(AppSettings.mixViewOpen), preserve(SleepTimer.afterTrack),
             preserve(AppSettings.smartAnalysis), preserve(AppSettings.smartTransitionWindow),
-            preserve(AppSettings.smartMixInProgress), preserve(AppSettings.smartMixBlend),
+            preserve(AppSettings.mixVisual),
             preserve(AppSettings.smartMixView), preserve(AppSettings.smartMixPreview), preserve(AppSettings.smartMixProgress),
             preserve(AppSettings.automixStatus), preserve(AppSettings.automixDetail),
         )

@@ -81,8 +81,7 @@ class AutomixTickerRecoveryTest {
         private val savedAnalysis = AppSettings.smartAnalysis.value
         private val savedStatus = AppSettings.automixStatus.value
         private val savedDetail = AppSettings.automixDetail.value
-        private val savedInProgress = AppSettings.smartMixInProgress.value
-        private val savedBlend = AppSettings.smartMixBlend.value
+        private val savedMixVisual = AppSettings.mixVisual.value
         private val savedView = AppSettings.smartMixView.value
         private val savedPreview = AppSettings.smartMixPreview.value
         private val telemetryDir = AutomixTelemetry::class.java.getDeclaredField("dir").apply { isAccessible = true }
@@ -133,8 +132,7 @@ class AutomixTickerRecoveryTest {
             AppSettings.smartAnalysis.value = savedAnalysis
             AppSettings.automixStatus.value = savedStatus
             AppSettings.automixDetail.value = savedDetail
-            AppSettings.smartMixInProgress.value = savedInProgress
-            AppSettings.smartMixBlend.value = savedBlend
+            AppSettings.mixVisual.value = savedMixVisual
             AppSettings.smartMixView.value = savedView
             AppSettings.smartMixPreview.value = savedPreview
             dir.deleteRecursively()

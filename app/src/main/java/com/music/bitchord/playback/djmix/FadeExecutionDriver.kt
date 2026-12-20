@@ -672,7 +672,7 @@ internal class FadeExecutionDriver(private val host: FadeExecutionDriverHost) {
             val realMix = FadeRideCurves.isRealMix(
                 smartFadeActive, render.style, incomingCueTimeMs, incomingPlaybackRate, outgoingPlaybackRate,
             )
-            AppSettings.smartMixInProgress.value = realMix
+            AppSettings.updateLegacyMixVisuals(legacyMixingRetired) { it.copy(inProgress = realMix) }
             if (realMix) publishMixView(out, into)
             // The bar fills to the end through the first half of the blend, which
             // would run straight over the marker for the transition now under way.

@@ -23,6 +23,8 @@ import androidx.annotation.OptIn
 /** Controller-owned operations shared by the extracted coordinators. */
 @OptIn(UnstableApi::class)
 internal interface CoordinatorCallbacks {
+    /** True when the continuous engine is the only mixer: legacy mixers must not write the mix flags. */
+    val legacyMixingRetired: Boolean get() = false
     val nowMs: () -> Long
     var opportunity: Opportunity?
     var planRevision: Int

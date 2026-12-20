@@ -170,7 +170,7 @@ internal class VisualFeedPublisher(private val host: VisualFeedPublisherHost) {
             // Keep "Mixing" lit cleanly through the post-artwork-switch tail (visualSwitchAt -> elementAt).
             if (phase == MixUiPhase.RUNNING || phase == MixUiPhase.HANDING_OVER) {
                 if (!AppSettings.smartMixInProgress.value) {
-                    AppSettings.smartMixInProgress.value = true
+                    AppSettings.updateLegacyMixVisuals(legacyMixingRetired) { it.copy(inProgress = true) }
                 }
             }
             val choreoDjLevel = com.music.bitchord.playback.smart.choreo.DjLevel.entries.firstOrNull {

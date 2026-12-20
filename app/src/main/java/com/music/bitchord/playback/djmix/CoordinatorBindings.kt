@@ -276,6 +276,7 @@ internal class CoordinatorBindings(private val host: CoordinatorBindingsHost) {
         override val incoming: ExoPlayer? get() = host.incoming
 
         override val phaseName: String get() = host.phaseName
+        override val legacyMixingRetired: Boolean get() = host.legacyMixingRetired
         override fun isLoopArming(): Boolean = host.isLoopArming()
         override fun isLoopRunning(): Boolean = host.isLoopRunning()
         override fun isIdle(): Boolean = host.isIdle()
@@ -576,6 +577,7 @@ internal class CoordinatorBindings(private val host: CoordinatorBindingsHost) {
 
     val mixViewHost: MixViewHost = with(host) { object : MixViewHost {
         override val scope: CoroutineScope get() = host.scope
+        override val legacyMixingRetired: Boolean get() = host.legacyMixingRetired
         override val fadeCurves: FadeRideCurves get() = host.fadeCurves
         override val tempoEngine: EaseTempoEngine get() = host.tempoEngine
         override val mixWaveform: (MediaItem, Long, Double, Double, Int) -> MixWaveform.Bands?

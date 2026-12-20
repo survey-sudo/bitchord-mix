@@ -31,8 +31,13 @@ import com.music.bitchord.playback.EqualizerPreset
 import com.music.bitchord.ui.player.AutoMixArtworkPreferences
 import com.music.bitchord.djmix.core.contracts.defaultEnergyFor
 import com.music.bitchord.djmix.core.contracts.legacyLevelForEnergy
+import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
 import kotlinx.serialization.json.Json
 
 
@@ -196,6 +201,22 @@ enum class SongSort {
     TITLE_DESC,
     DATE_ADDED_ASC,
     DATE_ADDED_DESC,
+}
+
+/** The player's two mix flags, kept together so they always change in one step. */
+data class MixVisualState(val inProgress: Boolean = false, val blend: MixBlend? = null)
+
+/** A read-only view of one field of a [MixVisualState] flow; `.value` reads through at once. */
+private class MixVisualField<T>(
+    private val source: StateFlow<MixVisualState>,
+    private val pick: (MixVisualState) -> T,
+) : StateFlow<T> {
+    override val value: T get() = pick(source.value)
+    override val replayCache: List<T> get() = listOf(value)
+    override suspend fun collect(collector: FlowCollector<T>): Nothing {
+        source.map(pick).distinctUntilChanged().collect(collector)
+        error("StateFlow collection ended")
+    }
 }
 
 /**
@@ -1005,6 +1026,9 @@ object AppSettings {
     /** Published by PlaybackService so the UI can open the system equalizer. */
     val audioSessionId = MutableStateFlow(0)
 
+    /** One owner for both mix flags: [EngineMixVisuals] in production, legacy mixers through [updateLegacyMixVisuals]. */
+    internal val mixVisual = MutableStateFlow(MixVisualState())
+
     /**
      * True only while a Automix transition that is actually *mixing* is
      * audible — one that beat-matched, cued the incoming track into its
@@ -1016,14 +1040,20 @@ object AppSettings {
      * the whole point is that seeing it means the analysis landed and did
      * something a plain crossfade could not.
      */
-    val smartMixInProgress = MutableStateFlow(false)
+    val smartMixInProgress: StateFlow<Boolean> = MixVisualField(mixVisual) { it.inProgress }
 
     /**
      * The Automix blend in flight — its progress and the beat it runs on — or
      * null between blends. Published by the crossfade controller every fade
      * tick; read it in draw, not in composition.
      */
-    val smartMixBlend = MutableStateFlow<MixBlend?>(null)
+    val smartMixBlend: StateFlow<MixBlend?> = MixVisualField(mixVisual) { it.blend }
+
+    /** Legacy ExoPlayer mixing's only door into [mixVisual]; closed once legacy mixing is retired. */
+    internal fun updateLegacyMixVisuals(retired: Boolean, transform: (MixVisualState) -> MixVisualState) {
+        if (retired) return
+        mixVisual.update(transform)
+    }
 
     /** The Automix blend in flight laid out for the mix popup, or null between blends. */
     val smartMixView = MutableStateFlow<MixTransitionView?>(null)

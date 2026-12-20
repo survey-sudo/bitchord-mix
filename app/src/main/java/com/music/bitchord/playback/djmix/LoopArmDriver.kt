@@ -64,6 +64,7 @@ internal interface LoopDriverHost {
     val incoming: ExoPlayer?
 
     val phaseName: String
+    val legacyMixingRetired: Boolean get() = false
     fun isLoopArming(): Boolean
     fun isLoopRunning(): Boolean
     fun isIdle(): Boolean
@@ -1145,7 +1146,7 @@ internal class LoopArmDriver(
         if (session.outPort?.tookOver == true) {
             host.setPhaseLoopRunning()
             AppSettings.smartTransitionWindow.value = null
-            AppSettings.smartMixInProgress.value = true
+            AppSettings.updateLegacyMixVisuals(host.legacyMixingRetired) { it.copy(inProgress = true) }
             val binding = host.nativeBinding
             val snap = host.pairPreparer?.snapshotFor(session.outId, session.inId)
             val path = session.executionPath.takeIf { it.isNotBlank() && it != "classic" }

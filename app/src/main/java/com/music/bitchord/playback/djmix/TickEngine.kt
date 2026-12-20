@@ -52,11 +52,6 @@ internal interface TickEngineHost : CoordinatorCallbacks {
     var incomingAnalysis: TrackAnalysis
     var handedOff: Boolean
     var holdWanted: Boolean
-    /**
-     * True when the continuous engine is the only mixer: ExoPlayer is plain playback and the legacy
-     * planners must not run. Defaults to false so legacy-driver hosts and test doubles are unchanged.
-     */
-    val legacyMixingRetired: Boolean get() = false
     var incoming: ExoPlayer?
     var lastHandoffCompleteAtMs: Long
     var lastPlayWhenReadyChangeReason: Int
@@ -399,10 +394,7 @@ internal class TickEngine(private val host: TickEngineHost) {
                 if (AppSettings.smartMixPreview.value != null) AppSettings.smartMixPreview.value = null
                 if (AppSettings.smartMixView.value != null) AppSettings.smartMixView.value = null
                 // A landed cover dissolve still owns the in-progress/blend flags until it settles.
-                if (!engineMixVisuals.holdsLanding) {
-                    if (AppSettings.smartMixInProgress.value) AppSettings.smartMixInProgress.value = false
-                    if (AppSettings.smartMixBlend.value != null) AppSettings.smartMixBlend.value = null
-                }
+                engineMixVisuals.clearStale()
                 if (!isIdle() || holdWanted) {
                     releaseHold()
                     holdWanted = false
@@ -520,7 +512,7 @@ internal class TickEngine(private val host: TickEngineHost) {
                 // happen, and the flag a mix that is no longer running; both would
                 // otherwise sit on screen for as long as the party lasts.
                 AppSettings.smartTransitionWindow.value = null
-                AppSettings.smartMixInProgress.value = false
+                AppSettings.updateLegacyMixVisuals(legacyMixingRetired) { it.copy(inProgress = false) }
                 return
             }
             // Bit-perfect output carries one stream to the DAC, unchanged. A blend

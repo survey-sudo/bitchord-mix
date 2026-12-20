@@ -39,6 +39,7 @@ import kotlin.math.roundToLong
  */
 internal interface MixViewHost {
     val scope: CoroutineScope
+    val legacyMixingRetired: Boolean get() = false
     val fadeCurves: FadeRideCurves
     val tempoEngine: EaseTempoEngine
     val mixWaveform: (MediaItem, Long, Double, Double, Int) -> MixWaveform.Bands?
@@ -186,11 +187,15 @@ internal class MixViewPublisher(private val host: MixViewHost) {
             break
         }
         if (!force && last != null && last.playing == playing && sameGrid(last, beatMs, anchor)) return
-        AppSettings.smartMixBlend.value = MixBlend(
-            beatMs = beatMs,
-            beatAnchorNanos = anchor,
-            playing = playing,
-        )
+        AppSettings.updateLegacyMixVisuals(host.legacyMixingRetired) {
+            it.copy(
+                blend = MixBlend(
+                    beatMs = beatMs,
+                    beatAnchorNanos = anchor,
+                    playing = playing,
+                ),
+            )
+        }
     }
 
     /** Computes the overlap geometry and context windows on each deck's timeline. */

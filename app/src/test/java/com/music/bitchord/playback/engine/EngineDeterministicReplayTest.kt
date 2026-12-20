@@ -13,6 +13,7 @@ import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.settings.BitPerfectMode
 import com.music.bitchord.data.settings.MixDeck
 import com.music.bitchord.data.settings.MixTransitionView
+import com.music.bitchord.data.settings.MixVisualState
 import com.music.bitchord.djmix.core.contracts.DjLevel
 import com.music.bitchord.djmix.core.contracts.TransitionGeometry
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
@@ -667,8 +668,7 @@ class EngineDeterministicReplayTest {
         val view = AppSettings.smartMixView.value
         val preview = AppSettings.smartMixPreview.value
         val window = AppSettings.smartTransitionWindow.value
-        val inProgress = AppSettings.smartMixInProgress.value
-        val blend = AppSettings.smartMixBlend.value
+        val mixVisual = AppSettings.mixVisual.value
     }
 
     private inner class ReplaySession(private val seed: Long, private val fault: FaultMode) {
@@ -750,8 +750,7 @@ class EngineDeterministicReplayTest {
             AppSettings.smartMixView.value = null
             AppSettings.smartMixPreview.value = null
             AppSettings.smartTransitionWindow.value = null
-            AppSettings.smartMixInProgress.value = false
-            AppSettings.smartMixBlend.value = null
+            AppSettings.mixVisual.value = MixVisualState()
             AutoMixVisualFeed.cancel()
             ShownTrack.report(null, 0L)
 
@@ -917,8 +916,7 @@ class EngineDeterministicReplayTest {
             AppSettings.smartMixView.value = saved.view
             AppSettings.smartMixPreview.value = saved.preview
             AppSettings.smartTransitionWindow.value = saved.window
-            AppSettings.smartMixInProgress.value = saved.inProgress
-            AppSettings.smartMixBlend.value = saved.blend
+            AppSettings.mixVisual.value = saved.mixVisual
         }
 
         private val e: EnginePlayer get() = engine ?: error("the engine is not playing")

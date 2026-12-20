@@ -609,8 +609,7 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost, pr
                 return
             }
             Log.d(TAG, "bail from $phaseName")
-            AppSettings.smartMixInProgress.value = false
-            AppSettings.smartMixBlend.value = null
+            AppSettings.updateLegacyMixVisuals(legacyMixingRetired) { it.copy(inProgress = false, blend = null) }
             clearMixView()
             if (!handedOff && !isFading()) {
                 if (armOutgoingPreFiltered) {
@@ -777,8 +776,7 @@ internal class BailFallbackHandler(private val host: BailFallbackHandlerHost, pr
                 if (didHandoff) lastHandoffCompleteAtMs = settledAt
             }
             armOutgoingPreFiltered = false
-            AppSettings.smartMixInProgress.value = false
-            AppSettings.smartMixBlend.value = null
+            AppSettings.updateLegacyMixVisuals(legacyMixingRetired) { it.copy(inProgress = false, blend = null) }
             clearMixView()
             // Before anything else: a transition that never handed off leaves the
             // outgoing player as the session, and it must not pause at the end of

@@ -7,6 +7,7 @@ import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.settings.MixBlend
 import com.music.bitchord.data.settings.MixDeck
 import com.music.bitchord.data.settings.MixTransitionView
+import com.music.bitchord.data.settings.MixVisualState
 import com.music.bitchord.data.settings.TrackAnalysisState
 import com.music.bitchord.data.settings.TransitionWindow
 import com.music.bitchord.playback.djmix.EngineMixVisuals
@@ -41,8 +42,7 @@ import org.junit.Test
 class LegacyExecutorRetirementTest {
     private val savedSmartFade = AppSettings.smartFadeEnabled.value
     private val savedWindow = AppSettings.smartTransitionWindow.value
-    private val savedInProgress = AppSettings.smartMixInProgress.value
-    private val savedBlend = AppSettings.smartMixBlend.value
+    private val savedMixVisual = AppSettings.mixVisual.value
     private val savedView = AppSettings.smartMixView.value
     private val savedPreview = AppSettings.smartMixPreview.value
 
@@ -53,8 +53,7 @@ class LegacyExecutorRetirementTest {
     @After fun restoreSettings() {
         AppSettings.smartFadeEnabled.value = savedSmartFade
         AppSettings.smartTransitionWindow.value = savedWindow
-        AppSettings.smartMixInProgress.value = savedInProgress
-        AppSettings.smartMixBlend.value = savedBlend
+        AppSettings.mixVisual.value = savedMixVisual
         AppSettings.smartMixView.value = savedView
         AppSettings.smartMixPreview.value = savedPreview
     }
@@ -131,8 +130,10 @@ class LegacyExecutorRetirementTest {
 
     private fun stageStaleLegacyVisuals() {
         AppSettings.smartTransitionWindow.value = TransitionWindow(0.9f, 1f)
-        AppSettings.smartMixInProgress.value = true
-        AppSettings.smartMixBlend.value = MixBlend(beatMs = 500f, beatAnchorNanos = 1L, playing = true)
+        AppSettings.mixVisual.value = MixVisualState(
+            inProgress = true,
+            blend = MixBlend(beatMs = 500f, beatAnchorNanos = 1L, playing = true),
+        )
         AppSettings.smartMixView.value = staleView()
         AppSettings.smartMixPreview.value = staleView()
     }

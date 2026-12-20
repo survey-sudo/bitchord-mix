@@ -549,8 +549,8 @@ class LoopCrownControllerRecoveryTest {
         val savedSpeed = AppSettings.playbackSpeed.value
         val savedFade = AppSettings.crossfadeSeconds.value
         val restoreViews = listOf(
-            preserve(AppSettings.smartTransitionWindow), preserve(AppSettings.smartMixInProgress),
-            preserve(AppSettings.smartMixBlend), preserve(AppSettings.smartMixView),
+            preserve(AppSettings.smartTransitionWindow), preserve(AppSettings.mixVisual),
+            preserve(AppSettings.smartMixView),
             preserve(AppSettings.smartMixPreview), preserve(AppSettings.smartMixProgress),
             preserve(AppSettings.automixStatus), preserve(AppSettings.automixDetail),
         )

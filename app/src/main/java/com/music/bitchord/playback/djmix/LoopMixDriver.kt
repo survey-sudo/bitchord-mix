@@ -264,7 +264,9 @@ internal class LoopMixDriver(
         state.lastLoopBeat = beat
         val beatMs = ((times[beat + 1] - times[beat]) * 1000).toFloat()
         val anchor = now - ((m - times[beat]) * 1e9).roundToLong()
-        AppSettings.smartMixBlend.value = MixBlend(beatMs = beatMs, beatAnchorNanos = anchor, playing = true)
+        AppSettings.updateLegacyMixVisuals(host.legacyMixingRetired) {
+            it.copy(blend = MixBlend(beatMs = beatMs, beatAnchorNanos = anchor, playing = true))
+        }
     }
 
     /**

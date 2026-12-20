@@ -183,6 +183,17 @@ class MixFlagSummaryTest {
     }
 
     @Test
+    fun thermalDeferralIsListedAsAReasonAndNotUnknown() {
+        val deferred = listOf(
+            """{"ts":$fireTs,"seq":1,"ev":"engine.thermal_deferred","outId":"out","inId":"in","step":"UPGRADE","detail":"step=UPGRADE prepMs=0 exitLeadMs=null"}""",
+        )
+        val text = MixFlagSummary.build(input(events = deferred))
+        assertTrue(text.contains("engine: thermal_deferred step=UPGRADE prepMs=0 exitLeadMs=null"))
+        assertTrue(text.contains("EXECUTION route=ENGINE (THERMAL DEFERRED)"))
+        assertFalse(text.contains("route=UNKNOWN"))
+    }
+
+    @Test
     fun telemetryV3FailureSurfacesAsFailedRoute() {
         val failed = """{"schema":3,"engine":"3.0.0","timestampMs":$fireTs,"eventType":"MIX_FAILED","planId":"plan-12-C7","generation":12,"state":"FAILED","reason":null,"detail":"renderer-threw"}"""
         val text = MixFlagSummary.build(input().copy(telemetryV3 = listOf(failed), automixEvents = emptyList()))

@@ -137,8 +137,8 @@ class SeekForceAbortTest {
     private fun withRig(test: (Rig) -> Unit) {
         val restore = listOf(preserve(AppSettings.smartFadeEnabled), preserve(AppSettings.playbackSpeed),
             preserve(AppSettings.crossfadeSeconds), preserve(AppSettings.automixDjLevel),
-            preserve(AppSettings.smartTransitionWindow), preserve(AppSettings.smartMixInProgress),
-            preserve(AppSettings.smartMixBlend), preserve(AppSettings.smartMixView), preserve(AppSettings.smartMixProgress),
+            preserve(AppSettings.smartTransitionWindow), preserve(AppSettings.mixVisual),
+            preserve(AppSettings.smartMixView), preserve(AppSettings.smartMixProgress),
             preserve(AppSettings.smartMixPreview),
             preserve(AppSettings.automixStatus), preserve(AppSettings.automixDetail))
         Dispatchers.setMain(StandardTestDispatcher())

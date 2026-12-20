@@ -370,7 +370,11 @@ object MixFlagSummary {
                 val engineBoundaries = events.filter {
                     it.name == "engine.handover" || it.name == "engine.gapless_boundary" || it.name == "engine.gapless_ready"
                 }
-                val engineMissed = events.filter { it.name == "engine.engine_attempt_missed" || it.name == "engine.tape_starved" }
+                val engineMissed = events.filter {
+                    it.name == "engine.engine_attempt_missed" || it.name == "engine.tape_starved" ||
+                        it.name == "engine.thermal_deferred"
+                }
+                val engineThermalDeferred = events.filter { it.name == "engine.thermal_deferred" }
                 val classicReasons = events.filter { it.name == "mix.classic.reason" }
                 val floorReasons = events.filter { it.name == "mix.floor.reason" }
                 val watchdogs = events.filter { it.name == "mix.watchdog" }
@@ -424,6 +428,7 @@ object MixFlagSummary {
                     classicFire && nativeFire -> "NATIVE then CLASSIC"
                     nativeFire -> "NATIVE"
                     classicFire -> "CLASSIC"
+                    engineThermalDeferred.isNotEmpty() -> "ENGINE (THERMAL DEFERRED)"
                     else -> "UNKNOWN (no mix.fire for this pair in the log)"
                 }
                 val heardLine = if (receipt != null) {

@@ -363,7 +363,7 @@ class LocalBlendControllerRegressionTest {
         val savedDir = telemetryDir.get(AutomixTelemetry)
         val restore = listOf(preserve(AppSettings.smartFadeEnabled), preserve(AppSettings.playbackSpeed),
             preserve(AppSettings.crossfadeSeconds), preserve(AppSettings.smartTransitionWindow),
-            preserve(AppSettings.smartMixInProgress), preserve(AppSettings.smartMixBlend), preserve(AppSettings.smartMixView),
+            preserve(AppSettings.mixVisual), preserve(AppSettings.smartMixView),
             preserve(AppSettings.smartMixPreview), preserve(AppSettings.smartMixProgress),
             preserve(AppSettings.automixStatus), preserve(AppSettings.automixDetail))
         val dir = Files.createTempDirectory("local-blend-controller-").toFile()

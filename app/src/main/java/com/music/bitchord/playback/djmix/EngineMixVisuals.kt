@@ -7,6 +7,7 @@ import androidx.media3.common.Player
 import com.music.bitchord.data.model.QueueEntryIdentity
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.settings.MixBlend
+import com.music.bitchord.data.settings.MixVisualState
 import com.music.bitchord.playback.AutoMixArtworkTuning
 import com.music.bitchord.playback.AutoMixVisualFeed
 import com.music.bitchord.playback.AutoMixVisualPhase
@@ -14,6 +15,7 @@ import com.music.bitchord.playback.AutoMixVisualTrack
 import com.music.bitchord.playback.engine.AutomixScreenState
 import com.music.bitchord.playback.engine.EnginePlayer
 import com.music.bitchord.playback.queueEntryId
+import kotlinx.coroutines.flow.update
 import kotlin.math.abs
 
 /**
@@ -83,7 +85,7 @@ internal class EngineMixVisuals(
         if (!mixing) {
             mixing = true
             AutoMixVisualFeed.start(generation, audioSeconds = sec)
-            AppSettings.smartMixInProgress.value = true
+            AppSettings.mixVisual.update { it.copy(inProgress = true) }
         }
         takeoverSec = screen.takeoverSeconds
         if (landed) {
@@ -177,6 +179,12 @@ internal class EngineMixVisuals(
         if (shownRun != null && !mixOver(playingId())) end(cancel = true)
     }
 
+    /** Retired legacy tick: clear stale mix flags unless a landed cover dissolve still owns them. */
+    fun clearStale() {
+        if (holdsLanding) return
+        AppSettings.mixVisual.update { if (!it.inProgress && it.blend == null) it else MixVisualState() }
+    }
+
     private fun end(cancel: Boolean) {
         if (shownRun == null && !mixing) return
         // Landed: B is right whoever asks, and completing twice does nothing.
@@ -203,8 +211,7 @@ internal class EngineMixVisuals(
 
     private fun stopGlow() {
         if (!mixing) return
-        AppSettings.smartMixInProgress.value = false
-        AppSettings.smartMixBlend.value = null
+        AppSettings.mixVisual.update { MixVisualState() }
         blend = null
     }
 
@@ -218,7 +225,7 @@ internal class EngineMixVisuals(
         if (!drifted) return
         val next = MixBlend(beatMs = beatMs, beatAnchorNanos = anchor, playing = playing)
         blend = next
-        AppSettings.smartMixBlend.value = next
+        AppSettings.mixVisual.update { it.copy(blend = next) }
     }
 
     private fun trackAt(engine: Player, index: Int): AutoMixVisualTrack? {
