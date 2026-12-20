@@ -246,6 +246,19 @@ class Vc108RackCompilerTest {
         }
     }
 
+    @Test
+    fun theForegroundVoiceLaneIsShutAtTheSpliceAndByTheHandover() {
+        val lane = assertNotNull(vocalForegroundLane(listOf(
+            com.music.bitchord.djmix.core.contracts.VocalForegroundSpan(DeckTarget.OUT, 0, 4_000),
+            com.music.bitchord.djmix.core.contracts.VocalForegroundSpan(DeckTarget.IN, 4_000, 9_000),
+            com.music.bitchord.djmix.core.contracts.VocalForegroundSpan(DeckTarget.OUT, 9_000, 20_000)), DeckTarget.OUT, releaseSec = 16.0))
+        assertEquals(0f, lane.values.first())
+        assertEquals(0f, lane.values.last())
+        assertEquals(16.0, lane.timesSec.last())
+        assertTrue(lane.timesSec.zipWithNext().all { (a, b) -> a < b })
+        assertNull(vocalForegroundLane(emptyList(), DeckTarget.IN, 16.0))
+    }
+
     @Test fun masterEnergyCorrectionReturnsToUnityAtThePhysicalHandover() {
         val correction = listOf(EnergyGainPoint(0, 6.0), EnergyGainPoint(2_400, -3.0))
         val lane = assertNotNull(energyGainLane(correction, handoverSec = 2.0))

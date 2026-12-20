@@ -242,6 +242,7 @@ object MixFlagSummary {
         Vc109LaneKind.LR4_AIR_GAIN -> "LR4 air"
         Vc109LaneKind.HARMONIC_RISER_LEVEL -> "harmonic riser"
         Vc109LaneKind.ENERGY_GAIN -> "energy"
+        Vc109LaneKind.VOCAL_FOREGROUND -> "vocal foreground"
     }
 
     /** Piecewise-linear lane value at [t], held before the first and after the last point. */

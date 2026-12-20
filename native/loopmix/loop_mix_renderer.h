@@ -22,6 +22,7 @@
 #include "loopmix/phrase_isolator.h"
 #include "loopmix/vc105_fx_rack.h"
 #include "loopmix/club_dsp_rack.h"
+#include "loopmix/erb_unmasker.h"
 #include "signalsmith-stretch/signalsmith-stretch.h"
 
 namespace bitchord::loopmix {
@@ -389,6 +390,8 @@ struct Deck {
   std::array<Envelope, 4> lr4Gain;
   Envelope harmonicRiserLevel;
   Envelope energyGain;
+  /** 0..1 while this deck carries the only voice: how far the other deck dips where it would mask it. */
+  Envelope vocalForeground;
   bool dynamicLr4 = false;
   bool clubRoll = false;
   int64_t clubRollSource = 0, clubRollLimit = 0;
@@ -499,7 +502,7 @@ struct Deck {
 
 /** AUTOMIX-V2(C): the v2 envelope for [kind] (9..19), or nullptr. */
 enum ClubLaneKind {
-  LR4_LOW_GAIN = 20, LR4_LOW_MID_GAIN = 21, LR4_HIGH_MID_GAIN = 22, LR4_AIR_GAIN = 23, HARMONIC_RISER_LEVEL = 24, ENERGY_GAIN = 25,
+  LR4_LOW_GAIN = 20, LR4_LOW_MID_GAIN = 21, LR4_HIGH_MID_GAIN = 22, LR4_AIR_GAIN = 23, HARMONIC_RISER_LEVEL = 24, ENERGY_GAIN = 25, VOCAL_FOREGROUND = 26,
 };
 
 inline Envelope* v2Envelope(Deck& d, int kind) {
@@ -508,6 +511,7 @@ inline Envelope* v2Envelope(Deck& d, int kind) {
       return &d.lr4Gain[kind - LR4_LOW_GAIN];
     case HARMONIC_RISER_LEVEL: return &d.harmonicRiserLevel;
     case ENERGY_GAIN: return &d.energyGain;
+    case VOCAL_FOREGROUND: return &d.vocalForeground;
     case v2::KIND_STEM_VOCALS: return &d.v2.stemGain[0];
     case v2::KIND_STEM_DRUMS: return &d.v2.stemGain[1];
     case v2::KIND_STEM_BASS: return &d.v2.stemGain[2];
@@ -522,6 +526,8 @@ inline Envelope* v2Envelope(Deck& d, int kind) {
     default: return nullptr;
   }
 }
+
+constexpr int kUnmaskBlock = 64;
 
 class Renderer {
  public:
@@ -702,6 +708,7 @@ class Renderer {
   void prepareVc108();
   void prepareTransportModes();
   void mixVc108Returns(int64_t frame, int frames);
+  void unmaskForegroundVocal(int64_t frame, int frames);
   float transportPitchAt(int index, double frame) const;
   void seekStretch(Deck& deck, int length, double rate, double frame, bool held);
   void limit(int frames);
@@ -756,6 +763,9 @@ class Renderer {
   std::array<std::vector<vc108::Stereo>, 2> probeDrums_;
   vc108::Biquad vc108Kick_, vc108Presence_;
   vc108::VocalUnmaskEq vc108Unmask_;
+  /** [i] dips deck i under the other deck's voice. */
+  std::array<vc108::ErbUnmasker, 2> erbUnmask_;
+  std::array<std::array<float, kUnmaskBlock>, 2> unmaskBg_{}, unmaskFg_{};
   vc108::LookaheadTruePeakLimiter vc108Limiter_;
   float wetDryPower_ = 0, wetPower_ = 0, wetCrossPower_ = 0, wetFollow_ = 0, wetRelease_ = 0;
   float wetKick_ = 0, wetKickRelease_ = 0;

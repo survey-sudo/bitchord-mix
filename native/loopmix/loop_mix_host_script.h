@@ -295,6 +295,7 @@ int parseEnvelopeKind(const JsonVal* v) {
   if (u == "LR4_HIGH_MID_GAIN") return 22;
   if (u == "LR4_AIR_GAIN") return 23;
   if (u == "ENERGY_GAIN") return 25;
+  if (u == "VOCAL_FOREGROUND") return 26;
   if (u == "HARMONIC_RISER_LEVEL") return 24;
   return -1;
 }
@@ -1223,7 +1224,7 @@ bool validateCanonicalContent(const JsonVal& root, int sr, const CanonicalDeckSe
       err = "canonical stem track, region, sample rate or PCM path is misaligned"; return false;
     }
   }
-  constexpr int laneCount = bitchord::loopmix::ENERGY_GAIN + 1;
+  constexpr int laneCount = bitchord::loopmix::VOCAL_FOREGROUND + 1;
   bitchord::loopmix::Envelope lanes[2][laneCount];
   bool seen[2][laneCount] = {};
   const JsonVal* envs = root.get("envelopes");
@@ -1259,7 +1260,7 @@ bool validateCanonicalContent(const JsonVal& root, int sr, const CanonicalDeckSe
       else if (kind == 16) valid = v >= 0 && v <= 2;
       else if (kind == 19) valid = v >= -1 && v <= 1;
       else if (kind >= 20 && kind <= 23) valid = v >= 0 && v <= 4;
-      else if (kind == 24) valid = v >= 0 && v <= 1;
+      else if (kind == 24 || kind == 26) valid = v >= 0 && v <= 1;
       else if (kind == 25) valid = v >= .125 && v <= 4;
       else if (kind == 4 || kind == 7 || kind == 8 || (kind >= 14 && kind <= 18)) valid = v >= 0 && v <= 1;
       if (!valid) { err = "canonical envelope value is outside lane bounds"; return false; }
@@ -1283,7 +1284,7 @@ bool validateCanonicalContent(const JsonVal& root, int sr, const CanonicalDeckSe
         for (size_t point = 0; point < times->arr.size(); ++point) {
           double time = 0, value = 0;
           if (!canonicalNumber(&times->arr[point], time) || !canonicalNumber(&values->arr[point], value) ||
-              value < 0 || value > (kind == 24 ? 1 : 4) || (point && time < envelope.times.back())) {
+              value < 0 || value > (kind == 24 || kind == 26 ? 1 : 4) || (point && time < envelope.times.back())) {
             err = "ClubEngine deck lane has invalid time or gain"; return false;
           }
           if (kind == 25 && (deck != 0 || time < 0 || time > in.stopAtMixSec || value < .125)) {

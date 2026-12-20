@@ -158,6 +158,8 @@ data class Vc108Choreography(
      * section lands as A leaves, with four bars left to settle at its own speed.
      */
     val longSweep: Boolean = false,
+    /** Where exactly one song is singing; the other dips only in the bands that would cover the voice. */
+    val vocalForeground: List<VocalForegroundSpan> = emptyList(),
 ) {
     val family: DjArchetypeFamily get() = technique.family
 
@@ -196,6 +198,9 @@ data class InstrumentalBedCarry(val startMixMs: Long, val beats: Int)
 
 @Serializable
 data class LinkedBassEdge(val mixMs: Long, val owner: DeckTarget)
+
+@Serializable
+data class VocalForegroundSpan(val deck: DeckTarget, val startMs: Long, val endMs: Long)
 
 /** Measured broadband gain correction, independent of deck ownership/faders. */
 @Serializable
@@ -299,6 +304,8 @@ enum class Vc108FilterMode(val nativeId: Int) { BYPASS(0), HPF(1), LPF(2), SPLIT
 @Serializable
 enum class Vc109LaneKind(val nativeId: Int) {
     LR4_LOW_GAIN(20), LR4_LOW_MID_GAIN(21), LR4_HIGH_MID_GAIN(22), LR4_AIR_GAIN(23), HARMONIC_RISER_LEVEL(24), ENERGY_GAIN(25),
+    /** 0..1 while this deck has the only voice; the other deck dips where it would mask it. */
+    VOCAL_FOREGROUND(26),
 }
 
 @Serializable

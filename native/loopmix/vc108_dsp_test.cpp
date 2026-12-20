@@ -1597,6 +1597,8 @@ void benchmark(int rate) {
     renderer.deck(0).energyGain.times.push_back(point * .11);
     renderer.deck(0).energyGain.values.push_back(point % 2 ? .94f : 1.f);
   }
+  renderer.deck(0).vocalForeground.times = {0, 1};
+  renderer.deck(0).vocalForeground.values = {0, .6f};
   assert(renderer.setVc108Rack(config));
   renderer.prepare();
   constexpr int frames = 1024, blockCount = 320;

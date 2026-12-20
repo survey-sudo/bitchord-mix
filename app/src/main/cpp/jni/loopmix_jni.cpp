@@ -132,8 +132,9 @@ Java_com_music_bitchord_playback_loopmix_LoopMixRenderer_nativeSetEnvelope(
     env->GetFloatArrayRegion(values, 0, points, curveValues.data());
     if (env->ExceptionCheck()) return;
   }
-  if (kind >= bitchord::loopmix::LR4_LOW_GAIN && kind <= bitchord::loopmix::ENERGY_GAIN) {
-    const float maximum = kind == bitchord::loopmix::HARMONIC_RISER_LEVEL ? 1.f : 4.f;
+  if (kind >= bitchord::loopmix::LR4_LOW_GAIN && kind <= bitchord::loopmix::VOCAL_FOREGROUND) {
+    const float maximum = kind == bitchord::loopmix::HARMONIC_RISER_LEVEL ||
+        kind == bitchord::loopmix::VOCAL_FOREGROUND ? 1.f : 4.f;
     if (env->GetArrayLength(times) != env->GetArrayLength(values) ||
         !std::is_sorted(curveTimes.begin(), curveTimes.end()) ||
         !std::all_of(curveTimes.begin(), curveTimes.end(), [](double value) { return std::isfinite(value); }) ||

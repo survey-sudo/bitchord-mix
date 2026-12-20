@@ -989,6 +989,8 @@ void Renderer::prepareVc108() {
   vc108Kick_.prepare(sampleRate_, 150, vc108::Biquad::Low);
   vc108Presence_.prepare(sampleRate_, 2200, vc108::Biquad::Band, .7);
   vc108Unmask_.prepare(sampleRate_);
+  for (int deck = 0; deck < 2; ++deck)
+    if (!decks_[deck].vocalForeground.empty()) erbUnmask_[1 - deck].prepare(sampleRate_);
   wetDryPower_ = wetPower_ = wetCrossPower_ = wetKick_ = 0;
   wetFollow_ = vc108::follow(.025, sampleRate_);
   wetRelease_ = vc108::follow(.15, sampleRate_);
@@ -1384,7 +1386,37 @@ void Renderer::render(int64_t frame, float* interleaved, int frames) {
   }
 }
 
+void Renderer::unmaskForegroundVocal(int64_t frame, int frames) {
+  for (int voice = 0; voice < 2; ++voice) {
+    const auto& lane = decks_[voice].vocalForeground;
+    if (lane.empty()) continue;
+    auto& background = vc108Deck_[1 - voice];
+    const auto& foreground = vc108Deck_[voice];
+    for (int at = 0; at < frames; at += kUnmaskBlock) {
+      const int count = std::min(kUnmaskBlock, frames - at);
+      const double time = double(frame + at) / sampleRate_;
+      float amount = lane.at(time);
+      if (amount > 0.f) {
+        // A voice still fading in, or already fading out, only claims the room its own fader gives it.
+        const float own = decks_[voice].gain.empty() ? 1.f : decks_[voice].gain.at(time);
+        const float other = decks_[1 - voice].gain.empty() ? 1.f : decks_[1 - voice].gain.at(time);
+        amount *= other > own ? std::max(0.f, own) / other : 1.f;
+      }
+      for (int i = 0; i < count; ++i) {
+        unmaskBg_[0][i] = background[at + i].dry.left;
+        unmaskBg_[1][i] = background[at + i].dry.right;
+        unmaskFg_[0][i] = foreground[at + i].dry.left;
+        unmaskFg_[1][i] = foreground[at + i].dry.right;
+      }
+      erbUnmask_[1 - voice].process(unmaskBg_[0].data(), unmaskBg_[1].data(), unmaskFg_[0].data(),
+          unmaskFg_[1].data(), count, amount);
+      for (int i = 0; i < count; ++i) background[at + i].dry = {unmaskBg_[0][i], unmaskBg_[1][i]};
+    }
+  }
+}
+
 void Renderer::mixVc108Returns(int64_t frame, int frames) {
+  unmaskForegroundVocal(frame, frames);
   double beat = vc108BeatSec_;
   float downbeat = 0;
   // A low-pass on A under a high-pass on B is one crossover split between two decks: together they carry the

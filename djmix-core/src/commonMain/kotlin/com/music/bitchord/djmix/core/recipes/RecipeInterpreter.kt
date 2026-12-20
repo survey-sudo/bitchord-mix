@@ -57,6 +57,7 @@ import com.music.bitchord.djmix.core.contracts.Vc108FilterMode
 import com.music.bitchord.djmix.core.contracts.Vc108RackConfig
 import com.music.bitchord.djmix.core.contracts.Vc108TempoRamp
 import com.music.bitchord.djmix.core.contracts.Vc105RackConfig
+import com.music.bitchord.djmix.core.contracts.VocalForegroundSpan
 import com.music.bitchord.djmix.core.contracts.WaypointV2
 import com.music.bitchord.djmix.core.planner.CamelotKey
 import com.music.bitchord.djmix.core.planner.CamelotMode
@@ -78,6 +79,23 @@ import kotlin.math.sin
 private const val ENERGY_ATTACK_SEC = 0.120
 private const val ENERGY_RELEASE_SEC = 0.200
 private val CATALOG_DROP_IDS = setOf("C7", "C8", "F10", "F11")
+
+// The unmasker cuts at most 6 dB in a band; .6 of that clears a voice without hollowing the other song out.
+private const val VOCAL_FOREGROUND_AMOUNT = .6f
+private const val VOCAL_FOREGROUND_RAMP_SEC = .300
+
+internal fun vocalForegroundLane(spans: List<VocalForegroundSpan>, deck: DeckTarget, releaseSec: Double): Vc109AutomationLane? {
+    val times = mutableListOf(0.0)
+    val values = mutableListOf(0f)
+    for (span in spans.filter { it.deck == deck }.sortedBy { it.startMs }) {
+        val start = maxOf(span.startMs / 1000.0, times.last() + .001)
+        val end = minOf(span.endMs / 1000.0, releaseSec)
+        if (end - start <= 2 * VOCAL_FOREGROUND_RAMP_SEC) continue
+        times += listOf(start, start + VOCAL_FOREGROUND_RAMP_SEC, end - VOCAL_FOREGROUND_RAMP_SEC, end)
+        values += listOf(0f, VOCAL_FOREGROUND_AMOUNT, VOCAL_FOREGROUND_AMOUNT, 0f)
+    }
+    return if (times.size == 1) null else Vc109AutomationLane(Vc109LaneKind.VOCAL_FOREGROUND, times, values)
+}
 
 internal fun energyGainLane(points: List<EnergyGainPoint>, handoverSec: Double): Vc109AutomationLane? {
     if (points.isEmpty() || !handoverSec.isFinite() || handoverSec <= 0.0) return null
@@ -914,7 +932,8 @@ object RecipeInterpreter {
                 riserImpactEnabled = tension,
                 riserImpactFrame = if (tension) frame(swapSec) else -1,
                 lanes = curves?.rackLanes(DeckTarget.OUT).orEmpty() +
-                    listOfNotNull(energyGainLane(move.energyGain, geometry.handoverMixSec)),
+                    listOfNotNull(energyGainLane(move.energyGain, geometry.handoverMixSec),
+                        vocalForegroundLane(move.vocalForeground, DeckTarget.OUT, releaseSec)),
             ),
             incoming = Vc108DeckConfig(tempoRamp = incomingRamp, vocalMatchDb = move.incomingVocalMatchDb,
                 filterMode = if (curves?.longSweep == true || curves?.grooveDry == true || curves?.harmonicRiser == true) Vc108FilterMode.HPF
@@ -929,7 +948,8 @@ object RecipeInterpreter {
                 muffleWarmth = if (muffle) 1f else 0f,
                 hallSend = if ((curves?.incomingHallReturn ?: 0f) > 0f) 1f else 0f,
                 hallReturn = (curves?.incomingHallReturn ?: 0f) * wetGain,
-                lanes = curves?.rackLanes(DeckTarget.IN).orEmpty(),
+                lanes = curves?.rackLanes(DeckTarget.IN).orEmpty() +
+                    listOfNotNull(vocalForegroundLane(move.vocalForeground, DeckTarget.IN, releaseSec)),
                 pitchSemitones = if (move.family == DjArchetypeFamily.TEMPO_BRIDGE) 0f else plan.incomingPitchSemitones.coerceIn(-2, 2).toFloat()),
         )
     }

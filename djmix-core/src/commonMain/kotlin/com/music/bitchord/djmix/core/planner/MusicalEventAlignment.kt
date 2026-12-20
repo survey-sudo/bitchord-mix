@@ -3,10 +3,12 @@ package com.music.bitchord.djmix.core.planner
 import com.music.bitchord.djmix.core.contracts.DeckRenderSetupV1
 import com.music.bitchord.djmix.core.contracts.BlendTempoClock
 import com.music.bitchord.djmix.core.contracts.AcousticProbeSource
+import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.DjTechnique
 import com.music.bitchord.djmix.core.contracts.RenderGeometryV1
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
+import com.music.bitchord.djmix.core.contracts.VocalForegroundSpan
 import kotlin.math.abs
 
 /** Source identity of the audible swap, independent of the outgoing wall-clock origin. */
@@ -18,6 +20,11 @@ object MusicalEventAlignment {
      * auto-trim applied. Positive when a mellow A meets a loud B arrival.
      */
     const val ARRIVAL_LIFT_DB = "arrivalLiftDb"
+    private const val VOCAL_STEP_MS = 250L
+    private const val VOCAL_WINDOW_MS = 1_000L
+    private const val MIN_FOREGROUND_MS = 1_000L
+    private const val SUNG = .50f
+    private const val UNSUNG = .25f
     private const val MAX_EVENT_ERROR_MS = 15.0
     private const val EVENT_SNAP_MS = 40.0
     /** Below [MAX_EVENT_ERROR_MS] so frame rounding in the built geometry cannot cross it. */
@@ -77,11 +84,43 @@ object MusicalEventAlignment {
         }
         val outEvent = event(out, plan.outgoingRhythmAt(strike), plan.choreography?.outgoingLoopStartSec != null)
         val inEvent = event(incoming, plan.incomingAt(strike), plan.choreography?.incomingLoopStartSec != null)
-        return plan.copy(recipeParams = plan.recipeParams + listOfNotNull(
+        return plan.copy(choreography = plan.choreography?.copy(vocalForeground = vocalForeground(plan, out, incoming)),
+            recipeParams = plan.recipeParams + listOfNotNull(
             OUT_SOURCE_MS to outEvent,
             IN_SOURCE_MS to inEvent,
             arrivalLiftDb(plan, out, incoming, outEvent, inEvent)?.let { ARRIVAL_LIFT_DB to it },
         ))
+    }
+
+    /** Stretches of the overlap where only one of the songs is singing, from the measured vocal curves. */
+    internal fun vocalForeground(plan: TransitionPlanV1, out: TrackAnalysisV3, incoming: TrackAnalysisV3): List<VocalForegroundSpan> {
+        val move = plan.choreography ?: return emptyList()
+        // A looped or muted voice is not where the straight source clock says it is.
+        val outUntil = listOfNotNull(move.outgoingLoopStartMixSec?.times(1000)?.toLong(), move.outgoingVocalMuteMs,
+            move.vocalFinishOffsetMs, plan.overlapDurationMs).min()
+        val inFrom = maxOf(move.incomingVocalDelayMs, move.incomingLoopReleaseMixSec?.times(1000)?.toLong() ?: 0L)
+        fun owner(ms: Long): DeckTarget? {
+            fun presence(track: TrackAnalysisV3, at: Long) =
+                TrackSignalOps.meanVocalInWindow(track, at - VOCAL_WINDOW_MS / 2, at + VOCAL_WINDOW_MS / 2)
+            val a = if (ms < outUntil) presence(out, plan.outgoingAt(ms.toDouble())) ?: return null else 0f
+            val b = if (ms >= inFrom) presence(incoming, plan.incomingAt(ms.toDouble())) ?: return null else 0f
+            return when {
+                a >= SUNG && b < UNSUNG -> DeckTarget.OUT
+                b >= SUNG && a < UNSUNG -> DeckTarget.IN
+                else -> null
+            }
+        }
+        return buildList {
+            var deck: DeckTarget? = null
+            var start = 0L
+            for (ms in 0L..plan.overlapDurationMs step VOCAL_STEP_MS) {
+                val now = if (ms + VOCAL_STEP_MS > plan.overlapDurationMs) null else owner(ms)
+                if (now == deck) continue
+                deck?.let { if (ms - start >= MIN_FOREGROUND_MS) add(VocalForegroundSpan(it, start, ms)) }
+                deck = now
+                start = ms
+            }
+        }
     }
 
     data class Report(
