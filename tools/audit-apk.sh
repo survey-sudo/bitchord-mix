@@ -244,15 +244,16 @@ else
   bad "libonnxruntime4j_jni.so MISSING (the Java API cannot load without it)"
 fi
 
-# No vendor NPU runtime in the shipped APK, at any ABI. Matched broadly on purpose:
-# QNN (libQnnHtp*, libQnnSystem, the Hexagon skels), the Qualcomm DSP RPC bridge, and
-# SNPE/HTA would each mean a vendor inference stack slipped back in.
-qnn_libs=$(printf '%s\n' "$listing" | grep -iE '^[[:space:]]*[0-9]+[[:space:]].*/lib(qnn|snpe|hta|cdsprpc|adsprpc|dsp)[^/]*\.so$')
+# No accelerator runtime in the shipped APK, at any ABI. Matched broadly on purpose:
+# QNN (libQnnHtp*, libQnnSystem, the Hexagon skels), the ONNX Runtime QNN provider,
+# NNAPI (libneuralnetworks*), the Qualcomm DSP RPC bridge, and SNPE/HTA would each
+# mean an accelerator inference stack slipped back in.
+qnn_libs=$(printf '%s\n' "$listing" | grep -iE '^[[:space:]]*[0-9]+[[:space:]].*/lib(qnn|neuralnetworks|onnxruntime_providers_qnn|snpe|hta|cdsprpc|adsprpc|dsp)[^/]*\.so$')
 if [ -n "$qnn_libs" ]; then
-  bad "vendor NPU .so files still under lib/:"
+  bad "accelerator/vendor NPU .so files still under lib/:"
   printf '%s\n' "$qnn_libs" | sed 's/^/        /'
 else
-  ok "zero QNN/vendor NPU .so files under lib/"
+  ok "zero QNN/NNAPI/vendor accelerator .so files under lib/"
 fi
 
 libs=$(printf '%s\n' "$listing" | grep -oE 'libbitchord_[a-z_]*\.so' | sort -u)

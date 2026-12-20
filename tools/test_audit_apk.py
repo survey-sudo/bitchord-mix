@@ -28,7 +28,7 @@ def elf64(alignments: list[int]) -> bytes:
     return bytes(header)
 
 
-def make_zip(path: Path, payload: bytes) -> None:
+def make_zip(path: Path, payload: bytes, extra_libs: tuple[str, ...] = ()) -> None:
     with zipfile.ZipFile(path, "w") as archive:
         archive.writestr("lib/arm64-v8a/libonnxruntime.so", payload + b"x" * (34208672 - len(payload)))
         jni_payload = (payload + b"\0" * max(0, 92064 - len(payload))) if payload.startswith(b"\x7fELF") else b"j" * 92064
@@ -43,6 +43,8 @@ def make_zip(path: Path, payload: bytes) -> None:
             "vocal",
         ):
             archive.writestr(f"lib/arm64-v8a/libbitchord_{name}.so", payload)
+        for lib in extra_libs:
+            archive.writestr(lib, payload)
         archive.writestr("assets/nirovi_int8.ort", b"n" * 7948784, compress_type=zipfile.ZIP_DEFLATED)
         archive.writestr("assets/syvenu.ort", b"s" * 2349304, compress_type=zipfile.ZIP_DEFLATED)
         archive.writestr("assets/sections_int8.ort", b"p" * 3357712, compress_type=zipfile.ZIP_DEFLATED)
@@ -51,9 +53,16 @@ def make_zip(path: Path, payload: bytes) -> None:
             archive.writestr(f"assets/recipes/r{index:02d}.json", b"{}")
 
 
-def run_case(temp: Path, name: str, payload: bytes, readelf_output: str | None, force_python: bool) -> int:
+def run_case(
+    temp: Path,
+    name: str,
+    payload: bytes,
+    readelf_output: str | None,
+    force_python: bool,
+    extra_libs: tuple[str, ...] = (),
+) -> int:
     apk = temp / f"{name}.apk"
-    make_zip(apk, payload)
+    make_zip(apk, payload, extra_libs)
     fake_bin = temp / f"bin-{name}"
     fake_bin.mkdir()
     if readelf_output is not None:
@@ -125,7 +134,19 @@ def main() -> None:
                     )
                 got = run_case(temp, f"{name}-{'py' if force_python else 'tool'}", payload, readelf_output, force_python)
                 assert got == expected, f"{name} force_python={force_python}: expected {expected}, got {got}"
-    print("ok: audit-apk ELF alignment fixtures (10/10)")
+        got = run_case(
+            temp,
+            "accelerator-lib",
+            elf64([0x4000, 0x8000]),
+            None,
+            True,
+            extra_libs=(
+                "lib/arm64-v8a/libneuralnetworks.so",
+                "lib/arm64-v8a/libonnxruntime_providers_qnn.so",
+            ),
+        )
+        assert got == 1, f"accelerator-lib: expected 1, got {got}"
+    print("ok: audit-apk ELF alignment and accelerator fixtures (11/11)")
 
 
 if __name__ == "__main__":

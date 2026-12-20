@@ -4,12 +4,10 @@ import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtException
 import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
-import ai.onnxruntime.providers.NNAPIFlags
 import java.io.File
 import java.lang.ref.ReferenceQueue
 import java.lang.ref.WeakReference
 import java.util.Collections
-import java.util.EnumSet
 import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -19,9 +17,9 @@ import kotlinx.coroutines.CancellationException
  * Session factory using the official ONNX Runtime Java interfaces:
  * https://onnxruntime.ai/docs/api/java/ai/onnxruntime/OrtSession.SessionOptions.html
  *
- * Android analysis models can use the NNAPI delegate with CPU fallback. The dormant QNN
- * signatures remain for compatibility, not as an alternative way around the release gate.
- * Session creation belongs on the analysis/preparation worker, never on the audio thread.
+ * Android analysis models run on the CPU execution provider (optionally with XNNPACK). The
+ * dormant QNN signatures remain for compatibility, not as an alternative way around the release
+ * gate. Session creation belongs on the analysis/preparation worker, never on the audio thread.
  */
 object NpuSession {
     /**
@@ -44,33 +42,16 @@ object NpuSession {
         vmName?.contains("art", ignoreCase = true) == true ||
         vendor?.contains("android", ignoreCase = true) == true
 
-    /**
-     * NNAPI is dormant by default: models.json pins the verified beat/vocal models to
-     * `"backends": ["cpu-ort"]`. Only an explicit opt-in re-enables the legacy eligibility
-     * check, and even then it is limited to non-recurrent models on an Android runtime.
-     */
-    internal fun isNnapiEligible(
-        modelPath: String,
-        androidRuntime: Boolean = isAndroidRuntime(),
-        allowUnverifiedNnapi: Boolean = false,
-    ): Boolean {
-        if (!allowUnverifiedNnapi) return false
-        if (!androidRuntime) return false
-        val fileName = File(modelPath).name
-        return fileName.isNotBlank() && !NpuRuntime.isCpuOnlyModel(fileName)
-    }
-
     /** The EP and threading a given model resolves to, before any session is opened. */
     internal data class ExecutionPlan(
-        val useNnapi: Boolean,
         val threads: Int,
         val description: String,
         /** Value the caller asked for, before any cap or verified-model override. */
         val requestedThreads: Int = threads,
         /** Value actually applied to the session. May be lower than [requestedThreads]. */
         val effectiveThreads: Int = threads,
-        /** CPU, NNAPI, or a runtime-verified GPU execution provider. */
-        val executionProvider: String = if (useNnapi) "NNAPI" else "CPU",
+        /** CPU (with or without XNNPACK) or a runtime-verified GPU execution provider. */
+        val executionProvider: String = "CPU",
     )
 
     /** Single source of truth for execution-plan selection, so open() and diagnostics agree. */
@@ -78,20 +59,8 @@ object NpuSession {
         modelPath: String,
         requestedThreads: Int,
         androidRuntime: Boolean = isAndroidRuntime(),
-        allowUnverifiedNnapi: Boolean = false,
     ): ExecutionPlan {
         val asked = requestedThreads
-        if (isNnapiEligible(modelPath, androidRuntime, allowUnverifiedNnapi)) {
-            val effective = requestedThreads.coerceIn(1, 4)
-            return ExecutionPlan(
-                useNnapi = true,
-                threads = effective,
-                description = "NNAPI (Android NPU/DSP delegate; FP16)",
-                requestedThreads = asked,
-                effectiveThreads = effective,
-                executionProvider = "NNAPI",
-            )
-        }
         val fileName = File(modelPath).name
         val capped = requestedThreads.coerceIn(1, 4)
         val provider = cpuProviderLabel(useXnnpackFor(fileName))
@@ -99,7 +68,6 @@ object NpuSession {
         // The old hard cap of 2 assumed ~50 ms; on a Helio G99 each model is ~1.3–1.5 s.
         if (VERIFIED_CPU_MODELS.any { it.equals(fileName, ignoreCase = true) }) {
             return ExecutionPlan(
-                useNnapi = false,
                 threads = capped,
                 description = "$provider (ORT ${capped}T; verified)",
                 requestedThreads = asked,
@@ -109,7 +77,6 @@ object NpuSession {
         }
         if (NpuRuntime.isCpuOnlyModel(fileName)) {
             return ExecutionPlan(
-                useNnapi = false,
                 threads = capped,
                 description = "$provider (recurrent/LSTM model)",
                 requestedThreads = asked,
@@ -119,7 +86,6 @@ object NpuSession {
         }
         if (androidRuntime) {
             return ExecutionPlan(
-                useNnapi = false,
                 threads = capped,
                 description = "$provider (ORT ${capped}T; verified)",
                 requestedThreads = asked,
@@ -128,7 +94,6 @@ object NpuSession {
             )
         }
         return ExecutionPlan(
-            useNnapi = false,
             threads = capped,
             description = "$provider (non-Android JVM)",
             requestedThreads = asked,
@@ -235,28 +200,17 @@ object NpuSession {
         cacheDir: File?,
         socModel: String? = null,
         acceptsFixedShape: Boolean = false,
-        allowUnverifiedNnapi: Boolean = false,
         legacyVocalOk: Boolean = false,
     ): OrtSession {
         val fileName = File(modelPath).name
         if (!legacyVocalOk && AutomixV2Stems.legacyVocalSuppressed && isLegacyVocalModel(fileName)) {
             throw IllegalStateException("vocals_umxhq suppressed; SCNet is the resolved stem model")
         }
-        val plan = resolveExecutionPlan(modelPath, threads, allowUnverifiedNnapi = allowUnverifiedNnapi)
+        val plan = resolveExecutionPlan(modelPath, threads)
         val useXnnpack = useXnnpackFor(fileName)
-        val (session, description) = if (plan.useNnapi) {
-            try {
-                openNnapi(modelPath, plan.threads) to plan.description
-            } catch (failure: Throwable) {
-                if (failure is CancellationException) throw failure
-                warnSafely("BitChordNPU NNAPI open failed for $fileName; falling back to CPU", failure)
-                val opened = openCpuResolved(modelPath, plan.threads, useXnnpack)
-                opened.session to "${opened.providerLabel} (NNAPI fallback: ${failure.javaClass.simpleName})"
-            }
-        } else {
-            val opened = openCpuResolved(modelPath, plan.threads, useXnnpack)
-            opened.session to opened.providerLabel
-        }
+        val opened = openCpuResolved(modelPath, plan.threads, useXnnpack)
+        val session = opened.session
+        val description = opened.providerLabel
         sessionEp[session] = description
         lastByModel[fileName] = describePlan(plan).let { honest ->
             if (plan.requestedThreads == plan.effectiveThreads) description else "$description; $honest"
@@ -271,31 +225,7 @@ object NpuSession {
         return session
     }
 
-    fun openNnapi(modelPath: String, threads: Int): OrtSession {
-        val options = OrtSession.SessionOptions()
-        try {
-            options.setIntraOpNumThreads(threads.coerceIn(1, 4))
-            options.setInterOpNumThreads(1)
-            options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            options.setCPUArenaAllocator(true)
-            options.setMemoryPatternOptimization(true)
-            try {
-                options.addNnapi(EnumSet.of(NNAPIFlags.USE_FP16))
-            } catch (unsupported: UnsupportedOperationException) {
-                options.addNnapi()
-            } catch (missing: NoSuchFieldError) {
-                options.addNnapi()
-            }
-            val session = OrtEnvironment.getEnvironment().createSession(modelPath, options)
-            retainOptions(session, options)
-            return session
-        } catch (failure: Throwable) {
-            runCatching { options.close() }
-            throw failure
-        }
-    }
-
-    /** One CPU EP, up to four intra-op workers, one inter-op worker, no NNAPI/delegate. */
+    /** One CPU EP, up to four intra-op workers, one inter-op worker. */
     fun openCpu(modelPath: String, threads: Int): OrtSession =
         openCpuResolved(modelPath, threads, useXnnpack = false).session
 
