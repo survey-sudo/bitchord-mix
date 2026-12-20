@@ -55,6 +55,35 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 
+/**
+ * Actual heard native execution receipt captured from `MixTimeline`, `present()`, and `cross()`.
+ * Frame coordinates are on the continuous 48 kHz engine clock.
+ */
+data class EngineMixReceipt(
+    val planId: String,
+    val generation: Long,
+    val outcome: String,
+    val safetyNet: Boolean,
+    val originFrame: Long,
+    val firstInFrame: Long,
+    val takeoverFrame: Long,
+    val handoverFrame: Long,
+    val heardTakeoverFrame: Long? = null,
+    val plannedOverlapMs: Long = 0L,
+    val actualHeardOverlapMs: Long = computeActualHeardOverlapMs(firstInFrame, handoverFrame),
+) {
+    companion object {
+        private const val ENGINE_FRAMES_PER_MS = 48L
+
+        fun computeActualHeardOverlapMs(firstInFrame: Long, handoverFrame: Long): Long =
+            if (firstInFrame >= 0L && handoverFrame >= firstInFrame) {
+                (handoverFrame - firstInFrame) / ENGINE_FRAMES_PER_MS
+            } else {
+                0L
+            }
+    }
+}
+
 /** Detached history payload shared by the Android store adapter and deterministic integration tests. */
 data class TerminalTransitionRecord(
     val outId: String, val inId: String, val planId: String, val recipe: String, val level: String,
@@ -230,6 +259,7 @@ class MixExecutor(
     /** Bounded in-memory ring of recent app events (JSONL lines) for a flag bundle. */
     private val recentEvents = ArrayDeque<String>()
     private val completedMixes = LinkedHashSet<String>()
+    private val heardReceipts = LinkedHashMap<Pair<String, Long>, EngineMixReceipt>()
     private val implicitTasteTracker = ImplicitTasteTracker()
     private val workerJob: CompletableJob = SupervisorJob()
     private val tasteScope = CoroutineScope(workerJob + tasteCallbackDispatcher)
@@ -274,10 +304,29 @@ class MixExecutor(
         val record = TerminalTransitionRecord(
             outId = write.pair.outTrackId, inId = write.pair.inTrackId, planId = write.plan.planId,
             recipe = write.plan.recipeId, level = write.djLevel.name, path = write.path,
-            timingsJson = "{\"frozenExitMs\":${write.plan.frozenExitMs}," +
-                "\"frozenEntryMs\":${write.plan.frozenEntryMs},\"overlapDurationMs\":${write.plan.overlapDurationMs}," +
-                "\"barDurationMs\":${write.plan.barDurationMs},\"generation\":${write.generation}" +
-                (playerEpoch?.let { ",\"playerEpoch\":$it" } ?: "") + "}",
+            timingsJson = buildJsonObject {
+                put("frozenExitMs", write.plan.frozenExitMs)
+                put("frozenEntryMs", write.plan.frozenEntryMs)
+                put("overlapDurationMs", write.plan.overlapDurationMs)
+                put("barDurationMs", write.plan.barDurationMs)
+                put("generation", write.generation)
+                playerEpoch?.let { put("playerEpoch", it) }
+                write.receipt?.let { receipt ->
+                    put("heardReceipt", buildJsonObject {
+                        put("planId", receipt.planId)
+                        put("generation", receipt.generation)
+                        put("outcome", receipt.outcome)
+                        put("safetyNet", receipt.safetyNet)
+                        put("originFrame", receipt.originFrame)
+                        put("firstInFrame", receipt.firstInFrame)
+                        put("takeoverFrame", receipt.takeoverFrame)
+                        put("handoverFrame", receipt.handoverFrame)
+                        receipt.heardTakeoverFrame?.let { put("heardTakeoverFrame", it) }
+                        put("plannedOverlapMs", receipt.plannedOverlapMs)
+                        put("actualHeardOverlapMs", receipt.actualHeardOverlapMs)
+                    })
+                }
+            }.toString(),
             outcome = write.outcome, createdAtMs = write.createdAtMs,
         )
         val recordId = transitionRecorder?.invoke(record) ?: store?.recordTransition(
@@ -290,19 +339,27 @@ class MixExecutor(
         onTransitionRecorded?.invoke(ExplicitRatingIdentity(recordId, write.plan.planId, write.generation, write.plan.recipeId, retained?.genreClass))
     }
 
+    /** Returns the recorded heard execution receipt for `(planId, generation)`, if any. */
+    fun heardReceiptFor(planId: String, generation: Long): EngineMixReceipt? =
+        synchronized(lock) { heardReceipts[planId to generation] }
+
     /**
      * The continuous engine plays its mixes outside this machine, so none of them reached the history:
      * Settings -> History had no row to rate or flag. Records the mix the engine just handed over through
      * the same writer and rating binding as this machine's own terminal mixes (path ENGINE).
      */
-    fun recordEngineMix(plan: TransitionPlanV1, outcome: String = "DONE") {
+    fun recordEngineMix(plan: TransitionPlanV1, outcome: String = "DONE", receipt: EngineMixReceipt? = null) {
         synchronized(lock) {
             if (closed) return
             if (!completedMixes.add("${plan.planId}:${plan.generation}")) return
             while (completedMixes.size > TERMINAL_DEDUPE_LIMIT) completedMixes.remove(completedMixes.first())
+            if (receipt != null) {
+                heardReceipts[plan.planId to plan.generation] = receipt
+                while (heardReceipts.size > TERMINAL_DEDUPE_LIMIT) heardReceipts.remove(heardReceipts.keys.first())
+            }
         }
         val write = TerminalWrite(plan, PairKey(plan.outTrackId, plan.inTrackId), plan.djLevel, plan.generation,
-            outcome, "ENGINE", clockMs())
+            outcome, "ENGINE", clockMs(), receipt = receipt)
         pendingTerminalWrites.incrementAndGet()
         if (terminalWrites.trySend(write).isFailure) {
             pendingTerminalWrites.decrementAndGet()
@@ -1191,6 +1248,7 @@ class MixExecutor(
         val outcome: String,
         val path: String,
         val createdAtMs: Long,
+        val receipt: EngineMixReceipt? = null,
     )
 }
 

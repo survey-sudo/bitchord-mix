@@ -1542,7 +1542,12 @@ class CrossfadeController(
     // FORK-HOOK(mix-inspector): the controller accepts only the exact preparation currently shown.
     private fun installMixInspectorFeed() {
         MixInspectorFeed.setMixNowAction(MixInspectorRemixAction { key ->
-            key == MixInspectorFeed.state.value?.key && pairPreparer?.mixNow(active().currentPosition) == true
+            // While the engine owns playback the ExoPlayer here is emptied (position 0) and the
+            // preparer's legacy session is not what plays: no engine-wired Mix Now exists, so
+            // refuse truthfully rather than act on a stale clock.
+            key == MixInspectorFeed.state.value?.key &&
+                legacyInspectorPositionMs(engineOwnsPlayback = enginePlayer() != null) { active().currentPosition }
+                    ?.let { positionMs -> pairPreparer?.mixNow(positionMs) } == true
         })
         MixInspectorFeed.setRemixAction(
             MixInspectorRemixAction { key: MixInspectorKey ->
@@ -2165,6 +2170,9 @@ class CrossfadeController(
     fun triggerRemixPrep() = prepCoordinator.triggerRemixPrep()
 
     fun remixCurrentTransition(): Boolean {
+        // Same as Mix Now: the engine has no remix handler, and the legacy preparer's state and
+        // the emptied ExoPlayer's clock are not the live transition. Never act on them.
+        if (enginePlayer() != null) return false
         val blocked = phase == Phase.ARMING || phase == Phase.FADING || phase == Phase.LOOP_ARMING ||
             phase == Phase.LOOP_RUNNING || phase == Phase.TAIL || phase == Phase.BAILING
         val player = runCatching { active() }.getOrNull()
@@ -2475,3 +2483,11 @@ internal fun closeLoopRendererLater(scope: CoroutineScope, delayMs: Long, render
         renderer.close()
     }
 }
+
+/**
+ * The clock the legacy (preparer-session) Mix Now / Remix may use, or null when it must not act.
+ * While the continuous engine owns playback the legacy ExoPlayer is emptied and reads 0 ms; the
+ * [activePositionMs] read is never even made then.
+ */
+internal inline fun legacyInspectorPositionMs(engineOwnsPlayback: Boolean, activePositionMs: () -> Long): Long? =
+    if (engineOwnsPlayback) null else activePositionMs()

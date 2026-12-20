@@ -2122,11 +2122,22 @@ class PairPreparer(
         publishInspectorSnapshot(pair.copy(state = PrepState.ARMED))
     }
 
+    private val heardReceipts = LinkedHashMap<Pair<String, Long>, EngineMixReceipt>()
+
+    internal fun heardReceiptFor(planId: String, generation: Long): EngineMixReceipt? =
+        synchronized(heardReceipts) { heardReceipts[planId to generation] }
+
     /** The engine reached the handover (or fell back after arming): the retained mix becomes the last completed one. */
-    internal fun completeEngineMix(plan: TransitionPlanV1, outcome: String = "DONE") {
+    internal fun completeEngineMix(plan: TransitionPlanV1, outcome: String = "DONE", receipt: EngineMixReceipt? = null) {
         if (released) return
+        if (receipt != null) {
+            synchronized(heardReceipts) {
+                heardReceipts[plan.planId to plan.generation] = receipt
+                while (heardReceipts.size > 64) heardReceipts.remove(heardReceipts.keys.first())
+            }
+        }
         retainedMixOwner?.completeRetainedMix(plan.planId, plan.generation, playerEpoch = retainedPlayerEpoch)
-        mixExecutor?.recordEngineMix(plan, outcome = outcome)
+        mixExecutor?.recordEngineMix(plan, outcome = outcome, receipt = receipt)
     }
 
     private fun abandonPreparation(

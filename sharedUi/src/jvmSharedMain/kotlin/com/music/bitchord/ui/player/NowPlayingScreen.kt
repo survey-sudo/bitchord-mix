@@ -1899,8 +1899,17 @@ fun NowPlayingScreen(
     // The scrubber's two halves, shared by both layouts so a drop point is held
     // the same way in each — see [PlayerScrub.pendingSeek].
     val scrubControlsLocked = rememberUpdatedState(controlsLocked)
+    // Touching or dragging the bar is only a preview of a seek: it must not cancel a mix's
+    // cover dissolve, because the drag can still be held or abandoned. The visual cancel is
+    // announced when the seek actually commits (see onScrubFinished).
+    val scrubIntent = remember {
+        ScrubSeekIntent(
+            controlsLocked = { scrubControlsLocked.value },
+            announceSeek = { PlayerPlatform.host.onAutoMixScrubIntent() },
+        )
+    }
     val onScrub: (Float) -> Unit = { fraction ->
-        if (!scrubControlsLocked.value) PlayerPlatform.host.onAutoMixScrubIntent()
+        scrubIntent.onDrag()
         scrub.drag(fraction)
     }
     val onScrubFinished: () -> Unit = {
@@ -1908,6 +1917,8 @@ fun NowPlayingScreen(
         // into a rattle, and the beat that matters is the one that says where
         // the playhead landed.
         haptics.play(Haptic.Select)
+        // The seek is committing now: tell the mix visuals just ahead of the transport command.
+        scrubIntent.onCommit()
         scrub.release(onSeekFraction)
     }
     val onVolumeChange: (Float) -> Unit = volume::drag
@@ -4830,4 +4841,22 @@ private suspend fun AwaitPointerEventScope.dragQueueIn(
     }
     onHold(false)
     onSettle(open)
+}
+
+/**
+ * When the seek bar tells the platform that a seek is happening (so an AutoMix cover dissolve
+ * can drop its incoming layer). Dragging or holding the bar says nothing: only a commit does,
+ * and only while the transport controls are not locked.
+ */
+class ScrubSeekIntent(
+    private val controlsLocked: () -> Boolean,
+    private val announceSeek: () -> Unit,
+) {
+    /** A drag is a preview; it never reaches the platform. */
+    fun onDrag() = Unit
+
+    /** The scrubber was released and the seek is being dispatched. */
+    fun onCommit() {
+        if (!controlsLocked()) announceSeek()
+    }
 }

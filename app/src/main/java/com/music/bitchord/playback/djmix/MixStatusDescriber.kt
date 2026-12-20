@@ -197,6 +197,9 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
         // (or its waiting/preparing state), never falling through to stale legacy executor/classic state.
         if (player is EnginePlayer) {
             player.upcomingMix?.let { return engineStatus(player, it, outBpm, inBpm, tempoMatchPct) }
+            // The safety-net fade has no planned mix, but the pill already says "Mixing" for it:
+            // never describe the same moment as "Waiting".
+            engineSafetyNetStatus(player.automixScreen, tempoMatchPct)?.let { return it }
             return engineWaitingStatus(player, item, next, tempoMatchPct)
         }
         val liveSession = host.loopSession?.takeIf { it.outPort?.tookOver == true }
@@ -663,6 +666,33 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
             host.tracks.outgoingMidDb(0f)
         }
     }
+}
+
+/**
+ * The status for the engine's safety-net fade (a plain crossfade with no [TransitionPlanV1]): non-null
+ * only while that fade is being heard or has just landed, so the line agrees with the pill's "Mixing".
+ * A countdown-phase safety net, an ended one, or a planned mix returns null.
+ */
+internal fun engineSafetyNetStatus(
+    screen: com.music.bitchord.playback.engine.AutomixScreenState?,
+    tempoPct: Float = 0f,
+): AutomixStatus? {
+    val fade = screen?.takeIf {
+        it.safetyNet && (it.phase == com.music.bitchord.playback.engine.AutomixScreenState.Phase.MIXING ||
+            it.phase == com.music.bitchord.playback.engine.AutomixScreenState.Phase.LANDED)
+    } ?: return null
+    return truthfulAutomixStatus(
+        headline = "Crossfading",
+        detail = "Simple crossfade",
+        style = "crossfade",
+        progress = 1f,
+        state = "mixing",
+        planType = "Crossfade",
+        tempoPct = tempoPct,
+        rung = "Crossfade",
+        honestMove = "Crossfade",
+        technicalDetail = "engine:safetyNet:${fade.phase.name}",
+    )
 }
 
 internal fun truthfulAutomixStatus(

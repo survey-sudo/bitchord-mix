@@ -5540,6 +5540,16 @@ class PlaybackService : MediaLibraryService() {
         // it here so consumed USER_QUEUE rows cannot be replayed by repeat-all.
         QueueCoordinator.consumePlayedUserQueue(incoming)
 
+        // A blended legacy advance never reaches onMediaItemTransition, the only other place the engine
+        // is offered a boundary: without this, one AutoMix off/on yield (or any earlier refusal) leaves
+        // every later transition on the legacy executor for good. The same verdict as at any boundary
+        // decides, and it is final-refused over audible playback (`exo_audible` past the startup grace)
+        // so an already-sounding track is never stopped or restarted here; a legacy phase still winding
+        // down is retried for a short window. Entry honours the item's current position.
+        if (engine == null && !returningToExo) {
+            incoming.currentMediaItem?.let { enterEngineAtBoundary(incoming, it) }
+        }
+
         // A crossfade starts the incoming item on the player that was idle, so
         // it never delivers onMediaItemTransition to playbackListener. Keep
         // AutoPlay's refill on the same track-change path as the ordinary

@@ -1,5 +1,6 @@
 package com.music.bitchord.playback.djmix.diagnostics
 
+import com.music.bitchord.playback.djmix.EngineMixReceipt
 import com.music.bitchord.playback.djmix.compact
 import com.music.bitchord.djmix.core.contracts.DeckRenderSetupV1
 import com.music.bitchord.djmix.core.contracts.DeckTarget
@@ -53,6 +54,8 @@ object MixFlagSummary {
         /** `AutomixTelemetry` JSONL lines: mix.fire, mix.classic.reason, mix.watchdog, mix.complete. */
         val automixEvents: List<String> = emptyList(),
         val meter: List<OutputMeter.Row> = emptyList(),
+        /** Actual heard native execution receipt from `EnginePlayer`, when available. */
+        val heardReceipt: EngineMixReceipt? = null,
     )
 
     /** One lane evaluated around the strike. */
@@ -144,6 +147,7 @@ object MixFlagSummary {
         val exec = Execution.from(input, plan)
         appendLine()
         appendLine("EXECUTION route=${exec.route}" + if (exec.reasons.isNotEmpty()) " | why: ${exec.reasons.joinToString("; ")}" else "")
+        exec.heardLine?.let(::appendLine)
         exec.lines.forEach(::appendLine)
 
         val script = input.script
@@ -330,6 +334,7 @@ object MixFlagSummary {
         val route: String,
         val reasons: List<String>,
         val lines: List<String>,
+        val heardLine: String?,
         val fireTs: Long?,
         val fireActualStartMs: Long?,
     ) {
@@ -358,6 +363,13 @@ object MixFlagSummary {
                 // The continuous engine logs its own route: the script it started (with its ladder step)
                 // and any return to ExoPlayer. Its start stands in for mix.fire on the meter's clock.
                 val engineStarts = events.filter { it.name == "engine.script_started" }
+                val engineFallbacks = events.filter {
+                    it.name == "engine.fallback_armed" || it.name == "engine.fallback_started" ||
+                        it.name == "engine.fallback_refused" || it.name == "engine.fallback_skipped"
+                }
+                val engineBoundaries = events.filter {
+                    it.name == "engine.handover" || it.name == "engine.gapless_boundary" || it.name == "engine.gapless_ready"
+                }
                 val engineMissed = events.filter { it.name == "engine.engine_attempt_missed" || it.name == "engine.tape_starved" }
                 val classicReasons = events.filter { it.name == "mix.classic.reason" }
                 val floorReasons = events.filter { it.name == "mix.floor.reason" }
@@ -381,9 +393,31 @@ object MixFlagSummary {
                         e.fields["reason"]?.takeIf { it.isNotBlank() && it != "null" }?.let { reasons += "complete: $it" }
                 }
                 engineMissed.forEach { e -> reasons += "engine: ${e.name.removePrefix("engine.")} ${e.fields["detail"].orEmpty()}".trim() }
+                engineFallbacks.forEach { e ->
+                    if (e.name == "engine.fallback_started") reasons += "engine: fallback_fade started"
+                    else if (e.name == "engine.fallback_refused" || e.name == "engine.fallback_skipped") {
+                        reasons += "engine: ${e.name.removePrefix("engine.")} ${e.fields["detail"].orEmpty()}".trim()
+                    }
+                }
+                engineBoundaries.forEach { e ->
+                    if (e.name == "engine.gapless_boundary") {
+                        val detail = e.fields["detail"].orEmpty()
+                        reasons += if (detail.contains("fallback_fade")) "engine: gapless_boundary fallback_fade" else "engine: gapless_boundary"
+                    }
+                }
+                val receipt = input.heardReceipt
                 val route = when {
                     engineStarts.isNotEmpty() && fires.isEmpty() && !classicFire ->
                         "ENGINE (${engineStarts.last().fields["step"] ?: "?"})"
+                    fires.isEmpty() && !classicFire &&
+                        (engineFallbacks.any { it.name == "engine.fallback_started" } ||
+                            receipt?.let { it.safetyNet || it.outcome == "FALLBACK" } == true) ->
+                        "ENGINE (FALLBACK)"
+                    fires.isEmpty() && !classicFire &&
+                        engineBoundaries.any { it.name == "engine.gapless_boundary" || it.name == "engine.gapless_ready" } ->
+                        "ENGINE (GAPLESS)"
+                    fires.isEmpty() && !classicFire && receipt != null ->
+                        "ENGINE (${receipt.outcome})"
                     nativeFire && !classicFire && (fires.any { it.fields["route"] == "FLOOR" } || plan.isFloor) -> "FLOOR"
                     failed.isNotEmpty() -> "FAILED"
                     watchdogs.isNotEmpty() -> "WATCHDOG" + if (nativeFire && !classicFire) "(native)" else if (classicFire) "(classic)" else ""
@@ -392,9 +426,27 @@ object MixFlagSummary {
                     classicFire -> "CLASSIC"
                     else -> "UNKNOWN (no mix.fire for this pair in the log)"
                 }
+                val heardLine = if (receipt != null) {
+                    val deltaMs = if (receipt.plannedOverlapMs > 0L) receipt.actualHeardOverlapMs - receipt.plannedOverlapMs else null
+                    val deltaText = deltaMs?.let { if (it >= 0L) "+${it}ms" else "${it}ms" } ?: "n/a"
+                    val heardTakeover = receipt.heardTakeoverFrame?.toString() ?: "none"
+                    "heard: outcome=${receipt.outcome} safetyNet=${receipt.safetyNet} origin=${receipt.originFrame} " +
+                        "firstIn=${receipt.firstInFrame} takeover=${receipt.takeoverFrame} heardTakeover=$heardTakeover " +
+                        "handover=${receipt.handoverFrame} overlap=${receipt.actualHeardOverlapMs}ms " +
+                        "(planned ${receipt.plannedOverlapMs}ms, delta $deltaText)"
+                } else {
+                    val observed = (engineBoundaries + engineFallbacks).lastOrNull {
+                        it.name == "engine.handover" || it.name == "engine.fallback_started" || it.name == "engine.gapless_boundary"
+                    }
+                    observed?.let { e ->
+                        val frame = e.fields["frame"] ?: "?"
+                        val detail = e.fields["detail"]?.takeIf { it.isNotBlank() } ?: "-"
+                        "heard: ev=${e.name} frame=$frame detail=$detail (planned overlap ${plan.overlapDurationMs}ms)"
+                    }
+                }
                 val origin = events.firstOrNull()?.ts ?: 0L
                 val lines = ArrayList<String>()
-                for (e in (fires + engineStarts + engineMissed + classicReasons + floorReasons + watchdogs + completes).sortedBy { it.ts }.take(8)) {
+                for (e in (fires + engineStarts + engineFallbacks + engineBoundaries + engineMissed + classicReasons + floorReasons + watchdogs + completes).sortedBy { it.ts }.take(8)) {
                     lines += "  ${e.name} t+%.1fs ".format(Locale.US, (e.ts - origin) / 1000.0) + describe(e)
                 }
                 for (e in failed.take(3)) lines += "  v3 ${e.eventType.wireName} state=${e.state} reason=${e.reason ?: "-"} detail=${e.detail ?: "-"}"
@@ -403,9 +455,9 @@ object MixFlagSummary {
                 if (fire == null && engineStarts.isNotEmpty()) {
                     // The engine starts its script at the plan's exit; its log time leads the speaker by the
                     // output ring, so the landing estimate is coarser than a sink's mix.fire.
-                    return Execution(route, reasons.toList(), lines, engineStarts.last().ts, null)
+                    return Execution(route, reasons.toList(), lines, heardLine, engineStarts.last().ts, null)
                 }
-                return Execution(route, reasons.toList(), lines, fire?.ts, fire?.fields?.get("actualStartMs")?.toDoubleOrNull()?.toLong())
+                return Execution(route, reasons.toList(), lines, heardLine, fire?.ts, fire?.fields?.get("actualStartMs")?.toDoubleOrNull()?.toLong())
             }
 
             private fun describe(e: Event): String {

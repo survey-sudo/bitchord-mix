@@ -121,6 +121,13 @@ jobs:
                 -o /tmp/dj_fx_test
             /tmp/dj_fx_test
           fi
+          echo "--- loopmix 48 kHz probe-vs-playback parity ---"
+          g++ -std=c++20 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -pthread -I native -I native/third_party \
+              native/loopmix/loop_mix_renderer.cpp \
+              native/loopmix/continuous_engine.cpp \
+              native/loopmix/probe_playback_parity_test.cpp \
+              -o /tmp/probe_playback_parity_test
+          /tmp/probe_playback_parity_test
 
       # >>> AUTOMIX-V2(B): stem separation DSP self-test (Stream B owns this block)
       - name: Native stem DSP tests
@@ -189,6 +196,11 @@ jobs:
                native/loopmix/loop_mix_renderer.cpp native/loopmix/continuous_engine.cpp \
                native/loopmix/engine_stress_test.cpp -o /tmp/engine_stress_test_asan
            /tmp/engine_stress_test_asan 200
+           echo "--- loopmix 48 kHz probe-vs-playback parity (ASan/UBSan) ---"
+           g++ $CXXFLAGS -pthread -I native -I native/third_party \
+               native/loopmix/loop_mix_renderer.cpp native/loopmix/continuous_engine.cpp \
+               native/loopmix/probe_playback_parity_test.cpp -o /tmp/probe_playback_parity_test_asan
+           /tmp/probe_playback_parity_test_asan
 
       # B10/B13: fork hooks must survive merges; no allocation/logging on
       # the audio thread.
@@ -366,6 +378,13 @@ jobs:
                 -o /tmp/dj_fx_test
             /tmp/dj_fx_test
           fi
+          echo "--- loopmix 48 kHz probe-vs-playback parity ---"
+          g++ -std=c++20 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -pthread -I native -I native/third_party \
+              native/loopmix/loop_mix_renderer.cpp \
+              native/loopmix/continuous_engine.cpp \
+              native/loopmix/probe_playback_parity_test.cpp \
+              -o /tmp/probe_playback_parity_test
+          /tmp/probe_playback_parity_test
 
       - name: Free disk space
         run: |

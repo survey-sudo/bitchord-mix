@@ -72,6 +72,35 @@ internal class StableSessionPlayer<T : Player>(
     /** Resolve at the time of the command, never across a suspending handoff. */
     val currentDelegate: T? get() = if (released) null else delegate
 
+    /**
+     * One consistent reading of the active delegate: which item it is playing, where in it, how
+     * long it is and whether it is audible, all from a single [delegate] reference taken once.
+     * A UI that reads position from one place and the title/duration/lyrics from another can
+     * pair track B's playhead with track A's song across a handoff; every field here belongs to
+     * the same item. Read on the player's application thread (the main looper).
+     */
+    data class LiveSnapshot(
+        val mediaId: String?,
+        val queueEntryId: String?,
+        val positionMs: Long,
+        val durationMs: Long,
+        val isPlaying: Boolean,
+    )
+
+    /** @return the active delegate's item, position, duration and play state, or null once released. */
+    fun liveSnapshot(): LiveSnapshot? {
+        if (released) return null
+        val d = delegate
+        val item = d.currentMediaItem
+        return LiveSnapshot(
+            mediaId = item?.mediaId,
+            queueEntryId = item?.queueEntryId,
+            positionMs = d.currentPosition,
+            durationMs = d.duration,
+            isPlaying = d.isPlaying,
+        )
+    }
+
     private var contentPosition = LivePositionSupplier { delegate.currentPosition }
     private var pendingInternalPositionMs = C.TIME_UNSET
 

@@ -18,14 +18,17 @@ import androidx.media3.common.util.UnstableApi
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import com.music.bitchord.playback.AutomixTelemetry
+import com.music.bitchord.djmix.core.contracts.DjLevel as CoreDjLevel
 import com.music.bitchord.djmix.core.contracts.TelemetryEventType
 import com.music.bitchord.djmix.core.contracts.TerminalHandoffState
+import com.music.bitchord.djmix.core.contracts.TransitionGeometry
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.machine.MixMachine
 import com.music.bitchord.djmix.core.machine.MixMachine.EngineStep
 import com.music.bitchord.playback.CrossfadeController
 import com.music.bitchord.playback.DirectSourceGate
 import com.music.bitchord.playback.audio.DspChain
+import com.music.bitchord.playback.djmix.EngineMixReceipt
 import com.music.bitchord.playback.djmix.EngineSeekAssets
 import com.music.bitchord.playback.djmix.PreparedPair
 import com.music.bitchord.playback.djmix.PrepRequest
@@ -169,7 +172,11 @@ internal class EnginePlayer(
     private var positionEvent: Int? = null
     /** The ducking factor a "may duck" focus request asked for (1 = none); multiplies the listener's volume. */
     private var ducking = 1f
-    private val focus = EngineFocus(context, duck = { factor -> ducking = factor; output?.volume = gain * ducking }) { ready, reason ->
+    private val focus = EngineFocus(
+        context,
+        duck = { factor -> ducking = factor; output?.volume = gain * ducking },
+        onNoisy = { output?.tripNoisy() },
+    ) { ready, reason ->
         intentReason = reason
         play = ready
         syncPlay()
@@ -197,7 +204,10 @@ internal class EnginePlayer(
         dryVariant = false
         fading = false
         timeline = null
+        boundaryTimeline = null
+        boundaryWasFallbackFade = false
         presented = null
+        presentedHeardFrame = null
         shownScriptMs = -1L
         return maxOf(nextGeneration?.invoke() ?: 0L, generation + 1).also { generation = it }
     }
@@ -268,7 +278,8 @@ internal class EnginePlayer(
      */
     internal data class MixTimeline(val id: String, val generation: Long, val outId: String, val inId: String,
         val firstIn: Long, val takeover: Long, val outSilent: Long, val handover: Long,
-        val takeoverInSource: Long, val barMs: Long, val safetyNet: Boolean, val running: Boolean)
+        val takeoverInSource: Long, val barMs: Long, val safetyNet: Boolean, val running: Boolean,
+        val origin: Long = -1L)
     /** The timeline of the mix for the playing pair, or null. Main thread. */
     internal val mixTimeline: MixTimeline? get() = timeline?.takeIf { it.generation == generation }
     /** The engine frame the listener hears now, on [MixTimeline]'s axis; null without output. */
@@ -276,8 +287,13 @@ internal class EnginePlayer(
     /** What the screen shows of AutoMix right now; see [AutomixScreen]. Main thread. */
     internal val automixScreen: AutomixScreenState? get() = AutomixScreen.derive(mixTimeline, heardFrame)
     private var timeline: MixTimeline? = null
+    /** Snapshot of [timeline] captured when a boundary event arrives, before native liveMix resets to NONE. */
+    private var boundaryTimeline: MixTimeline? = null
+    private var boundaryWasFallbackFade = false
     /** B, shown as the current item from the mix's takeover until the engine's handover; see [present]. */
     private var presented: Entry? = null
+    /** Actual heard engine frame recorded when [present] ran; null if handover preceded presentation. */
+    private var presentedHeardFrame: Long? = null
     /** A left the queue while B, already shown by [present], was still taking over: the player then has no
      * item for the active deck, and [index] already names B. [cross] must land on B, not on the song after it. */
     private var pruned = false
@@ -644,6 +660,10 @@ internal class EnginePlayer(
         terminal = null
         boundary = null
         boundaryIn = null
+        boundaryTimeline = null
+        boundaryWasFallbackFade = false
+        presented = null
+        presentedHeardFrame = null
         staged.clear()
         committed = false
         pruned = false
@@ -1260,7 +1280,12 @@ internal class EnginePlayer(
                 stage()
             }
 
-            "HANDOVER", "GAPLESS_BOUNDARY", "QUEUE_ENDED" -> { boundary = v; boundaryIn = heardIn }
+            "HANDOVER", "GAPLESS_BOUNDARY", "QUEUE_ENDED" -> {
+                boundary = v
+                boundaryIn = heardIn
+                boundaryTimeline = timeline
+                boundaryWasFallbackFade = name == "GAPLESS_BOUNDARY" && info.endsWith("|fallback_fade")
+            }
         }
     }
 
@@ -1287,7 +1312,8 @@ internal class EnginePlayer(
         val bpm = analyzer.analysisFor(a.id).takeIf { it.isUsable }?.bpm?.takeIf { it in 60.0..200.0 }
         val next = MixTimeline(id, generation, a.id, b.id, firstIn = v[5], takeover = v[6], outSilent = maxOf(v[7], v[6]),
             handover = v[4], takeoverInSource = v[8], barMs = bpm?.let { (240_000 / it).toLong() } ?: 0L,
-            safetyNet = safetyNet, running = state == LIVE_RUNNING || state == LIVE_FALLBACK_RUNNING)
+            safetyNet = safetyNet, running = state == LIVE_RUNNING || state == LIVE_FALLBACK_RUNNING,
+            origin = v[3])
         if (next != timeline) timeline = next
     }
 
@@ -1301,6 +1327,7 @@ internal class EnginePlayer(
         val next = successor?.takeIf { items.contains(it) } ?: items.getOrNull(nextIndex()) ?: return
         if (next.item.mediaId != t.inId) return
         presented = next
+        presentedHeardFrame = heard
         positionEvent = Player.DISCONTINUITY_REASON_AUTO_TRANSITION
         log("TAKEOVER_SHOWN", "plan=${t.id} safetyNet=${t.safetyNet} in=${t.inId} source=${t.takeoverInSource} " +
             "targetFrame=${t.takeover} heardFrame=$heard", heard + LATENCY, t.generation, takeoverLagFrames = heard - t.takeover)
@@ -1309,8 +1336,14 @@ internal class EnginePlayer(
 
     private fun cross(v: LongArray) {
         val heardIn = boundaryIn
+        val activeTimeline = timeline ?: boundaryTimeline
+        val wasFallbackFade = boundaryWasFallbackFade
+        val wasFading = fading
+        val heardTakeover = presentedHeardFrame
         boundary = null
         boundaryIn = null
+        boundaryTimeline = null
+        boundaryWasFallbackFade = false
         fading = false
         seeking?.cancel()
         inPlaceSeeking = false
@@ -1324,6 +1357,7 @@ internal class EnginePlayer(
             committed = false
             timeline = null
             presented = null
+            presentedHeardFrame = null
             shownScriptMs = -1L
             pruned = false
             play = false
@@ -1367,15 +1401,60 @@ internal class EnginePlayer(
         val handover = v[0] == 5L
         val activePlan = anchor?.takeIf { armed || committed }
         if (handover && presented == null) log("HANDOVER_WITHOUT_PRESENT", frame = v[1], gen = v[2])
-        if (handover) activePlan?.let {
-            handedOver = Triple(it.planId, it.generation, v[1])
-            controller.enginePreparer()?.completeEngineMix(it)
+        if (handover) {
+            activePlan?.let {
+                val matched = activeTimeline?.takeIf { t -> t.generation == it.generation }
+                val receipt = EngineMixReceipt(
+                    planId = it.planId,
+                    generation = it.generation,
+                    outcome = "DONE",
+                    safetyNet = matched?.safetyNet ?: false,
+                    originFrame = matched?.origin ?: -1L,
+                    firstInFrame = matched?.firstIn ?: -1L,
+                    takeoverFrame = matched?.takeover ?: -1L,
+                    handoverFrame = v[1],
+                    heardTakeoverFrame = heardTakeover,
+                    plannedOverlapMs = it.overlapDurationMs,
+                )
+                handedOver = Triple(it.planId, it.generation, v[1])
+                controller.enginePreparer()?.completeEngineMix(it, outcome = "DONE", receipt = receipt)
+            }
+        } else if (activePlan != null || (activeTimeline?.safetyNet == true && (wasFading || wasFallbackFade || activeTimeline.running))) {
+            val plan = activePlan ?: activeTimeline!!.let { t ->
+                TransitionPlanV1(
+                    planId = t.id,
+                    generation = t.generation,
+                    outTrackId = t.outId,
+                    inTrackId = t.inId,
+                    djLevel = CoreDjLevel.SUBTLE,
+                    geometry = TransitionGeometry.STRAIGHT,
+                    frozenExitMs = (t.firstIn / 48L).coerceAtLeast(0L),
+                    frozenEntryMs = 0L,
+                    swapDownbeatMs = (t.takeover / 48L).coerceAtLeast(0L),
+                    overlapDurationMs = EngineMixReceipt.computeActualHeardOverlapMs(t.firstIn, t.handover),
+                    barDurationMs = t.barMs.coerceAtLeast(500L),
+                    recipeId = "FALLBACK_FADE",
+                    recipeName = "Safety-net crossfade",
+                    isLastResort = true,
+                )
+            }
+            val matched = activeTimeline?.takeIf { t -> activePlan == null || t.generation == activePlan.generation }
+            val receipt = EngineMixReceipt(
+                planId = plan.planId,
+                generation = plan.generation,
+                outcome = "FALLBACK",
+                safetyNet = matched?.safetyNet ?: (wasFallbackFade || wasFading),
+                originFrame = matched?.origin ?: -1L,
+                firstInFrame = matched?.firstIn ?: -1L,
+                takeoverFrame = matched?.takeover ?: -1L,
+                handoverFrame = v[1],
+                heardTakeoverFrame = heardTakeover,
+                plannedOverlapMs = plan.overlapDurationMs,
+            )
+            controller.enginePreparer()?.completeEngineMix(plan, outcome = "FALLBACK", receipt = receipt)
         }
         val needsResolver = needsExoSource(items[next].item)
         if (b == null || v[0] == 8L || !enabled() || needsResolver) {
-            if (!handover) activePlan?.let {
-                controller.enginePreparer()?.completeEngineMix(it, outcome = "FALLBACK")
-            }
             output?.playing = false
             val pos = if (handover) v[7] / 48 else 0L
             val refused = items[next].item.mediaId.takeIf { enabled() && !needsResolver }
@@ -1400,6 +1479,7 @@ internal class EnginePlayer(
         // Shown at the takeover already: the item and its position carry on without a second transition.
         val shown = presented != null && shownIndex() == index
         presented = null
+        presentedHeardFrame = null
         timeline = null
         shownScriptMs = -1L
         if (!shown) positionEvent = Player.DISCONTINUITY_REASON_AUTO_TRANSITION
@@ -1481,6 +1561,8 @@ internal class EnginePlayer(
         // A handover or boundary noted before this seek no longer describes where the engine is going.
         boundary = null
         boundaryIn = null
+        boundaryTimeline = null
+        boundaryWasFallbackFade = false
         val deckToken = activeToken
         val token = epoch
         val sToken = ++seekEpoch
@@ -1523,6 +1605,7 @@ internal class EnginePlayer(
             fading = false
             // Back on A's own deck: a B that was already shown (one song on repeat) is no longer current.
             presented = null
+            presentedHeardFrame = null
             timeline = null
             shownScriptMs = -1L
             output?.volume = gain * ducking

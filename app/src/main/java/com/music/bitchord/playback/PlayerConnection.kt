@@ -600,10 +600,22 @@ fun rememberPlayerState(controller: MediaController?): PlayerState {
         while (controller != null && state.isPlaying && foreground) {
             // The service's own reading when it runs here: in a car the session shows controllers
             // a steadied position, and this estimate drifted from the song with it.
-            val live = StableSessionPlayer.running?.currentPosition ?: controller.currentPosition
-            position.report(live.coerceAtLeast(0L), isPlaying = controller.isPlaying)
-            val duration = controller.duration.coerceAtLeast(0L)
-            if (duration != state.durationMs) state = state.copy(durationMs = duration)
+            // One atomic reading (item + position + duration + play state), applied only when it
+            // is the track on screen: across a handoff the service's player can already be on
+            // track B while the title, lyrics and duration shown are still track A's.
+            val clock = resolvePolledClock(
+                shownMediaId = state.song?.videoId,
+                shownEntryId = state.song?.queueEntryId,
+                live = StableSessionPlayer.running?.liveSnapshot(),
+                controllerMediaId = controller.currentMediaItem?.mediaId,
+                controllerPositionMs = controller.currentPosition,
+                controllerDurationMs = controller.duration,
+                controllerPlaying = controller.isPlaying,
+            )
+            if (clock != null) {
+                position.report(clock.positionMs, isPlaying = clock.isPlaying)
+                if (clock.durationMs != state.durationMs) state = state.copy(durationMs = clock.durationMs)
+            }
             delay(500)
         }
     }
@@ -613,6 +625,48 @@ fun rememberPlayerState(controller: MediaController?): PlayerState {
         com.music.bitchord.playback.djmix.ShownTrack.report(shownId, android.os.SystemClock.elapsedRealtime())
     }
     return state
+}
+
+/** A scrubber/duration reading that belongs to one track, position and duration from the same source. */
+internal data class PolledClock(val positionMs: Long, val durationMs: Long, val isPlaying: Boolean)
+
+/**
+ * The clock to apply to the track on screen, or null to skip this tick.
+ *
+ * The service's own [live] reading is used only when it is the shown item (same media id, and
+ * the same queue entry when both sides know one: a track queued twice is two entries). Failing
+ * that, the controller's reading is used only when the controller is on the shown item. If
+ * neither is (mid-takeover lag), nothing is applied: another track's playhead is never put
+ * against the shown track's title, lyrics or duration. Position and duration always come from
+ * the same matched source, never track B's position with track A's duration.
+ */
+internal fun resolvePolledClock(
+    shownMediaId: String?,
+    shownEntryId: String?,
+    live: StableSessionPlayer.LiveSnapshot?,
+    controllerMediaId: String?,
+    controllerPositionMs: Long,
+    controllerDurationMs: Long,
+    controllerPlaying: Boolean,
+): PolledClock? {
+    if (shownMediaId == null) return null
+    if (live != null && live.mediaId == shownMediaId &&
+        (shownEntryId == null || live.queueEntryId == null || shownEntryId == live.queueEntryId)
+    ) {
+        return PolledClock(
+            positionMs = live.positionMs.coerceAtLeast(0L),
+            durationMs = live.durationMs.coerceAtLeast(0L),
+            isPlaying = live.isPlaying,
+        )
+    }
+    if (controllerMediaId == shownMediaId) {
+        return PolledClock(
+            positionMs = controllerPositionMs.coerceAtLeast(0L),
+            durationMs = controllerDurationMs.coerceAtLeast(0L),
+            isPlaying = controllerPlaying,
+        )
+    }
+    return null
 }
 
 /**

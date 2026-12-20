@@ -36,6 +36,7 @@ import kotlin.concurrent.thread
 internal class EngineFocus(
     private val context: Context,
     private val duck: (Float) -> Unit = {},
+    private val onNoisy: () -> Unit = {},
     private val change: (Boolean, Int) -> Unit,
 ) {
     private val manager = context.getSystemService(AudioManager::class.java)
@@ -62,19 +63,23 @@ internal class EngineFocus(
         }, Handler(Looper.getMainLooper())).build()
     private val noisy = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
+            onNoisy()
             release()
             change(false, Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY)
         }
     }
     fun acquire(): Boolean {
-        if (!held) {
+        if (!held || transient) {
             val result = manager.requestAudioFocus(request)
             if (result != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
                 android.util.Log.w("BitChordEngine", "focus_denied result=$result")
                 return false
             }
-            context.registerReceiver(noisy, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
-            held = true
+            if (!held) {
+                context.registerReceiver(noisy, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
+                held = true
+            }
+            transient = false
         }
         if (!wake.isHeld) wake.acquire()
         return true
@@ -118,11 +123,19 @@ internal class EngineOutput(
     /** How far the renderer may run ahead of the playhead; the device buffer and the retained window hold all of it. */
     private val ringFrames = NativeEngine.ringFrames()
     private val ledger = UnderrunLedger()
+    private val noisyTripped = AtomicBoolean(false)
     @Volatile var playing = false
         set(value) {
+            if (value && !field) noisyTripped.set(false)
             field = value
             LockSupport.unpark(writer)
         }
+    /** Immediately prevents queued frames from reaching a speaker route after ACTION_AUDIO_BECOMING_NOISY. */
+    fun tripNoisy() {
+        noisyTripped.set(true)
+        playing = false
+        LockSupport.unpark(writer)
+    }
     @Volatile var volume = 1f
     @Volatile var head = 0L
         private set
@@ -283,7 +296,7 @@ internal class EngineOutput(
             val nowNs = SystemClock.elapsedRealtimeNanos()
             val gapMs = (nowNs - passNs) / 1_000_000L
             passNs = nowNs
-            if (running && !playing && !dead) { device.pause(); running = false }
+            if (running && (!playing || noisyTripped.get()) && !dead) { device.pause(); running = false }
             account()
             if (ledger.observe(device.underrunCount) > 0) {
                 underrunGapMs = gapMs
@@ -324,7 +337,8 @@ internal class EngineOutput(
                 if (id != 0) routedId = id
             }
             if (gain != volume) { gain = volume; device.setVolume(gain) }
-            if (!playing) {
+            if (!playing || noisyTripped.get()) {
+                if (running && !dead) { device.pause(); running = false }
                 writerParked = true
                 LockSupport.park()
                 writerParked = false
@@ -351,6 +365,13 @@ internal class EngineOutput(
                 copyIntoRing(block.samples, pending, cursor * 2, n * 2)
                 written += n
             }
+            if (!playing || noisyTripped.get()) {
+                if (running && !dead) { device.pause(); running = false }
+                writerParked = true
+                LockSupport.park()
+                writerParked = false
+                continue
+            }
             val offset = (cursor * 2 % pending.size).toInt()
             val n = minOf(((written - cursor) * 2).toInt(), pending.size - offset)
             val sent = device.write(pending, offset, n, AudioTrack.WRITE_NON_BLOCKING)
@@ -361,7 +382,7 @@ internal class EngineOutput(
                 else -> {
                     cursor += sent / 2
                     primed = true
-                    if (!running) { device.play(); running = true }
+                    if (!running && playing && !noisyTripped.get()) { device.play(); running = true }
                 }
             }
         }

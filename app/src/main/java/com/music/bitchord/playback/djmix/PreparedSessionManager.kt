@@ -266,7 +266,7 @@ internal class PreparedSessionManager(
                 sum += source[frame] * (minOf(end, frame + 1.0) - maxOf(start, frame.toDouble()))
             (sum / (end - start)).toFloat()
         }
-        fun region(value: LoopRegion?) = value?.let { LoopRegion(channel(it.left), channel(it.right), it.start) }
+        fun region(value: LoopRegion?) = value?.let { LoopRegion(channel(it.left), channel(it.right), it.start, it.assetVersion) }
         fun stems(value: StemSet?) = value?.let { StemSet(target, (it.frames / ratio).roundToInt(), it.regionStartSec,
             it.left.mapValues { (_, pcm) -> channel(pcm) }, it.right.mapValues { (_, pcm) -> channel(pcm) },
             it.stemCount, it.confidence) }
