@@ -54,10 +54,18 @@ fun BeatTracker.asBackend(): BeatBackend = object : BeatBackend {
     override fun track(spectrogram: MelSpectrogram.Spectrogram, offsetSeconds: Double) = this@asBackend.track(spectrogram, offsetSeconds)
     override fun trackWithExecution(spectrogram: MelSpectrogram.Spectrogram, offsetSeconds: Double): BeatExecutionResult {
         var execution: ModelExecutionEvidence? = null
-        val grid = this@asBackend.trackWithExecution(spectrogram, offsetSeconds) {
-            execution = ModelExecutionEvidence(it.modelTag, it.modelPath, it.backend, it.inputFrames, it.coveredFrames)
+        // trackWithInference attests a completed whole-file model call even when too few peaks form a grid.
+        val grid = if (offsetSeconds == 0.0) {
+            this@asBackend.trackWithInference(spectrogram) { inference, _ ->
+                execution = ModelExecutionEvidence(inference.modelTag, inference.modelPath, inference.backend,
+                    inference.inputFrames, inference.coveredFrames)
+            }
+        } else {
+            this@asBackend.trackWithExecution(spectrogram, offsetSeconds) {
+                execution = ModelExecutionEvidence(it.modelTag, it.modelPath, it.backend, it.inputFrames, it.coveredFrames)
+            }
         }
-        return BeatExecutionResult(grid, execution.takeIf { grid != null })
+        return BeatExecutionResult(grid, execution)
     }
     override fun release() = this@asBackend.release()
 }

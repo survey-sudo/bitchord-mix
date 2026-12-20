@@ -4,6 +4,7 @@ import com.music.bitchord.djmix.analysis.AnalysisConfig
 import com.music.bitchord.djmix.analysis.AnalysisPipeline
 import com.music.bitchord.djmix.analysis.StemSeparatorJvm
 import com.music.bitchord.djmix.analysis.fixtures.FixtureWriter
+import com.music.bitchord.djmix.core.contracts.AnalysisLevel
 import kotlinx.serialization.Serializable
 import java.io.File
 import java.io.PrintStream
@@ -224,6 +225,8 @@ object TrackAnalysisExporter {
             return value.isNotEmpty() && listOf("unknown", "unavailable", "not-run", "not_run", "none", "no sessions opened")
                 .none { value.startsWith(it) }
         }
+        val gridlessWholeFile = production.exported.analysisLevel == AnalysisLevel.FULL &&
+            production.exported.bpm == 0.0 && production.exported.beatsMs.isEmpty()
         val reason = when {
             production.exported.trackId != trackId || production.exported.contentHash != inputSha256 -> "Analysis does not bind the decoded input"
             duration > AnalysisConfig.MAX_WHOLE_MODEL_SECONDS -> "Head/tail policy does not cover the whole file"
@@ -239,8 +242,9 @@ object TrackAnalysisExporter {
                 production.exported.vocalPresence50fps.size != vocal.coveredFrames -> "Incomplete model-frame coverage"
             production.exported.modelVersions["vocal"] != "${vocal.modelTag}:sha256=${vocal.modelSha256}" -> "Vocal curve provenance differs from execution"
             !executed(beat.backend) || !executed(vocal.backend) -> "Executed session backend is unavailable"
-            beats.size < 8 || beats.any { !it.isFinite() || it < 0.0 || it > duration } ||
-                beats.zipWithNext().any { (earlier, later) -> later <= earlier } -> "Raw full-file Nirovi beat return is not usable"
+            !gridlessWholeFile && (beats.size < 8 || beats.any { !it.isFinite() || it < 0.0 || it > duration } ||
+                beats.zipWithNext().any { (earlier, later) -> later <= earlier }) -> "Raw full-file Nirovi beat return is not usable"
+            gridlessWholeFile && beats.isNotEmpty() -> "Gridless analysis carries raw beat times"
             else -> null
         }
         return AnalysisExecutionReceipt(

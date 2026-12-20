@@ -1,5 +1,6 @@
 package com.music.bitchord.djmix.core.planner
 
+import com.music.bitchord.djmix.core.contracts.AnalysisLevel
 import com.music.bitchord.djmix.core.contracts.MixOutcome
 import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
@@ -60,7 +61,12 @@ object PairPlanner {
     fun planFloor(request: PlannerRequest, anchor: TransitionPlanV1): MixOutcome<TransitionPlanV1> {
         val out = request.outTrack
         val incoming = request.inTrack
-        if (!out.isUsable || !incoming.isUsable) return MixOutcome.Refused(RefusalReason.WAITING_ON_ANALYSIS)
+        if (out.analysisLevel == AnalysisLevel.NONE || incoming.analysisLevel == AnalysisLevel.NONE) {
+            return MixOutcome.Refused(RefusalReason.WAITING_ON_ANALYSIS)
+        }
+        if (!out.isUsable || !incoming.isUsable) {
+            return MixOutcome.Refused(RefusalReason.LOW_GRID_CONFIDENCE, "no_usable_beat_grid")
+        }
         if (anchor.outTrackId != out.trackId || anchor.inTrackId != incoming.trackId) {
             return MixOutcome.Refused(RefusalReason.QUEUE_CHANGED, "floor_pair_mismatch")
         }
@@ -136,7 +142,17 @@ object PairPlanner {
 
     /** Select an anchor once, then build a different native floor instead of retrying that plan. */
     fun planLastResortMusicalExit(request: PlannerRequest): MixOutcome<TransitionPlanV1> {
-        if (!request.outTrack.isUsable || !request.inTrack.isUsable) return MixOutcome.Refused(RefusalReason.WAITING_ON_ANALYSIS)
+        val out = request.outTrack
+        val incoming = request.inTrack
+        if (out.analysisLevel == AnalysisLevel.NONE || incoming.analysisLevel == AnalysisLevel.NONE) {
+            return MixOutcome.Refused(RefusalReason.WAITING_ON_ANALYSIS)
+        }
+        if (!out.isUsable || !incoming.isUsable) {
+            val fade = ClubEnginePlanner.generateCandidates(request, BuiltInRecipeCatalog.entries).candidates
+                .firstOrNull { it.isFloor && it.recipeParams["naturalFadeOut"] == 1.0 }
+            return fade?.let { MixOutcome.Ok(it) }
+                ?: MixOutcome.Refused(RefusalReason.LOW_GRID_CONFIDENCE, "no_usable_beat_grid")
+        }
         val anchor = ClubEnginePlanner.generateCandidates(request, BuiltInRecipeCatalog.entries).candidates.firstOrNull()
             ?: return planFloorAtAvailableBoundary(request)
         return if (anchor.isFloor) MixOutcome.Ok(anchor) else planFloor(request, anchor)
@@ -154,7 +170,12 @@ object PairPlanner {
     ): MixOutcome<TransitionPlanV1> {
         val out = request.outTrack
         val incoming = request.inTrack
-        if (!out.isUsable || !incoming.isUsable) return MixOutcome.Refused(RefusalReason.WAITING_ON_ANALYSIS)
+        if (out.analysisLevel == AnalysisLevel.NONE || incoming.analysisLevel == AnalysisLevel.NONE) {
+            return MixOutcome.Refused(RefusalReason.WAITING_ON_ANALYSIS)
+        }
+        if (!out.isUsable || !incoming.isUsable) {
+            return MixOutcome.Refused(RefusalReason.LOW_GRID_CONFIDENCE, "no_usable_beat_grid")
+        }
         val bar = TrackSignalOps.barDurationMs(out)
         val handoffFloorMs = request.previousHandoff?.firstStillPlayableInFrame?.takeIf { it > 0L }?.let { (it * 1_000L) / 48_000L } ?: 0L
         val minimum = maxOf(request.positionMs + TrackSignalOps.MIN_COMMIT_LEAD_MS,

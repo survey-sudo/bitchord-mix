@@ -17,6 +17,7 @@ import com.music.bitchord.playback.smart.RefinedBeatSides
 import com.music.bitchord.playback.smart.SyvenuVocalCalibration
 import com.music.bitchord.playback.smart.structure.TrackStructureAnalyzer
 import com.music.bitchord.playback.smart.structure.TrackStructureRequest
+import com.music.bitchord.djmix.core.analysis.PerBeatFeatures
 import com.music.bitchord.djmix.core.analysis.VocalPhraseTracker
 import kotlin.math.abs
 import kotlin.math.roundToLong
@@ -62,17 +63,18 @@ class WholeTrackPipeline(
         val levelWindows: List<CurveWindow>
         val allBeats: SeamedBeats
         val perceptionPcm: FloatArray
+        var perceptionRate = TrackFeatures.sampleRate.toInt()
         var calibrated = false
         if (duration <= AnalysisConfig.MAX_WHOLE_MODEL_SECONDS) {
             val modelPcm = if (sampleRate == MelSpectrogram.sampleRate) pcm else
                 checkNotNull(MelSpectrogram.resample(pcm, sampleRate)) { "Native model resampling failed" }
             perceptionPcm = modelPcm
+            perceptionRate = MelSpectrogram.sampleRate.toInt()
             val spec = checkNotNull(MelSpectrogram.compute(modelPcm)) { "Native mel frontend failed" }
             val beatResult = beat.trackWithExecution(spec)
-            val rawGrid = checkNotNull(beatResult.grid) { "Nirovi returned no usable grid" }
-            val rawBeatTimes = rawGrid.beats.toList()
-            fullGrid = rawGrid
-                .let { AudioMath.snapGrid(it, AudioMath.fluxOnsets(decoded, 0.0)) }
+            val rawGrid = beatResult.grid
+            val rawBeatTimes = rawGrid?.beats.orEmpty()
+            fullGrid = rawGrid?.let { AudioMath.snapGrid(it, AudioMath.fluxOnsets(decoded, 0.0)) }
             val vocalResult = measured ?: checkNotNull(vocalBackend) { "No stem vocal curve or Syvenu fallback backend" }.trackWithExecution(spec)
             presence = checkNotNull(vocalResult.presence) { "Vocal backend returned no curve" }
             val vocalFrameCount = if (measured == null) spec.frames else
@@ -87,7 +89,9 @@ class WholeTrackPipeline(
                 presence = SyvenuVocalCalibration.beforePublication(presence, modelPcm, spec.midBandRmsDb)
                 calibrated = true
             }
-            allBeats = SeamedBeats(fullGrid.beats, fullGrid.downbeats, fullGrid.beatConfidence, fullGrid.beatsPerBar)
+            val snapped = fullGrid
+            allBeats = if (snapped != null) SeamedBeats(snapped.beats, snapped.downbeats, snapped.beatConfidence, snapped.beatsPerBar)
+                else SeamedBeats(emptyList(), emptyList(), 0.0)
             vocalWindows = listOf(VocalPresence.toCurveWindow(presence))
             levelWindows = listOfNotNull(AudioMath.levelCurve(decoded, 0.0))
         } else {
@@ -130,8 +134,38 @@ class WholeTrackPipeline(
         }
         val baseHead = AudioMath.beatSide(allBeats, 0.0, headEnd)
         val baseTail = AudioMath.beatSide(allBeats, tailStart, duration)
-        val leading = checkNotNull(fullGrid ?: baseTail?.toGrid() ?: baseHead?.toGrid()) { "No model beat evidence" }
-        val rate = if (fullGrid != null) MelSpectrogram.sampleRate.toInt() else TrackFeatures.sampleRate.toInt()
+        val leading = fullGrid ?: baseTail?.toGrid() ?: baseHead?.toGrid()
+        val rate = if (fullGrid != null) MelSpectrogram.sampleRate.toInt() else perceptionRate
+        if (leading == null) {
+            // Nirovi ran cleanly but found no steady beat grid (rubato/live/beatless audio).
+            // Publish the measured full-track analysis with an explicit zero grid instead of failing.
+            val mask = VocalPresence.toVocalActivityMask(windows = vocalWindows, energyCurve = features.energyCurve, neutralValue = 0.2)
+            val lufsCurve = PerBeatFeatures.shortTermLufsCurve(perceptionPcm, rate)
+            val loudP90 = PerBeatFeatures.loudSectionP90Lufs(lufsCurve).takeIf { it.isFinite() }
+            val analysis = TrackAnalysis(
+                status = TrackAnalysis.STATUS_READY, trackId = trackId, duration = duration, quality = TrackAnalysis.QUALITY_FULL,
+                bpm = 0.0, beatInterval = 0.0, beatConfidence = 0.0,
+                downbeats = emptyList(), firstBeat = 0.0, phraseBoundaries = features.phraseBoundaries,
+                key = features.key, keyConfidence = features.keyConfidence, keyHead = features.keyHead, keyTail = features.keyTail,
+                keyHeadConfidence = features.keyHeadConfidence, keyTailConfidence = features.keyTailConfidence,
+                audibleStartTime = features.audibleStartTime, pickupTime = features.pickupTime, introEndTime = features.introEndTime,
+                outroStartTime = features.outroStartTime,
+                contentEndTime = features.contentEndTime.takeIf { it > 0 } ?: duration,
+                mixInTime = features.mixInTime, mixOutTime = features.mixOutTime,
+                mixInCandidates = features.mixInCandidates, mixOutCandidates = features.mixOutCandidates,
+                energyCurve = features.energyCurve, lowEnergyCurve = features.lowEnergyCurve,
+                vocalActivityMask = mask, vocalProbability = features.vocalProbability,
+                headBeats = null, tailBeats = null, vocalWindows = vocalWindows, levelWindows = levelWindows,
+                vocalPresence50fps = presence?.toList().orEmpty(),
+                wholeTrackBeats = emptyList(), beatsPerBar = 4,
+                loudSectionP90Lufs = loudP90,
+                shortTermLufsCurve = lufsCurve,
+                craft = null,
+            )
+            val vocalSource = measured?.execution?.modelTag ?: "syvenu-fallback"
+            logSink?.info("analysis.ms=${nowMs() - started} model=nirovi vocals=$vocalSource vocalFrames=${presence?.size ?: 0} track=$trackId")
+            return WholeTrack(analysis, songMap = null, execution = execution)
+        }
         fun List<Double>.millis() = filter { it.isFinite() && it in 0.0..duration }
             .map { (it * 1000.0).roundToLong() }.distinct().sorted()
         val beats = fullGrid?.beats.orEmpty().ifEmpty { baseHead?.beats.orEmpty() + baseTail?.beats.orEmpty() }.millis()
@@ -204,9 +238,11 @@ class WholeTrackPipeline(
         val seconds = (to - from) / sampleRate
         val inputs = AudioMath.monoWindowInputs(Pcm(pcm.copyOfRange(from, to), sampleRate), startSeconds, seconds, false, true)
         val spec = inputs.forModel?.let { MelSpectrogram.compute(it) } ?: return null
-        val grid = beatBackend?.track(spec, startSeconds) ?: return null
+        val backend = beatBackend ?: return null
+        // A clean model call with no usable grid returns null; the window still carries vocal/level evidence.
+        val grid = backend.track(spec, startSeconds)
         val presence = if (includeVocal) vocalBackend?.track(spec) ?: return null else null
-        return AnalysisRegion(AudioMath.snapGrid(grid, inputs.onsets), seconds, start = startSeconds,
+        return AnalysisRegion(grid?.let { AudioMath.snapGrid(it, inputs.onsets) }, seconds, start = startSeconds,
             vocalWindow = presence?.let { VocalPresence.toCurveWindow(it, startTime = startSeconds) }, levelWindow = inputs.levelWindow)
     }
 }

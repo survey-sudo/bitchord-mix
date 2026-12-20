@@ -1,6 +1,7 @@
 package com.music.bitchord.djmix.core.planner
 
 import com.music.bitchord.djmix.core.contracts.AbruptnessClass
+import com.music.bitchord.djmix.core.contracts.AnalysisLevel
 import com.music.bitchord.djmix.core.contracts.AcousticGate
 import com.music.bitchord.djmix.core.contracts.AcousticHardDefect
 import com.music.bitchord.djmix.core.contracts.AcousticVerdict
@@ -234,13 +235,19 @@ internal object ClubEnginePlanner {
     ): TransitionPortfolio {
         val out = request.outTrack
         val incoming = request.inTrack
+        if (out.analysisLevel == AnalysisLevel.NONE || incoming.analysisLevel == AnalysisLevel.NONE) {
+            return TransitionPortfolio(emptyList(), RefusalReason.WAITING_ON_ANALYSIS)
+        }
+        // Analysis finished for both tracks but at least one has no usable steady beat grid.
+        // A measured closing fade on A still plays natively; otherwise this is an explicit
+        // low-grid abstention, never "waiting on analysis".
+        if (!out.isUsable || !incoming.isUsable) return gridlessPortfolio(request, catalog)
         val why = trace ?: PlanTrace()
         val keys = LayeringHarmony.forPair(request)
         val grid = minOf(out.gridConfidence, incoming.gridConfidence)
         val sharedGlide = TempoBridgePlanner.sharedGlide(out.bpm, incoming.bpm, grid)
         val glide = sharedGlide.takeIf { grid >= MIN_BLEND_GRID_CONFIDENCE }
         val fading = fadingStart(out)
-        if (!out.isUsable || !incoming.isUsable) return TransitionPortfolio(emptyList(), RefusalReason.WAITING_ON_ANALYSIS)
         val earliestExit = maxOf(request.positionMs + TrackSignalOps.MIN_COMMIT_LEAD_MS, request.minExitMs ?: 0,
             previousHandoffExitFloorMs(request), absoluteExitFloor(out))
         val earliestEntry = maxOf(incoming.silentIntroEndMs, incoming.recommendedCueInMs)
@@ -917,6 +924,108 @@ internal object ClubEnginePlanner {
             choreography = move,
             placementReasons = listOf("Natural fade-out: A's own fade plays untouched, B enters under it"))
         return listOf(stampAudibleExposure(plan, request, context.baseInFloor, context.incomingBar))
+    }
+
+    /**
+     * Both tracks finished analysis but one has no usable beat grid. If A carries a measured closing
+     * fade, hand over under it at native speed without beat-matching (dry, floor); otherwise abstain
+     * with an explicit LOW_GRID_CONFIDENCE refusal.
+     */
+    private fun gridlessPortfolio(request: PlannerRequest, catalog: List<RecipeCatalogEntry>): TransitionPortfolio {
+        val recipe = catalog.firstOrNull { entry ->
+            entry.id == DjTechnique.PHRASE_BLEND.trueDjRecipeId && entry.enabled &&
+                entry.abruptness != AbruptnessClass.ABRUPT && entry.id !in request.excludedRecipeIds &&
+                ForbiddenFxGuard.refusal(entry) == null && ForbiddenFxGuard.modeRefusal(request.djLevel, entry.id) == null
+        }
+        if (recipe != null) {
+            val fades = gridlessNaturalFadeOut(request, recipe)
+            if (fades.isNotEmpty()) return TransitionPortfolio(fades.map { plan ->
+                plan.copy(tasteAdjustment = PairPlanner.tasteAdjustment(request, recipe.id))
+            })
+        }
+        return TransitionPortfolio(emptyList(), RefusalReason.LOW_GRID_CONFIDENCE, "no_usable_beat_grid")
+    }
+
+    /**
+     * A's own measured fade plays untouched while B enters under it, both at native speed. Unlike
+     * [naturalFadeOuts], neither track needs a beat grid, so the nominal bar is a non-beatmatched 2 s.
+     */
+    private fun gridlessNaturalFadeOut(request: PlannerRequest, recipe: RecipeCatalogEntry): List<TransitionPlanV1> {
+        val out = request.outTrack
+        val incoming = request.inTrack
+        val fade = naturalFade(out) ?: return emptyList()
+        val outEnd = minOf(TrackSignalOps.safeOutEndMs(out), request.outDecodeRangeMs?.endMs ?: Long.MAX_VALUE) -
+            NATURAL_FADE_PCM_RESERVE_MS
+        val inEnd = minOf(TrackSignalOps.safeInEndMs(incoming), request.inDecodeRangeMs?.endMs ?: Long.MAX_VALUE) -
+            NATURAL_FADE_PCM_RESERVE_MS
+        if (outEnd <= 0L || inEnd <= 0L) return emptyList()
+        val exitFloor = maxOf(request.positionMs + TrackSignalOps.MIN_COMMIT_LEAD_MS, request.minExitMs ?: 0,
+            previousHandoffExitFloorMs(request), absoluteExitFloor(out), request.outDecodeRangeMs?.startMs ?: 0)
+        val openingFloor = maxOf(incoming.silentIntroEndMs, request.inDecodeRangeMs?.startMs ?: 0)
+        val cue = maxOf(openingFloor, incoming.recommendedCueInMs)
+        if (cue >= inEnd) return emptyList()
+        val start = maxOf(fade.startMs, exitFloor)
+        if (start >= outEnd) return emptyList()
+        val edge = incoming.structure.sections.map { it.startMs }.filter { it > cue + 1_000L }.minOrNull()
+        val body = out.loudSectionP90Lufs.toDouble().takeIf { it.isFinite() }
+        var overlap = minOf(outEnd - start, NATURAL_FADE_MAX_OVERLAP_MS)
+        var exit = if (body != null && (out.shortTermLufsAt(start + overlap) ?: Double.POSITIVE_INFINITY) <= body - 10.0) {
+            start
+        } else {
+            outEnd - overlap
+        }
+        var landsOnEdge = false
+        if (edge != null && edge - cue in NATURAL_FADE_MIN_TAIL_MS..overlap) {
+            val edgeOverlap = edge - cue
+            val startEndLevel = out.shortTermLufsAt(start + edgeOverlap)
+            val endStartLevel = out.shortTermLufsAt(outEnd - edgeOverlap)
+            if (body != null && startEndLevel != null && startEndLevel <= body - 10.0) {
+                overlap = edgeOverlap
+                exit = start
+                landsOnEdge = true
+            } else if (body == null || endStartLevel == null || endStartLevel >= body - 6.0) {
+                overlap = edgeOverlap
+                exit = outEnd - edgeOverlap
+                landsOnEdge = true
+            }
+        }
+        if (overlap < NATURAL_FADE_MIN_TAIL_MS) return emptyList()
+        val barMs = 2_000L
+        val inBeatSec = if (incoming.bpm > 1.0) 60.0 / incoming.bpm else barMs / 4_000.0
+        val trim = (out.loudSectionP90Lufs - incoming.loudSectionP90Lufs)
+            .takeIf { it.isFinite() }?.coerceIn(-9f, 9f) ?: 0f
+        val move = Vc108Choreography(DjTechnique.PHRASE_BLEND, deckBAutoTrimDb = trim, beatMatched = false)
+        val runway = (1000 * maxOf(8 * inBeatSec, move.trimRecoverySeconds(inBeatSec))).roundToLong()
+        if (cue + overlap + runway > inEnd) return emptyList()
+        if (exit < exitFloor || exit + overlap > outEnd) return emptyList()
+        val shortTail = fade.audibleTailMs < NATURAL_FADE_SHORT_TAIL_MS
+        val risesAlone = risesNaturally(incoming, cue, edge.takeIf { landsOnEdge })
+        val latestSwap = maxOf(NATURAL_BASS_EARLIEST_MS, overlap - NATURAL_BASS_LATEST_BEFORE_END_MS).coerceAtMost(overlap)
+        val bassSwap = (NATURAL_BASS_EARLIEST_MS..latestSwap step 100L).firstOrNull { at ->
+            val bassA = out.bassAt(exit + at) ?: return@firstOrNull false
+            val bassB = incoming.bassAt(cue + at) ?: return@firstOrNull false
+            bassA <= bassB + trim
+        } ?: latestSwap
+        val strikeMs = if (landsOnEdge) overlap - 100L else 100L
+        val plan = TransitionPlanV1(
+            planId = "plan-${request.generation}-${recipe.id}-natural-fade-$exit-$cue-$overlap",
+            generation = request.generation, outTrackId = out.trackId, inTrackId = incoming.trackId,
+            outTitle = request.outTitle, inTitle = request.inTitle, djLevel = legacyLevelForEnergy(request.mixEnergy),
+            mixEnergy = request.mixEnergy, geometry = TransitionGeometry.STRAIGHT,
+            frozenExitMs = exit, frozenEntryMs = cue, swapDownbeatMs = exit + strikeMs, overlapDurationMs = overlap,
+            barDurationMs = barMs,
+            tempoKnots = listOf(TempoKnot(0, exit, out.bpm), TempoKnot(overlap, exit + overlap, out.bpm)),
+            recipeId = recipe.id, recipeName = move.technique.displayName, recipeDescription = recipe.description,
+            hasNoStemVariant = true, incomingKeyCamelot = incoming.keyCamelot, lastPhraseDownbeatMs = fade.startMs,
+            recipeParams = mapOf("clubEngine" to 1.0, "incomingHoldSec" to 0.0, "incomingBeatSec" to inBeatSec,
+                "overlapBars" to overlap.toDouble() / barMs,
+                "naturalFadeOut" to 1.0,
+                "naturalFadeShortTail" to (if (shortTail) 1.0 else 0.0),
+                "naturalFadeBassSwapSec" to bassSwap / 1000.0,
+                "naturalFadeInB" to (if (risesAlone) 0.0 else 1.0)),
+            choreography = move, isFloor = true,
+            placementReasons = listOf("Natural fade-out: A's own fade plays untouched, B enters under it"))
+        return listOf(stampAudibleExposure(plan, request, cue, TrackSignalOps.barDurationMs(incoming)))
     }
 
     /** An instrumental outro label can end before a final sung line. Keep the piano entrance
