@@ -160,6 +160,8 @@ data class Vc108Choreography(
     val longSweep: Boolean = false,
     /** Where exactly one song is singing; the other dips only in the bands that would cover the voice. */
     val vocalForeground: List<VocalForegroundSpan> = emptyList(),
+    /** A three-phase blend (tease, landing, carry) with its own curves; null for every other move. */
+    val craft: CraftBlend? = null,
 ) {
     val family: DjArchetypeFamily get() = technique.family
 

@@ -204,6 +204,8 @@ data class TrackAnalysisV3(
      * existed: it means "not known to cover the whole track", never "known partial".
      */
     val beatsWholeTrack: Boolean = false,
+    /** Bar-level landing, loop and groove evidence; null for rows written before it existed or without a 4/4 grid. */
+    val craft: CraftFeaturesV1? = null,
 ) {
     init {
         require(schema == 3) { "TrackAnalysisV3 requires schema == 3, got $schema" }
