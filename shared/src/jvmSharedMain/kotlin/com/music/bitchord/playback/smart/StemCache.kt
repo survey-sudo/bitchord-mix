@@ -67,6 +67,8 @@ class StemCache(
         val key: Key,
         val stemCount: Int,
         val confidence: Float,
+        /** 8C residual ratio preserved across cache hits (memory and disk). */
+        val residualRatio: Double,
         /** VOCALS, DRUMS, BASS (or VOCALS only when stemCount == 2), planar `int16`. */
         val left: List<ShortArray>,
         val right: List<ShortArray>,
@@ -184,6 +186,7 @@ class StemCache(
                 else {
                     val count = input.readInt()
                     val confidence = input.readFloat()
+                    input.readDouble() // residualRatio (v3 header)
                     val stored = input.readInt()
                     val stride = input.readInt()
                     val probes = input.readInt()
@@ -244,6 +247,7 @@ class StemCache(
             key,
             if (stems.stemCount >= 4) 4 else 2,
             stems.confidence,
+            stems.residualRatio,
             quantizedLeft.map { it.samples },
             quantizedRight.map { it.samples },
             FloatArray(quantizedLeft.size) { quantizedLeft[it].scale },
@@ -347,7 +351,16 @@ class StemCache(
         StemMath.foldResidualIntoOther(right, outRight[StemKind.VOCALS], outRight[StemKind.DRUMS], outRight[StemKind.BASS], otherRight)
         outLeft[StemKind.OTHER] = otherLeft
         outRight[StemKind.OTHER] = otherRight
-        return StemSet(sampleRate, frames, regionStartSec, outLeft, outRight, entry.stemCount, entry.confidence)
+        return StemSet(
+            sampleRate = sampleRate,
+            frames = frames,
+            regionStartSec = regionStartSec,
+            left = outLeft,
+            right = outRight,
+            stemCount = entry.stemCount,
+            confidence = entry.confidence,
+            residualRatio = entry.residualRatio,
+        )
     }
 
     // --- disk -------------------------------------------------------------------------------
@@ -380,6 +393,7 @@ class StemCache(
                         out.writeInt(entry.key.frames)
                         out.writeInt(entry.stemCount)
                         out.writeFloat(entry.confidence)
+                        out.writeDouble(entry.residualRatio)
                         out.writeInt(entry.left.size)
                         out.writeInt(entry.probeStride)
                         out.writeInt(entry.probe.size)
@@ -478,6 +492,7 @@ class StemCache(
                 val stemCount = input.readInt()
                 if (stemCount != 2 && stemCount != 4) return null
                 val confidence = input.readFloat()
+                val residualRatio = input.readDouble()
                 val stored = input.readInt()
                 if (stored != (if (stemCount >= 4) STORED_FOUR.size else STORED_TWO.size)) return null
                 val stride = input.readInt()
@@ -514,16 +529,28 @@ class StemCache(
                         }
                     }
                 }
-                return Entry(key, if (stemCount >= 4) 4 else 2, confidence, l, r, scaleL, scaleR, stride, probe, rightProbe)
+                return Entry(
+                    key,
+                    if (stemCount >= 4) 4 else 2,
+                    confidence,
+                    residualRatio,
+                    l,
+                    r,
+                    scaleL,
+                    scaleR,
+                    stride,
+                    probe,
+                    rightProbe,
+                )
             }
         }
     }
 
     companion object {
         private const val MAGIC = 0x42435354 // "BCST"
-        private const val VERSION = 2
+        private const val VERSION = 3
         private const val SUFFIX = ".stm"
-        private const val HEADER_BYTES = 44L
+        private const val HEADER_BYTES = 52L
         private const val CHUNK = 1 shl 15
         private const val PROBE_TOLERANCE = 1e-4f
         private val STORED_FOUR = listOf(StemKind.VOCALS, StemKind.DRUMS, StemKind.BASS)

@@ -301,8 +301,19 @@ class StemSeparator(
         val residualRight = StemMath.foldResidualIntoOther(
             right, outRight[StemKind.VOCALS], outRight[StemKind.DRUMS], outRight[StemKind.BASS], otherRight,
         )
-        val confidence = confidenceFor(active.baseConfidence, raw.residualRatio, 0.5 * (residualLeft + residualRight))
-        return StemSet(rate, n, start, outLeft, outRight, stemCount = 4, confidence = confidence)
+        val foldedResidual = 0.5 * (residualLeft + residualRight)
+        val worstResidual = maxOf(raw.residualRatio.coerceAtLeast(0.0), foldedResidual)
+        val confidence = confidenceFor(active.baseConfidence, raw.residualRatio, foldedResidual)
+        return StemSet(
+            sampleRate = rate,
+            frames = n,
+            regionStartSec = start,
+            left = outLeft,
+            right = outRight,
+            stemCount = 4,
+            confidence = confidence,
+            residualRatio = worstResidual,
+        )
     }
 
     /**
@@ -351,6 +362,8 @@ class StemSeparator(
             right = mapOf(StemKind.VOCALS to vocalRight, StemKind.OTHER to otherRight),
             stemCount = 2,
             confidence = LEGACY_CONFIDENCE,
+            // 2-stem umxhq defines OTHER := dry - VOCALS directly (no separate OTHER estimate).
+            residualRatio = 0.0,
         )
     }
 

@@ -371,7 +371,7 @@ class StemSeparatorTest {
         val (left, right) = region(2.0, 8_000)
         assertNotNull(newSeparator(engine, null).forTrack("truncated").separate(left, right, 8_000, 0.0))
         val file = dir.listFiles()!!.single { it.name.endsWith(".stm") }
-        java.io.RandomAccessFile(file, "rw").use { it.setLength(44L) }
+        java.io.RandomAccessFile(file, "rw").use { it.setLength(52L) } // StemCache v3 header size
         val cold = newSeparator(engine, null, StemCache({ dir }))
         assertFalse(cold.hasCachedCoverage("truncated", 8_000, 0.0, 1.0))
         assertNull(cold.cachedOnly("truncated").separate(left, right, 8_000, 0.0))

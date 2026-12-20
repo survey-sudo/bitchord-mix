@@ -46,6 +46,13 @@ class StemSet(
     /** 2 = vocal/instrumental only (VOCALS + OTHER, legacy umxhq), 4 = full. */
     val stemCount: Int,
     val confidence: Float,
+    /**
+     * 8C contract: worst of the network's spectral residual and the time-domain fold residual
+     * (0.0 when unknown). At or above [StemMath.ERB_UNMASK_RESIDUAL_THRESHOLD], or when
+     * [confidence] is below [StemMath.MIN_USABLE_STEM_CONFIDENCE], callers should defer to the
+     * ERB unmasker via [shouldFallbackToErbUnmasker].
+     */
+    val residualRatio: Double = 0.0,
 )
 
 fun interface StemProvider {
@@ -68,6 +75,13 @@ val StemSet.byteSize: Long
 
 /** Region end in track seconds. */
 val StemSet.regionEndSec: Double get() = regionStartSec + frames.toDouble() / sampleRate
+
+/**
+ * 8C contract: true when these stems are too inconsistent or too low-confidence to drive the
+ * mask, and the ERB unmasker should take over.
+ */
+fun StemSet.shouldFallbackToErbUnmasker(): Boolean =
+    StemMath.shouldFallbackToErbUnmasker(residualRatio, confidence)
 
 /**
  * Stream B's feature flags. Every default keeps vc80 behaviour on failure: a missing model,
@@ -145,6 +159,55 @@ object AutomixV2Stems {
 
 /** Pure mixture-consistency and chunking math, shared by every separator path. */
 object StemMath {
+
+    /**
+     * 8C contract: canonical fixed transition separation window length in seconds.
+     *
+     * This is the fixed 20 s window contract that [fixedWindowBounds] clamps transition windows
+     * to. It is intentionally separate from [AutomixV2Stems.maxRegionSeconds] (48 s), which stays
+     * the upper bound [StemSeparator] accepts for tiles/prefetch because existing chunking,
+     * planning and tests depend on that 48 s cap.
+     */
+    const val FIXED_WINDOW_SECONDS: Double = 20.0
+
+    /** 8C contract: residual ratio at or above which stems defer to the ERB unmasker. */
+    const val ERB_UNMASK_RESIDUAL_THRESHOLD: Double = 0.25
+
+    /** 8C contract: stem confidence below which stems defer to the ERB unmasker. */
+    const val MIN_USABLE_STEM_CONFIDENCE: Float = 0.55f
+
+    /**
+     * 8C contract: true when stems must fall back to the ERB unmasker. Triggers on a non-finite
+     * or >= [ERB_UNMASK_RESIDUAL_THRESHOLD] residual ratio, or a non-finite or
+     * < [MIN_USABLE_STEM_CONFIDENCE] confidence. Clean stems (0.0 residual, 1.0 confidence) stay
+     * on the separated-stem path.
+     */
+    fun shouldFallbackToErbUnmasker(residualRatio: Double, confidence: Float = 1.0f): Boolean =
+        !residualRatio.isFinite() || residualRatio >= ERB_UNMASK_RESIDUAL_THRESHOLD ||
+            !confidence.isFinite() || confidence < MIN_USABLE_STEM_CONFIDENCE
+
+    /**
+     * 8C contract: clamps a fixed [windowSec] (20 s by default) window centred on [centerSec]
+     * inside `[0, trackDurationSec]`. The window keeps its full width when the track is long
+     * enough, shifting toward the nearest edge rather than shrinking; a track shorter than the
+     * window yields the whole track. Invalid or empty durations yield `0.0 to 0.0`.
+     */
+    fun fixedWindowBounds(
+        centerSec: Double,
+        trackDurationSec: Double,
+        windowSec: Double = FIXED_WINDOW_SECONDS,
+    ): Pair<Double, Double> {
+        if (!trackDurationSec.isFinite() || trackDurationSec <= 0.0) return 0.0 to 0.0
+        if (!windowSec.isFinite() || windowSec <= 0.0) {
+            val point = (if (centerSec.isFinite()) centerSec else 0.0).coerceIn(0.0, trackDurationSec)
+            return point to point
+        }
+        val width = min(windowSec, trackDurationSec)
+        val center = if (centerSec.isFinite()) centerSec else trackDurationSec / 2.0
+        val start = (center - width / 2.0).coerceIn(0.0, trackDurationSec - width)
+        val end = (start + width).coerceIn(start, trackDurationSec)
+        return start to end
+    }
 
     /**
      * Folds the residual into OTHER so the four stems sum to [dry] exactly:

@@ -120,7 +120,151 @@ object NpuSession {
         return !lower.contains("int8") && !lower.contains("_q8") && !lower.contains(".q8")
     }
 
-    internal fun useXnnpackFor(fileName: String): Boolean = preferXnnpack && isXnnpackModel(fileName)
+    /**
+     * True when [fileName] should open on CPU+XNNPACK. Without a recorded certification this is
+     * exactly [preferXnnpack] && [isXnnpackModel]. Once [AcceleratorCertifier] has a decision for
+     * the active device fingerprint + this model, a `CPU` certification disables XNNPACK for that
+     * model on that device and a `CPU_XNNPACK` certification keeps it enabled.
+     */
+    internal fun useXnnpackFor(fileName: String): Boolean {
+        if (!preferXnnpack || !isXnnpackModel(fileName)) return false
+        return when (AcceleratorCertifier.activeRecordFor(fileName)?.provider) {
+            CertifiedProvider.CPU -> false
+            CertifiedProvider.CPU_XNNPACK -> true
+            null -> true
+        }
+    }
+
+    /**
+     * Binds the device fingerprint + optional persistence file used by [AcceleratorCertifier],
+     * loading any previously certified model decisions so [useXnnpackFor] honors them immediately.
+     */
+    fun configureAcceleratorCertification(fingerprint: String, storageFile: File?) {
+        AcceleratorCertifier.configure(fingerprint, storageFile)
+    }
+
+    /**
+     * Records `CPU` / `xnnpack_unavailable` without touching ORT when [modelPath] is not
+     * XNNPACK-eligible (quantized or recurrent); returns null when a live probe is needed.
+     */
+    internal fun certifyIneligibleModelWithoutSession(
+        modelPath: String,
+        fingerprint: String,
+        storageFile: File? = null,
+    ): CertificationRecord? {
+        val modelKey = File(modelPath).name
+        if (isXnnpackModel(modelKey)) return null
+        if (fingerprint != AcceleratorCertifier.activeFingerprint() ||
+            storageFile != AcceleratorCertifier.configuredStorageFile()
+        ) {
+            AcceleratorCertifier.configure(fingerprint, storageFile)
+        }
+        return AcceleratorCertifier.certifyOrCached(fingerprint, modelKey) {
+            BenchmarkSample(
+                cpuElapsedMs = 0L,
+                xnnpackElapsedMs = 0L,
+                rmsError = Double.NaN,
+                allFinite = false,
+                xnnpackAvailable = false,
+            )
+        }
+    }
+
+    /**
+     * Blocking CPU vs CPU+XNNPACK certification for one real model on the worker thread, never on
+     * an audio thread. If a valid certification already exists for [fingerprint] + this model's
+     * file name, no session is opened and the cached record is returned. Otherwise both sessions
+     * are opened with [threads], [runInference] is invoked [warmupRuns] warmup times plus one timed
+     * run on each provider, the outputs are compared with [AcceleratorCertifier.computeRmsError],
+     * and the resulting decision is persisted to [storageFile] when provided. Models that are not
+     * XNNPACK-eligible (quantized/recurrent) record `CPU` / `xnnpack_unavailable` without opening
+     * a session.
+     */
+    fun certifyModelXnnpack(
+        modelPath: String,
+        fingerprint: String,
+        storageFile: File? = null,
+        threads: Int = SOLO_INTRA_OP_THREADS,
+        warmupRuns: Int = 1,
+        runInference: (OrtSession) -> FloatArray,
+    ): CertificationRecord {
+        certifyIneligibleModelWithoutSession(modelPath, fingerprint, storageFile)?.let { return it }
+        val modelKey = File(modelPath).name
+        if (fingerprint != AcceleratorCertifier.activeFingerprint() ||
+            storageFile != AcceleratorCertifier.configuredStorageFile()
+        ) {
+            AcceleratorCertifier.configure(fingerprint, storageFile)
+        }
+        return AcceleratorCertifier.certifyOrCached(fingerprint, modelKey) {
+            if (!isXnnpackModel(modelKey)) {
+                return@certifyOrCached BenchmarkSample(
+                    cpuElapsedMs = 0L,
+                    xnnpackElapsedMs = 0L,
+                    rmsError = Double.NaN,
+                    allFinite = false,
+                    xnnpackAvailable = false,
+                )
+            }
+            val warmups = warmupRuns.coerceIn(0, 8)
+            val cpuOpened = openCpuResolved(modelPath, threads, useXnnpack = false)
+            var xnnOpened: OpenedCpu? = null
+            try {
+                repeat(warmups) { runInference(cpuOpened.session) }
+                val cpuStart = System.nanoTime()
+                val reference = runInference(cpuOpened.session)
+                val cpuMs = elapsedMillis(cpuStart)
+                val openedXnn = try {
+                    openCpuResolved(modelPath, threads, useXnnpack = true)
+                } catch (failure: Throwable) {
+                    if (failure is CancellationException) throw failure
+                    null
+                }
+                if (openedXnn == null || openedXnn.providerLabel != PROVIDER_CPU_XNNPACK) {
+                    runCatching { openedXnn?.let { close(it.session) } }
+                    return@certifyOrCached BenchmarkSample(
+                        cpuElapsedMs = cpuMs,
+                        xnnpackElapsedMs = 0L,
+                        rmsError = Double.NaN,
+                        allFinite = false,
+                        xnnpackAvailable = false,
+                    )
+                }
+                xnnOpened = openedXnn
+                val candidate = try {
+                    repeat(warmups) { runInference(openedXnn.session) }
+                    val xnnStart = System.nanoTime()
+                    val output = runInference(openedXnn.session)
+                    Triple(output, elapsedMillis(xnnStart), true)
+                } catch (failure: Throwable) {
+                    if (failure is CancellationException) throw failure
+                    Triple(FloatArray(0), 0L, false)
+                }
+                if (!candidate.third) {
+                    return@certifyOrCached BenchmarkSample(
+                        cpuElapsedMs = cpuMs,
+                        xnnpackElapsedMs = 0L,
+                        rmsError = Double.NaN,
+                        allFinite = false,
+                        xnnpackAvailable = false,
+                    )
+                }
+                val (rms, finite) = AcceleratorCertifier.computeRmsError(reference, candidate.first)
+                BenchmarkSample(
+                    cpuElapsedMs = cpuMs,
+                    xnnpackElapsedMs = candidate.second,
+                    rmsError = rms,
+                    allFinite = finite,
+                    xnnpackAvailable = true,
+                )
+            } finally {
+                runCatching { xnnOpened?.let { close(it.session) } }
+                runCatching { close(cpuOpened.session) }
+            }
+        }
+    }
+
+    private fun elapsedMillis(startNanos: Long): Long =
+        ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(0L)
 
     /** Providers a device may expose. A failed or slower probe is blacklisted and never reused. */
     internal enum class GpuExecutionProvider { XNNPACK, QNN_GPU, VULKAN, OPENCL, FP16 }
