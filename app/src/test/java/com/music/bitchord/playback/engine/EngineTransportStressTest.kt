@@ -43,6 +43,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.ConscryptMode
 
 /**
  * The real [EnginePlayer] on the real native engine, used by someone who skips, seeks, pauses, repeats songs,
@@ -52,6 +53,8 @@ import org.robolectric.annotation.Config
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class, manifest = Config.NONE, shadows = [FakeSpeakerTrack::class])
+// The player needs no encryption, and Robolectric's library for it does not load on every computer.
+@ConscryptMode(ConscryptMode.Mode.OFF)
 class EngineTransportStressTest {
     private lateinit var dir: File
     private val songs = HashMap<String, Song>()
