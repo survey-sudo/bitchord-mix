@@ -91,7 +91,7 @@ internal object Vc108AuditionCli {
                 writeJsonAtomically(probeScript, JsonObject(compiled.json + ("acousticProbeOnly" to JsonPrimitive(true))).toString())
                 val probeFile = File(attempt, "probe.json")
                 execute(bin, probeScript, probeFile, File(attempt, "probe.log"))
-                val probe = decodeProbe(probeFile.readText())
+                val probe = decodeProbe(probeFile.readText()).copy(finalGeometry = compiled.script.renderGeometry)
                 val report = AcousticMixVerifier.verify(req, candidate, AcousticProbeProvider { _, _ -> probe })
                 writeJsonAtomically(File(attempt, "native-verdict.json"), auditionJson.encodeToString(AcousticVerificationReport.serializer(), report))
                 probe
@@ -124,7 +124,7 @@ internal object Vc108AuditionCli {
         writeJsonAtomically(File(dir, "script.contract.json"), contract.toString())
         writeJsonAtomically(File(dir, "plan.json"), auditionJson.encodeToString(TransitionPlanV1.serializer(), plan))
         val prepareMs = prepare.elapsedNow().inWholeMilliseconds
-        val evidence = renderer?.let { nativeEvidence(it, dir, scriptFile, json, request, plan) }
+        val evidence = renderer?.let { nativeEvidence(it, dir, scriptFile, json, request, plan, script.renderGeometry) }
         val planner = calibrated.acousticVerification ?: selected.acousticVerification ?: AcousticMixVerifier.verify(request, selected)
         val actualTechnique = script.archetypeTechnique
         val scorecard = buildJsonObject {
@@ -224,7 +224,7 @@ internal object Vc108AuditionCli {
     }
 
     private fun nativeEvidence(
-        renderer: File, dir: File, script: File, json: JsonObject, request: PlannerRequest, plan: TransitionPlanV1,
+        renderer: File, dir: File, script: File, json: JsonObject, request: PlannerRequest, plan: TransitionPlanV1, geometry: RenderGeometryV1?,
     ): NativeEvidence {
         val wave = File(dir, "transition.wav")
         val render = TimeSource.Monotonic.markNow()
@@ -244,7 +244,7 @@ internal object Vc108AuditionCli {
         val probeTime = TimeSource.Monotonic.markNow()
         execute(renderer, probeScript, probeFile, File(dir, "probe.log"))
         val probeMs = probeTime.elapsedNow().inWholeMilliseconds
-        val native = decodeProbe(probeFile.readText())
+        val native = decodeProbe(probeFile.readText()).copy(finalGeometry = geometry)
         val mixWindows = native.windows.filter { it.contextFlag == 0.0 }
         require(mixWindows.first().startFrame == 0L && mixWindows.last().let { it.startFrame + it.frameCount } == pcm.frames.toLong()) {
             "Native probe does not cover the same timeline as the rendered WAV"
@@ -293,6 +293,12 @@ internal object Vc108AuditionCli {
         put("nativeVerifier", native?.let { auditionJson.encodeToJsonElement(AcousticVerificationReport.serializer(), it) } ?: JsonNull)
         put("gates", buildJsonObject {
             for (gate in AcousticGate.entries) put(gate.name, if (gate in unmeasured) JsonNull else JsonPrimitive(native?.gates?.get(gate) == true))
+        })
+        if (native?.metrics?.keys?.any { it.startsWith("craft") } == true) put("craftChecks", buildJsonObject {
+            for (name in listOf("Geometry", "Tease", "Landing", "Bass", "Voice", "BeatLock", "Downbeat", "Loop")) {
+                val pass = native.metrics["craft" + name + "Pass"]
+                put(name, if (pass == null) JsonNull else JsonPrimitive(pass == 1.0))
+            }
         })
         // vc110: the verdict is a safety statement, not a gate tally. Missing evidence
         // and advisory gate failures are reported below, never used as a refusal.

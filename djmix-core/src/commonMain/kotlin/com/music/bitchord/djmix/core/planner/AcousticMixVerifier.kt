@@ -7,6 +7,7 @@ import com.music.bitchord.djmix.core.contracts.AcousticHardDefect
 import com.music.bitchord.djmix.core.contracts.AcousticProbeSource
 import com.music.bitchord.djmix.core.contracts.AcousticVerdict
 import com.music.bitchord.djmix.core.contracts.AcousticVerificationReport
+import com.music.bitchord.djmix.core.contracts.CraftMove
 import com.music.bitchord.djmix.core.contracts.DjTechnique
 import com.music.bitchord.djmix.core.contracts.EnergyGainPoint
 import com.music.bitchord.djmix.core.contracts.LyricPhraseSpan
@@ -443,6 +444,8 @@ object AcousticMixVerifier {
         fun baselineAt(time: Double) = preBaseline + (postBaseline - preBaseline) * (time / energyDuration).coerceIn(0.0, 1.0)
         var cutPeak = -120.0
         var vocalRun = 0.0
+        var dualVoiceMs = 0.0
+        var dualLowMs = 0.0
         var longestVocal = 0.0
         var bassRun = 0.0
         var longestBass = 0.0
@@ -469,11 +472,12 @@ object AcousticMixVerifier {
             if (span <= 0) continue
             val t = (start + end) / 2
             val outVocalActive = if (outVocalStemmed) window.outgoingVocalRms > amp(-22.0)
-                else outgoingLyrics.any { it.contains(plan.outgoingAt(t)) } && window.outgoingDryRms > amp(-30.0)
+                else outgoingLyrics.any { it.contains(plan.outgoingRhythmAt(t)) } && window.outgoingDryRms > amp(-30.0)
             val inVocalActive = if (inVocalStemmed) window.incomingVocalRms > amp(-22.0)
                 else incomingLyrics.any { it.contains(plan.incomingAt(t)) } && window.incomingDryRms > amp(-30.0)
             val lyricClash = lyricEvidence && outVocalActive && inVocalActive
             val stemClash = isolatedVocals && window.outgoingVocalRms > amp(-22.0) && window.incomingVocalRms > amp(-22.0)
+            if (stemClash || lyricClash) dualVoiceMs += span
             vocalRun = if (stemClash || lyricClash) vocalRun + span else 0.0
             longestVocal = maxOf(longestVocal, vocalRun)
             val subReference = maxOf(window.outgoingSubBassRms, window.incomingSubBassRms)
@@ -481,6 +485,7 @@ object AcousticMixVerifier {
                 abs(db(window.outgoingSubBassRms) - db(window.incomingSubBassRms)) <= 12.0
             if (window.summedSubBassRms != null) foundBass = true
             if (comparable) {
+                dualLowMs += span
                 val delta = window.summedSubBassRms?.let { db(it) - db(subReference) }
                 if (delta != null && (delta > 2.5 || delta < -3.5)) {
                     bassRun += span
@@ -724,6 +729,65 @@ object AcousticMixVerifier {
         val strike = (curves?.strike?.times(1000) ?: (plan.swapDownbeatMs - plan.frozenExitMs).toDouble())
         fun near(items: Collection<AcousticProbeWindow>, start: Double, end: Double) =
             items.filter { it.startFrame * scale >= start && (it.startFrame + it.frameCount) * scale <= end }
+        // Diagnostic checks on rendered decks. Missing evidence stays absent. No synthetic score
+        // or new playback refusal: a failed check belongs in the listening comparison.
+        if (native && move?.craft != null && !nonFinitePcm) {
+            val blend = move.craft
+            val drop = blend.move == CraftMove.HOOK_BUILD_DROP
+            val loop = move.outgoingLoopStartSec != null
+            fun check(name: String, ok: Boolean) { metrics["craft" + name + "Pass"] = if (ok) 1.0 else 0.0 }
+            check("Geometry", blend.teaseBars >= 4 && blend.teaseBars + blend.carryBars >= 8 &&
+                (blend.carryBars >= 4 || drop && blend.carryBars == 0))
+            fun relativeB(from: Double, to: Double): Double? {
+                var played = 0.0
+                var source = 0.0
+                for (w in near(mix, from, to)) {
+                    val ref = referencesB[w.startFrame]?.takeIf { it.frameCount == w.frameCount } ?: return null
+                    played += w.incomingDryRms * w.incomingDryRms * w.frameCount
+                    source += ref.incomingDryRms * ref.incomingDryRms * w.frameCount
+                }
+                return if (!source.isFinite() || source <= 1e-10) null else 10 * log10((played / source).coerceAtLeast(1e-12))
+            }
+            val early = relativeB(.05 * strike, .45 * strike)
+            val late = relativeB(.55 * strike, .95 * strike)
+            if (early != null && late != null) {
+                metrics["craftEarlyBdb"] = early
+                metrics["craftLateBdb"] = late
+                check("Tease", late in -10.0..-.5 && late > early)
+            }
+            val beforeLanding = near(mix, strike - 2 * beatMs, strike)
+            val afterLanding = near(mix, strike, strike + 2 * beatMs)
+            fun level(group: List<AcousticProbeWindow>) = meanLufs(group)?.takeIf {
+                group.sumOf { it.frameCount.toLong() } * scale >= 1.5 * beatMs
+            }
+            val left = level(beforeLanding)
+            val right = level(afterLanding)
+            if (left != null && right != null) {
+                metrics["craftLandingStepLu"] = right - left
+                check("Landing", right - left in (if (drop) -1.5..5.5 else -2.0..2.5))
+            }
+            if (foundBass) {
+                metrics["craftDualBassMs"] = dualLowMs
+                check("Bass", dualLowMs <= 350)
+            }
+            if (vocalEvidence) {
+                metrics["craftDualVoiceMs"] = dualVoiceMs
+                check("Voice", dualVoiceMs <= 1500)
+            }
+            val tolerance = if (loop) 15.0 else 20.0
+            if (lag != null) check("BeatLock", abs(lag) <= tolerance)
+            probe.finalGeometry?.let { geometry ->
+                val at = MusicalEventAlignment.sourceAt(geometry.inbound, strike, probe.sampleRateHz)
+                val bars = request.inTrack.craft?.barStartMs ?: request.inTrack.downbeatsMs
+                if (at != null) bars.minOfOrNull { abs(it - at) }?.let { error ->
+                    metrics["craftDownbeatErrorMs"] = error
+                    check("Downbeat", error <= tolerance)
+                }
+            }
+            if (loop && request.outTrack.craft != null) check("Loop", CraftPlanner.hooks(request.outTrack, blend.move).any {
+                it.startMs / 1000.0 == move.outgoingLoopStartSec && it.endMs / 1000.0 == move.outgoingLoopEndSec
+            })
+        }
         val localA = meanLufs(near(referencesA.values, maxOf(0.0, strike - 4 * beatMs), strike))
         val localB = meanLufs(near(referencesB.values, strike, strike + 4 * beatMs))
         val measuredTrim = if (localA != null && localB != null && localA > -45 && localB > -45) localA - localB else null
