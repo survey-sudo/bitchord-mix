@@ -1865,14 +1865,25 @@ internal object ClubEnginePlanner {
                 ?.times(1000)?.roundToLong() ?: (swap + (finishAt - outAt) / move.outgoingRate).roundToLong())
                 .takeIf { it in 0..(release - 450) }
         }
-        val keyClashBlend = move.technique == DjTechnique.PHRASE_BLEND && move.beatMatched && !move.nativeDrop &&
+        val globalKeyClash = move.technique == DjTechnique.PHRASE_BLEND && move.beatMatched && !move.nativeDrop &&
             out.keyConfidence >= .65f && incoming.keyConfidence >= .65f &&
             CamelotKey.compatibilityScore(out.keyCamelot, incoming.keyCamelot, out.keyConfidence, incoming.keyConfidence) < .5
+        val craft = move.craft
+        val craftKeyClash = craft != null && craft.move == CraftMove.MARRIED && craft.mask.keyClash
+        val keyClashBlend = globalKeyClash || craftKeyClash
         val drumsOnlyLead = keyClashBlend && request.stemsExpected && !request.preferNoStemVariant
+        // With both vocal splits prepared, a vocal-clashing craft tease keeps B's voice out of A's way
+        // through its own vocal stem. Dry renders keep the existing craft curves untouched.
+        val craftVocalDuck = !drumsOnlyLead && craft?.mask?.vocalClash == true &&
+            request.stemsExpected && !request.preferNoStemVariant
         val stemTargets = if (request.preferNoStemVariant) emptySet() else buildSet {
             when (move.technique) {
-                DjTechnique.PHRASE_BLEND -> if (drumsOnlyLead) {
-                    StemKind.entries.forEach { add(DeckStemRequirement(DeckTarget.IN, it)) }
+                DjTechnique.PHRASE_BLEND -> when {
+                    drumsOnlyLead -> StemKind.entries.forEach { add(DeckStemRequirement(DeckTarget.IN, it)) }
+                    craftVocalDuck -> {
+                        add(DeckStemRequirement(DeckTarget.OUT, StemKind.VOCALS))
+                        add(DeckStemRequirement(DeckTarget.IN, StemKind.VOCALS))
+                    }
                 }
                 DjTechnique.INSTRUMENTAL_BED -> {
                     add(DeckStemRequirement(DeckTarget.OUT, StemKind.VOCALS))
@@ -1948,11 +1959,17 @@ internal object ClubEnginePlanner {
             } else null
         }.distinctBy { it.mixMs }
         if (move.technique == DjTechnique.BASS_TRADE && bassEdges.isEmpty()) return null
-        return plan.copy(planId = if (drumsOnlyLead) plan.planId + "-drumlead" else plan.planId,
+        return plan.copy(planId = when {
+                drumsOnlyLead -> plan.planId + "-drumlead"
+                craftVocalDuck -> plan.planId + "-vocduck"
+                else -> plan.planId
+            },
             requiredStems = stemTargets, hasNoStemVariant = plan.hasNoStemVariant && stemTargets.isEmpty(),
             recipeParams = plan.recipeParams + (vocalEntry?.let { mapOf("vocalEntrySec" to it / 1000.0) } ?: emptyMap()) +
-                (if (keyClashBlend) mapOf("phraseKeyClash" to 1.0, "phraseDrumLead" to if (drumsOnlyLead) 1.0 else 0.0)
-                    else emptyMap()),
+                (if (globalKeyClash || (craftKeyClash && drumsOnlyLead))
+                    mapOf("phraseKeyClash" to 1.0, "phraseDrumLead" to if (drumsOnlyLead) 1.0 else 0.0)
+                    else emptyMap()) +
+                (if (craftVocalDuck) mapOf("craftVocalDuck" to 1.0) else emptyMap()),
             outgoingPitchSemitones = 0, choreography = move.copy(bassSwap = bassEdges.isNotEmpty(), bassEdges = bassEdges,
             melodySwap = harmony?.let { it.recommendMelodySwap || it.bestShiftSemitones != 0 } ?: run {
                 val a = CamelotKey.parse(out.keyCamelot)

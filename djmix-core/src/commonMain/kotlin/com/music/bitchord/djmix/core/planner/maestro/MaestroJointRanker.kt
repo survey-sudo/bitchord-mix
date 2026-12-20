@@ -61,9 +61,6 @@ internal object MaestroJointRanker {
     private val ARRIVAL_MOVES = setOf(DjTechnique.DROP_SWAP, DjTechnique.DOUBLE_DROP, DjTechnique.RISER_BUILD_DROP,
         DjTechnique.LOOP_ROLL_DROP_SLAM, DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE)
 
-    /** Score margin within which a recent trick is filtered for variety; beyond this, the stronger fit wins. */
-    private const val VARIETY_SCORE_TOLERANCE = 0.06
-    private const val RECIPE_VARIETY_WINDOW = 3
     private const val BAR_ALIGNED_LANDING_FIT = .72
     private const val MARRIED_AUDIBLE_SHARE = .5
     private const val CUT_PEAK_FIT = .50
@@ -270,7 +267,8 @@ internal object MaestroJointRanker {
     internal fun rankWithEvidence(request: PlannerRequest, candidates: List<TransitionPlanV1>, limit: Int,
         trace: PlanTrace? = null, counterfactual: Counterfactual? = null, readinessLabel: String? = null): Ranking? {
         if (candidates.isEmpty() || limit <= 0) return null
-        val recent = AcousticMixVerifier.recentSignatures(request)
+        val recent = SessionPacer.recentTricks(request)
+        val policy = SessionPacer.policyForEnergy(request.mixEnergy)
         val ranked = scored(request, candidates, trace, orderCraft = false)
         val readiness = request.stemReadiness
         val readyByPlan = if (readiness == null) emptyMap() else ranked.associate { (plan, _) ->
@@ -281,9 +279,7 @@ internal object MaestroJointRanker {
             if (!ok) trace?.reject(plan, "stems-not-ready")
             ok
         }
-        val recentRecipes = request.recentRecipeIds.ifEmpty {
-            request.recentTechniques.map { it.trueDjRecipeId }
-        }.mapNotNull { it.trim().uppercase().takeIf(String::isNotEmpty) }.takeLast(RECIPE_VARIETY_WINDOW).toSet()
+        val recentRecipes = SessionPacer.recentRecipes(request)
         fun afterVariety(entries: List<Pair<TransitionPlanV1, CandidateScore>>): List<Pair<TransitionPlanV1, CandidateScore>> {
             val distinct = entries.distinctBy { (plan, _) ->
                 if (plan.recipeParams["naturalFadeOut"] == 1.0) "NATURAL_FADE_OUT"
@@ -294,7 +290,7 @@ internal object MaestroJointRanker {
                 .maxOfOrNull { it.second.fit } ?: Double.NEGATIVE_INFINITY
             val afterTricks = distinct.filterNot { (plan, score) ->
                 score.parts["defaultLongBlend"] != 1.0 && plan.recipeParams["naturalFadeOut"] != 1.0 &&
-                    plan.choreography?.technique?.signatureMove in recent && score.fit - bestFreshFit <= VARIETY_SCORE_TOLERANCE
+                    plan.choreography?.technique?.signatureMove in recent && score.fit - bestFreshFit <= policy.scoreTolerance
             }.ifEmpty { distinct }
             return avoidRecentRecipes(afterTricks, recentRecipes, request.mixEnergy)
         }
@@ -351,7 +347,7 @@ internal object MaestroJointRanker {
         recentRecipes: Set<String>,
         mixEnergy: Int,
     ): List<Pair<TransitionPlanV1, CandidateScore>> {
-        val tolerance = VARIETY_SCORE_TOLERANCE * energyFraction(mixEnergy)
+        val tolerance = SessionPacer.policyForEnergy(mixEnergy).scoreTolerance * energyFraction(mixEnergy)
         if (recentRecipes.isEmpty() || tolerance <= 0.0) return entries
         val (fresh, freshScore) = entries.firstOrNull { (plan, _) -> plan.recipeId !in recentRecipes } ?: return entries
         // The first fresh candidate could become the winner: require at least
@@ -481,7 +477,8 @@ internal object MaestroJointRanker {
             emptyList() else ordinary.filter { (plan, score) ->
                 val move = plan.choreography?.technique
                 move != null && move != DjTechnique.PHRASE_BLEND &&
-                    (score.parts["tilt"] ?: 0.0) > 0 && score.fit >= best.second.fit - VARIETY_SCORE_TOLERANCE &&
+                    (score.parts["tilt"] ?: 0.0) > 0 &&
+                    score.fit >= best.second.fit - SessionPacer.policyForEnergy(request.mixEnergy).scoreTolerance &&
                     score.parts["inLandsOnBar"] == 1.0 && score.parts["simulatedEnergyCost"] == 0.0 &&
                     score.parts["dualVocalCost"] == 0.0 && score.parts["liftCost"] == 0.0 &&
                     score.parts["bassCollisionCost"] == 0.0 &&

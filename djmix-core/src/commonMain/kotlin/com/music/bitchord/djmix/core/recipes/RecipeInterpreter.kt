@@ -83,6 +83,8 @@ private val CATALOG_DROP_IDS = setOf("C7", "C8", "F10", "F11")
 // The unmasker cuts at most 6 dB in a band; .6 of that clears a voice without hollowing the other song out.
 private const val VOCAL_FOREGROUND_AMOUNT = .6f
 private const val VOCAL_FOREGROUND_RAMP_SEC = .300
+/** Soft level for an incoming vocal stem under a vocal-clashing craft tease; opens to 1 by the strike. */
+private const val CRAFT_VOCAL_DUCK_GAIN = .35f
 
 internal fun vocalForegroundLane(spans: List<VocalForegroundSpan>, deck: DeckTarget, releaseSec: Double): Vc109AutomationLane? {
     val times = mutableListOf(0.0)
@@ -885,6 +887,7 @@ object RecipeInterpreter {
         return Vc108RackConfig(
             beatSec = beatSec.coerceIn(.1, 4.0),
             vocalUnmaskAmount = if (hasOutgoingVocalSplit && hasIncomingVocalSplit && (vocalFinish != null ||
+                craft?.mask?.vocalClash == true || plan.recipeParams["craftVocalDuck"] == 1.0 ||
                 technique in setOf(DjTechnique.ACAPELLA_RIDE, DjTechnique.STEM_MASHUP_VOCAL_OVER,
                     DjTechnique.STAGGERED_STEM_SHUFFLE))) .45f else 0f,
             vocalReleaseEndFrame = vocalFinish,
@@ -1134,6 +1137,30 @@ object RecipeInterpreter {
                     val phase = step / 16.0
                     minOf(handover, start + rise * phase) to (phase * phase * (3 - 2 * phase)).toFloat()
                 }).toMap().toList()
+                lanes[DeckTarget.IN to EnvelopeKind.STEM_VOCALS] = EnvelopeLane(DeckTarget.IN, EnvelopeKind.STEM_VOCALS,
+                    points.map { it.first }, points.map { it.second })
+            }
+            // A vocal-clashing craft tease with B's vocal stem prepared softly ducks it under A and
+            // opens it onto the strike. An explicit incoming vocal delay lane already owns this stem.
+            if (move.craft?.mask?.vocalClash == true && plan.recipeParams["phraseDrumLead"] != 1.0 &&
+                move.incomingVocalDelayMs <= 0 && stems.any { it.deck == DeckTarget.IN && it.stem == StemKind.VOCALS }
+            ) {
+                val strike = (curves?.strike ?: ctx.sSec).coerceIn(0.0, handover)
+                val duck = CRAFT_VOCAL_DUCK_GAIN
+                val points = ArrayList<Pair<Double, Float>>()
+                if (strike > 1e-6) {
+                    points += 0.0 to duck
+                    for (step in 1..16) {
+                        val u = step / 16.0
+                        val time = strike * u
+                        if (time <= points.last().first + 1e-7) continue
+                        val value = if (step == 16) 1f else duck + (1f - duck) * (u * u * (3 - 2 * u)).toFloat()
+                        points += time to value
+                    }
+                } else {
+                    points += 0.0 to 1f
+                }
+                if (handover > points.last().first + 1e-7) points += handover to 1f
                 lanes[DeckTarget.IN to EnvelopeKind.STEM_VOCALS] = EnvelopeLane(DeckTarget.IN, EnvelopeKind.STEM_VOCALS,
                     points.map { it.first }, points.map { it.second })
             }

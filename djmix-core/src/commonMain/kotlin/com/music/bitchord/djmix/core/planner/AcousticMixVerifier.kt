@@ -347,16 +347,17 @@ object AcousticMixVerifier {
             maxOf(m("localExcessRiseLu") - MAX_LOCAL_RISE_LU, MAX_LOCAL_FALL_LU - m("localExcessFallLu")))
     }
 
-    internal fun recentSignatures(request: PlannerRequest): Set<DjTechnique> {
-        // Everyday blends do not spend the last-three-tricks window at any energy.
+    internal fun recentSignatures(request: PlannerRequest, window: Int = 3): Set<DjTechnique> {
+        // Everyday blends do not spend a trick cooldown slot at any energy.
+        if (window <= 0) return emptySet()
         val everyday = { move: DjTechnique -> move == DjTechnique.PHRASE_BLEND }
         val recent = request.recentTechniques.map { it.signatureMove }.filterNot(everyday)
-            .takeLast(3).ifEmpty {
+            .takeLast(window).ifEmpty {
             request.recentRecipeIds.asReversed().asSequence().flatMap { rawId ->
                 val id = rawId.trim().uppercase()
                 if (id == DjTechnique.PHRASE_BLEND.trueDjRecipeId) emptyList() else
                     DjTechnique.entries.filter { it.name == id || it.festivalRecipeId == id || it.trueDjRecipeId == id }
-            }.map { it.signatureMove }.filterNot(everyday).distinct().take(3).toList()
+            }.map { it.signatureMove }.filterNot(everyday).distinct().take(window).toList()
         }
         return recent.toSet()
     }
