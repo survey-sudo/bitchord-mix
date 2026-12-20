@@ -18,11 +18,14 @@ import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
 import androidx.media3.common.Player
+import com.music.bitchord.playback.AudioOutputStatus
 import com.music.bitchord.playback.audio.AudioBlock
 import com.music.bitchord.playback.audio.DspChain
 import com.music.bitchord.playback.audio.OutputMeter
 import com.music.bitchord.playback.audio.OutputMeters
+import java.io.BufferedOutputStream
 import java.io.File
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
@@ -111,6 +114,8 @@ internal class EngineOutput(
      * attached to it survives a route replacement. 0 lets the platform pick (then it is not stable). */
     private val sessionId: Int,
     private val failed: (Throwable) -> Unit,
+    /** Only used to open the optional ADPF performance hint session; null keeps hints off. */
+    private val context: Context? = null,
 ) {
     /** Applied to the live AudioTrack at once and to every AudioTrack built after a route replacement. */
     @Volatile var preferred: AudioDeviceInfo? = preferredDevice
@@ -186,6 +191,8 @@ internal class EngineOutput(
     }
     private val capture = FloatArray(30 * 48000 * 2)
     @Volatile private var written = 0L
+    /** QA-only continuous pre-sink tap; null unless explicitly armed by [startQaPreSinkCapture]. */
+    @Volatile private var qaTap: QaPreSinkWavTap? = null
 
     /** [gain] is the track's loudness-normalization gain, the one the ExoPlayer path applies. */
     fun move(tape: Tape, frame: Long, skip: Boolean, gain: Float, token: Long): Long {
@@ -223,29 +230,50 @@ internal class EngineOutput(
         return start
     }
 
+    private fun queryHalFrames(): Int {
+        val ctx = context ?: return OutputBuffering.DEFAULT_HAL_FRAMES
+        return runCatching {
+            val am = ctx.getSystemService(AudioManager::class.java)
+            am?.getProperty(AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER)?.toIntOrNull()?.takeIf { it > 0 }
+        }.getOrNull() ?: OutputBuffering.DEFAULT_HAL_FRAMES
+    }
+
     private fun newTrack(): AudioTrack {
         val mask = AudioFormat.CHANNEL_OUT_STEREO
         val format = AudioFormat.ENCODING_PCM_FLOAT
+        val routeKind = AudioOutputStatus.current.value.routeKind
+        val halFrames = queryHalFrames()
+        val profile = OutputBuffering.trackProfileFor(
+            routeKind,
+            AudioTrack.getMinBufferSize(48000, mask, format),
+            halFrames,
+        )
         return AudioTrack.Builder().setAudioAttributes(EngineFocus.attributes)
             .apply { if (sessionId > 0) setSessionId(sessionId) }
             .setAudioFormat(AudioFormat.Builder().setEncoding(format).setSampleRate(48000).setChannelMask(mask).build())
-            .setBufferSizeInBytes(OutputBuffering.deviceBufferBytes(ringFrames, AudioTrack.getMinBufferSize(48000, mask, format)))
-            // Playback, not a call or a game: the deep-buffer output with its long mixer period, never the fast mixer.
-            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_POWER_SAVING)
+            .setBufferSizeInBytes(profile.bufferBytes)
+            // Bluetooth stays on the power-saving deep-buffer output; direct routes use a smaller mixer buffer.
+            .setPerformanceMode(profile.performanceMode)
             .setTransferMode(AudioTrack.MODE_STREAM).build().also {
                 ledger.newDevice()
                 preferred?.let { device -> it.setPreferredDevice(device) }
-                val limit = OutputBuffering.maxStartFrames(ringFrames)
+                val bufferFrames = it.bufferSizeInFrames
+                val limit = if (bufferFrames > OutputBuffering.BLOCK_FRAMES) {
+                    OutputBuffering.maxStartFrames(minOf(ringFrames, bufferFrames))
+                } else {
+                    null
+                }
                 val threshold = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    if (it.startThresholdInFrames > limit) it.setStartThresholdInFrames(limit)
+                    if (limit != null && it.startThresholdInFrames > limit) it.setStartThresholdInFrames(limit)
                     it.startThresholdInFrames
                 } else {
                     // Older tracks use the effective buffer size as their start threshold.
-                    if (it.bufferSizeInFrames > limit) it.setBufferSizeInFrames(limit)
+                    if (limit != null && bufferFrames > limit) it.setBufferSizeInFrames(limit)
                     null
                 }
                 it.addOnRoutingChangedListener(route, Handler(Looper.getMainLooper()))
-                android.util.Log.i("BitChordEngine", "track buffer=${it.bufferSizeInFrames} capacity=${it.bufferCapacityInFrames} " +
+                android.util.Log.i("BitChordEngine", "track route=${routeKind.name} perfMode=${profile.performanceMode} " +
+                    "target=${profile.targetFrames} buffer=$bufferFrames capacity=${it.bufferCapacityInFrames} " +
                     "ring=$ringFrames startThreshold=${threshold ?: "implicit"}")
             }
     }
@@ -307,113 +335,141 @@ internal class EngineOutput(
             val ms = ((cursor - head) / (48 * 4)).coerceIn(1L, 10L)
             LockSupport.parkNanos(ms * 1_000_000L)
         }
-        while (!stopping) {
-            com.music.bitchord.playback.DevelopmentHooks.checkWriter(sessionId)
-            val nowNs = SystemClock.elapsedRealtimeNanos()
-            val gapMs = (nowNs - passNs) / 1_000_000L
-            passNs = nowNs
-            if (running && (!playing || noisyTripped.get()) && !dead) { device.pause(); running = false }
-            account()
-            if (ledger.observe(device.underrunCount) > 0) {
-                underrunGapMs = gapMs
-                underrunFillMs = previousFill / 48
-            }
-            previousFill = cursor - head
-            if (dead || changed.getAndSet(false)) {
-                val id = device.routedDevice?.id ?: 0
-                if (dead || (routedId != 0 && id != 0 && id != routedId)) {
-                    device.removeOnRoutingChangedListener(route)
-                    if (!dead) device.pause()
-                    device.release()
-                    device = newTrack()
-                    track = device
-                    val neededFrames = alignedPendingFrames(device.bufferSizeInFrames)
-                    if (neededFrames > pendingFrames) {
-                        val grown = FloatArray(neededFrames * 2)
-                        val keepFrom = maxOf(head, written - pendingFrames)
-                        for (f in keepFrom until written) {
-                            val srcOff = (f * 2 % pending.size).toInt()
-                            val dstOff = (f * 2 % grown.size).toInt()
-                            grown[dstOff] = pending[srcOff]
-                            grown[dstOff + 1] = pending[srcOff + 1]
-                        }
-                        pending = grown
-                        pendingFrames = neededFrames
-                    }
-                    base = head
-                    cursor = head
-                    last = 0
-                    running = false
-                    primed = false
-                    gain = -1f
-                    dead = false
-                    routes++
-                }
-                // Never wipe a known routedId when a transient callback reports null routedDevice.
-                if (id != 0) routedId = id
-            }
-            if (gain != volume) { gain = volume; device.setVolume(gain) }
-            if (!playing || noisyTripped.get()) {
-                if (running && !dead) { device.pause(); running = false }
-                writerParked = true
-                LockSupport.park()
-                writerParked = false
-                continue
-            }
-            writerParked = false
-            // Apply the latest volume before restarting a primed device. Its full
-            // buffer won't accept a write until playback resumes.
-            if (primed && !running) { device.play(); running = true }
-            if (cursor == written) {
-                if (written - head + OutputBuffering.BLOCK_FRAMES > pendingFrames) {
-                    waitForAudio(); continue
-                }
-                val n = NativeEngine.read(handle, cursor, block.samples)
-                if (n == 0) { waitForAudio(); continue }
-                copyIntoRing(block.samples, capture, cursor * 2, n * 2)
-                block.reset(n)
-                // Normalization is applied per deck inside the engine and the native true-peak limiter
-                // already sits in front of this chain, so the end-of-chain limiter stays off unless
-                // EQ, spatial or transition filtering needs it (the same rule as the ExoPlayer path).
-                dsp.process(block, holdMixLimiter = false)
-                meter.onBlock(block.samples, n, OutputMeter.NO_POSITION, true)
-                lastBlockWallMs = System.currentTimeMillis()
-                copyIntoRing(block.samples, pending, cursor * 2, n * 2)
-                written += n
-            }
-            if (!playing || noisyTripped.get()) {
-                if (running && !dead) { device.pause(); running = false }
-                writerParked = true
-                LockSupport.park()
-                writerParked = false
-                continue
-            }
-            val offset = (cursor * 2 % pending.size).toInt()
-            val n = minOf(((written - cursor) * 2).toInt(), pending.size - offset)
-            val sent = device.write(pending, offset, n, AudioTrack.WRITE_NON_BLOCKING)
-            when {
-                sent == AudioTrack.ERROR_DEAD_OBJECT -> dead = true
-                sent < 0 -> error("AudioTrack.write: $sent")
-                sent == 0 -> waitForAudio()
-                else -> {
-                    cursor += sent / 2
-                    primed = true
-                    if (!running && playing && !noisyTripped.get()) { device.play(); running = true }
-                }
-            }
-        }
-        if (!dead) {
-            if (running) device.pause()
-            // The device keeps consuming for a few ms after pause(), so the read above is stale and
-            // the next flush would crossfade from a point already heard and replay it. Wait until the
-            // head holds still (two reads 5 ms apart agree; bounded) and account for the rest.
-            var previous = -1L
-            for (i in 0 until 20) {
+        // One preallocated direct buffer for every non-blocking AudioTrack write on this thread.
+        val writeDirect = ByteBuffer.allocateDirect(OutputBuffering.BLOCK_FRAMES * 8).order(ByteOrder.nativeOrder())
+        val writeFloats = writeDirect.asFloatBuffer()
+        val hint = AdpfHintSession.open(context, intArrayOf(Process.myTid()))
+        try {
+            while (!stopping) {
+                com.music.bitchord.playback.DevelopmentHooks.checkWriter(sessionId)
+                val nowNs = SystemClock.elapsedRealtimeNanos()
+                val gapMs = (nowNs - passNs) / 1_000_000L
+                passNs = nowNs
+                if (running && (!playing || noisyTripped.get()) && !dead) { device.pause(); running = false }
                 account()
-                if (head == previous) break
-                previous = head
-                Thread.sleep(5)
+                if (ledger.observe(device.underrunCount) > 0) {
+                    underrunGapMs = gapMs
+                    underrunFillMs = previousFill / 48
+                }
+                previousFill = cursor - head
+                if (dead || changed.getAndSet(false)) {
+                    val id = device.routedDevice?.id ?: 0
+                    if (dead || (routedId != 0 && id != 0 && id != routedId)) {
+                        device.removeOnRoutingChangedListener(route)
+                        if (!dead) device.pause()
+                        device.release()
+                        device = newTrack()
+                        track = device
+                        val neededFrames = alignedPendingFrames(device.bufferSizeInFrames)
+                        if (neededFrames > pendingFrames) {
+                            val grown = FloatArray(neededFrames * 2)
+                            val keepFrom = maxOf(head, written - pendingFrames)
+                            for (f in keepFrom until written) {
+                                val srcOff = (f * 2 % pending.size).toInt()
+                                val dstOff = (f * 2 % grown.size).toInt()
+                                grown[dstOff] = pending[srcOff]
+                                grown[dstOff + 1] = pending[srcOff + 1]
+                            }
+                            pending = grown
+                            pendingFrames = neededFrames
+                        }
+                        base = head
+                        cursor = head
+                        last = 0
+                        running = false
+                        primed = false
+                        gain = -1f
+                        dead = false
+                        routes++
+                    }
+                    // Never wipe a known routedId when a transient callback reports null routedDevice.
+                    if (id != 0) routedId = id
+                }
+                if (gain != volume) { gain = volume; device.setVolume(gain) }
+                if (!playing || noisyTripped.get()) {
+                    if (running && !dead) { device.pause(); running = false }
+                    writerParked = true
+                    LockSupport.park()
+                    writerParked = false
+                    continue
+                }
+                writerParked = false
+                // Apply the latest volume before restarting a primed device. Its full
+                // buffer won't accept a write until playback resumes.
+                if (primed && !running) { device.play(); running = true }
+                var workStartNs = 0L
+                var processedBlock = false
+                if (cursor == written) {
+                    if (written - head + OutputBuffering.BLOCK_FRAMES > pendingFrames) {
+                        waitForAudio(); continue
+                    }
+                    workStartNs = System.nanoTime()
+                    val n = NativeEngine.read(handle, cursor, block.samples)
+                    if (n == 0) { waitForAudio(); continue }
+                    copyIntoRing(block.samples, capture, cursor * 2, n * 2)
+                    block.reset(n)
+                    // Normalization is applied per deck inside the engine and the native true-peak limiter
+                    // already sits in front of this chain, so the end-of-chain limiter stays off unless
+                    // EQ, spatial or transition filtering needs it (the same rule as the ExoPlayer path).
+                    dsp.process(block, holdMixLimiter = false)
+                    // QA-only pre-sink tap: exact post-DSP float32 samples handed to the AudioTrack.
+                    qaTap?.push(block.samples, n)
+                    meter.onBlock(block.samples, n, OutputMeter.NO_POSITION, true)
+                    lastBlockWallMs = System.currentTimeMillis()
+                    copyIntoRing(block.samples, pending, cursor * 2, n * 2)
+                    written += n
+                    processedBlock = true
+                }
+                if (!playing || noisyTripped.get()) {
+                    if (processedBlock) hint?.reportWorkDuration(System.nanoTime() - workStartNs)
+                    if (running && !dead) { device.pause(); running = false }
+                    writerParked = true
+                    LockSupport.park()
+                    writerParked = false
+                    continue
+                }
+                val offset = (cursor * 2 % pending.size).toInt()
+                val availableFloats = minOf(((written - cursor) * 2).toInt(), pending.size - offset)
+                val chunkFloats = minOf(availableFloats, OutputBuffering.BLOCK_FRAMES * 2)
+                val sentBytes: Int
+                if (chunkFloats <= 0) {
+                    sentBytes = 0
+                } else {
+                    writeFloats.clear()
+                    writeFloats.put(pending, offset, chunkFloats)
+                    writeDirect.position(0)
+                    writeDirect.limit(chunkFloats * 4)
+                    sentBytes = device.write(writeDirect, chunkFloats * 4, AudioTrack.WRITE_NON_BLOCKING)
+                }
+                val workElapsedNs = if (processedBlock) System.nanoTime() - workStartNs else 0L
+                when {
+                    sentBytes == AudioTrack.ERROR_DEAD_OBJECT -> dead = true
+                    sentBytes < 0 -> error("AudioTrack.write: $sentBytes")
+                    sentBytes == 0 -> waitForAudio()
+                    else -> {
+                        if (sentBytes % 8 != 0) error("AudioTrack.write unaligned bytes: $sentBytes")
+                        cursor += sentBytes / 8
+                        primed = true
+                        if (!running && playing && !noisyTripped.get()) { device.play(); running = true }
+                    }
+                }
+                if (processedBlock) hint?.reportWorkDuration(workElapsedNs)
             }
+            if (!dead) {
+                if (running) device.pause()
+                // The device keeps consuming for a few ms after pause(), so the read above is stale and
+                // the next flush would crossfade from a point already heard and replay it. Wait until the
+                // head holds still (two reads 5 ms apart agree; bounded) and account for the rest.
+                var previous = -1L
+                for (i in 0 until 20) {
+                    account()
+                    if (head == previous) break
+                    previous = head
+                    Thread.sleep(5)
+                }
+            }
+        } finally {
+            hint?.close()
         }
     }
 
@@ -446,6 +502,19 @@ internal class EngineOutput(
         }.array()
     }
 
+    /** QA-only, default-OFF: arms a continuous tap of the exact post-DSP samples handed to the AudioTrack. */
+    @Synchronized fun startQaPreSinkCapture(file: File) {
+        stopQaPreSinkCapture()
+        qaTap = QaPreSinkWavTap(file).start()
+    }
+
+    /** QA-only: disarms the pre-sink tap, patches the WAV header, and returns frames written (0 when not armed). */
+    @Synchronized fun stopQaPreSinkCapture(): Long {
+        val tap = qaTap ?: return 0L
+        qaTap = null
+        return tap.close()
+    }
+
     fun halt() {
         stopping = true
         writerParked = true
@@ -455,11 +524,180 @@ internal class EngineOutput(
         writer?.join()
         renderer = null
         writer = null
+        stopQaPreSinkCapture()
     }
     fun close() {
         halt()
         track?.removeOnRoutingChangedListener(route)
         track?.release()
         NativeEngine.destroy(handle)
+    }
+}
+
+/**
+ * QA-only continuous pre-sink WAV tap: 48 kHz, stereo, IEEE-float32.
+ *
+ * The audio writer thread pushes each post-DSP block into a preallocated bounded ring without blocking or
+ * allocating; a small background thread drains it to disk. The WAV header is patched with the exact RIFF/data
+ * byte lengths when [close] finishes. Nothing here runs unless explicitly started.
+ */
+internal class QaPreSinkWavTap(private val file: File) {
+    private val capacityFrames = CAPACITY_FRAMES
+    private val ring = FloatArray(capacityFrames * 2)
+    /** Monotonic totals written by the single producer/consumer; only their difference is meaningful. */
+    @Volatile private var produced = 0L
+    @Volatile private var consumed = 0L
+    @Volatile private var stopping = false
+    @Volatile private var started = false
+    @Volatile private var framesWritten = 0L
+    @Volatile private var dropped = 0L
+    @Volatile var failure: Throwable? = null
+        private set
+    private val stop = AtomicBoolean(false)
+    @Volatile private var thread: Thread? = null
+
+    val droppedFrames: Long get() = dropped
+
+    @Synchronized fun start(): QaPreSinkWavTap {
+        if (started) return this
+        file.parentFile?.mkdirs()
+        started = true
+        val t = Thread({ drainLoop() }, "AutoMix-qa-wav").apply {
+            isDaemon = true
+            start()
+        }
+        thread = t
+        return this
+    }
+
+    /** Audio-thread entry point: copies up to the free ring space and drops overflow; never blocks or allocates. */
+    fun push(samples: FloatArray, frames: Int) {
+        if (!started || frames <= 0) return
+        val p = produced
+        val c = consumed
+        val free = capacityFrames - (p - c)
+        if (free <= 0) {
+            dropped += frames
+            return
+        }
+        val take = minOf(frames, free.toInt())
+        var src = 0
+        var dst = ((p % capacityFrames).toInt()) * 2
+        for (f in 0 until take) {
+            ring[dst] = samples[src]
+            ring[dst + 1] = samples[src + 1]
+            src += 2
+            dst += 2
+            if (dst == ring.size) dst = 0
+        }
+        produced = p + take
+        if (take < frames) dropped += (frames - take)
+    }
+
+    @Synchronized fun close(): Long {
+        if (!started) return 0L
+        val t = thread
+        if (stop.compareAndSet(false, true)) {
+            stopping = true
+            if (t != null) LockSupport.unpark(t)
+            t?.join()
+        }
+        return framesWritten
+    }
+
+    private fun drainLoop() {
+        val bytes = ByteBuffer.allocate(CHUNK_FRAMES * BYTES_PER_FRAME).order(ByteOrder.LITTLE_ENDIAN)
+        var stream: BufferedOutputStream? = null
+        var localFrames = 0L
+        try {
+            val out = file.outputStream().buffered(64 * 1024)
+            stream = out
+            out.write(wavHeader(0L))
+            var finalDrain = false
+            while (true) {
+                val p = produced
+                val c = consumed
+                if (c < p) {
+                    val available = (p - c).toInt()
+                    val startFrame = (c % capacityFrames).toInt()
+                    val first = minOf(available, capacityFrames - startFrame)
+                    writeFrames(out, bytes, startFrame, first)
+                    if (first < available) writeFrames(out, bytes, 0, available - first)
+                    consumed = c + available
+                    localFrames += available
+                    continue
+                }
+                if (stopping) {
+                    // Give an in-flight push one more chance to publish before closing the file.
+                    if (!finalDrain) {
+                        finalDrain = true
+                        Thread.yield()
+                        continue
+                    }
+                    break
+                }
+                LockSupport.parkNanos(1_000_000L)
+            }
+            out.flush()
+            out.close()
+            stream = null
+            RandomAccessFile(file, "rw").use { raf ->
+                raf.seek(0)
+                raf.write(wavHeader(localFrames * BYTES_PER_FRAME))
+            }
+            framesWritten = localFrames
+        } catch (t: Throwable) {
+            failure = t
+            runCatching { stream?.close() }
+        }
+    }
+
+    private fun writeFrames(out: BufferedOutputStream, bytes: ByteBuffer, startFrame: Int, frames: Int) {
+        var idx = startFrame * 2
+        var remaining = frames
+        while (remaining > 0) {
+            if (!bytes.hasRemaining()) {
+                out.write(bytes.array(), 0, bytes.position())
+                bytes.clear()
+            }
+            val roomFloats = bytes.remaining() / 4
+            val takeFloats = minOf(remaining * 2, roomFloats)
+            for (i in 0 until takeFloats) {
+                bytes.putFloat(ring[idx])
+                idx += 1
+                if (idx == ring.size) idx = 0
+            }
+            remaining -= takeFloats / 2
+        }
+        out.write(bytes.array(), 0, bytes.position())
+        bytes.clear()
+    }
+
+    companion object {
+        private const val CAPACITY_FRAMES = 96_000 // 2 s @ 48 kHz stereo float32
+        private const val CHUNK_FRAMES = 1_024
+        private const val BYTES_PER_FRAME = 8
+        private const val SAMPLE_RATE = 48_000
+        private const val HEADER_BYTES = 44
+
+        /** 44-byte canonical IEEE-float 48 kHz stereo WAV header for [dataBytes] payload bytes. */
+        fun wavHeader(dataBytes: Long): ByteArray {
+            val data = dataBytes.coerceIn(0L, (Int.MAX_VALUE - 36).toLong()).toInt()
+            return ByteBuffer.allocate(HEADER_BYTES).order(ByteOrder.LITTLE_ENDIAN).apply {
+                put("RIFF".toByteArray(Charsets.US_ASCII))
+                putInt(36 + data)
+                put("WAVE".toByteArray(Charsets.US_ASCII))
+                put("fmt ".toByteArray(Charsets.US_ASCII))
+                putInt(16)
+                putShort(3)
+                putShort(2)
+                putInt(SAMPLE_RATE)
+                putInt(SAMPLE_RATE * BYTES_PER_FRAME)
+                putShort(BYTES_PER_FRAME.toShort())
+                putShort(32)
+                put("data".toByteArray(Charsets.US_ASCII))
+                putInt(data)
+            }.array()
+        }
     }
 }

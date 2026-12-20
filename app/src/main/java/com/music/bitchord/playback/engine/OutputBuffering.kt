@@ -1,5 +1,8 @@
 package com.music.bitchord.playback.engine
 
+import android.media.AudioTrack
+import com.music.bitchord.playback.AudioRouting
+
 /**
  * Sizes for the AudioTrack the engine writes to. The device format is fixed: 48 kHz, stereo, float.
  *
@@ -25,6 +28,44 @@ internal object OutputBuffering {
 
     /** Post-DSP samples kept for a route rewrite: everything queued but not yet heard, which is at most one ring. */
     fun retainedFloats(ringFrames: Int): Int = ringFrames * 2
+
+    /** Bluetooth keeps the deep-buffer/power-saving path with enough room to ride out codec and scheduling jitter. */
+    const val BLUETOOTH_TARGET_FRAMES = 3_840 // 80.0 ms @ 48 kHz
+
+    /** Direct/wired/speaker/USB output targets a small, low-latency mixer buffer. */
+    const val DIRECT_TARGET_FRAMES = 2_048 // ~42.67 ms @ 48 kHz
+
+    /** Typical HAL burst for 48 kHz stereo output; two bursts are 80 ms at 1_920 frames. */
+    const val DEFAULT_HAL_FRAMES = 1_920 // 40.0 ms @ 48 kHz
+
+    data class TrackProfile(val performanceMode: Int, val targetFrames: Int, val bufferBytes: Int)
+
+    /**
+     * Picks the AudioTrack performance mode and buffer sizing for the active route.
+     * Bluetooth stays on the power-saving deep-buffer output (at least 80 ms, or two HAL bursts when the
+     * HAL asks for more). Every other route uses a direct-sized buffer with the default performance mode.
+     */
+    fun trackProfileFor(
+        routeKind: AudioRouting.Kind,
+        platformMinBytes: Int,
+        halFrames: Int = DEFAULT_HAL_FRAMES,
+    ): TrackProfile {
+        val floor = platformMinBytes.coerceAtLeast(0)
+        return if (routeKind == AudioRouting.Kind.BLUETOOTH) {
+            val target = maxOf(BLUETOOTH_TARGET_FRAMES, 2 * halFrames.coerceAtLeast(BLOCK_FRAMES))
+            TrackProfile(
+                performanceMode = AudioTrack.PERFORMANCE_MODE_POWER_SAVING,
+                targetFrames = target,
+                bufferBytes = maxOf(target * FRAME_BYTES, floor),
+            )
+        } else {
+            TrackProfile(
+                performanceMode = AudioTrack.PERFORMANCE_MODE_NONE,
+                targetFrames = DIRECT_TARGET_FRAMES,
+                bufferBytes = maxOf(DIRECT_TARGET_FRAMES * FRAME_BYTES, floor),
+            )
+        }
+    }
 }
 
 /**

@@ -646,6 +646,21 @@ internal class EnginePlayer(
         withContext(serial) { output?.capture(file, start, wav = true, includes = ended.takeUnless { live }) ?: -1L }
     }
 
+    /** QA-only pending pre-sink capture target when armed before [output] is lazily created. */
+    @Volatile private var pendingQaCaptureFile: File? = null
+
+    /** QA-only pass-through: arms the continuous pre-sink WAV tap on the engine output (default OFF). */
+    fun startQaPreSinkCapture(file: File) {
+        pendingQaCaptureFile = file
+        output?.startQaPreSinkCapture(file)
+    }
+
+    /** QA-only pass-through: stops the pre-sink tap, patches the WAV header, and returns frames written. */
+    fun stopQaPreSinkCapture(): Long {
+        pendingQaCaptureFile = null
+        return output?.stopQaPreSinkCapture() ?: 0L
+    }
+
     private fun matchesAnalysis(tape: Tape): Boolean =
         analyzer.analysisMatchesSource(tape.id, tape.sourceKey, tape.sourceHash, tape.canonical)
 
@@ -787,10 +802,19 @@ internal class EnginePlayer(
             val start = try {
                 withContext(serial) {
                     if (epoch != token || closed) return@withContext -1L
-                    val out = output ?: EngineOutput(dsp, preferredDevice, sessionId) { error ->
-                        // The writer thread is gone, so pausing would leave a zombie player.
-                        scope.launch { log("ENGINE_ERROR", error.toString()); fallback(index, position(), null, true) }
-                    }.also { output = it }
+                    val out = output ?: EngineOutput(
+                        dsp,
+                        preferredDevice,
+                        sessionId,
+                        failed = { error ->
+                            // The writer thread is gone, so pausing would leave a zombie player.
+                            scope.launch { log("ENGINE_ERROR", error.toString()); fallback(index, position(), null, true) }
+                        },
+                        context = context,
+                    ).also { created ->
+                        output = created
+                        pendingQaCaptureFile?.let { created.startQaPreSinkCapture(it) }
+                    }
                     applyOutputTrims(out)
                     val moved = out.move(tape, frame, skip, loudness(entry.item.mediaId), deckToken)
                     if (epoch != token || closed) {

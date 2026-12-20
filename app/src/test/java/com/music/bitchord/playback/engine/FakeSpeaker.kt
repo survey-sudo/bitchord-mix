@@ -4,6 +4,7 @@ import android.media.AudioDeviceInfo
 import android.media.AudioRouting
 import android.media.AudioTrack
 import android.os.Handler
+import java.nio.ByteBuffer
 import java.util.concurrent.locks.LockSupport
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
@@ -35,6 +36,25 @@ internal object Speaker {
         for (i in 0 until frames * 2) ring[(read * 2 + queued * 2 + i) % ring.size] = data[offset + i]
         queued += frames
         return frames * 2
+    }
+    /**
+     * Mirrors AudioTrack.write(ByteBuffer, sizeInBytes, writeMode): reads interleaved float frames from the
+     * buffer's current position, advances that position by the accepted byte count, and returns accepted bytes.
+     */
+    @Synchronized fun write(buffer: ByteBuffer, sizeInBytes: Int): Int {
+        writer = Thread.currentThread()
+        val start = buffer.position()
+        val availBytes = minOf(sizeInBytes, buffer.limit() - start).coerceAtLeast(0)
+        val frames = minOf(availBytes / 8, CAPACITY - queued)
+        if (frames <= 0) return 0
+        val view = buffer.duplicate().order(buffer.order())
+        for (i in 0 until frames * 2) {
+            ring[(read * 2 + queued * 2 + i) % ring.size] = view.getFloat(start + i * 4)
+        }
+        queued += frames
+        val acceptedBytes = frames * 8
+        buffer.position(start + acceptedBytes)
+        return acceptedBytes
     }
     @Synchronized fun play() { playing = true }
     @Synchronized fun pause() { playing = false }
@@ -74,6 +94,8 @@ internal object Speaker {
 internal class FakeSpeakerTrack {
     @Implementation fun getState(): Int = AudioTrack.STATE_INITIALIZED
     @Implementation fun write(data: FloatArray, offset: Int, size: Int, mode: Int): Int = Speaker.write(data, offset, size)
+    @Implementation fun write(audioData: ByteBuffer, sizeInBytes: Int, writeMode: Int): Int =
+        Speaker.write(audioData, sizeInBytes)
     @Implementation fun play() = Speaker.play()
     @Implementation fun pause() = Speaker.pause()
     @Implementation fun flush() = Speaker.flush()
