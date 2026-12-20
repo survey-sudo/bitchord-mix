@@ -53,9 +53,14 @@ data class ContextOutcome(
     val seekBackAtMs: Long? = null,
     val seekFromMs: Long? = null,
     val seekToMs: Long? = null,
-    val earlySkipWindowMs: Long = 15_000,
+    val playedThroughAtMs: Long? = null,
+    val earlySkipWindowMs: Long = 5_000,
 ) {
-    val value: Double get() = explicit?.toDouble() ?: if (earlySkipAtMs != null || seekBackAtMs != null) -1.0 else 0.0
+    val value: Double get() = explicit?.toDouble() ?: when {
+        earlySkipAtMs != null || seekBackAtMs != null -> -1.0
+        playedThroughAtMs != null -> .25
+        else -> 0.0
+    }
     val weight: Double get() = if (explicit != null) { if (explicit == 0) 0.0 else 1.0 } else if (value != 0.0) .25 else 0.0
 }
 
@@ -85,6 +90,8 @@ data class ContextFeedback(
     val frozenPlanJson: String,
     val frozenScriptJson: String?,
     val outcome: ContextOutcome = ContextOutcome(),
+    /** Mix-shape features from the frozen plan; old rows without them are ignored by learning. */
+    val mixFeatures: List<Double> = emptyList(),
 ) {
     fun compatible(profile: ContextProfile, nowMs: Long): Boolean = schema == 1 && context.featureVersion == 1 &&
         profileId == profile.profileId && resetEpoch == profile.resetEpoch && origin == FeedbackOrigin.PRODUCTION &&

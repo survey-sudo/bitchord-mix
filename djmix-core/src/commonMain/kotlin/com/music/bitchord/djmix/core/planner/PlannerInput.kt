@@ -83,6 +83,8 @@ data class PlannerRequest(
     @kotlinx.serialization.Transient val stemReadiness: StemReadiness? = null,
     /** Terminal handoff state from the immediately preceding transition, when the outgoing track was its incoming deck. */
     val previousHandoff: com.music.bitchord.djmix.core.contracts.TerminalHandoffState? = null,
+    /** Six learned mix-shape weights; null keeps ranking exactly neutral. */
+    val tasteShape: List<Double>? = null,
 ) {
     init {
         mixEnergy = mixEnergy.coerceIn(0, 100)

@@ -54,6 +54,7 @@ import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
+import kotlin.math.roundToLong
 
 /**
  * Actual heard native execution receipt captured from `MixTimeline`, `present()`, and `cross()`.
@@ -1015,7 +1016,7 @@ class MixExecutor(
         val model = tasteModel ?: return
         runCatching {
             synchronized(model) {
-                val completed = implicitTasteTracker.observe(
+                val observation = implicitTasteTracker.observe(
                     state = previous,
                     nowMs = runCatching { monotonicClockMs() }.getOrNull(),
                     tasteEpoch = runCatching { tasteEpochProvider() }.getOrNull(),
@@ -1023,8 +1024,12 @@ class MixExecutor(
                     learningAllowed = ::tasteSignalAllowed,
                     userSkip = event is MixEvent.UserSkip,
                 ) ?: return@synchronized
-                onContextFeedback?.invoke(completed.planId, completed.generation, TasteSignal.EarlySkipWithin15s,
-                    clockMs(), null, null, completed.tasteEpoch)
+                val signal = when (observation.signal) {
+                    ImplicitTasteTracker.Signal.EARLY_SKIP -> TasteSignal.EarlySkipWithin15s
+                    ImplicitTasteTracker.Signal.PLAYED_THROUGH -> TasteSignal.PostMixPlayedThrough
+                }
+                onContextFeedback?.invoke(observation.mix.planId, observation.mix.generation, signal,
+                    clockMs(), null, null, observation.mix.tasteEpoch)
             }
         }.onFailure { implicitTasteTracker.invalidate() }
     }
@@ -1103,8 +1108,24 @@ class MixExecutor(
                         clockMs(), positionMs, event.toMs, tasteEpochProvider())
                 }
             }
+            is MixEvent.UserSkip -> run {
+                val plan = when (val active = previous) {
+                    is MixState.Running -> active.plan.takeIf { active.lastPositionMs >= it.incomingAudibleAtMs() }
+                    is MixState.HandingOver -> active.plan
+                    else -> null
+                } ?: return@run
+                if (tasteSignalAllowed(plan.recipeId)) onContextFeedback?.invoke(
+                    plan.planId, plan.generation, TasteSignal.EarlySkipWithin15s,
+                    clockMs(), null, null, tasteEpochProvider())
+            }
             else -> Unit
         }
+    }
+
+    private fun TransitionPlanV1.incomingAudibleAtMs(): Long {
+        val approach = (choreography?.approachSeconds ?: 0.0).coerceAtLeast(0.0) * 1_000.0
+        val hold = (choreography?.incomingLoopReleaseMixSec ?: recipeParams["incomingHoldSec"] ?: 0.0) * 1_000.0
+        return frozenExitMs + maxOf(approach, hold).roundToLong()
     }
 
     /** One JSONL app-event line into the bounded ring (ticks excluded as noise). */

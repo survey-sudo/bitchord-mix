@@ -471,6 +471,7 @@ class PairPreparer(
     private val stemExecutor: ExecutorService = newStemExecutor(),
     private val inspectorLearningEnabled: StateFlow<Boolean> = MutableStateFlow(false).asStateFlow(),
     private val plannerWeightsProvider: (genreClass: String) -> Map<String, Double> = { emptyMap() },
+    private val plannerTasteShapeProvider: () -> List<Double>? = { null },
     private val thermalStatus: () -> Int? = { null },
     private val requestLookaheadAnalysis: (PrepTrack) -> Boolean = { false },
     private val fullStructureWaitMs: Long = 12_000L,
@@ -1100,6 +1101,7 @@ class PairPreparer(
                     stemsExpected = liveStemsExpected(request),
                     stemReadiness = stemReadinessFor(request, current),
                     tasteWeights = plannerWeightsFor(request.outTrack.id, outA, request.inTrack.id, inA),
+                    tasteShape = plannerTasteShape(),
                     lyricsOut = request.lyricsOut.toCoreLyricSpans(),
                     lyricsIn = request.lyricsIn.toCoreLyricSpans(),
                     upcomingTracks = request.upcomingTracks,
@@ -1321,6 +1323,7 @@ class PairPreparer(
                     stemsExpected = liveStemsExpected(request),
                     stemReadiness = stemReadinessFor(request, pair),
                     tasteWeights = plannerWeightsFor(request.outTrack.id, outA, request.inTrack.id, inA),
+                    tasteShape = plannerTasteShape(),
                     lyricsOut = request.lyricsOut.toCoreLyricSpans(),
                     lyricsIn = request.lyricsIn.toCoreLyricSpans(),
                     upcomingTracks = request.upcomingTracks,
@@ -1794,6 +1797,7 @@ class PairPreparer(
             minExitMs = request.minExitMs,
             preferNoStemVariant = request.preferNoStemVariant || !stemsExpected,
             tasteWeights = plannerWeightsFor(request.outTrack.id, outA, request.inTrack.id, inA),
+            tasteShape = plannerTasteShape(),
             machineGeneration = current.generation,
             floorFrom = request.floorFrom,
             previousHandoff = previousHandoffFor(request.outTrack.id),
@@ -2465,6 +2469,7 @@ class PairPreparer(
                 stemsExpected = liveStemsExpected(liveReq),
                 stemReadiness = stemReadinessFor(liveReq, cur),
                 tasteWeights = plannerWeightsFor(liveReq.outTrack.id, outA, liveReq.inTrack.id, inA),
+                tasteShape = plannerTasteShape(),
                 lyricsOut = liveReq.lyricsOut.toCoreLyricSpans(),
                 lyricsIn = liveReq.lyricsIn.toCoreLyricSpans(),
                 upcomingTracks = liveReq.upcomingTracks,
@@ -3089,6 +3094,11 @@ class PairPreparer(
         val inMode = inMap?.structure?.mode
         val genreClass = outMode?.takeIf { it == inMode }?.name.orEmpty()
         return learningGatedPlannerWeights(inspectorLearningEnabled.value, genreClass, plannerWeightsProvider)
+    }
+
+    private fun plannerTasteShape(): List<Double>? {
+        if (released || !inspectorLearningEnabled.value) return null
+        return plannerTasteShapeProvider()
     }
 
     companion object {

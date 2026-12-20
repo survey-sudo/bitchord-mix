@@ -3240,6 +3240,7 @@ class PlaybackService : MediaLibraryService() {
             plannerWeightsProvider = { genreClass ->
                 processDjmixServices?.plannerWeights(genreClass.trim().takeIf { it.isNotEmpty() }).orEmpty()
             },
+            plannerTasteShapeProvider = { processDjmixServices?.plannerTasteShape() },
             memorySufficientForShadowUpgrade = {
                 systemMemorySufficientForHeavyJobs() &&
                     com.music.bitchord.playback.djmix.PairPreparer.defaultShadowMemorySufficient()

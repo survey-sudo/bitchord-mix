@@ -125,7 +125,7 @@ class MixExecutorPolicyAndSafetyTest {
     }
 
     @Test
-    fun earlySkipCountsAtInclusiveFifteenSecondPostMixBoundaryOnly() {
+    fun earlySkipCountsAtInclusiveFiveSecondPostMixBoundaryOnly() {
         fun weight(delayAfterDoneMs: Long): Double {
             val clock = AtomicLong(1_000L)
             val model = TasteModel()
@@ -140,8 +140,9 @@ class MixExecutorPolicyAndSafetyTest {
             executor.close()
             return result
         }
-        assertEquals(1.0, weight(15_000L), 0.0)
-        assertEquals(0.0, weight(15_001L), 0.0)
+        assertEquals(1.0, weight(5_000L), 0.0)
+        assertEquals(0.0, weight(5_001L), 0.0)
+        assertEquals(0.0, weight(15_000L), 0.0)
         assertEquals(0.0, weight(-1L), 0.0)
     }
 

@@ -14,6 +14,9 @@ internal class ImplicitTasteTracker {
         val tasteEpoch: Long,
     )
 
+    enum class Signal { EARLY_SKIP, PLAYED_THROUGH }
+    data class Observation(val mix: CompletedMix, val signal: Signal)
+
     private var pending: CompletedMix? = null
     private var latestCompletedGeneration: Long? = null
 
@@ -39,19 +42,27 @@ internal class ImplicitTasteTracker {
         executorCurrent: Boolean,
         learningAllowed: (String) -> Boolean,
         userSkip: Boolean,
-    ): CompletedMix? {
+    ): Observation? {
         val completed = pending ?: return null
         if (!executorCurrent || nowMs == null || tasteEpoch != completed.tasteEpoch ||
-            nowMs < completed.completedAtMs || nowMs - completed.completedAtMs !in 0L..EARLY_SKIP_WINDOW_MS ||
-            !matchesAudibleTrack(state, completed) || !learningAllowed(completed.recipeId)
+            nowMs < completed.completedAtMs || !matchesAudibleTrack(state, completed) ||
+            !learningAllowed(completed.recipeId)
         ) {
             invalidate()
             return null
         }
-        if (!userSkip) return null
-        // Claim before mutation: callback failures and duplicate skips cannot replay it.
-        pending = null
-        return completed
+        val elapsed = nowMs - completed.completedAtMs
+        return when {
+            userSkip -> {
+                pending = null
+                if (elapsed <= EARLY_SKIP_WINDOW_MS) Observation(completed, Signal.EARLY_SKIP) else null
+            }
+            elapsed >= PLAYED_THROUGH_MS -> {
+                pending = null
+                Observation(completed, Signal.PLAYED_THROUGH)
+            }
+            else -> null
+        }
     }
 
     fun invalidate() {
@@ -72,6 +83,7 @@ internal class ImplicitTasteTracker {
     }
 
     private companion object {
-        const val EARLY_SKIP_WINDOW_MS = 15_000L
+        const val EARLY_SKIP_WINDOW_MS = 5_000L
+        const val PLAYED_THROUGH_MS = 10_000L
     }
 }

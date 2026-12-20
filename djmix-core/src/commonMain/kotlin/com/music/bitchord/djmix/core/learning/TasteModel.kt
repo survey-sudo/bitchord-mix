@@ -21,6 +21,7 @@ enum class TasteSignal {
     EarlySkipWithin15s,
     SeekBackDuringMix,
     ThreeConsecutivePlaythroughs,
+    PostMixPlayedThrough,
 }
 
 /** Serializable snapshot of [TasteModel] state for inspection and persistence. */
@@ -236,6 +237,9 @@ class TasteModel(var learningEnabled: Boolean = true) {
         /** Consecutive full playthroughs required for [PLAYTHROUGH_STREAK_BONUS]. */
         const val PLAYTHROUGHS_PER_STREAK_BONUS: Int = 3
 
+        /** Signal value for a mix played past takeover + 10 s without a skip. */
+        const val POST_MIX_PLAYED_THROUGH_DELTA: Double = 0.25
+
         /** |adjustment| below this never shows a taste badge. */
         const val BADGE_THRESHOLD: Double = 0.01
 
@@ -246,6 +250,7 @@ class TasteModel(var learningEnabled: Boolean = true) {
             TasteSignal.EarlySkipWithin15s -> EARLY_SKIP_DELTA
             TasteSignal.SeekBackDuringMix -> SEEK_BACK_DELTA
             TasteSignal.ThreeConsecutivePlaythroughs -> PLAYTHROUGH_STREAK_BONUS
+            TasteSignal.PostMixPlayedThrough -> POST_MIX_PLAYED_THROUGH_DELTA
         }
 
         /** Preference-map key for a global per-recipe weight (plain recipe id). */

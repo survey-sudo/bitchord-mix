@@ -19,6 +19,7 @@ import com.music.bitchord.djmix.core.contracts.StemKind
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.contracts.energyFraction
+import com.music.bitchord.djmix.core.learning.TasteShape
 import com.music.bitchord.djmix.core.planner.AcousticMixVerifier
 import com.music.bitchord.djmix.core.planner.CamelotKey
 import com.music.bitchord.djmix.core.planner.ClubEnginePlanner
@@ -294,7 +295,26 @@ internal object MaestroJointRanker {
             return avoidRecentRecipes(afterTricks, recentRecipes, request.mixEnergy)
         }
         val finalRanking = afterVariety(executable)
-        val kept = finalRanking.take(limit)
+        if (finalRanking.isEmpty()) return null
+        val neutralWinnerId = finalRanking.first().first.planId
+        val weights = request.tasteShape
+        val adjustedRanking = if (TasteShape.isNeutral(weights)) finalRanking else finalRanking.map { (plan, score) ->
+            if (plan.isFloor) plan to score else {
+                val delta = TasteShape.adjustment(weights, TasteShape.features(plan))
+                val total = score.total * (1.0 + delta)
+                plan to score.copy(total = total, parts = score.parts + mapOf(
+                    "musical" to score.total, "taste" to (total - score.total)))
+            }
+        }
+        val applied = adjustedRanking.zip(finalRanking).any { (adjusted, neutral) -> adjusted.second.total != neutral.second.total }
+        // Taste settles which of the comparable mixes plays. It never lifts one over a fade-out or a sweep that policy
+        // puts first, so the order between tiers is the one the neutral ranking gave.
+        val fadeStartMs = ClubEnginePlanner.naturalFade(request.outTrack)?.startMs
+        val tiers = finalRanking.associate { (plan, score) -> plan.planId to sweepTier(request, plan, score, fadeStartMs) }
+        val ranking = if (applied) adjustedRanking.sortedWith(
+            compareByDescending<Pair<TransitionPlanV1, CandidateScore>> { tiers[it.first.planId] }
+                .thenByDescending { it.second.total }) else finalRanking
+        val kept = ranking.take(limit)
         if (kept.isEmpty()) return null
         fun summarise(entries: List<Pair<TransitionPlanV1, CandidateScore>>, ready: (TransitionPlanV1) -> Boolean?) = entries
             .distinctBy { it.first.choreography?.technique?.signatureMove ?: it.first.recipeId }
@@ -302,14 +322,15 @@ internal object MaestroJointRanker {
         // What was assumed: the stem-enabled pool when one was set aside, else the pool that was ranked.
         val assumedRanked = counterfactual?.let { scored(it.request, it.candidates) } ?: ranked
         val assumedReady = counterfactual?.request?.stemReadiness ?: readiness
-        val decision = PersonalizationDecision(neutralWinnerId = kept.first().first.planId)
+        val decision = if (applied) PersonalizationDecision(neutralWinnerId = neutralWinnerId, reason = "applied")
+            else PersonalizationDecision(neutralWinnerId = kept.first().first.planId)
         return Ranking(kept.map { (plan, score) -> plan.copy(
             scoreParts = score.parts.filterValues { it.isFinite() } + ("fit" to score.fit),
-            personalization = decision, tasteAdjustment = 0.0) }, CandidateEvidence(
+            personalization = decision, tasteAdjustment = if (applied) (score.parts["taste"] ?: 0.0) else 0.0) }, CandidateEvidence(
             assumed = summarise(afterVariety(assumedRanked)) { plan -> assumedReady?.takeIf { needsStems(plan) }?.ready(plan) }
                 .map { it.copy(personalization = decision.copy(reason = "disabled", scope = "assumed_non_executable")) },
             // The chosen move leads: this is the pool after the variety filter, not before it.
-            executable = summarise(finalRanking) { plan -> readyByPlan[plan] }.map { it.copy(personalization = decision) },
+            executable = summarise(ranking) { plan -> readyByPlan[plan] }.map { it.copy(personalization = decision) },
             bestStemless = ranked.firstOrNull { !needsStems(it.first) }?.let { (plan, score) -> summary(plan, score, null) },
             stemReadiness = readinessLabel ?: if (readiness == null) "assumed" else "exact",
         ))

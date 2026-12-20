@@ -38,6 +38,7 @@ class TasteModelDeterminismTest {
             TasteSignal.EarlySkipWithin15s to -0.05,
             TasteSignal.SeekBackDuringMix to -0.05,
             TasteSignal.ThreeConsecutivePlaythroughs to 0.20,
+            TasteSignal.PostMixPlayedThrough to 0.25,
         )
         assertEquals(TasteSignal.entries.toSet(), expected.keys)
         for ((signal, delta) in expected) {

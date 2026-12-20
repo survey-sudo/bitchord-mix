@@ -332,6 +332,15 @@ class DjmixServices(
         tasteModel.snapshot().copy(learningEnabled = effectivePolicy())
     }
 
+    /** Six mix-shape weights derived on demand from this profile's stored production rows. */
+    fun plannerTasteShape(): List<Double>? {
+        val profile = synchronized(tasteModel) { contextProfile.takeIf { canLearn() } } ?: return null
+        val now = feedbackClock()
+        val rows = runCatching { persistence.contextRows(profile, now) }.getOrNull() ?: return null
+        if (!synchronized(tasteModel) { contextProfile == profile && canLearn() }) return null
+        return TasteShape.weights(rows, profile, now)
+    }
+
     fun currentTasteEpoch(): Long = synchronized(tasteModel) { epoch }
 
     /** Accept only the exact snapshot still held by the live model, from the matching reset epoch. */
@@ -826,7 +835,8 @@ class DjmixServices(
                 route = "PREPARER_FROZEN", context = TransitionContext(values = values),
                 executedFrozenMove = executed, diagnosticOnly = true, // incomplete features stay capture-only, even after activation
                 frozenPlanJson = RetainedMixContext.snapshotJson.encodeToString(plan),
-                frozenScriptJson = retained.transitionScript?.let { RetainedMixContext.snapshotJson.encodeToString(it) })
+                frozenScriptJson = retained.transitionScript?.let { RetainedMixContext.snapshotJson.encodeToString(it) },
+                mixFeatures = TasteShape.features(plan))
         // Non-production namespaces are not admitted into the production table.
         if (feedbackOrigin == FeedbackOrigin.PRODUCTION && !forced) check(persistence.putContext(row))
     }
@@ -852,6 +862,7 @@ class DjmixServices(
                 seekBackAtMs = command.atMs, seekFromMs = command.fromMs, seekToMs = command.toMs)
             TasteSignal.ExplicitThumbsUp -> row.outcome.copy(explicit = 1)
             TasteSignal.ExplicitThumbsDown -> row.outcome.copy(explicit = -1)
+            TasteSignal.PostMixPlayedThrough -> row.outcome.copy(playedThroughAtMs = row.outcome.playedThroughAtMs ?: command.atMs)
             else -> return // no passive rewards
         }
         check(persistence.putContext(row.copy(outcome = outcome)))

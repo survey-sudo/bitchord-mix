@@ -55,6 +55,7 @@ data class PlanInput(
     val minExitMs: Long? = null,
     val preferNoStemVariant: Boolean = false,
     val tasteWeights: Map<String, Double> = emptyMap(),
+    val tasteShape: List<Double>? = null,
     val machineGeneration: Long = 0L,
     val outDecodeRangeMs: TimeRangeMs? = null,
     val inDecodeRangeMs: TimeRangeMs? = null,
@@ -126,7 +127,7 @@ class DefaultTransitionPlanSelector(
         val flags = flagsProvider().detached()
         val disabled = com.music.bitchord.djmix.core.planner.BuiltInRecipeCatalog.entries
             .filterNot { flags.isRecipeAllowed(it.id) }.map { it.id }
-        return request.copy(excludedRecipeIds = request.excludedRecipeIds + disabled)
+        return request.copy(excludedRecipeIds = request.excludedRecipeIds + disabled, tasteShape = null)
     }
 
     override fun select(input: PlanInput): SelectedPlan? {
@@ -176,6 +177,7 @@ class DefaultTransitionPlanSelector(
             preferNoStemVariant = input.preferNoStemVariant || !effectiveStemsExpected,
             stemsExpected = effectiveStemsExpected,
             tasteWeights = input.tasteWeights,
+            tasteShape = input.tasteShape,
             outDecodeRangeMs = input.outDecodeRangeMs,
             inDecodeRangeMs = input.inDecodeRangeMs,
             lyricsOut = input.lyricsOut.toCoreLyricSpans(),
