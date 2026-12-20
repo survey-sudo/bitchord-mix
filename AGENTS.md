@@ -121,7 +121,7 @@ that sound, in the narrowest layer that owns it. Everything else is protected.
 - After a fix, re-run the reference pairs. If unrelated pairs change technique, route
   or sound, treat it as a regression, not progress.
 - Every commit pushed to the active integration branch (`ship-integration` / `ae3`)
-  must compile on the arena. `e4455ef8` was pushed broken.
+  must compile on this Mac or GitHub Actions. `e4455ef8` was pushed broken.
 - Tests protect crashes, timing, lifecycle and audio-safety invariants. Do not write
   tests that pin recipe choice or mirror implementation, and never present test
   counts as evidence of quality.
@@ -185,36 +185,16 @@ the owner's latest request decide what is actually built.
   `p7-placement-length`, `r9-planner`, `c2-dub-echo-blend`).
   `bitchord-unified` is a former name; do not recreate it or push to the archived
   `bitchord-mix-legacy`.
-- All Android building happens on `dvb` — the boxes.dev build arena, project
-  `bitchord-mix` (Template box / devbox, 8 vCPU / 16 GB) — never on this research
-  machine, never on the PC checkout, and never via a local delegate/subagent
-  shell (delegates share this filesystem). That covers every Gradle task
-  (`assembleDevDebug`, `assembleProdRelease`, `testDevDebugUnitTest`, `jvmTest`,
-  single tests), native/CMake/ninja, lint, signing, and anything that writes
-  `build/` or populates `~/.gradle` / `android-sdk`. This machine is
-  research/analysis only (specs, evidence, Anytype, reviews, host Python
-  tools); if the arena is unavailable, stop and report — do not fall back to a
-  local Gradle run. One branch owner at a time: land work on the active
-  integration branch (`origin/ship-integration` / `origin/ae3`) and let the
-  arena fetch it; do not copy build outputs between machines except the final
-  audited APK for install/retention.
+- Build and test on this Mac or GitHub Actions. Use GitHub Actions for signed
+  builds when signing material is unavailable locally. Keep signing secrets out
+  of the checkout and logs. Coordinate one build per checkout at a time.
 - M6 test phone: reached through the owner's PC adb bridge
   (`ADB_SERVER_SOCKET=tcp:100.66.220.22:8443`). Because Xiaomi pauses `AudioTrack`
   after ~60 s of silent music when the screen is off, run M6 phone sessions at
   volume 1 with the screen on.
-- **Be efficient with `dvb` (box-hours cost money):**
-  - During experimentation, run the narrowest verification that tests your
-    change (`:djmix-core:jvmTest --tests "..."` or `:app:testDevDebugUnitTest --tests "..."`),
-    not the full 4-module test matrix or `:app:assembleProdRelease` on every edit.
-  - Batch sync, build/test, and `./gradlew --stop` into as few `dvb exec`
-    invocations as possible; avoid idle sleep-and-poll loops or keeping daemons
-    running between unrelated turns.
-  - Keep verification and release builds on the smallest flow needed: run full
-    module suites once when integrating, build `assembleProdRelease` only once a
-    candidate is verified green, pull only the final audited APK, and sleep or
-    release finished devboxes rather than leaving extra machines awake.
-- The PC checkout is a reference/sync mirror only; do not create Android build
-  outputs or development worktrees outside the build arena. Repository
+- Use focused tests while iterating, then verify the affected modules together.
+  Avoid parallel Gradle invocations writing to the same build directories.
+- The PC checkout is a reference/sync mirror only. Repository
   housekeeping does not authorize a build or installation.
 - Preserve dirty files, worktrees, historical evidence, signing material and device
   data. Never use a forced push, destructive reset, uninstall or data clear during
@@ -226,28 +206,27 @@ the owner's latest request decide what is actually built.
 
 ## Commands
 
-Android/Gradle commands run on `dvb` (arena) only, from the repository root
-there; verify task names in `build.gradle.kts` before use. Do not run them
-here. Host-only tools (Python render/scorecard/telemetry) may run on this
-machine.
+Run Android/Gradle commands from the repository root on this Mac or GitHub
+Actions. Verify the task names for the selected variant before use.
 
-- Debug build (on `dvb`): `./gradlew :app:assembleDevDebug`
-- Release build (on `dvb`): `./gradlew :app:assembleProdRelease -Pbitchord.bundleWear=false`
-- Unit tests (on `dvb`): `./gradlew testDevDebugUnitTest`
-- One test (on `dvb`): `./gradlew testDevDebugUnitTest --tests "<class or method>"`
+- Debug build: `./gradlew :app:assembleDevDebug`
+- Release build: `./gradlew :app:assembleProdRelease -Pbitchord.bundleWear=false`
+- Unit tests: `./gradlew testDevDebugUnitTest`
+- One test: `./gradlew testDevDebugUnitTest --tests "<class or method>"`
 - AutoMix render/audition: `tools/audition/audition_render.py`
 - Transition scorecard: `tools/automix_scorecard.py`
 - Telemetry analysis: `tools/analyze_telemetry*.py`; host perf: `tools/perf/collect_perf.py`
 
 ## Model preference
 
+- For read-only research and tool-call subagents use provider `muse`, model
+  `muse-ember-1.1`, reasoning `max`. The lead owns analysis and integration.
+
 - Owner's list for new subagents and delegates (2026-12-13, until changed):
   `antigravity/gemini-4-neon` (the powerful worker),
   `antigravity/gemini-4-hydrogen`, and
   `claudeAgent/claude-sonnet-5-5`.
-  For light/mechanical work (phone driving, log pulls, renders, file moves) use
-  `acpRegistry_freehand/meta-muse/muse-ember-1.1` at `max`;
-  keep the models above for reasoning-heavy work.
+  Use the models above for reasoning-heavy implementation work.
   Verify the ID and effort with the orchestrator before use. Leave delegates
   already running at the time of this preference change alone.
 - Listening: the owner's ears decide. A model may pre-screen renders only after a

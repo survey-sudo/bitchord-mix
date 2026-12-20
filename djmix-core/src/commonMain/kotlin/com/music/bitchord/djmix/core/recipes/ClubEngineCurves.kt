@@ -282,6 +282,14 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
      */
     private val bassBreath get() = (2.0 / beat).roundToInt().coerceIn(2, 4) * beat
 
+    /** Centre of A's bass leaving a phrase blend, never before B is audible. */
+    private val breathStart get() = (strike - bassBreath).coerceAtLeast(hold.coerceAtMost(strike) + beat / 2)
+
+    /** Mix seconds where a phrase blend has no bass of its own, or null when there is no breath. */
+    internal val breathWindow: ClosedFloatingPointRange<Double>?
+        get() = if (phraseBlend && move.sparseBridgeDeck != DeckTarget.IN && strike - breathStart >= beat)
+            breathStart..strike else null
+
     private fun swapPoints(center: Double, widthBeats: Double, from: Float, to: Float) = exchange(
         (center - beat * widthBeats / 2).coerceAtLeast(0.0),
         (center + beat * widthBeats / 2).coerceAtMost(release), from, to,
@@ -300,7 +308,13 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
             // One bass line at a time: B's bass is held off until the swap and arrives over a beat
             // centred on the strike (B's drop or main section, when it has one). A's bass leaves a
             // breath earlier (see [bassBreath]), never before B is audible.
-            val at = if (out) (strike - bassBreath).coerceAtLeast(hold.coerceAtMost(strike) + beat / 2) else strike
+            val at = if (out) breathStart else strike
+            val kept = move.bassBreathFloor.coerceIn(0f, 1f)
+            if (out && kept > 0f && breathWindow != null) {
+                // A bass-led song has little else to hold the level: part of its bass stays until B's lands.
+                return band(low, 0.0 to 1f, *swapPoints(at, 1.0, 1f, kept).toTypedArray(),
+                    *swapPoints(strike, 1.0, kept, 0f).toTypedArray(), release to 0f)
+            }
             return band(low, 0.0 to if (out) 1f else 0f,
                 *swapPoints(at, 1.0, if (out) 1f else 0f, if (out) 0f else 1f).toTypedArray(),
                 release to if (out) 0f else 1f)

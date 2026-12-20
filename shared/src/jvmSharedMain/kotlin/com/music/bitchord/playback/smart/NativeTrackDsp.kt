@@ -1,0 +1,118 @@
+package com.music.bitchord.playback.smart
+
+import com.music.bitchord.djmix.core.analysis.BeatGridSnap
+import com.music.bitchord.djmix.core.analysis.HzBand
+import com.music.bitchord.djmix.core.analysis.PerBeatFeatures
+import com.music.bitchord.djmix.core.analysis.VocalPhraseTracker
+import com.music.bitchord.playback.smart.structure.BarFeatureExtractor
+import kotlin.math.roundToLong
+
+/** Mandatory Syvenu output transform, before any curve, mask, map or cache sees it. */
+object SyvenuVocalCalibration {
+    fun beforePublication(raw: FloatArray, modelSamples: FloatArray, midBandRmsDb: FloatArray? = null): FloatArray =
+        VocalPhraseTracker.calibrateVocalPresence(
+            raw,
+            midBandRmsDb ?: VocalPhraseTracker.midBandRmsDb(modelSamples, MelSpectrogram.sampleRate.toInt()),
+        )
+}
+
+/** Keep each measured beat on its original side even if it snaps across a window edge. */
+class RefinedBeatSides(private val grid: SeamedBeats, windowedSource: List<Long>?) {
+    private val snaps = windowedSource?.zip(grid.beats)?.toMap()
+
+    fun refine(base: BeatSide?, from: Double, to: Double): BeatSide? {
+        val mapping = snaps ?: return AudioMath.beatSide(grid, from, to) ?: base
+        if (base == null) return null
+        val snapped = base.beats.mapNotNull { mapping[(it * 1000.0).roundToLong()] }.distinct()
+        val low = minOf(from, snapped.firstOrNull() ?: from)
+        val high = maxOf(to, snapped.lastOrNull() ?: to)
+        return base.copy(beats = snapped, downbeats = grid.downbeats.filter { it in low..high })
+    }
+}
+
+/** JNI names are shared by Android and the analysis CLI. */
+object NativeTrackDsp : StructureAnalyzer.FrameProvider, PerBeatFeatures.PcmBackend {
+    class Perception(
+        val beatsMs: List<Long>,
+        val downbeatsMs: List<Long>,
+        val bass: List<Float>,
+        val chroma: List<List<Float>>,
+        val shortTermLufs: List<Float>,
+        val loudP90: Float?,
+    )
+
+    /** Keep the phone and offline renderer on one sample clock and one fallback. */
+    fun measure(
+        pcm: FloatArray, rate: Int, gridBeats: List<Long>, gridDownbeats: List<Long>,
+        beatsPerBar: Int, contiguous: Boolean,
+    ): Perception {
+        if (NativeAnalysisLibrary.available) PerBeatFeatures.installPcmBackend(NativeTrackDsp)
+        return perception(pcm, rate, gridBeats, gridDownbeats, beatsPerBar, contiguous)
+            ?: run {
+                val fit = BeatGridSnap.snapBeatsWithCombFit(gridBeats, pcm, rate, beatsPerBar, gridDownbeats)
+                val snapped = fit.beatsMs.takeIf { snapped -> snapped.zipWithNext().all { (a, b) -> a < b } } ?: gridBeats
+                val snappedDowns = if (!contiguous || snapped === gridBeats) gridDownbeats
+                    else fit.downbeatsMs.ifEmpty { gridDownbeats }
+                val lufs = PerBeatFeatures.shortTermLufsCurve(pcm, rate)
+                NativeTrackDsp.Perception(
+                    snapped, snappedDowns,
+                    PerBeatFeatures.perBeatSubBassRmsDb(pcm, rate, snapped),
+                    PerBeatFeatures.perBeatChroma(pcm, rate, snapped).map { it.toList() },
+                    lufs, PerBeatFeatures.loudSectionP90Lufs(lufs).takeIf { it.isFinite() },
+                )
+            }
+    }
+
+    override fun extract(pcm: FloatArray, sampleRate: Int, includeV2: Boolean): StructureAnalyzer.FrameBatch? {
+        if (!NativeAnalysisLibrary.available) return null
+        val result = runCatching { nativeStructure(pcm, sampleRate, includeV2) }.getOrNull() ?: return null
+        val legacy = result.getOrNull(0) as? FloatArray ?: return null
+        val v2 = if (includeV2) (result.getOrNull(1) as? DoubleArray)?.let {
+            BarFeatureExtractor.framesFromNative(it, pcm.size, sampleRate)
+        } else null
+        return StructureAnalyzer.FrameBatch(legacy, v2)
+    }
+
+    fun perception(
+        pcm: FloatArray, rate: Int, beats: List<Long>, downbeats: List<Long>, meter: Int, contiguous: Boolean,
+    ): Perception? {
+        if (!NativeAnalysisLibrary.available) return null
+        val out = runCatching {
+            nativePerception(pcm, rate, beats.toLongArray(), downbeats.toLongArray(), meter, contiguous)
+        }.getOrNull() ?: return null
+        val snapped = out.getOrNull(0) as? LongArray ?: return null
+        val downs = out.getOrNull(1) as? LongArray ?: return null
+        val bass = out.getOrNull(2) as? FloatArray ?: return null
+        val chroma = out.getOrNull(3) as? FloatArray ?: return null
+        val lufs = out.getOrNull(4) as? FloatArray ?: return null
+        val p90 = (out.getOrNull(5) as? FloatArray)?.singleOrNull()?.takeIf { it.isFinite() }
+        val width = PerBeatFeatures.CHROMA_BINS
+        if (snapped.size != beats.size || bass.size != beats.size || chroma.size.toLong() != beats.size.toLong() * width) return null
+        return Perception(snapped.asList(), downs.asList(), bass.asList(), chroma.asList().chunked(width), lufs.asList(), p90)
+    }
+
+    override fun chroma(pcm: FloatArray, rate: Int, beatsMs: List<Long>): List<FloatArray>? {
+        val flat = runCatching { nativeChroma(pcm, rate, beatsMs.toLongArray()) }.getOrNull() ?: return null
+        val width = PerBeatFeatures.CHROMA_BINS
+        if (flat.size.toLong() != beatsMs.size.toLong() * width) return null
+        return List(beatsMs.size) { i -> flat.copyOfRange(i * width, (i + 1) * width) }
+    }
+
+    override fun bandFrames(pcm: FloatArray, rate: Int, size: Int, hop: Int, bands: List<HzBand>): Array<FloatArray>? {
+        val edges = DoubleArray(bands.size * 2)
+        bands.forEachIndexed { i, band -> edges[2 * i] = band.loHz; edges[2 * i + 1] = band.hiHz }
+        val flat = runCatching { nativeBandFrames(pcm, rate, size, hop, edges) }.getOrNull() ?: return null
+        val frames = 1 + (pcm.size - size) / hop
+        if (flat.size.toLong() != frames.toLong() * bands.size) return null
+        return Array(bands.size) { band -> flat.copyOfRange(band * frames, (band + 1) * frames) }
+    }
+
+    @JvmStatic private external fun nativeStructure(pcm: FloatArray, rate: Int, includeV2: Boolean): Array<Any?>?
+    @JvmStatic private external fun nativePerception(
+        pcm: FloatArray, rate: Int, beatsMs: LongArray, downbeatsMs: LongArray, meter: Int, contiguous: Boolean,
+    ): Array<Any?>?
+    @JvmStatic private external fun nativeChroma(pcm: FloatArray, rate: Int, beatsMs: LongArray): FloatArray?
+    @JvmStatic private external fun nativeBandFrames(
+        pcm: FloatArray, rate: Int, size: Int, hop: Int, bandEdges: DoubleArray,
+    ): FloatArray?
+}

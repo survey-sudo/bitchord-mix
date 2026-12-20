@@ -17,6 +17,7 @@ import com.music.bitchord.djmix.core.machine.PairKey
 import com.music.bitchord.playback.djmix.prep.QueueOccurrence
 import com.music.bitchord.playback.audio.bitperfect.BitPerfectOutput
 import com.music.bitchord.data.settings.TransitionWindow
+import com.music.bitchord.playback.engine.AutomixScreenState
 import com.music.bitchord.playback.engine.EnginePlayer
 import com.music.bitchord.playback.loopmix.LoopMixSession
 import com.music.bitchord.playback.smart.LoopMix
@@ -88,6 +89,7 @@ internal class TickEngine(private val host: TickEngineHost) {
     private var lastAnalysisRecoveryScrubSettledAtMs = 0L
     private var lastLoopTickPosMs = -1L
     /** "Mixing", the bar's beat glow and the cover dissolve for the engine's own mixes. */
+    private var markerRun: AutomixScreenState.Run? = null
     private val engineMixVisuals by lazy(LazyThreadSafetyMode.NONE) { EngineMixVisuals { item -> host.onArmAutoMixIncoming(item) } }
     private var earlyStemNextId: String? = null
     private var earlyStemConfirmed = false
@@ -376,11 +378,15 @@ internal class TickEngine(private val host: TickEngineHost) {
                 // would put its own countdown on the chip.
                 if (AppSettings.smartMixPreview.value != null) AppSettings.smartMixPreview.value = null
                 if (AppSettings.smartMixView.value != null) AppSettings.smartMixView.value = null
-                this@TickEngine.publishEngineWindow(engine)
-                (engine as? EnginePlayer)?.let(engineMixVisuals::publish)
+                // One heard-frame sample for both surfaces, even at the takeover boundary.
+                val player = engine as? EnginePlayer
+                val screen = player?.automixScreen
+                this@TickEngine.publishEngineWindow(engine, screen?.takeIf { !it.safetyNet || player.upcomingMix == null })
+                if (player != null) engineMixVisuals.publish(player, screen)
                 return
             }
             // Back on ExoPlayer: anything the engine's mix put on screen goes with it.
+            markerRun = null
             engineMixVisuals.clear { active().currentMediaItem?.mediaId }
             val player = active()
             // Paused or buffering: the transition is no nearer, and a hold already
@@ -396,6 +402,34 @@ internal class TickEngine(private val host: TickEngineHost) {
         }
     }
 
+    /** The seek bar's AutoMix window for the mix the engine has prepared, or none. */
+    private fun publishEngineWindow(engine: Player, screen: AutomixScreenState?) {
+        val previous = markerRun
+        markerRun = null
+        if (SleepTimer.afterTrack.value || mixingHeld() || BitPerfectOutput.status.value.active) {
+            AppSettings.smartTransitionWindow.value = null
+            return
+        }
+        // A loop or freeze can move the source clock. Only this run may keep its marker.
+        if (screen?.retainsMarker(previous, engine.currentMediaItem?.mediaId) == true &&
+            AppSettings.smartTransitionWindow.value != null) {
+            markerRun = screen.run
+            return
+        }
+        val duration = engine.duration
+        val marker = screen?.takeIf { it.outId == engine.currentMediaItem?.mediaId }?.markerOnOutgoing(engine.currentPosition)
+        val window = if (marker != null && duration > 0L && marker.first in 0 until duration) {
+            val start = (marker.first.toDouble() / duration).toFloat().coerceIn(0f, 1f)
+            TransitionWindow(start = start, end = (marker.last.toDouble() / duration).toFloat().coerceIn(start, 1f))
+        } else null
+        if (window != null) markerRun = screen?.run
+        // Unchanged unless it moved a visible amount: the marker is re-derived on every tick.
+        val shown = AppSettings.smartTransitionWindow.value
+        if (previous != markerRun || window == null || shown == null || kotlin.math.abs(shown.start - window.start) * duration > 250f ||
+            kotlin.math.abs(shown.end - window.end) * duration > 250f
+        ) AppSettings.smartTransitionWindow.value = window
+    }
+
     /**
      * Puts the Automix window on the seek bar for a track that is not playing.
      *
@@ -407,31 +441,6 @@ internal class TickEngine(private val host: TickEngineHost) {
      * or held, and anything that would clear the marker while
      * playing is left for the playing path to decide.
      */
-    /** The seek bar's AutoMix window for the mix the engine has prepared, or none. */
-    private fun publishEngineWindow(engine: Player) {
-        if (SleepTimer.afterTrack.value || mixingHeld() || BitPerfectOutput.status.value.active) {
-            AppSettings.smartTransitionWindow.value = null
-            return
-        }
-        // The same screen state the countdown and the glow read: the marker sits where B will be heard.
-        val player = engine as? EnginePlayer
-        val screen = player?.automixScreen?.takeIf { !it.safetyNet || player.upcomingMix == null }
-        // While B is heard the marker stays where it was: A's own clock may loop or freeze in a mix.
-        if (screen?.phase == com.music.bitchord.playback.engine.AutomixScreenState.Phase.MIXING &&
-            AppSettings.smartTransitionWindow.value != null) return
-        val duration = engine.duration
-        val marker = screen?.takeIf { it.outId == engine.currentMediaItem?.mediaId }?.markerOnOutgoing(engine.currentPosition)
-        val window = if (marker != null && duration > 0L && marker.first in 0 until duration) {
-            val start = (marker.first.toDouble() / duration).toFloat().coerceIn(0f, 1f)
-            TransitionWindow(start = start, end = (marker.last.toDouble() / duration).toFloat().coerceIn(start, 1f))
-        } else null
-        // Unchanged unless it moved a visible amount: the marker is re-derived on every tick.
-        val shown = AppSettings.smartTransitionWindow.value
-        if (window == null || shown == null || kotlin.math.abs(shown.start - window.start) * duration > 250f ||
-            kotlin.math.abs(shown.end - window.end) * duration > 250f
-        ) AppSettings.smartTransitionWindow.value = window
-    }
-
     fun refreshMarkerWhilePaused(player: ExoPlayer) {
         with(host) {
             if (!AppSettings.smartFadeEnabled.value) return

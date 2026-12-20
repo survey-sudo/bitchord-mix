@@ -346,9 +346,15 @@ internal class EnginePlayer(
                     log("UNDERRUN", "count=$lastDrops writerGapMs=${out.underrunGapMs} deviceFillMs=${out.underrunFillMs} leadMs=$lastLead")
                 }
                 if (out.routes != lastRoutes) { lastRoutes = out.routes; log("ROUTE_REWRITE", "count=$lastRoutes") }
-                timeline?.takeIf { presented == null && boundary == null && it.generation == generation &&
-                    it.running && out.head >= it.takeover + LATENCY }?.let { present(it) }
-                boundary?.takeIf { out.head >= it[1] + LATENCY }?.let { cross(it) }
+                // Native HANDOVER is produced at render time. The output queue may still
+                // contain the takeover. Sample once so a tick cannot present and cross twice.
+                val heard = out.head - LATENCY
+                val pending = boundary
+                if (pending != null && heard >= pending[1]) {
+                    cross(pending)
+                } else if (presented == null && !seekStale && !inPlaceSeeking) {
+                    mixTimeline?.takeIf { it.shouldPresent(heard, pending) }?.let { present(it, heard) }
+                }
             }
         }
     }
@@ -433,7 +439,8 @@ internal class EnginePlayer(
             if (holding && SystemClock.uptimeMillis() >= holdUntil) { holding = false; syncPlay() }
         }
     }
-    private fun log(name: String, detail: String = "", frame: Long = output?.head ?: 0, gen: Long = generation) {
+    private fun log(name: String, detail: String = "", frame: Long = output?.head ?: 0, gen: Long = generation,
+        takeoverLagFrames: Long? = null) {
         val a = items.getOrNull(index)?.item?.mediaId
         val b = successor?.item?.mediaId
         val line = "$name frame=$frame generation=$gen out=$a in=$b $detail"
@@ -445,13 +452,15 @@ internal class EnginePlayer(
         }
         refreshVolatileStatus()
         if (name in LOGCAT_EVENTS) android.util.Log.i("BitChordEngine", line)
+        val step = attempt.name
         scope.launch(Dispatchers.IO) {
             telemetry?.emit(TelemetryEventType.MIX_TIMING, state = name,
                 generation = gen, outId = a.orEmpty(), inId = b.orEmpty(), detail = line)
             // The pullable automix-telemetry.jsonl is where route health is counted; logcat rotates
             // within minutes on the phone and the V3 file is internal-only.
             if (name in ROUTE_EVENTS) AutomixTelemetry.event("engine.${name.lowercase()}",
-                mapOf("generation" to gen, "outId" to a, "inId" to b, "step" to attempt.name, "detail" to detail))
+                mapOf("generation" to gen, "outId" to a, "inId" to b, "step" to step, "frame" to frame,
+                    "takeoverLagFrames" to takeoverLagFrames, "detail" to detail))
         }
     }
     private fun refreshVolatileStatus() {
@@ -1195,6 +1204,9 @@ internal class EnginePlayer(
         val state = v[0].toInt()
         val a = active
         val b = incoming
+        // The renderer already released the script. Retain only the matching
+        // running timeline until cross() consumes the buffered tail.
+        if (state == LIVE_NONE && mixTimeline?.ownsHandover(boundary) == true) return
         if (state == LIVE_NONE || v[1] != generation || a == null || b == null || v[5] < 0 || v[6] < 0) {
             timeline = null
             return
@@ -1215,14 +1227,14 @@ internal class EnginePlayer(
      * the native engine goes on rendering A's tail to its handover. [cross] then only moves the engine's
      * own bookkeeping; the listener saw the change where they heard it.
      */
-    private fun present(t: MixTimeline) {
+    private fun present(t: MixTimeline, heard: Long) {
         if (stopAfterTrack()) return
         val next = successor?.takeIf { items.contains(it) } ?: items.getOrNull(nextIndex()) ?: return
         if (next.item.mediaId != t.inId) return
         presented = next
         positionEvent = Player.DISCONTINUITY_REASON_AUTO_TRANSITION
-        log("TAKEOVER_SHOWN", "plan=${t.id} safetyNet=${t.safetyNet} in=${t.inId} source=${t.takeoverInSource}",
-            output?.head ?: 0L, t.generation)
+        log("TAKEOVER_SHOWN", "plan=${t.id} safetyNet=${t.safetyNet} in=${t.inId} source=${t.takeoverInSource} " +
+            "targetFrame=${t.takeover} heardFrame=$heard", heard + LATENCY, t.generation, takeoverLagFrames = heard - t.takeover)
         invalidateState()
     }
 
@@ -1256,6 +1268,7 @@ internal class EnginePlayer(
         val b = incoming
         val handover = v[0] == 5L
         val activePlan = anchor?.takeIf { armed || committed }
+        if (handover && presented == null) log("HANDOVER_WITHOUT_PRESENT", frame = v[1], gen = v[2])
         if (handover) activePlan?.let {
             handedOver = Triple(it.planId, it.generation, v[1])
             controller.enginePreparer()?.completeEngineMix(it)
@@ -1558,6 +1571,7 @@ internal class EnginePlayer(
         )
         /** What a transition did (armed/refused/started/handed over/fell to gapless or Exo), for route health. */
         val ROUTE_EVENTS = LOGCAT_EVENTS + setOf(
+            "TAKEOVER_SHOWN", "HANDOVER_WITHOUT_PRESENT", "FIRST_IN_AUDIBLE", "UNDERRUN",
             "GAPLESS_BOUNDARY", "QUEUE_ENDED", "TAPE_STARVED", "EXO_BOUNDARY", "GAPLESS_READY",
             "ENGINE_ATTEMPT_MISSED", "ENGINE_ERROR", "SEEK_REBUILT",
         )
@@ -1567,3 +1581,12 @@ internal class EnginePlayer(
         )
     }
 }
+
+// Native HANDOVER (event 5) carries the script end frame and generation. A cancelled
+// script, a gapless boundary or a safety fade must never revive an earlier mix.
+internal fun EnginePlayer.MixTimeline.ownsHandover(event: LongArray?): Boolean =
+    running && !safetyNet && event != null && event[0] == 5L &&
+        event[1] == handover && event[2] == generation
+
+internal fun EnginePlayer.MixTimeline.shouldPresent(heard: Long, pending: LongArray?): Boolean =
+    running && heard >= takeover && (pending == null || (ownsHandover(pending) && heard < handover))

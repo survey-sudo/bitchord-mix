@@ -175,11 +175,10 @@ internal object Vc108AuditionCli {
                 StemRegionRef(target, kind, deck.analysis.trackId, region.startMs, region.endMs, path.path, RATE)
             }
         }
-        val compiled = requireOk(RecipeInterpreter.compileFrozen(recipe, plan, material.geometry,
-            material.outRegion.copy(pcmPath = outPath.path), material.inRegion.copy(pcmPath = inPath.path),
-            stems = stems, useNoStemVariant = stems.isEmpty() &&
-                (recipe.requirements.requiredStems.isNotEmpty() || recipe.requirements.minStemCount > 0)), "compileFrozen")
-        val script = requireOk(ScriptExecutionGuard.validateFrozen(compiled, plan), "canonical execution guard")
+        val script = checkedScript(recipe, material.copy(
+            outRegion = material.outRegion.copy(pcmPath = outPath.path),
+            inRegion = material.inRegion.copy(pcmPath = inPath.path),
+        ), stems)
         val contract = auditionJson.encodeToJsonElement(TransitionScriptV1.serializer(), script).jsonObject
         val json = buildJsonObject {
             put("standaloneAudition", true)
@@ -190,6 +189,16 @@ internal object Vc108AuditionCli {
             put("assetHashes", buildJsonObject { for (file in listOf(outPath, inPath) + stems.map { File(it.pcmPath!!) }) put(file.path, PcmIdentity.file(file)) })
         }
         return HostCandidate(plan, script, json)
+    }
+
+    /** The batch verifier and the actual renderer must accept exactly the same frozen geometry. */
+    internal fun checkedScript(
+        recipe: RecipeV2, material: AuditionPlanDriver.Materialization, stems: List<StemRegionRef>,
+    ): TransitionScriptV1 {
+        val compiled = requireOk(RecipeInterpreter.compileFrozen(recipe, material.plan, material.geometry,
+            material.outRegion, material.inRegion, stems = stems, useNoStemVariant = stems.isEmpty() &&
+                (recipe.requirements.requiredStems.isNotEmpty() || recipe.requirements.minStemCount > 0)), "compileFrozen")
+        return requireOk(ScriptExecutionGuard.validateFrozen(compiled, material.plan), "canonical execution guard")
     }
 
     internal fun hostRack(rack: Vc108RackConfig): JsonObject = buildJsonObject {
@@ -241,9 +250,7 @@ internal object Vc108AuditionCli {
             "Native probe does not cover the same timeline as the rendered WAV"
         }
         val measured = AcousticMixVerifier.verify(request, plan, AcousticProbeProvider { _, _ -> native })
-        val report = measured.copy(repairsApplied = plan.acousticVerification?.repairsApplied.orEmpty(),
-            repairPasses = plan.acousticVerification?.repairPasses ?: 0,
-            verdict = if (measured.passed && (plan.acousticVerification?.repairPasses ?: 0) > 0) AcousticVerdict.REPAIRED else measured.verdict)
+        val report = renderedReport(measured, plan.acousticVerification)
         val windows = mixWindows.filter { it.startFrame * 1000 < plan.overlapDurationMs * RATE }
         val metrics = buildJsonObject {
             put("true_peak_dbtp", mixWindows.maxOf { it.truePeakDbtp })
@@ -268,6 +275,16 @@ internal object Vc108AuditionCli {
         }
         return NativeEvidence(report, metrics)
     }
+
+    // A calibration attempt can be a no-op or a rollback. Only an accepted change
+    // that passes the independent render measurement earns a repaired verdict.
+    internal fun renderedReport(measured: AcousticVerificationReport, selected: AcousticVerificationReport?) =
+        measured.copy(
+            repairsApplied = selected?.repairsApplied.orEmpty(),
+            repairPasses = selected?.repairPasses ?: 0,
+            verdict = if (measured.passed && selected?.verdict == AcousticVerdict.REPAIRED)
+                AcousticVerdict.REPAIRED else measured.verdict,
+        )
 
     internal fun acousticScore(planner: AcousticVerificationReport, native: AcousticVerificationReport?): JsonObject = buildJsonObject {
         val unmeasured = native?.unavailableEvidence ?: AcousticGate.entries.toSet()

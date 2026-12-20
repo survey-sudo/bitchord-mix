@@ -150,6 +150,8 @@ data class Vc108Choreography(
     val outgoingCodaEndMs: Long? = null,
     /** The sparsely pulsed deck in a native-rate phrase bridge. */
     val sparseBridgeDeck: DeckTarget? = null,
+    /** How much of A's bass a phrase blend keeps through the breath before B's bass lands; 0 is a full breath. */
+    val bassBreathFloor: Float = 0f,
 ) {
     val family: DjArchetypeFamily get() = technique.family
 
@@ -220,6 +222,8 @@ data class AcousticVerificationReport(
     val hardDefects: Set<AcousticHardDefect> = emptySet(),
     /** Source-aligned local arrival match, with p90 fallback when unavailable. */
     val recommendedDeckBAutoTrimDb: Float? = null,
+    /** Measured: A's bass that has to stay for the breath not to become a loudness hole. */
+    val recommendedBassBreathFloor: Float? = null,
     /**
      * Why this report is not a native measurement. Set when a native probe returned nothing
      * (`no_probe:<branch>`) so the planner's own envelope report, kept in its place, is read as

@@ -9,7 +9,6 @@ import androidx.media3.common.util.UnstableApi
 import com.music.bitchord.djmix.core.analysis.BeatGridSnap
 import com.music.bitchord.djmix.core.analysis.BeatVerificationRequest
 import com.music.bitchord.djmix.core.analysis.BeatVerificationResult
-import com.music.bitchord.djmix.core.analysis.HzBand
 import com.music.bitchord.djmix.core.analysis.PerBeatFeatures
 import com.music.bitchord.djmix.core.analysis.VocalPhraseTracker
 import com.music.bitchord.djmix.core.contracts.LyricPhraseSpan
@@ -18,17 +17,12 @@ import com.music.bitchord.playback.AudioCache
 import com.music.bitchord.playback.djmix.DjmixHeavyJobLock
 import com.music.bitchord.playback.smart.AudioMath.toGrid
 import com.music.bitchord.playback.smart.structure.AutomixV2Structure
-import com.music.bitchord.playback.smart.structure.BarFeatureExtractor
 import com.music.bitchord.playback.smart.structure.FalseEndingRange
-import com.music.bitchord.playback.smart.structure.IntroSalience
-import com.music.bitchord.playback.smart.structure.IntroSalienceKind
 import com.music.bitchord.playback.smart.structure.OrtStructureModel
-import com.music.bitchord.playback.smart.structure.StructureTuning
 import com.music.bitchord.playback.smart.structure.StructureV2
 import com.music.bitchord.playback.smart.structure.TrackStructureAnalyzer
 import com.music.bitchord.playback.smart.structure.TrackStructureRequest
 import com.music.bitchord.playback.smart.structure.TrackStructureResult
-import com.music.bitchord.playback.smart.structure.V2Section
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.SynchronousQueue
@@ -70,15 +64,6 @@ internal class WholeTrackAudio(
     val onsets: List<Double> = emptyList(),
     val decodeMs: Long = 0L,
 )
-
-/** Mandatory Syvenu output transform, before any curve, mask, map or cache sees it. */
-internal object SyvenuVocalCalibration {
-    fun beforePublication(raw: FloatArray, modelSamples: FloatArray, midBandRmsDb: FloatArray? = null): FloatArray =
-        VocalPhraseTracker.calibrateVocalPresence(
-            raw,
-            midBandRmsDb ?: VocalPhraseTracker.midBandRmsDb(modelSamples, MelSpectrogram.sampleRate.toInt()),
-        )
-}
 
 /** Source-clock 50 fps vocal power on the same absolute scale as the JVM SCNet adapter. */
 internal object BoundaryVocalCurve {
@@ -449,41 +434,11 @@ internal class WholeTrackPipeline(
         if (neuralModel != null && AutomixV2Structure.model == null) {
             AutomixV2Structure.model = neuralModel
         }
-        val fullCap = (structRate * MAX_WHOLE_MODEL_SECONDS).toInt().coerceAtLeast(1)
-        val fullPcm = if (featureSamples.size > fullCap) featureSamples.copyOf(fullCap) else featureSamples
-        val fullPcmDuration = if (structRate > 0.0) fullPcm.size / structRate else 0.0
-        val syvenuMask = presence50fps?.let {
-            VocalPresence.toProportionalMask(
-                presence50fps = it,
-                durationSeconds = fullPcmDuration,
-                startTime = 0.0,
-            ).takeIf { arr -> arr.isNotEmpty() }
-        }
-        val dspV2Vocal = dspMask
-            .map { heuristicVocalOnModelScale(it).toFloat() }
-            .toFloatArray()
-            .takeIf { it.isNotEmpty() }
-        val map = runCatching {
-            StructureAnalyzer.fromPcm(
-                trackKey = trackId,
-                inputFingerprint = inputFingerprint,
-                pcm = fullPcm,
-                sampleRate = structRate.toInt(),
-                bpm = bpm.coerceAtLeast(1.0),
-                mask = syvenuMask,
-                partial = featureSamples.size > fullCap,
-                startedMs = started,
-                now = { elapsedNow() },
-                fullTrackDurationSec = effectiveDuration,
-                downbeatsHint = downbeatsHint,
-                v2Vocal = syvenuMask ?: dspV2Vocal,
-                frameProvider = NativeTrackDsp,
-            )
+        val correctedMap = runCatching {
+            PcmSongMap.analyze(trackId, featureSamples, structRate, bpm, effectiveDuration, audibleEndSec,
+                downbeatsHint, presence50fps, dspMask, inputFingerprint, MAX_WHOLE_MODEL_SECONDS.toDouble(),
+                started, { elapsedNow() })
         }.onFailure { Log.i("BitChordPhrase", "structure skipped: ${it.message}") }.getOrNull()
-        val baseMap = if (map != null && !map.partial && effectiveDuration > (fullPcm.size / structRate) + 1.0) {
-            map.copy(partial = true)
-        } else map
-        val correctedMap = baseMap?.let { applyPcmFalseEndingsAndIntroSalience(it, fullPcm, structRate, audibleEndSec) }
         val structWallMs = elapsedNow() - started
         if (correctedMap != null && !shouldAbort()) {
             if (publish) PhraseMaps.put(trackId, correctedMap)
@@ -497,121 +452,6 @@ internal class WholeTrackPipeline(
             )
         }
         return correctedMap to structWallMs
-    }
-
-    private fun applyPcmFalseEndingsAndIntroSalience(
-        map: SongMap,
-        samples: FloatArray,
-        sampleRate: Double,
-        audibleEndSec: Double,
-    ): SongMap {
-        val v2 = map.structure ?: return map
-        val halfSec = measureHalfSecDbFs(samples, sampleRate) ?: return map
-        val (dbs, starts, ends) = halfSec
-        val falseEndings = StructureV2.detectFalseEndings(dbs, starts, ends, audibleEndSec)
-        val refinedIntro = refineIntroSalienceFromPcm(v2.introSalience, dbs, starts, ends)
-
-        val updatedV2Sections: List<V2Section>
-        val updatedMapSections: List<PhraseSection>
-        if (falseEndings.isNotEmpty()) {
-            val latestProtectedSec = falseEndings.maxOf { it.endMs / 1000.0 + StructureTuning.FALSE_ENDING_REBOUND_MIN_SEC }
-            updatedV2Sections = v2.sections.map { sec ->
-                if (sec.kind == SectionKind.OUTRO && v2.barTime(sec.startBar) < latestProtectedSec) {
-                    V2Section(
-                        startBar = sec.startBar,
-                        endBar = sec.endBar,
-                        kind = SectionKind.BREAKDOWN,
-                        conf = minOf(sec.conf, 0.55f),
-                        family = sec.family,
-                        repeatIndex = sec.repeatIndex,
-                        tag = StructureV2.tagOf(SectionKind.BREAKDOWN, v2.mode),
-                        startConfidence = sec.startConfidence,
-                    )
-                } else {
-                    sec
-                }
-            }
-            updatedMapSections = map.sections.map { sec ->
-                if (sec.fn == SectionFn.OUTRO && map.barTime(sec.startBar) < latestProtectedSec) {
-                    sec.copy(fn = SectionFn.BREAK, role = SectionRole.AMBIENT)
-                } else {
-                    sec
-                }
-            }
-        } else {
-            updatedV2Sections = v2.sections
-            updatedMapSections = map.sections
-        }
-
-        val updatedV2 = v2.withPostAnalysis(
-            falseEndingRangesMs = falseEndings,
-            introSalience = refinedIntro,
-            sections = updatedV2Sections,
-        )
-        return map.copy(sections = updatedMapSections, structure = updatedV2)
-    }
-
-    private fun measureHalfSecDbFs(samples: FloatArray, sampleRate: Double): Triple<DoubleArray, DoubleArray, DoubleArray>? {
-        if (sampleRate <= 0.0 || samples.isEmpty()) return null
-        val hop = (sampleRate * 0.5).roundToInt().coerceAtLeast(1)
-        val count = samples.size / hop
-        if (count < 4) return null
-        val dbs = DoubleArray(count)
-        val starts = DoubleArray(count)
-        val ends = DoubleArray(count)
-        for (i in 0 until count) {
-            val from = i * hop
-            val until = min(samples.size, from + hop)
-            var acc = 0.0
-            for (k in from until until) {
-                val v = samples[k].toDouble()
-                acc += v * v
-            }
-            val rms = sqrt(acc / (until - from).coerceAtLeast(1))
-            dbs[i] = 20.0 * log10(rms + 1e-9)
-            starts[i] = from / sampleRate
-            ends[i] = until / sampleRate
-        }
-        return Triple(dbs, starts, ends)
-    }
-
-    private fun refineIntroSalienceFromPcm(
-        base: IntroSalience?,
-        dbs: DoubleArray,
-        starts: DoubleArray,
-        ends: DoubleArray,
-    ): IntroSalience? {
-        if (base == null || dbs.isEmpty()) return base
-        val introEndSec = (base.introEndMs / 1000.0).takeIf { it > 0.5 } ?: min(8.0, ends.last())
-        var sumDb = 0.0
-        var maxDb = Double.NEGATIVE_INFINITY
-        var count = 0
-        for (i in dbs.indices) {
-            if (starts[i] >= introEndSec) break
-            sumDb += dbs[i]
-            if (dbs[i] > maxDb) maxDb = dbs[i]
-            count++
-        }
-        if (count == 0) return base
-        val meanDb = (sumDb / count).toFloat()
-        if (maxDb < StructureTuning.DEAD_SILENCE_DBFS || meanDb < StructureTuning.DEAD_SILENCE_DBFS) {
-            return base.copy(
-                kind = IntroSalienceKind.DEAD_SILENCE,
-                rmsDbFs = meanDb,
-                skippable = true,
-            )
-        }
-        val sorted = dbs.sorted()
-        val p90 = sorted[((sorted.size - 1) * 0.9).roundToInt().coerceIn(0, sorted.lastIndex)]
-        val downgradedMellow = base.kind == IntroSalienceKind.SALIENT_RIFF &&
-            meanDb < -26.0f &&
-            meanDb < p90 - 12.0 &&
-            base.vocalShare < 0.25f
-        return if (downgradedMellow) {
-            base.copy(kind = IntroSalienceKind.MELLOW_SKIPPABLE, rmsDbFs = meanDb, skippable = true)
-        } else {
-            base.copy(rmsDbFs = meanDb)
-        }
     }
 
     /** Severe heat or battery saver: keep the scalar map and skip the PCM structure pass. */
@@ -832,20 +672,9 @@ internal class WholeTrackPipeline(
         if (shouldAbort()) return WholeTrack(null, aborted = true)
         if (isStopped()) return WholeTrack(null)
 
-        // For windowed grids the store uses the head/tail union. Retain each
-        // beat's original side membership even when it snaps across a boundary.
-        val windowedSnaps = perception?.let { it.windowedSourceBeats?.zip(it.grid.beats)?.toMap() }
-        fun refinedSide(base: BeatSide?, from: Double, to: Double): BeatSide? {
-            val pass = perception ?: return base
-            if (windowedSnaps == null) return AudioMath.beatSide(pass.grid, from, to) ?: base
-            if (base == null) return null
-            val snapped = base.beats.mapNotNull { windowedSnaps[(it * 1000.0).roundToLong()] }.distinct()
-            val low = minOf(from, snapped.firstOrNull() ?: from)
-            val high = maxOf(to, snapped.lastOrNull() ?: to)
-            return base.copy(beats = snapped, downbeats = pass.grid.downbeats.filter { it in low..high })
-        }
-        val headSide = refinedSide(baseHead, 0.0, headEnd)
-        val tailSide = refinedSide(baseTail, tailStart, effectiveDuration)
+        val sides = perception?.let { RefinedBeatSides(it.grid, it.windowedSourceBeats) }
+        val headSide = sides?.refine(baseHead, 0.0, headEnd) ?: baseHead
+        val tailSide = sides?.refine(baseTail, tailStart, effectiveDuration) ?: baseTail
         val downbeats = perception?.grid?.downbeats?.takeIf { it.isNotEmpty() } ?: baseDownbeats
         val bpm = perception?.bpm ?: leading?.bpm ?: features.bpm
         val wholeBeats = perception?.let { if (it.windowedSourceBeats == null) it.grid.beats else emptyList() }
@@ -864,30 +693,9 @@ internal class WholeTrackPipeline(
             shouldAbort = shouldAbort,
         )
 
-        val falseEndings = structureMap?.structure?.falseEndingRangesMs.orEmpty()
         if (shouldAbort()) return WholeTrack(null, aborted = true)
-        val latestReboundEndSec = falseEndings.maxOfOrNull {
-            it.endMs / 1000.0 + StructureTuning.FALSE_ENDING_REBOUND_MIN_SEC
-        }
-        val filteredMixOutCandidates = if (latestReboundEndSec != null) {
-            val safe = features.mixOutCandidates.filter { cand ->
-                cand.time >= latestReboundEndSec &&
-                    falseEndings.none { cand.time * 1000.0 in it.startMs.toDouble()..it.endMs.toDouble() }
-            }
-            safe.ifEmpty { features.mixOutCandidates }
-        } else {
-            features.mixOutCandidates
-        }
-        val safeOutroStartTime = if (latestReboundEndSec != null && features.outroStartTime < latestReboundEndSec && audibleEndSec > latestReboundEndSec) {
-            latestReboundEndSec
-        } else {
-            features.outroStartTime
-        }
-        val safeMixOutTime = if (latestReboundEndSec != null && features.mixOutTime < latestReboundEndSec) {
-            filteredMixOutCandidates.lastOrNull()?.time ?: max(features.mixOutTime, latestReboundEndSec)
-        } else {
-            features.mixOutTime
-        }
+        val (filteredMixOutCandidates, safeOutroStartTime, safeMixOutTime) =
+            PcmSongMap.exitPoints(features, structureMap, audibleEndSec)
 
         val vocalMode = when {
             presence50fps != null -> "syvenu-whole"
@@ -1037,21 +845,7 @@ internal class WholeTrackPipeline(
         val windowedSource = gridBeats.takeIf { !replaced && fullBeats.isEmpty() && measuredBeats.isNotEmpty() }
 
         if (yieldOrStopped() || shouldAbort()) return null
-        if (NativeAnalysisLibrary.available) PerBeatFeatures.installPcmBackend(NativeTrackDsp)
-        val features = NativeTrackDsp.perception(pcm, rate, gridBeats, gridDownbeats, beatsPerBar, windowedSource == null)
-            ?: run {
-                val fit = BeatGridSnap.snapBeatsWithCombFit(gridBeats, pcm, rate, beatsPerBar, gridDownbeats)
-                val snapped = fit.beatsMs.takeIf { snapped -> snapped.zipWithNext().all { (a, b) -> a < b } } ?: gridBeats
-                val snappedDowns = if (windowedSource != null || snapped === gridBeats) gridDownbeats
-                    else fit.downbeatsMs.ifEmpty { gridDownbeats }
-                val lufs = PerBeatFeatures.shortTermLufsCurve(pcm, rate)
-                NativeTrackDsp.Perception(
-                    snapped, snappedDowns,
-                    PerBeatFeatures.perBeatSubBassRmsDb(pcm, rate, snapped),
-                    PerBeatFeatures.perBeatChroma(pcm, rate, snapped).map { it.toList() },
-                    lufs, PerBeatFeatures.loudSectionP90Lufs(lufs).takeIf { it.isFinite() },
-                )
-            }
+        val features = NativeTrackDsp.measure(pcm, rate, gridBeats, gridDownbeats, beatsPerBar, windowedSource == null)
         if (shouldAbort()) return null
         val grid = SeamedBeats(features.beatsMs.map { it / 1000.0 }, features.downbeatsMs.map { it / 1000.0 },
             gridConf, beatsPerBar)
@@ -1216,69 +1010,4 @@ internal class WholeTrackPipeline(
         const val MIN_DECODED_FRACTION = 0.95
         const val MAX_RENDITION_DISCARDS = 1
     }
-}
-
-/** Android adapter; common and host-JVM callers retain their original pure Kotlin implementations. */
-internal object NativeTrackDsp : StructureAnalyzer.FrameProvider, PerBeatFeatures.PcmBackend {
-    class Perception(
-        val beatsMs: List<Long>,
-        val downbeatsMs: List<Long>,
-        val bass: List<Float>,
-        val chroma: List<List<Float>>,
-        val shortTermLufs: List<Float>,
-        val loudP90: Float?,
-    )
-
-    override fun extract(pcm: FloatArray, sampleRate: Int, includeV2: Boolean): StructureAnalyzer.FrameBatch? {
-        if (!NativeAnalysisLibrary.available) return null
-        val result = runCatching { nativeStructure(pcm, sampleRate, includeV2) }.getOrNull() ?: return null
-        val legacy = result.getOrNull(0) as? FloatArray ?: return null
-        val v2 = if (includeV2) (result.getOrNull(1) as? DoubleArray)?.let {
-            BarFeatureExtractor.framesFromNative(it, pcm.size, sampleRate)
-        } else null
-        return StructureAnalyzer.FrameBatch(legacy, v2)
-    }
-
-    fun perception(
-        pcm: FloatArray, rate: Int, beats: List<Long>, downbeats: List<Long>, meter: Int, contiguous: Boolean,
-    ): Perception? {
-        if (!NativeAnalysisLibrary.available) return null
-        val out = runCatching {
-            nativePerception(pcm, rate, beats.toLongArray(), downbeats.toLongArray(), meter, contiguous)
-        }.getOrNull() ?: return null
-        val snapped = out.getOrNull(0) as? LongArray ?: return null
-        val downs = out.getOrNull(1) as? LongArray ?: return null
-        val bass = out.getOrNull(2) as? FloatArray ?: return null
-        val chroma = out.getOrNull(3) as? FloatArray ?: return null
-        val lufs = out.getOrNull(4) as? FloatArray ?: return null
-        val p90 = (out.getOrNull(5) as? FloatArray)?.singleOrNull()?.takeIf { it.isFinite() }
-        val width = PerBeatFeatures.CHROMA_BINS
-        if (snapped.size != beats.size || bass.size != beats.size || chroma.size.toLong() != beats.size.toLong() * width) return null
-        return Perception(snapped.asList(), downs.asList(), bass.asList(), chroma.asList().chunked(width), lufs.asList(), p90)
-    }
-
-    override fun chroma(pcm: FloatArray, rate: Int, beatsMs: List<Long>): List<FloatArray>? {
-        val flat = runCatching { nativeChroma(pcm, rate, beatsMs.toLongArray()) }.getOrNull() ?: return null
-        val width = PerBeatFeatures.CHROMA_BINS
-        if (flat.size.toLong() != beatsMs.size.toLong() * width) return null
-        return List(beatsMs.size) { i -> flat.copyOfRange(i * width, (i + 1) * width) }
-    }
-
-    override fun bandFrames(pcm: FloatArray, rate: Int, size: Int, hop: Int, bands: List<HzBand>): Array<FloatArray>? {
-        val edges = DoubleArray(bands.size * 2)
-        bands.forEachIndexed { i, band -> edges[2 * i] = band.loHz; edges[2 * i + 1] = band.hiHz }
-        val flat = runCatching { nativeBandFrames(pcm, rate, size, hop, edges) }.getOrNull() ?: return null
-        val frames = 1 + (pcm.size - size) / hop
-        if (flat.size.toLong() != frames.toLong() * bands.size) return null
-        return Array(bands.size) { band -> flat.copyOfRange(band * frames, (band + 1) * frames) }
-    }
-
-    @JvmStatic private external fun nativeStructure(pcm: FloatArray, rate: Int, includeV2: Boolean): Array<Any?>?
-    @JvmStatic private external fun nativePerception(
-        pcm: FloatArray, rate: Int, beatsMs: LongArray, downbeatsMs: LongArray, meter: Int, contiguous: Boolean,
-    ): Array<Any?>?
-    @JvmStatic private external fun nativeChroma(pcm: FloatArray, rate: Int, beatsMs: LongArray): FloatArray?
-    @JvmStatic private external fun nativeBandFrames(
-        pcm: FloatArray, rate: Int, size: Int, hop: Int, bandEdges: DoubleArray,
-    ): FloatArray?
 }

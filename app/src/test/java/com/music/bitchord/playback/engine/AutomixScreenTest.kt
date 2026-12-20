@@ -52,4 +52,34 @@ class AutomixScreenTest {
         // FNV-1a 64 of "a" is 0xaf63dc4c8601ec8c.
         assertEquals(0xaf63dc4c8601ec8cuL.toLong(), scriptIdHash("a"))
     }
+
+    @Test fun aFrozenMarkerBelongsToOnePlacementOfOnePlan() {
+        val t = mix(firstIn = 100 * sec)
+        val pending = AutomixScreen.derive(t, 99 * sec)!!
+        val active = AutomixScreen.derive(t.copy(running = true), 101 * sec)!!
+        assertEquals(true, active.retainsMarker(pending.run, "a"))
+        assertEquals(false, active.retainsMarker(pending.run, "b"))
+        assertEquals(false, active.retainsMarker(null, "a"))
+        for (replacement in listOf(t.copy(generation = 2), t.copy(firstIn = 99 * sec),
+            t.copy(id = "replacement"), t.copy(inId = "c"))) {
+            val changed = AutomixScreen.derive(replacement, 101 * sec)!!
+            assertEquals(false, changed.retainsMarker(pending.run, "a"))
+        }
+    }
+
+    @Test fun renderAheadDoesNotEraseTheAudibleTakeover() {
+        val t = mix(firstIn = 100 * sec).copy(running = true)
+        val done = longArrayOf(5L, t.handover, t.generation)
+        assertEquals(true, t.ownsHandover(done))
+        assertEquals(false, t.shouldPresent(t.takeover - 1, done))
+        assertEquals(true, t.shouldPresent(t.takeover, done))
+        assertEquals(true, t.shouldPresent(t.handover - 1, done))
+        assertEquals(false, t.shouldPresent(t.handover, done))
+        assertEquals(false, t.copy(safetyNet = true).ownsHandover(done))
+        assertEquals(false, t.copy(running = false).ownsHandover(done))
+        assertEquals(false, t.copy(generation = 2).shouldPresent(t.takeover, done))
+        assertEquals(false, t.copy(handover = t.handover + 1).ownsHandover(done))
+        assertEquals(false, t.ownsHandover(null))
+        assertEquals(false, t.ownsHandover(longArrayOf(9L, t.handover, t.generation)))
+    }
 }

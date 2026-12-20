@@ -10,9 +10,7 @@ package com.music.bitchord.playback.engine
  */
 internal data class AutomixScreenState(
     /** The mix's id: the plan id for a planned mix, "fallback-<generation>" for the safety net. */
-    val mixId: String,
-    val outId: String,
-    val inId: String,
+    val run: Run,
     val safetyNet: Boolean,
     val phase: Phase,
     /** Seconds the listener is from B's first sound: positive before it, negative once B is heard. */
@@ -23,6 +21,16 @@ internal data class AutomixScreenState(
     /** One bar of the outgoing track, for the glow's pulse; 0 when unknown. */
     val barMs: Long,
 ) {
+    // A script may be replayed, or re-anchored by a seek within one engine generation.
+    // Progress is monotonic only within this exact placement of the script.
+    data class Run(val id: String, val generation: Long, val outId: String, val inId: String, val firstIn: Long)
+    val mixId get() = run.id
+    val outId get() = run.outId
+    val inId get() = run.inId
+
+    fun retainsMarker(previous: Run?, playingId: String?) =
+        phase == Phase.MIXING && previous == run && playingId == outId
+
     enum class Phase {
         /** B not heard yet: the countdown runs. */
         UPCOMING,
@@ -60,7 +68,8 @@ internal object AutomixScreen {
             since < end -> AutomixScreenState.Phase.LANDED
             else -> AutomixScreenState.Phase.DONE
         }
-        return AutomixScreenState(t.id, t.outId, t.inId, t.safetyNet, phase, toMix, takeover, end, t.barMs)
+        val run = AutomixScreenState.Run(t.id, t.generation, t.outId, t.inId, t.firstIn)
+        return AutomixScreenState(run, t.safetyNet, phase, toMix, takeover, end, t.barMs)
     }
 }
 

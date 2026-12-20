@@ -171,6 +171,8 @@ jobs:
           set -euo pipefail
           bash tools/upstream-sync/hooks-check.sh
           python3 tools/check_audiothread_alloc.py
+          python3 tools/test_analyze_telemetry_v3.py
+          python3 tools/test_check_cover_flash.py
 
       # The runner image is ~14 GB free and the NDK alone is ~2 GB.
       - name: Free disk space
@@ -200,8 +202,14 @@ jobs:
       - name: shared jvmTest
         run: ./gradlew :shared:jvmTest --max-workers=2 --no-daemon --stacktrace
 
+      - name: Player UI regression tests
+        run: ./gradlew :sharedUi:jvmTest --max-workers=2 --no-daemon --stacktrace
+
       - name: djmix-core jvmTest
         run: ./gradlew :djmix-core:jvmTest --max-workers=2 --no-daemon --stacktrace
+
+      - name: Host analysis and playback DSP agreement
+        run: ./gradlew :djmix-analysis:test --max-workers=2 --no-daemon --stacktrace
 
       - name: app unit tests
         run: ./gradlew :app:testProdDebugUnitTest --max-workers=2 --no-daemon --stacktrace
@@ -213,7 +221,9 @@ jobs:
           name: test-reports
           path: |
             shared/build/reports/tests/
+            sharedUi/build/reports/tests/
             djmix-core/build/reports/tests/
+            djmix-analysis/build/reports/tests/
             app/build/reports/tests/
           if-no-files-found: ignore
           retention-days: 14

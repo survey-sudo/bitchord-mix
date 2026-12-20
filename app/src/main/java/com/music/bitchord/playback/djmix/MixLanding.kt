@@ -37,7 +37,10 @@ internal class MixLanding(private val outId: String, private val inId: String, p
         return when {
             named && playingId == outId && outId != inId -> Step.CANCEL
             nowMs - startedMs >= TIMEOUT_MS -> Step.COMPLETE
-            shownId != outId && nowMs - shownSinceMs >= SETTLE_MS -> Step.COMPLETE
+            // A detached or stale composition cannot acknowledge the new player item.
+            // A skip straight through B to C is valid once the screen also names C.
+            playingId != null && playingId != outId && shownId == playingId &&
+                nowMs - shownSinceMs >= SETTLE_MS -> Step.COMPLETE
             else -> Step.HOLD
         }
     }

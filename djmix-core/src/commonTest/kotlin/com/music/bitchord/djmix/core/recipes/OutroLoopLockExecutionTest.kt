@@ -49,6 +49,15 @@ class OutroLoopLockExecutionTest {
     private val beforeStrike = (7 * mixBar).roundToLong()
     private val slice = QuantizedLoopSlice(loopStart, loopEnd, 4)
 
+    @Test fun firstWrapUsesTheSameHalfFrameAgreementAsTheExecutionGuard() {
+        val end = 1_628_160L
+        assertEquals(end.toDouble(), outgoingReleaseFrame(1_628_159.6999999983, end))
+        assertEquals(end.toDouble(), outgoingReleaseFrame(end - .5, end))
+        assertEquals(end - .51, outgoingReleaseFrame(end - .51, end))
+        assertEquals(end + .25, outgoingReleaseFrame(end + .25, end))
+        assertEquals(end - .25, outgoingReleaseFrame(end - .25, null))
+    }
+
     private fun lock() = assertNotNull(lockOutroLoop(slice, exit, approach, release, beforeStrike, beat, averageRate,
         runwayEnd = exit + 1_000_000L))
 

@@ -1150,15 +1150,16 @@ internal object ClubEnginePlanner {
                 } else false
             } ?: continue
 
-            val cue = chosenCue
             var extTeaser: QuantizedLoopSlice? = baseTeaser
             var extTeaserReleaseMixMs: Double? = null
             var hold = baseHold
 
             if (extendLoops && extTeaser == null && !needsArrival && !hook && !context.hasImmediateOpeningVocal &&
-                cue <= minOf(inEnd, openingFloor + 45_000L)
+                chosenCue <= minOf(inEnd, openingFloor + 45_000L)
             ) {
-                val captured = AutoIntroTeaser.capture(incoming, cue, minOf(inEnd, openingFloor + 45_000L))
+                val captured = AutoIntroTeaser.capture(incoming, chosenCue, minOf(inEnd, openingFloor + 45_000L))
+                    ?.takeIf { it.startMs == chosenCue || (it.startMs in baseInFloor..entryCueCeiling &&
+                        entryPermitted(it.startMs, false) && safeVocalCue(it.startMs)) }
                 val maxTeaserEndMix = (approach + beforeStrike - bar).coerceAtLeast(approach).toDouble()
                 if (captured != null && beforeStrike > bar) {
                     val relMix = quantizedLoopReleaseMixMs(captured, approach.toDouble(),
@@ -1178,6 +1179,9 @@ internal object ClubEnginePlanner {
                 gates.cue++
                 continue
             }
+            // capture() may advance to the next downbeat. Freeze the source the deck
+            // actually loops, including in the plan identity and subsequent scoring.
+            val cue = extTeaser?.startMs ?: chosenCue
             val usableOutro = autoOutro.takeIf { loopReleaseMixMs != null }
             if (extendLoops && usableOutro == null && extTeaser == null) continue
 

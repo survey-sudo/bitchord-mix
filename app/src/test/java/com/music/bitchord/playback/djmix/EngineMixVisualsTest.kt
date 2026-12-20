@@ -198,4 +198,44 @@ class EngineMixVisualsTest {
         tick(mix, 111_600L)
         assertEquals(AutoMixVisualPhase.COMPLETED, feed.phase)
     }
+
+    @Test fun replayingTheSamePlanStartsAFreshDissolve() {
+        val first = mix(outSilent = 118)
+        playTo(first, 109_990L)
+        val old = feed.generation
+        assertTrue(feed.artworkProgress > 0.5f)
+        tick(first.copy(generation = 2), 101_000L)
+        assertTrue(feed.generation != old)
+        assertEquals(0f, feed.artworkProgress, 0f)
+        AutoMixVisualFeed.cancel(old)
+        assertEquals(AutoMixVisualPhase.MIXING, feed.phase)
+    }
+
+    @Test fun rewindWithinOverlapRestartsProgressEvenWhenThePlanSurvives() {
+        val first = mix(outSilent = 118)
+        playTo(first, 109_990L)
+        assertTrue(feed.artworkProgress > 0.5f)
+        tick(first.copy(firstIn = 109 * sec, takeover = 119 * sec, outSilent = 125 * sec), 110_000L)
+        assertEquals(0f, feed.artworkProgress, 0f)
+        assertTrue(glowing)
+    }
+
+    @Test fun aDelayedScreenNeverExposesABetweenTwoFramesOfB() {
+        for (period in listOf(16L, 33L, 80L)) {
+            for (delay in listOf(0L, 65L, 200L, 500L, 1_200L)) {
+                val mix = mix(outSilent = 118)
+                current = 0
+                ShownTrack.report("a", 99_000L)
+                for (ms in 99_000L..111_460L step period) {
+                    if (ms >= 110_000L) current = 1
+                    if (ms >= 110_000L + delay) ShownTrack.report("b", ms)
+                    tick(mix, ms)
+                    if (current == 1 && ShownTrack.mediaId == "a") assertHeldOnB()
+                }
+                assertEquals("period=$period delay=$delay", AutoMixVisualPhase.COMPLETED, feed.phase)
+                tick(null, 118_001L)
+                assertFalse(glowing)
+            }
+        }
+    }
 }

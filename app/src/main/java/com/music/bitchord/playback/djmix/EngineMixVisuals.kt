@@ -39,19 +39,15 @@ internal class EngineMixVisuals(
     private val nowMs: () -> Long = SystemClock::elapsedRealtime,
     private val prefetchIncoming: (androidx.media3.common.MediaItem) -> Unit = {},
 ) {
-    private var shownId: String? = null
+    private var shownRun: AutomixScreenState.Run? = null
     private var generation: Long? = null
     private var mixing = false
     private var swapped = false
     private var landed = false
     private var landing: MixLanding? = null
     internal val holdsLanding get() = landing != null
-    private var shownOutId: String? = null
-    private var shownInId: String? = null
     private var takeoverSec = 0.0
     private var blend: MixBlend? = null
-
-    fun publish(engine: EnginePlayer) = publish(engine, engine.automixScreen)
 
     fun publish(engine: Player, screen: AutomixScreenState?) {
         if (!AppSettings.smartFadeEnabled.value) {
@@ -59,10 +55,10 @@ internal class EngineMixVisuals(
             return
         }
         // Someone else let go of the feed (a scrub cancels it): arm again from the live state.
-        if (shownId != null && AutoMixVisualFeed.state.value?.let {
+        if (shownRun != null && AutoMixVisualFeed.state.value?.let {
                 it.generation != generation || it.phase == AutoMixVisualPhase.CANCELLED } != false
         ) forget()
-        if (screen == null || screen.phase == AutomixScreenState.Phase.DONE || screen.mixId != shownId) {
+        if (screen == null || screen.phase == AutomixScreenState.Phase.DONE || screen.run != shownRun) {
             // Nothing else may take the feed while the landed picture waits for the screen.
             if (mixOver(engine.currentMediaItem?.mediaId)) return
         }
@@ -71,7 +67,7 @@ internal class EngineMixVisuals(
             end(cancel = !landed)
             return
         }
-        if (screen.mixId != shownId) {
+        if (screen.run != shownRun) {
             end(cancel = true)
             // Arm only for the mix of the playing track, before B has taken over.
             if (screen.phase == AutomixScreenState.Phase.LANDED ||
@@ -122,8 +118,8 @@ internal class EngineMixVisuals(
         if (!swapped) AutoMixVisualFeed.swap(generation, takeoverSec, takeoverSec)
         swapped = true
         advance(takeoverSec)
-        val outId = shownOutId
-        val inId = shownInId
+        val outId = shownRun?.outId
+        val inId = shownRun?.inId
         if (outId == null || inId == null || !dissolving()) {
             AutoMixVisualFeed.complete(generation) // No dissolve to hold.
         } else {
@@ -134,7 +130,7 @@ internal class EngineMixVisuals(
     /** The shown mix has nothing left to sound. True while its landed dissolve still waits for the screen. */
     private fun mixOver(playingId: String?): Boolean {
         // A can be gone in the very tick B takes over (a cut, a skip to B): that dissolve landed too.
-        if (mixing && !landed && playingId == shownInId && dissolving()) land()
+        if (mixing && !landed && playingId == shownRun?.inId && dissolving()) land()
         stopGlow()
         return holding(playingId)
     }
@@ -157,9 +153,7 @@ internal class EngineMixVisuals(
         val from = trackAt(engine, engine.currentMediaItemIndex) ?: return false
         val nextIndex = engine.nextMediaItemIndex.takeIf { it != C.INDEX_UNSET } ?: return false
         val to = trackAt(engine, nextIndex)?.takeIf { it.identity.mediaId == screen.inId } ?: return false
-        shownId = screen.mixId
-        shownOutId = screen.outId
-        shownInId = screen.inId
+        shownRun = screen.run
         landed = false
         generation = AutoMixVisualFeed.arm(from, to)
         // The feed is ARMED now, which is what the artwork prefetch waits for.
@@ -180,11 +174,11 @@ internal class EngineMixVisuals(
 
     /** The engine handed back to ExoPlayer: let go of everything this published, a landed dissolve once the screen has B. */
     fun clear(playingId: () -> String?) {
-        if (shownId != null && !mixOver(playingId())) end(cancel = true)
+        if (shownRun != null && !mixOver(playingId())) end(cancel = true)
     }
 
     private fun end(cancel: Boolean) {
-        if (shownId == null && !mixing) return
+        if (shownRun == null && !mixing) return
         // Landed: B is right whoever asks, and completing twice does nothing.
         if (cancel && !landed) AutoMixVisualFeed.cancel(generation) else AutoMixVisualFeed.complete(generation)
         forget()
@@ -199,14 +193,12 @@ internal class EngineMixVisuals(
     /** Drops what this showed without touching the feed (someone else already let go of it). */
     private fun forget() {
         stopGlow()
-        shownId = null
+        shownRun = null
         generation = null
         mixing = false
         swapped = false
         landed = false
         landing = null
-        shownOutId = null
-        shownInId = null
     }
 
     private fun stopGlow() {

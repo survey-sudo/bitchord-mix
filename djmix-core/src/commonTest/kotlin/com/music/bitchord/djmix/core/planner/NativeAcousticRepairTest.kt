@@ -369,6 +369,107 @@ class NativeAcousticRepairTest {
         assertEquals(initial, result.copy(choreography = initial.choreography, acousticVerification = null))
     }
 
+    @Test fun failedCalibrationRestoresPassingGainsAndTheirOwnMeasurement() {
+        val initial = plan()
+        var probes = 0
+        val provider = AcousticProbeProvider { _, candidate ->
+            probes++
+            probe(candidate) { time, row ->
+                if (time in 1_000..2_000) row[13] = if (candidate == initial) -10.0 else -22.0
+            }
+        }
+        val result = AcousticMixVerifier.verifyWithRepair(request(), initial, provider)
+        assertEquals(2, probes)
+        assertEquals(initial, result.copy(acousticVerification = null))
+        val report = assertNotNull(result.acousticVerification)
+        assertEquals(AcousticVerdict.PASSED, report.verdict)
+        assertTrue(report.hardDefects.isEmpty())
+        assertEquals(1, report.repairPasses)
+        assertTrue(report.repairsApplied.single().contains("ENERGY_HOLE"))
+        assertEquals(AcousticMixVerifier.verify(request(), initial, provider),
+            report.copy(repairPasses = 0, repairsApplied = emptyList()))
+    }
+
+    @Test fun inaudibleResidueOverADigitalPauseIsNotAJumpButAudibleSoundIs() {
+        fun spike(level: Double) = AcousticMixVerifier.verify(request(), plan(), AcousticProbeProvider { _, p ->
+            probe(p) { time, row -> if (time in 1_000..2_000) row[13] = level }.let { source ->
+                source.copy(windows = source.windows.map {
+                    if (it.contextFlag >= 2.0 && it.startFrame in 1_000L..2_000L) it.copy(summedLufs = -120.0) else it
+                })
+            }
+        })
+        assertTrue(spike(-98.0).passed)
+        assertTrue(AcousticHardDefect.ENERGY_JUMP in spike(-40.0).hardDefects)
+    }
+
+    private fun phraseBlend() = plan().copy(overlapDurationMs = 24_000, swapDownbeatMs = 132_000,
+        choreography = Vc108Choreography(DjTechnique.PHRASE_BLEND, beatMatched = true, bassSwap = true))
+
+    /** Level of a song whose bass is all but [rest] of its power, through the blend's bass breath. */
+    private fun bassLed(rest: Double) = AcousticProbeProvider { _, candidate ->
+        val kept = candidate.choreography!!.bassBreathFloor.toDouble()
+        probe(candidate) { time, row ->
+            if (time in 10_000 until 12_000) row[13] = -14.0 + 10 * kotlin.math.log10(rest + kept * kept * (1 - rest))
+        }
+    }
+
+    @Test fun aBreathThatEmptiesABassLedSongKeepsEnoughBassInsteadOfMasterGain() {
+        val before = AcousticMixVerifier.verify(request(), phraseBlend(), bassLed(.1))
+        assertFalse(before.passed)
+        val result = AcousticMixVerifier.verifyWithRepair(request(), phraseBlend(), bassLed(.1))
+        val move = assertNotNull(result.choreography)
+        assertEquals(AcousticVerdict.REPAIRED, result.acousticVerification!!.verdict)
+        assertEquals(.667f, move.bassBreathFloor, .01f)
+        assertTrue(move.energyGain.all { it.gainDb == 0.0 })
+        val low = ClubEngineCurves(result, move, false).rackLanes(DeckTarget.OUT).first { it.kind == Vc109LaneKind.LR4_LOW_GAIN }
+        assertTrue(low.timesSec.zipWithNext().all { (a, b) -> a < b })
+        fun at(time: Double) = low.values[low.timesSec.indexOfLast { it <= time }]
+        assertEquals(1f, at(5.0))
+        assertEquals(move.bassBreathFloor, at(11.0), .01f)
+        assertEquals(0f, at(12.6), .01f)
+    }
+
+    @Test fun aBreathTheCheckAcceptsStaysAFullBreath() {
+        val result = AcousticMixVerifier.verifyWithRepair(request(), phraseBlend(), bassLed(.5))
+        assertEquals(0f, result.choreography!!.bassBreathFloor)
+        assertEquals(AcousticVerdict.PASSED, result.acousticVerification!!.verdict)
+    }
+
+    /** A hole the 5 LU allowance accepts can still make B's arrival a step the gate rejects. */
+    @Test fun aRejectedArrivalStepIsRepairedToWhatTheGateAccepts() {
+        val provider = AcousticProbeProvider { _, candidate ->
+            val gains = candidate.choreography!!.energyGain
+            probe(candidate) { time, row ->
+                val lift = gains.minByOrNull { kotlin.math.abs(it.mixMs - (time + 100)) }?.gainDb ?: 0.0
+                if (time in 1_000..2_400) row[13] = -18.9 + lift
+            }
+        }
+        val before = AcousticMixVerifier.verify(request(), plan(), provider)
+        assertTrue(before.metrics.getValue("energyDipLu") < 5.0)
+        assertEquals(setOf(AcousticHardDefect.ENERGY_JUMP), before.hardDefects)
+        val result = AcousticMixVerifier.verifyWithRepair(request(), plan(), provider)
+        assertEquals(AcousticVerdict.REPAIRED, result.acousticVerification!!.verdict)
+        val gains = result.choreography!!.energyGain.map { it.gainDb }
+        assertTrue(gains.all { it in 0.0..3.0 })
+        assertEquals(1.9, gains.max(), .01)
+    }
+
+    @Test fun calibrationThatWorsensAFailingMixIsDiscarded() {
+        val initial = plan()
+        fun provider(after: Double) = AcousticProbeProvider { _, candidate ->
+            probe(candidate) { time, row ->
+                if (time in 1_000..2_400) row[13] = if (candidate == initial) -24.0 else after
+            }
+        }
+        val kept = AcousticMixVerifier.verifyWithRepair(request(), initial, provider(-30.0))
+        assertEquals(initial, kept.copy(acousticVerification = null))
+        assertEquals(AcousticVerdict.FAILED, kept.acousticVerification!!.verdict)
+        // Less wrong is still an improvement, so that calibration stays.
+        val improved = AcousticMixVerifier.verifyWithRepair(request(), initial, provider(-22.0))
+        assertNotEquals(initial.choreography, improved.choreography)
+        assertEquals(AcousticVerdict.FAILED, improved.acousticVerification!!.verdict)
+    }
+
     @Test fun g4NativeSpikeUsesLocalAttenuationWithoutReplacingTheMove() {
         val initial = plan()
         val result = AcousticMixVerifier.verifyWithRepair(request(), initial, AcousticProbeProvider { _, candidate ->

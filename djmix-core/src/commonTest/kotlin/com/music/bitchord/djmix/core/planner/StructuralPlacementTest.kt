@@ -123,6 +123,10 @@ class StructuralPlacementTest {
             }
             checkCycle(move.outgoingLoopStartSec, move.outgoingLoopEndSec, move.outgoingLoopStartMixSec,
                 move.outgoingLoopReleaseMixSec, move.outgoingRate)
+            move.incomingLoopStartSec?.let {
+                assertEquals(plan.frozenEntryMs, kotlin.math.round(it * 1000).toLong(),
+                    "The frozen cue must be the captured downbeat even when capture advanced it")
+            }
             checkCycle(move.incomingLoopStartSec, move.incomingLoopEndSec, move.incomingLoopStartMixSec,
                 move.incomingLoopReleaseMixSec, move.incomingRate)
         }

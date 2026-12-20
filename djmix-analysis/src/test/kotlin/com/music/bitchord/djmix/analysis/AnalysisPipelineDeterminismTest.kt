@@ -4,6 +4,7 @@ import com.music.bitchord.playback.smart.AudioMath
 import com.music.bitchord.playback.smart.AnalysisRegion
 import com.music.bitchord.playback.smart.BeatTracker
 import com.music.bitchord.playback.smart.MelSpectrogram
+import com.music.bitchord.playback.smart.NativeTrackDsp
 import kotlin.test.*
 
 class AnalysisPipelineDeterminismTest {
@@ -68,8 +69,27 @@ class AnalysisPipelineDeterminismTest {
         // 1:1 beat alignment: one sub-bass value per exported beat.
         assertEquals(exported.beatsMs.size, exported.perBeatSubBassRmsDb.size,
             "beatsMs=${exported.beatsMs} subBass=${exported.perBeatSubBassRmsDb}")
+        assertEquals(exported.beatsMs.size, exported.perBeatChroma.size)
+        assertTrue(exported.perBeatChroma.all { row -> row.size == 12 && row.all { it.isFinite() } })
+        assertEquals(production.analysis.phraseSpans, exported.phraseSpans)
+        assertEquals(production.analysis.minSafeExitMs, exported.minSafeExitMs)
+        assertEquals(production.analysis.recommendedCueInMs, exported.recommendedCueInMs)
         // 8 s of audio, 3 s windows at a 1 s hop -> 6 loudness values.
         assertEquals(6, exported.shortTermLufsCurve.size, "curve ${exported.shortTermLufsCurve}")
+    }
+
+    @Test fun hostLinksTheSamePerceptionAndStructureEntrypointsAsPlayback() {
+        val beats = List(16) { it * 500L }
+        val downs = beats.filterIndexed { i, _ -> i % 4 == 0 }
+        val pcm = audio()
+        val direct = assertNotNull(NativeTrackDsp.perception(pcm, rate, beats, downs, 4, true))
+        val shared = NativeTrackDsp.measure(pcm, rate, beats, downs, 4, true)
+        assertEquals(direct.beatsMs, shared.beatsMs)
+        assertEquals(direct.downbeatsMs, shared.downbeatsMs)
+        assertEquals(direct.chroma, shared.chroma)
+        assertEquals(direct.bass, shared.bass)
+        assertEquals(direct.shortTermLufs, shared.shortTermLufs)
+        assertNotNull(NativeTrackDsp.extract(pcm, rate, true))
     }
 
     @Test fun missingBackendsThermalAndNonFinitePcmNeverProduceReadySuccess() {

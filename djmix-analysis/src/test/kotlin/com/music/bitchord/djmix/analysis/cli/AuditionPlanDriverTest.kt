@@ -9,10 +9,39 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.PrintStream
 import java.nio.file.Files
+import javax.sound.sampled.AudioFileFormat
+import javax.sound.sampled.AudioFormat
+import javax.sound.sampled.AudioInputStream
+import javax.sound.sampled.AudioSystem
 import kotlin.test.*
 
 /** Explicit contract fixtures test the input seam; they never claim playback/audio parity. */
 class AuditionPlanDriverTest {
+    @Test fun batchRequiresEvidenceAndContinuesAfterABadRecording() = withPair { fixture ->
+        val root = fixture.root
+        val pairs = File(root, "pairs.txt").apply { writeText("# no recordings") }
+        val output = ByteArrayOutputStream()
+        val errors = ByteArrayOutputStream()
+        fun verify() = PlanSurveyCli.run(arrayOf("--analysis-dir", root.path, "--pairs", pairs.path,
+            "--verify-wav-dir", root.path, "--position-ms", "0"), PrintStream(output), PrintStream(errors))
+        assertEquals(2, verify())
+        assertTrue(errors.toString().contains("No pairs"))
+        val format = AudioFormat(48_000f, 16, 2, true, false)
+        for (id in listOf("out", "in", "bad")) {
+            val hash = if (id == "bad") "a".repeat(64) else fixture.out.contentHash
+            FixtureWriter.write(track(id, hash), File(root, "$id.json"))
+            AudioInputStream(fixture.outPcm.inputStream(), format, 64L * 48_000).use {
+                AudioSystem.write(it, AudioFileFormat.Type.WAVE, File(root, "$id.wav"))
+            }
+        }
+        pairs.writeText("bad in\nout in\n")
+        assertEquals(1, verify())
+        val rows = output.toString().trim().lines().map { Json.parseToJsonElement(it).jsonObject }
+        assertEquals(2, rows.size)
+        assertTrue(rows.first()["error"].toString().contains("PCM mismatch"), rows.toString())
+        assertEquals(JsonPrimitive(true), rows.last()["compiled"], rows.toString())
+    }
+
     @Test fun arbitraryPairPlansButCannotInventPlaybackGeometry() = withPair { fixture ->
         val planned = fixture.run("S1", extra = listOf("--plan-only"))
         assertEquals(0, planned.first, planned.second)

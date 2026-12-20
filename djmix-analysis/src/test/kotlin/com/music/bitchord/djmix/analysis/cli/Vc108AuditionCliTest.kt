@@ -17,6 +17,17 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class Vc108AuditionCliTest {
+    @Test fun renderDistinguishesAttemptedAndAcceptedCalibration() {
+        val clean = AcousticVerificationReport(emptyMap(), emptyMap(), AcousticProbeSource.NATIVE_PCM,
+            verdict = AcousticVerdict.PASSED)
+        val attempted = clean.copy(repairPasses = 1)
+        val repaired = attempted.copy(verdict = AcousticVerdict.REPAIRED)
+        val failed = clean.copy(verdict = AcousticVerdict.FAILED, hardDefects = setOf(AcousticHardDefect.ENERGY_HOLE))
+        assertEquals(attempted, Vc108AuditionCli.renderedReport(clean, attempted))
+        assertEquals(repaired, Vc108AuditionCli.renderedReport(clean, repaired))
+        assertEquals(failed.copy(repairPasses = 1), Vc108AuditionCli.renderedReport(failed, repaired))
+    }
+
     @Test fun nativeScoreExposesAllSixMeasuredGatesAndRepairPasses() {
         val report = AcousticVerificationReport(AcousticGate.entries.associateWith { true }, emptyMap(),
             AcousticProbeSource.NATIVE_PCM, repairsApplied = listOf("Native loudness calibration"),

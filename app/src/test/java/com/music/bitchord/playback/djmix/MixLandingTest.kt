@@ -33,4 +33,11 @@ class MixLandingTest {
         assertEquals(Step.HOLD, again.next("a", "a", shownSinceMs = 0L, nowMs = 0L))
         assertEquals(Step.COMPLETE, again.next("a", "a", shownSinceMs = 0L, nowMs = 1_500L))
     }
+
+    @Test fun absenceOrAnUnrelatedScreenCannotAcknowledgeB() {
+        assertEquals(Step.HOLD, landing.next("b", null, 0L, 10_100L))
+        assertEquals(Step.HOLD, landing.next("b", "c", 0L, 10_200L))
+        assertEquals(Step.HOLD, landing.next("c", "b", 0L, 10_300L))
+        assertEquals(Step.COMPLETE, landing.next("c", "c", 10_350L, 10_450L))
+    }
 }

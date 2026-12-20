@@ -45,6 +45,19 @@ def lg_recs(*raws) -> list:
     return [an.normalise_legacy(o) for o in raws]
 
 
+class EnginePresentationTest(unittest.TestCase):
+    def test_uses_heard_frames_even_if_writes_arrive_out_of_order(self):
+        rows = [an.normalise_legacy(lg_raw("engine.takeover_shown", ts, takeoverLagFrames=lag))
+                for ts, lag in [(500, 480), (200, 1440), (900, None), (600, "bad")]]
+        rows.append(an.normalise_legacy(lg_raw("engine.handover_without_present", 100)))
+        rows.append(an.normalise_legacy(lg_raw("engine.underrun", 300)))
+        report = an.summarise(rows, 0, "synthetic")
+        self.assertEqual(report["engine_presentation"], dict(
+            samples=2, p95_ms=29.0, max_ms=30.0, boundary_only=1, underrun_reports=1))
+        self.assertIn("Player takeover timing", an.render_markdown(report, None))
+        self.assertIsNone(an.engine_presentation([])["p95_ms"])
+
+
 class WireKindTest(unittest.TestCase):
     def test_enum_names_map_to_dotted_wire_names(self):
         self.assertEqual("mix.fire", an.wire_kind("MIX_FIRE"))

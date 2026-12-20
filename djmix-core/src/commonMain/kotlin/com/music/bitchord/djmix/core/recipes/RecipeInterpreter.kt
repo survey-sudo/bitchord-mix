@@ -351,7 +351,9 @@ object RecipeInterpreter {
         }
         val outLoopStart = move.outgoingLoopStartSec?.let { ((it - geometry.out.regionStartSec) * sampleRate).roundToLong() }
         val outLoopEnd = move.outgoingLoopEndSec?.let { ((it - geometry.out.regionStartSec) * sampleRate).roundToLong() }
-        val outRelease = move.outgoingLoopReleaseMixSec?.let { positionAt(outFrames, outPositions, it) }
+        val outRelease = move.outgoingLoopReleaseMixSec?.let {
+            outgoingReleaseFrame(positionAt(outFrames, outPositions, it), outLoopEnd)
+        }
         val inRelease = when {
             hasTeaserLoop -> inLoopStart!! + teaserAdvance!!
             inLoopStart == null -> move.incomingLoopReleaseMixSec?.let { positionAt(inFrames, inPositions, it) }
@@ -2197,3 +2199,11 @@ object RecipeInterpreter {
         return 440.0 * 2.0.pow((baseMidi + shiftSemitones - 69.0) / 12.0)
     }
 }
+
+// Mix time is quantized to a whole output sample before interpolation. A release
+// intended at the first wrap can therefore fall just below the integer source
+// boundary. Use the same half-frame agreement as ScriptExecutionGuard. Do not
+// move later releases or hide a genuinely incomplete cycle.
+internal fun outgoingReleaseFrame(position: Double, loopEnd: Long?): Double =
+    if (loopEnd != null && position < loopEnd && loopEnd - position <= 0.5) loopEnd.toDouble()
+    else position

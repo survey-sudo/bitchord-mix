@@ -264,6 +264,20 @@ internal fun hasFullGrooveStems(request: PlannerRequest, plan: TransitionPlanV1)
 
 object AcousticMixVerifier {
     const val MAX_REPAIR_PASSES = 1
+    private const val MAX_LOCAL_RISE_LU = 4.5
+    private const val MAX_LOCAL_FALL_LU = -7.5
+    private const val STEP_REPAIR_FLOOR_LU = -3.0
+    private val ENERGY_DEFECTS = setOf(AcousticHardDefect.ENERGY_HOLE, AcousticHardDefect.ENERGY_JUMP)
+
+    /** Below the -70 LUFS gate of BS.1770 everything is silence: residue over a digital pause is not a jump. */
+    private fun audiblePower(lufs: Double) = 10.0.pow(maxOf(lufs, -70.0) / 10)
+
+    /** How far outside the loudness limits a measured mix is, in LU. 0 when it is inside all of them. */
+    private fun energyExcess(report: AcousticVerificationReport): Double {
+        fun m(key: String) = report.metrics[key] ?: 0.0
+        return maxOf(0.0, maxOf(m("energyDipLu") - 7.5, m("energySpikeLu") - 4.5),
+            maxOf(m("localExcessRiseLu") - MAX_LOCAL_RISE_LU, MAX_LOCAL_FALL_LU - m("localExcessFallLu")))
+    }
 
     internal fun recentSignatures(request: PlannerRequest): Set<DjTechnique> {
         // Everyday blends do not spend the last-three-tricks window at any energy.
@@ -431,9 +445,9 @@ object AcousticMixVerifier {
                 val overlap = (minOf(end, (sample.startFrame + sample.frameCount) * scale) -
                     maxOf(start, sample.startFrame * scale)).coerceAtLeast(0.0)
                 covered += overlap
-                power += 10.0.pow(sample.summedLufs / 10) * overlap
+                power += audiblePower(sample.summedLufs) * overlap
                 alignedBaselines[sample.startFrame]?.let { baseline ->
-                    referencePower += 10.0.pow(baseline / 10) * overlap
+                    referencePower += audiblePower(baseline) * overlap
                     referenceCovered += overlap
                 }
             }
@@ -459,8 +473,8 @@ object AcousticMixVerifier {
         val prefixValid = LongArray(mix.size + 1)
         for ((index, window) in mix.withIndex()) {
             val reference = alignedBaselines[window.startFrame]
-            prefixMaster[index + 1] = prefixMaster[index] + 10.0.pow(window.summedLufs / 10) * window.frameCount
-            prefixReference[index + 1] = prefixReference[index] + (reference?.let { 10.0.pow(it / 10) } ?: 0.0) * window.frameCount
+            prefixMaster[index + 1] = prefixMaster[index] + audiblePower(window.summedLufs) * window.frameCount
+            prefixReference[index + 1] = prefixReference[index] + (reference?.let(::audiblePower) ?: 0.0) * window.frameCount
             prefixFrames[index + 1] = prefixFrames[index] + window.frameCount
             prefixValid[index + 1] = prefixValid[index] + if (reference != null) window.frameCount else 0
         }
@@ -573,7 +587,7 @@ object AcousticMixVerifier {
             AcousticGate.G2_DUAL_VOCAL to (longestVocal <= 400),
             AcousticGate.G3_SUB_BASS to (longestBass <= beatMs),
             AcousticGate.G4_ENERGY to (AcousticGate.G4_ENERGY !in unavailable && !nonFinitePcm &&
-                dip <= 7.5 && spike <= 4.5 && localFall >= -7.5 && localRise <= 4.5 && peak <= -.95),
+                dip <= 7.5 && spike <= 4.5 && localFall >= MAX_LOCAL_FALL_LU && localRise <= MAX_LOCAL_RISE_LU && peak <= -.95),
             AcousticGate.G5_KICK_LOCK to (!kickApplicable || lag != null && abs(lag) <= 15),
             AcousticGate.G6_HARMONY to (longestHarmony <= 2 * beatMs),
         )
@@ -581,17 +595,35 @@ object AcousticMixVerifier {
             if (measured && nonFinitePcm) add(AcousticHardDefect.NON_FINITE_PCM)
             if (AcousticGate.G4_ENERGY !in unavailable && dip > if (measured) 7.5 else 12.0) add(AcousticHardDefect.ENERGY_HOLE)
             if (AcousticGate.G4_ENERGY !in unavailable && spike > if (measured) 4.5 else 8.0) add(AcousticHardDefect.ENERGY_JUMP)
-            if (native && localRise > 4.5) add(AcousticHardDefect.ENERGY_JUMP)
-            if (native && localFall < -7.5) add(AcousticHardDefect.ENERGY_HOLE)
+            if (native && localRise > MAX_LOCAL_RISE_LU) add(AcousticHardDefect.ENERGY_JUMP)
+            if (native && localFall < MAX_LOCAL_FALL_LU) add(AcousticHardDefect.ENERGY_HOLE)
             if (measured && peak > -.95) add(AcousticHardDefect.CLIPPING)
         }
         val verdict = if (hardDefects.isNotEmpty()) AcousticVerdict.FAILED else AcousticVerdict.PASSED
         // Preserve intentional breakdowns/builds up to 5 LU. Broad, bounded gain
         // balancing fixes actual holes/jumps without flattening musical tension.
-        val energyCorrection = if (native && !nonFinitePcm && AcousticGate.G4_ENERGY !in unavailable && (dip > 5.0 || spike > 1.5))
+        // A hole may sit inside that 5 LU and still make B's arrival a rejected step.
+        // Then the repair has to aim at what the gate accepts: everything within
+        // -3.0..+1.5 LU leaves at most a 4.5 LU step.
+        val stepFailed = localRise > MAX_LOCAL_RISE_LU || localFall < MAX_LOCAL_FALL_LU
+        val usableEnergy = native && !nonFinitePcm && AcousticGate.G4_ENERGY !in unavailable
+        // A phrase blend takes A's bass away before B's lands. On a bass-led song that is most of the
+        // level: what is missing there is bass, and master gain would only push the rest into the limiter.
+        // Power left without it is p, so keeping g of it measures p + g^2 (1 - p).
+        val breathMs = curves?.breathWindow?.takeIf {
+            usableEnergy && move?.bassBreathFloor == 0f && (stepFailed || dip > 7.5)
+        }?.let { it.start * 1000..it.endInclusive * 1000 }
+        val breathFloor = breathMs?.let { range ->
+            val left = 10.0.pow((rollingEnergy.filter { it.first in range }.minOfOrNull { it.second } ?: 0.0) / 10)
+            val wanted = 10.0.pow(STEP_REPAIR_FLOOR_LU / 10)
+            if (left < wanted) sqrt((wanted - left) / (1 - left)).toFloat() else null
+        }
+        val energyCorrection = if (usableEnergy && (dip > 5.0 || spike > 1.5 || stepFailed))
              rollingEnergy.map { (time, delta) -> EnergyGainPoint(time.roundToLong().coerceAtLeast(0),
                 when {
                     delta > 1.5 -> (1.0 - delta).coerceAtLeast(-6.0)
+                    breathFloor != null && time in breathMs -> 0.0
+                    stepFailed -> (STEP_REPAIR_FLOOR_LU - delta).coerceIn(0.0, 3.0)
                     delta < -5.0 -> (-3.5 - delta).coerceAtMost(3.0)
                     else -> 0.0
                 }) }.distinctBy { it.mixMs }
@@ -634,7 +666,8 @@ object AcousticMixVerifier {
         return AcousticVerificationReport(gates, metrics.filterValues { it.isFinite() }, probe.source, unavailable,
             verdict = verdict, energyCorrection = energyCorrection,
             qualityScore = if (hardDefects.isNotEmpty()) 0.0 else if (gates[AcousticGate.G4_ENERGY] == false) minOf(quality, .5) else quality,
-            hardDefects = hardDefects, recommendedDeckBAutoTrimDb = trim)
+            hardDefects = hardDefects, recommendedDeckBAutoTrimDb = trim,
+            recommendedBassBreathFloor = breathFloor)
     }
 
     fun verifyWithRepair(
@@ -659,7 +692,8 @@ object AcousticMixVerifier {
             return plan.copy(acousticVerification = report)
         val trim = report.recommendedDeckBAutoTrimDb?.takeIf { abs(it - move.deckBAutoTrimDb) >= .25f } ?: move.deckBAutoTrimDb
         val gains = report.energyCorrection.ifEmpty { move.energyGain }
-        val tuned = move.copy(deckBAutoTrimDb = trim, energyGain = gains)
+        val tuned = move.copy(deckBAutoTrimDb = trim, energyGain = gains,
+            bassBreathFloor = report.recommendedBassBreathFloor ?: move.bassBreathFloor)
         val changed = tuned != move
         if (!changed) return plan.copy(acousticVerification = report.copy(repairPasses = 1))
         val calibrated = plan.copy(choreography = tuned)
@@ -673,6 +707,18 @@ object AcousticMixVerifier {
             repairPasses = 1, repairsApplied = listOf("Calibration discarded: final native probe unavailable"),
             probeNote = "repair_no_probe:" + (final?.probeNote?.removePrefix("no_probe:")
                 ?: if (final == null) "provider_exception" else "no_native_energy_evidence")))
+        // A measured pass is the baseline. A gain change that introduces a hard defect
+        // must not replace it, even when admission treats loudness as advisory.
+        // Nor may one that takes an already failing mix further outside the limits.
+        val introduced = final.hardDefects - report.hardDefects - ENERGY_DEFECTS
+        val cured = report.hardDefects - final.hardDefects - ENERGY_DEFECTS
+        val worse = !final.passed && (report.passed || introduced.isNotEmpty() ||
+            cured.isEmpty() && energyExcess(final) > energyExcess(report))
+        if (worse && AcousticGate.G4_ENERGY !in report.unavailableEvidence) {
+            return plan.copy(acousticVerification = report.copy(
+                repairPasses = 1,
+                repairsApplied = listOf("Calibration discarded: native regression ${final.hardDefects.joinToString()}")))
+        }
         return calibrated.copy(acousticVerification = final.copy(
             repairsApplied = listOf("Native arrival-source deck trim and bounded ENERGY_GAIN; final PCM remeasured"),
             repairPasses = 1,

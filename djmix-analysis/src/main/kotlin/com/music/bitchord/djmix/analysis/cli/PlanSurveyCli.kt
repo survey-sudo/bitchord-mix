@@ -2,6 +2,10 @@ package com.music.bitchord.djmix.analysis.cli
 
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.djmix.core.contracts.legacyLevelForEnergy
+import com.music.bitchord.djmix.core.planner.BuiltInRecipeCatalog
+import com.music.bitchord.djmix.core.planner.PairPlanner
+import com.music.bitchord.djmix.core.recipes.RecipeRegistry
+import com.music.bitchord.playback.djmix.store.TrackAnalysisV3Mapper
 import com.music.bitchord.djmix.core.planner.PlanSurvey
 import com.music.bitchord.djmix.core.planner.PlannerRequest
 import kotlinx.serialization.json.JsonArray
@@ -16,7 +20,9 @@ import java.io.PrintStream
  * Planning only (no render). Usage:
  *   --plan-survey --analysis-dir DIR --pairs FILE [--mix-energy N] [--position-ms N] [--assume-stems]
  * FILE holds one "outId inId" pair per line; DIR holds <id>.json TrackAnalysisV3 exports.
- * Prints one JSON object per pair.
+ * Prints one JSON object per pair. With --verify-wav-dir DIR, instead compile each top
+ * dry portfolio selection against its verified 48 kHz WAVs. No acoustic repair or render.
+ * Returns 1 if any pair fails. Use --position-ms 0 to match the audition CLI.
  */
 object PlanSurveyCli {
     fun run(args: Array<String>, output: PrintStream = System.out, errors: PrintStream = System.err): Int = try {
@@ -30,6 +36,12 @@ object PlanSurveyCli {
         fun load(id: String) = cache.getOrPut(id) {
             auditionJson.decodeFromString(TrackAnalysisV3.serializer(), File(dir, "$id.json").readText())
         }
+        val verifier = options["verify-wav-dir"]?.let { dirName ->
+            require(pairs.isNotEmpty()) { "No pairs to verify" }
+            require("assume-stems" !in options) { "WAV geometry verification requires dry inputs" }
+            DryVerifier(File(dirName))
+        }
+        var failed = false
         for ((outId, inId) in pairs) {
             val line = runCatching {
                 val out = load(outId)
@@ -39,6 +51,7 @@ object PlanSurveyCli {
                     djLevel = legacyLevelForEnergy(energy), mixEnergy = energy, positionMs = position,
                     preferNoStemVariant = "assume-stems" !in options, stemsExpected = "assume-stems" in options,
                 )
+                if (verifier != null) return@runCatching verifier.checkPair(request, outId, inId)
                 val result = PlanSurvey.explain(request)
                 JsonObject(mapOf(
                     "out" to JsonPrimitive(outId), "in" to JsonPrimitive(inId),
@@ -58,15 +71,56 @@ object PlanSurveyCli {
                     }),
                 ))
             }.getOrElse { error ->
+                failed = true
                 JsonObject(mapOf("out" to JsonPrimitive(outId), "in" to JsonPrimitive(inId),
                     "error" to JsonPrimitive(error.toString())))
             }
             output.println(line.toString())
         }
-        0
+        if (verifier != null && failed) 1 else 0
     } catch (error: Exception) {
         errors.println("plan-survey: ${error.message}")
         2
+    }
+
+    private class DryVerifier(private val dir: File) {
+        // Cache decoded recordings, never pair decisions. Leave room for the working pair.
+        private val cache = LinkedHashMap<String, WavReader.Stereo>(32, .75f, true)
+        private val limit = Runtime.getRuntime().maxMemory() / 2
+        private var cachedBytes = 0L
+
+        private fun audio(id: String, track: TrackAnalysisV3): WavReader.Stereo {
+            require(track.trackId == id && track.isUsable) { "Wrong or unavailable analysis for $id" }
+            cache[id]?.let { return it }
+            val wav = WavReader.readStereoWav(File(dir, "$id.wav"))
+            require(wav.sampleRate == 48_000 && kotlin.math.abs(wav.frames / 48.0 - track.durationMs) <= 1 &&
+                PcmIdentity.stereo(wav) == track.contentHash) { "PCM mismatch for $id" }
+            val size = wav.frames * 8L
+            if (size <= limit) {
+                while (cachedBytes + size > limit) {
+                    cachedBytes -= cache.remove(cache.keys.first())!!.frames * 8L
+                }
+                cache[id] = wav
+                cachedBytes += size
+            }
+            return wav
+        }
+
+        fun checkPair(req: PlannerRequest, outId: String, inId: String): JsonObject {
+            val out = req.outTrack
+            val inn = req.inTrack
+            val portfolio = PairPlanner.planPortfolio(req, BuiltInRecipeCatalog.mergeOverrides(RecipeRegistry.all()))
+            val top = checkNotNull(portfolio.candidates.firstOrNull()) { "No candidate: ${portfolio.refusalDetail}" }
+            val recipe = checkNotNull(RecipeRegistry.byId(top.recipeId))
+            val material = AuditionPlanDriver.materialize(top, recipe,
+                TrackAnalysisV3Mapper.fromV3(out), TrackAnalysisV3Mapper.fromV3(inn),
+                TrackAnalysisV3Mapper.toSongMap(out), TrackAnalysisV3Mapper.toSongMap(inn),
+                audio(outId, out), audio(inId, inn), req.positionMs, stemsExpected = false)
+            Vc108AuditionCli.checkedScript(recipe, material, emptyList())
+            return JsonObject(mapOf("out" to JsonPrimitive(out.trackId), "in" to JsonPrimitive(inn.trackId),
+                "recipe" to JsonPrimitive(top.recipeId), "exitMs" to JsonPrimitive(top.frozenExitMs),
+                "entryMs" to JsonPrimitive(top.frozenEntryMs), "compiled" to JsonPrimitive(true)))
+        }
     }
 
     private fun parseOptions(args: Array<String>): Map<String, String> {

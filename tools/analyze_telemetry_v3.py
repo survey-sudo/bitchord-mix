@@ -387,6 +387,20 @@ def load_recipe_fx(catalog_dir: Path) -> Dict[str, Set[str]]:
     return out
 
 
+def engine_presentation(recs: List[Rec]) -> Dict[str, Any]:
+    """Reported player events only. Async write timestamps are not the audio clock."""
+    counts = Counter(r.kind for r in recs)
+    lag = [r.raw.get("takeoverLagFrames") for r in recs if r.kind == "engine.takeover_shown"]
+    ms = [n / 48.0 for n in lag if type(n) is int and 0 <= n <= 2**63 - 1]
+    return {
+        "samples": len(ms),
+        "p95_ms": pct(ms, 0.95),
+        "max_ms": max(ms, default=None),
+        "boundary_only": counts["engine.handover_without_present"],
+        "underrun_reports": counts["engine.underrun"],
+    }
+
+
 def summarise(
     recs: List[Rec],
     bad_lines: int,
@@ -472,6 +486,7 @@ def summarise(
     return {
         "source": source,
         "records": len(recs),
+        "engine_presentation": engine_presentation(recs),
         "bad_lines": bad_lines,
         "schema_counts": dict(Counter(r.schema for r in recs)),
         "event_counts": dict(Counter(r.kind for r in recs).most_common()),
@@ -639,6 +654,17 @@ def render_markdown(after: Dict[str, Any], before: Optional[Dict[str, Any]]) -> 
     if before:
         L.append(f"- Before source: `{before['source']}`")
     L.append("")
+    timing = after.get("engine_presentation", {})
+    if timing.get("samples") or timing.get("boundary_only") or timing.get("underrun_reports"):
+        L.append("## Player takeover timing")
+        L.append("")
+        L.append(f"- Player updates measured {timing['samples']}, "
+                 f"p95 lag {fmt(timing['p95_ms'], 1, ' ms')}, max {fmt(timing['max_ms'], 1, ' ms')}")
+        L.append(f"- Handovers without an earlier player update {timing['boundary_only']}, "
+                 f"underrun reports {timing['underrun_reports']}")
+        L.append("- A cut can legitimately switch at handover. These events measure player state, "
+                 "not displayed pixels or speaker output.")
+        L.append("")
     L.append("## Results table")
     L.append("")
     L.append("| Metric | Target | Before (djmix52) | After (djmix53) | Status |")
