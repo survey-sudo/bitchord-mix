@@ -113,7 +113,7 @@ Java_com_music_bitchord_playback_smart_NativeTrackDsp_nativePerception(
     if (env->ExceptionCheck()) return nullptr;
     const auto data = bitchord::smart::ComputePerception(input.data, input.size, rate, beats, downbeats,
                                                         meter, contiguous_grid);
-    auto result = ObjectArray(env, 6);
+    auto result = ObjectArray(env, 7);
     if (!result) return nullptr;
     const auto put = [&](jsize at, jobject value) {
       if (!value || env->ExceptionCheck()) return false;
@@ -122,7 +122,8 @@ Java_com_music_bitchord_playback_smart_NativeTrackDsp_nativePerception(
     };
     if (!put(0, Longs(env, data.beats_ms)) || !put(1, Longs(env, data.downbeats_ms)) ||
         !put(2, Floats(env, data.sub_bass_db)) || !put(3, Floats(env, data.chroma)) ||
-        !put(4, Floats(env, data.short_term_lufs)) || !put(5, Floats(env, {data.loud_section_p90_lufs}))) return nullptr;
+        !put(4, Floats(env, data.short_term_lufs)) || !put(5, Floats(env, {data.loud_section_p90_lufs})) ||
+        !put(6, Floats(env, data.bass_chroma))) return nullptr;
     return result;
   } catch (const std::bad_alloc&) {
     return nullptr;
@@ -147,8 +148,8 @@ Java_com_music_bitchord_playback_smart_NativeTrackDsp_nativeBandFrames(
   }
 }
 
-JNIEXPORT jfloatArray JNICALL
-Java_com_music_bitchord_playback_smart_NativeTrackDsp_nativeChroma(
+JNIEXPORT jobjectArray JNICALL
+Java_com_music_bitchord_playback_smart_NativeTrackDsp_nativeChromaSplit(
     JNIEnv* env, jclass, jfloatArray pcm, jint rate, jlongArray beats_ms) {
   if (rate < 8000) return nullptr;
   try {
@@ -156,7 +157,16 @@ Java_com_music_bitchord_playback_smart_NativeTrackDsp_nativeChroma(
     if (!input.data) return nullptr;
     const auto beats = ReadTimes(env, beats_ms);
     if (env->ExceptionCheck()) return nullptr;
-    return Floats(env, bitchord::smart::ComputeBeatChroma(input.data, input.size, rate, beats));
+    const auto chromas = bitchord::smart::ComputeBeatChromas(input.data, input.size, rate, beats);
+    auto result = ObjectArray(env, 2);
+    if (!result) return nullptr;
+    auto full = Floats(env, chromas.full);
+    auto bass = Floats(env, chromas.bass);
+    if (!full || !bass || env->ExceptionCheck()) return nullptr;
+    env->SetObjectArrayElement(result, 0, full);
+    env->SetObjectArrayElement(result, 1, bass);
+    if (env->ExceptionCheck()) return nullptr;
+    return result;
   } catch (const std::bad_alloc&) {
     return nullptr;
   }

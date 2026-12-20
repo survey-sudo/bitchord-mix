@@ -186,6 +186,9 @@ object TrackAnalysisV3Mapper {
             perBeatChroma = analysis.perBeatChroma.map { vector ->
                 List(12) { index -> vector.getOrNull(index)?.takeIf { it.isFinite() } ?: 0f }
             },
+            perBeatBassChroma = analysis.perBeatBassChroma.map { vector ->
+                List(12) { index -> vector.getOrNull(index)?.takeIf { it.isFinite() } ?: 0f }
+            },
             phraseSpans = analysis.phraseSpans,
             lyricSpans = analysis.lyricSpans,
             minSafeExitMs = analysis.minSafeExitMs.coerceIn(0L, durationMs),
@@ -316,6 +319,9 @@ object TrackAnalysisV3Mapper {
             beatsPerBar = bpb,
             perBeatSubBassRmsDb = v3.perBeatSubBassRmsDb,
             perBeatChroma = v3.perBeatChroma.map { vector ->
+                List(12) { index -> vector.getOrNull(index)?.takeIf { it.isFinite() } ?: 0f }
+            },
+            perBeatBassChroma = v3.perBeatBassChroma.map { vector ->
                 List(12) { index -> vector.getOrNull(index)?.takeIf { it.isFinite() } ?: 0f }
             },
             phraseSpans = v3.phraseSpans,

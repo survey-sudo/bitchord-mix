@@ -37,6 +37,7 @@ object NativeTrackDsp : StructureAnalyzer.FrameProvider, PerBeatFeatures.PcmBack
         val downbeatsMs: List<Long>,
         val bass: List<Float>,
         val chroma: List<List<Float>>,
+        val bassChroma: List<List<Float>>,
         val shortTermLufs: List<Float>,
         val loudP90: Float?,
     )
@@ -50,7 +51,7 @@ object NativeTrackDsp : StructureAnalyzer.FrameProvider, PerBeatFeatures.PcmBack
         // Onset snapping follows single hits. The mix needs the pulse they belong to.
         val beats = SteadyTempo.steady(raw.beatsMs, BeatTracker.tempoFromBeats(raw.beatsMs.map { it / 1000.0 }))
         return Perception(beats, SteadyTempo.follow(raw.downbeatsMs, raw.beatsMs, beats),
-            raw.bass, raw.chroma, raw.shortTermLufs, raw.loudP90)
+            raw.bass, raw.chroma, raw.bassChroma, raw.shortTermLufs, raw.loudP90)
     }
 
     private fun measureAsDetected(
@@ -65,10 +66,11 @@ object NativeTrackDsp : StructureAnalyzer.FrameProvider, PerBeatFeatures.PcmBack
                 val snappedDowns = if (!contiguous || snapped === gridBeats) gridDownbeats
                     else fit.downbeatsMs.ifEmpty { gridDownbeats }
                 val lufs = PerBeatFeatures.shortTermLufsCurve(pcm, rate)
+                val (chroma, bassChroma) = PerBeatFeatures.perBeatChromaSplit(pcm, rate, snapped)
                 NativeTrackDsp.Perception(
                     snapped, snappedDowns,
                     PerBeatFeatures.perBeatSubBassRmsDb(pcm, rate, snapped),
-                    PerBeatFeatures.perBeatChroma(pcm, rate, snapped).map { it.toList() },
+                    chroma.map { it.toList() }, bassChroma.map { it.toList() },
                     lufs, PerBeatFeatures.loudSectionP90Lufs(lufs).takeIf { it.isFinite() },
                 )
             }
@@ -97,9 +99,13 @@ object NativeTrackDsp : StructureAnalyzer.FrameProvider, PerBeatFeatures.PcmBack
         val chroma = out.getOrNull(3) as? FloatArray ?: return null
         val lufs = out.getOrNull(4) as? FloatArray ?: return null
         val p90 = (out.getOrNull(5) as? FloatArray)?.singleOrNull()?.takeIf { it.isFinite() }
+        val bassChroma = out.getOrNull(6) as? FloatArray ?: return null
         val width = PerBeatFeatures.CHROMA_BINS
-        if (snapped.size != beats.size || bass.size != beats.size || chroma.size.toLong() != beats.size.toLong() * width) return null
-        return Perception(snapped.asList(), downs.asList(), bass.asList(), chroma.asList().chunked(width), lufs.asList(), p90)
+        if (snapped.size != beats.size || bass.size != beats.size ||
+            chroma.size.toLong() != beats.size.toLong() * width ||
+            bassChroma.size.toLong() != beats.size.toLong() * width) return null
+        return Perception(snapped.asList(), downs.asList(), bass.asList(), chroma.asList().chunked(width),
+            bassChroma.asList().chunked(width), lufs.asList(), p90)
     }
 
     /** [beatsMs] by [SectionModel.WIDTH] levels, the section model's input. Null away from 22,050 Hz. */
@@ -109,11 +115,18 @@ object NativeTrackDsp : StructureAnalyzer.FrameProvider, PerBeatFeatures.PcmBack
         return out.takeIf { beatsMs.isNotEmpty() && it.size.toLong() == beatsMs.size.toLong() * SectionModel.WIDTH }
     }
 
-    override fun chroma(pcm: FloatArray, rate: Int, beatsMs: List<Long>): List<FloatArray>? {
-        val flat = runCatching { nativeChroma(pcm, rate, beatsMs.toLongArray()) }.getOrNull() ?: return null
+    override fun chroma(pcm: FloatArray, rate: Int, beatsMs: List<Long>): List<FloatArray>? =
+        chromaSplit(pcm, rate, beatsMs)?.first
+
+    override fun chromaSplit(pcm: FloatArray, rate: Int, beatsMs: List<Long>): Pair<List<FloatArray>, List<FloatArray>>? {
+        val out = runCatching { nativeChromaSplit(pcm, rate, beatsMs.toLongArray()) }.getOrNull() ?: return null
+        val flat = out.getOrNull(0) as? FloatArray ?: return null
+        val flatBass = out.getOrNull(1) as? FloatArray ?: return null
         val width = PerBeatFeatures.CHROMA_BINS
-        if (flat.size.toLong() != beatsMs.size.toLong() * width) return null
-        return List(beatsMs.size) { i -> flat.copyOfRange(i * width, (i + 1) * width) }
+        if (flat.size.toLong() != beatsMs.size.toLong() * width ||
+            flatBass.size.toLong() != beatsMs.size.toLong() * width) return null
+        return List(beatsMs.size) { i -> flat.copyOfRange(i * width, (i + 1) * width) } to
+            List(beatsMs.size) { i -> flatBass.copyOfRange(i * width, (i + 1) * width) }
     }
 
     override fun bandFrames(pcm: FloatArray, rate: Int, size: Int, hop: Int, bands: List<HzBand>): Array<FloatArray>? {
@@ -130,7 +143,7 @@ object NativeTrackDsp : StructureAnalyzer.FrameProvider, PerBeatFeatures.PcmBack
         pcm: FloatArray, rate: Int, beatsMs: LongArray, downbeatsMs: LongArray, meter: Int, contiguous: Boolean,
     ): Array<Any?>?
     @JvmStatic private external fun nativeSectionFeatures(pcm: FloatArray, rate: Int, beatsMs: LongArray): FloatArray?
-    @JvmStatic private external fun nativeChroma(pcm: FloatArray, rate: Int, beatsMs: LongArray): FloatArray?
+    @JvmStatic private external fun nativeChromaSplit(pcm: FloatArray, rate: Int, beatsMs: LongArray): Array<Any?>?
     @JvmStatic private external fun nativeBandFrames(
         pcm: FloatArray, rate: Int, size: Int, hop: Int, bandEdges: DoubleArray,
     ): FloatArray?

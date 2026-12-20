@@ -893,6 +893,7 @@ internal class WholeTrackPipeline(
             beatsPerBar = leading?.beatsPerBar ?: 4,
             perBeatSubBassRmsDb = perception?.features?.bass.orEmpty(),
             perBeatChroma = perception?.features?.chroma.orEmpty(),
+            perBeatBassChroma = perception?.features?.bassChroma.orEmpty(),
             shortTermLufsCurve = perception?.features?.shortTermLufs ?: runCatching {
                 PerBeatFeatures.shortTermLufsCurve(featureSamples, audio.structRate.toInt())
             }.getOrDefault(emptyList()),

@@ -168,6 +168,11 @@ data class TrackAnalysisV3(
      * [beatsMs] beat. Empty when the perception pass did not run.
      */
     val perBeatChroma: List<List<Float>> = emptyList(),
+    /**
+     * Per-beat L2-normalised 12-bin bass-band (55-260 Hz) chroma, aligned
+     * with [perBeatChroma]. Empty for rows written before this field existed.
+     */
+    val perBeatBassChroma: List<List<Float>> = emptyList(),
     /** Phrase spans classified in the [DjPhraseRole] vocabulary. */
     val phraseSpans: List<DjPhraseSpan> = emptyList(),
     /** Synced lyric line intervals parsed from LRC, when available. */

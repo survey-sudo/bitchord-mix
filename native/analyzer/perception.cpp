@@ -335,27 +335,35 @@ std::vector<float> ComputeFrameBandDb(const float* pcm, size_t samples, int rate
   return out;
 }
 
-std::vector<float> ComputeBeatChroma(const float* pcm, size_t samples, int rate,
-                                    const std::vector<int64_t>& beats, bool contiguous_grid) {
+BeatChromas ComputeBeatChromas(const float* pcm, size_t samples, int rate,
+                               const std::vector<int64_t>& beats, bool contiguous_grid) {
   if (!pcm || samples == 0 || rate < 8000 || beats.empty()) return {};
   constexpr int n = kChromaSize;
   constexpr int hop = n / 2;
   const double bin_hz = static_cast<double>(rate) / n;
   const auto to_note = [](double hz) { return Round(69.0 + 12.0 * std::log(hz / 440.0) / std::log(2.0)); };
   struct Note { int lo; int hi; int pc; };
-  std::vector<Note> notes;
-  for (auto note = to_note(60.0); note <= to_note(2200.0); ++note) {
-    const auto bin = [&](double edge) { return static_cast<int>(Round(440.0 * std::pow(2.0, (edge - 69.0) / 12.0) / bin_hz)); };
-    const int low = std::clamp(bin(note - 0.5), 1, n / 2 - 1);
-    notes.push_back({low, std::clamp(bin(note + 0.5), low, n / 2 - 1), static_cast<int>((note % 12 + 12) % 12)});
-  }
+  const auto make_notes = [&](double lo_hz, double hi_hz) {
+    std::vector<Note> notes;
+    for (auto note = to_note(lo_hz); note <= to_note(hi_hz); ++note) {
+      const auto bin = [&](double edge) { return static_cast<int>(Round(440.0 * std::pow(2.0, (edge - 69.0) / 12.0) / bin_hz)); };
+      const int low = std::clamp(bin(note - 0.5), 1, n / 2 - 1);
+      notes.push_back({low, std::clamp(bin(note + 0.5), low, n / 2 - 1), static_cast<int>((note % 12 + 12) % 12)});
+    }
+    return notes;
+  };
+  const auto notes = make_notes(60.0, 2200.0);
+  const auto bass_notes = make_notes(55.0, 260.0);
   const auto window = dsp::HannWindow(n, true);
   dsp::RealFft fft(n);
   const auto windows = BeatWindows(beats, samples, rate, contiguous_grid);
-  std::vector<float> out(beats.size() * kPitchClasses);
+  BeatChromas result;
+  result.full.assign(beats.size() * kPitchClasses, 0.0f);
+  result.bass.assign(beats.size() * kPitchClasses, 0.0f);
   for (size_t beat = 0; beat < beats.size(); ++beat) {
     const auto [from, until] = windows[beat];
-    float* chroma = out.data() + beat * kPitchClasses;
+    float* chroma = result.full.data() + beat * kPitchClasses;
+    float* bass_chroma = result.bass.data() + beat * kPitchClasses;
     for (size_t at = from; at < until && at + n <= samples; at += hop) {
       dsp::FillWindow(fft.Input(), pcm + at, window);
       fft.Forward();
@@ -366,15 +374,24 @@ std::vector<float> ComputeBeatChroma(const float* pcm, size_t samples, int rate,
         for (int k = note.lo; k <= note.hi; ++k) e += Power(fft.Packed(), k);
         chroma[note.pc] += static_cast<float>(e / (note.hi - note.lo + 1));
       }
+      for (const auto& note : bass_notes) {
+        double e = 0.0;
+        for (int k = note.lo; k <= note.hi; ++k) e += Power(fft.Packed(), k);
+        bass_chroma[note.pc] += static_cast<float>(e / (note.hi - note.lo + 1));
+      }
     }
-    double norm = 0.0;
-    for (int pc = 0; pc < kPitchClasses; ++pc) norm += static_cast<double>(chroma[pc]) * chroma[pc];
-    if (norm > 1e-12) {
-      const float scale = static_cast<float>(std::sqrt(norm));
-      for (int pc = 0; pc < kPitchClasses; ++pc) chroma[pc] /= scale;
-    }
+    const auto normalize = [](float* chroma) {
+      double norm = 0.0;
+      for (int pc = 0; pc < kPitchClasses; ++pc) norm += static_cast<double>(chroma[pc]) * chroma[pc];
+      if (norm > 1e-12) {
+        const float scale = static_cast<float>(std::sqrt(norm));
+        for (int pc = 0; pc < kPitchClasses; ++pc) chroma[pc] /= scale;
+      }
+    };
+    normalize(chroma);
+    normalize(bass_chroma);
   }
-  return out;
+  return result;
 }
 
 Perception ComputePerception(const float* pcm, size_t samples, int rate,
@@ -384,7 +401,9 @@ Perception ComputePerception(const float* pcm, size_t samples, int rate,
   if (!pcm || samples == 0 || rate < 8000) return result;
   SnapGrid(pcm, samples, rate, beats, downbeats, meter, contiguous_grid, result);
   result.sub_bass_db = SubBass(pcm, samples, rate, result.beats_ms, contiguous_grid);
-  result.chroma = ComputeBeatChroma(pcm, samples, rate, result.beats_ms, contiguous_grid);
+  auto chromas = ComputeBeatChromas(pcm, samples, rate, result.beats_ms, contiguous_grid);
+  result.chroma = std::move(chromas.full);
+  result.bass_chroma = std::move(chromas.bass);
   result.short_term_lufs = ShortTermLufs(pcm, samples, rate);
   result.loud_section_p90_lufs = P90(result.short_term_lufs);
   return result;

@@ -178,6 +178,7 @@ class WholeTrackPipeline(
             loudSectionP90Lufs = refined.loudP90,
             perBeatSubBassRmsDb = refined.bass,
             perBeatChroma = refined.chroma,
+            perBeatBassChroma = refined.bassChroma,
             shortTermLufsCurve = refined.shortTermLufs,
             phraseSpans = structure?.phraseSpans.orEmpty(),
             minSafeExitMs = structure?.minSafeExitMs ?: 0L,

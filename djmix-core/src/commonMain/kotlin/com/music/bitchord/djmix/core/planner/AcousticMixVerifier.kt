@@ -209,6 +209,18 @@ internal fun acousticRoughness(request: PlannerRequest, plan: TransitionPlanV1, 
     ).roughness.toDouble()
 }
 
+internal fun bassClashAt(request: PlannerRequest, plan: TransitionPlanV1, ms: Double): Double? {
+    val out = request.outTrack.perBeatBassChroma.getOrNull(request.outTrack.beatIndexAt(plan.outgoingRhythmAt(ms))) ?: return null
+    val inn = request.inTrack.perBeatBassChroma.getOrNull(request.inTrack.beatIndexAt(plan.incomingAt(ms))) ?: return null
+    if (out.size != 12 || inn.size != 12 || out.none { it > 0f } || inn.none { it > 0f }) return null
+    val pitchOut = plan.outgoingPitchSemitones
+    val pitchIn = plan.incomingPitchSemitones
+    return PerBeatFeatures.computeBassClash(
+        FloatArray(12) { out[(it - pitchOut + 12) % 12] },
+        FloatArray(12) { inn[(it - pitchIn + 12) % 12] },
+    ).toDouble()
+}
+
 object EnvelopeAcousticProbeProvider : AcousticProbeProvider {
     override fun probe(request: PlannerRequest, plan: TransitionPlanV1): AcousticProbe {
         val move = plan.choreography
@@ -296,6 +308,8 @@ object AcousticMixVerifier {
     private const val MAX_LOCAL_RISE_LU = 4.5
     private const val MAX_LOCAL_FALL_LU = -7.5
     private const val STEP_REPAIR_FLOOR_LU = -3.0
+    /** Bounded harmony-cost weight for an audible bass-register clash; ranking only, never a gate. */
+    private const val BASS_CLASH_COST = 0.20
     private val ENERGY_DEFECTS = setOf(AcousticHardDefect.ENERGY_HOLE, AcousticHardDefect.ENERGY_JUMP)
 
     /** Below the -70 LUFS gate of BS.1770 everything is silence: residue over a digital pause is not a jump. */
@@ -378,6 +392,8 @@ object AcousticMixVerifier {
         val referencesB = windows.filter { it.contextFlag == 3.0 && it.summedLufs.isFinite() }.associateBy { it.startFrame }
         val curves = move?.takeIf { plan.recipeParams["clubEngine"] == 1.0 }
             ?.let { ClubEngineCurves(plan, it, hasFullGrooveStems(request, plan)) }
+        val lanes = curves?.compiledLanes()
+        val bassSwapAt = (plan.swapDownbeatMs - plan.frozenExitMs).toDouble()
         val outFader = curves?.fader(DeckTarget.OUT)
         val inFader = curves?.fader(DeckTarget.IN)
         fun alignedBaseline(window: AcousticProbeWindow): Double? {
@@ -408,6 +424,7 @@ object AcousticMixVerifier {
         var longestBass = 0.0
         var bassDelta = 0.0
         var maxRoughness = 0.0
+        var maxBassClash = 0.0
         var harmonyRun = 0.0
         var longestHarmony = 0.0
         var previousEnd = Double.NEGATIVE_INFINITY
@@ -454,6 +471,14 @@ object AcousticMixVerifier {
             val bothPitched = window.outgoingDryRms > amp(-36.0) && window.incomingDryRms > amp(-36.0)
             harmonyRun = if (bothPitched && roughness != null && roughness > .60) harmonyRun + span else 0.0
             if (bothPitched && roughness != null) maxRoughness = maxOf(maxRoughness, roughness)
+            if (bothPitched) bassClashAt(request, plan, t)?.let { clash ->
+                val tSec = t / 1000.0
+                val outBass = lanes?.outBassGain(tSec)
+                    ?: if (move?.bassSwap == true && t >= bassSwapAt) .025 else 1.0
+                val inBass = lanes?.inBassGain(tSec)
+                    ?: if (move?.bassSwap == true && t < bassSwapAt) .025 else 1.0
+                maxBassClash = maxOf(maxBassClash, clash * minOf(outBass, inBass))
+            }
             longestHarmony = maxOf(longestHarmony, harmonyRun)
         }
         val mix = windows.filter { (!native || it.contextFlag == 0.0) && it.startFrame * scale < energyDuration &&
@@ -577,7 +602,7 @@ object AcousticMixVerifier {
             "energyDipLu" to dip, "energySpikeLu" to spike,
             "energySpikeAtMs" to (rollingEnergy.maxByOrNull { it.second }?.first ?: 0.0), "kickLagSpreadMs" to lagSpread,
             "kickLockApplicable" to if (kickApplicable) 1.0 else 0.0, "kickLagObservations" to expectedLags.size.toDouble(),
-            "harmonicRoughness" to maxRoughness, "harmonicClashMs" to longestHarmony,
+            "harmonicRoughness" to maxRoughness, "bassClash" to maxBassClash, "harmonicClashMs" to longestHarmony,
             "preMixBaselineLufs" to preBaseline, "postMixBaselineLufs" to postBaseline,
             "sourceAlignedEnergyWindows" to alignedEnergyWindows.toDouble(), "probeEndMs" to energyDuration,
             "localExcessStepLu" to localStep, "localExcessStepAtMs" to localStepAt,
@@ -593,8 +618,8 @@ object AcousticMixVerifier {
             metrics["minimumOutputScopeComplete"] = if (energyDuration + scale >= minimumEnd) 1.0 else 0.0
         }
         if (lag != null) metrics["kickLagMs"] = lag
-        if (curves != null && duration > 0.0) {
-            val compiled = curves.compiledLanes()
+        if (lanes != null && duration > 0.0) {
+            val compiled = lanes
             var holeMs = 0.0
             var sampleMs = 50.0
             while (sampleMs < duration) {
@@ -661,7 +686,7 @@ object AcousticMixVerifier {
         val stretch = maxOf(abs((move?.outgoingRate ?: 1.0) - 1), abs((move?.incomingRate ?: 1.0) - 1))
         val phasePenalty = lag?.let { (abs(it) / beatMs).coerceAtMost(.5) } ?: 0.0
         val smoothness = (1 - stretch / .18 - phasePenalty).coerceIn(0.0, 1.0)
-        val harmony = if (foundHarmonic) (1 - maxRoughness).coerceIn(0.0, 1.0) else .5
+        val harmony = if (foundHarmonic) (1 - maxRoughness - BASS_CLASH_COST * maxBassClash).coerceIn(0.0, 1.0) else .5
         val phrase = if (AcousticGate.G1_PHRASE in unavailable) .5 else if (gates[AcousticGate.G1_PHRASE] == true) 1.0 else .35
         val vocals = if (!vocalEvidence) .5 else (1 - longestVocal / 4_000).coerceIn(0.0, 1.0)
         val loudness = if (AcousticGate.G4_ENERGY in unavailable) .5 else

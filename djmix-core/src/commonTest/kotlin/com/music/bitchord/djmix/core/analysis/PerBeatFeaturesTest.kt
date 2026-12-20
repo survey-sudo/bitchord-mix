@@ -88,6 +88,21 @@ class PerBeatFeaturesTest {
     }
 
     @Test
+    fun bassClashWeighsSemitoneAndTritoneThreeTimes() {
+        val c = FloatArray(12).also { it[0] = 1f }
+        val semitone = FloatArray(12).also { it[1] = 1f }
+        val tritone = FloatArray(12).also { it[6] = 1f }
+        val fifth = FloatArray(12).also { it[7] = 1f }
+
+        assertEquals(0f, PerBeatFeatures.computeBassClash(FloatArray(12), c))
+        assertTrue(PerBeatFeatures.computeBassClash(c, semitone) >= .99f)
+        assertTrue(PerBeatFeatures.computeBassClash(c, tritone) >= .99f)
+        assertTrue(PerBeatFeatures.computeBassClash(c, fifth) < .25f)
+        assertTrue(PerBeatFeatures.computeBassClash(c, tritone) >=
+            PerBeatFeatures.computeWindowHarmonicConsonance(c, tritone).roughness * 2f)
+    }
+
+    @Test
     fun silenceIsNoEvidenceNotAKey() {
         val silent = FloatArray(12)
         val chord = FloatArray(12).also { it[0] = 1f; it[4] = 1f; it[7] = 1f }

@@ -45,6 +45,10 @@ object PerBeatFeatures {
     const val CHROMA_LOW_HZ = 60.0
     const val CHROMA_HIGH_HZ = 2200.0
 
+    /** Bass chroma range: the octaves whose semitone/tritone clashes are most audible. */
+    const val BASS_CHROMA_LOW_HZ = 55.0
+    const val BASS_CHROMA_HIGH_HZ = 260.0
+
     /** Mid-band used by the vocal calibration gate (same band as [VocalPhraseTracker]). */
     const val MID_BAND_LOW_HZ = 250.0
     const val MID_BAND_HIGH_HZ = 4000.0
@@ -58,6 +62,7 @@ object PerBeatFeatures {
     /** Optional stateless accelerator, installed by the app before analysis starts. */
     interface PcmBackend {
         fun chroma(pcm: FloatArray, rate: Int, beatsMs: List<Long>): List<FloatArray>?
+        fun chromaSplit(pcm: FloatArray, rate: Int, beatsMs: List<Long>): Pair<List<FloatArray>, List<FloatArray>>? = null
         fun bandFrames(pcm: FloatArray, rate: Int, size: Int, hop: Int, bands: List<HzBand>): Array<FloatArray>?
     }
 
@@ -100,49 +105,73 @@ object PerBeatFeatures {
      * Per-beat L2-normalised 12-bin chroma. A silent beat returns all zeros;
      * callers must treat that as "no harmonic evidence", not as a key.
      */
-    fun perBeatChroma(pcm: FloatArray, sampleRate: Int, beatsMs: List<Long>): List<FloatArray> {
-        if (pcm.isEmpty() || sampleRate <= 0 || beatsMs.isEmpty()) return emptyList()
-        pcmBackend?.chroma(pcm, sampleRate, beatsMs)?.let { return it }
+    fun perBeatChroma(pcm: FloatArray, sampleRate: Int, beatsMs: List<Long>): List<FloatArray> =
+        perBeatChromaSplit(pcm, sampleRate, beatsMs).first
+
+    /** Per-beat bass-band chroma; computed from the same FFT frames as [perBeatChroma]. */
+    fun perBeatBassChroma(pcm: FloatArray, sampleRate: Int, beatsMs: List<Long>): List<FloatArray> =
+        perBeatChromaSplit(pcm, sampleRate, beatsMs).second
+
+    /** Full-range and bass-band chroma in one pass: one FFT per frame feeds both note loops. */
+    fun perBeatChromaSplit(
+        pcm: FloatArray, sampleRate: Int, beatsMs: List<Long>,
+    ): Pair<List<FloatArray>, List<FloatArray>> {
+        if (pcm.isEmpty() || sampleRate <= 0 || beatsMs.isEmpty()) return emptyList<FloatArray>() to emptyList()
+        pcmBackend?.chromaSplit(pcm, sampleRate, beatsMs)?.let { return it }
         val windows = beatWindows(beatsMs, pcm.size, sampleRate)
         val out = ArrayList<FloatArray>(beatsMs.size)
+        val bassOut = ArrayList<FloatArray>(beatsMs.size)
         val window = Dsp.hann(CHROMA_FRAME_SIZE)
         val re = DoubleArray(CHROMA_FRAME_SIZE)
         val im = DoubleArray(CHROMA_FRAME_SIZE)
         val hop = CHROMA_FRAME_SIZE / 2
         val nyquist = sampleRate / 2.0
         val binHz = sampleRate.toDouble() / CHROMA_FRAME_SIZE
+        fun noteAt(hz: Double) = (69.0 + 12.0 * ln(hz / 440.0) / ln(2.0)).roundToInt()
         // Semitone range covering [CHROMA_LOW_HZ, CHROMA_HIGH_HZ].
-        val loNote = (69.0 + 12.0 * ln(CHROMA_LOW_HZ / 440.0) / ln(2.0)).roundToInt()
-        val hiNote = (69.0 + 12.0 * ln(kotlin.math.min(CHROMA_HIGH_HZ, nyquist) / 440.0) / ln(2.0)).roundToInt()
+        val loNote = noteAt(CHROMA_LOW_HZ)
+        val hiNote = noteAt(kotlin.math.min(CHROMA_HIGH_HZ, nyquist))
+        val bassLoNote = noteAt(BASS_CHROMA_LOW_HZ)
+        val bassHiNote = noteAt(kotlin.math.min(BASS_CHROMA_HIGH_HZ, nyquist))
+        fun addNotes(chroma: FloatArray, lo: Int, hi: Int): Boolean {
+            var any = false
+            for (note in lo..hi) {
+                val noteLoHz = 440.0 * 2.0.pow((note - 0.5 - 69.0) / 12.0)
+                val noteHiHz = 440.0 * 2.0.pow((note + 0.5 - 69.0) / 12.0)
+                val loBin = (noteLoHz / binHz).roundToInt().coerceIn(1, CHROMA_FRAME_SIZE / 2 - 1)
+                val hiBin = (noteHiHz / binHz).roundToInt().coerceIn(loBin, CHROMA_FRAME_SIZE / 2 - 1)
+                var energy = 0.0
+                for (bin in loBin..hiBin) energy += re[bin] * re[bin] + im[bin] * im[bin]
+                val mean = energy / (hiBin - loBin + 1)
+                if (mean <= 0.0) continue
+                val pc = ((note % CHROMA_BINS) + CHROMA_BINS) % CHROMA_BINS
+                chroma[pc] += mean.toFloat()
+                any = true
+            }
+            return any
+        }
         for ((from, until) in windows) {
             val chroma = FloatArray(CHROMA_BINS)
+            val bassChroma = FloatArray(CHROMA_BINS)
             var start = from
             var any = false
+            var anyBass = false
             while (start < until) {
                 if (!Dsp.windowedFrame(pcm, start, CHROMA_FRAME_SIZE, window, re, im)) break
                 // Average within each semitone before folding onto pitch
                 // classes: summing raw bins would over-weight the upper
                 // octaves (constant bin width, growing semitone width) and
                 // make broadband noise read as a tonal peak.
-                for (note in loNote..hiNote) {
-                    val noteLoHz = 440.0 * 2.0.pow((note - 0.5 - 69.0) / 12.0)
-                    val noteHiHz = 440.0 * 2.0.pow((note + 0.5 - 69.0) / 12.0)
-                    val loBin = (noteLoHz / binHz).roundToInt().coerceIn(1, CHROMA_FRAME_SIZE / 2 - 1)
-                    val hiBin = (noteHiHz / binHz).roundToInt().coerceIn(loBin, CHROMA_FRAME_SIZE / 2 - 1)
-                    var energy = 0.0
-                    for (bin in loBin..hiBin) energy += re[bin] * re[bin] + im[bin] * im[bin]
-                    val mean = energy / (hiBin - loBin + 1)
-                    if (mean <= 0.0) continue
-                    val pc = ((note % CHROMA_BINS) + CHROMA_BINS) % CHROMA_BINS
-                    chroma[pc] += mean.toFloat()
-                    any = true
-                }
+                if (addNotes(chroma, loNote, hiNote)) any = true
+                if (addNotes(bassChroma, bassLoNote, bassHiNote)) anyBass = true
                 start += hop
             }
             if (any) normalizeChromaInPlace(chroma)
+            if (anyBass) normalizeChromaInPlace(bassChroma)
             out += chroma
+            bassOut += bassChroma
         }
-        return out
+        return out to bassOut
     }
 
     /**
@@ -229,6 +258,32 @@ object PerBeatFeatures {
             roughness = if (hasEvidence) roughness else 0f,
         )
     }
+
+    /**
+     * Bass-register clash between two 12-bin bass chroma vectors: the same
+     * interval curve as [computeWindowHarmonicConsonance], but semitone (+-1)
+     * and tritone (+-6) clashes are weighed 3x. A silent side is 0.
+     */
+    fun computeBassClash(chromaA: FloatArray, chromaB: FloatArray): Float {
+        val a = normalizedCopy(chromaA)
+        val b = normalizedCopy(chromaB)
+        var weighted = 0.0
+        var weight = 0.0
+        for (i in 0 until CHROMA_BINS) {
+            if (a[i] <= 0f) continue
+            for (j in 0 until CHROMA_BINS) {
+                if (b[j] <= 0f) continue
+                val pair = a[i].toDouble() * b[j].toDouble()
+                val interval = kotlin.math.abs(i - j).let { if (it > CHROMA_BINS / 2) CHROMA_BINS - it else it }
+                val emphasis = if (interval == 1 || interval == 6) BASS_CLASH_EMPHASIS else 1.0
+                weighted += pair * INTERVAL_DISSONANCE[interval] * emphasis
+                weight += pair
+            }
+        }
+        return if (weight > 0.0) (weighted / weight).toFloat().coerceIn(0f, 1f) else 0f
+    }
+
+    private const val BASS_CLASH_EMPHASIS = 3.0
 
     private fun normalizedCopy(chroma: FloatArray): FloatArray {
         val out = FloatArray(CHROMA_BINS)

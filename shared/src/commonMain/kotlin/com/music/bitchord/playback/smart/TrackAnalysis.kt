@@ -163,6 +163,8 @@ data class TrackAnalysis(
     val perBeatSubBassRmsDb: List<Float> = emptyList(),
     /** Per-beat L2-normalised 12-bin chroma, one 12-float vector per beat. */
     val perBeatChroma: List<List<Float>> = emptyList(),
+    /** Per-beat L2-normalised 12-bin bass-band chroma (55-260 Hz). */
+    val perBeatBassChroma: List<List<Float>> = emptyList(),
     /** Phrase spans classified in the [com.music.bitchord.djmix.core.contracts.DjPhraseRole] vocabulary. */
     val phraseSpans: List<com.music.bitchord.djmix.core.contracts.DjPhraseSpan> = emptyList(),
     /** Synced lyric line intervals (LRC), when a lyric source is wired. */
