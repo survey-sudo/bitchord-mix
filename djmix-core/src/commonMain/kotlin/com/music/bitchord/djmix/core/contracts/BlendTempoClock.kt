@@ -99,7 +99,8 @@ data class BlendTempoClock(
             val move = plan.choreography ?: return null
             return move.blendTempoClock?.takeIf {
                 move.beatMatched && move.tempoGlide != null && move.family != DjArchetypeFamily.TEMPO_BRIDGE &&
-                    move.outgoingLoopStartSec == null && move.incomingLoopStartSec == null &&
+                    (move.outgoingLoopStartSec == null || move.craft?.move == CraftMove.PHRASE_LOOP_CARRY ||
+                        move.craft?.move == CraftMove.HOOK_BUILD_DROP) && move.incomingLoopStartSec == null &&
                     move.bedCarry == null && !move.splitTimelineLoopCarry &&
                     move.technique != DjTechnique.LOOP_ROLL_DROP_SLAM &&
                     !(move.technique == DjTechnique.HARMONIC_RISER && plan.recipeParams["beatRollSafe"] == 1.0)

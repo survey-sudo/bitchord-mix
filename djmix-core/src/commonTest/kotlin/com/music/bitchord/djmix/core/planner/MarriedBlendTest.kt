@@ -1,6 +1,10 @@
 package com.music.bitchord.djmix.core.planner
 
 import com.music.bitchord.djmix.core.contracts.AnalysisLevel
+import com.music.bitchord.djmix.core.contracts.HookLoop
+import com.music.bitchord.djmix.core.contracts.PayoffBar
+import com.music.bitchord.djmix.core.contracts.PayoffKind
+import com.music.bitchord.djmix.core.contracts.BlendTempoClock
 import com.music.bitchord.djmix.core.contracts.CraftFeaturesV1
 import com.music.bitchord.djmix.core.contracts.CraftMove
 import com.music.bitchord.djmix.core.contracts.DjLevel
@@ -133,6 +137,26 @@ class MarriedBlendTest {
         // The analysed eight-bar phrases lead.
         assertTrue(old.structure.phrases.any { abs(it.timeMs - landings.first().startMs) <= 5 })
         assertTrue(CraftAnchors.outgoing(old, 8, 8, TrackSignalOps.safeOutEndMs(old)).isNotEmpty())
+    }
+
+    @Test fun hookCyclesUseTheSharedClockAndNeedAClosedPhraseAndBuild() {
+        val hook = HookLoop(76, 2, 182400, 187200, .9f, .95f, .8f, .5f)
+        val bars = craft(90, 0).copy(percussive = .8f)
+        val drop = PayoffBar(16, 38400, PayoffKind.DROP, .85f, 8f, .8f)
+        val out = track("a", 100.0).copy(craft = bars.copy(loops = listOf(hook)))
+        val incoming = track("b", 100.0).copy(craft = bars.copy(payoffs = listOf(drop)))
+        val request = PlannerRequest(1, out, incoming, djLevel = DjLevel.FESTIVAL, positionMs = 20000)
+        val candidates = ClubEnginePlanner.generateCandidates(request, BuiltInRecipeCatalog.entries).candidates
+        val plan = candidates.first { it.choreography?.craft?.move == CraftMove.HOOK_BUILD_DROP }
+        val clock = assertNotNull(BlendTempoClock.from(plan))
+        assertEquals(4.0, clock.advance(DeckTarget.OUT, clock.releaseSeconds) / 4.8, .00001)
+        assertEquals(drop.timeMs, plan.incomingAt((plan.swapDownbeatMs - plan.frozenExitMs).toDouble()))
+        assertTrue(candidates.any { it.choreography?.craft?.move == CraftMove.MARRIED })
+        assertTrue(CraftPlanner.hooks(out.copy(craft = bars.copy(loops = listOf(hook.copy(vocalClosure = 0f)))),
+            CraftMove.HOOK_BUILD_DROP).isEmpty())
+        assertTrue(!CraftPlanner.landing(incoming.copy(craft = bars.copy(payoffs = listOf(drop.copy(buildTension = 0f)))),
+            CraftAnchors.Anchor(16, 38400, 1.0), CraftMove.HOOK_BUILD_DROP))
+        assertTrue(!CraftPlanner.spaced(request.copy(recentRecipeIds = listOf("HOOK_BUILD_DROP"))))
     }
 
     private fun married(out: TrackAnalysisV3, incoming: TrackAnalysisV3): List<TransitionPlanV1> {

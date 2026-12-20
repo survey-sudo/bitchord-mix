@@ -16,8 +16,8 @@ internal class MarriedTiming private constructor(
     val ratio: Double, val teaseBars: Int, val carryBars: Int, val clock: BlendTempoClock, outBarSec: Double, outBpm: Double,
 ) {
     private val strikeSec = clock.mixTimeAtAdvance(DeckTarget.OUT, teaseBars * outBarSec)
-    val strikeMs = (strikeSec * 1000).roundToLong()
-    val releaseMs = (clock.releaseSeconds * 1000).roundToLong()
+    val strikeMs = if (carryBars == 0) kotlin.math.ceil(strikeSec * 1000 - 1e-7).toLong() else (strikeSec * 1000).roundToLong()
+    val releaseMs = kotlin.math.ceil(clock.releaseSeconds * 1000 - 1e-7).toLong()
     /** Source time each deck covers from the start to the landing, and to the end of the blend. */
     val outLeadMs = (clock.advance(DeckTarget.OUT, strikeSec) * 1000).roundToLong()
     val outSpanMs = (clock.advance(DeckTarget.OUT, clock.releaseSeconds) * 1000).roundToLong()
@@ -56,7 +56,9 @@ internal class MarriedTiming private constructor(
         /** Null when the tempos are too far apart for [teaseBars] + [carryBars] to bridge. */
         fun of(outBpm: Double, inBpm: Double, teaseBars: Int, carryBars: Int, thinTease: Boolean = false): MarriedTiming? {
             val ratio = TempoBridgePlanner.longSweepRatio(outBpm, inBpm) ?: return null
-            if (!(thinTease && teaseBars == 4 && carryBars == 4) && (teaseBars to carryBars) !in lengths(abs(ln(ratio)))) return null
+            val drop = teaseBars == 8 && carryBars == 0 && abs(ln(ratio)) <= TIGHT_GAP
+            if (!drop && !(thinTease && teaseBars == 4 && carryBars == 4) &&
+                (teaseBars to carryBars) !in lengths(abs(ln(ratio)))) return null
             val bar = 240.0 / outBpm
             // Straight-line speed change: A covers all its bars at the mean of both speeds. Under about .5% apart the
             // line is nearly flat and the clock stays valid as it is.

@@ -1480,7 +1480,13 @@ class PairPreparer(
         } ?: return
         if (updated.generation != lastRecordedDoneGen) {
             lastRecordedDoneGen = updated.generation
-            recordCompletedRecipe(updated.transitionPlanV1?.recipeId ?: updated.script?.recipeId)
+            val completed = updated.transitionPlanV1
+            val craft = completed?.choreography?.craft?.move
+            recordCompletedRecipe(when (craft) {
+                com.music.bitchord.djmix.core.contracts.CraftMove.PHRASE_LOOP_CARRY,
+                com.music.bitchord.djmix.core.contracts.CraftMove.HOOK_BUILD_DROP -> craft.name
+                else -> completed?.recipeId ?: updated.script?.recipeId
+            })
         }
     }
 

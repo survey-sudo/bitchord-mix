@@ -22,6 +22,7 @@ import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.contracts.energyFraction
 import com.music.bitchord.djmix.core.learning.TasteShape
 import com.music.bitchord.djmix.core.planner.AcousticMixVerifier
+import com.music.bitchord.djmix.core.planner.CraftPlanner
 import com.music.bitchord.djmix.core.planner.CamelotKey
 import com.music.bitchord.djmix.core.planner.ClubEnginePlanner
 import com.music.bitchord.djmix.core.planner.LayeringHarmony
@@ -270,7 +271,7 @@ internal object MaestroJointRanker {
         trace: PlanTrace? = null, counterfactual: Counterfactual? = null, readinessLabel: String? = null): Ranking? {
         if (candidates.isEmpty() || limit <= 0) return null
         val recent = AcousticMixVerifier.recentSignatures(request)
-        val ranked = scored(request, candidates, trace)
+        val ranked = scored(request, candidates, trace, orderCraft = false)
         val readiness = request.stemReadiness
         val readyByPlan = if (readiness == null) emptyMap() else ranked.associate { (plan, _) ->
             plan to (!needsStems(plan) || readiness.ready(plan))
@@ -286,7 +287,8 @@ internal object MaestroJointRanker {
         fun afterVariety(entries: List<Pair<TransitionPlanV1, CandidateScore>>): List<Pair<TransitionPlanV1, CandidateScore>> {
             val distinct = entries.distinctBy { (plan, _) ->
                 if (plan.recipeParams["naturalFadeOut"] == 1.0) "NATURAL_FADE_OUT"
-                else plan.choreography?.technique?.signatureMove ?: plan.recipeId
+                else plan.choreography?.craft?.move?.takeUnless { it == CraftMove.MARRIED }
+                    ?: plan.choreography?.technique?.signatureMove ?: plan.recipeId
             }
             val bestFreshFit = distinct.filter { (plan, _) -> plan.choreography?.technique?.signatureMove !in recent }
                 .maxOfOrNull { it.second.fit } ?: Double.NEGATIVE_INFINITY
@@ -296,7 +298,7 @@ internal object MaestroJointRanker {
             }.ifEmpty { distinct }
             return avoidRecentRecipes(afterTricks, recentRecipes, request.mixEnergy)
         }
-        val finalRanking = afterVariety(executable)
+        val finalRanking = afterVariety(craftOrder(request, executable, ClubEnginePlanner.naturalFade(request.outTrack)?.startMs))
         if (finalRanking.isEmpty()) return null
         val neutralWinnerId = finalRanking.first().first.planId
         val weights = request.tasteShape
@@ -313,7 +315,7 @@ internal object MaestroJointRanker {
         // puts first, so the order between tiers is the one the neutral ranking gave.
         val fadeStartMs = ClubEnginePlanner.naturalFade(request.outTrack)?.startMs
         val tiers = finalRanking.associate { (plan, score) -> plan.planId to sweepTier(request, plan, score, fadeStartMs) }
-        val ranking = if (applied) marriedFirst(adjustedRanking.sortedWith(
+        val ranking = if (applied) craftOrder(request, adjustedRanking.sortedWith(
             compareByDescending<Pair<TransitionPlanV1, CandidateScore>> { tiers[it.first.planId] }
                 .thenByDescending { it.second.total }), fadeStartMs) else finalRanking
         val kept = ranking.take(limit)
@@ -383,7 +385,7 @@ internal object MaestroJointRanker {
 
     /** Every admitted candidate with its score, best first (no variety filter). */
     internal fun scored(request: PlannerRequest, candidates: List<TransitionPlanV1>,
-        trace: PlanTrace? = null): List<Pair<TransitionPlanV1, CandidateScore>> {
+        trace: PlanTrace? = null, orderCraft: Boolean = true): List<Pair<TransitionPlanV1, CandidateScore>> {
         val keys = LayeringHarmony.forPair(request)
         val incomingArrivals = TrackSignalOps.musicalArrivals(request.inTrack)
         val outgoingBuildEnds = TrackSignalOps.effectiveBuilds(request.outTrack).map { it.endMs }
@@ -448,31 +450,52 @@ internal object MaestroJointRanker {
         }.sortedWith(compareByDescending<Pair<TransitionPlanV1, CandidateScore>> { sweepTier(request, it.first, it.second, fadeStartMs) }
             .thenByDescending { it.second.total }
             .thenByDescending { it.first.overlapDurationMs })
-        return marriedFirst(ranked, fadeStartMs)
+        return if (orderCraft) craftOrder(request, ranked, fadeStartMs) else ranked
     }
 
     private val TransitionPlanV1.isMarried get() =
         choreography?.craft?.move == CraftMove.MARRIED && choreography.technique == DjTechnique.PHRASE_BLEND
 
-    /**
-     * A policy, not a score: a married blend with a clean landing takes the place of what a DJ would call a stopgap,
-     * and of nothing else. It replaces a long or soft sweep, a short stitch (under 8 bars heard together) and a
-     * blend that loops A's outro to make up runway. Whatever else wins today keeps winning: an earned peak (drop
-     * swap, double drop, riser, loop roll, stem move, echo, muffle), A's own verified fade-out, and an ordinary blend
-     * that already plays 8 bars on each side of its landing on a phrase of B. The married plans stay in the list behind it.
-     */
-    private fun marriedFirst(ranked: List<Pair<TransitionPlanV1, CandidateScore>>, fadeStartMs: Long?):
-        List<Pair<TransitionPlanV1, CandidateScore>> {
-        val married = ranked.filter { it.first.isMarried && clean(it) }
-        val ordinary = ranked.filterNot { it.first.isMarried }
-        if (married.isEmpty()) return ordinary + ranked.filter { it.first.isMarried }
-        val today = ranked.firstOrNull { !it.first.isMarried } ?: return married + ranked.filter { it !in married }
-        if (!replaceable(today.first, today.second)) return listOf(today) + ranked.filter { it !== today }
-        // A blend that lets A go before its recorded fade is never replaced by one that plays over it.
-        fun touchesFade(entry: Pair<TransitionPlanV1, CandidateScore>) = fadeStartMs != null &&
-            entry.first.outgoingRhythmAt(entry.first.overlapDurationMs.toDouble()) > fadeStartMs
-        val usable = married.filter { !touchesFade(it) || touchesFade(today) }
-        return usable + ordinary + ranked.filter { it.first.isMarried && it !in usable }
+    /** Compare the existing arrangements without the new floor in their score order.
+     * Repeat after readiness filtering so an unavailable upgrade cannot displace the dry floor. */
+    private fun craftOrder(request: PlannerRequest, ranked: List<Pair<TransitionPlanV1, CandidateScore>>,
+        fadeStartMs: Long?): List<Pair<TransitionPlanV1, CandidateScore>> {
+        val ordinary = ranked.filter { (plan, _) ->
+            plan.choreography?.technique != DjTechnique.PHRASE_BLEND || plan.choreography.craft == null
+        }
+        val floors = ranked.filter { it.first.isMarried }
+        val best = ordinary.firstOrNull()
+        val safe = floors.filter { clean(it) && (fadeStartMs == null ||
+            it.first.outgoingRhythmAt(it.first.overlapDurationMs.toDouble()) <= fadeStartMs ||
+            best == null || best.first.outgoingRhythmAt(best.first.overlapDurationMs.toDouble()) > fadeStartMs) }
+        if (safe.isEmpty() || best != null && !replaceable(best.first, best.second)) return ordinary + floors
+        val spaced = CraftPlanner.spaced(request)
+        // A verified arrival or prepared stem move within the existing variety margin
+        // earns the slot above the blend. Compare fit before the floor's style bonus.
+        val earned = if (best == null || !spaced || legacyLevelForEnergy(request.mixEnergy) != DjLevel.FESTIVAL)
+            emptyList() else ordinary.filter { (plan, score) ->
+                val move = plan.choreography?.technique
+                move != null && move != DjTechnique.PHRASE_BLEND &&
+                    (score.parts["tilt"] ?: 0.0) > 0 && score.fit >= best.second.fit - VARIETY_SCORE_TOLERANCE &&
+                    score.parts["inLandsOnBar"] == 1.0 && score.parts["simulatedEnergyCost"] == 0.0 &&
+                    score.parts["dualVocalCost"] == 0.0 && score.parts["liftCost"] == 0.0 &&
+                    score.parts["bassCollisionCost"] == 0.0 &&
+                    (fadeStartMs == null || plan.outgoingRhythmAt(plan.overlapDurationMs.toDouble()) <= fadeStartMs)
+            }
+        val upgrades = ranked.filter { (plan, score) ->
+            val kind = plan.choreography?.craft?.move
+            kind != null && kind != CraftMove.MARRIED && (spaced || kind == CraftMove.CROSSING_FILTERS) &&
+                score.parts["simulatedEnergyCost"] == 0.0 && score.parts["dualVocalCost"] == 0.0 &&
+                score.parts["inLandsOnBar"] == 1.0 && plan.requiredStems.isEmpty() &&
+                (fadeStartMs == null || plan.outgoingRhythmAt(plan.overlapDurationMs.toDouble()) <= fadeStartMs)
+        }.sortedByDescending { (plan, score) ->
+            score.total + when (plan.choreography?.craft?.move) {
+                CraftMove.HOOK_BUILD_DROP -> .17
+                CraftMove.PHRASE_LOOP_CARRY -> .145
+                else -> .125
+            }
+        }
+        return upgrades + earned + safe + ordinary.filter { it !in earned } + floors.filter { it !in safe }
     }
 
     /** B lands on its own grid, nothing clashes or drops out, and both are heard for at least half the blend. */
