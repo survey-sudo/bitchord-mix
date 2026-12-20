@@ -1,5 +1,6 @@
 package com.music.bitchord.djmix.core.recipes
 
+import com.music.bitchord.djmix.core.contracts.BlendTempoClock
 import com.music.bitchord.djmix.core.contracts.CraftBlend
 import com.music.bitchord.djmix.core.contracts.CraftMove
 import com.music.bitchord.djmix.core.contracts.DeckTarget
@@ -54,7 +55,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
         .takeIf { it > approach && (it < release || (craft != null && it <= release)) }
         ?: (approach + (release - approach) * .75)
     val beat = plan.barDurationMs / 4000.0
-    private val craftTiming = CraftTiming(strike, release, beat, plan.barDurationMs / 1000.0)
+    private val craftTiming = CraftTiming(strike, release, beat, plan.barDurationMs / 1000.0, BlendTempoClock.from(plan))
     val craftOutgoingFilter: EnvelopeKind? get() = craft?.let {
         CraftCurves.filter(DeckTarget.OUT, craftTiming, it, move.vocalForeground)?.kind
     }

@@ -1,5 +1,6 @@
 package com.music.bitchord.djmix.core.recipes
 
+import com.music.bitchord.djmix.core.contracts.BlendTempoClock
 import com.music.bitchord.djmix.core.contracts.CraftBlend
 import com.music.bitchord.djmix.core.contracts.CraftMove
 import com.music.bitchord.djmix.core.contracts.DeckTarget
@@ -19,6 +20,7 @@ internal data class CraftTiming(
     val release: Double,
     val beat: Double,
     val bar: Double,
+    val clock: BlendTempoClock? = null,
 )
 
 /**
@@ -584,13 +586,18 @@ internal object CraftCurves {
         if (settleStart > 0.0) points += settleStart to 1f
         points += strike to PHRASE_LOOP_CARRY_PEAK.toFloat()
         val carry = (release - strike).coerceAtLeast(0.0)
-        val beats = carry / t.beat.coerceAtLeast(1e-9)
+        // Pulse on the same advancing beat as the loop, including through a speed ramp.
+        val clock = t.clock
+        val beats = if (clock != null) 16.0 else carry / t.beat.coerceAtLeast(1e-9)
+        val sourceStart = clock?.advance(DeckTarget.OUT, strike) ?: 0.0
+        val sourceSpan = (clock?.advance(DeckTarget.OUT, release) ?: 0.0) - sourceStart
         if (beats > 0.0) {
             val perBeat = 16
             val total = ceil(beats * perBeat).toInt().coerceAtLeast(1)
             for (i in 1..total) {
                 val beatPos = i.toDouble() / perBeat
-                val time = (strike + beatPos * t.beat).coerceAtMost(release)
+                val time = if (i == total) release else clock?.mixTimeAtAdvance(DeckTarget.OUT,
+                    sourceStart + sourceSpan * beatPos / beats) ?: (strike + beatPos * t.beat).coerceAtMost(release)
                 val beat = kotlin.math.floor(beatPos + .5).toInt().coerceIn(0, beats.roundToInt())
                 val level = PHRASE_LOOP_CARRY_PEAK * (1.0 - (beat / beats).coerceIn(0.0, 1.0))
                 val shape = .5 + .5 * cos(2 * PI * (beatPos - beat))
