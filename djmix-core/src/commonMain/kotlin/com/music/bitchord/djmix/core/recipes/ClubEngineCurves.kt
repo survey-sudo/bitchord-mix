@@ -1,5 +1,7 @@
 package com.music.bitchord.djmix.core.recipes
 
+import com.music.bitchord.djmix.core.contracts.CraftBlend
+import com.music.bitchord.djmix.core.contracts.CraftMove
 import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.DjArchetypeFamily
 import com.music.bitchord.djmix.core.contracts.DjTechnique
@@ -48,6 +50,12 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     val strike = ((plan.swapDownbeatMs - plan.frozenExitMs) / 1000.0).takeIf { it > approach && it < release }
         ?: (approach + (release - approach) * .75)
     val beat = plan.barDurationMs / 4000.0
+    /** A three-phase craft blend (tease, landing, carry) owns its own curves when present. */
+    val craft: CraftBlend? = move.craft
+    private val craftTiming = CraftTiming(strike, release, beat, plan.barDurationMs / 1000.0)
+    val craftIncomingFilter: EnvelopeKind? get() = craft?.let {
+        CraftCurves.filter(DeckTarget.IN, craftTiming, it, move.vocalForeground)?.kind
+    }
     val hold = plan.recipeParams["incomingHoldSec"] ?: approach
     private val duration = release - approach
     val codaEnd = move.outgoingCodaEndMs?.let { it / 1000.0 }?.takeIf { it > approach && it <= release }
@@ -76,7 +84,8 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     /** A's audible tail is under 5 s: A alone gets a smooth reverb send, never an echo. */
     val naturalShortTail = naturalFadeOut && plan.recipeParams["naturalFadeShortTail"] == 1.0
     private val naturalFadeInB = naturalFadeOut && plan.recipeParams["naturalFadeInB"] == 1.0
-    val landingTail = !longSweep && !naturalFadeOut && technique !in setOf(DjTechnique.BREATH_CROSSFADE, DjTechnique.CLEAN_PHRASE_HANDOVER)
+    val landingTail = craft == null && !longSweep && !naturalFadeOut &&
+        technique !in setOf(DjTechnique.BREATH_CROSSFADE, DjTechnique.CLEAN_PHRASE_HANDOVER)
     val incomingHallReturn = if (landingTail) .12f + .08f * energy else 0f
     val tensionHz = if (doubleDrop) 700f else if (dropSwap) 900f + 450f * energy else if (dropArrival) 1500f + 500f * energy else 750f + 250f * energy
     val loopRide = technique == DjTechnique.LOOP_EXTEND_RIDE
@@ -215,6 +224,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
 
     /** Modulation carries through the strike and retires over the landing; gates release before the drop. */
     fun creativeFxLanes(): List<EnvelopeLane> {
+        if (craft != null) return emptyList()
         val end = strike - minOf(.040, beat / 8)
         val retireEnd = minOf(release, strike + 4 * beat)
         if (end <= approach || energy <= 0f) return emptyList()
@@ -308,6 +318,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     private fun low(deck: DeckTarget): Vc109AutomationLane {
         val out = deck == DeckTarget.OUT
         val low = Vc109LaneKind.LR4_LOW_GAIN
+        craft?.let { return band(low, *CraftCurves.low(deck, craftTiming, it).toTypedArray()) }
         if (move.sparseBridgeDeck == DeckTarget.IN) {
             val start = strike - beat / 2
             return band(low, 0.0 to if (out) 1f else 0f,
@@ -428,6 +439,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     fun filterLane(deck: DeckTarget, handover: Double = tailEnd): EnvelopeLane? {
         val out = deck == DeckTarget.OUT
         if (naturalFadeOut) return null
+        if (craft != null) return craftFilterLane(deck, handover)
         if (longSweep) return crossoverLane(out, handover)
         // SPLIT_MID owns its native sweep. An HPF envelope would overwrite that
         // gesture (or be refused for disagreeing with the declared filter mode).
@@ -570,7 +582,28 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
      * falls quickly at first and slowly near the end, leaving A's bass line alone until the last beat, when it
      * changes hands for B's landing.
      */
+    private fun craftFilterLane(deck: DeckTarget, handover: Double): EnvelopeLane? {
+        val blend = craft ?: return null
+        if (CraftCurves.effectiveMove(blend) == CraftMove.CROSSING_FILTERS) {
+            return crossoverLane(deck == DeckTarget.OUT, handover)
+        }
+        val spec = CraftCurves.filter(deck, craftTiming, blend, move.vocalForeground) ?: return null
+        val points = spec.points.map { it.first.coerceIn(0.0, release) to it.second }
+            .toMap().toList().sortedBy { it.first }
+        return EnvelopeLane(deck, spec.kind, points.map { it.first }, points.map { it.second })
+    }
+
     private fun crossoverLane(out: Boolean, handover: Double): EnvelopeLane {
+        val blend = craft
+        if (blend != null && CraftCurves.effectiveMove(blend) == CraftMove.CROSSING_FILTERS) {
+            val deck = if (out) DeckTarget.OUT else DeckTarget.IN
+            val spec = CraftCurves.filter(deck, craftTiming, blend, move.vocalForeground)
+            if (spec != null) {
+                val points = spec.points.map { it.first.coerceIn(0.0, release) to it.second }
+                    .toMap().toList().sortedBy { it.first }
+                return EnvelopeLane(deck, spec.kind, points.map { it.first }, points.map { it.second })
+            }
+        }
         val start = hold.coerceAtMost(strike)
         val swap = (strike - beat).coerceAtLeast(start)
         val end = if (out) release else maxOf(handover, strike)
@@ -591,8 +624,20 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
             if (out) EnvelopeKind.LOW_PASS_HZ else EnvelopeKind.HIGH_PASS_HZ, lane.map { it.first }, lane.map { it.second })
     }
 
+    private fun craftRackLanes(deck: DeckTarget): List<Vc109AutomationLane> {
+        val blend = craft ?: return emptyList()
+        val curves = CraftCurves.bandCurves(deck, craftTiming, blend, move.vocalForeground,
+            plan.recipeParams["phraseDrumLead"] == 1.0)
+        return listOf(Vc109LaneKind.LR4_LOW_GAIN, Vc109LaneKind.LR4_LOW_MID_GAIN,
+            Vc109LaneKind.LR4_HIGH_MID_GAIN, Vc109LaneKind.LR4_AIR_GAIN).map { kind ->
+            val points = curves.getValue(kind)
+            band(kind, *points.toTypedArray())
+        }
+    }
+
     fun rackLanes(deck: DeckTarget): List<Vc109AutomationLane> {
         val out = deck == DeckTarget.OUT
+        if (craft != null) return craftRackLanes(deck)
         // The crossover does all of the spectral work; the bands stay open.
         if (naturalFadeOut && !longSweep && release > NATURAL_BASS_SWAP_SEC) {
             // A fades exactly as recorded and B is not beat-matched to it, so two basses would only beat against each
@@ -801,7 +846,8 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
      * then gives them up gradually. Clashing keys move A's melody band out earlier.
      */
     fun phraseDrumLead(): List<EnvelopeLane> {
-        if (!phraseBlend || plan.recipeParams["phraseDrumLead"] != 1.0 || release <= strike) return emptyList()
+        if (plan.recipeParams["phraseDrumLead"] != 1.0 || release <= strike) return emptyList()
+        if (!phraseBlend && craft == null) return emptyList()
         val open = minOf(release, strike + beat)
         return listOf(EnvelopeKind.STEM_VOCALS, EnvelopeKind.STEM_OTHER, EnvelopeKind.STEM_BASS).map { kind ->
             EnvelopeLane(DeckTarget.IN, kind, listOf(0.0, strike, open), listOf(0f, 0f, 1f))
@@ -809,6 +855,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     }
 
     private fun phraseBlendBands(deck: DeckTarget): List<Vc109AutomationLane> {
+        if (craft != null) return craftRackLanes(deck)
         val out = deck == DeckTarget.OUT
         val start = hold.coerceAtMost(strike)
         val firstHalf = start + (strike - start) * .5
@@ -842,6 +889,8 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     }
 
     fun landingSend(kind: EnvelopeKind): EnvelopeLane {
+        if (craft != null) return EnvelopeLane(DeckTarget.OUT, kind,
+            listOf(0.0, release.coerceAtLeast(.001)), listOf(0f, 0f))
         if (naturalFadeOut) {
             // Reverb on A alone, only under a short tail; never an echo. Close the send in the last 50 ms
             // alongside A's dry edge so boundary neutrality holds while the hall rings cleanly over B.
@@ -960,6 +1009,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
         val points = mutableListOf(0.0 to if (out) 1f else 0f)
         fun add(time: Double, gain: Float) { points += time.coerceIn(0.0, release) to gain }
         when {
+            craft != null -> points += CraftCurves.fader(deck, craftTiming, craft)
             naturalFadeOut -> {
                 // A is left exactly as recorded (it is already fading); only the last 50 ms close it click-free.
                 // A rising B opens click-free over 50 ms (keeping t=0 muted for ChoreoGuard) then stays at 1.0.
@@ -1155,7 +1205,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
         val sorted = points.toMap().toList().sortedBy { it.first }
         return EnvelopeLane(deck, EnvelopeKind.GAIN, sorted.map { it.first }, sorted.map { (time, gain) ->
             val phase = ((time - approach) / duration.coerceAtLeast(.001)).coerceIn(0.0, 1.0)
-            if (arrivalContinuity) gain
+            if (arrivalContinuity || craft != null) gain
             else (gain * 10.0.pow(move.energyCompensationDb * sin(PI * phase) / 20)).toFloat()
         })
     }
@@ -1226,6 +1276,21 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
             return (hm * hpfMidAtten(hpfHz) * lpfMidAtten(lpfHz)).coerceIn(0.0, 1.0)
         }
 
+        /** Mean squared LR4 band gain; a broadband power factor for the simulated envelope probe. */
+        fun outBandPower(tSec: Double): Double = bandPower(outRack, tSec)
+        fun inBandPower(tSec: Double): Double = bandPower(inRack, tSec)
+
+        private fun bandPower(rack: Map<Vc109LaneKind, Vc109AutomationLane>, tSec: Double): Double {
+            val kinds = listOf(Vc109LaneKind.LR4_LOW_GAIN, Vc109LaneKind.LR4_LOW_MID_GAIN,
+                Vc109LaneKind.LR4_HIGH_MID_GAIN, Vc109LaneKind.LR4_AIR_GAIN)
+            var power = 0.0
+            for (kind in kinds) {
+                val gain = evalRack(rack[kind], tSec)
+                power += gain * gain
+            }
+            return (power / kinds.size).coerceIn(0.0, 1.0)
+        }
+
         companion object {
             private fun evalRack(lane: Vc109AutomationLane?, tSec: Double): Double {
                 if (lane == null || lane.timesSec.isEmpty() || lane.values.isEmpty()) return 1.0
@@ -1288,6 +1353,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     }
 
     fun loopFx(): RollFxParams? = when {
+        craft != null -> null
         harmonicRiser && plan.recipeParams["beatRollSafe"] == 1.0 && strike - rollStart > .1 -> RollFxParams(
             enabled = true, startMixSec = rollStart, releaseMixSec = strike, beatSec = beat,
             totalBeats = (strike - rollStart) / beat, scheduleBeats = listOf(4.0, 2.0, 1.0, .5),

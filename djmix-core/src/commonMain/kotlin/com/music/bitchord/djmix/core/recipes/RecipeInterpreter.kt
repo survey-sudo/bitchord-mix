@@ -826,18 +826,19 @@ object RecipeInterpreter {
         }
         val energy = energyFraction(plan.mixEnergy).toFloat()
         val technique = move.technique.signatureMove
+        val craft = curves?.craft
         val roll = technique == DjTechnique.LOOP_ROLL_DROP_SLAM
-        val tension = curves?.dropArrival == true
-        val landingTail = curves?.landingTail == true || (curves == null && plan.recipeId in CATALOG_DROP_IDS)
+        val tension = craft == null && curves?.dropArrival == true
+        val landingTail = if (craft != null) false else curves?.landingTail == true || (curves == null && plan.recipeId in CATALOG_DROP_IDS)
         val muffle = curves?.muffle == true
         val naturalShortTail = curves?.naturalShortTail == true
         val loopRide = curves?.loopRide == true
         val splitSweep = move.technique == DjTechnique.SPLIT_MID_SWEEP
-        val wash = !splitSweep && (move.harmonicWash || tension)
+        val wash = craft == null && !splitSweep && (move.harmonicWash || tension)
         val split = move.technique == DjTechnique.SPLIT_MID_SWEEP || move.melodySwap
-        val echo = wash || vocalFinish != null || curves?.codaEnd != null || loopRide || technique == DjTechnique.ACAPELLA_RIDE ||
-            technique == DjTechnique.HOOK_INTERPOLATION_TEASE
-        val hall = wash
+        val echo = craft == null && (wash || vocalFinish != null || curves?.codaEnd != null || loopRide ||
+            technique == DjTechnique.ACAPELLA_RIDE || technique == DjTechnique.HOOK_INTERPOLATION_TEASE)
+        val hall = craft == null && wash
         val releaseFrame = frame(releaseSec)
         val inbound = geometry.inbound
         // A landing extension adds unity-speed audio after the frozen glide.
@@ -893,7 +894,9 @@ object RecipeInterpreter {
             handoverFrame = frame(geometry.handoverMixSec),
             dryReleaseFrame = frame(releaseSec),
             outgoing = Vc108DeckConfig(
-                filterMode = when { curves?.naturalFadeOut == true -> Vc108FilterMode.BYPASS
+                filterMode = when {
+                    craft != null -> Vc108FilterMode.LPF24
+                    curves?.naturalFadeOut == true -> Vc108FilterMode.BYPASS
                     curves?.longSweep == true -> Vc108FilterMode.LPF24
                     splitSweep -> Vc108FilterMode.SPLIT_MID
                     curves?.grooveDry == true || curves?.harmonicRiser == true -> Vc108FilterMode.HPF
@@ -907,7 +910,8 @@ object RecipeInterpreter {
                 filterEndFrame = if (roll && curves != null) frame(curves.gapStart) else if (wash)
                     frame((swapSec + .06).coerceAtMost(releaseSec)) else frame(releaseSec),
                 // melodySwap alone must not lend an ordinary phrase blend's high-pass the split sweep's Q.
-                filterResonance = if (curves?.dropArrival == true) .95f + .35f * energy
+                filterResonance = if (craft != null) .707f
+                    else if (curves?.dropArrival == true) .95f + .35f * energy
                     else if (splitSweep || (split && curves?.phraseBlend != true)) .95f else .707f,
                 echoSend = if (landingTail) 1f else if (echo) .7f else 0f,
                 echoReturn = if (landingTail || echo) echoReturn * wetGain else 0f,
@@ -923,8 +927,8 @@ object RecipeInterpreter {
                 hallFreezeFrame = if (hall && !landingTail) frame((swapSec + .09).coerceAtMost(releaseSec)) else null,
                 tempoRamp = approach,pitchSemitones = plan.outgoingPitchSemitones.coerceIn(-2, 2).toFloat(),
                 vocalMatchDb = move.outgoingVocalMatchDb,
-                // The outgoing long-sweep LPF24 is a plain crossover: the 1100 Hz warmth bell is for muffle moves only.
-                muffleWarmth = if (curves?.longSweep == true) 0f else 1f,
+                // The outgoing long-sweep/craft LPF24 is a plain crossover: the warmth bell is for muffle moves only.
+                muffleWarmth = if (curves?.longSweep == true || craft != null) 0f else 1f,
                 splitTimelineLoopCarry = move.bedCarry != null || move.splitTimelineLoopCarry,
                 riserPitchClass = pitchClass,
                 riserStartFrame = if (tension && curves != null) frame(curves.riserStart) else 0,
@@ -936,7 +940,11 @@ object RecipeInterpreter {
                         vocalForegroundLane(move.vocalForeground, DeckTarget.OUT, releaseSec)),
             ),
             incoming = Vc108DeckConfig(tempoRamp = incomingRamp, vocalMatchDb = move.incomingVocalMatchDb,
-                filterMode = if (curves?.longSweep == true || curves?.grooveDry == true || curves?.harmonicRiser == true) Vc108FilterMode.HPF
+                filterMode = if (craft != null) when (curves?.craftIncomingFilter) {
+                    EnvelopeKind.HIGH_PASS_HZ -> Vc108FilterMode.HPF
+                    EnvelopeKind.LOW_PASS_HZ -> Vc108FilterMode.LPF24
+                    else -> Vc108FilterMode.BYPASS
+                } else if (curves?.longSweep == true || curves?.grooveDry == true || curves?.harmonicRiser == true) Vc108FilterMode.HPF
                     else if (curves?.arrivalContinuity == true) Vc108FilterMode.LPF24 else Vc108FilterMode.BYPASS,
                 filterStartHz = when (technique) {
                     DjTechnique.HOOK_INTERPOLATION_TEASE -> 450f
@@ -945,7 +953,7 @@ object RecipeInterpreter {
                 },
                 filterEndHz = 18000f, filterStartFrame = frame(inHoldSec),
                 filterEndFrame = frame(inOpenEndSec), filterResonance = .707f,
-                muffleWarmth = if (muffle) 1f else 0f,
+                muffleWarmth = if (craft != null) 0f else if (muffle) 1f else 0f,
                 hallSend = if ((curves?.incomingHallReturn ?: 0f) > 0f) 1f else 0f,
                 hallReturn = (curves?.incomingHallReturn ?: 0f) * wetGain,
                 lanes = curves?.rackLanes(DeckTarget.IN).orEmpty() +

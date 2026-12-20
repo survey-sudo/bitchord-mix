@@ -11,6 +11,8 @@ import com.music.bitchord.djmix.core.contracts.DjTechnique
 import com.music.bitchord.djmix.core.contracts.EnergyGainPoint
 import com.music.bitchord.djmix.core.contracts.LyricPhraseSpan
 import com.music.bitchord.djmix.core.contracts.DeckTarget
+import com.music.bitchord.djmix.core.contracts.EnvelopeKind
+import com.music.bitchord.djmix.core.contracts.EnvelopeLane
 import com.music.bitchord.djmix.core.contracts.RenderGeometryV1
 import com.music.bitchord.djmix.core.contracts.StemKind
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
@@ -251,9 +253,19 @@ object EnvelopeAcousticProbeProvider : AcousticProbeProvider {
             val aAt = plan.outgoingRhythmAt(t)
             val bAt = plan.incomingAt(t)
             // One sliding crossover splits a long sweep's spectrum, so its two decks share the power of one song.
-            val below = lanes?.takeIf { move?.longSweep == true }?.outFilter?.let { powerShareBelow(ChoreoGuard.evaluateLaneAt(it, tSec)) }
-            val dryA = amp(request.outTrack.shortTermLufsAt(aAt) ?: aLevel) * outGain * sqrt(below ?: 1.0)
-            val dryB = amp(request.inTrack.shortTermLufsAt(bAt) ?: bLevel) * inGain *
+            val craft = move?.craft
+            val below = lanes?.takeIf { move?.longSweep == true && craft == null }?.outFilter
+                ?.let { powerShareBelow(ChoreoGuard.evaluateLaneAt(it, tSec)) }
+            val dryA = if (craft != null) {
+                val share = spectralShare(lanes?.outFilter, tSec)
+                val bands = lanes?.outBandPower(tSec) ?: 1.0
+                amp(request.outTrack.shortTermLufsAt(aAt) ?: aLevel) * outGain * sqrt(share * bands)
+            } else amp(request.outTrack.shortTermLufsAt(aAt) ?: aLevel) * outGain * sqrt(below ?: 1.0)
+            val dryB = if (craft != null) {
+                val share = spectralShare(lanes?.inFilter, tSec)
+                val bands = lanes?.inBandPower(tSec) ?: 1.0
+                amp(request.inTrack.shortTermLufsAt(bAt) ?: bLevel) * inGain * sqrt(share * bands)
+            } else amp(request.inTrack.shortTermLufsAt(bAt) ?: bLevel) * inGain *
                 sqrt(if (below == null || t >= swap) 1.0 else 1 - below)
             val keptVocal = move?.vocalFinishOffsetMs?.let { (1.0 - (t - it) / 450.0).coerceIn(0.0, 1.0) }
             val outVocalBand = lanes?.outHighMidGain(tSec) ?: 1.0
@@ -286,6 +298,18 @@ object EnvelopeAcousticProbeProvider : AcousticProbeProvider {
     /** Rough share of a song's loudness below [hz]: equal power per octave from 40 Hz to 16 kHz. */
     private fun powerShareBelow(hz: Float): Double =
         (ln(hz.coerceAtLeast(40f) / 40.0) / ln(16_000.0 / 40.0)).coerceIn(0.0, 1.0)
+
+    /** Power a deck keeps through a craft low-pass or high-pass lane. */
+    private fun spectralShare(lane: EnvelopeLane?, tSec: Double): Double {
+        if (lane == null) return 1.0
+        val hz = ChoreoGuard.evaluateLaneAt(lane, tSec)
+        val below = powerShareBelow(hz)
+        return when (lane.kind) {
+            EnvelopeKind.LOW_PASS_HZ -> below
+            EnvelopeKind.HIGH_PASS_HZ -> 1.0 - below
+            else -> 1.0
+        }
+    }
 
     private fun vocal(track: TrackAnalysisV3, ms: Long): Double =
         if (ms !in 0 until track.durationMs) 0.0
