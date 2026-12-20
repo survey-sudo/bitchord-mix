@@ -70,6 +70,7 @@ struct Biquad {
     }
     z1 = z2 = {};
   }
+  void reset() { z1 = z2 = {}; }
   float tick(int channel, float input) {
     const float output = b0 * input + z1[channel];
     z1[channel] = flush(b1 * input - a1 * output + z2[channel]);
@@ -81,8 +82,10 @@ struct Biquad {
 
 class LR4Isolator {
  public:
-  void prepare(double rate, std::array<float, 4> initial = {1, 1, 1, 1}) {
-    const double frequencies[] = {150, 650, 3500};
+  void prepare(double rate, std::array<float, 4> initial = {1, 1, 1, 1}, double lowCrossoverHz = 150.0) {
+    if (!std::isfinite(lowCrossoverHz)) lowCrossoverHz = 150.0;
+    lowCrossoverHz = std::clamp(lowCrossoverHz, 80.0, 400.0);
+    const double frequencies[] = {lowCrossoverHz, 650, 3500};
     for (int band = 0; band < 3; ++band) {
       for (auto& stage : low_[band]) stage.prepare(rate, frequencies[band], Biquad::Low);
       for (auto& stage : high_[band]) stage.prepare(rate, frequencies[band], Biquad::High);
@@ -90,9 +93,11 @@ class LR4Isolator {
     alignLowMid_.prepare(rate, 650, Biquad::Allpass);
     alignLowAir_.prepare(rate, 3500, Biquad::Allpass);
     alignMidAir_.prepare(rate, 3500, Biquad::Allpass);
-    // When low band is cut, clear the 150 Hz crossover skirt from low-mid so sub-bass (<150 Hz)
-    // stays isolated while 400-650 Hz body remains intact. Bit-exact bypass when gain_[0] >= 1.
-    for (auto& stage : subKill_) stage.prepare(rate, 400, Biquad::High);
+    // When low band is cut, clear the low crossover skirt from low-mid so sub-bass stays
+    // isolated while 400-650 Hz body remains intact. At the default 150 Hz crossover this
+    // is the legacy 400 Hz filter (bit-exact); a higher bass swap scales the skirt with it.
+    const double subKillHz = std::max(400.0, lowCrossoverHz * 1.8);
+    for (auto& stage : subKill_) stage.prepare(rate, subKillHz, Biquad::High);
     gain_ = initial;
     edgeStep_ = 1.f / float(.020 * rate);
     wet_ = unity(initial) ? 0.f : 1.f;
@@ -140,6 +145,66 @@ class LR4Isolator {
            std::abs(gain[2] - 1.f) < 1e-4f && std::abs(gain[3] - 1.f) < 1e-4f;
   }
   float edgeStep_ = 1, wet_ = 0;
+};
+
+/**
+ * Protective output-bus high-pass for a small phone speaker: two cascaded
+ * 2nd-order Butterworth sections (Q = 0.7071) give a 24 dB/oct Linkwitz-Riley
+ * roll-off (-6 dB at the corner). Wet/dry is crossfaded linearly over 20 ms
+ * when engaged or released so a route switch never clicks; while disabled and
+ * fully dry the input passes through untouched (bit-exact, zero CPU).
+ */
+class TransducerHighPass {
+ public:
+  static constexpr float kMinHz = 40.f;
+  static constexpr float kMaxHz = 400.f;
+
+  void prepare(double rate) {
+    rate_ = rate;
+    step_ = 1.f / float(.020 * rate);
+    enabled_ = false;
+    wet_ = 0.f;
+    preparedHz_ = 0.f;
+    stages_[0] = {};
+    stages_[1] = {};
+  }
+
+  /** Target cutoff in Hz; <= 0 (or non-finite) releases the filter. Clamped to [40, 400] Hz. */
+  void setTarget(float hz) {
+    if (!std::isfinite(hz) || hz <= 0.f) {
+      enabled_ = false;
+      return;
+    }
+    hz = std::clamp(hz, kMinHz, kMaxHz);
+    if (hz != preparedHz_) {
+      for (auto& stage : stages_) stage.prepare(rate_, hz, Biquad::High);
+      preparedHz_ = hz;
+    }
+    enabled_ = true;
+  }
+
+  Stereo process(Stereo input) {
+    if (!enabled_ && wet_ <= 0.f) return input;
+    const Stereo filtered = stages_[1].process(stages_[0].process(input));
+    if (enabled_) wet_ = std::min(1.f, wet_ + step_);
+    else wet_ = std::max(0.f, wet_ - step_);
+    if (!enabled_ && wet_ <= 0.f) {
+      // Fully dry: drop the filter history so the next engagement starts clean.
+      stages_[0].reset();
+      stages_[1].reset();
+      return input;
+    }
+    return input + (filtered - input) * wet_;
+  }
+
+  float wet() const { return wet_; }
+  bool enabled() const { return enabled_; }
+
+ private:
+  double rate_ = 48000;
+  float step_ = 1.f, wet_ = 0.f, preparedHz_ = 0.f;
+  bool enabled_ = false;
+  std::array<Biquad, 2> stages_{};
 };
 
 enum class FilterMode { BYPASS, HPF, LPF, SPLIT_MID, LPF24 };

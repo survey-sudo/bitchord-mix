@@ -163,11 +163,22 @@ ContinuousEngine::ContinuousEngine(int sampleRate, float ceilingDbtp)
     : sampleRate_(sampleRate),
       joinFadeFrames_(std::max(1, sampleRate / 100)) {
   limiter_.prepare(sampleRate_, ceilingDbtp);
+  transducerHpf_.prepare(sampleRate_);
   scriptBuf_.resize(static_cast<size_t>(kMaxBlockFrames) * 2, 0.f);
 }
 
 void ContinuousEngine::setLimiterCeilingDbtp(float ceilingDbtp) {
   limiter_.setCeilingDbtp(ceilingDbtp);
+}
+
+void ContinuousEngine::setTransducerHighPassHz(float hz) {
+  if (!std::isfinite(hz) || hz <= 0.f) {
+    targetHighPassHz_.store(0.f, std::memory_order_relaxed);
+    return;
+  }
+  targetHighPassHz_.store(
+      std::clamp(hz, vc108::TransducerHighPass::kMinHz, vc108::TransducerHighPass::kMaxHz),
+      std::memory_order_relaxed);
 }
 
 void ContinuousEngine::loadActiveDeck(std::shared_ptr<TapeSource> tape, int64_t startSourceFrame, float gain,
@@ -292,7 +303,7 @@ void ContinuousEngine::applyCommands() {
     if (command.kind == Command::MOVE) {
       // Discard only delayed PCM on a transport discontinuity. Preserve gain history;
       // unlike prepare(), processing zeroes requires no allocation.
-      for (int i = 0; i < limiter_.latencyFrames(); ++i) limiter_.process({});
+      for (int i = 0; i < limiter_.latencyFrames(); ++i) limiter_.process(transducerHpf_.process({}));
       clearDeck(decks_[0]); clearDeck(decks_[1]); activeDeck_ = 0;
       release(armedOwner_); armedOwner_ = nullptr; armedScript_ = nullptr;
       release(runningOwner_); runningOwner_ = nullptr; runningScript_ = nullptr;
@@ -307,7 +318,7 @@ void ContinuousEngine::applyCommands() {
       continue;
     }
     if (command.kind == Command::SEEK_ACTIVE) {
-      for (int i = 0; i < limiter_.latencyFrames(); ++i) limiter_.process({});
+      for (int i = 0; i < limiter_.latencyFrames(); ++i) limiter_.process(transducerHpf_.process({}));
       // A seek re-plans from the new position; a fade already sounding goes with the old one.
       clearFallback(true);
       release(runningOwner_); runningOwner_ = nullptr; runningScript_ = nullptr;
@@ -599,6 +610,7 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
   if (frames <= 0 || outInterleaved == nullptr) return !finished_;
   [[maybe_unused]] const vc108::ScopedFtz ftz;
   applyCommands();
+  transducerHpf_.setTarget(targetHighPassHz_.load(std::memory_order_relaxed));
   if (incomingFrames) std::fill_n(incomingFrames, frames, int64_t(-1));
 
   int offset = 0;
@@ -752,7 +764,7 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
           preLimiterInterleaved[2 * (offset + i)] = preL;
           preLimiterInterleaved[2 * (offset + i) + 1] = preR;
         }
-        const auto limited = limiter_.process(vc108::Stereo{preL, preR});
+        const auto limited = limiter_.process(transducerHpf_.process(vc108::Stereo{preL, preR}));
         outInterleaved[2 * (offset + i)] = limited.left;
         outInterleaved[2 * (offset + i) + 1] = limited.right;
       }
@@ -808,7 +820,7 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
           preLimiterInterleaved[2 * (offset + i)] = 0.f;
           preLimiterInterleaved[2 * (offset + i) + 1] = 0.f;
         }
-        const auto limited = limiter_.process(vc108::Stereo{0.f, 0.f});
+        const auto limited = limiter_.process(transducerHpf_.process(vc108::Stereo{0.f, 0.f}));
         outInterleaved[2 * (offset + i)] = limited.left;
         outInterleaved[2 * (offset + i) + 1] = limited.right;
       }
@@ -878,7 +890,7 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
         preLimiterInterleaved[2 * (offset + i)] = preL;
         preLimiterInterleaved[2 * (offset + i) + 1] = preR;
       }
-      const auto limited = limiter_.process(vc108::Stereo{preL, preR});
+      const auto limited = limiter_.process(transducerHpf_.process(vc108::Stereo{preL, preR}));
       outInterleaved[2 * (offset + i)] = limited.left;
       outInterleaved[2 * (offset + i) + 1] = limited.right;
     }

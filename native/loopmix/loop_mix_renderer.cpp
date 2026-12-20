@@ -846,6 +846,7 @@ bool Vc108RackSettings::valid() const {
   const auto within = [](double value, double lo, double hi) { return value >= lo && value <= hi; };
   constexpr int64_t maxFrame = int64_t{1} << 48;
   if (!within(vocalUnmaskAmount, 0, 1) || !(beatSec == 0 || within(beatSec, .1, 4)) ||
+      !(bassSwapHz == 0.f || within(bassSwapHz, 80, 400)) ||
       vocalReleaseEndFrame < -1 || vocalReleaseEndFrame > maxFrame || !std::isfinite(deckBAutoTrimDb) ||
       !within(postHandoverTrimGlideSec, 0, 300) || handoverFrame < -1 || handoverFrame > maxFrame ||
       dryReleaseFrame < -1 || dryReleaseFrame > maxFrame ||
@@ -998,6 +999,14 @@ bool Renderer::setVc108Rack(const Vc108RackSettings& config) {
   return true;
 }
 
+void Renderer::setBassSwapHz(float hz) {
+  if (!std::isfinite(hz)) return;
+  if (hz == 0.f) { bassSwapHz_ = 0.f; bassSwapHzSet_ = true; return; }
+  if (hz < 80.f || hz > 400.f) return;
+  bassSwapHz_ = hz;
+  bassSwapHzSet_ = true;
+}
+
 bool Renderer::clubConfigured() const {
   return !rack_ && (vc108Config_.enabled() || std::any_of(std::begin(decks_), std::end(decks_), [](const Deck& deck) {
     return !deck.harmonicRiserLevel.empty() || std::any_of(deck.lr4Gain.begin(), deck.lr4Gain.end(),
@@ -1008,6 +1017,11 @@ bool Renderer::clubConfigured() const {
 void Renderer::prepareVc108() {
   vc108Active_ = clubConfigured();
   rampActive_ = false;
+  // A phone-speaker trim set on the renderer wins; otherwise the rack JSON's own value
+  // (default 150 Hz) applies. At 150 Hz the isolator is bit-identical to the legacy path.
+  const float bassSwapHz = bassSwapHzSet_ ? bassSwapHz_
+      : (vc108Config_.bassSwapHz > 0.f ? vc108Config_.bassSwapHz : 150.f);
+  const double lowCrossoverHz = bassSwapHz > 0.f ? double(bassSwapHz) : 150.0;
   vc108BeatSec_ = vc108Config_.beatSec > 0 ? vc108Config_.beatSec :
       (gridTimes_.size() >= 2 ? (gridTimes_.back() - gridTimes_.front()) / (gridTimes_.size() - 1) : fxBeatSec_);
   for (int index = 0; index < 2; ++index) {
@@ -1053,7 +1067,8 @@ void Renderer::prepareVc108() {
     }
     if (vc108Active_ || probeActive_) vc108Deck_[index].resize(mixLeft_.size());
     if (probeActive_) probeDrums_[index].assign(mixLeft_.size(), {});
-    if (config.isolatorEnabled || deck.dynamicLr4) fx.isolator.prepare(sampleRate_, config.bandGains);
+    if (config.isolatorEnabled || deck.dynamicLr4)
+      fx.isolator.prepare(sampleRate_, config.bandGains, lowCrossoverHz);
     fx.riser.prepare(sampleRate_, config.riserPitchClass);
     fx.rollSourcePower = fx.rollDryPower = fx.rollRiserPower = 0;
     fx.rollRiserGain = 1;

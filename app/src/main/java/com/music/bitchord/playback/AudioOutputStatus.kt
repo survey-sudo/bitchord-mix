@@ -51,6 +51,8 @@ object AudioOutputStatus {
         val encodings: IntArray = IntArray(0),
         val isUsb: Boolean = false,
         val routeKind: AudioRouting.Kind = AudioRouting.Kind.PHONE,
+        /** True once an active Android route has been observed via [publish] or [publishNegotiation]. */
+        val routeConfirmed: Boolean = false,
         val requestedTransportType: TransportType = TransportType.AUDIO_TRACK,
         val transportType: TransportType = TransportType.AUDIO_TRACK,
         val actualEncoding: Int? = null,
@@ -129,6 +131,7 @@ object AudioOutputStatus {
                 encodings.contentEquals(other.encodings) &&
                 isUsb == other.isUsb &&
                 routeKind == other.routeKind &&
+                routeConfirmed == other.routeConfirmed &&
                 requestedTransportType == other.requestedTransportType &&
                 transportType == other.transportType &&
                 actualEncoding == other.actualEncoding &&
@@ -171,6 +174,7 @@ object AudioOutputStatus {
             result = 31 * result + encodings.contentHashCode()
             result = 31 * result + isUsb.hashCode()
             result = 31 * result + routeKind.hashCode()
+            result = 31 * result + routeConfirmed.hashCode()
             result = 31 * result + requestedTransportType.hashCode()
             result = 31 * result + transportType.hashCode()
             result = 31 * result + (actualEncoding ?: 0)
@@ -211,6 +215,31 @@ object AudioOutputStatus {
     private const val DEFAULT_MIX_CEILING_DBTP = -1.0f
     private const val BLUETOOTH_MIX_CEILING_DBTP = -1.5f
     private val BLUETOOTH_MIX_PROFILES = setOf("A2DP", "LE Audio")
+
+    const val DEFAULT_BASS_SWAP_HZ = 150f
+    const val PHONE_BASS_SWAP_HZ = 240f
+    const val PHONE_HIGH_PASS_HZ = 160f
+
+    /**
+     * Transducer compensation for a small built-in speaker: a higher bass-swap
+     * crossover and a protective bus high-pass. Every other route keeps the
+     * legacy 150 Hz crossover with no high-pass, bit-identical to untrimmed output.
+     */
+    data class TransducerTrim(
+        val bassSwapHz: Float = AudioOutputStatus.DEFAULT_BASS_SWAP_HZ,
+        val highPassHz: Float = 0f,
+    )
+
+    fun mixTransducerTrim(snapshot: Snapshot = current.value): TransducerTrim = when {
+        snapshot.routeConfirmed && snapshot.routeKind == AudioRouting.Kind.PHONE -> TransducerTrim(
+            bassSwapHz = PHONE_BASS_SWAP_HZ,
+            highPassHz = PHONE_HIGH_PASS_HZ,
+        )
+        else -> TransducerTrim(
+            bassSwapHz = DEFAULT_BASS_SWAP_HZ,
+            highPassHz = 0f,
+        )
+    }
 
     /**
      * Ceiling for the mix limiter: Bluetooth headsets and speakers (A2DP, BLE headset/speaker)
@@ -311,6 +340,7 @@ object AudioOutputStatus {
             bluetoothProfile = bluetoothProfile,
             bluetoothDeviceType = if (computedRouteKind == AudioRouting.Kind.BLUETOOTH) device?.type else null,
             routeKind = computedRouteKind,
+            routeConfirmed = true,
             requestedTransportType = transport,
             transportType = transport,
             floatFallback = fallback,
@@ -332,6 +362,7 @@ object AudioOutputStatus {
         val baseSnapshot = current.value.copy(
             negotiationResult = result,
             routeKind = result.route.kind,
+            routeConfirmed = true,
             requestedTransportType = result.output.transport,
             transportType = result.output.transport,
             directPlaybackSupported = result.route.directSupport.isDirectSupported,

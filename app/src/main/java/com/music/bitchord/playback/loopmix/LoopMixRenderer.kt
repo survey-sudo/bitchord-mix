@@ -9,6 +9,7 @@ import com.music.bitchord.djmix.core.planner.AcousticProbe
 import com.music.bitchord.djmix.core.planner.AcousticProbeProvider
 import com.music.bitchord.djmix.core.planner.AcousticProbeWindow
 import com.music.bitchord.djmix.core.planner.PlannerRequest
+import com.music.bitchord.playback.AudioOutputStatus
 import com.music.bitchord.playback.djmix.AudioThread
 import com.music.bitchord.playback.djmix.MainThread
 import com.music.bitchord.playback.djmix.PrepThread
@@ -267,7 +268,14 @@ class LoopMixRenderer internal constructor(
     fun prepare() = withHandle { handle ->
         synchronized(captureSetupLock) {
             captureConfigurationFrozen = true
-            if (readout == null) nativePrepare(handle)
+            if (readout == null) {
+                // Phone-speaker trim: 240 Hz bass swap on PHONE, legacy 150 Hz elsewhere,
+                // unless an explicit setBassSwapHz() call already configured this renderer.
+                if (!bassSwapHzOverridden) {
+                    nativeSetBassSwapHz(handle, AudioOutputStatus.mixTransducerTrim().bassSwapHz)
+                }
+                nativePrepare(handle)
+            }
         }
     }
 
@@ -545,6 +553,15 @@ class LoopMixRenderer internal constructor(
         else nativeSetTruePeakCeilingDb(handle, ceilingDbtp)
     }
 
+    @Volatile private var bassSwapHzOverridden = false
+
+    /** LR4 isolator low crossover for the bass swap (Hz); 150 is the legacy default, 240 is phone-speaker trim. */
+    @PrepThread
+    fun setBassSwapHz(hz: Float) = withHandle { handle ->
+        bassSwapHzOverridden = true
+        if (readout == null) nativeSetBassSwapHz(handle, hz)
+    }
+
     @PrepThread
     fun setVc108Rack(rack: Vc108RackConfig): Boolean = withHandle(false) { handle ->
         synchronized(captureSetupLock) {
@@ -569,6 +586,11 @@ class LoopMixRenderer internal constructor(
                     }
                 }) return@synchronized false
             if (readout != null) return@synchronized readout.setVc108Rack(rack)
+            // Phone-speaker trim: 240 Hz bass swap on PHONE, legacy 150 Hz elsewhere,
+            // unless setBassSwapHz() explicitly configured this renderer.
+            if (!bassSwapHzOverridden) {
+                nativeSetBassSwapHz(handle, AudioOutputStatus.mixTransducerTrim().bassSwapHz)
+            }
             if (!nativeSetVc108Rack(handle, rack.beatSec, rack.vocalUnmaskAmount, rack.truePeakLimiter,
                     rack.vocalReleaseEndFrame ?: -1L, rack.unified, rack.deckBAutoTrimDb,
                     rack.postHandoverTrimGlideSec, rack.handoverFrame ?: -1L,
@@ -1015,6 +1037,7 @@ class LoopMixRenderer internal constructor(
             }
         }
 
+        @JvmStatic private external fun nativeSetBassSwapHz(handle: Long, hz: Float)
         @JvmStatic private external fun nativeSetVc108Rack(
             handle: Long, beatSec: Double, vocalUnmaskAmount: Float, truePeakLimiter: Boolean, vocalReleaseEndFrame: Long,
             unified: Boolean, deckBAutoTrimDb: Float, postHandoverTrimGlideSec: Double, handoverFrame: Long,

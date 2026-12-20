@@ -238,6 +238,12 @@ class ContinuousEngine {
   int limiterLatencyFrames() const { return limiter_.latencyFrames(); }
   /** Live bus-limiter ceiling; -1.0 dBTP is the default and bit-identical to the old constant. */
   void setLimiterCeilingDbtp(float ceilingDbtp);
+  /**
+   * Live protective high-pass on the output bus (phone speaker): 24 dB/oct, wet/dry crossfaded
+   * over 20 ms. <= 0 disables and is a bit-exact bypass; values are clamped to [40, 400] Hz.
+   * Thread-safe: the render thread picks the value up on its next block.
+   */
+  void setTransducerHighPassHz(float hz);
 
   /**
    * Load initial active deck tape (before rendering starts). [token] is the caller's monotonic id of this
@@ -370,6 +376,9 @@ class ContinuousEngine {
 
   // One persistent limiter for the entire lifetime of the engine (constant 144-frame delay).
   vc108::LookaheadTruePeakLimiter limiter_;
+  // Protective phone-speaker high-pass directly ahead of the limiter (bypassed by default).
+  std::atomic<float> targetHighPassHz_{0.f};
+  vc108::TransducerHighPass transducerHpf_;
   // Pre-allocated scratch buffers (never allocated on render path).
   std::vector<float> scriptBuf_;
   SpscRing<EngineEvent, 1025> events_;

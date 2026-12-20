@@ -126,6 +126,13 @@ internal class EngineOutput(
         limiterCeiling = ceilingDbtp
         NativeEngine.setLimiterCeiling(handle, ceilingDbtp)
     }
+    /** Protective output-bus high-pass in Hz (phone speaker); 0 disables. Safe across route changes. */
+    private var transducerHighPassHz = 0f
+    fun setTransducerHighPassHz(hz: Float) {
+        if (transducerHighPassHz == hz) return
+        transducerHighPassHz = hz
+        NativeEngine.setTransducerHighPassHz(handle, hz)
+    }
     /** How far the renderer may run ahead of the playhead; the device buffer and the retained window hold all of it. */
     private val ringFrames = NativeEngine.ringFrames()
     private val ledger = UnderrunLedger()

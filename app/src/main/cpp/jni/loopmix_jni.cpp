@@ -586,6 +586,12 @@ Java_com_music_bitchord_playback_loopmix_LoopMixRenderer_nativeSetVc105Rack(
   From(handle)->setVc105Rack(config);
 }
 
+JNIEXPORT void JNICALL
+Java_com_music_bitchord_playback_loopmix_LoopMixRenderer_nativeSetBassSwapHz(
+    JNIEnv*, jclass, jlong handle, jfloat hz) {
+  if (handle != 0) From(handle)->setBassSwapHz(hz);
+}
+
 JNIEXPORT jboolean JNICALL
 Java_com_music_bitchord_playback_loopmix_LoopMixRenderer_nativeSetVc108Rack(
     JNIEnv*, jclass, jlong handle, jdouble beatSec, jfloat vocalUnmaskAmount,

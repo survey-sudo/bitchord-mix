@@ -96,6 +96,8 @@ struct Vc108RackSettings {
   double postHandoverTrimGlideSec = 0;
   int64_t handoverFrame = -1;
   int64_t dryReleaseFrame = -1;
+  /** LR4 isolator low crossover in Hz (default 150). 240 on a phone speaker; 0 means 150. */
+  float bassSwapHz = 150.f;
 
   bool enabled() const;
   bool valid() const;
@@ -646,6 +648,12 @@ class Renderer {
                 float qStart, float qEnd, double startSec, double endSec, bool exponential);
   /** True-peak limiter ceiling in dBTP (default -1.0 dBTP). */
   void setTruePeakCeilingDb(float ceilingDbtp);
+  /**
+   * LR4 isolator low crossover in Hz for the bass swap (default 150; 240 on a phone
+   * speaker). 0 selects the 150 Hz default. Values outside 0 or [80, 400] are ignored.
+   * Call before prepare(): the isolators are prepared with this crossover.
+   */
+  void setBassSwapHz(float hz);
   /** Enables 40 s pre-allocated capture ring buffer (call before prepare()). */
   void setCaptureEnabled(bool enabled);
   /** Request capture freeze (controller/worker thread). No-op if not armed or already frozen/requested. */
@@ -787,6 +795,8 @@ class Renderer {
     float rollSourcePower = 0, rollDryPower = 0, rollRiserPower = 0, rollRiserGain = 1;
   };
   Vc108RackSettings vc108Config_;
+  float bassSwapHz_ = 150.f;
+  bool bassSwapHzSet_ = false;
   bool vc108Active_ = false;
   bool externalLimiter_ = false;
   bool probeActive_ = false;

@@ -330,6 +330,10 @@ internal class EnginePlayer(
     init {
         ProcessLifecycleOwner.get().lifecycle.addObserver(foreground)
         scope.launch {
+            // Route-dependent output trims: limiter ceiling and phone-speaker high-pass.
+            AudioOutputStatus.current.collect { snapshot -> output?.let { applyOutputTrims(it, snapshot) } }
+        }
+        scope.launch {
             analyzer.analysisUpdates.collect { id ->
                 // A landed analysis can supply the length the bar shows; see [durationUs].
                 if (items.any { it.item.mediaId == id }) invalidateState()
@@ -374,7 +378,11 @@ internal class EnginePlayer(
                     lastDrops = out.underruns
                     log("UNDERRUN", "count=$lastDrops writerGapMs=${out.underrunGapMs} deviceFillMs=${out.underrunFillMs} leadMs=$lastLead")
                 }
-                if (out.routes != lastRoutes) { lastRoutes = out.routes; log("ROUTE_REWRITE", "count=$lastRoutes") }
+                if (out.routes != lastRoutes) {
+                    lastRoutes = out.routes
+                    log("ROUTE_REWRITE", "count=$lastRoutes")
+                    applyOutputTrims(out)
+                }
                 // Native HANDOVER is produced at render time. The output queue may still
                 // contain the takeover. Sample once so a tick cannot present and cross twice.
                 val heard = out.head - LATENCY
@@ -773,6 +781,7 @@ internal class EnginePlayer(
                         // The writer thread is gone, so pausing would leave a zombie player.
                         scope.launch { log("ENGINE_ERROR", error.toString()); fallback(index, position(), null, true) }
                     }.also { output = it }
+                    applyOutputTrims(out)
                     val moved = out.move(tape, frame, skip, loudness(entry.item.mediaId), deckToken)
                     if (epoch != token || closed) {
                         out.halt()
@@ -1075,6 +1084,12 @@ internal class EnginePlayer(
         }
     }
 
+    /** Applies route-dependent output trims: mix limiter ceiling and phone-speaker bus high-pass. */
+    private fun applyOutputTrims(out: EngineOutput, snapshot: AudioOutputStatus.Snapshot = AudioOutputStatus.current.value) {
+        out.setLimiterCeiling(AudioOutputStatus.mixLimiterCeilingDb(snapshot))
+        out.setTransducerHighPassHz(AudioOutputStatus.mixTransducerTrim(snapshot).highPassHz)
+    }
+
     private fun quality(id: String): String = analyzer.analysisFor(id).takeIf { it.isUsable }
         ?.let { if (it.isComplete) TrackAnalysis.QUALITY_FULL else it.quality }.orEmpty()
 
@@ -1086,7 +1101,7 @@ internal class EnginePlayer(
      * That join is still right for an album played in order: those two songs belong together as recorded.
      */
     private fun armFallback(a: Tape, out: EngineOutput) {
-        out.setLimiterCeiling(AudioOutputStatus.mixLimiterCeilingDb())
+        applyOutputTrims(out)
         if (committed || fading || closed || stopAfterTrack() || incoming == null) return
         // One song on repeat would fade into itself; with no request the planner has no pair to mix; an
         // album played in order is two songs that belong together as recorded.

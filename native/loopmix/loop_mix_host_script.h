@@ -846,6 +846,7 @@ bool parseVc108Rack(const JsonVal& root, bitchord::loopmix::Vc108RackSettings& c
     return true;
   };
   if (!number(*node,"beatSec",config.beatSec) || !number(*node,"vocalUnmaskAmount",config.vocalUnmaskAmount) ||
+      !number(*node,"bassSwapHz",config.bassSwapHz) ||
       !boolean(*node,"truePeakLimiter",config.truePeakLimiter) ||
       !boolean(*node,"unified",config.unified) || !number(*node,"deckBAutoTrimDb",config.deckBAutoTrimDb) ||
       !number(*node,"postHandoverTrimGlideSec",config.postHandoverTrimGlideSec) ||
