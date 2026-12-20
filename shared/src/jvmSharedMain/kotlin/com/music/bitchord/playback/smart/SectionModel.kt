@@ -25,11 +25,36 @@ class SectionModel(
     private var sessionPath: String? = null
 
     /** Null when the model or the native front end is missing, or the song has no steady bars to cut on. */
-    fun analyze(pcm: FloatArray, rate: Int, beatsMs: List<Long>, downbeatsMs: List<Long>, beatsPerBar: Int, endMs: Long): SectionMap? {
+    fun analyze(pcm: FloatArray, rate: Int, beatsMs: List<Long>, downbeatsMs: List<Long>, beatsPerBar: Int, endMs: Long): SectionMap? =
+        analyzeFeatures(rate, beatsMs, downbeatsMs, beatsPerBar, endMs) { beats ->
+            NativeTrackDsp.sectionFeatures(pcm, rate, beats)
+        }
+
+    /** Streaming int16 overload so 196–480 s tracks keep inline neural sections without a 42 MiB float buffer. */
+    fun analyzePcm16(
+        pcm: ShortArray,
+        sampleCount: Int,
+        rate: Int,
+        beatsMs: List<Long>,
+        downbeatsMs: List<Long>,
+        beatsPerBar: Int,
+        endMs: Long,
+    ): SectionMap? = analyzeFeatures(rate, beatsMs, downbeatsMs, beatsPerBar, endMs) { beats ->
+        NativeTrackDsp.sectionFeaturesPcm16(pcm, sampleCount, rate, beats)
+    }
+
+    private inline fun analyzeFeatures(
+        rate: Int,
+        beatsMs: List<Long>,
+        downbeatsMs: List<Long>,
+        beatsPerBar: Int,
+        endMs: Long,
+        computeFeatures: (List<Long>) -> FloatArray?,
+    ): SectionMap? {
         val beats = beatsMs.distinct().sorted()
         if (beats.size < SectionCutter.MIN_BEATS || downbeatsMs.isEmpty()) return null
         return try {
-            val features = NativeTrackDsp.sectionFeatures(pcm, rate, beats)
+            val features = computeFeatures(beats)
             if (features == null) {
                 // Falling back in silence is how a missing native build would go unnoticed.
                 runCatching { AnalysisLog.warn("No section features at $rate Hz for ${beats.size} beats") }

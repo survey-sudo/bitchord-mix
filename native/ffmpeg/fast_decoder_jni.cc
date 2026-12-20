@@ -29,6 +29,9 @@ constexpr int kFileBuffer = 64 * 1024;
 constexpr int kJavaBuffer = 256 * 1024;
 // Bound native PCM storage even when timestamps/duration are untrusted.
 constexpr size_t kMaxFloats = 24 * 1024 * 1024;
+// Compact whole-track int16 storage bound (24 MiB): a 480 s 22,050 Hz stream
+// needs 10.58 M samples = 20.19 MiB, plus priming padding.
+constexpr size_t kMaxShorts = 12 * 1024 * 1024;
 constexpr double kPrerollSeconds = 0.5;
 constexpr double kMaxTimestampSeconds = 24.0 * 60 * 60;
 
@@ -302,8 +305,9 @@ class Polyphase {
 
   bool Push(const float* samples, int count, size_t limit) {
     if (up_ == down_) {
-      if (static_cast<size_t>(count) > limit - output.size()) return false;
+      if (produced_ + count > static_cast<int64_t>(limit)) return false;
       output.insert(output.end(), samples, samples + count);
+      produced_ += count;
       return true;
     }
     if ((end_ + count) * up_ / down_ > static_cast<int64_t>(limit)) return false;
@@ -322,7 +326,7 @@ class Polyphase {
  private:
   void Produce(bool final) {
     const int64_t count = end_ * up_ / down_;
-    while (static_cast<int64_t>(output.size()) < count) {
+    while (produced_ < count) {
       const int64_t center = position_ / up_;
       if (!final && center + reach_ >= end_) break;
       const auto* row = weights_.data() + (position_ % up_) * taps_;
@@ -341,6 +345,7 @@ class Polyphase {
         }
       }
       output.push_back(sum);
+      ++produced_;
       position_ += down_;
     }
     const int64_t retain = std::max(base_, std::min(end_, position_ / up_ - reach_));
@@ -355,6 +360,7 @@ class Polyphase {
   int64_t position_ = 0;
   int64_t base_ = 0;
   int64_t end_ = 0;
+  int64_t produced_ = 0;
   std::vector<float> weights_;
   std::vector<float> pending_;
 };
@@ -386,49 +392,88 @@ struct RmsFrames {
   std::vector<double> rms;
 };
 
-enum class Mode { Mono, Stereo, DualRate };
+enum class Mode { Mono, Stereo, DualRate, Pcm16 };
 
 struct Output {
   Output(Mode mode, int feature_rate, int model_rate)
-      : mode(mode), feature_rate(feature_rate), model_rate(model_rate) {}
+      : mode(mode),
+        feature_rate(feature_rate),
+        model_rate(model_rate),
+        single_rate_(mode == Mode::DualRate && model_rate > 0 && feature_rate == model_rate) {}
 
   Mode mode;
   int feature_rate;
   int model_rate;
+  // DualRate with feature_rate == model_rate is one single-rate pass: no
+  // secondary resampler is initialized or fed (primary serves both outputs).
+  bool single_rate_ = false;
   Polyphase primary;
   Polyphase secondary;
   RmsFrames level;
   RmsFrames flux;
   std::vector<float> scratch;
+  // Small streaming block of quantized samples for Mode::Pcm16; flushed to
+  // the Java ShortArray as decode advances, never grown to full-track size.
+  std::vector<int16_t> pcm16;
 
   bool Init(int rate, double hint_seconds) {
     // Reserve only a sane hint; a forged container duration must not determine
     // whether initialization succeeds. Capacity otherwise grows with decoded data.
+    if (mode == Mode::Pcm16) {
+      level.hop = std::max(1, rate / 10);
+      flux.hop = std::max(1, rate / 200);
+      return primary.Init(rate, feature_rate);
+    }
     if (hint_seconds > 0 && hint_seconds <= 480) {
       const auto reserve = [hint_seconds](Polyphase& dest, int output_rate, size_t limit) {
         dest.output.reserve(std::min(static_cast<size_t>(hint_seconds * output_rate + 1), limit));
       };
       const size_t limit = mode == Mode::Stereo || model_rate ? kMaxFloats / 2 : kMaxFloats;
       reserve(primary, mode == Mode::DualRate ? feature_rate : rate, limit);
-      if (mode == Mode::Stereo || model_rate) {
+      if (mode == Mode::Stereo || (model_rate && !single_rate_)) {
         reserve(secondary, mode == Mode::Stereo ? rate : model_rate, limit);
       }
     }
     if (mode != Mode::DualRate) return true;
     level.hop = std::max(1, rate / 10);
     flux.hop = std::max(1, rate / 200);
-    return primary.Init(rate, feature_rate) && (!model_rate || secondary.Init(rate, model_rate));
+    return primary.Init(rate, feature_rate) &&
+           (!model_rate || single_rate_ || secondary.Init(rate, model_rate));
   }
 
   bool PushMono(const float* samples, int count) {
+    if (mode == Mode::Pcm16) {
+      if (!primary.Push(samples, count, kMaxShorts)) return false;
+      level.Push(samples, count);
+      flux.Push(samples, count);
+      DrainPcm16();
+      return true;
+    }
     const auto limit = model_rate ? kMaxFloats / 2 : kMaxFloats;
     if (!primary.Push(samples, count, limit)) return false;
-    if (model_rate) {
-      if (!secondary.Push(samples, count, limit)) return false;
+    if (mode == Mode::DualRate && model_rate) {
+      if (!single_rate_ && !secondary.Push(samples, count, limit)) return false;
       level.Push(samples, count);
       flux.Push(samples, count);
     }
     return true;
+  }
+
+  void DrainPcm16() {
+    if (primary.output.empty()) return;
+    pcm16.reserve(pcm16.size() + primary.output.size());
+    for (const float value : primary.output) {
+      const float clamped = std::clamp(value, -1.0f, 1.0f);
+      const long sample = std::lrintf(clamped * 32768.0f);
+      pcm16.push_back(static_cast<int16_t>(std::clamp<long>(sample, -32768, 32767)));
+    }
+    primary.output.clear();
+  }
+
+  void Finish() {
+    primary.Finish();
+    if (mode == Mode::DualRate && model_rate && !single_rate_) secondary.Finish();
+    if (mode == Mode::Pcm16) DrainPcm16();
   }
 
   bool Pad(int64_t frames) {
@@ -442,7 +487,7 @@ struct Output {
   }
 
   bool Append(const AVFrame& frame, int first, int count) {
-    if (mode == Mode::DualRate) {
+    if (mode == Mode::DualRate || mode == Mode::Pcm16) {
       scratch.resize(count);
       return ConvertFrame(frame, first, count, scratch.data(), nullptr) &&
              PushMono(scratch.data(), count);
@@ -474,13 +519,32 @@ jdoubleArray MakeArray(JNIEnv* env, const std::vector<double>& values) {
 }
 
 jobject ToJava(JNIEnv* env, Output& out, int rate, double start_sec, double duration_sec,
-               double decoded_sec) {
+               double decoded_sec, jshortArray pcm16_array = nullptr, jint pcm16_count = 0,
+               jint pcm16_rate = 0) {
+  if (out.mode == Mode::Pcm16) {
+    if (!pcm16_array || pcm16_count <= 0) return nullptr;
+    auto level = out.level.rms.empty() ? nullptr : MakeArray(env, out.level.rms);
+    if (env->ExceptionCheck()) return nullptr;
+    auto flux = out.flux.rms.empty() ? nullptr : MakeArray(env, out.flux.rms);
+    if (env->ExceptionCheck()) return nullptr;
+    std::vector<int16_t>().swap(out.pcm16);
+    auto cls = env->FindClass("com/music/bitchord/playback/smart/NativeFastDecoder$Pcm16Result");
+    if (!cls) return nullptr;
+    auto init = env->GetMethodID(cls, "<init>", "(IDDD[SII[D[D)V");
+    if (!init) return nullptr;
+    return env->NewObject(cls, init, rate, start_sec, duration_sec, decoded_sec, pcm16_array,
+                          pcm16_count, pcm16_rate, level, flux);
+  }
   if (out.primary.output.empty()) return nullptr;
   auto first = MakeArray(env, out.primary.output);
   if (!first || env->ExceptionCheck()) return nullptr;
   // Release native PCM before allocating the next Java array.
   std::vector<float>().swap(out.primary.output);
-  auto second = out.secondary.output.empty() ? nullptr : MakeArray(env, out.secondary.output);
+  // Single-rate DualRate (feature_rate == model_rate) reuses the same Java
+  // array for both outputs instead of materializing a second copy.
+  auto second = out.single_rate_
+      ? first
+      : (out.secondary.output.empty() ? nullptr : MakeArray(env, out.secondary.output));
   if (env->ExceptionCheck()) return nullptr;
   std::vector<float>().swap(out.secondary.output);
   auto level = out.level.rms.empty() ? nullptr : MakeArray(env, out.level.rms);
@@ -501,6 +565,7 @@ jobject Decode(JNIEnv* env, jobject source, jint fd, jlong size, double start, d
       !(end > start) || !abort || (mode != Mode::Mono && end > kMaxTimestampSeconds)) return nullptr;
   if (mode == Mode::DualRate && (feature_rate < 8000 || feature_rate > 48000 ||
       (model_rate && (model_rate < 8000 || model_rate > 48000)))) return nullptr;
+  if (mode == Mode::Pcm16 && (feature_rate < 8000 || feature_rate > 48000)) return nullptr;
 
   Input input(env, source, fd, size, abort);
   if (!input.Open() || input.Aborted()) return nullptr;
@@ -551,6 +616,35 @@ jobject Decode(JNIEnv* env, jobject source, jint fd, jlong size, double start, d
 
   const double hint_seconds = (duration_sec > 0.0 ? std::min(end, duration_sec) : end) - start;
   Output out(mode, feature_rate, model_rate);
+  // Compact Pcm16 output is filled directly into a Java ShortArray sized from
+  // the requested end bound (bounded by kMaxShorts) in small streaming blocks,
+  // so neither the native resampler output nor a native int16 buffer ever
+  // reaches full-track size.
+  jshortArray pcm16_array = nullptr;
+  size_t pcm16_capacity = 0;
+  int64_t pcm16_written = 0;
+  if (mode == Mode::Pcm16) {
+    // Include the same 5 s priming-pad allowance the dual-rate path accepts,
+    // so leading codec delay is zero-padded rather than overflowing capacity.
+    const double expected = std::ceil(end * feature_rate) + 5.0 * feature_rate + 1024.0;
+    pcm16_capacity = static_cast<size_t>(std::min<double>(expected, double(kMaxShorts)));
+    if (pcm16_capacity < 1) return nullptr;
+    pcm16_array = env->NewShortArray(static_cast<jsize>(pcm16_capacity));
+    if (!pcm16_array) return nullptr;
+  }
+  const auto flush_pcm16 = [&]() -> bool {
+    if (mode != Mode::Pcm16 || out.pcm16.empty()) return true;
+    const size_t n = out.pcm16.size();
+    if (pcm16_written + static_cast<int64_t>(n) > static_cast<int64_t>(pcm16_capacity)) {
+      return false;
+    }
+    env->SetShortArrayRegion(pcm16_array, static_cast<jsize>(pcm16_written),
+                             static_cast<jsize>(n), out.pcm16.data());
+    if (env->ExceptionCheck()) return false;
+    pcm16_written += static_cast<int64_t>(n);
+    out.pcm16.clear();
+    return true;
+  };
   int rate = 0;
   int64_t from = 0, to = 0, actual_start = 0, decoded_frames = 0;
   int64_t last_end = 0;
@@ -607,11 +701,13 @@ jobject Decode(JNIEnv* env, jobject source, jint fd, jlong size, double start, d
           actual_start = lo;
           // A seek that landed after the requested audio cannot reconstruct it.
           if (from > 0 && mode == Mode::Stereo && lo > from) return AVERROR_INVALIDDATA;
-          if (mode == Mode::DualRate && lo > 0 && (lo > 5LL * rate || !out.Pad(lo))) {
+          if ((mode == Mode::DualRate || mode == Mode::Pcm16) && lo > 0 &&
+              (lo > 5LL * rate || !out.Pad(lo) || !flush_pcm16())) {
             return AVERROR_INVALIDDATA;
           }
         }
-        if (!out.Append(f, static_cast<int>(lo - at), static_cast<int>(hi - lo))) {
+        if (!out.Append(f, static_cast<int>(lo - at), static_cast<int>(hi - lo)) ||
+            !flush_pcm16()) {
           return AVERROR_INVALIDDATA;
         }
         decoded_frames += hi - lo;
@@ -641,10 +737,11 @@ jobject Decode(JNIEnv* env, jobject source, jint fd, jlong size, double start, d
     av_packet_unref(dec.packet);
   }
   if (input.failed || input.Aborted() || !decoded_frames) return nullptr;
-  out.primary.Finish();
-  out.secondary.Finish();
+  out.Finish();
+  if (!flush_pcm16()) return nullptr;
   return ToJava(env, out, rate, double(actual_start) / rate, duration_sec,
-                double(decoded_frames) / rate);
+                double(decoded_frames) / rate, pcm16_array,
+                static_cast<jint>(pcm16_written), feature_rate);
 }
 
 jobject TryDecode(JNIEnv* env, jobject source, jint fd, jlong size, double start, double end,
@@ -676,4 +773,10 @@ extern "C" JNIEXPORT jobject JNICALL DECODE_JNI(nativeDecodeWholeTrackDualRate)(
     JNIEnv* env, jobject, jobject source, jint fd, jlong size, jdouble end, jint feature_rate,
     jint model_rate, jobject abort) {
   return TryDecode(env, source, fd, size, 0.0, end, abort, Mode::DualRate, feature_rate, model_rate);
+}
+
+extern "C" JNIEXPORT jobject JNICALL DECODE_JNI(nativeDecodeWholeTrackPcm16)(
+    JNIEnv* env, jobject, jobject source, jint fd, jlong size, jdouble end, jint target_rate,
+    jobject abort) {
+  return TryDecode(env, source, fd, size, 0.0, end, abort, Mode::Pcm16, target_rate, 0);
 }

@@ -179,6 +179,31 @@ object AudioDecoder {
         }
     }
 
+    /**
+     * Whole-track single-rate decode to compact 22,050 Hz int16 PCM.
+     * One resampler pass, one ShortArray (20.19 MiB at 480 s), no 11,025 Hz
+     * secondary copy. The native decoder quantizes streaming blocks directly
+     * into the Java array and returns the source-rate level/flux RMS frames.
+     */
+    internal fun decodeWholeTrackSingleRate22k(
+        source: MediaDataSource, endSeconds: Double, trackId: String, abort: () -> Boolean,
+    ): NativeFastDecoder.Pcm16Result? {
+        val telemetry = DecodeTelemetry(trackId, "whole_analysis", 0.0, endSeconds)
+        try {
+            val targetRate = MelSpectrogram.sampleRate.toInt()
+            val native = NativeFastDecoder.wholeTrackPcm16(
+                source, endSeconds, targetRate, abort, telemetry,
+            )
+            val decoded = native.result ?: return null
+            if (decoded.primary.isEmpty() || decoded.sampleCount <= 0 || decoded.pcmSampleRate <= 0) return null
+            telemetry.selected(native.telemetry)
+            telemetry.returnedPcm()
+            return decoded
+        } finally {
+            telemetry.finish()
+        }
+    }
+
     private fun decodeRegion(
         source: MediaDataSource, startSeconds: Double, endSeconds: Double, trackId: String?,
         decodeKind: String, preferNative: Boolean, abort: () -> Boolean,

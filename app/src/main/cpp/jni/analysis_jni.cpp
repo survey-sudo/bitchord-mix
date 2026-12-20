@@ -34,6 +34,7 @@
 
 #include <jni.h>
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -126,27 +127,7 @@ void AppendField(std::string& out, const char* name, double value, bool first = 
   AppendNumber(out, value);
 }
 
-}  // namespace
-
-extern "C" {
-
-JNIEXPORT jstring JNICALL
-Java_com_music_bitchord_playback_smart_TrackFeatures_nativeAnalyze(
-    JNIEnv* env,
-    jclass /* clazz */,
-    jfloatArray samples,
-    jdouble sample_rate,
-    jdouble duration) {
-  if (samples == nullptr) return nullptr;
-  const jsize count = env->GetArrayLength(samples);
-  std::vector<float> input(static_cast<size_t>(count));
-  if (count > 0) {
-    env->GetFloatArrayRegion(samples, 0, count, input.data());
-  }
-
-  const bitchord::smart::AnalysisResult result =
-      bitchord::smart::AnalyzeAudio(input, sample_rate, duration);
-
+jstring ResultToJson(JNIEnv* env, const bitchord::smart::AnalysisResult& result) {
   std::string json;
   // A whole-track energy curve dominates the output; reserving up front keeps
   // this from repeatedly reallocating a string that reaches tens of kilobytes.
@@ -193,6 +174,65 @@ Java_com_music_bitchord_playback_smart_TrackFeatures_nativeAnalyze(
   json += '}';
 
   return env->NewStringUTF(json.c_str());
+}
+
+}  // namespace
+
+extern "C" {
+
+JNIEXPORT jstring JNICALL
+Java_com_music_bitchord_playback_smart_TrackFeatures_nativeAnalyze(
+    JNIEnv* env,
+    jclass /* clazz */,
+    jfloatArray samples,
+    jdouble sample_rate,
+    jdouble duration) {
+  if (samples == nullptr) return nullptr;
+  const jsize count = env->GetArrayLength(samples);
+  std::vector<float> input(static_cast<size_t>(count));
+  if (count > 0) {
+    env->GetFloatArrayRegion(samples, 0, count, input.data());
+  }
+
+  const bitchord::smart::AnalysisResult result =
+      bitchord::smart::AnalyzeAudio(input, sample_rate, duration);
+  return ResultToJson(env, result);
+}
+
+// Whole-track streaming int16 path: uses GetShortArrayElements (never
+// GetPrimitiveArrayCritical, so GC/audio threads are never blocked during DSP)
+// and processes int16 directly with no full-track float vector allocation.
+JNIEXPORT jstring JNICALL
+Java_com_music_bitchord_playback_smart_TrackFeatures_nativeAnalyzePcm16(
+    JNIEnv* env,
+    jclass /* clazz */,
+    jshortArray samples,
+    jdouble sample_rate,
+    jdouble duration,
+    jint sample_count) {
+  if (samples == nullptr) return nullptr;
+  const jsize array_length = env->GetArrayLength(samples);
+  jsize count = sample_count;
+  if (count < 0 || count > array_length) count = array_length;
+  jshort* data = nullptr;
+  if (count > 0) {
+    data = env->GetShortArrayElements(samples, nullptr);
+    if (data == nullptr) return nullptr;
+  }
+  bitchord::smart::AnalysisResult result;
+  try {
+    result = bitchord::smart::AnalyzeAudioInt16(
+        reinterpret_cast<const int16_t*>(data), static_cast<size_t>(count), sample_rate, duration);
+  } catch (...) {
+    if (data != nullptr) {
+      env->ReleaseShortArrayElements(samples, data, JNI_ABORT);
+    }
+    return nullptr;
+  }
+  if (data != nullptr) {
+    env->ReleaseShortArrayElements(samples, data, JNI_ABORT);
+  }
+  return ResultToJson(env, result);
 }
 
 JNIEXPORT jdouble JNICALL

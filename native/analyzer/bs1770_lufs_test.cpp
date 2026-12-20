@@ -57,23 +57,22 @@ int main() {
     CheckRange(loudness, -3.16, -2.86, "997 Hz loudness is -3.01 +/- 0.15 LUFS");
   }
 
-  const size_t rlb_rates[] = {48000, 11025};
-  for (size_t index = 0; index < 2; ++index) {
-    const double sample_rate = static_cast<double>(rlb_rates[index]);
+  for (size_t index = 0; index < 4; ++index) {
+    const double sample_rate = sample_rates[index];
     const double loudness = Analyze(
       Sine(50.0, sample_rate, 4.0, 1.0), sample_rate, 4.0);
     std::printf(
       "50 Hz sr=%.0f loudness_lufs=%.9f vs_997=%.9f\n",
       sample_rate,
       loudness,
-      lufs_997[index == 0 ? 0 : 3]);
+      lufs_997[index]);
     CheckRange(loudness, -7.95, -7.40, "50 Hz loudness follows the RLB attenuation curve");
-    Check(loudness < lufs_997[index == 0 ? 0 : 3] - 4.0,
+    Check(loudness < lufs_997[index] - 4.0,
       "50 Hz is more than 4 LU below 997 Hz at the same sample rate");
   }
 
-  for (size_t index = 0; index < 2; ++index) {
-    const double sample_rate = static_cast<double>(rlb_rates[index]);
+  for (size_t index = 0; index < 4; ++index) {
+    const double sample_rate = sample_rates[index];
     const size_t total_samples = static_cast<size_t>(std::llround(sample_rate * 20.0));
     const size_t half_samples = total_samples / 2;
     std::vector<float> half_silent(total_samples, 0.0f);

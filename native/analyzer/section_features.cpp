@@ -49,8 +49,9 @@ std::vector<Band> Bands() {
 
 }  // namespace
 
-std::vector<float> SectionFeatures(const float* samples, size_t size, double sample_rate,
-                                   const std::vector<double>& beats) {
+template <typename SampleAt>
+std::vector<float> SectionFeaturesImpl(SampleAt sample_at, size_t size, double sample_rate,
+                                       const std::vector<double>& beats) {
   if (std::abs(sample_rate - kSectionSampleRate) > 1.0 || size < kFft || beats.size() < 2) return {};
   static const auto window = dsp::HannWindow(kFft, true);
   static const auto bands = Bands();
@@ -65,7 +66,7 @@ std::vector<float> SectionFeatures(const float* samples, size_t size, double sam
     float* const input = fft.Input();
     for (int i = 0; i < kFft; ++i) {
       const auto at = start + i;
-      input[i] = at >= 0 && at < static_cast<std::ptrdiff_t>(size) ? samples[at] * window[i] : 0.0f;
+      input[i] = at >= 0 && at < static_cast<std::ptrdiff_t>(size) ? sample_at(static_cast<size_t>(at)) * window[i] : 0.0f;
     }
     fft.Forward();
     for (int bin = 0; bin <= kFft / 2; ++bin) {
@@ -112,6 +113,21 @@ std::vector<float> SectionFeatures(const float* samples, size_t size, double sam
     out[i] = static_cast<float>(std::clamp(10.0 * std::log10(mean[i] / level + 1e-8), -60.0, 20.0) / 20.0);
   }
   return out;
+}
+
+std::vector<float> SectionFeatures(const float* samples, size_t size, double sample_rate,
+                                   const std::vector<double>& beats) {
+  if (!samples) return {};
+  return SectionFeaturesImpl([samples](size_t i) { return samples[i]; }, size, sample_rate, beats);
+}
+
+std::vector<float> SectionFeaturesInt16(const int16_t* samples, size_t size, double sample_rate,
+                                        const std::vector<double>& beats) {
+  if (!samples) return {};
+  constexpr float kScale = 1.0f / 32768.0f;
+  return SectionFeaturesImpl(
+      [samples](size_t i) { return static_cast<float>(samples[i]) * kScale; },
+      size, sample_rate, beats);
 }
 
 }  // namespace bitchord::smart

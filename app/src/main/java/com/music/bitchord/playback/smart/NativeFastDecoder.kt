@@ -30,60 +30,69 @@ internal object NativeFastDecoder {
 
     internal val isAvailable: Boolean get() = !missingSymbols && libraryAvailable
 
+    /** Fields shared by the float and compact int16 decode results. */
+    internal interface DecodedPcmInfo {
+        val sampleRate: Int
+        val decodedSeconds: Double
+    }
+
     @Keep // Constructed by name and JVM descriptor in fast_decoder_jni.cc.
-    class Result(
-        val sampleRate: Int,
+    internal class Result(
+        override val sampleRate: Int,
         val actualStartSeconds: Double,
         val containerDurationSeconds: Double,
-        val decodedSeconds: Double,
+        override val decodedSeconds: Double,
         val primary: FloatArray,
         val secondary: FloatArray?,
         private val levelRms: DoubleArray?,
         private val fluxRms: DoubleArray?,
-    ) {
+    ) : DecodedPcmInfo {
         // Whole-track RMS bins retain AudioMath's native sample clock and sample stride.
-        fun levelWindow(): CurveWindow? = levelRms?.let { rms ->
-            CurveWindow(0.0, LEVEL_FRAME_RATE, FloatArray(rms.size) { levelFromRms(rms[it]).toFloat() })
-        }
+        fun levelWindow(): CurveWindow? = levelWindowFromRms(levelRms)
 
-        fun onsets(): List<Double> {
-            val rms = fluxRms ?: return emptyList()
-            if (rms.size < 8) return emptyList()
-            val flux = FloatArray(rms.size)
-            var previous = 0.0
-            var mean = 0.0
-            for (i in rms.indices) {
-                val energy = rms[i]
-                val delta = energy - previous
-                flux[i] = if (delta > 0) delta.toFloat() else 0f
-                mean += flux[i]
-                previous = energy
-            }
-            mean /= flux.size
-            var variance = 0.0
-            for (value in flux) {
-                val delta = value - mean
-                variance += delta * delta
-            }
-            val threshold = mean + sqrt(variance / flux.size)
-            val hop = (sampleRate / 200).coerceAtLeast(1)
-            return buildList {
-                for (i in 1 until flux.lastIndex) {
-                    if (flux[i] >= threshold && flux[i] >= flux[i - 1] && flux[i] > flux[i + 1]) {
-                        add(i.toLong() * hop / sampleRate.toDouble())
-                    }
-                }
-            }
-        }
+        fun onsets(): List<Double> = fluxOnsets(fluxRms, sampleRate)
+    }
+
+    /**
+     * Compact single-rate whole-track decode: [primary] holds mono signed
+     * 16-bit PCM at [pcmSampleRate] (22,050 Hz), of which [sampleCount] samples
+     * are valid. [sampleRate] is the source stream rate that clocks [levelRms]
+     * and [fluxRms]. A 480 s track keeps a 20.19 MiB ShortArray and no float
+     * copy at all.
+     */
+    @Keep // Constructed by name and JVM descriptor in fast_decoder_jni.cc.
+    internal class Pcm16Result(
+        override val sampleRate: Int,
+        val actualStartSeconds: Double,
+        val containerDurationSeconds: Double,
+        override val decodedSeconds: Double,
+        val primary: ShortArray,
+        val sampleCount: Int,
+        val pcmSampleRate: Int,
+        private val levelRms: DoubleArray?,
+        private val fluxRms: DoubleArray?,
+    ) : DecodedPcmInfo {
+        fun levelWindow(): CurveWindow? = levelWindowFromRms(levelRms)
+
+        fun onsets(): List<Double> = fluxOnsets(fluxRms, sampleRate)
     }
 
     internal data class Attempt(val result: Result?, val telemetry: DecodeTelemetry.Attempt)
+    internal data class Pcm16Attempt(val result: Pcm16Result?, val telemetry: DecodeTelemetry.Attempt)
 
-    fun monoWindow(source: MediaDataSource, start: Double, end: Double, abort: () -> Boolean, telemetry: DecodeTelemetry): Attempt =
-        run(source, abort, telemetry) { fd, size, stop -> nativeDecodeMonoWindow(source, fd, size, start, end, stop) }
+    fun monoWindow(source: MediaDataSource, start: Double, end: Double, abort: () -> Boolean, telemetry: DecodeTelemetry): Attempt {
+        val (result, attempt) = runDecode(source, abort, telemetry) { fd, size, stop ->
+            nativeDecodeMonoWindow(source, fd, size, start, end, stop)
+        }
+        return Attempt(result, attempt)
+    }
 
-    fun stereoRegion(source: MediaDataSource, start: Double, end: Double, abort: () -> Boolean, telemetry: DecodeTelemetry): Attempt =
-        run(source, abort, telemetry) { fd, size, stop -> nativeDecodeStereoRegion(source, fd, size, start, end, stop) }
+    fun stereoRegion(source: MediaDataSource, start: Double, end: Double, abort: () -> Boolean, telemetry: DecodeTelemetry): Attempt {
+        val (result, attempt) = runDecode(source, abort, telemetry) { fd, size, stop ->
+            nativeDecodeStereoRegion(source, fd, size, start, end, stop)
+        }
+        return Attempt(result, attempt)
+    }
 
     fun wholeTrack(
         source: MediaDataSource,
@@ -92,23 +101,40 @@ internal object NativeFastDecoder {
         modelRate: Int,
         abort: () -> Boolean,
         telemetry: DecodeTelemetry,
-    ): Attempt = run(source, abort, telemetry) { fd, size, stop ->
-        nativeDecodeWholeTrackDualRate(source, fd, size, end, featureRate, modelRate, stop)
+    ): Attempt {
+        val (result, attempt) = runDecode(source, abort, telemetry) { fd, size, stop ->
+            nativeDecodeWholeTrackDualRate(source, fd, size, end, featureRate, modelRate, stop)
+        }
+        return Attempt(result, attempt)
     }
 
-    private inline fun run(
+    /** Single-rate 22,050 Hz whole-track decode to compact int16 PCM (no 11,025 Hz copy). */
+    fun wholeTrackPcm16(
+        source: MediaDataSource,
+        end: Double,
+        targetRate: Int,
+        abort: () -> Boolean,
+        telemetry: DecodeTelemetry,
+    ): Pcm16Attempt {
+        val (result, attempt) = runDecode(source, abort, telemetry) { fd, size, stop ->
+            nativeDecodeWholeTrackPcm16(source, fd, size, end, targetRate, stop)
+        }
+        return Pcm16Attempt(result, attempt)
+    }
+
+    private inline fun <T : DecodedPcmInfo> runDecode(
         source: MediaDataSource,
         crossinline abort: () -> Boolean,
         telemetry: DecodeTelemetry,
-        decode: (Int, Long, BooleanSupplier) -> Result?,
-    ): Attempt {
+        decode: (Int, Long, BooleanSupplier) -> T?,
+    ): Pair<T?, DecodeTelemetry.Attempt> {
         val attempt = telemetry.begin(BACKEND, "preferred")
         var cancelled = false
         val shouldAbort = BooleanSupplier {
             cancelled = cancelled || Thread.currentThread().isInterrupted || abort()
             cancelled
         }
-        var result: Result? = null
+        var result: T? = null
         try {
             if (!isAvailable) {
                 attempt.outcome = "skipped"
@@ -143,7 +169,7 @@ internal object NativeFastDecoder {
             }
             telemetry.ended(attempt)
         }
-        return Attempt(result, attempt)
+        return result to attempt
     }
 
     private external fun nativeDecodeMonoWindow(
@@ -157,4 +183,42 @@ internal object NativeFastDecoder {
     private external fun nativeDecodeWholeTrackDualRate(
         source: MediaDataSource, fd: Int, size: Long, end: Double, featureRate: Int, modelRate: Int, abort: BooleanSupplier,
     ): Result?
+
+    private external fun nativeDecodeWholeTrackPcm16(
+        source: MediaDataSource, fd: Int, size: Long, end: Double, targetRate: Int, abort: BooleanSupplier,
+    ): Pcm16Result?
+}
+
+private fun levelWindowFromRms(levelRms: DoubleArray?): CurveWindow? = levelRms?.let { rms ->
+    CurveWindow(0.0, LEVEL_FRAME_RATE, FloatArray(rms.size) { levelFromRms(rms[it]).toFloat() })
+}
+
+private fun fluxOnsets(fluxRms: DoubleArray?, sampleRate: Int): List<Double> {
+    val rms = fluxRms ?: return emptyList()
+    if (rms.size < 8) return emptyList()
+    val flux = FloatArray(rms.size)
+    var previous = 0.0
+    var mean = 0.0
+    for (i in rms.indices) {
+        val energy = rms[i]
+        val delta = energy - previous
+        flux[i] = if (delta > 0) delta.toFloat() else 0f
+        mean += flux[i]
+        previous = energy
+    }
+    mean /= flux.size
+    var variance = 0.0
+    for (value in flux) {
+        val delta = value - mean
+        variance += delta * delta
+    }
+    val threshold = mean + sqrt(variance / flux.size)
+    val hop = (sampleRate / 200).coerceAtLeast(1)
+    return buildList {
+        for (i in 1 until flux.lastIndex) {
+            if (flux[i] >= threshold && flux[i] >= flux[i - 1] && flux[i] > flux[i + 1]) {
+                add(i.toLong() * hop / sampleRate.toDouble())
+            }
+        }
+    }
 }

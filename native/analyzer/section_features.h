@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 
 namespace bitchord::smart {
@@ -17,5 +18,9 @@ inline constexpr size_t kSectionWidth = 2 * kSectionMels;
 // Empty when the rate is wrong, the song is shorter than one frame, or there are fewer than two beats.
 std::vector<float> SectionFeatures(const float* samples, size_t size, double sample_rate,
                                    const std::vector<double>& beats);
+
+// Streaming int16 PCM overload: avoids materializing a 42 MiB 22.05 kHz float buffer for 480 s tracks.
+std::vector<float> SectionFeaturesInt16(const int16_t* samples, size_t size, double sample_rate,
+                                        const std::vector<double>& beats);
 
 }  // namespace bitchord::smart

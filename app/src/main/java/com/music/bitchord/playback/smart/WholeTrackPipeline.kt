@@ -31,14 +31,17 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.ceil
+import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
@@ -56,6 +59,11 @@ internal class WholeTrack(
 /**
  * Decoded mono track reduced to the buffers needed by downstream stages, so the full-rate
  * PCM buffer dies before mel, ONNX, or structure runs.
+ *
+ * Whole-model tracks (<= 480 s) decoded through the fast native path carry only
+ * [pcm16] — a single 22,050 Hz int16 stream (20.19 MiB at 480 s) — and no
+ * 11,025 Hz float copy. [featureSamples] / [modelSamples] remain for the
+ * legacy MediaCodec fallback and the restored-structure enrichment path.
  */
 internal class WholeTrackAudio(
     val decodedShort: Boolean = false,
@@ -63,6 +71,9 @@ internal class WholeTrackAudio(
     val structRate: Double = TrackFeatures.sampleRate,
     val featureSamples: FloatArray? = null,
     var modelSamples: FloatArray? = null,
+    var pcm16: ShortArray? = null,
+    val pcm16Rate: Double = 22_050.0,
+    val pcm16Count: Int = 0,
     val levelWindow: CurveWindow? = null,
     val onsets: List<Double> = emptyList(),
     val decodeMs: Long = 0L,
@@ -217,6 +228,137 @@ internal fun selectWorkloadBudget(durationSeconds: Double): WorkloadBudget = whe
     durationSeconds <= MAX_WHOLE_MODEL_SECONDS -> WorkloadBudget.WHOLE_MODEL
     durationSeconds <= MAX_FEATURE_DECODE_SECONDS -> WorkloadBudget.WINDOWED_MODEL_WHOLE_FEATURES
     else -> WorkloadBudget.BOUNDED_HEAD_TAIL
+}
+
+/** Single-rate sample rate of the compact whole-track model/feature stream. */
+internal const val WHOLE_TRACK_MODEL_RATE = 22_050.0
+
+/** 25 MiB upper bound for transient whole-track PCM held by the compact analysis path. */
+internal const val MAX_TRANSIENT_ANALYSIS_BYTES = 25L * 1024 * 1024
+
+/** Minimum fraction of the container duration a whole-track decode must produce. */
+internal const val MIN_DECODED_FRACTION = 0.95
+
+internal enum class WholeTrackDecodeRoute {
+    /** One 22,050 Hz int16 stream for the whole-model path (no 11,025 Hz copy). */
+    COMPACT_PCM16_22K,
+    /** Single 11,025 Hz float feature stream (windowed-model or feature-only enrichment). */
+    FEATURE_FLOAT_11K,
+    /** Bounded head+tail windows; no whole-track PCM is decoded. */
+    BOUNDED_HEAD_TAIL,
+}
+
+/** Pure routing mirror of [WholeTrackPipeline]'s decode choice (testable without native). */
+internal fun wholeTrackDecodeRoute(
+    durationSeconds: Double,
+    featureOnly: Boolean = false,
+): WholeTrackDecodeRoute = when {
+    !featureOnly && selectWorkloadBudget(durationSeconds) == WorkloadBudget.BOUNDED_HEAD_TAIL ->
+        WholeTrackDecodeRoute.BOUNDED_HEAD_TAIL
+    !featureOnly && durationSeconds <= MAX_WHOLE_MODEL_SECONDS / MIN_DECODED_FRACTION ->
+        WholeTrackDecodeRoute.COMPACT_PCM16_22K
+    else -> WholeTrackDecodeRoute.FEATURE_FLOAT_11K
+}
+
+/**
+ * Pure accounting for whole-track transient PCM buffers.
+ *
+ * - [singleRate22kPcm16] = true: one 22,050 Hz signed int16 buffer
+ *   (20.19 MiB at 480 s, strictly <= [MAX_TRANSIENT_ANALYSIS_BYTES]).
+ * - false: the old dual-rate float32 pair — 11,025 Hz feature copy plus
+ *   22,050 Hz model copy (60.56 MiB at 480 s).
+ */
+internal fun estimateWholeTrackTransientBytes(
+    durationSec: Double,
+    singleRate22kPcm16: Boolean,
+): Long {
+    if (!durationSec.isFinite() || durationSec <= 0.0) return 0L
+    val seconds = minOf(durationSec, MAX_WHOLE_MODEL_SECONDS)
+    val samples22k = ceil(seconds * WHOLE_TRACK_MODEL_RATE).toLong()
+    if (singleRate22kPcm16) return samples22k * 2L
+    val samples11k = ceil(seconds * 11_025.0).toLong()
+    return samples11k * 4L + samples22k * 4L
+}
+
+/** Size of one float32 PCM copy at [sampleRate] for [durationSec] (whole-model cap). */
+internal fun estimateWholeTrackFloatPcmBytes(durationSec: Double, sampleRate: Double): Long {
+    if (!durationSec.isFinite() || durationSec <= 0.0 || !sampleRate.isFinite() || sampleRate <= 0.0) return 0L
+    val seconds = minOf(durationSec, MAX_WHOLE_MODEL_SECONDS)
+    return ceil(seconds * sampleRate).toLong() * 4L
+}
+
+/**
+ * Whether the compact path can materialize a 22,050 Hz float copy alongside
+ * the still-live int16 buffer while keeping transient PCM <= 25 MiB
+ * (true through ~196 s, including the decoder's 5 s priming-pad capacity;
+ * false for longer tracks, which decimate to 11,025 Hz).
+ */
+internal fun shouldMaterializeModelRateFloat(durationSec: Double): Boolean {
+    if (!durationSec.isFinite() || durationSec <= 0.0) return false
+    val pcm16WithPad = estimateWholeTrackTransientBytes(durationSec, singleRate22kPcm16 = true) +
+        2L * ceil(5.0 * WHOLE_TRACK_MODEL_RATE).toLong() + 2048L
+    return pcm16WithPad +
+        estimateWholeTrackFloatPcmBytes(durationSec, WHOLE_TRACK_MODEL_RATE) <= MAX_TRANSIENT_ANALYSIS_BYTES
+}
+
+/** Converts valid int16 samples to Float32 in [-1, 1) without resampling. */
+internal fun pcm16ToFloat(pcm16: ShortArray, sampleCount: Int = pcm16.size): FloatArray {
+    val count = sampleCount.coerceIn(0, pcm16.size)
+    return FloatArray(count) { pcm16[it] / 32768f }
+}
+
+/**
+ * 17-tap Blackman-windowed sinc low-pass for 2:1 decimation to 11,025 Hz
+ * (cutoff 0.25 cycles/sample = 5.5 kHz at 22,050 Hz). Computed once.
+ */
+private val DECIMATE_11K_TAPS: FloatArray by lazy {
+    val radius = 8
+    val cutoff = 0.25
+    val taps = FloatArray(2 * radius + 1)
+    var sum = 0.0
+    for (k in -radius..radius) {
+        val x = 2.0 * PI * cutoff * k
+        val sinc = if (k == 0) 2.0 * cutoff else sin(x) / (PI * k)
+        val phase = PI * (k + radius) / radius
+        val window = 0.42 - 0.5 * cos(phase) + 0.08 * cos(2.0 * phase)
+        val value = sinc * window
+        taps[k + radius] = value.toFloat()
+        sum += value
+    }
+    for (i in taps.indices) taps[i] = (taps[i] / sum).toFloat()
+    taps
+}
+
+/**
+ * 2:1 decimation of 22,050 Hz int16 PCM to 11,025 Hz Float32 with a short
+ * windowed-sinc anti-alias filter, on the fly and without a full-rate float
+ * intermediate. Used only for the legacy structure/perception copy on long
+ * whole-model tracks; short tracks keep the 22,050 Hz float copy.
+ */
+internal fun decimatePcm16To11k(pcm16: ShortArray, sampleCount: Int = pcm16.size): FloatArray {
+    val count = sampleCount.coerceIn(0, pcm16.size)
+    val pairs = count / 2
+    if (pairs == 0) return FloatArray(0)
+    val taps = DECIMATE_11K_TAPS
+    val radius = taps.size / 2
+    val last = count - 1
+    val out = FloatArray(pairs)
+    val scale = 1f / 32768f
+    for (i in 0 until pairs) {
+        val center = i * 2
+        var acc = 0f
+        if (center >= radius && center + radius <= last) {
+            val base = center - radius
+            for (k in taps.indices) acc += taps[k] * pcm16[base + k]
+        } else {
+            for (k in taps.indices) {
+                val index = (center + k - radius).coerceIn(0, last)
+                acc += taps[k] * pcm16[index]
+            }
+        }
+        out[i] = acc * scale
+    }
+    return out
 }
 
 /** Removes `sections_int8.ort`'s version token from `structure_neural` when sections failed to run. */
@@ -386,7 +528,9 @@ internal class WholeTrackPipeline(
 
     /**
      * Decodes the whole track mono once, verifies completeness against container
-     * duration, and produces resampled feature/model buffers plus level & flux onsets.
+     * duration, and produces either the compact single-rate 22,050 Hz int16 PCM
+     * (whole-model analysis, no 11,025 Hz copy) or the legacy feature/model
+     * buffers plus level & flux onsets.
      */
     private fun decodeWholeTrack(
         trackId: String,
@@ -395,25 +539,35 @@ internal class WholeTrackPipeline(
         effectiveDuration: Double,
         shouldAbort: () -> Boolean,
         featureOnly: Boolean = false,
+        compactPcm16: Boolean = false,
         beforeLegacyDecode: () -> Unit = {},
     ): WholeTrackAudio {
         val structRate = TrackFeatures.sampleRate
         // Model scope is based on actual decoded length, not just the duration hint.
         // Above this bound, a <=480 s decode would be rejected as short anyway.
         val mayUseWholeModel = !featureOnly && effectiveDuration <= MAX_WHOLE_MODEL_SECONDS / MIN_DECODED_FRACTION
-        val modelRate = if (mayUseWholeModel) MelSpectrogram.sampleRate.toInt() else 0
+        val useCompact22k = compactPcm16 && mayUseWholeModel
+        val modelRate = if (mayUseWholeModel && !useCompact22k) MelSpectrogram.sampleRate.toInt() else 0
         val abort = { shouldAbort() || yieldOrStopped() }
         fun openSource() = copy.open() ?: throw java.io.IOException("Analysis source unavailable: $trackId")
 
         val decodeStarted = elapsedNow()
-        val fast = if (NativeFastDecoder.isAvailable) {
+        var compactResult: NativeFastDecoder.Pcm16Result? = null
+        var fastResult: NativeFastDecoder.Result? = null
+        if (NativeFastDecoder.isAvailable) {
             openSource().use {
-                AudioDecoder.decodeWholeTrackDualRate(it, effectiveDuration, trackId, structRate.toInt(), modelRate, abort)
+                if (useCompact22k) {
+                    compactResult = AudioDecoder.decodeWholeTrackSingleRate22k(it, effectiveDuration, trackId, abort)
+                } else {
+                    fastResult = AudioDecoder.decodeWholeTrackDualRate(it, effectiveDuration, trackId, structRate.toInt(), modelRate, abort)
+                }
             }
-        } else null
+        }
+        val compact = compactResult
+        val fast = fastResult
         var decodeMs = elapsedNow() - decodeStarted
         if (isStopped() || shouldAbort()) return WholeTrackAudio()
-        val decoded = if (fast != null) null else {
+        val decoded = if (compact != null || fast != null) null else {
             beforeLegacyDecode()
             if (isStopped() || shouldAbort()) return WholeTrackAudio()
             val legacyStarted = elapsedNow()
@@ -426,10 +580,11 @@ internal class WholeTrackPipeline(
 
         // A decode that stops early is indistinguishable downstream from trailing silence;
         // refuse rather than publishing false mix-out anchors. Count real PCM, not priming padding.
-        val decodedSeconds = fast?.decodedSeconds ?: checkNotNull(decoded).first.let { it.samples.size / it.sampleRate }
+        val decodedSeconds = compact?.decodedSeconds ?: fast?.decodedSeconds
+            ?: checkNotNull(decoded).first.let { it.samples.size / it.sampleRate }
         if (decodedSeconds < effectiveDuration * MIN_DECODED_FRACTION) {
             // Keep the useful interim head on a short local decode, as on the legacy path.
-            if (fast != null) beforeLegacyDecode()
+            if (compact != null || fast != null) beforeLegacyDecode()
             if (shouldAbort()) return WholeTrackAudio()
             Log.w(
                 TAG,
@@ -450,6 +605,33 @@ internal class WholeTrackPipeline(
                 }
             }
             return WholeTrackAudio(decodedShort = true)
+        }
+
+        compact?.let { decodedPcm16 ->
+            val wholeModelScope = mayUseWholeModel &&
+                decodedSeconds <= MAX_WHOLE_MODEL_SECONDS + MODEL_PRIMING_PADDING_SECONDS
+            if (wholeModelScope) {
+                return WholeTrackAudio(
+                    decodedSeconds = decodedSeconds,
+                    structRate = structRate,
+                    pcm16 = decodedPcm16.primary,
+                    pcm16Rate = decodedPcm16.pcmSampleRate.toDouble(),
+                    pcm16Count = decodedPcm16.sampleCount,
+                    levelWindow = decodedPcm16.levelWindow(),
+                    onsets = decodedPcm16.onsets(),
+                    decodeMs = decodeMs,
+                )
+            }
+            // The duration hint was inside the whole-model tolerance but the real
+            // decoded length is not: keep the 11,025 Hz feature copy for the
+            // windowed-model path instead of a 22,050 Hz float copy.
+            val feature = decimatePcm16To11k(decodedPcm16.primary, decodedPcm16.sampleCount)
+            return WholeTrackAudio(
+                decodedSeconds = decodedSeconds,
+                structRate = structRate,
+                featureSamples = feature,
+                decodeMs = decodeMs,
+            )
         }
 
         if (fast != null) {
@@ -625,7 +807,8 @@ internal class WholeTrackPipeline(
         }
 
         // Keep the early grid for streamed/long tracks. For a local whole-model
-        // track, skip it only after dual-rate JNI succeeds, not from library presence.
+        // track, skip it only after the single-rate 22.05 kHz JNI decode succeeds,
+        // not from library presence.
         val tryWholeFirst = LocalAudioSource.isLocal(uri) && effectiveDuration <= MAX_WHOLE_MODEL_SECONDS
         if (!tryWholeFirst) publishOpeningWindow()
         if (isStopped()) return WholeTrack(null)
@@ -633,16 +816,24 @@ internal class WholeTrackPipeline(
 
         playbackFirst()
         val audio = decodeWholeTrack(trackId, uri, copy, effectiveDuration, shouldAbort,
+            compactPcm16 = true,
             beforeLegacyDecode = { if (tryWholeFirst) publishOpeningWindow() })
         timings.decodeMs += audio.decodeMs
         if (shouldAbort()) return WholeTrack(null, aborted = true)
         if (isStopped()) return WholeTrack(null)
         if (audio.decodedShort) return WholeTrack(null, decodedShort = true)
-        val featureSamples = audio.featureSamples ?: return WholeTrack(empty(trackId, effectiveDuration, copy.provenance))
+        var pcm16 = audio.pcm16
+        val featureSamples = audio.featureSamples
+        if (pcm16 == null && featureSamples == null) {
+            return WholeTrack(empty(trackId, effectiveDuration, copy.provenance))
+        }
         if (shouldAbort()) return WholeTrack(null, aborted = true)
 
-        val features = TrackFeatures.analyze(featureSamples, effectiveDuration)
-            ?: return WholeTrack(empty(trackId, effectiveDuration, copy.provenance))
+        val features = if (pcm16 != null) {
+            TrackFeatures.analyzePcm16(pcm16, effectiveDuration, audio.pcm16Rate, audio.pcm16Count)
+        } else {
+            TrackFeatures.analyze(featureSamples!!, effectiveDuration, audio.structRate)
+        } ?: return WholeTrack(empty(trackId, effectiveDuration, copy.provenance))
         if (isStopped()) return WholeTrack(null)
         if (shouldAbort()) return WholeTrack(null, aborted = true)
 
@@ -657,8 +848,114 @@ internal class WholeTrackPipeline(
         val vocalPresence50fps: List<Float>
 
         var modelPcm = audio.modelSamples
+        var perceptionPcm: FloatArray? = null
+        var perceptionRate = audio.structRate.toInt()
+        var hasModelPcmForPerception = false
+        var phrasePcm: FloatArray? = featureSamples
+        var phraseRate = audio.structRate
         var verifierSpectrogram: MelSpectrogram.Spectrogram? = null
-        if (modelPcm != null) {
+        val compactPcm = pcm16
+        if (compactPcm != null) {
+            // Whole-model single-rate 22,050 Hz int16 path: chunked mel keeps
+            // Float32 scratch ~1.3 MiB; no full-track float PCM is allocated here.
+            val specStarted = elapsedNow()
+            var spec: MelSpectrogram.Spectrogram? =
+                MelSpectrogram.computeFromPcm16(compactPcm, audio.pcm16Rate, audio.pcm16Count)
+            melMs = elapsedNow() - specStarted
+            timings.melMs += melMs
+            if (isStopped()) return WholeTrack(null)
+            if (shouldAbort()) return WholeTrack(null, aborted = true)
+
+            val parallel = spec?.let { spectrogram ->
+                SharedSpectrogramInference.infer(
+                    spectrogram = spectrogram,
+                    tracker = tracker,
+                    vocalPresence = vocalPresence,
+                    runVocals = true,
+                    offsetSeconds = 0.0,
+                    melMs = melMs,
+                    shouldAbort = shouldAbort,
+                    yield = { yieldOrStopped() },
+                    beatLock = beatLock,
+                    vocalLock = presenceLock,
+                    publishPresence = { raw ->
+                        SyvenuVocalCalibration.beforePublication(
+                            raw,
+                            FloatArray(0),
+                            spectrogram.midBandRmsDb,
+                        )
+                    },
+                )
+            }
+            timings.niroviMs += parallel?.niroviMs ?: 0L
+            timings.syvenuMs += parallel?.syvenuMs ?: 0L
+            fullGrid = parallel?.grid?.let { AudioMath.snapGrid(it, audio.onsets) }
+            val durationMs = (effectiveDuration * 1000.0).roundToLong()
+            val verifierWillConsult = spec != null && durationMs in 1L..600_000L &&
+                BeatGridSnap.shouldConsultVerifier(
+                    fullGrid?.beatConfidence ?: features.beatConfidence,
+                    fullGrid?.bpm ?: features.bpm,
+                    fullGrid?.beatsPerBar ?: 4,
+                )
+            if (shouldMaterializeModelRateFloat(effectiveDuration)) {
+                // Short/medium tracks: int16 + 22,050 Hz float copy stays <= 25 MiB PCM.
+                if (verifierWillConsult) verifierSpectrogram = spec
+                spec = null
+                val modelRatePcm = pcm16ToFloat(compactPcm, audio.pcm16Count)
+                perceptionPcm = modelRatePcm
+                perceptionRate = audio.pcm16Rate.toInt()
+                hasModelPcmForPerception = true
+                phrasePcm = modelRatePcm
+                phraseRate = audio.pcm16Rate
+                // 22.05 kHz float copy is materialized, so int16 is no longer needed.
+                audio.pcm16 = null
+                pcm16 = null
+            } else {
+                // 196-480 s tracks: drop the spectrogram, decimate 2:1 to 11,025 Hz for legacy
+                // perception/structure, and retain compactPcm only through SectionModel.analyzePcm16
+                // so vc166 neural sections never regress without materializing a 42 MiB float copy.
+                verifierSpectrogram = null
+                spec = null
+                val decimated = decimatePcm16To11k(compactPcm, audio.pcm16Count)
+                perceptionPcm = decimated
+                perceptionRate = 11_025
+                hasModelPcmForPerception = false
+                phrasePcm = decimated
+                phraseRate = 11_025.0
+                audio.pcm16 = null
+            }
+
+            if (isStopped()) return WholeTrack(null)
+            if (shouldAbort()) return WholeTrack(null, aborted = true)
+
+            presence50fps = parallel?.presence
+            allBeats = fullGrid?.let { SeamedBeats(it.beats, it.downbeats, it.beatConfidence, it.beatsPerBar) }
+                ?: SeamedBeats(emptyList(), emptyList(), 0.0)
+            vocalWindows = listOfNotNull(
+                presence50fps?.let { VocalPresence.toCurveWindow(it, startTime = 0.0) },
+            )
+            levelWindows = listOfNotNull(audio.levelWindow)
+            instrumentalWindows = if (presence50fps != null && canUseWindowedStems()) {
+                listOf(
+                    CurveWindow(
+                        startTime = 0.0,
+                        frameRate = MelSpectrogram.frameRate,
+                        values = FloatArray(presence50fps.size) { (1f - presence50fps[it]).coerceIn(0f, 1f) },
+                    ),
+                )
+            } else {
+                emptyList()
+            }
+            vocalActivityMask = presence50fps?.let {
+                VocalPresence.toVocalActivityMask(
+                    presence50fps = it,
+                    energyCurve = features.energyCurve,
+                    startTime = 0.0,
+                    neutralValue = NEUTRAL_VOCAL,
+                )
+            } ?: features.vocalActivityMask.map(::heuristicVocalOnModelScale)
+            vocalPresence50fps = presence50fps?.toList().orEmpty()
+        } else if (modelPcm != null) {
             val pcmForModel = modelPcm
             // Whole-track single pass (<= 480 s): Nirovi and Syvenu share one STFT.
             // Retain this PCM only through inline perception, not through structure.
@@ -667,6 +964,9 @@ internal class WholeTrackPipeline(
             melMs = elapsedNow() - specStarted
             timings.melMs += melMs
             audio.modelSamples = null
+            perceptionPcm = pcmForModel
+            perceptionRate = MelSpectrogram.sampleRate.toInt()
+            hasModelPcmForPerception = true
 
             if (isStopped()) return WholeTrack(null)
             if (shouldAbort()) return WholeTrack(null, aborted = true)
@@ -734,6 +1034,9 @@ internal class WholeTrackPipeline(
             vocalPresence50fps = presence50fps?.toList().orEmpty()
         } else {
             // Tracks over 8 minutes use head + tail mono windows so mel tensors stay small.
+            perceptionPcm = featureSamples
+            perceptionRate = audio.structRate.toInt()
+            hasModelPcmForPerception = false
             val regions = ArrayList<AnalysisRegion>()
             for ((from, to) in AudioMath.modelWindows(headEnd, tailStart, effectiveDuration, span)) {
                 if (isStopped()) return WholeTrack(null)
@@ -785,20 +1088,27 @@ internal class WholeTrackPipeline(
         val perceptionStarted = elapsedNow()
         var pendingVerifierSpec = verifierSpectrogram
         verifierSpectrogram = null
+        val perceptionInput = perceptionPcm ?: featureSamples
+            ?: return WholeTrack(empty(trackId, effectiveDuration, copy.provenance))
         val perception = runCatching {
-            measurePerception(
-                trackId, modelPcm ?: featureSamples,
-                if (modelPcm != null) MelSpectrogram.sampleRate.toInt() else audio.structRate.toInt(),
+            measurePerceptionInternal(
+                trackId, perceptionInput,
+                perceptionRate,
                 effectiveDuration, audibleEndSec, leading?.bpm ?: features.bpm,
                 leading?.beatConfidence ?: features.beatConfidence, leading?.beatsPerBar ?: 4,
                 fullGrid?.beats.orEmpty(), (baseHead?.beats.orEmpty() + baseTail?.beats.orEmpty()),
                 baseDownbeats, vocalPresence50fps, shouldAbort,
-                hasModelPcm = modelPcm != null,
+                hasModelPcm = hasModelPcmForPerception,
                 consumeVerifierSpectrogram = { pendingVerifierSpec.also { pendingVerifierSpec = null } },
+                modelPcm16 = pcm16,
+                modelPcm16Count = audio.pcm16Count,
+                modelPcm16Rate = audio.pcm16Rate.toInt(),
             )
         }.onFailure { Log.w(TAG, "Inline perception unavailable for $trackId", it) }.getOrNull()
         pendingVerifierSpec = null
         modelPcm = null
+        perceptionPcm = null
+        pcm16 = null
         timings.perceptionMs += elapsedNow() - perceptionStarted
         if (shouldAbort()) return WholeTrack(null, aborted = true)
         if (isStopped()) return WholeTrack(null)
@@ -810,10 +1120,12 @@ internal class WholeTrackPipeline(
         val bpm = perception?.bpm ?: leading?.bpm ?: features.bpm
         val wholeBeats = perception?.let { if (it.windowedSourceBeats == null) it.grid.beats else emptyList() }
             ?: fullGrid?.beats.orEmpty()
+        val phraseInput = phrasePcm ?: featureSamples
+            ?: return WholeTrack(empty(trackId, effectiveDuration, copy.provenance))
         val (structureMap, structWallMs) = buildPhraseMap(
             trackId = trackId,
-            featureSamples = featureSamples,
-            structRate = audio.structRate,
+            featureSamples = phraseInput,
+            structRate = phraseRate,
             bpm = bpm,
             inputFingerprint = copy.provenance.sourceHash ?: copy.key,
             effectiveDuration = effectiveDuration,
@@ -825,6 +1137,7 @@ internal class WholeTrackPipeline(
             heard = perception?.heard,
             beatsPerBar = leading?.beatsPerBar ?: 4,
         )
+        phrasePcm = null
 
         if (shouldAbort()) return WholeTrack(null, aborted = true)
         val (filteredMixOutCandidates, safeOutroStartTime, safeMixOutTime) =
@@ -896,7 +1209,7 @@ internal class WholeTrackPipeline(
             perBeatChroma = perception?.features?.chroma.orEmpty(),
             perBeatBassChroma = perception?.features?.bassChroma.orEmpty(),
             shortTermLufsCurve = perception?.features?.shortTermLufs ?: runCatching {
-                PerBeatFeatures.shortTermLufsCurve(featureSamples, audio.structRate.toInt())
+                PerBeatFeatures.shortTermLufsCurve(phraseInput, phraseRate.toInt())
             }.getOrDefault(emptyList()),
             loudSectionP90Lufs = perception?.features?.loudP90,
             phraseSpans = perception?.structure?.phraseSpans.orEmpty(),
@@ -1189,6 +1502,32 @@ internal class WholeTrackPipeline(
         shouldAbort: () -> Boolean,
         hasModelPcm: Boolean = false,
         consumeVerifierSpectrogram: (() -> MelSpectrogram.Spectrogram?)? = null,
+    ): InlinePerception? = measurePerceptionInternal(
+        trackId, pcm, rate, duration, audibleEnd, bpm, confidence, meter,
+        fullBeats, sideBeats, downbeats, vocals, shouldAbort,
+        hasModelPcm = hasModelPcm,
+        consumeVerifierSpectrogram = consumeVerifierSpectrogram,
+    )
+
+    private fun measurePerceptionInternal(
+        trackId: String,
+        pcm: FloatArray,
+        rate: Int,
+        duration: Double,
+        audibleEnd: Double,
+        bpm: Double,
+        confidence: Double,
+        meter: Int,
+        fullBeats: List<Double>,
+        sideBeats: List<Double>,
+        downbeats: List<Double>,
+        vocals: List<Float>,
+        shouldAbort: () -> Boolean,
+        hasModelPcm: Boolean = false,
+        consumeVerifierSpectrogram: (() -> MelSpectrogram.Spectrogram?)? = null,
+        modelPcm16: ShortArray? = null,
+        modelPcm16Count: Int = 0,
+        modelPcm16Rate: Int = 0,
     ): InlinePerception? {
         if (pcm.isEmpty() || rate < 8_000 || yieldOrStopped() || shouldAbort()) return null
         val durationMs = (duration * 1000.0).roundToLong()
@@ -1239,13 +1578,20 @@ internal class WholeTrackPipeline(
         val grid = SeamedBeats(features.beatsMs.map { it / 1000.0 }, features.downbeatsMs.map { it / 1000.0 },
             gridConf, beatsPerBar)
         // One answer to "where are the parts", read by the phrase spans below and by the song map.
-        // It needs every beat of the song and model-rate PCM, so head-and-tail and 11,025 Hz paths go without.
+        // It needs every beat of the song and 22,050 Hz PCM (float or streaming int16), so head-and-tail paths go without.
+        val has22kFloat = hasModelPcm && rate == MelSpectrogram.sampleRate.toInt()
+        val has22kPcm16 = modelPcm16 != null && modelPcm16Count > 0 && modelPcm16Rate == MelSpectrogram.sampleRate.toInt()
         val sectionsEligible = sectionModel != null && windowedSource == null &&
-            hasModelPcm && rate == MelSpectrogram.sampleRate.toInt() &&
+            (has22kFloat || has22kPcm16) &&
             features.beatsMs.distinct().size >= SectionCutter.MIN_BEATS && features.downbeatsMs.isNotEmpty()
         val heard = if (sectionsEligible) {
-            sectionModel?.analyze(pcm, rate, features.beatsMs, features.downbeatsMs,
-                beatsPerBar, (audibleEnd * 1000.0).roundToLong())
+            if (has22kFloat) {
+                sectionModel?.analyze(pcm, rate, features.beatsMs, features.downbeatsMs,
+                    beatsPerBar, (audibleEnd * 1000.0).roundToLong())
+            } else {
+                sectionModel?.analyzePcm16(modelPcm16!!, modelPcm16Count, modelPcm16Rate,
+                    features.beatsMs, features.downbeatsMs, beatsPerBar, (audibleEnd * 1000.0).roundToLong())
+            }
         } else {
             null
         }
@@ -1420,7 +1766,6 @@ internal class WholeTrackPipeline(
         const val MODEL_PRIMING_PADDING_SECONDS = 1.0
         const val HEAD_MODEL_WINDOWS = 2
         const val TAIL_MODEL_WINDOWS = 3
-        const val MIN_DECODED_FRACTION = 0.95
 
         /** How much earlier than its stated length a long file may end and still have been read to its end. */
         const val TAIL_END_SLACK_SECONDS = 5.0

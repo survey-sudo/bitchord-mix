@@ -188,4 +188,31 @@ Java_com_music_bitchord_playback_smart_NativeTrackDsp_nativeSectionFeatures(
   }
 }
 
+JNIEXPORT jfloatArray JNICALL
+Java_com_music_bitchord_playback_smart_NativeTrackDsp_nativeSectionFeaturesPcm16(
+    JNIEnv* env, jclass, jshortArray pcm, jint sample_count, jint rate, jlongArray beats_ms) {
+  if (!pcm) return nullptr;
+  jshort* raw = env->GetShortArrayElements(pcm, nullptr);
+  if (!raw) return nullptr;
+  try {
+    const jsize length = env->GetArrayLength(pcm);
+    const size_t count = static_cast<size_t>(
+        sample_count >= 0 && sample_count <= length ? sample_count : length);
+    const auto times = ReadTimes(env, beats_ms);
+    if (env->ExceptionCheck()) {
+      env->ReleaseShortArrayElements(pcm, raw, JNI_ABORT);
+      return nullptr;
+    }
+    std::vector<double> beats(times.size());
+    for (size_t i = 0; i < times.size(); ++i) beats[i] = static_cast<double>(times[i]) / 1000.0;
+    const auto features = bitchord::smart::SectionFeaturesInt16(
+        reinterpret_cast<const int16_t*>(raw), count, rate, beats);
+    env->ReleaseShortArrayElements(pcm, raw, JNI_ABORT);
+    return Floats(env, features);
+  } catch (const std::bad_alloc&) {
+    env->ReleaseShortArrayElements(pcm, raw, JNI_ABORT);
+    return nullptr;
+  }
+}
+
 }  // extern "C"

@@ -115,6 +115,15 @@ object NativeTrackDsp : StructureAnalyzer.FrameProvider, PerBeatFeatures.PcmBack
         return out.takeIf { beatsMs.isNotEmpty() && it.size.toLong() == beatsMs.size.toLong() * SectionModel.WIDTH }
     }
 
+    /** Streaming int16 overload for [sectionFeatures] (no 42 MiB 22.05 kHz float copy for 480 s tracks). */
+    fun sectionFeaturesPcm16(pcm: ShortArray, sampleCount: Int, rate: Int, beatsMs: List<Long>): FloatArray? {
+        if (!NativeAnalysisLibrary.available) return null
+        val count = sampleCount.coerceIn(0, pcm.size)
+        if (count <= 0) return null
+        val out = runCatching { nativeSectionFeaturesPcm16(pcm, count, rate, beatsMs.toLongArray()) }.getOrNull() ?: return null
+        return out.takeIf { beatsMs.isNotEmpty() && it.size.toLong() == beatsMs.size.toLong() * SectionModel.WIDTH }
+    }
+
     override fun chroma(pcm: FloatArray, rate: Int, beatsMs: List<Long>): List<FloatArray>? =
         chromaSplit(pcm, rate, beatsMs)?.first
 
@@ -143,6 +152,9 @@ object NativeTrackDsp : StructureAnalyzer.FrameProvider, PerBeatFeatures.PcmBack
         pcm: FloatArray, rate: Int, beatsMs: LongArray, downbeatsMs: LongArray, meter: Int, contiguous: Boolean,
     ): Array<Any?>?
     @JvmStatic private external fun nativeSectionFeatures(pcm: FloatArray, rate: Int, beatsMs: LongArray): FloatArray?
+    @JvmStatic private external fun nativeSectionFeaturesPcm16(
+        pcm: ShortArray, sampleCount: Int, rate: Int, beatsMs: LongArray,
+    ): FloatArray?
     @JvmStatic private external fun nativeChromaSplit(pcm: FloatArray, rate: Int, beatsMs: LongArray): Array<Any?>?
     @JvmStatic private external fun nativeBandFrames(
         pcm: FloatArray, rate: Int, size: Int, hop: Int, bandEdges: DoubleArray,

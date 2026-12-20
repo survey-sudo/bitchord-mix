@@ -61,15 +61,52 @@ object TrackFeatures {
      * declined the input. Callers treat that as "no evidence", which the
      * policy already degrades on.
      */
-    fun analyze(samples: FloatArray, durationSeconds: Double): Features? {
+    fun analyze(samples: FloatArray, durationSeconds: Double): Features? =
+        analyze(samples, durationSeconds, sampleRate)
+
+    /**
+     * Analyses [samples] at an explicit [sampleRate] (for example 22,050 Hz
+     * single-rate whole-track PCM). The two-argument overload above remains
+     * for the legacy 11,025 Hz callers.
+     */
+    fun analyze(samples: FloatArray, durationSeconds: Double, sampleRate: Double): Features? {
         if (!available || samples.isEmpty()) return null
         val json = runCatching { nativeAnalyze(samples, sampleRate, durationSeconds) }
             .onFailure { AnalysisLog.warn("Native analysis failed", it) }
             .getOrNull() ?: return null
-        return runCatching { parse(Json.parseToJsonElement(json).jsonObject) }
+        return parseJson(json)
+    }
+
+    /**
+     * Analyses signed 16-bit mono PCM directly in native code without a
+     * full-track Float32 conversion. At 480 s and 22,050 Hz the caller only
+     * holds its 20.19 MiB ShortArray.
+     */
+    fun analyzePcm16(samples: ShortArray, durationSeconds: Double, sampleRate: Double): Features? =
+        analyzePcm16(samples, durationSeconds, sampleRate, samples.size)
+
+    /**
+     * As [analyzePcm16] with an explicit valid-sample count for a capacity-sized
+     * ShortArray (for example the streaming decoder's preallocated output).
+     */
+    fun analyzePcm16(
+        samples: ShortArray,
+        durationSeconds: Double,
+        sampleRate: Double,
+        sampleCount: Int,
+    ): Features? {
+        if (!available || samples.isEmpty() || sampleCount <= 0) return null
+        val count = minOf(sampleCount, samples.size)
+        val json = runCatching { nativeAnalyzePcm16(samples, sampleRate, durationSeconds, count) }
+            .onFailure { AnalysisLog.warn("Native PCM16 analysis failed", it) }
+            .getOrNull() ?: return null
+        return parseJson(json)
+    }
+
+    private fun parseJson(json: String): Features? =
+        runCatching { parse(Json.parseToJsonElement(json).jsonObject) }
             .onFailure { AnalysisLog.warn("Could not parse analysis output", it) }
             .getOrNull()
-    }
 
     /**
      * Converts mono float PCM from [inputRate] to [sampleRate] (or any other
@@ -189,6 +226,13 @@ object TrackFeatures {
         samples: FloatArray,
         sampleRate: Double,
         duration: Double,
+    ): String
+
+    @JvmStatic private external fun nativeAnalyzePcm16(
+        samples: ShortArray,
+        sampleRate: Double,
+        duration: Double,
+        sampleCount: Int,
     ): String
 
     @JvmStatic private external fun nativeSampleRate(): Double

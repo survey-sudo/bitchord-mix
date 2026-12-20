@@ -39,6 +39,25 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 
+// Uniform read-only view over either Float32 PCM or signed int16 PCM. The
+// int16 view scales on the fly (1/32768) so no full-track float copy is ever
+// materialized for streaming analysis.
+struct FloatPcmView {
+  const float* data = nullptr;
+  size_t count = 0;
+  size_t size() const { return count; }
+  float operator[](size_t index) const { return data[index]; }
+};
+
+struct Int16PcmView {
+  const int16_t* data = nullptr;
+  size_t count = 0;
+  size_t size() const { return count; }
+  float operator[](size_t index) const {
+    return static_cast<float>(data[index]) * (1.0f / 32768.0f);
+  }
+};
+
 struct EnvelopeResult {
   double window_seconds = 0.25;
   double noise_floor = 0;
@@ -58,19 +77,19 @@ double ToDb(double value) {
   return value > 1e-9 ? 20.0 * std::log10(value) : -70.0;
 }
 
-double IntegratedLufs(const std::vector<float>& samples, double sample_rate) {
-  if (samples.empty() || !std::isfinite(sample_rate) || sample_rate <= 0.0) return -70.0;
+// ITU-R BS.1770-4 K-weighted gated integrated loudness in O(1) streaming RAM:
+// the pre-filter and RLB filter run sample-by-sample and only squared energy is
+// accumulated, never a full-track weighted vector. For the standard rates where
+// block_size == 4 * hop (48k, 44.1k, 22.05k) a tiny four-sub-block sliding
+// window emits the 400 ms mean-square blocks; the 11.025 kHz case (where
+// llround(0.1 * sr) is 1103 but llround(0.4 * sr) is 4410) uses an equivalent
+// block_size ring so the emitted blocks match the whole-track reference.
+template <typename Samples>
+double IntegratedLufs(const Samples& samples, double sample_rate) {
+  if (samples.size() == 0 || !std::isfinite(sample_rate) || sample_rate <= 0.0) return -70.0;
 
   auto pre_filter = dsp::MakeKWeightingPreFilter(sample_rate);
   auto rlb_filter = dsp::MakeKWeightingRlbFilter(sample_rate);
-  std::vector<double> weighted(samples.size());
-  for (size_t index = 0; index < samples.size(); ++index) {
-    const double input = std::isfinite(samples[index])
-      ? static_cast<double>(samples[index])
-      : 0.0;
-    weighted[index] = rlb_filter.Process(pre_filter.Process(input));
-  }
-
   const size_t block_size = std::max<size_t>(
     1,
     static_cast<size_t>(std::llround(0.400 * sample_rate)));
@@ -78,21 +97,61 @@ double IntegratedLufs(const std::vector<float>& samples, double sample_rate) {
     1,
     static_cast<size_t>(std::llround(0.100 * sample_rate)));
   std::vector<double> mean_squares;
-  const auto add_block = [&weighted, &mean_squares](size_t start, size_t end) {
-    double square_sum = 0.0;
-    for (size_t index = start; index < end; ++index) {
-      square_sum += weighted[index] * weighted[index];
-    }
-    const double mean_square = square_sum / std::max<size_t>(1, end - start);
+  mean_squares.reserve(samples.size() / hop + 1);
+  const auto push_block = [&mean_squares](double square_sum, size_t length) {
+    const double mean_square = square_sum / std::max<size_t>(1, length);
     if (mean_square > 0.0 && std::isfinite(mean_square)) {
       mean_squares.push_back(mean_square);
     }
   };
+  const auto filter_sample = [&pre_filter, &rlb_filter](const Samples& source, size_t index) {
+    const float sample = source[index];
+    const double input = std::isfinite(sample) ? static_cast<double>(sample) : 0.0;
+    return rlb_filter.Process(pre_filter.Process(input));
+  };
+
   if (samples.size() < block_size) {
-    add_block(0, samples.size());
+    double square_sum = 0.0;
+    for (size_t index = 0; index < samples.size(); ++index) {
+      const double weighted = filter_sample(samples, index);
+      square_sum += weighted * weighted;
+    }
+    push_block(square_sum, samples.size());
+  } else if (block_size == 4 * hop) {
+    std::array<double, 4> sub_squares{};
+    size_t completed_subblocks = 0;
+    size_t sub_index = 0;
+    double sub_sum = 0.0;
+    for (size_t index = 0; index < samples.size(); ++index) {
+      const double weighted = filter_sample(samples, index);
+      sub_sum += weighted * weighted;
+      if (++sub_index == hop) {
+        sub_squares[completed_subblocks % 4] = sub_sum;
+        ++completed_subblocks;
+        sub_index = 0;
+        sub_sum = 0.0;
+        if (completed_subblocks >= 4) {
+          const double block_sum =
+            sub_squares[0] + sub_squares[1] + sub_squares[2] + sub_squares[3];
+          push_block(block_sum, block_size);
+        }
+      }
+    }
   } else {
-    for (size_t start = 0; start + block_size <= samples.size(); start += hop) {
-      add_block(start, start + block_size);
+    std::vector<double> ring(block_size, 0.0);
+    double running_sum = 0.0;
+    size_t position = 0;
+    for (size_t index = 0; index < samples.size(); ++index) {
+      const double weighted = filter_sample(samples, index);
+      const double square = weighted * weighted;
+      if (index >= block_size) running_sum -= ring[position];
+      ring[position] = square;
+      running_sum += square;
+      position = (position + 1 == block_size) ? 0 : position + 1;
+      if (index + 1 >= block_size) {
+        const size_t start = index + 1 - block_size;
+        if (start % hop == 0) push_block(running_sum, block_size);
+      }
     }
   }
 
@@ -199,8 +258,9 @@ void Fft(std::vector<std::complex<double>>& values) {
 // Builds nominal 250 ms RMS windows. Percentile-derived reference/noise levels
 // adapt absolute gates to the track; sustained activity locates the audible opening,
 // while a separate quiet-tail pass distinguishes content end from file duration.
+template <typename Samples>
 EnvelopeResult AnalyzeEnvelope(
-  const std::vector<float>& samples,
+  const Samples& samples,
   double sample_rate,
   double duration
 ) {
@@ -271,7 +331,8 @@ EnvelopeResult AnalyzeEnvelope(
 // A pickup is an onset before the first structural downbeat, not merely
 // audible_start (which is deliberately padded and only has 250 ms resolution).
 // -1 is the numeric JNI sentinel for absent; confidence remains zero.
-void DetectPickup(const std::vector<float>& samples, double sample_rate,
+template <typename Samples>
+void DetectPickup(const Samples& samples, double sample_rate,
                   const EnvelopeResult& envelope, AnalysisResult& result) {
   result.pickup_time = -1.0;
   result.pickup_confidence = 0.0;
@@ -319,8 +380,9 @@ void DetectPickup(const std::vector<float>& samples, double sample_rate,
 
 // Finds a late internal silence bordered by resumed audio, then backtracks to
 // its energy cliff. Terminal silence remains the envelope's content-end cue.
+template <typename Samples>
 double FindMixOutTime(
-  const std::vector<float>& samples,
+  const Samples& samples,
   double sample_rate,
   double duration,
   const EnvelopeResult& envelope
@@ -431,8 +493,9 @@ double VocalProbabilityFrom(double low, double vocal, double high, double flatne
 // makes vocal activity a curve rather than a single number for the whole
 // track. A transition needs to know whether a voice is present *at the
 // overlap*, not whether the track has singing in it somewhere.
+template <typename Samples>
 void AnalyzeKeyAndTimbre(
-  const std::vector<float>& samples,
+  const Samples& samples,
   double sample_rate,
   double start_time,
   double end_time,
@@ -812,24 +875,361 @@ void BuildStructure(const EnvelopeResult& envelope, AnalysisResult& result) {
   result.mix_out_candidates = std::move(mix_outs);
 }
 
-}  // namespace
+// ---------------------------------------------------------------------------
+// Streaming-PCM tempo analysis.
+//
+// `tempo_analysis.cpp` owns the canonical AnalyzeTempo(const vector<float>&)
+// entry point (compiled separately and used by the float path). The int16
+// streaming path cannot hand it a full-track float vector without breaking
+// the O(1)-transient-RAM contract, so the same algorithm is reproduced here
+// over the uniform Samples view. Keep the constants and scoring identical so
+// AnalyzeAudio and AnalyzeAudioInt16 agree on tempo, beats and downbeats.
+// ---------------------------------------------------------------------------
+constexpr double kStreamingMaxEnvelopeSeconds = 1200.0;
+constexpr double kStreamingMaxTempoSearchSeconds = 180.0;
+constexpr double kStreamingLowBandHz = 150.0;
 
-// Orchestrates independent envelope, tempo, level, spectral, and structure
-// stages. Every temporary and returned allocation is owned by this call.
-AnalysisResult AnalyzeAudio(
-  const std::vector<float>& samples,
+struct StreamingOnsetEnvelopes {
+  std::vector<double> full;
+  std::vector<double> low;
+};
+
+void StreamingNormalizeEnvelope(std::vector<double>& envelope, double frames_per_second) {
+  if (envelope.empty()) return;
+  const size_t radius = std::max<size_t>(2, static_cast<size_t>(frames_per_second * 0.35));
+  std::vector<double> prefix(envelope.size() + 1, 0);
+  for (size_t index = 0; index < envelope.size(); ++index) {
+    prefix[index + 1] = prefix[index] + envelope[index];
+  }
+  for (size_t index = 0; index < envelope.size(); ++index) {
+    const size_t left = index > radius ? index - radius : 0;
+    const size_t right = std::min(envelope.size(), index + radius + 1);
+    const double local_mean = (prefix[right] - prefix[left]) / std::max<size_t>(1, right - left);
+    envelope[index] = std::max(0.0, envelope[index] - local_mean * 1.08);
+  }
+
+  const double peak = *std::max_element(envelope.begin(), envelope.end());
+  if (peak > 0) {
+    for (double& value : envelope) value = std::sqrt(value / peak);
+  }
+}
+
+template <typename Samples>
+StreamingOnsetEnvelopes StreamingOnsetEnvelope(
+  const Samples& samples,
   double sample_rate,
-  double supplied_duration
+  size_t frame_size,
+  size_t hop_size
+) {
+  StreamingOnsetEnvelopes result;
+  const size_t maximum_samples = std::min(
+    samples.size(),
+    static_cast<size_t>(sample_rate * kStreamingMaxEnvelopeSeconds)
+  );
+  if (maximum_samples < frame_size) return result;
+
+  const size_t frame_count = 1 + (maximum_samples - frame_size) / hop_size;
+  const size_t low_band_bins = std::min<size_t>(
+    frame_size / 2,
+    std::max<size_t>(2, static_cast<size_t>(kStreamingLowBandHz * frame_size / sample_rate))
+  );
+  result.full.assign(frame_count, 0);
+  result.low.assign(frame_count, 0);
+  std::vector<double> previous(frame_size / 2, 0);
+  std::vector<std::complex<double>> spectrum(frame_size);
+  std::vector<double> window(frame_size);
+  for (size_t index = 0; index < frame_size; ++index) {
+    window[index] = 0.5 - 0.5 * std::cos(2.0 * kPi * index / (frame_size - 1));
+  }
+
+  for (size_t frame = 0; frame < frame_count; ++frame) {
+    const size_t start = frame * hop_size;
+    for (size_t index = 0; index < frame_size; ++index) {
+      spectrum[index] = std::complex<double>(samples[start + index] * window[index], 0);
+    }
+    Fft(spectrum);
+
+    double flux = 0;
+    double low_flux = 0;
+    for (size_t bin = 1; bin < frame_size / 2; ++bin) {
+      const double magnitude = std::log1p(std::abs(spectrum[bin]));
+      const double rise = std::max(0.0, magnitude - previous[bin]);
+      flux += rise;
+      if (bin < low_band_bins) low_flux += rise;
+      previous[bin] = magnitude;
+    }
+    result.full[frame] = flux;
+    result.low[frame] = low_flux;
+  }
+
+  const double frames_per_second = sample_rate / hop_size;
+  StreamingNormalizeEnvelope(result.full, frames_per_second);
+  StreamingNormalizeEnvelope(result.low, frames_per_second);
+  return result;
+}
+
+double StreamingCorrelation(const std::vector<double>& values, int lag, size_t limit) {
+  const size_t length = std::min(limit, values.size());
+  if (lag <= 0 || static_cast<size_t>(lag) >= length) return 0;
+  double cross = 0;
+  double left_energy = 0;
+  double right_energy = 0;
+  for (size_t index = lag; index < length; ++index) {
+    const double left = values[index];
+    const double right = values[index - lag];
+    cross += left * right;
+    left_energy += left * left;
+    right_energy += right * right;
+  }
+  return cross / std::sqrt(std::max(1e-12, left_energy * right_energy));
+}
+
+double StreamingSampleEnvelope(const std::vector<double>& values, double position) {
+  if (position < 0 || position >= values.size() - 1) return 0;
+  const size_t left = static_cast<size_t>(position);
+  const double fraction = position - left;
+  return values[left] * (1.0 - fraction) + values[left + 1] * fraction;
+}
+
+double StreamingMetricalPrior(double bpm) {
+  if (!(bpm > 0)) return 0;
+  const double octaves = std::log2(bpm / 120.0) / 0.7;
+  return std::exp(-0.5 * octaves * octaves);
+}
+
+template <typename Samples>
+TempoResult AnalyzeTempoFromView(
+  const Samples& samples,
+  double sample_rate,
+  double duration,
+  double audible_start
+) {
+  TempoResult result;
+  constexpr size_t frame_size = 512;
+  constexpr size_t hop_size = 128;
+  const auto envelopes = StreamingOnsetEnvelope(samples, sample_rate, frame_size, hop_size);
+  const auto& envelope = envelopes.full;
+  if (envelope.size() < 64) return result;
+
+  const double frames_per_second = sample_rate / hop_size;
+  const size_t search_limit = std::min(
+    envelope.size(),
+    static_cast<size_t>(frames_per_second * kStreamingMaxTempoSearchSeconds)
+  );
+  const int minimum_lag = std::max(2, static_cast<int>(std::floor(frames_per_second * 60.0 / 200.0)));
+  const int maximum_lag = static_cast<int>(std::ceil(frames_per_second * 60.0 / 70.0));
+  std::vector<double> scores(maximum_lag + 1, 0);
+  int best_lag = minimum_lag;
+  for (int lag = minimum_lag; lag <= maximum_lag; ++lag) {
+    const double bpm = frames_per_second * 60.0 / lag;
+    const double tempo_prior = std::exp(-std::pow((bpm - 118.0) / 75.0, 2.0));
+    scores[lag] = StreamingCorrelation(envelope, lag, search_limit) +
+      0.42 * StreamingCorrelation(envelope, lag * 2, search_limit) +
+      0.08 * tempo_prior;
+    if (scores[lag] > scores[best_lag]) best_lag = lag;
+  }
+
+  {
+    double best_metrical = -1;
+    int metrical_lag = best_lag;
+    for (const double ratio : {0.5, 1.0, 2.0}) {
+      const int candidate = static_cast<int>(std::lround(best_lag * ratio));
+      if (candidate < minimum_lag || candidate > maximum_lag) continue;
+      const double bpm = frames_per_second * 60.0 / candidate;
+      const double score =
+        StreamingCorrelation(envelope, candidate, search_limit) * StreamingMetricalPrior(bpm);
+      if (score > best_metrical) {
+        best_metrical = score;
+        metrical_lag = candidate;
+      }
+    }
+    best_lag = metrical_lag;
+  }
+
+  double refined_lag = best_lag;
+  if (best_lag > minimum_lag && best_lag < maximum_lag) {
+    const double left = StreamingCorrelation(envelope, best_lag - 1, search_limit);
+    const double center = StreamingCorrelation(envelope, best_lag, search_limit);
+    const double right = StreamingCorrelation(envelope, best_lag + 1, search_limit);
+    const double denominator = left - 2.0 * center + right;
+    if (std::abs(denominator) > 1e-9) {
+      refined_lag += Clamp(0.5 * (left - right) / denominator, -0.5, 0.5);
+    }
+  }
+
+  const auto estimate_phase = [&](double lag, size_t limit) {
+    const int phase_count = std::max(1, static_cast<int>(std::round(lag)));
+    const double end = static_cast<double>(std::min(limit, envelope.size()));
+    double best_score = -1;
+    int best = 0;
+    for (int phase = 0; phase < phase_count; ++phase) {
+      double score = 0;
+      int count = 0;
+      for (double position = phase; position < end; position += lag) {
+        score += StreamingSampleEnvelope(envelope, position);
+        ++count;
+      }
+      score /= std::max(1, count);
+      if (score > best_score) {
+        best_score = score;
+        best = phase;
+      }
+    }
+    return std::pair<int, double>{best, best_score};
+  };
+
+  constexpr double kPhaseSearchSeconds = 30.0;
+  auto [best_phase, best_phase_score] = estimate_phase(
+    refined_lag,
+    static_cast<size_t>(frames_per_second * kPhaseSearchSeconds)
+  );
+
+  const auto anchor_first_beat = [&](int phase, double lag) {
+    const double interval_seconds = lag / frames_per_second;
+    double first = phase / frames_per_second;
+    while (first + interval_seconds < audible_start - 0.15) first += interval_seconds;
+    while (first > audible_start + interval_seconds) first -= interval_seconds;
+    result.first_beat = std::max(0.0, first);
+  };
+  anchor_first_beat(best_phase, refined_lag);
+
+  const double envelope_end = static_cast<double>(envelope.size()) - 1;
+  const double last_frame = duration * frames_per_second;
+
+  struct TrackedGrid {
+    std::vector<double> beats;
+    std::vector<double> intervals;
+  };
+
+  const auto track = [&](double start_lag) {
+    TrackedGrid grid;
+    const double search_radius = start_lag * 0.25;
+    constexpr double kPhaseGain = 0.20;
+    constexpr double kIntervalGain = 0.01;
+    const double max_interval_drift = start_lag * 0.03;
+
+    double position = result.first_beat * frames_per_second;
+    double interval = start_lag;
+
+    while (position <= last_frame + 1e-6) {
+      grid.beats.push_back(std::max(0.0, position));
+      const double predicted = position + interval;
+      if (predicted > last_frame + 1e-6) break;
+
+      if (predicted + search_radius < envelope_end) {
+        double best_value = -1;
+        double best_offset = 0;
+        const int low = static_cast<int>(std::floor(predicted - search_radius));
+        const int high = static_cast<int>(std::ceil(predicted + search_radius));
+        for (int frame = std::max(0, low);
+             frame <= high && frame < static_cast<int>(envelope.size()); ++frame) {
+          if (envelope[frame] > best_value) {
+            best_value = envelope[frame];
+            best_offset = frame;
+          }
+        }
+        if (best_value > 0.15) {
+          const auto index = static_cast<size_t>(best_offset);
+          if (index > 0 && index + 1 < envelope.size()) {
+            const double left = envelope[index - 1];
+            const double center = envelope[index];
+            const double right = envelope[index + 1];
+            const double denominator = left - 2.0 * center + right;
+            if (std::abs(denominator) > 1e-9) {
+              best_offset += Clamp(0.5 * (left - right) / denominator, -0.5, 0.5);
+            }
+          }
+          const double error = best_offset - predicted;
+          position = predicted + kPhaseGain * error;
+          interval = Clamp(
+            interval + kIntervalGain * error,
+            start_lag - max_interval_drift,
+            start_lag + max_interval_drift
+          );
+          grid.intervals.push_back(interval);
+          continue;
+        }
+      }
+      position = predicted;
+    }
+    return grid;
+  };
+
+  const auto learning = track(refined_lag);
+  auto grid = learning;
+  if (learning.intervals.size() >= 8) {
+    auto sorted = learning.intervals;
+    std::nth_element(sorted.begin(), sorted.begin() + sorted.size() / 2, sorted.end());
+    const double locked = sorted[sorted.size() / 2];
+    if (locked > 0) refined_lag = locked;
+    const auto relocked = estimate_phase(refined_lag, envelope.size());
+    best_phase = relocked.first;
+    best_phase_score = relocked.second;
+    anchor_first_beat(best_phase, refined_lag);
+    grid = track(refined_lag);
+  }
+  result.beats.reserve(grid.beats.size());
+  for (const double frame : grid.beats) result.beats.push_back(frame / frames_per_second);
+  result.bpm = frames_per_second * 60.0 / refined_lag;
+  result.beat_interval = 60.0 / result.bpm;
+
+  int downbeat_offset = 0;
+  double downbeat_score = -1;
+  for (int offset = 0; offset < 4; ++offset) {
+    double low_score = 0;
+    double full_score = 0;
+    int count = 0;
+    for (size_t beat = offset; beat < result.beats.size() && beat < 256; beat += 4) {
+      const double position_frames = result.beats[beat] * frames_per_second;
+      low_score += StreamingSampleEnvelope(envelopes.low, position_frames);
+      full_score += StreamingSampleEnvelope(envelope, position_frames);
+      ++count;
+    }
+    const double score = (low_score + 0.4 * full_score) / std::max(1, count);
+    if (score > downbeat_score) {
+      downbeat_score = score;
+      downbeat_offset = offset;
+    }
+  }
+  for (size_t beat = downbeat_offset; beat < result.beats.size(); beat += 4) {
+    result.downbeats.push_back(result.beats[beat]);
+  }
+
+  const double frame_centre_seconds = frame_size / (2.0 * sample_rate);
+  result.first_beat += frame_centre_seconds;
+  for (double& beat : result.beats) beat += frame_centre_seconds;
+  for (double& beat : result.downbeats) beat += frame_centre_seconds;
+
+  double runner_up = 0;
+  for (int lag = minimum_lag; lag <= maximum_lag; ++lag) {
+    if (std::abs(lag - best_lag) > 2) runner_up = std::max(runner_up, scores[lag]);
+  }
+  const double separation = (scores[best_lag] - runner_up) / std::max(0.05, scores[best_lag]);
+  result.confidence = Clamp(
+    0.35 * scores[best_lag] + 0.35 * best_phase_score + 0.3 * std::max(0.0, separation),
+    0.0,
+    1.0
+  );
+  if (!std::isfinite(result.bpm) || result.bpm < 60 || result.bpm > 220) return TempoResult{};
+  return result;
+}
+
+template <typename Samples, typename TempoAnalyzer>
+AnalysisResult AnalyzeAudioCore(
+  const Samples& samples,
+  double sample_rate,
+  double supplied_duration,
+  TempoAnalyzer&& analyze_tempo
 ) {
   AnalysisResult result;
   result.duration = supplied_duration > 0 ? supplied_duration : samples.size() / sample_rate;
-  if (samples.empty() || sample_rate < 1000 || result.duration <= 0) return result;
+  if (samples.size() == 0 || sample_rate < 1000 || result.duration <= 0) return result;
   const auto envelope = AnalyzeEnvelope(samples, sample_rate, result.duration);
   result.audible_start_time = envelope.audible_start;
   result.content_end_time = envelope.content_end;
   result.mix_out_time = FindMixOutTime(samples, sample_rate, result.duration, envelope);
 
-  const auto tempo = AnalyzeTempo(samples, sample_rate, result.duration, envelope.audible_start);
+  const auto tempo = analyze_tempo(samples, sample_rate, result.duration, envelope.audible_start);
   result.bpm = tempo.bpm;
   result.beat_interval = tempo.beat_interval;
   result.first_beat = tempo.first_beat;
@@ -852,8 +1252,6 @@ AnalysisResult AnalyzeAudio(
     70
   );
 
-  // Downsample to at most 240 points and scale against the track reference;
-  // values may exceed unity for loud passages but are capped at 1.5.
   const size_t curve_stride = std::max<size_t>(1, (envelope.levels.size() + 239) / 240);
   for (size_t index = 0; index < envelope.levels.size(); index += curve_stride) {
     const double time = index * envelope.window_seconds;
@@ -873,10 +1271,6 @@ AnalysisResult AnalyzeAudio(
     low_frames,
     vocal_frames
   );
-  // Low-band frames come from actual FFT energy below 250 Hz. Resample them onto the compact
-  // envelope grid so the mobile planner can compare the same track-relative timestamps without
-  // storing another high-resolution curve. Silence remains zero rather than borrowing the nearest
-  // active spectral frame.
   std::vector<double> low_values;
   low_values.reserve(low_frames.size());
   for (const EnergyPoint& frame : low_frames) low_values.push_back(frame.energy);
@@ -893,11 +1287,6 @@ AnalysisResult AnalyzeAudio(
       : Clamp(low_frames[low_cursor].energy / low_reference, 0, 1.5);
     result.low_energy_curve.push_back({point.time, energy});
   }
-  // The mask stays parallel to energy_curve -- callers index the two together --
-  // so the analysis frames are resampled onto that grid rather than shipped on
-  // their own. Frames are ~0.65s apart and the curve is ~1s, so nearest-frame
-  // is close enough; silence keeps the loudness gate so a quiet passage cannot
-  // read as singing on spectral shape alone.
   size_t frame_cursor = 0;
   for (const EnergyPoint& point : result.energy_curve) {
     while (frame_cursor + 1 < vocal_frames.size() &&
@@ -914,6 +1303,43 @@ AnalysisResult AnalyzeAudio(
   }
   BuildStructure(envelope, result);
   return result;
+}
+
+}  // namespace
+
+// Orchestrates independent envelope, tempo, level, spectral, and structure
+// stages. Every temporary and returned allocation is owned by this call.
+AnalysisResult AnalyzeAudio(
+  const std::vector<float>& samples,
+  double sample_rate,
+  double supplied_duration
+) {
+  const FloatPcmView view{samples.data(), samples.size()};
+  return AnalyzeAudioCore(
+    view,
+    sample_rate,
+    supplied_duration,
+    [&samples](const FloatPcmView&, double rate, double duration, double audible_start) {
+      return AnalyzeTempo(samples, rate, duration, audible_start);
+    }
+  );
+}
+
+AnalysisResult AnalyzeAudioInt16(
+  const int16_t* samples,
+  size_t count,
+  double sample_rate,
+  double supplied_duration
+) {
+  const Int16PcmView view{samples, samples ? count : 0};
+  return AnalyzeAudioCore(
+    view,
+    sample_rate,
+    supplied_duration,
+    [](const Int16PcmView& source, double rate, double duration, double audible_start) {
+      return AnalyzeTempoFromView(source, rate, duration, audible_start);
+    }
+  );
 }
 
 }  // namespace bitchord::smart

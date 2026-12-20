@@ -25,12 +25,13 @@
 
 // Offline whole-track analysis: envelope, transition, tempo, key, spectral,
 // and structure features, entirely DSP -- no ML model. `samples` is
-// contiguous, non-interleaved mono Float32 PCM. Callers normally supply
-// finite normalized amplitudes in [-1, 1], normally at 11,025 Hz, and a
-// duration in seconds equal to samples.size() / sample_rate. The
-// implementation guards empty/very-low-rate input, but the JNI bridge owns
-// stricter validation; it does not scan every sample or reconcile
-// inconsistent duration metadata.
+// contiguous, non-interleaved mono PCM: Float32 for AnalyzeAudio, or signed
+// 16-bit PCM for AnalyzeAudioInt16 (converted on the fly without a full-track
+// Float32 copy). Callers normally supply finite normalized amplitudes in
+// [-1, 1], normally at 11,025 Hz or 22,050 Hz, and a duration in seconds
+// equal to the sample count / sample_rate. The implementation guards
+// empty/very-low-rate input, but the JNI bridge owns stricter validation; it
+// does not scan every sample or reconcile inconsistent duration metadata.
 //
 // Calls borrow the input vector only until they return and produce results
 // that own all vector/string storage. Analysis is reentrant because every
@@ -40,6 +41,8 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -134,6 +137,21 @@ struct AnalysisResult {
  */
 AnalysisResult AnalyzeAudio(
   const std::vector<float>& samples,
+  double sample_rate,
+  double supplied_duration
+);
+
+/**
+ * Streaming-int16 variant of AnalyzeAudio: reads `count` signed 16-bit mono
+ * samples in [-32768, 32767] (scaled by 1/32768) directly, converting only
+ * small FFT/envelope frames on the fly. Never allocates a full-track float
+ * copy, so a 480 s track at 22,050 Hz only needs its 20.19 MiB int16 buffer.
+ * The caller retains ownership of `samples`, which is borrowed only until
+ * this function returns.
+ */
+AnalysisResult AnalyzeAudioInt16(
+  const int16_t* samples,
+  size_t count,
   double sample_rate,
   double supplied_duration
 );
