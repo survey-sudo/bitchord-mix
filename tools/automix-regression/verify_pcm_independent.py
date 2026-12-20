@@ -724,7 +724,10 @@ def verify_transition(
     if peak_info["non_finite_count"] > 0:
         reasons.append("NON_FINITE_PCM")
 
-    env = _rolling_rms_envelope(tr_mono, sr, win_ms=400.0, hop_ms=50.0)
+    # Measure energy dip/spike across the actual overlap + 0.5 s handover landing window
+    # (never blaming the transition for breakdowns 15+ s later inside unmodified solo track B).
+    overlap_eval_frames = min(tr_frames, max(1, int(round((release_sec + 0.5) * sr))))
+    env = _rolling_rms_envelope(tr_mono[:overlap_eval_frames], sr, win_ms=400.0, hop_ms=50.0)
 
     max_lag_frames = int(round(tol["search_window_ms"] * sr / 1000.0))
 
@@ -781,6 +784,55 @@ def verify_transition(
         ambiguous_reasons.append("SILENT_TRANSITION_OPENING")
 
     # 3. Audible overlap & takeover presence via 2x2 least-squares deck decomposition.
+    def _is_stretched(deck_geom: Dict[str, Any], t0: float, t1: float, fallback_start: float) -> bool:
+        kf = deck_geom.get("knotFrames")
+        kp = deck_geom.get("knotPositions")
+        if not (isinstance(kf, list) and isinstance(kp, list) and len(kf) >= 2 and len(kf) == len(kp)):
+            return False
+        dt = max(1e-3, t1 - t0)
+        ds = _interp_deck_sec(deck_geom, t1, fallback_start, sr) - _interp_deck_sec(deck_geom, t0, fallback_start, sr)
+        return abs((ds / dt) - 1.0) > 1e-3
+
+    def _warped_envelope_b_presence(t_start_sec: float, t_end_sec: float) -> Dict[str, float]:
+        """Rate-warped 20 ms RMS envelope decomposition for pitch-preserving time-stretched overlaps."""
+        hop = max(1, int(round(0.02 * sr)))
+        win = max(hop, int(round(0.04 * sr)))
+        s0 = max(0, min(tr_frames, int(round(t_start_sec * sr))))
+        s1 = max(s0, min(tr_frames, int(round(t_end_sec * sr))))
+        if s1 - s0 < win * 4:
+            return {"b_gain_db": -120.0, "env_corr_b": 0.0}
+        e_mix: List[float] = []
+        e_a: List[float] = []
+        e_b: List[float] = []
+        pos = s0
+        while pos + win <= s1:
+            t_mid = (pos + 0.5 * win) / float(sr)
+            a_pos = int(round(_interp_deck_sec(out_geom, t_mid, out_start_sec, sr) * sr)) - win // 2
+            b_pos = int(round(_interp_deck_sec(in_geom, t_mid, in_start_sec, sr) * sr)) - win // 2
+            e_mix.append(_rms(tr_mono[pos : pos + win]))
+            e_a.append(_rms(_slice_zero_padded(out_mono, a_pos, win)))
+            e_b.append(_rms(_slice_zero_padded(in_mono, b_pos, win)))
+            pos += hop
+        if len(e_mix) < 4:
+            return {"b_gain_db": -120.0, "env_corr_b": 0.0}
+        # Center envelopes for correlation and solve 2x2 least squares on power envelopes (E^2)
+        p_mix = [v * v for v in e_mix]
+        p_a = [v * v for v in e_a]
+        p_b = [v * v for v in e_b]
+        dec_p = _decompose_two_decks(p_mix, p_a, p_b)
+        g_b_amp = math.sqrt(max(0.0, dec_p["g_b"]))
+        # Residual mix envelope after removing deck A's fitted power contribution
+        g_a_pow = max(0.0, dec_p["g_a"])
+        res_b = [math.sqrt(max(0.0, pm - g_a_pow * pa)) for pm, pa in zip(p_mix, p_a)]
+        # Mean-subtracted Pearson correlation between residual envelope and warped deck B envelope
+        m_r = sum(res_b) / len(res_b)
+        m_b = sum(e_b) / len(e_b)
+        env_corr = _norm_corr_direct([x - m_r for x in res_b], [x - m_b for x in e_b])
+        return {
+            "b_gain_db": round(_db(g_b_amp), 3),
+            "env_corr_b": round(env_corr, 6),
+        }
+
     def _window_metrics(t_start_sec: float, t_end_sec: float) -> Dict[str, float]:
         s0 = max(0, min(tr_frames, int(round(t_start_sec * sr))))
         s1 = max(s0, min(tr_frames, int(round(t_end_sec * sr))))
@@ -817,6 +869,16 @@ def verify_transition(
     pre_h_start = max(0.0, min(release_sec * 0.65, tr_dur_sec - 0.1))
     pre_h_end = max(pre_h_start + 0.05, min(release_sec * 0.98, tr_dur_sec))
     pre_handover = _window_metrics(pre_h_start, pre_h_end)
+    if (
+        pre_handover["b_gain_db"] < tol["min_b_gain_before_handover_db"]
+        and (_is_stretched(in_geom, pre_h_start, pre_h_end, in_start_sec)
+             or _is_stretched(out_geom, pre_h_start, pre_h_end, out_start_sec))
+    ):
+        warped = _warped_envelope_b_presence(pre_h_start, pre_h_end)
+        if warped["env_corr_b"] >= 0.30 and warped["b_gain_db"] > pre_handover["b_gain_db"]:
+            pre_handover["b_gain_db"] = warped["b_gain_db"]
+            pre_handover["b_contrib_db"] = round(warped["b_gain_db"] + _db(_rms(tr_mono[int(pre_h_start * sr):int(pre_h_end * sr)])), 3)
+            pre_handover["stretched_env_corr_b"] = warped["env_corr_b"]
 
     post_release_sec = tr_dur_sec - release_sec
     if post_release_sec >= 0.25:

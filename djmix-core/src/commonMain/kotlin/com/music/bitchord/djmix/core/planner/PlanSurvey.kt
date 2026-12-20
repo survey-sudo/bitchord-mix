@@ -46,7 +46,15 @@ object PlanSurvey {
             Row(move?.craft?.move?.name ?: move?.technique?.name ?: plan.recipeId, plan.recipeId, score.total, score.fit, score.parts + geometry,
                 plan.frozenExitMs, plan.frozenEntryMs, plan.overlapDurationMs)
         }
-        return Result(rows, generated.candidates.size,
-            if (rows.isEmpty()) (generated.refusalDetail ?: trace.detail(request)) else null, stats.evaluatedPlacements)
+        val refusal = if (rows.isEmpty()) {
+            val detail = generated.refusalDetail ?: trace.detail(request)
+            val reason = generated.refusalReason?.name
+            when {
+                reason != null && !detail.isNullOrBlank() -> "$reason:$detail"
+                reason != null -> reason
+                else -> detail
+            }
+        } else null
+        return Result(rows, generated.candidates.size, refusal, stats.evaluatedPlacements)
     }
 }

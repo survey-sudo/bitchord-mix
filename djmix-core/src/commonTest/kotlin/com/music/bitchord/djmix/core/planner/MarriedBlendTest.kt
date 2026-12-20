@@ -21,6 +21,7 @@ import com.music.bitchord.djmix.core.contracts.PhraseBoundaryV3
 import com.music.bitchord.djmix.core.contracts.SectionType
 import com.music.bitchord.djmix.core.contracts.SongStructureV3
 import com.music.bitchord.djmix.core.contracts.StructureSectionV3
+import com.music.bitchord.djmix.core.contracts.TimeRangeMs
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import kotlin.math.abs
@@ -115,6 +116,20 @@ class MarriedBlendTest {
         assertTrue(craft.isEightBarStart(landings.first().bar))
         val payoff = craft.copy(payoff = craft.payoff.mapIndexed { i, _ -> if (i == 22) .8f else 0f })
         assertEquals(22, CraftAnchors.incoming(withCraft.copy(craft = payoff), 8).first().bar)
+    }
+
+    @Test fun sparsePocketTextureCannotCarryTheLanding() {
+        val dense = track("b", 100.0).copy(craft = craft(bars = 90, phraseOffset = 2))
+        assertTrue(CraftAnchors.incoming(dense, 8).isNotEmpty())
+        // Identical loud, steady per-bar levels, but the mid-band sits in a breath pocket most of
+        // the time: sparse staccato hits average loud per bar yet leave gaps the moment A leaves.
+        val barMs = 2_400L
+        val pockets = (0L until 90 * barMs step 300L).map { TimeRangeMs(it, it + 220) }
+        assertTrue(CraftAnchors.incoming(dense.copy(breathPocketsMs = pockets), 8).isEmpty())
+        // Pocket time around one phrase closes only the landings whose carry bars it fills.
+        val local = dense.copy(breathPocketsMs = pockets.filter { it.startMs in 18 * barMs until 26 * barMs })
+        val bars = CraftAnchors.incoming(local, 8).map { it.bar }
+        assertTrue(18 !in bars && 14 in bars && 22 in bars, "$bars")
     }
 
     @Test fun takeOffNeedsALoudSteadyAAndRoomToCarry() {

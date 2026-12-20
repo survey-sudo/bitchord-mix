@@ -21,6 +21,9 @@ internal object CraftAnchors {
     private const val B_REACH_SHARE = .45
     private const val B_AFTER_BARS = 4
     private const val B_AFTER_BELOW_CORE_DB = 5.0
+    private const val B_POCKET_BARS = 8
+    /** At the strike A leaves and B carries alone: mostly pocket time cannot carry the floor. */
+    private const val B_POCKET_DUTY_MAX = .65
     private const val RISE_DB = 2.0
     private const val A_TEASE_START_SHARE = .55
     private const val A_TEASE_START_SHARE_LONG = .50
@@ -56,6 +59,11 @@ internal object CraftAnchors {
             val loud = bars.mean(bars.rms, after)?.let { it >= bars.core - B_AFTER_BELOW_CORE_DB } ?: true
             val carried = after.count { bars.drums[it] || bars.vocal[it] >= LEAD_VOICE } >= B_AFTER_BARS - 1
             if (!loud || !carried) return@mapNotNull null
+            // Per-bar levels average over the bar: sparse staccato hits can look loud while most of
+            // the bar is near-silent pocket time. Once A's body leaves at the strike those gaps are
+            // exposed holes no trim can fill, so a mostly-pocket texture may not land a married blend.
+            val pocketEnd = bars.startMs.getOrNull(b + B_POCKET_BARS) ?: bars.endMs
+            if (pocketDuty(track, bars.startMs[b], pocketEnd) >= B_POCKET_DUTY_MAX) return@mapNotNull null
             Anchor(b, bars.startMs[b], (if (bars.eight[b]) .15 else 0.0) +
                 (if (bars.boundary[b] || payoff) .25 else 0.0) + bars.payoff[b])
         }.sortedWith(compareByDescending<Anchor> { it.score }.thenBy { it.bar })
@@ -82,11 +90,23 @@ internal object CraftAnchors {
         }.sortedWith(compareByDescending<Anchor> { it.score }.thenBy { abs(it.bar - A_PREFERRED_SHARE * n) })
     }
 
+    /** Share of [fromMs, toMs] covered by breath pockets; 0 without pocket evidence. Pockets ascend in time. */
+    private fun pocketDuty(track: TrackAnalysisV3, fromMs: Long, toMs: Long): Double {
+        if (toMs <= fromMs || track.breathPocketsMs.isEmpty()) return 0.0
+        var covered = 0L
+        for (p in track.breathPocketsMs) {
+            if (p.endMs <= fromMs) continue
+            if (p.startMs >= toMs) break
+            covered += minOf(p.endMs, toMs) - maxOf(p.startMs, fromMs)
+        }
+        return (covered.toDouble() / (toMs - fromMs).toDouble()).coerceIn(0.0, 1.0)
+    }
+
     /** One song's bars with what the anchors need to know about each. Unknown levels are NaN and never disqualify. */
     private class Bars(
         val startMs: List<Long>, val core: Double, val rms: DoubleArray, val vocal: FloatArray, val drums: BooleanArray,
         val phrase: BooleanArray, val eight: BooleanArray, val payoff: FloatArray, val payoffBar: BooleanArray,
-        val boundary: BooleanArray, val chorusEnd: BooleanArray, val outro: BooleanArray,
+        val boundary: BooleanArray, val chorusEnd: BooleanArray, val outro: BooleanArray, val endMs: Long,
     ) {
         val size get() = startMs.size
 
@@ -135,7 +155,7 @@ internal object CraftAnchors {
                         BooleanArray(n) { craft.isPhraseStart(it) }, BooleanArray(n) { craft.isEightBarStart(it) },
                         FloatArray(n) { at(craft.payoff, it, 0f) },
                         BooleanArray(n).also { f -> craft.payoffs.forEach { p -> p.bar.takeIf { it in 0 until n }?.let { f[it] = true } } },
-                        boundary, chorusEnd, outro)
+                        boundary, chorusEnd, outro, craft.endMs)
                 }
                 val payoff = FloatArray(n)
                 track.structure.drops.forEach { d -> barAt(d.timeMs)?.let { payoff[it] = maxOf(payoff[it], d.strength.coerceIn(0f, 1f)) } }
@@ -148,7 +168,7 @@ internal object CraftAnchors {
                     FloatArray(n) { TrackSignalOps.meanVocalInWindow(track, starts[it], ends[it]) ?: 0f },
                     BooleanArray(n) { drumsFrom(track, subBass, starts[it], ends[it]) },
                     BooleanArray(n) { (it - phraseOffset).mod(4) == 0 }, BooleanArray(n) { (it - eightOffset).mod(8) == 0 },
-                    payoff, BooleanArray(n) { payoff[it] >= .5f }, boundary, chorusEnd, outro)
+                    payoff, BooleanArray(n) { payoff[it] >= .5f }, boundary, chorusEnd, outro, track.durationMs)
             }
 
             private val CLOSING = setOf(SectionType.OUTRO, SectionType.FADE_OUT, SectionType.SILENCE)
