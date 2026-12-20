@@ -242,7 +242,11 @@ class TrackAnalyzerStructureRestoreTest {
         trackId = id, contentHash = "source-hash", durationMs = 120_000, analysisLevel = level,
         bpm = 120.0, gridConfidence = .95f, beatsMs = (0L..119_500L step 500).toList(),
         downbeatsMs = (0L..118_000L step 2_000).toList(),
-        modelVersions = mapOf("nirovi" to AutomixModels.NIROVI.sha256, "structure_neural" to "test-neural"),
+        modelVersions = mapOf(
+            "nirovi" to AutomixModels.NIROVI.sha256,
+            "structure_neural" to "test-neural",
+            "craft" to CraftMeasure.VERSION,
+        ),
     )
 
     private fun drain() { executor.submit {}.get(10, TimeUnit.SECONDS) }

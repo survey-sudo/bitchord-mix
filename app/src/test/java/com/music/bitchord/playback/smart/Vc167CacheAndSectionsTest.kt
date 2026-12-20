@@ -247,7 +247,11 @@ class Vc167CacheAndSectionsTest {
         val rowWithoutSections = v3Row(
             id,
             hash,
-            mapOf("nirovi" to AutomixModels.NIROVI.sha256, "structure_neural" to withoutSections),
+            mapOf(
+                "nirovi" to AutomixModels.NIROVI.sha256,
+                "structure_neural" to withoutSections,
+                "craft" to CraftMeasure.VERSION,
+            ),
         )
         val store = mockk<DjmixAnalysisStore>(relaxed = true)
         every { store.getAnalysis(id, hash, any()) } returns AnalysisLookupResult.Fresh(rowWithoutSections)
@@ -279,7 +283,11 @@ class Vc167CacheAndSectionsTest {
         val rowWithSections = v3Row(
             id,
             hash,
-            mapOf("nirovi" to AutomixModels.NIROVI.sha256, "structure_neural" to withSections),
+            mapOf(
+                "nirovi" to AutomixModels.NIROVI.sha256,
+                "structure_neural" to withSections,
+                "craft" to CraftMeasure.VERSION,
+            ),
         )
         every { store.getAnalysis(id, hash, any()) } returns AnalysisLookupResult.Fresh(rowWithSections)
         assertTrue(bridge.restoreFromDjmixStore(id))

@@ -11,6 +11,9 @@ import com.music.bitchord.playback.smart.structure.TrackStructureResult
 /** Feeds the perception stage's own grid, chroma, voice curve and section evidence to [CraftFeatureExtractor]. */
 object CraftMeasure {
 
+    /** Cache-invalidation tag: raise it when stored bar-level craft features must be recomputed. */
+    const val VERSION: String = "vc168-craft1"
+
     /** Null when the song has no whole-file 4/4 grid; a failure here must never fail the analysis. */
     fun measure(
         pcm: FloatArray, rate: Int, grid: NativeTrackDsp.Perception, beatsPerBar: Int, vocal: FloatArray,

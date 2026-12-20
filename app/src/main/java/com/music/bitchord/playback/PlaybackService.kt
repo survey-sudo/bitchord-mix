@@ -4830,7 +4830,7 @@ class PlaybackService : MediaLibraryService() {
         val visible = (exoPlayer.currentMediaItemIndex + 1 until exoPlayer.mediaItemCount).map(exoPlayer::getMediaItemAt)
             .filter { it.queueTier == QueueTier.CONTEXT && (it.contextCycleId ?: cycle) == cycle }
             .mapNotNull(QueueShuffle::getCanonicalIndex)
-        if (visible.zip(upcoming).any { (index, entry) -> index != entry.canonicalIndex }) return
+        if (!visibleQueueMatchesWindow(visible, upcoming)) return
         val nextEntry = upcoming.first()
         val slots = upcoming.drop(1).take(SmartShuffle.POOL_LIMIT)
         if (slots.size < 3) return
@@ -13609,6 +13609,16 @@ internal fun parseAutoShuffleId(id: String): Pair<String, String?>? {
 
 /** A mood or genre category's car id; its params token is base64, which never holds '|'. */
 internal fun moodMediaId(browseId: String, params: String?): String = "$MOOD_PREFIX$browseId|${params.orEmpty()}"
+
+/**
+ * SmartShuffle may only rewrite the upcoming order while the visible player queue still
+ * agrees with the logical window. A manual drag reorder leaves the two different, and a
+ * restart forgets which rows the listener moved, so the visible order wins.
+ */
+internal fun visibleQueueMatchesWindow(
+    visibleCanonicals: List<Int>,
+    upcoming: List<QueueWindowEntry>,
+): Boolean = visibleCanonicals.zip(upcoming).all { (index, entry) -> index == entry.canonicalIndex }
 
 /** [moodMediaId]'s browse id and params (null when it had none); null for any other id. */
 internal fun parseMoodMediaId(id: String): Pair<String, String?>? {

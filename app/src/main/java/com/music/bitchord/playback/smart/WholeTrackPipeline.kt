@@ -230,12 +230,12 @@ internal fun stripSectionsVersion(
     return if (updated == current) declared else declared + ("structure_neural" to updated)
 }
 
-/** Removes full-track structure declarations when bounded head+tail analysis skipped structure. */
+/** Removes full-track structure and craft declarations when bounded head+tail analysis skipped them. */
 internal fun stripStructureVersions(
     declared: Map<String, String>?,
 ): Map<String, String>? {
     if (declared == null) return null
-    return (declared - setOf("structure_neural", "structure_v2")).takeIf { it.isNotEmpty() }
+    return (declared - setOf("structure_neural", "structure_v2", "craft")).takeIf { it.isNotEmpty() }
 }
 
 /**

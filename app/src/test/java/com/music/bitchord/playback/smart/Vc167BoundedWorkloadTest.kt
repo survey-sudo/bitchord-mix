@@ -97,6 +97,7 @@ class Vc167BoundedWorkloadTest {
                 mapOf(
                     "structure_v2" to AutomixV2Structure.VERSION.toString(),
                     "structure_neural" to AutomixV2Structure.NEURAL_VERSION,
+                    "craft" to CraftMeasure.VERSION,
                 ),
             ),
         )
@@ -106,6 +107,7 @@ class Vc167BoundedWorkloadTest {
                 "syvenu" to AutomixModels.SYVENU.sha256,
                 "structure_v2" to AutomixV2Structure.VERSION.toString(),
                 "structure_neural" to buildStructureNeuralVersion(AutomixModels.SECTIONS.sha256.take(8), null),
+                "craft" to CraftMeasure.VERSION,
             ),
         )
         assertEquals(
@@ -131,6 +133,7 @@ class Vc167BoundedWorkloadTest {
             "syvenu" to AutomixModels.SYVENU.sha256,
             "structure_v2" to AutomixV2Structure.VERSION.toString(),
             "structure_neural" to buildStructureNeuralVersion(AutomixModels.SECTIONS.sha256.take(8), null),
+            "craft" to CraftMeasure.VERSION,
         )
         val copy = AudioCopy(
             key = "local-long-30m",
@@ -208,10 +211,11 @@ class Vc167BoundedWorkloadTest {
         assertTrue(analysis.mixOutCandidates.isNotEmpty() && analysis.mixOutCandidates.all { it.time > 1700.0 })
         assertTrue(analysis.mixInCandidates.isNotEmpty() && analysis.mixInCandidates.all { it.time < 60.0 })
 
-        // Provenance must never claim full-track structure analysis ran.
+        // Provenance must never claim full-track structure or craft analysis ran.
         val declared = requireNotNull(analysis.provenance?.declaredModelVersions)
         assertFalse(declared.containsKey("structure_neural"))
         assertFalse(declared.containsKey("structure_v2"))
+        assertFalse(declared.containsKey("craft"))
         assertEquals(AutomixModels.NIROVI.sha256, declared["nirovi"])
         assertEquals(AutomixModels.SYVENU.sha256, declared["syvenu"])
 
@@ -229,6 +233,7 @@ class Vc167BoundedWorkloadTest {
         val v3Declared = TrackAnalysisProvenance.declaredModels(v3.modelVersions)
         assertFalse(v3Declared.containsKey("structure_neural"))
         assertFalse(v3Declared.containsKey("structure_v2"))
+        assertFalse(v3Declared.containsKey("craft"))
 
         val roundTripped = TrackAnalysisV3Mapper.fromV3(v3)
         assertEquals(TrackAnalysis.QUALITY_HEAD, roundTripped.quality)

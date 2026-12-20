@@ -54,6 +54,7 @@ class Vc167LongTrackCompletenessTest {
             "syvenu" to AutomixModels.SYVENU.sha256,
             "structure_v2" to AutomixV2Structure.VERSION.toString(),
             "structure_neural" to neuralVersion,
+            "craft" to CraftMeasure.VERSION,
         )
         PrepThermalGate.shouldPause(null)
     }
@@ -87,7 +88,7 @@ class Vc167LongTrackCompletenessTest {
     )
 
     private val boundedModels: Map<String, String>
-        get() = currentModels - setOf("structure_neural", "structure_v2")
+        get() = currentModels - setOf("structure_neural", "structure_v2", "craft")
 
     private fun side(from: Double, to: Double, bpm: Double = 120.0): BeatSide {
         val step = 60.0 / bpm

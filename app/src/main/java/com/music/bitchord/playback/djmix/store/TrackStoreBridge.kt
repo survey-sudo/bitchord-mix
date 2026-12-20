@@ -23,6 +23,7 @@ import com.music.bitchord.BitChordApplication
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.playback.smart.AnalysisSourceHashRole
 import com.music.bitchord.playback.smart.AutomixModels
+import com.music.bitchord.playback.smart.CraftMeasure
 import com.music.bitchord.playback.smart.PhraseMaps
 import com.music.bitchord.playback.smart.StructureRestorePolicy
 import com.music.bitchord.playback.smart.SongMaps
@@ -107,6 +108,7 @@ class TrackStoreBridge(
         "syvenu" to AutomixModels.SYVENU.sha256,
         "structure_v2" to AutomixV2Structure.VERSION.toString(),
         "structure_neural" to structureNeuralVersion(),
+        "craft" to CraftMeasure.VERSION,
     )
 
     /**
@@ -136,11 +138,13 @@ class TrackStoreBridge(
                     declared["beat_this"] == AutomixModels.BEAT.sha256 ||
                     declared["nirovi"] == AutomixModels.NIROVI.sha256
                 val structureFresh = declared["structure_neural"] == currentAll["structure_neural"]
+                val craftFresh = declared["craft"] == currentAll["craft"]
                 val bounded = row.analysisLevel.name == "HEAD_TAIL" &&
                     TrackAnalysisProvenance.storeDeclared(row.contentHash, row.modelVersions, row.schema).boundedHeadTail
                 val current = when {
-                    bounded -> currentAll - setOf("structure_v2", "structure_neural")
-                    compatibleBeatModel && structureFresh -> emptyMap()
+                    // Bounded >600 s head+tail rows legitimately have no whole-track craft or structure.
+                    bounded -> currentAll - setOf("structure_v2", "structure_neural", "craft")
+                    compatibleBeatModel && structureFresh && craftFresh -> emptyMap()
                     else -> currentAll
                 }
                 val stale = DjmixAnalysisStore.staleReason(row.schema, declared, current)

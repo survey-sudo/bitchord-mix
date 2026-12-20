@@ -27,7 +27,8 @@ class TrackStoreBridgeStructureRestoreTest {
     )
 
     private val currentModels get() = mapOf(
-        "nirovi" to AutomixModels.NIROVI.sha256, "structure_neural" to "test-neural")
+        "nirovi" to AutomixModels.NIROVI.sha256, "structure_neural" to "test-neural",
+        "craft" to CraftMeasure.VERSION)
 
     private fun scalar(row: TrackAnalysisV3, sourceHash: String?) = TrackAnalysisV3Mapper.fromV3(row).copy(
         provenance = TrackAnalysisProvenance(

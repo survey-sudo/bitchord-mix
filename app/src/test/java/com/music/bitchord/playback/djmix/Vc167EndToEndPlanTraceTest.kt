@@ -27,6 +27,7 @@ import com.music.bitchord.playback.djmix.store.TrackStoreBridge
 import com.music.bitchord.playback.engine.Tape
 import com.music.bitchord.playback.smart.AnalysisStore
 import com.music.bitchord.playback.smart.AutomixModels
+import com.music.bitchord.playback.smart.CraftMeasure
 import com.music.bitchord.playback.smart.PhraseMaps
 import com.music.bitchord.playback.smart.TrackAnalysis
 import com.music.bitchord.playback.smart.TrackAnalysisProvenance
@@ -100,6 +101,7 @@ class Vc167EndToEndPlanTraceTest {
             "syvenu" to AutomixModels.SYVENU.sha256,
             "structure_v2" to AutomixV2Structure.VERSION.toString(),
             "structure_neural" to neuralVersion,
+            "craft" to CraftMeasure.VERSION,
         )
         PrepThermalGate.shouldPause(null)
     }
@@ -260,7 +262,7 @@ class Vc167EndToEndPlanTraceTest {
 
     @Test
     fun boundedRestoreRequiresBothEdgesAndCurrentEdgeModels() {
-        val models = currentModels - setOf("structure_neural", "structure_v2")
+        val models = currentModels - setOf("structure_neural", "structure_v2", "craft")
         for (mode in listOf("both", "head", "stale")) {
             val id = "bounded-$mode"
             val hash = "hash-$mode"
