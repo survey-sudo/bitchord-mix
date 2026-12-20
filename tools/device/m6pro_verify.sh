@@ -9,10 +9,11 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 VERIFY_PY="$REPO_ROOT/tools/automix-regression/verify_pcm_independent.py"
 
 SERIAL="${M6PRO_SERIAL:-100.69.168.2:5555}"
+PACKAGE="${M6PRO_PACKAGE:-com.music.bitchord}"
 MODE="all"
 SOAK_SECONDS=300
 OUT_DIR=""
-REMOTE_CAPTURE="/sdcard/Android/data/com.music.bitchord/files/qa/mix_capture.wav"
+REMOTE_CAPTURE=""
 OUT_WAV=""
 IN_WAV=""
 PLAN=""
@@ -24,13 +25,14 @@ Usage: tools/device/m6pro_verify.sh [options]
 
 Options:
   --serial HOST:PORT      ADB device serial (default: ${M6PRO_SERIAL:-100.69.168.2:5555})
+  --package PKG           Target Android package (default: ${M6PRO_PACKAGE:-com.music.bitchord})
   --g1-parity             Run G1 source-vs-rendered PCM parity only
   --g4-soak               Run G4 AudioTrack underrun/thermal/memory soak only
   --all                   Run both G1 and G4 (default)
   --soak-seconds N        G4 soak duration in seconds (default: 300)
   --out-dir DIR           Directory for pulled files, dumps and JSON summaries
   --remote-capture PATH   Remote QA capture path
-                          (default: /sdcard/Android/data/com.music.bitchord/files/qa/mix_capture.wav)
+                          (default: /sdcard/Android/data/<package>/files/qa/mix_capture.wav)
   --out-wav PATH          Local raw outgoing track WAV (G1)
   --in-wav PATH           Local raw incoming track WAV (G1)
   --plan PATH             Local plan.json (default: pulled from remote QA directory)
@@ -59,6 +61,11 @@ while [ "$#" -gt 0 ]; do
     --serial)
       need_arg "$1" "$#"
       SERIAL="$2"
+      shift 2
+      ;;
+    --package)
+      need_arg "$1" "$#"
+      PACKAGE="$2"
       shift 2
       ;;
     --g1-parity)
@@ -125,6 +132,10 @@ if [ "$SOAK_SECONDS" -le 0 ]; then
   die_usage "--soak-seconds must be greater than 0, got '$SOAK_SECONDS'"
 fi
 
+if [ -z "$REMOTE_CAPTURE" ]; then
+  REMOTE_CAPTURE="/sdcard/Android/data/${PACKAGE}/files/qa/mix_capture.wav"
+fi
+
 if [ -z "$OUT_DIR" ]; then
   OUT_DIR="$PWD/m6pro-verify-$(date -u +%Y%m%dT%H%M%SZ)"
 fi
@@ -163,7 +174,7 @@ pull_remote() {
   if adb_cmd pull "$remote" "$local_path" >/dev/null 2>&1 && [ -s "$local_path" ]; then
     return 0
   fi
-  if adb_cmd exec-out run-as com.music.bitchord cat "$remote" > "$local_path" 2>/dev/null && [ -s "$local_path" ]; then
+  if adb_cmd exec-out run-as "$PACKAGE" cat "$remote" > "$local_path" 2>/dev/null && [ -s "$local_path" ]; then
     return 0
   fi
   rm -f "$local_path"
@@ -245,10 +256,10 @@ run_g1() {
 
 snapshot_device() {
   local tag="$1"
-  adb_cmd shell pidof com.music.bitchord > "$OUT_DIR/pid_${tag}.txt" 2>/dev/null || true
+  adb_cmd shell pidof "$PACKAGE" > "$OUT_DIR/pid_${tag}.txt" 2>/dev/null || true
   adb_cmd shell dumpsys media.audio_flinger > "$OUT_DIR/audio_flinger_${tag}.txt" 2>"$OUT_DIR/audio_flinger_${tag}.err" || true
   adb_cmd shell dumpsys thermalservice > "$OUT_DIR/thermalservice_${tag}.txt" 2>"$OUT_DIR/thermalservice_${tag}.err" || true
-  adb_cmd shell dumpsys meminfo com.music.bitchord > "$OUT_DIR/meminfo_${tag}.txt" 2>"$OUT_DIR/meminfo_${tag}.err" || true
+  adb_cmd shell dumpsys meminfo "$PACKAGE" > "$OUT_DIR/meminfo_${tag}.txt" 2>"$OUT_DIR/meminfo_${tag}.err" || true
   if [ ! -s "$OUT_DIR/audio_flinger_${tag}.txt" ]; then
     echo "error: dumpsys media.audio_flinger produced no output for '$tag'." >&2
     return 2
@@ -270,7 +281,7 @@ run_g4() {
 
   local summary="$OUT_DIR/g4_soak_summary.json"
   local rc=0
-  python3 - "$SERIAL" "$SOAK_SECONDS" "$OUT_DIR" "$summary" <<'PY' || rc=$?
+  python3 - "$SERIAL" "$SOAK_SECONDS" "$OUT_DIR" "$summary" "$PACKAGE" <<'PY' || rc=$?
 import json
 import re
 import sys
@@ -281,7 +292,7 @@ serial = sys.argv[1]
 soak_seconds = int(sys.argv[2])
 out_dir = Path(sys.argv[3])
 summary_path = Path(sys.argv[4])
-PKG = "com.music.bitchord"
+PKG = sys.argv[5]
 
 TRACK_START = re.compile(r"^\s*Track\s+(?:0x[0-9a-fA-F]+|\d+)")
 CLIENT_NAME = re.compile(r"\bClient\b.*\bname\b", re.I)

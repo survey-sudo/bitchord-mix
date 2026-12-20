@@ -73,6 +73,30 @@ internal class DevctlCommands(private val context: Context) {
                     }
                     if (request.query == "events") put("events", JsonArray(engine?.recent().orEmpty().map(::JsonPrimitive)))
                     if (request.query == "capture") put("capture", engine?.capture() ?: "inactive")
+                    if (request.query == "qa-capture-start") {
+                        checkNotNull(engine) { "Engine player is not active; start engine playback first" }
+                        val qaDir = File(context.getExternalFilesDir(null) ?: context.filesDir, "qa").apply { mkdirs() }
+                        val outWav = File(qaDir, "mix_capture.wav")
+                        engine.startQaPreSinkCapture(outWav)
+                        put("qaCapturePath", outWav.absolutePath)
+                        put("qaCaptureArmed", true)
+                    }
+                    if (request.query == "qa-capture-stop") {
+                        checkNotNull(engine) { "Engine player is not active" }
+                        val frames = engine.stopQaPreSinkCapture()
+                        val qaDir = File(context.getExternalFilesDir(null) ?: context.filesDir, "qa").apply { mkdirs() }
+                        val outWav = File(qaDir, "mix_capture.wav")
+                        val retained = services.currentOrLastMix()
+                        if (retained != null) {
+                            File(qaDir, "plan.json").writeText(
+                                json.encodeToString(TransitionPlanV1.serializer(), retained.transitionPlanV1)
+                            )
+                        }
+                        put("qaCapturePath", outWav.absolutePath)
+                        put("qaCaptureFrames", frames)
+                        put("qaCaptureBytes", if (outWav.isFile) outWav.length() else 0L)
+                        put("planWritten", retained != null)
+                    }
                 }
             }
             "configure" -> withContext(Dispatchers.Main) {
