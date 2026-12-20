@@ -386,7 +386,7 @@ internal fun toCoreDjLevel(level: DjLevel): CoreDjLevel = when (level) {
 /** Classifies [TrackAnalysis] completeness into `:djmix-core` [AnalysisLevel]. */
 internal fun analysisLevelOf(analysis: TrackAnalysis): AnalysisLevel = when {
     !analysis.isUsable -> AnalysisLevel.NONE
-    analysis.quality == TrackAnalysis.QUALITY_FULL -> AnalysisLevel.FULL
+    analysis.isComplete -> AnalysisLevel.FULL
     else -> AnalysisLevel.HEAD_TAIL
 }
 

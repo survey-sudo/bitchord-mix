@@ -1,8 +1,10 @@
 package com.music.bitchord.playback.smart
 
+import com.music.bitchord.djmix.core.analysis.PerBeatFeatures
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
@@ -18,6 +20,10 @@ class AnalysisRegion(
     val vocalWindow: CurveWindow? = null,
     val levelWindow: CurveWindow? = null,
     val instrumentalWindow: CurveWindow? = null,
+    val shortTermLufs: List<Float> = emptyList(),
+    /** Sub-bass level and chroma of each of [grid]'s beats, when asked for. */
+    val beatSubBassDb: List<Float> = emptyList(),
+    val beatChroma: List<List<Float>> = emptyList(),
 )
 
 /** One beat list across windows: reconciled cleanly across overlapping boundaries. */
@@ -34,6 +40,8 @@ class MonoInputs(
     val derived: TrackFeatures.Features?,
     val onsets: List<Double>,
     val levelWindow: CurveWindow?,
+    /** Short-term LUFS of this window: 3 s blocks, 1 s hop. */
+    val shortTermLufs: List<Float> = emptyList(),
 )
 
 /**
@@ -41,6 +49,40 @@ class MonoInputs(
  * extraction helpers extracted from [TrackAnalyzer] (M9 slice T-4).
  */
 object AudioMath {
+
+    /**
+     * The windows' short-term loudness on one whole-song curve, one value a second as the full pass makes it.
+     * A second no window heard is NaN: unknown, which is not the same as silent.
+     */
+    fun loudnessCurve(regions: List<AnalysisRegion>, duration: Double): List<Float> {
+        if (regions.none { it.shortTermLufs.isNotEmpty() }) return emptyList()
+        val curve = FloatArray((duration - 2.0).toInt().coerceAtLeast(1)) { Float.NaN }
+        for (region in regions) region.shortTermLufs.forEachIndexed { second, value ->
+            val at = (region.start + second).roundToInt()
+            if (at in curve.indices) curve[at] = value
+        }
+        return curve.asList()
+    }
+
+    /**
+     * What [valuesOf] measured at each of [beats] in the window that heard it (seams move a beat by a few ms),
+     * or [unknown]. Empty when no window measured any.
+     */
+    fun <T> perBeat(regions: List<AnalysisRegion>, beats: List<Double>, unknown: T, valuesOf: (AnalysisRegion) -> List<T>): List<T> {
+        val heard = regions.flatMap { region ->
+            val values = valuesOf(region)
+            region.grid?.beats.orEmpty().takeIf { it.size == values.size }.orEmpty().zip(values)
+        }.sortedBy { it.first }
+        if (heard.isEmpty()) return emptyList()
+        val times = DoubleArray(heard.size) { heard[it].first }
+        return beats.map { beat ->
+            val after = times.binarySearch(beat).let { if (it >= 0) it else -it - 1 }
+            listOf(after - 1, after).filter { it in times.indices }.minByOrNull { abs(times[it] - beat) }
+                ?.takeIf { abs(times[it] - beat) <= SAME_BEAT_SECONDS }?.let { heard[it].second } ?: unknown
+        }
+    }
+
+    private const val SAME_BEAT_SECONDS = .07
 
     /** Overlap between neighbouring fallback windows, so a beat on a seam is seen from both sides. */
     const val WINDOW_OVERLAP_SECONDS = 1.0
@@ -262,6 +304,11 @@ object AudioMath {
         } else {
             null
         }
-        return MonoInputs(forModel, derived, onsets, levelWindow)
+        val lufs = if (computeLevel) {
+            forModel?.let { PerBeatFeatures.shortTermLufsCurve(it, MelSpectrogram.sampleRate.toInt()) }.orEmpty()
+        } else {
+            emptyList()
+        }
+        return MonoInputs(forModel, derived, onsets, levelWindow, lufs)
     }
 }

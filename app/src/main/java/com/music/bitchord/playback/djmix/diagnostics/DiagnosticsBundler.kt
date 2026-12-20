@@ -116,7 +116,7 @@ data class DiagnosticsManifest(
  */
 class DiagnosticsBundler(
     val reportsDir: File,
-    private val json: Json = Json { ignoreUnknownKeys = true; encodeDefaults = true; prettyPrint = true },
+    private val json: Json = Json { ignoreUnknownKeys = true; encodeDefaults = true; prettyPrint = true; allowSpecialFloatingPointValues = true },
     private val clock: () -> Long = System::currentTimeMillis,
     private val appVersion: String = BuildConfig.VERSION_NAME,
     /** The last 90 s of final output levels; both sinks' rows, oldest first. */

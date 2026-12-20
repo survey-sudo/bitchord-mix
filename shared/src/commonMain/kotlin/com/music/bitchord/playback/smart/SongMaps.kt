@@ -5,14 +5,41 @@ package com.music.bitchord.playback.smart
  * upgrades this when it finishes; the planner can run on this alone.
  */
 object SongMaps {
+    /** Roughly nine hours of 2 s bars: long songs keep every bar, a broken duration cannot allocate without limit. */
+    internal const val MAX_BOUNDED_BARS = 1 shl 14
+
+    /** An energy sample speaks for the bar it falls in; curves are never sampled more sparsely than this. */
+    private const val MEASURED_REACH_SEC = 2.0
+
+    /** Steps bars of about [bar] seconds before and between [downbeats], so bar numbers keep counting song time. */
+    private fun bridgeUnmeasured(downbeats: List<Double>, bar: Double): List<Double> {
+        // Further apart than any real song: no grid can be counted across that.
+        if ((downbeats.lastOrNull() ?: 0.0) / bar > MAX_BOUNDED_BARS) return downbeats
+        val out = ArrayList<Double>()
+        val lead = downbeats.firstOrNull() ?: return out
+        for (step in (lead / bar).toInt() downTo 1) out += lead - step * bar
+        for (at in downbeats) {
+            val from = out.lastOrNull()
+            if (from != null) {
+                val steps = kotlin.math.round((at - from) / bar).toInt()
+                for (step in 1 until steps) out += from + (at - from) * step / steps
+            }
+            out += at
+        }
+        return out
+    }
+
     fun fromAnalysis(trackKey: String, analysis: TrackAnalysis, partial: Boolean = false): SongMap? {
         if (!analysis.isUsable || analysis.duration <= 1.0) return null
         val bpm = analysis.bpm.coerceIn(40.0, 220.0)
         val beat = if (analysis.beatInterval > 0.05) analysis.beatInterval else 60.0 / bpm
         val bar = beat * 4.0
-        val bars = (analysis.duration / bar).toInt().coerceIn(4, 512)
+        // Only the two ends of a bounded long song were measured; nothing may be read into the middle.
+        val bounded = analysis.provenance?.boundedHeadTail == true
+        val bars = (analysis.duration / bar).toInt().coerceIn(4, if (bounded) MAX_BOUNDED_BARS else 512)
         val downbeats = if (analysis.downbeats.size >= 4) {
-            analysis.downbeats.filter { it.isFinite() && it >= 0.0 }.toDoubleArray()
+            analysis.downbeats.filter { it.isFinite() && it >= 0.0 }
+                .let { if (bounded) bridgeUnmeasured(it, bar) else it }.toDoubleArray()
         } else {
             DoubleArray(bars + 1) { it * bar }
         }
@@ -25,6 +52,8 @@ object SongMaps {
         val rawOutroStart = barIndex(analysis.outroStartTime, bar, n).coerceAtLeast(introEnd)
         val outroStart = if (analysis.outroStartTime > 0.0 && rawOutroStart < n) {
             (((rawOutroStart + 2) / 4) * 4).coerceIn(introEnd, n)
+        } else if (bounded) {
+            n // no outro was found in the measured end, so none is claimed
         } else {
             rawOutroStart
         }
@@ -32,18 +61,21 @@ object SongMaps {
         // Build a tiny scalar energy array from vocalWindows levels coverage
         // is absent — use sung flags + section position as fallback, but
         // when energyCurve exists compute bar energies for slope detection.
+        val measured = BooleanArray(n) { b ->
+            !bounded || analysis.energyCurve.any { kotlin.math.abs(it.time - b * bar) <= maxOf(bar, MEASURED_REACH_SEC) }
+        }
         val barEnergy = DoubleArray(n) { b ->
             // Proxy from sung flag inversion is weak; use section heuristic
             // only when no curve. When curve exists, sample it directly.
             if (analysis.energyCurve.isNotEmpty()) {
                 val t = b * bar
                 val sample = analysis.energyCurve.minByOrNull { kotlin.math.abs(it.time - t) }
-                sample?.energy ?: 1.0
+                sample?.energy?.takeIf { measured[b] } ?: if (bounded) 0.0 else 1.0
             } else {
                 if (sung[b]) 7.0 else 4.0
             }
         }
-        val sortedE = barEnergy.toList().sorted()
+        val sortedE = barEnergy.filterIndexed { b, _ -> measured[b] }.sorted().ifEmpty { listOf(0.0) }
         val q75 = sortedE[minOf(sortedE.lastIndex, (sortedE.size * 0.75).toInt())]
         fun slopePctB(fromB: Int, untilB: Int): Double {
             val nB = (untilB - fromB).coerceAtLeast(1)
@@ -73,6 +105,7 @@ object SongMaps {
             for (len in 4..16) {
                 val fromB = maxOf(0, dropBar - len)
                 if (dropBar - fromB < 4 || dropBar - fromB > 16) continue
+                if ((fromB until dropBar + 4).any { !measured[it] }) continue
                 if (slopePctB(fromB, dropBar) < 0.12) continue
                 var risesB = 0
                 for (b in fromB until dropBar - 1) {
@@ -264,8 +297,10 @@ object SongMaps {
             }
         }
         if (outroStart < n) sections.add(phrase(outroStart, n, SectionFn.OUTRO, SectionRole.GROOVE, 4, 0f, loopable = true))
-        val cleaned = sections.filter { it.endBar > it.startBar }.ifEmpty {
-            listOf(phrase(0, n, SectionFn.INSTRUMENTAL, SectionRole.GROOVE, 5, 0f))
+        val cleaned = sections.filter { it.endBar > it.startBar }.let { all ->
+            if (bounded) all.flatMap { it.over(measured, introEnd) } else all.ifEmpty {
+                listOf(phrase(0, n, SectionFn.INSTRUMENTAL, SectionRole.GROOVE, 5, 0f))
+            }
         }
         val speech = analysis.vocalProbability > 0.85 && analysis.beatConfidence < 0.35
         return SongMap(
@@ -300,6 +335,20 @@ object SongMaps {
             activation = if (analysis.beatConfidence < 0.2 && analysis.bpm <= 0) PhraseConfig.ACTIVATION_FLOOR else 1f,
             speechLike = speech,
         )
+    }
+
+    /** The parts of this section that lie on [measured] bars. The intro and outro are anchors found by the edge pass itself. */
+    private fun PhraseSection.over(measured: BooleanArray, introEnd: Int): List<PhraseSection> {
+        if (fn == SectionFn.INTRO && endBar <= introEnd || fn == SectionFn.OUTRO) return listOf(this)
+        val out = ArrayList<PhraseSection>()
+        var from = startBar
+        while (from < endBar) {
+            var until = from
+            while (until < endBar && measured[until]) until++
+            if (until > from) out += copy(startBar = from, endBar = until)
+            from = until + 1
+        }
+        return out
     }
 
     private fun barIndex(time: Double, bar: Double, n: Int): Int {

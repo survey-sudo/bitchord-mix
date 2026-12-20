@@ -1400,8 +1400,8 @@ internal fun plannerAnalysisReadyForTrack(
 }
 
 private fun isFullAnalysis(analysis: TrackAnalysis): Boolean {
+    if (analysis.isComplete) return true
     if (analysis.quality == TrackAnalysis.QUALITY_HEAD) return false
-    if (analysis.quality == TrackAnalysis.QUALITY_FULL) return true
     // Legacy persisted records predate the quality field: a full pass
     // carries an energy curve (and usually a tail grid).
     return analysis.energyCurve.isNotEmpty() || analysis.tailBeats != null

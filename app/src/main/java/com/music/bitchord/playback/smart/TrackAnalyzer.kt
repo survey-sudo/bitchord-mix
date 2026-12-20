@@ -540,7 +540,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
     }
 
     private fun hasUsableFull(trackId: String): Boolean = results[trackId]?.let {
-        it.quality == TrackAnalysis.QUALITY_FULL && it.isUsable && trackId !in provisional && trackId !in sourcePending
+        it.isComplete && it.isUsable && trackId !in provisional && trackId !in sourcePending
     } == true
 
     private fun backgroundRefused(): Boolean {
@@ -1204,7 +1204,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
 
     /**
      * Publishes a grid-ready intermediate (`QUALITY_HEAD`, never persisted).
-     * Never overwrites `full`.
+     * Never overwrites a complete analysis.
      */
     private fun publishIntermediate(
         trackId: String,
@@ -1218,7 +1218,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         val bpm = grid?.bpm ?: feats?.bpm ?: 0.0
         if (bpm <= 0.0) return
         val existing = results[trackId]
-        if (existing != null && existing.quality == TrackAnalysis.QUALITY_FULL) return
+        if (existing != null && existing.isComplete) return
         val intermediate = TrackAnalysis(
             status = TrackAnalysis.STATUS_READY,
             trackId = trackId,
@@ -1401,7 +1401,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         }
         val supersedable = when {
             recorded == null -> false
-            requireFull && recorded.isUsable && recorded.quality != TrackAnalysis.QUALITY_FULL -> usableComplete
+            requireFull && recorded.isUsable && !recorded.isComplete -> usableComplete
             trackId in provisional && trackId in sourcePending -> analysisUri != uri && usableComplete
             trackId in provisional -> usableComplete
             else -> !recorded.isUsable && untried
@@ -1416,7 +1416,11 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                 !structureRestoreMisses.recorded(trackId, retryKey, elapsedNow())) ||
                 (residentMap != null && StructureRestorePolicy.needsEnrichment(residentMap, (recorded.duration * 1000).toLong()) &&
                     structureAttempts[trackId] != retryKey))
-        if (recorded != null && !supersedable && !needsStructure) {
+        // A finished long song has no structure pass to run, but its stored map can still be evicted.
+        val needsStoredMap = residentMap == null && recorded?.isUsable == true && recorded.provenance?.boundedHeadTail == true &&
+            trackId !in provisional && trackId !in sourcePending && usableComplete &&
+            !structureRestoreMisses.recorded(trackId, retryKey, elapsedNow())
+        if (recorded != null && !supersedable && !needsStructure && !needsStoredMap) {
             if (trackId in provisional && !usableComplete) requestHeadAsync(analysisUri)
             return
         }

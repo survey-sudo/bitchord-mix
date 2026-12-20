@@ -70,6 +70,8 @@ data class TrackAnalysisProvenance(
     /** All current app evidence is declared/unverified, including matching fingerprints. */
     val status: String = "unknown_unverified",
     val hashCompatibility: String = "unknown",
+    /** Both ends of a long song were decoded and measured, and the middle was not: no whole-song structure or curves. */
+    val boundedHeadTail: Boolean = false,
 ) {
     val isKnown: Boolean get() = origin != AnalysisProvenanceOrigin.UNKNOWN
 
@@ -87,6 +89,7 @@ data class TrackAnalysisProvenance(
      */
     fun toModelVersions(): Map<String, String> = buildMap {
         putAll(declaredModelVersions.orEmpty())
+        if (boundedHeadTail) put("${PREFIX}bounded_head_tail", "1")
         put("${PREFIX}format", "1")
         put("${PREFIX}origin", origin.name)
         put("${PREFIX}status", status)
@@ -157,6 +160,7 @@ data class TrackAnalysisProvenance(
                 declaredSchemaVersion = schemaVersion,
                 measuredModelRuntimeIdentity = if (labelled) metadata["${PREFIX}measured_model_runtime_identity"] else null,
                 pcmDigest = if (labelled) metadata["${PREFIX}pcm_digest"] else null,
+                boundedHeadTail = labelled && metadata["${PREFIX}bounded_head_tail"] == "1",
                 status = if (labelled) metadata["${PREFIX}status"] ?: "stored_declared_unverified" else "legacy_declared_unverified",
                 hashCompatibility = if (labelled) metadata["${PREFIX}hash_compatibility"] ?: "unknown" else "unknown",
             )

@@ -259,6 +259,36 @@ class Vc167EndToEndPlanTraceTest {
     )
 
     @Test
+    fun boundedRestoreRequiresBothEdgesAndCurrentEdgeModels() {
+        val models = currentModels - setOf("structure_neural", "structure_v2")
+        for (mode in listOf("both", "head", "stale")) {
+            val id = "bounded-$mode"
+            val hash = "hash-$mode"
+            val versions = when (mode) {
+                "stale" -> models + ("syvenu" to "old")
+                "head" -> currentModels // an ordinary opening is judged by every model, or it is merely stale
+                else -> models
+            }
+            val provenance = TrackAnalysisProvenance.producerCaptured(hash, versions, schemaVersion = 3)
+                .copy(boundedHeadTail = mode != "head")
+            val row = seedFullV3(id, hash, models, durationMs = 900_000L).copy(
+                analysisLevel = AnalysisLevel.HEAD_TAIL,
+                beatsWholeTrack = false,
+                beatsMs = listOf(0L, 500L, 1000L) + if (mode == "head") emptyList() else listOf(899000L, 899500L),
+                modelVersions = provenance.toModelVersions(),
+            )
+            assertTrue(store.putAnalysis(row, createdAtMs = 1_700_000_000_000L))
+            val results = ConcurrentHashMap<String, TrackAnalysis>()
+            val bridge = newBridge(results, mapOf(id to hash))
+            assertEquals(mode, mode == "both", bridge.restoreFromDjmixStore(id))
+            if (mode == "both") assertEquals(TrackAnalysis.QUALITY_HEAD, results[id]?.quality)
+            // An opening comes back to be finished; a row of another model does not come back at all.
+            assertEquals(mode, mode != "stale", results.containsKey(id))
+            assertEquals(mode, mode == "both", results[id]?.isComplete == true)
+        }
+    }
+
+    @Test
     fun freshAndRestoredProduceIdenticalImmutablePlanAndReceiptTrace() = runBlocking {
         val outId = "vc167-e2e-out"
         val inId = "vc167-e2e-in"

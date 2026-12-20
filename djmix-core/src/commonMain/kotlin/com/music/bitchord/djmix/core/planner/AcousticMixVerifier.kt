@@ -100,8 +100,26 @@ internal fun TrackAnalysisV3.beatIndexAt(ms: Long): Int {
     return if (exact >= 0) exact else -exact - 2
 }
 
-internal fun TrackAnalysisV3.bassAt(ms: Long): Double? =
-    perBeatSubBassRmsDb.getOrNull(beatIndexAt(ms))?.toDouble()?.takeIf { it.isFinite() }
+/**
+ * Sub-bass level (dB) of the beat at [ms]. More than a beat past the detected one that level is stale: percussion has
+ * stopped (a recorded fade-out tail, a beatless break), so it is attenuated by however far the short-term loudness has
+ * fallen since that beat and never claims more than [BASS_TAIL_ABOVE_LUFS_DB] over the current loudness. With no loudness
+ * curve to say how the stretch evolved, the level beyond two beats is unknown, not a copy of the last beat heard.
+ */
+internal fun TrackAnalysisV3.bassAt(ms: Long): Double? {
+    val idx = beatIndexAt(ms)
+    val heard = perBeatSubBassRmsDb.getOrNull(idx)?.toDouble()?.takeIf { it.isFinite() } ?: return null
+    val since = ms - (beatsMs.getOrNull(idx) ?: return heard)
+    val beatMs = TrackSignalOps.beatDurationMs(this).coerceAtLeast(250L)
+    // A beat and a half: half-beat jitter between detections is not a hole.
+    if (since <= beatMs * 3 / 2) return heard
+    val now = shortTermLufsAt(ms)?.takeIf { it.isFinite() }
+    val then = shortTermLufsAt(beatsMs[idx])?.takeIf { it.isFinite() }
+    if (now == null || then == null) return if (since > 2 * beatMs) null else heard
+    return minOf(heard + minOf(0.0, now - then), now + BASS_TAIL_ABOVE_LUFS_DB)
+}
+
+private const val BASS_TAIL_ABOVE_LUFS_DB = 6.0
 
 internal fun TrackAnalysisV3.shortTermLufsAt(ms: Long): Double? {
     if (shortTermLufsCurve.isEmpty()) return null
@@ -791,21 +809,17 @@ object AcousticMixVerifier {
         val bridgeAnchor = if (move.harmonicWash) (plan.swapDownbeatMs - plan.frozenExitMs).toDouble() else
             maxOf(plan.approachMs, (move.incomingLoopReleaseMixSec ?: plan.recipeParams["incomingHoldSec"] ?: 0.0) * 1000)
         val tempoClock = BlendTempoClock.from(plan)
-        fun nearest(beats: List<Long>, time: Long): Long {
-            val index = beats.binarySearch(time)
-            if (index >= 0) return beats[index]
-            val next = -index - 1
-            return listOfNotNull(beats.getOrNull(next - 1), beats.getOrNull(next)).minBy { abs(it - time) }
-        }
         val observations = tempoClock?.coincidenceTimes(60.0 / request.outTrack.bpm,
             60.0 / request.inTrack.bpm, bridgeAnchor / 1000)?.map { it * 1000 }
             ?: generateSequence(bridgeAnchor) { it + coincidence }
-        return observations.takeWhile { it <= plan.overlapDurationMs }.map { time ->
+        return observations.takeWhile { it <= plan.overlapDurationMs }.mapNotNull { time ->
             val a = plan.outgoingRhythmAt(time)
             val b = plan.incomingAt(time)
+            val beatA = MusicalEventAlignment.detectedBeatAt(out, a.toDouble(), request.outTrack.bpm) ?: return@mapNotNull null
+            val beatB = MusicalEventAlignment.detectedBeatAt(inn, b.toDouble(), request.inTrack.bpm) ?: return@mapNotNull null
             val inRate = tempoClock?.rate(DeckTarget.IN, time / 1000) ?: move.incomingRate
             val outRate = tempoClock?.rate(DeckTarget.OUT, time / 1000) ?: move.outgoingRate
-            (nearest(inn, b) - b) / inRate - (nearest(out, a) - a) / outRate
+            (beatB - b) / inRate - (beatA - a) / outRate
         }.toList()
     }
 

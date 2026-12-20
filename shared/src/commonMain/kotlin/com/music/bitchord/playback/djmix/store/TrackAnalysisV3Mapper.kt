@@ -16,6 +16,7 @@ import com.music.bitchord.playback.smart.SectionFn
 import com.music.bitchord.playback.smart.SectionKind
 import com.music.bitchord.playback.smart.SectionRole
 import com.music.bitchord.playback.smart.SongMap
+import com.music.bitchord.playback.smart.SongMaps
 import com.music.bitchord.playback.smart.StoredStructureEvidence
 import com.music.bitchord.playback.smart.TrackAnalysis
 import com.music.bitchord.playback.smart.TrackAnalysisProvenance
@@ -76,6 +77,13 @@ object TrackAnalysisV3Mapper {
     private const val VOCAL_BAR_GATE = 0.22f
 
     /**
+     * The longest bounded song whose vocal curve is kept: past two hours its 50 values a second, nearly all unknown,
+     * would outgrow what one database row can be read back as.
+     */
+    private const val MAX_BOUNDED_VOCAL_MS = 2 * 60 * 60_000L
+    private const val MIN_ENERGY_STEP_SEC = .1
+
+    /**
      * Folds [analysis] plus the [SongMap] held by the phrase/song caches into
      * a persisted [TrackAnalysisV3]. [trackId] wins when non-blank, then
      * `analysis.trackId`, then `songMap.trackKey`.
@@ -123,7 +131,12 @@ object TrackAnalysisV3Mapper {
         val downbeatsMs = toMsList(firstNonEmptySec(analysis.downbeats, map?.downbeats?.toList(), analysis.headBeats?.downbeats, analysis.tailBeats?.downbeats))
         val beatsMs = beatsMsOf(analysis, downbeatsMs, bpm, beatsPerBar)
 
-        val vocalPresence = if (analysis.vocalPresence50fps.isNotEmpty()) {
+        // V3 curves run the whole song. A bounded song was heard at its two ends only: what was heard keeps its
+        // place, the rest reads as unknown (NaN, or outside [vocalCoverageMs]), never as silence.
+        val bounded = provenance.boundedHeadTail
+        val vocalPresence = if (bounded && durationMs > MAX_BOUNDED_VOCAL_MS) {
+            emptyList()
+        } else if (analysis.vocalPresence50fps.isNotEmpty()) {
             analysis.vocalPresence50fps.map { if (it.isFinite()) it.coerceIn(0f, 1f) else 0f }
         } else {
             vocalPresenceFromWindows(analysis.vocalWindows, durationMs)
@@ -152,12 +165,13 @@ object TrackAnalysisV3Mapper {
             downbeatsMs = downbeatsMs,
             keyCamelot = key.takeIf { it.isNotBlank() },
             keyConfidence = keyConfidence,
-            integratedLufs = integratedLufsOf(map),
-            loudSectionP90Lufs = analysis.loudSectionP90Lufs ?: integratedLufsOf(map),
+            integratedLufs = integratedLufsOf(analysis, map),
+            loudSectionP90Lufs = analysis.loudSectionP90Lufs ?: integratedLufsOf(analysis, map),
             shortTermLufsCurve = analysis.shortTermLufsCurve.map {
-                if (it.isFinite()) it else -70f
+                if (it.isFinite() || bounded && it.isNaN()) it else -70f
             },
-            energyCurve = analysis.energyCurve.map { it.energy.toFloat() },
+            energyCurve = if (bounded) uniformEnergy(analysis.energyCurve, durationSec) else
+                analysis.energyCurve.map { it.energy.toFloat() },
             vocalPresence50fps = vocalPresence,
             structure = structureOf(analysis, map, downbeatsMs, bpm, beatsPerBar),
             silentIntroEndMs = analysis.audibleStartTime?.let { (it * 1000.0).roundToLong().coerceAtLeast(0L) } ?: 0L,
@@ -167,7 +181,7 @@ object TrackAnalysisV3Mapper {
             vocalCoverageMs = vocalCoverageMs,
             beatsPerBar = beatsPerBar,
             perBeatSubBassRmsDb = analysis.perBeatSubBassRmsDb.map {
-                if (it.isFinite()) it else -120f
+                if (it.isFinite() || bounded && it.isNaN()) it else -120f
             },
             perBeatChroma = analysis.perBeatChroma.map { vector ->
                 List(12) { index -> vector.getOrNull(index)?.takeIf { it.isFinite() } ?: 0f }
@@ -210,7 +224,7 @@ object TrackAnalysisV3Mapper {
         val energyCurve = v3.energyCurve.mapIndexed { index, energy ->
             val time = if (v3.energyCurve.isEmpty()) 0.0 else durationSec * index / v3.energyCurve.size.toDouble()
             EnergySample(time = time, energy = energy.toDouble())
-        }
+        }.filter { it.energy.isFinite() }
         // vocalActivityMask is only read when its length matches energyCurve.
         val vocalActivityMask = if (energyCurve.isNotEmpty() && v3.vocalPresence50fps.isNotEmpty()) {
             energyCurve.map { sample ->
@@ -226,6 +240,11 @@ object TrackAnalysisV3Mapper {
             ?.toDouble()
             ?: 0.0
         val (headBeats, tailBeats) = beatSidesOf(v3)
+        val provenance = TrackAnalysisProvenance.storeDeclared(
+            contentHash = v3.contentHash,
+            modelVersions = v3.modelVersions,
+            schemaVersion = v3.schema,
+        )
 
         val vocalWindows = when {
             v3.vocalPresence50fps.isEmpty() -> emptyList()
@@ -253,7 +272,12 @@ object TrackAnalysisV3Mapper {
             beatConfidence = v3.gridConfidence.toDouble(),
             downbeats = v3.downbeatsMs.map { it / 1000.0 },
             phraseBoundaries = v3.structure.phrases.map { it.timeMs / 1000.0 },
-            firstBeat = v3.beatsMs.firstOrNull()?.let { it / 1000.0 } ?: v3.downbeatsMs.firstOrNull()?.let { it / 1000.0 } ?: 0.0,
+            // A bounded song may have beats only in its last minute; those are not where it begins.
+            firstBeat = if (provenance.boundedHeadTail) {
+                headBeats?.beats?.firstOrNull() ?: 0.0
+            } else {
+                v3.beatsMs.firstOrNull()?.let { it / 1000.0 } ?: v3.downbeatsMs.firstOrNull()?.let { it / 1000.0 } ?: 0.0
+            },
             key = v3.keyCamelot.orEmpty(),
             keyConfidence = v3.keyConfidence.toDouble(),
             audibleStartTime = v3.silentIntroEndMs.takeIf { it > 0L }?.let { it / 1000.0 },
@@ -286,12 +310,9 @@ object TrackAnalysisV3Mapper {
             keyHeadConfidence = 0.0,
             keyTailConfidence = 0.0,
             instrumentalWindows = emptyList(),
-            vocalPresence50fps = v3.vocalPresence50fps,
-            provenance = TrackAnalysisProvenance.storeDeclared(
-                contentHash = v3.contentHash,
-                modelVersions = v3.modelVersions,
-                schemaVersion = v3.schema,
-            ),
+            // Of a bounded song only [vocalWindows] were heard; the frames between them are not silence.
+            vocalPresence50fps = if (provenance.boundedHeadTail) emptyList() else v3.vocalPresence50fps,
+            provenance = provenance,
             beatsPerBar = bpb,
             perBeatSubBassRmsDb = v3.perBeatSubBassRmsDb,
             perBeatChroma = v3.perBeatChroma.map { vector ->
@@ -304,7 +325,7 @@ object TrackAnalysisV3Mapper {
             breathPocketsMs = v3.breathPocketsMs,
             loudSectionP90Lufs = v3.loudSectionP90Lufs,
             shortTermLufsCurve = v3.shortTermLufsCurve.map {
-                if (it.isFinite()) it else -70f
+                if (it.isFinite() || provenance.boundedHeadTail && it.isNaN()) it else -70f
             },
         )
     }
@@ -316,10 +337,11 @@ object TrackAnalysisV3Mapper {
     fun toPhraseMap(v3: TrackAnalysisV3): SongMap? {
         if (v3.durationMs <= 0L && v3.structure.sections.isEmpty()) return null
         val durationSec = v3.durationMs / 1000.0
+        val bounded = TrackAnalysisProvenance.storeDeclared(v3.contentHash, v3.modelVersions, v3.schema).boundedHeadTail
         val bpb = v3.beatsPerBar.coerceIn(2, 12)
         val barSec = if (v3.bpm > 1.0) bpb * 60.0 / v3.bpm else 0.0
         val barCount = if (barSec > 0.0) {
-            (durationSec / barSec).toInt().coerceIn(0, 512)
+            (durationSec / barSec).toInt().coerceIn(0, if (bounded) SongMaps.MAX_BOUNDED_BARS else 512)
         } else {
             0
         }
@@ -379,7 +401,7 @@ object TrackAnalysisV3Mapper {
             contentEndSec = v3.audibleEndMs / 1000.0,
             labelConfidence = v3.structure.labelConfidence,
             structMs = 0,
-            partial = v3.analysisLevel == AnalysisLevel.HEAD_TAIL,
+            partial = v3.analysisLevel == AnalysisLevel.HEAD_TAIL && !bounded,
             coarse = v3.gridConfidence < 0.45f,
             activation = 1f,
             speechLike = false,
@@ -467,7 +489,19 @@ object TrackAnalysisV3Mapper {
                 }
             }
         }
-        return curve.toList()
+        return curve.asList()
+    }
+
+    /** [samples] on the evenly spaced grid V3 keeps, at their own spacing; NaN where there is none. */
+    private fun uniformEnergy(samples: List<EnergySample>, durationSec: Double): List<Float> {
+        val heard = samples.filter { it.time.isFinite() && it.energy.isFinite() && it.time in 0.0..durationSec }.sortedBy { it.time }
+        val step = heard.zipWithNext { a, b -> b.time - a.time }.filter { it > 0.0 }.sorted()
+            .let { it.getOrNull(it.size / 2) }?.coerceAtLeast(MIN_ENERGY_STEP_SEC) ?: return emptyList()
+        val curve = FloatArray(ceil(durationSec / step).toInt().coerceAtLeast(1)) { Float.NaN }
+        for (sample in heard) {
+            curve[(sample.time / durationSec * curve.size).roundToInt().coerceAtMost(curve.lastIndex)] = sample.energy.toFloat()
+        }
+        return curve.asList()
     }
 
     private fun wholeTrackBeatsOf(analysis: TrackAnalysis): List<Double> =
@@ -499,10 +533,12 @@ object TrackAnalysisV3Mapper {
         return out.distinct().sorted()
     }
 
-    private fun integratedLufsOf(map: SongMap?): Float {
-        if (map == null) return -14f
-        val measured = map.sections.map { it.lufs }.filter { it.isFinite() && it != -14f }
-        return if (measured.isEmpty()) -14f else measured.average().toFloat()
+    private fun integratedLufsOf(analysis: TrackAnalysis, map: SongMap?): Float {
+        val measured = map?.sections.orEmpty().map { it.lufs }.filter { it.isFinite() && it != -14f }
+        if (measured.isNotEmpty()) return measured.average().toFloat()
+        // A map made from the analysis alone has no section loudness; the measured curve does (without its silences).
+        val heard = analysis.shortTermLufsCurve.filter { it.isFinite() && it > -50f }
+        return if (heard.isEmpty()) analysis.loudSectionP90Lufs?.takeIf { it.isFinite() } ?: -14f else heard.average().toFloat()
     }
 
     private fun structureOf(

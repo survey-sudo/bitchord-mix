@@ -28,7 +28,8 @@ import java.io.File
  */
 class DjmixAnalysisStore(private val db: DjmixDatabase) {
 
-    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    /** NaN is a value here: a second of a long song nobody has listened to. */
+    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true; allowSpecialFloatingPointValues = true }
 
     // ---- Analysis persistence ---------------------------------------------
 

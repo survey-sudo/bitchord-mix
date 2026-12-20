@@ -327,6 +327,15 @@ val testEngineTransport by tasks.registering(Test::class) {
         providers.gradleProperty(key).orNull?.let { systemProperty(key, it) }
     }
 }
+// MockK needs Byte Buddy's agent. Left alone it starts a second process to attach one to the running test JVM,
+// which a busy or locked-down machine can refuse; loading the same jar at start needs no attaching.
+// Read at execution: AGP fills the classpath after this block runs.
+tasks.withType<Test>().configureEach {
+    doFirst {
+        this as Test
+        classpath.firstOrNull { it.name.startsWith("byte-buddy-agent") }?.let { jvmArgs("-javaagent:$it") }
+    }
+}
 tasks.withType<Test>().matching { it.name.endsWith("UnitTest") }.configureEach {
     exclude(engineTransportTests)
     if (name == "testProdDebugUnitTest") finalizedBy(testEngineTransport)

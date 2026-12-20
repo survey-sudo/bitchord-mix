@@ -25,6 +25,7 @@ import com.music.bitchord.playback.smart.AnalysisSourceHashRole
 import com.music.bitchord.playback.smart.AutomixModels
 import com.music.bitchord.playback.smart.PhraseMaps
 import com.music.bitchord.playback.smart.StructureRestorePolicy
+import com.music.bitchord.playback.smart.SongMaps
 import com.music.bitchord.playback.smart.TrackAnalysis
 import com.music.bitchord.playback.smart.TrackAnalysisProvenance
 import com.music.bitchord.playback.smart.structure.AutomixV2Structure
@@ -135,7 +136,13 @@ class TrackStoreBridge(
                     declared["beat_this"] == AutomixModels.BEAT.sha256 ||
                     declared["nirovi"] == AutomixModels.NIROVI.sha256
                 val structureFresh = declared["structure_neural"] == currentAll["structure_neural"]
-                val current = if (compatibleBeatModel && structureFresh) emptyMap() else currentAll
+                val bounded = row.analysisLevel.name == "HEAD_TAIL" &&
+                    TrackAnalysisProvenance.storeDeclared(row.contentHash, row.modelVersions, row.schema).boundedHeadTail
+                val current = when {
+                    bounded -> currentAll - setOf("structure_v2", "structure_neural")
+                    compatibleBeatModel && structureFresh -> emptyMap()
+                    else -> currentAll
+                }
                 val stale = DjmixAnalysisStore.staleReason(row.schema, declared, current)
                 if (stale != null && hash != null && declared.isEmpty() &&
                     DjmixAnalysisStore.staleReason(row.schema, declared, emptyMap()) == null &&
@@ -180,13 +187,14 @@ class TrackStoreBridge(
         // A stored FULL supersedes a provisional HEAD in memory. Publish
         // a restored head as provisional before it becomes visible in results.
         val isFull = fresh.analysisLevel.name == "FULL"
+        val complete = isFull || restored.isComplete
         val landed = results.compute(trackId) { _, existing ->
             when {
                 existing == null -> {
-                    if (!isFull) provisional.add(trackId)
+                    if (!complete) provisional.add(trackId)
                     restored
                 }
-                isFull && trackId in provisional && existing.quality != TrackAnalysis.QUALITY_FULL -> restored
+                complete && trackId in provisional && !existing.isComplete -> restored
                 else -> existing
             }
         }
@@ -195,13 +203,13 @@ class TrackStoreBridge(
         // The unpinned fallback can return another rendition's row: never import its map
         // into a resident scalar whose source is known to differ.
         val map = if (landed === restored ||
-            (isFull && landed?.isUsable == true && landed.quality == TrackAnalysis.QUALITY_FULL &&
+            (complete && landed?.isUsable == true && landed.isComplete &&
                 trackId !in provisional && PhraseMaps.get(trackId) == null &&
                 rowMatchesSource(fresh, landed.provenance?.sourceHash?.takeIf { it.isNotBlank() } ?: expectedHash))
         ) TrackAnalysisV3Mapper.toPhraseMap(fresh) else null
         map?.let { PhraseMaps.put(trackId, it) }
         if (landed === restored) {
-            if (isFull) provisional.remove(trackId)
+            if (complete) provisional.remove(trackId)
             restoreAttempted.add(trackId)
             Log.d(TAG, "Restored djmix analysis for $trackId: bpm=${restored.bpm} conf=${restored.beatConfidence} level=${fresh.analysisLevel}")
             onAnalysisUpdated(trackId)
@@ -245,19 +253,17 @@ class TrackStoreBridge(
 
     /**
      * Persists a freshly computed [analysis] (`HEAD` -> `HEAD_TAIL`, `FULL`
-     * -> `FULL`) into djmix.db. Never overwrites a FULL result in memory
-     * with a HEAD one. Failures are logged; the legacy [AnalysisStore] write
+     * -> `FULL`) into djmix.db. Never overwrites a complete result in
+     * memory with a partial one. Failures are logged; the legacy [AnalysisStore] write
      * is unaffected.
      */
     fun persistToDjmixStore(trackId: String, analysis: TrackAnalysis) {
-        if (analysis.quality == TrackAnalysis.QUALITY_HEAD &&
-            results[trackId]?.quality == TrackAnalysis.QUALITY_FULL
-        ) return
+        if (!analysis.isComplete && results[trackId]?.isComplete == true) return
         val activeStore = djmixStore ?: return
         val provenance = analysis.provenance ?: TrackAnalysisProvenance.UNKNOWN
         runCatching {
             val sourceHash = provenance.sourceHash?.takeIf { it.isNotBlank() }
-            val contentHash = sourceHash ?: if (analysis.quality == TrackAnalysis.QUALITY_FULL && isRemoteTrack(trackId)) {
+            val contentHash = sourceHash ?: if (analysis.isComplete && isRemoteTrack(trackId)) {
                 contentHashFromFingerprint(trackId, "remote_full:${analysis.duration.roundToInt()}")
             } else null
             if (contentHash == null) return@runCatching
@@ -265,7 +271,9 @@ class TrackStoreBridge(
             val storedAnalysis = if (sourceHash == null) {
                 analysis.copy(provenance = provenance.copy(sourceHash = null, sourceHashRole = AnalysisSourceHashRole.UNKNOWN))
             } else analysis
+            // A bounded long song has no structure pass; without a map the row would lose its measured intro and outro.
             val map = PhraseMaps.get(trackId)
+                ?: SongMaps.fromAnalysis(trackId, analysis).takeIf { provenance.boundedHeadTail }
             val v3 = TrackAnalysisV3Mapper.toV3(
                 trackId = trackId,
                 contentHash = contentHash,

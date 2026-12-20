@@ -16,6 +16,7 @@ import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.contracts.TransitionScriptV1
 import com.music.bitchord.djmix.core.contracts.Vc108Choreography
 import com.music.bitchord.djmix.core.contracts.Vc108FilterMode
+import com.music.bitchord.djmix.core.contracts.Vc109LaneKind
 import com.music.bitchord.djmix.core.recipes.CanonicalFixture
 import com.music.bitchord.djmix.core.recipes.ChoreoGuard
 import com.music.bitchord.djmix.core.recipes.ClubEngineCurves
@@ -290,9 +291,20 @@ class NaturalFadeOutTest {
         assertEquals(0f, a.values.last())
         assertNull(curves.filterLane(DeckTarget.OUT))
         assertNull(curves.filterLane(DeckTarget.IN))
-        for (deck in DeckTarget.entries) for (lane in curves.rackLanes(deck)) {
-            assertTrue(lane.values.all { it == 1f }, "$deck ${lane.kind}")
+        // A is never coloured: every band stays at unity from t=0 to the release.
+        for (lane in curves.rackLanes(DeckTarget.OUT)) assertTrue(lane.values.all { it == 1f }, "OUT ${lane.kind}")
+        // B keeps every band but the sub-bass open; its sub-bass eases in so un-beatmatched basses do not collide
+        // under the loud start of A's fade, and is at unity by the handover.
+        val inLanes = curves.rackLanes(DeckTarget.IN)
+        for (lane in inLanes.filter { it.kind != Vc109LaneKind.LR4_LOW_GAIN }) {
+            assertTrue(lane.values.all { it == 1f }, "IN ${lane.kind}")
         }
+        val low = inLanes.single { it.kind == Vc109LaneKind.LR4_LOW_GAIN }
+        assertEquals(1f, low.values.last(), "IN low band must be neutral at the handover")
+        assertTrue(low.timesSec.last() <= release + 1e-9, "IN low band must not extend past the handover")
+        assertTrue(low.values.all { it in .15f..1f }, "IN low band ${low.values}")
+        assertTrue(low.values.zipWithNext().all { (a, b) -> b >= a - 1e-6f }, "IN low band eases up monotonically")
+        if (release - curves.hold > .1) assertEquals(.15f, low.values.min(), 1e-5f)
         assertTrue(!curves.landingTail)
     }
 

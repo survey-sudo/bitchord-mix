@@ -1901,6 +1901,8 @@ class PairPreparerTest {
             ))
             val prepared = AtomicReferenceLatch().await { preparer.state.value?.takeIf { it.state == PrepState.PREPARED } }
             assertNotNull(prepared)
+            // PREPARED is published just before the machine hears that the stems are ready.
+            worker.submit {}.get(4, TimeUnit.SECONDS)
             val old = requireNotNull(prepared!!.transitionPlanV1)
             assertNotNull(prepared.outStems)
             val session = testPreparedLoopSession(

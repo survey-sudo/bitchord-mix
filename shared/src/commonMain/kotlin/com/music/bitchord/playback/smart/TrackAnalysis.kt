@@ -201,6 +201,13 @@ data class TrackAnalysis(
      */
     val isUsable: Boolean get() = status == STATUS_READY && bpm > 0
 
+    /**
+     * Nothing more will be measured for this source: a full pass, or the bounded pass of a song too long for one. Any
+     * other head stays worth finishing. An end without beats is still a measured end.
+     */
+    val isComplete: Boolean get() = quality == QUALITY_FULL ||
+        (quality == QUALITY_HEAD && provenance?.boundedHeadTail == true)
+
     companion object {
         const val STATUS_READY = "ready"
         const val QUALITY_NONE = "none"

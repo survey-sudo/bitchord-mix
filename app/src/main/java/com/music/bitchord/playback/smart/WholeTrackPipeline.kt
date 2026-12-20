@@ -118,7 +118,8 @@ internal object BoundaryVocalCurve {
     }
 
     fun refine(analysis: TrackAnalysis, allowed: Boolean, separate: (Double, Double) -> CurveWindow?): TrackAnalysis {
-        if (!allowed) return analysis
+        // A bounded long song keeps its vocals as edge windows: there is no whole-song curve to refine.
+        if (!allowed || analysis.provenance?.boundedHeadTail == true) return analysis
         val measured = windows(analysis.duration).mapNotNull { (from, to) -> runCatching { separate(from, to) }.getOrNull() }
         if (measured.isEmpty()) return analysis
         val count = ceil(analysis.duration * FPS).toInt()
@@ -199,6 +200,24 @@ internal class AnalysisStageTimings(val trackId: String? = null) {
     }
 }
 
+/** Upper bound for single-pass 22,050 Hz whole-track model PCM. */
+internal const val MAX_WHOLE_MODEL_SECONDS = 480.0
+
+/** Upper bound for decoding whole-track 11,025 Hz feature PCM (~26.5 MB heap). */
+internal const val MAX_FEATURE_DECODE_SECONDS = 600.0
+
+internal enum class WorkloadBudget {
+    WHOLE_MODEL,
+    WINDOWED_MODEL_WHOLE_FEATURES,
+    BOUNDED_HEAD_TAIL,
+}
+
+internal fun selectWorkloadBudget(durationSeconds: Double): WorkloadBudget = when {
+    durationSeconds <= MAX_WHOLE_MODEL_SECONDS -> WorkloadBudget.WHOLE_MODEL
+    durationSeconds <= MAX_FEATURE_DECODE_SECONDS -> WorkloadBudget.WINDOWED_MODEL_WHOLE_FEATURES
+    else -> WorkloadBudget.BOUNDED_HEAD_TAIL
+}
+
 /** Removes `sections_int8.ort`'s version token from `structure_neural` when sections failed to run. */
 internal fun stripSectionsVersion(
     declared: Map<String, String>?,
@@ -208,6 +227,14 @@ internal fun stripSectionsVersion(
     val current = declared["structure_neural"] ?: return declared
     val updated = current.split(':').filter { it.isNotEmpty() && it != sectionsSha8 }.joinToString(":")
     return if (updated == current) declared else declared + ("structure_neural" to updated)
+}
+
+/** Removes full-track structure declarations when bounded head+tail analysis skipped structure. */
+internal fun stripStructureVersions(
+    declared: Map<String, String>?,
+): Map<String, String>? {
+    if (declared == null) return null
+    return (declared - setOf("structure_neural", "structure_v2")).takeIf { it.isNotEmpty() }
 }
 
 /**
@@ -238,6 +265,18 @@ internal class WholeTrackPipeline(
     private val verifyBeatGrid: (BeatVerificationRequest, MelSpectrogram.Spectrogram?, () -> Boolean) -> BeatVerificationResult? = { _, _, _ -> null },
     private val lyricSpansSource: (String, Long) -> List<LyricPhraseSpan> = { _, _ -> emptyList() },
     private val sectionModel: SectionModel? = null,
+    private val modelsReady: () -> Boolean = { AutomixModels.isReady() },
+    private val windowAnalyzer: (
+        (
+            openSource: () -> MediaDataSource?,
+            startSeconds: Double,
+            endSeconds: Double,
+            deriveFeatures: Boolean,
+            includeVocals: Boolean,
+            timings: AnalysisStageTimings?,
+            shouldAbort: () -> Boolean,
+        ) -> AnalysisRegion?
+    )? = null,
 ) {
     data class StructureEnrichment(
         val map: SongMap,
@@ -529,7 +568,7 @@ internal class WholeTrackPipeline(
         val started = elapsedNow()
         val timings = AnalysisStageTimings(trackId)
         if (shouldAbort()) return WholeTrack(null, aborted = true)
-        if (!AutomixModels.isReady()) return WholeTrack(null, aborted = true)
+        if (!modelsReady()) return WholeTrack(null, aborted = true)
         val copy = copyToRead(trackId, uri, durationSeconds) ?: throw java.io.IOException("Analysis copy unavailable: $trackId")
         // Recorded before the outcome is known: a missing analysis stays unretryable
         // per copy key, while bad/short copies are handled explicitly below.
@@ -540,7 +579,7 @@ internal class WholeTrackPipeline(
         if (!effectiveDuration.isFinite() || effectiveDuration <= 0) {
             effectiveDuration = openSource()?.use(AudioDecoder::containerDurationSeconds) ?: 0.0
         }
-        if (effectiveDuration <= 0) {
+        if (!effectiveDuration.isFinite() || effectiveDuration <= 0) {
             // Not a verdict on the audio: a length is learned later (the queue row, the player, the
             // engine's tape). Recording ready-but-empty here wrote the track off for the session and
             // the Automix line read "Next failed" right after every engine handover.
@@ -550,7 +589,30 @@ internal class WholeTrackPipeline(
 
         val span = BeatTracker.WINDOW_SECONDS
         val headEnd = minOf(effectiveDuration, HEAD_MODEL_WINDOWS * span - (HEAD_MODEL_WINDOWS - 1) * AudioMath.WINDOW_OVERLAP_SECONDS)
-        val tailStart = max(0.0, effectiveDuration - (TAIL_MODEL_WINDOWS * span - (TAIL_MODEL_WINDOWS - 1) * AudioMath.WINDOW_OVERLAP_SECONDS))
+        val tailSeconds = TAIL_MODEL_WINDOWS * span - (TAIL_MODEL_WINDOWS - 1) * AudioMath.WINDOW_OVERLAP_SECONDS
+        val tailStart = max(0.0, effectiveDuration - tailSeconds)
+
+        if (selectWorkloadBudget(effectiveDuration) == WorkloadBudget.BOUNDED_HEAD_TAIL) {
+            // The catalogue's length can be another edition's. The last minute is the file's own last minute, as long
+            // as the two agree as closely as the whole-song decode requires.
+            val mediaEnd = runCatching { openSource()?.use(AudioDecoder::containerDurationSeconds) }.getOrNull()
+                ?.takeIf { it.isFinite() && it >= effectiveDuration * MIN_DECODED_FRACTION && it * MIN_DECODED_FRACTION <= effectiveDuration }
+                ?: effectiveDuration
+            return analyzeBoundedLongTrack(
+                trackId = trackId,
+                copy = copy,
+                openSource = openSource,
+                effectiveDuration = effectiveDuration,
+                span = span,
+                headEnd = headEnd,
+                tailStart = max(0.0, mediaEnd - tailSeconds),
+                mediaEnd = mediaEnd,
+                timings = timings,
+                started = started,
+                onGridReady = onGridReady,
+                shouldAbort = shouldAbort,
+            )
+        }
 
         fun publishOpeningWindow() {
             if (isStopped() || shouldAbort()) return
@@ -855,6 +917,246 @@ internal class WholeTrackPipeline(
         return WholeTrack(analysis)
     }
 
+    /**
+     * Bounded head+tail pass for tracks exceeding [MAX_FEATURE_DECODE_SECONDS].
+     *
+     * Avoids whole-track feature PCM decoding, dense full-duration `vocalPresence50fps`
+     * allocation, whole-track perception, and phrase/section structure analysis.
+     */
+    internal fun analyzeBoundedLongTrack(
+        trackId: String,
+        copy: AudioCopy,
+        openSource: () -> MediaDataSource?,
+        effectiveDuration: Double,
+        span: Double,
+        headEnd: Double,
+        tailStart: Double,
+        mediaEnd: Double,
+        timings: AnalysisStageTimings,
+        started: Long,
+        onGridReady: (Double, BeatTracker.Grid?, TrackFeatures.Features?, CurveWindow?, TrackAnalysisProvenance) -> Unit = { _, _, _, _, _ -> },
+        shouldAbort: () -> Boolean = { false },
+    ): WholeTrack {
+        val provenance = copy.provenance.copy(
+            boundedHeadTail = true,
+            declaredModelVersions = stripStructureVersions(copy.provenance.declaredModelVersions),
+        )
+        if (isStopped()) return WholeTrack(null)
+        if (shouldAbort()) return WholeTrack(null, aborted = true)
+
+        playbackFirst()
+        val windows = AudioMath.modelWindows(headEnd, tailStart, mediaEnd, span)
+        val regions = ArrayList<AnalysisRegion>(windows.size)
+        val override = windowAnalyzer
+        var openingPublished = false
+        for ((from, to) in windows) {
+            if (isStopped()) return WholeTrack(null)
+            if (shouldAbort()) return WholeTrack(null, aborted = true)
+            val isTailEdge = to >= mediaEnd - 1.0
+            val isEdgeWindow = from == 0.0 || isTailEdge
+            val region = if (override != null) {
+                override(openSource, from, to, isEdgeWindow, true, timings, shouldAbort)
+            } else {
+                analyzeMonoWindow(
+                    openSource,
+                    from,
+                    to,
+                    deriveFeatures = isEdgeWindow,
+                    includeVocals = true,
+                    perBeat = true,
+                    timings = timings,
+                    shouldAbort = shouldAbort,
+                )
+            } ?: continue
+            // An edge that decoded short says nothing reliable about where the song starts or ends. A file may
+            // end a few seconds before its header says, though: that is its real end.
+            val missing = (to - from) - region.seconds
+            if (isEdgeWindow && missing > (if (isTailEdge) TAIL_END_SLACK_SECONDS else (to - from) * (1 - MIN_DECODED_FRACTION))) {
+                return WholeTrack(null, decodedShort = true)
+            }
+            regions.add(region)
+            if (!openingPublished && from == 0.0) {
+                openingPublished = true
+                // Only the opening is in yet, so this is an ordinary head that the finished pass replaces.
+                onGridReady(effectiveDuration, region.grid, region.features, region.levelWindow,
+                    provenance.copy(boundedHeadTail = false))
+            }
+        }
+        if (isStopped()) return WholeTrack(null)
+        if (shouldAbort()) return WholeTrack(null, aborted = true)
+        val headRegion = regions.firstOrNull { it.start < headEnd && it.features != null }
+        val tailRegion = regions.lastOrNull { it.start >= tailStart && it.features != null }
+            ?.takeUnless { it === headRegion }
+        // A failed edge decode must stay retryable, never a completed cache hit. An edge that decoded and simply has
+        // no beats (an ambient ending) is a result.
+        if (headRegion == null || tailRegion == null) {
+            return WholeTrack(null, decodedShort = true)
+        }
+
+        val allBeats = AudioMath.seamBeats(regions)
+        val headSide = AudioMath.beatSide(allBeats, 0.0, headEnd)
+        val tailSide = AudioMath.beatSide(allBeats, tailStart, effectiveDuration)
+        val leading = tailSide?.toGrid() ?: headSide?.toGrid()
+
+        val headFeatures = headRegion.features
+        val tailFeatures = tailRegion.features
+        val headOffset = headRegion?.start?.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+        val tailOffset = tailRegion?.start?.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+
+        fun shiftTime(offset: Double, time: Double): Double? =
+            if (time.isFinite() && time >= 0.0) (offset + time).coerceIn(0.0, effectiveDuration) else null
+
+        fun shiftCandidates(
+            offset: Double,
+            candidates: List<MixCandidate>?,
+            maxTime: Double,
+        ): List<MixCandidate> = candidates.orEmpty().mapNotNull { candidate ->
+            val shifted = shiftTime(offset, candidate.time) ?: return@mapNotNull null
+            if (shifted <= maxTime) candidate.copy(time = shifted) else null
+        }
+
+        fun shiftEnergy(offset: Double, samples: List<EnergySample>?): List<EnergySample> =
+            samples.orEmpty().mapNotNull { sample ->
+                val shifted = shiftTime(offset, sample.time) ?: return@mapNotNull null
+                if (sample.energy.isFinite()) sample.copy(time = shifted) else null
+            }
+
+        val contentEndTime = tailFeatures?.contentEndTime
+            ?.takeIf { it.isFinite() && it > 0.0 }
+            ?.let { (tailOffset + it).coerceIn(0.0, effectiveDuration) }
+            ?: (tailOffset + tailRegion.seconds).coerceIn(0.0, effectiveDuration)
+        val outroStartTime = tailFeatures?.outroStartTime
+            ?.takeIf { it.isFinite() && it > 0.0 }
+            ?.let { (tailOffset + it).coerceIn(0.0, contentEndTime) }
+            ?: 0.0
+        val mixOutTime = tailFeatures?.mixOutTime
+            ?.takeIf { it.isFinite() && it > 0.0 }
+            ?.let { (tailOffset + it).coerceIn(0.0, contentEndTime) }
+            ?: 0.0
+        val mixOutCandidates = shiftCandidates(tailOffset, tailFeatures?.mixOutCandidates, contentEndTime)
+
+        val audibleStartTime = headFeatures?.audibleStartTime
+            ?.takeIf { it.isFinite() && it >= 0.0 }
+            ?.let { (headOffset + it).coerceIn(0.0, effectiveDuration) }
+        val pickupTime = headFeatures?.pickupTime
+            ?.takeIf { it.isFinite() && it >= 0.0 }
+            ?.let { (headOffset + it).coerceIn(0.0, effectiveDuration) }
+        val introEndTime = headFeatures?.introEndTime
+            ?.takeIf { it.isFinite() && it > 0.0 }
+            ?.let { (headOffset + it).coerceIn(0.0, effectiveDuration) }
+            ?: 0.0
+        val mixInTime = headFeatures?.mixInTime
+            ?.takeIf { it.isFinite() && it > 0.0 }
+            ?.let { (headOffset + it).coerceIn(0.0, effectiveDuration) }
+            ?: 0.0
+        val mixInCandidates = shiftCandidates(headOffset, headFeatures?.mixInCandidates, effectiveDuration)
+
+        val vocalWindows = regions.mapNotNull { it.vocalWindow }
+        val levelWindows = regions.mapNotNull { it.levelWindow }
+        val instrumentalWindows = regions.mapNotNull { it.instrumentalWindow }
+        val energyCurve = (
+            shiftEnergy(headOffset, headFeatures?.energyCurve) +
+                shiftEnergy(tailOffset, tailFeatures?.energyCurve)
+            ).sortedBy { it.time }
+        val lowEnergyCurve = (
+            shiftEnergy(headOffset, headFeatures?.lowEnergyCurve) +
+                shiftEnergy(tailOffset, tailFeatures?.lowEnergyCurve)
+            ).sortedBy { it.time }
+        val vocalActivityMask = if (energyCurve.isNotEmpty() && vocalWindows.isNotEmpty()) {
+            VocalPresence.toVocalActivityMask(
+                windows = vocalWindows,
+                energyCurve = energyCurve,
+                neutralValue = NEUTRAL_VOCAL,
+            )
+        } else {
+            emptyList()
+        }
+        val phraseBoundaries = (
+            headFeatures?.phraseBoundaries.orEmpty().mapNotNull { shiftTime(headOffset, it) } +
+                tailFeatures?.phraseBoundaries.orEmpty().mapNotNull { shiftTime(tailOffset, it) }
+            ).distinct().sorted()
+        val downbeats = allBeats.downbeats.ifEmpty {
+            headFeatures?.downbeats.orEmpty().mapNotNull { shiftTime(headOffset, it) } +
+                tailFeatures?.downbeats.orEmpty().mapNotNull { shiftTime(tailOffset, it) }
+        }.sorted()
+        val bpm = leading?.bpm ?: headFeatures?.bpm ?: tailFeatures?.bpm ?: 0.0
+        val beatInterval = leading?.beatInterval
+            ?: if (bpm > 1.0 && bpm.isFinite()) 60.0 / bpm else headFeatures?.beatInterval ?: tailFeatures?.beatInterval ?: 0.0
+        val beatConfidence = leading?.beatConfidence ?: headFeatures?.beatConfidence ?: tailFeatures?.beatConfidence ?: 0.0
+        val firstBeat = headSide?.beats?.firstOrNull()
+            ?: headFeatures?.firstBeat?.let { shiftTime(headOffset, it) }
+            ?: leading?.firstBeat
+            ?: 0.0
+        val key = headFeatures?.key?.ifBlank { tailFeatures?.key.orEmpty() } ?: tailFeatures?.key.orEmpty()
+        val keyConfidence = headFeatures?.takeIf { it.key.isNotBlank() }?.keyConfidence
+            ?: tailFeatures?.keyConfidence
+            ?: 0.0
+
+        Log.d(
+            TAG,
+            "Analysed $trackId (bounded head+tail, dur=${effectiveDuration}s > ${MAX_FEATURE_DECODE_SECONDS}s): " +
+                "bpm=$bpm conf=$beatConfidence key=$key contentEnd=$contentEndTime " +
+                "grid=${if (leading != null) tracker.lastModelTag else "dsp"} " +
+                "beats=${headSide?.beats?.size ?: 0}+${tailSide?.beats?.size ?: 0} " +
+                "downbeats=${headSide?.downbeats?.size ?: 0}+${tailSide?.downbeats?.size ?: 0} " +
+                "regions=${regions.size}/${windows.size} vocalWindows=${vocalWindows.size}",
+        )
+
+        // The same evidence the full pass gives the planner, where it was heard; unknown everywhere else.
+        val sideBeats = headSide?.beats.orEmpty() + tailSide?.beats.orEmpty()
+        val shortTermLufs = AudioMath.loudnessCurve(regions, effectiveDuration)
+        val analysis = TrackAnalysis(
+            status = TrackAnalysis.STATUS_READY,
+            trackId = trackId,
+            duration = effectiveDuration,
+            quality = TrackAnalysis.QUALITY_HEAD,
+            contentEndTime = contentEndTime,
+            bpm = bpm,
+            beatInterval = beatInterval,
+            beatConfidence = beatConfidence,
+            downbeats = downbeats,
+            firstBeat = firstBeat,
+            phraseBoundaries = phraseBoundaries,
+            key = key,
+            keyConfidence = keyConfidence,
+            keyHead = headFeatures?.key.orEmpty(),
+            keyTail = tailFeatures?.key.orEmpty(),
+            keyHeadConfidence = headFeatures?.keyConfidence ?: 0.0,
+            keyTailConfidence = tailFeatures?.keyConfidence ?: 0.0,
+            audibleStartTime = audibleStartTime,
+            pickupTime = pickupTime,
+            introEndTime = introEndTime,
+            outroStartTime = outroStartTime,
+            mixInTime = mixInTime,
+            mixOutTime = mixOutTime,
+            mixInCandidates = mixInCandidates,
+            mixOutCandidates = mixOutCandidates,
+            energyCurve = energyCurve,
+            lowEnergyCurve = lowEnergyCurve,
+            vocalActivityMask = vocalActivityMask,
+            vocalProbability = headFeatures?.vocalProbability ?: tailFeatures?.vocalProbability ?: 0.0,
+            headBeats = headSide,
+            tailBeats = tailSide,
+            vocalWindows = vocalWindows,
+            levelWindows = levelWindows,
+            instrumentalWindows = instrumentalWindows,
+            vocalPresence50fps = emptyList(),
+            provenance = provenance,
+            wholeTrackBeats = emptyList(),
+            beatsPerBar = leading?.beatsPerBar ?: 4,
+            // Measured over the decoded windows; without it the planner would assume -14 LUFS and trim the pair wrongly.
+            loudSectionP90Lufs = PerBeatFeatures.loudSectionP90Lufs(shortTermLufs.filter { it.isFinite() })
+                .takeIf { it.isFinite() },
+            shortTermLufsCurve = shortTermLufs,
+            perBeatSubBassRmsDb = AudioMath.perBeat(regions, sideBeats, Float.NaN) { it.beatSubBassDb },
+            perBeatChroma = AudioMath.perBeat(regions, sideBeats, List(12) { 0f }) { it.beatChroma },
+        )
+        // As in the full pass: the map of this result replaces whatever an earlier opening left behind.
+        SongMaps.fromAnalysis(trackId, analysis)?.let { PhraseMaps.put(trackId, it) }
+        timings.log(trackId, "HEAD_TAIL", structureMs = 0L, totalMs = elapsedNow() - started)
+        return WholeTrack(analysis)
+    }
+
     private class InlinePerception(
         val features: NativeTrackDsp.Perception,
         val grid: SeamedBeats,
@@ -992,6 +1294,7 @@ internal class WholeTrackPipeline(
         includeVocals: Boolean = false,
         timings: AnalysisStageTimings? = null,
         shouldAbort: () -> Boolean = { false },
+        perBeat: Boolean = false,
     ): AnalysisRegion? {
         if (shouldAbort()) return null
         playbackFirst()
@@ -1041,13 +1344,20 @@ internal class WholeTrackPipeline(
             null
         }
         if (shouldAbort()) return null
+        val grid = rawGrid?.let { AudioMath.snapGrid(it, inputs.onsets) }
+        val beatsMs = grid?.beats.orEmpty().takeIf { perBeat }.orEmpty()
+            .map { ((it - actualStart) * 1000.0).roundToLong().coerceAtLeast(0L) }
+        val modelRate = MelSpectrogram.sampleRate.toInt()
         return AnalysisRegion(
-            grid = rawGrid?.let { AudioMath.snapGrid(it, inputs.onsets) },
+            grid = grid,
+            beatSubBassDb = modelSamples?.let { PerBeatFeatures.perBeatSubBassRmsDb(it, modelRate, beatsMs) }.orEmpty(),
+            beatChroma = modelSamples?.let { PerBeatFeatures.perBeatChroma(it, modelRate, beatsMs) }.orEmpty().map { it.toList() },
             seconds = seconds,
             features = inputs.derived,
             start = actualStart,
             vocalWindow = vocalValues?.let { VocalPresence.toCurveWindow(it, startTime = actualStart) },
             levelWindow = inputs.levelWindow,
+            shortTermLufs = inputs.shortTermLufs,
             instrumentalWindow = if (vocalValues != null && canUseWindowedStems()) {
                 CurveWindow(
                     actualStart,
@@ -1099,11 +1409,13 @@ internal class WholeTrackPipeline(
         )
         const val TAG = "BitChordTrackAnalyzer"
         const val NEUTRAL_VOCAL = 0.2
-        const val MAX_WHOLE_MODEL_SECONDS = 480.0
         const val MODEL_PRIMING_PADDING_SECONDS = 1.0
         const val HEAD_MODEL_WINDOWS = 2
         const val TAIL_MODEL_WINDOWS = 3
         const val MIN_DECODED_FRACTION = 0.95
+
+        /** How much earlier than its stated length a long file may end and still have been read to its end. */
+        const val TAIL_END_SLACK_SECONDS = 5.0
         const val MAX_RENDITION_DISCARDS = 1
     }
 }

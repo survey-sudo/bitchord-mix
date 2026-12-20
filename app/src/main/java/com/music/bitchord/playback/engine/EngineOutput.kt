@@ -281,8 +281,11 @@ internal class EngineOutput(
             if (low < last && last - low > 0x80000000L) base += 0x100000000L
             last = low
             val played = (base + low).coerceIn(head, cursor)
-            source = NativeEngine.advance(handle, played)
-            incoming = NativeEngine.incoming(handle)
+            val own = NativeEngine.advance(handle, played)
+            val next = NativeEngine.incoming(handle)
+            // Together: a reader must not pair the next song's frame with a head still before the boundary.
+            source = own
+            incoming = next
             head = played
         }
         // Wait at most one block, and at most a quarter of the queued device audio

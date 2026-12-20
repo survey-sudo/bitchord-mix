@@ -112,6 +112,18 @@ object MusicalEventAlignment {
         return listOf(errorMs, errorMs - length, errorMs + length).minBy { abs(it) }
     }
 
+    /**
+     * The detected beat that belongs to [sourceMs], or null when none does. A beat more than half a beat away is a
+     * neighbour of one the detector missed, or the last one before the drums stop: it says nothing about this moment.
+     */
+    fun detectedBeatAt(beats: List<Long>, sourceMs: Double, bpm: Double): Long? {
+        if (!sourceMs.isFinite() || bpm <= 0.0) return null
+        val index = beats.binarySearch(sourceMs.toLong())
+        val next = if (index >= 0) index else -index - 1
+        return listOfNotNull(beats.getOrNull(next - 1), beats.getOrNull(next))
+            .minByOrNull { abs(it - sourceMs) }?.takeIf { abs(it - sourceMs) <= 30_000.0 / bpm }
+    }
+
     /** Beat-lock observations from installed source maps, never the planner's average-BPM clock. */
     fun beatLagsMs(
         plan: TransitionPlanV1, geometry: RenderGeometryV1, out: TrackAnalysisV3, incoming: TrackAnalysisV3,
@@ -128,26 +140,22 @@ object MusicalEventAlignment {
         if (!step.isFinite() || step <= 0.0) return emptyList()
         val start = maxOf(plan.approachMs,
             (move.incomingLoopReleaseMixSec ?: plan.recipeParams["incomingHoldSec"] ?: 0.0) * 1000)
-        fun error(deck: DeckRenderSetupV1, beats: List<Long>, at: Double): Double? {
+        fun error(deck: DeckRenderSetupV1, track: TrackAnalysisV3, at: Double): Double? {
             val source = sourceAt(deck, at, sampleRate) ?: return null
             val before = sourceAt(deck, at - 1.0, sampleRate) ?: return null
             val after = sourceAt(deck, at + 1.0, sampleRate) ?: return null
             val rate = (after - before) / 2
             // A physical loop wrap is not a negative playback rate.
             if (!rate.isFinite() || rate !in .5..2.0) return null
-            val index = beats.binarySearch(source.toLong())
-            val next = if (index >= 0) index else -index - 1
-            val nearest = listOfNotNull(beats.getOrNull(next - 1), beats.getOrNull(next))
-                .minByOrNull { abs(it - source) } ?: return null
-            return (nearest - source) / rate
+            return (detectedBeatAt(track.beatsMs, source, track.bpm) ?: return null).minus(source) / rate
         }
         val clock = BlendTempoClock.from(plan)
         val observations = clock?.coincidenceTimes(60.0 / out.bpm, 60.0 / incoming.bpm, start / 1000)
             ?.map { it * 1000 } ?: generateSequence(start) { it + step }
         return observations.takeWhile { it <= plan.overlapDurationMs }
             .mapNotNull { at ->
-                val a = error(geometry.out, out.beatsMs, at)
-                val b = error(geometry.inbound, incoming.beatsMs, at)
+                val a = error(geometry.out, out, at)
+                val b = error(geometry.inbound, incoming, at)
                 if (a != null && b != null) b - a else null
             }.toList()
     }

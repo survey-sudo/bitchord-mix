@@ -142,6 +142,24 @@ class EngineTransportStressTest {
         }
     }
 
+    /**
+     * The sleep timer switched on while the next song already sounds: the mix plays out and playback stops
+     * there, on the song that was playing and at its own end, never at the next song's position.
+     */
+    @Test fun theSleepTimerDuringAMixStopsOnTheSongsOwnPosition() {
+        val seeds = 1L..8L
+        var mixes = 0
+        var fades = 0
+        for (seed in seeds) {
+            val listener = Listener(seed)
+            try { listener.sleepDuringMix() } finally { listener.close() }
+            assertTrue(listener.failures.joinToString("\n"), listener.failures.isEmpty())
+            mixes += listener.count("HANDOVER")
+            fades += listener.count("GAPLESS_BOUNDARY")
+        }
+        assertTrue("mixes=$mixes fades=$fades", mixes > 0 && fades > 0)
+    }
+
     private inner class Listener(private val seed: Long, private val albumOrder: Boolean = false,
         private val repeatOne: Boolean = false, private val noRequest: Boolean = false) {
         private val random = Random(seed)
@@ -401,14 +419,14 @@ class EngineTransportStressTest {
         private fun plain(n: Int) = MediaItem.Builder().setMediaId("song$n").setUri(Uri.parse("file:///song$n")).build()
 
         /** Three songs, from just before the end of the first until the mix into the second has taken over. */
-        private fun playIntoTakeover() {
+        private fun playIntoTakeover(lead: Long = 4_000) {
             op("start") {
                 player.setMediaItems(List(3) { plain(it) })
                 player.prepare()
                 player.play()
             }
             listen(30)
-            op("seekLate") { player.seekTo(length() - 4_000) }
+            op("seekLate") { player.seekTo(length() - lead) }
         }
 
         /** The queue prunes the outgoing song at the takeover, as the service does for a played user-queue item. */
@@ -447,6 +465,26 @@ class EngineTransportStressTest {
             listen(100)
             if (player.currentMediaItem?.mediaId != "song0")
                 fail("song0 was sought back to 0:00 and ${player.currentMediaItem?.mediaId} was shown")
+        }
+
+        fun sleepDuringMix() {
+            playIntoTakeover(lead = 8_500)
+            var guard = 0
+            while (guard++ < 600) {
+                tick()
+                val t = player.mixTimeline
+                val heard = player.heardFrame
+                if (t != null && t.running && heard != null && heard >= t.firstIn) break
+            }
+            if (player.currentMediaItem?.mediaId != "song0") { fail("the mix had already taken over"); return }
+            op("sleepOn") { stopAfter = true; player.onStopAfterTrackChanged(true) }
+            val before = player.currentPosition
+            guard = 0
+            while (guard++ < 600 && player.playbackState != Player.STATE_ENDED) tick()
+            if (player.playbackState != Player.STATE_ENDED || player.currentMediaItem?.mediaId != "song0")
+                fail("the sleep timer did not stop on song0 but on ${player.currentMediaItem?.mediaId}")
+            if (player.currentPosition < before)
+                fail("song0 stopped at ${player.currentPosition} ms after it was heard at $before ms")
         }
 
         fun run() {

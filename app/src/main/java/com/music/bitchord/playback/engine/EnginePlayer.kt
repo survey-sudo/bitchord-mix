@@ -389,7 +389,18 @@ internal class EnginePlayer(
     private fun position() = when {
         state != Player.STATE_READY -> targetMs
         inPlaceSeeking -> targetMs
-        else -> output?.source?.div(48) ?: targetMs
+        else -> output?.let { ownSource(it) / 48 } ?: targetMs
+    }
+
+    /**
+     * The heard frame of [index]'s own song. The output's source follows the engine's decks, and the moment a
+     * boundary is heard that is already the next song, while [index] moves only when [cross] runs, up to a
+     * poll later (and not at all when the sleep timer stops there). Until then this song is at its end.
+     */
+    private fun ownSource(out: EngineOutput): Long {
+        val source = out.source  // before the head, which the writer publishes after it
+        val pending = boundary ?: return source
+        return if (out.head - LATENCY >= pending[1]) ownEnd(pending) ?: source else source
     }
 
     /**
@@ -408,7 +419,7 @@ internal class EnginePlayer(
             } ?: return targetMs
             return heard / 48
         }
-        val sourceMs = out.source / 48
+        val sourceMs = ownSource(out) / 48
         val running = timeline?.takeIf { it.generation == generation && !it.safetyNet && it.running }
         if (running == null || out.head - LATENCY < running.firstIn) {
             shownScriptMs = -1L
@@ -1059,7 +1070,8 @@ internal class EnginePlayer(
         }
     }
 
-    private fun quality(id: String): String = analyzer.analysisFor(id).takeIf { it.isUsable }?.quality.orEmpty()
+    private fun quality(id: String): String = analyzer.analysisFor(id).takeIf { it.isUsable }
+        ?.let { if (it.isComplete) TrackAnalysis.QUALITY_FULL else it.quality }.orEmpty()
 
     /**
      * Gives the native engine this pair's safety-net fade (see [fallbackFadeFor]) the moment B is loaded,
@@ -1375,7 +1387,7 @@ internal class EnginePlayer(
             pruned = false
             play = false
             intentReason = Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST
-            targetMs = position()
+            targetMs = ownEnd(v)?.div(48) ?: position()
             state = Player.STATE_ENDED
             focus.release()
             syncPlay()
@@ -1403,7 +1415,7 @@ internal class EnginePlayer(
         // A pruned outgoing song leaves [index] on B already: B is the next, never the song after it.
         val next = successor?.let { items.indexOf(it) }?.takeIf { it >= 0 && (heardIn != null || pruned) } ?: nextIndex()
         if (next < 0) {
-            targetMs = position()
+            targetMs = ownEnd(v)?.div(48) ?: position()
             state = Player.STATE_ENDED
             focus.release()
             syncPlay()
@@ -1816,6 +1828,11 @@ internal fun outdatedBySeek(name: String, inPlaceSeeking: Boolean, seekStale: Bo
 /** The heard position has reached the noted boundary [pending] and no seek is moving the engine away from it. */
 internal fun crossDue(pending: LongArray?, heard: Long, inPlaceSeeking: Boolean, seekStale: Boolean): Boolean =
     pending != null && !seekStale && !inPlaceSeeking && heard >= pending[1]
+
+/** The outgoing song's last frame at the boundary [event] (its terminal state), when the engine went on to
+ * another deck there; null for the end of the queue, where the song that ended is still the engine's own. */
+internal fun ownEnd(event: LongArray): Long? =
+    event[9].takeIf { event[0] == 5L || event[0] == 9L }
 
 // Native HANDOVER (event 5) carries the script end frame and generation. A cancelled
 // script, a gapless boundary or a safety fade must never revive an earlier mix.

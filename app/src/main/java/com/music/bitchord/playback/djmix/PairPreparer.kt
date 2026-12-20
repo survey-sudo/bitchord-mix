@@ -990,7 +990,8 @@ class PairPreparer(
         }
         var updated = analysis.copy(
             breathPocketsMs = breaths,
-            vocalPresence50fps = mergeStemVocalPresence(
+            // A bounded long song has no whole-song curve to overlay; zeros around the stem would read as measured silence.
+            vocalPresence50fps = if (analysis.provenance?.boundedHeadTail == true) analysis.vocalPresence50fps else mergeStemVocalPresence(
                 analysis.vocalPresence50fps,
                 vmr.activation,
                 stems.regionStartSec,
@@ -2432,8 +2433,8 @@ class PairPreparer(
         if (!rawOut.isUsable || !rawIn.isUsable) return
 
         val upgradedToFull =
-            (cur.outAnalysis?.quality != TrackAnalysis.QUALITY_FULL && rawOut.quality == TrackAnalysis.QUALITY_FULL) ||
-                (cur.inAnalysis?.quality != TrackAnalysis.QUALITY_FULL && rawIn.quality == TrackAnalysis.QUALITY_FULL)
+            (cur.outAnalysis?.isComplete != true && rawOut.isComplete) ||
+                (cur.inAnalysis?.isComplete != true && rawIn.isComplete)
         val outA = rawOut.copy(duration = request.outTrack.durationSec.takeIf { it.isFinite() && it > 1.0 } ?: rawOut.duration)
         val inA = rawIn.copy(duration = request.inTrack.durationSec.takeIf { it.isFinite() && it > 1.0 } ?: rawIn.duration)
         val outDur = request.outTrack.durationSec.takeIf { it.isFinite() && it > 1.0 } ?: outA.duration
@@ -3219,7 +3220,10 @@ class PairPreparer(
             StemWindowPlanner.barSeconds(bpm, fallbackBeatSec)
 
         internal fun analysisSignature(out: TrackAnalysis, inn: TrackAnalysis): String =
-            "${out.status}:${out.quality}:${(out.bpm * 10).toInt()}|${inn.status}:${inn.quality}:${(inn.bpm * 10).toInt()}"
+            listOf(out, inn).joinToString("|") {
+                // A finished long song keeps quality HEAD; by quality alone it would pass for its own opening.
+                "${it.status}:${if (it.isComplete) TrackAnalysis.QUALITY_FULL else it.quality}:${(it.bpm * 10).toInt()}"
+            }
 
         private fun songMapsEquivalent(a: SongMap?, b: SongMap?): Boolean {
             if (a === b) return true

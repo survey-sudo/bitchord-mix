@@ -595,6 +595,16 @@ internal object ClubEnginePlanner {
         } }
     }
 
+    /** Runway shortfall at a collapse that is rounding, not music: under half a beat and never above 250 ms. */
+    internal fun subBeatRunwayToleranceMs(beatMs: Double): Double = minOf(beatMs * 0.5, 250.0)
+
+    /**
+     * Whether the blend needs an artificial outro loop. A runway only a sub-beat short of the blend, while the blend
+     * still ends inside A, is played through naturally instead of stretching A with a loop.
+     */
+    internal fun needsOutroLoop(naturalRunwayMs: Double, neededRunwayMs: Double, endsInsideA: Boolean, beatMs: Double): Boolean =
+        naturalRunwayMs + (if (endsInsideA) subBeatRunwayToleranceMs(beatMs) else 0.0) < neededRunwayMs
+
     /** A closing fade that measurement confirms: where it starts and how long it stays above -60 LUFS. */
     internal class NaturalFade(val startMs: Long, val audibleTailMs: Long)
 
@@ -1445,7 +1455,7 @@ internal object ClubEnginePlanner {
                     out.phraseSpans.firstOrNull { it.role == DjPhraseRole.BREAKDOWN_BEATLESS &&
                         it.endMs > start && it.startMs < start + leadAndActive }?.startMs).minOrNull()
                 val afterApproach = ceil(start + lead).toLong()
-                body = collapse?.let {
+                val afterCollapse = collapse?.let {
                     AutoOutroExtender.capture(out, afterApproach,
                         minOf(it, outEnd, (start + sourceBeforeStrike).roundToLong()))
                 }
@@ -1453,7 +1463,13 @@ internal object ClubEnginePlanner {
                 val naturalRunway = runwayEnd - (start + lead)
                 val neededRunway = if (tempoClock != null) leadAndActive - lead else
                     (if (modern) maxBars * 4 * beat else active.toDouble()) * move.outgoingRate
-                val needsLoop = naturalRunway < neededRunway
+                // A runway a hair short of the blend at a collapse (rounding of a beat grid or dropout edge) is not a
+                // reason to stretch the outro: tolerate under half a beat (<= 250 ms) while the blend still ends inside A.
+                val subBeatTol = subBeatRunwayToleranceMs(outBeatMs)
+                val endsInsideA = start + leadAndActive <= outEnd + 1
+                val needsLoop = needsOutroLoop(naturalRunway, neededRunway, endsInsideA, outBeatMs)
+                // A that reaches the end of the blend on its own needs no bed carried under it either.
+                body = afterCollapse?.takeIf { needsLoop }
                 val outroEarliest = if (extendLoops) maxOf(afterApproach, outEnd - 60_000L) else afterApproach
                 val outroLatest = minOf(runwayEnd, maxOf(afterApproach + outBar, (start + leadAndActive).roundToLong()))
                 autoOutro = if ((needsLoop || extendLoops) && !pairedArrival && outroEarliest < outroLatest) {
@@ -1471,7 +1487,8 @@ internal object ClubEnginePlanner {
                 val loopFits = loopEnd != null && loopRelease != null &&
                     loopEnd + (release - loopRelease) * move.outgoingRate <= runwayEnd + 1
                 if (!loopFits) loopReleaseMixMs = null
-                val fits = loopFits || acousticEnd <= (if (compact) outEnd else runwayEnd)
+                val fitTol = if (!compact && endsInsideA) subBeatTol.toLong() else 0L
+                val fits = loopFits || acousticEnd <= (if (compact) outEnd else runwayEnd + fitTol)
                 if (!(protected || compact)) gates.phrase++ else if (!fits) gates.fit++
                 if ((protected || compact) && fits) {
                     chosenCue = cueCandidate
