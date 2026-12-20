@@ -150,6 +150,24 @@ class QueueWindowTest {
     }
 
     @Test
+    fun reorderAfterNextPermutesOnlyTheSuffixAndKeepsInverseAndSnapshotsConsistent() {
+        val window = QueueWindow(10, shuffleSeed = 31L).startAt(4, shuffle = true)
+        val prefix = window.order.take(window.cursor + 2)
+        val suffix = window.order.drop(window.cursor + 2)
+        val newSuffix = suffix.reversed()
+
+        assertTrue(window.reorderAfterNext(newSuffix))
+        assertEquals(prefix, window.order.take(window.cursor + 2))
+        assertEquals(newSuffix, window.order.drop(window.cursor + 2))
+        assertEquals(window.order.indices.toList(), window.order.mapIndexed { index, canonical -> window.posOf[canonical] })
+        assertEquals(window.snapshot(), QueueWindow.restore(window.snapshot()).snapshot())
+
+        assertFalse(window.reorderAfterNext(newSuffix.drop(1)))
+        assertFalse(window.reorderAfterNext(newSuffix.dropLast(1) + newSuffix.first()))
+        assertEquals(newSuffix, window.order.drop(window.cursor + 2))
+    }
+
+    @Test
     fun snapshotRestoresLogicalState() {
         val original = QueueWindow(30, shuffleSeed = 17L).startAt(11, shuffle = true)
         original.advanceAutomatically()

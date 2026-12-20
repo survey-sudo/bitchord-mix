@@ -491,6 +491,24 @@ class QueueWindow(
     fun toggleShuffle(enabled: Boolean = !shuffled): QueueWindow = setShuffle(enabled)
 
     /**
+     * Reorder the rest of the active cycle from cursor + 2 onward while keeping the
+     * current item and the already-prepared next item pinned. [newOrder] must be a
+     * permutation of the canonical indices currently in that suffix.
+     */
+    fun reorderAfterNext(newOrder: List<Int>): Boolean {
+        if (currentIndex == null) return false
+        val start = logicalCursor + 2
+        if (start > logicalOrder.size) return false
+        if (newOrder.size != logicalOrder.size - start) return false
+        if (newOrder.size != newOrder.toSet().size) return false
+        val suffix = logicalOrder.copyOfRange(start, logicalOrder.size).toSet()
+        if (newOrder.toSet() != suffix) return false
+        newOrder.forEachIndexed { offset, canonical -> logicalOrder[start + offset] = canonical }
+        rebuildInverse()
+        return true
+    }
+
+    /**
      * Commit a previously planned entry.  Same-cycle commits are explicit seeks.  A next-cycle
      * entry commits exactly one planned repeat-all transition; reading [slice] or [upcoming] alone
      * never performs this transition.

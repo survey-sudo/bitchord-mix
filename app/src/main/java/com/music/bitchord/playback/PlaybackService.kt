@@ -131,6 +131,11 @@ import com.music.bitchord.data.lyrics.LyricsRepository
 import com.music.bitchord.djmix.core.analysis.VocalPhraseTracker
 import com.music.bitchord.djmix.core.contracts.LyricPhraseSpan
 import com.music.bitchord.djmix.core.contracts.TelemetryEventType
+import com.music.bitchord.djmix.core.planner.CamelotKey
+import com.music.bitchord.djmix.core.planner.SmartShuffle
+import com.music.bitchord.djmix.core.planner.SmartShuffleTrack
+import com.music.bitchord.playback.djmix.store.AnalysisLookupResult
+import com.music.bitchord.playback.djmix.store.DjmixAnalysisStore
 import com.music.bitchord.data.lyrics.LyricsSource
 import com.music.bitchord.data.model.NOTIFICATION_ART_PX
 import com.music.bitchord.data.model.PlaybackSourceType
@@ -1551,6 +1556,11 @@ class PlaybackService : MediaLibraryService() {
     private var boundedTopUpJob: Job? = null
     /** Coalesced bounded edits waiting for CrossfadeController settlement. */
     private var boundedEditState = BoundedQueueEditState()
+    private var smartShuffleJob: Job? = null
+    private var smartShufflePending = false
+    private var smartShuffleSuppressedToken: String? = null
+    private var smartShuffleSuppressedCycle: Long? = null
+    private var smartShuffleHandledKey: String? = null
 
     private val localBitrateCache = ConcurrentHashMap<String, Int>()
 
@@ -2995,6 +3005,7 @@ class PlaybackService : MediaLibraryService() {
         cast = speakers,
         onShuffleRequest = ::toggleShuffleFromSession,
         onLockedRefusal = ::reportPartyLocked,
+        onQueueReorder = ::noteManualQueueReorder,
     ) { lastPublishedSubtitle }
 
     /**
@@ -3359,6 +3370,7 @@ class PlaybackService : MediaLibraryService() {
                 loudnessB.setBlendTrim(trim)
             },
             onSettled = {
+                if (smartShufflePending) requestSmartShuffle()
                 if (boundedEditState.hasPendingEdits) {
                     scope.launch {
                         applyDeferredBoundedQueueEdit()
@@ -4659,6 +4671,7 @@ class PlaybackService : MediaLibraryService() {
         // resolveMediaItems: retain canonical metadata, URI, and occurrence identity.
         activePlayer.replaceMediaItem(from, QueueShuffle.withQueueMetadata(item, newTier = QueueTier.USER_QUEUE))
         if (from != target) activePlayer.moveMediaItem(from, target)
+        noteManualQueueReorder()
         if (from == target) {
             val entryId = item.queueEntryId
             if (entryId != null) {
@@ -4726,12 +4739,16 @@ class PlaybackService : MediaLibraryService() {
             window.setShuffle(edit.desiredShuffle, shuffleSeed = Random.nextLong())
             QueueShuffle.setEnabled(edit.desiredShuffle)
             AppSettings.setShuffleEnabled(edit.desiredShuffle)
+            smartShuffleSuppressedToken = null
+            smartShuffleSuppressedCycle = null
+            smartShuffleHandledKey = null
             replaceBoundedUpcoming(exoPlayer, window)
         }
         if (edit.refresh) replaceBoundedUpcoming(exoPlayer, window)
         if (edit.topUp) {
             applyBoundedContextTopUp()
         }
+        if (edit.desiredShuffle != null) requestSmartShuffle()
         refreshCustomLayouts()
     }
 
@@ -4757,6 +4774,134 @@ class PlaybackService : MediaLibraryService() {
             )
         }
         QueueShuffle.replaceChanged(exoPlayer, from, exoPlayer.mediaItemCount, users + context + autoplay)
+    }
+
+    private fun isSmartShuffleSuppressed(window: QueueWindow): Boolean =
+        smartShuffleSuppressedToken == boundedContextToken &&
+            smartShuffleSuppressedCycle == window.cycleId
+
+    private fun cancelSmartShuffle() {
+        smartShufflePending = false
+        smartShuffleJob?.cancel()
+        smartShuffleJob = null
+    }
+
+    /** A manual queue edit owns this cycle's order until shuffle is toggled or the context restarts. */
+    private fun noteManualQueueReorder() {
+        val window = boundedContextWindow ?: return
+        val token = boundedContextToken ?: return
+        smartShuffleSuppressedToken = token
+        smartShuffleSuppressedCycle = window.cycleId
+        smartShuffleHandledKey = null
+        cancelSmartShuffle()
+    }
+
+    private fun requestSmartShuffle() {
+        val exoPlayer = activePlayer ?: return
+        val window = boundedContextWindow ?: return
+        val token = boundedContextToken ?: return
+        smartShufflePending = false
+        smartShuffleJob?.cancel()
+        smartShuffleJob = null
+        if (!AppSettings.smartFadeEnabled.value || !window.isShuffleEnabled ||
+            ListenTogether.state.value.inParty ||
+            exoPlayer.repeatMode == Player.REPEAT_MODE_ONE ||
+            exoPlayer.currentMediaItem?.queueTier != QueueTier.CONTEXT ||
+            isSmartShuffleSuppressed(window)
+        ) return
+        if (crossfade?.isTransitioning() == true) {
+            smartShufflePending = true
+            return
+        }
+        val store = processDjmixServices?.store ?: return
+        val generation = boundedEditState.contextGeneration
+        val cursor = window.cursor
+        val cycle = window.cycleId
+        val current = window.currentCanonicalIndex ?: return
+        val key = "$token:$generation:$cycle:$cursor:$current"
+        if (smartShuffleHandledKey == key) return
+        val snapshot = boundedContextRegistry.snapshot() ?: return
+        if (snapshot.contextToken != token) return
+        val upcoming = window.upcoming(WINDOW_AHEAD, repeatAll = false)
+        if (upcoming.size < 2) return
+        // Rows the listener dragged are not in the window's order, and a restart forgets who moved them:
+        // where the two differ, the visible queue wins.
+        val visible = (exoPlayer.currentMediaItemIndex + 1 until exoPlayer.mediaItemCount).map(exoPlayer::getMediaItemAt)
+            .filter { it.queueTier == QueueTier.CONTEXT && (it.contextCycleId ?: cycle) == cycle }
+            .mapNotNull(QueueShuffle::getCanonicalIndex)
+        if (visible.zip(upcoming).any { (index, entry) -> index != entry.canonicalIndex }) return
+        val nextEntry = upcoming.first()
+        val slots = upcoming.drop(1).take(SmartShuffle.POOL_LIMIT)
+        if (slots.size < 3) return
+        smartShuffleHandledKey = key
+        smartShuffleJob = scope.launch {
+            val ordered = withContext(Dispatchers.IO) {
+                val anchor = snapshot.songs.getOrNull(nextEntry.canonicalIndex)
+                    ?.let { smartShuffleTrack(store, it) }
+                val pool = slots.mapNotNull { entry ->
+                    snapshot.songs.getOrNull(entry.canonicalIndex)
+                        ?.let { smartShuffleTrack(store, it) }
+                        ?.let { entry.canonicalIndex to it }
+                }
+                if (pool.size < 3) return@withContext null
+                val order = SmartShuffle.orderIndices(anchor, pool.map { it.second })
+                pool.map { it.first } to order.map { pool[it].first }
+            } ?: return@launch
+            if (boundedContextWindow !== window || boundedContextToken != token) return@launch
+            if (boundedEditState.contextGeneration != generation) return@launch
+            if (window.cursor != cursor || window.cycleId != cycle || window.currentCanonicalIndex != current) return@launch
+            if (activePlayer !== exoPlayer) return@launch
+            if (!AppSettings.smartFadeEnabled.value || !window.isShuffleEnabled) return@launch
+            if (ListenTogether.state.value.inParty || exoPlayer.repeatMode == Player.REPEAT_MODE_ONE) return@launch
+            if (crossfade?.isTransitioning() == true) return@launch
+            if (isSmartShuffleSuppressed(window)) return@launch
+            val (poolCanonicals, orderedCanonicals) = ordered
+            val start = cursor + 2
+            if (start > window.order.size) return@launch
+            val poolPositions = poolCanonicals.map { window.posOf[it] }.sorted()
+            if (poolPositions.any { it < start } || poolPositions.zipWithNext().any { (a, b) -> a >= b }) {
+                return@launch
+            }
+            val suffix = window.order.subList(start, window.order.size).toMutableList()
+            poolPositions.forEachIndexed { index, position -> suffix[position - start] = orderedCanonicals[index] }
+            if (!window.reorderAfterNext(suffix)) return@launch
+            replaceBoundedUpcoming(exoPlayer, window)
+        }
+    }
+
+    /** Read-only cached lookup; never requests analysis. Must run off the playback thread. */
+    private fun smartShuffleTrack(store: DjmixAnalysisStore, song: Song): SmartShuffleTrack? {
+        val analysis = (store.getAnalysis(song.videoId, null, emptyMap()) as? AnalysisLookupResult.Fresh)
+            ?.analysis?.takeIf { it.isUsable } ?: return null
+        val loud = analysis.loudSectionP90Lufs.toDouble()
+        val shortTerm = analysis.shortTermLufsCurve.filter { it.isFinite() }
+        val hasLoudness = shortTerm.isNotEmpty() && loud.isFinite()
+        val openingLufs = if (hasLoudness) shortTerm.take(8).average() - loud else Double.NaN
+        val closingLufs = if (hasLoudness) shortTerm.takeLast(8).average() - loud else Double.NaN
+        val vocal = analysis.vocalPresence50fps
+        val vocalFrames = 20 * 50
+        val openingVocal = if (vocal.isEmpty()) 0.0 else {
+            val window = vocal.take(vocalFrames)
+            window.count { it >= 0.5f }.toDouble() / window.size
+        }
+        val closingVocal = if (vocal.isEmpty()) 0.0 else {
+            val window = vocal.takeLast(vocalFrames)
+            window.count { it >= 0.5f }.toDouble() / window.size
+        }
+        val camelot = if (analysis.keyConfidence >= CamelotKey.MIN_KEY_CONFIDENCE) {
+            CamelotKey.parse(analysis.keyCamelot)
+        } else null
+        return SmartShuffleTrack(
+            id = song.videoId,
+            artist = song.artist,
+            bpm = analysis.bpm,
+            gridConfidence = analysis.gridConfidence,
+            camelot = camelot,
+            openingLufs = openingLufs,
+            closingLufs = closingLufs,
+            openingVocal = openingVocal,
+            closingVocal = closingVocal,
+        )
     }
 
     /**
@@ -4789,6 +4934,10 @@ class PlaybackService : MediaLibraryService() {
         }
         BoundedContextPersistence.clearImmediately()
         boundedEditState = BoundedQueueEdits.invalidateContext(boundedEditState)
+        cancelSmartShuffle()
+        smartShuffleSuppressedToken = null
+        smartShuffleSuppressedCycle = null
+        smartShuffleHandledKey = null
 
         val source = request.source
         val requestedSongs = request.songs
@@ -4888,6 +5037,10 @@ class PlaybackService : MediaLibraryService() {
         boundedContinuationJob = null
         boundedTopUpJob?.cancel()
         boundedTopUpJob = null
+        cancelSmartShuffle()
+        smartShuffleSuppressedToken = null
+        smartShuffleSuppressedCycle = null
+        smartShuffleHandledKey = null
         boundedContextRegistry.register(
             contextToken = "cleared:${UUID.randomUUID()}",
             sourceKey = "cleared",
@@ -5797,6 +5950,7 @@ class PlaybackService : MediaLibraryService() {
             }
         }
         scheduleBoundedContextTopUp()
+        if (!isQueueUndoRestoring(exoPlayer)) requestSmartShuffle()
         // A *different* track is a clean slate for [recoverFrom], and so is the
         // same track becoming current for any reason other than that method's
         // own retry. The distinction is the whole of the reported loading loop.
@@ -10598,6 +10752,8 @@ class PlaybackService : MediaLibraryService() {
         private val onShuffleRequest: () -> Unit,
         /** A locked listener's action was refused here; tell them why. */
         private val onLockedRefusal: () -> Unit,
+        /** A controller moved a queue row; Smart Shuffle leaves that cycle alone. */
+        private val onQueueReorder: () -> Unit = {},
         private val getSubtitle: () -> String?,
     ) : ForwardingPlayer(player), CastSink {
 
@@ -11127,12 +11283,14 @@ class PlaybackService : MediaLibraryService() {
 
         override fun moveMediaItem(currentIndex: Int, newIndex: Int) {
             if (refused()) return
+            onQueueReorder()
             onAutoMixInterruptingIntent()
             super.moveMediaItem(currentIndex, newIndex)
         }
 
         override fun moveMediaItems(fromIndex: Int, toIndex: Int, newIndex: Int) {
             if (refused()) return
+            onQueueReorder()
             onAutoMixInterruptingIntent()
             super.moveMediaItems(fromIndex, toIndex, newIndex)
         }
