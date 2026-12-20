@@ -725,6 +725,7 @@ class EngineDeterministicReplayTest {
         // What the screen showed.
         private var calm = 0
         private var shownItem: String? = null
+        private var shownEntry: String? = null
         private var shownMs = 0L
         private var wrongMs = 0
         private var sinceOp = 0
@@ -1293,7 +1294,7 @@ class EngineDeterministicReplayTest {
             // a moment (the device's own settle wait is bounded by 100 ms): wait it out, so the next engine starts clean.
             Thread.sleep(OUTPUT_CLOSE_MS)
             shadowOf(Looper.getMainLooper()).idle()
-            shownItem = null; shownMs = -1L; shownUiId = null; shownUiEntry = null; previousUiId = null
+            shownItem = null; shownEntry = null; shownMs = -1L; shownUiId = null; shownUiEntry = null; previousUiId = null
             settledHeardMs = -1L
             stallMs = 0
             blendMs = 0
@@ -1448,16 +1449,17 @@ class EngineDeterministicReplayTest {
         /** One song, alone, at the place shown: what is shown is what is heard, once it has settled. */
         private fun look(p: EnginePlayer, playing: Boolean) {
             val item = p.currentMediaItem?.mediaId
+            val entry = p.currentMediaItem?.queueEntryId
             val ms = p.currentPosition
             sinceOp += TICK_MS.toInt()
             settledHeardMs = -1L
-            if (item != shownItem) {
+            if (item != shownItem || entry != shownEntry) {
                 // A -> B -> A with nobody touching anything: the old cover flashing back at the end of a mix.
                 if (item == itemBefore && sinceOp > 1_000 && sinceOp - changedAt < 2_500 && shownItem != null && item != shownItem)
                     fail("COVER_FLASH_BACK", "$shownItem was shown, then $item came back after ${sinceOp - changedAt} ms")
                 // A change right after a skip is the listener's own; what follows it may well be that song again.
                 itemBefore = shownItem.takeIf { sinceOp > 500 }; changedAt = sinceOp
-                calm = 0; shownItem = item
+                calm = 0; shownItem = item; shownEntry = entry
             } else if (shownMs >= 0 && ms < shownMs - 40 && p.playbackState == Player.STATE_READY && calm > 0) {
                 // One song on repeat starts over without changing the item.
                 if (ms > 4_000) fail("POSITION_RAN_BACK", "position of $item ran back from $shownMs to $ms")
@@ -1482,7 +1484,7 @@ class EngineDeterministicReplayTest {
                 fail("SHOWN_NOT_HEARD", "shows $item at $ms ms, but hears ${if (other) "$really" else "it"} at ${frame / 48} ms")
             }
             if (screen != null && calm > 2_000 && p.mixTimeline == null) fail("STALE_AUTOMIX_SCREEN", "AutoMix still on screen: $screen")
-            settledHeardMs = frame / 48L
+            if (wrongMs == 0) settledHeardMs = frame / 48L
         }
 
         // ----- the screen: what the UI model shows and the clock it polls --------------------------------------

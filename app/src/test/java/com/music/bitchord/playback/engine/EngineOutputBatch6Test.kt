@@ -16,9 +16,11 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.ConscryptMode
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class, manifest = Config.NONE, shadows = [FakeSpeakerTrack::class])
+@ConscryptMode(ConscryptMode.Mode.OFF)
 class EngineOutputBatch6Test {
     @Test fun bluetoothProfileStaysPowerSavingWithAtLeast80Ms() {
         val profile = OutputBuffering.trackProfileFor(AudioRouting.Kind.BLUETOOTH, 0)
