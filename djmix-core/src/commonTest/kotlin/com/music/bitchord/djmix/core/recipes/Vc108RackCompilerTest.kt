@@ -344,7 +344,7 @@ class Vc108RackCompilerTest {
         val fixture = CanonicalFixture(release = 32.0)
         val signatures = DjTechnique.entries.filter { it == it.signatureMove }.mapNotNull { technique ->
             val id = technique.trueDjRecipeId
-            val level = DjLevel.entries.lastOrNull { ForbiddenFxGuard.modeRefusal(it, id, technique) == null }
+            val level = DjLevel.entries.lastOrNull { ForbiddenFxGuard.modeRefusal(it, id) == null }
             val recipe = RecipeRegistry.builtIn(id)
             if (level != null && recipe != null) Triple(technique, level, recipe) else null
         }
@@ -655,16 +655,18 @@ class Vc108RackCompilerTest {
     @Test
     fun universalBansAndUnguardedRackRefusalsRemainIndependentOfEnergy() {
         for (level in DjLevel.entries) {
-            for (id in listOf("F2", "F7", "F9", "S4")) {
-                assertNotNull(ForbiddenFxGuard.modeRefusal(level, id, null))
+            for (id in listOf("F2", "F7", "F9")) {
+                assertNotNull(ForbiddenFxGuard.modeRefusal(level, id))
             }
+            // The hard echo-out is unwanted in Festival only.
+            assertEquals(level == DjLevel.FESTIVAL, ForbiddenFxGuard.modeRefusal(level, "S4") != null)
             for ((id, move) in listOf("S1" to DjTechnique.VELVET_BLEND, "C2" to DjTechnique.DUB_ECHO_FREEZE)) {
-                assertNull(ForbiddenFxGuard.modeRefusal(level, id, move))
+                assertNull(ForbiddenFxGuard.modeRefusal(level, id))
                 val script = CanonicalFixture().script().copy(djLevel = level, recipeId = id, archetypeTechnique = move)
                 val refused = assertIs<MixOutcome.Refused>(ScriptExecutionGuard.validate(script))
                 assertEquals("forbidden_unguarded_rack", refused.detail)
             }
-            assertNull(ForbiddenFxGuard.modeRefusal(level, "S5", DjTechnique.CLEAN_PHRASE_HANDOVER))
+            assertNull(ForbiddenFxGuard.modeRefusal(level, "S5"))
         }
     }
 

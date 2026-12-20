@@ -551,7 +551,7 @@ class NativeAcousticRepairTest {
         val p = plan(DjLevel.FESTIVAL)
         val offset = req.copy(inTrack = req.inTrack.copy(beatsMs = req.inTrack.beatsMs.map { it + 35 }))
         assertAdvisory(AcousticGate.G5_KICK_LOCK, offset, p)
-        assertNull(ForbiddenFxGuard.modeRefusal(DjLevel.FESTIVAL, p.recipeId, p.choreography?.technique))
+        assertNull(ForbiddenFxGuard.modeRefusal(DjLevel.FESTIVAL, p.recipeId))
     }
 
     @Test fun harmonyWarningDoesNotRerenderOrDegradeFestival() {

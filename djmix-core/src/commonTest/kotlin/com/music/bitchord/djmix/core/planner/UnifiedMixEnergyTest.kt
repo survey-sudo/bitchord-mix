@@ -144,13 +144,13 @@ class UnifiedMixEnergyTest {
         }
         for (energy in energies) {
             val level = legacyLevelForEnergy(energy)
-            for (recipe in listOf("F2", "F7", "F9", "S4")) {
-                assertNotNull(ForbiddenFxGuard.modeRefusal(level, recipe, null), recipe)
+            for (recipe in listOf("F2", "F7", "F9")) {
+                assertNotNull(ForbiddenFxGuard.modeRefusal(level, recipe), recipe)
             }
-            assertNull(ForbiddenFxGuard.modeRefusal(level, "C2", DjTechnique.DUB_ECHO_FREEZE))
-            assertNull(ForbiddenFxGuard.modeRefusal(level, "S1", DjTechnique.VELVET_BLEND))
+            assertNull(ForbiddenFxGuard.modeRefusal(level, "C2"))
+            assertNull(ForbiddenFxGuard.modeRefusal(level, "S1"))
             for (floor in listOf(DjTechnique.PHRASE_BLEND, DjTechnique.CLEAN_PHRASE_HANDOVER, DjTechnique.BREATH_CROSSFADE)) {
-                assertNull(ForbiddenFxGuard.modeRefusal(level, floor.trueDjRecipeId, floor))
+                assertNull(ForbiddenFxGuard.modeRefusal(level, floor.trueDjRecipeId))
             }
             val input = base.copy(mixEnergy = energy, inTrack = clashing)
             val layered = ClubEnginePlanner.generateCandidates(input, catalog).candidates.filter {

@@ -177,7 +177,7 @@ class PhraseBlendTest {
             DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE) }, "peak moves still offered: $techniques")
         assertTrue(offered.none { it.recipeId in setOf("F2", "F7", "F9", "S4", "S5") }, "${offered.map { it.recipeId }}")
         assertTrue(techniques.none { it in setOf(DjTechnique.BREATH_CROSSFADE, DjTechnique.CLEAN_PHRASE_HANDOVER) }, "$techniques")
-        assertTrue(offered.all { ForbiddenFxGuard.modeRefusal(DjLevel.FESTIVAL, it.recipeId, it.choreography?.technique) == null })
+        assertTrue(offered.all { ForbiddenFxGuard.modeRefusal(DjLevel.FESTIVAL, it.recipeId) == null })
         // What the ranker keeps is still Festival's own beat-matched play.
         val ranked = PairPlanner.planPortfolio(request).candidates
         assertTrue(ranked.isNotEmpty() && ranked.all { it.djLevel == DjLevel.FESTIVAL && it.choreography?.beatMatched == true })

@@ -506,7 +506,7 @@ class PocketPairPlannerTest {
 
         val plan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.plan(request)).value
         assertEquals(null, com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard.modeRefusal(
-            DjLevel.FESTIVAL, plan.recipeId, plan.choreography?.technique))
+            DjLevel.FESTIVAL, plan.recipeId))
         assertTrue(requireNotNull(plan.acousticVerification).qualityScore in 0.0..1.0)
     }
 }

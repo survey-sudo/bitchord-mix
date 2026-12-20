@@ -79,7 +79,7 @@ class SongALyricAndVc105RackTest {
                         stems = stems,
                         useNoStemVariant = noStem,
                     )
-                val modeRefusal = ForbiddenFxGuard.modeRefusal(plan.djLevel, id, plan.choreography?.technique)
+                val modeRefusal = ForbiddenFxGuard.modeRefusal(plan.djLevel, id)
                 if (modeRefusal != null) {
                     assertEquals(modeRefusal, assertIs<MixOutcome.Refused>(result, "$id/noStem=$noStem").detail)
                     continue

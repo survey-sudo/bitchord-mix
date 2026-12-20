@@ -202,7 +202,7 @@ class DjRecipeCatalogPolishTest {
         val plan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(result).value
         assertTrue(plan.frozenExitMs >= 130_000L, "exit ${plan.frozenExitMs}")
         assertEquals(null, com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard.modeRefusal(
-            DjLevel.SUBTLE, plan.recipeId, plan.choreography?.technique))
+            DjLevel.SUBTLE, plan.recipeId))
         assertFalse(plan.choreography?.hardVocalCut == true)
         assertTrue(plan.overlapDurationMs >= 2_500, "$plan")
     }
@@ -446,7 +446,7 @@ class DjRecipeCatalogPolishTest {
         val move = assertNotNull(plan.choreography)
         assertTrue(move.beatMatched)
         assertEquals(100, plan.mixEnergy)
-        assertEquals(null, com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard.transitionRefusal(plan.recipeId, move.technique))
+        assertEquals(null, com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard.modeRefusal(plan.djLevel, plan.recipeId))
     }
 
     @Test

@@ -93,11 +93,11 @@ class FloorUpgradeRecoveryTest {
                 val floor = assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.planFloor(req,
                     upgrade().copy(djLevel = level, mixEnergy = energy))).value
                 val move = assertNotNull(floor.choreography)
-                assertNull(ForbiddenFxGuard.modeRefusal(level, floor.recipeId, move.technique))
+                assertNull(ForbiddenFxGuard.modeRefusal(level, floor.recipeId))
                 assertEquals(incomingBpm == 124.0, move.beatMatched)
                 assertEquals(if (move.beatMatched) DjTechnique.PHRASE_BLEND else DjTechnique.CLEAN_PHRASE_HANDOVER, move.technique)
                 assertEquals(energy, floor.mixEnergy)
-                assertNull(ForbiddenFxGuard.modeRefusal(level, "S5", DjTechnique.BREATH_CROSSFADE))
+                assertNull(ForbiddenFxGuard.modeRefusal(level, "S5"))
             }
         }
     }

@@ -477,7 +477,7 @@ object RecipeInterpreter {
                 "Recipe '${recipe.id}' is disabled",
             )
         }
-        if (geometry != null) ForbiddenFxGuard.modeRefusal(plan.djLevel, recipe.id, plan.choreography?.technique)?.let {
+        if (geometry != null) ForbiddenFxGuard.modeRefusal(plan.djLevel, recipe.id)?.let {
             return MixOutcome.Refused(RefusalReason.CHOREOGRAPHY_UNAVAILABLE, it)
         }
         val clubEngine = plan.recipeParams["clubEngine"] == 1.0 && plan.choreography != null

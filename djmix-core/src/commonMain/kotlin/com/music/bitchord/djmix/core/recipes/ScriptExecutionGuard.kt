@@ -45,7 +45,7 @@ object ScriptExecutionGuard {
         plan: TransitionPlanV1,
         availableCapabilities: Set<FxCapability> = FxCapability.entries.toSet(),
     ): MixOutcome<TransitionScriptV1> {
-        ForbiddenFxGuard.modeRefusal(plan.djLevel, plan.recipeId, plan.choreography?.technique)?.let { return choreography(it) }
+        ForbiddenFxGuard.modeRefusal(plan.djLevel, plan.recipeId)?.let { return choreography(it) }
         if (script.djLevel?.let { it != plan.djLevel } == true || script.recipeId?.let { it != plan.recipeId } == true ||
             (plan.djLevel != DjLevel.SUBTLE && (script.djLevel != plan.djLevel || script.recipeId != plan.recipeId ||
                 script.archetypeTechnique != plan.choreography?.technique))
@@ -590,7 +590,7 @@ object ScriptExecutionGuard {
     ): MixOutcome.Refused? {
         ForbiddenFxGuard.refusal(recipe)?.let { return choreography(it) }
         if (recipe.id != plan.recipeId) return invalid("frozen_recipe_id_mismatch")
-        ForbiddenFxGuard.modeRefusal(plan.djLevel, recipe.id, plan.choreography?.technique)?.let { return choreography(it) }
+        ForbiddenFxGuard.modeRefusal(plan.djLevel, recipe.id)?.let { return choreography(it) }
         val unifiedMove = plan.recipeParams["clubEngine"] == 1.0 && plan.choreography != null && steps.isEmpty()
         if (!unifiedMove && !plan.djLevel.atLeast(recipe.level)) return choreography("recipe_level_ineligible")
         val release = plan.overlapDurationMs / 1000.0

@@ -79,7 +79,7 @@ class LastResortRecipeExclusionTest {
         assertEquals(request.mixEnergy, plan.mixEnergy)
         assertTrue(plan.isFloor)
         assertTrue(plan.recipeId in floorIds && plan.recipeId != "S4")
-        assertEquals(null, ForbiddenFxGuard.transitionRefusal(plan.recipeId, plan.choreography?.technique))
+        assertEquals(null, ForbiddenFxGuard.modeRefusal(plan.djLevel, plan.recipeId))
     }
 
     @Test
@@ -94,7 +94,7 @@ class LastResortRecipeExclusionTest {
 
     private fun assertNoAllowedMoves(level: DjLevel) {
         val allowedIds = com.music.bitchord.djmix.core.contracts.DjTechnique.entries.mapNotNull { move ->
-            move.trueDjRecipeId.takeIf { ForbiddenFxGuard.modeRefusal(level, it, move) == null }
+            move.trueDjRecipeId.takeIf { ForbiddenFxGuard.modeRefusal(level, it) == null }
         }.toSet()
         val outcome = PairPlanner.planLastResortMusicalExit(lastResortRequest(level, allowedIds))
         assertEquals(RefusalReason.CHOREOGRAPHY_UNAVAILABLE, requireRefused(outcome).reason)
@@ -108,7 +108,7 @@ class LastResortRecipeExclusionTest {
             assertTrue(plan.isFloor)
             assertTrue(requireOk(PairPlanner.plan(request)).planId != plan.planId)
             assertTrue(plan.recipeId != "C2" && !plan.isLastResort)
-            assertEquals(null, ForbiddenFxGuard.modeRefusal(level, plan.recipeId, plan.choreography?.technique))
+            assertEquals(null, ForbiddenFxGuard.modeRefusal(level, plan.recipeId))
         }
     }
 
@@ -152,7 +152,7 @@ class LastResortRecipeExclusionTest {
         val exact = requireOk(PairPlanner.planLastResortMusicalExit(request.copy(excludedRecipeIds = ignored + id)))
         assertTrue(exact.isFloor)
         assertTrue(exact.recipeId != id)
-        assertEquals(null, ForbiddenFxGuard.modeRefusal(request.djLevel, exact.recipeId, exact.choreography?.technique))
+        assertEquals(null, ForbiddenFxGuard.modeRefusal(request.djLevel, exact.recipeId))
     }
 
     @Test
@@ -161,7 +161,7 @@ class LastResortRecipeExclusionTest {
             val request = lastResortRequest(level, setOf("C2", "S4")).copy(minExitMs = 110_000)
             val plan = requireOk(PairPlanner.planLastResortMusicalExit(request))
             assertTrue(plan.frozenExitMs >= 110_000 && plan.choreography?.beatMatched == true)
-            assertEquals(null, ForbiddenFxGuard.modeRefusal(level, plan.recipeId, plan.choreography?.technique))
+            assertEquals(null, ForbiddenFxGuard.modeRefusal(level, plan.recipeId))
         }
     }
 }

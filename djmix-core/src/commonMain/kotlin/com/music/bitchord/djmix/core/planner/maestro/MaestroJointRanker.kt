@@ -370,7 +370,7 @@ internal object MaestroJointRanker {
             .filter { plan ->
                 val dropped = if (plan.recipeId in request.excludedRecipeIds) "excluded" else
                     if (plan.planId in request.excludedPlanIds) "failed-before" else
-                    ForbiddenFxGuard.transitionRefusal(plan.recipeId, plan.choreography?.technique)
+                    ForbiddenFxGuard.modeRefusal(plan.djLevel, plan.recipeId)
                         ?.let { "guard:" + it.substringBefore(':') }
                 if (dropped != null) trace?.reject(plan, dropped)
                 dropped == null

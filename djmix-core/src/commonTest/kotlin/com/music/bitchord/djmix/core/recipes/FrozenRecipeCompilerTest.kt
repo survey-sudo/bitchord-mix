@@ -34,7 +34,7 @@ class FrozenRecipeCompilerTest {
             for (noStem in listOf(false, true)) {
                 val result = RecipeInterpreter.compileFrozen(recipe, plan, f.geometry,
                     f.region(DeckTarget.OUT), f.region(DeckTarget.IN), stems, noStem)
-                val modeRefusal = ForbiddenFxGuard.modeRefusal(plan.djLevel, id, plan.choreography?.technique)
+                val modeRefusal = ForbiddenFxGuard.modeRefusal(plan.djLevel, id)
                 if (modeRefusal != null || !recipe.enabled) {
                     // 1.10-mix+1 / PR-5: banned or disabled recipes are refused at compilation.
                     val refused = assertIs<MixOutcome.Refused>(result, "$id/noStem=$noStem must refuse: $result")
@@ -91,7 +91,7 @@ class FrozenRecipeCompilerTest {
         assertFalse(noStem.envelopes.any { it.kind.isStem || it.kind == EnvelopeKind.LOW_DB })
 
         val s4 = requireNotNull(RecipeRegistry.builtIn("S4"))
-        val selected = f.plan(s4, DjLevel.CLUB)
+        val selected = f.plan(s4, DjLevel.FESTIVAL)
         val elevated = assertIs<MixOutcome.Refused>(RecipeInterpreter.compileFrozen(s4, selected, f.geometry,
             f.region(DeckTarget.OUT), f.region(DeckTarget.IN), useNoStemVariant = true))
         assertEquals("forbidden_hard_echo_out:S4", elevated.detail)
@@ -172,7 +172,7 @@ class FrozenRecipeCompilerTest {
         assertEquals(short, script.renderGeometry)
         assertEquals(16.05, short.out.stopAtMixSec)
         val echo = requireNotNull(RecipeRegistry.builtIn("S4"))
-        val rejected = RecipeInterpreter.compileFrozen(echo, f.plan(echo).copy(swapDownbeatMs = 76_000),
+        val rejected = RecipeInterpreter.compileFrozen(echo, f.plan(echo, DjLevel.FESTIVAL).copy(swapDownbeatMs = 76_000),
             short, f.region(DeckTarget.OUT, short), f.region(DeckTarget.IN, short), useNoStemVariant = true)
         assertEquals("forbidden_hard_echo_out:S4", assertIs<MixOutcome.Refused>(rejected).detail)
         val c5 = requireNotNull(RecipeRegistry.builtIn("C5"))

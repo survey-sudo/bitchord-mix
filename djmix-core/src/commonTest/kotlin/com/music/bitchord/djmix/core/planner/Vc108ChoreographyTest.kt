@@ -72,7 +72,7 @@ class Vc108ChoreographyTest {
         assertTrue(loopEnd * 1000 <= 33_450)
         assertTrue(loopEnd - loopStart in setOf(4.0, 8.0))
         assertWholeLoopRelease(move)
-        assertEquals(null, ForbiddenFxGuard.modeRefusal(req.djLevel, winner.recipeId, winner.choreography?.technique))
+        assertEquals(null, ForbiddenFxGuard.modeRefusal(req.djLevel, winner.recipeId))
     }
 
     @Test
@@ -145,7 +145,7 @@ class Vc108ChoreographyTest {
             assertTrue(portfolio.candidates.size in 1..3, label)
             assertEquals(portfolio.candidates.size, portfolio.candidates.map { it.choreography?.technique?.signatureMove }.toSet().size, label)
             assertTrue(portfolio.candidates.all { !it.isLastResort &&
-                ForbiddenFxGuard.modeRefusal(input.djLevel, it.recipeId, it.choreography?.technique) == null }, label)
+                ForbiddenFxGuard.modeRefusal(input.djLevel, it.recipeId) == null }, label)
             assertTrue(portfolio.candidates.all {
                 val overlapBeats = (it.overlapDurationMs / 1000.0 - it.choreography!!.approachSeconds) *
                     (it.choreography!!.tempoGlide?.overlapBpm ?: input.outTrack.bpm * it.choreography!!.outgoingRate) / 60
@@ -227,7 +227,7 @@ class Vc108ChoreographyTest {
           for (level in DjLevel.entries) for (source in listOf(fading(out), lufsOnly)) {
             val winner = assertNotNull(PairPlanner.planPortfolio(request(level, source, track("in", b))).winner)
             val move = assertNotNull(winner.choreography)
-            assertEquals(null, ForbiddenFxGuard.modeRefusal(level, winner.recipeId, move.technique))
+            assertEquals(null, ForbiddenFxGuard.modeRefusal(level, winner.recipeId))
             val end = move.outgoingLoopEndSec
             if (end != null) {
                 val start = assertNotNull(move.outgoingLoopStartSec)
@@ -319,13 +319,13 @@ class Vc108ChoreographyTest {
             assertTrue(portfolio.candidates.all { it.acousticVerification != null })
             assertNotNull(portfolio.winner)
         }
-        assertTrue(winners.all { ForbiddenFxGuard.modeRefusal(DjLevel.FESTIVAL, it.recipeId, it.choreography?.technique) == null })
+        assertTrue(winners.all { ForbiddenFxGuard.modeRefusal(DjLevel.FESTIVAL, it.recipeId) == null })
         val subtle = request(DjLevel.SUBTLE, out.copy(minSafeExitMs = 88_000), inn.copy(recommendedCueInMs = 1_000))
             .copy(outGenus = "BALLAD", inGenus = "RNB")
         val winner = assertNotNull(PairPlanner.planPortfolio(subtle).winner)
         assertTrue(winner.frozenExitMs >= 88_000 && winner.frozenEntryMs >= 1_000)
         assertTrue(winner.choreography?.hardVocalCut == false)
-        assertEquals(null, ForbiddenFxGuard.modeRefusal(DjLevel.SUBTLE, winner.recipeId, winner.choreography?.technique))
+        assertEquals(null, ForbiddenFxGuard.modeRefusal(DjLevel.SUBTLE, winner.recipeId))
         assertTrue(winner.acousticVerification!!.hardDefects.isEmpty())
     }
 
@@ -344,7 +344,7 @@ class Vc108ChoreographyTest {
             UpcomingTrackSummary("return", 126.0, .85f, "DANCE"),
         ))).winner)
         assertTrue(next.choreography?.technique?.signatureMove != fresh.choreography?.technique?.signatureMove)
-        assertEquals(null, ForbiddenFxGuard.modeRefusal(DjLevel.FESTIVAL, next.recipeId, next.choreography?.technique))
+        assertEquals(null, ForbiddenFxGuard.modeRefusal(DjLevel.FESTIVAL, next.recipeId))
     }
 
     @Test

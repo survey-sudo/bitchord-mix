@@ -100,7 +100,7 @@ class Vc103Phase2ContractTest {
         assertTrue(exit.choreography?.beatMatched == true)
         assertTrue(!exit.isLastResort)
         assertEquals(null, com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard.modeRefusal(
-            DjLevel.CLUB, exit.recipeId, exit.choreography?.technique))
+            DjLevel.CLUB, exit.recipeId))
     }
 
     @Test

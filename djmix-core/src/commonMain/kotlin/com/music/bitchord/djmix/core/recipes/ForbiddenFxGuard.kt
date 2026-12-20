@@ -49,16 +49,11 @@ object ForbiddenFxGuard {
     fun recipeRefusal(recipeId: String?): String? =
         if (banned(recipeId)) "forbidden_effect_family:brake_spinback:$recipeId" else null
 
-    @Suppress("UNUSED_PARAMETER")
-    fun modeRefusal(level: DjLevel, recipeId: String?, move: DjTechnique?): String? = transitionRefusal(recipeId, move)
-
-    fun transitionRefusal(recipeId: String?, move: DjTechnique?): String? {
+    /** The product-wide ban, plus the one move the owner does not want in Festival only: the hard echo-out. */
+    fun modeRefusal(level: DjLevel?, recipeId: String?): String? {
         recipeRefusal(recipeId)?.let { return it }
         val id = recipeId?.trim()?.uppercase()
-        return when {
-            id == "S4" -> "forbidden_hard_echo_out:$id"
-            else -> null
-        }
+        return if (id == "S4" && level == DjLevel.FESTIVAL) "forbidden_hard_echo_out:$id" else null
     }
 
     /** First banned [RecipeFxType] in [types], if any. */
@@ -101,7 +96,7 @@ object ForbiddenFxGuard {
         recipeRefusal(script.recipeId)?.let { return it }
         refusal(script.fxParams)?.let { return it }
         if (script.renderGeometry != null || script.djLevel != null) {
-            transitionRefusal(script.recipeId, script.archetypeTechnique)?.let { return it }
+            modeRefusal(script.djLevel, script.recipeId)?.let { return it }
             val rack = script.vc108Rack
             val fx = script.fxParams
             if (fx.sweep?.enabled == true || fx.incomingSweep?.enabled == true || fx.isolate ||

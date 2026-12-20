@@ -24,6 +24,6 @@ internal fun assertDegraded(plan: TransitionPlanV1, requested: DjLevel, message:
     assertTrue(plan.djLevel.ordinal < requested.ordinal, "$message: planned at ${plan.djLevel}, not below $requested")
     assertTrue(plan.placementReasons.any { it.startsWith("Degraded from ${requested.noteLabel()}") },
         "$message: missing degradation note in ${plan.placementReasons}")
-    val refusal = ForbiddenFxGuard.modeRefusal(plan.djLevel, plan.recipeId, plan.choreography?.technique)
+    val refusal = ForbiddenFxGuard.modeRefusal(plan.djLevel, plan.recipeId)
     assertTrue(refusal == null, "$message: ${plan.recipeId} is not legal at ${plan.djLevel}: $refusal")
 }
