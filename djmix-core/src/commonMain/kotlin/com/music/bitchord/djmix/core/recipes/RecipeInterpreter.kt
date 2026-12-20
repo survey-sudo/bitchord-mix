@@ -812,6 +812,7 @@ object RecipeInterpreter {
         val tension = curves?.dropArrival == true
         val landingTail = curves?.landingTail == true || (curves == null && plan.recipeId in CATALOG_DROP_IDS)
         val muffle = curves?.muffle == true
+        val naturalShortTail = curves?.naturalShortTail == true
         val loopRide = curves?.loopRide == true
         val splitSweep = move.technique == DjTechnique.SPLIT_MID_SWEEP
         val wash = !splitSweep && (move.harmonicWash || tension)
@@ -874,7 +875,8 @@ object RecipeInterpreter {
             handoverFrame = frame(geometry.handoverMixSec),
             dryReleaseFrame = frame(releaseSec),
             outgoing = Vc108DeckConfig(
-                filterMode = when { curves?.longSweep == true -> Vc108FilterMode.LPF24
+                filterMode = when { curves?.naturalFadeOut == true -> Vc108FilterMode.BYPASS
+                    curves?.longSweep == true -> Vc108FilterMode.LPF24
                     splitSweep -> Vc108FilterMode.SPLIT_MID
                     curves?.grooveDry == true || curves?.harmonicRiser == true -> Vc108FilterMode.HPF
                     curves?.arrivalContinuity == true || loopRide || curves?.phraseBlend == true || technique == DjTechnique.LR4_BASS_SWAP -> Vc108FilterMode.HPF
@@ -886,7 +888,9 @@ object RecipeInterpreter {
                     frame((swapSec - .10).coerceAtLeast(-out.prerollSec)) else frame(move.approachSeconds),
                 filterEndFrame = if (roll && curves != null) frame(curves.gapStart) else if (wash)
                     frame((swapSec + .06).coerceAtMost(releaseSec)) else frame(releaseSec),
-                filterResonance = if (curves?.dropArrival == true) .95f + .35f * energy else if (split) .95f else .707f,
+                // melodySwap alone must not lend an ordinary phrase blend's high-pass the split sweep's Q.
+                filterResonance = if (curves?.dropArrival == true) .95f + .35f * energy
+                    else if (splitSweep || (split && curves?.phraseBlend != true)) .95f else .707f,
                 echoSend = if (landingTail) 1f else if (echo) .7f else 0f,
                 echoReturn = if (landingTail || echo) echoReturn * wetGain else 0f,
                 echoBeats = when {
@@ -896,11 +900,13 @@ object RecipeInterpreter {
                     else -> move.echoBeats
                 },
                 echoFeedback = echoFeedback,
-                hallSend = if (landingTail) 1f else if (hall) .45f else 0f,
-                hallReturn = if (landingTail || hall) hallBase * wetGain else 0f,
+                hallSend = if (landingTail || naturalShortTail) 1f else if (hall) .45f else 0f,
+                hallReturn = if (landingTail || hall || naturalShortTail) hallBase * wetGain else 0f,
                 hallFreezeFrame = if (hall && !landingTail) frame((swapSec + .09).coerceAtMost(releaseSec)) else null,
                 tempoRamp = approach,pitchSemitones = plan.outgoingPitchSemitones.coerceIn(-2, 2).toFloat(),
                 vocalMatchDb = move.outgoingVocalMatchDb,
+                // The outgoing long-sweep LPF24 is a plain crossover: the 1100 Hz warmth bell is for muffle moves only.
+                muffleWarmth = if (curves?.longSweep == true) 0f else 1f,
                 splitTimelineLoopCarry = move.bedCarry != null || move.splitTimelineLoopCarry,
                 riserPitchClass = pitchClass,
                 riserStartFrame = if (tension && curves != null) frame(curves.riserStart) else 0,
@@ -1103,7 +1109,7 @@ object RecipeInterpreter {
                 for (kind in listOf(EnvelopeKind.ECHO_SEND, EnvelopeKind.REVERB_SEND)) {
                     val enabled = if (kind == EnvelopeKind.ECHO_SEND) rack.outgoing.echoReturn > 0 else rack.outgoing.hallReturn > 0
                     if (!enabled) continue
-                    lanes[DeckTarget.OUT to kind] = if (curves != null && (curves.landingTail || curves.codaEnd != null)) curves.landingSend(kind) else if (catalogDrop) {
+                    lanes[DeckTarget.OUT to kind] = if (curves != null && (curves.landingTail || curves.codaEnd != null || curves.naturalFadeOut)) curves.landingSend(kind) else if (catalogDrop) {
                         catalogDropSend(kind)
                     } else {
                         val start = if (synthesizeFaders) (ctx.sSec - ctx.beatSec * .5).coerceIn(0.0, stop * .7) else 0.0

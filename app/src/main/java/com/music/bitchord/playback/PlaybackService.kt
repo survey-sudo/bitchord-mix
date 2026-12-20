@@ -856,6 +856,7 @@ class PlaybackService : MediaLibraryService() {
             skipSilenceOff = !AppSettings.skipSilence.value,
             breakerOpen = engineBreakerOpen(),
             bitPerfectOff = AppSettings.bitPerfectMode.value == BitPerfectMode.OFF,
+            karaokeOff = !AppSettings.karaokeEnabled.value,
             engineActive = engine != null,
             targetMediaId = target.mediaId,
             currentMediaId = exo?.currentMediaItem?.mediaId,
@@ -1061,22 +1062,24 @@ class PlaybackService : MediaLibraryService() {
      * A listener setting the engine cannot honour changed while it plays. Speed other than 1 and
      * skip-silence cannot be heard through the tape, and AutoMix off means the plain ExoPlayer playback
      * the listener chose, so the engine yields now rather than at the next track boundary: an armed mix
-     * is withdrawn with it. A mix already past its commit horizon finishes first; the boundary hand-back
-     * then takes over at its handover point with nothing cut.
+     * is withdrawn with it. A mix that is sounding (a planned one past its commit horizon, or a running
+     * safety-net fade) finishes first; the boundary hand-back then takes over at its handover point with
+     * nothing cut. Karaoke is one of these settings. [then] runs once ExoPlayer owns playback.
      */
-    private fun yieldEngineForSettings() {
+    private fun yieldEngineForSettings(then: (() -> Unit)? = null) {
         val live = engine ?: return
         val refusal = engineSettingsRefusal(
             automixOn = AppSettings.smartFadeEnabled.value,
             bitPerfectOff = AppSettings.bitPerfectMode.value == BitPerfectMode.OFF,
             speedUnity = AppSettings.playbackSpeed.value == 1f,
             skipSilenceOff = !AppSettings.skipSilence.value,
+            karaokeOff = !AppSettings.karaokeEnabled.value,
         )
         when (engineSettingsYield(refusal, live.transitionCommitted())) {
             SettingsYield.STAY -> Unit
             SettingsYield.AT_BOUNDARY ->
                 android.util.Log.i("BitChordEngine", "settings yield deferred to handover reason=$refusal")
-            SettingsYield.NOW -> yieldEngineToExo("setting_changed($refusal)")
+            SettingsYield.NOW -> yieldEngineToExo("setting_changed($refusal)", then)
         }
     }
 
@@ -2332,10 +2335,9 @@ class PlaybackService : MediaLibraryService() {
         // on, the masks are kept ahead of the playhead and the button told what is happening.
         scope.launch {
             combine(AppSettings.karaokeEnabled, AppSettings.karaokeMix) { _, _ -> }.collectLatest {
-                // FORK-HOOK(service-wiring): Karaoke runs on ExoPlayer; the engine hands playback back first.
-                if (AppSettings.karaokeEnabled.value && engine != null) {
-                    yieldEngineToExo("karaoke") { syncKaraoke() }
-                }
+                // FORK-HOOK(service-wiring): Karaoke runs on ExoPlayer; the engine hands playback back first,
+                // through the same settings check as speed and skip-silence (a sounding mix is never cut).
+                if (AppSettings.karaokeEnabled.value) yieldEngineForSettings { syncKaraoke() }
                 syncKaraoke()
                 while (AppSettings.karaokeEnabled.value) {
                     publishKaraoke()
@@ -9563,8 +9565,6 @@ class PlaybackService : MediaLibraryService() {
             SleepTimer.afterTrack.collect { after ->
                 engine?.onStopAfterTrackChanged(after)
             }
-        }
-        scope.launch {
         }
         scope.launch {
             // The watch keeps its own copy of the switch from the now-playing

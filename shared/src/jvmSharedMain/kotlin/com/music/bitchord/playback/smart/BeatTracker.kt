@@ -333,6 +333,7 @@ class BeatTracker(
 
         var coveredFrames = 0
         var start = 0
+        var chunkBuffer: FloatArray? = null
         while (start < spectrogram.frames) {
             if (shouldAbort() || Thread.currentThread().isInterrupted) return false
             // Fixed shape (e.g. Nirovi [1, 1500, 128]): align tail chunk to end when audio is >= chunkFrames
@@ -346,8 +347,11 @@ class BeatTracker(
             val fedFrames = if (fixed != null) chunkFrames else length
             val elementCount = fedFrames.toLong() * mels.toLong()
             if (elementCount <= 0L || elementCount > Int.MAX_VALUE) return false
-            val chunk = FloatArray(elementCount.toInt())
-            spectrogram.values.copyInto(chunk, 0, start * mels, (start + length) * mels)
+            val needed = elementCount.toInt()
+            val chunk = chunkBuffer?.takeIf { it.size == needed } ?: FloatArray(needed).also { chunkBuffer = it }
+            val copied = length * mels
+            spectrogram.values.copyInto(chunk, 0, start * mels, start * mels + copied)
+            if (copied < needed) chunk.fill(0f, copied, needed)
             val shape = if (inputRank == 2) {
                 longArrayOf(fedFrames.toLong(), mels.toLong())
             } else {
@@ -728,24 +732,44 @@ class BeatThisGridVerifier(
 
     override fun verify(request: BeatVerificationRequest): BeatVerificationResult = verify(request) { false }
 
-    fun verify(request: BeatVerificationRequest, shouldAbort: () -> Boolean): BeatVerificationResult {
-        if (!isAvailable() || request.pcmMono.isEmpty() || request.sampleRate <= 0) {
+    fun verify(request: BeatVerificationRequest, shouldAbort: () -> Boolean): BeatVerificationResult =
+        verify(request, precomputedSpectrogram = null, shouldAbort = shouldAbort)
+
+    fun verify(
+        request: BeatVerificationRequest,
+        precomputedSpectrogram: MelSpectrogram.Spectrogram?,
+        shouldAbort: () -> Boolean,
+    ): BeatVerificationResult {
+        if (!isAvailable() || (precomputedSpectrogram == null && request.pcmMono.isEmpty()) || request.sampleRate <= 0) {
             return BeatVerificationResult(
                 trusted = false,
                 confidence = request.gridConfidence,
                 note = "beat-this-unavailable",
             )
         }
-        val modelRate = 22_050.0
-        val pcm = if (abs(request.sampleRate - modelRate) < 0.5) {
-            request.pcmMono
+        val modelRate = MelSpectrogram.sampleRate
+        val grid = if (shouldAbort()) {
+            null
+        } else if (precomputedSpectrogram != null &&
+            precomputedSpectrogram.frames > 0 &&
+            precomputedSpectrogram.mels > 0 &&
+            abs(request.sampleRate - modelRate) < 0.5
+        ) {
+            runCatching { tracker.track(precomputedSpectrogram, shouldAbort = shouldAbort) }.getOrNull()
         } else {
-            MelSpectrogram.resample(request.pcmMono, request.sampleRate.toDouble(), modelRate)
+            if (request.pcmMono.isEmpty()) {
+                return BeatVerificationResult(false, request.gridConfidence, note = "beat-this-unavailable")
+            }
+            val pcm = if (abs(request.sampleRate - modelRate) < 0.5) {
+                request.pcmMono
+            } else {
+                MelSpectrogram.resample(request.pcmMono, request.sampleRate.toDouble(), modelRate)
+            }
+            if (pcm == null || pcm.isEmpty()) {
+                return BeatVerificationResult(false, request.gridConfidence, note = "beat-this-resample-failed")
+            }
+            runCatching { tracker.track(pcm, shouldAbort = shouldAbort) }.getOrNull()
         }
-        if (pcm == null || pcm.isEmpty()) {
-            return BeatVerificationResult(false, request.gridConfidence, note = "beat-this-resample-failed")
-        }
-        val grid = if (shouldAbort()) null else runCatching { tracker.track(pcm, shouldAbort = shouldAbort) }.getOrNull()
         if (grid == null || grid.beats.size < 4) {
             return BeatVerificationResult(
                 trusted = false,

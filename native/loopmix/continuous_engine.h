@@ -195,6 +195,10 @@ struct PreparedScript {
   float outGain = 1.f;
   float inGain = 1.f;  // loudness of the incoming track on its own: where its post-handover level settles
   bool firstInEmitted = false;
+  // Which deck loads the script was prepared against (see ContinuousEngine::loadActiveDeck). Two
+  // decks of the same song ([A, A]) share a path, never a token; 0 = untagged, matched by path alone.
+  uint64_t outToken = 0;
+  uint64_t inToken = 0;
   ScriptTimeline timeline;
   int64_t idHash = 0;
   // Samples [0, primedHeadFrames) already rendered by the uniform 1024-frame preroll block crossing frame 0.
@@ -233,10 +237,16 @@ class ContinuousEngine {
   int64_t bufferedSilence() const { return bufferedSilence_.load(std::memory_order_acquire); }
   int limiterLatencyFrames() const { return limiter_.latencyFrames(); }
 
-  /** Load initial active deck tape (before rendering starts). */
-  void loadActiveDeck(std::shared_ptr<TapeSource> tape, int64_t startSourceFrame = 0, float gain = 1.0f);
+  /**
+   * Load initial active deck tape (before rendering starts). [token] is the caller's monotonic id of this
+   * deck load: a seek or a script is only taken by the deck it was made for, so one song queued twice in a
+   * row is two decks, not one path. 0 = untagged (then the path alone identifies the deck).
+   */
+  void loadActiveDeck(std::shared_ptr<TapeSource> tape, int64_t startSourceFrame = 0, float gain = 1.0f,
+                      uint64_t token = 0);
   /** Load standby/next deck tape for gapless or script handoff. */
-  bool loadNextDeck(std::shared_ptr<TapeSource> tape, int64_t startSourceFrame = 0, float gain = 1.0f);
+  bool loadNextDeck(std::shared_ptr<TapeSource> tape, int64_t startSourceFrame = 0, float gain = 1.0f,
+                    uint64_t token = 0);
 
   /**
    * Arm a worker-prepared script. Succeeds only if horizon > engineFrame_.
@@ -257,12 +267,14 @@ class ContinuousEngine {
   bool armFallbackFade(int64_t generation, int64_t startSourceFrame, int64_t lengthFrames);
   // Control thread, only after joining render. Drain before retrying a saturated move.
   void drainStopped() { applyCommands(); collectRetired(); }
-  bool moveTo(std::shared_ptr<TapeSource> tape, int64_t sourceFrame, float gain = 1.f);
+  bool moveTo(std::shared_ptr<TapeSource> tape, int64_t sourceFrame, float gain = 1.f, uint64_t token = 0);
   /** In-place seek within the active deck: preserves the standby deck and re-anchors any still-valid armed script. */
   bool seekActiveDeck(int64_t sourceFrame, float gain = 1.f);
   /** Control thread only, while render is stopped. */
   int64_t activeDeckFrames() const { return decks_[activeDeck_].tape ? decks_[activeDeck_].tape->totalFrames() : -1; }
   std::string_view activeDeckId() const { return decks_[activeDeck_].tape ? std::string_view(decks_[activeDeck_].tape->id()) : std::string_view{}; }
+  /** Control thread only, while render is stopped: whether the active deck is this load ([token]) of tape [id]. */
+  bool activeDeckIs(uint64_t token, std::string_view id) const { return sameDeck(decks_[activeDeck_], token, id); }
   bool hasArmedScript() const { return armedScript_ != nullptr; }
   void requeueEvent(const EngineEvent& ev) { emit(ev); }
 
@@ -294,6 +306,7 @@ class ContinuousEngine {
     Resource* owner = nullptr;
     int64_t sourceFrame = 0;
     float gain = 1.0f;
+    uint64_t token = 0;
     // Level settling after a handover: hold glideFrom until glideStart, then a smoothstep to glideTo
     // over glideLen frames, as the legacy sink does for the incoming player.
     bool glide = false;
@@ -315,7 +328,12 @@ class ContinuousEngine {
     bool clearNext = false;
     int64_t length = 0;
     int64_t generation = 0;
+    uint64_t token = 0;
   };
+  /** Whether [deck] is the deck a caller meant: the same load (token) of the same tape. */
+  static bool sameDeck(const DeckSlot& deck, uint64_t token, std::string_view id) {
+    return deck.tape && deck.token == token && std::string_view(deck.tape->id()) == id;
+  }
   // Safety-net crossfade state (render thread). Start is a source frame on the active deck; -1 = none.
   int64_t fallbackStart_ = -1;
   int64_t fallbackLength_ = 0;

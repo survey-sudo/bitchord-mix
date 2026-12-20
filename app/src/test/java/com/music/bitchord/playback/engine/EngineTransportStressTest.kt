@@ -109,7 +109,41 @@ class EngineTransportStressTest {
         assertEquals(1, listener.count("GAPLESS_BOUNDARY"))
     }
 
-    private inner class Listener(private val seed: Long, private val albumOrder: Boolean = false) {
+    /** The safety-net fade is armed only for two different songs the planner has a request for. */
+    @Test fun repeatOneAndAMissingRequestNeverArmASafetyFade() {
+        for ((repeatOne, noRequest) in listOf(true to false, false to true)) {
+            val listener = Listener(1, repeatOne = repeatOne, noRequest = noRequest)
+            try { listener.playThrough() } finally { listener.close() }
+            assertTrue(listener.failures.joinToString("\n"), listener.failures.isEmpty())
+            // One song faded into itself, or a pair the planner never saw, is no mix at all.
+            assertEquals("repeatOne=$repeatOne noRequest=$noRequest", 0,
+                listener.count("FALLBACK_ARMED") + listener.count("FALLBACK_STARTED"))
+        }
+    }
+
+    /**
+     * A user queue song A into context song B: the queue prunes A the moment B is shown (the player's
+     * onMediaItemTransition). B is already on screen and its mix is playing out: nothing restarts it.
+     */
+    @Test fun anOutgoingSongPrunedAtTheTakeoverDoesNotRestartTheIncomingOne() {
+        for (seed in 1L..4L) {
+            val listener = Listener(seed)
+            try { listener.pruneAtTakeover() } finally { listener.close() }
+            assertTrue(listener.failures.joinToString("\n"), listener.failures.isEmpty())
+        }
+    }
+
+    /** Seeking back to 0:00 in the moments before a mix takes over never shows the next song. */
+    @Test fun seekingBackAsAMixEndsNeverShowsTheNextSong() {
+        for ((n, framesBefore) in listOf(96_000L, 48_000L, 9_600L, 4_800L, 960L, 0L).withIndex()) {
+            val listener = Listener(n + 3L)
+            try { listener.seekBackBeforeTakeover(framesBefore) } finally { listener.close() }
+            assertTrue(listener.failures.joinToString("\n"), listener.failures.isEmpty())
+        }
+    }
+
+    private inner class Listener(private val seed: Long, private val albumOrder: Boolean = false,
+        private val repeatOne: Boolean = false, private val noRequest: Boolean = false) {
         private val random = Random(seed)
         private val trace = ArrayDeque<String>()
         val failures = mutableListOf<String>()
@@ -169,7 +203,7 @@ class EngineTransportStressTest {
             every { controller.engineRequest(any()) } answers {
                 val a = player.currentMediaItem?.mediaId
                 val b = player.nextMediaItemIndex.takeIf { it >= 0 }?.let { player.getMediaItemAt(it).mediaId }
-                if (a == null || b == null) null else PrepRequest(PrepTrack(a, 12.0), PrepTrack(b, 12.0), com.music.bitchord.playback.smart.choreo.DjLevel.entries.last(), 0.0, albumOrder = albumOrder)
+                if (noRequest || a == null || b == null) null else PrepRequest(PrepTrack(a, 12.0), PrepTrack(b, 12.0), com.music.bitchord.playback.smart.choreo.DjLevel.entries.last(), 0.0, albumOrder = albumOrder)
             }
             coEvery { preparer.engineSession(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } answers {
                 session(firstArg(), secondArg(), thirdArg(), arg(6), arg(8))
@@ -256,7 +290,10 @@ class EngineTransportStressTest {
         /** Jumps to just before the mix that is ready and stops somewhere inside it, for the next thing to happen there. */
         private fun intoMix(): Boolean {
             if (!player.playWhenReady || player.mixTimeline?.running == true) return false
-            val exit = player.upcomingMix?.frozenExitMs ?: player.fallbackMix?.exitMs ?: return false
+            // A planned mix knows its exit; the safety-net fade starts where A is when its mix does.
+            val exit = player.upcomingMix?.frozenExitMs ?: player.mixTimeline?.let { t ->
+                player.heardFrame?.let { heard -> player.currentPosition + (t.firstIn - heard) / 48 }
+            } ?: return false
             op("toMix") { player.seekTo((exit - 400 - random(800)).coerceAtLeast(0)) }
             listen(random(150))
             return true
@@ -350,14 +387,66 @@ class EngineTransportStressTest {
         /** Two songs, from just before the end of the first to well into the second. */
         fun playThrough() {
             op("start") {
-                player.setMediaItems(List(2) { n -> MediaItem.Builder().setMediaId("song$n").setUri(Uri.parse("file:///song$n")).build() })
+                player.setMediaItems(List(2) { plain(it) })
+                if (repeatOne) player.repeatMode = Player.REPEAT_MODE_ONE
                 player.prepare()
                 player.play()
             }
             listen(100)
             op("seekLate") { player.seekTo(length() - 3_000) }
             listen(300)
-            if (player.currentMediaItem?.mediaId != "song1") fail("never reached the second song")
+            if (!repeatOne && player.currentMediaItem?.mediaId != "song1") fail("never reached the second song")
+        }
+
+        private fun plain(n: Int) = MediaItem.Builder().setMediaId("song$n").setUri(Uri.parse("file:///song$n")).build()
+
+        /** Three songs, from just before the end of the first until the mix into the second has taken over. */
+        private fun playIntoTakeover() {
+            op("start") {
+                player.setMediaItems(List(3) { plain(it) })
+                player.prepare()
+                player.play()
+            }
+            listen(30)
+            op("seekLate") { player.seekTo(length() - 4_000) }
+        }
+
+        /** The queue prunes the outgoing song at the takeover, as the service does for a played user-queue item. */
+        fun pruneAtTakeover() {
+            playIntoTakeover()
+            var guard = 0
+            while (guard++ < 800 && player.currentMediaItem?.mediaId != "song1") tick()
+            if (player.currentMediaItem?.mediaId != "song1") { fail("the mix never took over"); return }
+            if (count("TAKEOVER_SHOWN") == 0) { fail("song1 shown with no takeover"); return }
+            val generation = player.generationNow()
+            val position = player.currentPosition
+            val restarts = count("USER_SKIP") + count("USER_SEEK")
+            op("prune") { player.removeMediaItem(0) }
+            if (player.generationNow() != generation) fail("pruning song0 started a new generation")
+            listen(150)
+            if (count("USER_SKIP") + count("USER_SEEK") != restarts) fail("pruning song0 restarted song1")
+            if (player.currentMediaItem?.mediaId != "song1") fail("shows ${player.currentMediaItem?.mediaId} after the prune")
+            if (player.mediaItemCount != 2) fail("queue has ${player.mediaItemCount} songs after the prune")
+            if (player.currentPosition < position + 1_500) fail("song1 was at $position ms at the prune, ${player.currentPosition} ms 3 s later")
+            if (count("HANDOVER_WITHOUT_PRESENT") != 0) fail("handed over to a song that was never shown")
+        }
+
+        /** Seeks the first song back to 0:00 [framesBefore] engine frames before the mix takes over. */
+        fun seekBackBeforeTakeover(framesBefore: Long) {
+            playIntoTakeover()
+            var guard = 0
+            while (guard++ < 600) {
+                tick()
+                val t = player.mixTimeline
+                val heard = player.heardFrame
+                if (t != null && t.running && heard != null && heard >= t.takeover - framesBefore) break
+            }
+            // B already shown: a seek now is B's, not A's.
+            if (player.currentMediaItem?.mediaId != "song0") return
+            op("seekBack") { player.seekTo(0) }
+            listen(100)
+            if (player.currentMediaItem?.mediaId != "song0")
+                fail("song0 was sought back to 0:00 and ${player.currentMediaItem?.mediaId} was shown")
         }
 
         fun run() {

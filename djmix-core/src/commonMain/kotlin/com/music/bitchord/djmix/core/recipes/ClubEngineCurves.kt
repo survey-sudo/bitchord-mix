@@ -68,7 +68,15 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     private val hookTease = technique == DjTechnique.HOOK_INTERPOLATION_TEASE
     /** The whole handover is one crossover sliding down the spectrum, dry: see [Vc108Choreography.longSweep]. */
     val longSweep = move.longSweep
-    val landingTail = !longSweep && technique !in setOf(DjTechnique.BREATH_CROSSFADE, DjTechnique.CLEAN_PHRASE_HANDOVER)
+    /**
+     * A's own recorded fade-out carries the handover (see ClubEnginePlanner.naturalFadeOuts): A's gain is
+     * never touched, no filter or isolator moves, and B only needs a gentle fade-in when it does not rise itself.
+     */
+    val naturalFadeOut = technique == DjTechnique.PHRASE_BLEND && plan.recipeParams["naturalFadeOut"] == 1.0
+    /** A's audible tail is under 5 s: A alone gets a smooth reverb send, never an echo. */
+    val naturalShortTail = naturalFadeOut && plan.recipeParams["naturalFadeShortTail"] == 1.0
+    private val naturalFadeInB = naturalFadeOut && plan.recipeParams["naturalFadeInB"] == 1.0
+    val landingTail = !longSweep && !naturalFadeOut && technique !in setOf(DjTechnique.BREATH_CROSSFADE, DjTechnique.CLEAN_PHRASE_HANDOVER)
     val incomingHallReturn = if (landingTail) .12f + .08f * energy else 0f
     val tensionHz = if (doubleDrop) 700f else if (dropSwap) 900f + 450f * energy else if (dropArrival) 1500f + 500f * energy else 750f + 250f * energy
     val loopRide = technique == DjTechnique.LOOP_EXTEND_RIDE
@@ -289,7 +297,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
 
     /** Mix seconds where a phrase blend has no bass of its own, or null when there is no breath. */
     internal val breathWindow: ClosedFloatingPointRange<Double>?
-        get() = if (phraseBlend && !longSweep && move.sparseBridgeDeck != DeckTarget.IN && strike - breathStart >= beat)
+        get() = if (phraseBlend && !longSweep && !naturalFadeOut && move.sparseBridgeDeck != DeckTarget.IN && strike - breathStart >= beat)
             breathStart..strike else null
 
     private fun swapPoints(center: Double, widthBeats: Double, from: Float, to: Float) = exchange(
@@ -419,6 +427,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     /** Dense smoothstep points survive the renderer's linear envelope interpolation. */
     fun filterLane(deck: DeckTarget, handover: Double = tailEnd): EnvelopeLane? {
         val out = deck == DeckTarget.OUT
+        if (naturalFadeOut) return null
         if (longSweep) return crossoverLane(out, handover)
         // SPLIT_MID owns its native sweep. An HPF envelope would overwrite that
         // gesture (or be refused for disagreeing with the declared filter mode).
@@ -585,7 +594,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     fun rackLanes(deck: DeckTarget): List<Vc109AutomationLane> {
         val out = deck == DeckTarget.OUT
         // The crossover does all of the spectral work; the bands stay open.
-        if (longSweep) return listOf(Vc109LaneKind.LR4_LOW_GAIN, Vc109LaneKind.LR4_LOW_MID_GAIN,
+        if (longSweep || naturalFadeOut) return listOf(Vc109LaneKind.LR4_LOW_GAIN, Vc109LaneKind.LR4_LOW_MID_GAIN,
             Vc109LaneKind.LR4_HIGH_MID_GAIN, Vc109LaneKind.LR4_AIR_GAIN).map { band(it, 0.0 to 1f, release to 1f) }
         val shuffle = technique == DjTechnique.STAGGERED_STEM_SHUFFLE
         val vocal = shuffle || technique == DjTechnique.STEM_MASHUP_VOCAL_OVER || technique == DjTechnique.ACAPELLA_RIDE
@@ -819,6 +828,19 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     }
 
     fun landingSend(kind: EnvelopeKind): EnvelopeLane {
+        if (naturalFadeOut) {
+            // Reverb on A alone, only under a short tail; never an echo. Close the send in the last 50 ms
+            // alongside A's dry edge so boundary neutrality holds while the hall rings cleanly over B.
+            if (kind != EnvelopeKind.REVERB_SEND || !naturalShortTail || release <= NATURAL_EDGE_SEC * 2) {
+                return EnvelopeLane(DeckTarget.OUT, kind, listOf(0.0, release.coerceAtLeast(.001)), listOf(0f, 0f))
+            }
+            val closeStart = release - NATURAL_EDGE_SEC
+            val rise = minOf(NATURAL_FADE_RAMP_SEC, closeStart)
+            val points = (ramp(0.0, rise, 0f, NATURAL_REVERB_SEND) +
+                (closeStart to NATURAL_REVERB_SEND) + (release to 0f)).toMap()
+                .toList().sortedBy { it.first }
+            return EnvelopeLane(DeckTarget.OUT, kind, points.map { it.first }, points.map { it.second })
+        }
         if (reply != null) {
             // Accentuate A's final beat instead of echoing the entire reply back over B.
             val peak = if (kind == EnvelopeKind.ECHO_SEND) .24f else .16f
@@ -924,6 +946,22 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
         val points = mutableListOf(0.0 to if (out) 1f else 0f)
         fun add(time: Double, gain: Float) { points += time.coerceIn(0.0, release) to gain }
         when {
+            naturalFadeOut -> {
+                // A is left exactly as recorded (it is already fading); only the last 50 ms close it click-free.
+                // A rising B opens click-free over 50 ms (keeping t=0 muted for ChoreoGuard) then stays at 1.0.
+                if (out) add(release - NATURAL_EDGE_SEC, 1f)
+                else if (!naturalFadeInB) {
+                    if (hold > 0.0) add(hold, 0f)
+                    add(minOf(release, hold + NATURAL_EDGE_SEC), 1f)
+                } else {
+                    if (hold > 0.0) add(hold, 0f)
+                    val rise = minOf(NATURAL_FADE_RAMP_SEC, (release - hold).coerceAtLeast(.001))
+                    for (index in 1..16) {
+                        val u = index / 16.0
+                        add(hold + rise * u, sin(u * PI / 2).toFloat())
+                    }
+                }
+            }
             longSweep -> if (out) points += exchange((strike - beat).coerceAtLeast(hold), strike, 1f, 0f)
                 else points += ramp(hold, minOf(strike, hold + .3), 0f, 1f)
             move.sparseBridgeDeck == DeckTarget.IN -> {
@@ -1225,6 +1263,11 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
         /** Where the crossover rests until the bass changes hands: A keeps its bass line, B everything above. */
         const val CROSSOVER_FLOOR_HZ = 180f
         const val CROSSOVER_STEPS = 64
+        /** Apple's smart cross-fade: B fades in, and A's reverb send rises, over two seconds. */
+        const val NATURAL_FADE_RAMP_SEC = 2.0
+        const val NATURAL_REVERB_SEND = .75f
+        /** The only gain change A ever gets in a natural fade-out: the last 50 ms. */
+        const val NATURAL_EDGE_SEC = .05
     }
 
     fun loopFx(): RollFxParams? = when {

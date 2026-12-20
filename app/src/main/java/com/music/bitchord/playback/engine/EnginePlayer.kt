@@ -195,7 +195,6 @@ internal class EnginePlayer(
         pendingReplan = null
         plannedQuality = null
         dryVariant = false
-        safetyFade = null
         fading = false
         timeline = null
         presented = null
@@ -205,6 +204,12 @@ internal class EnginePlayer(
     @Volatile private var output: EngineOutput? = null
     private var active: Tape? = null
     private var incoming: Tape? = null
+    /** Monotonic id of every deck load handed to the native engine. The tape path alone cannot tell
+     * two occurrences of one song ([A, A]) apart; the token can. [activeToken] and [incomingToken] are
+     * the loads [active] and [incoming] came from (0 = none). Main thread. */
+    private var deckSeq = 0L
+    private var activeToken = 0L
+    private var incomingToken = 0L
     private var successor: Entry? = null
     private var loading: Job? = null
     private var seeking: Job? = null
@@ -240,7 +245,7 @@ internal class EnginePlayer(
     private var boundaryIn: String? = null
     /** The last few songs given to the engine as next. An edit can arrive after the mix into an earlier one
      * is already committed; that mix still plays, and [cross] must then land on the song that is heard. */
-    private val staged = ArrayDeque<Pair<Entry, Tape>>()
+    private val staged = ArrayDeque<Triple<Entry, Tape, Long>>()
     private var entryFrame = 0L
     @Volatile private var analysisChanged = false
     private var preparing = false
@@ -273,15 +278,12 @@ internal class EnginePlayer(
     private var timeline: MixTimeline? = null
     /** B, shown as the current item from the mix's takeover until the engine's handover; see [present]. */
     private var presented: Entry? = null
+    /** A left the queue while B, already shown by [present], was still taking over: the player then has no
+     * item for the active deck, and [index] already names B. [cross] must land on B, not on the song after it. */
+    private var pruned = false
     /** The highest A position shown while a script runs: A's loops and freezes never run the bar back. */
     private var shownScriptMs = -1L
 
-    /** The safety-net fade the native engine holds for this pair (see [fallbackFadeFor]), shown as a
-     * mix only while no planned mix is armed; null otherwise. Main thread. */
-    internal data class FallbackMix(val generation: Long, val outId: String, val inId: String,
-        val exitMs: Long, val entryMs: Long, val lengthMs: Long, val barMs: Long)
-    internal val fallbackMix: FallbackMix? get() = safetyFade?.takeIf { !armed && !committed && it.generation == generation }
-    private var safetyFade: FallbackMix? = null
     private var seekAssets: EngineSeekAssets? = null
     private var attempt = EngineStep.UPGRADE
     private var anchor: TransitionPlanV1? = null
@@ -343,7 +345,7 @@ internal class EnginePlayer(
                 if (epoch != token) continue
                 val seekStale = seekEpoch != sToken
                 for ((data, info) in records.first) {
-                    if (seekStale && NAMES[data[0].toInt()] in SEEK_INVALIDATED_EVENTS) continue
+                    if (outdatedBySeek(NAMES[data[0].toInt()], inPlaceSeeking, seekStale)) continue
                     onEvent(data, info)
                 }
                 if (!seekStale && !inPlaceSeeking) adopt(records.third)
@@ -358,7 +360,7 @@ internal class EnginePlayer(
                 // contain the takeover. Sample once so a tick cannot present and cross twice.
                 val heard = out.head - LATENCY
                 val pending = boundary
-                if (pending != null && heard >= pending[1]) {
+                if (pending != null && crossDue(pending, heard, inPlaceSeeking, seekStale)) {
                     cross(pending)
                 } else if (presented == null && !seekStale && !inPlaceSeeking) {
                     mixTimeline?.takeIf { it.shouldPresent(heard, pending) }?.let { present(it, heard) }
@@ -543,9 +545,11 @@ internal class EnginePlayer(
     /** The plan the native engine actually holds armed (or is mixing); null until one is. Main thread. */
     fun planId(): String? = anchor?.takeIf { armed || committed }?.planId
     fun generationNow(): Long = generation
-    /** True from the native commit horizon (350 ms before a mix starts) until its handover: a mix that
-     * must not be cut. An armed script that has not reached the horizon is still withdrawable. Main thread. */
-    fun transitionCommitted(): Boolean = committed
+    /** True from the native commit horizon (350 ms before a mix starts) until its handover, and while the
+     * safety-net fade runs: a mix that must not be cut ([sounding], asked of the engine itself, since events
+     * reach this thread a poll late). An armed script that has not reached the horizon is still withdrawable.
+     * Main thread. */
+    fun transitionCommitted(): Boolean = sounding()
     fun stepName(): String = attempt.name
     /** The engine's preparation state in the vocabulary devctl and the inspector already read. Main thread. */
     fun prepState(): PrepState = when {
@@ -642,6 +646,9 @@ internal class EnginePlayer(
         boundaryIn = null
         staged.clear()
         committed = false
+        pruned = false
+        activeToken = 0L
+        incomingToken = 0L
         // The old plan no longer belongs to this generation, even during progressive decode.
         armed = false
         preparing = false
@@ -664,6 +671,7 @@ internal class EnginePlayer(
         warming?.cancel()
         warming = null
         val token = ++epoch
+        val deckToken = ++deckSeq
         newGeneration()
         index = to.coerceIn(0, items.lastIndex.coerceAtLeast(0))
         targetMs = ms.coerceAtLeast(0)
@@ -725,7 +733,7 @@ internal class EnginePlayer(
                         // The writer thread is gone, so pausing would leave a zombie player.
                         scope.launch { log("ENGINE_ERROR", error.toString()); fallback(index, position(), null, true) }
                     }.also { output = it }
-                    val moved = out.move(tape, frame, skip, loudness(entry.item.mediaId))
+                    val moved = out.move(tape, frame, skip, loudness(entry.item.mediaId), deckToken)
                     if (epoch != token || closed) {
                         out.halt()
                         return@withContext -1L
@@ -743,6 +751,7 @@ internal class EnginePlayer(
             entry.frames = tape.frames
             base = start - frame
             since = start
+            activeToken = deckToken
             holding = false
             state = Player.STATE_READY
             output?.volume = gain * ducking
@@ -806,7 +815,7 @@ internal class EnginePlayer(
             !stopAfterTrack() && !needsExoSource(next.item)
         entryFrame = 0L
         successor = next
-        if (!keepStandby) incoming = null
+        if (!keepStandby) { incoming = null; incomingToken = 0L }
         armed = false
         preparing = false
         anchor = null
@@ -822,13 +831,14 @@ internal class EnginePlayer(
             }
             val b = decode(next, token, gen)
             if (gen != generation) return@launch
+            val nextToken = ++deckSeq
             // A source match can land while incoming is null, before any update can
             // be observed for this standby. Never publish the obsolete copy in that case.
             if (b != null && restageIfSuperseded(b)) return@launch
             val trim = b?.takeIf(::matchesAnalysis)
                 ?.let { gaplessStartFrame(analyzer.analysisFor(it.id).audibleStartTime, it.frames) } ?: 0L
             if (b == null || !withContext(serial) {
-                    gen == generation && NativeEngine.next(out.handle, b.path, trim, loudness(next.item.mediaId))
+                    gen == generation && NativeEngine.next(out.handle, b.path, trim, loudness(next.item.mediaId), nextToken)
                 }) {
                 if (gen == generation) {
                     attempt = EngineStep.EXO_BOUNDARY
@@ -839,7 +849,8 @@ internal class EnginePlayer(
             if (gen != generation) return@launch
             next.frames = b.frames
             incoming = b
-            staged.addLast(next to b)
+            incomingToken = nextToken
+            staged.addLast(Triple(next, b, nextToken))
             if (staged.size > 8) staged.removeFirst()
             invalidateState()
             plan(reuse)
@@ -902,12 +913,15 @@ internal class EnginePlayer(
         val planned = quality(a.id) to quality(b.id)
         val prior = terminal
         val origin = base
+        val outToken = activeToken
+        val inToken = incomingToken
         val initial = attempt
         val seed = anchor
         scope.launch {
             var nextAssets: EngineSeekAssets? = null
             var dryPair: PreparedPair? = null
             var reused = false
+            var tooLate = false
             val (step, selected) = withContext(Dispatchers.Default) {
                 var current = initial
                 var target = seed
@@ -939,10 +953,15 @@ internal class EnginePlayer(
                                     val rebuilt = target ?: return@withContext false
                                     if (analysisChanged || rebuilt.generation != gen || rebuilt.frozenExitMs <= out.source / 48)
                                         return@withContext false
+                                } else if (target?.let { it.frozenExitMs - out.source / 48 < REPLAN_ARM_MARGIN_MS } == true) {
+                                    // Preparation ran into the exit: a fresh mix this close is abandoned whole, never squeezed in.
+                                    tooLate = true
+                                    return@withContext false
                                 }
                                 val renderer = session.renderer.takeForEngine()
                                 renderer != 0L && NativeEngine.arm(out.handle, renderer, target?.planId.orEmpty(),
-                                    gen, origin, session.handoverMixSec, session.handoverTrack, a.path, b.path, loudness(a.id), loudness(b.id))
+                                    gen, origin, session.handoverMixSec, session.handoverTrack, a.path, b.path, loudness(a.id), loudness(b.id),
+                                    outToken, inToken)
                             }
                             if (sent && gen == generation) {
                                 reused = cached != null
@@ -967,12 +986,14 @@ internal class EnginePlayer(
                         continue
                     }
                     val failedStep = current
-                    val reason = if (session == null) "prepare" else "arm"
+                    val reason = if (session == null) "prepare" else if (tooLate) "late" else "arm"
                     scope.launch {
                         if (gen == generation) log("ENGINE_ATTEMPT_MISSED",
                             "step=$failedStep phase=$reason why=${why ?: "unknown"} prepMs=$elapsed exitLeadMs=$lead", gen = gen)
                     }
-                    current = MixMachine.engineStep(true, null, current)
+                    // Every lower step would be prepared against the same exit: the blend is given up whole.
+                    if (tooLate) target = null
+                    current = if (tooLate) EngineStep.GAPLESS else MixMachine.engineStep(true, null, current)
                 }
                 current to target
             }
@@ -1016,7 +1037,16 @@ internal class EnginePlayer(
      */
     private fun armFallback(a: Tape, out: EngineOutput) {
         if (committed || fading || closed || stopAfterTrack() || incoming == null) return
-        if (controller.engineRequest(this)?.albumOrder == true) { log("FALLBACK_SKIPPED", "album_order"); return }
+        // One song on repeat would fade into itself; with no request the planner has no pair to mix; an
+        // album played in order is two songs that belong together as recorded.
+        val request = controller.engineRequest(this)
+        val skipped = when {
+            repeat == Player.REPEAT_MODE_ONE -> "repeat_one"
+            request == null -> "no_request"
+            request.albumOrder -> "album_order"
+            else -> null
+        }
+        if (skipped != null) { log("FALLBACK_SKIPPED", skipped); return }
         val gen = generation
         val analysis = analyzer.analysisFor(a.id).takeIf { it.isUsable }
         val fade = fallbackFadeFor(analysis, a.frames, out.source, NativeEngine.ringFrames() + 24_000L)
@@ -1059,6 +1089,8 @@ internal class EnginePlayer(
         replanGeneration = gen
         val prior = terminal
         val origin = base
+        val outToken = activeToken
+        val inToken = incomingToken
         fun expired() = generation != gen || committed || closed || anchor !== old
         log("ANALYSIS_REPLAN", "plan=${old.planId} planned=${planned.first}/${planned.second} " +
             "now=${now.first}/${now.second} exitLeadMs=$lead")
@@ -1082,7 +1114,8 @@ internal class EnginePlayer(
                                     b.needsCanonicalRestage(analyzer::hasCanonicalTapeSource)) return@submit false
                                 val renderer = session.renderer.takeForEngine()
                                 renderer != 0L && NativeEngine.arm(out.handle, renderer, plan.planId, gen, origin,
-                                    session.handoverMixSec, session.handoverTrack, a.path, b.path, loudness(a.id), loudness(b.id))
+                                    session.handoverMixSec, session.handoverTrack, a.path, b.path, loudness(a.id), loudness(b.id),
+                                    outToken, inToken)
                             }
                             if (!sent && pendingReplan === pending) pendingReplan = null
                             if (sent) null else "arm"
@@ -1105,6 +1138,8 @@ internal class EnginePlayer(
         if (request.preferNoStemVariant || !analyzer.stemsEnabled()) return
         val prep = controller.enginePreparer() ?: return
         val gen = dry.generation
+        val outToken = activeToken
+        val inToken = incomingToken
         val cutoff = hint.deadlineMs()
         fun expired() = generation != gen || committed || out.source / 48 >= cutoff
         if (expired()) return
@@ -1150,7 +1185,8 @@ internal class EnginePlayer(
                                     b.needsCanonicalRestage(analyzer::hasCanonicalTapeSource)) return@submit false
                                 val renderer = session.renderer.takeForEngine()
                                 renderer != 0L && NativeEngine.arm(out.handle, renderer, plan.planId, gen, origin,
-                                    session.handoverMixSec, session.handoverTrack, a.path, b.path, loudness(a.id), loudness(b.id))
+                                    session.handoverMixSec, session.handoverTrack, a.path, b.path, loudness(a.id), loudness(b.id),
+                                    outToken, inToken)
                             }
                             if (!sent && pendingStemMix === pair) pendingStemMix = null
                         }
@@ -1216,16 +1252,6 @@ internal class EnginePlayer(
                 plan()
             }
             "SCRIPT_COMMITTED" -> if (v[2] == generation) { committed = true; seekAssets = null; pendingStemMix = null; pendingReplan = null }
-            "FALLBACK_ARMED" -> if (v[2] == generation) {
-                val a = active
-                val b = incoming
-                if (a != null && b != null) {
-                    val bpm = analyzer.analysisFor(a.id).takeIf { it.isUsable }?.bpm?.takeIf { it in 60.0..200.0 }
-                    safetyFade = FallbackMix(generation, a.id, b.id, exitMs = v[3] / 48, entryMs = v[6] / 48,
-                        lengthMs = v[4] / 48, barMs = bpm?.let { (240_000 / it).toLong() } ?: 0L)
-                }
-            }
-
             "FALLBACK_STARTED" -> if (v[2] == generation) fading = true
             "FALLBACK_REFUSED" -> if (v[2] == generation && info.endsWith("no_standby") && incoming != null && !armed) {
                 // The engine moved on to B's deck under a seek that still named the old one (the same song
@@ -1285,7 +1311,6 @@ internal class EnginePlayer(
         val heardIn = boundaryIn
         boundary = null
         boundaryIn = null
-        safetyFade = null
         fading = false
         seeking?.cancel()
         inPlaceSeeking = false
@@ -1293,6 +1318,14 @@ internal class EnginePlayer(
         live?.cancel()
         live = null
         if (stopAfterTrack()) {
+            // The sleep timer's pause at the end of the song: nothing of the mix it stopped is left to show.
+            anchor = null
+            armed = false
+            committed = false
+            timeline = null
+            presented = null
+            shownScriptMs = -1L
+            pruned = false
             play = false
             intentReason = Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST
             targetMs = position()
@@ -1316,10 +1349,12 @@ internal class EnginePlayer(
                 }
                 successor = late.first
                 incoming = late.second
+                incomingToken = late.third
             }
         }
         staged.clear()
-        val next = successor?.let { items.indexOf(it) }?.takeIf { it >= 0 && heardIn != null } ?: nextIndex()
+        // A pruned outgoing song leaves [index] on B already: B is the next, never the song after it.
+        val next = successor?.let { items.indexOf(it) }?.takeIf { it >= 0 && (heardIn != null || pruned) } ?: nextIndex()
         if (next < 0) {
             targetMs = position()
             state = Player.STATE_ENDED
@@ -1353,7 +1388,10 @@ internal class EnginePlayer(
         }
         committed = false
         armed = false
+        pruned = false
         active = b
+        activeToken = incomingToken
+        incomingToken = 0L
         terminal = if (handover) TerminalHandoffState(v[7], v[8], v[9], v[10], v[11], v[12]) else null
         base = v[1] - if (handover) v[7] else v[6]
         index = items.indexOf(successor).takeIf { it >= 0 } ?: next
@@ -1440,6 +1478,10 @@ internal class EnginePlayer(
         val out = output ?: run { move(index, ms, false); return }
         val entry = items.getOrNull(index) ?: return
         seeking?.cancel()
+        // A handover or boundary noted before this seek no longer describes where the engine is going.
+        boundary = null
+        boundaryIn = null
+        val deckToken = activeToken
         val token = epoch
         val sToken = ++seekEpoch
         val clampedMs = ms.coerceAtLeast(0L)
@@ -1455,7 +1497,7 @@ internal class EnginePlayer(
             val (start, keptArmed) = try {
                 withContext(serial) {
                     if (epoch != token || seekEpoch != sToken || closed) return@withContext -1L to false
-                    val result = out.seekActive(tape, frame, loudness(entry.item.mediaId))
+                    val result = out.seekActive(tape, frame, loudness(entry.item.mediaId), deckToken)
                     if (epoch != token || closed) {
                         out.halt()
                         return@withContext -1L to false
@@ -1510,7 +1552,7 @@ internal class EnginePlayer(
         val skip = mediaItemIndex == nextIndex() && mediaItemIndex != index &&
             seekCommand in listOf(Player.COMMAND_SEEK_TO_NEXT, Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
         if (!skip && mediaItemIndex == index && state == Player.STATE_READY &&
-            active != null && output != null && boundary == null
+            active != null && output != null && boundary == null && !pruned
         ) {
             seekInPlace(positionMs)
             return done()
@@ -1535,7 +1577,14 @@ internal class EnginePlayer(
         val promised = sounding()
         change()
         val now = items.indexOf(current)
-        if (now < 0) move(index, 0, committed) else {
+        val shown = presented?.let { items.indexOf(it) }?.takeIf { it >= 0 }
+        if (now < 0 && shown != null) {
+            // The outgoing song left the queue (the played user queue is pruned at the takeover) while B, which
+            // [present] already shows, still takes over. Nothing restarts: [index] follows B, which [cross]
+            // then lands on, and the mix plays out.
+            index = shown
+            pruned = true
+        } else if (now < 0) move(index, 0, committed) else {
             index = now
             if (successor !== items.getOrNull(nextIndex())) {
                 if (promised) {
@@ -1645,13 +1694,25 @@ internal class EnginePlayer(
             "GAPLESS_BOUNDARY", "QUEUE_ENDED", "TAPE_STARVED", "EXO_BOUNDARY", "GAPLESS_READY", "LATE_EDIT_LANDED",
             "ENGINE_ATTEMPT_MISSED", "ENGINE_ERROR", "SEEK_REBUILT",
         )
-        val SEEK_INVALIDATED_EVENTS = setOf(
-            "SCRIPT_COMMITTED", "SCRIPT_STARTED", "FIRST_IN_AUDIBLE", "HANDOVER",
-            "SCRIPT_ENDED", "DECK_ROLES_SWAPPED", "GAPLESS_BOUNDARY", "QUEUE_ENDED", "TAPE_STARVED",
-            "FALLBACK_STARTED",
-        )
     }
 }
+
+/** What a seek makes stale: a native event about the old position. */
+private val SEEK_INVALIDATED_EVENTS = setOf(
+    "SCRIPT_COMMITTED", "SCRIPT_STARTED", "FIRST_IN_AUDIBLE", "HANDOVER",
+    "SCRIPT_ENDED", "DECK_ROLES_SWAPPED", "GAPLESS_BOUNDARY", "QUEUE_ENDED", "TAPE_STARVED",
+    "FALLBACK_STARTED",
+)
+
+/** A native event [name] is dropped while an in-place seek is in flight or has just landed: it describes
+ * the position the seek is leaving (a HANDOVER that lands as the listener seeks A back to 0:00 would
+ * otherwise cross to B under the seek). */
+internal fun outdatedBySeek(name: String, inPlaceSeeking: Boolean, seekStale: Boolean): Boolean =
+    (inPlaceSeeking || seekStale) && name in SEEK_INVALIDATED_EVENTS
+
+/** The heard position has reached the noted boundary [pending] and no seek is moving the engine away from it. */
+internal fun crossDue(pending: LongArray?, heard: Long, inPlaceSeeking: Boolean, seekStale: Boolean): Boolean =
+    pending != null && !seekStale && !inPlaceSeeking && heard >= pending[1]
 
 // Native HANDOVER (event 5) carries the script end frame and generation. A cancelled
 // script, a gapless boundary or a safety fade must never revive an earlier mix.

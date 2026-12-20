@@ -371,12 +371,10 @@ object TrackAnalysisV3Mapper {
                 firstVocalBar == 1 -> com.music.bitchord.playback.smart.StartKind.VOCAL_PICKUP
                 else -> com.music.bitchord.playback.smart.StartKind.INTRO_INSTRUMENTAL
             },
-            endingKind = if (v3.structure.sections.lastOrNull()?.type == SectionType.OUTRO ||
-                v3.structure.sections.lastOrNull()?.type == SectionType.FADE_OUT
-            ) {
-                com.music.bitchord.playback.smart.EndingKind.OUTRO_INSTRUMENTAL
-            } else {
-                com.music.bitchord.playback.smart.EndingKind.UNKNOWN
+            endingKind = when (v3.structure.sections.lastOrNull()?.type) {
+                SectionType.FADE_OUT -> com.music.bitchord.playback.smart.EndingKind.FADE_OUT
+                SectionType.OUTRO -> com.music.bitchord.playback.smart.EndingKind.OUTRO_INSTRUMENTAL
+                else -> com.music.bitchord.playback.smart.EndingKind.UNKNOWN
             },
             contentEndSec = v3.audibleEndMs / 1000.0,
             labelConfidence = v3.structure.labelConfidence,

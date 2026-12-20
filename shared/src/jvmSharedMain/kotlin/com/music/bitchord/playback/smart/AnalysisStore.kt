@@ -403,8 +403,12 @@ class AnalysisStore(
          * vc70 restore: full Maven ORT 1.31.0 CPU provider (reduced ORT +
          * QNN removed from the APK). Old entries have version 3 or a blank
          * provenance and are deleted on first load, then re-analysed.
+         *
+         * vc166 sections1: invalidates vc163-vc165 JSON entries that hold
+         * scalar analyses with empty wholeTrackBeats so tracks re-analyse
+         * with sections_int8.ort instead of reviving stale legacy rows.
          */
-        const val PIPELINE_PROVENANCE = "full-ort-1.31.0-cpu-keyfix1"
+        const val PIPELINE_PROVENANCE = "full-ort-1.31.0-cpu-vc166-sections1"
 
         /** A few thousand tracks' worth, at tens of kilobytes each. */
         const val MAX_ENTRIES = 2_000

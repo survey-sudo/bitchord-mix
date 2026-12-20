@@ -70,7 +70,7 @@ class VocalPresence(
         session?.takeIf { sessionThreads == threads }?.let { return it }
         synchronized(lock) {
             session?.takeIf { sessionThreads == threads }?.let { return it }
-            runCatching { session?.session?.close() }
+            session?.let { runCatching { NpuSession.close(it.session) } }
             session = null
             return runCatching {
                 val file = File(modelPath())
@@ -183,6 +183,7 @@ class VocalPresence(
 
         var coveredFrames = 0
         var start = 0
+        var chunkBuffer: FloatArray? = null
         while (start < spectrogram.frames) {
             if (shouldAbort() || Thread.currentThread().isInterrupted) return false
             if (fixed != null && start > 0 && start + chunkFrames > spectrogram.frames) {
@@ -194,8 +195,11 @@ class VocalPresence(
             val fedFrames = if (fixed != null) chunkFrames else length
             val elementCount = fedFrames.toLong() * mels.toLong()
             if (elementCount <= 0L || elementCount > Int.MAX_VALUE) return false
-            val chunk = FloatArray(elementCount.toInt())
-            spectrogram.values.copyInto(chunk, 0, start * mels, (start + length) * mels)
+            val needed = elementCount.toInt()
+            val chunk = chunkBuffer?.takeIf { it.size == needed } ?: FloatArray(needed).also { chunkBuffer = it }
+            val copied = length * mels
+            spectrogram.values.copyInto(chunk, 0, start * mels, start * mels + copied)
+            if (copied < needed) chunk.fill(0f, copied, needed)
             val shape = longArrayOf(1L, fedFrames.toLong(), mels.toLong())
 
             OnnxTensor.createTensor(environment, FloatBuffer.wrap(chunk), shape).use { tensor ->

@@ -95,7 +95,8 @@ object AutomixModels : StemModelCoordinator {
     /**
      * Kept `false` so [SettingsSheet] continues to expose download/delete controls for the
      * optional `models-v1` stem/fallback pack (`SCNET`, `BEAT`, `VOCALS`), while bundled
-     * analysis assets (`NIROVI`, `SYVENU`) are always verified and ready offline.
+     * analysis assets (`NIROVI`, `SYVENU`) are always verified and ready offline; optional
+     * bundled `SECTIONS` unpacks alongside them without blocking beat/vocal readiness.
      */
     const val BUNDLED_ASSETS_ACTIVE = false
     private const val RELEASE_URL =
@@ -140,6 +141,7 @@ object AutomixModels : StemModelCoordinator {
         "2b7ea1b451dc18a4c51d25ffbd4e4b3d4570bd9a1798425ba421f05b29abede5",
         source = "https://github.com/kushagrasinghx/BitChord/releases/download/v1.11.1/model_stems_scnet_q8.onnx",
     )
+    private val ANALYSIS_BUNDLED = listOf(NIROVI, SYVENU)
     private val BUNDLED = listOf(NIROVI, SYVENU, SECTIONS)
     private val ALL = listOf(BEAT, VOCALS, SCNET)
     private val KARAOKE = listOf(STEMS)
@@ -321,9 +323,11 @@ object AutomixModels : StemModelCoordinator {
         return null
     }
 
+    private fun analysisBundledTrustedLocked(): Boolean = ANALYSIS_BUNDLED.all { trustedLocked(it) != null }
+
     private fun bundledTrustedLocked(): Boolean = BUNDLED.all { trustedLocked(it) != null }
 
-    private fun analysisTrustedLocked(): Boolean = bundledTrustedLocked() || trustedLocked(BEAT) != null
+    private fun analysisTrustedLocked(): Boolean = analysisBundledTrustedLocked() || trustedLocked(BEAT) != null
 
     private fun allTrustedLocked(models: List<Model> = wanted()): Boolean = models.map { trustedLocked(it) != null }.all { it }
 
@@ -471,9 +475,11 @@ object AutomixModels : StemModelCoordinator {
             }
         }
         synchronized(lock) {
+            if (analysisBundledTrustedLocked()) {
+                analysisReadyLocked()
+            }
             if (bundledTrustedLocked()) {
                 bundledFailedAt = 0L
-                analysisReadyLocked()
             } else {
                 bundledFailedAt = SystemClock.elapsedRealtime()
             }

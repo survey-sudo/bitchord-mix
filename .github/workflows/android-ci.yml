@@ -57,6 +57,12 @@ jobs:
               native/analyzer/vocal_spectrogram.cpp \
               -o /tmp/vocal_spectrogram_test
           /tmp/vocal_spectrogram_test
+          echo "--- section features test ---"
+          g++ -std=c++17 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -I native/analyzer \
+              native/analyzer/section_features_test.cpp \
+              native/analyzer/section_features.cpp \
+              -o /tmp/section_features_test
+          /tmp/section_features_test
           echo "--- window path calibration ---"
           g++ -std=c++17 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -I native/analyzer \
               native/analyzer/window_calibration.cpp \
@@ -69,6 +75,12 @@ jobs:
               native/analyzer/vocal_spectrogram.cpp \
               -o /tmp/vocal_spectrogram_test_asan
           /tmp/vocal_spectrogram_test_asan
+          echo "--- section features test under ASan/UBSan ---"
+          g++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-fast-math -ffp-contract=off -Wall -Wextra -I native/analyzer \
+              native/analyzer/section_features_test.cpp \
+              native/analyzer/section_features.cpp \
+              -o /tmp/section_features_test_asan
+          /tmp/section_features_test_asan
           echo "--- loopmix renderer A/B selftest (ADR 0008 deterministic flags) ---"
           # ADR 0008: -fno-fast-math -ffp-contract=off -Wall -Wextra so the
           # host CLI renders bit-identically to the device renderer (B1.3),

@@ -102,7 +102,7 @@ class TrackStructureAnalyzer(private val neural: (() -> StructureModel?)? = null
 
         val ssm = selfSimilarity(features)
         val parts = request.heard?.onBars(LongArray(bars.size) { bars[it].first }).orEmpty()
-        val boundaries = if (parts.size >= 2) withClosingFade(parts.map { it.startBar }, features) else detectBoundaries(features, ssm)
+        val boundaries = if (parts.size >= 2) withClosingFade(parts.map { it.startBar }, features, trackRmsP90) else detectBoundaries(features, ssm)
         val segments = boundariesToSegments(boundaries, bars.size)
         val neuralLabels = if (parts.size >= 2) null else neuralLabels(request, features)
 
@@ -444,7 +444,7 @@ class TrackStructureAnalyzer(private val neural: (() -> StructureModel?)? = null
 
         var role = when {
             meanRms < SILENCE_DBFS -> DjPhraseRole.DEAD_SILENCE
-            tail && isMonotonicFade(span) -> DjPhraseRole.OUTRO_FADING
+            tail && reachesTrackEnd(toBar, features) && isMonotonicFade(span, trackRmsP90) -> DjPhraseRole.OUTRO_FADING
             head && meanVocal < VOCAL_GATE ->
                 if (meanOnset < trackMeanOnset * 0.6 && meanRms < trackRmsP90 - 12f) {
                     DjPhraseRole.INTRO_SPARSE
@@ -513,11 +513,11 @@ class TrackStructureAnalyzer(private val neural: (() -> StructureModel?)? = null
         }
 
     /** The model has no word for a fade, so the last part is split where the level starts to fall for good. */
-    private fun withClosingFade(starts: List<Int>, features: List<BarFeatures>): List<Int> {
+    private fun withClosingFade(starts: List<Int>, features: List<BarFeatures>, trackRmsP90: Float): List<Int> {
         var from = features.lastIndex
         while (from > starts.last() && features[from].fullDb - features[from - 1].fullDb <= FADE_MONOTONIC_TOLERANCE_DB) from--
         val fades = from > starts.last() && from >= features.size * TAIL_FRACTION &&
-            isMonotonicFade(features.subList(from, features.size))
+            isMonotonicFade(features.subList(from, features.size), trackRmsP90)
         return if (fades) starts + from else starts
     }
 
@@ -556,8 +556,17 @@ class TrackStructureAnalyzer(private val neural: (() -> StructureModel?)? = null
         SectionKind.HOOK -> DjPhraseRole.CHORUS_VOCAL
     }
 
-    /** Monotonically falling level of more than 6 dB across 4+ bars. */
-    private fun isMonotonicFade(span: List<BarFeatures>): Boolean {
+    /** True when nothing audible follows [toBar]: the span is the closing span of the track. */
+    private fun reachesTrackEnd(toBar: Int, features: List<BarFeatures>): Boolean =
+        toBar >= features.size || (toBar until features.size).all { features[it].fullDb < SILENCE_DBFS }
+
+    /**
+     * Monotonically falling level of more than 6 dB across 4+ bars that ends in a genuine closing
+     * drop: the last 1-2 bars sit at least 6 dB under the track's loud body ([trackRmsP90]) and the
+     * regression slope of the whole span is clearly negative. A flat ending with a late dip (the
+     * 94.8% false positive of vc166) therefore never counts as a fade.
+     */
+    private fun isMonotonicFade(span: List<BarFeatures>, trackRmsP90: Float): Boolean {
         if (span.size < FADE_BARS) return false
         var drop = 0.0f
         for (i in 1 until span.size) {
@@ -565,7 +574,29 @@ class TrackStructureAnalyzer(private val neural: (() -> StructureModel?)? = null
             if (step > FADE_MONOTONIC_TOLERANCE_DB) return false
             drop += min(step, 0f)
         }
-        return abs(drop) > FADE_DB_DROP
+        if (abs(drop) <= FADE_DB_DROP) return false
+        val closing = span.takeLast(2).map { it.fullDb }.average().toFloat()
+        if (closing > trackRmsP90 - FADE_CLOSING_BELOW_P90_DB) return false
+        return regressionSlopeDbPerBar(span) < FADE_MIN_NEG_SLOPE_DB_PER_BAR
+    }
+
+    private fun regressionSlopeDbPerBar(span: List<BarFeatures>): Float {
+        val n = span.size
+        if (n < 2) return 0f
+        var sx = 0.0
+        var sy = 0.0
+        var sxx = 0.0
+        var sxy = 0.0
+        for (i in 0 until n) {
+            val y = span[i].fullDb.toDouble()
+            sx += i
+            sy += y
+            sxx += i * i.toDouble()
+            sxy += i * y
+        }
+        val d = n * sxx - sx * sx
+        if (abs(d) < 1e-9) return 0f
+        return ((n * sxy - sx * sy) / d).toFloat()
     }
 
     private fun repeatsEarlierVocalSpan(
@@ -684,6 +715,8 @@ class TrackStructureAnalyzer(private val neural: (() -> StructureModel?)? = null
         const val FADE_BARS = 4
         const val FADE_DB_DROP = 6.0f
         const val FADE_MONOTONIC_TOLERANCE_DB = 0.5f
+        const val FADE_CLOSING_BELOW_P90_DB = 6.0f
+        const val FADE_MIN_NEG_SLOPE_DB_PER_BAR = -0.5f
         const val EXIT_FLOOR_FRACTION = 0.65
         const val TAIL_FRACTION = 0.70
         const val BARE_DJ_LOOP_MS = 24_000L

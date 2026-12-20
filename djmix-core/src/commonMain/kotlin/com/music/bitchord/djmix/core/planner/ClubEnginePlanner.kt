@@ -52,6 +52,14 @@ internal object ClubEnginePlanner {
     private const val LONG_SWEEP_ANCHORS = 4
     private const val SOFT_SWEEP_MS = 4_500.0
     private const val MAX_OPENING_CUE_SKIP_MS = 32_000L
+    private const val NATURAL_FADE_MIN_DROP_DB = 6.0
+    private const val NATURAL_FADE_FALL_STEP_DB = 0.25
+    private const val NATURAL_FADE_MIN_TAIL_MS = 2_000L
+    private const val NATURAL_FADE_MAX_OVERLAP_MS = 16_000L
+    private const val NATURAL_FADE_SHORT_TAIL_MS = 5_000L
+    private const val NATURAL_FADE_AUDIBLE_LUFS = -60.0
+    /** [TrackAnalysisV3.shortTermLufsCurve] entry i is the 3 s window centred at 1.5 s + i s. */
+    private const val LUFS_WINDOW_CENTRE_MS = 1_500L
 
     internal class SearchStats {
         var evaluatedPlacements: Int = 0
@@ -130,8 +138,10 @@ internal object ClubEnginePlanner {
             openingFloor,
             minOf(inEnd, openingFloor + 2 * incomingBar),
         ) ?: 0f) >= .45f
+        // A song is looped only because it is short. A full-length song that fades is handed over
+        // under its own fade (see naturalFadeOuts), never looped ahead of it (vc167).
         val canExtendRadioEditLoops = out.durationMs < RADIO_EDIT_DURATION_MS ||
-            incoming.durationMs < RADIO_EDIT_DURATION_MS || fading != null
+            incoming.durationMs < RADIO_EDIT_DURATION_MS
         val outroSectionStartMs: Long? = run {
             val lastPeakEnd = out.structure.sections.filter {
                 it.type == SectionType.CHORUS || it.type == SectionType.DROP || it.type == SectionType.HOOK
@@ -369,8 +379,14 @@ internal object ClubEnginePlanner {
         ) (longSweeps(request, context, sweepRecipe) + softSweeps(request, context, sweepRecipe)).map { plan ->
             plan.copy(tasteAdjustment = PairPlanner.tasteAdjustment(request, sweepRecipe.id))
         } else emptyList()
-        if (existing.isNotEmpty() || sweeps.isNotEmpty()) {
-            return TransitionPortfolio(sweeps + existing + structural, RefusalReason.CHOREOGRAPHY_UNAVAILABLE, why.detail(request))
+        // Additive and strictly gated: only a song whose measured loudness really falls away to its end.
+        val naturalFades = if (sweepRecipe != null && ForbiddenFxGuard.transitionRefusal(
+                sweepRecipe.id, DjTechnique.PHRASE_BLEND) == null
+        ) naturalFadeOuts(request, context, sweepRecipe).map { plan ->
+            plan.copy(tasteAdjustment = PairPlanner.tasteAdjustment(request, sweepRecipe.id))
+        } else emptyList()
+        if (existing.isNotEmpty() || sweeps.isNotEmpty() || naturalFades.isNotEmpty()) {
+            return TransitionPortfolio(naturalFades + sweeps + existing + structural, RefusalReason.CHOREOGRAPHY_UNAVAILABLE, why.detail(request))
         }
         // Creative placement needs measured landmarks; the prepared floor only
         // needs a usable source clock. Keep it reachable with a partial head grid,
@@ -572,6 +588,123 @@ internal object ClubEnginePlanner {
                 choreography = move, placementReasons = listOf("Soft sweep: each song keeps its own speed"))
             stampAudibleExposure(MusicalEventAlignment.freeze(plan, out, incoming), request, context.baseInFloor, context.incomingBar)
         } }
+    }
+
+    /** A closing fade that measurement confirms: where it starts and how long it stays above -60 LUFS. */
+    internal class NaturalFade(val startMs: Long, val audibleTailMs: Long)
+
+    /**
+     * A song's own closing fade, only when measured loudness proves it. The short-term LUFS curve has to fall
+     * every second from one point all the way to the end of the audible part, finish at least 6 dB under the
+     * song's loud body, and have dropped at least 6 dB on the way. Labels alone never qualify (flat endings
+     * with a late dip, mid-song dips and plain quiet outros are not fades). The returned start is the earliest
+     * second of that unbroken fall, strictly inside the audible end, with at least 2 s of tail after it.
+     */
+    internal fun naturalFade(track: TrackAnalysisV3): NaturalFade? {
+        val curve = track.shortTermLufsCurve
+        if (curve.size < 8) return null
+        val body = track.loudSectionP90Lufs.toDouble().takeIf { it.isFinite() } ?: return null
+        val safeEnd = TrackSignalOps.safeOutEndMs(track)
+        if (safeEnd <= NATURAL_FADE_MIN_TAIL_MS) return null
+        fun level(i: Int): Double = curve[i].toDouble().takeIf { it.isFinite() } ?: Double.NEGATIVE_INFINITY
+        var last = minOf(curve.lastIndex, ((safeEnd - LUFS_WINDOW_CENTRE_MS) / 1_000L).toInt())
+        while (last > 0 && level(last) < NATURAL_FADE_AUDIBLE_LUFS) last--
+        if (last < 3) return null
+        var first = last
+        while (first > 0 && level(first - 1).isFinite() && level(first - 1) - level(first) >= NATURAL_FADE_FALL_STEP_DB) first--
+        if (last - first < 2) return null
+        val closing = level(last)
+        if (closing > body - NATURAL_FADE_MIN_DROP_DB || level(first) - closing < NATURAL_FADE_MIN_DROP_DB) return null
+        // The plateau window ends 1.5 s past its centre; the fall begins just after it.
+        val start = LUFS_WINDOW_CENTRE_MS + 1_000L * first + 1_000L
+        if (start < track.durationMs / 2) return null
+        val audibleEnd = minOf(safeEnd, 1_000L * last + 3_000L)
+        val tail = audibleEnd - start
+        if (start >= safeEnd || tail < NATURAL_FADE_MIN_TAIL_MS || safeEnd - start < NATURAL_FADE_MIN_TAIL_MS) return null
+        return NaturalFade(start, tail)
+    }
+
+    /** B already comes up by itself: its level rises 6 dB at its first section edge, or it opens quiet and builds. */
+    private fun risesNaturally(track: TrackAnalysisV3, cue: Long, edge: Long?): Boolean {
+        if (edge != null) {
+            val before = track.shortTermLufsAt(edge - LUFS_WINDOW_CENTRE_MS)
+            val after = track.shortTermLufsAt(edge + LUFS_WINDOW_CENTRE_MS)
+            if (before != null && after != null && after - before >= NATURAL_FADE_MIN_DROP_DB) return true
+        }
+        val opening = track.shortTermLufsAt(cue + 2_000L) ?: return false
+        val later = track.shortTermLufsAt(cue + 5_000L) ?: return false
+        return opening < track.loudSectionP90Lufs - 8.0 && later > opening
+    }
+
+    /**
+     * A's recorded fade plays untouched at its own speed (no filters, no tempo change, no loop) while B's opening
+     * sits under it, so B's first section edge lands as A finishes. B comes in at full level when it already rises
+     * by itself, else over a 2 s equal-power fade; A gets a reverb send only when its audible tail is under 5 s.
+     * Dropped when the overlap would be under 2 s.
+     */
+    private fun naturalFadeOuts(request: PlannerRequest, context: PlacementContext,
+        recipe: RecipeCatalogEntry): List<TransitionPlanV1> {
+        val out = context.out
+        val incoming = context.incoming
+        val fade = naturalFade(out) ?: return emptyList()
+        if (incoming.bpm <= 1.0 || context.outBar <= 0L) return emptyList()
+        val end = context.outEnd
+        val exitFloor = maxOf(request.positionMs + TrackSignalOps.MIN_COMMIT_LEAD_MS, request.minExitMs ?: 0,
+            previousHandoffExitFloorMs(request), absoluteExitFloor(out), request.outDecodeRangeMs?.startMs ?: 0)
+        val cue = context.baseInFloor
+        val start = maxOf(fade.startMs, exitFloor)
+        val edge = incoming.structure.sections.map { it.startMs }.filter { it > cue + 1_000L }.minOrNull()
+        val body = out.loudSectionP90Lufs.toDouble().takeIf { it.isFinite() }
+        var overlap = minOf(end - start, NATURAL_FADE_MAX_OVERLAP_MS)
+        var exit = if (body != null && (out.shortTermLufsAt(start + overlap) ?: Double.POSITIVE_INFINITY) <= body - 10.0) {
+            start
+        } else {
+            end - overlap
+        }
+        var landsOnEdge = false
+        if (edge != null && edge - cue in NATURAL_FADE_MIN_TAIL_MS..overlap) {
+            val edgeOverlap = edge - cue
+            val startEndLevel = out.shortTermLufsAt(start + edgeOverlap)
+            val endStartLevel = out.shortTermLufsAt(end - edgeOverlap)
+            if (body != null && startEndLevel != null && startEndLevel <= body - 10.0) {
+                overlap = edgeOverlap
+                exit = start
+                landsOnEdge = true
+            } else if (body == null || endStartLevel == null || endStartLevel >= body - 6.0) {
+                overlap = edgeOverlap
+                exit = end - edgeOverlap
+                landsOnEdge = true
+            }
+        }
+        if (overlap < NATURAL_FADE_MIN_TAIL_MS) return emptyList()
+        val inBeatSec = 60.0 / incoming.bpm
+        val trim = (out.loudSectionP90Lufs - incoming.loudSectionP90Lufs)
+            .takeIf { it.isFinite() }?.coerceIn(-9f, 9f) ?: 0f
+        val move = Vc108Choreography(DjTechnique.PHRASE_BLEND, deckBAutoTrimDb = trim)
+        val runway = (1000 * maxOf(8 * inBeatSec, move.trimRecoverySeconds(inBeatSec))).roundToLong()
+        if (cue + overlap + runway > context.inEnd) return emptyList()
+        val shortTail = fade.audibleTailMs < NATURAL_FADE_SHORT_TAIL_MS
+        val risesAlone = risesNaturally(incoming, cue, edge.takeIf { landsOnEdge })
+        // The strike must sit strictly inside the overlap: B's first section edge, or B's first moments.
+        val strikeMs = if (landsOnEdge) overlap - 100L else 100L
+        val plan = TransitionPlanV1(
+            planId = "plan-${request.generation}-${recipe.id}-natural-fade-$exit-$cue-$overlap",
+            generation = request.generation, outTrackId = out.trackId, inTrackId = incoming.trackId,
+            outTitle = request.outTitle, inTitle = request.inTitle, djLevel = legacyLevelForEnergy(request.mixEnergy),
+            mixEnergy = request.mixEnergy, geometry = TransitionGeometry.STRAIGHT,
+            frozenExitMs = exit, frozenEntryMs = cue, swapDownbeatMs = exit + strikeMs, overlapDurationMs = overlap,
+            barDurationMs = context.outBar,
+            tempoKnots = listOf(TempoKnot(0, exit, out.bpm), TempoKnot(overlap, exit + overlap, out.bpm)),
+            recipeId = recipe.id, recipeName = move.technique.displayName, recipeDescription = recipe.description,
+            hasNoStemVariant = true, incomingKeyCamelot = incoming.keyCamelot, lastPhraseDownbeatMs = fade.startMs,
+            recipeParams = mapOf("clubEngine" to 1.0, "incomingHoldSec" to 0.0, "incomingBeatSec" to inBeatSec,
+                "overlapBars" to overlap.toDouble() / context.outBar,
+                "naturalFadeOut" to 1.0,
+                "naturalFadeShortTail" to (if (shortTail) 1.0 else 0.0),
+                "naturalFadeInB" to (if (risesAlone) 0.0 else 1.0)),
+            choreography = move,
+            placementReasons = listOf("Natural fade-out: A's own fade plays untouched, B enters under it"))
+        return listOf(stampAudibleExposure(plan, request, context.baseInFloor, context.incomingBar))
     }
 
     /** An instrumental outro label can end before a final sung line. Keep the piano entrance
@@ -1723,22 +1856,18 @@ internal object ClubEnginePlanner {
         }
     }
 
+    /**
+     * Where A's closing fade begins, or null. Only measured loudness counts (see [naturalFade]): an
+     * OUTRO_FADING span or FADE_OUT label alone, a plain quieter outro or a 4 dB dip no longer qualifies.
+     * A sub-bass drop-out at the very end is kept as a separate, non-fade collapse point.
+     */
     private fun fadingStart(track: TrackAnalysisV3): Long? {
-        track.phraseSpans.lastOrNull { it.role == DjPhraseRole.OUTRO_FADING }?.let { return it.startMs }
-        val last = track.structure.sections.lastOrNull { it.type == SectionType.OUTRO || it.type == SectionType.FADE_OUT }
-        // Section energy is a normalized classifier score, not an amplitude or LUFS
-        // measurement. Only measured loudness loss or an explicit fade marks a rescue.
-        if (last?.type == SectionType.FADE_OUT) return last.startMs
-        track.shortTermLufsCurve.takeIf { it.size >= 8 }?.let { curve ->
-            val cap = track.loudSectionP90Lufs - 4f
-            val index = curve.indexOfLast { it >= cap } + 1
-            if (index in 1..(curve.size - 3)) return track.durationMs * index / curve.size
-        }
+        naturalFade(track)?.let { return it.startMs }
         val bass = track.perBeatSubBassRmsDb
         if (bass.size >= 32 && bass.size == track.beatsMs.size && bass.dropLast(16).takeLast(16).any { it > -42f } &&
             bass.takeLast(8).all { it < -54f }) {
             val dropout = bass.indexOfLast { it > -54f } + 1
-            return track.beatsMs.getOrNull(dropout)
+            return track.beatsMs.getOrNull(dropout)?.takeIf { it < TrackSignalOps.safeOutEndMs(track) }
         }
         return null
     }

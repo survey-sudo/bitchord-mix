@@ -62,13 +62,13 @@ class OutputRing {
 
   // Control thread only, both producers stopped. Coalesce rapid scrubs without
   // consuming publication slots; keep the target until successfully delivered.
-  void requestMove(std::shared_ptr<TapeSource> tape, int64_t source, bool skip, float gain = 1.f) {
-    pending_ = std::move(tape); target_ = source; skip_ = skip; gain_ = gain;
+  void requestMove(std::shared_ptr<TapeSource> tape, int64_t source, bool skip, float gain = 1.f, uint64_t token = 0) {
+    pending_ = std::move(tape); target_ = source; skip_ = skip; gain_ = gain; token_ = token;
   }
   bool flushMove() {
     if (!pending_) return false;
     engine.drainStopped();
-    if (!engine.moveTo(pending_, target_, gain_)) return false;
+    if (!engine.moveTo(pending_, target_, gain_, token_)) return false;
     const auto head = played.load();
     keepTail(head, skip_ ? kSkip : kSeek);
     incomingPosition_ = -1; incomingHistory_.fill(-1);
@@ -78,9 +78,10 @@ class OutputRing {
     pending_.reset();
     return true;
   }
-  bool flushSeekActive(std::string_view expectedPath, int64_t source, float gain = 1.f) {
+  // Only the deck loaded as [expectedToken] (of [expectedPath]) is sought: the same song queued twice is two decks.
+  bool flushSeekActive(std::string_view expectedPath, int64_t source, float gain = 1.f, uint64_t expectedToken = 0) {
     engine.drainStopped();
-    if (engine.activeDeckId() != expectedPath) return false;
+    if (!engine.activeDeckIs(expectedToken, expectedPath)) return false;
     const int64_t total = engine.activeDeckFrames();
     if (total <= 0) return false;
     const int64_t clamped = std::clamp<int64_t>(source, 0, total);
@@ -113,6 +114,7 @@ class OutputRing {
   int fadeFrames_ = 0, fadePos_ = 0;
   bool skip_ = false;
   float gain_ = 1.f;
+  uint64_t token_ = 0;
   std::shared_ptr<TapeSource> pending_;
 };
 }  // namespace bitchord::loopmix

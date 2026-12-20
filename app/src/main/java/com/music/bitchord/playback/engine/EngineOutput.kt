@@ -162,18 +162,18 @@ internal class EngineOutput(
     @Volatile private var written = 0L
 
     /** [gain] is the track's loudness-normalization gain, the one the ExoPlayer path applies. */
-    fun move(tape: Tape, frame: Long, skip: Boolean, gain: Float): Long {
+    fun move(tape: Tape, frame: Long, skip: Boolean, gain: Float, token: Long): Long {
         halt()
-        val start = NativeEngine.move(handle, tape.path, frame, skip, gain)
+        val start = NativeEngine.move(handle, tape.path, frame, skip, gain, token)
         check(start >= 0) { "Tape move rejected" }
         return startOutput(start, frame)
     }
 
     /** Same-track seek preserving the standby deck and any armed script still ahead of the new playhead. */
-    fun seekActive(tape: Tape, frame: Long, gain: Float): Pair<Long, Boolean> {
+    fun seekActive(tape: Tape, frame: Long, gain: Float, token: Long): Pair<Long, Boolean> {
         halt()
         val kept = BooleanArray(1)
-        val start = NativeEngine.seekActive(handle, tape.path, frame, gain, kept)
+        val start = NativeEngine.seekActive(handle, tape.path, frame, gain, kept, token)
         if (start < 0) return -1L to false
         return startOutput(start, frame) to kept[0]
     }

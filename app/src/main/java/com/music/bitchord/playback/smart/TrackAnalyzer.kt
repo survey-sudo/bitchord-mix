@@ -30,7 +30,6 @@ import com.music.bitchord.playback.engine.Tape
 import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
-import android.provider.MediaStore
 import android.util.Log
 import androidx.media3.common.util.UnstableApi
 import com.music.bitchord.data.YtMusicRepository
@@ -139,6 +138,12 @@ internal fun recordAnalysisFailure(failure: AnalysisFailure, error: Throwable) {
         )
     }
 }
+
+/** Composes the `structure_neural` cache tag, omitting `SECTIONS` whenever it is absent or unverified. */
+internal fun buildStructureNeuralVersion(
+    sectionsSha8: String?,
+    structureModelTag: String?,
+): String = listOfNotNull(AutomixV2Structure.NEURAL_VERSION, sectionsSha8, structureModelTag).joinToString(":")
 
 @UnstableApi
 class TrackAnalyzer(private val context: Context, private val cache: AudioCache) {
@@ -424,8 +429,10 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         },
         expectedDurationSec = { analysisDurations[it] },
         structureNeuralVersion = {
-            val tag = structureModel.activeModelVersionTag()
-            listOfNotNull(AutomixV2Structure.NEURAL_VERSION, AutomixModels.SECTIONS.sha256.take(8), tag).joinToString(":")
+            val sectionsTag = AutomixModels.verifiedPathOrNull(AutomixModels.SECTIONS)?.let {
+                AutomixModels.SECTIONS.sha256.take(8)
+            }
+            buildStructureNeuralVersion(sectionsTag, structureModel.activeModelVersionTag())
         },
     )
 
@@ -1022,13 +1029,11 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             try {
                 // AE3 djmix.db first: a fresh HEAD_TAIL/FULL row restores without ORT.
                 if (storeBridge.restoreFromDjmixStore(trackId) || results.containsKey(trackId)) return@execute
-                // Legacy JSON has no source hash. If this MediaStore row can be versioned,
-                // a DB miss must earn a source-bound row instead of reviving an unbound grid.
-                // Keep the legacy fallback when the DB or provider metadata is unavailable.
-                val uri = analysisUris[trackId]
-                if (uri != null && uri.authority == MediaStore.AUTHORITY && storeBridge.djmixStore != null &&
-                    contentHashForUri(trackId, uri) != null
-                ) return@execute
+                // When djmix.db is active, a DB miss or stale row must earn a fresh row
+                // instead of reviving legacy JSON (which lacks source hash and whole-track
+                // beats) into a QUALITY_FULL scalar that bypasses sections_int8.ort.
+                // Keep the legacy JSON fallback only when djmix.db is unavailable.
+                if (storeBridge.djmixStore != null) return@execute
                 val stored = store.load(trackId)?.let {
                     it.copy(provenance = it.provenance?.detached() ?: TrackAnalysisProvenance.UNKNOWN)
                 } ?: return@execute
@@ -1471,7 +1476,9 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                 // must not be restored again.
                 val refreshing = trackId in forceRefresh
                 if (!refreshing) storeBridge.restoreFromDjmixStore(trackId)
-                if (!refreshing && !usableComplete && trackId !in provisional && !results.containsKey(trackId)) {
+                if (!refreshing && storeBridge.djmixStore == null && !usableComplete &&
+                    trackId !in provisional && !results.containsKey(trackId)
+                ) {
                     loadFromDisk(trackId)?.let {
                         if (results.putIfAbsent(trackId, it) == null) {
                             Log.d(TAG, "Restored analysis for $trackId: bpm=${it.bpm} conf=${it.beatConfidence}")
@@ -1508,8 +1515,14 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                                 PhraseMaps.put(trackId, enriched!!.map)
                             }) {
                             structureAttempts[trackId] = retryKey // including capped partial/skipped: never tight-loop
+                            val baseDeclared = landed.provenance?.declaredModelVersions.orEmpty()
                             val provenance = enriched!!.provenance.copy(
-                                declaredModelVersions = landed.provenance?.declaredModelVersions.orEmpty())
+                                declaredModelVersions = if (enriched.sectionsAttemptedAndMissed) {
+                                    stripSectionsVersion(baseDeclared).orEmpty()
+                                } else {
+                                    baseDeclared
+                                },
+                            )
                             persistAnalysis(trackId, landed.copy(provenance = provenance))
                             transientRetries.reset(trackId)
                             emitUpdate(trackId)
@@ -1710,11 +1723,19 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
     }.getOrNull()?.takeIf { it.isFile }?.absolutePath
 
     /** Verification is optional; the inline producer still owns the grid if the model declines. */
-    private fun verifyBeatGrid(request: BeatVerificationRequest, shouldAbort: () -> Boolean): BeatVerificationResult? {
+    private fun verifyBeatGrid(
+        request: BeatVerificationRequest,
+        spectrogram: MelSpectrogram.Spectrogram?,
+        shouldAbort: () -> Boolean,
+    ): BeatVerificationResult? {
         val verifier = beatGridVerifier ?: return null
         if (shouldAbort() || !runCatching { verifier.isAvailable() }.getOrDefault(false)) return null
         return runCatching {
-            if (verifier is BeatThisGridVerifier) verifier.verify(request, shouldAbort) else verifier.verify(request)
+            if (verifier is BeatThisGridVerifier) {
+                verifier.verify(request, spectrogram, shouldAbort)
+            } else {
+                verifier.verify(request)
+            }
         }.getOrNull()
     }
 

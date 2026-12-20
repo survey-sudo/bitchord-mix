@@ -19,6 +19,7 @@ import com.music.bitchord.playback.smart.AudioMath.toGrid
 import com.music.bitchord.playback.smart.structure.AutomixV2Structure
 import com.music.bitchord.playback.smart.structure.FalseEndingRange
 import com.music.bitchord.playback.smart.structure.OrtStructureModel
+import com.music.bitchord.playback.smart.structure.SectionCutter
 import com.music.bitchord.playback.smart.structure.StructureV2
 import com.music.bitchord.playback.smart.structure.TrackStructureAnalyzer
 import com.music.bitchord.playback.smart.structure.TrackStructureRequest
@@ -198,6 +199,17 @@ internal class AnalysisStageTimings(val trackId: String? = null) {
     }
 }
 
+/** Removes `sections_int8.ort`'s version token from `structure_neural` when sections failed to run. */
+internal fun stripSectionsVersion(
+    declared: Map<String, String>?,
+    sectionsSha8: String = AutomixModels.SECTIONS.sha256.take(8),
+): Map<String, String>? {
+    if (declared == null) return null
+    val current = declared["structure_neural"] ?: return declared
+    val updated = current.split(':').filter { it.isNotEmpty() && it != sectionsSha8 }.joinToString(":")
+    return if (updated == current) declared else declared + ("structure_neural" to updated)
+}
+
 /**
  * Whole-track mono decode, Nirovi/Syvenu shared-spectrogram inference, StructureV2 enrichment,
  * and single-window analysis pipeline extracted from [TrackAnalyzer] (M9 slice T-5).
@@ -223,11 +235,16 @@ internal class WholeTrackPipeline(
     private val elapsedNow: () -> Long,
     private val copyToRead: (String, Uri, Double) -> AudioCopy?,
     private val structureModel: () -> OrtStructureModel? = { null },
-    private val verifyBeatGrid: (BeatVerificationRequest, () -> Boolean) -> BeatVerificationResult? = { _, _ -> null },
+    private val verifyBeatGrid: (BeatVerificationRequest, MelSpectrogram.Spectrogram?, () -> Boolean) -> BeatVerificationResult? = { _, _, _ -> null },
     private val lyricSpansSource: (String, Long) -> List<LyricPhraseSpan> = { _, _ -> emptyList() },
     private val sectionModel: SectionModel? = null,
 ) {
-    data class StructureEnrichment(val map: SongMap, val provenance: TrackAnalysisProvenance, val copyKey: String)
+    data class StructureEnrichment(
+        val map: SongMap,
+        val provenance: TrackAnalysisProvenance,
+        val copyKey: String,
+        val sectionsAttemptedAndMissed: Boolean = false,
+    )
 
     /** Restored usable scalar analysis keeps playing; only decode feature PCM and reuse its grid/vocals. */
     fun enrichRestoredStructure(trackId: String, uri: Uri, analysis: TrackAnalysis, shouldAbort: () -> Boolean): StructureEnrichment? {
@@ -240,25 +257,43 @@ internal class WholeTrackPipeline(
         // Bound the optional PCM allocation at the structure scope, not after decoding.
         // Keep the full duration below so a capped pass retains its partial witness.
         val decodeDuration = minOf(analysis.duration, MAX_WHOLE_MODEL_SECONDS)
+        val audibleEnd = analysis.contentEndTime.takeIf { it > 0 } ?: analysis.duration
         // The section model listens at the model rate, so ask for that copy only when it will run.
-        val listens = sectionModel != null && analysis.wholeTrackBeats.isNotEmpty() && analysis.duration <= MAX_WHOLE_MODEL_SECONDS
+        val listens = sectionModel != null && analysis.wholeTrackBeats.isNotEmpty() &&
+            analysis.duration <= MAX_WHOLE_MODEL_SECONDS + MODEL_PRIMING_PADDING_SECONDS
         val audio = decodeWholeTrack(trackId, uri, copy, decodeDuration, shouldAbort, featureOnly = !listens)
         val samples = audio.featureSamples ?: return null
         if (audio.decodedShort || shouldAbort()) return null
-        val heard = audio.modelSamples?.takeIf { listens }?.let { pcm ->
-            fun List<Double>.millis() = map { (it * 1000.0).roundToLong() }
-            sectionModel?.analyze(pcm, MelSpectrogram.sampleRate.toInt(), analysis.wholeTrackBeats.millis(),
-                analysis.downbeats.millis(), analysis.beatsPerBar, (analysis.duration * 1000.0).roundToLong())
+        val beatsMs = if (listens) analysis.wholeTrackBeats.map { (it * 1000.0).roundToLong() } else emptyList()
+        val downsMs = if (listens) analysis.downbeats.map { (it * 1000.0).roundToLong() } else emptyList()
+        val sectionsEligible = listens && audio.modelSamples != null &&
+            beatsMs.distinct().size >= SectionCutter.MIN_BEATS && downsMs.isNotEmpty()
+        val heard = if (sectionsEligible) {
+            audio.modelSamples?.let { pcm ->
+                sectionModel?.analyze(
+                    pcm,
+                    MelSpectrogram.sampleRate.toInt(),
+                    beatsMs,
+                    downsMs,
+                    analysis.beatsPerBar,
+                    (audibleEnd * 1000.0).roundToLong(),
+                )
+            }
+        } else {
+            null
         }
+        val sectionsMissed = sectionsEligible && heard == null
         audio.modelSamples = null
         if (shouldAbort()) return null
         val (map, _) = buildPhraseMap(trackId, samples, audio.structRate, analysis.bpm, analysis.duration,
-            analysis.contentEndTime.takeIf { it > 0 } ?: analysis.duration,
+            audibleEnd,
             analysis.downbeats.toDoubleArray().takeIf { it.isNotEmpty() },
             analysis.vocalPresence50fps.toFloatArray().takeIf { it.isNotEmpty() }, analysis.vocalActivityMask,
             shouldAbort, inputFingerprint = sourceHash ?: copy.key, publish = false,
             heard = heard, beatsPerBar = analysis.beatsPerBar)
-        return map?.takeUnless { shouldAbort() }?.let { StructureEnrichment(it, copy.provenance, copy.key) }
+        return map?.takeUnless { shouldAbort() }?.let {
+            StructureEnrichment(it, copy.provenance, copy.key, sectionsAttemptedAndMissed = sectionsMissed)
+        }
     }
 
     /** Optional enrichment runs only after the baseline FULL analysis has been published. */
@@ -378,7 +413,7 @@ internal class WholeTrackPipeline(
         }
 
         if (fast != null) {
-            val wholeModelScope = mayUseWholeModel && decodedSeconds <= MAX_WHOLE_MODEL_SECONDS
+            val wholeModelScope = mayUseWholeModel && decodedSeconds <= MAX_WHOLE_MODEL_SECONDS + MODEL_PRIMING_PADDING_SECONDS
             return WholeTrackAudio(
                 decodedSeconds = decodedSeconds,
                 structRate = structRate,
@@ -400,7 +435,7 @@ internal class WholeTrackPipeline(
             pcm.samples
         }
 
-        val wholeModelScope = !featureOnly && decodedSeconds <= MAX_WHOLE_MODEL_SECONDS
+        val wholeModelScope = !featureOnly && decodedSeconds <= MAX_WHOLE_MODEL_SECONDS + MODEL_PRIMING_PADDING_SECONDS
         val modelSamples = if (wholeModelScope) {
             if (abs(pcm.sampleRate - MelSpectrogram.sampleRate) > 1.0) {
                 MelSpectrogram.resample(pcm.samples, pcm.sampleRate, MelSpectrogram.sampleRate)
@@ -559,6 +594,7 @@ internal class WholeTrackPipeline(
         val vocalPresence50fps: List<Float>
 
         val modelPcm = audio.modelSamples
+        var verifierSpectrogram: MelSpectrogram.Spectrogram? = null
         if (modelPcm != null) {
             // Whole-track single pass (<= 480 s): Nirovi and Syvenu share one STFT.
             // Retain this PCM only through inline perception, not through structure.
@@ -589,6 +625,17 @@ internal class WholeTrackPipeline(
             timings.niroviMs += parallel?.niroviMs ?: 0L
             timings.syvenuMs += parallel?.syvenuMs ?: 0L
             fullGrid = parallel?.grid?.let { AudioMath.snapGrid(it, audio.onsets) }
+            // Keep the already-computed spectrogram only when the Beat This! verifier will actually run.
+            val durationMs = (effectiveDuration * 1000.0).roundToLong()
+            if (spec != null && durationMs in 1L..600_000L &&
+                BeatGridSnap.shouldConsultVerifier(
+                    fullGrid?.beatConfidence ?: features.beatConfidence,
+                    fullGrid?.bpm ?: features.bpm,
+                    fullGrid?.beatsPerBar ?: 4,
+                )
+            ) {
+                verifierSpectrogram = spec
+            }
 
             if (isStopped()) return WholeTrack(null)
             if (shouldAbort()) return WholeTrack(null, aborted = true)
@@ -680,8 +727,11 @@ internal class WholeTrackPipeline(
                 leading?.beatConfidence ?: features.beatConfidence, leading?.beatsPerBar ?: 4,
                 fullGrid?.beats.orEmpty(), (baseHead?.beats.orEmpty() + baseTail?.beats.orEmpty()),
                 baseDownbeats, vocalPresence50fps, shouldAbort,
+                hasModelPcm = modelPcm != null,
+                verifierSpectrogram = verifierSpectrogram,
             )
         }.onFailure { Log.w(TAG, "Inline perception unavailable for $trackId", it) }.getOrNull()
+        verifierSpectrogram = null
         timings.perceptionMs += elapsedNow() - perceptionStarted
         if (shouldAbort()) return WholeTrack(null, aborted = true)
         if (isStopped()) return WholeTrack(null)
@@ -730,6 +780,11 @@ internal class WholeTrackPipeline(
                 "vocalMask=$vocalMode vocalWindows=${vocalWindows.size}",
         )
 
+        val provenance = if (perception?.sectionsMissed == true) {
+            copy.provenance.copy(declaredModelVersions = stripSectionsVersion(copy.provenance.declaredModelVersions))
+        } else {
+            copy.provenance
+        }
         val analysis = TrackAnalysis(
             status = TrackAnalysis.STATUS_READY,
             trackId = trackId,
@@ -767,7 +822,7 @@ internal class WholeTrackPipeline(
             levelWindows = levelWindows,
             instrumentalWindows = instrumentalWindows,
             vocalPresence50fps = vocalPresence50fps,
-            provenance = copy.provenance,
+            provenance = provenance,
             wholeTrackBeats = wholeBeats,
             beatsPerBar = leading?.beatsPerBar ?: 4,
             perBeatSubBassRmsDb = perception?.features?.bass.orEmpty(),
@@ -805,6 +860,7 @@ internal class WholeTrackPipeline(
         val lyricSpans: List<LyricPhraseSpan>,
         val breathPockets: List<TimeRangeMs>,
         val heard: SectionMap?,
+        val sectionsMissed: Boolean = false,
     )
 
     private fun measurePerception(
@@ -821,6 +877,8 @@ internal class WholeTrackPipeline(
         downbeats: List<Double>,
         vocals: List<Float>,
         shouldAbort: () -> Boolean,
+        hasModelPcm: Boolean = false,
+        verifierSpectrogram: MelSpectrogram.Spectrogram? = null,
     ): InlinePerception? {
         if (pcm.isEmpty() || rate < 8_000 || yieldOrStopped() || shouldAbort()) return null
         val durationMs = (duration * 1000.0).roundToLong()
@@ -847,6 +905,7 @@ internal class WholeTrackPipeline(
             BeatGridSnap.shouldConsultVerifier(confidence, bpm, beatsPerBar)) {
             verifyBeatGrid(
                 BeatVerificationRequest(beats, downs, bpm, beatsPerBar, confidence.toFloat(), pcm, rate),
+                verifierSpectrogram,
                 shouldAbort,
             )?.takeIf { it.trusted && it.adjustedBeatsMs.size >= 4 }
         } else null
@@ -867,11 +926,19 @@ internal class WholeTrackPipeline(
         val grid = SeamedBeats(features.beatsMs.map { it / 1000.0 }, features.downbeatsMs.map { it / 1000.0 },
             gridConf, beatsPerBar)
         // One answer to "where are the parts", read by the phrase spans below and by the song map.
-        // It needs every beat of the song, so head-and-tail analysis goes without.
-        val heard = if (windowedSource == null) sectionModel?.analyze(pcm, rate, features.beatsMs, features.downbeatsMs,
-            beatsPerBar, (audibleEnd * 1000.0).roundToLong()) else null
+        // It needs every beat of the song and model-rate PCM, so head-and-tail and 11,025 Hz paths go without.
+        val sectionsEligible = sectionModel != null && windowedSource == null &&
+            hasModelPcm && rate == MelSpectrogram.sampleRate.toInt() &&
+            features.beatsMs.distinct().size >= SectionCutter.MIN_BEATS && features.downbeatsMs.isNotEmpty()
+        val heard = if (sectionsEligible) {
+            sectionModel?.analyze(pcm, rate, features.beatsMs, features.downbeatsMs,
+                beatsPerBar, (audibleEnd * 1000.0).roundToLong())
+        } else {
+            null
+        }
+        val sectionsMissed = sectionsEligible && heard == null
         if (!extraEvidence || features.beatsMs.isEmpty()) {
-            return InlinePerception(features, grid, gridBpm, windowedSource, null, emptyList(), emptyList(), heard)
+            return InlinePerception(features, grid, gridBpm, windowedSource, null, emptyList(), emptyList(), heard, sectionsMissed)
         }
 
         if (yieldOrStopped() || shouldAbort()) return null
@@ -900,7 +967,7 @@ internal class WholeTrackPipeline(
                 } else span.endMs
                 LyricPhraseSpan(entry.coerceAtLeast(0L), finish.coerceAtLeast(entry))
             }
-        return InlinePerception(features, grid, gridBpm, windowedSource, structure, lyrics, breathPockets, heard)
+        return InlinePerception(features, grid, gridBpm, windowedSource, structure, lyrics, breathPockets, heard, sectionsMissed)
     }
 
     /**
@@ -1026,6 +1093,7 @@ internal class WholeTrackPipeline(
         const val TAG = "BitChordTrackAnalyzer"
         const val NEUTRAL_VOCAL = 0.2
         const val MAX_WHOLE_MODEL_SECONDS = 480.0
+        const val MODEL_PRIMING_PADDING_SECONDS = 1.0
         const val HEAD_MODEL_WINDOWS = 2
         const val TAIL_MODEL_WINDOWS = 3
         const val MIN_DECODED_FRACTION = 0.95

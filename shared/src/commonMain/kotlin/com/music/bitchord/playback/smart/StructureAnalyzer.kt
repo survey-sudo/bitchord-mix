@@ -790,11 +790,26 @@ object StructureAnalyzer {
             }
         }
         // Fade before intro/outro so a fading tail is not labelled only as outro.
+        // Only the contiguous trailing run of falling segments is a fade: a mid-song dip that later
+        // rebounds is never labelled FADE_OUT (vc167).
         val fadeAt = fadeStart(bars, median)
-        for (s in 0 until segs) {
-            if (fadeAt >= 0 && bounds[s] >= fadeAt && slope[s] < -0.6f) {
-                fn[s] = SectionFn.FADE_OUT
-                conf[s] = 0.8f
+        if (fadeAt >= 0) {
+            var s = segs - 1
+            while (s >= 0 && fn[s] == SectionFn.SILENCE) s--
+            val run = ArrayList<Int>()
+            var falling = false
+            while (s >= 0 && bounds[s] >= fadeAt) {
+                val falls = slope[s] < -0.6f
+                val shortSeg = bounds[s + 1] - bounds[s] < 2
+                val quietFlat = meanRms(bars, bounds[s], bounds[s + 1]) < median - 12.0
+                if (!falls && !shortSeg && !quietFlat) break
+                if (falls) falling = true
+                run.add(s)
+                s--
+            }
+            if (falling) for (r in run) {
+                fn[r] = SectionFn.FADE_OUT
+                conf[r] = 0.8f
             }
         }
         for (s in 0 until segs) {
@@ -977,11 +992,15 @@ object StructureAnalyzer {
         if (bars.size < 8) return -1
         val last = bars.last().rmsDb
         if (last > median - 12f) return -1
+        // Walk back from the end and stop the moment the level rebounds above median - 3 dB, so the
+        // fade is only ever the contiguous quiet closing run, never an earlier mid-song dip.
+        var start = -1
         for (b in bars.size - 4 downTo 0) {
+            if (bars[b].rmsDb >= median - 3f) break
             val slope = slopeOf(bars, b, min(bars.size, b + 8))
-            if (slope < -0.6f && bars[b].rmsDb < median - 3f) return b
+            if (slope < -0.6f) start = b
         }
-        return -1
+        return start
     }
 
     private fun energyLevel(lufs: Float, onsetRate: Float, bass: Float, highRel: Float): Int {

@@ -118,20 +118,20 @@ JNIEXPORT jboolean JNICALL ENGINE(tapeReap)(JNIEnv* env, jobject, jstring path) 
   return tapeIsStale(text(env, path), true);
 }
 
-JNIEXPORT jlong JNICALL ENGINE(move)(JNIEnv* env, jobject, jlong h, jstring path, jlong source, jboolean skip, jfloat gain) {
+JNIEXPORT jlong JNICALL ENGINE(move)(JNIEnv* env, jobject, jlong h, jstring path, jlong source, jboolean skip, jfloat gain, jlong token) {
   auto& s = stream(h);
   auto t = tape(env, path, source + kPrebufferFrames);
   if (!t) return -1;
-  s.requestMove(t, source, skip, gain);
+  s.requestMove(t, source, skip, gain, uint64_t(token));
   if (!s.flushMove()) return -1;
   EngineEvent stale;
   while (s.engine.popEvent(stale)) {}
   s.stop.store(false);
   return s.played.load();
 }
-JNIEXPORT jlong JNICALL ENGINE(seekActive)(JNIEnv* env, jobject, jlong h, jstring expectedPath, jlong source, jfloat gain, jbooleanArray keptArmedOut) {
+JNIEXPORT jlong JNICALL ENGINE(seekActive)(JNIEnv* env, jobject, jlong h, jstring expectedPath, jlong source, jfloat gain, jbooleanArray keptArmedOut, jlong token) {
   auto& s = stream(h);
-  if (!s.flushSeekActive(text(env, expectedPath), source, gain)) return -1;
+  if (!s.flushSeekActive(text(env, expectedPath), source, gain, uint64_t(token))) return -1;
   const bool hasArmed = s.engine.hasArmedScript();
   if (keptArmedOut && env->GetArrayLength(keptArmedOut) >= 1) {
     jboolean val = hasArmed ? JNI_TRUE : JNI_FALSE;
@@ -146,15 +146,16 @@ JNIEXPORT jlong JNICALL ENGINE(seekActive)(JNIEnv* env, jobject, jlong h, jstrin
   s.stop.store(false);
   return s.played.load();
 }
-JNIEXPORT jboolean JNICALL ENGINE(next)(JNIEnv* env, jobject, jlong h, jstring path, jlong source, jfloat gain) {
+JNIEXPORT jboolean JNICALL ENGINE(next)(JNIEnv* env, jobject, jlong h, jstring path, jlong source, jfloat gain, jlong token) {
   auto t = tape(env, path, source + kPrebufferFrames);
-  return t && stream(h).engine.loadNextDeck(t, source, gain);
+  return t && stream(h).engine.loadNextDeck(t, source, gain, uint64_t(token));
 }
 JNIEXPORT jboolean JNICALL ENGINE(withdraw)(JNIEnv*, jobject, jlong h, jlong generation, jboolean clearNext) {
   return stream(h).engine.withdrawScript(generation, clearNext != JNI_FALSE);
 }
 JNIEXPORT jboolean JNICALL ENGINE(arm)(JNIEnv* env, jobject, jlong h, jlong renderer, jstring id,
-    jlong gen, jlong base, jdouble handover, jdouble incoming, jstring a, jstring b, jfloat outGain, jfloat inGain) {
+    jlong gen, jlong base, jdouble handover, jdouble incoming, jstring a, jstring b, jfloat outGain, jfloat inGain,
+    jlong outToken, jlong inToken) {
   // Ownership is unconditional, including stale-generation and invalid-tape failures.
   std::unique_ptr<Renderer> r(reinterpret_cast<Renderer*>(renderer));
   try {
@@ -163,6 +164,7 @@ JNIEXPORT jboolean JNICALL ENGINE(arm)(JNIEnv* env, jobject, jlong h, jlong rend
                                       tape(env,a), tape(env,b), error, outGain, inGain);
     if (!ps) return false;
     ps->anchorToActiveDeck = true;
+    ps->outToken = uint64_t(outToken); ps->inToken = uint64_t(inToken);
     ps->originEngineFrame = base + ps->outStartSourceFrame + stream(h).engine.bufferedSilence();
     ps->horizonEngineFrame += ps->originEngineFrame;
     ps->endEngineFrame += ps->originEngineFrame;

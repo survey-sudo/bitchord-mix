@@ -16,12 +16,17 @@ internal object NativeEngine {
     external fun tapeComplete(path: String): Long
     /** Deletes a tape whose writer died; true when it was one. */
     external fun tapeReap(path: String): Boolean
-    external fun move(handle: Long, path: String, source: Long, skip: Boolean, gain: Float): Long
-    external fun seekActive(handle: Long, expectedPath: String, source: Long, gain: Float, keptArmed: BooleanArray): Long
-    external fun next(handle: Long, path: String, source: Long, gain: Float): Boolean
+    /**
+     * Every deck load carries a [token]: the player's monotonic id of that load. A seek or a script only
+     * takes the deck it was made for, so one song queued twice in a row ([A, A], one path) is two decks.
+     */
+    external fun move(handle: Long, path: String, source: Long, skip: Boolean, gain: Float, token: Long): Long
+    external fun seekActive(handle: Long, expectedPath: String, source: Long, gain: Float, keptArmed: BooleanArray, token: Long): Long
+    external fun next(handle: Long, path: String, source: Long, gain: Float, token: Long): Boolean
     external fun withdraw(handle: Long, generation: Long, clearNext: Boolean): Boolean
     external fun arm(handle: Long, renderer: Long, id: String, generation: Long, base: Long,
-                     handover: Double, incoming: Double, a: String, b: String, outGain: Float, inGain: Float): Boolean
+                     handover: Double, incoming: Double, a: String, b: String, outGain: Float, inGain: Float,
+                     outToken: Long, inToken: Long): Boolean
     /** Safety-net fade from A's [start] over [length] frames into the standby deck; a planned mix always wins. */
     external fun fallbackFade(handle: Long, generation: Long, start: Long, length: Long): Boolean
     external fun stop(handle: Long)

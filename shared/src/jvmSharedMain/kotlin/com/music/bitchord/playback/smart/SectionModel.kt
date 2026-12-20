@@ -64,7 +64,17 @@ class SectionModel(
     }
 
     private fun open(): OrtSession? {
-        val path = runCatching(modelPath).getOrNull()?.takeIf { it.isNotBlank() } ?: return null
+        val path = try {
+            modelPath()
+        } catch (failure: Throwable) {
+            if (failure is CancellationException) throw failure
+            runCatching { AnalysisLog.warn("Section model path unavailable", failure) }
+            return null
+        }
+        if (path.isBlank()) {
+            runCatching { AnalysisLog.warn("Section model path is blank") }
+            return null
+        }
         session?.let { if (path == sessionPath) return it }
         release()
         return NpuSession.openCpu(path, threads).also { session = it; sessionPath = path }

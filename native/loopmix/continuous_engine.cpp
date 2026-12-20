@@ -166,15 +166,21 @@ ContinuousEngine::ContinuousEngine(int sampleRate, float /*ceilingDbtp*/)
   scriptBuf_.resize(static_cast<size_t>(kMaxBlockFrames) * 2, 0.f);
 }
 
-void ContinuousEngine::loadActiveDeck(std::shared_ptr<TapeSource> tape, int64_t startSourceFrame, float gain) {
+void ContinuousEngine::loadActiveDeck(std::shared_ptr<TapeSource> tape, int64_t startSourceFrame, float gain,
+                                      uint64_t token) {
   auto* resource = retain(std::move(tape));
-  if (resource && !commands_.push({Command::ACTIVE, resource, startSourceFrame, gain})) resources_.pop_back();
+  Command command{Command::ACTIVE, resource, startSourceFrame, gain};
+  command.token = token;
+  if (resource && !commands_.push(command)) resources_.pop_back();
 }
 
-bool ContinuousEngine::loadNextDeck(std::shared_ptr<TapeSource> tape, int64_t startSourceFrame, float gain) {
+bool ContinuousEngine::loadNextDeck(std::shared_ptr<TapeSource> tape, int64_t startSourceFrame, float gain,
+                                    uint64_t token) {
   auto* resource = retain(std::move(tape));
   if (!resource) return false;
-  if (commands_.push({Command::NEXT, resource, startSourceFrame, gain})) return true;
+  Command command{Command::NEXT, resource, startSourceFrame, gain};
+  command.token = token;
+  if (commands_.push(command)) return true;
   resources_.pop_back(); return false;
 }
 
@@ -217,10 +223,12 @@ void ContinuousEngine::clearFallback(bool restoreStandby) {
   fallbackStart_ = -1; fallbackLength_ = 0; fallbackRunning_ = false;
 }
 
-bool ContinuousEngine::moveTo(std::shared_ptr<TapeSource> tape, int64_t frame, float gain) {
+bool ContinuousEngine::moveTo(std::shared_ptr<TapeSource> tape, int64_t frame, float gain, uint64_t token) {
   auto* resource = retain(std::move(tape));
   if (!resource) return false;
-  if (commands_.push({Command::MOVE, resource, frame, gain})) return true;
+  Command command{Command::MOVE, resource, frame, gain};
+  command.token = token;
+  if (commands_.push(command)) return true;
   resources_.pop_back();
   return false;
 }
@@ -288,7 +296,7 @@ void ContinuousEngine::applyCommands() {
       postScriptFadeRemaining_ = 0; scriptCommitted_ = false;
       clearFallback(false);
       decks_[0].owner = command.resource; decks_[0].tape = command.resource->tape.get();
-      decks_[0].sourceFrame = command.frame; decks_[0].gain = command.gain;
+      decks_[0].sourceFrame = command.frame; decks_[0].gain = command.gain; decks_[0].token = command.token;
       finished_ = false;
       starvedReported_ = false;
       bufferedSilence_.store(0);
@@ -316,7 +324,10 @@ void ContinuousEngine::applyCommands() {
       if (armedScript_) {
         const int64_t newOrigin = engineFrame_ + (armedScript_->outStartSourceFrame - cur.sourceFrame);
         const int64_t newHorizon = newOrigin - sampleRate_ * 35 / 100;
-        if (newOrigin > engineFrame_) {
+        // The same late gate as a fresh arm (ARM's past_horizon) and the planner's 0.1 s seek-cancel guard:
+        // a mix the seek would leave less than 0.1 s from its start, or already past its commit horizon,
+        // is withdrawn whole rather than squeezed in or started half-prepared.
+        if (newOrigin - engineFrame_ >= sampleRate_ / 10 && newHorizon > engineFrame_) {
           armedScript_->originEngineFrame = newOrigin;
           armedScript_->horizonEngineFrame = newHorizon;
           armedScript_->endEngineFrame = newOrigin + armedScript_->handoverMixFrame;
@@ -340,7 +351,7 @@ void ContinuousEngine::applyCommands() {
       clearDeck(deck);
       deck.owner = command.resource;
       deck.tape = command.resource->tape.get();
-      deck.sourceFrame = command.frame; deck.gain = command.gain;
+      deck.sourceFrame = command.frame; deck.gain = command.gain; deck.token = command.token;
       finished_ = false;
     } else if (command.kind == Command::FALLBACK) {
       const auto& cur = decks_[activeDeck_];
@@ -372,14 +383,14 @@ void ContinuousEngine::applyCommands() {
       }
     } else {
       auto* script = command.resource->script.get();
-      if (script->anchorToActiveDeck && decks_[activeDeck_].tape &&
-          tapeId(decks_[activeDeck_].tape) == tapeId(script->outTape.get()) && !runningScript_) {
+      if (script->anchorToActiveDeck && sameDeck(decks_[activeDeck_], script->outToken, tapeId(script->outTape.get())) &&
+          !runningScript_) {
         const int64_t liveOrigin = engineFrame_ + (script->outStartSourceFrame - decks_[activeDeck_].sourceFrame);
         script->originEngineFrame = liveOrigin;
         script->horizonEngineFrame = liveOrigin - sampleRate_ * 35 / 100;
         script->endEngineFrame = liveOrigin + script->handoverMixFrame;
       }
-      const char* refused = !decks_[activeDeck_].tape || tapeId(decks_[activeDeck_].tape) != tapeId(script->outTape.get())
+      const char* refused = !sameDeck(decks_[activeDeck_], script->outToken, tapeId(script->outTape.get()))
           ? "out_changed" : runningScript_ || (armedScript_ && scriptCommitted_) ? "already_committed"
           : fallbackRunning_ ? "fallback_fading"
           : script->horizonEngineFrame <= engineFrame_ || script->originEngineFrame < engineFrame_ ? "past_horizon" : nullptr;
@@ -472,9 +483,12 @@ std::shared_ptr<PreparedScript> prepareContinuousScript(std::unique_ptr<Renderer
 }
 
 namespace {
-// How much of a deck reaches the mix at [time]: its fader, its level and, on a club bus with
-// band lanes, the mean power of its four LR4 bands. Not loudness, ownership: who the ear follows.
-float deckPresence(const Deck& deck, double time) {
+// Who the ear follows on a deck at [time], without its loudness-matching level: its fader, the share of the
+// spectrum its high-/low-pass and filter knob leave open (on a log-frequency axis, 20 Hz..20 kHz), the mean
+// power of its four LR4 bands on a club bus with band lanes, and, with stems on, the RMS of its four stem
+// gains. A deck whose fader is open but whose lows are cut, or whose vocals and drums are muted, is less
+// present than the fader says; two decks left open and unfiltered are equally present.
+float deckOwnership(const Deck& deck, double time) {
   if (time >= deck.stopAt) return 0.f;
   const float fader = deck.gain.empty() ? 1.f : deck.gain.at(time);
   float bands = 1.f;
@@ -486,7 +500,28 @@ float deckPresence(const Deck& deck, double time) {
     }
     bands = std::sqrt(power / float(deck.lr4Gain.size()));
   }
-  return std::max(0.f, fader) * deck.level * bands;
+  float highPass = deck.highPassHz.empty() ? 0.f : deck.highPassHz.at(time);
+  float lowPass = deck.lowPassHz.empty() ? 20000.f : deck.lowPassHz.at(time);
+  if (!deck.v2.filterKnob.empty()) {
+    float knobHigh = 0.f, knobLow = 20000.f, qBoost = 1.f;
+    v2::djmKnob(deck.v2.filterKnob.at(time), knobHigh, knobLow, qBoost);
+    highPass = std::max(highPass, knobHigh);
+    lowPass = std::min(lowPass, knobLow);
+  }
+  constexpr float kLow = 20.f, kHigh = 20000.f;
+  highPass = std::isfinite(highPass) ? std::clamp(highPass, kLow, kHigh) : kLow;
+  lowPass = std::isfinite(lowPass) ? std::clamp(lowPass, kLow, kHigh) : kHigh;
+  const float pass = lowPass > highPass ? std::log(lowPass / highPass) / std::log(kHigh / kLow) : 0.f;
+  float stems = 1.f;
+  if (deck.v2.stemsOn) {
+    float power = 0.f;
+    for (const auto& lane : deck.v2.stemGain) {
+      const float g = lane.empty() ? 1.f : std::clamp(lane.at(time), 0.f, 1.f);
+      power += g * g;
+    }
+    stems = std::sqrt(power / 4.f);
+  }
+  return std::max(0.f, fader) * bands * pass * stems;
 }
 }  // namespace
 
@@ -498,9 +533,13 @@ ScriptTimeline readScriptTimeline(const Renderer& renderer, int64_t handoverMixF
   const int64_t step = std::max<int64_t>(1, sampleRate / 200);  // 5 ms
   for (int64_t frame = 0; frame <= handoverMixFrame; frame += step) {
     const double time = double(frame) / sampleRate;
-    const float a = deckPresence(out, time), b = deckPresence(in, time);
+    const float ownA = deckOwnership(out, time), ownB = deckOwnership(in, time);
+    const float a = ownA * out.level, b = ownB * in.level;
     if (timeline.firstIn < 0 && b > 1.e-4f) timeline.firstIn = frame;
-    if (timeline.firstIn >= 0 && timeline.takeover < 0 && b > 1.e-4f && b >= a) {
+    // B takes the room when it is at least as present as A (levels included) and has actually overtaken it
+    // (levels aside). Two open, unfiltered faders (a natural fade-out that decays in A's own audio) tie
+    // forever: B did not take over at its first sample, only at the handover below.
+    if (timeline.firstIn >= 0 && timeline.takeover < 0 && b > 1.e-4f && b >= a && ownB > ownA + 1.e-4f) {
       timeline.takeover = frame;
       timeline.takeoverInSource = int64_t(std::llround(
           in.trackSecondsAt(in.playbackPosition(double(frame)), sampleRate) * sampleRate));
@@ -605,6 +644,7 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
           decks_[nextDeck].owner = owner; ++owner->readers;
         }
         decks_[nextDeck].sourceFrame = done->handoverInSourceFrame;
+        decks_[nextDeck].token = done->inToken;
         decks_[nextDeck].gain = done->outGain * done->inDeckEndGain;
         if (decks_[nextDeck].gain != done->inGain) {
           // PrecisionAudioSink.applyIncomingHandoverLevel: the incoming player plays at the mix's

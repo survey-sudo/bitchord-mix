@@ -122,4 +122,69 @@ class AutomixModelsTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `missing sections model leaves beat and vocal readiness intact`() {
+        val dir = File.createTempFile("automix-readiness", "").let { it.delete(); it.mkdirs(); it }
+        val verifiedField = AutomixModels::class.java.getDeclaredField("verified").apply { isAccessible = true }
+        val verifiedRevField = AutomixModels::class.java.getDeclaredField("verifiedRevision").apply { isAccessible = true }
+        val analysisRevField = AutomixModels::class.java.getDeclaredField("analysisReadyRevision").apply { isAccessible = true }
+        val filesDirField = AutomixModels::class.java.getDeclaredField("filesDir").apply { isAccessible = true }
+        val applicationField = AutomixModels::class.java.getDeclaredField("application").apply { isAccessible = true }
+        val genField = AutomixModels::class.java.getDeclaredField("_availabilityGeneration").apply { isAccessible = true }
+
+        @Suppress("UNCHECKED_CAST")
+        val verified = verifiedField.get(AutomixModels) as MutableMap<String, Any>
+        val savedVerified = HashMap(verified)
+        val savedVerifiedRev = verifiedRevField.getLong(AutomixModels)
+        val savedAnalysisRev = analysisRevField.getLong(AutomixModels)
+        val savedFilesDir = filesDirField.get(AutomixModels)
+        val savedApplication = applicationField.get(AutomixModels)
+        @Suppress("UNCHECKED_CAST")
+        val genFlow = genField.get(AutomixModels) as kotlinx.coroutines.flow.MutableStateFlow<Long>
+        val savedGen = genFlow.value
+
+        val verifiedFileCtor = Class.forName("com.music.bitchord.playback.smart.AutomixModels\$VerifiedFile")
+            .declaredConstructors.first().apply { isAccessible = true }
+        fun entryFor(model: AutomixModels.Model): Any {
+            val file = File(dir, model.fileName).apply { writeBytes(ByteArray(16) { 1 }) }
+            val identity = requireNotNull(modelFileIdentity(file))
+            return verifiedFileCtor.newInstance(file, identity)
+        }
+
+        try {
+            // Keep application/filesDir null so ensureBundledAsync() never spawns IO work in this test.
+            filesDirField.set(AutomixModels, null)
+            applicationField.set(AutomixModels, null)
+            verified.clear()
+            verified[AutomixModels.NIROVI.fileName] = entryFor(AutomixModels.NIROVI)
+            verified[AutomixModels.SYVENU.fileName] = entryFor(AutomixModels.SYVENU)
+            verifiedRevField.setLong(AutomixModels, savedVerifiedRev + 1L)
+            analysisRevField.setLong(AutomixModels, -1L)
+
+            assertNull(AutomixModels.verifiedPathOrNull(AutomixModels.SECTIONS))
+            assertTrue("NIROVI + SYVENU must stay ready when SECTIONS is absent", AutomixModels.isReady())
+            assertTrue("availabilityGeneration should bump on readiness", genFlow.value > savedGen)
+
+            val savedSyvenu = verified.remove(AutomixModels.SYVENU.fileName)
+            assertFalse("missing SYVENU must still block readiness", AutomixModels.isReady())
+            verified[AutomixModels.SYVENU.fileName] = savedSyvenu!!
+            verified.remove(AutomixModels.NIROVI.fileName)
+            assertFalse("missing NIROVI must still block readiness", AutomixModels.isReady())
+
+            verified[AutomixModels.NIROVI.fileName] = entryFor(AutomixModels.NIROVI)
+            verified[AutomixModels.SECTIONS.fileName] = entryFor(AutomixModels.SECTIONS)
+            assertTrue(AutomixModels.isReady())
+            assertTrue(AutomixModels.verifiedPathOrNull(AutomixModels.SECTIONS) != null)
+        } finally {
+            verified.clear()
+            verified.putAll(savedVerified)
+            verifiedRevField.setLong(AutomixModels, savedVerifiedRev)
+            analysisRevField.setLong(AutomixModels, savedAnalysisRev)
+            filesDirField.set(AutomixModels, savedFilesDir)
+            applicationField.set(AutomixModels, savedApplication)
+            genFlow.value = savedGen
+            dir.deleteRecursively()
+        }
+    }
 }

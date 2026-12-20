@@ -31,7 +31,7 @@ constexpr int kSettle = 4800;  // a transport cross-fade and the limiter's delay
 // Two summed tones move at most ~.011 a sample; their joins and fades stay under this too.
 constexpr float kClick = .03f;
 
-struct Song { std::shared_ptr<TapeSource> tape; double hz; };
+struct Song { std::shared_ptr<TapeSource> tape; double hz; uint64_t token = 0; };
 
 Song makeSong(int n, std::mt19937& rng) {
   const double hz = 80 + 10 * (n % 12);
@@ -45,6 +45,35 @@ Song makeSong(int n, std::mt19937& rng) {
   return s;
 }
 
+// A two-deck fade script from [out] at [from] into [in] at 0, [len] frames long, left for the caller to place.
+// Null with an empty [err] when the club bus refuses to be external (nothing worth failing for).
+std::shared_ptr<PreparedScript> fadeScript(const std::shared_ptr<TapeSource>& out, const std::shared_ptr<TapeSource>& in,
+                                           int64_t from, int len, const std::string& id, int64_t generation, std::string& err) {
+  auto r = std::make_unique<Renderer>(kRate);
+  Vc108RackSettings club; club.unified = true; club.beatSec = .5;
+  if (!r->setVc108Rack(club)) { err = "rack"; return {}; }
+  const double sec = double(len) / kRate;
+  for (int d = 0; d < 2; ++d) {
+    auto& deck = r->deck(d);
+    const auto& tape = d ? in : out;
+    const int64_t start = d ? 0 : from;
+    const int span = len + 4800;
+    deck.bindTape(tape->data() + start * 2, span);
+    deck.regionStart = double(start) / kRate;
+    deck.knotTimes = {0, double(span)}; deck.knotPositions = {0, double(span)};
+    deck.runOn = true; deck.level = 1; deck.stopAt = d ? 1e9 : sec;
+    for (int k = 0; k <= 16; ++k) {
+      const double u = k / 16.;
+      deck.gain.times.push_back(u * sec);
+      deck.gain.values.push_back(float(d ? std::sin(u * M_PI / 2) : std::cos(u * M_PI / 2)));
+    }
+  }
+  if (!r->setExternalLimiter(true)) return {};
+  r->prepare();
+  auto script = prepareContinuousScript(std::move(r), id, generation, 0, sec, sec, out, in, err);
+  return script;
+}
+
 struct Listener {
   OutputRing ring;
   std::mt19937 rng;
@@ -53,6 +82,7 @@ struct Listener {
   int failures = 0;
 
   int made = 0;
+  uint64_t tokens = 0;  // one per deck load, as the player draws them
   Song current, next;       // what the event stream says is sounding, and what stands by
   bool hasNext = false;
   int64_t generation = 0;
@@ -118,7 +148,8 @@ struct Listener {
 
   void queueNext() {
     next = makeSong(made++, rng);
-    if (!ring.engine.loadNextDeck(next.tape, 0)) fail("next refused");
+    next.token = ++tokens;
+    if (!ring.engine.loadNextDeck(next.tape, 0, 1.f, next.token)) fail("next refused");
     hasNext = true;
     queued.push_back(next);
     if (queued.size() > 8) queued.pop_front();
@@ -127,7 +158,8 @@ struct Listener {
     ring.stop = true;
     Song to = skip && hasNext && pick(2) ? next : makeSong(made++, rng);
     const int64_t at = pick(3) ? 0 : pick(int(to.tape->totalFrames() - kRate));
-    ring.requestMove(to.tape, at, skip);
+    to.token = ++tokens;
+    ring.requestMove(to.tape, at, skip, 1.f, to.token);
     if (!ring.flushMove()) { fail("move refused"); return; }
     EngineEvent stale; while (ring.engine.popEvent(stale)) {}
     current = to; hasNext = false; started = false; ended = false; resumeAt = -1; settled = 0; ++generation;
@@ -137,7 +169,7 @@ struct Listener {
     ring.stop = true;
     const int64_t total = current.tape->totalFrames();
     const int64_t at = pick(4) == 0 ? total - pick(kRate) : pick(int(total));
-    if (!ring.flushSeekActive(current.tape->id(), at)) {
+    if (!ring.flushSeekActive(current.tape->id(), at, 1.f, current.token)) {
       // The render thread is already past the boundary: the app falls back to a full move.
       if (!pick(2)) return;
       move(false); return;
@@ -165,31 +197,10 @@ struct Listener {
     const int len = kRate / 2 + pick(kRate * 3 / 2);
     const int64_t from = ring.engine.currentSourceFrame() + kRate / 4 + pick(kRate * 2);
     if (from + len + 9600 > total) return;
-    auto r = std::make_unique<Renderer>(kRate);
-    Vc108RackSettings club; club.unified = true; club.beatSec = .5;
-    if (!r->setVc108Rack(club)) { fail("rack"); return; }
-    const double sec = double(len) / kRate;
-    for (int d = 0; d < 2; ++d) {
-      auto& deck = r->deck(d);
-      const auto& tape = d ? next.tape : current.tape;
-      const int64_t start = d ? 0 : from;
-      const int span = len + 4800;
-      deck.bindTape(tape->data() + start * 2, span);
-      deck.regionStart = double(start) / kRate;
-      deck.knotTimes = {0, double(span)}; deck.knotPositions = {0, double(span)};
-      deck.runOn = true; deck.level = 1; deck.stopAt = d ? 1e9 : sec;
-      for (int k = 0; k <= 16; ++k) {
-        const double u = k / 16.;
-        deck.gain.times.push_back(u * sec);
-        deck.gain.values.push_back(float(d ? std::sin(u * M_PI / 2) : std::cos(u * M_PI / 2)));
-      }
-    }
-    if (!r->setExternalLimiter(true)) return;
-    r->prepare();
     std::string err;
-    auto script = prepareContinuousScript(std::move(r), "mix" + std::to_string(made) + "-" + std::to_string(generation), generation, 0, sec, sec,
-                                          current.tape, next.tape, err);
-    if (!script) { fail("script " + err); return; }
+    auto script = fadeScript(current.tape, next.tape, from, len, "mix" + std::to_string(made) + "-" + std::to_string(generation), generation, err);
+    if (!script) { if (!err.empty()) fail("script " + err); return; }
+    script->outToken = current.token; script->inToken = next.token;
     script->anchorToActiveDeck = true;
     script->originEngineFrame = ring.engine.engineFrame() + (from - ring.engine.currentSourceFrame());
     script->horizonEngineFrame += script->originEngineFrame;
@@ -236,7 +247,8 @@ struct Listener {
 
   void run(int ops) {
     current = makeSong(made++, rng);
-    ring.requestMove(current.tape, 0, false);
+    current.token = ++tokens;
+    ring.requestMove(current.tape, 0, false, 1.f, current.token);
     if (!ring.flushMove()) { fail("first move"); return; }
     play(480);
     for (int i = 0; i < ops; ++i) {
@@ -263,10 +275,181 @@ struct Listener {
 };
 }  // namespace
 
+
+// ---- directed checks: what the random listener can only hit by luck ----
+int directedFailures = 0;
+#define CHECK(cond) do { if (!(cond)) { std::fprintf(stderr, "FAIL %s:%d %s\n", __FILE__, __LINE__, #cond); ++directedFailures; } } while (0)
+
+std::shared_ptr<TapeSource> tone(const std::string& id, double hz, double seconds) {
+  const int frames = int(seconds * kRate);
+  std::vector<float> pcm(size_t(frames) * 2);
+  for (int i = 0; i < frames; ++i) pcm[2 * i] = pcm[2 * i + 1] = kLevel * float(std::sin(2 * M_PI * hz * i / kRate));
+  auto tape = std::make_shared<TapeSource>();
+  tape->openOwned(std::move(pcm), kRate, id);
+  return tape;
+}
+
+// Render and release [frames] the way the speaker would, returning every event the engine raised.
+std::vector<EngineEvent> playFrames(OutputRing& ring, int64_t frames) {
+  std::vector<EngineEvent> events;
+  for (int64_t done = 0; done < frames; done += OutputRing::kBlock) {
+    while (ring.ready.load() - ring.played.load() < OutputRing::kFrames && ring.produce()) {}
+    ring.advance(ring.played.load() + OutputRing::kBlock);
+    EngineEvent e;
+    while (ring.engine.popEvent(e)) events.push_back(e);
+  }
+  return events;
+}
+
+bool has(const std::vector<EngineEvent>& events, Type type, const char* detail = nullptr) {
+  return std::any_of(events.begin(), events.end(), [&](const EngineEvent& e) {
+    return e.type == type && (!detail || std::string(e.detail) == detail);
+  });
+}
+
+// [A, A]: one song queued twice in a row is two decks with one path. Only the deck a seek or a script was made
+// for may take it; after the handover to the second occurrence, the first one's token is stale.
+void duplicateDecksAreTokenIdentified() {
+  auto ring = std::make_unique<OutputRing>();
+  auto first = tone("A", 220, 12), second = tone("A", 220, 12);
+  ring->requestMove(first, 0, false, 1.f, 1);
+  CHECK(ring->flushMove());
+  CHECK(ring->engine.loadNextDeck(second, 0, 1.f, 2));
+  const int64_t from = 4 * kRate;
+  std::string err;
+  auto script = fadeScript(first, second, from, kRate, "ab", 1, err);
+  CHECK(script != nullptr);
+  if (!script) return;
+  script->outToken = 1; script->inToken = 2; script->anchorToActiveDeck = true;
+  script->originEngineFrame = from; script->horizonEngineFrame += from; script->endEngineFrame += from;
+  CHECK(ring->engine.armScript(std::move(script)));
+  const auto events = playFrames(*ring, 6 * kRate);
+  CHECK(has(events, Type::HANDOVER));
+  // Before the handover occurrence 1 is the active deck; after it, occurrence 2 is, under the same path.
+  CHECK(!ring->flushSeekActive("A", 1000, 1.f, 1));
+  CHECK(ring->flushSeekActive("A", 1000, 1.f, 2));
+  // A script prepared against occurrence 1 is refused by the deck that took its place...
+  err.clear();
+  auto stale = fadeScript(second, first, 3 * kRate, kRate, "stale", 2, err);
+  CHECK(stale != nullptr);
+  if (!stale) return;
+  stale->outToken = 1; stale->inToken = 2; stale->anchorToActiveDeck = true;
+  stale->originEngineFrame = ring->engine.engineFrame() + 3 * kRate; stale->horizonEngineFrame += stale->originEngineFrame;
+  stale->endEngineFrame += stale->originEngineFrame;
+  CHECK(ring->engine.armScript(std::move(stale)));
+  ring->engine.drainStopped();
+  CHECK(!ring->engine.hasArmedScript());
+  EngineEvent e; bool refused = false;
+  while (ring->engine.popEvent(e)) refused |= e.type == Type::SWAP_REFUSED && std::string(e.detail) == "out_changed";
+  CHECK(refused);
+  // ...and the same script made for occurrence 2 is taken.
+  err.clear();
+  auto fresh = fadeScript(second, first, 3 * kRate, kRate, "fresh", 3, err);
+  CHECK(fresh != nullptr);
+  if (!fresh) return;
+  fresh->outToken = 2; fresh->inToken = 3; fresh->anchorToActiveDeck = true;
+  fresh->originEngineFrame = ring->engine.engineFrame() + 3 * kRate; fresh->horizonEngineFrame += fresh->originEngineFrame;
+  fresh->endEngineFrame += fresh->originEngineFrame;
+  CHECK(ring->engine.armScript(std::move(fresh)));
+  ring->engine.drainStopped();
+  CHECK(ring->engine.hasArmedScript());
+}
+
+// A seek that would leave an armed mix less than 0.1 s from its start, or already past its 350 ms commit
+// horizon, withdraws it whole; one that leaves it room keeps it.
+void seekWithdrawsALateMix() {
+  struct Case { int64_t leadFrames; bool kept; };
+  const Case cases[] = {{2 * kRate, true}, {kRate * 4 / 10, true}, {kRate * 2 / 10, false},
+                        {kRate / 20, false}, {-1000, false}};
+  for (const auto& c : cases) {
+    auto ring = std::make_unique<OutputRing>();
+    auto a = tone("A", 220, 12), b = tone("B", 330, 12);
+    ring->requestMove(a, 0, false, 1.f, 1);
+    CHECK(ring->flushMove());
+    CHECK(ring->engine.loadNextDeck(b, 0, 1.f, 2));
+    const int64_t from = 6 * kRate;
+    std::string err;
+    auto script = fadeScript(a, b, from, kRate, "late", 1, err);
+    CHECK(script != nullptr);
+    if (!script) continue;
+    script->outToken = 1; script->inToken = 2; script->anchorToActiveDeck = true;
+    script->originEngineFrame = from; script->horizonEngineFrame += from; script->endEngineFrame += from;
+    CHECK(ring->engine.armScript(std::move(script)));
+    CHECK(ring->flushSeekActive("A", from - c.leadFrames, 1.f, 1));
+    if (ring->engine.hasArmedScript() != c.kept)
+      std::fprintf(stderr, "lead %lld frames: armed=%d, want %d\n", (long long)c.leadFrames, int(ring->engine.hasArmedScript()), int(c.kept));
+    CHECK(ring->engine.hasArmedScript() == c.kept);
+  }
+}
+
+// A mix as the engine would read it: [a] and [b] are the two decks' fader lanes (value at 0 and at the end).
+std::unique_ptr<Renderer> twoDecks(int64_t frames) {
+  auto r = std::make_unique<Renderer>(kRate);
+  for (int d = 0; d < 2; ++d) {
+    auto& deck = r->deck(d);
+    deck.knotTimes = {0, double(frames)}; deck.knotPositions = {0, double(frames)};
+    deck.prepareKnotRateCurves();
+    deck.runOn = true; deck.level = 1; deck.stopAt = 1e9;
+  }
+  return r;
+}
+void ramp(Envelope& lane, double seconds, float from, float to, bool exponential = false) {
+  lane.times = {0., seconds}; lane.values = {from, to}; lane.exponential = exponential;
+}
+
+// Who takes the room is read off the script's lanes: filters and stems count, not only faders.
+void takeoverFollowsFiltersAndStems() {
+  const int64_t frames = 4 * kRate;
+  const double sec = 4.0;
+  {  // (a) Filter-led handover, faders wide open: A closes down to 200 Hz while B opens up from 8 kHz.
+    auto r = twoDecks(frames);
+    ramp(r->deck(0).lowPassHz, sec, 20000.f, 200.f, true);
+    ramp(r->deck(1).highPassHz, sec, 8000.f, 20.f, true);
+    const auto t = readScriptTimeline(*r, frames, kRate);
+    CHECK(t.firstIn == 0);  // B is heard from its first sample...
+    CHECK(t.takeover > frames * 4 / 10 && t.takeover < frames * 7 / 10);  // ...but takes the room near the crossover.
+    CHECK(t.takeover <= t.outSilent);
+  }
+  {  // (b) A natural fade-out: both faders and filters stay open (A decays in its own audio). No crossover.
+    auto r = twoDecks(frames);
+    ramp(r->deck(0).gain, sec, 1.f, 1.f);
+    ramp(r->deck(1).gain, sec, 1.f, 1.f);
+    const auto t = readScriptTimeline(*r, frames, kRate);
+    CHECK(t.firstIn == 0);
+    CHECK(t.takeover == frames);  // at the handover, never at B's first sample
+  }
+  {  // (b') Ordinary equal-power fader blends still cross in the middle.
+    auto r = twoDecks(frames);
+    for (int k = 0; k <= 16; ++k) {
+      const double u = k / 16.;
+      r->deck(0).gain.times.push_back(u * sec); r->deck(0).gain.values.push_back(float(std::cos(u * M_PI / 2)));
+      r->deck(1).gain.times.push_back(u * sec); r->deck(1).gain.values.push_back(float(std::sin(u * M_PI / 2)));
+    }
+    const auto t = readScriptTimeline(*r, frames, kRate);
+    CHECK(t.takeover >= frames * 4 / 10 && t.takeover <= frames * 6 / 10);
+  }
+  {  // (c) Stems: A with vocals and drums muted is half as present as B with all four, so B has the room at once;
+     // the same pair with every stem open has no crossover until the handover.
+    for (const bool muted : {true, false}) {
+      auto r = twoDecks(frames);
+      for (int d = 0; d < 2; ++d) r->deck(d).v2.stemsOn = true;
+      if (muted) {
+        ramp(r->deck(0).v2.stemGain[0], sec, 0.f, 0.f);
+        ramp(r->deck(0).v2.stemGain[1], sec, 0.f, 0.f);
+      }
+      const auto t = readScriptTimeline(*r, frames, kRate);
+      CHECK(t.takeover == (muted ? 0 : frames));
+    }
+  }
+}
+
 int main(int argc, char** argv) {
   const int seeds = argc > 1 ? std::atoi(argv[1]) : 200;
   const unsigned first = argc > 2 ? unsigned(std::atoi(argv[2])) : 1;
-  int failed = 0;
+  duplicateDecksAreTokenIdentified();
+  seekWithdrawsALateMix();
+  takeoverFollowsFiltersAndStems();
+  int failed = directedFailures;
   long mixes = 0, fades = 0, gaps = 0, checked = 0, late = 0;
   for (unsigned s = first; s < first + unsigned(seeds); ++s) {
     auto listener = std::make_unique<Listener>(s);

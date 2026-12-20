@@ -250,7 +250,7 @@ class VocalTracker(
         session?.takeIf { sessionThreads == threads }?.let { return it }
         synchronized(lock) {
             session?.takeIf { sessionThreads == threads }?.let { return it }
-            runCatching { session?.close() }
+            session?.let { runCatching { NpuSession.close(it) } }
             session = null
             return runCatching {
                 val file = File(modelPath())
@@ -542,7 +542,7 @@ class VocalTracker(
 
     fun release() {
         synchronized(lock) {
-            runCatching { session?.close() }
+            session?.let { runCatching { NpuSession.close(it) } }
             session = null
             sessionThreads = 0
         }

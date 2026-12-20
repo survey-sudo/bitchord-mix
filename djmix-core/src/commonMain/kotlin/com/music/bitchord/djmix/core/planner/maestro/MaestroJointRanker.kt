@@ -280,11 +280,14 @@ internal object MaestroJointRanker {
             request.recentTechniques.map { it.trueDjRecipeId }
         }.mapNotNull { it.trim().uppercase().takeIf(String::isNotEmpty) }.takeLast(RECIPE_VARIETY_WINDOW).toSet()
         fun afterVariety(entries: List<Pair<TransitionPlanV1, CandidateScore>>): List<Pair<TransitionPlanV1, CandidateScore>> {
-            val distinct = entries.distinctBy { it.first.choreography?.technique?.signatureMove ?: it.first.recipeId }
+            val distinct = entries.distinctBy { (plan, _) ->
+                if (plan.recipeParams["naturalFadeOut"] == 1.0) "NATURAL_FADE_OUT"
+                else plan.choreography?.technique?.signatureMove ?: plan.recipeId
+            }
             val bestFreshFit = distinct.filter { (plan, _) -> plan.choreography?.technique?.signatureMove !in recent }
                 .maxOfOrNull { it.second.fit } ?: Double.NEGATIVE_INFINITY
             val afterTricks = distinct.filterNot { (plan, score) ->
-                score.parts["defaultLongBlend"] != 1.0 &&
+                score.parts["defaultLongBlend"] != 1.0 && plan.recipeParams["naturalFadeOut"] != 1.0 &&
                     plan.choreography?.technique?.signatureMove in recent && score.fit - bestFreshFit <= VARIETY_SCORE_TOLERANCE
             }.ifEmpty { distinct }
             return avoidRecentRecipes(afterTricks, recentRecipes, request.mixEnergy)
@@ -330,6 +333,7 @@ internal object MaestroJointRanker {
         if (fresh.isFloor || (freshScore.parts["phrase"] ?: 0.0) < BAR_ALIGNED_LANDING_FIT) return entries
         return entries.filterNot { (plan, score) ->
             plan.recipeId in recentRecipes && score.parts["defaultLongBlend"] != 1.0 &&
+                plan.recipeParams["naturalFadeOut"] != 1.0 &&
                 score.fit - freshScore.fit <= tolerance
         }
     }
@@ -393,7 +397,8 @@ internal object MaestroJointRanker {
                 val decision = NativeSessionAdmissionDecision.of(report)
                 // Envelope simulation is advisory except for a catastrophic dead-silence hole;
                 // measured physical hazards remain rejected by NativeSessionAdmissionDecision.
-                val catastrophicSimulatedHole = report?.source == AcousticProbeSource.ENVELOPE_SIMULATION &&
+                val catastrophicSimulatedHole = plan.recipeParams["naturalFadeOut"] != 1.0 &&
+                    report?.source == AcousticProbeSource.ENVELOPE_SIMULATION &&
                     report.verdict == AcousticVerdict.FAILED &&
                     AcousticGate.G4_ENERGY !in report.unavailableEvidence &&
                     AcousticGate.G4_ENERGY in report.gates &&
@@ -427,6 +432,12 @@ internal object MaestroJointRanker {
     private fun sweepTier(request: PlannerRequest, plan: TransitionPlanV1, score: CandidateScore): Int {
         val move = plan.choreography
         return when {
+            // A's own verified fade-out leads every blend that would have to filter or loop over it. The planner
+            // only builds this plan for a fade that measured loudness proves, so every other pair is unchanged.
+            // A naturally rising quiet B (naturalFadeInB == 0.0) dips in envelope simulation purely from B's own
+            // intro dynamics; native PCM checks it against the source-aligned baseline.
+            move?.technique == DjTechnique.PHRASE_BLEND && plan.recipeParams["naturalFadeOut"] == 1.0 &&
+                (score.parts["simulatedEnergyCost"] == 0.0 || plan.recipeParams["naturalFadeInB"] == 0.0) -> 3
             move?.longSweep != true || score.parts["simulatedEnergyCost"] != 0.0 -> 0
             move.beatMatched -> 2
             legacyLevelForEnergy(request.mixEnergy) != DjLevel.FESTIVAL -> 1
@@ -493,12 +504,15 @@ internal object MaestroJointRanker {
         val strikePhrase = out.structure.phrases.any { it.confidence >= .65f && abs(it.timeMs - outStrike) <= 40 }
         val strikeBar = out.downbeatsMs.any { abs(it - outStrike) <= 40 }
         // A handover inside A's chorus cuts it short. Halfway, after a whole eight bars, is where choruses repeat.
-        val cutsPeak = out.structure.sections.any { it.type in PEAK_SECTIONS && it.confidence >= .5f &&
+        val naturalFade = plan.recipeParams["naturalFadeOut"] == 1.0
+        val cutsPeak = !naturalFade && out.structure.sections.any { it.type in PEAK_SECTIONS && it.confidence >= .5f &&
             outStrike > it.startMs + 1.5 * outBar && outStrike < it.endMs - 1.5 * outBar &&
             abs((outStrike - it.startMs) / outBar - 8 * ((outStrike - it.startMs) / outBar / 8).roundToLong()) > .25 }
         val outgoingMarkFit = maxOf(markFit(out, outStrike.roundToLong(), phraseTolerance), when {
             // The bridge is placed at a verified ending and an incoming downbeat, not at a guessed exit bar.
             plan.choreography?.sparseBridgeDeck != null -> 1.0
+            // A is never cut: its own recorded ending is the handover.
+            naturalFade -> 1.0
             landsOnDrop && resolvesBuild -> 1.0
             strikePhrase && landsOnDrop -> 1.0
             strikeBar && landsOnDrop -> .85
