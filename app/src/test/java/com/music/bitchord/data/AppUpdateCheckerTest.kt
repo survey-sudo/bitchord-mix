@@ -500,4 +500,50 @@ class AppUpdateCheckerTest {
             ),
         )
     }
+
+    @Test
+    fun vc165PublishedReleaseIsOfferedToVc163AndVc164() {
+        val vc165 = releasePayload(
+            tag = "ae3-1.11.1-mix70",
+            version = "1.11.1-mix+70",
+            versionCode = 165,
+        )
+        val from163 = AppUpdateChecker.selectUpdateFromRelease(
+            vc165,
+            currentVersion = "1.11.1-mix+68",
+            currentVersionCode = 163,
+        )
+        assertNotNull(from163)
+        assertEquals("1.11.1-mix+70", from163?.version)
+        val from164 = AppUpdateChecker.selectUpdateFromRelease(
+            vc165,
+            currentVersion = "1.11.1-mix+69",
+            currentVersionCode = 164,
+        )
+        assertNotNull(from164)
+        assertEquals("1.11.1-mix+70", from164?.version)
+        assertNull(
+            AppUpdateChecker.selectUpdateFromRelease(
+                vc165,
+                currentVersion = "1.11.1-mix+70",
+                currentVersionCode = 165,
+            ),
+        )
+    }
+
+    @Test
+    fun foregroundRecheckRespectsSuccessAndFailureCooldowns() {
+        val hour = 60L * 60L * 1000L
+        val min = 60L * 1000L
+        assertTrue(AppUpdateChecker.shouldCheck(nowMs = 1_000L, lastAttemptMs = 0L, lastSuccessMs = 0L, inFlight = false))
+        assertFalse(AppUpdateChecker.shouldCheck(nowMs = 1_000L, lastAttemptMs = 0L, lastSuccessMs = 0L, inFlight = true))
+        // Successful check: wait 3 hours.
+        assertFalse(AppUpdateChecker.shouldCheck(nowMs = 10 * hour, lastAttemptMs = 8 * hour, lastSuccessMs = 8 * hour, inFlight = false))
+        assertTrue(AppUpdateChecker.shouldCheck(nowMs = 11 * hour, lastAttemptMs = 8 * hour, lastSuccessMs = 8 * hour, inFlight = false))
+        // Failed check (lastSuccess older than lastAttempt): wait 10 minutes.
+        assertFalse(AppUpdateChecker.shouldCheck(nowMs = 10 * hour + 5 * min, lastAttemptMs = 10 * hour, lastSuccessMs = 6 * hour, inFlight = false))
+        assertTrue(AppUpdateChecker.shouldCheck(nowMs = 10 * hour + 10 * min, lastAttemptMs = 10 * hour, lastSuccessMs = 6 * hour, inFlight = false))
+        // Clock moved backwards: allow check rather than staying stuck forever.
+        assertTrue(AppUpdateChecker.shouldCheck(nowMs = 1_000L, lastAttemptMs = 10 * hour, lastSuccessMs = 10 * hour, inFlight = false))
+    }
 }

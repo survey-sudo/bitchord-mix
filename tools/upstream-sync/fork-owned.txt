@@ -105,8 +105,10 @@ archive/docs/ae3-b12-12/DJMIX52_BASELINE.md
 docs/tools
 docs/validation
 .github/workflows/android-ci.yml
+.github/workflows/release.yml
 .github/workflows/upstream-sync.yml
 .github/workflows/npu-addon.yml
+tools/release/
 README.md
 archive/docs/ae3-b12-12/BUILD_IN_GITHUB_ACTIONS.md
 THIRD_PARTY_NOTICES.md

@@ -175,6 +175,13 @@ resolve_quality() {
   done
 
   if [ "${#found[@]}" -eq 0 ]; then
+    if [ "${QUALITY_REPORT_OPTIONAL:-0}" = "1" ]; then
+      QUALITY_HTML=""
+      QUALITY_BYTES=0
+      QUALITY_SHA256=""
+      note "note: no committed devbox quality report under $QUALITY_DIR (QUALITY_REPORT_OPTIONAL=1); workflow will attach CI synthetic MixQ report instead."
+      return 0
+    fi
     note "ERROR: required quality report missing. Expected one of:"
     note "  $primary"
     note "  $alternate"

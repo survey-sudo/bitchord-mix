@@ -13,6 +13,15 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish a GitHub Release when all checks pass and versionCode is newer"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -282,6 +291,11 @@ jobs:
     # The APK still builds when a test job fails, so a phone can check a candidate; the test and
     # mixq jobs stay red on the run and a release is never promoted from a red run.
     continue-on-error: true
+    outputs:
+      audited: ${{ steps.audit_gate.outputs.audited }}
+      apk_sha256: ${{ steps.audit_gate.outputs.apk_sha256 }}
+      version_name: ${{ steps.audit_gate.outputs.version_name }}
+      version_code: ${{ steps.audit_gate.outputs.version_code }}
     steps:
       - uses: actions/checkout@v4
 
@@ -444,6 +458,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Enforce the production audit and original certificate before APK publication
+        id: audit_gate
         env:
           HAS_KEYSTORE: ${{ secrets.KEYSTORE_BASE64 != '' }}
         run: |
@@ -459,6 +474,15 @@ jobs:
           # Shared with release.yml; this pins package, version, signer count, original
           # vc155 certificate SHA-256 and the rest of the existing audit. No debug fallback.
           bash tools/audit-apk.sh "${apks[0]}"
+          VERSION_NAME="$(sed -n 's/.*extra\["bitchordVersionName"\][[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' build.gradle.kts | sed -n '1p')"
+          VERSION_CODE="$(sed -n 's/.*extra\["bitchordVersionCode"\][[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' build.gradle.kts | sed -n '1p')"
+          APK_SHA256="$(sha256sum -- "${apks[0]}" | cut -d' ' -f1)"
+          {
+            echo "audited=true"
+            echo "apk_sha256=$APK_SHA256"
+            echo "version_name=$VERSION_NAME"
+            echo "version_code=$VERSION_CODE"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
@@ -479,3 +503,79 @@ jobs:
             app/build/reports/
           if-no-files-found: ignore
           retention-days: 14
+
+  # Publishes every green, signed, audited VC bump to GitHub Releases so the
+  # in-app updater (AppUpdateChecker, which polls `releases/latest`) sees it
+  # automatically without manual uploads or tag pushes.
+  publish-release:
+    name: Publish GitHub Release
+    needs: [test, mixq, release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-release-${{ github.repository }}
+      cancel-in-progress: false
+    if: >-
+      github.repository == 'survey-sudo/bitchord-mix' &&
+      needs.release.outputs.audited == 'true' &&
+      (
+        (github.event_name == 'workflow_dispatch' && inputs.publish_release != false) ||
+        (
+          github.event_name == 'push' &&
+          github.ref_type == 'branch' &&
+          !startsWith(github.ref, 'refs/heads/exp/') &&
+          !startsWith(github.ref, 'refs/heads/wip/') &&
+          !startsWith(github.ref, 'refs/heads/research/') &&
+          !startsWith(github.ref, 'refs/heads/test/') &&
+          !startsWith(github.ref, 'refs/heads/sync/')
+        )
+      )
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download audited release APK
+        uses: actions/download-artifact@v4
+        with:
+          name: bitchord-prod-arm64
+          path: /tmp/release-apk
+
+      - name: Download MixQ evidence (optional)
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: mixq-diagnostics
+          path: /tmp/mixq-evidence
+
+      - name: Ensure Android build-tools for APK audit
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/opt/android-sdk}}"
+          if ! ls "$SDK"/build-tools/*/aapt2 >/dev/null 2>&1 || \
+             ! ls "$SDK"/build-tools/*/apksigner >/dev/null 2>&1 || \
+             ! ls "$SDK"/build-tools/*/zipalign >/dev/null 2>&1; then
+            yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
+            "$SDK/cmdline-tools/latest/bin/sdkmanager" "build-tools;$ANDROID_BUILD_TOOLS"
+          fi
+
+      - name: Publish release for in-app updater
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          APK_DIR: /tmp/release-apk
+          EXPECTED_APK_SHA256: ${{ needs.release.outputs.apk_sha256 }}
+          TARGET_SHA: ${{ github.sha }}
+          SOURCE_BRANCH: ${{ github.ref_name }}
+          CI_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          QUALITY_HTML=""
+          if [ -f /tmp/mixq-evidence/mixq-results.json ]; then
+            python3 tools/mixq/mixq.py report /tmp/mixq-evidence/mixq-results.json \
+              --out /tmp/mixq-evidence/ci-mixq-report.html
+            QUALITY_HTML=/tmp/mixq-evidence/ci-mixq-report.html
+          fi
+          QUALITY_HTML="$QUALITY_HTML" bash tools/release/publish-release.sh
