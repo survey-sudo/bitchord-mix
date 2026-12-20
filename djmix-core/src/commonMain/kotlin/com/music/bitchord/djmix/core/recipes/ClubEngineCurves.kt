@@ -47,12 +47,17 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     private val grooveStemMode: Boolean = false) {
     val approach = move.approachSeconds
     val release = plan.overlapDurationMs / 1000.0
-    val strike = ((plan.swapDownbeatMs - plan.frozenExitMs) / 1000.0).takeIf { it > approach && it < release }
-        ?: (approach + (release - approach) * .75)
-    val beat = plan.barDurationMs / 4000.0
     /** A three-phase craft blend (tease, landing, carry) owns its own curves when present. */
     val craft: CraftBlend? = move.craft
+    // A zero-carry craft move lands on its release; the general fallback would move the strike early.
+    val strike = ((plan.swapDownbeatMs - plan.frozenExitMs) / 1000.0)
+        .takeIf { it > approach && (it < release || (craft != null && it <= release)) }
+        ?: (approach + (release - approach) * .75)
+    val beat = plan.barDurationMs / 4000.0
     private val craftTiming = CraftTiming(strike, release, beat, plan.barDurationMs / 1000.0)
+    val craftOutgoingFilter: EnvelopeKind? get() = craft?.let {
+        CraftCurves.filter(DeckTarget.OUT, craftTiming, it, move.vocalForeground)?.kind
+    }
     val craftIncomingFilter: EnvelopeKind? get() = craft?.let {
         CraftCurves.filter(DeckTarget.IN, craftTiming, it, move.vocalForeground)?.kind
     }
@@ -628,9 +633,13 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
         val blend = craft ?: return emptyList()
         val curves = CraftCurves.bandCurves(deck, craftTiming, blend, move.vocalForeground,
             plan.recipeParams["phraseDrumLead"] == 1.0)
-        return listOf(Vc109LaneKind.LR4_LOW_GAIN, Vc109LaneKind.LR4_LOW_MID_GAIN,
+        val bands = listOf(Vc109LaneKind.LR4_LOW_GAIN, Vc109LaneKind.LR4_LOW_MID_GAIN,
             Vc109LaneKind.LR4_HIGH_MID_GAIN, Vc109LaneKind.LR4_AIR_GAIN).map { kind ->
             val points = curves.getValue(kind)
+            band(kind, *points.toTypedArray())
+        }
+        if (deck != DeckTarget.OUT || blend.move != CraftMove.HOOK_BUILD_DROP) return bands
+        return bands + CraftCurves.flangerLanes(craftTiming, blend).map { (kind, points) ->
             band(kind, *points.toTypedArray())
         }
     }

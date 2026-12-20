@@ -19,6 +19,7 @@ import com.music.bitchord.djmix.core.contracts.Vc108Choreography
 import com.music.bitchord.djmix.core.contracts.Vc109AutomationLane
 import com.music.bitchord.djmix.core.contracts.Vc109LaneKind
 import com.music.bitchord.djmix.core.planner.TeaseMaskResolver
+import kotlinx.serialization.json.Json
 import kotlin.math.abs
 import kotlin.math.ln
 import kotlin.math.log10
@@ -26,6 +27,7 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToLong
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -37,7 +39,7 @@ import kotlin.test.assertTrue
 class CraftCurvesTest {
     private fun plan(
         teaseBars: Int, carryBars: Int, bpm: Double, craft: CraftBlend,
-        params: Map<String, Double> = emptyMap(),
+        params: Map<String, Double> = emptyMap(), tailMs: Double = 0.0,
     ): TransitionPlanV1 {
         val beatMs = 60_000.0 / bpm
         val barMs = beatMs * 4
@@ -48,7 +50,7 @@ class CraftCurvesTest {
             djLevel = DjLevel.CLUB, geometry = TransitionGeometry.BRIDGE,
             frozenExitMs = 0, frozenEntryMs = 0,
             swapDownbeatMs = teaseMs.roundToLong(),
-            overlapDurationMs = (teaseMs + carryMs).roundToLong(),
+            overlapDurationMs = (teaseMs + carryMs + tailMs).roundToLong(),
             barDurationMs = barMs.roundToLong(),
             recipeId = "S2", recipeName = "Phrase Blend",
             recipeParams = mapOf("clubEngine" to 1.0) + params,
@@ -316,6 +318,212 @@ class CraftCurvesTest {
             assertIs<MixOutcome.Ok<TransitionScriptV1>>(ScriptExecutionGuard.validateFrozen(script, p), "$blend guard")
             assertTrue(ForbiddenFxGuard.refusal(script) == null, "$blend forbidden fx")
         }
+        // Loop moves carry A's loop through the built geometry and keep their fast drop cuts legal.
+        val loopBlends = listOf(
+            Triple(CraftBlend(CraftMove.PHRASE_LOOP_CARRY, 8, 4), 24.0, 16.0),
+            Triple(CraftBlend(CraftMove.PHRASE_LOOP_CARRY, 8, 4, TeaseMask(vocalClash = true)), 24.0, 16.0),
+            Triple(CraftBlend(CraftMove.HOOK_BUILD_DROP, 8, 0), 16.2, 16.0),
+            Triple(CraftBlend(CraftMove.HOOK_BUILD_DROP, 8, 0, TeaseMask(vocalClash = true)), 16.2, 16.0),
+            Triple(CraftBlend(CraftMove.HOOK_BUILD_DROP, 8, 0), 16.0, 16.0),
+        )
+        for ((blend, release, strike) in loopBlends) {
+            val fixture = CanonicalFixture(release = release)
+            val base = fixture.plan(recipe, DjLevel.FESTIVAL)
+            val p = base.copy(mixEnergy = 50,
+                swapDownbeatMs = base.frozenExitMs + (strike * 1000).roundToLong(),
+                recipeParams = base.recipeParams + mapOf("clubEngine" to 1.0),
+                choreography = Vc108Choreography(DjTechnique.PHRASE_BLEND, bassSwap = true, beatMatched = true,
+                    craft = blend))
+            val geometry = RecipeInterpreter.freezeVc108DeckRates(p, fixture.geometry, fixture.sr)
+            val compiled = RecipeInterpreter.compileFrozen(recipe, p, geometry,
+                fixture.region(DeckTarget.OUT, geometry), fixture.region(DeckTarget.IN, geometry),
+                useNoStemVariant = true)
+            val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(compiled, "$blend: $compiled").value
+            assertIs<MixOutcome.Ok<TransitionScriptV1>>(ScriptExecutionGuard.validateFrozen(script, p), "$blend guard")
+            assertTrue(ForbiddenFxGuard.refusal(script) == null, "$blend forbidden fx")
+        }
+    }
+
+    @Test
+    fun loopMovesBalanceBassKeepAFullUntilStrikeAndSilenceAByRelease() {
+        val cases = listOf(
+            Triple(CraftBlend(CraftMove.PHRASE_LOOP_CARRY, 8, 4), 0.0, 0.0),
+            Triple(CraftBlend(CraftMove.HOOK_BUILD_DROP, 8, 0), 0.0, 0.0),
+            Triple(CraftBlend(CraftMove.HOOK_BUILD_DROP, 8, 0), 0.2, 0.0),
+            Triple(CraftBlend(CraftMove.HOOK_BUILD_DROP, 8, 0), 0.3, 0.0),
+        )
+        for ((craft, tail, _) in cases) {
+            val p = plan(8, craft.carryBars, 124.0, craft, tailMs = tail * 1000)
+            val curves = ClubEngineCurves(p, p.choreography!!)
+            val lowA = bands(curves, DeckTarget.OUT).getValue(Vc109LaneKind.LR4_LOW_GAIN)
+            val lowB = bands(curves, DeckTarget.IN).getValue(Vc109LaneKind.LR4_LOW_GAIN)
+            var t = 0.0
+            while (t <= curves.release + 1e-9) {
+                val sum = at(lowA, t) + at(lowB, t)
+                assertTrue(sum <= 1.000001, "$craft tail $tail low sum $sum at $t")
+                t += .005
+            }
+            assertEquals(1.0, at(lowB, curves.strike), 1e-4, "$craft tail $tail B bass full on strike")
+            assertEquals(0.0, at(lowA, curves.strike), 1e-4, "$craft tail $tail A bass gone on strike")
+            assertEquals(1.0, at(curves.fader(DeckTarget.IN), curves.strike), 1e-4, "$craft tail $tail B full on strike")
+            val outFader = curves.fader(DeckTarget.OUT)
+            assertEquals(0.0, at(outFader, curves.release), 1e-6, "$craft tail $tail A silent at release")
+            assertEquals(0f, outFader.values.last(), "$craft tail $tail A fader ends silent")
+            if (craft.move == CraftMove.HOOK_BUILD_DROP) {
+                val inFilter = assertNotNull(curves.filterLane(DeckTarget.IN))
+                assertTrue(at(inFilter, minOf(curves.strike + .025, curves.release)) >= 19_000.0,
+                    "$craft tail $tail B LPF opens within 25 ms")
+                assertEquals(0.0, at(lowB, curves.strike - curves.beat), 1e-4, "$craft tail $tail B bass off in tease")
+            }
+        }
+    }
+
+    @Test
+    fun phraseLoopCarryPulsesOnTheBeatAndOpensItsFilter() {
+        val p = plan(8, 4, 120.0, CraftBlend(CraftMove.PHRASE_LOOP_CARRY, 8, 4))
+        val curves = ClubEngineCurves(p, p.choreography!!)
+        val outFilter = assertNotNull(curves.filterLane(DeckTarget.OUT))
+        assertEquals(EnvelopeKind.HIGH_PASS_HZ, outFilter.kind)
+        assertEquals(20.0, at(outFilter, 0.0), 1e-3)
+        assertTrue(at(outFilter, curves.strike) in 235.0..245.0, "A HPF at strike ${at(outFilter, curves.strike)}")
+        assertTrue(at(outFilter, curves.release) in 880.0..920.0, "A HPF at release ${at(outFilter, curves.release)}")
+        val outFader = curves.fader(DeckTarget.OUT)
+        assertEquals(1.0, at(outFader, curves.strike - .05), .02)
+        val carryBeats = ((curves.release - curves.strike) / curves.beat).roundToInt()
+        assertEquals(16, carryBeats)
+        for (k in 0 until carryBeats) {
+            val beatT = curves.strike + k * curves.beat
+            val expected = .65 * (1.0 - k.toDouble() / carryBeats)
+            assertEquals(expected, at(outFader, beatT), .01, "beat $k peak")
+            assertEquals(0.0, at(outFader, beatT + curves.beat * .5), .01, "beat $k trough")
+        }
+        for (k in 0 until carryBeats) {
+            for (frac in listOf(.25, .5, .75)) {
+                val pos = k + frac
+                if (pos >= carryBeats) continue
+                val center = kotlin.math.floor(pos + .5).toInt().coerceIn(0, carryBeats)
+                val shape = .5 + .5 * kotlin.math.cos(2 * kotlin.math.PI * (pos - center))
+                val expected = .65 * (1.0 - center.toDouble() / carryBeats) * shape
+                assertEquals(expected, at(outFader, curves.strike + pos * curves.beat), .01, "pulse shape $k $frac")
+            }
+        }
+        var previous = at(outFader, 0.0)
+        var t = .001
+        while (t <= curves.release + 1e-9) {
+            val value = at(outFader, t)
+            assertTrue(abs(value - previous) <= .06, "A fader click ${value - previous} at $t")
+            previous = value
+            t += .001
+        }
+        val bHigh = bands(curves, DeckTarget.IN).getValue(Vc109LaneKind.LR4_HIGH_MID_GAIN)
+        assertTrue(at(bHigh, curves.strike) < .9)
+        assertEquals(1.0, at(bHigh, curves.strike + curves.beat * 4), 1e-3, "B bands open by carry bar 1")
+    }
+
+    @Test
+    fun hookBuildDropBuildsWithFlangerAndLandsClean() {
+        for (tail in listOf(0.0, 0.2, 0.3)) {
+            val p = plan(8, 0, 124.0, CraftBlend(CraftMove.HOOK_BUILD_DROP, 8, 0), tailMs = tail * 1000)
+            val curves = ClubEngineCurves(p, p.choreography!!)
+            val bar = curves.beat * 4
+            val outFilter = assertNotNull(curves.filterLane(DeckTarget.OUT))
+            assertEquals(EnvelopeKind.HIGH_PASS_HZ, outFilter.kind)
+            assertEquals(20.0, at(outFilter, 0.0), 1e-3)
+            assertEquals(40.0, at(outFilter, bar * 4 * .5), 1.0)
+            assertTrue(at(outFilter, bar * 5.75) in 80.0..200.0, "HPF mid sweep ${at(outFilter, bar * 5.75)}")
+            assertEquals(350.0, at(outFilter, curves.strike), 1.0)
+            val inFilter = assertNotNull(curves.filterLane(DeckTarget.IN))
+            assertEquals(EnvelopeKind.LOW_PASS_HZ, inFilter.kind)
+            assertEquals(950.0, at(inFilter, 0.0), 5.0)
+            if (tail > 0.0) assertTrue(at(inFilter, curves.strike - .01) in 1_750.0..1_850.0,
+                "B LPF before strike ${at(inFilter, curves.strike - .01)}")
+            assertTrue(at(inFilter, minOf(curves.strike + .025, curves.release)) >= 19_000.0)
+            val inFader = curves.fader(DeckTarget.IN)
+            val midDb = 20.0 * log10(at(inFader, curves.strike * .5))
+            assertTrue(midDb in -6.5..-3.5, "B gain mid tease $midDb dB")
+            assertTrue(at(inFader, curves.strike * .25) < at(inFader, curves.strike * .75))
+            assertEquals(1.0, at(inFader, curves.strike), 1e-4)
+            val outFader = curves.fader(DeckTarget.OUT)
+            assertTrue(at(outFader, curves.strike - .016) > .98)
+            assertTrue(at(outFader, curves.strike) <= .21)
+            if (tail > 0.0) {
+                assertEquals(.2, at(outFader, curves.strike), .01)
+                assertEquals(0.0, at(outFader, curves.release), 1e-6)
+                assertTrue(curves.release - curves.strike <= .301)
+            } else {
+                assertEquals(0.0, at(outFader, curves.strike), 1e-6)
+            }
+            var t = 0.0
+            while (t <= curves.strike + 1e-9) {
+                assertTrue(max(at(outFader, t), at(inFader, t)) >= .35, "silence hole at $t")
+                t += .005
+            }
+            val outBands = bands(curves, DeckTarget.OUT)
+            assertEquals(10.0.pow(1.5 / 20.0), at(outBands.getValue(Vc109LaneKind.LR4_HIGH_MID_GAIN), curves.strike), 1e-3)
+            val flanger = curves.rackLanes(DeckTarget.OUT)
+                .filter { it.kind.name.startsWith("FLANGER_LANE_") }.associateBy { it.kind }
+            assertEquals(setOf(Vc109LaneKind.FLANGER_LANE_WET, Vc109LaneKind.FLANGER_LANE_FEEDBACK,
+                Vc109LaneKind.FLANGER_LANE_PERIOD), flanger.keys)
+            val wet = flanger.getValue(Vc109LaneKind.FLANGER_LANE_WET)
+            assertEquals(0f, wet.values.first())
+            assertEquals(0f, wet.values.last())
+            assertEquals(0.0, at(wet, curves.strike), 1e-4)
+            assertTrue(wet.values.max() in .50f..Vc109LaneKind.FLANGER_MAX_WET)
+            assertTrue(wet.values.all { it in 0f..Vc109LaneKind.FLANGER_MAX_WET })
+            val feedback = flanger.getValue(Vc109LaneKind.FLANGER_LANE_FEEDBACK)
+            assertEquals(.45, feedback.values.first().toDouble(), 1e-3)
+            assertEquals(.72, feedback.values.last().toDouble(), 1e-3)
+            assertTrue(feedback.values.all { it in 0f..Vc109LaneKind.FLANGER_MAX_FEEDBACK })
+            val period = flanger.getValue(Vc109LaneKind.FLANGER_LANE_PERIOD)
+            assertEquals(4 * bar, at(period, 0.0), .01)
+            assertEquals(2 * bar, at(period, curves.strike * .5), .01)
+            assertTrue(period.values.all {
+                it in Vc109LaneKind.FLANGER_MIN_PERIOD_SEC..Vc109LaneKind.FLANGER_MAX_PERIOD_SEC
+            })
+            assertTrue(curves.rackLanes(DeckTarget.IN).none { it.kind.name.startsWith("FLANGER_LANE_") })
+            for (deck in DeckTarget.entries) {
+                val lanes = curves.rackLanes(deck)
+                assertTrue(lanes.all { it.timesSec.zipWithNext().all { (a, b) -> b > a } }, "$deck rack times")
+                assertTrue(lanes.all { it.timesSec.all { time -> time in 0.0..curves.release + 1e-6 } }, "$deck rack range")
+            }
+        }
+    }
+
+    @Test
+    fun marriedAndCrossingScriptsStayByteIdentical() {
+        fun fnv(text: String): String {
+            var hash = 0xcbf29ce484222325uL
+            for (byte in text.encodeToByteArray()) {
+                hash = hash xor byte.toUByte().toULong()
+                hash *= 0x100000001b3uL
+            }
+            return hash.toString(16)
+        }
+        val recipe = assertNotNull(RecipeRegistry.builtIn("S2"))
+        val expected = listOf(
+            Triple(CraftBlend(CraftMove.MARRIED, 4, 4), "361856f9bad8c0b7", 29_490),
+            Triple(CraftBlend(CraftMove.MARRIED, 4, 4, TeaseMask(keyClash = true)), "7b67c51b33be074d", 27_933),
+            Triple(CraftBlend(CraftMove.MARRIED, 4, 4, TeaseMask(grooveClash = true)), "f5b9f62dd88b6182", 31_972),
+            Triple(CraftBlend(CraftMove.MARRIED, 4, 4, TeaseMask(vocalClash = true)), "a96077a86a7558cd", 32_754),
+            Triple(CraftBlend(CraftMove.CROSSING_FILTERS, 4, 4), "4d22c3773d68d405", 25_795),
+        )
+        val json = Json { encodeDefaults = true }
+        for ((blend, hash, length) in expected) {
+            val fixture = CanonicalFixture(release = 16.0)
+            val base = fixture.plan(recipe, DjLevel.FESTIVAL)
+            val p = base.copy(mixEnergy = 50,
+                recipeParams = base.recipeParams + mapOf("clubEngine" to 1.0),
+                choreography = Vc108Choreography(DjTechnique.PHRASE_BLEND, bassSwap = true, beatMatched = true,
+                    craft = blend))
+            val geometry = RecipeInterpreter.freezeVc108DeckRates(p, fixture.geometry, fixture.sr)
+            val compiled = RecipeInterpreter.compileFrozen(recipe, p, geometry,
+                fixture.region(DeckTarget.OUT, geometry), fixture.region(DeckTarget.IN, geometry),
+                useNoStemVariant = true)
+            val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(compiled, "$blend: $compiled").value
+            val encoded = json.encodeToString(TransitionScriptV1.serializer(), script)
+            assertEquals(length, encoded.length, "$blend length")
+            assertEquals(hash, fnv(encoded), "$blend bytes")
+        }
     }
 
     @Test
@@ -343,6 +551,26 @@ class CraftCurvesTest {
                         curves.filterLane(deck)?.let { check("$craft $bpm $deck filter", it.timesSec) }
                         curves.rackLanes(deck).forEach { check("$craft $bpm $deck ${it.kind}", it.timesSec) }
                     }
+                }
+            }
+        }
+        for ((craft, tailMs) in listOf(
+            CraftBlend(CraftMove.PHRASE_LOOP_CARRY, 8, 4) to 0.0,
+            CraftBlend(CraftMove.HOOK_BUILD_DROP, 8, 0) to 0.0,
+            CraftBlend(CraftMove.HOOK_BUILD_DROP, 8, 0) to 300.0,
+        )) {
+            for (bpm in listOf(70.0, 175.0)) {
+                val p = plan(craft.teaseBars, craft.carryBars, bpm, craft, tailMs = tailMs)
+                val curves = ClubEngineCurves(p, p.choreography!!)
+                fun check(label: String, times: List<Double>) {
+                    assertTrue(times.size >= 2, "$label empty")
+                    assertTrue(times.zipWithNext().all { (x, y) -> y > x }, "$label not strictly increasing")
+                    assertTrue(times.all { it.isFinite() && it in 0.0..curves.release + 1e-6 }, "$label out of range")
+                }
+                for (deck in DeckTarget.entries) {
+                    check("$craft $bpm $deck fader", curves.fader(deck).timesSec)
+                    curves.filterLane(deck)?.let { check("$craft $bpm $deck filter", it.timesSec) }
+                    curves.rackLanes(deck).forEach { check("$craft $bpm $deck ${it.kind}", it.timesSec) }
                 }
             }
         }

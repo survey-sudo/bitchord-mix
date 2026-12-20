@@ -162,8 +162,6 @@ data class Vc108Choreography(
     val vocalForeground: List<VocalForegroundSpan> = emptyList(),
     /** A three-phase blend (tease, landing, carry) with its own curves; null for every other move. */
     val craft: CraftBlend? = null,
-    /** Outgoing-deck extended flanger automation (kinds 27..29); empty leaves the flanger bypassed. */
-    val flangerLanes: List<Vc109AutomationLane> = emptyList(),
 ) {
     val family: DjArchetypeFamily get() = technique.family
 

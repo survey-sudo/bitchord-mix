@@ -895,7 +895,11 @@ object RecipeInterpreter {
             dryReleaseFrame = frame(releaseSec),
             outgoing = Vc108DeckConfig(
                 filterMode = when {
-                    craft != null -> Vc108FilterMode.LPF24
+                    craft != null -> when (curves?.craftOutgoingFilter) {
+                        EnvelopeKind.HIGH_PASS_HZ -> Vc108FilterMode.HPF
+                        EnvelopeKind.LOW_PASS_HZ -> Vc108FilterMode.LPF24
+                        else -> Vc108FilterMode.BYPASS
+                    }
                     curves?.naturalFadeOut == true -> Vc108FilterMode.BYPASS
                     curves?.longSweep == true -> Vc108FilterMode.LPF24
                     splitSweep -> Vc108FilterMode.SPLIT_MID
@@ -935,7 +939,7 @@ object RecipeInterpreter {
                 riserEndFrame = if (tension && curves != null) frame(curves.riserEnd) else 0,
                 riserImpactEnabled = tension,
                 riserImpactFrame = if (tension) frame(swapSec) else -1,
-                lanes = curves?.rackLanes(DeckTarget.OUT).orEmpty() + move.flangerLanes +
+                lanes = curves?.rackLanes(DeckTarget.OUT).orEmpty() +
                     listOfNotNull(energyGainLane(move.energyGain, geometry.handoverMixSec),
                         vocalForegroundLane(move.vocalForeground, DeckTarget.OUT, releaseSec)),
             ),

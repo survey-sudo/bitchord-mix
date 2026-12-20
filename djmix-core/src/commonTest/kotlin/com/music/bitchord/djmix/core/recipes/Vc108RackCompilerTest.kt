@@ -1,5 +1,7 @@
 package com.music.bitchord.djmix.core.recipes
 
+import com.music.bitchord.djmix.core.contracts.CraftBlend
+import com.music.bitchord.djmix.core.contracts.CraftMove
 import com.music.bitchord.djmix.core.contracts.DeckRenderSetupV1
 import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.DjLevel
@@ -859,16 +861,15 @@ class Vc108RackCompilerTest {
     @Test fun flangerLanesSerializeWithNativeIdsAndBoundedValues() {
         assertEquals(listOf(27, 28, 29), listOf(Vc109LaneKind.FLANGER_LANE_WET, Vc109LaneKind.FLANGER_LANE_FEEDBACK,
             Vc109LaneKind.FLANGER_LANE_PERIOD).map { it.nativeId })
-        val fixture = CanonicalFixture()
-        val recipe = assertNotNull(RecipeRegistry.builtIn("C5"))
+        val fixture = CanonicalFixture(release = 16.2)
+        val recipe = assertNotNull(RecipeRegistry.builtIn("S2"))
         val base = fixture.plan(recipe, DjLevel.FESTIVAL)
-        val flangerLanes = listOf(
-            Vc109AutomationLane(Vc109LaneKind.FLANGER_LANE_WET, listOf(0.0, 1.0, 2.0), listOf(0f, 0.55f, 0f)),
-            Vc109AutomationLane(Vc109LaneKind.FLANGER_LANE_FEEDBACK, listOf(0.0, 2.0), listOf(0.45f, 0.72f)),
-            Vc109AutomationLane(Vc109LaneKind.FLANGER_LANE_PERIOD, listOf(0.0, 1.0, 2.0), listOf(4f, 4f, 2f)),
+        val plan = base.copy(
+            swapDownbeatMs = base.frozenExitMs + 16_000,
+            recipeParams = base.recipeParams + ("clubEngine" to 1.0),
+            choreography = Vc108Choreography(DjTechnique.PHRASE_BLEND, bassSwap = true, beatMatched = true,
+                craft = CraftBlend(CraftMove.HOOK_BUILD_DROP, 8, 0)),
         )
-        val plan = base.copy(recipeParams = base.recipeParams + ("clubEngine" to 1.0),
-            choreography = Vc108Choreography(DjTechnique.LOOP_EXTEND_RIDE, bassSwap = true, flangerLanes = flangerLanes))
         val geometry = RecipeInterpreter.freezeVc108DeckRates(plan, fixture.geometry, fixture.sr)
         val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(RecipeInterpreter.compileFrozen(recipe, plan, geometry,
             fixture.region(DeckTarget.OUT, geometry), fixture.region(DeckTarget.IN, geometry))).value
