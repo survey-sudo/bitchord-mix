@@ -309,17 +309,21 @@ val buildHostEngine by tasks.registering(Exec::class) {
     dependsOn(configureHostEngine)
     commandLine("cmake", "--build", hostEngineDir.get().asFile.absolutePath, "--parallel", "2")
 }
-val engineTransportTests = "**/EngineTransportStressTest*"
+// Both drive the real EnginePlayer on the native library: the random-listening stress test and the seeded
+// deterministic replay (virtual time, delta-debugging minimizer, injected-fault detector proof).
+val engineTransportTests = listOf("**/EngineTransportStressTest*", "**/EngineDeterministicReplayTest*")
 val testEngineTransport by tasks.registering(Test::class) {
     group = "verification"
-    description = "Drives the real EnginePlayer and native engine through random listening."
+    description = "Drives the real EnginePlayer and native engine through random listening and seeded replays."
+    maxHeapSize = "1536m"
     val unit = tasks.named<Test>("testProdDebugUnitTest").get()
     testClassesDirs = unit.testClassesDirs
     classpath = unit.classpath
     include(engineTransportTests)
     dependsOn(buildHostEngine)
     systemProperty("java.library.path", hostEngineDir.get().asFile.absolutePath)
-    listOf("bitchord.stress.seeds", "bitchord.stress.first").forEach { key ->
+    listOf("bitchord.stress.seeds", "bitchord.stress.first", "bitchord.replay.seeds", "bitchord.replay.first",
+        "bitchord.replay.dir").forEach { key ->
         providers.gradleProperty(key).orNull?.let { systemProperty(key, it) }
     }
 }

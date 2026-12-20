@@ -21,8 +21,14 @@ internal object Speaker {
     private var moved = 0L
     /** Every frame the listener heard, left and right. */
     var heard: (Float, Float) -> Unit = { _, _ -> }
+    /**
+     * Device back-pressure for the deterministic replay: while true the speaker is "playing" but consumes
+     * nothing, as an AudioTrack does when its output stalls. [advance] returns 0, the ring fills up and the
+     * engine's non-blocking writer sees a full device. Off by default, so nothing else is affected.
+     */
+    @Volatile var stalled = false
 
-    @Synchronized fun reset() { queued = 0; read = 0; played = 0; playing = false; heard = { _, _ -> } }
+    @Synchronized fun reset() { queued = 0; read = 0; played = 0; playing = false; stalled = false; heard = { _, _ -> } }
     @Synchronized fun write(data: FloatArray, offset: Int, floats: Int): Int {
         writer = Thread.currentThread()
         val frames = minOf(floats / 2, CAPACITY - queued)
@@ -42,7 +48,7 @@ internal object Speaker {
         val n: Int
         val thread: Thread?
         synchronized(this) {
-            if (!playing) return 0
+            if (!playing || stalled) return 0
             n = minOf(frames, queued)
             for (i in 0 until n) {
                 heard(ring[read * 2], ring[read * 2 + 1])
