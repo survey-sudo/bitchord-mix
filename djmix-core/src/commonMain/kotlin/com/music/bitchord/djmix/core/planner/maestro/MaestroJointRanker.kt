@@ -298,7 +298,12 @@ internal object MaestroJointRanker {
             }.ifEmpty { distinct }
             return avoidRecentRecipes(afterTricks, recentRecipes, request.mixEnergy)
         }
-        val finalRanking = afterVariety(craftOrder(request, executable, ClubEnginePlanner.naturalFade(request.outTrack)?.startMs))
+        val finalRanking = afterVariety(craftOrder(request, executable, ClubEnginePlanner.naturalFade(request.outTrack)?.startMs, trace))
+        // Diagnostic only: a hook the variety filter then removes is named as such, not as a craft-order drop.
+        if (trace != null && executable.any { it.first.choreography?.craft?.move == CraftMove.HOOK_BUILD_DROP } &&
+            finalRanking.none { it.first.choreography?.craft?.move == CraftMove.HOOK_BUILD_DROP }) {
+            trace.hookDrop.rank = "dropped:variety"
+        }
         if (finalRanking.isEmpty()) return null
         val neutralWinnerId = finalRanking.first().first.planId
         val weights = request.tasteShape
@@ -318,7 +323,7 @@ internal object MaestroJointRanker {
         val tiers = finalRanking.mapIndexed { index, (plan, _) -> plan.planId to tierList[index] }.toMap()
         val ranking = if (applied) craftOrder(request, adjustedRanking.sortedWith(
             compareByDescending<Pair<TransitionPlanV1, CandidateScore>> { tiers[it.first.planId] }
-                .thenByDescending { it.second.total }), fadeStartMs) else finalRanking
+                .thenByDescending { it.second.total }), fadeStartMs, trace) else finalRanking
         val kept = ranking.take(limit)
         if (kept.isEmpty()) return null
         fun summarise(entries: List<Pair<TransitionPlanV1, CandidateScore>>, ready: (TransitionPlanV1) -> Boolean?) = entries
@@ -463,7 +468,7 @@ internal object MaestroJointRanker {
             compareByDescending<IndexedValue<Pair<TransitionPlanV1, CandidateScore>>> { tiers[it.index] }
                 .thenByDescending { it.value.second.total }
                 .thenByDescending { it.value.first.overlapDurationMs }).map { it.value }
-        return if (orderCraft) craftOrder(request, ranked, fadeStartMs) else ranked
+        return if (orderCraft) craftOrder(request, ranked, fadeStartMs, trace) else ranked
     }
 
     private val TransitionPlanV1.isMarried get() =
@@ -472,12 +477,16 @@ internal object MaestroJointRanker {
     /** Compare the existing arrangements without the new floor in their score order.
      * Repeat after readiness filtering so an unavailable upgrade cannot displace the dry floor. */
     internal fun craftOrder(request: PlannerRequest, ranked: List<Pair<TransitionPlanV1, CandidateScore>>,
-        fadeStartMs: Long?): List<Pair<TransitionPlanV1, CandidateScore>> {
+        fadeStartMs: Long?, trace: PlanTrace? = null): List<Pair<TransitionPlanV1, CandidateScore>> {
         val ordinary = ranked.filter { (plan, _) ->
             plan.choreography?.technique != DjTechnique.PHRASE_BLEND || plan.choreography.craft == null
         }
         val floors = ranked.filter { it.first.isMarried }
         val best = ordinary.firstOrNull()
+        // Diagnostic only: the hook entries in this pool, collected solely so the outcome below can name them.
+        val hookEntries = if (trace == null) emptyList() else ranked.filter {
+            it.first.choreography?.craft?.move == CraftMove.HOOK_BUILD_DROP
+        }
         fun aligned(plan: TransitionPlanV1): Boolean {
             val lag = plan.acousticVerification?.metrics?.get("kickLagMs") ?: return false
             return abs(lag) <= if (plan.choreography?.outgoingLoopStartSec != null) 15.0 else 20.0
@@ -487,37 +496,70 @@ internal object MaestroJointRanker {
             best == null || best.first.outgoingRhythmAt(best.first.overlapDurationMs.toDouble()) > fadeStartMs) }
         val safe = cleanFloors.filter { aligned(it.first) }.let { preferLongerMarried(it, MARRIED_LENGTH_MARGIN) } +
             cleanFloors.filterNot { aligned(it.first) }.let { preferLongerMarried(it, MARRIED_LENGTH_MARGIN) }
-        if (safe.isEmpty()) return ordinary + floors
-        val replacement = safe.first()
-        if (best != null && !replaceable(best.first, best.second, replacement.first)) return ordinary + floors
-        val spaced = CraftPlanner.spaced(request)
-        val tolerance = SessionPacer.policyForEnergy(request.mixEnergy).scoreTolerance
-        // A verified arrival or prepared stem move within the existing variety margin
-        // earns the slot above the blend. Compare fit before the floor's style bonus.
-        val earned = if (best == null || !spaced || legacyLevelForEnergy(request.mixEnergy) != DjLevel.FESTIVAL)
-            emptyList() else ordinary.filter { (plan, score) ->
-                val move = plan.choreography?.technique
-                move != null && move != DjTechnique.PHRASE_BLEND &&
-                    (score.parts["tilt"] ?: 0.0) > 0 &&
-                    score.fit >= best.second.fit - tolerance &&
-                    score.parts["inLandsOnBar"] == 1.0 && score.parts["simulatedEnergyCost"] == 0.0 &&
-                    score.parts["dualVocalCost"] == 0.0 && score.parts["liftCost"] == 0.0 &&
-                    score.parts["bassCollisionCost"] == 0.0 &&
+        var hookDropCode: String? = null
+        val result: List<Pair<TransitionPlanV1, CandidateScore>> = if (safe.isEmpty()) {
+            hookDropCode = "no-safe-floor"
+            ordinary + floors
+        } else if (best != null && !replaceable(best.first, best.second, safe.first().first)) {
+            hookDropCode = "best-not-replaceable"
+            ordinary + floors
+        } else {
+            val replacement = safe.first()
+            val spaced = CraftPlanner.spaced(request)
+            val tolerance = SessionPacer.policyForEnergy(request.mixEnergy).scoreTolerance
+            // A verified arrival or prepared stem move within the existing variety margin
+            // earns the slot above the blend. Compare fit before the floor's style bonus.
+            val earned = if (best == null || !spaced || legacyLevelForEnergy(request.mixEnergy) != DjLevel.FESTIVAL)
+                emptyList() else ordinary.filter { (plan, score) ->
+                    val move = plan.choreography?.technique
+                    move != null && move != DjTechnique.PHRASE_BLEND &&
+                        (score.parts["tilt"] ?: 0.0) > 0 &&
+                        score.fit >= best.second.fit - tolerance &&
+                        score.parts["inLandsOnBar"] == 1.0 && score.parts["simulatedEnergyCost"] == 0.0 &&
+                        score.parts["dualVocalCost"] == 0.0 && score.parts["liftCost"] == 0.0 &&
+                        score.parts["bassCollisionCost"] == 0.0 &&
+                        (fadeStartMs == null || plan.outgoingRhythmAt(plan.overlapDurationMs.toDouble()) <= fadeStartMs)
+                }
+            // A craft move may collapse a clean long blend only when it is competitive with it.
+            val cleanBest = best?.takeIf { isLongCleanBlend(it.first, it.second) }
+            val scoreFloor = maxOf(replacement.second.total, best?.second?.total ?: Double.NEGATIVE_INFINITY)
+            val upgrades = ranked.filter { (plan, score) ->
+                val kind = plan.choreography?.craft?.move
+                kind != null && kind != CraftMove.MARRIED && (spaced || kind == CraftMove.CROSSING_FILTERS) &&
+                    (cleanBest == null || !collapsesLongBlend(plan, cleanBest.first) ||
+                        score.total >= scoreFloor - tolerance) &&
+                    score.parts["simulatedEnergyCost"] == 0.0 && score.parts["dualVocalCost"] == 0.0 &&
+                    score.parts["inLandsOnBar"] == 1.0 && plan.requiredStems.isEmpty() &&
                     (fadeStartMs == null || plan.outgoingRhythmAt(plan.overlapDurationMs.toDouble()) <= fadeStartMs)
+            }.sortedByDescending { (plan, score) -> score.total + craftBonus(plan) }
+            // Diagnostic only: name the first upgrades-filter conjunct the leading hook entry failed.
+            if (hookEntries.isNotEmpty() &&
+                upgrades.none { it.first.choreography?.craft?.move == CraftMove.HOOK_BUILD_DROP }) {
+                val (plan, score) = hookEntries.first()
+                hookDropCode = when {
+                    !spaced -> "not-spaced"
+                    cleanBest != null && collapsesLongBlend(plan, cleanBest.first) &&
+                        score.total < scoreFloor - tolerance -> "collapse-long-blend"
+                    score.parts["simulatedEnergyCost"] != 0.0 -> "energy-cost"
+                    score.parts["dualVocalCost"] != 0.0 -> "vocal-cost"
+                    score.parts["inLandsOnBar"] != 1.0 -> "not-on-bar"
+                    plan.requiredStems.isNotEmpty() -> "stems"
+                    fadeStartMs != null &&
+                        plan.outgoingRhythmAt(plan.overlapDurationMs.toDouble()) > fadeStartMs -> "fade"
+                    else -> "filtered"
+                }
             }
-        // A craft move may collapse a clean long blend only when it is competitive with it.
-        val cleanBest = best?.takeIf { isLongCleanBlend(it.first, it.second) }
-        val scoreFloor = maxOf(replacement.second.total, best?.second?.total ?: Double.NEGATIVE_INFINITY)
-        val upgrades = ranked.filter { (plan, score) ->
-            val kind = plan.choreography?.craft?.move
-            kind != null && kind != CraftMove.MARRIED && (spaced || kind == CraftMove.CROSSING_FILTERS) &&
-                (cleanBest == null || !collapsesLongBlend(plan, cleanBest.first) ||
-                    score.total >= scoreFloor - tolerance) &&
-                score.parts["simulatedEnergyCost"] == 0.0 && score.parts["dualVocalCost"] == 0.0 &&
-                score.parts["inLandsOnBar"] == 1.0 && plan.requiredStems.isEmpty() &&
-                (fadeStartMs == null || plan.outgoingRhythmAt(plan.overlapDurationMs.toDouble()) <= fadeStartMs)
-        }.sortedByDescending { (plan, score) -> score.total + craftBonus(plan) }
-        return upgrades.sortedByDescending { aligned(it.first) } + earned + safe + ordinary.filter { it !in earned } + floors.filter { it !in safe }
+            upgrades.sortedByDescending { aligned(it.first) } + earned + safe +
+                ordinary.filter { it !in earned } + floors.filter { it !in safe }
+        }
+        if (trace != null && hookEntries.isNotEmpty()) {
+            val keptIndex = result.indexOfFirst {
+                it.first.choreography?.craft?.move == CraftMove.HOOK_BUILD_DROP
+            }
+            trace.hookDrop.rank = if (keptIndex >= 0) "kept@$keptIndex"
+                else "dropped:${hookDropCode ?: "filtered"}"
+        }
+        return result
     }
 
     private fun craftBonus(plan: TransitionPlanV1): Double = when (plan.choreography?.craft?.move) {

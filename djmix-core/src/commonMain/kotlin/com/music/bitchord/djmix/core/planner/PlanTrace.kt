@@ -1,6 +1,8 @@
 package com.music.bitchord.djmix.core.planner
 
+import com.music.bitchord.djmix.core.contracts.CraftMove
 import com.music.bitchord.djmix.core.contracts.DjTechnique
+import com.music.bitchord.djmix.core.contracts.HookLoop
 import com.music.bitchord.djmix.core.contracts.NativeSessionAdmissionDecision
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
@@ -43,18 +45,74 @@ internal class PlacementGates {
 }
 
 /**
+ * How far a HOOK_BUILD_DROP got for one pair and which real gate stopped it, as short codes only:
+ * no track ids, titles or audio-derived series. [stage] is the furthest funnel step reached
+ * (craft -> offered -> floor -> hooks -> landing -> pairs -> generated); [hits] counts every
+ * gate refusal along the way, in funnel order; [rank] is the last craft-order outcome when a
+ * generated hook plan reached ranking. The best values are maxima over the loops/payoffs the
+ * real gates already examined (loops that cleared every loop gate except score/salience, and
+ * DROP payoffs at candidate landings), so a margin to the floor is visible without raw data.
+ */
+internal class HookDropTrace {
+    var stage = "none"
+    var rank = ""
+    var bestLoopScore = 0f
+    var bestSalience = 0f
+    var bestDropScore = 0f
+    private val hits = LinkedHashMap<String, Int>()
+
+    fun hit(code: String) {
+        hits[code] = (hits[code] ?: 0) + 1
+    }
+
+    fun noteLoop(loop: HookLoop) {
+        if (loop.score > bestLoopScore) bestLoopScore = loop.score
+        if (loop.hookSalience > bestSalience) bestSalience = loop.hookSalience
+    }
+
+    fun noteDrop(score: Float) {
+        if (score > bestDropScore) bestDropScore = score
+    }
+
+    fun summary(): String {
+        val text = buildString {
+            append("stage=").append(stage)
+            if (rank.isNotEmpty()) append(" rank=").append(rank)
+            if (hits.isNotEmpty()) append(" hits=")
+                .append(hits.entries.joinToString(",") { "${it.key}=${it.value}" })
+            if (bestLoopScore > 0f) append(" loopBest=").append(hundredth(bestLoopScore))
+                .append('/').append(hundredth(bestSalience))
+            if (bestDropScore > 0f) append(" dropBest=").append(hundredth(bestDropScore))
+        }
+        return text
+    }
+
+    private fun hundredth(value: Float): String =
+        if (value.isFinite()) ((value * 100).roundToInt() / 100.0).toString() else "?"
+}
+
+/**
  * Why a planning attempt produced nothing, collected while it ran and only rendered if it refused. It is a
  * handful of counters and short strings, so passing one is always cheap.
  */
 internal class PlanTrace {
     private val causes = LinkedHashMap<String, MutableList<String>>()
     val gates = PlacementGates()
+    /** HOOK_BUILD_DROP funnel for this pair; see [HookDropTrace]. Diagnostic only, never gates a plan. */
+    val hookDrop = HookDropTrace()
 
     fun reject(technique: DjTechnique, cause: String) = reject(technique.name, cause)
 
-    /** Records a candidate that was generated but then dropped, under its technique (or recipe) name. */
-    fun reject(plan: TransitionPlanV1, cause: String) =
-        reject(plan.choreography?.technique?.name ?: "recipe:${plan.recipeId}", cause)
+    /**
+     * Records a candidate that was generated but then dropped, under its craft move when it has one
+     * (so a hook plan is not hidden behind the shared PHRASE_BLEND technique), else its technique name.
+     * A dropped hook plan also leaves a hit on [hookDrop] under the same cause.
+     */
+    fun reject(plan: TransitionPlanV1, cause: String) {
+        val move = plan.choreography?.craft?.move
+        reject(move?.name ?: plan.choreography?.technique?.name ?: "recipe:${plan.recipeId}", cause)
+        if (move == CraftMove.HOOK_BUILD_DROP) hookDrop.hit("scored:" + cause.substringBefore(':'))
+    }
 
     private fun reject(label: String, cause: String) {
         val names = causes.getOrPut(cause) { ArrayList() }
@@ -64,6 +122,8 @@ internal class PlanTrace {
     fun detail(request: PlannerRequest): String {
         val text = buildString {
             append(HEADLINE).append(" | ").append(snapshot(request))
+            // The hook funnel rides early so the 800-char cap cannot crowd it out of a refusal.
+            append(" | hook=").append(hookDrop.summary())
             append(" | energy=").append(request.mixEnergy).append('[')
             val parts = causes.map { (cause, names) -> "$cause=${names.joinToString(",")}" } +
                 listOfNotNull(gates.summary().takeIf { it.isNotEmpty() }?.let { "gates $it" })
