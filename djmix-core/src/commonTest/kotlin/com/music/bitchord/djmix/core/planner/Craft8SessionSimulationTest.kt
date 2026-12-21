@@ -147,8 +147,10 @@ class Craft8SessionSimulationTest {
         val plans = mutableListOf<TransitionPlanV1>()
         repeat(20) { index ->
             val request = PlannerRequest(
-                generation = index.toLong(), outTrack = TrackAnalysisV3("out-$index", 200_000L),
-                inTrack = TrackAnalysisV3("in-$index", 200_000L), djLevel = level, positionMs = 0L,
+                generation = index.toLong(),
+                outTrack = TrackAnalysisV3(trackId = "out-$index", durationMs = 200_000L),
+                inTrack = TrackAnalysisV3(trackId = "in-$index", durationMs = 200_000L),
+                djLevel = level, positionMs = 0L,
                 mixEnergy = energy, recentRecipeIds = recent.toList(), transitionsSinceLastAbrupt = sinceBold,
             )
             val allowed = CraftPlanner.spaced(request)
