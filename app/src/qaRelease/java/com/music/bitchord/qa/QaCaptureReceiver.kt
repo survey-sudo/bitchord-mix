@@ -201,39 +201,53 @@ class QaCaptureReceiver : BroadcastReceiver() {
     )
 
     private suspend fun status(context: Context): Map<String, String> {
-        val wallBeforeMs = System.currentTimeMillis()
-        val elapsedBeforeNs = SystemClock.elapsedRealtimeNanos()
-        val snap = withContext(Dispatchers.Main) {
-            val engine = DevOverrides.engine?.get()
-            engine?.let {
-                EngineSnap(
-                    statusLine = it.status(),
-                    heardFrame = it.heardFrame,
-                    step = it.stepName(),
-                    planId = it.planId(),
-                    generation = it.generationNow(),
-                )
-            }
-        }
+        var wallBeforeMs = 0L
+        var elapsedBeforeNs = 0L
+        var wallAfterMs = 0L
+        var elapsedAfterNs = 0L
+        var snap: EngineSnap? = null
         var displayedPositionMs: Long? = null
         var isPlaying: Boolean? = null
         var mediaId: String? = null
         var controllerError: String? = null
-        val future = MediaController.Builder(
-            context, SessionToken(context, ComponentName(context, PlaybackService::class.java)),
-        ).buildAsync()
-        try {
-            val controller = future.await()
-            displayedPositionMs = controller.currentPosition
-            isPlaying = controller.isPlaying
-            mediaId = controller.currentMediaItem?.mediaId
-        } catch (error: Throwable) {
-            controllerError = "${error.javaClass.simpleName}: ${error.message}"
-        } finally {
-            MediaController.releaseFuture(future)
+        // Media3 controllers are single-threaded on their application looper (Main):
+        // build, read and release the controller there, and take the engine snapshot
+        // back-to-back with the controller reads inside one timestamp bracket.
+        withContext(Dispatchers.Main) {
+            val future = MediaController.Builder(
+                context, SessionToken(context, ComponentName(context, PlaybackService::class.java)),
+            ).buildAsync()
+            var controller: MediaController? = null
+            try {
+                controller = future.await()
+            } catch (error: Throwable) {
+                controllerError = "${error.javaClass.simpleName}: ${error.message}"
+            }
+            try {
+                wallBeforeMs = System.currentTimeMillis()
+                elapsedBeforeNs = SystemClock.elapsedRealtimeNanos()
+                snap = DevOverrides.engine?.get()?.let {
+                    EngineSnap(
+                        statusLine = it.status(),
+                        heardFrame = it.heardFrame,
+                        step = it.stepName(),
+                        planId = it.planId(),
+                        generation = it.generationNow(),
+                    )
+                }
+                if (controller != null) {
+                    displayedPositionMs = controller.currentPosition
+                    isPlaying = controller.isPlaying
+                    mediaId = controller.currentMediaItem?.mediaId
+                }
+            } catch (error: Throwable) {
+                controllerError = "${error.javaClass.simpleName}: ${error.message}"
+            } finally {
+                wallAfterMs = System.currentTimeMillis()
+                elapsedAfterNs = SystemClock.elapsedRealtimeNanos()
+                MediaController.releaseFuture(future)
+            }
         }
-        val wallAfterMs = System.currentTimeMillis()
-        val elapsedAfterNs = SystemClock.elapsedRealtimeNanos()
 
         val head = snap?.statusLine?.let { headRegex.find(it)?.groupValues?.get(1)?.toLongOrNull() }
         val source = snap?.statusLine?.let { sourceRegex.find(it)?.groupValues?.get(1)?.toLongOrNull() }
