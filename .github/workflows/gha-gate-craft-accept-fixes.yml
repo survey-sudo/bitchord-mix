@@ -1,0 +1,263 @@
+name: GHA Gate Craft Accept Fixes (branch-only)
+
+# Branch-only strict gate for test/craft-accept-fixes (based on candidate
+# 353e5228), mirroring scratch/cursor-pc/run_gate.sh stages that do NOT need
+# song WAVs: build, --plan-survey reg+holdout on this branch AND on candidate
+# 353e5228 (built in-workflow), technique counts, first-row diffs vs candidate
+# and vs s-b, float-FFT per-feature drift (both CLIs --add-craft the same
+# fixture WAVs), and run_regression.py --strict on the survey gates.
+# BLOCKED on Actions (need private WAVs, never committed/uploaded here):
+# 7 morning renders, verify_pcm_independent.py, render_safety gate.
+# Thresholds/verifiers unchanged; no technique de-ranking.
+
+on:
+  push:
+    branches: [test/gha-gate-craft-accept-fixes]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx3g -Dorg.gradle.daemon=false"
+
+jobs:
+  gate:
+    name: Craft accept fixes strict gate (survey stages)
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: temurin
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-craft-accept-fixes-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties', '**/*.gradle.kts', 'gradle/libs.versions.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-craft-accept-fixes-
+
+      - name: Build host CLI + native + renderer
+        run: |
+          set -uo pipefail
+          mkdir -p out
+          {
+            echo "=== preconfigure host-native $(date -u +%FT%TZ) JAVA_HOME=$JAVA_HOME ==="
+            cmake -S djmix-analysis/native -B djmix-analysis/build/host-native -DCMAKE_BUILD_TYPE=Release
+            echo "=== gradle installDist + buildHostAnalysis $(date -u +%FT%TZ) ==="
+            ./gradlew --console=plain :djmix-analysis:installDist :djmix-analysis:buildHostAnalysis
+            echo "=== host renderer $(date -u +%FT%TZ) ==="
+            bash tools/audition/build_host_renderer.sh "$GITHUB_WORKSPACE/out/renderer"
+          } >> out/build.log 2>&1
+          tail -30 out/build.log
+          test -x djmix-analysis/build/install/djmix-analysis/bin/djmix-analysis
+          test -f djmix-analysis/build/host-native/libbitchord_analysis.so
+          test -x out/renderer
+
+      - name: Surveys (reg 423 + holdout 132)
+        env:
+          JAVA_OPTS: "-Djava.library.path=${{ github.workspace }}/djmix-analysis/build/host-native -Xmx1500m"
+        run: |
+          set -uo pipefail
+          BIN="$PWD/djmix-analysis/build/install/djmix-analysis/bin/djmix-analysis"
+          "$BIN" --plan-survey --analysis-dir gate-data/reg/an-craft --pairs gate-data/reg/pairs.txt --mix-energy 55 --position-ms 0 > out/reg.jsonl 2> out/reg.err
+          s1=$?
+          "$BIN" --plan-survey --analysis-dir gate-data/holdout/an-craft --pairs gate-data/holdout/pairs.txt --mix-energy 55 --position-ms 0 > out/holdout.jsonl 2> out/holdout.err
+          s2=$?
+          want_reg=$(wc -l < gate-data/reg/pairs.txt); want_hold=$(wc -l < gate-data/holdout/pairs.txt)
+          got_reg=$(wc -l < out/reg.jsonl); got_hold=$(wc -l < out/holdout.jsonl)
+          echo "surveys rc=$s1/$s2 reg=$got_reg/$want_reg holdout=$got_hold/$want_hold"
+          printf 'ref\t%s\nsha\t%s\nhost\t%s\nsurvey_rc\t%s/%s\n' "${{ github.ref_name }}" "${{ github.sha }}" "$(hostname)" "$s1" "$s2" > out/meta.tsv
+          test "$s1" -eq 0 -a "$s2" -eq 0 -a "$got_reg" -eq "$want_reg" -a "$got_hold" -eq "$want_hold"
+
+      - name: Candidate 353e5228 build + surveys (off-target baseline)
+        env:
+          JAVA_OPTS: "-Djava.library.path=${{ github.workspace }}/djmix-analysis/build/host-native -Xmx1500m"
+        run: |
+          set -uo pipefail
+          CAND_SHA=353e5228033a1fcdcf70b3d753618c5671a266fd
+          git worktree add --detach "$GITHUB_WORKSPACE/../candidate-src" "$CAND_SHA" >> out/build.log 2>&1
+          cd "$GITHUB_WORKSPACE/../candidate-src"
+          ./gradlew --console=plain :djmix-analysis:installDist >> "$GITHUB_WORKSPACE/out/build.log" 2>&1
+          CBIN="$GITHUB_WORKSPACE/../candidate-src/djmix-analysis/build/install/djmix-analysis/bin/djmix-analysis"
+          cd "$GITHUB_WORKSPACE"
+          test -x "$CBIN"
+          "$CBIN" --plan-survey --analysis-dir gate-data/reg/an-craft --pairs gate-data/reg/pairs.txt --mix-energy 55 --position-ms 0 > out/cand-reg.jsonl 2> out/cand-reg.err
+          c1=$?
+          "$CBIN" --plan-survey --analysis-dir gate-data/holdout/an-craft --pairs gate-data/holdout/pairs.txt --mix-energy 55 --position-ms 0 > out/cand-holdout.jsonl 2> out/cand-holdout.err
+          c2=$?
+          echo "candidate surveys rc=$c1/$c2 reg=$(wc -l < out/cand-reg.jsonl) holdout=$(wc -l < out/cand-holdout.jsonl)"
+          test "$c1" -eq 0 -a "$c2" -eq 0
+
+      - name: Technique counts and first-row comparison
+        run: |
+          python3 - <<'PYEOF'
+          import json, collections
+          def load(p):
+              out={}
+              for line in open(p):
+                  line=line.strip()
+                  if line:
+                      o=json.loads(line); out[(o["out"],o["in"])]=o
+              return out
+          def first(o):
+              r=(o.get("rows") or [None])[0]
+              if not r: return None
+              return {k:r.get(k) for k in ("technique","recipe","exitMs","entryMs","overlapMs","total")}
+          def counts(d):
+              c=collections.Counter()
+              for o in d.values():
+                  f=first(o)
+                  if f: c[(f["technique"],f["recipe"])]+=1
+              return c
+          def compare(base,cand,label,lines):
+              diffs=[]; totald=[]; ov=[]
+              lines.append(f"[{label}] baseline={len(base)} candidate={len(cand)} common={len(set(base)&set(cand))} missing={sorted(set(base)-set(cand))} extra={sorted(set(cand)-set(base))}")
+              for k in sorted(set(base)&set(cand)):
+                  b,c=first(base[k]),first(cand[k])
+                  if b is None or c is None:
+                      if b!=c: diffs.append((k,b,c))
+                      continue
+                  if (b["technique"],b["recipe"],b["exitMs"],b["entryMs"])!=(c["technique"],c["recipe"],c["exitMs"],c["entryMs"]):
+                      diffs.append((k,b,c)); continue
+                  if b["total"]!=c["total"]:
+                      diffs.append((k,b,c))
+                      if isinstance(b["total"],(int,float)) and isinstance(c["total"],(int,float)):
+                          totald.append(abs(c["total"]-b["total"]))
+                  if b["overlapMs"]!=c["overlapMs"]: ov.append((k,b["overlapMs"],c["overlapMs"]))
+              lines.append(f"[{label}] first-row diffs: {len(diffs)}")
+              for k,b,c in diffs:
+                  lines.append(f"  DIFF {k[0]}--{k[1]}:\n    base: {b}\n    cand: {c}")
+              lines.append(f"[{label}] total-only float deltas: {len(totald)} max={max(totald) if totald else 0:.6g}")
+              lines.append(f"[{label}] overlapMs diffs (same core): {len(ov)}")
+              for k,b,c in ov: lines.append(f"  OVERLAP {k[0]}--{k[1]}: base={b} cand={c}")
+              return diffs
+          reg=load("out/reg.jsonl"); hold=load("out/holdout.jsonl")
+          sb=load("gate-data/baseline/s-b.jsonl")
+          r437=load("out/cand-reg.jsonl"); h437=load("out/cand-holdout.jsonl")
+          clines=[]
+          for label,cand,bases in [("reg",reg,[("s-b",sb),("353e5228",r437)]),("holdout",hold,[("353e5228",h437)])]:
+              cc=counts(cand)
+              clines.append(f"== {label} technique/recipe first-row counts (candidate n={sum(cc.values())}) ==")
+              keys=set(cc)
+              for _,b in bases: keys|=set(counts(b))
+              hdr="technique/recipe".ljust(42)+"candidate".rjust(10)+"".join(name.rjust(12) for name,_ in bases)
+              clines.append(hdr)
+              for k in sorted(keys):
+                  clines.append(f"{str(k[0])+'/'+str(k[1])}".ljust(42)+str(cc.get(k,0)).rjust(10)+"".join(str(counts(b).get(k,0)).rjust(12) for _,b in bases))
+          open("out/counts.txt","w").write("\n".join(clines)+"\n")
+          flines=[]
+          compare(sb,reg,"reg vs s-b",flines)
+          compare(r437,reg,"reg vs 353e5228",flines)
+          compare(h437,hold,"holdout vs 353e5228",flines)
+          open("out/first-row.txt","w").write("\n".join(flines)+"\n")
+          print("\n".join(clines)); print("\n".join(flines))
+          PYEOF
+
+      - name: Float FFT drift (double candidate vs float branch, same WAVs)
+        env:
+          JAVA_OPTS: "-Djava.library.path=${{ github.workspace }}/djmix-analysis/build/host-native -Xmx1500m"
+        run: |
+          set -uo pipefail
+          python3 -m pip install --quiet numpy
+          python3 - <<'PYEOF' > out/fft-drift.txt 2> out/fft-drift.err
+          import json, subprocess, sys
+          from pathlib import Path
+          sys.path.insert(0, "tools/craft-acceptance")
+          import fixtures
+          work = Path("out/fft-fixtures"); work.mkdir(parents=True, exist_ok=True)
+          fx = fixtures.generate_all(work)
+          jobs = []
+          e = fx["extractor_4min"]; jobs.append(("extractor_4min", e["base"], e["wav"]))
+          for name in ("key_clash", "groove_clash", "vocal_clash", "loop_pair", "hook_build_drop"):
+              f = fx[name]
+              jobs.append((f["out_id"], f["out_base"], f["out_wav"]))
+              jobs.append((f["in_id"], f["in_base"], f["in_wav"]))
+          ours = "djmix-analysis/build/install/djmix-analysis/bin/djmix-analysis"
+          cand = "../candidate-src/djmix-analysis/build/install/djmix-analysis/bin/djmix-analysis"
+          def extract(binpath, base, wav, tag):
+              outj = Path(f"out/fft-{tag}.json")
+              r = subprocess.run([binpath, "--add-craft", "--analysis", str(base), "--wav", str(wav), "--out", str(outj)], capture_output=True, text=True, timeout=600)
+              if r.returncode != 0:
+                  raise SystemExit(f"add-craft failed {binpath} {base}: {r.stdout} {r.stderr}")
+              return json.loads(outj.read_text())["craft"]
+          LISTF = ["barStartMs","subDb","lowMidDb","midDb","highDb","rmsDb","onsetRate","vocal","payoff","hats16"]
+          SCALF = ["phraseConfidence","coreRmsDb","swing","percussive"]
+          for tid, base, wav in jobs:
+              a = extract(cand, base, wav, tid+"-cand")   # double (353e5228)
+              b = extract(ours, base, wav, tid+"-ours")  # float (this branch)
+              print(f"== {tid} (bars cand={len(a['barStartMs'])} ours={len(b['barStartMs'])} phrase {a['phraseOffset']}/{a['phraseOffset8']} -> {b['phraseOffset']}/{b['phraseOffset8']})")
+              for f in LISTF:
+                  va, vb = a.get(f) or [], b.get(f) or []
+                  if len(va) != len(vb):
+                      print(f"  {f}: LENGTH DIFF cand={len(va)} ours={len(vb)}"); continue
+                  diffs = [abs(float(x)-float(y)) for x, y in zip(va, vb)]
+                  print(f"  {f}: n={len(va)} differing={sum(1 for d in diffs if d>0)} max|d|={max(diffs) if diffs else 0}")
+              for f in SCALF:
+                  print(f"  {f}: cand={a.get(f)} ours={b.get(f)}")
+              pa = [(x["bar"], x["kind"]) for x in a.get("payoffs") or []]
+              pb = [(x["bar"], x["kind"]) for x in b.get("payoffs") or []]
+              print(f"  payoffs identical(bar,kind): {pa==pb} cand={a.get('payoffs')} ours={b.get('payoffs')}")
+              la = [(x["startBar"], x["bars"]) for x in a.get("loops") or []]
+              lb = [(x["startBar"], x["bars"]) for x in b.get("loops") or []]
+              print(f"  loops identical(startBar,bars): {la==lb} cand={a.get('loops')} ours={b.get('loops')}")
+          PYEOF
+          cat out/fft-drift.txt
+
+      - name: Strict regression (survey gates; render_safety BLOCKED - no WAVs on Actions)
+        run: |
+          set -uo pipefail
+          echo "BLOCKED_NO_WAV: 7 morning renders, verify_pcm_independent.py and render_safety need private song WAVs; not run, not passed."
+          ec=0
+          python3 tools/automix-regression/run_regression.py --strict \
+            --baseline gate-data/baseline/s-b.jsonl \
+            --candidate out/reg.jsonl \
+            --holdout-survey out/holdout.jsonl \
+            --out-json out/strict.json --out-md out/strict.md > out/strict.out 2> out/strict.err || ec=$?
+          echo "$ec" > out/strict-exit.txt
+          cat out/strict.out
+
+      - name: Upload gate results (no audio)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-craft-accept-fixes-results
+          retention-days: 30
+          path: |
+            out/strict.json
+            out/strict.md
+            out/strict.out
+            out/strict.err
+            out/strict-exit.txt
+            out/reg.jsonl
+            out/holdout.jsonl
+            out/cand-reg.jsonl
+            out/cand-holdout.jsonl
+            out/cand-reg.err
+            out/cand-holdout.err
+            out/fft-drift.txt
+            out/fft-drift.err
+            out/reg.err
+            out/holdout.err
+            out/counts.txt
+            out/first-row.txt
+            out/build.log
+            out/meta.tsv
+
+      - name: Verdict
+        if: always()
+        run: |
+          test -f out/strict-exit.txt || { echo "strict did not run (build/survey failed)"; exit 1; }
+          ec=$(cat out/strict-exit.txt)
+          echo "strict_exit=$ec (survey gates only; render_safety BLOCKED_NO_WAV)"
+          test "$ec" = "0"
