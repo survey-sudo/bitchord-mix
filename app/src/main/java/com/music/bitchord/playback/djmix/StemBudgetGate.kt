@@ -8,7 +8,7 @@ import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import kotlin.math.roundToLong
 
 /** Main-thread-owned playback identity/position snapshot for background stem admission. */
-internal data class PlaybackStemSnapshot(
+data class PlaybackStemSnapshot(
     val trackId: String?,
     val positionMs: Long?,
 )
