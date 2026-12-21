@@ -11,6 +11,7 @@ internal data class AudioPresentation(
     val sourceFrames: Long,
     val incomingFrames: Long,
     val wallNanos: Long,
+    val queuedFrames: Long,
 )
 
 /**
@@ -46,9 +47,15 @@ internal object ShownPositionClock {
         if (!playing) return snapshot
         val elapsedNs = nowNanos - snapshot.wallNanos
         if (elapsedNs <= 0L) return snapshot
-        val deltaFrames = elapsedNs * FRAMES_PER_MS / 1_000_000L
+        // The writer normally samples at least once per block. A stall, a paused
+        // device or an empty queue gives no evidence of continued playback.
+        val horizon = minOf(snapshot.queuedFrames, OutputBuffering.BLOCK_FRAMES.toLong())
+        val maxNs = horizon * 1_000_000L / FRAMES_PER_MS
+        val deltaFrames = if (elapsedNs >= maxNs) horizon else elapsedNs * FRAMES_PER_MS / 1_000_000L
         if (deltaFrames == 0L) return snapshot
         return snapshot.copy(
+            queuedFrames = snapshot.queuedFrames - deltaFrames,
+            wallNanos = nowNanos,
             headFrames = snapshot.headFrames + deltaFrames,
             sourceFrames = snapshot.sourceFrames + deltaFrames,
             incomingFrames = if (snapshot.incomingFrames >= 0L) snapshot.incomingFrames + deltaFrames else snapshot.incomingFrames,

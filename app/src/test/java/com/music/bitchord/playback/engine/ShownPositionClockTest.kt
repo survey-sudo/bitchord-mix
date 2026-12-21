@@ -48,7 +48,7 @@ class ShownPositionClockTest {
 
     private fun snapshotAt(wallMs: Long): AudioPresentation {
         val frames = heardMs(wallMs) * ShownPositionClock.FRAMES_PER_MS
-        return AudioPresentation(frames, frames, -1L, wallMs * 1_000_000L)
+        return AudioPresentation(frames, frames, -1L, wallMs * 1_000_000L, 960L)
     }
 
     private data class Run(val maxErrorMs: Long, val publishes: Int)
@@ -138,7 +138,7 @@ class ShownPositionClockTest {
 
     @Test
     fun extrapolateAdvancesOnlyWhilePlaying() {
-        val snapshot = AudioPresentation(48_000L, 48_000L, 24_000L, 1_000_000_000L)
+        val snapshot = AudioPresentation(48_000L, 48_000L, 24_000L, 1_000_000_000L, 960L)
         val advanced = ShownPositionClock.extrapolate(snapshot, snapshot.wallNanos + 10_000_000L, playing = true)
         assertEquals(48_000L + 480L, advanced.headFrames)
         assertEquals(48_000L + 480L, advanced.sourceFrames)
@@ -148,8 +148,19 @@ class ShownPositionClockTest {
     }
 
     @Test
+    fun stalledWriterCannotInventPlaybackBeyondOneBlockOrTheDeviceQueue() {
+        val sample = AudioPresentation(4800L, 9600L, 2400L, 0L, 48000L)
+        fun afterStall(frames: Long) = ShownPositionClock.extrapolate(
+            sample.copy(queuedFrames = frames), 400_000_000L, playing = true,
+        )
+        assertEquals(10080L, afterStall(48000L).sourceFrames)
+        assertEquals(2520L, afterStall(120L).incomingFrames)
+        assertEquals(4800L, afterStall(0L).headFrames)
+    }
+
+    @Test
     fun extrapolateKeepsAbsentIncomingAbsent() {
-        val snapshot = AudioPresentation(48_000L, 48_000L, -1L, 0L)
+        val snapshot = AudioPresentation(48_000L, 48_000L, -1L, 0L, 960L)
         val advanced = ShownPositionClock.extrapolate(snapshot, 10_000_000L, playing = true)
         assertEquals(-1L, advanced.incomingFrames)
     }
