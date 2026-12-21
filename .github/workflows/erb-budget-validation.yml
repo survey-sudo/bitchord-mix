@@ -2,8 +2,11 @@ name: ERB budget validation
 
 # Validation-only stress matrix for test/erb-budget:
 #   * erb-budget: 12 independent GitHub-hosted runners run the new robust gate.
-#   * erb-budget-before: 10 independent runners run the original 3b0eec62 test
-#     (unchanged native code) to record the pre-fix delta distribution.
+#   * sensitivity-constant: 10 runners per target (0.20/0.23/0.25/0.27 ms) with
+#     constant injected active work calibrated so the true 1024-frame delta lands
+#     at the target; logs the gate verdict and raw wall-clock p95.
+#   * sensitivity-tail: 10 runners with a tail-only regression (extra 0.15 ms on
+#     every 10th block, i.e. 10% of blocks, applied to all active replicates).
 on:
   push:
     branches: [test/erb-budget]
@@ -36,7 +39,29 @@ jobs:
               -o /tmp/erb_unmasker_budget_test
           /tmp/erb_unmasker_budget_test
 
-  erb-budget-before:
+  sensitivity-constant:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ["0.20", "0.23", "0.25", "0.27"]
+        run: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run constant-injection sensitivity sweep
+        run: |
+          set -euo pipefail
+          g++ -std=c++20 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -pthread -I native -I native/third_party \
+              native/loopmix/loop_mix_renderer.cpp \
+              native/loopmix/continuous_engine.cpp \
+              native/loopmix/erb_unmasker_budget_test.cpp \
+              -o /tmp/erb_unmasker_budget_test
+          set +e
+          /tmp/erb_unmasker_budget_test --target-ms ${{ matrix.target }} --skip-self-check
+          rc=$?
+          echo "gate exit code: $rc (target ${{ matrix.target }} ms, runner ${{ matrix.run }})"
+
+  sensitivity-tail:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -44,18 +69,15 @@ jobs:
         run: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     steps:
       - uses: actions/checkout@v4
-      - name: Build and run original 3b0eec62 ERB budget test
-        continue-on-error: true
+      - name: Build and run tail-only regression sensitivity sweep
         run: |
-          set -uo pipefail
-          g++ --version | head -1
-          OLD_SHA=3b0eec627141a99674f49d404b7d2ad914577a93
-          git fetch --depth=1 origin "$OLD_SHA"
-          git show "$OLD_SHA":native/loopmix/erb_unmasker_budget_test.cpp > /tmp/erb_unmasker_budget_test_old.cpp
+          set -euo pipefail
           g++ -std=c++20 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -pthread -I native -I native/third_party \
               native/loopmix/loop_mix_renderer.cpp \
               native/loopmix/continuous_engine.cpp \
-              /tmp/erb_unmasker_budget_test_old.cpp \
-              -o /tmp/erb_unmasker_budget_test_old
-          /tmp/erb_unmasker_budget_test_old
-          echo "old-test exit code: $?"
+              native/loopmix/erb_unmasker_budget_test.cpp \
+              -o /tmp/erb_unmasker_budget_test
+          set +e
+          /tmp/erb_unmasker_budget_test --tail-ms 0.15 --tail-every 10 --skip-self-check
+          rc=$?
+          echo "gate exit code: $rc (tail +0.15 ms every 10 blocks, runner ${{ matrix.run }})"
