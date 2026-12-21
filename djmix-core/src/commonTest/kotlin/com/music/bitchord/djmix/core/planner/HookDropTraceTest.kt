@@ -161,6 +161,73 @@ class HookDropTraceTest {
         assertTrue(trace.hookDrop.summary().contains("scored:verifier=1"), trace.hookDrop.summary())
     }
 
+    @Test fun tracedAndUntracedGenerationAgree() {
+        fun ids(trace: PlanTrace?): List<String> {
+            val request = PlannerRequest(1, hookOut(features()), hookIn(features()),
+                djLevel = DjLevel.FESTIVAL, positionMs = 20_000)
+            return ClubEnginePlanner.generateCandidates(request, BuiltInRecipeCatalog.entries, trace)
+                .candidates.map { it.planId }
+        }
+        assertEquals(ids(null), ids(PlanTrace()))
+    }
+
+    @Test fun tracedAndUntracedCraftOrderAgree() {
+        val longBlend = entry("phrase-blend", total = .966, overlapMs = 70_000,
+            parts = mapOf("defaultLongBlend" to 1.0))
+        val scenarios = listOf(
+            listOf(married("married-8-8", 8, 8, total = .571), hookEntry("hook", total = .5)),
+            listOf(entry("blend", total = .9), hookEntry("hook", total = .5)),
+            listOf(entry("muffle-in", total = .99, technique = DjTechnique.MUFFLE_FILTER_OPEN),
+                married("married-8-8", 8, 8, total = .571), hookEntry("hook", total = .5)),
+            listOf(married("married-8-8", 8, 8, total = .571),
+                hookEntry("hook", total = .5, parts = mapOf("dualVocalCost" to 1.0))),
+            listOf(longBlend, married("married-8-8", 8, 8, total = .571, overlapMs = 40_000),
+                hookEntry("hook", total = Double.NaN)),
+            listOf(married("married-8-8", 8, 8, total = .571),
+                hookEntry("hook", total = .5, parts = mapOf("simulatedEnergyCost" to Double.NaN))),
+        )
+        for (entries in scenarios) {
+            val untraced = MaestroJointRanker.craftOrder(request(), entries, null, null).map { it.first.planId }
+            val traced = MaestroJointRanker.craftOrder(request(), entries, null, PlanTrace()).map { it.first.planId }
+            assertEquals(untraced, traced)
+        }
+    }
+
+    @Test fun nanValuesRejectWithTheirRealGateCodes() {
+        // A NaN total never satisfies the collapse clause's >= comparison, so the hook is rejected
+        // for collapsing the clean long blend — not by a fallthrough "filtered" code.
+        val longBlend = entry("phrase-blend", total = .966, overlapMs = 70_000,
+            parts = mapOf("defaultLongBlend" to 1.0))
+        val trace = PlanTrace()
+        val ordered = MaestroJointRanker.craftOrder(request(),
+            listOf(longBlend, married("married-8-8", 8, 8, total = .571, overlapMs = 40_000),
+                hookEntry("hook", total = Double.NaN)), null, trace)
+        assertTrue(ordered.none { it.first.choreography?.craft?.move == CraftMove.HOOK_BUILD_DROP })
+        assertEquals("dropped:collapse-long-blend", trace.hookDrop.rank)
+
+        val energyTrace = PlanTrace()
+        MaestroJointRanker.craftOrder(request(),
+            listOf(married("married-8-8", 8, 8, total = .571),
+                hookEntry("hook", total = .5, parts = mapOf("simulatedEnergyCost" to Double.NaN))), null, energyTrace)
+        assertEquals("dropped:energy-cost", energyTrace.hookDrop.rank)
+    }
+
+    @Test fun surveyTraceIsPopulatedThroughExplain() {
+        val request = PlannerRequest(1, hookOut(features()), hookIn(features()),
+            djLevel = DjLevel.FESTIVAL, positionMs = 20_000)
+        val result = PlanSurvey.explain(request)
+        assertTrue(result.trace.contains("hook=stage=generated"), result.trace)
+    }
+
+    @Test fun traceDetailKeepsThe800CharCap() {
+        val trace = PlanTrace()
+        trace.hookDrop.stage = "pairs"
+        repeat(60) { trace.hookDrop.hit("pair-code-$it") }
+        val detail = trace.detail(request())
+        assertEquals(800, detail.length)
+        assertTrue(detail.contains("hook=stage=pairs"), detail)
+    }
+
     // ---- fixtures (mirroring MarriedBlendTest / MaestroJointRankerTest) ----
 
     private fun craft(bars: Int, phraseOffset: Int): CraftFeaturesV1 {
@@ -210,8 +277,8 @@ class HookDropTraceTest {
         )
     }
 
-    private fun married(id: String, tease: Int, carry: Int, total: Double) =
-        entry(id, total = total,
+    private fun married(id: String, tease: Int, carry: Int, total: Double, overlapMs: Long = 32_000) =
+        entry(id, total = total, overlapMs = overlapMs,
             craft = CraftBlend(CraftMove.MARRIED, tease, carry),
             parts = mapOf("bothAudibleBars" to (tease + carry).toDouble(),
                 "beforeBars" to tease.toDouble(), "afterBars" to carry.toDouble(),
@@ -226,6 +293,7 @@ class HookDropTraceTest {
         craft: CraftBlend? = null,
         parts: Map<String, Double> = emptyMap(),
         technique: DjTechnique = DjTechnique.PHRASE_BLEND,
+        overlapMs: Long = 32_000,
     ): Pair<TransitionPlanV1, MaestroJointRanker.CandidateScore> {
         val allParts = mapOf(
             "simulatedEnergyCost" to 0.0, "dualVocalCost" to 0.0, "inLandsOnBar" to 1.0,
@@ -235,7 +303,7 @@ class HookDropTraceTest {
         val plan = TransitionPlanV1(
             planId = id, generation = 1, outTrackId = "a", inTrackId = "b", djLevel = DjLevel.CLUB,
             geometry = TransitionGeometry.STRAIGHT, frozenExitMs = 200_000, frozenEntryMs = 10_000,
-            swapDownbeatMs = 220_000, overlapDurationMs = 32_000, barDurationMs = 2_000,
+            swapDownbeatMs = 220_000, overlapDurationMs = overlapMs, barDurationMs = 2_000,
             recipeId = "S2", recipeName = "S2",
             choreography = Vc108Choreography(technique, beatMatched = true, craft = craft),
         )

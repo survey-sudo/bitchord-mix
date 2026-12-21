@@ -483,10 +483,6 @@ internal object MaestroJointRanker {
         }
         val floors = ranked.filter { it.first.isMarried }
         val best = ordinary.firstOrNull()
-        // Diagnostic only: the hook entries in this pool, collected solely so the outcome below can name them.
-        val hookEntries = if (trace == null) emptyList() else ranked.filter {
-            it.first.choreography?.craft?.move == CraftMove.HOOK_BUILD_DROP
-        }
         fun aligned(plan: TransitionPlanV1): Boolean {
             val lag = plan.acousticVerification?.metrics?.get("kickLagMs") ?: return false
             return abs(lag) <= if (plan.choreography?.outgoingLoopStartSec != null) 15.0 else 20.0
@@ -497,6 +493,8 @@ internal object MaestroJointRanker {
         val safe = cleanFloors.filter { aligned(it.first) }.let { preferLongerMarried(it, MARRIED_LENGTH_MARGIN) } +
             cleanFloors.filterNot { aligned(it.first) }.let { preferLongerMarried(it, MARRIED_LENGTH_MARGIN) }
         var hookDropCode: String? = null
+        // First hook rejection from the upgrades gate below, captured as that gate evaluates; used only if no hook is kept.
+        var firstHookRejection: String? = null
         val result: List<Pair<TransitionPlanV1, CandidateScore>> = if (safe.isEmpty()) {
             hookDropCode = "no-safe-floor"
             ordinary + floors
@@ -523,41 +521,43 @@ internal object MaestroJointRanker {
             // A craft move may collapse a clean long blend only when it is competitive with it.
             val cleanBest = best?.takeIf { isLongCleanBlend(it.first, it.second) }
             val scoreFloor = maxOf(replacement.second.total, best?.second?.total ?: Double.NEGATIVE_INFINITY)
-            val upgrades = ranked.filter { (plan, score) ->
+            // The upgrades gate as one stepwise evaluation in its original conjunct order: null exactly
+            // when the original predicate passes. Negated comparisons keep NaN semantics (a NaN total,
+            // part or rhythm position rejects as before), and each conjunct still runs only after the
+            // earlier ones pass, so the rhythm lookup keeps its short-circuit position.
+            fun upgradeRejection(plan: TransitionPlanV1, score: CandidateScore): String? {
                 val kind = plan.choreography?.craft?.move
-                kind != null && kind != CraftMove.MARRIED && (spaced || kind == CraftMove.CROSSING_FILTERS) &&
-                    (cleanBest == null || !collapsesLongBlend(plan, cleanBest.first) ||
-                        score.total >= scoreFloor - tolerance) &&
-                    score.parts["simulatedEnergyCost"] == 0.0 && score.parts["dualVocalCost"] == 0.0 &&
-                    score.parts["inLandsOnBar"] == 1.0 && plan.requiredStems.isEmpty() &&
-                    (fadeStartMs == null || plan.outgoingRhythmAt(plan.overlapDurationMs.toDouble()) <= fadeStartMs)
-            }.sortedByDescending { (plan, score) -> score.total + craftBonus(plan) }
-            // Diagnostic only: name the first upgrades-filter conjunct the leading hook entry failed.
-            if (hookEntries.isNotEmpty() &&
-                upgrades.none { it.first.choreography?.craft?.move == CraftMove.HOOK_BUILD_DROP }) {
-                val (plan, score) = hookEntries.first()
-                hookDropCode = when {
-                    !spaced -> "not-spaced"
-                    cleanBest != null && collapsesLongBlend(plan, cleanBest.first) &&
-                        score.total < scoreFloor - tolerance -> "collapse-long-blend"
-                    score.parts["simulatedEnergyCost"] != 0.0 -> "energy-cost"
-                    score.parts["dualVocalCost"] != 0.0 -> "vocal-cost"
-                    score.parts["inLandsOnBar"] != 1.0 -> "not-on-bar"
-                    plan.requiredStems.isNotEmpty() -> "stems"
-                    fadeStartMs != null &&
-                        plan.outgoingRhythmAt(plan.overlapDurationMs.toDouble()) > fadeStartMs -> "fade"
-                    else -> "filtered"
-                }
+                if (kind == null || kind == CraftMove.MARRIED) return "not-upgrade"
+                if (!(spaced || kind == CraftMove.CROSSING_FILTERS)) return "not-spaced"
+                if (!(cleanBest == null || !collapsesLongBlend(plan, cleanBest.first) ||
+                        score.total >= scoreFloor - tolerance)) return "collapse-long-blend"
+                if (!(score.parts["simulatedEnergyCost"] == 0.0)) return "energy-cost"
+                if (!(score.parts["dualVocalCost"] == 0.0)) return "vocal-cost"
+                if (!(score.parts["inLandsOnBar"] == 1.0)) return "not-on-bar"
+                if (plan.requiredStems.isNotEmpty()) return "stems"
+                if (!(fadeStartMs == null ||
+                        plan.outgoingRhythmAt(plan.overlapDurationMs.toDouble()) <= fadeStartMs)) return "fade"
+                return null
             }
+            val upgrades = ranked.filter { (plan, score) ->
+                val rejection = upgradeRejection(plan, score)
+                if (rejection != null && trace != null && firstHookRejection == null &&
+                    plan.choreography?.craft?.move == CraftMove.HOOK_BUILD_DROP) {
+                    firstHookRejection = rejection
+                }
+                rejection == null
+            }.sortedByDescending { (plan, score) -> score.total + craftBonus(plan) }
             upgrades.sortedByDescending { aligned(it.first) } + earned + safe +
                 ordinary.filter { it !in earned } + floors.filter { it !in safe }
         }
-        if (trace != null && hookEntries.isNotEmpty()) {
+        if (trace != null && ranked.indexOfFirst {
+                it.first.choreography?.craft?.move == CraftMove.HOOK_BUILD_DROP
+            } >= 0) {
             val keptIndex = result.indexOfFirst {
                 it.first.choreography?.craft?.move == CraftMove.HOOK_BUILD_DROP
             }
             trace.hookDrop.rank = if (keptIndex >= 0) "kept@$keptIndex"
-                else "dropped:${hookDropCode ?: "filtered"}"
+                else "dropped:${hookDropCode ?: firstHookRejection ?: "filtered"}"
         }
         return result
     }

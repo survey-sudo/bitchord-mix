@@ -467,15 +467,8 @@ internal object ClubEnginePlanner {
             why.hookDrop.hit(if (sweepRecipe == null) "no-sweep-recipe" else "sweep-mode-refused")
             emptyList()
         }
-        // A hook plan the guard drops leaves its refusal code on the trace; the guard itself is unchanged.
-        val guardedMarried = married.mapNotNull { plan ->
-            val guarded = ForbiddenFxGuard.guardPlan(request, plan)
-            if (guarded == null && plan.choreography?.craft?.move == CraftMove.HOOK_BUILD_DROP) {
-                why.hookDrop.hit("guard:" + (ForbiddenFxGuard.planRefusal(request, plan)?.substringBefore(':')
-                    ?: "unknown"))
-            }
-            guarded
-        }
+        // The guard records a dropped hook plan's own refusal code on the trace (see guardPlan).
+        val guardedMarried = married.mapNotNull { ForbiddenFxGuard.guardPlan(request, it, why) }
         val guardedCreative = (naturalFades + sweeps + existing).mapNotNull { ForbiddenFxGuard.guardPlan(request, it) } +
             guardedMarried
         val guardedStructural = structural.mapNotNull { ForbiddenFxGuard.guardPlan(request, it) }

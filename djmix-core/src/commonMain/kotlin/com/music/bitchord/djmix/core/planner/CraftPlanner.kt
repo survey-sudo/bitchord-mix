@@ -22,9 +22,12 @@ internal object CraftPlanner {
             hook?.hit("no-craft-in")
             return emptyList()
         }
-        if (gap > .10 || minOf(a.percussive, b.percussive) < .30f) {
-            if (gap > .10) hook?.hit("gap")
-            if (minOf(a.percussive, b.percussive) < .30f) hook?.hit("percussive")
+        if (gap > .10) {
+            hook?.hit("gap")
+            return emptyList()
+        }
+        if (minOf(a.percussive, b.percussive) < .30f) {
+            hook?.hit("percussive")
             return emptyList()
         }
         val keys = LayeringHarmony.forPair(request)
@@ -35,13 +38,19 @@ internal object CraftPlanner {
                 hook?.hit("out-loops-empty")
                 return@buildList
             }
-            if (compatible && gap <= MarriedTiming.TIGHT_GAP && b.percussive >= .45f) {
+            // The hook offer as one stepwise evaluation in its original conjunct order (negated
+            // comparisons, so a NaN gap/percussive rejects exactly as the original predicate did).
+            val hookRejection = when {
+                !compatible -> "keys"
+                !(gap <= MarriedTiming.TIGHT_GAP) -> "tight-gap"
+                !(b.percussive >= .45f) -> "in-percussive"
+                else -> null
+            }
+            if (hookRejection == null) {
                 hook?.stage = "offered"
                 add(CraftBlend(CraftMove.HOOK_BUILD_DROP, 8, 0))
             } else {
-                if (!compatible) hook?.hit("keys")
-                if (gap > MarriedTiming.TIGHT_GAP) hook?.hit("tight-gap")
-                if (b.percussive < .45f) hook?.hit("in-percussive")
+                hook?.hit(hookRejection)
             }
             add(CraftBlend(CraftMove.PHRASE_LOOP_CARRY, 8, 4))
         }
@@ -83,19 +92,21 @@ internal object CraftPlanner {
         val payoff = b.payoffs.firstOrNull { it.bar == i }
         return when (move) {
             CraftMove.HOOK_BUILD_DROP -> {
-                val ok = payoff?.kind == PayoffKind.DROP && payoff.score >= ForbiddenFxGuard.REAL_DROP_MIN_SCORE &&
-                    payoff.buildTension >= .5f && payoff.subRiseDb >= 5.6f
+                // One stepwise evaluation in the original conjunct order; negated comparisons keep
+                // NaN scores/tensions/rises rejecting exactly as the original predicate did.
+                val rejection = when {
+                    payoff == null -> "landing-missing"
+                    payoff?.kind != PayoffKind.DROP -> "landing-kind"
+                    !((payoff?.score ?: 0f) >= ForbiddenFxGuard.REAL_DROP_MIN_SCORE) -> "landing-score"
+                    !((payoff?.buildTension ?: 0f) >= .5f) -> "landing-tension"
+                    !((payoff?.subRiseDb ?: 0f) >= 5.6f) -> "landing-subrise"
+                    else -> null
+                }
                 if (trace != null) {
                     payoff?.takeIf { it.kind == PayoffKind.DROP }?.let { trace.hookDrop.noteDrop(it.score) }
-                    if (!ok) trace.hookDrop.hit(when {
-                        payoff == null -> "landing-missing"
-                        payoff?.kind != PayoffKind.DROP -> "landing-kind"
-                        (payoff?.score ?: 0f) < ForbiddenFxGuard.REAL_DROP_MIN_SCORE -> "landing-score"
-                        (payoff?.buildTension ?: 0f) < .5f -> "landing-tension"
-                        else -> "landing-subrise"
-                    })
+                    if (rejection != null) trace.hookDrop.hit(rejection)
                 }
-                ok
+                rejection == null
             }
             CraftMove.PHRASE_LOOP_CARRY -> (i - 8 until i).all { (b.vocal.getOrNull(it) ?: 1f) < .45f } &&
                 (payoff?.kind == PayoffKind.CHORUS_PAYOFF || track.structure.sections.any {

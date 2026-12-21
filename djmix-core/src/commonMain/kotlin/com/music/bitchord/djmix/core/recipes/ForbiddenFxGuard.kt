@@ -19,6 +19,7 @@ import com.music.bitchord.djmix.core.contracts.TransitionScriptV1
 import com.music.bitchord.djmix.core.contracts.Vc108Choreography
 import com.music.bitchord.djmix.core.contracts.Vc108FilterMode
 import com.music.bitchord.djmix.core.planner.MusicalEventAlignment
+import com.music.bitchord.djmix.core.planner.PlanTrace
 import com.music.bitchord.djmix.core.planner.PlannerRequest
 import com.music.bitchord.djmix.core.planner.RecipeCatalogEntry
 import com.music.bitchord.djmix.core.planner.TrackSignalOps
@@ -594,8 +595,15 @@ object ForbiddenFxGuard {
         DjTechnique.LOOP_EXTEND_RIDE, DjTechnique.STAGGERED_STEM_SHUFFLE,
     )
 
-    fun guardPlan(request: PlannerRequest, plan: TransitionPlanV1): TransitionPlanV1? {
-        if (planRefusal(request, plan) != null) return null
+    fun guardPlan(request: PlannerRequest, plan: TransitionPlanV1, trace: PlanTrace? = null): TransitionPlanV1? {
+        val refusal = planRefusal(request, plan)
+        if (refusal != null) {
+            // Diagnostic only: the refusal just computed here is the code the hook trace records.
+            if (trace != null && plan.choreography?.craft?.move == CraftMove.HOOK_BUILD_DROP) {
+                trace.hookDrop.hit("guard:" + refusal.substringBefore(':'))
+            }
+            return null
+        }
         val move = plan.choreography
         val technique = move?.technique
         var params = plan.recipeParams
