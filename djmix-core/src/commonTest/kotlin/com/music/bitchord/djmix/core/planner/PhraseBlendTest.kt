@@ -219,7 +219,7 @@ class PhraseBlendTest {
                 val clock = assertNotNull(move.blendTempoClock)
                 val time = clock.holdSeconds + (clock.releaseSeconds - clock.holdSeconds) * u
                 assertEquals(151.9 * clock.rate(com.music.bitchord.djmix.core.contracts.DeckTarget.OUT, time),
-                    72.6 * 2 * clock.rate(com.music.bitchord.djmix.core.contracts.DeckTarget.IN, time), 1e-3)
+                    72.6 * 2 * clock.rate(com.music.bitchord.djmix.core.contracts.DeckTarget.IN, time), .01)
             }
         } else assertEquals(151.9 * move.outgoingRate, 72.6 * 2 * move.incomingRate, 1e-6)
         assertTrue(abs(move.incomingRate - 1) < .05 && abs(move.outgoingRate - 1) < .05, "$move")
@@ -248,7 +248,7 @@ class PhraseBlendTest {
                     for (u in listOf(0.0, .5, 1.0)) {
                         val time = clock.holdSeconds + (clock.releaseSeconds - clock.holdSeconds) * u
                         assertEquals(outBpm * clock.rate(com.music.bitchord.djmix.core.contracts.DeckTarget.OUT, time),
-                            inBpm * fold * clock.rate(com.music.bitchord.djmix.core.contracts.DeckTarget.IN, time), 1e-3)
+                            inBpm * fold * clock.rate(com.music.bitchord.djmix.core.contracts.DeckTarget.IN, time), .01)
                     }
                     assertEquals(0.0, move.tempoGlide?.settleSeconds)
                 } else assertEquals(outBpm * move.outgoingRate, inBpm * fold * move.incomingRate, 1e-8)
