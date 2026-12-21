@@ -80,8 +80,9 @@ object CraftFeatureExtractor {
 
         /** Persisted form for [com.music.bitchord.djmix.core.contracts.TrackAnalysisV3.craftBandFrames]. */
         fun toV3(): CraftBandFramesV3 = CraftBandFramesV3(
-            frameSize = size, bands = BANDS, ms = ms.toList(), ssq = ssq.toList(), flux = flux.toList(),
-            grooveEnv = grooveEnv?.toList() ?: emptyList(),
+            frameSize = size, bands = BANDS,
+            msB64 = ms.toB64Le(), ssqB64 = ssq.toB64Le(), fluxB64 = flux.toB64Le(),
+            grooveEnvB64 = grooveEnv?.toB64Le() ?: "",
         )
     }
 
@@ -776,8 +777,80 @@ object CraftFeatureExtractor {
     }
 }
 
-/** In-memory frames from their persisted form; shape is re-validated by `BandFrames.matches` at extract time. */
-fun CraftBandFramesV3.toBandFrames(): CraftFeatureExtractor.BandFrames = CraftFeatureExtractor.BandFrames(
-    size = frameSize, ms = ms.toFloatArray(), ssq = ssq.toFloatArray(), flux = flux.toFloatArray(),
-    grooveEnv = grooveEnv.takeIf { it.isNotEmpty() }?.toFloatArray(),
-)
+/**
+ * In-memory frames from their persisted form. Throws [IllegalArgumentException] on malformed input
+ * (bad base64, misaligned or inconsistent series lengths); callers that read stored rows fall back
+ * to recomputing the identical frames. Shape is re-validated by `BandFrames.matches` at extract time.
+ */
+fun CraftBandFramesV3.toBandFrames(): CraftFeatureExtractor.BandFrames {
+    require(frameSize > 0 && bands > 0) { "craftBandFrames: frameSize/bands must be positive" }
+    val ms = msB64.fromB64Le("msB64")
+    val ssq = ssqB64.fromB64Le("ssqB64")
+    val flux = fluxB64.fromB64Le("fluxB64")
+    require(ms.isNotEmpty() && ms.size % bands == 0) { "craftBandFrames: ms length ${ms.size} is not a frame multiple of bands $bands" }
+    val count = ms.size / bands
+    require(ssq.size == count && flux.size == count) { "craftBandFrames: ssq/flux lengths ${ssq.size}/${flux.size} != frames $count" }
+    return CraftFeatureExtractor.BandFrames(
+        size = frameSize, ms = ms, ssq = ssq, flux = flux,
+        grooveEnv = grooveEnvB64.takeIf { it.isNotEmpty() }?.fromB64Le("grooveEnvB64"),
+    )
+}
+
+private val B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+private fun FloatArray.toB64Le(): String {
+    val bytes = ByteArray(size * 4)
+    for (i in indices) {
+        val bits = this[i].toBits()
+        bytes[i * 4] = bits.toByte()
+        bytes[i * 4 + 1] = (bits ushr 8).toByte()
+        bytes[i * 4 + 2] = (bits ushr 16).toByte()
+        bytes[i * 4 + 3] = (bits ushr 24).toByte()
+    }
+    val out = StringBuilder((bytes.size + 2) / 3 * 4)
+    var i = 0
+    while (i < bytes.size) {
+        val b0 = bytes[i].toInt() and 0xFF
+        val b1 = if (i + 1 < bytes.size) bytes[i + 1].toInt() and 0xFF else 0
+        val b2 = if (i + 2 < bytes.size) bytes[i + 2].toInt() and 0xFF else 0
+        out.append(B64_ALPHABET[b0 ushr 2])
+        out.append(B64_ALPHABET[((b0 and 0x3) shl 4) or (b1 ushr 4)])
+        out.append(if (i + 1 < bytes.size) B64_ALPHABET[((b1 and 0xF) shl 2) or (b2 ushr 6)] else '=')
+        out.append(if (i + 2 < bytes.size) B64_ALPHABET[b2 and 0x3F] else '=')
+        i += 3
+    }
+    return out.toString()
+}
+
+private fun String.fromB64Le(what: String): FloatArray {
+    require(length % 4 == 0) { "craftBandFrames: $what base64 length $length is not a multiple of 4" }
+    val table = IntArray(128) { -1 }
+    for ((index, ch) in B64_ALPHABET.withIndex()) table[ch.code] = index
+    val groups = length / 4
+    val bytes = ByteArray(groups * 3)
+    var o = 0
+    for (g in 0 until groups) {
+        val c = intArrayOf(
+            table.getOrElse(this[g * 4].code) { -1 },
+            table.getOrElse(this[g * 4 + 1].code) { -1 },
+            if (this[g * 4 + 2] == '=') -2 else table.getOrElse(this[g * 4 + 2].code) { -1 },
+            if (this[g * 4 + 3] == '=') -2 else table.getOrElse(this[g * 4 + 3].code) { -1 },
+        )
+        require(c[0] >= 0 && c[1] >= 0 && c[2] != -1 && c[3] != -1) { "craftBandFrames: $what is not valid base64" }
+        require(c[2] != -2 || c[3] == -2) { "craftBandFrames: $what has bad padding" }
+        bytes[o++] = ((c[0] shl 2) or (c[1] ushr 4)).toByte()
+        if (c[2] >= 0) bytes[o++] = (((c[1] and 0xF) shl 4) or (c[2] ushr 2)).toByte()
+        if (c[3] >= 0) bytes[o++] = (((c[2] and 0x3) shl 6) or c[3]).toByte()
+    }
+    val decoded = bytes.copyOf(o)
+    require(decoded.size % 4 == 0) { "craftBandFrames: $what decoded to ${decoded.size} bytes, not a multiple of 4" }
+    val out = FloatArray(decoded.size / 4)
+    for (i in out.indices) {
+        val bits = (decoded[i * 4].toInt() and 0xFF) or
+            ((decoded[i * 4 + 1].toInt() and 0xFF) shl 8) or
+            ((decoded[i * 4 + 2].toInt() and 0xFF) shl 16) or
+            ((decoded[i * 4 + 3].toInt() and 0xFF) shl 24)
+        out[i] = Float.fromBits(bits)
+    }
+    return out
+}

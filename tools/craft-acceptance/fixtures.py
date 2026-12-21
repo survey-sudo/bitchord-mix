@@ -611,11 +611,11 @@ _CRAFT_EDGES = [20.0, 60.0, 100.0, 150.0, 220.0, 320.0, 500.0, 700.0, 1000.0, 14
 _MODEL_RATE = 22_050
 
 
-def _f32_json_values(arr: np.ndarray) -> List[float]:
-    """Float32 values as JSON numbers with 9 significant digits (round-trips float32 exactly)."""
-    return [float(np.format_float_positional(np.float32(v), precision=9, unique=False,
-                                              fractional=False, trim="k"))
-            for v in arr.ravel()]
+def _f32_b64(arr: np.ndarray) -> str:
+    """Float32 little-endian bytes as base64 (mirrors CraftBandFramesV3 storage)."""
+    import base64
+
+    return base64.b64encode(np.ascontiguousarray(arr, dtype="<f4").tobytes()).decode("ascii")
 
 
 def _craft_band_frames(mono: np.ndarray) -> Dict[str, Any]:
@@ -663,8 +663,8 @@ def _craft_band_frames(mono: np.ndarray) -> Dict[str, Any]:
     acc = (y[:blocks * block].reshape(blocks, block).astype(np.float64) ** 2).sum(axis=1)
     env = np.sqrt(acc / block).astype(np.float32)
     return {"frameSize": n, "bands": bands,
-            "ms": _f32_json_values(ms32), "ssq": _f32_json_values(ssq),
-            "flux": _f32_json_values(flux.astype(np.float32)), "grooveEnv": _f32_json_values(env)}
+            "msB64": _f32_b64(ms32), "ssqB64": _f32_b64(ssq),
+            "fluxB64": _f32_b64(flux.astype(np.float32)), "grooveEnvB64": _f32_b64(env)}
 
 
 def _fft_resample_stereo(stereo: np.ndarray, to_rate: int) -> np.ndarray:

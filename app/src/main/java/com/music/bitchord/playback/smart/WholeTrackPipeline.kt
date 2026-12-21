@@ -1220,7 +1220,7 @@ internal class WholeTrackPipeline(
             lyricSpans = perception?.lyricSpans.orEmpty(),
             breathPocketsMs = perception?.breathPockets.orEmpty(),
             craft = perception?.craft,
-            craftBandFrames = perception?.features?.craftFrames,
+            // Frames stay in memory only on the phone (consumed by CraftMeasure above); never persisted.
         )
         if (structureMap != null) {
             val enriched = SongMapEnrichment.enrich(structureMap, analysis)

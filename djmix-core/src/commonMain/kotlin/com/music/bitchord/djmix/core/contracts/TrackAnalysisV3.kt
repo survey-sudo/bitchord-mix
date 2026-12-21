@@ -224,15 +224,20 @@ data class TrackAnalysisV3(
         get() = analysisLevel != AnalysisLevel.NONE && bpm > 0.0 && beatsMs.isNotEmpty()
 }
 
-/** Persisted [TrackAnalysisV3.craftBandFrames]: frame-major fine-band mean squares plus per-frame series. */
+/**
+ * Persisted [TrackAnalysisV3.craftBandFrames]: the extractor's per-frame float32 series as base64
+ * little-endian bytes (frame-major fine-band mean squares, sum of squares, flux, groove envelope).
+ * Binary-in-string keeps rows compact (~0.74 MB per 4-minute track vs ~2 MB as JSON float lists)
+ * and decodes bit-for-bit to the computed floats.
+ */
 @Serializable
 data class CraftBandFramesV3(
     val frameSize: Int,
     val bands: Int,
-    /** Mean-square contribution per fine band, `[frame][band]` flattened frame-major. */
-    val ms: List<Float>,
-    val ssq: List<Float>,
-    val flux: List<Float>,
-    /** Third-difference groove envelope per block; empty when the provider did not compute it. */
-    val grooveEnv: List<Float> = emptyList(),
+    /** Base64 little-endian float32, `[frame][band]` flattened frame-major. */
+    val msB64: String,
+    val ssqB64: String,
+    val fluxB64: String,
+    /** Base64 little-endian float32 groove envelope per block; empty when not computed. */
+    val grooveEnvB64: String = "",
 )

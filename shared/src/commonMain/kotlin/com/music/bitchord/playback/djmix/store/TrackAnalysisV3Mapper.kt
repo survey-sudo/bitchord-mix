@@ -337,7 +337,7 @@ object TrackAnalysisV3Mapper {
                 if (it.isFinite() || provenance.boundedHeadTail && it.isNaN()) it else -70f
             },
             craft = v3.craft,
-            craftBandFrames = v3.craftBandFrames?.toBandFrames(),
+            craftBandFrames = v3.craftBandFrames?.let { runCatching { it.toBandFrames() }.getOrNull() },
         )
     }
 

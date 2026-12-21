@@ -64,8 +64,20 @@ class CraftFeatureExtractorTest {
         val song = List(32) { bar -> Bar(chord = bar / 4, kick = if (bar >= 16) .6 else .1, hats = .2) }
         val pcm = render(song)
         val computed = assertNotNull(extract(pcm))
-        val stored = CraftFeatureExtractor.computeBandFrames(pcm, rate).toV3().toBandFrames()
+        val frames = CraftFeatureExtractor.computeBandFrames(pcm, rate)
+        val stored = frames.toV3().toBandFrames()
+        assertTrue(frames.ms.contentEquals(stored.ms))
+        assertTrue(frames.ssq.contentEquals(stored.ssq))
+        assertTrue(frames.flux.contentEquals(stored.flux))
         assertEquals(computed, assertNotNull(extract(pcm, frames = stored)))
+    }
+
+    @Test
+    fun malformedStoredFramesRejected() {
+        val bad = com.music.bitchord.djmix.core.contracts.CraftBandFramesV3(
+            frameSize = 1024, bands = 17, msB64 = "!!!not-base64!!!", ssqB64 = "", fluxB64 = "",
+        )
+        kotlin.test.assertFailsWith<IllegalArgumentException> { bad.toBandFrames() }
     }
 
     @Test

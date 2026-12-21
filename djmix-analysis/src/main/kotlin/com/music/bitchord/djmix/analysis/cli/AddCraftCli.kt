@@ -40,7 +40,8 @@ internal object AddCraftCli {
         // back with no FFT in the Craft path; rows without them fall back to computing the identical frames
         // natively, still inside the timed region.
         val frames = if (!v3.beatsWholeTrack) null
-            else v3.craftBandFrames?.toBandFrames() ?: NativeTrackDsp.craftFrames(pcm, modelRate.toInt())
+            else v3.craftBandFrames?.let { runCatching { it.toBandFrames() }.getOrNull() }
+                ?: NativeTrackDsp.craftFrames(pcm, modelRate.toInt())
         val craft = if (!v3.beatsWholeTrack) null else CraftFeatureExtractor.extract(
             pcm, modelRate.toInt(), v3.beatsMs, v3.downbeatsMs, v3.beatsPerBar, v3.perBeatChroma,
             v3.vocalPresence50fps.toFloatArray(), CraftFeatureExtractor.marksOf(v3.structure), frames,
