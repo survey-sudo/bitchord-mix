@@ -133,6 +133,17 @@ class MaestroJointRankerTest {
             echoEntry("echo-flat", overlapMs = 16_000, total = .680)), null)
         assertEquals(0, flatTiers[0])
         assertEquals(0, flatTiers[1], "echo does not jump tiers against a tier-0 sweep: $flatTiers")
+
+        // A stitch-counted rival (audible bars under a long sweep clock) is still a
+        // clean long blend for collapse purposes: half its overlap or less, dropping
+        // at least 8 s, keeps the sweep's protection.
+        val stitchSweep = entry("stitch-sweep", overlapMs = 26_056, total = .740, technique = DjTechnique.PHRASE_BLEND,
+            longSweep = true, beatMatched = false, exitMs = 50_000, entryMs = 10_000,
+            parts = mapOf("defaultLongBlend" to 1.0, "stitch" to 1.0))
+        val stitchTiers = MaestroJointRanker.sweepTiers(request, listOf(stitchSweep,
+            echoEntry("echo-stitch", overlapMs = 9_231, total = .762)), null)
+        assertTrue(stitchTiers[1] < stitchTiers[0],
+            "echo collapsing a stitch-counted long blend is not elevated: $stitchTiers")
     }
 
     private fun echoRequest(sungOut: Boolean): PlannerRequest {

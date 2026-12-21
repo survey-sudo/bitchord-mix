@@ -616,7 +616,7 @@ internal object MaestroJointRanker {
      * Per-candidate tiers aligned with [entries]: the [sweepTier] policy, except that a
      * legal gated echo (every S4 precondition at its own placement, Club+) scoring above
      * the best long sweep joins that sweep's tier, so its higher total wins — unless it
-     * would collapse an actual clean long blend (overlap at most half of it), which keeps
+     * would collapse an actual clean long blend (at most half its overlap, dropping 8 s+), which keeps
      * the sweep's tier protection. Joining the rival tier leaves other moves untouched.
      */
     internal fun sweepTiers(request: PlannerRequest, entries: List<Pair<TransitionPlanV1, CandidateScore>>,
@@ -629,8 +629,14 @@ internal object MaestroJointRanker {
         return entries.mapIndexed { index, (plan, score) ->
             val legalEcho = ForbiddenFxGuard.isEchoOut(plan.recipeId, plan.choreography?.technique) &&
                 ForbiddenFxGuard.echoPlanRefusal(request, plan) == null
-            if (legalEcho && score.total > rival.second.total &&
-                !(isLongCleanBlend(rival.first, rival.second) && collapsesLongBlend(plan, rival.first)))
+            // Collapse protection mirrors the strict regression definition against the
+            // rival blend itself: at most half its overlap, dropping at least 8 s. The
+            // rival counts as a clean long blend on its default-long-blend evidence
+            // alone (stitch counts audible bars under a long sweep clock, not cleanness).
+            val collapsesRival = rival.second.parts["defaultLongBlend"] == 1.0 &&
+                collapsesLongBlend(plan, rival.first) &&
+                rival.first.overlapDurationMs - plan.overlapDurationMs >= 8_000L
+            if (legalEcho && score.total > rival.second.total && !collapsesRival)
                 maxOf(base[index], rivalTier)
             else base[index]
         }
