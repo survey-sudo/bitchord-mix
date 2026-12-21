@@ -760,6 +760,211 @@ def check_craft5_loops(args, env, fixtures, work: Path) -> Dict[str, Any]:
     return report
 
 
+def _joint_wide_fit(mix_bp, src_a_bp, src_b_bp, geometry, sr: int,
+                    t0: float, t1: float) -> Dict[str, Any]:
+    """Joint-lag 2-deck fit on one window (both lags searched on the window itself).
+
+    Used only on the wide post-strike window, where renderer lanes have settled
+    and a constant-gain model is valid; recovery of injected gains there is exact.
+    """
+    s0 = max(0, int(round(t0 * sr)))
+    s1 = min(mix_bp.shape[0], int(round(t1 * sr)))
+    mix = mix_bp[s0:s1].astype(np.float64)
+    fr = np.arange(s0, s1, dtype=np.float64)
+    pa = cp.deck_source_positions(cp._deck_geom(geometry, "out"), sr, fr)
+    pb = cp.deck_source_positions(cp._deck_geom(geometry, "in"), sr, fr)
+    lags = cp._lag_candidates(sr, 6.0, 4)
+    amat = np.stack([cp._sample_source(src_a_bp, pa + lag) for lag in lags])
+    bmat = np.stack([cp._sample_source(src_b_bp, pb + lag) for lag in lags])
+    aa = np.einsum("ij,ij->i", amat, amat)
+    bb = np.einsum("ij,ij->i", bmat, bmat)
+    ab = amat @ bmat.T
+    ya = amat @ mix
+    yb = bmat @ mix
+    det = aa[:, None] * bb[None, :] - ab * ab
+    ok = np.abs(det) > 1e-12 * aa[:, None] * bb[None, :]
+    safe_det = np.where(det == 0, 1.0, det)
+    ga = np.where(ok, (bb[None, :] * ya[:, None] - ab * yb[None, :]) / safe_det, 0.0)
+    gb = np.where(ok, (aa[:, None] * yb[None, :] - ab * ya[:, None]) / safe_det, 0.0)
+    yy = float(np.dot(mix, mix))
+    resid2 = np.maximum(yy - (ga * ya[:, None] + gb * yb[None, :]), 0.0)
+    i, j = np.unravel_index(int(np.argmin(resid2)), resid2.shape)
+    n = max(1, s1 - s0)
+    rms_a = float(np.sqrt(aa[i] / n))
+    rms_mix = float(np.sqrt(yy / n))
+    rho = float(ab[i, j] / math.sqrt(aa[i] * bb[j])) if aa[i] > 0 and bb[j] > 0 else 0.0
+    return {
+        "g_a": float(ga[i, j]), "g_b": float(gb[i, j]),
+        "lag_a": int(lags[i]), "lag_b": int(lags[j]), "rho_ab": rho,
+        "resid_db_vs_mix": float(20.0 * math.log10(max(math.sqrt(float(resid2[i, j]) / n), 1e-12) / max(rms_mix, 1e-12))),
+        "a_level_db": float(20.0 * math.log10(max(abs(float(ga[i, j])) * rms_a, 1e-12))),
+    }
+
+
+def measure_a_cut(mix_mono, a_mono, b_mono, geometry, sr: int,
+                  strike: float, overlap: float) -> Dict[str, Any]:
+    """HOOK_BUILD_DROP A-cut measurement: shipped narrow legs, corrected.
+
+    Narrow 150-3500 Hz held-lag drop/latency windows and the 12 dB / 20 ms
+    values are unchanged. Latency now requires a sustained crossing (firing
+    window plus the next two) and the scan starts 60 ms before the strike so
+    an early cut reports < -20 ms instead of clamping at the -20 ms boundary.
+    Two wide post-strike joint-lag legs (full band, and low band with a
+    spectral-shape condition) catch re-onset and bass-only leaks that the
+    narrow legs cannot see. Wide references are mix levels in the shipped pre
+    window, validated per band by deck-B template absence there (>12 dB below
+    the mix); shape condition (post low level above post mid level) keeps a
+    genuine broadband -20 dB drop from failing the low leg on its low tail.
+    Wide fit residual above -20 dB, a failed reference validation, or a
+    degenerate/non-finite template or fit marks the wide legs inconclusive,
+    distinct from a measured failure; inconclusive fails closed. The -20 dB
+    gate is a model-validity gate, not an acceptance threshold: across every
+    probe and band on the HOOK fixture the settled-lane post fit residual
+    clusters at -37..-51 dB (model explains >=99.98% of mix energy), so -20 dB
+    leaves >=17 dB of margin and fires only on model breakdown. The shape
+    condition is an equality boundary, not a tuned cutoff: a broadband A leak
+    inherits the dry template spectrum (post low-minus-mid -3.1..-3.2 dB on
+    every broadband probe), while bass-only leaks measure +26..+35 dB, so
+    equality separates the shapes with >=26 dB margin on the bass side. Known
+    limitation: a mixed leak (bass at pre level plus a broadband -20 dB
+    component) is not low-dominated and passes the low leg.
+    """
+    mix_bp = cp.bandpass(mix_mono, sr, 150.0, 3500.0)
+    a_bp = cp.bandpass(a_mono, sr, 150.0, 3500.0)
+    b_bp = cp.bandpass(b_mono, sr, 150.0, 3500.0)
+    dec = cp.BandDecomposer(mix_bp, a_bp, b_bp, geometry, sr)
+    dec.calibrate(min(overlap, strike * 0.25), min(overlap, strike * 0.55))
+    pre_w = dec.window(max(0.0, strike - 0.20), max(0.0, strike - 0.02), calibrate=False)
+    post_w = dec.window(min(overlap, strike + 0.005), min(overlap + 0.2, strike + 0.03), calibrate=False)
+    def _level_ok(w: Any) -> bool:
+        return bool(w and np.isfinite(w["a_level_db"])
+                    and np.isfinite(w.get("rms_a_src", 0.0)) and w.get("rms_a_src", 0.0) > 0
+                    and np.isfinite(w.get("rms_b_src", 0.0)) and w.get("rms_b_src", 0.0) > 0)
+    # Zero-energy or non-finite templates make fitted levels meaningless
+    # (floored at -240 dB); that reads inconclusive, never as a pass.
+    narrow_inconclusive = not (_level_ok(pre_w) and _level_ok(post_w))
+    pre_a = pre_w["a_level_db"] if pre_w else None
+    post_a = post_w["a_level_db"] if post_w else None
+    # Sustained-crossing latency scan: 10 ms windows, 5 ms hop, from -60 ms
+    # (earliest reportable -55 ms) with two confirmation windows after firing.
+    # Every stepped window is recorded (level None when the fit is missing), so
+    # a crossing can never be assembled across a skipped window.
+    scan: List[Dict[str, Any]] = []
+    latency = None
+    latency_status = "inconclusive_degenerate_template" if narrow_inconclusive else "no_pre_window"
+    if pre_a is not None:
+        if not narrow_inconclusive:
+            latency_status = "no_sustained_crossing"
+        t = strike - 0.060
+        while t <= strike + 0.055 + 1e-12:
+            g = dec.window(max(0.0, t), min(overlap + 0.2, t + 0.010), calibrate=False)
+            lvl = float(g["a_level_db"]) if (g is not None and np.isfinite(g["a_level_db"])) else None
+            scan.append({"t_offset_ms": round((t - strike) * 1000.0, 1), "a_level_db": lvl})
+            t += 0.005
+        thr = pre_a - 12.0
+        if not narrow_inconclusive:
+            for k in range(len(scan) - 2):
+                trip = scan[k:k + 3]
+                if any(s["a_level_db"] is None for s in trip):
+                    continue
+                if any(abs((trip[m + 1]["t_offset_ms"] - trip[m]["t_offset_ms"]) - 5.0) > 0.11 for m in range(2)):
+                    continue
+                if all(s["a_level_db"] <= thr for s in trip):
+                    latency = trip[0]["t_offset_ms"] + 5.0
+                    latency_status = "sustained_crossing"
+                    break
+    # Wide post-strike legs (full / low / mid reference level for the shape test).
+    mix_len_sec = mix_mono.shape[0] / sr
+    post_end = min(strike + 0.50, mix_len_sec - 0.02)
+    pre0, pre1 = max(0.0, strike - 0.20), max(0.0, strike - 0.02)
+    wide: Dict[str, Any] = {}
+    reasons: List[str] = []
+    bands = {"full": (None, None), "low": (None, 150.0), "mid": (150.0, 3500.0)}
+    posts: Dict[str, Dict[str, Any]] = {}
+    for tag, (lo, hi) in bands.items():
+        if tag == "mid":
+            mbp, abp, bbp = mix_bp, a_bp, b_bp
+        elif tag == "full":
+            mbp = mix_mono.astype(np.float32)
+            abp = a_mono.astype(np.float32)
+            bbp = b_mono.astype(np.float32)
+        else:
+            mbp = cp.bandpass(mix_mono, sr, lo, hi)
+            abp = cp.bandpass(a_mono, sr, lo, hi)
+            bbp = cp.bandpass(b_mono, sr, lo, hi)
+        s0 = max(0, int(round(pre0 * sr)))
+        s1 = min(mbp.shape[0], int(round(pre1 * sr)))
+        seg = mbp[s0:s1].astype(np.float64)
+        ref_db = float(20.0 * math.log10(max(float(np.sqrt(np.mean(seg * seg))), 1e-12))) if seg.size else None
+        fr = np.arange(s0, s1, dtype=np.float64)
+        pos_b = cp.deck_source_positions(cp._deck_geom(geometry, "in"), sr, fr)
+        b_tpl = cp._sample_source(bbp, pos_b)
+        b_tpl_db = float(20.0 * math.log10(max(float(np.sqrt(np.mean(b_tpl * b_tpl))), 1e-12))) if b_tpl.size else None
+        ref_valid = bool(ref_db is not None and (b_tpl_db is None or b_tpl_db <= ref_db - 12.0))
+        if not ref_valid:
+            reasons.append(f"reference_not_validated_{tag}")
+        # Degenerate-template guard: zero-energy deck templates or a silent
+        # post window make the fitted A level meaningless (floored), which
+        # must read inconclusive, never as an absent-A pass.
+        def _rms(x: np.ndarray) -> float:
+            return float(np.sqrt(np.mean(x * x))) if x.size else 0.0
+        w0 = max(0, int(round((strike + 0.05) * sr)))
+        w1 = min(mbp.shape[0], int(round(post_end * sr)))
+        frw = np.arange(w0, w1, dtype=np.float64)
+        ta = cp._sample_source(abp, cp.deck_source_positions(cp._deck_geom(geometry, "out"), sr, frw))
+        tb = cp._sample_source(bbp, cp.deck_source_positions(cp._deck_geom(geometry, "in"), sr, frw))
+        mw = mbp[w0:w1].astype(np.float64)
+        degenerate = not (np.isfinite(_rms(ta)) and _rms(ta) > 0 and np.isfinite(_rms(tb)) and _rms(tb) > 0
+                          and np.isfinite(_rms(mw)) and _rms(mw) > 0)
+        if degenerate:
+            reasons.append(f"degenerate_template_{tag}")
+            posts[tag] = {"a_level_db": None, "resid_db_vs_mix": None, "g_a": None}
+        elif post_end - (strike + 0.05) < 0.10:
+            reasons.append(f"wide_window_too_short_{tag}")
+            posts[tag] = {"a_level_db": None, "resid_db_vs_mix": None, "g_a": None}
+        else:
+            fit = _joint_wide_fit(mbp, abp, bbp, geometry, sr, strike + 0.05, post_end)
+            if not all(np.isfinite(fit[k]) for k in ("g_a", "g_b", "resid_db_vs_mix", "a_level_db")):
+                reasons.append(f"nonfinite_fit_{tag}")
+                posts[tag] = {"a_level_db": None, "resid_db_vs_mix": None, "g_a": None}
+            else:
+                posts[tag] = fit
+                if fit["resid_db_vs_mix"] > -20.0:
+                    reasons.append(f"wide_resid_{tag}:{fit['resid_db_vs_mix']:.1f}dB")
+        lvl = posts[tag]["a_level_db"]
+        wide[tag] = {
+            "ref_level_db": ref_db, "b_tpl_level_db": b_tpl_db, "ref_valid": ref_valid,
+            "post_level_db": lvl, "resid_db_vs_mix": posts[tag]["resid_db_vs_mix"],
+            "post_g_a": posts[tag].get("g_a"),
+            "drop_db": float(ref_db - lvl) if (ref_db is not None and lvl is not None) else None,
+        }
+    inconclusive = bool(reasons)
+    full_pass = bool(not inconclusive and wide["full"]["drop_db"] is not None and wide["full"]["drop_db"] >= 12.0)
+    low_lvl, mid_lvl = wide["low"]["post_level_db"], wide["mid"]["post_level_db"]
+    low_dominated = bool(low_lvl is not None and mid_lvl is not None and low_lvl > mid_lvl)
+    low_drop = wide["low"]["drop_db"]
+    low_pass = bool(not inconclusive and ((low_drop is not None and low_drop >= 12.0) or not low_dominated))
+    wide["low_dominated"] = low_dominated
+    return {
+        "pre_a_contrib_db": float(pre_a) if pre_a is not None else None,
+        "post_a_contrib_db": float(post_a) if post_a is not None else None,
+        "post_a_drop_db": float(pre_a - post_a) if (pre_a is not None and post_a is not None) else None,
+        "cut_latency_ms_after_drop_downbeat": float(latency) if latency is not None else None,
+        "narrow_inconclusive": bool(narrow_inconclusive),
+        "latency_status": latency_status,
+        "latency_scan_start_offset_ms": -60.0,
+        "latency_scan": scan,
+        "band_hz": [150.0, 3500.0],
+        "lag_a_ms": dec.lag_a * 1000.0 / sr,
+        "lag_b_ms": dec.lag_b * 1000.0 / sr,
+        "wide": wide,
+        "wide_full_pass": full_pass,
+        "wide_low_pass": low_pass,
+        "wide_inconclusive": inconclusive,
+        "wide_inconclusive_reasons": reasons,
+    }
+
+
 def check_craft6_hook(args, env, fixtures, work: Path) -> Dict[str, Any]:
     report: Dict[str, Any] = {"fixture": None, "real_one_kiss": None}
     f = fixtures["hook_build_drop"]
@@ -837,46 +1042,20 @@ def check_craft6_hook(args, env, fixtures, work: Path) -> Dict[str, Any]:
         "pcm_landing_energy_step_2bars": ar["pcm_landing_energy_step"],
         "native_craftLandingStepLu": (ar["native"].get("metrics") or {}).get("craftLandingStepLu"),
     }
-    # A cut latency from rendered PCM: pre-strike A gain vs windows stepping across the strike.
-    # Measured with the band-limited held-lag decomposer (150-3500 Hz), lags calibrated
-    # mid-tease where both decks are audible. The previous full-band sequential-lag fit
-    # cannot represent the HOOK render in the 10-25 ms windows around the strike (deck B's
-    # LPF opens inside them; beat-aligned kick/sub templates correlate there), while the
-    # wide-window fit is exact (g_a = 0.000 post-strike). Thresholds unchanged.
+    # A-cut proof from rendered PCM (see measure_a_cut): narrow held-lag drop and
+    # sustained-crossing latency, plus wide full/low post-strike legs. Thresholds
+    # (>=12 dB drop, |latency| <= 20 ms) unchanged from the previous measurement.
     sr_m, tr_st = cp.read_wav_stereo(fdir / "render" / "transition.wav")
     tr_mono = (tr_st[:, 0].astype(np.float64) + tr_st[:, 1].astype(np.float64)) * 0.5
     sr_a, a_st = cp.read_wav_stereo(f["out_wav"])
     sr_b, b_st = cp.read_wav_stereo(f["in_wav"])
     a_mono = (a_st[:, 0].astype(np.float64) + a_st[:, 1].astype(np.float64)) * 0.5
     b_mono = (b_st[:, 0].astype(np.float64) + b_st[:, 1].astype(np.float64)) * 0.5
-    dec = cp.BandDecomposer(cp.bandpass(tr_mono, sr, 150.0, 3500.0),
-                            cp.bandpass(a_mono, sr, 150.0, 3500.0),
-                            cp.bandpass(b_mono, sr, 150.0, 3500.0), geometry, sr)
-    dec.calibrate(min(overlap, strike * 0.25), min(overlap, strike * 0.55))
-    pre_w = dec.window(max(0.0, strike - 0.20), max(0.0, strike - 0.02), calibrate=False)
-    post_w = dec.window(min(overlap, strike + 0.005), min(overlap + 0.2, strike + 0.03), calibrate=False)
-    pre = {"a_contrib_db": pre_w["a_level_db"]} if pre_w else None
-    post = {"a_contrib_db": post_w["a_level_db"]} if post_w else None
-    cut_latency = None
-    if pre and post:
-        pre_a = pre["a_contrib_db"]
-        # Step 5 ms windows from 25 ms before to 45 ms after strike; first one 12 dB below pre.
-        t = strike - 0.025
-        while t <= strike + 0.045:
-            g = dec.window(max(0.0, t), min(overlap + 0.2, t + 0.010), calibrate=False)
-            if g and g["a_level_db"] <= pre_a - 12.0:
-                cut_latency = (t + 0.005 - strike) * 1000.0
-                break
-            t += 0.005
-    entry["a_cut"] = {
-        "pre_a_contrib_db": pre["a_contrib_db"] if pre else None,
-        "post_a_contrib_db": post["a_contrib_db"] if post else None,
-        "post_a_drop_db": (pre["a_contrib_db"] - post["a_contrib_db"]) if (pre and post) else None,
-        "cut_latency_ms_after_drop_downbeat": cut_latency,
-        "band_hz": [150.0, 3500.0],
-        "lag_a_ms": dec.lag_a * 1000.0 / sr,
-        "lag_b_ms": dec.lag_b * 1000.0 / sr,
-    }
+    a_cut = measure_a_cut(tr_mono, a_mono, b_mono, geometry, sr, strike, overlap)
+    entry["a_cut"] = a_cut
+    pre = {"a_contrib_db": a_cut["pre_a_contrib_db"]} if a_cut["pre_a_contrib_db"] is not None else None
+    post = {"a_contrib_db": a_cut["post_a_contrib_db"]} if a_cut["post_a_contrib_db"] is not None else None
+    cut_latency = a_cut["cut_latency_ms_after_drop_downbeat"]
     # Script lane audit: flanger and B LPF.
     flanger = {}
     for kind in ("FLANGER_LANE_WET", "FLANGER_LANE_FEEDBACK", "FLANGER_LANE_PERIOD"):
@@ -926,8 +1105,10 @@ def check_craft6_hook(args, env, fixtures, work: Path) -> Dict[str, Any]:
                                 loop_audit is not None and loop_audit["pass_spec_boundary"]),
         "downbeat_error_le_20ms": downbeat_err_ms <= 20.0,
         "landing_energy_step_in_drop_range": -1.5 <= ar["pcm_landing_energy_step"]["step_db"] <= 5.5,
-        "a_cut_within_20ms": cut_latency is not None and abs(cut_latency) <= 20.0,
-        "a_cut_at_least_12db": bool(pre and post and (pre["a_contrib_db"] - post["a_contrib_db"]) >= 12.0),
+        "a_cut_within_20ms": bool(not a_cut["narrow_inconclusive"] and cut_latency is not None and abs(cut_latency) <= 20.0),
+        "a_cut_at_least_12db": bool(not a_cut["narrow_inconclusive"] and pre and post and (pre["a_contrib_db"] - post["a_contrib_db"]) >= 12.0),
+        "a_cut_wide_full_ge_12db": bool(a_cut["wide_full_pass"]),
+        "a_cut_wide_no_bass_leak": bool(a_cut["wide_low_pass"]),
         "flanger_lanes_present_only_on_A": all(
             flanger[k]["out_lane_count"] >= 1 and flanger[k]["in_lane_count"] == 0 for k in flanger
         ),
