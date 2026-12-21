@@ -1873,6 +1873,7 @@ internal object ClubEnginePlanner {
                 if (startCues.isEmpty()) { gates.cue++; return@firstOrNull false }
                 // B may start in its quiet intro only under an A that keeps playing until the handover.
                 val quietStart = landOnSections && candidateGroove != null && startCues.all { it < candidateGroove }
+                val seededQuiet = seededCueMs != null && candidateGroove != null && seededCueMs < candidateGroove
                 if ((landOnArrival || quietStart) && !holdsUntilLanding(out, (start + lead).roundToLong(),
                         (start + sourceBeforeStrike).roundToLong(), outBar)) { gates.cue++; return@firstOrNull false }
                 val cueCandidate = if (seededCueMs != null) seededCueMs
@@ -1930,6 +1931,12 @@ internal object ClubEnginePlanner {
                 if (!loopFits) loopReleaseMixMs = null
                 val fitTol = if (!compact && endsInsideA) subBeatTol.toLong() else 0L
                 val fits = loopFits || acousticEnd <= (if (compact) outEnd else runwayEnd + fitTol)
+                // Seeded quiet entries: A must remain audible over the whole played span
+                // to the strike, loop wraps included (see seededQuietHolds).
+                if (seededQuiet && !seededQuietHolds(out, (start + lead).roundToLong(),
+                        (start + sourceBeforeStrike).roundToLong(), if (loopFits) autoOutro else null, outBar)) {
+                    gates.cue++; return@firstOrNull false
+                }
                 if (!(protected || compact)) gates.phrase++ else if (!fits) gates.fit++
                 if ((protected || compact) && fits) {
                     chosenCue = cueCandidate
@@ -2349,6 +2356,26 @@ internal object ClubEnginePlanner {
     }
 
     /** A carries B's quiet run-up only if none of its two-bar windows drops away before the landing. */
+    /**
+     * A-audibility over the full played span of a seeded quiet entry, loop wraps
+     * included: the pre-loop segment, the loop slice itself (repeated), and the
+     * post-loop tail range the strike can fall into. Each segment must hold the
+     * same per-window energy floor as [holdsUntilLanding]; empty segments pass.
+     */
+    internal fun seededQuietHolds(out: TrackAnalysisV3, fromMs: Long, strikePlayedMs: Long,
+        loop: QuantizedLoopSlice?, barMs: Long): Boolean {
+        if (loop == null || loop.endMs <= loop.startMs) {
+            return holdsUntilLanding(out, fromMs, strikePlayedMs, barMs)
+        }
+        val preEnd = minOf(loop.startMs, strikePlayedMs)
+        if (preEnd > fromMs && !holdsUntilLanding(out, fromMs, preEnd, barMs)) return false
+        if (strikePlayedMs <= loop.startMs) return true
+        if (!holdsUntilLanding(out, loop.startMs, loop.endMs, barMs)) return false
+        val length = loop.endMs - loop.startMs
+        val tailPlayed = (strikePlayedMs - loop.startMs) % length
+        return tailPlayed == 0L || holdsUntilLanding(out, loop.endMs, loop.endMs + tailPlayed, barMs)
+    }
+
     private fun holdsUntilLanding(track: TrackAnalysisV3, fromMs: Long, landingMs: Long, barMs: Long): Boolean {
         if (track.energyCurve.isEmpty() || barMs <= 0L || landingMs <= fromMs) return false
         return generateSequence(fromMs) { it + 2 * barMs }.takeWhile { it < landingMs }.all { at ->
