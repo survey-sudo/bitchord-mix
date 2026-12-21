@@ -858,9 +858,17 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     fun phraseDrumLead(): List<EnvelopeLane> {
         if (plan.recipeParams["phraseDrumLead"] != 1.0 || release <= strike) return emptyList()
         if (!phraseBlend && craft == null) return emptyList()
-        val open = minOf(release, strike + beat)
+        // Craft 7: B's drums alone own bars 0..7.5; tonal stems open across 7.5..8.25
+        // (the last half bar before the landing through the first beat after it).
+        val openStart = (strike - beat * 2).coerceAtLeast(0.0)
+        val openEnd = minOf(release, strike + beat).coerceAtLeast(openStart)
+        val times = listOf(0.0, openStart, openEnd).distinct()
+        val values = times.map { t ->
+            if (openEnd <= openStart + 1e-9) 1f
+            else ((t - openStart) / (openEnd - openStart)).toFloat().coerceIn(0f, 1f)
+        }
         return listOf(EnvelopeKind.STEM_VOCALS, EnvelopeKind.STEM_OTHER, EnvelopeKind.STEM_BASS).map { kind ->
-            EnvelopeLane(DeckTarget.IN, kind, listOf(0.0, strike, open), listOf(0f, 0f, 1f))
+            EnvelopeLane(DeckTarget.IN, kind, times, values)
         }
     }
 
