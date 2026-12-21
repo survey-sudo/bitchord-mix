@@ -1859,7 +1859,10 @@ internal object ClubEnginePlanner {
                 autoOutro = if ((needsLoop || extendLoops) && !pairedArrival && outroEarliest < outroLatest) {
                     AutoOutroExtender.capture(out, outroEarliest, outroLatest)?.takeIf { validOutroLoop(out, it) }
                 } else null
-                val forcedBlendLoop = needsLoop && phraseBlend && !extendLoops && bars > 8 && autoOutro == null
+                // Clamp only at a phrase-aligned exit; non-phrase starts keep their existing
+                // shorter-bar search so a good shorter blend is never displaced.
+                val forcedBlendLoop = needsLoop && phraseBlend && !extendLoops && bars > 8 &&
+                    autoOutro == null && start in phraseStarts
                 if (forcedBlendLoop) {
                     val clamped = place(request, recipe, requestedMove, context, rejected, compact, gates,
                         blendClock, extendLoops = false, relaxedAdmission = relaxedAdmission, budget = budget,
