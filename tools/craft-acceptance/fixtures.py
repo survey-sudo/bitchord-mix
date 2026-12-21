@@ -206,12 +206,16 @@ def build_base_analysis(track_id: str, decoded: np.ndarray, bpm: float,
         else:
             seg = sub[a:b].astype(np.float64)
             sub_db.append(round(20.0 * math.log10(max(float(np.sqrt(np.mean(seg * seg))), 1e-9)), 3))
-    # Short-term loudness curve at 1 s resolution.
-    secs = int(math.ceil(duration_ms / 1000.0)) + 2
+    # Short-term loudness curve in the planner's convention: 3 s windows at a 1 s hop,
+    # index s covering [s*1000, s*1000+3000) ms (centered s*1000+1500), which is how
+    # TrackAnalysisV3.shortTermLufsAt samples it ((ms-1500)/1000) and how real analyses
+    # are shaped (length ~= durationSec-2). Emitting 1 s windows here sampled the
+    # envelope simulation 1.5 s stale, corrupting its pre/post baselines at drops.
+    secs = max(1, int(math.ceil(duration_ms / 1000.0)) - 2)
     st: List[float] = []
     for s in range(secs):
         a = max(0, int(s * SR))
-        b = min(frames, int((s + 1) * SR))
+        b = min(frames, int((s + 3) * SR))
         if b <= a:
             st.append(lufs)
         else:
