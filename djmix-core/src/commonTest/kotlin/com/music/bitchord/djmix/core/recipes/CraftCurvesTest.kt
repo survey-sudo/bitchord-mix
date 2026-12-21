@@ -191,7 +191,8 @@ class CraftCurvesTest {
         for (lane in lead) {
             assertEquals(listOf(0.0, strike - 2 * beat, strike + beat), lane.timesSec)
             assertEquals(0.0, at(lane, strike - 2 * beat - .001), 1e-6)
-            assertEquals(.5, at(lane, strike - beat), 1e-4)
+            assertEquals(1.0 / 3.0, at(lane, strike - beat), 1e-4)
+            assertEquals(.5, at(lane, strike - beat * .5), 1e-4)
             assertEquals(1.0, at(lane, strike + beat), 1e-6)
         }
     }
