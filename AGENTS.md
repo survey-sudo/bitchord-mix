@@ -185,16 +185,33 @@ the owner's latest request decide what is actually built.
   `p7-placement-length`, `r9-planner`, `c2-dub-echo-blend`).
   `bitchord-unified` is a former name; do not recreate it or push to the archived
   `bitchord-mix-legacy`.
-- Build and test on this Mac or GitHub Actions. Use GitHub Actions for signed
-  builds when signing material is unavailable locally. Keep signing secrets out
-  of the checkout and logs. Coordinate one build per checkout at a time.
+- Build hosts (owner direction 2026-12-21: the goal is that nobody lags):
+  - **GitHub Actions** for unit tests and APKs: push to a `test/<topic>` branch
+    (never publishes a Release) and report the run URL. Signed builds also go here
+    when signing material is unavailable locally. Keep signing secrets out of the
+    checkout and logs.
+  - **`ssh ubuntu@cursor-pc`** (Ubuntu, 4 vCPU / 15 GB; owner-approved build host)
+    for surveys, strict regression, renders and debug APKs, under `~/gate/`.
+    One heavy job at a time: `flock /tmp/cpc-build.lock nice -n 10 ...`, Gradle
+    `--max-workers=2 -Dkotlin.daemon.autoshutdownIdleSeconds=300`. Installs there
+    are limited to build toolchain packages a gate actually needs; log each in the
+    progress file and tell the owner in one line. Anything else needs the owner's yes.
+  - **This Mac** is shared by many sessions: light file ops, git, logs, the adb
+    proxy. A build here only when cursor-pc and Actions can't do it, and then: check
+    `uptime` and `memory_pressure` first, one build at a time under
+    `flock /tmp/lume-build.lock nice -n 10`, `--max-workers=2`, stop if load > 4 or
+    free memory < 2 GB.
+  - Never recursive-grep `scratch/`, `repos/` or `~`; use
+    `timeout 30 rg -l --glob '!*.wav' --glob '!*.log' <pattern> <narrow dir>`.
+  - Coordinate one build per checkout at a time.
 - M6 test phone: reached through the owner's PC adb bridge
   (`ADB_SERVER_SOCKET=tcp:100.66.220.22:8443`). Because Xiaomi pauses `AudioTrack`
   after ~60 s of silent music when the screen is off, run M6 phone sessions at
   volume 1 with the screen on.
 - Use focused tests while iterating, then verify the affected modules together.
   Avoid parallel Gradle invocations writing to the same build directories.
-- The PC checkout is a reference/sync mirror only. Repository
+- The owner's own PC checkout is a reference/sync mirror only (this is not
+  cursor-pc). Repository
   housekeeping does not authorize a build or installation.
 - Preserve dirty files, worktrees, historical evidence, signing material and device
   data. Never use a forced push, destructive reset, uninstall or data clear during
