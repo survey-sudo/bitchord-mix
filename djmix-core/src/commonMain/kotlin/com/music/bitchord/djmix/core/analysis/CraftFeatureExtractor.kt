@@ -353,14 +353,23 @@ object CraftFeatureExtractor {
         val frameCount = IntArray(bars)
         val quarters = DoubleArray(bars * 4)
         var bar = 0
+        val ms = fr.ms
+        val ssqFrames = fr.ssq
+        val fluxFrames = fr.flux
+        val starts = s.start
+        var barEndMs = s.barEnd(0)
         for (f in 0 until fr.count) {
             val t = (f * fr.size + fr.size / 2) * 1000.0 / rate
-            if (t < s.start[0]) continue
+            if (t < starts[0]) continue
             if (t >= s.endMs) break
-            while (bar + 1 < bars && t >= s.start[bar + 1]) bar++
+            while (bar + 1 < bars && t >= starts[bar + 1]) {
+                bar++
+                barEndMs = s.barEnd(bar)
+            }
             var subMs = 0.0; var lowMs = 0.0; var midMs = 0.0; var highMs = 0.0; var brightMs = 0.0
+            val row = f * BANDS
             for (b in 0 until BANDS) {
-                val v = fr.ms[f * BANDS + b].toDouble()
+                val v = ms[row + b].toDouble()
                 when {
                     b < SUB_END -> subMs += v
                     b < LOWMID_END -> lowMs += v
@@ -371,11 +380,11 @@ object CraftFeatureExtractor {
             }
             sub[bar] += subMs; lowMid[bar] += lowMs; mid[bar] += midMs; high[bar] += highMs
             bright[bar] += brightMs; total[bar] += subMs + lowMs + midMs + highMs
-            ssq[bar] += fr.ssq[f].toDouble(); flux[bar] += fr.flux[f].toDouble(); frameCount[bar]++
-            val len = (s.barEnd(bar) - s.start[bar]).toDouble()
-            val quarter = ((t - s.start[bar]) / len * 4).toInt().coerceIn(0, 3)
+            ssq[bar] += ssqFrames[f].toDouble(); flux[bar] += fluxFrames[f].toDouble(); frameCount[bar]++
+            val len = (barEndMs - starts[bar]).toDouble()
+            val quarter = ((t - starts[bar]) / len * 4).toInt().coerceIn(0, 3)
             quarters[bar * 4 + quarter] += subMs
-            if (quarter == 0) s.hit[bar] = max(s.hit[bar], fr.flux[f])
+            if (quarter == 0) s.hit[bar] = max(s.hit[bar], fluxFrames[f])
         }
         for (b in 0 until bars) {
             val n = max(1, frameCount[b])
@@ -436,7 +445,11 @@ object CraftFeatureExtractor {
     /** Bar chroma: the mean of the per-beat chroma already measured, else measured here. */
     private fun barChroma(s: Song, beatsMs: List<Long>, given: List<List<Float>>, pcm: FloatArray, rate: Int) {
         val perBeat: List<FloatArray> = if (given.size == beatsMs.size && given.isNotEmpty()) {
-            given.map { v -> FloatArray(PerBeatFeatures.CHROMA_BINS) { v.getOrNull(it) ?: 0f } }
+            given.map { v ->
+                FloatArray(PerBeatFeatures.CHROMA_BINS).also { row ->
+                    for (k in row.indices) if (k < v.size) row[k] = v[k]
+                }
+            }
         } else PerBeatFeatures.perBeatChroma(pcm, rate, beatsMs)
         var beat = 0
         for (b in 0 until s.bars) {
@@ -822,35 +835,45 @@ private fun FloatArray.toB64Le(): String {
     return out.toString()
 }
 
+private val B64_TABLE: IntArray = IntArray(128) { -1 }.also { table ->
+    for ((index, ch) in B64_ALPHABET.withIndex()) table[ch.code] = index
+}
+
 private fun String.fromB64Le(what: String): FloatArray {
     require(length % 4 == 0) { "craftBandFrames: $what base64 length $length is not a multiple of 4" }
-    val table = IntArray(128) { -1 }
-    for ((index, ch) in B64_ALPHABET.withIndex()) table[ch.code] = index
-    val groups = length / 4
-    val bytes = ByteArray(groups * 3)
-    var o = 0
-    for (g in 0 until groups) {
-        val c = intArrayOf(
-            table.getOrElse(this[g * 4].code) { -1 },
-            table.getOrElse(this[g * 4 + 1].code) { -1 },
-            if (this[g * 4 + 2] == '=') -2 else table.getOrElse(this[g * 4 + 2].code) { -1 },
-            if (this[g * 4 + 3] == '=') -2 else table.getOrElse(this[g * 4 + 3].code) { -1 },
-        )
-        require(c[0] >= 0 && c[1] >= 0 && c[2] != -1 && c[3] != -1) { "craftBandFrames: $what is not valid base64" }
-        require(c[2] != -2 || c[3] == -2) { "craftBandFrames: $what has bad padding" }
-        bytes[o++] = ((c[0] shl 2) or (c[1] ushr 4)).toByte()
-        if (c[2] >= 0) bytes[o++] = (((c[1] and 0xF) shl 4) or (c[2] ushr 2)).toByte()
-        if (c[3] >= 0) bytes[o++] = (((c[2] and 0x3) shl 6) or c[3]).toByte()
+    val pad = when {
+        length == 0 -> 0
+        this[length - 1] != '=' -> 0
+        this[length - 2] != '=' -> 1
+        else -> 2
     }
-    val decoded = bytes.copyOf(o)
-    require(decoded.size % 4 == 0) { "craftBandFrames: $what decoded to ${decoded.size} bytes, not a multiple of 4" }
-    val out = FloatArray(decoded.size / 4)
-    for (i in out.indices) {
-        val bits = (decoded[i * 4].toInt() and 0xFF) or
-            ((decoded[i * 4 + 1].toInt() and 0xFF) shl 8) or
-            ((decoded[i * 4 + 2].toInt() and 0xFF) shl 16) or
-            ((decoded[i * 4 + 3].toInt() and 0xFF) shl 24)
-        out[i] = Float.fromBits(bits)
+    val decodedSize = length / 4 * 3 - pad
+    require(decodedSize % 4 == 0) { "craftBandFrames: $what decoded to $decodedSize bytes, not a multiple of 4" }
+    val table = B64_TABLE
+    val bytes = ByteArray(decodedSize)
+    var o = 0
+    var i = 0
+    while (i < length) {
+        val s0 = table.getOrElse(this[i].code) { -1 }
+        val s1 = table.getOrElse(this[i + 1].code) { -1 }
+        val c2 = this[i + 2]
+        val s2 = if (c2 == '=') -2 else table.getOrElse(c2.code) { -1 }
+        val c3 = this[i + 3]
+        val s3 = if (c3 == '=') -2 else table.getOrElse(c3.code) { -1 }
+        require(s0 >= 0 && s1 >= 0 && s2 != -1 && s3 != -1) { "craftBandFrames: $what is not valid base64" }
+        require(s2 != -2 || s3 == -2) { "craftBandFrames: $what has bad padding" }
+        bytes[o++] = ((s0 shl 2) or (s1 ushr 4)).toByte()
+        if (s2 >= 0) bytes[o++] = (((s1 and 0xF) shl 4) or (s2 ushr 2)).toByte()
+        if (s3 >= 0) bytes[o++] = (((s2 and 0x3) shl 6) or s3).toByte()
+        i += 4
+    }
+    val out = FloatArray(decodedSize / 4)
+    for (f in out.indices) {
+        val bits = (bytes[f * 4].toInt() and 0xFF) or
+            ((bytes[f * 4 + 1].toInt() and 0xFF) shl 8) or
+            ((bytes[f * 4 + 2].toInt() and 0xFF) shl 16) or
+            ((bytes[f * 4 + 3].toInt() and 0xFF) shl 24)
+        out[f] = Float.fromBits(bits)
     }
     return out
 }
