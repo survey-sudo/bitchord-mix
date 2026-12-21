@@ -44,6 +44,7 @@ import com.music.bitchord.playback.djmix.prep.CanonicalResourceCache
 import com.music.bitchord.playback.djmix.prep.performanceStamp
 import com.music.bitchord.playback.djmix.store.DjmixAnalysisStore
 import com.music.bitchord.playback.djmix.diagnostics.FlagsSnapshot
+import com.music.bitchord.djmix.core.learning.TasteSignal
 import com.music.bitchord.djmix.core.learning.TasteSnapshot
 import java.security.MessageDigest
 import java.nio.ByteBuffer
@@ -1484,16 +1485,18 @@ class PairPreparer(
                 inRegion = null,
             )
         } ?: return
-        if (updated.generation != lastRecordedDoneGen) {
-            lastRecordedDoneGen = updated.generation
-            val completed = updated.transitionPlanV1
-            val craft = completed?.choreography?.craft?.move
-            recordCompletedRecipe(when (craft) {
-                com.music.bitchord.djmix.core.contracts.CraftMove.PHRASE_LOOP_CARRY,
-                com.music.bitchord.djmix.core.contracts.CraftMove.HOOK_BUILD_DROP -> craft.name
-                else -> completed?.recipeId ?: updated.script?.recipeId
-            })
-        }
+        recordCompletedPlan(updated.generation, updated.transitionPlanV1, updated.script?.recipeId)
+    }
+
+    private fun recordCompletedPlan(generation: Long, plan: TransitionPlanV1?, fallbackRecipeId: String? = null) {
+        if (generation == lastRecordedDoneGen) return
+        lastRecordedDoneGen = generation
+        val craft = plan?.choreography?.craft?.move
+        recordCompletedRecipe(when (craft) {
+            com.music.bitchord.djmix.core.contracts.CraftMove.PHRASE_LOOP_CARRY,
+            com.music.bitchord.djmix.core.contracts.CraftMove.HOOK_BUILD_DROP -> craft.name
+            else -> plan?.recipeId ?: fallbackRecipeId
+        })
     }
 
     fun recordTiming(
@@ -2160,6 +2163,7 @@ class PairPreparer(
     /** The engine reached the handover (or fell back after arming): the retained mix becomes the last completed one. */
     internal fun completeEngineMix(plan: TransitionPlanV1, outcome: String = "DONE", receipt: EngineMixReceipt? = null) {
         if (released) return
+        if (outcome == "DONE" && receipt?.safetyNet != true) recordCompletedPlan(plan.generation, plan)
         if (receipt != null) {
             synchronized(heardReceipts) {
                 heardReceipts[plan.planId to plan.generation] = receipt
@@ -2169,6 +2173,15 @@ class PairPreparer(
         }
         retainedMixOwner?.completeRetainedMix(plan.planId, plan.generation, playerEpoch = retainedPlayerEpoch)
         mixExecutor?.recordEngineMix(plan, outcome = outcome, receipt = receipt)
+    }
+
+    internal fun recordEngineFeedback(
+        plan: TransitionPlanV1,
+        signal: TasteSignal,
+        fromMs: Long? = null,
+        toMs: Long? = null,
+    ) {
+        if (!released) mixExecutor?.recordEngineFeedback(plan, signal, fromMs, toMs)
     }
 
     private fun abandonPreparation(

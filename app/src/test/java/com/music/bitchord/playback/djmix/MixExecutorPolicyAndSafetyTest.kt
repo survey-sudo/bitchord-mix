@@ -147,6 +147,24 @@ class MixExecutorPolicyAndSafetyTest {
     }
 
     @Test
+    fun nativeEngineSkipsAreSuppressedDuringRapidBrowsing() {
+        val clock = AtomicLong(1_000L)
+        val signals = mutableListOf<String>()
+        val executor = MixExecutor(
+            Adapter(), tasteModel = TasteModel(), clockMs = clock::get, monotonicClockMs = clock::get,
+            onContextFeedback = { _, _, signal, _, _, _, _ -> signals += signal.name },
+        )
+        val frozen = plan(1)
+        repeat(3) { executor.recordEngineFeedback(frozen, com.music.bitchord.djmix.core.learning.TasteSignal.EarlySkipWithin15s) }
+        assertEquals(listOf("EarlySkipWithin15s", "EarlySkipWithin15s"), signals)
+        clock.addAndGet(10_001L)
+        executor.recordEngineFeedback(frozen, com.music.bitchord.djmix.core.learning.TasteSignal.EarlySkipWithin15s)
+        executor.recordEngineFeedback(frozen, com.music.bitchord.djmix.core.learning.TasteSignal.TransitionReplay)
+        assertEquals(listOf("EarlySkipWithin15s", "EarlySkipWithin15s", "EarlySkipWithin15s", "TransitionReplay"), signals)
+        executor.close()
+    }
+
+    @Test
     fun repeatedPreExitSeeksRearmTheSameRendererWithoutCancellingPreparation() {
         val adapter = Adapter()
         val executor = MixExecutor(adapter)
