@@ -1,6 +1,8 @@
 package com.music.bitchord.djmix.core.planner
 
+import com.music.bitchord.djmix.core.contracts.AnalysisLevel
 import com.music.bitchord.djmix.core.contracts.DjTechnique
+import com.music.bitchord.djmix.core.contracts.SongStructureV3
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.contracts.legacyLevelForEnergy
@@ -11,6 +13,7 @@ import kotlin.math.abs
 import kotlin.math.roundToLong
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
@@ -62,5 +65,34 @@ class AnchoredPhrasePlacementTest {
             .maxByOrNull { it.second.total }
         assertTrue(bestSplit == null || winnerScore.total > bestSplit.second.total,
             "anchored phrase blend outranks the split sweep")
+    }
+
+    /**
+     * Seeded quiet entries require A audible over the whole played span, loop wraps
+     * included: a quiet loop slice or a quiet post-loop tail range must fail even
+     * when the surrounding track is loud.
+     */
+    @Test fun seededQuietHoldsCoversPreLoopSliceAndTailSegments() {
+        fun track(energy: (Int) -> Float) = TrackAnalysisV3(
+            trackId = "a", durationMs = 240_000, analysisLevel = AnalysisLevel.FULL, bpm = 120.0,
+            gridConfidence = .95f, beatsMs = (0L..240_000L step 500).toList(),
+            downbeatsMs = (0L..240_000L step 2_000).toList(), keyCamelot = "8A", keyConfidence = .9f,
+            energyCurve = List(240) { energy(it) }, vocalPresence50fps = List(12_000) { 0f },
+            structure = SongStructureV3(),
+        )
+        val bar = 2_000L
+        val loud = track { .7f }
+        assertTrue(ClubEnginePlanner.seededQuietHolds(loud, 100_000, 120_000, null, bar))
+        val falling = track { if (it < 110) .7f else .1f }
+        assertFalse(ClubEnginePlanner.seededQuietHolds(falling, 100_000, 120_000, null, bar))
+
+        val loop = QuantizedLoopSlice(startMs = 100_000, endMs = 102_000, beats = 4)
+        val quietSlice = track { if (it in 100..101) .1f else .7f }
+        assertFalse(ClubEnginePlanner.seededQuietHolds(quietSlice, 90_000, 130_000, loop, bar),
+            "quiet loop slice repeats under the quiet B lead")
+        val quietTail = track { if (it == 102) .1f else .7f }
+        assertFalse(ClubEnginePlanner.seededQuietHolds(quietTail, 90_000, 103_000, loop, bar),
+            "post-loop tail range before the strike must also hold")
+        assertTrue(ClubEnginePlanner.seededQuietHolds(loud, 90_000, 129_000, loop, bar))
     }
 }
