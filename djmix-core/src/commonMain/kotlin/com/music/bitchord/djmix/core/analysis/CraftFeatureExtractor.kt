@@ -525,7 +525,18 @@ object CraftFeatureExtractor {
             if (end > .60f && end > .75f * peak) continue
             val repetition = max(sliceSim(s, start, start + len, len), sliceSim(s, start, start - len, len))
             val seam = if (len == 2) s.alike(start, start + 1) else (s.alike(start, start - 1) + s.alike(start, start + 1)) / 2f
-            val closure = 1f - clamp01(end)
+            // Spec tiers: an instrumental span closes at .90, a vocal that releases before
+            // the bar line (edge quiet, or under 55% of the loop's peak) at 1.0. Between
+            // those the edge level itself scores the closure, and anything under the
+            // planner's .65 floor (ForbiddenFxGuard.LOOP_MIN_VOCAL_CLOSURE) is not a loop
+            // candidate at all: storing it only to have every consumer refuse it breaks
+            // the host loop-boundary audit over the stored corpus.
+            val closure = when {
+                peak < .25f -> .90f
+                end < .25f || end <= .55f * peak -> 1f
+                else -> 1f - clamp01(end)
+            }
+            if (closure < .65f) continue
             var matches = 0
             for (j in 0..(s.bars - len)) if (abs(j - start) >= len && sliceSim(s, start, j, len) >= .85f) matches++
             var level = 0f

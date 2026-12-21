@@ -85,6 +85,27 @@ class CraftFeatureExtractorTest {
     }
 
     @Test
+    fun vocalReleaseScoresFullClosureAndSubFloorClosureIsNotStored() {
+        val song = List(48) { bar -> Bar(chord = 0, kick = if (bar >= 24) .5 else 0.0, hats = if (bar >= 24) .2 else .02) }
+        val pcm = render(song)
+        val best = assertNotNull(extract(pcm)).loops.first()
+        fun vocalOf(edgeMs: (Long) -> Float): FloatArray =
+            FloatArray(pcm.size * 50 / rate) { i ->
+                val t = i * 20L
+                if (t in best.startMs until best.endMs) edgeMs(t) else 0f
+            }
+        // The voice releases before the bar line: edge .3 is under 55% of the .8 peak.
+        val released = assertNotNull(extract(pcm, vocalOf { t -> if (t >= best.endMs - 150) .3f else .8f })).loops
+        val kept = released.firstOrNull { it.endMs == best.endMs }
+        assertNotNull(kept, "a cleanly releasing vocal loop is stored: $released")
+        assertEquals(1f, kept.vocalClosure)
+        // The edge stays at .5 against a .85 peak: neither a release nor a hard cut, and
+        // 1 - .5 lands under the .65 floor every consumer enforces, so nothing is stored.
+        val stuck = assertNotNull(extract(pcm, vocalOf { t -> if (t >= best.endMs - 150) .5f else .85f })).loops
+        assertTrue(stuck.none { it.endMs == best.endMs }, "sub-floor closure loops are not stored: $stuck")
+    }
+
+    @Test
     fun shortOrNotFourFourGivesNothing() {
         val song = List(48) { Bar(0, .5, .1) }
         assertNull(extract(render(song), beatsPerBar = 3))
