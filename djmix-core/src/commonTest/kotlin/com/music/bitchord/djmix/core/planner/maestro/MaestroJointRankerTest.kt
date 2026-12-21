@@ -6,6 +6,7 @@ import com.music.bitchord.djmix.core.contracts.CraftMove
 import com.music.bitchord.djmix.core.contracts.DjLevel
 import com.music.bitchord.djmix.core.contracts.DjTechnique
 import com.music.bitchord.djmix.core.contracts.SongStructureV3
+import com.music.bitchord.djmix.core.contracts.TeaseMask
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.djmix.core.contracts.TransitionGeometry
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
@@ -55,6 +56,28 @@ class MaestroJointRankerTest {
             craft = CraftBlend(CraftMove.PHRASE_LOOP_CARRY, 8, 4))
         val ordered = MaestroJointRanker.craftOrder(request, listOf(longBlend, married, upgrade), null)
         assertEquals(listOf("married-8-8", "phrase-blend"), ordered.take(2).map { it.first.planId })
+    }
+
+    @Test
+    fun cleanMaskedMarriedFloorReplacesMuffleInChosenForTheSameVocalClash() {
+        val request = request()
+        val muffle = entry("muffle-in", overlapMs = 16_000, total = .99,
+            technique = DjTechnique.MUFFLE_FILTER_OPEN)
+        val masked = entry("married-vocal-mask", overlapMs = 32_000, total = .571,
+            craft = CraftBlend(CraftMove.MARRIED, 8, 8, TeaseMask(vocalClash = true)),
+            parts = mapOf("bothAudibleBars" to 16.0, "beforeBars" to 8.0, "afterBars" to 8.0,
+                "incomingLandingFit" to 1.0))
+        val ordered = MaestroJointRanker.craftOrder(request, listOf(muffle, masked), null)
+        assertEquals("married-vocal-mask", ordered.first().first.planId)
+
+        // Without the vocal mask the muffle keeps its lead: the floor has no answer to
+        // the clash the muffle was chosen for.
+        val unmasked = entry("married-plain", overlapMs = 32_000, total = .571,
+            craft = CraftBlend(CraftMove.MARRIED, 8, 8),
+            parts = mapOf("bothAudibleBars" to 16.0, "beforeBars" to 8.0, "afterBars" to 8.0,
+                "incomingLandingFit" to 1.0))
+        val plain = MaestroJointRanker.craftOrder(request, listOf(muffle, unmasked), null)
+        assertEquals("muffle-in", plain.first().first.planId)
     }
 
     @Test
