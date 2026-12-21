@@ -6,12 +6,12 @@ import kotlin.test.assertTrue
 
 class NativeTrackDspCraftGateTest {
 
-    private val rate = 22_050
+    private val sampleRate = 22_050
 
     /** 40 s of audio with a downbeat every 2 s (20 bars): the eligible baseline. */
     private fun eligible(
-        pcmSize: Int = rate * 40,
-        rate: Int = this.rate,
+        pcmSize: Int = sampleRate * 40,
+        rate: Int = sampleRate,
         meter: Int = 4,
         contiguous: Boolean = true,
         downs: List<Long> = (0 until 20).map { it * 2_000L },
@@ -37,7 +37,7 @@ class NativeTrackDspCraftGateTest {
     @Test
     fun tooShortPcmOrLowRateSkips() {
         // Under the extractor's 8 s floor, under its 8 kHz floor.
-        assertFalse(eligible(pcmSize = rate * 8 - 1, downs = (0 until 20).map { it * 300L }))
+        assertFalse(eligible(pcmSize = sampleRate * 8 - 1, downs = (0 until 20).map { it * 300L }))
         assertFalse(eligible(rate = 7_999))
     }
 
@@ -57,7 +57,7 @@ class NativeTrackDspCraftGateTest {
     fun trailingSliverBelowSixteenBarsSkips() {
         // 20 downbeats every 2 s, but the audio ends at 31 s: only 15 starts keep
         // 60% of their bar inside the PCM, mirroring the extractor's bar filter.
-        assertFalse(eligible(pcmSize = rate * 31))
+        assertFalse(eligible(pcmSize = sampleRate * 31))
     }
 
     @Test
