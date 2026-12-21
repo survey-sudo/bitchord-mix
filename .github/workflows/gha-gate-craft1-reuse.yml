@@ -181,7 +181,10 @@ jobs:
           set -uo pipefail
           python3 -m pip install --quiet numpy
           OLD_SHA=4459ec5459986b820282f999000a1841f83be3cb
-          git fetch --depth=5 origin test/craft1-feature-reuse >> out/build.log 2>&1
+          # Fetch the baseline commit directly: fetching the moving feature branch at
+          # depth 5 misses OLD_SHA once it is more than 5 commits behind the tip.
+          git fetch --depth=1 origin "$OLD_SHA" >> out/build.log 2>&1
+          git cat-file -e "$OLD_SHA^{commit}" >> out/build.log 2>&1
           echo "old-src sha: $(git rev-parse $OLD_SHA)" >> out/build.log
           git worktree add --detach "$GITHUB_WORKSPACE/../old-src" "$OLD_SHA" >> out/build.log 2>&1
           (cd "$GITHUB_WORKSPACE/../old-src" && ./gradlew --console=plain :djmix-analysis:installDist >> "$GITHUB_WORKSPACE/out/build.log" 2>&1)
