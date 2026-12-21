@@ -1381,12 +1381,11 @@ class PlaybackService : MediaLibraryService() {
     }
 
     /** Automix's DSP analyzer — see [com.music.bitchord.playback.smart.TrackAnalyzer]. */
-    private val trackAnalyzer = com.music.bitchord.playback.smart.TrackAnalyzer(this, AudioCache) {
-        com.music.bitchord.playback.djmix.PlaybackStemSnapshot(
-            playerMediaIdSnapshot.get(),
-            playerPositionMsSnapshot.get(),
-        )
-    }
+    private val trackAnalyzer = com.music.bitchord.playback.smart.TrackAnalyzer(
+        this, AudioCache,
+        playbackTrackId = { playerMediaIdSnapshot.get() },
+        playbackPositionMs = { playerPositionMsSnapshot.get() },
+    )
 
     private val lyricLinesByTrack = java.util.concurrent.ConcurrentHashMap<String, List<LyricLine>>()
 

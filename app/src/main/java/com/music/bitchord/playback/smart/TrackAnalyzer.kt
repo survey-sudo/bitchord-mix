@@ -47,7 +47,6 @@ import com.music.bitchord.playback.AudioCache
 import com.music.bitchord.playback.AutomixTelemetry
 import com.music.bitchord.playback.mediaIdIn
 import com.music.bitchord.playback.djmix.DjmixHeavyJobLock
-import com.music.bitchord.playback.djmix.PlaybackStemSnapshot
 import com.music.bitchord.playback.djmix.PrepPriority
 import com.music.bitchord.playback.djmix.PrepThermalGate
 import com.music.bitchord.playback.djmix.StemBudgetGate
@@ -152,8 +151,10 @@ internal fun buildStructureNeuralVersion(
 class TrackAnalyzer(
     private val context: Context,
     private val cache: AudioCache,
-    /** Main-thread-owned playback identity/position snapshot; absent evidence fails closed. */
-    private val playbackSnapshot: () -> PlaybackStemSnapshot = { PlaybackStemSnapshot(null, null) },
+    /** Main-thread-owned playback identity snapshot; absent evidence fails closed. */
+    private val playbackTrackId: () -> String? = { null },
+    /** Main-thread-owned playback position snapshot (ms); absent evidence fails closed. */
+    private val playbackPositionMs: () -> Long? = { null },
 ) {
 
     /**
@@ -622,20 +623,18 @@ class TrackAnalyzer(
         }
     }
 
-    /** Current/next queue entry, independent of the live pair preparation deadline. */
     /**
      * Craft 7 fresh-stem budget for the pair's outgoing track: NOMINAL thermal, battery > 20%,
      * and >= 45 s lead to the estimated transition start. Cached windows never consult this.
      */
     private fun freshStemDeferReason(outId: String): String? {
-        val snapshot = playbackSnapshot()
         val out = results[outId]
         val exitMs = out?.let { analysis ->
             val exitSec = analysis.mixOutTime.takeIf { it.isFinite() && it > 0.0 }
                 ?: analysis.outroStartTime.takeIf { it.isFinite() && it > 0.0 }
             exitSec?.let { (it * 1000.0).roundToLong() }
         }
-        val leadMs = StemBudgetGate.leadTimeMs(snapshot.trackId, outId, snapshot.positionMs, exitMs)
+        val leadMs = StemBudgetGate.leadTimeMs(playbackTrackId(), outId, playbackPositionMs(), exitMs)
         return StemBudgetGate.deferReason(
             StemBudgetGate.thermalStatus(context),
             StemBudgetGate.batteryPercent(context),
@@ -643,6 +642,7 @@ class TrackAnalyzer(
         )
     }
 
+    /** Current/next queue entry, independent of the live pair preparation deadline. */
     @Synchronized
     fun requestStemPrefetch(outId: String, inId: String, sampleRate: Int = 48_000) {
         if (released || !stemsEnabled() || outId.isBlank() || inId.isBlank()) return

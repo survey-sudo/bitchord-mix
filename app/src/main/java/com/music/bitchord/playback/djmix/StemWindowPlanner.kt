@@ -753,7 +753,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
         // but must first try the same recipe and then the floor at its frozen exit/cue.
         var preparedRequest = request
         var preparedSelected = selected
-        val freshStemDefer = planV1?.let { host.freshStemDeferReason(it, host.positionSec()) }
+        val freshStemDefer = host.freshStemDeferReason(planV1, host.positionSec())
         val freshStemDeferred = freshStemDefer != null
         if (freshStemDeferred && (needSepOut || needSepIn)) {
             host.telemetryEvent("mix.stems.deferred", mapOf(
@@ -937,7 +937,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                 var stemMsIn = 0L
 
                 val freshBudgetOk = {
-                    planV1?.let { host.freshStemDeferReason(it, host.positionSec()) } == null
+                    host.freshStemDeferReason(planV1, host.positionSec()) == null
                 }
                 if (needSepOut && outRegion != null && outStemInput != null) {
                     val t0 = host.nowMs()
@@ -1350,6 +1350,14 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
         val leadSec = (windowStartSec - host.positionSec()).coerceAtLeast(0.0)
         val readyAtMs = host.nowMs()
 
+        // Queue the main-dispatcher artwork prefetch before publishing PREPARED, so any observer
+        // that reacts to the published state can drain the main dispatcher and see it queued.
+        request.inTrack.mediaItem?.let { item ->
+            host.scope.launch(host.mainDispatcher) {
+                if (!host.isAborted(gen)) host.onArtworkPrefetch(item)
+            }
+        }
+
         host.publishIfCurrent(gen) { cur ->
             cur.copy(
                 state = if (cur.state.ordinal < PrepState.PREPARED.ordinal) PrepState.PREPARED else cur.state,
@@ -1384,12 +1392,6 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                     },
                 ),
             )
-        }
-
-        request.inTrack.mediaItem?.let { item ->
-            host.scope.launch(host.mainDispatcher) {
-                if (!host.isAborted(gen)) host.onArtworkPrefetch(item)
-            }
         }
 
         if (planV1 != null) {
