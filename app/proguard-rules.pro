@@ -101,3 +101,9 @@
 -dontwarn org.conscrypt.**
 -dontwarn com.android.org.conscrypt.**
 -dontwarn io.github.muntashirakon.adb.**
+
+# ---- Capture-QA receiver (qaRelease only) ------------------------------------
+# Manifest-declared and instantiated by the system; absent from every other
+# variant, where this rule matches nothing. tools/qa/check_qa_capture_apk.py
+# proves the class survives in the shipped QA DEX.
+-keep class com.music.bitchord.qa.QaCaptureReceiver { *; }

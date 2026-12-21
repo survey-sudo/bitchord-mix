@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!-- Capture-QA-only entry point (src/qaRelease, flavor qa + release).
+             Exported for `adb shell am broadcast`, but guarded by DUMP, which
+             the shell holds and third-party apps cannot — the same posture as
+             DownloadTestReceiver in src/debug. This receiver exposes ONLY the
+             four pinned actions below: bounded one-shot pre-sink capture arm/
+             stop, one synchronized status/trace sample, and the single
+             One Kiss -> This Is What You Came For pair queue. There is no
+             generic devctl surface in this signed build. -->
+        <receiver
+            android:name="com.music.bitchord.qa.QaCaptureReceiver"
+            android:exported="true"
+            android:permission="android.permission.DUMP">
+            <intent-filter>
+                <action android:name="com.music.bitchord.qa.ARM_CAPTURE" />
+                <action android:name="com.music.bitchord.qa.STOP_CAPTURE" />
+                <action android:name="com.music.bitchord.qa.STATUS" />
+                <action android:name="com.music.bitchord.qa.PAIR_ONKISS" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>
