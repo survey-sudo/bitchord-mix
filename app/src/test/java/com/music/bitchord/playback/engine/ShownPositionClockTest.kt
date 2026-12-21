@@ -1,31 +1,32 @@
 package com.music.bitchord.playback.engine
 
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * The shown-position clock a persistent MediaController extrapolates from, driven by a fake
- * DAC whose rate sits 260 ppm off wall clock (the rate the on-device traces measured).
+ * The shown-position clock, driven by a fake DAC whose rate sits 260 ppm off wall clock
+ * (the rate the on-device traces measured).
  *
- * The controller model is Media3's: it holds the last published (position, wall) pair — the
- * session stamps `eventTimeMs` at publish — and runs the position forward at the shown speed
- * (1x) on wall clock until the next publish. The writer republishes its audio-clock snapshot
- * every 20 ms of wall time; the player poll runs every 20 ms, slipping up to ~110 ms under
- * load as the traces show.
+ * Legacy policy (pre-fix player): the supplier returns the writer's raw frames (up to one
+ * writer block stale beside the session's newer timestamp), steady playback never
+ * re-publishes, and a reader that only sees publishes extrapolates the last
+ * `(position, wall)` pair at 1x on wall clock until the next publish. It must breach
+ * 20 ms — that is the bug.
  *
- * The legacy policy models the pre-fix player: the supplier returns the writer's raw frames
- * (up to one writer block stale beside the session's newer timestamp) and steady playback
- * never re-publishes. It must breach 20 ms — that is the bug. The production policy
- * ([ShownPositionClock]) must stay inside 20 ms across steady playback, a seek and a takeover.
+ * Production policy: shown position travels on a separate pull channel. Every read
+ * (`currentPosition` from the UI poll, or the session supplier at its own publish
+ * instants) extrapolates the writer's one atomic [AudioPresentation] to the read instant,
+ * so the pair describes one instant and no reader free-runs a stale publish. Freshness
+ * never emits transport state: publishes happen on events only (initial play, seek,
+ * takeover), exactly as before the fix, and reads stay inside 20 ms across steady
+ * playback, a seek and a takeover.
  */
 class ShownPositionClockTest {
 
     private companion object {
         const val DAC_RATE = 1.00026 // device playback head vs wall clock, from the traces
         const val WRITER_BLOCK_MS = 20L
-        const val POLL_MS = 20L
         const val DURATION_MS = 180_000L
         const val SEEK_WALL_MS = 90_000L
         const val SEEK_JUMP_MS = 30_000L
@@ -50,23 +51,29 @@ class ShownPositionClockTest {
         return AudioPresentation(frames, frames, -1L, wallMs * 1_000_000L)
     }
 
-    private data class Run(val maxErrorMs: Long, val refreshes: Int)
+    private data class Run(val maxErrorMs: Long, val publishes: Int)
+
+    /** Media3 controller extrapolation of a published pair — the legacy reader model. */
+    private fun extrapolatedMs(publishedMs: Long, publishedWallMs: Long, nowWallMs: Long): Long {
+        val elapsedMs = (nowWallMs - publishedWallMs).coerceAtLeast(0L)
+        return publishedMs + (elapsedMs * SPEED).toLong()
+    }
 
     /**
-     * @param production true: the fixed policy (snapshot extrapolated to the build instant,
-     * drift-gated re-publish from the poll). false: the legacy policy (raw writer frames,
-     * publish on events only).
+     * @param production true: pull reads extrapolate the atomic snapshot to each read
+     *   instant; transport publishes remain events-only. false: legacy policy (raw writer
+     *   frames, publish on events only, readers extrapolate the last publish).
      */
     private fun run(production: Boolean): Run {
         var snapshot = snapshotAt(0L)
         var publishedPosMs = -1L
         var publishedWallMs = 0L
-        var refreshes = 0
+        var publishes = 0
 
         fun publish(posMs: Long, wallMs: Long) {
             publishedPosMs = posMs
             publishedWallMs = wallMs
-            refreshes++
+            publishes++
         }
 
         fun shownAt(wallMs: Long, snapshot: AudioPresentation): Long =
@@ -81,8 +88,6 @@ class ShownPositionClockTest {
         publish(shownAt(0L, snapshot), 0L)
 
         var nextWriterWall = WRITER_BLOCK_MS
-        var nextPollWall = POLL_MS
-        var pollCount = 0
         var maxErrorMs = 0L
         var wallMs = 0L
         while (wallMs <= DURATION_MS) {
@@ -94,26 +99,21 @@ class ShownPositionClockTest {
                 // A seek and a presentation both publish fresh state in the real player.
                 snapshot = snapshotAt(wallMs)
                 publish(shownAt(wallMs, snapshot), wallMs)
-            } else if (wallMs == nextPollWall) {
-                pollCount++
-                if (production) {
-                    val actualMs = shownAt(wallMs, snapshot)
-                    if (ShownPositionClock.needsRefresh(actualMs, publishedPosMs, publishedWallMs, wallMs, SPEED)) {
-                        publish(actualMs, wallMs)
-                    }
-                }
-                // ~110 ms slip every 37th poll: the Main-thread load the traces show.
-                val slip = if (pollCount % 37 == 0) 90L else 0L
-                nextPollWall = wallMs + POLL_MS + slip
             }
             if (publishedPosMs >= 0L && wallMs % 10L == 0L) {
-                val shownMs = ShownPositionClock.extrapolatedMs(publishedPosMs, publishedWallMs, wallMs, SPEED)
+                // Production readers pull the supplier live at each sample; legacy readers
+                // only ever see the last publish and extrapolate it on wall clock.
+                val shownMs = if (production) {
+                    shownAt(wallMs, snapshot)
+                } else {
+                    extrapolatedMs(publishedPosMs, publishedWallMs, wallMs)
+                }
                 val errorMs = kotlin.math.abs(shownMs - heardMs(wallMs))
                 if (errorMs > maxErrorMs) maxErrorMs = errorMs
             }
             wallMs++
         }
-        return Run(maxErrorMs, refreshes)
+        return Run(maxErrorMs, publishes)
     }
 
     @Test
@@ -132,9 +132,8 @@ class ShownPositionClockTest {
             "production policy exceeded the bound (max ${fixed.maxErrorMs} ms)",
             fixed.maxErrorMs <= BOUND_MS,
         )
-        // Drift-gated, not a cadence: a handful of re-publishes over three minutes, never one per poll.
-        assertTrue("expected some drift refreshes, got ${fixed.refreshes}", fixed.refreshes > 2)
-        assertTrue("too many refreshes: ${fixed.refreshes}", fixed.refreshes < 100)
+        // Pull channel only: transport publishes stay events-only (play, seek, takeover).
+        assertEquals("expected events-only publishes, no position-driven emissions", 3, fixed.publishes)
     }
 
     @Test
@@ -153,15 +152,5 @@ class ShownPositionClockTest {
         val snapshot = AudioPresentation(48_000L, 48_000L, -1L, 0L)
         val advanced = ShownPositionClock.extrapolate(snapshot, 10_000_000L, playing = true)
         assertEquals(-1L, advanced.incomingFrames)
-    }
-
-    @Test
-    fun needsRefreshAtBound() {
-        // Published 60 s ago at 1x: a DAC 260 ppm fast has drifted 15.6 ms from the extrapolation.
-        val now = 60_000L
-        assertFalse(ShownPositionClock.needsRefresh(60_005L, 0L, 0L, now, SPEED))
-        assertTrue(ShownPositionClock.needsRefresh(60_016L, 0L, 0L, now, SPEED))
-        // A fresh publish never needs refresh.
-        assertFalse(ShownPositionClock.needsRefresh(1_000L, 1_000L, now, now, SPEED))
     }
 }
