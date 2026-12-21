@@ -615,19 +615,23 @@ internal object MaestroJointRanker {
     /**
      * Per-candidate tiers aligned with [entries]: the [sweepTier] policy, except that a
      * legal gated echo (every S4 precondition at its own placement, Club+) scoring above
-     * the best long sweep outranks that sweep — unless it would collapse an actual clean
-     * long blend (overlap at most half of it), which keeps the sweep's tier protection.
+     * the best long sweep joins that sweep's tier, so its higher total wins — unless it
+     * would collapse an actual clean long blend (overlap at most half of it), which keeps
+     * the sweep's tier protection. Joining the rival tier leaves other moves untouched.
      */
     internal fun sweepTiers(request: PlannerRequest, entries: List<Pair<TransitionPlanV1, CandidateScore>>,
         fadeStartMs: Long?): List<Int> {
         val base = entries.map { (plan, score) -> sweepTier(request, plan, score, fadeStartMs) }
-        val rival = entries.filter { (plan, _) -> plan.choreography?.longSweep == true }
-            .maxByOrNull { it.second.total } ?: return base
+        val rivalIndex = entries.indices.filter { entries[it].first.choreography?.longSweep == true }
+            .maxByOrNull { entries[it].second.total } ?: return base
+        val rival = entries[rivalIndex]
+        val rivalTier = base[rivalIndex]
         return entries.mapIndexed { index, (plan, score) ->
             val legalEcho = ForbiddenFxGuard.isEchoOut(plan.recipeId, plan.choreography?.technique) &&
                 ForbiddenFxGuard.echoPlanRefusal(request, plan) == null
             if (legalEcho && score.total > rival.second.total &&
-                !(isLongCleanBlend(rival.first, rival.second) && collapsesLongBlend(plan, rival.first))) 5
+                !(isLongCleanBlend(rival.first, rival.second) && collapsesLongBlend(plan, rival.first)))
+                maxOf(base[index], rivalTier)
             else base[index]
         }
     }

@@ -6,6 +6,7 @@ import com.music.bitchord.djmix.core.contracts.AcousticVerificationReport
 import com.music.bitchord.djmix.core.contracts.AnalysisLevel
 import com.music.bitchord.djmix.core.contracts.DjLevel
 import com.music.bitchord.djmix.core.contracts.DjTechnique
+import com.music.bitchord.djmix.core.contracts.DropEventV3
 import com.music.bitchord.djmix.core.contracts.PhraseBoundaryV3
 import com.music.bitchord.djmix.core.contracts.SectionType
 import com.music.bitchord.djmix.core.contracts.SongStructureV3
@@ -96,8 +97,14 @@ class ArrivalLiftTest {
 
     @Test
     fun anArrivalThatLandsFarAboveALastBarCostsFitAndALevelOneDoesNot() {
-        val request = pairRequest()
-        val base = assertNotNull(PairPlanner.planPortfolio(request, maxCandidates = 1).winner)
+        val planned = pairRequest()
+        val base = assertNotNull(PairPlanner.planPortfolio(planned, maxCandidates = 1).winner)
+        // The re-dressed DROP_SWAP must land on a real B drop to be scored at all:
+        // earn the base landing with a measured structure drop there (strength 1.0,
+        // so the payoff factor is exactly 1 and totals stay unscaled).
+        val landing = with(MaestroJointRanker) { base.incomingStrikeMs() }.roundToLong()
+        val request = planned.copy(inTrack = planned.inTrack.copy(
+            structure = planned.inTrack.structure.copy(drops = listOf(DropEventV3(landing)))))
         val dropSwap = DjTechnique.DROP_SWAP
         val id = dropSwap.trueDjRecipeId
         val loud = scoreOf(request, candidate(base, dropSwap, id, 12.0))

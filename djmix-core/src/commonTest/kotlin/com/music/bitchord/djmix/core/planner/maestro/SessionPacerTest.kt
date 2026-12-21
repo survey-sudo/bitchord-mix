@@ -7,6 +7,7 @@ import com.music.bitchord.djmix.core.contracts.AcousticVerdict
 import com.music.bitchord.djmix.core.contracts.AnalysisLevel
 import com.music.bitchord.djmix.core.contracts.DjLevel
 import com.music.bitchord.djmix.core.contracts.DjTechnique
+import com.music.bitchord.djmix.core.contracts.DropEventV3
 import com.music.bitchord.djmix.core.contracts.SongStructureV3
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.djmix.core.contracts.TransitionGeometry
@@ -154,13 +155,15 @@ class SessionPacerTest {
 
     private fun request(energy: Int): PlannerRequest {
         val beats = (0L until 128_000L step 500).toList()
+        // B carries a measured drop at 12_000, exactly where plan() lands its riser,
+        // so the tuned RISER_BUILD_DROP candidates are payoff-earned and scored.
         fun track(id: String) = TrackAnalysisV3(
             trackId = id, durationMs = 128_000, analysisLevel = AnalysisLevel.FULL,
             bpm = 120.0, gridConfidence = .95f, beatsMs = beats,
             downbeatsMs = beats.filter { it % 2_000 == 0L },
             keyCamelot = "8A", keyConfidence = .9f,
             energyCurve = List(128) { .7f }, vocalPresence50fps = List(6400) { 0f },
-            structure = SongStructureV3(),
+            structure = if (id == "b") SongStructureV3(drops = listOf(DropEventV3(12_000))) else SongStructureV3(),
         )
         return PlannerRequest(
             1, track("a"), track("b"), djLevel = legacyLevelForEnergy(energy), positionMs = 0,

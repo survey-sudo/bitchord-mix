@@ -90,9 +90,11 @@ class MaestroPlannerTest {
             assertFalse(move.beatMatched)
             val request = PlannerRequest(1, track("from", out), track("to", incoming),
                 djLevel = DjLevel.FESTIVAL, positionMs = 20_000, preferNoStemVariant = true)
-            // The bridge stays a legal, fully built candidate; whether it wins is ranking's call.
-            val bridge = assertNotNull(PairPlanner.planPortfolio(request, maxCandidates = 64).candidates
-                .mapNotNull { it.choreography }
+            // The bridge stays a legal, fully built candidate in the admitted pool;
+            // whether it wins (or makes a top-3 portfolio) is ranking's call.
+            val pool = ClubEnginePlanner.candidatePool(request, BuiltInRecipeCatalog.entries)
+            val bridge = assertNotNull(MaestroJointRanker.scored(pool.request, pool.candidates)
+                .mapNotNull { (plan, _) -> plan.choreography }
                 .firstOrNull { it.technique == DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE })
             assertEquals(echoBeats, bridge.echoBeats, 1e-6f)
         }

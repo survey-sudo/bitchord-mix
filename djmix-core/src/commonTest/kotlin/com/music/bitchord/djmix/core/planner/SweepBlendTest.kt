@@ -4,6 +4,7 @@ import com.music.bitchord.djmix.core.contracts.AnalysisLevel
 import com.music.bitchord.djmix.core.contracts.BlendTempoClock
 import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.DjLevel
+import com.music.bitchord.djmix.core.contracts.DjTechnique
 import com.music.bitchord.djmix.core.contracts.EnvelopeKind
 import com.music.bitchord.djmix.core.contracts.PhraseBoundaryV3
 import com.music.bitchord.djmix.core.contracts.SectionType
@@ -12,6 +13,7 @@ import com.music.bitchord.djmix.core.contracts.StructureSectionV3
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.recipes.ClubEngineCurves
+import com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard
 import kotlin.math.abs
 import kotlin.math.ln
 import kotlin.math.roundToLong
@@ -54,16 +56,26 @@ class SweepBlendTest {
     @Test fun temposNothingCanShareGetAShortHandoverAtTheirOwnSpeedsBelowFestival() {
         val out = track("a", 100.0)
         val incoming = track("b", 136.0)
-        for (level in listOf(DjLevel.SUBTLE, DjLevel.CLUB)) {
-            val plan = winner(out, incoming, level)
-            val move = assertNotNull(plan.choreography)
-            assertTrue(move.longSweep && !move.beatMatched, "$level: ${plan.planId}")
-            assertNull(move.blendTempoClock)
-            assertEquals(1.0, move.outgoingRate)
-            assertEquals(1.0, move.incomingRate)
-            assertTrue(plan.swapDownbeatMs - plan.frozenExitMs in 3_000..6_500, "${plan.swapDownbeatMs - plan.frozenExitMs}")
-            assertTrue(out.structure.phrases.any { abs(it.timeMs - plan.swapDownbeatMs) <= 1 })
-        }
+        // Below CLUB the gated echo is tier-blocked, so the soft sweep hands over.
+        val subtle = winner(out, incoming, DjLevel.SUBTLE)
+        val subtleMove = assertNotNull(subtle.choreography)
+        assertTrue(subtleMove.longSweep && !subtleMove.beatMatched, "SUBTLE: ${subtle.planId}")
+        assertNull(subtleMove.blendTempoClock)
+        assertEquals(1.0, subtleMove.outgoingRate)
+        assertEquals(1.0, subtleMove.incomingRate)
+        assertTrue(subtle.swapDownbeatMs - subtle.frozenExitMs in 3_000..6_500, "${subtle.swapDownbeatMs - subtle.frozenExitMs}")
+        assertTrue(out.structure.phrases.any { abs(it.timeMs - subtle.swapDownbeatMs) <= 1 })
+
+        // At CLUB a higher-scoring legal gated echo wins over the long sweep, still
+        // handing over at native speeds with no tempo manipulation anywhere.
+        val club = winner(out, incoming, DjLevel.CLUB)
+        val clubMove = assertNotNull(club.choreography)
+        assertEquals(DjTechnique.DUB_ECHO_FREEZE, clubMove.technique, "CLUB: ${club.planId}")
+        assertEquals(1.0, club.recipeParams[ForbiddenFxGuard.ECHO_GUARD_APPROVED_PARAM])
+        assertTrue(!clubMove.beatMatched)
+        assertNull(clubMove.blendTempoClock)
+        assertEquals(1.0, clubMove.outgoingRate)
+        assertEquals(1.0, clubMove.incomingRate)
     }
 
     @Test fun aSongWithoutASteadyBeatIsNeverStretchedOntoAnother() {
@@ -75,7 +87,15 @@ class SweepBlendTest {
         }
         val incoming = track("b", 120.0).copy(beatsMs = wandering, downbeatsMs = wandering.filterIndexed { i, _ -> i % 4 == 0 })
         val plan = winner(steady, incoming, DjLevel.CLUB)
-        assertTrue(plan.choreography?.longSweep == true && plan.choreography?.beatMatched == false, plan.planId)
+        // Never stretched onto the shared grid: at CLUB the winner is the soft sweep
+        // or a legal gated echo over it, both unjustified-tempo-free handovers.
+        val move = assertNotNull(plan.choreography)
+        assertTrue(move.beatMatched == false && move.outgoingRate == 1.0 && move.incomingRate == 1.0 &&
+            move.blendTempoClock == null, plan.planId)
+        assertTrue(move.longSweep || move.technique == DjTechnique.DUB_ECHO_FREEZE, plan.planId)
+        if (move.technique == DjTechnique.DUB_ECHO_FREEZE) {
+            assertEquals(1.0, plan.recipeParams[ForbiddenFxGuard.ECHO_GUARD_APPROVED_PARAM])
+        }
     }
 
     @Test fun theTwoFiltersAlwaysAddUpToOneSong() {
