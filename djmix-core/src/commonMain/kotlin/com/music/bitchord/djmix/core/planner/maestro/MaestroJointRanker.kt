@@ -492,12 +492,14 @@ internal object MaestroJointRanker {
                     score.parts["bassCollisionCost"] == 0.0 &&
                     (fadeStartMs == null || plan.outgoingRhythmAt(plan.overlapDurationMs.toDouble()) <= fadeStartMs)
             }
-        // A craft move earns the top slot only when it is competitive with the clean blend it would displace.
+        // A craft move may collapse a clean long blend only when it is competitive with it.
+        val cleanBest = best?.takeIf { isLongCleanBlend(it.first, it.second) }
         val scoreFloor = maxOf(replacement.second.total, best?.second?.total ?: Double.NEGATIVE_INFINITY)
         val upgrades = ranked.filter { (plan, score) ->
             val kind = plan.choreography?.craft?.move
             kind != null && kind != CraftMove.MARRIED && (spaced || kind == CraftMove.CROSSING_FILTERS) &&
-                score.total >= scoreFloor - tolerance &&
+                (cleanBest == null || !collapsesLongBlend(plan, cleanBest.first) ||
+                    score.total >= scoreFloor - tolerance) &&
                 score.parts["simulatedEnergyCost"] == 0.0 && score.parts["dualVocalCost"] == 0.0 &&
                 score.parts["inLandsOnBar"] == 1.0 && plan.requiredStems.isEmpty() &&
                 (fadeStartMs == null || plan.outgoingRhythmAt(plan.overlapDurationMs.toDouble()) <= fadeStartMs)
@@ -556,11 +558,20 @@ internal object MaestroJointRanker {
             (score.parts["stitch"] == 1.0 || move.outgoingLoopStartSec != null || !sixteen)
         if (!replaceable) return false
         // A full-length clean blend is not given up for a shorter arrangement that collapses the overlap.
-        val longCleanBlend = plainBlend && score.parts["defaultLongBlend"] == 1.0 && score.parts["stitch"] != 1.0
-        if (longCleanBlend && replacement != null &&
-            replacement.overlapDurationMs <= plan.overlapDurationMs * LONG_BLEND_REPLACEMENT_FLOOR) return false
+        if (replacement != null && isLongCleanBlend(plan, score) &&
+            collapsesLongBlend(replacement, plan)) return false
         return true
     }
+
+    private fun isLongCleanBlend(plan: TransitionPlanV1, score: CandidateScore): Boolean {
+        val move = plan.choreography ?: return false
+        val plainBlend = move.technique in setOf(DjTechnique.PHRASE_BLEND, DjTechnique.VELVET_BLEND, DjTechnique.LR4_BASS_SWAP) &&
+            plan.requiredStems.isEmpty() && !move.technique.isStemDependentMove && move.incomingLoopStartSec == null
+        return plainBlend && score.parts["defaultLongBlend"] == 1.0 && score.parts["stitch"] != 1.0
+    }
+
+    private fun collapsesLongBlend(plan: TransitionPlanV1, longBlend: TransitionPlanV1): Boolean =
+        plan.overlapDurationMs <= longBlend.overlapDurationMs * LONG_BLEND_REPLACEMENT_FLOOR
 
     /**
      * A policy, not a score: when two songs can share a gradual speed change, no cut replaces it; and when they

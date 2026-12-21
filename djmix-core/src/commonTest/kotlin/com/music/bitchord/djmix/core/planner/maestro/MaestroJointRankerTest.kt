@@ -31,6 +31,32 @@ class MaestroJointRankerTest {
     }
 
     @Test
+    fun loopCarrySurvivesWhenItDoesNotCollapseCleanLongBlend() {
+        val request = request()
+        val longBlend = entry("phrase-blend", overlapMs = 42_945, total = .966,
+            parts = mapOf("beforeBars" to 7.9, "afterBars" to 7.9, "incomingLandingFit" to .72,
+                "defaultLongBlend" to 1.0))
+        val married = married("married-8-8", 8, 8, overlapMs = 32_819, total = .613)
+        val upgrade = entry("phrase-loop-carry", overlapMs = 24_589, total = .423,
+            craft = CraftBlend(CraftMove.PHRASE_LOOP_CARRY, 8, 4))
+        val ordered = MaestroJointRanker.craftOrder(request, listOf(longBlend, married, upgrade), null)
+        assertEquals("phrase-loop-carry", ordered.first().first.planId)
+    }
+
+    @Test
+    fun loopCarryBlockedWhenItCollapsesCleanLongBlend() {
+        val request = request()
+        val longBlend = entry("phrase-blend", overlapMs = 57_723, total = .995,
+            parts = mapOf("beforeBars" to 8.0, "afterBars" to 8.0, "incomingLandingFit" to .72,
+                "defaultLongBlend" to 1.0))
+        val married = married("married-8-8", 8, 8, overlapMs = 35_198, total = .571)
+        val upgrade = entry("phrase-loop-carry", overlapMs = 26_406, total = .325,
+            craft = CraftBlend(CraftMove.PHRASE_LOOP_CARRY, 8, 4))
+        val ordered = MaestroJointRanker.craftOrder(request, listOf(longBlend, married, upgrade), null)
+        assertEquals(listOf("married-8-8", "phrase-blend"), ordered.take(2).map { it.first.planId })
+    }
+
+    @Test
     fun cleanMarriedBlendsPreferLongerWithinTightScoreMargin() {
         val request = request()
         val longBlend = entry("phrase-blend", overlapMs = 45_287, total = 1.042,
