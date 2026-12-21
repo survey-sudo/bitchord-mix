@@ -27,6 +27,7 @@ import com.music.bitchord.djmix.core.planner.ClubEnginePlanner
 import com.music.bitchord.djmix.core.planner.CraftAnchors
 import com.music.bitchord.djmix.core.planner.CraftPlanner
 import com.music.bitchord.djmix.core.planner.PlannerRequest
+import com.music.bitchord.djmix.core.planner.maestro.MaestroJointRanker
 import com.music.bitchord.djmix.core.planner.maestro.SessionPacer
 import kotlin.math.roundToLong
 import kotlin.test.Test
@@ -444,6 +445,42 @@ class ForbiddenFxGuardTest {
         assertTrue(candidates.isNotEmpty(), "other moves still planned")
         assertTrue(candidates.none { it.choreography?.technique in ForbiddenFxGuard.PAYOFF_GATED_TECHNIQUES },
             "no drop move fires without a real B drop: ${candidates.map { it.choreography?.technique }}")
+    }
+
+    @Test fun scoredDropMovesScaleTotalByTheRealPayoffAtLanding() {
+        fun earnedPool(payoff: Float): List<Pair<TransitionPlanV1, MaestroJointRanker.CandidateScore>> {
+            val incoming = track(
+                "b", bpm = 120.0,
+                craft = craft(bars = 64, payoffs = listOf(
+                    PayoffBar(bar = 16, timeMs = 32_000, kind = PayoffKind.DROP, score = payoff, subRiseDb = 8f, buildTension = .8f),
+                )),
+                drops = listOf(DropEventV3(16_000, strength = .9f), DropEventV3(32_000, strength = .9f)),
+            )
+            val request = PlannerRequest(1, track("a", bpm = 120.0), incoming,
+                djLevel = DjLevel.CLUB, positionMs = 20_000, preferNoStemVariant = true)
+            val candidates = ClubEnginePlanner.generateCandidates(request, BuiltInRecipeCatalog.entries).candidates
+            return MaestroJointRanker.scored(request, candidates)
+        }
+
+        val strong = earnedPool(.86f).filter { it.first.choreography?.technique in ForbiddenFxGuard.PAYOFF_GATED_TECHNIQUES }
+        assertTrue(strong.isNotEmpty(), "earned drop moves reach scoring")
+        for ((_, score) in strong) {
+            val payoff = score.parts.getValue("payoffScore")
+            assertEquals(.86, payoff, 1e-9)
+            assertEquals((score.fit + score.parts.getValue("tilt")) * payoff, score.total, 1e-9)
+        }
+
+        // Same pair, threshold-grade payoff: every gated total scales down by .70/.86.
+        val weak = earnedPool(.70f)
+        for ((plan, score) in strong) {
+            val match = weak.firstOrNull { (other, _) -> other.choreography?.technique == plan.choreography?.technique &&
+                other.frozenExitMs == plan.frozenExitMs && other.frozenEntryMs == plan.frozenEntryMs &&
+                other.overlapDurationMs == plan.overlapDurationMs }
+            assertNotNull(match, "same gated placement scored at threshold payoff: $plan")
+            assertEquals(.70, match.second.parts.getValue("payoffScore"), 1e-9)
+            assertTrue(kotlin.math.abs(match.second.total / score.total - .70 / .86) < .01,
+                "total scales with the real payoff: ${score.total} -> ${match.second.total}")
+        }
     }
 
     @Test fun unearnedRiserPlansAreRefusedAndUnearnedRiserFlangerLanesAreSuppressed() {
