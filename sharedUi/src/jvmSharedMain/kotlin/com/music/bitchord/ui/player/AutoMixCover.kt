@@ -139,6 +139,8 @@ internal class AutoMixCoverState(
             armedGeneration = null
             return
         }
+        frozen?.takeIf { gate.allows(it.generation) && visual.followsArtwork(it.generation, it.incoming) }
+            ?.let(::promote)
         when (visual.phase) {
             AutoMixVisualPhase.ARMED -> {
                 active = null
@@ -163,7 +165,9 @@ internal class AutoMixCoverState(
                         PairFrames(
                             visual.generation, visual.outgoing.identity, visual.incoming.identity,
                             AutoMixCoverFrames(outgoing, incoming, visual.generation) {
-                                AutoMixRevealClock.progress(latest?.takeIf { it.generation == visual.generation }, progress)
+                                val sample = latest
+                                if (sample?.followsArtwork(visual.generation, visual.incoming.identity) == true) 1f
+                                else AutoMixRevealClock.progress(sample?.takeIf { it.generation == visual.generation }, progress)
                             },
                         )
                     } else null

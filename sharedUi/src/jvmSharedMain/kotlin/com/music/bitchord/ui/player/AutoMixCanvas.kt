@@ -52,7 +52,7 @@ internal class AutoMixCanvasPair {
         seenGeneration = state.generation
         return AutoMixCanvasTracks(
             state.generation, state.outgoing.identity, state.incoming.identity,
-            shownClip.takeIf { shownEntry == entry }?.takeUnless { it.retiresBeforeAutoMix },
+            displayedClip(state.outgoing.identity)?.takeUnless { it.retiresBeforeAutoMix },
         ).also { visual = it }
     }
 
@@ -60,8 +60,14 @@ internal class AutoMixCanvasPair {
         visual = null
     }
 
+    private fun displayedClip(entry: QueueEntryIdentity) =
+        // Metadata may already identify B while the main slot still belongs
+        // to A. If we promoted B's live decoder, prefer it over that report.
+        promoted?.takeIf { it.incoming == entry && it.liveIncoming }?.incomingClip
+            ?: shownClip.takeIf { shownEntry == entry }
+
     fun beginMix(tracks: AutoMixCanvasTracks) {
-        val shown = shownClip.takeIf { shownEntry == tracks.outgoing }
+        val shown = displayedClip(tracks.outgoing)
         // A Spotify Canvas is the whole phone screen, not a slot either picture can
         // share. It fades back to its cover before the reveal, which then runs on stills.
         tracks.retiringClip = shown?.takeIf { it.retiresBeforeAutoMix }
@@ -78,6 +84,20 @@ internal class AutoMixCanvasPair {
         tracks.gestureOutgoing = null
         promoted = tracks.takeIf { it.liveIncoming }
         clear()
+    }
+
+    /** The new snapshot can subsume COMPLETED; keep the live decoder for the exact selected track. */
+    fun retainLanding(
+        tracks: AutoMixCanvasTracks,
+        next: AutoMixVisualState?,
+        selected: QueueEntryIdentity?,
+        gate: AutoMixArtworkGate,
+    ): Boolean {
+        if (selected != tracks.incoming || !gate.allows(tracks.generation) ||
+            next?.followsArtwork(tracks.generation, tracks.incoming) != true
+        ) return false
+        finish(tracks)
+        return true
     }
 
     fun invalidatePromotion() { promoted = null }
@@ -143,6 +163,7 @@ internal class AutoMixCanvasTracks(
         // is already scheduled, don't paint the collector's older audio sample.
         val observed = progress
         val sample = visualSample()
+        if (sample?.followsArtwork(generation, incoming) == true) return 1f
         if (sample?.generation != generation || sample.artworkWindow == null) return 0f
         return AutoMixArtworkTuning.revealProgress(
             AutoMixRevealClock.progress(sample, maxOf(observed, sample.artworkProgress)),
@@ -238,6 +259,12 @@ internal fun rememberAutoMixCanvasPair(
                 }
             }
             feed.collect { state ->
+                val previous = active
+                if (previous != null && pair.retainLanding(previous, state, currentEntry, artworkGate)) {
+                    resolve?.cancel()
+                    timeout?.cancel()
+                    active = null
+                }
                 if (state == null || (!state.mixActive && state.phase != AutoMixVisualPhase.ARMED) ||
                     state.artworkProgress >= 1f ||
                     (state.swapSeconds != null && state.artworkWindow == null)

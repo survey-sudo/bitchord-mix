@@ -3,6 +3,11 @@
 One short section per build (Part B11.3). Install with `adb install -r`
 only — never uninstall, never clear data. versionCode only goes up.
 
+## 1.11.1-mix+72 (vc167 / AE 4)
+
+- **Now Playing artwork:** Keep the incoming cover, animated Canvas, and backdrop in place when one AutoMix ends and the next prepares. This prevents the outgoing cover from flashing back during consecutive transitions.
+- AutoMix audio, blend selection, and analysis are unchanged.
+
 ## 1.11.1-mix+71 (vc166 / AE 4)
 
 Songs are split into their real parts by a bundled section model, transitions line up with those parts,

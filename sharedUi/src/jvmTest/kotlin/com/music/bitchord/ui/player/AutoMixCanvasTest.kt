@@ -162,6 +162,53 @@ class AutoMixCanvasTest {
     }
 
     @Test
+    fun drawBetweenCompletionAndCollectionStaysOnTheIncomingCanvas() {
+        val window = AutoMixArtworkWindow(1.0, 3.0)
+        var sample = visual.copy(phase = AutoMixVisualPhase.MIXING, artworkWindow = window)
+        val tracks = AutoMixCanvasTracks(visual.generation, outgoing, incoming, null) { sample }
+        tracks.windowOpen = true
+        tracks.incomingClip = clip
+        tracks.reportIncoming(true)
+        assertTrue(tracks.sealIncoming())
+        tracks.progress = 0.99975f
+
+        val next = AutoMixVisualState(
+            2L, visual.incoming, visual.outgoing, previousArtworkGeneration = 1L,
+        )
+        sample = next
+        assertEquals(1f, tracks.standbyOpacity(), "the old Canvas can be drawn before its collector wakes")
+        sample = next.copy(previousArtworkGeneration = null)
+        assertEquals(0f, tracks.standbyOpacity(), "cancellation provides no predecessor")
+        sample = next.copy(outgoing = next.outgoing.copy(identity = incoming.copy(occurrence = 1)))
+        assertEquals(0f, tracks.standbyOpacity(), "the same media id is not the same queue occurrence")
+    }
+
+    @Test
+    fun nextMixPinsThePromotedDecoderAndNotTheOldSlotWithNewMetadata() {
+        val owner = AutoMixCanvasPair()
+        val aCanvas = CanvasArtwork("a.mp4")
+        owner.displayed(outgoing, aCanvas, rendered = true)
+        val tracks = requireNotNull(owner.start(visual, outgoing))
+        owner.beginMix(tracks)
+        tracks.incomingClip = clip
+        tracks.incomingReady = true
+        assertTrue(tracks.sealIncoming())
+        owner.displayed(incoming, aCanvas, rendered = true)
+        val next = AutoMixVisualState(
+            2L, visual.incoming, visual.outgoing, previousArtworkGeneration = 1L,
+        )
+        val gate = AutoMixArtworkGate()
+        assertFalse(owner.retainLanding(tracks, next, outgoing, gate))
+        assertFalse(owner.retainLanding(tracks, next, incoming, gate.copy(skipThrough = 1L)))
+        assertFalse(owner.retainLanding(tracks, next.copy(previousArtworkGeneration = null), incoming, gate))
+        assertTrue(owner.retainLanding(tracks, next, incoming, gate))
+        assertSame(tracks, owner.promoted)
+        val newTracks = requireNotNull(owner.start(next, incoming))
+        owner.beginMix(newTracks)
+        assertSame(clip, newTracks.pinnedClip)
+    }
+
+    @Test
     fun revealDrawUsesTheCurrentAudioSampleEvenWhenTheCollectorIsBehind() {
         val window = AutoMixArtworkWindow(1.0, 3.0)
         var sample = visual.copy(phase = AutoMixVisualPhase.MIXING, artworkWindow = window)

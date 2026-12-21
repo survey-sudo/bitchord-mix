@@ -85,8 +85,14 @@ data class AutoMixVisualState(
     val artworkProgress: Float = 0f,
     /** System.nanoTime() when [audioSeconds] was sampled; 0 when unknown. */
     val sampledAtNanos: Long = 0L,
+    /** A completed dissolve into this pair's outgoing occurrence, even if its final sample was conflated. */
+    val previousArtworkGeneration: Long? = null,
 ) {
     val mixActive: Boolean get() = phase == AutoMixVisualPhase.MIXING
+
+    /** A new visual run can take over the artwork only from that exact queue occurrence. */
+    fun followsArtwork(generation: Long, selected: QueueEntryIdentity): Boolean =
+        previousArtworkGeneration == generation && this.generation > generation && outgoing.identity == selected
 
     /**
      * [artworkProgress] carried forward from its sample to a display frame at [frameNanos]

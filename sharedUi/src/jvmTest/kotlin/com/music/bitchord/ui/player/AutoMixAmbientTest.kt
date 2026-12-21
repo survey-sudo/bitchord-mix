@@ -55,6 +55,20 @@ class AutoMixAmbientTest {
     }
 
     @Test
+    fun onlyTheExactSettledTrackCanCarryItsPreparedBackdropIntoTheNextMix() {
+        val prepared = PreparedAutoMixAmbient(mix.generation, "b-art")
+        val next = AutoMixVisualState(
+            2L, mix.incoming, AutoMixVisualTrack(other, 2, null), previousArtworkGeneration = mix.generation,
+        )
+        val gate = AutoMixArtworkGate()
+        assertSame(prepared, continuedArtworkAmbient(next, incoming, "b-art", gate, prepared))
+        assertNull(continuedArtworkAmbient(next, outgoing, "b-art", gate, prepared))
+        assertNull(continuedArtworkAmbient(next, incoming, "not-b-art", gate, prepared))
+        assertNull(continuedArtworkAmbient(next, incoming, "b-art", off, prepared))
+        assertNull(continuedArtworkAmbient(next.copy(previousArtworkGeneration = null), incoming, "b-art", gate, prepared))
+    }
+
+    @Test
     fun preferenceCleanupDropsOnlyBlockedPreparedAmbient() {
         val original = preparedAutoMixAmbient
         try {
