@@ -185,6 +185,13 @@ the owner's latest request decide what is actually built.
   `p7-placement-length`, `r9-planner`, `c2-dub-echo-blend`).
   `bitchord-unified` is a former name; do not recreate it or push to the archived
   `bitchord-mix-legacy`.
+- The development machine can disappear at any time. Commit and push each
+  small, coherent change immediately to the assigned Git branch, including
+  before long tests, pauses and handoffs. Use a separate topic branch for
+  unfinished work. Verify the remote SHA with git ls-remote and report
+  any failed push promptly. Never force-push. Review staged paths and diffs
+  because origin is public. Keep credentials, device data, recordings,
+  private research and build outputs out of Git.
 - Build hosts (owner direction 2026-12-21: the goal is that nobody lags):
   - **GitHub Actions** for unit tests and APKs: push to a `test/<topic>` branch
     (never publishes a Release) and report the run URL. Signed builds also go here
