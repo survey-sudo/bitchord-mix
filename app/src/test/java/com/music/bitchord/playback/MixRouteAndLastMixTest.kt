@@ -18,9 +18,10 @@ import org.junit.Test
 
 class MixRouteAndLastMixTest {
     @Test
-    fun onlyBluetoothHeadsetsAndSpeakersGetMinusOnePointFive() {
+    fun bluetoothCeilingSplitsByCodecAndOtherRoutesStayAtMinusOne() {
         val bluetooth = listOf("A2DP", "LE Audio")
         for (profile in bluetooth) {
+            val codec = if (profile == "LE Audio") "LC3" else "LDAC"
             assertEquals(
                 profile,
                 -1.5f,
@@ -28,6 +29,10 @@ class MixRouteAndLastMixTest {
                     AudioOutputStatus.Snapshot(
                         routeKind = AudioRouting.Kind.BLUETOOTH,
                         bluetoothProfile = profile,
+                        bluetoothTelemetry = com.music.bitchord.playback.audio.bluetooth.BluetoothTelemetry(
+                            codecName = codec,
+                            isAuthoritative = true,
+                        ),
                     ),
                 ),
                 0f,
@@ -38,6 +43,7 @@ class MixRouteAndLastMixTest {
             AudioDeviceInfo.TYPE_BLE_HEADSET,
             AudioDeviceInfo.TYPE_BLE_SPEAKER,
         )) {
+            val codec = if (type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP) "LDAC" else "LC3"
             assertEquals(
                 "type $type",
                 -1.5f,
@@ -46,6 +52,28 @@ class MixRouteAndLastMixTest {
                         routeKind = AudioRouting.Kind.BLUETOOTH,
                         bluetoothProfile = "LE Audio",
                         bluetoothDeviceType = type,
+                        bluetoothTelemetry = com.music.bitchord.playback.audio.bluetooth.BluetoothTelemetry(
+                            codecName = codec,
+                            isAuthoritative = true,
+                        ),
+                    ),
+                ),
+                0f,
+            )
+        }
+        for (codec in listOf("AAC", "SBC", "Unknown")) {
+            assertEquals(
+                codec,
+                -2.0f,
+                AudioOutputStatus.mixLimiterCeilingDb(
+                    AudioOutputStatus.Snapshot(
+                        routeKind = AudioRouting.Kind.BLUETOOTH,
+                        bluetoothProfile = "A2DP",
+                        bluetoothDeviceType = AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+                        bluetoothTelemetry = com.music.bitchord.playback.audio.bluetooth.BluetoothTelemetry(
+                            codecName = codec,
+                            isAuthoritative = true,
+                        ),
                     ),
                 ),
                 0f,

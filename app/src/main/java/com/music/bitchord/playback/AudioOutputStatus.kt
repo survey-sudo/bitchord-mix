@@ -213,8 +213,21 @@ object AudioOutputStatus {
     val current = MutableStateFlow(Snapshot())
 
     private const val DEFAULT_MIX_CEILING_DBTP = -1.0f
-    private const val BLUETOOTH_MIX_CEILING_DBTP = -1.5f
+    private const val BLUETOOTH_HIGH_BITRATE_MIX_CEILING_DBTP = -1.5f
+    private const val BLUETOOTH_LEGACY_MIX_CEILING_DBTP = -2.0f
     private val BLUETOOTH_MIX_PROFILES = setOf("A2DP", "LE Audio")
+
+    /**
+     * Codecs that get the -1.5 dBTP ceiling (LDAC, LC3, aptX HD, aptX Lossless).
+     * Every other Bluetooth codec — AAC, SBC, standard aptX, and any unknown or
+     * unreported codec — falls back conservatively to -2.0 dBTP.
+     */
+    private val BLUETOOTH_HIGH_BITRATE_CODECS = setOf(
+        "ldac",
+        "lc3",
+        "aptxhd",
+        "aptxlossless",
+    )
 
     const val DEFAULT_BASS_SWAP_HZ = 150f
     const val PHONE_BASS_SWAP_HZ = 240f
@@ -242,12 +255,19 @@ object AudioOutputStatus {
     }
 
     /**
-     * Ceiling for the mix limiter: Bluetooth headsets and speakers (A2DP, BLE headset/speaker)
-     * get extra headroom for their codec/AGC stage; every other, unknown or offline route stays -1.0.
+     * True-peak ceiling for the mix limiter, split by Bluetooth codec:
+     * - Modern / high-bitrate Bluetooth codecs (LDAC, LC3, aptX HD, aptX Lossless): -1.5 dBTP
+     * - Lossy legacy Bluetooth codecs (AAC, SBC) and unknown/unreported Bluetooth codecs: -2.0 dBTP
+     * - Every other route (wired, USB, speaker, HDMI, hearing aid, offline): -1.0 dBTP
      */
     fun mixLimiterCeilingDb(snapshot: Snapshot = current.value): Float = when {
         snapshot.routeKind == AudioRouting.Kind.BLUETOOTH &&
-            snapshot.isBluetoothHeadsetOrSpeaker() -> BLUETOOTH_MIX_CEILING_DBTP
+            snapshot.isBluetoothHeadsetOrSpeaker() ->
+            if (snapshot.usesHighBitrateBluetoothCodec()) {
+                BLUETOOTH_HIGH_BITRATE_MIX_CEILING_DBTP
+            } else {
+                BLUETOOTH_LEGACY_MIX_CEILING_DBTP
+            }
         else -> DEFAULT_MIX_CEILING_DBTP
     }
 
@@ -257,6 +277,21 @@ object AudioOutputStatus {
         AudioDeviceInfo.TYPE_BLE_SPEAKER -> true
         null -> bluetoothProfile in BLUETOOTH_MIX_PROFILES
         else -> false
+    }
+
+    private fun Snapshot.usesHighBitrateBluetoothCodec(): Boolean {
+        val codec = bluetoothTelemetry?.codecName
+            ?.lowercase()
+            ?.filter { it.isLetterOrDigit() }
+            .orEmpty()
+        if (codec.isNotEmpty() && codec != "unknown" && codec != "systemmanaged") {
+            return codec in BLUETOOTH_HIGH_BITRATE_CODECS
+        }
+        // No negotiated codec reported yet: LE Audio is LC3 by definition; classic
+        // A2DP defaults conservatively to the legacy AAC/SBC ceiling.
+        return bluetoothProfile == "LE Audio" ||
+            bluetoothDeviceType == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+            bluetoothDeviceType == AudioDeviceInfo.TYPE_BLE_SPEAKER
     }
 
     fun publish(
