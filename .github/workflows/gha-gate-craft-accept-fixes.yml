@@ -86,6 +86,8 @@ jobs:
         run: |
           set -uo pipefail
           CAND_SHA=353e5228033a1fcdcf70b3d753618c5671a266fd
+          git fetch --depth=1 origin test/automix-plan-candidate >> out/build.log 2>&1
+          test "$(git rev-parse FETCH_HEAD)" = "$CAND_SHA"
           git worktree add --detach "$GITHUB_WORKSPACE/../candidate-src" "$CAND_SHA" >> out/build.log 2>&1
           cd "$GITHUB_WORKSPACE/../candidate-src"
           ./gradlew --console=plain :djmix-analysis:installDist >> "$GITHUB_WORKSPACE/out/build.log" 2>&1
@@ -190,12 +192,14 @@ jobs:
               r = subprocess.run([binpath, "--add-craft", "--analysis", str(base), "--wav", str(wav), "--out", str(outj)], capture_output=True, text=True, timeout=600)
               if r.returncode != 0:
                   raise SystemExit(f"add-craft failed {binpath} {base}: {r.stdout} {r.stderr}")
-              return json.loads(outj.read_text())["craft"]
+              ms = r.stdout.strip().split("\t")[-1] if r.stdout.strip() else "?"
+              return json.loads(outj.read_text())["craft"], ms
           LISTF = ["barStartMs","subDb","lowMidDb","midDb","highDb","rmsDb","onsetRate","vocal","payoff","hats16"]
           SCALF = ["phraseConfidence","coreRmsDb","swing","percussive"]
           for tid, base, wav in jobs:
-              a = extract(cand, base, wav, tid+"-cand")   # double (353e5228)
-              b = extract(ours, base, wav, tid+"-ours")  # float (this branch)
+              a, ms_a = extract(cand, base, wav, tid+"-cand")   # double (353e5228)
+              b, ms_b = extract(ours, base, wav, tid+"-ours")  # float (this branch)
+              print(f"== {tid} extract_ms cand(double)={ms_a} ours(float)={ms_b}")
               print(f"== {tid} (bars cand={len(a['barStartMs'])} ours={len(b['barStartMs'])} phrase {a['phraseOffset']}/{a['phraseOffset8']} -> {b['phraseOffset']}/{b['phraseOffset8']})")
               for f in LISTF:
                   va, vb = a.get(f) or [], b.get(f) or []
@@ -213,6 +217,39 @@ jobs:
               print(f"  loops identical(startBar,bars): {la==lb} cand={a.get('loops')} ours={b.get('loops')}")
           PYEOF
           cat out/fft-drift.txt
+
+      - name: Fixture plan surveys (loop/hook diagnostics, both binaries)
+        env:
+          JAVA_OPTS: "-Djava.library.path=${{ github.workspace }}/djmix-analysis/build/host-native -Xmx1500m"
+        run: |
+          set -uo pipefail
+          python3 - <<'PYEOF' > out/fixture-survey.txt 2> out/fixture-survey.err
+          import json, subprocess, shutil
+          from pathlib import Path
+          pairs = [("loop_a", "loop_b"), ("hook_a", "hook_b")]
+          bins = {"ours": "djmix-analysis/build/install/djmix-analysis/bin/djmix-analysis",
+                  "cand": "../candidate-src/djmix-analysis/build/install/djmix-analysis/bin/djmix-analysis"}
+          keep = ["simulatedEnergyCost","dualVocalCost","mixDualVocalClashCost","inLandsOnBar","bothAudibleBars","vocalMask","keyMask","grooveMask","outLoop","stitch","beforeBars","afterBars"]
+          for label, binpath in bins.items():
+              d = Path(f"out/fixture-an-{label}"); d.mkdir(parents=True, exist_ok=True)
+              for src in Path("out").glob(f"fft-*-{label}.json"):
+                  data = json.loads(src.read_text())
+                  shutil.copy(src, d / f"{data['trackId']}.json")
+              pf = Path(f"out/fixture-pairs-{label}.txt")
+              pf.write_text("\n".join(f"{a} {b}" for a, b in pairs) + "\n")
+              r = subprocess.run([binpath, "--plan-survey", "--analysis-dir", str(d), "--pairs", str(pf), "--mix-energy", "55", "--position-ms", "0"], capture_output=True, text=True, timeout=900)
+              print(f"===== {label} rc={r.returncode} =====")
+              if r.stderr.strip(): print("STDERR:", r.stderr[-2000:])
+              for line in r.stdout.splitlines():
+                  if not line.strip(): continue
+                  o = json.loads(line)
+                  print(f"pair {o.get('out')}--{o.get('in')} verdict={o.get('verdict')} generated={o.get('generated')} rows={len(o.get('rows') or [])} refusal={o.get('refusal')}")
+                  for i, row in enumerate((o.get('rows') or [])[:14]):
+                      parts = row.get('parts') or {}
+                      sub = {k: parts.get(k) for k in keep}
+                      print(f"  #{i} {row.get('technique')}/{row.get('recipe')} total={row.get('total')} exit={row.get('exitMs')} entry={row.get('entryMs')} overlap={row.get('overlapMs')} parts={sub}")
+          PYEOF
+          cat out/fixture-survey.txt
 
       - name: Strict regression (survey gates; render_safety BLOCKED - no WAVs on Actions)
         run: |
@@ -247,6 +284,8 @@ jobs:
             out/cand-holdout.err
             out/fft-drift.txt
             out/fft-drift.err
+            out/fixture-survey.txt
+            out/fixture-survey.err
             out/reg.err
             out/holdout.err
             out/counts.txt
