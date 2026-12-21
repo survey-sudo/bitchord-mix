@@ -343,21 +343,39 @@ internal object ClubEnginePlanner {
                                 it.overlapDurationMs == plan.overlapDurationMs }) continue
                         add((keys?.qualify(plan) ?: plan).copy(tasteAdjustment = PairPlanner.tasteAdjustment(request, id)))
                     }
-                    // Anchored placements that need an outro loop cannot return from the
-                    // blend-clock search (it substitutes its legacy-clock fallback, whose
-                    // strike advance rarely reaches the same arrival). A bounded number of
-                    // legacy-clock anchored attempts, sharing the tried set and every other
-                    // guard, recovers those placements directly instead of first-fit exits.
-                    for (attempt in 0 until 3) {
-                        if (budget.remaining() <= 0) break
-                        val plan = place(request, recipe, move, context, tried, compact = false,
-                            gates = PlacementGates(), budget = budget, landOnArrival = true,
-                            blendClock = false) ?: break
-                        tried += plan.frozenExitMs to plan.frozenEntryMs
-                        if ((straight + this).any { it.frozenExitMs == plan.frozenExitMs &&
-                                it.frozenEntryMs == plan.frozenEntryMs &&
-                                it.overlapDurationMs == plan.overlapDurationMs }) continue
-                        add((keys?.qualify(plan) ?: plan).copy(tasteAdjustment = PairPlanner.tasteAdjustment(request, id)))
+                    // Bounded seed recovery: the geometry an unearned DROP_SWAP would have
+                    // taken on this pair (derived before the payoff guard discards it) is
+                    // offered to this anchored search as an exact start/cue seed. The seeded
+                    // placement runs every ordinary S2 guard in place(); nothing is renamed
+                    // or rescored, and the seed source itself is never collected. At most
+                    // three derivations (attempt rotation, compact fallback included), all
+                    // budget-guarded and sharing the tried set with the attempts above.
+                    val dropSwapRecipe = recipes[DjTechnique.DROP_SWAP.trueDjRecipeId]
+                    if (dropSwapRecipe != null &&
+                        ForbiddenFxGuard.modeRefusal(request.djLevel, dropSwapRecipe.id) == null) {
+                        val dropSwapMove = Vc108Choreography(DjTechnique.DROP_SWAP, glide.outgoingRate,
+                            approachSeconds = glide.approachSeconds, incomingRate = glide.incomingRate,
+                            tempoGlide = glide, beatMatched = true,
+                            requiresVocalStem = DjTechnique.DROP_SWAP.isVocalStemMove)
+                        val seedRejected = mutableSetOf<Pair<Long, Long>>()
+                        for (attempt in 0 until 3) {
+                            if (budget.remaining() <= 0) break
+                            val seed = place(request, dropSwapRecipe, dropSwapMove, context, seedRejected,
+                                compact = false, gates = PlacementGates(), budget = budget,
+                                deriveDiscardedGeometry = true) ?:
+                                place(request, dropSwapRecipe, dropSwapMove, context, seedRejected,
+                                    compact = true, gates = PlacementGates(), budget = budget,
+                                    deriveDiscardedGeometry = true) ?: break
+                            seedRejected += seed.frozenExitMs to seed.frozenEntryMs
+                            val seeded = place(request, recipe, move, context, tried, compact = false,
+                                gates = PlacementGates(), budget = budget,
+                                seededStartMs = seed.frozenExitMs, seededCueMs = seed.frozenEntryMs) ?: continue
+                            tried += seeded.frozenExitMs to seeded.frozenEntryMs
+                            if ((straight + this).any { it.frozenExitMs == seeded.frozenExitMs &&
+                                    it.frozenEntryMs == seeded.frozenEntryMs &&
+                                    it.overlapDurationMs == seeded.overlapDurationMs }) continue
+                            add((keys?.qualify(seeded) ?: seeded).copy(tasteAdjustment = PairPlanner.tasteAdjustment(request, id)))
+                        }
                     }
                 }
             } else emptyList()
@@ -1427,6 +1445,14 @@ internal object ClubEnginePlanner {
         sectionHandover: Boolean = false,
         landOnArrival: Boolean = false,
         landOnSections: Boolean = false,
+        // Seeded placement (bounded PHRASE_BLEND fallback): restrict the exit search to
+        // exactly this start/cue, derived by the caller from a discarded placement of
+        // another technique on this same pair. Every other guard in place() still applies.
+        seededStartMs: Long? = null,
+        seededCueMs: Long? = null,
+        // Derive a would-be placement geometry without the payoff gate (seed sourcing
+        // only; the derived plan itself is never offered).
+        deriveDiscardedGeometry: Boolean = false,
     ): TransitionPlanV1? {
         // A pivot may hand us an already frozen blend. Reconstruct its legacy
         // seed from the track tempos; dividing its endpoint rates would square
@@ -1454,7 +1480,9 @@ internal object ClubEnginePlanner {
         // and releases stay on exactly the placement they already used.
         val established = if (duringBlend) place(request, recipe, originalMove, context, rejected, compact,
             PlacementGates(), blendClock = false, extendLoops = false, relaxedAdmission = relaxedAdmission, budget = budget,
-            landOnArrival = landOnArrival, landOnSections = landOnSections) else null
+            landOnArrival = landOnArrival, landOnSections = landOnSections,
+            seededStartMs = seededStartMs, seededCueMs = seededCueMs,
+            deriveDiscardedGeometry = deriveDiscardedGeometry) else null
         val establishedMove = established?.choreography
         if (establishedMove != null && (establishedMove.outgoingLoopStartSec != null ||
                 establishedMove.incomingLoopStartSec != null || establishedMove.bedCarry != null ||
@@ -1533,7 +1561,7 @@ internal object ClubEnginePlanner {
         // Payoff-gated moves search B's actual verified drops (>= the real-drop threshold),
         // strongest first; every other arrival cue below must still pass the same entry,
         // vocal, groove and fit-limit checks as before.
-        val payoffGated = move.technique in ForbiddenFxGuard.PAYOFF_GATED_TECHNIQUES
+        val payoffGated = move.technique in ForbiddenFxGuard.PAYOFF_GATED_TECHNIQUES && !deriveDiscardedGeometry
         val payoffDrops = if (payoffGated) ForbiddenFxGuard.realDrops(incoming) else emptyList()
         val hasGrooveSplit = !relaxedAdmission && candidateGroove != null && out.energyCurve.isNotEmpty()
         val defaultDrops = if (!relaxedAdmission && candidateGroove != null && !hasGrooveSplit) {
@@ -1788,7 +1816,8 @@ internal object ClubEnginePlanner {
             val target = if (extendLoops) naturalTarget
                 else minOf(naturalTarget, (outEnd - leadAndActive).coerceAtLeast(minimum.toDouble()))
             val phraseStarts = startsAt(outPhraseMarks).sortedBy { abs(it - target) }
-            val allStarts = if (landOnSections) TrackSignalOps.sectionEnds(out)
+            val allStarts = if (seededStartMs != null) listOf(seededStartMs)
+            else if (landOnSections) TrackSignalOps.sectionEnds(out)
                 .filter { it >= minimum && !spent(out, it) }.sortedBy { abs(it - out.durationMs * .86) }
                 .map { snapToBeatGrid(out, (it - sourceBeforeStrike).roundToLong(), outBeatMs) }.distinct()
             else (preferredStarts + if (pairedArrival) emptyList() else
@@ -1836,7 +1865,8 @@ internal object ClubEnginePlanner {
                 val quietStart = landOnSections && candidateGroove != null && startCues.all { it < candidateGroove }
                 if ((landOnArrival || quietStart) && !holdsUntilLanding(out, (start + lead).roundToLong(),
                         (start + sourceBeforeStrike).roundToLong(), outBar)) { gates.cue++; return@firstOrNull false }
-                val cueCandidate = if (!sectionHandover && !energeticExit && !relaxedAdmission && localExitEnergy != null) {
+                val cueCandidate = if (seededCueMs != null) seededCueMs
+                else if (!sectionHandover && !energeticExit && !relaxedAdmission && localExitEnergy != null) {
                     startCues.filter { (start to it) !in rejected }
                         .minWithOrNull(compareBy<Long> { next -> rejected.count { it.second == next } }
                             .thenBy { next -> abs((context.inLocalEnergy(next) ?: .5) - localExitEnergy) })
