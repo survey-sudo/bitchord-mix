@@ -537,19 +537,19 @@ def _drop_b_bar_spec(bar: int, bar_sec: float, drop_bar: int = 16) -> Dict[str, 
     chord = [220.0, 329.63, 440.0]
     body = [220.0, 330.0, 440.0, 660.0, 880.0, 1320.0, 1760.0, 2640.0]
     if bar < drop_bar - 8:
-        return {"pad": chord, "pad_amp": .12, "body": body, "body_amp": .048,
+        return {"pad": chord, "pad_amp": .25, "body": body, "body_amp": .10,
                 "sub_hz": 55.0, "sub_amp": 0.0, "kick_beats": [], "kick_amp": 0.0,
-                "hat_positions": [0, 4, 8, 12], "hat_amp": .08}
+                "hat_positions": [0, 4, 8, 12], "hat_amp": .22}
     if bar < drop_bar:
         # 8-bar build-up: hats grow and double; no sub bass; pad thins.
         k = bar - (drop_bar - 8)
         if k < 4:
             hats = [0, 4, 8, 12]
-            hat_amp = .08 + .05 * k
+            hat_amp = .22 + .08 * k
         else:
             hats = [0, 2, 4, 6, 8, 10, 12, 14]
-            hat_amp = .20 + .055 * (k - 4)
-        return {"pad": chord, "pad_amp": max(.024, .12 - .0144 * k), "body": body, "body_amp": .036,
+            hat_amp = .42 + .08 * (k - 4)
+        return {"pad": chord, "pad_amp": max(.09, .25 - .02 * k), "body": body, "body_amp": .10,
                 "sub_hz": 55.0, "sub_amp": 0.0, "kick_beats": [], "kick_amp": 0.0,
                 "hat_positions": hats, "hat_amp": hat_amp}
     # Drop and following chorus: full sub + kick, steady loud body.
