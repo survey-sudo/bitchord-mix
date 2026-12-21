@@ -314,7 +314,8 @@ internal object MaestroJointRanker {
         // Taste settles which of the comparable mixes plays. It never lifts one over a fade-out or a sweep that policy
         // puts first, so the order between tiers is the one the neutral ranking gave.
         val fadeStartMs = ClubEnginePlanner.naturalFade(request.outTrack)?.startMs
-        val tiers = finalRanking.associate { (plan, score) -> plan.planId to sweepTier(request, plan, score, fadeStartMs) }
+        val tierList = sweepTiers(request, finalRanking, fadeStartMs)
+        val tiers = finalRanking.mapIndexed { index, (plan, _) -> plan.planId to tierList[index] }.toMap()
         val ranking = if (applied) craftOrder(request, adjustedRanking.sortedWith(
             compareByDescending<Pair<TransitionPlanV1, CandidateScore>> { tiers[it.first.planId] }
                 .thenByDescending { it.second.total }), fadeStartMs) else finalRanking
@@ -406,6 +407,15 @@ internal object MaestroJointRanker {
                 if (dropped) trace?.reject(plan, "stem-pref")
                 dropped
             }
+            .filterNot { plan ->
+                // Defense in depth beside generation-time guarding: a payoff-gated drop
+                // move with no real B drop at its frozen landing never reaches scoring.
+                val unearned = plan.choreography?.technique in ForbiddenFxGuard.PAYOFF_GATED_TECHNIQUES &&
+                    ForbiddenFxGuard.payoffScore(request.inTrack, plan.incomingStrikeMs().roundToLong()) <
+                        ForbiddenFxGuard.REAL_DROP_MIN_SCORE
+                if (unearned) trace?.reject(plan, "guard:forbidden_unearned_drop_move")
+                unearned
+            }
             .distinctBy { plan ->
                 // Stem readiness is handled separately in candidatePool. A dry handover
                 // and a drums-only lead are not the same executable mix at the same cue.
@@ -445,11 +455,14 @@ internal object MaestroJointRanker {
             .toList()
         val groove = sameLandmarkCredits(request, admitted, incomingArrivals)
         val fadeStartMs = ClubEnginePlanner.naturalFade(request.outTrack)?.startMs
-        val ranked = admitted.mapIndexed { index, plan ->
+        val scoredEntries = admitted.mapIndexed { index, plan ->
             plan to score(request, plan, keys, incomingArrivals, outgoingBuildEnds, groove[index] ?: GrooveCredit())
-        }.sortedWith(compareByDescending<Pair<TransitionPlanV1, CandidateScore>> { sweepTier(request, it.first, it.second, fadeStartMs) }
-            .thenByDescending { it.second.total }
-            .thenByDescending { it.first.overlapDurationMs })
+        }
+        val tiers = sweepTiers(request, scoredEntries, fadeStartMs)
+        val ranked = scoredEntries.withIndex().sortedWith(
+            compareByDescending<IndexedValue<Pair<TransitionPlanV1, CandidateScore>>> { tiers[it.index] }
+                .thenByDescending { it.value.second.total }
+                .thenByDescending { it.value.first.overlapDurationMs }).map { it.value }
         return if (orderCraft) craftOrder(request, ranked, fadeStartMs) else ranked
     }
 
@@ -596,6 +609,36 @@ internal object MaestroJointRanker {
             move.beatMatched -> 2
             legacyLevelForEnergy(request.mixEnergy) != DjLevel.FESTIVAL -> 1
             else -> 0
+        }
+    }
+
+    /**
+     * Per-candidate tiers aligned with [entries]: the [sweepTier] policy, except that a
+     * legal gated echo (every S4 precondition at its own placement, Club+) scoring above
+     * the best long sweep joins that sweep's tier, so its higher total wins — unless it
+     * would collapse an actual clean long blend (at most half its overlap, dropping 8 s+), which keeps
+     * the sweep's tier protection. Joining the rival tier leaves other moves untouched.
+     */
+    internal fun sweepTiers(request: PlannerRequest, entries: List<Pair<TransitionPlanV1, CandidateScore>>,
+        fadeStartMs: Long?): List<Int> {
+        val base = entries.map { (plan, score) -> sweepTier(request, plan, score, fadeStartMs) }
+        val rivalIndex = entries.indices.filter { entries[it].first.choreography?.longSweep == true }
+            .maxByOrNull { entries[it].second.total } ?: return base
+        val rival = entries[rivalIndex]
+        val rivalTier = base[rivalIndex]
+        return entries.mapIndexed { index, (plan, score) ->
+            val legalEcho = ForbiddenFxGuard.isEchoOut(plan.recipeId, plan.choreography?.technique) &&
+                ForbiddenFxGuard.echoPlanRefusal(request, plan) == null
+            // Collapse protection mirrors the strict regression definition against the
+            // rival blend itself: at most half its overlap, dropping at least 8 s. The
+            // rival counts as a clean long blend on its default-long-blend evidence
+            // alone (stitch counts audible bars under a long sweep clock, not cleanness).
+            val collapsesRival = rival.second.parts["defaultLongBlend"] == 1.0 &&
+                collapsesLongBlend(plan, rival.first) &&
+                rival.first.overlapDurationMs - plan.overlapDurationMs >= 8_000L
+            if (legalEcho && score.total > rival.second.total && !collapsesRival)
+                maxOf(base[index], rivalTier)
+            else base[index]
         }
     }
 
@@ -928,7 +971,14 @@ internal object MaestroJointRanker {
                 harmony < .5
             if ((groove.sharedArrival && !otherPeakEvidence) || unconfirmedClashBlend) it.coerceAtMost(0.0) else it
         }
-        return CandidateScore(total = fit + tilt, fit = fit, parts = mapOf(
+        // Payoff-gated drop moves are scored on the drop they actually land on: the
+        // verified B payoff at the frozen strike (±80 ms) scales the whole total.
+        // Unearned candidates never reach here (generation guard + scored filter).
+        val payoffGated = move in ForbiddenFxGuard.PAYOFF_GATED_TECHNIQUES
+        val payoffScore = if (payoffGated)
+            ForbiddenFxGuard.payoffScore(incoming, inStrike.roundToLong()).toDouble() else 1.0
+        val total = (fit + tilt) * payoffScore
+        return CandidateScore(total = total, fit = fit, parts = mapOf(
             "acoustic" to acoustic, "phrase" to phraseFit,
             "outgoingPhraseFit" to outgoingPhraseFit, "incomingLandingFit" to incomingLandingFit, "vocal" to vocalProtection, "harmony" to harmony,
             "energy" to energyContinuity, "tempo" to tempoFit, "song" to songFit, "compact" to -compactPenalty,
@@ -947,8 +997,9 @@ internal object MaestroJointRanker {
             "sustainedBlendCredit" to sustainedBlendCredit, "bothAudibleBars" to audibleBars,
             "stitch" to if (audibleBars < 8.0) 1.0 else 0.0, "beforeBars" to beforeBars, "afterBars" to afterBars,
             "inLandsOnBar" to if (landsOnBGrid) 1.0 else 0.0,
-            "musical" to (fit + tilt), "taste" to 0.0,
-            "overlapBars" to plan.overlapDurationMs / outBar.toDouble()))
+            "musical" to total, "taste" to 0.0,
+            "overlapBars" to plan.overlapDurationMs / outBar.toDouble()) +
+            (if (payoffGated) mapOf("payoffScore" to payoffScore) else emptyMap()))
     }
 
     private fun meanLufs(track: TrackAnalysisV3, fromMs: Long, toMs: Long): Double? {

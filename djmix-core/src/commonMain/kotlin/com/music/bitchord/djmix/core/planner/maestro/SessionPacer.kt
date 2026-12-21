@@ -42,6 +42,34 @@ internal object SessionPacer {
     }
 
     /** Signature moves still on trick cooldown, bounded by the level's trick window. */
-    fun recentTricks(request: PlannerRequest): Set<DjTechnique> =
-        AcousticMixVerifier.recentSignatures(request, policyForEnergy(request.mixEnergy).trickCooldown)
+    fun recentTricks(request: PlannerRequest): Set<DjTechnique> {
+        val base = AcousticMixVerifier.recentSignatures(request, policyForEnergy(request.mixEnergy).trickCooldown)
+        return if (echoRecentlyPlayed(request)) base + DjTechnique.DUB_ECHO_FREEZE else base
+    }
+
+    /** S4 echo-out and DUB_ECHO_FREEZE are bold moves: paced like showpiece gestures, never back-to-back. */
+    private val BOLD_TECHNIQUES: Set<DjTechnique> = setOf(DjTechnique.DUB_ECHO_FREEZE)
+    private val BOLD_RECIPE_IDS: Set<String> = setOf("S4", "C2", DjTechnique.DUB_ECHO_FREEZE.name)
+
+    fun isBold(technique: DjTechnique?): Boolean = technique?.signatureMove in BOLD_TECHNIQUES
+    fun isBold(recipeId: String?): Boolean = recipeId?.trim()?.uppercase() in BOLD_RECIPE_IDS
+
+    /** True when the most recent transition was an S4 / dub echo-out. */
+    fun lastTransitionWasEcho(request: PlannerRequest): Boolean {
+        request.recentTechniques.lastOrNull()?.let { return isBold(it) }
+        return isBold(request.recentRecipeIds.lastOrNull())
+    }
+
+    /** True when any echo recipe sits inside the level's recent-recipe window. */
+    private fun echoRecentlyPlayed(request: PlannerRequest): Boolean {
+        val window = policyForEnergy(request.mixEnergy).recipeWindow.coerceAtLeast(1)
+        return request.recentRecipeIds.takeLast(window).any { isBold(it) } ||
+            request.recentTechniques.lastOrNull()?.let { isBold(it) } == true
+    }
+
+    /** True when a bold echo-out must wait: it cannot land on consecutive transitions or inside its cooldown. */
+    fun boldOnCooldown(request: PlannerRequest, technique: DjTechnique): Boolean {
+        if (!isBold(technique)) return false
+        return lastTransitionWasEcho(request) || echoRecentlyPlayed(request) || technique in recentTricks(request)
+    }
 }

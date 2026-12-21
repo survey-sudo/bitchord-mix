@@ -13,6 +13,7 @@ import com.music.bitchord.djmix.core.contracts.Vc108Choreography
 import com.music.bitchord.djmix.core.planner.PlannerRequest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 
 /** Ranking invariants for the craft arrangements that sit beside the ordinary long blend. */
 class MaestroJointRankerTest {
@@ -87,6 +88,84 @@ class MaestroJointRankerTest {
         assertEquals("phrase-blend", ordered.first().first.planId)
     }
 
+    @Test
+    fun higherScoringLegalEchoOutranksLongSweepAtDifferentPlacement() {
+        // Echo geometry is the proven legal shape (exit 60_000 -> out-end 76_000, landing
+        // on downbeat 8_000); the sweep sits at a different placement entirely.
+        val request = request()
+        val sweep = entry("sweep", overlapMs = 20_000, total = .652, technique = DjTechnique.PHRASE_BLEND,
+            longSweep = true, beatMatched = false, exitMs = 50_000, entryMs = 10_000,
+            parts = mapOf("defaultLongBlend" to 1.0, "stitch" to 1.0))
+        val echo = echoEntry("echo", overlapMs = 16_000, total = .680)
+        val tiers = MaestroJointRanker.sweepTiers(request, listOf(sweep, echo), null)
+        // The echo joins the sweep's tier; with the higher total it then wins that tier.
+        assertEquals(tiers[0], tiers[1], "legal higher-scoring echo joins the sweep tier: $tiers")
+        assertTrue(echo.second.total > sweep.second.total)
+    }
+
+    @Test
+    fun legalEchoDoesNotCollapseACleanLongBlendOrWinWhenLowerScoringOrIllegal() {
+        val request = request()
+        val cleanSweep = entry("clean-sweep", overlapMs = 40_000, total = .650, technique = DjTechnique.PHRASE_BLEND,
+            longSweep = true, beatMatched = false, exitMs = 40_000, entryMs = 0,
+            parts = mapOf("defaultLongBlend" to 1.0, "stitch" to 0.0))
+        val collapsingEcho = echoEntry("echo-collapse", overlapMs = 10_000, total = .680)
+        val blocked = MaestroJointRanker.sweepTiers(request, listOf(cleanSweep, collapsingEcho), null)
+        assertTrue(blocked[1] < blocked[0], "echo collapsing a clean long blend keeps sweep protection: $blocked")
+
+        val sweep = entry("sweep", overlapMs = 20_000, total = .652, technique = DjTechnique.PHRASE_BLEND,
+            longSweep = true, beatMatched = false, exitMs = 50_000, entryMs = 10_000,
+            parts = mapOf("defaultLongBlend" to 1.0, "stitch" to 1.0))
+        val weakerEcho = echoEntry("echo-weaker", overlapMs = 16_000, total = .600)
+        val weaker = MaestroJointRanker.sweepTiers(request, listOf(sweep, weakerEcho), null)
+        assertTrue(weaker[1] < weaker[0], "lower-scoring echo does not outrank the sweep: $weaker")
+
+        val sungTiers = MaestroJointRanker.sweepTiers(echoRequest(sungOut = true), listOf(sweep,
+            echoEntry("echo-illegal", overlapMs = 16_000, total = .680)), null)
+        assertTrue(sungTiers[1] < sungTiers[0], "echo failing an S4 precondition is not elevated: $sungTiers")
+
+        // A tier-0 rival sweep (simulated energy cost) gives the echo nowhere to join:
+        // its tier is unchanged, so non-sweep moves keep their score order against it.
+        val costlySweep = entry("costly-sweep", overlapMs = 20_000, total = .652, technique = DjTechnique.PHRASE_BLEND,
+            longSweep = true, beatMatched = false, exitMs = 50_000, entryMs = 10_000,
+            parts = mapOf("defaultLongBlend" to 1.0, "stitch" to 1.0, "simulatedEnergyCost" to 1.0))
+        val flatTiers = MaestroJointRanker.sweepTiers(request, listOf(costlySweep,
+            echoEntry("echo-flat", overlapMs = 16_000, total = .680)), null)
+        assertEquals(0, flatTiers[0])
+        assertEquals(0, flatTiers[1], "echo does not jump tiers against a tier-0 sweep: $flatTiers")
+
+        // A stitch-counted rival (audible bars under a long sweep clock) is still a
+        // clean long blend for collapse purposes: half its overlap or less, dropping
+        // at least 8 s, keeps the sweep's protection.
+        val stitchSweep = entry("stitch-sweep", overlapMs = 26_056, total = .740, technique = DjTechnique.PHRASE_BLEND,
+            longSweep = true, beatMatched = false, exitMs = 50_000, entryMs = 10_000,
+            parts = mapOf("defaultLongBlend" to 1.0, "stitch" to 1.0))
+        val stitchTiers = MaestroJointRanker.sweepTiers(request, listOf(stitchSweep,
+            echoEntry("echo-stitch", overlapMs = 9_231, total = .762)), null)
+        assertTrue(stitchTiers[1] < stitchTiers[0],
+            "echo collapsing a stitch-counted long blend is not elevated: $stitchTiers")
+    }
+
+    private fun echoRequest(sungOut: Boolean): PlannerRequest {
+        val beats = (0L until 128_000L step 500).toList()
+        fun track(id: String, sung: Boolean) = TrackAnalysisV3(
+            trackId = id, durationMs = 128_000, analysisLevel = AnalysisLevel.FULL,
+            bpm = 120.0, gridConfidence = .95f, beatsMs = beats,
+            downbeatsMs = beats.filter { it % 2_000 == 0L },
+            keyCamelot = "8A", keyConfidence = .9f,
+            energyCurve = List(128) { .7f },
+            vocalPresence50fps = List(6400) { i -> if (sung && i * 20L in 75_000L..76_000L) .6f else 0f },
+            structure = SongStructureV3(),
+        )
+        return PlannerRequest(1, track("a", sungOut), track("b", false), djLevel = DjLevel.CLUB,
+            positionMs = 20_000, mixEnergy = 50, preferNoStemVariant = true)
+    }
+
+    private fun echoEntry(id: String, overlapMs: Long, total: Double) =
+        entry(id, overlapMs = overlapMs, total = total, technique = DjTechnique.DUB_ECHO_FREEZE,
+            recipeId = "C2", nativeDrop = true, exitMs = 60_000, entryMs = 0, swapMs = 8_000,
+            recipeParams = mapOf("clubEngine" to 1.0))
+
     private fun request(): PlannerRequest {
         val beats = (0L until 128_000L step 500).toList()
         fun track(id: String) = TrackAnalysisV3(
@@ -117,6 +196,15 @@ class MaestroJointRankerTest {
         craft: CraftBlend? = null,
         parts: Map<String, Double> = emptyMap(),
         outgoingLoopStartSec: Double? = null,
+        technique: DjTechnique = DjTechnique.PHRASE_BLEND,
+        recipeId: String = "S2",
+        beatMatched: Boolean = true,
+        longSweep: Boolean = false,
+        nativeDrop: Boolean = false,
+        exitMs: Long = 200_000,
+        entryMs: Long = 10_000,
+        swapMs: Long = 20_000,
+        recipeParams: Map<String, Double> = emptyMap(),
     ): Pair<TransitionPlanV1, MaestroJointRanker.CandidateScore> {
         val allParts = mapOf(
             "simulatedEnergyCost" to 0.0, "dualVocalCost" to 0.0, "inLandsOnBar" to 1.0,
@@ -125,11 +213,11 @@ class MaestroJointRankerTest {
         ) + parts
         val plan = TransitionPlanV1(
             planId = id, generation = 1, outTrackId = "a", inTrackId = "b", djLevel = DjLevel.CLUB,
-            geometry = TransitionGeometry.STRAIGHT, frozenExitMs = 200_000, frozenEntryMs = 10_000,
-            swapDownbeatMs = 220_000, overlapDurationMs = overlapMs, barDurationMs = 2_000,
-            recipeId = "S2", recipeName = "S2",
-            choreography = Vc108Choreography(DjTechnique.PHRASE_BLEND, beatMatched = true,
-                outgoingLoopStartSec = outgoingLoopStartSec, craft = craft),
+            geometry = TransitionGeometry.STRAIGHT, frozenExitMs = exitMs, frozenEntryMs = entryMs,
+            swapDownbeatMs = exitMs + swapMs, overlapDurationMs = overlapMs, barDurationMs = 2_000,
+            recipeId = recipeId, recipeName = recipeId, recipeParams = recipeParams,
+            choreography = Vc108Choreography(technique, beatMatched = beatMatched, longSweep = longSweep,
+                nativeDrop = nativeDrop, outgoingLoopStartSec = outgoingLoopStartSec, craft = craft),
         )
         return plan to MaestroJointRanker.CandidateScore(total = total, fit = total, parts = allParts)
     }
