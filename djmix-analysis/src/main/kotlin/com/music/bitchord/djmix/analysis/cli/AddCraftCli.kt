@@ -35,13 +35,14 @@ internal object AddCraftCli {
         val mono = audio.mono()
         val pcm = if (audio.sampleRate.toDouble() == modelRate) mono else
             checkNotNull(MelSpectrogram.resample(mono, audio.sampleRate.toDouble(), modelRate)) { "Native resampling unavailable" }
-        val started = System.nanoTime()
-        // Same scope as before (model-rate PCM in, craft out). Frames stored by the analysis stage are read
-        // back with no FFT in the Craft path; rows without them fall back to computing the identical frames
-        // natively, still inside the timed region.
-        val frames = if (!v3.beatsWholeTrack) null
+        // Stored frames decode here, at load time, where the JSON parser used to materialize the float
+        // arrays; the timed region below then starts from ready FloatArrays exactly as before base64.
+        val storedFrames = if (!v3.beatsWholeTrack) null
             else v3.craftBandFrames?.let { runCatching { it.toBandFrames() }.getOrNull() }
-                ?: NativeTrackDsp.craftFrames(pcm, modelRate.toInt())
+        val started = System.nanoTime()
+        // Same scope as before (model-rate PCM in, craft out). Rows without stored frames fall back to
+        // computing the identical frames natively, still inside the timed region.
+        val frames = storedFrames ?: if (!v3.beatsWholeTrack) null else NativeTrackDsp.craftFrames(pcm, modelRate.toInt())
         val craft = if (!v3.beatsWholeTrack) null else CraftFeatureExtractor.extract(
             pcm, modelRate.toInt(), v3.beatsMs, v3.downbeatsMs, v3.beatsPerBar, v3.perBeatChroma,
             v3.vocalPresence50fps.toFloatArray(), CraftFeatureExtractor.marksOf(v3.structure), frames,
