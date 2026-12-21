@@ -110,16 +110,37 @@ object CraftFeatureExtractor {
     ): CraftFeaturesV1? {
         if (beatsPerBar != 4 || rate < 8_000 || pcm.size < rate * 8) return null
         val pcmEndMs = pcm.size * 1000L / rate
-        val downs = downbeatsMs.filter { it in 0 until pcmEndMs }.distinct().sorted()
-        if (downs.size < MIN_BARS) return null
-        val medianBar = downs.zipWithNext { a, b -> b - a }.sorted().let { it[it.size / 2] }
+        // Primitive form of filter/distinct/sorted + gaps median + trailing filter below:
+        // same values and order, without boxed lists and lambdas on the first calls.
+        var nDowns = 0
+        for (v in downbeatsMs) if (v in 0 until pcmEndMs) nDowns++
+        val downs = LongArray(nDowns)
+        var di = 0
+        for (v in downbeatsMs) if (v in 0 until pcmEndMs) downs[di++] = v
+        downs.sort()
+        var nDistinct = 0
+        var prevDown = 0L
+        for (i in downs.indices) {
+            val v = downs[i]
+            if (i == 0 || v != prevDown) downs[nDistinct++] = v
+            prevDown = v
+        }
+        if (nDistinct < MIN_BARS) return null
+        val gaps = LongArray(nDistinct - 1) { downs[it + 1] - downs[it] }
+        gaps.sort()
+        val medianBar = gaps[gaps.size / 2]
         if (medianBar < 600L) return null
         // A trailing sliver is not a bar.
-        val starts = downs.filter { it + medianBar * 6 / 10 <= pcmEndMs }
+        val sliver = medianBar * 6 / 10
+        var nStarts = 0
+        for (i in 0 until nDistinct) if (downs[i] + sliver <= pcmEndMs) nStarts++
+        val starts = LongArray(nStarts)
+        var si = 0
+        for (i in 0 until nDistinct) if (downs[i] + sliver <= pcmEndMs) starts[si++] = downs[i]
         val bars = starts.size
         if (bars < MIN_BARS) return null
-        val endMs = min(pcmEndMs, starts.last() + medianBar)
-        val s = Song(bars, starts.toLongArray(), endMs)
+        val endMs = min(pcmEndMs, starts[starts.size - 1] + medianBar)
+        val s = Song(bars, starts, endMs)
 
         val supplied = frames?.takeIf { it.matches(pcm.size, rate) }
         val fr = supplied?.let { f -> Frames(f.size, f.count, f.ms, f.ssq, f.flux) } ?: analyseFrames(pcm, rate)
@@ -338,7 +359,8 @@ object CraftFeatureExtractor {
         }
 
         fun toFeatures() = CraftFeaturesV1(
-            barStartMs = start.toList(), endMs = endMs, phraseOffset = phrase, phraseOffset8 = phrase8,
+            barStartMs = ArrayList<Long>(start.size).also { out -> for (v in start) out.add(v) },
+            endMs = endMs, phraseOffset = phrase, phraseOffset8 = phrase8,
             phraseConfidence = r2(confidence), subDb = sub.rounded(), lowMidDb = lowMid.rounded(), midDb = mid.rounded(),
             highDb = high.rounded(), rmsDb = rms.rounded(), onsetRate = onset.rounded(), vocal = vocal.rounded(),
             payoff = payoff.rounded(), coreRmsDb = r2(core), payoffs = payoffs, loops = loops,
@@ -347,7 +369,8 @@ object CraftFeatureExtractor {
     }
 
     private fun r2(x: Float): Float = (x * 100f).roundToInt() / 100f
-    private fun FloatArray.rounded(): List<Float> = map { r2(it) }
+    private fun FloatArray.rounded(): List<Float> =
+        ArrayList<Float>(size).also { out -> for (v in this) out.add(r2(v)) }
 
     private fun aggregate(
         s: Song, fr: Frames, rate: Int, vocal50: FloatArray, beatsMs: List<Long>,
@@ -527,10 +550,14 @@ object CraftFeatureExtractor {
 
     /** Median level of the bars within 6 dB of the loud end: the body of the song, not its intro or outro. */
     private fun coreRms(rms: FloatArray): Float {
-        val sorted = rms.sortedArray()
+        val sorted = rms.copyOf()
+        sorted.sort()
         val top = sorted[((sorted.size - 1) * .9f).toInt()]
-        val body = sorted.filter { it >= top - 6f }
-        return body[body.size / 2]
+        // The filtered body is the ascending suffix from the first value >= top-6; its
+        // middle element is at that offset plus half its size, as the list version picked.
+        var first = 0
+        while (first < sorted.size && sorted[first] < top - 6f) first++
+        return sorted[first + (sorted.size - first) / 2]
     }
 
     // ---- phrase phase --------------------------------------------------------------------------------------
@@ -571,9 +598,12 @@ object CraftFeatureExtractor {
             val w = min(half, min(b, s.bars - b))
             if (w < 2) continue
             var sum = 0f
-            for (i in 1..w) for (j in 1..w) {
-                sum += m[(b - i) * bars + (b - j)] + m[(b + i - 1) * bars + (b + j - 1)] -
-                    m[(b - i) * bars + (b + j - 1)] - m[(b + i - 1) * bars + (b - j)]
+            for (i in 1..w) {
+                val rowLo = (b - i) * bars; val rowHi = (b + i - 1) * bars
+                for (j in 1..w) {
+                    sum += m[rowLo + (b - j)] + m[rowHi + (b + j - 1)] -
+                        m[rowLo + (b + j - 1)] - m[rowHi + (b - j)]
+                }
             }
             out[b] = max(0f, sum / (w * w))
         }
@@ -852,7 +882,6 @@ object CraftFeatureExtractor {
         // reads exactly the clamped values the direct indexing produced. Median selection and the hit/all
         // accumulation order (band outer, frame inner) are unchanged, so the result is identical.
         val col = FloatArray(count + 8)
-        val tmp = FloatArray(9)
         var hit = 0.0
         var all = 0.0
         for (b in 0 until BANDS) {
@@ -861,27 +890,44 @@ object CraftFeatureExtractor {
             for (f in 0 until count) { col[f + 4] = ms[src]; src += BANDS }
             val edge = col[count + 3]
             col[count + 4] = edge; col[count + 5] = edge; col[count + 6] = edge; col[count + 7] = edge
-            // Sorted 9-wide window, slid by one frame at a time: remove the leaving value, insert the
-            // entering one. The multiset (hence the median) is exactly the re-sorted window's.
-            for (i in 0 until 9) {
-                val v = col[i]
-                var j = i
-                while (j > 0 && tmp[j - 1] > v) { tmp[j] = tmp[j - 1]; j-- }
-                tmp[j] = v
-            }
+            // Median of each 9-wide window in locals through a sorting network (Batcher
+            // odd-even mergesort for 9 inputs, sentinel-pruned): the sorted window's middle
+            // value is exactly the sliding median's, and hit/all order is unchanged. Band
+            // values are mean-square sums (finite, >= 0) from every producer.
             for (f in 0 until count) {
-                if (f > 0) {
-                    val out = col[f - 1]
-                    var idx = 0
-                    while (tmp[idx] != out) idx++
-                    while (idx < 8) { tmp[idx] = tmp[idx + 1]; idx++ }
-                    val inn = col[f + 8]
-                    var j = 8
-                    while (j > 0 && tmp[j - 1] > inn) { tmp[j] = tmp[j - 1]; j-- }
-                    tmp[j] = inn
-                }
+                var a0 = col[f]; var a1 = col[f + 1]; var a2 = col[f + 2]; var a3 = col[f + 3]
+                var a4 = col[f + 4]; var a5 = col[f + 5]; var a6 = col[f + 6]; var a7 = col[f + 7]
+                var a8 = col[f + 8]
+                var t = min(a0, a1); a1 = max(a0, a1); a0 = t
+                t = min(a2, a3); a3 = max(a2, a3); a2 = t
+                t = min(a0, a2); a2 = max(a0, a2); a0 = t
+                t = min(a1, a3); a3 = max(a1, a3); a1 = t
+                t = min(a1, a2); a2 = max(a1, a2); a1 = t
+                t = min(a4, a5); a5 = max(a4, a5); a4 = t
+                t = min(a6, a7); a7 = max(a6, a7); a6 = t
+                t = min(a4, a6); a6 = max(a4, a6); a4 = t
+                t = min(a5, a7); a7 = max(a5, a7); a5 = t
+                t = min(a5, a6); a6 = max(a5, a6); a5 = t
+                t = min(a0, a4); a4 = max(a0, a4); a0 = t
+                t = min(a2, a6); a6 = max(a2, a6); a2 = t
+                t = min(a2, a4); a4 = max(a2, a4); a2 = t
+                t = min(a1, a5); a5 = max(a1, a5); a1 = t
+                t = min(a3, a7); a7 = max(a3, a7); a3 = t
+                t = min(a3, a5); a5 = max(a3, a5); a3 = t
+                t = min(a1, a2); a2 = max(a1, a2); a1 = t
+                t = min(a3, a4); a4 = max(a3, a4); a3 = t
+                t = min(a5, a6); a6 = max(a5, a6); a5 = t
+                t = min(a0, a8); a8 = max(a0, a8); a0 = t
+                t = min(a4, a8); a8 = max(a4, a8); a4 = t
+                t = min(a2, a4); a4 = max(a2, a4); a2 = t
+                t = min(a6, a8); a8 = max(a6, a8); a6 = t
+                t = min(a3, a5); a5 = max(a3, a5); a3 = t
+                t = min(a1, a2); a2 = max(a1, a2); a1 = t
+                t = min(a3, a4); a4 = max(a3, a4); a3 = t
+                t = min(a5, a6); a6 = max(a5, a6); a5 = t
+                t = min(a7, a8); a8 = max(a7, a8); a7 = t
                 val v = col[f + 4]
-                hit += max(0f, v - tmp[4])
+                hit += max(0f, v - a4)
                 all += v
             }
         }
