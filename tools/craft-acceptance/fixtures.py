@@ -453,11 +453,12 @@ def _hook_a_bar_spec(bar: int, bar_sec: float, seed_base: int = 707) -> Dict[str
         vocal_freqs = []
     body = [chord[0] * 2, chord[1] * 2, chord[2] * 2, 880.0, 1320.0]
     return {
-        "pad": chord, "pad_amp": .084, "body": body, "body_amp": .048,
-        "vocal": vocal_freqs, "vocal_amp": .16 if in_hook else 0.0,
-        "sub_hz": 55.0 if not (in_hook and ((bar - HOOK_START_BAR) % 2) == 1) else 65.41,
-        "sub_amp": .192, "kick_decay": .14,
-        "kick_beats": [0, 1, 2, 3], "kick_amp": .82,
+        "pad": chord, "pad_amp": .22 if in_hook else .084,
+        "body": body, "body_amp": .18 if in_hook else .048,
+        "vocal": vocal_freqs, "vocal_amp": .70 if in_hook else 0.0,
+        "sub_hz": (49.0 if ((bar - HOOK_START_BAR) % 2) == 1 else 65.41) if in_hook else 55.0,
+        "sub_amp": .12 if in_hook else .192, "kick_decay": .14,
+        "kick_beats": [0, 1, 2, 3], "kick_amp": .68 if in_hook else .82,
         "snare_beats": [1, 3], "snare_amp": .36,
         "hat_positions": [0, 2, 4, 6, 8, 10, 12, 14], "hat_amp": .34,
     }
