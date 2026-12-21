@@ -9,6 +9,7 @@ import com.music.bitchord.djmix.core.contracts.SectionType
 import com.music.bitchord.djmix.core.contracts.SongStructureV3
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -311,8 +312,13 @@ object CraftFeatureExtractor {
         }
 
         private fun simDirect(i: Int, j: Int): Float {
+            // Unrolled in ascending-k order: same additions, same rounding, no loop overhead.
+            val a = i * DIM; val b = j * DIM; val v = vec
             var d = 0f
-            for (k in 0 until DIM) d += vec[i * DIM + k] * vec[j * DIM + k]
+            d += v[a] * v[b]; d += v[a + 1] * v[b + 1]; d += v[a + 2] * v[b + 2]; d += v[a + 3] * v[b + 3]
+            d += v[a + 4] * v[b + 4]; d += v[a + 5] * v[b + 5]; d += v[a + 6] * v[b + 6]; d += v[a + 7] * v[b + 7]
+            d += v[a + 8] * v[b + 8]; d += v[a + 9] * v[b + 9]; d += v[a + 10] * v[b + 10]; d += v[a + 11] * v[b + 11]
+            d += v[a + 12] * v[b + 12]; d += v[a + 13] * v[b + 13]; d += v[a + 14] * v[b + 14]; d += v[a + 15] * v[b + 15]
             return d * .5f
         }
 
@@ -357,35 +363,65 @@ object CraftFeatureExtractor {
         val ssqFrames = fr.ssq
         val fluxFrames = fr.flux
         val starts = s.start
-        var barEndMs = s.barEnd(0)
+        var barStart = starts[0]
+        var barLen = (s.barEnd(0) - barStart).toDouble()
+        val halfFrame = fr.size / 2
+        // Per-bar sums kept in locals and flushed on the bar line: frames still add in
+        // ascending order, so every accumulator rounds exactly as the array version did.
+        var subBar = 0.0; var lowBar = 0.0; var midBar = 0.0; var highBar = 0.0
+        var brightBar = 0.0; var totalBar = 0.0; var ssqBar = 0.0; var fluxBar = 0.0
+        var countBar = 0
+        var q0 = 0.0; var q1 = 0.0; var q2 = 0.0; var q3 = 0.0
+        var hitBar = 0f
         for (f in 0 until fr.count) {
-            val t = (f * fr.size + fr.size / 2) * 1000.0 / rate
+            val t = (f * fr.size + halfFrame) * 1000.0 / rate
             if (t < starts[0]) continue
             if (t >= s.endMs) break
             while (bar + 1 < bars && t >= starts[bar + 1]) {
+                sub[bar] = subBar; lowMid[bar] = lowBar; mid[bar] = midBar; high[bar] = highBar
+                bright[bar] = brightBar; total[bar] = totalBar; ssq[bar] = ssqBar; flux[bar] = fluxBar
+                frameCount[bar] = countBar
+                quarters[bar * 4] = q0; quarters[bar * 4 + 1] = q1; quarters[bar * 4 + 2] = q2; quarters[bar * 4 + 3] = q3
+                s.hit[bar] = hitBar
                 bar++
-                barEndMs = s.barEnd(bar)
+                subBar = 0.0; lowBar = 0.0; midBar = 0.0; highBar = 0.0
+                brightBar = 0.0; totalBar = 0.0; ssqBar = 0.0; fluxBar = 0.0; countBar = 0
+                q0 = 0.0; q1 = 0.0; q2 = 0.0; q3 = 0.0; hitBar = 0f
+                barStart = starts[bar]
+                barLen = (s.barEnd(bar) - barStart).toDouble()
             }
-            var subMs = 0.0; var lowMs = 0.0; var midMs = 0.0; var highMs = 0.0; var brightMs = 0.0
             val row = f * BANDS
-            for (b in 0 until BANDS) {
-                val v = ms[row + b].toDouble()
-                when {
-                    b < SUB_END -> subMs += v
-                    b < LOWMID_END -> lowMs += v
-                    b < MID_END -> midMs += v
-                    else -> highMs += v
-                }
-                if (b >= BRIGHT_FROM) brightMs += v
+            // Band sums unrolled in the original ascending order (leading 0.0 kept).
+            var subMs = 0.0 + ms[row].toDouble()
+            subMs += ms[row + 1].toDouble(); subMs += ms[row + 2].toDouble()
+            var lowMs = 0.0 + ms[row + 3].toDouble()
+            lowMs += ms[row + 4].toDouble(); lowMs += ms[row + 5].toDouble()
+            var midMs = 0.0 + ms[row + 6].toDouble()
+            midMs += ms[row + 7].toDouble(); midMs += ms[row + 8].toDouble()
+            midMs += ms[row + 9].toDouble(); midMs += ms[row + 10].toDouble()
+            var highMs = 0.0 + ms[row + 11].toDouble()
+            highMs += ms[row + 12].toDouble(); highMs += ms[row + 13].toDouble()
+            highMs += ms[row + 14].toDouble(); highMs += ms[row + 15].toDouble(); highMs += ms[row + 16].toDouble()
+            var brightMs = 0.0 + ms[row + 10].toDouble()
+            brightMs += ms[row + 11].toDouble(); brightMs += ms[row + 12].toDouble()
+            brightMs += ms[row + 13].toDouble(); brightMs += ms[row + 14].toDouble()
+            brightMs += ms[row + 15].toDouble(); brightMs += ms[row + 16].toDouble()
+            subBar += subMs; lowBar += lowMs; midBar += midMs; highBar += highMs
+            brightBar += brightMs; totalBar += subMs + lowMs + midMs + highMs
+            ssqBar += ssqFrames[f].toDouble(); fluxBar += fluxFrames[f].toDouble(); countBar++
+            val quarter = ((t - barStart) / barLen * 4).toInt().coerceIn(0, 3)
+            when (quarter) {
+                0 -> { q0 += subMs; hitBar = max(hitBar, fluxFrames[f]) }
+                1 -> q1 += subMs
+                2 -> q2 += subMs
+                else -> q3 += subMs
             }
-            sub[bar] += subMs; lowMid[bar] += lowMs; mid[bar] += midMs; high[bar] += highMs
-            bright[bar] += brightMs; total[bar] += subMs + lowMs + midMs + highMs
-            ssq[bar] += ssqFrames[f].toDouble(); flux[bar] += fluxFrames[f].toDouble(); frameCount[bar]++
-            val len = (barEndMs - starts[bar]).toDouble()
-            val quarter = ((t - starts[bar]) / len * 4).toInt().coerceIn(0, 3)
-            quarters[bar * 4 + quarter] += subMs
-            if (quarter == 0) s.hit[bar] = max(s.hit[bar], fluxFrames[f])
         }
+        sub[bar] = subBar; lowMid[bar] = lowBar; mid[bar] = midBar; high[bar] = highBar
+        bright[bar] = brightBar; total[bar] = totalBar; ssq[bar] = ssqBar; flux[bar] = fluxBar
+        frameCount[bar] = countBar
+        quarters[bar * 4] = q0; quarters[bar * 4 + 1] = q1; quarters[bar * 4 + 2] = q2; quarters[bar * 4 + 3] = q3
+        s.hit[bar] = hitBar
         for (b in 0 until bars) {
             val n = max(1, frameCount[b])
             s.sub[b] = s.dbOf(sub[b] / n); s.lowMid[b] = s.dbOf(lowMid[b] / n)
@@ -398,10 +434,11 @@ object CraftFeatureExtractor {
             // Within 6 dB of the bar's loudest beat.
             for (q in 0 until 4) if (peak > 1e-9 && quarters[b * 4 + q] >= peak * .2512) steady++
             s.cont[b] = steady / 4f
-            val seconds = (s.barEnd(b) - s.start[b]) / 1000f
-            s.vocal[b] = mean(vocal50, s.start[b] / 20, s.barEnd(b) / 20)
-            s.vocalEnd[b] = mean(vocal50, (s.barEnd(b) - LAST_MS) / 20, s.barEnd(b) / 20)
-            s.onset[b] = onsets(fr, rate, s.start[b], s.barEnd(b)) / seconds
+            val bStart = s.start[b]; val bEnd = s.barEnd(b)
+            val seconds = (bEnd - bStart) / 1000f
+            s.vocal[b] = mean(vocal50, bStart / 20, bEnd / 20)
+            s.vocalEnd[b] = mean(vocal50, (bEnd - LAST_MS) / 20, bEnd / 20)
+            s.onset[b] = onsets(fr, rate, bStart, bEnd) / seconds
         }
         barChroma(s, beatsMs, perBeatChroma, pcm, rate)
         // Similarity vectors: chroma plus the four band levels as z-scores, each half unit length.
@@ -444,22 +481,39 @@ object CraftFeatureExtractor {
 
     /** Bar chroma: the mean of the per-beat chroma already measured, else measured here. */
     private fun barChroma(s: Song, beatsMs: List<Long>, given: List<List<Float>>, pcm: FloatArray, rate: Int) {
-        val perBeat: List<FloatArray> = if (given.size == beatsMs.size && given.isNotEmpty()) {
-            given.map { v ->
-                FloatArray(PerBeatFeatures.CHROMA_BINS).also { row ->
-                    for (k in row.indices) if (k < v.size) row[k] = v[k]
-                }
-            }
-        } else PerBeatFeatures.perBeatChroma(pcm, rate, beatsMs)
         var beat = 0
+        if (given.size == beatsMs.size && given.isNotEmpty()) {
+            // Read the given rows directly instead of copying each into a fresh FloatArray:
+            // bins past a short row added 0f, which never changes a chroma sum (entries are
+            // never -0f), so skipping them is identical.
+            for (b in 0 until s.bars) {
+                while (beat < beatsMs.size && beatsMs[beat] < s.start[b]) beat++
+                val crow = s.chroma[b]
+                val end = s.barEnd(b)
+                var i = beat
+                while (i < beatsMs.size && beatsMs[i] < end) {
+                    val row = given[i]
+                    val lim = min(PerBeatFeatures.CHROMA_BINS, row.size)
+                    for (k in 0 until lim) crow[k] += row[k]
+                    i++
+                }
+                PerBeatFeatures.normalizeChromaInPlace(crow)
+            }
+            return
+        }
+        val perBeat = PerBeatFeatures.perBeatChroma(pcm, rate, beatsMs)
         for (b in 0 until s.bars) {
             while (beat < beatsMs.size && beatsMs[beat] < s.start[b]) beat++
+            val crow = s.chroma[b]
+            val end = s.barEnd(b)
             var i = beat
-            while (i < beatsMs.size && beatsMs[i] < s.barEnd(b)) {
-                for (k in 0 until PerBeatFeatures.CHROMA_BINS) s.chroma[b][k] += perBeat[i].getOrElse(k) { 0f }
+            while (i < beatsMs.size && beatsMs[i] < end) {
+                val row = perBeat[i]
+                val lim = min(PerBeatFeatures.CHROMA_BINS, row.size)
+                for (k in 0 until lim) crow[k] += row[k]
                 i++
             }
-            PerBeatFeatures.normalizeChromaInPlace(s.chroma[b])
+            PerBeatFeatures.normalizeChromaInPlace(crow)
         }
     }
 
@@ -508,13 +562,18 @@ object CraftFeatureExtractor {
 
     /** Foote checkerboard novelty at each bar line, scaled to 0..1 over the song. */
     private fun novelty(s: Song, half: Int): FloatArray {
+        // phrase() builds the similarity matrix before calling novelty, so read it directly:
+        // same values sim() returns, without a call and null check per tap.
+        val m = s.sims!!
+        val bars = s.bars
         val out = FloatArray(s.bars)
         for (b in 2 until s.bars) {
             val w = min(half, min(b, s.bars - b))
             if (w < 2) continue
             var sum = 0f
             for (i in 1..w) for (j in 1..w) {
-                sum += s.sim(b - i, b - j) + s.sim(b + i - 1, b + j - 1) - s.sim(b - i, b + j - 1) - s.sim(b + i - 1, b - j)
+                sum += m[(b - i) * bars + (b - j)] + m[(b + i - 1) * bars + (b + j - 1)] -
+                    m[(b - i) * bars + (b + j - 1)] - m[(b + i - 1) * bars + (b - j)]
             }
             out[b] = max(0f, sum / (w * w))
         }
@@ -599,6 +658,10 @@ object CraftFeatureExtractor {
     // ---- hook loops ------------------------------------------------------------------------------------------
 
     private fun loops(s: Song, beatsMs: List<Long>, vocal50: FloatArray) {
+        // phrase() built the similarity matrix before loops() runs; read it directly in the
+        // match scan (same values sliceSim returns) instead of a call per offset.
+        val sims = s.sims!!
+        val bars = s.bars
         val found = ArrayList<HookLoop>()
         for (len in 1..2) for (start in s.bars / 2 until s.bars - len) {
             if ((start - s.phrase).mod(2) != 0) continue
@@ -625,7 +688,13 @@ object CraftFeatureExtractor {
             }
             if (closure < .65f) continue
             var matches = 0
-            for (j in 0..(s.bars - len)) if (abs(j - start) >= len && sliceSim(s, start, j, len) >= .85f) matches++
+            for (j in 0..(bars - len)) {
+                if (abs(j - start) < len) continue
+                var sum = 0f
+                sum += sims[start * bars + j].coerceIn(0f, 1f)
+                if (len == 2) sum += sims[(start + 1) * bars + j + 1].coerceIn(0f, 1f)
+                if (sum / len >= .85f) matches++
+            }
             var level = 0f
             for (b in start until start + len) level += s.rms[b]
             val loud = clamp01((level / len - s.core + 6f) / 6f)
@@ -650,7 +719,13 @@ object CraftFeatureExtractor {
     private fun sliceSim(s: Song, a: Int, b: Int, len: Int): Float {
         if (a < 0 || b < 0 || a + len > s.bars || b + len > s.bars) return 0f
         var sum = 0f
-        for (i in 0 until len) sum += s.sim(a + i, b + i).coerceIn(0f, 1f)
+        val m = s.sims
+        if (m != null) {
+            val bars = s.bars
+            for (i in 0 until len) sum += m[(a + i) * bars + (b + i)].coerceIn(0f, 1f)
+        } else {
+            for (i in 0 until len) sum += s.sim(a + i, b + i).coerceIn(0f, 1f)
+        }
         return sum / len
     }
 
@@ -676,7 +751,15 @@ object CraftFeatureExtractor {
         if (count < 4) return false
         val gaps = LongArray(count - 1)
         for (i in startIdx + 1 until a) gaps[i - startIdx - 1] = beatsMs[i] - beatsMs[i - 1]
-        val median = gaps.sortedArray()[gaps.size / 2]
+        // Insertion sort: gaps here are a handful of beats, and the sorted values (hence the
+        // upper median below) are exactly what sortedArray() produced.
+        for (i in 1 until gaps.size) {
+            val v = gaps[i]
+            var j = i
+            while (j > 0 && gaps[j - 1] > v) { gaps[j] = gaps[j - 1]; j-- }
+            gaps[j] = v
+        }
+        val median = gaps[gaps.size / 2]
         for (g in gaps) if (abs(g - median) > 15L) return false
         return true
     }
@@ -708,20 +791,31 @@ object CraftFeatureExtractor {
         // Where the onsets fall inside an eighth, in 1/20ths of a sixteenth.
         val inEighths = FloatArray(40)
         val perBar = FloatArray(16)
+        val rateD = rate.toDouble()
+        val blockHalf = block / 2
         for (bar in 0 until s.bars) {
             if (s.rms[bar] < s.core - 6f) continue
             perBar.fill(0f)
-            val length = (s.barEnd(bar) - s.start[bar]).toDouble()
-            val first = max(2, (s.start[bar] * rate / 1000 / block).toInt())
-            val last = min(count, (s.barEnd(bar) * rate / 1000 / block).toInt())
+            val barStart = s.start[bar]; val barEnd = s.barEnd(bar)
+            val length = (barEnd - barStart).toDouble()
+            val first = max(2, (barStart * rate / 1000 / block).toInt())
+            val last = min(count, (barEnd * rate / 1000 / block).toInt())
             var barTotal = 0f
+            var prev1 = env[first - 1]; var prev2 = env[first - 2]
             for (b in first until last) {
-                val onset = env[b] - max(env[b - 1], env[b - 2])
+                val e = env[b]
+                val onset = e - max(prev1, prev2)
+                prev2 = prev1; prev1 = e
                 if (onset <= 0f) continue
-                val phase = ((b * block + block / 2) * 1000.0 / rate - s.start[bar]) / length * 16.0
+                val phase = ((b * block + blockHalf) * 1000.0 / rateD - barStart) / length * 16.0
                 perBar[phase.roundToInt().mod(16)] += onset
                 barTotal += onset
-                inEighths[(phase.mod(2.0) * 20).toInt().coerceIn(0, 39)] += onset
+                // phase.mod(2.0) without the remainder: for finite phase the exact difference
+                // below is bit-identical (halving by 2 is exact, the integer part is exact, and
+                // subtracting it is correctly rounded with a representable result) — the Double
+                // phase formula itself is unchanged, including at exact boundaries.
+                val withinEighth = phase - 2.0 * floor(phase * 0.5)
+                inEighths[(withinEighth * 20).toInt().coerceIn(0, 39)] += onset
             }
             if (barTotal <= 0f) continue
             for (i in 0 until 16) hist[i] += perBar[i] / barTotal
@@ -763,7 +857,8 @@ object CraftFeatureExtractor {
         var all = 0.0
         for (b in 0 until BANDS) {
             col[0] = ms[b]; col[1] = ms[b]; col[2] = ms[b]; col[3] = ms[b]
-            for (f in 0 until count) col[f + 4] = ms[f * BANDS + b]
+            var src = b
+            for (f in 0 until count) { col[f + 4] = ms[src]; src += BANDS }
             val edge = col[count + 3]
             col[count + 4] = edge; col[count + 5] = edge; col[count + 6] = edge; col[count + 7] = edge
             // Sorted 9-wide window, slid by one frame at a time: remove the leaving value, insert the
