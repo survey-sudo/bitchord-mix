@@ -1,0 +1,594 @@
+#!/usr/bin/env python3
+"""Host PCM measurement helpers for the Craft host-acceptance checks.
+
+All audio here is the rendered 48 kHz stereo WAV plus the source WAVs, the plan,
+the frozen geometry and the native probe JSON.  Nothing trusts engine receipts
+for the PCM metrics; the native verifier metrics are recorded separately as
+cross-checks.  Requires numpy (present on cursor-pc; no pip installs).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import struct
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+
+# ---------------------------------------------------------------------------
+# WAV I/O and PCM identity
+# ---------------------------------------------------------------------------
+
+def _wav_header(raw: bytes) -> Tuple[int, int, int, int, int, int]:
+    """Return (format, channels, rate, bits, data_offset, data_size)."""
+    if len(raw) < 12 or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
+        raise ValueError("not a RIFF/WAVE file")
+    pos = 12
+    fmt = channels = rate = bits = 0
+    offset = -1
+    size = 0
+    while pos + 8 <= len(raw):
+        cid = raw[pos:pos + 4]
+        clen = struct.unpack_from("<I", raw, pos + 4)[0]
+        start = pos + 8
+        end = start + clen
+        if end > len(raw):
+            raise ValueError("truncated WAV chunk")
+        if cid == b"fmt ":
+            fmt, channels, rate, _avg, _align, bits = struct.unpack_from("<HHIIHH", raw, start)
+            if fmt == 0xFFFE and clen >= 40:
+                fmt = struct.unpack_from("<H", raw, start + 24)[0]
+        elif cid == b"data":
+            if offset != -1:
+                raise ValueError("multiple data chunks")
+            offset, size = start, clen
+        pos = end + (clen & 1)
+    if offset < 0 or channels <= 0 or rate <= 0 or size <= 0:
+        raise ValueError("missing fmt/data chunk")
+    return fmt, channels, rate, bits, offset, size
+
+
+def read_wav_stereo(path: str | Path) -> Tuple[int, np.ndarray]:
+    """Read a WAV into (sample_rate, float32 array shape (frames, 2))."""
+    raw = Path(path).read_bytes()
+    fmt, channels, rate, bits, offset, size = _wav_header(raw)
+    width = bits // 8
+    align = width * channels
+    if size % align:
+        raise ValueError(f"WAV data ends inside a frame: {path}")
+    frames = size // align
+    payload = np.frombuffer(raw, dtype=np.uint8, count=size, offset=offset)
+    if fmt == 1 and bits == 16:
+        data = payload.view("<i2").astype(np.float32) / np.float32(32768.0)
+    elif fmt == 1 and bits == 24:
+        b = payload.reshape(-1, 3).astype(np.int32)
+        v = b[:, 0] | (b[:, 1] << 8) | (b[:, 2] << 16)
+        v = np.where(v & 0x800000, v - 0x1000000, v)
+        data = (v.astype(np.float32) / np.float32(8388608.0))
+    elif fmt == 1 and bits == 32:
+        data = payload.view("<i4").astype(np.float32) / np.float32(2147483648.0)
+    elif fmt == 3 and bits == 32:
+        data = payload.view("<f4").astype(np.float32, copy=True)
+    elif fmt == 3 and bits == 64:
+        data = payload.view("<f8").astype(np.float32)
+    else:
+        raise ValueError(f"unsupported WAV format {fmt}/{bits}: {path}")
+    data = data.reshape(frames, channels)
+    if channels == 1:
+        data = np.repeat(data, 2, axis=1)
+    elif channels != 2:
+        raise ValueError(f"expected mono/stereo, got {channels} channels")
+    return rate, np.ascontiguousarray(data, dtype=np.float32)
+
+
+def read_wav_mono(path: str | Path) -> Tuple[int, np.ndarray]:
+    rate, stereo = read_wav_stereo(path)
+    return rate, (stereo[:, 0] + stereo[:, 1]) * np.float32(0.5)
+
+
+def write_wav_pcm16(path: str | Path, rate: int, stereo: np.ndarray) -> np.ndarray:
+    """Write float stereo (frames, 2) as 16-bit PCM; return decoded float32 stereo."""
+    x = np.asarray(stereo, dtype=np.float64)
+    if x.ndim == 1:
+        x = np.stack([x, x], axis=1)
+    if x.shape[1] != 2:
+        raise ValueError("write_wav_pcm16 expects mono or stereo")
+    q = np.clip(np.round(x * 32767.0), -32768, 32767).astype("<i2")
+    data = q.tobytes()
+    frames = q.shape[0]
+    header = (
+        b"RIFF" + struct.pack("<I", 36 + len(data)) + b"WAVE"
+        + b"fmt " + struct.pack("<IHHIIHH", 16, 1, 2, rate, rate * 4, 4, 16)
+        + b"data" + struct.pack("<I", len(data))
+    )
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(header + data)
+    decoded = q.astype(np.float32) / np.float32(32768.0)
+    return np.ascontiguousarray(decoded, dtype=np.float32)
+
+
+def stereo_content_hash(decoded: np.ndarray) -> str:
+    """SHA-256 of interleaved little-endian f32 stereo bytes, matching PcmIdentity.stereo."""
+    arr = np.ascontiguousarray(decoded, dtype="<f4")
+    return hashlib.sha256(arr.tobytes()).hexdigest()
+
+
+def wav_content_hash(path: str | Path) -> Tuple[str, int, int]:
+    rate, stereo = read_wav_stereo(path)
+    return stereo_content_hash(stereo), rate, int(stereo.shape[0])
+
+
+# ---------------------------------------------------------------------------
+# Band filtering and geometry source mapping
+# ---------------------------------------------------------------------------
+
+def _band_mask(freqs: np.ndarray, lo: Optional[float], hi: Optional[float]) -> np.ndarray:
+    mask = np.ones_like(freqs, dtype=np.float64)
+    if lo is not None and lo > 0:
+        tw = max(20.0, min(lo * 0.12, 200.0))
+        u = np.clip((freqs - (lo - tw)) / (2.0 * tw), 0.0, 1.0)
+        mask *= (0.5 - 0.5 * np.cos(np.pi * u))
+    if hi is not None:
+        tw = max(20.0, min(hi * 0.08, 300.0))
+        u = np.clip(((hi + tw) - freqs) / (2.0 * tw), 0.0, 1.0)
+        mask *= (0.5 - 0.5 * np.cos(np.pi * u))
+    return mask
+
+
+def bandpass(signal: np.ndarray, sr: int, lo: Optional[float], hi: Optional[float]) -> np.ndarray:
+    """Zero-phase FFT band filter (cosine transitions) over the whole signal."""
+    x = np.asarray(signal, dtype=np.float64)
+    n = x.shape[0]
+    if n == 0:
+        return x.astype(np.float32)
+    spec = np.fft.rfft(x)
+    freqs = np.fft.rfftfreq(n, 1.0 / sr)
+    spec *= _band_mask(freqs, lo, hi)
+    return np.fft.irfft(spec, n=n).astype(np.float32)
+
+
+def _deck_geom(geometry: Optional[Dict[str, Any]], deck: str) -> Dict[str, Any]:
+    geom = geometry or {}
+    if deck == "out":
+        return geom.get("out") or {}
+    return geom.get("inbound") or geom.get("in") or {}
+
+
+def _unwrapped_relative_frames(deck_geom: Dict[str, Any], sr: int, frames: np.ndarray) -> np.ndarray:
+    kf = deck_geom.get("knotFrames")
+    kp = deck_geom.get("knotPositions")
+    if isinstance(kf, list) and isinstance(kp, list) and len(kf) >= 2 and len(kf) == len(kp):
+        kfa = np.asarray(kf, dtype=np.float64)
+        kpa = np.asarray(kp, dtype=np.float64)
+        out = np.interp(frames, kfa, kpa)
+        out = np.where(frames <= kfa[0], kpa[0], out)
+        out = np.where(frames >= kfa[-1], kpa[-1] + (frames - kfa[-1]), out)
+        return out
+    return frames.copy()
+
+
+def deck_source_positions(deck_geom: Dict[str, Any], sr: int, frames: np.ndarray) -> np.ndarray:
+    """Absolute source frame index in the full source WAV for each mix frame."""
+    region_start = float(deck_geom.get("regionStartSec", 0.0)) * sr
+    rel = _unwrapped_relative_frames(deck_geom, sr, frames)
+    loop_start = float(deck_geom.get("loopStartFrame", 0) or 0)
+    loop_end = float(deck_geom.get("loopEndFrame", 0) or 0)
+    release_at = deck_geom.get("releaseAtFrame")
+    if loop_end > loop_start:
+        length = loop_end - loop_start
+        if release_at is not None:
+            rel_release = float(release_at)
+        else:
+            rel_release = None
+        wrapped = rel.copy()
+        active = rel >= loop_end
+        if rel_release is None:
+            wrapped = np.where(active, loop_start + np.mod(rel - loop_start, length), rel)
+        else:
+            looping = active & (rel < rel_release)
+            released = rel >= rel_release
+            wrapped = np.where(looping, loop_start + np.mod(rel - loop_start, length), rel)
+            wrapped = np.where(released, loop_end + (rel - rel_release), wrapped)
+        rel = wrapped
+    return region_start + rel
+
+
+def _sample_source(src_bp: np.ndarray, positions: np.ndarray) -> np.ndarray:
+    x = np.arange(src_bp.shape[0], dtype=np.float64)
+    return np.interp(positions, x, src_bp).astype(np.float64)
+
+
+def _lag_candidates(sr: int, max_lag_ms: float, step: int) -> np.ndarray:
+    m = int(round(max_lag_ms * sr / 1000.0))
+    return np.arange(-m, m + 1, max(1, step), dtype=np.int64)
+
+
+def _best_lag(target: np.ndarray, src_bp: np.ndarray, positions: np.ndarray,
+              lags: np.ndarray) -> Tuple[int, float]:
+    best_lag = 0
+    best_score = -1.0
+    for lag in lags:
+        vals = _sample_source(src_bp, positions + lag)
+        den = float(np.sqrt(np.dot(vals, vals)))
+        if den <= 1e-12:
+            continue
+        score = float(np.dot(target, vals) / den)
+        if score > best_score:
+            best_score = score
+            best_lag = int(lag)
+    return best_lag, best_score
+
+
+def _solve_2x2(mix: np.ndarray, a: np.ndarray, b: np.ndarray) -> Tuple[float, float]:
+    aa = float(np.dot(a, a))
+    ab = float(np.dot(a, b))
+    bb = float(np.dot(b, b))
+    ya = float(np.dot(mix, a))
+    yb = float(np.dot(mix, b))
+    det = aa * bb - ab * ab
+    if aa > 1e-18 and bb > 1e-18 and abs(det) > 1e-12 * aa * bb:
+        ga = (bb * ya - ab * yb) / det
+        gb = (aa * yb - ab * ya) / det
+    else:
+        ga = ya / aa if aa > 1e-18 else 0.0
+        gb = yb / bb if bb > 1e-18 else 0.0
+    return float(ga), float(gb)
+
+
+class BandDecomposer:
+    """Band-limited 2-deck least-squares decomposition on geometry-mapped sources.
+
+    Lags for each deck are estimated once on a representative window (engine filters add
+    bounded group delay) and then held for the windows of the same measurement.
+    """
+
+    def __init__(self, mix_bp: np.ndarray, src_a_bp: np.ndarray, src_b_bp: np.ndarray,
+                 geometry: Optional[Dict[str, Any]], sr: int, max_lag_ms: float = 6.0,
+                 lag_step: int = 4):
+        self.mix = mix_bp
+        self.a = src_a_bp
+        self.b = src_b_bp
+        self.out_geom = _deck_geom(geometry, "out")
+        self.in_geom = _deck_geom(geometry, "in")
+        self.sr = sr
+        self.lags = _lag_candidates(sr, max_lag_ms, lag_step)
+        self.lag_a = 0
+        self.lag_b = 0
+        self._calibrated = False
+
+    def _window_positions(self, s0: int, s1: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        frames = np.arange(s0, s1, dtype=np.float64)
+        pos_a = deck_source_positions(self.out_geom, self.sr, frames)
+        pos_b = deck_source_positions(self.in_geom, self.sr, frames)
+        return frames, pos_a, pos_b
+
+    def calibrate(self, t0: float, t1: float) -> None:
+        if self._calibrated:
+            return
+        s0 = max(0, int(round(t0 * self.sr)))
+        s1 = min(self.mix.shape[0], max(s0 + 256, int(round(t1 * self.sr))))
+        mix = self.mix[s0:s1].astype(np.float64)
+        _frames, pos_a, pos_b = self._window_positions(s0, s1)
+        lag_a, _ = _best_lag(mix, self.a, pos_a, self.lags)
+        av = _sample_source(self.a, pos_a + lag_a)
+        ga = float(np.dot(mix, av) / np.dot(av, av)) if np.dot(av, av) > 1e-18 else 0.0
+        resid = mix - ga * av
+        lag_b, _ = _best_lag(resid, self.b, pos_b, self.lags)
+        self.lag_a, self.lag_b = lag_a, lag_b
+        self._calibrated = True
+
+    def window(self, t0: float, t1: float, calibrate: bool = True) -> Optional[Dict[str, float]]:
+        if calibrate and not self._calibrated:
+            self.calibrate(t0, t1)
+        s0 = max(0, int(round(t0 * self.sr)))
+        s1 = min(self.mix.shape[0], int(round(t1 * self.sr)))
+        if s1 - s0 < 64:
+            return None
+        mix = self.mix[s0:s1].astype(np.float64)
+        _frames, pos_a, pos_b = self._window_positions(s0, s1)
+        av = _sample_source(self.a, pos_a + self.lag_a)
+        bv = _sample_source(self.b, pos_b + self.lag_b)
+        ga, gb = _solve_2x2(mix, av, bv)
+        rms_a = float(np.sqrt(np.mean(av * av))) if av.size else 0.0
+        rms_b = float(np.sqrt(np.mean(bv * bv))) if bv.size else 0.0
+        rms_mix = float(np.sqrt(np.mean(mix * mix))) if mix.size else 0.0
+        return {
+            "t0": t0, "t1": t1,
+            "g_a": ga, "g_b": gb,
+            "rms_a_src": rms_a, "rms_b_src": rms_b, "rms_mix": rms_mix,
+            "a_contrib_rms": abs(ga) * rms_a,
+            "b_contrib_rms": abs(gb) * rms_b,
+            "a_level_db": 20.0 * math.log10(max(abs(ga) * rms_a, 1e-12)),
+            "b_level_db": 20.0 * math.log10(max(abs(gb) * rms_b, 1e-12)),
+            "b_gain_db": 20.0 * math.log10(max(abs(gb), 1e-12)),
+            "a_gain_db": 20.0 * math.log10(max(abs(ga), 1e-12)),
+        }
+
+    def windows(self, t0: float, t1: float, win_sec: float = 0.20, hop_sec: float = 0.10,
+                skip_edges_sec: float = 0.0) -> List[Dict[str, float]]:
+        if t1 <= t0:
+            return []
+        if not self._calibrated:
+            self.calibrate(t0 + min(0.05, (t1 - t0) * 0.1), min(t1, t0 + 0.55))
+        out: List[Dict[str, float]] = []
+        t = t0
+        while t + win_sec <= t1 + 1e-9:
+            if t >= t0 + skip_edges_sec - 1e-9 and t + win_sec <= t1 - skip_edges_sec + 1e-9:
+                w = self.window(t, t + win_sec, calibrate=False)
+                if w is not None:
+                    out.append(w)
+            t += hop_sec
+        if not out and t1 - t0 >= 0.02:
+            w = self.window(t0, t1, calibrate=False)
+            if w is not None:
+                out.append(w)
+        return out
+
+
+def energy_weighted_attenuation_db(windows: Sequence[Dict[str, float]], deck: str = "b") -> float:
+    """Energy-weighted attenuation of a deck's band vs its unattenuated source band."""
+    num = 0.0
+    den = 0.0
+    for w in windows:
+        rms = w["rms_b_src"] if deck == "b" else w["rms_a_src"]
+        gain = w["g_b"] if deck == "b" else w["g_a"]
+        e = (rms * rms)
+        num += (gain * gain) * e
+        den += e
+    if den <= 1e-18:
+        return 0.0
+    return -10.0 * math.log10(max(num / den, 1e-18))
+
+
+# ---------------------------------------------------------------------------
+# Envelope / lane helpers (compiled script audit)
+# ---------------------------------------------------------------------------
+
+def _eval_lane(times: Sequence[float], values: Sequence[float], t: float, exponential: bool = False) -> float:
+    if not times:
+        return 0.0
+    if t <= times[0]:
+        return float(values[0])
+    if t >= times[-1]:
+        return float(values[-1])
+    lo, hi = 0, len(times) - 1
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if times[mid] <= t:
+            lo = mid
+        else:
+            hi = mid
+    dt = times[hi] - times[lo]
+    if dt <= 1e-12:
+        return float(values[hi])
+    u = (t - times[lo]) / dt
+    if exponential and values[lo] > 0 and values[hi] > 0:
+        return float(math.exp(math.log(values[lo]) + (math.log(values[hi]) - math.log(values[lo])) * u))
+    return float(values[lo] + (values[hi] - values[lo]) * u)
+
+
+def script_envelopes(script: Dict[str, Any], deck: str, kind: str) -> List[Dict[str, Any]]:
+    out = []
+    for env in script.get("envelopes") or []:
+        if env.get("deck") == deck and env.get("kind") == kind:
+            out.append(env)
+    return out
+
+
+def rack_lanes(script: Dict[str, Any], deck_index: int, kind: str) -> List[Dict[str, Any]]:
+    rack = script.get("vc108Rack") or {}
+    decks = rack.get("decks") or []
+    if deck_index >= len(decks):
+        return []
+    return [lane for lane in (decks[deck_index].get("lanes") or []) if lane.get("kind") == kind]
+
+
+def eval_envelope(env: Dict[str, Any], t: float) -> float:
+    return _eval_lane(env.get("timesSec") or [], env.get("values") or [], t,
+                      bool(env.get("exponential", False)))
+
+
+def eval_lane(lane: Dict[str, Any], t: float) -> float:
+    return _eval_lane(lane.get("timesSec") or [], lane.get("values") or [], t, False)
+
+
+# ---------------------------------------------------------------------------
+# Host PCM metrics
+# ---------------------------------------------------------------------------
+
+def loudness_span_db(mono: np.ndarray, sr: int, t0: float = 0.0, t1: Optional[float] = None,
+                     win_ms: float = 400.0, hop_ms: float = 50.0) -> Dict[str, float]:
+    n = mono.shape[0]
+    s0 = max(0, int(round(t0 * sr)))
+    s1 = n if t1 is None else min(n, int(round(t1 * sr)))
+    seg = mono[s0:s1].astype(np.float64)
+    win = max(1, int(round(win_ms * sr / 1000.0)))
+    hop = max(1, int(round(hop_ms * sr / 1000.0)))
+    if seg.size == 0:
+        return {"span_db": 0.0, "min_db": -120.0, "max_db": -120.0, "windows": 0}
+    if seg.size < win:
+        rms = math.sqrt(float(np.mean(seg * seg)))
+        db = 20.0 * math.log10(max(rms, 1e-12))
+        return {"span_db": 0.0, "min_db": db, "max_db": db, "windows": 1}
+    # prefix sum of squares for fast rolling RMS
+    sq = np.concatenate([[0.0], np.cumsum(seg * seg)])
+    starts = np.arange(0, seg.size - win + 1, hop, dtype=np.int64)
+    vals = (sq[starts + win] - sq[starts]) / float(win)
+    dbs = 10.0 * np.log10(np.maximum(vals, 1e-24))
+    return {
+        "span_db": float(dbs.max() - dbs.min()),
+        "min_db": float(dbs.min()),
+        "max_db": float(dbs.max()),
+        "windows": int(starts.size),
+    }
+
+
+def probe_windows(probe: Dict[str, Any]) -> List[Dict[str, Any]]:
+    return list(probe.get("windows") or [])
+
+
+def probe_dual_bass_sec(probe: Dict[str, Any], sr: int, overlap_sec: float) -> float:
+    total = 0.0
+    floor = 10.0 ** (-55.0 / 20.0)
+    for w in probe_windows(probe):
+        if w.get("contextFlag") != 0:
+            continue
+        start_ms = float(w.get("startFrame", 0)) * 1000.0 / sr
+        end_ms = (float(w.get("startFrame", 0)) + float(w.get("frameCount", 0))) * 1000.0 / sr
+        span_ms = min(end_ms, overlap_sec * 1000.0) - max(start_ms, 0.0)
+        if span_ms <= 0:
+            continue
+        pair = w.get("subBassRms") or [0.0, 0.0]
+        a, b = float(pair[0]), float(pair[1])
+        if min(a, b) <= floor:
+            continue
+        da = 20.0 * math.log10(max(a, 1e-12))
+        db = 20.0 * math.log10(max(b, 1e-12))
+        if abs(da - db) <= 12.0:
+            total += span_ms / 1000.0
+    return total
+
+
+def probe_loudness_span_db(probe: Dict[str, Any], sr: int, overlap_sec: float) -> Optional[float]:
+    vals = []
+    for w in probe_windows(probe):
+        if w.get("contextFlag") != 0:
+            continue
+        start_ms = float(w.get("startFrame", 0)) * 1000.0 / sr
+        end_ms = (float(w.get("startFrame", 0)) + float(w.get("frameCount", 0))) * 1000.0 / sr
+        if end_ms > 0 and start_ms < overlap_sec * 1000.0:
+            l = w.get("masterShortTermLufs")
+            if isinstance(l, (int, float)) and math.isfinite(l):
+                vals.append(float(l))
+    if not vals:
+        return None
+    return max(vals) - min(vals)
+
+
+def loop_wrap_times(plan: Dict[str, Any], geometry: Optional[Dict[str, Any]], sr: int) -> List[float]:
+    """Mix times (seconds) where the outgoing deck's source position wraps inside its loop."""
+    out_geom = _deck_geom(geometry, "out")
+    loop_start = float(out_geom.get("loopStartFrame", 0) or 0)
+    loop_end = float(out_geom.get("loopEndFrame", 0) or 0)
+    if loop_end <= loop_start:
+        return []
+    release_sec = float(plan.get("overlapDurationMs", 0)) / 1000.0
+    # Sample mix time finely; knots are piecewise linear so 1 ms is exact enough for a wrap.
+    step = max(1, sr // 1000)
+    frames = np.arange(0, int(round((release_sec + 0.5) * sr)) + 1, step, dtype=np.float64)
+    rel = _unwrapped_relative_frames(out_geom, sr, frames)
+    # Apply the same loop rules as deck_source_positions but on the relative coordinates.
+    release_at = out_geom.get("releaseAtFrame")
+    length = loop_end - loop_start
+    wraps: List[float] = []
+    prev = None
+    for f, r in zip(frames, rel):
+        if r < loop_end:
+            pos = r
+        elif release_at is not None and r >= float(release_at):
+            pos = loop_end + (r - float(release_at))
+        else:
+            pos = loop_start + ((r - loop_start) % length)
+        if prev is not None and abs(pos - prev) > length * 0.5:
+            wraps.append(float(f) / sr)
+        prev = pos
+    # Deduplicate near-identical times.
+    out: List[float] = []
+    for t in wraps:
+        if not out or abs(t - out[-1]) > 0.002:
+            out.append(t)
+    return out
+
+
+def wrap_click_metrics(mono: np.ndarray, sr: int, wrap_times_sec: Sequence[float],
+                       window_ms: float = 1.0, baseline_ms: float = 50.0) -> Dict[str, Any]:
+    """Peak sample delta in a 1 ms window around each loop wrap, with local baseline."""
+    n = mono.shape[0]
+    half = max(1, int(round(window_ms * 0.5 * sr / 1000.0)))
+    base_half = max(half * 2, int(round(baseline_ms * 0.5 * sr / 1000.0)))
+    wraps_out = []
+    worst = 0.0
+    worst_baseline = 0.0
+    for t in wrap_times_sec:
+        c = int(round(t * sr))
+        if c < 2 or c >= n - 2:
+            continue
+        lo = max(1, c - half)
+        hi = min(n - 1, c + half)
+        seg = mono[lo - 1:hi + 1].astype(np.float64)
+        d = np.abs(np.diff(seg))
+        click = float(d.max()) if d.size else 0.0
+        blo = max(1, c - base_half)
+        bhi = min(n - 1, c + base_half)
+        bseg = mono[blo - 1:bhi + 1].astype(np.float64)
+        bd = np.abs(np.diff(bseg))
+        # Exclude the wrap window from the baseline.
+        mask = np.ones(bd.size, dtype=bool)
+        cut_lo = max(0, (c - half) - (blo - 1))
+        cut_hi = min(bd.size, (c + half) - (blo - 1))
+        mask[cut_lo:cut_hi] = False
+        baseline = float(bd[mask].max()) if mask.any() else 0.0
+        wraps_out.append({"time_sec": round(t, 4), "click": round(click, 6),
+                          "baseline_max_delta": round(baseline, 6)})
+        worst = max(worst, click)
+        worst_baseline = max(worst_baseline, baseline)
+    return {
+        "wrap_count": len(wraps_out),
+        "max_click": worst,
+        "max_baseline_delta": worst_baseline,
+        "wraps": wraps_out,
+    }
+
+
+def deck_gain_db(mono: np.ndarray, src_a: np.ndarray, src_b: np.ndarray,
+                 geometry: Optional[Dict[str, Any]], sr: int, t0: float, t1: float,
+                 max_lag_ms: float = 6.0) -> Optional[Dict[str, float]]:
+    """Full-band 2x2 LS deck gains in [t0, t1] using geometry-mapped source slices."""
+    s0 = max(0, int(round(t0 * sr)))
+    s1 = min(mono.shape[0], int(round(t1 * sr)))
+    if s1 - s0 < 64:
+        return None
+    mix = mono[s0:s1].astype(np.float64)
+    frames = np.arange(s0, s1, dtype=np.float64)
+    out_geom = _deck_geom(geometry, "out")
+    in_geom = _deck_geom(geometry, "in")
+    pos_a = deck_source_positions(out_geom, sr, frames)
+    pos_b = deck_source_positions(in_geom, sr, frames)
+    lags = _lag_candidates(sr, max_lag_ms, 4)
+    lag_a, _ = _best_lag(mix, src_a, pos_a, lags)
+    av = _sample_source(src_a, pos_a + lag_a)
+    ga0 = float(np.dot(mix, av) / np.dot(av, av)) if np.dot(av, av) > 1e-18 else 0.0
+    lag_b, _ = _best_lag(mix - ga0 * av, src_b, pos_b, lags)
+    bv = _sample_source(src_b, pos_b + lag_b)
+    ga, gb = _solve_2x2(mix, av, bv)
+    rms_a = float(np.sqrt(np.mean(av * av)))
+    rms_b = float(np.sqrt(np.mean(bv * bv)))
+    return {
+        "g_a": ga, "g_b": gb,
+        "a_gain_db": 20.0 * math.log10(max(abs(ga), 1e-12)),
+        "b_gain_db": 20.0 * math.log10(max(abs(gb), 1e-12)),
+        "a_contrib_db": 20.0 * math.log10(max(abs(ga) * rms_a, 1e-12)),
+        "b_contrib_db": 20.0 * math.log10(max(abs(gb) * rms_b, 1e-12)),
+    }
+
+
+def rms_db(samples: np.ndarray) -> float:
+    if samples.size == 0:
+        return -120.0
+    return 20.0 * math.log10(max(float(np.sqrt(np.mean(samples.astype(np.float64) ** 2))), 1e-12))
+
+
+def landing_energy_step_db(mono: np.ndarray, sr: int, strike_sec: float, bars: float = 2.0,
+                           bar_sec: float = 0.0) -> Dict[str, float]:
+    """RMS[t_land, t_land + 2 bars) minus RMS[t_land - 2 bars, t_land) per spec."""
+    span = bars * bar_sec if bar_sec > 0 else 2.0
+    s_strike = int(round(strike_sec * sr))
+    s_after_end = min(mono.shape[0], int(round((strike_sec + span) * sr)))
+    s_before_start = max(0, int(round((strike_sec - span) * sr)))
+    after = rms_db(mono[s_strike:s_after_end])
+    before = rms_db(mono[s_before_start:s_strike])
+    return {"before_db": before, "after_db": after, "step_db": after - before, "span_sec": span}
