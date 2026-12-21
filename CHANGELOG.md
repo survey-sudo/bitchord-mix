@@ -3,6 +3,27 @@
 One short section per build (Part B11.3). Install with `adb install -r`
 only — never uninstall, never clear data. versionCode only goes up.
 
+## 1.11.1-mix+73 (vc168 / AE 4)
+
+A major Android AutoMix engine, planner, analysis, and output architecture update (carrying forward
+all `vc167` cover-stability fixes).
+
+- **Cleaner dual-bass isolation and landing stability.** Craft transitions isolate conflicting low end
+  cleanly across the blend, guard against sparse breath-pocket landings that previously created audible
+  volume holes, and expose stem hooks (drums-only key-clash teases and vocal unmasking) plus per-DJ-level
+  session pacing.
+- **Single authoritative playback and retired legacy mixer.** Queue edits, seeks, focus/noisy events,
+  screen snapshots, and heard-mix receipts now follow one engine timeline with the legacy fallback
+  mixer retired on Android, backed by seeded deterministic transport replay tests.
+- **Faster, lighter Android analysis and cache integrity.** Whole-track analysis streams at 22.05 kHz
+  (dropping the duplicate 11 kHz copy), enforces bounded head/tail analysis on tracks over 10 minutes,
+  produces clean typed verdicts on gridless/rubato tracks, tracks versioned craft features in `djmix.db`,
+  and adds a CPU-vs-XNNPACK accelerator certifier plus automatic ERB unmasker fallback when stem
+  separation quality degrades.
+- **Output and speaker tuning.** Phone-speaker routes apply a 240 Hz bass swap and 160 Hz high-pass
+  trim, while Bluetooth and direct routes use route-aware AudioTrack buffering with a preallocated
+  direct `ByteBuffer` writer and ADPF performance hints on API 31+.
+
 ## 1.11.1-mix+72 (vc167 / AE 4)
 
 - **Now Playing artwork:** Keep the incoming cover, animated Canvas, and backdrop in place when one AutoMix ends and the next prepares. This prevents the outgoing cover from flashing back during consecutive transitions.
