@@ -838,22 +838,33 @@ def check_craft6_hook(args, env, fixtures, work: Path) -> Dict[str, Any]:
         "native_craftLandingStepLu": (ar["native"].get("metrics") or {}).get("craftLandingStepLu"),
     }
     # A cut latency from rendered PCM: pre-strike A gain vs windows stepping across the strike.
+    # Measured with the band-limited held-lag decomposer (150-3500 Hz), lags calibrated
+    # mid-tease where both decks are audible. The previous full-band sequential-lag fit
+    # cannot represent the HOOK render in the 10-25 ms windows around the strike (deck B's
+    # LPF opens inside them; beat-aligned kick/sub templates correlate there), while the
+    # wide-window fit is exact (g_a = 0.000 post-strike). Thresholds unchanged.
     sr_m, tr_st = cp.read_wav_stereo(fdir / "render" / "transition.wav")
     tr_mono = (tr_st[:, 0].astype(np.float64) + tr_st[:, 1].astype(np.float64)) * 0.5
     sr_a, a_st = cp.read_wav_stereo(f["out_wav"])
     sr_b, b_st = cp.read_wav_stereo(f["in_wav"])
     a_mono = (a_st[:, 0].astype(np.float64) + a_st[:, 1].astype(np.float64)) * 0.5
     b_mono = (b_st[:, 0].astype(np.float64) + b_st[:, 1].astype(np.float64)) * 0.5
-    pre = cp.deck_gain_db(tr_mono, a_mono, b_mono, geometry, sr, max(0.0, strike - 0.20), max(0.0, strike - 0.02))
-    post = cp.deck_gain_db(tr_mono, a_mono, b_mono, geometry, sr, min(overlap, strike + 0.005), min(overlap + 0.2, strike + 0.03))
+    dec = cp.BandDecomposer(cp.bandpass(tr_mono, sr, 150.0, 3500.0),
+                            cp.bandpass(a_mono, sr, 150.0, 3500.0),
+                            cp.bandpass(b_mono, sr, 150.0, 3500.0), geometry, sr)
+    dec.calibrate(min(overlap, strike * 0.25), min(overlap, strike * 0.55))
+    pre_w = dec.window(max(0.0, strike - 0.20), max(0.0, strike - 0.02), calibrate=False)
+    post_w = dec.window(min(overlap, strike + 0.005), min(overlap + 0.2, strike + 0.03), calibrate=False)
+    pre = {"a_contrib_db": pre_w["a_level_db"]} if pre_w else None
+    post = {"a_contrib_db": post_w["a_level_db"]} if post_w else None
     cut_latency = None
     if pre and post:
         pre_a = pre["a_contrib_db"]
         # Step 5 ms windows from 25 ms before to 45 ms after strike; first one 12 dB below pre.
         t = strike - 0.025
         while t <= strike + 0.045:
-            g = cp.deck_gain_db(tr_mono, a_mono, b_mono, geometry, sr, max(0.0, t), min(overlap + 0.2, t + 0.010))
-            if g and g["a_contrib_db"] <= pre_a - 12.0:
+            g = dec.window(max(0.0, t), min(overlap + 0.2, t + 0.010), calibrate=False)
+            if g and g["a_level_db"] <= pre_a - 12.0:
                 cut_latency = (t + 0.005 - strike) * 1000.0
                 break
             t += 0.005
@@ -862,6 +873,9 @@ def check_craft6_hook(args, env, fixtures, work: Path) -> Dict[str, Any]:
         "post_a_contrib_db": post["a_contrib_db"] if post else None,
         "post_a_drop_db": (pre["a_contrib_db"] - post["a_contrib_db"]) if (pre and post) else None,
         "cut_latency_ms_after_drop_downbeat": cut_latency,
+        "band_hz": [150.0, 3500.0],
+        "lag_a_ms": dec.lag_a * 1000.0 / sr,
+        "lag_b_ms": dec.lag_b * 1000.0 / sr,
     }
     # Script lane audit: flanger and B LPF.
     flanger = {}
