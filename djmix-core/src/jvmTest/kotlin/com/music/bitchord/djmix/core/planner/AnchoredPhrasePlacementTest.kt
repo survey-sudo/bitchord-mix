@@ -22,7 +22,7 @@ import kotlin.test.assertTrue
  * and first-fit exits never enumerate the seeded starts. The seeded long
  * PHRASE_BLEND landing on the 41_319 groove arrival must win instead of leaving
  * the pair to a short split sweep. (Seeded quiet entries are bounded to the
- * groove arrival itself, with A required to hold until that landing.)
+ * groove arrival itself.)
  * Fixtures are the real babymonster/gobblad analyses (see gate-craft4-payoff):
  * B's best verified drops are 0.47/0.56, so no payoff-gated move can fire.
  */
