@@ -103,6 +103,52 @@ def _synth_track(
     return left, right
 
 
+def _synth_broadband_track(
+    duration_sec: float,
+    seed: int,
+    sr: int = SAMPLE_RATE,
+    amp: float = 0.35,
+    smooth_samples: int = 0,
+) -> tuple[list[float], list[float]]:
+    """Deterministic aperiodic broadband stereo track with low autocorrelation sidelobes.
+
+    Polarity inversions cannot masquerade as a small time shift on this material, so it
+    is suitable for negative-polarity controls and sliding-delay tests. Optional
+    smooth_samples applies a moving-average low-pass (positive triangular autocorrelation
+    with finite support), allowing local delay tracking while keeping whole-slice
+    correlation low under a sliding group delay.
+    """
+    n = int(round(duration_sec * sr))
+    left = [0.0] * n
+    right = [0.0] * n
+    state = seed & 0xFFFFFFFF
+    raw_len = n + max(0, smooth_samples)
+    raw_l = [0.0] * raw_len
+    raw_r = [0.0] * raw_len
+    for i in range(raw_len):
+        state = (1664525 * state + 1013904223) & 0xFFFFFFFF
+        raw_l[i] = (state / 2147483648.0) - 1.0
+        state = (1664525 * state + 1013904223) & 0xFFFFFFFF
+        raw_r[i] = (state / 2147483648.0) - 1.0
+    if smooth_samples > 1:
+        acc_l = sum(raw_l[:smooth_samples])
+        acc_r = sum(raw_r[:smooth_samples])
+        for i in range(n):
+            t = i / float(sr)
+            env = 0.65 + 0.35 * math.sin(TWO_PI * 0.31 * t + seed * 0.001)
+            left[i] = amp * env * (acc_l / smooth_samples)
+            right[i] = amp * env * (acc_r / smooth_samples)
+            acc_l += raw_l[i + smooth_samples] - raw_l[i]
+            acc_r += raw_r[i + smooth_samples] - raw_r[i]
+    else:
+        for i in range(n):
+            t = i / float(sr)
+            env = 0.65 + 0.35 * math.sin(TWO_PI * 0.31 * t + seed * 0.001)
+            left[i] = amp * env * raw_l[i]
+            right[i] = amp * env * raw_r[i]
+    return left, right
+
+
 def _render_equal_power(
     out_sig: tuple[list[float], list[float]],
     in_sig: tuple[list[float], list[float]],
@@ -116,6 +162,10 @@ def _render_equal_power(
     shift_ms: float = 0.0,
     gain_scale: float = 1.0,
     hard_clip: bool = False,
+    b_delay_ms: float = 0.0,
+    out_delay_ms_fn=None,
+    invert_out: bool = False,
+    invert_b: bool = False,
 ) -> tuple[list[float], list[float]]:
     out_l, out_r = out_sig
     in_l, in_r = in_sig
@@ -123,13 +173,31 @@ def _render_equal_power(
     ov_frames = int(round(overlap_sec * sr))
     out_s0 = int(round((out_start_sec + shift_ms / 1000.0) * sr))
     in_s0 = int(round((in_start_sec + shift_ms / 1000.0) * sr))
+    b_delay_frames = int(round(b_delay_ms / 1000.0 * sr))
+    out_sign = -1.0 if invert_out else 1.0
+    in_sign = -1.0 if invert_b else 1.0
     tr_l = [0.0] * total_frames
     tr_r = [0.0] * total_frames
+
+    def _out_sample(idx: int) -> tuple[float, float]:
+        if 0 <= idx < len(out_l):
+            return out_l[idx], out_r[idx]
+        return 0.0, 0.0
+
     for i in range(total_frames):
         oi = out_s0 + i
-        ii = in_s0 + i
-        al = out_l[oi] if 0 <= oi < len(out_l) else 0.0
-        ar = out_r[oi] if 0 <= oi < len(out_r) else 0.0
+        ii = in_s0 + i - b_delay_frames
+        if out_delay_ms_fn is not None:
+            delay_frames = out_delay_ms_fn(i / float(sr)) * 0.001 * sr
+            pos = oi - delay_frames
+            i0 = int(math.floor(pos))
+            frac = pos - i0
+            l0, r0 = _out_sample(i0)
+            l1, r1 = _out_sample(i0 + 1)
+            al = l0 + (l1 - l0) * frac
+            ar = r0 + (r1 - r0) * frac
+        else:
+            al, ar = _out_sample(oi)
         bl = in_l[ii] if 0 <= ii < len(in_l) else 0.0
         br = in_r[ii] if 0 <= ii < len(in_r) else 0.0
         if i < ov_frames:
@@ -139,8 +207,8 @@ def _render_equal_power(
         else:
             ga = 1.0 if stick_a else 0.0
             gb = 0.0 if (mute_b or stick_a) else 1.0
-        vl = (ga * al + gb * bl) * gain_scale
-        vr = (ga * ar + gb * br) * gain_scale
+        vl = (ga * out_sign * al + gb * in_sign * bl) * gain_scale
+        vr = (ga * out_sign * ar + gb * in_sign * br) * gain_scale
         if hard_clip:
             vl = max(-1.0, min(1.0, vl))
             vr = max(-1.0, min(1.0, vr))
@@ -197,6 +265,27 @@ class VerifyPcmIndependentTest(unittest.TestCase):
         return vpi.verify_transition(
             out_wav=self.out_wav,
             in_wav=self.in_wav,
+            transition_wav=tr_path,
+            plan=self.plan,
+            geometry=self.geometry,
+        )
+
+    def _run_with_sources(
+        self,
+        name: str,
+        out_sig: tuple[list[float], list[float]],
+        in_sig: tuple[list[float], list[float]],
+        tr_sig: tuple[list[float], list[float]],
+    ) -> dict:
+        out_path = self.dir / f"{name}_out.wav"
+        in_path = self.dir / f"{name}_in.wav"
+        tr_path = self.dir / f"{name}_tr.wav"
+        _write_wav_pcm16(out_path, *out_sig)
+        _write_wav_pcm16(in_path, *in_sig)
+        _write_wav_pcm16(tr_path, *tr_sig)
+        return vpi.verify_transition(
+            out_wav=out_path,
+            in_wav=in_path,
             transition_wav=tr_path,
             plan=self.plan,
             geometry=self.geometry,
@@ -291,6 +380,120 @@ class VerifyPcmIndependentTest(unittest.TestCase):
         self.assertEqual("FAIL", res_over["status"], res_over)
         self.assertIn("CLIPPING_DETECTED", res_over["reasons"], res_over)
         self.assertGreater(res_over["metrics"]["peak_dbfs"], 0.0)
+
+    def test_positive_control_iir_group_delay_incoming_within_6ms_passes(self) -> None:
+        # Incoming deck delayed by 4 ms (within the +/-6 ms IIR group-delay bound):
+        # the overlap projection must search positive-polarity lag instead of lag=0.
+        out_sig = _synth_broadband_track(8.0, seed=101)
+        in_sig = _synth_broadband_track(8.0, seed=202)
+        tr = _render_equal_power(
+            out_sig,
+            in_sig,
+            self.out_start_sec,
+            self.in_start_sec,
+            self.overlap_sec,
+            self.post_sec,
+            b_delay_ms=4.0,
+        )
+        res = self._run_with_sources("pos_group_delay_b", out_sig, in_sig, tr)
+        self.assertEqual("PASS", res["status"], res)
+        self.assertGreater(res["metrics"]["b_gain_before_handover_db"], -15.0)
+        self.assertAlmostEqual(
+            -4.0, res["metrics"]["b_group_delay_before_handover_ms"], delta=0.5
+        )
+
+    def test_positive_control_sliding_group_delay_opening_passes(self) -> None:
+        # Opening slice experiences a sliding filter group delay (+0.3 -> -3.8 -> +1.3 ms),
+        # which destroys whole-slice correlation while every 200 ms sub-window tracks the
+        # outgoing source within +/-6 ms. The sub-window median must rescue out_align.
+        out_sig = _synth_broadband_track(8.0, seed=303, smooth_samples=32)
+        in_sig = _synth_broadband_track(8.0, seed=404, smooth_samples=32)
+
+        def delay_ms(t: float) -> float:
+            if t <= 0.5:
+                return 0.3 + (-3.8 - 0.3) * (t / 0.5)
+            return -3.8 + (1.3 - (-3.8)) * ((t - 0.5) / 0.5)
+
+        tr = _render_equal_power(
+            out_sig,
+            in_sig,
+            self.out_start_sec,
+            self.in_start_sec,
+            self.overlap_sec,
+            self.post_sec,
+            out_delay_ms_fn=delay_ms,
+        )
+        res = self._run_with_sources("pos_sliding_group_delay", out_sig, in_sig, tr)
+        self.assertEqual("PASS", res["status"], res)
+        self.assertLess(res["metrics"]["out_corr_full_slice"], 0.50)
+        self.assertGreaterEqual(res["metrics"]["out_corr"], 0.50)
+        self.assertGreater(res["metrics"]["out_corr_subwindow_count"], 0)
+
+    def test_negative_control_6_inverted_incoming_polarity_fails(self) -> None:
+        out_sig = _synth_broadband_track(8.0, seed=505)
+        in_sig = _synth_broadband_track(8.0, seed=606)
+        tr = _render_equal_power(
+            out_sig,
+            in_sig,
+            self.out_start_sec,
+            self.in_start_sec,
+            self.overlap_sec,
+            self.post_sec,
+            invert_b=True,
+        )
+        res = self._run_with_sources("neg_inverted_b", out_sig, in_sig, tr)
+        self.assertEqual("FAIL", res["status"], res)
+        self.assertIn("INCOMING_MISSING_OR_MISMATCH", res["reasons"], res)
+        # Straight (non-stretched) deck B: negative polarity must never become positive dB.
+        self.assertLess(res["metrics"]["b_gain_before_handover_db"], -15.0)
+
+    def test_negative_control_7_inverted_outgoing_polarity_fails(self) -> None:
+        out_sig = _synth_broadband_track(8.0, seed=707)
+        in_sig = _synth_broadband_track(8.0, seed=808)
+        tr = _render_equal_power(
+            out_sig,
+            in_sig,
+            self.out_start_sec,
+            self.in_start_sec,
+            self.overlap_sec,
+            self.post_sec,
+            invert_out=True,
+        )
+        res = self._run_with_sources("neg_inverted_out", out_sig, in_sig, tr)
+        self.assertEqual("FAIL", res["status"], res)
+        self.assertIn("OUTGOING_MISSING_OR_MISMATCH", res["reasons"], res)
+        self.assertLess(res["metrics"]["out_corr"], 0.50)
+
+    def test_negative_control_8_periodic_material_inverted_polarity_fails(self) -> None:
+        # Periodic/tonal material can align a polarity inversion to a periodic lobe
+        # (e.g. a half-cycle time shift); polarity checks must still reject it.
+        tr_b = _render_equal_power(
+            self.out_sig,
+            self.in_sig,
+            self.out_start_sec,
+            self.in_start_sec,
+            self.overlap_sec,
+            self.post_sec,
+            invert_b=True,
+        )
+        res_b = self._run_case("neg_periodic_inverted_b", tr_b)
+        self.assertEqual("FAIL", res_b["status"], res_b)
+        self.assertIn("INCOMING_MISSING_OR_MISMATCH", res_b["reasons"], res_b)
+        self.assertLess(res_b["metrics"]["b_gain_before_handover_db"], -15.0)
+
+        tr_out = _render_equal_power(
+            self.out_sig,
+            self.in_sig,
+            self.out_start_sec,
+            self.in_start_sec,
+            self.overlap_sec,
+            self.post_sec,
+            invert_out=True,
+        )
+        res_out = self._run_case("neg_periodic_inverted_out", tr_out)
+        self.assertEqual("FAIL", res_out["status"], res_out)
+        self.assertIn("OUTGOING_MISSING_OR_MISMATCH", res_out["reasons"], res_out)
+        self.assertLess(res_out["metrics"]["out_corr"], 0.50)
 
     def test_negative_control_5_silent_sources_return_ambiguous(self) -> None:
         zeros = [0.0] * (SAMPLE_RATE * 6)

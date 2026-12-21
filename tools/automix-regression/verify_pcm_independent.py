@@ -280,6 +280,122 @@ def _norm_corr_direct(x: Sequence[float], y: Sequence[float]) -> float:
     return max(-1.0, min(1.0, dot / denom))
 
 
+def _best_positive_lag(
+    target: Sequence[float],
+    ref: Sequence[float],
+    expected_start: int,
+    max_lag_frames: int,
+    sample_rate: int,
+) -> Tuple[float, int]:
+    """Find best positive-polarity alignment of target to ref within +/- max_lag_frames.
+
+    Lag sign convention matches _correlate_with_lag: positive lag means target[0]
+    matches ref[expected_start + lag]. Only positive correlations are considered, so
+    an inverted-polarity (negative-correlation) match is never accepted.
+
+    Uses a coarse (~3 kHz) then fine (~6 kHz) boxcar-decimated search, followed by an
+    exact full-rate normalized correlation at the selected lag. Returns (0.0, 0) when
+    no positive-correlation alignment exists.
+    """
+    n = len(target)
+    if n == 0 or len(ref) == 0 or sample_rate <= 0:
+        return 0.0, 0
+    max_lag_frames = max(0, int(max_lag_frames))
+    fine_factor = max(1, sample_rate // 6000)
+    coarse_factor = fine_factor * max(1, (sample_rate // 3000) // fine_factor)
+    bound = (max_lag_frames // coarse_factor) * coarse_factor
+    if bound <= 0:
+        y = _slice_zero_padded(ref, expected_start, n)
+        c = _norm_corr_direct(target, y)
+        return (c, 0) if c > 0.0 else (0.0, 0)
+
+    padded = _slice_zero_padded(ref, expected_start - bound, n + 2 * bound)
+    t_coarse = _boxcar_downsample(target, coarse_factor)
+    p_coarse = _boxcar_downsample(padded, coarse_factor)
+    n_coarse = len(t_coarse)
+    if n_coarse <= 0:
+        return 0.0, 0
+    e_t_coarse = sum(v * v for v in t_coarse)
+    if e_t_coarse <= 1e-18:
+        return 0.0, 0
+    prefix_coarse = [0.0] * (len(p_coarse) + 1)
+    for i, v in enumerate(p_coarse):
+        prefix_coarse[i + 1] = prefix_coarse[i] + v * v
+    offset_coarse = bound // coarse_factor
+    k_max_coarse = bound // coarse_factor
+    best_coarse = 0.0
+    best_k = 0
+    for k in range(-k_max_coarse, k_max_coarse + 1):
+        start = offset_coarse + k
+        if start < 0 or start + n_coarse > len(p_coarse):
+            continue
+        dot = 0.0
+        for i in range(n_coarse):
+            dot += t_coarse[i] * p_coarse[start + i]
+        if dot <= 0.0:
+            continue
+        e_src = prefix_coarse[start + n_coarse] - prefix_coarse[start]
+        denom = math.sqrt(e_t_coarse * e_src)
+        if denom <= 1e-18:
+            continue
+        c = dot / denom
+        if c > best_coarse:
+            best_coarse = c
+            best_k = k
+    if best_coarse <= 0.0:
+        return 0.0, 0
+
+    # Fine refinement around the coarse peak.
+    t_fine = _boxcar_downsample(target, fine_factor)
+    p_fine = _boxcar_downsample(padded, fine_factor)
+    n_fine = len(t_fine)
+    e_t_fine = sum(v * v for v in t_fine)
+    center_lag = best_k * coarse_factor
+    if n_fine <= 0 or e_t_fine <= 1e-18:
+        lag = center_lag
+    else:
+        prefix_fine = [0.0] * (len(p_fine) + 1)
+        for i, v in enumerate(p_fine):
+            prefix_fine[i + 1] = prefix_fine[i] + v * v
+        offset_fine = bound // fine_factor
+        k_max_fine = bound // fine_factor
+        k2_lo = max(-k_max_fine, (center_lag - coarse_factor) // fine_factor)
+        k2_hi = min(k_max_fine, (center_lag + coarse_factor) // fine_factor)
+        best_fine = 0.0
+        best_k2 = None
+        for k2 in range(k2_lo, k2_hi + 1):
+            start = offset_fine + k2
+            if start < 0 or start + n_fine > len(p_fine):
+                continue
+            dot = 0.0
+            for i in range(n_fine):
+                dot += t_fine[i] * p_fine[start + i]
+            if dot <= 0.0:
+                continue
+            e_src = prefix_fine[start + n_fine] - prefix_fine[start]
+            denom = math.sqrt(e_t_fine * e_src)
+            if denom <= 1e-18:
+                continue
+            c = dot / denom
+            if c > best_fine:
+                best_fine = c
+                best_k2 = k2
+        lag = best_k2 * fine_factor if best_k2 is not None else center_lag
+
+    y = _slice_zero_padded(ref, expected_start + lag, n)
+    c_pos = _norm_corr_direct(target, y)
+    if c_pos <= 0.0:
+        return 0.0, 0
+    # Positive polarity only: if the zero-lag alignment is strongly inverted and
+    # at least as strong as the best positive lobe, reject the match instead of
+    # re-labeling an inverted signal as a periodic time shift.
+    y_zero = _slice_zero_padded(ref, expected_start, n)
+    c_zero = _norm_corr_direct(target, y_zero)
+    if c_zero < 0.0 and abs(c_zero) >= c_pos:
+        return 0.0, 0
+    return c_pos, lag
+
+
 def _correlate_with_lag(
     target: Sequence[float],
     ref: Sequence[float],
@@ -303,6 +419,7 @@ def _correlate_with_lag(
     if n_t == 0 or len(ref) == 0:
         return {
             "corr": 0.0,
+            "negative_peak_corr": 0.0,
             "lag_frames": 0,
             "lag_ms": 0.0,
             "target_rms_db": t_rms_db,
@@ -316,6 +433,7 @@ def _correlate_with_lag(
     if target_silent or ref_silent:
         return {
             "corr": 0.0,
+            "negative_peak_corr": 0.0,
             "lag_frames": 0,
             "lag_ms": 0.0,
             "target_rms_db": t_rms_db,
@@ -355,11 +473,16 @@ def _correlate_with_lag(
     t_len_ds = len(t_ds)
 
     scored: List[Tuple[float, int]] = []
+    min_coarse_corr = 2.0
+    min_coarse_k = 0
     for k in range(max_shift_ds + 1):
         e_win = prefix_e[k + t_len_ds] - prefix_e[k]
         denom = math.sqrt(e_t * e_win)
         c = (fa[k + t_len_ds - 1].real / denom) if denom > 1e-18 else 0.0
         scored.append((c, k))
+        if c < min_coarse_corr:
+            min_coarse_corr = c
+            min_coarse_k = k
     scored.sort(key=lambda item: item[0], reverse=True)
 
     # Select well-separated top coarse peaks to refine at full sample rate.
@@ -392,8 +515,22 @@ def _correlate_with_lag(
                 best_corr = c
                 best_lag = lag
 
+    # Measure the most negative correlation peak so inverted polarity cannot be
+    # re-labeled as a positive match via a periodic or sliding-delay lobe.
+    neg_center_lag = min_coarse_k * factor - max_lag_frames
+    negative_peak_corr = 0.0
+    for lag in range(
+        max(-max_lag_frames, neg_center_lag - factor),
+        min(max_lag_frames, neg_center_lag + factor) + 1,
+    ):
+        y = _slice_zero_padded(ref, expected_start + lag, n_t)
+        c = _norm_corr_direct(target, y)
+        if c < negative_peak_corr:
+            negative_peak_corr = c
+
     return {
         "corr": round(best_corr, 6),
+        "negative_peak_corr": round(negative_peak_corr, 6),
         "lag_frames": best_lag,
         "lag_ms": round(best_lag * 1000.0 / sample_rate, 3),
         "target_rms_db": round(t_rms_db, 3),
@@ -745,6 +882,55 @@ def verify_transition(
         silence_rms_dbfs=tol["silence_rms_dbfs"],
     )
 
+    # Filter group delay can slide across a long opening slice (e.g. a resonant HPF
+    # sweep), lowering whole-slice correlation even though every local segment tracks
+    # the outgoing source. Evaluate 200 ms sub-windows within +/-6 ms of the detected
+    # onset lag (positive polarity only) and accept their median only if it passes.
+    if (
+        not out_align["target_silent"]
+        and not out_align["ref_silent"]
+        and out_align["corr"] < tol["min_out_corr"]
+        and abs(out_align["lag_ms"]) <= tol["max_onset_lag_ms"]
+    ):
+        sub_win_frames = int(round(0.2 * sr))
+        sub_hop_frames = max(1, int(round(0.1 * sr)))
+        sub_max_lag_frames = int(round(0.006 * sr))
+        if sub_win_frames > 0 and a_slice_frames >= sub_win_frames:
+            starts = list(range(0, a_slice_frames - sub_win_frames + 1, sub_hop_frames))
+            if not starts:
+                starts = [0]
+            if starts[-1] + sub_win_frames < a_slice_frames:
+                starts.append(a_slice_frames - sub_win_frames)
+            sub_corrs: List[float] = []
+            sub_lags_ms: List[float] = []
+            for start in starts:
+                target_sub = tr_mono[start : start + sub_win_frames]
+                src_sec = _interp_deck_sec(out_geom, start / float(sr), out_start_sec, sr)
+                expected_sub = int(round(src_sec * sr)) + out_align["lag_frames"]
+                c_sub, lag_sub = _best_positive_lag(
+                    target_sub, out_mono, expected_sub, sub_max_lag_frames, sr
+                )
+                # Every sub-window counts toward the median; rejected/inverted windows
+                # contribute 0.0 rather than being silently dropped.
+                sub_corrs.append(c_sub if c_sub > 0.0 else 0.0)
+                sub_lags_ms.append(
+                    (out_align["lag_frames"] + lag_sub) * 1000.0 / sr if c_sub > 0.0 else 0.0
+                )
+            if sub_corrs:
+                median_sub = statistics.median(sub_corrs)
+                out_align["full_slice_corr"] = out_align["corr"]
+                out_align["subwindow_count"] = len(sub_corrs)
+                out_align["subwindow_median_corr"] = round(median_sub, 6)
+                out_align["subwindow_lags_ms"] = [round(v, 3) for v in sub_lags_ms]
+                if median_sub > 0.0 and median_sub >= tol["min_out_corr"]:
+                    out_align["corr"] = round(median_sub, 6)
+                    out_align["corr_source"] = "subwindow_median"
+
+    out_neg = out_align.get("negative_peak_corr", 0.0)
+    if out_neg < 0.0 and abs(out_neg) > out_align["corr"]:
+        out_align["polarity_inverted"] = True
+        out_align["corr"] = round(out_neg, 6)
+
     # 2. Source-B handover alignment (post-handover slice or final 0.5-1.5 s).
     post_handover_sec = tr_dur_sec - handover_sec
     if post_handover_sec >= 0.5:
@@ -772,6 +958,10 @@ def verify_transition(
         sample_rate=sr,
         silence_rms_dbfs=tol["silence_rms_dbfs"],
     )
+    in_neg = in_align.get("negative_peak_corr", 0.0)
+    if in_neg < 0.0 and abs(in_neg) > in_align["corr"]:
+        in_align["polarity_inverted"] = True
+        in_align["corr"] = round(in_neg, 6)
 
     # Check source silence -> AMBIGUOUS (never silently PASS).
     if out_align["ref_silent"]:
@@ -792,6 +982,29 @@ def verify_transition(
         dt = max(1e-3, t1 - t0)
         ds = _interp_deck_sec(deck_geom, t1, fallback_start, sr) - _interp_deck_sec(deck_geom, t0, fallback_start, sr)
         return abs((ds / dt) - 1.0) > 1e-3
+
+    def _deck_uses_stretch(deck_geom: Dict[str, Any]) -> bool:
+        """Whether the deck's knot path requires the phase-vocoder stretch transport.
+
+        Mirrors the renderer's unity-mode criterion (all rates within 1e-4 of 1.0).
+        Stretched decks can carry arbitrary phase-vocoder polarity, so their overlap
+        gain magnitude is reported as |g|; direct decks reject negative polarity.
+        """
+        kf = deck_geom.get("knotFrames")
+        kp = deck_geom.get("knotPositions")
+        if not (isinstance(kf, list) and isinstance(kp, list) and len(kf) >= 2 and len(kf) == len(kp)):
+            return False
+        for idx in range(len(kf) - 1):
+            df = float(kf[idx + 1]) - float(kf[idx])
+            if df <= 0.0:
+                continue
+            rate = (float(kp[idx + 1]) - float(kp[idx])) / df
+            if abs(rate - 1.0) > 1e-4:
+                return True
+        return False
+
+    a_stretched = _deck_uses_stretch(out_geom)
+    b_stretched = _deck_uses_stretch(in_geom)
 
     def _warped_envelope_b_presence(t_start_sec: float, t_end_sec: float) -> Dict[str, float]:
         """Rate-warped 20 ms RMS envelope decomposition for pitch-preserving time-stretched overlaps."""
@@ -846,21 +1059,39 @@ def verify_transition(
                 "b_contrib_db": -120.0,
                 "corr_a": 0.0,
                 "corr_b": 0.0,
+                "a_group_delay_ms": 0.0,
+                "b_group_delay_ms": 0.0,
             }
         mix_win = tr_mono[s0:s1]
         a_src_sec = _interp_deck_sec(out_geom, t_start_sec, out_start_sec, sr)
         b_src_sec = _interp_deck_sec(in_geom, t_start_sec, in_start_sec, sr)
-        a_win = _slice_zero_padded(out_mono, int(round(a_src_sec * sr)), length)
-        b_win = _slice_zero_padded(in_mono, int(round(b_src_sec * sr)), length)
+        a_base = int(round(a_src_sec * sr))
+        b_base = int(round(b_src_sec * sr))
+        # IIR crossovers/filters add bounded group delay; search a tight +/-6 ms
+        # positive-polarity lag when solving the 2x2 projection so a phase-shifted
+        # deck does not land on a 90-degree zero crossing at hardcoded lag=0.
+        group_delay_bound = int(round(0.006 * sr))
+        _, a_lag = _best_positive_lag(mix_win, out_mono, a_base, group_delay_bound, sr)
+        _, b_lag = _best_positive_lag(mix_win, in_mono, b_base, group_delay_bound, sr)
+        a_win = _slice_zero_padded(out_mono, a_base + a_lag, length)
+        b_win = _slice_zero_padded(in_mono, b_base + b_lag, length)
         dec = _decompose_two_decks(mix_win, a_win, b_win)
+        # Direct decks: negative polarity contributes zero (never converted to +dB).
+        # Stretched decks: phase vocoder may invert phase, so use gain magnitude.
+        a_mag = abs(dec["g_a"]) if a_stretched else max(0.0, dec["g_a"])
+        b_mag = abs(dec["g_b"]) if b_stretched else max(0.0, dec["g_b"])
+        a_contrib = dec["rms_a_src"] * a_mag
+        b_contrib = dec["rms_b_src"] * b_mag
         return {
             "mix_rms_db": round(_db(_rms(mix_win)), 3),
-            "a_gain_db": round(_db(abs(dec["g_a"])), 3),
-            "b_gain_db": round(_db(abs(dec["g_b"])), 3),
-            "a_contrib_db": round(_db(dec["rms_a_contrib"]), 3),
-            "b_contrib_db": round(_db(dec["rms_b_contrib"]), 3),
+            "a_gain_db": round(_db(a_mag), 3),
+            "b_gain_db": round(_db(b_mag), 3),
+            "a_contrib_db": round(_db(a_contrib), 3),
+            "b_contrib_db": round(_db(b_contrib), 3),
             "corr_a": round(dec["corr_a"], 6),
             "corr_b": round(dec["corr_b"], 6),
+            "a_group_delay_ms": round(a_lag * 1000.0 / sr, 3),
+            "b_group_delay_ms": round(b_lag * 1000.0 / sr, 3),
         }
 
     early_end = min(0.5, max(0.1, release_sec * 0.25))
@@ -964,6 +1195,9 @@ def verify_transition(
         "tolerances": tol,
         "metrics": {
             "out_corr": out_align["corr"],
+            "out_corr_full_slice": out_align.get("full_slice_corr", out_align["corr"]),
+            "out_corr_subwindow_median": out_align.get("subwindow_median_corr"),
+            "out_corr_subwindow_count": out_align.get("subwindow_count", 0),
             "out_lag_ms": out_align["lag_ms"],
             "out_ambiguous": out_align["target_silent"] or out_align["ref_silent"],
             "out_target_rms_db": out_align["target_rms_db"],
@@ -977,6 +1211,9 @@ def verify_transition(
             "early_b_leak_db": early["b_contrib_db"],
             "b_presence_before_handover_db": pre_handover["b_contrib_db"],
             "b_gain_before_handover_db": pre_handover["b_gain_db"],
+            "b_corr_before_handover": pre_handover["corr_b"],
+            "a_group_delay_before_handover_ms": pre_handover.get("a_group_delay_ms"),
+            "b_group_delay_before_handover_ms": pre_handover.get("b_group_delay_ms"),
             "a_residual_after_handover_db": late["a_contrib_db"],
             "a_gain_after_handover_rel_db": late["a_gain_db"],
             "late_b_rms_db": late["b_contrib_db"],
