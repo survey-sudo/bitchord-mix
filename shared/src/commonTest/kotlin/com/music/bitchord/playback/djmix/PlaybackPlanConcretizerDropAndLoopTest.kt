@@ -7,6 +7,7 @@ import com.music.bitchord.djmix.core.contracts.DeckRenderSetupV1
 import com.music.bitchord.djmix.core.contracts.DjLevel as CoreDjLevel
 import com.music.bitchord.djmix.core.contracts.DjTechnique
 import com.music.bitchord.djmix.core.contracts.MixOutcome
+import com.music.bitchord.djmix.core.contracts.MixVerdict
 import com.music.bitchord.djmix.core.contracts.PhraseBoundaryV3
 import com.music.bitchord.djmix.core.contracts.SectionType
 import com.music.bitchord.djmix.core.contracts.SharedTempoGlide
@@ -767,7 +768,12 @@ class PlaybackPlanConcretizerDropAndLoopTest {
                     1L, outV3, inV3, djLevel = level, positionMs = 0L, preferNoStemVariant = true,
                 )
                 val outcome = PairPlanner.plan(request, listOf(entry))
-                val v1 = assertIs<MixOutcome.Ok<TransitionPlanV1>>(outcome, "$recipeId ${outBpm}->$inBpm plan: $outcome").value
+                val v1 = when (outcome) {
+                    is MixVerdict.Planned -> outcome.plan
+                    is MixVerdict.Floor -> outcome.plan ?: error("$recipeId ${outBpm}->$inBpm floor has no plan: ${outcome.detail}")
+                    is MixVerdict.AbstainGapless -> error("$recipeId ${outBpm}->$inBpm abstained ${outcome.reason}: ${outcome.detail}")
+                    is MixVerdict.ThermalDeferred -> error("$recipeId ${outBpm}->$inBpm thermally deferred ${outcome.reason}")
+                }
                 assertTrue(v1.recipeId == recipeId, "$recipeId ${outBpm}->$inBpm got ${v1.recipeId}")
                 val allowedGeometries = if (recipeId == "F1") {
                     setOf(TransitionGeometry.STRAIGHT, TransitionGeometry.LOOP)
@@ -880,9 +886,12 @@ class PlaybackPlanConcretizerDropAndLoopTest {
                 1L, outV3, inV3, djLevel = CoreDjLevel.FESTIVAL, positionMs = 0L,
                 preferNoStemVariant = false,
             )
-            val v1 = assertIs<MixOutcome.Ok<TransitionPlanV1>>(
-                PairPlanner.plan(request, listOf(entry)), "$recipeId plan",
-            ).value
+            val v1 = when (val verdict = PairPlanner.plan(request, listOf(entry))) {
+                is MixVerdict.Planned -> verdict.plan
+                is MixVerdict.Floor -> verdict.plan ?: error("$recipeId plan floor has no plan: ${verdict.detail}")
+                is MixVerdict.AbstainGapless -> error("$recipeId plan abstained ${verdict.reason}: ${verdict.detail}")
+                is MixVerdict.ThermalDeferred -> error("$recipeId plan thermally deferred ${verdict.reason}")
+            }
             assertTrue(v1.recipeId == recipeId, "$recipeId got ${v1.recipeId}")
             assertEquals(TransitionGeometry.STRAIGHT, v1.geometry)
             assertNotNull(v1.choreography?.tempoGlide)

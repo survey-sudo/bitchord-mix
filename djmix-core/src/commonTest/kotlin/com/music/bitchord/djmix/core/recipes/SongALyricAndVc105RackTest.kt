@@ -241,7 +241,12 @@ class SongALyricAndVc105RackTest {
             lyricsOut = listOf(LyricSpanMs(startMs = 148_000L, endMs = 154_200L)),
         )
         val outcome = PairPlanner.plan(req)
-        val planned = assertIs<MixOutcome.Ok<TransitionPlanV1>>(outcome).value
+        val planned = when (outcome) {
+            is MixVerdict.Planned -> outcome.plan
+            is MixVerdict.Floor -> outcome.plan ?: error("floor without plan: ${outcome.detail}")
+            is MixVerdict.AbstainGapless -> error("abstained ${outcome.reason}: ${outcome.detail}")
+            is MixVerdict.ThermalDeferred -> error("thermally deferred ${outcome.reason}: ${outcome.detail}")
+        }
         assertEquals("8B", planned.incomingKeyCamelot)
         assertFalse(planned.planId.isBlank())
 

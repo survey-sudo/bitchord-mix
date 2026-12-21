@@ -129,9 +129,7 @@ class DjRecipeCatalogPolishTest {
                 val request = PlannerRequest(
                     1L, out, inn, djLevel = entry.level, positionMs = 0L, preferNoStemVariant = true,
                 )
-                val plan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(
-                    PairPlanner.plan(request, listOf(entry)), "$id ${outBpm}->$inBpm no-stem",
-                ).value
+                val plan = requirePlanVerdict(PairPlanner.plan(request, listOf(entry)), "$id ${outBpm}->$inBpm no-stem")
                 assertEquals(id, plan.recipeId)
                 val recipe = requireNotNull(RecipeRegistry.builtIn(id))
                 val loop = recipe.requirements.requiresOutLoop || recipe.steps.any {
@@ -161,11 +159,8 @@ class DjRecipeCatalogPolishTest {
                 val request = PlannerRequest(
                     1L, out, inn, djLevel = entry.level, positionMs = 0L, preferNoStemVariant = true,
                 )
-                val result = PairPlanner.plan(request, listOf(entry))
-                assertIs<MixOutcome.Refused>(result)
-                val withStems = assertIs<MixOutcome.Ok<TransitionPlanV1>>(
-                    PairPlanner.plan(request.copy(preferNoStemVariant = false), listOf(entry)),
-                ).value
+                requireAbstainVerdict(PairPlanner.plan(request, listOf(entry)))
+                val withStems = requirePlanVerdict(PairPlanner.plan(request.copy(preferNoStemVariant = false), listOf(entry)))
                 assertEquals(id, withStems.recipeId)
                 assertTrue(withStems.requiredStems.any { it.stem == StemKind.VOCALS })
             }
@@ -176,11 +171,10 @@ class DjRecipeCatalogPolishTest {
     fun syntheticDoubleDropDoesNotForceAnEarlyExitToTheOnlySourceDrop() {
         val out = dropSectionTrack("in", 124.0).copy(trackId = "out")
         val inn = dropSectionTrack("in", 124.0)
-        val result = PairPlanner.plan(
+        requireAbstainVerdict(PairPlanner.plan(
             PlannerRequest(1L, out, inn, djLevel = DjLevel.FESTIVAL, positionMs = 0L, preferNoStemVariant = true),
             listOf(BuiltInRecipeCatalog.F8),
-        )
-        assertIs<MixOutcome.Refused>(result)
+        ))
     }
 
     @Test
@@ -199,7 +193,7 @@ class DjRecipeCatalogPolishTest {
             1L, out, inn, djLevel = DjLevel.SUBTLE, positionMs = 0L,
             preferNoStemVariant = true, transitionsSinceLastAbrupt = 20,
         ))
-        val plan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(result).value
+        val plan = requirePlanVerdict(result)
         assertTrue(plan.frozenExitMs >= 130_000L, "exit ${plan.frozenExitMs}")
         assertEquals(null, com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard.modeRefusal(
             DjLevel.SUBTLE, plan.recipeId))
@@ -212,7 +206,7 @@ class DjRecipeCatalogPolishTest {
         val request = festivalDanceRequest(124.0)
         val catalog = listOf(BuiltInRecipeCatalog.S1, BuiltInRecipeCatalog.F5.copy(enabled = true))
         for (energy in listOf(0, 25, 50, 75, 100)) {
-            val plan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.plan(request.copy(mixEnergy = energy), catalog)).value
+            val plan = requirePlanVerdict(PairPlanner.plan(request.copy(mixEnergy = energy), catalog))
             assertEquals("S1", plan.recipeId)
             assertEquals(energy, plan.mixEnergy)
             assertTrue(plan.choreography?.beatMatched == true)
@@ -223,7 +217,7 @@ class DjRecipeCatalogPolishTest {
     fun tempoGapDoesNotUnlockFestivalFilterWash() {
         val request = festivalDanceRequest(100.0)
         val catalog = listOf(BuiltInRecipeCatalog.S1, BuiltInRecipeCatalog.F5.copy(enabled = true))
-        assertIs<MixOutcome.Refused>(PairPlanner.plan(request, catalog))
+        requireAbstainVerdict(PairPlanner.plan(request, catalog))
     }
 
     private fun festivalDanceRequest(outBpm: Double) = PlannerRequest(
@@ -304,10 +298,10 @@ class DjRecipeCatalogPolishTest {
                 StructureSectionV3(0L, introBars * barMs, type = SectionType.INTRO, energy = 0.20f),
                 StructureSectionV3(introBars * barMs, base.durationMs, type = SectionType.CHORUS, energy = 0.85f),
             )))
-            val plan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.plan(
+            val plan = requirePlanVerdict(PairPlanner.plan(
                 PlannerRequest(1L, out, inn, djLevel = DjLevel.CLUB, positionMs = 0L, preferNoStemVariant = true),
                 listOf(BuiltInRecipeCatalog.S2),
-            )).value
+            ))
             assertTrue(plan.frozenEntryMs <= 64_000)
             // vc162: the groove is where B takes over. B may run up to it underneath a loud A.
             assertEquals(introBars * barMs, plan.incomingAt((plan.swapDownbeatMs - plan.frozenExitMs).toDouble()).toLong())
@@ -337,7 +331,7 @@ class DjRecipeCatalogPolishTest {
         // F3 is a real stem shuffle; placement tests must provide its stem resources.
         val request = PlannerRequest(1L, out, inn, djLevel = DjLevel.FESTIVAL, positionMs = 0L, preferNoStemVariant = false)
         val recipe = BuiltInRecipeCatalog.F3
-        val plan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.plan(request, listOf(recipe))).value
+        val plan = requirePlanVerdict(PairPlanner.plan(request, listOf(recipe)))
         assertEquals(16L * barMs, plan.frozenEntryMs)
         assertTrue(plan.placementReasons.any { CandidateGenerator.ENTRY_BUILDUP_TAG in it })
 
@@ -369,7 +363,7 @@ class DjRecipeCatalogPolishTest {
             1L, out, dropSectionTrack("in", 120.0), djLevel = DjLevel.CLUB, positionMs = 0L, preferNoStemVariant = true,
         )
         val recipe = BuiltInRecipeCatalog.C5
-        val plan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.plan(request, listOf(recipe))).value
+        val plan = requirePlanVerdict(PairPlanner.plan(request, listOf(recipe)))
         assertEquals("C5", plan.recipeId)
         assertEquals(DjTechnique.LOOP_EXTEND_RIDE, plan.choreography?.technique)
         assertTrue(plan.frozenExitMs in 144_000L until 196_000L)
@@ -442,7 +436,7 @@ class DjRecipeCatalogPolishTest {
             outTrack = base.outTrack.copy(energyCurve = listOf(0.76f)),
             inTrack = base.inTrack.copy(energyCurve = listOf(0.78f)),
         )
-        val plan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.plan(request)).value
+        val plan = requirePlanVerdict(PairPlanner.plan(request))
         val move = assertNotNull(plan.choreography)
         assertTrue(move.beatMatched)
         assertEquals(100, plan.mixEnergy)
@@ -459,31 +453,27 @@ class DjRecipeCatalogPolishTest {
             listOf(BuiltInRecipeCatalog.fromRecipeV2(requireNotNull(RecipeRegistry.builtIn("F12")))),
         )
         for (catalog in catalogs) {
-            assertIs<MixOutcome.Refused>(PairPlanner.plan(
+            requireAbstainVerdict(PairPlanner.plan(
                 PlannerRequest(1L, out, inn, djLevel = DjLevel.FESTIVAL, positionMs = 0L, preferNoStemVariant = true), catalog))
-            val matched = assertIs<MixOutcome.Ok<TransitionPlanV1>>(
-                PairPlanner.plan(
+            val matched = requirePlanVerdict(PairPlanner.plan(
                     PlannerRequest(1L, out, inn, djLevel = DjLevel.FESTIVAL, positionMs = 0L, preferNoStemVariant = false),
                     catalog,
-                ),
-            )
-            val move = assertNotNull(matched.value.choreography)
+                ))
+            val move = assertNotNull(matched.choreography)
             assertEquals(DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE, move.technique)
             assertFalse(move.beatMatched)
             assertTrue(move.nativeDrop)
             assertEquals(1.0, move.incomingRate)
-            assertTrue(matched.value.requiredStems.any { it.stem == com.music.bitchord.djmix.core.contracts.StemKind.DRUMS })
+            assertTrue(matched.requiredStems.any { it.stem == com.music.bitchord.djmix.core.contracts.StemKind.DRUMS })
         }
 
         val matchedOut = dropSectionTrack("out-matched", 124.0)
         val matchedIn = dropSectionTrack("in-matched", 126.0)
         for (catalog in catalogs) {
-            val ok = assertIs<MixOutcome.Ok<TransitionPlanV1>>(
-                PairPlanner.plan(
+            val ok = requirePlanVerdict(PairPlanner.plan(
                     PlannerRequest(1L, matchedOut, matchedIn, djLevel = DjLevel.FESTIVAL, positionMs = 0L, preferNoStemVariant = false),
                     catalog,
-                ),
-            ).value
+                ))
             assertEquals("F12", ok.recipeId)
         }
     }
@@ -513,21 +503,17 @@ class DjRecipeCatalogPolishTest {
             listOf(BuiltInRecipeCatalog.fromRecipeV2(requireNotNull(RecipeRegistry.builtIn("F11")))),
         )
         for (catalog in dropCatalogs) {
-            val syntheticDrop = assertIs<MixOutcome.Ok<TransitionPlanV1>>(
-                PairPlanner.plan(
+            val syntheticDrop = requirePlanVerdict(PairPlanner.plan(
                     PlannerRequest(1L, out, noDropIn, djLevel = DjLevel.FESTIVAL, positionMs = 0L, preferNoStemVariant = true),
                     catalog,
-                ),
-            )
-            assertTrue(syntheticDrop.value.choreography?.technique in setOf(DjTechnique.DROP_SWAP, DjTechnique.LOOP_ROLL_DROP_SLAM))
-            assertTrue(syntheticDrop.value.overlapDurationMs >= syntheticDrop.value.barDurationMs * 8)
+                ))
+            assertTrue(syntheticDrop.choreography?.technique in setOf(DjTechnique.DROP_SWAP, DjTechnique.LOOP_ROLL_DROP_SLAM))
+            assertTrue(syntheticDrop.overlapDurationMs >= syntheticDrop.barDurationMs * 8)
 
-            val ok = assertIs<MixOutcome.Ok<TransitionPlanV1>>(
-                PairPlanner.plan(
+            val ok = requirePlanVerdict(PairPlanner.plan(
                     PlannerRequest(1L, out, dropIn, djLevel = DjLevel.FESTIVAL, positionMs = 0L, preferNoStemVariant = true),
                     catalog,
-                ),
-            ).value
+                ))
             assertEquals(catalog.single().id, ok.recipeId)
         }
     }
@@ -537,9 +523,7 @@ class DjRecipeCatalogPolishTest {
         val out = dropSectionTrack("out", 87.0).copy(keyCamelot = "1A")
         val inn = dropSectionTrack("in", 87.0).copy(keyCamelot = "7B")
         val request = PlannerRequest(1L, out, inn, djLevel = DjLevel.FESTIVAL, positionMs = 0L, preferNoStemVariant = true)
-        val restricted = assertIs<MixOutcome.Refused>(
-            PairPlanner.plan(request, listOf(BuiltInRecipeCatalog.F4, BuiltInRecipeCatalog.F8)),
-        )
+        val restricted = requireAbstainVerdict(PairPlanner.plan(request, listOf(BuiltInRecipeCatalog.F4, BuiltInRecipeCatalog.F8)))
         assertTrue(restricted.reason != RefusalReason.HARMONY_INCOMPATIBLE, restricted.detail)
         assertFalse(restricted.detail.startsWith("F4: incompatible Camelot keys"))
         val fallback = assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.planLastResortMusicalExit(request)).value
@@ -575,10 +559,10 @@ class DjRecipeCatalogPolishTest {
                 StructureSectionV3(48_000L, 80_000L, type = SectionType.CHORUS),
             )))
         for (level in DjLevel.entries) {
-            val plan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.plan(
+            val plan = requirePlanVerdict(PairPlanner.plan(
                 PlannerRequest(1L, dropSectionTrack("out", 120.0), incoming, djLevel = level,
                     positionMs = 0L, preferNoStemVariant = true),
-            ), level.toString()).value
+            ), level.toString())
             assertTrue(plan.frozenEntryMs in 0L..16_000L, "$level entry ${plan.frozenEntryMs}")
         }
     }
@@ -597,10 +581,10 @@ class DjRecipeCatalogPolishTest {
                 StructureSectionV3(176_000L, 194_000L, type = SectionType.CHORUS),
                 StructureSectionV3(194_000L, 210_000L, type = SectionType.OUTRO),
             )))
-        val plan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.plan(
+        val plan = requirePlanVerdict(PairPlanner.plan(
             PlannerRequest(1L, out, dropSectionTrack("in", 120.0), djLevel = DjLevel.CLUB,
                 positionMs = 0L, preferNoStemVariant = true),
-        )).value
+        ))
         assertTrue(plan.frozenExitMs >= 146_000L, "exit ${plan.frozenExitMs}")
     }
 

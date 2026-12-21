@@ -3,6 +3,8 @@ package com.music.bitchord.playback.djmix
 import androidx.media3.common.MediaItem
 import com.music.bitchord.data.settings.TrackAnalysisState
 import com.music.bitchord.djmix.core.contracts.DjLevel as CoreDjLevel
+import com.music.bitchord.djmix.core.contracts.MixVerdict
+import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.machine.MixMachine
 import com.music.bitchord.djmix.core.machine.MixMachine.EngineStep
 import com.music.bitchord.djmix.core.machine.MixMachineConfig
@@ -51,6 +53,14 @@ class EngineWaitingStatusTest {
         every { player.prepState() } returns prep
         every { player.stepName() } returns step.name
         every { player.deferredByHeat() } returns heatDeferred
+        every { player.verdict() } returns when (step) {
+            EngineStep.CROSSFADE ->
+                if (heatDeferred) MixVerdict.ThermalDeferred(detail = "thermal_deferred")
+                else MixVerdict.Floor(plan = null, detail = "fallback_crossfade")
+            EngineStep.GAPLESS -> MixVerdict.AbstainGapless(RefusalReason.GAPLESS_HANDOFF, "gapless")
+            EngineStep.EXO_BOUNDARY -> MixVerdict.AbstainGapless(RefusalReason.SOURCE_UNAVAILABLE, "source_unavailable")
+            EngineStep.UPGRADE, EngineStep.FLOOR, EngineStep.LATER_FLOOR -> null
+        }
         every { player.currentPosition } returns 0L
 
         val outAnalysis = TrackAnalysis(status = TrackAnalysis.STATUS_READY, trackId = "out-1", bpm = if (outUsable) 120.0 else 0.0)

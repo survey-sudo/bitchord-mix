@@ -20,6 +20,8 @@ import com.google.common.util.concurrent.ListenableFuture
 import com.music.bitchord.playback.AudioOutputStatus
 import com.music.bitchord.playback.AutomixTelemetry
 import com.music.bitchord.djmix.core.contracts.DjLevel as CoreDjLevel
+import com.music.bitchord.djmix.core.contracts.MixVerdict
+import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.contracts.TelemetryEventType
 import com.music.bitchord.djmix.core.contracts.TerminalHandoffState
 import com.music.bitchord.djmix.core.contracts.TransitionGeometry
@@ -607,6 +609,17 @@ internal class EnginePlayer(
     fun stepName(): String = attempt.name
     /** This pair falls back to the plain crossfade because the phone is too hot to prepare a mix. Main thread. */
     fun deferredByHeat(): Boolean = heatDeferredGeneration == generation && attempt == EngineStep.CROSSFADE
+    /**
+     * The pair's closed verdict right now, or null while the ladder is still preparing.
+     * The bottom rung [EngineStep.CROSSFADE] is a real [MixVerdict.Floor] (the native
+     * equal-power safety fade), never an [MixVerdict.AbstainGapless]; only a genuine
+     * source fault or a truly gapless join is an abstention. Main thread.
+     */
+    fun verdict(): MixVerdict? = engineMixVerdict(
+        attempt = attempt,
+        plan = anchor?.takeIf { armed || committed },
+        heatDeferred = deferredByHeat(),
+    )
     /** The engine's preparation state in the vocabulary devctl and the inspector already read. Main thread. */
     fun prepState(): PrepState = when {
         successor == null || state == Player.STATE_IDLE || state == Player.STATE_ENDED -> PrepState.IDLE
@@ -1975,6 +1988,24 @@ internal class EnginePlayer(
             "ENGINE_ATTEMPT_MISSED", "ENGINE_THERMAL_DEFERRED", "ENGINE_ERROR", "SEEK_REBUILT",
             "ANALYSIS_PENDING",
         )
+    }
+}
+
+/** Closed engine verdict for one ladder state: null while preparing; the bottom rung is a
+ * real crossfade [MixVerdict.Floor], heat is [MixVerdict.ThermalDeferred], and only a
+ * genuine source fault or truly gapless join is [MixVerdict.AbstainGapless]. */
+internal fun engineMixVerdict(
+    attempt: EngineStep,
+    plan: TransitionPlanV1?,
+    heatDeferred: Boolean,
+): MixVerdict? {
+    if (plan != null) return if (plan.isFloor) MixVerdict.Floor(plan) else MixVerdict.Planned(plan)
+    if (heatDeferred) return MixVerdict.ThermalDeferred(detail = "thermal_deferred")
+    return when (attempt) {
+        EngineStep.UPGRADE, EngineStep.FLOOR, EngineStep.LATER_FLOOR -> null
+        EngineStep.CROSSFADE -> MixVerdict.Floor(plan = null, detail = "fallback_crossfade")
+        EngineStep.GAPLESS -> MixVerdict.AbstainGapless(RefusalReason.GAPLESS_HANDOFF, "gapless")
+        EngineStep.EXO_BOUNDARY -> MixVerdict.AbstainGapless(RefusalReason.SOURCE_UNAVAILABLE, "source_unavailable")
     }
 }
 

@@ -4,7 +4,7 @@ import com.music.bitchord.djmix.core.contracts.AnalysisLevel
 import com.music.bitchord.djmix.core.contracts.DjLevel
 import com.music.bitchord.djmix.core.contracts.DjTechnique
 import com.music.bitchord.djmix.core.contracts.DropEventV3
-import com.music.bitchord.djmix.core.contracts.MixOutcome
+import com.music.bitchord.djmix.core.contracts.MixVerdict
 import com.music.bitchord.djmix.core.contracts.PhraseBoundaryV3
 import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.contracts.SectionType
@@ -94,8 +94,7 @@ class Vc104ExitEconomyAndFestivalTest {
     private fun harmony(out: TrackAnalysisV3, inn: TrackAnalysisV3): Double =
         CamelotKey.compatibilityScore(out.keyCamelot, inn.keyCamelot, out.keyConfidence, inn.keyConfidence)
 
-    private fun plan(outcome: MixOutcome<TransitionPlanV1>): TransitionPlanV1 =
-        (outcome as? MixOutcome.Ok<TransitionPlanV1>)?.value ?: error("Expected Ok, got $outcome")
+    private fun plan(verdict: MixVerdict): TransitionPlanV1 = requirePlanVerdict(verdict)
 
     private fun candidate(
         exitMs: Long,
@@ -254,7 +253,7 @@ class Vc104ExitEconomyAndFestivalTest {
 
         for (energy in listOf(0, 25, 50, 75, 100)) {
             val request = request(out, inn, DjLevel.FESTIVAL).copy(mixEnergy = energy)
-            val outcome = assertIs<MixOutcome.Refused>(PairPlanner.plan(request, listOf(recipe("S4"))))
+            val outcome = requireAbstainVerdict(PairPlanner.plan(request, listOf(recipe("S4"))))
             assertEquals(RefusalReason.CHOREOGRAPHY_UNAVAILABLE, outcome.reason)
             // S5 also owns the native phrase-handover floor. A failed creative
             // search must prepare that floor, not equate the recipe ID with Classic.
