@@ -1874,7 +1874,15 @@ internal object ClubEnginePlanner {
                     chosenEnergetic = energeticExit
                     chosenRunwayEnd = runwayEnd
                     true
-                } else false
+                } else {
+                    // In the compact fallback, a shorter phrase blend whose earlier starts fail only
+                    // on runway fit must not exhaust the per-bar cap before a fitting start is tried.
+                    if (!fits && compact && phraseBlend && bars <= 8) {
+                        checksInBar--
+                        checksInMode--
+                    }
+                    false
+                }
             } ?: continue
 
             var extTeaser: QuantizedLoopSlice? = baseTeaser
