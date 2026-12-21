@@ -100,55 +100,103 @@ object CraftFeatureExtractor {
         val flux = FloatArray(count)
     }
 
+    // Float FFT plans, one immutable lazy plan per transform size (same shape as Dsp's):
+    // the spectral pass is the extractor's hot loop, and band energies in dB do not need
+    // double precision to stay within the 0.01 dB rounding the output stores.
+    private class FftPlanF(n: Int) {
+        val reverse = IntArray(n).also { rev ->
+            for (i in 1 until n) rev[i] = (rev[i shr 1] shr 1) or ((i and 1) * (n shr 1))
+        }
+        val real = FloatArray(n / 2) { (kotlin.math.cos(-2.0 * PI * it / n)).toFloat() }
+        val imag = FloatArray(n / 2) { (kotlin.math.sin(-2.0 * PI * it / n)).toFloat() }
+    }
+
+    private val fftPlansF = Array(17) { logSize -> lazy { FftPlanF(1 shl logSize) } }
+
+    private fun fftFloat(re: FloatArray, im: FloatArray, plan: FftPlanF) {
+        val n = re.size
+        val reverse = plan.reverse
+        for (i in 1 until n) {
+            val j = reverse[i]
+            if (i < j) {
+                val tRe = re[i]; re[i] = re[j]; re[j] = tRe
+                val tIm = im[i]; im[i] = im[j]; im[j] = tIm
+            }
+        }
+        val twRe = plan.real
+        val twIm = plan.imag
+        var half = 1
+        while (half < n) {
+            val len = half shl 1
+            val stride = n / len
+            for (base in 0 until n step len) {
+                for (off in 0 until half) {
+                    val i = base + off
+                    val j = i + half
+                    val wr = twRe[off * stride]
+                    val wi = twIm[off * stride]
+                    val tr = re[j] * wr - im[j] * wi
+                    val ti = re[j] * wi + im[j] * wr
+                    re[j] = re[i] - tr
+                    im[j] = im[i] - ti
+                    re[i] += tr
+                    im[i] += ti
+                }
+            }
+            half = len
+        }
+    }
+
     private fun analyseFrames(pcm: FloatArray, rate: Int): Frames {
         val n = if (rate >= 16_000) 1024 else 512
         val count = pcm.size / n
         val out = Frames(n, count)
         // Tukey window: flat in the middle so frames that do not overlap still count every sample.
         val taper = n / 4
-        val window = DoubleArray(n) { i ->
+        val window = FloatArray(n) { i ->
             val d = min(i, n - 1 - i)
-            if (d >= taper) 1.0 else 0.5 - 0.5 * kotlin.math.cos(PI * d / taper)
+            if (d >= taper) 1f else (0.5 - 0.5 * kotlin.math.cos(PI * d / taper)).toFloat()
         }
-        var meanSq = 0.0
+        var meanSq = 0f
         for (w in window) meanSq += w * w
         meanSq /= n
-        val scale = 2.0 / (n.toDouble() * n * meanSq)
+        val scale = 2f / (n.toFloat() * n * meanSq)
         val binHz = rate.toDouble() / n
         val half = n / 2
         val lo = IntArray(BANDS) { min(half, max(1, (EDGES[it] / binHz).roundToInt())) }
         val hi = IntArray(BANDS) { if (it == BANDS - 1) half else min(half, max(lo[it], (EDGES[it + 1] / binHz).roundToInt())) }
-        val re = DoubleArray(n)
-        val im = DoubleArray(n)
-        val pa = DoubleArray(half)
-        val pb = DoubleArray(half)
+        val plan = fftPlansF[n.countTrailingZeroBits()].value
+        val re = FloatArray(n)
+        val im = FloatArray(n)
+        val pa = FloatArray(half)
+        val pb = FloatArray(half)
         val previous = FloatArray(BANDS) { FLOOR_DB }
         var f = 0
         while (f < count) {
             val second = f + 1 < count
-            var sa = 0.0
-            var sb = 0.0
+            var sa = 0f
+            var sb = 0f
             val offA = f * n
             val offB = offA + n
             for (i in 0 until n) {
-                val a = pcm[offA + i].toDouble()
+                val a = pcm[offA + i]
                 sa += a * a
                 re[i] = a * window[i]
                 if (second) {
-                    val b = pcm[offB + i].toDouble()
+                    val b = pcm[offB + i]
                     sb += b * b
                     im[i] = b * window[i]
-                } else im[i] = 0.0
+                } else im[i] = 0f
             }
-            out.ssq[f] = sa.toFloat()
-            if (second) out.ssq[f + 1] = sb.toFloat()
-            Dsp.fft(re, im)
+            out.ssq[f] = sa
+            if (second) out.ssq[f + 1] = sb
+            fftFloat(re, im, plan)
             // Two real frames in one complex transform: split the spectra by symmetry.
             for (k in 1 until half) {
-                val ar = 0.5 * (re[k] + re[n - k])
-                val ai = 0.5 * (im[k] - im[n - k])
-                val br = 0.5 * (im[k] + im[n - k])
-                val bi = 0.5 * (re[n - k] - re[k])
+                val ar = 0.5f * (re[k] + re[n - k])
+                val ai = 0.5f * (im[k] - im[n - k])
+                val br = 0.5f * (im[k] + im[n - k])
+                val bi = 0.5f * (re[n - k] - re[k])
                 pa[k] = ar * ar + ai * ai
                 pb[k] = br * br + bi * bi
             }
@@ -160,12 +208,12 @@ object CraftFeatureExtractor {
     }
 
     /** Sums one frame's power into the fine bands and its positive flux against the frame before. */
-    private fun band(out: Frames, f: Int, p: DoubleArray, lo: IntArray, hi: IntArray, scale: Double, previous: FloatArray) {
+    private fun band(out: Frames, f: Int, p: FloatArray, lo: IntArray, hi: IntArray, scale: Float, previous: FloatArray) {
         var flux = 0f
         for (b in 0 until BANDS) {
-            var sum = 0.0
+            var sum = 0f
             for (k in lo[b] until hi[b]) sum += p[k]
-            val ms = (sum * scale).toFloat()
+            val ms = sum * scale
             out.ms[f * BANDS + b] = ms
             val db = max(FLOOR_DB, 10f * kotlin.math.log10(ms + 1e-12f))
             if (db > previous[b]) flux += db - previous[b]
