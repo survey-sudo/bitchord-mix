@@ -343,6 +343,22 @@ internal object ClubEnginePlanner {
                                 it.overlapDurationMs == plan.overlapDurationMs }) continue
                         add((keys?.qualify(plan) ?: plan).copy(tasteAdjustment = PairPlanner.tasteAdjustment(request, id)))
                     }
+                    // Anchored placements that need an outro loop cannot return from the
+                    // blend-clock search (it substitutes its legacy-clock fallback, whose
+                    // strike advance rarely reaches the same arrival). A bounded number of
+                    // legacy-clock anchored attempts, sharing the tried set and every other
+                    // guard, recovers those placements directly instead of first-fit exits.
+                    for (attempt in 0 until 3) {
+                        if (budget.remaining() <= 0) break
+                        val plan = place(request, recipe, move, context, tried, compact = false,
+                            gates = PlacementGates(), budget = budget, landOnArrival = true,
+                            blendClock = false) ?: break
+                        tried += plan.frozenExitMs to plan.frozenEntryMs
+                        if ((straight + this).any { it.frozenExitMs == plan.frozenExitMs &&
+                                it.frozenEntryMs == plan.frozenEntryMs &&
+                                it.overlapDurationMs == plan.overlapDurationMs }) continue
+                        add((keys?.qualify(plan) ?: plan).copy(tasteAdjustment = PairPlanner.tasteAdjustment(request, id)))
+                    }
                 }
             } else emptyList()
             // The blend a DJ would set up: A hands over as one of its sections ends, B takes over as one of its own starts.
