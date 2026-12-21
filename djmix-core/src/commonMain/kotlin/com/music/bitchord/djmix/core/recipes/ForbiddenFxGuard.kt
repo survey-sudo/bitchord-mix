@@ -476,10 +476,13 @@ object ForbiddenFxGuard {
                 .distinctBy { it.first }
                 .sortedWith(compareByDescending<Pair<Long, Float>> { it.second }.thenBy { it.first })
         }
+        // Structure labels can sit off the audible impact; resolve each to the musical
+        // arrival on the measured grid, exactly as musicalArrivals does for its cues.
         val byTime = LinkedHashMap<Long, Float>()
         for (drop in incoming.structure.drops) {
             if (drop.strength >= REAL_DROP_MIN_SCORE) {
-                byTime[drop.timeMs] = maxOf(byTime[drop.timeMs] ?: 0f, drop.strength.coerceIn(0f, 1f))
+                val at = TrackSignalOps.musicalArrivalAt(incoming, drop.timeMs)
+                byTime[at] = maxOf(byTime[at] ?: 0f, drop.strength.coerceIn(0f, 1f))
             }
         }
         for (section in incoming.structure.sections) {
@@ -489,7 +492,8 @@ object ForbiddenFxGuard {
                 )
             ) {
                 val score = maxOf(section.energy.coerceIn(0f, 1f), REAL_DROP_MIN_SCORE)
-                byTime[section.startMs] = maxOf(byTime[section.startMs] ?: 0f, score)
+                val at = TrackSignalOps.musicalArrivalAt(incoming, section.startMs)
+                byTime[at] = maxOf(byTime[at] ?: 0f, score)
             }
         }
         return byTime.entries.map { it.key to it.value }
