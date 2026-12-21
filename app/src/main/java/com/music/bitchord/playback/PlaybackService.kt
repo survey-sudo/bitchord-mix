@@ -152,6 +152,7 @@ import com.music.bitchord.download.Downloads
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import com.music.bitchord.data.Http
 import com.music.bitchord.auth.SignedIn
 import com.music.bitchord.data.LikeState
@@ -1208,6 +1209,7 @@ class PlaybackService : MediaLibraryService() {
      * its staleness is bounded by one tick interval.
      */
     private val playerPositionMsSnapshot = AtomicLong(0L)
+    private val playerMediaIdSnapshot = AtomicReference<String?>(null)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val playerPositionSnapshotTick = object : Runnable {
         override fun run() {
@@ -1233,6 +1235,7 @@ class PlaybackService : MediaLibraryService() {
             return
         }
         playerPositionMsSnapshot.set(posMs.coerceAtLeast(0L))
+        playerMediaIdSnapshot.set(runCatching { activePlayer?.currentMediaItem?.mediaId }.getOrNull())
     }
 
     private var crossfade: CrossfadeController? = null
@@ -1378,7 +1381,12 @@ class PlaybackService : MediaLibraryService() {
     }
 
     /** Automix's DSP analyzer — see [com.music.bitchord.playback.smart.TrackAnalyzer]. */
-    private val trackAnalyzer = com.music.bitchord.playback.smart.TrackAnalyzer(this, AudioCache)
+    private val trackAnalyzer = com.music.bitchord.playback.smart.TrackAnalyzer(this, AudioCache) {
+        com.music.bitchord.playback.djmix.PlaybackStemSnapshot(
+            playerMediaIdSnapshot.get(),
+            playerPositionMsSnapshot.get(),
+        )
+    }
 
     private val lyricLinesByTrack = java.util.concurrent.ConcurrentHashMap<String, List<LyricLine>>()
 
@@ -3175,6 +3183,7 @@ class PlaybackService : MediaLibraryService() {
             cancelAnalysis = trackAnalyzer::cancel,
             setAnalysisPair = trackAnalyzer::setForegroundPair,
             thermalStatus = { com.music.bitchord.playback.djmix.PrepThermalGate.currentStatus(this) },
+            batteryPercent = { com.music.bitchord.playback.djmix.StemBudgetGate.batteryPercent(this) },
             sungFor = { id -> crossfade?.lyricSpansFor(id) },
             canUseStems = { trackAnalyzer.canUseStems() },
             stemsEnabled = trackAnalyzer::stemsEnabled,

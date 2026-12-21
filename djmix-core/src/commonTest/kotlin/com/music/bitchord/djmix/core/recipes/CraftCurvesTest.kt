@@ -185,6 +185,15 @@ class CraftCurvesTest {
         val lead = wetCurves.phraseDrumLead()
         assertEquals(3, lead.size)
         assertTrue(lead.all { it.deck == DeckTarget.IN && it.timesSec.first() == 0.0 && it.values.last() == 1f })
+        // Craft 7: drums alone own bars 0..7.5; B's tonal stems open across 7.5..8.25.
+        val strike = wetCurves.strike
+        val beat = wetCurves.beat
+        for (lane in lead) {
+            assertEquals(listOf(0.0, strike - 2 * beat, strike + beat), lane.timesSec)
+            assertEquals(0.0, at(lane, strike - 2 * beat - .001), 1e-6)
+            assertEquals(.5, at(lane, strike - beat), 1e-4)
+            assertEquals(1.0, at(lane, strike + beat), 1e-6)
+        }
     }
 
     @Test

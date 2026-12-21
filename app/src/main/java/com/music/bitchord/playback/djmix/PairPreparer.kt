@@ -474,7 +474,8 @@ class PairPreparer(
     private val inspectorLearningEnabled: StateFlow<Boolean> = MutableStateFlow(false).asStateFlow(),
     private val plannerWeightsProvider: (genreClass: String) -> Map<String, Double> = { emptyMap() },
     private val plannerTasteShapeProvider: () -> List<Double>? = { null },
-    private val thermalStatus: () -> Int? = { null },
+    private val thermalStatus: () -> Int? = { PowerManager.THERMAL_STATUS_NONE },
+    private val batteryPercent: () -> Int? = { 100 },
     private val requestLookaheadAnalysis: (PrepTrack) -> Boolean = { false },
     private val fullStructureWaitMs: Long = 12_000L,
     private val planlessPrepDeadlineMs: Long = MixMachineConfig.DEFAULT.planlessPrepDeadlineMs,
@@ -616,6 +617,8 @@ class PairPreparer(
         override fun sungFor(trackId: String): List<LoopMix.Span>? = this@PairPreparer.sungFor(trackId)
         override fun canUseStems(): Boolean = this@PairPreparer.canUseStems()
         override fun stemsEnabled(): Boolean = this@PairPreparer.stemsEnabled()
+        override fun freshStemDeferReason(plan: TransitionPlanV1?, positionSec: Double): String? =
+            this@PairPreparer.freshStemDeferReason(plan, positionSec)
         override fun capabilities(): Int = this@PairPreparer.capabilities()
         override fun recentRecipeIdsSnapshot(): List<String> = this@PairPreparer.recentRecipeIdsSnapshot()
         override fun currentTransitionsSinceLastAbrupt(): Int = this@PairPreparer.currentTransitionsSinceLastAbrupt()
@@ -1755,6 +1758,15 @@ class PairPreparer(
         val incoming = analysisFor(request.inTrack.id)
         return stemWindowHost.mayHaveStems(request.outTrack, out, outgoing = true, rate = request.sampleRate, kinds = emptyList()) ||
             stemWindowHost.mayHaveStems(request.inTrack, incoming, outgoing = false, rate = request.sampleRate, kinds = emptyList())
+    }
+
+    /**
+     * Craft 7 fresh windowed-stem budget: NOMINAL thermal, battery > 20%, and >= 45 s lead
+     * before the transition starts. Cached stems bypass this; only fresh SCNet/UMX is deferred.
+     */
+    private fun freshStemDeferReason(plan: TransitionPlanV1?, positionSec: Double): String? {
+        val leadMs = StemBudgetGate.leadTimeMs(plan, positionSec) ?: return "plan"
+        return StemBudgetGate.deferReason(thermalStatus(), batteryPercent(), leadMs)
     }
 
     /** Non-executing feasibility/inspector probes may use retained versioned PCM, but never decode on the UI thread. */
