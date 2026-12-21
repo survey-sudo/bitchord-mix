@@ -450,8 +450,13 @@ internal object ClubEnginePlanner {
             plan.copy(tasteAdjustment = PairPlanner.tasteAdjustment(request, sweepRecipe.id))
         } else emptyList()
         // Every pair that can share a beat also gets the married blend; the ranker decides whether it replaces anything.
+        // The married search runs on its own bounded budget: sharing the ordinary
+        // placement budget lets a dense pair exhaust all 720 evaluations on ordinary
+        // placement checks before marriedBlends starts, silently starving every
+        // craft blend (and with it the floors the ranker promotes) on exactly the
+        // pairs with the most anchors.
         val married = if (sweepRecipe != null && ForbiddenFxGuard.modeRefusal(request.djLevel, sweepRecipe.id) == null
-        ) marriedBlends(request, context, sweepRecipe, budget).map { plan ->
+        ) marriedBlends(request, context, sweepRecipe, SearchBudget(searchStats)).map { plan ->
             (keys?.qualify(plan) ?: plan).copy(tasteAdjustment = PairPlanner.tasteAdjustment(request, sweepRecipe.id))
         } else emptyList()
         val guardedCreative = (naturalFades + sweeps + existing + married)
@@ -802,7 +807,16 @@ internal object ClubEnginePlanner {
                     val worstBeatLag = AcousticMixVerifier.gridKickLags(request, frozen).maxOfOrNull { abs(it) }
                     if (worstBeatLag != null && worstBeatLag > limit) continue
                     val mask = TeaseMaskResolver.resolve(out, incoming, frozen)
-                    if (!floor && (mask.keyClash || mask.grooveClash || mask.vocalClash)) continue
+                    // Spec eligibility, not a blanket mask ban: a key clash disqualifies every
+                    // loop move and a groove clash disqualifies the upgrades, but a vocal
+                    // clash disqualifies only CROSSING_FILTERS_8 (its spec gate is
+                    // bothVocalSec <= 0.8s, and the mask by construction means >1.2s).
+                    // PHRASE_LOOP_CARRY and HOOK_BUILD_DROP dip the secondary vocal band
+                    // wherever both decks sing (CraftCurves), which is the spec's Tier-2
+                    // handling inside the blend; PHRASE_LOOP_CARRY's own vocal gate (B
+                    // instrumental through the run-up) is enforced in CraftPlanner.landing.
+                    if (!floor && (mask.keyClash || mask.grooveClash ||
+                            (mask.vocalClash && kind == CraftMove.CROSSING_FILTERS))) continue
                     if (mask.keyClash && mask.grooveClash && tease > 4) {
                         shortMask = true
                         continue
