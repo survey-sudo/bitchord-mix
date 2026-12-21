@@ -49,7 +49,9 @@ jobs:
         run: |
           set -uo pipefail
           g++ --version | head -1
-          git show 3b0eec62:native/loopmix/erb_unmasker_budget_test.cpp > /tmp/erb_unmasker_budget_test_old.cpp
+          OLD_SHA=3b0eec627141a99674f49d404b7d2ad914577a93
+          git fetch --depth=1 origin "$OLD_SHA"
+          git show "$OLD_SHA":native/loopmix/erb_unmasker_budget_test.cpp > /tmp/erb_unmasker_budget_test_old.cpp
           g++ -std=c++20 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -pthread -I native -I native/third_party \
               native/loopmix/loop_mix_renderer.cpp \
               native/loopmix/continuous_engine.cpp \
