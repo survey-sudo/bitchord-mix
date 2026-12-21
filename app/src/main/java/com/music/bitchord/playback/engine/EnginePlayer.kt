@@ -304,6 +304,9 @@ internal class EnginePlayer(
     private var pruned = false
     /** The highest A position shown while a script runs: A's loops and freezes never run the bar back. */
     private var shownScriptMs = -1L
+    /** The (position, wall) pair the last built state carried to controllers; the poll re-publishes past the drift bound. Main thread. */
+    private var publishedShownMs = -1L
+    private var publishedWallMs = 0L
 
     private var seekAssets: EngineSeekAssets? = null
     private var attempt = EngineStep.UPGRADE
@@ -409,6 +412,7 @@ internal class EnginePlayer(
                 } else if (presented == null && !seekStale && !inPlaceSeeking) {
                     mixTimeline?.takeIf { it.shouldPresent(heard, pending) }?.let { present(it, heard) }
                 }
+                if (!seekStale && !inPlaceSeeking) refreshShownPositionIfDrifted(out)
             }
         }
     }
@@ -430,6 +434,12 @@ internal class EnginePlayer(
         return if (out.head - LATENCY >= pending[1]) ownEnd(pending) ?: source else source
     }
 
+    /** [ownSource] on one atomic [AudioPresentation] reading, for what controllers are shown. */
+    private fun ownSource(sourceFrames: Long, headFrames: Long): Long {
+        val pending = boundary ?: return sourceFrames
+        return if (headFrames - LATENCY >= pending[1]) ownEnd(pending) ?: sourceFrames else sourceFrames
+    }
+
     /**
      * What controllers are shown: [position] on the engine's own deck, except across a mix. From the
      * takeover it is B's heard position (B is the item shown); while a script runs before that, A's
@@ -439,16 +449,23 @@ internal class EnginePlayer(
     private fun shownPosition(): Long {
         if (state != Player.STATE_READY || inPlaceSeeking) return targetMs
         val out = output ?: return targetMs
+        // One atomic audio-clock reading, advanced to this build instant: the session stamps
+        // the position it is sent with its own elapsed-realtime now, so the published pair
+        // must describe that same instant (see ShownPositionClock). Internal bookkeeping
+        // keeps reading [position] on the writer's raw frames.
+        val shown = ShownPositionClock.extrapolate(
+            out.presentation, SystemClock.elapsedRealtimeNanos(), playing = play,
+        )
         presented?.let {
             // B is the current item from the takeover: its own heard position, never A's.
-            val heard = out.incoming.takeIf { it >= 0 } ?: timeline?.let { t ->
-                t.takeoverInSource + (out.head - LATENCY - t.takeover).coerceAtLeast(0L)
+            val heard = shown.incomingFrames.takeIf { it >= 0 } ?: timeline?.let { t ->
+                t.takeoverInSource + (shown.headFrames - LATENCY - t.takeover).coerceAtLeast(0L)
             } ?: return targetMs
             return heard / 48
         }
-        val sourceMs = ownSource(out) / 48
+        val sourceMs = ownSource(shown.sourceFrames, shown.headFrames) / 48
         val running = timeline?.takeIf { it.generation == generation && !it.safetyNet && it.running }
-        if (running == null || out.head - LATENCY < running.firstIn) {
+        if (running == null || shown.headFrames - LATENCY < running.firstIn) {
             shownScriptMs = -1L
             return sourceMs
         }
@@ -1702,6 +1719,25 @@ internal class EnginePlayer(
         stage()
     }
 
+    /**
+     * Steady playback otherwise publishes no fresh position: the session's periodic updates
+     * stay off (Android Auto), so a controller free-runs its extrapolation on wall clock
+     * while the DAC runs at its own rate, unbounded in a long track. Re-publish from the
+     * poll when that extrapolation and the actual shown position drift past the bound. A
+     * running script is exempt: it shows A's time standing still by design, and [present]
+     * re-publishes at the takeover.
+     */
+    private fun refreshShownPositionIfDrifted(out: EngineOutput) {
+        if (state != Player.STATE_READY || !play || publishedShownMs < 0L) return
+        val running = timeline?.takeIf { it.generation == generation && !it.safetyNet && it.running }
+        if (presented == null && running != null && out.presentation.headFrames - LATENCY >= running.firstIn) return
+        val nowMs = SystemClock.elapsedRealtime()
+        if (ShownPositionClock.needsRefresh(
+                shownPosition(), publishedShownMs, publishedWallMs, nowMs, playbackParameters.speed,
+            )
+        ) invalidateState()
+    }
+
     private fun bufferedPositionMs(): Long {
         val pos = shownPosition()
         val frames = items.getOrNull(shownIndex())?.frames ?: 0L
@@ -1709,6 +1745,10 @@ internal class EnginePlayer(
     }
 
     override fun getState(): State {
+        // The pair this build carries to controllers, as the session stamps it (its own
+        // elapsed-realtime now): the poll's drift gate extrapolates from exactly this.
+        publishedShownMs = shownPosition()
+        publishedWallMs = SystemClock.elapsedRealtime()
         val builder = State.Builder().setAvailableCommands(commands)
             .setPlaylist(items.map { e -> MediaItemData.Builder(e).setMediaItem(e.item).setIsSeekable(true)
                 .setDurationUs(durationUs(e))
