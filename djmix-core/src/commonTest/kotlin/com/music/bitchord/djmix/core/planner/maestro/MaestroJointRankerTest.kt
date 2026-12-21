@@ -1,0 +1,110 @@
+package com.music.bitchord.djmix.core.planner.maestro
+
+import com.music.bitchord.djmix.core.contracts.AnalysisLevel
+import com.music.bitchord.djmix.core.contracts.CraftBlend
+import com.music.bitchord.djmix.core.contracts.CraftMove
+import com.music.bitchord.djmix.core.contracts.DjLevel
+import com.music.bitchord.djmix.core.contracts.DjTechnique
+import com.music.bitchord.djmix.core.contracts.SongStructureV3
+import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
+import com.music.bitchord.djmix.core.contracts.TransitionGeometry
+import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
+import com.music.bitchord.djmix.core.contracts.Vc108Choreography
+import com.music.bitchord.djmix.core.planner.PlannerRequest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+
+/** Ranking invariants for the craft arrangements that sit beside the ordinary long blend. */
+class MaestroJointRankerTest {
+    @Test
+    fun lowScoringCraftUpgradeCannotJumpCleanMarriedOrLongBlend() {
+        val request = request()
+        val longBlend = entry("phrase-blend", overlapMs = 57_723, total = .995,
+            parts = mapOf("beforeBars" to 7.1, "afterBars" to 7.0, "incomingLandingFit" to .72,
+                "defaultLongBlend" to 1.0))
+        val married = married("married-8-8", 8, 8, overlapMs = 35_198, total = .571)
+        val upgrade = entry("phrase-loop-carry", overlapMs = 26_406, total = .325,
+            craft = CraftBlend(CraftMove.PHRASE_LOOP_CARRY, 8, 4))
+        val ordered = MaestroJointRanker.craftOrder(request, listOf(longBlend, married, upgrade), null)
+        assertEquals("married-8-8", ordered.first().first.planId)
+        assertEquals(listOf("married-8-8", "phrase-blend"), ordered.take(2).map { it.first.planId })
+    }
+
+    @Test
+    fun cleanMarriedBlendsPreferLongerWithinTightScoreMargin() {
+        val request = request()
+        val longBlend = entry("phrase-blend", overlapMs = 45_287, total = 1.042,
+            parts = mapOf("beforeBars" to 6.2, "afterBars" to 7.9, "incomingLandingFit" to .72,
+                "defaultLongBlend" to 1.0))
+        val fourFour = married("married-4-4", 4, 4, overlapMs = 16_410, total = 1.043)
+        val eightFour = married("married-8-4", 8, 4, overlapMs = 24_614, total = 1.039)
+        val ordered = MaestroJointRanker.craftOrder(request, listOf(longBlend, fourFour, eightFour), null)
+        assertEquals("married-8-4", ordered.first().first.planId)
+        assertEquals("married-4-4", ordered[1].first.planId)
+
+        // Beyond the tight margin the better-scoring blend keeps its lead.
+        val shortBlend = entry("short-blend", overlapMs = 20_000, total = .9, parts = mapOf("stitch" to 1.0))
+        val strongerShort = married("married-4-4-strong", 4, 4, overlapMs = 16_410, total = 1.10)
+        val beyondMargin = MaestroJointRanker.craftOrder(request, listOf(shortBlend, strongerShort, eightFour), null)
+        assertEquals("married-4-4-strong", beyondMargin.first().first.planId)
+    }
+
+    @Test
+    fun longCleanBlendIsNotReplacedByShorterMarriedBlend() {
+        val request = request()
+        val longBlend = entry("phrase-blend", overlapMs = 69_901, total = .955,
+            parts = mapOf("beforeBars" to 7.05, "afterBars" to 7.02, "incomingLandingFit" to .72,
+                "defaultLongBlend" to 1.0), outgoingLoopStartSec = 100.0)
+        val eightFour = married("married-8-4", 8, 4, overlapMs = 25_694, total = .890)
+        val eightEight = married("married-8-8", 8, 8, overlapMs = 34_259, total = .931)
+        val ordered = MaestroJointRanker.craftOrder(request, listOf(eightFour, eightEight, longBlend), null)
+        assertEquals("phrase-blend", ordered.first().first.planId)
+    }
+
+    private fun request(): PlannerRequest {
+        val beats = (0L until 128_000L step 500).toList()
+        fun track(id: String) = TrackAnalysisV3(
+            trackId = id, durationMs = 128_000, analysisLevel = AnalysisLevel.FULL,
+            bpm = 120.0, gridConfidence = .95f, beatsMs = beats,
+            downbeatsMs = beats.filter { it % 2_000 == 0L },
+            keyCamelot = "8A", keyConfidence = .9f,
+            energyCurve = List(128) { .7f }, vocalPresence50fps = List(6400) { 0f },
+            structure = SongStructureV3(),
+        )
+        return PlannerRequest(
+            1, track("a"), track("b"), djLevel = DjLevel.CLUB, positionMs = 0,
+            mixEnergy = 50, preferNoStemVariant = true,
+        )
+    }
+
+    private fun married(id: String, tease: Int, carry: Int, overlapMs: Long, total: Double) =
+        entry(id, overlapMs = overlapMs, total = total,
+            craft = CraftBlend(CraftMove.MARRIED, tease, carry),
+            parts = mapOf("bothAudibleBars" to (tease + carry).toDouble(),
+                "beforeBars" to tease.toDouble(), "afterBars" to carry.toDouble(),
+                "incomingLandingFit" to 1.0))
+
+    private fun entry(
+        id: String,
+        overlapMs: Long,
+        total: Double,
+        craft: CraftBlend? = null,
+        parts: Map<String, Double> = emptyMap(),
+        outgoingLoopStartSec: Double? = null,
+    ): Pair<TransitionPlanV1, MaestroJointRanker.CandidateScore> {
+        val allParts = mapOf(
+            "simulatedEnergyCost" to 0.0, "dualVocalCost" to 0.0, "inLandsOnBar" to 1.0,
+            "beforeBars" to 4.0, "afterBars" to 4.0, "incomingLandingFit" to 1.0,
+            "bothAudibleBars" to 12.0, "defaultLongBlend" to 0.0, "stitch" to 0.0,
+        ) + parts
+        val plan = TransitionPlanV1(
+            planId = id, generation = 1, outTrackId = "a", inTrackId = "b", djLevel = DjLevel.CLUB,
+            geometry = TransitionGeometry.STRAIGHT, frozenExitMs = 200_000, frozenEntryMs = 10_000,
+            swapDownbeatMs = 220_000, overlapDurationMs = overlapMs, barDurationMs = 2_000,
+            recipeId = "S2", recipeName = "S2",
+            choreography = Vc108Choreography(DjTechnique.PHRASE_BLEND, beatMatched = true,
+                outgoingLoopStartSec = outgoingLoopStartSec, craft = craft),
+        )
+        return plan to MaestroJointRanker.CandidateScore(total = total, fit = total, parts = allParts)
+    }
+}

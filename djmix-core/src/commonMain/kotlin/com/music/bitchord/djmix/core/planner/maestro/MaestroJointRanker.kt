@@ -64,6 +64,10 @@ internal object MaestroJointRanker {
     private const val BAR_ALIGNED_LANDING_FIT = .72
     private const val MARRIED_AUDIBLE_SHARE = .5
     private const val CUT_PEAK_FIT = .50
+    /** Clean married arrangements within this score margin yield to the longer blend. */
+    private const val MARRIED_LENGTH_MARGIN = .02
+    /** A shorter arrangement that keeps no more than this share of a clean long blend collapses it. */
+    private const val LONG_BLEND_REPLACEMENT_FLOOR = .5
     private val PEAK_SECTIONS = setOf(SectionType.CHORUS, SectionType.POST_CHORUS, SectionType.HOOK, SectionType.DROP)
 
     /** Between a plain bar and a certain section start, as sure as the analysis is. 0 when nothing is marked there. */
@@ -454,7 +458,7 @@ internal object MaestroJointRanker {
 
     /** Compare the existing arrangements without the new floor in their score order.
      * Repeat after readiness filtering so an unavailable upgrade cannot displace the dry floor. */
-    private fun craftOrder(request: PlannerRequest, ranked: List<Pair<TransitionPlanV1, CandidateScore>>,
+    internal fun craftOrder(request: PlannerRequest, ranked: List<Pair<TransitionPlanV1, CandidateScore>>,
         fadeStartMs: Long?): List<Pair<TransitionPlanV1, CandidateScore>> {
         val ordinary = ranked.filter { (plan, _) ->
             plan.choreography?.technique != DjTechnique.PHRASE_BLEND || plan.choreography.craft == null
@@ -465,12 +469,16 @@ internal object MaestroJointRanker {
             val lag = plan.acousticVerification?.metrics?.get("kickLagMs") ?: return false
             return abs(lag) <= if (plan.choreography?.outgoingLoopStartSec != null) 15.0 else 20.0
         }
-        val safe = floors.filter { clean(it) && (fadeStartMs == null ||
+        val cleanFloors = floors.filter { clean(it) && (fadeStartMs == null ||
             it.first.outgoingRhythmAt(it.first.overlapDurationMs.toDouble()) <= fadeStartMs ||
             best == null || best.first.outgoingRhythmAt(best.first.overlapDurationMs.toDouble()) > fadeStartMs) }
-            .sortedByDescending { aligned(it.first) }
-        if (safe.isEmpty() || best != null && !replaceable(best.first, best.second)) return ordinary + floors
+        val safe = cleanFloors.filter { aligned(it.first) }.let { preferLongerMarried(it, MARRIED_LENGTH_MARGIN) } +
+            cleanFloors.filterNot { aligned(it.first) }.let { preferLongerMarried(it, MARRIED_LENGTH_MARGIN) }
+        if (safe.isEmpty()) return ordinary + floors
+        val replacement = safe.first()
+        if (best != null && !replaceable(best.first, best.second, replacement.first)) return ordinary + floors
         val spaced = CraftPlanner.spaced(request)
+        val tolerance = SessionPacer.policyForEnergy(request.mixEnergy).scoreTolerance
         // A verified arrival or prepared stem move within the existing variety margin
         // earns the slot above the blend. Compare fit before the floor's style bonus.
         val earned = if (best == null || !spaced || legacyLevelForEnergy(request.mixEnergy) != DjLevel.FESTIVAL)
@@ -478,26 +486,52 @@ internal object MaestroJointRanker {
                 val move = plan.choreography?.technique
                 move != null && move != DjTechnique.PHRASE_BLEND &&
                     (score.parts["tilt"] ?: 0.0) > 0 &&
-                    score.fit >= best.second.fit - SessionPacer.policyForEnergy(request.mixEnergy).scoreTolerance &&
+                    score.fit >= best.second.fit - tolerance &&
                     score.parts["inLandsOnBar"] == 1.0 && score.parts["simulatedEnergyCost"] == 0.0 &&
                     score.parts["dualVocalCost"] == 0.0 && score.parts["liftCost"] == 0.0 &&
                     score.parts["bassCollisionCost"] == 0.0 &&
                     (fadeStartMs == null || plan.outgoingRhythmAt(plan.overlapDurationMs.toDouble()) <= fadeStartMs)
             }
+        // A craft move earns the top slot only when it is competitive with the clean blend it would displace.
+        val scoreFloor = maxOf(replacement.second.total, best?.second?.total ?: Double.NEGATIVE_INFINITY)
         val upgrades = ranked.filter { (plan, score) ->
             val kind = plan.choreography?.craft?.move
             kind != null && kind != CraftMove.MARRIED && (spaced || kind == CraftMove.CROSSING_FILTERS) &&
+                score.total >= scoreFloor - tolerance &&
                 score.parts["simulatedEnergyCost"] == 0.0 && score.parts["dualVocalCost"] == 0.0 &&
                 score.parts["inLandsOnBar"] == 1.0 && plan.requiredStems.isEmpty() &&
                 (fadeStartMs == null || plan.outgoingRhythmAt(plan.overlapDurationMs.toDouble()) <= fadeStartMs)
-        }.sortedByDescending { (plan, score) ->
-            score.total + when (plan.choreography?.craft?.move) {
-                CraftMove.HOOK_BUILD_DROP -> .17
-                CraftMove.PHRASE_LOOP_CARRY -> .145
-                else -> .125
-            }
-        }
+        }.sortedByDescending { (plan, score) -> score.total + craftBonus(plan) }
         return upgrades.sortedByDescending { aligned(it.first) } + earned + safe + ordinary.filter { it !in earned } + floors.filter { it !in safe }
+    }
+
+    private fun craftBonus(plan: TransitionPlanV1): Double = when (plan.choreography?.craft?.move) {
+        CraftMove.HOOK_BUILD_DROP -> .17
+        CraftMove.PHRASE_LOOP_CARRY -> .145
+        else -> .125
+    }
+
+    /** Clean married arrangements keep their alignment order, then prefer a longer blend when scores are close. */
+    private fun preferLongerMarried(
+        entries: List<Pair<TransitionPlanV1, CandidateScore>>, margin: Double,
+    ): List<Pair<TransitionPlanV1, CandidateScore>> {
+        if (entries.size <= 1) return entries
+        val remaining = entries.toMutableList()
+        val ordered = ArrayList<Pair<TransitionPlanV1, CandidateScore>>(remaining.size)
+        while (remaining.isNotEmpty()) {
+            val top = remaining.maxOf { it.second.total }
+            val pick = remaining.filter { it.second.total >= top - margin }
+                .maxWith(compareBy<Pair<TransitionPlanV1, CandidateScore>> { marriedBars(it.first) }
+                    .thenBy { it.second.total })
+            ordered += pick
+            remaining.remove(pick)
+        }
+        return ordered
+    }
+
+    private fun marriedBars(plan: TransitionPlanV1): Int {
+        val craft = plan.choreography?.craft ?: return 0
+        return craft.teaseBars + craft.carryBars
     }
 
     /** B lands on its own grid, nothing clashes or drops out, and both are heard for at least half the blend. */
@@ -509,16 +543,23 @@ internal object MaestroJointRanker {
             (score.parts["bothAudibleBars"] ?: 0.0) >= MARRIED_AUDIBLE_SHARE * (craft.teaseBars + craft.carryBars)
     }
 
-    private fun replaceable(plan: TransitionPlanV1, score: CandidateScore): Boolean {
+    private fun replaceable(plan: TransitionPlanV1, score: CandidateScore,
+        replacement: TransitionPlanV1? = null): Boolean {
         val move = plan.choreography ?: return false
         if (plan.recipeParams["naturalFadeOut"] == 1.0) return false
-        if (move.longSweep) return true
         val plainBlend = move.technique in setOf(DjTechnique.PHRASE_BLEND, DjTechnique.VELVET_BLEND, DjTechnique.LR4_BASS_SWAP) &&
             plan.requiredStems.isEmpty() && !move.technique.isStemDependentMove && move.incomingLoopStartSec == null
         // An ordinary blend that plays 8 bars on each side of a landing on a phrase of B is the blend a DJ would make.
         val sixteen = (score.parts["beforeBars"] ?: 0.0) >= 8.0 && (score.parts["afterBars"] ?: 0.0) >= 8.0 &&
             (score.parts["incomingLandingFit"] ?: 0.0) >= 1.0
-        return plainBlend && (score.parts["stitch"] == 1.0 || move.outgoingLoopStartSec != null || !sixteen)
+        val replaceable = move.longSweep || plainBlend &&
+            (score.parts["stitch"] == 1.0 || move.outgoingLoopStartSec != null || !sixteen)
+        if (!replaceable) return false
+        // A full-length clean blend is not given up for a shorter arrangement that collapses the overlap.
+        val longCleanBlend = plainBlend && score.parts["defaultLongBlend"] == 1.0 && score.parts["stitch"] != 1.0
+        if (longCleanBlend && replacement != null &&
+            replacement.overlapDurationMs <= plan.overlapDurationMs * LONG_BLEND_REPLACEMENT_FLOOR) return false
+        return true
     }
 
     /**
