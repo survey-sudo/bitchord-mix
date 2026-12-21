@@ -407,7 +407,9 @@ internal fun toV3ForPlanner(
     val v3 = TrackAnalysisV3Mapper.toV3(
         trackId = trackId,
         contentHash = "",
-        analysis = normalizedAnalysis,
+        // The planner reads stored craft features, never the band frames: drop them so a
+        // restored analysis carrying frames does not pay a base64 re-encode here.
+        analysis = normalizedAnalysis.copy(craftBandFrames = null),
         phraseMap = phraseMap,
         songMap = songMap,
         modelVersions = emptyMap(),
