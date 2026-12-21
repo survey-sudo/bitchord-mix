@@ -18,6 +18,7 @@ import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.contracts.TransitionScriptV1
 import com.music.bitchord.djmix.core.contracts.Vc108Choreography
 import com.music.bitchord.djmix.core.contracts.Vc108FilterMode
+import com.music.bitchord.djmix.core.planner.MusicalEventAlignment
 import com.music.bitchord.djmix.core.planner.PlannerRequest
 import com.music.bitchord.djmix.core.planner.RecipeCatalogEntry
 import com.music.bitchord.djmix.core.planner.TrackSignalOps
@@ -31,6 +32,7 @@ import kotlin.math.abs
 import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToLong
 
 /**
  * BitChord 1.10-mix+1: the brake / vinyl-stop (tape stop) / spinback / slam family is
@@ -424,23 +426,88 @@ object ForbiddenFxGuard {
 
     // ---- Rule 5: risers and Deck A flanger sweeps only on a real drop --------------------------
 
-    fun hasRealDrop(incoming: TrackAnalysisV3, landingMs: Long, toleranceMs: Long = 80L): Boolean {
+    /** Tolerated landing error for a real-drop payoff, in source milliseconds. */
+    const val PAYOFF_TOLERANCE_MS: Long = 80L
+
+    /** Techniques that may fire only on a verified B drop at the landing. */
+    val PAYOFF_GATED_TECHNIQUES: Set<DjTechnique> = setOf(
+        DjTechnique.RISER_BUILD_DROP, DjTechnique.HARMONIC_RISER, DjTechnique.DROP_SWAP,
+    )
+
+    /**
+     * The strongest verified DROP payoff at [landingMs] (0 when none lands there):
+     * craft DROP payoffs within ±[toleranceMs]; without craft features, the measured
+     * structure drops/peak sections within one bar, mirroring [hasRealDrop].
+     */
+    fun payoffScore(incoming: TrackAnalysisV3, landingMs: Long, toleranceMs: Long = PAYOFF_TOLERANCE_MS): Float {
         val craft = incoming.craft
         if (craft != null) {
-            return craft.payoffs.any { p ->
-                p.kind == PayoffKind.DROP && p.score >= REAL_DROP_MIN_SCORE && abs(p.timeMs - landingMs) <= toleranceMs
-            }
+            return craft.payoffs
+                .filter { it.kind == PayoffKind.DROP && abs(it.timeMs - landingMs) <= toleranceMs }
+                .maxOfOrNull { it.score } ?: 0f
         }
         val barMs = TrackSignalOps.barDurationMs(incoming).toLong().coerceAtLeast(250L)
-        if (incoming.structure.drops.any { d ->
-                abs(d.timeMs - landingMs) <= maxOf(toleranceMs, barMs) && d.strength >= REAL_DROP_MIN_SCORE
-            }) return true
-        return incoming.structure.sections.any { section ->
-            section.type in setOf(
-                com.music.bitchord.djmix.core.contracts.SectionType.DROP,
-                com.music.bitchord.djmix.core.contracts.SectionType.CHORUS,
-            ) && abs(section.startMs - landingMs) <= maxOf(toleranceMs, barMs)
+        val window = maxOf(toleranceMs, barMs)
+        val scores = ArrayList<Float>()
+        for (drop in incoming.structure.drops) {
+            if (abs(drop.timeMs - landingMs) <= window) scores += drop.strength.coerceIn(0f, 1f)
         }
+        for (section in incoming.structure.sections) {
+            if (section.type in setOf(
+                    com.music.bitchord.djmix.core.contracts.SectionType.DROP,
+                    com.music.bitchord.djmix.core.contracts.SectionType.CHORUS,
+                ) && abs(section.startMs - landingMs) <= window
+            ) {
+                // A measured peak section at the landing earns the drop; floor it at the
+                // same threshold the boolean check has always granted it.
+                scores += maxOf(section.energy.coerceIn(0f, 1f), REAL_DROP_MIN_SCORE)
+            }
+        }
+        return scores.maxOrNull() ?: 0f
+    }
+
+    /** Every reachable-grade B drop at or above the real-drop threshold, strongest first. */
+    fun realDrops(incoming: TrackAnalysisV3): List<Pair<Long, Float>> {
+        val craft = incoming.craft
+        if (craft != null) {
+            return craft.payoffs
+                .filter { it.kind == PayoffKind.DROP && it.score >= REAL_DROP_MIN_SCORE }
+                .map { it.timeMs to it.score.coerceIn(0f, 1f) }
+                .distinctBy { it.first }
+                .sortedWith(compareByDescending<Pair<Long, Float>> { it.second }.thenBy { it.first })
+        }
+        val byTime = LinkedHashMap<Long, Float>()
+        for (drop in incoming.structure.drops) {
+            if (drop.strength >= REAL_DROP_MIN_SCORE) {
+                byTime[drop.timeMs] = maxOf(byTime[drop.timeMs] ?: 0f, drop.strength.coerceIn(0f, 1f))
+            }
+        }
+        for (section in incoming.structure.sections) {
+            if (section.type in setOf(
+                    com.music.bitchord.djmix.core.contracts.SectionType.DROP,
+                    com.music.bitchord.djmix.core.contracts.SectionType.CHORUS,
+                )
+            ) {
+                val score = maxOf(section.energy.coerceIn(0f, 1f), REAL_DROP_MIN_SCORE)
+                byTime[section.startMs] = maxOf(byTime[section.startMs] ?: 0f, score)
+            }
+        }
+        return byTime.entries.map { it.key to it.value }
+            .sortedWith(compareByDescending<Pair<Long, Float>> { it.second }.thenBy { it.first })
+    }
+
+    fun hasRealDrop(incoming: TrackAnalysisV3, landingMs: Long, toleranceMs: Long = PAYOFF_TOLERANCE_MS): Boolean =
+        payoffScore(incoming, landingMs, toleranceMs) >= REAL_DROP_MIN_SCORE
+
+    /** B's source position at the swap: the frozen strike event when present, else the played clock. */
+    @Suppress("UNUSED_PARAMETER")
+    fun planLandingMs(request: PlannerRequest, plan: TransitionPlanV1): Long {
+        plan.recipeParams[MusicalEventAlignment.IN_SOURCE_MS]?.let { frozen ->
+            if (frozen.isFinite()) return frozen.roundToLong()
+        }
+        val overlap = plan.overlapDurationMs.toDouble().coerceAtLeast(1.0)
+        val strikeMix = (plan.swapDownbeatMs - plan.frozenExitMs).toDouble().coerceIn(0.0, overlap)
+        return plan.incomingAt(strikeMix)
     }
 
     fun riserRefusal(incoming: TrackAnalysisV3, landingMs: Long, technique: DjTechnique?): String? {
@@ -448,15 +515,19 @@ object ForbiddenFxGuard {
         return if (hasRealDrop(incoming, landingMs)) null else "forbidden_unearned_riser:${technique?.name}"
     }
 
+    /** [PAYOFF_GATED_TECHNIQUES] never fire absent a real B drop at the landing. */
+    fun dropMoveRefusal(incoming: TrackAnalysisV3, landingMs: Long, technique: DjTechnique?): String? {
+        if (technique !in PAYOFF_GATED_TECHNIQUES) return null
+        if (hasRealDrop(incoming, landingMs)) return null
+        return if (technique == DjTechnique.DROP_SWAP) "forbidden_unearned_drop_swap"
+        else "forbidden_unearned_riser:${technique?.name}"
+    }
+
     fun flangerRefusal(incoming: TrackAnalysisV3, landingMs: Long): String? =
         if (hasRealDrop(incoming, landingMs)) null else "forbidden_unearned_flanger"
 
-    fun planLandsOnRealDrop(request: PlannerRequest, plan: TransitionPlanV1): Boolean {
-        val overlap = plan.overlapDurationMs.toDouble().coerceAtLeast(1.0)
-        val strikeMix = (plan.swapDownbeatMs - plan.frozenExitMs).toDouble().coerceIn(0.0, overlap)
-        val landingMs = plan.incomingAt(strikeMix)
-        return hasRealDrop(request.inTrack, landingMs)
-    }
+    fun planLandsOnRealDrop(request: PlannerRequest, plan: TransitionPlanV1): Boolean =
+        hasRealDrop(request.inTrack, planLandingMs(request, plan))
 
     fun dropPayoffAllowsEffects(plan: TransitionPlanV1): Boolean =
         plan.recipeParams[DROP_PAYOFF_VERIFIED_PARAM]?.let { it != 0.0 } ?: true
@@ -490,11 +561,9 @@ object ForbiddenFxGuard {
         echoPlanRefusal(request, plan)?.let { return it }
         val move = plan.choreography
         val technique = move?.technique
-        val overlap = plan.overlapDurationMs.toDouble().coerceAtLeast(1.0)
-        val strikeMix = (plan.swapDownbeatMs - plan.frozenExitMs).toDouble().coerceIn(0.0, overlap)
-        val landingMs = plan.incomingAt(strikeMix)
-        if (technique in setOf(DjTechnique.RISER_BUILD_DROP, DjTechnique.HARMONIC_RISER)) {
-            riserRefusal(request.inTrack, landingMs, technique)?.let { return it }
+        val landingMs = planLandingMs(request, plan)
+        if (technique in PAYOFF_GATED_TECHNIQUES) {
+            dropMoveRefusal(request.inTrack, landingMs, technique)?.let { return it }
         }
         if (move?.craft?.move == CraftMove.HOOK_BUILD_DROP) {
             flangerRefusal(request.inTrack, landingMs)?.let { return it }
@@ -538,9 +607,7 @@ object ForbiddenFxGuard {
             )
         }
         if (technique in DROP_PAYOFF_EFFECT_TECHNIQUES || move?.craft?.move == CraftMove.HOOK_BUILD_DROP) {
-            val overlap = plan.overlapDurationMs.toDouble().coerceAtLeast(1.0)
-            val strikeMix = (plan.swapDownbeatMs - plan.frozenExitMs).toDouble().coerceIn(0.0, overlap)
-            val realDrop = hasRealDrop(request.inTrack, plan.incomingAt(strikeMix))
+            val realDrop = hasRealDrop(request.inTrack, planLandingMs(request, plan))
             params = params + (DROP_PAYOFF_VERIFIED_PARAM to if (realDrop) 1.0 else 0.0)
         }
         return if (params == plan.recipeParams) plan else plan.copy(recipeParams = params)

@@ -350,6 +350,62 @@ class ForbiddenFxGuardTest {
         assertEquals("forbidden_unearned_flanger", ForbiddenFxGuard.flangerRefusal(noDropTrack, 8_000L))
     }
 
+    @Test fun payoffScoreReadsTheStrongestDropAtTheLandingWithinEightyMs() {
+        val strong = PayoffBar(bar = 4, timeMs = 8_000, kind = PayoffKind.DROP, score = .86f, subRiseDb = 8f, buildTension = .8f)
+        val weak = strong.copy(score = .71f)
+        val chorus = strong.copy(kind = PayoffKind.CHORUS_PAYOFF, score = .95f)
+        val track = track("b", craft = craft(payoffs = listOf(weak, chorus, strong)))
+        assertEquals(.86f, ForbiddenFxGuard.payoffScore(track, 8_000L))
+        assertEquals(.86f, ForbiddenFxGuard.payoffScore(track, 7_920L))
+        assertEquals(.86f, ForbiddenFxGuard.payoffScore(track, 8_080L))
+        assertEquals(0f, ForbiddenFxGuard.payoffScore(track, 8_081L))
+        assertEquals(0f, ForbiddenFxGuard.payoffScore(track, 10_000L))
+
+        val weakTrack = track("b", craft = craft(payoffs = listOf(strong.copy(score = .69f))))
+        assertEquals(.69f, ForbiddenFxGuard.payoffScore(weakTrack, 8_000L))
+        assertEquals(0f, ForbiddenFxGuard.payoffScore(track("b", craft = craft()), 8_000L))
+
+        // Without craft features the measured structure drop carries the score.
+        val rawTrack = track("b", drops = listOf(DropEventV3(8_000, strength = .9f)))
+        assertEquals(.9f, ForbiddenFxGuard.payoffScore(rawTrack, 8_000L))
+
+        // realDrops lists only threshold drops, strongest first.
+        val two = track("b", craft = craft(payoffs = listOf(
+            weak, strong.copy(timeMs = 20_000, bar = 10), strong.copy(score = .69f, timeMs = 30_000, bar = 15),
+        )))
+        assertEquals(listOf(20_000L to .86f, 8_000L to .71f), ForbiddenFxGuard.realDrops(two))
+        assertTrue(ForbiddenFxGuard.realDrops(track("b", craft = craft())).isEmpty())
+    }
+
+    @Test fun dropMovesRefuseAbsentRealDropAndUseTheFrozenLanding() {
+        val dropTrack = track("b", bpm = 120.0, craft = craft(payoffs = listOf(
+            PayoffBar(bar = 4, timeMs = 8_000, kind = PayoffKind.DROP, score = .80f, subRiseDb = 8f, buildTension = .8f),
+        )))
+        val noDropTrack = track("b", bpm = 120.0, craft = craft())
+        for (technique in ForbiddenFxGuard.PAYOFF_GATED_TECHNIQUES) {
+            assertNull(ForbiddenFxGuard.dropMoveRefusal(dropTrack, 8_000L, technique), technique.name)
+            assertNotNull(ForbiddenFxGuard.dropMoveRefusal(noDropTrack, 8_000L, technique), technique.name)
+            assertNotNull(ForbiddenFxGuard.dropMoveRefusal(dropTrack, 20_000L, technique), technique.name)
+        }
+        assertEquals("forbidden_unearned_drop_swap",
+            ForbiddenFxGuard.dropMoveRefusal(noDropTrack, 8_000L, DjTechnique.DROP_SWAP))
+        assertNull(ForbiddenFxGuard.dropMoveRefusal(noDropTrack, 8_000L, DjTechnique.DOUBLE_DROP))
+
+        val out = track("a", bpm = 120.0)
+        val request = PlannerRequest(1, out, dropTrack, djLevel = DjLevel.FESTIVAL, positionMs = 0, preferNoStemVariant = true)
+        val swap = plan(DjTechnique.DROP_SWAP, recipeId = "F1")
+        assertNull(ForbiddenFxGuard.guardPlan(request.copy(inTrack = noDropTrack), swap))
+        assertNotNull(ForbiddenFxGuard.guardPlan(request, swap))
+
+        // The played clock lands 85 ms past the drop, but the frozen strike event is on it.
+        val frozen = swap.copy(entryMs = 85, recipeParams = swap.recipeParams +
+            (com.music.bitchord.djmix.core.planner.MusicalEventAlignment.IN_SOURCE_MS to 8_000.0))
+        assertEquals(8_000L, ForbiddenFxGuard.planLandingMs(request, frozen))
+        assertNotNull(ForbiddenFxGuard.guardPlan(request, frozen))
+        val unfrozen = swap.copy(entryMs = 85)
+        assertNull(ForbiddenFxGuard.guardPlan(request, unfrozen))
+    }
+
     @Test fun unearnedRiserPlansAreRefusedAndUnearnedRiserFlangerLanesAreSuppressed() {
         val dropTrack = track("b", bpm = 120.0, craft = craft(payoffs = listOf(
             PayoffBar(bar = 4, timeMs = 8_000, kind = PayoffKind.DROP, score = .80f, subRiseDb = 8f, buildTension = .8f),
@@ -376,9 +432,8 @@ class ForbiddenFxGuardTest {
             .any { it.kind == EnvelopeKind.FLANGER_WET })
 
         val dropSwap = plan(DjTechnique.DROP_SWAP, recipeId = "F1", overlapMs = 16_000, swapMs = 8_000)
-        val noDropSwap = assertNotNull(ForbiddenFxGuard.guardPlan(request(noDropTrack), dropSwap))
-        assertTrue(ClubEngineCurves(noDropSwap, noDropSwap.choreography!!).rackLanes(DeckTarget.OUT)
-            .none { it.kind == Vc109LaneKind.HARMONIC_RISER_LEVEL })
+        // A drop swap never fires absent a real B drop at its landing.
+        assertNull(ForbiddenFxGuard.guardPlan(request(noDropTrack), dropSwap))
         val dropSwapEarned = assertNotNull(ForbiddenFxGuard.guardPlan(request(dropTrack), dropSwap))
         assertTrue(ClubEngineCurves(dropSwapEarned, dropSwapEarned.choreography!!).rackLanes(DeckTarget.OUT)
             .any { it.kind == Vc109LaneKind.HARMONIC_RISER_LEVEL })
