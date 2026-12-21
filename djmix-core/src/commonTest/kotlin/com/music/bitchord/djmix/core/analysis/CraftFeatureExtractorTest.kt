@@ -60,6 +60,15 @@ class CraftFeatureExtractorTest {
     }
 
     @Test
+    fun storedFramesRoundTripIdentical() {
+        val song = List(32) { bar -> Bar(chord = bar / 4, kick = if (bar >= 16) .6 else .1, hats = .2) }
+        val pcm = render(song)
+        val computed = assertNotNull(extract(pcm))
+        val stored = CraftFeatureExtractor.computeBandFrames(pcm, rate).toV3().toBandFrames()
+        assertEquals(computed, assertNotNull(extract(pcm, frames = stored)))
+    }
+
+    @Test
     fun mismatchedFramesAreIgnored() {
         val song = List(32) { bar -> Bar(chord = bar / 4, kick = .3, hats = .2) }
         val pcm = render(song)

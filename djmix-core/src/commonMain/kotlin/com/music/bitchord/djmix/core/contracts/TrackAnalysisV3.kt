@@ -206,6 +206,12 @@ data class TrackAnalysisV3(
     val beatsWholeTrack: Boolean = false,
     /** Bar-level landing, loop and groove evidence; null for rows written before it existed or without a 4/4 grid. */
     val craft: CraftFeaturesV1? = null,
+    /**
+     * The Craft extractor's exact per-frame spectral pass over the model-rate PCM (fine-band mean squares,
+     * sum of squares, flux, groove envelope), computed once by the analysis stage so refresh paths can
+     * rebuild [craft] without re-running an FFT. Null for rows written before it existed.
+     */
+    val craftBandFrames: CraftBandFramesV3? = null,
 ) {
     init {
         require(schema == 3) { "TrackAnalysisV3 requires schema == 3, got $schema" }
@@ -217,3 +223,16 @@ data class TrackAnalysisV3(
     val isUsable: Boolean
         get() = analysisLevel != AnalysisLevel.NONE && bpm > 0.0 && beatsMs.isNotEmpty()
 }
+
+/** Persisted [TrackAnalysisV3.craftBandFrames]: frame-major fine-band mean squares plus per-frame series. */
+@Serializable
+data class CraftBandFramesV3(
+    val frameSize: Int,
+    val bands: Int,
+    /** Mean-square contribution per fine band, `[frame][band]` flattened frame-major. */
+    val ms: List<Float>,
+    val ssq: List<Float>,
+    val flux: List<Float>,
+    /** Third-difference groove envelope per block; empty when the provider did not compute it. */
+    val grooveEnv: List<Float> = emptyList(),
+)

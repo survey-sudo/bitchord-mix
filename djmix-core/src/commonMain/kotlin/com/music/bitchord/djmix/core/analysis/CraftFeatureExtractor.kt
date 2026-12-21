@@ -1,5 +1,6 @@
 package com.music.bitchord.djmix.core.analysis
 
+import com.music.bitchord.djmix.core.contracts.CraftBandFramesV3
 import com.music.bitchord.djmix.core.contracts.CraftFeaturesV1
 import com.music.bitchord.djmix.core.contracts.HookLoop
 import com.music.bitchord.djmix.core.contracts.PayoffBar
@@ -76,6 +77,12 @@ object CraftFeatureExtractor {
             val want = pcmSize / n
             return size == n && want > 0 && ms.size == want * BANDS && ssq.size == want && flux.size == want
         }
+
+        /** Persisted form for [com.music.bitchord.djmix.core.contracts.TrackAnalysisV3.craftBandFrames]. */
+        fun toV3(): CraftBandFramesV3 = CraftBandFramesV3(
+            frameSize = size, bands = BANDS, ms = ms.toList(), ssq = ssq.toList(), flux = flux.toList(),
+            grooveEnv = grooveEnv?.toList() ?: emptyList(),
+        )
     }
 
     private const val BANDS = 17
@@ -285,10 +292,32 @@ object CraftFeatureExtractor {
         fun barEnd(b: Int): Long = if (b + 1 < bars) start[b + 1] else endMs
         fun dbOf(ms: Double): Float = max(-100f, 10f * kotlin.math.log10(ms + 1e-10).toFloat())
 
-        fun sim(i: Int, j: Int): Float {
+        /** Memoized pairwise similarities, built once by [buildSims]; values identical to direct dots. */
+        var sims: FloatArray? = null
+
+        fun buildSims() {
+            if (sims != null) return
+            val m = FloatArray(bars * bars)
+            for (i in 0 until bars) {
+                m[i * bars + i] = simDirect(i, i)
+                for (j in i + 1 until bars) {
+                    val v = simDirect(i, j)
+                    m[i * bars + j] = v
+                    m[j * bars + i] = v
+                }
+            }
+            sims = m
+        }
+
+        private fun simDirect(i: Int, j: Int): Float {
             var d = 0f
             for (k in 0 until DIM) d += vec[i * DIM + k] * vec[j * DIM + k]
             return d * .5f
+        }
+
+        fun sim(i: Int, j: Int): Float {
+            val m = sims
+            return if (m != null) m[i * bars + j] else simDirect(i, j)
         }
         fun chromaCos(i: Int, j: Int): Float {
             var d = 0f
@@ -439,6 +468,7 @@ object CraftFeatureExtractor {
     // ---- phrase phase --------------------------------------------------------------------------------------
 
     private fun phrase(s: Song, marks: List<Mark>, medianBar: Long) {
+        s.buildSims()
         val n4 = novelty(s, 4)
         val n8 = novelty(s, 8)
         val evidence = FloatArray(s.bars)
@@ -612,11 +642,25 @@ object CraftFeatureExtractor {
 
     /** Beats inside the cut are evenly spaced: no interval strays more than 15 ms from the median. */
     private fun steadyBeats(beatsMs: List<Long>, from: Long, until: Long): Boolean {
-        val inside = beatsMs.filter { it in (from - 10)..(until + 10) }
-        if (inside.size < 4) return false
-        val gaps = inside.zipWithNext { a, b -> b - a }
-        val median = gaps.sorted()[gaps.size / 2]
-        return gaps.all { abs(it - median) <= 15L }
+        // Same inside/gap/median computation without per-candidate list building.
+        val lo = from - 10
+        val hi = until + 10
+        var count = 0
+        for (b in beatsMs) if (b in lo..hi) count++
+        if (count < 4) return false
+        val gaps = LongArray(count - 1)
+        var prev = 0L
+        var seen = 0
+        var gi = 0
+        for (b in beatsMs) {
+            if (b !in lo..hi) continue
+            if (seen > 0) gaps[gi++] = b - prev
+            prev = b
+            seen++
+        }
+        val median = gaps.sortedArray()[gaps.size / 2]
+        for (g in gaps) if (abs(g - median) > 15L) return false
+        return true
     }
 
     // ---- groove --------------------------------------------------------------------------------------------
@@ -689,20 +733,51 @@ object CraftFeatureExtractor {
 
     /** Share of the energy that is not held over about nine frames: what a median filter along time takes out as tone. */
     private fun percussiveShare(fr: Frames): Float {
+        val count = fr.count
+        if (count == 0) return 0f
+        val ms = fr.ms
+        // One band at a time in an edge-replicated padded column, so each 9-frame window is contiguous and
+        // reads exactly the clamped values the direct indexing produced. Median selection and the hit/all
+        // accumulation order (band outer, frame inner) are unchanged, so the result is identical.
+        val col = FloatArray(count + 8)
         val tmp = FloatArray(9)
         var hit = 0.0
         var all = 0.0
-        for (b in 0 until BANDS) for (f in 0 until fr.count) {
+        for (b in 0 until BANDS) {
+            col[0] = ms[b]; col[1] = ms[b]; col[2] = ms[b]; col[3] = ms[b]
+            for (f in 0 until count) col[f + 4] = ms[f * BANDS + b]
+            val edge = col[count + 3]
+            col[count + 4] = edge; col[count + 5] = edge; col[count + 6] = edge; col[count + 7] = edge
+            // Sorted 9-wide window, slid by one frame at a time: remove the leaving value, insert the
+            // entering one. The multiset (hence the median) is exactly the re-sorted window's.
             for (i in 0 until 9) {
-                val v = fr.ms[(f + i - 4).coerceIn(0, fr.count - 1) * BANDS + b]
+                val v = col[i]
                 var j = i
                 while (j > 0 && tmp[j - 1] > v) { tmp[j] = tmp[j - 1]; j-- }
                 tmp[j] = v
             }
-            val v = fr.ms[f * BANDS + b]
-            hit += max(0f, v - tmp[4])
-            all += v
+            for (f in 0 until count) {
+                if (f > 0) {
+                    val out = col[f - 1]
+                    var idx = 0
+                    while (tmp[idx] != out) idx++
+                    while (idx < 8) { tmp[idx] = tmp[idx + 1]; idx++ }
+                    val inn = col[f + 8]
+                    var j = 8
+                    while (j > 0 && tmp[j - 1] > inn) { tmp[j] = tmp[j - 1]; j-- }
+                    tmp[j] = inn
+                }
+                val v = col[f + 4]
+                hit += max(0f, v - tmp[4])
+                all += v
+            }
         }
         return if (all > 0.0) (hit / all).toFloat().coerceIn(0f, 1f) else 0f
     }
 }
+
+/** In-memory frames from their persisted form; shape is re-validated by `BandFrames.matches` at extract time. */
+fun CraftBandFramesV3.toBandFrames(): CraftFeatureExtractor.BandFrames = CraftFeatureExtractor.BandFrames(
+    size = frameSize, ms = ms.toFloatArray(), ssq = ssq.toFloatArray(), flux = flux.toFloatArray(),
+    grooveEnv = grooveEnv.takeIf { it.isNotEmpty() }?.toFloatArray(),
+)

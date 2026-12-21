@@ -1220,6 +1220,7 @@ internal class WholeTrackPipeline(
             lyricSpans = perception?.lyricSpans.orEmpty(),
             breathPocketsMs = perception?.breathPockets.orEmpty(),
             craft = perception?.craft,
+            craftBandFrames = perception?.features?.craftFrames,
         )
         if (structureMap != null) {
             val enriched = SongMapEnrichment.enrich(structureMap, analysis)
