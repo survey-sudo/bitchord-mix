@@ -19,9 +19,10 @@ import kotlin.test.assertTrue
  * reachable by seeding the anchored search with the geometry an unearned
  * DROP_SWAP would have taken (derived before the payoff guard discards it): the
  * blend-clock search substitutes its fallback plan for loop-needing placements,
- * and first-fit exits never enumerate the seeded starts. The seeded placements
- * (long PHRASE_BLENDs landing on the 41_319 groove arrival and the 48_045 measured
- * jump) must win instead of leaving the pair to a short split sweep.
+ * and first-fit exits never enumerate the seeded starts. The seeded long
+ * PHRASE_BLEND landing on the 41_319 groove arrival must win instead of leaving
+ * the pair to a short split sweep. (Seeded quiet entries are bounded to the
+ * groove arrival itself, with A required to hold until that landing.)
  * Fixtures are the real babymonster/gobblad analyses (see gate-craft4-payoff):
  * B's best verified drops are 0.47/0.56, so no payoff-gated move can fire.
  */
@@ -48,14 +49,6 @@ class AnchoredPhrasePlacementTest {
 
         fun landingMs(plan: TransitionPlanV1): Long =
             with(MaestroJointRanker) { plan.incomingStrikeMs() }.roundToLong()
-
-        val anchored = scored.filter { (plan, _) ->
-            plan.choreography?.technique == DjTechnique.PHRASE_BLEND && abs(landingMs(plan) - 48_045L) <= 80L &&
-                plan.overlapDurationMs >= 30_000L
-        }
-        assertTrue(anchored.isNotEmpty(),
-            "seeded anchored PHRASE_BLEND lands long on the 48045 arrival: " +
-                scored.take(6).map { "${it.first.choreography?.technique}@${landingMs(it.first)}" })
 
         val (winner, winnerScore) = scored.first()
         assertTrue(winner.choreography?.technique == DjTechnique.PHRASE_BLEND, winner.planId)
