@@ -149,6 +149,41 @@ Java_com_music_bitchord_playback_smart_NativeTrackDsp_nativeBandFrames(
 }
 
 JNIEXPORT jobjectArray JNICALL
+Java_com_music_bitchord_playback_smart_NativeTrackDsp_nativeCraftFrames(
+    JNIEnv* env, jclass, jfloatArray pcm, jint rate, jdoubleArray band_edges, jint groove_block) {
+  if (!band_edges || rate < 8000 || groove_block <= 0) return nullptr;
+  try {
+    const PcmRead input(env, pcm);
+    if (!input.data) return nullptr;
+    const jsize count = env->GetArrayLength(band_edges);
+    if (count <= 0) return nullptr;
+    std::vector<double> edges(count);
+    env->GetDoubleArrayRegion(band_edges, 0, count, edges.data());
+    if (env->ExceptionCheck()) return nullptr;
+    const auto frames = bitchord::smart::ComputeCraftBandFrames(
+        input.data, input.size, rate, edges, groove_block);
+    if (frames.frame_size <= 0 || frames.ms.empty()) return nullptr;
+    auto result = ObjectArray(env, 4);
+    if (!result) return nullptr;
+    auto ms = Floats(env, frames.ms);
+    if (!ms || env->ExceptionCheck()) return nullptr;
+    env->SetObjectArrayElement(result, 0, ms);
+    auto ssq = Floats(env, frames.ssq);
+    if (!ssq || env->ExceptionCheck()) return nullptr;
+    env->SetObjectArrayElement(result, 1, ssq);
+    auto flux = Floats(env, frames.flux);
+    if (!flux || env->ExceptionCheck()) return nullptr;
+    env->SetObjectArrayElement(result, 2, flux);
+    auto env_out = Floats(env, frames.groove_env);
+    if (!env_out || env->ExceptionCheck()) return nullptr;
+    env->SetObjectArrayElement(result, 3, env_out);
+    return result;
+  } catch (const std::bad_alloc&) {
+    return nullptr;
+  }
+}
+
+JNIEXPORT jobjectArray JNICALL
 Java_com_music_bitchord_playback_smart_NativeTrackDsp_nativeChromaSplit(
     JNIEnv* env, jclass, jfloatArray pcm, jint rate, jlongArray beats_ms) {
   if (rate < 8000) return nullptr;

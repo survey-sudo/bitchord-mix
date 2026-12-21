@@ -1,6 +1,7 @@
 package com.music.bitchord.playback.smart
 
 import com.music.bitchord.djmix.core.analysis.BeatGridSnap
+import com.music.bitchord.djmix.core.analysis.CraftFeatureExtractor
 import com.music.bitchord.djmix.core.analysis.HzBand
 import com.music.bitchord.djmix.core.analysis.PerBeatFeatures
 import com.music.bitchord.djmix.core.analysis.VocalPhraseTracker
@@ -40,6 +41,8 @@ object NativeTrackDsp : StructureAnalyzer.FrameProvider, PerBeatFeatures.PcmBack
         val bassChroma: List<List<Float>>,
         val shortTermLufs: List<Float>,
         val loudP90: Float?,
+        /** CraftFeatureExtractor's exact spectral frames over this PCM; null on the Kotlin fallback path. */
+        val craftFrames: CraftFeatureExtractor.BandFrames? = null,
     )
 
     /** Keep the phone and offline renderer on one sample clock and one fallback. */
@@ -51,7 +54,7 @@ object NativeTrackDsp : StructureAnalyzer.FrameProvider, PerBeatFeatures.PcmBack
         // Onset snapping follows single hits. The mix needs the pulse they belong to.
         val beats = SteadyTempo.steady(raw.beatsMs, BeatTracker.tempoFromBeats(raw.beatsMs.map { it / 1000.0 }))
         return Perception(beats, SteadyTempo.follow(raw.downbeatsMs, raw.beatsMs, beats),
-            raw.bass, raw.chroma, raw.bassChroma, raw.shortTermLufs, raw.loudP90)
+            raw.bass, raw.chroma, raw.bassChroma, raw.shortTermLufs, raw.loudP90, raw.craftFrames)
     }
 
     private fun measureAsDetected(
@@ -105,7 +108,27 @@ object NativeTrackDsp : StructureAnalyzer.FrameProvider, PerBeatFeatures.PcmBack
             chroma.size.toLong() != beats.size.toLong() * width ||
             bassChroma.size.toLong() != beats.size.toLong() * width) return null
         return Perception(snapped.asList(), downs.asList(), bass.asList(), chroma.asList().chunked(width),
-            bassChroma.asList().chunked(width), lufs.asList(), p90)
+            bassChroma.asList().chunked(width), lufs.asList(), p90, craftFrames(pcm, rate))
+    }
+
+    /**
+     * CraftFeatureExtractor's exact spectral frames over [pcm] at [rate] (same Tukey window, hop, band edges and
+     * scale as its Kotlin pass), computed natively. Null when the native library is unavailable or the result
+     * does not shape-match; callers then let the extractor compute the identical pass itself.
+     */
+    fun craftFrames(pcm: FloatArray, rate: Int): CraftFeatureExtractor.BandFrames? {
+        if (!NativeAnalysisLibrary.available) return null
+        val out = runCatching {
+            nativeCraftFrames(pcm, rate, CraftFeatureExtractor.BAND_EDGES_HZ, CraftFeatureExtractor.grooveBlockSize(rate))
+        }.getOrNull() ?: return null
+        val ms = out.getOrNull(0) as? FloatArray ?: return null
+        val ssq = out.getOrNull(1) as? FloatArray ?: return null
+        val flux = out.getOrNull(2) as? FloatArray ?: return null
+        val env = out.getOrNull(3) as? FloatArray ?: return null
+        val frames = CraftFeatureExtractor.BandFrames(
+            CraftFeatureExtractor.frameSizeForRate(rate), ms, ssq, flux, env,
+        )
+        return frames.takeIf { it.matches(pcm.size, rate) }
     }
 
     /** [beatsMs] by [SectionModel.WIDTH] levels, the section model's input. Null away from 22,050 Hz. */
@@ -159,4 +182,8 @@ object NativeTrackDsp : StructureAnalyzer.FrameProvider, PerBeatFeatures.PcmBack
     @JvmStatic private external fun nativeBandFrames(
         pcm: FloatArray, rate: Int, size: Int, hop: Int, bandEdges: DoubleArray,
     ): FloatArray?
+
+    @JvmStatic private external fun nativeCraftFrames(
+        pcm: FloatArray, rate: Int, bandEdges: DoubleArray, grooveBlock: Int,
+    ): Array<Any?>?
 }

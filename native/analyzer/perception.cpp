@@ -394,6 +394,94 @@ BeatChromas ComputeBeatChromas(const float* pcm, size_t samples, int rate,
   return result;
 }
 
+CraftBandFrames ComputeCraftBandFrames(const float* pcm, size_t samples, int rate,
+                                       const std::vector<double>& band_edges, int groove_block) {
+  CraftBandFrames out;
+  if (!pcm || rate < 8000 || band_edges.empty() || groove_block <= 0) return out;
+  const int n = rate >= 16000 ? 1024 : 512;
+  const size_t count = samples / static_cast<size_t>(n);
+  if (count == 0) return out;
+  const int bands = static_cast<int>(band_edges.size());
+  const int half = n / 2;
+  // Tukey window, flat in the middle (CraftFeatureExtractor.analyseFrames).
+  const int taper = n / 4;
+  std::vector<float> window(n);
+  for (int i = 0; i < n; ++i) {
+    const int d = std::min(i, n - 1 - i);
+    window[i] = d >= taper
+        ? 1.0f
+        : static_cast<float>(0.5 - 0.5 * std::cos(dsp::kPi * static_cast<double>(d) / static_cast<double>(taper)));
+  }
+  float mean_sq = 0.0f;
+  for (const float w : window) mean_sq += w * w;
+  mean_sq /= static_cast<float>(n);
+  const float fn = static_cast<float>(n);
+  const float scale = 2.0f / (fn * fn * mean_sq);
+  const double bin_hz = static_cast<double>(rate) / n;
+  const auto to_bin = [&](double hz) {
+    return static_cast<int>(Round(hz / bin_hz));
+  };
+  std::vector<int> lo(bands), hi(bands);
+  for (int b = 0; b < bands; ++b) {
+    lo[b] = std::min(half, std::max(1, to_bin(band_edges[b])));
+    hi[b] = b == bands - 1 ? half : std::min(half, std::max(lo[b], to_bin(band_edges[b + 1])));
+  }
+  out.frame_size = n;
+  out.bands = bands;
+  out.ms.assign(count * static_cast<size_t>(bands), 0.0f);
+  out.ssq.assign(count, 0.0f);
+  out.flux.assign(count, 0.0f);
+  dsp::RealFft fft(n);
+  std::vector<float> power(half, 0.0f);
+  std::vector<float> previous(bands, -80.0f);
+  float* const input = fft.Input();
+  for (size_t frame = 0; frame < count; ++frame) {
+    const float* const frame_pcm = pcm + frame * static_cast<size_t>(n);
+    float ssq = 0.0f;
+    for (int i = 0; i < n; ++i) {
+      const float a = frame_pcm[i];
+      ssq += a * a;
+      input[i] = a * window[i];
+    }
+    out.ssq[frame] = ssq;
+    fft.Forward();
+    for (int k = 1; k < half; ++k) {
+      const float re = fft.Real(k), im = fft.Imag(k);
+      power[k] = re * re + im * im;
+    }
+    float flux = 0.0f;
+    float* const ms = out.ms.data() + frame * static_cast<size_t>(bands);
+    for (int b = 0; b < bands; ++b) {
+      float sum = 0.0f;
+      for (int k = lo[b]; k < hi[b]; ++k) sum += power[k];
+      const float value = sum * scale;
+      ms[b] = value;
+      float db = 10.0f * static_cast<float>(std::log10(static_cast<double>(value + 1e-12f)));
+      if (db < -80.0f) db = -80.0f;
+      if (db > previous[b]) flux += db - previous[b];
+      previous[b] = db;
+    }
+    out.flux[frame] = flux;
+  }
+  const size_t blocks = samples / static_cast<size_t>(groove_block);
+  out.groove_env.assign(blocks, 0.0f);
+  float x1 = 0.0f, x2 = 0.0f, x3 = 0.0f;
+  for (size_t b = 0; b < blocks; ++b) {
+    float acc = 0.0f;
+    const size_t base = b * static_cast<size_t>(groove_block);
+    for (int i = 0; i < groove_block; ++i) {
+      const float x = pcm[base + static_cast<size_t>(i)];
+      const float y = x - 3.0f * x1 + 3.0f * x2 - x3;
+      acc += y * y;
+      x3 = x2;
+      x2 = x1;
+      x1 = x;
+    }
+    out.groove_env[b] = std::sqrt(acc / static_cast<float>(groove_block));
+  }
+  return out;
+}
+
 Perception ComputePerception(const float* pcm, size_t samples, int rate,
                              const std::vector<int64_t>& beats, const std::vector<int64_t>& downbeats,
                              int meter, bool contiguous_grid) {

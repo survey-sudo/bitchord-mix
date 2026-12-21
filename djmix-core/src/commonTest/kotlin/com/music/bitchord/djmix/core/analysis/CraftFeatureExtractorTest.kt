@@ -43,12 +43,30 @@ class CraftFeatureExtractorTest {
 
     private fun extract(
         pcm: FloatArray, vocal: FloatArray = FloatArray(0), marks: List<CraftFeatureExtractor.Mark> = emptyList(),
-        beatsPerBar: Int = 4,
+        beatsPerBar: Int = 4, frames: CraftFeatureExtractor.BandFrames? = null,
     ) = CraftFeatureExtractor.extract(
         pcm, rate, beatsMs = (0 until pcm.size / (rate / 2)).map { it * 500L },
         downbeatsMs = (0 until pcm.size / barSamples).map { it * 2000L },
-        beatsPerBar = beatsPerBar, perBeatChroma = emptyList(), vocal50 = vocal, marks = marks,
+        beatsPerBar = beatsPerBar, perBeatChroma = emptyList(), vocal50 = vocal, marks = marks, frames = frames,
     )
+
+    @Test
+    fun suppliedFramesGiveIdenticalFeatures() {
+        val song = List(32) { bar -> Bar(chord = bar / 4, kick = if (bar >= 16) .6 else .1, hats = .2) }
+        val pcm = render(song)
+        val computed = assertNotNull(extract(pcm))
+        val supplied = assertNotNull(extract(pcm, frames = CraftFeatureExtractor.computeBandFrames(pcm, rate)))
+        assertEquals(computed, supplied)
+    }
+
+    @Test
+    fun mismatchedFramesAreIgnored() {
+        val song = List(32) { bar -> Bar(chord = bar / 4, kick = .3, hats = .2) }
+        val pcm = render(song)
+        val computed = assertNotNull(extract(pcm))
+        val bogus = CraftFeatureExtractor.BandFrames(512, FloatArray(3), FloatArray(1), FloatArray(1))
+        assertEquals(computed, assertNotNull(extract(pcm, frames = bogus)))
+    }
 
     @Test
     fun phrasePhaseAndDropLandOnTheBarLine() {

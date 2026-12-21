@@ -4,6 +4,7 @@ import com.music.bitchord.djmix.analysis.fixtures.FixtureWriter
 import com.music.bitchord.djmix.core.analysis.CraftFeatureExtractor
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.playback.smart.MelSpectrogram
+import com.music.bitchord.playback.smart.NativeTrackDsp
 import java.io.File
 import java.io.PrintStream
 import kotlin.math.abs
@@ -34,9 +35,12 @@ internal object AddCraftCli {
         val pcm = if (audio.sampleRate.toDouble() == modelRate) mono else
             checkNotNull(MelSpectrogram.resample(mono, audio.sampleRate.toDouble(), modelRate)) { "Native resampling unavailable" }
         val started = System.nanoTime()
+        // Same scope as before (model-rate PCM in, craft out): the native frame pass the extractor would
+        // otherwise run in Kotlin is inside the timed region, not before it.
+        val frames = if (!v3.beatsWholeTrack) null else NativeTrackDsp.craftFrames(pcm, modelRate.toInt())
         val craft = if (!v3.beatsWholeTrack) null else CraftFeatureExtractor.extract(
             pcm, modelRate.toInt(), v3.beatsMs, v3.downbeatsMs, v3.beatsPerBar, v3.perBeatChroma,
-            v3.vocalPresence50fps.toFloatArray(), CraftFeatureExtractor.marksOf(v3.structure),
+            v3.vocalPresence50fps.toFloatArray(), CraftFeatureExtractor.marksOf(v3.structure), frames,
         )
         val ms = (System.nanoTime() - started) / 1_000_000
         writeJsonAtomically(out, FixtureWriter.toJson(v3.copy(craft = craft)))

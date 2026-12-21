@@ -19,7 +19,8 @@ import kotlin.math.sqrt
  *
  * One FFT pass (two frames per transform) feeds the band, flux and brightness numbers. The pass runs at the rate
  * the caller has: the pipelines hand over their 22,050 Hz model copy, so the top band is 4-11 kHz; at 11,025 Hz it
- * is 4-5.5 kHz, which still holds the hats' body.
+ * is 4-5.5 kHz, which still holds the hats' body. Callers that already ran the analysis stage may hand over those
+ * exact frames ([BandFrames], computed natively there); without them this object computes the identical pass here.
  */
 object CraftFeatureExtractor {
 
@@ -47,6 +48,36 @@ object CraftFeatureExtractor {
         20.0, 60.0, 100.0, 150.0, 220.0, 320.0, 500.0, 700.0, 1000.0, 1400.0, 2000.0, 2500.0,
         3200.0, 4000.0, 5000.0, 6300.0, 8000.0,
     )
+    /** Fine-band lower edges (Hz), shared with the native frame computation so both sides round bins identically. */
+    val BAND_EDGES_HZ: DoubleArray = EDGES
+
+    /** Spectral frame size for [rate]: the analysis-stage model rate gets 1024, lower rates 512. */
+    fun frameSizeForRate(rate: Int): Int = if (rate >= 16_000) 1024 else 512
+
+    /** Third-difference groove envelope block size for [rate]. */
+    fun grooveBlockSize(rate: Int): Int = if (rate >= 16_000) 128 else 64
+
+    /**
+     * Precomputed spectral pass over PCM: fine-band mean squares, per-frame sums of squares and flux, plus the
+     * groove envelope when the provider computed it. Produced once by the analysis stage (native, exact same
+     * window/hop/edges/scale as [analyseFrames]); the extractor falls back to computing it itself when absent
+     * or when its shape does not match the PCM it was handed.
+     */
+    class BandFrames(
+        val size: Int,
+        val ms: FloatArray,
+        val ssq: FloatArray,
+        val flux: FloatArray,
+        val grooveEnv: FloatArray? = null,
+    ) {
+        val count: Int get() = if (size > 0) ms.size / BANDS else 0
+        fun matches(pcmSize: Int, rate: Int): Boolean {
+            val n = frameSizeForRate(rate)
+            val want = pcmSize / n
+            return size == n && want > 0 && ms.size == want * BANDS && ssq.size == want && flux.size == want
+        }
+    }
+
     private const val BANDS = 17
     private const val SUB_END = 3
     private const val LOWMID_END = 6
@@ -66,6 +97,7 @@ object CraftFeatureExtractor {
         perBeatChroma: List<List<Float>>,
         vocal50: FloatArray,
         marks: List<Mark>,
+        frames: BandFrames? = null,
     ): CraftFeaturesV1? {
         if (beatsPerBar != 4 || rate < 8_000 || pcm.size < rate * 8) return null
         val pcmEndMs = pcm.size * 1000L / rate
@@ -80,24 +112,35 @@ object CraftFeatureExtractor {
         val endMs = min(pcmEndMs, starts.last() + medianBar)
         val s = Song(bars, starts.toLongArray(), endMs)
 
-        val frames = analyseFrames(pcm, rate)
-        aggregate(s, frames, rate, vocal50, beatsMs, perBeatChroma, pcm)
+        val supplied = frames?.takeIf { it.matches(pcm.size, rate) }
+        val fr = supplied?.let { f -> Frames(f.size, f.count, f.ms, f.ssq, f.flux) } ?: analyseFrames(pcm, rate)
+        aggregate(s, fr, rate, vocal50, beatsMs, perBeatChroma, pcm)
         s.core = coreRms(s.rms)
         phrase(s, marks, medianBar)
         payoffs(s, marks, medianBar)
         loops(s, beatsMs, vocal50)
-        groove(s, pcm, rate)
-        s.percussive = percussiveShare(frames)
+        groove(s, pcm, rate, supplied?.grooveEnv)
+        s.percussive = percussiveShare(fr)
         return s.toFeatures()
     }
 
     // ---- spectral pass -------------------------------------------------------------------------------------
 
-    private class Frames(val size: Int, val count: Int) {
+    private class Frames(
+        val size: Int,
+        val count: Int,
         /** Mean-square contribution of each fine band, `count * BANDS`. */
-        val ms = FloatArray(count * BANDS)
-        val ssq = FloatArray(count)
-        val flux = FloatArray(count)
+        val ms: FloatArray,
+        val ssq: FloatArray,
+        val flux: FloatArray,
+    ) {
+        constructor(size: Int, count: Int) : this(size, count, FloatArray(count * BANDS), FloatArray(count), FloatArray(count))
+    }
+
+    /** The extractor's own spectral pass as reusable [BandFrames] (groove envelope not included). */
+    internal fun computeBandFrames(pcm: FloatArray, rate: Int): BandFrames {
+        val fr = analyseFrames(pcm, rate)
+        return BandFrames(fr.size, fr.ms, fr.ssq, fr.flux)
     }
 
     // Float FFT plans, one immutable lazy plan per transform size (same shape as Dsp's):
@@ -148,7 +191,7 @@ object CraftFeatureExtractor {
     }
 
     private fun analyseFrames(pcm: FloatArray, rate: Int): Frames {
-        val n = if (rate >= 16_000) 1024 else 512
+        val n = frameSizeForRate(rate)
         val count = pcm.size / n
         val out = Frames(n, count)
         // Tukey window: flat in the middle so frames that do not overlap still count every sample.
@@ -579,21 +622,24 @@ object CraftFeatureExtractor {
     // ---- groove --------------------------------------------------------------------------------------------
 
     /** Hat positions on the sixteenth grid and the lean of the off-sixteenths, over the loud bars. */
-    private fun groove(s: Song, pcm: FloatArray, rate: Int) {
-        val block = if (rate >= 16_000) 128 else 64
+    private fun groove(s: Song, pcm: FloatArray, rate: Int, suppliedEnv: FloatArray?) {
+        val block = grooveBlockSize(rate)
         val count = pcm.size / block
         // A third difference keeps only the very top of the spectrum, where hats live.
-        val env = FloatArray(count)
-        var x1 = 0f; var x2 = 0f; var x3 = 0f
-        for (b in 0 until count) {
-            var acc = 0f
-            for (i in b * block until (b + 1) * block) {
-                val x = pcm[i]
-                val y = x - 3f * x1 + 3f * x2 - x3
-                acc += y * y
-                x3 = x2; x2 = x1; x1 = x
+        val env = if (suppliedEnv != null && suppliedEnv.size == count) suppliedEnv else {
+            val computed = FloatArray(count)
+            var x1 = 0f; var x2 = 0f; var x3 = 0f
+            for (b in 0 until count) {
+                var acc = 0f
+                for (i in b * block until (b + 1) * block) {
+                    val x = pcm[i]
+                    val y = x - 3f * x1 + 3f * x2 - x3
+                    acc += y * y
+                    x3 = x2; x2 = x1; x1 = x
+                }
+                computed[b] = sqrt(acc / block)
             }
-            env[b] = sqrt(acc / block)
+            computed
         }
         val hist = FloatArray(16)
         var used = 0
