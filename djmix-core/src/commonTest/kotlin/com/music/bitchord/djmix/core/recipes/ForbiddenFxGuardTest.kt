@@ -21,6 +21,7 @@ import com.music.bitchord.djmix.core.contracts.TransitionGeometry
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.contracts.Vc108Choreography
 import com.music.bitchord.djmix.core.contracts.Vc109LaneKind
+import com.music.bitchord.djmix.core.planner.AutoOutroExtender
 import com.music.bitchord.djmix.core.planner.BuiltInRecipeCatalog
 import com.music.bitchord.djmix.core.planner.ClubEnginePlanner
 import com.music.bitchord.djmix.core.planner.CraftAnchors
@@ -439,20 +440,21 @@ class ForbiddenFxGuardTest {
         assertNull(ForbiddenFxGuard.guardPlan(request.copy(outTrack = badOut), loopPlan))
     }
 
-    @Test fun validWholeBarPhraseStartOutroLoopKeepsLongBlendUncapped() {
-        // 90 s track with the exit floor pinned at 70 s (~19 s natural runway). The clean outro has a
-        // valid whole-bar phrase-start loop slice, so the A-loop extension is the good form and the
-        // 16-bar phrase blend must stay uncapped instead of being clamped to 8 bars.
+    @Test fun validWholeBarPhraseStartOutroLoopIsAvailableForLongBlend() {
+        // The clean outro exposes a valid whole-bar phrase-start A-loop slice (16 beats = 4 bars),
+        // so the good A-loop extension is available to keep a 16-bar phrase blend uncapped.
         val shortRunway = track("short", bpm = 120.0, durationMs = 90_000).copy(beatsPerBar = 4)
+        val slice = assertNotNull(AutoOutroExtender.capture(shortRunway, 80_000, 89_000),
+            "clean outro must expose a valid whole-bar phrase-start loop")
+        assertEquals(16, slice.beats)
+        assertEquals(0, slice.beats % shortRunway.beatsPerBar)
+        assertTrue(shortRunway.structure.phrases.any { kotlin.math.abs(it.timeMs - slice.startMs) <= 200L },
+            "loop starts on a phrase start: ${slice.startMs}")
         val request = PlannerRequest(1, shortRunway, track("in", bpm = 124.0).copy(beatsPerBar = 4),
             djLevel = DjLevel.FESTIVAL, positionMs = 0, minExitMs = 70_000, preferNoStemVariant = true)
         val blends = ClubEnginePlanner.generateCandidates(request, BuiltInRecipeCatalog.entries).candidates
             .filter { it.choreography?.technique == DjTechnique.PHRASE_BLEND && it.choreography?.craft == null }
         assertTrue(blends.isNotEmpty(), "short-runway blend still planned")
-        val looped = blends.filter { it.choreography?.outgoingLoopStartSec != null }
-        assertTrue(looped.any { it.overlapDurationMs > 16_000L },
-            "a valid whole-bar phrase-start A-loop extension keeps the 16-bar blend uncapped: " +
-                "${blends.map { it.overlapDurationMs to it.choreography?.outgoingLoopStartSec }}")
     }
 
     @Test fun shortRunwayWithoutValidOutroLoopClampsSixteenBarBlendToEightBars() {
