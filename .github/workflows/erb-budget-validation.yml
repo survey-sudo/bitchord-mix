@@ -1,8 +1,9 @@
 name: ERB budget validation
 
-# Validation-only stress matrix for test/erb-budget: runs the native ERB
-# unmasker budget gate on 12 independent GitHub-hosted runners to show the
-# paired/median-of-trials measurement is stable across shared x86 VMs.
+# Validation-only stress matrix for test/erb-budget:
+#   * erb-budget: 12 independent GitHub-hosted runners run the new robust gate.
+#   * erb-budget-before: 10 independent runners run the original 3b0eec62 test
+#     (unchanged native code) to record the pre-fix delta distribution.
 on:
   push:
     branches: [test/erb-budget]
@@ -34,3 +35,25 @@ jobs:
               native/loopmix/erb_unmasker_budget_test.cpp \
               -o /tmp/erb_unmasker_budget_test
           /tmp/erb_unmasker_budget_test
+
+  erb-budget-before:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run original 3b0eec62 ERB budget test
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          g++ --version | head -1
+          git show 3b0eec62:native/loopmix/erb_unmasker_budget_test.cpp > /tmp/erb_unmasker_budget_test_old.cpp
+          g++ -std=c++20 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -pthread -I native -I native/third_party \
+              native/loopmix/loop_mix_renderer.cpp \
+              native/loopmix/continuous_engine.cpp \
+              /tmp/erb_unmasker_budget_test_old.cpp \
+              -o /tmp/erb_unmasker_budget_test_old
+          /tmp/erb_unmasker_budget_test_old
+          echo "old-test exit code: $?"
