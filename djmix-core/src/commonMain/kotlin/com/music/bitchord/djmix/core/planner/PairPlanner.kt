@@ -2,6 +2,7 @@ package com.music.bitchord.djmix.core.planner
 
 import com.music.bitchord.djmix.core.contracts.AnalysisLevel
 import com.music.bitchord.djmix.core.contracts.MixOutcome
+import com.music.bitchord.djmix.core.contracts.MixVerdict
 import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.contracts.TransitionPortfolio
@@ -23,15 +24,29 @@ object PairPlanner {
     internal fun tasteAdjustment(request: PlannerRequest, recipeId: String): Double =
         0.0 // R8: historical technique weights have no trusted production provenance.
 
+    /**
+     * Total planning function: every path returns exactly one [MixVerdict] tier and no
+     * null, empty plan, or exception escapes. [thermalDeferred] carries the hardware
+     * thermal gate's verdict through the same closed type.
+     */
     fun plan(
         request: PlannerRequest,
         catalog: List<RecipeCatalogEntry> = BuiltInRecipeCatalog.entries,
-    ): MixOutcome<TransitionPlanV1> {
-        val portfolio = planPortfolio(request, catalog, maxCandidates = 1)
-        return portfolio.winner?.let { MixOutcome.Ok(it) } ?: MixOutcome.Refused(
+        thermalDeferred: Boolean = false,
+    ): MixVerdict {
+        if (thermalDeferred) return MixVerdict.ThermalDeferred(detail = "thermal_deferred")
+        val portfolio = runCatching { planPortfolio(request, catalog, maxCandidates = 1) }
+            .getOrElse { error ->
+                return MixVerdict.AbstainGapless(
+                    RefusalReason.CHOREOGRAPHY_UNAVAILABLE,
+                    "planner_error:${error.javaClass.simpleName}:${error.message.orEmpty().take(120)}",
+                )
+            }
+        val winner = portfolio.winner ?: return MixVerdict.AbstainGapless(
             portfolio.refusalReason ?: RefusalReason.CHOREOGRAPHY_UNAVAILABLE,
             portfolio.refusalDetail ?: "No verified choreography",
         )
+        return if (winner.isFloor) MixVerdict.Floor(winner) else MixVerdict.Planned(winner)
     }
 
     fun planPortfolio(

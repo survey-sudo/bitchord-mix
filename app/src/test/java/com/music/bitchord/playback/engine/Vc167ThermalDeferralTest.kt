@@ -2,6 +2,10 @@ package com.music.bitchord.playback.engine
 
 import android.content.Context
 import android.os.PowerManager
+import com.music.bitchord.djmix.core.contracts.MixVerdict
+import com.music.bitchord.djmix.core.contracts.RefusalReason
+import com.music.bitchord.djmix.core.contracts.TransitionGeometry
+import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.machine.MixMachine.EngineStep
 import com.music.bitchord.playback.AutomixTelemetry
 import com.music.bitchord.playback.djmix.PairPreparer
@@ -169,6 +173,35 @@ class Vc167ThermalDeferralTest {
             EngineStep.CROSSFADE,
             nextEngineStepAfterMiss(current = EngineStep.LATER_FLOOR, tooLate = false, thermalDeferred = false),
         )
+    }
+
+    @Test
+    fun engineVerdictIsClosedAndKeepsCrossfadeAsFloorAndOnlySourceFaultAsAbstain() {
+        val floorPlan = TransitionPlanV1(
+            planId = "floor", generation = 1, outTrackId = "a", inTrackId = "b",
+            djLevel = com.music.bitchord.djmix.core.contracts.DjLevel.CLUB,
+            geometry = TransitionGeometry.STRAIGHT,
+            frozenExitMs = 60_000, frozenEntryMs = 0, swapDownbeatMs = 68_000,
+            overlapDurationMs = 8_000, barDurationMs = 2_000, recipeId = "S5", recipeName = "Simple Fade",
+            isFloor = true,
+        )
+        val plannedPlan = floorPlan.copy(planId = "planned", isFloor = false)
+        assertEquals(MixVerdict.Planned(plannedPlan), engineMixVerdict(EngineStep.UPGRADE, plannedPlan, false))
+        assertEquals(MixVerdict.Floor(floorPlan), engineMixVerdict(EngineStep.UPGRADE, floorPlan, false))
+        for (step in listOf(EngineStep.UPGRADE, EngineStep.FLOOR, EngineStep.LATER_FLOOR)) {
+            assertNull("$step is still preparing", engineMixVerdict(step, null, false))
+        }
+        val crossfade = engineMixVerdict(EngineStep.CROSSFADE, null, false)
+        assertEquals(MixVerdict.Floor(plan = null, detail = "fallback_crossfade"), crossfade)
+        assertEquals("FLOOR", crossfade?.tier)
+        val hot = engineMixVerdict(EngineStep.CROSSFADE, null, true)
+        assertEquals("THERMAL_DEFERRED", hot?.tier)
+        assertTrue(hot is MixVerdict.ThermalDeferred)
+        val gapless = engineMixVerdict(EngineStep.GAPLESS, null, false)
+        assertEquals("ABSTAIN_GAPLESS", gapless?.tier)
+        assertEquals(RefusalReason.GAPLESS_HANDOFF, (gapless as MixVerdict.AbstainGapless).reason)
+        val fault = engineMixVerdict(EngineStep.EXO_BOUNDARY, null, false)
+        assertEquals(RefusalReason.SOURCE_UNAVAILABLE, (fault as MixVerdict.AbstainGapless).reason)
     }
 
     @Test

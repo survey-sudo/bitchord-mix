@@ -5,6 +5,7 @@ import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.DjLevel
 import com.music.bitchord.djmix.core.contracts.DjTechnique
 import com.music.bitchord.djmix.core.contracts.MixOutcome
+import com.music.bitchord.djmix.core.contracts.MixVerdict
 import com.music.bitchord.djmix.core.contracts.PhraseBoundaryV3
 import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.contracts.SectionType
@@ -33,14 +34,16 @@ class GridlessTrackVerdictTest {
         val gridlessWithFade = track("out", 0.0, shortFade(), gridless = true).copy(analysisLevel = AnalysisLevel.NONE)
         val gridded = track("in", 120.0, FLAT)
         val outgoingNone = request(gridlessWithFade, gridded)
-        assertEquals(RefusalReason.WAITING_ON_ANALYSIS, assertIs<MixOutcome.Refused>(PairPlanner.plan(outgoingNone)).reason)
+        val outgoingVerdict = requireAbstainVerdict(PairPlanner.plan(outgoingNone))
+        assertEquals(RefusalReason.WAITING_ON_ANALYSIS, outgoingVerdict.reason)
+        assertEquals("ABSTAIN_GAPLESS", outgoingVerdict.tier)
         assertEquals(RefusalReason.WAITING_ON_ANALYSIS, assertIs<MixOutcome.Refused>(PairPlanner.planFloor(outgoingNone, anchor())).reason)
         assertEquals(RefusalReason.WAITING_ON_ANALYSIS, assertIs<MixOutcome.Refused>(PairPlanner.planLastResortMusicalExit(outgoingNone)).reason)
         assertEquals(RefusalReason.WAITING_ON_ANALYSIS,
             ClubEnginePlanner.generateCandidates(outgoingNone, BuiltInRecipeCatalog.entries).refusalReason)
 
         val incomingNone = request(track("out", 120.0, FLAT), gridlessWithFade.copy(trackId = "in"))
-        assertEquals(RefusalReason.WAITING_ON_ANALYSIS, assertIs<MixOutcome.Refused>(PairPlanner.plan(incomingNone)).reason)
+        assertEquals(RefusalReason.WAITING_ON_ANALYSIS, requireAbstainVerdict(PairPlanner.plan(incomingNone)).reason)
         assertEquals(RefusalReason.WAITING_ON_ANALYSIS, assertIs<MixOutcome.Refused>(PairPlanner.planFloor(incomingNone, anchor())).reason)
         assertEquals(RefusalReason.WAITING_ON_ANALYSIS, assertIs<MixOutcome.Refused>(PairPlanner.planLastResortMusicalExit(incomingNone)).reason)
     }
@@ -49,7 +52,9 @@ class GridlessTrackVerdictTest {
         val out = track("out", 0.0, FLAT, gridless = true)
         val incoming = track("in", 120.0, FLAT)
         val req = request(out, incoming)
-        val plan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.plan(req)).value
+        val verdict = assertIs<MixVerdict.Floor>(PairPlanner.plan(req))
+        assertEquals("FLOOR", verdict.tier)
+        val plan = assertNotNull(verdict.plan)
         assertGridlessCrossfade(plan, req, out, incoming)
         val lastResort = assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.planLastResortMusicalExit(req)).value
         assertGridlessCrossfade(lastResort, req, out, incoming)
@@ -67,7 +72,7 @@ class GridlessTrackVerdictTest {
         val out = track("out", 120.0, FLAT)
         val incoming = track("in", 0.0, FLAT, gridless = true)
         val req = request(out, incoming)
-        val plan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.plan(req)).value
+        val plan = requirePlanVerdict(PairPlanner.plan(req))
         assertGridlessCrossfade(plan, req, out, incoming)
         val lastResort = assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.planLastResortMusicalExit(req)).value
         assertGridlessCrossfade(lastResort, req, out, incoming)
@@ -77,9 +82,29 @@ class GridlessTrackVerdictTest {
         val out = track("out", 0.0, FLAT, gridless = true)
         val incoming = track("in", 120.0, FLAT)
         val late = request(out, incoming).copy(positionMs = 218_000L)
-        val refusal = assertIs<MixOutcome.Refused>(PairPlanner.plan(late))
+        val refusal = requireAbstainVerdict(PairPlanner.plan(late))
         assertEquals(RefusalReason.LOW_GRID_CONFIDENCE, refusal.reason)
         assertEquals("no_usable_beat_grid", refusal.detail)
+        assertEquals("ABSTAIN_GAPLESS", refusal.tier)
+    }
+
+    @Test fun creativePairReturnsPlannedTier() {
+        val out = track("out", 120.0, FLAT)
+        val incoming = track("in", 120.0, FLAT)
+        val verdict = assertIs<MixVerdict.Planned>(PairPlanner.plan(request(out, incoming)))
+        assertEquals("PLANNED", verdict.tier)
+        assertFalse(verdict.plan.isFloor)
+    }
+
+    @Test fun thermalDeferredIsTypedAndSkipsPlanning() {
+        val out = track("out", 120.0, FLAT)
+        val incoming = track("in", 120.0, FLAT)
+        val verdict = assertIs<MixVerdict.ThermalDeferred>(
+            PairPlanner.plan(request(out, incoming), thermalDeferred = true),
+        )
+        assertEquals("THERMAL_DEFERRED", verdict.tier)
+        assertEquals(RefusalReason.THERMAL_THROTTLED, verdict.reason)
+        assertEquals("thermal_deferred", verdict.detail)
     }
 
     private fun assertGridlessCrossfade(
@@ -121,7 +146,8 @@ class GridlessTrackVerdictTest {
         val out = track("out", 0.0, shortFade(), gridless = true)
         val incoming = track("in", 120.0, FLAT)
         val req = request(out, incoming)
-        val plan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.plan(req)).value
+        val verdict = assertIs<MixVerdict.Floor>(PairPlanner.plan(req))
+        val plan = assertNotNull(verdict.plan)
         assertTrue(plan.isFloor)
         assertTrue(plan.requiredStems.isEmpty())
         assertTrue(plan.hasNoStemVariant)

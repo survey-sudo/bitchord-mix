@@ -3,7 +3,7 @@ package com.music.bitchord.djmix.core.planner
 import com.music.bitchord.djmix.core.contracts.AnalysisLevel
 import com.music.bitchord.djmix.core.contracts.DjLevel
 import com.music.bitchord.djmix.core.contracts.DropEventV3
-import com.music.bitchord.djmix.core.contracts.MixOutcome
+import com.music.bitchord.djmix.core.contracts.MixVerdict
 import com.music.bitchord.djmix.core.contracts.PhraseBoundaryV3
 import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.contracts.SectionType
@@ -88,8 +88,7 @@ class PocketPairPlannerTest {
         )
 
         // With stems available at CLUB, carve the clashing melody instead of transposing it.
-        val stemmedPlan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(
-            PairPlanner.plan(
+        val stemmedPlan = requirePlanVerdict(PairPlanner.plan(
                 PlannerRequest(
                     generation = 1L,
                     outTrack = outTrack,
@@ -98,15 +97,13 @@ class PocketPairPlannerTest {
                     positionMs = 0L,
                     preferNoStemVariant = false,
                 ),
-            ),
-        ).value
+            ))
         assertTrue(stemmedPlan.choreography?.melodySwap == true)
         assertEquals(0, stemmedPlan.outgoingPitchSemitones)
         assertEquals(0, stemmedPlan.incomingPitchSemitones)
 
         // Quiet energy still uses the unified engine: solve the clash without hard echo-out.
-        val noStemSubtle = assertIs<MixOutcome.Ok<TransitionPlanV1>>(
-            PairPlanner.plan(
+        val noStemSubtle = requirePlanVerdict(PairPlanner.plan(
                 PlannerRequest(
                     generation = 2L,
                     outTrack = outTrack,
@@ -115,16 +112,14 @@ class PocketPairPlannerTest {
                     positionMs = 0L,
                     preferNoStemVariant = true,
                 ),
-            ),
-        ).value
+            ))
         assertTrue(noStemSubtle.choreography?.melodySwap == true)
         assertEquals(0, noStemSubtle.outgoingPitchSemitones)
         assertEquals(0, noStemSubtle.incomingPitchSemitones)
         assertTrue(noStemSubtle.recipeId != "S4")
 
         // Without stems at CLUB, the existing filter carve handles the same clash.
-        val noStemClub = assertIs<MixOutcome.Ok<TransitionPlanV1>>(
-            PairPlanner.plan(
+        val noStemClub = requirePlanVerdict(PairPlanner.plan(
                 PlannerRequest(
                     generation = 3L,
                     outTrack = outTrack,
@@ -133,8 +128,7 @@ class PocketPairPlannerTest {
                     positionMs = 0L,
                     preferNoStemVariant = true,
                 ),
-            ),
-        ).value
+            ))
         assertTrue(noStemClub.choreography?.melodySwap == true, "Club must swap its clashing melody")
         assertEquals(0, noStemClub.outgoingPitchSemitones)
         assertEquals(0, noStemClub.incomingPitchSemitones)
@@ -275,13 +269,12 @@ class PocketPairPlannerTest {
             ),
             listOf(BuiltInRecipeCatalog.S5),
         )
-        val clubFloor = assertIs<MixOutcome.Ok<TransitionPlanV1>>(plainFadeClub).value
+        val clubFloor = requirePlanVerdict(plainFadeClub)
         assertTrue(clubFloor.isFloor && !clubFloor.isLastResort)
         assertTrue(clubFloor.requiredStems.isEmpty())
 
         // The energy dial changes ranking, not the legality of the prepared floor.
-        val quietFloor = assertIs<MixOutcome.Ok<TransitionPlanV1>>(
-            PairPlanner.plan(
+        val quietFloor = requirePlanVerdict(PairPlanner.plan(
                 PlannerRequest(
                     generation = 10L,
                     outTrack = outTrack,
@@ -291,13 +284,11 @@ class PocketPairPlannerTest {
                     preferNoStemVariant = true,
                 ),
                 listOf(BuiltInRecipeCatalog.S5),
-            ),
-        ).value
+            ))
         assertTrue(quietFloor.isFloor && !quietFloor.isLastResort)
 
         // Quiet energy uses the same qualified musical entry policy as higher energy.
-        val subtlePlan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(
-            PairPlanner.plan(
+        val subtlePlan = requirePlanVerdict(PairPlanner.plan(
                 PlannerRequest(
                     generation = 11L,
                     outTrack = outTrack,
@@ -307,14 +298,12 @@ class PocketPairPlannerTest {
                     preferNoStemVariant = true,
                 ),
                 listOf(BuiltInRecipeCatalog.S1),
-            ),
-        ).value
+            ))
         assertTrue(TrackSignalOps.entryAllowed(inTrack, subtlePlan.frozenEntryMs, false))
         assertTrue(subtlePlan.frozenEntryMs <= 24_000L)
 
         // High-synergy CLUB transition (vocal-pocket + energy match + spotlight Pre-Chorus) earns the skip past Verse 1.
-        val clubSynergyPlan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(
-            PairPlanner.plan(
+        val clubSynergyPlan = requirePlanVerdict(PairPlanner.plan(
                 PlannerRequest(
                     generation = 12L,
                     outTrack = outTrack,
@@ -324,8 +313,7 @@ class PocketPairPlannerTest {
                     preferNoStemVariant = true,
                 ),
                 listOf(BuiltInRecipeCatalog.S2),
-            ),
-        ).value
+            ))
         assertTrue(TrackSignalOps.entryAllowed(inTrack, clubSynergyPlan.frozenEntryMs, false, DjLevel.CLUB))
         assertTrue(clubSynergyPlan.frozenEntryMs <= 24_000L)
     }
@@ -402,13 +390,20 @@ class PocketPairPlannerTest {
             listOf(BuiltInRecipeCatalog.C7),
             BuiltInRecipeCatalog.entries,
         )) {
-            when (val outcome = PairPlanner.plan(request, catalog)) {
-                is MixOutcome.Ok -> assertTrue(
-                    outcome.value.frozenExitMs >= hardFloor,
-                    "frozenExitMs=${outcome.value.frozenExitMs} < 0.62*safeOutEnd=$hardFloor (${outcome.value.recipeId})",
+            when (val verdict = PairPlanner.plan(request, catalog)) {
+                is MixVerdict.Planned -> assertTrue(
+                    verdict.plan.frozenExitMs >= hardFloor,
+                    "frozenExitMs=${verdict.plan.frozenExitMs} < 0.62*safeOutEnd=$hardFloor (${verdict.plan.recipeId})",
                 )
-                is MixOutcome.Refused -> Unit
-                is MixOutcome.Failed -> throw AssertionError("Unexpected failure: ${outcome.message}")
+                is MixVerdict.Floor -> {
+                    val plan = verdict.plan
+                    if (plan != null) assertTrue(
+                        plan.frozenExitMs >= hardFloor,
+                        "frozenExitMs=${plan.frozenExitMs} < 0.62*safeOutEnd=$hardFloor (${plan.recipeId})",
+                    )
+                }
+                is MixVerdict.AbstainGapless -> Unit
+                is MixVerdict.ThermalDeferred -> throw AssertionError("Unexpected thermal deferral: ${verdict.detail}")
             }
         }
     }
@@ -504,7 +499,7 @@ class PocketPairPlannerTest {
             PlacementEvaluator.evaluate(request, cleanBlendCand, BuiltInRecipeCatalog.S1, 0.0, camelot),
         )
 
-        val plan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.plan(request)).value
+        val plan = requirePlanVerdict(PairPlanner.plan(request))
         assertEquals(null, com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard.modeRefusal(
             DjLevel.FESTIVAL, plan.recipeId))
         assertTrue(requireNotNull(plan.acousticVerification).qualityScore in 0.0..1.0)

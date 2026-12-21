@@ -86,6 +86,14 @@ object AuditionPlanDriver {
         is MixOutcome.Failed -> error("$operation failed ${result.kind}: ${result.message}")
     }
 
+    internal fun requirePlan(verdict: MixVerdict, operation: String): TransitionPlanV1 = when (verdict) {
+        is MixVerdict.Planned -> verdict.plan
+        is MixVerdict.Floor -> verdict.plan
+            ?: error("$operation floor has no plan: ${verdict.detail}")
+        is MixVerdict.AbstainGapless -> error("$operation abstained ${verdict.reason}: ${verdict.detail}")
+        is MixVerdict.ThermalDeferred -> error("$operation thermally deferred ${verdict.reason}: ${verdict.detail}")
+    }
+
     private fun export(options: Map<String, String>, output: PrintStream) {
         val known = setOf("out-analysis", "in-analysis", "out-pcm", "in-pcm", "out", "out-plan", "out-meta", "out-stems", "in-stems",
             "sample-rate", "style", "recipe", "seed", "position-ms", "taste-weights", "frozen-plan", "frozen-script", "plan-only", "assume-stems", "require-stems", "model-dir", "scnet-model",
@@ -144,11 +152,18 @@ object AuditionPlanDriver {
             tasteWeights = options["taste-weights"]?.let { auditionJson.decodeFromString<Map<String, Double>>(File(it).readText()) } ?: emptyMap(),
         )
         var plan = frozen ?: run {
-            val primary = PairPlanner.plan(planRequest, catalog)
-            if (primary is MixOutcome.Refused && recipe == null && !requireStems) {
-                requireOk(PairPlanner.planLastResortMusicalExit(planRequest), "planner last-resort")
-            } else {
-                requireOk(primary, if (requireStems) "planner for ${recipe?.id ?: "AUTO"}" else "planner")
+            when (val primary = PairPlanner.plan(planRequest, catalog)) {
+                is MixVerdict.Planned -> primary.plan
+                is MixVerdict.Floor -> primary.plan
+                    ?: error("planner floor has no plan: ${primary.detail}")
+                is MixVerdict.AbstainGapless ->
+                    if (recipe == null && !requireStems) {
+                        requireOk(PairPlanner.planLastResortMusicalExit(planRequest), "planner last-resort")
+                    } else {
+                        requirePlan(primary, if (requireStems) "planner for ${recipe?.id ?: "AUTO"}" else "planner")
+                    }
+                is MixVerdict.ThermalDeferred ->
+                    requirePlan(primary, if (requireStems) "planner for ${recipe?.id ?: "AUTO"}" else "planner")
             }
         }
         require(plan.outTrackId == out.analysis.trackId && plan.inTrackId == inn.analysis.trackId && plan.mixEnergy == energy &&

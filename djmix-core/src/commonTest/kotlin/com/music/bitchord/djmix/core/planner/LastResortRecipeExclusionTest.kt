@@ -106,7 +106,7 @@ class LastResortRecipeExclusionTest {
             val request = lastResortRequest(level, setOf("C2"))
             val plan = requireOk(PairPlanner.planLastResortMusicalExit(request))
             assertTrue(plan.isFloor)
-            assertTrue(requireOk(PairPlanner.plan(request)).planId != plan.planId)
+            assertTrue(requirePlanVerdict(PairPlanner.plan(request)).planId != plan.planId)
             assertTrue(plan.recipeId != "C2" && !plan.isLastResort)
             assertEquals(null, ForbiddenFxGuard.modeRefusal(level, plan.recipeId))
         }

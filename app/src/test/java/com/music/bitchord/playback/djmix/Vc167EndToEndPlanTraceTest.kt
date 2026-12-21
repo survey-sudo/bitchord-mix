@@ -4,7 +4,7 @@ import android.app.Application
 import android.os.PowerManager
 import com.music.bitchord.djmix.core.contracts.AnalysisLevel
 import com.music.bitchord.djmix.core.contracts.DjLevel
-import com.music.bitchord.djmix.core.contracts.MixOutcome
+import com.music.bitchord.djmix.core.contracts.MixVerdict
 import com.music.bitchord.djmix.core.contracts.PhraseBoundaryV3
 import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.contracts.SectionType
@@ -219,8 +219,12 @@ class Vc167EndToEndPlanTraceTest {
         for (id in ids) assertNull("PhraseMaps must be evicted for $id", PhraseMaps.get(id))
     }
 
-    private fun requireOkPlan(outcome: MixOutcome<TransitionPlanV1>): TransitionPlanV1 =
-        (outcome as? MixOutcome.Ok<TransitionPlanV1>)?.value ?: error("Expected MixOutcome.Ok, got $outcome")
+    private fun requireOkPlan(verdict: MixVerdict): TransitionPlanV1 = when (verdict) {
+        is MixVerdict.Planned -> verdict.plan
+        is MixVerdict.Floor -> verdict.plan ?: error("Floor has no plan: ${verdict.detail}")
+        is MixVerdict.AbstainGapless -> error("Expected a plan, abstained ${verdict.reason}: ${verdict.detail}")
+        is MixVerdict.ThermalDeferred -> error("Expected a plan, thermally deferred ${verdict.reason}: ${verdict.detail}")
+    }
 
     private fun partialHeadOutgoing(id: String) = TrackAnalysisV3(
         trackId = id,
@@ -553,8 +557,8 @@ class Vc167EndToEndPlanTraceTest {
                 positionMs = 0L,
             ),
         )
-        assertTrue("Discarded analysis must return Refused, got $refused", refused is MixOutcome.Refused)
-        assertEquals(RefusalReason.WAITING_ON_ANALYSIS, (refused as MixOutcome.Refused).reason)
+        assertTrue("Discarded analysis must return AbstainGapless, got $refused", refused is MixVerdict.AbstainGapless)
+        assertEquals(RefusalReason.WAITING_ON_ANALYSIS, (refused as MixVerdict.AbstainGapless).reason)
     }
 
     @Test

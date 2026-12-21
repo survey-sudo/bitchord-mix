@@ -2,7 +2,7 @@ package com.music.bitchord.playback.djmix
 
 import com.music.bitchord.djmix.core.contracts.AnalysisLevel
 import com.music.bitchord.djmix.core.contracts.DjLevel
-import com.music.bitchord.djmix.core.contracts.MixOutcome
+import com.music.bitchord.djmix.core.contracts.MixVerdict
 import com.music.bitchord.djmix.core.contracts.PhraseBoundaryV3
 import com.music.bitchord.djmix.core.contracts.SectionType
 import com.music.bitchord.djmix.core.contracts.SongStructureV3
@@ -362,9 +362,13 @@ class TasteModelDeterminismTest {
             outGenus = "DANCE", inGenus = "DANCE",
         )
         fun choose(): TransitionPlanV1 {
-            val outcome = PairPlanner.plan(request.copy(tasteWeights = model.plannerWeights()))
-            return (outcome as? MixOutcome.Ok<TransitionPlanV1>)?.value
-                ?: error("Expected a qualified built-in recipe, got $outcome")
+            val verdict = PairPlanner.plan(request.copy(tasteWeights = model.plannerWeights()))
+            return when (verdict) {
+                is MixVerdict.Planned -> verdict.plan
+                is MixVerdict.Floor -> verdict.plan ?: error("Floor has no plan: ${verdict.detail}")
+                is MixVerdict.AbstainGapless -> error("Expected a qualified built-in recipe, abstained ${verdict.reason}")
+                is MixVerdict.ThermalDeferred -> error("Expected a qualified built-in recipe, thermally deferred")
+            }
         }
         val baseline = choose()
         repeat(3) { model.applySignal(TasteSignal.ExplicitThumbsDown, baseline.recipeId) }
@@ -420,7 +424,7 @@ class TasteModelDeterminismTest {
         // Unified choreography uses canonical recipe identities. Keep the real catalog and
         // optionally isolate one recipe when checking that taste cannot change its geometry.
         val catalog = BuiltInRecipeCatalog.entries.filter { onlyRecipe == null || it.id == onlyRecipe }
-        val outcome = PairPlanner.plan(
+        val verdict = PairPlanner.plan(
             PlannerRequest(
                 generation = 1L,
                 outTrack = track("out"),
@@ -433,8 +437,12 @@ class TasteModelDeterminismTest {
             ),
             catalog,
         )
-        return (outcome as? MixOutcome.Ok<TransitionPlanV1>)?.value
-            ?: error("Expected a qualified transition, got $outcome")
+        return when (verdict) {
+            is MixVerdict.Planned -> verdict.plan
+            is MixVerdict.Floor -> verdict.plan ?: error("Floor has no plan: ${verdict.detail}")
+            is MixVerdict.AbstainGapless -> error("Expected a qualified transition, abstained ${verdict.reason}: ${verdict.detail}")
+            is MixVerdict.ThermalDeferred -> error("Expected a qualified transition, thermally deferred ${verdict.reason}: ${verdict.detail}")
+        }
     }
 
     private fun track(id: String): TrackAnalysisV3 = TrackAnalysisV3(

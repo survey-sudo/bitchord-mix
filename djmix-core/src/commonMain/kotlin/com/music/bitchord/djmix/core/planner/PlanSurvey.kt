@@ -1,5 +1,7 @@
 package com.music.bitchord.djmix.core.planner
 
+import com.music.bitchord.djmix.core.contracts.MixVerdict
+import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.planner.maestro.MaestroJointRanker
 
 /** Diagnostic view of one pair's planning: every admitted candidate with its score parts. Host tools only. */
@@ -15,13 +17,20 @@ object PlanSurvey {
         val overlapMs: Long,
     )
 
-    data class Result(val rows: List<Row>, val generated: Int, val refusal: String?, val evaluatedPlacements: Int = 0)
+    data class Result(
+        val rows: List<Row>,
+        val generated: Int,
+        val refusal: String?,
+        val evaluatedPlacements: Int = 0,
+        val verdict: MixVerdict,
+    )
 
     fun explain(request: PlannerRequest, catalog: List<RecipeCatalogEntry> = BuiltInRecipeCatalog.entries): Result {
         val trace = PlanTrace()
         val stats = ClubEnginePlanner.SearchStats()
         val generated = ClubEnginePlanner.generateCandidates(request, catalog, trace, stats)
-        val rows = MaestroJointRanker.scored(request, generated.candidates, trace).map { (plan, score) ->
+        val scored = MaestroJointRanker.scored(request, generated.candidates, trace)
+        val rows = scored.map { (plan, score) ->
             val move = plan.choreography
             val strike = (plan.swapDownbeatMs - plan.frozenExitMs).toDouble()
             val finish = if (move?.nativeDrop == true) plan.outgoingRhythmAt(strike) else
@@ -55,6 +64,15 @@ object PlanSurvey {
                 else -> detail
             }
         } else null
-        return Result(rows, generated.candidates.size, refusal, stats.evaluatedPlacements)
+        val top = scored.firstOrNull()?.first
+        val verdict = when {
+            top == null -> MixVerdict.AbstainGapless(
+                generated.refusalReason ?: RefusalReason.CHOREOGRAPHY_UNAVAILABLE,
+                generated.refusalDetail ?: trace.detail(request),
+            )
+            top.isFloor -> MixVerdict.Floor(top)
+            else -> MixVerdict.Planned(top)
+        }
+        return Result(rows, generated.candidates.size, refusal, stats.evaluatedPlacements, verdict)
     }
 }

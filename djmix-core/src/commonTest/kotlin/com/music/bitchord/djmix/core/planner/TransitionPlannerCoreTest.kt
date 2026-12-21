@@ -9,6 +9,7 @@ import com.music.bitchord.djmix.core.contracts.DjTechnique
 import com.music.bitchord.djmix.core.contracts.EnvelopeKind
 import com.music.bitchord.djmix.core.contracts.EnvelopeLane
 import com.music.bitchord.djmix.core.contracts.MixOutcome
+import com.music.bitchord.djmix.core.contracts.MixVerdict
 import com.music.bitchord.djmix.core.contracts.PhraseBoundaryV3
 import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.contracts.ScriptFxParams
@@ -64,8 +65,12 @@ class TransitionPlannerCoreTest {
         )
     }
 
+    private fun requireOk(verdict: MixVerdict): TransitionPlanV1 = requirePlanVerdict(verdict)
+
     private fun requireOk(outcome: MixOutcome<TransitionPlanV1>): TransitionPlanV1 =
         (outcome as? MixOutcome.Ok<TransitionPlanV1>)?.value ?: error("Expected Ok, got $outcome")
+
+    private fun requireRefused(verdict: MixVerdict): RefusalReason = requireAbstainVerdict(verdict).reason
 
     private fun requireRefused(outcome: MixOutcome<TransitionPlanV1>): RefusalReason =
         (outcome as? MixOutcome.Refused)?.reason ?: error("Expected Refused, got $outcome")
@@ -306,13 +311,17 @@ class TransitionPlannerCoreTest {
         )
 
         // And the planner never freezes such an exit either.
-        when (val plan = PairPlanner.plan(request)) {
-            is MixOutcome.Ok -> assertTrue(
-                plan.value.outgoingAt(plan.value.approachMs) >= finishedFrom,
-                "clean-tempo early exit ${plan.value.frozenExitMs}ms must not precede finished material ${finishedFrom}ms",
+        when (val verdict = PairPlanner.plan(request)) {
+            is MixVerdict.Planned -> assertTrue(
+                verdict.plan.outgoingAt(verdict.plan.approachMs) >= finishedFrom,
+                "clean-tempo early exit ${verdict.plan.frozenExitMs}ms must not precede finished material ${finishedFrom}ms",
             )
-            is MixOutcome.Refused -> Unit // refusing is acceptable; an early exit is not
-            is MixOutcome.Failed -> throw AssertionError("unexpected failure: ${plan.message}")
+            is MixVerdict.Floor -> assertTrue(
+                (verdict.plan?.outgoingAt(verdict.plan.approachMs) ?: finishedFrom) >= finishedFrom,
+                "clean-tempo early floor exit must not precede finished material ${finishedFrom}ms",
+            )
+            is MixVerdict.AbstainGapless -> Unit // abstaining is acceptable; an early exit is not
+            is MixVerdict.ThermalDeferred -> throw AssertionError("unexpected thermal deferral: ${verdict.detail}")
         }
     }
 

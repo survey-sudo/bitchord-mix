@@ -7,6 +7,7 @@ import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.DjLevel
 import com.music.bitchord.djmix.core.contracts.FxCapability
 import com.music.bitchord.djmix.core.contracts.MixOutcome
+import com.music.bitchord.djmix.core.contracts.MixVerdict
 import com.music.bitchord.djmix.core.contracts.PhraseBoundaryV3
 import com.music.bitchord.djmix.core.contracts.RecipeFxType
 import com.music.bitchord.djmix.core.contracts.RecipeV2
@@ -142,7 +143,7 @@ class RecipeCoverageAndVarietyTest {
                 generation = 1L, outTrack = track("out", bpm = 100.0), inTrack = track("in", bpm = 115.0),
                 djLevel = DjLevel.FESTIVAL, positionMs = 0L, transitionsSinceLastAbrupt = 8,
             )
-            assertTrue("${recipe.id} must be refused", PairPlanner.plan(base, catalog) is MixOutcome.Refused)
+            assertTrue("${recipe.id} must be refused", PairPlanner.plan(base, catalog) is MixVerdict.AbstainGapless)
         }
     }
 
@@ -181,9 +182,11 @@ class RecipeCoverageAndVarietyTest {
         }
     }
 
-    private fun requirePlan(outcome: MixOutcome<TransitionPlanV1>): TransitionPlanV1 = when (outcome) {
-        is MixOutcome.Ok -> outcome.value
-        else -> error("Expected a plan, got $outcome")
+    private fun requirePlan(verdict: MixVerdict): TransitionPlanV1 = when (verdict) {
+        is MixVerdict.Planned -> verdict.plan
+        is MixVerdict.Floor -> verdict.plan ?: error("Floor has no plan: ${verdict.detail}")
+        is MixVerdict.AbstainGapless -> error("Expected a plan, abstained ${verdict.reason}: ${verdict.detail}")
+        is MixVerdict.ThermalDeferred -> error("Expected a plan, thermally deferred ${verdict.reason}: ${verdict.detail}")
     }
 
     private fun track(id: String, bpm: Double = 120.0): TrackAnalysisV3 {

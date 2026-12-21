@@ -187,8 +187,7 @@ class MultiTrackSessionContinuityTest {
         val whole = track("a", 124.0)
         // Every fourth bar of the second half lost one beat to the detector; the song itself never moves.
         val holes = track("a", 124.0, beats = whole.beatsMs.filterIndexed { index, ms -> ms < 110_000L || index % 16 != 7 })
-        fun plan(out: TrackAnalysisV3) = assertIs<MixOutcome.Ok<TransitionPlanV1>>(
-            PairPlanner.plan(PlannerRequest(1, out, incoming, djLevel = DjLevel.CLUB, positionMs = 20_000))).value
+        fun plan(out: TrackAnalysisV3) = requirePlanVerdict(PairPlanner.plan(PlannerRequest(1, out, incoming, djLevel = DjLevel.CLUB, positionMs = 20_000)))
         val expected = plan(whole)
         val actual = plan(holes)
         // Without this the test would also pass on two equally short fades.
@@ -223,7 +222,7 @@ class MultiTrackSessionContinuityTest {
             val request = PlannerRequest(i + 1L, out, incoming, djLevel = DjLevel.CLUB,
                 positionMs = maxOf(20_000L, floorMs), previousHandoff = handoff, recentTechniques = recent)
             val outcome = PairPlanner.plan(request)
-            val plan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(outcome, "transition $i (${out.trackId} -> ${incoming.trackId}): $outcome").value
+            val plan = requirePlanVerdict(outcome, "transition $i (${out.trackId} -> ${incoming.trackId}): $outcome")
             val label = "transition $i (${out.trackId} -> ${incoming.trackId})"
 
             assertEquals(out.trackId, plan.outTrackId, label)

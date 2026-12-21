@@ -133,6 +133,12 @@ enum class RefusalReason {
 
     /** Choreography script compilation failed or produced no valid script. */
     CHOREOGRAPHY_UNAVAILABLE,
+
+    /** The engine has no native tape/fade path and must stay on the Exo boundary. */
+    SOURCE_UNAVAILABLE,
+
+    /** A genuinely gapless pair (album order, repeat-one, or no room for a fade). */
+    GAPLESS_HANDOFF,
 }
 
 /** Error category for [MixOutcome.Failed] and [MixEvent.RendererError]. */

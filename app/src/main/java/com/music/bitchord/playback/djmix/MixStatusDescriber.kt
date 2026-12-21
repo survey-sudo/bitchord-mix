@@ -25,7 +25,8 @@ import com.music.bitchord.playback.TransitionFilters
 import com.music.bitchord.playback.TransitionFilterProcessor
 import com.music.bitchord.playback.loopmix.LoopMixSession
 import com.music.bitchord.playback.smart.LoopMix
-import com.music.bitchord.djmix.core.machine.MixMachine.EngineStep
+import com.music.bitchord.djmix.core.contracts.MixVerdict
+import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.machine.MixState
 import com.music.bitchord.djmix.core.machine.usesNoStemVariant
 import com.music.bitchord.djmix.core.contracts.MixUiPhase
@@ -514,7 +515,6 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
             return "${bpm.roundToInt()} BPM$key, $grid ${"%.2f".format(Locale.ROOT, confidence)}$refining"
         }
         val prep = player.prepState()
-        val step = player.stepName()
         val thisAnalysis = host.analysisFor(item)
         val nextAnalysis = next?.let { host.analysisFor(it) }
         val thisState = host.stateOf(item, thisAnalysis)
@@ -526,9 +526,18 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
         val analysisUnmeasured = thisState == TrackAnalysisState.WAITING || thisState == TrackAnalysisState.ANALYSING ||
             nextState == TrackAnalysisState.WAITING || nextState == TrackAnalysisState.ANALYSING ||
             !thisAnalysis.isUsable || nextAnalysis?.isUsable != true
-        val crossfadeChosen = step == EngineStep.CROSSFADE.name
-        val gapChosen = step == EngineStep.GAPLESS.name
-        val exoBoundary = step == EngineStep.EXO_BOUNDARY.name
+        // One exhaustive mapping from the engine's closed verdict to the three waiting labels:
+        // a real crossfade (Floor, or heat-deferred) is named, gapless is only true continuity,
+        // and "No mix" is reserved for an EXO_BOUNDARY source fault.
+        val (crossfadeChosen, gapChosen, exoBoundary) = when (val verdict = player.verdict()) {
+            null -> Triple(false, false, false)
+            is MixVerdict.Planned -> Triple(false, false, false)
+            is MixVerdict.Floor -> Triple(true, false, false)
+            is MixVerdict.AbstainGapless ->
+                if (verdict.reason == RefusalReason.SOURCE_UNAVAILABLE) Triple(false, false, true)
+                else Triple(false, true, false)
+            is MixVerdict.ThermalDeferred -> Triple(true, false, false)
+        }
         val thisLabel = label(item, true)
         val nextLabel = label(next, false)
         val headline = when {

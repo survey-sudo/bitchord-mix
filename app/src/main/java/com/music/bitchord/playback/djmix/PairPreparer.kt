@@ -16,6 +16,7 @@ import com.music.bitchord.djmix.core.contracts.AnalysisLevel
 import com.music.bitchord.djmix.core.contracts.DjLevel as CoreDjLevel
 import com.music.bitchord.djmix.core.contracts.FailureKind
 import com.music.bitchord.djmix.core.contracts.MixOutcome
+import com.music.bitchord.djmix.core.contracts.MixVerdict
 import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.contracts.RecipeV2
 import com.music.bitchord.djmix.core.contracts.RenderGeometryV1
@@ -1108,7 +1109,11 @@ class PairPreparer(
                     upcomingTracks = request.upcomingTracks,
                 ),
             )
-            if (probe !is MixOutcome.Ok) return false
+            when (probe) {
+                is MixVerdict.Planned, is MixVerdict.Floor -> Unit
+                is MixVerdict.AbstainGapless -> return false
+                is MixVerdict.ThermalDeferred -> return false
+            }
         } else if (excluded == null) {
             return false
         }
@@ -1974,13 +1979,18 @@ class PairPreparer(
         val inV3 = toV3ForPlanner(request.inTrack.id, into, PhraseMaps.get(request.inTrack.id), inMap, request.inTrack.durationSec)
         // Pure placement probe: use the existing planner's legal exit/entry, with no renderer,
         // publication or generation change. Auto's value is then frozen for the real portfolio.
-        val probe = (PairPlanner.plan(PlannerRequest(
+        val probe = when (val verdict = PairPlanner.plan(PlannerRequest(
             generation = gen, outTrack = outV3, inTrack = inV3,
             djLevel = com.music.bitchord.djmix.core.contracts.DjLevel.CLUB, mixEnergy = 50,
             positionMs = (request.positionSec * 1000.0).roundToLong(), minExitMs = request.minExitMs,
             preferNoStemVariant = true,
             excludedRecipeIds = request.excludedRecipeIds + request.excludedRecipes.map { it.code },
-        )) as? MixOutcome.Ok)?.value
+        ))) {
+            is MixVerdict.Planned -> verdict.plan
+            is MixVerdict.Floor -> verdict.plan
+            is MixVerdict.AbstainGapless -> null
+            is MixVerdict.ThermalDeferred -> null
+        }
         val exitSec = probe?.frozenExitMs?.div(1000.0)
             ?: out.mixOutTime.takeIf { it.isFinite() && it > 0.0 }
             ?: out.outroStartTime.takeIf { it.isFinite() && it > 0.0 }
@@ -2484,7 +2494,12 @@ class PairPreparer(
             ),
         )
         val oldV1 = cur.transitionPlanV1
-        val refinedV1 = (refinedOutcome as? MixOutcome.Ok)?.value
+        val refinedV1 = when (val verdict = refinedOutcome) {
+            is MixVerdict.Planned -> verdict.plan
+            is MixVerdict.Floor -> verdict.plan
+            is MixVerdict.AbstainGapless -> null
+            is MixVerdict.ThermalDeferred -> null
+        }
         val barMs = (oldV1?.barDurationMs ?: refinedV1?.barDurationMs ?: (barSeconds(outA.bpm, 0.5) * 1000.0).roundToLong())
             .coerceAtLeast(500L)
         val oldExitMs = oldV1?.frozenExitMs ?: (cur.plannedWindowStartSec * 1000.0).roundToLong()
@@ -2579,13 +2594,18 @@ class PairPreparer(
         if (released || generation.get() != gen || request.energyMode != MixEnergyMode.AUTO) return null
         val outV3 = toV3ForPlanner(request.outTrack.id, out, PhraseMaps.get(request.outTrack.id), outMap, request.outTrack.durationSec)
         val inV3 = toV3ForPlanner(request.inTrack.id, into, PhraseMaps.get(request.inTrack.id), inMap, request.inTrack.durationSec)
-        val probe = (PairPlanner.plan(PlannerRequest(
+        val probe = when (val verdict = PairPlanner.plan(PlannerRequest(
             generation = gen, outTrack = outV3, inTrack = inV3,
             djLevel = com.music.bitchord.djmix.core.contracts.DjLevel.CLUB, mixEnergy = 50,
             positionMs = (request.positionSec * 1000.0).roundToLong(), minExitMs = request.minExitMs,
             preferNoStemVariant = true,
             excludedRecipeIds = request.excludedRecipeIds + request.excludedRecipes.map { it.code },
-        )) as? MixOutcome.Ok)?.value
+        ))) {
+            is MixVerdict.Planned -> verdict.plan
+            is MixVerdict.Floor -> verdict.plan
+            is MixVerdict.AbstainGapless -> null
+            is MixVerdict.ThermalDeferred -> null
+        }
         val exitSec = probe?.frozenExitMs?.div(1000.0)
             ?: out.mixOutTime.takeIf { it.isFinite() && it > 0.0 }
             ?: out.outroStartTime.takeIf { it.isFinite() && it > 0.0 }

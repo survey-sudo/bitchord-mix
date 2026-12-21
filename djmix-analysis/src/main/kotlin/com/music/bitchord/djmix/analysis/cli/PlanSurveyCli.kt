@@ -48,6 +48,8 @@ object PlanSurveyCli {
                 // A song the analyser could not read is a verdict (the app plays it gapless), not a tool fault.
                 if (verifier == null && listOf(outId, inId).any { !File(dir, "$it.json").isFile })
                     return@runCatching JsonObject(mapOf("out" to JsonPrimitive(outId), "in" to JsonPrimitive(inId),
+                        "verdict" to JsonPrimitive(com.music.bitchord.djmix.core.contracts.MixVerdict.AbstainGapless(
+                            RefusalReason.WAITING_ON_ANALYSIS, "analysis_missing").tier),
                         "refusal" to JsonPrimitive(RefusalReason.WAITING_ON_ANALYSIS.name), "rows" to JsonArray(emptyList())))
                 val out = load(outId)
                 val inn = load(inId)
@@ -60,6 +62,7 @@ object PlanSurveyCli {
                 val result = PlanSurvey.explain(request)
                 JsonObject(mapOf(
                     "out" to JsonPrimitive(outId), "in" to JsonPrimitive(inId),
+                    "verdict" to JsonPrimitive(result.verdict.tier),
                     "outBpm" to JsonPrimitive(out.bpm), "inBpm" to JsonPrimitive(inn.bpm),
                     "generated" to JsonPrimitive(result.generated),
                     "evaluatedPlacements" to JsonPrimitive(result.evaluatedPlacements),

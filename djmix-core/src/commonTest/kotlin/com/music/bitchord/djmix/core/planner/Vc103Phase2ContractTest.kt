@@ -58,8 +58,7 @@ class Vc103Phase2ContractTest {
     }
 
     private fun plan(level: DjLevel, outBpm: Double, inBpm: Double, grid: Float = 0.90f): TransitionPlanV1 =
-        assertIs<MixOutcome.Ok<TransitionPlanV1>>(
-            PairPlanner.plan(
+        requirePlanVerdict(PairPlanner.plan(
                 PlannerRequest(
                     generation = 1L,
                     outTrack = track("out-$level", outBpm, grid),
@@ -68,8 +67,7 @@ class Vc103Phase2ContractTest {
                     positionMs = 0L,
                     preferNoStemVariant = true,
                 ),
-            ),
-        ).value
+            ))
 
     @Test
     fun beatmatchableClubAndFestivalPairsNeverPickS5OrUnbeatmatchedC2() {
@@ -139,7 +137,7 @@ class Vc103Phase2ContractTest {
             positionMs = 0L,
             preferNoStemVariant = true,
         )
-        val chosen = assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.plan(request)).value
+        val chosen = requirePlanVerdict(PairPlanner.plan(request))
         assertTrue(
             chosen.frozenEntryMs >= inBars(4),
             "high-energy outgoing must skip the mellow 0..${inBars(6)}ms intro, got entry ${chosen.frozenEntryMs}ms (${chosen.recipeId})",
@@ -183,14 +181,12 @@ class Vc103Phase2ContractTest {
                 StructureSectionV3(140_000L, 180_000L, type = SectionType.OUTRO, energy = 0.70f),
             ),
         )
-        val chosen = assertIs<MixOutcome.Ok<TransitionPlanV1>>(
-            PairPlanner.plan(
+        val chosen = requirePlanVerdict(PairPlanner.plan(
                 PlannerRequest(
                     generation = 1L, outTrack = out, inTrack = inn, djLevel = DjLevel.FESTIVAL,
                     positionMs = 0L, preferNoStemVariant = true,
                 ),
-            ),
-        ).value
+            ))
         // vc162: B may start in its quiet intro, but it must take over on the groove, while A still carries
         // the music. What stays forbidden is B being in charge of the mix during the quiet opening.
         val takeoverMs = chosen.incomingAt((chosen.swapDownbeatMs - chosen.frozenExitMs).toDouble()).toLong()
@@ -274,15 +270,13 @@ class Vc103Phase2ContractTest {
                     StructureSectionV3(160_000L, 180_000L, type = SectionType.OUTRO, energy = 0.65f),
                 ),
             ).copy(keyCamelot = inKey, keyConfidence = 0.10f, vocalPresence50fps = inVocals)
-            val chosen = assertIs<MixOutcome.Ok<TransitionPlanV1>>(
-                PairPlanner.plan(
+            val chosen = requirePlanVerdict(PairPlanner.plan(
                     PlannerRequest(
                         generation = 1L, outTrack = out, inTrack = inn, djLevel = DjLevel.CLUB,
                         positionMs = 0L, preferNoStemVariant = true,
                     ),
                     catalog,
-                ),
-            ).value
+                ))
             assertTrue(!chosen.isLastResort, "$id must not fall back to last resort")
             assertEquals(
                 true, BuiltInRecipeCatalog.byId(chosen.recipeId)?.requiresBeatMatch,
