@@ -12,7 +12,7 @@ name: GHA Gate Craft Accept Fixes (branch-only)
 
 on:
   push:
-    branches: [test/gha-gate-craft-accept-fixes]
+    branches: [test/gha-gate-craft-accept-fixes-2]
   workflow_dispatch:
 
 permissions:
@@ -270,7 +270,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: gate-craft-accept-fixes-results
+          name: gate-craft-accept-fixes-2-results
           retention-days: 30
           path: |
             out/strict.json
