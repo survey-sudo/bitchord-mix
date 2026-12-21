@@ -91,8 +91,11 @@ class AnchoredPhrasePlacementTest {
         assertFalse(ClubEnginePlanner.seededQuietHolds(quietSlice, 90_000, 130_000, loop, bar),
             "quiet loop slice repeats under the quiet B lead")
         val quietTail = track { if (it == 102) .1f else .7f }
-        assertFalse(ClubEnginePlanner.seededQuietHolds(quietTail, 90_000, 103_000, loop, bar),
+        assertFalse(ClubEnginePlanner.seededQuietHolds(quietTail, 90_000, 103_000, loop, bar,
+            loopReleasePlayedMs = 102_000),
             "post-loop tail range before the strike must also hold")
+        assertTrue(ClubEnginePlanner.seededQuietHolds(quietTail, 90_000, 103_000, loop, bar),
+            "while the loop is still active at the strike, the post-loop range never plays")
         assertTrue(ClubEnginePlanner.seededQuietHolds(loud, 90_000, 129_000, loop, bar))
     }
 }
