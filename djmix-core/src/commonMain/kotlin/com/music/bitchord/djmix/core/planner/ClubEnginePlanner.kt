@@ -1514,11 +1514,17 @@ internal object ClubEnginePlanner {
             (move.nativeDrop && move.technique == DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE)
         val hook = move.technique == DjTechnique.HOOK_INTERPOLATION_TEASE
         val dropsAll = context.incomingArrivals.filter { it in baseInFloor until inEnd }.distinct().sorted()
+        // Payoff-gated moves search B's actual verified drops (>= the real-drop threshold),
+        // strongest first; every other arrival cue below must still pass the same entry,
+        // vocal, groove and fit-limit checks as before.
+        val payoffGated = move.technique in ForbiddenFxGuard.PAYOFF_GATED_TECHNIQUES
+        val payoffDrops = if (payoffGated) ForbiddenFxGuard.realDrops(incoming) else emptyList()
         val hasGrooveSplit = !relaxedAdmission && candidateGroove != null && out.energyCurve.isNotEmpty()
         val defaultDrops = if (!relaxedAdmission && candidateGroove != null && !hasGrooveSplit) {
             dropsAll.filter { it >= candidateGroove }
         } else dropsAll
-        if ((needsArrival && defaultDrops.isEmpty()) || (hook && openingTeaser == null)) return null
+        if ((needsArrival && defaultDrops.isEmpty()) || (hook && openingTeaser == null) ||
+            (payoffGated && payoffDrops.isEmpty())) return null
         val phraseBlend = move.technique == DjTechnique.PHRASE_BLEND
         val maxBars = if (phraseBlend || move.technique in setOf(DjTechnique.STAGGERED_STEM_SHUFFLE,
                 DjTechnique.LOOP_EXTEND_RIDE, DjTechnique.INSTRUMENTAL_BED, DjTechnique.GROOVE_TRADE)) 16 else 8
@@ -1566,7 +1572,7 @@ internal object ClubEnginePlanner {
             } else null
             val baseTeaser = if (bars >= 4 && !move.nativeDrop && needsArrival) {
                 val arrivalFloor = if (candidateGroove != null && !hasGrooveSplit) maxOf(baseInFloor, candidateGroove) else baseInFloor
-                val arrivalDrops = dropsAll.filter { it >= arrivalFloor }
+                val arrivalDrops = (if (payoffGated) payoffDrops.map { it.first } else dropsAll).filter { it >= arrivalFloor }
                 val runOn = ((maxOf(active - tail, (16 * beat).roundToLong()) - (16 * beat).roundToLong()) * move.incomingRate).roundToLong()
                 arrivalDrops.asSequence().mapNotNull { drop ->
                     val candidates = AutoIntroTeaser.beforeLandingCandidates(incoming, openingFloor, drop - runOn)
@@ -1673,7 +1679,7 @@ internal object ClubEnginePlanner {
                             incoming.beatsMs.any { abs(it - cue) <= 40L } }
                 }
                 val inFloor = maxOf(baseInFloor, effectiveGroove ?: 0L)
-                val dropCues = dropsAll.mapNotNull { drop ->
+                val dropCues = (if (payoffGated) payoffDrops.map { it.first } else dropsAll).mapNotNull { drop ->
                     val rawCue = drop - strikeInAdvance
                     val cue = if (move.nativeDrop) rawCue else snapToBeatGrid(incoming, rawCue, incomingNativeBeat)
                     val quietPreroll = !relaxedAdmission && effectiveGroove != null && cue < effectiveGroove &&
@@ -2014,6 +2020,10 @@ internal object ClubEnginePlanner {
                     (report.metrics["energyDipLu"] ?: 0.0) >= 24.0
                 if ((!relaxedAdmission && report.verdict == AcousticVerdict.FAILED) || catastrophic) continue
             }
+            // Backstop for teaser/loop detours: a payoff-gated move whose frozen landing
+            // is not on a real B drop is not placed at this length; keep searching.
+            if (payoffGated && ForbiddenFxGuard.payoffScore(incoming,
+                    ForbiddenFxGuard.planLandingMs(request, placed)) < ForbiddenFxGuard.REAL_DROP_MIN_SCORE) continue
             return placed
         }
         return if (duringBlend) legacyPlacement() else null
