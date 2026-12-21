@@ -41,7 +41,11 @@ object NativeTrackDsp : StructureAnalyzer.FrameProvider, PerBeatFeatures.PcmBack
         val bassChroma: List<List<Float>>,
         val shortTermLufs: List<Float>,
         val loudP90: Float?,
-        /** CraftFeatureExtractor's exact spectral frames over this PCM; null on the Kotlin fallback path. */
+        /**
+         * CraftFeatureExtractor's exact spectral frames over this PCM; null on the Kotlin
+         * fallback path and whenever [craftFramesEligible] is false (no whole-track Craft
+         * consumer can use them, so the separate native FFT pass is skipped).
+         */
         val craftFrames: CraftFeatureExtractor.BandFrames? = null,
     )
 
@@ -108,7 +112,30 @@ object NativeTrackDsp : StructureAnalyzer.FrameProvider, PerBeatFeatures.PcmBack
             chroma.size.toLong() != beats.size.toLong() * width ||
             bassChroma.size.toLong() != beats.size.toLong() * width) return null
         return Perception(snapped.asList(), downs.asList(), bass.asList(), chroma.asList().chunked(width),
-            bassChroma.asList().chunked(width), lufs.asList(), p90, craftFrames(pcm, rate))
+            bassChroma.asList().chunked(width), lufs.asList(), p90,
+            if (craftFramesEligible(pcm.size, rate, meter, contiguous, downs.asList())) craftFrames(pcm, rate) else null)
+    }
+
+    /**
+     * Whether any whole-track Craft consumer can use precomputed frames for this perception:
+     * the [CraftFeatureExtractor.extract] gates (4/4, rate, length, bar count/tempo) plus the
+     * pipelines' whole-track precondition ([contiguous]: phone non-windowed grids and host
+     * full-file grids are the only CraftMeasure callers). The native pass is a separate FFT
+     * (Tukey, stride = frame size), never the perception FFTs, so ineligible tracks skip it
+     * entirely. The grid judged here is the native snapped grid; [measure] steadying shifts
+     * downbeats by at most a tenth of a beat and preserves their count, so a razor-edge flip
+     * only falls back to the extractor's identical Kotlin pass, never changes its output.
+     */
+    internal fun craftFramesEligible(
+        pcmSize: Int, rate: Int, meter: Int, contiguous: Boolean, downbeatsMs: List<Long>,
+    ): Boolean {
+        if (!contiguous || meter != 4 || rate < 8_000 || pcmSize < rate * 8) return false
+        val pcmEndMs = pcmSize * 1000L / rate
+        val downs = downbeatsMs.filter { it in 0 until pcmEndMs }.distinct().sorted()
+        if (downs.size < CraftFeatureExtractor.MIN_BARS) return false
+        val medianBar = downs.zipWithNext { a, b -> b - a }.sorted().let { it[it.size / 2] }
+        if (medianBar < 600L) return false
+        return downs.count { it + medianBar * 6 / 10 <= pcmEndMs } >= CraftFeatureExtractor.MIN_BARS
     }
 
     /**
