@@ -105,6 +105,28 @@ class StemMissLifecycleTest {
         }
     }
 
+    @Test fun stemReadinessRefusalIsLoggedPerCandidateAndDeckAndDeduped() {
+        Rig().use { r ->
+            r.run()
+            val originalId = requireNotNull(r.original.transitionPlanV1).planId
+            assertEquals(listOf(originalId to false), r.readinessChecked)
+            fun logged() = r.events.filter { it.first == "mix.stems.readiness" }.map { it.second }
+                .filter { it["planId"] == originalId }
+            val refusal = logged().single()
+            assertEquals(7L, refusal["generation"])
+            assertEquals(originalId, refusal["planId"])
+            assertEquals("out:lookup_null", refusal["reason"])
+            assertNotNull(refusal["outWindow"])
+            // The rig probed the same candidate twice; the refusal is logged once.
+            assertEquals(1, logged().size)
+        }
+        Rig(cacheExact = true).use { r ->
+            r.run()
+            val originalId = requireNotNull(r.original.transitionPlanV1).planId
+            assertTrue(r.events.none { it.first == "mix.stems.readiness" && it.second["planId"] == originalId })
+        }
+    }
+
     @Test fun duplicatePlacementStillAdvancesToTheDryPass() {
         Rig(rerank = Rerank.DUPLICATE).use { r ->
             r.run()
@@ -157,6 +179,7 @@ class StemMissLifecycleTest {
         val decoded = mutableMapOf<String, LoopRegion>()
         val events = mutableListOf<Pair<String, Map<String, Any?>>>()
         val cacheQueries = mutableListOf<Pair<Triple<String, Double, Int>, Set<com.music.bitchord.playback.smart.StemKind>>>()
+        val readinessChecked = mutableListOf<Pair<String?, Boolean>>()
         var separations = 0
         var decodeCalls = 0
         private var position = 10.0
@@ -181,6 +204,11 @@ class StemMissLifecycleTest {
                 return stemPlan(input, "forced-stem-move").also {
                     original = it
                     if (cacheExact) assertTrue(input.exactStemInputs?.invoke(it) == true)
+                    else {
+                        val exact = input.exactStemInputs
+                        readinessChecked += it.transitionPlanV1?.planId to (exact?.invoke(it) == true)
+                        exact?.invoke(it) // second probe: the refusal must be deduped
+                    }
                 }
             }
             // The re-rank. Which technique a ranker likes today is not under test: only how the lifecycle reacts.

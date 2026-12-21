@@ -49,11 +49,22 @@ internal class EngineStemTarget private constructor(
     else MixMachine.fullUpgradeDeadlineMs(dry, replacement ?: dry.copy(frozenExitMs = exitMs))
 
     /** Plan IDs do not encode renderer variants. Require actual attachments and the same clocks. */
-    fun accepts(plan: TransitionPlanV1): Boolean =
-        plan.generation == dry.generation && plan.outTrackId == dry.outTrackId && plan.inTrackId == dry.inTrackId &&
-            plan.recipeId == recipeId && plan.frozenExitMs == exitMs && plan.frozenEntryMs == entryMs &&
-            plan.overlapDurationMs == overlapMs && plan.requiredStems.isNotEmpty() &&
-            plan.attachedStems?.containsAll(plan.requiredStems) == true &&
-            (!samePlan || (plan.planId == dry.planId && plan.requiredStems == dry.requiredStems &&
-                plan.swapDownbeatMs == dry.swapDownbeatMs && plan.tempoKnots == dry.tempoKnots))
+    fun accepts(plan: TransitionPlanV1): Boolean = refusalReason(plan) == null
+
+    /** First [accepts] condition [plan] fails, or null when it accepts. Telemetry only. */
+    fun refusalReason(plan: TransitionPlanV1): String? = when {
+        plan.generation != dry.generation -> "generation"
+        plan.outTrackId != dry.outTrackId || plan.inTrackId != dry.inTrackId -> "pair"
+        plan.recipeId != recipeId -> "recipe"
+        plan.frozenExitMs != exitMs -> "exit"
+        plan.frozenEntryMs != entryMs -> "entry"
+        plan.overlapDurationMs != overlapMs -> "overlap"
+        plan.requiredStems.isEmpty() -> "no_required_stems"
+        plan.attachedStems?.containsAll(plan.requiredStems) != true -> "not_attached"
+        samePlan && plan.planId != dry.planId -> "plan_id"
+        samePlan && plan.requiredStems != dry.requiredStems -> "required_stems"
+        samePlan && plan.swapDownbeatMs != dry.swapDownbeatMs -> "swap_downbeat"
+        samePlan && plan.tempoKnots != dry.tempoKnots -> "tempo_knots"
+        else -> null
+    }
 }

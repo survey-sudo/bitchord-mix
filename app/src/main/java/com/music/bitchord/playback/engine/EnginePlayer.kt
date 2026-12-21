@@ -1360,14 +1360,30 @@ internal class EnginePlayer(
      * working dry renderer installed while the ordinary exact-cache planner and verifier run. */
     private fun tryStemUpgrade(request: PrepRequest, dry: TransitionPlanV1, hint: EngineStemTarget,
         frozen: PreparedPair?, a: Tape, b: Tape, out: EngineOutput, origin: Long, prior: TerminalHandoffState?) {
-        if (request.preferNoStemVariant || !analyzer.stemsEnabled()) return
-        val prep = controller.enginePreparer() ?: return
         val gen = dry.generation
+        fun missed(reason: String, detail: String = "") {
+            if (generation == gen) log("STEM_UPGRADE_MISSED",
+                "reason=$reason $detail recipe=${hint.recipeId} exit=${hint.exitMs} cue=${hint.entryMs}")
+        }
+        if (request.preferNoStemVariant || !analyzer.stemsEnabled()) {
+            missed("stems_disabled", "preferNoStem=${request.preferNoStemVariant}")
+            return
+        }
+        val prep = controller.enginePreparer() ?: run { missed("no_preparer"); return }
         val outToken = activeToken
         val inToken = incomingToken
         val cutoff = hint.deadlineMs()
         fun expired() = generation != gen || committed || out.source / 48 >= cutoff
-        if (expired()) return
+        fun expiryReason() = when {
+            generation != gen -> "superseded"
+            committed -> "committed"
+            out.source / 48 >= cutoff -> "deadline"
+            else -> null
+        }
+        if (expired()) {
+            missed(expiryReason() ?: "expired", "posMs=${out.source / 48} cutoffMs=$cutoff")
+            return
+        }
         log("STEM_TARGET", "recipe=${hint.recipeId} exit=${hint.exitMs} cue=${hint.entryMs} samePlan=${hint.samePlan} " +
             "decks=${hint.requiredStemDecks.joinToString(",")}")
         scope.launch {
@@ -1381,39 +1397,95 @@ internal class EnginePlayer(
                     analyzer.prepareEngineStems(a, b, outgoing, incoming) { !expired() }
                     true
                 }
-                if (!targeted) return@launch
-                if (expired() || !armed || anchor !== dry || !analyzer.stemsEnabled()) return@launch
+                if (!targeted) {
+                    missed("targeted_windows_unavailable", "samePlan=${hint.samePlan}")
+                    return@launch
+                }
+                if (expired() || !armed || anchor !== dry || !analyzer.stemsEnabled()) {
+                    missed(expiryReason() ?: when {
+                        !armed -> "not_armed"
+                        anchor !== dry -> "anchor_changed"
+                        else -> "stems_disabled"
+                    }, "posMs=${out.source / 48} cutoffMs=$cutoff")
+                    return@launch
+                }
                 val live = controller.engineRequest(this@EnginePlayer)?.copy(machineGeneration = gen, sampleRate = 48000)
-                    ?: return@launch
-                if (live.copy(positionSec = request.positionSec) != request) return@launch
+                    ?: run { missed("no_live_request"); return@launch }
+                if (live.copy(positionSec = request.positionSec) != request) {
+                    missed("request_changed", "livePos=${live.positionSec} reqPos=${request.positionSec}")
+                    return@launch
+                }
                 withContext(Dispatchers.Default) {
                     var built: PreparedPair? = null
                     val session = if (frozen != null) prep.engineStemSession(frozen, ::expired) { built = it }
                         else prep.engineSession(live, a, b, prior, EngineStep.UPGRADE, null, {},
                             aborted = ::expired, ready = { built = it })
-                    if (session == null) return@withContext
+                    if (session == null) {
+                        missed(expiryReason() ?: "no_upgrade_session", "posMs=${out.source / 48} cutoffMs=$cutoff")
+                        return@withContext
+                    }
                     try {
-                        val pair = built ?: return@withContext
-                        val plan = pair.transitionPlanV1 ?: return@withContext
-                        if (pair.preparedSessionNoStem || !hint.accepts(plan) ||
-                            !session.attachedRenderStems.containsAll(plan.requiredStems)) return@withContext
+                        val pair = built ?: run {
+                            missed(expiryReason() ?: "no_built_pair", "posMs=${out.source / 48} cutoffMs=$cutoff")
+                            return@withContext
+                        }
+                        val plan = pair.transitionPlanV1 ?: run {
+                            missed(expiryReason() ?: "no_transition_plan", "posMs=${out.source / 48} cutoffMs=$cutoff")
+                            return@withContext
+                        }
+                        if (pair.preparedSessionNoStem) {
+                            missed("prepared_session_no_stem", "plan=${plan.planId} recipe=${plan.recipeId}")
+                            return@withContext
+                        }
+                        hint.refusalReason(plan)?.let { refusal ->
+                            missed("accepts_refused", "refusal=$refusal plan=${plan.planId} " +
+                                "planRecipe=${plan.recipeId} planExit=${plan.frozenExitMs} " +
+                                "planEntry=${plan.frozenEntryMs} planOverlap=${plan.overlapDurationMs}")
+                            return@withContext
+                        }
+                        if (!session.attachedRenderStems.containsAll(plan.requiredStems)) {
+                            missed("render_stems_not_attached",
+                                "plan=${plan.planId} missing=${plan.requiredStems - session.attachedRenderStems}")
+                            return@withContext
+                        }
                         val deadline = hint.deadlineMs(plan)
                         withContext(Dispatchers.Main.immediate) publish@{
                             if (expired() || !armed || anchor !== dry || !analyzer.stemsEnabled() ||
                                 controller.engineRequest(this@EnginePlayer)?.copy(machineGeneration = gen,
-                                    sampleRate = 48000, positionSec = request.positionSec) != request) return@publish
+                                    sampleRate = 48000, positionSec = request.positionSec) != request) {
+                                missed(expiryReason() ?: when {
+                                    !armed -> "not_armed"
+                                    anchor !== dry -> "anchor_changed"
+                                    !analyzer.stemsEnabled() -> "stems_disabled"
+                                    else -> "request_changed"
+                                }, "posMs=${out.source / 48} cutoffMs=$cutoff deadlineMs=$deadline")
+                                return@publish
+                            }
                             // Install the receipt before submitting: the render thread may acknowledge
                             // the swap before the control coroutine resumes. Never withdraw the dry slot.
                             pendingStemMix = pair
+                            var submitRefusal = ""
                             val sent = withContext(serial) submit@{
                                 if (expired() || out.source / 48 >= deadline || !matchesAnalysis(a) || !matchesAnalysis(b) ||
-                                    b.needsCanonicalRestage(analyzer::hasCanonicalTapeSource)) return@submit false
+                                    b.needsCanonicalRestage(analyzer::hasCanonicalTapeSource)) {
+                                    submitRefusal = when {
+                                        expiryReason() != null -> expiryReason()!!
+                                        out.source / 48 >= deadline -> "deadline"
+                                        !matchesAnalysis(a) -> "analysis_a_changed"
+                                        !matchesAnalysis(b) -> "analysis_b_changed"
+                                        else -> "canonical_restage_needed"
+                                    } + " posMs=${out.source / 48} deadlineMs=$deadline"
+                                    return@submit false
+                                }
                                 val renderer = session.renderer.takeForEngine()
                                 renderer != 0L && NativeEngine.arm(out.handle, renderer, plan.planId, gen, origin,
                                     session.handoverMixSec, session.handoverTrack, a.path, b.path, loudness(a.id), loudness(b.id),
                                     outToken, inToken)
                             }
-                            if (!sent && pendingStemMix === pair) pendingStemMix = null
+                            if (!sent) {
+                                missed("submit_refused", submitRefusal.ifEmpty { "arm_refused" } + " plan=${plan.planId}")
+                                if (pendingStemMix === pair) pendingStemMix = null
+                            }
                         }
                     } finally { session.close() }
                 }
