@@ -7,12 +7,6 @@ import android.os.PowerManager
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import kotlin.math.roundToLong
 
-/** Main-thread-owned playback identity/position snapshot for background stem admission. */
-internal data class PlaybackStemSnapshot(
-    val trackId: String?,
-    val positionMs: Long?,
-)
-
 /**
  * Craft 7 windowed-stem eligibility (Craft spec Harmonic Fit / Ordered Build Step 7).
  *
