@@ -90,11 +90,16 @@ class AnchoredPhrasePlacementTest {
         val quietSlice = track { if (it in 100..101) .1f else .7f }
         assertFalse(ClubEnginePlanner.seededQuietHolds(quietSlice, 90_000, 130_000, loop, bar),
             "quiet loop slice repeats under the quiet B lead")
-        val quietTail = track { if (it == 102) .1f else .7f }
+        // meanEnergyInWindow includes its end bucket, so the released-tail fixture
+        // quiets buckets 102 and 103 (the played tail range [102000, 103000] spans
+        // both), while the still-active-loop fixture keeps bucket 102 loud and
+        // quiets only 103, which never plays before the strike.
+        val quietTail = track { if (it in 102..103) .1f else .7f }
         assertFalse(ClubEnginePlanner.seededQuietHolds(quietTail, 90_000, 103_000, loop, bar,
             loopReleasePlayedMs = 102_000),
             "post-loop tail range before the strike must also hold")
-        assertTrue(ClubEnginePlanner.seededQuietHolds(quietTail, 90_000, 103_000, loop, bar),
+        val quietAfterStrike = track { if (it == 103) .1f else .7f }
+        assertTrue(ClubEnginePlanner.seededQuietHolds(quietAfterStrike, 90_000, 103_000, loop, bar),
             "while the loop is still active at the strike, the post-loop range never plays")
         assertTrue(ClubEnginePlanner.seededQuietHolds(loud, 90_000, 129_000, loop, bar))
     }
