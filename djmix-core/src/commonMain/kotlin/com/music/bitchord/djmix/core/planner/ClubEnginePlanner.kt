@@ -1411,8 +1411,6 @@ internal object ClubEnginePlanner {
         sectionHandover: Boolean = false,
         landOnArrival: Boolean = false,
         landOnSections: Boolean = false,
-        forcedBars: Int? = null,
-        onlyStart: Long? = null,
     ): TransitionPlanV1? {
         // A pivot may hand us an already frozen blend. Reconstruct its legacy
         // seed from the track tempos; dividing its endpoint rates would square
@@ -1526,7 +1524,6 @@ internal object ClubEnginePlanner {
                 DjTechnique.LOOP_EXTEND_RIDE, DjTechnique.INSTRUMENTAL_BED, DjTechnique.GROOVE_TRADE)) 16 else 8
         val longest = if (openingTeaser != null && move.nativeDrop) minOf(maxBars, 8) else maxBars
         val lengths = when {
-            forcedBars != null -> listOf(forcedBars)
             sectionHandover -> if (compact) listOf(2, 1) else listOf(4, 2)
             extendLoops -> listOf(longest, 8).distinct()
             else -> listOf(longest, 8, 4).distinct() + if (compact) listOf(2, 1) else emptyList()
@@ -1769,8 +1766,7 @@ internal object ClubEnginePlanner {
             val target = if (extendLoops) naturalTarget
                 else minOf(naturalTarget, (outEnd - leadAndActive).coerceAtLeast(minimum.toDouble()))
             val phraseStarts = startsAt(outPhraseMarks).sortedBy { abs(it - target) }
-            val allStarts = if (onlyStart != null) listOf(onlyStart)
-            else if (landOnSections) TrackSignalOps.sectionEnds(out)
+            val allStarts = if (landOnSections) TrackSignalOps.sectionEnds(out)
                 .filter { it >= minimum && !spent(out, it) }.sortedBy { abs(it - out.durationMs * .86) }
                 .map { snapToBeatGrid(out, (it - sourceBeforeStrike).roundToLong(), outBeatMs) }.distinct()
             else (preferredStarts + if (pairedArrival) emptyList() else
@@ -1780,7 +1776,6 @@ internal object ClubEnginePlanner {
             var body: QuantizedLoopSlice? = null
             var autoOutro: QuantizedLoopSlice? = null
             var loopReleaseMixMs: Double? = null
-            var clampedPlan: TransitionPlanV1? = null
             var chosenCue = -1L
             var chosenEnergetic = true
             var chosenRunwayEnd = outEnd
@@ -1854,27 +1849,11 @@ internal object ClubEnginePlanner {
                 val outroEarliest = if (extendLoops) maxOf(afterApproach, outEnd - 60_000L) else afterApproach
                 val outroLatest = minOf(runwayEnd, maxOf(afterApproach + outBar, (start + leadAndActive).roundToLong()))
                 // A whole-bar phrase-start A-loop extension is the good form and stays uncapped.
-                // Only when the runway is short and no such valid loop exists would a longer blend
-                // have to fake one; clamp that placement to 8 bars at the same phrase-aligned exit.
+                // When the runway is short and no such valid loop exists, the 16-bar placement fails
+                // its fit check and the normal lengths loop falls back to the 8-bar placement.
                 autoOutro = if ((needsLoop || extendLoops) && !pairedArrival && outroEarliest < outroLatest) {
                     AutoOutroExtender.capture(out, outroEarliest, outroLatest)?.takeIf { validOutroLoop(out, it) }
                 } else null
-                // Clamp only at a phrase-aligned exit; non-phrase starts keep their existing
-                // shorter-bar search so a good shorter blend is never displaced.
-                val forcedBlendLoop = needsLoop && phraseBlend && !extendLoops && bars > 8 &&
-                    autoOutro == null && start in phraseStarts
-                if (forcedBlendLoop) {
-                    val clamped = place(request, recipe, requestedMove, context, rejected, compact, gates,
-                        blendClock, extendLoops = false, relaxedAdmission = relaxedAdmission, budget = budget,
-                        sectionHandover = sectionHandover, landOnArrival = landOnArrival,
-                        landOnSections = landOnSections, forcedBars = ForbiddenFxGuard.SHORT_RUNWAY_BLEND_BARS,
-                        onlyStart = start)
-                    if (clamped != null) {
-                        clampedPlan = clamped
-                        return@firstOrNull true
-                    }
-                    return@firstOrNull false
-                }
                 loopReleaseMixMs = autoOutro?.let { slice ->
                     val startMix = (approach + (slice.startMs - start - lead) / move.outgoingRate)
                         .coerceAtLeast(approach.toDouble())
@@ -1897,7 +1876,6 @@ internal object ClubEnginePlanner {
                     true
                 } else false
             } ?: continue
-            clampedPlan?.let { return it }
 
             var extTeaser: QuantizedLoopSlice? = baseTeaser
             var extTeaserReleaseMixMs: Double? = null
