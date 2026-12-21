@@ -62,7 +62,7 @@ class Craft8SessionSimulationTest {
         club.plans.forEachIndexed { index, plan ->
             val firstIn = 100_000L
             val takeover = 200_000L
-            if (index in setOf(4, 8, 12, 16)) {
+            if (index == 4) {
                 val signal = TransitionTasteAttribution.skip(
                     firstIn, takeover, takeover + 48_000L,
                     outgoingPositionMs = 100_000L, outgoingDurationMs = 200_000L,
