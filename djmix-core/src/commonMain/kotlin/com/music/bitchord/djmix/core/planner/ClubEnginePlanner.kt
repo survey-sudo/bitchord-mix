@@ -1933,8 +1933,12 @@ internal object ClubEnginePlanner {
                 val fits = loopFits || acousticEnd <= (if (compact) outEnd else runwayEnd + fitTol)
                 // Seeded quiet entries: A must remain audible over the whole played span
                 // to the strike, loop wraps included (see seededQuietHolds).
+                val seededReleasePlayed = if (loopFits) loopReleaseMixMs?.let { rel ->
+                    (start + approach * (1 + move.outgoingRate) / 2 + (rel - approach) * move.outgoingRate).roundToLong()
+                } else null
                 if (seededQuiet && !seededQuietHolds(out, (start + lead).roundToLong(),
-                        (start + sourceBeforeStrike).roundToLong(), if (loopFits) autoOutro else null, outBar)) {
+                        (start + sourceBeforeStrike).roundToLong(), if (loopFits) autoOutro else null, outBar,
+                        seededReleasePlayed)) {
                     gates.cue++; return@firstOrNull false
                 }
                 if (!(protected || compact)) gates.phrase++ else if (!fits) gates.fit++
@@ -2358,12 +2362,13 @@ internal object ClubEnginePlanner {
     /** A carries B's quiet run-up only if none of its two-bar windows drops away before the landing. */
     /**
      * A-audibility over the full played span of a seeded quiet entry, loop wraps
-     * included: the pre-loop segment, the loop slice itself (repeated), and the
-     * post-loop tail range the strike can fall into. Each segment must hold the
-     * same per-window energy floor as [holdsUntilLanding]; empty segments pass.
+     * included: the pre-loop segment, the loop slice itself (repeated), and — only
+     * when the loop actually releases before the strike — the post-loop source
+     * range played after that release. Each played segment must hold the same
+     * per-window energy floor as [holdsUntilLanding]; empty segments pass.
      */
     internal fun seededQuietHolds(out: TrackAnalysisV3, fromMs: Long, strikePlayedMs: Long,
-        loop: QuantizedLoopSlice?, barMs: Long): Boolean {
+        loop: QuantizedLoopSlice?, barMs: Long, loopReleasePlayedMs: Long? = null): Boolean {
         if (loop == null || loop.endMs <= loop.startMs) {
             return holdsUntilLanding(out, fromMs, strikePlayedMs, barMs)
         }
@@ -2371,9 +2376,9 @@ internal object ClubEnginePlanner {
         if (preEnd > fromMs && !holdsUntilLanding(out, fromMs, preEnd, barMs)) return false
         if (strikePlayedMs <= loop.startMs) return true
         if (!holdsUntilLanding(out, loop.startMs, loop.endMs, barMs)) return false
-        val length = loop.endMs - loop.startMs
-        val tailPlayed = (strikePlayedMs - loop.startMs) % length
-        return tailPlayed == 0L || holdsUntilLanding(out, loop.endMs, loop.endMs + tailPlayed, barMs)
+        val releasePlayed = loopReleasePlayedMs ?: return true
+        if (releasePlayed >= strikePlayedMs) return true
+        return holdsUntilLanding(out, loop.endMs, loop.endMs + (strikePlayedMs - releasePlayed), barMs)
     }
 
     private fun holdsUntilLanding(track: TrackAnalysisV3, fromMs: Long, landingMs: Long, barMs: Long): Boolean {
