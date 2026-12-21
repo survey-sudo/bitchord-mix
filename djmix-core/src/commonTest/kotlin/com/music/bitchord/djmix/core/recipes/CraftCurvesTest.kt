@@ -186,7 +186,7 @@ class CraftCurvesTest {
         assertEquals(3, lead.size)
         assertTrue(lead.all { it.deck == DeckTarget.IN && it.timesSec.first() == 0.0 && it.values.last() == 1f })
         // Craft 7: drums alone own bars 0..7.5; B's tonal stems open linearly across 7.5..8.25.
-        // The ramp spans 1.5 beats, so its midpoint is strike - 0.5*beat (bar 7.875), not strike - beat.
+        // The ramp spans 3 beats (strike-2b .. strike+b), so its midpoint is strike - 0.5*beat (bar 7.875), not strike - beat.
         val strike = wetCurves.strike
         val beat = wetCurves.beat
         for (lane in lead) {
