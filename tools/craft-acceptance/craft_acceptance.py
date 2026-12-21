@@ -1,0 +1,1089 @@
+#!/usr/bin/env python3
+"""Repeatable host acceptance checks for Craft steps 1, 2, 3, 5 and 6.
+
+Runs on cursor-pc against the real host CLI (`djmix-analysis`) and native renderer.
+Real-corpus checks use the existing ~/gate/data WAV + an-craft analyses; controlled
+clash/loop/drop fixtures are synthesized deterministically at runtime and driven
+through the same real `--add-craft`, planner, compiler and native renderer.
+No media models, no downloads, no audio written into git.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import craft_pcm as cp
+import fixtures as fx
+
+
+# ---------------------------------------------------------------------------
+# Generic helpers
+# ---------------------------------------------------------------------------
+
+def clean_json(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {str(k): clean_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [clean_json(v) for v in obj]
+    if isinstance(obj, (np.floating, np.integer)):
+        return obj.item()
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            return None
+        return round(obj, 6)
+    if isinstance(obj, Path):
+        return str(obj)
+    return obj
+
+
+def write_json(path: Path, obj: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(clean_json(obj), indent=2, sort_keys=False), encoding="utf-8")
+
+
+def run_cmd(cmd: Sequence[str], env: Dict[str, str], log_path: Path,
+            timeout: int = 300) -> Tuple[int, str, str, float]:
+    t0 = time.time()
+    proc = subprocess.run([str(c) for c in cmd], env=env, text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+    dt = time.time() - t0
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text(
+        "$ " + " ".join(str(c) for c in cmd) + "\n"
+        + f"exit={proc.returncode} elapsed={dt:.2f}s\n--- stdout ---\n{proc.stdout}\n--- stderr ---\n{proc.stderr}\n",
+        encoding="utf-8",
+    )
+    return proc.returncode, proc.stdout, proc.stderr, dt
+
+
+def parse_add_craft_ms(stdout: str) -> Optional[int]:
+    tokens = stdout.strip().split()
+    for tok in reversed(tokens):
+        if tok.endswith("ms"):
+            try:
+                return int(tok[:-2])
+            except ValueError:
+                return None
+    return None
+
+
+def add_craft(bin_path: Path, env: Dict[str, str], base_json: Path, wav: Path,
+              out_json: Path, log_path: Path) -> Dict[str, Any]:
+    rc, out, err, dt = run_cmd(
+        [bin_path, "--add-craft", "--analysis", base_json, "--wav", wav, "--out", out_json],
+        env, log_path, timeout=300,
+    )
+    ms = parse_add_craft_ms(out)
+    result = {
+        "rc": rc, "elapsed_sec": round(dt, 3), "extract_ms": ms,
+        "stdout": out.strip(), "stderr": err.strip(), "out_json": str(out_json),
+    }
+    if rc != 0 or not out_json.is_file():
+        result["error"] = "add-craft failed"
+        return result
+    craft = json.loads(out_json.read_text(encoding="utf-8")).get("craft")
+    result["craft"] = craft
+    return result
+
+
+def render_pair(bin_path: Path, env: Dict[str, str], renderer: Path,
+                out_json: Path, in_json: Path, out_wav: Path, in_wav: Path,
+                out_dir: Path, pair_id: str, log_path: Path,
+                candidate_rank: int = 1, mix_energy: int = 55) -> Dict[str, Any]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        bin_path, "--audition-plan-driver", "--vc108", "--pair-id", pair_id,
+        "--mix-energy", str(mix_energy), "--position-ms", "0",
+        "--out-analysis", out_json, "--in-analysis", in_json,
+        "--out-wav", out_wav, "--in-wav", in_wav,
+        "--out-dir", out_dir, "--renderer", renderer,
+        "--candidate-rank", str(candidate_rank),
+    ]
+    rc, out, err, dt = run_cmd(cmd, env, log_path, timeout=420)
+    return {"rc": rc, "elapsed_sec": round(dt, 3), "stdout": out.strip(), "stderr": err.strip(),
+            "out_dir": str(out_dir)}
+
+
+def load_render_bundle(out_dir: Path) -> Dict[str, Any]:
+    b: Dict[str, Any] = {"dir": str(out_dir)}
+    for key, fname in [
+        ("plan", "plan.json"), ("portfolio", "portfolio.json"), ("script", "script.json"),
+        ("geometry", "geometry.json"), ("scorecard", "scorecard.json"), ("probe", "probe.json"),
+    ]:
+        p = out_dir / fname
+        b[key] = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else None
+    return b
+
+
+def render_expected_move(bin_path: Path, env: Dict[str, str], renderer: Path,
+                         fixture: Dict[str, Any], out_json: Path, in_json: Path,
+                         work_dir: Path, expected_move: Optional[str]) -> Dict[str, Any]:
+    out_dir = work_dir / "render"
+    pair_id = f"{fixture['out_id']}-{fixture['in_id']}"
+    res = render_pair(bin_path, env, renderer, out_json, in_json,
+                      fixture["out_wav"], fixture["in_wav"], out_dir, pair_id,
+                      work_dir / "render-rank1.log", candidate_rank=1)
+    if res["rc"] != 0:
+        return {"render": res, "auto_selected": False, "selected_rank": None}
+    plan = json.loads((out_dir / "plan.json").read_text(encoding="utf-8"))
+    move = ((plan.get("choreography") or {}).get("craft") or {}).get("move")
+    auto_selected = True if expected_move is None else (move == expected_move)
+    selected_rank = 1
+    if not auto_selected and expected_move is not None:
+        portfolio = json.loads((out_dir / "portfolio.json").read_text(encoding="utf-8"))
+        rank = None
+        for i, cand in enumerate(portfolio.get("candidates") or []):
+            m = ((cand.get("choreography") or {}).get("craft") or {}).get("move")
+            if m == expected_move:
+                rank = i + 1
+                break
+        if rank is not None:
+            res = render_pair(bin_path, env, renderer, out_json, in_json,
+                              fixture["out_wav"], fixture["in_wav"], out_dir, pair_id,
+                              work_dir / f"render-rank{rank}.log", candidate_rank=rank)
+            selected_rank = rank
+    return {"render": res, "auto_selected": auto_selected, "selected_rank": selected_rank}
+
+
+def craft_of(plan: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not plan:
+        return None
+    return (plan.get("choreography") or {}).get("craft")
+
+
+def native_verifier_summary(scorecard: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if not scorecard:
+        return {}
+    av = scorecard.get("acousticVerification") or {}
+    native = av.get("nativeVerifier") or {}
+    metrics = native.get("metrics") or {}
+    keep = {k: v for k, v in metrics.items() if k.startswith("craft") or k in (
+        "dualVocalMs", "dualBassViolationMs", "energyDipLu", "energySpikeLu",
+        "kickLagMs", "truePeakDbtp", "subBassDeltaDb", "localExcessRiseLu", "localExcessFallLu",
+    )}
+    return {
+        "craftChecks": av.get("craftChecks"),
+        "verdict": av.get("verdict"),
+        "metrics": keep,
+        "renderedAudioMetrics": scorecard.get("renderedAudioMetrics"),
+    }
+
+
+def beat_jitter_ms(analysis: Dict[str, Any], start_ms: float, end_ms: float) -> Optional[float]:
+    beats = [float(b) for b in analysis.get("beatsMs") or [] if (start_ms - 10.0) <= float(b) <= (end_ms + 10.0)]
+    if len(beats) < 4:
+        return None
+    gaps = [b - a for a, b in zip(beats, beats[1:])]
+    med = sorted(gaps)[len(gaps) // 2]
+    return max(abs(g - med) for g in gaps)
+
+
+def audit_loop(loop: Dict[str, Any], analysis: Dict[str, Any]) -> Dict[str, Any]:
+    craft = analysis.get("craft") or {}
+    bars = int(loop.get("bars", 0))
+    start_bar = int(loop.get("startBar", 0))
+    start_ms = float(loop.get("startMs", 0))
+    end_ms = float(loop.get("endMs", 0))
+    phrase = int(craft.get("phraseOffset", 0))
+    bpm = float(analysis.get("bpm", 0))
+    duration_error = abs((end_ms - start_ms) - (240000.0 * bars / bpm)) if bpm > 1 else None
+    jitter = beat_jitter_ms(analysis, start_ms, end_ms)
+    checks = {
+        "whole_bars_1_or_2": bars in (1, 2),
+        "phrase_mod2": ((start_bar - phrase) % 2) == 0,
+        "phrase_mod4_start": ((start_bar - phrase) % 4) == 0,
+        "vocal_closure_ge_0_65": float(loop.get("vocalClosure", 0)) >= 0.65,
+        "beat_jitter_le_15ms": jitter is not None and jitter <= 15.0,
+        "duration_within_15ms": duration_error is not None and duration_error <= 15.0,
+    }
+    return {
+        "loop": loop,
+        "phrase_offset": phrase,
+        "beat_jitter_ms": jitter,
+        "duration_error_ms": duration_error,
+        "checks": checks,
+        "pass_spec_boundary": checks["whole_bars_1_or_2"] and checks["phrase_mod2"] and
+            checks["vocal_closure_ge_0_65"] and checks["beat_jitter_le_15ms"],
+    }
+
+
+def vocal_at_ms(vocal50: Sequence[float], ms: float) -> float:
+    if not vocal50:
+        return 0.0
+    idx = int(math.floor(ms / 20.0))
+    idx = max(0, min(len(vocal50) - 1, idx))
+    return float(vocal50[idx])
+
+
+def analyze_render(out_dir: Path, out_wav_path: Path, in_wav_path: Path,
+                   out_analysis_path: Path, in_analysis_path: Path) -> Dict[str, Any]:
+    bundle = load_render_bundle(out_dir)
+    plan = bundle["plan"]
+    geometry = bundle["geometry"]
+    script = bundle["script"]
+    probe = bundle["probe"]
+    result: Dict[str, Any] = {
+        "plan_summary": {
+            "recipeId": (plan or {}).get("recipeId"),
+            "technique": ((plan or {}).get("choreography") or {}).get("technique"),
+            "beatMatched": ((plan or {}).get("choreography") or {}).get("beatMatched"),
+            "craft": craft_of(plan),
+            "frozenExitMs": (plan or {}).get("frozenExitMs"),
+            "frozenEntryMs": (plan or {}).get("frozenEntryMs"),
+            "swapDownbeatMs": (plan or {}).get("swapDownbeatMs"),
+            "overlapDurationMs": (plan or {}).get("overlapDurationMs"),
+            "barDurationMs": (plan or {}).get("barDurationMs"),
+            "outgoingLoopStartSec": ((plan or {}).get("choreography") or {}).get("outgoingLoopStartSec"),
+            "outgoingLoopEndSec": ((plan or {}).get("choreography") or {}).get("outgoingLoopEndSec"),
+        },
+        "native": native_verifier_summary(bundle["scorecard"]),
+        "bundle": bundle,
+    }
+    if not plan or not (out_dir / "transition.wav").is_file():
+        result["error"] = "render missing plan or transition.wav"
+        return result
+    sr_t, tr_st = cp.read_wav_stereo(out_dir / "transition.wav")
+    if sr_t != 48000:
+        result["error"] = f"unexpected transition sample rate {sr_t}"
+        return result
+    tr_mono = (tr_st[:, 0].astype(np.float64) + tr_st[:, 1].astype(np.float64)) * 0.5
+    overlap_sec = float(plan.get("overlapDurationMs", 0)) / 1000.0
+    strike_sec = (float(plan.get("swapDownbeatMs", 0)) - float(plan.get("frozenExitMs", 0))) / 1000.0
+    bar_sec = float(plan.get("barDurationMs", 0)) / 1000.0
+    result["overlap_sec"] = overlap_sec
+    result["strike_sec"] = strike_sec
+    result["bar_sec"] = bar_sec
+    result["pcm_loudness"] = cp.loudness_span_db(tr_mono, sr_t, 0.0, overlap_sec)
+    if probe:
+        result["probe_dual_bass_sec"] = cp.probe_dual_bass_sec(probe, sr_t, overlap_sec)
+        result["probe_loudness_span_db"] = cp.probe_loudness_span_db(probe, sr_t, overlap_sec)
+    result["pcm_landing_energy_step"] = cp.landing_energy_step_db(tr_mono, sr_t, strike_sec, bars=2.0, bar_sec=bar_sec)
+    result["wraps"] = cp.loop_wrap_times(plan, geometry, sr_t)
+    if result["wraps"]:
+        result["wrap_clicks"] = cp.wrap_click_metrics(tr_mono, sr_t, result["wraps"])
+    result["out_analysis"] = json.loads(out_analysis_path.read_text(encoding="utf-8"))
+    result["in_analysis"] = json.loads(in_analysis_path.read_text(encoding="utf-8"))
+    result["out_wav_path"] = str(out_wav_path)
+    result["in_wav_path"] = str(in_wav_path)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Checks
+# ---------------------------------------------------------------------------
+
+def check_craft1_extractor(args, env, fixtures, work: Path) -> Dict[str, Any]:
+    report: Dict[str, Any] = {"real_tracks": [], "fixture_4min": None}
+    # Exact 4-minute synthetic fixture, 3 runs to expose JIT/host jitter.
+    f = fixtures["extractor_4min"]
+    runs = []
+    for i in range(3):
+        out_json = work / "extractor_4min" / f"run{i}.json"
+        res = add_craft(args.bin, env, f["base"], f["wav"], out_json, work / "logs" / f"add-craft-4min-{i}.log")
+        craft = res.get("craft") or {}
+        payoffs = craft.get("payoffs") or []
+        drop_bars = [p["bar"] for p in payoffs if p.get("kind") == "DROP"]
+        runs.append({
+            "extract_ms": res.get("extract_ms"),
+            "rc": res.get("rc"),
+            "bars": len(craft.get("barStartMs") or []),
+            "drop_bars": drop_bars,
+            "expected_drop_bar": f["drop_bar"],
+            "drop_bar_match": f["drop_bar"] in drop_bars,
+            "loops": len(craft.get("loops") or []),
+            "payoffs": payoffs,
+            "stdout": res.get("stdout"),
+        })
+    ms_vals = [r["extract_ms"] for r in runs if isinstance(r["extract_ms"], int)]
+    report["fixture_4min"] = {
+        "kind": "FIXTURE (synthetic 4:00, 124 BPM, ground-truth drop at bar 45)",
+        "duration_ms": f["duration_ms"],
+        "runs": runs,
+        "median_extract_ms": sorted(ms_vals)[len(ms_vals) // 2] if ms_vals else None,
+        "threshold_ms": 10,
+        "cost_pass": bool(ms_vals) and all(v < 10 for v in ms_vals),
+        "drop_bar_pass": all(r["drop_bar_match"] for r in runs),
+    }
+    # Real tracks: use the existing gate corpus analyses + WAVs, strip craft and re-extract.
+    real_dir = args.real_data
+    wav_dir = real_dir / "wav"
+    analysis_dirs = [real_dir / "reg" / "an-craft", real_dir / "holdout" / "an-craft", real_dir / "an-craft"]
+    base_dir = work / "real_extractor"
+    base_dir.mkdir(parents=True, exist_ok=True)
+    for wav in sorted(wav_dir.glob("*.wav")):
+        tid = wav.stem
+        an_path = next((d / f"{tid}.json" for d in analysis_dirs if (d / f"{tid}.json").is_file()), None)
+        if an_path is None:
+            continue
+        data = json.loads(an_path.read_text(encoding="utf-8"))
+        if data.get("craft") is None:
+            continue
+        data.pop("craft", None)
+        base_path = base_dir / f"{tid}.base.json"
+        base_path.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
+        out_json = base_dir / f"{tid}.craft.json"
+        res = add_craft(args.bin, env, base_path, wav, out_json, work / "logs" / f"add-craft-{tid}.log")
+        craft = res.get("craft") or {}
+        report["real_tracks"].append({
+            "track": tid, "duration_ms": data.get("durationMs"),
+            "bpm": data.get("bpm"), "extract_ms": res.get("extract_ms"),
+            "rc": res.get("rc"), "bars": len(craft.get("barStartMs") or []),
+            "loops": len(craft.get("loops") or []),
+            "payoffs": craft.get("payoffs") or [],
+        })
+    real_ms = [r["extract_ms"] for r in report["real_tracks"] if isinstance(r["extract_ms"], int)]
+    report["real_summary"] = {
+        "count": len(report["real_tracks"]),
+        "max_extract_ms": max(real_ms) if real_ms else None,
+        "median_extract_ms": sorted(real_ms)[len(real_ms) // 2] if real_ms else None,
+        "all_under_10ms": bool(real_ms) and all(v < 10 for v in real_ms),
+    }
+    report["status"] = "PASS" if (report["fixture_4min"]["cost_pass"] and
+                                  report["fixture_4min"]["drop_bar_pass"] and
+                                  report["real_summary"]["all_under_10ms"]) else "FAIL"
+    return report
+
+
+def select_real_pairs(real_data: Path) -> Tuple[List[Tuple[str, str, float]], Dict[str, Dict[str, Any]]]:
+    wav_dir = real_data / "wav"
+    analysis_dirs = [real_data / "reg" / "an-craft", real_data / "holdout" / "an-craft", real_data / "an-craft"]
+    meta: Dict[str, Dict[str, Any]] = {}
+    for wav in sorted(wav_dir.glob("*.wav")):
+        tid = wav.stem
+        an_path = next((d / f"{tid}.json" for d in analysis_dirs if (d / f"{tid}.json").is_file()), None)
+        if an_path is None:
+            continue
+        d = json.loads(an_path.read_text(encoding="utf-8"))
+        if d.get("craft") is None:
+            continue
+        meta[tid] = {"analysis": an_path, "wav": wav, "bpm": float(d.get("bpm", 0.0))}
+    pairs: List[Tuple[float, str, str]] = []
+    for a in sorted(meta):
+        for b in sorted(meta):
+            if a == b:
+                continue
+            out_bpm, in_bpm = meta[a]["bpm"], meta[b]["bpm"]
+            ratio = min((in_bpm * f / out_bpm for f in (1.0, 2.0, 0.5)), key=lambda x: abs(math.log(x)))
+            gap = abs(math.log(ratio))
+            if gap <= 0.001:
+                pairs.append((gap, a, b))
+    pairs.sort(key=lambda x: (x[0], x[1], x[2]))
+    chosen = [(a, b, gap) for gap, a, b in pairs[:10]]
+    return chosen, meta
+
+
+def check_craft2_pairs(args, env, work: Path) -> Dict[str, Any]:
+    pairs, meta = select_real_pairs(args.real_data)
+    report: Dict[str, Any] = {
+        "kind": "REAL corpus (existing ~/gate/data WAV + an-craft analyses)",
+        "selection_rule": "ordered real pairs, octave-folded log tempo gap <= 0.001, sorted by (gap, out, in), first 10",
+        "pairs_selected": [{"out": a, "in": b, "gap": g} for a, b, g in pairs],
+        "pairs": [],
+    }
+    if len(pairs) < 10:
+        report["status"] = "MISSING_INPUT"
+        report["error"] = f"only {len(pairs)} beat-matchable real pairs available"
+        return report
+    all_pass = True
+    for idx, (a, b, gap) in enumerate(pairs):
+        pdir = work / "craft2" / f"{idx:02d}_{a}--{b}"
+        res = render_pair(args.bin, env, args.renderer,
+                          meta[a]["analysis"], meta[b]["analysis"], meta[a]["wav"], meta[b]["wav"],
+                          pdir, f"{a}-{b}", work / "logs" / f"craft2-{a}-{b}.log",
+                          candidate_rank=1, mix_energy=55)
+        entry: Dict[str, Any] = {"out": a, "in": b, "gap": gap, "render": res}
+        if res["rc"] != 0:
+            entry["error"] = "render failed"
+            entry["pass"] = False
+            all_pass = False
+            report["pairs"].append(entry)
+            continue
+        ar = analyze_render(pdir, meta[a]["wav"], meta[b]["wav"], meta[a]["analysis"], meta[b]["analysis"])
+        plan = ar["bundle"]["plan"]
+        craft = craft_of(plan) or {}
+        out_analysis = ar["out_analysis"]
+        bar_ms = float(plan.get("barDurationMs", 0))
+        exit_ms = float(plan.get("frozenExitMs", 0))
+        safe_end = min(float(out_analysis.get("audibleEndMs", out_analysis.get("durationMs", 0))),
+                       float(out_analysis.get("durationMs", 0))) - 60.0
+        runway_for_8 = (safe_end - exit_ms) >= (8 + int(craft.get("carryBars", 0))) * bar_ms
+        pcm_loud = ar["pcm_loudness"]["span_db"]
+        dual_sec = ar.get("probe_dual_bass_sec")
+        engine_dual_ms = (ar["native"].get("metrics") or {}).get("craftDualBassMs")
+        checks = {
+            "has_craft_blend": bool(craft),
+            "beat_matched": bool(((plan.get("choreography") or {}).get("beatMatched"))),
+            "tease_ge_4_bars": int(craft.get("teaseBars", 0)) >= 4,
+            "tease_8_when_runway_allows": (int(craft.get("teaseBars", 0)) >= 8) or not runway_for_8,
+            "loudness_span_le_2_2": pcm_loud <= 2.2,
+            "dual_bass_le_0_35": dual_sec is not None and dual_sec <= 0.35,
+        }
+        entry.update({
+            "plan": ar["plan_summary"],
+            "pcm_loudness": ar["pcm_loudness"],
+            "probe_loudness_span_db": ar.get("probe_loudness_span_db"),
+            "probe_dual_bass_sec": dual_sec,
+            "engine_craftDualBassMs": engine_dual_ms,
+            "pcm_landing_energy_step": ar["pcm_landing_energy_step"],
+            "native": ar["native"],
+            "runway_for_8_tease": runway_for_8,
+            "checks": checks,
+            "pass": all(checks.values()),
+        })
+        all_pass = all_pass and entry["pass"]
+        report["pairs"].append(entry)
+    report["pass_count"] = sum(1 for p in report["pairs"] if p.get("pass"))
+    report["status"] = "PASS" if all_pass else "FAIL"
+    return report
+
+
+def band_measurement(ar: Dict[str, Any], lo: Optional[float], hi: Optional[float],
+                     t0: float, t1: float, win_sec: float = 0.25, hop_sec: float = 0.125) -> Dict[str, Any]:
+    sr = 48000
+    sr_m, tr_st = cp.read_wav_stereo(Path(ar["bundle"]["dir"]) / "transition.wav")
+    mix_mono = (tr_st[:, 0].astype(np.float64) + tr_st[:, 1].astype(np.float64)) * 0.5
+    sr_a, a_st = cp.read_wav_stereo(ar["out_wav_path"])
+    sr_b, b_st = cp.read_wav_stereo(ar["in_wav_path"])
+    a_mono = (a_st[:, 0].astype(np.float64) + a_st[:, 1].astype(np.float64)) * 0.5
+    b_mono = (b_st[:, 0].astype(np.float64) + b_st[:, 1].astype(np.float64)) * 0.5
+    mix_bp = cp.bandpass(mix_mono, sr, lo, hi)
+    a_bp = cp.bandpass(a_mono, sr, lo, hi)
+    b_bp = cp.bandpass(b_mono, sr, lo, hi)
+    dec = cp.BandDecomposer(mix_bp, a_bp, b_bp, ar["bundle"]["geometry"], sr)
+    windows = dec.windows(t0, t1, win_sec=win_sec, hop_sec=hop_sec)
+    attenuation = cp.energy_weighted_attenuation_db(windows, "b")
+    med_b_minus_a = None
+    if windows:
+        diffs = sorted(w["b_level_db"] - w["a_level_db"] for w in windows)
+        med_b_minus_a = diffs[len(diffs) // 2]
+    return {
+        "band_hz": [lo, hi], "t0": t0, "t1": t1, "window_count": len(windows),
+        "b_attenuation_vs_source_db": attenuation,
+        "median_b_minus_a_level_db": med_b_minus_a,
+        "lag_a_ms": dec.lag_a * 1000.0 / sr,
+        "lag_b_ms": dec.lag_b * 1000.0 / sr,
+        "windows_sample": windows[:4] + windows[-2:] if len(windows) > 6 else windows,
+    }
+
+
+def check_craft3_masks(args, env, fixtures, work: Path) -> Dict[str, Any]:
+    report: Dict[str, Any] = {"fixtures": {}}
+    all_pass = True
+    for name in ("key_clash", "groove_clash", "vocal_clash"):
+        f = fixtures[name]
+        fdir = work / "craft3" / name
+        fdir.mkdir(parents=True, exist_ok=True)
+        out_craft = add_craft(args.bin, env, f["out_base"], f["out_wav"], fdir / f"{f['out_id']}.json",
+                              work / "logs" / f"craft3-{name}-out-addcraft.log")
+        in_craft = add_craft(args.bin, env, f["in_base"], f["in_wav"], fdir / f"{f['in_id']}.json",
+                             work / "logs" / f"craft3-{name}-in-addcraft.log")
+        entry: Dict[str, Any] = {
+            "kind": "FIXTURE (synthetic controlled clash pair)",
+            "add_craft": {"out_rc": out_craft.get("rc"), "in_rc": in_craft.get("rc"),
+                          "out_extract_ms": out_craft.get("extract_ms"), "in_extract_ms": in_craft.get("extract_ms")},
+        }
+        if out_craft.get("rc") != 0 or in_craft.get("rc") != 0:
+            entry["error"] = "add-craft failed"
+            entry["pass"] = False
+            all_pass = False
+            report["fixtures"][name] = entry
+            continue
+        out_json = Path(out_craft["out_json"])
+        in_json = Path(in_craft["out_json"])
+        out_data = json.loads(out_json.read_text(encoding="utf-8"))
+        in_data = json.loads(in_json.read_text(encoding="utf-8"))
+        entry["extracted"] = {
+            "out_swing": (out_data.get("craft") or {}).get("swing"),
+            "out_hats16": (out_data.get("craft") or {}).get("hats16"),
+            "in_swing": (in_data.get("craft") or {}).get("swing"),
+            "in_hats16": (in_data.get("craft") or {}).get("hats16"),
+            "out_percussive": (out_data.get("craft") or {}).get("percussive"),
+            "in_percussive": (in_data.get("craft") or {}).get("percussive"),
+            "out_loops": len((out_data.get("craft") or {}).get("loops") or []),
+            "in_payoffs": (in_data.get("craft") or {}).get("payoffs"),
+        }
+        r = render_expected_move(args.bin, env, args.renderer, f, out_json, in_json, fdir, "MARRIED")
+        entry["render"] = r
+        if r["render"]["rc"] != 0:
+            entry["error"] = "render failed"
+            entry["pass"] = False
+            all_pass = False
+            report["fixtures"][name] = entry
+            continue
+        ar = analyze_render(fdir / "render", f["out_wav"], f["in_wav"], out_json, in_json)
+        plan = ar["bundle"]["plan"]
+        craft = craft_of(plan) or {}
+        mask = craft.get("mask") or {}
+        entry["plan"] = ar["plan_summary"]
+        entry["native"] = ar["native"]
+        strike = ar["strike_sec"]
+        overlap = ar["overlap_sec"]
+        bar_sec = ar["bar_sec"]
+        if name == "key_clash":
+            full = band_measurement(ar, 150.0, 3500.0, 0.0, strike, win_sec=0.25, hop_sec=0.125)
+            core_end = max(0.0, strike - 0.5 * bar_sec)
+            core = band_measurement(ar, 150.0, 3500.0, 0.0, core_end, win_sec=0.25, hop_sec=0.125) if core_end > 0.5 else None
+            entry["pcm"] = {"tease_150_3500_full": full, "tease_150_3500_core": core}
+            checks = {
+                "mask_keyClash": bool(mask.get("keyClash")),
+                "b_150_3500_attenuation_ge_12db": full["b_attenuation_vs_source_db"] >= 12.0,
+            }
+            entry["checks"] = checks
+            entry["pass"] = all(checks.values())
+        elif name == "groove_clash":
+            air = band_measurement(ar, 4000.0, None, 0.0, strike, win_sec=0.25, hop_sec=0.125)
+            entry["pcm"] = {"tease_gt_4k": air}
+            in_filter = cp.script_envelopes(ar["bundle"]["script"], "IN", "LOW_PASS_HZ")
+            entry["script_audit"] = {
+                "in_lowpass_lanes": len(in_filter),
+                "in_lowpass_at_0": cp.eval_envelope(in_filter[0], 0.0) if in_filter else None,
+                "in_lowpass_before_strike": cp.eval_envelope(in_filter[0], max(0.0, strike - 0.02)) if in_filter else None,
+                "in_lowpass_after_strike": cp.eval_envelope(in_filter[0], min(overlap, strike + 0.03)) if in_filter else None,
+            }
+            checks = {
+                "mask_grooveClash": bool(mask.get("grooveClash")),
+                "b_gt_4k_attenuation_ge_12db": air["b_attenuation_vs_source_db"] >= 12.0,
+            }
+            entry["checks"] = checks
+            entry["pass"] = all(checks.values())
+        else:
+            # Vocal clarity: seconds where both vocal presences > 0.45 and 1-4 kHz levels within 6 dB.
+            sr = 48000
+            sr_m, tr_st = cp.read_wav_stereo(fdir / "render" / "transition.wav")
+            mix_mono = (tr_st[:, 0].astype(np.float64) + tr_st[:, 1].astype(np.float64)) * 0.5
+            sr_a, a_st = cp.read_wav_stereo(f["out_wav"])
+            sr_b, b_st = cp.read_wav_stereo(f["in_wav"])
+            a_mono = (a_st[:, 0].astype(np.float64) + a_st[:, 1].astype(np.float64)) * 0.5
+            b_mono = (b_st[:, 0].astype(np.float64) + b_st[:, 1].astype(np.float64)) * 0.5
+            mix_bp = cp.bandpass(mix_mono, sr, 1000.0, 4000.0)
+            a_bp = cp.bandpass(a_mono, sr, 1000.0, 4000.0)
+            b_bp = cp.bandpass(b_mono, sr, 1000.0, 4000.0)
+            dec = cp.BandDecomposer(mix_bp, a_bp, b_bp, ar["bundle"]["geometry"], sr)
+            dec.calibrate(min(0.5, overlap * 0.1), min(overlap, 1.0))
+            out_geom = cp._deck_geom(ar["bundle"]["geometry"], "out")
+            in_geom = cp._deck_geom(ar["bundle"]["geometry"], "in")
+            vocal_a = (ar["out_analysis"].get("vocalPresence50fps") or [])
+            vocal_b = (ar["in_analysis"].get("vocalPresence50fps") or [])
+            win = 0.10
+            step = 0.02
+            t = 0.0
+            clash_sec = 0.0
+            frames_checked = 0
+            frames_both_vocal = 0
+            frames_within_6db = 0
+            while t + win <= overlap + 1e-9:
+                w = dec.window(t, t + win, calibrate=False)
+                center = t + win * 0.5
+                fr = np.array([center * sr], dtype=np.float64)
+                pa = float(cp.deck_source_positions(out_geom, sr, fr)[0]) * 1000.0 / sr
+                pb = float(cp.deck_source_positions(in_geom, sr, fr)[0]) * 1000.0 / sr
+                va = vocal_at_ms(vocal_a, pa)
+                vb = vocal_at_ms(vocal_b, pb)
+                frames_checked += 1
+                if va > 0.45 and vb > 0.45:
+                    frames_both_vocal += 1
+                    if w is not None and abs(w["a_level_db"] - w["b_level_db"]) <= 6.0:
+                        frames_within_6db += 1
+                        clash_sec += step
+                t += step
+            entry["pcm"] = {
+                "band_hz": [1000.0, 4000.0],
+                "frames_checked": frames_checked,
+                "frames_both_vocal_gt_0_45": frames_both_vocal,
+                "frames_within_6db": frames_within_6db,
+                "unmasked_vocal_clash_sec": clash_sec,
+                "window_sec": win, "step_sec": step,
+            }
+            checks = {
+                "mask_vocalClash": bool(mask.get("vocalClash")),
+                "unmasked_vocal_clash_le_1_5s": clash_sec <= 1.5,
+            }
+            entry["checks"] = checks
+            entry["pass"] = all(checks.values())
+        all_pass = all_pass and entry["pass"]
+        report["fixtures"][name] = entry
+    report["status"] = "PASS" if all_pass else "FAIL"
+    return report
+
+
+def check_craft5_loops(args, env, fixtures, work: Path) -> Dict[str, Any]:
+    report: Dict[str, Any] = {"real_loops": [], "fixture": None}
+    # Audit every extracted loop in the real corpus.
+    real_dir = args.real_data
+    analysis_dirs = [real_dir / "reg" / "an-craft", real_dir / "holdout" / "an-craft", real_dir / "an-craft"]
+    seen = set()
+    real_loop_audits = []
+    for d in analysis_dirs:
+        if not d.is_dir():
+            continue
+        for p in sorted(d.glob("*.json")):
+            if p.name.endswith(".execution.json") or p in seen:
+                continue
+            seen.add(p)
+            data = json.loads(p.read_text(encoding="utf-8"))
+            craft = data.get("craft")
+            if not craft:
+                continue
+            for loop in craft.get("loops") or []:
+                a = audit_loop(loop, data)
+                a["track"] = data.get("trackId") or p.stem
+                real_loop_audits.append(a)
+    report["real_loops"] = real_loop_audits
+    report["real_summary"] = {
+        "loop_count": len(real_loop_audits),
+        "pass_spec_boundary": sum(1 for a in real_loop_audits if a["pass_spec_boundary"]),
+        "failures": [
+            {"track": a["track"], "startBar": a["loop"].get("startBar"), "bars": a["loop"].get("bars"),
+             "checks": a["checks"], "beat_jitter_ms": a["beat_jitter_ms"],
+             "duration_error_ms": a["duration_error_ms"]}
+            for a in real_loop_audits if not a["pass_spec_boundary"]
+        ],
+    }
+    # Synthetic 2-bar pop vocal loop pair.
+    f = fixtures["loop_pair"]
+    fdir = work / "craft5" / "loop_pair"
+    fdir.mkdir(parents=True, exist_ok=True)
+    out_craft = add_craft(args.bin, env, f["out_base"], f["out_wav"] if "out_wav" in f else f["out_wav"],
+                          fdir / f"{f['out_id']}.json", work / "logs" / "craft5-out-addcraft.log")
+    in_craft = add_craft(args.bin, env, f["in_base"], f["in_wav"],
+                         fdir / f"{f['in_id']}.json", work / "logs" / "craft5-in-addcraft.log")
+    entry: Dict[str, Any] = {"kind": "FIXTURE (synthetic 2-bar pop vocal loop pair)"}
+    if out_craft.get("rc") != 0 or in_craft.get("rc") != 0:
+        entry["error"] = "add-craft failed"
+        entry["pass"] = False
+        report["fixture"] = entry
+        report["status"] = "FAIL"
+        return report
+    out_json = Path(out_craft["out_json"])
+    in_json = Path(in_craft["out_json"])
+    out_data = json.loads(out_json.read_text(encoding="utf-8"))
+    in_data = json.loads(in_json.read_text(encoding="utf-8"))
+    loops = (out_data.get("craft") or {}).get("loops") or []
+    entry["extracted_loops"] = loops
+    entry["extracted_phrase_offset"] = (out_data.get("craft") or {}).get("phraseOffset")
+    entry["extracted_hats16"] = (out_data.get("craft") or {}).get("hats16")
+    entry["extracted_swing"] = (out_data.get("craft") or {}).get("swing")
+    entry["extracted_percussive"] = (out_data.get("craft") or {}).get("percussive")
+    r = render_expected_move(args.bin, env, args.renderer, f, out_json, in_json, fdir, f["expected_move"])
+    entry["render"] = r
+    if r["render"]["rc"] != 0:
+        entry["error"] = "render failed"
+        entry["pass"] = False
+        report["fixture"] = entry
+        report["status"] = "FAIL"
+        return report
+    ar = analyze_render(fdir / "render", f["out_wav"], f["in_wav"], out_json, in_json)
+    plan = ar["bundle"]["plan"]
+    craft = craft_of(plan) or {}
+    entry["plan"] = ar["plan_summary"]
+    entry["native"] = ar["native"]
+    entry["auto_selected_expected_move"] = r["auto_selected"]
+    entry["selected_rank"] = r["selected_rank"]
+    # Match selected loop bounds to an extracted HookLoop.
+    loop_start_ms = float(plan.get("choreography", {}).get("outgoingLoopStartSec") or -1) * 1000.0
+    loop_end_ms = float(plan.get("choreography", {}).get("outgoingLoopEndSec") or -1) * 1000.0
+    matched = None
+    for lp in loops:
+        if abs(float(lp.get("startMs", -1)) - loop_start_ms) <= 2.0 and abs(float(lp.get("endMs", -1)) - loop_end_ms) <= 2.0:
+            matched = lp
+            break
+    entry["selected_loop"] = matched
+    loop_audit = audit_loop(matched, out_data) if matched else None
+    entry["selected_loop_audit"] = loop_audit
+    wraps = ar.get("wraps") or []
+    clicks = ar.get("wrap_clicks") or cp.wrap_click_metrics(
+        (lambda sr, st: (st[:, 0].astype(np.float64) + st[:, 1].astype(np.float64)) * 0.5)(
+            *cp.read_wav_stereo(fdir / "render" / "transition.wav")), 48000, wraps) if wraps else None
+    entry["wraps"] = wraps
+    entry["wrap_clicks"] = clicks
+    checks = {
+        "move_PHRASE_LOOP_CARRY": craft.get("move") == "PHRASE_LOOP_CARRY",
+        "auto_selected": bool(r["auto_selected"]),
+        "selected_loop_is_2_bars": bool(matched and int(matched.get("bars", 0)) == 2),
+        "loop_score_ge_0_72": bool(matched and float(matched.get("score", 0)) >= 0.72),
+        "loop_boundary_spec": bool(loop_audit and loop_audit["pass_spec_boundary"]),
+        "loop_planner_phrase_start": bool(loop_audit and loop_audit["checks"]["phrase_mod4_start"]),
+        "wrap_observed": len(wraps) >= 1,
+        "max_1ms_click_lt_0_08": bool(clicks and clicks["max_click"] < 0.08),
+    }
+    entry["checks"] = checks
+    entry["pass"] = all(checks.values())
+    report["fixture"] = entry
+    report["status"] = "PASS" if entry["pass"] and not report["real_summary"]["failures"] else "FAIL"
+    return report
+
+
+def check_craft6_hook(args, env, fixtures, work: Path) -> Dict[str, Any]:
+    report: Dict[str, Any] = {"fixture": None, "real_one_kiss": None}
+    f = fixtures["hook_build_drop"]
+    fdir = work / "craft6" / "hook_build_drop"
+    fdir.mkdir(parents=True, exist_ok=True)
+    out_craft = add_craft(args.bin, env, f["out_base"], f["out_wav"],
+                          fdir / f"{f['out_id']}.json", work / "logs" / "craft6-out-addcraft.log")
+    in_craft = add_craft(args.bin, env, f["in_base"], f["in_wav"],
+                         fdir / f"{f['in_id']}.json", work / "logs" / "craft6-in-addcraft.log")
+    entry: Dict[str, Any] = {"kind": "FIXTURE (synthetic 2-bar hook + 8-bar build into drop at bar 16)"}
+    if out_craft.get("rc") != 0 or in_craft.get("rc") != 0:
+        entry["error"] = "add-craft failed"
+        entry["pass"] = False
+        report["fixture"] = entry
+        report["status"] = "FAIL"
+        return report
+    out_json = Path(out_craft["out_json"])
+    in_json = Path(in_craft["out_json"])
+    out_data = json.loads(out_json.read_text(encoding="utf-8"))
+    in_data = json.loads(in_json.read_text(encoding="utf-8"))
+    out_loops = (out_data.get("craft") or {}).get("loops") or []
+    in_payoffs = (in_data.get("craft") or {}).get("payoffs") or []
+    entry["extracted"] = {
+        "out_loops": out_loops,
+        "out_phrase_offset": (out_data.get("craft") or {}).get("phraseOffset"),
+        "out_percussive": (out_data.get("craft") or {}).get("percussive"),
+        "in_payoffs": in_payoffs,
+        "in_percussive": (in_data.get("craft") or {}).get("percussive"),
+        "in_swing": (in_data.get("craft") or {}).get("swing"),
+    }
+    drop_bar = f["drop_bar"]
+    drop_payoff = next((p for p in in_payoffs if p.get("kind") == "DROP" and int(p.get("bar", -1)) == drop_bar), None)
+    r = render_expected_move(args.bin, env, args.renderer, f, out_json, in_json, fdir, f["expected_move"])
+    entry["render"] = r
+    if r["render"]["rc"] != 0:
+        entry["error"] = "render failed"
+        entry["pass"] = False
+        report["fixture"] = entry
+        report["status"] = "FAIL"
+        return report
+    ar = analyze_render(fdir / "render", f["out_wav"], f["in_wav"], out_json, in_json)
+    plan = ar["bundle"]["plan"]
+    script = ar["bundle"]["script"]
+    geometry = ar["bundle"]["geometry"]
+    craft = craft_of(plan) or {}
+    entry["plan"] = ar["plan_summary"]
+    entry["native"] = ar["native"]
+    entry["auto_selected_expected_move"] = r["auto_selected"]
+    entry["selected_rank"] = r["selected_rank"]
+    strike = ar["strike_sec"]
+    overlap = ar["overlap_sec"]
+    bar_sec = ar["bar_sec"]
+    # Match selected hook loop.
+    loop_start_ms = float((plan.get("choreography") or {}).get("outgoingLoopStartSec") or -1) * 1000.0
+    loop_end_ms = float((plan.get("choreography") or {}).get("outgoingLoopEndSec") or -1) * 1000.0
+    matched = None
+    for lp in out_loops:
+        if abs(float(lp.get("startMs", -1)) - loop_start_ms) <= 2.0 and abs(float(lp.get("endMs", -1)) - loop_end_ms) <= 2.0:
+            matched = lp
+            break
+    loop_audit = audit_loop(matched, out_data) if matched else None
+    entry["selected_loop"] = matched
+    entry["selected_loop_audit"] = loop_audit
+    # Downbeat error: map strike mix frame to B source ms via frozen geometry.
+    sr = 48000
+    in_geom = cp._deck_geom(geometry, "in")
+    strike_frame = np.array([strike * sr], dtype=np.float64)
+    b_src_ms = float(cp.deck_source_positions(in_geom, sr, strike_frame)[0]) * 1000.0 / sr
+    downbeat_err_ms = abs(b_src_ms - float(f["drop_time_ms"]))
+    entry["landing"] = {
+        "strike_mix_sec": strike,
+        "b_source_at_strike_ms": b_src_ms,
+        "fixture_drop_time_ms": f["drop_time_ms"],
+        "downbeat_error_ms": downbeat_err_ms,
+        "pcm_landing_energy_step_2bars": ar["pcm_landing_energy_step"],
+        "native_craftLandingStepLu": (ar["native"].get("metrics") or {}).get("craftLandingStepLu"),
+    }
+    # A cut latency from rendered PCM: pre-strike A gain vs windows stepping across the strike.
+    sr_m, tr_st = cp.read_wav_stereo(fdir / "render" / "transition.wav")
+    tr_mono = (tr_st[:, 0].astype(np.float64) + tr_st[:, 1].astype(np.float64)) * 0.5
+    sr_a, a_st = cp.read_wav_stereo(f["out_wav"])
+    sr_b, b_st = cp.read_wav_stereo(f["in_wav"])
+    a_mono = (a_st[:, 0].astype(np.float64) + a_st[:, 1].astype(np.float64)) * 0.5
+    b_mono = (b_st[:, 0].astype(np.float64) + b_st[:, 1].astype(np.float64)) * 0.5
+    pre = cp.deck_gain_db(tr_mono, a_mono, b_mono, geometry, sr, max(0.0, strike - 0.20), max(0.0, strike - 0.02))
+    post = cp.deck_gain_db(tr_mono, a_mono, b_mono, geometry, sr, min(overlap, strike + 0.005), min(overlap + 0.2, strike + 0.03))
+    cut_latency = None
+    if pre and post:
+        pre_a = pre["a_contrib_db"]
+        # Step 5 ms windows from 25 ms before to 45 ms after strike; first one 12 dB below pre.
+        t = strike - 0.025
+        while t <= strike + 0.045:
+            g = cp.deck_gain_db(tr_mono, a_mono, b_mono, geometry, sr, max(0.0, t), min(overlap + 0.2, t + 0.010))
+            if g and g["a_contrib_db"] <= pre_a - 12.0:
+                cut_latency = (t + 0.005 - strike) * 1000.0
+                break
+            t += 0.005
+    entry["a_cut"] = {
+        "pre_a_contrib_db": pre["a_contrib_db"] if pre else None,
+        "post_a_contrib_db": post["a_contrib_db"] if post else None,
+        "post_a_drop_db": (pre["a_contrib_db"] - post["a_contrib_db"]) if (pre and post) else None,
+        "cut_latency_ms_after_drop_downbeat": cut_latency,
+    }
+    # Script lane audit: flanger and B LPF.
+    flanger = {}
+    for kind in ("FLANGER_LANE_WET", "FLANGER_LANE_FEEDBACK", "FLANGER_LANE_PERIOD"):
+        lanes = cp.rack_lanes(script, 0, kind)
+        in_lanes = cp.rack_lanes(script, 1, kind)
+        lane = lanes[0] if lanes else None
+        vals = {}
+        if lane:
+            for label, t in [("t0", 0.0), ("quarter", strike * 0.25), ("half", strike * 0.5),
+                             ("late", strike * 0.9375), ("strike", strike)]:
+                vals[label] = cp.eval_lane(lane, t)
+        flanger[kind] = {
+            "out_lane_count": len(lanes), "in_lane_count": len(in_lanes),
+            "min": min(lane["values"]) if lane else None,
+            "max": max(lane["values"]) if lane else None,
+            "values": vals,
+        }
+    in_lpf_envs = cp.script_envelopes(script, "IN", "LOW_PASS_HZ")
+    lpf_vals = {}
+    if in_lpf_envs:
+        env = in_lpf_envs[0]
+        for label, t in [("t0", 0.0), ("quarter", strike * 0.25), ("half", strike * 0.5),
+                         ("pre_strike_30ms", max(0.0, strike - 0.03)),
+                         ("strike", min(overlap, strike)),
+                         ("strike_plus_25ms", min(overlap, strike + 0.025)),
+                         ("end", overlap)]:
+            lpf_vals[label] = cp.eval_envelope(env, t)
+    in_rack = ((script.get("vc108Rack") or {}).get("decks") or [{}, {}])[1]
+    entry["script_audit"] = {
+        "flanger": flanger,
+        "in_lowpass_lane_count": len(in_lpf_envs),
+        "in_lowpass_values": lpf_vals,
+        "in_filter_mode": in_rack.get("filterMode"),
+    }
+    # PCM muffle evidence: B >4 kHz attenuation during tease.
+    muffle = band_measurement(ar, 4000.0, None, 0.0, strike, win_sec=0.25, hop_sec=0.125)
+    entry["pcm_b_muffle_gt4k"] = muffle
+    checks = {
+        "add_craft_drop_payoff_bar": bool(drop_payoff and drop_payoff.get("score", 0) >= 0.70 and
+                                          drop_payoff.get("buildTension", 0) >= 0.5 and
+                                          drop_payoff.get("subRiseDb", 0) >= 5.6),
+        "auto_selected_HOOK_BUILD_DROP": bool(r["auto_selected"] and craft.get("move") == "HOOK_BUILD_DROP"),
+        "move_shape_8_0": int(craft.get("teaseBars", 0)) == 8 and int(craft.get("carryBars", 1)) == 0,
+        "hook_loop_valid": bool(matched and float(matched.get("score", 0)) >= 0.75 and
+                                float(matched.get("vocalClosure", 0)) >= 0.65 and
+                                float(matched.get("hookSalience", 0)) >= 0.5 and
+                                loop_audit is not None and loop_audit["pass_spec_boundary"]),
+        "downbeat_error_le_20ms": downbeat_err_ms <= 20.0,
+        "landing_energy_step_in_drop_range": -1.5 <= ar["pcm_landing_energy_step"]["step_db"] <= 5.5,
+        "a_cut_within_20ms": cut_latency is not None and cut_latency <= 20.0,
+        "a_cut_at_least_12db": bool(pre and post and (pre["a_contrib_db"] - post["a_contrib_db"]) >= 12.0),
+        "flanger_lanes_present_only_on_A": all(
+            flanger[k]["out_lane_count"] >= 1 and flanger[k]["in_lane_count"] == 0 for k in flanger
+        ),
+        "flanger_wet_curve": bool(flanger["FLANGER_LANE_WET"]["values"] and
+                                  abs(flanger["FLANGER_LANE_WET"]["values"].get("t0", 1.0)) <= 0.02 and
+                                  abs(flanger["FLANGER_LANE_WET"]["values"].get("strike", 1.0)) <= 0.02 and
+                                  0.50 <= (flanger["FLANGER_LANE_WET"]["max"] or 0.0) <= 0.55),
+        "flanger_feedback_curve": bool(flanger["FLANGER_LANE_FEEDBACK"]["values"] and
+                                       abs(flanger["FLANGER_LANE_FEEDBACK"]["values"].get("t0", 0.0) - 0.45) <= 0.02 and
+                                       abs(flanger["FLANGER_LANE_FEEDBACK"]["values"].get("strike", 0.0) - 0.72) <= 0.02),
+        "flanger_period_curve": bool(flanger["FLANGER_LANE_PERIOD"]["values"] and
+                                     abs(flanger["FLANGER_LANE_PERIOD"]["values"].get("t0", 0.0) - 4.0 * bar_sec) <= 0.05 and
+                                     abs(flanger["FLANGER_LANE_PERIOD"]["values"].get("half", 0.0) - 2.0 * bar_sec) <= 0.05),
+        "b_lpf_950_to_1800_then_opens": bool(
+            lpf_vals and abs(lpf_vals.get("t0", 0.0) - 950.0) <= 100.0 and
+            abs(lpf_vals.get("half", 0.0) - 1375.0) <= 350.0 and
+            max(lpf_vals.get("pre_strike_30ms", 0.0), lpf_vals.get("strike", 0.0)) >= 1700.0 and
+            lpf_vals.get("strike_plus_25ms", 0.0) >= 19000.0
+        ),
+    }
+    entry["checks"] = checks
+    entry["pass"] = all(checks.values())
+    report["fixture"] = entry
+
+    # Real One Kiss -> This Is What You Came For: only if local raw audio exists.
+    one_dir = Path(args.onekiss_dir) if args.onekiss_dir else None
+    candidates = []
+    if one_dir and one_dir.is_dir():
+        for a_name, b_name in [("one-kiss.wav", "this-is-what-you-came-for.wav"),
+                               ("one_kiss.wav", "tiwycf.wav"),
+                               ("onekiss.wav", "tiwycf.wav")]:
+            if (one_dir / a_name).is_file() and (one_dir / b_name).is_file():
+                candidates.append((one_dir / a_name, one_dir / b_name))
+    if not candidates:
+        report["real_one_kiss"] = {
+            "status": "MISSING_INPUT",
+            "detail": "Raw One Kiss and This Is What You Came For audio are not present locally; "
+                      "no download or media model was used. Craft 6 real-track replication was NOT run.",
+            "searched_dir": str(one_dir) if one_dir else None,
+        }
+    else:
+        a_wav, b_wav = candidates[0]
+        report["real_one_kiss"] = {
+            "status": "INPUT_FOUND_BUT_NOT_RUN",
+            "detail": "Audio pair found locally, but the real-track analysis/render pipeline requires "
+                      "the production models; this acceptance harness never runs media models. "
+                      "Use the documented production analysis commands separately.",
+            "out_wav": str(a_wav), "in_wav": str(b_wav),
+        }
+    report["status"] = "PASS_WITH_MISSING_REAL_INPUT" if entry["pass"] else "FAIL"
+    return report
+
+
+# ---------------------------------------------------------------------------
+# Markdown summary
+# ---------------------------------------------------------------------------
+
+def write_summary_md(path: Path, report: Dict[str, Any]) -> None:
+    lines: List[str] = []
+    lines.append("# Craft host acceptance — measured results\n")
+    lines.append(f"- Base commit: `{report.get('base_commit')}`")
+    lines.append(f"- Host: `{report.get('host')}`")
+    lines.append(f"- Engine binary: `{report.get('bin')}`")
+    lines.append(f"- Renderer: `{report.get('renderer')}`")
+    lines.append(f"- Timestamp UTC: {report.get('timestamp_utc')}\n")
+    lines.append("Fixture checks are synthetic host fixtures driven through the real engine; "
+                 "real checks use existing cursor-pc gate WAV/analysis fixtures. "
+                 "The raw One Kiss pair is explicitly reported as missing if absent.\n")
+    for key in ("craft1_extractor", "craft2_pairs", "craft3_masks", "craft5_loops", "craft6_hook_drop"):
+        sec = report.get(key) or {}
+        lines.append(f"## {key} — {sec.get('status')}\n")
+        if key == "craft1_extractor":
+            f = sec.get("fixture_4min") or {}
+            lines.append(f"- Fixture 4:00: median extract {f.get('median_extract_ms')} ms, "
+                         f"cost_pass={f.get('cost_pass')}, drop_bar_pass={f.get('drop_bar_pass')}")
+            for r in f.get("runs") or []:
+                lines.append(f"  - run: {r.get('extract_ms')} ms, bars={r.get('bars')}, drop_bars={r.get('drop_bars')}")
+            rs = sec.get("real_summary") or {}
+            lines.append(f"- Real tracks: n={rs.get('count')}, median {rs.get('median_extract_ms')} ms, "
+                         f"max {rs.get('max_extract_ms')} ms, all<10ms={rs.get('all_under_10ms')}")
+            for r in sec.get("real_tracks") or []:
+                lines.append(f"  - {r['track']}: {r.get('extract_ms')} ms, {r.get('duration_ms')} ms, "
+                             f"bars={r.get('bars')}, loops={r.get('loops')}")
+        elif key == "craft2_pairs":
+            lines.append(f"- Selected pairs: {len(sec.get('pairs_selected') or [])}; "
+                         f"pass {sec.get('pass_count')}/{len(sec.get('pairs') or [])}")
+            for p in sec.get("pairs") or []:
+                craft = (p.get("plan") or {}).get("craft") or {}
+                lines.append(
+                    f"  - {p['out']}→{p['in']} gap={p['gap']:.5f} move={craft.get('move')} "
+                    f"tease={craft.get('teaseBars')} carry={craft.get('carryBars')} "
+                    f"mask={craft.get('mask')} loudSpan={p.get('pcm_loudness', {}).get('span_db')} dB "
+                    f"dualBass={p.get('probe_dual_bass_sec')} s (engine {p.get('engine_craftDualBassMs')} ms) "
+                    f"checks={p.get('checks')} pass={p.get('pass')}"
+                )
+                if not p.get("pass"):
+                    lines.append(f"    - failure detail: render_rc={p.get('render', {}).get('rc')} "
+                                 f"error={p.get('error')}")
+        elif key == "craft3_masks":
+            for name, e in (sec.get("fixtures") or {}).items():
+                lines.append(f"- {name}: pass={e.get('pass')} checks={e.get('checks')}")
+                if name == "key_clash":
+                    p = e.get("pcm") or {}
+                    lines.append(f"  - full 150-3500: atten {p.get('tease_150_3500_full', {}).get('b_attenuation_vs_source_db')} dB; "
+                                 f"core: {p.get('tease_150_3500_core', {}).get('b_attenuation_vs_source_db') if p.get('tease_150_3500_core') else None} dB")
+                elif name == "groove_clash":
+                    p = e.get("pcm") or {}
+                    lines.append(f"  - >4k: atten {p.get('tease_gt_4k', {}).get('b_attenuation_vs_source_db')} dB; "
+                                 f"script={e.get('script_audit')}")
+                else:
+                    p = e.get("pcm") or {}
+                    lines.append(f"  - unmaskedVocalClashSec={p.get('unmasked_vocal_clash_sec')} "
+                                 f"(frames both vocal {p.get('frames_both_vocal_gt_0_45')}, within6dB {p.get('frames_within_6db')})")
+                lines.append(f"  - plan={e.get('plan')}")
+        elif key == "craft5_loops":
+            rs = sec.get("real_summary") or {}
+            lines.append(f"- Real corpus loops: {rs.get('pass_spec_boundary')}/{rs.get('loop_count')} pass; failures={rs.get('failures')}")
+            e = sec.get("fixture") or {}
+            lines.append(f"- Fixture 2-bar vocal loop pair: pass={e.get('pass')} auto={e.get('auto_selected_expected_move')} "
+                         f"rank={e.get('selected_rank')} checks={e.get('checks')}")
+            lines.append(f"  - selected_loop={e.get('selected_loop')} audit={e.get('selected_loop_audit')}")
+            lines.append(f"  - wraps={e.get('wraps')} clicks={e.get('wrap_clicks')}")
+        elif key == "craft6_hook_drop":
+            e = sec.get("fixture") or {}
+            lines.append(f"- Fixture HOOK_BUILD_DROP: pass={e.get('pass')} auto={e.get('auto_selected_expected_move')} "
+                         f"rank={e.get('selected_rank')} checks={e.get('checks')}")
+            lines.append(f"  - landing={e.get('landing')}")
+            lines.append(f"  - a_cut={e.get('a_cut')}")
+            lines.append(f"  - script_audit={e.get('script_audit')}")
+            lines.append(f"  - pcm_b_muffle_gt4k={e.get('pcm_b_muffle_gt4k')}")
+            lines.append(f"- Real One Kiss pair: {sec.get('real_one_kiss')}")
+        lines.append("")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--bin", required=True, type=Path, help="djmix-analysis launcher")
+    ap.add_argument("--renderer", required=True, type=Path, help="loop_mix_renderer_ab_main")
+    ap.add_argument("--native-lib", type=Path, default=None, help="dir containing libbitchord_analysis.so")
+    ap.add_argument("--real-data", required=True, type=Path, help="gate data dir (wav/, reg/an-craft/)")
+    ap.add_argument("--work", required=True, type=Path)
+    ap.add_argument("--out", required=True, type=Path)
+    ap.add_argument("--onekiss-dir", default=None, help="optional local dir with one-kiss.wav and this-is-what-you-came-for.wav")
+    ap.add_argument("--base-commit", default=None)
+    ap.add_argument("--only", default=None, help="comma list: craft1,craft2,craft3,craft5,craft6")
+    args = ap.parse_args(argv)
+    args.bin = args.bin.resolve()
+    args.renderer = args.renderer.resolve()
+    args.real_data = args.real_data.resolve()
+    args.work = args.work.resolve()
+    args.out = args.out.resolve()
+    args.out.mkdir(parents=True, exist_ok=True)
+    args.work.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    if args.native_lib is not None:
+        env["JAVA_OPTS"] = f"-Djava.library.path={args.native_lib.resolve()} -Xmx1500m"
+    only = set((args.only or "craft1,craft2,craft3,craft5,craft6").split(","))
+    report: Dict[str, Any] = {
+        "base_commit": args.base_commit,
+        "host": os.uname().nodename,
+        "bin": str(args.bin),
+        "renderer": str(args.renderer),
+        "real_data": str(args.real_data),
+        "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    fixtures = fx.generate_all(args.work / "fixtures")
+    write_json(args.out / "fixtures.json", {
+        k: {kk: (str(vv) if isinstance(vv, Path) else vv) for kk, vv in v.items()}
+        for k, v in fixtures.items()
+    })
+    if "craft1" in only:
+        print("[craft-acceptance] craft1 extractor cost", flush=True)
+        report["craft1_extractor"] = check_craft1_extractor(args, env, fixtures, args.work)
+        write_json(args.out / "report.json", report)
+    if "craft2" in only:
+        print("[craft-acceptance] craft2 ten real pairs", flush=True)
+        report["craft2_pairs"] = check_craft2_pairs(args, env, args.work)
+        write_json(args.out / "report.json", report)
+    if "craft3" in only:
+        print("[craft-acceptance] craft3 clash masks", flush=True)
+        report["craft3_masks"] = check_craft3_masks(args, env, fixtures, args.work)
+        write_json(args.out / "report.json", report)
+    if "craft5" in only:
+        print("[craft-acceptance] craft5 loops", flush=True)
+        report["craft5_loops"] = check_craft5_loops(args, env, fixtures, args.work)
+        write_json(args.out / "report.json", report)
+    if "craft6" in only:
+        print("[craft-acceptance] craft6 hook build drop", flush=True)
+        report["craft6_hook_drop"] = check_craft6_hook(args, env, fixtures, args.work)
+        write_json(args.out / "report.json", report)
+    write_json(args.out / "report.json", report)
+    write_summary_md(args.out / "report.md", report)
+    statuses = {k: (report.get(k) or {}).get("status") for k in (
+        "craft1_extractor", "craft2_pairs", "craft3_masks", "craft5_loops", "craft6_hook_drop") if k in report}
+    print(json.dumps(statuses, indent=2), flush=True)
+    ok = all(v in ("PASS", "PASS_WITH_MISSING_REAL_INPUT") for v in statuses.values())
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

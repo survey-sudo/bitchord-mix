@@ -26,6 +26,7 @@ import com.music.bitchord.djmix.core.contracts.TelemetryEventType
 import com.music.bitchord.djmix.core.contracts.TerminalHandoffState
 import com.music.bitchord.djmix.core.contracts.TransitionGeometry
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
+import com.music.bitchord.djmix.core.learning.TransitionTasteAttribution
 import com.music.bitchord.djmix.core.machine.MixMachine
 import com.music.bitchord.djmix.core.machine.MixMachine.EngineStep
 import com.music.bitchord.playback.CrossfadeController
@@ -312,6 +313,8 @@ internal class EnginePlayer(
     private var anchor: TransitionPlanV1? = null
     /** The last mix that handed over (plan, generation, output frame) while its audio can still be in the capture ring. */
     private var handedOver: Triple<String, Long, Long>? = null
+    /** Exact completed identity for the short post-handover skip-attribution window. */
+    private var completedFeedback: Pair<TransitionPlanV1, EngineMixReceipt>? = null
     private var boundary: LongArray? = null
     private var lastDrops = 0
     private var lastLead = -1
@@ -744,6 +747,7 @@ internal class EnginePlayer(
         preparing = false
         anchor = null
         handedOver = null
+        completedFeedback = null
         entryFrame = 0L
         active = null
         successor = null
@@ -1626,6 +1630,7 @@ internal class EnginePlayer(
                     plannedOverlapMs = it.overlapDurationMs,
                 )
                 handedOver = Triple(it.planId, it.generation, v[1])
+                completedFeedback = if (receipt.safetyNet) null else it to receipt
                 controller.enginePreparer()?.completeEngineMix(it, outcome = "DONE", receipt = receipt)
             }
         } else if (activePlan != null || (activeTimeline?.safetyNet == true && (wasFading || wasFallbackFade || activeTimeline.running))) {
@@ -1660,6 +1665,7 @@ internal class EnginePlayer(
                 heardTakeoverFrame = heardTakeover,
                 plannedOverlapMs = plan.overlapDurationMs,
             )
+            completedFeedback = null
             controller.enginePreparer()?.completeEngineMix(plan, outcome = "FALLBACK", receipt = receipt)
         }
         val needsResolver = needsExoSource(items[next].item)
@@ -1840,9 +1846,45 @@ internal class EnginePlayer(
         }
     }
 
+    /** Capture the audible frozen identity before a skip/seek invalidates its native timeline. */
+    private fun recordUserFeedback(mediaItemIndex: Int, positionMs: Long, skip: Boolean) {
+        val prep = controller.enginePreparer() ?: return
+        val atFrame = heardFrame ?: return
+        val live = timeline
+        val plan = anchor?.takeIf { it.generation == live?.generation && it.planId == live.id }
+        if (skip) {
+            val signal = if (plan != null && live != null) {
+                TransitionTasteAttribution.skip(
+                    firstInFrame = live.firstIn,
+                    takeoverFrame = live.takeover,
+                    eventFrame = atFrame,
+                    outgoingPositionMs = position(),
+                    outgoingDurationMs = active?.frames?.div(48) ?: 0L,
+                )
+            } else completedFeedback?.let { (_, receipt) ->
+                TransitionTasteAttribution.completedSkip(receipt.firstInFrame, receipt.takeoverFrame, atFrame)
+            }
+            if (signal != null) {
+                val target = plan ?: completedFeedback?.first ?: return
+                prep.recordEngineFeedback(target, signal)
+            }
+            return
+        }
+        if (plan == null || live == null) return
+        val targetFrame = when {
+            presented != null && mediaItemIndex == shownIndex() ->
+                live.takeover + positionMs * 48L - live.takeoverInSource
+            mediaItemIndex == index -> base + positionMs * 48L
+            else -> return
+        }
+        val signal = TransitionTasteAttribution.seek(live.firstIn, live.takeover, atFrame, targetFrame) ?: return
+        prep.recordEngineFeedback(plan, signal, fromMs = shownPosition(), toMs = positionMs)
+    }
+
     override fun handleSeek(mediaItemIndex: Int, positionMs: Long, seekCommand: Int): ListenableFuture<*> {
         val skip = mediaItemIndex == nextIndex() && mediaItemIndex != index &&
             seekCommand in listOf(Player.COMMAND_SEEK_TO_NEXT, Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+        recordUserFeedback(mediaItemIndex, positionMs, skip)
         if (!skip && mediaItemIndex == index && state == Player.STATE_READY &&
             active != null && output != null && boundary == null && !pruned
         ) {

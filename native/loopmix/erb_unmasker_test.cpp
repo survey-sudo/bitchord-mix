@@ -13,6 +13,15 @@
 using bitchord::loopmix::vc108::ErbUnmasker;
 using bitchord::smart::dsp::RealFft;
 
+// Timing assertions are compiled out under ASan/UBSan/TSan.
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define ERB_UNMASKER_TEST_SANITIZED 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define ERB_UNMASKER_TEST_SANITIZED 1
+#endif
+#endif
+
 static int g_failures = 0;
 #define CHECK(cond, msg) do { \
   if (!(cond)) { std::fprintf(stderr, "FAIL %s\n", msg); ++g_failures; } \
@@ -239,8 +248,7 @@ static void cost() {
   const auto stop = std::chrono::steady_clock::now();
   const double us = std::chrono::duration<double, std::micro>(stop - start).count() / iterations;
   std::printf("%.2f us per 480-frame block\n", us);
-#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) && \
-    !(defined(__has_feature) && (__has_feature(address_sanitizer) || __has_feature(thread_sanitizer)))
+#if !defined(ERB_UNMASKER_TEST_SANITIZED)
   CHECK(us < 40.0, "cost under 40 us per 480-frame block");
 #endif
 }

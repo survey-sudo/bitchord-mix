@@ -10,7 +10,8 @@ import kotlin.math.round
  * Each signal maps to a fixed bounded delta via [TasteModel.deltaFor]:
  * - [ExplicitThumbsUp] / [ExplicitThumbsDown]: explicit Inspector rating.
  * - [EarlySkipWithin15s]: user skipped within 15 s after the mix started (one negative signal).
- * - [SeekBackDuringMix]: user sought backwards into the outgoing deck during the mix (one negative signal).
+ * - [SeekBackDuringMix]: user sought backwards during the mix without replaying its landing (one negative signal).
+ * - [TransitionReplay]: user scrubbed backwards across the landing to hear the transition again (+0.30).
  * - [ThreeConsecutivePlaythroughs]: three consecutive full playthroughs completed (+0.20,
  *   emitted once per completed 3-playthrough streak — see [TasteModel.noteFullPlaythrough]).
  */
@@ -20,6 +21,7 @@ enum class TasteSignal {
     ExplicitThumbsDown,
     EarlySkipWithin15s,
     SeekBackDuringMix,
+    TransitionReplay,
     ThreeConsecutivePlaythroughs,
     PostMixPlayedThrough,
 }
@@ -231,6 +233,9 @@ class TasteModel(var learningEnabled: Boolean = true) {
         /** Delta for a seek-back during the mix (one negative signal). */
         const val SEEK_BACK_DELTA: Double = -0.05
 
+        /** Positive Craft 8 signal for deliberately replaying the transition landing. */
+        const val TRANSITION_REPLAY_DELTA: Double = 0.30
+
         /** Bonus applied once per completed 3-consecutive-playthrough streak. */
         const val PLAYTHROUGH_STREAK_BONUS: Double = 0.20
 
@@ -249,6 +254,7 @@ class TasteModel(var learningEnabled: Boolean = true) {
             TasteSignal.ExplicitThumbsDown -> THUMBS_DOWN_DELTA
             TasteSignal.EarlySkipWithin15s -> EARLY_SKIP_DELTA
             TasteSignal.SeekBackDuringMix -> SEEK_BACK_DELTA
+            TasteSignal.TransitionReplay -> TRANSITION_REPLAY_DELTA
             TasteSignal.ThreeConsecutivePlaythroughs -> PLAYTHROUGH_STREAK_BONUS
             TasteSignal.PostMixPlayedThrough -> POST_MIX_PLAYED_THROUGH_DELTA
         }

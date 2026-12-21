@@ -153,7 +153,7 @@ class OrtStemEngine(
                         for (b in 0 until buffers) {
                             AudioCriticalWindow.awaitIfCritical { shouldStop() || releasePending }
                             if (shouldStop() || releasePending || Thread.currentThread().isInterrupted) return null
-                            if (!runInto(environment, active[b], tensor, outputs[b]!!, outShape, outFloats) { shouldStop() || releasePending }) return null
+                            if (!runInto(environment, active[b], tensor, outputs[b]!!, outShape, outFloats, arenaShrinkageEntry(files[b].name)) { shouldStop() || releasePending }) return null
                         }
                     }
                     // Native inference has now returned and closed its tensors. A superseded
@@ -198,6 +198,7 @@ class OrtStemEngine(
         output: ByteBuffer,
         shape: LongArray,
         floats: Int,
+        arenaShrinkage: Pair<String, String>?,
         isCancelled: () -> Boolean,
     ): Boolean {
         val inName = session.inputNames.first()
@@ -206,9 +207,9 @@ class OrtStemEngine(
         val pinnedFailure = OnnxTensor.createTensor(environment, output.asFloatBuffer(), shape).use { target ->
             runCatching {
                 OrtSession.RunOptions().use { options ->
-                    // Release SCNet's ~2.2 GB CPU arena scratch back to the OS after each chunk
-                    // instead of retaining it across the 90 s warm idle window (prevents LMK kills).
-                    options.addRunConfigEntry("memory.enable_memory_arena_shrinkage", "cpu:0")
+                    // Shrink the CPU arena after each chunk (arena sessions only; stem
+                    // sessions run arena-off, see arenaShrinkageEntry).
+                    arenaShrinkage?.let { options.addRunConfigEntry(it.first, it.second) }
                     // One SCNet chunk is a single 12-22 s native call that polls nothing, so a stop
                     // raised during it would otherwise wait the whole chunk out. Terminating the run
                     // hands the cores back within one graph node; the partial chunk is discarded.
@@ -235,7 +236,7 @@ class OrtStemEngine(
         AudioCriticalWindow.awaitIfCritical(isCancelled)
         if (isCancelled() || Thread.currentThread().isInterrupted) return false
         OrtSession.RunOptions().use { options ->
-            options.addRunConfigEntry("memory.enable_memory_arena_shrinkage", "cpu:0")
+            arenaShrinkage?.let { options.addRunConfigEntry(it.first, it.second) }
             session.run(mapOf(inName to input), options).use { result ->
                 val tensor = result.get(0) as? OnnxTensor ?: return false
                 val source = tensor.floatBuffer
@@ -397,6 +398,18 @@ class OrtStemEngine(
          * ceiling (2..4) so an 8-core phone is not stuck on the outdated 2-thread limit.
          * An explicit request above 2 is kept and clamped to 4.
          */
+        internal const val ARENA_SHRINKAGE_KEY = "memory.enable_memory_arena_shrinkage"
+        internal const val ARENA_SHRINKAGE_VALUE = "cpu:0"
+
+        /**
+         * The arena-shrinkage run-config entry for [fileName]'s session, or null when that
+         * session runs without the CPU arena (stem models, see [NpuSession.useCpuArenaAllocator]):
+         * ORT may reject a shrinkage request when there is no arena to shrink, failing the run.
+         * Both the pinned and fallback run paths apply exactly this entry.
+         */
+        internal fun arenaShrinkageEntry(fileName: String): Pair<String, String>? =
+            if (NpuSession.useCpuArenaAllocator(fileName)) ARENA_SHRINKAGE_KEY to ARENA_SHRINKAGE_VALUE else null
+
         internal fun stemWorkerThreads(
             requested: Int,
             processors: Int = Runtime.getRuntime().availableProcessors(),

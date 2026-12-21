@@ -860,6 +860,8 @@ class DjmixServices(
             TasteSignal.EarlySkipWithin15s -> row.outcome.copy(earlySkipAtMs = row.outcome.earlySkipAtMs ?: command.atMs)
             TasteSignal.SeekBackDuringMix -> if (row.outcome.seekBackAtMs != null) row.outcome else row.outcome.copy(
                 seekBackAtMs = command.atMs, seekFromMs = command.fromMs, seekToMs = command.toMs)
+            TasteSignal.TransitionReplay -> if (row.outcome.replayAtMs != null) row.outcome else row.outcome.copy(
+                replayAtMs = command.atMs, seekFromMs = command.fromMs, seekToMs = command.toMs)
             TasteSignal.ExplicitThumbsUp -> row.outcome.copy(explicit = 1)
             TasteSignal.ExplicitThumbsDown -> row.outcome.copy(explicit = -1)
             TasteSignal.PostMixPlayedThrough -> row.outcome.copy(playedThroughAtMs = row.outcome.playedThroughAtMs ?: command.atMs)

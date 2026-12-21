@@ -53,11 +53,13 @@ data class ContextOutcome(
     val seekBackAtMs: Long? = null,
     val seekFromMs: Long? = null,
     val seekToMs: Long? = null,
+    val replayAtMs: Long? = null,
     val playedThroughAtMs: Long? = null,
     val earlySkipWindowMs: Long = 5_000,
 ) {
     val value: Double get() = explicit?.toDouble() ?: when {
         earlySkipAtMs != null || seekBackAtMs != null -> -1.0
+        replayAtMs != null -> .30
         playedThroughAtMs != null -> .25
         else -> 0.0
     }
