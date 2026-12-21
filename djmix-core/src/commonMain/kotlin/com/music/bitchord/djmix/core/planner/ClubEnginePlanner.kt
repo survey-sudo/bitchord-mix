@@ -807,7 +807,18 @@ internal object ClubEnginePlanner {
                     val worstBeatLag = AcousticMixVerifier.gridKickLags(request, frozen).maxOfOrNull { abs(it) }
                     if (worstBeatLag != null && worstBeatLag > limit) continue
                     val mask = TeaseMaskResolver.resolve(out, incoming, frozen)
-                    if (!floor && (mask.keyClash || mask.grooveClash || mask.vocalClash)) continue
+                    // Spec eligibility, not a blanket mask ban. Stage 4 hard gates:
+                    // CROSSING_FILTERS_8 requires "no GROOVE_CLASH; bothVocalSec <= 0.8 s",
+                    // PHRASE_LOOP_CARRY forbids only "B sings heavily in run-up, mid-phrase
+                    // loop cut, key clash, or cooldown" (its vocal gate is the run-up check
+                    // in CraftPlanner.landing), and Tier 2 (bothVocalSec > 1.2 s) prescribes
+                    // attenuating the secondary vocal band inside the blend -- for
+                    // HOOK_BUILD_DROP a "Warm Muffled LPF (950 Hz -> 1,800 Hz) on Deck B ...
+                    // so B's vocal sits recognizably muffled beneath A's looping ad-lib".
+                    // CraftCurves implements exactly those dips, so a vocal mask disqualifies
+                    // only CROSSING_FILTERS_8; key and groove exclusions are unchanged.
+                    if (!floor && (mask.keyClash || mask.grooveClash ||
+                            (mask.vocalClash && kind == CraftMove.CROSSING_FILTERS))) continue
                     if (mask.keyClash && mask.grooveClash && tease > 4) {
                         shortMask = true
                         continue
