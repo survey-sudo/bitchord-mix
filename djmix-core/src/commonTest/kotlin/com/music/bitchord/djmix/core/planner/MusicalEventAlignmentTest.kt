@@ -12,12 +12,17 @@ import com.music.bitchord.djmix.core.contracts.RenderGeometryV1
 import com.music.bitchord.djmix.core.contracts.SectionType
 import com.music.bitchord.djmix.core.contracts.SongStructureV3
 import com.music.bitchord.djmix.core.contracts.StructureSectionV3
+import com.music.bitchord.djmix.core.contracts.TempoKnot
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
+import com.music.bitchord.djmix.core.contracts.TransitionGeometry
+import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
+import com.music.bitchord.djmix.core.contracts.Vc108Choreography
 import kotlin.math.abs
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class MusicalEventAlignmentTest {
@@ -193,6 +198,105 @@ class MusicalEventAlignmentTest {
         val loop = deck(10_000.0).copy(loopStartFrame = 2000, loopEndFrame = 4000, releaseAtFrame = 10_000.0)
         assertEquals(4_000.0, MusicalEventAlignment.sourceAt(loop, strike, 1000))
         assertEquals(4_500.0, MusicalEventAlignment.sourceAt(loop, strike + 500, 1000))
+    }
+
+    @Test fun aMisplacedBeatIsRejectedInsteadOfReportedAsAKick() {
+        val clean = track("out", 500)
+        // One detected beat 45 ms early: its neighbours on the 500 ms line make it a stray, not a kick.
+        val misplaced = clean.beatsMs.map { if (it == 120_500L) 120_455L else it }
+        assertNull(MusicalEventAlignment.detectedBeatAt(misplaced, 120_500.0, 120.0))
+        assertEquals(120_000L, MusicalEventAlignment.detectedBeatAt(misplaced, 120_000.0, 120.0))
+        assertEquals(121_000L, MusicalEventAlignment.detectedBeatAt(misplaced, 121_000.0, 120.0))
+        val sr = 48_000
+        val plan = simpleBlendPlan()
+        val incoming = track("in", 500)
+        val cleanLags = MusicalEventAlignment.beatLagsMs(plan, linearGeometry(plan, sr), clean, incoming, sr)
+        val lags = MusicalEventAlignment.beatLagsMs(plan, linearGeometry(plan, sr),
+            clean.copy(beatsMs = misplaced), incoming, sr)
+        assertEquals(cleanLags.size - 1, lags.size, "the coincidence on the stray beat is dropped")
+        assertTrue(lags.all { abs(it) <= 1.0 }, "$lags")
+    }
+
+    @Test fun aConstantThirtyMillisecondGridOffsetIsStillMeasured() {
+        val sr = 48_000
+        val out = track("out", 500)
+        val incoming = track("in", 500)
+        val shifted = incoming.copy(beatsMs = incoming.beatsMs.map { it + 30 })
+        val plan = simpleBlendPlan()
+        val lags = MusicalEventAlignment.beatLagsMs(plan, linearGeometry(plan, sr), out, shifted, sr)
+        assertTrue(lags.size >= 5, "every coincidence stays observed: $lags")
+        assertTrue(lags.all { abs(it - 30.0) <= 1.0 }, "$lags")
+    }
+
+    @Test fun longSweepCoincidencesUseTheLocalPulseTempoBasis() {
+        val sr = 48_000
+        val pulseA = 120.0
+        val pulseB = 75.0
+        val globalInBpm = 75.45 // average analysis BPM, off the local pulse that built the sweep
+        val timing = assertNotNull(LongSweepTiming.of(pulseA, pulseB))
+        val exit = 120_000L
+        val entry = 80_000L
+        val out = track("out", 500)
+        val incoming = track("in", 500).copy(bpm = globalInBpm,
+            beatsMs = (0L..240_000L step 800L).toList(),
+            downbeatsMs = (0L..240_000L step 3_200L).toList())
+        val plan = TransitionPlanV1(planId = "long-sweep-clock", generation = 1, outTrackId = "out", inTrackId = "in",
+            djLevel = DjLevel.CLUB, geometry = TransitionGeometry.STRAIGHT,
+            frozenExitMs = exit, frozenEntryMs = entry, swapDownbeatMs = exit + timing.strikeMs,
+            overlapDurationMs = timing.releaseMs, barDurationMs = timing.overlapBarMs,
+            tempoKnots = listOf(TempoKnot(0, exit, pulseA)),
+            recipeId = DjTechnique.PHRASE_BLEND.trueDjRecipeId, recipeName = "Long sweep",
+            recipeParams = mapOf("clubEngine" to 1.0, "incomingHoldSec" to timing.entrySec,
+                "incomingBeatSec" to 60.0 / globalInBpm),
+            choreography = Vc108Choreography(DjTechnique.PHRASE_BLEND, outgoingRate = timing.ratio,
+                incomingRate = 1.0 / timing.ratio, beatMatched = true, longSweep = true,
+                blendTempoClock = timing.clock, tempoGlide = timing.glide))
+        val clock = assertNotNull(BlendTempoClock.from(plan))
+        val (outBeat, inBeat) = MusicalEventAlignment.coincidenceBeatSeconds(plan, out, incoming, clock)
+        assertEquals(0.5, outBeat, 1e-9)
+        assertEquals(0.8, inBeat, 1e-9)
+        val endSec = plan.overlapDurationMs / 1000.0
+        val times = clock.knotTimes(endSec)
+        fun deck(startMs: Long, deck: DeckTarget): DeckRenderSetupV1 {
+            val positions = times.map { (startMs / 1000.0 + clock.advance(deck, it)) * sr }
+            return DeckRenderSetupV1(regionStartSec = 0.0, frameCount = (positions.maxOrNull()!! + sr).toInt(),
+                loopStartFrame = 0, loopEndFrame = 0, releaseAtFrame = null,
+                knotFrames = times.map { it * sr }, knotPositions = positions,
+                runOn = deck == DeckTarget.IN, stopAtMixSec = endSec, prerollSec = 0.0, levelGain = 1f,
+                fadeOutTrackSec = null)
+        }
+        val geometry = RenderGeometryV1(deck(exit, DeckTarget.OUT), deck(entry, DeckTarget.IN),
+            handoverMixSec = endSec, handoverTrackSec = entry / 1000.0 + clock.advance(DeckTarget.IN, endSec),
+            incomingStartMixSec = 0.0, incomingStartTrackSec = entry / 1000.0, highQuality = true)
+        val lags = MusicalEventAlignment.beatLagsMs(plan, geometry, out, incoming, sr)
+        assertTrue(lags.size >= 12, "expected one observation per shared pulse beat, got ${lags.size}")
+        assertTrue(lags.all { abs(it) <= 2.0 }, "local pulse clock must stay on both grids: $lags")
+    }
+
+    private fun simpleBlendPlan(overlapMs: Long = 4_000L) = TransitionPlanV1(
+        planId = "lag-measurement", generation = 1, outTrackId = "out", inTrackId = "in",
+        djLevel = DjLevel.CLUB, geometry = TransitionGeometry.STRAIGHT,
+        frozenExitMs = 120_000L, frozenEntryMs = 8_000L, swapDownbeatMs = 122_000L,
+        overlapDurationMs = overlapMs, barDurationMs = 2_000L,
+        recipeId = DjTechnique.PHRASE_BLEND.trueDjRecipeId, recipeName = "blend",
+        recipeParams = mapOf("clubEngine" to 1.0, "incomingHoldSec" to 0.0),
+        choreography = Vc108Choreography(DjTechnique.PHRASE_BLEND, beatMatched = true),
+    )
+
+    private fun linearGeometry(plan: TransitionPlanV1, sr: Int): RenderGeometryV1 {
+        val end = plan.overlapDurationMs / 1000.0
+        fun deck(startMs: Long, runOn: Boolean) = DeckRenderSetupV1(
+            regionStartSec = 0.0, frameCount = ((startMs + plan.overlapDurationMs + 5_000L) * sr / 1000L).toInt(),
+            loopStartFrame = 0, loopEndFrame = 0, releaseAtFrame = null,
+            knotFrames = listOf(0.0, end * sr),
+            knotPositions = listOf(startMs * sr / 1000.0, (startMs + plan.overlapDurationMs) * sr / 1000.0),
+            runOn = runOn, stopAtMixSec = end + 1.0, prerollSec = 0.0, levelGain = 1f, fadeOutTrackSec = null,
+        )
+        return RenderGeometryV1(
+            out = deck(plan.frozenExitMs, false), inbound = deck(plan.frozenEntryMs, true),
+            handoverMixSec = end + 1.0, handoverTrackSec = (plan.frozenEntryMs + plan.overlapDurationMs) / 1000.0 + 1.0,
+            incomingStartMixSec = 0.0, incomingStartTrackSec = plan.frozenEntryMs / 1000.0, highQuality = true,
+        )
     }
 
     private fun track(id: String, beatMs: Long): TrackAnalysisV3 {

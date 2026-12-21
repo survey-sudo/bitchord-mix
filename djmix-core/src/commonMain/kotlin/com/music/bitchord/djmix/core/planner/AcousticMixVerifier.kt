@@ -923,9 +923,11 @@ object AcousticMixVerifier {
         val bridgeAnchor = if (move.harmonicWash) (plan.swapDownbeatMs - plan.frozenExitMs).toDouble() else
             maxOf(plan.approachMs, (move.incomingLoopReleaseMixSec ?: plan.recipeParams["incomingHoldSec"] ?: 0.0) * 1000)
         val tempoClock = BlendTempoClock.from(plan)
-        val observations = tempoClock?.coincidenceTimes(60.0 / request.outTrack.bpm,
-            60.0 / request.inTrack.bpm, bridgeAnchor / 1000)?.map { it * 1000 }
-            ?: generateSequence(bridgeAnchor) { it + coincidence }
+        val observations = tempoClock?.let { shared ->
+            val (outBeatSec, inBeatSec) = MusicalEventAlignment.coincidenceBeatSeconds(
+                plan, request.outTrack, request.inTrack, shared)
+            shared.coincidenceTimes(outBeatSec, inBeatSec, bridgeAnchor / 1000)
+        }?.map { it * 1000 } ?: generateSequence(bridgeAnchor) { it + coincidence }
         return observations.takeWhile { it <= plan.overlapDurationMs }.mapNotNull { time ->
             val a = plan.outgoingRhythmAt(time)
             val b = plan.incomingAt(time)

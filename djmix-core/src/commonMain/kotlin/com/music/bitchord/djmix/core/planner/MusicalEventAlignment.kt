@@ -10,6 +10,7 @@ import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.contracts.VocalForegroundSpan
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /** Source identity of the audible swap, independent of the outgoing wall-clock origin. */
 object MusicalEventAlignment {
@@ -27,6 +28,11 @@ object MusicalEventAlignment {
     private const val UNSUNG = .25f
     private const val MAX_EVENT_ERROR_MS = 15.0
     private const val EVENT_SNAP_MS = 40.0
+    /** A beat further than this from the line through its neighbours is a detector slip, not a kick on the grid. */
+    private const val LOCAL_LINE_TOLERANCE_MS = 20.0
+    /** Neighbours agreeing with a candidate line this closely define it; a stray half-beat does not. */
+    private const val LOCAL_LINE_INLIER_MS = 15.0
+    private const val LOCAL_LINE_BEATS = 4
     /** Below [MAX_EVENT_ERROR_MS] so frame rounding in the built geometry cannot cross it. */
     private const val LOOPED_EVENT_SNAP_MS = 12.0
 
@@ -154,13 +160,66 @@ object MusicalEventAlignment {
     /**
      * The detected beat that belongs to [sourceMs], or null when none does. A beat more than half a beat away is a
      * neighbour of one the detector missed, or the last one before the drums stop: it says nothing about this moment.
+     * A beat that is itself a stray off the line through its neighbours is a detector slip, not a kick on the grid.
      */
     fun detectedBeatAt(beats: List<Long>, sourceMs: Double, bpm: Double): Long? {
         if (!sourceMs.isFinite() || bpm <= 0.0) return null
         val index = beats.binarySearch(sourceMs.toLong())
         val next = if (index >= 0) index else -index - 1
-        return listOfNotNull(beats.getOrNull(next - 1), beats.getOrNull(next))
-            .minByOrNull { abs(it - sourceMs) }?.takeIf { abs(it - sourceMs) <= 30_000.0 / bpm }
+        val candidates = listOfNotNull(
+            beats.getOrNull(next - 1)?.let { next - 1 to it },
+            beats.getOrNull(next)?.let { next to it },
+        )
+        val picked = candidates.minByOrNull { abs(it.second - sourceMs) } ?: return null
+        if (abs(picked.second - sourceMs) > 30_000.0 / bpm) return null
+        val stray = localBeatLineStrayMs(beats, picked.first, bpm)
+        if (stray != null && abs(stray) > LOCAL_LINE_TOLERANCE_MS) return null
+        return picked.second
+    }
+
+    /**
+     * How far the beat at [index] lies from the straight line through its nearest neighbours, or null when the
+     * neighbours do not establish one. Neighbours are numbered by the nominal beat so missed beats keep their place;
+     * the line is chosen from the pair of neighbours that holds the most other neighbours within
+     * [LOCAL_LINE_INLIER_MS], which keeps a stray half-beat or a single slipped detection from defining it.
+     */
+    private fun localBeatLineStrayMs(beats: List<Long>, index: Int, bpm: Double): Double? {
+        val period = 60_000.0 / bpm
+        if (!period.isFinite() || period <= 0.0) return null
+        val centre = beats[index]
+        val neighbours = ArrayList<Pair<Int, Long>>(2 * LOCAL_LINE_BEATS)
+        for (j in maxOf(0, index - LOCAL_LINE_BEATS)..minOf(beats.lastIndex, index + LOCAL_LINE_BEATS)) {
+            if (j == index) continue
+            val n = ((beats[j] - centre) / period).roundToInt()
+            if (n == 0 || abs(n) > LOCAL_LINE_BEATS) continue
+            neighbours += n to beats[j]
+        }
+        if (neighbours.size < 2) return null
+        var inliers: List<Pair<Int, Long>> = emptyList()
+        var error = Double.MAX_VALUE
+        for (a in neighbours.indices) for (b in a + 1 until neighbours.size) {
+            val (n1, t1) = neighbours[a]
+            val (n2, t2) = neighbours[b]
+            if (n1 == n2) continue
+            val slope = (t2 - t1).toDouble() / (n2 - n1)
+            if (!slope.isFinite() || slope !in .85 * period..1.15 * period) continue
+            val origin = t1 - slope * n1
+            val fit = neighbours.filter { abs(it.second - (origin + slope * it.first)) <= LOCAL_LINE_INLIER_MS }
+            val total = fit.sumOf { abs(it.second - (origin + slope * it.first)) }
+            if (fit.size > inliers.size || fit.size == inliers.size && total < error) {
+                inliers = fit
+                error = total
+            }
+        }
+        if (inliers.size < 2 || inliers.map { it.first }.distinct().size < 2) return null
+        val meanN = inliers.sumOf { it.first } / inliers.size.toDouble()
+        val meanT = inliers.sumOf { it.second } / inliers.size.toDouble()
+        val spread = inliers.sumOf { (it.first - meanN) * (it.first - meanN) }
+        if (spread <= 0.0) return null
+        val slope = inliers.sumOf { (it.first - meanN) * (it.second - meanT) } / spread
+        if (!slope.isFinite() || slope <= 0.0) return null
+        val origin = meanT - meanN * slope
+        return centre - origin
     }
 
     /** Beat-lock observations from installed source maps, never the planner's average-BPM clock. */
@@ -189,14 +248,33 @@ object MusicalEventAlignment {
             return (detectedBeatAt(track.beatsMs, source, track.bpm) ?: return null).minus(source) / rate
         }
         val clock = BlendTempoClock.from(plan)
-        val observations = clock?.coincidenceTimes(60.0 / out.bpm, 60.0 / incoming.bpm, start / 1000)
-            ?.map { it * 1000 } ?: generateSequence(start) { it + step }
+        val observations = clock?.let { shared ->
+            val (outBeatSec, inBeatSec) = coincidenceBeatSeconds(plan, out, incoming, shared)
+            shared.coincidenceTimes(outBeatSec, inBeatSec, start / 1000)
+        }?.map { it * 1000 } ?: generateSequence(start) { it + step }
         return observations.takeWhile { it <= plan.overlapDurationMs }
             .mapNotNull { at ->
                 val a = error(geometry.out, out, at)
                 val b = error(geometry.inbound, incoming, at)
                 if (a != null && b != null) b - a else null
             }.toList()
+    }
+
+    /**
+     * The beat periods the shared clock was fitted on: the outgoing pulse recorded on the plan's first tempo knot
+     * (local to the landing when the planner fitted one, otherwise the track's average BPM), and the incoming pulse
+     * that the clock's own ratio puts on the same basis. A half-time long sweep then samples its local grid instead
+     * of drifting against global BPMs.
+     */
+    internal fun coincidenceBeatSeconds(
+        plan: TransitionPlanV1, out: TrackAnalysisV3, incoming: TrackAnalysisV3, clock: BlendTempoClock,
+    ): Pair<Double, Double> {
+        val pulse = plan.tempoKnots.firstOrNull { it.mixTimeMs == 0L && it.bpm > 0.0 }?.bpm?.takeIf { it.isFinite() } ?: out.bpm
+        val outgoing = 60.0 / pulse
+        val fold = TempoBridgePlanner.octaveFold(out.bpm, incoming.bpm)
+        val incomingBeat = if (outgoing.isFinite() && outgoing > 0.0 && clock.outgoingEndRate > 0.0)
+            fold * outgoing / clock.outgoingEndRate else 60.0 / incoming.bpm
+        return outgoing to incomingBeat
     }
 
     /** Physical source milliseconds, including captured loops and their END release. */
