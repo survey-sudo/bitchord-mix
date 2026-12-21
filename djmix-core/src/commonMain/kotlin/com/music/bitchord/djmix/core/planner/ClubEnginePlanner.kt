@@ -345,7 +345,8 @@ internal object ClubEnginePlanner {
                     }
                     // Bounded seed recovery: the geometry an unearned DROP_SWAP would have
                     // taken on this pair (derived before the payoff guard discards it) is
-                    // offered to this anchored search as an exact start/cue seed. The seeded
+                    // offered to this anchored search as an exact start/cue seed on the
+                    // legacy clock, so seeded candidates never displace blend-clock ones. The seeded
                     // placement runs every ordinary S2 guard in place(); nothing is renamed
                     // or rescored, and the seed source itself is never collected. At most
                     // three derivations (attempt rotation, compact fallback included), all
@@ -368,7 +369,7 @@ internal object ClubEnginePlanner {
                                     deriveDiscardedGeometry = true) ?: break
                             seedRejected += seed.frozenExitMs to seed.frozenEntryMs
                             val seeded = place(request, recipe, move, context, tried, compact = false,
-                                gates = PlacementGates(), budget = budget,
+                                gates = PlacementGates(), budget = budget, blendClock = false,
                                 seededStartMs = seed.frozenExitMs, seededCueMs = seed.frozenEntryMs) ?: continue
                             tried += seeded.frozenExitMs to seeded.frozenEntryMs
                             if ((straight + this).any { it.frozenExitMs == seeded.frozenExitMs &&
@@ -1700,6 +1701,15 @@ internal object ClubEnginePlanner {
             val fitLimit = inEnd - (incomingAdvance + settleRunwayMs)
 
             fun cuesForExit(energeticExit: Boolean): List<Long> {
+                // Seeded quiet entries (cue before B's groove) may only take over on the
+                // groove arrival itself: the first measured arrival at or after the groove
+                // onset. Later arrivals are reached by the ordinary searches; seeding them
+                // would spend B's quiet intro under A without landing on the groove.
+                if (seededCueMs != null && candidateGroove != null && seededCueMs < candidateGroove) {
+                    val firstGrooveArrival = context.incomingArrivals.filter { it >= candidateGroove }.minOrNull()
+                        ?: candidateGroove
+                    if (seededCueMs + strikeInAdvance != firstGrooveArrival) return emptyList()
+                }
                 val effectiveGroove = if (energeticExit && !relaxedAdmission) candidateGroove else null
                 // B's arrival is where the handover should finish, not where B should start. With a loud A the
                 // groove floor below keeps B out of its quiet intro, which spends the arrival underneath A.
@@ -1863,7 +1873,8 @@ internal object ClubEnginePlanner {
                 if (startCues.isEmpty()) { gates.cue++; return@firstOrNull false }
                 // B may start in its quiet intro only under an A that keeps playing until the handover.
                 val quietStart = landOnSections && candidateGroove != null && startCues.all { it < candidateGroove }
-                if ((landOnArrival || quietStart) && !holdsUntilLanding(out, (start + lead).roundToLong(),
+                val seededQuiet = seededCueMs != null && candidateGroove != null && seededCueMs < candidateGroove
+                if ((landOnArrival || quietStart || seededQuiet) && !holdsUntilLanding(out, (start + lead).roundToLong(),
                         (start + sourceBeforeStrike).roundToLong(), outBar)) { gates.cue++; return@firstOrNull false }
                 val cueCandidate = if (seededCueMs != null) seededCueMs
                 else if (!sectionHandover && !energeticExit && !relaxedAdmission && localExitEnergy != null) {
