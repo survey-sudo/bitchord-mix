@@ -43,11 +43,11 @@ object QaCapturePolicy {
         val outs = entries.filter { tokens(it.first).startsWith(OUT_TOKENS) }
         val ins = entries.filter { tokens(it.first).startsWith(IN_TOKENS) }
         return when {
-            outs.isEmpty() -> Refused("out track not found: no library title starts with 'One Kiss'")
-            ins.isEmpty() -> Refused("in track not found: no library title starts with 'This Is What You Came For'")
-            outs.size > 1 -> Refused("ambiguous out track: ${outs.size} library titles start with 'One Kiss'")
-            ins.size > 1 -> Refused("ambiguous in track: ${ins.size} library titles start with 'This Is What You Came For'")
-            else -> Found(outs.single().third, ins.single().third, outs.single().first, ins.single().first)
+            outs.isEmpty() -> PairMatch.Refused("out track not found: no library title starts with 'One Kiss'")
+            ins.isEmpty() -> PairMatch.Refused("in track not found: no library title starts with 'This Is What You Came For'")
+            outs.size > 1 -> PairMatch.Refused("ambiguous out track: ${outs.size} library titles start with 'One Kiss'")
+            ins.size > 1 -> PairMatch.Refused("ambiguous in track: ${ins.size} library titles start with 'This Is What You Came For'")
+            else -> PairMatch.Found(outs.single().third, ins.single().third, outs.single().first, ins.single().first)
         }
     }
 
