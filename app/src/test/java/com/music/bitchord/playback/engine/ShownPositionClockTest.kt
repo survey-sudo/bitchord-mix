@@ -1,31 +1,39 @@
 package com.music.bitchord.playback.engine
 
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * The shown-position clock a persistent MediaController extrapolates from, driven by a fake
- * DAC whose rate sits 260 ppm off wall clock (the rate the on-device traces measured).
+ * RED-BEFORE evidence against the candidate at 353e5228 (no production changes).
  *
- * The controller model is Media3's: it holds the last published (position, wall) pair — the
- * session stamps `eventTimeMs` at publish — and runs the position forward at the shown speed
- * (1x) on wall clock until the next publish. The writer republishes its audio-clock snapshot
- * every 20 ms of wall time; the player poll runs every 20 ms, slipping up to ~110 ms under
- * load as the traces show.
+ * This file must compile on that base, where neither `ShownPositionClock` nor
+ * `AudioPresentation` exists — referencing them (as the green-branch version of this test
+ * does) is exactly what made run 50849853750 fail to compile
+ * (`'operator' modifier is required on 'fun <T> Comparable<T>.compareTo'` at the
+ * `errorMs > maxErrorMs` comparison, downstream of the unresolved references).
  *
- * The legacy policy models the pre-fix player: the supplier returns the writer's raw frames
- * (up to one writer block stale beside the session's newer timestamp) and steady playback
- * never re-publishes. It must breach 20 ms — that is the bug. The production policy
- * ([ShownPositionClock]) must stay inside 20 ms across steady playback, a seek and a takeover.
+ * So the policy under test here is an in-test replica of the candidate's behaviour,
+ * taken from the code at 353e5228:
+ * - `EnginePlayer.shownPosition()` returns the writer's raw source frames (`out.source`)
+ *   beside the session's newer `elapsedRealtime()` stamp — no extrapolation of the
+ *   writer reading to the state-build instant;
+ * - steady playback never re-publishes (periodic session updates are off; the 20 ms poll
+ *   invalidates only on events: seek, play/pause, present/cross);
+ * - a persistent MediaController therefore extrapolates the last published
+ *   `(position, wall)` pair at 1x on wall clock for minutes.
+ *
+ * Driven by a fake DAC 260 ppm off wall clock (the rate the on-device traces measured),
+ * that policy must breach the 20 ms shown-vs-heard bound for the sync reason: DAC-vs-wall
+ * rate drift accumulating unbounded between event publishes. The first test asserts the
+ * bound and FAILS on the candidate; on the fixed branch the production policy
+ * (atomic audio-clock snapshot extrapolated to the build instant, drift-gated re-publish)
+ * holds it — see the green-branch `ShownPositionClockTest` there.
  */
 class ShownPositionClockTest {
 
     private companion object {
         const val DAC_RATE = 1.00026 // device playback head vs wall clock, from the traces
         const val WRITER_BLOCK_MS = 20L
-        const val POLL_MS = 20L
         const val DURATION_MS = 180_000L
         const val SEEK_WALL_MS = 90_000L
         const val SEEK_JUMP_MS = 30_000L
@@ -45,123 +53,58 @@ class ShownPositionClockTest {
         }
     }
 
-    private fun snapshotAt(wallMs: Long): AudioPresentation {
-        val frames = heardMs(wallMs) * ShownPositionClock.FRAMES_PER_MS
-        return AudioPresentation(frames, frames, -1L, wallMs * 1_000_000L)
-    }
-
-    private data class Run(val maxErrorMs: Long, val refreshes: Int)
+    /** The writer reading a controller-facing supplier gets at [wallMs]: the last completed block. */
+    private fun writerPositionMs(wallMs: Long): Long =
+        heardMs(wallMs - wallMs % WRITER_BLOCK_MS)
 
     /**
-     * @param production true: the fixed policy (snapshot extrapolated to the build instant,
-     * drift-gated re-publish from the poll). false: the legacy policy (raw writer frames,
-     * publish on events only).
+     * Max |controller-shown − heard| under the candidate policy: raw writer frames at
+     * publish, publishes on events only (initial play, the seek, the takeover), and
+     * wall-clock extrapolation at 1x between publishes.
      */
-    private fun run(production: Boolean): Run {
-        var snapshot = snapshotAt(0L)
+    private fun currentPolicyMaxErrorMs(): Long {
         var publishedPosMs = -1L
         var publishedWallMs = 0L
-        var refreshes = 0
-
-        fun publish(posMs: Long, wallMs: Long) {
-            publishedPosMs = posMs
-            publishedWallMs = wallMs
-            refreshes++
-        }
-
-        fun shownAt(wallMs: Long, snapshot: AudioPresentation): Long =
-            if (production) {
-                ShownPositionClock.extrapolate(snapshot, wallMs * 1_000_000L, playing = true)
-                    .sourceFrames / ShownPositionClock.FRAMES_PER_MS
-            } else {
-                snapshot.sourceFrames / ShownPositionClock.FRAMES_PER_MS
-            }
-
-        // Initial publish (play), as both policies do.
-        publish(shownAt(0L, snapshot), 0L)
-
-        var nextWriterWall = WRITER_BLOCK_MS
-        var nextPollWall = POLL_MS
-        var pollCount = 0
         var maxErrorMs = 0L
         var wallMs = 0L
         while (wallMs <= DURATION_MS) {
-            if (wallMs == nextWriterWall) {
-                snapshot = snapshotAt(wallMs)
-                nextWriterWall += WRITER_BLOCK_MS
-            }
-            if (wallMs == SEEK_WALL_MS || wallMs == TAKEOVER_WALL_MS) {
-                // A seek and a presentation both publish fresh state in the real player.
-                snapshot = snapshotAt(wallMs)
-                publish(shownAt(wallMs, snapshot), wallMs)
-            } else if (wallMs == nextPollWall) {
-                pollCount++
-                if (production) {
-                    val actualMs = shownAt(wallMs, snapshot)
-                    if (ShownPositionClock.needsRefresh(actualMs, publishedPosMs, publishedWallMs, wallMs, SPEED)) {
-                        publish(actualMs, wallMs)
-                    }
-                }
-                // ~110 ms slip every 37th poll: the Main-thread load the traces show.
-                val slip = if (pollCount % 37 == 0) 90L else 0L
-                nextPollWall = wallMs + POLL_MS + slip
+            if (wallMs == 0L || wallMs == SEEK_WALL_MS || wallMs == TAKEOVER_WALL_MS) {
+                publishedPosMs = writerPositionMs(wallMs)
+                publishedWallMs = wallMs
             }
             if (publishedPosMs >= 0L && wallMs % 10L == 0L) {
-                val shownMs = ShownPositionClock.extrapolatedMs(publishedPosMs, publishedWallMs, wallMs, SPEED)
+                val shownMs = publishedPosMs +
+                    ((wallMs - publishedWallMs).coerceAtLeast(0L) * SPEED).toLong()
                 val errorMs = kotlin.math.abs(shownMs - heardMs(wallMs))
                 if (errorMs > maxErrorMs) maxErrorMs = errorMs
             }
             wallMs++
         }
-        return Run(maxErrorMs, refreshes)
+        return maxErrorMs
     }
 
+    /** Control: the fake DAC really does drift from wall clock past the bound in a long stretch. */
     @Test
-    fun legacyPolicyBreaches20msSteadySeekAndTakeover() {
-        val legacy = run(production = false)
+    fun fakeDacDriftsPastBoundBetweenPublishes() {
+        val stretchMs = SEEK_WALL_MS
+        val driftMs = kotlin.math.abs(heardMs(stretchMs - 1L) - (stretchMs - 1L))
+        assertTrue("fake DAC should drift past $BOUND_MS ms over $stretchMs ms, drift=$driftMs",
+            driftMs > BOUND_MS)
+    }
+
+    /**
+     * The invariant, asserted against the candidate's policy. Expected RED on 353e5228:
+     * the controller's wall-clock extrapolation and the DAC part company by more than
+     * [BOUND_MS] before the seek publish (260 ppm over ~90 s), i.e. shown lags/heard
+     * outruns — the screen-sync bug, not a compile or harness failure.
+     */
+    @Test
+    fun steadyPlaybackStaysWithin20msSteadySeekAndTakeover() {
+        val maxErrorMs = currentPolicyMaxErrorMs()
         assertTrue(
-            "legacy policy must reproduce the bug (max ${legacy.maxErrorMs} ms)",
-            legacy.maxErrorMs > BOUND_MS,
+            "candidate shown-vs-heard exceeded ${BOUND_MS} ms (max $maxErrorMs ms): " +
+                "raw writer frames published on events only drift at DAC-vs-wall rate",
+            maxErrorMs <= BOUND_MS,
         )
-    }
-
-    @Test
-    fun productionPolicyStaysWithin20msSteadySeekAndTakeover() {
-        val fixed = run(production = true)
-        assertTrue(
-            "production policy exceeded the bound (max ${fixed.maxErrorMs} ms)",
-            fixed.maxErrorMs <= BOUND_MS,
-        )
-        // Drift-gated, not a cadence: a handful of re-publishes over three minutes, never one per poll.
-        assertTrue("expected some drift refreshes, got ${fixed.refreshes}", fixed.refreshes > 2)
-        assertTrue("too many refreshes: ${fixed.refreshes}", fixed.refreshes < 100)
-    }
-
-    @Test
-    fun extrapolateAdvancesOnlyWhilePlaying() {
-        val snapshot = AudioPresentation(48_000L, 48_000L, 24_000L, 1_000_000_000L)
-        val advanced = ShownPositionClock.extrapolate(snapshot, snapshot.wallNanos + 10_000_000L, playing = true)
-        assertEquals(48_000L + 480L, advanced.headFrames)
-        assertEquals(48_000L + 480L, advanced.sourceFrames)
-        assertEquals(24_000L + 480L, advanced.incomingFrames)
-        assertEquals(snapshot, ShownPositionClock.extrapolate(snapshot, snapshot.wallNanos + 10_000_000L, playing = false))
-        assertEquals(snapshot, ShownPositionClock.extrapolate(snapshot, snapshot.wallNanos - 1L, playing = true))
-    }
-
-    @Test
-    fun extrapolateKeepsAbsentIncomingAbsent() {
-        val snapshot = AudioPresentation(48_000L, 48_000L, -1L, 0L)
-        val advanced = ShownPositionClock.extrapolate(snapshot, 10_000_000L, playing = true)
-        assertEquals(-1L, advanced.incomingFrames)
-    }
-
-    @Test
-    fun needsRefreshAtBound() {
-        // Published 60 s ago at 1x: a DAC 260 ppm fast has drifted 15.6 ms from the extrapolation.
-        val now = 60_000L
-        assertFalse(ShownPositionClock.needsRefresh(60_005L, 0L, 0L, now, SPEED))
-        assertTrue(ShownPositionClock.needsRefresh(60_016L, 0L, 0L, now, SPEED))
-        // A fresh publish never needs refresh.
-        assertFalse(ShownPositionClock.needsRefresh(1_000L, 1_000L, now, now, SPEED))
     }
 }
