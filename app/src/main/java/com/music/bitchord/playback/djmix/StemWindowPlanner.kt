@@ -1350,6 +1350,14 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
         val leadSec = (windowStartSec - host.positionSec()).coerceAtLeast(0.0)
         val readyAtMs = host.nowMs()
 
+        // Queue the main-dispatcher artwork prefetch before publishing PREPARED, so any observer
+        // that reacts to the published state can drain the main dispatcher and see it queued.
+        request.inTrack.mediaItem?.let { item ->
+            host.scope.launch(host.mainDispatcher) {
+                if (!host.isAborted(gen)) host.onArtworkPrefetch(item)
+            }
+        }
+
         host.publishIfCurrent(gen) { cur ->
             cur.copy(
                 state = if (cur.state.ordinal < PrepState.PREPARED.ordinal) PrepState.PREPARED else cur.state,
@@ -1384,12 +1392,6 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                     },
                 ),
             )
-        }
-
-        request.inTrack.mediaItem?.let { item ->
-            host.scope.launch(host.mainDispatcher) {
-                if (!host.isAborted(gen)) host.onArtworkPrefetch(item)
-            }
         }
 
         if (planV1 != null) {
