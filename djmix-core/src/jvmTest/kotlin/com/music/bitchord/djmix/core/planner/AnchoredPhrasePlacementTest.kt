@@ -14,11 +14,13 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 /**
- * Regression: the arrival-anchored PHRASE_BLEND placement landing on gobblad's
- * 48_045 measured jump needs the legacy clock (the blend-clock search reaches the
- * same cue but substitutes its fallback plan, and its strike advance rarely lines
- * up with the arrival). The bounded legacy-clock anchored attempts must recover a
- * long PHRASE_BLEND there instead of leaving the pair to a short split sweep.
+ * Regression: the arrival-anchored PHRASE_BLEND placements on this pair are only
+ * reachable by seeding the anchored search with the geometry an unearned
+ * DROP_SWAP would have taken (derived before the payoff guard discards it): the
+ * blend-clock search substitutes its fallback plan for loop-needing placements,
+ * and first-fit exits never enumerate the seeded starts. The seeded placements
+ * (long PHRASE_BLENDs landing on the 41_319 groove arrival and the 48_045 measured
+ * jump) must win instead of leaving the pair to a short split sweep.
  * Fixtures are the real babymonster/gobblad analyses (see gate-craft4-payoff):
  * B's best verified drops are 0.47/0.56, so no payoff-gated move can fire.
  */
@@ -30,7 +32,7 @@ class AnchoredPhrasePlacementTest {
         }
     }
 
-    @Test fun legacyClockAnchoredPhraseBlendReachesTheMeasuredArrivalAndWins() {
+    @Test fun seededAnchoredPhraseBlendReachesTheDiscardedDropGeometryAndWins() {
         val out = loadAnalysis("analysis_out.json.gz")
         val inn = loadAnalysis("analysis_in.json.gz")
         assertTrue(abs(inn.bpm - 125.0) < 1.0, inn.bpm.toString())
@@ -47,17 +49,21 @@ class AnchoredPhrasePlacementTest {
             with(MaestroJointRanker) { plan.incomingStrikeMs() }.roundToLong()
 
         val anchored = scored.filter { (plan, _) ->
-            plan.choreography?.technique == DjTechnique.PHRASE_BLEND && abs(landingMs(plan) - 48_045L) <= 80L
+            plan.choreography?.technique == DjTechnique.PHRASE_BLEND && abs(landingMs(plan) - 48_045L) <= 80L &&
+                plan.overlapDurationMs >= 30_000L
         }
         assertTrue(anchored.isNotEmpty(),
-            "legacy-clock anchored PHRASE_BLEND lands on the 48045 arrival: " +
+            "seeded anchored PHRASE_BLEND lands long on the 48045 arrival: " +
                 scored.take(6).map { "${it.first.choreography?.technique}@${landingMs(it.first)}" })
 
         val (winner, winnerScore) = scored.first()
         assertTrue(winner.choreography?.technique == DjTechnique.PHRASE_BLEND, winner.planId)
         assertTrue(winner.overlapDurationMs >= 30_000L,
             "long blend repaired instead of the 15059 short split: ${winner.overlapDurationMs}")
-        assertTrue(abs(landingMs(winner) - 48_045L) <= 80L, landingMs(winner).toString())
+        // The winning placement is the seeded groove-arrival geometry (entry 27878,
+        // landing 41319); the 48045 seeded sisters rank just behind it.
+        assertEquals(27_878L, winner.frozenEntryMs, winner.planId)
+        assertTrue(abs(landingMs(winner) - 41_319L) <= 80L, landingMs(winner).toString())
         val bestSplit = scored.filter { it.first.choreography?.technique == DjTechnique.SPLIT_MID_SWEEP }
             .maxByOrNull { it.second.total }
         assertTrue(bestSplit == null || winnerScore.total > bestSplit.second.total,
