@@ -145,6 +145,22 @@ jobs:
               -o /tmp/plan_pcm_independent_verifier_test
           /tmp/plan_pcm_independent_verifier_test
 
+      # Batch 8B: 24-band ERB vocal unmasker unit checks + callback budget
+      # (master plan: ERB callback delta <= 0.6 ms; host gate uses budget / 2.5).
+      - name: Native ERB unmasker tests
+        run: |
+          set -euo pipefail
+          g++ -std=c++17 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -I native -I native/third_party \
+              native/loopmix/erb_unmasker_test.cpp \
+              -o /tmp/erb_unmasker_test
+          /tmp/erb_unmasker_test
+          g++ -std=c++20 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -pthread -I native -I native/third_party \
+              native/loopmix/loop_mix_renderer.cpp \
+              native/loopmix/continuous_engine.cpp \
+              native/loopmix/erb_unmasker_budget_test.cpp \
+              -o /tmp/erb_unmasker_budget_test
+          /tmp/erb_unmasker_budget_test
+
       # >>> AUTOMIX-V2(B): stem separation DSP self-test (Stream B owns this block)
       - name: Native stem DSP tests
         run: |
