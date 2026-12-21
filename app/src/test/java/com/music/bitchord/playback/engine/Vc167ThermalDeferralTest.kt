@@ -133,22 +133,27 @@ class Vc167ThermalDeferralTest {
     }
 
     @Test
-    fun nextEngineStepAfterMissBreaksStraightToGaplessOnThermalOrLateAndAdvancesNormallyOtherwise() {
+    fun nextEngineStepAfterMissBreaksToTheRealCrossfadeOnThermalOrLateAndOnlyTrueGaplessFallsToGapless() {
         for (step in listOf(EngineStep.UPGRADE, EngineStep.FLOOR, EngineStep.LATER_FLOOR)) {
             assertEquals(
-                "thermalDeferred must break $step straight to GAPLESS",
-                EngineStep.GAPLESS,
+                "thermalDeferred must drop $step to the real fallback CROSSFADE",
+                EngineStep.CROSSFADE,
                 nextEngineStepAfterMiss(current = step, tooLate = false, thermalDeferred = true),
             )
             assertEquals(
-                "tooLate must break $step straight to GAPLESS",
-                EngineStep.GAPLESS,
+                "tooLate must drop $step to the real fallback CROSSFADE",
+                EngineStep.CROSSFADE,
                 nextEngineStepAfterMiss(current = step, tooLate = true, thermalDeferred = false),
             )
             assertEquals(
-                "tooLate + thermalDeferred must break $step straight to GAPLESS",
-                EngineStep.GAPLESS,
+                "tooLate + thermalDeferred must drop $step to CROSSFADE",
+                EngineStep.CROSSFADE,
                 nextEngineStepAfterMiss(current = step, tooLate = true, thermalDeferred = true),
+            )
+            assertEquals(
+                "a genuinely gapless pair (album in order / repeat one / no room) still ends GAPLESS",
+                EngineStep.GAPLESS,
+                nextEngineStepAfterMiss(current = step, tooLate = false, thermalDeferred = false, trueGapless = true),
             )
         }
 
@@ -161,7 +166,7 @@ class Vc167ThermalDeferralTest {
             nextEngineStepAfterMiss(current = EngineStep.FLOOR, tooLate = false, thermalDeferred = false),
         )
         assertEquals(
-            EngineStep.GAPLESS,
+            EngineStep.CROSSFADE,
             nextEngineStepAfterMiss(current = EngineStep.LATER_FLOOR, tooLate = false, thermalDeferred = false),
         )
     }

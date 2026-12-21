@@ -514,32 +514,61 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
             return "${bpm.roundToInt()} BPM$key, $grid ${"%.2f".format(Locale.ROOT, confidence)}$refining"
         }
         val prep = player.prepState()
+        val step = player.stepName()
+        val thisAnalysis = host.analysisFor(item)
+        val nextAnalysis = next?.let { host.analysisFor(it) }
+        val thisState = host.stateOf(item, thisAnalysis)
+        val nextState = next?.let { host.stateOf(it, nextAnalysis ?: thisAnalysis) }
+        fun pending(state: TrackAnalysisState?): Boolean =
+            state == TrackAnalysisState.WAITING || state == TrackAnalysisState.ANALYSING ||
+                state == TrackAnalysisState.REFINING
+        val analysisPending = pending(thisState) || pending(nextState)
+        val analysisUnmeasured = thisState == TrackAnalysisState.WAITING || thisState == TrackAnalysisState.ANALYSING ||
+            nextState == TrackAnalysisState.WAITING || nextState == TrackAnalysisState.ANALYSING ||
+            !thisAnalysis.isUsable || nextAnalysis?.isUsable != true
+        val crossfadeChosen = step == EngineStep.CROSSFADE.name
+        val gapChosen = step == EngineStep.GAPLESS.name
+        val exoBoundary = step == EngineStep.EXO_BOUNDARY.name
         val thisLabel = label(item, true)
         val nextLabel = label(next, false)
         val headline = when {
             next == null -> "Next none"
-            player.deferredByHeat() -> "No mix · phone is hot"
-            thisLabel == "failed" || nextLabel == "failed" -> "No mix · no clear beat"
-            prep == PrepState.IDLE && player.stepName() == EngineStep.GAPLESS.name -> "No mix · straight into the next"
+            // A refused ladder is not final while either track is still WAITING, ANALYSING
+            // or REFINING: stay pending and let the analysis update re-run it.
+            analysisPending -> if (analysisUnmeasured) "Analysing…" else "Preparing mix"
+            crossfadeChosen -> {
+                val screen = player.automixScreen
+                val secs = screen?.takeIf {
+                    it.safetyNet && it.phase == com.music.bitchord.playback.engine.AutomixScreenState.Phase.UPCOMING
+                }?.secondsToMix?.takeIf { it.isFinite() && it > 0.0 }?.let { ceil(it).toInt().coerceAtLeast(1) }
+                if (secs != null) "Crossfade in ${formatCountdownMmSs(secs)}" else "Crossfade"
+            }
+            exoBoundary -> "No mix · source unavailable"
+            gapChosen -> "Straight into the next track"
             prep == PrepState.BUILDING || prep == PrepState.PLANNED -> "Preparing mix"
             else -> "Next $nextLabel".take(42)
         }
         val noMixReason = when {
-            next == null -> ""
-            player.deferredByHeat() -> "Phone is too hot"
+            next == null || analysisPending -> ""
+            crossfadeChosen -> "Simple crossfade"
+            exoBoundary -> "Source unavailable"
+            gapChosen -> "Straight into the next track"
             thisLabel == "failed" || nextLabel == "failed" -> "No clear beat"
-            prep == PrepState.IDLE && player.stepName() == EngineStep.GAPLESS.name -> "Straight into the next track"
             else -> ""
         }
+        val preparing = prep == PrepState.BUILDING || (analysisPending && !crossfadeChosen)
         return status(
             headline = headline,
             detail = "This song: $thisLabel. Next: $nextLabel.",
-            style = if (prep == PrepState.BUILDING) "preparing" else "wait",
+            style = if (crossfadeChosen) "crossfade" else if (preparing) "preparing" else "wait",
             progress = -1f,
-            state = if (prep == PrepState.BUILDING) "preparing" else "",
+            state = if (crossfadeChosen) "ready" else if (preparing) "preparing" else "",
+            planType = if (crossfadeChosen) "Crossfade" else "",
+            rung = if (crossfadeChosen) "Crossfade" else "",
             tempoPct = tempoPct,
             reason = noMixReason,
             technicalDetail = "engine:${prep.name}",
+            honestMove = if (crossfadeChosen) "Crossfade" else "",
         )
     }
 

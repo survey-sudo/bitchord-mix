@@ -23,8 +23,14 @@ import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
  */
 object MixMachine {
     /** Execution only. The selector still owns every placement including later exits.
-     * An armed slot is never withdrawn merely because an upgrade failed. */
-    enum class EngineStep { UPGRADE, FLOOR, LATER_FLOOR, GAPLESS, EXO_BOUNDARY }
+     * An armed slot is never withdrawn merely because an upgrade failed.
+     *
+     * The bottom rung is [CROSSFADE]: a real equal-power fallback crossfade (the native
+     * safety-net fade) for pairs with no beat-matched plan — weak grid, late analysis or
+     * a too-late exit. [GAPLESS] is reserved for a genuinely continuous album played in
+     * order, a single song on repeat, or when no fade has room to run; [EXO_BOUNDARY] is
+     * a missing tape. A routine refusal never ends as a hard cut. */
+    enum class EngineStep { UPGRADE, FLOOR, LATER_FLOOR, CROSSFADE, GAPLESS, EXO_BOUNDARY }
 
     fun engineStep(hasTape: Boolean, armed: EngineStep?, failed: EngineStep?): EngineStep = when {
         !hasTape -> EngineStep.EXO_BOUNDARY
@@ -32,6 +38,8 @@ object MixMachine {
         failed == null -> EngineStep.UPGRADE
         failed == EngineStep.UPGRADE -> EngineStep.FLOOR
         failed == EngineStep.FLOOR -> EngineStep.LATER_FLOOR
+        failed == EngineStep.LATER_FLOOR -> EngineStep.CROSSFADE
+        failed == EngineStep.CROSSFADE -> EngineStep.CROSSFADE
         else -> EngineStep.GAPLESS
     }
 

@@ -3,6 +3,18 @@
 One short section per build (Part B11.3). Install with `adb install -r`
 only — never uninstall, never clear data. versionCode only goes up.
 
+## 1.11.1-mix+74 (vc169 / AE 4)
+
+- **No-mix outcome removed.** While either track's analysis is still running, the AutoMix line stays
+  "Analysing… / Preparing mix" and the engine re-plans when analysis lands instead of announcing or
+  committing "No mix · straight into the next". When no beat-matched plan fits (weak grid, late
+  analysis, thermal deferral, too-late exit) the engine plays a real equal-power crossfade at A's
+  content end; gridless pairs get an S5 Simple fade crossfade plan (21/21 LOW_GRID_CONFIDENCE holdout
+  pairs moved from refused to crossfade, with all 423 regression and 111 planned holdout pairs
+  unchanged). True gapless is kept only for album order, repeat-one, no room, or missing tape.
+- **Release guardrail.** CI refuses to build or publish a release whose versionCode/mix+N is not ahead
+  of `releases/latest`, and caches Robolectric's SDK 34 runtime jar offline with retries.
+
 ## 1.11.1-mix+73 (vc168 / AE 4)
 
 A major Android AutoMix engine, planner, analysis, and output architecture update (carrying forward

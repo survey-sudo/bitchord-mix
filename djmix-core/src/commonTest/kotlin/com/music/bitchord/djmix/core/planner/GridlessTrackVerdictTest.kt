@@ -3,6 +3,7 @@ package com.music.bitchord.djmix.core.planner
 import com.music.bitchord.djmix.core.contracts.AnalysisLevel
 import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.DjLevel
+import com.music.bitchord.djmix.core.contracts.DjTechnique
 import com.music.bitchord.djmix.core.contracts.MixOutcome
 import com.music.bitchord.djmix.core.contracts.PhraseBoundaryV3
 import com.music.bitchord.djmix.core.contracts.RefusalReason
@@ -23,7 +24,9 @@ import kotlin.test.*
 /**
  * Fully analyzed tracks without a steady beat grid are not "waiting on analysis":
  * a measured closing fade still yields a dry native natural fade-out floor, and
- * every other pair is an explicit LOW_GRID_CONFIDENCE abstention.
+ * every other pair gets the gridless equal-power crossfade floor (S5 Simple fade).
+ * Only when even that has no room (or its recipe is excluded) is it a typed
+ * LOW_GRID_CONFIDENCE abstention.
  */
 class GridlessTrackVerdictTest {
     @Test fun analysisLevelNoneStillReturnsWaitingOnAnalysis() {
@@ -42,34 +45,76 @@ class GridlessTrackVerdictTest {
         assertEquals(RefusalReason.WAITING_ON_ANALYSIS, assertIs<MixOutcome.Refused>(PairPlanner.planLastResortMusicalExit(incomingNone)).reason)
     }
 
-    @Test fun gridlessOutWithoutClosingFadeIsTypedLowGridRefusal() {
-        val req = request(track("out", 0.0, FLAT, gridless = true), track("in", 120.0, FLAT))
-        val planRefusal = assertIs<MixOutcome.Refused>(PairPlanner.plan(req))
-        assertEquals(RefusalReason.LOW_GRID_CONFIDENCE, planRefusal.reason)
-        assertEquals("no_usable_beat_grid", planRefusal.detail)
+    @Test fun gridlessOutWithoutClosingFadeGetsEqualPowerCrossfadeFloor() {
+        val out = track("out", 0.0, FLAT, gridless = true)
+        val incoming = track("in", 120.0, FLAT)
+        val req = request(out, incoming)
+        val plan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.plan(req)).value
+        assertGridlessCrossfade(plan, req, out, incoming)
+        val lastResort = assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.planLastResortMusicalExit(req)).value
+        assertGridlessCrossfade(lastResort, req, out, incoming)
+        val portfolio = ClubEnginePlanner.generateCandidates(req, BuiltInRecipeCatalog.entries)
+        assertTrue(portfolio.candidates.isNotEmpty())
+        assertEquals("S5", portfolio.candidates.first().recipeId)
+        // A beat-matched floor anchored to an existing plan still needs a grid; the engine ladder
+        // drops to its real fallback crossfade instead.
         val floorRefusal = assertIs<MixOutcome.Refused>(PairPlanner.planFloor(req, anchor()))
         assertEquals(RefusalReason.LOW_GRID_CONFIDENCE, floorRefusal.reason)
         assertEquals("no_usable_beat_grid", floorRefusal.detail)
-        val lastResortRefusal = assertIs<MixOutcome.Refused>(PairPlanner.planLastResortMusicalExit(req))
-        assertEquals(RefusalReason.LOW_GRID_CONFIDENCE, lastResortRefusal.reason)
-        assertEquals("no_usable_beat_grid", lastResortRefusal.detail)
-        val portfolio = ClubEnginePlanner.generateCandidates(req, BuiltInRecipeCatalog.entries)
-        assertTrue(portfolio.candidates.isEmpty())
-        assertEquals(RefusalReason.LOW_GRID_CONFIDENCE, portfolio.refusalReason)
-        assertEquals("no_usable_beat_grid", portfolio.refusalDetail)
     }
 
-    @Test fun griddedOutWithGridlessIncomingIsTypedLowGridRefusal() {
-        val req = request(track("out", 120.0, FLAT), track("in", 0.0, FLAT, gridless = true))
-        val planRefusal = assertIs<MixOutcome.Refused>(PairPlanner.plan(req))
-        assertEquals(RefusalReason.LOW_GRID_CONFIDENCE, planRefusal.reason)
-        assertEquals("no_usable_beat_grid", planRefusal.detail)
-        val floorRefusal = assertIs<MixOutcome.Refused>(PairPlanner.planFloor(req, anchor()))
-        assertEquals(RefusalReason.LOW_GRID_CONFIDENCE, floorRefusal.reason)
-        assertEquals("no_usable_beat_grid", floorRefusal.detail)
-        val lastResortRefusal = assertIs<MixOutcome.Refused>(PairPlanner.planLastResortMusicalExit(req))
-        assertEquals(RefusalReason.LOW_GRID_CONFIDENCE, lastResortRefusal.reason)
-        assertEquals("no_usable_beat_grid", lastResortRefusal.detail)
+    @Test fun griddedOutWithGridlessIncomingGetsEqualPowerCrossfadeFloor() {
+        val out = track("out", 120.0, FLAT)
+        val incoming = track("in", 0.0, FLAT, gridless = true)
+        val req = request(out, incoming)
+        val plan = assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.plan(req)).value
+        assertGridlessCrossfade(plan, req, out, incoming)
+        val lastResort = assertIs<MixOutcome.Ok<TransitionPlanV1>>(PairPlanner.planLastResortMusicalExit(req)).value
+        assertGridlessCrossfade(lastResort, req, out, incoming)
+    }
+
+    @Test fun gridlessPairWithNoRoomForACrossfadeIsStillTypedLowGridRefusal() {
+        val out = track("out", 0.0, FLAT, gridless = true)
+        val incoming = track("in", 120.0, FLAT)
+        val late = request(out, incoming).copy(positionMs = 218_000L)
+        val refusal = assertIs<MixOutcome.Refused>(PairPlanner.plan(late))
+        assertEquals(RefusalReason.LOW_GRID_CONFIDENCE, refusal.reason)
+        assertEquals("no_usable_beat_grid", refusal.detail)
+    }
+
+    private fun assertGridlessCrossfade(
+        plan: TransitionPlanV1, req: PlannerRequest, out: TrackAnalysisV3, incoming: TrackAnalysisV3,
+    ) {
+        assertTrue(plan.isFloor)
+        assertTrue(plan.requiredStems.isEmpty())
+        assertTrue(plan.hasNoStemVariant)
+        assertEquals("S5", plan.recipeId)
+        assertEquals(2_000L, plan.barDurationMs)
+        assertEquals(1.0, plan.recipeParams["gridlessCrossfade"])
+        val move = assertNotNull(plan.choreography)
+        assertEquals(DjTechnique.CLEAN_PHRASE_HANDOVER, move.technique)
+        assertFalse(move.beatMatched)
+        assertEquals(1.0, move.outgoingRate)
+        assertEquals(1.0, move.incomingRate)
+        assertTrue(plan.overlapDurationMs in 2_000L..10_000L)
+        assertTrue(plan.frozenExitMs + plan.overlapDurationMs <= TrackSignalOps.safeOutEndMs(out))
+        assertTrue(plan.frozenExitMs >= req.positionMs + TrackSignalOps.MIN_COMMIT_LEAD_MS)
+        assertTrue(plan.frozenEntryMs >= incoming.silentIntroEndMs)
+        // The plan compiles through the same frozen interpreter and guard as every other floor.
+        val fixture = CanonicalFixture()
+        val recipe = assertNotNull(RecipeRegistry.builtIn("S5"))
+        val base = fixture.plan(recipe, DjLevel.CLUB)
+        val compiled = base.copy(
+            recipeParams = base.recipeParams + plan.recipeParams.filterKeys {
+                it == "clubEngine" || it == "incomingBeatSec" || it == "overlapBars" || it == "gridlessCrossfade"
+            },
+            choreography = plan.choreography,
+        )
+        val geometry = RecipeInterpreter.freezeVc108DeckRates(compiled, fixture.geometry, fixture.sr)
+        val outcome = RecipeInterpreter.compileFrozen(recipe, compiled, geometry,
+            fixture.region(DeckTarget.OUT, geometry), fixture.region(DeckTarget.IN, geometry))
+        val script = (outcome as? MixOutcome.Ok)?.value ?: error("gridless crossfade compile refused: $outcome")
+        assertIs<MixOutcome.Ok<TransitionScriptV1>>(ScriptExecutionGuard.validateFrozen(script, compiled))
     }
 
     @Test fun gridlessOutWithMeasuredClosingFadeGetsDryNaturalFadeFloor() {

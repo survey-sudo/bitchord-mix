@@ -76,6 +76,8 @@ internal object ClubEnginePlanner {
     private const val NATURAL_BASS_EARLIEST_MS = 1_500L
     private const val NATURAL_BASS_LATEST_BEFORE_END_MS = 2_500L
     private const val NATURAL_FADE_PCM_RESERVE_MS = 550L
+    /** Longest gridless equal-power fallback crossfade: four nominal 2 s bars. */
+    private const val GRIDLESS_CROSSFADE_MAX_MS = 8_000L
     /** [TrackAnalysisV3.shortTermLufsCurve] entry i is the 3 s window centred at 1.5 s + i s. */
     private const val LUFS_WINDOW_CENTRE_MS = 1_500L
 
@@ -928,22 +930,88 @@ internal object ClubEnginePlanner {
 
     /**
      * Both tracks finished analysis but one has no usable beat grid. If A carries a measured closing
-     * fade, hand over under it at native speed without beat-matching (dry, floor); otherwise abstain
-     * with an explicit LOW_GRID_CONFIDENCE refusal.
+     * fade, hand over under it at native speed without beat-matching (dry, floor); otherwise play
+     * the cheapest real transition that needs no grid: a restrained equal-power crossfade (S5
+     * Simple fade) ending at A's content end. Only when even that has no room (or its recipe is
+     * excluded) is this a typed LOW_GRID_CONFIDENCE refusal.
      */
     private fun gridlessPortfolio(request: PlannerRequest, catalog: List<RecipeCatalogEntry>): TransitionPortfolio {
-        val recipe = catalog.firstOrNull { entry ->
-            entry.id == DjTechnique.PHRASE_BLEND.trueDjRecipeId && entry.enabled &&
-                entry.abruptness != AbruptnessClass.ABRUPT && entry.id !in request.excludedRecipeIds &&
-                ForbiddenFxGuard.refusal(entry) == null && ForbiddenFxGuard.modeRefusal(request.djLevel, entry.id) == null
-        }
+        fun allowed(entry: RecipeCatalogEntry): Boolean = entry.enabled &&
+            entry.abruptness != AbruptnessClass.ABRUPT && entry.id !in request.excludedRecipeIds &&
+            ForbiddenFxGuard.refusal(entry) == null && ForbiddenFxGuard.modeRefusal(request.djLevel, entry.id) == null
+        val recipe = catalog.firstOrNull { allowed(it) && it.id == DjTechnique.PHRASE_BLEND.trueDjRecipeId }
         if (recipe != null) {
             val fades = gridlessNaturalFadeOut(request, recipe)
             if (fades.isNotEmpty()) return TransitionPortfolio(fades.map { plan ->
                 plan.copy(tasteAdjustment = PairPlanner.tasteAdjustment(request, recipe.id))
             })
         }
+        val crossfadeRecipe = catalog.firstOrNull {
+            allowed(it) && it.id == DjTechnique.CLEAN_PHRASE_HANDOVER.trueDjRecipeId
+        }
+        if (crossfadeRecipe != null) {
+            val crossfades = gridlessFallbackCrossfade(request, crossfadeRecipe)
+            if (crossfades.isNotEmpty()) return TransitionPortfolio(crossfades.map { plan ->
+                plan.copy(tasteAdjustment = PairPlanner.tasteAdjustment(request, crossfadeRecipe.id))
+            })
+        }
         return TransitionPortfolio(emptyList(), RefusalReason.LOW_GRID_CONFIDENCE, "no_usable_beat_grid")
+    }
+
+    /**
+     * Gridless pairs whose outgoing track has no measured closing fade still get a real transition:
+     * a restrained equal-power crossfade (S5 Simple fade) ending at A's content end, B entering at
+     * its opening cue. No beat grid is used: a nominal 2 s bar keeps the plan shape, both decks run
+     * at native speed, no stems, no filters, no loops. Bold/creative moves stay declined; only the
+     * no-mix outcome goes.
+     */
+    private fun gridlessFallbackCrossfade(request: PlannerRequest, recipe: RecipeCatalogEntry): List<TransitionPlanV1> {
+        val out = request.outTrack
+        val incoming = request.inTrack
+        val outEnd = minOf(TrackSignalOps.safeOutEndMs(out), request.outDecodeRangeMs?.endMs ?: Long.MAX_VALUE) -
+            NATURAL_FADE_PCM_RESERVE_MS
+        val inEnd = minOf(TrackSignalOps.safeInEndMs(incoming), request.inDecodeRangeMs?.endMs ?: Long.MAX_VALUE) -
+            NATURAL_FADE_PCM_RESERVE_MS
+        if (outEnd <= 0L || inEnd <= 0L) return emptyList()
+        val exitFloor = maxOf(request.positionMs + TrackSignalOps.MIN_COMMIT_LEAD_MS, request.minExitMs ?: 0,
+            previousHandoffExitFloorMs(request), absoluteExitFloor(out), request.outDecodeRangeMs?.startMs ?: 0)
+        val openingFloor = maxOf(incoming.silentIntroEndMs, request.inDecodeRangeMs?.startMs ?: 0)
+        val cue = maxOf(openingFloor, incoming.recommendedCueInMs)
+        if (cue >= inEnd) return emptyList()
+        val barMs = 2_000L
+        val inBeatSec = if (incoming.bpm > 1.0) 60.0 / incoming.bpm else barMs / 4_000.0
+        val trim = (out.loudSectionP90Lufs - incoming.loudSectionP90Lufs)
+            .takeIf { it.isFinite() }?.coerceIn(-9f, 9f) ?: 0f
+        val move = Vc108Choreography(DjTechnique.CLEAN_PHRASE_HANDOVER, deckBAutoTrimDb = trim, beatMatched = false)
+        val runway = (1000 * maxOf(8 * inBeatSec, move.trimRecoverySeconds(inBeatSec))).roundToLong()
+        val room = minOf(outEnd - exitFloor, inEnd - cue - runway)
+        if (room < barMs) return emptyList()
+        val overlap = minOf(GRIDLESS_CROSSFADE_MAX_MS, room)
+        // The fade ends at A's content end. If A still carries measured phrase/downbeat marks,
+        // start on the last one within a nominal bar of the target (a phrase-safe point).
+        val target = outEnd - overlap
+        val marks = (out.structure.phrases.map { it.timeMs } + out.downbeatsMs)
+            .filter { it in exitFloor..target && target - it <= barMs }
+        val exit = marks.maxOrNull() ?: target
+        val release = outEnd - exit
+        if (exit < exitFloor || release < barMs || exit + release > outEnd) return emptyList()
+        if (cue + release + runway > inEnd) return emptyList()
+        val plan = TransitionPlanV1(
+            planId = "plan-${request.generation}-${recipe.id}-gridless-crossfade-$exit-$cue-$release",
+            generation = request.generation, outTrackId = out.trackId, inTrackId = incoming.trackId,
+            outTitle = request.outTitle, inTitle = request.inTitle, djLevel = legacyLevelForEnergy(request.mixEnergy),
+            mixEnergy = request.mixEnergy, geometry = TransitionGeometry.STRAIGHT,
+            frozenExitMs = exit, frozenEntryMs = cue, swapDownbeatMs = exit + release / 2, overlapDurationMs = release,
+            barDurationMs = barMs,
+            tempoKnots = listOf(TempoKnot(0, exit, out.bpm), TempoKnot(release, exit + release, out.bpm)),
+            recipeId = recipe.id, recipeName = recipe.displayName, recipeDescription = recipe.description,
+            hasNoStemVariant = true, incomingKeyCamelot = incoming.keyCamelot, lastPhraseDownbeatMs = null,
+            recipeParams = mapOf("clubEngine" to 1.0, "incomingHoldSec" to 0.0, "incomingBeatSec" to inBeatSec,
+                "overlapBars" to release.toDouble() / barMs, "gridlessCrossfade" to 1.0),
+            choreography = move, isFloor = true,
+            placementReasons = listOf("Gridless fallback: equal-power crossfade ending at A's content end"),
+        )
+        return listOf(stampAudibleExposure(plan, request, cue, TrackSignalOps.barDurationMs(incoming)))
     }
 
     /**

@@ -148,9 +148,11 @@ object PairPlanner {
             return MixOutcome.Refused(RefusalReason.WAITING_ON_ANALYSIS)
         }
         if (!out.isUsable || !incoming.isUsable) {
-            val fade = ClubEnginePlanner.generateCandidates(request, BuiltInRecipeCatalog.entries).candidates
-                .firstOrNull { it.isFloor && it.recipeParams["naturalFadeOut"] == 1.0 }
-            return fade?.let { MixOutcome.Ok(it) }
+            // Natural fade-out when A measured one, otherwise the gridless equal-power crossfade.
+            val floors = ClubEnginePlanner.generateCandidates(request, BuiltInRecipeCatalog.entries).candidates
+                .filter { it.isFloor }
+            val floor = floors.firstOrNull { it.recipeParams["naturalFadeOut"] == 1.0 } ?: floors.firstOrNull()
+            return floor?.let { MixOutcome.Ok(it) }
                 ?: MixOutcome.Refused(RefusalReason.LOW_GRID_CONFIDENCE, "no_usable_beat_grid")
         }
         val anchor = ClubEnginePlanner.generateCandidates(request, BuiltInRecipeCatalog.entries).candidates.firstOrNull()

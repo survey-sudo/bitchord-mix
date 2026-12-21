@@ -305,6 +305,8 @@ internal class EnginePlayer(
     private var seekAssets: EngineSeekAssets? = null
     private var attempt = EngineStep.UPGRADE
     private var heatDeferredGeneration = -1L
+    /** Generation whose native safety-net fade (the real fallback crossfade) was armed; -1 when none. */
+    private var crossfadeArmedGeneration = -1L
     private var anchor: TransitionPlanV1? = null
     /** The last mix that handed over (plan, generation, output frame) while its audio can still be in the capture ring. */
     private var handedOver: Triple<String, Long, Long>? = null
@@ -603,15 +605,17 @@ internal class EnginePlayer(
      * Main thread. */
     fun transitionCommitted(): Boolean = sounding()
     fun stepName(): String = attempt.name
-    /** This pair plays gapless because the phone is too hot to prepare a mix. Main thread. */
-    fun deferredByHeat(): Boolean = heatDeferredGeneration == generation && attempt == EngineStep.GAPLESS
+    /** This pair falls back to the plain crossfade because the phone is too hot to prepare a mix. Main thread. */
+    fun deferredByHeat(): Boolean = heatDeferredGeneration == generation && attempt == EngineStep.CROSSFADE
     /** The engine's preparation state in the vocabulary devctl and the inspector already read. Main thread. */
     fun prepState(): PrepState = when {
         successor == null || state == Player.STATE_IDLE || state == Player.STATE_ENDED -> PrepState.IDLE
-        committed -> PrepState.RUNNING
+        committed || fading -> PrepState.RUNNING
         armed -> PrepState.ARMED
         preparing -> PrepState.BUILDING
         incoming == null -> PrepState.ANALYZING
+        attempt == EngineStep.CROSSFADE ->
+            if (crossfadeArmedGeneration == generation) PrepState.ARMED else PrepState.IDLE
         attempt == EngineStep.GAPLESS -> PrepState.IDLE
         else -> PrepState.PLANNED
     }
@@ -902,6 +906,7 @@ internal class EnginePlayer(
         armed = false
         preparing = false
         anchor = null
+        crossfadeArmedGeneration = -1L
         attempt = EngineStep.UPGRADE
         val out = output ?: return
         staging = scope.launch {
@@ -975,10 +980,14 @@ internal class EnginePlayer(
     }
 
     private fun plan(reuse: EngineSeekAssets? = null) {
+        if (committed || fading || closed) return
         val a = active ?: return
         val b = incoming ?: return
         val out = output ?: return
-        armFallback(a, out)
+        // The real bottom-rung transition: an equal-power fade at A's content end, armed in the
+        // native engine now and replaced if any planned mix arms. False means this pair is a
+        // genuinely gapless one (album in order, one song repeating, or no room for a fade).
+        val crossfadeArmed = armFallback(a, out)
         // Recheck after the asynchronous native publication and on every later update.
         if (restageIfSuperseded(b)) return
         val activeMatches = matchesAnalysis(a)
@@ -1010,7 +1019,7 @@ internal class EnginePlayer(
                 var target = seed
                 var retry = reuse
                 var liveRequest = request
-                while (gen == generation && current != EngineStep.GAPLESS) {
+                while (gen == generation && current != EngineStep.GAPLESS && current != EngineStep.CROSSFADE) {
                     val started = SystemClock.elapsedRealtime()
                     var frozen: PreparedPair? = null
                     var why: String? = null
@@ -1086,16 +1095,30 @@ internal class EnginePlayer(
                     }
                     // Every lower step would be prepared against the same exit or thermal ceiling: the blend is given up whole.
                     if (tooLate || thermalDeferred) target = null
-                    current = nextEngineStepAfterMiss(current, tooLate, thermalDeferred)
+                    current = nextEngineStepAfterMiss(current, tooLate, thermalDeferred, trueGapless = !crossfadeArmed)
                 }
                 current to target
             }
             if (gen != generation) return@launch
+            // A fallback fade or planned script took over while the ladder was still running:
+            // its result can no longer arm anything and must not overwrite the live step.
+            if (fading || committed) { preparing = false; return@launch }
+            // While either track is still WAITING, ANALYSING or REFINING, a refused ladder is
+            // not final: keep the pair pending and re-run it when the analysis update lands.
+            // Never commit or announce GAPLESS (or a fallback crossfade) in that window.
+            val pendingAnalysis = analysisPending(a, b)
+            val settled = when {
+                selected != null -> step
+                step != EngineStep.EXO_BOUNDARY && pendingAnalysis -> EngineStep.UPGRADE
+                // A real crossfade is armed, so a stale GAPLESS starting step is not a true gapless pair.
+                step == EngineStep.GAPLESS && crossfadeArmed -> EngineStep.CROSSFADE
+                else -> step
+            }
             seekAssets = nextAssets.takeUnless { committed }
             if (reused) log("SEEK_REBUILT", "plan=${selected?.planId}")
             anchor = selected
             plannedQuality = planned.takeIf { selected != null }
-            attempt = step
+            attempt = settled
             preparing = false
             if (armed) replanOnFullAnalysis()
             dryVariant = dryPair != null
@@ -1109,14 +1132,33 @@ internal class EnginePlayer(
                     if (armed) start() else afterDryArm = start
                 }
             }
-            if (step == EngineStep.GAPLESS) {
-                if (restageIfSuperseded(b)) return@launch
-                if (analysisChanged) {
-                    attempt = EngineStep.UPGRADE
-                    plan()
-                } else log("GAPLESS_READY")
+            if (settled != step && selected == null) {
+                log("ANALYSIS_PENDING", "step=$step out=${quality(a.id)} in=${quality(b.id)}")
+            }
+            if (settled == EngineStep.GAPLESS && restageIfSuperseded(b)) return@launch
+            // An analysis update landed while the ladder was running: re-run immediately
+            // instead of waiting for the next update. Otherwise a pending pair re-runs from
+            // the analysisUpdates collector when the update arrives.
+            if (selected == null && analysisChanged && !committed && !armed) {
+                attempt = EngineStep.UPGRADE
+                plan()
+                return@launch
+            }
+            if (settled == EngineStep.CROSSFADE) {
+                log("CROSSFADE_READY", "fallback=${crossfadeArmed} gen=$gen")
+            } else if (settled == EngineStep.GAPLESS) {
+                log("GAPLESS_READY")
             }
         }
+    }
+
+    /** True while either track has no settled analysis yet: WAITING, ANALYSING or REFINING. */
+    private fun analysisPending(a: Tape, b: Tape): Boolean = analysisPending(a.id) || analysisPending(b.id)
+
+    private fun analysisPending(id: String): Boolean {
+        if (analyzer.isAnalysing(id)) return true
+        val analysis = analyzer.analysisFor(id)
+        return !analysis.isUsable && analysis.status != TrackAnalysis.STATUS_READY
     }
 
     /** Applies route-dependent output trims: mix limiter ceiling and phone-speaker bus high-pass. */
@@ -1135,9 +1177,12 @@ internal class EnginePlayer(
      * player then shows as the mix. Without it the floor was the gapless join: A to its end, then B.
      * That join is still right for an album played in order: those two songs belong together as recorded.
      */
-    private fun armFallback(a: Tape, out: EngineOutput) {
+    private fun armFallback(a: Tape, out: EngineOutput): Boolean {
         applyOutputTrims(out)
-        if (committed || fading || closed || stopAfterTrack() || incoming == null) return
+        if (committed || fading || closed || stopAfterTrack() || incoming == null) {
+            crossfadeArmedGeneration = -1L
+            return false
+        }
         // One song on repeat would fade into itself; with no request the planner has no pair to mix; an
         // album played in order is two songs that belong together as recorded.
         val request = controller.engineRequest(this)
@@ -1147,16 +1192,18 @@ internal class EnginePlayer(
             request.albumOrder -> "album_order"
             else -> null
         }
-        if (skipped != null) { log("FALLBACK_SKIPPED", skipped); return }
+        if (skipped != null) { crossfadeArmedGeneration = -1L; log("FALLBACK_SKIPPED", skipped); return false }
         val gen = generation
         val analysis = analyzer.analysisFor(a.id).takeIf { it.isUsable }
         val fade = fallbackFadeFor(analysis, a.frames, out.source, NativeEngine.ringFrames() + 24_000L)
-        if (fade == null) { log("FALLBACK_SKIPPED", "no_room"); return }
+        if (fade == null) { crossfadeArmedGeneration = -1L; log("FALLBACK_SKIPPED", "no_room"); return false }
+        crossfadeArmedGeneration = gen
         scope.launch {
             withContext(serial) {
                 if (gen == generation && !committed && !closed) NativeEngine.fallbackFade(out.handle, gen, fade.startFrame, fade.lengthFrames)
             }
         }
+        return true
     }
 
     /**
@@ -1413,12 +1460,20 @@ internal class EnginePlayer(
                 plan()
             }
             "SCRIPT_COMMITTED" -> if (v[2] == generation) { committed = true; seekAssets = null; pendingStemMix = null; pendingReplan = null }
-            "FALLBACK_STARTED" -> if (v[2] == generation) fading = true
-            "FALLBACK_REFUSED" -> if (v[2] == generation && info.endsWith("no_standby") && incoming != null && !armed) {
-                // The engine moved on to B's deck under a seek that still named the old one (the same song
-                // twice in a row): what stood by is gone. Load it again rather than reach the end with nothing.
-                incoming = null
-                stage()
+            "FALLBACK_ARMED" -> if (v[2] == generation) crossfadeArmedGeneration = v[2]
+            "FALLBACK_STARTED" -> if (v[2] == generation) { fading = true; attempt = EngineStep.CROSSFADE }
+            "FALLBACK_REFUSED" -> if (v[2] == generation) {
+                crossfadeArmedGeneration = -1L
+                if (info.endsWith("no_standby") && incoming != null && !armed) {
+                    // The engine moved on to B's deck under a seek that still named the old one (the same song
+                    // twice in a row): what stood by is gone. Load it again rather than reach the end with nothing.
+                    incoming = null
+                    stage()
+                } else if (info.endsWith("past_start") && !armed && !committed && attempt == EngineStep.CROSSFADE) {
+                    // The fade start was already behind the playhead: only now is the join a true gapless cut.
+                    attempt = EngineStep.GAPLESS
+                    log("CROSSFADE_REFUSED", info)
+                }
             }
 
             "HANDOVER", "GAPLESS_BOUNDARY", "QUEUE_ENDED" -> {
@@ -1911,22 +1966,31 @@ internal class EnginePlayer(
             "ANALYSIS_REPLAN", "ANALYSIS_REPLAN_ARMED", "ANALYSIS_REPLAN_MISSED",
             "SCRIPT_ARMED", "SCRIPT_COMMITTED", "SCRIPT_STARTED", "HANDOVER", "SWAP_REFUSED",
             "ENGINE_ATTEMPT_MISSED", "FALLBACK_ARMED", "FALLBACK_STARTED", "FALLBACK_REFUSED", "FALLBACK_SKIPPED",
+            "CROSSFADE_READY", "CROSSFADE_REFUSED",
         )
         /** What a transition did (armed/refused/started/handed over/fell to gapless or Exo), for route health. */
         val ROUTE_EVENTS = LOGCAT_EVENTS + setOf(
             "TAKEOVER_SHOWN", "HANDOVER_WITHOUT_PRESENT", "FIRST_IN_AUDIBLE", "UNDERRUN",
             "GAPLESS_BOUNDARY", "QUEUE_ENDED", "TAPE_STARVED", "EXO_BOUNDARY", "GAPLESS_READY", "LATE_EDIT_LANDED",
             "ENGINE_ATTEMPT_MISSED", "ENGINE_THERMAL_DEFERRED", "ENGINE_ERROR", "SEEK_REBUILT",
+            "ANALYSIS_PENDING",
         )
     }
 }
 
-/** Next engine step after a missed attempt; late exits and thermal deferrals break straight to gapless. */
+/** Next engine step after a missed attempt. A late exit or thermal deferral drops to the
+ * real fallback crossfade, never a routine hard cut; only a genuinely gapless pair
+ * (album in order, one song repeating, or no fade room) falls to GAPLESS. */
 internal fun nextEngineStepAfterMiss(
     current: EngineStep,
     tooLate: Boolean,
     thermalDeferred: Boolean,
-): EngineStep = if (tooLate || thermalDeferred) EngineStep.GAPLESS else MixMachine.engineStep(true, null, current)
+    trueGapless: Boolean = false,
+): EngineStep = when {
+    trueGapless -> EngineStep.GAPLESS
+    tooLate || thermalDeferred -> EngineStep.CROSSFADE
+    else -> MixMachine.engineStep(true, null, current)
+}
 
 /** What a seek makes stale: a native event about the old position. */
 private val SEEK_INVALIDATED_EVENTS = setOf(
