@@ -1873,8 +1873,7 @@ internal object ClubEnginePlanner {
                 if (startCues.isEmpty()) { gates.cue++; return@firstOrNull false }
                 // B may start in its quiet intro only under an A that keeps playing until the handover.
                 val quietStart = landOnSections && candidateGroove != null && startCues.all { it < candidateGroove }
-                val seededQuiet = seededCueMs != null && candidateGroove != null && seededCueMs < candidateGroove
-                if ((landOnArrival || quietStart || seededQuiet) && !holdsUntilLanding(out, (start + lead).roundToLong(),
+                if ((landOnArrival || quietStart) && !holdsUntilLanding(out, (start + lead).roundToLong(),
                         (start + sourceBeforeStrike).roundToLong(), outBar)) { gates.cue++; return@firstOrNull false }
                 val cueCandidate = if (seededCueMs != null) seededCueMs
                 else if (!sectionHandover && !energeticExit && !relaxedAdmission && localExitEnergy != null) {
