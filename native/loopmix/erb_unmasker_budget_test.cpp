@@ -17,11 +17,20 @@
 //     CPU frequency ramp (the renderers' audio position is not timed);
 //   * active and bypass callbacks are interleaved in the same loop, alternating
 //     order every callback, so each pair sees the same host state;
+//   * each timed section uses CLOCK_THREAD_CPUTIME_ID (thread CPU time), not
+//     wall time: on a shared x86 VM, preemption/steal inflates the wall-time
+//     tail of a ~0.2-0.4 ms callback by 20-40% (measured p95 delta 0.26-0.37 ms
+//     while the median delta stayed at 0.20 ms), which is host noise, not ERB
+//     work. Thread CPU time still includes frequency scaling and cache/SMT
+//     contention, so a genuinely slower active path is still measured;
+//   * each block is rendered by kReplicates identical renderers per side; the
+//     per-block min over replicates rejects positive host-noise outliers (a real
+//     cost increase is present in every identical replicate);
 //   * the run is split into kTrialCount repeated trials. Each trial reports its
 //     own raw distribution and p95 delta; the gated statistic is the MEDIAN of
-//     the per-trial p95 deltas, so one scheduler hiccup in one trial cannot fail
-//     the gate while a real cost increase (present in every trial) still does;
-//   * the gate stays at 0.6 ms device budget / 2.5x host-safety factor = 0.24 ms.
+//     the per-trial p95 deltas, so one noisy trial cannot fail the gate while a
+//     real cost increase (present in every trial) still does;
+//   * the gate stays at 0.6 ms device budget / 2.5x host-safety factor = 0.24 ms;
 //   * a self-check injects 0.3 ms of artificial work into the active path and
 //     requires the same gate to reject it.
 //
@@ -37,6 +46,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <memory>
 #include <string>
 #include <vector>
@@ -64,6 +74,11 @@ constexpr double kHostLimitMs = kBudgetMs / kHostSafetyFactor;
 
 // Robustness settings (do not change the gate above).
 constexpr int kTrialCount = 7;
+// Independent identical renderers per side, all fed the same blocks. Per block the
+// minimum timing of the kReplicates runs is used: host interrupts/cache noise only
+// add positive time, so the min rejects noisy outliers while a real cost increase
+// (present in every identical replicate) still raises it.
+constexpr int kReplicates = 3;
 constexpr int kFixedWarmupBlocks = 256;
 constexpr double kCpuRampMs = 150.0;
 // Self-check: artificial work added to the active callback must fail the gate.
@@ -80,6 +95,18 @@ using Clock = std::chrono::steady_clock;
 #endif
 
 volatile double g_spinSink = 0.0;
+
+// CPU time consumed by the calling thread (excludes time descheduled by the
+// host, includes slower clocks and cache/SMT contention).
+double threadCpuNowMs() {
+#if defined(__linux__) || defined(__APPLE__)
+  struct timespec ts{};
+  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+  return double(ts.tv_sec) * 1000.0 + double(ts.tv_nsec) / 1e6;
+#else
+  return std::chrono::duration<double, std::milli>(Clock::now().time_since_epoch()).count();
+#endif
+}
 
 // Busy-wait for a fixed wall duration; used only to settle host CPU frequency
 // before warm-up and to inject known artificial work for the gate self-check.
@@ -185,7 +212,8 @@ struct Measurement {
   Stats active;      // pooled across trials
   Stats bypass;
   Stats baseline;
-  Stats delta;       // active - bypass (same lane present, lane 0 -> 0.6), pooled raw
+  Stats delta;       // active - bypass (same lane present, lane 0 -> 0.6), min-of-replicates, pooled
+  Stats rawDelta;    // active - bypass from replicate 0 only (single-callback raw)
   Stats deltaBase;   // active - no-lane baseline (whole ERB feature delta incl. copy loop)
   Stats trialP50;    // distribution of the per-trial p50 deltas
   Stats trialP95;    // distribution of the per-trial p95 deltas (raw)
@@ -205,49 +233,64 @@ Measurement measure(int rate, int block, int iterationsPerTrial, double injected
   // Enough source audio for warmup + all trials + pre-roll.
   const int seconds = 90;
   auto baseline = makeRenderer(rate, seconds, kLegacyUnmaskAmount, false, 0.f);
-  auto bypass = makeRenderer(rate, seconds, kLegacyUnmaskAmount, true, 0.f);
-  auto active = makeRenderer(rate, seconds, kLegacyUnmaskAmount, true, kForegroundLaneAmount);
+  std::array<std::unique_ptr<Renderer>, kReplicates> bypass, active;
+  std::array<std::vector<float>, kReplicates> pcmBypass, pcmActive;
+  for (int r = 0; r < kReplicates; ++r) {
+    bypass[r] = makeRenderer(rate, seconds, kLegacyUnmaskAmount, true, 0.f);
+    active[r] = makeRenderer(rate, seconds, kLegacyUnmaskAmount, true, kForegroundLaneAmount);
+    pcmBypass[r].assign(static_cast<size_t>(2 * block), 0.f);
+    pcmActive[r].assign(static_cast<size_t>(2 * block), 0.f);
+  }
 
   spinForMs(kCpuRampMs);
-  std::vector<float> pcmBaseline(2 * block), pcmBypass(2 * block), pcmActive(2 * block);
+  std::vector<float> pcmBaseline(static_cast<size_t>(2 * block));
   int64_t frame = baseline->firstFrame();
   for (int i = 0; i < kFixedWarmupBlocks; ++i, frame += block) {
     baseline->render(frame, pcmBaseline.data(), block);
-    bypass->render(frame, pcmBypass.data(), block);
-    active->render(frame, pcmActive.data(), block);
+    for (int r = 0; r < kReplicates; ++r) {
+      bypass[r]->render(frame, pcmBypass[r].data(), block);
+      active[r]->render(frame, pcmActive[r].data(), block);
+    }
   }
 
   auto timed = [&](Renderer& r, float* pcm, double injectMs) {
-    const auto start = Clock::now();
+    const double start = threadCpuNowMs();
     r.render(frame, pcm, block);
     spinForMs(injectMs);
-    const auto stop = Clock::now();
-    return std::chrono::duration<double, std::milli>(stop - start).count();
+    const double stop = threadCpuNowMs();
+    return stop - start;
   };
 
   Measurement result;
-  std::vector<double> allActive, allBypass, allBaseline, allDelta, allDeltaBase;
-  allActive.reserve(static_cast<size_t>(iterationsPerTrial * kTrialCount));
-  allBypass.reserve(static_cast<size_t>(iterationsPerTrial * kTrialCount));
-  allBaseline.reserve(static_cast<size_t>(iterationsPerTrial * kTrialCount));
-  allDelta.reserve(static_cast<size_t>(iterationsPerTrial * kTrialCount));
-  allDeltaBase.reserve(static_cast<size_t>(iterationsPerTrial * kTrialCount));
+  const size_t total = static_cast<size_t>(iterationsPerTrial * kTrialCount);
+  std::vector<double> allActive, allBypass, allBaseline, allDelta, allDeltaBase, allRawDelta;
+  allActive.reserve(total);
+  allBypass.reserve(total);
+  allBaseline.reserve(total);
+  allDelta.reserve(total);
+  allDeltaBase.reserve(total);
+  allRawDelta.reserve(total);
   for (int trial = 0; trial < kTrialCount; ++trial) {
     std::vector<double> tActive(iterationsPerTrial), tBypass(iterationsPerTrial);
     std::vector<double> tBaseline(iterationsPerTrial);
     std::vector<double> delta(iterationsPerTrial), deltaBase(iterationsPerTrial);
+    std::vector<double> rawDelta(iterationsPerTrial);
     for (int i = 0; i < iterationsPerTrial; ++i, frame += block) {
       // Alternate measurement order each callback so CPU frequency/thermal drift and
       // cache warmup do not systematically favour one branch.
+      std::array<double, kReplicates> tA{}, tB{};
       if (i % 2 == 0) {
-        tBypass[i] = timed(*bypass, pcmBypass.data(), 0.0);
-        tActive[i] = timed(*active, pcmActive.data(), injectedActiveMs);
+        for (int r = 0; r < kReplicates; ++r) tB[r] = timed(*bypass[r], pcmBypass[r].data(), 0.0);
+        for (int r = 0; r < kReplicates; ++r) tA[r] = timed(*active[r], pcmActive[r].data(), injectedActiveMs);
         tBaseline[i] = timed(*baseline, pcmBaseline.data(), 0.0);
       } else {
         tBaseline[i] = timed(*baseline, pcmBaseline.data(), 0.0);
-        tActive[i] = timed(*active, pcmActive.data(), injectedActiveMs);
-        tBypass[i] = timed(*bypass, pcmBypass.data(), 0.0);
+        for (int r = 0; r < kReplicates; ++r) tA[r] = timed(*active[r], pcmActive[r].data(), injectedActiveMs);
+        for (int r = 0; r < kReplicates; ++r) tB[r] = timed(*bypass[r], pcmBypass[r].data(), 0.0);
       }
+      tActive[i] = *std::min_element(tA.begin(), tA.end());
+      tBypass[i] = *std::min_element(tB.begin(), tB.end());
+      rawDelta[i] = tA[0] - tB[0];
       delta[i] = tActive[i] - tBypass[i];
       deltaBase[i] = tActive[i] - tBaseline[i];
     }
@@ -259,6 +302,7 @@ Measurement measure(int rate, int block, int iterationsPerTrial, double injected
     allBaseline.insert(allBaseline.begin(), tBaseline.begin(), tBaseline.end());
     allDelta.insert(allDelta.end(), delta.begin(), delta.end());
     allDeltaBase.insert(allDeltaBase.end(), deltaBase.begin(), deltaBase.end());
+    allRawDelta.insert(allRawDelta.end(), rawDelta.begin(), rawDelta.end());
   }
   result.trialP50 = summarize([&] {
     std::vector<double> v;
@@ -278,11 +322,11 @@ Measurement measure(int rate, int block, int iterationsPerTrial, double injected
   }());
   result.gatedP95 = medianOf(result.perTrialP95);
 
-  // Both renderers processed the same frame range; compare the final block.
+  // All renderers processed the same frame range; compare the final block.
   double diff = 0, energy = 0;
   for (int i = 0; i < 2 * block; ++i) {
-    diff = std::max(diff, std::abs(double(pcmActive[i]) - double(pcmBypass[i])));
-    energy += double(pcmActive[i]) * double(pcmActive[i]);
+    diff = std::max(diff, std::abs(double(pcmActive[0][i]) - double(pcmBypass[0][i])));
+    energy += double(pcmActive[0][i]) * double(pcmActive[0][i]);
   }
   result.maxOutputDiff = diff;
   result.activeRms = std::sqrt(energy / double(2 * block));
@@ -290,6 +334,7 @@ Measurement measure(int rate, int block, int iterationsPerTrial, double injected
   result.bypass = summarize(allBypass);
   result.baseline = summarize(allBaseline);
   result.delta = summarize(allDelta);
+  result.rawDelta = summarize(allRawDelta);
   result.deltaBase = summarize(allDeltaBase);
   return result;
 }
@@ -374,42 +419,55 @@ Measurement measureContinuousEngine(int rate, int block, int iterationsPerTrial,
     return engine;
   };
 
-  auto bypass = makeEngine(false, 11);
-  auto active = makeEngine(true, 12);
+  std::array<std::unique_ptr<ContinuousEngine>, kReplicates> bypass, active;
+  std::array<std::vector<float>, kReplicates> pcmBypass, pcmActive;
+  for (int r = 0; r < kReplicates; ++r) {
+    bypass[r] = makeEngine(false, 11 + r);
+    active[r] = makeEngine(true, 21 + r);
+    pcmBypass[r].assign(static_cast<size_t>(2 * block), 0.f);
+    pcmActive[r].assign(static_cast<size_t>(2 * block), 0.f);
+  }
   spinForMs(kCpuRampMs);
-  std::vector<float> pcmBypass(2 * block), pcmActive(2 * block);
   auto renderEngine = [&](ContinuousEngine& engine, float* pcm) {
     engine.renderBlock(pcm, block);
     EngineEvent ignored;
     while (engine.popEvent(ignored)) {}
   };
   for (int i = 0; i < kFixedWarmupBlocks; ++i) {
-    renderEngine(*bypass, pcmBypass.data());
-    renderEngine(*active, pcmActive.data());
+    for (int r = 0; r < kReplicates; ++r) {
+      renderEngine(*bypass[r], pcmBypass[r].data());
+      renderEngine(*active[r], pcmActive[r].data());
+    }
   }
   auto timed = [&](ContinuousEngine& engine, float* pcm, double injectMs) {
-    const auto start = Clock::now();
+    const double start = threadCpuNowMs();
     renderEngine(engine, pcm);
     spinForMs(injectMs);
-    const auto stop = Clock::now();
-    return std::chrono::duration<double, std::milli>(stop - start).count();
+    const double stop = threadCpuNowMs();
+    return stop - start;
   };
   Measurement result;
-  std::vector<double> allActive, allBypass, allDelta;
-  allActive.reserve(static_cast<size_t>(iterationsPerTrial * kTrialCount));
-  allBypass.reserve(static_cast<size_t>(iterationsPerTrial * kTrialCount));
-  allDelta.reserve(static_cast<size_t>(iterationsPerTrial * kTrialCount));
+  const size_t total = static_cast<size_t>(iterationsPerTrial * kTrialCount);
+  std::vector<double> allActive, allBypass, allDelta, allRawDelta;
+  allActive.reserve(total);
+  allBypass.reserve(total);
+  allDelta.reserve(total);
+  allRawDelta.reserve(total);
   for (int trial = 0; trial < kTrialCount; ++trial) {
     std::vector<double> tActive(iterationsPerTrial), tBypass(iterationsPerTrial);
-    std::vector<double> delta(iterationsPerTrial);
+    std::vector<double> delta(iterationsPerTrial), rawDelta(iterationsPerTrial);
     for (int i = 0; i < iterationsPerTrial; ++i) {
+      std::array<double, kReplicates> tA{}, tB{};
       if (i % 2 == 0) {
-        tBypass[i] = timed(*bypass, pcmBypass.data(), 0.0);
-        tActive[i] = timed(*active, pcmActive.data(), injectedActiveMs);
+        for (int r = 0; r < kReplicates; ++r) tB[r] = timed(*bypass[r], pcmBypass[r].data(), 0.0);
+        for (int r = 0; r < kReplicates; ++r) tA[r] = timed(*active[r], pcmActive[r].data(), injectedActiveMs);
       } else {
-        tActive[i] = timed(*active, pcmActive.data(), injectedActiveMs);
-        tBypass[i] = timed(*bypass, pcmBypass.data(), 0.0);
+        for (int r = 0; r < kReplicates; ++r) tA[r] = timed(*active[r], pcmActive[r].data(), injectedActiveMs);
+        for (int r = 0; r < kReplicates; ++r) tB[r] = timed(*bypass[r], pcmBypass[r].data(), 0.0);
       }
+      tActive[i] = *std::min_element(tA.begin(), tA.end());
+      tBypass[i] = *std::min_element(tB.begin(), tB.end());
+      rawDelta[i] = tA[0] - tB[0];
       delta[i] = tActive[i] - tBypass[i];
     }
     const Stats trialDeltaStats = summarize(delta);
@@ -418,6 +476,7 @@ Measurement measureContinuousEngine(int rate, int block, int iterationsPerTrial,
     allActive.insert(allActive.end(), tActive.begin(), tActive.end());
     allBypass.insert(allBypass.end(), tBypass.begin(), tBypass.end());
     allDelta.insert(allDelta.end(), delta.begin(), delta.end());
+    allRawDelta.insert(allRawDelta.end(), rawDelta.begin(), rawDelta.end());
   }
   result.trialP50 = summarize([&] {
     std::vector<double> v;
@@ -439,8 +498,8 @@ Measurement measureContinuousEngine(int rate, int block, int iterationsPerTrial,
 
   double diff = 0, energy = 0;
   for (int i = 0; i < 2 * block; ++i) {
-    diff = std::max(diff, std::abs(double(pcmActive[i]) - double(pcmBypass[i])));
-    energy += double(pcmActive[i]) * double(pcmActive[i]);
+    diff = std::max(diff, std::abs(double(pcmActive[0][i]) - double(pcmBypass[0][i])));
+    energy += double(pcmActive[0][i]) * double(pcmActive[0][i]);
   }
   result.maxOutputDiff = diff;
   result.activeRms = std::sqrt(energy / double(2 * block));
@@ -448,6 +507,7 @@ Measurement measureContinuousEngine(int rate, int block, int iterationsPerTrial,
   result.bypass = summarize(allBypass);
   result.baseline = result.bypass;
   result.delta = summarize(allDelta);
+  result.rawDelta = summarize(allRawDelta);
   result.deltaBase = result.delta;
   return result;
 }
@@ -507,14 +567,16 @@ GateOutcome evaluateGate(const Measurement& r, bool assertGate, bool reportFailu
 bool checkContinuousEngine(int rate, int block, int iterationsPerTrial, bool assertGate) {
   const double periodMs = 1000.0 * double(block) / double(rate);
   const Measurement r = measureContinuousEngine(rate, block, iterationsPerTrial);
-  std::printf("ContinuousEngine::renderBlock ERB delta: %d frames @ %d Hz (%.3f ms block period), %d trials x %d callbacks\n",
+  std::printf("ContinuousEngine::renderBlock ERB delta (thread CPU time): %d frames @ %d Hz (%.3f ms block period), %d trials x %d callbacks\n",
               block, rate, periodMs, kTrialCount, iterationsPerTrial);
   std::printf("  bypass: p50 %.4f p95 %.4f p99 %.4f max %.4f ms\n",
               r.bypass.p50, r.bypass.p95, r.bypass.p99, r.bypass.max);
   std::printf("  active: p50 %.4f p95 %.4f p99 %.4f max %.4f ms\n",
               r.active.p50, r.active.p95, r.active.p99, r.active.max);
-  std::printf("  active - bypass pooled raw delta: p50 %.4f p95 %.4f p99 %.4f max %.4f ms (mean %.4f ms)\n",
-              r.delta.p50, r.delta.p95, r.delta.p99, r.delta.max, r.delta.mean);
+  std::printf("  active - bypass paired delta (min of %d thread-CPU timings/side), pooled: p50 %.4f p95 %.4f p99 %.4f max %.4f ms (mean %.4f ms)\n",
+              kReplicates, r.delta.p50, r.delta.p95, r.delta.p99, r.delta.max, r.delta.mean);
+  std::printf("  raw single-callback delta (replicate 0, thread CPU), pooled: p50 %.4f p95 %.4f p99 %.4f max %.4f ms\n",
+              r.rawDelta.p50, r.rawDelta.p95, r.rawDelta.p99, r.rawDelta.max);
   printTrialDistribution(r);
   std::printf("  p95 delta / block period = %.4f (%.2f%% of %.3f ms); p99 = %.2f%%\n",
               r.gatedP95 / periodMs, 100.0 * r.gatedP95 / periodMs, periodMs,
@@ -536,19 +598,21 @@ bool checkBlock(int rate, int block, int iterationsPerTrial, bool assertGate) {
   const double periodMs = 1000.0 * double(block) / double(rate);
   const Measurement r = measure(rate, block, iterationsPerTrial);
 
-  std::printf("ERB callback delta: %d frames @ %d Hz (%.3f ms block period), %d trials x %d paired callbacks\n",
+  std::printf("ERB callback delta (thread CPU time): %d frames @ %d Hz (%.3f ms block period), %d trials x %d paired callbacks\n",
               block, rate, periodMs, kTrialCount, iterationsPerTrial);
   std::printf("  bypass (lane 0, legacy EQ 0.45): p50 %.4f p95 %.4f p99 %.4f max %.4f ms\n",
               r.bypass.p50, r.bypass.p95, r.bypass.p99, r.bypass.max);
   std::printf("  active (lane 0.6, legacy EQ 0.45): p50 %.4f p95 %.4f p99 %.4f max %.4f ms\n",
               r.active.p50, r.active.p95, r.active.p99, r.active.max);
-  std::printf("  active - bypass pooled raw delta: p50 %.4f p95 %.4f p99 %.4f max %.4f ms (mean %.4f ms)\n",
-              r.delta.p50, r.delta.p95, r.delta.p99, r.delta.max, r.delta.mean);
+  std::printf("  active - bypass paired delta (min of %d thread-CPU timings/side), pooled: p50 %.4f p95 %.4f p99 %.4f max %.4f ms (mean %.4f ms)\n",
+              kReplicates, r.delta.p50, r.delta.p95, r.delta.p99, r.delta.max, r.delta.mean);
+  std::printf("  raw single-callback delta (replicate 0, thread CPU), pooled: p50 %.4f p95 %.4f p99 %.4f max %.4f ms\n",
+              r.rawDelta.p50, r.rawDelta.p95, r.rawDelta.p99, r.rawDelta.max);
   printTrialDistribution(r);
   std::printf("  p95 delta / block period = %.4f (%.2f%% of %.3f ms); p99 = %.2f%%\n",
               r.gatedP95 / periodMs, 100.0 * r.gatedP95 / periodMs, periodMs,
               100.0 * r.trialP99.p50 / periodMs);
-  std::printf("  active - no-lane baseline pooled delta: p50 %.4f p95 %.4f p99 %.4f max %.4f ms\n",
+  std::printf("  active - no-lane baseline paired delta, pooled: p50 %.4f p95 %.4f p99 %.4f max %.4f ms\n",
               r.deltaBase.p50, r.deltaBase.p95, r.deltaBase.p99, r.deltaBase.max);
   std::printf("  unmasker engaged: max |active - bypass| = %.6f, active RMS = %.6f\n",
               r.maxOutputDiff, r.activeRms);
