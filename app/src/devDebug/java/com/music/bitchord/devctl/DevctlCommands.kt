@@ -3,11 +3,13 @@ package com.music.bitchord.devctl
 import android.content.ComponentName
 import android.content.Context
 import android.os.Bundle
+import android.os.SystemClock
 import androidx.media3.common.C
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionToken
+import com.google.common.util.concurrent.ListenableFuture
 import com.music.bitchord.BitChordApplication
 import com.music.bitchord.data.LocalMediaRepository
 import com.music.bitchord.data.model.QueueTier
@@ -50,6 +52,36 @@ private const val ENGINE_NO_PORTFOLIO = "The engine owns playback; it plans one 
 internal class DevctlCommands(private val context: Context) {
     private val services get() = (context.applicationContext as BitChordApplication).djmixServices
     private val json = DevctlRequest.json
+
+    private companion object {
+        /**
+         * The one controller devctl reads through, process-wide: a fresh controller per call
+         * resolves its session state at connect time — before the engine snapshot taken beside
+         * it — and extrapolates from that older pair, which is the skew the sync traces showed.
+         * A persistent controller extrapolates the session's pushes exactly as the app UI's
+         * does. Main thread only: [playback] runs there, and instances are per-request.
+         */
+        private var sharedController: MediaController? = null
+        private var sharedFuture: ListenableFuture<MediaController>? = null
+
+        suspend fun controller(context: Context): MediaController {
+            sharedController?.let { return it }
+            val app = context.applicationContext
+            val future = MediaController.Builder(
+                app, SessionToken(app, ComponentName(app, PlaybackService::class.java)),
+            ).buildAsync()
+            sharedFuture = future
+            val controller = future.await()
+            sharedController = controller
+            return controller
+        }
+
+        fun dropController() {
+            sharedController = null
+            sharedFuture?.let { MediaController.releaseFuture(it) }
+            sharedFuture = null
+        }
+    }
 
     suspend fun execute(request: DevctlRequest): JsonObject {
         request.validate()
@@ -201,9 +233,13 @@ internal class DevctlCommands(private val context: Context) {
         ) else null
         val anchor = if (request.action == "seek-before") selected().transitionPlanV1 else null
         return withContext(Dispatchers.Main) {
-            val future = MediaController.Builder(context, SessionToken(context, ComponentName(context, PlaybackService::class.java))).buildAsync()
-            try {
-                val controller = future.await()
+            val controller = try {
+                controller(context)
+            } catch (error: Throwable) {
+                dropController()
+                throw error
+            }
+            run {
                 when (request.action) {
                     "pair" -> {
                         check(controller.sendCustomCommand(SessionCommand(ACTION_CLEAR_BOUNDED_CONTEXT, Bundle.EMPTY), Bundle.EMPTY).await().resultCode == 0) {
@@ -269,19 +305,32 @@ internal class DevctlCommands(private val context: Context) {
                         controller.seekTo(position)
                     }
                 }
+                // One bracket, one Main stack: the engine snapshot and the controller's shown
+                // position are read back-to-back, so the pair's sampling skew is the bracket
+                // width reported below — never a connect-time state fetch before the snapshot.
+                val bracketBeforeNs = SystemClock.elapsedRealtimeNanos()
+                val engine = DevOverrides.engine?.get()
+                val engineStatus = engine?.status()
+                val prepStateName = engine?.prepState()?.name
+                val enginePlanId = engine?.planId()
+                val engineGeneration = engine?.generationNow()
+                val engineStep = engine?.stepName()
+                val shownPositionMs = controller.currentPosition
+                val bracketAfterNs = SystemClock.elapsedRealtimeNanos()
                 buildJsonObject {
                     put("settings", settingsJson())
-                    val engine = DevOverrides.engine?.get()
                     if (engine != null) {
                         // The engine owns playback and keeps no PairPreparer state of its own: report what it
                         // actually holds. The same plan is retained process-wide, which is what plan/capture read.
                         put("engine", true)
-                        put("prepState", engine.prepState().name); put("planId", engine.planId())
-                        put("generation", engine.generationNow()); put("engineStep", engine.stepName())
+                        put("status", engineStatus)
+                        put("prepState", prepStateName); put("planId", enginePlanId)
+                        put("generation", engineGeneration); put("engineStep", engineStep)
                     } else DevelopmentHooks.preparer()?.state?.value?.let { pair ->
                         put("prepState", pair.state.name); put("planId", pair.transitionPlanV1?.planId); put("generation", pair.generation)
                     }
-                    put("currentIndex", controller.currentMediaItemIndex); put("positionMs", controller.currentPosition)
+                    put("syncBracketNs", bracketAfterNs - bracketBeforeNs)
+                    put("currentIndex", controller.currentMediaItemIndex); put("positionMs", shownPositionMs)
                     put("shuffle", controller.shuffleModeEnabled)
                     put("isPlaying", controller.isPlaying); put("playWhenReady", controller.playWhenReady)
                     put("playbackState", controller.playbackState)
@@ -290,7 +339,7 @@ internal class DevctlCommands(private val context: Context) {
                     if (anchor != null) { put("planId", anchor.planId); put("transitionPointMs", anchor.frozenExitMs) }
                     put("note", "Media3 command accepted; playback/preparation may still be asynchronous")
                 }
-            } finally { MediaController.releaseFuture(future) }
+            }
         }
     }
 
