@@ -22,27 +22,33 @@ import org.robolectric.annotation.ConscryptMode
 @Config(sdk = [34], application = Application::class, manifest = Config.NONE, shadows = [FakeSpeakerTrack::class])
 @ConscryptMode(ConscryptMode.Mode.OFF)
 class EngineOutputBatch6Test {
-    @Test fun bluetoothProfileStaysPowerSavingWithAtLeast80Ms() {
+    @Test fun bluetoothProfileStaysPowerSavingWithFullRingBufferFloor() {
         val profile = OutputBuffering.trackProfileFor(AudioRouting.Kind.BLUETOOTH, 0)
         assertEquals(AudioTrack.PERFORMANCE_MODE_POWER_SAVING, profile.performanceMode)
-        assertEquals(OutputBuffering.BLUETOOTH_TARGET_FRAMES, profile.targetFrames)
-        assertEquals(3_840, profile.targetFrames) // 80.0 ms @ 48 kHz
-        assertEquals(3_840 * 8, profile.bufferBytes)
-        assertEquals(80.0, profile.targetFrames * 1000.0 / 48_000.0, 0.0001)
+        assertEquals(OutputBuffering.DEFAULT_RING_FRAMES, profile.targetFrames)
+        assertEquals(24_000, profile.targetFrames) // 500.0 ms @ 48 kHz
+        assertEquals(24_000 * 8, profile.bufferBytes)
 
-        // A larger HAL burst raises the target to two HAL periods.
-        val bigHal = OutputBuffering.trackProfileFor(AudioRouting.Kind.BLUETOOTH, 0, halFrames = 2_400)
+        // When ringFrames is small (0), the 80 ms / 2x HAL floor still holds.
+        val floorOnly = OutputBuffering.trackProfileFor(AudioRouting.Kind.BLUETOOTH, 0, ringFrames = 0)
+        assertEquals(AudioTrack.PERFORMANCE_MODE_POWER_SAVING, floorOnly.performanceMode)
+        assertEquals(OutputBuffering.BLUETOOTH_TARGET_FRAMES, floorOnly.targetFrames)
+        assertEquals(3_840, floorOnly.targetFrames) // 80.0 ms @ 48 kHz
+        assertEquals(3_840 * 8, floorOnly.bufferBytes)
+
+        // A larger HAL burst raises the target to two HAL periods when above ringFrames.
+        val bigHal = OutputBuffering.trackProfileFor(AudioRouting.Kind.BLUETOOTH, 0, halFrames = 2_400, ringFrames = 0)
         assertEquals(AudioTrack.PERFORMANCE_MODE_POWER_SAVING, bigHal.performanceMode)
         assertEquals(4_800, bigHal.targetFrames)
         assertEquals(4_800 * 8, bigHal.bufferBytes)
 
-        // A tiny HAL burst never lowers the 80 ms floor (and HAL frames are floored at one block).
-        val tinyHal = OutputBuffering.trackProfileFor(AudioRouting.Kind.BLUETOOTH, 0, halFrames = 64)
+        // A tiny HAL burst never lowers the 80 ms floor.
+        val tinyHal = OutputBuffering.trackProfileFor(AudioRouting.Kind.BLUETOOTH, 0, halFrames = 64, ringFrames = 0)
         assertEquals(3_840, tinyHal.targetFrames)
         assertEquals(3_840 * 8, tinyHal.bufferBytes)
     }
 
-    @Test fun directRoutesUseDefaultPerformanceModeAndSmallBuffer() {
+    @Test fun directRoutesUseDefaultPerformanceModeAndRingBufferFloor() {
         val directKinds = listOf(
             AudioRouting.Kind.WIRED,
             AudioRouting.Kind.PHONE,
@@ -53,26 +59,28 @@ class EngineOutputBatch6Test {
         for (kind in directKinds) {
             val profile = OutputBuffering.trackProfileFor(kind, 0)
             assertEquals(kind.name, AudioTrack.PERFORMANCE_MODE_NONE, profile.performanceMode)
-            assertEquals(kind.name, OutputBuffering.DIRECT_TARGET_FRAMES, profile.targetFrames)
-            assertEquals(kind.name, 2_048, profile.targetFrames)
-            assertEquals(kind.name, 2_048 * 8, profile.bufferBytes)
-            assertEquals(kind.name, 42.6667, profile.targetFrames * 1000.0 / 48_000.0, 0.001)
+            assertEquals(kind.name, OutputBuffering.DEFAULT_RING_FRAMES, profile.targetFrames)
+            assertEquals(kind.name, 24_000 * 8, profile.bufferBytes)
+
+            val floorOnly = OutputBuffering.trackProfileFor(kind, 0, ringFrames = 0)
+            assertEquals(kind.name, OutputBuffering.DIRECT_TARGET_FRAMES, floorOnly.targetFrames)
+            assertEquals(kind.name, 2_048 * 8, floorOnly.bufferBytes)
         }
     }
 
     @Test fun platformMinimumIsAFloorAndNegativeValuesAreIgnored() {
         val btFloor = OutputBuffering.trackProfileFor(AudioRouting.Kind.BLUETOOTH, 1_000_000)
         assertEquals(1_000_000, btFloor.bufferBytes)
-        assertEquals(3_840, btFloor.targetFrames)
+        assertEquals(24_000, btFloor.targetFrames)
 
         val directFloor = OutputBuffering.trackProfileFor(AudioRouting.Kind.WIRED, 1_000_000)
         assertEquals(1_000_000, directFloor.bufferBytes)
-        assertEquals(2_048, directFloor.targetFrames)
+        assertEquals(24_000, directFloor.targetFrames)
 
         val negative = OutputBuffering.trackProfileFor(AudioRouting.Kind.PHONE, -50)
-        assertEquals(2_048 * 8, negative.bufferBytes)
+        assertEquals(24_000 * 8, negative.bufferBytes)
         val negativeBt = OutputBuffering.trackProfileFor(AudioRouting.Kind.BLUETOOTH, -50)
-        assertEquals(3_840 * 8, negativeBt.bufferBytes)
+        assertEquals(24_000 * 8, negativeBt.bufferBytes)
     }
 
     @Test fun adpfTargetIs1Point5MsAndFallsBackSafely() {

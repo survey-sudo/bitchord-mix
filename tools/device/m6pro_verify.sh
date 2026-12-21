@@ -309,7 +309,8 @@ TOTAL_LINE = re.compile(r"^\s*TOTAL\s*:?\s+(\d+)", re.M)
 def parse_tabular_tracks(text, app_pids):
     """Parse AOSP PlaybackThread::dumpTracks tables (Android 11-16 dumpsys media.audio_flinger)."""
     lines = text.splitlines()
-    tracks = []
+    tracks_by_key = {}
+    tracks_order = []
     thread_modes = []
     current_thread_mode = None
     i = 0
@@ -320,18 +321,17 @@ def parse_tabular_tracks(text, app_pids):
             current_thread_mode = tm.group(1).strip()
             if current_thread_mode not in thread_modes:
                 thread_modes.append(current_thread_mode)
-        # Detect AOSP header line containing Client and Underrun(s)
+        # Detect AOSP header line containing Client (or Client(pid/uid)) and Underrun(s)
         stripped = line.strip()
         if ("Client" in stripped) and ("Underrun" in stripped or "FrmCnt" in stripped):
-            headers = stripped.split()
-            # Normalize multi-word headers like "Port Id" or "Ch mask" by anchoring on column starts
-            # Better: find token indices from the end for FrmCnt / Underruns and near start for Client
             col_spans = [(m.start(), m.end(), m.group(0)) for m in re.finditer(r"\S+", line)]
-            client_idx = next((idx for idx, (_, _, tok) in enumerate(col_spans) if tok == "Client"), None)
+            id_idx = next((idx for idx, (_, _, tok) in enumerate(col_spans) if tok == "Id"), None)
+            client_idx = next((idx for idx, (_, _, tok) in enumerate(col_spans) if tok.lower().startswith("client")), None)
+            server_idx = next((idx for idx, (_, _, tok) in enumerate(col_spans) if tok.lower() == "server"), None)
             underrun_idx = next((idx for idx, (_, _, tok) in enumerate(col_spans) if tok.lower().startswith("underrun")), None)
             frmcnt_idx = next((idx for idx, (_, _, tok) in enumerate(col_spans) if tok.lower() in ("frmcnt", "framecnt", "frames")), None)
 
-            def col_int(row_str, idx):
+            def col_match(row_str, idx, pattern):
                 if idx is None:
                     return None
                 c_start, c_end, _ = col_spans[idx]
@@ -339,15 +339,35 @@ def parse_tabular_tracks(text, app_pids):
                 left_bound = col_spans[idx - 1][1] if idx > 0 else 0
                 right_bound = col_spans[idx + 1][0] if idx + 1 < len(col_spans) else len(row_str) + 16
                 best = None
-                for m in re.finditer(r"\b\d+\b", row_str):
-                    # Right-aligned numeric columns land between left_bound and right_bound
+                for m in re.finditer(pattern, row_str):
                     if m.end() <= left_bound or m.start() >= right_bound:
                         continue
                     tok_mid = 0.5 * (m.start() + m.end())
                     dist = abs(tok_mid - c_mid)
                     if best is None or dist < best[0]:
-                        best = (dist, int(m.group(0)))
+                        best = (dist, m.group(1) if m.lastindex else m.group(0))
                 return best[1] if best is not None else None
+
+            def col_int(row_str, idx):
+                val = col_match(row_str, idx, r"\b(\d+)\b")
+                return int(val) if val is not None else None
+
+            def col_hex(row_str, idx):
+                val = col_match(row_str, idx, r"\b([0-9a-fA-F]{4,16})\b")
+                return int(val, 16) if val is not None else None
+
+            def col_pid(row_str, idx):
+                if idx is None:
+                    return None
+                c_start, c_end, _ = col_spans[idx]
+                left_bound = col_spans[idx - 1][1] if idx > 0 else 0
+                right_bound = col_spans[idx + 1][0] if idx + 1 < len(col_spans) else len(row_str) + 16
+                # Android 14+ formats Client(pid/uid) as "<pid>/  <uid>"
+                m_slash = re.search(r"\b(\d+)\s*/\s*\d+\b", row_str[max(0, left_bound - 2):right_bound + 4])
+                if m_slash:
+                    return m_slash.group(1)
+                val = col_int(row_str, idx)
+                return str(val) if val is not None else None
 
             i += 1
             while i < len(lines):
@@ -357,22 +377,30 @@ def parse_tabular_tracks(text, app_pids):
                 toks = row.split()
                 if len(toks) < 6:
                     break
-                pid_val = col_int(row, client_idx)
-                pid = str(pid_val) if pid_val is not None else (toks[2] if len(toks) > 2 and toks[2].isdigit() else None)
+                track_id = col_int(row, id_idx)
+                pid = col_pid(row, client_idx)
                 underrun_val = col_int(row, underrun_idx)
                 frmcnt_val = col_int(row, frmcnt_idx)
-                tracks.append({
+                server_val = col_hex(row, server_idx)
+                entry = {
+                    "id": track_id,
                     "client": f"pid:{pid}" if pid else "",
                     "pid": pid,
                     "is_app": bool(pid and pid in app_pids),
                     "underrun_count": underrun_val,
                     "frame_count": frmcnt_val,
+                    "server_frames": server_val,
                     "performance_modes": [current_thread_mode] if current_thread_mode else [],
-                })
+                }
+                # Deduplicate repeated AudioFlinger dump sections by (track_id, pid), keeping the latest row.
+                key = (track_id, pid) if track_id is not None else ("row", i)
+                if key not in tracks_by_key:
+                    tracks_order.append(key)
+                tracks_by_key[key] = entry
                 i += 1
             continue
         i += 1
-    return tracks, thread_modes
+    return [tracks_by_key[k] for k in tracks_order], thread_modes
 
 
 def parse_flinger(path, pid_path):
@@ -422,8 +450,10 @@ def parse_flinger(path, pid_path):
 
     underrun_vals = [int(t["underrun_count"]) for t in selected if t.get("underrun_count") is not None]
     frame_vals = [int(t["frame_count"]) for t in selected if t.get("frame_count") is not None]
+    server_vals = [int(t["server_frames"]) for t in selected if t.get("server_frames") is not None]
     underrun = sum(underrun_vals) if underrun_vals else None
     frames = sum(frame_vals) if frame_vals else None
+    server_frames = sum(server_vals) if server_vals else None
     modes = []
     for t in selected:
         for mode in t.get("performance_modes", []):
@@ -453,6 +483,7 @@ def parse_flinger(path, pid_path):
         "tracks": selected,
         "underrun_count": underrun,
         "frame_count": frames,
+        "server_frames": server_frames,
         "performance_modes": modes,
     }
 
@@ -513,9 +544,12 @@ if before_u is None or after_u is None:
     sys.exit(2)
 
 underrun_delta = after_u - before_u
+before_s = before["audio_flinger"].get("server_frames")
+after_s = after["audio_flinger"].get("server_frames")
 before_f = before["audio_flinger"]["frame_count"]
 after_f = after["audio_flinger"]["frame_count"]
-frame_delta = (after_f - before_f) if (before_f is not None and after_f is not None) else None
+server_frame_delta = (after_s - before_s) if (before_s is not None and after_s is not None) else None
+frame_delta = server_frame_delta if server_frame_delta is not None else ((after_f - before_f) if (before_f is not None and after_f is not None) else None)
 pss_before = before["meminfo"]["total_pss_kb"]
 pss_after = after["meminfo"]["total_pss_kb"]
 pss_delta = (pss_after - pss_before) if (pss_before is not None and pss_after is not None) else None

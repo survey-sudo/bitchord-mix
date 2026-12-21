@@ -28,6 +28,8 @@ import java.io.File
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.LockSupport
 import kotlin.concurrent.thread
@@ -181,6 +183,7 @@ internal class EngineOutput(
     @Volatile private var stopping = true
     @Volatile private var writer: Thread? = null
     private var renderer: Thread? = null
+    @Volatile private var renderTid = 0
     @Volatile private var track: AudioTrack? = null
     private val changed = AtomicBoolean()
     private val route = AudioRouting.OnRoutingChangedListener {
@@ -219,10 +222,15 @@ internal class EngineOutput(
         device.flush()
         dsp.configure(48000, 2)
         stopping = false
+        renderTid = 0
+        val renderTidReady = CountDownLatch(1)
         renderer = thread(name = "AutoMix-render") {
             Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+            renderTid = Process.myTid()
+            renderTidReady.countDown()
             NativeEngine.run(handle)
         }
+        renderTidReady.await(50, TimeUnit.MILLISECONDS)
         writer = thread(start = false, name = "AutoMix-output") {
             try { write(start) } catch (error: Exception) { if (!stopping) failed(error) }
         }
@@ -247,6 +255,7 @@ internal class EngineOutput(
             routeKind,
             AudioTrack.getMinBufferSize(48000, mask, format),
             halFrames,
+            ringFrames,
         )
         return AudioTrack.Builder().setAudioAttributes(EngineFocus.attributes)
             .apply { if (sessionId > 0) setSessionId(sessionId) }
@@ -338,7 +347,10 @@ internal class EngineOutput(
         // One preallocated direct buffer for every non-blocking AudioTrack write on this thread.
         val writeDirect = ByteBuffer.allocateDirect(OutputBuffering.BLOCK_FRAMES * 8).order(ByteOrder.nativeOrder())
         val writeFloats = writeDirect.asFloatBuffer()
-        val hint = AdpfHintSession.open(context, intArrayOf(Process.myTid()))
+        val adpfTids = renderTid.takeIf { it > 0 && it != Process.myTid() }
+            ?.let { intArrayOf(Process.myTid(), it) }
+            ?: intArrayOf(Process.myTid())
+        val hint = AdpfHintSession.open(context, adpfTids)
         try {
             while (!stopping) {
                 com.music.bitchord.playback.DevelopmentHooks.checkWriter(sessionId)

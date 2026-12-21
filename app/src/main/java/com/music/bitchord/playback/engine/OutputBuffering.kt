@@ -29,10 +29,13 @@ internal object OutputBuffering {
     /** Post-DSP samples kept for a route rewrite: everything queued but not yet heard, which is at most one ring. */
     fun retainedFloats(ringFrames: Int): Int = ringFrames * 2
 
+    /** Native render ring capacity (OutputRing::kFrames = 24,000 frames = 500 ms @ 48 kHz). */
+    const val DEFAULT_RING_FRAMES = 24_000
+
     /** Bluetooth keeps the deep-buffer/power-saving path with enough room to ride out codec and scheduling jitter. */
     const val BLUETOOTH_TARGET_FRAMES = 3_840 // 80.0 ms @ 48 kHz
 
-    /** Direct/wired/speaker/USB output targets a small, low-latency mixer buffer. */
+    /** Direct/wired/speaker/USB output floor before applying the render-ring floor. */
     const val DIRECT_TARGET_FRAMES = 2_048 // ~42.67 ms @ 48 kHz
 
     /** Typical HAL burst for 48 kHz stereo output; two bursts are 80 ms at 1_920 frames. */
@@ -42,27 +45,33 @@ internal object OutputBuffering {
 
     /**
      * Picks the AudioTrack performance mode and buffer sizing for the active route.
-     * Bluetooth stays on the power-saving deep-buffer output (at least 80 ms, or two HAL bursts when the
-     * HAL asks for more). Every other route uses a direct-sized buffer with the default performance mode.
+     *
+     * Bluetooth uses [AudioTrack.PERFORMANCE_MODE_POWER_SAVING] and direct routes use
+     * [AudioTrack.PERFORMANCE_MODE_NONE], while both request at least [ringFrames] (500 ms for the
+     * 24,000-frame native render ring) so screen-off throttling, GC pauses, or analysis bursts never
+     * drain an 85 ms mixer buffer into underruns.
      */
     fun trackProfileFor(
         routeKind: AudioRouting.Kind,
         platformMinBytes: Int,
         halFrames: Int = DEFAULT_HAL_FRAMES,
+        ringFrames: Int = DEFAULT_RING_FRAMES,
     ): TrackProfile {
         val floor = platformMinBytes.coerceAtLeast(0)
+        val ringFloor = ringFrames.coerceAtLeast(0)
         return if (routeKind == AudioRouting.Kind.BLUETOOTH) {
-            val target = maxOf(BLUETOOTH_TARGET_FRAMES, 2 * halFrames.coerceAtLeast(BLOCK_FRAMES))
+            val target = maxOf(ringFloor, BLUETOOTH_TARGET_FRAMES, 2 * halFrames.coerceAtLeast(BLOCK_FRAMES))
             TrackProfile(
                 performanceMode = AudioTrack.PERFORMANCE_MODE_POWER_SAVING,
                 targetFrames = target,
                 bufferBytes = maxOf(target * FRAME_BYTES, floor),
             )
         } else {
+            val target = maxOf(ringFloor, DIRECT_TARGET_FRAMES)
             TrackProfile(
                 performanceMode = AudioTrack.PERFORMANCE_MODE_NONE,
-                targetFrames = DIRECT_TARGET_FRAMES,
-                bufferBytes = maxOf(DIRECT_TARGET_FRAMES * FRAME_BYTES, floor),
+                targetFrames = target,
+                bufferBytes = maxOf(target * FRAME_BYTES, floor),
             )
         }
     }
