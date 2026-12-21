@@ -47,8 +47,10 @@ import com.music.bitchord.playback.AudioCache
 import com.music.bitchord.playback.AutomixTelemetry
 import com.music.bitchord.playback.mediaIdIn
 import com.music.bitchord.playback.djmix.DjmixHeavyJobLock
+import com.music.bitchord.playback.djmix.PlaybackStemSnapshot
 import com.music.bitchord.playback.djmix.PrepPriority
 import com.music.bitchord.playback.djmix.PrepThermalGate
+import com.music.bitchord.playback.djmix.StemBudgetGate
 import com.music.bitchord.playback.djmix.StemWindowPlanner
 import com.music.bitchord.playback.djmix.npu.InferenceBackend
 import com.music.bitchord.playback.djmix.npu.NpuAddon
@@ -91,6 +93,7 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -146,7 +149,12 @@ internal fun buildStructureNeuralVersion(
 ): String = listOfNotNull(AutomixV2Structure.NEURAL_VERSION, sectionsSha8, structureModelTag).joinToString(":")
 
 @UnstableApi
-class TrackAnalyzer(private val context: Context, private val cache: AudioCache) {
+class TrackAnalyzer(
+    private val context: Context,
+    private val cache: AudioCache,
+    /** Main-thread-owned playback identity/position snapshot; absent evidence fails closed. */
+    private val playbackSnapshot: () -> PlaybackStemSnapshot = { PlaybackStemSnapshot(null, null) },
+) {
 
     /**
      * Dedicated bounded I/O pool for [AnalysisStore.load] and head fetches.
@@ -615,6 +623,26 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
     }
 
     /** Current/next queue entry, independent of the live pair preparation deadline. */
+    /**
+     * Craft 7 fresh-stem budget for the pair's outgoing track: NOMINAL thermal, battery > 20%,
+     * and >= 45 s lead to the estimated transition start. Cached windows never consult this.
+     */
+    private fun freshStemDeferReason(outId: String): String? {
+        val snapshot = playbackSnapshot()
+        val out = results[outId]
+        val exitMs = out?.let { analysis ->
+            val exitSec = analysis.mixOutTime.takeIf { it.isFinite() && it > 0.0 }
+                ?: analysis.outroStartTime.takeIf { it.isFinite() && it > 0.0 }
+            exitSec?.let { (it * 1000.0).roundToLong() }
+        }
+        val leadMs = StemBudgetGate.leadTimeMs(snapshot.trackId, outId, snapshot.positionMs, exitMs)
+        return StemBudgetGate.deferReason(
+            StemBudgetGate.thermalStatus(context),
+            StemBudgetGate.batteryPercent(context),
+            leadMs,
+        )
+    }
+
     @Synchronized
     fun requestStemPrefetch(outId: String, inId: String, sampleRate: Int = 48_000) {
         if (released || !stemsEnabled() || outId.isBlank() || inId.isBlank()) return
@@ -729,6 +757,16 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         val pending = (0 until (deckWindows.maxOfOrNull { it.size } ?: 0)).flatMap { index ->
             deckWindows.mapNotNull { it.getOrNull(index) }
         }
+        if (pending.isNotEmpty()) {
+            val deferReason = freshStemDeferReason(outId)
+            if (deferReason != null) {
+                // No decode, no ORT, no waiting for the battery/thermal state: cached stems stay
+                // available and the planner uses the zero-latency filter/ERB fallback instead.
+                stemTelemetry(outId, inId, outId, pending.first().start, "window", 0, "deferred",
+                    detail = "budget_$deferReason")
+                return false
+            }
+        }
         val ready = runStemWindows(outId, inId, sampleRate, pending, memoryGeneration, requireFourStems, stillWanted)
         return complete && anyPlanned && ready
     }
@@ -748,6 +786,11 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             if (version != null && stemSeparator.hasCachedCoverage(stemAssetKey(id, version), sampleRate, start, end, wantFourForWindow)) {
                 stemTelemetry(outId, inId, id, start, "window", 0, "covered")
                 continue
+            }
+            val deferReason = freshStemDeferReason(outId)
+            if (deferReason != null) {
+                stemTelemetry(outId, inId, id, start, "window", 0, "deferred", detail = "budget_$deferReason")
+                return false
             }
             val thermalInterrupted = AtomicBoolean(false)
             val yielded = AtomicBoolean(false)
@@ -781,6 +824,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                         val abort = {
                             val thermalPause = PrepThermalGate.shouldPause(PrepThermalGate.currentStatus(context))
                             if (thermalPause) thermalInterrupted.set(true)
+                            val budgetDeferred = freshStemDeferReason(outId)
                             // Pair-critical work arriving mid-window stops it: analysis queues for the
                             // permit this job holds, a floor preparation (analysis restore through PREPARED)
                             // needs every core, and a decode that lingers is waiting for bytes or cores.
@@ -796,6 +840,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
                                 memoryGeneration != stemMemoryGeneration.get() -> "memory_generation"
                                 !npuStemBridge.canPrepareStems() -> "stems_unavailable"
                                 token.isCancelled -> "token_cancelled"
+                                budgetDeferred != null -> "budget_$budgetDeferred"
                                 thermalPause -> "thermal"
                                 yieldToLive() -> "yield_live_stems"
                                 analysisPending -> "yield_analysis"

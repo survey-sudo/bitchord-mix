@@ -72,6 +72,8 @@ internal interface StemWindowHost {
     fun sungFor(trackId: String): List<LoopMix.Span>?
     fun canUseStems(): Boolean
     fun stemsEnabled(): Boolean = true
+    /** Craft 7 fresh-inference budget (NOMINAL thermal, battery > 20%, >= 45 s lead); null admits. */
+    fun freshStemDeferReason(plan: TransitionPlanV1?, positionSec: Double): String? = null
     fun capabilities(): Int
     fun recentRecipeIdsSnapshot(): List<String>
     fun currentTransitionsSinceLastAbrupt(): Int
@@ -751,9 +753,19 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
         // but must first try the same recipe and then the floor at its frozen exit/cue.
         var preparedRequest = request
         var preparedSelected = selected
+        val freshStemDefer = planV1?.let { host.freshStemDeferReason(it, host.positionSec()) }
+        val freshStemDeferred = freshStemDefer != null
+        if (freshStemDeferred && (needSepOut || needSepIn)) {
+            host.telemetryEvent("mix.stems.deferred", mapOf(
+                "generation" to gen, "planId" to planV1?.planId, "recipeId" to planV1?.recipeId,
+                "outId" to request.outTrack.id, "inId" to request.inTrack.id,
+                "reason" to freshStemDefer,
+            ))
+        }
         // A stem move cannot wait on live separation: its exact stems come from the queue lane or the plan
-        // was not executable to begin with. Anything else may still compute when the device can.
-        if (!host.canUseStems() && (needSepOut || needSepIn) && !forceNoStem && !request.preferNoStemVariant) {
+        // was not executable to begin with. Anything else may still compute when the device can; fresh
+        // Craft 7 stems additionally need the NOMINAL/battery/lead budget, else use the filter/ERB fallback.
+        if ((!host.canUseStems() || freshStemDeferred) && (needSepOut || needSepIn) && !forceNoStem && !request.preferNoStemVariant) {
             val partialStemsCanCompile = (effectiveOutStems != null || effectiveInStems != null) &&
                 compileVariant(noStem = false) is MixOutcome.Ok
             if (!partialStemsCanCompile) {
@@ -924,9 +936,12 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                 var stemMsOut = 0L
                 var stemMsIn = 0L
 
+                val freshBudgetOk = {
+                    planV1?.let { host.freshStemDeferReason(it, host.positionSec()) } == null
+                }
                 if (needSepOut && outRegion != null && outStemInput != null) {
                     val t0 = host.nowMs()
-                    val rawOutStems = separateBounded(gen, request.outTrack.id, outStemInput, request.sampleRate)
+                    val rawOutStems = separateBounded(gen, request.outTrack.id, outStemInput, request.sampleRate, freshBudgetOk)
                         ?.takeIf { StemAdapter.matchesRegion(it, outStemInput.left.size, request.sampleRate) }
                     outStems = rawOutStems
                         ?.let { compositeStemSetForRegion(outRegion, it, request.sampleRate) }
@@ -937,7 +952,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
 
                 if (needSepIn && inRegion != null && inStemInput != null) {
                     val t0 = host.nowMs()
-                    val rawInStems = separateBounded(gen, request.inTrack.id, inStemInput, request.sampleRate)
+                    val rawInStems = separateBounded(gen, request.inTrack.id, inStemInput, request.sampleRate, freshBudgetOk)
                         ?.takeIf { StemAdapter.matchesRegion(it, inStemInput.left.size, request.sampleRate) }
                     inStems = rawInStems
                         ?.let { compositeStemSetForRegion(inRegion, it, request.sampleRate) }
@@ -1030,7 +1045,13 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
     }
 
     /** Await the dedicated worker without charging heavy-lock queueing against compute budget. */
-    private suspend fun separateBounded(gen: Long, trackId: String, region: LoopRegion, sampleRate: Int): StemSet? =
+    private suspend fun separateBounded(
+        gen: Long,
+        trackId: String,
+        region: LoopRegion,
+        sampleRate: Int,
+        freshBudgetOk: () -> Boolean,
+    ): StemSet? =
         suspendCancellableCoroutine { continuation ->
             val cancelled = AtomicBoolean(false)
             val resumed = AtomicBoolean(false)
@@ -1038,7 +1059,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             val stemToken = DjmixHeavyJobLock.openStemWork()
             val preLockAbort = {
                 cancelled.get() || stemToken.isCancelled || host.isAborted(gen) ||
-                    !host.canUseStems() || !host.awaitPrepThermalBudget(gen)
+                    !host.canUseStems() || !host.awaitPrepThermalBudget(gen) || !freshBudgetOk()
             }
             val shouldAbort = {
                 !stemToken.beforeChunk() || preLockAbort() || System.nanoTime() >= computeDeadlineNs.get()
