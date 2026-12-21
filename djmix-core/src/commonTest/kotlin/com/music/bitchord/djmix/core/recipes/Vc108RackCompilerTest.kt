@@ -675,8 +675,8 @@ class Vc108RackCompilerTest {
             for (id in listOf("F2", "F7", "F9")) {
                 assertNotNull(ForbiddenFxGuard.modeRefusal(level, id))
             }
-            // The hard echo-out is unwanted in Festival only.
-            assertEquals(level == DjLevel.FESTIVAL, ForbiddenFxGuard.modeRefusal(level, "S4") != null)
+            // S4 / echo-out is legal at CLUB and above; lower tiers still refuse it.
+            assertEquals(level == DjLevel.SUBTLE, ForbiddenFxGuard.modeRefusal(level, "S4") != null)
             for ((id, move) in listOf("S1" to DjTechnique.VELVET_BLEND, "C2" to DjTechnique.DUB_ECHO_FREEZE)) {
                 assertNull(ForbiddenFxGuard.modeRefusal(level, id))
                 val script = CanonicalFixture().script().copy(djLevel = level, recipeId = id, archetypeTechnique = move)
