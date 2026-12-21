@@ -123,6 +123,22 @@ class SweepBlendTest {
         assertEquals(288 * beat, at(288).beatAtMs, 3.0)
     }
 
+    @Test fun aSteadyLocalPulseRefinesTheWholeSongLine() {
+        // The whole song is steady enough to establish a 500 ms grid, but this passage runs at 499.6 ms.
+        // Over a 16-bar blend the 0.4 ms difference would otherwise become a 25.6 ms slide.
+        val beats = (0 until 400).map { i ->
+            (when {
+                i < 160 -> i * 500.0
+                i <= 240 -> 160 * 500.0 + (i - 160) * 499.6
+                else -> 160 * 500.0 + 80 * 499.6 + (i - 240) * 500.0
+            }).roundToLong()
+        }
+        val near = SongPulse(beats, 120.0).at(beats[200], beats[168], beats[232])
+        assertEquals(SongPulse.Evidence.HELD, near.evidence)
+        assertEquals(499.6, near.beatMs, .01)
+        assertEquals(200 * 500.0 + 40 * (499.6 - 500.0), near.beatAtMs, 1.0)
+    }
+
     @Test fun aDriftingSongIsFollowedLocallyOrNotAtAll() {
         var at = 0.0
         // A slow, even push from 100 to 104 BPM: no single line, yet steady around any one moment.

@@ -33,6 +33,14 @@ internal class SongPulse(private val beatsMs: List<Long>, private val bpm: Doubl
     fun at(atMs: Long, fromMs: Long, toMs: Long): At {
         val near = beatsMs.filter { it in fromMs..toMs }
         if (song != null) {
+            // A whole-song fit establishes the grid, but a small steady local tempo difference still accumulates
+            // into tens of milliseconds over a long blend. Refine its period and phase from this passage whenever
+            // the local beats hold their own line; an unsteady passage keeps the whole-song grid as its fallback.
+            val local = around(near, atMs)?.takeIf { abs(it.beatMs / nominal - 1) <= MAX_TEMPO_SHIFT }
+            if (local != null && near.count { local.stray(it) <= MAX_STRAY_MS } >= HELD_SHARE * near.size) {
+                return At(local.nearest(atMs), local.beatMs, Evidence.HELD,
+                    jitter(local, near), near.maxOf(local::stray))
+            }
             val held = near.count { song.stray(it) <= MAX_STRAY_MS }
             val evidence = when {
                 near.size < MIN_BEATS -> Evidence.TOO_FEW_BEATS
