@@ -32,6 +32,7 @@ import com.music.bitchord.djmix.core.contracts.TransitionPortfolio
 import com.music.bitchord.djmix.core.contracts.Vc108Choreography
 import com.music.bitchord.djmix.core.contracts.legacyLevelForEnergy
 import com.music.bitchord.djmix.core.planner.maestro.MaestroJointRanker
+import com.music.bitchord.djmix.core.planner.maestro.SessionPacer
 import com.music.bitchord.djmix.core.planner.maestro.isStemDependentMove
 import com.music.bitchord.djmix.core.planner.maestro.isVocalStemMove
 import com.music.bitchord.djmix.core.recipes.ClubEngineCurves
@@ -272,7 +273,11 @@ internal object ClubEnginePlanner {
                 if (bridgeGrid) add(DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE)
             }
             add(DjTechnique.MUFFLE_FILTER_OPEN)
-            add(DjTechnique.DUB_ECHO_FREEZE)
+            // Echo-out is gated: Club and above only, spaced as a bold move, and admitted only when
+            // the acoustic S4 preconditions pass (checked on each concrete plan by ForbiddenFxGuard).
+            if (ForbiddenFxGuard.echoTierAllowed(request.djLevel) &&
+                !SessionPacer.boldOnCooldown(request, DjTechnique.DUB_ECHO_FREEZE)
+            ) add(DjTechnique.DUB_ECHO_FREEZE)
             add(DjTechnique.SPLIT_MID_SWEEP)
             if (!request.preferNoStemVariant && request.stemsExpected) add(DjTechnique.INSTRUMENTAL_BED)
             if (bridgeGrid) {
@@ -414,8 +419,11 @@ internal object ClubEnginePlanner {
         ) marriedBlends(request, context, sweepRecipe, budget).map { plan ->
             (keys?.qualify(plan) ?: plan).copy(tasteAdjustment = PairPlanner.tasteAdjustment(request, sweepRecipe.id))
         } else emptyList()
-        if (existing.isNotEmpty() || sweeps.isNotEmpty() || naturalFades.isNotEmpty() || married.isNotEmpty()) {
-            return TransitionPortfolio(naturalFades + sweeps + existing + structural + married, RefusalReason.CHOREOGRAPHY_UNAVAILABLE, why.detail(request))
+        val guardedCreative = (naturalFades + sweeps + existing + married)
+            .mapNotNull { ForbiddenFxGuard.guardPlan(request, it) }
+        val guardedStructural = structural.mapNotNull { ForbiddenFxGuard.guardPlan(request, it) }
+        if (guardedCreative.isNotEmpty()) {
+            return TransitionPortfolio(guardedCreative + guardedStructural, RefusalReason.CHOREOGRAPHY_UNAVAILABLE, why.detail(request))
         }
         // Creative placement needs measured landmarks; the prepared floor only
         // needs a usable source clock. Keep it reachable with a partial head grid,
@@ -423,7 +431,8 @@ internal object ClubEnginePlanner {
         // Structural exchanges are upgrades over that floor, never a replacement for it.
         val floor = PairPlanner.planFloorAtAvailableBoundary(request, catalog)
         val floors = (floor as? MixOutcome.Ok)?.value?.let { listOf(it) }.orEmpty()
-        return if (structural.isNotEmpty() || floors.isNotEmpty()) TransitionPortfolio(structural + floors)
+        val guardedFloor = (guardedStructural + floors.mapNotNull { ForbiddenFxGuard.guardPlan(request, it) })
+        return if (guardedFloor.isNotEmpty()) TransitionPortfolio(guardedFloor)
         else TransitionPortfolio(emptyList(), RefusalReason.CHOREOGRAPHY_UNAVAILABLE, why.detail(request))
     }
 
@@ -1382,8 +1391,9 @@ internal object ClubEnginePlanner {
         val context = PlacementContext(request, fadingStart(request.outTrack))
         val budget = SearchBudget(null)
         val placed = place(request, recipe, move, context, budget = budget) ?: return null
+        val guarded = ForbiddenFxGuard.guardPlan(request, placed) ?: return null
         val keys = LayeringHarmony.forPair(request)
-        return keys?.qualify(placed) ?: placed
+        return keys?.qualify(guarded) ?: guarded
     }
 
     private fun place(
@@ -1401,6 +1411,8 @@ internal object ClubEnginePlanner {
         sectionHandover: Boolean = false,
         landOnArrival: Boolean = false,
         landOnSections: Boolean = false,
+        forcedBars: Int? = null,
+        onlyStart: Long? = null,
     ): TransitionPlanV1? {
         // A pivot may hand us an already frozen blend. Reconstruct its legacy
         // seed from the track tempos; dividing its endpoint rates would square
@@ -1514,6 +1526,7 @@ internal object ClubEnginePlanner {
                 DjTechnique.LOOP_EXTEND_RIDE, DjTechnique.INSTRUMENTAL_BED, DjTechnique.GROOVE_TRADE)) 16 else 8
         val longest = if (openingTeaser != null && move.nativeDrop) minOf(maxBars, 8) else maxBars
         val lengths = when {
+            forcedBars != null -> listOf(forcedBars)
             sectionHandover -> if (compact) listOf(2, 1) else listOf(4, 2)
             extendLoops -> listOf(longest, 8).distinct()
             else -> listOf(longest, 8, 4).distinct() + if (compact) listOf(2, 1) else emptyList()
@@ -1756,7 +1769,8 @@ internal object ClubEnginePlanner {
             val target = if (extendLoops) naturalTarget
                 else minOf(naturalTarget, (outEnd - leadAndActive).coerceAtLeast(minimum.toDouble()))
             val phraseStarts = startsAt(outPhraseMarks).sortedBy { abs(it - target) }
-            val allStarts = if (landOnSections) TrackSignalOps.sectionEnds(out)
+            val allStarts = if (onlyStart != null) listOf(onlyStart)
+            else if (landOnSections) TrackSignalOps.sectionEnds(out)
                 .filter { it >= minimum && !spent(out, it) }.sortedBy { abs(it - out.durationMs * .86) }
                 .map { snapToBeatGrid(out, (it - sourceBeforeStrike).roundToLong(), outBeatMs) }.distinct()
             else (preferredStarts + if (pairedArrival) emptyList() else
@@ -1766,6 +1780,7 @@ internal object ClubEnginePlanner {
             var body: QuantizedLoopSlice? = null
             var autoOutro: QuantizedLoopSlice? = null
             var loopReleaseMixMs: Double? = null
+            var clampedPlan: TransitionPlanV1? = null
             var chosenCue = -1L
             var chosenEnergetic = true
             var chosenRunwayEnd = outEnd
@@ -1838,9 +1853,25 @@ internal object ClubEnginePlanner {
                 body = afterCollapse?.takeIf { needsLoop }
                 val outroEarliest = if (extendLoops) maxOf(afterApproach, outEnd - 60_000L) else afterApproach
                 val outroLatest = minOf(runwayEnd, maxOf(afterApproach + outBar, (start + leadAndActive).roundToLong()))
+                // A whole-bar phrase-start A-loop extension is the good form and stays uncapped.
+                // Only when the runway is short and no such valid loop exists would a longer blend
+                // have to fake one; clamp that placement to 8 bars at the same phrase-aligned exit.
                 autoOutro = if ((needsLoop || extendLoops) && !pairedArrival && outroEarliest < outroLatest) {
-                    AutoOutroExtender.capture(out, outroEarliest, outroLatest)
+                    AutoOutroExtender.capture(out, outroEarliest, outroLatest)?.takeIf { validOutroLoop(out, it) }
                 } else null
+                val forcedBlendLoop = needsLoop && phraseBlend && !extendLoops && bars > 8 && autoOutro == null
+                if (forcedBlendLoop) {
+                    val clamped = place(request, recipe, requestedMove, context, rejected, compact, gates,
+                        blendClock, extendLoops = false, relaxedAdmission = relaxedAdmission, budget = budget,
+                        sectionHandover = sectionHandover, landOnArrival = landOnArrival,
+                        landOnSections = landOnSections, forcedBars = ForbiddenFxGuard.SHORT_RUNWAY_BLEND_BARS,
+                        onlyStart = start)
+                    if (clamped != null) {
+                        clampedPlan = clamped
+                        return@firstOrNull true
+                    }
+                    return@firstOrNull false
+                }
                 loopReleaseMixMs = autoOutro?.let { slice ->
                     val startMix = (approach + (slice.startMs - start - lead) / move.outgoingRate)
                         .coerceAtLeast(approach.toDouble())
@@ -1863,6 +1894,7 @@ internal object ClubEnginePlanner {
                     true
                 } else false
             } ?: continue
+            clampedPlan?.let { return it }
 
             var extTeaser: QuantizedLoopSlice? = baseTeaser
             var extTeaserReleaseMixMs: Double? = null
@@ -2516,6 +2548,17 @@ private fun cleanPhraseSlice(track: TrackAnalysisV3, slice: QuantizedLoopSlice):
         loopSectionIsSafe(track, slice.startMs, slice.endMs) &&
         loopEnergySeamIsSmooth(track, slice.startMs, slice.endMs) &&
         wrapChromaIsConsonant(track, slice.startMs, slice.endMs)
+}
+
+/**
+ * An outro A-loop is legal only as whole bars starting on a phrase start. AutoOutroExtender's
+ * cleanPhraseSlice already enforces phraseWorthyStart; this guards the whole-bar requirement so a
+ * partial-bar slice is never treated as a valid extension.
+ */
+private fun validOutroLoop(track: TrackAnalysisV3, slice: QuantizedLoopSlice): Boolean {
+    val beatsPerBar = track.beatsPerBar.coerceIn(2, 12)
+    if (slice.beats <= 0 || slice.beats % beatsPerBar != 0) return false
+    return phraseWorthyStart(track, slice.startMs, slice.beats)
 }
 
 object AutoOutroExtender {
