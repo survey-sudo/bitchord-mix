@@ -449,13 +449,13 @@ def _hook_a_bar_spec(bar: int, bar_sec: float, seed_base: int = 707) -> Dict[str
         vocal_freqs = []
     body = [chord[0] * 2, chord[1] * 2, chord[2] * 2, 880.0, 1320.0]
     return {
-        "pad": chord, "pad_amp": .16, "body": body, "body_amp": .12,
-        "vocal": vocal_freqs, "vocal_amp": .30 if in_hook else 0.0,
+        "pad": chord, "pad_amp": .07, "body": body, "body_amp": .04,
+        "vocal": vocal_freqs, "vocal_amp": .16 if in_hook else 0.0,
         "sub_hz": 55.0 if not (in_hook and ((bar - HOOK_START_BAR) % 2) == 1) else 65.41,
-        "sub_amp": .30,
-        "kick_beats": [0, 1, 2, 3], "kick_amp": .58,
-        "snare_beats": [1, 3], "snare_amp": .22,
-        "hat_positions": [0, 2, 4, 6, 8, 10, 12, 14], "hat_amp": .24,
+        "sub_amp": .16,
+        "kick_beats": [0, 1, 2, 3], "kick_amp": .82,
+        "snare_beats": [1, 3], "snare_amp": .36,
+        "hat_positions": [0, 2, 4, 6, 8, 10, 12, 14], "hat_amp": .34,
     }
 
 
@@ -502,9 +502,10 @@ def make_loop_pair(out_dir: Path) -> Dict[str, Any]:
     body_b = [220.0, 330.0, 440.0, 660.0, 880.0, 1320.0, 1760.0, 2640.0]
 
     def spec_b(bar: int, bar_sec: float) -> Dict[str, Any]:
-        return {"pad": chord_b, "pad_amp": .28, "body": body_b, "body_amp": .22,
-                "sub_hz": 55.0, "sub_amp": .32, "kick_beats": [0, 1, 2, 3], "kick_amp": .48,
-                "hat_positions": [0, 4, 8, 12], "hat_amp": .20}
+        return {"pad": chord_b, "pad_amp": .09, "body": body_b, "body_amp": .05,
+                "sub_hz": 55.0, "sub_amp": .16, "kick_beats": [0, 1, 2, 3], "kick_amp": .80,
+                "snare_beats": [1, 3], "snare_amp": .30,
+                "hat_positions": [0, 2, 4, 6, 8, 10, 12, 14], "hat_amp": .32}
 
     b_st, _ = synth_track(LOOP_BARS, BPM, 808, spec_b)
     b_wav, b_dec = _write_track(out_dir, "loop_b", b_st)
@@ -531,27 +532,26 @@ def _drop_b_bar_spec(bar: int, bar_sec: float, drop_bar: int = 16) -> Dict[str, 
     chord = [220.0, 329.63, 440.0]
     body = [220.0, 330.0, 440.0, 660.0, 880.0, 1320.0, 1760.0, 2640.0]
     if bar < drop_bar - 8:
-        return {"pad": chord, "pad_amp": .18, "body": body, "body_amp": .10,
+        return {"pad": chord, "pad_amp": .10, "body": body, "body_amp": .04,
                 "sub_hz": 55.0, "sub_amp": 0.0, "kick_beats": [], "kick_amp": 0.0,
-                "hat_positions": [0, 4, 8, 12], "hat_amp": .06}
+                "hat_positions": [0, 4, 8, 12], "hat_amp": .08}
     if bar < drop_bar:
         # 8-bar build-up: hats grow and double; no sub bass; pad thins.
         k = bar - (drop_bar - 8)
-        u = (k + 1) / 8.0
         if k < 4:
             hats = [0, 4, 8, 12]
-            hat_amp = .05 + .04 * k
+            hat_amp = .08 + .05 * k
         else:
             hats = [0, 2, 4, 6, 8, 10, 12, 14]
-            hat_amp = .12 + .045 * (k - 4)
-        return {"pad": chord, "pad_amp": max(.04, .18 - .02 * k), "body": body, "body_amp": .06,
+            hat_amp = .20 + .055 * (k - 4)
+        return {"pad": chord, "pad_amp": max(.02, .10 - .012 * k), "body": body, "body_amp": .03,
                 "sub_hz": 55.0, "sub_amp": 0.0, "kick_beats": [], "kick_amp": 0.0,
                 "hat_positions": hats, "hat_amp": hat_amp}
     # Drop and following chorus: full sub + kick, steady loud body.
-    return {"pad": chord, "pad_amp": .24, "body": body, "body_amp": .18,
-            "sub_hz": 55.0, "sub_amp": .46, "kick_beats": [0, 1, 2, 3], "kick_amp": .70,
-            "snare_beats": [1, 3], "snare_amp": .22,
-            "hat_positions": [0, 4, 8, 12], "hat_amp": .24}
+    return {"pad": chord, "pad_amp": .08, "body": body, "body_amp": .05,
+            "sub_hz": 55.0, "sub_amp": .22, "kick_beats": [0, 1, 2, 3], "kick_amp": .88,
+            "snare_beats": [1, 3], "snare_amp": .38,
+            "hat_positions": [0, 2, 4, 6, 8, 10, 12, 14], "hat_amp": .36}
 
 
 def make_hook_drop_pair(out_dir: Path) -> Dict[str, Any]:
