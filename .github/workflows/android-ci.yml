@@ -44,6 +44,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The release job is continue-on-error so an APK can still be built when a
+      # test job fails; this copy of the version guard keeps a downgrade build
+      # visibly red at the run level too (the test job is not continue-on-error).
+      - name: Enforce version is ahead of latest published Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: bash tools/release/check-version-ahead.sh
+
       # Native checks first: they need nothing but g++ and take seconds, so a
       # broken DSP translation unit fails before we spend 8 minutes installing
       # an SDK. This job exists because no gate ever called the native success
@@ -225,6 +234,7 @@ jobs:
           python3 tools/check_audiothread_alloc.py
           python3 tools/test_analyze_telemetry_v3.py
           python3 tools/test_check_cover_flash.py
+          python3 tools/release/test-check-version-ahead.py
 
       # Android-host automix regression harness (non-release; stdlib only).
       # Host evidence only: physical Android hardware and human listening are
@@ -273,6 +283,36 @@ jobs:
 
       - name: Host analysis and playback DSP agreement
         run: ./gradlew :djmix-analysis:test --max-workers=2 --no-daemon --stacktrace
+
+      # Robolectric downloads its SDK 34 runtime jar (android-all-instrumented)
+      # from Maven Central on first use in each test JVM. A transient network
+      # error there failed all 8 Robolectric classes on run 50702240483
+      # (MavenArtifactFetcher.java:129 / HttpURLConnection IOException), so
+      # prefetch it once with retries + checksum and run Robolectric offline.
+      - name: Cache Robolectric SDK 34 runtime jar
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/robolectric-deps
+          key: robolectric-android-all-14-robolectric-10818077-i7-v1
+
+      - name: Prefetch Robolectric SDK 34 runtime jar (offline, retried)
+        run: |
+          set -euo pipefail
+          DIR="$RUNNER_TEMP/robolectric-deps"
+          mkdir -p "$DIR"
+          JAR="$DIR/android-all-instrumented-14-robolectric-10818077-i7.jar"
+          URL="https://repo1.maven.org/maven2/org/robolectric/android-all-instrumented/14-robolectric-10818077-i7/android-all-instrumented-14-robolectric-10818077-i7.jar"
+          SHA512="7cdc0b1306e7865f1acd25a363073149654caee5b8e278c5ae37ff4724185724eff39f0b0111800b521e640bb28698d9d2e655134a801569a0f07470e7b5f455"
+          if [ -f "$JAR" ] && echo "$SHA512  $JAR" | sha512sum -c - >/dev/null 2>&1; then
+            echo "Robolectric SDK 34 jar already present and checksum-verified (cache hit)."
+          else
+            rm -f "$JAR.tmp"
+            curl -fL --retry 8 --retry-all-errors --retry-delay 5 --connect-timeout 30 -o "$JAR.tmp" "$URL"
+            echo "$SHA512  $JAR.tmp" | sha512sum -c -
+            mv "$JAR.tmp" "$JAR"
+          fi
+          echo "ROBOLECTRIC_OFFLINE_DIR=$DIR" >> "$GITHUB_ENV"
+          ls -l "$JAR"
 
       - name: app unit tests
         run: ./gradlew :app:testProdDebugUnitTest --max-workers=2 --no-daemon --stacktrace
@@ -351,6 +391,17 @@ jobs:
       version_code: ${{ steps.audit_gate.outputs.version_code }}
     steps:
       - uses: actions/checkout@v4
+
+      # Fail closed before any heavy build: the APK's versionCode and mix+N must
+      # both be strictly ahead of the latest published GitHub Release (the one
+      # AppUpdateChecker offers via releases/latest). Rebuilding the exact
+      # already-Latest tag is allowed idempotently; a downgrade (e.g. vc166
+      # while Latest is vc167) fails here with the bumpMix hint.
+      - name: Enforce version is ahead of latest published Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: bash tools/release/check-version-ahead.sh
 
       # Gated here too, not just in the test job: this job can be dispatched on
       # its own (workflow_dispatch), and an artifact must never exist unless the
@@ -596,6 +647,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      # Second line of defence: never promote an APK whose version is behind
+      # releases/latest even if the build job was bypassed.
+      - name: Enforce version is ahead of latest published Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: bash tools/release/check-version-ahead.sh
 
       - name: Download audited release APK
         uses: actions/download-artifact@v4

@@ -331,6 +331,16 @@ val testEngineTransport by tasks.registering(Test::class) {
 // which a busy or locked-down machine can refuse; loading the same jar at start needs no attaching.
 // Read at execution: AGP fills the classpath after this block runs.
 tasks.withType<Test>().configureEach {
+    // Robolectric fetches its android-all-instrumented jar from Maven Central at
+    // test runtime; one transient network error then fails every Robolectric
+    // test class during initialization (seen on CI run 50702240483). When CI
+    // prefetches the jar and sets ROBOLECTRIC_OFFLINE_DIR, resolve it locally.
+    providers.environmentVariable("ROBOLECTRIC_OFFLINE_DIR").orNull
+        ?.takeIf { it.isNotBlank() }
+        ?.let { dir ->
+            systemProperty("robolectric.offline", "true")
+            systemProperty("robolectric.dependency.dir", dir)
+        }
     doFirst {
         this as Test
         classpath.firstOrNull { it.name.startsWith("byte-buddy-agent") }?.let { jvmArgs("-javaagent:$it") }

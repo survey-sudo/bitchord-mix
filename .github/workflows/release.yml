@@ -68,6 +68,14 @@ jobs:
         with:
           fetch-depth: 0
 
+      # Fail closed before heavy work: never build/publish a release whose
+      # versionCode and mix+N are not ahead of releases/latest.
+      - name: Enforce version is ahead of latest published Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: bash tools/release/check-version-ahead.sh
+
       # The tag becomes a git ref, a `gh release` argument and a regex. It is
       # passed through env (never interpolated into the script) so an input
       # cannot inject shell; tools/release/release-gates.sh then restricts it to
