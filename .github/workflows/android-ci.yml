@@ -333,6 +333,13 @@ jobs:
       - name: app unit tests
         run: ./gradlew :app:testProdDebugUnitTest --max-workers=2 --no-daemon --stacktrace
 
+      # Capture-QA policy tests (branch-only): the qa flavor exists for the
+      # signed device capture on test/m6-qa-capture; pin its pure bounds and
+      # pair-refusal rules there. Every other branch never builds qaRelease.
+      - name: QA capture policy tests (test/m6-qa-capture only)
+        if: github.ref == 'refs/heads/test/m6-qa-capture'
+        run: ./gradlew :app:testQaReleaseUnitTest --max-workers=2 --no-daemon --stacktrace
+
       - name: Upload test reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -616,6 +623,70 @@ jobs:
         with:
           name: bitchord-prod-arm64
           path: app/build/outputs/apk/prod/release/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      # --- Capture-QA build (test/m6-qa-capture only) -----------------------
+      # Same job, same "Configure signing (optional)" keystore.properties as
+      # prodRelease above: no new secrets, no new signing handling. The qa
+      # flavor (vc170, same package) rides the release build type's existing
+      # signingConfig. test/ branches never publish (the publish-release job
+      # below excludes refs/heads/test/), so this APK travels only as a
+      # workflow artifact for the device agent to install -r over vc169.
+      - name: Assemble QA capture APK (signed, vc170)
+        if: github.ref == 'refs/heads/test/m6-qa-capture'
+        run: |
+          set -euo pipefail
+          # Fail closed: QA must carry the release signature or the device
+          # agent cannot install it -r over the installed vc169. This reuses
+          # the keystore.properties the existing signing step already wrote.
+          [ -f keystore.properties ] || { echo "::error::QA capture build requires the existing signing configuration (keystore.properties missing); refusing unsigned QA APK"; exit 1; }
+          ./gradlew :app:assembleQaRelease -Pbitchord.bundleWear=false --max-workers=2 --no-daemon --stacktrace
+
+      - name: Audit QA capture APK (identity, signer parity, receiver, no DEVCTL)
+        if: github.ref == 'refs/heads/test/m6-qa-capture'
+        run: |
+          set -euo pipefail
+          QA_APK=$(ls app/build/outputs/apk/qa/release/*.apk | head -1)
+          PROD_APK=$(ls app/build/outputs/apk/prod/release/*.apk | head -1)
+          echo "qa=$QA_APK prod=$PROD_APK"
+          ROOT_NAME="$(sed -n 's/.*extra\["bitchordVersionName"\][[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' build.gradle.kts | sed -n '1p')"
+          # Existing release audit, QA expectations: package, signer cert,
+          # non-debuggable and alignment are the audit's own pinned checks;
+          # only versionCode/versionName are overridden for this flavor.
+          AUDIT_EXPECTED_VERSION_CODE=170 AUDIT_EXPECTED_VERSION_NAME="${ROOT_NAME}-qa" \
+            bash tools/audit-apk.sh "$QA_APK"
+          # Signer parity: QA digest must equal prodRelease's from this same
+          # job and keystore (no hardcoded certificate, no fallback).
+          BT="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS"
+          QA_CERT=$("$BT/apksigner" verify --print-certs "$QA_APK" | sed -n 's/.*SHA-256 digest: //p' | head -1)
+          PROD_CERT=$("$BT/apksigner" verify --print-certs "$PROD_APK" | sed -n 's/.*SHA-256 digest: //p' | head -1)
+          echo "qa signer sha256:   $QA_CERT"
+          echo "prod signer sha256: $PROD_CERT"
+          [ -n "$QA_CERT" ] && [ "$QA_CERT" = "$PROD_CERT" ] || { echo "::error::QA signer digest does not match prodRelease signer in this job"; exit 1; }
+          # Manifest wiring: receiver present and DUMP permission declared.
+          "$BT/aapt2" dump xmltree "$QA_APK" AndroidManifest.xml > /tmp/qa-manifest-tree.txt
+          grep -q 'QaCaptureReceiver' /tmp/qa-manifest-tree.txt
+          grep -q 'android.permission.DUMP' /tmp/qa-manifest-tree.txt
+          # Artifact proof: receiver in DEX, DEVCTL nowhere (dex/manifest/mapping).
+          QA_MAP=$(ls app/build/outputs/mapping/qaRelease/mapping.txt | head -1)
+          python3 tools/qa/check_qa_capture_apk.py --apk "$QA_APK" --mapping "$QA_MAP"
+          {
+            echo "### QA capture APK (test/m6-qa-capture only, never published)"
+            echo ""
+            echo "| field | value |"
+            echo "|---|---|"
+            echo "| file | \`$(basename "$QA_APK")\` |"
+            echo "| sha256 | \`$(sha256sum "$QA_APK" | cut -d' ' -f1)\` |"
+            echo "| signer sha256 (== prod) | \`$QA_CERT\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload QA capture APK
+        if: github.ref == 'refs/heads/test/m6-qa-capture'
+        uses: actions/upload-artifact@v4
+        with:
+          name: bitchord-qa-capture-arm64
+          path: app/build/outputs/apk/qa/release/*.apk
           if-no-files-found: error
           retention-days: 30
 
