@@ -72,8 +72,6 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     val harmonicRiser = technique == DjTechnique.HARMONIC_RISER
     private val bed = technique == DjTechnique.INSTRUMENTAL_BED
     private val energy = energyFraction(plan.mixEnergy).toFloat()
-    /** Planner stamp: false suppresses unearned riser/flanger lanes; absent keeps legacy direct-curve use. */
-    private val dropPayoffVerified = plan.recipeParams[ForbiddenFxGuard.DROP_PAYOFF_VERIFIED_PARAM]?.let { it != 0.0 } ?: true
     val muffle = move.incomingLoopStartSec != null || technique in setOf(DjTechnique.MUFFLE_FILTER_OPEN, DjTechnique.HOOK_INTERPOLATION_TEASE,
         DjTechnique.POLYRHYTHMIC_3_2_AND_HALF_DOUBLE_BRIDGE)
     val tensionDrop = technique in setOf(DjTechnique.DOUBLE_DROP, DjTechnique.RISER_BUILD_DROP, DjTechnique.HARMONIC_RISER, DjTechnique.LOOP_ROLL_DROP_SLAM,
@@ -252,7 +250,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
         val groove = ((energy - .55f) / .45f).coerceIn(0f, 1f)
         val tension = ((energy - .70f) / .30f).coerceIn(0f, 1f)
         return listOfNotNull(
-            if (technique in setOf(DjTechnique.LOOP_EXTEND_RIDE, DjTechnique.STAGGERED_STEM_SHUFFLE) && dropPayoffVerified)
+            if (technique in setOf(DjTechnique.LOOP_EXTEND_RIDE, DjTechnique.STAGGERED_STEM_SHUFFLE))
                 swell(EnvelopeKind.FLANGER_WET, DeckTarget.OUT, energy * (.22f + .20f * energy)) else null,
             if (technique in setOf(DjTechnique.MUFFLE_FILTER_OPEN, DjTechnique.HOOK_INTERPOLATION_TEASE))
                 swell(EnvelopeKind.PHASER_WET, DeckTarget.OUT, energy * (.12f + .22f * energy)) else null,
@@ -819,7 +817,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
             add(if (out) band(Vc109LaneKind.LR4_AIR_GAIN, 0.0 to 1f, thirdStage to .86f, release to .48f)
             else band(Vc109LaneKind.LR4_AIR_GAIN, 0.0 to .12f, early to .65f, thirdStage to .88f, strike to 1f, release to 1f))
             }
-            if (out && dropArrival && dropPayoffVerified) {
+            if (out && dropArrival) {
                 val restrained = doubleDrop || dropSwap
                 // The wide-BPM bridge has no beat-matched layer under A, so its riser is the build. It scales
                 // with the energy dial from a warm breath on a ballad to a clear sweep in a club mix.
@@ -990,8 +988,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
         if (technique == DjTechnique.DUB_ECHO_FREEZE) {
             val start = (strike - 4 * beat).coerceAtLeast(0.0)
             val peak = (strike - beat).coerceAtLeast(start)
-            // Damped tail: never ring more than 3.0 s past the freeze.
-            val tail = minOf(release, strike + minOf(3.0, 4 * beat))
+            val tail = minOf(release, strike + 4 * beat)
             val peakSend = if (kind == EnvelopeKind.ECHO_SEND) .78f else .22f
             val strikeSend = if (kind == EnvelopeKind.ECHO_SEND) .68f else .18f
             val points = (listOf(0.0 to 0f) + ramp(start, peak, 0f, peakSend) +

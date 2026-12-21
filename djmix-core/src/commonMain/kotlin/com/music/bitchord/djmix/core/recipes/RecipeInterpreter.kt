@@ -526,13 +526,8 @@ object RecipeInterpreter {
                 "Recipe '${recipe.id}' is disabled",
             )
         }
-        if (geometry != null) {
-            ForbiddenFxGuard.modeRefusal(plan.djLevel, recipe.id)?.let {
-                return MixOutcome.Refused(RefusalReason.CHOREOGRAPHY_UNAVAILABLE, it)
-            }
-            ForbiddenFxGuard.s4CompileRefusal(plan, recipe.id)?.let {
-                return MixOutcome.Refused(RefusalReason.CHOREOGRAPHY_UNAVAILABLE, it)
-            }
+        if (geometry != null) ForbiddenFxGuard.modeRefusal(plan.djLevel, recipe.id)?.let {
+            return MixOutcome.Refused(RefusalReason.CHOREOGRAPHY_UNAVAILABLE, it)
         }
         val clubEngine = plan.recipeParams["clubEngine"] == 1.0 && plan.choreography != null
         val catalogDrop = !clubEngine && recipe.id in CATALOG_DROP_IDS
@@ -887,8 +882,7 @@ object RecipeInterpreter {
         val technique = move.technique.signatureMove
         val craft = curves?.craft
         val roll = technique == DjTechnique.LOOP_ROLL_DROP_SLAM
-        val dropEffectsAllowed = ForbiddenFxGuard.dropPayoffAllowsEffects(plan)
-        val tension = craft == null && curves?.dropArrival == true && dropEffectsAllowed
+        val tension = craft == null && curves?.dropArrival == true
         val landingTail = if (craft != null) false else curves?.landingTail == true || (curves == null && plan.recipeId in CATALOG_DROP_IDS)
         val muffle = curves?.muffle == true
         val naturalShortTail = curves?.naturalShortTail == true
@@ -926,14 +920,11 @@ object RecipeInterpreter {
             energy <= .5f -> .20f + .28f * energy
             else -> .34f + .22f * (energy - .5f)
         }
-        val echoMove = technique == DjTechnique.DUB_ECHO_FREEZE || plan.recipeId.equals("S4", ignoreCase = true)
-        val rawEchoFeedback = when {
+        val echoFeedback = when {
             bridge -> (if (poly) .58f + .12f * energy else .52f + .14f * energy).coerceAtMost(.72f)
             energy <= .5f -> .38f + .24f * energy
             else -> .50f + .20f * (energy - .5f)
         }
-        val echoFeedback = if (echoMove) minOf(rawEchoFeedback, ForbiddenFxGuard.ECHO_MAX_FEEDBACK)
-            else rawEchoFeedback
         val hallBase = if (bridge) (.24f + .16f * energy).coerceAtMost(.45f) else .14f + .12f * energy
         // An unmatched-tempo move keeps B silent until just before the strike so two beats never
         // clash, which squeezed B's whole low-pass open into that last half second: B arrived from
@@ -1492,10 +1483,6 @@ object RecipeInterpreter {
             depth: Float,
             rawCurve: List<WaypointV2>?,
         ) {
-            val echoMove = plan.recipeId.equals("S4", ignoreCase = true) ||
-                plan.choreography?.technique == DjTechnique.DUB_ECHO_FREEZE
-            val rawFeedback = legacyClamp((p["feedback"] ?: 0.60).toFloat(), 0f, 0.95f)
-            val rawLpf = (p["wetLpfHz"] ?: 6000.0).toFloat()
             fxParams = fxParams.copy(
                 echo = EchoFxParams(
                     enabled = true,
@@ -1504,10 +1491,10 @@ object RecipeInterpreter {
                     delaySec = if (geometry != null && (p["delaySec"] ?: 0.0) == 0.0) {
                         (p["delayBeats"] ?: 0.5) * ctx.beatSec
                     } else p["delaySec"] ?: 0.0,
-                    feedback = if (echoMove) minOf(rawFeedback, ForbiddenFxGuard.ECHO_MAX_FEEDBACK) else rawFeedback,
+                    feedback = legacyClamp((p["feedback"] ?: 0.60).toFloat(), 0f, 0.95f),
                     wet = legacyClamp(((p["wet"] ?: 0.55) * depth).toFloat(), 0f, 1.2f),
                     wetHpfHz = (p["wetHpfHz"] ?: 250.0).toFloat(),
-                    wetLpfHz = if (echoMove) minOf(rawLpf, ForbiddenFxGuard.ECHO_MAX_LOW_PASS_HZ) else rawLpf,
+                    wetLpfHz = (p["wetLpfHz"] ?: 6000.0).toFloat(),
                     pingPong = (p["pingPong"] ?: if (step.flag) 1.0 else 0.0) >= 0.5,
                 ),
             )

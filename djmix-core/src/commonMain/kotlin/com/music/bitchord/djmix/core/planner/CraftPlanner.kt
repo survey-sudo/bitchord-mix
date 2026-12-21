@@ -1,8 +1,6 @@
 package com.music.bitchord.djmix.core.planner
 
 import com.music.bitchord.djmix.core.contracts.*
-import com.music.bitchord.djmix.core.planner.maestro.SessionPacer
-import com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard
 import kotlin.math.abs
 
 /** Optional moves share the floor's phrase search and only enter the portfolio alongside a floor. */
@@ -32,9 +30,7 @@ internal object CraftPlanner {
             val end = loop.startBar + loop.bars
             loop.bars in 1..2 && a.isPhraseStart(loop.startBar) && loop.startMs == a.barStartMs.getOrNull(loop.startBar) &&
                 loop.endMs == (a.barStartMs.getOrNull(end) ?: a.endMs) && loop.endMs > loop.startMs &&
-                loop.vocalClosure >= ForbiddenFxGuard.LOOP_MIN_VOCAL_CLOSURE &&
-                ForbiddenFxGuard.loopRefusal(loop, a, out, move) == null &&
-                loop.score >= (if (drop) .75f else .72f) &&
+                loop.vocalClosure >= .4f && loop.score >= (if (drop) .75f else .72f) &&
                 (!drop || loop.hookSalience >= .5f) &&
                 abs(loop.endMs - loop.startMs - 240000.0 * loop.bars / out.bpm) <= 15
         }
@@ -46,8 +42,8 @@ internal object CraftPlanner {
         val i = anchor.bar
         val payoff = b.payoffs.firstOrNull { it.bar == i }
         return when (move) {
-            CraftMove.HOOK_BUILD_DROP -> payoff?.kind == PayoffKind.DROP && payoff.score >= ForbiddenFxGuard.REAL_DROP_MIN_SCORE &&
-                payoff.buildTension >= .5f && payoff.subRiseDb >= 5.6f
+            CraftMove.HOOK_BUILD_DROP -> payoff?.kind == PayoffKind.DROP && payoff.buildTension >= .5f &&
+                payoff.subRiseDb >= 5.6f
             CraftMove.PHRASE_LOOP_CARRY -> (i - 8 until i).all { (b.vocal.getOrNull(it) ?: 1f) < .45f } &&
                 (payoff?.kind == PayoffKind.CHORUS_PAYOFF || track.structure.sections.any {
                     it.type in setOf(SectionType.PRE_CHORUS, SectionType.CHORUS) && abs(it.startMs - anchor.startMs) <= 100
@@ -67,7 +63,6 @@ internal object CraftPlanner {
             DjLevel.FESTIVAL -> 1
         }
         return request.transitionsSinceLastAbrupt >= window &&
-            !SessionPacer.lastTransitionWasEcho(request) &&
             request.recentRecipeIds.takeLast(window).none { id -> loops.any { it.name == id } }
     }
 }
