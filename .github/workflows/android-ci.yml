@@ -665,7 +665,7 @@ jobs:
           echo "prod signer sha256: $PROD_CERT"
           [ -n "$QA_CERT" ] && [ "$QA_CERT" = "$PROD_CERT" ] || { echo "::error::QA signer digest does not match prodRelease signer in this job"; exit 1; }
           # Manifest wiring: receiver present and DUMP permission declared.
-          "$BT/aapt2" dump xmltree "$QA_APK" AndroidManifest.xml > /tmp/qa-manifest-tree.txt
+          "$BT/aapt2" dump xmltree --file AndroidManifest.xml "$QA_APK" > /tmp/qa-manifest-tree.txt
           grep -q 'QaCaptureReceiver' /tmp/qa-manifest-tree.txt
           grep -q 'android.permission.DUMP' /tmp/qa-manifest-tree.txt
           # Artifact proof: receiver in DEX, DEVCTL nowhere (dex/manifest/mapping).
