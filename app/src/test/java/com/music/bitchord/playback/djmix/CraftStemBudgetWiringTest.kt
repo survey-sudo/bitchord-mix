@@ -55,6 +55,7 @@ class CraftStemBudgetWiringTest {
         thermalStatus: Int? = PowerManager.THERMAL_STATUS_NONE,
         batteryPercent: Int? = 100,
         positionSec: Double = 40.0,
+        cachedStems: Boolean = false,
     ): Result {
         val scheduler = TestCoroutineScheduler()
         val dispatcher = StandardTestDispatcher(scheduler)
@@ -69,8 +70,13 @@ class CraftStemBudgetWiringTest {
             songMapFor = { id, a -> SongMaps.fromAnalysis(id, a) },
             canUseStems = { true },
             // Metadata says some window exists, so the planner may generate stem moves; the
-            // exact C3 windows are a cache miss and need fresh separation.
+            // exact C3 windows are a cache miss unless [cachedStems] supplies them.
             cachedStemCoverage = { _, _, _, _, _ -> true },
+            cachedStemProvider = { _ ->
+                if (!cachedStems) null else com.music.bitchord.playback.smart.StemProvider { left, _, rate, start ->
+                    dummyStems(left.size, rate, start)
+                }
+            },
             planSelector = TransitionPlanSelector { input ->
                 val plan = testPlan()
                 val prep = ChoreoSessionGlue.Prep(
@@ -152,6 +158,15 @@ class CraftStemBudgetWiringTest {
             assertEquals("status=$status", 0, result.stemCalls)
             assertEquals("status=$status", listOf("thermal"), result.deferredEvents.map { it["reason"] })
         }
+    }
+
+    @Test
+    fun cachedStemsRemainUsableWhenFreshBudgetIsDeferred() {
+        val result = run(batteryPercent = 20, thermalStatus = PowerManager.THERMAL_STATUS_MODERATE, cachedStems = true)
+        assertEquals(PrepState.PREPARED, result.state)
+        assertEquals("cached stems cost no fresh inference", 0, result.stemCalls)
+        assertEquals(false, result.useNoStemVariant)
+        assertTrue(result.deferredEvents.isEmpty())
     }
 
     @Test
