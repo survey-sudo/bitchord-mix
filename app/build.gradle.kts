@@ -188,7 +188,7 @@ android {
             // non-debuggable (assembleQaRelease); src/qaRelease adds exactly
             // one DUMP-gated receiver and no DEVCTL.
             applicationId = "com.music.bitchord.loopfix"
-            versionCodeOverride = 170
+            versionCode = 170
             versionNameSuffix = "-qa"
             resValue("string", "app_name", "BitChord QA Capture")
         }
