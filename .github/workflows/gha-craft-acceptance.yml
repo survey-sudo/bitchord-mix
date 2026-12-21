@@ -1,6 +1,6 @@
-name: GHA Craft Acceptance (branch-only, craft-accept-fixes)
+name: GHA Craft Acceptance (branch-only, craft1-reuse copy)
 
-# Branch-only Craft 1-3,5,6 host acceptance for test/craft-accept-fixes,
+# Branch-only Craft 1-3,5,6 host acceptance for test/gha-craft1-reuse (copy of test/craft1-feature-reuse + this trigger),
 # mirroring scratch/craft-host-acceptance-run/run_craft_acceptance.sh.
 # Verification-only workflow for the fixes branch; drop it on integration
 # (the gate-data analyses are fetched read-only from test/gha-craft-accept).
@@ -15,7 +15,7 @@ name: GHA Craft Acceptance (branch-only, craft-accept-fixes)
 
 on:
   push:
-    branches: [test/craft-accept-fixes]
+    branches: [test/gha-craft1-reuse]
   workflow_dispatch:
 
 permissions:

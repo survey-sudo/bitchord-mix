@@ -1,0 +1,327 @@
+name: GHA Gate Craft1 Reuse (branch-only)
+
+# Branch-only strict gate for test/gha-craft1-reuse (copy of test/craft1-feature-reuse),
+# mirroring scratch/cursor-pc/run_gate.sh stages that do NOT need song WAVs:
+# build, --plan-survey reg+holdout on this branch AND on candidate 353e5228
+# (built in-workflow), technique counts, first-row diffs vs candidate and vs
+# s-b, extractor old/new equality (parent 4459ec54 native-frames binary vs
+# this branch's stored-frames binary --add-craft the same fixture WAVs,
+# full-record deep diff), and run_regression.py --strict on the survey gates.
+# BLOCKED on Actions (need private WAVs, never committed/uploaded here):
+# 7 morning renders, verify_pcm_independent.py, render_safety gate.
+# Thresholds/verifiers unchanged; no technique de-ranking.
+
+on:
+  push:
+    branches: [test/gha-craft1-reuse]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx3g -Dorg.gradle.daemon=false"
+
+jobs:
+  gate:
+    name: Craft accept fixes strict gate (survey stages)
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: temurin
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-craft-accept-fixes-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties', '**/*.gradle.kts', 'gradle/libs.versions.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-craft-accept-fixes-
+
+      - name: Build host CLI + native + renderer
+        run: |
+          set -uo pipefail
+          mkdir -p out
+          {
+            echo "=== preconfigure host-native $(date -u +%FT%TZ) JAVA_HOME=$JAVA_HOME ==="
+            cmake -S djmix-analysis/native -B djmix-analysis/build/host-native -DCMAKE_BUILD_TYPE=Release
+            echo "=== gradle installDist + buildHostAnalysis $(date -u +%FT%TZ) ==="
+            ./gradlew --console=plain :djmix-analysis:installDist :djmix-analysis:buildHostAnalysis
+            echo "=== host renderer $(date -u +%FT%TZ) ==="
+            bash tools/audition/build_host_renderer.sh "$GITHUB_WORKSPACE/out/renderer"
+          } >> out/build.log 2>&1
+          tail -30 out/build.log
+          test -x djmix-analysis/build/install/djmix-analysis/bin/djmix-analysis
+          test -f djmix-analysis/build/host-native/libbitchord_analysis.so
+          test -x out/renderer
+
+      - name: Fetch non-audio gate data (no WAVs)
+        run: |
+          git fetch --depth=1 origin test/gha-gate-craft-accept-fixes
+          git checkout FETCH_HEAD -- gate-data
+          ls gate-data/reg/an-craft | head -5
+          wc -l gate-data/reg/pairs.txt gate-data/holdout/pairs.txt
+
+      - name: Surveys (reg 423 + holdout 132)
+        env:
+          JAVA_OPTS: "-Djava.library.path=${{ github.workspace }}/djmix-analysis/build/host-native -Xmx1500m"
+        run: |
+          set -uo pipefail
+          BIN="$PWD/djmix-analysis/build/install/djmix-analysis/bin/djmix-analysis"
+          "$BIN" --plan-survey --analysis-dir gate-data/reg/an-craft --pairs gate-data/reg/pairs.txt --mix-energy 55 --position-ms 0 > out/reg.jsonl 2> out/reg.err
+          s1=$?
+          "$BIN" --plan-survey --analysis-dir gate-data/holdout/an-craft --pairs gate-data/holdout/pairs.txt --mix-energy 55 --position-ms 0 > out/holdout.jsonl 2> out/holdout.err
+          s2=$?
+          want_reg=$(wc -l < gate-data/reg/pairs.txt); want_hold=$(wc -l < gate-data/holdout/pairs.txt)
+          got_reg=$(wc -l < out/reg.jsonl); got_hold=$(wc -l < out/holdout.jsonl)
+          echo "surveys rc=$s1/$s2 reg=$got_reg/$want_reg holdout=$got_hold/$want_hold"
+          printf 'ref\t%s\nsha\t%s\nhost\t%s\nsurvey_rc\t%s/%s\n' "${{ github.ref_name }}" "${{ github.sha }}" "$(hostname)" "$s1" "$s2" > out/meta.tsv
+          test "$s1" -eq 0 -a "$s2" -eq 0 -a "$got_reg" -eq "$want_reg" -a "$got_hold" -eq "$want_hold"
+
+      - name: Candidate 353e5228 build + surveys (off-target baseline)
+        env:
+          JAVA_OPTS: "-Djava.library.path=${{ github.workspace }}/djmix-analysis/build/host-native -Xmx1500m"
+        run: |
+          set -uo pipefail
+          CAND_SHA=353e5228033a1fcdcf70b3d753618c5671a266fd
+          git fetch --depth=1 origin test/automix-plan-candidate >> out/build.log 2>&1
+          test "$(git rev-parse FETCH_HEAD)" = "$CAND_SHA"
+          git worktree add --detach "$GITHUB_WORKSPACE/../candidate-src" "$CAND_SHA" >> out/build.log 2>&1
+          cd "$GITHUB_WORKSPACE/../candidate-src"
+          ./gradlew --console=plain :djmix-analysis:installDist >> "$GITHUB_WORKSPACE/out/build.log" 2>&1
+          CBIN="$GITHUB_WORKSPACE/../candidate-src/djmix-analysis/build/install/djmix-analysis/bin/djmix-analysis"
+          cd "$GITHUB_WORKSPACE"
+          test -x "$CBIN"
+          "$CBIN" --plan-survey --analysis-dir gate-data/reg/an-craft --pairs gate-data/reg/pairs.txt --mix-energy 55 --position-ms 0 > out/cand-reg.jsonl 2> out/cand-reg.err
+          c1=$?
+          "$CBIN" --plan-survey --analysis-dir gate-data/holdout/an-craft --pairs gate-data/holdout/pairs.txt --mix-energy 55 --position-ms 0 > out/cand-holdout.jsonl 2> out/cand-holdout.err
+          c2=$?
+          echo "candidate surveys rc=$c1/$c2 reg=$(wc -l < out/cand-reg.jsonl) holdout=$(wc -l < out/cand-holdout.jsonl)"
+          test "$c1" -eq 0 -a "$c2" -eq 0
+
+      - name: Technique counts and first-row comparison
+        run: |
+          python3 - <<'PYEOF'
+          import json, collections
+          def load(p):
+              out={}
+              for line in open(p):
+                  line=line.strip()
+                  if line:
+                      o=json.loads(line); out[(o["out"],o["in"])]=o
+              return out
+          def first(o):
+              r=(o.get("rows") or [None])[0]
+              if not r: return None
+              return {k:r.get(k) for k in ("technique","recipe","exitMs","entryMs","overlapMs","total")}
+          def counts(d):
+              c=collections.Counter()
+              for o in d.values():
+                  f=first(o)
+                  if f: c[(f["technique"],f["recipe"])]+=1
+              return c
+          def compare(base,cand,label,lines):
+              diffs=[]; totald=[]; ov=[]
+              lines.append(f"[{label}] baseline={len(base)} candidate={len(cand)} common={len(set(base)&set(cand))} missing={sorted(set(base)-set(cand))} extra={sorted(set(cand)-set(base))}")
+              for k in sorted(set(base)&set(cand)):
+                  b,c=first(base[k]),first(cand[k])
+                  if b is None or c is None:
+                      if b!=c: diffs.append((k,b,c))
+                      continue
+                  if (b["technique"],b["recipe"],b["exitMs"],b["entryMs"])!=(c["technique"],c["recipe"],c["exitMs"],c["entryMs"]):
+                      diffs.append((k,b,c)); continue
+                  if b["total"]!=c["total"]:
+                      diffs.append((k,b,c))
+                      if isinstance(b["total"],(int,float)) and isinstance(c["total"],(int,float)):
+                          totald.append(abs(c["total"]-b["total"]))
+                  if b["overlapMs"]!=c["overlapMs"]: ov.append((k,b["overlapMs"],c["overlapMs"]))
+              lines.append(f"[{label}] first-row diffs: {len(diffs)}")
+              for k,b,c in diffs:
+                  lines.append(f"  DIFF {k[0]}--{k[1]}:\n    base: {b}\n    cand: {c}")
+              lines.append(f"[{label}] total-only float deltas: {len(totald)} max={max(totald) if totald else 0:.6g}")
+              lines.append(f"[{label}] overlapMs diffs (same core): {len(ov)}")
+              for k,b,c in ov: lines.append(f"  OVERLAP {k[0]}--{k[1]}: base={b} cand={c}")
+              return diffs
+          reg=load("out/reg.jsonl"); hold=load("out/holdout.jsonl")
+          sb=load("gate-data/baseline/s-b.jsonl")
+          r437=load("out/cand-reg.jsonl"); h437=load("out/cand-holdout.jsonl")
+          clines=[]
+          for label,cand,bases in [("reg",reg,[("s-b",sb),("353e5228",r437)]),("holdout",hold,[("353e5228",h437)])]:
+              cc=counts(cand)
+              clines.append(f"== {label} technique/recipe first-row counts (candidate n={sum(cc.values())}) ==")
+              keys=set(cc)
+              for _,b in bases: keys|=set(counts(b))
+              hdr="technique/recipe".ljust(42)+"candidate".rjust(10)+"".join(name.rjust(12) for name,_ in bases)
+              clines.append(hdr)
+              for k in sorted(keys):
+                  clines.append(f"{str(k[0])+'/'+str(k[1])}".ljust(42)+str(cc.get(k,0)).rjust(10)+"".join(str(counts(b).get(k,0)).rjust(12) for _,b in bases))
+          open("out/counts.txt","w").write("\n".join(clines)+"\n")
+          flines=[]
+          compare(sb,reg,"reg vs s-b",flines)
+          compare(r437,reg,"reg vs 353e5228",flines)
+          compare(h437,hold,"holdout vs 353e5228",flines)
+          open("out/first-row.txt","w").write("\n".join(flines)+"\n")
+          print("\n".join(clines)); print("\n".join(flines))
+          PYEOF
+
+      - name: Extractor old/new equality (parent float-Kotlin vs native frames, same WAVs)
+        env:
+          JAVA_OPTS: "-Djava.library.path=${{ github.workspace }}/djmix-analysis/build/host-native -Xmx1500m"
+        run: |
+          set -uo pipefail
+          python3 -m pip install --quiet numpy
+          OLD_SHA=4459ec5459986b820282f999000a1841f83be3cb
+          git fetch --depth=5 origin test/craft1-feature-reuse >> out/build.log 2>&1
+          echo "old-src sha: $(git rev-parse $OLD_SHA)" >> out/build.log
+          git worktree add --detach "$GITHUB_WORKSPACE/../old-src" "$OLD_SHA" >> out/build.log 2>&1
+          (cd "$GITHUB_WORKSPACE/../old-src" && ./gradlew --console=plain :djmix-analysis:installDist >> "$GITHUB_WORKSPACE/out/build.log" 2>&1)
+          test -x "$GITHUB_WORKSPACE/../old-src/djmix-analysis/build/install/djmix-analysis/bin/djmix-analysis"
+          python3 - <<'PYEOF' > out/reuse-drift.txt 2> out/reuse-drift.err
+          import json, subprocess, sys
+          from pathlib import Path
+          sys.path.insert(0, "tools/craft-acceptance")
+          import fixtures
+          work = Path("out/reuse-fixtures"); work.mkdir(parents=True, exist_ok=True)
+          fx = fixtures.generate_all(work)
+          jobs = []
+          e = fx["extractor_4min"]; jobs.append(("extractor_4min", e["base"], e["wav"]))
+          for name in ("key_clash", "groove_clash", "vocal_clash", "loop_pair", "hook_build_drop"):
+              f = fx[name]
+              jobs.append((f["out_id"], f["out_base"], f["out_wav"]))
+              jobs.append((f["in_id"], f["in_base"], f["in_wav"]))
+          ours = "djmix-analysis/build/install/djmix-analysis/bin/djmix-analysis"
+          oldbin = "../old-src/djmix-analysis/build/install/djmix-analysis/bin/djmix-analysis"
+          def extract(binpath, base, wav, tag):
+              outj = Path(f"out/reuse-{tag}.json")
+              r = subprocess.run([binpath, "--add-craft", "--analysis", str(base), "--wav", str(wav), "--out", str(outj)], capture_output=True, text=True, timeout=600)
+              if r.returncode != 0:
+                  raise SystemExit(f"add-craft failed {binpath} {base}: {r.stdout} {r.stderr}")
+              ms = r.stdout.strip().split("\t")[-1] if r.stdout.strip() else "?"
+              return json.loads(outj.read_text())["craft"], ms
+          def deep_diff(path, x, y, lines):
+              if isinstance(x, dict) and isinstance(y, dict):
+                  for k in sorted(set(x) | set(y)):
+                      deep_diff(f"{path}.{k}" if path else k, x.get(k), y.get(k), lines)
+              elif isinstance(x, list) and isinstance(y, list):
+                  if len(x) != len(y):
+                      lines.append(f"  DIFF {path}: LENGTH old={len(x)} new={len(y)}"); return
+                  if x and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in x + y):
+                      ds = [(i, abs(float(a) - float(b))) for i, (a, b) in enumerate(zip(x, y)) if a != b]
+                      if ds:
+                          lines.append(f"  DIFF {path}: n={len(x)} differing={len(ds)} max|d|={max(d for _, d in ds)} at={ds[:8]}")
+                  else:
+                      for i, (a, b) in enumerate(zip(x, y)):
+                          deep_diff(f"{path}[{i}]", a, b, lines)
+              elif x != y:
+                  lines.append(f"  DIFF {path}: old={x!r} new={y!r}")
+          total_diff_lines = 0
+          for tid, base, wav in jobs:
+              a, ms_a = extract(oldbin, base, wav, tid+"-old")  # parent a90fc6fa: float-Kotlin frames
+              b, ms_b = extract(ours, base, wav, tid+"-ours")   # this branch: native exact frames
+              print(f"== {tid} extract_ms old={ms_a} new={ms_b}")
+              lines = []
+              deep_diff("", a, b, lines)
+              total_diff_lines += len(lines)
+              if lines:
+                  print(f"== {tid}: {len(lines)} differing leaf paths (old bars={len(a.get('barStartMs') or [])} new bars={len(b.get('barStartMs') or [])})")
+                  for ln in lines: print(ln)
+              else:
+                  print(f"== {tid}: EXACT EQUAL (all craft fields)")
+          print(f"TOTAL differing leaf paths across {len(jobs)} tracks: {total_diff_lines}")
+          PYEOF
+          cat out/reuse-drift.txt
+
+      - name: Fixture plan surveys (loop/hook diagnostics, both binaries)
+        env:
+          JAVA_OPTS: "-Djava.library.path=${{ github.workspace }}/djmix-analysis/build/host-native -Xmx1500m"
+        run: |
+          set -uo pipefail
+          python3 - <<'PYEOF' > out/fixture-survey.txt 2> out/fixture-survey.err
+          import json, subprocess, shutil
+          from pathlib import Path
+          pairs = [("loop_a", "loop_b"), ("hook_a", "hook_b")]
+          bins = {"ours": "djmix-analysis/build/install/djmix-analysis/bin/djmix-analysis",
+                  "old": "../old-src/djmix-analysis/build/install/djmix-analysis/bin/djmix-analysis"}
+          keep = ["simulatedEnergyCost","dualVocalCost","mixDualVocalClashCost","inLandsOnBar","bothAudibleBars","vocalMask","keyMask","grooveMask","outLoop","stitch","beforeBars","afterBars"]
+          for label, binpath in bins.items():
+              d = Path(f"out/fixture-an-{label}"); d.mkdir(parents=True, exist_ok=True)
+              for src in Path("out").glob(f"reuse-*-{label}.json"):
+                  data = json.loads(src.read_text())
+                  shutil.copy(src, d / f"{data['trackId']}.json")
+              pf = Path(f"out/fixture-pairs-{label}.txt")
+              pf.write_text("\n".join(f"{a} {b}" for a, b in pairs) + "\n")
+              r = subprocess.run([binpath, "--plan-survey", "--analysis-dir", str(d), "--pairs", str(pf), "--mix-energy", "55", "--position-ms", "0"], capture_output=True, text=True, timeout=900)
+              print(f"===== {label} rc={r.returncode} =====")
+              if r.stderr.strip(): print("STDERR:", r.stderr[-2000:])
+              for line in r.stdout.splitlines():
+                  if not line.strip(): continue
+                  o = json.loads(line)
+                  print(f"pair {o.get('out')}--{o.get('in')} verdict={o.get('verdict')} generated={o.get('generated')} rows={len(o.get('rows') or [])} refusal={o.get('refusal')}")
+                  from collections import Counter
+                  print("  techniques:", dict(Counter((r.get('technique') for r in (o.get('rows') or [])))))
+                  for i, row in enumerate(o.get('rows') or []):
+                      parts = row.get('parts') or {}
+                      sub = {k: parts.get(k) for k in keep}
+                      print(f"  #{i} {row.get('technique')}/{row.get('recipe')} total={row.get('total')} exit={row.get('exitMs')} entry={row.get('entryMs')} overlap={row.get('overlapMs')} parts={sub}")
+          PYEOF
+          cat out/fixture-survey.txt
+
+      - name: Strict regression (survey gates; render_safety BLOCKED - no WAVs on Actions)
+        run: |
+          set -uo pipefail
+          echo "BLOCKED_NO_WAV: 7 morning renders, verify_pcm_independent.py and render_safety need private song WAVs; not run, not passed."
+          ec=0
+          python3 tools/automix-regression/run_regression.py --strict \
+            --baseline gate-data/baseline/s-b.jsonl \
+            --candidate out/reg.jsonl \
+            --holdout-survey out/holdout.jsonl \
+            --out-json out/strict.json --out-md out/strict.md > out/strict.out 2> out/strict.err || ec=$?
+          echo "$ec" > out/strict-exit.txt
+          cat out/strict.out
+
+      - name: Upload gate results (no audio)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-craft1-reuse-results
+          retention-days: 30
+          path: |
+            out/strict.json
+            out/strict.md
+            out/strict.out
+            out/strict.err
+            out/strict-exit.txt
+            out/reg.jsonl
+            out/holdout.jsonl
+            out/cand-reg.jsonl
+            out/cand-holdout.jsonl
+            out/cand-reg.err
+            out/cand-holdout.err
+            out/reuse-drift.txt
+            out/reuse-drift.err
+            out/fixture-survey.txt
+            out/fixture-survey.err
+            out/reg.err
+            out/holdout.err
+            out/counts.txt
+            out/first-row.txt
+            out/build.log
+            out/meta.tsv
+
+      - name: Verdict
+        if: always()
+        run: |
+          test -f out/strict-exit.txt || { echo "strict did not run (build/survey failed)"; exit 1; }
+          ec=$(cat out/strict-exit.txt)
+          echo "strict_exit=$ec (survey gates only; render_safety BLOCKED_NO_WAV)"
+          test "$ec" = "0"
