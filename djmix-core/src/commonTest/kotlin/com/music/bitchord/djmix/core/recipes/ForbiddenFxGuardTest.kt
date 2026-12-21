@@ -406,6 +406,46 @@ class ForbiddenFxGuardTest {
         assertNull(ForbiddenFxGuard.guardPlan(request, unfrozen))
     }
 
+    @Test fun gatedDropMovesSearchAndLandOnReachableRealDropsOnly() {
+        val incoming = track(
+            "b", bpm = 120.0,
+            craft = craft(bars = 64, payoffs = listOf(
+                PayoffBar(bar = 16, timeMs = 32_000, kind = PayoffKind.DROP, score = .86f, subRiseDb = 8f, buildTension = .8f),
+            )),
+            drops = listOf(DropEventV3(16_000, strength = .9f), DropEventV3(32_000, strength = .9f)),
+        )
+        val request = PlannerRequest(1, track("a", bpm = 120.0), incoming,
+            djLevel = DjLevel.CLUB, positionMs = 20_000, preferNoStemVariant = true)
+        val candidates = ClubEnginePlanner.generateCandidates(request, BuiltInRecipeCatalog.entries).candidates
+        val gated = candidates.filter { it.choreography?.technique in ForbiddenFxGuard.PAYOFF_GATED_TECHNIQUES }
+        assertTrue(gated.isNotEmpty(),
+            "earned drop moves offered: ${candidates.map { it.choreography?.technique }}")
+        for (plan in gated) {
+            val landing = (plan.recipeParams[com.music.bitchord.djmix.core.planner.MusicalEventAlignment.IN_SOURCE_MS]
+                ?: error("generated plan carries its frozen strike")).roundToLong()
+            assertTrue(kotlin.math.abs(landing - 32_000L) <= 80L,
+                "${plan.choreography?.technique} lands on the real drop, not an earlier arrival: $landing")
+            assertTrue(ForbiddenFxGuard.payoffScore(incoming, landing) >= ForbiddenFxGuard.REAL_DROP_MIN_SCORE)
+        }
+    }
+
+    @Test fun gatedDropMovesNeverFireWithoutARealDrop() {
+        val incoming = track(
+            "b", bpm = 120.0,
+            craft = craft(bars = 64, payoffs = listOf(
+                PayoffBar(bar = 16, timeMs = 32_000, kind = PayoffKind.DROP, score = .56f, subRiseDb = 8f, buildTension = .8f),
+                PayoffBar(bar = 24, timeMs = 48_000, kind = PayoffKind.CHORUS_PAYOFF, score = .95f, subRiseDb = 8f, buildTension = .8f),
+            )),
+            drops = listOf(DropEventV3(16_000, strength = .9f), DropEventV3(32_000, strength = .9f)),
+        )
+        val request = PlannerRequest(1, track("a", bpm = 120.0), incoming,
+            djLevel = DjLevel.CLUB, positionMs = 20_000, preferNoStemVariant = true)
+        val candidates = ClubEnginePlanner.generateCandidates(request, BuiltInRecipeCatalog.entries).candidates
+        assertTrue(candidates.isNotEmpty(), "other moves still planned")
+        assertTrue(candidates.none { it.choreography?.technique in ForbiddenFxGuard.PAYOFF_GATED_TECHNIQUES },
+            "no drop move fires without a real B drop: ${candidates.map { it.choreography?.technique }}")
+    }
+
     @Test fun unearnedRiserPlansAreRefusedAndUnearnedRiserFlangerLanesAreSuppressed() {
         val dropTrack = track("b", bpm = 120.0, craft = craft(payoffs = listOf(
             PayoffBar(bar = 4, timeMs = 8_000, kind = PayoffKind.DROP, score = .80f, subRiseDb = 8f, buildTension = .8f),
