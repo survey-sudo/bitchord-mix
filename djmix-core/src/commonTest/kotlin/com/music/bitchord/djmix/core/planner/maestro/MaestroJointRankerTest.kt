@@ -98,8 +98,9 @@ class MaestroJointRankerTest {
             parts = mapOf("defaultLongBlend" to 1.0, "stitch" to 1.0))
         val echo = echoEntry("echo", overlapMs = 16_000, total = .680)
         val tiers = MaestroJointRanker.sweepTiers(request, listOf(sweep, echo), null)
-        assertEquals(5, tiers[1], "legal higher-scoring echo beats the long sweep tier: $tiers")
-        assertTrue(tiers[1] > tiers[0])
+        // The echo joins the sweep's tier; with the higher total it then wins that tier.
+        assertEquals(tiers[0], tiers[1], "legal higher-scoring echo joins the sweep tier: $tiers")
+        assertTrue(echo.second.total > sweep.second.total)
     }
 
     @Test
@@ -122,6 +123,16 @@ class MaestroJointRankerTest {
         val sungTiers = MaestroJointRanker.sweepTiers(echoRequest(sungOut = true), listOf(sweep,
             echoEntry("echo-illegal", overlapMs = 16_000, total = .680)), null)
         assertTrue(sungTiers[1] < sungTiers[0], "echo failing an S4 precondition is not elevated: $sungTiers")
+
+        // A tier-0 rival sweep (simulated energy cost) gives the echo nowhere to join:
+        // its tier is unchanged, so non-sweep moves keep their score order against it.
+        val costlySweep = entry("costly-sweep", overlapMs = 20_000, total = .652, technique = DjTechnique.PHRASE_BLEND,
+            longSweep = true, beatMatched = false, exitMs = 50_000, entryMs = 10_000,
+            parts = mapOf("defaultLongBlend" to 1.0, "stitch" to 1.0, "simulatedEnergyCost" to 1.0))
+        val flatTiers = MaestroJointRanker.sweepTiers(request, listOf(costlySweep,
+            echoEntry("echo-flat", overlapMs = 16_000, total = .680)), null)
+        assertEquals(0, flatTiers[0])
+        assertEquals(0, flatTiers[1], "echo does not jump tiers against a tier-0 sweep: $flatTiers")
     }
 
     private fun echoRequest(sungOut: Boolean): PlannerRequest {

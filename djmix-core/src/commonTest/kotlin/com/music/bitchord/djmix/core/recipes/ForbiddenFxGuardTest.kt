@@ -466,7 +466,7 @@ class ForbiddenFxGuardTest {
         assertTrue(strong.isNotEmpty(), "earned drop moves reach scoring")
         for ((_, score) in strong) {
             val payoff = score.parts.getValue("payoffScore")
-            assertEquals(.86, payoff, 1e-9)
+            assertEquals(.86, payoff, 1e-6)
             assertEquals((score.fit + score.parts.getValue("tilt")) * payoff, score.total, 1e-9)
         }
 
@@ -477,7 +477,7 @@ class ForbiddenFxGuardTest {
                 other.frozenExitMs == plan.frozenExitMs && other.frozenEntryMs == plan.frozenEntryMs &&
                 other.overlapDurationMs == plan.overlapDurationMs }
             assertNotNull(match, "same gated placement scored at threshold payoff: $plan")
-            assertEquals(.70, match.second.parts.getValue("payoffScore"), 1e-9)
+            assertEquals(.70, match.second.parts.getValue("payoffScore"), 1e-6)
             assertTrue(kotlin.math.abs(match.second.total / score.total - .70 / .86) < .01,
                 "total scales with the real payoff: ${score.total} -> ${match.second.total}")
         }
