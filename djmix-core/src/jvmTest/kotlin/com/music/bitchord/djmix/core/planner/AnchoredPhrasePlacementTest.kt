@@ -10,6 +10,7 @@ import java.util.zip.GZIPInputStream
 import kotlin.math.abs
 import kotlin.math.roundToLong
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
