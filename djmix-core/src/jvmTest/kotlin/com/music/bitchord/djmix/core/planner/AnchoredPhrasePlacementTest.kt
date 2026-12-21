@@ -2,6 +2,7 @@ package com.music.bitchord.djmix.core.planner
 
 import com.music.bitchord.djmix.core.contracts.DjTechnique
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
+import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.contracts.legacyLevelForEnergy
 import com.music.bitchord.djmix.core.planner.maestro.MaestroJointRanker
 import kotlinx.serialization.json.Json
