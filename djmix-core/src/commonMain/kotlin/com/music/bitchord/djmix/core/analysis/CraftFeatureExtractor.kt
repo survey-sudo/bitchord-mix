@@ -882,6 +882,7 @@ object CraftFeatureExtractor {
         // reads exactly the clamped values the direct indexing produced. Median selection and the hit/all
         // accumulation order (band outer, frame inner) are unchanged, so the result is identical.
         val col = FloatArray(count + 8)
+        val tmp = FloatArray(9)
         var hit = 0.0
         var all = 0.0
         for (b in 0 until BANDS) {
@@ -890,44 +891,27 @@ object CraftFeatureExtractor {
             for (f in 0 until count) { col[f + 4] = ms[src]; src += BANDS }
             val edge = col[count + 3]
             col[count + 4] = edge; col[count + 5] = edge; col[count + 6] = edge; col[count + 7] = edge
-            // Median of each 9-wide window in locals through a sorting network (Batcher
-            // odd-even mergesort for 9 inputs, sentinel-pruned): the sorted window's middle
-            // value is exactly the sliding median's, and hit/all order is unchanged. Band
-            // values are mean-square sums (finite, >= 0) from every producer.
+            // Sorted 9-wide window, slid by one frame at a time: remove the leaving value, insert the
+            // entering one. The multiset (hence the median) is exactly the re-sorted window's.
+            for (i in 0 until 9) {
+                val v = col[i]
+                var j = i
+                while (j > 0 && tmp[j - 1] > v) { tmp[j] = tmp[j - 1]; j-- }
+                tmp[j] = v
+            }
             for (f in 0 until count) {
-                var a0 = col[f]; var a1 = col[f + 1]; var a2 = col[f + 2]; var a3 = col[f + 3]
-                var a4 = col[f + 4]; var a5 = col[f + 5]; var a6 = col[f + 6]; var a7 = col[f + 7]
-                var a8 = col[f + 8]
-                var t = min(a0, a1); a1 = max(a0, a1); a0 = t
-                t = min(a2, a3); a3 = max(a2, a3); a2 = t
-                t = min(a0, a2); a2 = max(a0, a2); a0 = t
-                t = min(a1, a3); a3 = max(a1, a3); a1 = t
-                t = min(a1, a2); a2 = max(a1, a2); a1 = t
-                t = min(a4, a5); a5 = max(a4, a5); a4 = t
-                t = min(a6, a7); a7 = max(a6, a7); a6 = t
-                t = min(a4, a6); a6 = max(a4, a6); a4 = t
-                t = min(a5, a7); a7 = max(a5, a7); a5 = t
-                t = min(a5, a6); a6 = max(a5, a6); a5 = t
-                t = min(a0, a4); a4 = max(a0, a4); a0 = t
-                t = min(a2, a6); a6 = max(a2, a6); a2 = t
-                t = min(a2, a4); a4 = max(a2, a4); a2 = t
-                t = min(a1, a5); a5 = max(a1, a5); a1 = t
-                t = min(a3, a7); a7 = max(a3, a7); a3 = t
-                t = min(a3, a5); a5 = max(a3, a5); a3 = t
-                t = min(a1, a2); a2 = max(a1, a2); a1 = t
-                t = min(a3, a4); a4 = max(a3, a4); a3 = t
-                t = min(a5, a6); a6 = max(a5, a6); a5 = t
-                t = min(a0, a8); a8 = max(a0, a8); a0 = t
-                t = min(a4, a8); a8 = max(a4, a8); a4 = t
-                t = min(a2, a4); a4 = max(a2, a4); a2 = t
-                t = min(a6, a8); a8 = max(a6, a8); a6 = t
-                t = min(a3, a5); a5 = max(a3, a5); a3 = t
-                t = min(a1, a2); a2 = max(a1, a2); a1 = t
-                t = min(a3, a4); a4 = max(a3, a4); a3 = t
-                t = min(a5, a6); a6 = max(a5, a6); a5 = t
-                t = min(a7, a8); a8 = max(a7, a8); a7 = t
+                if (f > 0) {
+                    val out = col[f - 1]
+                    var idx = 0
+                    while (tmp[idx] != out) idx++
+                    while (idx < 8) { tmp[idx] = tmp[idx + 1]; idx++ }
+                    val inn = col[f + 8]
+                    var j = 8
+                    while (j > 0 && tmp[j - 1] > inn) { tmp[j] = tmp[j - 1]; j-- }
+                    tmp[j] = inn
+                }
                 val v = col[f + 4]
-                hit += max(0f, v - a4)
+                hit += max(0f, v - tmp[4])
                 all += v
             }
         }
