@@ -22,11 +22,13 @@ data class SmartShuffleTrack(
 )
 
 /**
- * Greedy one-step-lookahead ordering of an already shuffled upcoming pool so
- * neighbouring songs mix well. Pure and deterministic; only permutes the pool.
+ * Bounded A→B→C ordering of an already shuffled upcoming pool so neighbouring
+ * songs mix well without greedy dead-end pairings. Pure and deterministic; only
+ * permutes the pool. The caller keeps the armed A→B script outside this pool.
  */
 object SmartShuffle {
-    const val POOL_LIMIT: Int = 24
+    /** Craft 8's bounded cached-analysis window; never requests more analysis. */
+    const val POOL_LIMIT: Int = 12
     const val MAX_LATE_PUSH: Int = 12
 
     private const val TEMPO_WEIGHT = 0.40
@@ -53,6 +55,10 @@ object SmartShuffle {
         }
         return total.coerceIn(0.0, 1.0)
     }
+
+    /** The Craft 8 objective for one candidate B and its best available follower C. */
+    internal fun twoHopCost(a: SmartShuffleTrack, b: SmartShuffleTrack, c: SmartShuffleTrack): Double =
+        cost(a, b) + LOOKAHEAD_WEIGHT * cost(b, c)
 
     /** Reordered pool tracks; with [anchor] null the first pool entry stays in place. */
     fun order(anchor: SmartShuffleTrack?, pool: List<SmartShuffleTrack>): List<SmartShuffleTrack> =
@@ -102,10 +108,10 @@ object SmartShuffle {
             var bestScore = Double.MAX_VALUE
             for (candidate in candidates) {
                 val remainingAfter = remaining.filter { it != candidate }
-                val lookahead = remainingAfter.minOfOrNull { cost(pool[candidate], pool[it]) } ?: 0.0
-                val score = cost(current, pool[candidate]) +
-                    LOOKAHEAD_WEIGHT * lookahead +
-                    STAY_PUT_BIAS * abs(candidate - slot)
+                val follower = remainingAfter.minByOrNull { cost(pool[candidate], pool[it]) }
+                val twoHop = follower?.let { twoHopCost(current, pool[candidate], pool[it]) }
+                    ?: cost(current, pool[candidate])
+                val score = twoHop + STAY_PUT_BIAS * abs(candidate - slot)
                 if (score < bestScore) {
                     bestScore = score
                     best = candidate
