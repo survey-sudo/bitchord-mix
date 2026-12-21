@@ -1192,6 +1192,10 @@ void Renderer::prepare() {
       outLeft_.assign(kMaxFrames, 0.f);
       outRight_.assign(kMaxFrames, 0.f);
     }
+    if (int(dryBlendL_.size()) < kMaxFrames) {
+      dryBlendL_.assign(kMaxFrames, 0.f);
+      dryBlendR_.assign(kMaxFrames, 0.f);
+    }
     if (int(inLeft_.size()) < kMaxInput) {
       inLeft_.assign(kMaxInput, 0.f);
       inRight_.assign(kMaxInput, 0.f);
@@ -1224,6 +1228,9 @@ void Renderer::prepare() {
     deck.heldStartup = false;
     deck.heldPrimed = false;
     deck.heldPreparedFrame = 0;
+    deck.dryReleased = false;
+    deck.dryReleaseFadePos = 0;
+    deck.dryReleaseFadeTotal = 0;
     if (!deck.knotTimes.empty() && deck.knotPositions.size() == deck.knotTimes.size()) {
       const double p0 = deck.knotPositions.front();
       size_t firstAdv = 0;
@@ -2203,33 +2210,63 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
     }
   }
 
-  if (needStretch && directTransport) {
+  auto renderDirectBlock = [&](std::vector<float>& dstL, std::vector<float>& dstR, int startSample) -> bool {
+    if (deck.knotTimes.empty()) return false;
     const double last = deck.knotTimes.back();
     const double tailRate = deck.runOn ? 1.0 : std::clamp(deck.knotRate(last), 0.85, 1.15);
     const auto positionAt = [&](double mixFrame) {
       return mixFrame <= last ? deck.playbackPosition(mixFrame)
           : deck.knotPositions.back() + (mixFrame - last) * tailRate;
     };
-    const double firstPosition = positionAt(frame + silentFrames);
+    const double firstPosition = positionAt(frame + startSample);
     const int64_t from = int64_t(std::floor(firstPosition)) - 1;
     const int count = int(std::ceil(positionAt(frame + frames - 1))) - from + 3;
-    const double rate = std::clamp(deck.playbackRate(frame + silentFrames), .75, 1.35);
+    if (count <= 0 || count > int(inLeft_.size()) || count > int(inRight_.size())) return false;
+    const double rate = std::clamp(deck.playbackRate(frame + startSample), .75, 1.35);
     // Premix once, using the same stem, trim, split-vocal and unmask processing
     // as the stretcher, then interpolate that prepared signal without FFT delay.
-    fillStemInput(deck, from, count, frame + silentFrames, frame + silentFrames,
+    fillStemInput(deck, from, count, frame + startSample, frame + startSample,
         firstPosition, rate, count, true);
-    for (int n = silentFrames; n < frames; ++n) {
+    for (int n = startSample; n < frames; ++n) {
       const double at = positionAt(frame + n) - from;
-      const int base = int(std::floor(at));
+      const int base = std::clamp(int(std::floor(at)), 1, count - 3);
       const float mu = float(at - base);
       const auto cubic = [&](const std::vector<float>& input) {
         const float y0 = input[base - 1], y1 = input[base], y2 = input[base + 1], y3 = input[base + 2];
         return (((.5f * (y3 - y0) + 1.5f * (y1 - y2)) * mu +
             (y0 - 2.5f * y1 + 2.f * y2 - .5f * y3)) * mu + .5f * (y2 - y0)) * mu + y1;
       };
-      outLeft_[n] = cubic(inLeft_);
-      outRight_[n] = cubic(inRight_);
+      dstL[n] = cubic(inLeft_);
+      dstR[n] = cubic(inRight_);
     }
+    return true;
+  };
+
+  // Once a genuinely stretched Deck B passes dryReleaseFrame and returns to unity
+  // rate + zero pitch on its solo run-on, crossfade smoothly back to direct dry
+  // playback so accumulated phase-vocoder polarity drift never reaches handover.
+  bool releaseToDry = false;
+  if (needStretch && !directTransport && index == 1 && deck.runOn &&
+      vc108Config_.dryReleaseFrame >= 0 && frame + silentFrames >= vc108Config_.dryReleaseFrame &&
+      deck.loopEnd <= deck.loopStart && !deck.loopRoll && !brakeEngagedInBlock &&
+      !deck.v2.brake.active && !deck.knotTimes.empty()) {
+    const float pitchMid = transportPitchAt(int(index), frame + .5 * frames);
+    const double rStart = deck.playbackRate(frame + silentFrames);
+    if (std::abs(pitchMid) < 1e-3f && std::abs(rStart - 1.0) <= 1e-4 &&
+        std::abs(rateEnd - 1.0) <= 1e-4) {
+      if (!deck.dryReleased) {
+        deck.dryReleased = true;
+        deck.dryReleaseFadePos = 0;
+        deck.dryReleaseFadeTotal = std::clamp(int(std::lround(0.024 * sr)), 64, 2048);
+      }
+      releaseToDry = true;
+    } else if (deck.dryReleased) {
+      releaseToDry = false;
+    }
+  }
+
+  if (needStretch && (directTransport || (releaseToDry && deck.dryReleaseFadePos >= deck.dryReleaseFadeTotal))) {
+    renderDirectBlock(outLeft_, outRight_, silentFrames);
   } else if (needStretch) {
     const double inputEnd = deck.inputEnd();
     const bool loopsForever = inputEnd > 1e15;
@@ -2254,6 +2291,28 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
     if (rack_ || vc108Config_.decks[index].pitchSemitones != 0.f)
       deck.stretch.setTransposeSemitones(transportPitchAt(int(index), frame + .5 * frames));
     deck.stretch.process(input, inputSamples, output, activeFrames);
+
+    if (releaseToDry && deck.dryReleaseFadePos < deck.dryReleaseFadeTotal &&
+        frames <= int(dryBlendL_.size()) && frames <= int(dryBlendR_.size())) {
+      // Crossfade stretch output -> direct dry playback over 24 ms using preallocated buffers.
+      // inLeft_/inRight_ are free after stretch.process() completes.
+      std::copy(outLeft_.begin() + silentFrames, outLeft_.begin() + frames, dryBlendL_.begin() + silentFrames);
+      std::copy(outRight_.begin() + silentFrames, outRight_.begin() + frames, dryBlendR_.begin() + silentFrames);
+      if (renderDirectBlock(outLeft_, outRight_, silentFrames)) {
+        for (int n = silentFrames; n < frames; ++n) {
+          if (deck.dryReleaseFadePos < deck.dryReleaseFadeTotal) {
+            const float w = 0.5f - 0.5f * std::cos(float(kPi) * float(deck.dryReleaseFadePos) /
+                float(deck.dryReleaseFadeTotal));
+            outLeft_[n] = (1.f - w) * dryBlendL_[n] + w * outLeft_[n];
+            outRight_[n] = (1.f - w) * dryBlendR_[n] + w * outRight_[n];
+            ++deck.dryReleaseFadePos;
+          }
+        }
+      } else {
+        std::copy(dryBlendL_.begin() + silentFrames, dryBlendL_.begin() + frames, outLeft_.begin() + silentFrames);
+        std::copy(dryBlendR_.begin() + silentFrames, dryBlendR_.begin() + frames, outRight_.begin() + silentFrames);
+      }
+    }
   }
 
   // Pre-stretch Brake / Tape-Stop / Spinback: read pointer driven directly without time-stretch.

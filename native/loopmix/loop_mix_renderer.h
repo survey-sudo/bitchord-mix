@@ -476,7 +476,10 @@ struct Deck {
   bool heldStartup = false;
   bool heldPrimed = false;
   int64_t heldPreparedFrame = 0;
-  /** Direct read only for untransposed unity transport; otherwise stretch with key lock. */
+  bool dryReleased = false;
+  int dryReleaseFadePos = 0;
+  int dryReleaseFadeTotal = 0;
+  /** Direct read for untransposed near-unity transport (<=0.5%); otherwise stretch with key lock. */
   TransportMode transportMode = TransportMode::kStretch;
   double readPos = 0;      // unwrapped region samples, the next input sample to feed
   double heardPos = 0;     // unwrapped region samples heard at the end of the last block
@@ -776,6 +779,7 @@ class Renderer {
   Deck decks_[2];
   std::atomic<int> exitGateViolations_{0};
   std::vector<float> inLeft_, inRight_, outLeft_, outRight_;
+  std::vector<float> dryBlendL_, dryBlendR_;
   std::vector<float> mixLeft_, mixRight_;
   std::unique_ptr<vc105::Rack> rack_;
   std::array<std::vector<vc105::DeckSample>, 2> rackDeck_;

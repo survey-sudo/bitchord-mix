@@ -951,6 +951,64 @@ void clubTailRetirement(int rate, int deckIndex, bool useHandover) {
       peak(retired, boundary - .001, boundary), peak(reference, boundary, boundary + .01));
 }
 
+void dryReleasePreservesPolarity(int rate) {
+  // Stretched Deck B (1.05x for 1.0 s) returning to 1.0x after dryReleaseFrame must
+  // release back to direct dry playback and arrive at handover with positive polarity (+0.99+).
+  Renderer renderer(rate);
+  auto& out = renderer.deck(0);
+  auto& in = renderer.deck(1);
+  const int totalSrc = 4 * rate;
+  out.left.assign(totalSrc, 0.f);
+  out.right.assign(totalSrc, 0.f);
+  in.left.resize(totalSrc);
+  in.right.resize(totalSrc);
+  for (int i = 0; i < totalSrc; ++i) {
+    const double t = double(i) / rate;
+    const float s = 0.25f * std::sin(2.0 * kPi * 110.0 * t)
+                  + 0.18f * std::sin(2.0 * kPi * 440.0 * t + 0.7)
+                  + 0.12f * std::sin(2.0 * kPi * 1320.0 * t + 1.3);
+    in.left[i] = in.right[i] = s;
+  }
+  out.knotTimes = {0.0, double(rate)};
+  out.knotPositions = {0.0, double(rate)};
+  out.stopAt = 1.0;
+  out.gain = {{0.0, 1.0}, {0.f, 0.f}};
+
+  const double stretchEndPos = double(rate) + double(rate) * 1.05;
+  in.knotTimes = {0.0, double(rate), 1.25 * rate, 2.5 * rate};
+  in.knotPositions = {double(rate), stretchEndPos, stretchEndPos + 0.25 * rate, stretchEndPos + 1.5 * rate};
+  in.runOn = true;
+  in.stopAt = 3.0;
+  in.gain = {{0.0, 3.0}, {1.f, 1.f}};
+
+  Vc108RackSettings config;
+  config.unified = true;
+  config.truePeakLimiter = true;
+  config.dryReleaseFrame = rate;
+  config.handoverFrame = int64_t(2.0 * rate);
+  assert(renderer.setVc108Rack(config));
+  renderer.prepare();
+  assert(in.transportMode == bitchord::loopmix::Deck::TransportMode::kStretch);
+
+  const auto pcm = render(renderer, int(2.5 * rate));
+  const int limLat = renderer.limiterLatencyFrames();
+  const int checkStart = int(1.5 * rate);
+  const int checkLen = int(0.4 * rate);
+  const int expectedSrc = int(std::llround(in.playbackPosition(checkStart)));
+  assert(in.dryReleased);
+  double dot = 0, ex = 0, ey = 0;
+  for (int i = 0; i < checkLen; ++i) {
+    const double a = pcm[checkStart + limLat + i];
+    const double b = in.left[expectedSrc + i];
+    dot += a * b;
+    ex += a * a;
+    ey += b * b;
+  }
+  const double corr = dot / (std::sqrt(ex * ey) + 1e-12);
+  std::printf("%d Hz dryRelease polarity corr=%.6f\n", rate, corr);
+  assert(corr > 0.99);
+}
+
 void transportSelection(int rate) {
   Renderer unity(rate);
   setStraightDeck(unity, 0, 3);
@@ -1928,6 +1986,7 @@ int main() {
   constexpr int rate = 48000;
   residual(rate);
   transportSelection(rate);
+  dryReleasePreservesPolarity(rate);
   acousticMetrics(rate);
   acousticLandingScopeAndAlignedSources(rate);
   automationAndRoll(rate);
