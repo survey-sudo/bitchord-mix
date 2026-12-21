@@ -656,22 +656,26 @@ object CraftFeatureExtractor {
 
     /** Beats inside the cut are evenly spaced: no interval strays more than 15 ms from the median. */
     private fun steadyBeats(beatsMs: List<Long>, from: Long, until: Long): Boolean {
-        // Same inside/gap/median computation without per-candidate list building.
+        // Same inside/gap/median computation without per-candidate list building; beatsMs is ascending
+        // (every producer and the bar scans above already rely on it), so the inside range is one slice.
         val lo = from - 10
         val hi = until + 10
-        var count = 0
-        for (b in beatsMs) if (b in lo..hi) count++
+        var a = 0
+        var b = beatsMs.size
+        while (a < b) {
+            val m = (a + b) ushr 1
+            if (beatsMs[m] < lo) a = m + 1 else b = m
+        }
+        val startIdx = a
+        b = beatsMs.size
+        while (a < b) {
+            val m = (a + b) ushr 1
+            if (beatsMs[m] <= hi) a = m + 1 else b = m
+        }
+        val count = a - startIdx
         if (count < 4) return false
         val gaps = LongArray(count - 1)
-        var prev = 0L
-        var seen = 0
-        var gi = 0
-        for (b in beatsMs) {
-            if (b !in lo..hi) continue
-            if (seen > 0) gaps[gi++] = b - prev
-            prev = b
-            seen++
-        }
+        for (i in startIdx + 1 until a) gaps[i - startIdx - 1] = beatsMs[i] - beatsMs[i - 1]
         val median = gaps.sortedArray()[gaps.size / 2]
         for (g in gaps) if (abs(g - median) > 15L) return false
         return true
