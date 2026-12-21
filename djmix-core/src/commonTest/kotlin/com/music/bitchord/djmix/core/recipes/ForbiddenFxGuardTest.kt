@@ -398,11 +398,11 @@ class ForbiddenFxGuardTest {
         assertNotNull(ForbiddenFxGuard.guardPlan(request, swap))
 
         // The played clock lands 85 ms past the drop, but the frozen strike event is on it.
-        val frozen = swap.copy(entryMs = 85, recipeParams = swap.recipeParams +
+        val frozen = swap.copy(frozenEntryMs = 85, recipeParams = swap.recipeParams +
             (com.music.bitchord.djmix.core.planner.MusicalEventAlignment.IN_SOURCE_MS to 8_000.0))
         assertEquals(8_000L, ForbiddenFxGuard.planLandingMs(request, frozen))
         assertNotNull(ForbiddenFxGuard.guardPlan(request, frozen))
-        val unfrozen = swap.copy(entryMs = 85)
+        val unfrozen = swap.copy(frozenEntryMs = 85)
         assertNull(ForbiddenFxGuard.guardPlan(request, unfrozen))
     }
 
