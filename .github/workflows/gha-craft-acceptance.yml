@@ -80,11 +80,14 @@ jobs:
           BIN="$PWD/djmix-analysis/build/install/djmix-analysis/bin/djmix-analysis"
           NATIVE="$PWD/djmix-analysis/build/host-native"
           printf 'ref\t%s\nsha\t%s\nhost\t%s\nnote\twav dir intentionally empty (no audio on Actions); craft2 MISSING_INPUT and craft1 real-track part blocked expected\n' "${{ github.ref_name }}" "${{ github.sha }}" "$(hostname)" > out/meta.tsv
+          # GHA run steps execute under `bash -e`: a bare `cmd; ec=$?` aborts
+          # the step on the acceptance script's expected exit 1 before the
+          # capture runs (run 50820957534). Capture via || instead.
+          ec=0
           python3 tools/craft-acceptance/craft_acceptance.py \
             --bin "$BIN" --native-lib "$NATIVE" --renderer "$PWD/out/renderer" \
             --real-data "$PWD/gate-data" --work "$PWD/out/work" --out "$PWD/out/report" \
-            --base-commit "${{ github.sha }}" --only craft1,craft2,craft3,craft5,craft6 > out/run.out 2> out/run.err
-          ec=$?
+            --base-commit "${{ github.sha }}" --only craft1,craft2,craft3,craft5,craft6 > out/run.out 2> out/run.err || ec=$?
           echo "$ec" > out/accept-exit.txt
           printf 'accept_exit\t%s\n' "$ec" >> out/meta.tsv
           tail -40 out/run.out
@@ -109,7 +112,7 @@ jobs:
       - name: Verdict
         if: always()
         run: |
-          test -f out/accept-exit.txt || { echo "acceptance did not run (build failed)"; exit 1; }
+          test -f out/accept-exit.txt || { echo "accept-exit.txt missing: acceptance step aborted before exit capture (see run.out/run.err artifact)"; exit 1; }
           ec=$(cat out/accept-exit.txt)
           echo "accept_exit=$ec (expected nonzero while craft1-real/craft2 are BLOCKED_NO_WAV; see report.json statuses)"
           test -f out/report/report.json
