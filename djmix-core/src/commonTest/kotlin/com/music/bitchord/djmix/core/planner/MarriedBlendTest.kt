@@ -198,6 +198,10 @@ class MarriedBlendTest {
         assertTrue(carry.isNotEmpty(), "vocal-masked PHRASE_LOOP_CARRY must be generated: " +
             candidates.mapNotNull { it.choreography?.craft?.move }.distinct())
         assertTrue(carry.all { assertNotNull(it.choreography?.craft).mask.vocalClash }, "carry rides the vocal mask")
+        // The looped outgoing voice is present during the tease: spans must show OUT as the
+        // sole singer there (and therefore both-singing, dip-eligible, during the carry).
+        val spans = assertNotNull(carry.first().choreography).vocalForeground
+        assertTrue(spans.any { it.deck == DeckTarget.OUT && it.startMs == 0L }, "looped OUT voice spans the tease: $spans")
         assertTrue(candidates.none { it.choreography?.craft?.move == CraftMove.CROSSING_FILTERS },
             "CROSSING_FILTERS_8 keeps its bothVocalSec gate")
     }
