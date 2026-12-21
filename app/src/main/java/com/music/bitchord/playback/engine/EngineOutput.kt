@@ -267,14 +267,17 @@ internal class EngineOutput(
                 ledger.newDevice()
                 preferred?.let { device -> it.setPreferredDevice(device) }
                 val bufferFrames = it.bufferSizeInFrames
-                val limit = if (bufferFrames > OutputBuffering.BLOCK_FRAMES) {
-                    OutputBuffering.maxStartFrames(minOf(ringFrames, bufferFrames))
-                } else {
-                    null
-                }
+                val limit = OutputBuffering.startThresholdFrames(ringFrames, bufferFrames).takeIf { frames -> frames > 0 }
                 val threshold = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    if (limit != null && it.startThresholdInFrames > limit) it.setStartThresholdInFrames(limit)
-                    it.startThresholdInFrames
+                    // Set the threshold explicitly even when the platform default is 0 (no threshold) or
+                    // smaller: the writer also primes before play(), but a platform threshold above our
+                    // priming target must not silently keep the track stopped.
+                    if (limit != null) {
+                        runCatching {
+                            if (it.startThresholdInFrames != limit) it.setStartThresholdInFrames(limit)
+                        }
+                    }
+                    runCatching { it.startThresholdInFrames }.getOrNull()
                 } else {
                     // Older tracks use the effective buffer size as their start threshold.
                     if (limit != null && bufferFrames > limit) it.setBufferSizeInFrames(limit)
@@ -316,8 +319,11 @@ internal class EngineOutput(
         var last = 0L
         var running = false
         // A device that has already taken data and was only paused restarts here. A fresh or
-        // rebuilt one starts after its first accepted write, so it never counts a startup underrun.
+        // rebuilt one is filled to its start threshold while stopped, then started, so it never
+        // begins playback with only the first block queued.
         var primed = false
+        var primeFrames = OutputBuffering.startThresholdFrames(ringFrames, device.bufferSizeInFrames)
+        var primeStartNs = 0L
         var gain = -1f
         var routedId = 0
         var dead = false
@@ -339,11 +345,23 @@ internal class EngineOutput(
             head = played
         }
         // Wait at most one block, and at most a quarter of the queued device audio
-        // (48 frames/ms). Transport and route changes can wake us sooner.
+        // (48 frames/ms). While priming a stopped device nothing is draining, so only yield briefly
+        // to the renderer rather than sleeping on frames the device is not consuming.
         fun waitForAudio() {
-            val ms = ((cursor - head) / (48 * 4)).coerceIn(1L, 10L)
+            val ms = if (!running && !primed) 1L else ((cursor - head) / (48 * 4)).coerceIn(1L, 10L)
             LockSupport.parkNanos(ms * 1_000_000L)
         }
+        fun startPlayback() {
+            device.play()
+            running = true
+            primed = true
+            primeStartNs = 0L
+        }
+        // Inactivity window while priming: progress restarts it, so a slow-but-working renderer still
+        // fills the threshold while a short or stalled one is started after the bounded wait.
+        fun primeTimedOut(): Boolean =
+            primeStartNs != 0L &&
+                System.nanoTime() - primeStartNs >= OutputBuffering.PRIME_FALLBACK_NS
         // One preallocated direct buffer for every non-blocking AudioTrack write on this thread.
         val writeDirect = ByteBuffer.allocateDirect(OutputBuffering.BLOCK_FRAMES * 8).order(ByteOrder.nativeOrder())
         val writeFloats = writeDirect.asFloatBuffer()
@@ -390,6 +408,8 @@ internal class EngineOutput(
                         last = 0
                         running = false
                         primed = false
+                        primeFrames = OutputBuffering.startThresholdFrames(ringFrames, device.bufferSizeInFrames)
+                        primeStartNs = 0L
                         gain = -1f
                         dead = false
                         routes++
@@ -400,6 +420,7 @@ internal class EngineOutput(
                 if (gain != volume) { gain = volume; device.setVolume(gain) }
                 if (!playing || noisyTripped.get()) {
                     if (running && !dead) { device.pause(); running = false }
+                    primeStartNs = 0L
                     writerParked = true
                     LockSupport.park()
                     writerParked = false
@@ -417,7 +438,12 @@ internal class EngineOutput(
                     }
                     workStartNs = System.nanoTime()
                     val n = NativeEngine.read(handle, cursor, block.samples)
-                    if (n == 0) { waitForAudio(); continue }
+                    if (n == 0) {
+                        // A short tape or stalled renderer that stops supplying blocks still starts
+                        // playback after the bounded wait instead of hanging forever.
+                        if (!running && !primed && playing && !noisyTripped.get() && primeTimedOut()) startPlayback()
+                        waitForAudio(); continue
+                    }
                     copyIntoRing(block.samples, capture, cursor * 2, n * 2)
                     block.reset(n)
                     // Normalization is applied per deck inside the engine and the native true-peak limiter
@@ -435,6 +461,7 @@ internal class EngineOutput(
                 if (!playing || noisyTripped.get()) {
                     if (processedBlock) hint?.reportWorkDuration(System.nanoTime() - workStartNs)
                     if (running && !dead) { device.pause(); running = false }
+                    primeStartNs = 0L
                     writerParked = true
                     LockSupport.park()
                     writerParked = false
@@ -457,12 +484,34 @@ internal class EngineOutput(
                 when {
                     sentBytes == AudioTrack.ERROR_DEAD_OBJECT -> dead = true
                     sentBytes < 0 -> error("AudioTrack.write: $sentBytes")
-                    sentBytes == 0 -> waitForAudio()
+                    sentBytes == 0 -> {
+                        // A stopped fresh track rejects data only when its buffer is full: start it.
+                        // Otherwise, if the renderer has stopped producing, the bounded wait releases play().
+                        if (!running && !primed && playing && !noisyTripped.get() &&
+                            (chunkFloats > 0 || primeTimedOut())) {
+                            startPlayback()
+                        } else {
+                            waitForAudio()
+                        }
+                    }
                     else -> {
                         if (sentBytes % 8 != 0) error("AudioTrack.write unaligned bytes: $sentBytes")
                         cursor += sentBytes / 8
-                        primed = true
-                        if (!running && playing && !noisyTripped.get()) { device.play(); running = true }
+                        if (!running && playing && !noisyTripped.get()) {
+                            if (primed) {
+                                device.play(); running = true
+                            } else {
+                                // Fill the stopped track to its start threshold before play(), so playback
+                                // begins with the full device-buffer headroom instead of the first block.
+                                val stalled = primeTimedOut()
+                                if (cursor - head >= primeFrames || stalled) {
+                                    startPlayback()
+                                } else {
+                                    // Progress is still being made: (re)start the inactivity window.
+                                    primeStartNs = System.nanoTime()
+                                }
+                            }
+                        }
                     }
                 }
                 if (processedBlock) hint?.reportWorkDuration(workElapsedNs)

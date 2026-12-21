@@ -26,6 +26,25 @@ internal object OutputBuffering {
      * before it can fill the last partial block of space. Never require that block to restart playback. */
     fun maxStartFrames(ringFrames: Int): Int = (ringFrames - BLOCK_FRAMES).coerceAtLeast(1)
 
+    /**
+     * Frames to queue in a fresh or rebuilt AudioTrack before calling play(): the start threshold, capped to
+     * the track's actual buffer. The writer primes the stopped track up to this many frames itself rather than
+     * relying on the platform's start-threshold handling, which is not applied when a flushed track restarts
+     * from the paused state.
+     */
+    fun startThresholdFrames(ringFrames: Int, bufferFrames: Int): Int {
+        if (bufferFrames <= 0) return 0
+        if (bufferFrames <= BLOCK_FRAMES) return bufferFrames
+        return maxStartFrames(minOf(ringFrames.coerceAtLeast(1), bufferFrames)).coerceIn(1, bufferFrames)
+    }
+
+    /** Upper bound on waiting for the renderer to fill [startThresholdFrames] before playing anyway, so a
+     *  short tape or a stalled producer still starts instead of hanging. */
+    const val PRIME_TIMEOUT_MS = 250L
+
+    /** Real-time budget for priming a fresh or rebuilt track before starting playback with less than its threshold. */
+    const val PRIME_FALLBACK_NS = PRIME_TIMEOUT_MS * 1_000_000L
+
     /** Post-DSP samples kept for a route rewrite: everything queued but not yet heard, which is at most one ring. */
     fun retainedFloats(ringFrames: Int): Int = ringFrames * 2
 

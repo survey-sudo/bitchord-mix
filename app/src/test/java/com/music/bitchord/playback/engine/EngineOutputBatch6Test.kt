@@ -83,6 +83,19 @@ class EngineOutputBatch6Test {
         assertEquals(24_000 * 8, negativeBt.bufferBytes)
     }
 
+    @Test fun startThresholdReservesOneBlockAndNeverExceedsTheTrackBuffer() {
+        // Full ring buffer: queue all but one render block before calling play().
+        assertEquals(23_520, OutputBuffering.startThresholdFrames(24_000, 24_000))
+        // A device buffer larger than the ring (the fake speaker in tests) still uses the ring threshold.
+        assertEquals(23_520, OutputBuffering.startThresholdFrames(24_000, 48_000))
+        // A platform-clamped smaller buffer (M6 Pro 4,104 frames) reserves one block inside it.
+        assertEquals(3_624, OutputBuffering.startThresholdFrames(24_000, 4_104))
+        // Tiny or missing buffers fall back to the whole buffer / disabled threshold.
+        assertEquals(480, OutputBuffering.startThresholdFrames(24_000, 480))
+        assertEquals(0, OutputBuffering.startThresholdFrames(24_000, 0))
+        assertEquals(250L, OutputBuffering.PRIME_TIMEOUT_MS)
+    }
+
     @Test fun adpfTargetIs1Point5MsAndFallsBackSafely() {
         assertEquals(1_500_000L, AdpfHintSession.TARGET_WORK_DURATION_NS)
 

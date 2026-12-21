@@ -372,7 +372,11 @@ def parse_tabular_tracks(text, app_pids):
             i += 1
             while i < len(lines):
                 row = lines[i]
-                if not row.strip() or row.lstrip().startswith(("Tracks ", "Output ", "Effect ", "Global ", "Audio ", "Standby")):
+                if not row.strip() or row.lstrip().startswith(("Tracks ", "Output ", "Effect ", "Global ", "Audio ", "Standby", "Local log:")):
+                    break
+                # The "Local log:" table reuses the track columns but its rows are timestamped
+                # add/remove history, not live tracks.
+                if re.match(r"^\d{1,2}-\d{1,2}\s+\d{2}:\d{2}:\d{2}", row.lstrip()):
                     break
                 toks = row.split()
                 if len(toks) < 6:
@@ -444,7 +448,8 @@ def parse_flinger(path, pid_path):
             if mode not in current["performance_modes"]:
                 current["performance_modes"].append(mode)
 
-    all_tracks = tracks + kv_tracks
+    # Prefer the tabular parser when it found tracks; only fall back to key-value Track blocks on older dumps.
+    all_tracks = tracks if tracks else kv_tracks
     app_tracks = [t for t in all_tracks if t.get("is_app") or PKG in t.get("client", "")]
     selected = app_tracks if app_tracks else all_tracks
 
