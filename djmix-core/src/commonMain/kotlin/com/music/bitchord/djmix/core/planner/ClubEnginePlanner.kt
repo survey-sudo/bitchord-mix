@@ -2551,9 +2551,9 @@ private fun cleanPhraseSlice(track: TrackAnalysisV3, slice: QuantizedLoopSlice):
 }
 
 /**
- * An outro A-loop is legal only as whole bars starting on a phrase start. AutoOutroExtender already
- * builds quantized downbeat slices; this also checks the craft phrase grid when available so a
- * mid-phrase or partial-bar loop is never treated as a valid extension.
+ * An outro A-loop is legal only as whole bars starting on a phrase start. AutoOutroExtender's
+ * cleanPhraseSlice already enforces phraseWorthyStart; this guards the whole-bar requirement so a
+ * partial-bar slice is never treated as a valid extension.
  */
 private fun validOutroLoop(track: TrackAnalysisV3, slice: QuantizedLoopSlice): Boolean {
     val beatsPerBar = track.beatsPerBar.coerceIn(2, 12)

@@ -443,8 +443,8 @@ class ForbiddenFxGuardTest {
         // 90 s track with the exit floor pinned at 70 s (~19 s natural runway). The clean outro has a
         // valid whole-bar phrase-start loop slice, so the A-loop extension is the good form and the
         // 16-bar phrase blend must stay uncapped instead of being clamped to 8 bars.
-        val shortRunway = track("short", bpm = 120.0, durationMs = 90_000)
-        val request = PlannerRequest(1, shortRunway, track("in", bpm = 124.0),
+        val shortRunway = track("short", bpm = 120.0, durationMs = 90_000).copy(beatsPerBar = 4)
+        val request = PlannerRequest(1, shortRunway, track("in", bpm = 124.0).copy(beatsPerBar = 4),
             djLevel = DjLevel.FESTIVAL, positionMs = 0, minExitMs = 70_000, preferNoStemVariant = true)
         val blends = ClubEnginePlanner.generateCandidates(request, BuiltInRecipeCatalog.entries).candidates
             .filter { it.choreography?.technique == DjTechnique.PHRASE_BLEND && it.choreography?.craft == null }
@@ -459,8 +459,8 @@ class ForbiddenFxGuardTest {
         // Same short runway, but the outro window is sung, so no valid whole-bar phrase-start loop
         // exists. A 16-bar blend would have to fake a loop; the placement must clamp to 8 bars.
         val sungOutro = track("short-sung", bpm = 120.0, durationMs = 90_000,
-            vocal = { ms -> if (ms in 60_000L..90_000L) .70f else 0f })
-        val request = PlannerRequest(1, sungOutro, track("in", bpm = 124.0),
+            vocal = { ms -> if (ms in 60_000L..90_000L) .70f else 0f }).copy(beatsPerBar = 4)
+        val request = PlannerRequest(1, sungOutro, track("in", bpm = 124.0).copy(beatsPerBar = 4),
             djLevel = DjLevel.FESTIVAL, positionMs = 0, minExitMs = 70_000, preferNoStemVariant = true)
         val blends = ClubEnginePlanner.generateCandidates(request, BuiltInRecipeCatalog.entries).candidates
             .filter { it.choreography?.technique == DjTechnique.PHRASE_BLEND && it.choreography?.craft == null }
