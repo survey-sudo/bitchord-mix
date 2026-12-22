@@ -23,6 +23,23 @@ class BassContinuityTest {
     private fun request(out: TrackAnalysisV3, inn: TrackAnalysisV3) =
         PlannerRequest(4, out, inn, djLevel = DjLevel.CLUB, positionMs = 0)
 
+    // Craft tease shape (the real-pair geometry): both dry gains are 1.0 until the strike
+    // at mix 12 s, so centre decisions read source sub + low exchange alone.
+    private fun craftPlan() = plan().copy(
+        choreography = Vc108Choreography(DjTechnique.PHRASE_BLEND, beatMatched = true,
+            craft = CraftBlend(CraftMove.MARRIED, 8, 8)))
+
+    // Loop-carry shape: OUT loops source beats 240..255 (mix 0..8 s repeating) under a
+    // PHRASE_LOOP_CARRY HPF (420 Hz, ~28 dB sub thinning). With [withLoop] off the same
+    // sources/choreography render the thinning as modelled.
+    private fun loopCarryPlan(withLoop: Boolean = true) = plan().copy(
+        recipeParams = plan().recipeParams + ("incomingHoldSec" to 1.0),
+        choreography = Vc108Choreography(DjTechnique.PHRASE_BLEND, beatMatched = true,
+            craft = CraftBlend(CraftMove.PHRASE_LOOP_CARRY, 8, 4),
+            outgoingLoopStartSec = if (withLoop) 120.0 else null,
+            outgoingLoopEndSec = if (withLoop) 128.0 else null,
+            outgoingLoopReleaseMixSec = if (withLoop) 20.0 else null))
+
     private fun withEdge(technique: DjTechnique, edgeMs: Long) = plan(technique).copy(
         choreography = Vc108Choreography(technique, beatMatched = true, bassSwap = true,
             bassEdges = listOf(LinkedBassEdge(edgeMs, DeckTarget.IN))))
@@ -136,6 +153,89 @@ class BassContinuityTest {
         val stamps = BassContinuity.skirtStamps(
             request(out, inn), plan(DjTechnique.SPLIT_MID_SWEEP), 6.0)
         assertFalse(stamps.second)
+    }
+
+    // Full-window: OUT pockets at mix 5-7 s (source beats 250-254) while IN carries sub
+    // through the whole [centre, strike] window, so the latest onset centre fires.
+    @Test fun fullWindowAcceptsCentreWhenIncomingCarriesThroughWindow() {
+        val out = track("a") { if (it in 250..254) -34f else -18f }
+        val inn = track("b") { -16f }
+        val centre = BassContinuity.chooseExchangeCentreSec(request(out, inn), craftPlan(), 12.0)
+        assertNotNull(centre)
+        assertTrue(centre <= 5.5, "centre=$centre")
+    }
+
+    // Full-window (pair-09 shape): IN is material for 2 beats after the candidate centre
+    // but pockets later in the window (mix 9-11 s, source beats 18-22) while OUT still
+    // carries sub there, so every candidate at/before the onset regresses and the rule
+    // abstains instead of retiring OUT low into the pocket.
+    @Test fun fullWindowRejectsCentreWhenIncomingPocketsLaterInWindow() {
+        val out = track("a") { if (it in 250..254) -34f else -18f }
+        val inn = track("b") { if (it in 18..22) -40f else -16f }
+        val centre = BassContinuity.chooseExchangeCentreSec(request(out, inn), craftPlan(), 12.0)
+        assertNull(centre)
+    }
+
+    // Full-window (pair-00 shape): OUT pockets early (mix 4-6 s, source beats 248-252)
+    // but IN pockets late in the window just before the strike (mix 10-11.5 s, source
+    // beats 20-23), so no earlier centre is accepted and the strike is kept.
+    @Test fun fullWindowRejectsCentreWhenIncomingPocketsBeforeStrike() {
+        val out = track("a") { if (it in 248..252) -34f else -18f }
+        val inn = track("b") { if (it in 20..23) -40f else -16f }
+        val centre = BassContinuity.chooseExchangeCentreSec(request(out, inn), craftPlan(), 12.0)
+        assertNull(centre)
+    }
+
+    // Full-window: an IN pocket before the onset trough (mix 5-7 s) does not block the
+    // latest feasible centre at the trough onset (mix 8 s, source beats 256-260), since
+    // OUT still owns sub across the pocket under both envelopes.
+    @Test fun fullWindowAcceptsLatestCentreAfterIncomingPocket() {
+        val out = track("a") { if (it in 256..260) -34f else -18f }
+        val inn = track("b") { if (it in 10..14) -40f else -16f }
+        val centre = BassContinuity.chooseExchangeCentreSec(request(out, inn), craftPlan(), 12.0)
+        assertNotNull(centre)
+        assertTrue(centre in 7.9..8.1, "centre=$centre")
+    }
+
+    // Loop-carry (pair-00 shape): OUT pockets inside the loop (source beats 252-255,
+    // rendered at mix 6-8 s) so an onset fires, and the modelled 420 Hz HPF thinning
+    // makes the thinned envelope pass even where IN pockets late (mix 10-11.5 s).
+    // The render does not apply that thinning to the looped sub, so the zero-thinning
+    // full-window clause rejects every earlier centre and the strike is kept.
+    @Test fun loopCarryRejectsCentreOnZeroThinningRegression() {
+        val out = track("a") { if (it in 252..255) -34f else -18f }
+        val inn = track("b") { if (it in 20..23) -40f else -16f }
+        val centre = BassContinuity.chooseExchangeCentreSec(request(out, inn), loopCarryPlan(), 12.0)
+        assertNull(centre)
+    }
+
+    // Same loop sources without the loop fields: the clause is inactive and the
+    // thinned full-window check passes, so the latest onset centre fires exactly
+    // as in the loop-accept case when IN carries through the window.
+    @Test fun loopCarryThinningCreditAcceptedWithoutLoop() {
+        val out = track("a") { if (it in 252..255) -34f else -18f }
+        val inn = track("b") { -16f }
+        val centre = BassContinuity.chooseExchangeCentreSec(request(out, inn), loopCarryPlan(withLoop = false), 12.0)
+        assertNotNull(centre)
+        assertTrue(centre in 5.9..6.1, "centre=$centre")
+    }
+
+    // Loop-carry holds when IN also carries sub with zero thinning credit: the
+    // latest onset centre fires at the rendered loop positions.
+    @Test fun loopCarryAcceptsCentreWhenIncomingCarriesUnthinned() {
+        val out = track("a") { if (it in 252..255) -34f else -18f }
+        val inn = track("b") { -16f }
+        val centre = BassContinuity.chooseExchangeCentreSec(request(out, inn), loopCarryPlan(), 12.0)
+        assertNotNull(centre)
+        assertTrue(centre in 5.9..6.1, "centre=$centre")
+    }
+
+    // No sustained predicted deficit under the strike baseline: no earlier centre fires.
+    @Test fun noCentreWhenBothSourcesSteady() {
+        val out = track("a") { -18f }
+        val inn = track("b") { -16f }
+        val centre = BassContinuity.chooseExchangeCentreSec(request(out, inn), craftPlan(), 12.0)
+        assertNull(centre)
     }
 
     // INSTRUMENTAL_BED keeps ownership intact until the strike (no HPF thinning, no breath

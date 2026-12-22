@@ -28,6 +28,12 @@ internal object BassContinuity {
     const val OWNER_GAP_DB = 12.0
     const val EXCHANGE_WIDTH_BEATS = 0.5
 
+    /** Max predicted regression vs the strike baseline anywhere in the full [centre, strike] window. */
+    const val FULL_WINDOW_MAX_REGRESSION_DB = 3.0
+
+    /** Min predicted lift of the worst in-window deficit for an earlier centre to fire. */
+    const val FULL_WINDOW_MIN_LIFT_DB = 0.5
+
     /**
      * Hard cap on every geometry-driven sampling loop, independent of a plan's authored
      * overlap: a corrupted/huge overlap widens the step instead of hanging or OOMing.
@@ -55,7 +61,7 @@ internal object BassContinuity {
     private fun laneAudible(
         request: PlannerRequest, plan: TransitionPlanV1, curves: ClubEngineCurves,
         lanes: ClubEngineCurves.CompiledLanes, deck: DeckTarget, tSec: Double,
-        includeLowLane: Boolean,
+        includeLowLane: Boolean, includeFilterThinning: Boolean = true,
     ): Double? {
         val tMs = tSec * 1000
         val track = if (deck == DeckTarget.OUT) request.outTrack else request.inTrack
@@ -63,16 +69,20 @@ internal object BassContinuity {
         val lowGain = if (!includeLowLane) 1.0 else lanes.lowGain(deck, tSec)
         val trim = if (deck == DeckTarget.OUT) 0.0
             else (plan.choreography?.deckBAutoTrimDb ?: 0f).toDouble()
-        val sourceMs = if (deck == DeckTarget.OUT) plan.outgoingAt(tMs) else plan.incomingAt(tMs)
+        // Rendered source positions: under an outgoing loop-carry the render wraps the
+        // loop, so the unwrapped position would read bars that never play.
+        val sourceMs = if (deck == DeckTarget.OUT) plan.outgoingRhythmAt(tMs) else plan.incomingAt(tMs)
         return audible(track, sourceMs, dryGain * lowGain, trim,
-            filterAttenDb(plan, curves, lanes, deck, tSec))
+            if (includeFilterThinning) filterAttenDb(plan, curves, lanes, deck, tSec) else 0.0)
     }
 
     /** Pre-LR4 audible sub of one deck at mix [tSec]: source sub, fader, trim, filter thinning. */
     private fun preLaneAudible(
         request: PlannerRequest, plan: TransitionPlanV1, curves: ClubEngineCurves,
         lanes: ClubEngineCurves.CompiledLanes, deck: DeckTarget, tSec: Double,
-    ): Double? = laneAudible(request, plan, curves, lanes, deck, tSec, includeLowLane = false)
+        includeFilterThinning: Boolean = true,
+    ): Double? = laneAudible(request, plan, curves, lanes, deck, tSec,
+        includeLowLane = false, includeFilterThinning = includeFilterThinning)
 
     /** Sub attenuation from the deck's thinning filter lane (HPF, or the native SPLIT_MID sweep). */
     private fun filterAttenDb(
@@ -146,7 +156,9 @@ internal object BassContinuity {
      * Latest strike-anchored beat centre at/before the first sustained (>= 1 beat, > 12 dB below
      * the series median) predicted ownership deficit whose incoming deck is sustained-material:
      * every sample for two beats after the centre audible and within 12 dB of the outgoing mean
-     * before it. Null keeps the strike: no deficit, or no feasible earlier centre.
+     * before it, and the full [centre, strike] window lifts the worst in-window deficit without
+     * regressing anywhere below the strike baseline ([fullWindowCompliant]). Null keeps the
+     * strike: no deficit, or no feasible earlier centre.
      */
     fun chooseExchangeCentreSec(
         request: PlannerRequest, plan: TransitionPlanV1, strikeSec: Double,
@@ -161,6 +173,8 @@ internal object BassContinuity {
         val stepSec = beatSec / 2
         val holdSec = plan.recipeParams["incomingHoldSec"] ?: curves.hold
         val earliest = max(holdSec, plan.approachMs / 1000.0) + widthSec / 2
+        val releaseSec = plan.overlapDurationMs / 1000.0
+        if (!releaseSec.isFinite() || releaseSec <= 0.0) return null
         val series = ownershipSeries(request, plan, curves, lanes, strikeSec, widthSec, stepSec)
         if (series.size < 4) return null
         val sorted = series.map { it.second }.sorted()
@@ -182,7 +196,8 @@ internal object BassContinuity {
             val centre = strikeSec - k * beatSec
             if (centre > onsetSec) { k++; continue }
             if (centre < earliest - 1e-9) return null
-            if (material(request, plan, curves, lanes, centre, beatSec)) return centre
+            if (material(request, plan, curves, lanes, centre, beatSec) &&
+                fullWindowCompliant(request, plan, curves, lanes, centre, strikeSec, widthSec, stepSec)) return centre
             k++
         }
         return null
@@ -199,6 +214,66 @@ internal object BassContinuity {
         val preMean = meanDb(pre) ?: return true
         if (preMean <= AUDIBLE_FLOOR_DB) return true
         return post.all { it >= preMean - OWNER_GAP_DB }
+    }
+
+    /**
+     * Full-window [centre, strike] acceptance check: the candidate exchange is compared
+     * against the strike baseline at every sampled time in the window, modeling both
+     * decks' fader, trim, filter thinning and source sub (the same predicted-audible
+     * model as [ownershipSeries]). Accepted only when (1) the candidate lifts the worst
+     * predicted deficit inside the window by at least [FULL_WINDOW_MIN_LIFT_DB] and
+     * (2) it never falls more than [FULL_WINDOW_MAX_REGRESSION_DB] below the strike
+     * envelope anywhere in the window — so OUT low is never retired into an IN pocket
+     * beyond the 2-beat materiality horizon. Samples with no sub evidence on either
+     * deck are skipped (as in [ownershipSeries]); NaN evidence fails closed.
+     *
+     * Under an outgoing loop-carry the rendered deck takes the legacy bridge path,
+     * which stamps no high-pass envelope for the carry deck, so the modelled deck-HPF
+     * thinning is not applied to the looped sub in the render. Thinning credit is
+     * therefore not certifiable there: the candidate must additionally hold the whole
+     * window with zero thinning applied, at the same regression bound.
+     */
+    private fun fullWindowCompliant(
+        request: PlannerRequest, plan: TransitionPlanV1, curves: ClubEngineCurves,
+        lanes: ClubEngineCurves.CompiledLanes, centreSec: Double, strikeSec: Double,
+        widthSec: Double, stepSec: Double,
+    ): Boolean {
+        if (centreSec >= strikeSec || !centreSec.isFinite() || !strikeSec.isFinite()) return false
+        val releaseSec = plan.overlapDurationMs / 1000.0
+        if (centreSec < 0.0 || strikeSec > releaseSec) return false
+        val loopCarried = plan.choreography?.let { move ->
+            val start = move.outgoingLoopStartSec
+            val end = move.outgoingLoopEndSec
+            start != null && end != null && end > start
+        } ?: false
+        var windowMinCandidate = Double.POSITIVE_INFINITY
+        var windowMinStrike = Double.POSITIVE_INFINITY
+        var compared = 0
+        for (t in boundedTimes(0.0, releaseSec, stepSec)) {
+            if (t < centreSec || t > strikeSec) continue
+            val outDb = preLaneAudible(request, plan, curves, lanes, DeckTarget.OUT, t)
+            val inDb = preLaneAudible(request, plan, curves, lanes, DeckTarget.IN, t)
+            val candidate = totalSubDb(outDb, inDb, t, centreSec, widthSec) ?: continue
+            val baseline = totalSubDb(outDb, inDb, t, strikeSec, widthSec) ?: continue
+            if (candidate.isNaN() || baseline.isNaN()) return false
+            compared++
+            if (loopCarried) {
+                val rawOut = preLaneAudible(request, plan, curves, lanes, DeckTarget.OUT, t,
+                    includeFilterThinning = false)
+                val rawIn = preLaneAudible(request, plan, curves, lanes, DeckTarget.IN, t,
+                    includeFilterThinning = false)
+                val rawCandidate = totalSubDb(rawOut, rawIn, t, centreSec, widthSec)
+                val rawBaseline = totalSubDb(rawOut, rawIn, t, strikeSec, widthSec)
+                if (rawCandidate != null && rawBaseline != null &&
+                    (rawCandidate.isNaN() || rawBaseline.isNaN() ||
+                        rawCandidate < rawBaseline - FULL_WINDOW_MAX_REGRESSION_DB)) return false
+            }
+            if (candidate < baseline - FULL_WINDOW_MAX_REGRESSION_DB) return false
+            windowMinCandidate = minOf(windowMinCandidate, candidate)
+            windowMinStrike = minOf(windowMinStrike, baseline)
+        }
+        if (compared == 0) return false
+        return windowMinCandidate >= windowMinStrike + FULL_WINDOW_MIN_LIFT_DB
     }
 
     /**
