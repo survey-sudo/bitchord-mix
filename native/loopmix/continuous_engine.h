@@ -73,9 +73,12 @@ class TapeSource {
   /**
    * Ask the kernel to readahead [fromFrame, fromFrame + framesAhead) of the mmap
    * (MADV_WILLNEED), rate-limited to one window per half-window of playback.
-   * Called from the render thread ahead of the read position so a first touch
-   * (or a page evicted under memory pressure) faults on resident pages instead
-   * of blocking the audio callback on UFS I/O. No-op for owned tapes.
+   * CONTROL/WORKER THREADS ONLY — never call from the audio render thread:
+   * madvise takes mmap_lock and issues readahead synchronously, which can
+   * stall produce() under mmap/munmap contention. Callers off the audio
+   * thread queue windows ahead of the read position (open, script prepare,
+   * deck loads, ContinuousEngine::collectRetired rolling) so a first touch
+   * faults on resident pages. No-op for owned tapes.
    */
   void prefetch(int64_t fromFrame, int64_t framesAhead) const;
 
@@ -93,7 +96,10 @@ class TapeSource {
   std::vector<float> owned_;
   const int64_t* sharedDecoded_ = nullptr;
   const int64_t* sharedTotal_ = nullptr;
-  mutable std::atomic<int64_t> nextPrefetchFrame_{0};
+  // Last prefetch window [prefetchFrom_, prefetchUpTo_) issued by prefetch();
+  // relaxed atomics (control/worker threads only, races at worst duplicate a
+  // madvise). Reset on close().
+  mutable std::atomic<int64_t> prefetchFrom_{0}, prefetchUpTo_{0};
 };
 
 /** Exact observed terminal state emitted by ContinuousEngine at HANDOVER. */
@@ -322,6 +328,7 @@ class ContinuousEngine {
     std::shared_ptr<TapeSource> tape;
     std::shared_ptr<PreparedScript> script;
     int readers = 1;  // render-thread only, never a shared_ptr on that thread
+    int64_t controlStartFrame = -1;  // control-thread only: frame this tape was loaded to start at
   };
   struct DeckSlot {
     TapeSource* tape = nullptr;
@@ -341,7 +348,8 @@ class ContinuousEngine {
   void release(Resource* resource);
   void clearDeck(DeckSlot& deck);
   void applyCommands();
-  Resource* retain(std::shared_ptr<TapeSource> tape, std::shared_ptr<PreparedScript> script = {});
+  Resource* retain(std::shared_ptr<TapeSource> tape, std::shared_ptr<PreparedScript> script = {},
+                   int64_t controlStartFrame = -1);
   struct Command {
     enum Kind { ACTIVE, NEXT, ARM, WITHDRAW, MOVE, SEEK_ACTIVE, FALLBACK } kind = ACTIVE;
     Resource* resource = nullptr;
@@ -370,6 +378,9 @@ class ContinuousEngine {
   bool starvedReported_ = false;
   std::atomic<int64_t> bufferedSilence_{0};
   std::atomic<int64_t> publishedFrame_{0}, publishedSource_{0};
+  // Active deck's tape, published by the render thread each block so the
+  // control thread can roll readahead (collectRetired) without reading decks_.
+  std::atomic<const TapeSource*> publishedActiveTape_{nullptr};
   std::atomic<bool> publishedFinished_{false};
   // [LiveMix] under a sequence lock: odd while the single writer (render thread, or the control
   // thread while render is stopped) rewrites it.
