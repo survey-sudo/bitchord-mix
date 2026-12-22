@@ -657,6 +657,197 @@ def wrap_click_metrics(mono: np.ndarray, sr: int, wrap_times_sec: Sequence[float
     }
 
 
+def wrap_splice_discontinuity_metrics(
+        signal: np.ndarray,
+        sr: int,
+        wrap_times_sec: Sequence[float],
+        straight_ref: Optional[np.ndarray] = None,
+        reference_transitions: Optional[Sequence[Any]] = None,
+        reference_pairs: Optional[Sequence[Any]] = None,
+        threshold: float = 0.08,
+        comparison_eps: float = 1e-9) -> Dict[str, Any]:
+    """Exact-wrap splice-discontinuity residual against a straight-continuation reference.
+
+    A loop splice directly corrupts only the single transition into the exact
+    wrap destination frame ``c``: ``T_obs = x[c] - x[c-1]`` (mono, or per
+    channel with the same 0.08 threshold).  Subtracting the defect-free natural
+    continuation transition ``T_ref`` gives the unbiased injected/defect step
+    ``delta = T_obs - T_ref``.  Natural source derivative, kick transients and
+    incoming B transients are present in both and cancel; natural content
+    elsewhere in a multi-millisecond window is never sampled.  ``pass`` is
+    ``max_k |delta_k| < threshold`` (threshold unchanged at 0.08; a tiny
+    comparison guard keeps an exact gate-scale +0.08 step failing despite
+    float cancellation noise).
+
+    ``T_ref`` can be supplied as:
+      * ``straight_ref``: a reference waveform aligned to the same frames
+        (isolated outgoing deck straight continuation, or mixed A+B through
+        master), from which ``ref[c] - ref[c-1]`` is taken;
+      * ``reference_transitions``: one scalar (or one per-channel sequence)
+        per wrap in wrap-time order;
+      * ``reference_pairs``: one ``(prev, curr)`` pair per wrap, giving
+        ``curr - prev``.
+    Missing references, non-finite transitions, or out-of-range wraps never
+    pass: the result is marked fail-closed/inconclusive instead of falling back
+    to a window maximum or lowering the threshold.
+    """
+    x = np.asarray(signal, dtype=np.float64)
+    if x.ndim == 1:
+        x2 = x[:, None]
+    elif x.ndim == 2:
+        x2 = x
+    else:
+        raise ValueError("wrap_splice_discontinuity_metrics expects mono or (frames, channels)")
+    n, n_ch = x2.shape
+    if n < 2 or n_ch <= 0:
+        return {
+            "wrap_count": 0,
+            "threshold": float(threshold),
+            "max_abs_residual": 0.0,
+            "pass": False,
+            "reference_available": False,
+            "inconclusive": True,
+            "reasons": ["empty_signal"],
+            "wraps": [],
+        }
+
+    ref2: Optional[np.ndarray] = None
+    if straight_ref is not None:
+        r = np.asarray(straight_ref, dtype=np.float64)
+        if r.ndim == 1:
+            if r.shape[0] != n:
+                return {
+                    "wrap_count": 0,
+                    "threshold": float(threshold),
+                    "max_abs_residual": None,
+                    "pass": False,
+                    "reference_available": False,
+                    "inconclusive": True,
+                    "reasons": ["straight_ref_length_mismatch"],
+                    "wraps": [],
+                }
+            ref2 = np.broadcast_to(r[:, None], x2.shape)
+        elif r.ndim == 2 and r.shape == x2.shape:
+            ref2 = r
+        else:
+            return {
+                "wrap_count": 0,
+                "threshold": float(threshold),
+                "max_abs_residual": None,
+                "pass": False,
+                "reference_available": False,
+                "inconclusive": True,
+                "reasons": ["straight_ref_shape_mismatch"],
+                "wraps": [],
+            }
+
+    ref_trans = list(reference_transitions) if reference_transitions is not None else None
+    ref_pairs = list(reference_pairs) if reference_pairs is not None else None
+    if ref_trans is not None and ref_pairs is not None:
+        return {
+            "wrap_count": 0,
+            "threshold": float(threshold),
+            "max_abs_residual": None,
+            "pass": False,
+            "reference_available": False,
+            "inconclusive": True,
+            "reasons": ["ambiguous_reference"],
+            "wraps": [],
+        }
+    has_ref = ref2 is not None or ref_trans is not None or ref_pairs is not None
+    if has_ref and ref_trans is not None and len(ref_trans) != len(wrap_times_sec):
+        has_ref = False
+        len_mismatch = True
+    elif has_ref and ref_pairs is not None and len(ref_pairs) != len(wrap_times_sec):
+        has_ref = False
+        len_mismatch = True
+    else:
+        len_mismatch = False
+
+    limit = float(threshold) - max(0.0, float(comparison_eps))
+    wraps_out: List[Dict[str, Any]] = []
+    worst: Optional[float] = None
+    reasons: List[str] = []
+    inconclusive_reasons: List[str] = []
+    if len_mismatch:
+        inconclusive_reasons.append("reference_count_mismatch")
+    ref_valid = bool(has_ref and not len_mismatch)
+    for idx, t in enumerate(wrap_times_sec):
+        c = int(round(float(t) * sr))
+        if c < 1 or c >= n:
+            inconclusive_reasons.append(f"wrap_out_of_range:{idx}")
+            ref_valid = False
+            continue
+        obs = x2[c] - x2[c - 1]
+        if not has_ref:
+            ref_val: Optional[np.ndarray] = None
+        elif ref_trans is not None:
+            item = ref_trans[idx]
+            arr = np.asarray(item, dtype=np.float64)
+            if arr.ndim == 0:
+                ref_val = np.full(n_ch, float(arr))
+            else:
+                ref_val = arr if arr.shape == (n_ch,) else None
+        elif ref_pairs is not None:
+            item = ref_pairs[idx]
+            arr = np.asarray(item, dtype=np.float64)
+            if arr.shape == (2,):
+                ref_val = np.full(n_ch, float(arr[1] - arr[0]))
+            elif arr.shape == (2, n_ch):
+                ref_val = arr[1] - arr[0]
+            else:
+                ref_val = None
+        else:
+            assert ref2 is not None
+            ref_val = ref2[c] - ref2[c - 1]
+        if ref_val is None or not np.all(np.isfinite(ref_val)) or not np.all(np.isfinite(obs)):
+            inconclusive_reasons.append(f"invalid_reference_or_signal:{idx}")
+            ref_valid = False
+            wraps_out.append({
+                "time_sec": round(float(t), 6),
+                "frame": c,
+                "observed_transition": float(obs[0]) if n_ch == 1 else [float(v) for v in obs],
+                "reference_transition": None,
+                "residual": None,
+                "residual_abs": None,
+                "pass": False,
+            })
+            continue
+        residual = obs - ref_val
+        abs_res = np.abs(residual)
+        res_max = float(abs_res.max()) if abs_res.size else 0.0
+        wrapped_pass = bool(res_max < limit)
+        if not wrapped_pass:
+            reasons.append(f"residual_ge_{threshold:g}:{idx}")
+        if worst is None or res_max > worst:
+            worst = res_max
+        wraps_out.append({
+            "time_sec": round(float(t), 6),
+            "frame": c,
+            "observed_transition": float(obs[0]) if n_ch == 1 else [float(v) for v in obs],
+            "reference_transition": float(ref_val[0]) if n_ch == 1 else [float(v) for v in ref_val],
+            "residual": float(residual[0]) if n_ch == 1 else [float(v) for v in residual],
+            "residual_abs": res_max,
+            "pass": wrapped_pass,
+        })
+    if not has_ref:
+        inconclusive_reasons.append("seam_reference_unavailable")
+    reference_available = bool(ref_valid and worst is not None)
+    all_reasons = inconclusive_reasons + reasons
+    inconclusive = bool(inconclusive_reasons or not reference_available or worst is None)
+    all_pass = bool(wraps_out and reference_available and not inconclusive and not reasons and worst < limit)
+    return {
+        "wrap_count": len(wraps_out),
+        "threshold": float(threshold),
+        "max_abs_residual": float(worst) if worst is not None else None,
+        "pass": all_pass,
+        "reference_available": reference_available,
+        "inconclusive": inconclusive,
+        "reasons": all_reasons,
+        "wraps": wraps_out,
+    }
+
+
 def deck_gain_db(mono: np.ndarray, src_a: np.ndarray, src_b: np.ndarray,
                  geometry: Optional[Dict[str, Any]], sr: int, t0: float, t1: float,
                  max_lag_ms: float = 6.0) -> Optional[Dict[str, float]]:
