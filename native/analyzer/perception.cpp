@@ -12,6 +12,12 @@
 #include "analysis_fft.h"
 #include "k_weighting.h"
 
+#if defined(__ARM_NEON__) || defined(__ARM_NEON)
+#include <arm_neon.h>
+#elif defined(__SSE__)
+#include <emmintrin.h>
+#endif
+
 namespace bitchord::smart {
 namespace {
 
@@ -31,6 +37,100 @@ int64_t Round(double x) { return static_cast<int64_t>(std::floor(x + 0.5)); }
 double Power(const float* packed, int k) {
   const double re = packed[2 * k], im = packed[2 * k + 1];
   return re * re + im * im;
+}
+
+#if defined(__ARM_NEON__) || defined(__ARM_NEON)
+using PercVec = float32x4_t;
+inline PercVec PercMin(PercVec a, PercVec b) { return vminq_f32(a, b); }
+inline PercVec PercMax(PercVec a, PercVec b) { return vmaxq_f32(a, b); }
+inline PercVec PercLoad(const float* p) { return vld1q_f32(p); }
+inline void PercStore(float* p, PercVec v) { vst1q_f32(p, v); }
+#define PERCUSSIVE_VEC 1
+#elif defined(__SSE__)
+using PercVec = __m128;
+inline PercVec PercMin(PercVec a, PercVec b) { return _mm_min_ps(a, b); }
+inline PercVec PercMax(PercVec a, PercVec b) { return _mm_max_ps(a, b); }
+inline PercVec PercLoad(const float* p) { return _mm_loadu_ps(p); }
+inline void PercStore(float* p, PercVec v) { _mm_storeu_ps(p, v); }
+#define PERCUSSIVE_VEC 1
+#endif
+inline float PercMin(float a, float b) { return a < b ? a : b; }
+inline float PercMax(float a, float b) { return a < b ? b : a; }
+
+// Sorting network for nine inputs: Batcher odd-even mergesort on the first
+// eight (19 comparators) plus an insertion pass for the ninth (8), so s4 is
+// the median. Branchless min/max per comparator; the same list serves the
+// scalar tail and the four-frames-per-vector steps.
+template <typename T>
+inline void MedianOfNineSort(T& s0, T& s1, T& s2, T& s3, T& s4, T& s5, T& s6, T& s7, T& s8) {
+  const auto ce = [](T& a, T& b) {
+    const T lo = PercMin(a, b);
+    const T hi = PercMax(a, b);
+    a = lo;
+    b = hi;
+  };
+  ce(s0, s1); ce(s2, s3); ce(s0, s2); ce(s1, s3); ce(s1, s2);
+  ce(s4, s5); ce(s6, s7); ce(s4, s6); ce(s5, s7); ce(s5, s6);
+  ce(s0, s4); ce(s2, s6); ce(s2, s4); ce(s1, s5); ce(s3, s7); ce(s3, s5);
+  ce(s1, s2); ce(s3, s4); ce(s5, s6);
+  ce(s7, s8); ce(s6, s7); ce(s5, s6); ce(s4, s5); ce(s3, s4); ce(s2, s3); ce(s1, s2); ce(s0, s1);
+}
+
+// CraftFeatureExtractor.percussiveShare over the frame-major ms matrix
+// ([frame][band]): per band, the median of the edge-replicated 9-frame
+// window along time, hit/all accumulated in band-major double order exactly
+// as the Kotlin fallback, so the returned share is bit-identical to it.
+float PercussiveShare(const float* ms, int bands, size_t count) {
+  if (count == 0 || bands <= 0) return 0.0f;
+  double hit = 0.0, all = 0.0;
+  std::vector<float> col(count + 8);
+  for (int b = 0; b < bands; ++b) {
+    col[0] = col[1] = col[2] = col[3] = ms[b];
+    for (size_t f = 0; f < count; ++f) col[f + 4] = ms[f * static_cast<size_t>(bands) + b];
+    const float edge = col[count + 3];
+    col[count + 4] = col[count + 5] = col[count + 6] = col[count + 7] = edge;
+    const auto accumulate = [&](size_t f, float median) {
+      const float v = col[f + 4];
+      const float d = v - median;
+      hit += d > 0.0f ? d : 0.0f;
+      all += v;
+    };
+    size_t f = 0;
+#if defined(PERCUSSIVE_VEC)
+    for (; f + 7 < count; f += 8) {
+      PercVec a0 = PercLoad(&col[f]), a1 = PercLoad(&col[f + 1]), a2 = PercLoad(&col[f + 2]),
+              a3 = PercLoad(&col[f + 3]), a4 = PercLoad(&col[f + 4]), a5 = PercLoad(&col[f + 5]),
+              a6 = PercLoad(&col[f + 6]), a7 = PercLoad(&col[f + 7]), a8 = PercLoad(&col[f + 8]);
+      PercVec b0 = PercLoad(&col[f + 4]), b1 = PercLoad(&col[f + 5]), b2 = PercLoad(&col[f + 6]),
+              b3 = PercLoad(&col[f + 7]), b4 = PercLoad(&col[f + 8]), b5 = PercLoad(&col[f + 9]),
+              b6 = PercLoad(&col[f + 10]), b7 = PercLoad(&col[f + 11]), b8 = PercLoad(&col[f + 12]);
+      MedianOfNineSort(a0, a1, a2, a3, a4, a5, a6, a7, a8);
+      MedianOfNineSort(b0, b1, b2, b3, b4, b5, b6, b7, b8);
+      float med[8];
+      PercStore(med, a4);
+      PercStore(med + 4, b4);
+      for (int l = 0; l < 8; ++l) accumulate(f + static_cast<size_t>(l), med[l]);
+    }
+    for (; f + 3 < count; f += 4) {
+      PercVec s0 = PercLoad(&col[f]), s1 = PercLoad(&col[f + 1]), s2 = PercLoad(&col[f + 2]),
+              s3 = PercLoad(&col[f + 3]), s4 = PercLoad(&col[f + 4]), s5 = PercLoad(&col[f + 5]),
+              s6 = PercLoad(&col[f + 6]), s7 = PercLoad(&col[f + 7]), s8 = PercLoad(&col[f + 8]);
+      MedianOfNineSort(s0, s1, s2, s3, s4, s5, s6, s7, s8);
+      float med[4];
+      PercStore(med, s4);
+      for (int l = 0; l < 4; ++l) accumulate(f + static_cast<size_t>(l), med[l]);
+    }
+#endif
+    for (; f < count; ++f) {
+      float s0 = col[f], s1 = col[f + 1], s2 = col[f + 2], s3 = col[f + 3], s4 = col[f + 4],
+            s5 = col[f + 5], s6 = col[f + 6], s7 = col[f + 7], s8 = col[f + 8];
+      MedianOfNineSort(s0, s1, s2, s3, s4, s5, s6, s7, s8);
+      accumulate(f, s4);
+    }
+  }
+  if (all <= 0.0) return 0.0f;
+  const float share = static_cast<float>(hit / all);
+  return share < 0.0f ? 0.0f : (share > 1.0f ? 1.0f : share);
 }
 
 size_t SampleAt(int64_t ms, size_t samples, int rate) {
@@ -547,6 +647,10 @@ CraftBandFrames ComputeCraftBandFrames(const float* pcm, size_t samples, int rat
       out.flux[frame] = flux;
     }
   }
+  // Percussive share while the ms matrix is still hot from the FFT pass
+  // (the flux scan above reads only the dB rows). Stored frames never
+  // reach here; they keep the extractor's identical Kotlin fallback.
+  out.percussive_share = PercussiveShare(out.ms.data(), bands, count);
   const size_t blocks = samples / static_cast<size_t>(groove_block);
   out.groove_env.assign(blocks, 0.0f);
   run_partitioned(blocks, workers, [&](size_t b0, size_t b1) {

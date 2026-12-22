@@ -163,7 +163,7 @@ Java_com_music_bitchord_playback_smart_NativeTrackDsp_nativeCraftFrames(
     const auto frames = bitchord::smart::ComputeCraftBandFrames(
         input.data, input.size, rate, edges, groove_block);
     if (frames.frame_size <= 0 || frames.ms.empty()) return nullptr;
-    auto result = ObjectArray(env, 4);
+    auto result = ObjectArray(env, 5);
     if (!result) return nullptr;
     auto ms = Floats(env, frames.ms);
     if (!ms || env->ExceptionCheck()) return nullptr;
@@ -177,6 +177,9 @@ Java_com_music_bitchord_playback_smart_NativeTrackDsp_nativeCraftFrames(
     auto env_out = Floats(env, frames.groove_env);
     if (!env_out || env->ExceptionCheck()) return nullptr;
     env->SetObjectArrayElement(result, 3, env_out);
+    auto percussive = Floats(env, {frames.percussive_share});
+    if (!percussive || env->ExceptionCheck()) return nullptr;
+    env->SetObjectArrayElement(result, 4, percussive);
     return result;
   } catch (const std::bad_alloc&) {
     return nullptr;
