@@ -1,5 +1,7 @@
 package com.music.bitchord.playback.smart
 
+import java.io.File
+import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -152,5 +154,78 @@ class NpuSessionGpuProbeTest {
         assertEquals("OPENCL", NpuSession.verifyGpuProbe(accepted, fingerprint, blacklist))
         assertFalse(blacklist.isBlocked(fingerprint, NpuSession.GpuExecutionProvider.OPENCL))
         blacklist.clear()
+    }
+
+    @Test
+    fun qnnSplitPresenceFailsClosedWhenLibrariesAbsent() {
+        val dir = Files.createTempDirectory("qnn-split-test").toFile()
+        try {
+            val emptyDir = File(dir, "empty").apply { mkdirs() }
+            assertFalse(NpuSession.qnnGpuLibraryPresent(listOf(emptyDir)))
+            assertFalse(NpuSession.qnnHtpLibraryPresent(listOf(emptyDir)))
+            assertEquals(
+                setOf(CertifiedProvider.CPU_XNNPACK),
+                NpuSession.availableCertificationProviders(listOf(emptyDir)),
+                "absent QNN split must offer CPU/XNNPACK only and never be probed",
+            )
+            assertEquals(
+                setOf(CertifiedProvider.CPU_XNNPACK),
+                NpuSession.availableCertificationProviders(listOf(File(dir, "does-not-exist"))),
+            )
+
+            val gpuDir = File(dir, "gpu").apply { mkdirs() }
+            File(gpuDir, "libQnnGpu.so").writeBytes(byteArrayOf(0))
+            assertTrue(NpuSession.qnnGpuLibraryPresent(listOf(gpuDir)))
+            assertFalse(NpuSession.qnnHtpLibraryPresent(listOf(gpuDir)))
+            assertTrue(
+                CertifiedProvider.QNN_GPU_FP16 in
+                    NpuSession.availableCertificationProviders(listOf(gpuDir)),
+            )
+
+            // HTP requires libQnnHtp.so AND a per-generation stub; either alone fails closed.
+            val htpNoStub = File(dir, "htp-nostub").apply { mkdirs() }
+            File(htpNoStub, "libQnnHtp.so").writeBytes(byteArrayOf(0))
+            assertFalse(NpuSession.qnnHtpLibraryPresent(listOf(htpNoStub)))
+            val htpDir = File(dir, "htp").apply { mkdirs() }
+            File(htpDir, "libQnnHtp.so").writeBytes(byteArrayOf(0))
+            File(htpDir, "libQnnHtpV73Stub.so").writeBytes(byteArrayOf(0))
+            assertTrue(NpuSession.qnnHtpLibraryPresent(listOf(htpDir)))
+            assertEquals(
+                setOf(CertifiedProvider.CPU_XNNPACK, CertifiedProvider.QNN_HTP_W8A16),
+                NpuSession.availableCertificationProviders(listOf(htpDir)),
+            )
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun runtimeRevocationDelegatesThroughNpuSessionGuard() {
+        val saved = NpuSession.preferXnnpack
+        try {
+            NpuSession.preferXnnpack = true
+            AcceleratorCertifier.revocationListener = null
+            AcceleratorCertifier.configure("npu-guard", null)
+            AcceleratorCertifier.certify(
+                "npu-guard", "syvenu.ort",
+                BenchmarkSample(cpuElapsedMs = 1_000L, xnnpackElapsedMs = 500L, rmsError = 1e-4),
+            )
+            assertTrue(NpuSession.useXnnpackFor("syvenu.ort"))
+            assertFalse(
+                NpuSession.checkRuntimeInference("syvenu.ort", elapsedMs = 500L, hasNonFinite = false),
+            )
+            assertTrue(
+                NpuSession.checkRuntimeInference(
+                    "syvenu.ort", elapsedMs = 1L, hasNonFinite = false,
+                    exception = RuntimeException("OrtException: Hexagon SSR"),
+                ),
+            )
+            assertEquals(CertifiedProvider.CPU, AcceleratorCertifier.activeRecordFor("syvenu.ort")?.provider)
+            assertFalse(NpuSession.useXnnpackFor("syvenu.ort"))
+        } finally {
+            AcceleratorCertifier.revocationListener = null
+            AcceleratorCertifier.configure("", null)
+            NpuSession.preferXnnpack = saved
+        }
     }
 }

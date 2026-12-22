@@ -23,12 +23,14 @@ class AcceleratorCertifierTest {
         dir = Files.createTempDirectory("accelerator-certifier-test").toFile()
         savedPreferXnnpack = NpuSession.preferXnnpack
         NpuSession.preferXnnpack = true
+        AcceleratorCertifier.revocationListener = null
         AcceleratorCertifier.clear()
         AcceleratorCertifier.configure("", null)
     }
 
     @AfterTest
     fun tearDown() {
+        AcceleratorCertifier.revocationListener = null
         AcceleratorCertifier.clear()
         AcceleratorCertifier.configure("", null)
         NpuSession.preferXnnpack = savedPreferXnnpack
@@ -286,5 +288,378 @@ class AcceleratorCertifierTest {
             ),
             "FP32 CNN models remain eligible for live CPU vs XNNPACK certification",
         )
+    }
+
+    // --- Batch 9B: crash sentinel, certKey, revocation, multi-candidate gates ------------------
+
+    @Test
+    fun staleProbeSentinelBlacklistsCrashedProviderAcrossReloadWithoutReprobing() {
+        val file = File(dir, "crash-cert.txt")
+        AcceleratorCertifier.configure("crash-cert", file)
+        // Simulate a process death inside the QNN HTP probe: sentinel left uncleared.
+        assertTrue(
+            AcceleratorCertifier.writeProbeSentinel(
+                "crash-cert", "syvenu.ort", CertifiedProvider.QNN_HTP_W8A16.name,
+            ),
+        )
+        val sentinel = File(dir, AcceleratorCertifier.PROBE_SENTINEL_FILE_NAME)
+        assertTrue(sentinel.isFile, "sentinel must exist after write")
+
+        val revoked = mutableListOf<CertificationRecord>()
+        AcceleratorCertifier.revocationListener = { revoked.add(it) }
+
+        // Next launch: configure() consumes the stale sentinel and blacklists permanently.
+        AcceleratorCertifier.configure("crash-cert", file)
+        assertFalse(sentinel.exists(), "stale sentinel must be removed after consumption")
+        val record = AcceleratorCertifier.recordFor("crash-cert", "syvenu.ort")
+        assertNotNull(record)
+        assertEquals(CertifiedProvider.CPU, record.provider)
+        assertEquals(AcceleratorCertifier.REASON_BLACKLISTED_CRASH, record.reason)
+        assertTrue(
+            AcceleratorCertifier.isBlacklisted("crash-cert", "syvenu.ort", CertifiedProvider.QNN_HTP_W8A16),
+        )
+        assertEquals(listOf(record), revoked, "crash blacklist must notify the revocation listener")
+
+        // The crashed EP is never retried for this certKey, in either certification API.
+        var probes = 0
+        val cached = AcceleratorCertifier.certifyOrCached("crash-cert", "syvenu.ort") {
+            probes++
+            fastSample()
+        }
+        assertEquals(0, probes)
+        assertEquals(record, cached)
+        val multi = AcceleratorCertifier.certifyMultiCandidate(
+            fingerprint = "crash-cert",
+            modelKey = "syvenu.ort",
+            modelClass = ModelClass.PERCEPTION,
+            cpuElapsedMs = 1_000L,
+            availableProviders = setOf(CertifiedProvider.QNN_HTP_W8A16),
+        ) {
+            probes++
+            CandidateProbe(CertifiedProvider.QNN_HTP_W8A16, elapsedMs = 100L, relRmsError = 0.0)
+        }
+        assertEquals(0, probes)
+        assertEquals(CertifiedProvider.CPU, multi.provider)
+
+        // Blacklist + CPU record persist across a full reload.
+        AcceleratorCertifier.clear()
+        AcceleratorCertifier.configure("crash-cert", file)
+        assertTrue(
+            AcceleratorCertifier.isBlacklisted("crash-cert", "syvenu.ort", CertifiedProvider.QNN_HTP_W8A16),
+        )
+        assertEquals(record, AcceleratorCertifier.recordFor("crash-cert", "syvenu.ort"))
+    }
+
+    @Test
+    fun cleanProbeDeletesSentinelAndInMemoryModeIsHarmless() {
+        val file = File(dir, "clean-cert.txt")
+        AcceleratorCertifier.configure("clean-cert", file)
+        var sentinelSeenDuringProbe = false
+        val record = AcceleratorCertifier.certifyOrCached("clean-cert", "syvenu.ort") {
+            sentinelSeenDuringProbe = File(dir, AcceleratorCertifier.PROBE_SENTINEL_FILE_NAME).isFile
+            fastSample()
+        }
+        assertTrue(sentinelSeenDuringProbe, "sentinel must be present while probing with storage")
+        assertEquals(CertifiedProvider.CPU_XNNPACK, record.provider)
+        assertFalse(
+            File(dir, AcceleratorCertifier.PROBE_SENTINEL_FILE_NAME).exists(),
+            "clean probe must delete the sentinel in finally",
+        )
+        assertFalse(
+            AcceleratorCertifier.isBlacklisted("clean-cert", "syvenu.ort", CertifiedProvider.CPU_XNNPACK),
+        )
+
+        // In-memory mode (storageFile == null): sentinel writes are no-ops, never crash.
+        AcceleratorCertifier.configure("memory-cert", null)
+        assertNull(AcceleratorCertifier.probeSentinelFile())
+        assertFalse(
+            AcceleratorCertifier.writeProbeSentinel("memory-cert", "syvenu.ort", "QNN_GPU_FP16"),
+        )
+        AcceleratorCertifier.clearProbeSentinel()
+        val memoryRecord = AcceleratorCertifier.certifyOrCached("memory-cert", "syvenu.ort") { fastSample() }
+        assertEquals(CertifiedProvider.CPU_XNNPACK, memoryRecord.provider)
+    }
+
+    @Test
+    fun certKeyIsDeterministicSha256AndInvalidatesOnDriverModelShaAndVersionChange() {
+        val base = CertKeyInputs(
+            fingerprint = "fp-1",
+            socModel = "SM8635",
+            glOrVulkanDriver = "gles:3.2",
+            openClVersion = "3.0",
+            ortVersion = "1.31.0",
+            qnnVersion = "none",
+            modelSha256 = "aaaa",
+            appVersionCode = 170L,
+        )
+        val key = AcceleratorCertifier.buildCertKey(base)
+        assertEquals(64, key.length)
+        assertTrue(key.all { it in '0'..'9' || it in 'a'..'f' }, "certKey must be lowercase hex: $key")
+        assertEquals(key, AcceleratorCertifier.buildCertKey(base.copy()))
+        assertEquals(
+            key,
+            AcceleratorCertifier.buildCertKey(
+                "fp-1", "SM8635", "gles:3.2", "3.0", "1.31.0", "none", "aaaa", 170L,
+            ),
+        )
+        assertNotEqualsForCertKey(key, base.copy(glOrVulkanDriver = "gles:3.1"))
+        assertNotEqualsForCertKey(key, base.copy(openClVersion = "2.0"))
+        assertNotEqualsForCertKey(key, base.copy(ortVersion = "1.32.0"))
+        assertNotEqualsForCertKey(key, base.copy(qnnVersion = "split:pkg@3"))
+        assertNotEqualsForCertKey(key, base.copy(modelSha256 = "bbbb"))
+        assertNotEqualsForCertKey(key, base.copy(appVersionCode = 171L))
+        assertNotEqualsForCertKey(key, base.copy(fingerprint = "fp-2"))
+        assertNotEqualsForCertKey(key, base.copy(socModel = "SM8650"))
+
+        // A driver bump produces a fresh cache namespace: old decisions do not leak across.
+        val file = File(dir, "certkey-cert.txt")
+        AcceleratorCertifier.configure(key, file)
+        AcceleratorCertifier.certify(key, "syvenu.ort", fastSample())
+        val driverBumped = AcceleratorCertifier.buildCertKey(base.copy(glOrVulkanDriver = "gles:3.1"))
+        AcceleratorCertifier.configure(driverBumped, file)
+        assertNull(AcceleratorCertifier.recordFor(driverBumped, "syvenu.ort"))
+        assertNotNull(AcceleratorCertifier.recordFor(key, "syvenu.ort"))
+    }
+
+    private fun assertNotEqualsForCertKey(expected: String, inputs: CertKeyInputs) {
+        val actual = AcceleratorCertifier.buildCertKey(inputs)
+        assertFalse(actual == expected, "certKey must change for $inputs")
+    }
+
+    @Test
+    fun runtimeExceptionNaNAndLatencyStallRevokeToCpuWithListenerAndPersistAcrossReload() {
+        val file = File(dir, "revoke-cert.txt")
+        AcceleratorCertifier.configure("revoke-cert", file)
+        AcceleratorCertifier.certify(
+            "revoke-cert", "syvenu.ort",
+            BenchmarkSample(cpuElapsedMs = 1_200L, xnnpackElapsedMs = 600L, rmsError = 1e-4),
+        )
+        AcceleratorCertifier.certify(
+            "revoke-cert", "nirovi.ort",
+            BenchmarkSample(cpuElapsedMs = 800L, xnnpackElapsedMs = 400L, rmsError = 1e-4),
+        )
+        AcceleratorCertifier.certify(
+            "revoke-cert", "sections.ort",
+            BenchmarkSample(cpuElapsedMs = 900L, xnnpackElapsedMs = 300L, rmsError = 1e-4),
+        )
+        val revoked = mutableListOf<CertificationRecord>()
+        AcceleratorCertifier.revocationListener = { revoked.add(it) }
+
+        // Healthy inference (incl. exactly 3x baseline) does not revoke: the rule is strictly > 3x.
+        assertFalse(AcceleratorCertifier.checkRuntimeInference("syvenu.ort", elapsedMs = 600L, hasNonFinite = false))
+        assertFalse(AcceleratorCertifier.checkRuntimeInference("syvenu.ort", elapsedMs = 1_800L, hasNonFinite = false))
+        assertTrue(revoked.isEmpty())
+
+        // 1) Runtime exception revokes immediately and fails closed to CPU.
+        assertTrue(
+            AcceleratorCertifier.checkRuntimeInference(
+                "syvenu.ort", elapsedMs = 10L, hasNonFinite = false,
+                exception = IllegalStateException("Hexagon SSR"),
+            ),
+        )
+        val syvenu = AcceleratorCertifier.activeRecordFor("syvenu.ort")
+        assertNotNull(syvenu)
+        assertEquals(CertifiedProvider.CPU, syvenu.provider)
+        assertEquals(AcceleratorCertifier.REASON_REVOKED_RUNTIME, syvenu.reason)
+        assertFalse(NpuSession.useXnnpackFor("syvenu.ort"))
+        assertTrue(
+            AcceleratorCertifier.isBlacklisted("revoke-cert", "syvenu.ort", CertifiedProvider.CPU_XNNPACK),
+        )
+
+        // 2) NaN/Inf output revokes.
+        assertTrue(AcceleratorCertifier.checkRuntimeInference("nirovi.ort", elapsedMs = 10L, hasNonFinite = true))
+        assertEquals(
+            AcceleratorCertifier.REASON_REVOKED_RUNTIME,
+            AcceleratorCertifier.activeRecordFor("nirovi.ort")?.reason,
+        )
+
+        // 3) > 3x latency stall vs certified baseline (300ms -> 901ms) revokes; 900ms does not.
+        assertFalse(AcceleratorCertifier.checkRuntimeInference("sections.ort", elapsedMs = 900L, hasNonFinite = false))
+        assertTrue(AcceleratorCertifier.checkRuntimeInference("sections.ort", elapsedMs = 901L, hasNonFinite = false))
+        assertEquals(
+            AcceleratorCertifier.REASON_REVOKED_RUNTIME,
+            AcceleratorCertifier.activeRecordFor("sections.ort")?.reason,
+        )
+
+        // Every revocation notified the listener exactly once with the CPU record.
+        assertEquals(3, revoked.size)
+        assertEquals(listOf("syvenu.ort", "nirovi.ort", "sections.ort"), revoked.map { it.modelKey })
+        assertTrue(revoked.all { it.provider == CertifiedProvider.CPU && it.reason == "REVOKED_RUNTIME" })
+
+        // Already-CPU records never re-revoke or re-notify.
+        assertFalse(
+            AcceleratorCertifier.checkRuntimeInference(
+                "syvenu.ort", elapsedMs = 10L, hasNonFinite = false, exception = RuntimeException("again"),
+            ),
+        )
+        assertEquals(3, revoked.size)
+
+        // Revocation persists across reload: still CPU, still blacklisted, never re-probed.
+        AcceleratorCertifier.clear()
+        AcceleratorCertifier.configure("revoke-cert", file)
+        assertEquals(syvenu, AcceleratorCertifier.activeRecordFor("syvenu.ort"))
+        assertFalse(NpuSession.useXnnpackFor("syvenu.ort"))
+        var probes = 0
+        val cached = AcceleratorCertifier.certifyOrCached("revoke-cert", "syvenu.ort") {
+            probes++
+            fastSample()
+        }
+        assertEquals(0, probes)
+        assertEquals(CertifiedProvider.CPU, cached.provider)
+        assertEquals(AcceleratorCertifier.REASON_REVOKED_RUNTIME, cached.reason)
+    }
+
+    @Test
+    fun multiCandidateFailsClosedWhenQnnSplitAbsentAndSelectsInStrictOrder() {
+        AcceleratorCertifier.configure("multi-absent", null)
+        var probes = 0
+        val absent = AcceleratorCertifier.certifyMultiCandidate(
+            fingerprint = "multi-absent",
+            modelKey = "syvenu.ort",
+            modelClass = ModelClass.PERCEPTION,
+            cpuElapsedMs = 1_000L,
+            availableProviders = emptySet(),
+        ) {
+            probes++
+            CandidateProbe(it, elapsedMs = 1L, relRmsError = 0.0)
+        }
+        assertEquals(0, probes, "absent split must never be probed")
+        assertEquals(CertifiedProvider.CPU, absent.provider)
+
+        // XNNPACK passes perception gates and wins by order, even though QNN is faster.
+        AcceleratorCertifier.configure("multi-order", null)
+        val ordered = AcceleratorCertifier.certifyMultiCandidate(
+            fingerprint = "multi-order",
+            modelKey = "syvenu.ort",
+            modelClass = ModelClass.PERCEPTION,
+            cpuElapsedMs = 1_000L,
+            availableProviders = setOf(
+                CertifiedProvider.CPU_XNNPACK,
+                CertifiedProvider.QNN_GPU_FP16,
+                CertifiedProvider.QNN_HTP_W8A16,
+            ),
+        ) { provider ->
+            when (provider) {
+                CertifiedProvider.CPU_XNNPACK ->
+                    CandidateProbe(provider, elapsedMs = 600L, relRmsError = 0.001, maxAbsDelta = 0.01)
+                CertifiedProvider.QNN_GPU_FP16 ->
+                    CandidateProbe(provider, elapsedMs = 100L, relRmsError = 0.001, maxAbsDelta = 0.01)
+                else -> CandidateProbe(provider, elapsedMs = 50L, relRmsError = 0.001, maxAbsDelta = 0.01)
+            }
+        }
+        assertEquals(CertifiedProvider.CPU_XNNPACK, ordered.provider)
+        assertEquals(600L, ordered.xnnpackElapsedMs)
+        assertEquals(AcceleratorCertifier.REASON_CERTIFIED_FASTER, ordered.reason)
+
+        // XNNPACK fails parity (rel RMS 0.02 > 0.015); QNN GPU passes and is selected.
+        AcceleratorCertifier.configure("multi-qnn", null)
+        val qnn = AcceleratorCertifier.certifyMultiCandidate(
+            fingerprint = "multi-qnn",
+            modelKey = "nirovi.ort",
+            modelClass = ModelClass.PERCEPTION,
+            cpuElapsedMs = 1_000L,
+            availableProviders = setOf(CertifiedProvider.CPU_XNNPACK, CertifiedProvider.QNN_GPU_FP16),
+        ) { provider ->
+            if (provider == CertifiedProvider.CPU_XNNPACK) {
+                CandidateProbe(provider, elapsedMs = 200L, relRmsError = 0.02, maxAbsDelta = 0.01)
+            } else {
+                CandidateProbe(provider, elapsedMs = 500L, relRmsError = 0.001, maxAbsDelta = 0.01)
+            }
+        }
+        assertEquals(CertifiedProvider.QNN_GPU_FP16, qnn.provider)
+        assertEquals(500L, qnn.xnnpackElapsedMs)
+        // A QNN-certified model never enables XNNPACK on the CPU open path.
+        assertFalse(NpuSession.useXnnpackFor("nirovi.ort"))
+    }
+
+    @Test
+    fun multiCandidateParityAndSpeedupGatesDifferByModelClass() {
+        // Same candidate (rel RMS 0.010, T=0.60*T_ref): passes perception, fails stems on both gates.
+        val candidate = CandidateProbe(
+            CertifiedProvider.QNN_HTP_W8A16, elapsedMs = 600L, relRmsError = 0.010, maxAbsDelta = 0.01,
+        )
+        assertTrue(AcceleratorCertifier.candidatePassesGates(ModelClass.PERCEPTION, 1_000L, candidate))
+        assertFalse(AcceleratorCertifier.candidatePassesGates(ModelClass.STEMS, 1_000L, candidate))
+        assertEquals(
+            AcceleratorCertifier.REASON_PARITY_GATE_FAILED,
+            AcceleratorCertifier.candidateRejectionReason(ModelClass.STEMS, 1_000L, candidate),
+        )
+
+        // Speedup-only failure for stems: accurate but T=0.60*T_ref > 0.50*T_ref.
+        val accurateSlow = CandidateProbe(
+            CertifiedProvider.QNN_GPU_FP16, elapsedMs = 600L, relRmsError = 0.001, maxAbsDelta = 0.001,
+        )
+        assertTrue(AcceleratorCertifier.candidatePassesGates(ModelClass.PERCEPTION, 1_000L, accurateSlow))
+        assertEquals(
+            AcceleratorCertifier.REASON_SPEEDUP_GATE_FAILED,
+            AcceleratorCertifier.candidateRejectionReason(ModelClass.STEMS, 1_000L, accurateSlow),
+        )
+
+        // Perception logit gate: max delta 0.06 > 0.05 rejects despite good RMS/speed.
+        val logitFail = CandidateProbe(
+            CertifiedProvider.QNN_GPU_FP16, elapsedMs = 100L, relRmsError = 0.001, maxAbsDelta = 0.06,
+        )
+        assertEquals(
+            AcceleratorCertifier.REASON_PARITY_GATE_FAILED,
+            AcceleratorCertifier.candidateRejectionReason(ModelClass.PERCEPTION, 1_000L, logitFail),
+        )
+
+        // End-to-end stems rejection fails closed to CPU.
+        AcceleratorCertifier.configure("multi-stems", null)
+        val stems = AcceleratorCertifier.certifyMultiCandidate(
+            fingerprint = "multi-stems",
+            modelKey = "scnet.int8.onnx",
+            modelClass = ModelClass.STEMS,
+            cpuElapsedMs = 1_000L,
+            availableProviders = setOf(CertifiedProvider.QNN_HTP_W8A16),
+        ) { candidate }
+        assertEquals(CertifiedProvider.CPU, stems.provider)
+        assertEquals(AcceleratorCertifier.REASON_PARITY_GATE_FAILED, stems.reason)
+    }
+
+    @Test
+    fun multiCandidateWatchdogRejectsCandidatesBeyondTwoSeconds() {
+        assertEquals(2_000L, AcceleratorCertifier.MAX_PROBE_MS)
+        val overWatchdog = CandidateProbe(
+            CertifiedProvider.QNN_GPU_FP16, elapsedMs = AcceleratorCertifier.MAX_PROBE_MS + 1L, relRmsError = 0.0,
+        )
+        assertEquals(
+            AcceleratorCertifier.REASON_PROBE_TIMEOUT,
+            AcceleratorCertifier.candidateRejectionReason(ModelClass.PERCEPTION, 10_000L, overWatchdog),
+        )
+
+        AcceleratorCertifier.configure("multi-watchdog", null)
+        val record = AcceleratorCertifier.certifyMultiCandidate(
+            fingerprint = "multi-watchdog",
+            modelKey = "syvenu.ort",
+            modelClass = ModelClass.PERCEPTION,
+            cpuElapsedMs = 10_000L,
+            availableProviders = setOf(CertifiedProvider.QNN_GPU_FP16),
+        ) { overWatchdog }
+        assertEquals(CertifiedProvider.CPU, record.provider)
+        assertEquals(AcceleratorCertifier.REASON_PROBE_TIMEOUT, record.reason)
+
+        // Legacy certify path enforces the same watchdog (existing assertion family).
+        val legacy = AcceleratorCertifier.certify(
+            "multi-watchdog", "other.ort",
+            BenchmarkSample(cpuElapsedMs = 10_000L, xnnpackElapsedMs = AcceleratorCertifier.MAX_PROBE_MS + 1L, rmsError = 1e-4),
+        )
+        assertEquals(CertifiedProvider.CPU, legacy.provider)
+        assertEquals(AcceleratorCertifier.REASON_PROBE_TIMEOUT, legacy.reason)
+    }
+
+    @Test
+    fun relativeRmsAndMaxDeltaHelpersMatchKnownValues() {
+        val reference = floatArrayOf(1f, 2f, 3f, 4f)
+        val identical = AcceleratorCertifier.computeRelRmsError(reference, reference.copyOf())
+        assertEquals(0.0, identical.first)
+        assertTrue(identical.second)
+        val shifted = AcceleratorCertifier.computeRelRmsError(reference, floatArrayOf(1f, 2f, 3f, 5f))
+        // abs RMS = 0.5; ref RMS = sqrt(7.5) ~= 2.7386; rel ~= 0.18257.
+        assertEquals(0.5 / sqrt(7.5), shifted.first, 1e-9)
+        assertTrue(shifted.second)
+        assertEquals(1.0, AcceleratorCertifier.computeMaxAbsDelta(reference, floatArrayOf(1f, 2f, 3f, 5f)), 1e-9)
+        val nonFinite = AcceleratorCertifier.computeRelRmsError(reference, floatArrayOf(1f, Float.NaN, 3f, 4f))
+        assertFalse(nonFinite.second)
     }
 }

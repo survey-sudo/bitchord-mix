@@ -23,6 +23,7 @@
 
 package com.music.bitchord.playback.smart
 
+import android.app.ActivityManager
 import android.content.Context
 import android.net.Uri
 import android.os.Build
@@ -43,6 +44,7 @@ import com.music.bitchord.djmix.core.analysis.BeatGridVerifier
 import com.music.bitchord.djmix.core.analysis.BeatVerificationRequest
 import com.music.bitchord.djmix.core.analysis.BeatVerificationResult
 import com.music.bitchord.djmix.core.contracts.LyricPhraseSpan
+import com.music.bitchord.BuildConfig
 import com.music.bitchord.playback.AudioCache
 import com.music.bitchord.playback.AutomixTelemetry
 import com.music.bitchord.playback.mediaIdIn
@@ -53,6 +55,7 @@ import com.music.bitchord.playback.djmix.StemBudgetGate
 import com.music.bitchord.playback.djmix.StemWindowPlanner
 import com.music.bitchord.playback.djmix.npu.InferenceBackend
 import com.music.bitchord.playback.djmix.npu.NpuAddon
+import com.music.bitchord.playback.djmix.npu.OrchardNpuBridge
 import com.music.bitchord.playback.djmix.npu.SelfTestRecord
 import com.music.bitchord.playback.djmix.store.TrackStoreBridge
 import com.music.bitchord.playback.djmix.work.QueuePrepDelegate
@@ -219,24 +222,82 @@ class TrackAnalyzer(
     private val acceleratorCertConfigured = AtomicBoolean(false)
 
     /**
-     * 9B: bind CPU/XNNPACK accelerator certification lazily once the Service has an attached
+     * Batch 9B: bind accelerator certification lazily once the Service has an attached
      * base context (never in `<init>`, where `context.cacheDir` is null). Latches true only
      * once a non-null `cacheDir` is observed so persisted decisions are always loaded.
+     * Certification is bound by the multi-driver certKey (see [acceleratorCertKey]), never
+     * raw `Build.FINGERPRINT` alone, and runtime revocations emit `ACCEL_REVOKED` telemetry.
      */
     internal fun ensureAcceleratorCertificationConfigured() {
         if (acceleratorCertConfigured.get()) return
         val cacheDir = runCatching { context.cacheDir }.getOrNull() ?: return
         if (!acceleratorCertConfigured.compareAndSet(false, true)) return
         runCatching {
+            AcceleratorCertifier.revocationListener = { record ->
+                AutomixTelemetry.accelRevoked(record.modelKey, record.provider.name, record.reason)
+                AnalysisLog.warn("accel_revoked model=${record.modelKey} reason=${record.reason}")
+            }
             NpuSession.configureAcceleratorCertification(
-                Build.FINGERPRINT ?: "unknown",
+                acceleratorCertKey(),
                 File(cacheDir, "ort-accelerator-cert.txt"),
             )
         }.onFailure {
+            AcceleratorCertifier.revocationListener = null
             acceleratorCertConfigured.set(false)
             Log.w(TAG, "accelerator certification setup skipped", it)
         }
     }
+
+    /**
+     * Multi-driver `certKey = sha256(fingerprint | socModel | glOrVulkanDriver | openClVersion |
+     * ortVersion | qnnVersion | modelSha256 | appVersionCode)` (Master Plan §3.3), so any OS OTA,
+     * GPU/OpenCL driver update, ORT/QNN runtime change, Syvenu model SHA change, or app
+     * `versionCode` bump invalidates prior certifications. Unknown fields use the spec'd
+     * `"unknown"`/`"none"` sentinels. Detection is presence-only (no QNN classes or native
+     * libraries are linked into the base APK).
+     */
+    internal fun acceleratorCertKey(): String {
+        val fingerprint = Build.FINGERPRINT ?: "unknown"
+        val socModel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            Build.SOC_MODEL ?: Build.HARDWARE ?: "unknown"
+        } else {
+            Build.HARDWARE ?: "unknown"
+        }
+        val glEsVersion = runCatching {
+            context.getSystemService(ActivityManager::class.java)?.deviceConfigurationInfo?.glEsVersion
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "unknown"
+        val modelSha256 = runCatching {
+            val model = File(AutomixModels.path(AutomixModels.SYVENU))
+            if (model.isFile && model.length() > 0L) AcceleratorCertifier.sha256Hex(model) else "none"
+        }.getOrDefault("none")
+        return AcceleratorCertifier.buildCertKey(
+            CertKeyInputs(
+                fingerprint = fingerprint,
+                socModel = socModel,
+                glOrVulkanDriver = "gles:$glEsVersion",
+                openClVersion = "unknown",
+                ortVersion = ortRuntimeVersion(),
+                qnnVersion = qnnSplitVersion(),
+                modelSha256 = modelSha256,
+                appVersionCode = BuildConfig.VERSION_CODE.toLong(),
+            ),
+        )
+    }
+
+    /** Installed optional QNN split version for the certKey, or `"none"` when absent. */
+    private fun qnnSplitVersion(): String = runCatching {
+        OrchardNpuBridge.resolveAddon(context)?.let { "split:${it.packageName}@${it.versionCode}" } ?: "none"
+    }.getOrDefault("none")
+
+    /** ORT runtime version via reflection (no compile-time dependency beyond the shipped ORT). */
+    private fun ortRuntimeVersion(): String = runCatching {
+        val environmentClass = Class.forName("ai.onnxruntime.OrtEnvironment")
+        val environment = environmentClass.getMethod("getEnvironment").invoke(null)
+        val version = runCatching { environmentClass.getMethod("getVersion").invoke(environment) }
+            .recoverCatching { environmentClass.getMethod("version").invoke(environment) }
+            .getOrNull()
+        version?.toString()?.takeIf { it.isNotBlank() } ?: "unknown"
+    }.getOrDefault("unknown")
 
     private val overheated: Boolean
         get() {
