@@ -1138,34 +1138,284 @@ def _joint_wide_fit(mix_bp, src_a_bp, src_b_bp, geometry, sr: int,
     }
 
 
+def _sample_source_linear(src: np.ndarray, positions: np.ndarray) -> np.ndarray:
+    """Linear source lookup identical to ``np.interp`` without a full-source x axis.
+
+    ``cp._sample_source`` rebuilds an ``arange(source_length)`` on every lag
+    trial, which is very expensive for multi-minute real tracks.  Positions are
+    clamped at both ends exactly as ``np.interp`` does; non-finite inputs fall
+    back to the reference implementation.
+    """
+    xp = np.asarray(positions, dtype=np.float64)
+    s = np.asarray(src, dtype=np.float64)
+    n = s.shape[0]
+    if n == 0:
+        return np.zeros(xp.shape, dtype=np.float64)
+    if not np.all(np.isfinite(xp)):
+        return cp._sample_source(src, positions)
+    xp = np.clip(xp, 0.0, float(n - 1))
+    i0 = np.floor(xp).astype(np.intp)
+    i1 = np.minimum(i0 + 1, n - 1)
+    frac = xp - i0
+    return s[i0] * (1.0 - frac) + s[i1] * frac
+
+
+def _fir_windows(x_ext: np.ndarray, taps: int) -> np.ndarray:
+    """Causal FIR design rows: row j = [x[t], x[t-1], ..., x[t-taps+1]]."""
+    if taps <= 0 or x_ext.shape[0] < taps:
+        return np.empty((0, max(taps, 0)), dtype=np.float64)
+    return np.lib.stride_tricks.sliding_window_view(
+        np.asarray(x_ext, dtype=np.float64), taps)[:, ::-1]
+
+
+def _fit_pre_lti_fir(mix_seg: np.ndarray, src_bp: np.ndarray, src_b_bp: np.ndarray,
+                     deck_geom: Dict[str, Any], in_geom: Dict[str, Any],
+                     sr: int, s0: int, s1: int, lags: np.ndarray,
+                     taps: int, ridge: float) -> Optional[Dict[str, Any]]:
+    """Learn a per-band pre-gain-inclusive FIR h_b with h_b * a_pre,b ~= mix_pre,b.
+
+    The pre-strike reference window validates B as at least 12 dB below the
+    mix, but that still permits a B component up to ~25 % in amplitude; on a
+    real pair with a quiet-but-present incoming build, omitting B leaves that
+    component in the residual and biases the learned A colouration.  The fit
+    therefore projects a geometry-mapped B template (best lag selected on the
+    A-only residual) out of both the mix and the FIR design rows before the
+    ridge regression.  A static per-band LTI lane colouration (HPF/LR4 gains,
+    filter phase, settled flanger state) is captured by the FIR; the lag is
+    selected on this same window and the FIR absorbs sub-tap alignment.
+    """
+    seg = np.asarray(mix_seg, dtype=np.float64)
+    if seg.size < taps * 2 or seg.size == 0:
+        return None
+    frames = np.arange(s0, s1, dtype=np.float64)
+    pos = cp.deck_source_positions(deck_geom, sr, frames)
+    best_lag: Optional[int] = None
+    best_score = -1.0
+    seg_norm = float(np.sqrt(np.dot(seg, seg)))
+    if seg_norm <= 1e-15:
+        return None
+    for lag in lags:
+        vals = _sample_source_linear(src_bp, pos + int(lag))
+        den = float(np.sqrt(np.dot(vals, vals)))
+        if den <= 1e-12:
+            continue
+        score = abs(float(np.dot(seg, vals))) / den
+        if score > best_score:
+            best_score = score
+            best_lag = int(lag)
+    if best_lag is None:
+        return None
+    frames_ext = np.arange(s0 - taps + 1, s1, dtype=np.float64)
+    pos_ext = cp.deck_source_positions(deck_geom, sr, frames_ext)
+    a_ext = _sample_source_linear(src_bp, pos_ext + best_lag)
+    X = _fir_windows(a_ext, taps)
+    if X.shape[0] != seg.size:
+        return None
+    G = X.T @ X
+    trace = float(np.trace(G))
+    if not math.isfinite(trace) or trace <= 1e-18:
+        return None
+    lam = max(float(ridge), 0.0) * trace / float(taps)
+    if lam <= 0.0:
+        lam = 1e-15 * trace / float(taps)
+    try:
+        h0 = np.linalg.solve(G + lam * np.eye(taps), X.T @ seg)
+    except np.linalg.LinAlgError:
+        h0 = np.linalg.lstsq(G + lam * np.eye(taps), X.T @ seg, rcond=None)[0]
+    resid0 = seg - X @ h0
+    # Select the incoming-deck lag that best explains the A-only residual.
+    pos_b_full = cp.deck_source_positions(in_geom, sr, frames_ext)
+    best_bl: Optional[int] = None
+    best_bscore = -1.0
+    for lag in lags:
+        b_try = _sample_source_linear(src_b_bp, pos_b_full + int(lag))[taps - 1:taps - 1 + seg.size]
+        bn = float(np.sqrt(np.dot(b_try, b_try)))
+        if bn <= 1e-12:
+            continue
+        score = abs(float(np.dot(resid0, b_try))) / bn
+        if score > best_bscore:
+            best_bscore = score
+            best_bl = int(lag)
+    if best_bl is None:
+        b = np.zeros_like(seg)
+    else:
+        b = _sample_source_linear(src_b_bp, pos_b_full + best_bl)[taps - 1:taps - 1 + seg.size]
+    bb = float(np.dot(b, b))
+    bX = X.T @ b
+    if bb > 1e-24:
+        seg_p = seg - b * (float(np.dot(seg, b)) / bb)
+        Xp = X - np.outer(b, bX / bb)
+    else:
+        seg_p, Xp = seg, X
+    Gp = Xp.T @ Xp
+    trace_p = float(np.trace(Gp))
+    if not math.isfinite(trace_p) or trace_p <= 1e-18:
+        return None
+    lam_p = max(float(ridge), 0.0) * trace_p / float(taps)
+    if lam_p <= 0.0:
+        lam_p = 1e-15 * trace_p / float(taps)
+    try:
+        h = np.linalg.solve(Gp + lam_p * np.eye(taps), Xp.T @ seg_p)
+    except np.linalg.LinAlgError:
+        h = np.linalg.lstsq(Gp + lam_p * np.eye(taps), Xp.T @ seg_p, rcond=None)[0]
+    if not np.all(np.isfinite(h)) or float(np.dot(h, h)) <= 1e-24:
+        return None
+    g_b_pre = ((float(np.dot(seg, b)) - float(np.dot(h, bX))) / bb) if bb > 1e-24 else 0.0
+    resid = seg - X @ h - g_b_pre * b
+    resid_db = float(20.0 * math.log10(
+        max(float(np.sqrt(np.mean(resid * resid))), 1e-12) /
+        max(float(np.sqrt(np.mean(seg * seg))), 1e-12)))
+    return {
+        "h": h.astype(np.float64),
+        "lag_a": int(best_lag),
+        "lag_b_pre": int(best_bl) if best_bl is not None else None,
+        "g_b_pre": float(g_b_pre),
+        "pre_fit_resid_db": resid_db,
+        "taps": int(taps),
+    }
+
+
+def _render_lti_template(src_bp: np.ndarray, deck_geom: Dict[str, Any], sr: int,
+                         w0: int, w1: int, h: np.ndarray, lag_a: int) -> np.ndarray:
+    taps = int(h.shape[0])
+    frames_ext = np.arange(w0 - taps + 1, w1, dtype=np.float64)
+    pos_ext = cp.deck_source_positions(deck_geom, sr, frames_ext)
+    a_ext = _sample_source_linear(src_bp, pos_ext + int(lag_a))
+    X = _fir_windows(a_ext, taps)
+    if X.shape[0] == 0:
+        return np.empty((0,), dtype=np.float64)
+    return X @ h
+
+
+def _fit_post_lti(mix_post: np.ndarray, u_post: np.ndarray, src_b_bp: np.ndarray,
+                  in_geom: Dict[str, Any], sr: int, w0: int, w1: int,
+                  lags: np.ndarray, collinear_eps: float = 1e-8) -> Optional[Dict[str, Any]]:
+    """Fit post mix jointly to the coloured A template u and a B template.
+
+    A is orthogonalised against B (equivalently solved with a small
+    collinearity guard) so the low-band A/B conditioning floor does not bias
+    the A coefficient.  The B lag is selected on the post window itself.
+    """
+    y = np.asarray(mix_post, dtype=np.float64)
+    u = np.asarray(u_post, dtype=np.float64)
+    n = y.size
+    if n == 0 or u.size != n:
+        return None
+    uu = float(np.dot(u, u))
+    yy = float(np.dot(y, y))
+    yu = float(np.dot(y, u))
+    if not (math.isfinite(uu) and math.isfinite(yy) and math.isfinite(yu)) or uu <= 1e-24 or yy <= 1e-24:
+        return None
+    frames = np.arange(w0, w1, dtype=np.float64)
+    pos_b = cp.deck_source_positions(in_geom, sr, frames)
+    best: Optional[Dict[str, Any]] = None
+    for lag in lags:
+        b = _sample_source_linear(src_b_bp, pos_b + int(lag))
+        bb = float(np.dot(b, b))
+        yb = float(np.dot(y, b))
+        ub = float(np.dot(u, b))
+        if not (math.isfinite(bb) and math.isfinite(yb) and math.isfinite(ub)):
+            continue
+        if bb > 1e-18:
+            c = yb / bb
+            denom = uu - ub * ub / bb
+            num = yu - ub * yb / bb
+            if denom > collinear_eps * uu:
+                g_rel = num / denom
+                u_perp2 = denom
+            else:
+                # Collinearity guard: tiny ridge keeps the A coefficient
+                # finite without re-introducing the conditioning floor.
+                denom_eff = max(denom, 0.0) + collinear_eps * uu
+                g_rel = num / denom_eff
+                u_perp2 = denom_eff
+            g_b = c - g_rel * ub / bb
+        else:
+            g_rel = yu / uu
+            g_b = 0.0
+            ub = 0.0
+            u_perp2 = uu
+        if not (math.isfinite(g_rel) and math.isfinite(g_b)):
+            continue
+        resid2 = (yy - 2.0 * (g_rel * yu + g_b * yb)
+                  + g_rel * g_rel * uu + 2.0 * g_rel * g_b * ub + g_b * g_b * bb)
+        resid2 = max(0.0, float(resid2))
+        if best is None or resid2 < best["resid2"]:
+            best = {
+                "resid2": resid2, "g_rel": float(g_rel), "g_b": float(g_b),
+                "lag_b": int(lag), "bb": bb, "ub": ub, "u_perp2": float(u_perp2),
+            }
+    if best is None:
+        return None
+    b = _sample_source_linear(src_b_bp, pos_b + int(best["lag_b"]))
+    resid = y - best["g_rel"] * u - best["g_b"] * b
+    rms_mix = float(np.sqrt(np.mean(y * y)))
+    rms_resid = float(np.sqrt(np.mean(resid * resid)))
+    rho = 0.0
+    if best["bb"] > 1e-18:
+        rho = float(best["ub"] / math.sqrt(max(uu * best["bb"], 1e-30)))
+    rms_u = float(np.sqrt(uu / n))
+    return {
+        "g_a": float(best["g_rel"]),
+        "g_b": float(best["g_b"]),
+        "lag_b": int(best["lag_b"]),
+        "resid_db_vs_mix": float(20.0 * math.log10(max(rms_resid, 1e-12) / max(rms_mix, 1e-12))),
+        "a_b_collinearity": rho,
+        "u_perp_norm2": float(best["u_perp2"]),
+        "rms_u": rms_u,
+        "rms_mix": rms_mix,
+        "rms_resid": rms_resid,
+    }
+
+
 def measure_a_cut(mix_mono, a_mono, b_mono, geometry, sr: int,
-                  strike: float, overlap: float) -> Dict[str, Any]:
+                  strike: float, overlap: float, *,
+                  lti_template: bool = True,
+                  use_lti_template: Optional[bool] = None,
+                  fir_taps: int = 128,
+                  fir_ridge: float = 1e-3,
+                  fir_pre_sec: float = 0.08,
+                  fir_pre_end_sec: float = 0.03,
+                  floor_guard: bool = True,
+                  floor_level_db: Optional[Dict[str, float]] = None,
+                  drop_threshold_db: float = 12.0,
+                  residual_gate_db: float = -20.0) -> Dict[str, Any]:
     """HOOK_BUILD_DROP A-cut measurement: shipped narrow legs, corrected.
 
     Narrow 150-3500 Hz held-lag drop/latency windows and the 12 dB / 20 ms
     values are unchanged. Latency now requires a sustained crossing (firing
     window plus the next two) and the scan starts 60 ms before the strike so
     an early cut reports < -20 ms instead of clamping at the -20 ms boundary.
-    Two wide post-strike joint-lag legs (full band, and low band with a
-    spectral-shape condition) catch re-onset and bass-only leaks that the
-    narrow legs cannot see. Wide references are mix levels in the shipped pre
-    window, validated per band by deck-B template absence there (>12 dB below
-    the mix); shape condition (post low level above post mid level) keeps a
-    genuine broadband -20 dB drop from failing the low leg on its low tail.
+    Three wide post-strike per-band legs (full, low, mid) each compare that
+    band ONLY to its own pre-strike reference and each must drop >= 12 dB.
+    There is no cross-band absolute-level shape exemption: a low leak can no
+    longer evade behind a louder mid post level.  By default (LTI template
+    option) a per-band pre-learned causal FIR h_b is identified on a settled
+    late pre-strike sub-window ``[strike - 0.08, strike - 0.03]`` s with 128
+    taps and ridge 1e-3 (the pre-fit sweep winner that separates all three
+    Garuda lane controls: clean/small pass, mixed fails)
+    (h_b * a_pre,b ~= mix_pre,b, pre gain folded
+    in, with a geometry-mapped B template projected out so a quiet incoming
+    build does not bias h_b) and the post window is fitted to
+    u_post,b = h_b * a_post,b jointly with the B template after
+    orthogonalising A against B; the relative drop is -20 log10 |g_rel,b|
+    (gain ratio post/pre, invariant to static LTI lane colouration and
+    source-segment RMS).  The optional floor guard subtracts measured residual
+    estimator power and reports floor-limited bands separately.  Setting
+    lti_template=False keeps the older dry-template joint-lag fit, still
+    under the per-band >=12 dB rule.
     Wide fit residual above -20 dB, a failed reference validation, or a
     degenerate/non-finite template or fit marks the wide legs inconclusive,
     distinct from a measured failure; inconclusive fails closed. The -20 dB
     gate is a model-validity gate, not an acceptance threshold: across every
     probe and band on the HOOK fixture the settled-lane post fit residual
     clusters at -37..-51 dB (model explains >=99.98% of mix energy), so -20 dB
-    leaves >=17 dB of margin and fires only on model breakdown. The shape
-    condition is an equality boundary, not a tuned cutoff: a broadband A leak
-    inherits the dry template spectrum (post low-minus-mid -3.1..-3.2 dB on
-    every broadband probe), while bass-only leaks measure +26..+35 dB, so
-    equality separates the shapes with >=26 dB margin on the bass side. Known
-    limitation: a mixed leak (bass at pre level plus a broadband -20 dB
-    component) is not low-dominated and passes the low leg.
+    leaves >=17 dB of margin and fires only on model breakdown. Non-LTI or
+    time-varying lane state in the post window makes the FIR residual exceed
+    the gate and fails closed, never exempted.
     """
+    if use_lti_template is not None:
+        lti_template = bool(use_lti_template)
     mix_bp = cp.bandpass(mix_mono, sr, 150.0, 3500.0)
     a_bp = cp.bandpass(a_mono, sr, 150.0, 3500.0)
     b_bp = cp.bandpass(b_mono, sr, 150.0, 3500.0)
@@ -1210,10 +1460,13 @@ def measure_a_cut(mix_mono, a_mono, b_mono, geometry, sr: int,
                     latency = trip[0]["t_offset_ms"] + 5.0
                     latency_status = "sustained_crossing"
                     break
-    # Wide post-strike legs (full / low / mid reference level for the shape test).
+    # Wide post-strike per-band legs (full / low / mid: each against its own pre reference).
     mix_len_sec = mix_mono.shape[0] / sr
     post_end = min(strike + 0.50, mix_len_sec - 0.02)
     pre0, pre1 = max(0.0, strike - 0.20), max(0.0, strike - 0.02)
+    out_geom = cp._deck_geom(geometry, "out")
+    in_geom = cp._deck_geom(geometry, "in")
+    lags = cp._lag_candidates(sr, 6.0, 4)
     wide: Dict[str, Any] = {}
     reasons: List[str] = []
     bands = {"full": (None, None), "low": (None, 150.0), "mid": (150.0, 3500.0)}
@@ -1255,33 +1508,156 @@ def measure_a_cut(mix_mono, a_mono, b_mono, geometry, sr: int,
                           and np.isfinite(_rms(mw)) and _rms(mw) > 0)
         if degenerate:
             reasons.append(f"degenerate_template_{tag}")
-            posts[tag] = {"a_level_db": None, "resid_db_vs_mix": None, "g_a": None}
+            posts[tag] = {"a_level_db": None, "resid_db_vs_mix": None, "g_a": None,
+                          "template_kind": "lti_fir" if lti_template else "dry_joint"}
         elif post_end - (strike + 0.05) < 0.10:
             reasons.append(f"wide_window_too_short_{tag}")
-            posts[tag] = {"a_level_db": None, "resid_db_vs_mix": None, "g_a": None}
-        else:
+            posts[tag] = {"a_level_db": None, "resid_db_vs_mix": None, "g_a": None,
+                          "template_kind": "lti_fir" if lti_template else "dry_joint"}
+        elif not lti_template:
             fit = _joint_wide_fit(mbp, abp, bbp, geometry, sr, strike + 0.05, post_end)
             if not all(np.isfinite(fit[k]) for k in ("g_a", "g_b", "resid_db_vs_mix", "a_level_db")):
                 reasons.append(f"nonfinite_fit_{tag}")
-                posts[tag] = {"a_level_db": None, "resid_db_vs_mix": None, "g_a": None}
+                posts[tag] = {"a_level_db": None, "resid_db_vs_mix": None, "g_a": None,
+                              "template_kind": "dry_joint"}
             else:
+                fit["template_kind"] = "dry_joint"
+                fit["post_level_db"] = fit["a_level_db"]
+                fit["floor_limited"] = False
+                fit["drop_raw_db"] = None
+                fit["drop_db"] = None
                 posts[tag] = fit
-                if fit["resid_db_vs_mix"] > -20.0:
+                if fit["resid_db_vs_mix"] > residual_gate_db:
                     reasons.append(f"wide_resid_{tag}:{fit['resid_db_vs_mix']:.1f}dB")
-        lvl = posts[tag]["a_level_db"]
-        wide[tag] = {
-            "ref_level_db": ref_db, "b_tpl_level_db": b_tpl_db, "ref_valid": ref_valid,
-            "post_level_db": lvl, "resid_db_vs_mix": posts[tag]["resid_db_vs_mix"],
-            "post_g_a": posts[tag].get("g_a"),
-            "drop_db": float(ref_db - lvl) if (ref_db is not None and lvl is not None) else None,
-        }
+        else:
+            fs0 = max(0, int(round(max(0.0, strike - float(fir_pre_sec)) * sr)))
+            fs1 = min(mbp.shape[0], int(round(max(0.0, strike - float(fir_pre_end_sec)) * sr)))
+            fit_seg = mbp[fs0:fs1].astype(np.float64)
+            lti = _fit_pre_lti_fir(fit_seg, abp, bbp, out_geom, in_geom, sr,
+                                   fs0, fs1, lags, int(fir_taps), float(fir_ridge))
+            if lti is None:
+                reasons.append(f"lti_pre_fit_failed_{tag}")
+                posts[tag] = {"a_level_db": None, "resid_db_vs_mix": None, "g_a": None,
+                              "template_kind": "lti_fir"}
+                lvl = None
+            else:
+                u_post = _render_lti_template(abp, out_geom, sr, w0, w1,
+                                              lti["h"], lti["lag_a"])
+                fit = _fit_post_lti(mw, u_post, bbp, in_geom, sr, w0, w1, lags)
+                if fit is None or not all(
+                        np.isfinite(fit[k]) for k in ("g_a", "g_b", "resid_db_vs_mix", "rms_u")):
+                    reasons.append(f"nonfinite_fit_{tag}")
+                    posts[tag] = {"a_level_db": None, "resid_db_vs_mix": None, "g_a": None,
+                                  "template_kind": "lti_fir"}
+                    lvl = None
+                else:
+                    g_rel = float(fit["g_a"])
+                    rms_u = max(float(fit["rms_u"]), 1e-12)
+                    drop_raw = min(240.0, float(-20.0 * math.log10(max(abs(g_rel), 1e-12))))
+                    mean_u2 = rms_u * rms_u
+                    p_post = abs(g_rel) * abs(g_rel) * mean_u2
+                    floor_limited = False
+                    floor_power: Optional[float] = None
+                    drop_db = drop_raw
+                    if floor_guard:
+                        explicit = None
+                        if floor_level_db is not None and tag in floor_level_db:
+                            val = floor_level_db.get(tag)
+                            if val is not None and math.isfinite(float(val)):
+                                explicit = float(val)
+                        if explicit is not None:
+                            floor_power = 10.0 ** (explicit / 10.0)
+                        else:
+                            denom_u = float(fit.get("u_perp_norm2", mean_u2))
+                            sigma2 = float(fit["rms_resid"]) ** 2
+                            if denom_u > 1e-30 and sigma2 > 0.0:
+                                floor_power = (sigma2 / denom_u) * mean_u2
+                            else:
+                                floor_power = 0.0
+                        p_corr = p_post - float(floor_power)
+                        if p_corr <= max(1e-30, 1e-18 * mean_u2):
+                            floor_limited = True
+                            drop_db = 240.0
+                        else:
+                            drop_db = min(240.0, float(-10.0 * math.log10(p_corr / mean_u2)))
+                    post_level_db = float(20.0 * math.log10(max(abs(g_rel) * rms_u, 1e-12)))
+                    ref_template_db = float(20.0 * math.log10(rms_u))
+                    rec = {
+                        "template_kind": "lti_fir",
+                        "a_level_db": post_level_db,
+                        "post_level_db": post_level_db,
+                        "ref_template_db": ref_template_db,
+                        "drop_db": drop_db,
+                        "drop_raw_db": drop_raw,
+                        "floor_limited": bool(floor_limited),
+                        "floor_power_db": (float(10.0 * math.log10(max(float(floor_power), 1e-24)))
+                                           if floor_power is not None else None),
+                        "post_g_a": g_rel,
+                        "post_g_b": fit["g_b"],
+                        "g_a": g_rel,
+                        "g_b": fit["g_b"],
+                        "lag_a": lti["lag_a"],
+                        "lag_b": fit["lag_b"],
+                        "rho_ab": fit.get("a_b_collinearity", 0.0),
+                        "a_b_collinearity": fit.get("a_b_collinearity", 0.0),
+                        "pre_fit_resid_db": lti["pre_fit_resid_db"],
+                        "width_taps": lti["taps"],
+                        "resid_db_vs_mix": fit["resid_db_vs_mix"],
+                        "rms_u": rms_u,
+                    }
+                    posts[tag] = rec
+                    lvl = post_level_db
+                    if fit["resid_db_vs_mix"] > residual_gate_db:
+                        reasons.append(f"wide_resid_{tag}:{fit['resid_db_vs_mix']:.1f}dB")
+        if lti_template and posts[tag].get("template_kind") == "lti_fir":
+            lvl = posts[tag].get("post_level_db")
+            drop = posts[tag].get("drop_db")
+            wide[tag] = {
+                "ref_level_db": ref_db,
+                "b_tpl_level_db": b_tpl_db,
+                "ref_valid": ref_valid,
+                "ref_template_db": posts[tag].get("ref_template_db"),
+                "post_level_db": lvl,
+                "resid_db_vs_mix": posts[tag].get("resid_db_vs_mix"),
+                "post_g_a": posts[tag].get("g_a"),
+                "post_g_b": posts[tag].get("g_b"),
+                "drop_db": drop,
+                "drop_raw_db": posts[tag].get("drop_raw_db"),
+                "floor_limited": bool(posts[tag].get("floor_limited", False)),
+                "floor_power_db": posts[tag].get("floor_power_db"),
+                "pre_fit_resid_db": posts[tag].get("pre_fit_resid_db"),
+                "lag_a_ms": (float(posts[tag]["lag_a"]) * 1000.0 / sr
+                             if posts[tag].get("lag_a") is not None else None),
+                "lag_b_ms": (float(posts[tag]["lag_b"]) * 1000.0 / sr
+                             if posts[tag].get("lag_b") is not None else None),
+                "a_b_collinearity": posts[tag].get("a_b_collinearity"),
+                "template_kind": "lti_fir",
+            }
+        else:
+            p = posts[tag]
+            lvl = p.get("a_level_db")
+            drop = float(ref_db - lvl) if (ref_db is not None and lvl is not None) else None
+            wide[tag] = {
+                "ref_level_db": ref_db, "b_tpl_level_db": b_tpl_db, "ref_valid": ref_valid,
+                "post_level_db": lvl, "resid_db_vs_mix": p.get("resid_db_vs_mix"),
+                "post_g_a": p.get("g_a"), "post_g_b": p.get("g_b"),
+                "drop_db": drop,
+                "drop_raw_db": drop,
+                "floor_limited": bool(p.get("floor_limited", False)),
+                "floor_power_db": p.get("floor_power_db"),
+                "lag_a_ms": (float(p["lag_a"]) * 1000.0 / sr if p.get("lag_a") is not None else None),
+                "lag_b_ms": (float(p["lag_b"]) * 1000.0 / sr if p.get("lag_b") is not None else None),
+                "a_b_collinearity": p.get("rho_ab"),
+                "template_kind": "dry_joint",
+            }
     inconclusive = bool(reasons)
-    full_pass = bool(not inconclusive and wide["full"]["drop_db"] is not None and wide["full"]["drop_db"] >= 12.0)
-    low_lvl, mid_lvl = wide["low"]["post_level_db"], wide["mid"]["post_level_db"]
-    low_dominated = bool(low_lvl is not None and mid_lvl is not None and low_lvl > mid_lvl)
-    low_drop = wide["low"]["drop_db"]
-    low_pass = bool(not inconclusive and ((low_drop is not None and low_drop >= 12.0) or not low_dominated))
-    wide["low_dominated"] = low_dominated
+    full_pass = bool(not inconclusive and wide["full"]["drop_db"] is not None
+                     and wide["full"]["drop_db"] >= drop_threshold_db)
+    low_pass = bool(not inconclusive and wide["low"]["drop_db"] is not None
+                    and wide["low"]["drop_db"] >= drop_threshold_db)
+    mid_pass = bool(not inconclusive and wide["mid"]["drop_db"] is not None
+                    and wide["mid"]["drop_db"] >= drop_threshold_db)
+    all_pass = bool(full_pass and low_pass and mid_pass)
     return {
         "pre_a_contrib_db": float(pre_a) if pre_a is not None else None,
         "post_a_contrib_db": float(post_a) if post_a is not None else None,
@@ -1297,8 +1673,13 @@ def measure_a_cut(mix_mono, a_mono, b_mono, geometry, sr: int,
         "wide": wide,
         "wide_full_pass": full_pass,
         "wide_low_pass": low_pass,
+        "wide_mid_pass": mid_pass,
+        "wide_all_pass": all_pass,
         "wide_inconclusive": inconclusive,
         "wide_inconclusive_reasons": reasons,
+        "drop_threshold_db": float(drop_threshold_db),
+        "residual_gate_db": float(residual_gate_db),
+        "template_kind": "lti_fir" if lti_template else "dry_joint",
     }
 
 
@@ -1380,7 +1761,7 @@ def check_craft6_hook(args, env, fixtures, work: Path) -> Dict[str, Any]:
         "native_craftLandingStepLu": (ar["native"].get("metrics") or {}).get("craftLandingStepLu"),
     }
     # A-cut proof from rendered PCM (see measure_a_cut): narrow held-lag drop and
-    # sustained-crossing latency, plus wide full/low post-strike legs. Thresholds
+    # sustained-crossing latency, plus wide full/low/mid per-band post-strike legs. Thresholds
     # (>=12 dB drop, |latency| <= 20 ms) unchanged from the previous measurement.
     sr_m, tr_st = cp.read_wav_stereo(fdir / "render" / "transition.wav")
     tr_mono = (tr_st[:, 0].astype(np.float64) + tr_st[:, 1].astype(np.float64)) * 0.5
@@ -1446,6 +1827,8 @@ def check_craft6_hook(args, env, fixtures, work: Path) -> Dict[str, Any]:
         "a_cut_at_least_12db": bool(not a_cut["narrow_inconclusive"] and pre and post and (pre["a_contrib_db"] - post["a_contrib_db"]) >= 12.0),
         "a_cut_wide_full_ge_12db": bool(a_cut["wide_full_pass"]),
         "a_cut_wide_no_bass_leak": bool(a_cut["wide_low_pass"]),
+        "a_cut_wide_mid_ge_12db": bool(a_cut["wide_mid_pass"]),
+        "a_cut_wide_all_bands_ge_12db": bool(a_cut["wide_all_pass"]),
         "flanger_lanes_present_only_on_A": all(
             flanger[k]["out_lane_count"] >= 1 and flanger[k]["in_lane_count"] == 0 for k in flanger
         ),

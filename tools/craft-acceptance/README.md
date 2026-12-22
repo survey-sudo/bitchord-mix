@@ -61,7 +61,11 @@ Requires `numpy` (installed on cursor-pc). Results are written to
   landing downbeat error `<= 20 ms`, landing energy step in `[-1.5, +5.5] dB`,
   A cut within `<= 20 ms` and at least 12 dB down, compiled flanger lanes on A
   only (wet 0→0.55→0, feedback 0.45→0.72, period 4→2 bars), B LPF lane
-  950→1800 Hz opening to 20 kHz. Raw One Kiss → This Is What You Came For is
+  950→1800 Hz opening to 20 kHz; wide full/low/mid legs each compare that band
+  only to its own pre-strike reference via a pre-learned per-band 128-tap LTI
+  FIR (pre window `[strike-0.08, strike-0.03]` s, ridge `1e-3`) and each must
+  drop `>= 12 dB` (no cross-band shape exemption, residual gate `<= -20 dB`
+  fail-closed; pre-fit/structural failures fail closed). Raw One Kiss → This Is What You Came For is
   reported `MISSING_INPUT` unless local raw audio is supplied; no model runs.
 
 Fixture results are labelled `FIXTURE` and never presented as real-track
